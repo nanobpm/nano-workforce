@@ -1,6 +1,6 @@
 // Issue #1279: readiness-first overlap leaders, real-collision check, ignored globs, head-of-line cap.
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import type { DataLayer } from "@nanobpm/urban";
 import { assert, assertEquals } from "#test-assert";
 import { parseMergeProtocol } from "./mergeProtocol.ts";
-import { authEnv, isAuthFailure, mergeTreeClean, mergeTreeVerdict } from "./mergeTreeCheck.ts";
+import { authEnv, conflictedPaths, gitignoreDirs, isAuthFailure, mergeTreeClean, mergeTreeVerdict } from "./mergeTreeCheck.ts";
 import { DEFAULT_OVERLAP_POLICY, globToRegExp, parseOverlapPolicy } from "./overlapPolicy.ts";
 import {
   detectPrOverlaps,
@@ -144,11 +144,53 @@ test("detectPrOverlaps: merge-tree checks share ONE budget across peers (never-s
   assertEquals(added.length, 4, "every peer falls back to the file rule");
 });
 
-test("authEnv: the token rides the environment, never argv", () => {
-  const env = authEnv("s3cret");
-  assertEquals(env.GIT_CONFIG_KEY_0, "http.extraHeader");
-  assertEquals(env.GIT_CONFIG_VALUE_0, "Authorization: Bearer s3cret");
-  assertEquals(authEnv("").GIT_CONFIG_COUNT, undefined);
+test("authEnv: the token rides the environment as GitHub Basic auth, never argv (#1427)", () => {
+  const env = authEnv("s3cret", {});
+  assertEquals(env.GIT_CONFIG_COUNT, "2");
+  assertEquals(env.GIT_CONFIG_KEY_0, "credential.helper");
+  assertEquals(env.GIT_CONFIG_VALUE_0, "");
+  assertEquals(env.GIT_CONFIG_KEY_1, "http.https://github.com/.extraHeader");
+  assertEquals(env.GIT_CONFIG_VALUE_1, `Authorization: Basic ${Buffer.from("x-access-token:s3cret").toString("base64")}`);
+  assertEquals(authEnv("", {}).GIT_CONFIG_COUNT, undefined);
+  // Pre-existing env config entries are preserved, not clobbered.
+  const kept = authEnv("s3cret", { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "safe.directory", GIT_CONFIG_VALUE_0: "*" });
+  assertEquals([kept.GIT_CONFIG_COUNT, kept.GIT_CONFIG_KEY_0, kept.GIT_CONFIG_KEY_2], ["3", "safe.directory", "http.https://github.com/.extraHeader"]);
+});
+
+test("conflictedPaths / gitignoreDirs parse merge-tree output (#1427)", () => {
+  assertEquals(conflictedPaths("abc123\ndist/a.js\nsrc/b.ts\ndist/a.js\n\nmsg\n"), ["dist/a.js", "src/b.ts"]);
+  assertEquals(gitignoreDirs(["a/b/c.txt", "d.txt"]).sort(), ["", "a", "a/b"]);
+});
+
+test("mergeTreeClean: a conflict confined to gitignored files is not a real collision (#1427)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "nwf-mt-ign-"));
+  const g = (...a: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...a], { cwd: dir });
+  const branch = (name: string, files: Record<string, string>) => {
+    g("checkout", "-q", "main");
+    g("checkout", "-qb", name);
+    for (const [f, c] of Object.entries(files)) writeFileSync(join(dir, f), c);
+    g("add", "-f", ".");
+    g("commit", "-qm", name);
+  };
+  try {
+    g("init", "-q", "-b", "main");
+    mkdirSync(join(dir, "gen"));
+    writeFileSync(join(dir, ".gitignore"), "*.lock\n");
+    writeFileSync(join(dir, "gen", ".gitignore"), "out.txt\n");
+    writeFileSync(join(dir, "x.lock"), "a\n");
+    writeFileSync(join(dir, "gen", "out.txt"), "a\n");
+    writeFileSync(join(dir, "src.txt"), "a\n");
+    g("add", "-f", ".");
+    g("commit", "-qm", "base");
+    branch("p", { "x.lock": "p\n", "gen/out.txt": "p\n" });
+    branch("q", { "x.lock": "q\n", "gen/out.txt": "q\n" });
+    branch("r", { "x.lock": "r\n", "src.txt": "r\n" });
+    branch("s", { "src.txt": "s\n" });
+    // p+q conflict only on ignored files → clean; p+r conflict on x.lock (ignored) but r+s on src.txt → real.
+    assertEquals(await Promise.all([mergeTreeClean(dir, "p", "q"), mergeTreeClean(dir, "r", "s"), mergeTreeClean(dir, "p", "r")]), [true, false, true]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("the 2026-11-30 case (overlapping source files with conflicting designs) still serialises", async () => {

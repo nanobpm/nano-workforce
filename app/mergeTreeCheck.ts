@@ -10,9 +10,9 @@
 // (works for fork PRs). The fetch authenticates with the token when one is given (an
 // `http.extraHeader`, never on the command line of a shell), else with the host git credentials.
 import { execFile } from "node:child_process";
-import { mkdir } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 /** Run git (argv vector, no shell). Resolves exit code + stdout; never throws on a non-zero exit. */
 function git(
@@ -41,15 +41,26 @@ export function mergeTreeVerdict(code: number): boolean | null {
 }
 
 /** The env carrying the token as git config (GIT_CONFIG_COUNT/KEY/VALUE), never as argv — argv is
- * world-readable via `ps`/`/proc/<pid>/cmdline`, the environment is not. */
-export function authEnv(token: string): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env, GIT_TERMINAL_PROMPT: "0" };
+ * world-readable via `ps`/`/proc/<pid>/cmdline`, the environment is not.
+ *
+ * Issue #1427: GitHub's git-over-HTTPS endpoint authenticates every token kind (classic/fine-grained
+ * PAT, App installation token) with HTTP Basic `x-access-token:<token>`; a `Bearer` header is
+ * rejected for classic PATs, so a valid token read as an auth failure and over-serialised the pair.
+ * When a token is given, host credential helpers are also cleared so a stale stored credential can't
+ * shadow it, and any GIT_CONFIG_* entries already in the environment are preserved (appended to). */
+export function authEnv(token: string, base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...base, GIT_TERMINAL_PROMPT: "0" };
   if (!token) return env;
+  const existing = Number.parseInt(base.GIT_CONFIG_COUNT ?? "0", 10);
+  const n = Number.isInteger(existing) && existing > 0 ? existing : 0;
+  const basic = Buffer.from(`x-access-token:${token}`).toString("base64");
   return {
     ...env,
-    GIT_CONFIG_COUNT: "1",
-    GIT_CONFIG_KEY_0: "http.extraHeader",
-    GIT_CONFIG_VALUE_0: `Authorization: Bearer ${token}`,
+    GIT_CONFIG_COUNT: String(n + 2),
+    [`GIT_CONFIG_KEY_${n}`]: "credential.helper",
+    [`GIT_CONFIG_VALUE_${n}`]: "",
+    [`GIT_CONFIG_KEY_${n + 1}`]: "http.https://github.com/.extraHeader",
+    [`GIT_CONFIG_VALUE_${n + 1}`]: `Authorization: Basic ${basic}`,
   };
 }
 
@@ -151,7 +162,77 @@ export async function mergeTreeClean(
     if ((await git(["rev-parse", "--verify", "--quiet", `${ref}^{commit}`], dir, t(), undefined, signal)).code !== 0) return null;
   }
   const res = await git(["merge-tree", "--write-tree", "--name-only", "--no-messages", a, b], dir, t(), undefined, signal);
-  return mergeTreeVerdict(res.code);
+  const verdict = mergeTreeVerdict(res.code);
+  if (verdict !== false) return verdict;
+  // Issue #1427: a conflict confined to files the repo's .gitignore ignores (committed build output,
+  // generated artefacts) is regenerated, not hand-merged — it is not a real collision.
+  const paths = conflictedPaths(res.stdout);
+  if (paths.length === 0) return false;
+  const ignored = await ignoredPaths(dir, a, paths, t, signal);
+  if (ignored === null) return false;
+  return paths.every((p) => ignored.has(p));
+}
+
+/** Pure: the conflicted paths from `git merge-tree --write-tree --name-only --no-messages` output —
+ * the first line is the tree OID, then one path per line until a blank line. */
+export function conflictedPaths(stdout: string): string[] {
+  const lines = stdout.split("\n");
+  const out: string[] = [];
+  for (const line of lines.slice(1)) {
+    if (line === "") break;
+    if (!out.includes(line)) out.push(line);
+  }
+  return out;
+}
+
+/** Pure: every directory (repo-relative, "" for the root) whose .gitignore can affect `paths`. */
+export function gitignoreDirs(paths: string[]): string[] {
+  const dirs = new Set<string>([""]);
+  for (const p of paths) {
+    let d = dirname(p);
+    while (d !== "." && d !== "" && d !== "/") {
+      dirs.add(d);
+      d = dirname(d);
+    }
+  }
+  return [...dirs];
+}
+
+/** Which of `paths` the .gitignore files committed at `ref` ignore (host global excludes are NOT
+ * consulted — only the repo's own rules). null when the check could not run (caller keeps the conflict). */
+async function ignoredPaths(
+  dir: string,
+  ref: string,
+  paths: string[],
+  t: () => number,
+  signal?: AbortSignal,
+): Promise<Set<string> | null> {
+  const work = await mkdtemp(join(tmpdir(), "nwf-ignore-"));
+  try {
+    let any = false;
+    for (const d of gitignoreDirs(paths)) {
+      const spec = `${ref}:${d === "" ? "" : `${d}/`}.gitignore`;
+      const shown = await git(["show", spec], dir, t(), undefined, signal);
+      if (shown.code !== 0) continue;
+      await mkdir(join(work, d), { recursive: true });
+      await writeFile(join(work, d, ".gitignore"), shown.stdout);
+      any = true;
+    }
+    if (!any) return new Set();
+    const res = await git(
+      ["-c", "core.excludesFile=/dev/null", `--work-tree=${work}`, "check-ignore", "--no-index", "--", ...paths],
+      dir,
+      t(),
+      undefined,
+      signal,
+    );
+    // check-ignore: 0 some ignored, 1 none ignored, anything else an error.
+    if (res.code === 1) return new Set();
+    if (res.code !== 0) return null;
+    return new Set(res.stdout.split("\n").filter((l) => l !== ""));
+  } finally {
+    await rm(work, { recursive: true, force: true });
+  }
 }
 
 async function isBare(dir: string, timeoutMs: number, signal?: AbortSignal): Promise<boolean> {
