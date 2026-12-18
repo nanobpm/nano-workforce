@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { checkPrTitle, isConventionalPrTitle, normalizePrTitle, PR_TITLE_TYPES } from "./prTitle.ts";
+import { checkPrTitle, isConventionalPrTitle, normalizePrTitle, PR_TITLE_MAX_LENGTH, PR_TITLE_TYPES } from "./prTitle.ts";
 import { healPrTitle } from "./prTitleHeal.ts";
 
 test("regression #363: the `S5 · …` slice-prefix title is rejected and healed", () => {
@@ -79,4 +79,15 @@ test("healPrTitle bounds a stalled title write and falls back to the original ti
   };
   assert.equal(await healPrTitle("o/r", 3, "S5 · port x", "", stalled, 20), "S5 · port x");
   assert.equal(seenTimeout, 20, "the timeout is threaded through to the writer");
+});
+
+test("normalizePrTitle never exceeds GitHub's title limit on any rewrite path", () => {
+  const long = "a".repeat(250);
+  for (const input of [`S5 · ${long}`, `Feat: ${long}`, `[S12] Feat(scope)!: ${long}`, `Fix ${long}`, `Add ${long}`]) {
+    const got = normalizePrTitle(input);
+    assert.ok(Array.from(got).length <= PR_TITLE_MAX_LENGTH, `${input.length} -> ${got.length}`);
+    assert.ok(checkPrTitle(got).ok, got);
+    assert.equal(normalizePrTitle(got), got);
+  }
+  assert.ok(normalizePrTitle(`S5 · ${long}`).endsWith("… (S5)"));
 });

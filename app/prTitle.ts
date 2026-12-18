@@ -84,9 +84,20 @@ function fixSubject(subject: string): string {
   return PR_TITLE_SUBJECT_PATTERN.test(s) ? s : `update ${s}`;
 }
 
+/** GitHub rejects a PR title longer than this; a normalized title must never exceed it. */
+export const PR_TITLE_MAX_LENGTH = 256;
+
+/** Assemble `header + subject + suffix`, truncating only the subject so the whole fits the limit. */
+function build(header: string, subject: string, suffix: string): string {
+  const room = PR_TITLE_MAX_LENGTH - header.length - suffix.length;
+  const chars = Array.from(subject);
+  const s = chars.length > room ? `${chars.slice(0, Math.max(1, room - 1)).join("").trimEnd()}…` : subject;
+  return `${header}${s}${suffix}`;
+}
+
 /**
  * Derive a conventional title from a free-form one. Returns the input unchanged when it already
- * conforms. Never throws; always returns a title that passes `checkPrTitle` (for a non-blank input).
+ * conforms. The result never exceeds `PR_TITLE_MAX_LENGTH` (the subject is truncated). Never throws; always returns a title that passes `checkPrTitle` (for a non-blank input).
  *   `S5 · port nwf models to defineFlow` → `feat: port nwf models to defineFlow (S5)`
  *   `Feat: Add x`                         → `feat: add x`
  *   `Fix crash on boot`                   → `fix: crash on boot`… (type inferred from the lead verb)
@@ -107,7 +118,7 @@ export function normalizePrTitle(title: string): string {
   const loose = LOOSE_HEADER.exec(rest);
   if (loose) {
     const t = (loose[1] ?? "").toLowerCase();
-    if (isType(t)) return `${t}${loose[2] ?? ""}${loose[3] ?? ""}: ${fixSubject(loose[4] ?? "")}${suffix}`;
+    if (isType(t)) return build(`${t}${loose[2] ?? ""}${loose[3] ?? ""}: `, fixSubject(loose[4] ?? ""), suffix);
   }
 
   let type: PrTitleType = "feat";
@@ -121,5 +132,5 @@ export function normalizePrTitle(title: string): string {
       break;
     }
   }
-  return `${type}: ${fixSubject(rest)}${suffix}`;
+  return build(`${type}: `, fixSubject(rest), suffix);
 }
