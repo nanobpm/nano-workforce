@@ -884,6 +884,56 @@ async function reacquireUnderMutex(
   return (await rowsFor(data, repo)).filter((r) => keys.has(r.run_key) && isLive(r.state)).every((r) => r.state === "held");
 }
 
+/** Reclaim locks a SETTLED PR run can no longer release (issue #1364 review): the PR-owned row, and a
+ *  parent feature hold retained for that PR (a covered PR has no row of its own). "Settled" is read from
+ *  the canonical tracking view — a PR row whose derived status is not active (merged, abandoned —
+ *  including a terminated instance the view projects as abandoned — or reconciler-`orphaned`). A PR with
+ *  no row yet is never treated as settled. */
+async function sweepTerminalPrRunLocks(
+  data: DataLayer,
+  engine: LockEngine | null,
+  rows: readonly { repo: string; run_key: string; process_key: string | null }[],
+): Promise<number> {
+  const db = data.open();
+  // Candidate (repo, prKey) pairs: a PR-owned row names its PR; a feature row names its in-repo child PR.
+  const featureKeys = [...new Set(rows.map((r) => r.run_key))];
+  const childOf = new Map<string, string>();
+  for (let i = 0; i < featureKeys.length; i += 500) {
+    const chunk = featureKeys.slice(i, i + 500);
+    const found = await db.query<{ feature_key: string; pr_key: string | null }>(
+      `SELECT "feature_key", "pr_key" FROM "feature_runs" WHERE "feature_key" IN (${chunk.map(() => "?").join(",")}) AND "pr_key" IS NOT NULL AND "pr_key" != ''`,
+      chunk,
+    );
+    for (const r of found) if (r.pr_key) childOf.set(r.feature_key, r.pr_key);
+  }
+  const pairs = new Map<string, { repo: string; prKey: string }>();
+  for (const row of rows) {
+    const child = childOf.get(row.run_key);
+    const prKey = child && child !== row.run_key && prInRepo(child, row.repo) ? child : parsePr(row.run_key) !== null ? row.run_key : null;
+    if (prKey !== null) pairs.set(`${row.repo.toLowerCase()}\u0000${prKey}`, { repo: row.repo, prKey });
+  }
+  const prKeys = [...new Set([...pairs.values()].map((p) => p.prKey))];
+  if (prKeys.length === 0) return 0;
+  const pv = trackingTargetFor("pull_requests");
+  const active = new Set(activeStatusesFor("pull_requests"));
+  const settled = new Set<string>();
+  for (let i = 0; i < prKeys.length; i += 500) {
+    const chunk = prKeys.slice(i, i + 500);
+    const found = await db.query<{ pr_key: string; derived_status: string }>(
+      `SELECT "pr_key", "${pv.statusColumn}" AS "derived_status" FROM "${pv.view}" WHERE "pr_key" IN (${chunk.map(() => "?").join(",")})`,
+      chunk,
+    );
+    for (const r of found) if (!active.has(r.derived_status)) settled.add(r.pr_key);
+  }
+  let released = 0;
+  for (const { repo, prKey } of pairs.values()) {
+    if (!settled.has(prKey)) continue;
+    // releaseRepoLock frees the PR's own row and (the PR now reading settled) any parent hold retained for it.
+    if ((await releaseRepoLock(data, engine, { repo, runKey: prKey })).released) released++;
+  }
+  return released;
+}
+
 /**
  * Release every live graph-step lock whose owning delivery-graph run is no longer an ACTIVE incarnation
  * (PR #1363 review). A sweep over the LOCK rows, not over `running` graph runs, so two classes of
@@ -895,35 +945,6 @@ async function reacquireUnderMutex(
  * an unbound row of a still-active run, and a key no graph run claims, are left alone.
  * Returns the number of rows released.
  */
-/** PR run statuses that never reach a BPMN `lock-release` again: their lock is reclaimable. */
-const TERMINAL_PR_STATUSES: readonly string[] = ["merged", "abandoned"];
-
-async function sweepTerminalPrRunLocks(
-  data: DataLayer,
-  engine: LockEngine | null,
-  rows: readonly { repo: string; run_key: string; process_key: string | null }[],
-): Promise<number> {
-  const prKeys = [...new Set(rows.filter((r) => parsePr(r.run_key) !== null).map((r) => r.run_key))];
-  if (prKeys.length === 0) return 0;
-  const terminal = new Set<string>();
-  for (let i = 0; i < prKeys.length; i += 500) {
-    const chunk = prKeys.slice(i, i + 500);
-    const found = await data
-      .open()
-      .query<{ pr_key: string }>(
-        `SELECT "pr_key" FROM "pull_requests" WHERE "pr_key" IN (${chunk.map(() => "?").join(",")}) AND "status" IN (${TERMINAL_PR_STATUSES.map(() => "?").join(",")})`,
-        [...chunk, ...TERMINAL_PR_STATUSES],
-      );
-    for (const r of found) terminal.add(r.pr_key);
-  }
-  let released = 0;
-  for (const row of rows) {
-    if (!terminal.has(row.run_key)) continue;
-    if ((await releaseRepoLock(data, engine, { repo: row.repo, runKey: row.run_key, processKey: row.process_key })).released) released++;
-  }
-  return released;
-}
-
 export async function sweepStrandedGraphLocks(data: DataLayer, engine: LockEngine | null): Promise<number> {
   const db = data.open();
   const rows = await db.query<{ repo: string; run_key: string; process_key: string | null }>(

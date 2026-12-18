@@ -432,3 +432,34 @@ test("lock sweep: a TERMINAL PR run's lock whose best-effort release failed is r
   assertEquals(lockState(raw, "o/r#2"), "released");
   assertEquals(lockState(raw, "o/r#3"), "held");
 });
+
+test("lock sweep: a settled child PR's retained PARENT-only hold (no PR-owned row) is reclaimed (issue #1364 review)", async () => {
+  const { data, raw, engine } = graphWorld();
+  feature(raw, "o/r#10", "running", "pf", "o/r#11");
+  pr(raw, "o/r#11", "merged");
+  feature(raw, "o/r#20", "running", "pg", "o/r#21");
+  pr(raw, "o/r#21", "waiting_review");
+  lockRow(raw, "o/r#10", "pf");
+  lockRow(raw, "o/r#20", "pg");
+  assertEquals(await sweepStrandedGraphLocks(data, engine), 1);
+  assertEquals(lockState(raw, "o/r#10"), "released");
+  assertEquals(lockState(raw, "o/r#20"), "held");
+});
+
+test("lock sweep: PR settledness is read from the canonical tracking view (projected abandoned, orphaned) (issue #1364 review)", async () => {
+  const { data, raw, engine } = graphWorld();
+  // The tracking VIEW projects a terminated instance as `abandoned` while the base row still reads active.
+  raw.exec(`DROP VIEW pull_requests__tracking`);
+  raw.exec(`CREATE VIEW pull_requests__tracking AS SELECT *, CASE WHEN process_key = 'dead' THEN 'abandoned' ELSE status END AS derived_status FROM pull_requests`);
+  pr(raw, "o/r#1", "waiting_review");
+  raw.exec(`UPDATE pull_requests SET process_key = 'dead' WHERE pr_key = 'o/r#1'`);
+  pr(raw, "o/r#2", "orphaned");
+  pr(raw, "o/r#3", "waiting_review");
+  lockRow(raw, "o/r#1", "p1");
+  lockRow(raw, "o/r#2", "p2");
+  lockRow(raw, "o/r#3", "p3");
+  assertEquals(await sweepStrandedGraphLocks(data, engine), 2);
+  assertEquals(lockState(raw, "o/r#1"), "released");
+  assertEquals(lockState(raw, "o/r#2"), "released");
+  assertEquals(lockState(raw, "o/r#3"), "held");
+});
