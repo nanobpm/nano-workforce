@@ -104,7 +104,7 @@ import {
 import { pollGithubTransientIncidents } from "./githubIncidentRevival.ts";
 import { githubFetch } from "./githubTransient.ts";
 import { flushGithubCalls, recordRateLimitSamples, rollupGithubUsage, withGithubStage } from "./githubUsage.ts";
-import { assessmentAcceptor, assessmentHeadFromQuestion, isAssessmentAccepted } from "./humanAssessment.ts";
+import { assessmentAcceptor, assessmentHeadFromQuestion, ESCALATION_CONTEXT_UNAVAILABLE_QUESTION, isAssessmentAccepted } from "./humanAssessment.ts";
 import { activeStatusesFor, derivedTrackingTable, trackingTargetFor } from "./instanceTracking.ts";
 import { refreshIntermittentTests } from "./intermittentTests.ts";
 import { escalatedForInstance, ISSUE_LABELLING_REVIEW_ELEMENT, issueLabellingDecisions, labellingReviewQuestion } from "./issueLabelling.ts";
@@ -135,6 +135,8 @@ import {
   loadMergeProtocol,
   loadMergeProtocolChecked,
   type MergeProtocol,
+  mergeProtocolWarnings,
+  refreshMergeProtocolDiagnostics,
 } from "./mergeProtocol.ts";
 import { laneOrderEdges, type PrLaneDecision, planPrLane, taskDependencyDepths } from "./mergeTrain.ts";
 import { featureEscalationsOrphanStore, pollOrphanPrSweep } from "./orphanPrSweep.ts";
@@ -2403,6 +2405,9 @@ export interface ActivePr {
     /** `waits-on` only: since when this PR has waited in `waiting_deps`. */
     waitingSince: string | null;
   }[];
+  /** The repo's merge-protocol descriptor warnings (issue #1293: invalid area/editAnywhere globs,
+   * ignored). Present only when non-empty. */
+  overlapPolicyWarnings?: string[];
 }
 
 /** Every tracked PR not in a terminal state (converged/abandoned), newest-updated first. Backs
@@ -2582,8 +2587,15 @@ export async function projectPrRows(
           waitingSince: o.waitingSince ?? null,
         };
       }),
+      ...policyWarningsField(p.repo),
     };
   });
+}
+
+/** `/status` field carrying the repo's descriptor warnings (#1293), only when there are any. */
+function policyWarningsField(repo: string): { overlapPolicyWarnings?: string[] } {
+  const w = mergeProtocolWarnings(repo);
+  return w.length > 0 ? { overlapPolicyWarnings: [...w] } : {};
 }
 
 /** `/status` overlay for an ORPHANED PR (issue #943): its loop instance ended (derived tracking edge
@@ -7158,8 +7170,12 @@ async function sweepOpenEscalationTasks(
       seen.add(userTaskKey);
       out.push({ userTaskKey, elementId, processInstanceKey: it.processInstanceKey == null ? "" : String(it.processInstanceKey), rootProcessInstanceKey: it.rootProcessInstanceKey == null ? "" : String(it.rootProcessInstanceKey), formKey: it.formKey == null ? "" : String(it.formKey) });
     }
-    if (items.length < limit) {
-      complete = true; // reached the last page: the open set is authoritative
+    // Only an EMPTY page proves the end (issue #940): an engine that clamps `page.limit` below the
+    // requested size returns a full-but-short page, and treating that as the last page silently
+    // truncated the open set while still reporting it COMPLETE — an open escalation past the clamp
+    // never reached `user_tasks`, and the complete-set delete gate even retired its row.
+    if (items.length === 0) {
+      complete = true; // reached the end: the open set is authoritative
       break;
     }
     from += items.length;
@@ -7458,19 +7474,14 @@ export async function pollTasklessPlanTermination(
  * a graph that ends normally would otherwise stay `running` forever). Generalises the `epic_phase`
  * derived-phase machinery to a graph whose element ids aren't known ahead of time: the parked-node
  * label is derived from the run row's stamped `human_labels` + the instance's live USER_TASK parks.
- * The parked node is read via `searchUserTasks({ state: "CREATED" })` rather than the unified
- * element-instance wait-state channel (`searchElementInstanceWaitStates({ waitStateType: "USER_TASK" })`,
- * S8, #542/nano-ide#473): the deployed engine's wait-state read model only accepts `JOB | MESSAGE`, so
- * a `USER_TASK` filter 422s on a live gateway, rejecting the whole `Promise.all` and skipping this pass's
- * reconciliation entirely (the parked label never updates and the COMPLETED → `done` transition this pass
- * OWNS never fires, leaving a finished graph `running` forever). `deriveDeliveryPhase` consumes only
- * `elementId` from the park rows, which `searchUserTasks` supplies the same way.
- * TODO(Magikcraft/nano-bpm#1042): re-fold onto `searchElementInstanceWaitStates({ waitStateType:
- * "USER_TASK" })` once the engine projects `USER_TASK` wait states and that engine is deployed.
+ * The parked node is read from the unified element-instance wait-state channel
+ * (`searchElementInstanceWaitStates({ waitStateType: "USER_TASK" })`, S8, #542/nano-ide#473) — the
+ * Zeebe-parity source of truth now that the engine projects USER_TASK wait states (Magikcraft/nano-bpm#1042;
+ * #596 reverts the #594 interim `searchUserTasks` fallback). `deriveDeliveryPhase` consumes only `elementId`.
  * Scoped to `running` rows (an `awaiting-approval` run has no instance yet), so it stays O(in-flight). */
 export async function pollDeliveryGraphPhase(
   data: DataLayer,
-  engine: Pick<EngineClient, "searchProcessInstances" | "searchUserTasks" | "searchVariables" | "cancelInstance">,
+  engine: Pick<EngineClient, "searchProcessInstances" | "searchElementInstanceWaitStates" | "searchVariables" | "cancelInstance">,
 ) {
   for (const run of await deliveryGraphRuns(data).find({ status: "running" })) {
     if (!run.process_key) {
@@ -7526,7 +7537,7 @@ export async function pollDeliveryGraphPhase(
     try {
       const [snapshots, parks] = await Promise.all([
         engine.searchProcessInstances({ processInstanceKeys: [processKey] }),
-        engine.searchUserTasks({ processInstanceKey: processKey, state: "CREATED" }),
+        engine.searchElementInstanceWaitStates({ processInstanceKey: processKey, waitStateType: "USER_TASK" }),
       ]);
       const state = snapshots.find((s) => String(s.processInstanceKey) === processKey)?.state ?? null;
       const projection = deriveDeliveryPhase(state, parks, parseHumanLabels(run.human_labels));
@@ -7675,6 +7686,48 @@ export async function pollUserTasks(
     [ISSUE_LABELLING_REVIEW_ELEMENT]: "triage",
   };
 
+  // PR subject recovery for an instance NO row tracks (issue #940): a PR's `process_key` names only ONE
+  // loop instance at a time, but a merge-loop can still be parked on `wait-merge-answer` after the row was
+  // re-pointed (a reconverge hand-back, a re-submit, a repeated `startMerge`). Keyed by the instance, that
+  // task fell back to `subject_key = processInstanceKey`, so it was missing from `/app/api/escalations`
+  // and from `/status` `openEscalation` while the row read `escalated`. Every review/merge-loop instance
+  // is seeded with its `prKey`, so recover the subject from that variable — the PR's ONE canonical key.
+  const prSubjectByPrKey = new Map<string, Subject>();
+  for (const pr of await prs(data).all()) {
+    prSubjectByPrKey.set(pr.pr_key, { type: "pr", key: pr.pr_key, title: pr.title, url: pr.url });
+  }
+  // Recovery is keyed on the OWNING instance, never on the PR alone: a PR can carry several open
+  // escalations from different (replaced) loop instances, so an old parked task must read ITS OWN
+  // escalation (the instance's seeded `escalationId`), never the PR's newest one — otherwise it could
+  // surface (and, via an accepted assessment marker, auto-complete on) a replacement instance's question.
+  const recoveredByInstance = new Map<string, { prKey: string | null; escalationId: number | null }>();
+  const recoveredEscalationIdByInstance = new Map<string, number | null>();
+  const prSubjectFromInstanceVars = async (elementId: string, processInstanceKey: string): Promise<Subject | undefined> => {
+    if (DEFAULT_SUBJECT_TYPE[elementId] !== "pr" || !processInstanceKey) return undefined;
+    if (typeof engine.searchVariables !== "function") return undefined;
+    let rec = recoveredByInstance.get(processInstanceKey);
+    if (rec === undefined) {
+      rec = { prKey: null, escalationId: null };
+      try {
+        for (const name of ["prKey", "escalationId"]) {
+          const rows = await engine.searchVariables({ processInstanceKey, scopeKey: processInstanceKey, name });
+          for (const row of rows) {
+            if (row.name !== name || String(row.scopeKey) !== processInstanceKey) continue;
+            const v: unknown = JSON.parse(row.value);
+            if (name === "prKey" && typeof v === "string" && v.trim() !== "") rec.prKey = v.trim();
+            if (name === "escalationId" && typeof v === "number" && Number.isInteger(v)) rec.escalationId = v;
+          }
+        }
+      } catch (err) {
+        console.error(`[poller] PR subject recovery (${processInstanceKey}): ${err}`);
+      }
+      recoveredByInstance.set(processInstanceKey, rec);
+    }
+    if (rec.prKey === null) return undefined;
+    recoveredEscalationIdByInstance.set(processInstanceKey, rec.escalationId);
+    return prSubjectByPrKey.get(rec.prKey) ?? { type: "pr", key: rec.prKey, title: null, url: null };
+  };
+
   // The SINGLE enrichment derivation both discovery paths feed: resolve one open escalation task (by
   // element + the instance it parks on) into its desired-row context, enriching from its subject row
   // when the instance is tracked or a per-kind fallback when it is orphaned. Returns `null` for a
@@ -7689,7 +7742,10 @@ export async function pollUserTasks(
   const contextFor = async (elementId: string, userTaskKey: string, processInstanceKey: string, rootProcessInstanceKey: string, formKey: string): Promise<UserTaskContext | null> => {
     if (userTaskKindLabel(elementId) === undefined) return null;
     const root = rootProcessInstanceKey.trim();
-    const subj = subjectByInstance.get(processInstanceKey) ?? (root && root !== processInstanceKey ? subjectByInstance.get(root) : undefined);
+    const subj =
+      subjectByInstance.get(processInstanceKey) ??
+      (root && root !== processInstanceKey ? subjectByInstance.get(root) : undefined) ??
+      (await prSubjectFromInstanceVars(elementId, processInstanceKey));
     // Orphaned-task fallback: the kind implies its aggregate even when no subject row references the
     // instance. A delivery-human node's id is inlined (`delivery-human-task__<node>`), so its bucket is
     // derived from the predicate rather than the static per-element table.
@@ -7729,7 +7785,16 @@ export async function pollUserTasks(
         break;
       case PR_WAIT_ANSWER_ELEMENT:
       case PR_WAIT_MERGE_ANSWER_ELEMENT:
-        question = latestOpenEscalationQuestion(await prEscalations(data).find({ pr_key: subjectKey, status: "open" }));
+        if (recoveredEscalationIdByInstance.has(processInstanceKey)) {
+          // A recovered (untracked) instance reads ONLY its own escalation; on a missing/mismatched id the
+          // question is the explicit unavailable marker, so no steward/automated completer can take it.
+          const ownId = recoveredEscalationIdByInstance.get(processInstanceKey);
+          const own = ownId == null ? [] : (await prEscalations(data).find({ pr_key: subjectKey, status: "open" })).filter((r) => r.id === ownId);
+          // An unidentifiable owner is EXPLICITLY unavailable (not null): it keeps the task human-only.
+          question = latestOpenEscalationQuestion(own) ?? ESCALATION_CONTEXT_UNAVAILABLE_QUESTION;
+        } else {
+          question = latestOpenEscalationQuestion(await prEscalations(data).find({ pr_key: subjectKey, status: "open" }));
+        }
         break;
       case FRICTION_SUMMARY_ELEMENT:
         question = subj?.frictionSummary ?? null;
@@ -8481,6 +8546,12 @@ async function pollOncePass(
     await prefetchPrSnapshots(trackedPrRefs(data), token);
     await withGithubStage("reviews", () => pollReviews(data, engine, token));
     await withGithubStage("merges", () => pollMerges(data, engine, token, engineRest));
+    await withGithubStage("merge-protocol-diagnostics", () =>
+      refreshMergeProtocolDiagnostics(
+        trackedPrRefs(data).map((r) => r.repo),
+        (repo) => loadMergeProtocolChecked(repo, token),
+      ),
+    );
   }
   await pollWaitGate(data);
   if (github) {

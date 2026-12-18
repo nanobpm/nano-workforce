@@ -26,7 +26,7 @@ import { invalidateAdjudication, invalidateAdjudicationByCompletion } from "./ad
 import { CONFORMANCE_ESCALATION_ELEMENT } from "./conformance.ts";
 import { DELIVERY_HUMAN_ELEMENT, ESCALATION_FORM, GENERIC_HUMAN_FORM, isDeliveryEscalationTwin, isDeliveryHumanElement, isDeliveryQueueEscalationTwin, isDeliveryWaitEscalationTwin } from "./deliveryHuman.ts";
 import { FRICTION_SUMMARY_ELEMENT, FRICTION_SUMMARY_FORM } from "./friction.ts";
-import { assessmentHeadFromQuestion } from "./humanAssessment.ts";
+import { assessmentHeadFromQuestion, isEscalationContextUnavailable } from "./humanAssessment.ts";
 import { ISSUE_LABELLING_REVIEW_ELEMENT } from "./issueLabelling.ts";
 import { withMergePolicyLock } from "./mergePolicyLock.ts";
 import { mayAutoReplayAdjudication } from "./scopeDecision.ts";
@@ -737,7 +737,8 @@ async function refuseAutomatedAssessment(
   // Fail CLOSED while neither the task's projection nor a caller-derived question is available: an
   // unknown question may be a human-only assessment.
   const question = row ? (row.question ?? null) : knownQuestion;
-  if (question === undefined) return `${elementId}: task question not yet projected — refusing automated completion`;
+  if (question === undefined || question === null) return `${elementId}: task question unavailable — refusing automated completion`;
+  if (isEscalationContextUnavailable(question)) return `${elementId}: owning escalation context unavailable — refusing automated completion`;
   return assessmentHeadFromQuestion(question) !== null
     ? `${elementId}: a human assessment of a "Needs a closer look" verdict is human-only`
     : null;

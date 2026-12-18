@@ -2,7 +2,7 @@
 // echo always equals what the engine instance carries.
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
-import { customInstructionsWarnings, deriveEffectiveSettings, reconcileAdoption } from "./effectiveSettings.ts";
+import { customInstructionsWarnings, deriveEffectiveSettings, maxRoundsClampWarnings, reconcileAdoption } from "./effectiveSettings.ts";
 
 test("deriveEffectiveSettings: reads every setting from the seeded variables", () => {
   const eff = deriveEffectiveSettings({
@@ -137,4 +137,26 @@ test("reconcileAdoption: discarded dependency references are ignored with a reas
   assertEquals(mixed.ignored.map((a) => a.field), ["dependsOn"]);
   const none = reconcileAdoption({ dependsOn: [] }, { before: snap, after: snap, dependsOnBefore: [], dependsOnAfter: [] });
   assertEquals(none.unchanged, ["dependsOn"]);
+});
+
+test("reconcileAdoption: a clamped maxRounds is reported as ignored with the clamp, never folded into unchanged (issue #1426)", () => {
+  const base = { autoMerge: true, autoResolveEscalations: false, hasCustomInstructions: false, customInstructionsLength: 0 };
+  const live = { ...base, maxRounds: 100, maxRoundsSource: "explicit" as const };
+  const r = reconcileAdoption({ maxRounds: 100, maxRoundsRequested: 500 }, { before: live, after: live, dependsOnBefore: [], dependsOnAfter: [] });
+  assertEquals(r.unchanged, []);
+  assertEquals(r.ignored.map((i) => i.field), ["maxRounds"]);
+  assertEquals(/requested 500 was clamped to 100/.test(r.ignored[0]?.reason ?? ""), true);
+  assertEquals(maxRoundsClampWarnings(500, 100), ["maxRounds 500 was clamped to 100"]);
+  assertEquals(maxRoundsClampWarnings(5, 5), []);
+  assertEquals(maxRoundsClampWarnings(undefined, 20), []);
+});
+
+test("reconcileAdoption: discarded dependency references are listed as ignored with their reasons (issue #1426)", () => {
+  const s = { autoMerge: true, autoResolveEscalations: false, hasCustomInstructions: false, customInstructionsLength: 0, maxRounds: 20, maxRoundsSource: "explicit" as const };
+  const r = reconcileAdoption(
+    { dependsOn: ["junk", "o/r#2"] },
+    { before: s, after: s, dependsOnBefore: [], dependsOnAfter: ["o/r#2"], dependsOnDiscarded: [{ ref: "junk", reason: "not a PR reference" }] },
+  );
+  assertEquals(r.applied.map((a) => a.field), ["dependsOn"]);
+  assertEquals(r.ignored, [{ field: "dependsOn", reason: 'discarded "junk" (not a PR reference)' }]);
 });

@@ -442,7 +442,8 @@ type FetchFn = (input: string, init?: RequestInit) => Promise<Response>;
 
 /** `RequestInit` plus the REQUIRED call-site label (issue #1345 — no default, so a new reader cannot go
  * unattributed). */
-export type GithubFetchInit = RequestInit & { readonly site: string };
+/** `deadlineMs` overrides the default cancellable deadline (issue #1406); it never disables it. */
+export type GithubFetchInit = RequestInit & { readonly site: string; readonly deadlineMs?: number };
 
 /** Record one token-transport call for quota attribution (issue #1345). Cost: a GraphQL response's
  * `rateLimit { cost }` when nwf selected it; else the pool's `x-ratelimit-used` delta; a 304 replay is
@@ -500,11 +501,21 @@ function graphqlRateLimited(text: string): boolean {
   }
 }
 
+/** The default cancellable deadline for EVERY GitHub transport call (issue #1406): a `gh` subprocess
+ * is killed and a token-transport fetch is aborted after this long unless the caller passes its own
+ * bound. Without it a stalled request or hung `gh` blocks the self-scheduling poller forever. */
+export const GITHUB_CALL_DEADLINE_MS = 120_000;
+
+/** A gh/fetch deadline: the caller's positive bound, else the default (never "no deadline"). */
+export function githubDeadlineMs(timeoutMs: number | undefined): number {
+  return timeoutMs !== undefined && timeoutMs > 0 ? timeoutMs : GITHUB_CALL_DEADLINE_MS;
+}
+
 /** The ONE token-transport fetch for api.github.com: records quota from every response and serves
  * GETs through an ETag conditional-request cache (a 304 replays the cached body and costs no primary
  * rate-limit request). The cache is keyed by URL + authorization so two tokens never share bodies. */
 export async function githubFetch(url: string, opts: GithubFetchInit, fetchImpl: FetchFn = fetch): Promise<Response> {
-  const { site: rawSite, ...init } = opts ?? { site: "" };
+  const { site: rawSite, deadlineMs, ...init } = opts ?? { site: "" };
   const site = requireSite(rawSite);
   const started = Date.now();
   const method = (init.method ?? "GET").toUpperCase();
@@ -515,7 +526,11 @@ export async function githubFetch(url: string, opts: GithubFetchInit, fetchImpl:
   if (cached) headers.set("if-none-match", cached.etag);
   let r: Response;
   try {
-    r = await fetchImpl(url, { ...init, headers });
+    // A read with no caller signal gets the default cancellable deadline (issue #1406), so no
+    // token-transport read can hang forever. A caller's own signal (a per-walk budget shared by every
+    // page) is passed through verbatim.
+    const signal = init.signal ?? AbortSignal.timeout(githubDeadlineMs(deadlineMs));
+    r = await fetchImpl(url, { ...init, headers, signal });
   } catch (err) {
     recordGithubCall({ ts: new Date(started).toISOString(), site: attributedSite(site), pool: urlPool(url, null), transport: "token", status: null, rateLimited: false, cost: null, durationMs: Date.now() - started });
     throw new GithubReadError(`github fetch failed: ${errorText(err)}`, {
