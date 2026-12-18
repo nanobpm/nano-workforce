@@ -21,6 +21,7 @@
 
 import { createHash } from "node:crypto";
 import type { AgentHistoryRecord, AgentInstanceSummary, DataLayer, EngineClient } from "@nanobpm/urban";
+import { paginate } from "@nanobpm/urban";
 import { publicBaseUrl } from "./blackboard.ts";
 import { readEnvOr } from "./contracts.ts";
 import { runGh, useGh } from "./github.ts";
@@ -959,8 +960,9 @@ function openFindingLines(issues: readonly FrictionIssue[]): string[] {
   return issues.map((i) => `#${i.number} [${parseFingerprintMarker(i.body) ?? "no-fingerprint"}] ${i.title}`);
 }
 
-/** The engine seam's searches read ONE server page (no paging through the Urban adapter yet —
- *  follow-up #1076). A result that fills a page may have been truncated: say so loudly. */
+/** `searchJobs`/`searchIncidents` still read ONE server page (the Urban adapter pages only the
+ *  agent-instance/history searches so far). A result that fills a page may have been truncated:
+ *  say so loudly (follow-up #1460). Agent instances are paged fully — see {@link listAllAgentInstances}. */
 export const ENGINE_DEFAULT_PAGE_SIZE = 100;
 function warnIfFullPage(log: CollectDeps["log"], what: string, n: number): void {
   if (n >= ENGINE_DEFAULT_PAGE_SIZE) {
@@ -999,6 +1001,22 @@ export function recordedSignalIds(data: DataLayer, ids: readonly string[]): Set<
 /** Collect one sweep window. Idempotent: a retried job with the same `sweepKey` returns the stored
  *  result without re-reading; a failure before the commit leaves the watermark untouched (the window
  *  is re-swept next time); a concurrent sweep that loses the watermark CAS persists nothing. */
+/** Page size for the agent-instance read. */
+export const AGENT_INSTANCE_PAGE_SIZE = 100;
+
+/** Every agent instance, read through the Urban paged seam (`searchAgentInstancesPage` +
+ *  `paginate`, issue #1076) so a busy engine's runs beyond the first server page are never silently
+ *  dropped. De-duplicated by `agentInstanceKey` so a page-boundary overlap never double-counts. */
+export async function listAllAgentInstances(engine: Pick<EngineClient, "searchAgentInstancesPage">): Promise<AgentInstanceSummary[]> {
+  const byKey = new Map<string, AgentInstanceSummary>();
+  for await (const run of paginate((page) => engine.searchAgentInstancesPage({ page: page ?? { limit: AGENT_INSTANCE_PAGE_SIZE } }), {
+    limit: AGENT_INSTANCE_PAGE_SIZE,
+  })) {
+    byKey.set(run.agentInstanceKey, run);
+  }
+  return [...byKey.values()];
+}
+
 export async function collectFriction(deps: CollectDeps): Promise<CollectResult> {
   const { data, engine, sweepKey, config } = deps;
   const existing = await frictionSweeps(data).get(sweepKey);
@@ -1023,8 +1041,7 @@ export async function collectFriction(deps: CollectDeps): Promise<CollectResult>
   const signals: FrictionSignal[] = [];
   const runs: RunSummary[] = [];
   const budget = historyBudget(deps.historyByteCap);
-  const allRuns = await engine.searchAgentInstances();
-  warnIfFullPage(deps.log, "agent instances", allRuns.length);
+  const allRuns = await listAllAgentInstances(engine);
   // Read every run in (readStart, windowEnd] that the per-run ledger (`friction_swept_runs`) does not
   // already hold, OLDEST-FIRST. Already-swept runs cost no budget (no overlap starvation), and a
   // late-visible overlap run or a timestamp tie left unread by the byte cap stays a candidate: it is
