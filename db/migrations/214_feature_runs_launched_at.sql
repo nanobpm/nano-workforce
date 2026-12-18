@@ -1,4 +1,4 @@
--- 212_feature_runs_launched_at.sql — issue #1259: a durable launch stamp for feature runs.
+-- 214_feature_runs_launched_at.sql — issue #1259: a durable launch stamp for feature runs.
 --
 -- `updated_at` is rewritten by non-launch writes (an operator dismissal stamps it), so follow-up
 -- launch recovery could not tell a run launched after a dispatch claim from an older run dismissed
