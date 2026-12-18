@@ -139,7 +139,7 @@ import {
   refreshMergeProtocolDiagnostics,
 } from "./mergeProtocol.ts";
 import { laneOrderEdges, type PrLaneDecision, planPrLane, taskDependencyDepths } from "./mergeTrain.ts";
-import { featureEscalationsOrphanStore, pollOrphanPrSweep } from "./orphanPrSweep.ts";
+import { clearPrRelease, featureEscalationsOrphanStore, ingestLeaveAnswers, pollOrphanPrSweep, shouldClearReleaseOnSubmit, sqlPrReleaseStore } from "./orphanPrSweep.ts";
 import { DEFAULT_OVERLAP_POLICY, type OverlapPolicy } from "./overlapPolicy.ts";
 import {
   admitPlan,
@@ -1442,10 +1442,25 @@ export async function submitPr(
    *  releases a durable merge hold. Automated callers (delivery connector, slice converge, adopt…)
    *  pass their INHERITED intent, which must never restore `merge_requested = 1`. */
   releaseHold = false,
+  /** Issue #1379: `false` ONLY for automatic orphan adoption — an unattended enrollment must never write
+   *  a convergence cutoff that would void an operator's `leave:` answer recorded around it. */
+  clearRelease = true,
 ) {
   return withPrSubmitLock(parsed.prKey, async () => {
     try {
-      return await submitPrCritical(data, engine, parsed, dependsOn, maxRoundsArg, convergeOnly, rootRequestKey, humanApproval, autoResolveEscalations, autoMerge, handoffFrom, headShaOverride, customInstructions, agentSla, releaseHold);
+      const result = await submitPrCritical(data, engine, parsed, dependsOn, maxRoundsArg, convergeOnly, rootRequestKey, humanApproval, autoResolveEscalations, autoMerge, handoffFrom, headShaOverride, customInstructions, agentSla, releaseHold);
+      // Issue #1379: converging a PR re-enters it into nwf, clearing any deliberate `released` mark.
+      // Best-effort: the loop is already live (a live loop is never an orphan), so a failed clear only
+      // risks hiding a LATER accidental loss of this PR — log it rather than fail a started loop.
+      // Only an actual enrollment or a deliberate public submission re-enters it: an internal hand-off
+      // that no-ops (`alreadyRunning`, e.g. a stale `pr.reconverge` against a settled row) must not
+      // erase an operator's `leave:` decision.
+      try {
+        if (clearRelease && shouldClearReleaseOnSubmit(handoffFrom, result)) await clearPrRelease(data.open(), parsed.prKey);
+      } catch (err) {
+        console.error(`[submit] ${parsed.prKey} clear released mark: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      return result;
     } finally {
       enrollingByRepo.get(parsed.repo)?.delete(parsed.prKey);
     }
@@ -8313,18 +8328,32 @@ export async function pollFrictionSweep(_data: DataLayer, engine: EngineClient) 
 /** The unmanaged-PR scan's view of one repo's tracked PRs (issue #1223): `managed` = a row whose loop
  *  is live (active, not orphaned) or finished-but-kept (`converged` — handed to a human merge);
  *  `known` = ANY row this app ever tracked (abandoned/orphaned → the open PR is `orphaned`). */
+/** The process keys an operator cancel committed — the ONE read both the tracked index and the
+ *  in-lock automatic-adoption recheck use (issue #1379), so the two admission checks cannot drift. */
+async function committedCancellationKeys(data: DataLayer): Promise<Set<string>> {
+  return new Set(
+    (await data.open().query<{ k: string | null }>(`SELECT process_key AS k FROM run_cancellations WHERE committed = 1`)).map((r) => String(r.k)),
+  );
+}
+
 export async function unmanagedTrackedIndex(data: DataLayer, repo: string): Promise<TrackedIndex> {
   // Case-insensitive (GitHub repo names are): a loop submitted as `acme/app#42` must index the
   // watched `Acme/App`'s PR, incl. historical mixed-case rows. Keys are `identityOf` form.
   const managed = new Set<string>();
   const known = new Set<string>();
   const want = identityOf(repo);
+  // Issue #1379: deliberately removed PRs (a `leave:` release or a committed operator cancel) are
+  // never auto-adopted — only an explicit operator re-entry clears that decision.
+  // Fold any not-yet-ingested `leave:` answer first, so a pending answer is honoured here too.
+  const released = new Set([...(await ingestLeaveAnswers(sqlPrReleaseStore(data.open())))].map(identityOf));
+  const cancelled = await committedCancellationKeys(data);
   for (const p of await prsTracking(data).find({})) {
     if (identityOf(p.repo) !== want) continue;
     known.add(identityOf(p.pr_key));
     if (isManagedPrRow(p)) managed.add(identityOf(p.pr_key));
+    else if (p.process_key != null && cancelled.has(String(p.process_key))) released.add(identityOf(p.pr_key));
   }
-  return { managed, known };
+  return { managed, known, released };
 }
 
 /** Whether a tracked row has a LIVE loop driving it (issue #1223). Defined POSITIVELY — the derived
@@ -8412,6 +8441,9 @@ export async function adoptUnmanagedPr(
   autoMerge: boolean | undefined,
   readHead: AdoptHeadReader = defaultAdoptHeadReader,
   readMerged: AdoptMergedReader = defaultAdoptMergedReader,
+  /** Issue #1379: `true` for the poller's unattended auto-adoption — it re-checks operator releases
+   *  under the enrollment lock (after the head preflight) and never clears a release. */
+  automatic = false,
 ) {
   // Fork PRs are unsupported by the loop: fail BEFORE enrollment and keep the unmanaged row listed.
   await assertAdoptableHead(requested.repo, requested.number, readHead);
@@ -8423,12 +8455,21 @@ export async function adoptUnmanagedPr(
   const result = await withKeyLock(autoAcceptPolicyLockKey(requested.prKey), async () => {
     const existingKey = (await prsTracking(data).find({})).find((p) => identityOf(p.pr_key) === want)?.pr_key;
     parsed = (existingKey && existingKey !== requested.prKey && parsePr(existingKey)) || requested;
+    // Issue #1379: a `leave:` answer recorded during the preflight/lock waits still wins (fail the
+    // adoption so the caller keeps the unmanaged row listed for a manual Adopt).
+    if (automatic && (await ingestLeaveAnswers(sqlPrReleaseStore(data.open()))).has(identityOf(parsed.prKey))) {
+      throw new Error(`${parsed.prKey} was released by an operator leave answer; not auto-adopting`);
+    }
     const confirm = () => readMerged(parsed.repo, parsed.number);
     const row = await prsTracking(data).get(parsed.prKey);
+    // Likewise an operator cancel committed during the waits: never replace a cancelled loop's key.
+    if (automatic && row && !isManagedPrRow(row) && row.process_key != null && (await committedCancellationKeys(data)).has(String(row.process_key))) {
+      throw new Error(`${parsed.prKey} was cancelled by an operator; not auto-adopting`);
+    }
     if (await adoptionSettled(row, confirm)) return { prKey: parsed.prKey, alreadyRunning: true as const };
     // Reaching here with a `merged` row means GitHub confirmed it NOT merged: reconcile the audit too.
     if (row?.derived_status === "merged") await retireContradictedMergeAudit(data, parsed.prKey);
-    const r = await submitPr(data, engine, parsed, [], MAX_ROUNDS, false, null, false, false, autoMerge);
+    const r = await submitPr(data, engine, parsed, [], MAX_ROUNDS, false, null, false, false, autoMerge, null, null, null, null, false, !automatic);
     if (!("alreadyRunning" in r && r.alreadyRunning === true)) await clearAutoAcceptPolicy(data, parsed.prKey);
     return r;
   });
@@ -8452,7 +8493,9 @@ export async function pollUnmanagedPrs(data: DataLayer, engine: EngineClient, op
       adopt: async (prKey, autoMerge) => {
         const parsed = parsePr(prKey);
         if (!parsed) throw new Error(`unparseable PR key ${prKey}`);
-        return adoptUnmanagedPr(data, engine, parsed, autoMerge);
+        // Issue #1379: automatic — re-checks releases under the enrollment lock and THROWS when a
+        // `leave:` answer won, so scanUnmanagedPrs keeps the row listed instead of treating it as adopted.
+        return adoptUnmanagedPr(data, engine, parsed, autoMerge, defaultAdoptHeadReader, defaultAdoptMergedReader, true);
       },
     });
   } catch (err) {
@@ -8486,17 +8529,28 @@ async function pollGithubFollowUps(data: DataLayer, engine: EngineClient, token:
   // Issue #1221: the orphan-PR sweep — open nwf PRs no live loop owns raise ONE escalation (throttled).
   try {
     await pollOrphanPrSweep(
-      async () =>
-        (await prsTracking(data).all()).map((r) => ({
+      async () => {
+        // Issue #1379: a loop ended by a COMMITTED operator cancel is a deliberate removal.
+        const cancelled = new Set(
+          (
+            await data
+              .open()
+              .query<{ k: string | null }>(`SELECT process_key AS k FROM run_cancellations WHERE committed = 1`)
+          ).map((r) => String(r.k)),
+        );
+        return (await prsTracking(data).all()).map((r) => ({
           pr_key: String(r.pr_key),
           derived_status: String(r.derived_status ?? ""),
           repo: String(r.repo ?? ""),
-        })),
+          operator_cancelled: r.process_key != null && cancelled.has(String(r.process_key)),
+        }));
+      },
       engine,
       featureEscalationsOrphanStore(featureEscalations(data)),
       token,
       ESCALATION_SLA_TIMEOUT,
       {
+        releases: sqlPrReleaseStore(data.open()),
         readLinkedPrKeys: async () =>
           (
             await data
