@@ -208,6 +208,30 @@ test("issue #1375: a parked feature shows its readiness bound and a wait label",
   assertEquals(released.body.settings.readinessTimeout, "P3D");
 });
 
+test("issue #1375: the wait label's bound comes from the unmet probes, not a finished longer probe", async () => {
+  const slow = { kind: "command", target: issueStateCommand("o/a", 1), match: { stdoutIncludes: "closed" } };
+  const fast = { kind: "http", target: "https://host.example/health", poll: { timeoutMs: 60000 } };
+  const app = memApp(
+    { feature_runs: [feature()] },
+    PKS,
+    [
+      { name: "readinessProbes", processInstanceKey: "proc-f", scopeKey: "proc-f", value: JSON.stringify([slow, fast]) },
+      { name: "probeTimeout", processInstanceKey: "proc-f", scopeKey: "proc-f", value: JSON.stringify("P3D") },
+      // The P3D probe's child finished; only the 60 s HTTP probe's child is still parked.
+      { name: "probe", processInstanceKey: "proc-f", scopeKey: "child-a", value: JSON.stringify(slow) },
+      { name: "probe", processInstanceKey: "proc-f", scopeKey: "child-b", value: JSON.stringify(fast) },
+    ],
+    [
+      { processInstanceKey: "proc-f", elementId: "readiness-preflight", state: "ACTIVE", elementInstanceKey: "body" },
+      { processInstanceKey: "proc-f", elementId: "readiness-preflight", state: "ACTIVE", elementInstanceKey: "child-b" },
+    ],
+  );
+  const res = (await handler(input("o/r#5"), app)) as Row;
+  assertEquals(res.body.settings.readinessTimeout, "P3D");
+  assertEquals(res.body.waitingOn.length, 1);
+  assertEquals(String(res.body.waitLabel).endsWith("· times out after 1m"), true);
+});
+
 test("issue #1147: a partially completed preflight reports only the probes still unmet", async () => {
   const a = { kind: "command", target: issueStateCommand("o/a", 1), match: { stdoutIncludes: "closed" } };
   const b = { kind: "command", target: issueStateCommand("o/b", 2), match: { stdoutIncludes: "closed" } };

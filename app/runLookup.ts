@@ -20,6 +20,7 @@ import { isFeatureDismissableTerminal } from "./featureReadModel.ts";
 import { PLAN_TERMINAL_STATUSES, plansTracking, planTasks } from "./plan.ts";
 import { parsePr } from "./prParse.ts";
 import { PR_TERMINAL_STATUSES } from "./pullRequestReadModel.ts";
+import { msToIsoDuration } from "./readiness.ts";
 import { isoDurationToMs } from "./reviewWait.ts";
 import { effectiveTerminalStatus, RUN_TERMINAL_STATUS, readRunCancellation } from "./runTerminal.ts";
 import {
@@ -133,6 +134,22 @@ export function readinessWaitLabel(waitingOn: readonly string[] | null, timeout:
   const base = `waiting on ${waitingOn.join(", ")}`;
   if (!timeout) return base;
   return `${base} · times out after ${humanizeMs(isoDurationToMs(timeout, timeout))}`;
+}
+
+/** The time-out bound for the wait label: the longest of the UNMET probes' own stamped
+ *  `poll.timeoutMs` (each preflight child's timer uses its own bound — feature.bpmn), falling back to
+ *  the run-level aggregate when any unmet probe is unstamped or the unmet set is unknown. Keeps a
+ *  finished P3D probe from labelling a remaining 60 s probe as timing out in 3 days. */
+export function unmetWaitTimeout(unmet: readonly unknown[] | null, aggregate: string | null): string | null {
+  if (!unmet || unmet.length === 0) return aggregate;
+  let max = 0;
+  for (const p of unmet) {
+    const poll = p && typeof p === "object" && "poll" in p ? p.poll : undefined;
+    const ms = poll && typeof poll === "object" && "timeoutMs" in poll ? poll.timeoutMs : undefined;
+    if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 1) return aggregate;
+    max = Math.max(max, ms);
+  }
+  return msToIsoDuration(Math.trunc(max));
 }
 
 /** The feature preflight subprocess (feature.bpmn) a gated run parks in until every readiness probe is green. */
@@ -437,7 +454,7 @@ export async function lookupRun(data: DataLayer, engine: Engine | undefined, key
         hasCustomInstructions: typeof feature.custom_instructions === "string" && feature.custom_instructions !== "",
       },
       waitingOn,
-      waitLabel: readinessWaitLabel(waitingOn, readinessTimeout),
+      waitLabel: readinessWaitLabel(waitingOn, unmetWaitTimeout(unmet, readinessTimeout)),
       processInstanceKey: feature.process_key ?? null,
       processInstanceKeys: feature.process_key ? [feature.process_key] : [],
       // While implementing, the lease lives on the agent job, not a tracked row; once the PR is in
