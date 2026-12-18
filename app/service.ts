@@ -212,7 +212,7 @@ import { getRunAgentSla, recordRunAgentSla } from "./runAgentSla.ts";
 import { serialTx } from "./serialTx.ts";
 import { currentTriageGithub, pollTriageReplies, TRIAGE_REVIEW_ELEMENT, triageReviewQuestion, triageRuns } from "./triage.ts";
 import { trialMergeAudits } from "./trialMerge.ts";
-import { deleteUnmanagedRow, identityOf, scanUnmanagedPrs, type TrackedIndex } from "./unmanagedPrs.ts";
+import { deleteUnmanagedRows, identityOf, scanUnmanagedPrs, type TrackedIndex } from "./unmanagedPrs.ts";
 import {
   buildUserTaskRow,
   HUMAN_ESCALATION_ELEMENT,
@@ -8370,8 +8370,7 @@ export async function adoptUnmanagedPr(
   // Post-submit: a row a fresh loop now owns is managed; a still-`merged` row (submit no-op) is
   // re-confirmed against GitHub so an open PR is never dropped from the list without a loop.
   if (await adoptionSettled(await prsTracking(data).get(parsed.prKey), () => readMerged(parsed.repo, parsed.number))) {
-    await deleteUnmanagedRow(data.open(), parsed.prKey);
-    if (requested.prKey !== parsed.prKey) await deleteUnmanagedRow(data.open(), requested.prKey);
+    await deleteUnmanagedRows(data.open(), [parsed.prKey, requested.prKey]);
   }
   return result;
 }
