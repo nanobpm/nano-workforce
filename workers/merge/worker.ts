@@ -35,6 +35,7 @@ import {
   enqueueViaComment,
   fetchBranchHead,
   fetchDraftHold,
+  fetchIsDraft,
   fetchLatestCopilotReview,
   fetchPrHead,
   fetchPrState,
@@ -188,7 +189,9 @@ export function makeHandler(deps: {
   const readDraftHold = deps.readDraftHold ?? ((r: string, n: number, signal?: AbortSignal) => fetchDraftHold(r, n, process.env.GITHUB_TOKEN ?? "", undefined, signal));
   const readIsDraft =
     deps.readIsDraft ??
-    (async (r: string, n: number) => (await fetchPrState(r, n, process.env.GITHUB_TOKEN ?? ""))?.isDraft ?? null);
+    // Cancellable (issue #1430): the bounded caller's signal reaches the transport, so an abandoned
+    // read never keeps running after the dependency lock is released.
+    ((r: string, n: number, signal?: AbortSignal) => fetchIsDraft(r, n, process.env.GITHUB_TOKEN ?? "", undefined, signal));
   const holdBudgetMs = deps.holdReadBudgetMs ?? HOLD_READ_BUDGET_MS;
   const readThreads = deps.readThreads ?? defaultReadThreads;
   const readComments = deps.readComments ?? defaultReadComments;
@@ -780,7 +783,9 @@ export function makeHandler(deps: {
                 findPostedCommand(
                   await boundedRead(
                     (signal) => readComments(repo, prNumber, signal),
-                    Math.min(confirmBoundMs, postPhaseDeadline - clock()),
+                    // Capped by the lock I/O budget too (PR #1515 review): a stalled scan must not hold
+                    // the dependency lock for the whole confirmation window.
+                    Math.min(lockIoMs, confirmBoundMs, postPhaseDeadline - clock()),
                   ),
                   comment,
                   postedAt,

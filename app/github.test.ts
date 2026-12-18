@@ -3,7 +3,7 @@
 // the merge-exclusion graph. Force the token transport and stub `globalThis.fetch`.
 import { test } from "node:test";
 import { assert, assertEquals, assertRejects, assertStringIncludes } from "#test-assert";
-import { BaseBranchMustExistError, cancelPendingAutoMerge, nativeMergeArmed, fetchDraftHold, outstandingRequiredChecks, checkConclusions, checkGateConclusions, hasCopilotWorkStarted, classifyBlockedCause, copilotWorkStartedSince, classifyMergeability, classifyPrLiveness, coalesceTitle, compareCommits, createPullRequest, ensureBaseBranch, ensurePromotionPr, failingCheckNames, fetchBranchHead, fetchIssueLabels, fetchIssueTitle, fetchPrFiles, fetchPrHead, fetchPrReviews, isNotAPullRequestError, listOpenIssues, logExcerpt, fetchMergeGroupFailures, isMergeGroupFailureConclusion, restMergeView, listPrsForHead, markPullRequestReady, THREAD_PROBE_FAILED, updateBranchRef, type GhReview, type Mergeability, type PrState } from "./github.ts";
+import { BaseBranchMustExistError, cancelPendingAutoMerge, nativeMergeArmed, fetchDraftHold, fetchIsDraft, outstandingRequiredChecks, checkConclusions, checkGateConclusions, hasCopilotWorkStarted, classifyBlockedCause, copilotWorkStartedSince, classifyMergeability, classifyPrLiveness, coalesceTitle, compareCommits, createPullRequest, ensureBaseBranch, ensurePromotionPr, failingCheckNames, fetchBranchHead, fetchIssueLabels, fetchIssueTitle, fetchPrFiles, fetchPrHead, fetchPrReviews, isNotAPullRequestError, listOpenIssues, logExcerpt, fetchMergeGroupFailures, isMergeGroupFailureConclusion, restMergeView, listPrsForHead, markPullRequestReady, THREAD_PROBE_FAILED, updateBranchRef, type GhReview, type Mergeability, type PrState } from "./github.ts";
 import { DEFAULT_MERGE_PROTOCOL, type MergeProtocol, type RequiredCheck } from "./mergeProtocol.ts";
 
 // A fake `fetch` that serves `pages` of file batches; each page N (1-based) returns `pages[N-1]`
@@ -2065,6 +2065,33 @@ test("fetchDraftHold (token): the read carries an abort signal and an aborted re
   const got = await withTokenFetch(fetchImpl as typeof fetch, () => fetchDraftHold("o/r", 1, "t", 20));
   assertEquals(sawSignal instanceof AbortSignal, true);
   assertEquals(got, null);
+});
+
+// PR #1515 review: the merge worker's default draft read must carry the CALLER's cancellation down
+// to the transport, so an abandoned bounded read does not keep running after the lock is released.
+test("fetchIsDraft (token): a caller abort cancels the in-flight request and fails closed to null", async () => {
+  let aborted = false;
+  const fetchImpl = (_url: string | URL | Request, init?: RequestInit): Promise<Response> =>
+    new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => {
+        aborted = true;
+        reject(new Error("aborted"));
+      });
+    });
+  const ctl = new AbortController();
+  const pending = withTokenFetch(fetchImpl as typeof fetch, () => fetchIsDraft("o/r", 1, "t", 60_000, ctl.signal));
+  setTimeout(() => ctl.abort(), 5);
+  assertEquals(await pending, null);
+  assertEquals(aborted, true);
+});
+
+test("fetchIsDraft (token): reads the REST draft flag; a non-object or HTTP error is unreadable (null)", async () => {
+  const run = (body: unknown, status = 200) =>
+    withTokenFetch((() => Promise.resolve(new Response(JSON.stringify(body), { status }))) as typeof fetch, () => fetchIsDraft("o/r", 1, "t"));
+  assertEquals(await run({ draft: true }), true);
+  assertEquals(await run({ draft: false }), false);
+  assertEquals(await run(null), null);
+  assertEquals(await run({ draft: false }, 500), null);
 });
 
 test("logExcerpt keeps the error-bearing tail of a job log without timestamps (issue #1391)", () => {

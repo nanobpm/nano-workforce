@@ -4509,6 +4509,51 @@ export async function fetchDraftHold(
   }
 }
 
+/**
+ * The PR's live draft flag ONLY (issue #1430): a single, uncached, cancellable read for a caller that
+ * holds the dependency lock. Unlike {@link fetchPrState} (a cached snapshot plus paged enrichment with
+ * no cancellation), BOTH transports honour `signal`, so a bounded caller that gives up kills the
+ * request instead of leaving it running after the lock is released. Unreadable → `null` (fail closed).
+ */
+export async function fetchIsDraft(
+  repo: string,
+  number: number | string,
+  token: string,
+  timeoutMs = 15_000,
+  signal?: AbortSignal,
+): Promise<boolean | null> {
+  if (signal?.aborted) return null;
+  const [owner, name] = repo.split("/");
+  const query = withRateLimitCost("query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){isDraft}}}");
+  const parse = (raw: unknown): boolean | null => {
+    if (raw === null || typeof raw !== "object") return null;
+    const errors = Reflect.get(raw, "errors");
+    if (Array.isArray(errors) && errors.length > 0) return null;
+    const pull = Reflect.get(Reflect.get(Reflect.get(raw, "data") ?? {}, "repository") ?? {}, "pullRequest") ?? {};
+    const isDraft = Reflect.get(pull, "isDraft");
+    return typeof isDraft === "boolean" ? isDraft : null;
+  };
+  try {
+    if (await useGh()) {
+      const out = await runGh(["api", "graphql", "-f", `query=${query}`, "-f", `o=${owner}`, "-f", `r=${name}`, "-F", `n=${Number(number)}`], { timeoutMs, site: "github.fetch-is-draft", ...(signal ? { signal } : {}) });
+      return parse(JSON.parse(out));
+    }
+    if (!token) return null;
+    // Token transport: the single-PR REST GET (its `draft` flag), cancellable via the caller's signal.
+    const res = await githubFetch(`https://api.github.com/repos/${repo}/pulls/${Number(number)}`, { site: "github.fetch-is-draft",
+      headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
+      ...fetchSignal(timeoutMs, signal),
+    });
+    if (!res.ok) return null;
+    const j: unknown = await res.json();
+    if (j === null || typeof j !== "object") return null;
+    // Same reading as fetchPrStateToken (`!!j.draft`): REST always sends the flag; absent = not draft.
+    return Reflect.get(j, "draft") === true;
+  } catch {
+    return null;
+  }
+}
+
 /** Max pages (100 runs each) of merge-group runs scanned since an enqueue. */
 const MERGE_GROUP_RUN_MAX_PAGES = 10;
 
