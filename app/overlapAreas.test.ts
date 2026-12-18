@@ -86,3 +86,16 @@ test("the poller's diagnostics refresh surfaces warnings for an active repo with
   assertEquals(mergeProtocolWarnings("o/lone").length > 0, true);
   _clearMergeProtocolCache();
 });
+
+test("a stalled diagnostics read times out and the remaining repos still refresh", async () => {
+  const seen: string[] = [];
+  await refreshMergeProtocolDiagnostics(
+    ["o/stall", "o/next"],
+    (repo) => {
+      seen.push(repo);
+      return repo === "o/stall" ? new Promise(() => {}) : Promise.resolve(null);
+    },
+    20,
+  );
+  assertEquals(seen, ["o/stall", "o/next"]);
+});

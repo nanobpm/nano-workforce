@@ -255,6 +255,9 @@ export function mergeProtocolWarnings(repo: string): readonly string[] {
   return policyWarnings.get(repo) ?? [];
 }
 
+/** Per-repo bound on a diagnostics descriptor read (matches the overlap I/O budget). */
+export const DIAGNOSTICS_READ_TIMEOUT_MS = 15_000;
+
 /** Refresh the descriptor diagnostics for every active repo (#1293 review): `/status` reads the
  * process-local warnings map, so the poller loads each active repo's descriptor (cached, TTL-bound)
  * to make warnings visible after a restart without waiting for an unrelated policy read. A failed
@@ -262,12 +265,20 @@ export function mergeProtocolWarnings(repo: string): readonly string[] {
 export async function refreshMergeProtocolDiagnostics(
   repos: Iterable<string>,
   load: (repo: string) => Promise<unknown>,
+  timeoutMs = DIAGNOSTICS_READ_TIMEOUT_MS,
 ): Promise<void> {
   for (const repo of new Set(repos)) {
+    // Bounded per repo (#1293 review): a stalled descriptor read must not wedge the serial poller.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const expiry = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`timed out after ${timeoutMs}ms`)), timeoutMs);
+    });
     try {
-      await load(repo);
+      await Promise.race([load(repo), expiry]);
     } catch (err) {
       console.warn(`[merge-protocol] ${repo}: diagnostics refresh failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      clearTimeout(timer);
     }
   }
 }
