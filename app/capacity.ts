@@ -152,13 +152,13 @@ const ANCHOR_TOLERANCE_MS = 2_000;
 
 function latestSamples(db: SqliteDb): SampleRow[] {
   return db.all<SampleRow>(
-    "SELECT s.* FROM capacity_samples s WHERE s.id = (SELECT MAX(id) FROM capacity_samples WHERE job_type = s.job_type)",
+    "SELECT s.* FROM capacity_samples s JOIN (SELECT MAX(id) AS id FROM capacity_samples GROUP BY job_type) m ON s.id = m.id",
   );
 }
 
 function latestHostSamples(db: SqliteDb): HostSampleRow[] {
   return db.all<HostSampleRow>(
-    "SELECT s.* FROM capacity_host_samples s WHERE s.id = (SELECT MAX(id) FROM capacity_host_samples WHERE host = s.host)",
+    "SELECT s.* FROM capacity_host_samples s JOIN (SELECT MAX(id) AS id FROM capacity_host_samples GROUP BY host) m ON s.id = m.id",
   );
 }
 

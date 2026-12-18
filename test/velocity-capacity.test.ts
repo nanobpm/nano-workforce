@@ -136,3 +136,25 @@ test("mountCapacity restores focus to the filter the user was on after a re-rend
     stop();
   }
 });
+
+test("each capacity chart carries an accessible data-table alternative (issue #1327)", () => {
+  const html = renderCapacity(seededSummary());
+  const charts = html.match(/class="capacity-chart"/g) ?? [];
+  const tables = html.match(/<details class="velocity-table"><summary>Data table<\/summary><table><caption>/g) ?? [];
+  assert(charts.length > 0);
+  assertEquals(tables.length, charts.length);
+  assert(html.includes('<th scope="col">avg queued</th>'));
+});
+
+test("latest-sample lookup uses the per-key id index, not a correlated scan (issue #1327)", () => {
+  const raw = new DatabaseSync(":memory:");
+  raw.exec(readFileSync(`${ROOT}db/migrations/173_capacity_samples.sql`, "utf8"));
+  raw.exec(readFileSync(`${ROOT}db/migrations/204_capacity_latest_sample_index.sql`, "utf8"));
+  const src = readFileSync(`${ROOT}app/capacity.ts`, "utf8");
+  assert(!src.includes("WHERE job_type = s.job_type"));
+  assert(!src.includes("WHERE host = s.host"));
+  const plan = (sql: string) =>
+    (raw.prepare(`EXPLAIN QUERY PLAN ${sql}`).all() as { detail: string }[]).map((r) => r.detail).join("\n");
+  assert(plan("SELECT MAX(id) FROM capacity_samples GROUP BY job_type").includes("ix_capacity_samples_type_id"));
+  assert(plan("SELECT MAX(id) FROM capacity_host_samples GROUP BY host").includes("ix_capacity_host_samples_host_id"));
+});

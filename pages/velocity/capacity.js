@@ -65,6 +65,21 @@ function select(name, value, options, allLabel) {
 }
 
 /**
+ * One chart's lines → an accessible data table (the text alternative to the SVG, which is a single
+ * `role="img"` with no navigable per-point values; issue #1327). Collapsed by default. Pure.
+ * @param {string} title
+ * @param {string[]} times row headers (the hour timestamps)
+ * @param {Array<{ name: string, values: Array<number | null> }>} lines
+ */
+export function renderChartTable(title, times, lines) {
+  const head = lines.map((l) => `<th scope="col">${esc(l.name)}</th>`).join("");
+  const rows = times
+    .map((t, i) => `<tr><th scope="row">${esc(t)}</th>${lines.map((l) => `<td>${esc(l.values[i] ?? "—")}</td>`).join("")}</tr>`)
+    .join("");
+  return `<details class="velocity-table"><summary>Data table</summary><table><caption>${esc(title)}</caption><thead><tr><th scope="col">Hour</th>${head}</tr></thead><tbody>${rows}</tbody></table></details>`;
+}
+
+/**
  * The summary → the capacity section HTML (filters, tiles, charts). Pure.
  * @param {any} s the getCapacitySummary body
  */
@@ -89,7 +104,7 @@ export function renderCapacity(s) {
   const labels = series.map((p) => hourLabel(p.t, since));
   const at = (i) => series[i].t;
   const chart = (title, lines, extra = {}) =>
-    `<section class="capacity-chart"><h3>${esc(title)}</h3>${renderLineChartSvg(labels, lines, { label: title, height: 220, points: series.length <= 48, ...extra })}</section>`;
+    `<section class="capacity-chart"><h3>${esc(title)}</h3>${renderLineChartSvg(labels, lines, { label: title, height: 220, points: series.length <= 48, ...extra })}${renderChartTable(title, series.map((p) => p.t), lines)}</section>`;
   const charts = [
     chart("Queue depth", [
       { name: "avg queued", values: series.map((p) => p.queued), title: (i, v) => `${at(i)}: ${v} queued (avg)` },
