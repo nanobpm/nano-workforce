@@ -65,10 +65,15 @@ export async function reviewVerdictClean(
  * the `merge-ready` publish carries no SHA, so a carry must re-pin readiness to the head it carries
  * onto. Readiness is the ONE canonical protocol-aware {@link classifyMergeability} verdict (declared
  * `requiredChecks` must be present and green; Mergify's pre-enqueue `BLOCKED` is ready), pinned to the
- * exact head. A different head, a missing protocol, or an unreadable state fails closed. */
+ * exact head. A different head, a missing protocol, or an unreadable state fails closed. Token-mode
+ * reads (`failingChecks < 0`) cannot enumerate checks, so when the protocol declares `requiredChecks`
+ * the carry fails closed too — the merge path's token-mode pass-through must not let a carried head
+ * land without its declared checks ever being observed. */
 export function headCiGreen(st: PrState | null | undefined, head: string, protocol: MergeProtocol | null | undefined): boolean {
   const h = head.trim();
-  return st != null && protocol != null && h !== "" && (st.headRefOid ?? "").trim() === h && classifyMergeability(st, protocol) === "ready";
+  return st != null && protocol != null && h !== "" && (st.headRefOid ?? "").trim() === h &&
+    !(st.failingChecks < 0 && (protocol.requiredChecks?.length ?? 0) > 0) &&
+    classifyMergeability(st, protocol) === "ready";
 }
 
 /** Pure: the PR timeline comment for a carried review. */

@@ -96,6 +96,13 @@ test("#1502 review: a CLEAN head missing a DECLARED required check is not carrie
   assertEquals(headCiGreen(st(), B, requireCi), true);
 });
 
+test("#1502 review: a token-mode read (checks unenumerable) never carries when checks are declared", () => {
+  const token = st({ failingChecks: -1, presentCheckNames: [], checkGateConclusions: {}, totalChecks: 0 });
+  assertEquals(headCiGreen(token, B, requireCi), false);
+  // no declared checks: mergeStateStatus alone still decides
+  assertEquals(headCiGreen(token, B, DEFAULT_MERGE_PROTOCOL), true);
+});
+
 test("#1502 review: Mergify pre-enqueue BLOCKED is ready for a carry on a mergify-queue repo", () => {
   const preEnqueue = st({
     mergeStateStatus: "BLOCKED",
