@@ -149,4 +149,24 @@ test("scope-classify.md: commit bodies are scanned only when the repo's squash m
     "scope-classify.md must prescribe a `gh api repos/...` read of the repo merge settings",
   );
   assert(lower.includes("blank"), "scope-classify.md must cover the BLANK setting");
+  // Pin the BEHAVIOUR, not just the names, so the always-scan regression can't return unnoticed.
+  assert(
+    /pr_body`? or `?blank`?[\s\S]{0,300}skip the commit-body scan/.test(lower),
+    "PR_BODY/BLANK must instruct skipping the commit-body scan",
+  );
+  assert(
+    /unless\s+`?allow_merge_commit`?\s+or\s+`?allow_rebase_merge`?\s+is true/.test(lower),
+    "merge-commit / rebase-merge settings must re-enable the commit scan",
+  );
+  assert(
+    /settings cannot be read\s*→\s*scan commit bodies/.test(lower),
+    "unreadable settings must fall back to scanning commit bodies (fail safe)",
+  );
+  assert(!lower.includes("always perform the commit-body scan"), "must not regress to an unconditional scan");
+  // Commit SUBJECTS survive a single-commit squash under COMMIT_OR_PR_TITLE even when bodies don't.
+  assert(lower.includes("squash_merge_commit_title"), "must read squash_merge_commit_title");
+  assert(
+    /commit_or_pr_title[\s\S]{0,400}still check every commit \*\*subject\*\*/.test(lower),
+    "commit subjects must be checked independently of the body-scan skip",
+  );
 });

@@ -78,7 +78,7 @@ the worker fence says held), and do not bother writing a result.
 
    **First check whether commit bodies can reach the base branch at all.** Read the
    repo's merge settings:
-   `gh api repos/<owner>/<repo> --jq '{squash_merge_commit_message, allow_merge_commit, allow_rebase_merge}'`.
+   `gh api repos/<owner>/<repo> --jq '{squash_merge_commit_title, squash_merge_commit_message, allow_merge_commit, allow_rebase_merge}'`.
    Commit bodies only matter when they survive the merge:
    - `squash_merge_commit_message` is `COMMIT_MESSAGES` → scan commit bodies (below).
    - `squash_merge_commit_message` is `PR_BODY` or `BLANK` → the squash commit does
@@ -88,6 +88,13 @@ the worker fence says held), and do not bother writing a result.
      commits, so scan them). Never block on, or ask for a reword/force-push of,
      commit bodies that cannot reach the base branch.
    - The settings cannot be read → scan commit bodies (fail safe).
+   - **Commit SUBJECTS are a separate decision from the body scan.** When
+     `squash_merge_commit_title` is `COMMIT_OR_PR_TITLE`, a **single-commit** PR's squash
+     subject is that commit's subject, not the PR title — so even when you skip the
+     commit-body scan, still check every commit **subject** for closing keywords (cheap:
+     `git log --format='%H %s' origin/<base>..<head>`) and treat a hit like one in the PR
+     body. Only when `squash_merge_commit_title` is `PR_TITLE` (and no merge/rebase merge is
+     allowed) can commit subjects be ignored; if the title setting is unreadable, check them.
 
    **Then, when the rules above call for it, scan the PR's commit messages for the same closing keywords.** Use the
    **full commit history** — fetch base and head, then
