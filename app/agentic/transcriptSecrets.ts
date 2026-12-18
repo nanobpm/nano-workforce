@@ -2,18 +2,14 @@
 // is redacted on append (`[REDACTED:<kind>]`, @nanobpm/agentic >= 0.16.1, issue #1208). The store
 // already redacts the built-in secret shapes (GitHub token prefixes, bearer headers, …); this list
 // adds the exact VALUES this host resolves, so an opaque shared secret is caught too.
-import { type EnvKey, readEnv } from "../contracts.ts";
+import { type EnvKey, envContracts, isEnvKey, readEnv } from "../contracts.ts";
 
-/** The declared env keys whose values are secrets. ONE list — extend it when a new secret key is
- * added to the contract registry. */
-export const TRANSCRIPT_SECRET_ENV_KEYS: readonly EnvKey[] = [
-  "NANO_AGENTIC_SECRET",
-  "NANO_PR_WEBHOOK_SECRET",
-  "GITHUB_TOKEN",
-  "CAMUNDA_TOKEN",
-  "CAMUNDA_BASIC_AUTH_PASSWORD",
-  "CAMUNDA_CLIENT_SECRET",
-];
+/** The declared env keys whose values are secrets — DERIVED from the contract registry's
+ * `secret: true` metadata, so declaring a secret key there registers it for redaction too. */
+export const TRANSCRIPT_SECRET_ENV_KEYS: readonly EnvKey[] = envContracts()
+  .filter((c) => c.secret === true)
+  .map((c) => c.name)
+  .filter(isEnvKey);
 
 /** The set, non-blank secret values for {@link TRANSCRIPT_SECRET_ENV_KEYS}. */
 export function transcriptSecrets(env: Record<string, string | undefined> = process.env): string[] {

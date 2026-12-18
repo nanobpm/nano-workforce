@@ -273,6 +273,8 @@ export interface RelayTranscriptServiceOptions {
   readonly relay?: RelayHubOptions;
   /** Options forwarded to the {@link TranscriptStore} (retention window, injectable clock). */
   readonly transcript?: TranscriptStoreOptions;
+  /** The env the host secrets are resolved from (default `process.env`; injectable for tests). */
+  readonly env?: Record<string, string | undefined>;
   /**
    * Apply the transcript DDL from the store on mount (idempotent `CREATE ... IF NOT EXISTS`).
    * Default `true`: the boot migration is the canonical path, but this makes the service usable
@@ -404,7 +406,7 @@ export class RelayTranscriptService {
         // Register nwf's own credentials so a chunk echoing one is redacted on append (#1208).
         store = new TranscriptStore(options.db, {
           ...options.transcript,
-          secrets: [...(options.transcript?.secrets ?? []), ...transcriptSecrets()],
+          secrets: [...(options.transcript?.secrets ?? []), ...transcriptSecrets(options.env)],
         });
         if (options.ensureSchema !== false) store.ensureSchema();
       } catch (err) {
