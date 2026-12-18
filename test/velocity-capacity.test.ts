@@ -6,7 +6,7 @@ import { test } from "node:test";
 import type { SqliteDb } from "@nanobpm/agentic/presence";
 import { assert, assertEquals } from "#test-assert";
 import { capacitySummary, recordCapacitySamples } from "../app/capacity.ts";
-import { capacityUrl, mountCapacity, renderCapacity } from "../pages/velocity/capacity.js";
+import { capacityChartTable, capacityUrl, mountCapacity, renderCapacity } from "../pages/velocity/capacity.js";
 
 const ROOT = decodeURIComponent(new URL("../", import.meta.url).pathname);
 const PAGE = JSON.parse(readFileSync(`${ROOT}pages/velocity.page.json`, "utf8"));
@@ -99,7 +99,7 @@ test("mountCapacity refetches on a filter change and stops after cleanup", async
     return { ok: true, json: async () => ({ since: "24h", jobTypes: [], hosts: [], tiles: { deepestQueue: 0 }, series: [] }) };
   };
   let onChange: ((ev: unknown) => void) | undefined;
-  const host = { innerHTML: "", addEventListener: (_: string, fn: (ev: unknown) => void) => { onChange = fn; } };
+  const host = { innerHTML: "", addEventListener: (type: string, fn: (ev: unknown) => void) => { if (type === "change") onChange = fn; } };
   const stop = mountCapacity(host, { fetch: fakeFetch, pollMs: 60_000, dataUrl: "http://x/app/api/capacity" });
   await new Promise((r) => setTimeout(r, 10));
   onChange!({ target: { dataset: { filter: "range" }, value: "30d" } });
@@ -137,24 +137,80 @@ test("mountCapacity restores focus to the filter the user was on after a re-rend
   }
 });
 
-test("each capacity chart carries an accessible data-table alternative (issue #1327)", () => {
+test("each capacity chart carries a distinctly named, lazily filled data-table disclosure (issue #1327)", () => {
   const html = renderCapacity(seededSummary());
   const charts = html.match(/class="capacity-chart"/g) ?? [];
-  const tables = html.match(/<details class="velocity-table"><summary>Data table<\/summary><table><caption>/g) ?? [];
+  const summaries = [...html.matchAll(/<details class="velocity-table" data-chart="[^"]+"><summary>(Data table: [^<]+)<\/summary><\/details>/g)].map((m) => m[1]);
   assert(charts.length > 0);
-  assertEquals(tables.length, charts.length);
-  assert(html.includes('<th scope="col">avg queued</th>'));
+  assertEquals(summaries.length, charts.length);
+  assertEquals(new Set(summaries).size, summaries.length);
+  assert(!html.includes("<table"), "collapsed disclosures carry no table rows");
+  const open = renderCapacity(seededSummary(), new Set(["queue-depth"]));
+  assert(open.includes('<details class="velocity-table" data-chart="queue-depth" open><summary>Data table: Queue depth</summary><table><caption>Queue depth</caption>'));
+  assert(open.includes('<th scope="col">avg queued</th>'));
+  assertEquals((open.match(/<table/g) ?? []).length, 1);
+  assertEquals(capacityChartTable(seededSummary(), "queue-depth").startsWith("<table><caption>Queue depth</caption>"), true);
 });
 
-test("latest-sample lookup uses the per-key id index, not a correlated scan (issue #1327)", () => {
+test("mountCapacity keeps an open data table open and its summary focused across a changed poll (issue #1327)", async () => {
+  let n = 0;
+  const summary = seededSummary();
+  const fakeFetch = async () => ({ ok: true, json: async () => ({ ...summary, tiles: { ...summary.tiles, deepestQueue: ++n } }) });
+  const listeners: Record<string, (ev: unknown) => void> = {};
+  let focusedSel: string | undefined;
+  const summaryEl = { tagName: "SUMMARY", parentElement: { dataset: { chart: "slots" } } };
+  const details = { open: true, dataset: { chart: "slots" }, inserted: "", querySelector: () => null, insertAdjacentHTML(_: string, h: string) { this.inserted = h; } };
+  const host = {
+    innerHTML: "",
+    ownerDocument: { activeElement: null as unknown },
+    contains: (el: unknown) => el === summaryEl,
+    querySelector: (sel: string) => ({ focus: () => { focusedSel = sel; } }),
+    addEventListener: (type: string, fn: (ev: unknown) => void) => { listeners[type] = fn; },
+  };
+  const stop = mountCapacity(host, { fetch: fakeFetch, pollMs: 5, dataUrl: "http://x/app/api/capacity" });
+  try {
+    await new Promise((r) => setTimeout(r, 3));
+    listeners.toggle({ target: details });
+    assert(details.inserted.startsWith("<table><caption>Idle vs busy slots</caption>"));
+    host.ownerDocument.activeElement = summaryEl;
+    await new Promise((r) => setTimeout(r, 30));
+    assert(n >= 2);
+    assert(host.innerHTML.includes('data-chart="slots" open><summary>Data table: Idle vs busy slots</summary><table>'));
+    assertEquals(focusedSel, 'details[data-chart="slots"] > summary');
+  } finally {
+    stop();
+  }
+});
+
+test("latest-sample lookup is an indexed key walk with no full scan (issue #1327)", () => {
   const raw = new DatabaseSync(":memory:");
   raw.exec(readFileSync(`${ROOT}db/migrations/173_capacity_samples.sql`, "utf8"));
   raw.exec(readFileSync(`${ROOT}db/migrations/204_capacity_latest_sample_index.sql`, "utf8"));
-  const src = readFileSync(`${ROOT}app/capacity.ts`, "utf8");
-  assert(!src.includes("WHERE job_type = s.job_type"));
-  assert(!src.includes("WHERE host = s.host"));
-  const plan = (sql: string) =>
-    (raw.prepare(`EXPLAIN QUERY PLAN ${sql}`).all() as { detail: string }[]).map((r) => r.detail).join("\n");
-  assert(plan("SELECT MAX(id) FROM capacity_samples GROUP BY job_type").includes("ix_capacity_samples_type_id"));
-  assert(plan("SELECT MAX(id) FROM capacity_host_samples GROUP BY host").includes("ix_capacity_host_samples_host_id"));
+  const selects: string[] = [];
+  const db = {
+    exec: (sql: string) => raw.exec(sql),
+    run: (sql: string, p: unknown[] = []) => raw.prepare(sql).run(...(p as string[])) as never,
+    all: (sql: string, p: unknown[] = []) => {
+      selects.push(sql);
+      return raw.prepare(sql).all(...(p as string[])) as never;
+    },
+    close: () => raw.close(),
+  } as SqliteDb;
+  const st = (q: number) => ({
+    types: [
+      { jobType: "a", queued: q, oldestQueuedAgeS: 0, running: 0, capableSlots: 1, idleSlots: 1 },
+      { jobType: "b", queued: 0, oldestQueuedAgeS: 0, running: 1, capableSlots: 1, idleSlots: 0 },
+    ],
+    hosts: [{ host: "h1", slots: 1, idleSlots: q }, { host: "h2", slots: 2, idleSlots: 0 }],
+  });
+  recordCapacitySamples(db, st(1), "2026-12-15T10:00:00.000Z");
+  recordCapacitySamples(db, st(0), "2026-12-15T10:05:00.000Z");
+  // Behaviour: the walk returns exactly the latest row per key (an unchanged state writes nothing).
+  assertEquals(recordCapacitySamples(db, st(0), "2026-12-15T10:10:00.000Z"), 0);
+  assertEquals(selects.length, 6);
+  for (const sql of selects) {
+    const plan = (raw.prepare(`EXPLAIN QUERY PLAN ${sql}`).all() as { detail: string }[]).map((r) => r.detail);
+    assert(!plan.some((d) => /^SCAN capacity_/.test(d)), `full scan in plan of ${sql}:\n${plan.join("\n")}`);
+    assert(plan.some((d) => /SEARCH capacity_\w+ USING COVERING INDEX ix_capacity_\w+ \(\w+=\?\)/.test(d)), `no key seek in plan of ${sql}`);
+  }
 });

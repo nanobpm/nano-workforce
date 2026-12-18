@@ -150,16 +150,26 @@ interface HostSampleRow {
 /** Second-granular ages make the derived anchor jitter by up to ~1s; a re-anchor is a bigger jump. */
 const ANCHOR_TOLERANCE_MS = 2_000;
 
-function latestSamples(db: SqliteDb): SampleRow[] {
-  return db.all<SampleRow>(
-    "SELECT s.* FROM capacity_samples s JOIN (SELECT MAX(id) AS id FROM capacity_samples GROUP BY job_type) m ON s.id = m.id",
+/**
+ * The latest row per key, as an indexed key walk (issue #1327): a recursive CTE seeks to the next
+ * distinct key on the `(key, id DESC)` index, then takes that key's first row in descending `id` order.
+ * Every step is an index SEARCH, so a pass costs O(keys · log n), not a scan of every retained sample
+ * (a grouped `MAX(id)` would walk the whole index). Exported for the query-plan test.
+ */
+export function latestPerKeySql(table: "capacity_samples" | "capacity_host_samples", key: "job_type" | "host"): string {
+  return (
+    `WITH RECURSIVE k(key) AS (SELECT (SELECT MIN(${key}) FROM ${table}) ` +
+    `UNION ALL SELECT (SELECT ${key} FROM ${table} WHERE ${key} > k.key ORDER BY ${key} LIMIT 1) FROM k WHERE k.key IS NOT NULL) ` +
+    `SELECT s.* FROM k JOIN ${table} s ON s.id = (SELECT id FROM ${table} WHERE ${key} = k.key ORDER BY id DESC LIMIT 1)`
   );
 }
 
+function latestSamples(db: SqliteDb): SampleRow[] {
+  return db.all<SampleRow>(latestPerKeySql("capacity_samples", "job_type"));
+}
+
 function latestHostSamples(db: SqliteDb): HostSampleRow[] {
-  return db.all<HostSampleRow>(
-    "SELECT s.* FROM capacity_host_samples s JOIN (SELECT MAX(id) AS id FROM capacity_host_samples GROUP BY host) m ON s.id = m.id",
-  );
+  return db.all<HostSampleRow>(latestPerKeySql("capacity_host_samples", "host"));
 }
 
 /** Write the state, change-only. A type (or host) that was sampled before but is absent now is closed

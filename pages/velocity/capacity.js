@@ -66,7 +66,7 @@ function select(name, value, options, allLabel) {
 
 /**
  * One chart's lines → an accessible data table (the text alternative to the SVG, which is a single
- * `role="img"` with no navigable per-point values; issue #1327). Collapsed by default. Pure.
+ * `role="img"` with no navigable per-point values; issue #1327). Pure.
  * @param {string} title
  * @param {string[]} times row headers (the hour timestamps)
  * @param {Array<{ name: string, values: Array<number | null> }>} lines
@@ -76,14 +76,57 @@ export function renderChartTable(title, times, lines) {
   const rows = times
     .map((t, i) => `<tr><th scope="row">${esc(t)}</th>${lines.map((l) => `<td>${esc(l.values[i] ?? "—")}</td>`).join("")}</tr>`)
     .join("");
-  return `<details class="velocity-table"><summary>Data table</summary><table><caption>${esc(title)}</caption><thead><tr><th scope="col">Hour</th>${head}</tr></thead><tbody>${rows}</tbody></table></details>`;
+  return `<table><caption>${esc(title)}</caption><thead><tr><th scope="col">Hour</th>${head}</tr></thead><tbody>${rows}</tbody></table>`;
+}
+
+/**
+ * The disclosure wrapping a chart's data table. Collapsed, it carries NO table rows (a 90-day range is
+ * ~13k rows across six charts): the table is filled only when it opens. The summary names the chart so
+ * each disclosure has a distinct accessible name. `id` is a stable per-chart key for state carry-over.
+ */
+export function renderChartDisclosure(id, title, tableHtml, open) {
+  return `<details class="velocity-table" data-chart="${esc(id)}"${open ? " open" : ""}><summary>Data table: ${esc(title)}</summary>${open ? tableHtml : ""}</details>`;
+}
+
+/** Each chart's spec (stable id, title, lines, extra chart options), derived from the summary. Pure. */
+function chartSpecs(series) {
+  const at = (i) => series[i].t;
+  return [
+    ["queue-depth", "Queue depth", [
+      { name: "avg queued", values: series.map((p) => p.queued), title: (i, v) => `${at(i)}: ${v} queued (avg)` },
+      { name: "max queued", values: series.map((p) => p.maxQueued), cls: "alt", title: (i, v) => `${at(i)}: ${v} queued (max)` },
+    ]],
+    ["oldest-wait", "Oldest waiting job (minutes)", [
+      { name: "oldest", values: series.map((p) => Math.round(p.oldestQueuedAgeS / 6) / 10), title: (i, v) => `${at(i)}: ${v} min` },
+    ]],
+    ["slots", "Idle vs busy slots", [
+      { name: "busy", values: series.map((p) => p.busySlots), title: (i, v) => `${at(i)}: ${v} busy` },
+      { name: "idle", values: series.map((p) => p.idleSlots), cls: "alt", title: (i, v) => `${at(i)}: ${v} idle` },
+    ]],
+    ["utilisation", "Utilisation %", [{ name: "utilisation", values: series.map((p) => p.utilisationPct), title: (i, v) => `${at(i)}: ${v}%` }], { yMax: 100 }],
+    ["idle-while-queued", "Idle while queued (minutes per hour)", [
+      { name: "idle while queued", values: series.map((p) => p.idleWhileQueuedMinutes), cls: "highlight", title: (i, v) => `${at(i)}: ${v} min idle while queued` },
+    ]],
+    ["queue-wait", "Queue wait (minutes)", [
+      { name: "p50", values: series.map((p) => (p.waitP50S === null ? null : Math.round(p.waitP50S / 6) / 10)), title: (i, v) => `${at(i)}: p50 ${v} min` },
+      { name: "p90", values: series.map((p) => (p.waitP90S === null ? null : Math.round(p.waitP90S / 6) / 10)), cls: "alt", title: (i, v) => `${at(i)}: p90 ${v} min` },
+    ]],
+  ].map(([id, title, lines, extra = {}]) => ({ id, title, lines, extra }));
+}
+
+/** Chart id → its data-table HTML, built on demand when a disclosure opens. Pure. */
+export function capacityChartTable(s, id) {
+  const series = s?.series ?? [];
+  const spec = chartSpecs(series).find((c) => c.id === id);
+  return spec ? renderChartTable(spec.title, series.map((p) => p.t), spec.lines) : "";
 }
 
 /**
  * The summary → the capacity section HTML (filters, tiles, charts). Pure.
  * @param {any} s the getCapacitySummary body
+ * @param {Set<string>} [openTables] chart ids whose data table is expanded (rendered with rows)
  */
-export function renderCapacity(s) {
+export function renderCapacity(s, openTables = new Set()) {
   const since = s.since ?? "24h";
   const filters = `<div class="capacity-filters">${select("range", since, RANGES, null)}${select("jobType", s.jobType ?? "", s.jobTypes ?? [], "all job types")}${select("host", s.host ?? "", s.hosts ?? [], "all hosts")}</div>`;
   const t = s.tiles ?? {};
@@ -102,30 +145,14 @@ export function renderCapacity(s) {
     return `<div class="velocity capacity">${filters}${tiles}<p class="muted">No capacity samples recorded for this range yet.</p></div>`;
   }
   const labels = series.map((p) => hourLabel(p.t, since));
-  const at = (i) => series[i].t;
-  const chart = (title, lines, extra = {}) =>
-    `<section class="capacity-chart"><h3>${esc(title)}</h3>${renderLineChartSvg(labels, lines, { label: title, height: 220, points: series.length <= 48, ...extra })}${renderChartTable(title, series.map((p) => p.t), lines)}</section>`;
-  const charts = [
-    chart("Queue depth", [
-      { name: "avg queued", values: series.map((p) => p.queued), title: (i, v) => `${at(i)}: ${v} queued (avg)` },
-      { name: "max queued", values: series.map((p) => p.maxQueued), cls: "alt", title: (i, v) => `${at(i)}: ${v} queued (max)` },
-    ]),
-    chart("Oldest waiting job (minutes)", [
-      { name: "oldest", values: series.map((p) => Math.round(p.oldestQueuedAgeS / 6) / 10), title: (i, v) => `${at(i)}: ${v} min` },
-    ]),
-    chart("Idle vs busy slots", [
-      { name: "busy", values: series.map((p) => p.busySlots), title: (i, v) => `${at(i)}: ${v} busy` },
-      { name: "idle", values: series.map((p) => p.idleSlots), cls: "alt", title: (i, v) => `${at(i)}: ${v} idle` },
-    ]),
-    chart("Utilisation %", [{ name: "utilisation", values: series.map((p) => p.utilisationPct), title: (i, v) => `${at(i)}: ${v}%` }], { yMax: 100 }),
-    chart("Idle while queued (minutes per hour)", [
-      { name: "idle while queued", values: series.map((p) => p.idleWhileQueuedMinutes), cls: "highlight", title: (i, v) => `${at(i)}: ${v} min idle while queued` },
-    ]),
-    chart("Queue wait (minutes)", [
-      { name: "p50", values: series.map((p) => (p.waitP50S === null ? null : Math.round(p.waitP50S / 6) / 10)), title: (i, v) => `${at(i)}: p50 ${v} min` },
-      { name: "p90", values: series.map((p) => (p.waitP90S === null ? null : Math.round(p.waitP90S / 6) / 10)), cls: "alt", title: (i, v) => `${at(i)}: p90 ${v} min` },
-    ]),
-  ].join("");
+  const times = series.map((p) => p.t);
+  const charts = chartSpecs(series)
+    .map(({ id, title, lines, extra }) => {
+      const open = openTables.has(id);
+      const table = open ? renderChartTable(title, times, lines) : "";
+      return `<section class="capacity-chart"><h3>${esc(title)}</h3>${renderLineChartSvg(labels, lines, { label: title, height: 220, points: series.length <= 48, ...extra })}${renderChartDisclosure(id, title, table, open)}</section>`;
+    })
+    .join("");
   return `<div class="velocity capacity">${filters}${tiles}<p class="muted">${esc(series.length)} hour(s) · ${esc(s.source === "raw" ? "raw samples" : "hourly rollup")}</p>${charts}</div>`;
 }
 
@@ -144,24 +171,40 @@ export function mountCapacity(host, opts = {}) {
   let timer;
   let last;
   let seq = 0;
+  let body = null;
+  // Expanded data tables, by stable chart id: carried across every re-render (issue #1327).
+  const openTables = new Set();
   function render(html) {
     if (disposed || html === last) return;
     last = html;
-    // Replacing the markup drops keyboard focus; restore it to the same filter control.
+    // Replacing the markup drops keyboard focus; restore it to the same filter control or the same
+    // chart's data-table summary.
     const active = host.ownerDocument?.activeElement;
-    const focused = active && host.contains?.(active) ? active.dataset?.filter : undefined;
+    const inside = active && host.contains?.(active);
+    const focused = inside ? active.dataset?.filter : undefined;
+    const focusedChart = inside && active.tagName === "SUMMARY" ? active.parentElement?.dataset?.chart : undefined;
     host.innerHTML = html;
     if (focused) host.querySelector?.(`[data-filter="${focused}"]`)?.focus?.();
+    if (focusedChart) host.querySelector?.(`details[data-chart="${focusedChart}"] > summary`)?.focus?.();
+  }
+  function draw() {
+    if (body) render(renderCapacity(body, openTables));
   }
   async function refresh() {
     const mine = ++seq;
     try {
       const res = await fetchFn(capacityUrl(base, sel), init);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const body = await res.json();
-      if (mine === seq) render(renderCapacity(body));
+      const json = await res.json();
+      if (mine === seq) {
+        body = json;
+        draw();
+      }
     } catch (e) {
-      if (mine === seq) render(`<div class="velocity capacity"><p class="err">Could not load capacity: ${esc(e?.message ?? e)}</p></div>`);
+      if (mine === seq) {
+        body = null;
+        render(`<div class="velocity capacity"><p class="err">Could not load capacity: ${esc(e?.message ?? e)}</p></div>`);
+      }
     }
   }
   async function loop() {
@@ -174,6 +217,26 @@ export function mountCapacity(host, opts = {}) {
     sel[key === "range" ? "since" : key] = ev.target.value;
     refresh();
   });
+  // `toggle` does not bubble: listen in the capture phase. Opening fills just that table in place
+  // (no full re-render, so focus stays put); closing drops its rows again.
+  host.addEventListener?.(
+    "toggle",
+    (ev) => {
+      const d = ev?.target;
+      const id = d?.dataset?.chart;
+      if (!id) return;
+      if (d.open) {
+        openTables.add(id);
+        if (body && !d.querySelector?.("table")) d.insertAdjacentHTML?.("beforeend", capacityChartTable(body, id));
+      } else {
+        openTables.delete(id);
+        d.querySelector?.("table")?.remove?.();
+      }
+      // Keep the dedupe key in step with the DOM, so an unchanged poll still leaves it alone.
+      if (body) last = renderCapacity(body, openTables);
+    },
+    true,
+  );
   loop();
   return () => {
     disposed = true;
