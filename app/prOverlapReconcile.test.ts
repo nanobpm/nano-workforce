@@ -72,7 +72,10 @@ test("ignored globs: tests, Markdown and docs never count; custom globs replace 
 
 test("per-repo overlap policy parses from the merge-protocol descriptor, defaulting invalid fields", () => {
   const p = parseMergeProtocol({ overlap: { ignore: ["gen/**"], maxLeaderRounds: 2, maxLeaderEscalatedMinutes: "x" } });
-  assertEquals(p.overlap, { ignore: ["gen/**"], maxLeaderRounds: 2, maxLeaderEscalatedMinutes: 30 });
+  assertEquals(p.overlap, { ignore: ["gen/**"], maxLeaderRounds: 2, maxLeaderEscalatedMinutes: 30, serialize: false, minSharedFiles: 1 });
+  assertEquals(parseOverlapPolicy({ serialize: true, minSharedFiles: 3 }).serialize, true);
+  assertEquals(parseOverlapPolicy({ serialize: true, minSharedFiles: 3 }).minSharedFiles, 3);
+  assertEquals(parseOverlapPolicy({ serialize: "yes", minSharedFiles: 0 }), DEFAULT_OVERLAP_POLICY);
   assertEquals(parseMergeProtocol({}).overlap, undefined);
   assertEquals(parseOverlapPolicy(null), DEFAULT_OVERLAP_POLICY);
 });
@@ -93,6 +96,8 @@ test("real-collision check: no edge when the heads merge cleanly (informational)
 
 function detectIo(clean: boolean | null, added: string[], informational: string[]): OverlapIo {
   return {
+    // The opt-in ordering (issue #1496: off by default).
+    policy: async () => ({ ...DEFAULT_OVERLAP_POLICY, serialize: true }),
     fetchFiles: async () => ["src/profiles.ts"],
     fetchBody: async () => "",
     updateBody: async () => {},
@@ -605,7 +610,7 @@ test("detectPrOverlaps retires a stale automatic edge when the pair no longer sh
   const io: OverlapIo = {
     ...detectIo(false, [], []),
     fetchFiles: async () => ["package-lock.json"],
-    policy: async () => ({ ...DEFAULT_OVERLAP_POLICY, ignore: ["package-lock.json"] }),
+    policy: async () => ({ ...DEFAULT_OVERLAP_POLICY, serialize: true, ignore: ["package-lock.json"] }),
     retirePairEdges: async (a, b, rows) => void retired.push(`${a}|${b}:${rows.length}`),
   };
   await detectPrOverlaps(data, A, [B], new Set([`${B.prKey}->${A.prKey}`]), "", io);
@@ -621,7 +626,7 @@ test("detectPrOverlaps retires a stale edge the cycle-check graph filtered out (
   const io: OverlapIo = {
     ...detectIo(false, [], []),
     fetchFiles: async () => ["package-lock.json"],
-    policy: async () => ({ ...DEFAULT_OVERLAP_POLICY, ignore: ["package-lock.json"] }),
+    policy: async () => ({ ...DEFAULT_OVERLAP_POLICY, serialize: true, ignore: ["package-lock.json"] }),
     retirePairEdges: async (a, b, rows) => void retired.push(`${a}|${b}:${rows.length}`),
     // The submit path drops self's own automatic edges from `existingDeps`; the stored set keeps them.
     storedAutomaticEdges: new Set([`${B.prKey}->${A.prKey}`]),
@@ -766,4 +771,53 @@ test("overlap-state recovery: an unreadable remote keeps the edge, never a stale
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("issue #1496: ordering is off by default — an overlap is informational, adds no edge, skips merge-tree", async () => {
+  const data = { table: () => ({ all: async () => [] }) } as unknown as DataLayer;
+  const added: string[] = [];
+  const info: string[] = [];
+  let mergeTree = 0;
+  const io: OverlapIo = {
+    ...detectIo(false, added, info),
+    policy: async () => DEFAULT_OVERLAP_POLICY,
+    mergesCleanly: async () => {
+      mergeTree++;
+      return false;
+    },
+  };
+  await detectPrOverlaps(data, B, [A], new Set(), "", io);
+  assertEquals(added, []);
+  assertEquals(info.sort(), ["o/r#1~o/r#2", "o/r#2~o/r#1"]);
+  assertEquals(mergeTree, 0);
+  // No policy seam at all → the default (off) too.
+  const added2: string[] = [];
+  const { policy: _p, ...noPolicy } = io;
+  await detectPrOverlaps(data, B, [A], new Set(), "", { ...noPolicy, addDependency: async (p, d) => (added2.push(`${p}->${d}`), true) });
+  assertEquals(added2, []);
+});
+
+test("issue #1496: an opted-in repo orders only pairs sharing at least minSharedFiles", () => {
+  const files = new Map([
+    [A.prKey, ["src/x.ts", "src/y.ts"]],
+    [B.prKey, ["src/x.ts", "src/y.ts", "src/z.ts"]],
+  ]);
+  const off = planOverlaps(B, [A], files, new Set(), () => false, { serialize: false });
+  assertEquals(off.map((o) => o.relation), ["informational", "informational"]);
+  const below = planOverlaps(B, [A], files, new Set(), () => false, { serialize: true, minSharedFiles: 3 });
+  assertEquals(below.map((o) => o.relation), ["informational", "informational"]);
+  const at = planOverlaps(B, [A], files, new Set(), () => false, { serialize: true, minSharedFiles: 2 });
+  assertEquals(at.map((o) => `${o.prKey}:${o.relation}`), ["o/r#2:waits-on", "o/r#1:leads"]);
+});
+
+test("issue #1496: an opted-out repo retires a pair's stale automatic edge on the next enrollment", async () => {
+  const data = { table: () => ({ all: async () => [] }) } as unknown as DataLayer;
+  const retired: string[] = [];
+  const io: OverlapIo = {
+    ...detectIo(false, [], []),
+    policy: async () => DEFAULT_OVERLAP_POLICY,
+    retirePairEdges: async (a, b, rows) => void retired.push(`${a}|${b}:${rows.length}`),
+  };
+  await detectPrOverlaps(data, B, [A], new Set([`${B.prKey}->${A.prKey}`]), "", io);
+  assertEquals(retired, ["o/r#2|o/r#1:2"]);
 });

@@ -2,7 +2,8 @@
 //
 // Seven long-running PRs were wasted on 2026-11-30 because another PR on the same subsystem merged
 // first with a different design and the rebase agent could not reconcile them. This module makes
-// that collision VISIBLE and SERIALISED, always on (no flag):
+// that collision VISIBLE and — only when a repo opts in (`overlap.serialize`, issue #1496; off by
+// default, when every overlap is just `informational`) — SERIALISED:
 //
 //   • When a PR enrolls (`submitPr`), compare its changed files with every other in-flight tracked
 //     PR in the same repo. The file-overlap derivation is the canonical `deriveExclusions`
@@ -256,7 +257,13 @@ export function planOverlaps(
   filesByPr: ReadonlyMap<string, Iterable<string>>,
   existingDeps: ReadonlySet<string> = new Set(),
   laneSerialised: (a: string, b: string) => boolean = () => false,
-  opts: { ignore?: readonly string[]; cleanPairs?: ReadonlySet<string>; units?: Pick<OverlapPolicy, "areas" | "editAnywhere"> } = {},
+  opts: {
+    ignore?: readonly string[];
+    cleanPairs?: ReadonlySet<string>;
+    units?: Pick<OverlapPolicy, "areas" | "editAnywhere">;
+    serialize?: boolean;
+    minSharedFiles?: number;
+  } = {},
 ): PrOverlap[] {
   const selfFiles = filesByPr.get(self.prKey);
   if (!selfFiles) return [];
@@ -301,7 +308,10 @@ export function planOverlaps(
     // The heads merge cleanly together (#1279): no design collision git can see — record the overlap
     // as informational, add no edge. Only for FILE-level overlaps: a shared area stays serialised even
     // when its different files merge cleanly (#1293 review) — that is what the area is declared for.
-    if (!files.some(isAreaUnit) && opts.cleanPairs?.has(overlapPairKey(self.prKey, o.prKey))) {
+    // Automatic ordering is opt-in per repo (issue #1496): when off, or when the pair shares fewer
+    // files than the repo's threshold, the overlap is shown but adds no edge.
+    const ordered = opts.serialize !== false && files.length >= (opts.minSharedFiles ?? 1);
+    if (!ordered || (!files.some(isAreaUnit) && opts.cleanPairs?.has(overlapPairKey(self.prKey, o.prKey)))) {
       out.push({ prKey: self.prKey, other: o.prKey, relation: "informational", files });
       out.push({ prKey: o.prKey, other: self.prKey, relation: "informational", files });
       continue;
@@ -876,7 +886,7 @@ export async function detectPrOverlaps(
       if (stored.has(`${self.prKey}->${o.prKey}`) || stored.has(`${o.prKey}->${self.prKey}`)) disjointPeers.push(o.prKey);
       continue;
     }
-    if (!io.mergesCleanly) continue;
+    if (!io.mergesCleanly || !policy.serialize) continue;
     if (existingDeps.has(`${self.prKey}->${o.prKey}`) || existingDeps.has(`${o.prKey}->${self.prKey}`)) continue;
     const shared = significantFiles(theirs, policy.ignore, policy).filter((f) => mineSig.includes(f));
     if (shared.length === 0) continue;
@@ -903,7 +913,13 @@ export async function detectPrOverlaps(
       ctl.abort();
     }
   }
-  const planned = planOverlaps(self, peers, filesByPr, existingDeps, laneSerialised, { ignore: policy.ignore, cleanPairs, units: policy });
+  const planned = planOverlaps(self, peers, filesByPr, existingDeps, laneSerialised, {
+    ignore: policy.ignore,
+    cleanPairs,
+    units: policy,
+    serialize: policy.serialize,
+    minSharedFiles: policy.minSharedFiles,
+  });
   const informational = planned.filter((o) => o.relation === "informational");
   if (informational.length > 0) {
     if (io.retirePairEdges) {

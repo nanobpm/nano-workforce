@@ -1,4 +1,5 @@
 // Unit tests for automatic overlap detection between in-flight PRs (issue #1134).
+import { DEFAULT_OVERLAP_POLICY } from "./overlapPolicy.ts";
 import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
@@ -74,10 +75,14 @@ const auto = (pr_key: string, depends_on_key: string) => ({ pr_key, depends_on_k
 const A = { prKey: "o/r#1", repo: "o/r", number: 1, status: "waiting_review", createdAt: "2026-11-30T00:00:00Z" };
 const B = { prKey: "o/r#2", repo: "o/r", number: 2, status: "converging", createdAt: "2026-11-30T01:00:00Z" };
 
+const SERIALIZE = { ...DEFAULT_OVERLAP_POLICY, serialize: true };
+
 function fakeIo(files: Record<number, string[]>, bodies: Record<number, string> = {}, data?: DataLayer) {
   const deps: string[] = [];
   const written: Record<number, string> = {};
   const io: OverlapIo = {
+    // These tests cover the opt-in ordering (issue #1496: off by default).
+    policy: async () => SERIALIZE,
     fetchFiles: async (_r, n) => files[Number(n)] ?? [],
     fetchBody: async (_r, n) => written[Number(n)] ?? bodies[Number(n)] ?? "",
     updateBody: async (_r, n, body) => {
