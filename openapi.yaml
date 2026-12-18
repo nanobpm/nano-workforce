@@ -178,6 +178,13 @@ components:
                 type: string
                 nullable: true
                 description: "`waits-on` only: since when this PR has waited in `waiting_deps` (issue #1279)."
+        overlapPolicyWarnings:
+          type: array
+          description: >-
+            The repo's merge-protocol descriptor warnings (issue #1293) — invalid `areas` /
+            `editAnywhere` globs, which are ignored. Present only when non-empty.
+          items:
+            type: string
         waitReason:
           type: string
           nullable: true
@@ -5801,6 +5808,7 @@ paths:
           description: "Only rows of this kind (repeatable; OR within, AND with other filters)."
         - name: repo
           in: query
+          example: ["owner/repo"]
           required: false
           schema:
             type: array
@@ -5809,6 +5817,7 @@ paths:
           description: "Only rows in this owner/repo (repeatable)."
         - name: key
           in: query
+          example: ["owner/repo#123"]
           required: false
           schema:
             type: array
@@ -5832,6 +5841,7 @@ paths:
           description: "true → only rows parked on an open escalation; false → only rows without one."
         - name: updatedSince
           in: query
+          example: "2026-01-31T12:00:00Z"
           required: false
           schema:
             type: string
@@ -6054,12 +6064,14 @@ paths:
           description: Filter to one review state (the Auto-resolutions view defaults to `pending`).
         - name: subject
           in: query
+          example: "owner/repo#123"
           required: false
           schema:
             type: string
           description: Filter to one subject key (e.g. `owner/repo#123` or a delivery run key).
         - name: kind
           in: query
+          example: "feature-escalation"
           required: false
           schema:
             type: string
@@ -6195,6 +6207,7 @@ paths:
           description: "Only escalations whose subjectType is this kind (repeatable; `epic` is an alias of `plan`)."
         - name: repo
           in: query
+          example: ["owner/repo"]
           required: false
           schema:
             type: array
@@ -6203,6 +6216,7 @@ paths:
           description: "Only escalations whose subject is in this owner/repo (repeatable)."
         - name: key
           in: query
+          example: ["owner/repo#123"]
           required: false
           schema:
             type: array
@@ -6240,6 +6254,7 @@ paths:
       parameters:
         - name: root
           in: query
+          example: "owner/repo#123"
           required: false
           schema:
             type: string
@@ -6269,12 +6284,14 @@ paths:
       parameters:
         - name: prKey
           in: query
+          example: "owner/repo#123"
           required: false
           schema:
             type: string
           description: The PR key ("<owner>/<repo>#<number>"). Provide this or processInstanceKey.
         - name: processInstanceKey
           in: query
+          example: "2251799813685249"
           required: false
           schema:
             type: string
@@ -6318,6 +6335,7 @@ paths:
       parameters:
         - name: key
           in: query
+          example: "owner/repo#123"
           required: true
           schema:
             type: string
@@ -6370,6 +6388,7 @@ paths:
       parameters:
         - name: key
           in: query
+          example: "owner/repo#123"
           required: true
           schema:
             type: string
@@ -6385,6 +6404,7 @@ paths:
           description: The state to wait for.
         - name: timeout
           in: query
+          example: "PT10M"
           required: false
           schema:
             type: string
@@ -6531,12 +6551,14 @@ paths:
         - name: jobType
           in: query
           required: false
+          example: "senior:feature"
           schema:
             type: string
           description: "Only this agent job type (e.g. senior:feature)."
         - name: host
           in: query
           required: false
+          example: "worker-1"
           schema:
             type: string
           description: "Slot figures for this worker host only."
@@ -6581,6 +6603,7 @@ paths:
           required: false
           schema:
             type: string
+          example: "graphql"
           description: "The quota pool (default graphql; e.g. core)."
       responses:
         "200":
@@ -6778,6 +6801,7 @@ paths:
       parameters:
         - name: stream
           in: query
+          example: "job:2251799813685250"
           required: false
           schema:
             type: string
@@ -6799,18 +6823,21 @@ paths:
             when supplied without `stream`.
         - name: jobKey
           in: query
+          example: "2251799813685250"
           required: false
           schema:
             type: string
           description: Return only the transcript for this Camunda-8 job key (its `job:<jobKey>` stream).
         - name: processInstanceKey
           in: query
+          example: "2251799813685249"
           required: false
           schema:
             type: string
           description: Return only transcripts whose (still-known) correlation names this process instance.
         - name: elementInstanceKey
           in: query
+          example: "2251799813685251"
           required: false
           schema:
             type: string
@@ -6818,12 +6845,14 @@ paths:
             resolves a session to one occupancy of a looping / retried activity, unlike the static elementId.
         - name: planKey
           in: query
+          example: "owner/repo#123"
           required: false
           schema:
             type: string
           description: Return only transcripts whose (still-known) correlation names this plan / epic key.
         - name: instance
           in: query
+          example: "worker-1"
           required: false
           schema:
             type: string
@@ -6831,12 +6860,14 @@ paths:
             per-worker history view. Survives worker exit / process restart.
         - name: since
           in: query
+          example: "2026-01-31T12:00:00Z"
           required: false
           schema:
             type: string
           description: Return only sessions created at or after this ISO-8601 instant.
         - name: until
           in: query
+          example: "2026-01-31T13:00:00Z"
           required: false
           schema:
             type: string
@@ -6889,6 +6920,7 @@ paths:
       parameters:
         - name: stream
           in: path
+          example: "job:2251799813685250"
           required: true
           schema:
             type: string
@@ -6944,24 +6976,28 @@ paths:
       parameters:
         - name: processInstanceKey
           in: query
+          example: "2251799813685249"
           required: false
           schema:
             type: string
           description: Return only agent instances owned by this process instance.
         - name: rootProcessInstanceKey
           in: query
+          example: "2251799813685249"
           required: false
           schema:
             type: string
           description: Return only agent instances in this root process-instance hierarchy.
         - name: elementId
           in: query
+          example: "implement-task"
           required: false
           schema:
             type: string
           description: Return only agent instances owned by this BPMN element (the AI-agent task).
         - name: status
           in: query
+          example: "THINKING"
           required: false
           schema:
             type: string
@@ -7004,6 +7040,7 @@ paths:
       parameters:
         - name: agentInstanceKey
           in: path
+          example: "2251799813685252"
           required: true
           schema:
             type: string
@@ -7024,6 +7061,7 @@ paths:
           description: Only turns produced in this agent-loop iteration.
         - name: elementInstanceKey
           in: query
+          example: "2251799813685251"
           required: false
           schema:
             type: string
@@ -7284,6 +7322,7 @@ paths:
         # client-usable as-is (no request body; the inline-mcp-bodies generator does not apply here).
         - name: section
           in: query
+          example: "orient"
           required: false
           schema:
             type: string
@@ -7343,6 +7382,10 @@ paths:
         command: [start, pr]
         aliases: [[converge]]
         positional: [pr]
+      x-idempotency-key:
+        field: [pr, url]
+        lookup: getRun
+        lookupParam: key
       summary: "Start a PR review/convergence loop: review, fix, re-review until it converges, optionally merge."
       description: >-
         Registers/refreshes the PR aggregate (idempotent on prKey) and starts its convergence loop.
@@ -7461,6 +7504,10 @@ paths:
       x-cli:
         command: [start, epic]
         positional: [issue]
+      x-idempotency-key:
+        field: [issue, url]
+        lookup: getRun
+        lookupParam: key
       summary: Register/refresh a plan aggregate (idempotent on planKey) and start the planning fan-out.
       requestBody:
         required: true
@@ -8432,6 +8479,10 @@ paths:
       x-cli:
         command: [graph, dispatch]
         audience: operator
+      x-idempotency-key:
+        field: idempotencyKey
+        lookup: getRun
+        lookupParam: key
       # x-mcp exclusion (ADR 0067 §2 / nano-ide#488): the canonical operator-only door. Dispatch
       # approval IS a human clicking Dispatch in the cockpit (ADR 0005 Decision 7) — there is no
       # replayable token and no agent-facing dispatch handle, so it is never a projected MCP tool.
@@ -8485,6 +8536,10 @@ paths:
       x-cli:
         command: [graph, compile-and-dispatch]
         audience: operator
+      x-idempotency-key:
+        field: dispatch.idempotencyKey
+        lookup: getRun
+        lookupParam: key
       # x-mcp exclusion (ADR 0067 §2 / nano-ide#488): OPERATOR-ONLY, exactly like
       # `dispatchDeliveryGraph` — it dispatches, so it is never a projected MCP tool and the agent
       # surface still ends at compile → stage (issue #1061).
@@ -8670,6 +8725,7 @@ paths:
       parameters:
         - name: digest
           in: path
+          example: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
           required: true
           schema:
             type: string
@@ -8721,6 +8777,7 @@ paths:
       parameters:
         - name: runKey
           in: path
+          example: "3f2a9c1e7b4d8a6f0e5c2b1d9a8f7e6c5b4a3d2e1f0a9b8c7d6e5f4a3b2c1d0e"
           required: true
           schema:
             type: string
@@ -9168,6 +9225,7 @@ paths:
       parameters:
         - name: id
           in: path
+          example: "release-train-1a2b3c4d"
           required: true
           schema:
             type: string
@@ -9207,6 +9265,7 @@ paths:
       parameters:
         - name: id
           in: path
+          example: "release-train-1a2b3c4d"
           required: true
           schema:
             type: string
@@ -9230,6 +9289,10 @@ paths:
       x-cli:
         command: [triage, start]
         positional: [issue]
+      x-idempotency-key:
+        field: issue
+        lookup: getTriage
+        lookupParam: issue
       summary: Start the issue-triage process for one GitHub issue (issue 1157).
       description: >-
         Starts `issue-triage`: a triage agent checks the issue for repro steps, expected vs actual
@@ -9293,6 +9356,7 @@ paths:
       parameters:
         - name: issue
           in: query
+          example: "owner/repo#123"
           required: false
           schema:
             type: string
@@ -9339,6 +9403,10 @@ paths:
       x-cli:
         command: [start, feature]
         positional: [issue]
+      x-idempotency-key:
+        field: [issue, url]
+        lookup: getRun
+        lookupParam: key
       summary: Register/refresh a feature-run aggregate (idempotent on featureKey) and start the single-issue run.
       requestBody:
         required: true

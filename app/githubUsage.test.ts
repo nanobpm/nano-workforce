@@ -345,3 +345,14 @@ test("snapshotGraphqlPost forwards the caller's site label on both transports (n
   assert(!/site: "github\.pr-snapshot"/.test(body), "a transport branch hard-codes the snapshot label");
   assertEquals((body.match(/\{ site[,\s}]/g) ?? []).length, 2);
 });
+
+test("porcelain gh commands map to the pool they actually spend (issue #1429)", () => {
+  for (const c of ["run list", "run view", "workflow run", "release create", "release view", "pr diff", "gist create", "secret set", "variable set", "cache list", "ruleset view"]) {
+    assertEquals(ghCommandPool(c), "core", c);
+  }
+  for (const c of ["pr view", "pr checks", "issue comment", "pr list", "repo view", "api graphql", "release list", "gist list", "ruleset list"]) {
+    assertEquals(ghCommandPool(c), "graphql", c);
+  }
+  assertEquals(ghCommandPool("run"), "core");
+  assertEquals(ghCommandPool("version"), "none");
+});

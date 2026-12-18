@@ -42,6 +42,7 @@ import { currentCorrelation, type JobContext, type JobCorrelation, type JobPlace
 import { AgenticCorrelationStore } from "../correlation-store.ts";
 import type { ElementInstanceResolver, JobPlacement } from "../element-instance.ts";
 import type { AgenticContext, AgenticFamily } from "../registry.ts";
+import { transcriptSecrets } from "../transcriptSecrets.ts";
 import { currentPresenceRegistry } from "./presence.family.ts";
 
 /** The stable family name this slice registers under the seam (distinct from the wire family key). */
@@ -272,6 +273,8 @@ export interface RelayTranscriptServiceOptions {
   readonly relay?: RelayHubOptions;
   /** Options forwarded to the {@link TranscriptStore} (retention window, injectable clock). */
   readonly transcript?: TranscriptStoreOptions;
+  /** The env the host secrets are resolved from (default `process.env`; injectable for tests). */
+  readonly env?: Record<string, string | undefined>;
   /**
    * Apply the transcript DDL from the store on mount (idempotent `CREATE ... IF NOT EXISTS`).
    * Default `true`: the boot migration is the canonical path, but this makes the service usable
@@ -400,7 +403,11 @@ export class RelayTranscriptService {
     let store: TranscriptStore | undefined;
     if (options.db) {
       try {
-        store = new TranscriptStore(options.db, options.transcript);
+        // Register nwf's own credentials so a chunk echoing one is redacted on append (#1208).
+        store = new TranscriptStore(options.db, {
+          ...options.transcript,
+          secrets: [...(options.transcript?.secrets ?? []), ...transcriptSecrets(options.env)],
+        });
         if (options.ensureSchema !== false) store.ensureSchema();
       } catch (err) {
         this.#log.warn("agentic transcript store unavailable — relay runs unpersisted", {

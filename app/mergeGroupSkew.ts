@@ -9,7 +9,9 @@
 // {@link MERGE_GROUP_FAILED_OUTCOME} row carrying the failing merge-group checks, the PR head and a
 // DECISION derived here (pure, no I/O):
 //   • `innocent`  — the failure is attributed to a batch-mate (positive evidence only: its changed
-//     files are named in the log and ours are not): re-enqueue, never counted, never escalated.
+//     files are named in the log and ours are not, or a trial merge of this PR alone with the base
+//     passes — #1472): re-enqueue, not counted toward skew; {@link INNOCENT_CYCLE_CAP} innocent
+//     evictions of one head still become `cap`, so a mis-attribution cannot park a PR forever.
 //   • `transient` — first failure on this head, or a different failure than last time: re-enqueue.
 //   • `skew`      — the same check failed on two consecutive counted evictions of an unchanged,
 //     green head: route to a fix round (merge main + fix) or, out of budget, escalate.
@@ -18,12 +20,17 @@
 // The waiting_merge pass routes a pending `skew`/`cap` decision (one not yet followed by a
 // {@link MERGE_GROUP_ROUTED_OUTCOME} row) to the existing `blocked` → fix-ci arm.
 
+import type { TrialMergeResult } from "./trialMerge.ts";
+
 /** Audit outcome: a queued PR was evicted after its merge group failed. Detail is JSON {@link EvictionRecord}. */
 export const MERGE_GROUP_FAILED_OUTCOME = "merge-group-failed";
 /** Audit outcome: a skew/cap decision was routed to the fix arm (consumes the decision). */
 export const MERGE_GROUP_ROUTED_OUTCOME = "merge-group-routed";
 /** Counted evict→re-enqueue cycles of ONE head after which the loop stops re-enqueueing. */
 export const EVICTION_CYCLE_CAP = 3;
+/** Innocent evictions of ONE unchanged head after which the decision becomes `cap` anyway (#1472):
+ *  a mis-attribution must never park a PR indefinitely. */
+export const INNOCENT_CYCLE_CAP = 3;
 
 export type Attribution = "culprit" | "innocent" | "unattributed";
 export type EvictionDecision = "innocent" | "transient" | "skew" | "cap";
@@ -113,10 +120,20 @@ export function attributeFailure(input: {
   const each = (f: MergeGroupFailure): boolean =>
     input.otherPrFiles.some((files) => namesAnyFile(`${f.name}\n${f.excerpt}`, files));
   if (input.failures.length > 0 && input.failures.every(each)) return "innocent";
-  // A failure is only ever attributed to the PR whose OWN check failed: when batch-mates shared the
-  // group and the logs do not name this PR's files, the eviction is not charged to it (#1395).
-  if (input.otherPrFiles.length > 0) return "innocent";
+  // Batch-mates merely being PRESENT is absence of evidence, not innocence (#1472): a whole-repo guard
+  // test or a truncated excerpt names nobody's files, so it stays `unattributed` (counted) unless a
+  // trial merge of this PR alone with the base disambiguates it (see {@link disambiguateByTrialMerge}).
   return "unattributed";
+}
+
+/** Pure: refine an `unattributed` failure in a SHARED group by evidence (#1472): the failing checks
+ *  re-run on this PR's head merged with the current base ALONE. `suite-failed` → `culprit` (ours, a
+ *  skew); `clean` → `innocent` (a batch-mate's); a merge conflict or no result keeps it `unattributed`. */
+export function disambiguateByTrialMerge(attribution: Attribution, trial: TrialMergeResult | null): Attribution {
+  if (attribution !== "unattributed" || trial === null) return attribution;
+  if (trial === "suite-failed") return "culprit";
+  if (trial === "clean") return "innocent";
+  return attribution;
 }
 
 /** Pure: the decision for a NEW eviction given the PR's prior audit rows (any order). */
@@ -125,7 +142,21 @@ export function decideEviction(
   current: { head: string; headGreen: boolean; failures: readonly MergeGroupFailure[]; attribution: Attribution },
 ): EvictionDecision {
   if (current.failures.length === 0) return "transient"; // not a check failure (conflict, manual dequeue, …)
-  if (current.attribution === "innocent") return "innocent";
+  if (current.attribution === "innocent") {
+    // Liveness backstop (#1472): repeated innocence of the same head ages out into the fix arm.
+    let innocents = 0;
+    for (const r of byIdDesc(rows)) {
+      if (r.outcome === MERGE_GROUP_ROUTED_OUTCOME) break;
+      if (r.outcome !== MERGE_GROUP_FAILED_OUTCOME) continue;
+      const rec = parseEvictionRecord(r.detail);
+      if (rec === null) continue;
+      // Count only the CONSECUTIVE run on this head: any eviction of another head in between resets
+      // it, so returning to an earlier SHA after a re-push starts afresh.
+      if (rec.head !== current.head) break;
+      if (rec.decision === "innocent") innocents++;
+    }
+    return innocents + 1 >= INNOCENT_CYCLE_CAP ? "cap" : "innocent";
+  }
   // Prior COUNTED evictions of this PR, newest first, ACROSS retries and head changes (so re-pushing
   // cannot reset the budget and bypass the cap); only a routing marker (a fix round) starts afresh.
   const prior: EvictionRecord[] = [];
@@ -280,6 +311,10 @@ export interface EvictionPorts {
   prFiles(): Promise<string[] | null>;
   /** Changed files of the other in-flight PRs of the repo (possible batch-mates). */
   otherPrFiles(): Promise<string[][]>;
+  /** Optional (#1472): run `checks` on this PR's head merged with the current base ALONE (the
+   *  trial-merge result vocabulary of `app/trialMerge.ts`); null when it could not be run. Consulted
+   *  only for an `unattributed` failure in a group that had batch-mates. */
+  trialMergeAlone?(checks: readonly string[]): Promise<TrialMergeResult | null>;
   /** Append an audit row. */
   insert(row: { outcome: string; method: string; detail: string }): Promise<void>;
 }
@@ -324,11 +359,12 @@ async function recordMergeGroupEvictionLocked(
   const seen = evictionAlreadyRecorded(rows, got.group);
   if (seen !== null) return { decision: seen.decision, record: seen };
   const prFiles = (await ports.prFiles()) ?? [];
-  const attribution = attributeFailure({
-    failures: got.failures,
-    prFiles,
-    otherPrFiles: prFiles.length > 0 ? await ports.otherPrFiles() : [],
-  });
+  const otherPrFiles = prFiles.length > 0 ? await ports.otherPrFiles() : [];
+  let attribution = attributeFailure({ failures: got.failures, prFiles, otherPrFiles });
+  if (attribution === "unattributed" && otherPrFiles.length > 0 && ports.trialMergeAlone !== undefined) {
+    const trial = await ports.trialMergeAlone(got.failures.map((f) => f.name)).catch(() => null);
+    attribution = disambiguateByTrialMerge(attribution, trial);
+  }
   const headGreen = st.failingCheckNames.length === 0;
   const decision = decideEviction(rows, { head, headGreen, failures: got.failures, attribution });
   const record = evictionRecord(head, got.failures, attribution, decision, got.group);
