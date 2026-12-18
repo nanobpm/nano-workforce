@@ -3831,12 +3831,17 @@ export async function healNwfClosedPr(
   // PR #1307 review (1): recovery must never reopen a PR whose owning run is terminal/cancelled. A
   // cancel derives `abandoned` on the tracking VIEW (the base row may still be a live transient), so
   // read BOTH; any terminal edge drops the marker and leaves the PR closed (no side effect).
-  const tracked = await prsTracking(data).get(prKey).catch(() => null);
-  if (isNwfRecoveryRunTerminal(row.status, tracked?.derived_status)) {
+  // PR #1307 review: re-run before EVERY reopen too — a cancel can land while the liveness probe is
+  // pending, so the pre-probe check alone would still reopen a cancelled run's PR.
+  const runTerminal = async (): Promise<boolean> => {
+    const cur = await prs(data).get(prKey).catch(() => null);
+    const tracked = await prsTracking(data).get(prKey).catch(() => null);
+    if (!isNwfRecoveryRunTerminal(cur?.status, tracked?.derived_status)) return false;
     await prs(data).update(prKey, { nwf_closed_at: null, updated_at: now() });
-    console.log(`[poller] skip reopen: owning run is terminal (${tracked?.derived_status ?? row.status}) -> ${prKey}`);
-    return "run-terminal";
-  }
+    console.log(`[poller] skip reopen: owning run is terminal (${tracked?.derived_status ?? cur?.status}) -> ${prKey}`);
+    return true;
+  };
+  if (await runTerminal()) return "run-terminal";
   const readLiveness =
     opts.readLiveness ??
     (async () =>
@@ -3858,6 +3863,7 @@ export async function healNwfClosedPr(
   // PR #1307 review: take the observation BEFORE reopening, and clear only via the generation-checked
   // helper — a delayed OPEN confirmation must never erase a NEWER nudge's marker (persisted after
   // this reopen started), or a restart before that nudge finishes strands an unmarked closed PR.
+  if (await runTerminal()) return "run-terminal";
   const observation = beginNwfCloseObservation(prKey);
   if (!(await reopen(repo, number).catch(() => false))) {
     if (await mergedNow()) {

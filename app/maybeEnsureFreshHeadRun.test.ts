@@ -834,3 +834,20 @@ test("maybeEnsureFreshHeadRun: a non-draft reopen never consults the draft hold"
   assertEquals(ret, "applied");
   assertEquals(read, false);
 });
+
+test("healNwfClosedPr: a cancel landing while the liveness probe is pending never reopens (PR #1307 review)", async () => {
+  const { data, row } = memData(prRow({ nwf_closed_at: "2026-12-14T09:37:52Z" }));
+  let reopened = false;
+  const r = await healNwfClosedPr(data, "o/r#1", "o/r", 1, async () => {
+    reopened = true;
+    return true;
+  }, {
+    readLiveness: async () => {
+      row().status = "abandoned"; // the operator cancels the owning run mid-probe
+      return "closed" as const;
+    },
+  });
+  assertEquals(r, "run-terminal");
+  assertEquals(reopened, false);
+  assertEquals(row().nwf_closed_at, null);
+});
