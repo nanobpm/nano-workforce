@@ -38,7 +38,7 @@ const TRAILING_TAG = /[([]\s*([a-z-]+)\s*[)\]]\s*\.?\s*$/i;
 const LEADING_TAG = /^\s*(?:[([]\s*([a-z-]+)\s*[)\]]|([a-z-]+)\s*:)\s+/i;
 
 /** The path a finding names (`path:line: …` or `path: …`), or null. */
-const PATH_PREFIX = /^\s*(?:[([][a-z-]+[)\]]\s*)?`?([\w./@+-]+\.[\w]+|[\w./@+-]+\/[\w.@+-]+)`?(?::\d+(?:-\d+)?)?:/i;
+const PATH_PREFIX = /^\s*(?:[([][a-z-]+[)\]]\s*)?`?([\w./@+\-[\]()~$%,=]+\.[\w]+|[\w./@+\-[\]()~$%,=]+\/[\w.@+\-[\]()~$%,=]+)`?(?::\d+(?:-\d+)?)?:/i;
 
 /** Whether `path` is a generated artifact the adversarial stage must not review (issue #1361 §3). */
 export function isGeneratedPath(path: string): boolean {

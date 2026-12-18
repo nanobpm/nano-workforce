@@ -76,3 +76,11 @@ test("triage: every recognised leading severity marker is stripped before path e
   const real = triageAdversarialFindings("blocking: src/real.ts:1: bug");
   assert.equal(real.blocking[0]?.path, "src/real.ts");
 });
+
+test("path matcher accepts [ ] ( ) segments (Next.js-style routes)", () => {
+  const t = triageAdversarialFindings("src/app/[id]/view.gen.ts:7: bad (blocking)\nsrc/app/(group)/page.ts:3: bug (blocking)");
+  assert.equal(t.generated.length, 1);
+  assert.equal(t.generated[0]?.path, "src/app/[id]/view.gen.ts");
+  assert.equal(t.blocking.length, 1);
+  assert.equal(t.blocking[0]?.path, "src/app/(group)/page.ts");
+});
