@@ -4480,6 +4480,22 @@ export async function createIssue(
   return { number, url };
 }
 
+/** Find an issue (open or closed) in `repo` whose body contains the exact `marker` (issue #1498: the
+ * hot-spot filer reconciles a stale claim against GitHub before it may create again). `null` when the
+ * search answers with no match; THROWS when the search could not run, so the caller never mistakes an
+ * unknown for "never filed". */
+export async function findIssueByMarker(repo: string, marker: string, token: string): Promise<{ number: number; url: string } | null> {
+  if (!isRepoSlug(repo)) throw new Error(`invalid repo slug: ${repo}`);
+  const q = encodeURIComponent(`repo:${repo} is:issue in:body "${marker.replace(/"/g, "")}"`);
+  const res = await githubJson("github.search-issues", "GET", `search/issues?q=${q}&per_page=100`, token);
+  if (res === null || !isRecord(res) || !Array.isArray(res.items)) throw new Error("issue search returned no result");
+  for (const raw of res.items) {
+    if (!isRecord(raw) || typeof raw.number !== "number" || typeof raw.html_url !== "string") continue;
+    if (typeof raw.body === "string" && raw.body.includes(marker)) return { number: raw.number, url: raw.html_url };
+  }
+  return null;
+}
+
 /** Best-effort read of an issue's lifecycle state (issue #1243: the skipped-run ownership guard and
  * the poller's terminal-but-open reconcile). `null` on ANY failure — the caller decides how to treat
  * an unknown state (the record-feature guard fails CLOSED to an operator escalation; the poller pass

@@ -105,6 +105,7 @@ import {
   fetchPrState,
   fetchReviewThreads,
   fetchTrialMergeAlone,
+  findIssueByMarker,
   githubRest,
   hasCopilotWorkStarted,
   hasPendingCopilotReviewer,
@@ -5696,11 +5697,32 @@ export async function trackConflictHotspot(data: DataLayer, repo: string, number
     const recorded = await recordConflictObservation(
       data,
       { repo, prNumber: number, headSha, baseRef: meta?.baseRef ?? null },
-      (r, n, base) => conflictingFilesAgainstBase(r, n, base, token),
+      (r, n, base, sha) => conflictingFilesAgainstBase(r, n, base, sha, token),
     );
-    if (recorded) await fileHotspotIssues(data, (r, title, body) => createIssue(r, title, body, token), { nowMs: Date.now() });
+    // Filing is NOT gated on a new episode: it runs as its own poller pass (fileConflictHotspotIssues).
+    if (recorded) await fileConflictHotspotIssues(data, token);
   } catch (err) {
     console.warn(`[hotspots] ${repo}#${number}: ${err}`);
+  }
+}
+
+/** The independent, idempotent split-issue filing pass (issue #1498): every poll, so a failed or
+ * interrupted filing is retried even when no new conflict episode is recorded. Never throws. */
+let filingInFlight = false;
+export async function fileConflictHotspotIssues(data: DataLayer, token: string): Promise<void> {
+  if (filingInFlight) return;
+  filingInFlight = true;
+  try {
+    await fileHotspotIssues(
+      data,
+      (r, title, body) => createIssue(r, title, body, token),
+      (r, marker) => findIssueByMarker(r, marker, token),
+      { nowMs: Date.now() },
+    );
+  } catch (err) {
+    console.warn(`[hotspots] filing pass: ${err}`);
+  } finally {
+    filingInFlight = false;
   }
 }
 
@@ -5717,6 +5739,8 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
   } catch (err) {
     console.error(`[poller] retire-retry: ${err}`);
   }
+  // 0a) Conflict hot-spot split issues (issue #1498): its own idempotent pass, independent of episodes.
+  await fileConflictHotspotIssues(data, token);
   // 0b) Overlap ordering is soft (issue #1397): re-evaluate it by readiness BEFORE the dependency
   // check, so a ready follower behind a not-ready leader is released (the edge reversed) this pass.
   try {

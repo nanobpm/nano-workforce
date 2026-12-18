@@ -299,7 +299,7 @@ export function parseMergeTreeConflicts(stdout: string): string[] {
 
 const safeRef = (ref: string) => /^[\w./-]+$/.test(ref) && !ref.includes("..") && !ref.startsWith("-");
 
-/** The files PR `prNumber` of `repo` conflicts on against the tip of `baseRef` (issue #1498), from
+/** The files PR `prNumber` of `repo` at exactly `headSha` conflicts on against the tip of `baseRef` (issue #1498), from
  * `git merge-tree`. `[]` when it merges cleanly; `null` when the check could not run (bad input, fetch
  * refused, timeout) — the caller records the conflict without files rather than guessing. Uses its own
  * bare cache so it never races the overlap check's repo-wide lock. */
@@ -307,10 +307,36 @@ export async function conflictingFilesAgainstBase(
   repo: string,
   prNumber: number,
   baseRef: string,
+  headSha: string,
   token: string,
   timeoutMs = 60_000,
 ): Promise<string[] | null> {
-  if (!safeRepo(repo) || !Number.isInteger(prNumber) || !safeRef(baseRef)) return null;
+  if (!safeRepo(repo) || !Number.isInteger(prNumber) || !safeRef(baseRef) || !/^[0-9a-f]{40}$/.test(headSha)) return null;
+  // Serialise the whole fetch/merge per repository: detached observations of different PRs share
+  // this bare cache and the base ref, so concurrent fetches would contend on its lock (PR #1506).
+  const prev = conflictFilesChains.get(repo) ?? Promise.resolve();
+  const run = prev.then(() => conflictingFilesUnlocked(repo, prNumber, baseRef, headSha, token, timeoutMs));
+  const tail = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  conflictFilesChains.set(repo, tail);
+  void tail.then(() => {
+    if (conflictFilesChains.get(repo) === tail) conflictFilesChains.delete(repo);
+  });
+  return run.catch(() => null);
+}
+
+const conflictFilesChains = new Map<string, Promise<void>>();
+
+async function conflictingFilesUnlocked(
+  repo: string,
+  prNumber: number,
+  baseRef: string,
+  headSha: string,
+  token: string,
+  timeoutMs: number,
+): Promise<string[] | null> {
   const deadlineAt = Date.now() + timeoutMs;
   const left = () => Math.max(1, deadlineAt - Date.now());
   const ctl = new AbortController();
@@ -331,7 +357,14 @@ export async function conflictingFilesAgainstBase(
       ctl.signal,
     );
     if (fetched.code !== 0) return null;
-    const res = await git(["merge-tree", "--write-tree", "--name-only", "--no-messages", base, head], dir, left(), undefined, ctl.signal);
+    // Merge the EXACT observed head, never whatever the PR points at now (a push/rebase mid-flight
+    // would misattribute another head's files). Fetch it by SHA if the PR ref has moved on.
+    const have = async () => (await git(["rev-parse", "--verify", "--quiet", `${headSha}^{commit}`], dir, left(), undefined, ctl.signal)).code === 0;
+    if (!(await have())) {
+      await git(["fetch", "--quiet", "--no-tags", `https://github.com/${repo}.git`, headSha], dir, left(), authEnv(token), ctl.signal);
+      if (!(await have())) return null;
+    }
+    const res = await git(["merge-tree", "--write-tree", "--name-only", "--no-messages", base, headSha], dir, left(), undefined, ctl.signal);
     const verdict = mergeTreeVerdict(res.code);
     if (verdict === null) return null;
     return verdict ? [] : parseMergeTreeConflicts(res.stdout);
