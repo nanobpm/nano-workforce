@@ -7111,8 +7111,12 @@ async function sweepOpenEscalationTasks(
       seen.add(userTaskKey);
       out.push({ userTaskKey, elementId, processInstanceKey: it.processInstanceKey == null ? "" : String(it.processInstanceKey), rootProcessInstanceKey: it.rootProcessInstanceKey == null ? "" : String(it.rootProcessInstanceKey), formKey: it.formKey == null ? "" : String(it.formKey) });
     }
-    if (items.length < limit) {
-      complete = true; // reached the last page: the open set is authoritative
+    // Only an EMPTY page proves the end (issue #940): an engine that clamps `page.limit` below the
+    // requested size returns a full-but-short page, and treating that as the last page silently
+    // truncated the open set while still reporting it COMPLETE — an open escalation past the clamp
+    // never reached `user_tasks`, and the complete-set delete gate even retired its row.
+    if (items.length === 0) {
+      complete = true; // reached the end: the open set is authoritative
       break;
     }
     from += items.length;
@@ -7628,6 +7632,39 @@ export async function pollUserTasks(
     [ISSUE_LABELLING_REVIEW_ELEMENT]: "triage",
   };
 
+  // PR subject recovery for an instance NO row tracks (issue #940): a PR's `process_key` names only ONE
+  // loop instance at a time, but a merge-loop can still be parked on `wait-merge-answer` after the row was
+  // re-pointed (a reconverge hand-back, a re-submit, a repeated `startMerge`). Keyed by the instance, that
+  // task fell back to `subject_key = processInstanceKey`, so it was missing from `/app/api/escalations`
+  // and from `/status` `openEscalation` while the row read `escalated`. Every review/merge-loop instance
+  // is seeded with its `prKey`, so recover the subject from that variable — the PR's ONE canonical key.
+  const prSubjectByPrKey = new Map<string, Subject>();
+  for (const pr of await prs(data).all()) {
+    prSubjectByPrKey.set(pr.pr_key, { type: "pr", key: pr.pr_key, title: pr.title, url: pr.url });
+  }
+  const prKeyByInstance = new Map<string, string | null>();
+  const prSubjectFromInstanceVars = async (elementId: string, processInstanceKey: string): Promise<Subject | undefined> => {
+    if (DEFAULT_SUBJECT_TYPE[elementId] !== "pr" || !processInstanceKey) return undefined;
+    if (typeof engine.searchVariables !== "function") return undefined;
+    let prKey = prKeyByInstance.get(processInstanceKey);
+    if (prKey === undefined) {
+      prKey = null;
+      try {
+        const rows = await engine.searchVariables({ processInstanceKey, scopeKey: processInstanceKey, name: "prKey" });
+        for (const row of rows) {
+          if (row.name !== "prKey" || String(row.scopeKey) !== processInstanceKey) continue;
+          const v: unknown = JSON.parse(row.value);
+          if (typeof v === "string" && v.trim() !== "") prKey = v.trim();
+        }
+      } catch (err) {
+        console.error(`[poller] PR subject recovery (${processInstanceKey}): ${err}`);
+      }
+      prKeyByInstance.set(processInstanceKey, prKey);
+    }
+    if (prKey === null) return undefined;
+    return prSubjectByPrKey.get(prKey) ?? { type: "pr", key: prKey, title: null, url: null };
+  };
+
   // The SINGLE enrichment derivation both discovery paths feed: resolve one open escalation task (by
   // element + the instance it parks on) into its desired-row context, enriching from its subject row
   // when the instance is tracked or a per-kind fallback when it is orphaned. Returns `null` for a
@@ -7642,7 +7679,10 @@ export async function pollUserTasks(
   const contextFor = async (elementId: string, userTaskKey: string, processInstanceKey: string, rootProcessInstanceKey: string, formKey: string): Promise<UserTaskContext | null> => {
     if (userTaskKindLabel(elementId) === undefined) return null;
     const root = rootProcessInstanceKey.trim();
-    const subj = subjectByInstance.get(processInstanceKey) ?? (root && root !== processInstanceKey ? subjectByInstance.get(root) : undefined);
+    const subj =
+      subjectByInstance.get(processInstanceKey) ??
+      (root && root !== processInstanceKey ? subjectByInstance.get(root) : undefined) ??
+      (await prSubjectFromInstanceVars(elementId, processInstanceKey));
     // Orphaned-task fallback: the kind implies its aggregate even when no subject row references the
     // instance. A delivery-human node's id is inlined (`delivery-human-task__<node>`), so its bucket is
     // derived from the predicate rather than the static per-element table.

@@ -1716,3 +1716,64 @@ test("pollUserTasks (engine-first): does NOT heal a JUST-escalated PR inside the
   assertEquals(byKey["o/r#fresh"].status, "escalated", "a just-escalated PR inside the grace window is spared the heal");
   assertEquals(byKey["o/r#old"].status, "converging", "a genuinely-stranded (old) PR is still healed");
 });
+
+// ── Issue #940: merge-loop `wait-merge-answer` missing from the inbox ───────────────────────────────
+test("pollUserTasks (engine-first): a merge-loop wait-merge-answer on an instance the PR row no longer names is keyed to its PR via `prKey` (issue #940)", async () => {
+  // Live shape: the row is `escalated` but its `process_key` was re-pointed (here: a fresh convergence
+  // instance), while the merge-loop instance is still parked on `wait-merge-answer`. Before #940 the task
+  // fell back to `subject_key = processInstanceKey`, so `/app/api/escalations` and `/status` missed it.
+  const { data, stores } = memData({
+    pull_requests: [
+      { pr_key: "o/r#1452", status: "escalated", process_key: "cp-new", url: "https://github.com/o/r/pull/1452", title: "Land it" },
+    ],
+    escalations: [{ id: 1, pr_key: "o/r#1452", status: "open", question: "merge stalled — decide" }],
+  });
+  const engine = {
+    ...fakeEngine({}),
+    searchVariables: async (f: { processInstanceKey?: string; scopeKey?: string; name?: string }) =>
+      f.processInstanceKey === "mp-old" && f.name === "prKey"
+        ? [{ name: "prKey", value: JSON.stringify("o/r#1452"), processInstanceKey: "mp-old", scopeKey: "mp-old" }]
+        : [],
+  } as unknown as EngineClient;
+  const restore = stubUserTaskSearch([
+    { userTaskKey: "616627", elementId: "wait-merge-answer", processInstanceKey: "mp-old", state: "CREATED" },
+  ]);
+  try {
+    await pollUserTasks(data, engine, REST);
+  } finally {
+    restore();
+  }
+  const byKey = Object.fromEntries((stores.user_tasks ?? []).map((r) => [r.user_task_key, r]));
+  assertEquals(Object.keys(byKey), ["616627"]);
+  assertEquals(byKey["616627"].subject_type, "pr");
+  assertEquals(byKey["616627"].subject_key, "o/r#1452");
+  assertEquals(byKey["616627"].subject_url, "https://github.com/o/r/pull/1452");
+  assertEquals(byKey["616627"].question, "merge stalled — decide");
+});
+
+test("pollUserTasks (engine-first): keeps paging past a SHORT page from an engine that clamps page.limit (issue #940)", async () => {
+  // An engine clamping `page.limit` to 50 returns a full-but-short page; the sweep must not read it as
+  // the last page (that truncated the open set while reporting it complete).
+  const { data, stores } = memData({});
+  const tasks: RawTask[] = Array.from({ length: 70 }, (_, i) => ({
+    userTaskKey: `ut-${i}`,
+    elementId: "wait-merge-answer",
+    processInstanceKey: `pi-${i}`,
+    state: "CREATED",
+  }));
+  const orig = globalThis.fetch;
+  // biome-ignore lint/suspicious/noExplicitAny: minimal fetch double
+  globalThis.fetch = (async (url: string | URL, init?: any) => {
+    const u = String(url);
+    if (u.endsWith("/process-instances/search")) return new Response(JSON.stringify({ items: [] }), { status: 200 });
+    if (!u.endsWith("/user-tasks/search")) return new Response("not found", { status: 404 });
+    const from: number = JSON.parse(init?.body ?? "{}")?.page?.from ?? 0;
+    return new Response(JSON.stringify({ items: tasks.slice(from, from + 50) }), { status: 200 });
+  }) as typeof fetch;
+  try {
+    await pollUserTasks(data, fakeEngine({}), REST);
+  } finally {
+    globalThis.fetch = orig;
+  }
+  assertEquals((stores.user_tasks ?? []).length, 70);
+});
