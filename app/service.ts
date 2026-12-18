@@ -86,6 +86,7 @@ import {
   enqueueViaComment,
   ensureFreshHeadRun,
   ensurePromotionPr,
+  type FreshHeadRunResult,
   fetchBranchHead,
   fetchDefaultBranch,
   fetchDraftHold,
@@ -4150,6 +4151,10 @@ export async function promoteDraftUnlessHeld(
  * self-heal that can never succeed. One implementation so the two verdicts can never drift (attempt
  * de-dupe, persistence, logging). `ensure` is injectable for tests; production uses the real
  * {@link ensureFreshHeadRun}. */
+/** Prefix of the `fresh_head_run_head` value recording an in-flight, app-owned draft toggle for a head
+ * (PR #1480 review). */
+export const TOGGLE_PENDING_PREFIX = "toggle-pending:";
+
 export async function maybeEnsureFreshHeadRun(
   data: DataLayer,
   repo: string,
@@ -4162,9 +4167,28 @@ export async function maybeEnsureFreshHeadRun(
   ensure: typeof ensureFreshHeadRun = ensureFreshHeadRun,
   readDraftHold: DraftHoldReader = (r, n) => fetchDraftHold(r, n, process.env.GITHUB_TOKEN ?? ""),
 ): Promise<boolean> {
+  // APP-OWNED RESTORE INTENT (PR #1480 review): a draft toggle persists `toggle-pending:<head>` BEFORE
+  // converting, so a convert whose mark-ready failed is reconciled on a later pass / after a restart —
+  // and our own ConvertToDraftEvent is never misread as a human hold that wedges the PR in draft.
+  const lastAction = pr.fresh_head_run_head;
+  if (lastAction?.startsWith(TOGGLE_PENDING_PREFIX)) {
+    const pendingHead = lastAction.slice(TOGGLE_PENDING_PREFIX.length);
+    if (!st.isDraft) {
+      // Restored (by us or a human): settle the intent; the head's nudge already fired.
+      await prs(data).update(prKey, { fresh_head_run_head: pendingHead, updated_at: now() });
+      return false;
+    }
+    if (pendingHead === st.headRefOid) {
+      const restored = (await ensure(repo, number, "ready").catch(() => false)) === true;
+      if (restored) await prs(data).update(prKey, { fresh_head_run_head: pendingHead, updated_at: now() });
+      console.log(`[poller] ${verdict} -> pending draft toggle restore ${restored ? "applied" : "failed"} -> ${prKey}`);
+      return restored;
+    }
+    // A pending intent for an OLD head never un-drafts a new head: fall through to the normal (hold-aware) path.
+  }
   const action = freshHeadRunAction(protocol, verdict, headRunPresenceCount(protocol, st), st.isDraft, {
     headRefOid: st.headRefOid,
-    lastActionHeadRefOid: pr.fresh_head_run_head,
+    lastActionHeadRefOid: lastAction,
   });
   if (!action) return false;
   // HUMAN DRAFT HOLD (issue #1140, PR #1314 review): a `"ready"` self-heal UN-DRAFTS the PR, so it is a
@@ -4174,15 +4198,24 @@ export async function maybeEnsureFreshHeadRun(
     console.log(`[poller] ${verdict} -> fresh head run (ready) refused: draft is on a human hold -> ${prKey}`);
     return false;
   }
-  let ok = await ensure(repo, number, action).catch(() => false);
+  if (action === "toggle" && st.headRefOid) {
+    await prs(data).update(prKey, { fresh_head_run_head: `${TOGGLE_PENDING_PREFIX}${st.headRefOid}`, updated_at: now() });
+  }
+  const first = await ensure(repo, number, action).catch((): FreshHeadRunResult => false);
+  if (first === "stranded") {
+    console.log(`[poller] ${verdict} -> fresh head run (toggle) stranded the PR in draft; restore pending -> ${prKey}`);
+    return false;
+  }
+  let ok = first;
   let applied: FreshHeadRunAction = action;
   // Issue #1478: a refused draft toggle falls back to close+reopen where the protocol allows it.
   if (!ok && action === "toggle" && protocol.freshHeadRun === "ready-or-reopen") {
     applied = "reopen";
-    ok = await ensure(repo, number, "reopen").catch(() => false);
+    ok = (await ensure(repo, number, "reopen").catch(() => false)) === true;
   }
-  if (ok && st.headRefOid) {
-    await prs(data).update(prKey, { fresh_head_run_head: st.headRefOid, updated_at: now() });
+  if (st.headRefOid && (ok || action === "toggle")) {
+    // Success records the head; a refused toggle (nothing converted) clears the pending intent.
+    await prs(data).update(prKey, { fresh_head_run_head: ok ? st.headRefOid : (pr.fresh_head_run_head ?? null), updated_at: now() });
   }
   console.log(`[poller] ${verdict} -> fresh head run (${applied}) ${ok ? "requested" : "skipped"} -> ${prKey}`);
   return ok;

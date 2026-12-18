@@ -3383,6 +3383,10 @@ export function isNotFoundMessage(msg: string): boolean {
   return /\(HTTP 404\)/.test(msg);
 }
 
+/** Outcome of {@link ensureFreshHeadRun}: `true` applied, `false` nothing changed (refused / no
+ * transport), `"stranded"` a draft toggle converted the PR to draft but could not mark it ready again. */
+export type FreshHeadRunResult = boolean | "stranded";
+
 /** Produce a fresh head `pull_request` run so branch protection has a run to count. `ready` marks
  * a draft ready (`gh pr ready`); `reopen` closes then reopens the PR (the `reopened` event fires a
  * fresh run). gh transport only — headless token mode can't reliably drive these, so it no-ops
@@ -3392,7 +3396,7 @@ export async function ensureFreshHeadRun(
   repo: string,
   number: number | string,
   action: FreshHeadRunAction,
-): Promise<boolean> {
+): Promise<FreshHeadRunResult> {
   return await withPrWrite(repo, number, () => ensureFreshHeadRunUnfenced(repo, number, action));
 }
 
@@ -3400,7 +3404,7 @@ async function ensureFreshHeadRunUnfenced(
   repo: string,
   number: number | string,
   action: FreshHeadRunAction,
-): Promise<boolean> {
+): Promise<FreshHeadRunResult> {
   if (!(await useGh())) return false;
   const n = String(number);
   try {
@@ -3414,7 +3418,13 @@ async function ensureFreshHeadRunUnfenced(
       try {
         await runGh(["pr", "ready", n, "--repo", repo], { site: "github.ensure-fresh-head-run" });
       } catch {
-        await runGh(["pr", "ready", n, "--repo", repo], { site: "github.ensure-fresh-head-run" });
+        try {
+          await runGh(["pr", "ready", n, "--repo", repo], { site: "github.ensure-fresh-head-run" });
+        } catch {
+          // Converted but not restored (PR #1480 review): report it distinctly so the caller neither
+          // falls back to reopen nor records success; its persisted restore intent heals a later pass.
+          return "stranded";
+        }
       }
     } else {
       await runGh(["pr", "close", n, "--repo", repo], { site: "github.ensure-fresh-head-run" });
