@@ -44,6 +44,16 @@ export type StewardGrants = ReadonlyMap<string, string>;
 
 const NO_GRANTS: StewardGrants = new Map();
 
+/** The grant key for a host-recorded closer-look ASSESSOR acceptance of `head` on `prKey`. The assessor
+ *  (app/closerLookAssessor.ts) posts an agent-attributed accept comment carrying the hidden marker
+ *  `<!-- nwf:closer-look-assessor <prKey>@<head> -->`; like the steward's, that text grants nothing on its
+ *  own — it counts only when `loadStewardGrants` found the host's `closer_look_assessments` accept row. */
+export function assessorGrantKey(prKey: string, head: string): string {
+  return `closer-look-assessor:${prKey}@${head.trim().toLowerCase()}`;
+}
+
+const ASSESSOR_MARKER_RE = /<!-- nwf:closer-look-assessor (\S+)@([0-9a-fA-F]{7,64}) -->/;
+
 /** The acceptor reported for a steward acceptance (never a human login). */
 export const STEWARD_ACCEPTOR = "escalation-steward";
 
@@ -82,19 +92,27 @@ function shaCompatible(a: string, b: string): boolean {
  *  counts) for any other agent-attributed comment, else the human comment author. `undefined` = an
  *  untrusted author (no marker in it counts at all). A carried line embeds its original acceptor, so it
  *  is read from an agent-posted audit comment too. */
-function acceptanceAuthor(c: IssueComment, grants: StewardGrants): { author: string | null; grantHead?: string } | undefined {
+type AcceptanceAuthor = { author: string | null; grantHead?: string; assessor?: boolean };
+
+function acceptanceAuthor(c: IssueComment, grants: StewardGrants): AcceptanceAuthor | undefined {
   if (!isTrustedAuthor(c.association, c.login)) return undefined;
   const body = c.body ?? "";
   if (hasAgentAttributionLine(body)) {
     const task = stewardAcceptanceTask(body);
-    const grantHead = task === null ? undefined : grants.get(task);
+    if (task === null) {
+      // A host-recorded assessor acceptance: the posting (trusted) account is the acceptor, bound to the head.
+      const am = ASSESSOR_MARKER_RE.exec(body);
+      const grantHead = am === null ? undefined : grants.get(assessorGrantKey(am[1], am[2]));
+      return grantHead === undefined ? { author: null } : { author: c.login, grantHead, assessor: true };
+    }
+    const grantHead = grants.get(task);
     return grantHead === undefined ? { author: null } : { author: STEWARD_ACCEPTOR, grantHead };
   }
   return { author: c.login };
 }
 
 /** Pure: the accepted sha + acceptor of one line under `who`, enforcing a steward grant's head. */
-function lineAcceptance(line: string, who: { author: string | null; grantHead?: string }): { sha: string; login: string } | null {
+function lineAcceptance(line: string, who: AcceptanceAuthor): { sha: string; login: string } | null {
   const m = markedAcceptance(line, who.author);
   if (m === null) return null;
   // A CARRIED line naming the steward is plain text any agent could post, and it names a NEW head the
@@ -105,6 +123,8 @@ function lineAcceptance(line: string, who: { author: string | null; grantHead?: 
   if (m.from !== undefined && m.login === STEWARD_ACCEPTOR) return null;
   // A granted steward comment authorises ONLY the head its completed task assessed — never a carried
   // line or an accept for another head smuggled into the same body.
+  // A granted assessor comment likewise authorises only its recorded head, first-hand (never a carry).
+  if (who.assessor === true) return who.grantHead !== undefined && m.from === undefined && shaCompatible(m.sha, who.grantHead) ? m : null;
   if (who.grantHead !== undefined && (m.login !== STEWARD_ACCEPTOR || !shaCompatible(m.sha, who.grantHead))) return null;
   return m;
 }

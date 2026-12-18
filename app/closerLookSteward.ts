@@ -20,6 +20,7 @@ import type { DataLayer } from "@nanobpm/urban";
 import { readEnv } from "./contracts.ts";
 import {
   assessmentHeadFromQuestion,
+  assessorGrantKey,
   isStewardAcceptanceComment,
   isStewardAgentId,
   STEWARD_ACCEPTOR,
@@ -283,6 +284,17 @@ export async function loadStewardGrants(data: DataLayer, prKey: string): Promise
     }
   } catch {
     return new Map();
+  }
+  // Host-recorded closer-look ASSESSOR acceptances (app/closerLookAssessor.ts writes the row before it
+  // posts its agent-attributed accept comment): the row, not the public comment text, is the grant. A
+  // read failure here grants no assessor acceptance but keeps the steward grants (fail closed per source).
+  try {
+    const accepted = data
+      .source()
+      .db.all<{ head_sha: string }>("SELECT head_sha FROM closer_look_assessments WHERE pr_key = ? AND decision = 'accept'", [prKey]);
+    for (const a of accepted) grants.set(assessorGrantKey(prKey, a.head_sha), a.head_sha);
+  } catch {
+    // no assessor grants
   }
   return grants;
 }

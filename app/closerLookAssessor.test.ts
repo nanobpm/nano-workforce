@@ -9,6 +9,7 @@ import { assert, assertEquals, assertStringIncludes } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
 import { bootTestApp } from "@nanobpm/urban-testkit";
 import { readCloserLook } from "./closerLook.ts";
+import { loadStewardGrants } from "./closerLookSteward.ts";
 import { parseReviewHead } from "./reviewWait.ts";
 import {
   type AssessorGithub,
@@ -87,7 +88,10 @@ test("accept: files a deferred-from-review follow-up and posts a gate-readable a
     const body = comments[0].body;
     assert(body.startsWith(`nano-assessment: accept ${HEAD.slice(0, 7)} — Bounded cost; an optimisation. Follow-up: https://github.com/o/r/issues/101`));
     // The converge-gate's acceptance reader matches it (as the operator account), and it is never feedback.
-    assertEquals(assessmentAcceptor([{ id: 1, login: "op", association: "OWNER", body, createdAt: "2026-01-01T00:00:00Z" }], HEAD), "op");
+    // Agent-attributed text alone grants nothing; the host-recorded assessment row is the grant.
+    const opComment = [{ id: 1, login: "op", association: "OWNER", body, createdAt: "2026-01-01T00:00:00Z" }];
+    assertEquals(assessmentAcceptor(opComment, HEAD), null);
+    assertEquals(assessmentAcceptor(opComment, HEAD, await loadStewardGrants(data, PR)), "op");
     assert(isRunOwnComment(body));
     const rec = listAssessments(data, PR);
     assertEquals(rec.length, 1);
