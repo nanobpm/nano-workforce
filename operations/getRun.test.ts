@@ -8,7 +8,7 @@ import type { AppApi } from "@nanobpm/urban";
 import { issueStateCommand } from "../app/featureReadiness.ts";
 import { noopLog } from "../test/log.ts";
 import { withTrackingViews } from "../test/trackingViews.ts";
-import handler from "./getRun.ts";
+import handler, { lookupRunKey } from "./getRun.ts";
 
 // biome-ignore lint/suspicious/noExplicitAny: test-only dynamic row shapes.
 type Row = any;
@@ -619,4 +619,23 @@ test("issue #1062: a PR or issue URL resolves to the canonical owner/repo#N run 
   assertEquals(byPrUrl.body.kind, "pr");
   const spoofed = (await handler(input("https://notgithub.com/o/r/pull/9"), app)) as Row;
   assertEquals(spoofed.status, 404);
+});
+
+test("issue #1062: an opaque URL-shaped key resolves EXACTLY before URL canonicalisation", async () => {
+  const url = "https://github.com/o/r/issues/5";
+  const runs: Record<string, string> = { [url]: "delivery", "o/r#5": "issue" };
+  const seen: string[] = [];
+  const lookup = async (k: string) => {
+    seen.push(k);
+    return runs[k] ?? null;
+  };
+  assertEquals(await lookupRunKey(url, lookup), "delivery");
+  assertEquals(seen, [url]);
+});
+
+test("issue #1062: a URL with no exact run falls back to its canonical owner/repo#N key", async () => {
+  const lookup = async (k: string) => (k === "o/r#5" ? "issue" : null);
+  assertEquals(await lookupRunKey("https://github.com/o/r/issues/5", lookup), "issue");
+  assertEquals(await lookupRunKey("https://github.com/o/r/pull/5", lookup), "issue");
+  assertEquals(await lookupRunKey("o/r#6", lookup), null);
 });

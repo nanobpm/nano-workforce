@@ -20,13 +20,22 @@ export function canonicalRunKey(key: string): string {
   return parsePr(key)?.prKey ?? parseIssue(key)?.planKey ?? key;
 }
 
+/** Resolve a submitted key: the EXACT key first (an idempotency key is opaque — a delivery-graph
+ *  runKey may itself be a URL), then its canonical `owner/repo#N` form as a fallback. */
+export async function lookupRunKey<T>(key: string, lookup: (k: string) => Promise<T | null>): Promise<T | null> {
+  const exact = await lookup(key);
+  if (exact) return exact;
+  const canonical = canonicalRunKey(key);
+  return canonical === key ? null : lookup(canonical);
+}
+
 export default defineOperation("getRun", async ({ req, query }, app) => {
   if (SECRET && req.headers.get("x-hook-secret") !== SECRET) {
     app.log.warn("getRun rejected: missing/invalid shared secret");
     return { status: 401, body: { error: "unauthorized" } };
   }
-  const key = typeof query.key === "string" ? canonicalRunKey(query.key.trim()) : "";
-  const run = key === "" ? null : await lookupRun(app.data, app.engine, key);
+  const key = typeof query.key === "string" ? query.key.trim() : "";
+  const run = key === "" ? null : await lookupRunKey(key, (k) => lookupRun(app.data, app.engine, k));
   if (!run) return { status: 404, body: { error: `nwf has never tracked a run with key ${key}` } };
   return { status: 200, body: run };
 });
