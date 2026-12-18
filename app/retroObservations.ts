@@ -78,7 +78,7 @@ function evidenceOf(v: unknown): string[] {
 }
 
 function confidenceOf(v: unknown): number | null {
-  const n = typeof v === "string" ? Number(v) : v;
+  const n = typeof v === "string" ? (v.trim() === "" ? null : Number(v)) : v;
   if (typeof n !== "number" || !Number.isFinite(n)) return null;
   return Math.min(1, Math.max(0, n));
 }

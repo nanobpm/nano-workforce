@@ -112,3 +112,11 @@ test("record: a non-unique insert failure (e.g. FOREIGN KEY) propagates", async 
   } catch { threw = true; }
   assertEquals(threw, true);
 });
+
+test("parse: blank/whitespace confidence strings stay null, not 0", () => {
+  for (const c of ["", "   ", "\t\n"]) {
+    const got = parseProcessObservations([{ observation: "o", confidence: c }]);
+    assertEquals(got[0].confidence, null);
+  }
+  assertEquals(parseProcessObservations([{ observation: "o", confidence: "0" }])[0].confidence, 0);
+});
