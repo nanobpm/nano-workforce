@@ -1,3 +1,10 @@
+## [0.282.0](https://github.com/nanobpm/nano-workforce/compare/v0.281.0...v0.282.0) (2026-12-18)
+
+### Features
+
+* **convergence:** severity-gate and budget the adversarial-review stage, record its hit rate ([#1381](https://github.com/nanobpm/nano-workforce/issues/1381)) ([4d189d1](https://github.com/nanobpm/nano-workforce/commit/4d189d154ecee57d331ff5b5fd9c946e7c09594f)), closes [#1361](https://github.com/nanobpm/nano-workforce/issues/1361)
+* show delivery-graph human prompt in the inbox via urban scope-chain prefill ([#1512](https://github.com/nanobpm/nano-workforce/issues/1512)) ([8743004](https://github.com/nanobpm/nano-workforce/commit/87430046a56cb018944fb16056bf676dc2a1c9c5)), closes [#1229](https://github.com/nanobpm/nano-workforce/issues/1229)
+
 ## [0.281.0](https://github.com/nanobpm/nano-workforce/compare/v0.280.0...v0.281.0) (2026-12-18)
 
 ### Features
