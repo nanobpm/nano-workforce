@@ -442,6 +442,9 @@ test("stderr reports from several concurrent workers are aggregated per file, ne
       const idx = names.flatMap((x, i) => (x.startsWith(`${n}-`) ? [i] : []));
       assert.equal(idx.length, 40, `${n}: every report line present exactly once`);
       assert.equal((idx.at(-1) ?? 0) - (idx[0] ?? 0), 39, `${n}: report is one contiguous block`);
+      const ids = idx.map((i) => names[i]).sort();
+      const expected = Array.from({ length: 40 }, (_, k) => `${n}-${k}`).sort();
+      assert.deepEqual(ids, expected, `${n}: every case id 0..39 reported exactly once`);
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });
