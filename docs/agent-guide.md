@@ -9,15 +9,14 @@ and runs agent-authored **delivery graphs**.
 - **Engine (Camunda-8 v2 REST) base:** `__ENGINE__`
 - **Source repository:** `nanobpm/nano-workforce`
 
-**Tools first, curl as fallback.** Over MCP, call the projected tool named in each
-recipe. Without MCP, use the curl door in the §10 crosswalk. If the deployment sets
+**CLI first.** Drive this instance with the generated `c8ctl nwf …` commands (built from
+this instance's OpenAPI spec). The bootstrap skill at `__BASE__/agent/skill` sets that up, and
+the driver skill at `__BASE__/agent/skill?variant=driver` is the playbook for it.
+**Alternatives:** over MCP, call the projected tool named in each recipe; with neither CLI nor
+MCP, use the curl door in the §10 crosswalk. If the deployment sets
 `NANO_PR_WEBHOOK_SECRET`, add `-H "x-hook-secret: <secret>"` to **every** request — the
 read endpoints (`/version`, `/status`, `/escalations`, `/agent`, `/agent/guide`, …) are
 guarded too, not only the POSTs.
-
-**CLI.** The same operations are generated as `c8ctl nwf …` commands from this instance's
-OpenAPI spec. The bootstrap skill at `__BASE__/agent/skill` sets that up, and the driver skill
-at `__BASE__/agent/skill?variant=driver` is the playbook for it.
 
 ---
 
