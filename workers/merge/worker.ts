@@ -27,6 +27,7 @@ import { abandonTokenFromUrl } from "../../app/abandon.ts";
 import { taskCompletions } from "../../app/agentCompletion.ts";
 import { githubAssessmentCarryReader, postAssessmentCarried } from "../../app/assessmentCarry.ts";
 import { checkBaseTarget, classifyBaseGuard } from "../../app/baseGuard.ts";
+import { loadStewardGrants } from "../../app/closerLookSteward.ts";
 import { type HeadReader, makeDefaultReadHead } from "../../app/currentHead.ts";
 import { findPostedCommand, parseRetryAt, postEnqueueCommentWithRetry, retryAtToken } from "../../app/enqueueComment.ts";
 import {
@@ -56,6 +57,7 @@ import {
   classifyAssessmentAnswer,
   HUMAN_ASSESSMENT_OUTCOME,
   isAssessmentOnly,
+  STEWARD_ACCEPTOR,
   verifiedAssessmentAnswer,
 } from "../../app/humanAssessment.ts";
 import { type IssueComment, listIssueComments } from "../../app/issuePrLink.ts";
@@ -409,7 +411,7 @@ export function makeHandler(deps: {
     validCompletion &&
     head0 !== undefined &&
     String(head0.outcome ?? "") === "review-findings" &&
-    String(head0.method ?? "") === "human-assessment" &&
+    (String(head0.method ?? "") === "human-assessment" || String(head0.method ?? "") === "steward-assessment") &&
     parseReviewHead(typeof head0.detail === "string" ? head0.detail : null) === headTrimmed &&
     assessmentFixCompletionId(typeof head0.detail === "string" ? head0.detail : null) === completionId;
   // A recorded verified `fix` replays on redelivery REGARDLESS of the latest verdict: a newer clean
@@ -426,6 +428,9 @@ export function makeHandler(deps: {
     // on THIS instance recorded after the park. The job's inherited `answer` variable is never trusted
     // on its own: a redelivered job, an agent/steward answer, or an auto-applied replay must not land.
     let answer: string | null = null;
+    // Who made the verified decision: the escalation steward (issue #1358) is recorded as such, never
+    // as a human approval.
+    let answeredBySteward = false;
     if (parkedOnThisHead) {
       const row = validCompletion ? await taskCompletions(app.data).get(completionId).catch(() => null) : null;
       answer = verifiedAssessmentAnswer(row, {
@@ -433,14 +438,18 @@ export function makeHandler(deps: {
         processInstanceKey: job.processInstanceKey != null ? String(job.processInstanceKey) : "",
         parkedAt: String(newest.at ?? ""),
       });
+      answeredBySteward = answer !== null && row?.actor_kind === "agent";
     }
     const decision = classifyAssessmentAnswer(answer);
     // A verified acceptance already recorded for THIS head survives landing retries: once an
     // `assessment-accepted` row exists for the head, a later `retry` row must not re-open the
     // assessment (it is no longer the newest row). A new head needs a new decision.
+    // A STEWARD acceptance is never cached: its authority is a live, revertible grant, so each landing
+    // retry re-derives it below against `loadStewardGrants` (review r4958641250).
     const acceptedBefore = prior.some(
       (r) =>
         String(r.outcome ?? "") === "assessment-accepted" &&
+        String(r.method ?? "") !== "steward-assessment" &&
         parseReviewHead(typeof r.detail === "string" ? r.detail : null) === headTrimmed,
     );
     if (decision === "fix" && replayFix) {
@@ -450,8 +459,8 @@ export function makeHandler(deps: {
       await app.data.table("merges", "id").insert({
         pr_key: prKey,
         outcome: "review-findings",
-        method: "human-assessment",
-        detail: `human assessment answered fix — re-entering convergence ${reviewHeadToken(headTrimmed)} ${assessmentFixCompletionToken(completionId)}`,
+        method: answeredBySteward ? "steward-assessment" : "human-assessment",
+        detail: `${answeredBySteward ? "steward" : "human"} assessment answered fix — re-entering convergence ${reviewHeadToken(headTrimmed)} ${assessmentFixCompletionToken(completionId)}`,
         at: now,
       });
       return { mergeStatus: "review-findings", assessmentAnswer: String(answer).trim() };
@@ -459,19 +468,23 @@ export function makeHandler(deps: {
     const acceptance: AssessmentAcceptance =
       acceptedBefore || decision === "accept" || comments === null
         ? { kind: "none" }
-        : await acceptanceFor(comments, headTrimmed, carry.reader(repo, prNumber));
+        : await acceptanceFor(comments, headTrimmed, carry.reader(repo, prNumber), await loadStewardGrants(app.data, prKey));
     if (acceptance.kind === "carried") await carry.post(repo, prNumber, acceptance.marker);
+    const byStewardAcceptance =
+      decision === "accept"
+        ? answeredBySteward
+        : (acceptance.kind === "exact" || acceptance.kind === "carried") && acceptance.acceptor === STEWARD_ACCEPTOR;
     if (acceptedBefore) {
       openFindings = [];
     } else if (decision === "accept" || acceptance.kind === "exact" || acceptance.kind === "carried") {
       await app.data.table("merges", "id").insert({
         pr_key: prKey,
         outcome: "assessment-accepted",
-        method: "human-assessment",
+        method: byStewardAcceptance ? "steward-assessment" : "human-assessment",
         detail:
           acceptance.kind === "carried"
-            ? `a human acceptance of ${acceptance.from.slice(0, 7)} carried to this merge-only head (PR diff unchanged) ${reviewHeadToken(headTrimmed)}`
-            : `a human accepted the "Needs a closer look" verdict ${reviewHeadToken(headTrimmed)}`,
+            ? `${byStewardAcceptance ? "a steward" : "a human"} acceptance of ${acceptance.from.slice(0, 7)} carried to this merge-only head (PR diff unchanged) ${reviewHeadToken(headTrimmed)}`
+            : `${byStewardAcceptance ? "the escalation steward (agent)" : "a human"} accepted the "Needs a closer look" verdict ${reviewHeadToken(headTrimmed)}`,
         at: now,
       });
       openFindings = [];
