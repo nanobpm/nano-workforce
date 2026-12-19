@@ -844,6 +844,14 @@ export const WIRE_CONTRACTS = {
 } as const satisfies Record<string, WireContract>;
 
 export const TYPE_CONTRACTS = {
+  ToolResourceParse: {
+    category: "type",
+    name: "ToolResourceParse",
+    owner: "app/toolResources.ts",
+    semantics:
+      "The ONE parse of a Bash TOOL_RESULT's terminal `nano.toolResources.v1` OBJECT (issue #1552): `measured` (allowlisted wallUs/userUs/systemUs/maxRssBytes + cpuUs = user + system), `unmeasured` with a distinct reason (absent | unknown_version | malformed — never zero), or `not_applicable` for non-Bash items. Shared by the compute cockpit and projection; RSS peaks combine with max, never sum.",
+    module: "app/toolResources.ts",
+  },
   ResolvedAgentSla: {
     category: "type",
     name: "ResolvedAgentSla",
