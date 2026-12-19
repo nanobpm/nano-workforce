@@ -11,6 +11,7 @@ import type { AppJobHandler } from "@nanobpm/urban";
 import { confirmMergedOnGitHub } from "../../app/github.ts";
 import { recordMergeVerified } from "../../app/mergedTruth.ts";
 import { parsePr } from "../../app/prParse.ts";
+import { releasePrRunLock } from "../../app/repoLockStore.ts";
 import { maybeStartRetro } from "../../app/retro.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
@@ -43,6 +44,10 @@ export function makeHandler(confirm: ConfirmMerged = confirmMergedOnGitHub): App
     // If this PR was the last of its epic to land, kick off the retrospective. Best-effort: a
     // failure here (or no epic) must never fail marking the PR merged — the retro is advisory.
     await maybeStartRetro(app.data, app.engine, prKey, app.log);
+
+    // The PR run's terminal edge (issue #1316): free the repo lock it carried from the convergence
+    // loop into the merge stage, and grant the next waiter. Idempotent (no row → no-op).
+    await releasePrRunLock(app.data, app.engine, prKey);
 
     return {};
   };

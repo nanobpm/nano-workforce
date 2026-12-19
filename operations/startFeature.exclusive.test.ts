@@ -5,6 +5,7 @@ import { assertEquals } from "#test-assert";
 import type { AppApi } from "@nanobpm/urban";
 import { resetDefaultBranchCache } from "../app/github.ts";
 import { noopLog } from "../test/log.ts";
+import { policySqlite } from "../test/policySqlite.ts";
 import { withTrackingViews } from "../test/trackingViews.ts";
 import startFeature, { parseExclusive } from "./startFeature.ts";
 
@@ -82,7 +83,7 @@ function makeApp() {
   };
   const app = {
     // `open()` is the raw-SQL seam (repo-lock admission); a no-op here.
-    data: { table: withTrackingViews(table), open: () => ({ exec: async () => ({ changed: 0 }), query: async () => [] }) },
+    data: { table: withTrackingViews(table), open: () => ({ exec: async () => ({ changed: 0 }), query: async () => [] }), source: policySqlite().source },
     engine: {
       createInstance: (req: { processDefinitionId?: string; variables?: Record<string, unknown> }) => {
         started.push(req);

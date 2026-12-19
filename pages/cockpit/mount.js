@@ -25,6 +25,8 @@
 // (`app/agentic/cockpit/transcript-derive.ts` + `app/agentic/transcript-events.ts`) that a drift-guard
 // test keeps byte-identical to its source.
 import { RelayChannelClient, TerminalSession } from "@nanobpm/agentic/cockpit";
+import { renderAgentHistory, renderAgentSessions } from "./generated/agent-history-render.js";
+import { agentHistoryView, agentSessionsView } from "./generated/agent-history-view.js";
 import { createIncrementalTranscript } from "./generated/transcript-derive.js";
 
 const DEFAULT_REFRESH_MS = 2000;
@@ -555,214 +557,13 @@ function transcriptSink(host, stream, opts = {}) {
   };
 }
 
-// ── engine agent-history projection + render (mirrors app/agentic/cockpit/agent-history-view.ts + -render.ts) ──
+// ── engine agent-history projection + render ──
 //
 // The CONSUMER half of the durable-agent-transcript work (issue #745/#747): the SETTLED agent-run list +
-// a selected run's ordered conversation turns + metrics, sourced from the engine read model
-// (`GET /agentic/agent-instances` + `…/{agentInstanceKey}/history`, served from `@nanobpm/urban`'s
-// EngineClient `searchAgentInstances` / `searchAgentInstanceHistory`), keyed by agentInstanceKey — NOT
-// a relay stream id (#744 moot for historical reads). The relay past-sessions panel above stays the
-// LIVE overlay only. Kept a faithful hand-twin of the server view/render modules (mount.js cannot
-// import them); the server modules carry the Node-tested SSOT.
-
-function humanCount(n) {
-  if (!Number.isFinite(n) || n < 0) return "0";
-  if (n < 1000) return String(n);
-  if (n < 1_000_000) return `${(n / 1000).toFixed(1)}k`;
-  return `${(n / 1_000_000).toFixed(1)}M`;
-}
-
-function humanMs(ms) {
-  if (ms == null || !Number.isFinite(ms) || ms <= 0) return undefined;
-  if (ms < 1000) return `${Math.round(ms)}ms`;
-  return `${(ms / 1000).toFixed(1)}s`;
-}
-
-function instanceLabel(i) {
-  const parts = [];
-  if (i.processDefinitionId != null && i.processDefinitionId !== "") parts.push(i.processDefinitionId);
-  if (i.elementId != null && i.elementId !== "") parts.push(i.elementId);
-  if (i.processInstanceKey != null && i.processInstanceKey !== "") parts.push(`inst ${i.processInstanceKey}`);
-  if (parts.length > 0) return parts.join(" \u00b7 ");
-  return i.agentInstanceKey;
-}
-
-function instanceMetrics(m) {
-  if (m == null) return undefined;
-  return `${humanCount(m.inputTokens)} in \u00b7 ${humanCount(m.outputTokens)} out \u00b7 ${m.modelCalls} calls \u00b7 ${m.toolCalls} tools`;
-}
-
-function agentSessionView(i) {
-  const capturedAt = i.completionDate ?? i.lastUpdatedDate ?? i.creationDate;
-  return {
-    agentInstanceKey: i.agentInstanceKey,
-    label: instanceLabel(i),
-    status: i.status,
-    metrics: instanceMetrics(i.metrics),
-    capturedAt: capturedAt != null && capturedAt !== "" ? capturedAt : undefined,
-  };
-}
-
-function agentSessionsView(report) {
-  const sessions = (report.items ?? [])
-    .map(agentSessionView)
-    .sort((a, b) => {
-      const byTime = String(b.capturedAt ?? "").localeCompare(String(a.capturedAt ?? ""));
-      return byTime !== 0 ? byTime : a.agentInstanceKey.localeCompare(b.agentInstanceKey);
-    });
-  return { sessions, count: sessions.length };
-}
-
-function turnText(r) {
-  return (r.content ?? [])
-    .filter((b) => b.contentType === "TEXT" && b.text != null && b.text !== "")
-    .map((b) => b.text)
-    .join("\n");
-}
-
-function turnMetrics(m) {
-  if (m == null) return undefined;
-  const dur = humanMs(m.durationMs);
-  const base = `${humanCount(m.inputTokens)} in \u00b7 ${humanCount(m.outputTokens)} out`;
-  return dur != null ? `${base} \u00b7 ${dur}` : base;
-}
-
-function turnTime(iso) {
-  if (iso == null || iso === "") return undefined;
-  const ms = Date.parse(iso);
-  if (!Number.isFinite(ms)) return undefined;
-  const d = new Date(ms);
-  const pad = (n) => String(n).padStart(2, "0");
-  return `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}`;
-}
-
-function agentHistoryView(report) {
-  const turns = (report.items ?? []).map((r) => ({
-    historyItemKey: r.historyItemKey,
-    loopIteration: r.loopIteration,
-    role: r.role,
-    text: turnText(r),
-    toolCalls: (r.toolCalls ?? []).map((c) => ({ toolCallId: c.toolCallId, toolName: c.toolName, elementId: c.elementId })),
-    metrics: turnMetrics(r.metrics),
-    producedAt: r.producedAt != null && r.producedAt !== "" ? r.producedAt : undefined,
-    time: turnTime(r.producedAt),
-  }));
-  return {
-    agentInstanceKey: report.agentInstanceKey,
-    instance: report.instance != null ? agentSessionView(report.instance) : undefined,
-    turns,
-    count: turns.length,
-  };
-}
-
-function agentSessionRow(doc, s, onSelect, activeInstanceKey) {
-  const row = el(doc, "tr", "cockpit-agent-session");
-  row.setAttribute("data-agent-instance-key", s.agentInstanceKey);
-  row.setAttribute("data-status", s.status);
-  if (activeInstanceKey === s.agentInstanceKey) row.setAttribute("data-active", "true");
-  const nameCell = el(doc, "td", "cockpit-td cockpit-agent-name");
-  const button = el(doc, "button", "cockpit-agent-select", s.label);
-  button.setAttribute("type", "button");
-  button.setAttribute("data-agent-instance-key", s.agentInstanceKey);
-  if (onSelect) button.addEventListener("click", () => onSelect(s.agentInstanceKey));
-  nameCell.appendChild(button);
-  row.appendChild(nameCell);
-  row.appendChild(el(doc, "td", "cockpit-td cockpit-agent-status", s.status));
-  row.appendChild(el(doc, "td", "cockpit-td cockpit-agent-metrics", s.metrics ?? ""));
-  row.appendChild(el(doc, "td", "cockpit-td cockpit-agent-captured", s.capturedAt ?? ""));
-  return row;
-}
-
-function renderAgentSessions(host, doc, view, onSelect, activeInstanceKey) {
-  host.replaceChildren();
-  const root = el(doc, "div", "cockpit-agent-history");
-  root.setAttribute("data-session-count", String(view.count));
-  const header = el(doc, "header", "cockpit-agent-header");
-  header.appendChild(el(doc, "h2", "cockpit-agent-title", "Agent history"));
-  const summary = el(doc, "span", "cockpit-agent-summary", String(view.count));
-  summary.setAttribute("data-summary", "agent-history");
-  header.appendChild(summary);
-  root.appendChild(header);
-  if (view.count === 0) {
-    const empty = el(doc, "div", "cockpit-agent-empty", "No agent runs recorded yet.");
-    empty.setAttribute("data-empty", "true");
-    root.appendChild(empty);
-    host.appendChild(root);
-    return;
-  }
-  const table = el(doc, "table", "cockpit-agent-table");
-  const thead = el(doc, "thead", "cockpit-agent-thead");
-  const head = el(doc, "tr", "cockpit-agent-head");
-  for (const label of ["run", "status", "metrics", "captured"]) head.appendChild(el(doc, "th", "cockpit-th", label));
-  thead.appendChild(head);
-  table.appendChild(thead);
-  const tbody = el(doc, "tbody", "cockpit-agent-tbody");
-  for (const s of view.sessions) tbody.appendChild(agentSessionRow(doc, s, onSelect, activeInstanceKey));
-  table.appendChild(tbody);
-  root.appendChild(table);
-  host.appendChild(root);
-}
-
-// One turn as a native collapsible <details> (collapsed by default); its <summary> heading (role,
-// iteration, timestamp, metrics) toggles the details body on click (#831).
-function agentTurnBlock(doc, t) {
-  const block = el(doc, "details", "cockpit-agent-turn");
-  block.setAttribute("data-history-item-key", t.historyItemKey);
-  block.setAttribute("data-role", t.role);
-  block.setAttribute("data-loop-iteration", String(t.loopIteration));
-  const meta = el(doc, "summary", "cockpit-agent-turn-meta");
-  meta.appendChild(el(doc, "span", "cockpit-agent-turn-role", t.role));
-  meta.appendChild(el(doc, "span", "cockpit-agent-turn-iter", `#${t.loopIteration}`));
-  if (t.time != null) {
-    const time = el(doc, "time", "cockpit-agent-turn-time", t.time);
-    if (t.producedAt != null) {
-      time.setAttribute("datetime", t.producedAt);
-      time.setAttribute("title", t.producedAt);
-    }
-    meta.appendChild(time);
-  }
-  if (t.metrics != null) meta.appendChild(el(doc, "span", "cockpit-agent-turn-metrics", t.metrics));
-  block.appendChild(meta);
-  const body = el(doc, "div", "cockpit-agent-turn-body");
-  if (t.text !== "") body.appendChild(el(doc, "pre", "cockpit-agent-turn-text", t.text));
-  if (t.toolCalls.length > 0) {
-    const tools = el(doc, "ul", "cockpit-agent-turn-tools");
-    for (const call of t.toolCalls) {
-      const li = el(doc, "li", "cockpit-agent-turn-tool", call.elementId != null && call.elementId !== "" ? `${call.toolName} (${call.elementId})` : call.toolName);
-      li.setAttribute("data-tool-call-id", call.toolCallId);
-      tools.appendChild(li);
-    }
-    body.appendChild(tools);
-  }
-  block.appendChild(body);
-  return block;
-}
-
-function renderAgentHistory(host, doc, view) {
-  host.replaceChildren();
-  const root = el(doc, "div", "cockpit-agent-transcript");
-  root.setAttribute("data-agent-instance-key", view.agentInstanceKey);
-  root.setAttribute("data-turn-count", String(view.count));
-  const header = el(doc, "header", "cockpit-agent-transcript-header");
-  header.appendChild(el(doc, "h3", "cockpit-agent-transcript-title", view.instance?.label ?? view.agentInstanceKey));
-  if (view.instance?.metrics != null) {
-    const m = el(doc, "span", "cockpit-agent-transcript-metrics", view.instance.metrics);
-    m.setAttribute("data-summary", "agent-instance-metrics");
-    header.appendChild(m);
-  }
-  root.appendChild(header);
-  if (view.count === 0) {
-    const empty = el(doc, "div", "cockpit-agent-transcript-empty", "No history for this run.");
-    empty.setAttribute("data-empty", "true");
-    root.appendChild(empty);
-    host.appendChild(root);
-    return;
-  }
-  const turns = el(doc, "div", "cockpit-agent-turns");
-  for (const t of view.turns) turns.appendChild(agentTurnBlock(doc, t));
-  root.appendChild(turns);
-  host.appendChild(root);
-}
+// a selected run's ordered conversation turns + metrics + compute (#1556), sourced from the engine read
+// model. The projection and renderer are the generated browser ESM of
+// app/agentic/cockpit/agent-history-view.ts + -render.ts (scripts/build-cockpit-browser.ts) — one
+// source of truth, no hand-twin to drift.
 
 // ── boot orchestration (mirrors app/agentic/cockpit/supply-boot.ts) ────────────────────────────
 
@@ -1501,7 +1302,7 @@ export function mountCockpit(host, opts = {}) {
       let sessions;
       try {
         sessions = agentSessionsView(report);
-        renderAgentSessions(agentRegion, doc, sessions, viewAgentHistory, shownAgentInstanceKey);
+        renderAgentSessions(agentRegion, doc, sessions, { onSelect: viewAgentHistory, activeInstanceKey: shownAgentInstanceKey ?? undefined });
       } catch (err) {
         onError(err);
         return;

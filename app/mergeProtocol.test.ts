@@ -112,8 +112,8 @@ const NANO: MergeProtocol = parseMergeProtocol({
 });
 
 test("freshHeadRunAction: fires in the frugal-CI stuck state (no run + waiting)", () => {
-  // ready PR, no head run at all → reopen (ready-or-reopen, not a draft)
-  assertEquals(freshHeadRunAction(NANO, "waiting", 0, false), "reopen");
+  // ready PR, no head run at all → draft toggle (ready-or-reopen, not a draft; issue #1478)
+  assertEquals(freshHeadRunAction(NANO, "waiting", 0, false), "toggle");
   // draft PR, no head run → mark ready
   assertEquals(freshHeadRunAction(NANO, "waiting", 0, true), "ready");
 });
@@ -146,7 +146,7 @@ test("freshHeadRunAction: a 'draft' verdict self-heals like waiting (issue #454)
 test("freshHeadRunAction: fires once per landing-attempt head, then re-fires after rebase", () => {
   assertEquals(
     freshHeadRunAction(NANO, "waiting", 0, false, { headRefOid: "h1", lastActionHeadRefOid: null }),
-    "reopen",
+    "toggle",
   );
   assertEquals(
     freshHeadRunAction(NANO, "waiting", 0, false, { headRefOid: "h1", lastActionHeadRefOid: "h1" }),
@@ -154,7 +154,7 @@ test("freshHeadRunAction: fires once per landing-attempt head, then re-fires aft
   );
   assertEquals(
     freshHeadRunAction(NANO, "waiting", 0, false, { headRefOid: "h2", lastActionHeadRefOid: "h1" }),
-    "reopen",
+    "toggle",
   );
 });
 
@@ -171,10 +171,17 @@ test("freshHeadRunAction: protocol.freshHeadRun=none is a no-op (default repos u
   assertEquals(freshHeadRunAction(DEFAULT_MERGE_PROTOCOL, "waiting", 0, false), null);
 });
 
-test("freshHeadRunAction: mode=ready only acts on drafts", () => {
+test("freshHeadRunAction: mode=ready marks a draft ready and toggles a non-draft (issue #1478)", () => {
   const readyOnly = parseMergeProtocol({ freshHeadRun: "ready", land: { method: "gh-merge" } });
   assertEquals(freshHeadRunAction(readyOnly, "waiting", 0, true), "ready");
-  assertEquals(freshHeadRunAction(readyOnly, "waiting", 0, false), null); // not a draft → nothing to ready
+  // Required checks absent on the head of an already-ready PR (CI skips `synchronize`): toggle.
+  assertEquals(freshHeadRunAction(readyOnly, "waiting", 0, false), "toggle");
+  assertEquals(freshHeadRunAction(readyOnly, "waiting", 1, false), null); // a run exists → wait
+});
+
+test("freshHeadRunAction: mode=reopen keeps close+reopen for a non-draft", () => {
+  const reopenOnly = parseMergeProtocol({ freshHeadRun: "reopen", land: { method: "gh-merge" } });
+  assertEquals(freshHeadRunAction(reopenOnly, "waiting", 0, false), "reopen");
 });
 
 // The nano-bpm merge protocol: 3 required checks, one skip-tolerant.
@@ -206,7 +213,7 @@ test("headRunPresenceCount: required-aware — Mergify's incidental check doesn'
   // remedy must see 0 and fire the reopen.
   const st = { totalChecks: 1, presentCheckNames: ["Mergify Merge Queue"] };
   assertEquals(headRunPresenceCount(NANO_REQ, st), 0);
-  assertEquals(freshHeadRunAction(NANO_REQ, "waiting", headRunPresenceCount(NANO_REQ, st), false), "reopen");
+  assertEquals(freshHeadRunAction(NANO_REQ, "waiting", headRunPresenceCount(NANO_REQ, st), false), "toggle");
 });
 
 test("headRunPresenceCount: a present required check reads as run-exists (no reopen)", () => {

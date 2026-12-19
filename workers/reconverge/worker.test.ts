@@ -301,6 +301,8 @@ test("a closed-unmerged PR is abandoned and no replacement run is submitted", as
         update: async (_k: string, patch: Record<string, unknown>) => (name === "pull_requests" && prUpdates.push(patch), undefined),
         upsert: async () => undefined,
       }),
+      // Raw SQL surface: abandonClosedPr releases the PR run's repo lock (issue #1316); no lock rows here.
+      open: () => ({ exec: async () => ({ changed: 0 }), query: async () => [] }),
     },
     engine: {},
     log: noopLog(),

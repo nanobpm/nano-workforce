@@ -8,6 +8,7 @@
 // `pr.progress-check` step that compares the PR head SHA across rounds and routes an `addressed`
 // round whose head did not advance to the human `wait-answer` escalation instead of another review.
 import { readFileSync } from "node:fs";
+import { rejects } from "node:assert/strict";
 import { test } from "node:test";
 import { assert, assertEquals, assertStringIncludes } from "#test-assert";
 import { convergedHeadRoute, decideProgress, MAX_HUSK_RETRIES, noProgressQuestion, routeProgress } from "./roundProgress.ts";
@@ -1164,7 +1165,8 @@ test("capture-head runs BEFORE review-round on EVERY round entry (round-entry he
   assertStringIncludes(capture[0], 'type="pr.capture-head"');
   // All four round-entry flows target capture-head, not review-round.
   for (const [id, src] of [
-    ["f_start", "Start"],
+    // Start → lock-wait (acquire → granted; drain-bounded, issue #1318) → capture-head (issue #1316).
+    ["f_start", "lock-wait"],
     ["f_reviewLoop", "wait-review"],
     // record-answer → gw-answer-route → (default) capture-head; the assessment-accept arm (#1037)
     // re-checks the gate instead and dispatches no round, so it never reaches capture-head.
@@ -1490,7 +1492,7 @@ test("progress-check: red CI with the fix budget spent, or unresolved threads, s
 
 test("convergence-loop BPMN: gw-progress ends on prGone and gw-husk routes ciRed to senior:fix-ci (#988)", () => {
   const xml = readFileSync(new URL("../resources/processes/convergence-loop.bpmn", import.meta.url), "utf8");
-  assertStringIncludes(xml, 'sourceRef="gw-progress" targetRef="EndPrGone"');
+  assertStringIncludes(xml, 'sourceRef="gw-progress" targetRef="lock-release-gone"');
   assertStringIncludes(xml, '=prGone = "merged" or prGone = "closed"');
   assertStringIncludes(xml, 'sourceRef="gw-husk" targetRef="liveness-fixci"');
   assertStringIncludes(xml, 'sourceRef="gw-fixci-live" targetRef="converge-fix-ci"');
@@ -1665,4 +1667,14 @@ test("progress-check: a cancelled run (unchanged process key, instance TERMINATE
   } finally {
     promoteDraftForTest = undefined;
   }
+});
+
+test("makeDefaultReadHead: throwOnError surfaces PR and branch-ref read errors instead of a silent null (#1505)", async () => {
+  const boom = () => Promise.reject(new Error("gh: HTTP 502"));
+  const prErr = await makeReader({ fetchPrHead: boom, fetchBranchHead: async () => "x" });
+  await rejects(prErr("o/r", 1, undefined, { throwOnError: true }), /HTTP 502/);
+  assertEquals(await prErr("o/r", 1), null);
+  const refErr = await makeReader({ fetchPrHead: async () => ({ headRef: "b", headRepo: "o/r", headSha: "s" }), fetchBranchHead: boom });
+  await rejects(refErr("o/r", 1, undefined, { throwOnError: true }), /HTTP 502/);
+  assertEquals(await refErr("o/r", 1), null);
 });

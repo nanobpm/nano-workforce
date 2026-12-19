@@ -52,10 +52,14 @@ function memData(): { data: DataLayer; stores: Record<string, any[]> } {
     open: () => ({
       query: async (sql: string, params: any[] = []) => {
         const rows = memHeldQuery(stores, sql, params);
+        // The waiting_deps pass reads repo-lock state (issue #1316); no lock rows here.
+        if (!rows && /"repo_locks"|"feature_runs"|"pull_requests"|__tracking/.test(sql)) return [];
         if (!rows) throw new Error(`memData.open().query: unsupported statement: ${sql}`);
         return rows;
       },
       exec: async (sql: string, params: any[] = []) => {
+        // The waiting_deps pass parks/takes back a PR run's repo-lock hold (issue #1316); no lock rows here.
+        if (/"repo_locks"/.test(sql)) return { changed: 0 };
         const res = memStatusCas(stores, sql, params);
         if (!res) throw new Error(`memData.open().exec: unsupported statement: ${sql}`);
         return res;

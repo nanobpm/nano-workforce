@@ -86,6 +86,7 @@
         <nano:shape id="LockAcquireIn" name="Repo lock acquire — input">
           <nano:extend name="featureKey" type="string" optional="true" />
           <nano:extend name="planKey" type="string" optional="true" />
+          <nano:extend name="prKey" type="string" optional="true" />
           <nano:extend name="repo" type="string" />
           <nano:extend name="lockMode" type="string" optional="true" />
         </nano:shape>
@@ -95,6 +96,7 @@
         <nano:shape id="LockReleaseIn" name="Repo lock release — input">
           <nano:extend name="featureKey" type="string" optional="true" />
           <nano:extend name="planKey" type="string" optional="true" />
+          <nano:extend name="prKey" type="string" optional="true" />
           <nano:extend name="repo" type="string" />
         </nano:shape>
         <nano:shape id="ConvergeFeatureIn" name="Converge feature PR — input">
@@ -119,6 +121,7 @@
           <nano:extend name="probeTimeout" type="string" optional="true" />
           <nano:extend name="agentSlaTimeout" type="string" optional="true" />
           <nano:extend name="exclusive" type="boolean" optional="true" />
+          <nano:extend name="autoAcceptAfterRounds" type="integer" optional="true" />
         </nano:shape>
       </nano:shapes>
     </bpmn:extensionElements>

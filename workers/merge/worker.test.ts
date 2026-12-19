@@ -11,7 +11,7 @@ import { _clearMergeProtocolCache } from "../../app/mergeProtocol.ts";
 import { reviewHeadToken } from "../../app/reviewWait.ts";
 import { noopLog } from "../../test/log.ts";
 import { withDependencyLock } from "../../app/service.ts";
-import handler, { makeHandler, phaseCappedTimeoutMs, productionCarry } from "./worker.ts";
+import handler, { makeHandler, readBackstopWithRetry, phaseCappedTimeoutMs, productionCarry } from "./worker.ts";
 
 function fakeApp() {
   const stores: Record<string, Record<string, unknown>[]> = {
@@ -21,6 +21,8 @@ function fakeApp() {
   return {
     app: {
       data: {
+        // Raw SQL surface: the closed-PR abandon releases the PR run's repo lock (issue #1316); no lock rows here.
+        open: () => ({ exec: async () => ({ changed: 0 }), query: async () => [] }),
         table(name: string, key: string) {
           const store = (stores[name] ??= []);
           return {
@@ -603,7 +605,7 @@ for (const [label, readReview, readHeadSha] of [
       },
       async (calls) => {
         const { app, stores } = fakeApp();
-        const backstop = makeHandler({ readReview, readHeadSha } as any);
+        const backstop = makeHandler({ readReview, readHeadSha, backstopRetry: { sleep: async () => {} } } as any);
         const out = (await backstop(
           { variables: { prKey: "acme/widgets#27", repo: "acme/widgets", prNumber: 27 } } as any,
           app,
@@ -633,7 +635,7 @@ test("pr.merge #927: reproduces nano-bpm#1467 — review REQUESTED but not yet a
       },
       async (calls) => {
         const { app, stores } = fakeApp();
-        const backstop = makeHandler({ readReview, readHeadSha: async () => "e597b399" } as any);
+        const backstop = makeHandler({ readReview, readHeadSha: async () => "e597b399", backstopRetry: { sleep: async () => {} } } as any);
         const out = (await backstop(
           { variables: { prKey: "acme/widgets#1467", repo: "acme/widgets", prNumber: 1467 } } as any,
           app,
@@ -2111,4 +2113,67 @@ test("pr.merge #1497: a clean rebase of a review WITH open findings does not car
     assertEquals(stores.merges.some((r) => r.outcome === "review-carried"), false);
     assertEquals(posts.length, 0);
   });
+});
+
+// Assembled at runtime so the source carries no token-shaped literal.
+const FAKE_TOKEN = ["ghp", "_", "a".repeat(36)].join("");
+
+test("readBackstopWithRetry #1505: a transient failure is retried with backoff and its real cause is logged", async () => {
+  const logs: string[] = [];
+  const sleeps: number[] = [];
+  let n = 0;
+  const out = await readBackstopWithRetry(
+    "head read",
+    async () => {
+      n++;
+      if (n === 1) throw new Error(`gh exited 1: token ${FAKE_TOKEN} rejected`);
+      if (n === 2) return "  ";
+      return "h1";
+    },
+    (v) => typeof v === "string" && v.trim() !== "",
+    (m) => logs.push(m),
+    { maxAttempts: 3, baseDelayMs: 10, sleep: async (ms) => { sleeps.push(ms); } },
+  );
+  assertEquals(out, "h1");
+  assertEquals(sleeps, [10, 20]);
+  assertEquals(logs.length, 2);
+  assertEquals(logs[0].includes("gh exited 1"), true);
+  assertEquals(logs[0].includes(FAKE_TOKEN), false);
+  assertEquals(logs[1].includes("empty value"), true);
+});
+
+test("readBackstopWithRetry #1505: a persistent failure resolves null after maxAttempts, each logged; a hung read times out", async () => {
+  const logs: string[] = [];
+  const out = await readBackstopWithRetry("review read", () => new Promise<null>(() => {}), (v) => v != null, (m) => logs.push(m), {
+    maxAttempts: 2,
+    attemptBudgetMs: 5,
+    sleep: async () => {},
+  });
+  assertEquals(out, null);
+  assertEquals(logs.length, 2);
+  assertEquals(logs.every((l) => l.includes("timed out")), true);
+});
+
+test("pr.merge #1505: a backstop read that fails once then recovers does NOT escalate", async () => {
+  await withGithub(
+    (url) => {
+      if (/\/pulls\/\d+\/merge$/.test(url)) return new Response(JSON.stringify({ merged: true }), { status: 200 });
+      return backstopRoutes(url);
+    },
+    async () => {
+      const { app, stores } = fakeApp();
+      let n = 0;
+      const backstop = makeHandler({
+        readReview: async () => {
+          if (n++ === 0) throw new Error("timeout");
+          return { body: "lgtm", commitId: "h9" };
+        },
+        readHeadSha: async () => "h9",
+        backstopRetry: { sleep: async () => {} },
+      } as any);
+      const out = (await backstop({ variables: { prKey: "acme/widgets#28", repo: "acme/widgets", prNumber: 28 } } as any, app)) as Record<string, unknown>;
+      assertEquals(out.mergeStatus === "blocked" && String(out.question).includes("could not be read"), false);
+      assertEquals(stores.merges.some((m) => m.method === "review-backstop" && m.outcome === "blocked"), false);
+    },
+  );
 });

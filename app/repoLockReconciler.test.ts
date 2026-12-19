@@ -320,27 +320,34 @@ test("startFeature restart of a terminal feature with no PR releases its process
   assert.deepEqual(locks(db), []);
 });
 
-test("startFeature restart of a converging feature rebinds its lock onto the in-flight PR key", async () => {
+test("startFeature restart of a converging feature whose PR is in flight is refused and keeps its lock", async () => {
   const { data, db } = fresh();
   seedRun(db, "o/r#4", "converging");
   seedPr(db, "o/r#88", "waiting_merge", "p9");
   db.prepare(`UPDATE feature_runs SET process_key='9101', pr_key='o/r#88' WHERE feature_key='o/r#4'`).run();
   seedLock(db, "o/r", "9101", "exclusive", "held", "1");
-  await withHermeticGithub(() => startFeature(data, restartEngine("9102"), RESTART_ISSUE, "main", false, false).then(() => {}));
-  assert.deepEqual(locks(db).map((l) => [l.run_key, l.state]), [["o/r#88", "held"]]);
+  // Issue #1364: a feature whose handed-off PR is still in flight is never re-dispatched.
+  await assert.rejects(
+    withHermeticGithub(() => startFeature(data, restartEngine("9102"), RESTART_ISSUE, "main", false, false).then(() => {})),
+    /still in flight/,
+  );
+  assert.deepEqual(locks(db).map((l) => [l.run_key, l.state]), [["9101", "held"]]);
   const { engine } = fakeEngine();
   assert.deepEqual((await reconcileRepoLocks(repoLockDeps(data, engine))).released, []);
 });
 
-test("startFeature restart of a converging feature rebinds a FEATURE-key exclusive lock onto the PR key", async () => {
+test("startFeature restart of a converging feature keeps a FEATURE-key exclusive lock while its PR is in flight", async () => {
   const { data, db } = fresh();
   seedRun(db, "o/r#4", "converging");
   seedPr(db, "o/r#88", "waiting_merge", "p9");
   db.prepare(`UPDATE feature_runs SET process_key='9201', pr_key='o/r#88' WHERE feature_key='o/r#4'`).run();
   seedLock(db, "o/r", "o/r#4", "exclusive", "held", "1");
-  await withHermeticGithub(() => startFeature(data, restartEngine("9202"), RESTART_ISSUE, "main", false, false).then(() => {}));
+  await assert.rejects(
+    withHermeticGithub(() => startFeature(data, restartEngine("9202"), RESTART_ISSUE, "main", false, false).then(() => {})),
+    /still in flight/,
+  );
   const rows = db.prepare(`SELECT run_key, mode, state FROM repo_locks WHERE state IN ('held','queued')`).all().map((r) => ({ ...r }));
-  assert.deepEqual(rows, [{ run_key: "o/r#88", mode: "exclusive", state: "held" }]);
+  assert.deepEqual(rows, [{ run_key: "o/r#4", mode: "exclusive", state: "held" }]);
 });
 
 test("restart before the poll: a resubmitted PR's old process-key lock stays resolvable and is released when it ends", async () => {
@@ -457,11 +464,10 @@ test("startFeature restart of a converging feature whose PR is not enrolled yet 
   seedLock(db, "o/r", "9501", "exclusive", "held", "1");
   let created = 0;
   const engine = { createInstance: async () => ({ processInstanceKey: String(9502 + created++) }) } as unknown as EngineClient;
-  let outcome = "";
-  await withHermeticGithub(async () => {
-    outcome = (await startFeature(data, engine, RESTART_ISSUE, "main", false, false)).outcome;
-  });
-  assert.equal(outcome, "already-active");
+  await assert.rejects(
+    withHermeticGithub(() => startFeature(data, engine, RESTART_ISSUE, "main", false, false).then(() => {})),
+    /still being handed off/,
+  );
   assert.equal(created, 0);
   assert.deepEqual(locks(db).map((l) => [l.run_key, l.state]), [["9501", "held"]]);
 });

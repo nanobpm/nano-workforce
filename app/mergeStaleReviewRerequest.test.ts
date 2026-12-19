@@ -46,10 +46,14 @@ function memData(): { data: DataLayer; stores: Record<string, any[]> } {
     open: () => ({
       query: async (sql: string, params: any[] = []) => {
         const rows = memHeldQuery(stores, sql, params);
+        // The repo-lock reads (issue #1316) find no lock rows here.
+        if (!rows && /"repo_locks"|"feature_runs"|"pull_requests"|__tracking/.test(sql)) return [];
         if (!rows) throw new Error(`memData.open().query: unsupported statement: ${sql}`);
         return rows;
       },
       exec: async (sql: string, params: any[] = []) => {
+        // The merge pass takes back a parked PR-run repo-lock hold before any merge work (issue #1316); no lock rows here.
+        if (/"repo_locks"/.test(sql)) return { changed: 0 };
         const cas = memStatusCas(stores, sql, params);
         if (cas) return cas;
         throw new Error(`memData.open().exec: unsupported statement: ${sql}`);

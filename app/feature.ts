@@ -29,19 +29,13 @@ import {
 import { deriveEffectiveSettings, type EffectiveSettings } from "./effectiveSettings.ts";
 import { freezeFollowUpPolicyOntoPr, recordPriorRunPr } from "./followUpPolicy.ts";
 import { coalesceTitle, fetchIssueLabels, fetchIssueTitle } from "./github.ts";
-import { derivedTrackingTable } from "./instanceTracking.ts";
+import { activeStatusesFor, derivedTrackingTable } from "./instanceTracking.ts";
 import { issueReadCommand } from "./operatorFeedback.ts";
 import { ESCALATION_SLA_TIMEOUT, normalizeBaseBranch, type ParsedIssue, renderBaseBranchBrief } from "./plan.ts";
 import type { ReadinessProbe } from "./readiness.ts";
 import { requireRepoEnvelopeVars, sliceBranchCreate } from "./repoEnvelope.ts";
 import { LOCK_DRAIN_TIMEOUT } from "./repoLock.ts";
-import {
-  admitRepoLock,
-  rebindRepoLocks,
-  releaseRepoLocksOf,
-  wakeLockWaiter,
-  withRepoLock,
-} from "./repoLockStore.ts";
+import { admitRepoLock, releaseRepoLocksOf, releaseSettledChildPrCover, wakeLockWaiter, withRepoLock } from "./repoLockStore.ts";
 import { recordRunAgentSla } from "./runAgentSla.ts";
 
 /** Optional intake-time readiness gate for a feature run (issue #295): the `capability`/`command`/…
@@ -772,6 +766,38 @@ async function startFeatureSerialized(
       ...(adopt || autoResolveEscalationsArg === true ? { autoResolveEscalationsAdopted: true } : {}),
     };
   }
+  // A settled feature run whose handed-off PR run is still in flight must not be re-dispatched (issue
+  // #1316 review): re-seeding clears `pr_key`, the association the PR's terminal release uses to free the
+  // hold the feature run retains for it — stranding an exclusive lock or stripping its protection.
+  const childPr = trackedExisting?.pr_key
+    ? await derivedTrackingTable<{ derived_status: string }>(data, "pull_requests", "pr_key").get(trackedExisting.pr_key)
+    : null;
+  // A MISSING PR row is not evidence of settledness (issue #1364 review): `pr.converge-feature` writes
+  // `converging` + `pr_key` BEFORE it enrolls the PR, so a redispatch in that window would clear the
+  // association and release the parent's cover while the original handoff is still running. Fail closed
+  // while the run is at that handoff stage;
+  // the poller's re-enroll edge creates the row, after which the settled/in-flight rules below apply.
+  if (trackedExisting?.pr_key && !childPr && trackedExisting.derived_status === "converging") {
+    throw new Error(
+      `startFeature(${parsed.planKey}): its PR run ${trackedExisting.pr_key} is still being handed off (no PR run recorded yet) — ` +
+        "wait for the handoff to enroll it, then retry.",
+    );
+  }
+  if (trackedExisting?.pr_key && childPr && activeStatusesFor("pull_requests").some((s) => s === childPr.derived_status)) {
+    throw new Error(
+      `startFeature(${parsed.planKey}): its PR run ${trackedExisting.pr_key} is still in flight — ` +
+        "wait for that PR to merge or be abandoned (or cancel it) before re-dispatching this issue.",
+    );
+  }
+  // The PR settled, but its terminal cleanup (which frees the hold this feature retained for it) runs
+  // AFTER the terminal status write and can fail (issue #1364 review). Release that retained cover now and
+  // confirm it is gone BEFORE re-seeding clears `pr_key` — otherwise the hold is orphaned for good.
+  if (trackedExisting?.pr_key && !(await releaseSettledChildPrCover(data, engine, parsed.planKey, trackedExisting.pr_key))) {
+    throw new Error(
+      `startFeature(${parsed.planKey}): the repository hold retained for its settled PR run ${trackedExisting.pr_key} ` +
+        "could not be released — nothing was changed; retry the request.",
+    );
+  }
   // An unresolved convergence handoff (e.g. `converging` before the worker enrolled its PR) is still in
   // flight: the old worker may yet enroll and merge that PR. Restarting now would drop its exclusive
   // lock with no terminal evidence, so defer — the SAME liveness predicate the lock reconciler uses.
@@ -818,22 +844,12 @@ async function startFeatureSerialized(
     parsed.planKey,
   );
   if (trackedExisting) {
-    // Issue #1319: the prior (terminal) incarnation's lock row is keyed by the process key this re-seed
-    // NULLs; once it moves on the reconciler could never resolve it again. A restart is also allowed from
-    // `converging`, whose handed-off PR may still be in flight (e.g. waiting_merge): rebind the lock onto
-    // the PR key so it keeps its exclusive hold until the PR itself ends. With no PR, release it.
-    // Rebind BOTH identities the prior incarnation may hold a lock under — its process key and the
-    // feature key — so a feature-key exclusive lock is not left on the replacement incarnation (which
-    // could release it before the handed-off PR ends).
-    // Rebind only when the PR is durably tracked (an enrolled `pull_requests` row the reconciler can
-    // resolve). A raise-only run's `pr_key` has no such row and is cleared below, so a lock moved onto it
-    // would resolve `unknown` forever: release instead. Either way, cover BOTH prior identities.
+    // Issue #1319: the prior (terminal) incarnation's lock rows may be keyed by the process key this
+    // re-seed NULLs; once it moves on the reconciler could never resolve them again, so release them.
     const priorIds = [trackedExisting.process_key ?? "", parsed.planKey];
-    if (trackedExisting.pr_key && (await data.table("pull_requests", "pr_key").get(trackedExisting.pr_key))) {
-      await rebindRepoLocks(data, priorIds, trackedExisting.pr_key);
-    } else {
-      await releaseRepoLocksOf(data, priorIds);
-    }
+    // Any handed-off PR has settled and its retained cover was released above (issue #1364), so the
+    // prior incarnation's rows are tombstoned outright.
+    await releaseRepoLocksOf(data, priorIds);
     // The re-seed below nulls `pr_key`: first freeze the previous run's follow-up policy onto its
     // not-yet-harvested PR, so this run's override can never re-policy that PR (issue #1259 review).
     await freezeFollowUpPolicyOntoPr(data, parsed.planKey, trackedExisting.pr_key);

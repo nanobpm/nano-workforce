@@ -17,7 +17,7 @@ const descriptor = {
 };
 const units = parseMergeProtocol(descriptor).overlap;
 const plan = (a: string[], b: string[]) =>
-  planOverlaps(B, [A], new Map([[A.prKey, a], [B.prKey, b]]), new Set(), () => false, { ignore: DEFAULT_OVERLAP_IGNORE, units });
+  planOverlaps(B, [A], new Map([[A.prKey, a], [B.prKey, b]]), new Set(), () => false, { ignore: DEFAULT_OVERLAP_IGNORE, units, serialize: true });
 
 test("two different files in one area serialise as that area", () => {
   const out = plan(["src/commands/plugins/install.ts"], ["src/commands/helpers/plugin-load.ts"]);
@@ -25,6 +25,12 @@ test("two different files in one area serialise as that area", () => {
     { prKey: B.prKey, other: A.prKey, relation: "waits-on", files: ["area:commands/plugins"] },
     { prKey: A.prKey, other: B.prKey, relation: "leads", files: ["area:commands/plugins"] },
   ]);
+});
+
+test("a shared area adds no edge when the repo has not opted in to serialize (issue #1496)", () => {
+  const files = new Map([[A.prKey, ["src/commands/plugins/install.ts"]], [B.prKey, ["src/commands/helpers/plugin-load.ts"]]]);
+  const out = planOverlaps(B, [A], files, new Set(), () => false, { ignore: DEFAULT_OVERLAP_IGNORE, units });
+  assertEquals(out.map((o) => o.relation), ["informational", "informational"]);
 });
 
 test("files in different areas do not overlap", () => {
@@ -64,7 +70,7 @@ test("descriptor warnings are surfaced per repo for /status (nwf status)", async
 test("a clean git merge does not release a shared-area overlap (only file-level overlaps)", () => {
   const files = new Map([[A.prKey, ["src/commands/plugins/install.ts"]], [B.prKey, ["src/commands/helpers/plugin-load.ts"]]]);
   const cleanPairs = new Set(["o/r#1|o/r#2"]);
-  const out = planOverlaps(B, [A], files, new Set(), () => false, { ignore: DEFAULT_OVERLAP_IGNORE, units, cleanPairs });
+  const out = planOverlaps(B, [A], files, new Set(), () => false, { ignore: DEFAULT_OVERLAP_IGNORE, units, cleanPairs, serialize: true });
   assertEquals(out.map((o) => o.relation), ["waits-on", "leads"]);
 });
 
