@@ -85,6 +85,8 @@ export async function readPaged<T>(opts: PagedReadOptions<T>): Promise<PagedRead
   const byKey = new Map<string, T>();
   const seen = opts.seen ?? new Set<string>();
   let after = opts.startAfter;
+  // Every cursor visited so far: a repeat anywhere (A → B → A), not just a self-loop, ends the read.
+  const visited = new Set<string>(after === undefined ? [] : [after]);
   let pages = 0;
   let bytes = 0;
   const done = (stop: ReadStop, resumeAfter: string | undefined | null, error?: unknown): PagedRead<T> => ({
@@ -146,7 +148,8 @@ export async function readPaged<T>(opts: PagedReadOptions<T>): Promise<PagedRead
       byKey.set(k, item);
     }
     const cursor = res.page.endCursor ?? undefined;
-    if (stopAfterPage || !cursor || cursor === after) return done("complete", null);
+    if (stopAfterPage || !cursor || visited.has(cursor)) return done("complete", null);
+    visited.add(cursor);
     after = cursor;
   }
   // The safety page ceiling is a budget stop: flag it so callers never treat a capped read as full.
@@ -189,16 +192,12 @@ export function readAgentHistory(
 /** Map `items` through `fn` with at most `limit` in flight; results keep input order. */
 export async function mapBounded<T, R>(items: readonly T[], limit: number, fn: (item: T, index: number) => Promise<R>): Promise<R[]> {
   const out = new Array<R>(items.length);
-  let next = 0;
+  // One shared iterator across lanes: each value (including `undefined`) is claimed exactly once.
+  const entries = items.entries();
   const lanes = Math.max(1, Math.min(Math.floor(limit) || 1, items.length));
   await Promise.all(
     Array.from({ length: lanes }, async () => {
-      while (next < items.length) {
-        const i = next++;
-        const item = items[i];
-        if (item === undefined) continue;
-        out[i] = await fn(item, i);
-      }
+      for (const [i, item] of entries) out[i] = await fn(item, i);
     }),
   );
   return out;

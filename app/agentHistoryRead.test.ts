@@ -191,3 +191,38 @@ test("page charging counts the whole response envelope, cursor included", async 
   assertEquals(r.stop, "complete");
   assert(r.bytes > 500, `expected cursor bytes charged, got ${r.bytes}`);
 });
+
+test("a non-consecutive cursor cycle (A → B → A) ends the read as complete", async () => {
+  let calls = 0;
+  const next: Record<string, string> = { A: "B", B: "A" };
+  const r = await readPaged<Item>({
+    fetchPage: async (after) => {
+      calls += 1;
+      return { items: [], page: { endCursor: after === undefined ? "A" : (next[after] ?? null) } };
+    },
+    key: (x) => x.id,
+    budget: big(),
+  });
+  assertEquals(r.stop, "complete");
+  assertEquals(calls, 3);
+});
+
+test("a cycle back to startAfter ends the read", async () => {
+  let calls = 0;
+  const r = await readPaged<Item>({
+    fetchPage: async () => {
+      calls += 1;
+      return { items: [], page: { endCursor: "S" } };
+    },
+    key: (x) => x.id,
+    budget: big(),
+    startAfter: "S",
+  });
+  assertEquals(r.stop, "complete");
+  assertEquals(calls, 1);
+});
+
+test("mapBounded maps undefined inputs too", async () => {
+  const out = await mapBounded([undefined, 7], 2, async (v) => (v === undefined ? "u" : String(v)));
+  assertEquals(out, ["u", "7"]);
+});
