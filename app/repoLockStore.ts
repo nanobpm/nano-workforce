@@ -194,7 +194,13 @@ function withRepoLockBookkeeping<T>(repo: string, fn: () => Promise<T>): Promise
  *  publishes scheduled with {@link deferUntilUnlocked} inside it run after the outermost lock is left. */
 export function withRepoLock<T>(repo: string, userFn: () => Promise<T>): Promise<T> {
   const key = normaliseRepo(repo);
-  if (!bookkeeping.getStore()) admissionGens.set(key, (admissionGens.get(key) ?? 0) + 1);
+  // An admitting section bumps the generation on entry AND on completion (issue #1366 review): a scan
+  // taken while it ran may miss the run it admits afterwards, so it must not be reused once it completes.
+  const admitting = !bookkeeping.getStore();
+  const bumpAdmission = () => {
+    if (admitting) admissionGens.set(key, (admissionGens.get(key) ?? 0) + 1);
+  };
+  bumpAdmission();
   // The bookkeeping mark covers only the section's own entry: anything it nests is judged on its own.
   const fn = () => bookkeeping.run(false, userFn);
   const owner = holder(key);
@@ -222,6 +228,7 @@ export function withRepoLock<T>(repo: string, userFn: () => Promise<T>): Promise
     settled.then(() => {
       owner.reentrant.delete(settled);
       bumpEpoch(key);
+      bumpAdmission();
     });
     return p;
   }
@@ -237,6 +244,7 @@ export function withRepoLock<T>(repo: string, userFn: () => Promise<T>): Promise
       while (next.reentrant.size > 0) await Promise.all([...next.reentrant]);
       next.done = true;
       bumpEpoch(key);
+      bumpAdmission();
     }
   };
   const prev = repoChains.get(key) ?? Promise.resolve();
@@ -582,6 +590,9 @@ export function regrantRepoLocks(data: DataLayer, engine: EngineClient | null, r
   });
 }
 
+/** Bound on {@link regrant} restarts caused by concurrent admissions (issue #1366 review). */
+const MAX_DECISION_ATTEMPTS = 8;
+
 /** Re-run the grant rule for `repo`, persist the grants, un-park the granted feature runs, and publish
  *  `lock-granted` to each. Caller holds the repo mutex. Returns the run keys granted by this pass. */
 async function regrant(
@@ -592,38 +603,55 @@ async function regrant(
   snap: TrackedSnapshot,
   self?: string,
 ): Promise<{ grants: string[]; rows: RepoLockRow[] }> {
-  // Competing same-repo admissions settle BEFORE the decision (issue #1366 review), never our own body.
-  await settleCompetingAdmissions(repo);
-  let rows = await rowsFor(data, repo);
-  let queued = rows.some((r) => r.state === "queued");
-  // Nothing queued → nothing to grant: skip the (possibly re-scanned) holder snapshot entirely.
-  const tracked = queued ? await currentTracked(data, snap) : undefined;
-  // The rows are re-read AFTER every await of the decision, so the plan sees the current modes/revisions.
-  if (tracked) {
-    rows = await rowsFor(data, repo);
-    queued = rows.some((r) => r.state === "queued");
-  }
-  const live = rows.filter((r) => isLive(r.state));
-  const planned = tracked && queued ? planGrants(live.map(toEntry), implicitHoldersFrom(rows, tracked)) : [];
+  const key = normaliseRepo(repo);
   const db = data.open();
   const grants: string[] = [];
-  for (const runKey of planned) {
-    // Each grant is guarded on the row state it was planned against (mode, request time, revision): a
-    // row rebound in between (e.g. shared → exclusive) stops the plan — the next pass re-plans.
-    const seen = rows.find((r) => r.run_key === runKey && r.state === "queued");
-    if (!seen) break;
-    const upd = await db.exec(
-      `UPDATE "repo_locks" SET "state" = 'held', "granted_at" = ?, "rev" = "rev" + 1 WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND "state" = 'queued' AND "mode" = ? AND "requested_at" IS ? AND "rev" IS ?`,
-      [ts, repo, runKey, seen.mode, seen.requested_at, seen.rev],
-    );
-    // Only the caller whose UPDATE changed the row performed the transition (issue #1366 review): a
-    // concurrent regrant that planned on the same revision sees the row held afterwards but must not
-    // record or publish the grant a second time.
-    if (upd.changed === 0) break;
-    const now = (await db.query<RepoLockRow>(`SELECT * FROM "repo_locks" WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ?`, [repo, runKey]))[0];
-    if (now?.state !== "held" || (seen.rev != null && Number(now.rev) !== Number(seen.rev) + 1)) break;
-    grants.push(runKey);
-    await db.exec(`UPDATE "feature_runs" SET "status" = 'running', "updated_at" = ? WHERE "feature_key" = ? AND "status" = ?`, [ts, runKey, WAITING_LOCK_STATUS]);
+  // A re-entrant admission may start during ANY await of the decision (issue #1366 review): the plan is
+  // valid only while no competing admission runs and none started since its inputs were read, so the
+  // decision restarts (settling the new admission first) whenever that changes — up to a bound, past
+  // which the waiters' re-check timers re-plan.
+  for (let attempt = 0; attempt < MAX_DECISION_ATTEMPTS; attempt++) {
+    // Competing same-repo admissions settle BEFORE the decision (issue #1366 review), never our own body.
+    await settleCompetingAdmissions(repo);
+    const gen = admissionGens.get(key) ?? 0;
+    const quiet = () => competingReentrant(key) === 0 && (admissionGens.get(key) ?? 0) === gen;
+    let rows = await rowsFor(data, repo);
+    let queued = rows.some((r) => r.state === "queued");
+    // Nothing queued → nothing to grant: skip the (possibly re-scanned) holder snapshot entirely.
+    const tracked = queued ? await currentTracked(data, snap) : undefined;
+    // The rows are re-read AFTER every await of the decision, so the plan sees the current modes/revisions.
+    if (tracked) {
+      rows = await rowsFor(data, repo);
+      queued = rows.some((r) => r.state === "queued");
+    }
+    if (!quiet()) continue;
+    const live = rows.filter((r) => isLive(r.state));
+    const planned = tracked && queued ? planGrants(live.map(toEntry), implicitHoldersFrom(rows, tracked)) : [];
+    let restart = false;
+    for (const runKey of planned) {
+      // Re-validated before every grant write: an admission begun mid-plan restarts the decision.
+      if (!quiet()) {
+        restart = true;
+        break;
+      }
+      // Each grant is guarded on the row state it was planned against (mode, request time, revision): a
+      // row rebound in between (e.g. shared → exclusive) stops the plan — the next pass re-plans.
+      const seen = rows.find((r) => r.run_key === runKey && r.state === "queued");
+      if (!seen) break;
+      const upd = await db.exec(
+        `UPDATE "repo_locks" SET "state" = 'held', "granted_at" = ?, "rev" = "rev" + 1 WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND "state" = 'queued' AND "mode" = ? AND "requested_at" IS ? AND "rev" IS ?`,
+        [ts, repo, runKey, seen.mode, seen.requested_at, seen.rev],
+      );
+      // Only the caller whose UPDATE changed the row performed the transition (issue #1366 review): a
+      // concurrent regrant that planned on the same revision sees the row held afterwards but must not
+      // record or publish the grant a second time.
+      if (upd.changed === 0) break;
+      const now = (await db.query<RepoLockRow>(`SELECT * FROM "repo_locks" WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ?`, [repo, runKey]))[0];
+      if (now?.state !== "held" || (seen.rev != null && Number(now.rev) !== Number(seen.rev) + 1)) break;
+      grants.push(runKey);
+      await db.exec(`UPDATE "feature_runs" SET "status" = 'running', "updated_at" = ? WHERE "feature_key" = ? AND "status" = ?`, [ts, runKey, WAITING_LOCK_STATUS]);
+    }
+    if (!restart) break;
   }
   if (engine) {
     for (const runKey of grants) {
@@ -640,7 +668,6 @@ async function regrant(
       });
     }
   }
-  if (grants.length === 0) return { grants, rows };
   return { grants, rows: await rowsFor(data, repo) };
 }
 

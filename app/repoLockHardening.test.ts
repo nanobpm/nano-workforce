@@ -485,3 +485,50 @@ test("#1366 review: a regrant whose guarded UPDATE changed no row (a concurrent 
   const spy = { ...data, open: () => racing } as typeof data;
   assertEquals(await regrantRepoLocks(spy, engine, REPO), []);
 });
+
+test("#1366 review: a memoised scan taken INSIDE an admission is never reused after the admission completes", async () => {
+  const { data, raw } = world();
+  const seen = await withTrackedRunsScanMemo(async () => {
+    await withRepoLock(REPO, async () => {
+      await snapshotTrackedRuns(data, REPO); // memoised inside the admitting body, before its insert
+      pr(raw, "o/r#9", "converging", "p9");
+    });
+    const snap = await snapshotTrackedRuns(data, REPO); // must rescan, not restamp the incomplete list
+    return withRepoLock(REPO, () => currentTrackedForTest(data, snap));
+  });
+  assertEquals(seen.prs.map((p) => p.pr_key), ["o/r#9"]);
+});
+
+test("#1366 review: an admission starting during the grant decision's row read restarts the decision", async () => {
+  const { data, raw, engine } = world();
+  raw.exec(`INSERT INTO repo_locks (repo, run_key, mode, state, requested_at, granted_at, process_key) VALUES ('o/r', 'o/r#9', 'exclusive', 'queued', 't', NULL, 'p9')`);
+  const db = data.open();
+  let admission: Promise<void> | undefined;
+  const counting = new Proxy(db, {
+    get(t, p, r) {
+      if (p === "query")
+        return async (sql: string, args?: unknown[]) => {
+          const out = await t.query(sql, args);
+          if (!admission && sql.startsWith(`SELECT * FROM "repo_locks"`)) {
+            // A re-entrant admission begins mid-read and pauses before inserting its lockless PR.
+            admission = withRepoLock(REPO, async () => {
+              for (let i = 0; i < 5; i++) await new Promise((res) => setImmediate(res));
+              pr(raw, "o/r#7", "converging");
+            });
+          }
+          return out;
+        };
+      const v = Reflect.get(t, p, r);
+      return typeof v === "function" ? v.bind(t) : v;
+    },
+  });
+  // biome-ignore lint/plugin: test double of the DataLayer seam
+  const spy = { ...data, open: () => counting } as typeof data;
+  const granted = await withRepoLock(REPO, async () => {
+    const g = await regrantRepoLocks(spy, engine, REPO);
+    await admission;
+    return g;
+  });
+  assertEquals(granted, []);
+  assertEquals(lockRows(raw).find((r) => r.run_key === "o/r#9")?.state, "queued");
+});
