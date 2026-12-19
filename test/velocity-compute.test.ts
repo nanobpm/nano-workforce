@@ -1,9 +1,10 @@
 // Issue #1559: the Velocity tab carries a Compute Usage section rendered from the canonical compute
 // read (getComputeSummary / getComputeBreakdown) — never transcripts, never browser-side totals.
 import { readFileSync } from "node:fs";
-import { test } from "node:test";
+import { mock, test } from "node:test";
+import { parseHTML } from "linkedom";
 import { assert, assertEquals } from "#test-assert";
-import { computeUrls, freshness, renderCompute, sortGroups } from "../pages/velocity/compute.js";
+import { computeUrls, freshness, mountCompute, renderCompute, sortGroups } from "../pages/velocity/compute.js";
 
 const ROOT = decodeURIComponent(new URL("../", import.meta.url).pathname);
 const PAGE = JSON.parse(readFileSync(`${ROOT}pages/velocity.page.json`, "utf8"));
@@ -180,4 +181,38 @@ test("the hourly chart has a data-table disclosure, empty when collapsed and fil
   assert(!closed.includes("<caption>CPU seconds per hour</caption>"));
   const open = renderCompute(summary(), breakdown(), { tableOpen: true });
   assert(open.includes('data-chart="compute-cpu" open') && open.includes("<caption>CPU seconds per hour</caption>"));
+});
+
+test("a refresh landing before the queued toggle event keeps the user's disclosure state", async () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  const { document } = parseHTML("<!doctype html><html><body><div id='h'></div></body></html>");
+  const host = document.getElementById("h");
+  if (!host) throw new Error("no host");
+  const fetchFn = async (url: string) => ({ ok: true, status: 200, json: async () => (url.includes("breakdown") ? breakdown() : summary()) });
+  const settle = () => new Promise((r) => setImmediate(r));
+  const stop = mountCompute(host, { fetch: fetchFn, pollMs: 1000, dataUrl: "http://x/app/api/compute" });
+  try {
+    await settle();
+    const sel = 'details[data-chart] table';
+    const details = host.querySelector("details[data-chart]");
+    assert(details, "disclosure mounted");
+    assert(!host.querySelector(sel), "collapsed initially");
+    // The browser has flipped `open`, but the toggle event has not run yet.
+    details?.setAttribute("open", "");
+    Object.assign(details ?? {}, { open: true });
+    mock.timers.tick(1000);
+    await settle();
+    const after = host.querySelector("details[data-chart]");
+    assert(after?.hasAttribute("open"), "redraw keeps the disclosure open");
+    assert(host.querySelector(sel), "open disclosure is filled");
+    // And the reverse: closed by the user, refresh before toggle keeps it closed.
+    after?.removeAttribute("open");
+    Object.assign(after ?? {}, { open: false });
+    mock.timers.tick(1000);
+    await settle();
+    assert(!host.querySelector("details[data-chart]")?.hasAttribute("open"), "redraw keeps it closed");
+  } finally {
+    stop();
+    mock.timers.reset();
+  }
 });

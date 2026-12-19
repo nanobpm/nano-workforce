@@ -225,6 +225,10 @@ export function mountCompute(host, opts = {}) {
   }
   const draw = (width = chartWidthFor(host)) => {
     if (!lastBody) return;
+    // The browser flips `details.open` before its queued `toggle` event runs: read the live state
+    // so a refresh landing in between never reverses the user's open/close (as ./capacity.js).
+    const mounted = host.querySelector?.(`details[data-chart="${CHART_ID}"]`);
+    if (mounted) tableOpen = Boolean(mounted.open);
     announce(freshness(lastBody.summary?.collection).text);
     render(renderCompute(lastBody.summary, lastBody.breakdown, { width, by: sel.by, sort, tableOpen }));
   };
