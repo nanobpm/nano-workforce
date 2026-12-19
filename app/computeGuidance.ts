@@ -1,0 +1,194 @@
+// Repository command cost profiles (issue #1561, part of #1551): bounded, versioned profiles derived
+// from the ONE canonical compute read (app/computeUsage.ts `computeRows`/`computeCollection`), exposed
+// by `getComputeGuidance` / `d8ctl … compute guidance --repo owner/name`.
+//
+// This is a READ only. It is never injected into an agent prompt: advisory guidance is a separate,
+// default-off experiment (#1551), and nothing here changes admission, toolchains, required checks or
+// merge criteria.
+//
+// Rules:
+// - Recent observations only (PROFILE_WINDOW_DAYS). Profiles group MEASURED foreground Bash commands
+//   by known command category (family + kind) and scope.
+// - A group is comparable only with at least MIN_MEASURED measured commands and MIN_COVERAGE
+//   measurement coverage. A comparison is offered only between two comparable scopes of the same
+//   category whose median CPU differs materially (MIN_RATIO and MIN_DELTA_CPU_SECONDS).
+// - Stale, partial (incomplete collection), sparse or incomparable data is SUPPRESSED, with a fixed
+//   reason code — never a guess.
+// - Price never implies equivalence: a cheaper scope may verify less. Every comparison carries the
+//   fixed caveat and nothing here infers verification scope, cache state or correctness.
+// - Output is only allowlisted labels (the classifier enums), numbers and fixed templates. A stored
+//   label outside the allowlist is counted as untrusted and dropped — it never reaches the output.
+// - Not stratified by platform or toolchain: the projection has no reliable source for either, so
+//   mixed cohorts are reported as-is (`stratified: false`) rather than split on guesses.
+
+import type { SqliteDb } from "@nanobpm/urban";
+import type { ComputeGuidance, ComputeGuidanceComparison, ComputeGuidanceGroup } from "../nano-generated/api-io.d.ts";
+import { COMMAND_FAMILIES, COMMAND_KINDS, COMMAND_SCOPES } from "./commandClassifier.ts";
+import { type ComputeCollection, type ComputeRow, computeCollection, computeRows, percentile } from "./computeUsage.ts";
+
+export const PROFILE_VERSION = 1;
+export const PROFILE_WINDOW_DAYS = 30;
+/** Minimum measured commands per compared group. */
+export const MIN_MEASURED = 20;
+/** Minimum measurement coverage (measured / commands) per compared group. */
+export const MIN_COVERAGE = 0.8;
+/** Costlier median CPU must be at least this multiple of the cheaper one. */
+export const MIN_RATIO = 2;
+/** …and at least this many CPU seconds more per command. */
+export const MIN_DELTA_CPU_SECONDS = 1;
+/** The newest observation must be at most this old, and collection lag at most this. */
+export const MAX_STALENESS_MS = 7 * 24 * 3_600_000;
+export const MAX_LAG_MS = 24 * 3_600_000;
+/** Hard bound on groups and comparisons in one profile. */
+export const MAX_GROUPS = 64;
+export const MAX_COMPARISONS = 32;
+
+export const GUIDANCE_CAVEAT =
+  "Observed cost only. A cheaper scope may verify less; it is not equivalent verification, and cost says nothing about cache state or correctness. Run the scope the change requires.";
+
+export type SuppressedReason = "collection-never-ran" | "collection-incomplete" | "collection-lagging" | "stale" | "no-observations" | "sparse" | "incomparable";
+export type GroupReason = "ok" | "sparse" | "low-coverage";
+
+export type ProfileGroup = ComputeGuidanceGroup;
+export type ProfileComparison = ComputeGuidanceComparison;
+export type { ComputeGuidance };
+
+const REPO_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}\/[A-Za-z0-9_.][A-Za-z0-9_.-]{0,99}$/;
+
+/** The repository parameter (`owner/name`); null when absent or not a plain repository slug. */
+export function parseGuidanceRepo(raw: string | null | undefined): string | null {
+  const v = (raw ?? "").trim();
+  return REPO_RE.test(v) && !v.includes("..") ? v : null;
+}
+
+const FAMILIES: ReadonlySet<string> = new Set(COMMAND_FAMILIES);
+const KINDS: ReadonlySet<string> = new Set(COMMAND_KINDS);
+const SCOPES: ReadonlySet<string> = new Set(COMMAND_SCOPES);
+/** Labels that are allowlisted but not a KNOWN category/scope — kept out of profiles. */
+const NOT_KNOWN: ReadonlySet<string> = new Set(["unknown", "other", "compound"]);
+
+const r6 = (n: number) => Math.round(n * 1e6) / 1e6;
+
+function median(values: readonly number[]): number | null {
+  if (values.length === 0) return null;
+  const s = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(s.length / 2);
+  return s.length % 2 === 1 ? (s[mid] ?? null) : ((s[mid - 1] ?? 0) + (s[mid] ?? 0)) / 2;
+}
+
+function groupOf(family: string, kind: string, scope: string, rows: readonly ComputeRow[]): ProfileGroup {
+  const measured = rows.filter((r) => r.measurementState === "measured" && r.cpuUs !== null);
+  const coverage = rows.length === 0 ? null : r6(measured.length / rows.length);
+  const med = median(measured.map((r) => r.cpuUs ?? 0));
+  const rss = measured.flatMap((r) => (r.maxRssBytes === null ? [] : [r.maxRssBytes]));
+  const reason: GroupReason = measured.length < MIN_MEASURED ? "sparse" : (coverage ?? 0) < MIN_COVERAGE ? "low-coverage" : "ok";
+  return {
+    family,
+    kind,
+    scope,
+    commands: rows.length,
+    measured: measured.length,
+    coverage,
+    medianCpuSeconds: med === null ? null : r6(med / 1e6),
+    p95RssBytes: percentile(rss, 95),
+    comparable: reason === "ok",
+    reason,
+  };
+}
+
+function fmt(n: number): string {
+  return n.toFixed(n < 10 ? 2 : 1);
+}
+
+/** Pure derivation over already-read rows (the repo's rows in the window) and collection health. */
+export function deriveComputeGuidance(input: { repo: string; rows: readonly ComputeRow[]; collection: ComputeCollection; from: string; to: string; nowMs: number }): ComputeGuidance {
+  let untrusted = 0;
+  let newestMs: number | null = null;
+  const buckets = new Map<string, { family: string; kind: string; scope: string; rows: ComputeRow[] }>();
+  for (const r of input.rows) {
+    if (!FAMILIES.has(r.command) || !KINDS.has(r.kind) || !SCOPES.has(r.scope)) {
+      untrusted++;
+      continue;
+    }
+    const t = Date.parse(r.producedAt);
+    if (Number.isFinite(t) && (newestMs === null || t > newestMs)) newestMs = t;
+    if (NOT_KNOWN.has(r.command) || NOT_KNOWN.has(r.kind) || NOT_KNOWN.has(r.scope)) continue;
+    const key = `${r.command}\u0000${r.kind}\u0000${r.scope}`;
+    const b = buckets.get(key) ?? { family: r.command, kind: r.kind, scope: r.scope, rows: [] };
+    b.rows.push(r);
+    buckets.set(key, b);
+  }
+  const groups = [...buckets.values()]
+    .map((b) => groupOf(b.family, b.kind, b.scope, b.rows))
+    .sort((a, b) => a.family.localeCompare(b.family) || a.kind.localeCompare(b.kind) || a.scope.localeCompare(b.scope))
+    .slice(0, MAX_GROUPS);
+
+  const comparisons: ProfileComparison[] = [];
+  const comparable = groups.filter((g) => g.comparable && g.medianCpuSeconds !== null);
+  for (let i = 0; i < comparable.length; i++) {
+    for (let j = 0; j < comparable.length; j++) {
+      const a = comparable[i];
+      const b = comparable[j];
+      if (!a || !b || i === j || a.family !== b.family || a.kind !== b.kind) continue;
+      const cheap = a.medianCpuSeconds ?? 0;
+      const dear = b.medianCpuSeconds ?? 0;
+      if (dear - cheap < MIN_DELTA_CPU_SECONDS) continue;
+      const ratio = cheap <= 0 ? null : dear / cheap;
+      if (ratio !== null && ratio < MIN_RATIO) continue;
+      const shownRatio = ratio === null ? null : Math.round(ratio * 10) / 10;
+      comparisons.push({
+        family: a.family,
+        kind: a.kind,
+        cheaperScope: a.scope,
+        costlierScope: b.scope,
+        cheaperMedianCpuSeconds: cheap,
+        costlierMedianCpuSeconds: dear,
+        ratio: shownRatio,
+        text: `${a.family} ${a.kind}: ${b.scope} scope median ${fmt(dear)} CPU s per command vs ${a.scope} scope ${fmt(cheap)} CPU s${shownRatio === null ? "" : ` (${shownRatio}x)`}.`,
+      });
+    }
+  }
+  comparisons.sort((x, y) => y.costlierMedianCpuSeconds - y.cheaperMedianCpuSeconds - (x.costlierMedianCpuSeconds - x.cheaperMedianCpuSeconds));
+
+  const c = input.collection;
+  const suppressed: SuppressedReason | null = c.neverRan
+    ? "collection-never-ran"
+    : !c.complete
+      ? "collection-incomplete"
+      : c.lagMs === null || c.lagMs > MAX_LAG_MS
+        ? "collection-lagging"
+        : newestMs === null
+          ? "no-observations"
+          : input.nowMs - newestMs > MAX_STALENESS_MS
+            ? "stale"
+            : comparable.length === 0
+              ? "sparse"
+              : comparisons.length === 0
+                ? "incomparable"
+                : null;
+
+  return {
+    version: PROFILE_VERSION,
+    repo: input.repo,
+    window: { days: PROFILE_WINDOW_DAYS, from: input.from, to: input.to },
+    thresholds: { minMeasured: MIN_MEASURED, minCoverage: MIN_COVERAGE, minRatio: MIN_RATIO, minDeltaCpuSeconds: MIN_DELTA_CPU_SECONDS, maxStalenessMs: MAX_STALENESS_MS, maxLagMs: MAX_LAG_MS },
+    stratified: false,
+    observations: input.rows.length - untrusted,
+    untrusted,
+    newestAt: newestMs === null ? null : new Date(newestMs).toISOString(),
+    suppressed,
+    groups,
+    // Suppressed guidance carries no comparison at all — the profile numbers stay for inspection.
+    comparisons: suppressed === null ? comparisons.slice(0, MAX_COMPARISONS) : [],
+    caveat: GUIDANCE_CAVEAT,
+    collection: c,
+  };
+}
+
+/** The repository's profile over the last PROFILE_WINDOW_DAYS, read through the canonical compute read. */
+export function computeGuidance(db: SqliteDb, opts: { repo: string; nowMs: number }): ComputeGuidance {
+  const from = new Date(opts.nowMs - PROFILE_WINDOW_DAYS * 24 * 3_600_000).toISOString();
+  const to = new Date(opts.nowMs).toISOString();
+  const rows = computeRows(db, from, to).filter((r) => r.repo === opts.repo);
+  return deriveComputeGuidance({ repo: opts.repo, rows, collection: computeCollection(db, opts.nowMs), from, to, nowMs: opts.nowMs });
+}
