@@ -421,7 +421,7 @@ export function scanTrackedRuns(data: DataLayer, repo: string): Promise<TrackedR
 /** The (possibly memoised) scan with its epoch/busy/generation stamp. */
 function scanTrackedRunsStamped(data: DataLayer, repo: string): MemoScan {
   const key = normaliseRepo(repo);
-  const stamp = () => ({ epoch: repoEpochs.get(key) ?? 0, busy: !holds(key) && repoChains.has(key), gen: admissionGens.get(key) ?? 0 });
+  const stamp = () => ({ epoch: repoEpochs.get(key) ?? 0, busy: (!holds(key) && repoChains.has(key)) || competingReentrant(key) > 0, gen: admissionGens.get(key) ?? 0 });
   const memo = scanMemo.getStore();
   if (!memo) return { ...stamp(), scan: scanTrackedRunsUncached(data, repo) };
   let perData = memo.get(data);
@@ -612,10 +612,14 @@ async function regrant(
     // row rebound in between (e.g. shared → exclusive) stops the plan — the next pass re-plans.
     const seen = rows.find((r) => r.run_key === runKey && r.state === "queued");
     if (!seen) break;
-    await db.exec(
+    const upd = await db.exec(
       `UPDATE "repo_locks" SET "state" = 'held', "granted_at" = ?, "rev" = "rev" + 1 WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND "state" = 'queued' AND "mode" = ? AND "requested_at" IS ? AND "rev" IS ?`,
       [ts, repo, runKey, seen.mode, seen.requested_at, seen.rev],
     );
+    // Only the caller whose UPDATE changed the row performed the transition (issue #1366 review): a
+    // concurrent regrant that planned on the same revision sees the row held afterwards but must not
+    // record or publish the grant a second time.
+    if (upd.changed === 0) break;
     const now = (await db.query<RepoLockRow>(`SELECT * FROM "repo_locks" WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ?`, [repo, runKey]))[0];
     if (now?.state !== "held" || (seen.rev != null && Number(now.rev) !== Number(seen.rev) + 1)) break;
     grants.push(runKey);

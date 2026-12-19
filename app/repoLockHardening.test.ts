@@ -440,3 +440,48 @@ test("#1366 review: a regrant by a caller already holding the mutex scans tracki
   await withRepoLock(REPO, () => regrantRepoLocks(spy, engine, REPO));
   assertEquals(scans, 1);
 });
+
+test("#1366 review: a memoised scan taken while a re-entrant admission is paused is never reused after it lands", async () => {
+  const { data, raw } = world();
+  const seen = await withTrackedRunsScanMemo(() =>
+    withRepoLock(REPO, async () => {
+      let release = () => {};
+      const gate = new Promise<void>((r) => {
+        release = r;
+      });
+      const admitting = withRepoLock(REPO, async () => {
+        await gate;
+        pr(raw, "o/r#9", "converging", "p9");
+      });
+      await snapshotTrackedRuns(data, REPO); // memoised while the admission is paused
+      release();
+      await admitting;
+      await new Promise((r) => setImmediate(r)); // the admission has fully settled (a later recheck)
+      const snap = await snapshotTrackedRuns(data, REPO); // must rescan, not reuse the incomplete list
+      return currentTrackedForTest(data, snap);
+    }),
+  );
+  assertEquals(seen.prs.map((p) => p.pr_key), ["o/r#9"]);
+});
+
+test("#1366 review: a regrant whose guarded UPDATE changed no row (a concurrent regrant won) records and publishes nothing", async () => {
+  const { data, raw, engine } = world();
+  feature(raw, "o/r#9", "waiting_lock", "p9");
+  raw.exec(`INSERT INTO repo_locks (repo, run_key, mode, state, requested_at, granted_at, process_key) VALUES ('o/r', 'o/r#9', 'exclusive', 'queued', 't', NULL, 'p9')`);
+  const db = data.open();
+  const racing = new Proxy(db, {
+    get(t, p, r) {
+      if (p === "exec")
+        return async (sql: string, args?: unknown[]) => {
+          // A sibling regrant planned on the same revision performs the transition first.
+          if (sql.includes(`SET "state" = 'held'`)) await t.exec(sql, args);
+          return t.exec(sql, args);
+        };
+      const v = Reflect.get(t, p, r);
+      return typeof v === "function" ? v.bind(t) : v;
+    },
+  });
+  // biome-ignore lint/plugin: test double of the DataLayer seam
+  const spy = { ...data, open: () => racing } as typeof data;
+  assertEquals(await regrantRepoLocks(spy, engine, REPO), []);
+});
