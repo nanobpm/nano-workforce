@@ -4,6 +4,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { assertEquals, assertRejects } from "#test-assert";
+import { serialTx } from "../../app/serialTx.ts";
 import { PR_TERMINAL_STATUSES } from "../../app/pullRequestReadModel.ts";
 import { noopLog } from "../../test/log.ts";
 import handler, { PR_LOCK_ABANDONED_OUTCOME } from "./worker.ts";
@@ -25,7 +26,21 @@ function app(d: DatabaseSync): any {
     query: (sql: string, p: unknown[] = []) => Promise.resolve(d.prepare(sql).all(...(p as never[]))),
     exec: (sql: string, p: unknown[] = []) => Promise.resolve({ changed: Number(d.prepare(sql).run(...(p as never[])).changes) }),
   };
-  return { data: { open: () => q }, log: noopLog() };
+  const src = {
+    ...q,
+    tx: async <T>(fn: (h: typeof q) => Promise<T>): Promise<T> => {
+      d.exec("BEGIN");
+      try {
+        const r = await fn(q);
+        d.exec("COMMIT");
+        return r;
+      } catch (e) {
+        d.exec("ROLLBACK");
+        throw e;
+      }
+    },
+  };
+  return { data: { open: () => src }, log: noopLog() };
 }
 
 // biome-ignore lint/suspicious/noExplicitAny: job double
@@ -68,4 +83,24 @@ for (const status of PR_TERMINAL_STATUSES) {
 test("record-pr-abandoned: fails fast without prKey or processInstanceKey", async () => {
   await assertRejects(() => Promise.resolve(handler(job({}), app(db("converging")))));
   await assertRejects(() => Promise.resolve(handler(job({ prKey: "o/r#1" }, null), app(db("converging")))));
+});
+
+test("record-pr-abandoned: an overlapping failing transaction cannot roll back the abandonment", async () => {
+  const d = db("converging");
+  const a = app(d);
+  let release!: () => void;
+  const gate = new Promise<void>((r) => {
+    release = r;
+  });
+  const failing = serialTx(a.data.open(), async () => {
+    await gate;
+    throw new Error("boom");
+  });
+  const done = handler(job({ prKey: "o/r#1" }), a);
+  release();
+  await assertRejects(() => failing);
+  await done;
+  assertEquals(row(d)?.status, "abandoned");
+  assertEquals(task(d), "abandoned");
+  assertEquals(releases(d), 1);
 });

@@ -10,6 +10,7 @@ import type { AppJobHandler } from "@nanobpm/urban";
 import { ABANDONED_STATUS } from "../../app/abandon.ts";
 import { sqlPrReleaseStore } from "../../app/orphanPrSweep.ts";
 import { PR_TERMINAL_STATUSES } from "../../app/pullRequestReadModel.ts";
+import { serialTx } from "../../app/serialTx.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
 type In = WorkerInputs["pr.record-pr-abandoned"];
@@ -31,11 +32,12 @@ const handler: AppJobHandler<In> = async (job, app) => {
   }
   const processKey = String(job.processInstanceKey);
   const at = new Date().toISOString();
-  const q = app.data.open();
+  // One serialTx: the guarded read and every write commit atomically, and never join (and get rolled
+  // back with) another handler's suspended transaction on the shared connection (app/serialTx.ts).
+  const changed = await serialTx(app.data.open(), async (q) => {
   const live = await q.query(`SELECT 1 AS live WHERE ${LIVE_INCARNATION_SQL}`, [prKey, processKey]);
   if (live.length === 0) {
-    app.log.info("record-pr-abandoned", { prKey, changed: 0 });
-    return {};
+    return 0;
   }
   // Linked plan tasks: terminalize (the plan_wave_tasks view only derives a replacement for merged PRs).
   await q.exec(`UPDATE plan_tasks SET status = ?, updated_at = ? WHERE pr_key = ? AND ${LIVE_INCARNATION_SQL}`, [
@@ -52,7 +54,9 @@ const handler: AppJobHandler<In> = async (job, app) => {
     `UPDATE pull_requests SET status = ?, outcome = ?, updated_at = ? WHERE pr_key = ? AND CAST(process_key AS TEXT) = ? AND status NOT IN (${TERMINALS_SQL})`,
     [ABANDONED_STATUS, PR_LOCK_ABANDONED_OUTCOME, at, prKey, processKey],
   );
-  app.log.info("record-pr-abandoned", { prKey, changed: res?.changed ?? 0 });
+  return res?.changed ?? 0;
+  });
+  app.log.info("record-pr-abandoned", { prKey, changed });
   return {};
 };
 
