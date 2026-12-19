@@ -586,3 +586,22 @@ test("issue #1540 review: invalidateTrackedRunsScan drops the pass snapshot so t
     assertEquals(b.prs.some((p) => p.pr_key === "o/r#62"), true);
   });
 });
+
+test("issue #1540 closer look: owner repair (process_key rewrite) mid-pass must invalidate the snapshot — no exclusive grant beside the now-implicit PR holder", async () => {
+  const run = async (invalidate: boolean) => {
+    const { data, raw, engine } = world();
+    feature(raw, "o/r#500", "running", "px");
+    pr(raw, "o/r#90", "waiting_deps");
+    raw.exec(`UPDATE pull_requests SET process_key = 'pk-old' WHERE pr_key = 'o/r#90'`);
+    // A lock row keyed by the PR's old owner (a rebind alias) makes the PR run lock-aware.
+    raw.prepare(`INSERT INTO repo_locks (repo, run_key, mode, state, requested_at) VALUES (?, 'pk-old', 'shared', 'released', 't')`).run(REPO);
+    return withTrackedRunsScanMemo(async () => {
+      assertEquals((await implicitHolders(data, REPO)).includes("o/r#90"), false, "cached snapshot: PR is lock-aware via its old owner");
+      raw.exec(`UPDATE pull_requests SET process_key = 'pk-new' WHERE pr_key = 'o/r#90'`); // repairDepsWaiterOwner
+      if (invalidate) invalidateTrackedRunsScan(data, REPO);
+      return (await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#500", mode: "exclusive", processKey: "px" })).granted;
+    });
+  };
+  assertEquals(await run(false), true, "without invalidation the snapshot is stale and the exclusive is wrongly granted");
+  assertEquals(await run(true), false, "after invalidation the repaired PR is an implicit holder and blocks the exclusive");
+});

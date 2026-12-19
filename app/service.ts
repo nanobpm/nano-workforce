@@ -5596,6 +5596,10 @@ async function repairDepsWaiterOwner(
       [liveKey, ts, ts, recovered ?? null, prKey, status, owner],
     );
   if (res.changed === 0) return false;
+  // The owner rewrite changes which lock rows alias this PR run, so drop the pass-cached snapshot
+  // (issue #1540 closer look), mirroring the stranded-waiter restore below.
+  const repo = parsePr(prKey)?.repo;
+  if (repo) invalidateTrackedRunsScan(data, repo);
   console.log(`[poller] deps reconcile ${prKey}: owner ${owner || "(none)"} -> ${liveKey}`);
   return true;
 }
