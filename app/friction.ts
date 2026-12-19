@@ -1057,7 +1057,9 @@ export interface WindowAgentInstances {
   runs: AgentInstanceSummary[];
   /** Pages requested from the engine. */
   pages: number;
-  /** Approximate summary bytes read (JSON size of the returned items). */
+  /** Bytes read: the JSON size of each WHOLE response envelope (items + page cursor/metadata), the
+   *  closest measure of gateway payload reachable above the engine SDK (which maps the raw body away).
+   *  Still excludes HTTP headers/compression — the ceiling is a bound, not a traffic meter. */
   bytes: number;
   /** True when the page/byte ceiling stopped the read before the window was exhausted: runs after
    *  `lastInstant` may be unread. */
@@ -1105,7 +1107,7 @@ export async function listWindowAgentInstances(
       page: after === undefined ? { limit: AGENT_INSTANCE_PAGE_SIZE } : { limit: AGENT_INSTANCE_PAGE_SIZE, after },
     });
     pages += 1;
-    bytes += Buffer.byteLength(JSON.stringify(res.items), "utf8");
+    bytes += Buffer.byteLength(JSON.stringify(res), "utf8");
     let pastWindow = false;
     for (const run of res.items) {
       const instant = runInstant(run);
@@ -1123,7 +1125,25 @@ export async function listWindowAgentInstances(
   return { runs: [...byKey.values()], pages, bytes, truncated, lastInstant, tieStall };
 }
 
-export async function collectFriction(deps: CollectDeps): Promise<CollectResult> {
+/** In-progress collects by sweep key (issue #1536). A re-activated collect job (e.g. its lease timed
+ *  out while the first attempt is still reading) joins the in-flight attempt and replays its result
+ *  instead of re-reading the window. Released when the attempt settles, so a failure is retried. */
+const inFlightCollects = new Map<string, Promise<CollectResult>>();
+
+export function collectFriction(deps: CollectDeps): Promise<CollectResult> {
+  const running = inFlightCollects.get(deps.sweepKey);
+  if (running) {
+    deps.log?.info?.("friction collect: sweep already in progress — waiting for it instead of re-reading", { sweepKey: deps.sweepKey });
+    return running;
+  }
+  const attempt = collectFrictionOnce(deps).finally(() => {
+    if (inFlightCollects.get(deps.sweepKey) === attempt) inFlightCollects.delete(deps.sweepKey);
+  });
+  inFlightCollects.set(deps.sweepKey, attempt);
+  return attempt;
+}
+
+async function collectFrictionOnce(deps: CollectDeps): Promise<CollectResult> {
   const { data, engine, sweepKey, config } = deps;
   const existing = await frictionSweeps(data).get(sweepKey);
   if (existing) {

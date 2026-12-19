@@ -2178,3 +2178,72 @@ test("a truncated overlap never holds the watermark: successive sweeps reach lat
     assert(hits.length > 0, "successive sweeps made forward progress past the truncated overlap and reached TARGET");
   });
 });
+
+// ── Issue #1536: in-progress sweep claim + full-envelope byte accounting ─────────────────────────────
+
+test("a concurrent re-activation of an in-progress sweep waits for it and replays — no second window read (#1536)", async () => {
+  await withData(async (data) => {
+    let release: () => void = () => {};
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    let reads = 0;
+    const engine = {
+      searchAgentInstancesPage: async () => {
+        reads += 1;
+        await gate;
+        return { items: [{ agentInstanceKey: "R1", status: "COMPLETED", completionDate: "2026-01-01T12:00:00.000Z", elementId: "x" }], page: {} };
+      },
+      searchAgentInstanceHistoryPage: async () => ({ items: [rec("TOOL_RESULT", "Blocked by nano-coder permissions: x")], page: {} }),
+      searchJobs: async () => [],
+      searchIncidents: async () => [],
+    } as any;
+    const now = new Date("2026-01-02T00:00:00.000Z");
+    const first = collectFriction({ data, engine, sweepKey: "SC1", now, config: CONFIG, baseUrl: "http://h" });
+    const second = collectFriction({ data, engine, sweepKey: "SC1", now, config: CONFIG, baseUrl: "http://h" });
+    await new Promise((r) => setTimeout(r, 10));
+    release();
+    const [a, b] = await Promise.all([first, second]);
+    assertEquals(reads, 1, "the re-activation must not redo the window read");
+    assertEquals(a.status, "collected");
+    assertEquals(b, a);
+    // The claim is released once settled: a later retry replays the stored row (still one read).
+    const third = await collectFriction({ data, engine, sweepKey: "SC1", now, config: CONFIG, baseUrl: "http://h" });
+    assertEquals(third.signalCount, 1);
+    assertEquals(reads, 1);
+  });
+});
+
+test("a failed in-progress sweep releases its claim so a later re-activation retries (#1536)", async () => {
+  await withData(async (data) => {
+    let fail = true;
+    let reads = 0;
+    const engine = {
+      searchAgentInstancesPage: async () => {
+        reads += 1;
+        if (fail) throw new Error("engine down");
+        return { items: [], page: {} };
+      },
+      searchAgentInstanceHistoryPage: async () => ({ items: [], page: {} }),
+      searchJobs: async () => [],
+      searchIncidents: async () => [],
+    } as any;
+    const now = new Date("2026-01-02T00:00:00.000Z");
+    await collectFriction({ data, engine, sweepKey: "SF", now, config: CONFIG, baseUrl: "http://h" }).then(
+      () => assert(false, "expected a throw"),
+      () => {},
+    );
+    fail = false;
+    const res = await collectFriction({ data, engine, sweepKey: "SF", now, config: CONFIG, baseUrl: "http://h" });
+    assertEquals(res.status, "noop");
+    assertEquals(reads, 2);
+  });
+});
+
+test("listing byte accounting charges the whole response envelope, not just the item bodies (#1536)", async () => {
+  const items = [{ agentInstanceKey: "R1", status: "COMPLETED", completionDate: "2026-01-01T12:00:00.000Z" }];
+  const res = { items, page: { totalItems: 1, endCursor: "c".repeat(500), hasMoreTotalItems: false } };
+  const engine = { searchAgentInstancesPage: async () => res } as any;
+  const listed = await listWindowAgentInstances(engine, { readStart: "2026-01-01T00:00:00.000Z", windowEnd: "2026-01-02T00:00:00.000Z" });
+  assert(listed.bytes >= Buffer.byteLength(JSON.stringify(res), "utf8"), `bytes ${listed.bytes} must cover the full envelope`);
+});
