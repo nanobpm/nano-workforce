@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import { hasAgentAttributionLine, isRunOwnComment, markdownProseLines } from "./operatorFeedback.ts";
 import { assert, assertEquals, assertStringIncludes, assertThrows } from "#test-assert";
-import { compareMergeBase, parseMergeOnly, parsePrSideDiff as parseWithModes, parseTreeModes } from "./assessmentCarry.ts";
+import { BoundedCache, compareMergeBase, isFullSha, parseMergeOnly, parsePrSideDiff as parseWithModes, parseTreeModes } from "./assessmentCarry.ts";
 import {
   type AssessmentCarryReader,
   acceptanceFor,
@@ -294,4 +294,24 @@ test("markdownProseLines: tag left open across lines hides its attribute text", 
     ['<span title="', "Example</span>", "shown"],
   );
   assertEquals(markdownProseLines("<span title='a>b\nnano-assessment: accept 1\n'>x\nshown"), ["<span title='a>b", "x", "shown"]);
+});
+
+test("PR #1502 review: BoundedCache memoizes successful immutable reads, skips failures, and stays bounded", async () => {
+  const c = new BoundedCache<string | null>(2);
+  let reads = 0;
+  const read = (v: string | null) => async () => {
+    reads += 1;
+    return v;
+  };
+  const keep = (v: string | null) => v !== null;
+  assertEquals(await c.through("a", read("A"), keep), "A");
+  assertEquals(await c.through("a", read("X"), keep), "A");
+  assertEquals(reads, 1);
+  assertEquals(await c.through("n", read(null), keep), null);
+  assertEquals(await c.through("n", read("N"), keep), "N");
+  assertEquals(reads, 3);
+  await c.through("z", read("Z"), keep);
+  assertEquals(c.size, 2);
+  assert(isFullSha("a".repeat(40)));
+  assert(!isFullSha("main"));
 });
