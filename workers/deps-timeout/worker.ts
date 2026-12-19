@@ -5,7 +5,7 @@
 // dependency still pending keeps the human escalation (`escalate`).
 import type { AppJobHandler } from "@nanobpm/urban";
 import { requireVariables } from "../../app/requiredVariables.ts";
-import { releaseOverlapEdgesOnDepsTimeout, restoreDepsWaitAfterTimeout } from "../../app/service.ts";
+import { fireDepsTimeout, restoreDepsWaitAfterTimeout } from "../../app/service.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
 // Input typed off the model data envelope (`DepsTimeoutIn` in merge-loop.bpmn) — ADR 0040.
@@ -14,10 +14,16 @@ type In = WorkerInputs["pr.deps-timeout"];
 const handler: AppJobHandler<In> = async (job, app) => {
   requireVariables("pr.deps-timeout", job.variables, ["prKey"]);
   const prKey = job.variables.prKey;
-  const depsTimeoutVerdict = await releaseOverlapEdgesOnDepsTimeout(app.data, prKey, process.env.GITHUB_TOKEN ?? "");
+  // Persisted + guarded (issue #1139): a redelivery replays its verdict, and a timer that fires after
+  // its run resolved or was superseded releases nothing.
+  const owner = String(job.processInstanceKey ?? "");
+  const { verdict, ignored } = await fireDepsTimeout(app.data, prKey, String(job.jobKey), owner, process.env.GITHUB_TOKEN ?? "");
   // A stale `deps-cleared` published across the timer handoff left the row at `merging`: restore the
   // pollable wait state before the token re-enters `wait-deps` (PR #1400 review).
-  if (depsTimeoutVerdict === "rewait") await restoreDepsWaitAfterTimeout(app.data, prKey, String(job.processInstanceKey ?? ""));
+  // An IGNORED firing (resolved / orphaned / superseded run) ends this instance at the stale-timer
+  // end event instead of re-arming `wait-deps` with the replacement run's correlation key (#1139).
+  const depsTimeoutVerdict = ignored ? "ignored" : verdict;
+  if (depsTimeoutVerdict === "rewait") await restoreDepsWaitAfterTimeout(app.data, prKey, owner);
   app.log("info", `deps-timeout: ${prKey} -> ${depsTimeoutVerdict}`, { prKey, depsTimeoutVerdict });
   return { depsTimeoutVerdict };
 };

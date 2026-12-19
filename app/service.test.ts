@@ -6,6 +6,7 @@
 // loop already guards in `startPlan`). Drives `submitPr` against an in-memory data layer with the
 // GitHub transport forced off so it is hermetic.
 import { reviewCasOpen } from "../test/reviewCas.ts";
+import { policySqlite } from "../test/policySqlite.ts";
 import { test } from "node:test";
 import { assert, assertEquals, assertRejects, assertStringIncludes } from "#test-assert";
 import { memDataFor } from "../test/worldDb.ts";
@@ -4002,7 +4003,7 @@ test("adoptUnmanagedPr starts exactly one convergence loop and drops the unmanag
       pr_dependencies: { rows: [], key: "pr_key" },
       unmanaged_prs: { rows: [{ pr_key: PR_KEY, repo: "owner/repo" }], key: "pr_key" },
     };
-    const data = { table: withTrackingViews((name: string, key: string) => memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)), open: () => memOpen(stores) } as any;
+    const data = { table: withTrackingViews((name: string, key: string) => memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)), open: () => memOpen(stores), source: policySqlite().source } as any;
     let calls = 0;
     const engine = {
       createInstance: async () => {
@@ -4023,21 +4024,21 @@ test("adoptUnmanagedPr starts exactly one convergence loop and drops the unmanag
 // reconcile-orphaned row that still holds its dead `process_key` (and only drop the row once a loop
 // owns it), and (c) clear a previous run's stale per-run auto-accept override for a NEW run.
 function adoptFixture(row: any | null, policy: any[] = []) {
+  const policyDb = policySqlite(policy);
   const PR_KEY = "owner/repo#43";
   const stores: Record<string, { rows: any[]; key: string }> = {
     pull_requests: { rows: row ? [{ pr_key: PR_KEY, repo: "owner/repo", number: 43, ...row }] : [], key: "pr_key" },
     escalations: { rows: [], key: "id" },
     pr_adjudications: { rows: [], key: "id" },
     pr_dependencies: { rows: [], key: "pr_key" },
-    auto_accept_policies: { rows: policy, key: "subject_key" },
     unmanaged_prs: { rows: [{ pr_key: PR_KEY, repo: "owner/repo" }], key: "pr_key" },
     merges: { rows: [{ id: 1, pr_key: PR_KEY, outcome: "merged" }, { id: 2, pr_key: PR_KEY, outcome: "queued" }], key: "id" },
   };
-  const data = { table: withTrackingViews((name: string, key: string) => memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)), open: () => memOpen(stores) } as any;
+  const data = { table: withTrackingViews((name: string, key: string) => memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)), open: () => memOpen(stores), source: policyDb.source } as any;
   let calls = 0;
   const engine = { createInstance: async () => ({ processInstanceKey: `PI-${++calls}` }), searchProcessInstances: async () => [] } as any;
   const parsed = { repo: "owner/repo", number: 43, url: "https://github.com/owner/repo/pull/43", prKey: PR_KEY };
-  return { stores, data, engine, parsed, calls: () => calls };
+  return { stores, data, engine, parsed, calls: () => calls, policyRows: policyDb.rows };
 }
 
 test("adoptUnmanagedPr: a fresh adoption inherits the project autoResolveEscalations default (PR #1371 review)", async () => {
@@ -4191,7 +4192,7 @@ test("adoptUnmanagedPr clears a previous run's stale auto-accept override for a 
     const f = adoptFixture({ status: "abandoned", process_key: "PI-old" }, [{ subject_key: "owner/repo#43", after_rounds: 3 }]);
     await adoptUnmanagedPr(f.data, f.engine, f.parsed, undefined);
     assertEquals(f.calls(), 1);
-    assertEquals(f.stores.auto_accept_policies.rows.length, 0, "the new run inherits no stale override");
+    assertEquals(f.policyRows().length, 0, "the new run inherits no stale override");
   });
 });
 
@@ -4446,22 +4447,19 @@ test("startConvergenceLoop repeat submit adopts the live loop with an accurate r
       root_request_key: PR_KEY, merge_requested: 0, converged_at: null, max_rounds: 5,
       auto_resolve_escalations: 0, custom_instructions: 0, custom_instructions_text: null,
     };
-    const policies = new Map<string, number>();
+    const policyDb = policySqlite();
     const stores: Record<string, { rows: unknown[]; key: string }> = {
       pull_requests: { rows: [live], key: "pr_key" },
       escalations: { rows: [], key: "id" },
       pr_dependencies: { rows: [], key: "pr_key" },
       run_agent_sla: { rows: [{ subject_key: PR_KEY, timeout: "PT3H", source: "label:size/L" }], key: "subject_key" },
+      // The ONE policy resolver (issue #1139) journals and commits through the table seam.
+      auto_accept_policies: { rows: [], key: "subject_key" },
     };
     const data = {
       table: withTrackingViews((name: string, key: string) => memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)),
       open: () => memOpen(stores),
-      source: () => ({
-        db: {
-          all: (_sql: string, [k]: unknown[]) => (policies.has(String(k)) ? [{ after_rounds: policies.get(String(k)) }] : []),
-          run: (_sql: string, [k, n]: unknown[]) => { policies.set(String(k), Number(n)); },
-        },
-      }),
+      source: policyDb.source,
     } as any;
     const engine = {
       createInstance: () => Promise.reject(new Error("must not start a second loop")),

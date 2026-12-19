@@ -8,7 +8,7 @@
 // Data access goes through the record-oriented gateway (`data.table<T>(name, pk)` — the RAD
 // `Table<T>` surface), not hand-written SQL. Row shapes are declared inline here.
 
-import type { DataLayer, EngineClient } from "@nanobpm/urban";
+import type { DataLayer, EngineClient, GatewayDataSource } from "@nanobpm/urban";
 import { ABANDONED_STATUS, abandonTokenFromUrl, abandonUrl, mintAbandonToken, renderAbandonBrief } from "./abandon.ts";
 import { matchAdjudication, prAdjudications, resetAdjudications } from "./adjudications.ts";
 import {
@@ -24,7 +24,7 @@ import { currentClaimRegistry } from "./agentic/claim-registry.ts";
 import { currentPresenceRegistry } from "./agentic/families/presence.family.ts";
 import { AGENT_SLA_TIMEOUT, type ResolvedAgentSla } from "./agentSla.ts";
 import { githubAssessmentCarryReader, postAssessmentCarriedStrict } from "./assessmentCarry.ts";
-import { autoAcceptPolicyLockKey, clearFreshRunPolicies, defaultFollowUpStarter, pollAutoAcceptFollowUps, withKeyLock } from "./autoAccept.ts";
+import { admitWithAutoAcceptPolicyHeld, autoAcceptPolicyLockKey, defaultFollowUpStarter, pollAutoAcceptFollowUps, withKeyLock } from "./autoAccept.ts";
 import {
   adoptsAutoResolveEscalations,
   inheritExplicitAutoResolveEscalations,
@@ -70,7 +70,7 @@ import { ESCALATION_STEWARD_PROCESS_ID } from "./escalationSteward.ts";
 import { blockedFeatureQuestion, deriveFeatureCompletion, deriveFeatureDelivery, FEATURE_BLOCKED_ELEMENT, FEATURE_ESCALATION_ELEMENT, FEATURE_RUN_STATUSES, type FeatureRunStatus, featureEscalations, featureRuns, featureRunsTracking, foldCompletedFeatureRun, foldKeylessFeatureRun, projectFeatureLease, stampFeatureEngineCompleted, withFeatureLaunchLock } from "./feature.ts";
 import { issueDependencyReadiness } from "./featureReadiness.ts";
 import { defaultFollowUpGithub } from "./followUpGithub.ts";
-import { FOLLOWUP_REVIEW_ELEMENT, followUpReviewSubjects, openFollowUpReviewKeys, pollFollowUps } from "./followUps.ts";
+import { clearFollowUpPolicy, FOLLOWUP_REVIEW_ELEMENT, followUpReviewSubjects, openFollowUpReviewKeys, pollFollowUps } from "./followUps.ts";
 import {
   FRICTION_PROCESS_ID,
   FRICTION_SUMMARY_ELEMENT,
@@ -175,6 +175,7 @@ import {
   isParked,
   needsLiveReadiness,
   OVERLAP_IO_TIMEOUT_MS,
+  type OverlapCandidate,
   type OverlapRelation,
   overlapEdgeAction,
   overlapEdgesClosingCycle,
@@ -185,6 +186,7 @@ import {
   readOverlapsByPr,
   recordOverlaps,
   refreshOverlapBodies,
+  resolveReversedOverlapEdges,
   retryStaleOverlapBodies,
   reverseRetiredOverlapEdges,
   withOverlapDeadline,
@@ -4767,8 +4769,17 @@ export async function reevaluateOverlapOrdering(
     return p;
   };
   const out: { pr_key: string; depends_on_key: string; action: "swapped" | "dropped" }[] = [];
+  // A reversed dependency (A waits on B AND B waits on A) is resolved FIRST and deterministically
+  // (issue #1139), so the readiness re-evaluation below never acts on a mutual wait.
+  for (const d of await resolveReversedOverlapDependencies(data)) {
+    out.push({ ...d, action: "dropped" });
+    await (io.refreshBodies ?? ((keys) => refreshOverlapBodies(data, keys, token)))([d.pr_key, d.depends_on_key]);
+  }
   const allDeps = await deps(data).all();
-  const edges = allDeps.filter((d) => d.source === "overlap");
+  // Sorted, so the pass's outcome never depends on the order the table returns rows in.
+  const edges = allDeps
+    .filter((d) => d.source === "overlap")
+    .sort((x, y) => (x.pr_key === y.pr_key ? (x.depends_on_key < y.depends_on_key ? -1 : 1) : x.pr_key < y.pr_key ? -1 : 1));
   if (edges.length === 0) return out;
   // Tracking rows memoised per pass: a PR on many edges is read once.
   // Prerequisites grouped by PR once per pass: a parked check inspects only that PR's own edges, never
@@ -4901,6 +4912,57 @@ export async function reevaluateOverlapOrdering(
   return out;
 }
 
+/** Drop the losing edge of every reversed dependency pair (issue #1139, {@link resolveReversedOverlapEdges}).
+ * Each drop is re-derived inside one transaction under both PRs' dependency locks and the graph lock,
+ * so a concurrent writer can neither re-introduce nor double-resolve the pair. Returns the dropped edges. */
+export async function resolveReversedOverlapDependencies(data: DataLayer): Promise<{ pr_key: string; depends_on_key: string }[]> {
+  const candidateOf = async (keys: readonly string[]) => {
+    const m = new Map<string, OverlapCandidate>();
+    for (const k of keys) {
+      const row = await prsTracking(data).get(k);
+      if (row) m.set(k, { prKey: k, status: TERMINAL_STATUSES.includes(row.derived_status) ? "" : row.status, createdAt: row.created_at });
+    }
+    return m;
+  };
+  const all = await deps(data).all();
+  const planned = resolveReversedOverlapEdges(all, () => null);
+  if (planned.length === 0) return [];
+  const dropped: { pr_key: string; depends_on_key: string }[] = [];
+  for (const p of planned) {
+    const pair = [p.pr_key, p.depends_on_key];
+    const cands = await candidateOf(pair);
+    try {
+      const gone = await withRewriteLocks(
+        p.pr_key,
+        () =>
+          serialTx(data.open(), async (q) => {
+            const live = (await q.query<PrDependency>(`SELECT "pr_key", "depends_on_key", "source" FROM "pr_dependencies"`)).filter(
+              (e) => pair.includes(e.pr_key) && pair.includes(e.depends_on_key),
+            );
+            const loser = resolveReversedOverlapEdges(live, (k) => cands.get(k) ?? null)[0];
+            if (!loser) return null;
+            await q.exec(`DELETE FROM "pr_dependencies" WHERE "pr_key" = ? AND "depends_on_key" = ? AND "source" = 'overlap'`, [
+              loser.pr_key,
+              loser.depends_on_key,
+            ]);
+            // The surviving order is `depends_on_key -> pr_key`: the loser's head now leads.
+            await q.exec(`UPDATE "pr_overlaps" SET "relation" = 'leads' WHERE "pr_key" = ? AND "other_key" = ?`, [loser.pr_key, loser.depends_on_key]);
+            await q.exec(`UPDATE "pr_overlaps" SET "relation" = 'waits-on' WHERE "pr_key" = ? AND "other_key" = ?`, [loser.depends_on_key, loser.pr_key]);
+            return loser;
+          }),
+        [p.depends_on_key],
+      );
+      if (gone) {
+        dropped.push(gone);
+        console.log(`[overlap] reversed dependency ${gone.pr_key} <-> ${gone.depends_on_key}: dropped ${gone.pr_key} -> ${gone.depends_on_key}`);
+      }
+    } catch (err) {
+      console.warn(`[overlap] reversed dependency ${p.pr_key} <-> ${p.depends_on_key}: ${err}`);
+    }
+  }
+  return dropped;
+}
+
 /** Live landability of `prKey` for overlap ordering (PR #1400 review): false when merge intent was
  * withdrawn or GitHub's mergeability verdict is anything but `ready` (pending/red checks, conflict,
  * draft — incl. a human draft hold — or blocked); null when it cannot be read. */
@@ -4929,48 +4991,149 @@ export async function releaseOverlapEdgesOnDepsTimeout(
   data: DataLayer,
   prKey: string,
   token: string,
-  io: { isMerged?: (depKey: string) => Promise<boolean>; refreshBodies?: (keys: readonly string[]) => Promise<void> } = {},
+  io: DepsTimeoutIo = {},
 ): Promise<"rewait" | "escalate"> {
+  const out = await releaseOverlapEdgesFenced(data, prKey, token, io, undefined);
+  if (typeof out !== "string") throw new Error(`[overlap] ${prKey}: unfenced release cannot be fenced`);
+  return out;
+}
+
+type DepsTimeoutIo = { isMerged?: (depKey: string) => Promise<boolean>; refreshBodies?: (keys: readonly string[]) => Promise<void> };
+
+async function releaseOverlapEdgesFenced(
+  data: DataLayer,
+  prKey: string,
+  token: string,
+  io: DepsTimeoutIo,
+  fence: DepsTimeoutFence | undefined,
+): Promise<"rewait" | "escalate" | DepsTimeoutFenced> {
   const isMerged = io.isMerged ?? ((k: string) => isDepMerged(data, k, token));
-  const released: string[] = [];
+  let released: string[] = [];
   let hardPending = false;
+  let fenced: DepsTimeoutFenced | null = null;
   // Read, classify and delete under ONE dependency lock (PR #1400 review): a concurrent `Depends-on`
   // adoption that upgrades an overlap edge to hard is then seen here, so the decision escalates on it
   // instead of re-waiting a full dependency timeout.
   await withDependencyLock(prKey, async () => {
-    const rows = await deps(data).find({ pr_key: prKey });
-    for (const d of rows) {
-      // An overlap edge is released whether or not its leader merged (deleting a satisfied edge is
-      // harmless), so no GitHub read gates it; a hard edge whose merged state cannot be read counts
-      // as still pending (PR #1400 review) — a transient failure never aborts the release.
-      if (d.source === "overlap") {
-        released.push(d.depends_on_key);
-        continue;
+    // The hard-edge merged-state reads hit GitHub, so they run BEFORE the transaction (never inside it).
+    const hardMerged = new Map<string, boolean>();
+    for (const d of await deps(data).find({ pr_key: prKey })) {
+      if (d.source === "overlap") continue;
+      // A hard edge whose merged state cannot be read counts as still pending (PR #1400 review).
+      hardMerged.set(
+        d.depends_on_key,
+        await isMerged(d.depends_on_key).catch((err) => {
+          console.warn(`[overlap] ${prKey}: merged-state read for ${d.depends_on_key} failed: ${err}`);
+          return false;
+        }),
+      );
+    }
+    // Issue #1139: the replay lookup, the FRESH ownership/terminal guard, the edge deletes and the
+    // recorded verdict commit together in ONE transaction, still under the dependency lock that
+    // enrollment takes — a timer that passed an earlier check can never delete a replacement run's
+    // edges, and a crash or redelivery can never repeat a release whose verdict did not commit.
+    await serialTx(data.open(), async (t: GatewayDataSource) => {
+      if (fence) {
+        fenced = await fence.check(t);
+        if (fenced !== null) return;
       }
-      const merged = await isMerged(d.depends_on_key).catch((err) => {
-        console.warn(`[overlap] ${prKey}: merged-state read for ${d.depends_on_key} failed: ${err}`);
-        return false;
-      });
-      if (!merged) hardPending = true;
-    }
-    for (const k of released) {
-      await data
-        .open()
-        .exec(`DELETE FROM "pr_dependencies" WHERE "pr_key" = ? AND "depends_on_key" = ? AND "source" = 'overlap'`, [prKey, k]);
-    }
-    // Any "released" edge still present was upgraded to hard before its guarded DELETE: it blocks.
-    const survivors = new Set((await deps(data).find({ pr_key: prKey })).map((d) => d.depends_on_key));
-    for (let i = released.length - 1; i >= 0; i--) {
-      if (!survivors.has(released[i])) continue;
-      hardPending = true;
-      released.splice(i, 1);
-    }
+      const rows = await t.query<{ depends_on_key: string; source: string }>(
+        `SELECT "depends_on_key", "source" FROM "pr_dependencies" WHERE "pr_key" = ?`,
+        [prKey],
+      );
+      released = [];
+      hardPending = false;
+      for (const d of rows) {
+        // An overlap edge is released whether or not its leader merged (deleting a satisfied edge is
+        // harmless). A hard edge not read above (adopted since) counts as pending.
+        if (d.source === "overlap") released.push(d.depends_on_key);
+        else if (hardMerged.get(d.depends_on_key) !== true) hardPending = true;
+      }
+      for (const k of released) {
+        await t.exec(`DELETE FROM "pr_dependencies" WHERE "pr_key" = ? AND "depends_on_key" = ? AND "source" = 'overlap'`, [prKey, k]);
+      }
+      if (fence) await fence.commit(t, hardPending ? "escalate" : "rewait");
+    });
   });
+  if (fenced !== null) return fenced;
   if (released.length > 0) {
     console.log(`[overlap] ${prKey}: dependency-wait timeout released overlap edge(s) on ${released.join(", ")}`);
+    // Bodies are refreshed only AFTER the transaction committed (never inside it: GitHub I/O).
     await (io.refreshBodies ?? ((keys) => refreshOverlapBodies(data, keys, token)))([prKey, ...released]);
   }
   return hardPending ? "escalate" : "rewait";
+}
+
+/** A {@link releaseOverlapEdgesOnDepsTimeout} short-circuit decided INSIDE its transaction. */
+export type DepsTimeoutFenced = { fenced: "replay"; verdict: string } | { fenced: "ignored"; reason: string };
+interface DepsTimeoutFence {
+  check(t: GatewayDataSource): Promise<DepsTimeoutFenced | null>;
+  commit(t: GatewayDataSource, verdict: "rewait" | "escalate"): Promise<void>;
+}
+
+/** The dependency-wait timer fired for `prKey` — the PERSISTED and GUARDED entry the `pr.deps-timeout`
+ * worker uses (issue #1139). Each firing is recorded in `pr_deps_timeouts` keyed by its job:
+ *   • a redelivered job replays its recorded verdict and acts on nothing again — but only while its run
+ *     is still live and owned (a resolved/superseded run is ignored even on replay);
+ *   • a timer that fires after its run RESOLVED (the PR merged, its run is terminal, or the row is gone)
+ *     or was ORPHANED, or whose instance was SUPERSEDED (the row's `process_key` is another instance)
+ *     releases nothing — it is recorded `ignored` and reported `ignored: true`; the worker routes it to
+ *     the stale-timer END of merge-loop (never back into `wait-deps`, where a live stale token would
+ *     share the replacement's correlation key), so a stale timer can never act on a replacement run.
+ * The replay lookup, guard, deletes and verdict all commit in ONE transaction under the dependency lock. */
+export async function fireDepsTimeout(
+  data: DataLayer,
+  prKey: string,
+  jobKey: string,
+  owner: string,
+  token: string,
+  io: DepsTimeoutIo = {},
+): Promise<{ verdict: "rewait" | "escalate"; ignored: boolean }> {
+  const record = (t: GatewayDataSource, verdict: string, reason: string | null) =>
+    t.exec(
+      "INSERT INTO pr_deps_timeouts (pr_key, job_key, owner, verdict, reason, fired_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(pr_key, job_key) DO NOTHING",
+      [prKey, jobKey, owner === "" ? null : owner, verdict, reason, now()],
+    );
+  const out = await releaseOverlapEdgesFenced(data, prKey, token, io, {
+    async check(t) {
+      // `derived_status` is a derived projection (not a column), read just before the transaction; a
+      // terminal status is sticky, so that read cannot go stale towards "live". Ownership and the raw
+      // status are re-read FRESH inside the transaction.
+      const derived = (await prsTracking(data).get(prKey))?.derived_status ?? null;
+      const raw = (
+        await t.query<{ status: string | null; process_key: unknown }>("SELECT status, process_key FROM pull_requests WHERE pr_key = ?", [prKey])
+      )[0];
+      const row = raw ? { ...raw, derived_status: derived } : undefined;
+      const rowOwner = row?.process_key == null ? "" : String(row.process_key);
+      const resolved = !row
+        ? "the PR is no longer tracked"
+        : row.status === "merged" || row.derived_status === "merged"
+          ? "the PR already merged"
+          : row.derived_status !== null && TERMINAL_STATUSES.includes(row.derived_status)
+            ? `the run already resolved (${row.derived_status})`
+            : row.status === ORPHANED_STATUS || row.derived_status === ORPHANED_STATUS
+              ? "the run was orphaned (its owner key is retained but no longer live)"
+              : owner === "" || rowOwner === ""
+              ? "the timer's owning instance could not be established (fail closed)"
+              : rowOwner !== owner
+                ? `the timer's instance ${owner} was superseded by ${rowOwner}`
+                : null;
+      // The lifecycle/ownership guard runs BEFORE the replay (PR #1457 review): a redelivery whose
+      // run resolved or was superseded after the verdict committed must not replay a stale `escalate`
+      // into the replacement run. Its recorded row is kept (ON CONFLICT DO NOTHING).
+      const recorded = (await t.query<{ verdict: string }>("SELECT verdict FROM pr_deps_timeouts WHERE pr_key = ? AND job_key = ?", [prKey, jobKey]))[0];
+      if (resolved === null) return recorded ? { fenced: "replay", verdict: recorded.verdict } : null;
+      await record(t, "ignored", resolved);
+      return { fenced: "ignored", reason: resolved };
+    },
+    async commit(t, verdict) {
+      await record(t, verdict, null);
+    },
+  });
+  if (typeof out === "string") return { verdict: out, ignored: false };
+  if (out.fenced === "replay") return { verdict: out.verdict === "escalate" ? "escalate" : "rewait", ignored: out.verdict === "ignored" };
+  console.log(`[overlap] ${prKey}: dependency-wait timeout ignored — ${out.reason}`);
+  return { verdict: "rewait", ignored: true };
 }
 
 /** Restore the pollable `waiting_deps` state after a dependency-wait timeout re-waits (PR #1400
@@ -9325,9 +9488,17 @@ export async function adoptUnmanagedPr(
     // Reaching here with a `merged` row means GitHub confirmed it NOT merged: reconcile the audit too.
     if (row?.derived_status === "merged") await retireContradictedMergeAudit(data, parsed.prKey);
     // `undefined` (not `false`): a fresh adoption inherits the project default (PR #1371 review).
-    const r = await submitPr(data, engine, parsed, [], MAX_ROUNDS, false, null, false, undefined, autoMerge, null, null, null, null, false, !automatic);
-    if (!("alreadyRunning" in r && r.alreadyRunning === true)) await clearFreshRunPolicies(data, parsed.prKey);
-    return r;
+    // The ONE policy resolver (issue #1139), lock already held: Adopt supplies no opt-in, so a newly
+    // admitted run clears any stale per-run override (crash-safe), and an adopted live run keeps its own.
+    const admitted = await admitWithAutoAcceptPolicyHeld(
+      data,
+      parsed.prKey,
+      undefined,
+      () => submitPr(data, engine, parsed, [], MAX_ROUNDS, false, null, false, undefined, autoMerge, null, null, null, null, false, !automatic),
+      (r) => !("alreadyRunning" in r && r.alreadyRunning === true),
+    );
+    if (!("alreadyRunning" in admitted.result && admitted.result.alreadyRunning === true)) await clearFollowUpPolicy(data, parsed.prKey);
+    return admitted.result;
   });
   // Only drop the row once a loop actually owns the PR — never on a no-op submit.
   // Post-submit: a row a fresh loop now owns is managed; a still-`merged` row (submit no-op) is

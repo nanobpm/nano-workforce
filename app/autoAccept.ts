@@ -28,6 +28,7 @@ import { listIssueComments } from "./issuePrLink.ts";
 import { AUTO_ACCEPT_NOTE_MARKER, isTrustedAuthor } from "./operatorFeedback.ts";
 import { parsePr } from "./prParse.ts";
 import { reviewHeadToken } from "./reviewWait.ts";
+import { serialSync } from "./serialTx.ts";
 
 /** Upper bound on the opt-in round threshold (mirrors the convergence `maxRounds` clamp). */
 export const MAX_AUTO_ACCEPT_ROUNDS = 100;
@@ -64,7 +65,7 @@ export function resolveAutoAcceptAfterRounds(run: number | null | undefined, rep
   return pick !== null && Number.isInteger(pick) && pick > 0 ? pick : null;
 }
 
-export type EscalationCategory = "security" | "divergence" | "failing-check" | "scoped-in" | "below-threshold";
+export type EscalationCategory = "security" | "divergence" | "failing-check" | "scoped-in" | "below-threshold" | "superseded";
 
 export interface AutoAcceptClassification {
   decision: "accept" | "escalate";
@@ -283,24 +284,102 @@ export function setAutoAcceptPolicy(data: DataLayer, subjectKey: string, afterRo
     .source()
     .db.run(
       "INSERT INTO auto_accept_policies (subject_key, after_rounds, updated_at) VALUES (?, ?, ?) " +
-        "ON CONFLICT(subject_key) DO UPDATE SET after_rounds = excluded.after_rounds, updated_at = excluded.updated_at",
+        "ON CONFLICT(subject_key) DO UPDATE SET after_rounds = excluded.after_rounds, updated_at = excluded.updated_at, " +
+        "pending = NULL, prior_after_rounds = NULL, prior_present = NULL",
       [subjectKey, afterRounds, new Date().toISOString()],
     );
 }
 
-/** The per-run opt-in for the first subject key that has one (PR key first, then the linked/lineage issues). */
+/** The per-run opt-in for the first subject key that has one (PR key first, then the linked/lineage issues).
+ *  A row still PENDING (an admission crashed mid-init, issue #1139) reads as `0` — explicitly off, which
+ *  also overrides any repo default: an interrupted init fails CLOSED, never as an inherited threshold. */
 export function readAutoAcceptPolicy(data: DataLayer, subjectKeys: readonly string[]): number | null {
   for (const key of subjectKeys) {
     const row = data
       .source()
       // Repo owner/name are case-insensitive on GitHub, so `Org/Repo#12` and `org/repo#12` are one subject.
-      .db.all<{ after_rounds: number }>(
-        "SELECT after_rounds FROM auto_accept_policies WHERE subject_key = ? COLLATE NOCASE ORDER BY updated_at DESC",
+      .db.all<{ after_rounds: number; pending: number | null }>(
+        "SELECT after_rounds, pending FROM auto_accept_policies WHERE subject_key = ? COLLATE NOCASE ORDER BY updated_at DESC",
         [key],
       )[0];
-    if (row) return Number(row.after_rounds);
+    if (row) return Number(row.pending ?? 0) === 1 ? 0 : Number(row.after_rounds);
   }
   return null;
+}
+
+interface PolicyRow {
+  subject_key: string;
+  after_rounds: number;
+  updated_at: string;
+  pending?: number | null;
+  prior_after_rounds?: number | null;
+  prior_present?: number | null;
+}
+
+export async function admitWithAutoAcceptPolicy<R>(
+  data: DataLayer,
+  subjectKey: string,
+  requested: number | undefined,
+  admit: () => Promise<R>,
+  isNewRun: (result: R) => boolean,
+): Promise<{ result: R; before: number | null }> {
+  return withKeyLock(autoAcceptPolicyLockKey(subjectKey), () => admitWithAutoAcceptPolicyHeld(data, subjectKey, requested, admit, isNewRun));
+}
+
+/** {@link admitWithAutoAcceptPolicy} for a caller that ALREADY holds `autoAcceptPolicyLockKey(subjectKey)`
+ *  (Adopt resolves the tracked identity under it); `withKeyLock` is not re-entrant. */
+export async function admitWithAutoAcceptPolicyHeld<R>(
+  data: DataLayer,
+  subjectKey: string,
+  requested: number | undefined,
+  admit: () => Promise<R>,
+  isNewRun: (result: R) => boolean,
+): Promise<{ result: R; before: number | null }> {
+  // Every journal/finalize write runs as its OWN synchronous critical section on the process-wide
+  // transaction queue (`serialSync`), so it can never join — and be rolled back with — another
+  // handler's suspended `serialTx` transaction (issue #1139 review). The prior-policy read and the
+  // journal write share ONE section; `admit()` runs OUTSIDE any transaction, after the journal commits.
+  const db = data.source().db;
+  const nowIso = () => new Date().toISOString();
+  const prior = await serialSync(() => {
+    const row = db.all<PolicyRow>("SELECT * FROM auto_accept_policies WHERE subject_key = ? COLLATE NOCASE", [subjectKey])[0] ?? null;
+    const present = row !== null;
+    // A row still PENDING is an AMBIGUOUS crash: recover it as explicitly OFF (see readCommittedPolicy).
+    const value = row === null ? null : Number(row.pending ?? 0) === 1 ? 0 : Number(row.after_rounds);
+    const key = row?.subject_key ?? subjectKey;
+    // 1. JOURNAL: one write flips the row to pending (read as OFF) and records the committed prior.
+    db.run(
+      "INSERT INTO auto_accept_policies (subject_key, after_rounds, updated_at, pending, prior_after_rounds, prior_present) " +
+        "VALUES (?, 0, ?, 1, ?, ?) ON CONFLICT(subject_key) DO UPDATE SET after_rounds = 0, updated_at = excluded.updated_at, " +
+        "pending = 1, prior_after_rounds = excluded.prior_after_rounds, prior_present = excluded.prior_present",
+      [key, nowIso(), value, present ? 1 : 0],
+    );
+    return { key, present, value };
+  });
+  const commitSync = (value: number) =>
+    db.run(
+      "UPDATE auto_accept_policies SET after_rounds = ?, updated_at = ?, pending = NULL, prior_after_rounds = NULL, prior_present = NULL WHERE subject_key = ?",
+      [value, nowIso(), prior.key],
+    );
+  const deleteSync = () => db.run("DELETE FROM auto_accept_policies WHERE subject_key = ?", [prior.key]);
+  const restorePriorSync = () => {
+    if (prior.present && prior.value !== null) commitSync(prior.value);
+    else deleteSync();
+  };
+  let result: R;
+  try {
+    result = await admit();
+  } catch (err) {
+    await serialSync(restorePriorSync);
+    throw err;
+  }
+  // 3. FINALIZE: one queued write commits the outcome.
+  await serialSync(() => {
+    if (requested !== undefined) commitSync(requested);
+    else if (isNewRun(result)) deleteSync();
+    else restorePriorSync();
+  });
+  return { result, before: prior.value };
 }
 
 export interface AutoAcceptDecisionRow {
@@ -448,7 +527,19 @@ export interface AutoAcceptContext {
   issueTexts: readonly string[];
   issueTextsUnreadable?: boolean;
   baseBranch: string | null;
+  /** Compare-and-set fence (issue #1139): true while the delivering job still owns the run (its process
+   *  instance is the PR row's owner) AND the PR's live head is still `head`. Re-checked immediately
+   *  before EACH external effect (filing the follow-up, posting the acceptance): a superseded job or a
+   *  pushed-over head never authorises an auto-accept. Absent ⇒ current (unit fixtures). */
+  stillCurrent?: () => Promise<boolean>;
 }
+
+/** The result for a job whose run/head moved under it: no effect, nothing recorded. */
+export const SUPERSEDED_AUTO_ACCEPT: AutoAcceptClassification = {
+  decision: "escalate",
+  category: "superseded",
+  reason: "the job was superseded (the run's owner or the PR head changed) — a superseded job never authorises an auto-accept",
+};
 
 /** Classify, record, and — on accept — file the follow-up, post the acceptance comment, and stamp the
  *  `assessment-accepted` merge-audit row the merge backstop honours. Idempotent per (PR, head): a
@@ -470,6 +561,13 @@ async function applyAutoAcceptExclusive(
   ctx: AutoAcceptContext,
 ): Promise<AutoAcceptClassification & { followUpUrl: string | null }> {
   const existing = readAutoAcceptDecision(data, ctx.prKey, ctx.head);
+  const superseded = async () => ctx.stillCurrent !== undefined && !(await ctx.stillCurrent().catch(() => false));
+  // A COMPLETED acceptance replay is still an authorisation (PR #1457 review): preserving the stored
+  // decision must never let a delivery that has lost run ownership (or whose head moved) clear the
+  // review block. Fence it exactly like the pending path below.
+  if (existing?.decision === "accept" && Number(existing.comment_posted) === 1 && (await superseded())) {
+    return { ...SUPERSEDED_AUTO_ACCEPT, followUpUrl: null };
+  }
   // Only a FULLY APPLIED acceptance (the `nano-assessment: accept` comment is on the PR) is final. A
   // PENDING one (recorded, but a crash/failure interrupted the follow-up or the comment) is re-classified
   // against the CURRENT inputs on redelivery: a check that went red, a new scope-in line, or a new
@@ -507,12 +605,16 @@ async function applyAutoAcceptExclusive(
     round,
     findings: ctx.findings,
   });
+  if (row !== null && Number(row.comment_posted) !== 1 && (await superseded())) return { ...SUPERSEDED_AUTO_ACCEPT, followUpUrl: null };
   if (followUpUrl === null) {
     // Crash-idempotent: an issue filed by an earlier delivery whose DB update never landed carries the
     // (PR, head) marker — reuse it rather than filing a duplicate. A failed lookup throws (fail closed:
     // the job retries) instead of risking a second follow-up.
     const found = await github.findIssueByMarker(ctx.repo, followUpMarker(ctx.prKey, ctx.head), markerScanSince(row?.created_at));
     // A reused issue may quote an earlier delivery's findings — bring it up to date (below).
+    // Re-check the fence AFTER the (possibly paginated) marker lookup: a job superseded during it must
+    // not file — or adopt — a follow-up for the superseded head.
+    if (row !== null && Number(row.comment_posted) !== 1 && (await superseded())) return { ...SUPERSEDED_AUTO_ACCEPT, followUpUrl: null };
     const made = found ?? (await github.createIssue(ctx.repo, issue));
     followUpUrl = made.url || `https://github.com/${ctx.repo}/issues/${made.number}`;
     data
@@ -534,7 +636,11 @@ async function applyAutoAcceptExclusive(
   if (row !== null && Number(row.comment_posted) !== 1) {
     // Comment-side dedupe: an earlier delivery's comment may have landed with its response lost (or
     // the worker died before stamping). Re-post only when the marker is provably absent.
-    if (!(await github.hasCommentWithMarker(ctx.repo, ctx.prNumber, autoAcceptCommentMarker(ctx.prKey, ctx.head)))) {
+    const alreadyPosted = await github.hasCommentWithMarker(ctx.repo, ctx.prNumber, autoAcceptCommentMarker(ctx.prKey, ctx.head));
+    // CAS after the marker lookup, whether or not the comment exists: the fence is re-read AFTER every
+    // GitHub await above, so a job superseded meanwhile neither posts nor records the acceptance.
+    if (await superseded()) return { ...SUPERSEDED_AUTO_ACCEPT, followUpUrl: null };
+    if (!alreadyPosted) {
       await github.comment(
         ctx.repo,
         ctx.prNumber,
@@ -699,20 +805,26 @@ export function defaultFollowUpStarter(
       const readiness = await readinessFor(parsed);
       const base = await admit(parsed.repo, baseBranch);
       // Admission + override cleanup are serialized under the SAME subject-keyed policy lock the
-      // HTTP/MCP door holds (operations/startFeature.ts), so a concurrent operator request adopting the
-      // newly live run with an explicit override can never have it erased by this cleanup.
+      // HTTP/MCP door holds, and the follow-up (a NEW run) admits through the ONE policy resolver
+      // (issue #1139), so it never inherits a stale per-run threshold left on its issue key.
       await withKeyLock(autoAcceptPolicyLockKey(parsed.planKey), async () => {
-      const result = await startFeature(data, engine, parsed, base, converge, autoMerge, null, {
-        probes: readiness.probes,
-        probeTimeout: readiness.probeTimeout,
-        probePollEvery: readiness.probePollEvery,
-      });
+      const { result } = await admitWithAutoAcceptPolicyHeld(
+        data,
+        parsed.planKey,
+        undefined,
+        () =>
+          startFeature(data, engine, parsed, base, converge, autoMerge, null, {
+            probes: readiness.probes,
+            probeTimeout: readiness.probeTimeout,
+            probePollEvery: readiness.probePollEvery,
+          }),
+        (r) => r.outcome === "started",
+      );
       if (result.outcome === "noop-terminal") throw new Error(`auto-accept follow-up ${issueRef}: no instance dispatched`);
       // A fresh run starts with no per-run overrides (the repo defaults apply), exactly like the
       // HTTP/MCP door — a settled earlier run's policy must not govern it. An adopted live run keeps its own.
       if (result.outcome === "started") {
         await clearFollowUpPolicy(data, parsed.planKey);
-        await clearAutoAcceptPolicy(data, parsed.planKey);
       }
       });
     },

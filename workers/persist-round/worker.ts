@@ -12,7 +12,8 @@ import type { AppJobHandler } from "@nanobpm/urban";
 import { abandonTokenFromUrl } from "../../app/abandon.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
 import { requireVariables } from "../../app/requiredVariables.ts";
-import { ensurePr, parsePr } from "../../app/service.ts";
+import { serialSync } from "../../app/serialTx.ts";
+import { ensurePr, parsePr, terminatePrLoop } from "../../app/service.ts";
 import { type Effect, isCommitSha, isEffectKind, recordWorldCheckpoint, WorldStore } from "../../app/world/index.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
@@ -98,6 +99,22 @@ const handler: AppJobHandler<In> = async (job, app) => {
   // nullable `rounds.summary` column stays NULL rather than being coerced to "".
   const { prKey, round, status = "addressed", summary, repo, prNumber, prUrl, abandonUrl } = job.variables;
   const now = new Date().toISOString();
+  // Ownership fence (PR #1457 review, issue #1139): a superseded run's delivery (its process instance no
+  // longer named by `pull_requests.process_key`) must not advance the replacement run's `current_round`
+  // or record rounds/checkpoints on its behalf. Enforced at this writer too — defence in depth behind
+  // the persist-escalation fence — failing open only when either identity is absent (fresh row /
+  // synthetic job), the same rule as the converge-gate `ownsRun`.
+  const pik = job.processInstanceKey != null ? String(job.processInstanceKey) : null;
+  const owner =
+    (await app.data.table<{ pr_key: string; process_key: string | null }>("pull_requests", "pr_key").get(prKey))?.process_key ?? null;
+  if (owner !== null && pik !== null && String(owner) !== pik) {
+    app.log?.warn?.("persist-round: superseded run — round not recorded", { prKey, round, owner: String(owner), instance: pik });
+    // Never merely early-return (PR #1457 review): the stale instance would route on and could still
+    // mutate the replacement run's row downstream. Terminate it through the canonical loop door,
+    // STRICTLY — a swallowed cancel failure fails this job (retried / incident) instead.
+    if (app.engine) await terminatePrLoop(app.data, app.engine, prKey, pik, "stale persist-round rejected (superseded run)", true);
+    return {};
+  }
 
   // Heal a missing FK parent (engine/app.db desync) before the child `rounds` insert so this
   // never dies with an opaque `FOREIGN KEY constraint failed` incident. Prefer the carried
@@ -146,56 +163,66 @@ const handler: AppJobHandler<In> = async (job, app) => {
   // preserved. `job.processInstanceKey` is always present for an engine job; when it is absent (a
   // testkit/synthetic job) we fall back to the status-only heuristic so idempotency still holds
   // within that single run.
-  const roundsTbl = app.data.table<{
-    id: number;
-    pr_key: string;
-    round_no: number;
-    status: string;
-    summary?: string;
-    transcript: string | null;
-    worker?: string;
-    started_at: string;
-    ended_at: string;
-    process_instance_key?: string | null;
-  }>("rounds", "id");
   const HUMAN_HOLD_STATUSES = new Set(["needs_input", "blocked"]);
-  const processInstanceKey = job.processInstanceKey != null ? String(job.processInstanceKey) : null;
-  const matching = await roundsTbl.find({ pr_key: prKey, round_no: round });
-  // Reuse only a round-record row written by THIS run (matching process instance, when known) and
-  // never an escalation (human-hold) row; of those, the newest (greatest id).
-  const reusable = matching
-    .filter((r) => !HUMAN_HOLD_STATUSES.has(r.status))
-    .filter((r) => processInstanceKey === null || r.process_instance_key === processInstanceKey)
-    .reduce<{ id: number } | null>((newest, r) => (newest && newest.id >= r.id ? newest : r), null);
+  const processInstanceKey = pik;
   const roundRow = {
     status,
-    summary,
+    summary: summary ?? null,
     transcript: transcriptOf(job.variables),
-    worker: workerOf(job.variables),
+    worker: workerOf(job.variables) ?? null,
     ended_at: now,
   };
-  if (reusable) {
-    await roundsTbl.update(reusable.id, roundRow);
-  } else {
-    await roundsTbl.insert({
-      pr_key: prKey,
-      round_no: round,
-      started_at: now,
-      process_instance_key: processInstanceKey,
-      ...roundRow,
-    });
-  }
-  // Advance the round pointer only; the PARK into `waiting_review` is owned by pr.progress-check,
-  // the single writer of the post-round wait status. persist-round must NOT park here — it runs
-  // BEFORE the husk decision, so writing `waiting_review` now would expose a husk-retry round (which
-  // re-enters review-round WITHOUT waiting for a review) to the poller's `waiting_review` scan for
-  // the window until progress-check resolves the outcome, letting the poller fire a spurious Copilot
-  // re-request (#786). Leaving the row on its running `converging` status until progress-check
-  // decides closes that window; only the genuine review-wait park sets `waiting_review`.
-  await app.data.table("pull_requests", "pr_key").update(prKey, {
-    current_round: round,
-    updated_at: now,
+  // Ownership check + round record + `current_round` advance run as ONE synchronous critical section
+  // (PR #1457 review): the fence above precedes several awaits (`ensurePr`, friction capture), and a
+  // replacement can take ownership during them. With no await between the re-check and the writes, a
+  // takeover can never interleave, and the PR update itself is guarded on `process_key` in SQL.
+  const db = app.data.source().db;
+  const lost = await serialSync(() => {
+    const cur = db.all<{ process_key: string | null }>("SELECT process_key FROM pull_requests WHERE pr_key = ?", [prKey])[0];
+    const curOwner = cur?.process_key ?? null;
+    if (curOwner !== null && pik !== null && String(curOwner) !== pik) return String(curOwner);
+    const matching = db.all<{ id: number; status: string; process_instance_key: string | null }>(
+      "SELECT id, status, process_instance_key FROM rounds WHERE pr_key = ? AND round_no = ?",
+      [prKey, round],
+    );
+    // Reuse only a round-record row written by THIS run (matching process instance, when known) and
+    // never an escalation (human-hold) row; of those, the newest (greatest id).
+    const reusable = matching
+      .filter((r) => !HUMAN_HOLD_STATUSES.has(r.status))
+      .filter((r) => processInstanceKey === null || r.process_instance_key === processInstanceKey)
+      .reduce<{ id: number } | null>((newest, r) => (newest && newest.id >= r.id ? newest : r), null);
+    if (reusable) {
+      db.run("UPDATE rounds SET status = ?, summary = COALESCE(?, summary), transcript = ?, worker = COALESCE(?, worker), ended_at = ? WHERE id = ?", [
+        roundRow.status,
+        roundRow.summary,
+        roundRow.transcript,
+        roundRow.worker,
+        roundRow.ended_at,
+        reusable.id,
+      ]);
+    } else {
+      db.run(
+        "INSERT INTO rounds (pr_key, round_no, started_at, process_instance_key, status, summary, transcript, worker, ended_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [prKey, round, now, processInstanceKey, roundRow.status, roundRow.summary, roundRow.transcript, roundRow.worker, roundRow.ended_at],
+      );
+    }
+    // Advance the round pointer only; the PARK into `waiting_review` is owned by pr.progress-check,
+    // the single writer of the post-round wait status. persist-round must NOT park here — it runs
+    // BEFORE the husk decision, so writing `waiting_review` now would expose a husk-retry round (which
+    // re-enters review-round WITHOUT waiting for a review) to the poller's `waiting_review` scan for
+    // the window until progress-check resolves the outcome, letting the poller fire a spurious Copilot
+    // re-request (#786). Guarded on `process_key` so a superseded run can never overwrite it.
+    db.run(
+      "UPDATE pull_requests SET current_round = ?, updated_at = ? WHERE pr_key = ? AND (? IS NULL OR process_key IS NULL OR process_key = ?)",
+      [round, now, prKey, pik, pik],
+    );
+    return null;
   });
+  if (lost !== null && pik !== null) {
+    app.log?.warn?.("persist-round: superseded during persistence — round not recorded", { prKey, round, owner: lost, instance: pik });
+    if (app.engine) await terminatePrLoop(app.data, app.engine, prKey, pik, "stale persist-round rejected (superseded run)", true);
+    return {};
+  }
 
   // World checkpoint (issue #324, ADR 0062 Slice 4/5): when this round pushed, record the durable
   // push-checkpoint — the pushed SHA a replacement activation reconstructs the tree to, plus the

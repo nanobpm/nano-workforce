@@ -11,6 +11,7 @@ import { assertEquals } from "#test-assert";
 import type { AppApi } from "@nanobpm/urban";
 import { resetDefaultBranchCache } from "../app/github.ts";
 import { noopLog } from "../test/log.ts";
+import { policySqlite } from "../test/policySqlite.ts";
 import { withTrackingViews } from "../test/trackingViews.ts";
 import { issueStateCommand } from "../app/featureReadiness.ts";
 import startFeature from "./startFeature.ts";
@@ -129,6 +130,7 @@ function makeApp() {
         },
         query: async () => [],
       }),
+      source: policySqlite().source,
     },
     engine: {
       createInstance: (req: { processDefinitionId?: string; variables?: Record<string, unknown> }) => {
