@@ -499,7 +499,7 @@ export async function acquireRepoLock(
 export async function releaseRepoLock(
   data: DataLayer,
   engine: LockEngine | null,
-  input: { repo: string; runKey: string; processKey?: string | null; now?: string; retainWhileChildPrLive?: boolean; fencePrOwner?: boolean; onlyIfPrSettled?: boolean },
+  input: { repo: string; runKey: string; processKey?: string | null; now?: string; retainWhileChildPrLive?: boolean; fencePrOwner?: boolean; onlyIfPrSettled?: boolean; releaseImplicit?: boolean },
 ): Promise<{ released: boolean; granted: string[]; retained?: boolean }> {
   const ts = input.now ?? new Date().toISOString();
   input = { ...input, repo: normaliseRepo(input.repo) };
@@ -527,9 +527,22 @@ export async function releaseRepoLock(
       `UPDATE "repo_locks" SET "state" = '${RELEASED}' WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND "state" != '${RELEASED}'${guard}`,
       [input.repo, input.runKey, ...(pk ? [pk] : [])],
     );
+    // Operator override (issue #1320): an implicit (legacy) holder has no row to release. Record a
+    // released tombstone for it — a row marks the run lock-aware, so it stops counting as a holder —
+    // but only when it really is an implicit holder of this repo right now.
+    let tombstoned = 0;
+    if (input.releaseImplicit && res.changed === 0 && implicitHoldersFrom(await rowsFor(data, input.repo), tracked).includes(input.runKey)) {
+      const ins = await data
+        .open()
+        .exec(
+          `INSERT INTO "repo_locks" ("repo","run_key","mode","state","requested_at","granted_at","process_key") VALUES (?,?,'shared','${RELEASED}',?,NULL,NULL) ON CONFLICT("repo","run_key") DO NOTHING`,
+          [input.repo, input.runKey, ts],
+        );
+      tombstoned = ins.changed;
+    }
     const parents = await releaseRetainingParents(data, input.repo, input.runKey, false);
     const { grants: granted } = await regrant(data, engine, input.repo, ts, tracked);
-    return { released: res.changed + parents > 0, granted };
+    return { released: res.changed + parents + tombstoned > 0, granted };
   });
 }
 

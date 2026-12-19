@@ -6290,6 +6290,7 @@ paths:
       operationId: listRepoLocks
       x-cli:
         command: [lock, status]
+        positional: [repo]
       summary: "The per-repo lock state (issue #1320): per repo, the holders, the FIFO queue (position, since, the runs each waiter drains behind) and any pending exclusive request."
       security:
         - hookSecret: []
@@ -6320,6 +6321,7 @@ paths:
       operationId: releaseRepoLockOperator
       x-cli:
         command: [lock, release]
+        positional: [repo, runKey]
         audience: operator
       # x-mcp exclusion: operator-only override for a stuck holder; agents escalate instead.
       x-mcp:

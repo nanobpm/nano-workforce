@@ -4,7 +4,8 @@
 // Routes through the ONE release primitive (`releaseRepoLock`, app/repoLockStore.ts), unfenced (an
 // operator override names the run, not an incarnation), so the next waiter is granted and woken
 // exactly as on a normal release. Audited: every call is logged with the actor, the reason and the
-// rows it released/granted. Operator-only: excluded from the MCP surface (agents escalate instead).
+// rows it released/granted. An implicit (legacy) holder
+// is released by recording a released tombstone for it (`releaseImplicit`). Operator-only: excluded from the MCP surface (agents escalate instead).
 
 import { releaseRepoLock } from "../app/repoLockStore.ts";
 import { envVar } from "../app/version.ts";
@@ -27,7 +28,7 @@ export default defineOperation("releaseRepoLockOperator", async ({ req, body }, 
   if (!app.data) return { status: 503, body: { error: "no data layer" } };
   const actor = field("actor") || "operator";
   const reason = field("reason") || null;
-  const res = await releaseRepoLock(app.data, app.engine ?? null, { repo, runKey });
+  const res = await releaseRepoLock(app.data, app.engine ?? null, { repo, runKey, releaseImplicit: true });
   app.log.info(
     `audit: lock release repo=${repo} runKey=${runKey} actor=${actor} reason=${reason ?? "-"} released=${res.released} granted=${res.granted.join(",") || "-"}`,
   );

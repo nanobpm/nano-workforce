@@ -125,6 +125,43 @@ export function planGrants(entries: readonly LockEntry[], implicitHolders: reado
   return grants;
 }
 
+/**
+ * Mode-aware blockers of each queued entry (the read-model mirror of {@link planGrants}, issue #1320):
+ * a shared waiter is blocked only by exclusive holders and exclusive requests queued ahead of it; an
+ * exclusive waiter by every other holder and every request queued ahead. A prerequisite's (transitive)
+ * dependents never block it, exactly as in the grant rule. Implicit (legacy) holders count as shared.
+ */
+export function lockBlockers(entries: readonly LockEntry[], implicitHolders: readonly string[] = []): Map<string, string[]> {
+  const withRow = new Set(entries.map((e) => e.runKey));
+  const holders: [string, LockMode][] = [];
+  for (const e of [...entries].sort(fifo)) if (e.state === "held") holders.push([e.runKey, e.mode]);
+  for (const k of implicitHolders) if (!withRow.has(k)) holders.push([k, "shared"]);
+  const dependentsOf = new Map(entries.map((e) => [e.runKey, e.dependents ?? []] as const));
+  const exemptFor = (e: LockEntry): Set<string> => {
+    const out = new Set<string>();
+    const stack = [...(e.dependents ?? [])];
+    while (stack.length > 0) {
+      const k = stack.pop();
+      if (k === undefined || out.has(k) || k === e.runKey) continue;
+      out.add(k);
+      stack.push(...(dependentsOf.get(k) ?? []));
+    }
+    return out;
+  };
+  const out = new Map<string, string[]>();
+  const ahead: LockEntry[] = [];
+  for (const e of entries.filter((x) => x.state === "queued").sort(fifo)) {
+    const deps = exemptFor(e);
+    const conflicts = (m: LockMode) => e.mode === "exclusive" || m === "exclusive";
+    out.set(e.runKey, [
+      ...holders.filter(([k, m]) => !deps.has(k) && conflicts(m)).map(([k]) => k),
+      ...ahead.filter((a) => !deps.has(a.runKey) && conflicts(a.mode)).map((a) => a.runKey),
+    ]);
+    ahead.push(e);
+  }
+  return out;
+}
+
 /** Idempotent request: a redelivered acquire for the same run key does not queue twice. */
 export function requestLock(entries: readonly LockEntry[], req: Omit<LockEntry, "state">): LockEntry[] {
   if (entries.some((e) => e.runKey === req.runKey)) return [...entries];

@@ -52,7 +52,7 @@ test("buildRepoLockView: exclusive pending drains behind holders, queue is FIFO 
     ["legacy", "a"],
   );
   assertEquals(v.holders.map((h) => [h.runKey, h.implicit]), [["a", false], ["legacy", true]]);
-  assertEquals(v.queue.map((q) => [q.runKey, q.position, q.waitingFor]), [["b", 1, ["a", "legacy"]], ["c", 2, ["a", "legacy"]]]);
+  assertEquals(v.queue.map((q) => [q.runKey, q.position, q.waitingFor]), [["b", 1, ["a", "legacy"]], ["c", 2, ["b"]]]);
   assertEquals(v.exclusivePending, "b");
   assertEquals(v.draining, 2);
   assertEquals(v.summary, "exclusive pending: b, draining 2 runs");
@@ -94,4 +94,22 @@ test("listRepoLocks + releaseRepoLockOperator: operator release frees the holder
   // biome-ignore lint/suspicious/noExplicitAny: response double.
   const again: any = await releaseRepoLockOperator(call({ repo: REPO, runKey: "o/r#1" }), app);
   assertEquals([again.status, again.body.released], [404, false]);
+});
+
+test("releaseRepoLockOperator: an implicit legacy holder is released (tombstoned) and the exclusive waiter granted", async () => {
+  const { data, raw, engine } = world();
+  feature(raw, "o/r#9", "p9"); // legacy run: tracked in flight, no lock row
+  feature(raw, "o/r#2", "p2");
+  await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#2", mode: "exclusive", processKey: "p2" });
+  const before = await repoLockViews(data, REPO);
+  assertEquals(before[0].holders.map((h) => [h.runKey, h.implicit]), [["o/r#9", true]]);
+  // biome-ignore lint/suspicious/noExplicitAny: AppApi double.
+  const app: any = { data, engine, log: { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} } } as AppApi;
+  // biome-ignore lint/suspicious/noExplicitAny: response double.
+  const rel: any = await releaseRepoLockOperator(call({ repo: REPO, runKey: "o/r#9" }), app);
+  assertEquals([rel.status, rel.body.released, rel.body.granted], [200, true, ["o/r#2"]]);
+  // A run key that is neither a row nor an implicit holder is still a 404 (no phantom tombstone).
+  // biome-ignore lint/suspicious/noExplicitAny: response double.
+  const none: any = await releaseRepoLockOperator(call({ repo: REPO, runKey: "o/r#404" }), app);
+  assertEquals([none.status, none.body.released], [404, false]);
 });

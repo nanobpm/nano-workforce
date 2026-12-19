@@ -3,10 +3,10 @@
 // A pure projection over the ONE lock table (`repo_locks`, app/repoLockStore.ts) plus the implicit
 // (legacy) shared holders the grant rule already counts (`implicitHolders`). It never writes and never
 // re-implements the grant rule: queue positions are the FIFO order the rule uses (request time, then
-// run key), and "waiting for" is the set of current holders.
+// run key), and "waiting for" is the mode-aware blocker set (`lockBlockers`, beside the grant rule).
 
 import type { DataLayer } from "@nanobpm/urban";
-import type { LockMode } from "./repoLock.ts";
+import { type LockMode, lockBlockers } from "./repoLock.ts";
 import { implicitHolders, lockModeOf, normaliseRepo } from "./repoLockStore.ts";
 
 export interface RepoLockHolderView {
@@ -25,7 +25,7 @@ export interface RepoLockWaiterView {
   position: number;
   since: string;
   processInstanceKey: string | null;
-  /** The run keys currently holding the repo (what this waiter drains behind). */
+  /** The run keys blocking this waiter: conflicting holders and conflicting requests queued ahead. */
   waitingFor: string[];
 }
 
@@ -65,7 +65,10 @@ export function buildRepoLockView(repo: string, rows: readonly Row[], implicit: 
       .filter((k) => !withRow.has(k))
       .map((k) => ({ runKey: k, mode: "shared" as const, implicit: true, since: null, processInstanceKey: null })),
   ];
-  const holderKeys = holders.map((h) => h.runKey);
+  const blockers = lockBlockers(
+    live.map((r) => ({ runKey: r.run_key, mode: lockModeOf(r.mode), state: r.state === "held" ? ("held" as const) : ("queued" as const), requestedAt: r.requested_at })),
+    implicit,
+  );
   const queue = live
     .filter((r) => r.state === "queued")
     .sort(byFifo)
@@ -75,7 +78,7 @@ export function buildRepoLockView(repo: string, rows: readonly Row[], implicit: 
       position: i + 1,
       since: r.requested_at,
       processInstanceKey: r.process_key ?? null,
-      waitingFor: holderKeys,
+      waitingFor: blockers.get(r.run_key) ?? [],
     }));
   const heldExclusive = holders.find((h) => h.mode === "exclusive");
   const queuedExclusive = queue.find((q) => q.mode === "exclusive");
