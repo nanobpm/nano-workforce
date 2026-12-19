@@ -23,6 +23,9 @@ test("classifier: recognises the agent's no-workspace reports, not ordinary bloc
   assert.ok(isWorkspaceFaultText("no provisioned workspace: AGENT_WORKSPACE unset"));
   assert.ok(isWorkspaceFaultText(null, "Blocked: AGENT_REPO_URL is not set and cwd is not a git checkout"));
   assert.ok(isWorkspaceFaultText("The workspace was not provisioned (clone timed out)"));
+  // Plural reports must also count as the fault (review 6423408161).
+  assert.ok(isWorkspaceFaultText("Workspaces were not provisioned for this round"));
+  assert.ok(isWorkspaceFaultText("The workspaces are not provisioned"));
   assert.ok(!isWorkspaceFaultText("Blocked: should I drop the legacy API?"));
   assert.ok(!isWorkspaceFaultText(undefined, null));
 });

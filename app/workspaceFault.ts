@@ -23,7 +23,7 @@ export const WORKSPACE_FAULT_KIND = "infrastructure";
 /** Lower-case regex (XML-Schema/FEEL- and JS-compatible: alternation, `?`, `[^…]` only) matching the
  * agent's report of a missing workspace. */
 export const WORKSPACE_FAULT_PATTERN =
-  "no provisioned workspace|workspace (is |was )?not provisioned|(agent_workspace|agent_repo_url|agent_repo_branch)[^a-z0-9]*(is |was )?(unset|not set|empty|missing)";
+  "no provisioned workspaces?|workspaces? (is |was |are |were )?not provisioned|(agent_workspace|agent_repo_url|agent_repo_branch)[^a-z0-9]*(is |was )?(unset|not set|empty|missing)";
 
 /** Is this round's reported text a "no provisioned workspace" fault? */
 export function isWorkspaceFaultText(...texts: unknown[]): boolean {
