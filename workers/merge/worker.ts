@@ -48,6 +48,7 @@ import {
   reconcileReviewOpenFindings,
   reviewVerdictExcerpt,
 } from "../../app/github.ts";
+import { withGithubCancel } from "../../app/githubTransient.ts";
 import {
   type AssessmentAcceptance,
   type AssessmentCarryReader,
@@ -385,10 +386,10 @@ export function makeHandler(deps: {
   const [backstopReview, backstopHead] = await Promise.all([
     // Issue #1505: a transient read failure is retried with backoff and every failure is LOGGED with its
     // real cause (timeout / gh error / parse / empty head) before the backstop fails closed below.
-    readBackstopWithRetry(`review-backstop ${prKey} review read`, () => readReview(repo, prNumber), (v) => v != null, backstopLog, deps.backstopRetry),
+    readBackstopWithRetry(`review-backstop ${prKey} review read`, (signal) => withGithubCancel(signal, () => readReview(repo, prNumber)), (v) => v != null, backstopLog, deps.backstopRetry),
     readBackstopWithRetry(
       `review-backstop ${prKey} head read`,
-      (signal) => readHeadSha(repo, prNumber, undefined, { signal }),
+      (signal) => readHeadSha(repo, prNumber, undefined, { signal, throwOnError: true }),
       (v) => typeof v === "string" && v.trim() !== "",
       backstopLog,
       deps.backstopRetry,
@@ -708,7 +709,7 @@ export function makeHandler(deps: {
       // A comment can't pin a SHA, so re-read the head right before enqueueing: if it moved past the
       // verified head, re-enter via the bounded retry (which re-runs the backstop on the new head).
       // Fail CLOSED (#927): an unreadable re-read retries rather than enqueueing an unverified head.
-      const headNow = await boundedRead((signal) => readHeadSha(repo, prNumber, undefined, { signal }), lockIoMs);
+      const headNow = await boundedRead((signal) => readHeadSha(repo, prNumber, undefined, { signal, throwOnError: true }), lockIoMs);
       if (priorUnreadable) {
         outcome = "retry";
         detail = `could not read the merge audit history for this PR; retrying without posting an enqueue`;
@@ -782,7 +783,7 @@ export function makeHandler(deps: {
           priorVerdict === "pending" && Number.isFinite(priorAt) && clock() - priorAt < confirmBoundMs;
         // The comment lookup can be slow (paginated): re-read the head AFTER it, so a push that
         // landed during the lookup can never get a queue command for an unreviewed head (fail closed).
-        const headAfterLookup = await boundedRead((signal) => readHeadSha(repo, prNumber, undefined, { signal }), lockIoMs);
+        const headAfterLookup = await boundedRead((signal) => readHeadSha(repo, prNumber, undefined, { signal, throwOnError: true }), lockIoMs);
         // Mergify's CURRENT queue status (its status comment is edited in place, issue #1216), checked
         // before RE-posting a same-head command whose acknowledgement we missed (e.g. a human retry
         // after an `unconfirmed` escalation): a PR already in the queue must not get a second command.
@@ -872,7 +873,7 @@ export function makeHandler(deps: {
           // post, so a push that landed meanwhile never gets a queue command for an unreviewed head.
           // Moved or unreadable → invalidate the reservation (it must not anchor a later lookup) and retry.
           const headBeforePost = await boundedRead(
-            (signal) => readHeadSha(repo, prNumber, undefined, { signal }),
+            (signal) => readHeadSha(repo, prNumber, undefined, { signal, throwOnError: true }),
             Math.min(confirmBoundMs, postPhaseDeadline - clock()),
           ).catch(() => null);
           const holdBeforePost =
@@ -921,7 +922,7 @@ export function makeHandler(deps: {
               beforeRetry: async () => {
                 const hold = await remoteHold();
                 if (hold !== null) return hold;
-                const h = await boundedRead((signal) => readHeadSha(repo, prNumber, undefined, { signal }), phaseCappedTimeoutMs(lockIoMs, postPhaseDeadline - clock()));
+                const h = await boundedRead((signal) => readHeadSha(repo, prNumber, undefined, { signal, throwOnError: true }), phaseCappedTimeoutMs(lockIoMs, postPhaseDeadline - clock()));
                 if (h === null) return "head could not be re-read before retrying the enqueue command";
                 if (h.trim() !== verifiedHead) return `head moved from ${verifiedHead} to ${h.trim()} before retrying the enqueue command`;
                 return await intentHold();
