@@ -61,12 +61,14 @@ host did not provision your workspace. That is an **infrastructure fault, not a 
    already exists on the remote) and identify
    the base branch (`gh pr view <prNumber> --repo <repo> --json baseRefName`).
 2. Update the branch onto the current base. Prefer a **rebase**
-   (`git fetch "https://github.com/<repo>.git" "<base>" && git rebase FETCH_HEAD`); if the
+   (`git remote add nano-base "https://github.com/<repo>.git" 2>/dev/null || git remote set-url nano-base "https://github.com/<repo>.git"`,
+   then `git fetch nano-base "<base>" && git rebase FETCH_HEAD`); if the
    repo's history policy forbids force-pushing a shared branch, fall back to a **merge of
    the base into the branch** (`git merge FETCH_HEAD`). Either way the goal is: branch tip
    contains the latest base. Always fetch the base from the PR's **base repository**
-   (`<repo>`), never `origin`: for a fork PR your workspace's `origin` is the contributor's
-   fork, whose `<base>` may be stale or missing. You still push to `origin` (the PR head).
+   (`<repo>`) through the named `nano-base` remote, never `origin` and never a bare URL (the
+   brokered `git fetch` rejects URL destinations): for a fork PR your workspace's `origin` is the
+   contributor's fork, whose `<base>` may be stale or missing. You still push to `origin` (the PR head).
 3. **Resolve conflicts that are purely mechanical** — independent edits to the
    same region, import/ordering churn, lockfile regeneration, same-location test
    or list appends that should simply **keep both** sides. Re-run the relevant

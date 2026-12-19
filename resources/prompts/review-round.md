@@ -156,7 +156,10 @@ Because several agents may run on the same host at once:
 
    ```sh
    BASE=$(gh pr view PR --repo OWNER/REPO --json baseRefName --jq .baseRefName)   # the PR's current base branch
-   git fetch "https://github.com/OWNER/REPO.git" "$BASE"     # the BASE repo, not origin (a fork PR's origin is the fork)
+   # The BASE repo, not origin (a fork PR's origin is the fork), via a NAMED remote: the brokered
+   # `git fetch` rejects bare-URL destinations.
+   git remote add nano-base "https://github.com/OWNER/REPO.git" 2>/dev/null || git remote set-url nano-base "https://github.com/OWNER/REPO.git"
+   git fetch nano-base "$BASE"
    git diff FETCH_HEAD...HEAD                                # the diff the reviewer actually sees
    ```
 

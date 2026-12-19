@@ -9393,12 +9393,10 @@ async function pollOncePass(
   // the local/engine reconciliation stages still run on the base cadence.
   const github = opts.github !== false;
   if (github) {
-    // Issue #1344: build this pass's PR snapshot set ONCE (batched fingerprint + changed-only full
-    // reads); every stage's `fetchPrState` then reads it instead of re-querying GitHub per stage.
-    await prefetchPrSnapshots(trackedPrRefs(data), token);
-    await withGithubStage("reviews", () => pollReviews(data, engine, token));
-    await withGithubStage("merges", () => pollMerges(data, engine, token, engineRest));
     // Issue #1441: approve fork-PR workflow runs parked in `action_required` so CI actually runs.
+    // Runs FIRST — before the snapshot prefetch and before `pollMerges` — so an `ACTION_REQUIRED`
+    // fork check is approved before any merge decision, and this pass's snapshot already reflects
+    // the post-approval (queued/pending) check state instead of routing the PR to fix-ci/escalation.
     await withGithubStage("fork-ci", () =>
       pollForkCiApprovals(trackedPrRefs(data), {
         readHead: (repo, number) => fetchPrHead(repo, number, token, { timeoutMs: ADOPT_HEAD_TIMEOUT_MS }),
@@ -9406,6 +9404,11 @@ async function pollOncePass(
         approve: (repo, id) => approveWorkflowRun(repo, id, token, { timeoutMs: ADOPT_HEAD_TIMEOUT_MS }),
       }),
     );
+    // Issue #1344: build this pass's PR snapshot set ONCE (batched fingerprint + changed-only full
+    // reads); every stage's `fetchPrState` then reads it instead of re-querying GitHub per stage.
+    await prefetchPrSnapshots(trackedPrRefs(data), token);
+    await withGithubStage("reviews", () => pollReviews(data, engine, token));
+    await withGithubStage("merges", () => pollMerges(data, engine, token, engineRest));
     await withGithubStage("merge-protocol-diagnostics", () =>
       refreshMergeProtocolDiagnostics(
         trackedPrRefs(data).map((r) => r.repo),

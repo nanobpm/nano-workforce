@@ -73,3 +73,22 @@ test("pollForkCiApprovals approves only fork PRs and caches same-repo heads (#14
   await pollForkCiApprovals(refs, deps);
   assert.deepEqual(reads, ["o/r#1", "o/r#2", "o/r#2"], "a same-repo head is read once");
 });
+
+test("poll pass approves fork CI BEFORE the snapshot prefetch and merge decisions (#1441 review)", async () => {
+  const { readFileSync } = await import("node:fs");
+  const src = readFileSync(new URL("./service.ts", import.meta.url), "utf8");
+  const body = src.slice(src.indexOf("async function pollOncePass("));
+  const forkCi = body.indexOf('withGithubStage("fork-ci"');
+  assert.ok(forkCi > 0, "fork-ci stage present");
+  assert.ok(forkCi < body.indexOf("prefetchPrSnapshots("), "fork-ci runs before the snapshot prefetch");
+  assert.ok(forkCi < body.indexOf('withGithubStage("merges"'), "fork-ci runs before pollMerges");
+});
+
+test("agent prompts never fetch from a bare URL: the git-fetch broker rejects URL destinations (#1441 review)", async () => {
+  const { readdirSync, readFileSync } = await import("node:fs");
+  const dir = new URL("../resources/prompts/", import.meta.url);
+  for (const f of readdirSync(dir).filter((n) => n.endsWith(".md"))) {
+    const text = readFileSync(new URL(f, dir), "utf8");
+    assert.doesNotMatch(text, /git fetch\s+["']?(https?:|git@|ssh:)/, `${f} fetches from a bare URL`);
+  }
+});
