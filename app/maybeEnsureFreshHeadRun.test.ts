@@ -1009,3 +1009,23 @@ test("healNwfClosedPr: an unreadable tracking view propagates and never reopens 
   assertEquals(reopened, false);
   assertEquals(row().nwf_closed_at, "2026-12-14T09:37:52Z"); // marker kept: the next pass retries
 });
+
+// PR #1307 review: a concurrent healer reopened the PR and cleared (or a newer nudge replaced) the
+// marker during our backoff; a human then closed it. The delayed retry must NOT reopen it.
+for (const [label, next] of [["cleared", null], ["replaced", "2026-12-14T10:00:00Z"]] as const) {
+  test(`healNwfClosedPr: a marker ${label} during reopen backoff stops the retry (ownership lost)`, async () => {
+    const { data, row } = memData(prRow({ nwf_closed_at: "2026-12-14T09:37:52Z" }));
+    let attempts = 0;
+    const r = await healNwfClosedPr(data, "o/r#1", "o/r", 1, async (_repo, _n, deps) => {
+      if (!(await deps?.stillWanted?.())) return false;
+      attempts++;
+      row().nwf_closed_at = next; // first attempt fails; meanwhile another healer takes over
+      if (!(await deps?.stillWanted?.())) return false; // the retry after backoff
+      attempts++;
+      return true;
+    }, CLOSED_LIVE);
+    assertEquals(r, "not-ours");
+    assertEquals(attempts, 1);
+    assertEquals(row().nwf_closed_at, next);
+  });
+}

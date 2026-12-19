@@ -4158,6 +4158,17 @@ export async function healNwfClosedPr(
 ): Promise<"not-ours" | "reopened" | "still-closed" | "run-terminal" | "merged"> {
   const row = await prs(data).get(prKey);
   if (row?.nwf_closed_at == null || row.nwf_closed_at === "") return "not-ours";
+  const ownedMarker = row.nwf_closed_at;
+  // PR #1307 review: a concurrent healer may reopen the PR and clear (or a newer nudge replace) this
+  // marker while our reopen is in backoff; a human may then close it. Re-verify the ORIGINAL marker
+  // before every reopen attempt so a delayed retry never reopens a close nwf no longer owns.
+  let ownershipLost = false;
+  const markerStillOurs = async (): Promise<boolean> => {
+    const cur = await prs(data).get(prKey);
+    if (cur?.nwf_closed_at === ownedMarker) return true;
+    ownershipLost = true;
+    return false;
+  };
   // PR #1307 review (1): recovery must never reopen a PR whose owning run is terminal/cancelled. A
   // cancel derives `abandoned` on the tracking VIEW (the base row may still be a live transient), so
   // read BOTH; any terminal edge drops the marker and leaves the PR closed (no side effect).
@@ -4200,8 +4211,9 @@ export async function healNwfClosedPr(
   const observation = beginNwfCloseObservation(prKey);
   // PR #1307 review: the reopen's retry loop re-checks run ownership before EVERY attempt (incl. after
   // backoff); an unreadable check rejects -> the helper fails closed (no reopen).
-  const stillWanted = async () => !(await runTerminal());
+  const stillWanted = async () => (await markerStillOurs()) && !(await runTerminal());
   if (!(await reopen(repo, number, { stillWanted }).catch(() => false))) {
+    if (ownershipLost) return "not-ours";
     if (await runTerminal()) return "run-terminal";
     if (await mergedNow()) {
       await prs(data).update(prKey, { nwf_closed_at: null, updated_at: now() });
