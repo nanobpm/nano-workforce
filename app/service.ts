@@ -6024,12 +6024,20 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
         // Issue #1391: a non-conflicting drop may be a merge-GROUP failure. Classify it (innocent
         // batch-mate / transient / deterministic skew / cycle cap) into the audit ledger BEFORE the
         // re-arm, so the waiting_merge pass routes a skew to a fix round instead of re-enqueueing.
+        let unexplained = false;
         if (st.mergeStateStatus !== "DIRTY") {
           const skew = await classifyMergeGroupEviction(data, pr, st, token).catch((err) => {
             console.warn(`[poller] merge-group eviction classification ${prKey} (re-enqueues as before): ${err}`);
             return null;
           });
           if (skew !== null) reason = `merge group failed: ${skew.record.checks.join(", ")} — ${skew.decision}`;
+          // Issue #1474 review: a confirmed absence with no merge-group failure behind it shares the
+          // missing-entry recovery budget, so it can never re-arm (and reset the landing timer) forever.
+          unexplained = !overdueNoEntry && unexplainedQueueAbsence(st, skew);
+          if (unexplained && noEntryEvictionsExhausted(await data.table("merges", "id").find({ pr_key: prKey }))) {
+            console.log(`[poller] queued PR absent from the queue, recovery budget exhausted — leaving it to the landing timeout -> ${prKey}`);
+            continue;
+          }
         }
         // Persist the withdrawal BEFORE publishing the wake-up (PR #1137 review), but ONLY when the
         // queue authoritatively reports the entry absent: a `DIRTY` verdict alone is not confirmation
@@ -6047,7 +6055,7 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
           correlationKey: prKey,
           variables: {},
         });
-        if (overdueNoEntry) await settleNoEntryRecovery(data, prKey, reason, handedOff);
+        if (overdueNoEntry || unexplained) await settleNoEntryRecovery(data, prKey, reason, handedOff);
         console.log(`[poller] queued PR evicted (${reason}) -> ${prKey}`);
       }
       // otherwise: still legitimately in the queue — keep waiting.
@@ -6155,6 +6163,13 @@ export function noEntryEvictionsExhausted(rows: readonly { id?: unknown; outcome
   let lastMerged = Number.NEGATIVE_INFINITY;
   for (const r of rows) if (r.outcome === "merged") lastMerged = Math.max(lastMerged, Number(r.id));
   return rows.filter((r) => r.outcome === NO_ENTRY_EVICTED_OUTCOME && Number(r.id) > lastMerged).length >= max;
+}
+
+/** Pure (issue #1474 review): a non-conflict, confirmed queue absence (`mergeQueueEntry === false`)
+ *  with no classified merge-group failure behind it. Such re-arms charge the SAME bounded
+ *  {@link MAX_NO_ENTRY_EVICTIONS} budget as an overdue missing entry, in the poller and the landed probe. */
+export function unexplainedQueueAbsence(st: Pick<PrState, "mergeQueueEntry" | "mergeStateStatus">, classification: unknown): boolean {
+  return st.mergeQueueEntry === false && st.mergeStateStatus !== "DIRTY" && classification == null;
 }
 
 /** Per-PR first unconfirmed-membership observation, keyed to its enqueue generation (`since`). */

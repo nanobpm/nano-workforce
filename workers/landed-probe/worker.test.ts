@@ -128,3 +128,21 @@ test("landed-probe: a timer-won non-conflict eviction is recorded through the ca
   };
   assertEquals((await probe("a/b", 1, "", fake(dropped), noComments, 0, boom)).landedVerdict, "evicted");
 });
+
+test("an unexplained confirmed queue absence charges the shared recovery budget, then escalates once spent (#1474 review)", async () => {
+  const charges: string[] = [];
+  let spent = false;
+  const budget = { exhausted: async () => spent, charge: async (d: string) => void charges.push(d) };
+  const absent = fake({ ...base, mergeQueueEntry: false });
+  const first = await probe("a/b", 1, "", absent, noComments, 0, async () => null, budget);
+  assertEquals(first.landedVerdict, "evicted");
+  assertEquals(charges.length, 1);
+  spent = true;
+  const second = await probe("a/b", 1, "", absent, noComments, 0, async () => null, budget);
+  assertEquals(second.landedVerdict, "waiting");
+  assertEquals(charges.length, 1);
+  // A classified merge-group failure is explained: it re-arms without touching the budget.
+  const explained = await probe("a/b", 1, "", absent, noComments, 0, async () => ({ decision: "skew" }), budget);
+  assertEquals(explained.landedVerdict, "evicted");
+  assertEquals(charges.length, 1);
+});

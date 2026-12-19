@@ -10,7 +10,7 @@
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import type { PrState } from "./github.ts";
-import { MAX_NO_ENTRY_EVICTIONS, NO_ENTRY_EVICTED_OUTCOME, noEntryEvictionsExhausted, QUEUED_WITHOUT_ENTRY_WINDOW_MS, queuedVerdict, queuedWithoutEntryOverdue, settleNoEntryRecovery, trackUnconfirmedEntry } from "./service.ts";
+import { MAX_NO_ENTRY_EVICTIONS, NO_ENTRY_EVICTED_OUTCOME, noEntryEvictionsExhausted, QUEUED_WITHOUT_ENTRY_WINDOW_MS, queuedVerdict, queuedWithoutEntryOverdue, settleNoEntryRecovery, trackUnconfirmedEntry, unexplainedQueueAbsence } from "./service.ts";
 import type { DataLayer } from "@nanobpm/urban";
 import { withTrackingViews } from "../test/trackingViews.ts";
 
@@ -127,4 +127,11 @@ test("settleNoEntryRecovery: a failed/lost re-arm handoff never charges the reco
   assertEquals(rows.length, 0);
   assertEquals(await settleNoEntryRecovery(data, "o/r#1", "x", true), true);
   assertEquals(rows.map((r) => r.outcome), [NO_ENTRY_EVICTED_OUTCOME]);
+});
+
+test("unexplainedQueueAbsence: only a non-conflict confirmed absence with no merge-group failure (#1474 review)", () => {
+  assertEquals(unexplainedQueueAbsence({ mergeQueueEntry: false, mergeStateStatus: "BLOCKED" }, null), true);
+  assertEquals(unexplainedQueueAbsence({ mergeQueueEntry: false, mergeStateStatus: "DIRTY" }, null), false);
+  assertEquals(unexplainedQueueAbsence({ mergeQueueEntry: false, mergeStateStatus: "BLOCKED" }, { decision: "skew" }), false);
+  assertEquals(unexplainedQueueAbsence({ mergeQueueEntry: null, mergeStateStatus: "BLOCKED" }, null), false);
 });
