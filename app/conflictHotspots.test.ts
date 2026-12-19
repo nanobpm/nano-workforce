@@ -328,6 +328,15 @@ test("filing never ranks on a concurrent recording's uncommitted (later rolled-b
   assertEquals(calls, 0);
 });
 
+test("cached base ref is one fixed-length component even for very long branch names (PR #1506)", () => {
+  for (const b of ["main", `release/${"a".repeat(122)}`, `x/${"b".repeat(400)}`]) {
+    const leaf = baseCacheRef(b).split("/").slice(3);
+    assertEquals(leaf.length, 1);
+    assertEquals(leaf[0].length, 64);
+  }
+  assertEquals(baseCacheRef("feature") === baseCacheRef("feature/x"), false);
+});
+
 test("cached base refs never collide: 'feature' and 'feature/x' both probe, in either order (PR #1506)", async () => {
   assertEquals(baseCacheRef("feature/x").split("/").length, 4);
   for (const order of [["feature", "feature/x"], ["feature/x", "feature"]]) {
