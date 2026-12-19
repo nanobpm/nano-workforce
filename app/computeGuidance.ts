@@ -104,7 +104,7 @@ function fmt(n: number): string {
 export function deriveComputeGuidance(input: { repo: string; rows: readonly ComputeRow[]; collection: ComputeCollection; from: string; to: string; nowMs: number }): ComputeGuidance {
   let untrusted = 0;
   let newestMs: number | null = null;
-  const buckets = new Map<string, { family: string; kind: string; scope: string; rows: ComputeRow[] }>();
+  const buckets = new Map<string, { family: string; kind: string; scope: string; rows: ComputeRow[]; newestMs: number | null }>();
   for (const r of input.rows) {
     if (!FAMILIES.has(r.command) || !KINDS.has(r.kind) || !SCOPES.has(r.scope)) {
       untrusted++;
@@ -114,8 +114,9 @@ export function deriveComputeGuidance(input: { repo: string; rows: readonly Comp
     if (Number.isFinite(t) && (newestMs === null || t > newestMs)) newestMs = t;
     if (NOT_KNOWN.has(r.command) || NOT_KNOWN.has(r.kind) || NOT_KNOWN.has(r.scope)) continue;
     const key = `${r.command}\u0000${r.kind}\u0000${r.scope}`;
-    const b = buckets.get(key) ?? { family: r.command, kind: r.kind, scope: r.scope, rows: [] };
+    const b = buckets.get(key) ?? { family: r.command, kind: r.kind, scope: r.scope, rows: [], newestMs: null };
     b.rows.push(r);
+    if (r.measurementState === "measured" && r.cpuUs !== null && Number.isFinite(t) && (b.newestMs === null || t > b.newestMs)) b.newestMs = t;
     buckets.set(key, b);
   }
   const groups = [...buckets.values()]
@@ -124,7 +125,12 @@ export function deriveComputeGuidance(input: { repo: string; rows: readonly Comp
     .slice(0, MAX_GROUPS);
 
   const comparisons: ProfileComparison[] = [];
-  const comparable = groups.filter((g) => g.comparable && g.medianCpuSeconds !== null);
+  // Freshness is per compared group: a recent row in an unrelated or excluded group must never revive
+  // a comparison between two groups whose own measured observations are stale.
+  const freshKeys = new Set<string>();
+  for (const [key, b] of buckets) if (b.newestMs !== null && input.nowMs - b.newestMs <= MAX_STALENESS_MS) freshKeys.add(key);
+  const comparableAll = groups.filter((g) => g.comparable && g.medianCpuSeconds !== null);
+  const comparable = comparableAll.filter((g) => freshKeys.has(`${g.family}\u0000${g.kind}\u0000${g.scope}`));
   for (let i = 0; i < comparable.length; i++) {
     for (let j = 0; j < comparable.length; j++) {
       const a = comparable[i];
@@ -159,7 +165,7 @@ export function deriveComputeGuidance(input: { repo: string; rows: readonly Comp
         ? "collection-lagging"
         : newestMs === null
           ? "no-observations"
-          : input.nowMs - newestMs > MAX_STALENESS_MS
+          : input.nowMs - newestMs > MAX_STALENESS_MS || (comparableAll.length > 0 && comparable.length === 0)
             ? "stale"
             : comparable.length === 0
               ? "sparse"
