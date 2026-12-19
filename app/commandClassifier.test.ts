@@ -22,6 +22,8 @@ const FIXTURES: Array<[string, string]> = [
   ["cargo test -p engine-core", "cargo/test/package/ok"],
   ["cargo test parse_feel", "cargo/test/targeted/ok"],
   ["cargo +nightly clippy --all", "cargo/lint/workspace/ok"],
+  ["cargo +nightly -Z unstable-options test", "cargo/test/workspace/ok"],
+  ["cargo -Z unstable-options +nightly test", "cargo/test/workspace/ok"],
   ["cargo -C sub build --package=foo", "cargo/build/package/ok"],
   ["npm ci --no-audit", "npm/install/workspace/ok"],
   ["npm test", "npm/test/workspace/ok"],
@@ -49,6 +51,9 @@ const FIXTURES: Array<[string, string]> = [
   ["git -C repo commit -s -m 'x y'", "git/vcs-write/workspace/ok"],
   ["git diff app/a.ts", "git/vcs-read/targeted/ok"],
   ["gh pr view 12 --json title", "gh/query/unknown/ok"],
+  ["gh pr -R owner/repo merge 12", "gh/vcs-write/unknown/ok"],
+  ["gh --repo owner/repo pr close 3", "gh/vcs-write/unknown/ok"],
+  ["gh pr --hostname example.com view 3", "gh/query/unknown/ok"],
   ["gh pr create --draft --title 'feat: x'", "gh/vcs-write/unknown/ok"],
   ["gh api repos/o/r/issues -f body=hi", "gh/vcs-write/unknown/ok"],
   // directory / env prefixes

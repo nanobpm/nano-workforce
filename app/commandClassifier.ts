@@ -373,11 +373,11 @@ const CARGO_VALUE_OPTS: ReadonlySet<string> = new Set([
 
 function cargo(args: string[]): Partial {
   const rest = [...args];
-  while (rest.length > 0 && rest[0].startsWith("-")) {
+  // Toolchain selectors (`+nightly`) and leading global options may interleave in any order.
+  while (rest.length > 0 && (rest[0].startsWith("-") || rest[0].startsWith("+"))) {
     const f = rest.shift() ?? "";
     if ((f === "-C" || f === "--manifest-path" || f === "--config" || f === "-Z") && rest.length > 0) rest.shift();
   }
-  if (rest.length > 0 && rest[0].startsWith("+")) rest.shift(); // toolchain
   const sub = rest.shift() ?? "";
   // `cargo nextest run|list …`: the nextest subcommand is not a test selector.
   if (sub === "nextest" && rest.length > 0 && !rest[0].startsWith("-")) rest.shift();
@@ -817,8 +817,11 @@ function gitMixed(sub: string, args: string[]): CommandKind {
   }
 }
 
+/** gh global/subcommand options that take a separate value: never a group or verb. */
+const GH_VALUE_OPTS: ReadonlySet<string> = new Set(["-R", "--repo", "--hostname"]);
+
 function gh(args: string[]): Partial {
-  const p = positionals(args);
+  const p = operands(args, GH_VALUE_OPTS);
   const group = p[0] ?? "";
   const verb = p[1] ?? "";
   let kind: CommandKind = "query";
