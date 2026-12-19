@@ -1,3 +1,14 @@
+## [0.286.0](https://github.com/nanobpm/nano-workforce/compare/v0.285.3...v0.286.0) (2026-12-19)
+
+### Features
+
+* **convergence:** a clean rebase keeps converged status (no new review round) ([#1502](https://github.com/nanobpm/nano-workforce/issues/1502)) ([8662f33](https://github.com/nanobpm/nano-workforce/commit/8662f338064290dafb1ec7480ef3019a686fa63c)), closes [#1497](https://github.com/nanobpm/nano-workforce/issues/1497)
+* **steward:** add NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT project default for autoResolveEscalations ([#1371](https://github.com/nanobpm/nano-workforce/issues/1371)) ([56b817e](https://github.com/nanobpm/nano-workforce/commit/56b817e1650bc66adbbee46ed4ad5a0b407238ff)), closes [#1357](https://github.com/nanobpm/nano-workforce/issues/1357)
+
+### Bug Fixes
+
+* **friction:** read only the sweep window of agent instances and bound every agent-instance reader ([#1499](https://github.com/nanobpm/nano-workforce/issues/1499)) ([d35950b](https://github.com/nanobpm/nano-workforce/commit/d35950bf7868a2a6f39e712507ac0e9d7a345826)), closes [#1491](https://github.com/nanobpm/nano-workforce/issues/1491)
+
 ## [0.285.3](https://github.com/nanobpm/nano-workforce/compare/v0.285.2...v0.285.3) (2026-12-19)
 
 ### Bug Fixes
