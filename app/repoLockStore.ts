@@ -144,12 +144,19 @@ export function withRepoLock<T>(repo: string, fn: () => Promise<T>): Promise<T> 
   tail.then(() => {
     if (repoChains.get(key) === tail) repoChains.delete(key);
   });
-  if (parent) return run;
-  // The mutex is released once `run` settles; flush the deferred publishes only then, outside any lock.
+  // The mutex is released once `run` settles; flush the deferred publishes only then, outside any lock —
+  // and only when no ancestor level is still held. A nested level whose ancestors all finished while it
+  // queued (an escaped continuation, issue #1366 review) is the LAST surviving lock of the shared queue:
+  // it flushes it itself, or its grants/wakes would sit unpublished until a waiter's timer retried.
+  const ancestorHeld = (): boolean => {
+    for (let a = parent; a; a = a.parent) if (!a.done) return true;
+    return false;
+  };
   // Not awaited by the caller: like a broker delivery, the grant is asynchronous to the releasing run —
   // an in-process engine drives the woken run inside `publishMessage`, which must not hold the
   // releaser's job open (the waiter's re-check timer covers a lost publish).
   const flush = () => {
+    if (ancestorHeld()) return;
     void repoHeld.exit(() => runDeferred(next.deferred));
   };
   return run.then(
@@ -202,9 +209,13 @@ export interface TrackedSnapshot {
 export async function snapshotTrackedRuns(data: DataLayer, repo: string): Promise<TrackedSnapshot> {
   const key = normaliseRepo(repo);
   const epoch = repoEpochs.get(key) ?? 0;
-  const fresh = holds(key);
-  const busy = !fresh && repoChains.has(key);
-  return { tracked: await scanTrackedRuns(data, key), repo: key, epoch, busy, fresh };
+  const heldAtStart = holds(key);
+  const busy = !heldAtStart && repoChains.has(key);
+  const tracked = await scanTrackedRuns(data, key);
+  // `fresh` only if the critical section that started the scan is STILL held and unchanged when it ends:
+  // an inherited context can finish its scan after that section ended (issue #1366 review).
+  const fresh = heldAtStart && holds(key) && (repoEpochs.get(key) ?? 0) === epoch;
+  return { tracked, repo: key, epoch, busy: busy || (heldAtStart && !fresh), fresh };
 }
 
 /** The snapshot to plan grants from, UNDER the mutex (issue #1366): the pre-mutex snapshot when no
@@ -213,9 +224,16 @@ export async function snapshotTrackedRuns(data: DataLayer, repo: string): Promis
  *  can never be omitted from the grant decision. Caller holds the repo mutex. */
 async function currentTracked(data: DataLayer, snap: TrackedSnapshot): Promise<TrackedRuns> {
   // Our own entry bumped the epoch once; anything more is an intervening critical section.
-  if (snap.fresh || (!snap.busy && (repoEpochs.get(snap.repo) ?? 0) === snap.epoch + 1)) return snap.tracked;
+  // A `fresh` snapshot is trusted only inside the SAME critical section it was taken in (re-entrant
+  // calls do not bump the epoch): a snapshot that outlived its section is never permanent.
+  if (snap.fresh && holds(snap.repo) && (repoEpochs.get(snap.repo) ?? 0) === snap.epoch) return snap.tracked;
+  if (!snap.fresh && (!snap.busy && (repoEpochs.get(snap.repo) ?? 0) === snap.epoch + 1)) return snap.tracked;
   return scanTrackedRuns(data, snap.repo);
 }
+
+/** Test seams (issue #1366 review). */
+export const currentTrackedForTest = currentTracked;
+export const deferUntilUnlockedForTest = deferUntilUnlocked;
 
 /** Run `fn` OUTSIDE every held per-repo lock context. */
 function outsideRepoLocks<T>(fn: () => T): T {

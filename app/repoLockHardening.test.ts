@@ -5,6 +5,8 @@ import { assertEquals } from "#test-assert";
 import { freshData } from "../test/reconcileDb.ts";
 import {
   acquireRepoLock,
+  currentTrackedForTest,
+  deferUntilUnlockedForTest,
   implicitHolders,
   implicitHoldersFrom,
   rebindRepoLocks,
@@ -70,15 +72,77 @@ test("#1366 item 9: lock-granted is published only after the repo mutex is relea
   assertEquals(mutexFreeAtPublish, true);
 });
 
-test("#1366 items 8/10: a snapshot overtaken by another critical section is re-scanned under the mutex", async () => {
+/** Pause the acquire right after its pre-mutex tracked-PR read, until `resume` is called. */
+function pausingFirstScan(data: ReturnType<typeof world>["data"]) {
+  let resume: () => void = () => {};
+  let reached: () => void = () => {};
+  const atScan = new Promise<void>((r) => (reached = r));
+  const gate = new Promise<void>((r) => (resume = r));
+  let paused = false;
+  const db = data.open();
+  const wrapped = new Proxy(db, {
+    get(t, k, r) {
+      const v = Reflect.get(t, k, r);
+      if (k !== "query" || typeof v !== "function") return typeof v === "function" ? v.bind(t) : v;
+      return async (sql: string, params?: unknown[]) => {
+        const rows = await v.call(t, sql, params);
+        // Pause AFTER the tracked-PR read returns: the snapshot is complete (and blind to later admissions).
+        if (!paused && sql.includes("pull_requests__tracking")) {
+          paused = true;
+          reached();
+          await gate;
+        }
+        return rows;
+      };
+    },
+  });
+  const paused$ = new Proxy(data, { get: (t, k, r) => (k === "open" ? () => wrapped : Reflect.get(t, k, r)) });
+  return { data: paused$, atScan, resume };
+}
+
+test("#1366 items 8/10: an admission between the acquire's scan and its mutex entry is re-scanned", async () => {
   const { data, raw, engine } = world();
   feature(raw, "o/r#2", "running", "p2");
-  const snap = await snapshotTrackedRuns(data, REPO);
-  assertEquals(snap.tracked.prs.length, 0);
-  // An admission turns a lockless PR active after the snapshot.
+  const gated = pausingFirstScan(data);
+  const acquiring = acquireRepoLock(gated.data, engine, { repo: REPO, runKey: "o/r#2", mode: "exclusive", processKey: "p2" });
+  await gated.atScan;
+  // The acquire's snapshot is mid-scan (no lockless PR yet); a lockless PR is admitted now.
   await withRepoLock(REPO, async () => pr(raw, "o/r#9", "converging", "p9"));
-  // The exclusive request must still see the legacy holder (fresh scan under the mutex).
-  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#2", mode: "exclusive", processKey: "p2" })).granted, false);
+  gated.resume();
+  assertEquals((await acquiring).granted, false);
+  assertEquals(lockRows(raw).find((r) => r.run_key === "o/r#2")?.state, "queued");
+});
+
+test("#1366 review: a 'fresh' snapshot that outlives its critical section is never trusted", async () => {
+  const { data, raw } = world();
+  let snap: Awaited<ReturnType<typeof snapshotTrackedRuns>> | undefined;
+  await withRepoLock(REPO, async () => {
+    snap = await snapshotTrackedRuns(data, REPO);
+  });
+  assertEquals(snap?.fresh, true);
+  // Another admission lands; the old snapshot (taken under an ENDED section) must not be reused.
+  await withRepoLock(REPO, async () => pr(raw, "o/r#9", "converging", "p9"));
+  const seen = await withRepoLock(REPO, async () => (snap ? currentTrackedForTest(data, snap) : undefined));
+  assertEquals(seen?.prs.map((p) => p.pr_key), ["o/r#9"]);
+});
+
+test("#1366 review: a nested lock outliving its parent flushes the deferred publishes itself", async () => {
+  const published: string[] = [];
+  let releaseB: () => void = () => {};
+  const bBusy = withRepoLock("o/b", () => new Promise<void>((r) => (releaseB = r)));
+  let inner: Promise<void> | undefined;
+  await withRepoLock("o/a", async () => {
+    // Queue for B while holding A; A finishes before B is available.
+    inner = withRepoLock("o/b", async () => {
+      await deferUntilUnlockedForTest(async () => void published.push("wake"));
+    });
+  });
+  await new Promise((r) => setTimeout(r, 5));
+  releaseB();
+  await bBusy;
+  await inner;
+  await new Promise((r) => setTimeout(r, 5));
+  assertEquals(published, ["wake"]);
 });
 
 test("#1366 item 1: an unresolved feature handoff (opened, engine not settled) is an implicit holder", async () => {

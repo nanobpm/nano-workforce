@@ -211,3 +211,26 @@ test("finalize serializes the merge handoff behind a concurrent review-only adop
     assertEquals(stores.pull_requests[0].status, "converged");
   });
 });
+
+test("a finalize re-owned (cancel/resubmit) while preparing skips the handoff AND the bookkeeping (#1366 review)", async () => {
+  await withRetroOff(async () => {
+    const { app, stores, createdProcesses } = fakeApp();
+    stores.pull_requests.push({ pr_key: BASE_VARS.prKey, merge_requested: 1, process_key: "LOOP-1", status: "converging" });
+    let release: () => void = () => {};
+    // Hold the stale owner's policy lock while a resubmit replaces the owner underneath the finalize.
+    const replacement = withMergePolicyLock("LOOP-1", async () => {
+      await new Promise<void>((r) => (release = r));
+      Object.assign(stores.pull_requests[0], { process_key: "LOOP-2", status: "reviewing" });
+    });
+    // biome-ignore lint/plugin: constructing the framework's job envelope for the handler under test
+    const finalizing = handler({ variables: { ...BASE_VARS, autoMerge: true } } as never, app as never);
+    for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+    release();
+    await replacement;
+    const out = await finalizing;
+    assertEquals(createdProcesses.includes(MERGE_PROCESS_ID), false);
+    assertEquals(stores.pull_requests[0].status, "reviewing");
+    assertEquals(stores.pull_requests[0].process_key, "LOOP-2");
+    assertEquals(out, { finalizeStatus: "converged" });
+  });
+});

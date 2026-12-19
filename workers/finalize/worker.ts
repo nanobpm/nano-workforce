@@ -93,8 +93,13 @@ const handler: AppJobHandler<In> = async (job, app) => {
       app.log.error(`finalize: could not prepare merge-loop for ${prKey}; leaving PR converged`, { err: String(err) });
     }
   }
+  // A STALE finalize (issue #1366 review): the PR's owner was replaced (cancel/resubmit) while the
+  // preparation above ran outside the locks. Re-checked under the locks; a stale run must neither hand
+  // the replacement's lock to a merge loop nor overwrite the replacement's bookkeeping.
+  const STALE = "stale";
   const handoff = async (): Promise<string> => {
     const prRow = await readPolicyRow();
+    if ((prRow?.process_key ?? null) !== ownerKey) return STALE;
     const mergeRequested =
       prRow?.merge_requested != null
         ? prRow.merge_requested === 1
@@ -118,6 +123,11 @@ const handler: AppJobHandler<In> = async (job, app) => {
   // Lock ORDER (issue #1366): the repo mutex BEFORE the owner's policy lock — the order `submitPr`'s
   // adoption takes them in — so a concurrent adoption and finalization can never deadlock.
   const status = await withRepoLock(repo, () => (ownerKey != null ? withMergePolicyLock(ownerKey, handoff) : handoff()));
+  if (status === STALE) {
+    app.log.warn(`finalize: ${prKey} was re-owned while finalizing; skipping the stale handoff and bookkeeping`);
+    // Terminal for THIS (superseded) run; its lock release is owner-fenced (lock.release `fencePrOwner`).
+    return { finalizeStatus: "converged" };
+  }
 
   // Converged bookkeeping is recorded in both modes; `outcome`/`converged_at` capture the review
   // result. In auto-merge mode (when merge-loop started) the *status* moves into the merge stage
