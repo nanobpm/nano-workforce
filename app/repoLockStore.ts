@@ -152,7 +152,8 @@ export interface TrackedRuns {
   features: { feature_key: string; pr_key: string | null; process_key: string | null }[];
   /** Active PR runs (with their process key — a lock row may be keyed by it as a rebind alias). */
   prs: { pr_key: string; process_key: string | null }[];
-  /** Every feature run (any status) that handed off to a PR, keyed by its PR — the ownership link. */
+  /** Every feature run (any status) that handed off to a PR, and every plan-fanout run (`plan:<planKey>`)
+   *  owning a slice PR (issue #1529 review), keyed by its PR — the ownership link. */
   prOwners: { feature_key: string; pr_key: string }[];
 }
 
@@ -168,12 +169,25 @@ export async function scanTrackedRuns(data: DataLayer, repo: string): Promise<Tr
     `SELECT "pr_key", "process_key", "${pv.statusColumn}" AS "derived_status" FROM "${pv.view}" WHERE "repo" = ? COLLATE NOCASE`,
     [repo],
   );
+  // Plan-owned slices (issue #1529 review): a slice whose plan holds (or queues) a live row is that
+  // plan's own work, never a legacy holder blocking the plan's own grant.
+  const planSlices = await db.query<{ run_key: string; pr_key: string }>(
+    `SELECT '${PLAN_RUN_KEY_PREFIX}' || t."plan_key" AS "run_key", t."pr_key" AS "pr_key" FROM "plan_tasks" t
+       JOIN "plans" p ON p."plan_key" = t."plan_key" WHERE p."repo" = ? COLLATE NOCASE AND t."pr_key" IS NOT NULL
+     UNION ALL
+     SELECT '${PLAN_RUN_KEY_PREFIX}' || t."plan_key", t."draft_pr_key" FROM "plan_tasks" t
+       JOIN "plans" p ON p."plan_key" = t."plan_key" WHERE p."repo" = ? COLLATE NOCASE AND t."draft_pr_key" IS NOT NULL`,
+    [repo, repo],
+  );
   const featureActive = new Set(activeStatusesFor("feature_runs"));
   const prActive = new Set(activeStatusesFor("pull_requests"));
   return {
     features: features.filter((f) => featureActive.has(f.derived_status)).map((f) => ({ feature_key: f.feature_key, pr_key: f.pr_key, process_key: f.process_key ?? null })),
     prs: prs.filter((p) => prActive.has(p.derived_status)).map((p) => ({ pr_key: p.pr_key, process_key: p.process_key ?? null })),
-    prOwners: features.filter((f) => f.pr_key).map((f) => ({ feature_key: f.feature_key, pr_key: String(f.pr_key) })),
+    prOwners: [
+      ...features.filter((f) => f.pr_key).map((f) => ({ feature_key: f.feature_key, pr_key: String(f.pr_key) })),
+      ...planSlices.map((t) => ({ feature_key: t.run_key, pr_key: t.pr_key })),
+    ],
   };
 }
 
@@ -989,6 +1003,19 @@ async function grantRowRedundantUnderCover(data: DataLayer, repo: string, prKey:
   const db = data.open();
   if (processKey) await adoptOwnRowForVerifiedOwner(db, repo, prKey, processKey);
   const own = (await liveRowsForKeys(data, repo, new Set([prKey])))[0];
+  // A ROWLESS slice granted under a PLAN cover gets its own held shared row (issue #1529 review): the plan
+  // is never parked for one slice, so without a row a slice entering a dependency wait has nothing to
+  // park and, once the plan's hold ends, counts as a legacy holder blocking the exclusive waiter. A
+  // feature parent's handoff stays rowless (its parent hold is parked with it).
+  if (!own && processKey && cover.runKey.startsWith(PLAN_RUN_KEY_PREFIX)) {
+    const ts = new Date().toISOString();
+    await db.exec(
+      `INSERT INTO "repo_locks" ("repo","run_key","mode","state","requested_at","granted_at","process_key") VALUES (?,?,'shared','held',?,?,?)
+       ON CONFLICT("repo","run_key") DO NOTHING`,
+      [repo, prKey, ts, ts, processKey],
+    );
+    return true;
+  }
   if (own?.state !== "queued") return true;
   // An exclusive own request is NOT satisfied by a merely shared cover: report it unsatisfied so the
   // caller never reports a grant the run's own request does not have.
