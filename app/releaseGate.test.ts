@@ -11,6 +11,7 @@ import { DEFERRED_LABEL, type DeferredIssue, deferredFollowUpBody, type ReleaseG
 import {
   RELEASE_APPROVAL_ELEMENT,
   ReleaseGateInputError,
+  isValidReleaseGateRepo,
   releaseApprovalQuestion,
   releaseGates,
   releaseGatesTracking,
@@ -149,4 +150,9 @@ test("#1359 a terminated gate is tracked: derived status folds to abandoned and 
   assertEquals((await releaseGatesTracking(app.db).find({ derived_status: "awaiting_approval" })).length, 0);
   const [view] = app.db.source().db.all<{ effective_status: string }>("SELECT effective_status FROM release_gates_view WHERE gate_key = ?", [gateKey]);
   assertEquals(view?.effective_status, "abandoned", "the Deferred page reads the terminal status, not the frozen base row");
+});
+
+test("#1359 release-gate repo validation rejects dot segments", () => {
+  for (const bad of ["./..", "../x", "x/..", "./x", "x/.", "a/b/c", "x"]) assert(!isValidReleaseGateRepo(bad), bad);
+  for (const ok of ["o/r", "o/.github", "o.x/r..y"]) assert(isValidReleaseGateRepo(ok), ok);
 });
