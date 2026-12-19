@@ -8,6 +8,7 @@ import type { AppJobHandler } from "@nanobpm/urban";
 import { closeDeliveredIssue, DeliveredIssueUnreadableError, decideSettle, issueOpenAfterDeliveryQuestion, noteRemainingScope, settleEscalationJobKey, settleRunStillOwns, splitDeliveredPrs } from "../../app/deliveredIssue.ts";
 import type { Rest } from "../../app/deliveryPrecheck.ts";
 import { recordFeatureEscalation, withFeatureLaunchLock } from "../../app/feature.ts";
+import { captureFrictionFromJob } from "../../app/friction.ts";
 import { githubRest } from "../../app/github.ts";
 import { classifyGithubError } from "../../app/githubTransient.ts";
 import type { WorkerInputs, WorkerOutputs } from "../../nano-generated/worker-io.d.ts";
@@ -64,6 +65,8 @@ export function isRetryableSettleError(err: unknown): boolean {
 }
 
 const handler: AppJobHandler<In, Out> = async (job, app) => {
+  // Capture the classifier agent's self-reported `friction` result notes (idempotent, best-effort; #1101).
+  await captureFrictionFromJob(app.data, job);
   const rest = githubRest("delivered-issue-settle.rest", process.env.GITHUB_TOKEN ?? "");
   // Keyed by THIS settle instance, so its human task reads its own question (never a successor's).
   const settleInstanceKey = job.processInstanceKey != null ? String(job.processInstanceKey) : "";

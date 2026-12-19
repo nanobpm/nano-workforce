@@ -116,3 +116,12 @@ test("settle: the ownership check and the GitHub writes run INSIDE the feature l
   assert.ok(calls.length > 0);
   assert.ok(trace.every((t) => t.endsWith(":true")), trace.join(","));
 });
+
+test("#1511 the classifier's friction result reaches the settle worker, which captures it", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const bpmn = await readFile(new URL("../../resources/processes/issue-delivery-settle.bpmn", import.meta.url), "utf8");
+  const classify = bpmn.slice(bpmn.indexOf('id="classify-issue-delivery"'), bpmn.indexOf("</bpmn:serviceTask>", bpmn.indexOf('id="classify-issue-delivery"')));
+  assert.match(classify, /<zeebe:output source="=if \(is defined\(friction\)\) then friction else null" target="friction" \/>/);
+  const worker = await readFile(new URL("./worker.ts", import.meta.url), "utf8");
+  assert.match(worker, /await captureFrictionFromJob\(app\.data, job\)/);
+});

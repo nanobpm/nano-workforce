@@ -108,6 +108,7 @@
           <zeebe:output source="=null" target="issueOpenNote" />
           <zeebe:output source="=if is defined(issueDeliveryComplete) then issueDeliveryComplete = true else false" target="issueDeliveryComplete" />
           <zeebe:output source="=if is defined(issueDeliveryReason) then issueDeliveryReason else null" target="issueDeliveryReason" />
+          <zeebe:output source="=if (is defined(friction)) then friction else null" target="friction" />
         </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>s_open</bpmn:incoming>
