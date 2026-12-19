@@ -16,7 +16,9 @@ Each pass:
 
 1. **Discovers** agent instances updated since the watermark (minus a 5-minute overlap) through the
    shared bounded `listWindowAgentInstances`. Page and byte limits apply. The overlap re-lists rows
-   that became visible late and rows sharing the watermark instant.
+   that became visible late and rows sharing the watermark instant. A window the limits cut short is
+   stored with its listing cursor and resumed next pass; the watermark moves to the window end only
+   once the whole window is listed, so a large equal-timestamp tie is never skipped.
 2. **Reads history incrementally** from each instance's stored cursor through the shared `readPaged`
    (`app/agentHistoryRead.ts`). It reads PENDING, DISCARDED and COMMITTED items. Concurrency, pages
    and bytes are bounded for the whole pass.

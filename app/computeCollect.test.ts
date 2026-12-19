@@ -450,3 +450,55 @@ test("migration applies on a fresh database and on an existing one (forward-only
   assertEquals(applyMigrationSet(existing, all), [MIGRATION]);
   assertEquals(applyMigrationSet(existing, all), [], "re-boot is a no-op");
 });
+
+test("discovery: an equal-timestamp tie larger than the discovery budget is finished before the watermark advances", async () => {
+  const { db } = freshDb();
+  const T = "2026-12-20T00:30:00.000Z";
+  const instances = Array.from({ length: 150 }, (_, i) => instance(`A${String(i).padStart(3, "0")}`, T));
+  const history = new Map(instances.map((r) => [r.agentInstanceKey, [result(r.agentInstanceKey, "11", "c1", 1)]]));
+  const state = { instances, history };
+  const limits = { discoveryPages: 1, overlapPages: 1, runsPerPass: 500 };
+  for (let i = 0; i < 4; i++) await collectComputeUsage({ db, engine: fakeEngine(state).engine, now: at(i), limits });
+  assertEquals(cpuTotal(db), 150);
+});
+
+test("history resume offset survives a pass in which no page was fetched", async () => {
+  const { db, raw } = freshDb();
+  const items = Array.from({ length: 6 }, (_, i) => result("A1", String(10 + i), `c${i}`, 10));
+  const state = { instances: [instance("A1", "2026-12-20T00:30:00.000Z")], history: new Map([["A1", items]]) };
+  raw.exec(
+    "INSERT INTO compute_collect_runs (agent_instance_key, process_instance_key, instance_status, last_updated_date, resume_after, resume_offset, updated_at) VALUES ('A1', 'P-A1', 'TOOL_CALLING', '2026-12-20T00:30:00.000Z', '2', 3, 'x')",
+  );
+  await collectComputeUsage({ db, engine: fakeEngine(state).engine, now: NOW, limits: { historyPages: 0 } });
+  const row = raw.prepare("SELECT resume_after, resume_offset FROM compute_collect_runs WHERE agent_instance_key = 'A1'").get() as { resume_after: string; resume_offset: number };
+  assertEquals([row.resume_after, row.resume_offset], ["2", 3]);
+});
+
+test("a budget-stopped PENDING re-read advances past the keys it did read", async () => {
+  const { db, raw } = freshDb();
+  const pend = Array.from({ length: 4 }, (_, i) => result("A1", String(10 + i), `c${i}`, 1, "L1", "PENDING"));
+  const state = { instances: [instance("A1", "2026-12-20T00:30:00.000Z")], history: new Map([["A1", pend]]) };
+  const limits = { pageSize: 2 };
+  await collectComputeUsage({ db, engine: fakeEngine(state).engine, now: NOW, limits });
+  // Pending batch [10, 11] is fetched as one page; stop the scan after that page (byte budget too small for more).
+  raw.exec("UPDATE compute_collect_runs SET pending_after = NULL");
+  const sz = Buffer.byteLength(JSON.stringify(pend[0]), "utf8");
+  await collectComputeUsage({ db, engine: fakeEngine(state).engine, now: at(1), limits: { pageSize: 1, historyBytes: sz * 50, historyPages: 4 } });
+  const row = raw.prepare("SELECT pending_after FROM compute_collect_runs").get() as { pending_after: string | null };
+  assert(row.pending_after !== null, "the scan position moved off the start");
+});
+
+test("backfill uses the latest preceding call, never a later call reusing the id", async () => {
+  const { db } = freshDb();
+  const state = {
+    instances: [instance("A1", "2026-12-20T00:30:00.000Z")],
+    history: new Map([["A1", [result("A1", "11", "c1", 5)]]]),
+  };
+  await collectComputeUsage({ db, engine: fakeEngine(state).engine, now: NOW });
+  state.history.set("A1", [call("A1", "10", "c1", ""), result("A1", "11", "c1", 5), call("A1", "12", "c1", "npm test")]);
+  state.instances = [instance("A1", at(0.5).toISOString())];
+  await collectComputeUsage({ db, engine: fakeEngine(state).engine, now: at(1) });
+  const fam = rows(db).map((r) => r.command_family);
+  assertEquals(fam.length, 1);
+  assertEquals(fam[0], "unknown", `result 11 must not take call 12's classification, got ${fam[0]}`);
+});

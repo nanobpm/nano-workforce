@@ -115,6 +115,9 @@ interface RunRow {
 
 interface StateRow {
   watermark: string | null;
+  discovery_start: string | null;
+  discovery_end: string | null;
+  discovery_after: string | null;
 }
 
 /** Error classes whose NAME may be stored. Anything else collapses to `Error`. */
@@ -155,7 +158,7 @@ export function activationKey(r: Pick<AgentHistoryRecord, "jobLeaseToken" | "job
 }
 
 function readState(db: SqliteDb): StateRow | null {
-  return db.all<StateRow>("SELECT watermark FROM compute_collect_state WHERE id = 1")[0] ?? null;
+  return db.all<StateRow>("SELECT watermark, discovery_start, discovery_end, discovery_after FROM compute_collect_state WHERE id = 1")[0] ?? null;
 }
 
 function upsertDiscovered(db: SqliteDb, runs: readonly AgentInstanceSummary[], nowIso: string): void {
@@ -240,6 +243,7 @@ async function readIncremental(
   let lastPageKeys: string[] = [];
   let lastPageSkipped = 0;
   let first = true;
+  let fetched = false;
   const statuses = [...AGENT_HISTORY_COMMIT_STATUSES];
   const read = await readPaged<AgentHistoryRecord>({
     fetchPage: async (after) => {
@@ -249,6 +253,7 @@ async function readIncremental(
       });
       const dropped = first ? Math.min(skip, page.items.length) : 0;
       first = false;
+      fetched = true;
       if (page.items.length > 0) lastPageStart = after;
       const items = dropped > 0 ? page.items.slice(dropped) : page.items;
       lastPageKeys = items.map((r) => r.historyItemKey);
@@ -265,7 +270,9 @@ async function readIncremental(
   // Progress within the page the read stopped on: the leading run of its items that were kept.
   const resumeAfter = read.resumeAfter ?? null;
   let offset = 0;
-  if (read.stop === "budget" && (resumeAfter ?? undefined) === lastPageStart) {
+  if (!fetched) {
+    offset = skip; // no page was fetched (e.g. a sibling run drained the shared budget): keep progress
+  } else if (read.stop === "budget" && (resumeAfter ?? undefined) === lastPageStart) {
     const kept = new Set(read.items.map((r) => r.historyItemKey));
     let consumed = 0;
     while (consumed < lastPageKeys.length && kept.has(lastPageKeys[consumed] ?? "")) consumed += 1;
@@ -306,8 +313,16 @@ async function readPendingKeys(engine: ComputeEngine, db: SqliteDb, run: RunRow,
     captureErrors: true,
   });
   const complete = read.stop === "complete";
-  // An incomplete re-read keeps the scan position, so the same batch is retried.
-  return { records: read.items, complete, resumeAfter: null, resumeOffset: 0, pendingAfter: complete ? pendingAfter : run.pending_after, error: read.error };
+  // An incomplete re-read advances through the leading run of batch keys it DID read (never past an
+  // unread one), so a budget-stopped batch still makes progress instead of re-reading one prefix.
+  let partialAfter = run.pending_after;
+  if (!complete) {
+    const got = new Set(read.items.map((r) => r.historyItemKey));
+    let n = 0;
+    while (n < keys.length && got.has(keys[n] ?? "")) n += 1;
+    if (n > 0) partialAfter = keys[n - 1] ?? partialAfter;
+  }
+  return { records: read.items, complete, resumeAfter: null, resumeOffset: 0, pendingAfter: complete ? pendingAfter : partialAfter, error: read.error };
 }
 
 /** Write one run's records (+ cursor) atomically. Returns the number of result rows written. */
@@ -333,13 +348,24 @@ export function writeRunRecords(
          ON CONFLICT (agent_instance_key, history_item_key, tool_call_id) DO NOTHING`,
         [r.agentInstanceKey, r.historyItemKey, callAct, c.toolCallId, cls.family, cls.kind, cls.scope],
       );
-      // A result read before its call (earlier pass) picks up the classification now.
-      db.run(
-        `UPDATE compute_command_usage SET command_family = ?, command_kind = ?, command_scope = ?, updated_at = ?
-         WHERE agent_instance_key = ? AND activation_key = ? AND tool_call_id = ? AND command_family = 'unknown' AND command_kind = 'unknown'`,
-        [cls.family, cls.kind, cls.scope, nowIso, r.agentInstanceKey, callAct, c.toolCallId],
-      );
     }
+  }
+  // A result read before its call (earlier pass) picks up the classification now — AFTER every call
+  // is stored, and from the SAME latest-call-at-or-before-the-result lookup as below, so a later call
+  // reusing the id can never reclassify an earlier result.
+  const latestCall = (col: string) => `(SELECT c.${col} FROM compute_tool_calls c
+       WHERE c.agent_instance_key = u.agent_instance_key AND c.activation_key = u.activation_key AND c.tool_call_id = u.tool_call_id
+         AND (length(c.history_item_key) < length(u.history_item_key)
+              OR (length(c.history_item_key) = length(u.history_item_key) AND c.history_item_key <= u.history_item_key))
+       ORDER BY length(c.history_item_key) DESC, c.history_item_key DESC LIMIT 1)`;
+  for (const agent of new Set(records.filter((r) => r.role !== "TOOL_RESULT").map((r) => r.agentInstanceKey))) {
+    db.run(
+      `UPDATE compute_command_usage AS u SET command_family = ${latestCall("command_family")}, command_kind = ${latestCall("command_kind")},
+         command_scope = ${latestCall("command_scope")}, updated_at = ?
+       WHERE u.agent_instance_key = ? AND u.command_family = 'unknown' AND u.command_kind = 'unknown'
+         AND u.activation_key IS NOT NULL AND u.tool_call_id IS NOT NULL AND ${latestCall("command_family")} IS NOT NULL`,
+      [nowIso, agent],
+    );
   }
   for (const r of records) {
     const parse = parseBashToolResources(r);
@@ -421,14 +447,25 @@ export async function collectComputeUsage(deps: ComputeCollectDeps): Promise<Com
   };
 
   // ── Discover ──
-  // The FORWARD region (watermark, now] and the late-visible OVERLAP (watermark − overlap, watermark]
-  // are listed with SEPARATE budgets: re-listed overlap rows can never consume the forward budget, so
-  // a capped pass always advances the watermark past what it listed.
-  const prior = readState(db)?.watermark ?? null;
-  const forwardStart = prior ?? new Date(now.getTime() - COMPUTE_FIRST_LOOKBACK_MS).toISOString();
+  // The FORWARD window (watermark, now] and the late-visible OVERLAP (watermark − overlap, watermark]
+  // are listed with SEPARATE budgets: re-listed overlap rows can never consume the forward budget.
+  // A forward window the budget truncated is PERSISTED with its listing cursor and resumed next pass
+  // with the same bounds; the watermark advances to the window end only once the window is fully
+  // listed, so an equal-timestamp tie larger than the budget is finished, never skipped.
+  const state = readState(db);
+  const prior = state?.watermark ?? null;
   let watermark = prior;
+  let disc: { start: string; end: string; after: string | null } | null =
+    state?.discovery_start != null && state.discovery_end != null && state.discovery_after != null
+      ? { start: state.discovery_start, end: state.discovery_end, after: state.discovery_after }
+      : null;
   try {
-    const listed = await listWindowAgentInstances(engine, { readStart: forwardStart, windowEnd: nowIso }, { maxPages: limits.discoveryPages, maxBytes: limits.discoveryBytes });
+    const window = disc ?? { start: prior ?? new Date(now.getTime() - COMPUTE_FIRST_LOOKBACK_MS).toISOString(), end: nowIso, after: null };
+    const listed = await listWindowAgentInstances(
+      engine,
+      { readStart: window.start, windowEnd: window.end },
+      { maxPages: limits.discoveryPages, maxBytes: limits.discoveryBytes, ...(window.after === null ? {} : { startAfter: window.after }) },
+    );
     const overlap =
       prior === null
         ? null
@@ -439,13 +476,18 @@ export async function collectComputeUsage(deps: ComputeCollectDeps): Promise<Com
           );
     const runs = [...(overlap?.runs ?? []), ...listed.runs];
     result.discovered = new Set(runs.map((r) => r.agentInstanceKey)).size;
-    const next = listed.truncated ? listed.lastInstant : nowIso;
     inTransaction(db, () => upsertDiscovered(db, runs, nowIso));
-    if (next !== null && (watermark === null || Date.parse(next) > Date.parse(watermark))) watermark = next;
+    if (listed.truncated) {
+      // No cursor means nothing was consumed: retry the same window (never advance past it).
+      if (listed.resumeAfter !== null) disc = { start: window.start, end: window.end, after: listed.resumeAfter };
+    } else {
+      disc = null;
+      if (watermark === null || Date.parse(window.end) > Date.parse(watermark)) watermark = window.end;
+    }
     if (listed.truncated || overlap?.truncated) {
       result.partial = true;
       result.budgetExhausted = true;
-      if (listed.tieStall) deps.log?.warn("compute collect: discovery stalled on equal timestamps beyond the page ceiling", { pages: listed.pages });
+      if (listed.tieStall) deps.log?.warn("compute collect: discovery paused inside an equal-timestamp tie; resuming next pass", { pages: listed.pages });
     }
   } catch (err) {
     result.discoveryError = fail("discovery", err);
@@ -536,13 +578,27 @@ export async function collectComputeUsage(deps: ComputeCollectDeps): Promise<Com
     db.run("DELETE FROM compute_collect_runs WHERE finalized = 1 AND last_updated_date < ?", [cutoff]);
     const lag = watermark === null ? null : Math.max(0, now.getTime() - Date.parse(watermark));
     db.run(
-      `INSERT INTO compute_collect_state (id, watermark, last_pass_at, last_complete_at, lag_ms, partial, budget_exhausted, last_error, runs_pending)
-       VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO compute_collect_state (id, watermark, last_pass_at, last_complete_at, lag_ms, partial, budget_exhausted, last_error, runs_pending,
+         discovery_start, discovery_end, discovery_after)
+       VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (id) DO UPDATE SET watermark = excluded.watermark, last_pass_at = excluded.last_pass_at,
          last_complete_at = COALESCE(excluded.last_complete_at, compute_collect_state.last_complete_at),
          lag_ms = excluded.lag_ms, partial = excluded.partial, budget_exhausted = excluded.budget_exhausted,
-         last_error = excluded.last_error, runs_pending = excluded.runs_pending`,
-      [watermark, nowIso, result.partial ? null : nowIso, lag, result.partial ? 1 : 0, result.budgetExhausted ? 1 : 0, result.lastError ?? null, pending],
+         last_error = excluded.last_error, runs_pending = excluded.runs_pending,
+         discovery_start = excluded.discovery_start, discovery_end = excluded.discovery_end, discovery_after = excluded.discovery_after`,
+      [
+        watermark,
+        nowIso,
+        result.partial ? null : nowIso,
+        lag,
+        result.partial ? 1 : 0,
+        result.budgetExhausted ? 1 : 0,
+        result.lastError ?? null,
+        pending,
+        disc?.start ?? null,
+        disc?.end ?? null,
+        disc?.after ?? null,
+      ],
     );
   });
   return result;

@@ -1039,6 +1039,8 @@ export interface WindowAgentInstances {
    *  operator decision), so such a tie cannot be paged past without a durable cursor (out of scope);
    *  the caller logs it loudly so an operator sees the stall. */
   tieStall: boolean;
+  /** Cursor to resume a truncated listing of the SAME window from (null when complete). */
+  resumeAfter: string | null;
 }
 
 /** The agent instances whose run instant falls in `(readStart, windowEnd]` — ONLY that window, never
@@ -1050,7 +1052,7 @@ export interface WindowAgentInstances {
 export async function listWindowAgentInstances(
   engine: Pick<EngineClient, "searchAgentInstancesPage">,
   window: { readStart: string; windowEnd: string },
-  limits: { maxPages?: number; maxBytes?: number } = {},
+  limits: { maxPages?: number; maxBytes?: number; startAfter?: string } = {},
 ): Promise<WindowAgentInstances> {
   const endMs = Date.parse(window.windowEnd);
   let lastInstant: string | null = null;
@@ -1068,6 +1070,7 @@ export async function listWindowAgentInstances(
     budget: readBudget({ bytes: limits.maxBytes ?? AGENT_INSTANCE_BYTE_CAP, pages: limits.maxPages ?? AGENT_INSTANCE_MAX_PAGES }),
     charge: "page",
     onDuplicate: "replace",
+    ...(limits.startAfter === undefined ? {} : { startAfter: limits.startAfter }),
     classify: (run) => {
       const instant = runInstant(run);
       const past = instant !== null && Date.parse(instant) > endMs;
@@ -1081,7 +1084,8 @@ export async function listWindowAgentInstances(
   const truncated = read.stop === "budget";
   const runs = read.items;
   const tieStall = truncated && firstInstant !== null && lastInstant !== null && Date.parse(firstInstant) === Date.parse(lastInstant);
-  return { runs, pages, bytes, truncated, lastInstant, tieStall };
+  const resumeAfter = truncated ? (read.resumeAfter ?? null) : null;
+  return { runs, pages, bytes, truncated, lastInstant, tieStall, resumeAfter };
 }
 
 /** In-progress collects, scoped per data layer then by sweep key (issue #1536) — the durable sweep

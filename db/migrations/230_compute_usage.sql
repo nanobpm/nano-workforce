@@ -95,5 +95,10 @@ CREATE TABLE IF NOT EXISTS compute_collect_state (
   partial INTEGER NOT NULL DEFAULT 0,
   budget_exhausted INTEGER NOT NULL DEFAULT 0,
   last_error TEXT,
-  runs_pending INTEGER NOT NULL DEFAULT 0
+  runs_pending INTEGER NOT NULL DEFAULT 0,
+  -- A forward discovery window still being listed: its bounds and the listing cursor. The watermark
+  -- advances to the window end only once the whole window (incl. a large equal-timestamp tie) is read.
+  discovery_start TEXT,
+  discovery_end TEXT,
+  discovery_after TEXT
 );
