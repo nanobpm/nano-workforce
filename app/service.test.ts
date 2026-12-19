@@ -158,6 +158,9 @@ function memOpen(stores: Record<string, { rows: any[]; key: string }>, ops?: str
         if (store) store.rows = store.rows.filter((r) => !drop.has(String(r.pr_key).toLowerCase()));
         return { changed: before - (store?.rows.length ?? 0) };
       }
+      // Repo-lock writes (issue #1316): abandonClosedPr / startMerge release or rebind the PR run's
+      // lock; this double carries no repo_locks rows, so they are no-ops.
+      if (/"repo_locks"/.test(sql)) return { changed: 0 };
       throw new Error(`unexpected exec sql: ${sql}`);
     },
     // Dependency replacement runs in one transaction (issue #1007 review, round 3) so a

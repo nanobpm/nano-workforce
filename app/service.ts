@@ -211,7 +211,7 @@ import { ENGINE_TERMINAL_STATES, ORPHANED_STATUS } from "./reconcile.ts";
 // (submitPr/startMerge) and re-exported below so the long-standing `import { repoEnvelopeVars } from
 // "./service.ts"` call sites (and its tests) keep resolving.
 import { repoEnvelopeVars } from "./repoEnvelope.ts";
-import { releaseGraphRunLocksConfirmed, sweepStrandedGraphLocks } from "./repoLockStore.ts";
+import { parkPrRunSharedHold, reacquireParkedPrRunLock, rebindRepoLock, releaseGraphRunLocksConfirmed, releasePrRunLock, sweepStrandedGraphLocks, wakeLockWaiter } from "./repoLockStore.ts";
 import { isMissing, MissingRequiredVariableError } from "./requiredVariables.ts";
 import { maybeStartRetro } from "./retro.ts";
 import {
@@ -2226,6 +2226,10 @@ async function submitPrCritical(
       // #704/#497); publish its `process_key` now that the instance exists.
       await table.update(parsed.prKey, { process_key: processKey });
     }
+    // The fresh instance's `lock-acquire` is fenced on this PR's published `process_key` (issue #1316
+    // review), so an acquire that ran before the publish was refused: wake it to re-acquire now instead
+    // of on its re-check timer. Purely a wake-up (the acquire re-runs the fence); a lost publish only delays.
+    if (processKey != null) await wakeLockWaiter(engine, parsed.prKey);
     // A (re)submitted run never inherits an earlier run's assessment wait (issue #1176): retire any
     // 'awaiting' row the new instance does not own (the per-head escalation record is kept).
     retireAssessmentWait(data, parsed.prKey, processKey == null ? null : String(processKey));
@@ -2403,6 +2407,15 @@ export async function startMerge(
       merge_human_approval: 0,
       updated_at: now(),
     });
+    // The PR run's repo lock (issue #1316) follows it into the merge stage: bind it to the merge-loop
+    // instance so a cancel of THAT instance (which releases by process key) frees it.
+    // Best-effort: the merge loop is already started; a failed rebind leaves the lock on the converge
+    // instance, which mark-merged / abandon still release by run key (and the reconciler sweeps).
+    try {
+      await rebindRepoLock(data, { repo: pr.repo, runKey: pr.prKey, processKey: String(processInstanceKey) });
+    } catch (err) {
+      console.warn(`[startMerge] ${pr.prKey} repo-lock rebind failed:`, err);
+    }
   }
   return { prKey: pr.prKey, mergeProcessKey: processInstanceKey };
 }
@@ -3671,6 +3684,9 @@ export async function retireTerminalReviewWait(
   if (liveness === "merged") {
     const ts = now();
     await prs(data).update(pr.pr_key, { status: "merged", merged_at: ts, updated_at: ts });
+    // The retired loop never reaches a lock-release task: free the PR run's repo lock (and any parent
+    // hold retained for it) here, exactly as `pr.mark-merged` does (issue #1316 review).
+    await releasePrRunLockBestEffort(data, engine, pr.pr_key, "retireTerminalReviewWait");
     // Reuse the merged-completion side effect `pr.mark-merged`/`pr.finalize` run: an externally
     // merged PR may be its plan's last to settle, so its automatic retrospective must still start.
     // `maybeStartRetro` is best-effort and never throws.
@@ -3860,6 +3876,29 @@ export async function abandonClosedPr(data: DataLayer, prKey: string, detail: st
     await tasks.update(t.id, { status: ABANDONED_STATUS, updated_at: ts });
   }
   await prs(data).update(prKey, { status: ABANDONED_STATUS, updated_at: ts });
+  // An abandoned PR run never reaches its loop's lock-release: free its repo lock here (issue #1316).
+  // No engine handle on this writer — a waiter picks the grant up on its lock re-check timer.
+  // Best-effort AFTER the abandon has settled: a failed release must not un-settle it — the repo-lock
+  // reconciler releases a lock whose run has ended.
+  await releasePrRunLockBestEffort(data, null, prKey, "abandonClosedPr", { onlyIfPrSettled: true });
+}
+
+/** The ONE out-of-band terminal lock release for a PR run (issue #1316): every terminal path that
+ *  does not run a BPMN `lock-release` (abandon, out-of-band merge, a retired/cancelled loop) frees the
+ *  run's repo lock — plus any parent hold retained for it — through here. Best-effort AFTER the terminal
+ *  row write has settled: a failed release must not un-settle it. */
+export async function releasePrRunLockBestEffort(
+  data: DataLayer,
+  engine: EngineClient | null,
+  prKey: string,
+  site: string,
+  opts: { onlyIfPrSettled?: boolean } = {},
+): Promise<void> {
+  try {
+    await releasePrRunLock(data, engine, prKey, opts);
+  } catch (err) {
+    console.warn(`[${site}] ${prKey} repo-lock release failed:`, err);
+  }
 }
 
 /** Classify a wave-merge target PR against GitHub ground truth for the wave gate (#352):
@@ -5331,7 +5370,15 @@ export async function reconcileStrandedDepsWaiters(
       if (!row && parsed === null) continue; // unparseable correlation key: cannot restore a row
       const done = await withDependencyLock(prKey, async () => {
         if ((await messageSubscriptionOpen(base, headers, processKey, "deps-cleared", prKey)) !== true) return false;
-        if ((await firstPendingDependency(data, prKey, token)) !== null) return false;
+        if ((await firstPendingDependency(data, prKey, token)) !== null) {
+          // A live `wait-deps` waiter whose row is mis-staged out of the `waiting_deps` scan must not keep
+          // a SHARED repo-lock hold either (issue #1364 review) — the same A→B→X→A cycle block 1 breaks.
+          // Owner-fenced: park only when the row names this live subscription's instance.
+          if (row && row.process_key != null && String(row.process_key) === processKey) {
+            await parkPrRunSharedHold(data, engine, prKey, { status: row.status, processKey: row.process_key });
+          }
+          return false;
+        }
         const message = { name: "deps-cleared", correlationKey: prKey, variables: {} };
         if (row) {
           // Repair a missing or retired owner BEFORE the wake (PR #1492 review): `arm-merge` updates
@@ -5339,6 +5386,8 @@ export async function reconcileStrandedDepsWaiters(
           // `waiting_merge` pass start a spurious convergence handoff (null) or skip the PR as
           // cancelled (terminated). The live subscription's instance is the real owner.
           if (!(await repairDepsWaiterOwner(data, base, headers, prKey, row.status, row.process_key, processKey, row.retire_pending_key))) return false;
+          // Take back a hold parked above before the wake, exactly as block 1 does (stay parked otherwise).
+          if (!(await reacquireParkedPrRunLock(data, engine, prKey, undefined, { status: row.status, processKey }))) return false;
           return await flipToMergingThenPublish(data, engine, prKey, row.status, message);
         }
         // Absent row: restore it (owned by the waiting merge loop) at `waiting_deps` BEFORE publishing,
@@ -5446,7 +5495,15 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
           depsVisited.delete(prKey);
           return false;
         }
-        if ((await firstPendingDependency(data, prKey, token)) !== null) return false;
+        if ((await firstPendingDependency(data, prKey, token)) !== null) {
+          // Waiting on another PR must not keep a SHARED repo-lock hold (issue #1316 review): A holding
+          // while it waits on B, with an exclusive run X queued behind A and B queued behind X, is a
+          // cycle no re-check breaks. Park it; it is taken back below once the deps clear.
+          await parkPrRunSharedHold(data, engine, prKey, { status: "waiting_deps", processKey: pr.process_key });
+          return false;
+        }
+        // Leave `waiting_deps` only once the hold is back; otherwise stay parked (the request keeps its place).
+        if (!(await reacquireParkedPrRunLock(data, engine, prKey, undefined, { status: "waiting_deps", processKey: pr.process_key }))) return false;
         await flipToMergingThenPublish(data, engine, prKey, "waiting_deps", {
           name: "deps-cleared",
           correlationKey: prKey,
@@ -5530,6 +5587,14 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
       // cannot land it either. The row stays scanned, so a later `--autoMerge=true` resubmit resumes it.
       if (pr.merge_requested === 0) {
         console.log(`[poller] merge intent withdrawn (autoMerge=false) -> holding, not merging -> ${prKey}`);
+        continue;
+      }
+      // LOCK GATE (issue #1316 review): a PR whose shared hold was parked in `waiting_deps` can reach this
+      // wait WITHOUT the deps-cleared reacquire — a human answer after `wait-deps-timeout` routes straight
+      // to `arm-merge`. Every merge verdict below dispatches work (merge, fix-ci, rebase), so none is
+      // published until the hold is back; the request keeps its place and is retried next pass.
+      if (!(await reacquireParkedPrRunLock(data, engine, prKey, undefined, { status: "waiting_merge", processKey: pr.process_key }))) {
+        console.log(`[poller] ${prKey} waiting to take back its repo lock before any merge work`);
         continue;
       }
       // Load the repo's merge protocol ONCE per PR iteration and pass it into the classifier so the
@@ -5686,7 +5751,14 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
       if (verdict === "ready") {
         const lane = await mergeLaneDecisionForPr(data, prKey);
         if (lane?.isHeld) {
-          await prs(data).update(prKey, { status: "waiting_lane", updated_at: now() });
+          // A lane wait is ordered separately from the repo lock, so holding a SHARED hold across it can
+          // deadlock (A waits on lane predecessor B, B's acquire queues behind exclusive X, X waits on A —
+          // issue #1316 review). Park it like `waiting_deps`; the lock gate above takes it back before
+          // any merge work resumes.
+          // Fenced on the stage + owner this pass read: a successor owner or a stage change since is left alone.
+          // The stage write happens in the park's own critical section (`moveTo`), so a merge-work claim
+          // can't re-take the hold between the two (issue #1364 review).
+          if ((await parkPrRunSharedHold(data, engine, prKey, { status: "waiting_merge", processKey: pr.process_key, moveTo: "waiting_lane" })) === "stale") continue;
           await mirrorTaskStatusForPr(data, prKey, "waiting-for-lane");
           console.log(`[poller] merge lane held by ${lane.laneHeadOf ?? "unknown"} -> ${prKey}`);
           continue;
@@ -5729,7 +5801,14 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
       // `wait-mergeable`, so the shared pre-check publishes `merge-ready {ready}` (→ attempt-merge).
       if (await advanceIfTerminalOutOfBand(data, engine, pr, token)) continue;
       const lane = await mergeLaneDecisionForPr(data, prKey);
-      if (lane?.isHeld) continue;
+      if (lane?.isHeld) {
+        // Idempotent: also covers a row that entered `waiting_lane` before holds were parked here.
+        await parkPrRunSharedHold(data, engine, prKey, { status: "waiting_lane", processKey: pr.process_key });
+        continue;
+      }
+      // Leave the lane wait only once the parked hold is back (the request keeps its place otherwise);
+      // the `waiting_merge` lock gate re-checks it before any merge verdict is published.
+      if (!(await reacquireParkedPrRunLock(data, engine, prKey, undefined, { status: "waiting_lane", processKey: pr.process_key }))) continue;
       await prs(data).update(prKey, { status: "waiting_merge", updated_at: now() });
       await mirrorTaskStatusForPr(data, prKey, "opened");
       console.log(`[poller] merge lane released -> ${prKey}`);
