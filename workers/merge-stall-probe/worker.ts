@@ -292,7 +292,9 @@ export function makeHandler(deps: StallProbeDeps): AppJobHandler<In, Out> {
     }
   }
 
-  if (mergeState === "conflict" && st.headRefOid) {
+  // Key on GitHub's DIRTY state, not the routing verdict: a DIRTY head with a red required check
+  // classifies as `blocked`, yet it is still a conflict episode (PR #1506 review).
+  if (st.mergeStateStatus === "DIRTY" && st.headRefOid) {
     try {
       deps.recordConflict(app.data, repo, prNumber, st.headRefOid, token);
     } catch {

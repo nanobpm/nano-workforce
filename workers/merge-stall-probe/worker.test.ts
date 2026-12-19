@@ -370,10 +370,10 @@ test("merge-stall-probe: a toggle deferral with a required check ABSENT still ch
 
 test("a conflict the probe routes straight to rebase is recorded for the hot-spot tracker (PR #1506 review)", async () => {
   const calls: unknown[][] = [];
-  const mk = (st: PrState) =>
+  const mk = (st: PrState, protocol: MergeProtocol | null = null) =>
     makeHandler({
       readState: () => Promise.resolve(st),
-      readProtocol: () => Promise.resolve(null),
+      readProtocol: () => Promise.resolve(protocol),
       isUpdatePending: () => false,
       recordConflict: (_d, repo, n, sha) => {
         calls.push([repo, n, sha]);
@@ -389,4 +389,11 @@ test("a conflict the probe routes straight to rebase is recorded for the hot-spo
   assertEquals(calls, [["o/r", 1, "h1"]]);
   await mk(state({ mergeStateStatus: "CLEAN" }))(job, app);
   assertEquals(calls.length, 1);
+  // A DIRTY head that also has a failing check classifies as `blocked`, but it is still a genuine
+  // conflict episode: recording keys on GitHub's DIRTY state, not on the remediation verdict.
+  await mk(
+    state({ mergeStateStatus: "DIRTY", headRefOid: "h2", failingChecks: 1, failingCheckNames: ["build"], checkGateConclusions: { build: ["FAILURE"] } }),
+    MERGIFY,
+  )(job, app);
+  assertEquals(calls[1], ["o/r", 1, "h2"]);
 });

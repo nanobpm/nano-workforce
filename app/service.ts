@@ -5809,7 +5809,9 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
       // the PR as UNSTABLE. The same handle is reused by the frugal-CI fresh-head-run branch below.
       const protocol = await loadMergeProtocol(repo, token).catch(() => null);
       const verdict = classifyMergeability(st, protocol ?? undefined);
-      if (verdict === "conflict" && st.headRefOid) {
+      // Gate on GitHub's DIRTY state, not the routing verdict: a DIRTY head with a red required check
+      // classifies as `blocked`, yet it is still a conflict episode (PR #1506 review).
+      if (st.mergeStateStatus === "DIRTY" && st.headRefOid) {
         // Issue #1498: record the conflict episode with its files (once per head) and file a split
         // issue for any file that crossed the hot-spot threshold. Fire-and-forget — it never delays
         // or changes the merge routing below.
