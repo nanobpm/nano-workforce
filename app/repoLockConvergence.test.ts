@@ -704,3 +704,39 @@ test("review #1364: reacquiring an already-held PR hold skips the repository-his
   assertEquals(scans > 0, true, "a parked hold still scans before regranting");
   assertEquals(lockRow(raw, "o/r#1")?.state, "held");
 });
+
+test("review #6: abandonClosedPr's release spares a resubmitted live successor's lock (settled fence under the mutex)", async () => {
+  const { data, raw, engine } = world();
+  pr(raw, "o/r#50", "converging", "c2");
+  await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#50", mode: "shared", processKey: "c2" });
+  const { releasePrRunLockBestEffort } = await import("./service.ts");
+  await releasePrRunLockBestEffort(data, engine, "o/r#50", "abandonClosedPr", { onlyIfPrSettled: true });
+  assertEquals(lockRow(raw, "o/r#50")?.state, "held");
+  raw.exec(`UPDATE pull_requests SET status = 'abandoned' WHERE pr_key = 'o/r#50'`);
+  await releasePrRunLockBestEffort(data, engine, "o/r#50", "abandonClosedPr", { onlyIfPrSettled: true });
+  assertEquals(lockRow(raw, "o/r#50")?.state, "released");
+});
+
+for (const variant of ["late association", "restart from a parked parent"] as const) {
+  test(`review #6: a PR holding its own row AND a parent hold collapses to one hold on reacquire (${variant})`, async () => {
+    const { data, raw, engine } = world();
+    pr(raw, "o/r#50", "converging", "c1");
+    feature(raw, "o/r#1", "running", "f1", variant === "restart from a parked parent" ? "o/r#50" : null);
+    await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", mode: "shared", processKey: "f1" });
+    if (variant === "restart from a parked parent") raw.exec(`UPDATE repo_locks SET state = 'parked' WHERE run_key = 'o/r#1'`);
+    await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#50", mode: "shared", processKey: "c1" });
+    if (variant === "late association") {
+      raw.exec(`UPDATE feature_runs SET pr_key = 'o/r#50' WHERE feature_key = 'o/r#1'`);
+      raw.exec(`UPDATE repo_locks SET state = 'parked' WHERE run_key IN ('o/r#1','o/r#50')`);
+    }
+    feature(raw, "o/r#2", "running", "f2");
+    await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#2", mode: "exclusive", processKey: "f2" });
+    // Re-acquire loop: must converge on the single parent hold, never wait on two rows forever.
+    let ok = false;
+    for (let i = 0; i < 3 && !ok; i++) ok = await reacquireParkedPrRunLock(data, engine, "o/r#50");
+    assertEquals(lockRow(raw, "o/r#50")?.state, "released");
+    const states = [lockRow(raw, "o/r#1")?.state, lockRow(raw, "o/r#2")?.state];
+    // Exactly one of the parent / exclusive waiter holds; progress is possible (no two-row wait).
+    assertEquals(states.filter((s) => s === "held").length, 1);
+  });
+}

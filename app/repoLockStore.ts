@@ -717,11 +717,13 @@ export async function rebindRepoLock(data: DataLayer, input: { repo: string; run
 }
 
 /** Release PR run `prKey`'s lock on its terminal edge (merged / abandoned — issue #1316). Unfenced: a
- *  terminal PR run releases whichever incarnation holds it. A malformed key is a no-op. */
-export async function releasePrRunLock(data: DataLayer, engine: EngineClient | null, prKey: string): Promise<boolean> {
+ *  terminal PR run releases whichever incarnation holds it. `onlyIfPrSettled` re-checks settledness under
+ *  the repo mutex, so a resubmitted live successor's lock survives (issue #1364 review). A malformed key
+ *  is a no-op. */
+export async function releasePrRunLock(data: DataLayer, engine: EngineClient | null, prKey: string, opts: { onlyIfPrSettled?: boolean } = {}): Promise<boolean> {
   const pr = parsePr(prKey);
   if (!pr) return false;
-  return (await releaseRepoLock(data, engine, { repo: pr.repo, runKey: prKey })).released;
+  return (await releaseRepoLock(data, engine, { repo: pr.repo, runKey: prKey, ...(opts.onlyIfPrSettled ? { onlyIfPrSettled: true } : {}) })).released;
 }
 
 /** The lock rows that hold the repo for PR run `prKey`: its own row plus the hold of any feature run that
@@ -879,6 +881,24 @@ async function scanIfReacquireNeeded(data: DataLayer, repo: string, prKey: strin
   return Number(pending[0]?.n ?? 0) > 0 ? scanTrackedRuns(data, repo) : null;
 }
 
+/** Reconcile a PR run that holds the repo TWICE — its own row plus a covering parent feature hold —
+ *  into ONE effective hold (issue #1364 review). That arises when the PR acquired in its own right
+ *  before `record-feature` associated it with its parent, or while its parent's hold was parked. Waiting
+ *  on both rows deadlocks against an exclusive waiter queued between them (it waits on the held one, we
+ *  wait on the queued one). The parent's hold covers the PR whenever its mode is at least as strong, so
+ *  the PR's own row is released; an exclusive own row under a merely shared parent is kept (dropping it
+ *  would weaken the PR's protection). Caller holds the repo mutex. */
+async function collapseDuplicatePrHold(data: DataLayer, repo: string, prKey: string, keys: ReadonlySet<string>): Promise<void> {
+  const live = (await rowsFor(data, repo)).filter((r) => keys.has(r.run_key) && isLive(r.state));
+  const own = live.find((r) => r.run_key === prKey);
+  const parents = live.filter((r) => r.run_key !== prKey);
+  if (!own || parents.length === 0) return;
+  if (own.mode === "exclusive" && !parents.some((r) => r.mode === "exclusive")) return;
+  await data
+    .open()
+    .exec(`UPDATE "repo_locks" SET "state" = '${RELEASED}' WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND "state" != '${RELEASED}'`, [repo, prKey]);
+}
+
 async function reacquireUnderMutex(
   data: DataLayer,
   engine: EngineClient | null,
@@ -896,6 +916,7 @@ async function reacquireUnderMutex(
   ]);
   const keys = new Set((await db.query<{ feature_key: string }>(`SELECT "feature_key" FROM "feature_runs" WHERE "pr_key" = ?`, [prKey])).map((r) => r.feature_key));
   keys.add(prKey);
+  await collapseDuplicatePrHold(data, repo, prKey, keys);
   const mine = (await rowsFor(data, repo)).filter((r) => keys.has(r.run_key) && isLive(r.state));
   if (mine.length === 0) return true;
   if (mine.some((r) => r.state === "queued")) {
