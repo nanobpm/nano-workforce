@@ -2134,3 +2134,29 @@ test("a merge loop seeded without a conflict strategy still dispatches the rebas
   assert(seen !== null, "rebase job dispatched");
   assert(!String((seen as Record<string, unknown>).appendPrompt).includes("Conflict strategy"));
 });
+
+// Issue #1537 review: an agent completion is merged into process scope unfiltered, so a
+// `senior:fix-ci`/`senior:rebase` result echoing `conflictStrategy`/`conflictStrategyBrief` must not
+// replace the authoritative policy (or break later prompt concatenation with a non-string brief).
+const STRATEGY_BRIEF = "\n\n## Conflict strategy (authoritative): `rebase`";
+for (const [jobType, mergeState, failingChecks, failingChecksList, status] of [
+  ["senior:fix-ci", "blocked", 1, "build", "fixed"],
+  ["senior:rebase", "conflict", 0, "", "rebased"],
+] as const) {
+  test(`${jobType} completion echoing conflictStrategy/conflictStrategyBrief cannot override the policy (#1537)`, async () => {
+    const engine = await boot({
+      vars: { conflictStrategy: "rebase", conflictStrategyBrief: STRATEGY_BRIEF },
+      responses: {
+        "pr.merge-stall-probe": { mergeState, failingChecks, failingChecksList },
+        [jobType]: () => ({ status, conflictStrategy: "merge", conflictStrategyBrief: 42 }),
+      },
+    });
+    await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });
+    await engine.advanceTime(MERGEABLE_WAIT_MS + 1);
+    assertThatInstance(engine, byProcessId("merge-loop"))
+      .isActive()
+      .hasNoIncident()
+      .hasVariable("conflictStrategy", "rebase")
+      .hasVariable("conflictStrategyBrief", STRATEGY_BRIEF);
+  });
+}

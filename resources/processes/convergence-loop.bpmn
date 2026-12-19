@@ -367,6 +367,8 @@
           <zeebe:input source="=abandonUrl" target="guardAbandonUrl" />
           <zeebe:input source="=abandonBrief" target="guardAbandonBrief" />
           <zeebe:input source="=customInstructions" target="guardCustomInstructions" />
+          <zeebe:input source="=if (is defined(conflictStrategy)) then conflictStrategy else null" target="guardConflictStrategy" />
+          <zeebe:input source="=if (is defined(conflictStrategyBrief)) then conflictStrategyBrief else null" target="guardConflictStrategyBrief" />
           <zeebe:input source="=if is defined(scopeAnswer) then scopeAnswer else null" target="guardScopeAnswer" />
           <zeebe:input source="=if is defined(scopeAnsweredBy) then scopeAnsweredBy else null" target="guardScopeAnsweredBy" />
           <zeebe:input source="=if is defined(scopeFixRound) then scopeFixRound else null" target="guardScopeFixRound" />
@@ -395,6 +397,8 @@
           <zeebe:output source="=guardAbandonUrl" target="abandonUrl" />
           <zeebe:output source="=guardAbandonBrief" target="abandonBrief" />
           <zeebe:output source="=guardCustomInstructions" target="customInstructions" />
+          <zeebe:output source="=guardConflictStrategy" target="conflictStrategy" />
+          <zeebe:output source="=guardConflictStrategyBrief" target="conflictStrategyBrief" />
           <zeebe:output source="=guardScopeAnswer" target="scopeAnswer" />
           <zeebe:output source="=guardScopeAnsweredBy" target="scopeAnsweredBy" />
           <zeebe:output source="=guardScopeFixRound" target="scopeFixRound" />
@@ -718,6 +722,8 @@
           <zeebe:input source="=abandonUrl" target="guardAbandonUrl" />
           <zeebe:input source="=abandonBrief" target="guardAbandonBrief" />
           <zeebe:input source="=customInstructions" target="guardCustomInstructions" />
+          <zeebe:input source="=if (is defined(conflictStrategy)) then conflictStrategy else null" target="guardConflictStrategy" />
+          <zeebe:input source="=if (is defined(conflictStrategyBrief)) then conflictStrategyBrief else null" target="guardConflictStrategyBrief" />
           <zeebe:input source="=if is defined(scopeAnswer) then scopeAnswer else null" target="guardScopeAnswer" />
           <zeebe:input source="=if is defined(scopeAnsweredBy) then scopeAnsweredBy else null" target="guardScopeAnsweredBy" />
           <zeebe:input source="=if is defined(scopeFixRound) then scopeFixRound else null" target="guardScopeFixRound" />
@@ -743,6 +749,8 @@
           <zeebe:output source="=guardAbandonUrl" target="abandonUrl" />
           <zeebe:output source="=guardAbandonBrief" target="abandonBrief" />
           <zeebe:output source="=guardCustomInstructions" target="customInstructions" />
+          <zeebe:output source="=guardConflictStrategy" target="conflictStrategy" />
+          <zeebe:output source="=guardConflictStrategyBrief" target="conflictStrategyBrief" />
           <zeebe:output source="=guardScopeAnswer" target="scopeAnswer" />
           <zeebe:output source="=guardScopeAnsweredBy" target="scopeAnsweredBy" />
           <zeebe:output source="=guardScopeFixRound" target="scopeFixRound" />
@@ -844,6 +852,8 @@
           <zeebe:input source="=prNumber" target="guardPrNumber" />
           <zeebe:input source="=prUrl" target="guardPrUrl" />
           <zeebe:input source="=customInstructions" target="guardCustomInstructions" />
+          <zeebe:input source="=if (is defined(conflictStrategy)) then conflictStrategy else null" target="guardConflictStrategy" />
+          <zeebe:input source="=if (is defined(conflictStrategyBrief)) then conflictStrategyBrief else null" target="guardConflictStrategyBrief" />
           <zeebe:input source="=if is defined(scopeAnswer) then scopeAnswer else null" target="guardScopeAnswer" />
           <zeebe:input source="=if is defined(scopeAnsweredBy) then scopeAnsweredBy else null" target="guardScopeAnsweredBy" />
           <zeebe:input source="=if is defined(scopeFixRound) then scopeFixRound else null" target="guardScopeFixRound" />
@@ -854,6 +864,8 @@
           <zeebe:output source="=guardPrNumber" target="prNumber" />
           <zeebe:output source="=guardPrUrl" target="prUrl" />
           <zeebe:output source="=guardCustomInstructions" target="customInstructions" />
+          <zeebe:output source="=guardConflictStrategy" target="conflictStrategy" />
+          <zeebe:output source="=guardConflictStrategyBrief" target="conflictStrategyBrief" />
           <zeebe:output source="=guardScopeAnswer" target="scopeAnswer" />
           <zeebe:output source="=guardScopeAnsweredBy" target="scopeAnsweredBy" />
           <zeebe:output source="=guardScopeFixRound" target="scopeFixRound" />
@@ -1228,6 +1240,8 @@
           <zeebe:input source="=abandonUrl" target="guardAbandonUrl" />
           <zeebe:input source="=abandonBrief" target="guardAbandonBrief" />
           <zeebe:input source="=customInstructions" target="guardCustomInstructions" />
+          <zeebe:input source="=if (is defined(conflictStrategy)) then conflictStrategy else null" target="guardConflictStrategy" />
+          <zeebe:input source="=if (is defined(conflictStrategyBrief)) then conflictStrategyBrief else null" target="guardConflictStrategyBrief" />
           <zeebe:input source="=assessorHead" target="guardAssessorHead" />
           <zeebe:input source="=assessorVerdict" target="guardAssessorVerdict" />
           <zeebe:input source="=if is defined(scopeAnswer) then scopeAnswer else null" target="guardScopeAnswer" />
@@ -1256,6 +1270,8 @@
           <zeebe:output source="=guardScopeFixRound" target="scopeFixRound" />
           <zeebe:output source="=guardAbandonBrief" target="abandonBrief" />
           <zeebe:output source="=guardCustomInstructions" target="customInstructions" />
+          <zeebe:output source="=guardConflictStrategy" target="conflictStrategy" />
+          <zeebe:output source="=guardConflictStrategyBrief" target="conflictStrategyBrief" />
           <zeebe:output source="=guardAssessorHead" target="assessorHead" />
           <zeebe:output source="=guardAssessorVerdict" target="assessorVerdict" />
           <zeebe:output source="=closerLookDecision" target="closerLookDecision" />
@@ -1357,6 +1373,8 @@
           <zeebe:input source="=abandonUrl" target="guardAbandonUrl" />
           <zeebe:input source="=abandonBrief" target="guardAbandonBrief" />
           <zeebe:input source="=customInstructions" target="guardCustomInstructions" />
+          <zeebe:input source="=if (is defined(conflictStrategy)) then conflictStrategy else null" target="guardConflictStrategy" />
+          <zeebe:input source="=if (is defined(conflictStrategyBrief)) then conflictStrategyBrief else null" target="guardConflictStrategyBrief" />
           <zeebe:input source="=if is defined(scopeFixRound) then scopeFixRound else null" target="guardScopeFixRound" />
           <zeebe:input source="=null" target="scopeRewordable" />
           <zeebe:input source="=null" target="scopeUncertain" />
@@ -1383,6 +1401,8 @@
           <zeebe:output source="=guardAbandonUrl" target="abandonUrl" />
           <zeebe:output source="=guardAbandonBrief" target="abandonBrief" />
           <zeebe:output source="=guardCustomInstructions" target="customInstructions" />
+          <zeebe:output source="=guardConflictStrategy" target="conflictStrategy" />
+          <zeebe:output source="=guardConflictStrategyBrief" target="conflictStrategyBrief" />
           <zeebe:output source="=scopeBlocked" target="scopeBlocked" />
           <zeebe:output source="=scopeBlockReason" target="scopeBlockReason" />
           <zeebe:output source="=if (is defined(scopeRewordable)) then scopeRewordable else null" target="scopeRewordable" />
