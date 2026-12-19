@@ -472,7 +472,19 @@ export function makeHandler(deps: {
         ...(jobKey ? { last_progress_job_key: jobKey, last_progress_result: JSON.stringify(out) } : {}),
         updated_at: ts,
       });
-      if (!parked) return out;
+      if (!parked) {
+        // A concurrent delivery of the SAME job may have committed a different outcome first, and the
+        // generation fence then rejected this one (#1593 review). Returning our own un-persisted
+        // outcome could hand the engine a `readinessWaitKey` that was never armed while the row rests
+        // elsewhere — so replay the committed result of this job when there is one.
+        const committed = jobKey ? await serialSection(() => prs.get(prKey)) : null;
+        if (jobKey && committed?.last_progress_job_key === jobKey && typeof committed.last_progress_result === "string") {
+          app.log.info("progress-check decision replayed after a concurrent delivery won the park", { prKey, jobKey });
+          // biome-ignore lint/plugin: replay a worker outcome persisted as JSON in the idempotency stamp.
+          return JSON.parse(committed.last_progress_result) as Out;
+        }
+        return out;
+      }
       // Issue #846: the park is the point where the first-push adversarial pass is done (clean or out
       // of passes) and the poller starts soliciting Copilot — un-draft the implement agent's
       // first-push draft now. Best-effort: a failure never blocks the park.
