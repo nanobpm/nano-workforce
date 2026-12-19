@@ -5,7 +5,7 @@ import type { SqliteDb } from "@nanobpm/agentic/presence";
 
 export function githubUsageDb(): SqliteDb {
   const raw = new DatabaseSync(":memory:");
-  for (const m of ["185_github_usage.sql", "220_github_pool_hourly_unattributed.sql"]) {
+  for (const m of ["185_github_usage.sql", "222_github_pool_hourly_unattributed.sql"]) {
     raw.exec(readFileSync(new URL(`../db/migrations/${m}`, import.meta.url), "utf8"));
   }
   type P = (string | number | null)[];

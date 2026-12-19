@@ -1,4 +1,4 @@
--- 220_github_pool_hourly_unattributed.sql — issue #1410: per-snapshot quota attribution.
+-- 222_github_pool_hourly_unattributed.sql — issue #1410: per-snapshot quota attribution.
 --
 -- The hourly pool row carries the hour's unattributed spend computed PER SNAPSHOT (each sample
 -- interval's burn matched only against the calls stamped in that interval) by the rollup. NULL on
