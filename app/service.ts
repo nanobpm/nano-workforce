@@ -223,6 +223,7 @@ import { repoEnvelopeVars } from "./repoEnvelope.ts";
 import { LOCK_DRAIN_TIMEOUT } from "./repoLock.ts";
 import { pollRepoLocks } from "./repoLockReconciler.ts";
 import {
+  invalidateTrackedRunsScan,
   parkPrRunSharedHold,
   reacquireParkedPrRunLock,
   rebindRepoLocks,
@@ -5667,6 +5668,7 @@ export async function reconcileStrandedDepsWaiters(
           created_at: ts,
           updated_at: ts,
         });
+        invalidateTrackedRunsScan(data, parsed.repo); // the restored row is a new implicit holder
         return await flipToMergingThenPublish(data, engine, prKey, "waiting_deps", message);
       });
       if (done) {
