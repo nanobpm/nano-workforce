@@ -141,7 +141,7 @@ import { pollLineage } from "./lineage.ts";
 import { DEQUEUED_OUTCOME, hasOutstandingQueueEntry, type NativeArmProbe, outstandingQueueEntry, queueObservationGeneration, recordDequeued } from "./mergeAudit.ts";
 import { mergeGroupWaitReason, pendingSkewRoute, recordMergeGroupEviction, routedRow, skewRouteOverride } from "./mergeGroupSkew.ts";
 import { conflictingFilesAgainstBase } from "./mergeTreeCheck.ts";
-import { clearReadinessWait, readinessCorrelationKey } from "./readinessWait.ts";
+import { clearReadinessWait, readinessCorrelationKey, WAIT_KEY_HELD_SQL } from "./readinessWait.ts";
 import { type RebaseReviewDecision, rebaseReviewDecision, recordRebaseDecision, reviewVerdictClean } from "./rebaseReviewCarry.ts";
 
 /** The GitHub-backed {@link NativeArmProbe} for `prKey` (issue #1140): asked before an expired native
@@ -3369,13 +3369,16 @@ export const REVIEW_TIMEOUT_RECONCILE_DEADLINE_MS = 30_000;
 export async function consumeReview(
   data: DataLayer,
   prKey: string,
-  sampled: { lastReviewId: number; processKey: string | number | null | undefined },
+  sampled: { lastReviewId: number; processKey: string | number | null | undefined; waitKey?: string },
   reviewId: number,
 ): Promise<boolean> {
   const owner = sampled.processKey == null ? null : String(sampled.processKey);
+  // Issue #1407 / #1593 review: when the caller sampled the wait's key, the consume only lands while that
+  // SAME wait is still armed — a review selected for K1 can never release a replacement wait K2.
+  const keyGuard = sampled.waitKey === undefined ? "" : ` AND ${WAIT_KEY_HELD_SQL}`;
   const r = await data.open().exec(
-    "UPDATE pull_requests SET last_review_id = ?, status = 'converging', updated_at = ? WHERE pr_key = ? AND status = 'waiting_review' AND COALESCE(last_review_id, 0) = ? AND ((? IS NULL AND process_key IS NULL) OR CAST(process_key AS TEXT) = ?)",
-    [reviewId, now(), prKey, sampled.lastReviewId, owner, owner],
+    `UPDATE pull_requests SET last_review_id = ?, status = 'converging', updated_at = ? WHERE pr_key = ? AND status = 'waiting_review' AND COALESCE(last_review_id, 0) = ? AND ((? IS NULL AND process_key IS NULL) OR CAST(process_key AS TEXT) = ?)${keyGuard}`,
+    [reviewId, now(), prKey, sampled.lastReviewId, owner, owner, ...(sampled.waitKey === undefined ? [] : [sampled.waitKey, sampled.waitKey])],
   );
   return r.changed > 0;
 }
@@ -3398,7 +3401,7 @@ export async function reconcileReviewTimeout(
   if (pr.status !== "waiting_review") return none(`PR row is ${pr.status}`);
   const { repo, number } = pr;
   // Snapshot the sampled wait identity now: the CAS below must compare against what THIS pass read.
-  const sampled = { lastReviewId: pr.last_review_id ?? 0, processKey: pr.process_key };
+  const sampled = { lastReviewId: pr.last_review_id ?? 0, processKey: pr.process_key, waitKey: await readinessCorrelationKey(data, prKey) };
   const deadlineMs = opts.deadlineMs ?? REVIEW_TIMEOUT_RECONCILE_DEADLINE_MS;
   const clock = opts.nowMs ?? Date.now;
   const startedAt = clock();
@@ -3443,13 +3446,12 @@ export async function reconcileReviewTimeout(
       if (fresh) {
         const held = await recheck();
         if (held !== "held") return held;
-        const waitKey = await readinessCorrelationKey(data, prKey);
         if (!(await consumeReview(data, prKey, sampled, fresh.id))) {
           const after = await recheck();
           return after === "held" ? none("review consumption lost a concurrent race") : after;
         }
         // The wait is released through the timer arm (issue #1407): its key is spent.
-        await clearReadinessWait(data, prKey, waitKey);
+        await clearReadinessWait(data, prKey, sampled.waitKey);
         return { reviewFound: true, reviewPending: false, detail: `review ${fresh.id} (${fresh.state ?? "?"})` };
       }
     }
@@ -3575,6 +3577,10 @@ async function pollReviewWait(data: DataLayer, engine: EngineClient, pr: PullReq
   const { repo, number, pr_key: prKey } = pr;
   const lastId = pr.last_review_id ?? 0;
   try {
+    // Issue #1407 / #1593 review: sample the armed wait's key WITH the wait snapshot (`pr`), before any
+    // async GitHub read — every release below is guarded atomically against this key, so a re-park that
+    // arms a replacement wait meanwhile can never be released (or cleared) by this attempt.
+    const waitKey = await readinessCorrelationKey(data, prKey);
     // #927: a PR that already landed/closed must never resume or re-solicit a review — whatever
     // the review freshness (no review, stale review, OR a head-current one landing after the
     // merge). Check terminal state FIRST — before even fetching reviews, so a failing
@@ -3604,10 +3610,21 @@ async function pollReviewWait(data: DataLayer, engine: EngineClient, pr: PullReq
         return "ok";
       }
       if (trigger !== null) {
-        const waitKey = await readinessCorrelationKey(data, prKey);
+        // ONE conditional write: release only while the row is still parked by the sampled owner on the
+        // sampled wait key. Losing it means a re-park replaced the wait -> publish nothing.
+        const owner = pr.process_key == null ? null : String(pr.process_key);
+        const released = await data
+          .open()
+          .exec(
+            `UPDATE pull_requests SET status = 'converging', updated_at = ? WHERE pr_key = ? AND status = 'waiting_review' AND ((? IS NULL AND process_key IS NULL) OR CAST(process_key AS TEXT) = ?) AND ${WAIT_KEY_HELD_SQL}`,
+            [now(), prKey, owner, owner, waitKey, waitKey],
+          );
+        if (released.changed === 0) {
+          console.log(`[poller] assessment ${trigger} for ${prKey} lost its wait to a re-park -> not released`);
+          return "ok";
+        }
         const demoted = afterAssessmentRelease(assessment, trigger);
         if (demoted !== null) writeCloserLook(data, prKey, demoted);
-        await prs(data).update(prKey, { status: "converging", updated_at: now() });
         // Correlate on the armed per-wait key (issue #1407), sampled before the release write.
         await engine.publishMessage({ name: READINESS_READY_MESSAGE, correlationKey: waitKey, variables: { ready: true, detail: trigger } });
         await clearReadinessWait(data, prKey, waitKey);
@@ -3672,10 +3689,9 @@ async function pollReviewWait(data: DataLayer, engine: EngineClient, pr: PullReq
       return "ok";
     }
     if (attemptCancelled()) return "ok";
-    // The wait this review releases (issue #1407): read its key BEFORE the consume, so a publish can only
-    // ever address the wait that was parked when the review was consumed — never a later one.
-    const waitKey = await readinessCorrelationKey(data, prKey);
-    if (!(await consumeReview(data, prKey, { lastReviewId: lastId, processKey: pr.process_key }, fresh.id))) {
+    // The consume is guarded on the wait key sampled with `pr` (issue #1407): a review selected against
+    // this wait's cutoff can never release a replacement wait armed after the sample.
+    if (!(await consumeReview(data, prKey, { lastReviewId: lastId, processKey: pr.process_key, waitKey }, fresh.id))) {
       console.log(`[poller] review ${fresh.id} for ${prKey} consumed concurrently -> not republished`);
       return "ok";
     }

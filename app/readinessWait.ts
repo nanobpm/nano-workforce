@@ -61,3 +61,12 @@ export async function readinessCorrelationKey(data: DataLayer, prKey: string): P
   const key = (await waits(data).get(prKey))?.wait_key;
   return typeof key === "string" && key !== "" ? key : prKey;
 }
+
+/** SQL predicate (for an `UPDATE pull_requests … WHERE`) that holds only while `waitKey` — the key a
+ * release SAMPLED with its wait snapshot — is still the PR's armed wait. Binds two params: `waitKey`
+ * twice. A sampled `prKey` (legacy: none armed) holds only while still none is armed. Folding it into
+ * the release's own conditional write makes "is this still the wait I sampled?" atomic with the
+ * release, so a re-park arming K2 after the sample can never be released by a trigger meant for K1
+ * (#1593 review). */
+export const WAIT_KEY_HELD_SQL = `((? = "pull_requests"."pr_key" AND NOT EXISTS (SELECT 1 FROM "readiness_waits" w WHERE w."pr_key" = "pull_requests"."pr_key"))
+  OR EXISTS (SELECT 1 FROM "readiness_waits" w WHERE w."pr_key" = "pull_requests"."pr_key" AND w."wait_key" = ?))`;

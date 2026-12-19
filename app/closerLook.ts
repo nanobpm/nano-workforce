@@ -221,3 +221,17 @@ export function dbCloserLookStore(data: DataLayer): CloserLookStore {
     },
   };
 }
+
+/** The `readiness-ready` wait key the parking job recorded in its persisted result (issue #1407), or
+ * `undefined` when none was armed (a pre-#1407 record, or a park without a job key). */
+export function recordedReadinessWaitKey(state: CloserLookState | null): string | undefined {
+  if (!state?.result) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(state.result);
+    if (parsed === null || typeof parsed !== "object") return undefined;
+    const key: unknown = Reflect.get(parsed, "readinessWaitKey");
+    return typeof key === "string" && key !== "" ? key : undefined;
+  } catch {
+    return undefined;
+  }
+}
