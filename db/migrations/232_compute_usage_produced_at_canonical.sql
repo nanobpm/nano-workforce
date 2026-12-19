@@ -19,6 +19,9 @@ SELECT rowid AS rid,
   FROM compute_command_usage
  WHERE produced_at IS NOT NULL;
 
+-- Index rid so the correlated per-row lookup below is a seek, not a scan (else the backfill is quadratic).
+CREATE UNIQUE INDEX temp._compute_produced_at_parts_rid ON _compute_produced_at_parts(rid);
+
 UPDATE compute_command_usage
    SET produced_at = (
          SELECT strftime('%Y-%m-%dT%H:%M:%S', p.base) || '.' || substr(p.frac || '000', 1, 3) || 'Z'
