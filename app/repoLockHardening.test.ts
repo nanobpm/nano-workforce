@@ -24,7 +24,7 @@ const REPO = "o/r";
 function world() {
   const { data, raw } = freshData();
   raw.exec(`CREATE VIEW IF NOT EXISTS feature_runs__tracking AS SELECT *, status AS derived_status FROM feature_runs`);
-  raw.exec(`CREATE VIEW IF NOT EXISTS pull_requests__tracking AS SELECT *, status AS derived_status FROM pull_requests`);
+  raw.exec(`CREATE VIEW IF NOT EXISTS pull_requests__tracking AS SELECT *, NULL AS owner_terminated, status AS derived_status FROM pull_requests`);
   raw.exec(`CREATE VIEW IF NOT EXISTS plans__tracking AS SELECT *, status AS derived_status FROM plans`);
   raw.exec(`CREATE VIEW IF NOT EXISTS delivery_graph_runs__tracking AS SELECT *, status AS derived_status FROM delivery_graph_runs`);
   const published: string[] = [];
@@ -143,6 +143,28 @@ test("#1366 review: a nested lock outliving its parent flushes the deferred publ
   await inner;
   await new Promise((r) => setTimeout(r, 5));
   assertEquals(published, ["wake"]);
+});
+
+test("#1366 review: a parent finishing before an un-awaited nested lock does not publish while it is held", async () => {
+  const published: string[] = [];
+  let releaseInner: () => void = () => {};
+  let innerHeld = false;
+  let inner: Promise<void> | undefined;
+  await withRepoLock("o/c", async () => {
+    inner = withRepoLock("o/d", async () => {
+      innerHeld = true;
+      await deferUntilUnlockedForTest(async () => void published.push(innerHeld ? "while-held" : "after"));
+      await new Promise<void>((r) => (releaseInner = r));
+      innerHeld = false;
+    });
+    await new Promise((r) => setTimeout(r, 1));
+  });
+  await new Promise((r) => setTimeout(r, 5));
+  assertEquals(published, []);
+  releaseInner();
+  await inner;
+  await new Promise((r) => setTimeout(r, 5));
+  assertEquals(published, ["after"]);
 });
 
 test("#1366 item 1: an unresolved feature handoff (opened, engine not settled) is an implicit holder", async () => {

@@ -2393,7 +2393,9 @@ export async function prepareMergeStart(data: DataLayer, engine: EngineClient, p
   // the merge instance too so the merge stage stays stitched to the originating request. A
   // self-rooted PR carries its own `pr_key`; `?? null` only tolerates a legacy row predating the
   // column.
-  const rootRequestKey = existing?.root_request_key ?? null;
+  // Read at CREATE time, under the commit mutex (issue #1366 review): `submitPr` can adopt the owner
+  // into an epic (re-rooting it) while preparation awaits GitHub, so a prep-time capture goes stale.
+  const fallbackRootRequestKey = existing?.root_request_key ?? null;
   // Operator steering (issue #956 review): re-seed the merge-loop instance with the run's durable
   // custom instructions. The convergence instance's own copy dies with it at the merge handoff, and
   // the merge stage's `pr.reconverge` re-entry is one of the paths that must not drop the steering —
@@ -2438,8 +2440,9 @@ export async function prepareMergeStart(data: DataLayer, engine: EngineClient, p
   const worldSha = await worldRestoreSha(data, pr.prKey);
   return {
     pr,
-    create: () =>
-      engine.createInstance({
+    create: async () => {
+      const rootRequestKey = (await prs(data).get(pr.prKey))?.root_request_key ?? fallbackRootRequestKey;
+      return engine.createInstance({
         processDefinitionId: MERGE_PROCESS_ID,
         variables: {
       repo: pr.repo,
@@ -2497,7 +2500,8 @@ export async function prepareMergeStart(data: DataLayer, engine: EngineClient, p
       // instead of cutting a `nano/agent-work/*` fallback (jwulf/c8ctl-plugin-nano#231); see submitPr.
       ...repoEnvelopeVars(pr.repo, headRef, baseRef, worldSha, headRef, cloneRepo),
         },
-      }),
+      });
+    },
   };
 }
 

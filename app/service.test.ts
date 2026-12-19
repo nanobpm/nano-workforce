@@ -13,7 +13,7 @@ import { memDataFor } from "../test/worldDb.ts";
 import { withTrackingViews } from "../test/trackingViews.ts";
 import { DurableResumeRegistry } from "./durableResume.ts";
 import { WorldStore } from "./world/index.ts";
-import { AGENT_SLA_TIMEOUT, abandonClosedPr, adoptUnmanagedPr, isPrSettled, MAX_ACK_RETRIES, MAX_ADVERSARIAL_PASSES, MAX_ROUNDS, PERSISTED_MAX_ROUNDS, parsePr, persistedMaxRounds, pollCapabilityGatesImpl, latestLeasedJob, pollIncidentsImpl, pollFeatureJobActivationImpl, pollJobActivationImpl, pollReviews, pollWaveGatesImpl, repoEnvelopeVars, startMerge, submitPr, withDependencyLock, worldRestoreSha } from "./service.ts";
+import { AGENT_SLA_TIMEOUT, abandonClosedPr, adoptUnmanagedPr, isPrSettled, MAX_ACK_RETRIES, MAX_ADVERSARIAL_PASSES, MAX_ROUNDS, PERSISTED_MAX_ROUNDS, parsePr, persistedMaxRounds, pollCapabilityGatesImpl, latestLeasedJob, pollIncidentsImpl, pollFeatureJobActivationImpl, pollJobActivationImpl, pollReviews, pollWaveGatesImpl, prepareMergeStart, repoEnvelopeVars, startMerge, submitPr, withDependencyLock, worldRestoreSha } from "./service.ts";
 import { trackingTargetFor } from "./instanceTracking.ts";
 import { withMergePolicyLock } from "./mergePolicyLock.ts";
 import type { DataLayer } from "@nanobpm/urban";
@@ -2170,6 +2170,19 @@ test("startMerge reads root_request_key off the PR row onto the merge instance",
       round: 2,
     });
     assertEquals(get(), "owner/repo#1");
+  });
+});
+
+test("startMerge reads the CURRENT root at create time, not the one captured during preparation (issue #1366 review)", async () => {
+  await withGithubOff(async () => {
+    const { data, engine, get } = captureRoot();
+    const pr = { repo: "owner/repo", number: 8, url: "https://github.com/owner/repo/pull/8", prKey: "owner/repo#8" };
+    await submitPr(data, engine, pr, [], 20, false, "owner/repo#1");
+    const prep = await prepareMergeStart(data, engine, { ...pr, round: 2 });
+    // An epic adoption re-roots the owner while preparation's GitHub read was in flight.
+    await data.table("pull_requests", "pr_key").update(pr.prKey, { root_request_key: "owner/repo#99" });
+    await startMerge(data, engine, { ...pr, round: 2 }, prep);
+    assertEquals(get(), "owner/repo#99");
   });
 });
 

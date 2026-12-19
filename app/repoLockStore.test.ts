@@ -12,7 +12,7 @@ function world() {
   const { data, raw } = freshData();
   // The urban runtime provisions the ADR-0065 tracking VIEWs; model their pass-through branch.
   raw.exec(`CREATE VIEW IF NOT EXISTS feature_runs__tracking AS SELECT *, status AS derived_status FROM feature_runs`);
-  raw.exec(`CREATE VIEW IF NOT EXISTS pull_requests__tracking AS SELECT *, status AS derived_status FROM pull_requests`);
+  raw.exec(`CREATE VIEW IF NOT EXISTS pull_requests__tracking AS SELECT *, NULL AS owner_terminated, status AS derived_status FROM pull_requests`);
   raw.exec(`CREATE VIEW IF NOT EXISTS plans__tracking AS SELECT *, status AS derived_status FROM plans`);
   raw.exec(`CREATE VIEW IF NOT EXISTS delivery_graph_runs__tracking AS SELECT *, status AS derived_status FROM delivery_graph_runs`);
   const published: { name: string; correlationKey?: string }[] = [];
@@ -450,7 +450,7 @@ test("lock sweep: PR settledness is read from the canonical tracking view (proje
   const { data, raw, engine } = graphWorld();
   // The tracking VIEW projects a terminated instance as `abandoned` while the base row still reads active.
   raw.exec(`DROP VIEW pull_requests__tracking`);
-  raw.exec(`CREATE VIEW pull_requests__tracking AS SELECT *, CASE WHEN process_key = 'dead' THEN 'abandoned' ELSE status END AS derived_status FROM pull_requests`);
+  raw.exec(`CREATE VIEW pull_requests__tracking AS SELECT *, NULL AS owner_terminated, CASE WHEN process_key = 'dead' THEN 'abandoned' ELSE status END AS derived_status FROM pull_requests`);
   pr(raw, "o/r#1", "waiting_review");
   raw.exec(`UPDATE pull_requests SET process_key = 'dead' WHERE pr_key = 'o/r#1'`);
   pr(raw, "o/r#2", "orphaned");

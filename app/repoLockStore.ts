@@ -10,6 +10,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { activeStatusesFor, trackingTargetFor } from "./instanceTracking.ts";
 import { parsePr } from "./prParse.ts";
+import { OWNER_TERMINATED_COLUMN } from "./prTrackingReadModel.ts";
 import { type LockEntry, type LockMode, planGrants } from "./repoLock.ts";
 import { featureRunLiveness, prLockLiveness, queuedPrKeys } from "./runLockLiveness.ts";
 import { serialTx } from "./serialTx.ts";
@@ -95,7 +96,14 @@ interface RepoLockContext {
   /** Set once this level's critical section has finished: an async continuation that escaped the body
    *  (e.g. an engine worker loop first started inside it) inherits the context but holds nothing. */
   done: boolean;
-  deferred: (() => Promise<void>)[];
+  deferred: DeferredQueue;
+}
+/** The deferred-publish queue shared by every nested level of one lock tree, with the count of levels
+ *  still holding (or waiting for) their mutex: it is flushed only when the LAST of them releases, so a
+ *  publish never runs while any level sharing the queue still holds its repo mutex (issue #1366 review). */
+interface DeferredQueue {
+  jobs: (() => Promise<void>)[];
+  active: number;
 }
 const repoHeld = new AsyncLocalStorage<RepoLockContext>();
 /** The innermost STILL-HELD level of the current async context, if any. */
@@ -124,7 +132,8 @@ export function withRepoLock<T>(repo: string, fn: () => Promise<T>): Promise<T> 
   const key = normaliseRepo(repo);
   if (holds(key)) return fn();
   const parent = heldContext();
-  const next: RepoLockContext = { key, parent, done: false, deferred: parent ? parent.deferred : [] };
+  const next: RepoLockContext = { key, parent, done: false, deferred: parent ? parent.deferred : { jobs: [], active: 0 } };
+  next.deferred.active++;
   const body = async () => {
     bumpEpoch(key);
     try {
@@ -145,19 +154,17 @@ export function withRepoLock<T>(repo: string, fn: () => Promise<T>): Promise<T> 
     if (repoChains.get(key) === tail) repoChains.delete(key);
   });
   // The mutex is released once `run` settles; flush the deferred publishes only then, outside any lock —
-  // and only when no ancestor level is still held. A nested level whose ancestors all finished while it
-  // queued (an escaped continuation, issue #1366 review) is the LAST surviving lock of the shared queue:
-  // it flushes it itself, or its grants/wakes would sit unpublished until a waiter's timer retried.
-  const ancestorHeld = (): boolean => {
-    for (let a = parent; a; a = a.parent) if (!a.done) return true;
-    return false;
-  };
+  // and only when this was the LAST level sharing the queue still holding (or awaiting) its mutex: an
+  // un-awaited nested level may outlive its ancestors (it then flushes), and an ancestor finishing first
+  // must not publish while that nested level still holds its mutex (issue #1366 review).
   // Not awaited by the caller: like a broker delivery, the grant is asynchronous to the releasing run —
   // an in-process engine drives the woken run inside `publishMessage`, which must not hold the
   // releaser's job open (the waiter's re-check timer covers a lost publish).
   const flush = () => {
-    if (ancestorHeld()) return;
-    void repoHeld.exit(() => runDeferred(next.deferred));
+    const q = next.deferred;
+    q.active--;
+    if (q.active > 0) return;
+    void repoHeld.exit(() => runDeferred(q.jobs));
   };
   return run.then(
     (v) => {
@@ -187,7 +194,7 @@ async function runDeferred(jobs: (() => Promise<void>)[]): Promise<void> {
 function deferUntilUnlocked(job: () => Promise<void>): Promise<void> {
   const ctx = heldContext();
   if (ctx) {
-    ctx.deferred.push(job);
+    ctx.deferred.jobs.push(job);
     return Promise.resolve();
   }
   return job();
@@ -280,8 +287,8 @@ export async function scanTrackedRuns(data: DataLayer, repo: string): Promise<Tr
   const db = data.open();
   const fv = trackingTargetFor("feature_runs");
   const pv = trackingTargetFor("pull_requests");
-  const features = await db.query<ViewRow>(`SELECT *, "${fv.statusColumn}" AS "derived_status" FROM "${fv.view}" WHERE "repo" = ? COLLATE NOCASE`, [repo]);
-  const prs = await db.query<ViewRow>(`SELECT *, "${pv.statusColumn}" AS "derived_status" FROM "${pv.view}" WHERE "repo" = ? COLLATE NOCASE`, [repo]);
+  const features = await db.query<ViewRow>(`SELECT "feature_key", "pr_key", "process_key", "engine_completed_at", "${fv.statusColumn}" AS "derived_status" FROM "${fv.view}" WHERE "repo" = ? COLLATE NOCASE`, [repo]);
+  const prs = await db.query<ViewRow>(`SELECT "pr_key", "process_key", "status", "${OWNER_TERMINATED_COLUMN}", "${pv.statusColumn}" AS "derived_status" FROM "${pv.view}" WHERE "repo" = ? COLLATE NOCASE`, [repo]);
   const prActive = new Set(activeStatusesFor("pull_requests"));
   // Only a PR that no longer reads active can be kept live by the queue: read the ledger for those.
   const queued = await queuedPrKeys(
@@ -485,7 +492,7 @@ async function isLiveIncarnation(data: DataLayer, runKey: string, processKey: st
  *  #1366): a terminal PR still sitting in the landing queue can land, so it is not settled. */
 async function isPrRunLive(data: DataLayer, prKey: string): Promise<boolean> {
   const pv = trackingTargetFor("pull_requests");
-  const row = (await data.open().query<ViewRow>(`SELECT *, "${pv.statusColumn}" AS "derived_status" FROM "${pv.view}" WHERE "pr_key" = ?`, [prKey]))[0];
+  const row = (await data.open().query<ViewRow>(`SELECT "pr_key", "process_key", "status", "${OWNER_TERMINATED_COLUMN}", "${pv.statusColumn}" AS "derived_status" FROM "${pv.view}" WHERE "pr_key" = ?`, [prKey]))[0];
   if (!row) return false;
   if (new Set(activeStatusesFor("pull_requests")).has(row.derived_status)) return true;
   return prLockLiveness(row, (await queuedPrKeys(data, [prKey])).has(prKey)) === "live";
@@ -1566,7 +1573,7 @@ async function sweepTerminalPrRunLocks(
   for (let i = 0; i < prKeys.length; i += 500) {
     const chunk = prKeys.slice(i, i + 500);
     const found = await db.query<ViewRow>(
-      `SELECT *, "${pv.statusColumn}" AS "derived_status" FROM "${pv.view}" WHERE "pr_key" IN (${chunk.map(() => "?").join(",")})`,
+      `SELECT "pr_key", "process_key", "status", "${OWNER_TERMINATED_COLUMN}", "${pv.statusColumn}" AS "derived_status" FROM "${pv.view}" WHERE "pr_key" IN (${chunk.map(() => "?").join(",")})`,
       chunk,
     );
     // The SAME queue-aware liveness the reconciler releases by (issue #1366): a cancelled PR still in
