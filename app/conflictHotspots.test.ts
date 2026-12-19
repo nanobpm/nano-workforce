@@ -283,6 +283,21 @@ test("splitIssueText names the file, the count and the threshold", () => {
   assertEquals(body.includes("**6** merge-loop rebase conflicts in the last 7 days (threshold: 5)"), true);
 });
 
+test("splitIssueText bounds the title and body to GitHub's limits (PR #1506 closer look)", () => {
+  const longFile = `${"d/".repeat(200)}tail.ts`;
+  assertEquals(longFile.length >= 400, true);
+  const long = splitIssueText({ repo: "o/r", file: longFile, conflicts: 6, prs: [1], lastConflictAt: iso(0), splitIssueUrl: null }, 5);
+  assertEquals(long.title.length <= 256, true, String(long.title.length));
+  assertEquals(long.title.includes("…"), true);
+  assertEquals(long.body.includes(`\`${longFile}\``), true);
+
+  const prs = Array.from({ length: 20000 }, (_, i) => i + 1);
+  const many = splitIssueText({ repo: "o/r", file: "app/service.ts", conflicts: 20000, prs, lastConflictAt: iso(0), splitIssueUrl: null }, 5);
+  assertEquals(many.body.length < 65536, true, String(many.body.length));
+  assertEquals(many.body.endsWith(hotspotIssueMarker("o/r", "app/service.ts")), true);
+  assertEquals(many.body.includes("…and 19800 more"), true);
+});
+
 test("safeRef accepts every valid Git branch name and refuses unsafe ones (PR #1506)", () => {
   for (const ok of ["main", "release/1.2+hotfix", "rélease", "feat/a_b-c", "v1.0,x"]) assertEquals(safeRef(ok), true, ok);
   for (const bad of ["", "-x", "a..b", "a b", "a:b", "a~1", "a^", "a?", "a*", "a[", "a\\b", "a/", "a.", "a//b", ".a", "a/.b", "a.lock", "@", "a@{1}", "a\u0001"])
