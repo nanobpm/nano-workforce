@@ -78,7 +78,12 @@ const handler: AppJobHandler<In> = async (job, app) => {
       | { merge_requested?: number | null; process_key?: string | null }
       | undefined;
   const preRow = await readPolicyRow();
-  const ownerKey = preRow?.process_key ?? null;
+  // The EXPECTED owner is this job's own process instance (issue #1366 review): a delayed finalize
+  // arriving after a cancel/resubmit installed a replacement would otherwise read the replacement's
+  // key from the row and pass its own staleness check. The row key is only the fallback for a
+  // legacy job envelope without a `processInstanceKey`.
+  const jobOwner = job.processInstanceKey != null ? String(job.processInstanceKey) : null;
+  const ownerKey = jobOwner ?? (preRow?.process_key != null ? String(preRow.process_key) : null);
   const mergeInput = { repo, number: prNumber, url: prUrl, prKey, round };
   // The merge start's GitHub/world reads run BEFORE any lock (issue #1366) — only when a merge is
   // plausibly requested; the authoritative policy re-read stays inside the locks below.
@@ -99,7 +104,23 @@ const handler: AppJobHandler<In> = async (job, app) => {
   const STALE = "stale";
   const handoff = async (): Promise<string> => {
     const prRow = await readPolicyRow();
-    if ((prRow?.process_key ?? null) !== ownerKey) return STALE;
+    if ((prRow?.process_key != null ? String(prRow.process_key) : null) !== ownerKey) return STALE;
+    const status = await decide(prRow);
+    // Bookkeeping stays INSIDE the repo mutex (issue #1366 review): released first, a queued
+    // cancel/resubmit could re-own the PR before this write and have its status overwritten.
+    // Converged bookkeeping is recorded in both modes; `outcome`/`converged_at` capture the review
+    // result. In auto-merge mode (when merge-loop started) the *status* moves into the merge stage
+    // rather than resting at `converged`, so the merge poller starts watching immediately.
+    await app.data.table("pull_requests", "pr_key").update(prKey, {
+      status,
+      current_round: round,
+      outcome: summary,
+      converged_at: now,
+      updated_at: now,
+    });
+    return status;
+  };
+  const decide = async (prRow: Awaited<ReturnType<typeof readPolicyRow>>): Promise<string> => {
     const mergeRequested =
       prRow?.merge_requested != null
         ? prRow.merge_requested === 1
@@ -128,17 +149,6 @@ const handler: AppJobHandler<In> = async (job, app) => {
     // Terminal for THIS (superseded) run; its lock release is owner-fenced (lock.release `fencePrOwner`).
     return { finalizeStatus: "converged" };
   }
-
-  // Converged bookkeeping is recorded in both modes; `outcome`/`converged_at` capture the review
-  // result. In auto-merge mode (when merge-loop started) the *status* moves into the merge stage
-  // rather than resting at `converged`, so the merge poller starts watching immediately.
-  await app.data.table("pull_requests", "pr_key").update(prKey, {
-    status,
-    current_round: round,
-    outcome: summary,
-    converged_at: now,
-    updated_at: now,
-  });
 
   // Only the review-only terminal path ends the PR here as `converged` — in auto-merge mode the
   // terminal point is pr.mark-merged (which triggers the retro), and a PR parked in `waiting_deps`

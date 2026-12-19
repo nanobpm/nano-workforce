@@ -4,12 +4,14 @@
 // review-only by carrying `convergeOnly: true` on the instance. These drive the worker against an
 // in-memory data layer + a capturing engine and assert the hand-off happens iff auto-merge is on
 // AND the request did not force convergence-only.
+import { AsyncResource } from "node:async_hooks";
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import { noopLog } from "../../test/log.ts";
 import handler from "./worker.ts";
 import { withMergePolicyLock } from "../../app/mergePolicyLock.ts";
 import { MERGE_PROCESS_ID } from "../../app/service.ts";
+import { withRepoLock } from "../../app/repoLockStore.ts";
 
 function fakeApp() {
   const stores: Record<string, Record<string, unknown>[]> = {
@@ -232,5 +234,55 @@ test("a finalize re-owned (cancel/resubmit) while preparing skips the handoff AN
     assertEquals(stores.pull_requests[0].status, "reviewing");
     assertEquals(stores.pull_requests[0].process_key, "LOOP-2");
     assertEquals(out, { finalizeStatus: "converged" });
+  });
+});
+
+test("a DELAYED finalize arriving after a resubmit re-owned the PR is fenced on its own processInstanceKey (#1366 review)", async () => {
+  await withRetroOff(async () => {
+    const { app, stores, createdProcesses } = fakeApp();
+    // The replacement owner is already installed BEFORE the stale job runs, so both row reads see LOOP-2.
+    stores.pull_requests.push({ pr_key: BASE_VARS.prKey, merge_requested: 1, process_key: "LOOP-2", status: "reviewing" });
+    const out = await handler(
+      // biome-ignore lint/plugin: constructing the framework's job envelope for the handler under test
+      { processInstanceKey: "LOOP-1", variables: { ...BASE_VARS, autoMerge: true } } as never,
+      // biome-ignore lint/plugin: test double
+      app as never,
+    );
+    assertEquals(createdProcesses.includes(MERGE_PROCESS_ID), false);
+    assertEquals(stores.pull_requests[0].status, "reviewing");
+    assertEquals(stores.pull_requests[0].process_key, "LOOP-2");
+    assertEquals(out, { finalizeStatus: "converged" });
+  });
+});
+
+test("the converged bookkeeping is written inside the repo mutex, before a queued re-owner runs (#1366 review)", async () => {
+  await withRetroOff(async () => {
+    const { app, stores } = fakeApp();
+    stores.pull_requests.push({ pr_key: BASE_VARS.prKey, merge_requested: 1, process_key: "LOOP-1", status: "converging" });
+    let statusSeenByReowner: unknown;
+    let reowner: Promise<void> = Promise.resolve();
+    const rootResource = new AsyncResource("reowner");
+    const createInstance = app.engine.createInstance;
+    // Queue a cancel/resubmit on the repo mutex WHILE finalize holds it (mid merge-loop start).
+    app.engine.createInstance = (req) => {
+      // A fresh async context (another request): the repo mutex is re-entrant within ours.
+      reowner = rootResource.runInAsyncScope(() =>
+        withRepoLock(BASE_VARS.repo, async () => {
+        statusSeenByReowner = stores.pull_requests[0].status;
+        Object.assign(stores.pull_requests[0], { process_key: "LOOP-2", status: "reviewing" });
+      }),
+      );
+      return createInstance(req);
+    };
+    await handler(
+      // biome-ignore lint/plugin: constructing the framework's job envelope for the handler under test
+      { processInstanceKey: "LOOP-1", variables: { ...BASE_VARS, autoMerge: true } } as never,
+      // biome-ignore lint/plugin: test double
+      app as never,
+    );
+    await reowner;
+    // The re-owner ran after finalize's bookkeeping, and finalize never overwrote the replacement.
+    assertEquals(statusSeenByReowner === "converging", false);
+    assertEquals(stores.pull_requests[0].status, "reviewing");
   });
 });
