@@ -252,7 +252,7 @@ import {
   reviewWaitTimeout,
 } from "./reviewWait.ts";
 import { getRunAgentSla, recordRunAgentSla } from "./runAgentSla.ts";
-import { serialTx } from "./serialTx.ts";
+import { serialSection, serialTx } from "./serialTx.ts";
 import { currentTriageGithub, pollTriageReplies, TRIAGE_REVIEW_ELEMENT, triageReviewQuestion, triageRuns } from "./triage.ts";
 import { trialMergeAudits } from "./trialMerge.ts";
 import { deleteUnmanagedRows, identityOf, scanUnmanagedPrs, type TrackedIndex } from "./unmanagedPrs.ts";
@@ -3338,9 +3338,14 @@ export async function consumeReview(
   // Issue #1407 / #1593 review: when the caller sampled the wait's key, the consume only lands while that
   // SAME wait is still armed — a review selected for K1 can never release a replacement wait K2.
   const keyGuard = sampled.waitKey === undefined ? "" : ` AND ${WAIT_KEY_HELD_SQL}`;
-  const r = await data.open().exec(
+  // Serialized on the process-wide write queue (#1593 review): Urban runs a held transaction's awaited
+  // callback on the SAME connection, so an unqueued release could land between a park's row write and
+  // its key write and release the OLD key's wait. No GitHub I/O happens inside the section.
+  const r = await serialSection(() =>
+    data.open().exec(
     `UPDATE pull_requests SET last_review_id = ?, status = 'converging', updated_at = ? WHERE pr_key = ? AND status = 'waiting_review' AND COALESCE(last_review_id, 0) = ? AND ((? IS NULL AND process_key IS NULL) OR CAST(process_key AS TEXT) = ?)${keyGuard}`,
     [reviewId, now(), prKey, sampled.lastReviewId, owner, owner, ...(sampled.waitKey === undefined ? [] : [sampled.waitKey, sampled.waitKey])],
+    ),
   );
   return r.changed > 0;
 }
@@ -3575,12 +3580,15 @@ async function pollReviewWait(data: DataLayer, engine: EngineClient, pr: PullReq
         // ONE conditional write: release only while the row is still parked by the sampled owner on the
         // sampled wait key. Losing it means a re-park replaced the wait -> publish nothing.
         const owner = pr.process_key == null ? null : String(pr.process_key);
-        const released = await data
+        // Queued like every park transaction (#1593 review) so it can never interleave inside one.
+        const released = await serialSection(() =>
+          data
           .open()
           .exec(
             `UPDATE pull_requests SET status = 'converging', updated_at = ? WHERE pr_key = ? AND status = 'waiting_review' AND ((? IS NULL AND process_key IS NULL) OR CAST(process_key AS TEXT) = ?) AND ${WAIT_KEY_HELD_SQL}`,
             [now(), prKey, owner, owner, waitKey, waitKey],
-          );
+          ),
+        );
         if (released.changed === 0) {
           console.log(`[poller] assessment ${trigger} for ${prKey} lost its wait to a re-park -> not released`);
           return "ok";

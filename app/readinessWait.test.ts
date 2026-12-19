@@ -328,3 +328,27 @@ test("#1593 review: a strict owner+stage fence refuses a handoff staged after a 
   assertEquals(await readinessCorrelationKey(data, PR_KEY), PR_KEY);
   assertEquals(rows[0]!.status, "waiting_review");
 });
+
+test("#1593 review: a review release queued behind an in-flight park transaction never releases the replaced key", async () => {
+  const { serialTx } = await import("./serialTx.ts");
+  const { consumeReview } = await import("./service.ts");
+  const rows: Row[] = [{ pr_key: PR_KEY, process_key: "run", status: "waiting_review", last_review_id: 0 }];
+  const { data } = memData(rows);
+  await armReadinessWait(data, PR_KEY, "K1");
+  let openGate!: () => void;
+  const gate = new Promise<void>((r) => {
+    openGate = r;
+  });
+  // A park holding the queue on the shared connection: row write done, key write still pending.
+  const park = serialTx(data.open(), async (q: { exec: (s: string, p: unknown[]) => Promise<unknown> }) => {
+    await gate;
+    await q.exec(`UPDATE "readiness_waits" SET "wait_key" = ? WHERE "pr_key" = ?`, ["K2", PR_KEY]);
+  });
+  const release = consumeReview(data, PR_KEY, { lastReviewId: 0, processKey: "run", waitKey: "K1" }, 9);
+  await new Promise((r) => setTimeout(r, 10));
+  assertEquals(rows[0]!.status, "waiting_review", "the release must not interleave inside the park");
+  openGate();
+  await park;
+  assertEquals(await release, false, "after the park re-armed K2, a K1 release loses");
+  assertEquals(rows[0]!.status, "waiting_review");
+});
