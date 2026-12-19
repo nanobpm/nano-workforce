@@ -126,3 +126,93 @@ test("fetchPrState timeoutMs kills the auxiliary (merge-queue / review-thread) g
     else process.env.NANO_PR_GITHUB_TRANSPORT = oldTransport;
   }
 });
+
+// PR #1307 closer-look (2): the SNAPSHOT path (a rollup-complete snapshot → prStateFromSnapshot) must
+// bound its auxiliary merge-queue / review-thread reads by the shared deadline + signal too.
+test("fetchPrState timeoutMs kills the snapshot path's auxiliary gh child at the deadline", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "nwf-gh-"));
+  const pidFile = join(dir, "pid");
+  const gh = join(dir, "gh");
+  // Every auxiliary `gh api graphql` hangs.
+  writeFileSync(gh, `#!/bin/sh\necho $$ > "${pidFile}"\nexec sleep 30\n`);
+  chmodSync(gh, 0o755);
+  // An injected snapshot transport: rollup-complete, but no merge-queue probe and a capped
+  // review-thread page, so BOTH auxiliary reads are needed.
+  const node = {
+    number: 7, state: "OPEN", mergedAt: null, isDraft: false, headRefOid: "h7", updatedAt: "2026-12-17T00:00:00Z",
+    baseRefName: "main", mergeStateStatus: "BLOCKED", reviewDecision: null, mergeQueueEntry: null,
+    fpThreads: { totalCount: 101 }, reviewThreads: { pageInfo: { hasNextPage: true }, nodes: [] },
+    commits: { nodes: [{ commit: { oid: "h7", statusCheckRollup: { state: "SUCCESS",
+      fpContexts: { checkRunCount: 0, checkRunCountsByState: [], statusContextCount: 0, statusContextCountsByState: [] },
+      contexts: { pageInfo: { hasNextPage: false }, nodes: [] } } } }] },
+  };
+  const post = async (): Promise<{ payload: unknown }> => ({ payload: { data: { repository: { p7: node } } } });
+  const oldPath = process.env.PATH;
+  const oldTransport = process.env.NANO_PR_GITHUB_TRANSPORT;
+  process.env.PATH = `${dir}:${oldPath ?? ""}`;
+  process.env.NANO_PR_GITHUB_TRANSPORT = "gh";
+  try {
+    const { fetchPrState } = await import("./github.ts");
+    await fetchPrState("o/r", 7, "", { fresh: true, post, timeoutMs: 1000, withMergeQueue: true, withReviewThreads: true }).catch(() => null);
+    for (let i = 0; i < 100 && !existsSync(pidFile); i++) await new Promise((r) => setTimeout(r, 20));
+    assert.ok(existsSync(pidFile), "an auxiliary gh read ran on the snapshot path");
+    const pid = Number(readFileSync(pidFile, "utf8").trim());
+    await new Promise((r) => setTimeout(r, 300));
+    let alive = true;
+    try {
+      process.kill(pid, 0);
+    } catch {
+      alive = false;
+    }
+    if (alive) process.kill(pid, "SIGKILL");
+    assert.equal(alive, false, "the snapshot path's auxiliary gh child was killed at the shared deadline");
+  } finally {
+    process.env.PATH = oldPath;
+    if (oldTransport === undefined) delete process.env.NANO_PR_GITHUB_TRANSPORT;
+    else process.env.NANO_PR_GITHUB_TRANSPORT = oldTransport;
+  }
+});
+
+// PR #1307 closer-look (2): the TOKEN path's auxiliary GraphQL reads must be aborted at the shared
+// deadline, not left running after `fetchPrState` rejected.
+test("fetchPrState timeoutMs aborts the token path's auxiliary fetches at the deadline", async () => {
+  const oldTransport = process.env.NANO_PR_GITHUB_TRANSPORT;
+  const oldFetch = globalThis.fetch;
+  process.env.NANO_PR_GITHUB_TRANSPORT = "token";
+  const aux: { aborted: boolean }[] = [];
+  globalThis.fetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const url = String(input instanceof Request ? input.url : input);
+    if (url.endsWith("/graphql")) {
+      const rec = { aborted: false };
+      aux.push(rec);
+      return await new Promise<Response>((_resolve, reject) => {
+        const sig = init?.signal;
+        const hang = setTimeout(() => reject(new Error("aux never aborted")), 10_000);
+        const onAbort = (): void => {
+          rec.aborted = true;
+          clearTimeout(hang);
+          reject(new Error("aborted"));
+        };
+        if (sig?.aborted) onAbort();
+        else sig?.addEventListener("abort", onAbort);
+      });
+    }
+    return new Response(JSON.stringify({ merged: false, merged_at: null, state: "open", mergeable_state: "blocked", draft: false, head: { sha: "abc" }, base: { ref: "main" } }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  };
+  try {
+    const { fetchPrState } = await import("./github.ts");
+    const started = Date.now();
+    await fetchPrState("o/r", 9, "t0k", { fresh: true, timeoutMs: 400, withMergeQueue: true, withReviewThreads: true }).catch(() => null);
+    for (let i = 0; i < 100 && !aux.some((a) => a.aborted); i++) await new Promise((r) => setTimeout(r, 20));
+    assert.ok(aux.length > 0, "an auxiliary GraphQL read ran on the token path");
+    assert.ok(aux.every((a) => a.aborted), "every auxiliary fetch was aborted");
+    assert.ok(Date.now() - started < 3000, "aborted at the shared deadline, not a fresh budget");
+  } finally {
+    globalThis.fetch = oldFetch;
+    if (oldTransport === undefined) delete process.env.NANO_PR_GITHUB_TRANSPORT;
+    else process.env.NANO_PR_GITHUB_TRANSPORT = oldTransport;
+  }
+});

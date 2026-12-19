@@ -92,6 +92,16 @@ function boundGhOpts(bound?: ReadBound): { timeoutMs?: number; signal?: AbortSig
   return out;
 }
 
+/** Map a {@link ReadBound} to a fetch `signal` (the shared abort + the remaining deadline), or `{}`
+ * for an unbounded read — the token-transport twin of {@link boundGhOpts}. */
+function boundFetchOpts(bound?: ReadBound): { signal?: AbortSignal } {
+  const parts: AbortSignal[] = [];
+  if (bound?.deadline !== undefined) parts.push(AbortSignal.timeout(Math.max(1, bound.deadline - Date.now())));
+  if (bound?.signal) parts.push(bound.signal);
+  if (parts.length === 0) return {};
+  return { signal: parts.length === 1 ? parts[0] : AbortSignal.any(parts) };
+}
+
 /** Options every `gh` transport call takes: the REQUIRED call-site label (issue #1345 — no default, so
  * a new reader cannot go unattributed) and an optional kill timeout. */
 export interface GhCallOpts {
@@ -977,6 +987,7 @@ export async function fetchReviewThreads(
       method: "POST",
       headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
       body: JSON.stringify({ query, variables }),
+      ...boundFetchOpts(bound),
     });
     if (!r.ok) throw await githubHttpErrorFrom(r);
     const payload: unknown = await r.json();
@@ -2035,6 +2046,7 @@ export async function fetchMergeQueueMembership(
         method: "POST",
         headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
         body: JSON.stringify({ query, variables: { o: owner, r: name, n: Number(number), b: baseBranch } }),
+        ...boundFetchOpts(bound),
       });
       if (!r.ok) return null;
       // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
@@ -2338,6 +2350,7 @@ export async function prStateFromSnapshot(
   snap: PrSnapshot,
   token: string,
   opts?: { withMergeQueue?: boolean; withReviewThreads?: boolean },
+  bound?: ReadBound,
 ): Promise<PrState | null> {
   const rollup: RollupEntry[] = snap.rollup;
   if (isAmbiguousMergeSignal({ state: snap.state, mergedAt: snap.mergedAt })) return null;
@@ -2348,7 +2361,7 @@ export async function prStateFromSnapshot(
     if (snap.mergeQueueProbed) mergeQueueEntry = snap.mergeQueueEntry;
     else {
       const epoch = prSnapshots.epoch(snap.repo, snap.number);
-      mergeQueueEntry = await fetchMergeQueueMembership(snap.repo, snap.number, snap.baseRefName ?? "", token);
+      mergeQueueEntry = await fetchMergeQueueMembership(snap.repo, snap.number, snap.baseRefName ?? "", token, bound);
       // Cache a definitive probe so later stages reuse it (indeterminate `null` is re-probed).
       if (mergeQueueEntry !== null) prSnapshots.recordMergeQueue(snap, mergeQueueEntry, epoch);
     }
@@ -2357,7 +2370,7 @@ export async function prStateFromSnapshot(
     ? -1
     : snap.unresolvedThreads !== null
       ? snap.unresolvedThreads
-      : await countUnresolvedThreads(snap.repo, snap.number, token, opts); // > one capped page → full paged read
+      : await countUnresolvedThreads(snap.repo, snap.number, token, opts, bound); // > one capped page → full paged read
   return {
     merged,
     state: merged ? "merged" : (snap.state ?? "").toUpperCase() === "CLOSED" ? "closed" : "open",
@@ -2423,13 +2436,13 @@ async function fetchPrStateUnbounded(
     const n = Number(number);
     let snap = opts?.fresh ? null : prSnapshots.get(repo, n, snapshotMaxAgeMs());
     if (snap === null) snap = await fetchPrSnapshot(prSnapshots, opts?.post ?? snapshotGraphqlPost(token, signal), repo, n);
-    if (snap?.rollupComplete) return prStateFromSnapshot(snap, token, opts);
+    if (snap?.rollupComplete) return prStateFromSnapshot(snap, token, opts, { deadline, signal });
     if (opts?.post) return null;
     // PR #1307 review: the paged fallback spends the REMAINING shared budget under the SAME abort
     // signal, so the whole-read deadline kills its gh children too (never a fresh, unaborted budget).
     return fetchPrStateGhPaged(repo, number, token, opts, signal, deadline);
   }
-  return fetchPrStateToken(repo, number, token, opts);
+  return fetchPrStateToken(repo, number, token, opts, signal, deadline);
 }
 
 /** The paged gh read (`gh pr view` + paged event enrichment) — only for a head whose contexts
@@ -2516,12 +2529,17 @@ async function fetchPrStateToken(
   number: number | string,
   token: string,
   opts?: { withMergeQueue?: boolean; withReviewThreads?: boolean; timeoutMs?: number },
+  signal?: AbortSignal,
+  sharedDeadline?: number,
 ): Promise<PrState | null> {
   if (!token) return null;
-  const timeoutMs = opts?.timeoutMs;
+  // PR #1307 closer-look: ONE shared bound (deadline + abort) over the REST read AND its auxiliary
+  // merge-queue / review-thread reads, so none of them outlives `fetchPrState`'s rejection.
+  const deadline = sharedDeadline ?? (opts?.timeoutMs === undefined ? undefined : Date.now() + opts.timeoutMs);
+  const bound: ReadBound = { deadline, signal };
   const r = await githubFetch(`https://api.github.com/repos/${repo}/pulls/${number}`, { site: "github.fetch-pr-state",
     headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
-    ...(timeoutMs === undefined ? {} : { signal: AbortSignal.timeout(timeoutMs) }),
+    ...boundFetchOpts(bound),
   });
   if (!r.ok) throw await githubHttpErrorFrom(r);
   // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
@@ -2539,7 +2557,7 @@ async function fetchPrStateToken(
   if (restView === null) return null;
   const restMerged = isConfirmedMerged(restView);
   const mergeQueueEntry = opts?.withMergeQueue
-    ? await fetchMergeQueueMembership(repo, number, j.base?.ref ?? "", token)
+    ? await fetchMergeQueueMembership(repo, number, j.base?.ref ?? "", token, bound)
     : null;
   return {
     // The single-PR GET returns a `merged` boolean (unlike the list endpoint); normalised to the gh
@@ -2558,7 +2576,7 @@ async function fetchPrStateToken(
     isDraft: !!j.draft,
     headRefOid: j.head?.sha ?? null,
     mergeQueueEntry, // native-queue membership (GraphQL), probed only for block-4 reconciliation
-    unresolvedThreads: await countUnresolvedThreads(repo, number, token, opts),
+    unresolvedThreads: await countUnresolvedThreads(repo, number, token, opts, bound),
   };
 }
 
