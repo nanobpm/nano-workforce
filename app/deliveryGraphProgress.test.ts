@@ -611,6 +611,19 @@ test("fetchFullVariableValue sends the engine auth provider's credential (and no
   assert.deepEqual(seen, ["Bearer s3cret", null]);
 });
 
+test("fullVariableReader re-reads a clipped variable from the poll's explicit engine address and auth", async () => {
+  const { fullVariableReader } = await import("./service.ts");
+  const { staticEngineAuth } = await import("./engineAuth.ts");
+  const seen: { url: string; auth: string | null }[] = [];
+  const fetchImpl: typeof fetch = async (url, init) => {
+    seen.push({ url: String(url), auth: new Headers(init?.headers).get("authorization") });
+    return new Response(JSON.stringify({ value: "full", isTruncated: false }), { status: 200 });
+  };
+  const read = fullVariableReader({ restAddress: "http://engine.example.com/v2/", auth: staticEngineAuth({ Authorization: "Bearer poll" }) }, fetchImpl);
+  assert.equal(await read("9"), "full");
+  assert.deepEqual(seen, [{ url: "http://engine.example.com/v2/variables/9", auth: "Bearer poll" }]);
+});
+
 test("a completed `_lastAttempt` probe result wins over the cancelled probe loop's older result", () => {
   const base = {
     nodes: NODES,

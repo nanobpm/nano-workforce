@@ -8,7 +8,9 @@ import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { ESCALATION_CONTEXT_UNAVAILABLE_QUESTION } from "./humanAssessment.ts";
+import { issueStateCommand } from "./readiness.ts";
 import { pollUserTasks } from "./service.ts";
+import { readinessEscalationQuestion } from "./userTasks.ts";
 
 // biome-ignore lint/suspicious/noExplicitAny: in-memory table double, mirrors featureEscalation.test.ts
 function memData(seed: Record<string, any[]> = {}): { data: DataLayer; stores: Record<string, any[]> } {
@@ -300,8 +302,88 @@ test("pollUserTasks: projects a readiness-escalation-pf preflight task on a feat
   assertEquals(byKey["ut-readiness-pf"].subject_type, "feature");
   assertEquals(byKey["ut-readiness-pf"].subject_key, "o/r#674");
   assertEquals(byKey["ut-readiness-pf"].subject_title, "Ship the widget");
-  assertEquals(byKey["ut-readiness-pf"].question, "waiting on @scope/upstream@1.2.0 · re-checks every 30s");
+  assertEquals(
+    byKey["ut-readiness-pf"].question,
+    readinessEscalationQuestion("waiting on @scope/upstream@1.2.0 · re-checks every 30s", "feature-preflight"),
+  );
+  // Issue #1350: the feature preflight's question names the blocker and what acknowledge means.
+  assertEquals(String(byKey["ut-readiness-pf"].question).includes("Acknowledge = keep waiting"), true);
   assertEquals(byKey["ut-readiness-pf"].form_key, "26");
+});
+
+test("pollUserTasks: a parked feature preflight names its blockers from the instance's live readinessProbes (#1350)", async () => {
+  // The label is derived at park time from the instance's own seeded probes, never persisted on the
+  // run's delivery_label (which would go stale once the preflight exits).
+  const { data, stores } = memData({
+    feature_runs: [{ feature_key: "o/r#1350", status: "running", process_key: "fp-1350", issue_url: "https://github.com/o/r/issues/1350", title: "t", delivery_label: null }],
+  });
+  const base = fakeEngine({ "fp-1350": [{ userTaskKey: "ut-pf-1350", elementId: "readiness-escalation-pf", formKey: "26" }] });
+  const probes = [{ kind: "capability", target: "github-releases:o/up", match: { capabilityRef: "o/up#7", package: "@o/up" } }];
+  const engine = Object.assign(base, {
+    searchVariables: async (q: { name?: string; processInstanceKey?: string }) =>
+      q.name === "readinessProbes" && q.processInstanceKey === "fp-1350"
+        ? [{ name: "readinessProbes", value: JSON.stringify(probes), isTruncated: false }]
+        : [],
+  });
+  await pollUserTasks(data, engine);
+  const row = (stores.user_tasks ?? []).find((r) => r.user_task_key === "ut-pf-1350");
+  assertEquals(String(row?.question).includes("capability o/up#7 in @o/up"), true);
+});
+
+test("pollUserTasks: a parked feature preflight names ONLY the probe that opened the task, read from its own scope (#1350)", async () => {
+  const { data, stores } = memData({
+    feature_runs: [{ feature_key: "o/r#1351", status: "running", process_key: "fp-1351", issue_url: "https://github.com/o/r/issues/1351", title: "t", delivery_label: null }],
+  });
+  const base = fakeEngine({
+    "fp-1351": [
+      { userTaskKey: "ut-a", elementId: "readiness-escalation-pf", formKey: "26" },
+      { userTaskKey: "ut-b", elementId: "readiness-escalation-pf", formKey: "26" },
+    ],
+  });
+  const probe = (n: number) => ({ kind: "command", target: issueStateCommand("o/up", n), onTimeout: "escalate" });
+  const engine = Object.assign(base, {
+    searchElementInstanceWaitStates: async () => [
+      { elementInstanceKey: "ei-a", processInstanceKey: "fp-1351", elementId: "readiness-escalation-pf", waitStateType: "USER_TASK", userTaskKey: "ut-a" },
+      { elementInstanceKey: "ei-b", processInstanceKey: "fp-1351", elementId: "readiness-escalation-pf", waitStateType: "USER_TASK", userTaskKey: "ut-b" },
+    ],
+    searchVariables: async (q: { name?: string; scopeKey?: string }) => {
+      if (q.name === "escalatedProbe" && q.scopeKey === "ei-a") return [{ name: "escalatedProbe", value: JSON.stringify(probe(1)), isTruncated: false }];
+      // ut-b's probe row is clipped by the search: it must be re-read in full by key.
+      if (q.name === "escalatedProbe" && q.scopeKey === "ei-b") return [{ name: "escalatedProbe", value: "{", isTruncated: true, variableKey: "vk-b" }];
+      if (q.name === "readinessProbes") return [{ name: "readinessProbes", value: JSON.stringify([probe(1), probe(2)]), isTruncated: false }];
+      return [];
+    },
+  });
+  const fetched: string[] = [];
+  await pollUserTasks(data, engine, undefined, {
+    fetchFullVariable: async (k) => {
+      fetched.push(k);
+      return k === "vk-b" ? JSON.stringify(probe(2)) : undefined;
+    },
+  });
+  const q = (k: string) => String((stores.user_tasks ?? []).find((r) => r.user_task_key === k)?.question);
+  assertEquals(q("ut-a").includes("waiting on o/up#1"), true);
+  assertEquals(q("ut-a").includes("o/up#2"), false);
+  assertEquals(q("ut-b").includes("waiting on o/up#2"), true);
+  assertEquals(q("ut-b").includes("o/up#1"), false);
+  assertEquals(fetched, ["vk-b"]);
+});
+
+test("pollUserTasks: an unresolvable task probe falls back to the configured prerequisites, read in full when truncated (#1350)", async () => {
+  const { data, stores } = memData({
+    feature_runs: [{ feature_key: "o/r#1352", status: "running", process_key: "fp-1352", issue_url: "https://github.com/o/r/issues/1352", title: "t", delivery_label: null }],
+  });
+  const base = fakeEngine({ "fp-1352": [{ userTaskKey: "ut-c", elementId: "readiness-escalation-pf", formKey: "26" }] });
+  const probes = [{ kind: "capability", target: "github-releases:o/up", match: { capabilityRef: "o/up#7", package: "@o/up" } }];
+  const engine = Object.assign(base, {
+    searchElementInstanceWaitStates: async () => [],
+    searchVariables: async (q: { name?: string }) =>
+      q.name === "readinessProbes" ? [{ name: "readinessProbes", value: "[", isTruncated: true, variableKey: "vk-probes" }] : [],
+  });
+  await pollUserTasks(data, engine, undefined, { fetchFullVariable: async (k) => (k === "vk-probes" ? JSON.stringify(probes) : undefined) });
+  const q = String((stores.user_tasks ?? []).find((r) => r.user_task_key === "ut-c")?.question);
+  assertEquals(q.includes("configured prerequisites:"), true);
+  assertEquals(q.includes("capability o/up#7 in @o/up"), true);
 });
 
 test("pollUserTasks: projects a readiness-escalation wait-gate task on a plan, with the wait-gate label as question (issue #674)", async () => {
@@ -331,7 +413,12 @@ test("pollUserTasks: projects a readiness-escalation wait-gate task on a plan, w
   assertEquals(byKey["ut-readiness"].kind_label, "Readiness escalation");
   assertEquals(byKey["ut-readiness"].subject_type, "plan");
   assertEquals(byKey["ut-readiness"].subject_key, "o/r#700");
-  assertEquals(byKey["ut-readiness"].question, "escalated · still waiting on @scope/producer@2.0.0 after 24h");
+  assertEquals(
+    byKey["ut-readiness"].question,
+    readinessEscalationQuestion("escalated · still waiting on @scope/producer@2.0.0 after 24h", "readiness-gate"),
+  );
+  // A plan readiness-escalation may be a wait-gate or a capability readiness-gate: promise neither (#1350).
+  assertEquals(String(byKey["ut-readiness"].question).includes("keep waiting"), false);
 });
 
 test("pollUserTasks: projects a merge-loop wait-merge-answer escalation into user_tasks as \"PR merge\"", async () => {
@@ -543,7 +630,7 @@ test("pollUserTasks: an instance whose only task is COMPLETED surfaces no row", 
 
 /** A single task as the raw Camunda-8 `/v2/user-tasks/search` reports it — carries `processInstanceKey`
  *  (the typed seam omits it) so the sweep can map a task back to its subject for enrichment. */
-type RawTask = { userTaskKey: string; elementId?: string; processInstanceKey?: string; rootProcessInstanceKey?: string | number | null; state?: string; formKey?: string | number | null };
+type RawTask = { userTaskKey: string; elementId?: string; processInstanceKey?: string; rootProcessInstanceKey?: string | number | null; state?: string; formKey?: string | number | null; elementInstanceKey?: string | number | null };
 
 /** Stub `globalThis.fetch` so `pollUserTasks`' engine-first sweep reads its open tasks from `tasks`.
  *  Honours the `page.from`/`page.limit` pagination the sweep drives, and 404s any other path so a stray
@@ -1840,4 +1927,206 @@ test("pollUserTasks (engine-first): a recovered task whose escalationId is unkno
   }
   const rows = stores.user_tasks ?? [];
   assertEquals(rows.map((r) => [r.subject_key, r.question]), [["o/r#1452", ESCALATION_CONTEXT_UNAVAILABLE_QUESTION]]);
+});
+
+test("pollUserTasks (engine-first): sibling readiness escalations get distinct labels from the sweep's elementInstanceKey even when the gateway rejects the USER_TASK wait-state filter (#1350)", async () => {
+  const { data, stores } = memData({
+    feature_runs: [{ feature_key: "o/r#1353", status: "running", process_key: "fp-1353", issue_url: "https://github.com/o/r/issues/1353", title: "t", delivery_label: null }],
+  });
+  const probe = (n: number) => ({ kind: "command", target: issueStateCommand("o/up", n), onTimeout: "escalate" });
+  let waitStateCalls = 0;
+  const engine = Object.assign(fakeEngine({}), {
+    searchElementInstanceWaitStates: async () => {
+      waitStateCalls++;
+      throw new Error("HTTP 422 — filter.waitStateType did not match");
+    },
+    searchVariables: async (q: { name?: string; scopeKey?: string }) => {
+      if (q.name === "escalatedProbe" && q.scopeKey === "ei-a") return [{ name: "escalatedProbe", value: JSON.stringify(probe(1)), isTruncated: false }];
+      if (q.name === "escalatedProbe" && q.scopeKey === "ei-b") return [{ name: "escalatedProbe", value: JSON.stringify(probe(2)), isTruncated: false }];
+      if (q.name === "readinessProbes") return [{ name: "readinessProbes", value: JSON.stringify([probe(1), probe(2)]), isTruncated: false }];
+      return [];
+    },
+  });
+  const restore = stubUserTaskSearch([
+    { userTaskKey: "ut-a", elementId: "readiness-escalation-pf", processInstanceKey: "fp-1353", state: "CREATED", elementInstanceKey: "ei-a" },
+    { userTaskKey: "ut-b", elementId: "readiness-escalation-pf", processInstanceKey: "fp-1353", state: "CREATED", elementInstanceKey: "ei-b" },
+  ]);
+  try {
+    await pollUserTasks(data, engine, REST);
+  } finally {
+    restore();
+  }
+  const q = (k: string) => String((stores.user_tasks ?? []).find((r) => r.user_task_key === k)?.question);
+  assertEquals(q("ut-a").includes("waiting on o/up#1"), true);
+  assertEquals(q("ut-a").includes("o/up#2"), false);
+  assertEquals(q("ut-b").includes("waiting on o/up#2"), true);
+  assertEquals(q("ut-b").includes("o/up#1"), false);
+  assertEquals(waitStateCalls, 0);
+});
+
+test("pollUserTasks: sibling readiness escalations without an elementInstanceKey share ONE wait-state lookup per instance (#1350)", async () => {
+  const { data, stores } = memData({
+    feature_runs: [{ feature_key: "o/r#1354", status: "running", process_key: "fp-1354", issue_url: "https://github.com/o/r/issues/1354", title: "t", delivery_label: null }],
+  });
+  const base = fakeEngine({
+    "fp-1354": [
+      { userTaskKey: "ut-a", elementId: "readiness-escalation-pf", formKey: "26" },
+      { userTaskKey: "ut-b", elementId: "readiness-escalation-pf", formKey: "26" },
+    ],
+  });
+  const probe = (n: number) => ({ kind: "command", target: issueStateCommand("o/up", n), onTimeout: "escalate" });
+  let waitStateCalls = 0;
+  const engine = Object.assign(base, {
+    searchElementInstanceWaitStates: async () => {
+      waitStateCalls++;
+      return [
+        { elementInstanceKey: "ei-a", processInstanceKey: "fp-1354", elementId: "readiness-escalation-pf", waitStateType: "USER_TASK", userTaskKey: "ut-a" },
+        { elementInstanceKey: "ei-b", processInstanceKey: "fp-1354", elementId: "readiness-escalation-pf", waitStateType: "USER_TASK", userTaskKey: "ut-b" },
+      ];
+    },
+    searchVariables: async (q: { name?: string; scopeKey?: string }) => {
+      if (q.name === "escalatedProbe" && q.scopeKey === "ei-a") return [{ name: "escalatedProbe", value: JSON.stringify(probe(1)), isTruncated: false }];
+      if (q.name === "escalatedProbe" && q.scopeKey === "ei-b") return [{ name: "escalatedProbe", value: JSON.stringify(probe(2)), isTruncated: false }];
+      return [];
+    },
+  });
+  await pollUserTasks(data, engine);
+  const q = (k: string) => String((stores.user_tasks ?? []).find((r) => r.user_task_key === k)?.question);
+  assertEquals(q("ut-a").includes("waiting on o/up#1"), true);
+  assertEquals(q("ut-b").includes("waiting on o/up#2"), true);
+  assertEquals(waitStateCalls, 1);
+});
+
+test("readinessPreflightLabel: same-origin http escalations name each probe's configured position (#1350)", async () => {
+  const { readinessPreflightLabel } = await import("./service.ts");
+  const probes = [
+    { kind: "http", target: "https://example.com/a/secret1", match: { status: 200 } },
+    { kind: "http", target: "https://example.com/b/secret2", match: { status: 200 } },
+  ];
+  const engine = {
+    searchVariables: async (q: { name: string; scopeKey?: string }) => {
+      if (q.name === "escalatedProbe") return [{ name: "escalatedProbe", value: JSON.stringify(q.scopeKey === "ei-a" ? probes[0] : probes[1]) }];
+      if (q.name === "readinessProbes") return [{ name: "readinessProbes", value: JSON.stringify(probes) }];
+      return [];
+    },
+    searchElementInstanceWaitStates: async () => [],
+  };
+  const a = await readinessPreflightLabel(engine as never, "9", "1", async () => undefined, { elementInstanceKey: "ei-a" });
+  const b = await readinessPreflightLabel(engine as never, "9", "2", async () => undefined, { elementInstanceKey: "ei-b" });
+  assertEquals(a, "waiting on https://example.com (probe #1, status 200)");
+  assertEquals(b, "waiting on https://example.com (probe #2, status 200)");
+  assertEquals(`${a}${b}`.includes("secret"), false);
+});
+
+test("readinessPreflightLabel: a hung probe-position lookup still names the known blocker, without a number", async (t) => {
+  const { readinessPreflightLabel } = await import("./service.ts");
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const probe = { kind: "http", target: "https://example.com/x", match: { status: 200 } };
+  const engine = {
+    searchVariables: async (q: { name: string }) => {
+      if (q.name === "escalatedProbe") return [{ name: "escalatedProbe", value: JSON.stringify(probe) }];
+      return new Promise<never>(() => {});
+    },
+    searchElementInstanceWaitStates: async () => [],
+  };
+  const pending = readinessPreflightLabel(engine as never, "9", "1", async () => undefined, { elementInstanceKey: "ei-a" });
+  for (let i = 0; i < 5; i++) await Promise.resolve();
+  t.mock.timers.tick(3_000);
+  assertEquals(await pending, "waiting on https://example.com (status 200)");
+});
+
+test("readinessPreflightLabel: a blank owning instance key does no lookup (never another run's probes)", async () => {
+  const { readinessPreflightLabel } = await import("./service.ts");
+  let calls = 0;
+  const engine = {
+    searchVariables: async () => { calls++; return [{ name: "readinessProbes", value: "[]" }]; },
+    searchElementInstanceWaitStates: async () => { calls++; return []; },
+  };
+  assertEquals(await readinessPreflightLabel(engine as never, "  ", "1", async () => undefined), null);
+  assertEquals(calls, 0);
+});
+
+test("readinessPreflightLabel: sibling tasks share ONE configured-prerequisites lookup per instance", async () => {
+  const { readinessPreflightLabel } = await import("./service.ts");
+  let probeReads = 0;
+  const probes = JSON.stringify([{ kind: "github-check", target: "o/r@main", match: { checkName: "build" } }]);
+  const engine = {
+    searchVariables: async (q: { name: string }) => {
+      if (q.name === "readinessProbes") { probeReads++; return [{ name: "readinessProbes", value: probes }]; }
+      return [];
+    },
+    searchElementInstanceWaitStates: async () => [],
+  };
+  const memo = { waitStates: new Map(), configuredLabels: new Map<string, Promise<string | null>>() };
+  const a = await readinessPreflightLabel(engine as never, "9", "1", async () => undefined, memo);
+  const b = await readinessPreflightLabel(engine as never, "9", "2", async () => undefined, memo);
+  assertEquals(a, b);
+  assertEquals(probeReads, 1);
+});
+
+test("readinessPreflightLabel: a pre-#1350 task (no escalatedProbe) reads its own iteration's `probe`, not the root list", async () => {
+  const { readinessPreflightLabel } = await import("./service.ts");
+  const own = (n: number) => ({ kind: "github-check", target: "o/r@main", match: { checkName: `check-${n}` } });
+  const engine = {
+    searchVariables: async (q: { name: string; userTaskKey?: string }) => {
+      if (q.name === "probe" && q.userTaskKey) return [{ name: "probe", processInstanceKey: "9", value: JSON.stringify(own(Number(q.userTaskKey))) }];
+      if (q.name === "readinessProbes") return [{ name: "readinessProbes", value: JSON.stringify([own(1), own(2)]) }];
+      return [];
+    },
+    searchElementInstanceWaitStates: async () => [],
+  };
+  const a = await readinessPreflightLabel(engine as never, "9", "1", async () => undefined, { elementInstanceKey: "ei-1" });
+  const b = await readinessPreflightLabel(engine as never, "9", "2", async () => undefined, { elementInstanceKey: "ei-2" });
+  assertEquals(a, "waiting on o/r@main (probe #1) (check check-1)");
+  assertEquals(b, "waiting on o/r@main (probe #2) (check check-2)");
+});
+
+test("pollUserTasks: without a REST context a clipped probe is never re-read from the process-wide engine", async () => {
+  const { data, stores } = memData({
+    feature_runs: [{ feature_key: "o/r#1353", status: "running", process_key: "fp-1353", issue_url: "https://github.com/o/r/issues/1353", title: "t", delivery_label: null }],
+  });
+  const base = fakeEngine({ "fp-1353": [{ userTaskKey: "ut-d", elementId: "readiness-escalation-pf", formKey: "26" }] });
+  const engine = Object.assign(base, {
+    searchElementInstanceWaitStates: async () => [{ elementInstanceKey: "ei-d", waitStateType: "USER_TASK", userTaskKey: "ut-d" }],
+    searchVariables: async (q: { name?: string }) =>
+      q.name === "escalatedProbe" ? [{ name: "escalatedProbe", value: "{", isTruncated: true, variableKey: "vk-d" }] : [],
+  });
+  const realFetch = globalThis.fetch;
+  const calls: string[] = [];
+  globalThis.fetch = async (u) => {
+    calls.push(String(u));
+    return new Response("{}", { status: 500 });
+  };
+  try {
+    await pollUserTasks(data, engine);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+  assertEquals(calls.filter((u) => u.includes("vk-d")), []);
+  assertEquals((stores.user_tasks ?? []).some((r) => r.user_task_key === "ut-d"), true);
+});
+
+test("readinessPreflightLabel: redacted command escalations name each probe's configured position (#1350)", async () => {
+  const { readinessPreflightLabel } = await import("./service.ts");
+  const probes = [
+    { kind: "command", target: "curl -H 'Authorization: tok1' x" },
+    { kind: "command", target: "curl -H 'Authorization: tok2' y" },
+  ];
+  let listReads = 0;
+  const engine = {
+    searchVariables: async (q: { name: string; scopeKey?: string }) => {
+      if (q.name === "escalatedProbe") return [{ name: "escalatedProbe", value: JSON.stringify(q.scopeKey === "ei-a" ? probes[0] : probes[1]) }];
+      if (q.name === "readinessProbes") { listReads++; return [{ name: "readinessProbes", value: JSON.stringify(probes) }]; }
+      return [];
+    },
+    searchElementInstanceWaitStates: async () => [],
+  };
+  const memo = { configuredProbes: new Map() };
+  const a = await readinessPreflightLabel(engine as never, "9", "1", async () => undefined, { elementInstanceKey: "ei-a", ...memo });
+  const b = await readinessPreflightLabel(engine as never, "9", "2", async () => undefined, { elementInstanceKey: "ei-b", ...memo });
+  assertEquals(a, "waiting on <redacted> (probe #1)");
+  assertEquals(b, "waiting on <redacted> (probe #2)");
+  assertEquals(`${a}${b}`.includes("tok"), false);
+  // N parked tasks on one instance read the configured list ONCE per poll.
+  assertEquals(listReads, 1);
 });

@@ -26,13 +26,14 @@ import {
   recordAutoResolveEscalationsSource,
   resolveAutoResolveEscalations,
 } from "./autoResolveEscalations.ts";
-import { deriveEffectiveSettings, type EffectiveSettings } from "./effectiveSettings.ts";
+import { blockedOnOf, deriveEffectiveSettings, type EffectiveSettings } from "./effectiveSettings.ts";
 import { freezeFollowUpPolicyOntoPr, recordPriorRunPr } from "./followUpPolicy.ts";
 import { coalesceTitle, fetchIssueLabels, fetchIssueTitle } from "./github.ts";
 import { activeStatusesFor, derivedTrackingTable } from "./instanceTracking.ts";
+import { parseIssue } from "./issueParse.ts";
 import { issueReadCommand } from "./operatorFeedback.ts";
 import { ESCALATION_SLA_TIMEOUT, normalizeBaseBranch, type ParsedIssue, renderBaseBranchBrief } from "./plan.ts";
-import type { ReadinessProbe } from "./readiness.ts";
+import { ISSUE_CONDITIONS, PR_CONDITIONS, parsePrTarget, type ReadinessProbe } from "./readiness.ts";
 import { requireRepoEnvelopeVars, sliceBranchCreate } from "./repoEnvelope.ts";
 import { LOCK_DRAIN_TIMEOUT } from "./repoLock.ts";
 import { admitRepoLock, releaseSettledChildPrCover, wakeLockWaiter } from "./repoLockStore.ts";
@@ -142,6 +143,199 @@ export interface FeatureRun {
   list_bucket: string | null;
   created_at: string;
   updated_at: string;
+}
+
+/** Display-safe shapes for a capability probe's `capabilityRef` / `package`: an issue reference
+ *  (`owner/repo#N`, `repo#N` or `#N`) or an npm package name (`name` / `@scope/name`). An ALLOWLIST of exact
+ *  shapes, not a character class: anything else (a URL, a `user:token@host` credential, free text) is
+ *  dropped rather than echoed into the persisted operator question (fail closed). */
+const SAFE_ISSUE_REF = /^(?:(?:[A-Za-z0-9][A-Za-z0-9-]{0,38}\/)?[A-Za-z0-9._-]{1,100})?#\d{1,10}$/;
+const SAFE_NPM_PACKAGE = /^(?:@[a-z0-9-~][a-z0-9-._~]{0,100}\/)?[a-z0-9-~][a-z0-9-._~]{0,100}$/;
+export function displaySafeCapabilityToken(v: unknown): string | null {
+  if (typeof v !== "string") return null;
+  const t = v.trim();
+  return SAFE_ISSUE_REF.test(t) || SAFE_NPM_PACKAGE.test(t) ? t : null;
+}
+
+/** Pure: the "waiting on …" clause naming the real blockers a readiness-gated (`blockedOn`/`readiness`)
+ *  preflight parks on (issue #1350), so the readiness escalation question names them instead of a generic
+ *  fallback. STATE-NEUTRAL: it is derived from the configured probes, not from an observation, so it never
+ *  claims a blocker is still open. A capability probe (`blockedOn` + `consumerPackage`) also names the
+ *  awaited capability ref and package, so two blockers in one repository stay distinguishable.
+ *  `null` for an ungated run. */
+export function readinessWaitLabel(
+  probes: readonly unknown[] | null | undefined,
+  /** `"configured"` when the probes are the run's whole configured list rather than the one probe that
+   *  timed out: the clause then names them as configured prerequisites, not as current blockers. */
+  mode: "blocker" | "configured" = "blocker",
+  /** The single probe's 1-based position in the run's configured list, when the caller knows it. With
+   *  more than one probe, each probe's own list position is used instead. Unknown → no `probe #N`. */
+  position?: number | null,
+): string | null {
+  if (!Array.isArray(probes) || probes.length === 0) return null;
+  const knownPosition = typeof position === "number" && Number.isInteger(position) && position > 0 ? position : null;
+  const shownOf = probes.map((p) => {
+    const [raw] = blockedOnOf([p]) ?? [];
+    if (raw === undefined) return null;
+    const http = httpTargetForDisplay(p);
+    const shown = http ?? displaySafeProbeTarget(p, raw);
+    const detail = capabilityDetail(p) + checkNameDetail(p) + npmVersionDetail(p) + prConditionDetail(p) + issueConditionDetail(p);
+    return { http, shown, detail };
+  });
+  // Probes collide when their WHOLE rendered clause (target + details) is identical.
+  const counts = new Map<string, number>();
+  for (const v of shownOf) if (v) counts.set(v.shown + v.detail, (counts.get(v.shown + v.detail) ?? 0) + 1);
+  const parts: string[] = [];
+  for (const [i, p] of probes.entries()) {
+    const v = shownOf[i];
+    if (!v) continue;
+    const { http, shown, detail } = v;
+    // An http target shows only its origin and a redacted target shows nothing, and different probe kinds
+    // can share one display (an issue and an epic probe on `o/r#7`), so such probes would read identically:
+    // name the probe by its 1-based position in the configured list (when known) and, for http, its
+    // expected status. A lone blocker whose position the caller resolved is always numbered, since a
+    // sibling task may show the same label. A lone probe of unknown position omits the number.
+    const pos = probes.length > 1 ? i + 1 : knownPosition;
+    const needsTags = http !== null || shown === "<redacted>" || (counts.get(shown + detail) ?? 0) > 1 || (probes.length === 1 && knownPosition !== null);
+    const tags = needsTags ? [pos === null ? "" : `probe #${pos}`, httpStatusDetail(p)].filter((t) => t !== "") : [];
+    const base = tags.length === 0 ? shown : `${shown} (${tags.join(", ")})`;
+    parts.push(base + detail);
+  }
+  if (parts.length === 0) return null;
+  return mode === "configured" ? `configured prerequisites: ${parts.join(", ")}` : `waiting on ${parts.join(", ")}`;
+}
+
+/** A non-http probe target's display form: an ALLOWLIST of validated shapes, never a sanitised URL (a
+ *  URL path or query can carry a credential). A `pr`/`issue`/`epic` reference (or GitHub URL) is shown as
+ *  its canonical `owner/repo#N`; otherwise only a plain token — an npm spec (`@scope/name@tag`), an
+ *  `owner/repo[@ref]` handle, an issue ref, or `github-releases:owner/repo` — passes. Anything else
+ *  (any `//`, other `:` schemes, spaces) is `<redacted>` (fail closed). */
+const SAFE_PROBE_TOKEN = /^(?:github-releases:)?[A-Za-z0-9@._~#+-][A-Za-z0-9@._~#+/-]{0,199}$/;
+const SAFE_CANONICAL_REF = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9._-]{1,100}#\d{1,10}$/;
+function displaySafeProbeTarget(p: unknown, shown: string): string {
+  if (shown === "<redacted>") return shown;
+  const kind = typeof p === "object" && p !== null ? String(Reflect.get(p, "kind") ?? "").trim() : "";
+  if (kind === "pr" || kind === "issue" || kind === "epic") {
+    // An issue probe accepts `/issues/N` URLs (parseIssue); pr/epic use the PR-target grammar. Either way
+    // the canonical ref is re-validated against the display allowlist: the parsers check structure, not
+    // the owner/repo characters, so a malformed ref fails closed rather than reaching the question.
+    const parsed = kind === "issue" ? parseIssue(shown) : parsePrTarget(shown);
+    if (parsed) {
+      const canonical = `${parsed.repo}#${parsed.number}`;
+      return SAFE_CANONICAL_REF.test(canonical) ? canonical : "<redacted>";
+    }
+  }
+  return SAFE_PROBE_TOKEN.test(shown) && !shown.includes("//") ? shown : "<redacted>";
+}
+
+/** An `http` probe's target, PARSED as an http(s) URL and reduced to its origin `scheme://host[:port]` (userinfo,
+ *  path, query and fragment dropped — a path segment can carry a credential). A target that does not parse as an http(s) URL is `<redacted>` (fail
+ *  closed), so a noncanonical credential-bearing target never reaches the persisted question. `null` for
+ *  any other kind (the canonical {@link blockedOnOf} rendering applies). */
+function httpTargetForDisplay(p: unknown): string | null {
+  if (typeof p !== "object" || p === null) return null;
+  const kind: unknown = Reflect.get(p, "kind");
+  if (typeof kind !== "string" || kind.trim() !== "http") return null;
+  const target: unknown = Reflect.get(p, "target");
+  if (typeof target !== "string") return "<redacted>";
+  try {
+    const u = new URL(target.trim());
+    if (u.protocol !== "http:" && u.protocol !== "https:") return "<redacted>";
+    return u.origin;
+  } catch {
+    return "<redacted>";
+  }
+}
+
+/** An `http` probe's configured `match.status` as `, status N` when it is an integer HTTP status code. */
+function httpStatusDetail(p: unknown): string {
+  if (typeof p !== "object" || p === null) return "";
+  const match: unknown = Reflect.get(p, "match");
+  if (typeof match !== "object" || match === null) return "";
+  const status: unknown = Reflect.get(match, "status");
+  return typeof status === "number" && Number.isInteger(status) && status >= 100 && status <= 599 ? `status ${status}` : "";
+}
+
+/** A display-safe exact version (semver-ish: digits, dots, prerelease/build words), bounded length. */
+const SAFE_VERSION = /^v?\d{1,9}(?:\.\d{1,9}){0,3}(?:-[0-9A-Za-z.-]{1,64})?(?:\+[0-9A-Za-z.-]{1,64})?$/;
+
+/** An `npm` probe's expected `match.version`, so two probes on one tag requiring different exact versions
+ *  stay distinguishable. Only a {@link SAFE_VERSION} value is echoed (fail closed). */
+function npmVersionDetail(p: unknown): string {
+  if (typeof p !== "object" || p === null) return "";
+  const kind: unknown = Reflect.get(p, "kind");
+  const match: unknown = Reflect.get(p, "match");
+  if (typeof kind !== "string" || kind.trim() !== "npm" || typeof match !== "object" || match === null) return "";
+  const want: unknown = Reflect.get(match, "version");
+  const t = typeof want === "string" ? want.trim() : "";
+  return SAFE_VERSION.test(t) ? ` (version ${t})` : "";
+}
+
+/** The GitHub check-run conclusions a `github-check` probe may await; only these are echoed. */
+const CHECK_CONCLUSIONS = ["success", "failure", "neutral", "cancelled", "skipped", "timed_out", "action_required", "stale"] as const;
+
+/** A `pr` probe's validated `match.prState` condition, phrased as what the gate awaits (never as the PR's
+ *  observed state), so two probes on one PR waiting on different conditions stay distinguishable. Only a
+ *  known {@link PR_CONDITIONS} value is echoed (fail closed). */
+function prConditionDetail(p: unknown): string {
+  if (typeof p !== "object" || p === null) return "";
+  const kind: unknown = Reflect.get(p, "kind");
+  const match: unknown = Reflect.get(p, "match");
+  if (typeof kind !== "string" || kind.trim() !== "pr" || typeof match !== "object" || match === null) return "";
+  const want: unknown = Reflect.get(match, "prState");
+  const t = typeof want === "string" ? want.trim() : "";
+  if (!PR_CONDITIONS.some((c) => c === t)) return "";
+  // `released` is checked per `match.package`: name it (allowlisted npm name only) so two probes awaiting
+  // different packages from one PR stay distinguishable.
+  const pkg: unknown = Reflect.get(match, "package");
+  const pkgName = t === "released" && typeof pkg === "string" && SAFE_NPM_PACKAGE.test(pkg.trim()) ? pkg.trim() : "";
+  return pkgName === "" ? ` (awaiting ${t})` : ` (awaiting ${t} of ${pkgName})`;
+}
+
+/** An `issue` probe's validated `match.issueState` condition (what the gate awaits), so two probes on one
+ *  issue waiting on different conditions stay distinguishable. Only a known {@link ISSUE_CONDITIONS} value
+ *  is echoed (fail closed). */
+function issueConditionDetail(p: unknown): string {
+  if (typeof p !== "object" || p === null) return "";
+  const kind: unknown = Reflect.get(p, "kind");
+  const match: unknown = Reflect.get(p, "match");
+  if (typeof kind !== "string" || kind.trim() !== "issue" || typeof match !== "object" || match === null) return "";
+  const want: unknown = Reflect.get(match, "issueState");
+  const t = typeof want === "string" ? want.trim() : "";
+  return ISSUE_CONDITIONS.some((c) => c === t) ? ` (awaiting ${t})` : "";
+}
+
+/** Display-safe GitHub check name: printable words, spaces and common punctuation (incl. `+`) only, segments optionally joined by the
+ *  spaced workflow separator ` / ` (e.g. `CI / build`), no `@`/`:` and no bare `/` (so no URL or
+ *  `user:token@host` credential), bounded length. Anything else is dropped (fail closed). */
+const SAFE_CHECK_NAME = /^(?=.{1,200}$)[A-Za-z0-9][A-Za-z0-9 ._+()[\]-]{0,99}(?: \/ [A-Za-z0-9][A-Za-z0-9 ._+()[\]-]{0,99})*$/;
+
+/** A `github-check` probe's `match.checkName`, so two probes on one ref waiting on different checks stay
+ *  distinguishable in the escalation question. */
+function checkNameDetail(p: unknown): string {
+  if (typeof p !== "object" || p === null) return "";
+  const kind: unknown = Reflect.get(p, "kind");
+  const match: unknown = Reflect.get(p, "match");
+  if (typeof kind !== "string" || kind.trim() !== "github-check" || typeof match !== "object" || match === null) return "";
+  const name: unknown = Reflect.get(match, "checkName");
+  const t = typeof name === "string" ? name.trim() : "";
+  const want: unknown = Reflect.get(match, "conclusion");
+  const c = typeof want === "string" ? want.trim() : "";
+  const concl = c !== "success" && CHECK_CONCLUSIONS.some((k) => k === c) ? ` (awaiting ${c})` : "";
+  return (SAFE_CHECK_NAME.test(t) ? ` (check ${t})` : "") + concl;
+}
+
+function capabilityDetail(p: unknown): string {
+  if (typeof p !== "object" || p === null) return "";
+  const kind: unknown = Reflect.get(p, "kind");
+  const match: unknown = Reflect.get(p, "match");
+  if (typeof kind !== "string" || kind.trim() !== "capability" || typeof match !== "object" || match === null) return "";
+  const ref: unknown = Reflect.get(match, "capabilityRef");
+  const pkg: unknown = Reflect.get(match, "package");
+  const r = displaySafeCapabilityToken(ref);
+  const k = displaySafeCapabilityToken(pkg);
+  if (!r && !k) return "";
+  return ` (${[r ? `capability ${r}` : null, k ? `in ${k}` : null].filter((x) => x !== null).join(" ")})`;
 }
 
 export const FEATURE_RUN_STATUSES = [
