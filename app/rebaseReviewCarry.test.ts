@@ -219,4 +219,11 @@ test("#1535: the hidden marker keys the comment per head and survives an edited 
   assertEquals(isRebaseDecisionComment(rebaseScopedComment(SCOPED), other), false);
   // a legacy pre-marker comment still reconciles on its visible headline
   assertEquals(isRebaseDecisionComment(rebaseDecisionHeadline(SCOPED), SCOPED), true);
+  // a MARKED comment for a different full head sharing the 7-char prefix (same visible headline)
+  // must not reconcile via the legacy headline fallback
+  const samePrefix = { ...SCOPED, head: `${"b".repeat(7)}${"d".repeat(33)}` };
+  assertEquals(rebaseDecisionHeadline(samePrefix), rebaseDecisionHeadline(SCOPED));
+  assertEquals(isRebaseDecisionComment(rebaseScopedComment(SCOPED), samePrefix), false);
+  const samePrefixCarried = { kind: "carried" as const, from: SCOPED.from, head: samePrefix.head };
+  assertEquals(isRebaseDecisionComment(rebaseCarriedComment({ from: SCOPED.from, head: SCOPED.head }), samePrefixCarried), false);
 });

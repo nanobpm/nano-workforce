@@ -118,9 +118,13 @@ export function rebaseDecisionHeadline(d: Exclude<RebaseReviewDecision, { kind: 
 }
 
 /** Pure: whether `body` is this decision's timeline comment for this exact head — by hidden marker,
- * or (legacy, pre-marker comments) by a visible first line equal to the headline. */
+ * or (legacy, pre-marker comments ONLY) by a visible first line equal to the headline. A marked comment
+ * never matches on its headline: the headline keys heads by a 7-char prefix, so a marked comment for a
+ * different full head sharing that prefix would otherwise reconcile this head falsely. */
 export function isRebaseDecisionComment(body: string, d: Exclude<RebaseReviewDecision, { kind: "none" }>): boolean {
-  return body.includes(rebaseDecisionMarker(d)) || body.split("\n", 1)[0].trim() === rebaseDecisionHeadline(d);
+  if (body.includes(rebaseDecisionMarker(d))) return true;
+  if (body.includes("<!-- nwf:rebase-review ")) return false;
+  return body.split("\n", 1)[0].trim() === rebaseDecisionHeadline(d);
 }
 
 /** The audit table surface the recorder needs (the `merges` table). */
