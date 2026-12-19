@@ -12,7 +12,7 @@ import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
-import { bootTestApp } from "@nanobpm/urban-testkit";
+import { bootPreMigrated } from "#test-boot";
 import { taskCompletions } from "../../app/agentCompletion.ts";
 import { recordAgentJobObservation } from "../../app/agentActivationLedger.ts";
 import { claimEscalations, escalationAutoResolutions, LOOP_GUARD_MAX_RESOLUTIONS, recordResolution } from "../../app/escalationSteward.ts";
@@ -53,7 +53,7 @@ async function run(
   opts: { openFails?: boolean; expectError?: RegExp; canceled?: readonly string[]; lagging?: readonly string[]; completeFails?: boolean } = {},
 ): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "nwf-steward-rec-"));
-  const app = await bootTestApp(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
+  const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
   const completed: { userTaskKey: string; variables: Record<string, unknown> }[] = [];
   try {
     await seed(app.db);
@@ -715,7 +715,7 @@ test("record worker: a service-job RETRY after the engine completion landed reco
   // (issue #889 review). The retry must detect the prior agent-attributed completion and finalise the
   // ORIGINAL decision idempotently.
   const dir = mkdtempSync(join(tmpdir(), "nwf-steward-rec-retry-"));
-  const app = await bootTestApp(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
+  const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
   try {
     // Claim UT-1 for THIS steward run.
     await claimEscalations(app.db, [taskRow({})], "PI-STEWARD");

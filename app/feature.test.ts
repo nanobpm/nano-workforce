@@ -9,7 +9,7 @@ import { after, test } from "node:test";
 import { assertEquals, assertRejects } from "#test-assert";
 import { AGENT_SLA_TIMEOUT } from "./agentSla.ts";
 import { withTrackingViews } from "../test/trackingViews.ts";
-import { FEATURE_PROCESS_ID, FEATURE_TERMINAL_STATUSES, featureTaskId, foldCompletedFeatureRun, startFeature } from "./feature.ts";
+import { adoptAutoResolveOnLiveFeatureRun, FEATURE_PROCESS_ID, FEATURE_TERMINAL_STATUSES, featureTaskId, foldCompletedFeatureRun, promoteLiveFeatureAutoResolveSource, startFeature } from "./feature.ts";
 
 // `startFeature` now fetches the issue title (issue #248) via the GitHub transport. Force the token
 // transport with no token so the fetch is a hermetic no-op (returns null) — no `gh` subprocess, no
@@ -76,6 +76,45 @@ function memData(stores: Record<string, { rows: any[]; key: string }>) {
           return Promise.resolve({ changed: 1 });
         }
         if (/"repo_locks"/.test(sql)) return Promise.resolve({ changed: 0 });
+        // Atomic steward-opt-in CAS (PR #1371 review): incarnation + flag<>1 (+ default-source) guards.
+        if (/^UPDATE "feature_runs" SET "auto_resolve_escalations" = 1, "updated_at" = \? WHERE "feature_key" = \? AND "process_key" = \? AND "auto_resolve_escalations" <> 1/.test(sql)) {
+          const [updated_at, feature_key, process_key, subject] = params;
+          const needsDefault = /"source" = 'default'/.test(sql);
+          const srcRow = (stores.auto_resolve_escalations_sources?.rows ?? []).find((r) => r.subject_key === subject);
+          if (needsDefault && srcRow?.source !== "default") return Promise.resolve({ changed: 0 });
+          let changed = 0;
+          for (const r of stores.feature_runs?.rows ?? []) {
+            if (r.feature_key === feature_key && r.process_key === process_key && r.auto_resolve_escalations !== 1) {
+              r.auto_resolve_escalations = 1;
+              r.updated_at = updated_at;
+              changed += 1;
+            }
+          }
+          return Promise.resolve({ changed });
+        }
+        if (/^UPDATE "auto_resolve_escalations_sources" SET "source" = 'explicit'/.test(sql)) {
+          const [updated_at, subject_key, feature_key, process_key, flag] = params;
+          const live = (stores.feature_runs?.rows ?? []).some(
+            (r) => r.feature_key === feature_key && r.process_key === process_key && (r.auto_resolve_escalations ?? 0) === flag,
+          );
+          const hit = (stores.auto_resolve_escalations_sources?.rows ?? []).find((r) => r.subject_key === subject_key && r.source === "default");
+          if (!live || !hit) return Promise.resolve({ changed: 0 });
+          Object.assign(hit, { source: "explicit", updated_at });
+          return Promise.resolve({ changed: 1 });
+        }
+        // Incarnation-guarded source upsert (PR #1371 review): honours the EXISTS(process_key) guard.
+        if (/^INSERT INTO "auto_resolve_escalations_sources"/.test(sql)) {
+          const [subject_key, source, updated_at, feature_key, process_key] = params;
+          if (!(stores.feature_runs?.rows ?? []).some((r) => r.feature_key === feature_key && r.process_key === process_key)) {
+            return Promise.resolve({ changed: 0 });
+          }
+          stores.auto_resolve_escalations_sources ??= { rows: [], key: "subject_key" };
+          const rows = stores.auto_resolve_escalations_sources.rows;
+          const hit = rows.find((r) => r.subject_key === subject_key);
+          if (hit) Object.assign(hit, { source, updated_at });
+          else rows.push({ subject_key, source, updated_at });
+          return Promise.resolve({ changed: 1 });
+        }
         if (!/UPDATE "feature_runs" SET .* WHERE "feature_key" = \? AND "process_key" = \? AND "status" = \?/.test(sql)) {
           throw new Error(`memData.exec: unhandled sql: ${sql}`);
         }
@@ -164,6 +203,184 @@ test("startFeature: humanApproval is persisted as 0/1 and seeded onto the instan
     await startFeature(memData(stores), engine, PARSED, "main", true, true, null, {}, humanApproval);
     assertEquals(stores.feature_runs.rows[0].human_approval, humanApproval ? 1 : 0);
     assertEquals(vars.humanApproval, humanApproval);
+  }
+});
+
+// Issue #1357: NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT is the project default for an absent opt-in; an
+// explicit value (true OR false) wins, and the seeded source label says which applied.
+test("startFeature: an absent opt-in takes NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT; explicit false still opts out (issue #1357)", async () => {
+  const prev = process.env.NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT;
+  process.env.NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT = "true";
+  try {
+    for (const [arg, value, source] of [[undefined, true, "default"], [false, false, "explicit"], [true, true, "explicit"]] as const) {
+      const stores = { feature_runs: { rows: [] as any[], key: "feature_key" } };
+      let vars: any = null;
+      const engine = {
+        createInstance: (req: any) => {
+          vars = req.variables;
+          return Promise.resolve({ processInstanceKey: "PI-1" });
+        },
+      } as any;
+      const r: any = await startFeature(memData(stores), engine, PARSED, "main", true, true, null, {}, false, arg);
+      assertEquals(stores.feature_runs.rows[0].auto_resolve_escalations, value ? 1 : 0);
+      assertEquals(vars.autoResolveEscalations, value);
+      assertEquals(vars.autoResolveEscalationsSource, source);
+      assertEquals(r.effective.autoResolveEscalations, value);
+      assertEquals(r.effective.autoResolveEscalationsSource, source);
+    }
+  } finally {
+    if (prev === undefined) delete process.env.NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT;
+    else process.env.NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT = prev;
+  }
+});
+
+test("startFeature: an explicit opt-in adopted onto a LIVE run sets the subject-row flag; the project default does too, but never over an explicit opt-out (issue #1357)", async () => {
+  const prev = process.env.NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT;
+  process.env.NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT = "true";
+  try {
+    // `recorded` = the live run's persisted opt-in source (PR #1371 review): a default-derived opt-in
+    // widens only a run whose 0 itself came from the default — never an explicit opt-out, nor a run with
+    // no recorded source (fail closed).
+    for (const [arg, recorded, expected] of [
+      [undefined, "default", 1],
+      [undefined, "explicit", 0],
+      [undefined, null, 0],
+      [false, "default", 0],
+      [true, "explicit", 1],
+      [true, null, 1],
+    ] as const) {
+      const stores: Record<string, { rows: any[]; key: string }> = {
+        feature_runs: {
+          rows: [{ feature_key: "owner/repo#42", status: "running", process_key: "PI-LIVE", auto_resolve_escalations: 0 }],
+          key: "feature_key",
+        },
+        auto_resolve_escalations_sources: {
+          rows: recorded == null ? [] : [{ subject_key: "feature:owner/repo#42", source: recorded, updated_at: "t" }],
+          key: "subject_key",
+        },
+      };
+      let created = 0;
+      const engine = { createInstance: () => { created += 1; return Promise.resolve({ processInstanceKey: "PI-NEW" }); } } as any;
+      const r = await startFeature(memData(stores), engine, PARSED, "main", false, false, null, {}, false, arg);
+      assertEquals(r.outcome, "already-active");
+      assertEquals(created, 0);
+      assertEquals(stores.feature_runs.rows[0].auto_resolve_escalations, expected, `arg=${arg} recorded=${recorded}`);
+    }
+  } finally {
+    if (prev === undefined) delete process.env.NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT;
+    else process.env.NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT = prev;
+  }
+});
+
+// PR #1371 steward review: an explicit opt-out is recorded with provenance and every later retry that
+// omits the field READS it — the project default never re-defaults it, across any number of retries.
+test("startFeature: an explicit steward opt-out survives two later retries that omit the field (PR #1371)", async () => {
+  const prev = process.env.NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT;
+  process.env.NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT = "true";
+  try {
+    const stores: Record<string, { rows: any[]; key: string }> = { feature_runs: { rows: [], key: "feature_key" }, auto_resolve_escalations_sources: { rows: [], key: "subject_key" } };
+    let n = 0;
+    let vars: any = null;
+    const engine = { createInstance: (req: any) => { n += 1; vars = req.variables; return Promise.resolve({ processInstanceKey: `PI-${n}` }); } } as any;
+    const first = await startFeature(memData(stores), engine, PARSED, "main", false, false, null, {}, false, false);
+    assertEquals(first.outcome, "started");
+    assertEquals(stores.auto_resolve_escalations_sources.rows[0].source, "explicit");
+    for (let retry = 1; retry <= 2; retry++) {
+      stores.feature_runs.rows[0].derived_status = "abandoned"; // the prior incarnation ended
+      const r: any = await startFeature(memData(stores), engine, PARSED, "main", false, false);
+      assertEquals(r.outcome, "started", `retry ${retry}`);
+      assertEquals(stores.feature_runs.rows[0].auto_resolve_escalations, 0, `retry ${retry}`);
+      assertEquals(vars.autoResolveEscalations, false, `retry ${retry}`);
+      assertEquals(vars.autoResolveEscalationsSource, "explicit", `retry ${retry}`);
+      assertEquals(stores.auto_resolve_escalations_sources.rows[0].source, "explicit", `retry ${retry}`);
+    }
+    assertEquals(n, 3);
+  } finally {
+    if (prev === undefined) delete process.env.NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT;
+    else process.env.NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT = prev;
+  }
+});
+
+// PR #1371 review: a SAME-value explicit request onto a live default-derived run changes no flag but must
+// persist `explicit` provenance, so a later omitted-field retry under a changed default inherits it.
+test("startFeature: a same-value explicit request on a live default-derived run records explicit provenance (PR #1371)", async () => {
+  const prev = process.env.NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT;
+  try {
+    for (const [flag, arg, envDefault] of [
+      [0, false, "false"],
+      [1, true, "true"],
+    ] as const) {
+      process.env.NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT = envDefault;
+      const stores: Record<string, { rows: any[]; key: string }> = {
+        feature_runs: { rows: [{ feature_key: "owner/repo#42", status: "running", process_key: "PI-LIVE", auto_resolve_escalations: flag }], key: "feature_key" },
+        auto_resolve_escalations_sources: { rows: [{ subject_key: "feature:owner/repo#42", source: "default", updated_at: "t" }], key: "subject_key" },
+      };
+      const engine = { createInstance: () => Promise.resolve({ processInstanceKey: "PI-NEW" }) } as any;
+      const r = await startFeature(memData(stores), engine, PARSED, "main", false, false, null, {}, false, arg);
+      assertEquals(r.outcome, "already-active");
+      assertEquals(stores.feature_runs.rows[0].auto_resolve_escalations, flag, `arg=${arg}`);
+      assertEquals(stores.auto_resolve_escalations_sources.rows[0].source, "explicit", `arg=${arg}`);
+    }
+  } finally {
+    if (prev === undefined) delete process.env.NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT;
+    else process.env.NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT = prev;
+  }
+});
+
+test("adoptAutoResolveOnLiveFeatureRun: never touches a replacement incarnation (PR #1371 review)", async () => {
+  const stores: any = {
+    feature_runs: { rows: [{ feature_key: "owner/repo#42", status: "running", process_key: "PI-NEW", auto_resolve_escalations: 0 }], key: "feature_key" },
+    auto_resolve_escalations_sources: { rows: [{ subject_key: "feature:owner/repo#42", source: "default", updated_at: "t0" }], key: "subject_key" },
+  };
+  assertEquals(await adoptAutoResolveOnLiveFeatureRun(memData(stores), "owner/repo#42", "PI-OLD", "default"), false);
+  assertEquals(await adoptAutoResolveOnLiveFeatureRun(memData(stores), "owner/repo#42", "PI-OLD", "explicit"), false);
+  assertEquals(await adoptAutoResolveOnLiveFeatureRun(memData(stores), "owner/repo#42", "", "default"), false);
+  assertEquals(stores.feature_runs.rows[0].auto_resolve_escalations, 0);
+  assertEquals(stores.auto_resolve_escalations_sources.rows[0].source, "default");
+  assertEquals(await adoptAutoResolveOnLiveFeatureRun(memData(stores), "owner/repo#42", "PI-NEW", "default"), true);
+  assertEquals(stores.feature_runs.rows[0].auto_resolve_escalations, 1);
+  assertEquals(stores.auto_resolve_escalations_sources.rows[0].source, "default");
+});
+
+/** A live `0/default` run, the shared starting point for the concurrent-request interleavings. */
+function liveDefaultOff(): any {
+  return {
+    feature_runs: { rows: [{ feature_key: "owner/repo#42", status: "running", process_key: "PI-1", auto_resolve_escalations: 0 }], key: "feature_key" },
+    auto_resolve_escalations_sources: { rows: [{ subject_key: "feature:owner/repo#42", source: "default", updated_at: "t0" }], key: "subject_key" },
+  };
+}
+
+test("live feature steward opt-in: an explicit opt-out landing before a stale default adoption wins (PR #1371 review)", async () => {
+  const stores = liveDefaultOff();
+  // Both requests read 0/default; the explicit-false promotion commits first.
+  assertEquals(await promoteLiveFeatureAutoResolveSource(memData(stores), "owner/repo#42", "PI-1", false), true);
+  assertEquals(await adoptAutoResolveOnLiveFeatureRun(memData(stores), "owner/repo#42", "PI-1", "default"), false);
+  assertEquals(stores.feature_runs.rows[0].auto_resolve_escalations, 0);
+  assertEquals(stores.auto_resolve_escalations_sources.rows[0].source, "explicit");
+});
+
+test("live feature steward opt-in: a default adoption landing first makes the stale explicit-false promotion a no-op (PR #1371 review)", async () => {
+  const stores = liveDefaultOff();
+  assertEquals(await adoptAutoResolveOnLiveFeatureRun(memData(stores), "owner/repo#42", "PI-1", "default"), true);
+  assertEquals(await promoteLiveFeatureAutoResolveSource(memData(stores), "owner/repo#42", "PI-1", false), false);
+  assertEquals(stores.feature_runs.rows[0].auto_resolve_escalations, 1);
+  assertEquals(stores.auto_resolve_escalations_sources.rows[0].source, "default");
+});
+
+test("live feature steward opt-in: a stale default adoption never overwrites an explicit-true provenance (PR #1371 review)", async () => {
+  for (const order of ["explicit-first", "default-first"]) {
+    const stores = liveDefaultOff();
+    const explicit = () => adoptAutoResolveOnLiveFeatureRun(memData(stores), "owner/repo#42", "PI-1", "explicit");
+    const deflt = () => adoptAutoResolveOnLiveFeatureRun(memData(stores), "owner/repo#42", "PI-1", "default");
+    if (order === "explicit-first") {
+      await explicit();
+      assertEquals(await deflt(), false, order);
+    } else {
+      await deflt();
+      await explicit();
+    }
+    assertEquals(stores.feature_runs.rows[0].auto_resolve_escalations, 1, order);
+    assertEquals(stores.auto_resolve_escalations_sources.rows[0].source, "explicit", order);
   }
 });
 
@@ -744,6 +961,7 @@ test("startFeature: `effective` echoes exactly the seeded variables (issue #1059
     blockedOn: null,
     readiness: null,
     autoResolveEscalations: vars.autoResolveEscalations,
+    autoResolveEscalationsSource: "explicit",
     customInstructions: { present: true, length: vars.customInstructions.length },
     baseBranch: vars.baseBranch,
     agentSla: { timeout: vars.agentSlaTimeout, source: vars.agentSlaSource },

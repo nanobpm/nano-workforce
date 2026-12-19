@@ -16,6 +16,7 @@
 import { InvalidAgentSlaOverrideError, type ResolvedAgentSla, resolveRunAgentSla } from "../app/agentSla.ts";
 import { withProcessInstanceKey } from "../app/apiShape.ts";
 import { autoAcceptPolicyLockKey, clearAutoAcceptPolicy, parseAutoAcceptAfterRounds, readAutoAcceptPolicy, setAutoAcceptPolicy, withKeyLock } from "../app/autoAccept.ts";
+import { explicitAutoResolveEscalations } from "../app/autoResolveEscalations.ts";
 import { type AdoptionRequest, adoptedEffectiveSettings, customInstructionsWarnings, maxRoundsClampWarnings, reconcileAdoption } from "../app/effectiveSettings.ts";
 import { clearFollowUpPolicy, parseFollowUpPolicy, setFollowUpPolicy } from "../app/followUps.ts";
 import { fetchIssueLabels } from "../app/github.ts";
@@ -64,7 +65,8 @@ export default defineOperation("startConvergenceLoop", async ({ body }, app) => 
   const autoMerge = hasAutoMerge ? body.autoMerge : body.convergeOnly === true ? false : undefined;
   // Opt-in escalation steward (issue #889): only when explicitly requested do this loop's
   // escalations become eligible for steward auto-resolution. Default off.
-  const autoResolveEscalations = "autoResolveEscalations" in body && body.autoResolveEscalations === true;
+  // Absent ⇒ the project default NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT (issue #1357); explicit false opts out.
+  const autoResolveEscalations = explicitAutoResolveEscalations(body);
   // Optional operator steering (issue #956), mirrored from the feature door: a present-but-non-string
   // `customInstructions` is a 400 (the same way `autoMerge` is validated, #916) — silently dropping it
   // would leave the operator believing they steered the loop when nothing was appended. Blank is
@@ -147,6 +149,10 @@ export default defineOperation("startConvergenceLoop", async ({ body }, app) => 
       adoptWarnings.push("convergeOnly was ignored because autoMerge was also supplied (autoMerge wins)");
     }
     if ("autoResolveEscalations" in body && typeof body.autoResolveEscalations === "boolean") req.autoResolveEscalations = body.autoResolveEscalations;
+    // A project-default opt-in (issue #1357) can switch the steward on without the request naming it.
+    if (!("autoResolveEscalations" in body) && "autoResolveEscalationsAdopted" in result && result.autoResolveEscalationsAdopted === true) {
+      adoptWarnings.push("autoResolveEscalations was enabled on the live run by the project default (NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT)");
+    }
     if (typeof body.maxRounds === "number") {
       req.maxRounds = maxRounds;
       if (body.maxRounds !== maxRounds) req.maxRoundsRequested = body.maxRounds;

@@ -39,6 +39,9 @@ export interface EffectiveSettings {
   readiness: { timeout: string; pollEvery: string | null } | null;
   /** Steward auto-resolution opt-in. */
   autoResolveEscalations: boolean;
+  /** Where the opt-in came from (issue #1357): `explicit` (the start passed it) or `default`
+   * (`NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT`). `null` when the run kind does not seed it. */
+  autoResolveEscalationsSource: "explicit" | "default" | null;
   /** Whether operator custom instructions were seeded, and their (trimmed) length — not the text. */
   customInstructions: { present: boolean; length: number };
   /** The base branch the run targets. `null` when not seeded. */
@@ -103,6 +106,10 @@ export function deriveEffectiveSettings(seeded: Readonly<Record<string, unknown>
     blockedOn: blockedOnOf(seeded.readinessProbes),
     readiness: readinessOf(seeded),
     autoResolveEscalations: seeded.autoResolveEscalations === true,
+    autoResolveEscalationsSource:
+      seeded.autoResolveEscalationsSource === "explicit" || seeded.autoResolveEscalationsSource === "default"
+        ? seeded.autoResolveEscalationsSource
+        : null,
     customInstructions: { present: text !== "", length: text.length },
     baseBranch: typeof base === "string" && base !== "" ? base : null,
     agentSla: slaOf(seeded.agentSlaTimeout, seeded.agentSlaSource),
@@ -113,6 +120,11 @@ export function deriveEffectiveSettings(seeded: Readonly<Record<string, unknown>
 /** The warning for a short-circuited start: the request's settings were NOT applied. */
 export const ALREADY_RUNNING_WARNING =
   "a run is already active for this target — the request's settings were NOT applied; the live run keeps its own";
+
+/** The warning for a live feature run that ADOPTED an explicit escalation-steward opt-in (issue #1357):
+ * the flag was switched on for the live run, every other requested setting was NOT applied. */
+export const ADOPTED_FEATURE_AUTO_RESOLVE_WARNING =
+  "a run is already active for this target — autoResolveEscalations=true was adopted onto the live run; the request's other settings were NOT applied (the live run keeps its own)";
 
 /** The warning for an ADOPTED convergence loop: the live run keeps its own budget/instructions, but a
  * resubmission still reconciles a narrower merge policy, an escalation-steward opt-in, and new
@@ -272,6 +284,7 @@ export function adoptedEffectiveSettings(
     blockedOn: null,
     readiness: null,
     autoResolveEscalations: s.autoResolveEscalations,
+    autoResolveEscalationsSource: s.autoResolveEscalationsSource ?? null,
     customInstructions: { present: s.hasCustomInstructions, length: s.customInstructionsLength },
     baseBranch: null,
     agentSla: agentSla ? { timeout: agentSla.timeout, source: agentSla.source } : null,

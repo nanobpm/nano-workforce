@@ -5,7 +5,8 @@ import { join, resolve } from "node:path";
 import { after, test } from "node:test";
 import { assert, assertEquals, assertStringIncludes } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
-import { bootTestApp, createWasmEngineClient, type WasmEngineClient } from "@nanobpm/urban-testkit";
+import { createWasmEngineClient, type WasmEngineClient } from "@nanobpm/urban-testkit";
+import { bootPreMigrated } from "#test-boot";
 import { autoAcceptPolicyLockKey, defaultFollowUpStarter, followUpBackoffMs, withKeyLock } from "./autoAccept.ts";
 import {
   applyReviewDecisions,
@@ -40,7 +41,7 @@ const NOW = new Date("2026-12-16T10:00:00Z");
 
 async function withData(fn: (data: DataLayer) => Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "nwf-followups-"));
-  const app = await bootTestApp(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
+  const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
   try {
     await fn(app.db);
   } finally {

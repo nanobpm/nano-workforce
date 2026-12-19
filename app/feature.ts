@@ -18,6 +18,14 @@
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { TRANSCRIPT_URL_BASE_VAR, transcriptUrlBaseFor } from "./agentic/transcript-url.ts";
 import { agentSlaForJobType, resolveAgentSla } from "./agentSla.ts";
+import {
+  type AutoResolveEscalationsSource,
+  adoptsAutoResolveEscalations,
+  inheritExplicitAutoResolveEscalations,
+  readAutoResolveEscalationsSource,
+  recordAutoResolveEscalationsSource,
+  resolveAutoResolveEscalations,
+} from "./autoResolveEscalations.ts";
 import { deriveEffectiveSettings, type EffectiveSettings } from "./effectiveSettings.ts";
 import { freezeFollowUpPolicyOntoPr, recordPriorRunPr } from "./followUpPolicy.ts";
 import { coalesceTitle, fetchIssueLabels, fetchIssueTitle } from "./github.ts";
@@ -352,6 +360,89 @@ export async function foldCompletedFeatureRun(
   return res.changed > 0;
 }
 
+/** Atomic, incarnation-guarded adoption of the steward opt-in onto a LIVE run (issue #1357, PR #1371
+ * review). Every precondition of the shared adoption rule ({@link adoptsAutoResolveEscalations}) is
+ * re-checked INSIDE the single write, never decided from an earlier read, so concurrent HTTP/MCP
+ * requests serialize on SQLite's statement atomicity:
+ *   - `process_key` in the predicate: a replacement incarnation is never touched.
+ *   - `auto_resolve_escalations <> 1`: the flag only ever widens 0→1.
+ *   - a DEFAULT-derived adoption additionally requires the recorded source to still be `default` in
+ *     the same statement, so an explicit opt-out recorded concurrently (which flips the source to
+ *     `explicit` first) makes this CAS match nothing. Its source stays `default` — no second write.
+ *   - an EXPLICIT adoption records `explicit` provenance FIRST (incarnation-guarded), then widens the
+ *     flag, so no interleaving can leave an explicit choice labelled `default`.
+ * Returns whether this call widened the flag. */
+export async function adoptAutoResolveOnLiveFeatureRun(
+  data: DataLayer,
+  featureKey: string,
+  processKey: string,
+  source: AutoResolveEscalationsSource,
+): Promise<boolean> {
+  if (processKey === "") return false;
+  if (source === "explicit" && !(await recordLiveFeatureAutoResolveSource(data, featureKey, processKey, "explicit"))) {
+    return false;
+  }
+  const ts = new Date().toISOString();
+  const res =
+    source === "explicit"
+      ? await data
+          .open()
+          .exec(
+            `UPDATE "feature_runs" SET "auto_resolve_escalations" = 1, "updated_at" = ? WHERE "feature_key" = ? AND "process_key" = ? AND "auto_resolve_escalations" <> 1`,
+            [ts, featureKey, processKey],
+          )
+      : await data
+          .open()
+          .exec(
+            `UPDATE "feature_runs" SET "auto_resolve_escalations" = 1, "updated_at" = ? WHERE "feature_key" = ? AND "process_key" = ? AND "auto_resolve_escalations" <> 1 AND EXISTS (SELECT 1 FROM "auto_resolve_escalations_sources" WHERE "subject_key" = ? AND "source" = 'default')`,
+            [ts, featureKey, processKey, `feature:${featureKey}`],
+          );
+  return res.changed > 0;
+}
+
+/** Upsert a live feature run's steward-opt-in provenance, guarded on the run incarnation
+ * (`process_key`) in the same statement. Returns whether the incarnation still matched. */
+export async function recordLiveFeatureAutoResolveSource(
+  data: DataLayer,
+  featureKey: string,
+  processKey: string,
+  source: AutoResolveEscalationsSource,
+): Promise<boolean> {
+  const ts = new Date().toISOString();
+  // The source write carries the SAME incarnation guard in its own statement (PR #1371 review): a
+  // replacement run installed between the two writes changes `process_key`, so this upsert matches
+  // nothing and can never overwrite the replacement's explicit opt-out with `default`.
+  const res = await data
+    .open()
+    .exec(
+      `INSERT INTO "auto_resolve_escalations_sources" ("subject_key", "source", "updated_at")
+       SELECT ?, ?, ? WHERE EXISTS (SELECT 1 FROM "feature_runs" WHERE "feature_key" = ? AND "process_key" = ?)
+       ON CONFLICT ("subject_key") DO UPDATE SET "source" = excluded."source", "updated_at" = excluded."updated_at"`,
+      [`feature:${featureKey}`, source, ts, featureKey, processKey],
+    );
+  return res.changed > 0;
+}
+
+/** Atomic same-value explicit provenance promotion on a live run (PR #1371 review): flips a recorded
+ * `default` source to `explicit` only while the incarnation still carries the flag value the caller
+ * explicitly asked for — checked in the same statement, so a concurrent default adoption that already
+ * widened the flag makes an explicit-false promotion a no-op instead of mislabelling a `1` row. */
+export async function promoteLiveFeatureAutoResolveSource(
+  data: DataLayer,
+  featureKey: string,
+  processKey: string,
+  value: boolean,
+): Promise<boolean> {
+  if (processKey === "") return false;
+  const res = await data
+    .open()
+    .exec(
+      `UPDATE "auto_resolve_escalations_sources" SET "source" = 'explicit', "updated_at" = ? WHERE "subject_key" = ? AND "source" = 'default' AND EXISTS (SELECT 1 FROM "feature_runs" WHERE "feature_key" = ? AND "process_key" = ? AND "auto_resolve_escalations" = ?)`,
+      [new Date().toISOString(), `feature:${featureKey}`, featureKey, processKey, value ? 1 : 0],
+    );
+  return res.changed > 0;
+}
+
 /** Stamp the persisted ENGINE-COMPLETION marker (issue #810 §B) on an `opened` run whose engine
  * instance the poller has OBSERVED settled. The `feature_read_model` gates an `opened` row's
  * dismissability on this marker, so it must only ever be written for the exact incarnation observed:
@@ -504,6 +595,9 @@ export type StartFeatureResult = {
   baseBranch: string;
   /** The settings seeded on the instance this request started (issue #1059); absent on `already-active`. */
   effective?: EffectiveSettings;
+  /** `already-active` only: true when this request's explicit `autoResolveEscalations: true` opt-in is
+   *  in effect on the live run (adopted now, or already set) — issue #1357. */
+  autoResolveEscalationsAdopted?: boolean;
 };
 
 /** The deterministic task id for a single-issue run — the implementation agent branches
@@ -553,7 +647,7 @@ export function startFeature(
   customInstructions: string | null = null,
   readiness: FeatureReadinessOptions = {},
   humanApproval = false,
-  autoResolveEscalations = false,
+  autoResolveEscalations: boolean | undefined = undefined,
   agentSlaOverride: string | null = null,
   exclusive = false,
 ): Promise<StartFeatureResult> {
@@ -576,7 +670,7 @@ async function startFeatureSerialized(
   customInstructions: string | null = null,
   readiness: FeatureReadinessOptions = {},
   humanApproval = false,
-  autoResolveEscalations = false,
+  autoResolveEscalationsArg: boolean | undefined = undefined,
   agentSlaOverride: string | null = null,
   exclusive = false,
 ): Promise<StartFeatureResult> {
@@ -638,12 +732,44 @@ async function startFeatureSerialized(
       // second instance over it. Edge (4)/(2) of the poller stamps the marker once it settles.
       (trackedExisting.derived_status === "opened" && trackedExisting.engine_completed_at == null))
   ) {
+    // Live opt-in (issue #1357): an EXPLICIT `autoResolveEscalations: true` adopted onto a live run sets
+    // the durable subject-row flag the steward's eligibility reads — the feature twin of `nwf converge`
+    // adopting the opt-in onto a live PR loop (`submitPrCritical`). Monotonic: never cleared here. Resolves
+    // exactly like a fresh submit via the ONE shared rule, so the project default is inherited too.
+    const incoming = resolveAutoResolveEscalations(autoResolveEscalationsArg);
+    const liveCurrent = {
+      flag: trackedExisting.auto_resolve_escalations,
+      source: await readAutoResolveEscalationsSource(data, `feature:${parsed.planKey}`),
+    };
+    // The read above only PREDICTS the transition; each write below re-checks its own preconditions
+    // atomically (PR #1371 review), so a concurrent HTTP/MCP request that changed the flag/source in
+    // between makes the stale write a no-op instead of enabling the steward over an explicit opt-out.
+    let adopt = false;
+    if (adoptsAutoResolveEscalations(incoming, liveCurrent)) {
+      adopt = await adoptAutoResolveOnLiveFeatureRun(data, parsed.planKey, trackedExisting.process_key, incoming.source);
+      const now = await featureRuns(data).get(parsed.planKey);
+      if (!adopt && now?.process_key !== trackedExisting.process_key) {
+        // Incarnation-guarded CAS: a cancel + re-admission replaced the row in between (MCP admissions
+        // bypass the HTTP lock) — never switch the steward on for a replacement run.
+        throw new Error(
+          `startFeature(${parsed.planKey}): the live run ${trackedExisting.process_key} was replaced concurrently ` +
+            "before autoResolveEscalations could be adopted — nothing was changed; retry the request.",
+        );
+      }
+    } else if (incoming.source === "explicit") {
+      // Same-value explicit request (or explicit true on an already-on run): persist `explicit`
+      // provenance, guarded on the incarnation AND the flag value, so a later omitted-field retry
+      // inherits it instead of re-defaulting.
+      if (incoming.value) await recordLiveFeatureAutoResolveSource(data, parsed.planKey, trackedExisting.process_key, "explicit");
+      else await promoteLiveFeatureAutoResolveSource(data, parsed.planKey, trackedExisting.process_key, false);
+    }
     return {
       featureKey: parsed.planKey,
       outcome: "already-active",
       processKey: trackedExisting.process_key,
       alreadyRunning: true,
       baseBranch: trackedExisting.base_branch,
+      ...(adopt || autoResolveEscalationsArg === true ? { autoResolveEscalationsAdopted: true } : {}),
     };
   }
   // An unresolved convergence handoff (e.g. `converging` before the worker enrolled its PR) is still in
@@ -664,6 +790,16 @@ async function startFeatureSerialized(
     }
   }
   const base = normalizeBaseBranch(baseBranch);
+  // Escalation-steward opt-in (issue #889) resolved against the project default (issue #1357).
+  // A retry/re-seed of a tracked run inherits its RECORDED explicit choice when this request omits the
+  // field (PR #1371 review): the project default never re-defaults an operator's explicit opt-out.
+  const autoResolve = inheritExplicitAutoResolveEscalations(
+    resolveAutoResolveEscalations(autoResolveEscalationsArg),
+    trackedExisting
+      ? { flag: trackedExisting.auto_resolve_escalations, source: await readAutoResolveEscalationsSource(data, `feature:${parsed.planKey}`) }
+      : null,
+  );
+  const autoResolveEscalations = autoResolve.value;
   // Per-run agent SLA (issue #1160): explicit > issue size label > global default, resolved through the
   // ONE resolver. Validated BEFORE any write so an invalid/over-cap request never leaves a half-started
   // row. The label read is best-effort (no labels ⇒ the default), like the title fetch below.
@@ -769,6 +905,9 @@ async function startFeatureSerialized(
       updated_at: ts,
     });
   }
+  // Persist the opt-in's origin (PR #1371 review) so a later live resubmission that omits the field can't
+  // widen an explicit opt-out via the project default.
+  await recordAutoResolveEscalationsSource(data, `feature:${parsed.planKey}`, autoResolve.source);
   // Mark the run lock-aware before its instance starts (issue #1315 review): its pre-acquire readiness
   // wait must never count as an implicit legacy holder of the repo lock.
   await admitRepoLock(data, { repo: parsed.repo, runKey: parsed.planKey, now: ts });
@@ -809,6 +948,7 @@ async function startFeatureSerialized(
     // steward's eligibility derivation reads the ROW (the durable source), so an agent-completion
     // clobber of the variable can never silently opt a run in or out (#887/#888).
     autoResolveEscalations,
+    autoResolveEscalationsSource: autoResolve.source,
     // Repo-lock mode (issue #1315): feature.bpmn `lock-acquire` requests a shared lock by default, an
     // exclusive one when the run was started with `exclusive: true` (`nwf start feature --exclusive=true`).
     lockMode: exclusive ? "exclusive" : "shared",

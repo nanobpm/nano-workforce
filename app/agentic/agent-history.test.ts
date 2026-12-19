@@ -16,6 +16,8 @@ import type {
 import {
   AGENT_INSTANCES_PAGE_LIMIT,
   type AgentHistoryReader,
+  cachedAgentHistoryReader,
+  cachedAgentInstanceLister,
   listAgentInstances,
   readAgentHistory,
   toWireInstance,
@@ -175,4 +177,156 @@ test("listAgentInstances sends a bounded, newest-first page — never an unpaged
   assert.deepEqual(reader.instanceQuery?.page, { limit: AGENT_INSTANCES_PAGE_LIMIT });
   assert.deepEqual(reader.instanceQuery?.sort, [{ field: "creationDate", order: "DESC" }]);
   assert.ok(AGENT_INSTANCES_PAGE_LIMIT > 0 && AGENT_INSTANCES_PAGE_LIMIT <= 200);
+});
+
+test("issue #1491: cachedAgentInstanceLister shares one engine read per TTL across callers", async () => {
+  const reader = new FakeReader([instance({ agentInstanceKey: "a" })]);
+  let reads = 0;
+  const counting: AgentHistoryReader = {
+    searchAgentInstancesPage: (q) => {
+      reads += 1;
+      return reader.searchAgentInstancesPage(q);
+    },
+    searchAgentInstanceHistory: (k, f) => reader.searchAgentInstanceHistory(k, f),
+    getAgentInstance: (k) => reader.getAgentInstance(k),
+  };
+  let now = 0;
+  const list = cachedAgentInstanceLister(1000, () => now);
+  await Promise.all([list(counting), list(counting), list(counting)]);
+  assert.equal(reads, 1, "concurrent polls share one read");
+  now = 999;
+  await list(counting);
+  assert.equal(reads, 1, "a poll within the TTL is served from cache");
+  await list(counting, { processInstanceKey: "pi-1" });
+  assert.equal(reads, 2, "a different query is its own read");
+  now = 1000;
+  await list(counting);
+  assert.equal(reads, 3, "the TTL expires");
+});
+
+test("issue #1491: cachedAgentInstanceLister does not cache a failed read", async () => {
+  let reads = 0;
+  const failing: AgentHistoryReader = {
+    searchAgentInstancesPage: async () => {
+      reads += 1;
+      throw new Error("engine down");
+    },
+    searchAgentInstanceHistory: async () => [],
+    getAgentInstance: async () => null,
+  };
+  const list = cachedAgentInstanceLister(1000, () => 0);
+  await assert.rejects(list(failing));
+  await new Promise((r) => setImmediate(r));
+  await assert.rejects(list(failing));
+  assert.equal(reads, 2);
+});
+
+test("issue #1491: cachedAgentHistoryReader shares reads and caps concurrent engine reads", async () => {
+  let inFlight = 0;
+  let peak = 0;
+  let reads = 0;
+  const slow: AgentHistoryReader = {
+    searchAgentInstancesPage: async () => ({ items: [], page: {} }),
+    searchAgentInstanceHistory: async () => {
+      reads += 1;
+      inFlight += 1;
+      peak = Math.max(peak, inFlight);
+      await new Promise((r) => setTimeout(r, 5));
+      inFlight -= 1;
+      return [];
+    },
+    getAgentInstance: async () => null,
+  };
+  const read = cachedAgentHistoryReader(1000, 2, () => 0);
+  await Promise.all(["a", "b", "c", "d", "e", "a", "b"].map((k) => read(slow, k)));
+  assert.equal(reads, 5, "identical keys share one read");
+  assert.ok(peak <= 2, `peak concurrency ${peak}`);
+});
+
+test("#1499 review: a released slot is handed to a queued read, never stolen by a new arrival", async () => {
+  let inFlight = 0;
+  let peak = 0;
+  const releases: (() => void)[] = [];
+  const gated: AgentHistoryReader = {
+    searchAgentInstancesPage: async () => ({ items: [], page: {} }),
+    searchAgentInstanceHistory: async () => {
+      inFlight += 1;
+      peak = Math.max(peak, inFlight);
+      await new Promise<void>((r) => releases.push(r));
+      inFlight -= 1;
+      return [];
+    },
+    getAgentInstance: async () => null,
+  };
+  const read = cachedAgentHistoryReader(1000, 1, () => 0);
+  const all = [read(gated, "a"), read(gated, "b")];
+  while (releases.length < 1) await new Promise((r) => setImmediate(r));
+  // Release "a" and, in the same tick, start "c": it must queue behind "b", not run beside it.
+  releases.shift()?.();
+  all.push(read(gated, "c"));
+  for (let i = 0; i < 50 && all.length; i++) {
+    await new Promise((r) => setImmediate(r));
+    releases.shift()?.();
+  }
+  await Promise.all(all);
+  assert.equal(peak, 1, `peak concurrency ${peak}`);
+});
+
+test("#1499 review: a pending read is shared past the TTL until it settles; the TTL starts on success", async () => {
+  let reads = 0;
+  let release: () => void = () => {};
+  const gate = new Promise<void>((r) => {
+    release = r;
+  });
+  const slow: AgentHistoryReader = {
+    searchAgentInstancesPage: async () => {
+      reads += 1;
+      await gate;
+      return { items: [], page: {} };
+    },
+    searchAgentInstanceHistory: async () => [],
+    getAgentInstance: async () => null,
+  };
+  let now = 0;
+  const list = cachedAgentInstanceLister(1000, () => now);
+  const first = list(slow);
+  now = 5000;
+  const second = list(slow);
+  assert.equal(reads, 1, "an unresolved read is never duplicated, however slow");
+  release();
+  await Promise.all([first, second]);
+  await new Promise((r) => setImmediate(r));
+  now = 5999;
+  await list(slow);
+  assert.equal(reads, 1, "the TTL runs from settlement");
+  now = 6000;
+  await list(slow);
+  assert.equal(reads, 2);
+});
+
+test("#1499 review: a failed history request keeps its slot until its sibling request settles", async () => {
+  let pending = 0;
+  let peak = 0;
+  const releases: (() => void)[] = [];
+  const reader: AgentHistoryReader = {
+    searchAgentInstancesPage: async () => ({ items: [], page: {} }),
+    searchAgentInstanceHistory: async () => {
+      throw new Error("boom");
+    },
+    getAgentInstance: async () => {
+      pending += 1;
+      peak = Math.max(peak, pending);
+      await new Promise<void>((r) => releases.push(r));
+      pending -= 1;
+      return null;
+    },
+  };
+  const read = cachedAgentHistoryReader(1000, 1, () => 0);
+  const all = ["a", "b", "c"].map((k) => assert.rejects(read(reader, k)));
+  for (let i = 0; i < 50; i++) {
+    await new Promise((r) => setImmediate(r));
+    releases.shift()?.();
+  }
+  await Promise.all(all);
+  assert.equal(peak, 1, `outstanding engine requests ${peak}`);
 });
