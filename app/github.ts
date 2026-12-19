@@ -2296,9 +2296,10 @@ export function snapshotGraphqlPost(token: string, signal?: AbortSignal): Graphq
 export async function prefetchPrSnapshots(
   refs: PrRef[],
   token: string,
-  opts: { post?: GraphqlPost; site?: string } = {},
+  opts: { post?: GraphqlPost; site?: string; retain?: boolean } = {},
 ): Promise<RefreshStats | null> {
-  prSnapshots.retain(refs);
+  // `retain: false` (issue #1421 review-only sweep) refreshes a SUBSET without evicting the rest.
+  if (opts.retain !== false) prSnapshots.retain(refs);
   if (!opts.post && !(await useGh())) return null;
   try {
     return await refreshPrSnapshots(prSnapshots, opts.post ?? snapshotGraphqlPost(token), refs, { site: opts.site ?? "poller" });

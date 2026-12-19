@@ -68,6 +68,8 @@ export interface DeliveryRunTimeouts {
    * node escalation twins, and any `converge*` connector's enrolled PR) become eligible for steward
    * auto-resolution. Seeded as a run-root variable and persisted on the `delivery_graph_runs` row. */
   autoResolveEscalations?: boolean;
+  /** Where the resolved opt-in came from (issue #1357); the dispatch door resolves it. */
+  autoResolveEscalationsSource?: "explicit" | "default";
 }
 
 export interface DeliveryRunOptions extends DeliveryRunTimeouts {
@@ -117,7 +119,7 @@ export interface DeliveryRunOptions extends DeliveryRunTimeouts {
   repoless?: boolean;
 }
 
-const DEFAULTS: Required<Omit<DeliveryRunTimeouts, "escalationAssignee" | "autoResolveEscalations">> = {
+const DEFAULTS: Required<Omit<DeliveryRunTimeouts, "escalationAssignee" | "autoResolveEscalations" | "autoResolveEscalationsSource">> = {
   nodeTimeout: DELIVERY_NODE_DEFAULT_TIMEOUT,
   probeTimeout: "PT30M",
   probePollEvery: DEFAULT_PROBE_POLL_EVERY,
@@ -417,6 +419,7 @@ async function deployAndStart(
     // escalation (and the delivery-connector's `converge*` enrollment) inherits the opt-in. The
     // durable record the steward's eligibility reads is the `delivery_graph_runs` row (dispatch).
     autoResolveEscalations: options.autoResolveEscalations === true,
+    autoResolveEscalationsSource: options.autoResolveEscalationsSource ?? "explicit",
   };
   const { processInstanceKey } = await engine.createInstance({ processDefinitionId, variables: seeded });
   // The engine can yield a numeric key; `DeliveryRunHandle.processInstanceKey` is typed `string` and

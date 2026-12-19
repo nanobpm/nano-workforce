@@ -89,7 +89,7 @@ export async function admitFeatureTool(
     autoMerge: optionalBool(variables, "autoMerge", tool),
     humanApproval: optionalBool(variables, "humanApproval", tool),
   });
-  const autoResolveEscalations = optionalBool(variables, "autoResolveEscalations", tool) === true;
+  const autoResolveEscalations = optionalBool(variables, "autoResolveEscalations", tool);
   const exclusive = optionalBool(variables, "exclusive", tool) === true;
   const customInstructions = optionalString(variables, "customInstructions", tool);
   // Per-run agent SLA (issue #1160): validated by the ONE parser; an invalid/over-cap value throws (→ incident).
@@ -162,7 +162,7 @@ export async function admitPlanTool(
   const baseBranch = requireString(variables, "baseBranch", tool);
   const allowSharedBase = optionalBool(variables, "allowSharedBase", tool) === true;
   const confirmDefaultBase = optionalBool(variables, "confirmDefaultBase", tool) === true;
-  const autoResolveEscalations = optionalBool(variables, "autoResolveEscalations", tool) === true;
+  const autoResolveEscalations = optionalBool(variables, "autoResolveEscalations", tool);
   const token = process.env.GITHUB_TOKEN ?? "";
   const normalizedBase = await admitPlan(data, parsed.repo, baseBranch, token, {
     allowSharedBase,
@@ -187,7 +187,7 @@ export async function admitConvergenceTool(
   const dependsOn = optionalStringList(variables, "dependsOn", tool) ?? [];
   const maxRounds = clampRounds(requireOptionalPositiveInt(variables, "maxRounds", tool), MAX_ROUNDS);
   const autoMerge = optionalBool(variables, "autoMerge", tool);
-  const autoResolveEscalations = optionalBool(variables, "autoResolveEscalations", tool) === true;
+  const autoResolveEscalations = optionalBool(variables, "autoResolveEscalations", tool);
   const customInstructions = optionalString(variables, "customInstructions", tool);
   // Same explicit > size-label resolution as the HTTP door (issue #1160); invalid → throws (incident).
   const agentSla = await resolveRunAgentSla(variables.agentSlaTimeout, () =>

@@ -897,6 +897,14 @@ start ─► wait: deps merged ─► arm merge ─► wait: mergeable ─┬─
   the owning merge-loop instance as `handoffFrom`) and the merge loop ends — the fresh
   convergence run fixes, pushes, re-reviews and starts a new merge loop on convergence.
   An *unreadable* review/head still fails closed to a human (#927).
+  **Clean-rebase carry (#1497):** before returning `review-pending`, the backstop compares
+  the last-reviewed head's PR-side diff with the new head's (the canonical `headDiffCarry`).
+  When the reviewed verdict was clean, the diff is byte-identical (git applied every hunk
+  unchanged) and no new PR commit was added, the verdict carries — no new review round,
+  the PR lands (required CI is already green: `attempt-merge` is only reached on a `ready`
+  head). When the rebase changed the PR's own diff (conflicts resolved by hand), the review
+  round runs scoped to the conflict-resolution files. Either path is recorded once per head
+  as a `merges` audit row (`review-carried` / `review-scoped`) plus a PR comment.
 
 - **Discovered dependency** — a `senior:fix-ci` or `senior:rebase` agent may find that
   the PR cannot land because **another PR must merge first** (a required linked-issue

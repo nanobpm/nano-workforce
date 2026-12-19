@@ -28,7 +28,8 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { assertThatResponse, bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
+import { assertThatResponse, type TestApp } from "@nanobpm/urban-testkit";
+import { bootPreMigrated } from "#test-boot";
 
 // The app root is this repo's root (one level up from `e2e/`) — where nano.app.json + the
 // resources/processes + resources/forms it deploys live.
@@ -80,7 +81,7 @@ describe("nano-workforce user-task spine (U0 keystone)", () => {
       savedEnv.set(k, process.env[k]);
       process.env[k] = v;
     }
-    app = await bootTestApp(APP_ROOT, { env: HARNESS_ENV });
+    app = await bootPreMigrated(APP_ROOT, { env: HARNESS_ENV });
   });
 
   after(async () => {

@@ -24,7 +24,8 @@ import { dirname, join, resolve } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { EngineJob } from "@nanobpm/urban/runtime";
-import { assertThatDb, assertThatInstance, assertThatResponse, bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
+import { assertThatDb, assertThatInstance, assertThatResponse, type TestApp } from "@nanobpm/urban-testkit";
+import { bootPreMigrated } from "#test-boot";
 import { admitGithubState, installAdmitGithub } from "./support/github-admit.ts";
 import {
   completeEscalationAsAgent,
@@ -88,7 +89,7 @@ describe("agent-answerable escalations (U6 — same form, agent completer, attri
     body: (ctx: { app: TestApp; planKey: string; processKey: string }) => Promise<void>,
   ): Promise<void> {
     const dbDir = mkdtempSync(join(tmpdir(), "nwf-u6-"));
-    const app = await bootTestApp(APP_ROOT, {
+    const app = await bootPreMigrated(APP_ROOT, {
       env: { NANO_APP_DB_URL: `file:${join(dbDir, "app.db")}` },
     });
     try {

@@ -12,6 +12,7 @@
 
 import { createHash } from "node:crypto";
 import type { AppApi } from "@nanobpm/urban";
+import { explicitAutoResolveEscalations } from "../app/autoResolveEscalations.ts";
 import { isPlausibleBranchName } from "../app/baseBranch.ts";
 import { canonicalJson, validateDeliveryGraph } from "../app/deliveryGraph.ts";
 import { digestInvisibleRawValues, graphCarriesRedactedSecrets } from "../app/deliveryGraphCompiler.ts";
@@ -144,7 +145,8 @@ export async function dispatchStagedProposal(app: DispatchApp, body: unknown, ex
   // Opt-in escalation steward (issue #889) — when the dispatch body sets `autoResolveEscalations`,
   // the run's escalations (and any `converge*` connector's enrolled PR) become eligible for steward
   // auto-resolution. Default off.
-  const autoResolveEscalations = !!body && typeof body === "object" && "autoResolveEscalations" in body && body.autoResolveEscalations === true;
+  // Absent ⇒ the project default NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT (issue #1357); explicit false opts out.
+  const autoResolveEscalations = explicitAutoResolveEscalations(body);
 
   // Host-git provisioning override (#684/#686) — the OPTIONAL `owner/repo` + base branch the run's
   // `agent` nodes implement against. When both are present the runner seeds the canonical

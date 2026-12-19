@@ -25,7 +25,7 @@ import type { AppJobHandler } from "@nanobpm/urban";
 import { matchTags, tag } from "@nanobpm/urban/effect";
 import { abandonTokenFromUrl } from "../../app/abandon.ts";
 import { taskCompletions } from "../../app/agentCompletion.ts";
-import { githubAssessmentCarryReader, postAssessmentCarried } from "../../app/assessmentCarry.ts";
+import { githubAssessmentCarryReader, postAssessmentCarried, postAssessmentCarriedStrict } from "../../app/assessmentCarry.ts";
 import { checkBaseTarget, classifyBaseGuard } from "../../app/baseGuard.ts";
 import { loadStewardGrants } from "../../app/closerLookSteward.ts";
 import { type HeadReader, makeDefaultReadHead } from "../../app/currentHead.ts";
@@ -71,6 +71,12 @@ function parseCommentId(detail: string | null): number | null {
   return m ? Number(m[1]) : null;
 }
 
+import {
+  headCiGreen,
+  rebaseReviewDecision,
+  recordRebaseDecision,
+  reviewVerdictClean,
+} from "../../app/rebaseReviewCarry.ts";
 import { isReviewMissingOrStale, parseReviewHead, REVIEW_WAIT_ENDED_OUTCOME, reviewHeadToken } from "../../app/reviewWait.ts";
 import {
   abandonClosedPr,
@@ -177,6 +183,12 @@ export function makeHandler(deps: {
   carry?: {
     reader: (repo: string, prNumber: number) => AssessmentCarryReader | null;
     post: (repo: string, prNumber: number, marker: string) => Promise<void>;
+    /** Rebase-carry comment poster that REJECTS on failure (the audit row is written only after it
+     * resolves). Omitted ⇒ `post`. */
+    postStrict?: (repo: string, prNumber: number, marker: string) => Promise<void>;
+    /** PR conversation comment bodies, to reconcile a rebase-carry comment a crashed attempt already
+     * posted (null/throw ⇒ unreadable, not recorded this poll). Omitted ⇒ none (unit fixtures). */
+    listComments?: (repo: string, prNumber: number) => Promise<readonly string[] | null>;
   };
   /** Issue #1257: heal a PR nwf itself left closed (defaults to the canonical `healNwfClosedPr`). */
   healNwfClosed?: typeof healNwfClosedPr;
@@ -376,7 +388,51 @@ export function makeHandler(deps: {
   // rebase/fix push moved the head, or no review exists yet) is not a human decision — the only
   // remedy is "request a Copilot review and wait for it". Return `review-pending` so the model
   // requests the review itself and waits on a bounded timer, escalating only when it never arrives.
+  // CLEAN-REBASE CARRY (issue #1497): a head moved only by a rebase/merge from base that applied every
+  // hunk of the PR unchanged keeps the converged review verdict — no new review round. A rebase that
+  // resolved conflicts by hand still takes the review-pending path, scoped to the conflict resolution.
+  let carried = false;
   if (!unverifiable && isReviewMissingOrStale(backstopReview.commitId, headTrimmed)) {
+    const decision = await rebaseReviewDecision({
+      reviewedHead: backstopReview.commitId,
+      head: headTrimmed,
+      reviewClean: await reviewVerdictClean(backstopReview.body, () => readThreads(repo, prNumber)),
+      reader: carry.reader(repo, prNumber),
+    });
+    // A carry skips the review, so it must PIN required-CI-green to the exact head it carries onto:
+    // `merge-ready` carries no SHA, and a rebase pushed after that poll is not CI-verified (PR #1502
+    // review). A fresh state read for this head that isn't CLEAN falls back to the review path.
+    // Readiness is judged under the repo's merge protocol (declared requiredChecks, Mergify pre-enqueue);
+    // an unreadable protocol fails closed to the review path.
+    let carryCiGreen = false;
+    if (decision.kind === "carried") {
+      const [carryState, carryProtocol] = await Promise.all([
+        fetchPrState(repo, prNumber, token, { fresh: true, withReviewThreads: true }).catch(() => null),
+        boundedRead((signal) => loadProtocol(repo, token, signal), lockIoMs),
+      ]);
+      carryCiGreen = headCiGreen(carryState, headTrimmed, carryProtocol);
+    }
+    if (decision.kind === "scoped" || (decision.kind === "carried" && carryCiGreen)) {
+      // Record the path once per head in the PR timeline (the merge audit + one PR comment) through THE
+      // one shared recorder (also used by the poller): it reconciles a comment a crashed attempt already
+      // posted, and serializes check/post/record per PR, so a retry never duplicates the timeline entry.
+      // The carry LANDS only once its timeline record is durable (PR #1502 review): landing with a
+      // failed post would merge without the record, and the already-merged short-circuit then never
+      // retries it.
+      const recorded = await recordRebaseDecision(prKey, decision, {
+        audit: app.data.table("merges", "id"),
+        listComments: () => (carry.listComments ?? (async () => []))(repo, prNumber),
+        post: (body) => (carry.postStrict ?? carry.post)(repo, prNumber, body),
+        now,
+        log: (msg) => app.log("warn", `merge: ${msg}`, { prKey }),
+      });
+      carried = decision.kind === "carried" && recorded;
+      // A verified clean carry whose RECORDING failed is a transient I/O fault, not a missing review:
+      // take the bounded merge-retry route (no new review round), still never landing unrecorded.
+      if (decision.kind === "carried" && !recorded) return { mergeStatus: "retry", mergeCooldown: false };
+    }
+  }
+  if (!unverifiable && !carried && isReviewMissingOrStale(backstopReview.commitId, headTrimmed)) {
     await recordUnlessRepeat(app.data, {
       pr_key: prKey,
       outcome: "review-pending",
@@ -1049,13 +1105,19 @@ export function makeHandler(deps: {
   return handler;
 }
 
+/** The production carry deps: `post` stays best effort (#1052 assessment carry); `postStrict` rejects. */
+export const productionCarry: NonNullable<Parameters<typeof makeHandler>[0]["carry"]> = {
+  reader: (repo, prNumber) => githubAssessmentCarryReader(repo, prNumber, process.env.GITHUB_TOKEN ?? ""),
+  post: (repo, prNumber, marker) => postAssessmentCarried(repo, prNumber, marker, process.env.GITHUB_TOKEN ?? ""),
+  postStrict: (repo, prNumber, marker) => postAssessmentCarriedStrict(repo, prNumber, marker, process.env.GITHUB_TOKEN ?? ""),
+  listComments: async (repo, prNumber) =>
+    (await listIssueComments(repo, prNumber, process.env.GITHUB_TOKEN ?? ""))?.map((c) => c.body) ?? null,
+};
+
 const handler = makeHandler({
   readReview: defaultReadReview,
   readHeadSha: defaultReadHead,
-  carry: {
-    reader: (repo, prNumber) => githubAssessmentCarryReader(repo, prNumber, process.env.GITHUB_TOKEN ?? ""),
-    post: (repo, prNumber, marker) => postAssessmentCarried(repo, prNumber, marker, process.env.GITHUB_TOKEN ?? ""),
-  },
+  carry: productionCarry,
 });
 export default handler;
 

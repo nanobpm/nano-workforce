@@ -494,6 +494,14 @@ export function reservedCompletionKeys(variables: Record<string, unknown> | null
   return RESERVED_COMPLETION_VARIABLES.filter((k) => Object.hasOwn(variables, k));
 }
 
+/** Thrown by {@link completeUserTaskAttributed} when the caller's liveness fence has expired. */
+export class CompletionFenceLostError extends Error {
+  constructor() {
+    super("completion fence lost: the caller's deadline expired before the completion");
+    this.name = "CompletionFenceLostError";
+  }
+}
+
 export async function completeUserTaskAttributed(
   data: DataLayer,
   engine: EngineClient,
@@ -504,7 +512,7 @@ export async function completeUserTaskAttributed(
     variables: Record<string, unknown>;
   },
   actor: Actor,
-  opts?: { autoApplied?: boolean; sourceAdjudicationId?: number },
+  opts?: { autoApplied?: boolean; sourceAdjudicationId?: number; live?: () => boolean },
 ): Promise<{ completionId: number }> {
   // Normalize + validate the attribution keys upfront so the ledger can never record a row with
   // blank attribution or whitespace-mismatched keys.
@@ -521,6 +529,10 @@ export async function completeUserTaskAttributed(
   // prior HUMAN adjudicator.
   const autoApplied = opts?.autoApplied === true;
   const reversible = autoApplied || actor.kind === "agent";
+  // Liveness fence (issue #1479 review): a caller whose bounded wait has already expired (the poller's
+  // per-task enrichment deadline) must not write the ledger or complete the engine task late.
+  const live = opts?.live ?? (() => true);
+  if (!live()) throw new CompletionFenceLostError();
   const id = await taskCompletions(data).insert({
     user_task_key: userTaskKey,
     process_instance_key: target.processInstanceKey ?? null,
@@ -549,6 +561,9 @@ export async function completeUserTaskAttributed(
   const lockKey = approvingMerge ? target.processInstanceKey?.trim() : undefined;
   const resume = async (): Promise<void> => {
   try {
+    // Re-check after the ledger insert: the deadline may expire while the insert is in flight. Throwing
+    // here takes the rollback path below, so the ledger never keeps a row for a completion not made.
+    if (!live()) throw new CompletionFenceLostError();
     // Carry the completed user-task's identity forward on the resumed token (Copilot review of #806).
     // `pr.answer-escalation` (record-answer) reconciles the durable adjudication AFTER this completion
     // resumes the token; a convergence-loop instance is REUSED across rounds, so correlating the
@@ -901,6 +916,8 @@ export async function completeEscalationAutoApplied(
     processInstanceKey?: string;
     /** The task's question as the caller already derived it (the poller's pre-projection resume). */
     question?: string | null;
+    /** Liveness fence: once false, no ledger row is written and the engine task is not completed. */
+    live?: () => boolean;
   },
 ): Promise<AgentCompleteResult> {
   const userTaskKey = input.userTaskKey.trim();
@@ -922,13 +939,19 @@ export async function completeEscalationAutoApplied(
   const invalid = validateEscalationVariables(resolved.elementId, input.variables);
   if (invalid) return { ok: false, reason: invalid };
 
-  const { completionId } = await completeUserTaskAttributed(
-    data,
-    engine,
-    { userTaskKey, processInstanceKey: resolved.processInstanceKey, elementId: resolved.elementId, variables: input.variables },
-    { kind: input.actor.kind, id: actorId },
-    { autoApplied: true, sourceAdjudicationId: input.adjudicationId },
-  );
+  let completionId: number;
+  try {
+    ({ completionId } = await completeUserTaskAttributed(
+      data,
+      engine,
+      { userTaskKey, processInstanceKey: resolved.processInstanceKey, elementId: resolved.elementId, variables: input.variables },
+      { kind: input.actor.kind, id: actorId },
+      { autoApplied: true, sourceAdjudicationId: input.adjudicationId, live: input.live },
+    ));
+  } catch (err) {
+    if (err instanceof CompletionFenceLostError) return { ok: false, reason: err.message };
+    throw err;
+  }
   return { ok: true, completionId, userTaskKey, elementId: resolved.elementId };
 }
 

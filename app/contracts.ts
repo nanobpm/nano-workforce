@@ -133,7 +133,7 @@ export const ENV_CONTRACTS = {
     name: "NANO_DELIVERY_LAYOUT_MAX_CONCURRENCY",
     owner: "app/layoutOffThread.ts",
     semantics:
-      "Maximum number of delivery-graph BPMN autolayout workers (`layoutBpmnOffThread`, issue #854) allowed to run CONCURRENTLY. Each layout is a CPU-bound `node:worker_threads` worker running the superlinear `bpmn-auto-layout` pass; overlapping preview/dispatch requests would otherwise spawn an UNBOUNDED number of them and saturate CPU/memory, starving the very event loop this off-thread move exists to protect. Excess layouts queue (FIFO) for a slot via the shared `Semaphore`. Capacity is fixed at first use, so a retune needs a restart (unlike the per-call timeout).",
+      "Maximum number of delivery-graph BPMN autolayout workers (`layoutBpmnOffThread`, issue #854) allowed to run CONCURRENTLY. Each layout is a CPU-bound `node:worker_threads` worker running the superlinear `bpmn-auto-layout` pass; overlapping preview/dispatch requests would otherwise spawn an UNBOUNDED number of them and saturate CPU/memory, starving the very event loop this off-thread move exists to protect. Excess layouts queue (FIFO) for a slot via the shared `Semaphore`. It also sizes the persistent pool of reusable layout workers (issue #1469): a worker that finished a layout is parked idle (unref'd) and reused, so the ~0.8s worker startup is not paid per layout; a timed-out/failed worker is terminated and replaced. Capacity is fixed at first use, so a retune needs a restart (unlike the per-call timeout).",
     default: "2",
   },
   NANO_PR_MAX_ROUNDS: {
@@ -464,6 +464,14 @@ export const ENV_CONTRACTS = {
     owner: "app/retro.ts",
     semantics: "Opt-out toggle for the epic retrospective stage (0/false disables).",
     default: "1",
+  },
+  NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT: {
+    category: "env",
+    name: "NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT",
+    owner: "app/autoResolveEscalations.ts",
+    semantics:
+      "Project-level default for the escalation-steward opt-in `autoResolveEscalations` (issue #1357, steward #889): `true` makes every dispatch (feature, plan, converge, delivery graph) that does NOT pass `autoResolveEscalations` explicitly opt in; an explicit `false` still opts out. Any value other than true/1/yes/on is false. Resolved ONLY by `resolveAutoResolveEscalations`, which also yields the `source` (`explicit` | `default`) echoed as `EffectiveSettings.autoResolveEscalationsSource`.",
+    default: "false",
   },
   NANO_ESCALATION_SLA_TIMEOUT: {
     category: "env",

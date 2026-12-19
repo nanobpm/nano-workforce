@@ -11,6 +11,7 @@
 // narrows the validated variant and keeps the issue-FORMAT parse guard (schema can't express it).
 
 import { withProcessInstanceKey } from "../app/apiShape.ts";
+import { explicitAutoResolveEscalations } from "../app/autoResolveEscalations.ts";
 import { ALREADY_RUNNING_WARNING } from "../app/effectiveSettings.ts";
 import { admitPlan, admitPlanErrorResponse, parseIssue, startPlan } from "../app/plan.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
@@ -52,7 +53,8 @@ export default defineOperation("startPlanFanout", async ({ body }, app) => {
     throw err;
   }
   // Opt-in escalation steward (issue #889): propagate to every child the epic spawns.
-  const autoResolveEscalations = "autoResolveEscalations" in body && body.autoResolveEscalations === true;
+  // Absent ⇒ the project default NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT (issue #1357); explicit false opts out.
+  const autoResolveEscalations = explicitAutoResolveEscalations(body);
   // Slice merge policy (issue #1007): slice PRs auto-merge into the epic base unless explicitly
   // false. A PRESENT-but-non-boolean `autoMerge` (e.g. the string "false") is a 400 (the issue #916
   // guard the sibling startFeature/startConvergenceLoop doors already carry): this flag DEFAULTS TO

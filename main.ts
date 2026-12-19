@@ -28,11 +28,11 @@ import { readEnvOr } from "./app/contracts.ts";
 import { createAuthenticatedEngineClient, isNanoSdkClient, setEngineAuth } from "./app/engineAuth.ts";
 import { announceEngine, resolveEngineAddress } from "./app/enginePreflight.ts";
 import { checkGhTransportAtStartup, fetchRateLimit, sampleGhQuota } from "./app/github.ts";
-import { beginGithubQuotaPass, beginGithubReviewQuotaPass, endGithubQuotaPass, endGithubReviewQuotaPass, githubPassDue, githubQuotaPools, pollDelayForQuotas, reviewPassAllowed, scheduleNextGithubPass } from "./app/githubTransient.ts";
+import { admitFullPass, beginGithubQuotaPass, beginGithubReviewQuotaPass, endGithubQuotaPass, endGithubReviewQuotaPass, fullPassDelayForQuotas, githubPassDue, githubQuotaPools, markReviewSweep, reviewPassAllowed, reviewSweepDue, scheduleNextGithubPass } from "./app/githubTransient.ts";
 import { withGithubStage } from "./app/githubUsage.ts";
 import { registerPullRequestTrackingReadModel } from "./app/prTrackingReadModel.ts";
 import { runEngineReconcile } from "./app/reconcile.ts";
-import { MAX_ROUNDS, pollOnce, pollReviews, sampleGithubUsage } from "./app/service.ts";
+import { MAX_ROUNDS, pollOnce, pollReviews, reconcileEscalationInbox, sampleGithubUsage } from "./app/service.ts";
 import { dependencyDrift, envVar } from "./app/version.ts";
 import { trackWorkerTransports, watchWorkerTransport } from "./app/workerTransport.ts";
 
@@ -229,16 +229,25 @@ async function pollLoop(): Promise<void> {
   // Local/engine reconciliation (user tasks, incidents, job activation, …) runs every POLL_MS; only
   // the GitHub-consuming stages are paced by the token's quota (issue #1183), so an exhausted pool
   // never delays surfacing new human tasks or incidents.
-  const github = githubPassDue();
-  if (github) {
-    // Measure what this pass spends from each quota pool so pacing derives from the real cost.
-    await sampleGhQuota();
-    beginGithubQuotaPass();
-  }
+  // Issue #1421: refresh the quota tracker every tick (free `rate_limit` read; gh hides headers) so
+  // both the full-pass admission and the review-sweep eligibility below see the current balance —
+  // review-only sweeps spend from the same pools between full passes.
+  await sampleGhQuota();
+  const due = githubPassDue();
+  // A due full pass is re-validated against the live quota (reserve carved out) and deferred if
+  // review sweeps have drained what it needs since it was scheduled — bounded, so offset pool resets
+  // can never starve it beyond one window (the admitted pass remeasures its cost).
+  const github = due && admitFullPass(githubQuotaPools());
+  if (due && !github) scheduleNextGithubPass(fullPassDelayForQuotas(POLL_MS, githubQuotaPools()));
+  // Review sweeps draw on the reserved budget, so pacing never suppresses them.
+  const reviews = github || reviewSweepDue(githubQuotaPools(), POLL_MS);
+  if (reviews) markReviewSweep();
+  // Measure what this pass spends from each quota pool so pacing derives from the real cost.
+  if (github) beginGithubQuotaPass();
   try {
     if (app.data) {
       const data = app.data;
-      await withGithubStage("poller", () => pollOnce(data, engine, GITHUB_TOKEN, { restAddress: engineAddress.restAddress }, { github }));
+      await withGithubStage("poller", () => pollOnce(data, engine, GITHUB_TOKEN, { restAddress: engineAddress.restAddress }, { github, reviews }));
     }
   } catch (err) {
     console.error("poll error:", err);
@@ -250,7 +259,7 @@ async function pollLoop(): Promise<void> {
     // gh mode hides response headers, so sample the quota explicitly there.
     await sampleGhQuota();
     endGithubQuotaPass();
-    scheduleNextGithubPass(pollDelayForQuotas(POLL_MS, githubQuotaPools()));
+    scheduleNextGithubPass(fullPassDelayForQuotas(POLL_MS, githubQuotaPools()));
   }
   if (!shuttingDown) pollTimer = setTimeout(() => void pollLoop(), POLL_MS);
 }
@@ -296,11 +305,28 @@ async function reviewLoop(): Promise<void> {
 }
 if (app.data && Number.isFinite(REVIEW_POLL_MS) && REVIEW_POLL_MS > 0) reviewTimer = setTimeout(() => void reviewLoop(), REVIEW_POLL_MS);
 
+// Issue #1479: the escalation inbox has its OWN engine-only reconcile loop, independent of the main
+// pass. The main pass runs the GitHub-consuming stages first, so a pass wedged on GitHub timeouts used
+// to stop ingesting new escalations entirely (the list drifted to 1 of 38 open engine tasks). This loop
+// reads only the engine (no GitHub token → no assessment-marker reads) and is single-flighted with the
+// main pass's own `pollUserTasks` call, so the two never run concurrently over the same rows.
+let escalationTimer: ReturnType<typeof setTimeout> | null = null;
+async function escalationReconcileLoop(): Promise<void> {
+  try {
+    if (app.data) await reconcileEscalationInbox(app.data, engine, { restAddress: engineAddress.restAddress });
+  } catch (err) {
+    console.error("escalation reconcile error:", err);
+  }
+  if (!shuttingDown) escalationTimer = setTimeout(() => void escalationReconcileLoop(), POLL_MS);
+}
+if (app.data) escalationTimer = setTimeout(() => void escalationReconcileLoop(), POLL_MS);
+
 async function drainAndExit(): Promise<void> {
   if (shuttingDown) return;
   shuttingDown = true;
   if (pollTimer) clearTimeout(pollTimer);
   if (reviewTimer) clearTimeout(reviewTimer);
+  if (escalationTimer) clearTimeout(escalationTimer);
   // Restore the original request listener set (drops the /console redirect wrapper).
   if (consoleRedirectTeardown) {
     try {
