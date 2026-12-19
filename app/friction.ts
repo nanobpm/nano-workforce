@@ -1238,24 +1238,6 @@ export async function collectFriction(deps: CollectDeps): Promise<CollectResult>
     }
     if (firstUnread === null || Date.parse(ceiling) < Date.parse(firstUnread)) firstUnread = ceiling;
   }
-  for (const [region, l] of [["new", listed], ["overlap", overlap]] as const) {
-    if (!l?.tieStall) continue;
-    // Loud by design (#1499 operator decision): a single-timestamp tie at least as large as the page
-    // ceiling cannot be paged past without a durable cursor, which is out of scope. Every page is
-    // still charged against the budget, so the cost stays bounded; this flags the stall.
-    deps.log?.warn("friction collect: STALLED — a timestamp tie fills the whole page ceiling; runs past it are not swept until it clears", {
-      region,
-      tieInstant: l.lastInstant,
-      pages: l.pages,
-      runs: l.runs.length,
-    });
-  }
-  if (overlap?.truncated) {
-    // The overlap ceiling left late-visible runs behind the watermark unread: hold the watermark so the
-    // next sweep re-reads the same overlap (its swept rows are free via the ledger) instead of sliding
-    // the read window past them (#1499 review).
-    if (firstUnread === null || Date.parse(windowStart) < Date.parse(firstUnread)) firstUnread = windowStart;
-  }
   if (firstUnread !== null) {
     // Never advance past an unread run (but never rewind below the prior watermark either: the
     // ledger, not the watermark, carries progress through timestamp ties and overlap runs).

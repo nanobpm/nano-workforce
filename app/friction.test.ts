@@ -2143,3 +2143,38 @@ test("already-swept overlap rows are charged against the overlap budget and a tr
     assert(warns.some((m) => /overlap listing ceiling reached/.test(m)), JSON.stringify(warns));
   });
 });
+
+test("a truncated overlap never holds the watermark: successive sweeps reach later runs past a full new region (#1499 review)", async () => {
+  await withData(async (data) => {
+    const t0 = new Date("2026-01-02T00:00:00.000Z");
+    type Row = { agentInstanceKey: string; processInstanceKey: string; status: string; elementId: string; lastUpdatedDate: string };
+    const rows: Row[] = [];
+    const row = (k: string, ms: number): Row => ({ agentInstanceKey: k, processInstanceKey: `P${k}`, status: "COMPLETED", elementId: "implement-task", lastUpdatedDate: new Date(ms).toISOString() });
+    // 600 distinct swept runs in the overlap hour — more than the overlap's page ceiling.
+    for (let k = 0; k < 600; k++) rows.push(row(`OLD${k}`, t0.getTime() - 50 * 60_000 + k * 1000));
+    const engine = {
+      searchAgentInstancesPage: async (q: { filter?: { lastUpdatedDate?: { $gt: string; $lte: string } }; page?: { after?: string; limit?: number } }) => {
+        const w = q.filter?.lastUpdatedDate;
+        const m = rows.filter((r) => !w || (r.lastUpdatedDate > w.$gt && r.lastUpdatedDate <= w.$lte)).sort((a, b) => a.lastUpdatedDate.localeCompare(b.lastUpdatedDate));
+        const from = q.page?.after ? Number(q.page.after) : 0;
+        const limit = q.page?.limit ?? 100;
+        return { items: m.slice(from, from + limit), page: { endCursor: from + limit < m.length ? String(from + limit) : undefined } };
+      },
+      searchAgentInstanceHistoryPage: async (key: string) => ({
+        items: key === "TARGET" ? [rec("TOOL_RESULT", "Blocked by nano-coder permissions: target", [], 9)] : [],
+        page: {},
+      }),
+      searchJobs: async () => [],
+      searchIncidents: async () => [],
+    } as any;
+    for (let i = 0; i < 8; i++) await collectFriction({ data, engine, sweepKey: `S0-${i}`, now: t0, config: CONFIG, baseUrl: "http://h" });
+    // A new region larger than its own ceiling, then the target run after it.
+    const newCount = AGENT_INSTANCE_PAGE_SIZE * AGENT_INSTANCE_MAX_PAGES + 50;
+    for (let k = 0; k < newCount; k++) rows.push(row(`NEW${k}`, t0.getTime() + 1000 + k * 10));
+    rows.push(row("TARGET", t0.getTime() + 1000 + newCount * 10 + 1000));
+    const now = new Date(t0.getTime() + 3600_000);
+    for (let i = 0; i < 4; i++) await collectFriction({ data, engine, sweepKey: `S1-${i}`, now, config: CONFIG, baseUrl: "http://h", log: { warn: () => {} } });
+    const hits = data.source().db.all<{ run_key: string }>("SELECT run_key FROM friction_signals WHERE run_key = 'pi:PTARGET'");
+    assert(hits.length > 0, "successive sweeps made forward progress past the truncated overlap and reached TARGET");
+  });
+});
