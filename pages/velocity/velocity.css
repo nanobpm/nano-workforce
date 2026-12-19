@@ -185,7 +185,7 @@
   padding: 2px 12px 2px 0;
   text-align: left;
 }
-/* The stale live region is mounted empty with the view (issue #1327); hide it until it has text. */
+/* The stale live region is mounted empty with the view (issue #1327); collapse its margins until it has text but keep it in the accessibility tree. */
 .velocity [data-part="stale"]:empty {
-  display: none;
+  margin: 0;
 }
