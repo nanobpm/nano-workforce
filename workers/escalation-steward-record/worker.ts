@@ -43,6 +43,7 @@ import {
   renewClaim,
 } from "../../app/escalationSteward.ts";
 import { captureFrictionFromJob, frictionGithub } from "../../app/friction.ts";
+import { fetchLatestCopilotReview } from "../../app/github.ts";
 import { assessmentHeadFromQuestion } from "../../app/humanAssessment.ts";
 import { parsePr } from "../../app/prParse.ts";
 import { PR_WAIT_ANSWER_ELEMENT } from "../../app/userTasks.ts";
@@ -72,6 +73,10 @@ interface StewardDecision {
 export interface StewardRecordDeps {
   /** Post the agent-attributed acceptance comment on the PR. Throws on failure (⇒ abstain). */
   postPrComment(repo: string, number: number, body: string): Promise<void>;
+  /** Issue #1523: the FULL body of the latest Copilot review on the PR plus the commit it reviewed, so
+   * the host veto screens every paragraph — not only the 600-char verdict excerpt in `claim.question`.
+   * `null` = unverifiable (no transport). Throws on a transport failure (⇒ abstain). */
+  fetchLatestReview(repo: string, number: number): Promise<{ body: string; commitId: string | null } | null>;
   /** The closer-look round cap (default: `NANO_CLOSER_LOOK_MAX_ROUNDS`). */
   maxRounds?: number;
 }
@@ -80,7 +85,17 @@ export const defaultStewardRecordDeps = (): StewardRecordDeps => ({
   postPrComment: async (repo, number, body) => {
     await frictionGithub(process.env.GITHUB_TOKEN ?? "").comment(repo, number, body);
   },
+  fetchLatestReview: (repo, number) => fetchLatestCopilotReview(repo, number, process.env.GITHUB_TOKEN ?? ""),
 });
+
+/** Pure: the full review body to screen iff it was submitted against the claimed `head` (SHA prefix
+ * match either way, ≥7 chars); `null` when the review is missing or for another head (unverifiable). */
+export function headReviewBody(review: { body: string; commitId: string | null } | null, head: string): string | null {
+  if (review == null || review.commitId == null || review.body.trim() === "") return null;
+  const a = review.commitId.trim().toLowerCase();
+  const b = head.trim().toLowerCase();
+  return a.length >= 7 && b.length >= 7 && (a.startsWith(b) || b.startsWith(a)) ? review.body : null;
+}
 
 /** Pure: narrow the agent's optional `assessment` field (a type guard, never an `as` cast). */
 function readAssessment(v: unknown): CloserLookAssessment | null {
@@ -342,6 +357,38 @@ export function createRecordHandler(deps: StewardRecordDeps = defaultStewardReco
         outcome = "abstained";
         rationale = "abstained: closer-look assessment carried no evidence — left for a human";
       } else {
+        // Issue #1523: the question carries only a 600-char verdict excerpt, so screen the FULL head
+        // review too — a sensitive finding later in the review must still trip the abstain veto. Abstain
+        // (fail closed) when the full review for the claimed head cannot be fetched/verified. Only a
+        // retry whose earlier completion the ENGINE confirms landed (task COMPLETED) skips the guard: that
+        // decision was screened when made and must reach the prior-completion recovery (with its
+        // competing-actor checks) below (review r4987041152). A ledger row alone proves nothing — it is
+        // written BEFORE the engine completion — so a row for a not-yet-completed task is screened like a
+        // fresh decision before any replay (review r4987108007).
+        const priorRow = await priorAgentCompletion(app.data, key, agentId);
+        const landed = priorRow !== undefined && (await isEscalationTaskCompleted(app.engine, key, claim.process_instance_key ?? null));
+        // An unlanded prior row must have a RESOLVED lifecycle before it may be abstained over or
+        // deleted: "not COMPLETED" is inconclusive while the task projection lags, and the completion may
+        // in fact have landed. Positively CANCELED ⇒ safe to abstain and drop the row; positively still
+        // OPEN ⇒ screen it like a fresh decision; NEITHER ⇒ keep the row and retry (review r4987204937).
+        const pik = claim.process_instance_key ?? null;
+        const priorCanceled = priorRow !== undefined && !landed && (await isEscalationTaskCanceled(app.engine, key, pik));
+        const priorOpen = priorRow !== undefined && !landed && !priorCanceled && (await isEscalationTaskOpen(app.data, app.engine, key, pik));
+        if (priorRow !== undefined && !landed && !priorCanceled && !priorOpen) {
+          throw new Error(`escalation-steward record: lifecycle of ${key} is unresolved (projection lag: neither COMPLETED, CANCELED nor open) — keeping its ledger row and retrying`);
+        }
+        const fullReview = landed ? "" : headReviewBody(await deps.fetchLatestReview(pr.repo, pr.number).catch(() => null), head);
+        // A positively CANCELED task is never replayed, so it needs no verified review: let it abstain
+        // and drop its stale row instead of retrying forever (review r4987204946).
+        if (fullReview === null && priorRow !== undefined && !priorCanceled) {
+          // Unverifiable review with an unconfirmed prior row: retain the row and retry the job rather
+          // than abstain (which would strand the row) or replay it unscreened.
+          throw new Error(`escalation-steward record: cannot verify the full review for ${pr.repo}#${pr.number} before replaying the prior completion of ${key} — retrying`);
+        }
+        if (fullReview === null) {
+          outcome = "abstained";
+          rationale = "abstained: could not verify the full Copilot review for the claimed head — left for a human";
+        }
         const priorRounds = await countCloserLookRounds(app.data, `${pr.repo}#${pr.number}`);
         const decision = decideCloserLook({
           head,
@@ -351,8 +398,12 @@ export function createRecordHandler(deps: StewardRecordDeps = defaultStewardReco
           maxRounds: deps.maxRounds ?? closerLookMaxRounds(),
           // ALL decision prose reaches the sensitive-surface check (review r4961732964).
           decisionTexts: [d.evidence, typeof d.rationale === "string" ? d.rationale : null],
+          // Reviewer prose: category screen ONLY, never the agent-uncertainty veto (review r4987041180).
+          reviewTexts: [fullReview],
         });
-        if (decision.kind === "abstain") {
+        if (fullReview === null) {
+          // already abstained above
+        } else if (decision.kind === "abstain") {
           outcome = "abstained";
           rationale = decision.reason;
         } else if (decision.kind === "fix") {
@@ -372,6 +423,18 @@ export function createRecordHandler(deps: StewardRecordDeps = defaultStewardReco
         // `accept`), so the agent's optional `choice` hint no longer describes what is submitted: drop
         // it and derive the recorded selection from the host-generated variables (review r4958641321).
         sel = selectedOption({ ...d, choice: undefined }, claim.element_id ?? null);
+        if (outcome === "abstained" && priorRow !== undefined && !landed) {
+          // The screen vetoes a decision whose earlier attempt left a ledger row. Only a POSITIVELY
+          // CANCELED task proves the completion never applied: drop that row so it can never be replayed
+          // or honoured as a grant (review r4987108007). An OPEN read is not authoritative — the task
+          // projection can lag a landed completion — so neither delete the (possibly winning) row nor
+          // record the applied decision as abstained: keep both and retry until the engine reports a
+          // terminal lifecycle (review r4987262738).
+          if (!priorCanceled) {
+            throw new Error(`escalation-steward record: screening vetoes the prior completion of ${key} but its non-application is not authoritatively established (task reads OPEN, not CANCELED) — keeping its ledger row and retrying`);
+          }
+          await taskCompletions(app.data).delete(priorRow.id);
+        }
       }
     }
     const selected = sel.value;
