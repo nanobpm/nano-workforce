@@ -46,6 +46,7 @@ import {
 } from "./capabilityNeed.ts";
 import { type CapacityJob, deriveCapacityState, isAgentJobType, recordCapacitySamples, rollupCapacity } from "./capacity.ts";
 import { afterAssessmentRelease, type CloserLookState, isSameAssessmentWait, NEW_HEAD_TRIGGER, ownedAssessmentWait, readCloserLook, retireAssessmentWait, sameHead, writeCloserLook } from "./closerLook.ts";
+import { loadStewardGrants } from "./closerLookSteward.ts";
 import {
   activeConformanceReviews,
   CONFORMANCE_ESCALATION_ELEMENT,
@@ -116,7 +117,7 @@ import {
 import { pollGithubTransientIncidents } from "./githubIncidentRevival.ts";
 import { githubCancelSignal, githubFetch, withGithubCancel } from "./githubTransient.ts";
 import { flushGithubCalls, recordRateLimitSamples, rollupGithubUsage, withGithubStage } from "./githubUsage.ts";
-import { assessmentAcceptor, assessmentHeadFromQuestion, ESCALATION_CONTEXT_UNAVAILABLE_QUESTION, isAssessmentAccepted, STEWARD_ACCEPTOR } from "./humanAssessment.ts";
+import { assessmentAcceptor, assessmentHeadFromQuestion, ESCALATION_CONTEXT_UNAVAILABLE_QUESTION, isAssessmentAccepted, STEWARD_ACCEPTOR, type StewardGrants } from "./humanAssessment.ts";
 import { activeStatusesFor, derivedTrackingTable, trackingTargetFor } from "./instanceTracking.ts";
 import { refreshIntermittentTests } from "./intermittentTests.ts";
 import { escalatedForInstance, ISSUE_LABELLING_REVIEW_ELEMENT, issueLabellingDecisions, labellingReviewQuestion } from "./issueLabelling.ts";
@@ -3434,7 +3435,10 @@ async function pollReviewWait(data: DataLayer, engine: EngineClient, pr: PullReq
     const assessment = ownedAssessmentWait(closer, pr.process_key);
     if (assessment === null && closer?.phase === "awaiting") retireAssessmentWait(data, prKey, pr.process_key == null ? null : String(pr.process_key));
     if (assessment !== null) {
-      const trigger = await assessmentTrigger(repo, number, token, assessment.head);
+      // Live host-verified steward/assessor grants (issue #1525): a steward acceptance posted before
+      // the gate re-parked releases on this poller wakeup instead of waiting for the timer recheck.
+      // Poller-only: this wakes the gate, which re-verifies the acceptance itself; it attributes nothing.
+      const trigger = await assessmentTrigger(repo, number, token, assessment.head, { readGrants: () => loadStewardGrants(data, prKey) });
       // Fence the release to the wait we sampled: re-read after the async GitHub reads, and also
       // require the PR row to still be parked (a gate re-entry flips it to converging / re-parks it).
       if (attemptCancelled()) return "ok";
@@ -3565,6 +3569,8 @@ export async function assessmentTrigger(
   deps: {
     readHead?: (repo: string, number: number, token: string) => Promise<string | null>;
     readComments?: (repo: string, number: number, token: string) => Promise<IssueComment[] | null>;
+    /** Live host-verified steward/assessor grants (issue #1525); a read failure yields none. */
+    readGrants?: () => Promise<StewardGrants>;
   } = {},
 ): Promise<string | null> {
   const readHead = deps.readHead ?? readCurrentHead;
@@ -3573,7 +3579,9 @@ export async function assessmentTrigger(
   if (!head) return null;
   if (!sameHead(head, escalatedHead)) return `${NEW_HEAD_TRIGGER}${head.slice(0, 7)}`;
   const comments = await readComments(repo, number, token).catch(() => null);
-  if (comments !== null && isAssessmentAccepted(comments, head)) return `assessment accepted ${head.slice(0, 7)}`;
+  if (comments === null) return null;
+  const grants = deps.readGrants ? await deps.readGrants().catch(() => undefined) : undefined;
+  if (isAssessmentAccepted(comments, head, grants)) return `assessment accepted ${head.slice(0, 7)}`;
   return null;
 }
 
