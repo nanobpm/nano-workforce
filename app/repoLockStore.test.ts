@@ -4,7 +4,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import { freshData } from "../test/reconcileDb.ts";
-import { acquireRepoLock, admitRepoLock, graphRunKeyOfLock, implicitHolders, isGraphNodeLockKey, releaseGraphRunLocksConfirmed, sweepStrandedGraphLocks, LOCK_GRANTED_MESSAGE, lockModeOf, lockRunKeyOf, liveRepoLocksForProcess, releaseRepoLock, releaseRepoLocksConfirmed, releaseRepoLocksForProcess, reacquireParkedPrRunLock, withTrackedRunsScanMemo } from "./repoLockStore.ts";
+import { acquireRepoLock, admitRepoLock, graphRunKeyOfLock, implicitHolders, isGraphNodeLockKey, releaseGraphRunLocksConfirmed, sweepStrandedGraphLocks, LOCK_GRANTED_MESSAGE, lockModeOf, lockRunKeyOf, liveRepoLocksForProcess, releaseRepoLock, releaseRepoLocksConfirmed, releaseRepoLocksForProcess, reacquireParkedPrRunLock, regrantRepoLocks, scanTrackedRuns, withTrackedRunsScanMemo } from "./repoLockStore.ts";
 
 const REPO = "o/r";
 
@@ -544,4 +544,18 @@ test("issue #1540: N parked PRs re-checking their lock in one poll pass cost ONE
   scans = 0;
   await withTrackedRunsScanMemo(recheck);
   assertEquals(scans, 1, "one scan per repo per pass, not one per parked PR");
+});
+
+test("issue #1540 review: regrant never trusts a pass-cached snapshot — a PR turned active later in the pass still blocks an exclusive grant", async () => {
+  const { data, raw } = world();
+  feature(raw, "o/r#200", "running", "px");
+  raw.prepare(`INSERT INTO repo_locks (repo, run_key, mode, state, requested_at) VALUES (?, 'o/r#200', 'exclusive', 'queued', 't')`).run(REPO);
+  pr(raw, "o/r#60", "merged"); // inactive when the pass first scans
+  await withTrackedRunsScanMemo(async () => {
+    await scanTrackedRuns(data, REPO); // cached snapshot: no implicit holder
+    raw.exec(`UPDATE pull_requests SET status = 'converging' WHERE pr_key = 'o/r#60'`); // e.g. healFalseMerges / pollPromotion
+    assertEquals(await regrantRepoLocks(data, null, REPO), [], "lockless active PR is an implicit shared holder");
+  });
+  const row = raw.prepare(`SELECT state FROM repo_locks WHERE run_key = 'o/r#200'`).get() as { state: string };
+  assertEquals(row.state, "queued");
 });

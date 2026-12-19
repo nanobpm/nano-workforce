@@ -280,7 +280,10 @@ export async function wakeLockWaiter(engine: LockEngine | null, runKey: string):
  *  acquire/release and the lock reconciler (issue #1319). Returns the run keys granted. */
 export function regrantRepoLocks(data: DataLayer, engine: EngineClient | null, repo: string, now?: string): Promise<string[]> {
   const r = normaliseRepo(repo);
-  return scanTrackedRuns(data, r).then((tracked) =>
+  // Fresh, never the pass memo (issue #1540 review): later poll stages (pollPromotion, healFalseMerges)
+  // can turn a lockless PR active after the memo was taken; a stale snapshot would omit that implicit
+  // shared holder and grant an exclusive lock alongside it.
+  return scanTrackedRunsFresh(data, r).then((tracked) =>
     withRepoLock(r, async () => (await regrant(data, engine, r, now ?? new Date().toISOString(), tracked)).grants),
   );
 }
