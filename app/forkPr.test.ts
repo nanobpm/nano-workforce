@@ -80,7 +80,11 @@ test("poll pass approves fork CI BEFORE the snapshot prefetch and merge decision
   const body = src.slice(src.indexOf("async function pollOncePass("));
   const forkCi = body.indexOf('withGithubStage("fork-ci"');
   assert.ok(forkCi > 0, "fork-ci stage present");
-  assert.ok(forkCi < body.indexOf("prefetchPrSnapshots("), "fork-ci runs before the snapshot prefetch");
+  // Anchor on the full-pass prefetch: the quota-paced review-only sweep (#1421) has its own earlier
+  // `prefetchPrSnapshots(waiters, …)` in the `github: false` branch, which fork-ci never shares.
+  const prefetch = body.indexOf("prefetchPrSnapshots(trackedPrRefs(data)");
+  assert.ok(prefetch > 0, "full-pass snapshot prefetch present");
+  assert.ok(forkCi < prefetch, "fork-ci runs before the snapshot prefetch");
   assert.ok(forkCi < body.indexOf('withGithubStage("merges"'), "fork-ci runs before pollMerges");
 });
 
