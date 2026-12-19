@@ -40,8 +40,32 @@ export type EvictionRecorder = (st: PrState) => Promise<unknown>;
 
 /** The shared missing-entry recovery budget (issue #1474): `exhausted` reads it, `charge` spends one. */
 export interface RecoveryBudget {
+  /** True when THIS job already recorded its charge (a redelivery after a failed completion). */
+  chargedByThisJob: () => Promise<boolean>;
   exhausted: () => Promise<boolean>;
   charge: (detail: string) => Promise<void>;
+}
+
+interface MergesTable {
+  find: (where: { pr_key: string }) => Promise<readonly Record<string, unknown>[]>;
+  insert: (row: Record<string, unknown>) => Promise<unknown>;
+}
+
+const chargeTag = (jobKey: string): string => `[job ${jobKey}] `;
+
+/** The job-keyed recovery budget (issue #1474 review): each charge is tagged with the probe's
+ *  `jobKey`, so a redelivered job replays its own recorded recovery instead of counting its own
+ *  charge as exhaustion and escalating. */
+export function recoveryBudget(merges: MergesTable, prKey: string, jobKey: string): RecoveryBudget {
+  const tag = chargeTag(jobKey);
+  return {
+    chargedByThisJob: async () =>
+      (await merges.find({ pr_key: prKey })).some((r) => r.outcome === NO_ENTRY_EVICTED_OUTCOME && typeof r.detail === "string" && r.detail.startsWith(tag)),
+    exhausted: async () => noEntryEvictionsExhausted(await merges.find({ pr_key: prKey })),
+    charge: async (detail) => {
+      await merges.insert({ pr_key: prKey, outcome: NO_ENTRY_EVICTED_OUTCOME, method: "queue", detail: `${tag}${detail}`, at: new Date().toISOString() });
+    },
+  };
 }
 
 type CommentsReader = (repo: string, prNumber: number, token: string) => Promise<IssueComment[] | null>;
@@ -96,7 +120,9 @@ async function verdict(
     const classification = recordEviction !== null ? await recordEviction(st).catch(() => null) : null;
     // Issue #1474 review: an unexplained confirmed absence shares the poller's bounded recovery
     // budget — once spent, escalate instead of re-arming (and restarting the landing timer) again.
-    if (budget !== null && unexplainedQueueAbsence(st, classification)) {
+    // A redelivery replays the recovery this same job already charged (never re-checks exhaustion).
+    const replay = budget !== null && (await budget.chargedByThisJob().catch(() => false));
+    if (budget !== null && !replay && unexplainedQueueAbsence(st, classification)) {
       if (await budget.exhausted().catch(() => true)) {
         return { landedVerdict: "waiting", landedDetail: "absent from the merge queue with no failed merge group, and the recovery budget is exhausted" };
       }
@@ -119,13 +145,7 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   const { repo, prNumber, prKey, landedExtensions } = job.variables;
   const token = process.env.GITHUB_TOKEN ?? "";
   const record: EvictionRecorder = (st) => classifyMergeGroupEviction(app.data, { repo, number: prNumber, pr_key: prKey }, st, token);
-  const merges = app.data.table("merges", "id");
-  const budget: RecoveryBudget = {
-    exhausted: async () => noEntryEvictionsExhausted(await merges.find({ pr_key: prKey })),
-    charge: async (detail) => {
-      await merges.insert({ pr_key: prKey, outcome: NO_ENTRY_EVICTED_OUTCOME, method: "queue", detail, at: new Date().toISOString() });
-    },
-  };
+  const budget = recoveryBudget(app.data.table("merges", "id"), prKey, String(job.jobKey));
   const out = await probeLanded(repo, prNumber, token, fetchPrState, listIssueComments, Number(landedExtensions ?? 0), record, budget);
   app.log.info("landed-probe: landing timeout fired — re-read PR state", { prKey, ...out });
   return out;
