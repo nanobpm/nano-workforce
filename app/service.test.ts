@@ -2634,7 +2634,7 @@ test("repoEnvelopeVars emits branch.create = head on the PR path (ref == create 
 // — i.e. the call sites really thread the PR head into the branch-create slot (jwulf/c8ctl-plugin-nano#231).
 // Both `fetchPrMeta` (submit) and `fetchPrHead` (merge) read the same token-transport pulls endpoint,
 // so one fetch stub returning `head.ref` covers both.
-function withGithubHead(headRef: string, baseRef: string, run: () => Promise<void>): Promise<void> {
+function withGithubHead(headRef: string, baseRef: string, run: () => Promise<void>, headRepo = "owner/repo", maintainerCanModify = false): Promise<void> {
   const prevMode = process.env["NANO_PR_GITHUB_TRANSPORT"];
   const prevTok = process.env["GITHUB_TOKEN"];
   const prevFetch = globalThis.fetch;
@@ -2644,7 +2644,7 @@ function withGithubHead(headRef: string, baseRef: string, run: () => Promise<voi
     void url;
     return Promise.resolve(
       new Response(
-        JSON.stringify({ title: "PR title", body: "", head: { ref: headRef, sha: "HEADSHA" }, base: { ref: baseRef } }),
+        JSON.stringify({ title: "PR title", body: "", head: { ref: headRef, sha: "HEADSHA", repo: { full_name: headRepo } }, base: { ref: baseRef }, maintainer_can_modify: maintainerCanModify }),
         { status: 200, headers: { "content-type": "application/json" } },
       ),
     );
@@ -2696,6 +2696,20 @@ test("startMerge threads the resolved PR head into the envelope branch.create (#
     assertEquals(ns?.repository?.ref, "feat/issue-13", "startMerge checks out the PR head branch");
     assertEquals(ns?.branch?.create, "feat/issue-13", "startMerge passes headRef as branch.create, not a fallback");
   });
+});
+
+test("startMerge refuses (fails closed) a fork PR it can't push to instead of provisioning the BASE repo (#1441 review)", async () => {
+  for (const [headRef, maintainerCanModify] of [["patch-1", false], ["main", true]] as const) {
+    await withGithubHead(headRef, "main", async () => {
+      const { data, engine, get } = captureVars();
+      await assertRejects(
+        () => startMerge(data, engine, { repo: "owner/repo", number: 14, url: "https://github.com/owner/repo/pull/14", prKey: "owner/repo#14", round: 1 }),
+        Error,
+        "cannot be merged",
+      );
+      assertEquals(get(), undefined, "no merge instance is created for an unservable fork");
+    }, "contrib/repo", maintainerCanModify);
+  }
 });
 
 // `submitPr`/`startMerge` thread into `repoEnvelopeVars` — hands the harness the last push-checkpoint

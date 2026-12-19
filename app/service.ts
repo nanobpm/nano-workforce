@@ -127,7 +127,7 @@ export function nativeArmProbeFor(prKey: string, token: string): NativeArmProbe 
   };
 }
 
-import { classifyPrHead, forkRefusal, pollForkCiApprovals, workspaceRepoFor } from "./forkPr.ts";
+import { classifyPrHead, ForkUnservableError, forkRefusal, pollForkCiApprovals, workspaceRepoFor } from "./forkPr.ts";
 import { checksPendingTimeout, mergeableRepollInterval, mergeableWaitTimeout } from "./mergeableWait.ts";
 import { healFalseMerges, isAmbiguousMergeSignal, isConfirmedMerged, landedRevision, retractFalseMerge } from "./mergedTruth.ts";
 import { mergeLanes, readExclusions } from "./mergeExclusion.ts";
@@ -2274,8 +2274,14 @@ export async function startMerge(
     const head = await fetchPrHead(pr.repo, pr.number, token);
     headRef = head?.headRef ?? null;
     baseRef = head?.baseRef ?? null;
-    cloneRepo = workspaceRepoFor(pr.repo, classifyPrHead(pr.repo, head));
+    const cls = classifyPrHead(pr.repo, head);
+    // Fail closed (#1441 review): a fork the loop can no longer push to (maintainer edits revoked,
+    // fork deleted, head named like base) must never fall back to a same-named BASE-repo branch.
+    const refusal = forkRefusal(pr.repo, pr.number, cls, "merged");
+    if (refusal !== null) throw new ForkUnservableError(refusal);
+    cloneRepo = workspaceRepoFor(pr.repo, cls);
   } catch (err) {
+    if (err instanceof ForkUnservableError) throw err;
     console.warn(`[startMerge] ${pr.prKey} head branch fetch: ${err}`);
   }
   if (!headRef) {

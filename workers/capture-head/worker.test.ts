@@ -139,6 +139,17 @@ test("capture-head: a fork PR without maintainer edits ESCALATES (can't push to 
   assertEquals(out["io.nanobpm.agentTask.repository.url"], undefined, "no base-repo envelope for an unpushable fork");
 });
 
+test("capture-head: a fork PR whose head is named like its base ESCALATES instead of provisioning (#1441 review)", async () => {
+  const handler = makeHandler({
+    readHead: async () => "sha-1",
+    readRefs: async () => ({ headRef: "main", baseRef: "main", headRepo: "contrib/r", maintainerCanModify: true }),
+  });
+  const out: Record<string, unknown> = { ...(await handler(job({ prKey: "o/r#1", repo: "o/r", prNumber: 1, captureRetryCapable: true }), {} as never)) };
+  assertEquals(out.captureEscalate, true);
+  assert.match(String(out.captureEscalateReason), /same name as its base branch/);
+  assertEquals(out["io.nanobpm.agentTask.repository.url"], undefined);
+});
+
 test("capture-head: CLEARS the pinned sha (even with a valid entry head) so a later in-round pass sees pushed fixes", async () => {
   const head = "a".repeat(40);
   const handler = makeHandler({ readHead: async () => head, readRefs: async () => ({ headRef: "feat/x", baseRef: "main", headRepo: "o/r" }) });

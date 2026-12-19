@@ -13,6 +13,14 @@ test("classifyPrHead: same-repo, pushable fork, read-only fork, vanished fork (#
   assert.deepEqual(classifyPrHead("o/r", { headRef: "x", headRepo: null }), { kind: "fork-unresolvable" });
 });
 
+test("classifyPrHead: a fork head named like its base branch is unservable even when pushable (#1441 review)", () => {
+  const cls = classifyPrHead("o/r", { headRef: "main", baseRef: "main", headRepo: "c/r", maintainerCanModify: true });
+  assert.deepEqual(cls, { kind: "fork-same-branch", headRepo: "c/r" });
+  assert.match(String(forkRefusal("o/r", 1, cls, "converged")), /same name as its base branch/);
+  // A same-repo PR is unaffected by the rule (head == base can't happen there, but never refuse it).
+  assert.deepEqual(classifyPrHead("o/r", { headRef: "main", baseRef: "main", headRepo: "o/r" }), { kind: "same-repo" });
+});
+
 test("forkRefusal/workspaceRepoFor: only an unpushable or vanished fork is refused (#1441)", () => {
   const fork = classifyPrHead("o/r", { headRef: "x", headRepo: "c/r", maintainerCanModify: true });
   assert.equal(forkRefusal("o/r", 1, fork, "adopted"), null);

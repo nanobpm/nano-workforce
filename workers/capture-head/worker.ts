@@ -134,7 +134,7 @@ export function makeHandler(deps: { readHead: HeadReader; readRefs?: PrRefsReade
     const cls = classifyPrHead(ghRepo, refs);
     const refusal = forkRefusal(ghRepo, ghNumber, cls, "converged");
     if (refusal !== null) {
-      if (cls.kind === "fork-readonly" && job.variables.captureRetryCapable === true) {
+      if ((cls.kind === "fork-readonly" || cls.kind === "fork-same-branch") && job.variables.captureRetryCapable === true) {
         return {
           roundEntryHead,
           captureTransient: false,

@@ -22,6 +22,7 @@ import { identityOf } from "./unmanagedPrs.ts";
 export type PrHeadRefs = {
   headRef: string | null;
   headRepo: string | null;
+  baseRef?: string | null;
   maintainerCanModify?: boolean;
 };
 
@@ -33,7 +34,10 @@ export type PrHeadClass =
   /** Fork head whose author did not allow maintainer edits: the loop can't push its fixes. */
   | { kind: "fork-readonly"; headRepo: string }
   /** Head branch resolved but its repository did not (e.g. the fork was deleted). */
-  | { kind: "fork-unresolvable" };
+  | { kind: "fork-unresolvable" }
+  /** Fork head branch shares its name with the base branch (`contrib/r:main` → `o/r:main`): the
+   * harness's base-branch guard would cut a fallback work branch, so commits never reach the PR. */
+  | { kind: "fork-same-branch"; headRepo: string };
 
 /** Classify a PR's head against the base `repo` it was submitted on. A `null` read (transport down) is
  * `same-repo`: callers fail open to the loop, whose `capture-head` re-classifies every round. */
@@ -41,6 +45,7 @@ export function classifyPrHead(repo: string, refs: PrHeadRefs | null): PrHeadCla
   if (!refs?.headRef) return { kind: "same-repo" };
   if (!refs.headRepo) return { kind: "fork-unresolvable" };
   if (identityOf(refs.headRepo) === identityOf(repo)) return { kind: "same-repo" };
+  if (refs.baseRef && refs.baseRef === refs.headRef) return { kind: "fork-same-branch", headRepo: refs.headRepo };
   return refs.maintainerCanModify === true
     ? { kind: "fork", headRepo: refs.headRepo }
     : { kind: "fork-readonly", headRepo: refs.headRepo };
@@ -61,7 +66,15 @@ export function forkRefusal(repo: string, number: number, cls: PrHeadClass, verb
   if (cls.kind === "fork-readonly") {
     return `${repo}#${number} head branch lives in ${cls.headRepo}, and its author has not allowed maintainers to edit it — can't push to the contributor's fork, so the PR cannot be ${verb} (ask the author to enable "Allow edits by maintainers")`;
   }
+  if (cls.kind === "fork-same-branch") {
+    return `${repo}#${number} head branch lives in ${cls.headRepo} under the same name as its base branch — the agent workspace can't push a fork head named like the base, so the PR cannot be ${verb} (ask the author to open it from a topic branch)`;
+  }
   return null;
+}
+
+/** Thrown when a stage would provision a workspace for a fork PR it cannot push to. */
+export class ForkUnservableError extends Error {
+  override name = "ForkUnservableError";
 }
 
 export type ForkCiDeps = {

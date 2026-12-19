@@ -155,8 +155,8 @@ Because several agents may run on the same host at once:
    then diff it against `HEAD` — correct before and after any rebase:
 
    ```sh
-   BASE=$(gh pr view --json baseRefName --jq .baseRefName)   # the PR's current base branch
-   git fetch origin "$BASE"
+   BASE=$(gh pr view PR --repo OWNER/REPO --json baseRefName --jq .baseRefName)   # the PR's current base branch
+   git fetch "https://github.com/OWNER/REPO.git" "$BASE"     # the BASE repo, not origin (a fork PR's origin is the fork)
    git diff FETCH_HEAD...HEAD                                # the diff the reviewer actually sees
    ```
 
