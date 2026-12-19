@@ -193,7 +193,7 @@ export function readinessTargetNote(t: GateTargetState): string | null {
     return `Target ${t.handle} is still open after its run delivered: answer that run's "issue still open after delivery" escalation, task ${t.openEscalation.userTaskKey}${where}, to release this gate.`;
   }
   if (t.liveRun) return null;
-  return `Target ${t.handle} has no live run, so this gate is unsatisfiable until someone acts: close ${t.handle}, start a run for it, or abandon this gate.`;
+  return `Target ${t.handle} has no live run of its own, so unless a run on one of its sub-issues closes it this gate is unsatisfiable until someone acts: close ${t.handle}, start a run for it, or abandon this gate.`;
 }
 
 /** Compose the readiness question with the per-target notes (the base text is kept first). */

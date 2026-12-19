@@ -124,7 +124,7 @@ test("escalation question names the issue and the PRs", () => {
 
 test("gate wording: a target with no live run is unsatisfiable until someone acts", () => {
   const note = readinessTargetNote({ handle: "o/r#7", liveRun: false });
-  assert.match(note ?? "", /o\/r#7 has no live run, so this gate is unsatisfiable until someone acts/);
+  assert.match(note ?? "", /o\/r#7 has no live run of its own, so unless a run on one of its sub-issues closes it this gate is unsatisfiable until someone acts/);
   assert.equal(readinessTargetNote({ handle: "o/r#7", liveRun: true }), null);
 });
 
