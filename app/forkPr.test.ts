@@ -111,7 +111,7 @@ test("a pushable fork with an unknown default branch fails closed", () => {
 
 test("PR-round prompts qualify every gh pr|run|issue command with the base --repo (fork origin is the fork)", async () => {
   const { readFileSync } = await import("node:fs");
-  for (const file of ["review-round.md", "rebase.md"]) {
+  for (const file of ["review-round.md", "rebase.md", "fix-ci.md"]) {
     const text = readFileSync(new URL(`../resources/prompts/${file}`, import.meta.url), "utf8");
     // Each inline-code span or line that contains a gh pr|run|issue command.
     const commands = text.match(/gh (?:pr|run|issue) [^`\n]*/g) ?? [];
