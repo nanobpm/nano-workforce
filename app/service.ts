@@ -105,7 +105,8 @@ import {
   fetchPrState,
   fetchReviewThreads,
   fetchTrialMergeAlone,
-  findIssueByMarker,
+  fetchViewerLogin,
+  findIssuesByMarker,
   githubRest,
   hasCopilotWorkStarted,
   hasPendingCopilotReviewer,
@@ -5719,8 +5720,8 @@ export async function fileConflictHotspotIssues(data: DataLayer, token: string):
     await fileHotspotIssues(
       data,
       (r, title, body) => createIssue(r, title, body, token),
-      (r, marker) => findIssueByMarker(r, marker, token),
-      { nowMs: Date.now() },
+      (r, marker) => findIssuesByMarker(r, marker, token),
+      { nowMs: Date.now(), filerLogin: () => fetchViewerLogin(token) },
     );
   } catch (err) {
     console.warn(`[hotspots] filing pass: ${err}`);

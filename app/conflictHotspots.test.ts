@@ -76,7 +76,8 @@ function store(): { db: DatabaseSync; data: HotspotStore } {
 const NOW = Date.parse("2026-12-18T12:00:00.000Z");
 const iso = (daysAgo: number) => new Date(NOW - daysAgo * 86_400_000).toISOString();
 
-const none = async () => null;
+const none = async () => [];
+const ME = { filerLogin: async () => "nwf-bot" };
 
 test("parseMergeTreeConflicts reads the conflicted paths after the tree OID", () => {
   assertEquals(parseMergeTreeConflicts("abc123\0app/service.ts\0openapi.yaml\0app/service.ts\0\0"), ["app/service.ts", "openapi.yaml"]);
@@ -208,8 +209,8 @@ test("a file crossing the threshold gets ONE split issue with the evidence; belo
     created.push({ repo, title, body });
     return { number: 100 + created.length, url: `https://github.com/${repo}/issues/${100 + created.length}` };
   };
-  assertEquals(await fileHotspotIssues(data, create, none, { nowMs: NOW, threshold: 3 }), ["o/r:hot.ts"]);
-  assertEquals(await fileHotspotIssues(data, create, none, { nowMs: NOW, threshold: 3 }), []);
+  assertEquals(await fileHotspotIssues(data, create, none, { nowMs: NOW, threshold: 3, ...ME }), ["o/r:hot.ts"]);
+  assertEquals(await fileHotspotIssues(data, create, none, { nowMs: NOW, threshold: 3, ...ME }), []);
   assertEquals(created.length, 1);
   assertEquals(created[0].repo, "o/r");
   assertEquals(created[0].title.includes("hot.ts"), true);
@@ -230,11 +231,11 @@ test("a failed issue create keeps its claim; a stale claim is reconciled by mark
     if (calls === 1) throw new Error("boom");
     return { number: 9, url: "https://github.com/o/r/issues/9" };
   };
-  assertEquals(await fileHotspotIssues(data, flaky, none, { nowMs: NOW, threshold: 0 }), []);
+  assertEquals(await fileHotspotIssues(data, flaky, none, { nowMs: NOW, threshold: 0, ...ME }), []);
   assertEquals(calls, 0);
-  assertEquals(await fileHotspotIssues(data, flaky, none, { nowMs: NOW, threshold: 2 }), []);
+  assertEquals(await fileHotspotIssues(data, flaky, none, { nowMs: NOW, threshold: 2, ...ME }), []);
   // Claim kept: an immediate retry does not create again (the first write may have landed).
-  assertEquals(await fileHotspotIssues(data, flaky, none, { nowMs: NOW, threshold: 2 }), []);
+  assertEquals(await fileHotspotIssues(data, flaky, none, { nowMs: NOW, threshold: 2, ...ME }), []);
   assertEquals(calls, 1);
   assertEquals(bodies[0].includes(hotspotIssueMarker("o/r", "hot.ts")), true);
   // Stale + search unknown → still kept.
@@ -242,15 +243,15 @@ test("a failed issue create keeps its claim; a stale claim is reconciled by mark
   const broken = async () => {
     throw new Error("search down");
   };
-  assertEquals(await fileHotspotIssues(data, flaky, broken, { nowMs: later, threshold: 2 }), []);
+  assertEquals(await fileHotspotIssues(data, flaky, broken, { nowMs: later, threshold: 2, ...ME }), []);
   assertEquals(calls, 1);
   // Stale + GitHub has the issue → adopted, no duplicate created.
   const seen: string[] = [];
   const found = async (_r: string, marker: string) => {
     seen.push(marker);
-    return { number: 7, url: "https://github.com/o/r/issues/7" };
+    return [{ number: 7, url: "https://github.com/o/r/issues/7", author: "NWF-Bot" }];
   };
-  assertEquals(await fileHotspotIssues(data, flaky, found, { nowMs: later, threshold: 2 }), []);
+  assertEquals(await fileHotspotIssues(data, flaky, found, { nowMs: later, threshold: 2, ...ME }), []);
   assertEquals(calls, 1);
   assertEquals(seen, [hotspotIssueMarker("o/r", "hot.ts")]);
   assertEquals(rankHotspots(data, { nowMs: later })[0].splitIssueUrl, "https://github.com/o/r/issues/7");
@@ -267,9 +268,37 @@ test("a stale claim GitHub confirms was never filed is released and re-filed", a
     if (calls === 1) throw new Error("boom");
     return { number: 9, url: "https://github.com/o/r/issues/9" };
   };
-  assertEquals(await fileHotspotIssues(data, flaky, none, { nowMs: NOW, threshold: 2 }), []);
-  assertEquals(await fileHotspotIssues(data, flaky, none, { nowMs: NOW + STALE_CLAIM_MS + 1, threshold: 2 }), ["o/r:hot.ts"]);
+  assertEquals(await fileHotspotIssues(data, flaky, none, { nowMs: NOW, threshold: 2, ...ME }), []);
+  assertEquals(await fileHotspotIssues(data, flaky, none, { nowMs: NOW + STALE_CLAIM_MS + 1, threshold: 2, ...ME }), ["o/r:hot.ts"]);
   assertEquals(calls, 2);
+});
+
+test("a stale claim never adopts a foreign-authored marker issue; it is released and re-filed (provenance)", async () => {
+  const { data } = store();
+  for (const pr of [1, 2]) {
+    await recordConflictObservation(data, { repo: "o/r", prNumber: pr, headSha: `h${pr}`, baseRef: "main" }, async () => ["hot.ts"], iso(1));
+  }
+  let calls = 0;
+  const flaky = async () => {
+    calls++;
+    if (calls === 1) throw new Error("boom");
+    return { number: 9, url: "https://github.com/o/r/issues/9" };
+  };
+  const foreign = async () => [
+    { number: 66, url: "https://github.com/o/r/issues/66", author: "mallory" },
+    { number: 67, url: "https://github.com/o/r/issues/67", author: null },
+  ];
+  const later = NOW + STALE_CLAIM_MS + 1;
+  assertEquals(await fileHotspotIssues(data, flaky, foreign, { nowMs: NOW, threshold: 2, ...ME }), []);
+  // Filer identity unknown → the claim is kept (never risk a duplicate), nothing adopted.
+  const unknownMe = { filerLogin: async () => { throw new Error("no viewer"); } };
+  assertEquals(await fileHotspotIssues(data, flaky, foreign, { nowMs: later, threshold: 2, ...unknownMe }), []);
+  assertEquals(calls, 1);
+  assertEquals(rankHotspots(data, { nowMs: later })[0].splitIssueUrl, null);
+  // Known filer: foreign issues are ignored, the claim is released and the real issue is filed.
+  assertEquals(await fileHotspotIssues(data, flaky, foreign, { nowMs: later, threshold: 2, ...ME }), ["o/r:hot.ts"]);
+  assertEquals(calls, 2);
+  assertEquals(rankHotspots(data, { nowMs: later })[0].splitIssueUrl, "https://github.com/o/r/issues/9");
 });
 
 test("the files reader is asked for the exact observed head", async () => {
@@ -352,7 +381,7 @@ test("filing never ranks on a concurrent recording's uncommitted (later rolled-b
     calls++;
     return { number: 1, url: "https://github.com/o/r/issues/1" };
   };
-  const filing = fileHotspotIssues(data, create, none, { nowMs: NOW, threshold: 2 });
+  const filing = fileHotspotIssues(data, create, none, { nowMs: NOW, threshold: 2, ...ME });
   release();
   await pending;
   assertEquals(await filing, []);

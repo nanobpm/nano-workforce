@@ -4480,11 +4480,17 @@ export async function createIssue(
   return { number, url };
 }
 
-/** Find an issue (open or closed) in `repo` whose body contains the exact `marker` (issue #1498: the
- * hot-spot filer reconciles a stale claim against GitHub before it may create again). `null` when the
- * search answers with no match; THROWS when the search could not run, so the caller never mistakes an
- * unknown for "never filed". */
-export async function findIssueByMarker(repo: string, marker: string, token: string): Promise<{ number: number; url: string } | null> {
+/** Find EVERY issue (open or closed) in `repo` whose body contains the exact `marker` (issue #1498: the
+ * hot-spot filer reconciles a stale claim against GitHub before it may create again), each with its
+ * author login so the caller can reject a marker-bearing issue it did not file (the marker is a
+ * deterministic hash anyone can compute — PR #1506 review). `[]` when the search answers with no match;
+ * THROWS when the search could not run or was truncated, so the caller never mistakes an unknown for
+ * "never filed". */
+export async function findIssuesByMarker(
+  repo: string,
+  marker: string,
+  token: string,
+): Promise<Array<{ number: number; url: string; author: string | null }>> {
   if (!isRepoSlug(repo)) throw new Error(`invalid repo slug: ${repo}`);
   const q = encodeURIComponent(`repo:${repo} is:issue in:body "${marker.replace(/"/g, "")}"`);
   const res = await githubJson("github.search-issues", "GET", `search/issues?q=${q}&per_page=100`, token, undefined, GITHUB_REST_TIMEOUT_MS);
@@ -4492,13 +4498,24 @@ export async function findIssueByMarker(repo: string, marker: string, token: str
   // An incomplete or truncated search cannot prove absence: treat it as unknown (throw) so the caller
   // never deletes a claim and files a duplicate on a partial read.
   const total = typeof res.total_count === "number" ? res.total_count : Number.NaN;
-  const incomplete = res.incomplete_results === true || !Number.isFinite(total) || total > res.items.length;
+  if (res.incomplete_results === true || !Number.isFinite(total) || total > res.items.length) {
+    throw new Error("issue search incomplete; marker absence unknown");
+  }
+  const out: Array<{ number: number; url: string; author: string | null }> = [];
   for (const raw of res.items) {
     if (!isRecord(raw) || typeof raw.number !== "number" || typeof raw.html_url !== "string") continue;
-    if (typeof raw.body === "string" && raw.body.includes(marker)) return { number: raw.number, url: raw.html_url };
+    if (typeof raw.body !== "string" || !raw.body.includes(marker)) continue;
+    const login = isRecord(raw.user) && typeof raw.user.login === "string" ? raw.user.login : null;
+    out.push({ number: raw.number, url: raw.html_url, author: login });
   }
-  if (incomplete) throw new Error("issue search incomplete; marker absence unknown");
-  return null;
+  return out;
+}
+
+/** The login of the account this app files issues as (`GET /user`). THROWS when it cannot be read. */
+export async function fetchViewerLogin(token: string): Promise<string> {
+  const res = await githubJson("github.viewer", "GET", "user", token, undefined, GITHUB_REST_TIMEOUT_MS);
+  if (res === null || !isRecord(res) || typeof res.login !== "string" || res.login === "") throw new Error("viewer login unavailable");
+  return res.login;
 }
 
 /** Best-effort read of an issue's lifecycle state (issue #1243: the skipped-run ownership guard and

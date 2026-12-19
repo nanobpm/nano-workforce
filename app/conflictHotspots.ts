@@ -196,8 +196,11 @@ export function hotspotIssueMarker(repo: string, file: string): string {
   return `<!-- nwf-conflict-hotspot: ${digest} -->`;
 }
 
-/** Look up an already-filed split issue by its marker: `null` = confirmed none; throws = unknown. */
-export type IssueFinder = (repo: string, marker: string) => Promise<{ number: number; url: string } | null>;
+/** Look up EVERY issue carrying a marker, with its author: `[]` = confirmed none; throws = unknown. */
+export type IssueFinder = (repo: string, marker: string) => Promise<Array<{ number: number; url: string; author: string | null }>>;
+
+/** The login of the account the filer creates issues as; throws when unknown. */
+export type FilerLogin = () => Promise<string>;
 
 export type IssueCreator = (repo: string, title: string, body: string) => Promise<{ number: number; url: string }>;
 
@@ -211,12 +214,12 @@ export async function fileHotspotIssues(
   data: HotspotStore,
   createIssue: IssueCreator,
   findIssue: IssueFinder,
-  opts: { nowMs: number; threshold?: number },
+  opts: { nowMs: number; threshold?: number; filerLogin: FilerLogin },
 ): Promise<string[]> {
   const threshold = opts.threshold ?? hotspotThreshold();
   if (threshold <= 0) return [];
   const filed: string[] = [];
-  await reconcileStaleClaims(data, findIssue, opts.nowMs);
+  await reconcileStaleClaims(data, findIssue, opts.filerLogin, opts.nowMs);
   // Rank through the same process-wide queue as `recordConflictObservation`'s transaction, so the read
   // never sees a concurrent recording's uncommitted (possibly rolled-back) file rows.
   const ranked = await serialSync(() => rankHotspots(data, { nowMs: opts.nowMs }));
@@ -265,7 +268,7 @@ function ledgerWrite(data: HotspotStore, sql: string, params: unknown[]): Promis
 /** How long a URL-less claim must age before it is reconciled (lets the search index catch up). */
 export const STALE_CLAIM_MS = 60 * 60 * 1000;
 
-async function reconcileStaleClaims(data: HotspotStore, findIssue: IssueFinder, nowMs: number): Promise<void> {
+async function reconcileStaleClaims(data: HotspotStore, findIssue: IssueFinder, filerLogin: FilerLogin, nowMs: number): Promise<void> {
   let stale: Array<{ repo: string; file: string }>;
   try {
     stale = data
@@ -277,9 +280,22 @@ async function reconcileStaleClaims(data: HotspotStore, findIssue: IssueFinder, 
     console.warn(`[hotspots] stale-claim scan failed: ${err}`);
     return;
   }
+  if (stale.length === 0) return;
+  // Provenance (PR #1506 review): the marker is a deterministic hash anyone who can open an issue can
+  // compute, so only an issue authored by the filer's OWN account is adopted. A foreign marker-bearing
+  // issue is ignored (treated as absent), so it can neither suppress nor impersonate the real filing.
+  // An unknown filer identity is an unknown: keep every claim and retry next pass.
+  let me: string;
+  try {
+    me = (await filerLogin()).toLowerCase();
+  } catch (err) {
+    console.warn(`[hotspots] stale-claim reconcile deferred (filer login unknown): ${err}`);
+    return;
+  }
   for (const c of stale) {
     try {
-      const found = await findIssue(c.repo, hotspotIssueMarker(c.repo, c.file));
+      const candidates = await findIssue(c.repo, hotspotIssueMarker(c.repo, c.file));
+      const found = candidates.find((i) => i.author !== null && i.author.toLowerCase() === me) ?? null;
       if (found) {
         await ledgerWrite(data, "UPDATE conflict_hotspot_issues SET issue_number = ?, issue_url = ? WHERE repo = ? AND file = ? AND issue_url IS NULL", [
           found.number,
