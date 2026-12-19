@@ -134,7 +134,7 @@ function nz(v: string | null | undefined): string {
  *  `unknown` for all of them, and a command produced before the recorded activation is `unknown`
  *  too — never charged to a worker that cannot be shown to own it. A missing join
  *  stays `unknown`. */
-export function computeRows(db: SqliteDb, fromIso: string, toIso: string, insertedAtOrBeforeRowid: number | null = null): ComputeRow[] {
+export function computeRows(db: SqliteDb, fromIso: string, toIso: string, insertedAtOrBeforeSeq: number | null = null): ComputeRow[] {
   const rows = db.all<{
     agent_instance_key: string;
     history_item_key: string;
@@ -174,8 +174,8 @@ export function computeRows(db: SqliteDb, fromIso: string, toIso: string, insert
        LEFT JOIN agent_job_attempts a ON a.job_key = u.job_key
        LEFT JOIN (SELECT job_key, COUNT(DISTINCT activation_key) AS n FROM compute_command_usage
                    WHERE activation_key IS NOT NULL GROUP BY job_key) ac ON ac.job_key = u.job_key
-      WHERE u.produced_at >= ? AND u.produced_at < ? AND (? IS NULL OR u.rowid <= ?)`,
-    [canonicalProducedAt(fromIso) ?? fromIso, canonicalProducedAt(toIso) ?? toIso, insertedAtOrBeforeRowid, insertedAtOrBeforeRowid],
+      WHERE u.produced_at >= ? AND u.produced_at < ? AND (? IS NULL OR u.insert_seq <= ?)`,
+    [canonicalProducedAt(fromIso) ?? fromIso, canonicalProducedAt(toIso) ?? toIso, insertedAtOrBeforeSeq, insertedAtOrBeforeSeq],
   );
   return rows.map((r) => ({
     agentInstanceKey: r.agent_instance_key,
@@ -477,10 +477,11 @@ export function computeExecutions(
   const to = cursor ? cursor.t : (opts.window?.to ?? new Date(window.toMs).toISOString());
   // Membership snapshot: a row inserted after the first page would otherwise slot in before the
   // cursor's sort key and be skipped (or shift totals) — later pages see the first page's set. The
-  // watermark is the table's insertion order (rowid), read with the first page, NOT a timestamp: a
-  // collection pass stamps `collected_at` before it awaits history, so its later inserts can carry a
-  // time earlier than the first-page read. Upserts keep their rowid, so membership stays stable.
-  const snapshot = cursor ? cursor.s : (db.all<{ m: number | null }>("SELECT MAX(rowid) AS m FROM compute_command_usage")[0]?.m ?? 0);
+  // watermark is the table's never-reused insertion sequence (migration 236), read with the first
+  // page — NOT a timestamp (a collection pass stamps `collected_at` before it awaits history, so its
+  // later inserts can carry an earlier time) and NOT rowid (retention deletes rows and SQLite can
+  // reissue the highest deleted rowid). Upserts keep their sequence, so membership stays stable.
+  const snapshot = cursor ? cursor.s : (db.all<{ m: number | null }>("SELECT n AS m FROM compute_command_usage_seq WHERE id = 1")[0]?.m ?? 0);
   const filters = opts.filters ?? {};
   const order = opts.order;
   const rows = applyFilters(computeRows(db, from, to, snapshot), filters)

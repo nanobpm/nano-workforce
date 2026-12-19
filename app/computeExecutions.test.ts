@@ -251,3 +251,18 @@ test("a Velocity breakdown row links to exactly the executions behind its aggreg
   assertEquals([out.page.totalItems, out.items[0]?.historyItemKey], [g?.commands, "2"]);
   assertEquals(computeExecutionsUrl({ since: "24h", filters: {}, order: "rss" }), "/app/api/compute/executions?since=24h&order=rss");
 });
+
+test("retention deleting the watermark row between pages cannot let a reused rowid join the pinned set", () => {
+  const db = freshDb();
+  insert(db, { key: "10", cpuUs: 10_000_000 });
+  insert(db, { key: "05", cpuUs: 5_000_000 });
+  insert(db, { key: "old", cpuUs: 1_000_000, at: iso(2 * 3_600_000) });
+  const first = computeExecutions(db, { ...q({ limit: "1" }), nowMs: NOW });
+  // Retention removes the highest-rowid row (the page-1 watermark); SQLite would then hand its rowid
+  // to the next insert, which must still be excluded from the pinned membership.
+  db.run("DELETE FROM compute_command_usage WHERE history_item_key = 'old'");
+  insert(db, { key: "20", cpuUs: 20_000_000, at: iso(30_000) });
+  const next = computeExecutions(db, { ...q({ limit: "5", cursor: first.page.endCursor ?? "" }), nowMs: NOW + 1_000 });
+  assertEquals(next.page.totalItems, 2);
+  assertEquals(next.items.map((e) => e.historyItemKey), ["05"]);
+});
