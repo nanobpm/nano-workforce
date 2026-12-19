@@ -169,8 +169,17 @@ function historyCompute(items, parses, partial, filtered) {
         if (p !== undefined && p.status !== "not_applicable")
             unique.push(p);
     });
-    if (unique.length === 0)
-        return undefined;
+    if (unique.length === 0) {
+        // No Bash results to measure: keep only the scope warnings (never invent CPU/RSS figures).
+        if (!partial && !filtered)
+            return undefined;
+        const scope = [];
+        if (partial)
+            scope.push("partial history");
+        if (filtered)
+            scope.push("filtered history");
+        return { measured: 0, eligible: 0, partial, filtered, summary: scope.join(" \u00b7 ") };
+    }
     const t = summariseToolResources(unique);
     const eligible = unique.length;
     const parts = [];

@@ -206,3 +206,15 @@ test("partial and filtered histories are identified as such", () => {
   assert.equal(v.compute?.filtered, true);
   assert.match(v.compute?.summary ?? "", /partial history \u00b7 filtered history$/);
 });
+
+test("partial/filtered histories with no Bash results keep scope warnings without inventing figures", () => {
+  for (const items of [[], [{ ...bash("x"), toolCalls: [] , role: "ASSISTANT" as Rec["role"] }]] as Rec[][]) {
+    const v = agentHistoryView(hist(items, 10), { filtered: true });
+    assert.equal(v.compute?.partial, true);
+    assert.equal(v.compute?.filtered, true);
+    assert.equal(v.compute?.cpu, undefined);
+    assert.equal(v.compute?.highestCommandRss, undefined);
+    assert.equal(v.compute?.summary, "partial history \u00b7 filtered history");
+  }
+  assert.equal(agentHistoryView(hist([])).compute, undefined);
+});
