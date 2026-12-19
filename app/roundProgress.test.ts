@@ -12,6 +12,7 @@ import { rejects } from "node:assert/strict";
 import { test } from "node:test";
 import { assert, assertEquals, assertStringIncludes } from "#test-assert";
 import { convergedHeadRoute, decideProgress, MAX_HUSK_RETRIES, noProgressQuestion, routeProgress } from "./roundProgress.ts";
+import { applyWaitTransition } from "../test/waitTransition.ts";
 
 // ── The canonical router ────────────────────────────────────────────────────
 
@@ -211,8 +212,17 @@ function fakeApp(
       },
       // `armReadinessWait` (#1407) upserts through one SQL statement; the readiness-wait key is
       // covered by app/readinessWait.test.ts, so this double just accepts it.
+      // The park itself is one owner-fenced `UPDATE "pull_requests"` (#1593 review): mirror it onto
+      // the store and record it as an update, like the table double above.
       open() {
-        const h = { exec: async () => ({ changed: 1 }), tx: <T>(fn: (q: typeof h) => Promise<T>) => fn(h) };
+        const h = {
+          exec: async (sql: string, p: unknown[] = []) =>
+            applyWaitTransition(sql, p, (k) => store.get(k), (key, patch) => {
+              updates.push({ key, patch });
+              store.set(key, { ...(store.get(key) ?? { pr_key: key }), ...patch });
+            }) ?? { changed: 1 },
+          tx: <T>(fn: (q: typeof h) => Promise<T>) => fn(h),
+        };
         return h;
       },
     },
@@ -787,7 +797,8 @@ test("progress-check: a lost completion-ack REDELIVERS the same job — the reco
 
 test("progress-check: the first observed round (no baseline) continues and records the baseline", async () => {
   const handler = await makeUnderTest(async () => "sha-1");
-  const { app, updates } = fakeApp(); // no row yet -> previousHead null
+  // The tracked row exists (submitPr creates it) but has no baseline yet -> previousHead null.
+  const { app, updates } = fakeApp({ last_round_head: null });
   const out = await handler({ processInstanceKey: "pik", variables: { prKey: "o/r#1", status: "addressed", repo: "o/r", prNumber: 1, round: 1 } } as any, app as any);
   assertEquals(out.progressed, true, "no baseline yet fails open");
   assertEquals(updates[0]!.patch.last_round_head, "sha-1");

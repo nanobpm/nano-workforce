@@ -117,7 +117,7 @@ import {
   runStartOnIssue,
   toFeedbackReview,
 } from "../../app/operatorFeedback.ts";
-import { armReadinessWait, clearReadinessWait, readinessWaitKeyFor } from "../../app/readinessWait.ts";
+import { clearReadinessWait, readinessWaitKeyFor, transitionWithReadinessWait } from "../../app/readinessWait.ts";
 import { ORPHANED_STATUS } from "../../app/reconcile.ts";
 import { isReviewMissingOrStale } from "../../app/reviewWait.ts";
 import { parsePr, prsTracking } from "../../app/service.ts";
@@ -948,21 +948,14 @@ const handler = makeHandler({
   },
   ownsRunLive: ownsRunLive,
   parkForAssessment: async (app, prKey, cutoff, processInstanceKey, waitKey) => {
-    const prs = app.data.table<{
-      pr_key: string;
-      status: string | null;
-      waiting_since: string | null;
-      updated_at: string | null;
-      process_key: string | null;
-    }>("pull_requests", "pr_key");
-    // Same ownership fence as progress-check's commit: fail open only when either key is absent.
-    const owner = (await prs.get(prKey))?.process_key ?? null;
-    if (owner !== null && processInstanceKey !== null && String(owner) !== processInstanceKey) return false;
-    // Arm the wait BEFORE parking the row, so the poller never sees a parked row without its key.
-    if (waitKey !== "") await armReadinessWait(app.data, prKey, waitKey);
-    else await clearReadinessWait(app.data, prKey);
-    await prs.update(prKey, { status: "waiting_review", waiting_since: cutoff, updated_at: cutoff });
-    return true;
+    // Same ownership fence as progress-check's commit (fail open only when either key is absent),
+    // checked ATOMICALLY with the park and the key arm/clear (#1593 review): a stale job can never
+    // overwrite — or, on the legacy keyless branch, delete — a replacement run's armed key.
+    return transitionWithReadinessWait(app.data, prKey, { owner: processInstanceKey }, waitKey, {
+      status: "waiting_review",
+      waiting_since: cutoff,
+      updated_at: cutoff,
+    });
   },
   endAssessmentRow: async (app, prKey, processInstanceKey, waitKey) => {
     const prs = app.data.table<{ pr_key: string; status: string | null; updated_at: string | null; process_key: string | null }>("pull_requests", "pr_key");

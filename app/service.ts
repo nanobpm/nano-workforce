@@ -132,7 +132,7 @@ import { type IssueComment, listIssueComments, retryOutstandingIssuePrLinks } fr
 import { pollLineage } from "./lineage.ts";
 import { DEQUEUED_OUTCOME, hasOutstandingQueueEntry, type NativeArmProbe, outstandingQueueEntry, queueObservationGeneration, recordDequeued } from "./mergeAudit.ts";
 import { mergeGroupWaitReason, pendingSkewRoute, recordMergeGroupEviction, routedRow, skewRouteOverride } from "./mergeGroupSkew.ts";
-import { clearReadinessWait, readinessCorrelationKey, WAIT_KEY_HELD_SQL } from "./readinessWait.ts";
+import { clearReadinessWait, readinessCorrelationKey, transitionWithReadinessWait, WAIT_KEY_HELD_SQL } from "./readinessWait.ts";
 import { type RebaseReviewDecision, rebaseReviewDecision, recordRebaseDecision, reviewVerdictClean } from "./rebaseReviewCarry.ts";
 
 /** The GitHub-backed {@link NativeArmProbe} for `prKey` (issue #1140): asked before an expired native
@@ -4579,14 +4579,25 @@ export async function handoffWaitingMergeToConvergence(
     // restart after successor publication can never lose the predecessor's key. The retry pass only
     // acts once the row's owner is no longer this key (i.e. the successor is published); a rollback
     // clears it.
-    // The successor loop arms its own waits (issue #1407): drop the predecessor's key first.
-    await clearReadinessWait(data, prKey);
-    await prs(data).update(prKey, {
-      status: "waiting_review",
-      waiting_since: handoffTs,
-      updated_at: handoffTs,
-      ...(mergeKey != null ? { retire_pending_key: mergeKey } : {}),
-    });
+    // The successor loop arms its own waits (issue #1407): drop the predecessor's key — in ONE
+    // transaction with the staging write, fenced on the owner/stage read above (#1593 review), so a
+    // cancel/resubmit that replaced the owner and armed K2 since that read keeps K2.
+    const staged = await transitionWithReadinessWait(
+      data,
+      prKey,
+      { owner: freshOwner, strict: true, status: String(fresh.status) },
+      "",
+      {
+        status: "waiting_review",
+        waiting_since: handoffTs,
+        updated_at: handoffTs,
+        ...(mergeKey != null ? { retire_pending_key: mergeKey } : {}),
+      },
+    );
+    if (!staged) {
+      console.log(`[poller] ${logContext} handoff ${prKey}: owner/stage changed before staging; skipping`);
+      return;
+    }
     // SUCCESSOR FIRST, then retire (issue #943). The old order — cancel the merge instance, THEN
     // `submitPr` — orphaned nanobpm/nano-bpm#1452: the derived tracking status folds the cancel in
     // asynchronously, so `submitPr` still read the row's `process_key` as a LIVE owner, returned

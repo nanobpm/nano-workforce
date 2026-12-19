@@ -10,6 +10,7 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { assert, assertEquals, assertStringIncludes } from "#test-assert";
 import { reviewCasOpen } from "../test/reviewCas.ts";
+import { applyWaitTransition } from "../test/waitTransition.ts";
 import { withTrackingViews } from "../test/trackingViews.ts";
 import { READINESS_READY_MESSAGE } from "./readiness.ts";
 import { armReadinessWait, clearReadinessWait, readinessCorrelationKey, readinessWaitKeyFor, WAIT_KEY_HELD_SQL } from "./readinessWait.ts";
@@ -63,6 +64,8 @@ function memData(prRows: Row[] = []) {
       const held = armed === undefined ? wk === PR_KEY : armed === wk;
       return held ? cas.exec(sql.replace(` AND ${WAIT_KEY_HELD_SQL}`, ""), p.slice(0, -2)) : Promise.resolve({ changed: 0 });
     }
+    const staged = applyWaitTransition(sql, p, (k) => prRows.find((r) => r.pr_key === k));
+    if (staged) return Promise.resolve(staged);
     if (!sql.includes("readiness_waits")) return cas.exec(sql, p);
     // biome-ignore lint/suspicious/noExplicitAny: node:sqlite binding params.
     const r = db.prepare(sql).run(...(p as any[]));
@@ -290,4 +293,38 @@ test("#1593 review: the timer-arm consume is guarded on the wait key sampled wit
   });
   assertEquals(verdict.reviewFound, false);
   assertEquals(waits()[0]?.wait_key, "K2");
+});
+
+test("#1593 review: a stale job cannot overwrite a replacement's armed key (owner-fenced park)", async () => {
+  const { transitionWithReadinessWait } = await import("./readinessWait.ts");
+  const rows: Row[] = [{ pr_key: PR_KEY, process_key: "old", status: "converging" }];
+  const { data } = memData(rows);
+  // The replacement owner parks and arms K2 after the stale job's ownership check.
+  rows[0]!.process_key = "new";
+  assert(await transitionWithReadinessWait(data, PR_KEY, { owner: "new" }, "K2", { status: "waiting_review" }));
+  const stale = await transitionWithReadinessWait(data, PR_KEY, { owner: "old" }, "K1", { status: "waiting_review", waiting_since: "x" });
+  assertEquals(stale, false, "the stale park is refused");
+  assertEquals(await readinessCorrelationKey(data, PR_KEY), "K2", "the replacement's key survives");
+  assertEquals(rows[0]!.waiting_since, undefined, "the stale park wrote nothing");
+  // The legacy (keyless) branch's clear is fenced the same way.
+  assertEquals(await transitionWithReadinessWait(data, PR_KEY, { owner: "old" }, "", { status: "waiting_review" }), false);
+  assertEquals(await readinessCorrelationKey(data, PR_KEY), "K2", "a stale legacy clear never deletes the replacement's key");
+});
+
+test("#1593 review: a strict owner+stage fence refuses a handoff staged after a replacement armed its key", async () => {
+  const { transitionWithReadinessWait } = await import("./readinessWait.ts");
+  const rows: Row[] = [{ pr_key: PR_KEY, process_key: "merge-1", status: "waiting_merge" }];
+  const { data } = memData(rows);
+  rows[0]!.process_key = "conv-2";
+  rows[0]!.status = "waiting_review";
+  await armReadinessWait(data, PR_KEY, "K2");
+  const staged = await transitionWithReadinessWait(data, PR_KEY, { owner: "merge-1", strict: true, status: "waiting_merge" }, "", { status: "waiting_review" });
+  assertEquals(staged, false);
+  assertEquals(await readinessCorrelationKey(data, PR_KEY), "K2", "the handoff cleanup never deletes the replacement's key");
+  // While the predecessor still owns the row, the staging clears its key in the same transition.
+  rows[0]!.process_key = "merge-1";
+  rows[0]!.status = "waiting_merge";
+  assert(await transitionWithReadinessWait(data, PR_KEY, { owner: "merge-1", strict: true, status: "waiting_merge" }, "", { status: "waiting_review" }));
+  assertEquals(await readinessCorrelationKey(data, PR_KEY), PR_KEY);
+  assertEquals(rows[0]!.status, "waiting_review");
 });
