@@ -198,7 +198,16 @@ export async function endAssessmentWaitRow(
       [prKey, ...fp],
     );
     if (Number(rows[0] ? Reflect.get(rows[0], "held") : 0) !== 1) return false;
-    await q.exec(`UPDATE "pull_requests" SET "status" = 'converging', "updated_at" = ? WHERE ${fence} AND "status" = 'waiting_review'`, [now, ...fp]);
+    // The exit ADVANCES the shared generation to this job (#1593 review) in the same write: a
+    // concurrent duplicate delivery of THIS job that later tries to park K2 then meets its own stamp
+    // with no park in force, so the STAMP_FENCE_SQL replay arm fences it out instead of arming a
+    // wait for a job that already completed through this non-park exit.
+    await q.exec(
+      `UPDATE "pull_requests" SET "status" = CASE WHEN "status" = 'waiting_review' THEN 'converging' ELSE "status" END,
+         "last_progress_job_key" = COALESCE(?, "last_progress_job_key"), "updated_at" = ?
+       WHERE ${fence} AND ("status" = 'waiting_review' OR ? IS NOT NULL)`,
+      [jk, now, ...fp, jk],
+    );
     if (waitKey !== undefined) await q.exec(`DELETE FROM "readiness_waits" WHERE "pr_key" = ? AND "wait_key" = ?`, [prKey, waitKey]);
     if (also) await also(q);
     return true;
