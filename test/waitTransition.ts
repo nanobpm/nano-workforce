@@ -1,9 +1,12 @@
 // In-memory mirror of `transitionWithReadinessWait`'s owner-fenced row UPDATE (app/readinessWait.ts,
 // #1593 review) for mock DataLayers that keep `pull_requests` as JS rows. Returns `null` when `sql` is
-// not that statement, so a double can fall through to its other handlers.
+// not that statement, so a double can fall through to its other handlers. `waitOf` reads the PR's armed
+// wait key (for the same-job replay arm of the generation fence); omitted ⇒ none armed.
+import { newerGeneration } from "../app/readinessWait.ts";
+
 type Row = Record<string, unknown>;
 
-const RE = /^UPDATE "pull_requests" SET (.+?) WHERE "pr_key" = \? AND \((.+?)\)( AND "status" = \?)?( AND \("last_progress_job_key" IS \? OR "last_progress_job_key" = \?\))?$/s;
+const RE = /^UPDATE "pull_requests" SET (.+?) WHERE "pr_key" = \? AND \((.+?)\)( AND "status" = \?)?( AND \("last_progress_job_key" IS NULL\s+OR length.*)?$/s;
 
 export function applyWaitTransition(
   sql: string,
@@ -13,6 +16,7 @@ export function applyWaitTransition(
     const r = rowOf(k);
     if (r) Object.assign(r, patch);
   },
+  waitOf: (prKey: string) => string | undefined = () => undefined,
 ): { changed: number } | null {
   const m = RE.exec(sql);
   if (!m) return null;
@@ -26,8 +30,9 @@ export function applyWaitTransition(
   if (!row) return { changed: 0 };
   if (m[4]) {
     const cur = row.last_progress_job_key ?? null;
-    const observed = params[stampAt] ?? null;
-    if (cur !== observed && cur !== params[stampAt + 1]) return { changed: 0 };
+    const jobKey = String(params[stampAt]);
+    const replay = cur === jobKey && row.status === "waiting_review" && params[stampAt + 4] != null && waitOf(prKey) === params[stampAt + 4];
+    if (!newerGeneration(jobKey, cur == null ? null : String(cur)) && !replay) return { changed: 0 };
   }
   const pk = row.process_key;
   const ownerOk = strict

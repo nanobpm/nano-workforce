@@ -1938,30 +1938,24 @@ test("converge-gate #1176: an already-escalated pass parks the PR row for the po
   assertEquals(parked, [["o/r#1", second.reviewWaitCutoff]]);
 });
 
-test("converge-gate #1593: the assessment park is fenced on the generation observed at delivery START", async () => {
+test("converge-gate #1593: the assessment park is fenced on the job's OWN generation, not a stamp read mid-delivery", async () => {
   const mem = memoryCloserLookStore();
   const stamps: unknown[] = [];
-  let current: string | null = "J0";
   const { makeHandler } = await import("../workers/converge-gate/worker.ts");
   const gate = makeHandler({
     readThreads: async () => [],
-    readReview: async () => {
-      current = "LATER"; // a newer park lands while this delivery is in GitHub I/O
-      return { body: CLOSER_LOOK, commitId: ASSESS_HEAD };
-    },
+    readReview: async () => ({ body: CLOSER_LOOK, commitId: ASSESS_HEAD }),
     readHeadSha: async () => ASSESS_HEAD,
     readComments: async () => [],
     closerLook: () => mem.store,
-    readStamp: async () => current,
     parkForAssessment: async (_app, _k, _c, _p, _w, stamp) => {
       stamps.push(stamp);
       return true;
     },
   });
-  await gate({ ...JOB, jobKey: "G1" }, {} as any);
-  current = "J0";
-  await gate({ ...JOB, jobKey: "G2" }, {} as any);
-  assertEquals(stamps, [{ observed: "J0", jobKey: "G2" }]);
+  await gate({ ...JOB, jobKey: "101" }, {} as any);
+  await gate({ ...JOB, jobKey: "102" }, {} as any);
+  assertEquals(stamps, [{ jobKey: "102" }]);
 });
 
 test("converge-gate #1176: a redelivered escalation job replays its result instead of parking", async () => {
