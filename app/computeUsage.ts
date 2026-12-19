@@ -16,11 +16,11 @@
 //   status change is never double counted here either.
 
 import type { SqliteDb } from "@nanobpm/urban";
-import type { ComputeBreakdown, ComputeCollection, ComputeGroup, ComputeMetrics, ComputePoint, ComputeSummary } from "../nano-generated/api-io.d.ts";
+import type { ComputeBreakdown, ComputeCollection, ComputeExecution, ComputeExecutions, ComputeGroup, ComputeMetrics, ComputePoint, ComputeSummary } from "../nano-generated/api-io.d.ts";
 import { canonicalProducedAt } from "./computeCollect.ts";
 import { readEnv } from "./contracts.ts";
 
-export type { ComputeBreakdown, ComputeCollection, ComputeMetrics, ComputeSummary };
+export type { ComputeBreakdown, ComputeCollection, ComputeExecution, ComputeExecutions, ComputeMetrics, ComputeSummary };
 
 const HOUR_MS = 3_600_000;
 
@@ -50,6 +50,12 @@ export type ComputeFilters = Partial<Record<ComputeDimension, string>>;
 
 /** One attributed projection row (enums and counters only). */
 export interface ComputeRow {
+  agentInstanceKey: string;
+  historyItemKey: string;
+  jobKey: string | null;
+  elementInstanceKey: string | null;
+  processInstanceKey: string | null;
+  rootProcessInstanceKey: string | null;
   producedAt: string;
   command: string;
   kind: string;
@@ -127,6 +133,12 @@ function nz(v: string | null | undefined): string {
  *  stays `unknown`. */
 export function computeRows(db: SqliteDb, fromIso: string, toIso: string): ComputeRow[] {
   const rows = db.all<{
+    agent_instance_key: string;
+    history_item_key: string;
+    job_key: string | null;
+    element_instance_key: string | null;
+    process_instance_key: string | null;
+    root_process_instance_key: string | null;
     produced_at: string;
     command_family: string;
     command_kind: string;
@@ -141,7 +153,8 @@ export function computeRows(db: SqliteDb, fromIso: string, toIso: string): Compu
     wall_us: number | null;
     max_rss_bytes: number | null;
   }>(
-    `SELECT u.produced_at, u.command_family, u.command_kind, u.command_scope,
+    `SELECT u.agent_instance_key, u.history_item_key, u.job_key, u.element_instance_key,
+            u.process_instance_key, u.root_process_instance_key, u.produced_at, u.command_family, u.command_kind, u.command_scope,
             COALESCE(
               (SELECT fr.repo FROM feature_runs fr WHERE fr.process_key IN (u.root_process_instance_key, u.process_instance_key) LIMIT 1),
               (SELECT p.repo FROM plans p WHERE p.process_key IN (u.root_process_instance_key, u.process_instance_key) LIMIT 1)
@@ -159,6 +172,12 @@ export function computeRows(db: SqliteDb, fromIso: string, toIso: string): Compu
     [canonicalProducedAt(fromIso) ?? fromIso, canonicalProducedAt(toIso) ?? toIso],
   );
   return rows.map((r) => ({
+    agentInstanceKey: r.agent_instance_key,
+    historyItemKey: r.history_item_key,
+    jobKey: r.job_key,
+    elementInstanceKey: r.element_instance_key,
+    processInstanceKey: r.process_instance_key,
+    rootProcessInstanceKey: r.root_process_instance_key,
     producedAt: r.produced_at,
     command: nz(r.command_family),
     kind: nz(r.command_kind),
@@ -275,7 +294,7 @@ export function computeBreakdown(db: SqliteDb, opts: { since: ComputeRange; nowM
     groups.set(r[opts.by], list);
   }
   const out = [...groups.entries()]
-    .map(([key, g]): ComputeGroup => ({ key, ...metricsOf(g) }))
+    .map(([key, g]): ComputeGroup => ({ key, ...metricsOf(g), executionsUrl: computeExecutionsUrl({ since: opts.since, filters: { ...filters, [opts.by]: key } }) }))
     .sort((a, b) => (b.cpuSeconds ?? -1) - (a.cpuSeconds ?? -1) || b.commands - a.commands || a.key.localeCompare(b.key));
   return { since: opts.since, from, to, filters, by: opts.by, groups: out, collection: computeCollection(db, opts.nowMs) };
 }
@@ -286,4 +305,175 @@ export function computeBreakdown(db: SqliteDb, opts: { since: ComputeRange; nowM
 export function computeAuthorized(req: { headers: Headers }, env: Record<string, string | undefined> = process.env): boolean {
   const secret = readEnv("NANO_PR_WEBHOOK_SECRET", env) ?? "";
   return !secret || req.headers.get("x-hook-secret") === secret;
+}
+
+// ── Execution drill-down (issue #1560) ──────────────────────────────────────────────────────────
+// `listComputeExecutions` (`d8ctl … compute executions`) lists the individual commands behind an
+// aggregate, so a large Velocity figure traces to its contributing command and on to the agent
+// history item that produced it. It is the SAME canonical row read (`computeRows`) and filter set
+// as the summary/breakdown — never a second projection — and it returns identifiers,
+// classification enums and counters only: never commands, arguments or output. The transcript
+// itself is not copied: each execution links to the authorized history read
+// (`getAgentInstanceHistory`), which owns access control and read-as-absence for expired history.
+
+export const COMPUTE_EXECUTION_ORDERS = ["cpu", "wall", "rss"] as const;
+export type ComputeExecutionOrder = (typeof COMPUTE_EXECUTION_ORDERS)[number];
+export const COMPUTE_EXECUTIONS_DEFAULT_LIMIT = 50;
+export const COMPUTE_EXECUTIONS_MAX_LIMIT = 200;
+const COMPUTE_PATH = "/app/api/compute";
+const HISTORY_PATH = "/app/api/agentic/agent-instances/";
+
+/** Cursor = the pinned window plus the last row's sort key, so later pages neither shift with `now`
+ *  nor skip or repeat rows on ties. Opaque base64url JSON. */
+interface ExecutionCursor {
+  o: ComputeExecutionOrder;
+  f: string;
+  t: string;
+  v: number | null;
+  a: string;
+  h: string;
+}
+
+export type ExecutionsQueryResult = { ok: true; value: { since: ComputeRange; order: ComputeExecutionOrder; limit: number; filters: ComputeFilters; cursor: ExecutionCursor | null } } | { ok: false; error: string };
+
+const STATUS_FILTER_VALUES: readonly string[] = [...COMMIT_STATUSES, UNKNOWN];
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function decodeCursor(raw: string): ExecutionCursor | null {
+  try {
+    const v: unknown = JSON.parse(Buffer.from(raw, "base64url").toString("utf8"));
+    if (!isRecord(v)) return null;
+    const { o, f, t, a, h } = v;
+    const val = v.v;
+    const order = COMPUTE_EXECUTION_ORDERS.find((x) => x === o);
+    if (!order || typeof f !== "string" || typeof t !== "string" || typeof a !== "string" || typeof h !== "string") return null;
+    if (!(val === null || (typeof val === "number" && Number.isFinite(val)))) return null;
+    if (!Number.isFinite(Date.parse(f)) || !Number.isFinite(Date.parse(t))) return null;
+    return { o: order, f, t, v: val, a, h };
+  } catch {
+    return null;
+  }
+}
+
+function encodeCursor(c: ExecutionCursor): string {
+  return Buffer.from(JSON.stringify(c), "utf8").toString("base64url");
+}
+
+/** Validates every drill-down input; an invalid value is a 400, never silently ignored. */
+export function parseComputeExecutionsQuery(query: Record<string, string | number | undefined | null>): ExecutionsQueryResult {
+  const str = (k: string): string | undefined => {
+    const v = query[k];
+    return v === undefined || v === null ? undefined : String(v);
+  };
+  const since = parseComputeRange(str("since"));
+  if (!since) return { ok: false, error: `since must be one of ${COMPUTE_RANGES.join(", ")}` };
+  const order = COMPUTE_EXECUTION_ORDERS.find((o) => o === (str("order") ?? "cpu").trim());
+  if (!order) return { ok: false, error: `order must be one of ${COMPUTE_EXECUTION_ORDERS.join(", ")}` };
+  const rawLimit = (str("limit") ?? "").trim();
+  const limit = rawLimit === "" ? COMPUTE_EXECUTIONS_DEFAULT_LIMIT : Number(rawLimit);
+  if (!Number.isInteger(limit) || limit < 1 || limit > COMPUTE_EXECUTIONS_MAX_LIMIT) return { ok: false, error: `limit must be an integer from 1 to ${COMPUTE_EXECUTIONS_MAX_LIMIT}` };
+  const filters = parseComputeFilters(Object.fromEntries(COMPUTE_DIMENSIONS.map((d) => [d, str(d)])));
+  if (filters.status !== undefined && !STATUS_FILTER_VALUES.includes(filters.status)) return { ok: false, error: `status must be one of ${STATUS_FILTER_VALUES.join(", ")}` };
+  const rawCursor = str("cursor")?.trim();
+  let cursor: ExecutionCursor | null = null;
+  if (rawCursor) {
+    cursor = decodeCursor(rawCursor);
+    if (!cursor) return { ok: false, error: "cursor is malformed" };
+    if (cursor.o !== order) return { ok: false, error: "cursor was issued for a different order" };
+  }
+  return { ok: true, value: { since, order, limit, filters, cursor } };
+}
+
+function metricOf(r: ComputeRow, order: ComputeExecutionOrder): number | null {
+  if (r.measurementState !== "measured") return null;
+  return order === "cpu" ? r.cpuUs : order === "wall" ? r.wallUs : r.maxRssBytes;
+}
+
+/** Highest metric first, unmeasured (null) last, ties broken by the projection's primary key. */
+function compareExecutions(av: number | null, aa: string, ah: string, bv: number | null, ba: string, bh: string): number {
+  if (av !== bv) {
+    if (av === null) return 1;
+    if (bv === null) return -1;
+    return bv - av;
+  }
+  return aa < ba ? -1 : aa > ba ? 1 : ah < bh ? -1 : ah > bh ? 1 : 0;
+}
+
+/** The authorized history read for one execution, scoped to its element instance when known. */
+export function computeHistoryUrl(r: { agentInstanceKey: string; elementInstanceKey: string | null }): string {
+  const q = r.elementInstanceKey ? `?${new URLSearchParams({ elementInstanceKey: r.elementInstanceKey })}` : "";
+  return `${HISTORY_PATH}${encodeURIComponent(r.agentInstanceKey)}/history${q}`;
+}
+
+/** The drill-down link a Velocity row (a breakdown group) carries: the executions behind it. */
+export function computeExecutionsUrl(opts: { since: ComputeRange; filters: ComputeFilters; order?: ComputeExecutionOrder }): string {
+  const q = new URLSearchParams({ since: opts.since });
+  for (const d of COMPUTE_DIMENSIONS) {
+    const v = opts.filters[d];
+    if (v !== undefined) q.set(d, v);
+  }
+  if (opts.order) q.set("order", opts.order);
+  return `${COMPUTE_PATH}/executions?${q}`;
+}
+
+export function computeExecutions(
+  db: SqliteDb,
+  opts: { since: ComputeRange; nowMs: number; order: ComputeExecutionOrder; limit: number; filters?: ComputeFilters; cursor?: ExecutionCursor | null },
+): ComputeExecutions {
+  const cursor = opts.cursor ?? null;
+  const window = windowOf(opts.since, opts.nowMs);
+  const from = cursor ? cursor.f : new Date(window.fromMs).toISOString();
+  const to = cursor ? cursor.t : new Date(window.toMs).toISOString();
+  const filters = opts.filters ?? {};
+  const order = opts.order;
+  const rows = applyFilters(computeRows(db, from, to), filters)
+    .map((r) => ({ r, v: metricOf(r, order) }))
+    .sort((x, y) => compareExecutions(x.v, x.r.agentInstanceKey, x.r.historyItemKey, y.v, y.r.agentInstanceKey, y.r.historyItemKey));
+  const start = cursor ? rows.findIndex((x) => compareExecutions(x.v, x.r.agentInstanceKey, x.r.historyItemKey, cursor.v, cursor.a, cursor.h) > 0) : 0;
+  const page = start < 0 ? [] : rows.slice(start, start + opts.limit);
+  const last = page.at(-1);
+  const hasMore = start >= 0 && start + opts.limit < rows.length;
+  const executions = page.map(({ r }): ComputeExecution => {
+    const measured = r.measurementState === "measured";
+    return {
+      agentInstanceKey: r.agentInstanceKey,
+      historyItemKey: r.historyItemKey,
+      jobKey: r.jobKey,
+      elementInstanceKey: r.elementInstanceKey,
+      processInstanceKey: r.processInstanceKey,
+      rootProcessInstanceKey: r.rootProcessInstanceKey,
+      producedAt: r.producedAt,
+      command: r.command,
+      kind: r.kind,
+      scope: r.scope,
+      repo: r.repo,
+      model: r.model,
+      agent: r.agent,
+      worker: r.worker,
+      stage: r.stage,
+      status: r.status,
+      measurementState: r.measurementState,
+      cpuSeconds: measured && r.cpuUs !== null ? r6(r.cpuUs / 1e6) : null,
+      wallSeconds: measured && r.wallUs !== null ? r6(r.wallUs / 1e6) : null,
+      maxRssBytes: measured ? r.maxRssBytes : null,
+      historyUrl: computeHistoryUrl(r),
+    };
+  });
+  return {
+    since: opts.since,
+    from,
+    to,
+    filters,
+    order,
+    items: executions,
+    page: {
+      totalItems: rows.length,
+      limit: opts.limit,
+      endCursor: hasMore && last ? encodeCursor({ o: order, f: from, t: to, v: last.v, a: last.r.agentInstanceKey, h: last.r.historyItemKey }) : null,
+    },
+    collection: computeCollection(db, opts.nowMs),
+  };
 }

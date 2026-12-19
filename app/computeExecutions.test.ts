@@ -1,0 +1,153 @@
+// Tests for the compute drill-down (issue #1560): stable ordering and ties, keyset pagination over a
+// pinned window, validated filters, status filters, missing measurements, expired history and the
+// Velocity-row → executions → history link chain. No command text is ever returned.
+import { DatabaseSync } from "node:sqlite";
+import { test } from "node:test";
+import type { SqliteDb } from "@nanobpm/urban";
+import { assertEquals } from "#test-assert";
+import { applyMigrationSet, readMigrationSetFromDisk } from "../test/migrations.ts";
+import { computeBreakdown, computeExecutions, computeExecutionsUrl, computeHistoryUrl, parseComputeExecutionsQuery } from "./computeUsage.ts";
+
+function freshDb(): SqliteDb {
+  const raw = new DatabaseSync(":memory:");
+  applyMigrationSet(raw, readMigrationSetFromDisk());
+  type P = (string | number | null)[];
+  const db = {
+    exec: (sql: string) => raw.exec(sql),
+    run: (sql: string, p: unknown[] = []) => raw.prepare(sql).run(...(p as P)),
+    all: (sql: string, p: unknown[] = []) => raw.prepare(sql).all(...(p as P)),
+  };
+  return db as unknown as SqliteDb;
+}
+
+const NOW = Date.parse("2026-12-20T12:00:00.000Z");
+const iso = (msAgo: number) => new Date(NOW - msAgo).toISOString();
+
+function insert(db: SqliteDb, r: { inst?: string; key: string; cpuUs?: number; wallUs?: number; rss?: number; state?: string; status?: string; family?: string; at?: string; element?: string | null }): void {
+  const measured = (r.state ?? "measured") === "measured";
+  const at = r.at ?? iso(60_000);
+  db.run(
+    `INSERT INTO compute_command_usage (agent_instance_key, history_item_key, job_key, element_instance_key, element_id, produced_at, commit_status,
+       command_family, measurement_state, wall_us, cpu_us, max_rss_bytes, collected_at, updated_at)
+     VALUES (?, ?, 'J1', ?, 'implement', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      r.inst ?? "A",
+      r.key,
+      r.element === undefined ? "E1" : r.element,
+      at,
+      r.status ?? "COMMITTED",
+      r.family ?? "npm",
+      r.state ?? "measured",
+      measured ? (r.wallUs ?? 1_000_000) : null,
+      measured ? (r.cpuUs ?? 1_000_000) : null,
+      measured ? (r.rss ?? 100) : null,
+      at,
+      at,
+    ],
+  );
+}
+
+function q(query: Record<string, string>) {
+  const p = parseComputeExecutionsQuery(query);
+  if (!p.ok) throw new Error(p.error);
+  return p.value;
+}
+
+test("orders by CPU, wall or RSS highest first; unmeasured last; ties by agent instance then history item", () => {
+  const db = freshDb();
+  insert(db, { inst: "B", key: "2", cpuUs: 5_000_000, wallUs: 1, rss: 10 });
+  insert(db, { inst: "A", key: "9", cpuUs: 5_000_000, wallUs: 3, rss: 30 });
+  insert(db, { inst: "A", key: "1", cpuUs: 5_000_000, wallUs: 2, rss: 20 });
+  insert(db, { inst: "A", key: "0", state: "absent" });
+  insert(db, { inst: "C", key: "1", cpuUs: 9_000_000, wallUs: 0, rss: 0 });
+  const keys = (order: string) => computeExecutions(db, { ...q({ order }), nowMs: NOW }).items.map((e) => `${e.agentInstanceKey}/${e.historyItemKey}`);
+  assertEquals(keys("cpu"), ["C/1", "A/1", "A/9", "B/2", "A/0"]);
+  assertEquals(keys("wall"), ["A/9", "A/1", "B/2", "C/1", "A/0"]);
+  assertEquals(keys("rss"), ["A/9", "A/1", "B/2", "C/1", "A/0"]);
+});
+
+test("missing measurements are listed with null counters, never zero", () => {
+  const db = freshDb();
+  insert(db, { key: "1", state: "malformed" });
+  const [e] = computeExecutions(db, { ...q({}), nowMs: NOW }).items;
+  assertEquals([e?.measurementState, e?.cpuSeconds, e?.wallSeconds, e?.maxRssBytes], ["malformed", null, null, null]);
+});
+
+test("pagination is stable across equal values and a moving clock, never skipping or repeating", () => {
+  const db = freshDb();
+  for (let i = 0; i < 7; i++) insert(db, { inst: `I${i % 3}`, key: String(i), cpuUs: 1_000_000 });
+  insert(db, { key: "u", state: "absent" });
+  const seen: string[] = [];
+  let page = computeExecutions(db, { ...q({ limit: "3" }), nowMs: NOW });
+  const total = page.page.totalItems;
+  for (;;) {
+    for (const e of page.items) seen.push(`${e.agentInstanceKey}/${e.historyItemKey}`);
+    if (!page.page.endCursor) break;
+    // A row arriving after the first page is outside the pinned window and cannot shift the pages.
+    insert(db, { inst: "Z", key: String(seen.length), cpuUs: 9_000_000, at: new Date(NOW + 1000).toISOString() });
+    page = computeExecutions(db, { ...q({ limit: "3", cursor: page.page.endCursor }), nowMs: NOW + 3_600_000 });
+  }
+  assertEquals(total, 8);
+  assertEquals(seen.length, 8);
+  assertEquals(new Set(seen).size, 8);
+  assertEquals(seen.at(-1), "A/u");
+});
+
+test("invalid inputs are rejected, not ignored", () => {
+  for (const bad of [{ since: "1y" }, { order: "tokens" }, { limit: "0" }, { limit: "201" }, { limit: "x" }, { status: "DONE" }, { cursor: "not-a-cursor" }]) {
+    assertEquals(parseComputeExecutionsQuery(bad).ok, false, JSON.stringify(bad));
+  }
+  const db = freshDb();
+  insert(db, { key: "1" });
+  insert(db, { key: "2" });
+  const cursor = computeExecutions(db, { ...q({ limit: "1" }), nowMs: NOW }).page.endCursor ?? "";
+  assertEquals(parseComputeExecutionsQuery({ cursor, order: "rss" }).ok, false);
+  assertEquals(parseComputeExecutionsQuery({ cursor }).ok, true);
+});
+
+test("status and dimension filters select the contributing commands, including superseded ones", () => {
+  const db = freshDb();
+  insert(db, { key: "1", status: "COMMITTED" });
+  insert(db, { key: "2", status: "DISCARDED" });
+  insert(db, { key: "3", status: "PENDING", family: "git" });
+  const keys = (query: Record<string, string>) => computeExecutions(db, { ...q(query), nowMs: NOW }).items.map((e) => e.historyItemKey);
+  assertEquals(keys({ status: "DISCARDED" }), ["2"]);
+  assertEquals(keys({ command: "git" }), ["3"]);
+  assertEquals(keys({ status: "COMMITTED", command: "git" }), []);
+});
+
+test("rows carry identifiers, classification and counters only, plus the authorized history link", () => {
+  const db = freshDb();
+  insert(db, { key: "7", cpuUs: 2_500_000 });
+  insert(db, { inst: "B/x", key: "8", element: null });
+  const out = computeExecutions(db, { ...q({}), nowMs: NOW });
+  const e = out.items[0];
+  assertEquals(Object.keys(e ?? {}).sort(), [
+    "agent", "agentInstanceKey", "command", "cpuSeconds", "elementInstanceKey", "historyItemKey", "historyUrl", "jobKey", "kind", "maxRssBytes",
+    "measurementState", "model", "processInstanceKey", "producedAt", "repo", "rootProcessInstanceKey", "scope", "stage", "status", "wallSeconds", "worker",
+  ]);
+  assertEquals(e?.cpuSeconds, 2.5);
+  assertEquals(e?.historyUrl, "/app/api/agentic/agent-instances/A/history?elementInstanceKey=E1");
+  assertEquals(computeHistoryUrl({ agentInstanceKey: "B/x", elementInstanceKey: null }), "/app/api/agentic/agent-instances/B%2Fx/history");
+});
+
+test("deleted history: an execution whose engine history expired is still listed from the projection", () => {
+  // The projection outlives engine transcript retention; the row stays traceable by its keys and
+  // the history link reads as empty rather than failing.
+  const db = freshDb();
+  insert(db, { key: "old", at: iso(10 * 24 * 3_600_000) });
+  const e = computeExecutions(db, { ...q({ since: "30d" }), nowMs: NOW }).items[0];
+  assertEquals([e?.historyItemKey, e?.cpuSeconds], ["old", 1]);
+});
+
+test("a Velocity breakdown row links to exactly the executions behind its aggregate", () => {
+  const db = freshDb();
+  insert(db, { key: "1", family: "npm" });
+  insert(db, { key: "2", family: "git" });
+  const g = computeBreakdown(db, { since: "7d", by: "command", nowMs: NOW, filters: { status: "COMMITTED" } }).groups.find((x) => x.key === "git");
+  assertEquals(g?.executionsUrl, "/app/api/compute/executions?since=7d&command=git&status=COMMITTED");
+  const query = Object.fromEntries(new URL(g?.executionsUrl ?? "", "http://localhost").searchParams);
+  const out = computeExecutions(db, { ...q(query), nowMs: NOW });
+  assertEquals([out.page.totalItems, out.items[0]?.historyItemKey], [g?.commands, "2"]);
+  assertEquals(computeExecutionsUrl({ since: "24h", filters: {}, order: "rss" }), "/app/api/compute/executions?since=24h&order=rss");
+});
