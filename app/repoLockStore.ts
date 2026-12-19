@@ -493,10 +493,15 @@ export async function acquireRepoLock(
  *  (issue #1320 review): an unbound (NULL) released row is requeued by any acquire, so a redelivered
  *  `lock.acquire` from the same instance would revive it and undo the override. Bound to the owner, the
  *  tombstone is final for that incarnation while a NEW incarnation can still acquire normally. */
-function ownerIncarnation(tracked: TrackedRuns, runKey: string): string | null {
-  const pr = tracked.prs.find((p) => p.pr_key === runKey);
-  if (pr) return pr.process_key;
-  return tracked.features.find((f) => f.feature_key === runKey)?.process_key ?? null;
+async function ownerIncarnation(data: DataLayer, runKey: string): Promise<string | null> {
+  // A TARGETED read, made UNDER the repo mutex by every caller (issue #1320 review): a `tracked` snapshot
+  // scanned before the mutex can be overtaken by a PR handoff, binding the tombstone to the PREVIOUS
+  // owner — whose successor's next acquire would then requeue the row and undo the override.
+  const db = data.open();
+  const pr = (await db.query<{ process_key: string | null }>(`SELECT "process_key" FROM "pull_requests" WHERE "pr_key" = ?`, [runKey]))[0];
+  if (pr) return pr.process_key == null ? null : String(pr.process_key);
+  const f = (await db.query<{ process_key: string | null }>(`SELECT "process_key" FROM "feature_runs" WHERE "feature_key" = ?`, [runKey]))[0];
+  return f?.process_key == null ? null : String(f.process_key);
 }
 
 /** Release (idempotently) `runKey`'s lock on `repo` and grant whoever is next. Returns the run keys granted.
@@ -536,7 +541,7 @@ export async function releaseRepoLock(
     // Operator override (issue #1320 review): an unfenced operator release also BINDS the row to the
     // run's current owning incarnation, so a NULL- or predecessor-bound row becomes a final tombstone for
     // that owner — its next (or redelivered) acquire cannot requeue it and undo the override.
-    const owner = input.releaseImplicit && !pk ? ownerIncarnation(tracked, input.runKey) : null;
+    const owner = input.releaseImplicit && !pk ? await ownerIncarnation(data, input.runKey) : null;
     const bind = owner ? `, "process_key" = ?` : "";
     const res = await data.open().exec(
       `UPDATE "repo_locks" SET "state" = '${RELEASED}'${bind} WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND "state" != '${RELEASED}'${guard}`,
@@ -551,7 +556,7 @@ export async function releaseRepoLock(
         .open()
         .exec(
           `INSERT INTO "repo_locks" ("repo","run_key","mode","state","requested_at","granted_at","process_key") VALUES (?,?,'shared','${RELEASED}',?,NULL,?) ON CONFLICT("repo","run_key") DO NOTHING`,
-          [input.repo, input.runKey, ts, ownerIncarnation(tracked, input.runKey)],
+          [input.repo, input.runKey, ts, await ownerIncarnation(data, input.runKey)],
         );
       tombstoned = ins.changed;
     }
@@ -567,7 +572,7 @@ export async function releaseRepoLock(
           .open()
           .exec(
             `INSERT INTO "repo_locks" ("repo","run_key","mode","state","requested_at","granted_at","process_key") VALUES (?,?,'shared','${RELEASED}',?,NULL,?) ON CONFLICT("repo","run_key") DO NOTHING`,
-            [input.repo, child, ts, ownerIncarnation(tracked, child)],
+            [input.repo, child, ts, await ownerIncarnation(data, child)],
           );
         tombstoned += ins.changed;
       }

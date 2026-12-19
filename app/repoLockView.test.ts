@@ -7,7 +7,7 @@ import type { AppApi } from "@nanobpm/urban";
 import listRepoLocks from "../operations/listRepoLocks.ts";
 import releaseRepoLockOperator from "../operations/releaseRepoLockOperator.ts";
 import { freshData } from "../test/reconcileDb.ts";
-import { acquireRepoLock } from "./repoLockStore.ts";
+import { acquireRepoLock, withRepoLock } from "./repoLockStore.ts";
 import { buildRepoLockView, repoLockViews } from "./repoLockView.ts";
 
 const REPO = "o/r";
@@ -174,4 +174,39 @@ test("operator release binds an existing NULL- or predecessor-bound row to the c
     const row = raw.prepare(`SELECT state, process_key FROM repo_locks WHERE run_key = 'o/r#1'`).get();
     assertEquals([row?.state, row?.process_key], ["released", "p1"], `bound=${bound}`);
   }
+});
+
+test("operator release resolves the tombstone owner UNDER the repo mutex: an ownership handoff that lands before the mutex binds to the NEW owner (#1320 review)", async () => {
+  const { data, raw, engine } = world();
+  feature(raw, "o/r#1", "p-old");
+  feature(raw, "o/r#2", "p2");
+  await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", mode: "shared", processKey: "p-old" });
+  await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#2", mode: "exclusive", processKey: "p2" });
+  raw.prepare(`UPDATE repo_locks SET process_key = NULL WHERE run_key = 'o/r#1'`).run();
+  // Hold the repo mutex so the release scans before it, then hand the run to a new incarnation.
+  let unblock: () => void = () => {};
+  const gate = new Promise<void>((r) => {
+    unblock = r;
+  });
+  let entered: () => void = () => {};
+  const inMutex = new Promise<void>((r) => {
+    entered = r;
+  });
+  const holder = withRepoLock(REPO, async () => {
+    entered();
+    await gate;
+  });
+  await inMutex;
+  // biome-ignore lint/suspicious/noExplicitAny: AppApi double.
+  const app: any = { data, engine, log: { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} } } as AppApi;
+  const release = releaseRepoLockOperator(call({ repo: REPO, runKey: "o/r#1" }), app);
+  await new Promise((r) => setTimeout(r, 20)); // let the release take its pre-mutex scan
+  raw.prepare(`UPDATE feature_runs SET process_key = 'p-new' WHERE feature_key = 'o/r#1'`).run();
+  unblock();
+  await holder;
+  await release;
+  const row = raw.prepare(`SELECT state, process_key FROM repo_locks WHERE run_key = 'o/r#1'`).get();
+  assertEquals([row?.state, row?.process_key], ["released", "p-new"]);
+  const r = await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", mode: "shared", processKey: "p-new" });
+  assertEquals(r.granted, false, "the new owner's acquire cannot revive the operator tombstone");
 });
