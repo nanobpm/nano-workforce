@@ -22,6 +22,7 @@
 import type { DataLayer, GatewayDataSource } from "@nanobpm/urban";
 import { isUniqueConstraintFence } from "./dbFence.ts";
 import { questionFingerprint } from "./github.ts";
+import { isWorkspaceFaultQuestion } from "./workspaceFault.ts";
 
 /** One durable human adjudication of a convergence question, keyed by `(pr_key, question_fingerprint)`
  *  (a `UNIQUE` constraint; `id` is the surrogate single-column PK for the `Table<T>` gateway). */
@@ -68,6 +69,8 @@ export function matchAdjudication(
   rows: readonly PrAdjudicationRow[],
   question: string,
 ): PrAdjudicationRow | undefined {
+  // An infrastructure retry answer is per-occurrence, never a replayable decision (issue #1548 review).
+  if (isWorkspaceFaultQuestion(question)) return undefined;
   const fp = questionFingerprint(question);
   return rows.find(
     (r) =>
@@ -178,6 +181,9 @@ export async function recordAdjudication(data: DataLayer, input: RecordAdjudicat
   if (answer === "") return;
   const question = input.question.trim();
   if (question === "") return;
+  // Never persist an infrastructure retry answer: replaying it onto a later fault streak would retry an
+  // unresolved provisioning failure forever without re-escalating (issue #1548 review).
+  if (isWorkspaceFaultQuestion(question)) return;
   const fp = questionFingerprint(question);
   const db = data.open();
   const guard = generationGuard(input.prKey, input.expectedProcessKey);

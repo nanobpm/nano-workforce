@@ -160,7 +160,7 @@ function setPath(obj: Record<string, unknown>, path: string[], value: unknown): 
  * two. This is the ONE consumer-side mirror shared by the round-trip contract tests
  * (`app/repoEnvelope.test.ts`) and the e2e fan-out proof (`e2e/plan-fanout.e2e.ts`) so producer and
  * consumer can never drift into two readings of where `branch.create` lives. */
-function collectEnvelopeFrom(source: Record<string, unknown>): Record<string, unknown> {
+export function collectAgentTaskEnvelope(source: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   if (!isPlainObject(source)) return out;
   const whole = source[AGENT_TASK_NS];
@@ -196,7 +196,7 @@ export function recoverBranchCreate(
   customHeaders: Record<string, unknown>,
   variables: Record<string, unknown>,
 ): string | undefined {
-  const merged = deepMerge(collectEnvelopeFrom(customHeaders), collectEnvelopeFrom(variables));
+  const merged = deepMerge(collectAgentTaskEnvelope(customHeaders), collectAgentTaskEnvelope(variables));
   // deepMerge of two plain-object envelope slices is always a plain object; narrow via the type guard
   // (no `as` — the ban-`as` gate). A non-object merge (impossible here) reads as "no branch".
   const raw = isPlainObject(merged) ? merged : {};
@@ -462,3 +462,21 @@ function cloneTimeoutMs(): number {
 
 /** The registered default, resolved once from the schema so the fallback stays single-sourced. */
 const envDefaultCloneTimeoutMs = readEnvOr("NANO_PR_CLONE_TIMEOUT_MS", "600000", {});
+
+/** Issue #1548: re-publish a per-round envelope carried as JSON (`roundAgentTask`, mapped out of
+ * `pr.capture-head`) under the reserved names the harness reads — the whole `io.nanobpm.agentTask`
+ * object AND its flattened dotted keys, so it overrides a stale whole-object seed and any older dotted
+ * keys alike. Returns `{}` for a blank/unparseable/empty value (leaving the existing envelope untouched). */
+export function agentTaskVarsFromJson(json: unknown): Record<string, unknown> {
+  if (typeof json !== "string" || json.trim() === "") return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(json);
+  } catch {
+    return {};
+  }
+  if (!isPlainObject(parsed) || Object.keys(parsed).length === 0) return {};
+  const out: Record<string, unknown> = { [AGENT_TASK_NS]: parsed };
+  for (const [k, v] of Object.entries(flattenAgentTaskEnvelope(parsed))) out[`${AGENT_TASK_NS}.${k}`] = v;
+  return out;
+}
