@@ -535,6 +535,35 @@ test("#1593 review: the progress-check replay read waits for an in-flight park t
   assertEquals(out.readinessWaitKey, readinessWaitKeyFor("o/r#1", "J9"), "it re-derives and durably arms its own key");
 });
 
+test("#1593 review: a concurrent delivery of the same job whose park is fenced out replays the committed (non-park) outcome", async () => {
+  const { makeHandler } = await import("../workers/progress-check/worker.ts");
+  const rows: Row[] = [{ pr_key: "o/r#1", last_round_head: "sha-1", process_key: "pik" }];
+  const committed = { progressed: true, huskRetries: 0, ciRed: false, convergedHead: false, prGone: "" };
+  const handler = makeHandler({
+    // The sibling delivery commits its NON-park outcome while this one is mid-flight (past its replay read).
+    readHead: async () => {
+      Object.assign(rows[0]!, { status: "converging", last_progress_job_key: "J9", last_progress_result: JSON.stringify(committed) });
+      return "sha-2";
+    },
+    readAgentWork: async () => true,
+    readRounds: async () => [],
+    readPrState: async () => null,
+    promoteDraft: async () => "not-applicable",
+  });
+  const { data, waits } = memData(rows);
+  const app = {
+    engine: { searchAgentInstances: async () => [], searchProcessInstances: async () => [] },
+    log: { info() {}, warn() {}, error() {}, debug() {} },
+    data,
+  };
+  const job = { jobKey: "J9", processInstanceKey: "pik", variables: { prKey: "o/r#1", status: "waiting", repo: "o/r", prNumber: 1 } };
+  // biome-ignore lint/suspicious/noExplicitAny: worker test double.
+  const out = await handler(job as any, app as any);
+  assertEquals(out.readinessWaitKey, undefined, "never hands the engine a wait key the fence refused to arm");
+  assertEquals(out, committed, "replays the committed outcome of this job");
+  assertEquals(waits().length, 0, "no wait was armed");
+});
+
 test("#1593 review: a delayed duplicate of the K1 timeout job never consumes or clears a newer wait K2", async () => {
   const rows = [parkedRow()];
   const { data, waits } = memData(rows);
