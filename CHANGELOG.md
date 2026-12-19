@@ -1,3 +1,9 @@
+## [0.297.0](https://github.com/nanobpm/nano-workforce/compare/v0.296.0...v0.297.0) (2026-12-19)
+
+### Features
+
+* **readiness:** let released/capability gates opt in to prerelease tags ([#1568](https://github.com/nanobpm/nano-workforce/issues/1568)) ([c2c39c6](https://github.com/nanobpm/nano-workforce/commit/c2c39c6f9e4e2e6a5c89b1b5320207c150eb94bb)), closes [#1518](https://github.com/nanobpm/nano-workforce/issues/1518)
+
 ## [0.296.0](https://github.com/nanobpm/nano-workforce/compare/v0.295.0...v0.296.0) (2026-12-19)
 
 ### Features
