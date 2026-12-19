@@ -110,3 +110,41 @@ engine or transcripts, and never returns raw commands, output or environment.
   `complete`.
 - Access control matches the other Velocity reads: when `NANO_PR_WEBHOOK_SECRET` is set, callers
   must send it in `x-hook-secret`.
+
+## Attribution (issue #1558)
+
+`app/computeAttribution.ts` is the ONE read that attributes the projection to deliveries, workflow
+stages and agents. The API doors, `d8ctl nwf compute …` and the Velocity **Compute by delivery** panel
+all call it.
+
+| Read | Operation | CLI |
+| --- | --- | --- |
+| Deliveries + cohorts | `GET /app/api/compute/deliveries?since=7d` (`getComputeDeliveries`) | `d8ctl nwf compute deliveries --since=7d` |
+| One delivery | `GET /app/api/compute/delivery?id=feature:owner/repo#12` (`getComputeDelivery`) | `d8ctl nwf compute delivery --id=…` |
+| One agent instance | `GET /app/api/compute/agent?key=…` (`getComputeAgent`) | `d8ctl nwf compute agent --key=…` |
+
+**Correlation uses existing identifiers only.** An execution's `process_instance_key`, then its
+`root_process_instance_key`, is looked up in `delivery_units.process_key` (a plan-task lifts to its
+parent epic, so nested processes roll up), then in `pull_requests.process_key` and
+`rounds.process_instance_key`. A PR that a delivery unit carries (`pr_key`) rolls up to that unit;
+otherwise the delivery is `pr:<owner/repo#N>`. The round is the `rounds` row of that process instance
+whose time window holds the execution. The host comes from `agentic_correlation` by `job_key`. The
+model is not recorded by any existing identifier, so it is reported as `null` (unknown).
+
+**Rules.**
+
+- Each execution resolves to at most one delivery, so it counts once. Executions with no linkage are
+  reported as `unattributed`, never dropped or merged into a delivery.
+- Stage (where in the workflow: plan, implement, review, fix-ci, rebase, merge, …) and purpose (the
+  command kind: build, test, check, …) are separate breakdowns of the same total. Verification is a
+  purpose, not a stage, so it is never counted twice.
+- A CPU figure is `null` ("unknown") when nothing in the bucket was measured. Every total carries its
+  coverage: measured vs unmeasured executions by reason.
+- Superseded (DISCARDED) and in-flight (PENDING) attempts count. The split is reported by attempt
+  status.
+- A delivery is `completed` when its unit status is terminal (or the PR is merged, converged or
+  abandoned), otherwise `in_flight`.
+- **Cohorts.** CPU per merged PR covers PRs whose `merged_at` falls in the window. CPU per completed
+  feature covers non-plan-task delivery units that reached a terminal status in the window (by
+  `updated_at`). Each cohort reports `completed` (the population), `withExecutions`, `measured` (the
+  denominator of `cpuUsPer`), the total and its coverage.
