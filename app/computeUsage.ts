@@ -17,7 +17,7 @@
 
 import type { SqliteDb } from "@nanobpm/urban";
 import type { ComputeBreakdown, ComputeCollection, ComputeExecution, ComputeExecutions, ComputeGroup, ComputeMetrics, ComputePoint, ComputeSummary } from "../nano-generated/api-io.d.ts";
-import { canonicalProducedAt } from "./computeCollect.ts";
+import { canonicalProducedAt, latestToolCallSql } from "./computeCollect.ts";
 import { readEnv } from "./contracts.ts";
 
 export type { ComputeBreakdown, ComputeCollection, ComputeExecution, ComputeExecutions, ComputeMetrics, ComputeSummary };
@@ -158,9 +158,7 @@ export function computeRows(db: SqliteDb, fromIso: string, toIso: string, insert
     max_rss_bytes: number | null;
   }>(
     `SELECT u.agent_instance_key, u.history_item_key,
-            (SELECT c.history_item_key FROM compute_tool_calls c
-              WHERE c.agent_instance_key = u.agent_instance_key AND c.activation_key = u.activation_key
-                AND c.tool_call_id = u.tool_call_id LIMIT 1) AS call_history_item_key,
+            ${latestToolCallSql("history_item_key", "u")} AS call_history_item_key,
             u.job_key, u.element_instance_key,
             u.process_instance_key, u.root_process_instance_key, u.produced_at, u.command_family, u.command_kind, u.command_scope,
             COALESCE(

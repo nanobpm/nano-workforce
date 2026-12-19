@@ -377,11 +377,7 @@ export function writeRunRecords(
   // A result read before its call (earlier pass) picks up the classification now — AFTER every call
   // is stored, and from the SAME latest-call-at-or-before-the-result lookup as below, so a later call
   // reusing the id can never reclassify an earlier result.
-  const latestCall = (col: string) => `(SELECT c.${col} FROM compute_tool_calls c
-       WHERE c.agent_instance_key = u.agent_instance_key AND c.activation_key = u.activation_key AND c.tool_call_id = u.tool_call_id
-         AND (length(c.history_item_key) < length(u.history_item_key)
-              OR (length(c.history_item_key) = length(u.history_item_key) AND c.history_item_key <= u.history_item_key))
-       ORDER BY length(c.history_item_key) DESC, c.history_item_key DESC LIMIT 1)`;
+  const latestCall = (col: string) => latestToolCallSql(col, "u");
   for (const agent of new Set(records.filter((r) => r.role !== "TOOL_RESULT").map((r) => r.agentInstanceKey))) {
     db.run(
       `UPDATE compute_command_usage AS u SET command_family = ${latestCall("command_family")}, command_kind = ${latestCall("command_kind")},
@@ -666,4 +662,16 @@ export async function collectComputeUsage(deps: ComputeCollectDeps): Promise<Com
     );
   });
   return result;
+}
+
+/** The ONE correlation of a tool result (alias `u`, a compute_command_usage row) to its call: the
+ *  LATEST same-activation, same-id call at or before the result's history item. A reused id never
+ *  binds to an earlier command it superseded, nor to a later call. Shared by collection's
+ *  reclassification and the drill-down's call-item link so the two can never drift. */
+export function latestToolCallSql(col: string, u: string): string {
+  return `(SELECT c.${col} FROM compute_tool_calls c
+       WHERE c.agent_instance_key = ${u}.agent_instance_key AND c.activation_key = ${u}.activation_key AND c.tool_call_id = ${u}.tool_call_id
+         AND (length(c.history_item_key) < length(${u}.history_item_key)
+              OR (length(c.history_item_key) = length(${u}.history_item_key) AND c.history_item_key <= ${u}.history_item_key))
+       ORDER BY length(c.history_item_key) DESC, c.history_item_key DESC LIMIT 1)`;
 }

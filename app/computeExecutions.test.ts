@@ -138,6 +138,30 @@ test("the history link also selects the correlated ASSISTANT call item that carr
   assertEquals(e?.historyUrl, "/app/api/agentic/agent-instances/A/history?historyItemKey=7&callHistoryItemKey=6");
 });
 
+test("a reused tool-call id links the LATEST call at or before the result, never an earlier or later one", () => {
+  const db = freshDb();
+  insert(db, { inst: "A", key: "7" });
+  db.run("UPDATE compute_command_usage SET activation_key = 'L1', tool_call_id = 'c1' WHERE history_item_key = '7'");
+  db.run(
+    `INSERT INTO compute_tool_calls (agent_instance_key, history_item_key, activation_key, tool_call_id, command_family, command_kind, command_scope)
+     VALUES ('A', '3', 'L1', 'c1', 'git', 'other', 'repo'), ('A', '6', 'L1', 'c1', 'npm', 'test', 'repo'), ('A', '9', 'L1', 'c1', 'rm', 'other', 'repo')`,
+  );
+  const [e] = computeExecutions(db, { ...q({}), nowMs: NOW }).items;
+  assertEquals(e?.historyUrl, "/app/api/agentic/agent-instances/A/history?historyItemKey=7&callHistoryItemKey=6");
+});
+
+test("a result whose only same-id call comes LATER links no call item", () => {
+  const db = freshDb();
+  insert(db, { inst: "A", key: "7" });
+  db.run("UPDATE compute_command_usage SET activation_key = 'L1', tool_call_id = 'c1' WHERE history_item_key = '7'");
+  db.run(
+    `INSERT INTO compute_tool_calls (agent_instance_key, history_item_key, activation_key, tool_call_id, command_family, command_kind, command_scope)
+     VALUES ('A', '10', 'L1', 'c1', 'npm', 'test', 'repo')`,
+  );
+  const [e] = computeExecutions(db, { ...q({}), nowMs: NOW }).items;
+  assertEquals(e?.historyUrl, "/app/api/agentic/agent-instances/A/history?historyItemKey=7");
+});
+
 test("invalid inputs are rejected, not ignored", () => {
   for (const bad of [{ since: "1y" }, { order: "tokens" }, { limit: "0" }, { limit: "201" }, { limit: "x" }, { status: "DONE" }, { cursor: "not-a-cursor" }]) {
     assertEquals(parseComputeExecutionsQuery(bad).ok, false, JSON.stringify(bad));
