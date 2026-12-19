@@ -1560,6 +1560,84 @@ components:
         breakdown: { $ref: "#/components/schemas/GithubUsageBreakdown" }
         topSpenders: { type: array, items: { $ref: "#/components/schemas/GithubUsageKeyTotal" } }
         alerts: { type: array, items: { $ref: "#/components/schemas/GithubUsageAlert" } }
+    ComputeMetrics:
+      type: object
+      description: Compute metrics over a set of foreground Bash commands (issue 1557). CPU/wall/RSS aggregate MEASURED commands only — unmeasured is not zero. RSS is a per-command OS maximum (max and nearest-rank P95), never summed.
+      required: [commands, measured, coverage, cpuSeconds, wallSeconds, cpuSecondsPerCommand, wallSecondsPerCommand, maxRssBytes, p95RssBytes, byStatus, byMeasurementState]
+      properties:
+        commands: { type: integer }
+        measured: { type: integer }
+        coverage: { type: number, nullable: true }
+        cpuSeconds: { type: number }
+        wallSeconds: { type: number }
+        cpuSecondsPerCommand: { type: number, nullable: true }
+        wallSecondsPerCommand: { type: number, nullable: true }
+        maxRssBytes: { type: number, nullable: true }
+        p95RssBytes: { type: number, nullable: true }
+        byStatus: { type: object, additionalProperties: { type: integer } }
+        byMeasurementState: { type: object, additionalProperties: { type: integer } }
+    ComputeGroup:
+      allOf:
+        - $ref: "#/components/schemas/ComputeMetrics"
+        - type: object
+          required: [key]
+          properties:
+            key: { type: string }
+    ComputePoint:
+      type: object
+      required: [t, commands, measured, cpuSeconds, wallSeconds, maxRssBytes]
+      properties:
+        t: { type: string }
+        commands: { type: integer }
+        measured: { type: integer }
+        cpuSeconds: { type: number }
+        wallSeconds: { type: number }
+        maxRssBytes: { type: number, nullable: true }
+    ComputeCollection:
+      type: object
+      description: Compute-usage collection health (issue 1557) — distinct from measurement coverage.
+      required: [neverRan, lastPassAt, lastCompleteAt, lagMs, partial, budgetExhausted, truncated, lastError, runsPending, runs, complete]
+      properties:
+        neverRan: { type: boolean }
+        lastPassAt: { type: string, nullable: true }
+        lastCompleteAt: { type: string, nullable: true }
+        lagMs: { type: integer, nullable: true }
+        partial: { type: boolean }
+        budgetExhausted: { type: boolean }
+        truncated: { type: boolean }
+        lastError: { type: string, nullable: true }
+        runsPending: { type: integer }
+        runs:
+          type: object
+          required: [total, finalized, partial, errored]
+          properties:
+            total: { type: integer }
+            finalized: { type: integer }
+            partial: { type: integer }
+            errored: { type: integer }
+        complete: { type: boolean }
+    ComputeSummary:
+      type: object
+      required: [since, from, to, filters, totals, series, collection]
+      properties:
+        since: { type: string, enum: ["24h", "7d", "30d", "90d"] }
+        from: { type: string }
+        to: { type: string }
+        filters: { type: object, additionalProperties: { type: string } }
+        totals: { $ref: "#/components/schemas/ComputeMetrics" }
+        series: { type: array, items: { $ref: "#/components/schemas/ComputePoint" } }
+        collection: { $ref: "#/components/schemas/ComputeCollection" }
+    ComputeBreakdown:
+      type: object
+      required: [since, from, to, filters, by, groups, collection]
+      properties:
+        since: { type: string, enum: ["24h", "7d", "30d", "90d"] }
+        from: { type: string }
+        to: { type: string }
+        filters: { type: object, additionalProperties: { type: string } }
+        by: { type: string, enum: [command, kind, scope, repo, model, agent, worker, stage, status] }
+        groups: { type: array, items: { $ref: "#/components/schemas/ComputeGroup" } }
+        collection: { $ref: "#/components/schemas/ComputeCollection" }
     GithubAgentCallBatch:
       type: object
       description: A batch of agent GitHub-call records from the supervisor's gh broker (issue 1345, wire contract githubUsage.agentCalls in app/contracts.ts). Records are validated one by one — a bad record is rejected without breaking the batch, so `records` items are loosely typed here.
@@ -6801,6 +6879,215 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorBody"
+        "401":
+          description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+  /compute:
+    get:
+      operationId: getComputeSummary
+      x-cli:
+        command: [compute, summary]
+      summary: Foreground Bash compute usage over a range (issue 1557) — totals and an hourly series of commands, CPU and wall seconds, per-command cost, max/P95 command RSS bytes, status and measurement-state counters, measurement coverage, and collection health (lag, truncation, errors, completeness). Reads the derived projection only. Filters by command, kind, scope, repo, model, agent, worker, stage, status.
+      security:
+        - hookSecret: []
+        - {}
+      parameters:
+        - name: since
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: ["24h", "7d", "30d", "90d"]
+          description: "The range (default 24h)."
+        - name: command
+          in: query
+          required: false
+          schema: { type: string }
+          example: "npm"
+          description: "Only commands whose command is this value (`unknown` selects unattributed ones)."
+        - name: kind
+          in: query
+          required: false
+          schema: { type: string }
+          example: "test"
+          description: "Only commands whose kind is this value (`unknown` selects unattributed ones)."
+        - name: scope
+          in: query
+          required: false
+          schema: { type: string }
+          example: "workspace"
+          description: "Only commands whose scope is this value (`unknown` selects unattributed ones)."
+        - name: repo
+          in: query
+          required: false
+          schema: { type: string }
+          example: "owner/repo"
+          description: "Only commands whose repo is this value (`unknown` selects unattributed ones)."
+        - name: model
+          in: query
+          required: false
+          schema: { type: string }
+          example: "unknown"
+          description: "Only commands whose model is this value (`unknown` selects unattributed ones)."
+        - name: agent
+          in: query
+          required: false
+          schema: { type: string }
+          example: "senior:feature"
+          description: "Only commands whose agent is this value (`unknown` selects unattributed ones)."
+        - name: worker
+          in: query
+          required: false
+          schema: { type: string }
+          example: "worker-1"
+          description: "Only commands whose worker is this value (`unknown` selects unattributed ones)."
+        - name: stage
+          in: query
+          required: false
+          schema: { type: string }
+          example: "implement"
+          description: "Only commands whose stage is this value (`unknown` selects unattributed ones)."
+        - name: status
+          in: query
+          required: false
+          schema: { type: string }
+          example: "COMMITTED"
+          description: "Only commands whose status is this value (`unknown` selects unattributed ones)."
+      responses:
+        "200":
+          description: The compute summary.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ComputeSummary"
+        "400":
+          description: Unknown range or dimension.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "401":
+          description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+  /compute/breakdown:
+    get:
+      operationId: getComputeBreakdown
+      x-cli:
+        command: [compute, breakdown]
+      summary: Foreground Bash compute usage grouped by one dimension (issue 1557) — command, kind, scope, repo, model, agent, worker, stage, status — highest CPU first; unattributed rows stay as the `unknown` group. Same metrics and filters as getComputeSummary.
+      security:
+        - hookSecret: []
+        - {}
+      parameters:
+        - name: since
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: ["24h", "7d", "30d", "90d"]
+          description: "The range (default 24h)."
+        - name: by
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [command, kind, scope, repo, model, agent, worker, stage, status]
+          description: "The dimension to group by (default command)."
+        - name: command
+          in: query
+          required: false
+          schema: { type: string }
+          example: "npm"
+          description: "Only commands whose command is this value (`unknown` selects unattributed ones)."
+        - name: kind
+          in: query
+          required: false
+          schema: { type: string }
+          example: "test"
+          description: "Only commands whose kind is this value (`unknown` selects unattributed ones)."
+        - name: scope
+          in: query
+          required: false
+          schema: { type: string }
+          example: "workspace"
+          description: "Only commands whose scope is this value (`unknown` selects unattributed ones)."
+        - name: repo
+          in: query
+          required: false
+          schema: { type: string }
+          example: "owner/repo"
+          description: "Only commands whose repo is this value (`unknown` selects unattributed ones)."
+        - name: model
+          in: query
+          required: false
+          schema: { type: string }
+          example: "unknown"
+          description: "Only commands whose model is this value (`unknown` selects unattributed ones)."
+        - name: agent
+          in: query
+          required: false
+          schema: { type: string }
+          example: "senior:feature"
+          description: "Only commands whose agent is this value (`unknown` selects unattributed ones)."
+        - name: worker
+          in: query
+          required: false
+          schema: { type: string }
+          example: "worker-1"
+          description: "Only commands whose worker is this value (`unknown` selects unattributed ones)."
+        - name: stage
+          in: query
+          required: false
+          schema: { type: string }
+          example: "implement"
+          description: "Only commands whose stage is this value (`unknown` selects unattributed ones)."
+        - name: status
+          in: query
+          required: false
+          schema: { type: string }
+          example: "COMMITTED"
+          description: "Only commands whose status is this value (`unknown` selects unattributed ones)."
+      responses:
+        "200":
+          description: The compute breakdown.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ComputeBreakdown"
+        "400":
+          description: Unknown range or dimension.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "401":
+          description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+  /compute/status:
+    get:
+      operationId: getComputeStatus
+      x-cli:
+        command: [compute, status]
+      summary: Compute-usage collection health (issue 1557) — last pass, lag, partial/budget-truncated reads, errors, pending and finalized runs, and whether the projection is complete. Distinct from measurement coverage.
+      security:
+        - hookSecret: []
+        - {}
+      responses:
+        "200":
+          description: The collection health.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ComputeCollection"
         "401":
           description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
           content:
