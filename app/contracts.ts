@@ -289,6 +289,14 @@ export const ENV_CONTRACTS = {
       "Hard cap (characters) on the bounded, redacted friction digest `pr.friction-collect` hands the `senior:friction-analyst` agent (issue #1073). Raw transcripts never leave the collector; over the cap the digest degrades to per-run summaries, then truncates.",
     default: "24000",
   },
+  NANO_FRICTION_VERIFY_RUNS: {
+    category: "env",
+    name: "NANO_FRICTION_VERIFY_RUNS",
+    owner: "app/friction.ts",
+    semantics:
+      "Friction fix check (issue #1382): once this many agent runs have been swept since a fix's deploy time with zero covered signals (outside outage windows), the sweep comments \"verified\" on the friction issue and closes it as completed.",
+    default: "20",
+  },
   NANO_FRICTION_LEASE_MS: {
     category: "env",
     name: "NANO_FRICTION_LEASE_MS",

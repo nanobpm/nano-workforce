@@ -1571,6 +1571,14 @@ deduplicated, actionable friction findings to `NANO_FRICTION_REPO`.
   (Tasks kind "Friction summary") links every issue opened or updated and closes itself after 24h.
 - **Friction page** (`pages/friction.page.json`): per-sweep window, runs, per-kind counts and
   filed issues, plus the redacted signals, so the trend is visible as fixes land.
+- **Real times, outages, fix checks (issue #1382).** Signals carry `occurred_at` (null when the
+  source has no time); bodies and recurrence comments print the real time range. Each issue records
+  the signal fingerprints it covers (`friction_issue_signals`), and recurrence also matches on their
+  overlap. Operator-declared outage windows (`POST /actions/friction/outage`) exclude the signals
+  inside them from thresholds, recurrence, reopening and regressions. `POST /actions/friction/fixed`
+  records "fixed in <version>, deployed at T"; every successful collect step (including a clean no-op sweep) then runs `checkFixes`: a covered signal
+  after T reopens the issue with evidence, and `NANO_FRICTION_VERIFY_RUNS` distinct clean agent runs that STARTED after T (engine `creationDate`; a run started before T or with an unknown start never counts)
+  close it as verified; each fix-check comment carries a revision marker, so a retried/recovered check updates it rather than duplicating it; a verified fix is still watched and reopens on a later covered signal. Signals at or before T never reopen a fixed issue.
 
 ## 13.6 Issue triage (`issue-triage.bpmn`) — issue #1157
 
