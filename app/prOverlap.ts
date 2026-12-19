@@ -671,10 +671,13 @@ export const MERGE_TREE_TIMEOUT_MS = 60_000;
 export const OVERLAP_IO_TIMEOUT_MS = 15_000;
 
 /** Race `p` against a deadline: rejects after `ms` so the caller logs-and-skips instead of hanging. */
-export function withOverlapDeadline<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
+export function withOverlapDeadline<T>(p: Promise<T>, ms: number, label: string, onExpire?: () => void): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const expiry = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+    timer = setTimeout(() => {
+      onExpire?.();
+      reject(new Error(`${label} timed out after ${ms}ms`));
+    }, ms);
   });
   return Promise.race([p, expiry]).finally(() => clearTimeout(timer));
 }
@@ -742,6 +745,9 @@ export async function detectPrOverlaps(
   // slow peers must not hold it for N × the timeout. Out of budget → remaining pairs keep the file rule.
   const mergeTreeBudget = io.mergeTreeBudgetMs ?? Math.max(deadlineMs, MERGE_TREE_TIMEOUT_MS);
   const mergeTreeDeadlineAt = Date.now() + mergeTreeBudget;
+  // A check that hit its deadline consumed ALL the remaining budget. Record that explicitly: a timer can
+  // fire a millisecond before Date.now() reaches the deadline, which would otherwise start another check.
+  let budgetSpent = false;
   for (const o of peers) {
     const theirs = filesByPr.get(o.prKey);
     if (!theirs) continue;
@@ -757,7 +763,7 @@ export async function detectPrOverlaps(
     // A shared area is serialised regardless of git's verdict (planOverlaps), so don't spend merge-tree on it.
     if (shared.some(isAreaUnit)) continue;
     const remaining = mergeTreeDeadlineAt - Date.now();
-    if (remaining <= 0) {
+    if (budgetSpent || remaining <= 0) {
       console.warn(`[overlap] ${self.prKey}+${o.prKey} merge-tree: budget ${mergeTreeBudget}ms spent — falling back to the file rule`);
       continue;
     }
@@ -769,6 +775,9 @@ export async function detectPrOverlaps(
         io.mergesCleanly(self.repo, self.number, o.number, token, remaining, ctl.signal),
         remaining,
         `${self.prKey}+${o.prKey} merge-tree`,
+        () => {
+          budgetSpent = true;
+        },
       );
       if (clean === true) cleanPairs.add(overlapPairKey(self.prKey, o.prKey));
     } catch (err) {
