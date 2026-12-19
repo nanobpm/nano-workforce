@@ -69,20 +69,22 @@ const NOT_KNOWN: ReadonlySet<string> = new Set(["unknown", "other", "compound"])
 
 const r6 = (n: number) => Math.round(n * 1e6) / 1e6;
 
-function median(values: readonly number[]): number | null {
+/** Twice the median of integer CPU µs: an exact integer in half-microsecond units (no rounding). */
+function medianHalfUs(values: readonly number[]): number | null {
   if (values.length === 0) return null;
-  const s = [...values].sort((a, b) => a - b);
+  const s = values.map((v) => Math.round(v)).sort((a, b) => a - b);
   const mid = Math.floor(s.length / 2);
-  return s.length % 2 === 1 ? (s[mid] ?? null) : ((s[mid - 1] ?? 0) + (s[mid] ?? 0)) / 2;
+  return s.length % 2 === 1 ? 2 * (s[mid] ?? 0) : (s[mid - 1] ?? 0) + (s[mid] ?? 0);
 }
 
-function groupOf(family: string, kind: string, scope: string, rows: readonly ComputeRow[]): ProfileGroup {
+function groupOf(family: string, kind: string, scope: string, rows: readonly ComputeRow[]): { group: ProfileGroup; medHalfUs: number | null } {
   const measured = rows.filter((r) => r.measurementState === "measured" && r.cpuUs !== null);
   const coverage = rows.length === 0 ? null : r6(measured.length / rows.length);
-  const med = median(measured.map((r) => r.cpuUs ?? 0));
+  const medHalfUs = medianHalfUs(measured.map((r) => r.cpuUs ?? 0));
+  const med = medHalfUs === null ? null : medHalfUs / 2;
   const rss = measured.flatMap((r) => (r.maxRssBytes === null ? [] : [r.maxRssBytes]));
   const reason: GroupReason = measured.length < MIN_MEASURED ? "sparse" : (coverage ?? 0) < MIN_COVERAGE ? "low-coverage" : "ok";
-  return {
+  const group: ProfileGroup = {
     family,
     kind,
     scope,
@@ -94,6 +96,7 @@ function groupOf(family: string, kind: string, scope: string, rows: readonly Com
     comparable: reason === "ok",
     reason,
   };
+  return { group, medHalfUs };
 }
 
 function fmt(n: number): string {
@@ -119,28 +122,38 @@ export function deriveComputeGuidance(input: { repo: string; rows: readonly Comp
     if (r.measurementState === "measured" && r.cpuUs !== null && Number.isFinite(t) && (b.newestMs === null || t > b.newestMs)) b.newestMs = t;
     buckets.set(key, b);
   }
-  const groups = [...buckets.values()]
+  // Eligibility, comparisons and suppression derive from ALL buckets; only the serialized group list
+  // is bounded afterwards (retaining every group an emitted comparison references).
+  const gkey = (g: { family: string; kind: string; scope: string }) => `${g.family}\u0000${g.kind}\u0000${g.scope}`;
+  const derived = [...buckets.values()]
     .map((b) => groupOf(b.family, b.kind, b.scope, b.rows))
-    .sort((a, b) => a.family.localeCompare(b.family) || a.kind.localeCompare(b.kind) || a.scope.localeCompare(b.scope))
-    .slice(0, MAX_GROUPS);
+    .sort((a, b) => a.group.family.localeCompare(b.group.family) || a.group.kind.localeCompare(b.group.kind) || a.group.scope.localeCompare(b.group.scope));
 
   const comparisons: ProfileComparison[] = [];
   // Freshness is per compared group: a recent row in an unrelated or excluded group must never revive
   // a comparison between two groups whose own measured observations are stale.
   const freshKeys = new Set<string>();
   for (const [key, b] of buckets) if (b.newestMs !== null && input.nowMs - b.newestMs <= MAX_STALENESS_MS) freshKeys.add(key);
-  const comparableAll = groups.filter((g) => g.comparable && g.medianCpuSeconds !== null);
-  const comparable = comparableAll.filter((g) => freshKeys.has(`${g.family}\u0000${g.kind}\u0000${g.scope}`));
+  const comparableAll = derived.filter((d) => d.group.comparable && d.medHalfUs !== null);
+  const comparable = comparableAll.filter((d) => freshKeys.has(gkey(d.group)));
+  // Thresholds are checked on exact integer half-microsecond medians — never on rounded or
+  // floating-point-subtracted seconds, which misclassify boundary cases.
+  const minDeltaHalfUs = MIN_DELTA_CPU_SECONDS * 2_000_000;
   for (let i = 0; i < comparable.length; i++) {
     for (let j = 0; j < comparable.length; j++) {
-      const a = comparable[i];
-      const b = comparable[j];
-      if (!a || !b || i === j || a.family !== b.family || a.kind !== b.kind) continue;
+      const da = comparable[i];
+      const db = comparable[j];
+      if (!da || !db || i === j) continue;
+      const a = da.group;
+      const b = db.group;
+      if (a.family !== b.family || a.kind !== b.kind) continue;
+      const cheapH = da.medHalfUs ?? 0;
+      const dearH = db.medHalfUs ?? 0;
+      if (dearH - cheapH < minDeltaHalfUs) continue;
+      if (cheapH > 0 && dearH < MIN_RATIO * cheapH) continue;
       const cheap = a.medianCpuSeconds ?? 0;
       const dear = b.medianCpuSeconds ?? 0;
-      if (dear - cheap < MIN_DELTA_CPU_SECONDS) continue;
-      const ratio = cheap <= 0 ? null : dear / cheap;
-      if (ratio !== null && ratio < MIN_RATIO) continue;
+      const ratio = cheapH <= 0 ? null : dearH / cheapH;
       const shownRatio = ratio === null ? null : Math.round(ratio * 10) / 10;
       comparisons.push({
         family: a.family,
@@ -155,6 +168,18 @@ export function deriveComputeGuidance(input: { repo: string; rows: readonly Comp
     }
   }
   comparisons.sort((x, y) => y.costlierMedianCpuSeconds - y.cheaperMedianCpuSeconds - (x.costlierMedianCpuSeconds - x.cheaperMedianCpuSeconds));
+  const shownComparisons = comparisons.slice(0, MAX_COMPARISONS);
+  const referenced = new Set<string>();
+  for (const cmp of shownComparisons) {
+    referenced.add(gkey({ family: cmp.family, kind: cmp.kind, scope: cmp.cheaperScope }));
+    referenced.add(gkey({ family: cmp.family, kind: cmp.kind, scope: cmp.costlierScope }));
+  }
+  const kept = new Set<string>(referenced);
+  for (const d of derived) {
+    if (kept.size >= MAX_GROUPS) break;
+    kept.add(gkey(d.group));
+  }
+  const groups = derived.map((d) => d.group).filter((g) => kept.has(gkey(g)));
 
   const c = input.collection;
   const suppressed: SuppressedReason | null = c.neverRan
@@ -185,7 +210,7 @@ export function deriveComputeGuidance(input: { repo: string; rows: readonly Comp
     suppressed,
     groups,
     // Suppressed guidance carries no comparison at all — the profile numbers stay for inspection.
-    comparisons: suppressed === null ? comparisons.slice(0, MAX_COMPARISONS) : [],
+    comparisons: suppressed === null ? shownComparisons : [],
     caveat: GUIDANCE_CAVEAT,
     collection: c,
   };
