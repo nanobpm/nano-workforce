@@ -40,6 +40,7 @@
           <nano:extend name="lockDrainTimeout" type="string" optional="true" />
           <nano:extend name="escalationAssignee" type="string" optional="true" />
           <nano:extend name="autoResolveEscalations" type="boolean" optional="true" />
+          <nano:extend name="autoResolveEscalationsSource" type="string" optional="true" />
           <nano:extend name="autoMerge" type="boolean" optional="true" />
           <nano:extend name="agentSlaTimeout" type="string" />
           <nano:extend name="capsWaitTimeout" type="string" />

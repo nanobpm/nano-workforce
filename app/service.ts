@@ -24,6 +24,14 @@ import { currentClaimRegistry } from "./agentic/claim-registry.ts";
 import { currentPresenceRegistry } from "./agentic/families/presence.family.ts";
 import { AGENT_SLA_TIMEOUT, type ResolvedAgentSla } from "./agentSla.ts";
 import { autoAcceptPolicyLockKey, clearFreshRunPolicies, defaultFollowUpStarter, pollAutoAcceptFollowUps, withKeyLock } from "./autoAccept.ts";
+import {
+  adoptsAutoResolveEscalations,
+  inheritExplicitAutoResolveEscalations,
+  promotesAutoResolveEscalationsSource,
+  readAutoResolveEscalationsSource,
+  recordAutoResolveEscalationsSource,
+  resolveAutoResolveEscalations,
+} from "./autoResolveEscalations.ts";
 import { maybeUpdateBehindBranch } from "./behindBaseRemedy.ts";
 import {
   CAPS_RESOLVED_MESSAGE,
@@ -1421,6 +1429,8 @@ export interface AdoptionSnapshot {
   /** `null` for a legacy row whose merge intent predates the projection. */
   autoMerge: boolean | null;
   autoResolveEscalations: boolean;
+  /** Provenance of {@link autoResolveEscalations} (issue #1357), when known. */
+  autoResolveEscalationsSource?: "explicit" | "default" | null;
   /** `null` only when {@link maxRoundsSource} is `"unknown"` (the engine read failed). */
   maxRounds: number | null;
   /** Where {@link maxRounds} came from: the row's explicit `max_rounds`, or — for a legacy row that
@@ -1474,7 +1484,7 @@ export async function submitPr(
   convergeOnly = false,
   rootRequestKey: string | null = null,
   humanApproval = false,
-  autoResolveEscalations = false,
+  autoResolveEscalations: boolean | undefined = undefined,
   autoMerge?: boolean,
   handoffFrom: string | null = null,
   headShaOverride: string | null = null,
@@ -1518,7 +1528,7 @@ async function submitPrCritical(
   convergeOnly = false,
   rootRequestKey: string | null = null,
   humanApproval = false,
-  autoResolveEscalations = false,
+  autoResolveEscalationsArg: boolean | undefined = undefined,
   autoMerge?: boolean,
   handoffFrom: string | null = null,
   headShaOverride: string | null = null,
@@ -1547,6 +1557,21 @@ async function submitPrCritical(
     : null;
   const table = prs(data);
   const existing = await table.get(parsed.prKey);
+  // Escalation-steward opt-in resolved against the project default (issue #1357); a retry/reopen of a
+  // known PR inherits its RECORDED explicit choice when this request omits the field (PR #1371 review).
+  const priorAutoResolve = existing
+    ? { flag: existing.auto_resolve_escalations, source: await readAutoResolveEscalationsSource(data, `pr:${parsed.prKey}`) }
+    : null;
+  // An INTERNAL hand-off/recovery (`handoffFrom` set — the merge→convergence reconverge channel) forwards
+  // the row's stored flag as a plain boolean; that is an inherited value, not an operator override, so
+  // it must preserve BOTH the stored value and its recorded source (PR #1371 review) — otherwise a
+  // `0/default` PR is relabelled `0/explicit` and a later omitted-field submit can't adopt an enabled
+  // project default.
+  const autoResolve =
+    handoffFrom != null && priorAutoResolve !== null
+      ? { value: priorAutoResolve.flag === 1, source: priorAutoResolve.source }
+      : inheritExplicitAutoResolveEscalations(resolveAutoResolveEscalations(autoResolveEscalationsArg), priorAutoResolve);
+  const autoResolveEscalations = autoResolve.value;
   // Resolve a `persisted` budget under the lock, from the row as it is NOW (issue #1088 review).
   const maxRounds = maxRoundsArg === PERSISTED_MAX_ROUNDS ? persistedMaxRounds(existing) : maxRoundsArg;
   // ADR-0065: classify "already running" on the DERIVED terminal edge, not the base transient. A
@@ -1761,8 +1786,20 @@ async function submitPrCritical(
     const depsBefore = new Set(
       (await deps(data).find({ pr_key: parsed.prKey })).map((d) => d.depends_on_key).filter((k): k is string => typeof k === "string"),
     );
-    if (autoResolveEscalations && existing.auto_resolve_escalations !== 1) {
+    // Adoption resolves exactly like a fresh submit (issue #1357): the shared rule, default included.
+    const liveAutoResolve = {
+      flag: existing.auto_resolve_escalations,
+      source: await readAutoResolveEscalationsSource(data, `pr:${parsed.prKey}`),
+    };
+    const autoResolveEscalationsAdopted = adoptsAutoResolveEscalations(autoResolve, liveAutoResolve);
+    if (!autoResolveEscalationsAdopted && promotesAutoResolveEscalationsSource(autoResolve, liveAutoResolve)) {
+      // Same-value explicit request (PR #1371 review): record `explicit` provenance even though the flag
+      // is unchanged, so a later restart/retry with a changed default cannot override this choice.
+      await recordAutoResolveEscalationsSource(data, `pr:${parsed.prKey}`, "explicit");
+    }
+    if (autoResolveEscalationsAdopted) {
       await table.update(parsed.prKey, { auto_resolve_escalations: 1 });
+      await recordAutoResolveEscalationsSource(data, `pr:${parsed.prKey}`, autoResolve.source);
     }
     // Adoption reconciliation (issue #1007 review, F2): an adopted live loop must take on THIS caller's
     // merge policy, lineage root, and dependencies — not silently keep whatever an earlier submit set.
@@ -1811,18 +1848,22 @@ async function submitPrCritical(
       }
       if (!withdrawing) await reconcileMergeIntent();
     }
+    // The ACTUAL adoption outcome (PR #1371 review): report a default-derived opt-in, not the raw request.
     const after = await table.get(parsed.prKey);
     const depsAfter = (await deps(data).find({ pr_key: parsed.prKey }))
       .map((d) => d.depends_on_key)
       .filter((k): k is string => typeof k === "string");
     const adoption: AdoptionReport = {
       before: adoptBefore,
-      after: withLegacy(adoptionSnapshotOf(after ?? existing)),
+      after: {
+        ...withLegacy(adoptionSnapshotOf(after ?? existing)),
+        autoResolveEscalationsSource: await readAutoResolveEscalationsSource(data, `pr:${parsed.prKey}`),
+      },
       dependsOnBefore: [...depsBefore].sort(),
       dependsOnAfter: [...new Set(depsAfter)].sort(),
       dependsOnDiscarded: discarded,
     };
-    return { prKey: parsed.prKey, alreadyRunning: true, processKey: (after ?? existing).process_key ?? existing.process_key, adoption };
+    return { prKey: parsed.prKey, alreadyRunning: true, processKey: (after ?? existing).process_key ?? existing.process_key, adoption, ...(autoResolveEscalationsAdopted ? { autoResolveEscalationsAdopted: true } : {}) };
   }
 
   // Best-effort GitHub read: the title labels the row and the body may carry `Depends-on:` refs.
@@ -1922,6 +1963,7 @@ async function submitPrCritical(
       created_at: ts,
       updated_at: ts,
     });
+    await recordAutoResolveEscalationsSource(data, `pr:${parsed.prKey}`, autoResolve.source);
   }
   // Automatic overlap detection (issue #1134, always on): serialise this PR behind (or ahead of) any
   // in-flight PR in the same repo that changes the same files, and make the overlap visible. Runs
@@ -2014,6 +2056,7 @@ async function submitPrCritical(
     // `pull_requests` row (the durable source the steward's eligibility reads), so a clobbered
     // variable can never silently opt a PR in or out (#887/#888).
     autoResolveEscalations,
+    autoResolveEscalationsSource: autoResolve.source,
     // Cooperative abandon check (#76): the capability URL + the abort brief appended to the
     // review-round agent's prompt, so it can stop before pushing if the run is cancelled.
     abandonUrl: abUrl,
@@ -2150,6 +2193,7 @@ async function submitPrCritical(
         updated_at: ts,
       });
       reopened = true;
+      await recordAutoResolveEscalationsSource(data, `pr:${parsed.prKey}`, autoResolve.source);
       // Issue #1222: a fresh loop on a PR recorded `merged` resets the terminal row. The reopen above
       // cleared `merged_at`, but a `merges` `merged` audit row would still pin `derived_status = merged`
       // (landed wins) for the whole live run, so retract it when GitHub confirms the PR is still open.
@@ -9047,7 +9091,8 @@ export async function adoptUnmanagedPr(
     if (await adoptionSettled(row, confirm)) return { prKey: parsed.prKey, alreadyRunning: true as const };
     // Reaching here with a `merged` row means GitHub confirmed it NOT merged: reconcile the audit too.
     if (row?.derived_status === "merged") await retireContradictedMergeAudit(data, parsed.prKey);
-    const r = await submitPr(data, engine, parsed, [], MAX_ROUNDS, false, null, false, false, autoMerge, null, null, null, null, false, !automatic);
+    // `undefined` (not `false`): a fresh adoption inherits the project default (PR #1371 review).
+    const r = await submitPr(data, engine, parsed, [], MAX_ROUNDS, false, null, false, undefined, autoMerge, null, null, null, null, false, !automatic);
     if (!("alreadyRunning" in r && r.alreadyRunning === true)) await clearFreshRunPolicies(data, parsed.prKey);
     return r;
   });

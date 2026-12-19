@@ -465,6 +465,14 @@ export const ENV_CONTRACTS = {
     semantics: "Opt-out toggle for the epic retrospective stage (0/false disables).",
     default: "1",
   },
+  NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT: {
+    category: "env",
+    name: "NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT",
+    owner: "app/autoResolveEscalations.ts",
+    semantics:
+      "Project-level default for the escalation-steward opt-in `autoResolveEscalations` (issue #1357, steward #889): `true` makes every dispatch (feature, plan, converge, delivery graph) that does NOT pass `autoResolveEscalations` explicitly opt in; an explicit `false` still opts out. Any value other than true/1/yes/on is false. Resolved ONLY by `resolveAutoResolveEscalations`, which also yields the `source` (`explicit` | `default`) echoed as `EffectiveSettings.autoResolveEscalationsSource`.",
+    default: "false",
+  },
   NANO_ESCALATION_SLA_TIMEOUT: {
     category: "env",
     name: "NANO_ESCALATION_SLA_TIMEOUT",

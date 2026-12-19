@@ -86,7 +86,7 @@ curl -sS -X POST __BASE__/actions/start/convergence-loop \
 | `autoMerge` | boolean | `false` = review only, stop at `converged`. `true` = converge **then merge**. **Omitted = merge** (the merge path is the default). Merging also requires `NANO_PR_AUTO_MERGE` on (the default); a per-request value only ever narrows to review-only, it never forces a merge when the global switch is off. Choose deliberately — to guarantee review-only, set `autoMerge: false` explicitly. |
 | `maxRounds` | integer | round cap before escalating (1–100; default `NANO_PR_MAX_ROUNDS`, 20). |
 | `dependsOn` | string[] | `prKey`s that must land before this one merges. |
-| `autoResolveEscalations` | boolean | opt in to the escalation steward (§3). Default `false`. |
+| `autoResolveEscalations` | boolean | opt in to the escalation steward (§3). Absent ⇒ the project default `NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT` (itself `false` unless set); an explicit `false` always opts out. |
 | `autoAcceptAfterRounds` | integer | OPT-IN auto-accept of residual "Needs a closer look" findings after N rounds (§3, *Auto-accept residual findings*). 0–100; `0` = off; omitted = the repo default. Also accepted by the feature start door. |
 | `agentSlaTimeout` | string | OPTIONAL per-run agent SLA (issue #1160): an ISO-8601 duration (e.g. `"PT4H"`) bounding this run's agent steps instead of the global `NANO_PR_AGENT_SLA_TIMEOUT` (default `PT2H`). Capped at `PT8H`; a malformed, zero or larger value is a `400` (`nwf start feature\|pr --agentSlaTimeout=PT4H`). Omitted ⇒ a `size:large` label on the issue/PR selects `PT4H`, else the global default (precedence: explicit > label > per-job-type default > global default). The implement (`senior:feature`) job alone has a per-type default of `PT3H` (`NANO_PR_AGENT_SLA_TIMEOUT_FEATURE`, issue #1336; source `type:senior:feature`); every other agent job keeps `PT2H`. A feature's PR (convergence + merge loops) inherits the run's SLA. Echoed as `effective.agentSla` `{timeout, source}`, shown as **Agent SLA** on the feature page, and named in the SLA escalation question. Also accepted by the feature start door. |
 | `customInstructions` | string | OPTIONAL free-text steering appended to **every** converge round's agent prompt (review-round and adversarial-review) under a `## Operator custom instructions` block — e.g. `"commit as josh.wulf@camunda.com"`, `"don't touch file X"`, `"keep the diff small"`. Blank/whitespace is treated as absent (the prompt stays byte-identical to no-instructions); a non-string is a `400`. Persists across reconverge re-dispatches. Read it back as `hasCustomInstructions` on the PR's `/status` row. |
@@ -148,7 +148,7 @@ shared holders — and no other run starts while it holds the repo. A waiting ru
 
 Idempotent on the plan key. The 202 response echoes `planKey` and `processInstanceKey`, and the
 plan's PRs appear in `/status` as ordinary convergence loops. Both doors accept
-`autoResolveEscalations` (default `false`), and it propagates to every child the run spawns.
+`autoResolveEscalations` (absent ⇒ `NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT`), and it propagates to every child the run spawns.
 
 **Base-branch admission.** `baseBranch` is checked before anything fans out:
 
@@ -222,6 +222,15 @@ disables it). The steward submits the recommended choice through `completeUserTa
   blocked/conformance acks, abandon.
 - It **abstains** when the right choice is unclear, or when a subject has already been
   auto-resolved twice and escalated again.
+
+**Project default.** Set `NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT=true` to make the steward the
+default: every dispatch (feature, plan/epic, converge, delivery graph) that does not pass
+`autoResolveEscalations` gets `true`; passing `false` still opts out. The start response's
+`effective.autoResolveEscalationsSource` says which applied (`explicit` or `default`).
+
+**Opting in a live run.** Re-submitting with an explicit `autoResolveEscalations: true` switches it on
+for work already in flight: `nwf converge` adopts it onto a live PR loop, and `start feature` adopts it
+onto a live feature run (setting the run's durable flag). Adoption resolves like a fresh submit: an omitted field takes the project default too, while an explicit `false` never widens and a staged epic's explicit opt-out survives a default resubmission.
 
 Every resolution and abstention is recorded for review in **Auto-resolutions** (nav badge =
 pending count). Read with `listAutoResolutions` (`GET __BASE__/auto-resolutions`), review with
