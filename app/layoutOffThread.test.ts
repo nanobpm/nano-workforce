@@ -325,20 +325,25 @@ for (const [name, after] of [
 ] as const) {
   test(`#1469 an idle pooled worker that ${name} is evicted from the pool without crashing`, async () => {
     await shutdownLayoutPool();
-    setPooledLayoutWorkerFactory(
-      () =>
-        new Worker(
-          `const { parentPort } = require('node:worker_threads');
-           parentPort.on('message', () => {
-             parentPort.postMessage({ ok: true, laidOut: 'x' });
-             setTimeout(() => { ${after}; }, 20);
-           });`,
-          { eval: true },
-        ),
-    );
+    // The fixture replies to a layout request and only dies on an explicit `die` message sent AFTER
+    // the test has observed it idle in the pool, so no timer races the re-pool.
+    let fixture: Worker | undefined;
+    setPooledLayoutWorkerFactory(() => {
+      fixture = new Worker(
+        `const { parentPort } = require('node:worker_threads');
+         parentPort.on('message', (m) => {
+           if (m === 'die') { ${after}; return; }
+           parentPort.postMessage({ ok: true, laidOut: 'x' });
+         });`,
+        { eval: true },
+      );
+      return fixture;
+    });
     try {
       assert((await layoutBpmnOffThread(TINY_BPMN, 60_000)) === "x", "fixture replied");
       assert(idleLayoutWorkerCount() === 1, "worker pooled after replying");
+      assert(fixture !== undefined, "fixture spawned");
+      fixture.postMessage("die");
       const deadline = Date.now() + 5000;
       while (idleLayoutWorkerCount() !== 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 10));
       assert(idleLayoutWorkerCount() === 0, `the idle worker that ${name} was evicted`);
