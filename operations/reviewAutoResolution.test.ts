@@ -11,7 +11,8 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { after, describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
+import { type TestApp } from "@nanobpm/urban-testkit";
+import { bootPreMigrated } from "#test-boot";
 import { claimEscalations, escalationAutoResolutions, recordResolution } from "../app/escalationSteward.ts";
 import type { UserTaskRow } from "../app/userTasks.ts";
 
@@ -47,7 +48,7 @@ describe("reviewAutoResolution — operator-page authorization (no x-hook-secret
   const boot = async (): Promise<TestApp> => {
     const d = mkdtempSync(join(tmpdir(), "nwf-review-auto-"));
     dirs.push(d);
-    const app = await bootTestApp(APP_ROOT, {
+    const app = await bootPreMigrated(APP_ROOT, {
       env: { NANO_APP_DB_URL: `file:${join(d, "app.db")}`, NANO_PR_WEBHOOK_SECRET: "s3cr3t" },
     });
     apps.push(app);
@@ -120,7 +121,7 @@ describe("reviewAutoResolution — operator-page authorization (no x-hook-secret
       const handler = mod.default as (input: unknown, app: unknown) => Promise<{ status: number; body: { ok: boolean } }>;
       const d = mkdtempSync(join(tmpdir(), "nwf-review-direct-"));
       dirs.push(d);
-      const app = await bootTestApp(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(d, "app.db")}` } });
+      const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(d, "app.db")}` } });
       apps.push(app);
       await claimEscalations(app.db, [taskRow({})], "steward-A");
       await recordResolution(app.db, "UT-1", { outcome: "resolved", submittedVariables: { answer: "x" }, rationale: "ok" });

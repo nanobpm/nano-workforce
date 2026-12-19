@@ -9,7 +9,8 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
+import { type TestApp } from "@nanobpm/urban-testkit";
+import { bootPreMigrated } from "#test-boot";
 import { admitGithubState, installAdmitGithub } from "./support/github-admit.ts";
 import { releaseRepoLock } from "../app/repoLockStore.ts";
 
@@ -74,7 +75,7 @@ function featureVars(overrides: Record<string, unknown>): Record<string, unknown
 
 async function boot(): Promise<{ app: TestApp; dbDir: string }> {
   const dbDir = mkdtempSync(join(tmpdir(), "nwf-feature-lock-"));
-  const app = await bootTestApp(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dbDir, "app.db")}` } });
+  const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dbDir, "app.db")}` } });
   return { app, dbDir };
 }
 
@@ -124,7 +125,7 @@ describe("feature.bpmn repo lock (issue #1315)", () => {
       await app.settle();
       let flows = takenFlows(app);
       assert.ok(flows.includes("gw-lock->gw-wait-lock"), `the run parks on the lock (flows: ${flows.join(", ")})`);
-      assert.ok(!flows.includes("gw-lock->ensure-base-branch"), "a waiting run never implements");
+      assert.ok(!flows.includes("lock-wait->ensure-base-branch"), "a waiting run never implements");
       const rows = await app.db.open().query<{ run_key: string; state: string; mode: string }>(
         `SELECT run_key, state, mode FROM repo_locks WHERE run_key = 'owner/repo#7'`,
       );
@@ -135,7 +136,7 @@ describe("feature.bpmn repo lock (issue #1315)", () => {
       await app.settle();
       flows = takenFlows(app);
       assert.ok(flows.includes("wait-lock->lock-acquire"), `lock-granted resumes the run (flows: ${flows.join(", ")})`);
-      assert.ok(flows.includes("gw-lock->ensure-base-branch") && flows.includes("record-feature-implementing->implement"));
+      assert.ok(flows.includes("lock-wait->ensure-base-branch") && flows.includes("record-feature-implementing->implement"));
     } finally {
       await app.stop();
       rmSync(dbDir, { recursive: true, force: true });
@@ -148,13 +149,70 @@ describe("feature.bpmn repo lock (issue #1315)", () => {
       await holdExclusive(app, "owner/repo#99");
       await app.engine.createInstance({ processDefinitionId: "feature", variables: featureVars({ lockMode: "exclusive" }) });
       await app.settle();
-      assert.ok(!takenFlows(app).includes("gw-lock->ensure-base-branch"));
+      assert.ok(!takenFlows(app).includes("lock-wait->ensure-base-branch"));
       // The holder vanishes WITHOUT a publish (e.g. a crash between release and publish).
       await app.db.open().exec(`DELETE FROM repo_locks WHERE run_key = 'owner/repo#99'`);
       await app.advanceTime(61_000);
       const flows = takenFlows(app);
       assert.ok(flows.includes("lock-recheck->lock-acquire"), `the re-check re-acquires (flows: ${flows.join(", ")})`);
-      assert.ok(flows.includes("gw-lock->ensure-base-branch"));
+      assert.ok(flows.includes("lock-wait->ensure-base-branch"));
+    } finally {
+      await app.stop();
+      rmSync(dbDir, { recursive: true, force: true });
+    }
+  });
+
+  test("DRAIN TIMEOUT (issue #1318): a lock wait past lockDrainTimeout escalates; keep-waiting re-arms it", async () => {
+    const { app, dbDir } = await boot();
+    try {
+      await holdExclusive(app, "owner/repo#99");
+      const { processInstanceKey } = await app.engine.createInstance({ processDefinitionId: "feature", variables: featureVars({ lockDrainTimeout: "PT5M" }) });
+      await app.settle();
+      for (let i = 0; i < 6; i++) await app.advanceTime(61_000);
+      await app.settle();
+      let open = (await app.engine.searchUserTasks({ processInstanceKey })).filter((t) => t.elementId === "lock-drain-escalation");
+      assert.equal(open.length, 1, `the drain timer escalates (flows: ${takenFlows(app).join(", ")})`);
+      assert.ok(!takenFlows(app).includes("lock-wait->ensure-base-branch"), "a timed-out run never implements");
+      const queued = await app.db.open().query<{ state: string }>(`SELECT state FROM repo_locks WHERE run_key = 'owner/repo#7'`);
+      assert.deepEqual(queued.map((r) => r.state), ["queued"], "the run keeps its queue position while a human decides");
+
+      await app.engine.completeUserTask(open[0].userTaskKey, { resolution: "wait" });
+      await app.settle();
+      assert.ok(takenFlows(app).includes("gw-lock-drain->gw-lock-join"), "keep waiting re-enters the lock wait");
+      assert.ok(!takenFlows(app).includes("gw-lock-drain->lock-release-abandoned"), "keep waiting never abandons");
+
+      await releaseRepoLock(app.db, app.engine, { repo: "owner/repo", runKey: "owner/repo#99" });
+      await app.settle();
+      assert.ok(takenFlows(app).includes("lock-wait->ensure-base-branch"), "the re-armed wait still resumes on grant");
+    } finally {
+      await app.stop();
+      rmSync(dbDir, { recursive: true, force: true });
+    }
+  });
+
+  test("DRAIN TIMEOUT (issue #1318): abandoning leaves the queue and records the run abandoned", async () => {
+    const { app, dbDir } = await boot();
+    try {
+      await holdExclusive(app, "owner/repo#99");
+      const { processInstanceKey } = await app.engine.createInstance({ processDefinitionId: "feature", variables: featureVars({ lockDrainTimeout: "PT2M" }) });
+      const now = new Date().toISOString();
+      const runs = app.db.table<{ feature_key: string; status: string; delivery_label: string | null }>("feature_runs", "feature_key");
+      await runs.insert({ feature_key: "owner/repo#7", repo: "owner/repo", issue_number: 7, issue_url: "https://github.com/owner/repo/issues/7", base_branch: "main", status: "running", process_key: String(processInstanceKey), created_at: now, updated_at: now } as never);
+      await app.settle();
+      for (let i = 0; i < 3; i++) await app.advanceTime(61_000);
+      await app.settle();
+      const open = (await app.engine.searchUserTasks({ processInstanceKey })).filter((t) => t.elementId === "lock-drain-escalation");
+      assert.equal(open.length, 1, "the drain timer escalates");
+      await app.engine.completeUserTask(open[0].userTaskKey, { resolution: "abandon" });
+      await app.settle();
+      const flows = takenFlows(app);
+      assert.ok(flows.includes("record-feature-lock-abandoned->EndLockAbandoned"), `abandon ends the run (flows: ${flows.join(", ")})`);
+      assert.ok(!flows.includes("lock-wait->ensure-base-branch"), "abandon never implements");
+      const rows = await app.db.open().query<{ state: string }>(`SELECT state FROM repo_locks WHERE run_key = 'owner/repo#7'`);
+      assert.deepEqual(rows.map((r) => r.state), ["released"], "the abandoned run leaves the lock queue");
+      const row = await runs.findOne({ feature_key: "owner/repo#7" });
+      assert.equal(row?.status, "abandoned");
+      assert.equal(row?.delivery_label, "repo lock never drained (abandoned)");
     } finally {
       await app.stop();
       rmSync(dbDir, { recursive: true, force: true });

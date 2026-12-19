@@ -1,6 +1,7 @@
 {
   "schemaVersion": "1.0",
   "title": "Cockpit",
+  "layout": { "width": "full" },
   "nodes": [
     {
       "type": "nav",
@@ -71,6 +72,23 @@
               "filter": [],
               "tone": "danger",
               "refreshMs": 5000,
+              "hideWhenZero": true
+            }
+          },
+          {
+            "label": "Follow-ups",
+            "page": "followups",
+            "badge": {
+              "source": "app",
+              "table": "followups",
+              "filter": [
+                {
+                  "field": "status",
+                  "eq": "review"
+                }
+              ],
+              "tone": "warn",
+              "refreshMs": 30000,
               "hideWhenZero": true
             }
           },

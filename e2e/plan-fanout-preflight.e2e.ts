@@ -20,7 +20,8 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
+import { type TestApp } from "@nanobpm/urban-testkit";
+import { bootPreMigrated } from "#test-boot";
 import { admitGithubState, installAdmitGithub } from "./support/github-admit.ts";
 import { deterministicProbeSeam } from "./support/probe-exec.ts";
 
@@ -75,7 +76,7 @@ function planVars(overrides: Record<string, unknown>): Record<string, unknown> {
 
 async function boot(): Promise<{ app: TestApp; dbDir: string }> {
   const dbDir = mkdtempSync(join(tmpdir(), "nwf-preflight-"));
-  const app = await bootTestApp(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dbDir, "app.db")}` } });
+  const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dbDir, "app.db")}` } });
   return { app, dbDir };
 }
 
@@ -140,7 +141,7 @@ describe("plan-fanout inter-epic capability preflight (plan-fanout.bpmn, issue #
       // Only AFTER the gate does it reach ensure-base-branch — the head of the fan-out (wave 0 is
       // downstream of it). The gate is a true PREFLIGHT, not a parallel afterthought.
       assert.ok(
-        flows.includes("readiness-preflight->lock-acquire"),
+        flows.includes("readiness-preflight->gw-lock-join"),
         "the green gate leads into the fan-out head",
       );
       // A green probe never escalates.
@@ -167,7 +168,7 @@ describe("plan-fanout inter-epic capability preflight (plan-fanout.bpmn, issue #
 
       const flows = takenFlows(app);
       assert.ok(
-        flows.includes("gw-readiness->lock-acquire"),
+        flows.includes("gw-readiness->gw-lock-join"),
         `a root skips straight to the fan-out head (flows: ${flows.join(", ")})`,
       );
       assert.ok(!flows.includes("gw-readiness->readiness-preflight"), "a root never enters the preflight");

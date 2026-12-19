@@ -8,10 +8,19 @@
 //   • the timeout TERMINATES a runaway layout and fails CLEANLY (rejects) rather than hanging,
 //   • the canonical `compileDeliveryGraph` path still produces a diagram through the off-thread bridge.
 import { test } from "node:test";
+import { Worker } from "node:worker_threads";
 import { assert, assertRejects, assertStringIncludes } from "#test-assert";
 import type { DeliveryGraph } from "../nano-generated/api-io.d.ts";
 import { compileDeliveryGraph } from "./deliveryGraphCompiler.ts";
-import { layoutBpmnOffThread, layoutMaxConcurrency, layoutTimeoutMs, Semaphore } from "./layoutOffThread.ts";
+import {
+  idleLayoutWorkerCount,
+  layoutBpmnOffThread,
+  layoutMaxConcurrency,
+  layoutTimeoutMs,
+  Semaphore,
+  setPooledLayoutWorkerFactory,
+  shutdownLayoutPool,
+} from "./layoutOffThread.ts";
 
 /** Build a wide-and-deep delivery graph with `count` agent nodes wired into a chain with periodic
  * fan-out, so the autolayout has enough nodes/edges to spend real CPU time laying it out. */
@@ -60,10 +69,21 @@ test("#854 the main event loop keeps servicing queued work while a large graph l
 });
 
 test("#854 a layout that exceeds its timeout fails cleanly (rejects) instead of hanging", async () => {
-  // A 1ms bound is unsatisfiable for any real graph, so the worker is terminated and the call rejects.
+  // A never-reply fixture makes the timeout deterministically win: with the #1469 worker pool a
+  // warmed real worker could finish a tiny layout before even a 1ms timer, so a real worker plus a
+  // tiny bound would race nondeterministically.
   const semantic = "<?xml version=\"1.0\"?><bpmn:definitions xmlns:bpmn=\"http://www.omg.org/spec/BPMN/20100524/MODEL\" id=\"d\"><bpmn:process id=\"p\" isExecutable=\"true\"><bpmn:startEvent id=\"s\"/></bpmn:process></bpmn:definitions>";
-  const err = await assertRejects(() => layoutBpmnOffThread(semantic, 1));
-  assertStringIncludes(err.message, "854");
+  await shutdownLayoutPool();
+  setPooledLayoutWorkerFactory(
+    () => new Worker("require('node:worker_threads').parentPort.on('message', () => {});", { eval: true }),
+  );
+  try {
+    const err = await assertRejects(() => layoutBpmnOffThread(semantic, 50));
+    assertStringIncludes(err.message, "854");
+  } finally {
+    setPooledLayoutWorkerFactory();
+    await shutdownLayoutPool();
+  }
 });
 
 test("#854 layoutTimeoutMs honours the env knob and ignores garbage", () => {
@@ -253,4 +273,106 @@ test("#1005 layoutBpmnOffThread charges the total deadline: an expired budget ne
     ),
   );
   assert(!spawned, "no worker may be spawned once the deadline has passed");
+});
+
+const TINY_BPMN =
+  '<?xml version="1.0"?><bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" id="d"><bpmn:process id="p" isExecutable="true"><bpmn:startEvent id="s"/></bpmn:process></bpmn:definitions>';
+
+test("#1469 a worker that delivered its layout is pooled and reused, not respawned per call", async () => {
+  await shutdownLayoutPool();
+  assert(idleLayoutWorkerCount() === 0, "pool starts empty");
+  let spawned = 0;
+  setPooledLayoutWorkerFactory(() => {
+    spawned += 1;
+    return new Worker(new URL("./layoutWorker.ts", import.meta.url));
+  });
+  try {
+    const first = await layoutBpmnOffThread(TINY_BPMN, 60_000);
+    assertStringIncludes(first, "BPMNDiagram");
+    assert(idleLayoutWorkerCount() === 1, "the finished worker is parked idle for reuse");
+    const second = await layoutBpmnOffThread(TINY_BPMN, 60_000);
+    assertStringIncludes(second, "BPMNDiagram");
+    assert(spawned === 1, `the second layout reused the idle worker instead of spawning another (spawned ${spawned})`);
+    assert(idleLayoutWorkerCount() === 1, "exactly one worker remains pooled");
+  } finally {
+    setPooledLayoutWorkerFactory();
+    await shutdownLayoutPool();
+  }
+  assert(idleLayoutWorkerCount() === 0, "shutdown terminates idle workers");
+});
+
+test("#1469 a timed-out pooled worker is terminated and discarded, never returned to the pool", async () => {
+  await shutdownLayoutPool();
+  // A controllable fixture that NEVER replies, so the timeout deterministically wins the race.
+  setPooledLayoutWorkerFactory(
+    () => new Worker("require('node:worker_threads').parentPort.on('message', () => {});", { eval: true }),
+  );
+  try {
+    const err = await assertRejects(() => layoutBpmnOffThread(TINY_BPMN, 50));
+    assertStringIncludes(err.message, "854");
+    assert(idleLayoutWorkerCount() === 0, "the timed-out worker was terminated, not re-pooled");
+  } finally {
+    setPooledLayoutWorkerFactory();
+  }
+  // The pool recovers: the next layout gets a fresh worker and succeeds.
+  assertStringIncludes(await layoutBpmnOffThread(TINY_BPMN, 60_000), "BPMNDiagram");
+  await shutdownLayoutPool();
+});
+
+for (const [name, after] of [
+  ["exits", "process.exit(0)"],
+  ["errors", "throw new Error('idle boom')"],
+] as const) {
+  test(`#1469 an idle pooled worker that ${name} is evicted from the pool without crashing`, async () => {
+    await shutdownLayoutPool();
+    // The fixture replies to a layout request and only dies on an explicit `die` message sent AFTER
+    // the test has observed it idle in the pool, so no timer races the re-pool.
+    let fixture: Worker | undefined;
+    setPooledLayoutWorkerFactory(() => {
+      fixture = new Worker(
+        `const { parentPort } = require('node:worker_threads');
+         parentPort.on('message', (m) => {
+           if (m === 'die') { ${after}; return; }
+           parentPort.postMessage({ ok: true, laidOut: 'x' });
+         });`,
+        { eval: true },
+      );
+      return fixture;
+    });
+    try {
+      assert((await layoutBpmnOffThread(TINY_BPMN, 60_000)) === "x", "fixture replied");
+      assert(idleLayoutWorkerCount() === 1, "worker pooled after replying");
+      assert(fixture !== undefined, "fixture spawned");
+      fixture.postMessage("die");
+      const deadline = Date.now() + 5000;
+      while (idleLayoutWorkerCount() !== 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 10));
+      assert(idleLayoutWorkerCount() === 0, `the idle worker that ${name} was evicted`);
+    } finally {
+      setPooledLayoutWorkerFactory();
+      await shutdownLayoutPool();
+    }
+  });
+}
+
+test("#1469 a pooled worker whose exit is delivered before its reply settles is never re-pooled", async () => {
+  await shutdownLayoutPool();
+  // Force the `exit → message → finally` interleaving deterministically: the fixture emits `exit`
+  // (the lifetime handler finds nothing idle to evict) and THEN its reply, so the caller's `finally`
+  // would re-pool a dead worker unless the death is tracked.
+  class ReplyThenExitWorker extends Worker {
+    override postMessage(): void {
+      this.emit("exit", 0);
+      this.emit("message", { ok: true, laidOut: "x" });
+    }
+  }
+  setPooledLayoutWorkerFactory(
+    () => new ReplyThenExitWorker("require('node:worker_threads').parentPort.on('message', () => {});", { eval: true }),
+  );
+  try {
+    assert((await layoutBpmnOffThread(TINY_BPMN, 60_000)) === "x", "fixture replied");
+    assert(idleLayoutWorkerCount() === 0, "an exited worker must not be returned to the pool");
+  } finally {
+    setPooledLayoutWorkerFactory();
+    await shutdownLayoutPool();
+  }
 });

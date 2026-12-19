@@ -536,7 +536,8 @@ function byCodeUnit(a: string, b: string): number {
 /** The engine variable a producer node's OUTPUT mapping reads to publish a declared emitted `fact`
  * (S4 late-binding). Each node kind's real body exposes the observed value under a canonical name:
  *   • `wait` (readiness-gate) — a `mergedSha` fact reads the merge oid; a `prCount` fact reads the
- *     epic-match `prCount` bind (how many slice PRs a `wait[epic]` landed); a `pr` fact reads the
+ *     epic-match `prCount` bind (how many slice PRs a `wait[epic]` landed); a `releasedTag` fact reads the
+ *     `wait[pr released]` tag bind (#1493); a `pr` fact reads the
  *     dedicated `closingPr` bind (the closing PR a `wait[issue, closed-by-pr-merged]` gate hands downstream, #997);
  *     an `artifact` fact reads the `resolvedArtifact` bind (mirroring the `capability`/`pr` probe
  *     binds); anything else reads the probe's `detail`.
@@ -551,6 +552,8 @@ function factSourceVar(kind: DeliveryNode["kind"], fact: DeliveryFact): string {
         ? "mergedSha"
         : fact.name === "prCount"
           ? "prCount"
+          : fact.name === "releasedTag"
+            ? "releasedTag"
           : fact.type === "pr"
             ? "closingPr"
             : fact.type === "artifact"
@@ -2079,7 +2082,7 @@ function ioMappingLines(w: NodeWiring, boundInputs: readonly BoundInput[]): stri
   // form, whose completion writes the escalation controls (ESCALATION_LOCAL_VARS = decision/value/
   // escalationNote). On the escalate path the interrupting boundary timer CANCELS the probeLoop before its
   // output mapping runs, so the `_lastAttempt` probe result and any value-resume materialise the emit
-  // SOURCE (`detail`/`resolvedArtifact`/`mergedSha`/`prCount` — factSourceVar) with NOTHING declaring them
+  // SOURCE (`detail`/`resolvedArtifact`/`mergedSha`/`prCount`/`releasedTag` — factSourceVar) with NOTHING declaring them
   // in the wait subProcess. Left at the shared ROOT those cross-publish between parallel timed-out waits:
   // a value-less completion on one wait reads a sibling's root `value`/emit and resumes from the sibling's
   // answer (Copilot review #863, thread r4200608648). So a wait subProcess ALSO localises its escalation
@@ -3385,6 +3388,10 @@ function waitBodyLines(el: string, node: Extract<DeliveryNode, { kind: "wait" }>
     '            <zeebe:output source="=if (is defined(resolvedArtifact)) then resolvedArtifact else null" target="resolvedArtifact" />',
     '            <zeebe:output source="=if (is defined(mergedSha)) then mergedSha else null" target="mergedSha" />',
     '            <zeebe:output source="=if (is defined(prCount)) then prCount else null" target="prCount" />',
+    // The `pr` kind's `released` match (#1493) binds the release tag that shipped the merge commit.
+    ...(node.wait.kind.trim() === "pr"
+      ? ['            <zeebe:output source="=if (is defined(releasedTag)) then releasedTag else null" target="releasedTag" />']
+      : []),
     // The `issue` kind's `closed-by-pr-merged` match (#997) binds the closing PR as a `pr`-typed
     // fact — lift it out of the gate scope exactly like `mergedSha`/`prCount` so a downstream
     // `wait[pr]`/agent can consume it (the canonical "hand the PR on" shape). Lifted ONLY for an `issue` wait under a DEDICATED name (`closingPr`, never the bare shared `pr`

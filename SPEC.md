@@ -897,6 +897,14 @@ start ─► wait: deps merged ─► arm merge ─► wait: mergeable ─┬─
   the owning merge-loop instance as `handoffFrom`) and the merge loop ends — the fresh
   convergence run fixes, pushes, re-reviews and starts a new merge loop on convergence.
   An *unreadable* review/head still fails closed to a human (#927).
+  **Clean-rebase carry (#1497):** before returning `review-pending`, the backstop compares
+  the last-reviewed head's PR-side diff with the new head's (the canonical `headDiffCarry`).
+  When the reviewed verdict was clean, the diff is byte-identical (git applied every hunk
+  unchanged) and no new PR commit was added, the verdict carries — no new review round,
+  the PR lands (required CI is already green: `attempt-merge` is only reached on a `ready`
+  head). When the rebase changed the PR's own diff (conflicts resolved by hand), the review
+  round runs scoped to the conflict-resolution files. Either path is recorded once per head
+  as a `merges` audit row (`review-carried` / `review-scoped`) plus a PR comment.
 
 - **Discovered dependency** — a `senior:fix-ci` or `senior:rebase` agent may find that
   the PR cannot land because **another PR must merge first** (a required linked-issue
@@ -1498,6 +1506,22 @@ the subject row) is ever touched; everything else is fail-closed out.
   false `resolved`). Human-only / irreversible kinds (`merge-approval`, `acp-permission`,
   readiness gates, `feature-blocked`, `conformance-`/`empty-plan-`escalation) are refused before the
   agent is even dispatched.
+- **Closer-look gates (issue #1358, ADR 0007).** A Copilot "Needs a closer look" assessment
+  (`wait-answer`/`wait-merge-answer` parked by issue #1037) is steward-eligible on opted-in work. The
+  agent returns an `assessment` (`accept` + follow-up issues per residual finding, or `fix` + concrete
+  instructions and a test); the record step applies the ONE policy in `app/closerLookSteward.ts`:
+  **abstain** when the verdict or assessment touches security/credentials/secrets/auth, data loss, a
+  breaking API/wire change, or a design/scope question; a **per-PR round cap**
+  (`NANO_CLOSER_LOOK_MAX_ROUNDS`, default 3) after which it **accepts with deferred follow-ups by
+  default**; and a loop guard that abstains when the PR escalates again after that. An accept posts
+  `nano-assessment: accept <sha7> — reason` with AGENT attribution (`<!-- nano-agent -->` plus
+  `<!-- nano-steward-assessment task=<key> -->`, naming the user task) after every host guard has
+  passed, then completes the task as the steward. The marker is public text and grants nothing alone:
+  gates count it ONLY when the named task is a steward-claimed closer-look gate of THIS PR/head with an
+  unreverted steward `accept` completion in the ledger (`loadStewardGrants`), report it as
+  `escalation-steward` (never
+  resumed as a human decision), and the completer admits an automated closer-look answer only from
+  the steward record step. Merge audit rows for a steward decision use method `steward-assessment`.
 - **The reviewable record.** Every final decision (`resolved`/`abstained`) is listed in
   Auto-resolutions, attributed to the steward agent, where an operator can **Dismiss** (reviewed, no
   action) or **Intervene** (stepped in) with a note — a record is never a hidden machine decision.

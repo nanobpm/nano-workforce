@@ -17,7 +17,8 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { after, describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { assertThatResponse, bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
+import { assertThatResponse, type TestApp } from "@nanobpm/urban-testkit";
+import { bootPreMigrated } from "#test-boot";
 import { deliveryGraphProposals } from "../app/deliveryGraphProposals.ts";
 import { deliveryGraphRuns } from "../app/deliveryGraphRun.ts";
 import { pollDeliveryGraphPhase } from "../app/service.ts";
@@ -65,7 +66,7 @@ describe("delivery-graph dispatch — agent compiles→stages, operator dispatch
   const boot = async (): Promise<TestApp> => {
     const d = mkdtempSync(join(tmpdir(), "nwf-delivery-dispatch-e2e-"));
     dirs.push(d);
-    const app = await bootTestApp(APP_ROOT, { env: { ...GITHUB_ENV, NANO_APP_DB_URL: `file:${join(d, "app.db")}` } });
+    const app = await bootPreMigrated(APP_ROOT, { env: { ...GITHUB_ENV, NANO_APP_DB_URL: `file:${join(d, "app.db")}` } });
     apps.push(app);
     return app;
   };

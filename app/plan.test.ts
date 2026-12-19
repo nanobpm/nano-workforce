@@ -145,8 +145,189 @@ test("re-plan of a finished issue clears stale plan_reviews rows", async () => {
   assertEquals(stores.plan_tasks.rows.length, 0);
 });
 
-function memData(stores: Record<string, { rows: any[]; key: string }>) {
+// PR #1504 review: a restart must clear the prior incarnation's process_key atomically with the
+// `planning` reset, so a redelivered abandon job (foldAbandonedPlan's CAS on the OLD key) can't
+// mark the NEW run abandoned while createInstance is still pending.
+test("re-plan clears the stale process_key before createInstance returns", async () => {
+  const PLAN_KEY = "owner/repo#8";
+  const stores: Record<string, { rows: any[]; key: string }> = {
+    plans: { rows: [{ plan_key: PLAN_KEY, status: "abandoned", task_count: 0, process_key: "OLD-PI" }], key: "plan_key" },
+    plan_tasks: { rows: [], key: "id" },
+    plan_reviews: { rows: [], key: "plan_key" },
+    plan_task_deps: { rows: [], key: "plan_key" },
+  };
+  let keyDuringCreate: unknown = "unset";
+  const engine = {
+    createInstance: () => {
+      keyDuringCreate = stores.plans.rows[0].process_key;
+      return Promise.resolve({ processInstanceKey: "NEW-PI" });
+    },
+  } as any;
+  await startPlan(memData(stores), engine, {
+    repo: "owner/repo",
+    number: 8,
+    url: "https://github.com/owner/repo/issues/8",
+    planKey: PLAN_KEY,
+  }, "epic/x");
+  assertEquals(keyDuringCreate, null);
+  assertEquals(stores.plans.rows[0].process_key, "NEW-PI");
+});
+
+// PR #1504 review: binding the new key wakes the lock waiter, and a failed createInstance leaves a
+// re-admittable (terminal) row instead of a keyless `planning` row that refuses every retry.
+test("re-plan wakes the plan's lock waiter once the new key is bound", async () => {
+  const PLAN_KEY = "owner/repo#10";
+  const stores: Record<string, { rows: any[]; key: string }> = {
+    plans: { rows: [{ plan_key: PLAN_KEY, status: "abandoned", task_count: 0, process_key: "OLD-PI" }], key: "plan_key" },
+    plan_tasks: { rows: [], key: "id" },
+    plan_reviews: { rows: [], key: "plan_key" },
+    plan_task_deps: { rows: [], key: "plan_key" },
+  };
+  const published: any[] = [];
+  const engine = {
+    createInstance: () => Promise.resolve({ processInstanceKey: "NEW-PI" }),
+    publishMessage: (m: any) => {
+      published.push({ ...m, keyAtWake: stores.plans.rows[0].process_key });
+      return Promise.resolve();
+    },
+  } as any;
+  const issue = { repo: "owner/repo", number: 10, url: "https://github.com/owner/repo/issues/10", planKey: PLAN_KEY };
+  await startPlan(memData(stores), engine, issue, "epic/x");
+  assertEquals(published, [{ name: "lock-granted", correlationKey: `plan:${PLAN_KEY}`, variables: {}, keyAtWake: "NEW-PI" }]);
+});
+
+test("a failed createInstance leaves the plan re-admittable, and a retry starts it", async () => {
+  const PLAN_KEY = "owner/repo#11";
+  const stores: Record<string, { rows: any[]; key: string }> = {
+    plans: { rows: [{ plan_key: PLAN_KEY, status: "abandoned", task_count: 0, process_key: "OLD-PI" }], key: "plan_key" },
+    plan_tasks: { rows: [], key: "id" },
+    plan_reviews: { rows: [], key: "plan_key" },
+    plan_task_deps: { rows: [], key: "plan_key" },
+  };
+  let fail = true;
+  const engine = {
+    createInstance: () => (fail ? Promise.reject(new Error("engine down")) : Promise.resolve({ processInstanceKey: "RETRY-PI" })),
+  } as any;
+  const issue = { repo: "owner/repo", number: 11, url: "https://github.com/owner/repo/issues/11", planKey: PLAN_KEY };
+  let threw = false;
+  try {
+    await startPlan(memData(stores), engine, issue, "epic/x");
+  } catch {
+    threw = true;
+  }
+  assertEquals(threw, true);
+  assertEquals(stores.plans.rows[0].status, "failed");
+  assertEquals(stores.plans.rows[0].process_key, null);
+  fail = false;
+  const res = await startPlan(memData(stores), engine, issue, "epic/x");
+  assertEquals(res.processKey, "RETRY-PI");
+  assertEquals(stores.plans.rows[0].status, "planning");
+  assertEquals(stores.plans.rows[0].process_key, "RETRY-PI");
+});
+
+test("dispatch-failure recovery preserves a concurrently bound plan", async () => {
+  const PLAN_KEY = "owner/repo#12";
+  const stores: Record<string, { rows: any[]; key: string }> = {
+    plans: { rows: [{ plan_key: PLAN_KEY, status: "abandoned", task_count: 0, process_key: "OLD-PI" }], key: "plan_key" },
+    plan_tasks: { rows: [], key: "id" },
+    plan_reviews: { rows: [], key: "plan_key" },
+    plan_task_deps: { rows: [], key: "plan_key" },
+  };
+  const engine = { createInstance: () => Promise.reject(new Error("engine down")) } as any;
+  // A concurrent start binds its key right before the recovery write lands.
+  const bind = () => {
+    stores.plans.rows[0].process_key = "LIVE-PI";
+  };
+  const issue = { repo: "owner/repo", number: 12, url: "https://github.com/owner/repo/issues/12", planKey: PLAN_KEY };
+  let threw = false;
+  try {
+    await startPlan(memData(stores, bind), engine, issue, "epic/x");
+  } catch {
+    threw = true;
+  }
+  assertEquals(threw, true);
+  assertEquals(stores.plans.rows[0].status, "planning");
+  assertEquals(stores.plans.rows[0].process_key, "LIVE-PI");
+});
+
+test("a healthy launch binding after a sibling's failed dispatch restores planning", async () => {
+  const PLAN_KEY = "owner/repo#13";
+  const stores: Record<string, { rows: any[]; key: string }> = {
+    plans: { rows: [{ plan_key: PLAN_KEY, status: "abandoned", task_count: 0, process_key: "OLD-PI" }], key: "plan_key" },
+    plan_tasks: { rows: [], key: "id" },
+    plan_reviews: { rows: [], key: "plan_key" },
+    plan_task_deps: { rows: [], key: "plan_key" },
+  };
+  const engine = {
+    // While B's create is pending, sibling A's dispatch fails and folds the shared keyless row.
+    createInstance: () => {
+      stores.plans.rows[0].status = "failed";
+      return Promise.resolve({ processInstanceKey: "B-PI" });
+    },
+    publishMessage: () => Promise.resolve(),
+  } as any;
+  const issue = { repo: "owner/repo", number: 13, url: "https://github.com/owner/repo/issues/13", planKey: PLAN_KEY };
+  await startPlan(memData(stores), engine, issue, "epic/x");
+  assertEquals(stores.plans.rows[0].status, "planning");
+  assertEquals(stores.plans.rows[0].process_key, "B-PI");
+});
+
+test("restoring planning is a CAS: a retry resetting the row in between is not clobbered", async () => {
+  const PLAN_KEY = "owner/repo#14";
+  const stores: Record<string, { rows: any[]; key: string }> = {
+    plans: { rows: [{ plan_key: PLAN_KEY, status: "abandoned", task_count: 0, process_key: "OLD-PI" }], key: "plan_key" },
+    plan_tasks: { rows: [], key: "id" },
+    plan_reviews: { rows: [], key: "plan_key" },
+    plan_task_deps: { rows: [], key: "plan_key" },
+  };
+  const engine = {
+    createInstance: () => {
+      stores.plans.rows[0].status = "failed";
+      return Promise.resolve({ processInstanceKey: "B-PI" });
+    },
+    publishMessage: () => Promise.resolve(),
+  } as any;
+  // Between B binding its key (and observing `failed`) and the restore, a newer retry C resets the
+  // row to keyless `planning` and its dispatch fails, folding it to keyless `failed`.
+  const data = memData(stores, (sql) => {
+    if (/SET "status" = \?, "updated_at" = \? WHERE "plan_key" = \? AND "process_key" = \?/.test(sql)) {
+      stores.plans.rows[0].process_key = null;
+      stores.plans.rows[0].status = "failed";
+    }
+  });
+  const issue = { repo: "owner/repo", number: 14, url: "https://github.com/owner/repo/issues/14", planKey: PLAN_KEY };
+  await startPlan(data, engine, issue, "epic/x");
+  assertEquals(stores.plans.rows[0].status, "failed");
+  assertEquals(stores.plans.rows[0].process_key, null);
+});
+
+function memData(stores: Record<string, { rows: any[]; key: string }>, beforeExec?: (sql: string) => void) {
   return {
+    // Models only the two plan-status CASes: UPDATE plans SET status, updated_at WHERE plan_key = ?
+    // AND process_key IS NULL AND status = ? (dispatch-failure fold), or AND process_key = ? AND
+    // status = ? (bound-launch restore).
+    open: () => ({
+      exec: (sql: string, params: unknown[]) => {
+        beforeExec?.(sql);
+        const head = /^UPDATE "plans" SET "status" = \?, "updated_at" = \? WHERE "plan_key" = \? AND /;
+        const keyless = / AND "process_key" IS NULL AND "status" = \?$/.test(sql);
+        const bound = / AND "process_key" = \? AND "status" = \?$/.test(sql);
+        if (!head.test(sql) || (!keyless && !bound)) {
+          throw new Error(`memData: unexpected SQL ${sql}`);
+        }
+        const [status, updatedAt, planKey, ...rest] = params;
+        const [procKey, base] = keyless ? [null, rest[0]] : rest;
+        let changed = 0;
+        for (const r of stores.plans.rows) {
+          if (r.plan_key === planKey && (r.process_key ?? null) === procKey && r.status === base) {
+            r.status = status;
+            r.updated_at = updatedAt;
+            changed++;
+          }
+        }
+        return Promise.resolve({ changed });
+      },
+    }),
     table: withTrackingViews((name: string, key: string) =>
       memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)),
   } as any;

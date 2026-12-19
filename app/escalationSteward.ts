@@ -26,6 +26,7 @@
 
 import type { DataLayer } from "@nanobpm/urban";
 import { ESCALATION_TASK_ELEMENTS, snapshotUserTaskFormOptions } from "./agentCompletion.ts";
+import { closerLookAbstainCategory } from "./closerLookSteward.ts";
 import { isUniqueConstraintFence } from "./dbFence.ts";
 import { ESCALATION_FORM, GENERIC_HUMAN_FORM, isDeliveryHumanElement } from "./deliveryHuman.ts";
 import { assessmentHeadFromQuestion, isEscalationContextUnavailable } from "./humanAssessment.ts";
@@ -81,6 +82,8 @@ export const STEWARD_NEVER_RESOLVE_ELEMENTS: ReadonlySet<string> = new Set([
   // Readiness/preflight gates (issue #674) — an agent must never auto-answer "is upstream ready?".
   "readiness-escalation",
   "readiness-escalation-pf",
+  // Repo-lock drain timeout (issue #1318) — its abandon arm ends the run; a human decides.
+  "lock-drain-escalation",
   // Human-only terminal acknowledgements — a blocked run / a conformance shortfall / an empty plan are
   // exactly the "the automatic path produced nothing usable" cases a human must adjudicate.
   "feature-blocked",
@@ -190,9 +193,10 @@ export function isEligibleEscalation(
 ): boolean {
   if (!opts.optedIn) return false;
   if (!isStewardAnswerableElement(row.element_id)) return false;
-  // A human assessment of a "Needs a closer look" verdict is human-only (issue #1037) — never claim it
-  // (the completer refuses it too, so a claim would only burn a steward run).
-  if (assessmentHeadFromQuestion(row.question ?? null) !== null) return false;
+  // A "Needs a closer look" assessment (issue #1037) is steward-eligible on opted-in work since issue
+  // #1358 — the record step enforces the closer-look policy (abstain categories, round cap, loop guard,
+  // app/closerLookSteward.ts). An abstain category visible in the question is refused up front.
+  if (assessmentHeadFromQuestion(row.question ?? null) !== null && closerLookAbstainCategory([row.question]) !== null) return false;
   // A recovered task whose owning escalation is unknown may be such an assessment — human-only until recovered.
   if (isEscalationContextUnavailable(row.question)) return false;
   // A PR wait task with NO known question is equally unrecognisable — fail closed (the completer refuses it too).

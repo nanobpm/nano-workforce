@@ -75,6 +75,23 @@
             }
           },
           {
+            "label": "Follow-ups",
+            "page": "followups",
+            "badge": {
+              "source": "app",
+              "table": "followups",
+              "filter": [
+                {
+                  "field": "status",
+                  "eq": "review"
+                }
+              ],
+              "tone": "warn",
+              "refreshMs": 30000,
+              "hideWhenZero": true
+            }
+          },
+          {
             "label": "Auto-resolutions",
             "page": "auto-resolutions",
             "badge": {
@@ -136,7 +153,8 @@
       "id": "merges-per-day",
       "props": {
         "title": "PRs merged per day",
-        "embed": "./velocity/embed.html"
+        "embed": "./velocity/embed.html",
+        "height": "content"
       }
     },
     {
@@ -152,7 +170,8 @@
       "id": "capacity",
       "props": {
         "title": "Worker capacity and queue depth",
-        "embed": "./velocity/capacity.html"
+        "embed": "./velocity/capacity.html",
+        "height": "content"
       }
     },
     {
@@ -168,7 +187,8 @@
       "id": "github-quota",
       "props": {
         "title": "GitHub quota spend",
-        "embed": "./velocity/github-quota.html"
+        "embed": "./velocity/github-quota.html",
+        "height": "content"
       }
     },
     {

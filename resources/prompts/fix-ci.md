@@ -222,6 +222,13 @@ Your commands run in a sandbox that does not expose GitHub credentials to you:
   credential is not a human decision: such an escalation is auto-resolved against the supervisor's push.
 <!-- push-contract:end -->
 
+## Follow-up provenance (issue #1259)
+
+If you defer anything to a new issue, end its body with the hidden marker
+`<!-- nwf:followup parent=<the PR's linked issue> branch=<the PR's head branch> run=fix-ci -->` and
+link it in the PR body (`Follow-up: #N`). When the PR merges the app harvests it and, per the run's
+`followUps` policy, opens a review task or dispatches it.
+
 <!-- public-artefact-hygiene:begin -->
 ## Keep internal infrastructure out of public artefacts
 

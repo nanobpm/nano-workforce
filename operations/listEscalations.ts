@@ -21,13 +21,16 @@
 // open (unchanged default), mirroring `listActivePrs`.
 import { escalationExpectedFields } from "../app/agentCompletion.ts";
 import { listEnvelope, withProcessInstanceKey } from "../app/apiShape.ts";
+import { resolveEngineAddress } from "../app/enginePreflight.ts";
 import { applyEscalationFilter, parseEscalationFilter } from "../app/listFilters.ts";
-import { engineOpenEscalationKeys } from "../app/service.ts";
+import { engineOpenEscalationKeys, reconcileEscalationInbox } from "../app/service.ts";
 import { toEscalationView, userTasks } from "../app/userTasks.ts";
 import { envVar } from "../app/version.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
 
 const SECRET = envVar("NANO_PR_WEBHOOK_SECRET") ?? "";
+/** Upper bound on the read-time adoption wait (issue #1479 review), matching the engine-read deadline. */
+const ADOPTION_WAIT_MS = 4000;
 
 export default defineOperation("listEscalations", async ({ req, query }, app) => {
   if (SECRET && req.headers.get("x-hook-secret") !== SECRET) {
@@ -37,12 +40,40 @@ export default defineOperation("listEscalations", async ({ req, query }, app) =>
   // Issue #1060: server-side filters (kind/repo/key), AND-combined; page.totalItems is the filtered count.
   const parsed = parseEscalationFilter({ ...query });
   if (!parsed.ok) return { status: 400, body: { error: parsed.error } };
-  const persisted = await userTasks(app.data).all();
+  let persisted = await userTasks(app.data).all();
   const open = await engineOpenEscalationKeys();
-  const rows = open ? persisted.filter((row) => open.has(row.user_task_key)) : persisted;
+  // Issue #1479: the list must not silently drift BEHIND the engine either. When the engine reports an
+  // open escalation the read model lacks (its ingestion stalled — e.g. a poll pass wedged on GitHub
+  // timeouts), adopt it now through the ONE canonical reconcile (`reconcileEscalationInbox`, engine-only,
+  // single-flighted with the poller) and re-read, so every engine-open escalation is listed.
+  // The adoption wait is BOUNDED (the reconcile itself owns its sweep's cancellation and keeps running
+  // for the next caller): on timeout the listing returns the rows it already has.
+  // Only keys read BEFORE adoption are judged against this (older) `open` snapshot: a row adopted for a
+  // task that opened after the snapshot is kept, not hidden/deleted (the next freshness check judges it).
+  const snapshotKeys = new Set(persisted.map((row) => row.user_task_key));
+  if (open && [...open].some((key) => !snapshotKeys.has(key))) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<"timeout">((resolve) => {
+      timer = setTimeout(() => resolve("timeout"), ADOPTION_WAIT_MS);
+    });
+    try {
+      const adopted = await Promise.race([
+        reconcileEscalationInbox(app.data, app.engine, { restAddress: resolveEngineAddress().restAddress }).then(() => "done" as const),
+        deadline,
+      ]);
+      if (adopted === "done") persisted = await userTasks(app.data).all();
+      else app.log.warn("listEscalations: adopting engine-open escalations timed out; listing the rows already projected");
+    } catch (err) {
+      app.log.warn(`listEscalations: adopting engine-open escalations failed: ${err}`);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  const stale = (key: string) => open !== null && snapshotKeys.has(key) && !open.has(key);
+  const rows = persisted.filter((row) => !stale(row.user_task_key));
   if (open) {
     for (const row of persisted) {
-      if (open.has(row.user_task_key)) continue;
+      if (!stale(row.user_task_key)) continue;
       try {
         await userTasks(app.data).delete(row.user_task_key);
       } catch (err) {

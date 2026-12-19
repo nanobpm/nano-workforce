@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 // The ONE classifier for GitHub read failures (issue #1183).
 //
 // A converge gate that read GitHub during a rate-limit spike used to escalate EVERY loop to a human
@@ -239,6 +240,9 @@ export interface GithubQuota {
   observedAt: Date | null;
   /** Charged requests the last complete poll pass spent from this pool (null until measured). */
   passCost: number | null;
+  /** Charged requests the last complete REVIEW sweep (`pollReviews`, issue #1390) spent from this pool
+   * (null/absent until measured). The review loop budgets on this, never on the full-poll `passCost`. */
+  reviewPassCost?: number | null;
   /** Whether polling is known to SPEND from this pool: a real response was served from it, or a
    * measured pass drew on it. `core`/`graphql` (what the readers use) count by default; a pool merely
    * sampled from `gh api rate_limit` (e.g. `search`) never throttles polling on its own. */
@@ -251,6 +255,10 @@ const POLLING_POOLS = new Set(["core", "graphql"]);
 // pool mask an exhausted GraphQL one. Track each pool and pace on the most constrained.
 const pools = new Map<string, GithubQuota>();
 let passStart: Map<string, { remaining: number; resetAt: number | null }> | null = null;
+let reviewPassStart: Map<string, { remaining: number; resetAt: number | null }> | null = null;
+// Whether a full poll pass overlapped the in-flight review measurement: the pools are process-wide,
+// so a balance delta taken across an overlapping full pass would charge its calls to the review sweep.
+let reviewPassOverlapped = false;
 
 function emptyPool(resource: string): GithubQuota {
   return { resource, limit: null, remaining: null, resetAt: null, observedAt: null, passCost: null, consumed: POLLING_POOLS.has(resource) };
@@ -311,6 +319,7 @@ export function recordGithubQuotaFromRateLimit(body: unknown, now: Date = new Da
 /** Snapshot every pool at the start of a poll pass, so {@link endGithubQuotaPass} can measure what
  * the pass actually cost. */
 export function beginGithubQuotaPass(): void {
+  if (reviewPassStart !== null) reviewPassOverlapped = true;
   passStart = new Map();
   for (const [k, q] of pools) {
     if (q.remaining !== null) passStart.set(k, { remaining: q.remaining, resetAt: q.resetAt?.getTime() ?? null });
@@ -329,6 +338,36 @@ export function endGithubQuotaPass(): void {
     if (spent >= 0) pools.set(k, { ...q, passCost: spent, consumed: q.consumed || spent > 0 });
   }
   passStart = null;
+}
+
+/** Snapshot every pool at the start of a review sweep (issue #1390), so {@link endGithubReviewQuotaPass}
+ * measures the review-only cost separately from the full-poll `passCost`. */
+export function beginGithubReviewQuotaPass(): void {
+  reviewPassStart = new Map();
+  reviewPassOverlapped = passStart !== null;
+  for (const [k, q] of pools) {
+    if (q.remaining !== null) reviewPassStart.set(k, { remaining: q.remaining, resetAt: q.resetAt?.getTime() ?? null });
+  }
+}
+
+/** Measure each pool's spend since {@link beginGithubReviewQuotaPass} as its `reviewPassCost`. */
+export function endGithubReviewQuotaPass(): void {
+  if (reviewPassStart === null) return;
+  // A full pass ran concurrently: the shared-balance delta is not review-scoped, so keep the last
+  // clean measurement instead of recording an inflated cost that would suppress affordable sweeps.
+  if (reviewPassOverlapped || passStart !== null) {
+    reviewPassStart = null;
+    reviewPassOverlapped = false;
+    return;
+  }
+  for (const [k, q] of pools) {
+    const start = reviewPassStart.get(k);
+    if (!start || q.remaining === null) continue;
+    if ((q.resetAt?.getTime() ?? null) !== start.resetAt) continue;
+    const spent = start.remaining - q.remaining;
+    if (spent >= 0) pools.set(k, { ...q, reviewPassCost: spent, consumed: q.consumed || spent > 0 });
+  }
+  reviewPassStart = null;
 }
 
 /** The latest future reset among consumed pools observed exhausted (null when none is). */
@@ -406,18 +445,49 @@ export function pollDelayForQuota(baseMs: number, q: GithubQuota, now: Date = ne
   return Math.min(maxMs, untilReset + 5000, Math.max(baseMs, Math.round(baseMs * stretch)));
 }
 
+/** May the dedicated review-wait loop (issue #1390) spend GitHub quota now? It is scheduled
+ * INDEPENDENTLY of the full pass (it may run while an unrelated full-pass stage is in flight, and is
+ * not held back by the full pass's next-due deadline) but stays quota-accounted against the SAME shared
+ * pools: it runs only while no consumed pool is exhausted and every pool can still fund passes at
+ * `baseMs` cadence before its reset (i.e. the quota-derived delay does not exceed `baseMs`). The cost
+ * is the measured REVIEW-sweep cost (`reviewPassCost`), never the full-poll `passCost`: a full poll
+ * costs far more, so budgeting a review sweep on it would suppress the shorter review cadence. */
+export function reviewPassAllowed(baseMs: number, qs: GithubQuota[] = githubQuotaPools(), now: Date = new Date()): boolean {
+  if (qs.some((q) => q.consumed && q.remaining !== null && q.remaining <= 0 && q.resetAt !== null && q.resetAt.getTime() > now.getTime())) return false;
+  const reviewCost = qs.map((q) => ({ ...q, passCost: q.reviewPassCost ?? null }));
+  return pollDelayForQuotas(baseMs, reviewCost, now) <= baseMs;
+}
+
 /** When the next GitHub-consuming poll pass may run (null = now). Local/engine reconciliation keeps
  * the base cadence; only GitHub stages wait for the quota deadline (issue #1183 review). */
 let nextGithubPassAt: number | null = null;
+/** Per consumed pool at schedule time: its window reset and its OWN paced full-pass deadline. Once a
+ * pool's window rolls over, the pacing computed for its old window is stale and the refilled window
+ * belongs to the full pass FIRST (issue #1421): otherwise a review-only sweep between the reset and the
+ * `reset + 5s` deadline could spend the headroom a clamped full-pass cost needs and starve it. But a
+ * rollover of one pool must NOT bypass the pacing of pools that have not reset (e.g. a search reset
+ * every minute must not let full passes drain core early), so each unreset pool keeps its deadline. */
+let scheduledPools: { resetAt: number; deadline: number }[] = [];
 
-/** True when the quota-paced GitHub stages are due this pass. */
+/** True when the quota-paced GitHub stages are due this pass: the paced deadline has passed, or a
+ * quota window has rolled over since the pass was scheduled AND every pool that has not rolled over
+ * has reached its own paced deadline (full-pass priority on a new window, without pacing bypass). */
 export function githubPassDue(now: Date = new Date()): boolean {
-  return nextGithubPassAt === null || now.getTime() >= nextGithubPassAt;
+  if (nextGithubPassAt === null || now.getTime() >= nextGithubPassAt) return true;
+  const t = now.getTime();
+  if (!scheduledPools.some((p) => t >= p.resetAt)) return false;
+  return scheduledPools.every((p) => t >= p.resetAt || t >= p.deadline);
 }
 
 /** Defer the next GitHub-consuming pass by `delayMs` from `now`. */
 export function scheduleNextGithubPass(delayMs: number, now: Date = new Date()): void {
   nextGithubPassAt = now.getTime() + Math.max(0, delayMs);
+  scheduledPools = [];
+  for (const q of pools.values()) {
+    if (!q.consumed || q.resetAt === null || q.resetAt.getTime() <= now.getTime()) continue;
+    const own = fullPassDelayForQuotas(0, [q], now);
+    scheduledPools.push({ resetAt: q.resetAt.getTime(), deadline: Math.min(nextGithubPassAt, now.getTime() + own) });
+  }
 }
 
 interface CachedGet {
@@ -434,7 +504,12 @@ const etagCache = new Map<string, CachedGet>();
 export function resetGithubBudgetForTests(): void {
   pools.clear();
   passStart = null;
+  reviewPassStart = null;
+  reviewPassOverlapped = false;
   nextGithubPassAt = null;
+  scheduledPools = [];
+  lastReviewSweepAt = null;
+  fullPassDeferredSince = null;
   etagCache.clear();
 }
 
@@ -514,6 +589,25 @@ export function githubDeadlineMs(timeoutMs: number | undefined): number {
 /** The ONE token-transport fetch for api.github.com: records quota from every response and serves
  * GETs through an ETag conditional-request cache (a 304 replays the cached body and costs no primary
  * rate-limit request). The cache is keyed by URL + authorization so two tokens never share bodies. */
+/** Ambient cancellation scope for GitHub reads (issue #1390 review): a caller that bounds a whole
+ * multi-read operation with a deadline runs it inside {@link withGithubCancel}; every `githubFetch`
+ * and host `gh` invocation started inside the scope is then ABORTED when the signal fires, so a timed-out
+ * operation actually stops its I/O and settles instead of holding a hung request forever. */
+const githubCancelScope = new AsyncLocalStorage<AbortSignal>();
+
+/** Run `fn` with `signal` as the ambient cancellation for every GitHub read it starts. */
+export function withGithubCancel<T>(signal: AbortSignal, fn: () => Promise<T>): Promise<T> {
+  return githubCancelScope.run(signal, fn);
+}
+
+/** The ambient GitHub cancellation signal, if any, combined with a caller-supplied one. */
+export function githubCancelSignal(own?: AbortSignal | null): AbortSignal | undefined {
+  const ambient = githubCancelScope.getStore();
+  if (!ambient) return own ?? undefined;
+  if (!own) return ambient;
+  return AbortSignal.any([ambient, own]);
+}
+
 export async function githubFetch(url: string, opts: GithubFetchInit, fetchImpl: FetchFn = fetch): Promise<Response> {
   const { site: rawSite, deadlineMs, ...init } = opts ?? { site: "" };
   const site = requireSite(rawSite);
@@ -530,7 +624,7 @@ export async function githubFetch(url: string, opts: GithubFetchInit, fetchImpl:
     // token-transport read can hang forever. A caller's own signal (a per-walk budget shared by every
     // page) is passed through verbatim.
     const signal = init.signal ?? AbortSignal.timeout(githubDeadlineMs(deadlineMs));
-    r = await fetchImpl(url, { ...init, headers, signal });
+    r = await fetchImpl(url, { ...init, headers, signal: githubCancelSignal(signal) });
   } catch (err) {
     recordGithubCall({ ts: new Date(started).toISOString(), site: attributedSite(site), pool: urlPool(url, null), transport: "token", status: null, rateLimited: false, cost: null, durationMs: Date.now() - started });
     throw new GithubReadError(`github fetch failed: ${errorText(err)}`, {
@@ -573,4 +667,94 @@ export async function githubFetch(url: string, opts: GithubFetchInit, fetchImpl:
     return new Response(body, { status: r.status, statusText: r.statusText, headers: r.headers });
   }
   return r;
+}
+
+/** Issue #1421: the quota slice reserved for review sweeps. Full GitHub passes are paced against
+ * `remaining - reserve`, so a pool a full pass can no longer fund still funds the cheap review sweep
+ * that detects newly parked PRs / landed reviews — quota pacing never suppresses review detection. */
+export function reviewSweepReserve(q: Pick<GithubQuota, "limit"> & { resource?: string }): number {
+  // Only the pools the review sweep actually spends from (`core`/`graphql`) carry a reserve: a
+  // reserve on e.g. `search` (limit 30) would exceed the whole pool and starve full passes forever.
+  if (q.resource !== undefined && !POLLING_POOLS.has(q.resource)) return 0;
+  return Math.max(REVIEW_SWEEP_MIN_RESERVE, Math.ceil((q.limit ?? 5000) * REVIEW_SWEEP_RESERVE_FRACTION));
+}
+export const REVIEW_SWEEP_RESERVE_FRACTION = 0.05;
+export const REVIEW_SWEEP_MIN_RESERVE = 50;
+
+/** The full-pass poll delay with the review-sweep reserve carved out of every pool (issue #1421). */
+export function fullPassDelayForQuotas(baseMs: number, qs: GithubQuota[], now: Date = new Date()): number {
+  const carved = qs.map((q) =>
+    q.remaining === null
+      ? q
+      : { ...q, remaining: Math.max(0, q.remaining - reviewSweepReserve(q)), passCost: fundablePassCost(q) },
+  );
+  return pollDelayForQuotas(baseMs, carved, now);
+}
+
+/** The measured pass cost clamped to the most a full window can ever fund above the reserve
+ * (`limit - reserve`). A cost measured above that (e.g. 4,800 against a 5,000 pool with a 250
+ * reserve) would otherwise fail admission even right after a refill and, since no pass runs, never
+ * be remeasured — wedging full passes forever. Clamped, a full window always admits one pass. */
+export function fundablePassCost(q: GithubQuota): number | null {
+  if (q.passCost === null) return null;
+  const cap = Math.max(1, (q.limit ?? 5000) - reviewSweepReserve(q));
+  return Math.min(q.passCost, cap);
+}
+
+let lastReviewSweepAt: number | null = null;
+
+/** True when a review-only sweep should run on a tick where the full GitHub pass is NOT due (issue
+ * #1421): at most once per `minIntervalMs`, and only while no consumed pool is actually exhausted in
+ * its current window (the reserve is spendable; an empty pool is not). */
+export function reviewSweepDue(qs: GithubQuota[], minIntervalMs: number, now: Date = new Date()): boolean {
+  if (lastReviewSweepAt !== null && now.getTime() - lastReviewSweepAt < minIntervalMs) return false;
+  return !qs.some(
+    (q) => q.consumed && q.remaining !== null && q.remaining <= 0 && q.resetAt !== null && q.resetAt.getTime() > now.getTime(),
+  );
+}
+
+/** Record that a review sweep (full or review-only) ran at `now`. */
+export function markReviewSweep(now: Date = new Date()): void {
+  lastReviewSweepAt = now.getTime();
+}
+
+/** Issue #1421: whether the CURRENT quota can fund a full pass without dipping into the review-sweep
+ * reserve. A due full pass is deferred while any consumed pool, in its live window, has no headroom
+ * above the reserve to cover the measured pass cost (review-only sweeps may have drained it since
+ * the pass was scheduled). Before a cost is measured, any headroom above the reserve admits. */
+export function fullPassFundable(qs: GithubQuota[], now: Date = new Date()): boolean {
+  return !qs.some(
+    (q) =>
+      q.consumed &&
+      q.remaining !== null &&
+      q.remaining - reviewSweepReserve(q) < Math.max(1, fundablePassCost(q) ?? 0) &&
+      q.resetAt !== null &&
+      q.resetAt.getTime() > now.getTime(),
+  );
+}
+
+/** Upper bound on how long a due full pass may be deferred for lack of measured-cost headroom: one
+ * full quota window. Beyond it the pass is admitted on any live headroom so its cost is REMEASURED. */
+export const FULL_PASS_MAX_DEFERRAL_MS = 3_600_000;
+let fullPassDeferredSince: number | null = null;
+
+/** Issue #1421: the poll loop's full-pass admission. `fullPassFundable` alone can starve forever when
+ * independently-resetting pools (`core`/`graphql`) refill at offset times: each refill is spent by the
+ * other pool's review sweeps before both are simultaneously full, so a large measured cost is never
+ * admitted — and, since no pass runs, never remeasured. Bounded: once a due pass has been deferred
+ * for `FULL_PASS_MAX_DEFERRAL_MS`, it is admitted whenever no consumed pool is exhausted in its live
+ * window, and that pass remeasures the cost. Call once per tick on which the full pass is due. */
+export function admitFullPass(qs: GithubQuota[], now: Date = new Date()): boolean {
+  if (fullPassFundable(qs, now)) {
+    fullPassDeferredSince = null;
+    return true;
+  }
+  if (fullPassDeferredSince === null) fullPassDeferredSince = now.getTime();
+  if (now.getTime() - fullPassDeferredSince < FULL_PASS_MAX_DEFERRAL_MS) return false;
+  const exhausted = qs.some(
+    (q) => q.consumed && q.remaining !== null && q.remaining <= 0 && q.resetAt !== null && q.resetAt.getTime() > now.getTime(),
+  );
+  if (exhausted) return false;
+  fullPassDeferredSince = null;
+  return true;
 }

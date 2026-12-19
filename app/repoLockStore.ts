@@ -216,7 +216,7 @@ function incarnationOwnerOf(runKey: string): { table: "plans" | "feature_runs"; 
 /** Whether `processKey` is still the live incarnation of run `runKey` — a feature run (its
  *  `feature_runs` row), a PR run (its `pull_requests` row, issue #1316) or a plan-fanout run (its
  *  `plans` row, issue #1317). A run with no tracking row is not fenced (nor is an active plan whose key
- *  is not published yet — see below); a terminal run, one re-seeded/handed to a different instance, or
+ *  is not fenced); a terminal run, one re-seeded/handed to a different instance, or
  *  one whose key is not published yet (cleared mid-redispatch) is not live — an exact match is
  *  required, so a cancelled or superseded instance's delayed acquire can never create, requeue, or bind
  *  the lock. The new incarnation retries through its re-check timer (or the wake published once its key
@@ -237,11 +237,10 @@ async function isLiveIncarnation(data: DataLayer, runKey: string, processKey: st
     // (e.g. graph `plan:deploy` → `plan:deploy:n0:lock`), so a missing plan must not skip it (PR #1363 review).
     if (!row) return { live: await isLiveGraphIncarnation(data, runKey, processKey), prRun: false };
     if (!new Set(activeStatusesFor("plans")).has(row.derived_status)) return { live: false, prRun: false };
-    // A plan publishes its `process_key` only AFTER `createInstance` returns (startPlan), while its
-    // lock-acquire runs at the very start of the instance — so an ACTIVE plan whose key is not yet
-    // published is its first incarnation's acquire, not a stale one. A published key must match exactly.
-    if (row.process_key == null) return { live: true, prRun: false };
-    return { live: String(row.process_key) === processKey, prRun: false };
+    // Exact match (PR #1504 review): a keyless ACTIVE plan may be a restart whose OLD instance's delayed
+    // acquire is still in flight, so it is not accepted. The new incarnation's acquire is retried once
+    // `startPlan` binds its key and wakes it (`wakeLockWaiter`), or on its re-check timer.
+    return { live: row.process_key != null && String(row.process_key) === processKey, prRun: false };
   }
   for (const table of ["feature_runs", "pull_requests"] as const) {
     const v = trackingTargetFor(table);

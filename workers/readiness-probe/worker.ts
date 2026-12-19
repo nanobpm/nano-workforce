@@ -72,7 +72,14 @@ function unresolvedTargetDetail(rawProbe: unknown): string | null {
   const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null;
   const target = isRecord(rawProbe) ? rawProbe.target : undefined;
   assertWellFormedTarget(target);
-  if (typeof target !== "string" || target.trim() === "") return "wait gate: unresolved target (not ready)";
+  if (typeof target !== "string" || target.trim() === "") {
+    // A `pr` wait runs only after its upstream producer finished (#1495 review): a producer that did not
+    // skip yet emitted no PR can never bind one, so raise it now instead of waiting out the timeout.
+    // (A skipped producer is satisfied earlier by `skippedTargetDetail`.)
+    const kind = isRecord(rawProbe) && typeof rawProbe.kind === "string" ? rawProbe.kind.trim() : "";
+    if (kind === "pr") throw new ProbeUnobservableError("pr: cannot observe target — upstream emitted no PR reference (unresolved target)");
+    return "wait gate: unresolved target (not ready)";
+  }
   return null;
 }
 

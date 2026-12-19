@@ -62,6 +62,13 @@ function memOpen(stores: Record<string, { rows: any[]; key: string }>, ops?: str
       return (stores[table]?.rows ?? []).filter((r) => r.pr_key === params[0]);
     },
     exec: async (sql: string, params: any[] = []) => {
+      // consumeReview's conditional cursor advance (params: id, ts, key, id, owner, since, status).
+      if (/^UPDATE pull_requests SET last_review_id = \?/.test(sql)) {
+        const r = stores.pull_requests?.rows.find((x) => x.pr_key === params[2]);
+        const ok = r !== undefined && (r.last_review_id ?? 0) < Number(params[3]) && (r.process_key ?? null) === params[4] && (r.waiting_since ?? null) === params[5] && r.status === params[6];
+        if (ok) Object.assign(r, { last_review_id: params[0], updated_at: params[1], status: r.status === "waiting_review" ? "converging" : r.status });
+        return { changed: ok ? 1 : 0 };
+      }
       if (/DELETE FROM "pr_adjudications" WHERE "pr_key" = \?/.test(sql)) {
         ops?.push("adjudication-delete");
         const store = stores.pr_adjudications;
@@ -1724,6 +1731,7 @@ function adoptLoop(status: string, loopState: string, convergedAt: string | null
     },
     escalations: { rows: [], key: "id" },
     pr_dependencies: { rows: [], key: "pr_key" },
+    auto_resolve_escalations_sources: { rows: [], key: "subject_key" },
   };
   const data = {
     table: withTrackingViews((name: string, key: string) => memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)),
@@ -1958,7 +1966,9 @@ test("steward opt-in adoption is monotonic: an opted-in adopter upgrades a live 
     // Live loop started WITHOUT the opt-in (auto_resolve_escalations unset → 0).
     const live = adoptLoop("converging", "ACTIVE");
     // An opted-in adopter (autoResolveEscalations = true, the 9th arg) must widen the row to opted-in.
-    assertEquals(adoptHead(await submitPr(live.data, live.engine, pr, [], 20, false, null, false, true)), { prKey: pr.prKey, alreadyRunning: true });
+    const adopted = await submitPr(live.data, live.engine, pr, [], 20, false, null, false, true);
+    assertEquals(adoptHead(adopted), { prKey: pr.prKey, alreadyRunning: true });
+    assertEquals((adopted as any).autoResolveEscalationsAdopted, true);
     const row = (await live.data.table("pull_requests", "pr_key").get(pr.prKey)) as { auto_resolve_escalations?: number } | null;
     assertEquals(row?.auto_resolve_escalations, 1, "opted-in adopter upgrades the live row to opted-in");
   });
@@ -1975,6 +1985,57 @@ test("steward opt-in adoption never downgrades: an opted-out retry leaves an opt
     const row = (await live.data.table("pull_requests", "pr_key").get(pr.prKey)) as { auto_resolve_escalations?: number } | null;
     assertEquals(row?.auto_resolve_escalations, 1, "an opted-out retry never downgrades an opted-in row");
   });
+});
+
+// PR #1371 review: with the project default ON, a resubmission that OMITS the field must not widen a live
+// loop's explicit opt-out (or a loop with no recorded source — fail closed); it widens only a loop whose
+// 0 itself came from the default.
+test("default-derived adoption never overrides a live loop's explicit opt-out (issue #1357)", async () => {
+  const prev = process.env.NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT;
+  process.env.NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT = "true";
+  try {
+    await withGithubOff(async () => {
+      const pr = { repo: "owner/repo", number: 14, url: "https://github.com/owner/repo/pull/14", prKey: "owner/repo#14" };
+      for (const [recorded, expected] of [["explicit", 0], [null, 0], ["default", 1]] as const) {
+        const live = adoptLoop("converging", "ACTIVE");
+        if (recorded != null) {
+          await (live.data.table("auto_resolve_escalations_sources", "subject_key") as any).insert({ subject_key: `pr:${pr.prKey}`, source: recorded, updated_at: "t" });
+        }
+        const r: any = await submitPr(live.data, live.engine, pr, [], 20, false, null, false, undefined);
+        const row = (await live.data.table("pull_requests", "pr_key").get(pr.prKey)) as { auto_resolve_escalations?: number } | null;
+        assertEquals(row?.auto_resolve_escalations ?? 0, expected, `recorded=${recorded}`);
+        // The adoption warning reads this ACTUAL outcome, not the raw (omitted) request field.
+        assertEquals(r.autoResolveEscalationsAdopted === true, expected === 1, `recorded=${recorded}`);
+      }
+    });
+  } finally {
+    if (prev === undefined) delete process.env.NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT;
+    else process.env.NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT = prev;
+  }
+});
+
+// PR #1371 review: an explicit `false` onto a live loop whose 0 came from the default records explicit
+// provenance, so a later omitted-field resubmission with the default ON cannot widen it.
+test("a same-value explicit opt-out on a default-derived live loop persists explicit provenance (PR #1371)", async () => {
+  const prev = process.env.NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT;
+  try {
+    await withGithubOff(async () => {
+      const pr = { repo: "owner/repo", number: 14, url: "https://github.com/owner/repo/pull/14", prKey: "owner/repo#14" };
+      const live = adoptLoop("converging", "ACTIVE");
+      const sources = live.data.table("auto_resolve_escalations_sources", "subject_key") as any;
+      await sources.insert({ subject_key: `pr:${pr.prKey}`, source: "default", updated_at: "t" });
+      process.env.NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT = "false";
+      await submitPr(live.data, live.engine, pr, [], 20, false, null, false, false);
+      assertEquals((await sources.get(`pr:${pr.prKey}`))?.source, "explicit");
+      process.env.NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT = "true";
+      await submitPr(live.data, live.engine, pr, [], 20, false, null, false, undefined);
+      const row = (await live.data.table("pull_requests", "pr_key").get(pr.prKey)) as { auto_resolve_escalations?: number } | null;
+      assertEquals(row?.auto_resolve_escalations ?? 0, 0, "the explicit opt-out survives a default-on resubmission");
+    });
+  } finally {
+    if (prev === undefined) delete process.env.NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT;
+    else process.env.NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT = prev;
+  }
 });
 
 test("human approval is pinned off when NANO_PR_AUTO_MERGE is off — the PR never merges (issue #826)", async () => {
@@ -2367,6 +2428,7 @@ test("submitPr's run-scoped reopen carries a re-supplied text (and a handoff re-
       maxRounds: successorVars.maxRounds,
       blockedOn: null,
       readiness: null,
+      autoResolveEscalationsSource: "explicit",
       autoResolveEscalations: successorVars.autoResolveEscalations === true,
       customInstructions: { present: true, length: "steer me".length },
       baseBranch: null,
@@ -3686,6 +3748,61 @@ test("submitPr handoffFrom: the merge->convergence handoff keeps the SUBMITTED h
   });
 });
 
+test("submitPr handoffFrom: an internal hand-off preserves the stored escalation-steward flag AND its source (PR #1371 review)", async () => {
+  await withGithubOff(async () => {
+    const PR_KEY = "owner/repo#79";
+    for (const [flag, source] of [[0, "default"], [1, "default"], [0, "explicit"], [1, "explicit"]] as const) {
+      const stores: Record<string, { rows: any[]; key: string }> = {
+        pull_requests: {
+          rows: [{ pr_key: PR_KEY, repo: "owner/repo", number: 79, url: "https://github.com/owner/repo/pull/79", title: "t", status: "waiting_merge", current_round: 4, process_key: "PI-MERGE", auto_resolve_escalations: flag }],
+          key: "pr_key",
+        },
+        escalations: { rows: [], key: "id" },
+        pr_adjudications: { rows: [], key: "id" },
+        pr_dependencies: { rows: [], key: "pr_key" },
+        auto_resolve_escalations_sources: { rows: [{ subject_key: `pr:${PR_KEY}`, source, updated_at: "t" }], key: "subject_key" },
+      };
+      const data = { table: withTrackingViews((name: string, key: string) => memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)), open: () => memOpen(stores) } as any;
+      let seeded: any = null;
+      const engine = { createInstance: async (req: any) => { seeded = req.variables; return { processInstanceKey: "PI-CONV" }; } } as any;
+      const parsed = { repo: "owner/repo", number: 79, url: "https://github.com/owner/repo/pull/79", prKey: PR_KEY };
+      // The reconverge worker forwards the stored flag as a plain boolean — an inherited value, not an override.
+      await submitPr(data, engine, parsed, [], undefined, false, null, false, flag === 1, undefined, "PI-MERGE");
+      assertEquals(stores.pull_requests.rows[0].process_key, "PI-CONV");
+      assertEquals(stores.pull_requests.rows[0].auto_resolve_escalations, flag);
+      assertEquals(stores.auto_resolve_escalations_sources.rows[0].source, source, `handoff keeps ${flag}/${source}`);
+      assertEquals(seeded?.autoResolveEscalationsSource, source);
+    }
+  });
+});
+
+test("submitPr keyless recovery (PERSISTED_MAX_ROUNDS, null handoffFrom) preserves the stored escalation-steward flag AND its source (PR #1371 review)", async () => {
+  await withGithubOff(async () => {
+    const PR_KEY = "owner/repo#80";
+    for (const [flag, source] of [[0, "default"], [1, "default"], [0, "explicit"], [1, "explicit"]] as const) {
+      const stores: Record<string, { rows: any[]; key: string }> = {
+        pull_requests: {
+          rows: [{ pr_key: PR_KEY, repo: "owner/repo", number: 80, url: "https://github.com/owner/repo/pull/80", title: "t", status: "pending", current_round: 0, process_key: null, max_rounds: 7, auto_resolve_escalations: flag }],
+          key: "pr_key",
+        },
+        escalations: { rows: [], key: "id" },
+        pr_adjudications: { rows: [], key: "id" },
+        pr_dependencies: { rows: [], key: "pr_key" },
+        auto_resolve_escalations_sources: { rows: [{ subject_key: `pr:${PR_KEY}`, source, updated_at: "t" }], key: "subject_key" },
+      };
+      const data = { table: withTrackingViews((name: string, key: string) => memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)), open: () => memOpen(stores) } as any;
+      let seeded: any = null;
+      const engine = { createInstance: async (req: any) => { seeded = req.variables; return { processInstanceKey: "PI-REC" }; } } as any;
+      const parsed = { repo: "owner/repo", number: 80, url: "https://github.com/owner/repo/pull/80", prKey: PR_KEY };
+      // The poller's keyless recovery forwards the run's flag as a plain boolean (inverted here to prove it is ignored).
+      await submitPr(data, engine, parsed, [], PERSISTED_MAX_ROUNDS, false, null, false, flag !== 1, undefined, null);
+      assertEquals(stores.pull_requests.rows[0].auto_resolve_escalations, flag);
+      assertEquals(stores.auto_resolve_escalations_sources.rows[0].source, source, `recovery keeps ${flag}/${source}`);
+      assertEquals(seeded?.autoResolveEscalationsSource, source);
+    }
+  });
+});
+
 // Issue #941 review: a redelivered `pr.reconverge` can arrive AFTER its successor has already
 // settled the PR (merged/abandoned). The stale job still carries the OLD merge-loop instance key as
 // `handoffFrom`, and the settled row's `process_key` still names that same instance, so an owner
@@ -3925,6 +4042,22 @@ function adoptFixture(row: any | null, policy: any[] = []) {
   const parsed = { repo: "owner/repo", number: 43, url: "https://github.com/owner/repo/pull/43", prKey: PR_KEY };
   return { stores, data, engine, parsed, calls: () => calls };
 }
+
+test("adoptUnmanagedPr: a fresh adoption inherits the project autoResolveEscalations default (PR #1371 review)", async () => {
+  const prev = process.env.NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT;
+  process.env.NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT = "true";
+  try {
+    await withGithubOff(async () => {
+      const f = adoptFixture(null);
+      await adoptUnmanagedPr(f.data, f.engine, f.parsed, undefined, async () => null, async () => false);
+      assertEquals(f.calls(), 1);
+      assertEquals(f.stores.pull_requests.rows[0].auto_resolve_escalations, 1);
+    });
+  } finally {
+    if (prev === undefined) delete process.env.NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT;
+    else process.env.NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT = prev;
+  }
+});
 
 test("adoptUnmanagedPr does not restart an already-converged PR (#1223 review)", async () => {
   await withGithubOff(async () => {

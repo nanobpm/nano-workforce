@@ -21,7 +21,8 @@ import { dirname, join, resolve } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { EngineJob } from "@nanobpm/urban/runtime";
-import { assertThatDb, assertThatInstance, assertThatResponse, bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
+import { assertThatDb, assertThatInstance, assertThatResponse, type TestApp } from "@nanobpm/urban-testkit";
+import { bootPreMigrated } from "#test-boot";
 import { admitGithubState, installAdmitGithub } from "./support/github-admit.ts";
 import { settleFully } from "./support/time.ts";
 import { pollUserTasks } from "../app/service.ts";
@@ -96,7 +97,7 @@ describe("single-issue feature run (#172 — feature.bpmn)", () => {
     body: (ctx: { app: TestApp; featureKey: string; processKey: string }) => Promise<void>,
   ): Promise<void> {
     const dbDir = mkdtempSync(join(tmpdir(), "nwf-f172-"));
-    const app = await bootTestApp(APP_ROOT, {
+    const app = await bootPreMigrated(APP_ROOT, {
       env: { NANO_APP_DB_URL: `file:${join(dbDir, "app.db")}` },
     });
     try {
@@ -364,7 +365,7 @@ describe("single-issue feature run (#172 — feature.bpmn)", () => {
     // agent observes `running` at the moment it is re-dispatched. Boots inline (not `withApp`) so the
     // re-implementation stub can read the row through `app.db`.
     const dbDir = mkdtempSync(join(tmpdir(), "nwf-f642-"));
-    const app = await bootTestApp(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dbDir, "app.db")}` } });
+    const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dbDir, "app.db")}` } });
     try {
       let calls = 0;
       let statusDuringReimpl: string | undefined;
