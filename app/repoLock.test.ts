@@ -153,3 +153,13 @@ test("lockBlockers: implicit holders block an exclusive waiter only; a prerequis
   const pre: LockEntry = { ...q("p", "exclusive", "3"), dependents: ["x"] };
   assert.deepEqual(lockBlockers([h("x", "exclusive", "1"), pre]).get("p"), []);
 });
+
+test("lockBlockers: walks the prerequisite-aware grant order, not raw FIFO", () => {
+  const d: LockEntry = { ...q("d", "shared", "3"), dependents: ["x"] };
+  const entries = [q("x", "exclusive", "1"), q("y", "exclusive", "2"), d];
+  assert.deepEqual(planGrants(entries), ["d"]);
+  const b = lockBlockers(entries);
+  assert.deepEqual(b.get("d"), []);
+  assert.deepEqual(b.get("x"), ["d"]);
+  assert.deepEqual(b.get("y"), ["d", "x"]);
+});
