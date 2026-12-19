@@ -534,3 +534,30 @@ test("backfill uses the latest preceding call, never a later call reusing the id
   assertEquals(fam.length, 1);
   assertEquals(fam[0], "unknown", `result 11 must not take call 12's classification, got ${fam[0]}`);
 });
+
+test("discovery: a finished resumed overlap chains a gap window, so an instance visible mid-resume is found", async () => {
+  const { db, raw } = freshDb();
+  // An old overlap (00:45, 00:50] is mid-resume while the watermark has moved on to 00:57.
+  raw.exec(
+    "INSERT INTO compute_collect_state (id, watermark, overlap_start, overlap_end, overlap_after) VALUES (1, '2026-12-20T00:57:00.000Z', '2026-12-20T00:45:00.000Z', '2026-12-20T00:50:00.000Z', '0')",
+  );
+  // Timestamped 00:51 (after the old overlap, and before the next default overlap (00:55, 01:00]).
+  const instances = [instance("GAP", "2026-12-20T00:51:00.000Z")];
+  const history = new Map([["GAP", [result("GAP", "11", "c1", 1)]]]);
+  for (let i = 0; i < 3; i++) await collectComputeUsage({ db, engine: fakeEngine({ instances, history }).engine, now: at(i), limits: { runsPerPass: 100 } });
+  assertEquals((raw.prepare("SELECT COUNT(*) AS n FROM compute_collect_runs WHERE agent_instance_key = 'GAP'").get() as { n: number }).n, 1);
+});
+
+test("discovery: the overlap cursor is not advanced when the discovery transaction rolls back", async () => {
+  const { db, raw } = freshDb({ pattern: /INSERT INTO compute_collect_runs/, times: 1 });
+  raw.exec(
+    "INSERT INTO compute_collect_state (id, watermark, overlap_start, overlap_end, overlap_after) VALUES (1, '2026-12-20T00:57:00.000Z', '2026-12-20T00:45:00.000Z', '2026-12-20T00:50:00.000Z', '0')",
+  );
+  const instances = [instance("OLD", "2026-12-20T00:46:00.000Z")];
+  const history = new Map([["OLD", [result("OLD", "11", "c1", 1)]]]);
+  await collectComputeUsage({ db, engine: fakeEngine({ instances, history }).engine, now: NOW });
+  const st = raw.prepare("SELECT overlap_start, overlap_end, overlap_after FROM compute_collect_state").get() as Record<string, string>;
+  assertEquals([st.overlap_start, st.overlap_end, st.overlap_after], ["2026-12-20T00:45:00.000Z", "2026-12-20T00:50:00.000Z", "0"]);
+  await collectComputeUsage({ db, engine: fakeEngine({ instances, history }).engine, now: at(1) });
+  assertEquals((raw.prepare("SELECT COUNT(*) AS n FROM compute_collect_runs WHERE agent_instance_key = 'OLD'").get() as { n: number }).n, 1);
+});

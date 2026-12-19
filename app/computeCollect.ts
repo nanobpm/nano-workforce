@@ -471,7 +471,7 @@ export async function collectComputeUsage(deps: ComputeCollectDeps): Promise<Com
       : null;
   let ovl: { start: string; end: string; after: string | null } | null =
     state?.overlap_start != null && state.overlap_end != null && state.overlap_after != null
-      ? { start: state.overlap_start, end: state.overlap_end, after: state.overlap_after }
+      ? { start: state.overlap_start, end: state.overlap_end, after: state.overlap_after === "" ? null : state.overlap_after }
       : null;
   try {
     const window = disc ?? { start: prior ?? new Date(now.getTime() - COMPUTE_FIRST_LOOKBACK_MS).toISOString(), end: nowIso, after: null };
@@ -491,13 +491,22 @@ export async function collectComputeUsage(deps: ComputeCollectDeps): Promise<Com
             { readStart: ovWindow.start, windowEnd: ovWindow.end },
             { maxPages: limits.overlapPages, maxBytes: limits.discoveryBytes, ...(ovWindow.after === null ? {} : { startAfter: ovWindow.after }) },
           );
-    if (ovWindow !== null && overlap !== null) {
-      if (!overlap.truncated) ovl = null;
-      else if (overlap.resumeAfter !== null) ovl = { start: ovWindow.start, end: ovWindow.end, after: overlap.resumeAfter };
-    }
     const runs = [...(overlap?.runs ?? []), ...listed.runs];
     result.discovered = new Set(runs.map((r) => r.agentInstanceKey)).size;
     inTransaction(db, () => upsertDiscovered(db, runs, nowIso));
+    // The overlap cursor moves ONLY after its rows committed (a rolled-back upsert re-lists them).
+    // A finished overlap that ended BEFORE the pre-pass watermark chains a gap window (its end, prior]
+    // so coverage is contiguous: the next overlap never jumps past an instance that became visible
+    // while the old overlap was still being listed.
+    if (ovWindow !== null && overlap !== null) {
+      if (overlap.truncated) {
+        if (overlap.resumeAfter !== null) ovl = { start: ovWindow.start, end: ovWindow.end, after: overlap.resumeAfter };
+      } else if (prior !== null && Date.parse(ovWindow.end) < Date.parse(prior)) {
+        ovl = { start: ovWindow.end, end: prior, after: null };
+      } else {
+        ovl = null;
+      }
+    }
     if (listed.truncated) {
       // No cursor means nothing was consumed: retry the same window (never advance past it).
       if (listed.resumeAfter !== null) disc = { start: window.start, end: window.end, after: listed.resumeAfter };
@@ -622,7 +631,7 @@ export async function collectComputeUsage(deps: ComputeCollectDeps): Promise<Com
         disc?.after ?? null,
         ovl?.start ?? null,
         ovl?.end ?? null,
-        ovl?.after ?? null,
+        ovl === null ? null : (ovl.after ?? ""),
       ],
     );
   });
