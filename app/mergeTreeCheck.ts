@@ -297,7 +297,15 @@ export function parseMergeTreeConflicts(stdout: string): string[] {
   return out;
 }
 
-const safeRef = (ref: string) => /^[\w./-]+$/.test(ref) && !ref.includes("..") && !ref.startsWith("-");
+/** Git's branch-name rules (`git check-ref-format --branch`), so any valid base branch — e.g.
+ * `release/1.2+hotfix` or a non-ASCII name — is accepted, while anything that could be read as an
+ * option or break the refspec is refused. */
+export function safeRef(ref: string): boolean {
+  if (ref === "" || ref === "@" || ref.startsWith("-") || ref.endsWith("/") || ref.endsWith(".")) return false;
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: control characters are what this rejects
+  if (/[\x00-\x20\x7f~^:?*[\\]/.test(ref) || ref.includes("..") || ref.includes("@{")) return false;
+  return ref.split("/").every((c) => c !== "" && !c.startsWith(".") && !c.endsWith(".lock"));
+}
 
 /** The files PR `prNumber` of `repo` at exactly `headSha` conflicts on against the tip of `baseRef` (issue #1498), from
  * `git merge-tree`. `[]` when it merges cleanly; `null` when the check could not run (bad input, fetch
