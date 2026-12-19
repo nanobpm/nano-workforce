@@ -2088,3 +2088,28 @@ test("pollUserTasks: without a REST context a clipped probe is never re-read fro
   assertEquals(calls.filter((u) => u.includes("vk-d")), []);
   assertEquals((stores.user_tasks ?? []).some((r) => r.user_task_key === "ut-d"), true);
 });
+
+test("readinessPreflightLabel: redacted command escalations name each probe's configured position (#1350)", async () => {
+  const { readinessPreflightLabel } = await import("./service.ts");
+  const probes = [
+    { kind: "command", target: "curl -H 'Authorization: tok1' x" },
+    { kind: "command", target: "curl -H 'Authorization: tok2' y" },
+  ];
+  let listReads = 0;
+  const engine = {
+    searchVariables: async (q: { name: string; scopeKey?: string }) => {
+      if (q.name === "escalatedProbe") return [{ name: "escalatedProbe", value: JSON.stringify(q.scopeKey === "ei-a" ? probes[0] : probes[1]) }];
+      if (q.name === "readinessProbes") { listReads++; return [{ name: "readinessProbes", value: JSON.stringify(probes) }]; }
+      return [];
+    },
+    searchElementInstanceWaitStates: async () => [],
+  };
+  const memo = { configuredProbes: new Map() };
+  const a = await readinessPreflightLabel(engine as never, "9", "1", async () => undefined, { elementInstanceKey: "ei-a", ...memo });
+  const b = await readinessPreflightLabel(engine as never, "9", "2", async () => undefined, { elementInstanceKey: "ei-b", ...memo });
+  assertEquals(a, "waiting on <redacted> (probe #1)");
+  assertEquals(b, "waiting on <redacted> (probe #2)");
+  assertEquals(`${a}${b}`.includes("tok"), false);
+  // N parked tasks on one instance read the configured list ONCE per poll.
+  assertEquals(listReads, 1);
+});

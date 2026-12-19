@@ -32,7 +32,7 @@ import { coalesceTitle, fetchIssueLabels, fetchIssueTitle } from "./github.ts";
 import { activeStatusesFor, derivedTrackingTable } from "./instanceTracking.ts";
 import { issueReadCommand } from "./operatorFeedback.ts";
 import { ESCALATION_SLA_TIMEOUT, normalizeBaseBranch, type ParsedIssue, renderBaseBranchBrief } from "./plan.ts";
-import { ISSUE_CONDITIONS, PR_CONDITIONS, type ReadinessProbe } from "./readiness.ts";
+import { ISSUE_CONDITIONS, PR_CONDITIONS, parsePrTarget, type ReadinessProbe } from "./readiness.ts";
 import { requireRepoEnvelopeVars, sliceBranchCreate } from "./repoEnvelope.ts";
 import { LOCK_DRAIN_TIMEOUT } from "./repoLock.ts";
 import { admitRepoLock, releaseSettledChildPrCover, wakeLockWaiter } from "./repoLockStore.ts";
@@ -175,19 +175,37 @@ export function readinessWaitLabel(
   const knownPosition = typeof position === "number" && Number.isInteger(position) && position > 0 ? position : null;
   const parts: string[] = [];
   for (const [i, p] of probes.entries()) {
-    const [shown] = blockedOnOf([p]) ?? [];
-    if (shown === undefined) continue;
+    const [raw] = blockedOnOf([p]) ?? [];
+    if (raw === undefined) continue;
     const http = httpTargetForDisplay(p);
-    // An http target shows only its origin, so two probes on one origin would read identically: name the
-    // probe by its 1-based position in the configured list (when known) and its expected status (paths
-    // stay redacted). A lone probe of unknown position omits the number rather than claiming `#1`.
+    const shown = http ?? displaySafeProbeTarget(p, raw);
+    // An http target shows only its origin and a redacted target shows nothing, so two such probes would
+    // read identically: name the probe by its 1-based position in the configured list (when known) and,
+    // for http, its expected status. A lone probe of unknown position omits the number rather than `#1`.
     const pos = probes.length > 1 ? i + 1 : knownPosition;
-    const tags = [pos === null ? "" : `probe #${pos}`, httpStatusDetail(p)].filter((t) => t !== "");
-    const base = http === null || tags.length === 0 ? (http ?? shown) : `${http} (${tags.join(", ")})`;
+    const needsTags = http !== null || shown === "<redacted>";
+    const tags = needsTags ? [pos === null ? "" : `probe #${pos}`, httpStatusDetail(p)].filter((t) => t !== "") : [];
+    const base = tags.length === 0 ? shown : `${shown} (${tags.join(", ")})`;
     parts.push(base + capabilityDetail(p) + checkNameDetail(p) + npmVersionDetail(p) + prConditionDetail(p) + issueConditionDetail(p));
   }
   if (parts.length === 0) return null;
   return mode === "configured" ? `configured prerequisites: ${parts.join(", ")}` : `waiting on ${parts.join(", ")}`;
+}
+
+/** A non-http probe target's display form: an ALLOWLIST of validated shapes, never a sanitised URL (a
+ *  URL path or query can carry a credential). A `pr`/`issue`/`epic` reference (or GitHub URL) is shown as
+ *  its canonical `owner/repo#N`; otherwise only a plain token — an npm spec (`@scope/name@tag`), an
+ *  `owner/repo[@ref]` handle, an issue ref, or `github-releases:owner/repo` — passes. Anything else
+ *  (any `//`, other `:` schemes, spaces) is `<redacted>` (fail closed). */
+const SAFE_PROBE_TOKEN = /^(?:github-releases:)?[A-Za-z0-9@._~#+-][A-Za-z0-9@._~#+/-]{0,199}$/;
+function displaySafeProbeTarget(p: unknown, shown: string): string {
+  if (shown === "<redacted>") return shown;
+  const kind = typeof p === "object" && p !== null ? String(Reflect.get(p, "kind") ?? "").trim() : "";
+  if (kind === "pr" || kind === "issue" || kind === "epic") {
+    const ref = parsePrTarget(shown);
+    if (ref) return `${ref.repo}#${ref.number}`;
+  }
+  return SAFE_PROBE_TOKEN.test(shown) && !shown.includes("//") ? shown : "<redacted>";
 }
 
 /** An `http` probe's target, PARSED as an http(s) URL and reduced to its origin `scheme://host[:port]` (userinfo,

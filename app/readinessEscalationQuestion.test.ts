@@ -223,3 +223,14 @@ test("readinessWaitLabel: github-check probes on one check differing only in exp
   assert.equal(s, a);
   assert.equal(x, a);
 });
+
+test("readinessWaitLabel: a non-http URL target is never echoed (npm/capability/github-check paths can carry secrets)", () => {
+  for (const kind of ["npm", "github-check", "capability"]) {
+    const label = readinessWaitLabel([{ kind, target: "https://registry.example.com/tok-secret/pkg" }]) ?? "";
+    assert.equal(label.includes("secret"), false, `${kind}: ${label}`);
+    assert.equal(label.startsWith("waiting on <redacted>"), true, `${kind}: ${label}`);
+  }
+  // Validated forms still show; a PR URL shows as its canonical ref.
+  assert.equal(readinessWaitLabel([{ kind: "npm", target: "@scope/pkg@next" }]), "waiting on @scope/pkg@next");
+  assert.equal(readinessWaitLabel([{ kind: "pr", target: "https://github.com/o/r/pull/7" }])?.startsWith("waiting on o/r#7"), true);
+});

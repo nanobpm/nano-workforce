@@ -8821,6 +8821,9 @@ export async function readinessPreflightLabel(
     /** Per-poll memo of the instance's configured-prerequisites label, so sibling tasks on a pre-#1350
      *  definition (no `escalatedProbe`) fetch and decode `readinessProbes` ONCE per instance per poll. */
     configuredLabels?: Map<string, Promise<string | null>>;
+    /** Per-poll memo of the instance's decoded `readinessProbes` list and its probe→position index, so N
+     *  parked tasks on one instance read and scan the list ONCE per poll. */
+    configuredProbes?: Map<string, Promise<{ list: unknown[]; index: Map<string, number[]> } | null>>;
   } = {},
 ): Promise<string | null> {
   // A blank owning instance key would reach the variable search as an empty filter, which adapters drop:
@@ -8841,14 +8844,33 @@ export async function readinessPreflightLabel(
   // The timed-out probe's 1-based position in the configured list, so same-origin http probes stay
   // distinguishable. Only http probes need it (other kinds name their own target); it is read only then,
   // and only a UNIQUE structural match counts — an ambiguous or failed lookup omits the number.
+  // The configured list is read and indexed ONCE per instance per poll (shared via `opts.configuredProbes`
+  // across sibling tasks), and reused by the configured-prerequisites fallback below.
+  const configuredProbes = (): Promise<{ list: unknown[]; index: Map<string, number[]> } | null> => {
+    let pending = opts.configuredProbes?.get(processInstanceKey);
+    if (!pending) {
+      pending = (async () => {
+        const rows = await engine.searchVariables({ processInstanceKey, scopeKey: processInstanceKey, name: "readinessProbes" });
+        const list = await decodeRow(rows.find((r) => r.name === "readinessProbes"));
+        if (!Array.isArray(list)) return null;
+        const index = new Map<string, number[]>();
+        for (const [i, p] of list.entries()) {
+          const k = JSON.stringify(p);
+          index.set(k, [...(index.get(k) ?? []), i + 1]);
+        }
+        return { list, index };
+      })();
+      opts.configuredProbes?.set(processInstanceKey, pending);
+    }
+    return pending;
+  };
   const positionOf = async (probe: unknown): Promise<number | null> => {
-    if (typeof probe !== "object" || probe === null || String(Reflect.get(probe, "kind") ?? "").trim() !== "http") return null;
+    // Only probes whose display omits their identity need it: http (origin only) and redacted targets.
+    const kind = typeof probe === "object" && probe !== null ? String(Reflect.get(probe, "kind") ?? "").trim() : "";
+    if (kind !== "http" && !(readinessWaitLabel([probe]) ?? "").includes("<redacted>")) return null;
     try {
-      const rows = await engine.searchVariables({ processInstanceKey, scopeKey: processInstanceKey, name: "readinessProbes" });
-      const probes = await decodeRow(rows.find((r) => r.name === "readinessProbes"));
-      if (!Array.isArray(probes)) return null;
-      const want = JSON.stringify(probe);
-      const hits = probes.flatMap((p, i) => (JSON.stringify(p) === want ? [i + 1] : []));
+      const configured = await configuredProbes();
+      const hits = configured?.index.get(JSON.stringify(probe)) ?? [];
       return hits.length === 1 ? (hits[0] ?? null) : null;
     } catch {
       return null;
@@ -8886,9 +8908,8 @@ export async function readinessPreflightLabel(
     console.error(`[poller] readiness preflight task probe (${processInstanceKey}): ${err}`);
   }
   const readConfigured = async (): Promise<string | null> => {
-    const rows = await engine.searchVariables({ processInstanceKey, scopeKey: processInstanceKey, name: "readinessProbes" });
-    const probes = await decodeRow(rows.find((r) => r.name === "readinessProbes"));
-    return Array.isArray(probes) ? readinessWaitLabel(probes, "configured") : null;
+    const configured = await configuredProbes();
+    return configured ? readinessWaitLabel(configured.list, "configured") : null;
   };
   let configured = opts.configuredLabels?.get(processInstanceKey);
   if (!configured) {
@@ -9145,6 +9166,7 @@ async function reconcileEscalationInboxPass(
   // One wait-state lookup per instance per poll, shared by sibling readiness escalations (#1350 review).
   const waitStatesByInstance = new Map<string, Promise<readonly { waitStateType?: string; userTaskKey?: string | number | null; elementInstanceKey?: string | number | null }[]>>();
   const configuredLabelsByInstance = new Map<string, Promise<string | null>>();
+  const configuredProbesByInstance = new Map<string, Promise<{ list: unknown[]; index: Map<string, number[]> } | null>>();
   const contextFor = async (elementId: string, userTaskKey: string, processInstanceKey: string, rootProcessInstanceKey: string, formKey: string, elementInstanceKey = ""): Promise<UserTaskContext | null> => {
     if (userTaskKindLabel(elementId) === undefined) return null;
     const root = rootProcessInstanceKey.trim();
@@ -9231,6 +9253,7 @@ async function reconcileEscalationInboxPass(
               elementInstanceKey,
               waitStates: waitStatesByInstance,
               configuredLabels: configuredLabelsByInstance,
+              configuredProbes: configuredProbesByInstance,
             });
           } catch (err) {
             console.error(`[poller] readiness preflight probes (${processInstanceKey}): ${err}`);
