@@ -86,8 +86,16 @@ function tokenize(input: string): string[][] | "malformed" | "too-many" {
   let tok = "";
   let inTok = false;
   let quote: "'" | '"' | null = null;
+  // A pending redirection operand (`> file`, `< in`): the next completed word is dropped.
+  let dropNext = false;
   const endTok = (): boolean => {
     if (inTok) {
+      if (dropNext) {
+        dropNext = false;
+        tok = "";
+        inTok = false;
+        return true;
+      }
       cur.push(tok);
       tok = "";
       inTok = false;
@@ -97,6 +105,7 @@ function tokenize(input: string): string[][] | "malformed" | "too-many" {
   };
   const endSeg = (): boolean => {
     if (!endTok()) return false;
+    dropNext = false;
     if (cur.length > 0) {
       segments.push(cur);
       cur = [];
@@ -141,13 +150,25 @@ function tokenize(input: string): string[][] | "malformed" | "too-many" {
       }
       return "malformed";
     }
-    if (c === "|" || c === ";" || c === "&" || c === "\n") {
-      if (c === "&" && (input[i + 1] === ">" || input[i - 1] === ">")) {
-        // redirection like `&>file` or `2>&1`: treat as part of a word
-        tok += c;
-        inTok = true;
+    if (c === ">" || c === "<" || (c === "&" && input[i + 1] === ">")) {
+      // Unquoted redirection: drop the operator, any fd-number prefix and its operand so neither
+      // reaches argv (`cargo test>out.log`, `2> err.log`, `&> all.log`, `2>&1`).
+      if (inTok && /^\d+$/.test(tok)) {
+        tok = "";
+        inTok = false;
+      } else if (!endTok()) return "too-many";
+      if (c === "&") i++;
+      while (i + 1 < input.length && (input[i + 1] === ">" || input[i + 1] === "<" || input[i + 1] === "|")) i++;
+      if (input[i + 1] === "&") {
+        // fd duplication `>&1` / `>&-`: the operand is the fd, consumed here
+        i++;
+        while (i + 1 < input.length && /[\d-]/.test(input[i + 1])) i++;
         continue;
       }
+      dropNext = true;
+      continue;
+    }
+    if (c === "|" || c === ";" || c === "&" || c === "\n") {
       if (!endSeg()) return "too-many";
       if ((c === "|" || c === "&") && input[i + 1] === c) i++;
       continue;
@@ -170,9 +191,22 @@ function tokenize(input: string): string[][] | "malformed" | "too-many" {
 }
 
 const ENV_ASSIGN = /^[A-Za-z_][A-Za-z0-9_]*=/;
-const REDIRECT = /^\d*(?:>>?|<|&>|>&)/;
-/** Wrapper commands whose real command follows (after their own flags). */
-const WRAPPERS = new Set(["env", "time", "nice", "nohup", "command", "exec", "stdbuf", "timeout", "sudo"]);
+/**
+ * Wrapper commands whose real command follows, mapped to the options of THAT wrapper which take a
+ * separate value (`sudo -n` takes none; `nice -n 5` does), so the value is never mistaken for the
+ * wrapped executable nor the executable for a value.
+ */
+const WRAPPERS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+  ["env", new Set(["-u", "--unset", "-C", "--chdir", "-S", "--split-string"])],
+  ["time", new Set(["-f", "--format", "-o", "--output"])],
+  ["nice", new Set(["-n", "--adjustment"])],
+  ["nohup", new Set<string>()],
+  ["command", new Set<string>()],
+  ["exec", new Set(["-a"])],
+  ["stdbuf", new Set(["-i", "--input", "-o", "--output", "-e", "--error"])],
+  ["timeout", new Set(["-s", "--signal", "-k", "--kill-after"])],
+  ["sudo", new Set(["-u", "--user", "-g", "--group", "-C", "--close-from", "-h", "--host", "-p", "--prompt", "-U", "--other-user", "-r", "--role", "-t", "--type", "-D", "--chdir", "-T", "--command-timeout"])],
+]);
 /** Helper commands that carry no workload of their own in a pipeline/list. */
 const TRIVIAL = new Set([
   "cd",
@@ -218,19 +252,23 @@ function basename(word: string): string {
 
 /** Strip env-assignment prefixes, redirections and wrappers; returns remaining argv. */
 function normalize(seg: string[]): string[] {
-  let argv = seg.filter((t) => !REDIRECT.test(t));
+  let argv = seg;
   for (let guard = 0; guard < 8 && argv.length > 0; guard++) {
     let i = 0;
     while (i < argv.length && ENV_ASSIGN.test(argv[i])) i++;
     argv = argv.slice(i);
     if (argv.length === 0) break;
     const head = basename(argv[0]);
-    if (!WRAPPERS.has(head)) break;
+    const valueOpts = WRAPPERS.get(head);
+    if (valueOpts === undefined) break;
     let j = 1;
-    // skip wrapper options (and a timeout duration)
+    // skip this wrapper's own options (and a timeout duration)
     while (j < argv.length && (argv[j].startsWith("-") || ENV_ASSIGN.test(argv[j]))) {
-      // options that take a separate value (`env -u NAME`, `timeout -s SIG`, `nice -n 5`)
-      if (/^-[uCSsnk]$/.test(argv[j]) && j + 1 < argv.length) j++;
+      if (argv[j] === "--") {
+        j++;
+        break;
+      }
+      if (valueOpts.has(argv[j]) && j + 1 < argv.length) j++;
       j++;
     }
     if (head === "timeout" && j < argv.length && /^\d/.test(argv[j])) j++;
@@ -248,6 +286,40 @@ interface Partial {
 const has = (args: string[], ...flags: string[]): boolean =>
   args.some((a) => flags.some((f) => a === f || a.startsWith(`${f}=`)));
 const positionals = (args: string[]): string[] => args.filter((a) => !a.startsWith("-"));
+
+/** Own-property lookup: an input like `constructor`/`__proto__` must never resolve via the prototype. */
+function lookup<V>(map: Readonly<Record<string, V>>, key: string): V | undefined {
+  return Object.hasOwn(map, key) ? map[key] : undefined;
+}
+
+/**
+ * Positional arguments after dropping options AND the separate values of the options in
+ * `valueOpts` (`--target ES2022`, `-n 5`), so an option value is never counted as a target.
+ */
+function operands(args: string[], valueOpts: ReadonlySet<string>): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--") continue;
+    if (a.startsWith("-")) {
+      if (valueOpts.has(a)) i++;
+      continue;
+    }
+    out.push(a);
+  }
+  return out;
+}
+
+/** Strip a leading option prefix (and the values of `valueOpts`); returns the rest. */
+function skipOptions(args: string[], valueOpts: ReadonlySet<string>): string[] {
+  let i = 0;
+  while (i < args.length && args[i].startsWith("-")) {
+    if (args[i] === "--") return args.slice(i + 1);
+    if (valueOpts.has(args[i])) i++;
+    i++;
+  }
+  return args.slice(i);
+}
 
 function cargo(args: string[]): Partial {
   const rest = [...args];
@@ -277,7 +349,7 @@ function cargo(args: string[]): Partial {
     metadata: "query",
     tree: "query",
   };
-  const kind = kinds[sub] ?? (sub === "" ? "unknown" : "other");
+  const kind = lookup(kinds, sub) ?? (sub === "" ? "unknown" : "other");
   let scope: CommandScope;
   if (has(rest, "-p", "--package")) scope = "package";
   else if (has(rest, "--workspace", "--all")) scope = "workspace";
@@ -286,16 +358,36 @@ function cargo(args: string[]): Partial {
   return { family: "cargo", kind, scope };
 }
 
+/** Package-manager options that take a separate value. */
+const NPM_VALUE_OPTS: ReadonlySet<string> = new Set([
+  "-w",
+  "--workspace",
+  "--filter",
+  "-F",
+  "--prefix",
+  "-C",
+  "--dir",
+  "--cwd",
+  "--loglevel",
+  "--registry",
+  "--cache",
+  "--userconfig",
+  "--tag",
+  "--reporter",
+  "--script-shell",
+]);
+
 function npmLike(args: string[]): Partial {
   const pkg = has(args, "-w", "--workspace", "--filter", "-F", "--prefix", "-C", "--dir", "--cwd");
   const all = has(args, "--workspaces", "-ws", "-r", "--recursive");
-  const rest = [...args];
-  while (rest.length > 0 && rest[0].startsWith("-")) {
-    const f = rest.shift() ?? "";
-    if (/^(-w|--workspace|--filter|-F|--prefix|-C|--dir|--cwd)$/.test(f) && rest.length > 0) rest.shift();
+  let rest = skipOptions(args, NPM_VALUE_OPTS);
+  let sub = rest[0] ?? "";
+  rest = rest.slice(1);
+  if (sub === "run" || sub === "run-script") {
+    rest = skipOptions(rest, NPM_VALUE_OPTS);
+    sub = rest[0] ?? "";
+    rest = rest.slice(1);
   }
-  let sub = rest.shift() ?? "";
-  if ((sub === "run" || sub === "run-script") && rest.length > 0) sub = rest.shift() ?? "";
   const direct: Record<string, CommandKind> = {
     ci: "install",
     install: "install",
@@ -309,7 +401,7 @@ function npmLike(args: string[]): Partial {
     view: "query",
     outdated: "query",
   };
-  let kind: CommandKind = direct[sub] ?? "unknown";
+  let kind: CommandKind = lookup(direct, sub) ?? "unknown";
   if (kind === "unknown") {
     // Script names are user-derived: map by well-known prefix only, never echo the name.
     if (/^(test|e2e)(?::|$)/.test(sub)) kind = "test";
@@ -323,25 +415,74 @@ function npmLike(args: string[]): Partial {
   let scope: CommandScope;
   if (pkg) scope = "package";
   else if (all) scope = "workspace";
-  else if (kind === "test" && rest.some((a) => a !== "--" && !a.startsWith("-"))) scope = "targeted";
+  else if (kind === "test" && operands(rest, NPM_VALUE_OPTS).length > 0) scope = "targeted";
   else if (kind === "query" || kind === "other" || kind === "unknown") scope = "unknown";
   else scope = "workspace";
   return { family: "npm", kind, scope };
 }
 
+const NODE_VALUE_OPTS: ReadonlySet<string> = new Set([
+  "--test-reporter",
+  "--test-reporter-destination",
+  "--test-concurrency",
+  "--test-timeout",
+  "--test-shard",
+  "--test-name-pattern",
+  "--test-skip-pattern",
+  "--import",
+  "--require",
+  "-r",
+  "--loader",
+  "--experimental-loader",
+  "--conditions",
+  "-C",
+  "--env-file",
+  "--input-type",
+  "--watch-path",
+  "--inspect-port",
+  "--stack-size",
+  "--max-old-space-size",
+]);
+
 function node(args: string[]): Partial {
-  const files = positionals(args);
-  if (has(args, "--test")) return { family: "node", kind: "test", scope: files.length > 0 ? "targeted" : "workspace" };
+  const files = operands(args, NODE_VALUE_OPTS);
+  if (has(args, "--test")) {
+    const subset = files.length > 0 || has(args, "--test-name-pattern", "--test-only", "--test-shard");
+    return { family: "node", kind: "test", scope: subset ? "targeted" : "workspace" };
+  }
   if (has(args, "-e", "--eval", "-p", "--print")) return { family: "node", kind: "run", scope: "unknown" };
   if (files.length === 0) return { family: "node", kind: "unknown", scope: "unknown" };
   return { family: "node", kind: "run", scope: "targeted" };
 }
 
+/** tsc compiler options that take a separate value (`--target ES2022`, `-p tsconfig.json`). */
+const TSC_VALUE_OPTS: ReadonlySet<string> = new Set([
+  "-p",
+  "--project",
+  "-t",
+  "--target",
+  "-m",
+  "--module",
+  "--moduleResolution",
+  "--lib",
+  "--outDir",
+  "--outFile",
+  "--rootDir",
+  "--baseUrl",
+  "--jsx",
+  "--types",
+  "--typeRoots",
+  "--declarationDir",
+  "--tsBuildInfoFile",
+  "--locale",
+]);
+
 function typescript(args: string[]): Partial {
-  if (has(args, "-p", "--project")) return { family: "typescript", kind: "check", scope: "package" };
-  if (has(args, "-b", "--build")) return { family: "typescript", kind: "build", scope: "workspace" };
+  // Kind and scope are independent: `-p` selects a project, only `--noEmit` disables emission.
   const kind: CommandKind = has(args, "--noEmit") ? "check" : "build";
-  return { family: "typescript", kind, scope: positionals(args).length > 0 ? "targeted" : "workspace" };
+  if (has(args, "-p", "--project")) return { family: "typescript", kind, scope: "package" };
+  if (has(args, "-b", "--build")) return { family: "typescript", kind, scope: "workspace" };
+  return { family: "typescript", kind, scope: operands(args, TSC_VALUE_OPTS).length > 0 ? "targeted" : "workspace" };
 }
 
 function maven(args: string[]): Partial {
@@ -388,7 +529,7 @@ function dlang(head: string, args: string[]): Partial {
       upgrade: "install",
       describe: "query",
     };
-    const kind = kinds[sub] ?? (sub === "" ? "build" : "other");
+    const kind = lookup(kinds, sub) ?? (sub === "" ? "build" : "other");
     let scope: CommandScope = "workspace";
     if (has(args, "--root") || (rest.length > 1 && sub !== "run")) scope = "package";
     if (kind === "query" || kind === "other") scope = "unknown";
@@ -403,11 +544,20 @@ function verification(head: string, args: string[]): Partial {
   const lint = new Set(["eslint", "biome", "clippy", "ruff", "shellcheck", "actionlint", "golangci-lint"]);
   const fmt = new Set(["prettier", "rustfmt", "gofmt", "dfmt"]);
   const test = new Set(["jest", "vitest", "mocha", "pytest", "playwright"]);
+  // Tools whose first positional is a subcommand, not a target.
+  const subcommands: Readonly<Record<string, ReadonlySet<string>>> = {
+    biome: new Set(["check", "lint", "format", "ci"]),
+    ruff: new Set(["check", "format"]),
+    vitest: new Set(["run", "watch", "dev", "bench", "related"]),
+    playwright: new Set(["test"]),
+  };
+  const subs = lookup(subcommands, head);
+  const sub = subs !== undefined && args.length > 0 && subs.has(args[0]) ? args[0] : "";
   let kind: CommandKind = "check";
-  if (lint.has(head)) kind = head === "biome" && args[0] === "format" ? "format" : "lint";
+  if (lint.has(head)) kind = (head === "biome" || head === "ruff") && sub === "format" ? "format" : "lint";
   else if (fmt.has(head)) kind = "format";
   else if (test.has(head)) kind = "test";
-  const targets = positionals(args.slice(head === "biome" || head === "playwright" ? 1 : 0)).filter((a) => a !== ".");
+  const targets = positionals(sub === "" ? args : args.slice(1)).filter((a) => a !== ".");
   return { family: "verification", kind, scope: targets.length > 0 ? "targeted" : "workspace" };
 }
 
@@ -418,11 +568,83 @@ function git(args: string[]): Partial {
     if ((f === "-C" || f === "-c" || f === "--git-dir" || f === "--work-tree") && rest.length > 0) rest.shift();
   }
   const sub = rest[0] ?? "";
-  const reads = new Set(["status", "log", "diff", "show", "ls-files", "ls-remote", "rev-parse", "blame", "grep", "describe", "shortlog", "cat-file", "branch", "remote", "config", "merge-base", "reflog", "worktree", "stash", "tag"]);
+  const subArgs = rest.slice(1);
+  const reads = new Set(["status", "log", "diff", "show", "ls-files", "ls-remote", "rev-parse", "blame", "grep", "describe", "shortlog", "cat-file", "merge-base"]);
   const writes = new Set(["commit", "push", "add", "rm", "mv", "checkout", "switch", "restore", "reset", "rebase", "merge", "cherry-pick", "revert", "fetch", "clone", "pull", "am", "apply", "clean", "init", "gc"]);
-  const kind: CommandKind = writes.has(sub) ? "vcs-write" : reads.has(sub) ? "vcs-read" : sub === "" ? "unknown" : "other";
-  const scope: CommandScope = rest.length > 1 && (kind === "vcs-read" || sub === "add") ? "targeted" : "workspace";
-  return { family: "git", kind, scope: kind === "other" || kind === "unknown" ? "unknown" : scope };
+  let kind: CommandKind;
+  if (writes.has(sub)) kind = "vcs-write";
+  else if (reads.has(sub)) kind = "vcs-read";
+  else if (sub === "") kind = "unknown";
+  else kind = gitMixed(sub, subArgs);
+  if (kind === "other" || kind === "unknown") return { family: "git", kind, scope: "unknown" };
+  // Scope follows actual path/revision selection, never argv length (`git status --short` is
+  // still the whole tree). Mixed-mode commands (branch/tag/…) act on refs: workspace scope.
+  const selects = (reads.has(sub) || sub === "add") && operands(subArgs, GIT_VALUE_OPTS).length > 0;
+  return { family: "git", kind, scope: selects ? "targeted" : "workspace" };
+}
+
+/** git sub-command options that take a separate value (`-n 5`, `--author bob`). */
+const GIT_VALUE_OPTS: ReadonlySet<string> = new Set([
+  "-n",
+  "--max-count",
+  "--skip",
+  "--author",
+  "--committer",
+  "--since",
+  "--until",
+  "--after",
+  "--before",
+  "--grep",
+  "-S",
+  "-G",
+  "-m",
+  "-e",
+  "--format",
+  "--pretty",
+  "--abbrev",
+  "-U",
+  "--unified",
+  "--diff-filter",
+]);
+
+/** Commands that read OR mutate depending on their operation: decide per invocation. */
+function gitMixed(sub: string, args: string[]): CommandKind {
+  const pos = positionals(args);
+  const op = pos[0] ?? "";
+  switch (sub) {
+    case "branch":
+    case "tag": {
+      const mutators =
+        sub === "branch"
+          ? ["-d", "-D", "--delete", "-m", "-M", "--move", "-c", "-C", "--copy", "-u", "--set-upstream-to", "--unset-upstream", "--edit-description", "-f", "--force"]
+          : ["-d", "--delete", "-a", "--annotate", "-s", "--sign", "-u", "--local-user", "-f", "--force", "-m", "--message", "-F", "--file"];
+      if (has(args, ...mutators)) return "vcs-write";
+      if (has(args, "-l", "--list", "--show-current", "-a", "--all", "-r", "--remotes", "--contains", "--no-contains", "--merged", "--no-merged", "--points-at", "-n", "-v", "-vv"))
+        return "vcs-read";
+      // a bare name creates a branch/tag; no operand lists them
+      return pos.length > 0 ? "vcs-write" : "vcs-read";
+    }
+    case "worktree":
+      if (op === "list") return "vcs-read";
+      if (/^(add|remove|move|prune|lock|unlock|repair)$/.test(op)) return "vcs-write";
+      return "other";
+    case "stash":
+      return op === "list" || op === "show" ? "vcs-read" : "vcs-write";
+    case "remote":
+      if (op === "" || op === "show" || op === "get-url") return "vcs-read";
+      if (/^(add|remove|rm|rename|set-url|set-head|set-branches|prune|update)$/.test(op)) return "vcs-write";
+      return "other";
+    case "config":
+      if (has(args, "--get", "--get-all", "--get-regexp", "--get-urlmatch", "-l", "--list") || op === "get" || op === "list") return "vcs-read";
+      if (has(args, "--unset", "--unset-all", "--add", "--replace-all", "--rename-section", "--remove-section", "-e", "--edit") || /^(set|unset|rename-section|remove-section|edit)$/.test(op)) return "vcs-write";
+      if (pos.length === 1) return "vcs-read";
+      if (pos.length >= 2) return "vcs-write";
+      return "other";
+    case "reflog":
+      return op === "expire" || op === "delete" ? "vcs-write" : "vcs-read";
+    default:
+      return "other";
+  }
 }
 
 function gh(args: string[]): Partial {
@@ -430,10 +652,37 @@ function gh(args: string[]): Partial {
   const group = p[0] ?? "";
   const verb = p[1] ?? "";
   let kind: CommandKind = "query";
-  if (group === "api") kind = has(args, "-X", "--method", "-f", "-F", "--field", "--raw-field", "--input") ? "vcs-write" : "query";
+  if (group === "api") {
+    const method = ghApiMethod(args);
+    if (method !== null) kind = method === "GET" || method === "HEAD" ? "query" : "vcs-write";
+    else kind = has(args, "-f", "-F", "--field", "--raw-field", "--input") ? "vcs-write" : "query";
+  }
   else if (/^(create|edit|comment|merge|close|reopen|ready|review|delete|rerun|cancel|run|lock|unlock|transfer)$/.test(verb)) kind = "vcs-write";
   else if (group === "") kind = "unknown";
   return { family: "gh", kind, scope: "unknown" };
+}
+
+/** The explicit `-X`/`--method` value of a `gh api` call (all forms), upper-cased; null if absent. */
+function ghApiMethod(args: string[]): string | null {
+  let method: string | null = null;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "-X" || a === "--method") method = (args[++i] ?? "").toUpperCase();
+    else if (a.startsWith("--method=")) method = a.slice("--method=".length).toUpperCase();
+    else if (a.startsWith("-X") && a.length > 2) method = a.slice(2).replace(/^=/, "").toUpperCase();
+  }
+  return method;
+}
+
+/** npx/npm-exec options that take a separate value. */
+const NPX_VALUE_OPTS: ReadonlySet<string> = new Set(["-p", "--package", "--cache", "--userconfig", "--registry", "--loglevel", "-w", "--workspace"]);
+
+function npx(args: string[]): Partial {
+  // `-c`/`--call` runs a shell string we do not parse.
+  if (has(args, "-c", "--call")) return { family: "npm", kind: "run", scope: "unknown" };
+  const rest = skipOptions(args, NPX_VALUE_OPTS);
+  // `npx tsc …` → classify the tool itself; an option-only invocation has no executable.
+  return rest.length > 0 ? classifyArgv(rest) : { family: "npm", kind: "run", scope: "unknown" };
 }
 
 function classifyArgv(argv: string[]): Partial {
@@ -450,8 +699,7 @@ function classifyArgv(argv: string[]): Partial {
     case "bun":
       return npmLike(args);
     case "npx":
-      // `npx tsc …` → classify the tool itself
-      return args.length > 0 ? classifyArgv(args.filter((a, i) => i > 0 || !a.startsWith("-"))) : { family: "npm", kind: "run", scope: "unknown" };
+      return npx(args);
     case "node":
     case "tsx":
     case "ts-node":
