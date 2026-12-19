@@ -168,6 +168,26 @@ test("a failed recovery-budget charge never re-arms an unexplained absence (#147
   assertEquals(verdict, null);
 });
 
+test("an unreadable recovery history fails the probe instead of charging again (#1474 review)", async () => {
+  const charges: string[] = [];
+  const budget = {
+    chargedByThisJob: async (): Promise<boolean> => {
+      throw new Error("read failed");
+    },
+    exhausted: async () => false,
+    charge: async (d: string) => void charges.push(d),
+  };
+  const absent = fake({ ...base, mergeQueueEntry: false });
+  let threw = false;
+  try {
+    await probe("a/b", 1, "", absent, noComments, 0, async () => null, budget);
+  } catch {
+    threw = true;
+  }
+  assertEquals(threw, true);
+  assertEquals(charges.length, 0);
+});
+
 test("a redelivered landed probe replays its own recorded recovery instead of escalating (#1474 review)", async () => {
   const rows: Record<string, unknown>[] = [
     { id: 1, pr_key: "a/b#1", outcome: NO_ENTRY_EVICTED_OUTCOME, detail: "[job 7] earlier" },

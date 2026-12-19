@@ -121,7 +121,9 @@ async function verdict(
     // Issue #1474 review: an unexplained confirmed absence shares the poller's bounded recovery
     // budget — once spent, escalate instead of re-arming (and restarting the landing timer) again.
     // A redelivery replays the recovery this same job already charged (never re-checks exhaustion).
-    const replay = budget !== null && (await budget.chargedByThisJob().catch(() => false));
+    // An unreadable history propagates (the job fails and is retried): treating it as "not charged"
+    // would double-charge this job or escalate a redelivery that should replay.
+    const replay = budget !== null && (await budget.chargedByThisJob());
     if (budget !== null && !replay && unexplainedQueueAbsence(st, classification)) {
       if (await budget.exhausted().catch(() => true)) {
         return { landedVerdict: "waiting", landedDetail: "absent from the merge queue with no failed merge group, and the recovery budget is exhausted" };
