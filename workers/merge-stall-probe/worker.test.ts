@@ -323,3 +323,34 @@ test("loadMergeProtocolChecked: a MALFORMED descriptor is unreadable (null), nev
   }
   _clearMergeProtocolCache();
 });
+
+async function runWithMarker(st: PrState, marker: string | null): Promise<Record<string, unknown>> {
+  const handler = makeHandler({
+    readState: () => Promise.resolve(st),
+    readProtocol: () => Promise.resolve(MERGIFY),
+    isUpdatePending: () => false,
+    now: () => 0,
+  });
+  const job: any = { variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1, mergeStallRounds: 0, mergeStallMax: 3 } };
+  const app: any = {
+    log: noopLog(),
+    data: { table: () => ({ find: () => Promise.resolve(marker === null ? [] : [{ pr_key: "o/r#1", fresh_head_run_head: marker }]) }) },
+  };
+  return (await handler(job, app)) as Record<string, unknown>;
+}
+
+test("merge-stall-probe: a draft that is a pending app-owned toggle on this head defers as `waiting` (PR #1480 review)", async () => {
+  for (const marker of ["toggle-converted:abc@2", "toggle-pending:abc@2"]) {
+    const out = await runWithMarker(state({ isDraft: true, mergeStateStatus: "DRAFT" }), marker);
+    assertEquals(out.mergeState, "waiting");
+    // Still charged a stall round, so the deferral is bounded by mergeStallMax.
+    assertEquals(out.stallRoundsNext, 1);
+  }
+});
+
+test("merge-stall-probe: a draft with no toggle marker (or one for another head) still escalates as `draft`", async () => {
+  for (const marker of [null, "abc", "toggle-converted:old@2"]) {
+    const out = await runWithMarker(state({ isDraft: true, mergeStateStatus: "DRAFT" }), marker);
+    assertEquals(out.mergeState, "draft");
+  }
+});

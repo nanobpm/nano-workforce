@@ -24,7 +24,7 @@ import { replayableSkewRoute, routedRow } from "../../app/mergeGroupSkew.ts";
 import { loadMergeProtocolChecked, type MergeProtocol } from "../../app/mergeProtocol.ts";
 import { claimMergeWorkLock, commitMergeWork } from "../../app/repoLockStore.ts";
 import { isoDurationToMs } from "../../app/reviewWait.ts";
-import { mergeLaneDecisionForPr } from "../../app/service.ts";
+import { mergeLaneDecisionForPr, parseTogglePending } from "../../app/service.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
 // Input typed off the model data envelope (`MergeStallProbeIn` in merge-loop.bpmn) — ADR 0040.
@@ -263,6 +263,24 @@ export function makeHandler(deps: StallProbeDeps): AppJobHandler<In, Out> {
       .catch(() => []);
     skewOverride = replayableSkewRoute(rows, st.headRefOid, "the base branch", String(job.jobKey));
     if (skewOverride !== null) mergeState = "blocked";
+  }
+
+  // PR #1480 review: an app-owned draft toggle (fresh-head-run nudge) stranded in draft on THIS head
+  // reads as `draft`, which would escalate and move the row off `waiting_merge` — the only status whose
+  // poll restores the toggle. Defer it as `waiting` instead: the bounded re-poll still charges a stall
+  // round, so a draft that never restores (or is really a human hold) escalates once the budget is spent.
+  if (mergeState === "draft" && st.headRefOid) {
+    const rows = await Promise.resolve()
+      .then(() => app.data.table<{ pr_key: string; fresh_head_run_head: string | null }>("pull_requests", "pr_key").find({ pr_key: job.variables.prKey }))
+      .catch(() => []);
+    const marker = parseTogglePending(rows[0]?.fresh_head_run_head ?? null);
+    if (marker !== null && marker.head === st.headRefOid) {
+      app.log.info("merge-stall-probe: draft is a pending app-owned toggle — deferring escalation for its restore", {
+        prKey: job.variables.prKey,
+        head: st.headRefOid,
+      });
+      mergeState = "waiting";
+    }
   }
 
   let updatePending = false;
