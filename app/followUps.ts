@@ -116,15 +116,19 @@ export function filedBeforeMerge(createdAt: string | null | undefined, mergedAt:
  *  records the replaced run's PR in `followup_prior_runs`; the live `feature_runs` row names the newest
  *  run's PR (null before it opens one). Any key other than `prKey` means the branch was reused. A
  *  restart of a run that never opened a PR leaves no prior-run row, so `feature_runs.restarts` (bumped on
- *  every re-seed) is the PR-independent evidence. */
+ *  every re-seed; pre-upgrade rows are seeded as unknown = 1) is the PR-independent evidence. Returns
+ *  true unless ONE unrestarted feature run whose PR is `prKey` proves a single incarnation. */
 export function parentHasOtherIncarnation(db: { all: (sql: string, params?: unknown[]) => unknown[] }, parentRef: string, prKey: string): boolean {
   const prior = db.all("SELECT 1 FROM followup_prior_runs WHERE feature_key = ? COLLATE NOCASE AND pr_key <> ? COLLATE NOCASE LIMIT 1", [parentRef, prKey]);
   if (prior.length > 0) return true;
-  const live = db.all(
-    "SELECT 1 FROM feature_runs WHERE feature_key = ? COLLATE NOCASE AND (restarts > 0 OR pr_key IS NULL OR pr_key = '' OR pr_key <> ? COLLATE NOCASE) LIMIT 1",
+  // Fail closed on ABSENT evidence too (PR #1546 review): only a single-issue `feature_runs` row can
+  // prove one incarnation. A parent with no such row (an epic, whose re-plan deletes and reuses slice
+  // task ids/branches with no run history, or an unknown parent) cannot prove the branch names one run.
+  const proven = db.all(
+    "SELECT 1 FROM feature_runs WHERE feature_key = ? COLLATE NOCASE AND restarts = 0 AND pr_key = ? COLLATE NOCASE LIMIT 1",
     [parentRef, prKey],
   );
-  return live.length > 0;
+  return proven.length === 0;
 }
 
 // ── Persistence ────────────────────────────────────────────────────────────────────────────────

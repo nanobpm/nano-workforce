@@ -7,6 +7,10 @@
 -- Mirrored through the `delivery_units` aggregate so the `feature_runs__units` compat VIEW stays
 -- row-for-row equal to `feature_runs` (ADR 0006, parity-tested in app/deliveryUnit.test.ts): the
 -- Feature sync triggers and VIEW (latest: 214) are re-created verbatim plus `restarts`.
+--
+-- Rows that existed before this migration have UNKNOWN restart history (a pre-upgrade restart left no
+-- counter), so they are seeded as restarted (1) — fail closed — AFTER the triggers exist so the
+-- `delivery_units` mirror is updated in the same pass. Only runs created after the upgrade start at 0.
 
 ALTER TABLE feature_runs ADD COLUMN restarts INTEGER NOT NULL DEFAULT 0;
 
@@ -62,3 +66,5 @@ SELECT
   du.list_bucket AS list_bucket
 FROM delivery_units du
 WHERE du.kind = 'feature';
+
+UPDATE feature_runs SET restarts = 1;

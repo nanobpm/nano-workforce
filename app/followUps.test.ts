@@ -727,6 +727,7 @@ test("#1259 a branch-matched issue already harvested under another PR is never r
     await seedMergedPr(data, 8);
     setFollowUpPolicy(data, "o/r#7", "off");
     setFollowUpPolicy(data, "o/r#8", "dispatch");
+    await seedFeature(data, 1, 7);
     const marker = "<!-- nwf:followup parent=o/r#1 branch=feat/issue-1 run=issue-1 -->";
     const fake = fakeGithub({ body: "Closes #1", provenance: [{ number: 12, body: marker }] });
     const { deps: d, started } = deps(fake);
@@ -741,6 +742,7 @@ test("#1519 a branch-matched follow-up filed AFTER the PR merged belongs to a ne
   await withData(async (data) => {
     await seedMergedPr(data, 7);
     setFollowUpPolicy(data, "o/r#7", "dispatch");
+    await seedFeature(data, 1, 7);
     const marker = "<!-- nwf:followup parent=o/r#1 branch=feat/issue-1 run=issue-1 -->";
     // #12 was filed by the older run (before the merge); #13 by a restarted run after it merged.
     const fake = fakeGithub({
@@ -816,6 +818,35 @@ test("#1519 review: a restart of a run that never opened a PR still makes a late
     await recordPriorRunPr(data, { feature_key: "o/r#1", pr_key: null, base_branch: "epic/x", converge: 1, auto_merge: 0 });
     assertEquals(data.source().db.all("SELECT 1 FROM followup_prior_runs").length, 0);
     data.source().db.run("UPDATE feature_runs SET pr_key = 'o/r#8' WHERE feature_key = 'o/r#1'");
+    await seedMergedPr(data, 8);
+    setFollowUpPolicy(data, "o/r#8", "dispatch");
+    const marker = "<!-- nwf:followup parent=o/r#1 branch=feat/issue-1 run=issue-1 -->";
+    const fake = fakeGithub({ body: "Closes #1", mergedAt: "2026-12-16T09:00:00Z", provenance: [{ number: 12, body: marker, createdAt: "2026-12-15T08:00:00Z" }] });
+    const { deps: d, started } = deps(fake);
+    await pollFollowUps(data, d);
+    assertEquals(followUpsForPr(data, "o/r#8"), []);
+    assertEquals(started, []);
+  });
+});
+
+test("#1519 review: a branch match with no proving feature run (epic re-plan / unknown parent) fails closed", async () => {
+  await withData(async (data) => {
+    // An epic re-plan reuses slice task ids and branches with no feature-run history.
+    await seedMergedPr(data, 8);
+    setFollowUpPolicy(data, "o/r#8", "dispatch");
+    const marker = "<!-- nwf:followup parent=o/r#1 branch=feat/issue-1 run=issue-1 -->";
+    const fake = fakeGithub({ body: "Closes #1", mergedAt: "2026-12-16T09:00:00Z", provenance: [{ number: 12, body: marker, createdAt: "2026-12-15T08:00:00Z" }] });
+    const { deps: d, started } = deps(fake);
+    await pollFollowUps(data, d);
+    assertEquals(followUpsForPr(data, "o/r#8"), []);
+    assertEquals(started, []);
+  });
+});
+
+test("#1519 review: a feature run with unknown (pre-upgrade) restart history fails closed", async () => {
+  await withData(async (data) => {
+    await seedFeature(data, 1, 8);
+    data.source().db.run("UPDATE feature_runs SET restarts = 1 WHERE feature_key = 'o/r#1'");
     await seedMergedPr(data, 8);
     setFollowUpPolicy(data, "o/r#8", "dispatch");
     const marker = "<!-- nwf:followup parent=o/r#1 branch=feat/issue-1 run=issue-1 -->";
