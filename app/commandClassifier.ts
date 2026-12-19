@@ -1,0 +1,529 @@
+// Deterministic, bounded, non-executing classifier for foreground Bash invocations (issue #1554,
+// part of the compute-cost epic #1551).
+//
+// Input: the raw command string an agent ran. Output: three FIXED enums (family, kind, scope) plus
+// a closed-set `reason`. The classifier never executes anything, never consults the filesystem or
+// environment, and never returns any substring of its input — every output value is a literal drawn
+// from the enums below, so a classification is safe to store, log or put into a prompt. Raw
+// arguments, paths, environment values and tool output must NOT be persisted alongside it.
+//
+// Mixed pipelines/compound workloads: trivial helpers (`cd`, `grep`, `head`, `tee`, …) are ignored;
+// if more than one substantive command remains the whole invocation is `compound`, so its cost is
+// never charged in full to each component.
+
+export const COMMAND_FAMILIES = [
+  "cargo",
+  "npm",
+  "node",
+  "typescript",
+  "jvm",
+  "d",
+  "verification",
+  "git",
+  "gh",
+  "other",
+  "compound",
+  "unknown",
+] as const;
+export type CommandFamily = (typeof COMMAND_FAMILIES)[number];
+
+export const COMMAND_KINDS = [
+  "build",
+  "test",
+  "check",
+  "lint",
+  "format",
+  "install",
+  "run",
+  "vcs-read",
+  "vcs-write",
+  "query",
+  "other",
+  "compound",
+  "unknown",
+] as const;
+export type CommandKind = (typeof COMMAND_KINDS)[number];
+
+export const COMMAND_SCOPES = ["workspace", "package", "targeted", "unknown"] as const;
+export type CommandScope = (typeof COMMAND_SCOPES)[number];
+
+export const CLASSIFY_REASONS = ["ok", "empty", "too-long", "malformed", "too-many-commands", "compound"] as const;
+export type ClassifyReason = (typeof CLASSIFY_REASONS)[number];
+
+export interface CommandClassification {
+  family: CommandFamily;
+  kind: CommandKind;
+  scope: CommandScope;
+  reason: ClassifyReason;
+}
+
+/** Inputs longer than this are not parsed at all. */
+export const MAX_COMMAND_LENGTH = 8192;
+/** Max number of simple commands (pipeline/list members) considered. */
+export const MAX_SEGMENTS = 32;
+/** Max tokens per simple command considered. */
+export const MAX_TOKENS = 256;
+
+function result(
+  family: CommandFamily,
+  kind: CommandKind,
+  scope: CommandScope,
+  reason: ClassifyReason,
+): CommandClassification {
+  return { family, kind, scope, reason };
+}
+
+const UNKNOWN = (reason: ClassifyReason): CommandClassification => result("unknown", "unknown", "unknown", reason);
+
+/**
+ * Split a command line into simple commands (tokens arrays), honouring single/double quotes and
+ * backslash escapes. Returns null when malformed (unterminated quote, subshell/substitution) or
+ * when a bound is exceeded ("too-many").
+ */
+function tokenize(input: string): string[][] | "malformed" | "too-many" {
+  const segments: string[][] = [];
+  let cur: string[] = [];
+  let tok = "";
+  let inTok = false;
+  let quote: "'" | '"' | null = null;
+  const endTok = (): boolean => {
+    if (inTok) {
+      cur.push(tok);
+      tok = "";
+      inTok = false;
+      if (cur.length > MAX_TOKENS) return false;
+    }
+    return true;
+  };
+  const endSeg = (): boolean => {
+    if (!endTok()) return false;
+    if (cur.length > 0) {
+      segments.push(cur);
+      cur = [];
+      if (segments.length > MAX_SEGMENTS) return false;
+    }
+    return true;
+  };
+  for (let i = 0; i < input.length; i++) {
+    const c = input[i];
+    if (quote === "'") {
+      if (c === "'") quote = null;
+      else tok += c;
+      continue;
+    }
+    if (quote === '"') {
+      if (c === '"') quote = null;
+      else if (c === "\\" && i + 1 < input.length) tok += input[++i];
+      else if (c === "`" || (c === "$" && input[i + 1] === "(")) return "malformed";
+      else tok += c;
+      continue;
+    }
+    if (c === "'" || c === '"') {
+      quote = c;
+      inTok = true;
+      continue;
+    }
+    if (c === "\\") {
+      if (i + 1 < input.length) {
+        const n = input[++i];
+        if (n !== "\n") {
+          tok += n;
+          inTok = true;
+        }
+      }
+      continue;
+    }
+    if (c === "`" || c === "(" || c === ")" || c === "{" || c === "}") {
+      // Subshells, command substitution and brace groups are out of scope for a bounded classifier.
+      if ((c === "{" || c === "}") && inTok) {
+        tok += c; // e.g. a glob `{a,b}` or `${VAR}` inside a word
+        continue;
+      }
+      return "malformed";
+    }
+    if (c === "|" || c === ";" || c === "&" || c === "\n") {
+      if (c === "&" && (input[i + 1] === ">" || input[i - 1] === ">")) {
+        // redirection like `&>file` or `2>&1`: treat as part of a word
+        tok += c;
+        inTok = true;
+        continue;
+      }
+      if (!endSeg()) return "too-many";
+      if ((c === "|" || c === "&") && input[i + 1] === c) i++;
+      continue;
+    }
+    if (c === " " || c === "\t" || c === "\r") {
+      if (!endTok()) return "too-many";
+      continue;
+    }
+    if (c === "#" && !inTok) {
+      // comment to end of line
+      while (i + 1 < input.length && input[i + 1] !== "\n") i++;
+      continue;
+    }
+    tok += c;
+    inTok = true;
+  }
+  if (quote !== null) return "malformed";
+  if (!endSeg()) return "too-many";
+  return segments;
+}
+
+const ENV_ASSIGN = /^[A-Za-z_][A-Za-z0-9_]*=/;
+const REDIRECT = /^\d*(?:>>?|<|&>|>&)/;
+/** Wrapper commands whose real command follows (after their own flags). */
+const WRAPPERS = new Set(["env", "time", "nice", "nohup", "command", "exec", "stdbuf", "timeout", "sudo"]);
+/** Helper commands that carry no workload of their own in a pipeline/list. */
+const TRIVIAL = new Set([
+  "cd",
+  "pushd",
+  "popd",
+  "export",
+  "set",
+  "true",
+  "false",
+  ":",
+  "echo",
+  "printf",
+  "cat",
+  "head",
+  "tail",
+  "grep",
+  "egrep",
+  "rg",
+  "tee",
+  "sort",
+  "uniq",
+  "wc",
+  "sed",
+  "awk",
+  "tr",
+  "cut",
+  "less",
+  "more",
+  "jq",
+  "column",
+  "test",
+  "[",
+  "sleep",
+  "pwd",
+  "ls",
+  "mkdir",
+]);
+
+function basename(word: string): string {
+  const i = word.lastIndexOf("/");
+  return i >= 0 ? word.slice(i + 1) : word;
+}
+
+/** Strip env-assignment prefixes, redirections and wrappers; returns remaining argv. */
+function normalize(seg: string[]): string[] {
+  let argv = seg.filter((t) => !REDIRECT.test(t));
+  for (let guard = 0; guard < 8 && argv.length > 0; guard++) {
+    let i = 0;
+    while (i < argv.length && ENV_ASSIGN.test(argv[i])) i++;
+    argv = argv.slice(i);
+    if (argv.length === 0) break;
+    const head = basename(argv[0]);
+    if (!WRAPPERS.has(head)) break;
+    let j = 1;
+    // skip wrapper options (and a timeout duration)
+    while (j < argv.length && (argv[j].startsWith("-") || ENV_ASSIGN.test(argv[j]))) {
+      // options that take a separate value (`env -u NAME`, `timeout -s SIG`, `nice -n 5`)
+      if (/^-[uCSsnk]$/.test(argv[j]) && j + 1 < argv.length) j++;
+      j++;
+    }
+    if (head === "timeout" && j < argv.length && /^\d/.test(argv[j])) j++;
+    argv = argv.slice(j);
+  }
+  return argv;
+}
+
+interface Partial {
+  family: CommandFamily;
+  kind: CommandKind;
+  scope: CommandScope;
+}
+
+const has = (args: string[], ...flags: string[]): boolean =>
+  args.some((a) => flags.some((f) => a === f || a.startsWith(`${f}=`)));
+const positionals = (args: string[]): string[] => args.filter((a) => !a.startsWith("-"));
+
+function cargo(args: string[]): Partial {
+  const rest = [...args];
+  while (rest.length > 0 && rest[0].startsWith("-")) {
+    const f = rest.shift() ?? "";
+    if ((f === "-C" || f === "--manifest-path" || f === "--config" || f === "-Z") && rest.length > 0) rest.shift();
+  }
+  if (rest.length > 0 && rest[0].startsWith("+")) rest.shift(); // toolchain
+  const sub = rest.shift() ?? "";
+  const kinds: Record<string, CommandKind> = {
+    build: "build",
+    b: "build",
+    test: "test",
+    t: "test",
+    nextest: "test",
+    check: "check",
+    c: "check",
+    clippy: "lint",
+    fmt: "format",
+    run: "run",
+    r: "run",
+    bench: "test",
+    doc: "build",
+    install: "install",
+    fetch: "install",
+    update: "install",
+    metadata: "query",
+    tree: "query",
+  };
+  const kind = kinds[sub] ?? (sub === "" ? "unknown" : "other");
+  let scope: CommandScope;
+  if (has(rest, "-p", "--package")) scope = "package";
+  else if (has(rest, "--workspace", "--all")) scope = "workspace";
+  else if (kind === "test" && (has(rest, "--test", "--lib", "--bin") || positionals(rest).length > 0)) scope = "targeted";
+  else scope = kind === "query" || kind === "other" || kind === "unknown" ? "unknown" : "workspace";
+  return { family: "cargo", kind, scope };
+}
+
+function npmLike(args: string[]): Partial {
+  const pkg = has(args, "-w", "--workspace", "--filter", "-F", "--prefix", "-C", "--dir", "--cwd");
+  const all = has(args, "--workspaces", "-ws", "-r", "--recursive");
+  const rest = [...args];
+  while (rest.length > 0 && rest[0].startsWith("-")) {
+    const f = rest.shift() ?? "";
+    if (/^(-w|--workspace|--filter|-F|--prefix|-C|--dir|--cwd)$/.test(f) && rest.length > 0) rest.shift();
+  }
+  let sub = rest.shift() ?? "";
+  if ((sub === "run" || sub === "run-script") && rest.length > 0) sub = rest.shift() ?? "";
+  const direct: Record<string, CommandKind> = {
+    ci: "install",
+    install: "install",
+    i: "install",
+    add: "install",
+    update: "install",
+    test: "test",
+    t: "test",
+    ls: "query",
+    list: "query",
+    view: "query",
+    outdated: "query",
+  };
+  let kind: CommandKind = direct[sub] ?? "unknown";
+  if (kind === "unknown") {
+    // Script names are user-derived: map by well-known prefix only, never echo the name.
+    if (/^(test|e2e)(?::|$)/.test(sub)) kind = "test";
+    else if (/^(build|compile|bundle)(?::|$)/.test(sub)) kind = "build";
+    else if (/^(lint|biome)(?::|$)/.test(sub)) kind = "lint";
+    else if (/^(typecheck|tsc|check|gen:check|layout:check)(?::|$)/.test(sub)) kind = "check";
+    else if (/^(fmt|format)(?::|$)/.test(sub)) kind = "format";
+    else if (/^(start|dev|serve|exec|x|dlx)$/.test(sub)) kind = "run";
+    else if (sub !== "") kind = "other";
+  }
+  let scope: CommandScope;
+  if (pkg) scope = "package";
+  else if (all) scope = "workspace";
+  else if (kind === "test" && rest.some((a) => a !== "--" && !a.startsWith("-"))) scope = "targeted";
+  else if (kind === "query" || kind === "other" || kind === "unknown") scope = "unknown";
+  else scope = "workspace";
+  return { family: "npm", kind, scope };
+}
+
+function node(args: string[]): Partial {
+  const files = positionals(args);
+  if (has(args, "--test")) return { family: "node", kind: "test", scope: files.length > 0 ? "targeted" : "workspace" };
+  if (has(args, "-e", "--eval", "-p", "--print")) return { family: "node", kind: "run", scope: "unknown" };
+  if (files.length === 0) return { family: "node", kind: "unknown", scope: "unknown" };
+  return { family: "node", kind: "run", scope: "targeted" };
+}
+
+function typescript(args: string[]): Partial {
+  if (has(args, "-p", "--project")) return { family: "typescript", kind: "check", scope: "package" };
+  if (has(args, "-b", "--build")) return { family: "typescript", kind: "build", scope: "workspace" };
+  const kind: CommandKind = has(args, "--noEmit") ? "check" : "build";
+  return { family: "typescript", kind, scope: positionals(args).length > 0 ? "targeted" : "workspace" };
+}
+
+function maven(args: string[]): Partial {
+  const goals = positionals(args.filter((a) => !a.startsWith("-D")));
+  const any = (re: RegExp): boolean => goals.some((goal) => re.test(goal));
+  let kind: CommandKind = "other";
+  if (any(/^(verify|install|integration-test|test)$/)) kind = "test";
+  else if (any(/^(compile|test-compile|package)$/)) kind = "build";
+  else if (any(/^(spotless|checkstyle|license)/)) kind = "lint";
+  else if (any(/^dependency:/)) kind = "query";
+  else if (goals.length === 0) kind = "unknown";
+  let scope: CommandScope = "workspace";
+  if (args.some((a) => /^-Dtest=|^-Dit\.test=/.test(a))) scope = "targeted";
+  else if (has(args, "-pl", "--projects", "-f", "--file")) scope = "package";
+  else if (kind === "query" || kind === "other" || kind === "unknown") scope = "unknown";
+  return { family: "jvm", kind, scope };
+}
+
+function gradle(args: string[]): Partial {
+  const tasks = positionals(args);
+  const names = tasks.map((t) => t.slice(t.lastIndexOf(":") + 1));
+  let kind: CommandKind = tasks.length === 0 ? "unknown" : "other";
+  if (names.some((n) => /^(test|check|integrationTest)$/.test(n))) kind = "test";
+  else if (names.some((n) => /^(build|assemble|compile\w*|jar)$/.test(n))) kind = "build";
+  else if (names.some((n) => /^spotless/.test(n))) kind = "format";
+  else if (names.some((n) => /^dependencies$/.test(n))) kind = "query";
+  let scope: CommandScope;
+  if (has(args, "--tests")) scope = "targeted";
+  else if (tasks.some((t) => t.lastIndexOf(":") > 0) || has(args, "-p", "--project-dir")) scope = "package";
+  else scope = kind === "query" || kind === "other" || kind === "unknown" ? "unknown" : "workspace";
+  return { family: "jvm", kind, scope };
+}
+
+function dlang(head: string, args: string[]): Partial {
+  if (head === "dub") {
+    const rest = positionals(args);
+    const sub = rest[0] ?? "";
+    const kinds: Record<string, CommandKind> = {
+      build: "build",
+      test: "test",
+      run: "run",
+      lint: "lint",
+      fetch: "install",
+      upgrade: "install",
+      describe: "query",
+    };
+    const kind = kinds[sub] ?? (sub === "" ? "build" : "other");
+    let scope: CommandScope = "workspace";
+    if (has(args, "--root") || (rest.length > 1 && sub !== "run")) scope = "package";
+    if (kind === "query" || kind === "other") scope = "unknown";
+    return { family: "d", kind, scope };
+  }
+  // compilers: dmd / ldc2 / ldmd2 / gdc / rdmd
+  const kind: CommandKind = has(args, "-unittest") ? "test" : head === "rdmd" ? "run" : "build";
+  return { family: "d", kind, scope: positionals(args).length > 0 ? "targeted" : "unknown" };
+}
+
+function verification(head: string, args: string[]): Partial {
+  const lint = new Set(["eslint", "biome", "clippy", "ruff", "shellcheck", "actionlint", "golangci-lint"]);
+  const fmt = new Set(["prettier", "rustfmt", "gofmt", "dfmt"]);
+  const test = new Set(["jest", "vitest", "mocha", "pytest", "playwright"]);
+  let kind: CommandKind = "check";
+  if (lint.has(head)) kind = head === "biome" && args[0] === "format" ? "format" : "lint";
+  else if (fmt.has(head)) kind = "format";
+  else if (test.has(head)) kind = "test";
+  const targets = positionals(args.slice(head === "biome" || head === "playwright" ? 1 : 0)).filter((a) => a !== ".");
+  return { family: "verification", kind, scope: targets.length > 0 ? "targeted" : "workspace" };
+}
+
+function git(args: string[]): Partial {
+  const rest = [...args];
+  while (rest.length > 0 && rest[0].startsWith("-")) {
+    const f = rest.shift() ?? "";
+    if ((f === "-C" || f === "-c" || f === "--git-dir" || f === "--work-tree") && rest.length > 0) rest.shift();
+  }
+  const sub = rest[0] ?? "";
+  const reads = new Set(["status", "log", "diff", "show", "ls-files", "ls-remote", "rev-parse", "blame", "grep", "describe", "shortlog", "cat-file", "branch", "remote", "config", "merge-base", "reflog", "worktree", "stash", "tag"]);
+  const writes = new Set(["commit", "push", "add", "rm", "mv", "checkout", "switch", "restore", "reset", "rebase", "merge", "cherry-pick", "revert", "fetch", "clone", "pull", "am", "apply", "clean", "init", "gc"]);
+  const kind: CommandKind = writes.has(sub) ? "vcs-write" : reads.has(sub) ? "vcs-read" : sub === "" ? "unknown" : "other";
+  const scope: CommandScope = rest.length > 1 && (kind === "vcs-read" || sub === "add") ? "targeted" : "workspace";
+  return { family: "git", kind, scope: kind === "other" || kind === "unknown" ? "unknown" : scope };
+}
+
+function gh(args: string[]): Partial {
+  const p = positionals(args);
+  const group = p[0] ?? "";
+  const verb = p[1] ?? "";
+  let kind: CommandKind = "query";
+  if (group === "api") kind = has(args, "-X", "--method", "-f", "-F", "--field", "--raw-field", "--input") ? "vcs-write" : "query";
+  else if (/^(create|edit|comment|merge|close|reopen|ready|review|delete|rerun|cancel|run|lock|unlock|transfer)$/.test(verb)) kind = "vcs-write";
+  else if (group === "") kind = "unknown";
+  return { family: "gh", kind, scope: "unknown" };
+}
+
+function classifyArgv(argv: string[]): Partial {
+  const head = basename(argv[0]);
+  const args = argv.slice(1);
+  switch (head) {
+    case "cargo":
+      return cargo(args);
+    case "rustc":
+      return { family: "cargo", kind: "build", scope: "targeted" };
+    case "npm":
+    case "pnpm":
+    case "yarn":
+    case "bun":
+      return npmLike(args);
+    case "npx":
+      // `npx tsc …` → classify the tool itself
+      return args.length > 0 ? classifyArgv(args.filter((a, i) => i > 0 || !a.startsWith("-"))) : { family: "npm", kind: "run", scope: "unknown" };
+    case "node":
+    case "tsx":
+    case "ts-node":
+    case "deno":
+      return node(args);
+    case "tsc":
+    case "vue-tsc":
+      return typescript(args);
+    case "mvn":
+    case "mvnw":
+      return maven(args);
+    case "gradle":
+    case "gradlew":
+      return gradle(args);
+    case "java":
+    case "javac":
+    case "kotlinc":
+      return { family: "jvm", kind: head === "java" ? "run" : "build", scope: "targeted" };
+    case "dub":
+    case "dmd":
+    case "ldc2":
+    case "ldmd2":
+    case "gdc":
+    case "rdmd":
+      return dlang(head, args);
+    case "eslint":
+    case "biome":
+    case "prettier":
+    case "rustfmt":
+    case "gofmt":
+    case "dfmt":
+    case "ruff":
+    case "shellcheck":
+    case "actionlint":
+    case "golangci-lint":
+    case "jest":
+    case "vitest":
+    case "mocha":
+    case "pytest":
+    case "playwright":
+      return verification(head, args);
+    case "git":
+      return git(args);
+    case "gh":
+      return gh(args);
+    default:
+      return { family: "other", kind: "other", scope: "unknown" };
+  }
+}
+
+/**
+ * Classify one Bash invocation. Pure, bounded (O(MAX_COMMAND_LENGTH)) and never throws; the result
+ * contains only enum literals — never any part of `command`.
+ */
+export function classifyCommand(command: unknown): CommandClassification {
+  if (typeof command !== "string") return UNKNOWN("malformed");
+  if (command.length > MAX_COMMAND_LENGTH) return UNKNOWN("too-long");
+  if (command.trim() === "") return UNKNOWN("empty");
+  const segs = tokenize(command);
+  if (segs === "malformed") return UNKNOWN("malformed");
+  if (segs === "too-many") return UNKNOWN("too-many-commands");
+  const substantive: Partial[] = [];
+  for (const seg of segs) {
+    const argv = normalize(seg);
+    if (argv.length === 0) continue;
+    if (TRIVIAL.has(basename(argv[0]))) continue;
+    substantive.push(classifyArgv(argv));
+  }
+  if (substantive.length === 0) return segs.length === 0 ? UNKNOWN("empty") : result("other", "other", "unknown", "ok");
+  if (substantive.length === 1) {
+    const [only] = substantive;
+    return result(only.family, only.kind, only.scope, "ok");
+  }
+  return result("compound", "compound", "unknown", "compound");
+}
