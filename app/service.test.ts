@@ -2644,7 +2644,7 @@ function withGithubHead(headRef: string, baseRef: string, run: () => Promise<voi
     void url;
     return Promise.resolve(
       new Response(
-        JSON.stringify({ title: "PR title", body: "", head: { ref: headRef, sha: "HEADSHA", repo: { full_name: headRepo } }, base: { ref: baseRef }, maintainer_can_modify: maintainerCanModify }),
+        JSON.stringify({ title: "PR title", body: "", head: { ref: headRef, sha: "HEADSHA", repo: { full_name: headRepo, default_branch: "main" } }, base: { ref: baseRef }, maintainer_can_modify: maintainerCanModify }),
         { status: 200, headers: { "content-type": "application/json" } },
       ),
     );
@@ -4099,7 +4099,7 @@ test("adoptUnmanagedPr rejects a cross-repo (fork) PR and keeps it listed (#1223
     }
     // Issue #1441: a fork whose author allows maintainer edits IS adoptable (its workspace clones the fork).
     const pushable = adoptFixture(null);
-    await adoptUnmanagedPr(pushable.data, pushable.engine, pushable.parsed, undefined, async () => ({ headRef: "patch-1", headRepo: "someone/repo", maintainerCanModify: true }));
+    await adoptUnmanagedPr(pushable.data, pushable.engine, pushable.parsed, undefined, async () => ({ headRef: "patch-1", headRepo: "someone/repo", headDefaultBranch: "main", maintainerCanModify: true }));
     assertEquals(pushable.calls(), 1, "a pushable fork is adopted");
     const same = adoptFixture(null);
     await adoptUnmanagedPr(same.data, same.engine, same.parsed, undefined, async () => ({ headRef: "x", headRepo: "OWNER/Repo" }));

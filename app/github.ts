@@ -2650,19 +2650,26 @@ export async function fetchPrHead(
   number: number | string,
   token: string,
   opts: { timeoutMs?: number; signal?: AbortSignal } = {},
-): Promise<{ headRef: string | null; headSha: string | null; baseRef: string | null; headRepo: string | null; maintainerCanModify?: boolean } | null> {
+): Promise<{ headRef: string | null; headSha: string | null; baseRef: string | null; headRepo: string | null; headDefaultBranch: string | null; maintainerCanModify?: boolean } | null> {
   // `timeoutMs` (optional; 0/absent = unbounded, the historical behaviour) bounds BOTH transports —
   // the gh subprocess, and the token-mode request INCLUDING its body read (one AbortSignal) — so an
   // awaited caller on the poll loop (Adopt's fork preflight, #1223) can never stall on a hung read.
   const timeoutMs = opts.timeoutMs ?? 0;
+  // Both transports read the SAME REST pull object, so the head repository's `default_branch` (which
+  // `gh pr view --json` cannot surface) reaches the fork classifier on either path (issue #1441).
+  type PullHead = { head?: { ref?: string | null; sha?: string | null; repo?: { full_name?: string | null; default_branch?: string | null } | null }; base?: { ref?: string | null }; maintainer_can_modify?: boolean | null };
+  const parse = (j: PullHead) => ({
+    headRef: j.head?.ref ?? null,
+    headSha: j.head?.sha ?? null,
+    baseRef: j.base?.ref ?? null,
+    headRepo: j.head?.repo?.full_name ?? null,
+    headDefaultBranch: j.head?.repo?.default_branch ?? null,
+    maintainerCanModify: j.maintainer_can_modify === true,
+  });
   if (await useGh()) {
-    const out = await runGh(["pr", "view", String(number), "--repo", repo, "--json", "headRefName,headRefOid,baseRefName,headRepository,headRepositoryOwner,maintainerCanModify"], { site: "github.fetch-pr-head", timeoutMs, ...(opts.signal ? { signal: opts.signal } : {}) });
+    const out = await runGh(["api", `repos/${repo}/pulls/${number}`, "-H", "Accept: application/vnd.github+json"], { site: "github.fetch-pr-head", timeoutMs, ...(opts.signal ? { signal: opts.signal } : {}) });
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
-    const j = JSON.parse(out) as { headRefName?: string | null; headRefOid?: string | null; baseRefName?: string | null; headRepository?: { name?: string | null } | null; headRepositoryOwner?: { login?: string | null } | null; maintainerCanModify?: boolean | null };
-    const owner = j.headRepositoryOwner?.login;
-    const name = j.headRepository?.name;
-    const headRepo = owner && name ? `${owner}/${name}` : null;
-    return { headRef: j.headRefName ?? null, headSha: j.headRefOid ?? null, baseRef: j.baseRefName ?? null, headRepo, maintainerCanModify: j.maintainerCanModify === true };
+    return parse(JSON.parse(out) as PullHead);
   }
   if (!token) return null;
   const r = await githubFetch(`https://api.github.com/repos/${repo}/pulls/${number}`, { site: "github.fetch-pr-head",
@@ -2671,8 +2678,7 @@ export async function fetchPrHead(
   });
   if (!r.ok) throw await githubHttpErrorFrom(r);
   // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
-  const j = (await r.json()) as { head?: { ref?: string | null; sha?: string | null; repo?: { full_name?: string | null } | null }; base?: { ref?: string | null }; maintainer_can_modify?: boolean | null };
-  return { headRef: j.head?.ref ?? null, headSha: j.head?.sha ?? null, baseRef: j.base?.ref ?? null, headRepo: j.head?.repo?.full_name ?? null, maintainerCanModify: j.maintainer_can_modify === true };
+  return parse((await r.json()) as PullHead);
 }
 
 /** The head commit SHA of `branch` on `repo`, read from the git-ref endpoint

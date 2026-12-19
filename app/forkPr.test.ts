@@ -8,7 +8,7 @@ beforeEach(() => resetForkCiCache());
 test("classifyPrHead: same-repo, pushable fork, read-only fork, vanished fork (#1441)", () => {
   assert.deepEqual(classifyPrHead("o/r", null), { kind: "same-repo" });
   assert.deepEqual(classifyPrHead("o/r", { headRef: "x", headRepo: "O/R" }), { kind: "same-repo" });
-  assert.deepEqual(classifyPrHead("o/r", { headRef: "x", headRepo: "c/r", maintainerCanModify: true }), { kind: "fork", headRepo: "c/r" });
+  assert.deepEqual(classifyPrHead("o/r", { headRef: "x", headRepo: "c/r", headDefaultBranch: "main", maintainerCanModify: true }), { kind: "fork", headRepo: "c/r" });
   assert.deepEqual(classifyPrHead("o/r", { headRef: "x", headRepo: "c/r" }), { kind: "fork-readonly", headRepo: "c/r" });
   assert.deepEqual(classifyPrHead("o/r", { headRef: "x", headRepo: null }), { kind: "fork-unresolvable" });
 });
@@ -22,7 +22,7 @@ test("classifyPrHead: a fork head named like its base branch is unservable even 
 });
 
 test("forkRefusal/workspaceRepoFor: only an unpushable or vanished fork is refused (#1441)", () => {
-  const fork = classifyPrHead("o/r", { headRef: "x", headRepo: "c/r", maintainerCanModify: true });
+  const fork = classifyPrHead("o/r", { headRef: "x", headRepo: "c/r", headDefaultBranch: "main", maintainerCanModify: true });
   assert.equal(forkRefusal("o/r", 1, fork, "adopted"), null);
   assert.equal(workspaceRepoFor("o/r", fork), "c/r");
   assert.equal(workspaceRepoFor("o/r", { kind: "same-repo" }), "o/r");
@@ -59,7 +59,7 @@ test("pollForkCiApprovals approves only fork PRs and caches same-repo heads (#14
       reads.push(`${repo}#${n}`);
       return n === 1
         ? { headRef: "x", headRepo: "o/r", headSha: "s1" }
-        : { headRef: "y", headRepo: "c/r", headSha: "s2", maintainerCanModify: true };
+        : { headRef: "y", headRepo: "c/r", headDefaultBranch: "main", headSha: "s2", maintainerCanModify: true };
     },
     listActionRequired: async (repo: string, sha: string) => {
       listed.push(`${repo}@${sha}`);
@@ -90,5 +90,17 @@ test("agent prompts never fetch from a bare URL: the git-fetch broker rejects UR
   for (const f of readdirSync(dir).filter((n) => n.endsWith(".md"))) {
     const text = readFileSync(new URL(f, dir), "utf8");
     assert.doesNotMatch(text, /git fetch\s+["']?(https?:|git@|ssh:)/, `${f} fetches from a bare URL`);
+  }
+});
+
+test("a fork head that is the fork's own default branch is unservable (harness default-branch guard)", () => {
+  const cls = classifyPrHead("o/r", { headRef: "main", baseRef: "release", headRepo: "c/r", headDefaultBranch: "main", maintainerCanModify: true });
+  assert.deepEqual(cls, { kind: "fork-same-branch", headRepo: "c/r" });
+  assert.match(String(forkRefusal("o/r", 1, cls, "adopted")), /default branch/);
+});
+
+test("a pushable fork with an unknown default branch fails closed", () => {
+  for (const headDefaultBranch of [null, undefined, ""]) {
+    assert.deepEqual(classifyPrHead("o/r", { headRef: "x", headRepo: "c/r", headDefaultBranch, maintainerCanModify: true }), { kind: "fork-unresolvable" });
   }
 });

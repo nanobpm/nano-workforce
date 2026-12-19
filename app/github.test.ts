@@ -1507,7 +1507,7 @@ test("fetchPrHead: REST maps head.repo.full_name to the fork's source repository
       return {
         status: 200,
         body: {
-          head: { ref: "feat/x", sha: "cafef00d", repo: { full_name: "fork-owner/repo" } },
+          head: { ref: "feat/x", sha: "cafef00d", repo: { full_name: "fork-owner/repo", default_branch: "trunk" } },
           base: { ref: "main" },
           maintainer_can_modify: true,
         },
@@ -1516,7 +1516,7 @@ test("fetchPrHead: REST maps head.repo.full_name to the fork's source repository
     () => fetchPrHead("base/repo", 789, "tok"),
   );
   // Issue #1441: `maintainer_can_modify` decides whether the loop can push fixes to the fork.
-  assertEquals(head, { headRef: "feat/x", headSha: "cafef00d", baseRef: "main", headRepo: "fork-owner/repo", maintainerCanModify: true });
+  assertEquals(head, { headRef: "feat/x", headSha: "cafef00d", baseRef: "main", headRepo: "fork-owner/repo", headDefaultBranch: "trunk", maintainerCanModify: true });
 });
 
 test("fetchPrHead: REST fails open to headRepo=null when the head repo is absent (deleted fork)", async () => {

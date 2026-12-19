@@ -23,6 +23,9 @@ export type PrHeadRefs = {
   headRef: string | null;
   headRepo: string | null;
   baseRef?: string | null;
+  /** The head repository's default branch. A pushable fork needs it known: the harness refuses a
+   * `branch.create` naming the clone's default branch, so an unknown value fails closed. */
+  headDefaultBranch?: string | null;
   maintainerCanModify?: boolean;
 };
 
@@ -35,8 +38,9 @@ export type PrHeadClass =
   | { kind: "fork-readonly"; headRepo: string }
   /** Head branch resolved but its repository did not (e.g. the fork was deleted). */
   | { kind: "fork-unresolvable" }
-  /** Fork head branch shares its name with the base branch (`contrib/r:main` → `o/r:main`): the
-   * harness's base-branch guard would cut a fallback work branch, so commits never reach the PR. */
+  /** Fork head branch is named like the base branch (`contrib/r:main` → `o/r:main`) or IS the fork's
+   * own default branch (`contrib/r:main` → `o/r:release`): the harness's base/default-branch guards
+   * would cut a fallback work branch, so commits never reach the PR. */
   | { kind: "fork-same-branch"; headRepo: string };
 
 /** Classify a PR's head against the base `repo` it was submitted on. A `null` read (transport down) is
@@ -46,9 +50,11 @@ export function classifyPrHead(repo: string, refs: PrHeadRefs | null): PrHeadCla
   if (!refs.headRepo) return { kind: "fork-unresolvable" };
   if (identityOf(refs.headRepo) === identityOf(repo)) return { kind: "same-repo" };
   if (refs.baseRef && refs.baseRef === refs.headRef) return { kind: "fork-same-branch", headRepo: refs.headRepo };
-  return refs.maintainerCanModify === true
-    ? { kind: "fork", headRepo: refs.headRepo }
-    : { kind: "fork-readonly", headRepo: refs.headRepo };
+  if (refs.headDefaultBranch === refs.headRef) return { kind: "fork-same-branch", headRepo: refs.headRepo };
+  if (refs.maintainerCanModify !== true) return { kind: "fork-readonly", headRepo: refs.headRepo };
+  // Fail closed: without the fork's default branch we cannot rule out the harness's default-branch guard.
+  if (!refs.headDefaultBranch) return { kind: "fork-unresolvable" };
+  return { kind: "fork", headRepo: refs.headRepo };
 }
 
 /** The repository the agent workspace clones and pushes to: the fork for a pushable fork PR, else the
@@ -61,13 +67,13 @@ export function workspaceRepoFor(repo: string, cls: PrHeadClass): string {
  * the loop can serve it. `verb` names the refused action ("adopted", "converged"). */
 export function forkRefusal(repo: string, number: number, cls: PrHeadClass, verb: string): string | null {
   if (cls.kind === "fork-unresolvable") {
-    return `${repo}#${number} head branch lives in an unresolvable fork (deleted?) — cross-repo (fork) PRs whose head repository is gone cannot be ${verb}`;
+    return `${repo}#${number} head branch lives in an unresolvable fork (deleted, or its default branch unreadable) — cross-repo (fork) PRs whose head repository can't be resolved cannot be ${verb}`;
   }
   if (cls.kind === "fork-readonly") {
     return `${repo}#${number} head branch lives in ${cls.headRepo}, and its author has not allowed maintainers to edit it — can't push to the contributor's fork, so the PR cannot be ${verb} (ask the author to enable "Allow edits by maintainers")`;
   }
   if (cls.kind === "fork-same-branch") {
-    return `${repo}#${number} head branch lives in ${cls.headRepo} under the same name as its base branch — the agent workspace can't push a fork head named like the base, so the PR cannot be ${verb} (ask the author to open it from a topic branch)`;
+    return `${repo}#${number} head branch lives in ${cls.headRepo} under the same name as its base branch or the fork's default branch — the agent workspace can't push a fork head named like either, so the PR cannot be ${verb} (ask the author to open it from a topic branch)`;
   }
   return null;
 }

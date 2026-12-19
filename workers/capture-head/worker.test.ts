@@ -119,7 +119,7 @@ test("capture-head: a fork PR (head in another repo, or unresolvable) is rejecte
 test("capture-head: a pushable fork PR clones and pushes to the FORK's head branch (#1441)", async () => {
   const handler = makeHandler({
     readHead: async () => "sha-1",
-    readRefs: async () => ({ headRef: "patch-1", baseRef: "main", headRepo: "contrib/r", maintainerCanModify: true }),
+    readRefs: async () => ({ headRef: "patch-1", baseRef: "main", headRepo: "contrib/r", headDefaultBranch: "main", maintainerCanModify: true }),
   });
   const out: Record<string, unknown> = { ...(await handler(job({ prKey: "o/r#1", repo: "o/r", prNumber: 1 }), {} as never)) };
   assertEquals(out["io.nanobpm.agentTask.repository.url"], "https://github.com/contrib/r.git", "the workspace clones the fork");
