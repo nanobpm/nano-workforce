@@ -1772,3 +1772,9 @@ test("parseProbe: match.includePrereleases parses (boolean or 'true'), absent by
   assertEquals(parseProbe({ ...base, match: { ...base.match, includePrereleases: true } }).match?.includePrereleases, true);
   assertEquals(parseProbe({ ...base, match: { ...base.match, includePrereleases: "true" } }).match?.includePrereleases, true);
 });
+
+test("cmpSemver: numeric prerelease ids beyond MAX_SAFE_INTEGER compare exactly (issue #1518 review)", () => {
+  assert(cmpSemver("1.0.0-9007199254740992", "1.0.0-9007199254740993") < 0);
+  assert(cmpSemver("1.0.0-rc.9007199254740993", "1.0.0-rc.9007199254740992") > 0);
+  assertEquals(cmpSemver("1.0.0-9007199254740993", "1.0.0-9007199254740993"), 0);
+});

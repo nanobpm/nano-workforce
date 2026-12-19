@@ -695,8 +695,8 @@ export function cmpSemver(a: string, b: string): number {
     const xn = /^\d+$/.test(x);
     const yn = /^\d+$/.test(y);
     if (xn && yn) {
-      const d = Number(x) - Number(y);
-      if (d !== 0) return d;
+      const d = BigInt(x) - BigInt(y);
+      if (d !== 0n) return d < 0n ? -1 : 1;
     } else if (xn !== yn) {
       return xn ? -1 : 1;
     } else if (x !== y) {
