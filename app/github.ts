@@ -14,7 +14,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import type { EnqueuePostAttempt } from "./enqueueComment.ts";
-import { GithubReadError, githubDeadlineMs, githubFetch, githubHttpErrorFrom, recordGithubQuota, recordGithubQuotaFromRateLimit, retryAtFromHeaders, throwOnGraphqlErrors } from "./githubTransient.ts";
+import { GithubReadError, githubCancelSignal, githubDeadlineMs, githubFetch, githubHttpErrorFrom, recordGithubQuota, recordGithubQuotaFromRateLimit, retryAtFromHeaders, throwOnGraphqlErrors } from "./githubTransient.ts";
 import { attributedSite, ghCommandClass, ghCommandPool, graphqlCostOfText, isRateLimited, recordGithubCall, requireSite, withRateLimitCost } from "./githubUsage.ts";
 import { isAmbiguousMergeSignal, isConfirmedMerged, isMergedOnGitHub } from "./mergedTruth.ts";
 
@@ -61,7 +61,7 @@ export async function runGh(args: string[], opts: GhCallOpts): Promise<string> {
       args,
       // `timeout` (0 = none) kills a hung `gh` so a bounded caller's deadline is actually enforced.
       // `signal` (issue #1246) kills the child when a bounded caller abandons the read.
-      { maxBuffer: 16 * 1024 * 1024, timeout: githubDeadlineMs(opts.timeoutMs), ...(opts.signal ? { signal: opts.signal } : {}) },
+      { maxBuffer: 16 * 1024 * 1024, timeout: githubDeadlineMs(opts.timeoutMs), signal: githubCancelSignal(opts.signal) },
       (err, stdout, stderr) => {
         recordGhCall(site, args, err ? 1 : 0, String(stdout ?? ""), String(stderr ?? ""), started);
         // A GithubReadError carries the timeout signal (issue #1183) so the shared classifier can
@@ -124,7 +124,7 @@ async function runGhIncluding(args: string[], opts: GhCallOpts): Promise<{ ok: b
   const { execFile } = await import("node:child_process");
   const started = Date.now();
   return await new Promise((resolve) => {
-    execFile("gh", args, { maxBuffer: 16 * 1024 * 1024, timeout: timeoutMs }, (err, stdout, stderr) => {
+    execFile("gh", args, { maxBuffer: 16 * 1024 * 1024, timeout: timeoutMs, signal: githubCancelSignal() }, (err, stdout, stderr) => {
       recordGhCall(site, args, err ? 1 : 0, String(stdout ?? ""), String(stderr ?? ""), started);
       // Carry the kill signal (a deadline hit) so ghIncludeError classifies it as a transient timeout.
       const timedOut = err !== null && "killed" in err && err.killed === true;
@@ -1334,10 +1334,13 @@ export async function fetchIssueTitle(
   repo: string,
   number: number | string,
   token: string,
+  timeoutMs: number = ISSUE_BODY_TIMEOUT_MS,
 ): Promise<string | null> {
+  // Bounded on BOTH transports (issue #1259 review): it is awaited by `startFeature`, which the
+  // follow-up dispatch runs inside `pollOnce`, so a hung read must not stall the poll loop.
   try {
     if (await useGh()) {
-      const out = await runGh(["issue", "view", String(number), "--repo", repo, "--json", "title"], { site: "github.fetch-issue-title" });
+      const out = await runGh(["issue", "view", String(number), "--repo", repo, "--json", "title"], { site: "github.fetch-issue-title", timeoutMs });
       // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
       const j = JSON.parse(out) as { title?: string };
       return j.title ?? null;
@@ -1345,6 +1348,7 @@ export async function fetchIssueTitle(
     if (!token) return null; // token mode with no token → no identity to fetch (caller falls back to the key)
     const r = await githubFetch(`https://api.github.com/repos/${repo}/issues/${number}`, { site: "github.fetch-issue-title",
       headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
+      signal: AbortSignal.timeout(timeoutMs),
     });
     if (!r.ok) return null;
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
@@ -2281,9 +2285,10 @@ export function snapshotGraphqlPost(token: string): GraphqlPost {
 export async function prefetchPrSnapshots(
   refs: PrRef[],
   token: string,
-  opts: { post?: GraphqlPost; site?: string } = {},
+  opts: { post?: GraphqlPost; site?: string; retain?: boolean } = {},
 ): Promise<RefreshStats | null> {
-  prSnapshots.retain(refs);
+  // `retain: false` (issue #1421 review-only sweep) refreshes a SUBSET without evicting the rest.
+  if (opts.retain !== false) prSnapshots.retain(refs);
   if (!opts.post && !(await useGh())) return null;
   try {
     return await refreshPrSnapshots(prSnapshots, opts.post ?? snapshotGraphqlPost(token), refs, { site: opts.site ?? "poller" });
@@ -4183,7 +4188,7 @@ async function runGhWithStdin(args: string[], stdin: string, opts: GhCallOpts): 
   const { execFile } = await import("node:child_process");
   const started = Date.now();
   return await new Promise<string>((resolve, reject) => {
-    const child = execFile("gh", args, { maxBuffer: 16 * 1024 * 1024, timeout: githubDeadlineMs(opts.timeoutMs) }, (err, stdout, stderr) => {
+    const child = execFile("gh", args, { maxBuffer: 16 * 1024 * 1024, timeout: githubDeadlineMs(opts.timeoutMs), signal: githubCancelSignal() }, (err, stdout, stderr) => {
       recordGhCall(site, args, err ? 1 : 0, String(stdout ?? ""), String(stderr ?? ""), started);
       if (err) reject(new Error(String(stderr || "").trim() || err.message));
       else resolve(String(stdout));
@@ -4467,7 +4472,14 @@ export function parseDraftTimelineNodes(nodes: readonly unknown[]): DraftTimelin
  * (issue #1140, {@link classifyDraftHold}). Dual-transport GraphQL; `null` on any read failure so the
  * caller fails closed (treats the draft as held). Never throws. Bounded by `timeoutMs` on both transports
  * (gh killed / fetch aborted → `null`) so a stalled read can never wedge the poll loop (PR #1314 review). */
-export async function fetchDraftHold(repo: string, number: number | string, token: string, timeoutMs = 15_000): Promise<boolean | null> {
+export async function fetchDraftHold(
+  repo: string,
+  number: number | string,
+  token: string,
+  timeoutMs = 15_000,
+  /** Caller cancellation (issue #1430): a bounded caller that abandons the read kills it too. */
+  signal?: AbortSignal,
+): Promise<boolean | null> {
   const [owner, name] = repo.split("/");
   const query = withRateLimitCost(
     "query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){body timelineItems(last:50,itemTypes:[CONVERT_TO_DRAFT_EVENT,READY_FOR_REVIEW_EVENT]){nodes{__typename}}}}}",
@@ -4485,7 +4497,7 @@ export async function fetchDraftHold(repo: string, number: number | string, toke
   };
   try {
     if (await useGh()) {
-      const out = await runGh(["api", "graphql", "-f", `query=${query}`, "-f", `o=${owner}`, "-f", `r=${name}`, "-F", `n=${Number(number)}`], { timeoutMs, site: "github.fetch-draft-hold" });
+      const out = await runGh(["api", "graphql", "-f", `query=${query}`, "-f", `o=${owner}`, "-f", `r=${name}`, "-F", `n=${Number(number)}`], { timeoutMs, site: "github.fetch-draft-hold", ...(signal ? { signal } : {}) });
       return parse(JSON.parse(out));
     }
     if (!token) return null;
@@ -4493,10 +4505,55 @@ export async function fetchDraftHold(repo: string, number: number | string, toke
       method: "POST",
       headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "content-type": "application/json" },
       body: JSON.stringify({ query, variables: { o: owner, r: name, n: Number(number) } }),
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: signal ? AbortSignal.any([AbortSignal.timeout(timeoutMs), signal]) : AbortSignal.timeout(timeoutMs),
     });
     if (!res.ok) return null;
     return parse(await res.json());
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The PR's live draft flag ONLY (issue #1430): a single, uncached, cancellable read for a caller that
+ * holds the dependency lock. Unlike {@link fetchPrState} (a cached snapshot plus paged enrichment with
+ * no cancellation), BOTH transports honour `signal`, so a bounded caller that gives up kills the
+ * request instead of leaving it running after the lock is released. Unreadable → `null` (fail closed).
+ */
+export async function fetchIsDraft(
+  repo: string,
+  number: number | string,
+  token: string,
+  timeoutMs = 15_000,
+  signal?: AbortSignal,
+): Promise<boolean | null> {
+  if (signal?.aborted) return null;
+  const [owner, name] = repo.split("/");
+  const query = withRateLimitCost("query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){isDraft}}}");
+  const parse = (raw: unknown): boolean | null => {
+    if (raw === null || typeof raw !== "object") return null;
+    const errors = Reflect.get(raw, "errors");
+    if (Array.isArray(errors) && errors.length > 0) return null;
+    const pull = Reflect.get(Reflect.get(Reflect.get(raw, "data") ?? {}, "repository") ?? {}, "pullRequest") ?? {};
+    const isDraft = Reflect.get(pull, "isDraft");
+    return typeof isDraft === "boolean" ? isDraft : null;
+  };
+  try {
+    if (await useGh()) {
+      const out = await runGh(["api", "graphql", "-f", `query=${query}`, "-f", `o=${owner}`, "-f", `r=${name}`, "-F", `n=${Number(number)}`], { timeoutMs, site: "github.fetch-is-draft", ...(signal ? { signal } : {}) });
+      return parse(JSON.parse(out));
+    }
+    if (!token) return null;
+    // Token transport: the single-PR REST GET (its `draft` flag), cancellable via the caller's signal.
+    const res = await githubFetch(`https://api.github.com/repos/${repo}/pulls/${Number(number)}`, { site: "github.fetch-is-draft",
+      headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
+      ...fetchSignal(timeoutMs, signal),
+    });
+    if (!res.ok) return null;
+    const j: unknown = await res.json();
+    if (j === null || typeof j !== "object") return null;
+    // Same reading as fetchPrStateToken (`!!j.draft`): REST always sends the flag; absent = not draft.
+    return Reflect.get(j, "draft") === true;
   } catch {
     return null;
   }
@@ -4594,4 +4651,12 @@ export function logExcerpt(log: string, max = 25, context = 3): string {
   });
   const picked = keep.size > 0 ? lines.filter((_, i) => keep.has(i)) : lines;
   return picked.slice(-max).join("\n");
+}
+
+/** The GraphQL transport for the batched `blockedOn` dependency-state read (issue #1509): the ONE
+ * snapshot transport (gh or token, quota-recorded), returning the payload — a partial payload's
+ * missing nodes simply read as "unknown" to the batcher. */
+export function dependencyGraphqlPost(token: string): (query: string) => Promise<unknown> {
+  const post = snapshotGraphqlPost(token);
+  return async (query) => (await post(query, { site: "readiness.blocked-on" })).payload;
 }

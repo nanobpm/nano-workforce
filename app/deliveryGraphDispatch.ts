@@ -14,6 +14,7 @@
 import { createHash } from "node:crypto";
 import type { AppApi } from "@nanobpm/urban";
 import type { DeliveryGraph } from "../nano-generated/api-io.d.ts";
+import { resolveAutoResolveEscalations } from "./autoResolveEscalations.ts";
 import { canonicalJson, validateDeliveryGraph } from "./deliveryGraph.ts";
 import { compileDeliveryGraphSemantic, DELIVERY_GRAPH_PROCESS_ID, digestInvisibleRawValues, graphCarriesRedactedSecrets } from "./deliveryGraphCompiler.ts";
 import {
@@ -35,6 +36,7 @@ import {
 import type { DeliveryRunTimeouts } from "./deliveryRunner.ts";
 import { deliveryGraphDigest, freshBranchScope, runDeliveryGraph } from "./deliveryRunner.ts";
 import type { EffectiveSettings } from "./effectiveSettings.ts";
+import { releaseGraphRunLocksConfirmed } from "./repoLockStore.ts";
 
 export { freshBranchScope };
 
@@ -129,6 +131,8 @@ export async function dispatchDeliveryGraphRun(
   const typedGraph = graph as DeliveryGraph;
   // Semantic compile only (#852): this needs the digest / resolved model / side effects / human stops,
   // not the laid-out BPMN — `runDeliveryGraph` below runs the CPU-bound layout exactly once.
+  // Escalation-steward opt-in resolved against the project default (issue #1357).
+  const autoResolve = resolveAutoResolveEscalations(options.autoResolveEscalations);
   const compiled = await compileDeliveryGraphSemantic(typedGraph);
   if (!compiled.ok) {
     return { ok: false, errors: compiled.errors };
@@ -283,7 +287,7 @@ export async function dispatchDeliveryGraphRun(
     createdAt: existing?.created_at,
     // Opt-in escalation steward (issue #889): persist the run's opt-in so the steward's eligibility
     // derivation reads it off the durable row.
-    autoResolveEscalations: options.autoResolveEscalations === true,
+    autoResolveEscalations: autoResolve.value,
   };
 
   // Claim the run durably BEFORE the side effect (the at-most-once dispatch fence). A losing racer
@@ -397,6 +401,12 @@ export async function dispatchDeliveryGraphRun(
       if (cancelled.length > 0) {
         app.log.warn("dispatch-delivery-graph cancelled a still-running original instance before relaunch", { runKey, cancelled });
       }
+      // The cancelled original never reaches its steps' lock release (PR #1363 review): free and confirm
+      // its repo locks before the relaunch, failing like a reconcile error (retried) when unconfirmed.
+      // Keyed by the run, not the rediscovered `cancelled` list, so a release left unconfirmed by an
+      // earlier attempt (whose instance is no longer ACTIVE) is still retried here.
+      const lock = await releaseGraphRunLocksConfirmed(app.data, app.engine, runKey);
+      if (!lock.confirmed) throw new Error(`could not release the repo locks of graph run ${runKey}: ${lock.error ?? "unknown"}`);
     } catch (err) {
       // A reconciliation read/cancel failure — OR a fail-closed `ReconcileConflictError` (an ACTIVE
       // same-definition instance with no readable run-root `runKey`, e.g. a pre-upgrade legacy original)
@@ -454,7 +464,8 @@ export async function dispatchDeliveryGraphRun(
       repoless: options.repoless,
       // Opt-in escalation steward (issue #889): seeded as a run-root variable so every node's
       // escalation inherits it (and the delivery-connector propagates it to any enrolled PR).
-      autoResolveEscalations: options.autoResolveEscalations,
+      autoResolveEscalations: autoResolve.value,
+      autoResolveEscalationsSource: autoResolve.source,
     });
   } catch (err) {
     await markClaimFailed();

@@ -145,10 +145,10 @@ test("determinism: the same JSON always yields byte-identical bpmn/diagram/resol
 test("trust bound: every node inlines an embedded subProcess delegating to an allowlisted body — no other activity type", async () => {
   const r = await compileOk(RELEASE_RUNBOOK);
   // Each of the 4 nodes compiles to an EMBEDDED subProcess; wait adds one nested retry-loop subProcess and
-  // the agent one nested work-SLA subProcess, #1016 (call activities are a no-op on the pinned WASM
+  // the agent one nested work-SLA subProcess, #1016, and one nested repo-lock acquire subProcess, #1348 (call activities are a no-op on the pinned WASM
   // engine, so delegation is an inlined subProcess sharing the parent scope — never a callActivity).
   assertEquals((r.bpmn.match(/<bpmn:callActivity/g) ?? []).length, 0);
-  assertEquals((r.bpmn.match(/<bpmn:subProcess /g) ?? []).length, 6);
+  assertEquals((r.bpmn.match(/<bpmn:subProcess /g) ?? []).length, 7);
   assert(!r.bpmn.includes("<bpmn:scriptTask"), "no script task is ever emitted");
   // Each node's inner body delegates to an allowlisted engine-native body: a `serviceTask` typed to a
   // worker (agent → its `senior:*` job; wait → `pr.readiness-probe`; connector → `pr.delivery-connector`)
@@ -1302,8 +1302,8 @@ test("#876 review: a resumable escalation is followed by a validation gate that 
   const gateStart = r.bpmn.indexOf(`<bpmn:exclusiveGateway id="${esc}Vg" name="resume value valid?" default="${esc}Vbad"`);
   assert(gateStart !== -1, "the timeout escalation is followed by a resume-validation gateway defaulting to the invalid branch");
   assert(
-    r.bpmn.includes(`<bpmn:sequenceFlow id="${esc}Vok" name="valid" sourceRef="${esc}Vg" targetRef="${openEl}_end"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=${resumeValidVar(esc)} = true</bpmn:conditionExpression>`),
-    "the valid branch routes on the resume-valid flag and proceeds to the node end",
+    r.bpmn.includes(`<bpmn:sequenceFlow id="${esc}Vok" name="valid" sourceRef="${esc}Vg" targetRef="${openEl}_unlockGw"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=${resumeValidVar(esc)} = true</bpmn:conditionExpression>`),
+    "the valid branch routes on the resume-valid flag and proceeds to the node end (through the repo-lock release, #1348)",
   );
   // The INVALID branch loops back to the escalation task (re-park with an explanation), so a blank or
   // malformed `value` never threads null downstream.
@@ -4344,8 +4344,8 @@ test("#962 converge+merge flags lower to an in-body converge-merge enrollment af
   // It is seated BETWEEN the contract gate's success flow and the node end: the gate no longer flows
   // straight to the end; the enrollment flows there instead.
   assert(r.bpmn.includes(`<bpmn:sequenceFlow id="${el}_g0" name="contract met" sourceRef="${el}_gate" targetRef="${el}_enroll"`), "the contract-met success flow routes INTO the enrollment");
-  assert(!r.bpmn.includes(`sourceRef="${el}_gate" targetRef="${el}_end"`), "the contract gate no longer bypasses the enrollment");
-  assert(r.bpmn.includes(`<bpmn:sequenceFlow id="${el}_e1" sourceRef="${el}_enroll" targetRef="${el}_end" />`), "the enrollment flows to the node end");
+  assert(!r.bpmn.includes(`sourceRef="${el}_gate" targetRef="${el}_unlockGw"`), "the contract gate no longer bypasses the enrollment");
+  assert(r.bpmn.includes(`<bpmn:sequenceFlow id="${el}_e1" sourceRef="${el}_enroll" targetRef="${el}_unlockGw" />`), "the enrollment flows to the node end (through the repo-lock release, #1348)");
   // The enrollment binds the node's OWN `pr` (the result field / canonical pr emit share one
   // node-local variable) as the connector payload's `pr`, plus the self boundFacts entry the worker's
   // late-binding path resolves through.
@@ -4401,7 +4401,7 @@ test("#962 a converge node with NO fact-qualified outgoing edge still requires `
     edges: [],
   });
   const el = elementForNode(r.bpmn, "impl");
-  assert(!r.bpmn.includes(`targetRef="${el}_end"`) || !r.bpmn.includes(`sourceRef="${el}_gate" targetRef="${el}_end"`), "contract gate never bypasses enrollment");
+  assert(!r.bpmn.includes(`targetRef="${el}_unlockGw"`) || !r.bpmn.includes(`sourceRef="${el}_gate" targetRef="${el}_unlockGw"`), "contract gate never bypasses enrollment");
   for (const esc of [`delivery-human-task__${el}__esc`, `delivery-human-task__${el}__contract`]) {
     assert(r.bpmn.includes(`<bpmn:sequenceFlow id="${esc}Vok" name="valid" sourceRef="${esc}Vg" targetRef="${el}_enroll">`), `${esc}'s Continue resume is validated and routes through the enrollment`);
   }
@@ -4417,7 +4417,7 @@ test("#962 a policy-LESS agent node compiles byte-identically to before (no enro
   });
   const el = elementForNode(r.bpmn, "impl");
   assert(!r.bpmn.includes(`${el}_enroll`), "no enrollment task without the policy flags");
-  assert(r.bpmn.includes(`<bpmn:sequenceFlow id="${el}_g0" name="contract met" sourceRef="${el}_gate" targetRef="${el}_end"`), "the contract gate still flows straight to the end");
+  assert(r.bpmn.includes(`<bpmn:sequenceFlow id="${el}_g0" name="contract met" sourceRef="${el}_gate" targetRef="${el}_unlockGw"`), "the contract gate still flows straight to the node end (through the repo-lock release, #1348)");
   const sub = r.bpmn.slice(r.bpmn.indexOf(`<bpmn:subProcess id="${el}"`), r.bpmn.indexOf("</zeebe:ioMapping>", r.bpmn.indexOf(`<bpmn:subProcess id="${el}"`)));
   assert(!sub.includes("enrollment.target"), "no enrollment config is seeded without the policy");
   for (const v of ["connectorOutcome", "connectorDedupeKey", "connectorDetail"]) {
@@ -4945,4 +4945,45 @@ test("#1335 a skipped enrollment's connector diagnostics never publish through a
   assert(r.bpmn.includes(`source="=if (is defined(pr)) then pr else null" target="${el}_pr"`), "a data fact survives the enrollment skip");
   const plain = await compileOk({ name: "plain-agent-emits", nodes: [{ id: "impl", kind: "agent", agent: { jobType: "senior:feature", prompt: "x" }, emits: [{ name: "note", type: "string" }] }], edges: [] });
   assert(!plain.bpmn.includes('connectorOutcome = "skipped"'), "a non-enrolling agent's emits are unmasked");
+});
+
+test("#1495 review: a `wait[pr released]` emitted `releasedTag` reads the probe's releasedTag bind, not `detail`", async () => {
+  const graph = {
+    name: "release gate",
+    nodes: [
+      { id: "rel", kind: "wait", wait: { kind: "pr", target: "o/r#3", match: { prState: "released", package: "p" } }, emits: [{ name: "releasedTag", type: "string" }] },
+      { id: "issue", kind: "wait", wait: { kind: "issue", target: "o/r#9", match: { issueState: "closed-by-pr-merged" } } },
+      { id: "after", kind: "agent", agent: { jobType: "senior:feature", prompt: "x" } },
+    ],
+    edges: [{ from: "rel.releasedTag", to: "after" }, { from: "issue", to: "after" }],
+  };
+  const r = await compileOk(graph);
+  const lifts = r.bpmn.match(/then releasedTag else null" target="releasedTag"/g) ?? [];
+  assertEquals(lifts.length, 1, "only the pr wait lifts releasedTag out of its probe loop");
+  assert(/then releasedTag else null" target="n\d+_releasedTag"/.test(r.bpmn), "the emit reads releasedTag");
+  assert(!/then detail else null" target="n\d+_releasedTag"/.test(r.bpmn), "the emit never reads diagnostic detail");
+});
+
+// #1495 review (human ask): the `released` gate must not change how an existing-shape graph resolves its
+// PR. A graph that references the producer's `pr` by node name compiles unchanged, and switching the
+// gate to `released` binds its target from the SAME emitted `<producer>_pr` variable.
+test("#1495 review: a `wait[pr released]` resolves its target PR exactly like the existing `merged` gate", async () => {
+  const graphFor = (match: Record<string, string>) => ({
+    name: "m",
+    nodes: [
+      { id: "fix", kind: "agent", agent: { jobType: "senior:feature", prompt: "fix it", converge: true, merge: true }, emits: [{ name: "pr", type: "pr" }] },
+      { id: "landed", kind: "wait", wait: { kind: "pr", target: "fix.pr", match } },
+      { id: "after", kind: "agent", agent: { jobType: "senior:feature", prompt: "next" } },
+    ],
+    edges: [{ from: "fix.pr", to: "landed" }, { from: "landed", to: "after" }],
+  });
+  const merged = await compileOk(graphFor({ prState: "merged" }));
+  const released = await compileOk(graphFor({ prState: "released", package: "p" }));
+  const fix = elementForNode(merged.bpmn, "fix");
+  assertEquals(elementForNode(released.bpmn, "fix"), fix, "same producer element id");
+  assertEquals(elementForNode(released.bpmn, "landed"), elementForNode(merged.bpmn, "landed"), "same gate element id");
+  const refs = (bpmn: string) => [...bpmn.matchAll(new RegExp(`<zeebe:input source='[^']*\\b${fix}_pr\\b[^']*' target="[^"]+"`, "g"))].map((m) => m[0]);
+  const mergedRefs = refs(merged.bpmn);
+  assert(mergedRefs.length > 0, "the merged gate binds its target from the emitted producer pr");
+  assertEquals(refs(released.bpmn), mergedRefs, "the released gate binds the same emitted PR the same way");
 });

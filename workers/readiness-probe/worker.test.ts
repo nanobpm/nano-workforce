@@ -3,7 +3,8 @@ import { test } from "node:test";
 import { assert, assertEquals, assertRejects } from "#test-assert";
 import type { CommandResult, HttpResponse, ProbeExec, ReadinessProbe } from "../../app/readiness.ts";
 import { ProbeUnobservableError, parseProbe, probeOnce } from "../../app/readiness.ts";
-import handler, { __setProbeExecForTest, assertWellFormedTarget, probeSingleShot, READINESS_READY_MESSAGE, probeResultVars, readGateKey, readGateVars, safeBind, skippedTargetDetail, withLineage } from "./worker.ts";
+import handler, { __setProbeExecForTest, assertWellFormedTarget, probeSingleShot, READINESS_READY_MESSAGE, probeResultVars, readGateKey, readGateVars, safeBind, skippedTargetDetail, withDependencyStates, withLineage } from "./worker.ts";
+import { DependencyStateBatcher } from "../../app/dependencyStates.ts";
 
 function execReturning(seq: Array<HttpResponse>, counts: { http: number } = { http: 0 }): ProbeExec {
   let i = 0;
@@ -501,4 +502,46 @@ test("PR #1302 review: a malformed bound target fails the bind with a clear erro
   assertWellFormedTarget(null);
   assertWellFormedTarget(undefined);
   assertWellFormedTarget("https://github.com/o/r/pull/1");
+});
+
+test("#1509 withDependencyStates wires the shared batcher, and withLineage keeps it", async () => {
+  const runs: string[] = [];
+  const base: ProbeExec = {
+    httpGet: () => Promise.reject(new Error("no http")),
+    run: (command) => {
+      runs.push(command);
+      return Promise.resolve({ code: 0, stdout: "closed", stderr: "" });
+    },
+  };
+  let posts = 0;
+  const batcher = new DependencyStateBatcher(
+    () => {
+      posts++;
+      return Promise.resolve({ data: { r0: { n5: { __typename: "Issue", state: "CLOSED" } } } });
+    },
+    { windowMs: 1 },
+  );
+  const exec = withLineage(withDependencyStates(base, batcher), {} as never);
+  assertEquals(await exec.readDependencyState?.("o/a", 5), "closed");
+  assertEquals(posts, 1);
+  assertEquals(runs, []);
+  const own: ProbeExec = { ...base, readDependencyState: () => Promise.resolve("pending") };
+  assertEquals(withDependencyStates(own, batcher), own, "an executor with its own read keeps it");
+});
+
+test("#1495 review: an unresolved/blank target on a non-skipped `pr` wait raises ProbeUnobservableError (never waits out the timeout)", async () => {
+  for (const target of [null, undefined, "  "]) {
+    const job = { variables: { probe: { kind: "pr", target, match: { prState: "released", package: "p" } }, gateKey: "g1", probeTimeout: "PT30M" } };
+    const app = { log: { info() {}, warn() {} }, engine: { async publishMessage() { throw new Error("must never publish"); } } };
+    // biome-ignore lint/suspicious/noExplicitAny: minimal job/app stub over the real handler.
+    await assertRejects(() => handler(job as any, app as any), ProbeUnobservableError);
+  }
+  // A SKIPPED producer is still satisfied, not raised.
+  const published: string[] = [];
+  const skippedJob = { variables: { probe: { kind: "pr", target: null, skipped: true }, gateKey: "g1", probeTimeout: "PT30M" } };
+  const app = { log: { info() {}, warn() {} }, engine: { async publishMessage(m: { name: string }) { published.push(m.name); } } };
+  // biome-ignore lint/suspicious/noExplicitAny: minimal job/app stub over the real handler.
+  const out = await handler(skippedJob as any, app as any);
+  assertEquals(out.ready, true);
+  assertEquals(published, [READINESS_READY_MESSAGE]);
 });

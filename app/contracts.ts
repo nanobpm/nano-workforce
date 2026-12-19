@@ -104,6 +104,14 @@ export const ENV_CONTRACTS = {
     semantics: "Poller cadence in milliseconds for the self-scheduling reconciliation loop.",
     default: "60000",
   },
+  NANO_REVIEW_POLL_MS: {
+    category: "env",
+    name: "NANO_REVIEW_POLL_MS",
+    owner: "main.ts",
+    semantics:
+      "Cadence in milliseconds of the dedicated review-wait pass (issue #1390): `pollReviews` also runs on this faster loop so a waiting_review PR is visited every few minutes, independent of the full poll pass.",
+    default: "120000",
+  },
   NANO_PR_CLONE_TIMEOUT_MS: {
     category: "env",
     name: "NANO_PR_CLONE_TIMEOUT_MS",
@@ -125,7 +133,7 @@ export const ENV_CONTRACTS = {
     name: "NANO_DELIVERY_LAYOUT_MAX_CONCURRENCY",
     owner: "app/layoutOffThread.ts",
     semantics:
-      "Maximum number of delivery-graph BPMN autolayout workers (`layoutBpmnOffThread`, issue #854) allowed to run CONCURRENTLY. Each layout is a CPU-bound `node:worker_threads` worker running the superlinear `bpmn-auto-layout` pass; overlapping preview/dispatch requests would otherwise spawn an UNBOUNDED number of them and saturate CPU/memory, starving the very event loop this off-thread move exists to protect. Excess layouts queue (FIFO) for a slot via the shared `Semaphore`. Capacity is fixed at first use, so a retune needs a restart (unlike the per-call timeout).",
+      "Maximum number of delivery-graph BPMN autolayout workers (`layoutBpmnOffThread`, issue #854) allowed to run CONCURRENTLY. Each layout is a CPU-bound `node:worker_threads` worker running the superlinear `bpmn-auto-layout` pass; overlapping preview/dispatch requests would otherwise spawn an UNBOUNDED number of them and saturate CPU/memory, starving the very event loop this off-thread move exists to protect. Excess layouts queue (FIFO) for a slot via the shared `Semaphore`. It also sizes the persistent pool of reusable layout workers (issue #1469): a worker that finished a layout is parked idle (unref'd) and reused, so the ~0.8s worker startup is not paid per layout; a timed-out/failed worker is terminated and replaced. Capacity is fixed at first use, so a retune needs a restart (unlike the per-call timeout).",
     default: "2",
   },
   NANO_PR_MAX_ROUNDS: {
@@ -171,6 +179,14 @@ export const ENV_CONTRACTS = {
     semantics:
       "Maximum local adversarial-review agent passes per convergence round before the round parks for a Copilot review (#844); non-blank findings re-dispatch review-round. 0 disables the stage.",
     default: "1",
+  },
+  NANO_PR_ADVERSARIAL_ROUNDS: {
+    category: "env",
+    name: "NANO_PR_ADVERSARIAL_ROUNDS",
+    owner: "app/service.ts",
+    semantics:
+      "Per-PR adversarial-review budget (#1361): the stage runs only in convergence rounds 1..N, in addition to the per-round NANO_PR_MAX_ADVERSARIAL_PASSES cap. 0 disables the stage.",
+    default: "2",
   },
   NANO_PR_MAX_MERGE_STALL_ROUNDS: {
     category: "env",
@@ -288,6 +304,14 @@ export const ENV_CONTRACTS = {
     semantics:
       "Expiry (milliseconds) of the friction sweep's singleton DB lease (issue #1073). Exactly one friction-sweep instance sweeps at a time; a crashed or cancelled holder's lease lapses after this bound so the next poller-started sweep (every NANO_FRICTION_INTERVAL) takes over (the watermark makes the takeover safe).",
     default: "21600000",
+  },
+  NANO_CLOSER_LOOK_MAX_ROUNDS: {
+    category: "env",
+    name: "NANO_CLOSER_LOOK_MAX_ROUNDS",
+    owner: "app/closerLookSteward.ts",
+    semantics:
+      "Per-PR cap on escalation-steward assessments of a Copilot 'Needs a closer look' gate (issue #1358). Once the steward has assessed a PR's closer-look gate this many times it accepts with deferred follow-ups by default, unless an abstain rule applies.",
+    default: "3",
   },
   NANO_ESCALATION_STEWARD_MIN_AGE_MS: {
     category: "env",
@@ -449,6 +473,14 @@ export const ENV_CONTRACTS = {
     semantics: "Opt-out toggle for the epic retrospective stage (0/false disables).",
     default: "1",
   },
+  NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT: {
+    category: "env",
+    name: "NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT",
+    owner: "app/autoResolveEscalations.ts",
+    semantics:
+      "Project-level default for the escalation-steward opt-in `autoResolveEscalations` (issue #1357, steward #889): `true` makes every dispatch (feature, plan, converge, delivery graph) that does NOT pass `autoResolveEscalations` explicitly opt in; an explicit `false` still opts out. Any value other than true/1/yes/on is false. Resolved ONLY by `resolveAutoResolveEscalations`, which also yields the `source` (`explicit` | `default`) echoed as `EffectiveSettings.autoResolveEscalationsSource`.",
+    default: "false",
+  },
   NANO_ESCALATION_SLA_TIMEOUT: {
     category: "env",
     name: "NANO_ESCALATION_SLA_TIMEOUT",
@@ -599,8 +631,9 @@ export const ENV_CONTRACTS = {
   CAMUNDA_TRANSPORT: {
     category: "env",
     name: "CAMUNDA_TRANSPORT",
-    owner: "app/agentGuide.ts",
-    semantics: "Engine transport selector.",
+    owner: "app/engineAuth.ts",
+    semantics:
+      "Engine job-worker transport: auto (default — Falcon when the engine offers it, else REST) | falcon | rest. Mapped by app/engineAuth.ts onto oca-js's CAMUNDA_WORKER_TRANSPORT for EVERY auth strategy (issue #1486); the transport the workers actually selected is logged at boot and reported as `workerTransport` on /app/api/version.",
   },
   NANO_WORKFORCE_PERMISSION_ESCALATION: {
     category: "env",
@@ -812,7 +845,7 @@ export const WIRE_CONTRACTS = {
     name: "deliveryGraph.workerResult",
     owner: "app/deliveryGraph.ts",
     semantics:
-      "The delivery-graph worker-completion RESULT envelope (issue #863) — the canonical set of variable names a fleet worker (agent/connector) or an escalation completion returns on a delivery node's job, which the deliveryGraph compiler declares node-LOCAL on the node's subProcess (and clears on retry) so a parallel node never overwrites a sibling's result and a retry never reads a stale one. Three sibling sets, all exported from app/deliveryGraph.ts (the validator's home, so the reserved-fact-name set derives from them without an import cycle): `AGENT_RESULT_LOCAL_VARS` (status/summary/question/output/error/pr/prUrl/pullRequest/branch/commits/exitCode/next_steps/issue/completed/pushed/truncated/agentCheckpoint/transcriptUrl/delta/approved/findings/commentUrl/hasDeviations/slicesMet/slicesReduced/slicesNotVerified/deviationsRaised/deviationsUnraised, plus the prompt-contract outputs adopted/goalMet/dependsOn/adversarialFindings/adversarialSummary/scopeBlocked/scopeBlockReason/tasks/result/conflicts/failing/note, plus the self-reported `friction` notes captured in-body by `pr.capture-friction`, issue #1104), `CONNECTOR_RESULT_LOCAL_VARS` (connectorOutcome/connectorDedupeKey/connectorDetail), and `ESCALATION_LOCAL_VARS` (decision/value/escalationNote — the escalation-completion controls; the retry-guidance note is `escalationNote`, NOT the plain `note`, which is a plan.md WORKER result field that would otherwise be fed back as operator guidance on a note-less retry). These are job-completion outputs and escalation-form variables, NOT message payloads, so the scalar-only message-envelope rule does not apply (array-typed fields like dependsOn/tasks/conflicts/failing are legal here). A new worker/escalation result field MUST be added to the matching set here — never re-declared as a synonym list in the compiler or a worker — or it leaks to the shared root scope.",
+      "The delivery-graph worker-completion RESULT envelope (issue #863) — the canonical set of variable names a fleet worker (agent/connector) or an escalation completion returns on a delivery node's job, which the deliveryGraph compiler declares node-LOCAL on the node's subProcess (and clears on retry) so a parallel node never overwrites a sibling's result and a retry never reads a stale one. Three sibling sets, all exported from app/deliveryGraph.ts (the validator's home, so the reserved-fact-name set derives from them without an import cycle): `AGENT_RESULT_LOCAL_VARS` (status/summary/question/output/error/pr/prUrl/pullRequest/branch/commits/exitCode/next_steps/issue/completed/pushed/truncated/agentCheckpoint/transcriptUrl/delta/approved/findings/commentUrl/hasDeviations/slicesMet/slicesReduced/slicesNotVerified/deviationsRaised/deviationsUnraised, plus the prompt-contract outputs adopted/goalMet/dependsOn/adversarialFindings/adversarialSummary/adversarialMinor/scopeBlocked/scopeBlockReason/tasks/result/conflicts/failing/note, plus the self-reported `friction` notes captured in-body by `pr.capture-friction`, issue #1104), `CONNECTOR_RESULT_LOCAL_VARS` (connectorOutcome/connectorDedupeKey/connectorDetail), and `ESCALATION_LOCAL_VARS` (decision/value/escalationNote — the escalation-completion controls; the retry-guidance note is `escalationNote`, NOT the plain `note`, which is a plan.md WORKER result field that would otherwise be fed back as operator guidance on a note-less retry). These are job-completion outputs and escalation-form variables, NOT message payloads, so the scalar-only message-envelope rule does not apply (array-typed fields like dependsOn/tasks/conflicts/failing are legal here). A new worker/escalation result field MUST be added to the matching set here — never re-declared as a synonym list in the compiler or a worker — or it leaks to the shared root scope.",
     shape:
       "AGENT_RESULT_LOCAL_VARS: readonly string[] (28 base + 12 prompt-contract outputs + friction); CONNECTOR_RESULT_LOCAL_VARS: readonly ['connectorOutcome','connectorDedupeKey','connectorDetail']; ESCALATION_LOCAL_VARS: readonly ['decision','value','escalationNote']",
   },

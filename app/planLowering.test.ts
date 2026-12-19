@@ -58,7 +58,13 @@ function makeData() {
   return { data, engine, tables, started };
 }
 
-function stageEpic(tables: Map<string, Record<string, unknown>[]>, planKey: string, base: string, autoResolve = 0) {
+function stageEpic(
+  tables: Map<string, Record<string, unknown>[]>,
+  planKey: string,
+  base: string,
+  autoResolve = 0,
+  autoResolveSource: "explicit" | "default" | null = null,
+) {
   const rows = tables.get("admitted_epics") ?? [];
   tables.set("admitted_epics", rows);
   const [repo, num] = planKey.split("#");
@@ -69,6 +75,7 @@ function stageEpic(tables: Map<string, Record<string, unknown>[]>, planKey: stri
     issue_url: `https://github.com/${repo}/issues/${num}`,
     base_branch: base,
     auto_resolve_escalations: autoResolve,
+    auto_resolve_escalations_source: autoResolveSource,
     created_at: "t0",
   });
 }
@@ -208,4 +215,23 @@ test("lowerAdmittedSet forwards the staged escalation-steward opt-in to startPla
   const planByKey = new Map(plans.map((p) => [p["plan_key"], p]));
   assertEquals(planByKey.get("o/r#1")?.["auto_resolve_escalations"], 1, "opted-in plans row persisted");
   assertEquals(planByKey.get("o/r#2")?.["auto_resolve_escalations"], 0, "opted-out plans row persisted");
+});
+
+// ── issue #1357: the staged SOURCE survives lowering — a default-derived value is not re-labelled explicit ──
+test("lowerAdmittedSet preserves the staged autoResolveEscalations source (issue #1357)", async () => {
+  const { data, engine, tables, started } = makeData();
+  stageEpic(tables, "o/r#1", "epic/a", 1, "default");
+  stageEpic(tables, "o/r#2", "epic/b", 0, "default");
+  stageEpic(tables, "o/r#3", "epic/c", 1, "explicit");
+  stageEpic(tables, "o/r#4", "epic/d", 0, null); // pre-179 row ⇒ explicit
+
+  await noFetch(() => lowerAdmittedSet(data, engine, ["o/r#1", "o/r#2", "o/r#3", "o/r#4"]));
+
+  const byKey = new Map(started.map((s) => [s.variables?.["planKey"], s.variables ?? {}]));
+  assertEquals(byKey.get("o/r#1")?.["autoResolveEscalations"], true);
+  assertEquals(byKey.get("o/r#1")?.["autoResolveEscalationsSource"], "default");
+  assertEquals(byKey.get("o/r#2")?.["autoResolveEscalations"], false);
+  assertEquals(byKey.get("o/r#2")?.["autoResolveEscalationsSource"], "default");
+  assertEquals(byKey.get("o/r#3")?.["autoResolveEscalationsSource"], "explicit");
+  assertEquals(byKey.get("o/r#4")?.["autoResolveEscalationsSource"], "explicit");
 });

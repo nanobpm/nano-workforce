@@ -4,7 +4,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import { freshData } from "../test/reconcileDb.ts";
-import { acquireRepoLock, admitRepoLock, implicitHolders, LOCK_GRANTED_MESSAGE, lockModeOf, lockRunKeyOf, liveRepoLocksForProcess, releaseRepoLock, releaseRepoLocksConfirmed, releaseRepoLocksForProcess } from "./repoLockStore.ts";
+import { acquireRepoLock, admitRepoLock, graphRunKeyOfLock, implicitHolders, isGraphNodeLockKey, releaseGraphRunLocksConfirmed, sweepStrandedGraphLocks, LOCK_GRANTED_MESSAGE, lockModeOf, lockRunKeyOf, liveRepoLocksForProcess, releaseRepoLock, releaseRepoLocksConfirmed, releaseRepoLocksForProcess } from "./repoLockStore.ts";
 
 const REPO = "o/r";
 
@@ -14,6 +14,7 @@ function world() {
   raw.exec(`CREATE VIEW IF NOT EXISTS feature_runs__tracking AS SELECT *, status AS derived_status FROM feature_runs`);
   raw.exec(`CREATE VIEW IF NOT EXISTS pull_requests__tracking AS SELECT *, status AS derived_status FROM pull_requests`);
   raw.exec(`CREATE VIEW IF NOT EXISTS plans__tracking AS SELECT *, status AS derived_status FROM plans`);
+  raw.exec(`CREATE VIEW IF NOT EXISTS delivery_graph_runs__tracking AS SELECT *, status AS derived_status FROM delivery_graph_runs`);
   const published: { name: string; correlationKey?: string }[] = [];
   // biome-ignore lint/suspicious/noExplicitAny: engine double — only publishMessage is exercised.
   const engine: any = { publishMessage: async (m: { name: string; correlationKey?: string }) => void published.push(m) };
@@ -251,6 +252,95 @@ test("PR #1330 r5: a released row stays final for its bound incarnation — a de
   assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", mode: "exclusive", processKey: "p2" })).granted, true);
 });
 
+function lockRow(raw: DatabaseSync, runKey: string, processKey: string | null) {
+  raw.prepare(
+    `INSERT INTO repo_locks (repo, run_key, mode, state, requested_at, granted_at, process_key) VALUES (?, ?, 'shared', 'held', 't', 't', ?)`,
+  ).run(REPO, runKey, processKey);
+}
+const lockState = (raw: DatabaseSync, runKey: string) =>
+  (raw.prepare(`SELECT state FROM repo_locks WHERE run_key = ?`).get(runKey) as { state: string }).state;
+
+test("graph cleanup: isGraphNodeLockKey matches only this graph's node-qualified keys", () => {
+  assertEquals(isGraphNodeLockKey("deploy", "deploy:n0:lock"), true);
+  assertEquals(isGraphNodeLockKey("deploy", "deploy:child:n0:lock"), false);
+  assertEquals(isGraphNodeLockKey("deploy", "deploy::lock"), false);
+  assertEquals(isGraphNodeLockKey("release-🚀", "release-🚀:n0:lock"), true);
+});
+
+test("graph cleanup: a non-BMP graph run key still finds and releases its locks", async () => {
+  const { data, raw, engine } = world();
+  lockRow(raw, "release-🚀:n0:lock", "p1");
+  assertEquals((await releaseGraphRunLocksConfirmed(data, engine, "release-🚀")).confirmed, true);
+  assertEquals(lockState(raw, "release-🚀:n0:lock"), "released");
+});
+
+test("graph cleanup: never releases another graph whose key extends this one with a colon", async () => {
+  const { data, raw, engine } = world();
+  lockRow(raw, "deploy:n0:lock", "p1");
+  lockRow(raw, "deploy:child:n0:lock", "p2");
+  assertEquals((await releaseGraphRunLocksConfirmed(data, engine, "deploy")).confirmed, true);
+  assertEquals(lockState(raw, "deploy:n0:lock"), "released");
+  assertEquals(lockState(raw, "deploy:child:n0:lock"), "held");
+});
+
+test("graph cleanup: scoped to the observed process key, a replacement incarnation's lock is untouched", async () => {
+  const { data, raw, engine } = world();
+  lockRow(raw, "g:n0:lock", "p-old");
+  lockRow(raw, "g:n1:lock", "p-new");
+  assertEquals((await releaseGraphRunLocksConfirmed(data, engine, "g", 3, "p-old")).confirmed, true);
+  assertEquals(lockState(raw, "g:n0:lock"), "released");
+  assertEquals(lockState(raw, "g:n1:lock"), "held");
+});
+
+function graphWorld() {
+  const w = world();
+  w.raw.exec(`CREATE VIEW IF NOT EXISTS delivery_graph_runs__tracking AS SELECT *, status AS derived_status FROM delivery_graph_runs`);
+  return w;
+}
+const graphRun = (raw: DatabaseSync, runKey: string, status: string, processKey: string | null) =>
+  raw.prepare(`INSERT INTO delivery_graph_runs (run_key, process_key, digest, status, created_at, updated_at) VALUES (?, ?, 'd', ?, 't', 't')`).run(runKey, processKey, status);
+
+test("graph lock sweep: an ORPHANED graph run's held and queued step locks are released", async () => {
+  const { data, raw, engine } = graphWorld();
+  graphRun(raw, "g", "orphaned", "p1");
+  lockRow(raw, "g:n0:lock", "p1");
+  raw.prepare(`INSERT INTO repo_locks (repo, run_key, mode, state, requested_at, granted_at, process_key) VALUES (?, 'g:n1:lock', 'exclusive', 'queued', 't', NULL, 'p1')`).run(REPO);
+  assertEquals(await sweepStrandedGraphLocks(data, engine), 2);
+  assertEquals(lockState(raw, "g:n0:lock"), "released");
+  assertEquals(lockState(raw, "g:n1:lock"), "released");
+});
+
+test("graph lock sweep: a delayed acquire that INSERTed after terminal cleanup is reclaimed", async () => {
+  const { data, raw, engine } = graphWorld();
+  graphRun(raw, "g", "running", "p1");
+  // The acquire passed its fence while the run was live; the run then went terminal (cleanup saw no rows)…
+  raw.prepare(`UPDATE delivery_graph_runs SET status = 'cancelled' WHERE run_key = 'g'`).run();
+  // …and the paused INSERT landed afterwards.
+  lockRow(raw, "g:n0:lock", "p1");
+  assertEquals(await sweepStrandedGraphLocks(data, engine), 1);
+  assertEquals(lockState(raw, "g:n0:lock"), "released");
+});
+
+test("graph lock sweep: an active run's locks, a superseded incarnation's lock, and unclaimed keys", async () => {
+  const { data, raw, engine } = graphWorld();
+  graphRun(raw, "g", "running", "p-new");
+  lockRow(raw, "g:n0:lock", "p-new");
+  lockRow(raw, "g:n1:lock", "p-old");
+  lockRow(raw, "other:n0:lock", "p9");
+  assertEquals(await sweepStrandedGraphLocks(data, engine), 1);
+  assertEquals(lockState(raw, "g:n0:lock"), "held");
+  assertEquals(lockState(raw, "g:n1:lock"), "released");
+  assertEquals(lockState(raw, "other:n0:lock"), "held");
+});
+
+test("graphRunKeyOfLock derives the exact owning graph run key", () => {
+  assertEquals(graphRunKeyOfLock("deploy:n0:lock"), "deploy");
+  assertEquals(graphRunKeyOfLock("a:b:n0:lock"), "a:b");
+  assertEquals(graphRunKeyOfLock("deploy::lock"), null);
+  assertEquals(graphRunKeyOfLock("n0:lock"), null);
+  assertEquals(graphRunKeyOfLock("deploy:n0"), null);
+});
+
 test("issue #1338: the repository-history scan runs before the repo mutex, never under it", async () => {
   const { data, raw, engine } = world();
   feature(raw, "o/r#1", "running", "p1");
@@ -317,4 +407,21 @@ test("PR #1405 review: a plan acquire is fenced on the plan's tracked incarnatio
   assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: restarted, mode: "shared", processKey: "p-old" })).granted, false);
   const row = raw.prepare(`SELECT state, mode, process_key FROM repo_locks WHERE run_key = ?`).get(restarted) as Record<string, string>;
   assertEquals({ ...row }, { state: "held", mode: "exclusive", process_key: "p-new" });
+});
+
+test("PR #1504 review: while a restarted plan's key is unbound, a delayed OLD acquire cannot take the lock", async () => {
+  const { data, raw, engine } = world();
+  raw
+    .prepare(`INSERT INTO plans (plan_key, repo, issue_number, issue_url, status, process_key, created_at, updated_at) VALUES (?, ?, 9, 'u', 'planning', NULL, 't', 't')`)
+    .run("o/r#7", REPO);
+  const runKey = lockRunKeyOf({ planKey: "o/r#7" }) ?? "";
+  // Keyless window: neither the stale old instance nor the not-yet-bound new one may acquire.
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey, mode: "exclusive", processKey: "p-old" })).granted, false);
+  assertEquals((raw.prepare(`SELECT COUNT(*) AS n FROM repo_locks WHERE run_key = ?`).get(runKey) as { n: number }).n, 0);
+  // Once startPlan binds the new key, the (woken) new incarnation's acquire is granted and owns the row.
+  raw.prepare(`UPDATE plans SET process_key = 'p-new' WHERE plan_key = 'o/r#7'`).run();
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey, mode: "exclusive", processKey: "p-new" })).granted, true);
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey, mode: "exclusive", processKey: "p-old" })).granted, false);
+  const row = raw.prepare(`SELECT state, process_key FROM repo_locks WHERE run_key = ?`).get(runKey) as Record<string, string>;
+  assertEquals({ ...row }, { state: "held", process_key: "p-new" });
 });

@@ -9,7 +9,8 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
+import { type TestApp } from "@nanobpm/urban-testkit";
+import { bootPreMigrated } from "#test-boot";
 import { admitGithubState, installAdmitGithub } from "./support/github-admit.ts";
 import { releaseRepoLock } from "../app/repoLockStore.ts";
 
@@ -64,7 +65,7 @@ function planVars(overrides: Record<string, unknown>): Record<string, unknown> {
 
 async function boot(): Promise<{ app: TestApp; dbDir: string }> {
   const dbDir = mkdtempSync(join(tmpdir(), "nwf-plan-lock-"));
-  const app = await bootTestApp(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dbDir, "app.db")}` } });
+  const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dbDir, "app.db")}` } });
   return { app, dbDir };
 }
 
@@ -98,7 +99,7 @@ describe("plan-fanout.bpmn repo lock (issue #1317)", () => {
       const { processInstanceKey } = await app.engine.createInstance({ processDefinitionId: "plan-fanout", variables: planVars({}) });
       await app.settle();
       const flows = takenFlows(app);
-      assert.ok(flows.includes("gw-readiness->lock-acquire") && flows.includes("gw-lock->ensure-base-branch"), `flows: ${flows.join(", ")}`);
+      assert.ok(flows.includes("gw-readiness->gw-lock-join") && flows.includes("lock-wait->ensure-base-branch"), `flows: ${flows.join(", ")}`);
       const rows = await app.db.open().query<{ run_key: string; state: string; mode: string; process_key: string }>(
         `SELECT run_key, state, mode, process_key FROM repo_locks`,
       );
@@ -120,13 +121,13 @@ describe("plan-fanout.bpmn repo lock (issue #1317)", () => {
       await app.settle();
       let flows = takenFlows(app);
       assert.ok(flows.includes("gw-lock->gw-wait-lock"), `the plan parks on the lock (flows: ${flows.join(", ")})`);
-      assert.ok(!flows.includes("gw-lock->ensure-base-branch"), "a waiting plan never plans");
+      assert.ok(!flows.includes("lock-wait->ensure-base-branch"), "a waiting plan never plans");
       const released = await releaseRepoLock(app.db, app.engine, { repo: "owner/repo", runKey: "owner/repo#99" });
       assert.deepEqual(released.granted, ["plan:owner/repo#2"]);
       await app.settle();
       flows = takenFlows(app);
       assert.ok(flows.includes("wait-lock->lock-acquire"), `lock-granted resumes the plan (flows: ${flows.join(", ")})`);
-      assert.ok(flows.includes("gw-lock->ensure-base-branch"));
+      assert.ok(flows.includes("lock-wait->ensure-base-branch"));
     } finally {
       await app.stop();
       rmSync(dbDir, { recursive: true, force: true });
@@ -139,12 +140,12 @@ describe("plan-fanout.bpmn repo lock (issue #1317)", () => {
       await holdExclusive(app, "owner/repo#99");
       await app.engine.createInstance({ processDefinitionId: "plan-fanout", variables: planVars({}) });
       await app.settle();
-      assert.ok(!takenFlows(app).includes("gw-lock->ensure-base-branch"));
+      assert.ok(!takenFlows(app).includes("lock-wait->ensure-base-branch"));
       await app.db.open().exec(`DELETE FROM repo_locks WHERE run_key = 'owner/repo#99'`);
       await app.advanceTime(61_000);
       const flows = takenFlows(app);
       assert.ok(flows.includes("lock-recheck->lock-acquire"), `the re-check re-acquires (flows: ${flows.join(", ")})`);
-      assert.ok(flows.includes("gw-lock->ensure-base-branch"));
+      assert.ok(flows.includes("lock-wait->ensure-base-branch"));
     } finally {
       await app.stop();
       rmSync(dbDir, { recursive: true, force: true });

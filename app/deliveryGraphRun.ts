@@ -29,6 +29,7 @@ import { isUniqueConstraintFence } from "./dbFence.ts";
 import { redactFreeText } from "./deliveryGraphCompiler.ts";
 import { DELIVERY_HUMAN_ELEMENT, isDeliveryHumanElement, stripDeliveryEscalationTwinSuffix } from "./deliveryHuman.ts";
 import { derivedTrackingTable } from "./instanceTracking.ts";
+import { releaseGraphRunLocksConfirmed } from "./repoLockStore.ts";
 import { RUN_TERMINAL_STATUS } from "./runTerminal.ts";
 import { serialTx } from "./serialTx.ts";
 
@@ -642,7 +643,7 @@ export function buildDeliveryGraphRunRow(input: {
  * ended: closing a live run would let the next dispatch double-launch it. */
 export async function settleEndedRunningRun(
   data: DataLayer,
-  engine: Pick<EngineClient, "searchProcessInstances">,
+  engine: Pick<EngineClient, "searchProcessInstances" | "publishMessage">,
   run: Pick<DeliveryGraphRun, "run_key" | "status" | "process_key">,
 ): Promise<DeliveryGraphRunStatus | null> {
   if (run.status !== "running" || !run.process_key) return null;
@@ -650,6 +651,10 @@ export async function settleEndedRunningRun(
   const snapshots = await engine.searchProcessInstances({ processInstanceKeys: [processKey] });
   const state = snapshots.find((s) => String(s.processInstanceKey) === processKey)?.state ?? null;
   if (state !== "COMPLETED" && state !== "TERMINATED") return null;
+  // Release the ended run's repo locks BEFORE settling (PR #1363 review) — the same confirmed release the
+  // poller's terminal reconciliation does. Once settled the row leaves the running-only scan, so a lock
+  // still held then (a hold-to-end step) would be stranded. Unconfirmed → leave the row running.
+  if (!(await releaseGraphRunLocksConfirmed(data, engine, run.run_key, 3, processKey)).confirmed) return null;
   const projection = deriveDeliveryPhase(state, [], {});
   const flip = await data
     .open()

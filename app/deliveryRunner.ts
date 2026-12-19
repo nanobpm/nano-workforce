@@ -20,7 +20,8 @@ import type { DeliveryFact, DeliveryGraph, DeliveryNode } from "../nano-generate
 import { TRANSCRIPT_URL_BASE_VAR, transcriptUrlBaseFor } from "./agentic/transcript-url.ts";
 import { AGENT_SLA_TIMEOUT } from "./agentSla.ts";
 import { isPlausibleBranchName } from "./baseBranch.ts";
-import { deliveryNodeFacts, redactConnectorValue } from "./deliveryGraph.ts";
+import { isConvergeTarget } from "./convergeTargets.ts";
+import { deliveryNodeFacts, redactConnectorValue, resolveDeliveryFrom } from "./deliveryGraph.ts";
 import { AGENT_QUEUE_WAIT_DEFAULT, AGENT_REPO_SPEC_HEADER, AGENT_SLA_CHECK_MAX_INTERVAL, AGENT_TERMINAL_SUCCESS_STATUSES, agentEnrollmentTarget, assertNever, compileDeliveryGraph, DELIVERY_GRAPH_PROCESS_ID, DELIVERY_NODE_DEFAULT_TIMEOUT, PR_RECONCILE_FIELDS, PR_RECONCILE_PLACEHOLDER, producerGuardFacts, redactFreeText, redactProbeTargetForDisplay, requiredEmitsByNodeId, skipNullableEmits } from "./deliveryGraphCompiler.ts";
 import { GENERIC_HUMAN_FORM, resolveHumanForm } from "./deliveryHuman.ts";
 import type { DeliveryLayoutInfo, LayoutWithFallbackOptions } from "./deliveryLayout.ts";
@@ -30,6 +31,7 @@ import { renderPublicArtefactHygiene } from "./publicArtefactHygiene.ts";
 import { renderPushContract } from "./pushContract.ts";
 import { DEFAULT_PROBE_POLL_EVERY, parseProbe, readinessPollEvery, readinessTimeout } from "./readiness.ts";
 import { agentNodeRepoEnvelope, flattenAgentTaskEnvelope, isResolvableRepo, RepoEnvelopeConflictError, RepoEnvelopeUnresolvedError, runScopedBranch } from "./repoEnvelope.ts";
+import { normaliseRepo } from "./repoLockStore.ts";
 import { isoDuration, isoDurationToMs } from "./reviewWait.ts";
 
 /** The content digest of a compiled graph — `sha256(semanticBpmn)[:12]` — the single source of truth
@@ -66,6 +68,8 @@ export interface DeliveryRunTimeouts {
    * node escalation twins, and any `converge*` connector's enrolled PR) become eligible for steward
    * auto-resolution. Seeded as a run-root variable and persisted on the `delivery_graph_runs` row. */
   autoResolveEscalations?: boolean;
+  /** Where the resolved opt-in came from (issue #1357); the dispatch door resolves it. */
+  autoResolveEscalationsSource?: "explicit" | "default";
 }
 
 export interface DeliveryRunOptions extends DeliveryRunTimeouts {
@@ -115,7 +119,7 @@ export interface DeliveryRunOptions extends DeliveryRunTimeouts {
   repoless?: boolean;
 }
 
-const DEFAULTS: Required<Omit<DeliveryRunTimeouts, "escalationAssignee" | "autoResolveEscalations">> = {
+const DEFAULTS: Required<Omit<DeliveryRunTimeouts, "escalationAssignee" | "autoResolveEscalations" | "autoResolveEscalationsSource">> = {
   nodeTimeout: DELIVERY_NODE_DEFAULT_TIMEOUT,
   probeTimeout: "PT30M",
   probePollEvery: DEFAULT_PROBE_POLL_EVERY,
@@ -130,10 +134,91 @@ const EMPTY_REQUIRED_EMITS: ReadonlySet<string> = new Set<string>();
  * union mirrored by the compiler's `ioMappingLines` — the two must agree on field names (a drift here
  * silently seeds `null` into a node body), so both derive from the same node kinds. */
 type NodeInput =
-  | { jobType: string; appendPrompt: string; timeout: string; slaCheckEvery: string; queueWait: string; enrollment?: { target: string; dedupeKey: string } }
+  | { jobType: string; appendPrompt: string; timeout: string; slaCheckEvery: string; queueWait: string; lock: AgentStepLock; enrollment?: { target: string; dedupeKey: string } }
   | { gateKey: string; probe: unknown; probeTimeout: string; probePollEvery: string; probePollEveryDefaulted: boolean }
   | { escalationSlaTimeout: string; escalationAssignee: string | null; prompt: string; nodeId: string; emits: DeliveryFact[] }
   | { target: string; dedupeKey: string | null; payload: Record<string, unknown> | null; timeout: string };
+
+/** The repo lock an `agent` step takes (issue #1348): the step's resolved repository (null for a
+ * `repoless` run or an unresolvable cell — no lock) and its node-qualified lock run key. The compiled
+ * lock scaffold reads both from `nodeInputs.<el>.lock`. */
+export interface AgentStepLock {
+  repo: string | null;
+  runKey: string;
+  /** Keep the shared hold past the step's own completion (PR #1363 review): the step feeds a downstream
+   * `connector[converge*]` that enrolls its PR, so releasing at the step's end would leave the repo with
+   * no holder until enrollment and let a queued exclusive run in. The graph's terminal reconciliation
+   * (`pollDeliveryGraphPhase`) or the cancel door releases it instead. */
+  holdToEnd: boolean;
+}
+
+/** Agent node ids that hand their output to a downstream converge connector (PR #1363 review) — the
+ * steps whose repo lock must be held until the graph ends rather than released at the step's end. */
+export function agentsFeedingConvergeConnector(graph: Pick<DeliveryGraph, "nodes" | "edges">): Set<string> {
+  const converge = new Set(graph.nodes.filter((n) => n.kind === "connector" && isConvergeTarget(String(n.connector?.target ?? "").trim())).map((n) => n.id));
+  const agents = new Set(graph.nodes.filter((n) => n.kind === "agent").map((n) => n.id));
+  const out = new Set<string>();
+  // Resolve `from` with the validator's canonical rule (a node id may contain dots; a fact cannot) —
+  // never split on the first dot, which maps `open.impl.pr` to `open`.
+  const nodeFacts = deliveryNodeFacts(graph);
+  for (const e of graph.edges ?? []) {
+    const from = resolveDeliveryFrom(String(e.from), nodeFacts).nodeId;
+    if (agents.has(from) && converge.has(String(e.to))) out.add(from);
+  }
+  return out;
+}
+
+/** Known deadlock guard (issue #1372, until the hold handoff ships): a hold-to-end agent step keeps
+ * its shared repo lock until the graph ends, so ANY agent step downstream of it that locks the SAME repo
+ * (e.g. `A → converge-merge → wait(merged) → B`) can never be granted once an exclusive request is
+ * queued (writer priority) — and A's hold is only released when B finishes. Reject that shape at submit
+ * with a clear validation error rather than ship a silent deadlock. */
+export function holdToEndDeadlocks(
+  graph: Pick<DeliveryGraph, "nodes" | "edges">,
+  holdToEnd: ReadonlySet<string>,
+  lockRepoByNodeId: ReadonlyMap<string, string | null>,
+): { path: string; message: string }[] {
+  const nodeFacts = deliveryNodeFacts(graph);
+  const next = new Map<string, Set<string>>();
+  for (const e of graph.edges ?? []) {
+    const from = resolveDeliveryFrom(String(e.from), nodeFacts).nodeId;
+    const set = next.get(from) ?? new Set<string>();
+    set.add(String(e.to));
+    next.set(from, set);
+  }
+  const errors: { path: string; message: string }[] = [];
+  for (const a of holdToEnd) {
+    const repo = lockRepoByNodeId.get(a) ?? null;
+    if (repo === null) continue;
+    // Compare on the SAME canonical key `acquireRepoLock` uses, so `o/r` and `O/R` count as one lock.
+    const lockKey = normaliseRepo(repo);
+    const seen = new Set<string>();
+    const stack = [...(next.get(a) ?? [])];
+    while (stack.length > 0) {
+      const id = stack.pop();
+      if (id === undefined || seen.has(id)) continue;
+      seen.add(id);
+      const other = lockRepoByNodeId.get(id) ?? null;
+      if (id !== a && other !== null && normaliseRepo(other) === lockKey) {
+        errors.push({
+          path: `nodes.${id}`,
+          message:
+            `repo-lock deadlock: agent step "${id}" locks ${repo} downstream of "${a}", which feeds a converge connector and holds its ${repo} lock until the graph ends; ` +
+            `a queued exclusive run would block "${id}" forever (issue #1372). Split the graph or target a different repository.`,
+        });
+      }
+      for (const n of next.get(id) ?? []) stack.push(n);
+    }
+  }
+  return errors;
+}
+
+/** The node-qualified repo-lock run key of a graph `agent` step (issue #1348) — the ONE derivation the
+ * seed and the tests share. Scoped by the run key + element, so two steps of one graph hold separate
+ * (shared) rows and never block each other. */
+export function agentStepLockRunKey(runKey: string, element: string): string {
+  return `${runKey}:${element}:lock`;
+}
 
 /** The result of compiling + preparing a graph for deployment: the content-addressed process id, the
  * deployable BPMN (base id rewritten), and the seeded `nodeInputs` map — everything `runDeliveryGraph`
@@ -222,12 +307,31 @@ export async function prepareDeliveryGraph(
   // which also counts the converge/merge enrollment as a required consumer of `pr` (#962), so the
   // prompt can never omit a requirement the compiled gate enforces.
   const requiredByNodeId = requiredEmitsByNodeId(graph.nodes, compiled.resolved.edges);
+  // Issue #1348: each agent step locks its EFFECTIVE repository (the SAME resolution the envelope
+  // injection uses); a `repoless` run, or a cell with no usable repository, takes no lock.
+  const lockRepoByNodeId = new Map<string, string | null>(
+    resolveAgentNodeRepos(graph, options).map((r) => [r.nodeId, options.repoless !== true && isResolvableRepo(r.repository) ? r.repository : null]),
+  );
+  const holdToEnd = agentsFeedingConvergeConnector(graph);
+  const holdDeadlocks = holdToEndDeadlocks(graph, holdToEnd, lockRepoByNodeId);
+  if (holdDeadlocks.length > 0) return { ok: false, errors: holdDeadlocks };
   const nodeFacts = deliveryNodeFacts(graph);
   const nodeInputs: Record<string, NodeInput> = {};
   for (const node of graph.nodes) {
     const element = elementByNodeId.get(node.id);
     if (element === undefined) continue; // unreachable — resolved covers every node — but keep total.
-    nodeInputs[element] = buildNodeInput(node, { runKey, executionScope, element, ...timeouts, probePollEveryDefaulted, requiredEmits: requiredByNodeId.get(node.id) ?? EMPTY_REQUIRED_EMITS, skipNullable: skipNullableEmits(node, graph.nodes, compiled.resolved.edges, nodeFacts), guardFacts: producerGuardFacts(node.id, compiled.resolved.edges, nodeFacts) });
+    nodeInputs[element] = buildNodeInput(node, {
+      runKey,
+      executionScope,
+      element,
+      ...timeouts,
+      probePollEveryDefaulted,
+      requiredEmits: requiredByNodeId.get(node.id) ?? EMPTY_REQUIRED_EMITS,
+      skipNullable: skipNullableEmits(node, graph.nodes, compiled.resolved.edges, nodeFacts),
+      lockRepo: lockRepoByNodeId.get(node.id) ?? null,
+      lockHoldToEnd: holdToEnd.has(node.id),
+      guardFacts: producerGuardFacts(node.id, compiled.resolved.edges, nodeFacts),
+    });
   }
   return {
     ok: true,
@@ -315,6 +419,7 @@ async function deployAndStart(
     // escalation (and the delivery-connector's `converge*` enrollment) inherits the opt-in. The
     // durable record the steward's eligibility reads is the `delivery_graph_runs` row (dispatch).
     autoResolveEscalations: options.autoResolveEscalations === true,
+    autoResolveEscalationsSource: options.autoResolveEscalationsSource ?? "explicit",
   };
   const { processInstanceKey } = await engine.createInstance({ processDefinitionId, variables: seeded });
   // The engine can yield a numeric key; `DeliveryRunHandle.processInstanceKey` is typed `string` and
@@ -731,7 +836,7 @@ export function renderProducerContract(requiredEmits: readonly DeliveryFact[], s
  * subProcess ioMapping pulls. Total over the closed kind set. */
 function buildNodeInput(
   node: DeliveryNode,
-  ctx: { runKey: string; executionScope: string; element: string; nodeTimeout: string; probeTimeout: string; probePollEvery: string; probePollEveryDefaulted: boolean; escalationSlaTimeout: string; escalationAssignee: string | null; requiredEmits: ReadonlySet<string>; skipNullable?: ReadonlySet<string>; guardFacts?: ReadonlySet<string> },
+  ctx: { runKey: string; executionScope: string; element: string; nodeTimeout: string; probeTimeout: string; probePollEvery: string; probePollEveryDefaulted: boolean; escalationSlaTimeout: string; escalationAssignee: string | null; requiredEmits: ReadonlySet<string>; skipNullable?: ReadonlySet<string>; lockRepo?: string | null; lockHoldToEnd?: boolean; guardFacts?: ReadonlySet<string> },
 ): NodeInput {
   switch (node.kind) {
     case "agent": {
@@ -765,7 +870,7 @@ function buildNodeInput(
       const enrollmentTarget = agentEnrollmentTarget(node.agent);
       const enrollment = enrollmentTarget !== null ? { enrollment: { target: enrollmentTarget, dedupeKey: `${ctx.executionScope}:${ctx.element}:enrollment` } } : {};
       const agentTimeout = isoDuration(node.agent.timeout, ctx.nodeTimeout);
-      return { jobType: node.agent.jobType, appendPrompt: renderIdempotencyPreamble() + renderCiWaitContract() + basePrompt + renderEmitContract(emits) + renderProducerContract(requiredEmits, requiredEmits.filter((f) => ctx.skipNullable?.has(f.name) === true), emits.filter((f) => ctx.guardFacts?.has(f.name) === true && !ctx.requiredEmits.has(f.name))) + renderPushContract() + renderFrictionNotes() + renderPublicArtefactHygiene(), timeout: agentTimeout, slaCheckEvery: agentSlaCheckEvery(agentTimeout), queueWait: agentQueueWait(agentTimeout), ...enrollment };
+      return { jobType: node.agent.jobType, appendPrompt: renderIdempotencyPreamble() + renderCiWaitContract() + basePrompt + renderEmitContract(emits) + renderProducerContract(requiredEmits, requiredEmits.filter((f) => ctx.skipNullable?.has(f.name) === true), emits.filter((f) => ctx.guardFacts?.has(f.name) === true && !ctx.requiredEmits.has(f.name))) + renderPushContract() + renderFrictionNotes() + renderPublicArtefactHygiene(), timeout: agentTimeout, slaCheckEvery: agentSlaCheckEvery(agentTimeout), queueWait: agentQueueWait(agentTimeout), lock: { repo: ctx.lockRepo ?? null, runKey: agentStepLockRunKey(ctx.runKey, ctx.element), holdToEnd: ctx.lockHoldToEnd === true }, ...enrollment };
     }
     case "wait": {
       const probe = parseProbe(node.wait, { allowLateBoundTarget: true });

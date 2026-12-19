@@ -15,13 +15,16 @@
 import { InvalidAgentSlaOverrideError, parseAgentSlaOverride } from "../app/agentSla.ts";
 import { withProcessInstanceKey } from "../app/apiShape.ts";
 import { autoAcceptPolicyLockKey, clearAutoAcceptPolicy, parseAutoAcceptAfterRounds, setAutoAcceptPolicy, withKeyLock } from "../app/autoAccept.ts";
+import { explicitAutoResolveEscalations } from "../app/autoResolveEscalations.ts";
 import {
+  ADOPTED_FEATURE_AUTO_RESOLVE_WARNING,
   ALREADY_RUNNING_WARNING,
   customInstructionsWarnings,
 } from "../app/effectiveSettings.ts";
 import { startFeature } from "../app/feature.ts";
 import { ContradictoryFeatureFlagsError, type FeatureFlags, resolveFeatureFlags } from "../app/featureFlags.ts";
-import { blockedOnWithIssueDependencies, type FeatureReadiness, parseFeatureReadiness } from "../app/featureReadiness.ts";
+import { blockedOnWithIssueDependencies, type FeatureReadiness, InvalidProbeTimeoutError, parseFeatureReadiness } from "../app/featureReadiness.ts";
+import { clearFollowUpPolicy, parseFollowUpPolicy, setFollowUpPolicy } from "../app/followUps.ts";
 import { BaseBranchMustExistError, fetchDefaultBranch } from "../app/github.ts";
 import {
   admitPlan,
@@ -179,7 +182,8 @@ export default defineOperation("startFeature", async ({ body }, app) => {
   const { converge, autoMerge, humanApproval } = flags;
   // Opt-in escalation steward (issue #889): only when explicitly requested does this run's
   // escalations become eligible for steward auto-resolution. Default off.
-  const autoResolveEscalations = "autoResolveEscalations" in body && body.autoResolveEscalations === true;
+  // Absent ⇒ the project default NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT (issue #1357); explicit false opts out.
+  const autoResolveEscalations = explicitAutoResolveEscalations(body);
   // Repo-lock mode (issue #1315): `exclusive: true` waits for every other run in the repo to finish and
   // holds the repo alone; the default (absent/false) is a shared lock. A non-boolean is a 400.
   const exclusive = parseExclusive(body);
@@ -215,8 +219,13 @@ export default defineOperation("startFeature", async ({ body }, app) => {
       readiness: "readiness" in body ? body.readiness : undefined,
       blockedOn,
       consumerPackage: "consumerPackage" in body ? body.consumerPackage : undefined,
+      probeTimeout: "probeTimeout" in body ? body.probeTimeout : undefined,
     });
   } catch (err) {
+    if (err instanceof InvalidProbeTimeoutError) {
+      app.log.warn("start-feature rejected: invalid probeTimeout", { message: err.message });
+      return { status: 400, body: { error: err.message, field: err.field } };
+    }
     const message = err instanceof Error ? err.message : "invalid readiness gate";
     app.log.warn("start-feature rejected: invalid readiness gate", { message });
     return { status: 400, body: { error: message } };
@@ -262,6 +271,13 @@ export default defineOperation("startFeature", async ({ body }, app) => {
   // Opt-in auto-accept of residual "Needs a closer look" findings after N rounds (issue #1133). A
   // present-but-invalid value is a 400; 0 = explicitly off (overrides a repo default).
   const autoAccept = parseAutoAcceptAfterRounds(Reflect.get(body, "autoAcceptAfterRounds"));
+  // Per-run merged-PR follow-up policy (issue #1259): task | dispatch | off; omitted = repo default.
+  const rawFollowUps = Reflect.get(body, "followUps");
+  const followUps = parseFollowUpPolicy(rawFollowUps);
+  if (rawFollowUps !== undefined && rawFollowUps !== null && followUps === undefined) {
+    app.log.warn("start-feature rejected: invalid followUps");
+    return { status: 400, body: { error: "followUps must be one of task, dispatch, off" } };
+  }
   if ("error" in autoAccept) {
     app.log.warn("start-feature rejected: invalid autoAcceptAfterRounds", { message: autoAccept.error });
     return { status: 400, body: { error: autoAccept.error } };
@@ -287,6 +303,10 @@ export default defineOperation("startFeature", async ({ body }, app) => {
   // A NEW run admitted without the field starts with no per-run override (the repo default applies) —
   // it must not inherit a settled previous run's threshold. An adopted live run keeps its own.
   if (autoAccept.value === undefined && r.outcome === "started") await clearAutoAcceptPolicy(app.data, parsed.planKey);
+  // Follow-up override: written only after validation, inside serialized admission, and AFTER the
+  // re-seed froze the previous run's policy onto its unharvested PR (issue #1259 review).
+  if (followUps !== undefined) setFollowUpPolicy(app.data, parsed.planKey, followUps);
+  if (followUps === undefined && r.outcome === "started") await clearFollowUpPolicy(app.data, parsed.planKey);
   return r;
   });
   app.log.info("feature run intake", {
@@ -323,8 +343,17 @@ export default defineOperation("startFeature", async ({ body }, app) => {
   // for a run this request actually started. On `already-active` the request's flags were NOT applied
   // (the live run keeps its own), so echoing them would misreport e.g. autoMerge:true on a review-only
   // run — the very silent drop #1041 fixes. Omit them there.
+  // The one exception is an explicit autoResolveEscalations opt-in, which IS adopted onto the live run
+  // (issue #1357): report it as applied rather than claiming nothing was.
   if (result.outcome === "already-active") {
-    return { status: 202, body: { ...withProcessInstanceKey(result), warnings: [ALREADY_RUNNING_WARNING] } };
+    const { autoResolveEscalationsAdopted, ...rest } = result;
+    if (autoResolveEscalationsAdopted === true) {
+      return {
+        status: 202,
+        body: { ...withProcessInstanceKey(rest), autoResolveEscalations: true, warnings: [ADOPTED_FEATURE_AUTO_RESOLVE_WARNING] },
+      };
+    }
+    return { status: 202, body: { ...withProcessInstanceKey(rest), warnings: [ALREADY_RUNNING_WARNING] } };
   }
   return {
     status: 202,

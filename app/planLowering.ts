@@ -171,6 +171,8 @@ export async function lowerAdmittedSet(
       // SQLite 0|1 (and any pre-124 row that predates the column reads as 0 ⇒ opted out, the safe
       // default).
       autoResolveEscalations: staged.auto_resolve_escalations === 1,
+      // Preserve the staged source (issue #1357): a default-derived 0/1 must not be re-labelled explicit.
+      autoResolveEscalationsSource: staged.auto_resolve_escalations_source === "default" ? "default" : "explicit",
     });
   }
 

@@ -25,8 +25,9 @@ import type { AppJobHandler } from "@nanobpm/urban";
 import { matchTags, tag } from "@nanobpm/urban/effect";
 import { abandonTokenFromUrl } from "../../app/abandon.ts";
 import { taskCompletions } from "../../app/agentCompletion.ts";
-import { githubAssessmentCarryReader, postAssessmentCarried } from "../../app/assessmentCarry.ts";
+import { githubAssessmentCarryReader, postAssessmentCarried, postAssessmentCarriedStrict } from "../../app/assessmentCarry.ts";
 import { checkBaseTarget, classifyBaseGuard } from "../../app/baseGuard.ts";
+import { loadStewardGrants } from "../../app/closerLookSteward.ts";
 import { type HeadReader, makeDefaultReadHead } from "../../app/currentHead.ts";
 import { findPostedCommand, parseRetryAt, postEnqueueCommentWithRetry, retryAtToken } from "../../app/enqueueComment.ts";
 import {
@@ -35,6 +36,7 @@ import {
   enqueueViaComment,
   fetchBranchHead,
   fetchDraftHold,
+  fetchIsDraft,
   fetchLatestCopilotReview,
   fetchPrHead,
   fetchPrState,
@@ -55,6 +57,7 @@ import {
   classifyAssessmentAnswer,
   HUMAN_ASSESSMENT_OUTCOME,
   isAssessmentOnly,
+  STEWARD_ACCEPTOR,
   verifiedAssessmentAnswer,
 } from "../../app/humanAssessment.ts";
 import { type IssueComment, listIssueComments } from "../../app/issuePrLink.ts";
@@ -68,6 +71,12 @@ function parseCommentId(detail: string | null): number | null {
   return m ? Number(m[1]) : null;
 }
 
+import {
+  headCiGreen,
+  rebaseReviewDecision,
+  recordRebaseDecision,
+  reviewVerdictClean,
+} from "../../app/rebaseReviewCarry.ts";
 import { isReviewMissingOrStale, parseReviewHead, REVIEW_WAIT_ENDED_OUTCOME, reviewHeadToken } from "../../app/reviewWait.ts";
 import {
   abandonClosedPr,
@@ -128,9 +137,10 @@ const defaultReadThreads: MergeThreadsReader = (repo, prNumber) =>
   fetchReviewThreads(repo, prNumber, process.env.GITHUB_TOKEN ?? "");
 
 /** PR conversation-comment reader (issue #1037: a `nano-assessment: accept <sha>` marker). */
-export type MergeCommentsReader = (repo: string, prNumber: number) => Promise<IssueComment[] | null>;
-const defaultReadComments: MergeCommentsReader = (repo, prNumber) =>
-  listIssueComments(repo, prNumber, process.env.GITHUB_TOKEN ?? "");
+/** `signal` (issue #1430) cancels the read when a bounded caller inside the dependency lock abandons it. */
+export type MergeCommentsReader = (repo: string, prNumber: number, signal?: AbortSignal) => Promise<IssueComment[] | null>;
+const defaultReadComments: MergeCommentsReader = (repo, prNumber, signal) =>
+  listIssueComments(repo, prNumber, process.env.GITHUB_TOKEN ?? "", undefined, signal);
 
 const BLOCK_UNVERIFIABLE_REVIEW =
   "the PR's Copilot review state or current HEAD could not be read, so a head-current reviewer verdict cannot be verified (the backstop fails CLOSED on an unverifiable read)";
@@ -156,9 +166,9 @@ export function makeHandler(deps: {
   readThreads?: MergeThreadsReader;
   readComments?: MergeCommentsReader;
   /** Human draft-hold reader (issue #1140); tests stub it. */
-  readDraftHold?: (repo: string, number: number) => Promise<boolean | null>;
+  readDraftHold?: (repo: string, number: number, signal?: AbortSignal) => Promise<boolean | null>;
   /** Live draft flag for the late hold re-check before each landing side effect (issue #1140); tests stub it. */
-  readIsDraft?: (repo: string, number: number) => Promise<boolean | null>;
+  readIsDraft?: (repo: string, number: number, signal?: AbortSignal) => Promise<boolean | null>;
   /** Budget for each operator-hold GitHub read (default {@link HOLD_READ_BUDGET_MS}); a timeout holds. */
   holdReadBudgetMs?: number;
   /** Canonical merged confirmation (state MERGED + mergedAt, issue #1221); tests stub it. */
@@ -167,6 +177,12 @@ export function makeHandler(deps: {
   carry?: {
     reader: (repo: string, prNumber: number) => AssessmentCarryReader | null;
     post: (repo: string, prNumber: number, marker: string) => Promise<void>;
+    /** Rebase-carry comment poster that REJECTS on failure (the audit row is written only after it
+     * resolves). Omitted ⇒ `post`. */
+    postStrict?: (repo: string, prNumber: number, marker: string) => Promise<void>;
+    /** PR conversation comment bodies, to reconcile a rebase-carry comment a crashed attempt already
+     * posted (null/throw ⇒ unreadable, not recorded this poll). Omitted ⇒ none (unit fixtures). */
+    listComments?: (repo: string, prNumber: number) => Promise<readonly string[] | null>;
   };
   /** Retry bounds for posting the enqueue comment (issue #1239); tests shrink them. */
   enqueueRetry?: { maxAttempts?: number; baseDelayMs?: number; maxDelayMs?: number; sleep?: (ms: number) => Promise<void>; now?: () => number };
@@ -184,10 +200,12 @@ export function makeHandler(deps: {
   };
 }): AppJobHandler<In, Out> {
   const { readReview, readHeadSha } = deps;
-  const readDraftHold = deps.readDraftHold ?? ((r: string, n: number) => fetchDraftHold(r, n, process.env.GITHUB_TOKEN ?? ""));
+  const readDraftHold = deps.readDraftHold ?? ((r: string, n: number, signal?: AbortSignal) => fetchDraftHold(r, n, process.env.GITHUB_TOKEN ?? "", undefined, signal));
   const readIsDraft =
     deps.readIsDraft ??
-    (async (r: string, n: number) => (await fetchPrState(r, n, process.env.GITHUB_TOKEN ?? ""))?.isDraft ?? null);
+    // Cancellable (issue #1430): the bounded caller's signal reaches the transport, so an abandoned
+    // read never keeps running after the dependency lock is released.
+    ((r: string, n: number, signal?: AbortSignal) => fetchIsDraft(r, n, process.env.GITHUB_TOKEN ?? "", undefined, signal));
   const holdBudgetMs = deps.holdReadBudgetMs ?? HOLD_READ_BUDGET_MS;
   const readThreads = deps.readThreads ?? defaultReadThreads;
   const readComments = deps.readComments ?? defaultReadComments;
@@ -273,7 +291,7 @@ export function makeHandler(deps: {
     return row != null && Reflect.get(row, "merge_requested") === 0;
   };
   const intentWithdrawn = await readIntentWithdrawn();
-  const draftHeld = pre?.isDraft === true && (await boundedRead(() => readDraftHold(repo, prNumber), holdBudgetMs)) !== false;
+  const draftHeld = pre?.isDraft === true && (await boundedRead((signal) => readDraftHold(repo, prNumber, signal), holdBudgetMs)) !== false;
   // LATE re-check before EVERY landing side effect (enqueue post, each enqueue retry, the direct merge):
   // the operator can withdraw intent or re-draft the PR after the snapshot above, and an enqueue retry
   // can wait minutes. Returns the hold reason, or null when still clear. Any unreadable input is a hold
@@ -284,9 +302,9 @@ export function makeHandler(deps: {
   // Each remote read is BOUNDED (PR #1314 review): the worker holds the dependency lock, so a stalled
   // GitHub read must not wedge it (and the withdrawal pass waiting on that lock). Timeout = unknown = hold.
   const remoteHold = async (): Promise<string | null> => {
-    const draft = await boundedRead(() => readIsDraft(repo, prNumber), holdBudgetMs);
+    const draft = await boundedRead((signal) => readIsDraft(repo, prNumber, signal), holdBudgetMs);
     if (draft === null) return "draft state could not be re-read before landing";
-    if (draft && (await boundedRead(() => readDraftHold(repo, prNumber), holdBudgetMs)) !== false) return "the PR was put on a draft hold before landing";
+    if (draft && (await boundedRead((signal) => readDraftHold(repo, prNumber, signal), holdBudgetMs)) !== false) return "the PR was put on a draft hold before landing";
     return null;
   };
   const intentHold = async (): Promise<string | null> => {
@@ -331,7 +349,51 @@ export function makeHandler(deps: {
   // rebase/fix push moved the head, or no review exists yet) is not a human decision — the only
   // remedy is "request a Copilot review and wait for it". Return `review-pending` so the model
   // requests the review itself and waits on a bounded timer, escalating only when it never arrives.
+  // CLEAN-REBASE CARRY (issue #1497): a head moved only by a rebase/merge from base that applied every
+  // hunk of the PR unchanged keeps the converged review verdict — no new review round. A rebase that
+  // resolved conflicts by hand still takes the review-pending path, scoped to the conflict resolution.
+  let carried = false;
   if (!unverifiable && isReviewMissingOrStale(backstopReview.commitId, headTrimmed)) {
+    const decision = await rebaseReviewDecision({
+      reviewedHead: backstopReview.commitId,
+      head: headTrimmed,
+      reviewClean: await reviewVerdictClean(backstopReview.body, () => readThreads(repo, prNumber)),
+      reader: carry.reader(repo, prNumber),
+    });
+    // A carry skips the review, so it must PIN required-CI-green to the exact head it carries onto:
+    // `merge-ready` carries no SHA, and a rebase pushed after that poll is not CI-verified (PR #1502
+    // review). A fresh state read for this head that isn't CLEAN falls back to the review path.
+    // Readiness is judged under the repo's merge protocol (declared requiredChecks, Mergify pre-enqueue);
+    // an unreadable protocol fails closed to the review path.
+    let carryCiGreen = false;
+    if (decision.kind === "carried") {
+      const [carryState, carryProtocol] = await Promise.all([
+        fetchPrState(repo, prNumber, token, { fresh: true, withReviewThreads: true }).catch(() => null),
+        boundedRead((signal) => loadProtocol(repo, token, signal), lockIoMs),
+      ]);
+      carryCiGreen = headCiGreen(carryState, headTrimmed, carryProtocol);
+    }
+    if (decision.kind === "scoped" || (decision.kind === "carried" && carryCiGreen)) {
+      // Record the path once per head in the PR timeline (the merge audit + one PR comment) through THE
+      // one shared recorder (also used by the poller): it reconciles a comment a crashed attempt already
+      // posted, and serializes check/post/record per PR, so a retry never duplicates the timeline entry.
+      // The carry LANDS only once its timeline record is durable (PR #1502 review): landing with a
+      // failed post would merge without the record, and the already-merged short-circuit then never
+      // retries it.
+      const recorded = await recordRebaseDecision(prKey, decision, {
+        audit: app.data.table("merges", "id"),
+        listComments: () => (carry.listComments ?? (async () => []))(repo, prNumber),
+        post: (body) => (carry.postStrict ?? carry.post)(repo, prNumber, body),
+        now,
+        log: (msg) => app.log("warn", `merge: ${msg}`, { prKey }),
+      });
+      carried = decision.kind === "carried" && recorded;
+      // A verified clean carry whose RECORDING failed is a transient I/O fault, not a missing review:
+      // take the bounded merge-retry route (no new review round), still never landing unrecorded.
+      if (decision.kind === "carried" && !recorded) return { mergeStatus: "retry", mergeCooldown: false };
+    }
+  }
+  if (!unverifiable && !carried && isReviewMissingOrStale(backstopReview.commitId, headTrimmed)) {
     await recordUnlessRepeat(app.data, {
       pr_key: prKey,
       outcome: "review-pending",
@@ -405,7 +467,7 @@ export function makeHandler(deps: {
     validCompletion &&
     head0 !== undefined &&
     String(head0.outcome ?? "") === "review-findings" &&
-    String(head0.method ?? "") === "human-assessment" &&
+    (String(head0.method ?? "") === "human-assessment" || String(head0.method ?? "") === "steward-assessment") &&
     parseReviewHead(typeof head0.detail === "string" ? head0.detail : null) === headTrimmed &&
     assessmentFixCompletionId(typeof head0.detail === "string" ? head0.detail : null) === completionId;
   // A recorded verified `fix` replays on redelivery REGARDLESS of the latest verdict: a newer clean
@@ -422,6 +484,9 @@ export function makeHandler(deps: {
     // on THIS instance recorded after the park. The job's inherited `answer` variable is never trusted
     // on its own: a redelivered job, an agent/steward answer, or an auto-applied replay must not land.
     let answer: string | null = null;
+    // Who made the verified decision: the escalation steward (issue #1358) is recorded as such, never
+    // as a human approval.
+    let answeredBySteward = false;
     if (parkedOnThisHead) {
       const row = validCompletion ? await taskCompletions(app.data).get(completionId).catch(() => null) : null;
       answer = verifiedAssessmentAnswer(row, {
@@ -429,14 +494,18 @@ export function makeHandler(deps: {
         processInstanceKey: job.processInstanceKey != null ? String(job.processInstanceKey) : "",
         parkedAt: String(newest.at ?? ""),
       });
+      answeredBySteward = answer !== null && row?.actor_kind === "agent";
     }
     const decision = classifyAssessmentAnswer(answer);
     // A verified acceptance already recorded for THIS head survives landing retries: once an
     // `assessment-accepted` row exists for the head, a later `retry` row must not re-open the
     // assessment (it is no longer the newest row). A new head needs a new decision.
+    // A STEWARD acceptance is never cached: its authority is a live, revertible grant, so each landing
+    // retry re-derives it below against `loadStewardGrants` (review r4958641250).
     const acceptedBefore = prior.some(
       (r) =>
         String(r.outcome ?? "") === "assessment-accepted" &&
+        String(r.method ?? "") !== "steward-assessment" &&
         parseReviewHead(typeof r.detail === "string" ? r.detail : null) === headTrimmed,
     );
     if (decision === "fix" && replayFix) {
@@ -446,8 +515,8 @@ export function makeHandler(deps: {
       await app.data.table("merges", "id").insert({
         pr_key: prKey,
         outcome: "review-findings",
-        method: "human-assessment",
-        detail: `human assessment answered fix — re-entering convergence ${reviewHeadToken(headTrimmed)} ${assessmentFixCompletionToken(completionId)}`,
+        method: answeredBySteward ? "steward-assessment" : "human-assessment",
+        detail: `${answeredBySteward ? "steward" : "human"} assessment answered fix — re-entering convergence ${reviewHeadToken(headTrimmed)} ${assessmentFixCompletionToken(completionId)}`,
         at: now,
       });
       return { mergeStatus: "review-findings", assessmentAnswer: String(answer).trim() };
@@ -455,19 +524,23 @@ export function makeHandler(deps: {
     const acceptance: AssessmentAcceptance =
       acceptedBefore || decision === "accept" || comments === null
         ? { kind: "none" }
-        : await acceptanceFor(comments, headTrimmed, carry.reader(repo, prNumber));
+        : await acceptanceFor(comments, headTrimmed, carry.reader(repo, prNumber), await loadStewardGrants(app.data, prKey));
     if (acceptance.kind === "carried") await carry.post(repo, prNumber, acceptance.marker);
+    const byStewardAcceptance =
+      decision === "accept"
+        ? answeredBySteward
+        : (acceptance.kind === "exact" || acceptance.kind === "carried") && acceptance.acceptor === STEWARD_ACCEPTOR;
     if (acceptedBefore) {
       openFindings = [];
     } else if (decision === "accept" || acceptance.kind === "exact" || acceptance.kind === "carried") {
       await app.data.table("merges", "id").insert({
         pr_key: prKey,
         outcome: "assessment-accepted",
-        method: "human-assessment",
+        method: byStewardAcceptance ? "steward-assessment" : "human-assessment",
         detail:
           acceptance.kind === "carried"
-            ? `a human acceptance of ${acceptance.from.slice(0, 7)} carried to this merge-only head (PR diff unchanged) ${reviewHeadToken(headTrimmed)}`
-            : `a human accepted the "Needs a closer look" verdict ${reviewHeadToken(headTrimmed)}`,
+            ? `${byStewardAcceptance ? "a steward" : "a human"} acceptance of ${acceptance.from.slice(0, 7)} carried to this merge-only head (PR diff unchanged) ${reviewHeadToken(headTrimmed)}`
+            : `${byStewardAcceptance ? "the escalation steward (agent)" : "a human"} accepted the "Needs a closer look" verdict ${reviewHeadToken(headTrimmed)}`,
         at: now,
       });
       openFindings = [];
@@ -632,8 +705,10 @@ export function makeHandler(deps: {
         // Read the comments before EVERY prospective enqueue (review #1220): a maintainer may already
         // have queued the PR with no local audit row, and Mergify's status comment then says so.
         const priorComments = await boundedRead(
-          () => readComments(repo, prNumber),
-          priorEnqueue !== undefined && windowLeft > 0 ? windowLeft : confirmBoundMs,
+          (signal) => readComments(repo, prNumber, signal),
+          // Never longer than the lock I/O budget (issue #1430): this read runs INSIDE the dependency
+          // lock, so its bound must not exceed the deadline every other in-lock read honours.
+          Math.min(lockIoMs, priorEnqueue !== undefined && windowLeft > 0 ? windowLeft : confirmBoundMs),
         );
         const priorAnchorId = parseCommentId(
           typeof priorEnqueue?.detail === "string" ? priorEnqueue.detail : null,
@@ -690,7 +765,7 @@ export function makeHandler(deps: {
           detail = `already enqueued for this head (Mergify confirmed) ${reviewHeadToken(verifiedHead ?? "")}`;
         } else if (priorAckPending) {
           const v = await awaitMergifyEnqueue({
-            readComments: () => readComments(repo, prNumber),
+            readComments: (signal) => readComments(repo, prNumber, signal),
             postedAt: String(priorEnqueue?.at ?? ""),
             command: comment,
             commandId: priorAnchorId,
@@ -776,8 +851,10 @@ export function makeHandler(deps: {
               findPosted: async () =>
                 findPostedCommand(
                   await boundedRead(
-                    () => readComments(repo, prNumber),
-                    Math.min(confirmBoundMs, postPhaseDeadline - clock()),
+                    (signal) => readComments(repo, prNumber, signal),
+                    // Capped by the lock I/O budget too (PR #1515 review): a stalled scan must not hold
+                    // the dependency lock for the whole confirmation window.
+                    Math.min(lockIoMs, confirmBoundMs, postPhaseDeadline - clock()),
                   ),
                   comment,
                   postedAt,
@@ -856,7 +933,7 @@ export function makeHandler(deps: {
               // Never ASSUME the enqueue took (issue #1165): confirm it from Mergify's reply, and escalate
               // with the specific reason now rather than after the 1 h landing timeout.
               const v = await awaitMergifyEnqueue({
-                readComments: () => readComments(repo, prNumber),
+                readComments: (signal) => readComments(repo, prNumber, signal),
                 // Anchor on when THIS command landed, not the reservation: a status comment edited
                 // during the backoff must not confirm/reject a command Mergify has not answered yet.
                 postedAt: posted.at,
@@ -989,13 +1066,19 @@ export function makeHandler(deps: {
   return handler;
 }
 
+/** The production carry deps: `post` stays best effort (#1052 assessment carry); `postStrict` rejects. */
+export const productionCarry: NonNullable<Parameters<typeof makeHandler>[0]["carry"]> = {
+  reader: (repo, prNumber) => githubAssessmentCarryReader(repo, prNumber, process.env.GITHUB_TOKEN ?? ""),
+  post: (repo, prNumber, marker) => postAssessmentCarried(repo, prNumber, marker, process.env.GITHUB_TOKEN ?? ""),
+  postStrict: (repo, prNumber, marker) => postAssessmentCarriedStrict(repo, prNumber, marker, process.env.GITHUB_TOKEN ?? ""),
+  listComments: async (repo, prNumber) =>
+    (await listIssueComments(repo, prNumber, process.env.GITHUB_TOKEN ?? ""))?.map((c) => c.body) ?? null,
+};
+
 const handler = makeHandler({
   readReview: defaultReadReview,
   readHeadSha: defaultReadHead,
-  carry: {
-    reader: (repo, prNumber) => githubAssessmentCarryReader(repo, prNumber, process.env.GITHUB_TOKEN ?? ""),
-    post: (repo, prNumber, marker) => postAssessmentCarried(repo, prNumber, marker, process.env.GITHUB_TOKEN ?? ""),
-  },
+  carry: productionCarry,
 });
 export default handler;
 
