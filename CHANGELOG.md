@@ -1,3 +1,9 @@
+## [0.295.0](https://github.com/nanobpm/nano-workforce/compare/v0.294.0...v0.295.0) (2026-12-19)
+
+### Features
+
+* **lock:** repo-lock reconciler and legacy-holder re-evaluation in the poller ([#1331](https://github.com/nanobpm/nano-workforce/issues/1331)) ([a827390](https://github.com/nanobpm/nano-workforce/commit/a827390817fdd463f85d4fe22bed26f1a93a10e3))
+
 ## [0.294.0](https://github.com/nanobpm/nano-workforce/compare/v0.293.4...v0.294.0) (2026-12-19)
 
 ### Features
