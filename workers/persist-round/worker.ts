@@ -12,7 +12,7 @@ import type { AppJobHandler } from "@nanobpm/urban";
 import { abandonTokenFromUrl } from "../../app/abandon.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
 import { requireVariables } from "../../app/requiredVariables.ts";
-import { ensurePr, parsePr } from "../../app/service.ts";
+import { ensurePr, parsePr, terminatePrLoop } from "../../app/service.ts";
 import { type Effect, isCommitSha, isEffectKind, recordWorldCheckpoint, WorldStore } from "../../app/world/index.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
@@ -108,6 +108,10 @@ const handler: AppJobHandler<In> = async (job, app) => {
     (await app.data.table<{ pr_key: string; process_key: string | null }>("pull_requests", "pr_key").get(prKey))?.process_key ?? null;
   if (owner !== null && pik !== null && String(owner) !== pik) {
     app.log?.warn?.("persist-round: superseded run — round not recorded", { prKey, round, owner: String(owner), instance: pik });
+    // Never merely early-return (PR #1457 review): the stale instance would route on and could still
+    // mutate the replacement run's row downstream. Terminate it through the canonical loop door,
+    // STRICTLY — a swallowed cancel failure fails this job (retried / incident) instead.
+    if (app.engine) await terminatePrLoop(app.data, app.engine, prKey, pik, "stale persist-round rejected (superseded run)", true);
     return {};
   }
 

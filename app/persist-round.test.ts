@@ -338,3 +338,28 @@ test("persist-round advances current_round when this process instance owns the P
   await handler(job as any, app as any);
   assertEquals((rows.pull_requests!.get("o/r#1") as any).current_round, 4);
 });
+
+// PR #1457 review: a superseded delivery must not merely early-return (its instance would route on
+// and could still mutate the replacement run's row) — it terminates its own stale instance, STRICTLY.
+test("persist-round terminates the superseded instance instead of returning", async () => {
+  const { app, rows } = fakeApp();
+  app.data.table("pull_requests", "pr_key");
+  rows.pull_requests!.set("o/r#1", { pr_key: "o/r#1", process_key: "new", current_round: 3 });
+  const cancelled: string[] = [];
+  (app as any).engine = { cancelInstance: async ({ processInstanceKey }: any) => { cancelled.push(processInstanceKey); } };
+  const job = { processInstanceKey: "old", variables: { prKey: "o/r#1", round: 9, status: "addressed" } };
+  await handler(job as any, app as any);
+  assertEquals(cancelled, ["old"]);
+  assertEquals((rows.pull_requests!.get("o/r#1") as any).current_round, 3);
+});
+
+test("persist-round fails the job when cancelling the superseded instance fails", async () => {
+  const { app, rows } = fakeApp();
+  app.data.table("pull_requests", "pr_key");
+  rows.pull_requests!.set("o/r#1", { pr_key: "o/r#1", process_key: "new", current_round: 3 });
+  (app as any).engine = { cancelInstance: async () => { throw new Error("engine down"); } };
+  const job = { processInstanceKey: "old", variables: { prKey: "o/r#1", round: 9, status: "addressed" } };
+  let threw = false;
+  try { await handler(job as any, app as any); } catch { threw = true; }
+  assertEquals(threw, true, "a swallowed cancel failure would let the stale instance route on");
+});
