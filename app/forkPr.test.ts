@@ -108,3 +108,15 @@ test("a pushable fork with an unknown default branch fails closed", () => {
     assert.deepEqual(classifyPrHead("o/r", { headRef: "x", headRepo: "c/r", headDefaultBranch, maintainerCanModify: true }), { kind: "fork-unresolvable" });
   }
 });
+
+test("PR-round prompts qualify every gh pr|run|issue command with the base --repo (fork origin is the fork)", async () => {
+  const { readFileSync } = await import("node:fs");
+  for (const file of ["review-round.md", "rebase.md"]) {
+    const text = readFileSync(new URL(`../resources/prompts/${file}`, import.meta.url), "utf8");
+    // Each inline-code span or line that contains a gh pr|run|issue command.
+    const commands = text.match(/gh (?:pr|run|issue) [^`\n]*/g) ?? [];
+    assert.ok(commands.length > 0, `${file} names no gh commands — scan is broken`);
+    const bare = commands.filter((c) => !/(?:--repo|-R)\s/.test(c));
+    assert.deepEqual(bare, [], `${file} has gh commands without --repo/-R`);
+  }
+});
