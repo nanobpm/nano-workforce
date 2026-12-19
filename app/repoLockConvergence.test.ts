@@ -215,6 +215,30 @@ test("issue #1529 review: a FIRST exclusive acquisition under a shared plan cove
   assertEquals(lockRow(raw, "o/r#50")?.state, "queued");
 });
 
+test("issue #1529 review: a shared-to-exclusive RESUBMISSION under a shared plan cover is not granted (revived row)", async () => {
+  const { data, raw, engine, app } = world();
+  await planAndExclusiveWaiter(data, raw, engine);
+  coveredSlice(raw);
+  pr(raw, "o/r#50", "converging", "c1");
+  assertEquals(await acquire(job({ prKey: "o/r#50", repo: REPO }), app), { lockGranted: true });
+  await releaseRepoLock(data, engine, { repo: REPO, runKey: "o/r#50", processKey: "c1" });
+  raw.exec(`UPDATE pull_requests SET process_key = 'c2' WHERE pr_key = 'o/r#50'`);
+  assertEquals(await acquire(job({ prKey: "o/r#50", repo: REPO, lockMode: "exclusive" }, "c2"), app), { lockGranted: false });
+  assertEquals(lockModeRow(raw, "o/r#50"), "exclusive", "the revived row carries the requested mode");
+  assertEquals(lockRow(raw, "o/r#50")?.state, "queued");
+});
+
+test("issue #1529 review: an exclusive request over its own HELD shared row under a shared plan cover is not reported granted", async () => {
+  const { data, raw, engine, app } = world();
+  await planAndExclusiveWaiter(data, raw, engine);
+  coveredSlice(raw);
+  pr(raw, "o/r#50", "converging", "c1");
+  assertEquals(await acquire(job({ prKey: "o/r#50", repo: REPO }), app), { lockGranted: true });
+  assertEquals(await acquire(job({ prKey: "o/r#50", repo: REPO, lockMode: "exclusive" }), app), { lockGranted: false });
+  assertEquals(lockRow(raw, "o/r#50")?.state, "held", "the live shared hold is never dropped or upgraded in place");
+  assertEquals(lockModeRow(raw, "o/r#50"), "shared");
+});
+
 test("issue #1529 review: a FIRST exclusive acquisition under an exclusive plan cover keeps its exclusive mode", async () => {
   const { data, raw, engine, app } = world();
   raw

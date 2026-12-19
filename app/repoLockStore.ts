@@ -1009,7 +1009,7 @@ async function grantRowRedundantUnderCover(
   // A requested exclusive mode is never satisfied by a merely shared cover (issue #1529 review).
   const coverTooWeak = requestedMode === "exclusive" && cover.mode !== "exclusive";
   const db = data.open();
-  if (processKey) await adoptOwnRowForVerifiedOwner(db, repo, prKey, processKey);
+  if (processKey) await adoptOwnRowForVerifiedOwner(db, repo, prKey, processKey, requestedMode);
   const own = (await liveRowsForKeys(data, repo, new Set([prKey])))[0];
   // A ROWLESS slice granted under a PLAN cover gets its own held shared row (issue #1529 review): the plan
   // is never parked for one slice, so without a row a slice entering a dependency wait has nothing to
@@ -1028,6 +1028,10 @@ async function grantRowRedundantUnderCover(
     return !coverTooWeak;
   }
   if (!own && coverTooWeak) return false;
+  // An existing row weaker than the request (a live shared hold asked to be exclusive) is never reported
+  // granted under a merely shared cover, and the live hold is neither dropped nor upgraded in place
+  // (issue #1529 review): the run stays fenced until the cover or its own row can protect it.
+  if (own && coverTooWeak && own.mode !== "exclusive") return false;
   if (own?.state !== "queued") return true;
   // An exclusive own request is NOT satisfied by a merely shared cover: report it unsatisfied so the
   // caller never reports a grant the run's own request does not have.
@@ -1042,14 +1046,21 @@ async function grantRowRedundantUnderCover(
 
 /** Bind PR run `prKey`'s own row to its VERIFIED current owner `processKey` (caller has fenced it live,
  *  under the repo mutex). Only the fenced grant path passes an owner; the merge reacquire does not. */
-async function adoptOwnRowForVerifiedOwner(db: ReturnType<DataLayer["open"]>, repo: string, prKey: string, processKey: string): Promise<void> {
+async function adoptOwnRowForVerifiedOwner(
+  db: ReturnType<DataLayer["open"]>,
+  repo: string,
+  prKey: string,
+  processKey: string,
+  requestedMode: LockMode | null = null,
+): Promise<void> {
   // A released row is FINAL for its bound incarnation (as in acquireRepoLock), but a VERIFIED new owner
   // (a resubmission) re-requests it: otherwise the tombstone marks the run lock-aware while protecting
-  // nothing, so an exclusive waiter is granted alongside the slice once the cover ends.
+  // nothing, so an exclusive waiter is granted alongside the slice once the cover ends. The revived
+  // request carries the NEW owner's requested mode (issue #1529 review), never the old incarnation's.
   await db.exec(
-    `UPDATE "repo_locks" SET "state" = 'queued', "requested_at" = ?, "granted_at" = NULL, "process_key" = ?
+    `UPDATE "repo_locks" SET "state" = 'queued', "requested_at" = ?, "granted_at" = NULL, "process_key" = ?, "mode" = COALESCE(?, "mode")
       WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND "state" = '${RELEASED}' AND ("process_key" IS NULL OR "process_key" != ?)`,
-    [new Date().toISOString(), processKey, repo, prKey, processKey],
+    [new Date().toISOString(), processKey, requestedMode, repo, prKey, processKey],
   );
   // A PARKED row left by a dependency/lane wait is likewise revived (re-queued) once the verified owner
   // has resumed work: otherwise it is excluded from the implicit holders and an exclusive waiter is
