@@ -22,14 +22,35 @@ export async function runDeliveredIssueCheck(rest: Rest, v: { repo?: string | nu
   return r.state === "open-after-delivery" ? { issueOpenAfterDelivery: true, deliveredPrs: r.prUrls.join("\n") } : no;
 }
 
+/** The repos whose issue/PR APIs the check reads: the issue's repo and the delivered PR's repo. */
+function readRepos(v: { repo?: string | null; prKey?: string | null }): { issues: string[]; pulls: string[] } {
+  const prRepo = (v.prKey ?? "").split("#")[0] ?? "";
+  return { issues: v.repo ? [v.repo] : [], pulls: prRepo ? [prRepo] : [] };
+}
+
 /**
- * Decide how a GitHub read failure ends the check: returns the failure when it is a definitive
+ * Decide how a GitHub read failure ends the check: returns the failure only when it is a VERIFIED
  * not-found (nothing to settle), and throws `err` otherwise (fail closed — retry or incident).
+ * GitHub masks a denied private-resource read as 404, so a 404 counts as absence only after the SAME
+ * token is shown to read the issue and pull-request list APIs of every repo the check touched (the
+ * `lookupMissingPr` rule in app/service.ts); an unverifiable 404 is rethrown so settlement retries.
  */
-export function settleReadFailure(err: unknown): ReturnType<typeof classifyGithubError> {
+export async function settleReadFailure(rest: Rest, v: { repo?: string | null; prKey?: string | null }, err: unknown): Promise<ReturnType<typeof classifyGithubError>> {
   if (err instanceof DeliveredIssueUnreadableError) throw err;
   const failure = classifyGithubError(err);
   if (failure.transient || failure.cause !== "not-found") throw err;
+  const { issues, pulls } = readRepos(v);
+  if (issues.length === 0 && pulls.length === 0) throw err;
+  const probes = [...issues.map((r) => `repos/${r}/issues?state=all&per_page=1`), ...pulls.map((r) => `repos/${r}/pulls?state=all&per_page=1`)];
+  for (const path of probes) {
+    let list: unknown;
+    try {
+      list = await rest("GET", path);
+    } catch {
+      throw err;
+    }
+    if (!Array.isArray(list)) throw err;
+  }
   return failure;
 }
 
@@ -39,11 +60,11 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   try {
     out = await runDeliveredIssueCheck(rest, job.variables);
   } catch (err) {
-    // Fail closed: ONLY a definitive not-found (a deleted issue or PR) proves there is nothing this
+    // Fail closed: ONLY a verified not-found (a deleted issue or PR) proves there is nothing this
     // run can settle. Every other failure — transient (retry), auth/permission (401/403, incident until
     // the token is fixed), malformed or unknown — is rethrown: ending quietly would skip the
     // settlement for good, since the settle row already excludes this incarnation from future polls.
-    const failure = settleReadFailure(err);
+    const failure = await settleReadFailure(rest, job.variables, err);
     app.log.warn("delivered-issue-check: permanent GitHub read failure — nothing to settle", { featureKey: job.variables.featureKey, detail: failure.detail });
     out = { issueOpenAfterDelivery: false, deliveredPrs: "" };
   }

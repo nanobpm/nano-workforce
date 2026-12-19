@@ -28,12 +28,27 @@ test("check worker: an unreadable GitHub response propagates (retry), never issu
   await assert.rejects(runDeliveredIssueCheck(none, { repo: "o/r", issueNumber: 7, prKey: "o/r#9" }), DeliveredIssueUnreadableError);
 });
 
-test("check worker: only a not-found ends quietly; auth/permission and unknown failures propagate", () => {
-  assert.equal(settleReadFailure(new GithubReadError("github 404 Not Found", { status: 404 })).cause, "not-found");
+const v = { repo: "o/r", prKey: "o/r#9" };
+const lists: Rest = async () => [];
+
+test("check worker: a 404 ends quietly only once list-API access is verified; others propagate", async () => {
+  assert.equal((await settleReadFailure(lists, v, new GithubReadError("github 404 Not Found", { status: 404 }))).cause, "not-found");
   for (const status of [401, 403, 422, 500]) {
     const err = new GithubReadError(`github ${status} x`, { status });
-    assert.throws(() => settleReadFailure(err), (e) => e === err, `status ${status} must propagate`);
+    await assert.rejects(settleReadFailure(lists, v, err), (e) => e === err, `status ${status} must propagate`);
   }
   const unknown = new Error("boom");
-  assert.throws(() => settleReadFailure(unknown), (e) => e === unknown);
+  await assert.rejects(settleReadFailure(lists, v, unknown), (e) => e === unknown);
+});
+
+test("check worker: an ambiguous 404 (access to the issue or PR list API unverified) propagates", async () => {
+  const notFound = new GithubReadError("github 404 Not Found", { status: 404 });
+  const denied = (kind: string): Rest => async (_m, path) => {
+    if (path.includes(kind)) throw new GithubReadError("github 404 Not Found", { status: 404 });
+    return [];
+  };
+  await assert.rejects(settleReadFailure(denied("/issues?"), v, notFound), (e) => e === notFound);
+  await assert.rejects(settleReadFailure(denied("/pulls?"), v, notFound), (e) => e === notFound);
+  await assert.rejects(settleReadFailure(async () => null, v, notFound), (e) => e === notFound);
+  await assert.rejects(settleReadFailure(lists, {}, notFound), (e) => e === notFound);
 });
