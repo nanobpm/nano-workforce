@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import { flushGithubCalls, githubUsageSummary, ingestAgentCalls, recordGithubCall, recordRateLimitSamples, resetGithubUsageForTests } from "../app/githubUsage.ts";
+import { continuousHours } from "../pages/velocity/chart.js";
 import { coverageText, githubQuotaUrl, renderGithubQuota } from "../pages/velocity/github-quota.js";
 import { githubUsageDb } from "./githubUsageDb.ts";
 
@@ -74,4 +75,29 @@ test("renderGithubQuota draws the pool limit as its own series, even without poi
   const html = renderGithubQuota({ since: "7d", source: "hourly", pool: "graphql", pools: ["graphql"], totals: {}, coverage: { sampledMinutes: 0, rangeMinutes: 1, firstSampleAt: null }, series });
   assert(html.includes('<polyline class="line limit" data-series="limit"'));
   assert(!html.includes("<circle"));
+});
+
+test("continuousHours keeps unsampled hours on the axis as null gaps (#1377)", () => {
+  const h = (i: number) => new Date(Date.UTC(2026, 11, 1, i)).toISOString();
+  const axis = continuousHours([{ t: h(0) }, { t: h(3) }]);
+  assertEquals(axis.times, [h(0), h(1), h(2), h(3)]);
+  assertEquals(axis.rows.map((r) => r !== null), [true, false, false, true]);
+  // Unaligned timestamps are left as given rather than guessed at.
+  assertEquals(continuousHours([{ t: "x" }, { t: "y" }]).times, ["x", "y"]);
+});
+
+test("the quota chart breaks every line at a coverage gap and keeps the time scale (#1377, #1410)", () => {
+  const h = (i: number) => new Date(Date.UTC(2026, 11, 1, i)).toISOString();
+  const pt = (i: number, used: number | null) => ({ t: h(i), coveredMinutes: used === null ? 0 : 60, used, limit: 5000, nwf: 1, agent: 1, unattributed: used === null ? null : 8, calls: 1, uncostedCalls: 0 });
+  // Hour 1 sampled nothing (used null); hours 2–3 are absent from the response altogether.
+  const html = renderGithubQuota({ since: "7d", pool: "graphql", series: [pt(0, 10), pt(1, null), pt(4, 10), pt(5, 10)] });
+  for (const name of ["pool used", "nwf", "agents", "unattributed", "limit"]) {
+    const runs = [...html.matchAll(new RegExp(`data-series="${name}" points="([^"]*)"`, "g"))].map((m) => (m[1] ?? "").split(" ").length);
+    // Hour 0 alone, then hours 4–5: never joined across the gap.
+    assertEquals(runs, [1, 2], name);
+  }
+  // Six hourly slots on the axis (0..5), so the gap occupies its real width.
+  const xs = [...html.matchAll(/data-series="pool used" points="([^"]*)"/g)].flatMap((m) => (m[1] ?? "").split(" ").map((p) => Number(p.split(",")[0])));
+  const step = (xs[2] - xs[1]);
+  assertEquals(Math.round((xs[1] - xs[0]) / step), 4);
 });

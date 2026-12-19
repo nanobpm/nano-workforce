@@ -424,19 +424,38 @@ export interface PoolWindow {
   minRemaining: number | null;
   exhausted: boolean;
   coveredMinutes: number;
+  /** Pool spend no costed call accounts for, attributed PER SNAPSHOT (issue #1410): each increase
+   * between two consecutive samples is matched only against the calls stamped in that same interval
+   * (prev, this], clamped at 0 per interval. `null` = not computed (a legacy hourly row). */
+  unattributed: number | null;
+}
+
+/** A costed call, as the per-snapshot attribution reads it. */
+export interface CostedCall {
+  ts: string;
+  cost: number;
 }
 
 /** Pure: a pool's spend over [from, to) from its samples (sorted; the first may precede `from`). Within
  * one reset window `used` only grows, so spend is the sum of its increases; across a reset the new
  * window's `used` is all fresh spend. */
-export function poolWindow(pool: string, samples: readonly RateSampleRow[], fromMs: number, toMs: number): PoolWindow {
-  const out: PoolWindow = { pool, used: 0, limit: null, minRemaining: null, exhausted: false, coveredMinutes: 0 };
+export function poolWindow(pool: string, samples: readonly RateSampleRow[], fromMs: number, toMs: number, calls: readonly CostedCall[] = []): PoolWindow {
+  const out: PoolWindow = { pool, used: 0, limit: null, minRemaining: null, exhausted: false, coveredMinutes: 0, unattributed: 0 };
+  const callMs = calls.map((c) => ({ t: Date.parse(c.ts), cost: c.cost }));
+  let unattributed = 0;
   let prev: RateSampleRow | null = null;
   for (const s of samples) {
     const t = Date.parse(s.sampled_at);
     if (t >= toMs) break;
     if (t >= fromMs) {
-      if (prev) out.used += prev.reset_at === s.reset_at ? Math.max(0, s.used - prev.used) : s.used;
+      if (prev) {
+        const delta = prev.reset_at === s.reset_at ? Math.max(0, s.used - prev.used) : s.used;
+        out.used += delta;
+        // Per snapshot (#1410): only the calls stamped in THIS interval explain THIS increase.
+        const p = Date.parse(prev.sampled_at);
+        const attributed = callMs.reduce((a, c) => (c.t > p && c.t <= t ? a + c.cost : a), 0);
+        unattributed += Math.max(0, delta - attributed);
+      }
       out.limit = Math.max(out.limit ?? 0, s.rate_limit);
       out.minRemaining = out.minRemaining === null ? s.remaining : Math.min(out.minRemaining, s.remaining);
     }
@@ -451,6 +470,7 @@ export function poolWindow(pool: string, samples: readonly RateSampleRow[], from
   }
   out.coveredMinutes = sampleCoverageMs(samples, fromMs, toMs) / 60_000;
   out.exhausted = out.minRemaining === 0;
+  out.unattributed = round2(unattributed);
   return out;
 }
 
@@ -476,6 +496,24 @@ function poolSamplesFor(db: SqliteDb, pool: string, fromIso: string, toIso: stri
     ...db.all<RateSampleRow>("SELECT * FROM github_rate_samples WHERE pool = ? AND sampled_at < ? ORDER BY sampled_at DESC, id DESC LIMIT 1", [pool, fromIso]),
     ...db.all<RateSampleRow>("SELECT * FROM github_rate_samples WHERE pool = ? AND sampled_at >= ? AND sampled_at < ? ORDER BY sampled_at, id", [pool, fromIso, toIso]),
   ];
+}
+
+/** The pool's costed calls that per-snapshot attribution needs for `samples`: those stamped in
+ * (first sample, last sample in [.., toMs)] — every interval the window's snapshot pairs span. */
+function costedCallsFor(db: SqliteDb, pool: string, samples: readonly RateSampleRow[], toMs: number): CostedCall[] {
+  const inWindow = samples.filter((s) => Date.parse(s.sampled_at) < toMs);
+  if (inWindow.length < 2) return [];
+  return db.all<CostedCall>("SELECT ts, cost FROM github_calls WHERE pool = ? AND cost IS NOT NULL AND ts > ? AND ts <= ?", [
+    pool,
+    inWindow[0].sampled_at,
+    inWindow[inWindow.length - 1].sampled_at,
+  ]);
+}
+
+/** A pool's window over [from, to) with its per-snapshot attribution read from the raw calls. */
+function poolWindowFromDb(db: SqliteDb, pool: string, fromMs: number, toMs: number): PoolWindow {
+  const samples = poolSamplesFor(db, pool, new Date(fromMs).toISOString(), new Date(toMs).toISOString());
+  return poolWindow(pool, samples, fromMs, toMs, costedCallsFor(db, pool, samples, toMs));
 }
 
 // ── Window aggregation (shared by rollup and the raw summary) ───────────────────────────────────
@@ -559,13 +597,14 @@ export function rollupGithubUsage(db: SqliteDb, nowMs: number): { hours: number;
       for (const pool of pools) {
         const samples = poolSamplesFor(db, pool, hourIso, endIso);
         if (samples.length === 0) continue;
-        const w = poolWindow(pool, samples, h, h + HOUR_MS);
+        const w = poolWindow(pool, samples, h, h + HOUR_MS, costedCallsFor(db, pool, samples, h + HOUR_MS));
         db.run(
-          `INSERT INTO github_pool_hourly (id, pool, hour, used, rate_limit, min_remaining, exhausted, covered_minutes, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `INSERT INTO github_pool_hourly (id, pool, hour, used, rate_limit, min_remaining, exhausted, covered_minutes, unattributed, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(id) DO UPDATE SET used = excluded.used, rate_limit = excluded.rate_limit, min_remaining = excluded.min_remaining,
-             exhausted = excluded.exhausted, covered_minutes = excluded.covered_minutes, updated_at = excluded.updated_at`,
-          [`${pool}|${hourIso}`, pool, hourIso, w.used, w.limit, w.minRemaining, w.exhausted ? 1 : 0, w.coveredMinutes, stamp],
+             exhausted = excluded.exhausted, covered_minutes = excluded.covered_minutes, unattributed = excluded.unattributed,
+             updated_at = excluded.updated_at`,
+          [`${pool}|${hourIso}`, pool, hourIso, w.used, w.limit, w.minRemaining, w.exhausted ? 1 : 0, w.coveredMinutes, w.unattributed, stamp],
         );
         rows++;
       }
@@ -688,7 +727,7 @@ export function githubUsageSummary(db: SqliteDb, opts: { since: GithubUsageRange
       const b = Math.min(h + HOUR_MS, toMs);
       const aIso = new Date(a).toISOString();
       const bIso = new Date(b).toISOString();
-      const pw = pools.map((p) => poolWindow(p, poolSamplesFor(db, p, aIso, bIso), a, b));
+      const pw = pools.map((p) => poolWindowFromDb(db, p, a, b));
       const groups = usageGroups(db, aIso, bIso);
       const covered = Math.max(0, ...pw.map((w) => w.coveredMinutes));
       // Skip only LEADING empty hours (before any data): an interior/trailing unsampled hour stays as a
@@ -708,12 +747,21 @@ export function githubUsageSummary(db: SqliteDb, opts: { since: GithubUsageRange
       }
       return d;
     };
-    for (const r of db.all<{ pool: string; hour: string; used: number; rate_limit: number | null; min_remaining: number | null; exhausted: number; covered_minutes: number }>(
+    for (const r of db.all<{
+      pool: string;
+      hour: string;
+      used: number;
+      rate_limit: number | null;
+      min_remaining: number | null;
+      exhausted: number;
+      covered_minutes: number;
+      unattributed: number | null;
+    }>(
       "SELECT * FROM github_pool_hourly WHERE hour >= ? AND hour < ? ORDER BY hour",
       [fromIso, toIso],
     )) {
       const d = at(r.hour);
-      d.pools.push({ pool: r.pool, used: r.used, limit: r.rate_limit, minRemaining: r.min_remaining, exhausted: r.exhausted === 1, coveredMinutes: r.covered_minutes });
+      d.pools.push({ pool: r.pool, used: r.used, limit: r.rate_limit, minRemaining: r.min_remaining, exhausted: r.exhausted === 1, coveredMinutes: r.covered_minutes, unattributed: r.unattributed });
       d.coveredMinutes = Math.max(d.coveredMinutes, r.covered_minutes);
     }
     for (const r of db.all<UsageGroup & { hour: string }>(
@@ -723,7 +771,13 @@ export function githubUsageSummary(db: SqliteDb, opts: { since: GithubUsageRange
     )) {
       at(r.hour).groups.push(r);
     }
-    hoursData.push(...[...byHour.values()].sort((x, y) => x.t.localeCompare(y.t)));
+    // A continuous hourly axis (#1377): an hour with no rollup row between the first and last rolled
+    // hours is a sampling gap — emit it as an empty (null-`used`) point instead of dropping it, so the
+    // chart keeps its time scale and shows the gap rather than compressing it away.
+    const known = [...byHour.keys()].sort();
+    if (known.length > 0) {
+      for (let h = Date.parse(known[0]); h <= Date.parse(known[known.length - 1]); h += HOUR_MS) hoursData.push(at(new Date(h).toISOString()));
+    }
   }
 
   const series: GithubUsagePoint[] = [];
@@ -745,7 +799,8 @@ export function githubUsageSummary(db: SqliteDb, opts: { since: GithubUsageRange
       limit: pw?.limit ?? null,
       nwf,
       agent,
-      unattributed: used === null ? null : round2(Math.max(0, used - nwf - agent)),
+      // Per snapshot (#1410); a legacy rollup row without it falls back to the hour's clamp.
+      unattributed: used === null ? null : (pw?.unattributed ?? round2(Math.max(0, used - nwf - agent))),
       calls: g.reduce((s, x) => s + x.calls, 0),
       uncostedCalls: g.reduce((s, x) => s + x.calls - x.costedCalls, 0),
     };
@@ -789,9 +844,9 @@ export function githubUsageSummary(db: SqliteDb, opts: { since: GithubUsageRange
       used: usedTotal,
       nwf: sum((p) => p.nwf),
       agent: sum((p) => p.agent),
-      // From the range totals, clamped once: summing per-hour clamped remainders overstates it when a
-      // sampled burn and its calls fall in adjacent hours.
-      unattributed: usedTotal === null ? null : round2(Math.max(0, usedTotal - sum((p) => (p.used === null ? 0 : p.nwf + p.agent)))),
+      // The sum of the per-snapshot attribution (#1410): each sample interval's burn is matched only
+      // against the calls in that interval, so calls in unsampled time never offset sampled burn.
+      unattributed: usedTotal === null ? null : sum((p) => p.unattributed),
       calls: series.reduce((s, p) => s + p.calls, 0),
       uncostedCalls: series.reduce((s, p) => s + p.uncostedCalls, 0),
     },
