@@ -15,6 +15,7 @@
 //
 // A clean pass of the gate clears the row, so a later, unrelated closer-look verdict is escalated again.
 import type { DataLayer } from "@nanobpm/urban";
+import { newerGeneration } from "./readinessWait.ts";
 
 // 'escalated' — the human assessment was raised for `head` (the token is on the escalation path).
 // 'awaiting'  — a later same-head pass parked the token on `gw-assessment-wait`; ONLY in this phase
@@ -136,6 +137,9 @@ export function afterAssessmentRelease(state: CloserLookState, trigger: string):
 export function endAssessmentWait(state: CloserLookState | null, jobKey: string | undefined): CloserLookState | null {
   if (state === null || state.phase !== "awaiting") return null;
   if (jobKey !== undefined && state.jobKey === jobKey) return null;
+  // An OLDER gate delivery entering after a newer job parked this wait (#1593 review) does not own its
+  // exit: engine job keys are monotonic, so a key not strictly newer than the parking job's is stale.
+  if (jobKey !== undefined && state.jobKey !== undefined && !newerGeneration(jobKey, state.jobKey)) return null;
   return { phase: "escalated", head: state.head };
 }
 

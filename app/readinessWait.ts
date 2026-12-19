@@ -148,3 +148,30 @@ export async function transitionWithReadinessWait(
     return true;
   });
 }
+
+/** Take a PR row OFF an exiting assessment wait (issue #1176 / #1407), as ONE transaction (#1593
+ * review): the `waiting_review` → `converging` change and the cleanup of the exiting wait's own key
+ * are both conditional on the run's ownership (lenient: fails open on an absent side) AND on `stamp`
+ * being a strictly NEWER generation than the row's park stamp. An older gate delivery entering after a
+ * newer park can therefore neither demote the live wait nor delete its key — the check and the writes
+ * are atomic, never a read-then-write a concurrent park could interleave with. `waitKey` undefined ⇒
+ * none was armed, no key to clear; `stamp` undefined ⇒ unfenced by generation. */
+export async function endAssessmentWaitRow(
+  data: DataLayer,
+  prKey: string,
+  owner: string | null,
+  waitKey: string | undefined,
+  stamp?: { jobKey: string },
+): Promise<void> {
+  const jk = stamp?.jobKey ?? null;
+  const fence = `"pr_key" = ? AND (? IS NULL OR "process_key" IS NULL OR CAST("process_key" AS TEXT) = ?)
+    AND (? IS NULL OR "last_progress_job_key" IS NULL OR length("last_progress_job_key") < length(?)
+      OR (length("last_progress_job_key") = length(?) AND "last_progress_job_key" < ?))`;
+  const fp = [prKey, owner, owner, jk, jk, jk, jk];
+  const now = new Date().toISOString();
+  await serialTx(data.open(), async (q) => {
+    await q.exec(`UPDATE "pull_requests" SET "status" = 'converging', "updated_at" = ? WHERE ${fence} AND "status" = 'waiting_review'`, [now, ...fp]);
+    if (waitKey !== undefined)
+      await q.exec(`DELETE FROM "readiness_waits" WHERE "pr_key" = ? AND "wait_key" = ? AND EXISTS (SELECT 1 FROM "pull_requests" WHERE ${fence})`, [prKey, waitKey, ...fp]);
+  });
+}

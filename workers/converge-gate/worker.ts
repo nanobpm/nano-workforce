@@ -119,7 +119,7 @@ import {
   runStartOnIssue,
   toFeedbackReview,
 } from "../../app/operatorFeedback.ts";
-import { clearReadinessWait, readinessWaitKeyFor, transitionWithReadinessWait } from "../../app/readinessWait.ts";
+import { endAssessmentWaitRow, readinessWaitKeyFor, transitionWithReadinessWait } from "../../app/readinessWait.ts";
 import { ORPHANED_STATUS } from "../../app/reconcile.ts";
 import { isReviewMissingOrStale } from "../../app/reviewWait.ts";
 import { parsePr, prsTracking } from "../../app/service.ts";
@@ -280,6 +280,9 @@ export function makeHandler(deps: {
     /** The exiting assessment wait's recorded `readiness-ready` key (issue #1407); only THAT wait is
      * cleared, never a replacement run's. `undefined` ⇒ none was armed, nothing to clear. */
     waitKey: string | undefined,
+    /** This delivery's own job key (#1593 review): the row transition and key cleanup apply only while
+     * it is a strictly NEWER generation than the row's park stamp, atomically with the writes. */
+    stamp?: { jobKey: string },
   ) => Promise<void>;
   /** The closer-look ASSESSOR agent (issue #1398): when on for the repo, an unaccepted, not-yet-assessed
    * thread-less closer-look head routes to the `senior:closer-look-assess` agent instead of a human.
@@ -338,7 +341,7 @@ export function makeHandler(deps: {
         // throws or the worker stops in between, the record is still 'awaiting', so the redelivery
         // re-derives `exit` and finishes the transition. The reverse order would strand the row on
         // `waiting_review` behind an already-'escalated' record no retry ever revisits.
-        if (deps.endAssessmentRow) await deps.endAssessmentRow(app, entryKey, pik, recordedReadinessWaitKey(entryState));
+        if (deps.endAssessmentRow) await deps.endAssessmentRow(app, entryKey, pik, recordedReadinessWaitKey(entryState), job.jobKey ? { jobKey: String(job.jobKey) } : undefined);
         if (await owns(entryKey)) entryStore.write(entryKey, exit);
       }
     }
@@ -994,16 +997,7 @@ const handler = makeHandler({
       updated_at: cutoff,
     });
   },
-  endAssessmentRow: async (app, prKey, processInstanceKey, waitKey) => {
-    const prs = app.data.table<{ pr_key: string; status: string | null; updated_at: string | null; process_key: string | null }>("pull_requests", "pr_key");
-    const row = await prs.get(prKey);
-    const owner = row?.process_key ?? null;
-    if (!row || (owner !== null && processInstanceKey !== null && String(owner) !== processInstanceKey)) return;
-    if (row.status === "waiting_review") await prs.update(prKey, { status: "converging", updated_at: new Date().toISOString() });
-    // The assessment wait is over (issue #1407): ITS readiness key is spent. Conditional on the recorded
-    // key, so a replacement run that armed K2 after the await above keeps its wait (#1593 review).
-    if (waitKey !== undefined) await clearReadinessWait(app.data, prKey, waitKey);
-  },
+  endAssessmentRow: (app, prKey, processInstanceKey, waitKey, stamp) => endAssessmentWaitRow(app.data, prKey, processInstanceKey, waitKey, stamp),
   readThreads: defaultReadThreads,
   resolveThread: (id, repo, number) => resolveReviewThread(repo, number, id, process.env.GITHUB_TOKEN ?? ""),
   readThread: (id) => fetchReviewThreadById(id, process.env.GITHUB_TOKEN ?? ""),

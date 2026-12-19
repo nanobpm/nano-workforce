@@ -106,6 +106,7 @@
         <nano:shape id="PrReviewTimeoutReconcileIn" name="Reconcile review-wait timeout — input">
           <nano:extend name="prKey" type="string" />
           <nano:extend name="reviewWaitExtensions" type="integer" optional="true" />
+          <nano:extend name="readinessWaitKey" type="string" optional="true" />
         </nano:shape>
         <nano:shape id="PrReviewTimeoutReconcileOut" name="Reconcile review-wait timeout — result">
           <nano:extend name="reviewFound" type="boolean" />
