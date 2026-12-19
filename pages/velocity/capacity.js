@@ -379,10 +379,20 @@ export function mountCapacity(host, opts = {}) {
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const json = await res.json();
       if (mine === seq && !disposed) {
+        // Drawing can reject a response (e.g. a malformed hourly point): keep the last rendered
+        // response and its filters then, so the stale notice, a resize and a table open all use them.
+        const prevBody = body;
+        const prevSel = shownSel;
         body = json;
         width = chartWidthFor(host);
         shownSel = { ...sel };
-        draw();
+        try {
+          draw();
+        } catch (err) {
+          body = prevBody;
+          shownSel = prevSel;
+          throw err;
+        }
         setStale("");
       }
     } catch (e) {

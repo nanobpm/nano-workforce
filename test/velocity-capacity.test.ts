@@ -178,7 +178,7 @@ function domHost() {
   });
   // linkedom delivers a non-bubbling event to no ancestor, even in the capture phase; let it bubble.
   const toggle = (el: { dispatchEvent(e: unknown): unknown } | null) => el?.dispatchEvent(new Event("toggle", { bubbles: true }));
-  return { host, counter, toggle };
+  return { host, counter, toggle, Event };
 }
 
 test("mountCapacity patches parts in place: an open table keeps its element, focus and unchanged rows (issue #1327)", async () => {
@@ -541,6 +541,32 @@ test("mountCapacity: a transient refresh failure keeps the last view mounted, fl
     await pollOnce(1000);
     assertEquals(host.querySelector('[data-part="stale"]')?.textContent, "", "notice cleared, region kept mounted");
     assertEquals(counter.writes, 1);
+  } finally {
+    stop();
+    mock.timers.reset();
+  }
+});
+
+test("mountCapacity: a response that fails to draw after a filter change keeps the last rendered response and filters (issue #1327)", async () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  const summary = seededSummary();
+  const bad = { ...summary, series: [{ ...summary.series[0], t: null }, ...summary.series.slice(1)] };
+  let broken = false;
+  const fakeFetch = async () => ({ ok: true, json: async () => (broken ? bad : summary) });
+  const { host, toggle, Event } = domHost();
+  const stop = mountCapacity(host, { fetch: fakeFetch, pollMs: 1000, dataUrl: "http://x/app/api/capacity" });
+  try {
+    await settle();
+    broken = true;
+    const range = host.querySelector('[data-filter="range"]');
+    for (const o of range?.querySelectorAll("option") ?? []) o.toggleAttribute("selected", o.getAttribute("value") === "7d");
+    range?.dispatchEvent(new Event("change", { bubbles: true }));
+    await settle();
+    const stale = host.querySelector('[data-part="stale"]')?.textContent ?? "";
+    assert(stale.includes("range 24h"), `stale notice names the rendered filters: ${stale}`);
+    openTable(host, toggle, "utilisation");
+    const rows = host.querySelectorAll('details[data-chart="utilisation"] tbody tr').length;
+    assertEquals(rows, summary.series.length, "opened table uses the last rendered response");
   } finally {
     stop();
     mock.timers.reset();
