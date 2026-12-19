@@ -1,3 +1,9 @@
+## [0.285.3](https://github.com/nanobpm/nano-workforce/compare/v0.285.2...v0.285.3) (2026-12-19)
+
+### Bug Fixes
+
+* **poller:** reserve a review-sweep budget so quota pacing never suppresses review detection ([#1528](https://github.com/nanobpm/nano-workforce/issues/1528)) ([87d6f13](https://github.com/nanobpm/nano-workforce/commit/87d6f13cccf134bb1de16dc51922889f1a313234)), closes [#1421](https://github.com/nanobpm/nano-workforce/issues/1421)
+
 ## [0.285.2](https://github.com/nanobpm/nano-workforce/compare/v0.285.1...v0.285.2) (2026-12-19)
 
 ### Performance Improvements
