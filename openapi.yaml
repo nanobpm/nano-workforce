@@ -1543,6 +1543,10 @@ components:
         agentByCommand: { type: array, items: { $ref: "#/components/schemas/GithubUsageKeyTotal" } }
         agentByJobType: { type: array, items: { $ref: "#/components/schemas/GithubUsageKeyTotal" } }
         agentByHost: { type: array, items: { $ref: "#/components/schemas/GithubUsageKeyTotal" } }
+    ComputeReport:
+      type: object
+      description: A compute-attribution read (issue 1558, app/computeAttribution.ts). CPU/wall figures are null when nothing in the bucket was measured (unknown, not zero); `coverage` states measured vs unmeasured executions; `model` is always null (not recorded by any existing identifier).
+      additionalProperties: true
     GithubUsageSummary:
       type: object
       description: GitHub quota spend for one pool over a range (issue 1345) — pool burn against its limit, split into nwf by site, agents by command/job type/host, and unattributed; top spenders; exhausted / rate-limited hours.
@@ -7251,6 +7255,136 @@ paths:
                 $ref: "#/components/schemas/ComputeCollection"
         "401":
           description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+  /compute/deliveries:
+    get:
+      operationId: getComputeDeliveries
+      x-cli:
+        command: [compute, deliveries]
+        audience: operator
+      # x-mcp exclusion (issue 1558): an operator/dashboard read (d8ctl + Velocity panel); the agent-facing
+      # compute door is getComputeDelivery. Keeps the MCP surface within its #715 budget.
+      x-mcp:
+        exclude: true
+      summary: Compute attribution by delivery (issue 1558) — measured foreground-command CPU per delivery (in flight or completed), unattributed executions kept apart, and CPU per merged PR and per completed feature over a cohort window with explicit denominators and coverage. Unmeasured is unknown, not zero.
+      security:
+        - hookSecret: []
+        - {}
+      parameters:
+        - name: since
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: ["24h", "7d", "30d", "90d"]
+          description: "The cohort window (default 7d)."
+      responses:
+        "200":
+          description: The per-delivery compute list and cohorts.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ComputeReport"
+        "400":
+          description: Unknown window.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "401":
+          description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+  /compute/delivery:
+    get:
+      operationId: getComputeDelivery
+      x-cli:
+        command: [compute, delivery]
+      summary: Compute attribution for one delivery (issue 1558) — CPU by workflow stage and by command purpose (separate breakdowns of one total), attempt status, round, host, activation count, measurement coverage and the most expensive command classes. Each execution counts once.
+      security:
+        - hookSecret: []
+        - {}
+      parameters:
+        - name: id
+          in: query
+          required: true
+          schema:
+            type: string
+          example: "feature:owner/repo#12"
+          description: "The delivery id — a delivery unit id (feature:…, epic:…, delivery-graph:…) or pr:<owner/repo#N>."
+      responses:
+        "200":
+          description: The delivery's compute breakdown.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ComputeReport"
+        "400":
+          description: Missing id.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "401":
+          description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "404":
+          description: Unknown delivery.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+  /compute/agent:
+    get:
+      operationId: getComputeAgent
+      x-cli:
+        command: [compute, agent]
+        audience: operator
+      # x-mcp exclusion (issue 1558): an operator/dashboard read (d8ctl + Velocity panel); the agent-facing
+      # compute door is getComputeDelivery. Keeps the MCP surface within its #715 budget.
+      x-mcp:
+        exclude: true
+      summary: Compute attribution for one agent instance (issue 1558) — its CPU by stage, purpose, attempt status and host, its activations, the deliveries it contributed to and its unattributed executions.
+      security:
+        - hookSecret: []
+        - {}
+      parameters:
+        - name: key
+          in: query
+          required: true
+          schema:
+            type: string
+          example: "2251799813685249"
+          description: "The agent instance key."
+      responses:
+        "200":
+          description: The agent's compute breakdown.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ComputeReport"
+        "400":
+          description: Missing key.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "401":
+          description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "404":
+          description: No execution recorded for the agent instance.
           content:
             application/json:
               schema:
