@@ -1,3 +1,27 @@
+## [0.287.1](https://github.com/nanobpm/nano-workforce/compare/v0.287.0...v0.287.1) (2026-12-19)
+
+### Bug Fixes
+
+* **merge:** retry and log transient review-backstop reads before failing closed ([#1547](https://github.com/nanobpm/nano-workforce/issues/1547)) ([0345a00](https://github.com/nanobpm/nano-workforce/commit/0345a00a9bb09d8ad08ba0b79f18633703fa59ca)), closes [#1505](https://github.com/nanobpm/nano-workforce/issues/1505)
+* **poller:** pass live steward grants into the assessment wakeup check ([#1545](https://github.com/nanobpm/nano-workforce/issues/1545)) ([dede8be](https://github.com/nanobpm/nano-workforce/commit/dede8be6bf934b2ca46fb81928f72f13e0614822)), closes [#1525](https://github.com/nanobpm/nano-workforce/issues/1525)
+
+## [0.287.0](https://github.com/nanobpm/nano-workforce/compare/v0.286.0...v0.287.0) (2026-12-19)
+
+### Features
+
+* **capacity:** index-backed latest-sample lookup and accessible chart data tables ([#1483](https://github.com/nanobpm/nano-workforce/issues/1483)) ([944987a](https://github.com/nanobpm/nano-workforce/commit/944987a37b40dee5cefe2db73ec8fc1d2ccfc4b4)), closes [#1327](https://github.com/nanobpm/nano-workforce/issues/1327)
+
+## [0.286.0](https://github.com/nanobpm/nano-workforce/compare/v0.285.3...v0.286.0) (2026-12-19)
+
+### Features
+
+* **convergence:** a clean rebase keeps converged status (no new review round) ([#1502](https://github.com/nanobpm/nano-workforce/issues/1502)) ([8662f33](https://github.com/nanobpm/nano-workforce/commit/8662f338064290dafb1ec7480ef3019a686fa63c)), closes [#1497](https://github.com/nanobpm/nano-workforce/issues/1497)
+* **steward:** add NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT project default for autoResolveEscalations ([#1371](https://github.com/nanobpm/nano-workforce/issues/1371)) ([56b817e](https://github.com/nanobpm/nano-workforce/commit/56b817e1650bc66adbbee46ed4ad5a0b407238ff)), closes [#1357](https://github.com/nanobpm/nano-workforce/issues/1357)
+
+### Bug Fixes
+
+* **friction:** read only the sweep window of agent instances and bound every agent-instance reader ([#1499](https://github.com/nanobpm/nano-workforce/issues/1499)) ([d35950b](https://github.com/nanobpm/nano-workforce/commit/d35950bf7868a2a6f39e712507ac0e9d7a345826)), closes [#1491](https://github.com/nanobpm/nano-workforce/issues/1491)
+
 ## [0.285.3](https://github.com/nanobpm/nano-workforce/compare/v0.285.2...v0.285.3) (2026-12-19)
 
 ### Bug Fixes
