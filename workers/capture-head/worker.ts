@@ -177,7 +177,18 @@ export function makeHandler(deps: { readHead: HeadReader; readRefs?: PrRefsReade
     // stale seed REPLACED on the next round — whichever channel (whole object or dotted keys) the harness
     // reads. The dotted keys still carry the cleared `sha` pin, which deep-merges over the whole object.
     const whole = repoEnvelopeVars(ghRepo, refs?.headRef ?? null, refs?.baseRef ?? null, null, refs?.headRef ?? null);
-    return { roundEntryHead, ...NO_RETRY, ...whole, ...envelope };
+    // Issue #1548: capture-head declares `<zeebe:output>` mappings, so under Zeebe output scope (#1045)
+    // its unmapped results — the whole/dotted envelope keys above — stay LOCAL and never reach the next
+    // job. The merged envelope therefore also rides the mapped, scalar `roundAgentTask` (JSON), which the
+    // output-mapping-free `pr.liveness-check` right before each agent dispatch re-publishes under the
+    // reserved names (see `agentTaskVarsFromJson`).
+    const wholeEnv = whole[AGENT_TASK_NS];
+    const roundAgentTask = JSON.stringify(
+      wholeEnv !== null && typeof wholeEnv === "object" && !Array.isArray(wholeEnv) && "repository" in wholeEnv
+        ? { ...wholeEnv, repository: { ...Object(wholeEnv.repository), sha: "" } }
+        : {},
+    );
+    return { roundEntryHead, ...NO_RETRY, ...whole, ...envelope, roundAgentTask };
   };
 }
 

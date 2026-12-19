@@ -455,3 +455,21 @@ function cloneTimeoutMs(): number {
 
 /** The registered default, resolved once from the schema so the fallback stays single-sourced. */
 const envDefaultCloneTimeoutMs = readEnvOr("NANO_PR_CLONE_TIMEOUT_MS", "600000", {});
+
+/** Issue #1548: re-publish a per-round envelope carried as JSON (`roundAgentTask`, mapped out of
+ * `pr.capture-head`) under the reserved names the harness reads — the whole `io.nanobpm.agentTask`
+ * object AND its flattened dotted keys, so it overrides a stale whole-object seed and any older dotted
+ * keys alike. Returns `{}` for a blank/unparseable/empty value (leaving the existing envelope untouched). */
+export function agentTaskVarsFromJson(json: unknown): Record<string, unknown> {
+  if (typeof json !== "string" || json.trim() === "") return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(json);
+  } catch {
+    return {};
+  }
+  if (!isPlainObject(parsed) || Object.keys(parsed).length === 0) return {};
+  const out: Record<string, unknown> = { [AGENT_TASK_NS]: parsed };
+  for (const [k, v] of Object.entries(flattenAgentTaskEnvelope(parsed))) out[`${AGENT_TASK_NS}.${k}`] = v;
+  return out;
+}

@@ -99,6 +99,7 @@
           <nano:extend name="captureRetryDelay" type="string" optional="true" />
           <nano:extend name="captureRetryRound" type="integer" optional="true" />
           <nano:extend name="captureEscalateReason" type="string" optional="true" />
+          <nano:extend name="roundAgentTask" type="string" optional="true" />
         </nano:shape>
         <nano:shape id="PrReviewTimeoutReconcileIn" name="Reconcile review-wait timeout — input">
           <nano:extend name="prKey" type="string" />
@@ -114,6 +115,7 @@
           <nano:extend name="prKey" type="string" />
           <nano:extend name="repo" type="string" optional="true" />
           <nano:extend name="prNumber" type="integer" optional="true" />
+          <nano:extend name="roundAgentTask" type="string" optional="true" />
         </nano:shape>
         <nano:shape id="PrLivenessOut" name="PR liveness check — result">
           <nano:extend name="prGone" type="string" />
@@ -552,6 +554,7 @@
           <zeebe:output source="=false" target="huskRetry" />
           <zeebe:output source="=null" target="noProgressQuestion" />
           <zeebe:output source="=roundEntryHead" target="roundEntryHead" />
+          <zeebe:output source="=if is defined(roundAgentTask) then roundAgentTask else null" target="roundAgentTask" />
           <zeebe:output source="=if captureTransient = true then true else false" target="captureTransient" />
           <zeebe:output source="=if captureEscalate = true then true else false" target="captureEscalate" />
           <zeebe:output source="=if captureTransient = true then captureRetryRound else 0" target="captureRetryRound" />
@@ -599,6 +602,7 @@
           <zeebe:output source="=escalationId" target="escalationId" />
           <zeebe:output source="=escalated" target="escalated" />
           <zeebe:output source="=question" target="question" />
+          <zeebe:output source="=if is defined(workspaceFaultEscalate) then workspaceFaultEscalate else null" target="workspaceFaultEscalate" />
         </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>f_captureEscalate</bpmn:incoming>
@@ -1456,6 +1460,7 @@
           <zeebe:output source="=escalationId" target="escalationId" />
           <zeebe:output source="=escalated" target="escalated" />
           <zeebe:output source="=question" target="question" />
+          <zeebe:output source="=if is defined(workspaceFaultEscalate) then workspaceFaultEscalate else null" target="workspaceFaultEscalate" />
         </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>f_scopeBlocked</bpmn:incoming>

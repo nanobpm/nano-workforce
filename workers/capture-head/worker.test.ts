@@ -193,3 +193,12 @@ test("capture-head: rebuilds the WHOLE agent-task envelope each round, replacing
   assertEquals(merged.repository.baseRef, "main");
   assertEquals(merged.repository.sha, "");
 });
+
+test("capture-head: carries the merged per-round envelope as the mapped scalar roundAgentTask (#1548)", async () => {
+  const handler = makeHandler({ readHead: async () => "sha-1", readRefs: async () => ({ headRef: "feat/s1", baseRef: "main", headRepo: "o/r" }) });
+  const out: Record<string, unknown> = { ...(await handler(job({ prKey: "o/r#9", repo: "o/r", prNumber: 9 }), {} as never)) };
+  const env = JSON.parse(String(out.roundAgentTask));
+  assertEquals(env.repository.cloneTimeoutMs, 600000);
+  assertEquals(env.repository.baseRef, "main");
+  assertEquals(env.repository.sha, "", "the cleared sha pin wins over the whole object");
+});
