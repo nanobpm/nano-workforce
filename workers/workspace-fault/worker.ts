@@ -33,19 +33,28 @@ export function makeHandler(deps: {
     const host = nonBlank(vars.agent) ?? (await deps.lastWorker(app, pik));
     const count = (typeof v.workspaceFaultCount === "number" ? v.workspaceFaultCount : 0) + 1;
     const hosts = addHost(v.workspaceFaultHosts, host);
+    // Carry the last known clone diagnostic across the streak: capture-head clears summary/question
+    // before the retry, so only an earlier faulted round may have reported it.
+    const cloneError = cloneErrorOf(v.summary, v.question) ?? nonBlank(v.workspaceFaultCloneError) ?? null;
     if (count < WORKSPACE_FAULT_ESCALATE_AFTER) {
-      return { workspaceFaultCount: count, workspaceFaultHosts: hosts, workspaceFaultEscalate: false };
+      return {
+        workspaceFaultCount: count,
+        workspaceFaultHosts: hosts,
+        workspaceFaultCloneError: cloneError ?? "",
+        workspaceFaultEscalate: false,
+      };
     }
     const question = workspaceFaultQuestion({
       prKey: v.prKey,
       count,
       hosts,
-      cloneError: cloneErrorOf(v.summary, v.question),
+      cloneError,
     });
     // Reset the streak: the escalation's answer re-enters the round fresh.
     return {
       workspaceFaultCount: 0,
       workspaceFaultHosts: "",
+      workspaceFaultCloneError: "",
       workspaceFaultEscalate: true,
       status: "blocked",
       question,

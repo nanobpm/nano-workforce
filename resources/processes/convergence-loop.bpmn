@@ -180,11 +180,13 @@
           <nano:extend name="question" type="string" optional="true" />
           <nano:extend name="workspaceFaultCount" type="integer" optional="true" />
           <nano:extend name="workspaceFaultHosts" type="string" optional="true" />
+          <nano:extend name="workspaceFaultCloneError" type="string" optional="true" />
         </nano:shape>
         <nano:shape id="WorkspaceFaultOut" name="Workspace fault — result">
           <nano:extend name="workspaceFaultCount" type="integer" />
           <nano:extend name="workspaceFaultHosts" type="string" />
           <nano:extend name="workspaceFaultEscalate" type="boolean" />
+          <nano:extend name="workspaceFaultCloneError" type="string" />
           <nano:extend name="status" type="string" optional="true" />
           <nano:extend name="question" type="string" optional="true" />
         </nano:shape>
@@ -193,6 +195,9 @@
           <nano:extend name="escalated" type="boolean" optional="true" />
           <nano:extend name="question" type="string" optional="true" />
           <nano:extend name="workspaceFaultEscalate" type="boolean" optional="true" />
+          <nano:extend name="workspaceFaultCount" type="integer" optional="true" />
+          <nano:extend name="workspaceFaultHosts" type="string" optional="true" />
+          <nano:extend name="workspaceFaultCloneError" type="string" optional="true" />
         </nano:shape>
         <nano:shape id="PrAnswerEscalationIn" name="Answer escalation — input">
           <nano:extend name="prKey" type="string" />
@@ -834,6 +839,7 @@
           <zeebe:output source="=status" target="status" />
           <zeebe:output source="=0" target="workspaceFaultCount" />
           <zeebe:output source="=&#34;&#34;" target="workspaceFaultHosts" />
+          <zeebe:output source="=&#34;&#34;" target="workspaceFaultCloneError" />
         </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>f_advSkip</bpmn:incoming>

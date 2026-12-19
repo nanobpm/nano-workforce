@@ -43,7 +43,11 @@ export function cloneErrorOf(...texts: unknown[]): string | null {
     if (typeof t !== "string") continue;
     for (const line of t.split("\n")) {
       const l = line.trim();
-      if (/clone|timed? ?out|provision|fatal:|error/i.test(l) && !isWorkspaceFaultText(l)) return l.slice(0, 500);
+      if (!/clone|timed? ?out|provision|fatal:|error/i.test(l)) continue;
+      // A line that is ONLY the missing-workspace report carries no diagnostic; one that also names
+      // a cause ("…not provisioned (clone timed out)") does, so keep it.
+      if (isWorkspaceFaultText(l) && !/clone|timed? ?out|fatal:|error/i.test(l.replace(new RegExp(WORKSPACE_FAULT_PATTERN, "gi"), ""))) continue;
+      return l.slice(0, 500);
     }
   }
   return null;

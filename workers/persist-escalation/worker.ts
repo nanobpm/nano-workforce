@@ -242,7 +242,12 @@ const handler: AppJobHandler<In> = async (job, app) => {
     escalated: true,
     question,
     agentSlaJobType: null,
-    ...(workspaceFault ? { workspaceFaultEscalate: false } : {}),
+    // An infrastructure escalation clears only its marker (pr.workspace-fault already reset the streak);
+    // any other escalation is a NON-infrastructure round, so it breaks the consecutive-fault streak
+    // exactly as pr.persist-round does — a later fault must not inherit a stale count/host/diagnostic.
+    ...(workspaceFault
+      ? { workspaceFaultEscalate: false }
+      : { workspaceFaultCount: 0, workspaceFaultHosts: "", workspaceFaultCloneError: "" }),
   };
 };
 

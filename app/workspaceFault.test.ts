@@ -46,7 +46,7 @@ const job = (variables: Record<string, unknown>) => ({ variables, processInstanc
 test("worker: below the threshold it retries without escalating, accumulating hosts", async () => {
   const h = makeHandler({ lastWorker: async () => "worker-host-a" });
   const out: Record<string, unknown> = { ...(await h(job({ prKey: "o/r#1", status: "blocked", summary: "no provisioned workspace" }), app)) };
-  assert.deepEqual(out, { workspaceFaultCount: 1, workspaceFaultHosts: "worker-host-a", workspaceFaultEscalate: false });
+  assert.deepEqual(out, { workspaceFaultCount: 1, workspaceFaultHosts: "worker-host-a", workspaceFaultCloneError: "", workspaceFaultEscalate: false });
   assert.equal(WORKSPACE_FAULT_ESCALATE_AFTER, 2);
 });
 
@@ -78,6 +78,25 @@ test("helpers: host list is distinct; clone error falls back to null", () => {
   assert.equal(addHost("a\nb", "a"), "a\nb");
   assert.equal(addHost(null, "c"), "c");
   assert.equal(cloneErrorOf("no provisioned workspace"), null);
+  assert.equal(cloneErrorOf("The workspace was not provisioned"), null);
+});
+
+test("helpers: a diagnostic sharing a line with the workspace report is kept", () => {
+  assert.equal(cloneErrorOf("The workspace was not provisioned (clone timed out)"), "The workspace was not provisioned (clone timed out)");
+  assert.equal(cloneErrorOf("no provisioned workspace: fatal: could not read from remote"), "no provisioned workspace: fatal: could not read from remote");
+});
+
+test("worker: the clone error from an earlier fault survives to the threshold escalation", async () => {
+  const h = makeHandler({ lastWorker: async () => "worker-host-a" });
+  const first: Record<string, unknown> = {
+    ...(await h(job({ prKey: "o/r#1", status: "blocked", summary: "no provisioned workspace\nclone failed: timed out" }), app)),
+  };
+  assert.equal(first.workspaceFaultCloneError, "clone failed: timed out");
+  const second: Record<string, unknown> = {
+    ...(await h(job({ prKey: "o/r#1", status: "blocked", summary: "no provisioned workspace", ...first }), app)),
+  };
+  assert.match(String(second.question), /Clone error: clone failed: timed out\./);
+  assert.equal(second.workspaceFaultCloneError, "");
 });
 
 test("persist-escalation: a workspace-fault escalation records kind=infrastructure and no round row", async () => {
@@ -106,4 +125,29 @@ test("persist-escalation: a workspace-fault escalation records kind=infrastructu
   assert.equal(inserts.escalations[0]?.kind, WORKSPACE_FAULT_KIND);
   assert.equal(out.escalated, true);
   assert.equal(out.workspaceFaultEscalate, false);
+});
+
+test("persist-escalation: an ordinary escalation breaks the workspace-fault streak", async () => {
+  const table = () => ({
+    async insert() {
+      return 5;
+    },
+    async update() {},
+    async get() {
+      return undefined;
+    },
+    async find() {
+      return [];
+    },
+  });
+  const fake = { data: { table, open: () => ({ tx: async <T>(fn: (t: unknown) => Promise<T>) => fn({ table }) }) } };
+  const out: Record<string, unknown> = {
+    ...(await persistEscalation(
+      job({ prKey: "o/r#1", round: 3, status: "blocked", question: "Drop the legacy API?", workspaceFaultCount: 1, workspaceFaultHosts: "worker-host-a" }),
+      fake as never,
+    )),
+  };
+  assert.equal(out.workspaceFaultCount, 0);
+  assert.equal(out.workspaceFaultHosts, "");
+  assert.equal(out.workspaceFaultCloneError, "");
 });
