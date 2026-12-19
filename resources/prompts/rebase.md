@@ -53,6 +53,7 @@ host did not provision your workspace. That is an **infrastructure fault, not a 
 | `repo`        | `owner/name`                                                     |
 | `prNumber`    | PR number                                                        |
 | `rebaseRound` | 0-based count of attempts already made (0 on the first try)      |
+| `conflictStrategy` | `merge` or `rebase` — how to update the branch (per-repo setting; see step 2) |
 | `prompt`      | this document                                                    |
 
 ## What to do
@@ -60,11 +61,31 @@ host did not provision your workspace. That is an **infrastructure fault, not a 
 1. Check out the PR's head branch (already provisioned as your `cwd` in host mode; else it
    already exists on the remote) and identify
    the base branch (`gh pr view <prNumber> --repo <repo> --json baseRefName`).
-2. Update the branch onto the current base. Prefer a **rebase**
-   (`git fetch origin && git rebase origin/<base>`); if the repo's history policy
-   forbids force-pushing a shared branch, fall back to a **merge of the base into
-   the branch** (`git merge origin/<base>`). Either way the goal is: branch tip
-   contains the latest base.
+2. Update the branch onto the current base **using the conflict strategy named in
+   `conflictStrategy`** (also appended below as "## Conflict strategy (authoritative)").
+   The strategy is a per-repo setting — **never choose it yourself**. If neither is
+   present (an older run), use `rebase`.
+
+   ### Strategy `merge` (the default)
+
+   - If the PR merely lags its base with **no conflict**, bring it up to date with
+     GitHub's update-branch, pinned to the head you inspected:
+     `gh api -X PUT repos/<repo>/pulls/<prNumber>/update-branch -f expected_head_sha=<head sha>`.
+     If GitHub accepts it, you are done — no local push is needed.
+   - With a **conflict**, on the provisioned branch you are on:
+     `git fetch origin && git merge origin/<base>`, resolve the conflicts **once**, run the
+     affected tests, and commit the merge (`git commit -s`).
+   - Push **normally** (a fast-forward). **Never force-push** — no `--force`, no
+     `--force-with-lease` — and never rebase or rewrite existing commits. Review threads and
+     head-bound markers on earlier commits stay valid.
+
+   ### Strategy `rebase` (repos that forbid merge commits)
+
+   - Rebase **in place** on the work branch you are on — never on a scratch branch or a
+     detached HEAD: `git fetch origin && git rebase origin/<base>`.
+   - Never `git merge` the base into the branch: the repo forbids merge commits in PR history.
+
+   Either way the goal is: branch tip contains the latest base.
 3. **Resolve conflicts that are purely mechanical** — independent edits to the
    same region, import/ordering churn, lockfile regeneration, same-location test
    or list appends that should simply **keep both** sides. Re-run the relevant
@@ -74,8 +95,8 @@ host did not provision your workspace. That is an **infrastructure fault, not a 
    lists `editAnywhere` globs, a conflict in a file matching one of them (a registry, an
    allowlist, a scenario or generated doc) is two independent appends: keep **both**
    sides' entries (de-duplicated, in the file's order), never drop one.
-4. Commit the resolution (sign off with `-s` if the repo enforces DCO) and push
-   (`git push --force-with-lease` for a rebase; a plain push for a base-merge).
+4. Commit the resolution (sign off with `-s` if the repo enforces DCO) and push:
+   a plain push for `merge`; `git push --force-with-lease` for `rebase` only.
 5. **Make CI re-validate the updated head.** Some repos run CI only when a PR is
    *opened* (to keep review cheap), so a follow-up push does **not** re-run the
    checks and the merge would stay blocked. Read the repo's merge protocol — a
