@@ -1404,3 +1404,38 @@ test(`record worker: an open-task replay with ${label} retains the row and retri
   );
 });
 }
+
+test("record worker: a sensitive review during projection lag keeps the row and retries, never abstains (review r4987204937)", async () => {
+  const posted: { repo: string; number: number; body: string }[] = [];
+  await run(
+    [{ userTaskKey: "UT-1", outcome: "resolved", assessment: { action: "accept", reason: "nit", followUps: ["o/r#9"] }, rationale: "nit", evidence: "read diff" }],
+    seedPriorStewardRow,
+    async (data, completed) => {
+      assertEquals(posted.length, 0);
+      assertEquals(completed.length, 0);
+      assertEquals((await taskCompletions(data).find({ user_task_key: "UT-1" })).length, 1, "the possibly-applied row survives");
+      const rows = await escalationAutoResolutions(data).find({ user_task_key: "UT-1" });
+      assert(rows[0].outcome !== "abstained", "no abstain while the lifecycle is unresolved");
+    },
+    closerLookHandler(posted, { body: "the session token is logged in plaintext.", commitId: CL_HEAD }),
+    ["UT-1"],
+    { lagging: ["UT-1"], expectError: /lifecycle/ },
+  );
+});
+
+test("record worker: a CANCELED task with an unverifiable review abstains and drops the stale row (review r4987204946)", async () => {
+  const posted: { repo: string; number: number; body: string }[] = [];
+  await run(
+    [{ userTaskKey: "UT-1", outcome: "resolved", assessment: { action: "accept", reason: "nit", followUps: ["o/r#9"] }, rationale: "nit", evidence: "read diff" }],
+    seedPriorStewardRow,
+    async (data, completed) => {
+      assertEquals(posted.length, 0);
+      assertEquals(completed.length, 0);
+      assertEquals((await escalationAutoResolutions(data).find({ user_task_key: "UT-1" }))[0].outcome, "abstained");
+      assertEquals((await taskCompletions(data).find({ user_task_key: "UT-1" })).length, 0, "the stale row is dropped");
+    },
+    closerLookHandler(posted, null),
+    ["UT-1"],
+    { canceled: ["UT-1"] },
+  );
+});

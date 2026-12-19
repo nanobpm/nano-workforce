@@ -367,8 +367,20 @@ export function createRecordHandler(deps: StewardRecordDeps = defaultStewardReco
         // fresh decision before any replay (review r4987108007).
         const priorRow = await priorAgentCompletion(app.data, key, agentId);
         const landed = priorRow !== undefined && (await isEscalationTaskCompleted(app.engine, key, claim.process_instance_key ?? null));
+        // An unlanded prior row must have a RESOLVED lifecycle before it may be abstained over or
+        // deleted: "not COMPLETED" is inconclusive while the task projection lags, and the completion may
+        // in fact have landed. Positively CANCELED ⇒ safe to abstain and drop the row; positively still
+        // OPEN ⇒ screen it like a fresh decision; NEITHER ⇒ keep the row and retry (review r4987204937).
+        const pik = claim.process_instance_key ?? null;
+        const priorCanceled = priorRow !== undefined && !landed && (await isEscalationTaskCanceled(app.engine, key, pik));
+        const priorOpen = priorRow !== undefined && !landed && !priorCanceled && (await isEscalationTaskOpen(app.data, app.engine, key, pik));
+        if (priorRow !== undefined && !landed && !priorCanceled && !priorOpen) {
+          throw new Error(`escalation-steward record: lifecycle of ${key} is unresolved (projection lag: neither COMPLETED, CANCELED nor open) — keeping its ledger row and retrying`);
+        }
         const fullReview = landed ? "" : headReviewBody(await deps.fetchLatestReview(pr.repo, pr.number).catch(() => null), head);
-        if (fullReview === null && priorRow !== undefined) {
+        // A positively CANCELED task is never replayed, so it needs no verified review: let it abstain
+        // and drop its stale row instead of retrying forever (review r4987204946).
+        if (fullReview === null && priorRow !== undefined && !priorCanceled) {
           // Unverifiable review with an unconfirmed prior row: retain the row and retry the job rather
           // than abstain (which would strand the row) or replay it unscreened.
           throw new Error(`escalation-steward record: cannot verify the full review for ${pr.repo}#${pr.number} before replaying the prior completion of ${key} — retrying`);
