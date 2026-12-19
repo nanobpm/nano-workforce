@@ -15,7 +15,7 @@
 //
 // A clean pass of the gate clears the row, so a later, unrelated closer-look verdict is escalated again.
 import type { DataLayer } from "@nanobpm/urban";
-import { newerGeneration } from "./readinessWait.ts";
+import { newerGeneration, type TxExec } from "./readinessWait.ts";
 
 // 'escalated' — the human assessment was raised for `head` (the token is on the escalation path).
 // 'awaiting'  — a later same-head pass parked the token on `gw-assessment-wait`; ONLY in this phase
@@ -171,15 +171,31 @@ export function readCloserLook(data: DataLayer, prKey: string): CloserLookState 
   }
 }
 
+const UPSERT_CLOSER_LOOK_SQL =
+  "INSERT INTO closer_look_rounds (pr_key, phase, head_sha, job_key, result, process_key, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?) " +
+  "ON CONFLICT(pr_key) DO UPDATE SET phase = excluded.phase, head_sha = excluded.head_sha, job_key = excluded.job_key, result = excluded.result, process_key = excluded.process_key, updated_at = excluded.updated_at";
+const upsertParams = (prKey: string, state: CloserLookState) => [prKey, state.phase, state.head, state.jobKey ?? null, state.result ?? null, state.owner ?? null, new Date().toISOString()];
+
 /** Record (upsert) the PR's closer-look phase. */
 export function writeCloserLook(data: DataLayer, prKey: string, state: CloserLookState): void {
-  data
-    .source()
-    .db.run(
-      "INSERT INTO closer_look_rounds (pr_key, phase, head_sha, job_key, result, process_key, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?) " +
-        "ON CONFLICT(pr_key) DO UPDATE SET phase = excluded.phase, head_sha = excluded.head_sha, job_key = excluded.job_key, result = excluded.result, process_key = excluded.process_key, updated_at = excluded.updated_at",
-      [prKey, state.phase, state.head, state.jobKey ?? null, state.result ?? null, state.owner ?? null, new Date().toISOString()],
-    );
+  data.source().db.run(UPSERT_CLOSER_LOOK_SQL, upsertParams(prKey, state));
+}
+
+/** Record (upsert) the closer-look phase INSIDE a held transaction (#1593 review), so it commits or
+ * rolls back atomically with the fenced row/key transition it belongs to. */
+export async function writeCloserLookIn(q: TxExec, prKey: string, state: CloserLookState): Promise<void> {
+  await q.exec(UPSERT_CLOSER_LOOK_SQL, upsertParams(prKey, state));
+}
+
+/** Demote the 'awaiting' record parked by `parkedJobKey` to `state` INSIDE a held transaction (#1593
+ * review) — conditional on that SAME wait still being recorded, so an exit computed from a stale read
+ * can never overwrite a newer park's record. */
+export async function demoteAssessmentWaitIn(q: TxExec, prKey: string, parkedJobKey: string | undefined, state: CloserLookState): Promise<void> {
+  const jk = parkedJobKey ?? null;
+  await q.exec(
+    "UPDATE closer_look_rounds SET phase = ?, head_sha = ?, job_key = NULL, result = NULL, process_key = NULL, updated_at = ? WHERE pr_key = ? AND phase = 'awaiting' AND ((? IS NULL AND job_key IS NULL) OR job_key = ?)",
+    [state.phase, state.head, new Date().toISOString(), prKey, jk, jk],
+  );
 }
 
 /** Retire the PR's 'awaiting' row unless it is owned by `keepOwner` (issue #1176): demote it to

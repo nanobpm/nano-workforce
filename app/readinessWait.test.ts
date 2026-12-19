@@ -8,7 +8,7 @@
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { assert, assertEquals, assertStringIncludes } from "#test-assert";
+import { assert, assertEquals, assertRejects, assertStringIncludes } from "#test-assert";
 import { reviewCasOpen } from "../test/reviewCas.ts";
 import { applyWaitTransition } from "../test/waitTransition.ts";
 import { withTrackingViews } from "../test/trackingViews.ts";
@@ -574,26 +574,114 @@ test("#1593 review: the timeout job's OWN wait key still consumes a fresh review
   assertEquals(waits().length, 0, "K1 is spent");
 });
 
-test("#1593 review: endAssessmentWaitRow (real SQLite) — an older gate delivery never demotes a newer park nor deletes its key", async () => {
+/** A real-SQLite DataLayer double whose `tx` is a genuine BEGIN/COMMIT/ROLLBACK, so atomicity is real. */
+function sqliteData() {
   const db = new DatabaseSync(":memory:");
-  db.exec(`CREATE TABLE pull_requests (pr_key TEXT PRIMARY KEY, status TEXT, process_key TEXT, last_progress_job_key TEXT, updated_at TEXT);
-    CREATE TABLE readiness_waits (pr_key TEXT PRIMARY KEY, wait_key TEXT, armed_at TEXT);`);
-  db.prepare(`INSERT INTO pull_requests VALUES (?, 'waiting_review', 'run', '200', NULL)`).run(PR_KEY);
-  db.prepare(`INSERT INTO readiness_waits VALUES (?, 'K2', 'x')`).run(PR_KEY);
-  // biome-ignore lint/suspicious/noExplicitAny: node:sqlite binding params.
-  const handle = { exec: async (sql: string, p: unknown[]) => ({ changed: Number(db.prepare(sql).run(...(p as any[])).changes) }), tx: <T>(fn: (h: unknown) => Promise<T>) => fn(handle) };
+  db.exec(`CREATE TABLE pull_requests (pr_key TEXT PRIMARY KEY, status TEXT, process_key TEXT, last_progress_job_key TEXT, waiting_since TEXT, updated_at TEXT);
+    CREATE TABLE readiness_waits (pr_key TEXT PRIMARY KEY, wait_key TEXT, armed_at TEXT);
+    CREATE TABLE closer_look_rounds (pr_key TEXT PRIMARY KEY, phase TEXT, head_sha TEXT, job_key TEXT, result TEXT, process_key TEXT, updated_at TEXT);`);
+  const handle = {
+    // biome-ignore lint/suspicious/noExplicitAny: node:sqlite binding params.
+    exec: async (sql: string, p: unknown[] = []) => ({ changed: Number(db.prepare(sql).run(...(p as any[])).changes) }),
+    // biome-ignore lint/suspicious/noExplicitAny: node:sqlite binding params.
+    query: async (sql: string, p: unknown[] = []) => db.prepare(sql).all(...(p as any[])),
+    tx: async <T>(fn: (h: unknown) => Promise<T>) => {
+      db.exec("BEGIN");
+      try {
+        const r = await fn(handle);
+        db.exec("COMMIT");
+        return r;
+      } catch (e) {
+        db.exec("ROLLBACK");
+        throw e;
+      }
+    },
+  };
   // biome-ignore lint/suspicious/noExplicitAny: DataLayer double.
   const data = { open: () => handle } as any;
   const state = () => [(db.prepare(`SELECT status FROM pull_requests`).get() as Row).status, (db.prepare(`SELECT wait_key FROM readiness_waits`).get() as Row | undefined)?.wait_key];
+  const record = () => { const r = db.prepare(`SELECT phase, job_key FROM closer_look_rounds`).get(); return r ? { ...r } : undefined; };
+  return { db, data, state, record };
+}
+
+test("#1593 review: endAssessmentWaitRow (real SQLite) — an older gate delivery never demotes a newer park nor deletes its key", async () => {
+  const { db, data, state } = sqliteData();
+  db.prepare(`INSERT INTO pull_requests VALUES (?, 'waiting_review', 'run', '200', NULL, NULL)`).run(PR_KEY);
+  db.prepare(`INSERT INTO readiness_waits VALUES (?, 'K2', 'x')`).run(PR_KEY);
   // Older delivery (job 150) read the newer 'awaiting' record recorded with K2.
-  await endAssessmentWaitRow(data, PR_KEY, "run", "K2", { jobKey: "150" });
+  assertEquals(await endAssessmentWaitRow(data, PR_KEY, "run", "K2", { jobKey: "150" }), false);
   assertEquals(state(), ["waiting_review", "K2"], "older delivery is fenced out atomically");
   // A replay of the parking job itself (same generation) is fenced too.
-  await endAssessmentWaitRow(data, PR_KEY, "run", "K2", { jobKey: "200" });
+  assertEquals(await endAssessmentWaitRow(data, PR_KEY, "run", "K2", { jobKey: "200" }), false);
   assertEquals(state(), ["waiting_review", "K2"]);
   // A genuinely newer gate delivery ends the wait.
-  await endAssessmentWaitRow(data, PR_KEY, "run", "K2", { jobKey: "1000" });
+  assertEquals(await endAssessmentWaitRow(data, PR_KEY, "run", "K2", { jobKey: "1000" }), true);
   assertEquals(state(), ["converging", undefined]);
+});
+
+test("#1593 review: a stale gate exit never overwrites a newer park's closer-look record (fence + record are one tx)", async () => {
+  const { demoteAssessmentWaitIn } = await import("./closerLook.ts");
+  const { db, data, record } = sqliteData();
+  // K1's delivery (job 300) sampled the record parked by job 100; job 200 then re-parked K2.
+  db.prepare(`INSERT INTO pull_requests VALUES (?, 'waiting_review', 'run', '400', NULL, NULL)`).run(PR_KEY);
+  db.prepare(`INSERT INTO readiness_waits VALUES (?, 'K2', 'x')`).run(PR_KEY);
+  db.prepare(`INSERT INTO closer_look_rounds VALUES (?, 'awaiting', 'abc', '400', '{}', 'run', 'x')`).run(PR_KEY);
+  const exit = { phase: "escalated" as const, head: "abc" };
+  const held = await endAssessmentWaitRow(data, PR_KEY, "run", "K1", { jobKey: "300" }, (q) => demoteAssessmentWaitIn(q, PR_KEY, "100", exit));
+  assertEquals(held, false, "the stale delivery is fenced out");
+  assertEquals(record(), { phase: "awaiting", job_key: "400" }, "K2's awaiting record survives");
+  // Even when the row fence holds, the demotion only applies to the SAME parked record it sampled.
+  db.prepare(`UPDATE pull_requests SET last_progress_job_key = '100'`).run();
+  assertEquals(await endAssessmentWaitRow(data, PR_KEY, "run", "K1", { jobKey: "300" }, (q) => demoteAssessmentWaitIn(q, PR_KEY, "100", exit)), true);
+  assertEquals(record(), { phase: "awaiting", job_key: "400" }, "a record parked by another job is never demoted");
+  // The genuine exit of the recorded park demotes it.
+  assertEquals(await endAssessmentWaitRow(data, PR_KEY, "run", "K2", { jobKey: "500" }, (q) => demoteAssessmentWaitIn(q, PR_KEY, "400", exit)), true);
+  assertEquals(record(), { phase: "escalated", job_key: null });
+});
+
+test("#1593 review: a park and its closer-look record commit or roll back TOGETHER", async () => {
+  const { writeCloserLookIn } = await import("./closerLook.ts");
+  const { db, data, state, record } = sqliteData();
+  db.prepare(`INSERT INTO pull_requests VALUES (?, 'converging', 'run', NULL, NULL, NULL)`).run(PR_KEY);
+  const rec = { phase: "awaiting" as const, head: "abc", jobKey: "10", result: "{}", owner: "run" };
+  const row = { status: "waiting_review", waiting_since: "t", last_progress_job_key: "10", updated_at: "t" };
+  // A failure inside the transaction rolls back the park AND the key — never a parked row without its record.
+  await assertRejects(() =>
+    transitionWithReadinessWait(data, PR_KEY, { owner: "run", stamp: { jobKey: "10" } }, "K1", row, async (q) => {
+      await writeCloserLookIn(q, PR_KEY, rec);
+      throw new Error("boom");
+    }),
+  );
+  assertEquals(state(), ["converging", undefined]);
+  assertEquals(record(), undefined);
+  assertEquals(await transitionWithReadinessWait(data, PR_KEY, { owner: "run", stamp: { jobKey: "10" } }, "K1", row, (q) => writeCloserLookIn(q, PR_KEY, rec)), true);
+  assertEquals(state(), ["waiting_review", "K1"]);
+  assertEquals(record(), { phase: "awaiting", job_key: "10" });
+  // A fenced-out (superseded) park writes no record either.
+  db.prepare(`DELETE FROM closer_look_rounds`).run();
+  assertEquals(await transitionWithReadinessWait(data, PR_KEY, { owner: "other", strict: true }, "K9", row, (q) => writeCloserLookIn(q, PR_KEY, rec)), false);
+  assertEquals(record(), undefined);
+});
+
+test("#1593 review: a timeout reconcile racing the poller's consumption reports the review found, not superseded", async () => {
+  const rows = [parkedRow()];
+  const { data } = memData(rows);
+  await armReadinessWait(data, PR_KEY, "K1");
+  // The poller consumes K1's review between the reconcile's status read and its key read.
+  const realGet = data.table("readiness_waits", "pr_key").get;
+  const waitsTable = data.table("readiness_waits", "pr_key");
+  waitsTable.get = async (k: unknown) => {
+    rows[0]!.status = "converging";
+    await clearReadinessWait(data, PR_KEY, "K1");
+    return realGet(k);
+  };
+  const verdict = await reconcileReviewTimeout(
+    data,
+    PR_KEY,
+    { fetchReviews: async () => [], readHead: async () => "SHA", reviewPending: async () => false },
+    { waitKey: "K1" },
+  );
+  assertEquals(verdict.reviewFound, true, verdict.detail);
 });
 
 test("#1593 review: endAssessmentWait — an older gate delivery does not own the exit of a newer park", async () => {

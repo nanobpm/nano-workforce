@@ -26,6 +26,13 @@ interface ReadinessWaitRow {
   armed_at: string;
 }
 
+/** The transaction handle shape the fenced transitions hand to an {@link transitionWithReadinessWait}
+ * / {@link endAssessmentWaitRow} `also` hook. */
+export interface TxExec {
+  exec(sql: string, params?: readonly unknown[]): Promise<{ changed: number }>;
+  query(sql: string, params?: readonly unknown[]): Promise<object[]>;
+}
+
 const waits = (data: DataLayer) => data.table<ReadinessWaitRow>("readiness_waits", "pr_key");
 
 /** Persist `waitKey` as the PR's current readiness wait (replaces any earlier one). ONE atomic upsert:
@@ -118,6 +125,9 @@ export async function transitionWithReadinessWait(
   fence: WaitTransitionFence,
   wait: string | undefined,
   row: Readonly<Record<string, string | number | null>>,
+  /** Further writes that must commit ATOMICALLY with the transition (#1593 review), run inside the
+   * SAME transaction only when the fence held — e.g. the closer-look record a park persists. */
+  also?: (q: TxExec) => Promise<void>,
 ): Promise<boolean> {
   const cols = Object.keys(row);
   if (cols.length === 0) throw new Error("transitionWithReadinessWait: empty row update");
@@ -145,6 +155,7 @@ export async function transitionWithReadinessWait(
          ON CONFLICT("pr_key") DO UPDATE SET "wait_key" = excluded."wait_key", "armed_at" = excluded."armed_at"`,
         [prKey, wait, armed_at],
       );
+    if (also) await also(q);
     return true;
   });
 }
@@ -162,16 +173,29 @@ export async function endAssessmentWaitRow(
   owner: string | null,
   waitKey: string | undefined,
   stamp?: { jobKey: string },
-): Promise<void> {
+  /** Writes that commit ATOMICALLY with the exit, only while the fence holds (#1593 review) — the
+   * closer-look record's demotion, so a stale delivery fenced out of the row can never still overwrite
+   * a newer wait's record, and a rollback can never keep one half without the other. */
+  also?: (q: TxExec) => Promise<void>,
+): Promise<boolean> {
   const jk = stamp?.jobKey ?? null;
   const fence = `"pr_key" = ? AND (? IS NULL OR "process_key" IS NULL OR CAST("process_key" AS TEXT) = ?)
     AND (? IS NULL OR "last_progress_job_key" IS NULL OR length("last_progress_job_key") < length(?)
       OR (length("last_progress_job_key") = length(?) AND "last_progress_job_key" < ?))`;
   const fp = [prKey, owner, owner, jk, jk, jk, jk];
   const now = new Date().toISOString();
-  await serialTx(data.open(), async (q) => {
+  return serialTx(data.open(), async (q) => {
+    // Held when the fence matches the row — or there is no PR row at all (nothing to supersede us; the
+    // ownership fence fails open on an absent side, mirroring `ownsRun`).
+    const rows = await q.query(
+      `SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM "pull_requests" WHERE "pr_key" = ?) THEN 1
+         WHEN EXISTS (SELECT 1 FROM "pull_requests" WHERE ${fence}) THEN 1 ELSE 0 END AS held`,
+      [prKey, ...fp],
+    );
+    if (Number(rows[0] ? Reflect.get(rows[0], "held") : 0) !== 1) return false;
     await q.exec(`UPDATE "pull_requests" SET "status" = 'converging', "updated_at" = ? WHERE ${fence} AND "status" = 'waiting_review'`, [now, ...fp]);
-    if (waitKey !== undefined)
-      await q.exec(`DELETE FROM "readiness_waits" WHERE "pr_key" = ? AND "wait_key" = ? AND EXISTS (SELECT 1 FROM "pull_requests" WHERE ${fence})`, [prKey, waitKey, ...fp]);
+    if (waitKey !== undefined) await q.exec(`DELETE FROM "readiness_waits" WHERE "pr_key" = ? AND "wait_key" = ?`, [prKey, waitKey]);
+    if (also) await also(q);
+    return true;
   });
 }
