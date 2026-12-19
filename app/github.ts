@@ -2650,19 +2650,19 @@ export async function fetchPrHead(
   number: number | string,
   token: string,
   opts: { timeoutMs?: number; signal?: AbortSignal } = {},
-): Promise<{ headRef: string | null; headSha: string | null; baseRef: string | null; headRepo: string | null } | null> {
+): Promise<{ headRef: string | null; headSha: string | null; baseRef: string | null; headRepo: string | null; maintainerCanModify?: boolean } | null> {
   // `timeoutMs` (optional; 0/absent = unbounded, the historical behaviour) bounds BOTH transports —
   // the gh subprocess, and the token-mode request INCLUDING its body read (one AbortSignal) — so an
   // awaited caller on the poll loop (Adopt's fork preflight, #1223) can never stall on a hung read.
   const timeoutMs = opts.timeoutMs ?? 0;
   if (await useGh()) {
-    const out = await runGh(["pr", "view", String(number), "--repo", repo, "--json", "headRefName,headRefOid,baseRefName,headRepository,headRepositoryOwner"], { site: "github.fetch-pr-head", timeoutMs, ...(opts.signal ? { signal: opts.signal } : {}) });
+    const out = await runGh(["pr", "view", String(number), "--repo", repo, "--json", "headRefName,headRefOid,baseRefName,headRepository,headRepositoryOwner,maintainerCanModify"], { site: "github.fetch-pr-head", timeoutMs, ...(opts.signal ? { signal: opts.signal } : {}) });
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
-    const j = JSON.parse(out) as { headRefName?: string | null; headRefOid?: string | null; baseRefName?: string | null; headRepository?: { name?: string | null } | null; headRepositoryOwner?: { login?: string | null } | null };
+    const j = JSON.parse(out) as { headRefName?: string | null; headRefOid?: string | null; baseRefName?: string | null; headRepository?: { name?: string | null } | null; headRepositoryOwner?: { login?: string | null } | null; maintainerCanModify?: boolean | null };
     const owner = j.headRepositoryOwner?.login;
     const name = j.headRepository?.name;
     const headRepo = owner && name ? `${owner}/${name}` : null;
-    return { headRef: j.headRefName ?? null, headSha: j.headRefOid ?? null, baseRef: j.baseRefName ?? null, headRepo };
+    return { headRef: j.headRefName ?? null, headSha: j.headRefOid ?? null, baseRef: j.baseRefName ?? null, headRepo, maintainerCanModify: j.maintainerCanModify === true };
   }
   if (!token) return null;
   const r = await githubFetch(`https://api.github.com/repos/${repo}/pulls/${number}`, { site: "github.fetch-pr-head",
@@ -2671,8 +2671,8 @@ export async function fetchPrHead(
   });
   if (!r.ok) throw await githubHttpErrorFrom(r);
   // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
-  const j = (await r.json()) as { head?: { ref?: string | null; sha?: string | null; repo?: { full_name?: string | null } | null }; base?: { ref?: string | null } };
-  return { headRef: j.head?.ref ?? null, headSha: j.head?.sha ?? null, baseRef: j.base?.ref ?? null, headRepo: j.head?.repo?.full_name ?? null };
+  const j = (await r.json()) as { head?: { ref?: string | null; sha?: string | null; repo?: { full_name?: string | null } | null }; base?: { ref?: string | null }; maintainer_can_modify?: boolean | null };
+  return { headRef: j.head?.ref ?? null, headSha: j.head?.sha ?? null, baseRef: j.base?.ref ?? null, headRepo: j.head?.repo?.full_name ?? null, maintainerCanModify: j.maintainer_can_modify === true };
 }
 
 /** The head commit SHA of `branch` on `repo`, read from the git-ref endpoint
@@ -4658,4 +4658,52 @@ export function logExcerpt(log: string, max = 25, context = 3): string {
 export function dependencyGraphqlPost(token: string): (query: string) => Promise<unknown> {
   const post = snapshotGraphqlPost(token);
   return async (query) => (await post(query, { site: "readiness.blocked-on" })).payload;
+}
+
+/** Workflow runs on `repo` for `headSha` that are parked awaiting maintainer approval (issue #1441) —
+ * the `action_required` state GitHub puts a first-time contributor's fork-PR runs in. Returns their
+ * run ids; `null` when no transport is usable. */
+export async function listActionRequiredRuns(
+  repo: string,
+  headSha: string,
+  token: string,
+  opts: { timeoutMs?: number } = {},
+): Promise<number[] | null> {
+  const path = `repos/${repo}/actions/runs?head_sha=${encodeURIComponent(headSha)}&status=action_required&per_page=100`;
+  const timeoutMs = opts.timeoutMs ?? 0;
+  let runs: { id?: number; status?: string | null; conclusion?: string | null }[];
+  if (await useGh()) {
+    const out = await runGh(["api", path, "-H", "Accept: application/vnd.github+json"], { site: "github.list-action-required-runs", timeoutMs });
+    // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
+    runs = (JSON.parse(out) as { workflow_runs?: typeof runs }).workflow_runs ?? [];
+  } else {
+    if (!token) return null;
+    const r = await githubFetch(`https://api.github.com/${path}`, { site: "github.list-action-required-runs", ...fetchSignal(timeoutMs),
+      headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
+    });
+    if (!r.ok) throw await githubHttpErrorFrom(r);
+    // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
+    runs = ((await r.json()) as { workflow_runs?: typeof runs }).workflow_runs ?? [];
+  }
+  return runs
+    .filter((w) => typeof w.id === "number" && (w.status === "action_required" || w.conclusion === "action_required"))
+    .map((w) => Number(w.id));
+}
+
+/** Approve one fork-PR workflow run parked in `action_required` (issue #1441):
+ * `POST /repos/{owner}/{repo}/actions/runs/{id}/approve`. `false` when no transport is usable. */
+export async function approveWorkflowRun(repo: string, runId: number, token: string, opts: { timeoutMs?: number } = {}): Promise<boolean> {
+  const path = `repos/${repo}/actions/runs/${runId}/approve`;
+  const timeoutMs = opts.timeoutMs ?? 0;
+  if (await useGh()) {
+    await runGh(["api", "-X", "POST", path, "-H", "Accept: application/vnd.github+json"], { site: "github.approve-workflow-run", timeoutMs });
+    return true;
+  }
+  if (!token) return false;
+  const r = await githubFetch(`https://api.github.com/${path}`, { site: "github.approve-workflow-run", ...fetchSignal(timeoutMs),
+    method: "POST",
+    headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
+  });
+  if (!r.ok) throw await githubHttpErrorFrom(r);
+  return true;
 }

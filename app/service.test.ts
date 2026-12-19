@@ -4083,6 +4083,10 @@ test("adoptUnmanagedPr rejects a cross-repo (fork) PR and keeps it listed (#1223
       assertEquals(f.calls(), 0, "no loop for a fork");
       assertEquals(f.stores.unmanaged_prs.rows.length, 1, "the fork stays in the unmanaged list");
     }
+    // Issue #1441: a fork whose author allows maintainer edits IS adoptable (its workspace clones the fork).
+    const pushable = adoptFixture(null);
+    await adoptUnmanagedPr(pushable.data, pushable.engine, pushable.parsed, undefined, async () => ({ headRef: "patch-1", headRepo: "someone/repo", maintainerCanModify: true }));
+    assertEquals(pushable.calls(), 1, "a pushable fork is adopted");
     const same = adoptFixture(null);
     await adoptUnmanagedPr(same.data, same.engine, same.parsed, undefined, async () => ({ headRef: "x", headRepo: "OWNER/Repo" }));
     assertEquals(same.calls(), 1, "a same-repo head (case-insensitive) is adoptable");

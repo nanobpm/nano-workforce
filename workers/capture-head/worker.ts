@@ -34,6 +34,7 @@
 // own output — a same-task output-clear would clobber the agent's real verdict — mirroring the merge
 // loop's `arm-merge`, which clears `status` on entry before its agent runs.
 import type { AppJobHandler } from "@nanobpm/urban";
+import { classifyPrHead, forkRefusal, workspaceRepoFor } from "../../app/forkPr.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
 import { fetchBranchHead, fetchPrHead } from "../../app/github.ts";
 import { classifyGithubError, describeGithubFailure, isoSeconds, transientRetryDelaySeconds } from "../../app/githubTransient.ts";
@@ -54,11 +55,11 @@ const defaultReadHead: HeadReader = makeDefaultReadHead({ fetchPrHead, fetchBran
 export type PrRefsReader = (
   repo: string,
   number: number,
-) => Promise<{ headRef: string | null; baseRef: string | null; headRepo: string | null } | null>;
+) => Promise<{ headRef: string | null; baseRef: string | null; headRepo: string | null; maintainerCanModify?: boolean } | null>;
 
 const defaultReadRefs: PrRefsReader = async (repo, number) => {
   const pr = await fetchPrHead(repo, number, process.env.GITHUB_TOKEN ?? "");
-  return pr ? { headRef: pr.headRef, baseRef: pr.baseRef, headRepo: pr.headRepo } : null;
+  return pr ? { headRef: pr.headRef, baseRef: pr.baseRef, headRepo: pr.headRepo, maintainerCanModify: pr.maintainerCanModify === true } : null;
 };
 
 /** Issue #1118: re-derive the agent-task repository envelope EVERY round, as FLAT dotted
@@ -76,8 +77,9 @@ export function agentTaskEnvelopeVars(
   repo: string,
   headRef: string | null,
   baseRef: string | null,
+  cloneRepo: string | null = null,
 ): Record<string, string> {
-  const env = repoEnvelopeVars(repo, headRef, baseRef, null, headRef)[AGENT_TASK_NS];
+  const env = repoEnvelopeVars(repo, headRef, baseRef, null, headRef, cloneRepo)[AGENT_TASK_NS];
   if (env === null || typeof env !== "object" || Array.isArray(env)) return {};
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(flattenAgentTaskEnvelope(Object.fromEntries(Object.entries(env))))) {
@@ -126,14 +128,24 @@ export function makeHandler(deps: { readHead: HeadReader; readRefs?: PrRefsReade
       refsError = e;
       return null;
     });
-    // Fork PRs: the head branch lives in another repository, so a base-repo envelope would clone a
-    // nonexistent (or same-named, unrelated) branch. Fork workspaces are unsupported — reject explicitly.
-    if (refs?.headRef && refs.headRepo?.toLowerCase() !== ghRepo.toLowerCase()) {
-      throw new Error(
-        `[capture-head] ${ghRepo}#${ghNumber} head branch lives in ${refs.headRepo ?? "an unresolvable fork"} — cross-repo (fork) PR workspaces are unsupported`,
-      );
+    // Fork PRs (issue #1441): the head branch lives in the contributor's repository, so the workspace
+    // clones THAT repository on the head branch and the round's fixes push back to it. A fork whose
+    // author disallowed maintainer edits can't take our pushes — escalate; a vanished fork throws.
+    const cls = classifyPrHead(ghRepo, refs);
+    const refusal = forkRefusal(ghRepo, ghNumber, cls, "converged");
+    if (refusal !== null) {
+      if (cls.kind === "fork-readonly" && job.variables.captureRetryCapable === true) {
+        return {
+          roundEntryHead,
+          captureTransient: false,
+          captureEscalate: true,
+          captureRetryRound: 0,
+          captureEscalateReason: `Convergence paused: ${refusal}. Reply once the author has enabled maintainer edits to resume the loop.`,
+        };
+      }
+      throw new Error(`[capture-head] ${refusal}`);
     }
-    const envelope = agentTaskEnvelopeVars(ghRepo, refs?.headRef ?? null, refs?.baseRef ?? null);
+    const envelope = agentTaskEnvelopeVars(ghRepo, refs?.headRef ?? null, refs?.baseRef ?? null, workspaceRepoFor(ghRepo, cls));
     if (Object.keys(envelope).length === 0 && refsError !== null) {
       // TRANSIENT READ FAILURE (issue #1252): a rate-limit window lasts up to an hour, but the job's
       // immediate-retry budget burns in seconds — throwing parked every loop on an incident. Within the

@@ -116,6 +116,29 @@ test("capture-head: a fork PR (head in another repo, or unresolvable) is rejecte
   }
 });
 
+test("capture-head: a pushable fork PR clones and pushes to the FORK's head branch (#1441)", async () => {
+  const handler = makeHandler({
+    readHead: async () => "sha-1",
+    readRefs: async () => ({ headRef: "patch-1", baseRef: "main", headRepo: "contrib/r", maintainerCanModify: true }),
+  });
+  const out: Record<string, unknown> = { ...(await handler(job({ prKey: "o/r#1", repo: "o/r", prNumber: 1 }), {} as never)) };
+  assertEquals(out["io.nanobpm.agentTask.repository.url"], "https://github.com/contrib/r.git", "the workspace clones the fork");
+  assertEquals(out["io.nanobpm.agentTask.repository.ref"], "patch-1");
+  assertEquals(out["io.nanobpm.agentTask.branch.create"], "patch-1", "commits push to the fork's head branch");
+  assertEquals(out.captureEscalate, false);
+});
+
+test("capture-head: a fork PR without maintainer edits ESCALATES (can't push to the fork) on a retry-capable loop (#1441)", async () => {
+  const handler = makeHandler({
+    readHead: async () => "sha-1",
+    readRefs: async () => ({ headRef: "patch-1", baseRef: "main", headRepo: "contrib/r", maintainerCanModify: false }),
+  });
+  const out: Record<string, unknown> = { ...(await handler(job({ prKey: "o/r#1", repo: "o/r", prNumber: 1, captureRetryCapable: true }), {} as never)) };
+  assertEquals(out.captureEscalate, true);
+  assert.match(String(out.captureEscalateReason), /can't push to the contributor's fork/);
+  assertEquals(out["io.nanobpm.agentTask.repository.url"], undefined, "no base-repo envelope for an unpushable fork");
+});
+
 test("capture-head: CLEARS the pinned sha (even with a valid entry head) so a later in-round pass sees pushed fixes", async () => {
   const head = "a".repeat(40);
   const handler = makeHandler({ readHead: async () => head, readRefs: async () => ({ headRef: "feat/x", baseRef: "main", headRepo: "o/r" }) });

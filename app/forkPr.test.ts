@@ -1,0 +1,67 @@
+import assert from "node:assert/strict";
+import { beforeEach, test } from "node:test";
+import { approveForkCiRuns, classifyPrHead, forkRefusal, pollForkCiApprovals, resetForkCiCache, workspaceRepoFor } from "./forkPr.ts";
+import { repoEnvelopeVars } from "./repoEnvelope.ts";
+
+beforeEach(() => resetForkCiCache());
+
+test("classifyPrHead: same-repo, pushable fork, read-only fork, vanished fork (#1441)", () => {
+  assert.deepEqual(classifyPrHead("o/r", null), { kind: "same-repo" });
+  assert.deepEqual(classifyPrHead("o/r", { headRef: "x", headRepo: "O/R" }), { kind: "same-repo" });
+  assert.deepEqual(classifyPrHead("o/r", { headRef: "x", headRepo: "c/r", maintainerCanModify: true }), { kind: "fork", headRepo: "c/r" });
+  assert.deepEqual(classifyPrHead("o/r", { headRef: "x", headRepo: "c/r" }), { kind: "fork-readonly", headRepo: "c/r" });
+  assert.deepEqual(classifyPrHead("o/r", { headRef: "x", headRepo: null }), { kind: "fork-unresolvable" });
+});
+
+test("forkRefusal/workspaceRepoFor: only an unpushable or vanished fork is refused (#1441)", () => {
+  const fork = classifyPrHead("o/r", { headRef: "x", headRepo: "c/r", maintainerCanModify: true });
+  assert.equal(forkRefusal("o/r", 1, fork, "adopted"), null);
+  assert.equal(workspaceRepoFor("o/r", fork), "c/r");
+  assert.equal(workspaceRepoFor("o/r", { kind: "same-repo" }), "o/r");
+  assert.match(String(forkRefusal("o/r", 1, { kind: "fork-readonly", headRepo: "c/r" }, "adopted")), /can't push to the contributor's fork/);
+  assert.match(String(forkRefusal("o/r", 1, { kind: "fork-unresolvable" }, "adopted")), /unresolvable fork/);
+});
+
+test("repoEnvelopeVars clones the fork when a cloneRepo is given (#1441)", () => {
+  const env = repoEnvelopeVars("o/r", "patch-1", "main", null, "patch-1", "c/r");
+  const repo = Reflect.get(Object(Reflect.get(Object(env["io.nanobpm.agentTask"]), "repository")), "url");
+  assert.equal(repo, "https://github.com/c/r.git");
+  assert.deepEqual(repoEnvelopeVars("o/r", "patch-1", "main", null, "patch-1", "o/r"), repoEnvelopeVars("o/r", "patch-1", "main", null, "patch-1"));
+});
+
+test("approveForkCiRuns approves every parked run; one failure doesn't stop the rest (#1441)", async () => {
+  const approvedCalls: number[] = [];
+  const out = await approveForkCiRuns("o/r", "sha", {
+    listActionRequired: async () => [1, 2, 3],
+    approve: async (_repo, id) => {
+      approvedCalls.push(id);
+      if (id === 2) throw new Error("boom");
+      return true;
+    },
+  });
+  assert.deepEqual(approvedCalls, [1, 2, 3]);
+  assert.deepEqual(out, [1, 3]);
+});
+
+test("pollForkCiApprovals approves only fork PRs and caches same-repo heads (#1441)", async () => {
+  const reads: string[] = [];
+  const listed: string[] = [];
+  const deps = {
+    readHead: async (repo: string, n: number) => {
+      reads.push(`${repo}#${n}`);
+      return n === 1
+        ? { headRef: "x", headRepo: "o/r", headSha: "s1" }
+        : { headRef: "y", headRepo: "c/r", headSha: "s2", maintainerCanModify: true };
+    },
+    listActionRequired: async (repo: string, sha: string) => {
+      listed.push(`${repo}@${sha}`);
+      return [42];
+    },
+    approve: async () => true,
+  };
+  const refs = [{ repo: "o/r", number: 1 }, { repo: "o/r", number: 2 }];
+  assert.deepEqual(await pollForkCiApprovals(refs, deps), [{ prKey: "o/r#2", approved: [42] }]);
+  assert.deepEqual(listed, ["o/r@s2"], "runs are listed on the BASE repo, only for the fork PR");
+  await pollForkCiApprovals(refs, deps);
+  assert.deepEqual(reads, ["o/r#1", "o/r#2", "o/r#2"], "a same-repo head is read once");
+});
