@@ -79,12 +79,30 @@ export interface WaitTransitionFence {
   owner: string | null;
   strict?: boolean;
   status?: string;
-  /** Delivery-generation fence (#1593 review): the `last_progress_job_key` this delivery OBSERVED
-   * when it started, plus its own job key. The write holds only while the stamp is still the observed
-   * one (or already this job's own — a redelivery). A newer job of the SAME owner stamping meanwhile
-   * (the process moved on to a later wait) fails the fence, so an older delivery resuming from slow
-   * I/O can never overwrite the newer wait's armed key. */
-  stamp?: { observed: string | null; jobKey: string };
+  /** Delivery-generation fence (#1593 review): this delivery's own job key. Engine job keys grow
+   * monotonically, so the key itself IS the delivery's generation — bound to the job, never to
+   * whatever stamp a (possibly delayed) delivery happened to read first. The write holds only while
+   * the row's `last_progress_job_key` is unset or strictly OLDER than this job ({@link STAMP_FENCE_SQL}):
+   * an older delivery resuming after a newer job parked is fenced out. A duplicate delivery of the
+   * SAME job is a replay: it holds only while that job's park is still in force (row `waiting_review`
+   * with this very wait key armed) and is otherwise a no-op, so it can never re-arm a wait the poller
+   * already released. */
+  stamp?: { jobKey: string };
+}
+
+/** SQL fence (binds five params: `jobKey` ×4, then the wait key being armed or `null`) holding while
+ * `jobKey` is a strictly NEWER generation than the row's stamp, or is the stamp itself AND its park is
+ * still in force. Job keys are decimal strings, so "newer" is compared by length, then lexically —
+ * numeric order without overflowing SQLite's INTEGER for any key width. */
+export const STAMP_FENCE_SQL = ` AND ("last_progress_job_key" IS NULL
+    OR length("last_progress_job_key") < length(?)
+    OR (length("last_progress_job_key") = length(?) AND "last_progress_job_key" < ?)
+    OR ("last_progress_job_key" = ? AND "status" = 'waiting_review'
+      AND EXISTS (SELECT 1 FROM "readiness_waits" w WHERE w."pr_key" = "pull_requests"."pr_key" AND w."wait_key" = ?)))`;
+
+/** JS mirror of {@link STAMP_FENCE_SQL}'s generation order: is `jobKey` strictly newer than `stamp`? */
+export function newerGeneration(jobKey: string, stamp: string | null): boolean {
+  return stamp === null || stamp.length < jobKey.length || (stamp.length === jobKey.length && stamp < jobKey);
 }
 
 /** ONE atomic, owner-fenced transition of a PR row together with its readiness wait (#1593 review).
@@ -109,10 +127,13 @@ export async function transitionWithReadinessWait(
     ? `(("process_key" IS NULL AND ? IS NULL) OR CAST("process_key" AS TEXT) = ?)`
     : `(? IS NULL OR "process_key" IS NULL OR CAST("process_key" AS TEXT) = ?)`;
   const statusSql = fence.status !== undefined ? ` AND "status" = ?` : "";
-  const stampSql = fence.stamp !== undefined ? ` AND ("last_progress_job_key" IS ? OR "last_progress_job_key" = ?)` : "";
+  const stampSql = fence.stamp !== undefined ? STAMP_FENCE_SQL : "";
   const params: (string | number | null)[] = [...cols.map((c) => row[c] ?? null), prKey, fence.owner, fence.owner];
   if (fence.status !== undefined) params.push(fence.status);
-  if (fence.stamp !== undefined) params.push(fence.stamp.observed, fence.stamp.jobKey);
+  if (fence.stamp !== undefined) {
+    const jk = fence.stamp.jobKey;
+    params.push(jk, jk, jk, jk, wait !== undefined && wait !== "" ? wait : null);
+  }
   const armed_at = new Date().toISOString();
   return serialTx(data.open(), async (q) => {
     const res = await q.exec(`UPDATE "pull_requests" SET ${set} WHERE "pr_key" = ? AND ${ownerSql}${statusSql}${stampSql}`, params);

@@ -13,7 +13,7 @@ import { reviewCasOpen } from "../test/reviewCas.ts";
 import { applyWaitTransition } from "../test/waitTransition.ts";
 import { withTrackingViews } from "../test/trackingViews.ts";
 import { READINESS_READY_MESSAGE } from "./readiness.ts";
-import { armReadinessWait, clearReadinessWait, readinessCorrelationKey, readinessWaitKeyFor, WAIT_KEY_HELD_SQL } from "./readinessWait.ts";
+import { armReadinessWait, clearReadinessWait, readinessCorrelationKey, readinessWaitKeyFor, newerGeneration, STAMP_FENCE_SQL, transitionWithReadinessWait, WAIT_KEY_HELD_SQL } from "./readinessWait.ts";
 import { pollReviews, reconcileReviewTimeout } from "./service.ts";
 
 // biome-ignore lint/suspicious/noExplicitAny: minimal in-memory table double.
@@ -68,7 +68,13 @@ function memData(prRows: Row[] = []) {
       const held = armed === undefined ? wk === PR_KEY : armed === wk;
       return held ? cas.exec(sql.replace(` AND ${WAIT_KEY_HELD_SQL}`, ""), p.slice(0, -2)) : Promise.resolve({ changed: 0 });
     }
-    const staged = applyWaitTransition(sql, p, (k) => prRows.find((r) => r.pr_key === k));
+    const staged = applyWaitTransition(
+      sql,
+      p,
+      (k) => prRows.find((r) => r.pr_key === k),
+      undefined,
+      (k) => (db.prepare(`SELECT wait_key FROM readiness_waits WHERE pr_key = ?`).get(k) as Row | undefined)?.wait_key as string | undefined,
+    );
     if (staged) return Promise.resolve(staged);
     if (!sql.includes("readiness_waits")) return cas.exec(sql, p);
     // biome-ignore lint/suspicious/noExplicitAny: node:sqlite binding params.
@@ -308,7 +314,6 @@ test("#1593 review: the timer-arm consume is guarded on the wait key sampled wit
 });
 
 test("#1593 review: a stale job cannot overwrite a replacement's armed key (owner-fenced park)", async () => {
-  const { transitionWithReadinessWait } = await import("./readinessWait.ts");
   const rows: Row[] = [{ pr_key: PR_KEY, process_key: "old", status: "converging" }];
   const { data } = memData(rows);
   // The replacement owner parks and arms K2 after the stale job's ownership check.
@@ -324,7 +329,6 @@ test("#1593 review: a stale job cannot overwrite a replacement's armed key (owne
 });
 
 test("#1593 review: a strict owner+stage fence refuses a handoff staged after a replacement armed its key", async () => {
-  const { transitionWithReadinessWait } = await import("./readinessWait.ts");
   const rows: Row[] = [{ pr_key: PR_KEY, process_key: "merge-1", status: "waiting_merge" }];
   const { data } = memData(rows);
   rows[0]!.process_key = "conv-2";
@@ -410,44 +414,83 @@ test("pollReviews #1593: an assessment wait re-parked on K2 mid-pass is not rele
   assertEquals(waits()[0]?.wait_key, "K2");
 });
 
-test("#1593 review: an older same-owner delivery resuming after a newer park never overwrites the newer wait key", async () => {
-  const { transitionWithReadinessWait } = await import("./readinessWait.ts");
-  const rows: Row[] = [{ pr_key: PR_KEY, process_key: "run", status: "converging", last_progress_job_key: "J0" }];
+const park = (data: unknown, jobKey: string, waitKey: string) =>
+  transitionWithReadinessWait(data as never, PR_KEY, { owner: "run", stamp: { jobKey } }, waitKey, { status: "waiting_review", last_progress_job_key: jobKey });
+
+test("#1593 review: an older delivery whose FIRST read happens after a newer park never overwrites the newer wait key", async () => {
+  const rows: Row[] = [{ pr_key: PR_KEY, process_key: "run", status: "converging", last_progress_job_key: "100" }];
   const { data } = memData(rows);
-  // Job J1 started (observed stamp J0) then stalled in GitHub I/O. The process moved on: J2 observed J0
-  // too, parked and stamped itself, arming K2.
-  assert(await transitionWithReadinessWait(data, PR_KEY, { owner: "run", stamp: { observed: "J0", jobKey: "J2" } }, "K2", { status: "waiting_review", last_progress_job_key: "J2" }));
-  const stale = await transitionWithReadinessWait(data, PR_KEY, { owner: "run", stamp: { observed: "J0", jobKey: "J1" } }, "K1", { status: "waiting_review", last_progress_job_key: "J1" });
-  assertEquals(stale, false, "the older delivery's park is fenced out by the newer generation");
+  // Job 101 was dispatched, but its delivery was delayed until AFTER job 102 parked and armed K2. It
+  // would now "observe" 102 — the fence is bound to the job's own generation, not that read.
+  assert(await park(data, "102", "K2"));
+  assertEquals(await park(data, "101", "K1"), false, "the older job is fenced out by the newer generation");
   assertEquals(await readinessCorrelationKey(data, PR_KEY), "K2");
-  assertEquals(rows[0]!.last_progress_job_key, "J2");
-  // A redelivery of J2 itself (it observes its own stamp) still re-arms its same key.
-  assert(await transitionWithReadinessWait(data, PR_KEY, { owner: "run", stamp: { observed: "J2", jobKey: "J2" } }, "K2", { status: "waiting_review", last_progress_job_key: "J2" }));
+  assertEquals(rows[0]!.last_progress_job_key, "102");
+  // A crash-redelivery of 102 while its wait is still armed re-arms its same key (idempotent).
+  assert(await park(data, "102", "K2"));
+  assertEquals(await readinessCorrelationKey(data, PR_KEY), "K2");
+});
+
+test("#1593 review: generations compare numerically (a shorter key is older), never lexically", async () => {
+  const rows: Row[] = [{ pr_key: PR_KEY, process_key: "run", status: "converging", last_progress_job_key: "999" }];
+  const { data } = memData(rows);
+  assert(await park(data, "1000", "K_new"), "1000 is newer than 999");
+  assertEquals(await park(data, "999", "K_old"), false);
+  assertEquals(newerGeneration("1000", "999"), true);
+  assertEquals(newerGeneration("999", "1000"), false);
+  assertEquals(newerGeneration("5", null), true);
+  assertEquals(newerGeneration("5", "5"), false);
 });
 
 test("#1593 review: a stale progress-check delivery never overwrites a newer ASSESSMENT park (shared generation)", async () => {
-  const { transitionWithReadinessWait } = await import("./readinessWait.ts");
-  const rows: Row[] = [{ pr_key: PR_KEY, process_key: "run", status: "converging", last_progress_job_key: "J0" }];
+  const rows: Row[] = [{ pr_key: PR_KEY, process_key: "run", status: "converging", last_progress_job_key: "100" }];
   const { data } = memData(rows);
-  // Progress-check J1 observed J0 then stalled. The gate G2 (also observing J0) parks the assessment
-  // wait, advancing the shared generation to G2 and arming K_G2.
-  assert(await transitionWithReadinessWait(data, PR_KEY, { owner: "run", stamp: { observed: "J0", jobKey: "G2" } }, "K_G2", { status: "waiting_review", last_progress_job_key: "G2" }));
-  const stale = await transitionWithReadinessWait(data, PR_KEY, { owner: "run", stamp: { observed: "J0", jobKey: "J1" } }, "K_J1", { status: "waiting_review", last_progress_job_key: "J1" });
-  assertEquals(stale, false);
+  assert(await park(data, "102", "K_G2")); // the gate's park
+  assertEquals(await park(data, "101", "K_J1"), false); // the older progress-check
   assertEquals(await readinessCorrelationKey(data, PR_KEY), "K_G2");
 });
 
-test("#1593 review: a slow assessment delivery never overwrites a newer progress-check park after its redelivery advanced the process", async () => {
-  const { transitionWithReadinessWait } = await import("./readinessWait.ts");
-  const rows: Row[] = [{ pr_key: PR_KEY, process_key: "run", status: "converging", last_progress_job_key: "J0" }];
+test("#1593 review: a duplicate delivery of an already-applied, already-RELEASED park is a no-op (never re-arms)", async () => {
+  const rows: Row[] = [{ pr_key: PR_KEY, process_key: "run", status: "converging", last_progress_job_key: "100" }];
   const { data } = memData(rows);
-  // Gate G1 delivery A observed J0 and stalled; its redelivery A' parked K_G1, the re-check timer
-  // fired, and progress-check J2 (observing G1) parked K_J2.
-  assert(await transitionWithReadinessWait(data, PR_KEY, { owner: "run", stamp: { observed: "J0", jobKey: "G1" } }, "K_G1", { status: "waiting_review", last_progress_job_key: "G1" }));
-  assert(await transitionWithReadinessWait(data, PR_KEY, { owner: "run", stamp: { observed: "G1", jobKey: "J2" } }, "K_J2", { status: "waiting_review", last_progress_job_key: "J2" }));
-  const stale = await transitionWithReadinessWait(data, PR_KEY, { owner: "run", stamp: { observed: "J0", jobKey: "G1" } }, "K_G1", { status: "waiting_review", last_progress_job_key: "G1" });
-  assertEquals(stale, false, "delivery A is fenced out: the generation moved past both J0 and G1");
-  assertEquals(await readinessCorrelationKey(data, PR_KEY), "K_J2");
+  // Delivery A of job 101 stalled; delivery A' of the same job parked K1 ...
+  assert(await park(data, "101", "K1"));
+  // ... and the poller released that wait (row converging, key cleared) WITHOUT changing the stamp.
+  rows[0]!.status = "converging";
+  await clearReadinessWait(data, PR_KEY, "K1");
+  // Stalled delivery A now resumes its write: it must not restore waiting_review nor re-arm K1.
+  assertEquals(await park(data, "101", "K1"), false);
+  assertEquals(rows[0]!.status, "converging");
+  assertEquals(await readinessCorrelationKey(data, PR_KEY), PR_KEY, "no wait re-armed");
+});
+
+test("#1593 review: STAMP_FENCE_SQL itself (real SQLite) admits only newer generations or a still-in-force replay", () => {
+  const db = new DatabaseSync(":memory:");
+  db.exec(`CREATE TABLE pull_requests (pr_key TEXT PRIMARY KEY, status TEXT, last_progress_job_key TEXT);
+    CREATE TABLE readiness_waits (pr_key TEXT PRIMARY KEY, wait_key TEXT, armed_at TEXT);`);
+  const can = (stamp: string | null, status: string, armed: string | null, jobKey: string, wait: string | null) => {
+    db.exec("DELETE FROM pull_requests; DELETE FROM readiness_waits;");
+    db.prepare("INSERT INTO pull_requests VALUES (?, ?, ?)").run(PR_KEY, status, stamp);
+    if (armed !== null) db.prepare("INSERT INTO readiness_waits VALUES (?, ?, 'now')").run(PR_KEY, armed);
+    const r = db.prepare(`UPDATE "pull_requests" SET "status" = "status" WHERE "pr_key" = ?${STAMP_FENCE_SQL}`).run(PR_KEY, jobKey, jobKey, jobKey, jobKey, wait);
+    return Number(r.changes) === 1;
+  };
+  assert(can(null, "converging", null, "5", "K"));
+  assert(can("99", "converging", null, "100", "K"));
+  assertEquals(can("100", "converging", null, "99", "K"), false);
+  assertEquals(can("101", "converging", null, "100", "K"), false);
+  assert(can("100", "waiting_review", "K", "100", "K"), "replay while its park is in force");
+  assertEquals(can("100", "converging", null, "100", "K"), false, "replay after release");
+  assertEquals(can("100", "waiting_review", "K2", "100", "K"), false, "replay against a different armed wait");
+  assertEquals(can("100", "waiting_review", "K", "100", null), false, "non-park replay");
+});
+
+test("#1593 review: a duplicate non-park write of an applied job is a no-op", async () => {
+  const rows: Row[] = [{ pr_key: PR_KEY, process_key: "run", status: "waiting_review", last_progress_job_key: "101" }];
+  const { data } = memData(rows);
+  const wrote = await transitionWithReadinessWait(data, PR_KEY, { owner: "run", stamp: { jobKey: "101" } }, undefined, { status: "converging", last_progress_job_key: "101" });
+  assertEquals(wrote, false);
+  assertEquals(rows[0]!.status, "waiting_review");
 });
 
 test("#1593 review: the progress-check replay read waits for an in-flight park transaction (never sees an uncommitted stamp)", async () => {

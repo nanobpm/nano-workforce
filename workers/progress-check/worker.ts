@@ -352,8 +352,6 @@ export function makeHandler(deps: {
     // that a rollback then never arms. Inside `serialSection` no `serialTx` is open, so this sees
     // only committed state.
     const row = await serialSection(() => prs.get(prKey));
-    // The generation this delivery started from: the park below is fenced on it (see `stamp`).
-    const observedStamp = row?.last_progress_job_key ?? null;
 
     // REDELIVERY REPLAY GUARD (Copilot #789 / engine at-least-once delivery). A job whose
     // side-effects landed but whose completion-ack was lost is redelivered with the SAME job key.
@@ -453,7 +451,7 @@ export function makeHandler(deps: {
       // this stale job — the fence re-checks ownership atomically with both writes.
       const parked = await transitionWithReadinessWait(app.data, prKey, {
         owner: job.processInstanceKey != null ? String(job.processInstanceKey) : null,
-        ...(jobKey ? { stamp: { observed: observedStamp, jobKey: String(jobKey) } } : {}),
+        ...(jobKey ? { stamp: { jobKey: String(jobKey) } } : {}),
       }, waitKey !== "" ? waitKey : undefined, {
         // Only overwrite the baseline when we actually read a head, so a null (unreadable) head
         // never clobbers a good `last_round_head`.
