@@ -897,3 +897,26 @@ test("issue #1526: a failed filing's post-deploy recurrence is a regression afte
     assert(!calls.includes("close:9"), calls.join(","));
   });
 });
+
+test("issue #1526 review: an analyst-timeout sweep left `collected` withholds verification of a fix", async () => {
+  await withData(async (data) => {
+    await recordIssueSignals(data, CONFIG.repo, 9, ["fp-old"]);
+    await markFixed(data, { repo: CONFIG.repo, issue: 9, version: "v1.2.0", deployedAt: "2026-12-17T06:00:00Z" });
+    await insertRuns(data, "after", "2026-12-17T06:05:00.000Z", 5);
+    // Sweep T1 collected a post-deploy signal, but the analyst SLA elapsed: no findings, no filing.
+    await data
+      .open()
+      .exec("INSERT INTO friction_sweeps (sweep_key, window_start, window_end, status, runs_swept, signal_count, created_at, updated_at) VALUES ('T1', ?, ?, 'collected', 1, 1, ?, ?)", [
+        "2026-12-17T06:00:00.000Z",
+        "2026-12-17T07:00:00.000Z",
+        "2026-12-17T07:00:00.000Z",
+        "2026-12-17T07:00:00.000Z",
+      ]);
+    await insertSignal(data, "recur", "fp-new", "2026-12-17T06:30:00.000Z", "T1");
+    const { github, calls } = githubStub();
+    const res = await checkFixes({ data, github, repo: CONFIG.repo, verifyRuns: 3, leaseHeld: HELD, now: new Date("2026-12-17T08:00:00Z") });
+    assertEquals(res.verified, []);
+    assertEquals(res.pending, [9]);
+    assertEquals(calls, []);
+  });
+});

@@ -1898,9 +1898,13 @@ async function checkFixesNow(deps: FixCheckDeps): Promise<FixCheckResult> {
   };
   const latestListingTruncated = (): boolean =>
     db.all<{ t: number | null }>("SELECT listing_truncated AS t FROM friction_sweeps WHERE status <> 'skipped' ORDER BY window_end DESC, created_at DESC LIMIT 1")[0]?.t === 1;
+  // Any sweep whose signals were never classified into issue coverage: a failed filing that kept its
+  // findings (awaiting replay), OR a sweep still `collected` because the analyst never answered (the
+  // agent-SLA timeout releases the lease with no findings recorded). Both leave post-deploy signals
+  // that may be a fix's regression under a new fingerprint, so either withholds verification.
   const unresolvedFailedFilingSince = (deployedAt: string): boolean =>
     db.all<{ n: number }>(
-      `SELECT COUNT(*) AS n FROM friction_signals WHERE sweep_key IN (SELECT sweep_key FROM friction_sweeps WHERE status = 'failed' AND findings IS NOT NULL AND findings <> '') AND occurred_at IS NOT NULL AND occurred_at > ? AND ${OUTSIDE_OUTAGE}`,
+      `SELECT COUNT(*) AS n FROM friction_signals WHERE sweep_key IN (SELECT sweep_key FROM friction_sweeps WHERE (status = 'failed' AND findings IS NOT NULL AND findings <> '') OR status = 'collected') AND occurred_at IS NOT NULL AND occurred_at > ? AND ${OUTSIDE_OUTAGE}`,
       [deployedAt],
     )[0]?.n > 0;
   type Verdict = { kind: "pending" } | { kind: "regressed"; hits: { occurred_at: string; run_url: string | null; run_key: string }[] } | { kind: "verified"; swept: number };
@@ -1919,8 +1923,8 @@ async function checkFixesNow(deps: FixCheckDeps): Promise<FixCheckResult> {
     if (hits.length > 0) return { kind: "regressed", hits };
     // A verified fix is still watched for regressions, but never re-verified.
     if (fix.status === "verified") return { kind: "pending" };
-    // Issue #1526: a failed filing's post-deploy signals have no issue coverage yet (the replay records
-    // it), so they may be this fix's regression. Withhold verification until that filing is resolved.
+    // Issue #1526: a failed filing's (or an unanalysed collected sweep's) post-deploy signals have no
+    // issue coverage yet, so they may be this fix's regression. Withhold verification until resolved.
     if (unresolvedFailedFilingSince(fix.deployed_at)) return { kind: "pending" };
     // The latest sweep's agent-instance listing hit its ceiling: a run updated past it may still hold
     // a stale run-log entry, so clean-run verification waits for a complete listing (regressions above
