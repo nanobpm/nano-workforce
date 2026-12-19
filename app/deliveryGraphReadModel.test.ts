@@ -43,7 +43,7 @@ const PAGE = (name: string) => JSON.parse(readFileSync(fileURLToPath(new URL(`..
 // The latest migration defining the rollup VIEWs (its read-model VIEW body is superseded by 149).
 const READ_MODEL_MIGRATION_ROLLUPS = "146_delivery_graph_read_model_committed_cancel.sql";
 // The latest migration defining delivery_graph_read_model (urban 0.100 un-COALESCEd predicates).
-const READ_MODEL_MIGRATION = "214_delivery_graph_read_model_engine_mismatch.sql";
+const READ_MODEL_MIGRATION = "218_delivery_graph_read_model_engine_mismatch.sql";
 
 // A minimal in-memory DB carrying the base `delivery_graph_runs` / `pull_requests` shapes the VIEW
 // reads, plus stand-ins for the managed `<table>__tracking` derived VIEWs urban provisions at mount
