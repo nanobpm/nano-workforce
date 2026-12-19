@@ -1085,3 +1085,19 @@ export async function sweepStrandedGraphLocks(data: DataLayer, engine: LockEngin
   }
   return released;
 }
+
+/** Before a settled feature run is re-seeded (which clears its `pr_key`, the association the PR's
+ *  terminal release and the sweep use to find the hold the feature retained for that PR), release that
+ *  retained cover and CONFIRM it is gone (issue #1364 review). Settledness-fenced like
+ *  {@link releasePrRunLock}. Returns `true` when no un-released row of `featureKey` remains in the PR's
+ *  repo — i.e. clearing the association can no longer orphan a hold. A malformed key has no cover. */
+export async function releaseSettledChildPrCover(data: DataLayer, engine: LockEngine | null, featureKey: string, prKey: string): Promise<boolean> {
+  const pr = parsePr(prKey);
+  if (!pr) return true;
+  const repo = normaliseRepo(pr.repo);
+  await releaseRepoLock(data, engine, { repo, runKey: prKey, onlyIfPrSettled: true });
+  const left = await data
+    .open()
+    .query<{ n: number }>(`SELECT COUNT(*) AS "n" FROM "repo_locks" WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND "state" != '${RELEASED}'`, [repo, featureKey]);
+  return Number(left[0]?.n ?? 0) === 0;
+}

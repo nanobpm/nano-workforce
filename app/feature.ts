@@ -35,7 +35,7 @@ import { ESCALATION_SLA_TIMEOUT, normalizeBaseBranch, type ParsedIssue, renderBa
 import type { ReadinessProbe } from "./readiness.ts";
 import { requireRepoEnvelopeVars, sliceBranchCreate } from "./repoEnvelope.ts";
 import { LOCK_DRAIN_TIMEOUT } from "./repoLock.ts";
-import { admitRepoLock, wakeLockWaiter } from "./repoLockStore.ts";
+import { admitRepoLock, releaseSettledChildPrCover, wakeLockWaiter } from "./repoLockStore.ts";
 import { recordRunAgentSla } from "./runAgentSla.ts";
 
 /** Optional intake-time readiness gate for a feature run (issue #295): the `capability`/`command`/…
@@ -772,6 +772,15 @@ async function startFeatureSerialized(
     throw new Error(
       `startFeature(${parsed.planKey}): its PR run ${trackedExisting.pr_key} is still in flight — ` +
         "wait for that PR to merge or be abandoned (or cancel it) before re-dispatching this issue.",
+    );
+  }
+  // The PR settled, but its terminal cleanup (which frees the hold this feature retained for it) runs
+  // AFTER the terminal status write and can fail (issue #1364 review). Release that retained cover now and
+  // confirm it is gone BEFORE re-seeding clears `pr_key` — otherwise the hold is orphaned for good.
+  if (trackedExisting?.pr_key && !(await releaseSettledChildPrCover(data, engine, parsed.planKey, trackedExisting.pr_key))) {
+    throw new Error(
+      `startFeature(${parsed.planKey}): the repository hold retained for its settled PR run ${trackedExisting.pr_key} ` +
+        "could not be released — nothing was changed; retry the request.",
     );
   }
   const base = normalizeBaseBranch(baseBranch);

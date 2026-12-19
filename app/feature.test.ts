@@ -60,7 +60,31 @@ function memData(stores: Record<string, { rows: any[]; key: string }>) {
     // window regression below can drive the real CAS predicate (same feature_key + process_key +
     // status = the observed transient, now a bound param) against the mid-reseed row.
     open: () => ({
+      // Repo-lock reads (issue #1364 review): the retained-cover confirmation counts the feature's
+      // un-released rows in `stores.repo_locks`; every other read (tracking scans) sees nothing.
+      query: (sql: string, params: any[]) => {
+        if (/^SELECT COUNT\(\*\) AS "n" FROM "repo_locks"/.test(sql)) {
+          const [, run_key] = params;
+          const n = (stores.repo_locks?.rows ?? []).filter((r) => r.run_key === run_key && r.state !== "released").length;
+          return Promise.resolve([{ n }]);
+        }
+        return Promise.resolve([]);
+      },
       exec: (sql: string, params: any[]) => {
+        // Retained-parent release (issue #1364 review): frees rows of features handed off to the PR,
+        // unless the test pins them (`sticky`) to model a failed cleanup.
+        if (/^UPDATE "repo_locks" SET "state" = 'released'/.test(sql)) {
+          let changed = 0;
+          const prKey = params[params.length - 1];
+          const owners = new Set((stores.feature_runs?.rows ?? []).filter((f) => f.pr_key === prKey).map((f) => f.feature_key));
+          for (const r of stores.repo_locks?.rows ?? []) {
+            if ((owners.has(r.run_key) || r.run_key === prKey) && r.state !== "released" && !r.sticky) {
+              r.state = "released";
+              changed += 1;
+            }
+          }
+          return Promise.resolve({ changed });
+        }
         // Repo-lock admission (issue #1315 review): startFeature marks the run lock-aware.
         if (/^INSERT INTO "repo_locks"/.test(sql)) {
           admittedLocks.push(String(params[1]));
@@ -1051,6 +1075,31 @@ test("startFeature: a redispatch proceeds once the handed-off PR run has settled
   const engine = { createInstance: () => Promise.resolve({ processInstanceKey: "PI-NEW" }) } as any;
   const result = await startFeature(memData(stores as any), engine, PARSED, "main", true, false);
   assertEquals(result.outcome, "started");
+});
+
+test("startFeature: a redispatch frees the hold retained for its settled PR before clearing pr_key (#1364 review)", async () => {
+  const stores = {
+    feature_runs: { rows: [{ feature_key: "owner/repo#42", status: "converging", process_key: "PI-OLD", pr_key: "owner/repo#7" }], key: "feature_key" },
+    pull_requests: { rows: [{ pr_key: "owner/repo#7", status: "merged" }], key: "pr_key" },
+    repo_locks: { rows: [{ repo: "owner/repo", run_key: "owner/repo#42", state: "held" }], key: "run_key" },
+  };
+  const engine = { createInstance: () => Promise.resolve({ processInstanceKey: "PI-NEW" }), publishMessage: () => Promise.resolve() } as any;
+  const result = await startFeature(memData(stores as any), engine, PARSED, "main", true, false);
+  assertEquals(result.outcome, "started");
+  assertEquals(stores.repo_locks.rows[0].state, "released");
+});
+
+test("startFeature: a redispatch is rejected when the settled PR's retained hold cannot be released (#1364 review)", async () => {
+  const stores = {
+    feature_runs: { rows: [{ feature_key: "owner/repo#42", status: "converging", process_key: "PI-OLD", pr_key: "owner/repo#7" }], key: "feature_key" },
+    pull_requests: { rows: [{ pr_key: "owner/repo#7", status: "merged" }], key: "pr_key" },
+    repo_locks: { rows: [{ repo: "owner/repo", run_key: "owner/repo#42", state: "held", sticky: true }], key: "run_key" },
+  };
+  let created = 0;
+  const engine = { createInstance: () => { created++; return Promise.resolve({ processInstanceKey: "PI-NEW" }); }, publishMessage: () => Promise.resolve() } as any;
+  await assertRejects(() => startFeature(memData(stores as any), engine, PARSED, "main", true, false), Error, "could not be released");
+  assertEquals(created, 0);
+  assertEquals(stores.feature_runs.rows[0].pr_key, "owner/repo#7", "the association survives so cleanup can still find the hold");
 });
 
 // Issue #810 §A: the intake path writes `running`/`process_key=null` BEFORE awaiting `createInstance`,
