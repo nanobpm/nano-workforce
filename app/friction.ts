@@ -262,6 +262,10 @@ export function normaliseMessage(text: string): string {
     // to `<worktree>`, keeping only the repo-relative tail.
     .replace(HOME_PREFIX, "$1<home>")
     .replace(WORKTREE_ROOT, "<worktree>")
+    // A home path outside a recognised worktree is as location-specific as any other absolute path,
+    // so it collapses to the same `<path>` placeholder (issue #1382); only a worktree root keeps its
+    // repo-relative tail, which is identical across checkouts.
+    .replace(/<home>(?:\/[^\s"'(),:\]]*)?/g, "<path>")
     // Every other absolute path (after the home/worktree folds) collapses too (issue #1382), so one error doesn't split by worktree.
     // Only a path at a token start: a URL's `//host/…` (preceded by `:`) is left alone.
     .replace(/(?<=^|[\s"'(=,[])\/[^\s"'(),:\]]+/g, "<path>")
@@ -1965,7 +1969,10 @@ async function checkFixesNow(deps: FixCheckDeps): Promise<FixCheckResult> {
           "<!-- nano-friction-regression -->",
         ].join("\n"),
       );
-      if (!(await notify(fix, "regressed", body, () => evaluate(fix).kind === "regressed"))) return;
+      // stillDue compares the whole verdict (the hit snapshot the body cites), not just its kind: an
+      // outage excluding one of several hits keeps the verdict `regressed` but invalidates the body.
+      const snapshot = JSON.stringify(verdict);
+      if (!(await notify(fix, "regressed", body, () => JSON.stringify(evaluate(fix)) === snapshot))) return;
       // Preserve the state found: reopen only an issue still closed as completed (the shipped fix),
       // never one a human closed otherwise or already reopened. Lease, revision and eligibility are
       // re-checked AFTER the GET, immediately before the state change (the GET is an await).
@@ -1984,7 +1991,8 @@ async function checkFixesNow(deps: FixCheckDeps): Promise<FixCheckResult> {
     }
     const { swept } = verdict;
     const body = `verified: 0 occurrences across ${swept} runs since ${fix.version} deployed (${fix.deployed_at}).\n\n<!-- nano-friction-verified -->`;
-    if (!(await notify(fix, "verified", body, () => evaluate(fix).kind === "verified"))) return;
+    const snapshot = JSON.stringify(verdict);
+    if (!(await notify(fix, "verified", body, () => JSON.stringify(evaluate(fix)) === snapshot))) return;
     // Preserve the state found: close only an issue that is still open. Re-check lease, revision and
     // eligibility after the GET, immediately before the state change.
     const issue = await deps.github.getIssue(repo, fix.issue_number);
@@ -2208,14 +2216,26 @@ export async function fileFindings(deps: FileDeps, findingsIn: readonly Friction
         result.skipped++;
         continue;
       }
+      // Re-derive eligibility after every await: an outage declared while GitHub is answering can
+      // exclude every cited signal, and a stale recount must never comment on or reopen the issue.
+      const stillEligible = (): boolean => {
+        const now = deps.observed(fps);
+        f.occurrences = Math.min(f.occurrences, now.occurrences);
+        f.runs = Math.min(f.runs, now.runs);
+        return f.occurrences >= 1 && f.runs >= 1;
+      };
       const alreadyCommented = marker !== null && (await deps.github.listComments(deps.config.repo, match.number)).some((c) => c.body.includes(marker));
+      if (!stillEligible()) {
+        result.skipped++;
+        continue;
+      }
       if (!alreadyCommented) {
         if (!deps.leaseHeld()) throw new LeaseLostError("friction sweep lease lost before posting a recurrence comment");
         await deps.github.comment(deps.config.repo, match.number, recurrenceComment(f, deps.window, deps.evidenceLinks(fps), marker, formatOccurred(deps.occurredRange?.(fps))));
       }
       // A fix that was shipped (closed as completed) has regressed → reopen. Never reopen a
       // `not_planned` close: the operator decided not to act; the comment records the recurrence.
-      if (match.state === "closed" && match.stateReason === "completed") {
+      if (match.state === "closed" && match.stateReason === "completed" && stillEligible()) {
         if (!deps.leaseHeld()) throw new LeaseLostError("friction sweep lease lost before reopening an issue");
         await deps.github.reopen(deps.config.repo, match.number);
         match.state = "open";

@@ -818,3 +818,42 @@ test("concurrent fix checks on one data layer post a single regression comment (
     assertEquals(calls.filter((c) => c.startsWith("comment:")).length, 1);
   });
 });
+
+test("an outage excluding one of two hits during listComments defers the stale regression comment (#1382 review)", async () => {
+  await withData(async (data) => {
+    await recordIssueSignals(data, CONFIG.repo, 9, ["fp"]);
+    await markFixed(data, { repo: CONFIG.repo, issue: 9, version: "v1.2.0", deployedAt: "2026-12-17T06:00:00Z" });
+    await insertSignal(data, "a", "fp", "2026-12-17T08:15:00.000Z");
+    await insertSignal(data, "b", "fp", "2026-12-17T10:15:00.000Z");
+    const { github, calls } = githubStub();
+    const list = github.listComments;
+    github.listComments = async (r, n) => {
+      await addOutage(data, { start: "2026-12-17T08:00:00Z", end: "2026-12-17T09:00:00Z", reason: "engine outage" });
+      return list(r, n);
+    };
+    const res = await checkFixes({ data, github, repo: CONFIG.repo, verifyRuns: 3, leaseHeld: HELD, now: new Date("2026-12-17T12:00:00Z") });
+    // The verdict is still `regressed`, but the body cited the excluded hit: nothing stale is posted.
+    assertEquals(calls, []);
+    assertEquals(res.regressed, []);
+  });
+});
+
+test("an outage declared during the recurrence listComments posts no comment and reopens nothing (#1382 review)", async () => {
+  await withData(async (data) => {
+    await insertSignal(data, "a", "fp", "2026-12-17T03:10:00.000Z");
+    const closed = [{ number: 9, url: "u", title: "t", body: fingerprintMarker("slug"), state: "closed", stateReason: "completed" }];
+    const { github, calls } = githubStub(closed);
+    const list = github.listComments;
+    github.listComments = async (r, n) => {
+      await addOutage(data, { start: "2026-12-17T03:00:00Z", end: "2026-12-17T04:00:00Z", reason: "outage" });
+      return list(r, n);
+    };
+    const { findings } = parseFindings([{ fingerprint: "slug", title: "T", occurrences: 1, runs: 1, fixSurface: "prompt", targetRepo: "o/r", signalFingerprints: ["fp"] }]);
+    const res = await fileFindings(
+      { github, config: CONFIG, window: { start: "a", end: "b" }, observed: (f) => observedSignalCounts(data, "S1", f), leaseHeld: HELD, evidenceLinks: () => [], sweepKey: "S1" },
+      findings,
+    );
+    assertEquals(calls, []);
+    assertEquals(res.updated, []);
+  });
+});

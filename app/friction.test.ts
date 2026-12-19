@@ -2355,3 +2355,11 @@ test("in-progress claims are scoped per data layer — another database's sweep 
     });
   });
 });
+
+test("a home path outside a worktree collapses like any other absolute path (#1382 review)", () => {
+  const home = normaliseMessage("ENOENT: no such file /home/alice/repo/src/x.ts");
+  const srv = normaliseMessage("ENOENT: no such file /srv/repo/src/x.ts");
+  const tilde = normaliseMessage("ENOENT: no such file ~/repo/src/x.ts");
+  assertEquals(home, srv);
+  assertEquals(tilde, srv);
+});
