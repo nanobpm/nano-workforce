@@ -457,8 +457,12 @@ export function poolWindow(pool: string, samples: readonly RateSampleRow[], from
         // can explain it; calls before that were spent against the old window.
         const sameWindow = prev.reset_at === s.reset_at;
         const prevReset = Date.parse(prev.reset_at);
-        const p = Math.max(Date.parse(prev.sampled_at), sameWindow || !Number.isFinite(prevReset) ? Number.NEGATIVE_INFINITY : prevReset);
-        const attributed = callMs.reduce((a, c) => (c.t > p && c.t <= t ? a + c.cost : a), 0);
+        // The previous-sample bound is exclusive (its calls are already in `prev.used`); the reset
+        // bound is inclusive (a call stamped exactly at the reset belongs to the new window).
+        const prevMs = Date.parse(prev.sampled_at);
+        const resetBound = !sameWindow && Number.isFinite(prevReset) && prevReset > prevMs ? prevReset : null;
+        const inInterval = (ct: number) => (resetBound === null ? ct > prevMs : ct >= resetBound) && ct <= t;
+        const attributed = callMs.reduce((a, c) => (inInterval(c.t) ? a + c.cost : a), 0);
         unattributed += Math.max(0, delta - attributed);
       }
       out.limit = Math.max(out.limit ?? 0, s.rate_limit);

@@ -395,4 +395,9 @@ test("poolWindow: across a reset, calls spent against the OLD window don't expla
   // A missed reset: prev.reset_at still bounds the old window's calls.
   const missed = [s(T0 + 50 * 60_000, 0, T0 + H), s(T0 + 150 * 60_000, 10, T0 + 3 * H)];
   assertEquals(poolWindow("graphql", missed, T0, T0 + 3 * H, [{ ts: iso(T0 + 55 * 60_000), cost: 100 }, { ts: iso(T0 + 140 * 60_000), cost: 4 }]).unattributed, 6);
+  // A call stamped exactly at the reset (01:00) belongs to the NEW window (reset bound inclusive).
+  assertEquals(poolWindow("graphql", samples, T0, T0 + 2 * H, [{ ts: iso(T0 + H), cost: 10 }]).unattributed, 0);
+  // …but a call stamped exactly at the previous sample stays excluded (previous-sample bound exclusive).
+  const same = [s(T0 + 50 * 60_000, 0, T0 + H), s(T0 + 60 * 60_000, 10, T0 + 2 * H)];
+  assertEquals(poolWindow("graphql", same, T0, T0 + 2 * H, [{ ts: iso(T0 + 50 * 60_000), cost: 10 }]).unattributed, 10);
 });
