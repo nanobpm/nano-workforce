@@ -1440,6 +1440,7 @@ const DECLARED_MATCH_FIELDS: ReadonlySet<string> = new Set([
   "prState",
   "epicState",
   "issueState",
+  "includePrereleases",
 ]);
 
 /** The declared `wait.match` fields `parseMatch` (`app/readiness.ts`) reads through `num()` — a value of
@@ -1498,6 +1499,9 @@ function matchFieldIsEffectiveDefault(kind: string, key: string, value: unknown)
 function matchValueRuntimeEmpty(value: unknown): boolean {
   return typeof value === "string" && value.trim() === "";
 }
+function includePrereleasesEnabled(v: unknown): boolean {
+  return v === true || (typeof v === "string" && v.trim().toLowerCase() === "true");
+}
 function describeProbeMatch(kind: string, match: Extract<DeliveryNode, { kind: "wait" }>["wait"]["match"]): string {
   if (match === undefined || match === null) return "";
   // Render the NORMALISED (trimmed) string value — `parseMatch` (`readiness.ts`) trims each string
@@ -1510,7 +1514,11 @@ function describeProbeMatch(kind: string, match: Extract<DeliveryNode, { kind: "
   // digest from the omitted-equivalent graph and double-dispatch (issue #778 review — thread :1267). A
   // string predicate whose trimmed value is EMPTY ({@link matchValueRuntimeEmpty}) is likewise DROPPED —
   // `parseMatch` coerces it to `undefined`, so it too is omitted-equivalent (issue #778 review — thread :1254).
+  // `includePrereleases` is a boolean OPT-IN: `parseMatch` reads it as true only for `true`/"true"
+  // (case-insensitive), anything else is the stable-only default. Normalise it to that effective value so
+  // `true` forks the digest from false/omitted, while false and omission stay one identity (#1518 review).
   return Object.entries(match)
+    .map(([k, v]): [string, unknown] => (k === "includePrereleases" ? [k, includePrereleasesEnabled(v) ? true : undefined] : [k, v]))
     .filter(([k, v]) => v !== undefined && v !== null && DECLARED_MATCH_FIELDS.has(k) && !matchValueRuntimeEmpty(v) && !matchFieldIsEffectiveDefault(kind, k, v))
     .sort(([a], [b]) => byCodeUnit(a, b))
     .map(([k, v]) => `${k}=${REDACTED_MATCH_FIELDS.has(k) ? "<redacted>" : redactConnectorValue(typeof v === "string" ? v.trim() : String(v))}`)

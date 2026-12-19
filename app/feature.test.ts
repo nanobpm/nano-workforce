@@ -60,6 +60,11 @@ function memData(stores: Record<string, { rows: any[]; key: string }>) {
     // window regression below can drive the real CAS predicate (same feature_key + process_key +
     // status = the observed transient, now a bound param) against the mid-reseed row.
     open: () => ({
+      // The restart's repo-lock release (issue #1319) is validated against real SQLite in
+      // app/repoLockReconciler.test.ts; a no-op here.
+      tx(fn: (q: any) => unknown) {
+        return fn(this);
+      },
       // Repo-lock reads (issue #1364 review): the retained-cover confirmation counts the feature's
       // un-released rows in `stores.repo_locks`; every other read (tracking scans) sees nothing.
       query: (sql: string, params: any[]) => {
@@ -90,6 +95,7 @@ function memData(stores: Record<string, { rows: any[]; key: string }>) {
           admittedLocks.push(String(params[1]));
           return Promise.resolve({ changed: 1 });
         }
+        if (/"repo_locks"/.test(sql)) return Promise.resolve({ changed: 0 });
         // Atomic steward-opt-in CAS (PR #1371 review): incarnation + flag<>1 (+ default-source) guards.
         if (/^UPDATE "feature_runs" SET "auto_resolve_escalations" = 1, "updated_at" = \? WHERE "feature_key" = \? AND "process_key" = \? AND "auto_resolve_escalations" <> 1/.test(sql)) {
           const [updated_at, feature_key, process_key, subject] = params;

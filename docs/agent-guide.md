@@ -152,6 +152,45 @@ in the repo has finished — including runs started before the lock shipped, whi
 shared holders — and no other run starts while it holds the repo. A waiting run shows status
 `waiting_lock`. The lock is released when the run ends, and on `nwf cancel`.
 
+**How the repo lock behaves (issues #1290, #1315–#1320).** One readers-writer lock per repo, held
+in `repo_locks` (`app/repoLockStore.ts`; the grant rule is `planGrants` in `app/repoLock.ts`: FIFO with
+writer priority — shared runs are granted side by side unless an exclusive request is held or queued
+ahead; an exclusive request is granted when it is first in the queue and nothing is held).
+
+- **Where it is acquired.** Every run that writes to a repo takes the lock in a `lock-wait`
+  subprocess (`lock.acquire` → granted? → else an event-based wait on `lock-granted` racing a
+  re-check timer, then acquire again): `feature.bpmn` before implementing (its run's mode);
+  `plan-fanout.bpmn` once per plan, before planning, under the run key `plan:<planKey>` (one hold
+  for the whole plan, not per cell); compiled delivery-graph agent steps (`app/deliveryGraphCompiler.ts`)
+  per step, always `shared` — a graph is never dispatched exclusive, so its steps never block each
+  other; `convergence-loop.bpmn` (PR runs, always `shared`) before the first round, unless the PR is
+  covered by a parent hold (below). A PR run already in flight when an exclusive request arrives
+  keeps its shared hold and finishes. Runs started before the lock shipped count as
+  implicit shared holders until they end.
+- **Covering holds vs. PR-owned rows.** A feature/cell run's hold is retained while its child PR
+  run is live, so an exclusive feature keeps exclusive protection through convergence and merge. A
+  child PR **covered** by such a parent hold creates **no** row of its own (`grantCoveredPrRun`): it
+  runs under the parent's row, so `nwf lock status` shows only the parent's run key, and that is the
+  key to release. Only a PR run with no covering parent acquires its own row under its `pr_key`; that
+  row follows the PR across its convergence/merge instances and is fenced by `process_key`, so a
+  superseded instance's late release never frees its successor's lock. Locks are released on the
+  owning process's terminal and cancel paths (merged, abandoned, cancelled, failed) and by `nwf cancel`.
+- **Bounded wait (`drainTimeout`).** Each `lock-wait` carries an interrupting timer boundary
+  (`lockDrainTimeout`, default `PT6H`). When it fires, a `lock-drain-escalation` asks a human, naming
+  the repo: `{ "resolution": "wait" }` waits another round, `{ "resolution": "abandon" }` ends the run
+  (and releases its row).
+- **Reconciler (restart safety).** A poller pass (`pollRepoLocks`, `app/repoLockReconciler.ts`)
+  tombstones any live row whose run has reached a terminal state in the read model (a run it does
+  not know is left alone) and re-runs the grant rule, so an exclusive request is granted on the pass
+  after the last holder ends, even if a `lock-granted` publish was lost.
+- **Inspect and override.** `nwf lock status [repo]` (`GET /app/api/locks?repo=owner/repo`) lists,
+  per repo, the holders (`implicit: true` for legacy runs), the FIFO queue (`position`, `since`, and
+  `waitingFor` — the runs it drains behind), and `exclusivePending`/`draining`, summarised as e.g.
+  `exclusive pending: o/r#12, draining 4 runs`. `nwf lock release <repo> <runKey>`
+  (`POST /app/api/actions/lock/release { repo, runKey, actor?, reason? }`) is the operator-only,
+  audited override for a stuck holder: it releases the row and grants the next waiter (`404` when the
+  run holds nothing). It is not on the MCP surface — agents escalate instead.
+
 Idempotent on the plan key. The 202 response echoes `planKey` and `processInstanceKey`, and the
 plan's PRs appear in `/status` as ordinary convergence loops. Both doors accept
 `autoResolveEscalations` (absent ⇒ `NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT`), and it propagates to every child the run spawns.
@@ -201,6 +240,7 @@ agent identity for attribution.
 | Implementation task (`feature-escalation`) | `{ "resolution": "answer", "answer": "…" }` or `{ "resolution": "abandon" }` |
 | Plan review (`plan-review-decision`) | `{ "directive": "revise", "notes": "…" }` (fresh review budget) or `{ "directive": "proceed" }` |
 | Trial merge (`trial-merge-decision`) | `{ "action": "rebase", "notes": "…" }`; `action` is `proceed`, `rebase` or `abandon` (`notes` optional) |
+| Feature readiness preflight (`readiness-escalation-pf`) | `{ "resolution": "acknowledge" }` keeps waiting: the gate re-checks silently and dispatches once the blocker lands, re-escalating only if it is still not ready after `P1D` (not every `probeTimeout`; runs started on a pre-#1350 `feature` definition stay pinned and keep the old cadence); while acknowledged, the last-attempt capability verification also runs on that `P1D` cadence; `{ "resolution": "abandon" }` ends the run |
 
 ```bash
 # tool: completeUserTask
@@ -301,6 +341,40 @@ evidence-backed findings as GitHub issues labelled `friction`. It is **off by de
   owned by the singleton `friction_sweep_lock` lease (`NANO_FRICTION_LEASE_MS`, default 6h), so an
   overlapping instance records itself as `skipped`, and an expired or orphaned lease is taken over.
 - **Turn it off** by unsetting `NANO_FRICTION_REPO`; no new sweep starts.
+- **Real signal times.** Each signal stores `occurred_at`: the transcript record's own time, the
+  self-report's capture time (when the agent's result was recorded), a timed-out job's deadline, or
+  the escalation's time. Incidents and failed jobs carry no time (null). Issue bodies and "Seen again"
+  comments print the range of real times (`occurred 2026-12-17 03:42–03:48Z`); the sweep window is
+  shown after it as secondary information.
+- **Covered signals.** Every filed or commented issue records the signal fingerprints it covers
+  (`friction_issue_signals`). A later finding whose slug differs but whose signals overlap lands on
+  the same issue as a recurrence.
+- **Outage windows.** When an outage (engine down, a bad deploy) produced a burst of timeouts,
+  incidents or escalations, declare it:
+
+  ```bash
+  curl -s -X POST -H 'content-type: application/json' "$NWF/app/api/actions/friction/outage" \
+    -d '{"start":"2026-12-17T03:02:00Z","end":"2026-12-17T04:22:00Z","reason":"engine outage"}'
+  ```
+
+  Signals whose `occurred_at` falls inside a window stay recorded, but they don't count toward the
+  filing thresholds, recurrence comments, reopening or fix regressions. Signals with no known time
+  are never excluded.
+- **Checking a fix.** When a fix for a friction issue is deployed, record it:
+
+  ```bash
+  curl -s -X POST -H 'content-type: application/json' "$NWF/app/api/actions/friction/fixed" \
+    -d '{"issue":53,"version":"v0.263.0","deployedAt":"2026-12-17T09:00:00Z"}'
+  ```
+
+  (`repo` defaults to `NANO_FRICTION_REPO`; re-marking resets the check.) On every sweep after that:
+  - a covered signal with `occurred_at` after the deploy time, outside any outage window, is a
+    regression: the issue gets a comment with those occurrences and is reopened;
+  - otherwise, once `NANO_FRICTION_VERIFY_RUNS` (default 20) distinct agent runs that started after the deploy have been swept
+    with zero hits, the issue gets a `verified: 0 occurrences across N runs since <version> deployed`
+    comment and is closed as completed.
+
+  Signals that occurred at or before the deploy time never comment on or reopen a fixed issue.
 
 ### Open intermittent-test issues (the hourly sweep)
 

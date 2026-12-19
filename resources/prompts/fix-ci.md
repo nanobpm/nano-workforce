@@ -56,12 +56,13 @@ host did not provision your workspace. That is an **infrastructure fault, not a 
 
 The **failing check names** are appended to this prompt at dispatch — treat that
 list as the exact set of gates you must turn green. If the list is empty, inspect
-the PR's checks yourself (`gh pr checks`, `gh run view`).
+the PR's checks yourself (`gh pr checks <prNumber> --repo <repo>`, `gh run view <run-id> --repo <repo>`).
+In a fork PR workspace `origin` is the fork, so every `gh` call must pass the base `--repo <repo>`.
 
-**Never wait on a bare `gh pr checks --watch`** — it returns only when *every* check
+**Never wait on a bare `gh pr checks <n> --repo <repo> --watch`** — it returns only when *every* check
 finishes, and a merge-queue check (e.g. `Mergify Merge Queue`) stays pending until the
 PR merges, so it hangs forever after a failure. If you must wait, use
-`gh pr checks <n> --required --watch --fail-fast` (exits on the first failure or once
+`gh pr checks <n> --repo <repo> --required --watch --fail-fast` (exits on the first failure or once
 all required checks pass); better, push your fix and let the convergence loop own CI.
 
 ## What to do
@@ -91,9 +92,9 @@ all required checks pass); better, push your fix and let the convergence loop ow
    ` ```merge-protocol ` block in `AGENTS.md`, else the `## Merging PRs` section
    of `AGENTS.md` / `CONTRIBUTING.md` / `MERGING.md` — and follow it. If it says
    pushes don't re-run CI, produce a fresh head run as documented (typically
-   `gh pr ready` for a draft, or close+reopen), so a fresh `pull_request` run
+   `gh pr ready <prNumber> --repo <repo>` for a draft, or close+reopen), so a fresh `pull_request` run
    validates your fix.
-   **Never `gh pr ready` a PR a person converted to draft** — a human draft is a
+   **Never `gh pr ready <prNumber> --repo <repo>` a PR a person converted to draft** — a human draft is a
    merge hold (issue #1140); use close+reopen instead, or leave it for the operator.
 
 ## Return contract

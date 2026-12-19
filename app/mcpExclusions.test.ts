@@ -47,6 +47,8 @@ const EXPECTED_EXCLUDED = [
   "dismissProposal",
   "retryIncident",
   "cancelPrRun",
+  // #1320: `nwf lock release` — the operator-only, audited override for a stuck repo-lock holder.
+  "releaseRepoLockOperator",
   "acknowledgeDone",
   "acknowledgeEpic",
   "acknowledgePr",
@@ -57,6 +59,9 @@ const EXPECTED_EXCLUDED = [
   "dispatchFollowUp",
   // #1057: the run long-poll holds a call for up to 25 min — not a useful MCP tool (agents read getRun).
   "waitRun",
+  // #1382: friction outage windows and fix records are operator decisions, not agent tools.
+  "addFrictionOutage",
+  "markFrictionFixed",
   // #1345: the supervisor gh broker's agent-call ingest — a machine door, not an agent tool.
   "ingestGithubAgentCalls",
   // #364: the Velocity chart's browser read, bucketed by the browser's timezone header — a page door, not an agent tool.

@@ -22,8 +22,9 @@ function fakeApp() {
     stores,
     app: {
       data: {
-        // Raw SQL surface: the merge handoff rebinds the PR run's repo lock (issue #1316); no lock rows here.
-        open: () => ({ exec: async () => ({ changed: 0 }), query: async () => [] }),
+        // startMerge commits the lock rebind + owner update in one `serialTx` (PR #1331); this double
+        // has no lock rows, so the raw SQL surface is inert (no prior owner → no rebind query runs).
+        open: () => ({ tx: <T>(fn: (q: unknown) => Promise<T>) => fn({}), exec: async () => ({ changed: 0 }), query: async () => [] }),
         table(name: string, key: string) {
           const store = (stores[name] ??= []);
           return {

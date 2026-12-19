@@ -18,10 +18,10 @@
 // re-arming forever: once exhausted, `gw-merge-stall` routes to human escalation instead.
 import type { AppJobHandler, DataLayer, EngineClient } from "@nanobpm/urban";
 import { isBehindBaseUpdatePending } from "../../app/behindBaseRemedy.ts";
-import { classifyMergeability, classifyPrLiveness, fetchPrState, outstandingRequiredChecks, type PrState } from "../../app/github.ts";
+import { classifyMergeability, classifyPrLiveness, fetchPrState, type GithubRequiredCheck, outstandingRequiredChecks, type PrState } from "../../app/github.ts";
 import { DEFAULT_CHECKS_PENDING_TIMEOUT } from "../../app/mergeableWait.ts";
 import { replayableSkewRoute, routedRow } from "../../app/mergeGroupSkew.ts";
-import { loadMergeProtocolChecked, type MergeProtocol } from "../../app/mergeProtocol.ts";
+import { loadMergeProtocolChecked, type MergeProtocol, withGithubRequiredChecks } from "../../app/mergeProtocol.ts";
 import { claimMergeWorkLock, commitMergeWork } from "../../app/repoLockStore.ts";
 import { isoDurationToMs } from "../../app/reviewWait.ts";
 import { mergeLaneDecisionForPr, parseTogglePending } from "../../app/service.ts";
@@ -151,9 +151,23 @@ export function accountStall(a: {
   };
 }
 
+/** The probe's policy read. An unreadable policy (`null`) stays `null` — it is NOT completed onto
+ * the default protocol with GitHub's required checks, because the probe uses `null` to mean "the
+ * policy read failed" and keeps the pending-check deadline instead of restarting it (PR #1396). */
+export async function readStallProtocol(
+  repo: string,
+  token: string,
+  load: (repo: string, token: string) => Promise<MergeProtocol | null> = loadMergeProtocolChecked,
+  fetchRequired?: (repo: string, token: string) => Promise<GithubRequiredCheck[]>,
+): Promise<MergeProtocol | null> {
+  const protocol = await load(repo, token);
+  if (protocol === null) return null;
+  return withGithubRequiredChecks(protocol, repo, token, fetchRequired);
+}
+
 const realDeps: StallProbeDeps = {
   readState: (repo, prNumber, token) => fetchPrState(repo, prNumber, token, { withReviewThreads: true }),
-  readProtocol: (repo, token) => loadMergeProtocolChecked(repo, token),
+  readProtocol: (repo, token) => readStallProtocol(repo, token),
   isUpdatePending: (repo, prNumber, headOid) => isBehindBaseUpdatePending(repo, prNumber, headOid),
   now: () => Date.now(),
   reacquireLock: (data, engine, prKey, processKey) => claimMergeWorkLock(data, engine, prKey, undefined, processKey),
