@@ -48,7 +48,7 @@ import { isUniqueConstraintFence } from "./dbFence.ts";
 import { deriveDelivery, EPIC_LIVE_STATUSES, TERMINAL_STATUSES } from "./delivery.ts";
 import { DELIVERY_GRAPH_PROCESS_ID, isDeliveryHostDelegateJobType } from "./deliveryGraphCompiler.ts";
 import { sweepExpiredProposals } from "./deliveryGraphProposals.ts";
-import { DELIVERY_GRAPH_TERMINAL_STATUSES, deliveryGraphRuns, deliveryGraphRunsTracking, deriveDeliveryPhase, parseHumanLabels, reconcileOriginalInstanceBeforeRelaunch, reconcileStaleLaunchClaim, type TrackedDeliveryGraphRun } from "./deliveryGraphRun.ts";
+import { activeElementIdsOf, DELIVERY_GRAPH_TERMINAL_STATUSES, deliveryGraphRuns, deliveryGraphRunsTracking, deriveDeliveryPhase, effectiveDeliveryRunStatus, parseHumanLabels, reconcileOriginalInstanceBeforeRelaunch, reconcileStaleLaunchClaim, reopenMisclassifiedTerminalRun, type TrackedDeliveryGraphRun } from "./deliveryGraphRun.ts";
 import { decodeLivePrompt, deliveryHumanContextQuestion, deliveryHumanContextUrl, isDeliveryHumanElement, needsLiveDeliveryPrompt } from "./deliveryHuman.ts";
 import { fetchSubIssueKeys } from "./deliveryPrecheck.ts";
 import { fleetSupportsDurableResume } from "./durableResume.ts";
@@ -3017,7 +3017,7 @@ export async function activeDeliveries(data: DataLayer): Promise<ActiveDelivery[
   // idiom `TERMINAL_STATUSES: readonly string[]` gives the PR side) rather than a banned `as` cast.
   const terminal: readonly string[] = DELIVERY_GRAPH_TERMINAL_STATUSES;
   const active = (await deliveryGraphRunsTracking(data).all())
-    .filter((r) => !terminal.includes(r.derived_status))
+    .filter((r) => !terminal.includes(effectiveDeliveryRunStatus(r)))
     .sort((a, b) => (a.updated_at < b.updated_at ? 1 : a.updated_at > b.updated_at ? -1 : 0));
   return projectDeliveryRows(data, active);
 }
@@ -6332,7 +6332,7 @@ async function reconcileDeliveryIncidents(
   const terminal: readonly string[] = DELIVERY_GRAPH_TERMINAL_STATUSES;
   const all = await deliveryGraphRunsTracking(data).all();
   for (const run of all) {
-    if (!run.process_key || terminal.includes(run.derived_status)) {
+    if (!run.process_key || terminal.includes(effectiveDeliveryRunStatus(run))) {
       await clearIncidentMirror(run, (patch) => deliveryGraphRuns(data).update(run.run_key, patch));
       continue;
     }
@@ -8075,7 +8075,7 @@ export async function pollTasklessPlanTermination(
  * Scoped to `running` rows (an `awaiting-approval` run has no instance yet), so it stays O(in-flight). */
 export async function pollDeliveryGraphPhase(
   data: DataLayer,
-  engine: Pick<EngineClient, "searchProcessInstances" | "searchElementInstanceWaitStates" | "searchUserTasks" | "searchVariables" | "cancelInstance" | "publishMessage">,
+  engine: Pick<EngineClient, "searchProcessInstances" | "searchElementInstanceWaitStates" | "searchUserTasks" | "searchVariables" | "cancelInstance" | "publishMessage" | "searchElementInstances">,
 ) {
   // A cancelled graph instance never reaches its steps' lock release: free (and confirm) the repo locks
   // its steps hold or queue (PR #1363 review). Throws when unconfirmed so the caller keeps the cleanup
@@ -8086,13 +8086,8 @@ export async function pollDeliveryGraphPhase(
     const lock = await releaseGraphRunLocksConfirmed(data, engine, runKey, 3, processKey);
     if (!lock.confirmed) throw new Error(`could not release the repo locks of graph run ${runKey}: ${lock.error ?? "unknown"}`);
   };
-  // Lock-row sweep (PR #1363 review): reclaims graph-step locks of runs that left `running` without this
-  // pass (orphaned by the instance reconciler) or that a delayed acquire inserted after terminal cleanup.
-  try {
-    await sweepStrandedGraphLocks(data, engine);
-  } catch (err) {
-    console.error(`[poller] delivery graph lock sweep: ${err}`);
-  }
+  // Owners whose engine check failed this pass: the lock sweep retains their locks (fail closed).
+  const inconclusive = new Set<string>();
   for (const run of await deliveryGraphRuns(data).find({ status: "running" })) {
     if (!run.process_key) {
       // #852: a launch claim that never got an instance key within the TTL died mid-launch (the dispatch
@@ -8151,11 +8146,29 @@ export async function pollDeliveryGraphPhase(
         engine.searchElementInstanceWaitStates({ processInstanceKey: processKey, waitStateType: "USER_TASK" }),
       ]);
       const state = snapshots.find((s) => String(s.processInstanceKey) === processKey)?.state ?? null;
-      const projection = deriveDeliveryPhase(state, parks, parseHumanLabels(run.human_labels));
+      // A null snapshot read is inconclusive too: the active-element check was skipped, so the sweep
+      // must retain this owner's locks rather than trust a cached terminal edge (issue #1494 review).
+      if (state === null) inconclusive.add(run.run_key);
+      const activeElements = await activeElementIdsOf(engine, processKey, state);
+      if (activeElements.length > 0) {
+        console.error(`[poller] delivery graph ${run.run_key}: engine reports ${state} for ${processKey} but ${activeElements.length} element(s) are still ACTIVE (${activeElements.join(", ")}) — holding the run running`);
+      }
+      const derived = deriveDeliveryPhase(state, parks, parseHumanLabels(run.human_labels), activeElements);
+      // An inconclusive instance read (no snapshot for this key) skips the active-element read, so it
+      // cannot confirm the mismatch has cleared: preserve any stored flag rather than clearing it and
+      // flipping the effective status back to the cached terminal edge (issue #1494 review).
+      // Preserve the mismatch PHASE too — the UI shows `phase`, so replacing it would hide the warning.
+      const projection =
+        state === null && run.engine_mismatch ? { ...derived, phase: run.phase ?? derived.phase, phase_node_id: null, engine_mismatch: run.engine_mismatch } : derived;
       // Terminal reconciliation releases the steps' repo locks FIRST (a step that held to the end, or one
       // cut off by a terminate); an unconfirmed release leaves the row `running` so the next pass retries.
       if (DELIVERY_GRAPH_TERMINAL_STATUSES.includes(projection.status)) await releaseGraphLocks(run.run_key, processKey);
-      if (run.status !== projection.status || run.phase !== projection.phase || run.phase_node_id !== projection.phase_node_id) {
+      if (
+        run.status !== projection.status ||
+        run.phase !== projection.phase ||
+        run.phase_node_id !== projection.phase_node_id ||
+        (run.engine_mismatch ?? null) !== projection.engine_mismatch
+      ) {
         // CAS on the snapshot we projected from (issue #1111 review): a dispatch may have settled this row
         // and launched a REPLACEMENT instance between our `find()` and here. Matching only `run_key` would
         // write the OLD instance's COMPLETED projection over the live replacement (marking it `done` and
@@ -8163,13 +8176,40 @@ export async function pollDeliveryGraphPhase(
         await data
           .open()
           .exec(
-            `UPDATE "delivery_graph_runs" SET "status" = ?, "phase" = ?, "phase_node_id" = ?, "updated_at" = ? WHERE "run_key" = ? AND "status" = 'running' AND "process_key" = ?`,
-            [projection.status, projection.phase, projection.phase_node_id, now(), run.run_key, processKey],
+            `UPDATE "delivery_graph_runs" SET "status" = ?, "phase" = ?, "phase_node_id" = ?, "engine_mismatch" = ?, "updated_at" = ? WHERE "run_key" = ? AND "status" = 'running' AND "process_key" = ?`,
+            [projection.status, projection.phase, projection.phase_node_id, projection.engine_mismatch, now(), run.run_key, processKey],
           );
       }
     } catch (err) {
+      inconclusive.add(run.run_key);
       console.error(`[poller] delivery graph ${run.run_key}: ${err}`);
     }
+  }
+  // Issue #1494: a run stored terminal (`done`/`abandoned`) while its instance still had ACTIVE elements
+  // — misclassified before the mismatch guard existed — is reopened to `running` so the pass above follows
+  // it from the next poll. Scoped to UNACKNOWLEDGED terminal rows (an operator-dismissed run is filed
+  // history), so the scan stays bounded by the Active grid rather than all of history.
+  for (const status of ["done", "abandoned"] as const) {
+    for (const run of await deliveryGraphRuns(data).find({ status })) {
+      if (run.acknowledged_at || !run.process_key) continue;
+      try {
+        if (await reopenMisclassifiedTerminalRun(data, engine, run)) {
+          console.error(`[poller] delivery graph ${run.run_key}: reopened a ${status} run whose instance ${run.process_key} still has ACTIVE elements`);
+        }
+      } catch (err) {
+        inconclusive.add(run.run_key);
+        console.error(`[poller] delivery graph ${run.run_key}: ${err}`);
+      }
+    }
+  }
+  // Lock-row sweep (PR #1363 review): reclaims graph-step locks of runs that left `running` without this
+  // pass (orphaned by the instance reconciler) or that a delayed acquire inserted after terminal cleanup.
+  // Runs LAST (issue #1494 review): the passes above flag/reopen engine-state mismatches first, so the
+  // sweep's mismatch-aware liveness never reclaims the locks of a run whose gates are still ACTIVE.
+  try {
+    await sweepStrandedGraphLocks(data, engine, inconclusive);
+  } catch (err) {
+    console.error(`[poller] delivery graph lock sweep: ${err}`);
   }
 }
 

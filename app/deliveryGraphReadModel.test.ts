@@ -43,7 +43,7 @@ const PAGE = (name: string) => JSON.parse(readFileSync(fileURLToPath(new URL(`..
 // The latest migration defining the rollup VIEWs (its read-model VIEW body is superseded by 149).
 const READ_MODEL_MIGRATION_ROLLUPS = "146_delivery_graph_read_model_committed_cancel.sql";
 // The latest migration defining delivery_graph_read_model (urban 0.100 un-COALESCEd predicates).
-const READ_MODEL_MIGRATION = "149_delivery_graph_read_model_uncoalesced_predicates.sql";
+const READ_MODEL_MIGRATION = "218_delivery_graph_read_model_engine_mismatch.sql";
 
 // A minimal in-memory DB carrying the base `delivery_graph_runs` / `pull_requests` shapes the VIEW
 // reads, plus stand-ins for the managed `<table>__tracking` derived VIEWs urban provisions at mount
@@ -58,7 +58,7 @@ function viewDb(): DatabaseSync {
        status TEXT, side_effecting INTEGER, node_count INTEGER, human_node_count INTEGER,
        side_effect_count INTEGER, title TEXT, phase TEXT, phase_node_id TEXT, human_labels TEXT,
        created_at TEXT, updated_at TEXT, acknowledged_at TEXT, auto_resolve_escalations INTEGER,
-       incident_key TEXT, incident_type TEXT, incident_message TEXT, incident_since TEXT,
+       incident_key TEXT, incident_type TEXT, incident_message TEXT, incident_since TEXT, engine_mismatch TEXT,
        derived_status_override TEXT);
      CREATE TABLE pull_requests (pr_key TEXT PRIMARY KEY, root_request_key TEXT, status TEXT,
        derived_status_override TEXT);`,
@@ -85,6 +85,7 @@ interface SampleRun {
   phase_node_id?: string | null;
   derived_status_override?: string | null;
   acknowledged_at?: string | null;
+  engine_mismatch?: string | null;
 }
 
 function addRun(db: DatabaseSync, run_key: string, run: SampleRun): void {
@@ -92,8 +93,8 @@ function addRun(db: DatabaseSync, run_key: string, run: SampleRun): void {
     `INSERT INTO delivery_graph_runs
        (run_key, process_key, process_definition_id, digest, status, side_effecting, node_count,
         human_node_count, side_effect_count, title, phase, phase_node_id, human_labels, created_at,
-        updated_at, acknowledged_at, derived_status_override)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        updated_at, acknowledged_at, derived_status_override, engine_mismatch)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     run_key,
     `pk-${run_key}`,
@@ -112,6 +113,7 @@ function addRun(db: DatabaseSync, run_key: string, run: SampleRun): void {
     "2026-01-01T00:00:00Z",
     run.acknowledged_at ?? null,
     run.derived_status_override ?? null,
+    run.engine_mismatch ?? null,
   );
 }
 
@@ -266,6 +268,21 @@ test("the migration 087 VIEW maps the run lifecycle onto the coarse STAGE_KEYS b
   assertEquals(projection(db, "failed"), { stage: "Done", stage_state: "failed", park_label: null, status: "failed" });
   // abandoned (terminated out of band) is a NEUTRAL terminal — not a failure (issue #994).
   assertEquals(projection(db, "aband"), { stage: "Done", stage_state: null, park_label: null, status: "abandoned" });
+  db.close();
+});
+
+test("#1494 an engine state/element mismatch holds the run running over a TERMINATED derived edge and surfaces the warning on park_label", () => {
+  const db = viewDb();
+  const phase = "Engine state mismatch: TERMINATED with active elements n3-probe";
+  // The instance-tracking edge folds TERMINATED → abandoned, but the poller flagged live elements.
+  addRun(db, "mismatch", { status: "running", phase, derived_status_override: "abandoned", engine_mismatch: "TERMINATED: n3-probe" });
+  // Same terminal edge without the flag: still the neutral abandoned terminal.
+  addRun(db, "plain-term", { status: "running", phase: "Running", derived_status_override: "abandoned" });
+  // A stale flag on a genuinely terminal base row never resurrects it.
+  addRun(db, "stale-flag", { status: "failed", phase: "Failed", engine_mismatch: "TERMINATED: n3-probe" });
+  assertEquals(projection(db, "mismatch"), { stage: "Implementing", stage_state: null, park_label: phase, status: "running" });
+  assertEquals(projection(db, "plain-term"), { stage: "Done", stage_state: null, park_label: null, status: "abandoned" });
+  assertEquals(projection(db, "stale-flag"), { stage: "Done", stage_state: "failed", park_label: null, status: "failed" });
   db.close();
 });
 
