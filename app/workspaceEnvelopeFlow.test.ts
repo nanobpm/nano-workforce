@@ -130,3 +130,41 @@ test("model: capture-head maps roundAgentTask out; no liveness-check task declar
     if (m[0].includes('type="pr.liveness-check"')) assert.ok(!m[0].includes("<zeebe:output"), `${m[1]} must not map outputs`);
   }
 });
+
+test("each no-workspace round is attributed to the host the harness reported for THAT round (#1548)", async () => {
+  const hosts = ["host-a", "host-b"];
+  const seenAgents: unknown[] = [];
+  let reviews = 0;
+  const engine = await boot({
+    "senior:pr-review": () => {
+      const agent = hosts[reviews++];
+      return { status: "blocked", summary: "no provisioned workspace: AGENT_WORKSPACE unset", question: "q", ...(agent ? { agent } : {}) };
+    },
+    "pr.workspace-fault": (job) => {
+      seenAgents.push(job.variables.agent);
+      const n = (typeof job.variables.workspaceFaultCount === "number" ? job.variables.workspaceFaultCount : 0) + 1;
+      return n < 2
+        ? { workspaceFaultCount: n, workspaceFaultHosts: "h", workspaceFaultEscalate: false }
+        : { workspaceFaultCount: 0, workspaceFaultHosts: "", workspaceFaultEscalate: true, status: "blocked", question: "Infrastructure" };
+    },
+  });
+  assert.equal((await engine.searchIncidents()).length, 0);
+  assert.deepEqual(seenAgents, ["host-a", "host-b"]);
+});
+
+test("model: every escalation task that maps outputs also maps the workspace-fault streak resets out (#1548)", () => {
+  const flat = MODEL.replace(/\n\s*/g, " ");
+  const re = /<bpmn:serviceTask\b[^>]*\bid="([^"]+)".*?<\/bpmn:serviceTask>/g;
+  let checked = 0;
+  for (const m of flat.matchAll(re)) {
+    if (!m[0].includes('type="pr.persist-escalation"') || !m[0].includes("<zeebe:output")) continue;
+    checked++;
+    for (const k of ["workspaceFaultEscalate", "workspaceFaultCount", "workspaceFaultHosts", "workspaceFaultCloneError"]) {
+      assert.match(m[0], new RegExp(`<zeebe:output [^>]*target="${k}"`), `${m[1]} must map ${k} out`);
+    }
+  }
+  assert.ok(checked >= 2);
+  const rr = flat.match(/<bpmn:serviceTask\b[^>]*\bid="review-round".*?<\/bpmn:serviceTask>/)?.[0] ?? "";
+  assert.match(rr, /<zeebe:input source="=null" target="agent"/, "review-round clears agent at entry");
+  assert.match(rr, /<zeebe:output source="=agent" target="agent"/, "review-round maps agent out");
+});

@@ -369,6 +369,7 @@
         </zeebe:properties>
         <zeebe:ioMapping>
           <zeebe:input source="=null" target="friction" />
+          <zeebe:input source="=null" target="agent" />
           <zeebe:input source="=(if (abandonBrief = null) then &#34;&#34; else abandonBrief) + (if (is defined(operatorFeedbackBrief) = false or operatorFeedbackBrief = null) then &#34;&#34; else operatorFeedbackBrief) + (if (is defined(customInstructions) = false or customInstructions = null) then &#34;&#34; else &#34;&#10;&#10;---&#10;&#10;## Operator custom instructions&#10;&#10;The operator supplied these instructions for this run — follow them:&#10;&#10;&#34; + customInstructions)" target="appendPrompt" />
           <zeebe:input source="=round" target="guardRound" />
           <zeebe:input source="=maxRounds" target="guardMaxRounds" />
@@ -394,6 +395,7 @@
           <zeebe:input source="=if is defined(scopeAnswer) then scopeAnswer else null" target="guardScopeAnswer" />
           <zeebe:input source="=if is defined(scopeAnsweredBy) then scopeAnsweredBy else null" target="guardScopeAnsweredBy" />
           <zeebe:input source="=if is defined(scopeFixRound) then scopeFixRound else null" target="guardScopeFixRound" />
+          <zeebe:output source="=agent" target="agent" />
           <zeebe:output source="=null" target="answer" />
           <zeebe:output source="=false" target="scopePending" />
           <zeebe:output source="=null" target="adversarialFindings" />
@@ -608,6 +610,9 @@
           <zeebe:output source="=escalated" target="escalated" />
           <zeebe:output source="=question" target="question" />
           <zeebe:output source="=if is defined(workspaceFaultEscalate) then workspaceFaultEscalate else null" target="workspaceFaultEscalate" />
+          <zeebe:output source="=if is defined(workspaceFaultCount) then workspaceFaultCount else 0" target="workspaceFaultCount" />
+          <zeebe:output source="=if is defined(workspaceFaultHosts) then workspaceFaultHosts else &#34;&#34;" target="workspaceFaultHosts" />
+          <zeebe:output source="=if is defined(workspaceFaultCloneError) then workspaceFaultCloneError else &#34;&#34;" target="workspaceFaultCloneError" />
         </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>f_captureEscalate</bpmn:incoming>
@@ -1467,6 +1472,9 @@
           <zeebe:output source="=escalated" target="escalated" />
           <zeebe:output source="=question" target="question" />
           <zeebe:output source="=if is defined(workspaceFaultEscalate) then workspaceFaultEscalate else null" target="workspaceFaultEscalate" />
+          <zeebe:output source="=if is defined(workspaceFaultCount) then workspaceFaultCount else 0" target="workspaceFaultCount" />
+          <zeebe:output source="=if is defined(workspaceFaultHosts) then workspaceFaultHosts else &#34;&#34;" target="workspaceFaultHosts" />
+          <zeebe:output source="=if is defined(workspaceFaultCloneError) then workspaceFaultCloneError else &#34;&#34;" target="workspaceFaultCloneError" />
         </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>f_scopeBlocked</bpmn:incoming>
