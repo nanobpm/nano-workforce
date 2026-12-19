@@ -15,6 +15,7 @@ type Publish = (m: { name: string; correlationKey?: string; variables?: Record<s
 export function world(realEngine?: { publishMessage: Publish }) {
   const { data, raw } = freshData();
   raw.exec(`CREATE VIEW IF NOT EXISTS feature_runs__tracking AS SELECT *, status AS derived_status FROM feature_runs`);
+  raw.exec(`CREATE VIEW IF NOT EXISTS plans__tracking AS SELECT *, status AS derived_status FROM plans`);
   raw.exec(`CREATE VIEW IF NOT EXISTS pull_requests__tracking AS SELECT *, status AS derived_status FROM pull_requests`);
   const published: string[] = [];
   const recording: Publish = async (m) => {

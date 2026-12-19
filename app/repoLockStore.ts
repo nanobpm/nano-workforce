@@ -152,7 +152,8 @@ export interface TrackedRuns {
   features: { feature_key: string; pr_key: string | null; process_key: string | null }[];
   /** Active PR runs (with their process key — a lock row may be keyed by it as a rebind alias). */
   prs: { pr_key: string; process_key: string | null }[];
-  /** Every feature run (any status) that handed off to a PR, keyed by its PR — the ownership link. */
+  /** Every feature run (any status) that handed off to a PR, and every plan-fanout run (`plan:<planKey>`)
+   *  owning a slice PR (issue #1529 review), keyed by its PR — the ownership link. */
   prOwners: { feature_key: string; pr_key: string }[];
 }
 
@@ -168,12 +169,25 @@ export async function scanTrackedRuns(data: DataLayer, repo: string): Promise<Tr
     `SELECT "pr_key", "process_key", "${pv.statusColumn}" AS "derived_status" FROM "${pv.view}" WHERE "repo" = ? COLLATE NOCASE`,
     [repo],
   );
+  // Plan-owned slices (issue #1529 review): a slice whose plan holds (or queues) a live row is that
+  // plan's own work, never a legacy holder blocking the plan's own grant.
+  const planSlices = await db.query<{ run_key: string; pr_key: string }>(
+    `SELECT '${PLAN_RUN_KEY_PREFIX}' || t."plan_key" AS "run_key", t."pr_key" AS "pr_key" FROM "plan_tasks" t
+       JOIN "plans" p ON p."plan_key" = t."plan_key" WHERE p."repo" = ? COLLATE NOCASE AND t."pr_key" IS NOT NULL
+     UNION ALL
+     SELECT '${PLAN_RUN_KEY_PREFIX}' || t."plan_key", t."draft_pr_key" FROM "plan_tasks" t
+       JOIN "plans" p ON p."plan_key" = t."plan_key" WHERE p."repo" = ? COLLATE NOCASE AND t."draft_pr_key" IS NOT NULL`,
+    [repo, repo],
+  );
   const featureActive = new Set(activeStatusesFor("feature_runs"));
   const prActive = new Set(activeStatusesFor("pull_requests"));
   return {
     features: features.filter((f) => featureActive.has(f.derived_status)).map((f) => ({ feature_key: f.feature_key, pr_key: f.pr_key, process_key: f.process_key ?? null })),
     prs: prs.filter((p) => prActive.has(p.derived_status)).map((p) => ({ pr_key: p.pr_key, process_key: p.process_key ?? null })),
-    prOwners: features.filter((f) => f.pr_key).map((f) => ({ feature_key: f.feature_key, pr_key: String(f.pr_key) })),
+    prOwners: [
+      ...features.filter((f) => f.pr_key).map((f) => ({ feature_key: f.feature_key, pr_key: String(f.pr_key) })),
+      ...planSlices.map((t) => ({ feature_key: t.run_key, pr_key: t.pr_key })),
+    ],
   };
 }
 
@@ -956,19 +970,123 @@ export async function coveringRunFor(data: DataLayer, repo: string, prKey: strin
   return (await coveringLockFor(data, repo, prKey))?.runKey ?? null;
 }
 
-/** {@link coveringRunFor} with the covering lock's state: a QUEUED parent protects nothing yet, so a
+/** {@link coveringRunFor} with the covering lock's state. A cover is either the owning feature run
+ *  (`feature_runs.pr_key`) or the owning plan-fanout run (`plan:<planKey>` via `plan_tasks.pr_key` /
+ *  `draft_pr_key`, issue #1529): a plan slice must not queue behind an exclusive run that is itself
+ *  queued behind the plan's shared hold while the plan waits for that slice to merge.  a QUEUED parent protects nothing yet, so a
  *  grant must wait until it is held (issue #1364 review). A held cover is preferred over a queued one. */
-async function coveringLockFor(data: DataLayer, repo: string, prKey: string): Promise<{ runKey: string; held: boolean } | null> {
+async function coveringLockFor(data: DataLayer, repo: string, prKey: string): Promise<{ runKey: string; held: boolean; mode: string } | null> {
   const rows = await data
     .open()
-    .query<{ run_key: string; state: string }>(
-      `SELECT l."run_key", l."state" FROM "repo_locks" l JOIN "feature_runs" f ON f."feature_key" = l."run_key"
-        WHERE l."repo" = ? COLLATE NOCASE AND l."state" IN ('held','queued') AND f."pr_key" = ? AND l."run_key" != ?
+    .query<{ run_key: string; state: string; mode: string }>(
+      `SELECT l."run_key", l."state", l."mode" FROM "repo_locks" l
+        WHERE l."repo" = ? COLLATE NOCASE AND l."state" IN ('held','queued') AND l."run_key" != ?
+          AND (l."run_key" IN (SELECT "feature_key" FROM "feature_runs" WHERE "pr_key" = ?)
+            OR l."run_key" IN (SELECT '${PLAN_RUN_KEY_PREFIX}' || "plan_key" FROM "plan_tasks" WHERE "pr_key" = ? OR "draft_pr_key" = ?))
         ORDER BY CASE l."state" WHEN 'held' THEN 0 ELSE 1 END`,
-      [normaliseRepo(repo), prKey, prKey],
+      [normaliseRepo(repo), prKey, prKey, prKey, prKey],
     );
   const row = rows[0];
-  return row ? { runKey: row.run_key, held: row.state === "held" } : null;
+  return row ? { runKey: row.run_key, held: row.state === "held", mode: row.mode } : null;
+}
+
+/** Grant PR run `prKey`'s OWN queued row IN PLACE when a HELD cover (feature or plan parent) at least
+ *  as strong already protects it (issue #1529 review): a request queued before the cover was recognised
+ *  would otherwise sit behind an exclusive waiter that is itself waiting for the parent — a deadlock on
+ *  merge reacquisition. The row is granted, never released: the slice keeps its own protection when the
+ *  parent's hold ends first (plan completion/cancellation while the slice still converges), so a queued
+ *  exclusive run is never granted alongside it. The parent is never parked or released here; an exclusive
+ *  own row under a merely shared cover is kept queued. Caller holds the repo mutex. */
+async function grantRowRedundantUnderCover(
+  data: DataLayer,
+  repo: string,
+  prKey: string,
+  processKey: string | null = null,
+  requestedMode: LockMode | null = null,
+): Promise<boolean> {
+  const cover = await coveringLockFor(data, repo, prKey);
+  if (!cover?.held) return false;
+  // A requested exclusive mode is never satisfied by a merely shared cover (issue #1529 review).
+  const coverTooWeak = requestedMode === "exclusive" && cover.mode !== "exclusive";
+  const db = data.open();
+  if (processKey) await adoptOwnRowForVerifiedOwner(db, repo, prKey, processKey, requestedMode);
+  const own = (await liveRowsForKeys(data, repo, new Set([prKey])))[0];
+  // A ROWLESS slice granted under a PLAN cover gets its own held shared row (issue #1529 review): the plan
+  // is never parked for one slice, so without a row a slice entering a dependency wait has nothing to
+  // park and, once the plan's hold ends, counts as a legacy holder blocking the exclusive waiter. A
+  // feature parent's handoff stays rowless (its parent hold is parked with it).
+  // The row keeps the REQUESTED mode; an exclusive request under a shared cover is recorded queued
+  // (not granted) so it is never run alongside unrelated shared holders.
+  if (!own && processKey && cover.runKey.startsWith(PLAN_RUN_KEY_PREFIX)) {
+    const ts = new Date().toISOString();
+    const mode: LockMode = requestedMode ?? "shared";
+    await db.exec(
+      `INSERT INTO "repo_locks" ("repo","run_key","mode","state","requested_at","granted_at","process_key") VALUES (?,?,?,?,?,?,?)
+       ON CONFLICT("repo","run_key") DO NOTHING`,
+      [repo, prKey, mode, coverTooWeak ? "queued" : "held", ts, coverTooWeak ? null : ts, processKey],
+    );
+    return !coverTooWeak;
+  }
+  if (!own && coverTooWeak) return false;
+  // An existing row weaker than the request (a live shared hold asked to be exclusive) is never reported
+  // granted under a merely shared cover, and the live hold is neither dropped nor upgraded in place
+  // (issue #1529 review): the run stays fenced until the cover or its own row can protect it.
+  // An own row weaker than the request is never reported granted, REGARDLESS of cover strength (issue
+  // #1529 review): the cover may end first, leaving only the weaker row. A queued row is upgraded to the
+  // requested mode (it protects nothing yet); a live shared hold is neither dropped nor upgraded in place.
+  if (own && requestedMode === "exclusive" && own.mode !== "exclusive") {
+    if (own.state !== "queued") return false;
+    await db.exec(`UPDATE "repo_locks" SET "mode" = 'exclusive' WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND "state" = 'queued'`, [repo, prKey]);
+    own.mode = "exclusive";
+  }
+  if (own?.state !== "queued") return true;
+  // An exclusive own request is NOT satisfied by a merely shared cover: report it unsatisfied so the
+  // caller never reports a grant the run's own request does not have.
+  if (own.mode === "exclusive" && cover.mode !== "exclusive") return false;
+  await db.exec(`UPDATE "repo_locks" SET "state" = 'held', "granted_at" = ? WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND "state" = 'queued'`, [
+    new Date().toISOString(),
+    repo,
+    prKey,
+  ]);
+  return true;
+}
+
+/** Bind PR run `prKey`'s own row to its VERIFIED current owner `processKey` (caller has fenced it live,
+ *  under the repo mutex). Only the fenced grant path passes an owner; the merge reacquire does not. */
+async function adoptOwnRowForVerifiedOwner(
+  db: ReturnType<DataLayer["open"]>,
+  repo: string,
+  prKey: string,
+  processKey: string,
+  requestedMode: LockMode | null = null,
+): Promise<void> {
+  // A released row is FINAL for its bound incarnation (as in acquireRepoLock), but a VERIFIED new owner
+  // (a resubmission) re-requests it: otherwise the tombstone marks the run lock-aware while protecting
+  // nothing, so an exclusive waiter is granted alongside the slice once the cover ends. The revived
+  // request carries the NEW owner's requested mode (issue #1529 review), never the old incarnation's.
+  await db.exec(
+    `UPDATE "repo_locks" SET "state" = 'queued', "requested_at" = ?, "granted_at" = NULL, "process_key" = ?, "mode" = COALESCE(?, "mode")
+      WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND "state" = '${RELEASED}' AND ("process_key" IS NULL OR "process_key" != ?)`,
+    [new Date().toISOString(), processKey, requestedMode, repo, prKey, processKey],
+  );
+  // A PARKED row left by a dependency/lane wait is likewise revived (re-queued) once the verified owner
+  // has resumed work: otherwise it is excluded from the implicit holders and an exclusive waiter is
+  // granted alongside the active slice once the cover ends. A slice still in a hold-parking stage keeps
+  // its park (the poller's reacquire owns leaving the wait).
+  const stage = (await db.query<{ status: string }>(`SELECT "status" FROM "pull_requests" WHERE "pr_key" = ?`, [prKey]))[0]?.status;
+  if (stage !== undefined && !HOLD_PARKING_STAGES.has(stage)) {
+    await db.exec(
+      `UPDATE "repo_locks" SET "state" = 'queued', "requested_at" = ?, "granted_at" = NULL, "mode" = COALESCE(?, "mode") WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND "state" = '${PARKED}'`,
+      [new Date().toISOString(), requestedMode, repo, prKey],
+    );
+  }
+  // The verified current owner adopts its live row (owner rollover), so its own release — which names
+  // this process — finds and frees it (a still-parked row too, so its later reacquire/release follows).
+  await db.exec(`UPDATE "repo_locks" SET "process_key" = ? WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND "state" IN ('held','queued','${PARKED}')`, [
+    processKey,
+    repo,
+    prKey,
+  ]);
 }
 
 /**
@@ -980,7 +1098,7 @@ async function coveringLockFor(data: DataLayer, repo: string, prKey: string): Pr
  */
 export async function grantCoveredPrRun(
   data: DataLayer,
-  input: { repo: string; prKey: string; processKey: string | null },
+  input: { repo: string; prKey: string; processKey: string | null; mode?: LockMode },
 ): Promise<"granted" | "fenced" | "uncovered"> {
   const repo = normaliseRepo(input.repo);
   return withRepoLock(repo, async () => {
@@ -991,7 +1109,10 @@ export async function grantCoveredPrRun(
     if (!input.processKey) return "fenced";
     const exists = await data.open().query<{ pr_key: string }>(`SELECT "pr_key" FROM "pull_requests" WHERE "pr_key" = ?`, [input.prKey]);
     if (exists.length === 0) return "fenced";
-    return (await isLiveIncarnation(data, input.prKey, input.processKey)).live ? "granted" : "fenced";
+    if (!(await isLiveIncarnation(data, input.prKey, input.processKey)).live) return "fenced";
+    // A still-queued exclusive own request under a weaker (shared) cover is not protected: keep the run
+    // waiting rather than reporting a grant it lacks.
+    return (await grantRowRedundantUnderCover(data, repo, input.prKey, input.processKey, input.mode ?? null)) ? "granted" : "fenced";
   });
 }
 
@@ -1277,6 +1398,7 @@ async function reacquireUnderMutex(
   const keys = new Set((await db.query<{ feature_key: string }>(`SELECT "feature_key" FROM "feature_runs" WHERE "pr_key" = ?`, [prKey])).map((r) => r.feature_key));
   keys.add(prKey);
   await collapseDuplicatePrHold(data, repo, prKey, keys);
+  await grantRowRedundantUnderCover(data, repo, prKey);
   const mine = await liveRowsForKeys(data, repo, keys);
   if (mine.length === 0) return true;
   if (mine.some((r) => r.state === "queued")) {
