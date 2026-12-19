@@ -209,6 +209,12 @@ function fakeApp(
           },
         };
       },
+      // `armReadinessWait` (#1407) upserts through one SQL statement; the readiness-wait key is
+      // covered by app/readinessWait.test.ts, so this double just accepts it.
+      open() {
+        const h = { exec: async () => ({ changed: 1 }), tx: <T>(fn: (q: typeof h) => Promise<T>) => fn(h) };
+        return h;
+      },
     },
   };
   return { app, updates };

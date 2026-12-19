@@ -9,6 +9,7 @@
 // never release a newer one. This module is the ONE implementation of the key's shape, storage and
 // lookup — the parkers and the poller never build it themselves.
 import type { DataLayer } from "@nanobpm/urban";
+import { serialTx } from "./serialTx.ts";
 
 /** The process variable the `readiness-ready` subscription in `convergence-loop.bpmn` correlates on. */
 export const READINESS_WAIT_KEY_VAR = "readinessWaitKey";
@@ -27,22 +28,31 @@ interface ReadinessWaitRow {
 
 const waits = (data: DataLayer) => data.table<ReadinessWaitRow>("readiness_waits", "pr_key");
 
-/** Persist `waitKey` as the PR's current readiness wait (replaces any earlier one). */
+/** Persist `waitKey` as the PR's current readiness wait (replaces any earlier one). ONE atomic upsert:
+ * a read-then-update/insert raced a concurrent release deleting the row between the read and the
+ * write, so the `update` matched no row and the armed key was silently lost (#1593 review). */
 export async function armReadinessWait(data: DataLayer, prKey: string, waitKey: string): Promise<void> {
   const armed_at = new Date().toISOString();
-  const t = waits(data);
-  if (await t.get(prKey)) await t.update(prKey, { wait_key: waitKey, armed_at });
-  else await t.insert({ pr_key: prKey, wait_key: waitKey, armed_at });
+  await serialTx(data.open(), (q) =>
+    q.exec(
+      `INSERT INTO "readiness_waits" ("pr_key", "wait_key", "armed_at") VALUES (?, ?, ?)
+       ON CONFLICT("pr_key") DO UPDATE SET "wait_key" = excluded."wait_key", "armed_at" = excluded."armed_at"`,
+      [prKey, waitKey, armed_at],
+    ),
+  );
 }
 
 /** Forget the PR's armed wait once it is released, so the next publish falls back to the legacy
  * `prKey` correlation until the next park arms a new key — mirroring the process, which clears its
  * `readinessWaitKey` when the wait's catch fires. With `onlyKey`, only that wait is forgotten: a
- * NEWER wait armed meanwhile is left intact. */
+ * NEWER wait armed meanwhile is left intact — matched in ONE conditional `DELETE`, never a
+ * read-then-delete a concurrent arm could interleave with (#1593 review). */
 export async function clearReadinessWait(data: DataLayer, prKey: string, onlyKey?: string): Promise<void> {
-  const t = waits(data);
-  if (onlyKey !== undefined && (await t.get(prKey))?.wait_key !== onlyKey) return;
-  await t.delete(prKey);
+  if (onlyKey === undefined) {
+    await waits(data).delete(prKey); // unconditional: a single statement, nothing to interleave with
+    return;
+  }
+  await serialTx(data.open(), (q) => q.exec(`DELETE FROM "readiness_waits" WHERE "pr_key" = ? AND "wait_key" = ?`, [prKey, onlyKey]));
 }
 
 /** The correlation key a `readiness-ready` publish for `prKey` must use: the armed per-wait key, or

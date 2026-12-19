@@ -6,6 +6,7 @@
 // every publisher correlates on the key it sampled with the wait — so a late publish addresses a wait
 // that no longer exists. These tests lock each side of that contract.
 import { readFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { assert, assertEquals, assertStringIncludes } from "#test-assert";
 import { reviewCasOpen } from "../test/reviewCas.ts";
@@ -42,17 +43,36 @@ const REPO = "owner/repo";
 const NUMBER = 7;
 const PR_KEY = `${REPO}#${NUMBER}`;
 
+// `readiness_waits` is backed by a REAL SQLite table built from the shipped migration, so the arm /
+// clear statements run with SQLite's own atomicity (#1593 review) rather than a JS imitation of it.
+function waitsDb() {
+  const db = new DatabaseSync(":memory:");
+  db.exec(readFileSync(new URL("../db/migrations/221_readiness_waits.sql", import.meta.url), "utf8"));
+  return db;
+}
+
 function memData(prRows: Row[] = []) {
-  const stores: Record<string, { rows: Row[]; key: string }> = {
-    pull_requests: { rows: prRows, key: "pr_key" },
-    readiness_waits: { rows: [], key: "pr_key" },
+  const db = waitsDb();
+  const cas = reviewCasOpen(prRows as never)();
+  const exec = (sql: string, p: unknown[]) => {
+    if (!sql.includes("readiness_waits")) return cas.exec(sql, p);
+    // biome-ignore lint/suspicious/noExplicitAny: node:sqlite binding params.
+    const r = db.prepare(sql).run(...(p as any[]));
+    return Promise.resolve({ changed: Number(r.changes) });
+  };
+  const handle = { exec, tx: <T>(fn: (h: unknown) => Promise<T>) => fn(handle) };
+  const waitsTable = {
+    get: (k: unknown) => Promise.resolve(db.prepare(`SELECT * FROM readiness_waits WHERE pr_key = ?`).get(String(k)) ?? null),
   };
   const data = {
-    table: withTrackingViews((name: string, key: string) => memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)),
-    open: reviewCasOpen(prRows as never),
+    table: withTrackingViews((name: string, key: string) =>
+      name === "readiness_waits" ? waitsTable : memTable(name === "pull_requests" ? prRows : [], key),
+    ),
+    open: () => handle,
     // biome-ignore lint/suspicious/noExplicitAny: DataLayer double.
   } as any;
-  return { data, waits: stores.readiness_waits!.rows };
+  const waits = () => db.prepare(`SELECT * FROM readiness_waits`).all() as Row[];
+  return { data, waits, db };
 }
 
 test("readinessWaitKeyFor is deterministic per parking job and distinct across parks", () => {
@@ -121,7 +141,7 @@ test("pollReviews #1407: a fresh review is published on the ARMED wait's key, ne
   const engine = { publishMessage: async (m: { name: string; correlationKey: string }) => void published.push(m) };
   await withTokenTransport(() => pollReviews(data, engine as never, "test-token"));
   assertEquals(published.map((m) => [m.name, m.correlationKey]), [[READINESS_READY_MESSAGE, "K1"]]);
-  assertEquals(waits.length, 0, "the released wait's key is spent");
+  assertEquals(waits().length, 0, "the released wait's key is spent");
 });
 
 test("pollReviews #1407: a publish delayed past its wait cannot address the NEXT wait on the same PR", async () => {
@@ -139,7 +159,7 @@ test("pollReviews #1407: a publish delayed past its wait cannot address the NEXT
   };
   await withTokenTransport(() => pollReviews(data, engine as never, "test-token"));
   assertEquals(published, ["K1"], "the delayed publish targets the wait it was sampled for");
-  assertEquals(waits[0]?.wait_key, "K2", "the newer wait stays armed — only a publish on K2 can release it");
+  assertEquals(waits()[0]?.wait_key, "K2", "the newer wait stays armed — only a publish on K2 can release it");
 });
 
 test("pollReviews #1407: an unarmed wait (instance predating #1407) keeps the legacy prKey correlation", async () => {
@@ -159,7 +179,7 @@ test("reconcileReviewTimeout #1407: a review consumed through the timer arm spen
     reviewPending: async () => false,
   });
   assertEquals(verdict.reviewFound, true);
-  assertEquals(waits.length, 0);
+  assertEquals(waits().length, 0);
 });
 
 test("progress-check #1407: a park arms a per-job wait key and hands it to the process (a redelivery re-arms the same key)", async () => {
@@ -182,7 +202,7 @@ test("progress-check #1407: a park arms a per-job wait key and hands it to the p
   const out = await handler(job as any, app as any);
   const expected = readinessWaitKeyFor("o/r#1", "J9");
   assertEquals(out.readinessWaitKey, expected, "the process subscribes on the key this park armed");
-  assertEquals(waits[0]?.wait_key, expected, "the publishers read back the same key");
+  assertEquals(waits()[0]?.wait_key, expected, "the publishers read back the same key");
   // biome-ignore lint/suspicious/noExplicitAny: worker test double.
   const replay = await handler(job as any, app as any);
   assertEquals(replay.readinessWaitKey, expected, "a redelivery replays the same key");
@@ -198,4 +218,34 @@ test("convergence-loop.bpmn #1407: both readiness waits correlate per wait and s
   }
   assertStringIncludes(el("serviceTask", "check-converge"), 'target="readinessWaitKey"', "the gate hands the assessment wait its key");
   assertStringIncludes(el("serviceTask", "reconcile-review-timeout"), 'target="readinessWaitKey"', "a timer-arm release spends the key");
+});
+
+test("#1593 review: arming after a concurrent release between read and write still stores the key", async () => {
+  const { data, db } = memData();
+  await armReadinessWait(data, PR_KEY, "K1");
+  // A release deletes the row while the next park is arming: the arm must still land (an upsert),
+  // never update a row that is no longer there.
+  db.prepare(`DELETE FROM readiness_waits WHERE pr_key = ?`).run(PR_KEY);
+  await armReadinessWait(data, PR_KEY, "K2");
+  assertEquals(await readinessCorrelationKey(data, PR_KEY), "K2", "publishers correlate on the armed K2");
+});
+
+test("#1593 review: clearing a stale key never deletes a newer key armed after the stale read", async () => {
+  const { data, db } = memData();
+  await armReadinessWait(data, PR_KEY, "K1");
+  // Interleave: the next park arms K2 inside the clear's would-be read→delete window.
+  const realOpen = data.open;
+  data.open = () => {
+    const h = realOpen();
+    return {
+      ...h,
+      tx: <T>(fn: (x: unknown) => Promise<T>) => {
+        db.prepare(`UPDATE readiness_waits SET wait_key = 'K2' WHERE pr_key = ?`).run(PR_KEY);
+        return h.tx(fn);
+      },
+    };
+  };
+  await clearReadinessWait(data, PR_KEY, "K1");
+  data.open = realOpen;
+  assertEquals(await readinessCorrelationKey(data, PR_KEY), "K2", "the newer wait stays armed");
 });
