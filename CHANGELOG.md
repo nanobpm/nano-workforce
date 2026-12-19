@@ -1,3 +1,9 @@
+## [0.298.0](https://github.com/nanobpm/nano-workforce/compare/v0.297.1...v0.298.0) (2026-12-19)
+
+### Features
+
+* **lock:** nwf lock status/release and document the repo lock ([#1612](https://github.com/nanobpm/nano-workforce/issues/1612)) ([d3cf48a](https://github.com/nanobpm/nano-workforce/commit/d3cf48a7779c78898445d527601a9358396c1014)), closes [#1320](https://github.com/nanobpm/nano-workforce/issues/1320)
+
 ## [0.297.1](https://github.com/nanobpm/nano-workforce/compare/v0.297.0...v0.297.1) (2026-12-19)
 
 ### Bug Fixes
