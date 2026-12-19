@@ -100,3 +100,76 @@ export function rebaseDecisionDetail(d: Exclude<RebaseReviewDecision, { kind: "n
     ? `clean rebase: review verdict of ${d.from} carried to ${d.head} (PR diff unchanged)`
     : `rebase resolved conflicts by hand: review required; conflict resolution in ${d.files.join(", ")} (range-diff ${d.from}...${d.head})`;
 }
+
+/** The first line of a decision's timeline comment — the head-specific key a retry reconciles on. */
+export function rebaseDecisionHeadline(d: Exclude<RebaseReviewDecision, { kind: "none" }>): string {
+  const body = d.kind === "carried" ? rebaseCarriedComment(d) : rebaseScopedComment(d);
+  return body.split("\n", 1)[0];
+}
+
+/** The audit table surface the recorder needs (the `merges` table). */
+export interface RebaseAuditTable {
+  find(q: { pr_key: string }): Promise<Array<Record<string, unknown>>>;
+  insert(row: Record<string, unknown>): Promise<unknown>;
+}
+
+/** I/O for {@link recordRebaseDecision}. `listComments` returns the PR conversation comment bodies
+ * (null/throw ⇒ unreadable); `post` must REJECT on failure. */
+export interface RebaseRecorderDeps {
+  audit: RebaseAuditTable;
+  listComments: () => Promise<readonly string[] | null>;
+  post: (body: string) => Promise<void>;
+  now: string;
+  log?: (msg: string) => void;
+}
+
+const recorderChains = new Map<string, Promise<unknown>>();
+
+/** Serialize concurrent recorders for one PR (the merge worker and the poller can race on one head). */
+async function serialized<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const prev = recorderChains.get(key) ?? Promise.resolve();
+  const run = prev.then(fn, fn);
+  const tail = run.catch(() => undefined);
+  recorderChains.set(key, tail);
+  try {
+    return await run;
+  } finally {
+    if (recorderChains.get(key) === tail) recorderChains.delete(key);
+  }
+}
+
+/** THE one recorder of a rebase decision (PR #1502 review) — shared by `pr.merge` and the poller so a
+ * decision is recorded once per head whichever sees it first. Records the PR timeline comment + the
+ * `merges` audit row (the dedupe key). A comment already on the PR for this exact head (a prior attempt
+ * that posted but crashed before its row) is RECONCILED — the row is written without reposting.
+ * Check/post/record run serialized per PR. Resolves whether the decision is durably recorded; never
+ * throws (an unreadable audit/comment list or a failed post/insert ⇒ `false`, retried next poll). */
+export function recordRebaseDecision(
+  prKey: string,
+  decision: Exclude<RebaseReviewDecision, { kind: "none" }>,
+  deps: RebaseRecorderDeps,
+): Promise<boolean> {
+  const outcome = decision.kind === "carried" ? REBASE_REVIEW_CARRIED_OUTCOME : REBASE_REVIEW_SCOPED_OUTCOME;
+  const detail = rebaseDecisionDetail(decision);
+  const log = deps.log ?? (() => undefined);
+  return serialized(prKey, async () => {
+    try {
+      const prior = await deps.audit.find({ pr_key: prKey });
+      if (prior.some((r) => r.outcome === outcome && r.detail === detail)) return true;
+      const headline = rebaseDecisionHeadline(decision);
+      const comments = await deps.listComments();
+      if (comments === null) {
+        log(`rebase-carry: ${prKey} comment list unreadable — not recording ${outcome} this poll`);
+        return false;
+      }
+      if (!comments.some((b) => b.split("\n", 1)[0].trim() === headline)) {
+        await deps.post(decision.kind === "carried" ? rebaseCarriedComment(decision) : rebaseScopedComment(decision));
+      }
+      await deps.audit.insert({ pr_key: prKey, outcome, method: REBASE_REVIEW_METHOD, detail, at: deps.now });
+      return true;
+    } catch (err) {
+      log(`rebase-carry: ${prKey} recording ${outcome} failed — retrying next poll: ${String(err)}`);
+      return false;
+    }
+  });
+}

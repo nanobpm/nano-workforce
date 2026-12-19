@@ -23,7 +23,7 @@ import { completeEscalationAsHuman, completeEscalationAutoApplied, escalationFor
 import { currentClaimRegistry } from "./agentic/claim-registry.ts";
 import { currentPresenceRegistry } from "./agentic/families/presence.family.ts";
 import { AGENT_SLA_TIMEOUT, type ResolvedAgentSla } from "./agentSla.ts";
-import { githubAssessmentCarryReader } from "./assessmentCarry.ts";
+import { githubAssessmentCarryReader, postAssessmentCarriedStrict } from "./assessmentCarry.ts";
 import { autoAcceptPolicyLockKey, clearFreshRunPolicies, defaultFollowUpStarter, pollAutoAcceptFollowUps, withKeyLock } from "./autoAccept.ts";
 import { maybeUpdateBehindBranch } from "./behindBaseRemedy.ts";
 import {
@@ -117,7 +117,7 @@ import { type IssueComment, listIssueComments, retryOutstandingIssuePrLinks } fr
 import { pollLineage } from "./lineage.ts";
 import { DEQUEUED_OUTCOME, hasOutstandingQueueEntry, type NativeArmProbe, outstandingQueueEntry, queueObservationGeneration, recordDequeued } from "./mergeAudit.ts";
 import { mergeGroupWaitReason, pendingSkewRoute, recordMergeGroupEviction, routedRow, skewRouteOverride } from "./mergeGroupSkew.ts";
-import { rebaseReviewDecision, reviewVerdictClean } from "./rebaseReviewCarry.ts";
+import { type RebaseReviewDecision, rebaseReviewDecision, recordRebaseDecision, reviewVerdictClean } from "./rebaseReviewCarry.ts";
 
 /** The GitHub-backed {@link NativeArmProbe} for `prKey` (issue #1140): asked before an expired native
  * merge reservation may be reclaimed. An unparseable key answers unknown (fail closed). */
@@ -4421,7 +4421,12 @@ async function headReviewState(
   repo: string,
   number: number,
   token: string,
-): Promise<{ kind: "stale"; head: string } | { kind: "current" } | { kind: "carried" } | { kind: "unknown" }> {
+): Promise<
+  | { kind: "stale"; head: string; scoped?: Extract<RebaseReviewDecision, { kind: "scoped" }> }
+  | { kind: "current" }
+  | { kind: "carried" }
+  | { kind: "unknown" }
+> {
   const [review, head] = await Promise.all([
     fetchLatestCopilotReview(repo, number, token).catch(() => null),
     readCurrentHead(repo, number, token).catch(() => null),
@@ -4436,8 +4441,9 @@ async function headReviewState(
     head,
     reviewClean: await reviewVerdictClean(review.body, () => fetchReviewThreads(repo, number, token)),
     reader: githubAssessmentCarryReader(repo, number, token),
-  }).catch(() => ({ kind: "none" as const }));
-  return decision.kind === "carried" ? { kind: "carried" } : { kind: "stale", head };
+  }).catch((): RebaseReviewDecision => ({ kind: "none" }));
+  if (decision.kind === "carried") return { kind: "carried" };
+  return decision.kind === "scoped" ? { kind: "stale", head, scoped: decision } : { kind: "stale", head };
 }
 
 /** Issue #1043: how long a poller-issued (or adopted) request may go without Copilot STARTING it
@@ -4491,6 +4497,20 @@ export async function ensureHeadReviewRequested(
     return "ended";
   }
   const head = state.head;
+  // PR #1502 review: a hand-resolved rebase's `scoped` decision is recorded (audit row + conflict-file /
+  // range-diff timeline comment) BEFORE the review is asked for, through THE one shared recorder
+  // `pr.merge` uses — otherwise a review that lands before CI goes green makes the head review-current
+  // and `pr.merge` never records it. An unrecorded decision defers the ask to the next pass.
+  if (state.scoped) {
+    const recorded = await recordRebaseDecision(prKey, state.scoped, {
+      audit,
+      listComments: async () => (await listIssueComments(repo, number, token))?.map((c) => c.body) ?? null,
+      post: (body) => postAssessmentCarriedStrict(repo, number, body, token),
+      now: new Date(nowMs).toISOString(),
+      log: (msg) => console.warn(`[poll] ${msg}`),
+    });
+    if (!recorded) return "skipped";
+  }
   const marker = reviewHeadToken(head);
   // An `unavailable` ask (Copilot not assignable) is recorded under a NON-wait outcome: no review
   // was requested and none can arrive, so it must not open a /status `waiting_review` wait.

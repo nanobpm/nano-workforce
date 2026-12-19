@@ -73,13 +73,8 @@ function parseCommentId(detail: string | null): number | null {
 
 import {
   headCiGreen,
-  REBASE_REVIEW_CARRIED_OUTCOME,
-  REBASE_REVIEW_METHOD,
-  REBASE_REVIEW_SCOPED_OUTCOME,
-  rebaseCarriedComment,
-  rebaseDecisionDetail,
   rebaseReviewDecision,
-  rebaseScopedComment,
+  recordRebaseDecision,
   reviewVerdictClean,
 } from "../../app/rebaseReviewCarry.ts";
 import { isReviewMissingOrStale, parseReviewHead, REVIEW_WAIT_ENDED_OUTCOME, reviewHeadToken } from "../../app/reviewWait.ts";
@@ -185,6 +180,9 @@ export function makeHandler(deps: {
     /** Rebase-carry comment poster that REJECTS on failure (the audit row is written only after it
      * resolves). Omitted ⇒ `post`. */
     postStrict?: (repo: string, prNumber: number, marker: string) => Promise<void>;
+    /** PR conversation comment bodies, to reconcile a rebase-carry comment a crashed attempt already
+     * posted (null/throw ⇒ unreadable, not recorded this poll). Omitted ⇒ none (unit fixtures). */
+    listComments?: (repo: string, prNumber: number) => Promise<readonly string[] | null>;
   };
   /** Retry bounds for posting the enqueue comment (issue #1239); tests shrink them. */
   enqueueRetry?: { maxAttempts?: number; baseDelayMs?: number; maxDelayMs?: number; sleep?: (ms: number) => Promise<void>; now?: () => number };
@@ -376,38 +374,23 @@ export function makeHandler(deps: {
       carryCiGreen = headCiGreen(carryState, headTrimmed, carryProtocol);
     }
     if (decision.kind === "scoped" || (decision.kind === "carried" && carryCiGreen)) {
-      const outcome = decision.kind === "carried" ? REBASE_REVIEW_CARRIED_OUTCOME : REBASE_REVIEW_SCOPED_OUTCOME;
-      const detail = rebaseDecisionDetail(decision);
-      // Record the path once per head in the PR timeline (the merge audit + one PR comment); a re-poll
-      // of the same head re-derives the same decision without re-posting.
-      // The audit row is the dedupe key, so it is written only AFTER the comment posts: a failed post
-      // leaves no row and the next poll of the same head retries it.
-      const prior = await app.data
-        .table("merges", "id")
-        .find({ pr_key: prKey })
-        .catch((err: unknown) => {
-          app.log("warn", `merge: ${prKey} rebase-carry audit read failed — not recording ${outcome} this poll`, { prKey, error: String(err) });
-          return null;
-        });
+      // Record the path once per head in the PR timeline (the merge audit + one PR comment) through THE
+      // one shared recorder (also used by the poller): it reconciles a comment a crashed attempt already
+      // posted, and serializes check/post/record per PR, so a retry never duplicates the timeline entry.
       // The carry LANDS only once its timeline record is durable (PR #1502 review): landing with a
       // failed post would merge without the record, and the already-merged short-circuit then never
-      // retries it. An unreadable audit or a failed post falls back to the review-pending path this poll.
-      let recorded = prior?.some((r) => r.outcome === outcome && r.detail === detail) === true;
-      if (prior !== null && !recorded) {
-        const body = decision.kind === "carried" ? rebaseCarriedComment(decision) : rebaseScopedComment(decision);
-        const posted = await (carry.postStrict ?? carry.post)(repo, prNumber, body).then(
-          () => true,
-          (err: unknown) => {
-            app.log("warn", `merge: ${prKey} rebase-carry comment post failed — retrying next poll`, { prKey, error: String(err) });
-            return false;
-          },
-        );
-        if (posted) {
-          await app.data.table("merges", "id").insert({ pr_key: prKey, outcome, method: REBASE_REVIEW_METHOD, detail, at: now });
-          recorded = true;
-        }
-      }
+      // retries it.
+      const recorded = await recordRebaseDecision(prKey, decision, {
+        audit: app.data.table("merges", "id"),
+        listComments: () => (carry.listComments ?? (async () => []))(repo, prNumber),
+        post: (body) => (carry.postStrict ?? carry.post)(repo, prNumber, body),
+        now,
+        log: (msg) => app.log("warn", `merge: ${msg}`, { prKey }),
+      });
       carried = decision.kind === "carried" && recorded;
+      // A verified clean carry whose RECORDING failed is a transient I/O fault, not a missing review:
+      // take the bounded merge-retry route (no new review round), still never landing unrecorded.
+      if (decision.kind === "carried" && !recorded) return { mergeStatus: "retry", mergeCooldown: false };
     }
   }
   if (!unverifiable && !carried && isReviewMissingOrStale(backstopReview.commitId, headTrimmed)) {
@@ -1088,6 +1071,8 @@ export const productionCarry: NonNullable<Parameters<typeof makeHandler>[0]["car
   reader: (repo, prNumber) => githubAssessmentCarryReader(repo, prNumber, process.env.GITHUB_TOKEN ?? ""),
   post: (repo, prNumber, marker) => postAssessmentCarried(repo, prNumber, marker, process.env.GITHUB_TOKEN ?? ""),
   postStrict: (repo, prNumber, marker) => postAssessmentCarriedStrict(repo, prNumber, marker, process.env.GITHUB_TOKEN ?? ""),
+  listComments: async (repo, prNumber) =>
+    (await listIssueComments(repo, prNumber, process.env.GITHUB_TOKEN ?? ""))?.map((c) => c.body) ?? null,
 };
 
 const handler = makeHandler({

@@ -24,6 +24,55 @@ async function apiJson(apiPath: string, token: string): Promise<unknown> {
   return r.json();
 }
 
+/** Bounded cache of IMMUTABLE, SHA-keyed GitHub reads (PR #1502 review): a commit's tree and a
+ * sha...sha compare never change, so a waiting PR re-polled every pass must not re-download them.
+ * Only SUCCESSFUL, parseable results are cached; mutable reads (the base ref) are never cached. */
+const IMMUTABLE_CACHE_MAX = 256;
+const FULL_SHA = /^[0-9a-f]{40}$/i;
+
+/** Whether `ref` is a full commit SHA (an immutable cache key). Exported for tests. */
+export function isFullSha(ref: string): boolean {
+  return FULL_SHA.test(ref);
+}
+
+/** Insertion-ordered LRU bounded at `max` entries. Exported for tests. */
+export class BoundedCache<T> {
+  private readonly m = new Map<string, T>();
+  private readonly max: number;
+  constructor(max: number = IMMUTABLE_CACHE_MAX) {
+    this.max = max;
+  }
+  get size(): number {
+    return this.m.size;
+  }
+  clear(): void {
+    this.m.clear();
+  }
+  /** Memoize `read` under `key`; only results `keep` accepts (e.g. non-null) are cached. */
+  async through(key: string, read: () => Promise<T>, keep: (v: T) => boolean): Promise<T> {
+    const hit = this.m.get(key);
+    if (hit !== undefined) {
+      this.m.delete(key);
+      this.m.set(key, hit);
+      return hit;
+    }
+    const v = await read();
+    if (keep(v)) {
+      this.m.set(key, v);
+      while (this.m.size > this.max) {
+        const oldest = this.m.keys().next().value;
+        if (oldest === undefined) break;
+        this.m.delete(oldest);
+      }
+    }
+    return v;
+  }
+}
+
+/** The process-wide immutable caches (exported so tests can inspect/clear them). */
+export const treeModesCache = new BoundedCache<TreeModes | null>();
+export const mergeOnlyCache = new BoundedCache<boolean | null>();
+
 /** Path → git file mode for one commit's tree. */
 export type TreeModes = ReadonlyMap<string, string>;
 
@@ -126,11 +175,17 @@ export function githubAssessmentCarryReader(repo: string, prNumber: number, toke
       const j = await compareJson(repo, b, sha, token);
       const mb = compareMergeBase(j);
       if (mb === null) return null;
-      const tree = async (s: string) => parseTreeModes(await apiJson(`repos/${repo}/git/trees/${encodeURIComponent(s)}?recursive=1`, token));
+      const readTree = async (s: string) => parseTreeModes(await apiJson(`repos/${repo}/git/trees/${encodeURIComponent(s)}?recursive=1`, token));
+      const tree = (s: string) => (isFullSha(s) ? treeModesCache.through(`tree:${repo}:${s.toLowerCase()}`, () => readTree(s), (v) => v !== null) : readTree(s));
       const [base, head] = await Promise.all([tree(mb), tree(sha)]);
       return parsePrSideDiff(j, base && head ? { base, head } : null);
     },
-    mergeOnly: async (from, head) => parseMergeOnly(await compareJson(repo, from, head, token), from, head),
+    mergeOnly: async (from, head) => {
+      const read = async () => parseMergeOnly(await compareJson(repo, from, head, token), from, head);
+      return isFullSha(from) && isFullSha(head)
+        ? mergeOnlyCache.through(`merge-only:${repo}:${from.toLowerCase()}...${head.toLowerCase()}`, read, (v) => v !== null)
+        : read();
+    },
   };
 }
 

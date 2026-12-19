@@ -2,7 +2,7 @@ import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import type { PrState } from "./github.ts";
 import { DEFAULT_MERGE_PROTOCOL, type MergeProtocol } from "./mergeProtocol.ts";
-import { headCiGreen, rebaseCarriedComment, rebaseReviewDecision, rebaseScopedComment, reviewVerdictClean } from "./rebaseReviewCarry.ts";
+import { headCiGreen, rebaseCarriedComment, rebaseReviewDecision, rebaseScopedComment, recordRebaseDecision, reviewVerdictClean } from "./rebaseReviewCarry.ts";
 
 const A = "aaaaaaa111111111111111111111111111111111";
 const B = "bbbbbbb222222222222222222222222222222222";
@@ -120,4 +120,71 @@ test("#1502 review: an unclean verdict reads no diff", async () => {
   const r = { prSideDiff: async () => { reads++; return same; }, mergeOnly: async () => { reads++; return null; } };
   assertEquals(await rebaseReviewDecision({ reviewedHead: A, head: B, reviewClean: false, reader: r }), { kind: "none" });
   assertEquals(reads, 0);
+});
+
+// PR #1502 review: THE shared recorder (pr.merge + poller) — reconcile, dedupe, serialize, fail closed.
+function memAudit() {
+  const rows: Array<Record<string, unknown>> = [];
+  return {
+    rows,
+    find: async (q: { pr_key: string }) => rows.filter((r) => r.pr_key === q.pr_key),
+    insert: async (r: Record<string, unknown>) => {
+      rows.push(r);
+    },
+  };
+}
+const SCOPED = { kind: "scoped" as const, from: "a".repeat(40), head: "b".repeat(40), files: ["x.ts"] };
+
+test("#1502 review: recordRebaseDecision posts once, then dedupes on the audit row", async () => {
+  const audit = memAudit();
+  const posts: string[] = [];
+  const deps = { audit, listComments: async () => posts, post: async (b: string) => void posts.push(b), now: "t" };
+  assertEquals(await recordRebaseDecision("o/r#1", SCOPED, deps), true);
+  assertEquals(await recordRebaseDecision("o/r#1", SCOPED, deps), true);
+  assertEquals(posts.length, 1);
+  assertEquals(audit.rows.length, 1);
+});
+
+test("#1502 review: recordRebaseDecision reconciles a comment posted before a failed insert (no duplicate)", async () => {
+  const audit = memAudit();
+  const posts: string[] = [];
+  let failInsert = true;
+  const deps = {
+    audit: { find: audit.find, insert: async (r: Record<string, unknown>) => (failInsert ? Promise.reject(new Error("db")) : audit.insert(r)) },
+    listComments: async () => posts,
+    post: async (b: string) => void posts.push(b),
+    now: "t",
+  };
+  assertEquals(await recordRebaseDecision("o/r#2", SCOPED, deps), false);
+  failInsert = false;
+  assertEquals(await recordRebaseDecision("o/r#2", SCOPED, deps), true);
+  assertEquals(posts.length, 1);
+  assertEquals(audit.rows.length, 1);
+});
+
+test("#1502 review: concurrent recorders for one PR are serialized — one post", async () => {
+  const audit = memAudit();
+  const posts: string[] = [];
+  const deps = {
+    audit,
+    listComments: async () => [...posts],
+    post: async (b: string) => {
+      await new Promise((r) => setTimeout(r, 10));
+      posts.push(b);
+    },
+    now: "t",
+  };
+  const res = await Promise.all([recordRebaseDecision("o/r#3", SCOPED, deps), recordRebaseDecision("o/r#3", SCOPED, deps)]);
+  assertEquals(res, [true, true]);
+  assertEquals(posts.length, 1);
+  assertEquals(audit.rows.length, 1);
+});
+
+test("#1502 review: recordRebaseDecision fails closed on an unreadable comment list or failed post", async () => {
+  const audit = memAudit();
+  const posts: string[] = [];
+  assertEquals(await recordRebaseDecision("o/r#4", SCOPED, { audit, listComments: async () => null, post: async (b) => void posts.push(b), now: "t" }), false);
+  assertEquals(await recordRebaseDecision("o/r#4", SCOPED, { audit, listComments: async () => [], post: async () => Promise.reject(new Error("500")), now: "t" }), false);
+  assertEquals(posts.length, 0);
+  assertEquals(audit.rows.length, 0);
 });
