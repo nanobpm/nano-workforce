@@ -12,6 +12,7 @@ import { REVIEW_WAIT_MAX_EXTENSIONS, reviewTimeoutExtension } from "./reviewWait
 import { consumeReview, reconcileReviewTimeout, type ReviewTimeoutReads, selectFreshReview } from "./service.ts";
 import { reviewCasOpen } from "../test/reviewCas.ts";
 import { makeHandler } from "../workers/review-timeout-reconcile/worker.ts";
+import { deployConvergenceLoop } from "../test/claimStub.ts";
 
 const MODEL = readFileSync("resources/processes/convergence-loop.bpmn", "utf8");
 type Output = Record<string, unknown>;
@@ -47,7 +48,7 @@ after(async () => {
 async function boot(reconcile: (n: number) => Output) {
   const engine = await createWasmEngineClient();
   engines.push(engine);
-  await engine.deployResources([{ name: "convergence-loop.bpmn", content: MODEL, contentType: "text/xml" }]);
+  await deployConvergenceLoop(engine, MODEL);
   const calls: Record<string, number> = {};
   const all: Record<string, Output> = { ...RESPONSES };
   for (const jobType of [...Object.keys(all), "pr.review-timeout-reconcile"]) {

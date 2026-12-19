@@ -219,6 +219,8 @@ import { trialMergeAudits } from "./trialMerge.ts";
 import { deleteUnmanagedRows, identityOf, scanUnmanagedPrs, type TrackedIndex } from "./unmanagedPrs.ts";
 import {
   buildUserTaskRow,
+  CLAIM_LOCK_ESCALATION_ELEMENT,
+  claimLockEscalationQuestion,
   HUMAN_ESCALATION_ELEMENT,
   LOCK_DRAIN_ESCALATION_ELEMENT,
   latestFeatureEscalationQuestion,
@@ -7897,6 +7899,7 @@ export async function pollUserTasks(
     [READINESS_ESCALATION_PF_ELEMENT]: "feature",
     [READINESS_ESCALATION_ELEMENT]: "plan",
     [LOCK_DRAIN_ESCALATION_ELEMENT]: "feature",
+    [CLAIM_LOCK_ESCALATION_ELEMENT]: "feature",
     [PR_WAIT_ANSWER_ELEMENT]: "pr",
     [PR_WAIT_MERGE_ANSWER_ELEMENT]: "pr",
     [PR_MERGE_APPROVAL_ELEMENT]: "pr",
@@ -7945,6 +7948,24 @@ export async function pollUserTasks(
     if (rec.prKey === null) return undefined;
     recoveredEscalationIdByInstance.set(processInstanceKey, rec.escalationId);
     return prSubjectByPrKey.get(rec.prKey) ?? { type: "pr", key: rec.prKey, title: null, url: null };
+  };
+
+  // Issue #1349: the claim lock warning reads its subjects/holders off the claim child instance.
+  const claimQuestionFromInstanceVars = async (processInstanceKey: string): Promise<string> => {
+    const vals: Record<string, string | null> = { repo: null, claimSubjects: null, claimHolders: null };
+    if (typeof engine.searchVariables === "function" && processInstanceKey) {
+      try {
+        for (const name of Object.keys(vals)) {
+          for (const row of await engine.searchVariables({ processInstanceKey, scopeKey: processInstanceKey, name })) {
+            const v: unknown = JSON.parse(row.value);
+            if (row.name === name && typeof v === "string") vals[name] = v;
+          }
+        }
+      } catch (err) {
+        console.error(`[poller] claim question (${processInstanceKey}): ${err}`);
+      }
+    }
+    return claimLockEscalationQuestion(vals.claimSubjects, vals.claimHolders, vals.repo);
   };
 
   // The SINGLE enrichment derivation both discovery paths feed: resolve one open escalation task (by
@@ -8033,6 +8054,10 @@ export async function pollUserTasks(
         break;
       case LOCK_DRAIN_ESCALATION_ELEMENT:
         question = lockDrainEscalationQuestion(subj?.key?.match(/^([^/#\s]+\/[^/#\s]+)#/)?.[1] ?? null);
+        break;
+      case CLAIM_LOCK_ESCALATION_ELEMENT:
+        // The claim child instance carries the locked subjects/holders `claim.acquire` returned.
+        question = await claimQuestionFromInstanceVars(processInstanceKey);
         break;
       case ISSUE_LABELLING_REVIEW_ELEMENT:
         // The low-confidence proposals this triage instance parked, read from the decision ledger.

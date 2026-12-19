@@ -39,6 +39,7 @@
 
 import type { AppApi } from "@nanobpm/urban";
 import { cancelInstanceReconciling } from "@nanobpm/urban";
+import { releaseClaimsForProcess } from "../app/claim.ts";
 import { engineBackedBindings, resolveTrackedInstance } from "../app/instanceTracking.ts";
 import { releaseRepoLocksConfirmed } from "../app/repoLockStore.ts";
 import { commitRunCancellation, recordRunCancellation, removeRunCancellation } from "../app/runTerminal.ts";
@@ -288,6 +289,14 @@ export async function cancelTrackedRun(
       // A cancelled run never reaches its process's `lock-release`: free its repo lock here (issue #1315)
       // and grant the next waiter. NOT best-effort (PR #1330 review): the release is retried and then
       // CONFIRMED by re-reading repo_locks; a cancel that cannot confirm it is a 502, never a success.
+      // A cancelled run never reaches its process's `claim.release`: drop the GitHub assignments nwf added
+      // for it (issue #1349; only ours, from the `issue_claims` ledger). Best-effort — a failed unassign
+      // leaves a stale assignee a human can clear, never a live run.
+      try {
+        await releaseClaimsForProcess(app.data, processInstanceKey);
+      } catch (err) {
+        app.log.warn("cancelInstance: could not release the run's issue/PR claim", { processInstanceKey, error: String(err) });
+      }
       const lock = await releaseRepoLocksConfirmed(app.data, app.engine, processInstanceKey);
       if (!lock.confirmed) {
         app.log.warn("cancelInstance: could not release the run's repo lock", { processInstanceKey, error: lock.error });

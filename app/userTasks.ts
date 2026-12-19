@@ -150,6 +150,21 @@ export function lockDrainEscalationQuestion(repo?: string | null): string {
   return `This run timed out waiting for the repo lock on ${r}: another run still holds it or is ahead in the queue. Keep waiting, or abandon the run.`;
 }
 
+/** The cross-instance claim's lock-warning user task (issue #1349, `resources/processes/claim.bpmn`):
+ *  the run's issue (or PR) is assigned ONLY to other logins — another nwf instance or a person holds
+ *  it. A human decides: take over (add us as an assignee and continue), wait (re-check on a timer,
+ *  continuing once it is unassigned), or cancel (end the run). HUMAN-only — taking over another
+ *  instance's claim is exactly the call an agent must never make. */
+export const CLAIM_LOCK_ESCALATION_ELEMENT = "claim-lock-escalation";
+
+/** Pure: the question line for a {@link CLAIM_LOCK_ESCALATION_ELEMENT} task. */
+export function claimLockEscalationQuestion(subjects?: string | null, holders?: string | null, repo?: string | null): string {
+  const r = typeof repo === "string" && repo.trim() ? `${repo.trim()} ` : "";
+  const s = typeof subjects === "string" && subjects.trim() ? subjects.trim() : "this run's issue";
+  const h = typeof holders === "string" && holders.trim() ? holders.trim() : "another login";
+  return `Claim conflict: ${r}${s} is assigned to ${h}, not this nwf instance — another instance or a person may be working on it. Take over (add us as an assignee), wait for it to be unassigned, or cancel the run.`;
+}
+
 /** One row per currently-open native user-task escalation, denormalised for the Tasks page. Keyed on
  *  the completable `user_task_key` (a task is open at most once). Present iff the engine reports the
  *  task open; `pollUserTasks` deletes it once the task is gone. */
@@ -268,6 +283,7 @@ export const USER_TASK_KIND_LABELS: Readonly<Record<string, string>> = {
   [READINESS_ESCALATION_PF_ELEMENT]: "Upstream readiness stalled",
   [READINESS_ESCALATION_ELEMENT]: "Readiness escalation",
   [LOCK_DRAIN_ESCALATION_ELEMENT]: "Repo lock wait timed out",
+  [CLAIM_LOCK_ESCALATION_ELEMENT]: "Claimed elsewhere",
   [DELIVERY_HUMAN_ELEMENT]: "Delivery: human step",
   [ACP_PERMISSION_ELEMENT]: "Agent permission",
   // Informational operator summary of a friction sweep (issue #1073) — acknowledge-only, auto-closed

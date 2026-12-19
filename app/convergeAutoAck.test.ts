@@ -19,6 +19,7 @@ import { after, test } from "node:test";
 import { assert } from "#test-assert";
 import { readFileSync } from "node:fs";
 import { assertThatInstance, byProcessId, createWasmEngineClient, type WasmEngineClient } from "@nanobpm/urban-testkit";
+import { deployConvergenceLoop } from "../test/claimStub.ts";
 
 const MODEL = readFileSync("resources/processes/convergence-loop.bpmn", "utf8");
 
@@ -84,7 +85,7 @@ async function startLoop(opts: {
   vars?: Record<string, unknown>;
 } = {}): Promise<WasmEngineClient> {
   const engine = await createWasmEngineClient();
-  await engine.deployResources([{ name: "convergence-loop.bpmn", content: MODEL, contentType: "text/xml" }]);
+  await deployConvergenceLoop(engine, MODEL);
   const responses: Record<string, Responder | null> = { ...DEFAULT_RESPONSES, ...(opts.responses ?? {}) };
   for (const jobType of ALL_JOB_TYPES) {
     const responder = jobType in responses ? responses[jobType] : undefined;

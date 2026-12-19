@@ -10,6 +10,7 @@
 // ones worth keeping through the normal convergence door.
 
 import type { EngineClient } from "@nanobpm/urban";
+import { claimGithub, heldByOthers } from "./claim.ts";
 import { listOpenPrs, type OpenPrSummary } from "./github.ts";
 import { parsePr } from "./prParse.ts";
 import { isoDurationToMs } from "./reviewWait.ts";
@@ -62,6 +63,7 @@ export function classifyOrphans(
   rows: readonly TrackedRow[],
   linkedPrKeys: ReadonlySet<string> = new Set(),
   releasedPrKeys: ReadonlySet<string> = new Set(),
+  viewer: string | null = null,
 ): OrphanPr[] {
   // PR identity is case-insensitive (GitHub owner/repo names are): match releases/cancels on identityOf.
   const cancelled = new Set(rows.filter((r) => r.operator_cancelled === true).map((r) => identityOf(r.pr_key)));
@@ -71,6 +73,9 @@ export function classifyOrphans(
   for (const pr of open) {
     const prKey = `${repo}#${pr.number}`;
     if (!hasNwfMarker(pr) && !linkedPrKeys.has(prKey)) continue;
+    // Issue #1349: a PR assigned only to other logins is claimed by another nwf instance or a person —
+    // never adopted, with no hand-maintained exclusion list.
+    if (heldByOthers(pr.assignees ?? [], viewer)) continue;
     // Issue #1379: a deliberate removal (operator cancel, or a `leave:` answer) is released, not orphaned.
     if (released.has(identityOf(prKey)) || cancelled.has(identityOf(prKey))) continue;
     const status = byKey.get(prKey);
@@ -268,6 +273,8 @@ export interface OrphanSweepDeps {
    * lives on the issue thread rather than the PR body. */
   readLinkedPrKeys?: () => Promise<string[]>;
   now?: () => number;
+  /** Our GitHub login (issue #1349), so a PR assigned only to other logins is skipped. */
+  viewer?: () => Promise<string | null>;
 }
 
 let lastSweepAt = 0;
@@ -304,12 +311,24 @@ export async function pollOrphanPrSweep(
     ),
   ].sort();
   const orphans: OrphanPr[] = [];
+  let viewer: string | null | undefined;
+  const readViewer = async (): Promise<string | null> => {
+    try {
+      return await (deps.viewer ?? (() => claimGithub().viewer()))();
+    } catch {
+      return null;
+    }
+  };
   let incomplete = false;
   for (const repo of repos) {
     try {
       const open = await listOpen(repo, token);
       if (open === null) incomplete = true;
-      else orphans.push(...classifyOrphans(repo, open, rows, linked, released));
+      else {
+        // Our login is only needed when some open PR carries an assignee (issue #1349); resolve it once.
+        if (viewer === undefined && open.some((p) => (p.assignees ?? []).length > 0)) viewer = await readViewer();
+        orphans.push(...classifyOrphans(repo, open, rows, linked, released, viewer ?? null));
+      }
     } catch (err) {
       incomplete = true;
       console.error(`[poller] orphan-PR sweep ${repo}: ${err instanceof Error ? err.message : String(err)}`);

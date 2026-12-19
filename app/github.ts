@@ -4047,7 +4047,15 @@ export interface OpenPrSummary {
   headRef: string;
   body: string;
   createdAt: string;
+  /** The PR's assignee logins (issue #1349): a PR assigned only to another login is held by another nwf
+   *  instance or a person, so the orphan sweep leaves it alone. */
+  assignees?: string[];
 }
+
+const assigneeLogins = (a: unknown): string[] =>
+  Array.isArray(a)
+    ? a.flatMap((x: unknown) => (x !== null && typeof x === "object" && "login" in x && typeof x.login === "string" ? [x.login] : []))
+    : [];
 
 /** List EVERY OPEN pull request of a repo (head ref + body, for nwf-marker detection) — issue #1221's
  * orphan sweep. Paginates through all open PRs on both transports (an old orphan beyond a fixed cap
@@ -4073,7 +4081,7 @@ export async function listOpenPrs(
       "--state",
       "open",
       "--json",
-        "number,url,headRefName,body,createdAt",
+        "number,url,headRefName,body,createdAt,assignees",
         "--limit",
         // gh paginates internally up to this; effectively "all open PRs".
         "100000",
@@ -4081,13 +4089,14 @@ export async function listOpenPrs(
       { site: "github.list-open-prs", timeoutMs },
     );
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
-    const arr = JSON.parse(out) as { number?: number; url?: string; headRefName?: string; body?: string | null; createdAt?: string }[];
+    const arr = JSON.parse(out) as { number?: number; url?: string; headRefName?: string; body?: string | null; createdAt?: string; assignees?: unknown }[];
     return arr.map((p) => ({
       number: Number(p.number),
       url: p.url ?? "",
       headRef: p.headRefName ?? "",
       body: p.body ?? "",
       createdAt: p.createdAt ?? "",
+      assignees: assigneeLogins(p.assignees),
     }));
   }
   if (!token) return null;
@@ -4101,7 +4110,7 @@ export async function listOpenPrs(
     );
     if (!r.ok) throw await githubHttpErrorFrom(r);
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
-    const arr = (await r.json()) as { number?: number; html_url?: string; head?: { ref?: string }; body?: string | null; created_at?: string }[];
+    const arr = (await r.json()) as { number?: number; html_url?: string; head?: { ref?: string }; body?: string | null; created_at?: string; assignees?: unknown }[];
     for (const p of arr) {
       out.push({
         number: Number(p.number),
@@ -4109,6 +4118,7 @@ export async function listOpenPrs(
         headRef: p.head?.ref ?? "",
         body: p.body ?? "",
         createdAt: p.created_at ?? "",
+        assignees: assigneeLogins(p.assignees),
       });
     }
     if (arr.length < 100) break;

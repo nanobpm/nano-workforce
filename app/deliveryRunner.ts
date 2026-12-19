@@ -21,7 +21,7 @@ import { TRANSCRIPT_URL_BASE_VAR, transcriptUrlBaseFor } from "./agentic/transcr
 import { AGENT_SLA_TIMEOUT } from "./agentSla.ts";
 import { isPlausibleBranchName } from "./baseBranch.ts";
 import { isConvergeTarget } from "./convergeTargets.ts";
-import { deliveryNodeFacts, redactConnectorValue, resolveDeliveryFrom } from "./deliveryGraph.ts";
+import { closingIssueNumber, deliveryNodeFacts, redactConnectorValue, resolveDeliveryFrom } from "./deliveryGraph.ts";
 import { AGENT_QUEUE_WAIT_DEFAULT, AGENT_REPO_SPEC_HEADER, AGENT_SLA_CHECK_MAX_INTERVAL, AGENT_TERMINAL_SUCCESS_STATUSES, agentEnrollmentTarget, assertNever, compileDeliveryGraph, DELIVERY_GRAPH_PROCESS_ID, DELIVERY_NODE_DEFAULT_TIMEOUT, PR_RECONCILE_FIELDS, PR_RECONCILE_PLACEHOLDER, producerGuardFacts, redactFreeText, redactProbeTargetForDisplay, requiredEmitsByNodeId, skipNullableEmits } from "./deliveryGraphCompiler.ts";
 import { GENERIC_HUMAN_FORM, resolveHumanForm } from "./deliveryHuman.ts";
 import type { DeliveryLayoutInfo, LayoutWithFallbackOptions } from "./deliveryLayout.ts";
@@ -132,7 +132,7 @@ const EMPTY_REQUIRED_EMITS: ReadonlySet<string> = new Set<string>();
  * union mirrored by the compiler's `ioMappingLines` — the two must agree on field names (a drift here
  * silently seeds `null` into a node body), so both derive from the same node kinds. */
 type NodeInput =
-  | { jobType: string; appendPrompt: string; timeout: string; slaCheckEvery: string; queueWait: string; lock: AgentStepLock; enrollment?: { target: string; dedupeKey: string } }
+  | { jobType: string; appendPrompt: string; timeout: string; slaCheckEvery: string; queueWait: string; lock: AgentStepLock; claim: AgentStepClaim; enrollment?: { target: string; dedupeKey: string } }
   | { gateKey: string; probe: unknown; probeTimeout: string; probePollEvery: string; probePollEveryDefaulted: boolean }
   | { escalationSlaTimeout: string; escalationAssignee: string | null; prompt: string; nodeId: string; emits: DeliveryFact[] }
   | { target: string; dedupeKey: string | null; payload: Record<string, unknown> | null; timeout: string };
@@ -148,6 +148,16 @@ export interface AgentStepLock {
    * no holder until enrollment and let a queued exclusive run in. The graph's terminal reconciliation
    * (`pollDeliveryGraphPhase`) or the cancel door releases it instead. */
   holdToEnd: boolean;
+}
+
+/** The cross-instance claim an `agent` step takes before its work (issue #1349): the issue its prompt
+ * closes in the step's lock repository (null when it closes none, or the run is repoless — no claim),
+ * keyed in the claim ledger by the step's node-qualified run key. Read by the compiled claim scaffold
+ * from `nodeInputs.<el>.claim`. */
+export interface AgentStepClaim {
+  repo: string | null;
+  issue: number | null;
+  ownerKey: string;
 }
 
 /** Agent node ids that hand their output to a downstream converge connector (PR #1363 review) — the
@@ -214,6 +224,11 @@ export function holdToEndDeadlocks(
 /** The node-qualified repo-lock run key of a graph `agent` step (issue #1348) — the ONE derivation the
  * seed and the tests share. Scoped by the run key + element, so two steps of one graph hold separate
  * (shared) rows and never block each other. */
+export function agentStepClaim(prompt: string, repo: string | null, ownerKey: string): AgentStepClaim {
+  const issue = repo === null ? null : closingIssueNumber(prompt, repo);
+  return { repo: issue === null ? null : repo, issue, ownerKey };
+}
+
 export function agentStepLockRunKey(runKey: string, element: string): string {
   return `${runKey}:${element}:lock`;
 }
@@ -867,7 +882,7 @@ function buildNodeInput(
       const enrollmentTarget = agentEnrollmentTarget(node.agent);
       const enrollment = enrollmentTarget !== null ? { enrollment: { target: enrollmentTarget, dedupeKey: `${ctx.executionScope}:${ctx.element}:enrollment` } } : {};
       const agentTimeout = isoDuration(node.agent.timeout, ctx.nodeTimeout);
-      return { jobType: node.agent.jobType, appendPrompt: renderIdempotencyPreamble() + renderCiWaitContract() + basePrompt + renderEmitContract(emits) + renderProducerContract(requiredEmits, requiredEmits.filter((f) => ctx.skipNullable?.has(f.name) === true), emits.filter((f) => ctx.guardFacts?.has(f.name) === true && !ctx.requiredEmits.has(f.name))) + renderPushContract() + renderFrictionNotes() + renderPublicArtefactHygiene(), timeout: agentTimeout, slaCheckEvery: agentSlaCheckEvery(agentTimeout), queueWait: agentQueueWait(agentTimeout), lock: { repo: ctx.lockRepo ?? null, runKey: agentStepLockRunKey(ctx.runKey, ctx.element), holdToEnd: ctx.lockHoldToEnd === true }, ...enrollment };
+      return { jobType: node.agent.jobType, appendPrompt: renderIdempotencyPreamble() + renderCiWaitContract() + basePrompt + renderEmitContract(emits) + renderProducerContract(requiredEmits, requiredEmits.filter((f) => ctx.skipNullable?.has(f.name) === true), emits.filter((f) => ctx.guardFacts?.has(f.name) === true && !ctx.requiredEmits.has(f.name))) + renderPushContract() + renderFrictionNotes() + renderPublicArtefactHygiene(), timeout: agentTimeout, slaCheckEvery: agentSlaCheckEvery(agentTimeout), queueWait: agentQueueWait(agentTimeout), lock: { repo: ctx.lockRepo ?? null, runKey: agentStepLockRunKey(ctx.runKey, ctx.element), holdToEnd: ctx.lockHoldToEnd === true }, claim: agentStepClaim(basePrompt, ctx.lockRepo ?? null, agentStepLockRunKey(ctx.runKey, ctx.element)), ...enrollment };
     }
     case "wait": {
       const probe = parseProbe(node.wait, { allowLateBoundTarget: true });

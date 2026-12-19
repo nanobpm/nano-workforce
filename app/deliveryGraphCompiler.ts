@@ -2689,7 +2689,8 @@ function serviceBodyLines(
         `            <zeebe:output source="=false" target="${slaExpiredVar}" />`,
         "          </zeebe:ioMapping>",
         "        </bpmn:extensionElements>",
-        `        <bpmn:incoming>${el}_lk</bpmn:incoming>`,
+        `        <bpmn:incoming>${el}_clSkip</bpmn:incoming>`,
+        `        <bpmn:incoming>${el}_clHeld</bpmn:incoming>`,
         `        <bpmn:incoming>${el}_r1</bpmn:incoming>`,
         `        <bpmn:outgoing>${el}_a0</bpmn:outgoing>`,
         "      </bpmn:intermediateThrowEvent>",
@@ -2850,10 +2851,12 @@ function serviceBodyLines(
       hasEnrollment ? `${el}_e1` : `${el}_g0`,
       ...(hasEnrollment && timeoutResumable ? [] : [timeoutResumable ? `${esc}Vok` : `${esc}Rc`]),
       ...((hasEnrollment && contractResumable) || contractRecheck ? [] : [contractResumable ? `${contractEsc}Vok` : `${contractEsc}Rc`]),
+      `${el}_clCancel`,
     ]),
     ...agentLockAcquireLines(el, reservedFlagTargets),
+    ...agentClaimLines(el, reservedFlagTargets),
     flow(`${el}_i0`, `${el}_start`, `${el}_lock`),
-    flow(`${el}_lk`, `${el}_lock`, `${el}_slaArm`),
+    flow(`${el}_lk`, `${el}_lock`, `${el}_claimGw`),
     flow(`${el}_i1`, `${el}_work`, `${el}_cf`),
     flow(`${el}_wc`, `${el}_cf`, prReconcile ? `${el}_prg` : `${el}_gate`),
     `      <bpmn:sequenceFlow id="${el}_g0" name="contract met" sourceRef="${el}_gate" targetRef="${enrollTarget}"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${proceedCondition}</bpmn:conditionExpression></bpmn:sequenceFlow>`,
@@ -2977,6 +2980,60 @@ function agentLockAcquireLines(el: string, reservedTargets: readonly string[]): 
     `  ${flow(id("Signalled"), id("Msg"), id("Acquire"))}`,
     `  ${flow(id("Rechecked"), id("Recheck"), id("Acquire"))}`,
     "      </bpmn:subProcess>",
+  ];
+}
+
+/** The shared claim process (resources/processes/claim.bpmn) every claimant calls (issue #1349). */
+export const CLAIM_PROCESS_ID = "claim";
+
+/** FEEL: whether agent step `el` claims an issue — its runner-seeded `nodeInputs.<el>.claim.issue` is
+ * non-null (the step's prompt closes an issue in its repository). Guarded so a hand-seeded instance
+ * without the field simply skips the claim. */
+export function agentClaimNeededFeel(el: string): string {
+  const c = `nodeInputs.${el}.claim`;
+  return `=if (is defined(${c}) and ${c} != null and is defined(${c}.issue) and ${c}.issue != null) then true else false`;
+}
+
+/** Issue #1349: the cross-instance CLAIM after the repo lock (claim before work, never before the
+ * in-instance lock wait could strand an assignment): a step whose prompt closes an issue calls the
+ * shared `claim` process (assign us, or the lock-warning escalation: take over / wait / cancel). The
+ * human's "cancel" skips the work and ends the step through its lock release (`<el>_clCancel`); the
+ * step's emits stay unset, so the producer contract downstream decides. Entered by `<el>_lk`, left to
+ * `<el>_slaArm`, so a Retry (which re-enters at `<el>_slaArm`) does not re-claim. */
+function agentClaimLines(el: string, reservedTargets: readonly string[]): string[] {
+  const outcome = nodeControlVar(el, "claimOutcome", reservedTargets);
+  const c = `nodeInputs.${el}.claim`;
+  return [
+    `      <bpmn:exclusiveGateway id="${el}_claimGw" name="issue to claim?" default="${el}_clSkip">`,
+    `        <bpmn:incoming>${el}_lk</bpmn:incoming>`,
+    `        <bpmn:outgoing>${el}_clGo</bpmn:outgoing>`,
+    `        <bpmn:outgoing>${el}_clSkip</bpmn:outgoing>`,
+    "      </bpmn:exclusiveGateway>",
+    `      <bpmn:callActivity id="${el}_claim" name="Claim the issue (cross-instance)">`,
+    "        <bpmn:extensionElements>",
+    `          <zeebe:calledElement processId="${CLAIM_PROCESS_ID}" />`,
+    "          <zeebe:ioMapping>",
+    `            <zeebe:input ${attr("source", `=${c}.repo`)} target="repo" />`,
+    `            <zeebe:input ${attr("source", `=${c}.ownerKey`)} target="claimOwnerKey" />`,
+    `            <zeebe:input ${attr("source", `=${c}.issue`)} target="claimIssueNumber" />`,
+    '            <zeebe:input source="=null" target="claimPrNumber" />',
+    `            <zeebe:input ${attr("source", ESCALATION_ASSIGNEE_FEEL)} target="escalationAssignee" />`,
+    `            <zeebe:output source="=claimOutcome" target="${outcome}" />`,
+    "          </zeebe:ioMapping>",
+    "        </bpmn:extensionElements>",
+    `        <bpmn:incoming>${el}_clGo</bpmn:incoming>`,
+    `        <bpmn:outgoing>${el}_clDone</bpmn:outgoing>`,
+    "      </bpmn:callActivity>",
+    `      <bpmn:exclusiveGateway id="${el}_claimRes" name="claim cancelled?" default="${el}_clHeld">`,
+    `        <bpmn:incoming>${el}_clDone</bpmn:incoming>`,
+    `        <bpmn:outgoing>${el}_clHeld</bpmn:outgoing>`,
+    `        <bpmn:outgoing>${el}_clCancel</bpmn:outgoing>`,
+    "      </bpmn:exclusiveGateway>",
+    `      <bpmn:sequenceFlow id="${el}_clGo" name="claim" sourceRef="${el}_claimGw" targetRef="${el}_claim"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${escapeXmlText(agentClaimNeededFeel(el))}</bpmn:conditionExpression></bpmn:sequenceFlow>`,
+    `      <bpmn:sequenceFlow id="${el}_clSkip" name="no issue" sourceRef="${el}_claimGw" targetRef="${el}_slaArm" />`,
+    flow(`${el}_clDone`, `${el}_claim`, `${el}_claimRes`),
+    `      <bpmn:sequenceFlow id="${el}_clHeld" name="claimed" sourceRef="${el}_claimRes" targetRef="${el}_slaArm" />`,
+    `      <bpmn:sequenceFlow id="${el}_clCancel" name="cancelled" sourceRef="${el}_claimRes" targetRef="${agentLockReleaseEntry(el)}"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=${outcome} = "cancelled"</bpmn:conditionExpression></bpmn:sequenceFlow>`,
   ];
 }
 

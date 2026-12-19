@@ -709,6 +709,20 @@ function issueRefKey(ref: string | undefined): string | null {
   const parsed = parseIssue(cleaned);
   return parsed ? issueKey(parsed.repo, parsed.number) : null;
 }
+/** Issue #1349: the issue number an agent prompt CLOSES in `repo` (its first active numbered close
+ * target that is bare `#N` or qualified to `repo`), or `null` — the subject the compiled claim step
+ * assigns before the agent runs. Derived from the ONE closing grammar ({@link closingTargets}). */
+export function closingIssueNumber(prompt: string, repo: string | null): number | null {
+  const want = (repo ?? "").trim().toLowerCase();
+  for (const key of closingTargets(prompt).numbered) {
+    const i = key.lastIndexOf("#");
+    const r = key.slice(0, i);
+    const n = Number(key.slice(i + 1));
+    if (Number.isSafeInteger(n) && n > 0 && (r === "" || r === want)) return n;
+  }
+  return null;
+}
+
 function closingTargets(prompt: string): { numbered: string[]; pronoun: boolean } {
   const numbered: string[] = [];
   let pronoun = false;

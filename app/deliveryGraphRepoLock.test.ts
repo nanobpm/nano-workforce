@@ -196,7 +196,8 @@ test("issue #1348: the compiled agent step wires the canonical lock workers and 
   assert(bpmn.includes(`<bpmn:message id="${DELIVERY_LOCK_GRANTED_MESSAGE_ID}" name="${LOCK_GRANTED_MESSAGE}">`), "lock-granted message");
   assert(bpmn.includes(`type="${LOCK_ACQUIRE_JOB_TYPE}"`) && bpmn.includes(`type="${LOCK_RELEASE_JOB_TYPE}"`), "lock workers");
   assert(/<bpmn:sequenceFlow id="(\w+)_i0" sourceRef="\1_start" targetRef="\1_lock"/.test(bpmn), "entry acquires the lock first");
-  assert(/<bpmn:sequenceFlow id="(\w+)_lk" sourceRef="\1_lock" targetRef="\1_slaArm"/.test(bpmn), "then arms the work SLA");
+  assert(/<bpmn:sequenceFlow id="(\w+)_lk" sourceRef="\1_lock" targetRef="\1_claimGw"/.test(bpmn), "then claims the issue (#1349)");
+  assert(/<bpmn:sequenceFlow id="(\w+)_clSkip"[^>]*sourceRef="\1_claimGw" targetRef="\1_slaArm"/.test(bpmn), "then arms the work SLA");
   assert(/<bpmn:sequenceFlow id="(\w+)_ulDone" sourceRef="\1_unlock" targetRef="\1_end"/.test(bpmn), "release before end");
   // Every flow into the node end comes from the release gateway / release task — no path skips it.
   const intoEnd = [...bpmn.matchAll(/sourceRef="(\w+)" targetRef="n0_end"/g)].map((m) => m[1]);
@@ -435,5 +436,56 @@ test("PR #1363: an agent → converge connector handoff keeps the shared lock he
     assertEquals(step[0]?.state, "held", "the agent's shared hold survives its own end (handoff)");
     assertEquals((await acquireRepoLock(app.db, app.engine, { repo: REPO, runKey: "excl", mode: "exclusive" })).granted, false);
     assertEquals(rowOf(app, "excl")?.state, "queued", "an exclusive request cannot start during the handoff");
+  });
+});
+
+// ── Issue #1349: the cross-instance claim in the compiled scaffold ─────────────────────────────────
+
+test("issue #1349: a step whose prompt closes an issue seeds a claim; a non-closing or repoless step seeds none", async () => {
+  const closes = await prepareDeliveryGraph(oneStep("Deliver #42's full stated scope and open ONE PR that closes #42."), { repository: "o/r", baseBranch: "main", runKey: "rk" });
+  assert(closes.ok, "prepare");
+  assertEquals((closes.prepared.nodeInputs.n0 as { claim?: unknown }).claim, { repo: "o/r", issue: 42, ownerKey: "rk:n0:lock" });
+  const plain = await prepareDeliveryGraph(oneStep(), { repository: "o/r", baseBranch: "main", runKey: "rk" });
+  assert(plain.ok, "prepare");
+  assertEquals((plain.prepared.nodeInputs.n0 as { claim?: unknown }).claim, { repo: null, issue: null, ownerKey: "rk:n0:lock" });
+  const repoless = await prepareDeliveryGraph(oneStep("Deliver #42's full stated scope; closes #42."), { repoless: true, runKey: "rk" });
+  assert(repoless.ok, "prepare");
+  assertEquals((repoless.prepared.nodeInputs.n0 as { claim?: { issue: unknown } }).claim?.issue, null);
+});
+
+test("issue #1349: the compiled step calls the shared claim process; a cancel skips the work through the lock release", async () => {
+  const compiled = await compileDeliveryGraphSemantic(oneStep("Deliver #42's full stated scope; closes #42."));
+  assert(compiled.ok, "compile");
+  const bpmn = compiled.semanticBpmn;
+  assert(/<bpmn:callActivity id="n0_claim"[\s\S]*?processId="claim"/.test(bpmn), "calls the claim process");
+  assert(/<bpmn:sequenceFlow id="n0_clCancel"[^>]*sourceRef="n0_claimRes" targetRef="n0_unlockGw"/.test(bpmn), "cancel → lock release");
+  assert(/<bpmn:sequenceFlow id="n0_clHeld"[^>]*sourceRef="n0_claimRes" targetRef="n0_slaArm"/.test(bpmn), "claimed → work");
+});
+
+test("issue #1349: a graph agent step assigns the issue it closes before the agent runs", async () => {
+  await withApp(async (app) => {
+    const { setClaimGithubForTests } = await import("./claim.ts");
+    const assigned: number[] = [];
+    const restore = setClaimGithubForTests({
+      read: async (_r, t) => ({ viewer: "nwf-bot", subjects: [{ kind: "issue", number: Number(t.issueNumber), assignees: assigned.map(() => "nwf-bot") }] }),
+      assign: async (_r, n) => {
+        assigned.push(n);
+      },
+      unassign: async () => {},
+      viewer: async () => "nwf-bot",
+    });
+    try {
+      const seenAtRun: number[][] = [];
+      await app.engine.registerWorker("senior:feature", async () => {
+        seenAtRun.push([...assigned]);
+        return { status: "done" };
+      });
+      const run = await runDeliveryGraph(app.engine, oneStep("Deliver #42's full stated scope and open a PR that closes #42."), { repository: REPO, baseBranch: "main" });
+      assert(run.ok, `runDeliveryGraph failed: ${JSON.stringify(run)}`);
+      await app.engine.drain();
+      assertEquals(seenAtRun, [[42]], "the claim lands before the agent job");
+    } finally {
+      restore();
+    }
   });
 });

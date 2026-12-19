@@ -23,9 +23,14 @@ export const READINESS_ABANDONED_LABEL = "upstream never ready (abandoned)";
  *  (feature.bpmn `lock-drain-escalation`, issue #1318). */
 export const LOCK_ABANDONED_LABEL = "repo lock never drained (abandoned)";
 
-/** The label for an abandon edge's `abandonReason` (`"lock"` from the lock-drain edge; absent on the
- *  readiness edge). */
+/** The `delivery_label` a run carries when a human cancels it at the claim lock warning: its issue is
+ *  assigned to another nwf instance or person (feature.bpmn `claim` → claim.bpmn, issue #1349). */
+export const CLAIM_CANCELLED_LABEL = "claimed elsewhere (cancelled)";
+
+/** The label for an abandon edge's `abandonReason` (`"lock"` from the lock-drain edge, `"claim"` from the
+ *  claim-cancel edge; absent on the readiness edge). */
 export function abandonedLabelFor(reason: string | null | undefined): string {
+  if (reason === "claim") return CLAIM_CANCELLED_LABEL;
   return reason === "lock" ? LOCK_ABANDONED_LABEL : READINESS_ABANDONED_LABEL;
 }
 

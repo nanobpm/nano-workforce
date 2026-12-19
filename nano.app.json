@@ -327,6 +327,14 @@
       "handler": "workers/lock-release/worker.ts"
     },
     {
+      "taskType": "claim.acquire",
+      "handler": "workers/claim-acquire/worker.ts"
+    },
+    {
+      "taskType": "claim.release",
+      "handler": "workers/claim-release/worker.ts"
+    },
+    {
       "taskType": "pr.record-feature-implementing",
       "handler": "workers/record-feature-implementing/worker.ts"
     },

@@ -11,6 +11,7 @@ import { assertThatInstance, byProcessId, createWasmEngineClient, type WasmEngin
 import { ESCALATION_TASK_ELEMENTS, HUMAN_COMPLETABLE_ELEMENTS, validateEscalationVariables } from "./agentCompletion.ts";
 import { PR_MERGE_APPROVAL_ELEMENT } from "./userTasks.ts";
 import { inboxContext, prefilledKeys } from "../test/inboxContext.ts";
+import { deployConvergenceLoop } from "../test/claimStub.ts";
 
 const MODEL = readFileSync("resources/processes/convergence-loop.bpmn", "utf8");
 
@@ -24,7 +25,7 @@ after(async () => {
 async function boot(vars: Record<string, unknown>, held: string[] = []) {
   const engine = await createWasmEngineClient();
   engines.push(engine);
-  await engine.deployResources([{ name: "convergence-loop.bpmn", content: MODEL, contentType: "text/xml" }]);
+  await deployConvergenceLoop(engine, MODEL);
   const answers: unknown[] = [];
   const workers: Record<string, (v: Record<string, unknown>) => Record<string, unknown>> = {
     "senior:pr-review": (v) => {

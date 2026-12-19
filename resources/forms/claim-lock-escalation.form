@@ -1,0 +1,30 @@
+{
+  "id": "claim-lock-escalation",
+  "schemaVersion": 18,
+  "type": "default",
+  "components": [
+    {
+      "type": "text",
+      "text": "This run's issue (or pull request) is assigned only to other GitHub logins: another nwf instance or a person has claimed it. No agent work starts until you decide.",
+      "label": "Claimed elsewhere"
+    },
+    {
+      "type": "select",
+      "key": "resolution",
+      "label": "Resolution",
+      "values": [
+        { "label": "Take over — add this instance as an assignee and continue", "value": "take-over" },
+        { "label": "Wait — re-check until it is unassigned, then continue", "value": "wait" },
+        { "label": "Cancel — end this run", "value": "cancel" }
+      ],
+      "validate": {
+        "required": true
+      }
+    },
+    {
+      "type": "textarea",
+      "key": "answer",
+      "label": "Notes for the operator"
+    }
+  ]
+}

@@ -55,7 +55,13 @@ for (const file of ["feature.bpmn", "plan-fanout.bpmn"]) {
     const [src] = into("EndLockAbandoned");
     const task = new RegExp(`<bpmn:serviceTask id="${src}"[^>]*>\\s*<bpmn:extensionElements>\\s*<zeebe:taskDefinition type="([^"]+)"`).exec(proc);
     assert.equal(task?.[1], recorder);
-    assert.deepEqual(into(src ?? ""), ["lock-release-abandoned"]);
+    // feature.bpmn also drops the run's GitHub claim (issue #1349) between the lock release and the record.
+    if (file === "feature.bpmn") {
+      assert.deepEqual(into(src ?? ""), ["claim-release-abandoned"]);
+      assert.deepEqual(into("claim-release-abandoned"), ["lock-release-abandoned"]);
+    } else {
+      assert.deepEqual(into(src ?? ""), ["lock-release-abandoned"]);
+    }
   });
 }
 

@@ -320,3 +320,26 @@ test("#1379 PR identity is case-insensitive across release storage, matching, an
   assert.deepEqual(await store.releasedPrKeys(), []);
 });
 
+
+test("#1349 classifyOrphans: a PR assigned only to other logins is held elsewhere, never an orphan", () => {
+  const open = [pr(1, { assignees: ["other-instance"] }), pr(2, { assignees: ["nwf-bot", "alice"] }), pr(3, { assignees: [] })];
+  assert.deepEqual(
+    classifyOrphans("o/r", open, [], new Set(), new Set(), "nwf-bot").map((o) => o.prKey),
+    ["o/r#2", "o/r#3"],
+  );
+});
+
+test("#1349 pollOrphanPrSweep: resolves our login once, only when an open PR carries an assignee", async () => {
+  resetOrphanSweepState();
+  let viewerCalls = 0;
+  const created: unknown[] = [];
+  // biome-ignore lint/suspicious/noExplicitAny: minimal engine double
+  const engine: any = { createInstance: async (r: unknown) => (created.push(r), { processInstanceKey: "1" }) };
+  const store = { hasFingerprint: async () => false, record: async () => {} };
+  const got = await pollOrphanPrSweep(async () => [{ pr_key: "o/r#9", derived_status: "abandoned" }], engine, store, "", "PT24H", {
+    listOpen: async () => [pr(8, { assignees: ["someone-else"] }), pr(9, { assignees: [] })],
+    viewer: async () => (viewerCalls++, "nwf-bot"),
+  });
+  assert.deepEqual(got?.map((o) => o.prKey), ["o/r#9"]);
+  assert.equal(viewerCalls, 1);
+});
