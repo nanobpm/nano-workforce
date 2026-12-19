@@ -107,6 +107,23 @@ test("status transition on reread: replace keeps the newer copy, keep-first the 
   assertEquals(kept.items[0]?.status, "PENDING");
 });
 
+test("replace charges the size delta: a larger replacement past the byte budget stops with budget", async () => {
+  const small = it("a", undefined, "PENDING");
+  const large = { ...it("a", undefined, "COMMITTED"), ts: "x".repeat(500) };
+  const pages = [[small], [large]];
+  const smallSize = Buffer.byteLength(JSON.stringify(small), "utf8");
+  const largeSize = Buffer.byteLength(JSON.stringify(large), "utf8");
+  const tight = readBudget({ bytes: smallSize + 10 });
+  const r = await readPaged({ fetchPage: scripted(pages).fetchPage, key: (x) => x.id, budget: tight, onDuplicate: "replace" });
+  assertEquals(r.stop, "budget");
+  assertEquals(r.resumeAfter, "1");
+  assert(tight.exhausted);
+  const fits = await readPaged({ fetchPage: scripted(pages).fetchPage, key: (x) => x.id, budget: readBudget({ bytes: largeSize + 10 }), onDuplicate: "replace" });
+  assertEquals(fits.stop, "complete");
+  assertEquals(fits.items[0]?.status, "COMMITTED");
+  assertEquals(fits.bytes, largeSize);
+});
+
 test("classify stop ends the read after the current page", async () => {
   const src = scripted([[it("a"), it("x"), it("b")], [it("c")]]);
   const r = await readPaged({ fetchPage: src.fetchPage, key: (x) => x.id, budget: big(), classify: (x) => (x.id === "x" ? "stop" : "keep") });

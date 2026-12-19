@@ -60,7 +60,8 @@ export interface PagedReadOptions<T> {
   /** Keys already held by the caller (skipped and not charged). */
   seen?: ReadonlySet<string>;
   /** On a repeated key: keep the first copy (default) or replace it with the newer one (e.g. a record
-   *  that moved PENDING → COMMITTED between pages). Duplicates are never charged against the budget. */
+   *  that moved PENDING → COMMITTED between pages). `keep-first` duplicates are never charged; a `replace` in `item` charge mode
+   *  charges the size delta (new − old), stopping with `budget` when the growth no longer fits. */
   onDuplicate?: "keep-first" | "replace";
   /** Capture a page-fetch failure as a partial read instead of throwing (default: throw). */
   captureErrors?: boolean;
@@ -129,7 +130,19 @@ export async function readPaged<T>(opts: PagedReadOptions<T>): Promise<PagedRead
       const k = key(item);
       if (seen.has(k)) continue;
       if (byKey.has(k)) {
-        if (opts.onDuplicate === "replace") byKey.set(k, item);
+        if (opts.onDuplicate !== "replace") continue;
+        if (!pageMode) {
+          const prev = byKey.get(k);
+          const delta = sizeOf(item) - (prev === undefined ? 0 : sizeOf(prev));
+          if (delta > budget.remainingBytes) {
+            budget.remainingBytes = 0;
+            budget.exhausted = true;
+            return done("budget", after);
+          }
+          budget.remainingBytes -= delta;
+          bytes += delta;
+        }
+        byKey.set(k, item);
         continue;
       }
       if (pageMode) {
