@@ -70,3 +70,52 @@ export async function readinessCorrelationKey(data: DataLayer, prKey: string): P
  * (#1593 review). */
 export const WAIT_KEY_HELD_SQL = `((? = "pull_requests"."pr_key" AND NOT EXISTS (SELECT 1 FROM "readiness_waits" w WHERE w."pr_key" = "pull_requests"."pr_key"))
   OR EXISTS (SELECT 1 FROM "readiness_waits" w WHERE w."pr_key" = "pull_requests"."pr_key" AND w."wait_key" = ?))`;
+
+/** Who a fenced transition must still find owning the PR row (#1593 review). `owner` is the run's
+ * process-instance key. Lenient (default) mirrors the workers' ownership fence: it fails open when
+ * either side is absent. `strict` requires an exact match (`null` = still ownerless). `status`, when
+ * set, additionally requires the row to still be at that stage. */
+export interface WaitTransitionFence {
+  owner: string | null;
+  strict?: boolean;
+  status?: string;
+}
+
+/** ONE atomic, owner-fenced transition of a PR row together with its readiness wait (#1593 review).
+ * Checking ownership, then arming/clearing the key, then parking as separate writes let a stale job
+ * (or the merge handoff) that passed its check before a cancel/resubmit overwrite or delete the
+ * REPLACEMENT run's armed key, so publishers missed the replacement's subscription. Here the row
+ * write is conditional on the fence and the key write happens in the SAME transaction only when the
+ * fence held. `wait`: a key to arm, `""` to clear the PR's wait, `undefined` to leave it untouched.
+ * Returns whether the fence held (i.e. anything was written). */
+export async function transitionWithReadinessWait(
+  data: DataLayer,
+  prKey: string,
+  fence: WaitTransitionFence,
+  wait: string | undefined,
+  row: Readonly<Record<string, string | number | null>>,
+): Promise<boolean> {
+  const cols = Object.keys(row);
+  if (cols.length === 0) throw new Error("transitionWithReadinessWait: empty row update");
+  for (const c of cols) if (!/^[a-z_][a-z0-9_]*$/.test(c)) throw new Error(`transitionWithReadinessWait: bad column ${c}`);
+  const set = cols.map((c) => `"${c}" = ?`).join(", ");
+  const ownerSql = fence.strict
+    ? `(("process_key" IS NULL AND ? IS NULL) OR CAST("process_key" AS TEXT) = ?)`
+    : `(? IS NULL OR "process_key" IS NULL OR CAST("process_key" AS TEXT) = ?)`;
+  const statusSql = fence.status !== undefined ? ` AND "status" = ?` : "";
+  const params: (string | number | null)[] = [...cols.map((c) => row[c] ?? null), prKey, fence.owner, fence.owner];
+  if (fence.status !== undefined) params.push(fence.status);
+  const armed_at = new Date().toISOString();
+  return serialTx(data.open(), async (q) => {
+    const res = await q.exec(`UPDATE "pull_requests" SET ${set} WHERE "pr_key" = ? AND ${ownerSql}${statusSql}`, params);
+    if (res.changed === 0) return false;
+    if (wait === "") await q.exec(`DELETE FROM "readiness_waits" WHERE "pr_key" = ?`, [prKey]);
+    else if (wait !== undefined)
+      await q.exec(
+        `INSERT INTO "readiness_waits" ("pr_key", "wait_key", "armed_at") VALUES (?, ?, ?)
+         ON CONFLICT("pr_key") DO UPDATE SET "wait_key" = excluded."wait_key", "armed_at" = excluded."armed_at"`,
+        [prKey, wait, armed_at],
+      );
+    return true;
+  });
+}

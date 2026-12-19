@@ -30,7 +30,7 @@ import {
 } from "../../app/github.ts";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { processInstanceActive } from "../../app/instanceLiveness.ts";
-import { armReadinessWait, readinessWaitKeyFor } from "../../app/readinessWait.ts";
+import { readinessWaitKeyFor, transitionWithReadinessWait } from "../../app/readinessWait.ts";
 import { CHURN_WINDOW, type ChurnRound, detectChurn } from "../../app/roundChurn.ts";
 import {
   agentInstanceRan,
@@ -441,10 +441,10 @@ export function makeHandler(deps: {
       if (superseded) {
         return out;
       }
-      // Arm the wait BEFORE parking the row, so the poller never sees a parked row without its key.
-      // Arm BEFORE parking the row, so the poller never samples a parked row without its key.
-      if (waitKey !== "") await armReadinessWait(app.data, prKey, waitKey);
-      await prs.update(prKey, {
+      // Park the row AND arm its wait in ONE owner-fenced transaction (#1593 review): a cancel/resubmit
+      // that replaced the owner after the check above must never have its armed key overwritten by
+      // this stale job — the fence re-checks ownership atomically with both writes.
+      const parked = await transitionWithReadinessWait(app.data, prKey, { owner: job.processInstanceKey != null ? String(job.processInstanceKey) : null }, waitKey !== "" ? waitKey : undefined, {
         // Only overwrite the baseline when we actually read a head, so a null (unreadable) head
         // never clobbers a good `last_round_head`.
         ...(opts.head ? { last_round_head: opts.head } : {}),
@@ -465,6 +465,7 @@ export function makeHandler(deps: {
         ...(jobKey ? { last_progress_job_key: jobKey, last_progress_result: JSON.stringify(out) } : {}),
         updated_at: ts,
       });
+      if (!parked) return out;
       // Issue #846: the park is the point where the first-push adversarial pass is done (clean or out
       // of passes) and the poller starts soliciting Copilot — un-draft the implement agent's
       // first-push draft now. Best-effort: a failure never blocks the park.
