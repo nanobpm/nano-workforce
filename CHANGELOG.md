@@ -1,3 +1,9 @@
+## [0.298.1](https://github.com/nanobpm/nano-workforce/compare/v0.298.0...v0.298.1) (2026-12-19)
+
+### Performance Improvements
+
+* **repo-lock:** scan tracking history once per poll pass per repo ([#1620](https://github.com/nanobpm/nano-workforce/issues/1620)) ([fb0cb4e](https://github.com/nanobpm/nano-workforce/commit/fb0cb4e6860efef97cace37ba41c632535050816)), closes [#1540](https://github.com/nanobpm/nano-workforce/issues/1540)
+
 ## [0.298.0](https://github.com/nanobpm/nano-workforce/compare/v0.297.1...v0.298.0) (2026-12-19)
 
 ### Features
