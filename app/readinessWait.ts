@@ -87,7 +87,12 @@ export interface WaitTransitionFence {
   strict?: boolean;
   status?: string;
   /** Delivery-generation fence (#1593 review): this delivery's own job key. Engine job keys grow
-   * monotonically, so the key itself IS the delivery's generation — bound to the job, never to
+   * monotonically: the engine composes a key as `partition << 51 | local`, mints by incrementing
+   * `local` only, and on restart/snapshot replay reseeds `local` to the MAX key already journalled
+   * (`Event::advance_allocator`), so it never reissues or rewinds a key; a redelivered job keeps its
+   * key. Every key compared here belongs to ONE convergence run (one process instance, so one
+   * partition): a resubmitted run resets `last_progress_job_key` to NULL (`app/service.ts`), so no
+   * cross-run or cross-partition comparison arises. The key itself IS the delivery's generation — bound to the job, never to
    * whatever stamp a (possibly delayed) delivery happened to read first. The write holds only while
    * the row's `last_progress_job_key` is unset or strictly OLDER than this job ({@link STAMP_FENCE_SQL}):
    * an older delivery resuming after a newer job parked is fenced out. A duplicate delivery of the
