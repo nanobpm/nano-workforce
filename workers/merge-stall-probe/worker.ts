@@ -23,7 +23,7 @@ import { DEFAULT_CHECKS_PENDING_TIMEOUT } from "../../app/mergeableWait.ts";
 import { replayableSkewRoute, routedRow } from "../../app/mergeGroupSkew.ts";
 import { loadMergeProtocolChecked, type MergeProtocol } from "../../app/mergeProtocol.ts";
 import { isoDurationToMs } from "../../app/reviewWait.ts";
-import { freshHeadRunExhaustedFor, type PullRequest, parkForNoHeadRunEscalation, replaysNoHeadRunVerdict } from "../../app/service.ts";
+import { freshHeadRunExhaustedFor, freshHeadRunNudgeInFlight, type PullRequest, parkForNoHeadRunEscalation, replaysNoHeadRunVerdict } from "../../app/service.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
 // Input typed off the model data envelope (`MergeStallProbeIn` in merge-loop.bpmn) — ADR 0040.
@@ -268,7 +268,14 @@ export function makeHandler(deps: StallProbeDeps): AppJobHandler<In, Out> {
   if ((mergeState === "waiting" || mergeState === "draft") && protocol && deps.readPrRow) {
     const prKey = String(job.variables.prKey ?? "");
     const row = prKey ? await deps.readPrRow(app.data, prKey).catch(() => null) : null;
-    if (row && freshHeadRunExhaustedFor(protocol, mergeState, st, row, deps.now())) {
+    if (row && mergeState === "draft" && freshHeadRunNudgeInFlight(row, st.headRefOid ?? null, deps.now())) {
+      // PR #1307 review: a same-head nudge is still mid-toggle (draft between `ready --undo` and ready
+      // restoration). That draft is transient, not a verdict: hold (bounded by the stale-claim ceiling)
+      // and let the next probe re-read GitHub after the nudge completes.
+      app.log.info("merge-stall-probe: fresh-head-run nudge in flight — holding instead of a draft verdict", { prKey, head: st.headRefOid });
+      mergeState = "waiting";
+      updatePending = true;
+    } else if (row && freshHeadRunExhaustedFor(protocol, mergeState, st, row, deps.now())) {
       // One CAS write parks the row non-pollable and resets the budget together, so no concurrent
       // poll can start another destructive nudge before `pr.persist-escalation` lands. Only route the
       // escalation when WE won the park; a row that already left `waiting_merge` was handled elsewhere.

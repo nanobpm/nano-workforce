@@ -4341,6 +4341,21 @@ export function freshHeadRunRetryGate(
   return "exhausted";
 }
 
+/** Is a fresh-head-run nudge for `head` claimed but not yet durably completed (PR #1307 review)? A
+ * same-head claim with no recorded completion, younger than {@link FRESH_HEAD_RUN_STALE_CLAIM_MS}, means
+ * a mark-ready/reopen toggle may be mid-flight (e.g. between `ready --undo` and ready restoration), so
+ * an observed `draft` is transient — not a verdict. Pure. */
+export function freshHeadRunNudgeInFlight(
+  pr: Pick<PullRequest, "fresh_head_run_head" | "fresh_head_run_at" | "fresh_head_run_done_at">,
+  head: string | null,
+  nowMs: number,
+): boolean {
+  if (!head || pr.fresh_head_run_head !== head) return false;
+  const last = Date.parse(String(pr.fresh_head_run_at ?? ""));
+  if (!Number.isFinite(last)) return false;
+  return !freshHeadRunNudgeDone(pr, last) && nowMs - last < FRESH_HEAD_RUN_STALE_CLAIM_MS;
+}
+
 /** Crash-recovery ceiling for a fresh-head-run claim that never recorded completion (its process died
  * mid-nudge): well above a live nudge's worst case (each GitHub call is bounded by `NUDGE_GH_TIMEOUT_MS`),
  * and — added to the retry schedule — still inside the mergeable-wait timer (guarded by a test). */

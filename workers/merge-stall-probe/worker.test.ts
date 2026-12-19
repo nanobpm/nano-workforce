@@ -358,3 +358,31 @@ test("merge-stall-probe: a failed read of the verdict row propagates instead of 
   const app: any = { log: noopLog(), data: {} };
   await assertRejects(() => handler(job, app), Error, "db unavailable");
 });
+
+// PR #1307 review: a probe that lands between `ready --undo` and ready restoration sees a transient
+// draft. While the same-head nudge is unfinished it must hold, not emit a draft verdict.
+async function runDraft(row: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const handler = makeHandler({
+    readState: () => Promise.resolve(state({ isDraft: true, mergeStateStatus: "DRAFT", presentCheckNames: [], checkGateConclusions: {}, totalChecks: 0 })),
+    readProtocol: () => Promise.resolve(REOPEN),
+    isUpdatePending: () => false,
+    now: () => Date.parse("2026-01-01T01:00:00Z"),
+    readPrRow: async () => row as never,
+    resetFreshHeadRun: async () => true,
+  });
+  const job: any = { variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } };
+  return (await handler(job, { log: noopLog(), data: {} } as any)) as Record<string, unknown>;
+}
+
+test("merge-stall-probe: a draft seen mid-nudge (unfinished same-head claim) holds as an update-pending wait (PR #1307)", async () => {
+  const out = await runDraft({ fresh_head_run_head: "abc", fresh_head_run_attempts: 1, fresh_head_run_at: "2026-01-01T00:59:00Z" });
+  assertEquals(out.mergeState, "waiting");
+  assertEquals(out.updatePending, true);
+});
+
+test("merge-stall-probe: a draft after the nudge completed (or for another head) is still a draft verdict (PR #1307)", async () => {
+  const done = await runDraft({ fresh_head_run_head: "abc", fresh_head_run_attempts: 1, fresh_head_run_at: "2026-01-01T00:59:00Z", fresh_head_run_done_at: "2026-01-01T00:59:30Z" });
+  assertEquals(done.mergeState, "draft");
+  const other = await runDraft({ fresh_head_run_head: "old", fresh_head_run_attempts: 1, fresh_head_run_at: "2026-01-01T00:59:00Z" });
+  assertEquals(other.mergeState, "draft");
+});
