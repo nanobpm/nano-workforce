@@ -50,6 +50,13 @@ test("the closed-parent question names the closed PR", () => {
   assertEquals(q.includes("https://github.com/o/r/pull/7") && q.includes("CLOSED"), true);
 });
 
+test("review #1392: an unreadable parent at timeout is described as unconfirmed, never as not merged", () => {
+  const q = prerequisiteQuestion("timed_out", "o/r#7", "o/r#100", true);
+  assertEquals(q.includes("UNKNOWN") && q.includes("Check that PR"), true);
+  assertEquals(q.includes("has not merged"), false);
+  assertEquals(prerequisiteQuestion("timed_out", "o/r#7", "o/r#100").includes("has not merged"), true);
+});
+
 test("review #1392: the attempt's own draft PR is never its prerequisite", () => {
   const own = {
     status: "escalated",

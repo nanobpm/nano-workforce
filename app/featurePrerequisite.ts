@@ -198,8 +198,10 @@ export function classifyParent(st: { merged: boolean; state: string } | null, la
 }
 
 /** The escalation question for a parent that will not merge (closed) or has not merged in time. */
-export function prerequisiteQuestion(verdict: "closed" | "timed_out", parent: string, subject: string): string {
+export function prerequisiteQuestion(verdict: "closed" | "timed_out", parent: string, subject: string, stateUnknown = false): string {
   const url = parsePr(parent)?.url ?? parent;
+  if (verdict === "timed_out" && stateUnknown)
+    return `${subject} is still parked behind its prerequisite PR ${url}, and its merge could not be confirmed within the wait bound: the final GitHub read failed, so its current state is UNKNOWN (it may already have merged). Check that PR's current state before proceeding, then answer "stack" to build on its branch, give other guidance, or abandon.`;
   return verdict === "closed"
     ? `${subject} was parked behind its prerequisite PR ${url}, but that PR was CLOSED without merging, so the code this work builds on will not land. Answer with how to proceed (e.g. "stack on the closed branch", "implement it from main", or a different prerequisite), or abandon.`
     : `${subject} is still parked behind its prerequisite PR ${url}, which has not merged within the wait bound. Answer "stack" to build on that PR's branch now, give other guidance, or abandon.`;

@@ -39,7 +39,7 @@ export function makeHandler(read: PrReader): AppJobHandler<In, Record<string, un
     if (verdict === "open") return { prerequisiteState: verdict };
     settlePrerequisite(app.data, { subjectKey, dependsOnKey: parent.prKey, processKey, state: verdict });
     if (verdict === "merged") return { prerequisiteState: verdict, retryNudge: resumeNudge(parent.prKey) };
-    return { prerequisiteState: verdict, status: "escalated", question: prerequisiteQuestion(verdict, parent.prKey, subjectKey) };
+    return { prerequisiteState: verdict, status: "escalated", question: prerequisiteQuestion(verdict, parent.prKey, subjectKey, st === null) };
   };
 }
 
