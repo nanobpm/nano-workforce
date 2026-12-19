@@ -1,3 +1,9 @@
+## [0.293.2](https://github.com/nanobpm/nano-workforce/compare/v0.293.1...v0.293.2) (2026-12-19)
+
+### Bug Fixes
+
+* **ui:** show sampling gaps on a continuous hourly axis and attribute quota per snapshot ([#1549](https://github.com/nanobpm/nano-workforce/issues/1549)) ([7a8cce5](https://github.com/nanobpm/nano-workforce/commit/7a8cce5c455b68f6c55a2aa9f39f39a8732ed704)), closes [#1377](https://github.com/nanobpm/nano-workforce/issues/1377) [#1410](https://github.com/nanobpm/nano-workforce/issues/1410)
+
 ## [0.293.1](https://github.com/nanobpm/nano-workforce/compare/v0.293.0...v0.293.1) (2026-12-19)
 
 ### Code Refactoring
