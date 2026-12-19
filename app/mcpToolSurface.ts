@@ -116,7 +116,12 @@ export const FRAMEWORK_TOOL_PREFIX = "urban_debug_";
  * the velocity GitHub-quota view). Its sibling ingest door `ingestGithubAgentCalls` is x-mcp excluded.
  * Read/orient doors stay exposed per the x-mcp convention. Deliberate, documented growth.
  */
-export const MCP_TOOL_COUNT_BUDGET = 68;
+/*
+ * RAISE PROVENANCE — 68 → 69 (issue 1558): the read-only `getComputeDelivery` door (one delivery's
+ * compute attribution). Its siblings `getComputeDeliveries`/`getComputeAgent` are x-mcp excluded
+ * (operator/dashboard reads). Deliberate, documented growth.
+ */
+export const MCP_TOOL_COUNT_BUDGET = 69;
 
 /**
  * Hard CEILING on the serialized byte size of the full `tools/list` payload (the schema bytes a
@@ -224,7 +229,11 @@ export const MCP_TOOL_COUNT_BUDGET = 68;
  * RAISE PROVENANCE — 104_000 → 105_000 (issues 1259 + 1375 combined): both the `dispatchFollowUp`
  * operation and the `probeTimeout` input. Deliberate, documented growth.
  */
-export const MCP_SURFACE_BYTES_BUDGET = 105_000;
+/*
+ * RAISE PROVENANCE — 105_000 → 105_600 (issue 1558): the read-only `getComputeDelivery` door (see
+ * MCP_TOOL_COUNT_BUDGET). Measured 105,164 bytes serialized. Deliberate, documented growth.
+ */
+export const MCP_SURFACE_BYTES_BUDGET = 105_600;
 
 /**
  * The eagerly-loaded curated subset MUST stay materially smaller than the full surface — otherwise it
