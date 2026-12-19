@@ -27,7 +27,7 @@ import { type IssueComment, listIssueComments } from "./issuePrLink.ts";
 import { hasOutstandingQueueEntry } from "./mergeAudit.ts";
 import { deriveExclusions } from "./mergeExclusion.ts";
 import { withMergePolicyLock } from "./mergePolicyLock.ts";
-import { loadMergeProtocol } from "./mergeProtocol.ts";
+import { loadMergeProtocolChecked } from "./mergeProtocol.ts";
 import { prHeadsMergeCleanly } from "./mergeTreeCheck.ts";
 import { mergifyQueueState } from "./mergifyEnqueue.ts";
 import { DEFAULT_OVERLAP_IGNORE, DEFAULT_OVERLAP_POLICY, isAreaUnit, matchesAnyGlob, type OverlapPolicy, overlapUnitOf } from "./overlapPolicy.ts";
@@ -791,8 +791,10 @@ export interface OverlapIo {
    * re-derived), but those are exactly the edges a now-disjoint pair must retire (#1279 review).
    * Absent → `existingDeps`. */
   storedAutomaticEdges?: ReadonlySet<string>;
-  /** The repo's overlap policy (ignored globs). Absent → the defaults. */
-  policy?: (repo: string, token: string) => Promise<OverlapPolicy>;
+  /** The repo's overlap policy (ignored globs). Absent → the defaults. Resolves `null` when the
+   * policy is UNKNOWN (descriptor unreadable, nothing cached): detection then makes no overlap
+   * mutation at all, so an opted-in repo's edges survive a failed read (#1496 review). */
+  policy?: (repo: string, token: string) => Promise<OverlapPolicy | null>;
 }
 
 /** Deadline for one `git merge-tree` real-collision check (fetch + merge) (#1279). */
@@ -817,7 +819,9 @@ export function withOverlapDeadline<T>(p: Promise<T>, ms: number, label: string)
 export const defaultOverlapIo = (addDependency: OverlapIo["addDependency"]): OverlapIo => ({
   mergesCleanly: (repo, a, b, token, budgetMs, signal) =>
     prHeadsMergeCleanly(repo, a, b, token, Math.min(budgetMs ?? MERGE_TREE_TIMEOUT_MS, MERGE_TREE_TIMEOUT_MS), signal),
-  policy: async (repo, token) => (await loadMergeProtocol(repo, token).catch(() => null))?.overlap ?? DEFAULT_OVERLAP_POLICY,
+  // Unknown ≠ opted out (#1496 review): a read failure with no cached policy yields null, never the
+  // `serialize: false` default, so detection can't retire an opted-in repo's automatic edges.
+  policy: async (repo, token) => (await loadMergeProtocolChecked(repo, token))?.overlap ?? null,
   fetchFiles: (repo, number, token) => fetchPrFiles(repo, number, token, OVERLAP_IO_TIMEOUT_MS),
   fetchBody: async (repo, number, token) => (await fetchPrMeta(repo, number, token, OVERLAP_IO_TIMEOUT_MS))?.body ?? null,
   updateBody: (repo, number, body, token) => updatePrBody(repo, number, body, token, OVERLAP_IO_TIMEOUT_MS),
@@ -860,10 +864,21 @@ export async function detectPrOverlaps(
     }
   }
   let policy: OverlapPolicy = DEFAULT_OVERLAP_POLICY;
-  try {
-    if (io.policy) policy = await withOverlapDeadline(io.policy(self.repo, token), deadlineMs, `${self.repo} overlap policy`);
-  } catch (err) {
-    console.warn(`[overlap] ${self.repo} policy: ${err} — using defaults`);
+  if (io.policy) {
+    // An unknown policy (read failed / timed out / nothing cached) is NOT an opt-out (#1496 review):
+    // planning under the `serialize: false` default would retire an opted-in repo's automatic edges.
+    // Make no overlap mutation; existing edges stand until the policy is readable again.
+    let read: OverlapPolicy | null = null;
+    try {
+      read = await withOverlapDeadline(io.policy(self.repo, token), deadlineMs, `${self.repo} overlap policy`);
+    } catch (err) {
+      console.warn(`[overlap] ${self.repo} policy: ${err}`);
+    }
+    if (!read) {
+      console.warn(`[overlap] ${self.prKey}: overlap policy unknown — leaving overlap edges unchanged`);
+      return [];
+    }
+    policy = read;
   }
   // Real-collision check (#1279): for each peer that shares significant files, ask git whether the
   // two heads merge cleanly. A clean pair is informational; a conflict or an unknown result keeps the

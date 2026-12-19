@@ -840,3 +840,26 @@ test("issue #1496 review: an informational overlap never claims the pair merges 
   const body = renderOverlapSection("", [{ prKey: B.prKey, other: A.prKey, relation: "informational", files: ["x"] }]);
   assertEquals(body.includes("merge cleanly"), false);
 });
+
+test("issue #1496 review: an unknown overlap policy (null / throw / timeout) mutates no overlap edge", async () => {
+  const data = { table: () => ({ all: async () => [] }) } as unknown as DataLayer;
+  const unknowns: OverlapIo["policy"][] = [
+    async () => null,
+    async () => {
+      throw new Error("rate limited");
+    },
+    () => new Promise<never>(() => {}),
+  ];
+  for (const policy of unknowns) {
+    const added: string[] = [];
+    const info: string[] = [];
+    const retired: string[] = [];
+    const io: OverlapIo = {
+      ...detectIo(true, added, info),
+      policy,
+      retirePairEdges: async (a, b) => void retired.push(`${a}|${b}`),
+    };
+    const out = await detectPrOverlaps(data, B, [A], new Set([`${B.prKey}->${A.prKey}`]), "", io, () => false, 20);
+    assertEquals([out, added, info, retired], [[], [], [], []]);
+  }
+});
