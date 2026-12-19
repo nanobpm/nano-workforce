@@ -1,0 +1,155 @@
+// Issue #1559: the Velocity tab carries a Compute Usage section rendered from the canonical compute
+// read (getComputeSummary / getComputeBreakdown) — never transcripts, never browser-side totals.
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+import { assert, assertEquals } from "#test-assert";
+import { computeUrls, freshness, renderCompute, sortGroups } from "../pages/velocity/compute.js";
+
+const ROOT = decodeURIComponent(new URL("../", import.meta.url).pathname);
+const PAGE = JSON.parse(readFileSync(`${ROOT}pages/velocity.page.json`, "utf8"));
+const JS = readFileSync(`${ROOT}pages/velocity/compute.js`, "utf8");
+
+const NOW = Date.parse("2026-12-15T12:00:00.000Z");
+const health = (over: Record<string, unknown> = {}) => ({
+  neverRan: false,
+  lastPassAt: new Date(NOW - 60_000).toISOString(),
+  lastCompleteAt: new Date(NOW - 60_000).toISOString(),
+  lagMs: 60_000,
+  partial: false,
+  budgetExhausted: false,
+  truncated: false,
+  lastError: null,
+  runsPending: 0,
+  runs: { total: 3, finalized: 3, partial: 0, errored: 0 },
+  complete: true,
+  ...over,
+});
+const metrics = (over: Record<string, unknown> = {}) => ({
+  commands: 10,
+  measured: 8,
+  coverage: 0.8,
+  cpuSeconds: 7200,
+  wallSeconds: 9000,
+  cpuSecondsPerCommand: 900,
+  wallSecondsPerCommand: 1125,
+  maxRssBytes: 2 * 1024 ** 3,
+  p95RssBytes: 512 * 1024 ** 2,
+  byStatus: { COMMITTED: 10 },
+  byMeasurementState: { measured: 8, absent: 2 },
+  ...over,
+});
+const summary = (over: Record<string, unknown> = {}) => ({
+  since: "24h",
+  from: "2026-12-14T12:00:00.000Z",
+  to: "2026-12-15T12:00:00.000Z",
+  filters: {},
+  totals: metrics(),
+  series: [
+    { t: "2026-12-15T09:00:00.000Z", commands: 4, measured: 4, cpuSeconds: 3000, wallSeconds: 4000, maxRssBytes: 1 },
+    { t: "2026-12-15T10:00:00.000Z", commands: 2, measured: 0, cpuSeconds: null, wallSeconds: null, maxRssBytes: null },
+    { t: "2026-12-15T11:00:00.000Z", commands: 4, measured: 4, cpuSeconds: 4200, wallSeconds: 5000, maxRssBytes: 1 },
+  ],
+  collection: health(),
+  ...over,
+});
+const breakdown = (groups: unknown[] = [
+  { key: "npm", ...metrics({ cpuSeconds: 5000 }) },
+  { key: "unknown", ...metrics({ cpuSeconds: null, coverage: 0, measured: 0 }) },
+  { key: "git", ...metrics({ cpuSeconds: 2200 }) },
+]) => ({ since: "24h", from: "", to: "", filters: {}, by: "command", groups, collection: health() });
+
+test("the Velocity tab adds the Compute Usage App View after GitHub quota", () => {
+  const ids = PAGE.nodes.map((n: { id: string }) => n.id);
+  assert(ids.indexOf("github-quota") < ids.indexOf("compute"));
+  const node = PAGE.nodes.find((n: { id: string }) => n.id === "compute");
+  assertEquals(node.type, "appView");
+  assertEquals(node.props.embed, "./velocity/compute.html");
+});
+
+test("the section reuses chart.js, reads the module-anchored canonical door, and never touches transcripts", () => {
+  assert(JS.includes('from "./chart.js"'));
+  assert(!/<polyline/.test(JS));
+  assert(!/transcript/i.test(JS.replace(/^\/\/.*$/gm, "")), "no transcript reads");
+  assert(!/\.reduce\(/.test(JS), "no browser-side totals");
+  const m = JS.match(/new URL\(\s*"([^"]*)"\s*,\s*import\.meta\.url\s*\)/);
+  assert(m);
+  assertEquals(new URL(m[1] ?? "", "http://localhost/console/app-view/Workforce/velocity/compute.js").href, "http://localhost/console/app-view/Workforce/app/api/compute");
+  assertEquals(computeUrls("http://x/app/api/compute", { since: "7d", by: "agent" }), {
+    summary: "http://x/app/api/compute?since=7d",
+    breakdown: "http://x/app/api/compute/breakdown?since=7d&by=agent",
+  });
+});
+
+test("representative: tiles, coverage, freshness, hourly chart and breakdown render API values", () => {
+  const html = renderCompute(summary(), breakdown());
+  assert(html.includes("2 h"), "CPU hours from cpuSeconds");
+  assert(html.includes("512 MiB"), "P95 RSS");
+  assert(html.includes("per command, not host"), "RSS labelled per-command");
+  assert(html.includes("80%"), "coverage");
+  assert(html.includes("unmeasured is unknown, not zero"));
+  assert(html.includes('data-state="fresh"'));
+  assert(html.includes("<svg") && html.includes("CPU seconds per hour"));
+  assert(html.includes("<caption>Compute by command</caption>"));
+  assert(!html.includes("CPU s / delivery"), "no delivery denominator → no CPU per delivery");
+  // Default sort: CPU desc, null last.
+  const order = [...html.matchAll(/<th scope="row">([^<]+)<\/th>/g)].map((x) => x[1]);
+  assertEquals(order, ["npm", "git", "unknown"]);
+});
+
+test("CPU per delivery renders only when the API supplies the denominator", () => {
+  const html = renderCompute(summary({ totals: metrics({ cpuSecondsPerDelivery: 123.4 }) }), breakdown());
+  assert(html.includes("CPU s / delivery") && html.includes("123.4"));
+});
+
+test("an hour with no measured command is a chart gap, not zero", () => {
+  const html = renderCompute(summary(), breakdown());
+  assert(!/: 0 CPU s over 0 measured/.test(html), "the unmeasured hour is not plotted as 0");
+});
+
+test("empty: no commands renders explicit empty states", () => {
+  const html = renderCompute(summary({ totals: metrics({ commands: 0, measured: 0, coverage: null, cpuSeconds: null, p95RssBytes: null, cpuSecondsPerCommand: null }), series: [] }), breakdown([]));
+  assert(html.includes("No commands recorded in this range."));
+  assert(html.includes("No measured compute for this range yet."));
+  assert(html.includes("No commands to break down by command"));
+  assert(!html.includes("<svg"));
+  assert(html.includes(">—<"), "unmeasured figures render as a dash");
+});
+
+test("zero coverage: commands exist but none measured — figures are unknown, not zero", () => {
+  const s = summary({
+    totals: metrics({ measured: 0, coverage: 0, cpuSeconds: null, wallSeconds: null, cpuSecondsPerCommand: null, maxRssBytes: null, p95RssBytes: null }),
+    series: [{ t: "2026-12-15T11:00:00.000Z", commands: 3, measured: 0, cpuSeconds: null, wallSeconds: null, maxRssBytes: null }],
+  });
+  const html = renderCompute(s, breakdown());
+  assert(html.includes("0 of 10 command(s) measured (0%)"));
+  assert(!html.includes("0 h"), "CPU hours is not shown as zero");
+  assert(html.includes("No measured compute"));
+});
+
+test("stale / partial / error / never-run collection health is explicit and distinct from coverage", () => {
+  assertEquals(freshness(health({ lagMs: 2 * 3_600_000 })).state, "stale");
+  assertEquals(freshness(health({ lagMs: null })).state, "stale");
+  assertEquals(freshness(health({ complete: false, truncated: true })).state, "partial");
+  assert(freshness(health({ complete: false, truncated: true })).text.includes("truncated"));
+  assertEquals(freshness(health({ lastError: "boom" })).state, "error");
+  assertEquals(freshness(health({ neverRan: true })).state, "never");
+  const html = renderCompute(summary({ collection: health({ lagMs: 2 * 3_600_000 }) }), breakdown());
+  assert(html.includes('data-state="stale"') && html.includes('class="compute-freshness err"') && html.includes('role="status"'));
+  assert(html.includes("80%"), "coverage still reported alongside stale health");
+});
+
+test("breakdown is sortable with aria-sort, keeps unknown rows, and only reorders API rows", () => {
+  const html = renderCompute(summary(), breakdown(), { sort: { key: "key", dir: "asc" } });
+  assert(html.includes('aria-sort="ascending"') && html.includes('data-sort="cpuSeconds"'));
+  const order = [...html.matchAll(/<th scope="row">([^<]+)<\/th>/g)].map((x) => x[1]);
+  assertEquals(order, ["git", "npm", "unknown"]);
+  const g = breakdown().groups;
+  assertEquals(sortGroups(g, "cpuSeconds", "asc").map((x: { key: string }) => x.key), ["git", "npm", "unknown"]);
+  assertEquals(g.map((x: { key: string }) => x.key), ["npm", "unknown", "git"], "input not mutated");
+  assert(renderCompute(summary(), { ...breakdown(), by: "model", available: false }).includes("Breakdown by model is not recorded yet."));
+});
+
+test("untrusted keys are escaped", () => {
+  const html = renderCompute(summary(), breakdown([{ key: "<img>", ...metrics() }]));
+  assert(html.includes("&lt;img&gt;") && !html.includes("<img>"));
+});
