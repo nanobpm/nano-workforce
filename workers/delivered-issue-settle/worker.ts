@@ -33,7 +33,22 @@ export async function runDeliveredIssueSettle(
   v: { repo: string; issueNumber: number; deliveredPrs?: string | null; issueDeliveryComplete?: boolean | null; issueDeliveryReason?: string | null; issueOpenResolution?: string | null; issueOpenNote?: string | null },
 ): Promise<Out> {
   const serialize = deps.serialize ?? (<T>(fn: () => Promise<T>) => fn());
-  return serialize(() => settleUnderLock(deps, v));
+  // The permanent-failure fallback runs INSIDE the same lock as the ownership check and the writes:
+  // released first, a queued `startFeature` could re-seed the feature and this stale settlement would
+  // then raise a human task it no longer owns.
+  return serialize(async () => {
+    try {
+      return await settleUnderLock(deps, v);
+    } catch (err) {
+      // Transient: throw so the job retries. Permanent (e.g. no permission to close): hand the operator
+      // the same decision, with the failure, instead of parking on an incident.
+      if (isRetryableSettleError(err)) throw err;
+      const failure = classifyGithubError(err);
+      const question = issueOpenAfterDeliveryQuestion(`${v.repo}#${v.issueNumber}`, splitDeliveredPrs(v.deliveredPrs));
+      await deps.recordQuestion(`${question} (The app could not settle it itself: ${failure.detail})`);
+      return { issueSettled: false };
+    }
+  });
 }
 
 async function settleUnderLock(deps: SettleDeps, v: Parameters<typeof runDeliveredIssueSettle>[1]): Promise<Out> {
@@ -74,18 +89,7 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   const runProcessKey = job.variables.runProcessKey ?? "";
   // An instance started before the incarnation was carried has no key to compare: treat it as owning.
   const stillOwns = () => (runProcessKey ? settleRunStillOwns(app.data, job.variables.featureKey, runProcessKey, settleInstanceKey, job.variables.settleClaim ?? "") : Promise.resolve(true));
-  let out: Out;
-  try {
-    out = await runDeliveredIssueSettle({ rest, recordQuestion, stillOwns, serialize: (fn) => withFeatureLaunchLock(job.variables.featureKey.toLowerCase(), fn) }, job.variables);
-  } catch (err) {
-    // Transient: throw so the job retries. Permanent (e.g. no permission to close): hand the operator
-    // the same decision, with the failure, instead of parking on an incident.
-    if (isRetryableSettleError(err)) throw err;
-    const failure = classifyGithubError(err);
-    const base = issueOpenAfterDeliveryQuestion(`${job.variables.repo}#${job.variables.issueNumber}`, splitDeliveredPrs(job.variables.deliveredPrs));
-    await recordQuestion(`${base} (The app could not settle it itself: ${failure.detail})`);
-    out = { issueSettled: false };
-  }
+  const out = await runDeliveredIssueSettle({ rest, recordQuestion, stillOwns, serialize: (fn) => withFeatureLaunchLock(job.variables.featureKey.toLowerCase(), fn) }, job.variables);
   app.log.info("delivered-issue-settle", { featureKey: job.variables.featureKey, settled: out.issueSettled });
   return out;
 };

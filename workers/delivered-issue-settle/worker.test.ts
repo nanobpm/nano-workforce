@@ -117,6 +117,29 @@ test("settle: the ownership check and the GitHub writes run INSIDE the feature l
   assert.ok(trace.every((t) => t.endsWith(":true")), trace.join(","));
 });
 
+test("#1511 a permanent settle failure records the fallback question INSIDE the launch lock", async () => {
+  let inside = false;
+  const trace: string[] = [];
+  const serialize = async <T>(fn: () => Promise<T>): Promise<T> => {
+    inside = true;
+    try {
+      return await fn();
+    } finally {
+      inside = false;
+    }
+  };
+  const forbidden: Rest = async (method) => {
+    if (method === "GET") return [];
+    throw new Error("403 forbidden");
+  };
+  const out = await runDeliveredIssueSettle(
+    { rest: forbidden, recordQuestion: async () => void trace.push(`question:${inside}`), stillOwns: async () => true, serialize },
+    { ...base, issueDeliveryComplete: true, issueDeliveryReason: "done" },
+  );
+  assert.deepEqual(out, { issueSettled: false });
+  assert.deepEqual(trace, ["question:true"]);
+});
+
 test("#1511 the classifier's friction result reaches the settle worker, which captures it", async () => {
   const { readFile } = await import("node:fs/promises");
   const bpmn = await readFile(new URL("../../resources/processes/issue-delivery-settle.bpmn", import.meta.url), "utf8");
