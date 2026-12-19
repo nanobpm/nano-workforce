@@ -204,3 +204,11 @@ test("capture-head: a PERMANENT refs failure still fails the task even on a retr
   const handler = makeHandler({ readHead: async () => "sha-1", readRefs: async () => { throw new Error("HTTP 401 bad credentials"); } });
   await assert.rejects(handler(job({ prKey: "o/r#1", repo: "o/r", prNumber: 1, captureRetryCapable: true }), {} as never), /refs read failed: HTTP 401/);
 });
+
+test("projectPrRefs keeps headDefaultBranch so a pushable fork classifies as a fork (review)", async () => {
+  const { projectPrRefs } = await import("./worker.ts");
+  const { classifyPrHead } = await import("../../app/forkPr.ts");
+  const refs = projectPrRefs({ headRef: "feat/x", headSha: "abc", baseRef: "main", headRepo: "someone/fork", headDefaultBranch: "main", maintainerCanModify: true });
+  assert.equal(refs?.headDefaultBranch, "main");
+  assert.notEqual(classifyPrHead("o/r", refs).kind, "fork-unresolvable");
+});

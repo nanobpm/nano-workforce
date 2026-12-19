@@ -55,12 +55,25 @@ const defaultReadHead: HeadReader = makeDefaultReadHead({ fetchPrHead, fetchBran
 export type PrRefsReader = (
   repo: string,
   number: number,
-) => Promise<{ headRef: string | null; baseRef: string | null; headRepo: string | null; maintainerCanModify?: boolean } | null>;
+) => Promise<{ headRef: string | null; baseRef: string | null; headRepo: string | null; headDefaultBranch?: string | null; maintainerCanModify?: boolean } | null>;
 
 const defaultReadRefs: PrRefsReader = async (repo, number) => {
-  const pr = await fetchPrHead(repo, number, process.env.GITHUB_TOKEN ?? "");
-  return pr ? { headRef: pr.headRef, baseRef: pr.baseRef, headRepo: pr.headRepo, maintainerCanModify: pr.maintainerCanModify === true } : null;
+  return projectPrRefs(await fetchPrHead(repo, number, process.env.GITHUB_TOKEN ?? ""));
 };
+
+/** Projects a `fetchPrHead` result onto the refs `classifyPrHead` needs. It MUST carry every field the
+ * classifier reads — dropping `headDefaultBranch` turned every pushable fork into `fork-unresolvable`. */
+export function projectPrRefs(pr: Awaited<ReturnType<typeof fetchPrHead>>): Awaited<ReturnType<PrRefsReader>> {
+  return pr
+    ? {
+        headRef: pr.headRef,
+        baseRef: pr.baseRef,
+        headRepo: pr.headRepo,
+        headDefaultBranch: pr.headDefaultBranch,
+        maintainerCanModify: pr.maintainerCanModify === true,
+      }
+    : null;
+}
 
 /** Issue #1118: re-derive the agent-task repository envelope EVERY round, as FLAT dotted
  * `io.nanobpm.agentTask.*` result variables (the channel the harness deep-merges over the whole-object
