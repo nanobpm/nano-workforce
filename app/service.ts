@@ -79,6 +79,7 @@ import {
   frictionIntervalMs,
   frictionRepo, frictionSummaryMayBeOpen, frictionSweepSummary, frictionSweeps } from "./friction.ts";
 import {
+  approveWorkflowRun,
   cancelPendingAutoMerge,
   classifyMergeability,
   classifyPrLiveness,
@@ -107,6 +108,7 @@ import {
   hasPendingCopilotReviewer,
   isCopilotReviewInFlight,
   isNotAPullRequestError,
+  listActionRequiredRuns,
   type MergeMethod,
   markPullRequestReady,
   nativeMergeArmed,
@@ -141,6 +143,7 @@ export function nativeArmProbeFor(prKey: string, token: string): NativeArmProbe 
   };
 }
 
+import { classifyPrHead, ForkUnservableError, forkRefusal, pollForkCiApprovals, workspaceRepoFor } from "./forkPr.ts";
 import { checksPendingTimeout, mergeableRepollInterval, mergeableWaitTimeout } from "./mergeableWait.ts";
 import { healFalseMerges, isAmbiguousMergeSignal, isConfirmedMerged, landedRevision, retractFalseMerge } from "./mergedTruth.ts";
 import { mergeLanes, readExclusions } from "./mergeExclusion.ts";
@@ -2331,11 +2334,20 @@ export async function startMerge(
   const token = process.env.GITHUB_TOKEN ?? "";
   let headRef: string | null = null;
   let baseRef: string | null = null;
+  // Issue #1441: a fork PR's fix-ci/rebase agents clone (and push to) the fork's head branch.
+  let cloneRepo: string | null = null;
   try {
     const head = await fetchPrHead(pr.repo, pr.number, token);
     headRef = head?.headRef ?? null;
     baseRef = head?.baseRef ?? null;
+    const cls = classifyPrHead(pr.repo, head);
+    // Fail closed (#1441 review): a fork the loop can no longer push to (maintainer edits revoked,
+    // fork deleted, head named like base) must never fall back to a same-named BASE-repo branch.
+    const refusal = forkRefusal(pr.repo, pr.number, cls, "merged");
+    if (refusal !== null) throw new ForkUnservableError(refusal);
+    cloneRepo = workspaceRepoFor(pr.repo, cls);
   } catch (err) {
+    if (err instanceof ForkUnservableError) throw err;
     console.warn(`[startMerge] ${pr.prKey} head branch fetch: ${err}`);
   }
   if (!headRef) {
@@ -2402,7 +2414,7 @@ export async function startMerge(
       // fix-ci/rebase agents operate on an isolated checkout of the PR head branch. `headRef` is
       // passed as `branch.create` (5th arg) so the harness commits/pushes to the PR head branch
       // instead of cutting a `nano/agent-work/*` fallback (jwulf/c8ctl-plugin-nano#231); see submitPr.
-      ...repoEnvelopeVars(pr.repo, headRef, baseRef, worldSha, headRef),
+      ...repoEnvelopeVars(pr.repo, headRef, baseRef, worldSha, headRef, cloneRepo),
     },
   });
   if (processInstanceKey != null) {
@@ -9963,7 +9975,7 @@ async function retireContradictedMergeAudit(data: DataLayer, prKey: string): Pro
  *    - a NEWLY admitted run clears any stale per-run `autoAcceptAfterRounds` override a previous run
  *      left behind (Adopt supplies no opt-in, so the repo default must apply).
  *  `autoMerge` undefined = the global default policy. */
-export type AdoptHeadReader = (repo: string, number: number) => Promise<{ headRef: string | null; headRepo: string | null } | null>;
+export type AdoptHeadReader = (repo: string, number: number) => Promise<{ headRef: string | null; headRepo: string | null; maintainerCanModify?: boolean } | null>;
 
 /** Deadline for Adopt's fork preflight head read: it is awaited by the poller's auto-adopt, so a
  *  stalled read must abort (leaving the PR listed) rather than block `pollOnce` (#1223 review). */
@@ -9972,16 +9984,15 @@ export const ADOPT_HEAD_TIMEOUT_MS = SUBMIT_META_TIMEOUT_MS;
 export const defaultAdoptHeadReader: AdoptHeadReader = (repo, number) =>
   fetchPrHead(repo, number, readEnv("GITHUB_TOKEN") ?? "", { timeoutMs: ADOPT_HEAD_TIMEOUT_MS });
 
-/** Reject a cross-repo (fork) PR BEFORE enrollment (issue #1223 review): the convergence loop's first
- *  task (`capture-head`) throws for a fork head, so admitting one would report success, drop its
- *  unmanaged row, and wedge the loop. Mirrors capture-head's rule exactly (a resolved head ref whose
- *  owning repo differs — or is unresolvable, e.g. a deleted fork — is unsupported). An unreadable PR
- *  (`null`) is left to the loop, which fails it loudly the same way. */
-export async function assertAdoptableHead(repo: string, number: number, readHead: AdoptHeadReader): Promise<void> {
-  const refs = await readHead(repo, number);
-  if (refs?.headRef && identityOf(refs.headRepo ?? "") !== identityOf(repo)) {
-    throw new Error(`${repo}#${number} head branch lives in ${refs.headRepo ?? "an unresolvable fork"} — cross-repo (fork) PRs cannot be adopted (fork workspaces are unsupported)`);
-  }
+/** Reject a cross-repo (fork) PR the loop cannot serve BEFORE enrollment (issue #1223 review, #1441):
+ *  the convergence loop's first task (`capture-head`) refuses such a head, so admitting one would
+ *  report success, drop its unmanaged row, and wedge the loop. Classifies through the ONE canonical
+ *  `classifyPrHead` capture-head uses: a fork whose author allows maintainer edits is converged (its
+ *  workspace clones the fork); a fork without that permission, or whose repository is gone, is
+ *  refused. An unreadable PR (`null`) is left to the loop, which classifies it the same way. */
+export async function assertAdoptableHead(repo: string, number: number, readHead: AdoptHeadReader, verb = "adopted"): Promise<void> {
+  const refusal = forkRefusal(repo, number, classifyPrHead(repo, await readHead(repo, number)), verb);
+  if (refusal !== null) throw new Error(refusal);
 }
 
 export async function adoptUnmanagedPr(
@@ -9995,7 +10006,7 @@ export async function adoptUnmanagedPr(
    *  under the enrollment lock (after the head preflight) and never clears a release. */
   automatic = false,
 ) {
-  // Fork PRs are unsupported by the loop: fail BEFORE enrollment and keep the unmanaged row listed.
+  // A fork PR the loop can't push to fails BEFORE enrollment and keeps the unmanaged row listed.
   await assertAdoptableHead(requested.repo, requested.number, readHead);
   // The policy lock is keyed on the lowercase identity, so every case variant queues here; resolve the
   // EXISTING tracked identity INSIDE it, so a queued caller sees a row a case-variant caller just
@@ -10193,6 +10204,17 @@ async function pollOncePass(
     }
   }
   if (github) {
+    // Issue #1441: approve fork-PR workflow runs parked in `action_required` so CI actually runs.
+    // Runs FIRST — before the snapshot prefetch and before `pollMerges` — so an `ACTION_REQUIRED`
+    // fork check is approved before any merge decision, and this pass's snapshot already reflects
+    // the post-approval (queued/pending) check state instead of routing the PR to fix-ci/escalation.
+    await withGithubStage("fork-ci", () =>
+      pollForkCiApprovals(trackedPrRefs(data), {
+        readHead: (repo, number) => fetchPrHead(repo, number, token, { timeoutMs: ADOPT_HEAD_TIMEOUT_MS }),
+        listActionRequired: (repo, sha) => listActionRequiredRuns(repo, sha, token, { timeoutMs: ADOPT_HEAD_TIMEOUT_MS }),
+        approve: (repo, id) => approveWorkflowRun(repo, id, token, { timeoutMs: ADOPT_HEAD_TIMEOUT_MS }),
+      }),
+    );
     // Issue #1344: build this pass's PR snapshot set ONCE (batched fingerprint + changed-only full
     // reads); every stage's `fetchPrState` then reads it instead of re-querying GitHub per stage.
     await prefetchPrSnapshots(trackedPrRefs(data), token);
