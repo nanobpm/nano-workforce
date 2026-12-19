@@ -137,6 +137,52 @@ const FIXTURES: Array<[string, string]> = [
   ["npx --yes --quiet tsc --noEmit", "typescript/check/workspace/ok"],
   ["npx -p typescript tsc --noEmit", "typescript/check/workspace/ok"],
   ["npx -y -- vitest run", "verification/test/workspace/ok"],
+  // review round 3: Bash double-quote escapes (only $ ` " \ newline are escapable)
+  ['cargo "te\\st"', "cargo/other/unknown/ok"],
+  ['cargo "te\\\nst"', "cargo/test/workspace/ok"],
+  // heredocs are unsupported: never parse their body as commands
+  ["cat <<'tail'\ncargo test\ntail", "unknown/unknown/unknown/malformed"],
+  ["cat <<EOF\ncargo test\nEOF", "unknown/unknown/unknown/malformed"],
+  // incomplete redirections / operators are malformed; trailing ; and newline are fine
+  ["cargo test >", "unknown/unknown/unknown/malformed"],
+  ["cargo test 2>", "unknown/unknown/unknown/malformed"],
+  ["cargo test &&", "unknown/unknown/unknown/malformed"],
+  ["cargo test ||", "unknown/unknown/unknown/malformed"],
+  ["cargo test |", "unknown/unknown/unknown/malformed"],
+  ["cargo test && ; npm test", "unknown/unknown/unknown/malformed"],
+  ["cargo test;", "cargo/test/workspace/ok"],
+  ["cargo test |& tail", "cargo/test/workspace/ok"],
+  ["cargo test\n", "cargo/test/workspace/ok"],
+  ["cargo build &&\ncargo test", "compound/compound/unknown/compound"],
+  // cargo option values and the nextest subcommand are not test selectors
+  ["cargo test --jobs 4", "cargo/test/workspace/ok"],
+  ["cargo test -j 4 --features x", "cargo/test/workspace/ok"],
+  ["cargo nextest run", "cargo/test/workspace/ok"],
+  ["cargo nextest run parse_feel", "cargo/test/targeted/ok"],
+  ["cargo test --test integration", "cargo/test/targeted/ok"],
+  // node: only executable options select the test runner
+  ["node script.js --test", "node/run/targeted/ok"],
+  ["node -e '--test'", "node/run/unknown/ok"],
+  ["node --import tsx --test", "node/test/workspace/ok"],
+  // maven / gradle option values are not goals/tasks
+  ["mvn -P test compile", "jvm/build/workspace/ok"],
+  ["mvn -s settings.xml -T 4 test-compile", "jvm/build/workspace/ok"],
+  ["gradle assemble -x test", "jvm/build/workspace/ok"],
+  ["gradle build --exclude-task :core:test", "jvm/build/workspace/ok"],
+  // verification-tool option values are not targets
+  ["jest --maxWorkers 2", "verification/test/workspace/ok"],
+  ["eslint --config eslint.config.js .", "verification/lint/workspace/ok"],
+  ["vitest run -c vitest.config.ts", "verification/test/workspace/ok"],
+  ["jest -t parses", "verification/test/targeted/ok"],
+  ["prettier -c .", "verification/format/workspace/ok"],
+  // mutating gh operations are writes
+  ["gh pr checkout 12", "gh/vcs-write/unknown/ok"],
+  ["gh repo clone o/r", "gh/vcs-write/unknown/ok"],
+  ["gh repo fork o/r", "gh/vcs-write/unknown/ok"],
+  // npx options only in npx's own prefix
+  ["npx vitest run -c vitest.config.ts", "verification/test/workspace/ok"],
+  ["npx -c 'vitest run'", "npm/run/unknown/ok"],
+  ["npx --yes -p tsx tsx a.ts", "node/run/targeted/ok"],
   // fallbacks
   ["ls -la", "other/other/unknown/ok"],
   ["python3 x.py", "other/other/unknown/ok"],
