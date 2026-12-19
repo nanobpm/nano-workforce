@@ -139,13 +139,19 @@ export function withRepoLock<T>(repo: string, fn: () => Promise<T>): Promise<T> 
   const key = normaliseRepo(repo);
   const owner = holder(key);
   if (owner) {
+    // A re-entrant body may admit a run (issue #1366 review): bump the epoch on its entry and exit so a
+    // snapshot taken earlier in the same critical section is never trusted across it.
+    bumpEpoch(key);
     const p = fn();
     const settled = p.then(
       () => undefined,
       () => undefined,
     );
     owner.reentrant.add(settled);
-    settled.then(() => owner.reentrant.delete(settled));
+    settled.then(() => {
+      owner.reentrant.delete(settled);
+      bumpEpoch(key);
+    });
     return p;
   }
   const parent = heldContext();
@@ -237,10 +243,12 @@ export async function snapshotTrackedRuns(data: DataLayer, repo: string): Promis
   const epoch = repoEpochs.get(key) ?? 0;
   const heldAtStart = holds(key);
   const busy = !heldAtStart && repoChains.has(key);
+  // A re-entrant body (possibly an admission) still in flight in this section makes the scan untrusted.
+  const reentrantAtStart = (holder(key)?.reentrant.size ?? 0) > 0;
   const tracked = await scanTrackedRuns(data, key);
   // `fresh` only if the critical section that started the scan is STILL held and unchanged when it ends:
   // an inherited context can finish its scan after that section ended (issue #1366 review).
-  const fresh = heldAtStart && holds(key) && (repoEpochs.get(key) ?? 0) === epoch;
+  const fresh = heldAtStart && !reentrantAtStart && holds(key) && (holder(key)?.reentrant.size ?? 0) === 0 && (repoEpochs.get(key) ?? 0) === epoch;
   return { tracked, repo: key, epoch, busy: busy || (heldAtStart && !fresh), fresh };
 }
 
@@ -252,7 +260,8 @@ async function currentTracked(data: DataLayer, snap: TrackedSnapshot): Promise<T
   // Our own entry bumped the epoch once; anything more is an intervening critical section.
   // A `fresh` snapshot is trusted only inside the SAME critical section it was taken in (re-entrant
   // calls do not bump the epoch): a snapshot that outlived its section is never permanent.
-  if (snap.fresh && holds(snap.repo) && (repoEpochs.get(snap.repo) ?? 0) === snap.epoch) return snap.tracked;
+  if (snap.fresh && holds(snap.repo) && (holder(snap.repo)?.reentrant.size ?? 0) === 0 && (repoEpochs.get(snap.repo) ?? 0) === snap.epoch)
+    return snap.tracked;
   if (!snap.fresh && (!snap.busy && (repoEpochs.get(snap.repo) ?? 0) === snap.epoch + 1)) return snap.tracked;
   return scanTrackedRuns(data, snap.repo);
 }
@@ -1088,7 +1097,11 @@ export async function restoreLockRows(data: DataLayer, snap: { keys: string[]; r
   const repos = [...new Set(snap.rows.map((r) => normaliseRepo(r.repo)))].sort();
   const body = () =>
     serialTx(data.open(), async (q) => {
-      const cur = await q.query(`SELECT "repo","run_key","rev" FROM "repo_locks" WHERE "run_key" IN (${snap.keys.map(() => "?").join(",")})`, snap.keys);
+      // Only rows in the SNAPSHOTTED repos (the ones whose mutex we hold): the failed move cannot have
+      // created a row elsewhere, and an independent acquire in another repo must not be tombstoned.
+      const cur = (await q.query(`SELECT "repo","run_key","rev" FROM "repo_locks" WHERE "run_key" IN (${snap.keys.map(() => "?").join(",")})`, snap.keys)).filter((r) =>
+        repos.includes(normaliseRepo(String(r.repo))),
+      );
       const revOf = new Map(cur.map((r) => [`${String(r.repo)}\u0000${String(r.run_key)}`, Number(r.rev ?? 0) || 0]));
       const restored = new Set<string>();
       for (const r of snap.rows) {

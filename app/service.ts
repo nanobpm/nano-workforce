@@ -721,7 +721,7 @@ export function canonicalPrUrl(repo: string, number: number): string {
  */
 export async function ensurePr(
   data: DataLayer,
-  pr: { prKey: string; repo: string; number: number; url?: string; round?: number; abandonToken?: string },
+  pr: { prKey: string; repo: string; number: number; url?: string; round?: number; abandonToken?: string; processKey?: string | null },
 ): Promise<void> {
   const table = prs(data);
   if (await table.get(pr.prKey)) return;
@@ -742,6 +742,10 @@ export async function ensurePr(
       // `abandonUrl` var) so its abort check keeps resolving; only mint a fresh one when the caller
       // has no token to preserve (e.g. an old instance predating the `abandonUrl` variable).
       abandon_token: pr.abandonToken ?? mintAbandonToken(),
+      // Bind the recovering job's owning instance (issue #1366 review): an owner-fenced consumer (e.g.
+      // finalize) would otherwise judge its own reconstructed row stale. Insert-only — an existing
+      // row's owner is never overwritten.
+      ...(pr.processKey != null ? { process_key: pr.processKey } : {}),
       created_at: ts,
       updated_at: ts,
     });

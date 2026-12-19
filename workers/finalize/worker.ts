@@ -38,6 +38,7 @@ const handler: AppJobHandler<In> = async (job, app) => {
     url: prUrl,
     round,
     abandonToken: abandonTokenFromUrl(abandonUrl),
+    processKey: job.processInstanceKey != null ? String(job.processInstanceKey) : null,
   });
 
   await app.data.table("rounds", "id").insert({

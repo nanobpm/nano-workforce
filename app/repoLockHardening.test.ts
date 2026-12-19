@@ -296,3 +296,48 @@ test("#1366 review: a rebind re-reads its repo set under the locks and waits for
   const live = raw.prepare(`SELECT repo FROM repo_locks WHERE run_key = 'o/r#9' AND state IN ('held','queued') ORDER BY repo`).all();
   assertEquals(live.map((r) => r.repo), ["o/r", "x/y"]);
 });
+
+test("#1366 review: a same-repo RE-ENTRANT admission invalidates a snapshot taken earlier in the section", async () => {
+  const { data, raw } = world();
+  const seen = await withRepoLock(REPO, async () => {
+    const snap = await snapshotTrackedRuns(data, REPO);
+    assertEquals(snap.fresh, true);
+    await withRepoLock(REPO, async () => pr(raw, "o/r#9", "converging", "p9"));
+    return currentTrackedForTest(data, snap);
+  });
+  assertEquals(seen.prs.map((p) => p.pr_key), ["o/r#9"]);
+});
+
+test("#1366 review: a snapshot taken while a re-entrant body is in flight is never fresh", async () => {
+  const { data, raw } = world();
+  await withRepoLock(REPO, async () => {
+    let release = () => {};
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const admitting = withRepoLock(REPO, async () => {
+      await gate;
+      pr(raw, "o/r#9", "converging", "p9");
+    });
+    const snap = await snapshotTrackedRuns(data, REPO);
+    assertEquals(snap.fresh, false);
+    release();
+    await admitting;
+    assertEquals((await currentTrackedForTest(data, snap)).prs.map((p) => p.pr_key), ["o/r#9"]);
+  });
+});
+
+test("#1366 review: rollback never tombstones a row in a repo outside the snapshot", async () => {
+  const { data, raw } = world();
+  raw.exec(`INSERT INTO repo_locks (repo, run_key, mode, state, requested_at, granted_at, process_key) VALUES
+    ('o/r', 'o/r#4', 'exclusive', 'held', 't', 't', 'old')`);
+  let snap: Awaited<ReturnType<typeof snapshotLockRowsIn>> = { keys: [], rows: [] };
+  await serialTx(data.open(), async (q) => {
+    snap = await snapshotLockRowsIn(q, ["old", "o/r#4"]);
+  });
+  // An independent acquire under a captured key, in ANOTHER repo, after the snapshot.
+  raw.exec(`INSERT INTO repo_locks (repo, run_key, mode, state, requested_at, granted_at, process_key) VALUES
+    ('x/y', 'o/r#4', 'shared', 'held', 't', 't', 'old')`);
+  await restoreLockRows(data, snap);
+  assertEquals(raw.prepare(`SELECT state FROM repo_locks WHERE repo = 'x/y'`).get()?.state, "held");
+});
