@@ -1705,7 +1705,14 @@ components:
     ComputeExecutionPage:
       type: object
       description: "reserved for #1560"
-      properties: {}
+      required: [items, page]
+      properties:
+        items: { type: array, items: { type: object } }
+        page:
+          type: object
+          required: [totalItems]
+          properties:
+            totalItems: { type: integer }
     ComputeGuidanceReport:
       type: object
       description: "reserved for #1561"
@@ -7211,6 +7218,7 @@ paths:
         - name: agent
           in: path
           required: true
+          example: "implement-task"
           schema: { type: string }
           description: "The agent."
       responses:
@@ -7250,6 +7258,7 @@ paths:
         - name: delivery
           in: path
           required: true
+          example: "nanobpm/nano-workforce#1557"
           schema: { type: string }
           description: "The delivery."
       responses:
