@@ -191,6 +191,7 @@ test("releasePrRunLock is idempotent and ignores a malformed key", async () => {
   assertEquals(await releasePrRunLock(data, engine, "not-a-pr"), false);
   pr(raw, "o/r#50", "converging", "c1");
   await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#50", mode: "shared", processKey: "c1" });
+  raw.exec(`UPDATE pull_requests SET status = 'merged' WHERE pr_key = 'o/r#50'`); // callers write the terminal status first
   assertEquals(await releasePrRunLock(data, engine, "o/r#50"), true);
   assertEquals(await releasePrRunLock(data, engine, "o/r#50"), false);
 });
@@ -430,6 +431,7 @@ test("review #6: a parked hold is finalised by the PR's terminal release", async
   pr(raw, "o/r#1", "waiting_deps", "mA");
   await acquireRepoLock(full, engine, { repo: REPO, runKey: "o/r#1", mode: "shared", processKey: "mA" });
   await parkPrRunSharedHold(full, engine, "o/r#1", { status: "waiting_deps", processKey: "mA" });
+  raw.exec(`UPDATE pull_requests SET status = 'merged' WHERE pr_key = 'o/r#1'`);
   await releasePrRunLock(full, engine, "o/r#1");
   assertEquals(lockRow(raw, "o/r#1")?.state, "released");
   assertEquals(await reacquireParkedPrRunLock(full, engine, "o/r#1"), true);
@@ -740,3 +742,44 @@ for (const variant of ["late association", "restart from a parked parent"] as co
     assertEquals(states.filter((s) => s === "held").length, 1);
   });
 }
+
+test("review #8: releasePrRunLock is settledness-fenced by default (merged write then a resubmitted successor)", async () => {
+  const { data, raw, engine } = world();
+  pr(raw, "o/r#50", "converging", "c2");
+  await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#50", mode: "shared", processKey: "c2" });
+  assertEquals(await releasePrRunLock(data, engine, "o/r#50"), false);
+  const { releasePrRunLockBestEffort } = await import("./service.ts");
+  await releasePrRunLockBestEffort(data, engine, "o/r#50", "mark-merged");
+  assertEquals(lockRow(raw, "o/r#50")?.state, "held");
+  raw.exec(`UPDATE pull_requests SET status = 'merged' WHERE pr_key = 'o/r#50'`);
+  assertEquals(await releasePrRunLock(data, engine, "o/r#50"), true);
+  assertEquals(lockRow(raw, "o/r#50")?.state, "released");
+});
+
+test("review #8: reacquiring an already-held PR hold never reads the repo's whole lock history", async () => {
+  const { full, raw, engine } = world();
+  pr(raw, "o/r#1", "waiting_merge", "mA");
+  for (let i = 0; i < 5; i++) {
+    pr(raw, `o/r#${100 + i}`, "converging", `t${i}`);
+    await acquireRepoLock(full, engine, { repo: REPO, runKey: `o/r#${100 + i}`, mode: "shared", processKey: `t${i}` });
+    raw.exec(`UPDATE pull_requests SET status = 'merged' WHERE pr_key = 'o/r#${100 + i}'`);
+    await releasePrRunLock(full, engine, `o/r#${100 + i}`);
+  }
+  await acquireRepoLock(full, engine, { repo: REPO, runKey: "o/r#1", mode: "shared", processKey: "mA" });
+  let historyReads = 0;
+  const open = full.open;
+  full.open = () => {
+    const db = open();
+    return {
+      ...db,
+      exec: db.exec.bind(db),
+      query: (sql: string, args?: unknown[]) => {
+        if (/FROM "repo_locks" WHERE "repo" = \? COLLATE NOCASE$/.test(sql.trim())) historyReads++;
+        return db.query(sql, args);
+      },
+    };
+  };
+  assertEquals(await reacquireParkedPrRunLock(full, engine, "o/r#1"), true);
+  assertEquals(historyReads, 0, "only the PR's own live rows are read");
+  assertEquals(lockRow(raw, "o/r#1")?.state, "held");
+});

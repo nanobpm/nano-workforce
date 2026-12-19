@@ -716,14 +716,15 @@ export async function rebindRepoLock(data: DataLayer, input: { repo: string; run
   });
 }
 
-/** Release PR run `prKey`'s lock on its terminal edge (merged / abandoned — issue #1316). Unfenced: a
- *  terminal PR run releases whichever incarnation holds it. `onlyIfPrSettled` re-checks settledness under
- *  the repo mutex, so a resubmitted live successor's lock survives (issue #1364 review). A malformed key
- *  is a no-op. */
+/** Release PR run `prKey`'s lock on its terminal edge (merged / abandoned — issue #1316). Incarnation-
+ *  unfenced, but settledness-fenced BY DEFAULT: it re-checks under the repo mutex that the PR no longer
+ *  reads active, so a resubmission that adopted the hold after the terminal write keeps it (fail closed —
+ *  every caller writes the terminal status first). Pass `onlyIfPrSettled: false` only to force. A
+ *  malformed key is a no-op. */
 export async function releasePrRunLock(data: DataLayer, engine: EngineClient | null, prKey: string, opts: { onlyIfPrSettled?: boolean } = {}): Promise<boolean> {
   const pr = parsePr(prKey);
   if (!pr) return false;
-  return (await releaseRepoLock(data, engine, { repo: pr.repo, runKey: prKey, ...(opts.onlyIfPrSettled ? { onlyIfPrSettled: true } : {}) })).released;
+  return (await releaseRepoLock(data, engine, { repo: pr.repo, runKey: prKey, onlyIfPrSettled: opts.onlyIfPrSettled ?? true })).released;
 }
 
 /** The lock rows that hold the repo for PR run `prKey`: its own row plus the hold of any feature run that
@@ -888,8 +889,22 @@ async function scanIfReacquireNeeded(data: DataLayer, repo: string, prKey: strin
  *  wait on the queued one). The parent's hold covers the PR whenever its mode is at least as strong, so
  *  the PR's own row is released; an exclusive own row under a merely shared parent is kept (dropping it
  *  would weaken the PR's protection). Caller holds the repo mutex. */
+/** The live (held/queued) rows of exactly `keys` in `repo` — a targeted read, never the repo's whole
+ *  lock history (released tombstones included), so the per-pass reacquire stays O(own holds) under the
+ *  mutex (issue #1364 review). Full-history reads are reserved for regranting. */
+async function liveRowsForKeys(data: DataLayer, repo: string, keys: ReadonlySet<string>): Promise<RepoLockRow[]> {
+  const ks = [...keys];
+  if (ks.length === 0) return [];
+  return data
+    .open()
+    .query<RepoLockRow>(
+      `SELECT * FROM "repo_locks" WHERE "repo" = ? COLLATE NOCASE AND "state" IN ('held','queued') AND "run_key" IN (${ks.map(() => "?").join(",")})`,
+      [repo, ...ks],
+    );
+}
+
 async function collapseDuplicatePrHold(data: DataLayer, repo: string, prKey: string, keys: ReadonlySet<string>): Promise<void> {
-  const live = (await rowsFor(data, repo)).filter((r) => keys.has(r.run_key) && isLive(r.state));
+  const live = await liveRowsForKeys(data, repo, keys);
   const own = live.find((r) => r.run_key === prKey);
   const parents = live.filter((r) => r.run_key !== prKey);
   if (!own || parents.length === 0) return;
@@ -917,14 +932,14 @@ async function reacquireUnderMutex(
   const keys = new Set((await db.query<{ feature_key: string }>(`SELECT "feature_key" FROM "feature_runs" WHERE "pr_key" = ?`, [prKey])).map((r) => r.feature_key));
   keys.add(prKey);
   await collapseDuplicatePrHold(data, repo, prKey, keys);
-  const mine = (await rowsFor(data, repo)).filter((r) => keys.has(r.run_key) && isLive(r.state));
+  const mine = await liveRowsForKeys(data, repo, keys);
   if (mine.length === 0) return true;
   if (mine.some((r) => r.state === "queued")) {
     // No pre-mutex snapshot: the row turned parked/queued after the cheap pre-check — retry next pass.
     if (!tracked) return false;
     await regrant(data, engine, repo, ts, tracked, prKey);
   }
-  return (await rowsFor(data, repo)).filter((r) => keys.has(r.run_key) && isLive(r.state)).every((r) => r.state === "held");
+  return (await liveRowsForKeys(data, repo, keys)).every((r) => r.state === "held");
 }
 
 /** Reclaim locks a SETTLED PR run can no longer release (issue #1364 review): the PR-owned row, and a
