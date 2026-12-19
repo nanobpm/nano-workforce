@@ -62,9 +62,28 @@ test("neither source requiring linear history answers false", async () => {
   assertEquals(result, false);
 });
 
-test("an empty rules list with an unreadable (403) protection answers false", async () => {
+test("an empty rules list with an unreadable (403) protection answers null (incomplete negative evidence)", async () => {
   const { result } = await run({ "/rules/branches/main": { status: 200, body: [] }, "/branches/main/protection": { status: 403, body: {} } });
-  assertEquals(result, false);
+  assertEquals(result, null);
+});
+
+test("a failed rules read with readable protection lacking the rule answers null", async () => {
+  const { result } = await run({
+    "/rules/branches/main": { status: 500, body: {} },
+    "/branches/main/protection": { status: 200, body: { required_linear_history: { enabled: false } } },
+  });
+  assertEquals(result, null);
+});
+
+test("a rule on a full first page is kept even when the next page fails", async () => {
+  const full = [...Array.from({ length: 99 }, () => ({ type: "pull_request" })), { type: "required_linear_history" }];
+  const { result, urls } = await run({
+    "/rules/branches/main": { status: 200, body: full },
+    "/rules/branches/main#2": { status: 500, body: {} },
+    "/branches/main/protection": { status: 403, body: {} },
+  });
+  assertEquals(result, true);
+  assertEquals(urls.length, 1);
 });
 
 test("every read failing answers null", async () => {
