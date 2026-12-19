@@ -1,3 +1,17 @@
+## [0.290.0](https://github.com/nanobpm/nano-workforce/compare/v0.289.0...v0.290.0) (2026-12-19)
+
+### Features
+
+* **compute:** parse Bash resource measurements from Agent History ([#1574](https://github.com/nanobpm/nano-workforce/issues/1574)) ([e2a8ebc](https://github.com/nanobpm/nano-workforce/commit/e2a8ebc6a8ff9bb03022807f220c5729a574ce53)), closes [#1552](https://github.com/nanobpm/nano-workforce/issues/1552)
+
+### Performance Improvements
+
+* **friction:** dedupe in-progress sweep re-activations and widen byte accounting ([#1571](https://github.com/nanobpm/nano-workforce/issues/1571)) ([184a132](https://github.com/nanobpm/nano-workforce/commit/184a132d278f1b46afce7f8df8464565f05660ed)), closes [#1536](https://github.com/nanobpm/nano-workforce/issues/1536) [#1536](https://github.com/nanobpm/nano-workforce/issues/1536)
+
+### Code Refactoring
+
+* **contracts:** register the ProcessObservation type contract ([#1567](https://github.com/nanobpm/nano-workforce/issues/1567)) ([7da027e](https://github.com/nanobpm/nano-workforce/commit/7da027e57a2ec514c18ee75f626b76d1c62cb4ec)), closes [#1485](https://github.com/nanobpm/nano-workforce/issues/1485)
+
 ## [0.289.0](https://github.com/nanobpm/nano-workforce/compare/v0.288.0...v0.289.0) (2026-12-19)
 
 ### Features
