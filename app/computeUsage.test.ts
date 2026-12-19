@@ -358,3 +358,16 @@ test("attribution: a single-lease job's commands are charged to its worker", () 
   const s = computeBreakdown(db, { since: "24h", nowMs: NOW, by: "worker" });
   assertEquals(s.groups.map((g) => [g.key, g.commands]), [["w-A", 2]]);
 });
+
+test("attribution: a job seen leased by a different worker charges none of its commands to the first worker", () => {
+  const db = freshDb();
+  // Lease L1 (w-A) ran no command; the poller then saw w-B lease the job. All commands share L2.
+  db.run(
+    "INSERT INTO agent_job_attempts (job_key, process_instance_key, job_type, first_seen_at, activated_at, worker, worker_changed_at, updated_at) VALUES ('J1', 'P1', 'senior:feature', ?, ?, 'w-A', ?, ?)",
+    [iso(9000), iso(9000), iso(5000), iso(5000)],
+  );
+  insert(db, { key: "a", at: iso(4000), jobKey: "J1", activation: "L2" });
+  insert(db, { key: "b", at: iso(3000), jobKey: "J1", activation: "L2" });
+  const s = computeBreakdown(db, { since: "24h", nowMs: NOW, by: "worker" });
+  assertEquals(s.groups.map((g) => [g.key, g.commands]), [["unknown", 2]]);
+});

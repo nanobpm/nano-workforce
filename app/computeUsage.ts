@@ -147,7 +147,7 @@ export function computeRows(db: SqliteDb, fromIso: string, toIso: string): Compu
               (SELECT p.repo FROM plans p WHERE p.process_key IN (u.root_process_instance_key, u.process_instance_key) LIMIT 1)
             ) AS repo,
             a.job_type AS agent,
-            CASE WHEN COALESCE(ac.n, 0) <= 1
+            CASE WHEN COALESCE(ac.n, 0) <= 1 AND a.worker_changed_at IS NULL
                   AND (a.activated_at IS NULL OR julianday(u.produced_at) >= julianday(a.activated_at))
                  THEN a.worker END AS worker,
             u.element_id, u.commit_status, u.measurement_state, u.cpu_us, u.wall_us, u.max_rss_bytes
