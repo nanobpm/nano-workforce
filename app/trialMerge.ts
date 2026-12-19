@@ -190,24 +190,31 @@ export function trialMergeFromPrRuns(input: {
   mergeable: boolean | null;
   baseTipAt: string | null;
   jobs: readonly PrRunJob[];
+  /** Selected evidence runs that have not completed yet (e.g. still queued with no jobs listed). Any
+   *  such run may hold a gate whose jobs are not visible yet, so it withholds a verdict. */
+  incompleteRuns?: number;
 }): TrialMergeResult | null {
   if (input.mergeable === false) return "merge-conflict";
   const tipMs = Date.parse(input.baseTipAt ?? "");
   if (!Number.isFinite(tipMs) || input.checks.length === 0) return null;
+  if ((input.incompleteRuns ?? 0) > 0) return null;
   let failed = false;
   for (const check of new Set(input.checks)) {
     // Supersede only WITHIN one workflow: a later success in workflow B never masks workflow A's failure.
-    const latest = new Map<string, PrRunJob>();
+    // Keep EVERY matching job of the latest run: jobs of one run share its timestamp, so two
+    // same-named jobs in one run are both gates (a green first job never masks a red second one).
+    const latest = new Map<string, { at: number; jobs: PrRunJob[] }>();
     for (const j of input.jobs) {
       if (j.name !== check) continue;
       const at = Date.parse(j.runCreatedAt);
       if (!Number.isFinite(at) || at < tipMs) continue;
       const cur = latest.get(j.workflowId);
-      if (cur === undefined || at > Date.parse(cur.runCreatedAt)) latest.set(j.workflowId, j);
+      if (cur === undefined || at > cur.at) latest.set(j.workflowId, { at, jobs: [j] });
+      else if (at === cur.at) cur.jobs.push(j);
     }
     if (latest.size === 0) return null;
     // Every retained gate must be decided; any failure fails, any undecided gate gives no verdict.
-    for (const j of latest.values()) {
+    for (const j of [...latest.values()].flatMap((g) => g.jobs)) {
       if (j.status !== "completed") return null;
       if (j.conclusion === "failure" || j.conclusion === "timed_out") failed = true;
       else if (j.conclusion !== "success") return null;
@@ -221,6 +228,8 @@ export interface PrWorkflowRun {
   id: string;
   workflowId: string;
   createdAt: string;
+  /** The run's status (`completed` once finished); absent when unknown. */
+  status?: string | null;
   /** The run's associated PRs, with the head/base SHAs GitHub recorded for each. */
   pullRequests: readonly { number: number; headSha: string | null; baseSha: string | null }[];
 }

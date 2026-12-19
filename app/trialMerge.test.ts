@@ -139,6 +139,13 @@ test("trialMergeFromPrRuns: PR-alone evidence decides only from runs fresher tha
     trialMergeFromPrRuns({ ...base, jobs: [job("test", "success", "2026-12-18T10:05:00Z", "completed", "wf-a"), job("test", "success", "2026-12-18T10:06:00Z", "completed", "wf-b")] }),
     "clean",
   );
+  // Two same-named jobs in ONE run share its timestamp: both are gates, a red second job fails.
+  assertEquals(
+    trialMergeFromPrRuns({ ...base, jobs: [job("test", "success", "2026-12-18T10:05:00Z"), job("test", "failure", "2026-12-18T10:05:00Z")] }),
+    "suite-failed",
+  );
+  // A selected run still queued (no jobs listed yet) withholds the verdict even if another workflow is green.
+  assertEquals(trialMergeFromPrRuns({ ...base, incompleteRuns: 1, jobs: [job("test", "success", "2026-12-18T10:05:00Z")] }), null);
   // Every named check needs fresh evidence.
   assertEquals(trialMergeFromPrRuns({ ...base, checks: ["test", "lint"], jobs: [job("test", "success", "2026-12-18T10:05:00Z")] }), null);
   assertEquals(trialMergeFromPrRuns({ ...base, baseTipAt: null, jobs: [job("test", "success", "2026-12-18T10:05:00Z")] }), null);

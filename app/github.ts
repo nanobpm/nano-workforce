@@ -4679,6 +4679,7 @@ export async function fetchTrialMergeAlone(
     id: String(r.id),
     workflowId: String(r.workflow_id),
     createdAt: str(r.created_at) ?? "",
+    status: str(r.status),
     pullRequests: (Array.isArray(r.pull_requests) ? r.pull_requests.map(rec) : []).map((p) => ({
       number: typeof p.number === "number" ? p.number : Number.NaN,
       headSha: str(rec(p.head).sha),
@@ -4686,14 +4687,17 @@ export async function fetchTrialMergeAlone(
     })),
   }));
   const jobs: PrRunJob[] = [];
-  for (const run of selectTrialRuns(runs, Number(prNumber), headSha, currentBase)) {
+  const selected = selectTrialRuns(runs, Number(prNumber), headSha, currentBase);
+  // A queued/unfinished latest run may list no jobs yet; its gates are undecided, not absent.
+  const incompleteRuns = selected.filter((r) => r.status !== "completed").length;
+  for (const run of selected) {
     const body = rec(await get(`repos/${repo}/actions/runs/${run.id}/jobs?per_page=100`));
     for (const j of Array.isArray(body.jobs) ? body.jobs.map(rec) : []) {
       const name = str(j.name);
       if (name !== null) jobs.push({ name, workflowId: run.workflowId, status: str(j.status), conclusion: str(j.conclusion), runCreatedAt: run.createdAt });
     }
   }
-  return trialMergeFromPrRuns({ checks, mergeable, baseTipAt, jobs });
+  return trialMergeFromPrRuns({ checks, mergeable, baseTipAt, jobs, incompleteRuns });
 }
 
 /** Pure: the error-bearing tail of a job log (timestamps stripped), at most `max` lines. Each
