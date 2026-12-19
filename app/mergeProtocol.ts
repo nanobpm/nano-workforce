@@ -15,7 +15,7 @@
 // A repo that publishes neither keeps today's behaviour (DEFAULT_MERGE_PROTOCOL).
 
 import { classifyEscalation, type EscalationDisposition } from "./escalationTaxonomy.ts";
-import { fetchRepoFileStrict, isMergifyQueueCheck } from "./github.ts";
+import { fetchGithubRequiredChecks, fetchRepoFileStrict, type GithubRequiredCheck, isMergifyQueueCheck } from "./github.ts";
 import { classifyGithubError } from "./githubTransient.ts";
 import { DEFAULT_OVERLAP_POLICY, type OverlapPolicy, parseAreas, parseOverlapPolicy } from "./overlapPolicy.ts";
 
@@ -60,6 +60,10 @@ export interface MergeProtocol {
    * "is the required CI run present on the head?" by *these* checks — not by total rollup length,
    * which an unrelated always-on check (e.g. Mergify's "Merge Queue") would otherwise satisfy. */
   requiredChecks: RequiredCheck[];
+  /** Issue #901: the checks GitHub itself requires on the default branch (rulesets + classic
+   * protection), filled by {@link withGithubRequiredChecks} ONLY when the repo declares no
+   * `requiredChecks`. Consulted solely by `requiredChecksVerdict` to block on a settled red one. */
+  githubRequiredChecks?: GithubRequiredCheck[];
   /** Pointer to the human doc, for escalation messages. */
   doc?: string;
   /** Repo default for the opt-in auto-accept of residual "Needs a closer look" findings after N
@@ -351,6 +355,23 @@ export async function loadMergeProtocolChecked(
   cache.set(repo, { at: Date.now(), protocol });
   recordPolicyWarnings(repo, protocol);
   return protocol;
+}
+
+/** Issue #901: complete a loaded protocol with the checks GitHub requires on the default branch,
+ * so `classifyMergeability` blocks an `UNSTABLE` PR whose red check a ruleset (or classic branch
+ * protection) requires, even on a repo that declares no merge protocol. A protocol that DECLARES
+ * `requiredChecks` is returned untouched (the declaration is authoritative); a `null` (unreadable)
+ * protocol is completed onto the default one. Never throws: an unreadable GitHub policy adds none. */
+export async function withGithubRequiredChecks(
+  protocol: MergeProtocol | null,
+  repo: string,
+  token: string,
+  fetchRequired: (repo: string, token: string) => Promise<GithubRequiredCheck[]> = fetchGithubRequiredChecks,
+): Promise<MergeProtocol | null> {
+  if (protocol && protocol.requiredChecks.length > 0) return protocol;
+  const names = await fetchRequired(repo, token).catch(() => []);
+  if (names.length === 0) return protocol;
+  return { ...(protocol ?? DEFAULT_MERGE_PROTOCOL), githubRequiredChecks: names };
 }
 
 /** STRICT, uncached protocol read for safety gates (issue #1133 auto-accept): returns null when the

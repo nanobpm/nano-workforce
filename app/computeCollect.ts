@@ -341,6 +341,14 @@ async function readPendingKeys(engine: ComputeEngine, db: SqliteDb, run: RunRow,
   return { records: read.items, complete, resumeAfter: null, resumeKey: null, pendingAfter: complete ? pendingAfter : partialAfter, error: read.error };
 }
 
+/** Canonical millisecond ISO-8601 UTC form of a record timestamp, so text range comparisons on
+ *  `produced_at` order correctly (`…:09Z` would sort after `…:09.374Z`). Unparseable stays verbatim. */
+export function canonicalProducedAt(v: string | null | undefined): string | null {
+  if (v === null || v === undefined || v.trim() === "") return null;
+  const t = Date.parse(v);
+  return Number.isNaN(t) ? v : new Date(t).toISOString();
+}
+
 /** Write one run's records (+ cursor) atomically. Returns the number of result rows written. */
 export function writeRunRecords(
   db: SqliteDb,
@@ -426,7 +434,7 @@ export function writeRunRecords(
         run.root_process_instance_key,
         run.process_definition_id,
         run.element_id,
-        r.producedAt ?? null,
+        canonicalProducedAt(r.producedAt),
         r.commitStatus,
         call?.f ?? "unknown",
         call?.k ?? "unknown",

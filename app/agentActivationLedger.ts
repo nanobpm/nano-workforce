@@ -172,6 +172,8 @@ export interface AgentJobAttempt {
   first_seen_at: string;
   activated_at: string | null;
   worker: string | null;
+  /** First time a DIFFERENT worker was seen leasing this job (migration 234); null while single-worker. */
+  worker_changed_at?: string | null;
   updated_at: string;
 }
 
@@ -199,6 +201,9 @@ export async function recordAgentJobAttempt(
   }
   if (input.worker && !existing.activated_at) {
     await table.update(input.jobKey, { activated_at: input.now, worker: input.worker, updated_at: input.now });
+  } else if (input.worker && existing.worker && input.worker !== existing.worker && !existing.worker_changed_at) {
+    // Re-leased to a different worker: keep the first worker, but mark that it no longer owns every lease.
+    await table.update(input.jobKey, { worker_changed_at: input.now, updated_at: input.now });
   }
 }
 

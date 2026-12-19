@@ -31,6 +31,7 @@
           <nano:extend name="verifyCommand" type="string" optional="true" />
           <nano:extend name="prState" type="string" optional="true" />
           <nano:extend name="issueState" type="string" optional="true" />
+          <nano:extend name="includePrereleases" type="boolean" optional="true" />
         </nano:shape>
         <nano:shape id="ReadinessProbePoll" name="Readiness probe — poll policy">
           <nano:extend name="everyMs" type="integer" optional="true" />

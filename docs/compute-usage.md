@@ -82,3 +82,31 @@ failed transactions, budget exhaustion, equal timestamps, PENDING to DISCARDED o
 transitions, and reused call ids. The same file checks the migration on fresh and existing
 databases. An isolated end-to-end round trip against a live engine is to be confirmed once the
 producers (nano-coder resource telemetry and its relay) are rolled out.
+
+## Reading the projection (issue #1557)
+
+One canonical read, `app/computeUsage.ts`, serves Velocity and the CLI. It reads only the
+projection (plus the app's own `feature_runs` and `agent_job_attempts` for attribution), never the
+engine or transcripts, and never returns raw commands, output or environment.
+
+| Operation | Path | CLI |
+| --- | --- | --- |
+| `getComputeSummary` | `GET /app/api/compute` | `d8ctl … compute summary` |
+| `getComputeBreakdown` | `GET /app/api/compute/breakdown?by=…` | `d8ctl … compute breakdown` |
+| `getComputeStatus` | `GET /app/api/compute/status` | `d8ctl … compute status` |
+
+- `since` is `24h`, `7d`, `30d` or `90d`; the window is `[now - since, now)`. The summary carries an
+  hourly series over the whole window (empty hours are zero points).
+- Breakdown and filter dimensions: `command` (family), `kind`, `scope`, `repo`, `model`, `agent`
+  (job type), `worker`, `stage` (BPMN element) and `status` (commit status). A row that cannot be
+  attributed keeps the key `unknown`; filter on `unknown` to select those rows. `model` has no
+  source yet, so it is always `unknown`.
+- Metrics: commands, measured commands, coverage (`measured / commands`), CPU and wall seconds,
+  CPU and wall seconds per measured command, maximum and nearest-rank P95 command RSS bytes, and
+  counters by commit status and measurement state. CPU and wall time are additive. RSS is a
+  per-command OS maximum, never summed. Unmeasured commands count as commands, never as zero cost.
+- `collection` (and `getComputeStatus`) reports collector health separately from coverage: last
+  pass, lag, `partial`/`budgetExhausted`/`truncated` reads, errors, pending and finalized runs, and
+  `complete`.
+- Access control matches the other Velocity reads: when `NANO_PR_WEBHOOK_SECRET` is set, callers
+  must send it in `x-hook-secret`.

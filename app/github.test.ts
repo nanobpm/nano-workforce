@@ -3,7 +3,7 @@
 // the merge-exclusion graph. Force the token transport and stub `globalThis.fetch`.
 import { test } from "node:test";
 import { assert, assertEquals, assertRejects, assertStringIncludes } from "#test-assert";
-import { BaseBranchMustExistError, cancelPendingAutoMerge, nativeMergeArmed, fetchDraftHold, fetchIsDraft, outstandingRequiredChecks, checkConclusions, checkGateConclusions, hasCopilotWorkStarted, classifyBlockedCause, copilotWorkStartedSince, classifyMergeability, classifyPrLiveness, coalesceTitle, compareCommits, createPullRequest, ensureBaseBranch, ensurePromotionPr, failingCheckNames, fetchBranchHead, fetchIssueLabels, fetchIssueTitle, fetchPrFiles, fetchPrHead, fetchPrReviews, isNotAPullRequestError, listOpenIssues, logExcerpt, fetchMergeGroupFailures, fetchTrialMergeAlone, isMergeGroupFailureConclusion, restMergeView, listPrsForHead, markPullRequestReady, THREAD_PROBE_FAILED, updateBranchRef, type GhReview, type Mergeability, type PrState } from "./github.ts";
+import { BaseBranchMustExistError, cancelPendingAutoMerge, nativeMergeArmed, fetchDraftHold, fetchIsDraft, outstandingRequiredChecks, checkConclusions, checkGateConclusions, hasCopilotWorkStarted, classifyBlockedCause, copilotWorkStartedSince, classifyMergeability, classifyPrLiveness, coalesceTitle, compareCommits, createPullRequest, ensureBaseBranch, ensurePromotionPr, failingCheckNames, fetchBranchHead, fetchIssueLabels, fetchIssueTitle, fetchPrFiles, fetchPrHead, fetchPrReviews, readGithubJson, isNotAPullRequestError, listOpenIssues, logExcerpt, fetchMergeGroupFailures, fetchTrialMergeAlone, isMergeGroupFailureConclusion, restMergeView, listPrsForHead, markPullRequestReady, THREAD_PROBE_FAILED, updateBranchRef, type GhReview, type Mergeability, type PrState } from "./github.ts";
 import { DEFAULT_MERGE_PROTOCOL, type MergeProtocol, type RequiredCheck } from "./mergeProtocol.ts";
 
 // A fake `fetch` that serves `pages` of file batches; each page N (1-based) returns `pages[N-1]`
@@ -2078,6 +2078,49 @@ test("fetchDraftHold (token): the read carries an abort signal and an aborted re
   assertEquals(got, null);
 });
 
+test("PR #1396: a newer green same-named run from another app does not hide the required app's red run", async () => {
+  const { checkGateApps, githubRequiredChecksVerdict } = await import("./github.ts");
+  const rollup = [
+    { name: "build", conclusion: "FAILURE", completedAt: "2026-01-01T00:00:00Z", appId: 123 },
+    { name: "build", conclusion: "SUCCESS", completedAt: "2026-01-01T01:00:00Z", appId: 999 },
+  ];
+  const s = { failingChecks: 1, checkGateConclusions: checkGateConclusions(rollup), checkGateApps: checkGateApps(rollup) };
+  assertEquals(githubRequiredChecksVerdict(s, [{ name: "build", appId: 123 }]), "blocked");
+  // Same app reruns still collapse to the newest run (#348 semantics preserved).
+  const rerun = [
+    { name: "build", conclusion: "FAILURE", completedAt: "2026-01-01T00:00:00Z", appId: 123 },
+    { name: "build", conclusion: "SUCCESS", completedAt: "2026-01-01T01:00:00Z", appId: 123 },
+  ];
+  const s2 = { failingChecks: 0, checkGateConclusions: checkGateConclusions(rerun), checkGateApps: checkGateApps(rerun) };
+  assertEquals(githubRequiredChecksVerdict(s2, [{ name: "build", appId: 123 }]), "pass");
+});
+
+// PR #1396: policy reads are awaited by the poll loop, so a hung request OR a stalled body must
+// time out to `null` rather than block the pass forever.
+function abortable(init: RequestInit | undefined, settle: () => Promise<Response>): Promise<Response> {
+  const signal = init?.signal;
+  return new Promise((resolve, reject) => {
+    signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+    settle().then(resolve, reject);
+  });
+}
+test("readGithubJson: a hung request times out to null", async () => {
+  const hung = ((_u: string | URL | Request, init?: RequestInit) => abortable(init, () => new Promise<Response>(() => {}))) as typeof fetch;
+  assertEquals(await withTokenFetch(hung, () => readGithubJson("repos/o/r/hang-req", "t", 50)), null);
+});
+test("readGithubJson: a stalled response body times out to null", async () => {
+  const stalled = ((_u: string | URL | Request, init?: RequestInit) => {
+    const body = new ReadableStream({
+      start(c) {
+        c.enqueue(new TextEncoder().encode("["));
+        init?.signal?.addEventListener("abort", () => c.error(init.signal?.reason), { once: true });
+      },
+    });
+    return Promise.resolve(new Response(body, { status: 200 }));
+  }) as typeof fetch;
+  assertEquals(await withTokenFetch(stalled, () => readGithubJson("repos/o/r/hang-body", "t", 50)), null);
+});
+
 // PR #1515 review: the merge worker's default draft read must carry the CALLER's cancellation down
 // to the transport, so an abandoned bounded read does not keep running after the lock is released.
 test("fetchIsDraft (token): a caller abort cancels the in-flight request and fails closed to null", async () => {
@@ -2140,6 +2183,33 @@ test("fetchMergeGroupFailures pages past 100 unrelated runs and counts timed_out
   assertEquals(got?.failures[0]?.workflowId, "42", "the failing workflow is carried for trial-merge matching (PR #1541 review)");
   assert(urls[0].includes("created=%3E%3D2026-01-01T00%3A00%3A00.000Z"), "bounded to the enqueue time");
   assertEquals(isMergeGroupFailureConclusion("cancelled"), false);
+});
+
+test("PR #1396: the snapshot path (parseSnapshot → prStateFromSnapshot) carries app ids into checkGateApps", async () => {
+  const { githubRequiredChecksVerdict, prStateFromSnapshot } = await import("./github.ts");
+  const { parseSnapshot, PR_SNAPSHOT_FIELDS } = await import("./prSnapshot.ts");
+  assertStringIncludes(PR_SNAPSHOT_FIELDS, "app{databaseId}");
+  const run = (conclusion: string, completedAt: string, app: number) => ({
+    __typename: "CheckRun", databaseId: app, name: "build", status: "COMPLETED", conclusion, completedAt, checkSuite: { app: { databaseId: app }, workflowRun: null },
+  });
+  const pr = {
+    number: 1, state: "OPEN", mergedAt: null, isDraft: false, headRefOid: "abc", baseRefName: "main", mergeStateStatus: "UNSTABLE",
+    commits: { nodes: [{ commit: { statusCheckRollup: { contexts: { pageInfo: { hasNextPage: false }, nodes: [run("FAILURE", "2026-01-01T00:00:00Z", 123), run("SUCCESS", "2026-01-01T01:00:00Z", 999)] } } } }] },
+  };
+  const snap = parseSnapshot("o/r", 1, pr, Date.now());
+  const s = await prStateFromSnapshot(snap, "t");
+  assert(s !== null);
+  assertEquals(s.checkGateApps?.build?.slice().sort(), [123, 999]);
+  assertEquals(githubRequiredChecksVerdict(s, [{ name: "build", appId: 123 }]), "blocked");
+});
+
+test("PR #1396: a required check concluding STALE counts as failing, so the merge loop routes to fix-ci", () => {
+  const rollup = [{ name: "build", conclusion: "STALE", status: "COMPLETED", completedAt: "2026-12-19T00:00:00Z" }];
+  const names = failingCheckNames(rollup);
+  assertEquals(names, ["build"], "STALE is a hard (non-passing) conclusion");
+  const s = prState({ mergeStateStatus: "BLOCKED", failingChecks: names.length, failingCheckNames: names, unresolvedThreads: 0 });
+  assertEquals(classifyBlockedCause(s), "checks");
+  assertEquals(classifyMergeability(s), "blocked");
 });
 
 // PR #1541 review: the live trial-merge adapter (API parsing + evidence wiring), transport-stubbed.
