@@ -270,3 +270,34 @@ test("produced_at is canonicalised so mixed-precision timestamps compare correct
   assertEquals(computeRows(db, "2026-12-19T15:29:09.001Z", "2026-12-19T15:29:10Z").length, 0);
   assertEquals(computeRows(db, "2026-12-19T15:29:09Z", "2026-12-19T15:29:10Z").length, 1);
 });
+
+test("migration 232 backfills produced_at with ingestion's precision (truncate, never round)", () => {
+  const all = readMigrationSetFromDisk();
+  const backfill = all.filter((m) => m.name.startsWith("232_"));
+  assertEquals(backfill.length, 1);
+  const raw = new DatabaseSync(":memory:");
+  applyMigrationSet(raw, all.filter((m) => m.name < "232_"));
+  const legacy = [
+    "2026-12-19T15:29:09.1239Z",
+    "2026-12-19T15:29:09.9999Z",
+    "2026-12-19T15:29:09Z",
+    "2026-12-19T15:29:09.5Z",
+    "2026-12-19T15:29:09.374Z",
+    "2026-12-19T17:29:09.1239+02:00",
+    "not-a-date",
+  ];
+  legacy.forEach((at, i) => {
+    raw
+      .prepare(
+        `INSERT INTO compute_command_usage (agent_instance_key, history_item_key, produced_at, commit_status, command_family, measurement_state, collected_at, updated_at)
+         VALUES ('A', ?, ?, 'COMMITTED', 'test', 'unmeasured', ?, ?)`,
+      )
+      .run(`h${i}`, at, at, at);
+  });
+  applyMigrationSet(raw, backfill);
+  const rows = raw.prepare("SELECT history_item_key k, produced_at p FROM compute_command_usage ORDER BY k").all();
+  for (const r of rows) {
+    const i = Number(String(r.k).slice(1));
+    assertEquals(r.p, canonicalProducedAt(legacy[i]), `row ${legacy[i]}`);
+  }
+});
