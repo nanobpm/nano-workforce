@@ -90,7 +90,7 @@ function fakeGithub(opts: {
   body?: string;
   commits?: string[];
   headRef?: string;
-  provenance?: Array<{ number: number; body: string }>;
+  provenance?: Array<{ number: number; body: string; createdAt?: string | null }>;
   closedIssues?: number[];
   pullRequests?: number[];
   mergedAt?: string | null;
@@ -106,7 +106,7 @@ function fakeGithub(opts: {
         return { title: "feat: x", body: opts.body ?? "", baseRef: "main", headRef: opts.headRef ?? "feat/issue-1", commitMessages: opts.commits ?? [], mergedAt: opts.mergedAt === undefined ? NOW.toISOString() : opts.mergedAt };
       },
       async issuesWithProvenance() {
-        return (opts.provenance ?? []).map((p) => ({ ...p, url: `https://github.com/o/r/issues/${p.number}` }));
+        return (opts.provenance ?? []).map((p) => ({ ...p, createdAt: p.createdAt === undefined ? "2026-12-15T10:00:00Z" : p.createdAt, url: `https://github.com/o/r/issues/${p.number}` }));
       },
       async issueState(_repo, n) {
         if ((opts.pullRequests ?? []).includes(n)) return "pull_request";
@@ -734,6 +734,43 @@ test("#1259 a branch-matched issue already harvested under another PR is never r
     assertEquals(followUpsForPr(data, "o/r#7").map((r) => r.issue_ref), ["o/r#12"]);
     assertEquals(followUpsForPr(data, "o/r#8"), []);
     assertEquals(started, []);
+  });
+});
+
+test("#1519 a branch-matched follow-up filed AFTER the PR merged belongs to a newer run on the reused branch", async () => {
+  await withData(async (data) => {
+    await seedMergedPr(data, 7);
+    setFollowUpPolicy(data, "o/r#7", "dispatch");
+    const marker = "<!-- nwf:followup parent=o/r#1 branch=feat/issue-1 run=issue-1 -->";
+    // #12 was filed by the older run (before the merge); #13 by a restarted run after it merged.
+    const fake = fakeGithub({
+      body: "Closes #1",
+      mergedAt: "2026-12-16T09:00:00Z",
+      provenance: [
+        { number: 12, body: marker, createdAt: "2026-12-16T08:00:00Z" },
+        { number: 13, body: marker, createdAt: "2026-12-16T09:30:00Z" },
+        { number: 14, body: marker, createdAt: null },
+      ],
+    });
+    const { deps: d, started } = deps(fake);
+    await pollFollowUps(data, d);
+    assertEquals(followUpsForPr(data, "o/r#7").map((r) => r.issue_ref), ["o/r#12"]);
+    assertEquals(started.map((s) => s.split("@")[0]), ["o/r#12"]);
+  });
+});
+
+test("#1519 a follow-up whose marker names this PR is harvested regardless of filing time", async () => {
+  await withData(async (data) => {
+    await seedMergedPr(data, 7);
+    setFollowUpPolicy(data, "o/r#7", "off");
+    const fake = fakeGithub({
+      body: "Closes #1",
+      mergedAt: "2026-12-16T09:00:00Z",
+      provenance: [{ number: 12, body: "<!-- nwf:followup parent=o/r#1 pr=o/r#7 run=issue-1 -->", createdAt: "2026-12-16T09:30:00Z" }],
+    });
+    const { deps: d } = deps(fake);
+    await pollFollowUps(data, d);
+    assertEquals(followUpsForPr(data, "o/r#7").map((r) => r.issue_ref), ["o/r#12"]);
   });
 });
 

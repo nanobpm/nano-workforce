@@ -104,6 +104,14 @@ export function provenanceNames(prov: Partial<FollowUpProvenance> | null, prKey:
   return !!(prov.parent && parentRef && prov.parent.toLowerCase() === parentRef.toLowerCase());
 }
 
+/** Pure: was an issue filed at or before the PR merged? A branch-only provenance match is accepted only
+ *  then (issue #1519); an unreadable time on either side fails closed. */
+export function filedBeforeMerge(createdAt: string | null | undefined, mergedAt: string | null | undefined): boolean {
+  const c = Date.parse(createdAt ?? "");
+  const m = Date.parse(mergedAt ?? "");
+  return Number.isFinite(c) && Number.isFinite(m) && c <= m;
+}
+
 // ── Persistence ────────────────────────────────────────────────────────────────────────────────
 
 export type FollowUpStatus = "pending" | "review" | "approved" | "held" | "close" | "dispatched" | "closed" | "skipped" | "listed" | "auto-accept";
@@ -312,7 +320,7 @@ export interface FollowUpGithub {
   ): Promise<{ title: string; body: string; baseRef: string | null; headRef: string | null; commitMessages: string[]; mergedAt: string | null } | null>;
   /** Issues (in the PR's repo, by trusted authors) carrying a provenance marker naming `prKey` or the
    *  PR's head branch. Candidates only — the caller re-checks the parsed marker. */
-  issuesWithProvenance(repo: string, prKey: string, headRef: string | null): Promise<Array<{ number: number; url: string; body: string }>>;
+  issuesWithProvenance(repo: string, prKey: string, headRef: string | null): Promise<Array<{ number: number; url: string; body: string; createdAt: string | null }>>;
   /** `pull_request` — the number names a PR (the issues endpoint returns those too): never acted on. */
   issueState(repo: string, number: number): Promise<FollowUpIssueState>;
   /** Close the issue as not planned (idempotent). */
@@ -454,6 +462,10 @@ async function harvestPr(data: DataLayer, deps: FollowUpPassDeps, pr: { pr_key: 
     if (!(prov?.pr && prov.pr.toLowerCase() === pr.pr_key.toLowerCase())) {
       const prior = db.all("SELECT 1 FROM followups WHERE issue_ref = ? COLLATE NOCASE AND pr_key <> ? LIMIT 1", [`${pr.repo}#${issue.number}`, pr.pr_key]);
       if (prior.length > 0) continue;
+      // A branch is reused across restarts of the same issue (issue #1519): an issue filed AFTER this
+      // PR merged was filed by a LATER run on the same branch, never this one. Its filing time must
+      // fall inside this run's window; an unreadable filing time fails closed (not harvested).
+      if (!filedBeforeMerge(issue.createdAt, texts.mergedAt)) continue;
     }
     if (!found.has(key)) found.set(key, { url: issue.url, source: "provenance" });
   }
