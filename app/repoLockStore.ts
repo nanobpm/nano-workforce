@@ -956,16 +956,21 @@ export async function coveringRunFor(data: DataLayer, repo: string, prKey: strin
   return (await coveringLockFor(data, repo, prKey))?.runKey ?? null;
 }
 
-/** {@link coveringRunFor} with the covering lock's state: a QUEUED parent protects nothing yet, so a
+/** {@link coveringRunFor} with the covering lock's state. A cover is either the owning feature run
+ *  (`feature_runs.pr_key`) or the owning plan-fanout run (`plan:<planKey>` via `plan_tasks.pr_key` /
+ *  `draft_pr_key`, issue #1529): a plan slice must not queue behind an exclusive run that is itself
+ *  queued behind the plan's shared hold while the plan waits for that slice to merge.  a QUEUED parent protects nothing yet, so a
  *  grant must wait until it is held (issue #1364 review). A held cover is preferred over a queued one. */
 async function coveringLockFor(data: DataLayer, repo: string, prKey: string): Promise<{ runKey: string; held: boolean } | null> {
   const rows = await data
     .open()
     .query<{ run_key: string; state: string }>(
-      `SELECT l."run_key", l."state" FROM "repo_locks" l JOIN "feature_runs" f ON f."feature_key" = l."run_key"
-        WHERE l."repo" = ? COLLATE NOCASE AND l."state" IN ('held','queued') AND f."pr_key" = ? AND l."run_key" != ?
+      `SELECT l."run_key", l."state" FROM "repo_locks" l
+        WHERE l."repo" = ? COLLATE NOCASE AND l."state" IN ('held','queued') AND l."run_key" != ?
+          AND (l."run_key" IN (SELECT "feature_key" FROM "feature_runs" WHERE "pr_key" = ?)
+            OR l."run_key" IN (SELECT '${PLAN_RUN_KEY_PREFIX}' || "plan_key" FROM "plan_tasks" WHERE "pr_key" = ? OR "draft_pr_key" = ?))
         ORDER BY CASE l."state" WHEN 'held' THEN 0 ELSE 1 END`,
-      [normaliseRepo(repo), prKey, prKey],
+      [normaliseRepo(repo), prKey, prKey, prKey, prKey],
     );
   const row = rows[0];
   return row ? { runKey: row.run_key, held: row.state === "held" } : null;

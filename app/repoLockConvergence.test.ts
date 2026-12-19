@@ -86,6 +86,26 @@ test("a QUEUED parent lock does not cover its child PR: the child waits, unqueue
   assertEquals(await acquire(job({ prKey: "o/r#50", repo: REPO }), app), { lockGranted: true });
 });
 
+test("issue #1529: a plan slice runs under the plan's shared hold — no deadlock behind a queued exclusive run", async () => {
+  const { data, raw, engine, app } = world();
+  raw
+    .prepare(`INSERT INTO plans (plan_key, repo, issue_number, issue_url, status, process_key, created_at, updated_at) VALUES ('o/r#7', ?, 7, 'u', 'planning', 'p1', 't', 't')`)
+    .run(REPO);
+  raw
+    .prepare(`INSERT INTO plan_tasks (plan_key, task_index, task_id, status, pr_key, created_at, updated_at) VALUES ('o/r#7', 0, 't0', 'opened', 'o/r#50', 't', 't')`)
+    .run();
+  await acquireRepoLock(data, engine, { repo: REPO, runKey: "plan:o/r#7", mode: "shared", processKey: "p1" });
+  assertEquals(lockRow(raw, "plan:o/r#7")?.state, "held");
+  // An exclusive run queues BEFORE the slice acquires.
+  feature(raw, "o/r#2", "running", "f2");
+  await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#2", mode: "exclusive", processKey: "f2" });
+  assertEquals(lockRow(raw, "o/r#2")?.state, "queued");
+  pr(raw, "o/r#50", "converging", "c1");
+  assertEquals(await coveringRunFor(data, REPO, "o/r#50"), "plan:o/r#7");
+  assertEquals(await acquire(job({ prKey: "o/r#50", repo: REPO }), app), { lockGranted: true });
+  assertEquals(lockRow(raw, "o/r#50"), undefined, "the slice does not queue behind the exclusive run");
+});
+
 test("merge handoff: the lock follows the PR run to its merge-loop instance, so cancelling THAT instance frees it", async () => {
   const { data, raw, engine } = world();
   pr(raw, "o/r#50", "converging", "c1");
