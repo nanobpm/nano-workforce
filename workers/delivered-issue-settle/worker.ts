@@ -70,7 +70,7 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   const recordQuestion = (question: string) => recordFeatureEscalation(app.data, { featureKey: job.variables.featureKey, question, jobKey: settleEscalationJobKey(settleInstanceKey, String(job.jobKey)) });
   const runProcessKey = job.variables.runProcessKey ?? "";
   // An instance started before the incarnation was carried has no key to compare: treat it as owning.
-  const stillOwns = () => (runProcessKey ? settleRunStillOwns(app.data, job.variables.featureKey, runProcessKey, settleInstanceKey) : Promise.resolve(true));
+  const stillOwns = () => (runProcessKey ? settleRunStillOwns(app.data, job.variables.featureKey, runProcessKey, settleInstanceKey, job.variables.settleClaim ?? "") : Promise.resolve(true));
   let out: Out;
   try {
     out = await runDeliveredIssueSettle({ rest, recordQuestion, stillOwns, serialize: (fn) => withFeatureLaunchLock(job.variables.featureKey.toLowerCase(), fn) }, job.variables);

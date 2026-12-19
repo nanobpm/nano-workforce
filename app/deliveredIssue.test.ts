@@ -55,6 +55,16 @@ test("check: closed issue, unmerged PR, or no PR → nothing to settle", async (
   assert.equal(none.calls.length, 0);
 });
 
+test("check: an object body with no recognised state is unreadable (fails closed, never 'none')", async () => {
+  const merged = { merged: true, state: "closed", merged_at: "2026-01-01T00:00:00Z" };
+  for (const issue of [{}, { state: "weird" }]) {
+    await assert.rejects(checkDeliveredIssue(fakeRest({ "GET repos/o/r/issues/7": issue, "GET repos/o/r/pulls/9": merged }).rest, "o/r", 7, ["o/r#9"]), DeliveredIssueUnreadableError);
+  }
+  for (const pull of [{}, { merged: false, merged_at: null }]) {
+    await assert.rejects(checkDeliveredIssue(fakeRest({ "GET repos/o/r/issues/7": { state: "open" }, "GET repos/o/r/pulls/9": pull }).rest, "o/r", 7, ["o/r#9"]), DeliveredIssueUnreadableError);
+  }
+});
+
 test("check: a GitHub read error propagates (the job retries, never silently skips)", async () => {
   await assert.rejects(checkDeliveredIssue(fakeRest({}).rest, "o/r", 7, ["o/r#9"]), /404/);
 });
@@ -301,6 +311,11 @@ test("store: merged incarnations are listed once, claimed once, installed, relea
   // row and a later genuine merge re-claims it for a new instance — the superseded one must bow out).
   assert.equal(await settleRunStillOwns(data, "o/r#1", "p1", "900"), true);
   assert.equal(await settleRunStillOwns(data, "o/r#1", "p1", "800"), false, "a superseded settle instance no longer owns");
+  // A replacement's pending claim window: the old instance must not pass on someone else's claim.
+  db.prepare(`UPDATE feature_issue_settles SET settle_key = 'starting:tnew' WHERE feature_key = 'o/r#1'`).run();
+  assert.equal(await settleRunStillOwns(data, "o/r#1", "p1", "900", "t3"), false, "a replacement's pending claim does not fence in the superseded instance");
+  assert.equal(await settleRunStillOwns(data, "o/r#1", "p1", "901", "tnew"), true, "the claim's own instance owns during its start window");
+  assert.equal(await settleRunStillOwns(data, "o/r#1", "p1", "901"), false, "no claim token: a pending claim never proves ownership");
   db.prepare(`DELETE FROM feature_issue_settles WHERE feature_key = 'o/r#1'`).run();
   assert.equal(await settleRunStillOwns(data, "o/r#1", "p1", "900"), false, "a released row retires the instance");
   assert.equal(await settleRunStillOwns(data, "o/r#1", "p1"), true, "a legacy caller without an instance key keeps the run fence only");

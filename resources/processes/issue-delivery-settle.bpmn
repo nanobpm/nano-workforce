@@ -37,6 +37,7 @@
         <nano:shape id="DeliveredIssueSettleIn" name="Delivered-issue settle — input">
           <nano:extend name="featureKey" type="string" />
           <nano:extend name="runProcessKey" type="string" optional="true" />
+          <nano:extend name="settleClaim" type="string" optional="true" />
           <nano:extend name="repo" type="string" />
           <nano:extend name="issueNumber" type="integer" />
           <nano:extend name="deliveredPrs" type="string" optional="true" />

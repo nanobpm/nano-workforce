@@ -54,6 +54,9 @@ export class DeliveredIssueUnreadableError extends Error {
   }
 }
 
+/** The only issue/PR `state` values GitHub returns; anything else is an unreadable body. */
+const KNOWN_STATES: ReadonlySet<string> = new Set(["open", "closed"]);
+
 /** Read GitHub: is `repo#issueNumber` still open while every PR in `prKeys` merged? An unparseable PR key,
  *  an unmerged PR, an empty PR list, or a closed issue all answer `none` (nothing to settle). Read errors
  *  — and an UNREADABLE response ({@link DeliveredIssueUnreadableError}) — propagate so the durable job
@@ -64,11 +67,13 @@ export async function checkDeliveredIssue(rest: Rest, repo: string, issueNumber:
   if (prs.length === 0 || prs.length !== prKeys.filter((k) => typeof k === "string" && k.trim() !== "").length) return none;
   const issue = rec(await rest("GET", `repos/${repo}/issues/${issueNumber}`));
   if (!issue) throw new DeliveredIssueUnreadableError(`${repo}#${issueNumber}`);
+  // Fail closed on an unrecognised shape (e.g. `{}`): only a known state may answer "nothing to settle".
+  if (!KNOWN_STATES.has(str(issue.state))) throw new DeliveredIssueUnreadableError(`${repo}#${issueNumber} (unrecognised state)`);
   if (issue.pull_request || str(issue.state) !== "open") return none;
   const urls: string[] = [];
   for (const pr of prs) {
     const pull = rec(await rest("GET", `repos/${pr.repo}/pulls/${pr.number}`));
-    if (!pull) throw new DeliveredIssueUnreadableError(pr.url);
+    if (!pull || !KNOWN_STATES.has(str(pull.state))) throw new DeliveredIssueUnreadableError(pr.url);
     // The ONE REST merge normaliser: a contradictory read (`merged:false` + `merged_at`, `merged:true` on an
     // open PR) is UNKNOWN — retry it, never dispatch a close on an unconfirmed merge.
     const view = restMergeView({ merged: typeof pull.merged === "boolean" ? pull.merged : undefined, merged_at: typeof pull.merged_at === "string" ? pull.merged_at : null, state: str(pull.state) });
@@ -398,7 +403,7 @@ export async function issueSettleSubjects(data: DataLayer): Promise<Map<string, 
 
 /** Does the run incarnation `runProcessKey` still own `featureKey` (its current, merged incarnation)? A
  *  re-dispatched successor run owns the remaining scope, so a delayed classifier verdict must not close it. */
-export async function settleRunStillOwns(data: DataLayer, featureKey: string, runProcessKey: string, settleInstanceKey = ""): Promise<boolean> {
+export async function settleRunStillOwns(data: DataLayer, featureKey: string, runProcessKey: string, settleInstanceKey = "", settleClaim = ""): Promise<boolean> {
   const db = data.open();
   const [row] = await db.query<{ process_key: string | null; status: string }>(`SELECT process_key, status FROM feature_runs WHERE feature_key = ?`, [featureKey]);
   if (!row || row.process_key !== runProcessKey || row.status !== "merged") return false;
@@ -406,9 +411,10 @@ export async function settleRunStillOwns(data: DataLayer, featureKey: string, ru
   // The settle ledger row must still name THIS settle instance: a false-merge retraction releases the row,
   // and a genuine merge later re-claims it for a NEW instance — the superseded one then bows out instead
   // of settling (and escalating) the same incarnation twice. A still-transient claim is the start window
-  // of this very instance (its key is installed right after creation), so it counts as ours.
+  // of an instance (its key is installed right after creation): it counts as ours ONLY when it carries
+  // THIS instance's own claim token — a replacement's pending `starting:<new-token>` must not pass.
   const [settle] = await db.query<{ settle_key: string }>(`SELECT settle_key FROM feature_issue_settles WHERE feature_key = ? AND run_process_key = ?`, [featureKey, runProcessKey]);
-  return !!settle && (settle.settle_key === settleInstanceKey || isSettleClaim(settle.settle_key));
+  return !!settle && (settle.settle_key === settleInstanceKey || (settleClaim !== "" && settle.settle_key === `${ISSUE_SETTLE_CLAIM}:${settleClaim}`));
 }
 
 /** The `feature_escalations.job_key` a settle instance records its question under: prefixed with the settle
