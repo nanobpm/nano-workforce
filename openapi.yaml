@@ -1505,7 +1505,7 @@ components:
         limit: { type: [integer, "null"] }
         nwf: { type: number, description: "Points attributed to nwf's own calls." }
         agent: { type: number, description: "Points attributed to agent calls reported by the broker." }
-        unattributed: { type: [number, "null"], description: "used minus attributed (the operator's own gh, other tools, uncosted calls)." }
+        unattributed: { type: [number, "null"], description: "used minus attributed, PER SNAPSHOT (issue 1410) — each sample interval's burn matched only against the calls in that interval (the operator's own gh, other tools, uncosted calls)." }
         calls: { type: integer }
         uncostedCalls: { type: integer }
     GithubUsageAlert:

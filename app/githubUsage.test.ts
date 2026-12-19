@@ -286,18 +286,48 @@ test("summary: hourly alerts cover a rate-limited pool absent from the sampled p
   assertEquals(s.coverage.firstSampleAt, iso(T0));
 });
 
-test("summary: unattributed comes from range totals, clamped once", () => {
+test("summary: unattributed is attributed per snapshot — calls offset only their own interval's burn (#1410)", () => {
   const db = githubUsageDb();
   const reset = (T0 + 10 * H) / 1000;
   recordRateLimitSamples(db, rateBody({ graphql: { limit: 5000, used: 100, reset } }), iso(T0));
-  recordRateLimitSamples(db, rateBody({ graphql: { limit: 5000, used: 120, reset } }), iso(T0 + 50 * 60_000));
-  recordRateLimitSamples(db, rateBody({ graphql: { limit: 5000, used: 121, reset } }), iso(T0 + H + 10 * 60_000));
-  // The 20-point burn was sampled in hour 0 but the agent calls are stamped in hour 1.
-  ingestAgentCalls(db, [agent({ ts: iso(T0 + H + 5 * 60_000), cost: 20 })]);
-  const s = githubUsageSummary(db, { since: "24h", nowMs: T0 + 2 * H });
+  recordRateLimitSamples(db, rateBody({ graphql: { limit: 5000, used: 120, reset } }), iso(T0 + 20 * 60_000));
+  recordRateLimitSamples(db, rateBody({ graphql: { limit: 5000, used: 121, reset } }), iso(T0 + 40 * 60_000));
+  // 20 points burnt in (00:00, 00:20] with no call; a 20-point call stamped in (00:20, 00:40] that
+  // burnt 1. Merged per hour, the call would "explain" the earlier burn (unattributed 1).
+  ingestAgentCalls(db, [agent({ ts: iso(T0 + 30 * 60_000), cost: 20 })]);
+  const s = githubUsageSummary(db, { since: "24h", nowMs: T0 + H });
   assertEquals(s.totals.used, 21);
   assertEquals(s.totals.agent, 20);
-  assertEquals(s.totals.unattributed, 1);
+  assertEquals(s.totals.unattributed, 20);
+  assertEquals(s.series[0]?.unattributed, 20);
+  // The rollup stores the same per-snapshot figure, so the hourly read agrees.
+  rollupGithubUsage(db, T0 + H + 60_000);
+  assertEquals(githubUsageSummary(db, { since: "7d", nowMs: T0 + H + 60_000 }).totals.unattributed, 20);
+});
+
+test("poolWindow: per-snapshot unattributed clamps each interval at 0", () => {
+  const s = (t: number, used: number) => ({ pool: "graphql", sampled_at: iso(t), rate_limit: 5000, used, remaining: 5000 - used, reset_at: "A" });
+  const calls = [
+    { ts: iso(T0 + 5 * 60_000), cost: 50 },
+    { ts: iso(T0 + 15 * 60_000), cost: 2 },
+  ];
+  const w = poolWindow("graphql", [s(T0, 0), s(T0 + 10 * 60_000, 10), s(T0 + 20 * 60_000, 20)], T0, T0 + H, calls);
+  assertEquals(w.used, 20);
+  assertEquals(w.unattributed, 8);
+  assertEquals(poolWindow("graphql", [s(T0, 0), s(T0 + 10 * 60_000, 10)], T0, T0 + H).unattributed, 10);
+});
+
+test("hourly summary: an hour missing from the rollup is an empty gap point, not dropped (#1377)", () => {
+  const db = githubUsageDb();
+  recordRateLimitSamples(db, rateBody({ graphql: { limit: 5000, used: 100, reset: (T0 + 30 * 60_000) / 1000 } }), iso(T0));
+  recordRateLimitSamples(db, rateBody({ graphql: { limit: 5000, used: 5, reset: (T0 + 4 * H) / 1000 } }), iso(T0 + 3 * H));
+  rollupGithubUsage(db, T0 + 4 * H + 60_000);
+  // Hours 1 and 2 have no samples (the sampler was down): no rollup row, yet they stay on the axis.
+  db.run("DELETE FROM github_pool_hourly WHERE hour IN (?, ?)", [iso(T0 + H), iso(T0 + 2 * H)]);
+  const s = githubUsageSummary(db, { since: "7d", nowMs: T0 + 4 * H + 60_000 });
+  assertEquals(s.series.map((p) => p.t), [iso(T0), iso(T0 + H), iso(T0 + 2 * H), iso(T0 + 3 * H)]);
+  assertEquals(s.series[1]?.used, null);
+  assertEquals(s.series[1]?.coveredMinutes, 0);
 });
 
 test("hour-boundary sample: its increase lands in the hour it opens, not lost from both", () => {
@@ -355,4 +385,22 @@ test("porcelain gh commands map to the pool they actually spend (issue #1429)", 
   }
   assertEquals(ghCommandPool("run"), "core");
   assertEquals(ghCommandPool("version"), "none");
+});
+
+test("poolWindow: across a reset, calls spent against the OLD window don't explain the new window's usage", () => {
+  const s = (t: number, used: number, reset: number) => ({ pool: "graphql", sampled_at: iso(t), rate_limit: 5000, used, remaining: 5000 - used, reset_at: iso(reset) });
+  const samples = [s(T0 + 50 * 60_000, 0, T0 + H), s(T0 + 65 * 60_000, 10, T0 + 2 * H)];
+  // A 100-point call at 00:55 hit the old window; only calls after the reset (01:00) explain the new 10.
+  assertEquals(poolWindow("graphql", samples, T0, T0 + 2 * H, [{ ts: iso(T0 + 55 * 60_000), cost: 100 }]).unattributed, 10);
+  // A missed reset: prev.reset_at still bounds the old window's calls.
+  const missed = [s(T0 + 50 * 60_000, 0, T0 + H), s(T0 + 150 * 60_000, 10, T0 + 3 * H)];
+  assertEquals(poolWindow("graphql", missed, T0, T0 + 3 * H, [{ ts: iso(T0 + 55 * 60_000), cost: 100 }, { ts: iso(T0 + 140 * 60_000), cost: 4 }]).unattributed, 6);
+  // …and only the LATEST window (opened at 02:00) explains it: a call in the expired 01:00–02:00 window doesn't.
+  assertEquals(poolWindow("graphql", missed, T0, T0 + 3 * H, [{ ts: iso(T0 + 90 * 60_000), cost: 100 }]).unattributed, 10);
+  assertEquals(poolWindow("graphql", missed, T0, T0 + 3 * H, [{ ts: iso(T0 + 2 * H), cost: 10 }]).unattributed, 0);
+  // A call stamped exactly at the reset (01:00) belongs to the NEW window (reset bound inclusive).
+  assertEquals(poolWindow("graphql", samples, T0, T0 + 2 * H, [{ ts: iso(T0 + H), cost: 10 }]).unattributed, 0);
+  // …but a call stamped exactly at the previous sample stays excluded (previous-sample bound exclusive).
+  const same = [s(T0 + 50 * 60_000, 0, T0 + H), s(T0 + 60 * 60_000, 10, T0 + 2 * H)];
+  assertEquals(poolWindow("graphql", same, T0, T0 + 2 * H, [{ ts: iso(T0 + 50 * 60_000), cost: 10 }]).unattributed, 10);
 });

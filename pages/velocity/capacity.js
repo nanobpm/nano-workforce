@@ -6,7 +6,7 @@
 //
 // `renderCapacity` is pure (no DOM) so it is unit-tested under Node; the module performs no DOM access
 // at load.
-import { chartWidthFor, esc, observeChartWidth, renderLineChartSvg } from "./chart.js";
+import { chartWidthFor, continuousHours, esc, observeChartWidth, renderLineChartSvg } from "./chart.js";
 
 const POLL_MS = 30_000;
 // Anchored to this module's OWN url (served at `<appMount>/velocity/capacity.js`), so `../app/api/…`
@@ -108,8 +108,10 @@ export function renderChartDisclosure(id, title, tableHtml, open) {
 }
 
 /** Each chart's spec (stable id, title, lines, extra chart options), derived from the summary. Pure. */
-function chartSpecs(series) {
-  const at = (i) => series[i].t;
+function chartSpecs(rows, times = rows.map((p) => p?.t)) {
+  const at = (i) => times[i];
+  // A null row is a sampling gap on the continuous axis (#1377): every line breaks there.
+  const series = { map: (f) => rows.map((p) => (p ? f(p) : null)) };
   return [
     ["queue-depth", "Queue depth", [
       { name: "avg queued", values: series.map((p) => p.queued), title: (i, v) => `${at(i)}: ${v} queued (avg)` },
@@ -216,12 +218,16 @@ export function capacityParts(s, width) {
   if (!series.length) {
     return { shape: "empty", filters, head: `${tiles}<p class="muted">No capacity samples recorded for this range yet.</p>`, charts: [] };
   }
-  const labels = series.map((p) => hourLabel(p.t, since));
-  const charts = chartSpecs(series).map(({ id, title, lines, extra }) => ({
+  // The SVG is drawn on a continuous hourly axis (gaps stay visible, #1377); the data tables keep one
+  // row per real point, so `lines` stays parallel to `series`.
+  const axis = continuousHours(series);
+  const labels = axis.times.map((t) => hourLabel(t, since));
+  const drawn = chartSpecs(axis.rows, axis.times);
+  const charts = chartSpecs(series).map(({ id, title, lines, extra }, k) => ({
     id,
     title,
     lines,
-    svg: renderLineChartSvg(labels, lines, { label: title, width, height: 220, points: series.length <= 48, ...extra }),
+    svg: renderLineChartSvg(labels, drawn[k].lines, { label: title, width, height: 220, points: axis.times.length <= 48, ...extra }),
   }));
   const head = `${tiles}<p class="muted">${esc(series.length)} hour(s) · ${esc(s.source === "raw" ? "raw samples" : "hourly rollup")}</p>`;
   return { shape: `charts:${charts.map((c) => c.id).join(",")}`, filters, head, charts };
