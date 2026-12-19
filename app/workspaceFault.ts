@@ -23,7 +23,7 @@ export const WORKSPACE_FAULT_KIND = "infrastructure";
 /** Lower-case regex (XML-Schema/FEEL- and JS-compatible: alternation, `?`, `[^…]` only) matching the
  * agent's report of a missing workspace. */
 export const WORKSPACE_FAULT_PATTERN =
-  "no provisioned workspaces?|workspaces? (is |was |are |were )?not provisioned|(agent_workspace|agent_repo_url|agent_repo_branch)[^a-z0-9]*(is |was )?(unset|not set|empty|missing)";
+  "no provisioned workspaces?|workspaces? (is |was |are |were )?not provisioned|(agent_workspace|agent_repo_url|agent_repo_branch)[^a-z0-9]*(is |was |are |were )?(unset|not set|empty|missing)";
 
 /** Is this round's reported text a "no provisioned workspace" fault? */
 export function isWorkspaceFaultText(...texts: unknown[]): boolean {
@@ -60,11 +60,22 @@ export function addHost(hosts: unknown, host: string | null | undefined): string
   return list.join("\n");
 }
 
+/** The fixed lead-in of every {@link workspaceFaultQuestion}. */
+export const WORKSPACE_FAULT_QUESTION_PREFIX = "Infrastructure: workspace not provisioned.";
+
+/** Is this escalation question an infrastructure (workspace-not-provisioned) escalation? Such a
+ * question is per-occurrence: its "retry" answer must never be recorded as a durable adjudication or
+ * replayed onto a LATER fault streak, or an unresolved provisioning failure would retry forever without
+ * reaching an operator again. */
+export function isWorkspaceFaultQuestion(question: unknown): boolean {
+  return typeof question === "string" && question.trim().startsWith(WORKSPACE_FAULT_QUESTION_PREFIX);
+}
+
 /** The infrastructure escalation question, naming the host(s) and the clone error when known. */
 export function workspaceFaultQuestion(input: { prKey: string; count: number; hosts: string; cloneError: string | null }): string {
   const hosts = input.hosts.split("\n").filter((h) => h !== "");
   return [
-    `Infrastructure: workspace not provisioned. ${input.count} consecutive review rounds on ${input.prKey} started without a provisioned workspace (AGENT_WORKSPACE / AGENT_REPO_URL / AGENT_REPO_BRANCH unset), so no review could run. These rounds were not counted as review rounds.`,
+    `${WORKSPACE_FAULT_QUESTION_PREFIX} ${input.count} consecutive review rounds on ${input.prKey} started without a provisioned workspace (AGENT_WORKSPACE / AGENT_REPO_URL / AGENT_REPO_BRANCH unset), so no review could run. These rounds were not counted as review rounds.`,
     `Host(s): ${hosts.length > 0 ? hosts.join(", ") : "unknown"}.`,
     `Clone error: ${input.cloneError ?? "not reported"}.`,
     "This is a worker-host fault, not a review decision: check the host's clone/provisioning (timeout, credentials, disk) and the job's repository envelope, then reply to retry the round.",

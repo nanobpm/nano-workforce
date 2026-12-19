@@ -8,11 +8,15 @@ import { makeHandler } from "../workers/workspace-fault/worker.ts";
 import {
   addHost,
   cloneErrorOf,
+  isWorkspaceFaultQuestion,
   isWorkspaceFaultText,
   WORKSPACE_FAULT_ESCALATE_AFTER,
   WORKSPACE_FAULT_KIND,
   workspaceFaultFeelCondition,
+  workspaceFaultQuestion,
 } from "./workspaceFault.ts";
+import { matchAdjudication, type PrAdjudicationRow } from "./adjudications.ts";
+import { questionFingerprint } from "./github.ts";
 
 const flat = readFileSync(new URL("../resources/processes/convergence-loop.bpmn", import.meta.url), "utf8").replace(/\n\s*/g, " ");
 const el = (tag: string, id: string) => flat.match(new RegExp(`<bpmn:${tag}\\b[^>]*\\bid="${id}".*?</bpmn:${tag}>`))?.[0] ?? "";
@@ -26,6 +30,9 @@ test("classifier: recognises the agent's no-workspace reports, not ordinary bloc
   // Plural reports must also count as the fault (review 6423408161).
   assert.ok(isWorkspaceFaultText("Workspaces were not provisioned for this round"));
   assert.ok(isWorkspaceFaultText("The workspaces are not provisioned"));
+  // Plural auxiliaries on grouped env-var reports (issue #1548 review).
+  assert.ok(isWorkspaceFaultText("AGENT_WORKSPACE, AGENT_REPO_URL and AGENT_REPO_BRANCH were unset"));
+  assert.ok(isWorkspaceFaultText("agent_workspace and agent_repo_url are missing"));
   assert.ok(!isWorkspaceFaultText("Blocked: should I drop the legacy API?"));
   assert.ok(!isWorkspaceFaultText(undefined, null));
 });
@@ -153,4 +160,15 @@ test("persist-escalation: an ordinary escalation breaks the workspace-fault stre
   assert.equal(out.workspaceFaultCount, 0);
   assert.equal(out.workspaceFaultHosts, "");
   assert.equal(out.workspaceFaultCloneError, "");
+});
+
+test("adjudication: an infrastructure retry answer is never replayed onto a later fault streak", () => {
+  const question = workspaceFaultQuestion({ prKey: "o/r#1", count: 2, hosts: "a worker host", cloneError: null });
+  assert.ok(isWorkspaceFaultQuestion(question));
+  assert.ok(!isWorkspaceFaultQuestion("Blocked: should I drop the legacy API?"));
+  const row: PrAdjudicationRow = {
+    id: 1, pr_key: "o/r#1", question_fingerprint: questionFingerprint(question), answer: "retry", adjudicated_by: "alice",
+    adjudicated_kind: "human", adjudicated_at: "2025-01-01T00:00:00.000Z", invalidated_at: null, source_completion_id: null,
+  };
+  assert.equal(matchAdjudication([row], question), undefined);
 });
