@@ -317,3 +317,24 @@ for (const prKey of [null, undefined, ""]) {
     assertEquals((updates.pull_requests ?? []).length, 0, "no PR row touched");
   });
 }
+
+// PR #1457 review (issue #1139): a superseded run's persist-round must never move the replacement
+// run's `current_round` — the ownership fence is enforced at this writer too, not only upstream.
+test("persist-round does NOT advance current_round when another process instance owns the PR", async () => {
+  const { app, rows, updates } = fakeApp();
+  app.data.table("pull_requests", "pr_key");
+  rows.pull_requests!.set("o/r#1", { pr_key: "o/r#1", process_key: "new", current_round: 3 });
+  const job = { processInstanceKey: "old", variables: { prKey: "o/r#1", round: 9, status: "addressed" } };
+  await handler(job as any, app as any);
+  assertEquals((rows.pull_requests!.get("o/r#1") as any).current_round, 3, "replacement run's round untouched");
+  assertEquals((updates.pull_requests ?? []).some((u: any) => u.patch.current_round === 9), false);
+});
+
+test("persist-round advances current_round when this process instance owns the PR", async () => {
+  const { app, rows } = fakeApp();
+  app.data.table("pull_requests", "pr_key");
+  rows.pull_requests!.set("o/r#1", { pr_key: "o/r#1", process_key: "mine", current_round: 3 });
+  const job = { processInstanceKey: "mine", variables: { prKey: "o/r#1", round: 4, status: "addressed" } };
+  await handler(job as any, app as any);
+  assertEquals((rows.pull_requests!.get("o/r#1") as any).current_round, 4);
+});

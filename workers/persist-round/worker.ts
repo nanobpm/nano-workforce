@@ -98,6 +98,18 @@ const handler: AppJobHandler<In> = async (job, app) => {
   // nullable `rounds.summary` column stays NULL rather than being coerced to "".
   const { prKey, round, status = "addressed", summary, repo, prNumber, prUrl, abandonUrl } = job.variables;
   const now = new Date().toISOString();
+  // Ownership fence (PR #1457 review, issue #1139): a superseded run's delivery (its process instance no
+  // longer named by `pull_requests.process_key`) must not advance the replacement run's `current_round`
+  // or record rounds/checkpoints on its behalf. Enforced at this writer too — defence in depth behind
+  // the persist-escalation fence — failing open only when either identity is absent (fresh row /
+  // synthetic job), the same rule as the converge-gate `ownsRun`.
+  const pik = job.processInstanceKey != null ? String(job.processInstanceKey) : null;
+  const owner =
+    (await app.data.table<{ pr_key: string; process_key: string | null }>("pull_requests", "pr_key").get(prKey))?.process_key ?? null;
+  if (owner !== null && pik !== null && String(owner) !== pik) {
+    app.log?.warn?.("persist-round: superseded run — round not recorded", { prKey, round, owner: String(owner), instance: pik });
+    return {};
+  }
 
   // Heal a missing FK parent (engine/app.db desync) before the child `rounds` insert so this
   // never dies with an opaque `FOREIGN KEY constraint failed` incident. Prefer the carried
