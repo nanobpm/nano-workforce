@@ -961,11 +961,11 @@ export async function coveringRunFor(data: DataLayer, repo: string, prKey: strin
  *  `draft_pr_key`, issue #1529): a plan slice must not queue behind an exclusive run that is itself
  *  queued behind the plan's shared hold while the plan waits for that slice to merge.  a QUEUED parent protects nothing yet, so a
  *  grant must wait until it is held (issue #1364 review). A held cover is preferred over a queued one. */
-async function coveringLockFor(data: DataLayer, repo: string, prKey: string): Promise<{ runKey: string; held: boolean } | null> {
+async function coveringLockFor(data: DataLayer, repo: string, prKey: string): Promise<{ runKey: string; held: boolean; mode: string } | null> {
   const rows = await data
     .open()
-    .query<{ run_key: string; state: string }>(
-      `SELECT l."run_key", l."state" FROM "repo_locks" l
+    .query<{ run_key: string; state: string; mode: string }>(
+      `SELECT l."run_key", l."state", l."mode" FROM "repo_locks" l
         WHERE l."repo" = ? COLLATE NOCASE AND l."state" IN ('held','queued') AND l."run_key" != ?
           AND (l."run_key" IN (SELECT "feature_key" FROM "feature_runs" WHERE "pr_key" = ?)
             OR l."run_key" IN (SELECT '${PLAN_RUN_KEY_PREFIX}' || "plan_key" FROM "plan_tasks" WHERE "pr_key" = ? OR "draft_pr_key" = ?))
@@ -973,7 +973,23 @@ async function coveringLockFor(data: DataLayer, repo: string, prKey: string): Pr
       [normaliseRepo(repo), prKey, prKey, prKey, prKey],
     );
   const row = rows[0];
-  return row ? { runKey: row.run_key, held: row.state === "held" } : null;
+  return row ? { runKey: row.run_key, held: row.state === "held", mode: row.mode } : null;
+}
+
+/** Retire PR run `prKey`'s OWN live row when a HELD cover (feature or plan parent) at least as strong
+ *  already protects it (issue #1529 review): a request queued before the cover was recognised would
+ *  otherwise sit behind an exclusive waiter that is itself waiting for the parent — a deadlock on merge
+ *  reacquisition. The parent is never parked or released here; an exclusive own row under a merely
+ *  shared cover is kept. Caller holds the repo mutex. */
+async function retireRowRedundantUnderCover(data: DataLayer, repo: string, prKey: string): Promise<void> {
+  const cover = await coveringLockFor(data, repo, prKey);
+  if (!cover?.held) return;
+  const own = (await liveRowsForKeys(data, repo, new Set([prKey])))[0];
+  if (!own) return;
+  if (own.mode === "exclusive" && cover.mode !== "exclusive") return;
+  await data
+    .open()
+    .exec(`UPDATE "repo_locks" SET "state" = '${RELEASED}' WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND "state" IN ('held','queued')`, [repo, prKey]);
 }
 
 /**
@@ -996,7 +1012,9 @@ export async function grantCoveredPrRun(
     if (!input.processKey) return "fenced";
     const exists = await data.open().query<{ pr_key: string }>(`SELECT "pr_key" FROM "pull_requests" WHERE "pr_key" = ?`, [input.prKey]);
     if (exists.length === 0) return "fenced";
-    return (await isLiveIncarnation(data, input.prKey, input.processKey)).live ? "granted" : "fenced";
+    if (!(await isLiveIncarnation(data, input.prKey, input.processKey)).live) return "fenced";
+    await retireRowRedundantUnderCover(data, repo, input.prKey);
+    return "granted";
   });
 }
 
@@ -1282,6 +1300,7 @@ async function reacquireUnderMutex(
   const keys = new Set((await db.query<{ feature_key: string }>(`SELECT "feature_key" FROM "feature_runs" WHERE "pr_key" = ?`, [prKey])).map((r) => r.feature_key));
   keys.add(prKey);
   await collapseDuplicatePrHold(data, repo, prKey, keys);
+  await retireRowRedundantUnderCover(data, repo, prKey);
   const mine = await liveRowsForKeys(data, repo, keys);
   if (mine.length === 0) return true;
   if (mine.some((r) => r.state === "queued")) {
