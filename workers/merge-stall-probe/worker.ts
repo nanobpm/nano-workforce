@@ -74,7 +74,7 @@ export interface StallProbeDeps {
   now: () => number;
   /** Take back a parked repo-lock hold (issue #1316 review); false while it still waits. Optional so
    *  GitHub-only tests need not stub it. */
-  reacquireLock?: (data: DataLayer, engine: EngineClient | null, prKey: string) => Promise<boolean>;
+  reacquireLock?: (data: DataLayer, engine: EngineClient | null, prKey: string, processKey?: string | null) => Promise<boolean>;
   /** Commit to merge work for a work verdict (issue #1364 review): re-checks stage, lane and lock under
    *  the repo mutex and records the claim (`waiting_merge` → `merging`). False → keep waiting. Optional
    *  so GitHub-only tests need not stub it. */
@@ -156,7 +156,7 @@ const realDeps: StallProbeDeps = {
   readProtocol: (repo, token) => loadMergeProtocolChecked(repo, token),
   isUpdatePending: (repo, prNumber, headOid) => isBehindBaseUpdatePending(repo, prNumber, headOid),
   now: () => Date.now(),
-  reacquireLock: claimMergeWorkLock,
+  reacquireLock: (data, engine, prKey, processKey) => claimMergeWorkLock(data, engine, prKey, undefined, processKey),
   commitWork: (data, engine, prKey, mergeState, processKey) =>
     commitMergeWork(
       data,
@@ -237,7 +237,7 @@ export function makeHandler(deps: StallProbeDeps): AppJobHandler<In, Out> {
   // `gw-merge-stall` re-polling past the stall cap: waiting on another run's lock is a bounded, live
   // wait, not "mergeability never settled". The wait also carries the stall round count unchanged
   // (`budgetHold`), so a long lock wait can't exhaust `mergeStallMax` before the first real verdict.
-  if (deps.reacquireLock && !(await deps.reacquireLock(app.data, app.engine ?? null, job.variables.prKey))) {
+  if (deps.reacquireLock && !(await deps.reacquireLock(app.data, app.engine ?? null, job.variables.prKey, job.processInstanceKey == null ? null : String(job.processInstanceKey)))) {
     app.log.info("merge-stall-probe: repo lock not yet taken back — deferring merge work", { prKey: job.variables.prKey });
     return { mergeState: "waiting", updatePending: true, failingChecks: 0, failingChecksList: "", reviewThreads: -1, pendingChecks: 0, ...account(st.headRefOid || null, "waiting", [], false, true) };
   }

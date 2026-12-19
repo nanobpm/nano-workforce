@@ -809,14 +809,28 @@ export async function reacquireParkedPrRunLock(data: DataLayer, engine: EngineCl
  *  ({@link HOLD_PARKING_STAGES}), checked under the same mutex the poller parks under. Otherwise the
  *  probe could take the hold back and dispatch CI-fix / rebase work that the poller's next parking pass
  *  strips of its lock. False → keep waiting (the poller leaves the stage once the lock is back). */
-export async function claimMergeWorkLock(data: DataLayer, engine: EngineClient | null, prKey: string, now?: string): Promise<boolean> {
+export async function claimMergeWorkLock(
+  data: DataLayer,
+  engine: EngineClient | null,
+  prKey: string,
+  now?: string,
+  processKey?: string | null,
+): Promise<boolean> {
   const pr = parsePr(prKey);
   if (!pr) return true;
   const repo = normaliseRepo(pr.repo);
   const ts = now ?? new Date().toISOString();
+  // Ownership fence (issue #1364 review): a stale probe from a retired merge loop must not touch the
+  // holds of the PR's current owner (requeue/collapse/regrant), so it is checked under the mutex
+  // BEFORE any reacquisition.
+  const owner = processKey == null ? null : String(processKey);
   const tracked = await scanIfReacquireNeeded(data, repo, prKey); // outside the mutex (issue #1338)
   return withKeyLock(lockKey(repo), async () => {
-    const cur = (await data.open().query<{ status: string }>(`SELECT "status" FROM "pull_requests" WHERE "pr_key" = ?`, [prKey]))[0];
+    const cur = (await data.open().query<{ status: string; process_key: string | number | null }>(
+      `SELECT "status", "process_key" FROM "pull_requests" WHERE "pr_key" = ?`,
+      [prKey],
+    ))[0];
+    if (owner !== null && (!cur || (cur.process_key == null ? "" : String(cur.process_key)) !== owner)) return false;
     if (cur && HOLD_PARKING_STAGES.has(cur.status)) return false;
     return reacquireUnderMutex(data, engine, repo, prKey, ts, tracked);
   });

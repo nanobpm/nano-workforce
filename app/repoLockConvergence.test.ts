@@ -534,6 +534,19 @@ test("review #10: merge-stall remediation cannot claim the lock while the PR is 
   }
 });
 
+test("review #11: a stale merge-stall probe cannot touch a successor owner's holds before its ownership fence", async () => {
+  const { full, raw, engine } = world();
+  pr(raw, "o/r#1", "converging", "c2"); // successor c2 owns the PR; the probe belongs to retired merge loop mA
+  feature(raw, "o/r#900", "running", "fX");
+  await acquireRepoLock(full, engine, { repo: REPO, runKey: "o/r#1", mode: "shared", processKey: "c2", now: "2026-01-01T00:00:01Z" });
+  await acquireRepoLock(full, engine, { repo: REPO, runKey: "o/r#900", mode: "exclusive", processKey: "fX", now: "2026-01-01T00:00:02Z" });
+  raw.exec(`UPDATE repo_locks SET state = 'queued' WHERE run_key = 'o/r#1'`); // a reacquire would requeue + regrant
+  assertEquals(await claimMergeWorkLock(full, engine, "o/r#1", undefined, "mA"), false, "stale owner is refused");
+  assertEquals(lockRow(raw, "o/r#1")?.state, "queued", "the successor's row is untouched");
+  assertEquals(lockRow(raw, "o/r#900")?.state, "queued", "no exclusive grant alongside the successor");
+  await claimMergeWorkLock(full, engine, "o/r#1", undefined, "c2"); // the true owner still may reacquire
+});
+
 // Human decision on PR #1364 (option c): a parent's hold covers its child PR only in the PR's own repo.
 // A cross-repository child locks its repo in its own right; the parent keeps no hold elsewhere.
 test("decision (c): a cross-repository feature PR does not retain its parent's hold — release and cancel free it", async () => {
