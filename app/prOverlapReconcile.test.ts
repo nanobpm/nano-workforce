@@ -133,6 +133,9 @@ test("detectPrOverlaps: merge-tree checks share ONE budget across peers (never-s
   const self = { ...B, prKey: "o/r#9", number: 9 };
   const added: string[] = [];
   let calls = 0;
+  // Fake clock + fake deadline (#1599): no wall-clock timing, so the outcome can't vary under load.
+  let clock = 1_000;
+  const deadlines: number[] = [];
   const io: OverlapIo = {
     ...detectIo(null, added, []),
     mergesCleanly: () => {
@@ -140,11 +143,15 @@ test("detectPrOverlaps: merge-tree checks share ONE budget across peers (never-s
       return new Promise<never>(() => {});
     },
     mergeTreeBudgetMs: 150,
+    now: () => clock,
+    raceDeadline: (_p, ms, label) => {
+      deadlines.push(ms);
+      clock += ms; // the never-settling check consumes its whole remaining budget, then expires
+      return Promise.reject(new Error(`${label} timed out after ${ms}ms`));
+    },
   };
-  const t0 = Date.now();
   await detectPrOverlaps(data, self, peers, new Set(), "", io);
-  const elapsed = Date.now() - t0;
-  assert(elapsed < 600, `total merge-tree time ${elapsed}ms exceeds one budget`);
+  assertEquals(deadlines, [150], "the first check is bounded by the full shared budget");
   assertEquals(calls, 1, "later peers skip once the shared budget is spent");
   assertEquals(added.length, 4, "every peer falls back to the file rule");
 });
