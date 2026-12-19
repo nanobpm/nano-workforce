@@ -7740,6 +7740,16 @@ export async function engineOpenEscalationKeys(
   engineRest?: EngineRest,
   opts: { timeoutMs?: number } = {},
 ): Promise<Set<string> | null> {
+  const tasks = await engineOpenEscalationTasks(engineRest, opts);
+  return tasks ? new Set(tasks.map((t) => t.userTaskKey)) : null;
+}
+
+/** The engine's CURRENT open escalation tasks (key + owning instance), from the SAME canonical paged
+ * sweep as {@link engineOpenEscalationKeys}; `null` when the sweep was partial/failed/timed out. */
+export async function engineOpenEscalationTasks(
+  engineRest?: EngineRest,
+  opts: { timeoutMs?: number } = {},
+): Promise<{ userTaskKey: string; elementId: string; processInstanceKey: string }[] | null> {
   const rest = engineRest ?? { restAddress: resolveEngineAddress().restAddress };
   const base = rest.restAddress.replace(/\/+$/, "");
   const headers = engineHeaderSource({ "content-type": "application/json" }, rest.auth);
@@ -7755,13 +7765,36 @@ export async function engineOpenEscalationKeys(
     }, opts.timeoutMs ?? ENGINE_OPEN_ESCALATION_TIMEOUT_MS);
   });
   const sweep = sweepOpenEscalationTasks(base, headers, controller.signal)
-    .then((s) => (s.complete && !controller.signal.aborted ? new Set(s.tasks.map((t) => t.userTaskKey)) : null))
+    .then((s) => (s.complete && !controller.signal.aborted ? s.tasks : null))
     .catch(() => null);
   try {
     return await Promise.race([sweep, deadline]);
   } finally {
     clearTimeout(timer);
   }
+}
+
+/** Answer fallback (issue #1479): the owning process instance of an open escalation task the
+ * `user_tasks` read model has NOT projected, located through the canonical PAGED engine sweep. A
+ * bare-key completion of an unprojected task otherwise falls back to an unscoped `openUserTasks()`,
+ * which reads only the engine's first page and 404s on a busy engine. Returns `undefined` when the
+ * task is projected (the completer scopes through the read model itself), or when the engine does not
+ * report it open / the sweep is unavailable (the completer's own resolution then decides). */
+export async function unprojectedEscalationInstance(
+  data: DataLayer,
+  userTaskKey: string,
+  engineRest?: EngineRest,
+): Promise<string | undefined> {
+  const key = userTaskKey.trim();
+  if (!key) return undefined;
+  try {
+    if (await userTasks(data).get(key)) return undefined;
+  } catch {
+    // read model unavailable → still try the engine
+  }
+  const open = await engineOpenEscalationTasks(engineRest);
+  const pik = open?.find((t) => t.userTaskKey === key)?.processInstanceKey.trim();
+  return pik || undefined;
 }
 
 /** Reconcile the unified Tasks-inbox read-model (`user_tasks`) against the engine's currently-open
@@ -8144,20 +8177,72 @@ export async function pollDeliveryProposals(data: DataLayer) {
   }
 }
 
-export async function pollUserTasks(
+/** Options for the escalation-inbox reconcile ({@link reconcileEscalationInbox} / {@link pollUserTasks}). */
+export interface UserTaskReconcileOpts {
+  /** PR conversation-comment reader for the human-assessment marker resume (issue #1037). Defaults
+   *  to the GitHub reader when `githubToken` is set; absent both, no marker resume is attempted. */
+  readAssessmentComments?: (repo: string, prNumber: number) => Promise<IssueComment[] | null>;
+  githubToken?: string;
+}
+
+/** The outcome of one escalation-inbox reconcile: the desired (engine-open, enriched) rows, and whether
+ *  the engine open set was COMPLETE (deletes are applied only then). */
+export interface EscalationInboxReconcile {
+  desired: UserTaskRow[];
+  complete: boolean;
+  /** PR answer tasks parked on a human assessment, whose GitHub marker read is deferred to the caller. */
+  assessmentCandidates: AssessmentCandidate[];
+}
+
+/** A parked PR answer task awaiting a `nano-assessment: accept <head>` marker (issue #1037). */
+export interface AssessmentCandidate {
+  userTaskKey: string;
+  elementId: string;
+  processInstanceKey: string;
+  repo: string;
+  prNumber: number;
+  head: string;
+  subjectKey: string;
+}
+
+/** Upper bound on the shared reconcile's engine sweep (issue #1479 review). */
+export const ESCALATION_RECONCILE_SWEEP_TIMEOUT_MS = 60_000;
+
+/** Upper bound on ONE task's enrichment inside the shared reconcile (issue #1479 review). Mutable only so
+ * tests can shorten it; a timed-out enrichment is treated exactly like a failed one. */
+export const escalationEnrichmentTimeout = { ms: 15_000 };
+
+let escalationInboxInflight: Promise<EscalationInboxReconcile> | null = null;
+
+/** Reconcile the `user_tasks` escalation read model against the ENGINE's open user tasks (issue #1479).
+ *
+ * The ONE canonical ingestion path for the escalation inbox / `escalations list`. It is engine-only and
+ * GitHub-independent (the assessment-marker read is deferred to `pollUserTasks`), so it is run from THREE places:
+ * the main poll pass (`pollUserTasks`), a dedicated engine-only loop in `main.ts` that is NOT queued
+ * behind the GitHub-consuming stages (on 2026-12-18 a pass stalled on GitHub timeouts and the inbox
+ * stopped ingesting for an hour while the engine held 38 open escalations), and `listEscalations` when
+ * the engine reports an open task the read model lacks (read-time adoption).
+ *
+ * Single-flight: a call while another is running joins it rather than starting a second, concurrent
+ * insert/delete plan over the same rows. */
+export function reconcileEscalationInbox(
   data: DataLayer,
   engine: EngineClient,
   engineRest?: EngineRest,
-  opts: {
-    /** PR conversation-comment reader for the human-assessment marker resume (issue #1037). Defaults
-     *  to the GitHub reader when `githubToken` is set; absent both, no marker resume is attempted. */
-    readAssessmentComments?: (repo: string, prNumber: number) => Promise<IssueComment[] | null>;
-    githubToken?: string;
-  } = {},
-) {
-  const readAssessmentComments =
-    opts.readAssessmentComments ??
-    (opts.githubToken !== undefined ? (repo: string, n: number) => listIssueComments(repo, n, opts.githubToken ?? "") : undefined);
+): Promise<EscalationInboxReconcile> {
+  if (escalationInboxInflight) return escalationInboxInflight;
+  const run = reconcileEscalationInboxPass(data, engine, engineRest).finally(() => {
+    escalationInboxInflight = null;
+  });
+  escalationInboxInflight = run;
+  return run;
+}
+
+async function reconcileEscalationInboxPass(
+  data: DataLayer,
+  engine: EngineClient,
+  engineRest: EngineRest | undefined,
+): Promise<EscalationInboxReconcile> {
   const at = now();
   // Raw-REST context (present in production; the reduced-capability seam host passes no `engineRest`) —
   // used by the engine-first sweep AND the escalation self-heal's callActivity-hierarchy confirmation.
@@ -8444,12 +8529,16 @@ export async function pollUserTasks(
   // and fall through to projecting the very row we just retired. Recording the key keeps the resume
   // one-shot and out of the inbox.
   const resumedByKey = new Set<string>();
-  const project = async (elementId: string | undefined, userTaskKey: string, processInstanceKey: string, rootProcessInstanceKey: string, formKey: string) => {
+  const assessmentCandidates: AssessmentCandidate[] = [];
+  // `live()` turns false once the per-task enrichment bound fires: a timed-out enrichment that later
+  // resumes must not apply late mutations (project a row, record a resume, queue an assessment, or
+  // auto-complete a task) on top of the fallback decision already taken for it.
+  const project = async (elementId: string | undefined, userTaskKey: string, processInstanceKey: string, rootProcessInstanceKey: string, formKey: string, live: () => boolean) => {
     if (!elementId) return;
     const rowKey = userTaskKey.trim();
     if (!rowKey || desiredByKey.has(rowKey) || resumedByKey.has(rowKey)) return;
     const ctx = await contextFor(elementId, userTaskKey, processInstanceKey, rootProcessInstanceKey, formKey);
-    if (!ctx) return;
+    if (!ctx || !live()) return;
     // Durable adjudication auto-resume (issue #806): before surfacing a NEW convergence `wait-answer`
     // to a human, check whether THIS PR already has a settled adjudication for the SAME question
     // (canonical `questionFingerprint`). If it does, resume the loop with the recorded answer through
@@ -8473,27 +8562,11 @@ export async function pollUserTasks(
     const assessedHead = assessmentHeadFromQuestion(ctx.question);
     if (assessedHead !== null) {
       const pr = ctx.subjectType === "pr" ? parsePr(ctx.subjectKey) : null;
-      if (pr && readAssessmentComments && (elementId === PR_WAIT_ANSWER_ELEMENT || elementId === PR_WAIT_MERGE_ANSWER_ELEMENT)) {
-        try {
-          const comments = await readAssessmentComments(pr.repo, pr.number);
-          const acceptor = comments ? assessmentAcceptor(comments, assessedHead) : null;
-          // A steward acceptance (issue #1358) is never resumed as a HUMAN decision: the steward's
-          // record step completes the task itself, with agent attribution.
-          if (acceptor && acceptor !== STEWARD_ACCEPTOR) {
-            const done = await completeEscalationAsHuman(data, engine, {
-              userTaskKey: rowKey,
-              operatorId: acceptor,
-              processInstanceKey,
-              variables: elementId === PR_WAIT_ANSWER_ELEMENT ? { answer: "accept", assessmentResume: true } : { answer: "accept" },
-            });
-            if (done.ok) {
-              resumedByKey.add(rowKey);
-              return;
-            }
-          }
-        } catch (err) {
-          console.error(`[poller] assessment marker resume (${ctx.subjectKey}): ${err}`);
-        }
+      // The GitHub marker read is DEFERRED out of this shared, single-flighted reconcile (issue #1479
+      // review): a stalled GitHub read here would block every joiner (the engine-only timer and
+      // read-time adoption). The task projects now; `pollUserTasks` reads the marker afterwards.
+      if (pr && (elementId === PR_WAIT_ANSWER_ELEMENT || elementId === PR_WAIT_MERGE_ANSWER_ELEMENT)) {
+        assessmentCandidates.push({ userTaskKey: rowKey, elementId, processInstanceKey, repo: pr.repo, prNumber: pr.number, head: assessedHead, subjectKey: ctx.subjectKey });
       }
     }
     if (assessedHead === null && elementId === PR_WAIT_ANSWER_ELEMENT && ctx.subjectType === "pr" && ctx.question && parsePr(ctx.subjectKey)) {
@@ -8508,6 +8581,7 @@ export async function pollUserTasks(
         // manufactured into a synthetic `human` actor — that would audit an unknown-provenance replay as
         // a first-hand human decision. Fail open to a fresh human task instead (Copilot review of #806).
         const adjudicatedBy = adjudication?.adjudicated_by?.trim();
+        if (!live()) return;
         if (adjudication && adjudicatedBy) {
           const resumed = await completeEscalationAutoApplied(data, engine, {
             userTaskKey: rowKey,
@@ -8526,8 +8600,11 @@ export async function pollUserTasks(
             // Link the auto-apply back to the replayed adjudication (issue #806) so a human revert of the
             // resulting completion invalidates this exact decision instead of it being silently re-applied.
             adjudicationId: adjudication.id,
+            // Fence the side effects themselves (issue #1479 review): a completion lookup that stalls
+            // past the enrichment deadline must not write the ledger or complete the task late.
+            live,
           });
-          if (resumed.ok) {
+          if (resumed.ok && live()) {
             resumedByKey.add(rowKey);
             return;
           }
@@ -8536,16 +8613,62 @@ export async function pollUserTasks(
         console.error(`[poller] adjudication auto-resume (${ctx.subjectKey}): ${err}`);
       }
     }
+    if (!live()) return;
     const row = buildUserTaskRow(ctx, at);
     if (row) desiredByKey.set(rowKey, row);
   };
 
   let sweepComplete = true;
+  const persistedBefore = await userTasks(data).all();
+  // Fault isolation (issue #1479): one task's enrichment failing (a read-model error, a hung/failed
+  // GitHub assessment read, an auto-resume throw) must never abort the reconcile and leave EVERY other
+  // open escalation un-ingested. Fall back to the bare engine-derived row (kind + instance) so the task
+  // is still listed and answerable, and treat the pass as incomplete so no delete is decided on it.
+  const projectIsolated = async (elementId: string | undefined, userTaskKey: string, processInstanceKey: string, rootProcessInstanceKey: string, formKey: string) => {
+    // Bounded per task (issue #1479 review): a stalled enrichment read (engine variable/element search,
+    // read-model query) must not hold the shared single flight and starve every later healthy task.
+    let alive = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const bound = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        alive = false;
+        reject(new Error(`enrichment timed out after ${escalationEnrichmentTimeout.ms}ms`));
+      }, escalationEnrichmentTimeout.ms);
+    });
+    try {
+      await Promise.race([project(elementId, userTaskKey, processInstanceKey, rootProcessInstanceKey, formKey, () => alive), bound]);
+    } catch (err) {
+      alive = false;
+      console.error(`[poller] user task ${userTaskKey}: enrichment failed, projecting the bare engine row: ${err}`);
+      sweepComplete = false;
+      if (!elementId || desiredByKey.has(userTaskKey) || resumedByKey.has(userTaskKey)) return;
+      // Preserve the previously enriched row (its question carries the human-only assessment marker
+      // that `refuseAutomatedAssessment` relies on) rather than overwriting it with a bare one.
+      const previous = persistedBefore.find((r) => r.user_task_key === userTaskKey);
+      if (previous) {
+        desiredByKey.set(userTaskKey, previous);
+        return;
+      }
+      // Fail CLOSED for the PR loop's answer tasks: a bare row (question null) would read as an ordinary,
+      // agent-answerable question, but the task may be a human-only assessment. Leave it unprojected —
+      // the agent completer then refuses it as "not yet projected" — until enrichment succeeds.
+      if (elementId === PR_WAIT_ANSWER_ELEMENT || elementId === PR_WAIT_MERGE_ANSWER_ELEMENT) return;
+      const subjectType = DEFAULT_SUBJECT_TYPE[elementId] ?? (isDeliveryHumanElement(elementId) ? "delivery" : "plan");
+      const row = buildUserTaskRow({ userTaskKey, elementId, subjectType, subjectKey: processInstanceKey, processKey: processInstanceKey || null, formKey: formKey.trim() || escalationFormId(elementId) || null }, at);
+      if (row) desiredByKey.set(userTaskKey, row);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
   if (rest) {
-    const sweep = await sweepOpenEscalationTasks(rest.base, rest.headers);
-    if (!sweep.complete) sweepComplete = false;
+    // Bounded (issue #1479 review): the shared reconcile owns the sweep's cancellation, so a stalled
+    // engine read can never hold the single flight (and every joiner) indefinitely.
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), ESCALATION_RECONCILE_SWEEP_TIMEOUT_MS);
+    const sweep = await sweepOpenEscalationTasks(rest.base, rest.headers, controller.signal).finally(() => clearTimeout(timer));
+    if (!sweep.complete || controller.signal.aborted) sweepComplete = false;
     for (const t of sweep.tasks) {
-      await project(t.elementId, t.userTaskKey, t.processInstanceKey, t.rootProcessInstanceKey, t.formKey);
+      await projectIsolated(t.elementId, t.userTaskKey, t.processInstanceKey, t.rootProcessInstanceKey, t.formKey);
     }
   } else {
     // Reduced-capability fallback (no raw-REST surface): typed-seam per-active-subject scan. The typed
@@ -8574,11 +8697,11 @@ export async function pollUserTasks(
         return;
       }
       // Direct tasks park on the subject's OWN instance, so their process/root instance IS `processKey`.
-      for (const t of direct) await project(t.elementId, t.userTaskKey, processKey, processKey, t.formKey ?? "");
+      for (const t of direct) await projectIsolated(t.elementId, t.userTaskKey, processKey, processKey, t.formKey ?? "");
       // Hierarchy tasks carry their own (child) `processInstanceKey` and the shared `rootProcessInstanceKey`
       // (= this subject) the engine reports, so `contextFor` correlates the child-instance task to the
       // tracked subject via the root rather than stranding it as an orphan.
-      for (const t of hierarchy) await project(t.elementId, t.userTaskKey, t.processInstanceKey ?? processKey, t.rootProcessInstanceKey ?? processKey, t.formKey ?? "");
+      for (const t of hierarchy) await projectIsolated(t.elementId, t.userTaskKey, t.processInstanceKey ?? processKey, t.rootProcessInstanceKey ?? processKey, t.formKey ?? "");
     };
     for (const status of FEATURE_ACTIVE_STATUSES) for (const run of await featureRuns(data).find({ status })) await scanInstance(run.process_key);
     for (const status of PLAN_ACTIVE_STATUSES) for (const plan of await plans(data).find({ status })) await scanInstance(plan.process_key);
@@ -8616,6 +8739,64 @@ export async function pollUserTasks(
   // delete still-open tasks from the inbox. Skip deletes this pass; the next complete pass reconciles.
   if (sweepComplete) for (const key of deletes) await userTasks(data).delete(key);
   else if (deletes.length > 0) console.error(`[poller] user-task sweep incomplete: kept ${deletes.length} row(s) pending a complete pass`);
+  return { desired, complete: sweepComplete, assessmentCandidates };
+}
+
+/** Resume parked PR answer tasks whose human-assessment marker (`nano-assessment: accept <H>`, issue
+ *  #1037) a trusted human posted. Runs OUTSIDE the shared reconcile flight (issue #1479 review) so a
+ *  stalled GitHub read never blocks engine-only ingestion. Any read/complete failure fails open: the
+ *  task stays in the inbox. Returns the resumed keys. */
+async function resumeAssessedEscalations(
+  data: DataLayer,
+  engine: EngineClient,
+  candidates: AssessmentCandidate[],
+  readAssessmentComments: (repo: string, prNumber: number) => Promise<IssueComment[] | null>,
+): Promise<Set<string>> {
+  const resumed = new Set<string>();
+  for (const c of candidates) {
+    try {
+      const comments = await readAssessmentComments(c.repo, c.prNumber);
+      const acceptor = comments ? assessmentAcceptor(comments, c.head) : null;
+      // A steward acceptance (issue #1358) is never resumed as a HUMAN decision: the steward's
+      // record step completes the task itself, with agent attribution.
+      if (!acceptor || acceptor === STEWARD_ACCEPTOR) continue;
+      const done = await completeEscalationAsHuman(data, engine, {
+        userTaskKey: c.userTaskKey,
+        operatorId: acceptor,
+        processInstanceKey: c.processInstanceKey,
+        variables: c.elementId === PR_WAIT_ANSWER_ELEMENT ? { answer: "accept", assessmentResume: true } : { answer: "accept" },
+      });
+      if (!done.ok) continue;
+      resumed.add(c.userTaskKey);
+      await userTasks(data).delete(c.userTaskKey);
+    } catch (err) {
+      console.error(`[poller] assessment marker resume (${c.subjectKey}): ${err}`);
+    }
+  }
+  return resumed;
+}
+
+export async function pollUserTasks(
+  data: DataLayer,
+  engine: EngineClient,
+  engineRest?: EngineRest,
+  opts: UserTaskReconcileOpts = {},
+) {
+  const at = now();
+  const rest = engineRest
+    ? {
+        base: engineRest.restAddress.replace(/\/+$/, ""),
+        headers: engineHeaderSource({ "content-type": "application/json" }, engineRest.auth),
+      }
+    : null;
+  const reconciled = await reconcileEscalationInbox(data, engine, engineRest);
+  const readAssessmentComments =
+    opts.readAssessmentComments ??
+    (opts.githubToken !== undefined ? (repo: string, n: number) => listIssueComments(repo, n, opts.githubToken ?? "") : undefined);
+  const resumed = readAssessmentComments
+    ? await resumeAssessedEscalations(data, engine, reconciled.assessmentCandidates, readAssessmentComments)
+    : new Set<string>();
+  const desired = reconciled.desired.filter((row) => !resumed.has(row.user_task_key));
 
   // ── Self-heal: `escalated` holds ONLY while parked (issue #642) ──────────────────────────────────
   // `record-feature-escalation` is the sole writer of `status="escalated"`, but the answer loop-back

@@ -27,6 +27,7 @@
 // delegate narrows the validated shape and applies the shared human-completion contract.
 
 import { completeEscalationAsHuman } from "../app/agentCompletion.ts";
+import { unprojectedEscalationInstance } from "../app/service.ts";
 import { userTasks } from "../app/userTasks.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
 
@@ -50,7 +51,13 @@ export default defineOperation("completeUserTask", async ({ body }, app) => {
   // so default to a generic handle rather than blocking the completion.
   const operatorId = str(body.operator) || "operator";
 
-  const r = await completeEscalationAsHuman(app.data, app.engine, { userTaskKey, operatorId, variables });
+  const r = await completeEscalationAsHuman(app.data, app.engine, {
+    userTaskKey,
+    operatorId,
+    variables,
+    // Issue #1479: a task the read model has not projected is located via the paged engine sweep.
+    processInstanceKey: await unprojectedEscalationInstance(app.data, userTaskKey),
+  });
   if (r.ok) {
     // Reconcile this operation's OWN action immediately: drop the read-model row so the Tasks page
     // stops offering a decision for a task that is now completed. The poller re-derives the same
