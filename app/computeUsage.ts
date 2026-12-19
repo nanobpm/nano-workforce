@@ -118,7 +118,11 @@ function nz(v: string | null | undefined): string {
 }
 
 /** The attributed rows produced in [fromIso, toIso). Repo comes from the feature run owning the
- *  (root) process instance, agent and worker from the job attempt; a missing join stays `unknown`. */
+ *  (root) process instance, else the plan (epic) run owning it (epic-child fan-out instances root at
+ *  the plan). Agent comes from the job attempt. The attempt row tracks only the LATEST lease (a
+ *  re-lease resets `activated_at`/`worker`), so a command produced before that activation ran under
+ *  an earlier lease and its worker is `unknown`, never charged to the latest worker. A missing join
+ *  stays `unknown`. */
 export function computeRows(db: SqliteDb, fromIso: string, toIso: string): ComputeRow[] {
   const rows = db.all<{
     produced_at: string;
@@ -136,8 +140,13 @@ export function computeRows(db: SqliteDb, fromIso: string, toIso: string): Compu
     max_rss_bytes: number | null;
   }>(
     `SELECT u.produced_at, u.command_family, u.command_kind, u.command_scope,
-            (SELECT fr.repo FROM feature_runs fr WHERE fr.process_key IN (u.root_process_instance_key, u.process_instance_key) LIMIT 1) AS repo,
-            a.job_type AS agent, a.worker AS worker,
+            COALESCE(
+              (SELECT fr.repo FROM feature_runs fr WHERE fr.process_key IN (u.root_process_instance_key, u.process_instance_key) LIMIT 1),
+              (SELECT p.repo FROM plans p WHERE p.process_key IN (u.root_process_instance_key, u.process_instance_key) LIMIT 1)
+            ) AS repo,
+            a.job_type AS agent,
+            CASE WHEN a.activated_at IS NULL OR julianday(u.produced_at) >= julianday(a.activated_at)
+                 THEN a.worker END AS worker,
             u.element_id, u.commit_status, u.measurement_state, u.cpu_us, u.wall_us, u.max_rss_bytes
        FROM compute_command_usage u
        LEFT JOIN agent_job_attempts a ON a.job_key = u.job_key

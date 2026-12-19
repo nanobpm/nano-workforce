@@ -306,3 +306,28 @@ test("migration 232 backfills produced_at with ingestion's precision (truncate, 
     assertEquals(r.p, canonicalProducedAt(legacy[i]), `row ${legacy[i]}`);
   }
 });
+
+test("attribution: an epic-child command whose root is a plan run takes the plan's repo", () => {
+  const db = freshDb();
+  db.run(
+    `INSERT INTO plans (plan_key, repo, issue_number, issue_url, status, process_key, created_at, updated_at)
+     VALUES ('o/epic#9', 'o/epic', 9, 'https://example.com/o/epic/issues/9', 'dispatched', 'PLANROOT', ?, ?)`,
+    [iso(0), iso(0)],
+  );
+  insert(db, { key: "1", at: iso(1000), root: "PLANROOT", cpuUs: 1_000_000 });
+  const s = computeBreakdown(db, { since: "24h", nowMs: NOW, by: "repo" });
+  assertEquals(s.groups.map((b) => b.key), ["o/epic"]);
+});
+
+test("attribution: commands from before a job was re-leased are not charged to the latest worker", () => {
+  const db = freshDb();
+  db.run(
+    "INSERT INTO agent_job_attempts (job_key, process_instance_key, job_type, first_seen_at, activated_at, worker, updated_at) VALUES ('J1', 'P1', 'senior:feature', ?, ?, 'w-latest', ?)",
+    [iso(5000), iso(5000), iso(5000)],
+  );
+  insert(db, { key: "old", at: iso(1000), jobKey: "J1", cpuUs: 1_000_000 });
+  insert(db, { key: "new", at: iso(6000), jobKey: "J1", cpuUs: 2_000_000 });
+  const s = computeBreakdown(db, { since: "24h", nowMs: NOW, by: "worker" });
+  const byKey = Object.fromEntries(s.groups.map((b) => [b.key, b.commands]));
+  assertEquals(byKey, { "w-latest": 1, unknown: 1 });
+});
