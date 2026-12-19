@@ -28,10 +28,12 @@
 import type {
   AgentHistoryFilter,
   AgentHistoryRecord,
+  AgentHistorySearchQuery,
   AgentInstanceFilter,
   AgentInstanceSearchQuery,
   AgentInstanceSummary,
   SearchPage,
+  SearchPageInfo,
 } from "@nanobpm/urban";
 import type {
   AgentHistory as WireAgentHistory,
@@ -49,10 +51,10 @@ import { listEnvelope } from "../apiShape.ts";
  */
 export interface AgentHistoryReader {
   searchAgentInstancesPage(query?: AgentInstanceSearchQuery): Promise<SearchPage<AgentInstanceSummary>>;
-  searchAgentInstanceHistory(
+  searchAgentInstanceHistoryPage(
     agentInstanceKey: string,
-    filter?: AgentHistoryFilter,
-  ): Promise<readonly AgentHistoryRecord[]>;
+    query?: AgentHistorySearchQuery,
+  ): Promise<SearchPage<AgentHistoryRecord>>;
   getAgentInstance(agentInstanceKey: string): Promise<AgentInstanceSummary | null>;
 }
 
@@ -281,6 +283,18 @@ export function cachedAgentHistoryReader(
  * (its rolled-up metrics + lifecycle) when the engine still reports it. A blank key or an unknown
  * instance yields an empty history (read-as-absence), never an error.
  */
+/**
+ * The history total to report on the wire: the engine's `totalItems` when it exceeds what was
+ * returned, and at least one more than returned when the engine flags further items
+ * (`hasMoreTotalItems`) without an exact total. Never below the returned count.
+ */
+export function engineHistoryTotal(page: SearchPageInfo | undefined, returned: number): number {
+  const total = page?.totalItems;
+  let n = typeof total === "number" && Number.isFinite(total) ? Math.max(total, returned) : returned;
+  if (page?.hasMoreTotalItems === true && n <= returned) n = returned + 1;
+  return n;
+}
+
 export async function readAgentHistory(
   reader: AgentHistoryReader,
   agentInstanceKey: string,
@@ -298,12 +312,12 @@ export async function readAgentHistory(
   // allSettled, not all: a rejection must not return (and so release a concurrency slot) while the
   // sibling engine request is still outstanding (#1499 review).
   const [recordsResult, summaryResult] = await Promise.allSettled([
-    reader.searchAgentInstanceHistory(agentInstanceKey, filter),
+    reader.searchAgentInstanceHistoryPage(agentInstanceKey, { filter }),
     reader.getAgentInstance(agentInstanceKey),
   ]);
   if (recordsResult.status === "rejected") throw recordsResult.reason;
   if (summaryResult.status === "rejected") throw summaryResult.reason;
-  const rawRecords = recordsResult.value;
+  const { items: rawRecords, page } = recordsResult.value;
   const summary = summaryResult.value;
   const records = rawRecords.map(toWireRecord).sort((a, b) => {
     if (a.loopIteration !== b.loopIteration) return a.loopIteration - b.loopIteration;
@@ -314,6 +328,10 @@ export async function readAgentHistory(
     generatedAt: new Date().toISOString(),
     ...listEnvelope(records),
   };
+  // The engine pages history; a truncated page must stay visible downstream (the cockpit's
+  // "partial history" warning reads `page.totalItems > items.length`), so carry the engine's
+  // total instead of the returned-item count (#1590 review).
+  out.page = { totalItems: engineHistoryTotal(page, records.length) };
   if (summary !== null) out.instance = toWireInstance(summary);
   return out;
 }
