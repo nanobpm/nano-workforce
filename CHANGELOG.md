@@ -1,3 +1,13 @@
+## [0.285.1](https://github.com/nanobpm/nano-workforce/compare/v0.285.0...v0.285.1) (2026-12-19)
+
+### Bug Fixes
+
+* **escalations:** reconcile the escalation list against the engine and answer unprojected tasks ([#1482](https://github.com/nanobpm/nano-workforce/issues/1482)) ([99deb2e](https://github.com/nanobpm/nano-workforce/commit/99deb2e85a170a6d9f9431c1ab4b6b4157cbeb6e)), closes [#1479](https://github.com/nanobpm/nano-workforce/issues/1479)
+
+### Performance Improvements
+
+* **layout:** reuse a persistent pool of layout workers instead of spawning one per compile ([#1481](https://github.com/nanobpm/nano-workforce/issues/1481)) ([8efe0ea](https://github.com/nanobpm/nano-workforce/commit/8efe0ea84e20d00a66847cf0afee8378043ae208)), closes [#1469](https://github.com/nanobpm/nano-workforce/issues/1469) [#1516](https://github.com/nanobpm/nano-workforce/issues/1516) [#854](https://github.com/nanobpm/nano-workforce/issues/854)
+
 ## [0.285.0](https://github.com/nanobpm/nano-workforce/compare/v0.284.0...v0.285.0) (2026-12-19)
 
 ### Features
