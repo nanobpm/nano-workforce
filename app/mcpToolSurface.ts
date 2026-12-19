@@ -121,7 +121,12 @@ export const FRAMEWORK_TOOL_PREFIX = "urban_debug_";
  * `getComputeBreakdown` and `getComputeStatus` (agent-visible via d8ctl, so not x-mcp excluded).
  * Read/orient doors stay exposed per the x-mcp convention. Deliberate, documented growth.
  */
-export const MCP_TOOL_COUNT_BUDGET = 71;
+/*
+ * RAISE PROVENANCE — 71 → 72 (issue 1561): the read-only `getComputeGuidance` door (repository
+ * command cost profiles, agent-visible via d8ctl, so not x-mcp excluded). Read/orient doors stay
+ * exposed per the x-mcp convention. Deliberate, documented growth.
+ */
+export const MCP_TOOL_COUNT_BUDGET = 72;
 
 /**
  * Hard CEILING on the serialized byte size of the full `tools/list` payload (the schema bytes a

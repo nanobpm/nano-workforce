@@ -110,3 +110,29 @@ engine or transcripts, and never returns raw commands, output or environment.
   `complete`.
 - Access control matches the other Velocity reads: when `NANO_PR_WEBHOOK_SECRET` is set, callers
   must send it in `x-hook-secret`.
+
+## Repository cost profiles (issue #1561)
+
+`app/computeGuidance.ts` derives a versioned (`version: 1`), bounded profile per repository from
+the same canonical read. `getComputeGuidance` (`GET /app/api/compute/guidance?repo=owner/name`,
+`d8ctl … compute guidance --repo owner/name`) exposes it. It is a read only: nothing injects it
+into an agent prompt, and it changes no admission, toolchain, required check or merge criterion.
+Advisory guidance stays a separate, default-off experiment.
+
+- Window: the last 30 days. Groups are known command categories (family + kind) by scope;
+  `unknown`, `other` and `compound` are excluded. Each group reports commands, measured commands,
+  coverage, median CPU seconds per measured command and nearest-rank P95 command RSS.
+- A group is comparable with at least 20 measured commands and at least 80% coverage. Two scopes of
+  the same category are compared only when the costlier median CPU is at least 2x the cheaper one
+  and at least 1 CPU second more per command.
+- `suppressed` names why no comparison is offered: `collection-never-ran`,
+  `collection-incomplete` (partial, truncated or erroring collection), `collection-lagging` (lag
+  over 24 hours), `no-observations`, `stale` (newest observation over 7 days old), `sparse` (no
+  comparable group) or `incomparable` (no material difference). Suppressed profiles keep their
+  group numbers but carry no comparisons.
+- Profiles are not stratified by platform or toolchain (`stratified: false`): the projection has no
+  reliable source for either, so mixed cohorts are pooled rather than split on guesses.
+- Cost never implies equivalence. Every profile carries a fixed caveat: a cheaper scope may verify
+  less, and cost says nothing about cache state or correctness.
+- Output is only allowlisted classifier labels, numbers and fixed templates. A stored label outside
+  the allowlist is counted in `untrusted` and dropped.
