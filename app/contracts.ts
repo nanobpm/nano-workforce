@@ -218,6 +218,13 @@ export const ENV_CONTRACTS = {
       "How often the escalation-steward timer fires (FEEL/ISO-8601 duration or `R/PT…` cycle), pacing the steward tick (issue #889).",
     default: "R/PT30M",
   },
+  NANO_COMPUTE_COLLECT: {
+    category: "env",
+    name: "NANO_COMPUTE_COLLECT",
+    owner: "app/computeCollect.ts",
+    semantics:
+      "Compute-usage collection switch (issue #1555): collection of foreground Bash resource usage from Agent Instance History into the `compute_command_usage` projection runs BY DEFAULT every minute, independent of the friction sweep. Set to `off` (or `false`/`0`) to disable it.",
+  },
   NANO_FRICTION_REPO: {
     category: "env",
     name: "NANO_FRICTION_REPO",
