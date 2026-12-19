@@ -299,6 +299,12 @@ interface SyncDb {
   run(sql: string, params?: unknown[]): unknown;
 }
 
+/** The ONE canonical `deferred_followups.issue_key`: repo lowercased (GitHub repo names are
+ *  case-insensitive), so `Owner/Repo#5` and `owner/repo#5` share one row. */
+export function deferredIssueKey(repo: string, number: number): string {
+  return `${repo.trim().toLowerCase()}#${number}`;
+}
+
 /** Upsert one deferred follow-up into the `deferred_followups` read model (open). By default a null
  *  source keeps the stored attribution (a filer that doesn't know it never erases it); an
  *  `authoritative` refresh (GitHub's own issue body) replaces it, clearing a removed backlink. */
@@ -316,7 +322,7 @@ export function recordDeferredFollowUp(
       `source_sha7 = ${src("source_sha7")}, state = 'open', ` +
       "filed_at = CASE WHEN excluded.filed_at < deferred_followups.filed_at THEN excluded.filed_at ELSE deferred_followups.filed_at END, " +
       "updated_at = excluded.updated_at",
-    [`${row.repo}#${row.number}`, row.repo, row.number, row.url, row.title, row.sourcePrUrl, row.sourceSha7, row.filedAt || now, now],
+    [deferredIssueKey(row.repo, row.number), row.repo, row.number, row.url, row.title, row.sourcePrUrl, row.sourceSha7, row.filedAt || now, now],
   );
 }
 
@@ -331,7 +337,7 @@ export function syncDeferredFollowUps(db: SyncDb, repo: string, open: DeferredIs
       { authoritative: true },
     );
   }
-  const keep = open.map((i) => `${repo}#${i.number}`);
+  const keep = open.map((i) => deferredIssueKey(repo, i.number));
   const now = new Date().toISOString();
   db.run(
     `UPDATE deferred_followups SET state = 'closed', updated_at = ? WHERE repo = ? COLLATE NOCASE AND state = 'open'${
