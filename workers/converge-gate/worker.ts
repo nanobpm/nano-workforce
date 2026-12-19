@@ -122,6 +122,7 @@ import {
 import { clearReadinessWait, readinessWaitKeyFor, transitionWithReadinessWait } from "../../app/readinessWait.ts";
 import { ORPHANED_STATUS } from "../../app/reconcile.ts";
 import { isReviewMissingOrStale } from "../../app/reviewWait.ts";
+import { serialSection } from "../../app/serialTx.ts";
 import { parsePr, prsTracking } from "../../app/service.ts";
 import type { WorkerInputs, WorkerOutputs } from "../../nano-generated/worker-io.d.ts";
 import { type HeadReader, makeDefaultReadHead } from "../progress-check/worker.ts";
@@ -263,7 +264,15 @@ export function makeHandler(deps: {
     processInstanceKey: string | null,
     /** The per-wait `readiness-ready` correlation key to arm (issue #1407); "" ⇒ legacy `prKey`. */
     waitKey: string,
+    /** Shared delivery-generation fence (#1593 review): the `last_progress_job_key` this delivery
+     * observed when it STARTED, plus its own job key. The park advances that stamp to this job, so
+     * progress-check and the gate share ONE generation; a slower, older delivery of either worker
+     * resuming after the process moved on is fenced out. `undefined` ⇒ unfenced (no job key). */
+    stamp?: { observed: string | null; jobKey: string },
   ) => Promise<boolean>;
+  /** Read the PR's current delivery generation (`last_progress_job_key`) at delivery start, from
+   * COMMITTED state. Omitted ⇒ the park is not generation-fenced (unit fixtures). */
+  readStamp?: (app: Parameters<AppJobHandler<In, Out>>[1], prKey: string) => Promise<string | null>;
   /** Take the PR row OFF the assessment wait (issue #1176 review): `converging`, fenced to the run
    * like {@link parkForAssessment}. Called whenever a gate pass ends an 'awaiting' record, so a pass
    * that routes to an agent round (operator feedback, a fix) never leaves the row `waiting_review`
@@ -312,6 +321,10 @@ export function makeHandler(deps: {
     if (!ghRepo || typeof ghNumber !== "number") {
       return { convergeBlocked: true, convergeBlockReason: BLOCK_UNVERIFIABLE, convergeAckOnly: false, reviewStale: false };
     }
+    // The generation this delivery started from (#1593 review), read BEFORE any slow GitHub I/O so a
+    // newer park by either worker meanwhile fences this delivery's park out.
+    const stampKey = typeof prKey === "string" && prKey !== "" ? prKey : `${ghRepo}#${ghNumber}`;
+    const observedStamp = deps.readStamp && job.jobKey ? await deps.readStamp(app, stampKey) : undefined;
     // EVERY exit of the assessment wait (accept, new head, new verdict, re-check timer) re-enters this
     // gate, so this is the ONE place the 'awaiting' phase ends (issue #1176): demote it to 'escalated'
     // (keeping the per-head record) before anything else, so no path out of this pass — reviewStale,
@@ -523,7 +536,15 @@ export function makeHandler(deps: {
             };
             // Park the row FIRST, then persist phase 'awaiting' (the poller's release key) with the result
             // for replay: a crash between the two re-runs both on redelivery instead of replaying unparked.
-            const parked = deps.parkForAssessment ? await deps.parkForAssessment(app, closerKey, cutoff, pik, waitKey) : true;
+            const parked = deps.parkForAssessment ? await deps.parkForAssessment(
+                  app,
+                  closerKey,
+                  cutoff,
+                  pik,
+                  waitKey,
+                  observedStamp !== undefined ? { observed: observedStamp, jobKey: String(job.jobKey) } : undefined,
+                )
+              : true;
             // Superseded run: touch nothing durable — its token lives in a terminated instance.
             if (parked) store.write(closerKey, { phase: "awaiting", head: headSha, jobKey: job.jobKey, result: JSON.stringify(out), ...(pik !== null ? { owner: pik } : {}) });
             return out;
@@ -968,13 +989,21 @@ const handler = makeHandler({
     return owner === null || processInstanceKey === null || String(owner) === processInstanceKey;
   },
   ownsRunLive: ownsRunLive,
-  parkForAssessment: async (app, prKey, cutoff, processInstanceKey, waitKey) => {
+  readStamp: async (app, prKey) => {
+    // Committed state only (same as progress-check's replay read): never an in-flight park's stamp.
+    const prs = app.data.table<{ pr_key: string; last_progress_job_key: string | null }>("pull_requests", "pr_key");
+    return (await serialSection(() => prs.get(prKey)))?.last_progress_job_key ?? null;
+  },
+  parkForAssessment: async (app, prKey, cutoff, processInstanceKey, waitKey, stamp) => {
     // Same ownership fence as progress-check's commit (fail open only when either key is absent),
     // checked ATOMICALLY with the park and the key arm/clear (#1593 review): a stale job can never
-    // overwrite — or, on the legacy keyless branch, delete — a replacement run's armed key.
-    return transitionWithReadinessWait(app.data, prKey, { owner: processInstanceKey }, waitKey, {
+    // overwrite — or, on the legacy keyless branch, delete — a replacement run's armed key. The
+    // generation fence is SHARED with progress-check: this park advances `last_progress_job_key`, so
+    // an older progress-check delivery can't overwrite it either, and vice versa.
+    return transitionWithReadinessWait(app.data, prKey, { owner: processInstanceKey, ...(stamp ? { stamp } : {}) }, waitKey, {
       status: "waiting_review",
       waiting_since: cutoff,
+      ...(stamp ? { last_progress_job_key: stamp.jobKey } : {}),
       updated_at: cutoff,
     });
   },
