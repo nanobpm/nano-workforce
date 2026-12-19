@@ -7,7 +7,6 @@
 import type { AppJobHandler } from "@nanobpm/urban";
 import {
   captureFrictionFromJob,
-  checkFixes,
   fileFindings,
   fixFor,
   frictionConfig,
@@ -72,14 +71,6 @@ const handler: AppJobHandler<Record<string, unknown>, Out> = async (job, app) =>
     app.log.warn("friction file failed", { sweepKey, error: String(err) });
     if (sweepKey !== "") await markFailed(app.data, sweepKey, String(err), new Date(), findings);
     return { fileStatus: "failed", createdIssues: [], updatedIssues: [], createdCount: 0, updatedCount: 0, skippedCount: 0 };
-  }
-  // Issue #1382: judge fixes only now, after filing persisted this sweep's issue coverage.
-  try {
-    const fixes = await checkFixes({ data: app.data, github, repo: config.repo, verifyRuns: config.verifyRuns, leaseHeld, now: new Date() });
-    if (fixes.regressed.length + fixes.verified.length > 0) app.log.info("friction fix check", { sweepKey, ...fixes });
-  } catch (err) {
-    // Filing is committed; a failed fix check is retried by the next sweep.
-    app.log.warn("friction fix check failed", { sweepKey, error: String(err) });
   }
   const at = new Date().toISOString();
   if (sweepKey !== "" && (await frictionSweeps(app.data).get(sweepKey))) await recordFiled(app.data, sweepKey, res, at);
