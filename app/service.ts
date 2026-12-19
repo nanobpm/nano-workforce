@@ -3588,6 +3588,10 @@ export async function retireTerminalReviewWait(
   const st = await fetchPrState(pr.repo, pr.number, token).catch(() => null);
   const liveness = classifyPrLiveness(st);
   if (liveness !== "merged" && liveness !== "closed") return false;
+  // Issue #1257 / PR #1307 review: a CLOSED state nwf itself owns (its frugal-CI close+reopen nudge,
+  // run still live) is not an out-of-band close. Retiring would terminate the run and abandon the PR,
+  // so recovery would never reopen it. Leave it to the merge stage's reopen path.
+  if (liveness === "closed" && holdsNwfCloseOwnership(pr)) return false;
   if (pr.process_key != null) {
     const key = String(pr.process_key);
     const reason = `${parkedOn === "incident" ? "incident" : "review wait"}${RETIRE_REASON_MARK}${liveness} out-of-band`;
