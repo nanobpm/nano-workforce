@@ -1,3 +1,13 @@
+## [0.296.0](https://github.com/nanobpm/nano-workforce/compare/v0.295.0...v0.296.0) (2026-12-19)
+
+### Features
+
+* **compute:** expose summary, breakdown and collection health via OpenAPI and d8ctl ([#1608](https://github.com/nanobpm/nano-workforce/issues/1608)) ([2360128](https://github.com/nanobpm/nano-workforce/commit/23601284160a98771b03beec8afa11483a72a686)), closes [#1557](https://github.com/nanobpm/nano-workforce/issues/1557)
+
+### Bug Fixes
+
+* **merge:** route a red GitHub-required check on an UNSTABLE PR to fix-ci ([#1396](https://github.com/nanobpm/nano-workforce/issues/1396)) ([6d00e54](https://github.com/nanobpm/nano-workforce/commit/6d00e54617f4412bc5be10710484f477305c7da1)), closes [#901](https://github.com/nanobpm/nano-workforce/issues/901) [#901](https://github.com/nanobpm/nano-workforce/issues/901) [#901](https://github.com/nanobpm/nano-workforce/issues/901)
+
 ## [0.295.0](https://github.com/nanobpm/nano-workforce/compare/v0.294.0...v0.295.0) (2026-12-19)
 
 ### Features
