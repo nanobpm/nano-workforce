@@ -72,8 +72,10 @@ CREATE TABLE IF NOT EXISTS compute_collect_runs (
   -- 1 once a terminal instance's final reconciliation completed; never re-read afterwards.
   finalized INTEGER NOT NULL DEFAULT 0,
   partial INTEGER NOT NULL DEFAULT 0,
-  -- Items already consumed on the resume_after page (so an oversized page still makes progress).
-  resume_offset INTEGER NOT NULL DEFAULT 0,
+  -- Key of the last item consumed on the resume_after page (so an oversized page still makes
+  -- progress). A KEY, not a positional count: history expiry can drop the page's prefix, and a count
+  -- would then skip unread items.
+  resume_key TEXT,
   -- 1 while a terminal instance's final full reconciliation spans several passes.
   final_phase INTEGER NOT NULL DEFAULT 0,
   -- Rotating position of the PENDING-key re-read (NULL = from the first pending key).
@@ -100,5 +102,10 @@ CREATE TABLE IF NOT EXISTS compute_collect_state (
   -- advances to the window end only once the whole window (incl. a large equal-timestamp tie) is read.
   discovery_start TEXT,
   discovery_end TEXT,
-  discovery_after TEXT
+  discovery_after TEXT,
+  -- A truncated late-visible OVERLAP window still being listed, persisted independently of forward
+  -- discovery so a late instance past the overlap budget is reached before it ages out.
+  overlap_start TEXT,
+  overlap_end TEXT,
+  overlap_after TEXT
 );

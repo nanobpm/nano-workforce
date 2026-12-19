@@ -7,7 +7,7 @@ import { test } from "node:test";
 import type { AgentHistoryRecord, AgentInstanceSummary, SqliteDb } from "@nanobpm/urban";
 import { assert, assertEquals } from "#test-assert";
 import { applyMigrationSet, readMigrationSetFromDisk } from "../test/migrations.ts";
-import { type ComputeEngine, collectComputeUsage, computeCollectEnabled, errCode } from "./computeCollect.ts";
+import { type ComputeEngine, collectComputeUsage, compareHistoryKeys, computeCollectEnabled, errCode } from "./computeCollect.ts";
 
 const MIGRATION = "230_compute_usage.sql";
 
@@ -462,16 +462,48 @@ test("discovery: an equal-timestamp tie larger than the discovery budget is fini
   assertEquals(cpuTotal(db), 150);
 });
 
-test("history resume offset survives a pass in which no page was fetched", async () => {
+test("history resume position survives a pass in which no page was fetched", async () => {
   const { db, raw } = freshDb();
   const items = Array.from({ length: 6 }, (_, i) => result("A1", String(10 + i), `c${i}`, 10));
   const state = { instances: [instance("A1", "2026-12-20T00:30:00.000Z")], history: new Map([["A1", items]]) };
   raw.exec(
-    "INSERT INTO compute_collect_runs (agent_instance_key, process_instance_key, instance_status, last_updated_date, resume_after, resume_offset, updated_at) VALUES ('A1', 'P-A1', 'TOOL_CALLING', '2026-12-20T00:30:00.000Z', '2', 3, 'x')",
+    "INSERT INTO compute_collect_runs (agent_instance_key, process_instance_key, instance_status, last_updated_date, resume_after, resume_key, updated_at) VALUES ('A1', 'P-A1', 'TOOL_CALLING', '2026-12-20T00:30:00.000Z', '2', '13', 'x')",
   );
   await collectComputeUsage({ db, engine: fakeEngine(state).engine, now: NOW, limits: { historyPages: 0 } });
-  const row = raw.prepare("SELECT resume_after, resume_offset FROM compute_collect_runs WHERE agent_instance_key = 'A1'").get() as { resume_after: string; resume_offset: number };
-  assertEquals([row.resume_after, row.resume_offset], ["2", 3]);
+  const row = raw.prepare("SELECT resume_after, resume_key FROM compute_collect_runs WHERE agent_instance_key = 'A1'").get() as { resume_after: string; resume_key: string };
+  assertEquals([row.resume_after, row.resume_key], ["2", "13"]);
+});
+
+test("history resume is key-based: an expired page prefix never skips unread items", async () => {
+  const { db, raw } = freshDb();
+  // Keys 10 and 11 were consumed; 10 then expired, so the resumed page is [11, 12, 13].
+  const items = ["11", "12", "13"].map((k, i) => result("A1", k, `c${i}`, 10));
+  const state = { instances: [instance("A1", "2026-12-20T00:30:00.000Z")], history: new Map([["A1", items]]) };
+  raw.exec(
+    "INSERT INTO compute_collect_runs (agent_instance_key, process_instance_key, instance_status, last_updated_date, resume_after, resume_key, partial, updated_at) VALUES ('A1', 'P-A1', 'TOOL_CALLING', '2026-12-20T00:30:00.000Z', NULL, '11', 1, 'x')",
+  );
+  await collectComputeUsage({ db, engine: fakeEngine(state).engine, now: NOW });
+  const keys = (raw.prepare("SELECT history_item_key AS k FROM compute_command_usage ORDER BY k").all() as { k: string }[]).map((r) => r.k);
+  assertEquals(keys, ["12", "13"]);
+});
+
+test("compareHistoryKeys orders decimal keys numerically", () => {
+  assert(compareHistoryKeys("9", "10") < 0);
+  assert(compareHistoryKeys("12", "11") > 0);
+  assertEquals(compareHistoryKeys("7", "7"), 0);
+});
+
+test("discovery: a truncated overlap window is resumed, so a late instance past the overlap budget is reached", async () => {
+  const { db, raw } = freshDb();
+  const W = "2026-12-20T00:50:00.000Z";
+  const T = "2026-12-20T00:49:00.000Z";
+  raw.exec(`INSERT INTO compute_collect_state (id, watermark) VALUES (1, '${W}')`);
+  const instances = Array.from({ length: 250 }, (_, i) => instance(`K${String(i).padStart(3, "0")}`, T));
+  instances.push(instance("LATE", T));
+  const history = new Map(instances.map((r) => [r.agentInstanceKey, [result(r.agentInstanceKey, "11", "c1", 1)]]));
+  const limits = { overlapPages: 1, runsPerPass: 1000 };
+  for (let i = 0; i < 4; i++) await collectComputeUsage({ db, engine: fakeEngine({ instances, history }).engine, now: at(i * 0.01), limits });
+  assertEquals((raw.prepare("SELECT COUNT(*) AS n FROM compute_collect_runs WHERE agent_instance_key = 'LATE'").get() as { n: number }).n, 1);
 });
 
 test("a budget-stopped PENDING re-read advances past the keys it did read", async () => {

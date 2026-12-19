@@ -108,7 +108,7 @@ interface RunRow {
   read_through: string | null;
   finalized: number;
   partial: number;
-  resume_offset: number;
+  resume_key: string | null;
   final_phase: number;
   pending_after: string | null;
 }
@@ -118,6 +118,9 @@ interface StateRow {
   discovery_start: string | null;
   discovery_end: string | null;
   discovery_after: string | null;
+  overlap_start: string | null;
+  overlap_end: string | null;
+  overlap_after: string | null;
 }
 
 /** Error classes whose NAME may be stored. Anything else collapses to `Error`. */
@@ -158,7 +161,7 @@ export function activationKey(r: Pick<AgentHistoryRecord, "jobLeaseToken" | "job
 }
 
 function readState(db: SqliteDb): StateRow | null {
-  return db.all<StateRow>("SELECT watermark, discovery_start, discovery_end, discovery_after FROM compute_collect_state WHERE id = 1")[0] ?? null;
+  return db.all<StateRow>("SELECT watermark, discovery_start, discovery_end, discovery_after, overlap_start, overlap_end, overlap_after FROM compute_collect_state WHERE id = 1")[0] ?? null;
 }
 
 function upsertDiscovered(db: SqliteDb, runs: readonly AgentInstanceSummary[], nowIso: string): void {
@@ -219,14 +222,21 @@ interface RunRead {
   records: AgentHistoryRecord[];
   complete: boolean;
   resumeAfter: string | null;
-  /** Items of the `resumeAfter` page already consumed (skipped on resume). */
-  resumeOffset: number;
+  /** Key of the last item of the `resumeAfter` page already consumed (items at or before it are
+   *  skipped on resume — key-based, so an expired prefix can never shift unread items out). */
+  resumeKey: string | null;
   /** Next rotating PENDING-key position (readPendingKeys only). */
   pendingAfter?: string | null;
   error?: unknown;
 }
 
-/** Incremental history read from `startAfter` (skipping the first `skip` items of that page, already
+/** Numeric order of engine history item keys (decimal strings): shorter is smaller, then lexical. */
+export function compareHistoryKeys(a: string, b: string): number {
+  if (a.length !== b.length) return a.length - b.length;
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/** Incremental history read from `startAfter` (skipping items of that page keyed at or before `skipThrough`, already
  *  consumed by an earlier budget-stopped pass). A budget stop records how far into the stopped page it
  *  got, so a page larger than the per-pass budget still advances every pass instead of recharging the
  *  same prefix forever. On completion returns the cursor of the last page's START so the next pass
@@ -237,11 +247,11 @@ async function readIncremental(
   budget: ReadBudget,
   limits: ComputeLimits,
   startAfter: string | undefined,
-  skip: number,
+  skipThrough: string | null,
 ): Promise<RunRead> {
   let lastPageStart: string | undefined = startAfter;
   let lastPageKeys: string[] = [];
-  let lastPageSkipped = 0;
+  let lastPageSkippedThrough: string | null = null;
   let first = true;
   let fetched = false;
   const statuses = [...AGENT_HISTORY_COMMIT_STATUSES];
@@ -251,14 +261,14 @@ async function readIncremental(
         filter: { commitStatus: { $in: statuses } },
         page: after === undefined ? { limit: limits.pageSize } : { limit: limits.pageSize, after },
       });
-      const dropped = first ? Math.min(skip, page.items.length) : 0;
+      const cut = first ? skipThrough : null;
       first = false;
       fetched = true;
       if (page.items.length > 0) lastPageStart = after;
-      const items = dropped > 0 ? page.items.slice(dropped) : page.items;
+      const items = cut === null ? page.items : page.items.filter((r) => compareHistoryKeys(r.historyItemKey, cut) > 0);
       lastPageKeys = items.map((r) => r.historyItemKey);
-      lastPageSkipped = dropped;
-      return dropped > 0 ? { ...page, items } : page;
+      lastPageSkippedThrough = cut;
+      return items.length !== page.items.length ? { ...page, items } : page;
     },
     key: (r) => r.historyItemKey,
     budget,
@@ -266,21 +276,21 @@ async function readIncremental(
     onDuplicate: "replace",
     captureErrors: true,
   });
-  if (read.stop === "complete") return { records: read.items, complete: true, resumeAfter: lastPageStart ?? null, resumeOffset: 0 };
+  if (read.stop === "complete") return { records: read.items, complete: true, resumeAfter: lastPageStart ?? null, resumeKey: null };
   // Progress within the page the read stopped on: the leading run of its items that were kept.
   const resumeAfter = read.resumeAfter ?? null;
-  let offset = 0;
+  let through: string | null = null;
   if (!fetched) {
-    offset = skip; // no page was fetched (e.g. a sibling run drained the shared budget): keep progress
+    through = skipThrough; // no page was fetched (e.g. a sibling run drained the shared budget): keep progress
   } else if (read.stop === "budget" && (resumeAfter ?? undefined) === lastPageStart) {
     const kept = new Set(read.items.map((r) => r.historyItemKey));
     let consumed = 0;
     while (consumed < lastPageKeys.length && kept.has(lastPageKeys[consumed] ?? "")) consumed += 1;
-    offset = lastPageSkipped + consumed;
+    through = consumed > 0 ? (lastPageKeys[consumed - 1] ?? null) : lastPageSkippedThrough;
   } else if (read.stop === "error" && (resumeAfter ?? undefined) === startAfter) {
-    offset = skip; // nothing new consumed on the resume page
+    through = skipThrough; // nothing new consumed on the resume page
   }
-  return { records: read.items, complete: false, resumeAfter, resumeOffset: offset, error: read.error };
+  return { records: read.items, complete: false, resumeAfter, resumeKey: through, error: read.error };
 }
 
 /** Re-read items still PENDING by key so a PENDING → COMMITTED/DISCARDED transition is reconciled. */
@@ -299,7 +309,7 @@ async function readPendingKeys(engine: ComputeEngine, db: SqliteDb, run: RunRow,
   if (keys.length === 0 && run.pending_after !== null) keys = select(null);
   // A full batch continues from its last key next pass; a short one wraps to the start.
   const pendingAfter = keys.length >= limits.pageSize ? (keys[keys.length - 1] ?? null) : null;
-  if (keys.length === 0) return { records: [], complete: true, resumeAfter: null, resumeOffset: 0, pendingAfter: null };
+  if (keys.length === 0) return { records: [], complete: true, resumeAfter: null, resumeKey: null, pendingAfter: null };
   const statuses = [...AGENT_HISTORY_COMMIT_STATUSES];
   const read = await readPaged<AgentHistoryRecord>({
     fetchPage: (after) =>
@@ -322,7 +332,7 @@ async function readPendingKeys(engine: ComputeEngine, db: SqliteDb, run: RunRow,
     while (n < keys.length && got.has(keys[n] ?? "")) n += 1;
     if (n > 0) partialAfter = keys[n - 1] ?? partialAfter;
   }
-  return { records: read.items, complete, resumeAfter: null, resumeOffset: 0, pendingAfter: complete ? pendingAfter : partialAfter, error: read.error };
+  return { records: read.items, complete, resumeAfter: null, resumeKey: null, pendingAfter: complete ? pendingAfter : partialAfter, error: read.error };
 }
 
 /** Write one run's records (+ cursor) atomically. Returns the number of result rows written. */
@@ -459,6 +469,10 @@ export async function collectComputeUsage(deps: ComputeCollectDeps): Promise<Com
     state?.discovery_start != null && state.discovery_end != null && state.discovery_after != null
       ? { start: state.discovery_start, end: state.discovery_end, after: state.discovery_after }
       : null;
+  let ovl: { start: string; end: string; after: string | null } | null =
+    state?.overlap_start != null && state.overlap_end != null && state.overlap_after != null
+      ? { start: state.overlap_start, end: state.overlap_end, after: state.overlap_after }
+      : null;
   try {
     const window = disc ?? { start: prior ?? new Date(now.getTime() - COMPUTE_FIRST_LOOKBACK_MS).toISOString(), end: nowIso, after: null };
     const listed = await listWindowAgentInstances(
@@ -466,14 +480,21 @@ export async function collectComputeUsage(deps: ComputeCollectDeps): Promise<Com
       { readStart: window.start, windowEnd: window.end },
       { maxPages: limits.discoveryPages, maxBytes: limits.discoveryBytes, ...(window.after === null ? {} : { startAfter: window.after }) },
     );
+    // A truncated overlap window is PERSISTED with its cursor and finished on later passes (independent
+    // of forward discovery), so a late instance beyond the overlap budget is reached before it ages out.
+    const ovWindow = ovl ?? (prior === null ? null : { start: new Date(Date.parse(prior) - COMPUTE_DISCOVERY_OVERLAP_MS).toISOString(), end: prior, after: null });
     const overlap =
-      prior === null
+      ovWindow === null
         ? null
         : await listWindowAgentInstances(
             engine,
-            { readStart: new Date(Date.parse(prior) - COMPUTE_DISCOVERY_OVERLAP_MS).toISOString(), windowEnd: prior },
-            { maxPages: limits.overlapPages, maxBytes: limits.discoveryBytes },
+            { readStart: ovWindow.start, windowEnd: ovWindow.end },
+            { maxPages: limits.overlapPages, maxBytes: limits.discoveryBytes, ...(ovWindow.after === null ? {} : { startAfter: ovWindow.after }) },
           );
+    if (ovWindow !== null && overlap !== null) {
+      if (!overlap.truncated) ovl = null;
+      else if (overlap.resumeAfter !== null) ovl = { start: ovWindow.start, end: ovWindow.end, after: overlap.resumeAfter };
+    }
     const runs = [...(overlap?.runs ?? []), ...listed.runs];
     result.discovered = new Set(runs.map((r) => r.agentInstanceKey)).size;
     inTransaction(db, () => upsertDiscovered(db, runs, nowIso));
@@ -510,10 +531,10 @@ export async function collectComputeUsage(deps: ComputeCollectDeps): Promise<Com
     const resuming = run.final_phase === 1;
     const finalRead = terminal && (resuming || run.resume_after === null || (run.partial === 0 && run.read_through === run.last_updated_date));
     const fromStart = finalRead && !resuming;
-    const inc = await readIncremental(engine, run, budget, limits, fromStart ? undefined : (run.resume_after ?? undefined), fromStart ? 0 : run.resume_offset);
+    const inc = await readIncremental(engine, run, budget, limits, fromStart ? undefined : (run.resume_after ?? undefined), fromStart ? null : run.resume_key);
     const pend: RunRead = inc.complete
       ? await readPendingKeys(engine, db, run, budget, limits)
-      : { records: [], complete: false, resumeAfter: null, resumeOffset: 0, pendingAfter: run.pending_after };
+      : { records: [], complete: false, resumeAfter: null, resumeKey: null, pendingAfter: run.pending_after };
     const records = [...inc.records, ...pend.records];
     const complete = inc.complete && pend.complete;
     const readError = inc.error ?? pend.error;
@@ -527,11 +548,11 @@ export async function collectComputeUsage(deps: ComputeCollectDeps): Promise<Com
         ])[0]?.n;
         const finalize = complete && finalRead && (pendingLeft ?? 0) === 0;
         db.run(
-          `UPDATE compute_collect_runs SET resume_after = ?, resume_offset = ?, pending_after = ?, read_through = CASE WHEN ? THEN ? ELSE read_through END,
+          `UPDATE compute_collect_runs SET resume_after = ?, resume_key = ?, pending_after = ?, read_through = CASE WHEN ? THEN ? ELSE read_through END,
              partial = ?, finalized = ?, final_phase = ?, last_error = ?, last_attempt_at = ?, updated_at = ? WHERE agent_instance_key = ?`,
           [
             inc.resumeAfter,
-            inc.resumeOffset,
+            inc.resumeKey,
             pend.pendingAfter ?? null,
             complete ? 1 : 0,
             run.last_updated_date,
@@ -579,13 +600,14 @@ export async function collectComputeUsage(deps: ComputeCollectDeps): Promise<Com
     const lag = watermark === null ? null : Math.max(0, now.getTime() - Date.parse(watermark));
     db.run(
       `INSERT INTO compute_collect_state (id, watermark, last_pass_at, last_complete_at, lag_ms, partial, budget_exhausted, last_error, runs_pending,
-         discovery_start, discovery_end, discovery_after)
-       VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         discovery_start, discovery_end, discovery_after, overlap_start, overlap_end, overlap_after)
+       VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (id) DO UPDATE SET watermark = excluded.watermark, last_pass_at = excluded.last_pass_at,
          last_complete_at = COALESCE(excluded.last_complete_at, compute_collect_state.last_complete_at),
          lag_ms = excluded.lag_ms, partial = excluded.partial, budget_exhausted = excluded.budget_exhausted,
          last_error = excluded.last_error, runs_pending = excluded.runs_pending,
-         discovery_start = excluded.discovery_start, discovery_end = excluded.discovery_end, discovery_after = excluded.discovery_after`,
+         discovery_start = excluded.discovery_start, discovery_end = excluded.discovery_end, discovery_after = excluded.discovery_after,
+         overlap_start = excluded.overlap_start, overlap_end = excluded.overlap_end, overlap_after = excluded.overlap_after`,
       [
         watermark,
         nowIso,
@@ -598,6 +620,9 @@ export async function collectComputeUsage(deps: ComputeCollectDeps): Promise<Com
         disc?.start ?? null,
         disc?.end ?? null,
         disc?.after ?? null,
+        ovl?.start ?? null,
+        ovl?.end ?? null,
+        ovl?.after ?? null,
       ],
     );
   });
