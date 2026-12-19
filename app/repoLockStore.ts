@@ -503,6 +503,21 @@ export async function acquireRepoLock(
   });
 }
 
+/** The current owning incarnation of a tracked run, used to FENCE an operator-override tombstone
+ *  (issue #1320 review): an unbound (NULL) released row is requeued by any acquire, so a redelivered
+ *  `lock.acquire` from the same instance would revive it and undo the override. Bound to the owner, the
+ *  tombstone is final for that incarnation while a NEW incarnation can still acquire normally. */
+async function ownerIncarnation(data: DataLayer, runKey: string): Promise<string | null> {
+  // A TARGETED read, made UNDER the repo mutex by every caller (issue #1320 review): a `tracked` snapshot
+  // scanned before the mutex can be overtaken by a PR handoff, binding the tombstone to the PREVIOUS
+  // owner — whose successor's next acquire would then requeue the row and undo the override.
+  const db = data.open();
+  const pr = (await db.query<{ process_key: string | null }>(`SELECT "process_key" FROM "pull_requests" WHERE "pr_key" = ?`, [runKey]))[0];
+  if (pr) return pr.process_key == null ? null : String(pr.process_key);
+  const f = (await db.query<{ process_key: string | null }>(`SELECT "process_key" FROM "feature_runs" WHERE "feature_key" = ?`, [runKey]))[0];
+  return f?.process_key == null ? null : String(f.process_key);
+}
+
 /** Release (idempotently) `runKey`'s lock on `repo` and grant whoever is next. Returns the run keys granted.
  *
  *  `retainWhileChildPrLive` (the feature run's own `lock-release`, issue #1316 review): a feature run
@@ -513,7 +528,7 @@ export async function acquireRepoLock(
 export async function releaseRepoLock(
   data: DataLayer,
   engine: LockEngine | null,
-  input: { repo: string; runKey: string; processKey?: string | null; now?: string; retainWhileChildPrLive?: boolean; fencePrOwner?: boolean; onlyIfPrSettled?: boolean },
+  input: { repo: string; runKey: string; processKey?: string | null; now?: string; retainWhileChildPrLive?: boolean; fencePrOwner?: boolean; onlyIfPrSettled?: boolean; releaseImplicit?: boolean },
 ): Promise<{ released: boolean; granted: string[]; retained?: boolean }> {
   const ts = input.now ?? new Date().toISOString();
   input = { ...input, repo: normaliseRepo(input.repo) };
@@ -537,13 +552,47 @@ export async function releaseRepoLock(
     // one), so a superseded instance's late release never frees its replacement's lock.
     const pk = input.processKey ?? null;
     const guard = pk ? ` AND ("process_key" IS NULL OR "process_key" = ?)` : "";
+    // Operator override (issue #1320 review): an unfenced operator release also BINDS the row to the
+    // run's current owning incarnation, so a NULL- or predecessor-bound row becomes a final tombstone for
+    // that owner — its next (or redelivered) acquire cannot requeue it and undo the override.
+    const owner = input.releaseImplicit && !pk ? await ownerIncarnation(data, input.runKey) : null;
+    const bind = owner ? `, "process_key" = ?` : "";
     const res = await data.open().exec(
-      `UPDATE "repo_locks" SET "state" = '${RELEASED}' WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND "state" != '${RELEASED}'${guard}`,
-      [input.repo, input.runKey, ...(pk ? [pk] : [])],
+      `UPDATE "repo_locks" SET "state" = '${RELEASED}'${bind} WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND "state" != '${RELEASED}'${guard}`,
+      [...(owner ? [owner] : []), input.repo, input.runKey, ...(pk ? [pk] : [])],
     );
+    // Operator override (issue #1320): an implicit (legacy) holder has no row to release. Record a
+    // released tombstone for it — a row marks the run lock-aware, so it stops counting as a holder —
+    // but only when it really is an implicit holder of this repo right now.
+    let tombstoned = 0;
+    if (input.releaseImplicit && res.changed === 0 && implicitHoldersFrom(await rowsFor(data, input.repo), tracked).includes(input.runKey)) {
+      const ins = await data
+        .open()
+        .exec(
+          `INSERT INTO "repo_locks" ("repo","run_key","mode","state","requested_at","granted_at","process_key") VALUES (?,?,'shared','${RELEASED}',?,NULL,?) ON CONFLICT("repo","run_key") DO NOTHING`,
+          [input.repo, input.runKey, ts, await ownerIncarnation(data, input.runKey)],
+        );
+      tombstoned = ins.changed;
+    }
     const parents = await releaseRetainingParents(data, input.repo, input.runKey, false);
+    // Operator override (issue #1320 review): releasing a feature hold that covers a still-live child PR
+    // would turn that row-less child into an implicit shared holder, so an exclusive waiter stays blocked
+    // even though the release "succeeded". Tombstone every covered child that would surface as implicit.
+    if (input.releaseImplicit && res.changed + parents > 0) {
+      const covered = new Set(tracked.prOwners.filter((o) => o.feature_key === input.runKey).map((o) => o.pr_key));
+      const nowImplicit = implicitHoldersFrom(await rowsFor(data, input.repo), tracked).filter((k) => covered.has(k));
+      for (const child of nowImplicit) {
+        const ins = await data
+          .open()
+          .exec(
+            `INSERT INTO "repo_locks" ("repo","run_key","mode","state","requested_at","granted_at","process_key") VALUES (?,?,'shared','${RELEASED}',?,NULL,?) ON CONFLICT("repo","run_key") DO NOTHING`,
+            [input.repo, child, ts, await ownerIncarnation(data, child)],
+          );
+        tombstoned += ins.changed;
+      }
+    }
     const { grants: granted } = await regrant(data, engine, input.repo, ts, tracked);
-    return { released: res.changed + parents > 0, granted };
+    return { released: res.changed + parents + tombstoned > 0, granted };
   });
 }
 
