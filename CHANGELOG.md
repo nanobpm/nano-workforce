@@ -1,3 +1,9 @@
+## [0.297.1](https://github.com/nanobpm/nano-workforce/compare/v0.297.0...v0.297.1) (2026-12-19)
+
+### Bug Fixes
+
+* **lock:** cover plan-owned slices under the plan's hold ([#1589](https://github.com/nanobpm/nano-workforce/issues/1589)) ([4c907f3](https://github.com/nanobpm/nano-workforce/commit/4c907f3b52931d46779bb15c7d8dc9fff7282b56)), closes [#1529](https://github.com/nanobpm/nano-workforce/issues/1529)
+
 ## [0.297.0](https://github.com/nanobpm/nano-workforce/compare/v0.296.0...v0.297.0) (2026-12-19)
 
 ### Features
