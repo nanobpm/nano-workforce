@@ -152,6 +152,55 @@ for (const ending of ["completed", "cancelled"]) {
   });
 }
 
+function coveredSlice(raw: DatabaseSync) {
+  raw
+    .prepare(`INSERT INTO plan_tasks (plan_key, task_index, task_id, status, pr_key, created_at, updated_at) VALUES ('o/r#7', 0, 't0', 'opened', 'o/r#50', 't', 't')`)
+    .run();
+}
+async function planAndExclusiveWaiter(data: ReturnType<typeof world>["data"], raw: DatabaseSync, engine: unknown) {
+  raw
+    .prepare(`INSERT INTO plans (plan_key, repo, issue_number, issue_url, status, process_key, created_at, updated_at) VALUES ('o/r#7', ?, 7, 'u', 'planning', 'p1', 't', 't')`)
+    .run(REPO);
+  // biome-ignore lint/suspicious/noExplicitAny: engine double
+  const e: any = engine;
+  await acquireRepoLock(data, e, { repo: REPO, runKey: "plan:o/r#7", mode: "shared", processKey: "p1" });
+  feature(raw, "o/r#2", "running", "f2");
+  await acquireRepoLock(data, e, { repo: REPO, runKey: "o/r#2", mode: "exclusive", processKey: "f2" });
+}
+
+test("issue #1529 review: owner rollover before coverage — the covered grant adopts the new owner so its release frees the hold", async () => {
+  const { data, raw, engine, app } = world();
+  await planAndExclusiveWaiter(data, raw, engine);
+  pr(raw, "o/r#50", "converging", "c1");
+  await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#50", mode: "shared", processKey: "c1" });
+  coveredSlice(raw);
+  raw.exec(`UPDATE pull_requests SET process_key = 'c2' WHERE pr_key = 'o/r#50'`);
+  assertEquals(await acquire(job({ prKey: "o/r#50", repo: REPO }, "c2"), app), { lockGranted: true });
+  assertEquals(lockRow(raw, "o/r#50"), { state: "held", process_key: "c2" });
+  await releaseRepoLock(data, engine, { repo: REPO, runKey: "o/r#50", processKey: "c2" });
+  assertEquals(lockRow(raw, "o/r#50")?.state, "released", "the successor's release frees the slice hold");
+});
+
+test("issue #1529 review: a resubmitted slice with a released row from its previous instance regains its own protection", async () => {
+  const { data, raw, engine, app } = world();
+  await planAndExclusiveWaiter(data, raw, engine);
+  pr(raw, "o/r#50", "converging", "c1");
+  await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#50", mode: "shared", processKey: "c1" });
+  await releaseRepoLock(data, engine, { repo: REPO, runKey: "o/r#50", processKey: "c1" });
+  coveredSlice(raw);
+  // Same-instance release stays final.
+  assertEquals(await acquire(job({ prKey: "o/r#50", repo: REPO }, "c1"), app), { lockGranted: true });
+  assertEquals(lockRow(raw, "o/r#50")?.state, "released", "a same-instance duplicate never revives its released row");
+  // Resubmission under a new verified owner restores the row.
+  raw.exec(`UPDATE pull_requests SET process_key = 'c2' WHERE pr_key = 'o/r#50'`);
+  assertEquals(await acquire(job({ prKey: "o/r#50", repo: REPO }, "c2"), app), { lockGranted: true });
+  assertEquals(lockRow(raw, "o/r#50"), { state: "held", process_key: "c2" });
+  raw.prepare(`UPDATE plans SET status = 'completed' WHERE plan_key = 'o/r#7'`).run();
+  await releaseRepoLock(data, engine, { repo: REPO, runKey: "plan:o/r#7" });
+  assertEquals(lockRow(raw, "o/r#50")?.state, "held");
+  assertEquals(lockRow(raw, "o/r#2")?.state, "queued", "the exclusive waiter is not granted alongside the resubmitted slice");
+});
+
 test("merge handoff: the lock follows the PR run to its merge-loop instance, so cancelling THAT instance frees it", async () => {
   const { data, raw, engine } = world();
   pr(raw, "o/r#50", "converging", "c1");
@@ -335,29 +384,6 @@ test("review #4: a superseded PR instance's delayed acquire neither overwrites n
   assertEquals(lockRow(raw, "o/r#50"), { state: "held", process_key: "c2" });
   assertEquals(lockRow(raw, "o/r#2")?.state, "queued");
 });
-
-for (const ending of ["completed", "cancelled"]) {
-  test(`issue #1529 review: plan ${ending} before its granted slice settles keeps the slice protected`, async () => {
-    const { data, raw, engine, app } = world();
-    raw
-      .prepare(`INSERT INTO plans (plan_key, repo, issue_number, issue_url, status, process_key, created_at, updated_at) VALUES ('o/r#7', ?, 7, 'u', 'planning', 'p1', 't', 't')`)
-      .run(REPO);
-    await acquireRepoLock(data, engine, { repo: REPO, runKey: "plan:o/r#7", mode: "shared", processKey: "p1" });
-    feature(raw, "o/r#2", "running", "f2");
-    await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#2", mode: "exclusive", processKey: "f2" });
-    pr(raw, "o/r#50", "converging", "c1");
-    await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#50", mode: "shared", processKey: "c1" });
-    raw
-      .prepare(`INSERT INTO plan_tasks (plan_key, task_index, task_id, status, pr_key, created_at, updated_at) VALUES ('o/r#7', 0, 't0', 'opened', 'o/r#50', 't', 't')`)
-      .run();
-    assertEquals(await acquire(job({ prKey: "o/r#50", repo: REPO }), app), { lockGranted: true });
-    raw.prepare(`UPDATE plans SET status = ? WHERE plan_key = 'o/r#7'`).run(ending);
-    await releaseRepoLock(data, engine, { repo: REPO, runKey: "plan:o/r#7" });
-    assertEquals(lockRow(raw, "plan:o/r#7")?.state, "released");
-    assertEquals(lockRow(raw, "o/r#50")?.state, "held", "the converging slice keeps its own hold");
-    assertEquals(lockRow(raw, "o/r#2")?.state, "queued", "the exclusive run is not granted alongside the slice");
-  });
-}
 
 test("review #4: a released PR row is not revived by a stale instance after the PR settled", async () => {
   const { data, raw, engine } = world();

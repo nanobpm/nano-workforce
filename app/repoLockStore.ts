@@ -983,19 +983,39 @@ async function coveringLockFor(data: DataLayer, repo: string, prKey: string): Pr
  *  parent's hold ends first (plan completion/cancellation while the slice still converges), so a queued
  *  exclusive run is never granted alongside it. The parent is never parked or released here; an exclusive
  *  own row under a merely shared cover is kept queued. Caller holds the repo mutex. */
-async function grantRowRedundantUnderCover(data: DataLayer, repo: string, prKey: string): Promise<void> {
+async function grantRowRedundantUnderCover(data: DataLayer, repo: string, prKey: string, processKey: string | null = null): Promise<void> {
   const cover = await coveringLockFor(data, repo, prKey);
   if (!cover?.held) return;
+  const db = data.open();
+  if (processKey) await adoptOwnRowForVerifiedOwner(db, repo, prKey, processKey);
   const own = (await liveRowsForKeys(data, repo, new Set([prKey])))[0];
   if (own?.state !== "queued") return;
   if (own.mode === "exclusive" && cover.mode !== "exclusive") return;
-  await data
-    .open()
-    .exec(`UPDATE "repo_locks" SET "state" = 'held', "granted_at" = ? WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND "state" = 'queued'`, [
-      new Date().toISOString(),
-      repo,
-      prKey,
-    ]);
+  await db.exec(`UPDATE "repo_locks" SET "state" = 'held', "granted_at" = ? WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND "state" = 'queued'`, [
+    new Date().toISOString(),
+    repo,
+    prKey,
+  ]);
+}
+
+/** Bind PR run `prKey`'s own row to its VERIFIED current owner `processKey` (caller has fenced it live,
+ *  under the repo mutex). Only the fenced grant path passes an owner; the merge reacquire does not. */
+async function adoptOwnRowForVerifiedOwner(db: ReturnType<DataLayer["open"]>, repo: string, prKey: string, processKey: string): Promise<void> {
+  // A released row is FINAL for its bound incarnation (as in acquireRepoLock), but a VERIFIED new owner
+  // (a resubmission) re-requests it: otherwise the tombstone marks the run lock-aware while protecting
+  // nothing, so an exclusive waiter is granted alongside the slice once the cover ends.
+  await db.exec(
+    `UPDATE "repo_locks" SET "state" = 'queued', "requested_at" = ?, "granted_at" = NULL, "process_key" = ?
+      WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND "state" = '${RELEASED}' AND ("process_key" IS NULL OR "process_key" != ?)`,
+    [new Date().toISOString(), processKey, repo, prKey, processKey],
+  );
+  // The verified current owner adopts its live row (owner rollover), so its own release — which names
+  // this process — finds and frees it.
+  await db.exec(`UPDATE "repo_locks" SET "process_key" = ? WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND "state" IN ('held','queued')`, [
+    processKey,
+    repo,
+    prKey,
+  ]);
 }
 
 /**
@@ -1019,7 +1039,7 @@ export async function grantCoveredPrRun(
     const exists = await data.open().query<{ pr_key: string }>(`SELECT "pr_key" FROM "pull_requests" WHERE "pr_key" = ?`, [input.prKey]);
     if (exists.length === 0) return "fenced";
     if (!(await isLiveIncarnation(data, input.prKey, input.processKey)).live) return "fenced";
-    await grantRowRedundantUnderCover(data, repo, input.prKey);
+    await grantRowRedundantUnderCover(data, repo, input.prKey, input.processKey);
     return "granted";
   });
 }
