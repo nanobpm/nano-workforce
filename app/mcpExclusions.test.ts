@@ -47,6 +47,8 @@ const EXPECTED_EXCLUDED = [
   "dismissProposal",
   "retryIncident",
   "cancelPrRun",
+  // #1320: `nwf lock release` — the operator-only, audited override for a stuck repo-lock holder.
+  "releaseRepoLockOperator",
   "acknowledgeDone",
   "acknowledgeEpic",
   "acknowledgePr",

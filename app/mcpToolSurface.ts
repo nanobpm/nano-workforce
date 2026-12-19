@@ -120,8 +120,11 @@ export const FRAMEWORK_TOOL_PREFIX = "urban_debug_";
  * RAISE PROVENANCE — 68 → 71 (PR 1608): the read-only compute-usage doors `getComputeSummary`,
  * `getComputeBreakdown` and `getComputeStatus` (agent-visible via d8ctl, so not x-mcp excluded).
  * Read/orient doors stay exposed per the x-mcp convention. Deliberate, documented growth.
+ *
+ * RAISE PROVENANCE — 71 → 72 (issue 1320): the read-only `listRepoLocks` door (`nwf lock status`).
+ * Its operator override `releaseRepoLockOperator` is x-mcp excluded. Deliberate, documented growth.
  */
-export const MCP_TOOL_COUNT_BUDGET = 71;
+export const MCP_TOOL_COUNT_BUDGET = 72;
 
 /**
  * Hard CEILING on the serialized byte size of the full `tools/list` payload (the schema bytes a
@@ -232,8 +235,11 @@ export const MCP_TOOL_COUNT_BUDGET = 71;
 /*
  * RAISE PROVENANCE — 105_000 → 107_500 (PR 1608): the three read-only compute-usage doors (see
  * MCP_TOOL_COUNT_BUDGET). Measured 106,716 bytes serialized. Deliberate, documented growth.
+ *
+ * RAISE PROVENANCE — 107_500 → 109_000 (issue 1320): the `listRepoLocks` read door and its response
+ * description.
  */
-export const MCP_SURFACE_BYTES_BUDGET = 107_500;
+export const MCP_SURFACE_BYTES_BUDGET = 109_000;
 
 /**
  * The eagerly-loaded curated subset MUST stay materially smaller than the full surface — otherwise it

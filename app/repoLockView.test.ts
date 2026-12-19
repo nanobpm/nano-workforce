@@ -1,0 +1,97 @@
+// `nwf lock status` / `nwf lock release` (issue #1320): the lock read model and the operator override,
+// against the REAL migrated schema and the real acquire/release primitives.
+import type { DatabaseSync } from "node:sqlite";
+import { test } from "node:test";
+import { assertEquals } from "#test-assert";
+import type { AppApi } from "@nanobpm/urban";
+import listRepoLocks from "../operations/listRepoLocks.ts";
+import releaseRepoLockOperator from "../operations/releaseRepoLockOperator.ts";
+import { freshData } from "../test/reconcileDb.ts";
+import { acquireRepoLock } from "./repoLockStore.ts";
+import { buildRepoLockView, repoLockViews } from "./repoLockView.ts";
+
+const REPO = "o/r";
+
+function world() {
+  const { data, raw } = freshData();
+  raw.exec(`CREATE VIEW IF NOT EXISTS feature_runs__tracking AS SELECT *, status AS derived_status FROM feature_runs`);
+  raw.exec(`CREATE VIEW IF NOT EXISTS pull_requests__tracking AS SELECT *, status AS derived_status FROM pull_requests`);
+  raw.exec(`CREATE VIEW IF NOT EXISTS plans__tracking AS SELECT *, status AS derived_status FROM plans`);
+  raw.exec(`CREATE VIEW IF NOT EXISTS delivery_graph_runs__tracking AS SELECT *, status AS derived_status FROM delivery_graph_runs`);
+  const published: { name: string; correlationKey?: string }[] = [];
+  // biome-ignore lint/suspicious/noExplicitAny: engine double — only publishMessage is exercised.
+  const engine: any = { publishMessage: async (m: { name: string; correlationKey?: string }) => void published.push(m) };
+  return { data, raw, engine, published };
+}
+
+function feature(raw: DatabaseSync, key: string, processKey: string) {
+  raw.prepare(
+    `INSERT INTO feature_runs (feature_key, repo, issue_number, issue_url, base_branch, status, process_key, pr_key, created_at, updated_at)
+     VALUES (?, ?, 1, 'u', 'main', 'running', ?, NULL, 't', 't')`,
+  ).run(key, REPO, processKey);
+}
+
+function call(body: unknown, query = "") {
+  return {
+    // biome-ignore lint/suspicious/noExplicitAny: request double.
+    req: { method: "GET", path: "/", query: new URLSearchParams(query), headers: new Headers(), text: async () => "" } as any,
+    params: {},
+    query: {},
+    body,
+  };
+}
+
+test("buildRepoLockView: exclusive pending drains behind holders, queue is FIFO with positions", () => {
+  const v = buildRepoLockView(
+    REPO,
+    [
+      { repo: REPO, run_key: "a", mode: "shared", state: "held", requested_at: "1", granted_at: "1", process_key: "pa" },
+      { repo: REPO, run_key: "c", mode: "shared", state: "queued", requested_at: "3", granted_at: null, process_key: "pc" },
+      { repo: REPO, run_key: "b", mode: "exclusive", state: "queued", requested_at: "2", granted_at: null, process_key: "pb" },
+    ],
+    ["legacy", "a"],
+  );
+  assertEquals(v.holders.map((h) => [h.runKey, h.implicit]), [["a", false], ["legacy", true]]);
+  assertEquals(v.queue.map((q) => [q.runKey, q.position, q.waitingFor]), [["b", 1, ["a", "legacy"]], ["c", 2, ["a", "legacy"]]]);
+  assertEquals(v.exclusivePending, "b");
+  assertEquals(v.draining, 2);
+  assertEquals(v.summary, "exclusive pending: b, draining 2 runs");
+});
+
+test("buildRepoLockView: a held exclusive is not 'pending'", () => {
+  const v = buildRepoLockView(REPO, [{ repo: REPO, run_key: "x", mode: "exclusive", state: "held", requested_at: "1", granted_at: "1", process_key: null }], []);
+  assertEquals([v.exclusivePending, v.draining, v.summary], [null, 0, "exclusive held: x"]);
+});
+
+test("listRepoLocks + releaseRepoLockOperator: operator release frees the holder and grants the waiter", async () => {
+  const { data, raw, engine, published } = world();
+  feature(raw, "o/r#1", "p1");
+  feature(raw, "o/r#2", "p2");
+  await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", mode: "shared", processKey: "p1" });
+  await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#2", mode: "exclusive", processKey: "p2" });
+  const logs: string[] = [];
+  // biome-ignore lint/suspicious/noExplicitAny: AppApi double.
+  const app: any = { data, engine, log: { info: (m: string) => logs.push(m), warn: () => {}, error: () => {}, debug: () => {} } } as AppApi;
+
+  // biome-ignore lint/suspicious/noExplicitAny: response double.
+  const st: any = await listRepoLocks(call(undefined, "repo=O/R"), app);
+  assertEquals(st.status, 200);
+  assertEquals(st.body.items[0].exclusivePending, "o/r#2");
+  assertEquals(st.body.items[0].queue[0].waitingFor, ["o/r#1"]);
+
+  // biome-ignore lint/suspicious/noExplicitAny: response double.
+  const bad: any = await releaseRepoLockOperator(call({ repo: REPO }), app);
+  assertEquals(bad.status, 400);
+
+  // biome-ignore lint/suspicious/noExplicitAny: response double.
+  const rel: any = await releaseRepoLockOperator(call({ repo: REPO, runKey: "o/r#1", actor: "alice", reason: "stuck" }), app);
+  assertEquals([rel.status, rel.body.released, rel.body.granted], [200, true, ["o/r#2"]]);
+  assertEquals(published.some((m) => m.correlationKey === "o/r#2"), true);
+  assertEquals(logs.some((l) => l.includes("audit: lock release") && l.includes("actor=alice")), true);
+  const after = await repoLockViews(data, REPO);
+  assertEquals(after[0].summary, "exclusive held: o/r#2");
+
+  // biome-ignore lint/suspicious/noExplicitAny: response double.
+  const again: any = await releaseRepoLockOperator(call({ repo: REPO, runKey: "o/r#1" }), app);
+  assertEquals([again.status, again.body.released], [404, false]);
+});

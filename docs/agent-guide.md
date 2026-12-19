@@ -152,6 +152,41 @@ in the repo has finished — including runs started before the lock shipped, whi
 shared holders — and no other run starts while it holds the repo. A waiting run shows status
 `waiting_lock`. The lock is released when the run ends, and on `nwf cancel`.
 
+**How the repo lock behaves (issues #1290, #1315–#1320).** One readers-writer lock per repo, held
+in `repo_locks` (`app/repoLockStore.ts`; the grant rule is `planGrants` in `app/repoLock.ts`: FIFO with
+writer priority — shared runs are granted side by side unless an exclusive request is held or queued
+ahead; an exclusive request is granted when it is first in the queue and nothing is held).
+
+- **Where it is acquired.** Every run that writes to a repo takes the lock in a `lock-wait`
+  subprocess (`lock.acquire` → granted? → else an event-based wait on `lock-granted` racing a
+  re-check timer, then acquire again): `feature.bpmn` before implementing; `plan-fanout.bpmn` per
+  agent cell (the cell's `exclusive` flag; an explicit graph prerequisite of an exclusive cell is
+  exempt from writer priority, so a graph cannot deadlock on itself); `convergence-loop.bpmn` (PR
+  runs, always `shared`) before the first round. A PR run already in flight when an exclusive
+  request arrives keeps its shared hold and finishes. Runs started before the lock shipped count as
+  implicit shared holders until they end.
+- **Ownership follows the PR (`pr_key`).** A feature/cell run's hold is retained while its child PR
+  run is live, so an exclusive feature keeps exclusive protection through convergence and merge. The
+  PR run holds its own row under its `pr_key`; the row follows the PR across its convergence/merge
+  instances and is fenced by `process_key`, so a superseded instance's late release never frees its
+  successor's lock. The lock is released on the PR process's terminal and cancel paths (merged,
+  abandoned, cancelled, failed) and by `nwf cancel`.
+- **Bounded wait (`drainTimeout`).** Each `lock-wait` carries an interrupting timer boundary
+  (`lockDrainTimeout`, default `PT6H`). When it fires, a `lock-drain-escalation` asks a human, naming
+  the repo: `{ "resolution": "wait" }` waits another round, `{ "resolution": "abandon" }` ends the run
+  (and releases its row).
+- **Reconciler (restart safety).** A poller pass (`pollRepoLocks`, `app/repoLockReconciler.ts`)
+  tombstones any live row whose run has reached a terminal state in the read model (a run it does
+  not know is left alone) and re-runs the grant rule, so an exclusive request is granted on the pass
+  after the last holder ends, even if a `lock-granted` publish was lost.
+- **Inspect and override.** `nwf lock status [repo]` (`GET /app/api/locks?repo=owner/repo`) lists,
+  per repo, the holders (`implicit: true` for legacy runs), the FIFO queue (`position`, `since`, and
+  `waitingFor` — the runs it drains behind), and `exclusivePending`/`draining`, summarised as e.g.
+  `exclusive pending: o/r#12, draining 4 runs`. `nwf lock release <repo> <runKey>`
+  (`POST /app/api/actions/lock/release { repo, runKey, actor?, reason? }`) is the operator-only,
+  audited override for a stuck holder: it releases the row and grants the next waiter (`404` when the
+  run holds nothing). It is not on the MCP surface — agents escalate instead.
+
 Idempotent on the plan key. The 202 response echoes `planKey` and `processInstanceKey`, and the
 plan's PRs appear in `/status` as ordinary convergence loops. Both doors accept
 `autoResolveEscalations` (absent ⇒ `NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT`), and it propagates to every child the run spawns.
