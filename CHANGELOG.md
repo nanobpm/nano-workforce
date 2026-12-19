@@ -1,3 +1,9 @@
+## [0.285.2](https://github.com/nanobpm/nano-workforce/compare/v0.285.1...v0.285.2) (2026-12-19)
+
+### Performance Improvements
+
+* **test:** boot the app from a migrated template and drain once per boot ([#1476](https://github.com/nanobpm/nano-workforce/issues/1476)) ([8f53c79](https://github.com/nanobpm/nano-workforce/commit/8f53c790a604e994ed590001fe865e83ee8f9537)), closes [#test-boot](https://github.com/nanobpm/nano-workforce/issues/test-boot) [#1468](https://github.com/nanobpm/nano-workforce/issues/1468) [#1468](https://github.com/nanobpm/nano-workforce/issues/1468) [#1468](https://github.com/nanobpm/nano-workforce/issues/1468)
+
 ## [0.285.1](https://github.com/nanobpm/nano-workforce/compare/v0.285.0...v0.285.1) (2026-12-19)
 
 ### Bug Fixes
