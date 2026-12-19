@@ -118,3 +118,91 @@ test("agentHistoryView read-as-absence: an empty history yields zero turns", () 
   assert.equal(view.turns.length, 0);
   assert.equal(view.instance, undefined);
 });
+
+// --- Bash compute (issue #1556) ---
+type Rec = AgentHistoryReport["items"][number];
+const bash = (key: string, object?: unknown, text = "out"): Rec => ({
+  historyItemKey: key,
+  agentInstanceKey: "ai-c",
+  loopIteration: 1,
+  role: "TOOL_RESULT",
+  commitStatus: "COMMITTED",
+  toolCalls: [{ toolCallId: `c-${key}`, toolName: "Bash", arguments: {} }],
+  content: [
+    { contentType: "TEXT", text },
+    ...(object !== undefined ? [{ contentType: "OBJECT" as const, object }] : []),
+  ],
+});
+const res = (wallUs: number, userUs: number, systemUs: number, maxRssBytes: number) => ({
+  kind: "nano.toolResources.v1",
+  wallUs,
+  userUs,
+  systemUs,
+  maxRssBytes,
+});
+const hist = (items: Rec[], totalItems = items.length): AgentHistoryReport => ({
+  agentInstanceKey: "ai-c",
+  page: { totalItems },
+  items,
+});
+
+test("measured Bash results carry elapsed, CPU, max RSS and effective cores", () => {
+  const v = agentHistoryView(hist([bash("a", res(2_000_000, 1_500_000, 500_000, 1024 * 1024 * 512))]));
+  assert.deepEqual(v.turns[0]?.compute, {
+    elapsed: "2.00s",
+    cpu: "2.00s CPU",
+    maxRss: "max RSS 512.0 MiB",
+    cores: "1.00 cores",
+  });
+  // Raw telemetry never leaks into the transcript text.
+  assert.equal(v.turns[0]?.text, "out");
+  assert.equal(v.compute?.summary, "CPU 2.00s \u00b7 highest command RSS 512.0 MiB \u00b7 1/1 commands measured");
+});
+
+test("zero duration yields n/a cores, never a division by zero", () => {
+  const v = agentHistoryView(hist([bash("z", res(0, 0, 0, 0))]));
+  assert.equal(v.turns[0]?.compute?.cores, "cores n/a");
+  assert.equal(v.compute?.measured, 1);
+});
+
+test("old workers, absent, malformed and unknown-version telemetry are unmeasured, not zero", () => {
+  const v = agentHistoryView(
+    hist([
+      bash("old"),
+      bash("bad", { ...res(1, 1, 1, 1), wallUs: -1 }),
+      bash("nan", { kind: "nano.toolResources.v1", wallUs: "1" }),
+      bash("v2", { kind: "nano.toolResources.v2" }),
+      bash("ok", res(1_000_000, 4_000_000, 0, 2048)),
+    ]),
+  );
+  for (const t of v.turns.slice(0, 4)) assert.equal(t.compute, undefined);
+  assert.equal(v.compute?.measured, 1);
+  assert.equal(v.compute?.eligible, 5);
+  assert.equal(v.compute?.cpu, "4.00s");
+  assert.equal(v.turns[4]?.compute?.cores, "4.00 cores");
+});
+
+test("no Bash results -> no compute header; no measured -> no CPU or RSS claims", () => {
+  assert.equal(agentHistoryView(hist([])).compute, undefined);
+  const v = agentHistoryView(hist([bash("old")]));
+  assert.equal(v.compute?.cpu, undefined);
+  assert.equal(v.compute?.highestCommandRss, undefined);
+  assert.equal(v.compute?.summary, "0/1 commands measured");
+});
+
+test("failed calls are still measured; duplicate items count once; RSS is max not sum", () => {
+  const a = bash("a", res(1_000_000, 1_000_000, 0, 100), "exit 1");
+  const v = agentHistoryView(hist([a, a, bash("b", res(1_000_000, 1_000_000, 0, 300))]));
+  assert.equal(v.compute?.eligible, 2);
+  assert.equal(v.compute?.cpu, "2.00s");
+  assert.equal(v.compute?.highestCommandRss, "300 B");
+  // Transcript still shows every item as reported.
+  assert.equal(v.count, 3);
+});
+
+test("partial and filtered histories are identified as such", () => {
+  const v = agentHistoryView(hist([bash("a", res(1, 1, 1, 1))], 10), { filtered: true });
+  assert.equal(v.compute?.partial, true);
+  assert.equal(v.compute?.filtered, true);
+  assert.match(v.compute?.summary ?? "", /partial history \u00b7 filtered history$/);
+});

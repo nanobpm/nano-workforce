@@ -19,6 +19,13 @@ import type {
   AgentInstanceList as AgentInstanceListReport,
   AgentInstance as AgentInstanceReport,
 } from "../../../nano-generated/api-io.d.ts";
+import {
+  effectiveCores,
+  parseBashToolResources,
+  summariseToolResources,
+  type ToolResourceMeasurement,
+  type ToolResourceParse,
+} from "../../toolResources.ts";
 
 export type { AgentHistoryReport, AgentInstanceListReport };
 
@@ -65,8 +72,40 @@ export interface AgentTurnView {
   readonly metrics?: string;
   /** When the turn was produced (ISO-8601), when the engine reports it. */
   readonly producedAt?: string;
+  /** The measured compute of a Bash TOOL_RESULT (issue #1556), only when its resource block parsed. */
+  readonly compute?: AgentTurnComputeView;
   /** The turn's compact heading timestamp (`HH:MM:SS`, UTC), when `producedAt` parses. */
   readonly time?: string;
+}
+
+/** Display strings for one measured Bash command (issue #1556). Rendered, never raw telemetry. */
+export interface AgentTurnComputeView {
+  /** Wall-clock elapsed, e.g. "1.2s". */
+  readonly elapsed: string;
+  /** CPU seconds (user + system), e.g. "0.80s CPU". */
+  readonly cpu: string;
+  /** The command's OS maximum RSS (a per-process high-water mark — NOT peak tree memory). */
+  readonly maxRss: string;
+  /** Effective cores (cpu / wall), or "n/a" when wall time is zero. */
+  readonly cores: string;
+}
+
+/** The session compute header over the history's Bash results (issue #1556). */
+export interface AgentHistoryComputeView {
+  /** Bash results carrying a valid measurement. */
+  readonly measured: number;
+  /** Every Bash result (measured + unmeasured) — the eligible population. */
+  readonly eligible: number;
+  /** Summed CPU over measured commands, or undefined when none measured. */
+  readonly cpu?: string;
+  /** The highest single-command OS max RSS, or undefined when none measured. */
+  readonly highestCommandRss?: string;
+  /** True when the report holds fewer items than the engine says exist (page truncated). */
+  readonly partial: boolean;
+  /** True when the caller read the history through a role / iteration / element filter. */
+  readonly filtered: boolean;
+  /** One compact header line, e.g. "CPU 3.20s · highest command RSS 512 MiB · 4/5 measured". */
+  readonly summary: string;
 }
 
 /** The full renderable history for one agent instance: its rolled-up header + ordered turns. */
@@ -76,6 +115,14 @@ export interface AgentHistoryView {
   readonly instance?: AgentSessionView;
   readonly turns: readonly AgentTurnView[];
   readonly count: number;
+  /** Session compute over Bash results; absent when the history has no Bash result at all. */
+  readonly compute?: AgentHistoryComputeView;
+}
+
+/** Options describing how the history report was read. */
+export interface AgentHistoryViewOptions {
+  /** The report was read with a role / loopIteration / elementInstanceKey filter. */
+  readonly filtered?: boolean;
 }
 
 /** A single stable human label for an agent run's process / element (empty parts dropped). */
@@ -115,6 +162,29 @@ function turnMetrics(r: AgentHistoryRecord): string | undefined {
   const dur = humanMs(m.durationMs);
   const base = `${humanCount(m.inputTokens)} in \u00b7 ${humanCount(m.outputTokens)} out`;
   return dur !== undefined ? `${base} \u00b7 ${dur}` : base;
+}
+
+/** Render microseconds as seconds ("0.00s"). */
+function humanSecondsUs(us: number): string {
+  return `${(us / 1_000_000).toFixed(2)}s`;
+}
+
+/** Render bytes in binary units (stable, locale-free). */
+export function humanBytes(n: number): string {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 ** 2) return `${(n / 1024).toFixed(1)} KiB`;
+  if (n < 1024 ** 3) return `${(n / 1024 ** 2).toFixed(1)} MiB`;
+  return `${(n / 1024 ** 3).toFixed(2)} GiB`;
+}
+
+function turnCompute(m: ToolResourceMeasurement): AgentTurnComputeView {
+  const cores = effectiveCores(m);
+  return {
+    elapsed: humanSecondsUs(m.wallUs),
+    cpu: `${humanSecondsUs(m.cpuUs)} CPU`,
+    maxRss: `max RSS ${humanBytes(m.maxRssBytes)}`,
+    cores: cores === null ? "cores n/a" : `${cores.toFixed(2)} cores`,
+  };
 }
 
 /** A compact `HH:MM:SS` heading timestamp in UTC for an ISO instant; undefined when unparseable. */
@@ -168,8 +238,9 @@ export function agentSessionsView(report: AgentInstanceListReport): AgentSession
 }
 
 /** Project one engine {@link AgentHistoryRecord} onto a renderable {@link AgentTurnView}. */
-export function agentTurnView(r: AgentHistoryRecord): AgentTurnView {
+export function agentTurnView(r: AgentHistoryRecord, parse: ToolResourceParse = parseBashToolResources(r)): AgentTurnView {
   const metrics = turnMetrics(r);
+  const compute = parse.status === "measured" ? turnCompute(parse.measurement) : undefined;
   const time = turnTime(r.producedAt);
   return {
     historyItemKey: r.historyItemKey,
@@ -184,6 +255,44 @@ export function agentTurnView(r: AgentHistoryRecord): AgentTurnView {
     ...(metrics !== undefined ? { metrics } : {}),
     ...(r.producedAt !== undefined && r.producedAt !== "" ? { producedAt: r.producedAt } : {}),
     ...(time !== undefined ? { time } : {}),
+    ...(compute !== undefined ? { compute } : {}),
+  };
+}
+
+/** Session compute over the report's Bash results, de-duplicated by `historyItemKey`. */
+function historyCompute(
+  items: readonly AgentHistoryRecord[],
+  parses: readonly ToolResourceParse[],
+  partial: boolean,
+  filtered: boolean,
+): AgentHistoryComputeView | undefined {
+  const seen = new Set<string>();
+  const unique: ToolResourceParse[] = [];
+  items.forEach((r, i) => {
+    if (seen.has(r.historyItemKey)) return;
+    seen.add(r.historyItemKey);
+    const p = parses[i];
+    if (p !== undefined && p.status !== "not_applicable") unique.push(p);
+  });
+  if (unique.length === 0) return undefined;
+  const t = summariseToolResources(unique);
+  const eligible = unique.length;
+  const parts: string[] = [];
+  const cpu = t.measured > 0 ? humanSecondsUs(t.cpuUs) : undefined;
+  const highestCommandRss = t.peakMaxRssBytes !== null ? humanBytes(t.peakMaxRssBytes) : undefined;
+  if (cpu !== undefined) parts.push(`CPU ${cpu}`);
+  if (highestCommandRss !== undefined) parts.push(`highest command RSS ${highestCommandRss}`);
+  parts.push(`${t.measured}/${eligible} commands measured`);
+  if (partial) parts.push("partial history");
+  if (filtered) parts.push("filtered history");
+  return {
+    measured: t.measured,
+    eligible,
+    ...(cpu !== undefined ? { cpu } : {}),
+    ...(highestCommandRss !== undefined ? { highestCommandRss } : {}),
+    partial,
+    filtered,
+    summary: parts.join(" \u00b7 "),
   };
 }
 
@@ -192,12 +301,16 @@ export function agentTurnView(r: AgentHistoryRecord): AgentTurnView {
  * already orders records (loopIteration, then creation-ordered key); this projection preserves that
  * order. Pure and total; no I/O.
  */
-export function agentHistoryView(report: AgentHistoryReport): AgentHistoryView {
-  const turns = report.items.map(agentTurnView);
+export function agentHistoryView(report: AgentHistoryReport, options: AgentHistoryViewOptions = {}): AgentHistoryView {
+  const parses = report.items.map((r) => parseBashToolResources(r));
+  const turns = report.items.map((r, i) => agentTurnView(r, parses[i]));
+  const partial = Number.isFinite(report.page.totalItems) && report.page.totalItems > report.items.length;
+  const compute = historyCompute(report.items, parses, partial, options.filtered === true);
   return {
     agentInstanceKey: report.agentInstanceKey,
     ...(report.instance !== undefined ? { instance: agentSessionView(report.instance) } : {}),
     turns,
     count: turns.length,
+    ...(compute !== undefined ? { compute } : {}),
   };
 }
