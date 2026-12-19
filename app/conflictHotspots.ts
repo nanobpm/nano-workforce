@@ -13,7 +13,7 @@
 // once, and a rebase that conflicts again (a new head) is a new episode.
 import type { ConflictHotspot } from "../nano-generated/api-io.d.ts";
 import { readEnvOr } from "./contracts.ts";
-import { serialTx } from "./serialTx.ts";
+import { serialSync, serialTx } from "./serialTx.ts";
 
 /** The slice of the app's DataLayer this module uses (structural, so tests can back it with SQLite). */
 export interface HotspotStore {
@@ -175,7 +175,9 @@ export function splitIssueText(h: Hotspot, threshold: number): { title: string; 
 /** The deterministic, hidden marker every split issue carries: the ONE key a stale claim is reconciled
  * against on GitHub, so a crash between the create and the ledger write never files a duplicate. */
 export function hotspotIssueMarker(repo: string, file: string): string {
-  return `<!-- nwf-conflict-hotspot: ${repo}:${file.replace(/-->/g, "")} -->`;
+  // Lossless: `encodeURIComponent` maps every `>` to `%3E`, so no path can close the comment early,
+  // and distinct paths (e.g. `a-->b.ts` vs `ab.ts`) always yield distinct markers.
+  return `<!-- nwf-conflict-hotspot: ${encodeURIComponent(repo)}:${encodeURIComponent(file)} -->`;
 }
 
 /** Look up an already-filed split issue by its marker: `null` = confirmed none; throws = unknown. */
@@ -199,7 +201,10 @@ export async function fileHotspotIssues(
   if (threshold <= 0) return [];
   const filed: string[] = [];
   await reconcileStaleClaims(data, findIssue, opts.nowMs);
-  for (const h of rankHotspots(data, { nowMs: opts.nowMs })) {
+  // Rank through the same process-wide queue as `recordConflictObservation`'s transaction, so the read
+  // never sees a concurrent recording's uncommitted (possibly rolled-back) file rows.
+  const ranked = await serialSync(() => rankHotspots(data, { nowMs: opts.nowMs }));
+  for (const h of ranked) {
     if (h.conflicts < threshold) break; // ranked descending
     if (h.splitIssueUrl !== null) continue;
     const at = new Date(opts.nowMs).toISOString();
