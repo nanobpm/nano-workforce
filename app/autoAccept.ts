@@ -636,10 +636,11 @@ async function applyAutoAcceptExclusive(
   if (row !== null && Number(row.comment_posted) !== 1) {
     // Comment-side dedupe: an earlier delivery's comment may have landed with its response lost (or
     // the worker died before stamping). Re-post only when the marker is provably absent.
-    if (!(await github.hasCommentWithMarker(ctx.repo, ctx.prNumber, autoAcceptCommentMarker(ctx.prKey, ctx.head)))) {
-      // CAS immediately before the authorising post: the fence is re-read AFTER every GitHub await
-      // above, so a job superseded while it filed the follow-up never posts the acceptance.
-      if (await superseded()) return { ...SUPERSEDED_AUTO_ACCEPT, followUpUrl: null };
+    const alreadyPosted = await github.hasCommentWithMarker(ctx.repo, ctx.prNumber, autoAcceptCommentMarker(ctx.prKey, ctx.head));
+    // CAS after the marker lookup, whether or not the comment exists: the fence is re-read AFTER every
+    // GitHub await above, so a job superseded meanwhile neither posts nor records the acceptance.
+    if (await superseded()) return { ...SUPERSEDED_AUTO_ACCEPT, followUpUrl: null };
+    if (!alreadyPosted) {
       await github.comment(
         ctx.repo,
         ctx.prNumber,

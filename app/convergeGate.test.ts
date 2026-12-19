@@ -2007,6 +2007,7 @@ test("converge-gate #1139: a delivery whose auto-accept lost run ownership never
       parked.push(prKey);
       return false; // a replacement run owns the row
     },
+  ownsRunLive: async () => !superseded, // ownership is lost along with the supersede
   });
   // First pass records the same-head closer-look escalation.
   assertEquals(isEscalation(await gate({ ...JOB, jobKey: "J1", processInstanceKey: "100" } as any, {} as any)), true);
@@ -2018,6 +2019,23 @@ test("converge-gate #1139: a delivery whose auto-accept lost run ownership never
   assertStringIncludes(out.convergeBlockReason ?? "", "superseded");
   assertEquals(parked, [], "the dedupe park is never attempted");
   assertEquals(JSON.stringify(mem.rows.get("o/r#1")), before, "the closer-look record is untouched");
+});
+
+test("converge-gate #1139: a superseded auto-accept caused by a HEAD change with ownership intact routes to reviewStale, not an escalation (PR #1457 review)", async () => {
+  const mem = memoryCloserLookStore();
+  const { makeHandler } = await import("../workers/converge-gate/worker.ts");
+  const gate = makeHandler({
+    readThreads: async () => [],
+    readReview: async () => ({ body: CLOSER_LOOK, commitId: ASSESS_HEAD }),
+    readHeadSha: async () => ASSESS_HEAD,
+    readComments: async () => [],
+    closerLook: () => mem.store,
+    autoAccept: async () => ({ decision: "escalate", category: "superseded", reason: "head moved", followUpUrl: null }),
+    ownsRunLive: async () => true,
+  });
+  const out = await gate({ ...JOB, jobKey: "J1", processInstanceKey: "100" } as any, {} as any);
+  assertEquals([out.convergeBlocked, out.reviewStale], [false, true]);
+  assertEquals(isEscalation(out), false);
 });
 
 test("converge-gate #1176: a superseded run's delayed job never demotes the replacement's 'awaiting' record", async () => {

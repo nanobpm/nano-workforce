@@ -47,6 +47,52 @@ function fakeApp() {
           },
         };
       },
+      // The ownership-fenced critical section (PR #1457 review) runs as synchronous SQL; this double
+      // maps exactly those statements onto the same in-memory stores (unknown SQL throws loudly).
+      source() {
+        const t = (n: string) => (rows[n] ??= new Map());
+        return {
+          db: {
+            all(sql: string, p: unknown[]) {
+              if (sql.startsWith("SELECT process_key FROM pull_requests")) {
+                const r = t("pull_requests").get(p[0]);
+                return r ? [r] : [];
+              }
+              if (sql.startsWith("SELECT id, status, process_instance_key FROM rounds")) {
+                return [...t("rounds").values()].filter((r: any) => r.pr_key === p[0] && r.round_no === p[1]);
+              }
+              throw new Error(`unexpected SQL: ${sql}`);
+            },
+            run(sql: string, p: any[]) {
+              if (sql.startsWith("UPDATE rounds")) {
+                const [status, summary, transcript, worker, ended_at, id] = p;
+                const ex: any = t("rounds").get(id);
+                const patch = { status, summary: summary ?? ex.summary, transcript, worker: worker ?? ex.worker, ended_at };
+                (updates.rounds ??= []).push({ key: id, patch });
+                t("rounds").set(id, { ...ex, ...patch });
+                return { changes: 1 };
+              }
+              if (sql.startsWith("INSERT INTO rounds")) {
+                const keys = ["pr_key", "round_no", "started_at", "process_instance_key", "status", "summary", "transcript", "worker", "ended_at"];
+                const row: any = { id: ++roundsId };
+                keys.forEach((k, i) => { row[k] = p[i] ?? undefined; });
+                (inserts.rounds ??= []).push(row);
+                t("rounds").set(row.id, row);
+                return { changes: 1 };
+              }
+              if (sql.startsWith("UPDATE pull_requests SET current_round")) {
+                const [current_round, updated_at, key, pik] = p;
+                const ex: any = t("pull_requests").get(key);
+                if (ex && pik !== null && ex.process_key != null && ex.process_key !== pik) return { changes: 0 };
+                (updates.pull_requests ??= []).push({ key, patch: { current_round, updated_at } });
+                if (ex) t("pull_requests").set(key, { ...ex, current_round, updated_at });
+                return { changes: ex ? 1 : 0 };
+              }
+              throw new Error(`unexpected SQL: ${sql}`);
+            },
+          },
+        };
+      },
     },
   };
   return { app, inserts, updates, rows };
@@ -362,4 +408,35 @@ test("persist-round fails the job when cancelling the superseded instance fails"
   let threw = false;
   try { await handler(job as any, app as any); } catch { threw = true; }
   assertEquals(threw, true, "a swallowed cancel failure would let the stale instance route on");
+});
+
+// PR #1457 review: ownership can move DURING persist-round's awaits (ensurePr etc.) — the check and
+// the round writes are one synchronous section, so a mid-flight takeover records nothing and the
+// stale instance is terminated.
+test("persist-round: a takeover during the pre-write awaits records no round and moves no current_round", async () => {
+  const { app, rows, inserts } = fakeApp();
+  app.data.table("pull_requests", "pr_key");
+  rows.pull_requests!.set("o/r#1", { pr_key: "o/r#1", process_key: "old", current_round: 3, repo: "o/r", number: 1 });
+  const realTable = app.data.table.bind(app.data);
+  let reads = 0;
+  (app.data as any).table = (name: string, key: string) => {
+    const tbl = realTable(name, key);
+    if (name !== "pull_requests") return tbl;
+    return {
+      ...tbl,
+      async get(k: string) {
+        const r = await tbl.get(k);
+        // The first (fence) read sees "old"; the replacement takes over right after it.
+        if (++reads === 1) rows.pull_requests!.set("o/r#1", { ...(r as object), process_key: "new" });
+        return r;
+      },
+    };
+  };
+  const cancelled: string[] = [];
+  (app as any).engine = { cancelInstance: async ({ processInstanceKey }: any) => { cancelled.push(processInstanceKey); } };
+  const job = { processInstanceKey: "old", variables: { prKey: "o/r#1", round: 9, status: "addressed" } };
+  await handler(job as any, app as any);
+  assertEquals((rows.pull_requests!.get("o/r#1") as any).current_round, 3, "replacement's round untouched");
+  assertEquals(inserts.rounds.length, 0, "no round recorded for the superseded run");
+  assertEquals(cancelled, ["old"]);
 });

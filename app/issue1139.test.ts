@@ -273,6 +273,23 @@ test("#1139 applyAutoAccept: a job superseded DURING the follow-up marker lookup
   });
 });
 
+test("#1139 applyAutoAccept: a job superseded during the COMMENT-marker lookup that finds the comment records no acceptance (PR #1457 review)", async () => {
+  await withData(async (data) => {
+    await seedPr(data, 7, { status: "waiting_merge" });
+    const { gh, calls } = fakeGithub();
+    let current = true;
+    gh.hasCommentWithMarker = async () => {
+      current = false; // ownership moves while the lookup is in flight; an earlier comment exists
+      return true;
+    };
+    const out = await applyAutoAccept(data, gh, { ...ctx, stillCurrent: async () => current });
+    assertEquals([out.decision, out.category], ["escalate", "superseded"]);
+    assertEquals(calls.comments, 0);
+    const rows = await data.table("merges", "id").find({ pr_key: "o/r#7" });
+    assertEquals(rows.filter((r) => String(r.outcome) === "assessment-accepted").length, 0, "no acceptance recorded");
+  });
+});
+
 test("#1139 applyAutoAccept: a COMPLETED acceptance replay is still fenced — a superseded delivery never re-authorises it (PR #1457 review)", async () => {
   await withData(async (data) => {
     await seedPr(data, 7, { status: "waiting_merge" });

@@ -450,6 +450,18 @@ export function makeHandler(deps: {
           // dedupe park (which would return `assessmentPending` and bypass persist-escalation's
           // cancellation fence) nor the assessor. It blocks, touches no closer-look record, and routes
           // through persist-escalation, whose ownership fence ends the superseded instance.
+          // A `superseded` outcome also covers a HEAD change with run ownership intact (PR #1457 review):
+          // that is not a lost owner — route it through the existing `reviewStale` path so the loop
+          // waits for the new head's review instead of opening a human escalation.
+          if (lostOwnership && (await ownsLive(closerKey))) {
+            return {
+              convergeBlocked: false,
+              convergeBlockReason: "",
+              convergeAckOnly: false,
+              reviewStale: true,
+              reviewWaitCutoff: readCutoff,
+            };
+          }
           if (lostOwnership) {
             return {
               convergeBlocked: true,
