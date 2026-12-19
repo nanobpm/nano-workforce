@@ -165,6 +165,9 @@ function isRecord(v: unknown): v is Record<string, unknown> {
 /** Thrown by the transport on a 404 so callers can tell "absent" from a failure. */
 export class GithubNotFoundError extends Error {}
 
+/** The one deadline for a deferred-follow-up GitHub call, on BOTH transports. */
+export const DEFERRED_API_TIMEOUT_MS = 60_000;
+
 async function ghApi(token: string, method: string, path: string, body?: Record<string, unknown>): Promise<unknown> {
   if (await useGh()) {
     const args = ["api", "-X", method, path];
@@ -173,7 +176,7 @@ async function ghApi(token: string, method: string, path: string, body?: Record<
       else args.push("-f", `${k}=${String(v)}`);
     }
     try {
-      const out = await runGh(args, { site: "deferred-followup.api", timeoutMs: 60_000 });
+      const out = await runGh(args, { site: "deferred-followup.api", timeoutMs: DEFERRED_API_TIMEOUT_MS });
       return out.trim() === "" ? null : JSON.parse(out);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -187,6 +190,9 @@ async function ghApi(token: string, method: string, path: string, body?: Record<
     method,
     headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "content-type": "application/json" },
     body: body ? JSON.stringify(body) : undefined,
+    // Bound the whole exchange (headers AND body) like the gh transport's 60s timeout, so a stalled
+    // response can never wedge release collection or hold auto-accept's per-PR lock.
+    signal: AbortSignal.timeout(DEFERRED_API_TIMEOUT_MS),
   });
   if (r.status === 404) throw new GithubNotFoundError(`GitHub ${method} ${path} → 404`);
   if (!r.ok) {
@@ -293,17 +299,21 @@ interface SyncDb {
   run(sql: string, params?: unknown[]): unknown;
 }
 
-/** Upsert one deferred follow-up into the `deferred_followups` read model (open). */
+/** Upsert one deferred follow-up into the `deferred_followups` read model (open). By default a null
+ *  source keeps the stored attribution (a filer that doesn't know it never erases it); an
+ *  `authoritative` refresh (GitHub's own issue body) replaces it, clearing a removed backlink. */
 export function recordDeferredFollowUp(
   db: SyncDb,
   row: { repo: string; number: number; url: string; title: string; sourcePrUrl: string | null; sourceSha7: string | null; filedAt?: string },
+  opts: { authoritative?: boolean } = {},
 ): void {
   const now = new Date().toISOString();
+  const src = (col: string) => (opts.authoritative ? `excluded.${col}` : `COALESCE(excluded.${col}, deferred_followups.${col})`);
   db.run(
     "INSERT INTO deferred_followups (issue_key, repo, issue_number, issue_url, title, source_pr_url, source_sha7, state, filed_at, updated_at) " +
       "VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?) ON CONFLICT(issue_key) DO UPDATE SET title = excluded.title, " +
-      "source_pr_url = COALESCE(excluded.source_pr_url, deferred_followups.source_pr_url), " +
-      "source_sha7 = COALESCE(excluded.source_sha7, deferred_followups.source_sha7), state = 'open', " +
+      `source_pr_url = ${src("source_pr_url")}, ` +
+      `source_sha7 = ${src("source_sha7")}, state = 'open', ` +
       "filed_at = CASE WHEN excluded.filed_at < deferred_followups.filed_at THEN excluded.filed_at ELSE deferred_followups.filed_at END, " +
       "updated_at = excluded.updated_at",
     [`${row.repo}#${row.number}`, row.repo, row.number, row.url, row.title, row.sourcePrUrl, row.sourceSha7, row.filedAt || now, now],
@@ -315,7 +325,11 @@ export function recordDeferredFollowUp(
 export function syncDeferredFollowUps(db: SyncDb, repo: string, open: DeferredIssue[]): void {
   for (const i of open) {
     const src = parseDeferredSource(i.body);
-    recordDeferredFollowUp(db, { repo, number: i.number, url: i.url, title: i.title, sourcePrUrl: src?.prUrl ?? null, sourceSha7: src?.sha7 ?? null, filedAt: i.createdAt });
+    recordDeferredFollowUp(
+      db,
+      { repo, number: i.number, url: i.url, title: i.title, sourcePrUrl: src?.prUrl ?? null, sourceSha7: src?.sha7 ?? null, filedAt: i.createdAt },
+      { authoritative: true },
+    );
   }
   const keep = open.map((i) => `${repo}#${i.number}`);
   const now = new Date().toISOString();

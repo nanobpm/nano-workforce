@@ -460,6 +460,25 @@ test("#1135 applyAutoAccept: a pending accept re-classified on a new review body
   });
 });
 
+test("#1359 applyAutoAccept: a REUSED pre-upgrade follow-up (no read-model row) is upserted into deferred_followups", async () => {
+  await withData(async (data) => {
+    await seedPr(data);
+    const { gh } = fakeGithub();
+    const failingComment: AutoAcceptGithub = {
+      ...gh,
+      async comment() {
+        throw new Error("comment lost");
+      },
+    };
+    await applyAutoAccept(data, failingComment, ctx).catch(() => undefined);
+    // Simulate a pre-upgrade acceptance: the follow-up exists but the read model never saw it.
+    data.source().db.run("DELETE FROM deferred_followups", []);
+    await applyAutoAccept(data, gh, { ...ctx, findings: `${BENIGN}\nreworded` });
+    const rows = await data.table("deferred_followups", "issue_key").find({});
+    assertEquals(rows.map((r) => [r.issue_key, r.state]), [["o/r#901", "open"]]);
+  });
+});
+
 test("#1135 reconcileAcceptCommentPosted: an acceptance comment already on the PR stamps the pending row", async () => {
   await withData(async (data) => {
     await seedPr(data);
