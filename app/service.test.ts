@@ -2186,6 +2186,25 @@ test("startMerge reads the CURRENT root at create time, not the one captured dur
   });
 });
 
+test("prepareMergeStart is side-effect-free: a tokenless row's abandon token is persisted only at create, and a replacement's token wins (issue #1366 review)", async () => {
+  await withGithubOff(async () => {
+    const { data, engine, vars } = captureRoot();
+    const pr = { repo: "owner/repo", number: 8, url: "https://github.com/owner/repo/pull/8", prKey: "owner/repo#8" };
+    await submitPr(data, engine, pr, [], 20, false, "owner/repo#1");
+    const table = data.table("pull_requests", "pr_key");
+    await table.update(pr.prKey, { abandon_token: null });
+    const prep = await prepareMergeStart(data, engine, { ...pr, round: 2 });
+    // biome-ignore lint/plugin: test read of the data-layer row shape
+    const tokenOf = async () => ((await table.get(pr.prKey)) as { abandon_token?: string | null } | undefined)?.abandon_token ?? null;
+    assertEquals(await tokenOf(), null);
+    // A replacement run seeds its own token while the stale preparation was in flight.
+    await table.update(pr.prKey, { abandon_token: "replacement-token" });
+    await startMerge(data, engine, { ...pr, round: 2 }, prep);
+    assertEquals(await tokenOf(), "replacement-token");
+    assertEquals(String(vars()?.abandonUrl ?? "").includes("replacement-token"), true);
+  });
+});
+
 test("startMerge seeds the merge-policy triple so /status needs no per-instance probes (PR #937)", async () => {
   await withGithubOff(async () => {
     const { data, engine, vars } = captureRoot();

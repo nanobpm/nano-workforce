@@ -97,6 +97,9 @@ interface RepoLockContext {
    *  (e.g. an engine worker loop first started inside it) inherits the context but holds nothing. */
   done: boolean;
   deferred: DeferredQueue;
+  /** Re-entrant bodies run under this level (awaited or not): the level keeps its mutex until every
+   *  one has settled, so an un-awaited same-repo nested body never outlives the hold (issue #1366). */
+  reentrant: Set<Promise<unknown>>;
 }
 /** The deferred-publish queue shared by every nested level of one lock tree, with the count of levels
  *  still holding (or waiting for) their mutex: it is flushed only when the LAST of them releases, so a
@@ -112,9 +115,13 @@ function heldContext(): RepoLockContext | undefined {
   while (c?.done) c = c.parent;
   return c;
 }
+/** The still-held level of the current async context that holds `key`, if any. */
+function holder(key: string): RepoLockContext | undefined {
+  for (let c = heldContext(); c; c = c.parent) if (!c.done && c.key === key) return c;
+  return undefined;
+}
 function holds(key: string): boolean {
-  for (let c = heldContext(); c; c = c.parent) if (!c.done && c.key === key) return true;
-  return false;
+  return holder(key) !== undefined;
 }
 /** Per-repo critical-section counter, bumped on every entry and exit of the mutex (issue #1366): a
  *  tracked-runs snapshot taken outside the mutex is current only if no other critical section ran (or
@@ -130,15 +137,27 @@ const bumpEpoch = (key: string): number => {
  *  publishes scheduled with {@link deferUntilUnlocked} inside it run after the outermost lock is left. */
 export function withRepoLock<T>(repo: string, fn: () => Promise<T>): Promise<T> {
   const key = normaliseRepo(repo);
-  if (holds(key)) return fn();
+  const owner = holder(key);
+  if (owner) {
+    const p = fn();
+    const settled = p.then(
+      () => undefined,
+      () => undefined,
+    );
+    owner.reentrant.add(settled);
+    settled.then(() => owner.reentrant.delete(settled));
+    return p;
+  }
   const parent = heldContext();
-  const next: RepoLockContext = { key, parent, done: false, deferred: parent ? parent.deferred : { jobs: [], active: 0 } };
+  const next: RepoLockContext = { key, parent, done: false, deferred: parent ? parent.deferred : { jobs: [], active: 0 }, reentrant: new Set() };
   next.deferred.active++;
   const body = async () => {
     bumpEpoch(key);
     try {
       return await repoHeld.run(next, fn);
     } finally {
+      // Hold the mutex until every re-entrant body started under this level has settled.
+      while (next.reentrant.size > 0) await Promise.all([...next.reentrant]);
       next.done = true;
       bumpEpoch(key);
     }
@@ -924,22 +943,35 @@ export async function rebindRepoLocks(
   // rebind could coalesce a queued exclusive alias between a regrant's row read and its grant. The
   // mutexes are taken in sorted order (re-entrant for one the caller already holds), so two rebinds
   // spanning the same repos can never deadlock.
+  // The repo set is re-read UNDER the locks (issue #1366 review): an acquire can add a row in another
+  // repo between discovery and the transaction; then retry holding the widened set, so the rebind never
+  // touches a row of a repo whose mutex it does not hold.
   const keys = [...new Set([toKey, ...(typeof fromKeys === "string" ? [fromKeys] : fromKeys)])].filter((k) => !!k);
-  const repos =
-    keys.length === 0
-      ? []
-      : [
-          ...new Set(
-            (await data.open().query<{ repo: string }>(`SELECT DISTINCT "repo" FROM "repo_locks" WHERE "run_key" IN (${keys.map(() => "?").join(",")})`, keys)).map((r) =>
-              normaliseRepo(r.repo),
-            ),
-          ),
-        ].sort();
-  const run = (i: number): Promise<void> =>
-    i < repos.length
-      ? withRepoLock(repos[i] ?? "", () => run(i + 1))
-      : serialTx(data.open(), (q) => rebindRepoLocksIn(q, fromKeys, toKey, successorProcessKey));
-  await run(0);
+  if (keys.length === 0) return;
+  const reposOf = async (q: Pick<LockTx, "query">): Promise<string[]> =>
+    [
+      ...new Set(
+        (await q.query(`SELECT DISTINCT "repo" FROM "repo_locks" WHERE "run_key" IN (${keys.map(() => "?").join(",")})`, keys)).map((r) =>
+          normaliseRepo(String(r.repo)),
+        ),
+      ),
+    ].sort();
+  let repos = await reposOf(data.open());
+  for (;;) {
+    const locked = repos;
+    const run = (i: number): Promise<string[] | null> =>
+      i < locked.length
+        ? withRepoLock(locked[i] ?? "", () => run(i + 1))
+        : serialTx(data.open(), async (q) => {
+            const now = await reposOf(q);
+            if (now.some((r) => !locked.includes(r))) return [...new Set([...locked, ...now])].sort();
+            await rebindRepoLocksIn(q, fromKeys, toKey, successorProcessKey);
+            return null;
+          });
+    const widened = await run(0);
+    if (widened === null) return;
+    repos = widened;
+  }
 }
 
 /** {@link rebindRepoLocks} inside a caller's transaction (atomic with the write that replaces the key).

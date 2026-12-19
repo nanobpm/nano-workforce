@@ -2385,10 +2385,10 @@ export async function prepareMergeStart(data: DataLayer, engine: EngineClient, p
   // Cooperative abandon check (#76): reuse the token minted at submit so the merge agents
   // (fix-ci, rebase) share the PR's abandon URL; mint one if an older row predates the column.
   const existing = await prs(data).get(pr.prKey);
-  const abandonToken = existing?.abandon_token ?? mintAbandonToken();
-  if (!existing?.abandon_token) {
-    await prs(data).update(pr.prKey, { abandon_token: abandonToken, updated_at: now() });
-  }
+  const prepToken = existing?.abandon_token ?? mintAbandonToken();
+  // Persisted only at CREATE time, under the repo mutex after the caller's ownership check (issue #1366
+  // review): preparation runs outside every lock and must stay side-effect-free, or a stale run could
+  // overwrite a replacement run's freshly seeded token.
   // Lineage (issue #245): the origin identity was persisted on the PR row at submit; carry it onto
   // the merge instance too so the merge stage stays stitched to the originating request. A
   // self-rooted PR carries its own `pr_key`; `?? null` only tolerates a legacy row predating the
@@ -2404,7 +2404,6 @@ export async function prepareMergeStart(data: DataLayer, engine: EngineClient, p
     typeof existing?.custom_instructions_text === "string" && existing.custom_instructions_text.trim() !== ""
       ? existing.custom_instructions_text.trim()
       : null;
-  const abUrl = abandonUrl(abandonToken);
   // Per-run agent SLA (issue #1160): re-seed the budget the PR was submitted with (the merge-loop's
   // fix-ci / rebase boundaries are armed off it); a PR predating #1160 falls back to the default.
   const agentSla = (await getRunAgentSla(data, pr.prKey)) ?? { timeout: AGENT_SLA_TIMEOUT, source: "default" };
@@ -2441,7 +2440,11 @@ export async function prepareMergeStart(data: DataLayer, engine: EngineClient, p
   return {
     pr,
     create: async () => {
-      const rootRequestKey = (await prs(data).get(pr.prKey))?.root_request_key ?? fallbackRootRequestKey;
+      const createRow = await prs(data).get(pr.prKey);
+      const rootRequestKey = createRow?.root_request_key ?? fallbackRootRequestKey;
+      const runToken = createRow?.abandon_token ?? prepToken;
+      if (!createRow?.abandon_token) await prs(data).update(pr.prKey, { abandon_token: runToken, updated_at: now() });
+      const abUrl = abandonUrl(runToken);
       return engine.createInstance({
         processDefinitionId: MERGE_PROCESS_ID,
         variables: {

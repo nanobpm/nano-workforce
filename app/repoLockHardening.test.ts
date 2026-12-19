@@ -231,3 +231,68 @@ test("#1366: a target-keyed exclusive and shared row on different repo spellings
   // — keyed by run key — would conflate.
   assertEquals(live.length, 1);
 });
+
+test("#1366 review: an UN-awaited same-repo nested body keeps the mutex until it settles", async () => {
+  let releaseNested = (): void => undefined;
+  const nestedGate = new Promise<void>((r) => {
+    releaseNested = r;
+  });
+  const order: string[] = [];
+  const outer = withRepoLock(REPO, async () => {
+    void withRepoLock(REPO, async () => {
+      await nestedGate;
+      order.push("nested-done");
+    });
+    order.push("outer-body-done");
+  });
+  // The outer body returns at once; the independent section must still queue behind the nested body.
+  const independent = withRepoLock(REPO, async () => void order.push("independent"));
+  await new Promise((r) => setTimeout(r, 20));
+  releaseNested();
+  await Promise.all([outer, independent]);
+  assertEquals(order, ["outer-body-done", "nested-done", "independent"]);
+});
+
+test("#1366 review: a rebind re-reads its repo set under the locks and waits for a repo added mid-discovery", async () => {
+  const { data, raw } = world();
+  raw.exec(`INSERT INTO repo_locks (repo, run_key, mode, state, requested_at, granted_at, process_key) VALUES ('o/r', 'old', 'shared', 'held', 't', 't', 'old')`);
+  let injected = false;
+  const open = data.open.bind(data);
+  const racy = {
+    ...data,
+    open: () => {
+      const h = open();
+      return {
+        ...h,
+        tx: h.tx.bind(h),
+        exec: h.exec.bind(h),
+        query: async (sql: string, params?: unknown[]) => {
+          const rows = await h.query(sql, params);
+          if (!injected && sql.includes("SELECT DISTINCT")) {
+            injected = true;
+            // An acquire lands a row in ANOTHER repo between discovery and the transaction.
+            raw.exec(`INSERT INTO repo_locks (repo, run_key, mode, state, requested_at, granted_at, process_key) VALUES ('x/y', 'old', 'shared', 'held', 't', 't', 'old')`);
+          }
+          return rows;
+        },
+      };
+    },
+  };
+  let releaseXY = (): void => undefined;
+  const xyGate = new Promise<void>((r) => {
+    releaseXY = r;
+  });
+  const order: string[] = [];
+  const holder = withRepoLock("x/y", async () => {
+    await xyGate;
+    order.push("x/y-holder");
+  });
+  // biome-ignore lint/plugin: test double of the DataLayer seam
+  const rebind = rebindRepoLocks(racy as typeof data, "old", "o/r#9", "new").then(() => void order.push("rebind"));
+  await new Promise((r) => setTimeout(r, 20));
+  releaseXY();
+  await Promise.all([holder, rebind]);
+  assertEquals(order, ["x/y-holder", "rebind"]);
+  const live = raw.prepare(`SELECT repo FROM repo_locks WHERE run_key = 'o/r#9' AND state IN ('held','queued') ORDER BY repo`).all();
+  assertEquals(live.map((r) => r.repo), ["o/r", "x/y"]);
+});
