@@ -313,3 +313,19 @@ test("a cursor with a missing or invalid filter record is malformed", () => {
   }
   assertEquals(parseComputeExecutionsQuery({ cursor: enc({ ...base, q: { command: "npm" } }) }).ok, true);
 });
+
+test("cursor-only continuation keeps a wall or RSS ordering (order inferred from the cursor)", () => {
+  const db = freshDb();
+  for (let i = 0; i < 5; i++) insert(db, { inst: "A", key: String(i), cpuUs: 1_000_000 * (5 - i), wallUs: 1_000 * i, rss: 10 * i });
+  for (const order of ["wall", "rss"] as const) {
+    const first = computeExecutions(db, { ...q({ order, limit: "2" }), nowMs: NOW });
+    const cursor = first.page.endCursor ?? "";
+    const p = parseComputeExecutionsQuery({ cursor, limit: "2" });
+    assertEquals(p.ok, true, order);
+    if (!p.ok) return;
+    assertEquals(p.value.order, order);
+    const next = computeExecutions(db, { ...p.value, nowMs: NOW });
+    assertEquals([...first.items, ...next.items].map((e) => e.historyItemKey), ["4", "3", "2", "1"]);
+    assertEquals(parseComputeExecutionsQuery({ cursor, order: "cpu" }).ok, false, "explicit mismatched order still rejected");
+  }
+});

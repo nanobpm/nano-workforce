@@ -413,7 +413,11 @@ export function parseComputeExecutionsQuery(query: Record<string, string | numbe
   const inferred = early ? COMPUTE_RANGES.find((r) => validWindow(r, early.f, early.t) !== null) : undefined;
   const since = inferred ?? parseComputeRange(rawSince);
   if (!since) return { ok: false, error: `since must be one of ${COMPUTE_RANGES.join(", ")}` };
-  const order = COMPUTE_EXECUTION_ORDERS.find((o) => o === (str("order") ?? "cpu").trim());
+  // Likewise an omitted `order` is inferred from the cursor, so cursor-only continuation keeps the
+  // listing's ordering; an explicitly given order must still match the cursor (checked below).
+  const rawOrder = str("order")?.trim();
+  const cursorOrder = rawOrder === undefined && rawCursorEarly ? decodeCursor(rawCursorEarly)?.o : undefined;
+  const order = COMPUTE_EXECUTION_ORDERS.find((o) => o === (rawOrder ?? cursorOrder ?? "cpu"));
   if (!order) return { ok: false, error: `order must be one of ${COMPUTE_EXECUTION_ORDERS.join(", ")}` };
   const rawLimit = (str("limit") ?? "").trim();
   const limit = rawLimit === "" ? COMPUTE_EXECUTIONS_DEFAULT_LIMIT : Number(rawLimit);
