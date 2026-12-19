@@ -64,6 +64,16 @@ const EXPECTED_EXCLUDED = [
   "ingestGithubAgentCalls",
   // #364: the Velocity chart's browser read, bucketed by the browser's timezone header — a page door, not an agent tool.
   "getMergesPerDay",
+  // #1557: operator-only compute reads (agents use getComputeSummary) and the /compute operations
+  // reserved for #1558/#1560/#1561/#1563, which answer 501 until implemented — the owner decides
+  // MCP exposure when it fills its entry in.
+  "getComputeBreakdown",
+  "getComputeStatus",
+  "getComputeAgent",
+  "getComputeDelivery",
+  "listComputeExecutions",
+  "getComputeGuidance",
+  "getComputeCohortReport",
 ];
 
 // A representative set of agent-facing operations that MUST stay exposed as tools — the drive doors

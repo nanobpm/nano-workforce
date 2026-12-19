@@ -859,6 +859,14 @@ export const WIRE_CONTRACTS = {
 } as const satisfies Record<string, WireContract>;
 
 export const TYPE_CONTRACTS = {
+  ComputeRead: {
+    category: "type",
+    name: "ComputeRead",
+    owner: "app/computeUsage.ts",
+    semantics:
+      "The ONE read of the compute projection (issue #1557): `computeSummary` / `computeBreakdown` / `computeCollectionStatus` behind the /compute OpenAPI operations (`ComputeSummary`, `ComputeBreakdown`, `ComputeCollectionStatus` schemas) and `d8ctl nwf compute summary|breakdown|status`, shared with the Velocity Compute Usage panel. Shared building blocks for the reserved /compute operations (#1558 agent/delivery, #1560 executions, #1561 guidance, #1563 cohorts): `ComputeWindow` (24h/7d/30d/90d, `parseComputeRange`/`computeWindow` — `[from, to)`), `ComputeFilterValue` + `parseComputeFilters`, `ComputeMeasurementCounts`, `ComputeCoverage` (measured / eligible, null when none — distinct from collection completeness), `percentileNearestRank`, `computeAuthorized`. Unmeasured is never zero; CPU sums, RSS only max/P95; unknown dimension values stay an `unknown` group. Reuse these — do not declare a parallel window, filter or coverage shape.",
+    module: "app/computeUsage.ts",
+  },
   ToolResourceParse: {
     category: "type",
     name: "ToolResourceParse",
