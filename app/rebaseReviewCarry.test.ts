@@ -2,7 +2,7 @@ import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import type { PrState } from "./github.ts";
 import { DEFAULT_MERGE_PROTOCOL, type MergeProtocol } from "./mergeProtocol.ts";
-import { headCiGreen, rebaseCarriedComment, rebaseReviewDecision, rebaseScopedComment, recordRebaseDecision, reviewVerdictClean } from "./rebaseReviewCarry.ts";
+import { headCiGreen, isRebaseDecisionComment, rebaseCarriedComment, rebaseDecisionHeadline, rebaseDecisionMarker, rebaseReviewDecision, rebaseScopedComment, recordRebaseDecision, reviewVerdictClean } from "./rebaseReviewCarry.ts";
 
 const A = "aaaaaaa111111111111111111111111111111111";
 const B = "bbbbbbb222222222222222222222222222222222";
@@ -187,4 +187,36 @@ test("#1502 review: recordRebaseDecision fails closed on an unreadable comment l
   assertEquals(await recordRebaseDecision("o/r#4", SCOPED, { audit, listComments: async () => [], post: async () => Promise.reject(new Error("500")), now: "t" }), false);
   assertEquals(posts.length, 0);
   assertEquals(audit.rows.length, 0);
+});
+
+test("#1535: a post that LANDED but reported failure is reconciled by its hidden marker — no duplicate", async () => {
+  const audit = memAudit();
+  const posts: string[] = [];
+  let failAfterLanding = true;
+  const deps = {
+    audit,
+    listComments: async () => [...posts],
+    post: async (b: string) => {
+      posts.push(b);
+      if (failAfterLanding) throw new Error("502 after write");
+    },
+    now: "t",
+  };
+  assertEquals(await recordRebaseDecision("o/r#5", SCOPED, deps), false);
+  failAfterLanding = false;
+  assertEquals(await recordRebaseDecision("o/r#5", SCOPED, deps), true);
+  assertEquals(posts.length, 1);
+  assertEquals(audit.rows.length, 1);
+});
+
+test("#1535: the hidden marker keys the comment per head and survives an edited headline", async () => {
+  const marker = rebaseDecisionMarker(SCOPED);
+  assertEquals(rebaseScopedComment(SCOPED).trimEnd().endsWith(marker), true);
+  assertEquals(rebaseCarriedComment(SCOPED).includes(rebaseDecisionMarker({ kind: "carried", head: SCOPED.head })), true);
+  assertEquals(isRebaseDecisionComment(`edited by a human\n\n${marker}`, SCOPED), true);
+  // a different head's marker does not count — that head still gets its own comment
+  const other = { ...SCOPED, head: "c".repeat(40) };
+  assertEquals(isRebaseDecisionComment(rebaseScopedComment(SCOPED), other), false);
+  // a legacy pre-marker comment still reconciles on its visible headline
+  assertEquals(isRebaseDecisionComment(rebaseDecisionHeadline(SCOPED), SCOPED), true);
 });
