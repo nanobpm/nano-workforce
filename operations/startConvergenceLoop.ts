@@ -37,19 +37,18 @@ export default defineOperation("startConvergenceLoop", async ({ body }, app) => 
     app.log.warn("start-convergence rejected: unparseable PR reference", { raw });
     return { status: 400, body: { error: "could not parse PR (use owner/repo#123 or a PR URL)" } };
   }
-  // Fork preflight (issue #969): the loop's workspace clones the BASE repo and checks the head branch
-  // out of `origin`, so a cross-repo (fork) PR used to be admitted and then die in its first round with
-  // a `JOB_NO_RETRIES` incident ("Remote branch … not found in upstream origin"). Fork workspaces are
-  // unsupported, so refuse it here with a clear 400 — the same rule Adopt applies
+  // Fork preflight (issues #969, #1441): a cross-repo (fork) PR is converged by cloning (and pushing
+  // to) the fork, which needs the author to allow maintainer edits. A fork without that permission, or
+  // whose repository is gone, is refused here with a clear 400 — the same rule Adopt applies
   // (`assertAdoptableHead`). An unreadable head (transport down) fails open to the loop, whose
   // `capture-head` task applies the same check.
   try {
     await assertAdoptableHead(parsed.repo, parsed.number, (repo, number) =>
-      defaultAdoptHeadReader(repo, number).catch(() => null));
+      defaultAdoptHeadReader(repo, number).catch(() => null), "converged");
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    app.log.warn("start-convergence rejected: cross-repo (fork) PR", { prKey: parsed.prKey, message });
-    return { status: 400, body: { error: message.replace("cannot be adopted", "cannot be converged") } };
+    app.log.warn("start-convergence rejected: cross-repo (fork) PR the loop cannot push to", { prKey: parsed.prKey, message });
+    return { status: 400, body: { error: message } };
   }
   const dependsOn = body.dependsOn ?? [];
   const maxRounds = clampRounds(body.maxRounds, MAX_ROUNDS);

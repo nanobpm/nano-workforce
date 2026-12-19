@@ -286,8 +286,15 @@ export function repoEnvelopeVars(
   baseRef: string | null = null,
   commitSha: string | null = null,
   branchCreate: string | null = null,
+  /** Issue #1441: the repository the head branch LIVES in — the fork for a cross-repo PR — which the
+   * harness clones (and pushes the round's commits to). Defaults to `repo`. */
+  cloneRepo: string | null = null,
 ): Record<string, unknown> {
   if (!ref) return {};
+  if (cloneRepo !== null && cloneRepo !== repo) {
+    if (!isPlainOwnerRepo(cloneRepo)) return {};
+    return repoEnvelopeVars(cloneRepo, ref, baseRef, commitSha, branchCreate);
+  }
   // Defence in depth: every current caller derives `repo` from parsePr/parseIssue (regex-bounded to
   // `owner/repo`), but this is an exported helper the fan-out epic gives many new callers. A repo
   // that is not exactly `owner/repo` would build a bogus clone URL, so emit nothing (the harness
