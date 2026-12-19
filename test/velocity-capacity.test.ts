@@ -149,6 +149,8 @@ test("each capacity chart carries a distinctly named, lazily filled data-table d
   const open = renderCapacity(seededSummary(), { openTables: new Set(["queue-depth"]) });
   assert(open.includes('<details class="velocity-table" data-chart="queue-depth" open><summary>Data table: Queue depth</summary><table><caption>Queue depth</caption>'));
   assert(open.includes('<th scope="col">avg queued</th>'));
+  // The values sit under the right columns: the 11:00 UTC bucket averages 1.5 queued, peaking at 3.
+  assert(open.includes('<tr data-t="2026-12-15T11:00:00.000Z"><th scope="row">2026-12-15T11:00:00.000Z</th><td>1.5</td><td>3</td></tr>'));
   assertEquals((open.match(/<table/g) ?? []).length, 1);
   assertEquals(capacityChartTable(seededSummary(), "queue-depth").startsWith("<table><caption>Queue depth</caption>"), true);
 });
@@ -413,9 +415,9 @@ test("latest-sample lookup is an indexed key walk with no full scan (issue #1327
   // Behaviour: the walk returns exactly the latest row per key (an unchanged state writes nothing).
   assertEquals(recordCapacitySamples(db, st(0), "2026-12-15T10:10:00.000Z"), 0);
   assertEquals(selects.length, 6);
-  // Exact plan shape: every sample-table access is a seek on the migration-204 index — the next-key
+  // Exact plan shape: every sample-table access is a seek on a latest-sample index — the next-key
   // step (key>?) AND the per-key latest step (key=?) — with no sample-table scan and no temp sort.
-  // (The pre-#1327 correlated query plans as `SCAN s`; the walk without 204 needs a TEMP B-TREE.)
+  // (The pre-#1327 correlated query plans as `SCAN s`; the walk without those indexes needs a TEMP B-TREE.)
   const index: Record<string, [string, string]> = {
     capacity_samples: ["ix_capacity_samples_type_id", "job_type"],
     capacity_host_samples: ["ix_capacity_host_samples_host_id", "host"],
@@ -539,6 +541,70 @@ test("mountCapacity: a transient refresh failure keeps the last view mounted, fl
     await pollOnce(1000);
     assertEquals(host.querySelector('[data-part="stale"]')?.textContent, "", "notice cleared, region kept mounted");
     assertEquals(counter.writes, 1);
+  } finally {
+    stop();
+    mock.timers.reset();
+  }
+});
+
+test("mountCapacity: a refresh that settles after cleanup never touches the host, success or failure (issue #1327)", async () => {
+  for (const outcome of ["ok", "fail"] as const) {
+    mock.timers.enable({ apis: ["setTimeout"] });
+    const summary = seededSummary();
+    let calls = 0;
+    let release: (v: unknown) => void = () => {};
+    const fakeFetch = async () => {
+      if (++calls === 1) return { ok: true, json: async () => summary };
+      await new Promise((r) => { release = r; });
+      return outcome === "ok" ? { ok: true, json: async () => ({ ...summary, tiles: { ...summary.tiles, deepestQueue: 99 } }) } : { ok: false, status: 503, json: async () => ({}) };
+    };
+    const { host, counter } = domHost();
+    const stop = mountCapacity(host, { fetch: fakeFetch, pollMs: 1000, dataUrl: "http://x/app/api/capacity" });
+    try {
+      await settle();
+      const stale = host.querySelector('[data-part="stale"]');
+      if (stale) stale.textContent = "marker"; // a remount's own notice must survive the late result
+      const head = host.querySelector('[data-part="head"]')?.innerHTML;
+      mock.timers.tick(1000); // second refresh now in flight
+      await settle();
+      stop();
+      release(undefined);
+      await settle();
+      assertEquals(calls, 2);
+      assertEquals(counter.writes, 1, `${outcome}: no rebuild after cleanup`);
+      assertEquals(host.querySelector('[data-part="stale"]')?.textContent, "marker", `${outcome}: stale notice untouched`);
+      assertEquals(host.querySelector('[data-part="head"]')?.innerHTML, head, `${outcome}: head untouched`);
+    } finally {
+      stop();
+      mock.timers.reset();
+    }
+  }
+});
+
+test("mountCapacity: focus on a chart summary that a refresh removes falls back to the range selector (issue #1327)", async () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  const summary = seededSummary();
+  let empty = false;
+  const fakeFetch = async () => ({ ok: true, json: async () => (empty ? { ...summary, series: [] } : summary) });
+  const { host } = domHost();
+  const stop = mountCapacity(host, { fetch: fakeFetch, pollMs: 1000, dataUrl: "http://x/app/api/capacity" });
+  try {
+    await settle();
+    const s = host.querySelector('details[data-chart="queue-depth"] > summary') as unknown as { focus(): void } | null;
+    assert(s, "chart summary rendered");
+    let focused: string | undefined;
+    const origQs = host.querySelector.bind(host);
+    // Track which element receives focus (linkedom does not implement focus()).
+    host.querySelector = ((sel: string) => {
+      const el = origQs(sel);
+      if (el) (el as unknown as { focus(): void }).focus = () => { focused = sel; };
+      return el;
+    }) as typeof host.querySelector;
+    Object.defineProperty(host.ownerDocument, "activeElement", { configurable: true, get: () => s });
+    empty = true;
+    await pollOnce(1000);
+    assert(!origQs('details[data-chart="queue-depth"]'), "the empty refresh removed the chart");
+    assertEquals(focused, '[data-filter="range"]');
   } finally {
     stop();
     mock.timers.reset();

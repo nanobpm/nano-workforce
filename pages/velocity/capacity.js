@@ -234,8 +234,11 @@ export function capacityParts(s, width) {
  *   is expanded (rendered with rows); `width`: the chart width (the container's measured width, #1340)
  */
 export function renderCapacity(s, opts = {}) {
-  const openTables = opts.openTables ?? new Set();
-  const { head, charts } = capacityParts(s, opts.width);
+  return assembleCapacity(s, capacityParts(s, opts.width), opts.openTables);
+}
+
+/** Already-built parts → the section HTML, so a caller holding the parts never re-renders the SVGs. Pure. */
+function assembleCapacity(s, { head, charts }, openTables = new Set()) {
   const times = (s.series ?? []).map((p) => p.t);
   const body = charts
     .map(({ id, title, lines, svg }) => {
@@ -292,7 +295,11 @@ export function mountCapacity(host, opts = {}) {
   }
   function restoreFocus(f) {
     if (f.filter) host.querySelector?.(`[data-filter="${f.filter}"]`)?.focus?.();
-    if (f.chart) host.querySelector?.(`details[data-chart="${f.chart}"] > summary`)?.focus?.();
+    if (!f.chart) return;
+    // The focused chart can vanish (a refresh with no samples): fall back to the range selector so
+    // keyboard focus stays in the capacity panel.
+    const summary = host.querySelector?.(`details[data-chart="${f.chart}"] > summary`);
+    (summary ?? host.querySelector?.(`[data-filter="range"]`))?.focus?.();
   }
   // Full replacement, deduped on what is DISPLAYED (the markup with every table closed): independent
   // of the disclosure state and of response fields that never render, so an unchanged view is left alone.
@@ -362,7 +369,7 @@ export function mountCapacity(host, opts = {}) {
       last = undefined;
       return;
     }
-    render(`ok:${partsKey(parts)}`, () => renderCapacity(body, { openTables, width }));
+    render(`ok:${partsKey(parts)}`, () => assembleCapacity(body, parts, openTables));
     shown = next;
   }
   async function refresh() {
@@ -371,7 +378,7 @@ export function mountCapacity(host, opts = {}) {
       const res = await fetchFn(capacityUrl(base, sel), init);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const json = await res.json();
-      if (mine === seq) {
+      if (mine === seq && !disposed) {
         body = json;
         width = chartWidthFor(host);
         shownSel = { ...sel };
@@ -379,7 +386,7 @@ export function mountCapacity(host, opts = {}) {
         setStale("");
       }
     } catch (e) {
-      if (mine === seq) {
+      if (mine === seq && !disposed) {
         const raw = String(e?.message ?? e);
         const msg = esc(raw);
         // A transient failure keeps the last successful view (and the focus/open tables in it)
@@ -426,6 +433,7 @@ export function mountCapacity(host, opts = {}) {
   loop();
   return () => {
     disposed = true;
+    seq++; // invalidate in-flight refreshes: a late result never touches a disposed/remounted host
     clearTimeout(timer);
     host.removeEventListener?.("change", onChange);
     host.removeEventListener?.("toggle", onToggle, true);

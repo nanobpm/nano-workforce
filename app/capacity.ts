@@ -154,9 +154,11 @@ const ANCHOR_TOLERANCE_MS = 2_000;
  * The latest row per key, as an indexed key walk (issue #1327): a recursive CTE seeks to the next
  * distinct key on the `(key, id DESC)` index, then takes that key's first row in descending `id` order.
  * Every step is an index SEARCH, so a pass costs O(keys · log n), not a scan of every retained sample
- * (a grouped `MAX(id)` would walk the whole index). Exported for the query-plan test.
+ * (a grouped `MAX(id)` would walk the whole index). Private, keyed by table so the key always matches.
  */
-export function latestPerKeySql(table: "capacity_samples" | "capacity_host_samples", key: "job_type" | "host"): string {
+const LATEST_KEY = { capacity_samples: "job_type", capacity_host_samples: "host" } as const;
+function latestPerKeySql(table: keyof typeof LATEST_KEY): string {
+  const key = LATEST_KEY[table];
   return (
     `WITH RECURSIVE k(key) AS (SELECT (SELECT MIN(${key}) FROM ${table}) ` +
     `UNION ALL SELECT (SELECT ${key} FROM ${table} WHERE ${key} > k.key ORDER BY ${key} LIMIT 1) FROM k WHERE k.key IS NOT NULL) ` +
@@ -165,11 +167,11 @@ export function latestPerKeySql(table: "capacity_samples" | "capacity_host_sampl
 }
 
 function latestSamples(db: SqliteDb): SampleRow[] {
-  return db.all<SampleRow>(latestPerKeySql("capacity_samples", "job_type"));
+  return db.all<SampleRow>(latestPerKeySql("capacity_samples"));
 }
 
 function latestHostSamples(db: SqliteDb): HostSampleRow[] {
-  return db.all<HostSampleRow>(latestPerKeySql("capacity_host_samples", "host"));
+  return db.all<HostSampleRow>(latestPerKeySql("capacity_host_samples"));
 }
 
 /** Write the state, change-only. A type (or host) that was sampled before but is absent now is closed
