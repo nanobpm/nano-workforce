@@ -42,6 +42,32 @@ export function observeChartWidth(host, onResize) {
   return () => ro.disconnect();
 }
 
+const HOUR_MS = 3_600_000;
+
+/**
+ * Lay hourly points on a CONTINUOUS time axis (issue #1377): every hour between the first and last
+ * point gets a slot, and an hour with no point is `null` — a sampling gap, drawn as a break in the
+ * line, never compressed out of the axis. Points are keyed by their hour timestamp `t` (ISO). Falls
+ * back to the points as given when a timestamp is unparsable or not hour-aligned. Pure.
+ * @template {{ t: string }} P
+ * @param {P[]} series hourly points, sorted by `t`
+ * @returns {{ times: string[], rows: Array<P | null> }}
+ */
+export function continuousHours(series) {
+  const ms = series.map((p) => Date.parse(p.t));
+  const aligned = ms.every((m, i) => Number.isFinite(m) && m % HOUR_MS === 0 && (i === 0 || m > ms[i - 1]));
+  if (!aligned || series.length < 2) return { times: series.map((p) => p.t), rows: [...series] };
+  const byMs = new Map(ms.map((m, i) => [m, series[i]]));
+  const times = [];
+  const rows = [];
+  for (let h = ms[0]; h <= ms[ms.length - 1]; h += HOUR_MS) {
+    const p = byMs.get(h) ?? null;
+    times.push(p ? p.t : new Date(h).toISOString());
+    rows.push(p);
+  }
+  return { times, rows };
+}
+
 /** A "nice" y-axis ceiling and tick step for a max value. */
 export function yScale(max, integer = false) {
   if (max <= 0) return { top: 1, step: 1 };

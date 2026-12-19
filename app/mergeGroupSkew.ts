@@ -20,7 +20,7 @@
 // The waiting_merge pass routes a pending `skew`/`cap` decision (one not yet followed by a
 // {@link MERGE_GROUP_ROUTED_OUTCOME} row) to the existing `blocked` → fix-ci arm.
 
-import type { TrialMergeResult } from "./trialMerge.ts";
+import type { TrialCheck, TrialMergeResult } from "./trialMerge.ts";
 
 /** Audit outcome: a queued PR was evicted after its merge group failed. Detail is JSON {@link EvictionRecord}. */
 export const MERGE_GROUP_FAILED_OUTCOME = "merge-group-failed";
@@ -40,6 +40,10 @@ export interface MergeGroupFailure {
   name: string;
   /** A short tail of its log (may be empty when the log was unreadable). */
   excerpt: string;
+  /** The Actions workflow id of the failed merge-group run (issue #1474): trial-merge evidence must
+   *  come from the SAME workflow's job, never a same-named job of an unrelated workflow. Absent when
+   *  unknown — then no trial verdict can be drawn for it. */
+  workflowId?: string;
 }
 
 export interface EvictionRecord {
@@ -313,8 +317,10 @@ export interface EvictionPorts {
   otherPrFiles(): Promise<string[][]>;
   /** Optional (#1472): run `checks` on this PR's head merged with the current base ALONE (the
    *  trial-merge result vocabulary of `app/trialMerge.ts`); null when it could not be run. Consulted
-   *  only for an `unattributed` failure in a group that had batch-mates. */
-  trialMergeAlone?(checks: readonly string[]): Promise<TrialMergeResult | null>;
+   *  only for an `unattributed` failure in a group that had batch-mates. Each check carries the
+   *  failing workflow (matching evidence must come from it); `head` is the head the eviction is
+   *  recorded against — a runner seeing a different PR head must answer null (no verdict). */
+  trialMergeAlone?(checks: readonly TrialCheck[], head: string): Promise<TrialMergeResult | null>;
   /** Append an audit row. */
   insert(row: { outcome: string; method: string; detail: string }): Promise<void>;
 }
@@ -362,7 +368,10 @@ async function recordMergeGroupEvictionLocked(
   const otherPrFiles = prFiles.length > 0 ? await ports.otherPrFiles() : [];
   let attribution = attributeFailure({ failures: got.failures, prFiles, otherPrFiles });
   if (attribution === "unattributed" && otherPrFiles.length > 0 && ports.trialMergeAlone !== undefined) {
-    const trial = await ports.trialMergeAlone(got.failures.map((f) => f.name)).catch(() => null);
+    const trial = await ports.trialMergeAlone(
+      got.failures.map((f) => ({ name: f.name, workflowId: f.workflowId ?? null })),
+      head,
+    ).catch(() => null);
     attribution = disambiguateByTrialMerge(attribution, trial);
   }
   const headGreen = st.failingCheckNames.length === 0;

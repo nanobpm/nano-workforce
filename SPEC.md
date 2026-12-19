@@ -921,7 +921,16 @@ start ─► wait: deps merged ─► arm merge ─► wait: mergeable ─┬─
   time** by a `fix-ci`/`rebase` agent (`status: "waiting-on-pr"`, above). `merge-loop`
   parks at *wait: deps merged*; the poller checks each dependency (own tracked row
   first, else GitHub `merged` state) and publishes `deps-cleared` once all have landed.
-- **Automatic overlap detection** (issue #1134, always on, no flag) — a fourth way a
+- **Automatic overlap detection** (issue #1134) — **ordering is off by default**
+  (issue #1496). Overlaps are always detected and recorded as `informational` (shown in
+  `/status` and the PR body), but they add **no** `pr_dependencies` edge and no
+  *wait: deps merged*: the merge queue and the rebase agent handle the conflicts. Only an
+  explicit `Depends-on:` / `dependsOn` blocks. A repo opts back into the ordering below in
+  its merge-protocol descriptor: `"overlap": { "serialize": true, "minSharedFiles": N }`
+  (a pair sharing fewer than N significant files, default 1, stays informational).
+  Migration 211 dropped every existing `source = 'overlap'` edge; the poller's dependency
+  pass then publishes `deps-cleared` for each `waiting_deps` PR left with none. With
+  `serialize` on, overlap detection is a fourth way a
   dependency is declared. When a PR enrolls (`submitPr`), `app/prOverlap.ts` compares its
   changed files with every other in-flight tracked PR in the same repo (lockfiles and
   `CHANGELOG.md` don't count; the overlap itself is the canonical `deriveExclusions`).
@@ -1562,6 +1571,14 @@ deduplicated, actionable friction findings to `NANO_FRICTION_REPO`.
   (Tasks kind "Friction summary") links every issue opened or updated and closes itself after 24h.
 - **Friction page** (`pages/friction.page.json`): per-sweep window, runs, per-kind counts and
   filed issues, plus the redacted signals, so the trend is visible as fixes land.
+- **Real times, outages, fix checks (issue #1382).** Signals carry `occurred_at` (null when the
+  source has no time); bodies and recurrence comments print the real time range. Each issue records
+  the signal fingerprints it covers (`friction_issue_signals`), and recurrence also matches on their
+  overlap. Operator-declared outage windows (`POST /actions/friction/outage`) exclude the signals
+  inside them from thresholds, recurrence, reopening and regressions. `POST /actions/friction/fixed`
+  records "fixed in <version>, deployed at T"; every successful collect step (including a clean no-op sweep) then runs `checkFixes`: a covered signal
+  after T reopens the issue with evidence, and `NANO_FRICTION_VERIFY_RUNS` distinct clean agent runs that STARTED after T (engine `creationDate`; a run started before T or with an unknown start never counts)
+  close it as verified; each fix-check comment carries a revision marker, so a retried/recovered check updates it rather than duplicating it; a verified fix is still watched and reopens on a later covered signal. Signals at or before T never reopen a fixed issue.
 
 ## 13.6 Issue triage (`issue-triage.bpmn`) — issue #1157
 

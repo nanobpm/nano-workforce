@@ -91,6 +91,12 @@ curl -sS -X POST __BASE__/actions/start/convergence-loop \
 | `agentSlaTimeout` | string | OPTIONAL per-run agent SLA (issue #1160): an ISO-8601 duration (e.g. `"PT4H"`) bounding this run's agent steps instead of the global `NANO_PR_AGENT_SLA_TIMEOUT` (default `PT2H`). Capped at `PT8H`; a malformed, zero or larger value is a `400` (`nwf start feature\|pr --agentSlaTimeout=PT4H`). Omitted ⇒ a `size:large` label on the issue/PR selects `PT4H`, else the global default (precedence: explicit > label > per-job-type default > global default). The implement (`senior:feature`) job alone has a per-type default of `PT3H` (`NANO_PR_AGENT_SLA_TIMEOUT_FEATURE`, issue #1336; source `type:senior:feature`); every other agent job keeps `PT2H`. A feature's PR (convergence + merge loops) inherits the run's SLA. Echoed as `effective.agentSla` `{timeout, source}`, shown as **Agent SLA** on the feature page, and named in the SLA escalation question. Also accepted by the feature start door. |
 | `customInstructions` | string | OPTIONAL free-text steering appended to **every** converge round's agent prompt (review-round and adversarial-review) under a `## Operator custom instructions` block — e.g. `"commit as josh.wulf@camunda.com"`, `"don't touch file X"`, `"keep the diff small"`. Blank/whitespace is treated as absent (the prompt stays byte-identical to no-instructions); a non-string is a `400`. Persists across reconverge re-dispatches. Read it back as `hasCustomInstructions` on the PR's `/status` row. |
 
+Overlapping PRs (shared changed files) are **not** ordered automatically (issue #1496): the
+overlap is shown as informational and the merge queue and rebase agent handle conflicts. To
+make a PR wait, declare it with `Depends-on: owner/repo#N` in the PR body or `dependsOn`. A
+repo can opt into automatic ordering with `"overlap": { "serialize": true, "minSharedFiles": N }`
+in its merge-protocol descriptor.
+
 Idempotent on the PR key: re-POSTing refreshes the record instead of starting a second
 loop. The 202 response echoes `prKey` and `processInstanceKey`.
 
@@ -195,6 +201,7 @@ agent identity for attribution.
 | Implementation task (`feature-escalation`) | `{ "resolution": "answer", "answer": "…" }` or `{ "resolution": "abandon" }` |
 | Plan review (`plan-review-decision`) | `{ "directive": "revise", "notes": "…" }` (fresh review budget) or `{ "directive": "proceed" }` |
 | Trial merge (`trial-merge-decision`) | `{ "action": "rebase", "notes": "…" }`; `action` is `proceed`, `rebase` or `abandon` (`notes` optional) |
+| Feature readiness preflight (`readiness-escalation-pf`) | `{ "resolution": "acknowledge" }` keeps waiting: the gate re-checks silently and dispatches once the blocker lands, re-escalating only if it is still not ready after `P1D` (not every `probeTimeout`; runs started on a pre-#1350 `feature` definition stay pinned and keep the old cadence); while acknowledged, the last-attempt capability verification also runs on that `P1D` cadence; `{ "resolution": "abandon" }` ends the run |
 
 ```bash
 # tool: completeUserTask
@@ -295,6 +302,40 @@ evidence-backed findings as GitHub issues labelled `friction`. It is **off by de
   owned by the singleton `friction_sweep_lock` lease (`NANO_FRICTION_LEASE_MS`, default 6h), so an
   overlapping instance records itself as `skipped`, and an expired or orphaned lease is taken over.
 - **Turn it off** by unsetting `NANO_FRICTION_REPO`; no new sweep starts.
+- **Real signal times.** Each signal stores `occurred_at`: the transcript record's own time, the
+  self-report's capture time (when the agent's result was recorded), a timed-out job's deadline, or
+  the escalation's time. Incidents and failed jobs carry no time (null). Issue bodies and "Seen again"
+  comments print the range of real times (`occurred 2026-12-17 03:42–03:48Z`); the sweep window is
+  shown after it as secondary information.
+- **Covered signals.** Every filed or commented issue records the signal fingerprints it covers
+  (`friction_issue_signals`). A later finding whose slug differs but whose signals overlap lands on
+  the same issue as a recurrence.
+- **Outage windows.** When an outage (engine down, a bad deploy) produced a burst of timeouts,
+  incidents or escalations, declare it:
+
+  ```bash
+  curl -s -X POST -H 'content-type: application/json' "$NWF/app/api/actions/friction/outage" \
+    -d '{"start":"2026-12-17T03:02:00Z","end":"2026-12-17T04:22:00Z","reason":"engine outage"}'
+  ```
+
+  Signals whose `occurred_at` falls inside a window stay recorded, but they don't count toward the
+  filing thresholds, recurrence comments, reopening or fix regressions. Signals with no known time
+  are never excluded.
+- **Checking a fix.** When a fix for a friction issue is deployed, record it:
+
+  ```bash
+  curl -s -X POST -H 'content-type: application/json' "$NWF/app/api/actions/friction/fixed" \
+    -d '{"issue":53,"version":"v0.263.0","deployedAt":"2026-12-17T09:00:00Z"}'
+  ```
+
+  (`repo` defaults to `NANO_FRICTION_REPO`; re-marking resets the check.) On every sweep after that:
+  - a covered signal with `occurred_at` after the deploy time, outside any outage window, is a
+    regression: the issue gets a comment with those occurrences and is reopened;
+  - otherwise, once `NANO_FRICTION_VERIFY_RUNS` (default 20) distinct agent runs that started after the deploy have been swept
+    with zero hits, the issue gets a `verified: 0 occurrences across N runs since <version> deployed`
+    comment and is closed as completed.
+
+  Signals that occurred at or before the deploy time never comment on or reopen a fixed issue.
 
 ### Open intermittent-test issues (the hourly sweep)
 

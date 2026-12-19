@@ -120,3 +120,14 @@ test("parse: blank/whitespace confidence strings stay null, not 0", () => {
   }
   assertEquals(parseProcessObservations([{ observation: "o", confidence: "0" }])[0].confidence, 0);
 });
+
+test("contract: ProcessObservation is registered in the contract registry (issue #1485)", async () => {
+  const { TYPE_CONTRACTS, allContracts } = await import("./contracts.ts");
+  const c = TYPE_CONTRACTS.ProcessObservation;
+  assertEquals(c.module, "app/retroObservations.ts");
+  assertEquals(c.owner, "app/retroObservations.ts");
+  assertEquals(
+    allContracts().some((x) => x.name === "ProcessObservation"),
+    true,
+  );
+});

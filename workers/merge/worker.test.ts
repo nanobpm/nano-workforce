@@ -21,6 +21,8 @@ function fakeApp() {
   return {
     app: {
       data: {
+        // Raw SQL surface: the closed-PR abandon releases the PR run's repo lock (issue #1316); no lock rows here.
+        open: () => ({ exec: async () => ({ changed: 0 }), query: async () => [] }),
         table(name: string, key: string) {
           const store = (stores[name] ??= []);
           return {

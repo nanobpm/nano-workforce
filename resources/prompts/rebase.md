@@ -59,12 +59,17 @@ host did not provision your workspace. That is an **infrastructure fault, not a 
 
 1. Check out the PR's head branch (already provisioned as your `cwd` in host mode; else it
    already exists on the remote) and identify
-   the base branch (`gh pr view <prNumber> --repo <repo> --json baseRefName`).
+   the base branch (`gh pr view <prNumber> --repo <repo> --json baseRefName`). In a fork PR
+   workspace `origin` is the fork, so every `gh` call must pass the base `--repo <repo>`.
 2. Update the branch onto the current base. Prefer a **rebase**
-   (`git fetch origin && git rebase origin/<base>`); if the repo's history policy
-   forbids force-pushing a shared branch, fall back to a **merge of the base into
-   the branch** (`git merge origin/<base>`). Either way the goal is: branch tip
-   contains the latest base.
+   (`git remote add nano-base "https://github.com/<repo>.git" 2>/dev/null || git remote set-url nano-base "https://github.com/<repo>.git"`,
+   then `git fetch nano-base "<base>" && git rebase FETCH_HEAD`); if the
+   repo's history policy forbids force-pushing a shared branch, fall back to a **merge of
+   the base into the branch** (`git merge FETCH_HEAD`). Either way the goal is: branch tip
+   contains the latest base. Always fetch the base from the PR's **base repository**
+   (`<repo>`) through the named `nano-base` remote, never `origin` and never a bare URL (the
+   brokered `git fetch` rejects URL destinations): for a fork PR your workspace's `origin` is the
+   contributor's fork, whose `<base>` may be stale or missing. You still push to `origin` (the PR head).
 3. **Resolve conflicts that are purely mechanical** — independent edits to the
    same region, import/ordering churn, lockfile regeneration, same-location test
    or list appends that should simply **keep both** sides. Re-run the relevant
@@ -81,9 +86,9 @@ host did not provision your workspace. That is an **infrastructure fault, not a 
    checks and the merge would stay blocked. Read the repo's merge protocol — a
    fenced `merge-protocol` code block in `AGENTS.md`, else the `## Merging PRs` section of
    `AGENTS.md` / `CONTRIBUTING.md` / `MERGING.md` — and if pushes don't re-run CI,
-   produce a fresh head run as documented (typically `gh pr ready` for a draft, or
+   produce a fresh head run as documented (typically `gh pr ready <prNumber> --repo <repo>` for a draft, or
    close+reopen).
-   **Never `gh pr ready` a PR a person converted to draft** — a human draft is a
+   **Never `gh pr ready --repo <repo>` a PR a person converted to draft** — a human draft is a
    merge hold (issue #1140); use close+reopen instead, or leave it for the operator.
 
 ## Operator resolution instructions

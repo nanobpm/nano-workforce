@@ -23,6 +23,7 @@ import { agentJobAttempts } from "./app/agentActivationLedger.ts";
 import { type AgenticChannelHandle, mountAgenticChannel } from "./app/agentic/channel.ts";
 import { makeElementInstanceResolver } from "./app/agentic/element-instance.ts";
 import { mountAgenticModeEndpoint } from "./app/agentic/mode-endpoint.ts";
+import { COMPUTE_COLLECT_INTERVAL_MS, collectComputeUsage, computeCollectEnabled } from "./app/computeCollect.ts";
 import { mountConsoleRedirect, resolveConsoleOrigin } from "./app/consoleRedirect.ts";
 import { readEnvOr } from "./app/contracts.ts";
 import { createAuthenticatedEngineClient, isNanoSdkClient, setEngineAuth } from "./app/engineAuth.ts";
@@ -321,12 +322,26 @@ async function escalationReconcileLoop(): Promise<void> {
 }
 if (app.data) escalationTimer = setTimeout(() => void escalationReconcileLoop(), POLL_MS);
 
+// Issue #1555: compute-usage collection — its OWN loop, on by default, independent of the friction
+// sweep and off the workflow critical path. Reads Agent History (bounded) into a SQLite projection.
+let computeTimer: ReturnType<typeof setTimeout> | null = null;
+async function computeCollectLoop(): Promise<void> {
+  try {
+    if (app.data) await collectComputeUsage({ db: app.data.source().db, engine, log: { warn: (m, meta) => console.warn(m, meta ?? {}) } });
+  } catch (err) {
+    console.error("compute collect error:", err);
+  }
+  if (!shuttingDown) computeTimer = setTimeout(() => void computeCollectLoop(), COMPUTE_COLLECT_INTERVAL_MS);
+}
+if (app.data && computeCollectEnabled()) computeTimer = setTimeout(() => void computeCollectLoop(), COMPUTE_COLLECT_INTERVAL_MS);
+
 async function drainAndExit(): Promise<void> {
   if (shuttingDown) return;
   shuttingDown = true;
   if (pollTimer) clearTimeout(pollTimer);
   if (reviewTimer) clearTimeout(reviewTimer);
   if (escalationTimer) clearTimeout(escalationTimer);
+  if (computeTimer) clearTimeout(computeTimer);
   // Restore the original request listener set (drops the /console redirect wrapper).
   if (consoleRedirectTeardown) {
     try {

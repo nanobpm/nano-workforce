@@ -3,7 +3,7 @@
 // the merge-exclusion graph. Force the token transport and stub `globalThis.fetch`.
 import { test } from "node:test";
 import { assert, assertEquals, assertRejects, assertStringIncludes } from "#test-assert";
-import { BaseBranchMustExistError, cancelPendingAutoMerge, nativeMergeArmed, fetchDraftHold, fetchIsDraft, outstandingRequiredChecks, checkConclusions, checkGateConclusions, hasCopilotWorkStarted, classifyBlockedCause, copilotWorkStartedSince, classifyMergeability, classifyPrLiveness, coalesceTitle, compareCommits, createPullRequest, ensureBaseBranch, ensurePromotionPr, failingCheckNames, fetchBranchHead, fetchIssueLabels, fetchIssueTitle, fetchPrFiles, fetchPrHead, fetchPrReviews, isNotAPullRequestError, listOpenIssues, logExcerpt, fetchMergeGroupFailures, isMergeGroupFailureConclusion, restMergeView, listPrsForHead, markPullRequestReady, THREAD_PROBE_FAILED, updateBranchRef, type GhReview, type Mergeability, type PrState } from "./github.ts";
+import { BaseBranchMustExistError, cancelPendingAutoMerge, nativeMergeArmed, fetchDraftHold, fetchIsDraft, outstandingRequiredChecks, checkConclusions, checkGateConclusions, hasCopilotWorkStarted, classifyBlockedCause, copilotWorkStartedSince, classifyMergeability, classifyPrLiveness, coalesceTitle, compareCommits, createPullRequest, ensureBaseBranch, ensurePromotionPr, failingCheckNames, fetchBranchHead, fetchIssueLabels, fetchIssueTitle, fetchPrFiles, fetchPrHead, fetchPrReviews, isNotAPullRequestError, listOpenIssues, logExcerpt, fetchMergeGroupFailures, fetchTrialMergeAlone, isMergeGroupFailureConclusion, restMergeView, listPrsForHead, markPullRequestReady, THREAD_PROBE_FAILED, updateBranchRef, type GhReview, type Mergeability, type PrState } from "./github.ts";
 import { DEFAULT_MERGE_PROTOCOL, type MergeProtocol, type RequiredCheck } from "./mergeProtocol.ts";
 
 // A fake `fetch` that serves `pages` of file batches; each page N (1-based) returns `pages[N-1]`
@@ -1507,14 +1507,16 @@ test("fetchPrHead: REST maps head.repo.full_name to the fork's source repository
       return {
         status: 200,
         body: {
-          head: { ref: "feat/x", sha: "cafef00d", repo: { full_name: "fork-owner/repo" } },
+          head: { ref: "feat/x", sha: "cafef00d", repo: { full_name: "fork-owner/repo", default_branch: "trunk" } },
           base: { ref: "main" },
+          maintainer_can_modify: true,
         },
       };
     },
     () => fetchPrHead("base/repo", 789, "tok"),
   );
-  assertEquals(head, { headRef: "feat/x", headSha: "cafef00d", baseRef: "main", headRepo: "fork-owner/repo" });
+  // Issue #1441: `maintainer_can_modify` decides whether the loop can push fixes to the fork.
+  assertEquals(head, { headRef: "feat/x", headSha: "cafef00d", baseRef: "main", headRepo: "fork-owner/repo", headDefaultBranch: "trunk", maintainerCanModify: true });
 });
 
 test("fetchPrHead: REST fails open to headRepo=null when the head repo is absent (deleted fork)", async () => {
@@ -2123,7 +2125,7 @@ test("logExcerpt keeps the multiline check-migrations diagnostic incl. the colli
 test("fetchMergeGroupFailures pages past 100 unrelated runs and counts timed_out (PR #1395 review)", async () => {
   const urls: string[] = [];
   const other = Array.from({ length: 100 }, (_, i) => ({ id: 1000 + i, head_branch: `gh-readonly-queue/main/pr-9-${i}`, created_at: "2026-01-02T00:00:00Z", conclusion: "failure" }));
-  const ours = { id: 7, head_branch: "gh-readonly-queue/main/pr-5-abc", created_at: "2026-01-02T00:00:00Z", conclusion: "timed_out" };
+  const ours = { id: 7, workflow_id: 42, head_branch: "gh-readonly-queue/main/pr-5-abc", created_at: "2026-01-02T00:00:00Z", conclusion: "timed_out" };
   const impl = (async (input: string | URL | Request) => {
     const url = String(input);
     urls.push(url);
@@ -2135,6 +2137,92 @@ test("fetchMergeGroupFailures pages past 100 unrelated runs and counts timed_out
   const got = await withTokenFetch(impl, () => fetchMergeGroupFailures("o/r", 5, "2026-01-01T00:00:00Z", "t"));
   assertEquals(got?.group, "gh-readonly-queue/main/pr-5-abc");
   assertEquals(got?.failures.map((f) => f.name), ["e2e"]);
+  assertEquals(got?.failures[0]?.workflowId, "42", "the failing workflow is carried for trial-merge matching (PR #1541 review)");
   assert(urls[0].includes("created=%3E%3D2026-01-01T00%3A00%3A00.000Z"), "bounded to the enqueue time");
   assertEquals(isMergeGroupFailureConclusion("cancelled"), false);
+});
+
+// PR #1541 review: the live trial-merge adapter (API parsing + evidence wiring), transport-stubbed.
+function trialFetch(opts: { head?: string; mergeable?: boolean | null; runs?: unknown[]; runsTotal?: number; jobs?: Record<string, unknown[]>; jobsTotal?: number }, urls: string[] = []) {
+  const json = (b: unknown) => new Response(JSON.stringify(b), { status: 200 });
+  const runs = opts.runs ?? [];
+  return (async (input: string | URL | Request) => {
+    const url = String(input);
+    urls.push(url);
+    if (/\/pulls\/5$/.test(url)) return json({ mergeable: opts.mergeable === undefined ? true : opts.mergeable, head: { sha: opts.head ?? "h" }, base: { ref: "main", sha: "b" } });
+    if (url.includes("/commits/main")) return json({ sha: "b", commit: { committer: { date: "2026-12-18T10:00:00Z" } } });
+    if (url.includes("/actions/runs?")) return json({ total_count: opts.runsTotal ?? runs.length, workflow_runs: runs });
+    const m = /\/runs\/(\w+)\/jobs/.exec(url);
+    if (m) {
+      const jobs = opts.jobs?.[m[1]] ?? [];
+      return json({ total_count: opts.jobsTotal ?? jobs.length, jobs });
+    }
+    return new Response("", { status: 404 });
+  }) as typeof fetch;
+}
+const trialRun = (id: number, workflow_id: number, prNumber = 5, head = "h", base = "b", status = "completed") => ({
+  id,
+  workflow_id,
+  status,
+  created_at: "2026-12-18T10:05:00Z",
+  pull_requests: [{ number: prNumber, head: { sha: head }, base: { sha: base } }],
+});
+const okJob = (name: string, conclusion = "success") => ({ name, status: "completed", conclusion });
+const testCheck = [{ name: "test", workflowId: "42" }];
+
+test("fetchTrialMergeAlone: a green run of the failing workflow for this PR at head+base is clean", async () => {
+  const urls: string[] = [];
+  const got = await withTokenFetch(trialFetch({ runs: [trialRun(1, 42)], jobs: { "1": [okJob("test")] } }, urls), () => fetchTrialMergeAlone("o/r", 5, testCheck, "h", "t"));
+  assertEquals(got, "clean");
+  assert(urls.some((u) => u.includes("head_sha=h")), "runs are filtered by the PR head");
+});
+
+test("fetchTrialMergeAlone: a PR head that moved past the eviction's head yields no verdict", async () => {
+  const got = await withTokenFetch(trialFetch({ head: "h2", runs: [trialRun(1, 42, 5, "h2")], jobs: { "1": [okJob("test")] } }), () => fetchTrialMergeAlone("o/r", 5, testCheck, "h", "t"));
+  assertEquals(got, null);
+});
+
+test("fetchTrialMergeAlone: runs of another PR, head, or base are no evidence", async () => {
+  for (const run of [trialRun(1, 42, 6), trialRun(1, 42, 5, "x"), trialRun(1, 42, 5, "h", "old")]) {
+    const got = await withTokenFetch(trialFetch({ runs: [run], jobs: { "1": [okJob("test")] } }), () => fetchTrialMergeAlone("o/r", 5, testCheck, "h", "t"));
+    assertEquals(got, null);
+  }
+});
+
+test("fetchTrialMergeAlone: a green same-named job of another workflow never clears the failing one", async () => {
+  const got = await withTokenFetch(trialFetch({ runs: [trialRun(1, 99)], jobs: { "1": [okJob("test")] } }), () => fetchTrialMergeAlone("o/r", 5, testCheck, "h", "t"));
+  assertEquals(got, null);
+});
+
+test("fetchTrialMergeAlone: an unfinished latest run withholds the verdict", async () => {
+  const got = await withTokenFetch(trialFetch({ runs: [trialRun(1, 42), { ...trialRun(2, 42, 5, "h", "b", "queued"), created_at: "2026-12-18T10:09:00Z" }], jobs: { "1": [okJob("test")] } }), () =>
+    fetchTrialMergeAlone("o/r", 5, testCheck, "h", "t"),
+  );
+  assertEquals(got, null);
+});
+
+test("fetchTrialMergeAlone: an unfinished selected run short-circuits before any jobs read (PR #1541 review)", async () => {
+  const urls: string[] = [];
+  const got = await withTokenFetch(trialFetch({ runs: [trialRun(1, 42, 5, "h", "b", "in_progress")], jobs: { "1": [okJob("test")] } }, urls), () => fetchTrialMergeAlone("o/r", 5, testCheck, "h", "t"));
+  assertEquals(got, null);
+  assertEquals(urls.filter((u) => u.includes("/jobs")), [], "no per-run jobs request is spent on a verdict that is already withheld");
+});
+
+test("fetchTrialMergeAlone: truncated run or job listings yield no verdict", async () => {
+  const runsCut = await withTokenFetch(trialFetch({ runs: [trialRun(1, 42)], runsTotal: 150, jobs: { "1": [okJob("test")] } }), () => fetchTrialMergeAlone("o/r", 5, testCheck, "h", "t"));
+  assertEquals(runsCut, null);
+  const jobsCut = await withTokenFetch(trialFetch({ runs: [trialRun(1, 42)], jobs: { "1": [okJob("test")] }, jobsTotal: 150 }), () => fetchTrialMergeAlone("o/r", 5, testCheck, "h", "t"));
+  assertEquals(jobsCut, null);
+  const failed = await withTokenFetch(trialFetch({ runs: [trialRun(1, 42)], jobs: { "1": [okJob("test", "failure")] } }), () => fetchTrialMergeAlone("o/r", 5, testCheck, "h", "t"));
+  assertEquals(failed, "suite-failed");
+});
+
+test("fetchTrialMergeAlone: a confirmed conflict is attributed before (and regardless of) the CI reads", async () => {
+  const urls: string[] = [];
+  // A truncated run listing would otherwise yield null and leave the conflict unattributed.
+  const got = await withTokenFetch(trialFetch({ mergeable: false, runs: [trialRun(1, 42)], runsTotal: 150 }, urls), () => fetchTrialMergeAlone("o/r", 5, testCheck, "h", "t"));
+  assertEquals(got, "merge-conflict");
+  assertEquals(urls.some((u) => u.includes("/actions/")), false, "no CI evidence is fetched for a confirmed conflict");
+  const moved = await withTokenFetch(trialFetch({ mergeable: false, head: "h2" }), () => fetchTrialMergeAlone("o/r", 5, testCheck, "h", "t"));
+  assertEquals(moved, null, "a conflict on a later head is no evidence about the eviction's head");
 });

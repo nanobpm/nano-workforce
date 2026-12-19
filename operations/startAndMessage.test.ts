@@ -10,6 +10,7 @@ import { assertEquals } from "#test-assert";
 import { memOpenWithDepsTx } from "#test-open-tx";
 import type { AppApi } from "@nanobpm/urban";
 import { noopLog } from "../test/log.ts";
+import { policySqlite } from "../test/policySqlite.ts";
 import startConvergenceLoop from "./startConvergenceLoop.ts";
 import startPlanFanout from "./startPlanFanout.ts";
 import postMessage from "./postMessage.ts";
@@ -62,6 +63,7 @@ function captureApp() {
     }),
     // submitPr's registerDependencies runs through `open().tx` since the round-3 atomicity fix.
     open: memOpenWithDepsTx({ pr_dependencies: { rows: depRows, key: "pr_key" } }),
+    source: policySqlite().source,
   };
   const engine = {
     createInstance: (req: { variables?: Record<string, unknown> }) => {
@@ -241,6 +243,7 @@ function captureInstructions() {
     }),
     // submitPr's registerDependencies runs through `open().tx` since the round-3 atomicity fix.
     open: memOpenWithDepsTx({ pr_dependencies: { rows: depRows, key: "pr_key" } }),
+    source: policySqlite().source,
   };
   const engine = {
     createInstance: (req: { variables?: Record<string, unknown> }) => {

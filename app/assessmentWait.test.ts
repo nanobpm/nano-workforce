@@ -21,6 +21,8 @@ const CLEAN: Output = { convergeBlocked: false, convergeBlockReason: "", converg
 const RESPONSES: Record<string, Output> = {
   "senior:pr-review": { status: "converged", summary: "nothing left" },
   "senior:adversarial-review": { adversarialFindings: "", adversarialSummary: "" },
+  "lock.acquire": { lockGranted: true },
+  "lock.release": {},
   "pr.capture-head": { roundEntryHead: "sha-entry" },
   "pr.liveness-check": { prGone: "" },
   "pr.persist-round": {},
