@@ -13,7 +13,7 @@ import { assert, assertEquals } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
 import type { PrState } from "./github.ts";
 import { parseMergeProtocol } from "./mergeProtocol.ts";
-import { maybeEnsureFreshHeadRun, type PullRequest, togglePendingMarker } from "./service.ts";
+import { maybeEnsureFreshHeadRun, type PullRequest, runWaitingRemedies, togglePendingMarker } from "./service.ts";
 
 const READY = parseMergeProtocol({ freshHeadRun: "ready", land: { method: "gh-merge" } });
 
@@ -456,4 +456,40 @@ test("maybeEnsureFreshHeadRun: the toggle's convert proof requires exactly one n
     return act === "toggle" ? (verified ? true : "held") : true;
   }, async () => false, async () => counts.shift() ?? null);
   assertEquals(verified, false);
+});
+
+// Issue #1478 / PR #1480 review: with required checks MISSING on the head, a failing head-current
+// review request must not starve the CI nudge — the self-heal runs first, its de-dupe is persisted,
+// and the review-ask failure is contained (in either order of failure).
+test("runWaitingRemedies: a failing review request still runs and persists the CI nudge (required checks missing)", async () => {
+  const REOPEN = parseMergeProtocol({ freshHeadRun: "reopen", land: { method: "gh-merge" } });
+  const { data, row } = memData(prRow());
+  const order: string[] = [];
+  await runWaitingRemedies("o/r#1", {
+    nudgeCi: () => {
+      order.push("nudge");
+      return maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", REOPEN, "waiting", draftState({ isDraft: false, totalChecks: 0 }), prRow(), async () => true, async () => false);
+    },
+    askReview: async () => {
+      order.push("review");
+      throw new Error("requested_reviewers 422");
+    },
+  });
+  assertEquals(order, ["nudge", "review"]);
+  assertEquals(row().fresh_head_run_head, "h1");
+});
+
+test("runWaitingRemedies: a throwing CI nudge does not skip the review ask", async () => {
+  const order: string[] = [];
+  await runWaitingRemedies("o/r#1", {
+    nudgeCi: async () => {
+      order.push("nudge");
+      throw new Error("gh down");
+    },
+    askReview: async () => {
+      order.push("review");
+      return "requested";
+    },
+  });
+  assertEquals(order, ["nudge", "review"]);
 });

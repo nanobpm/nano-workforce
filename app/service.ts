@@ -4188,6 +4188,32 @@ export function parseTogglePending(value: string | null | undefined): { head: st
   return { head: rest.slice(0, at), before: rest.slice(at + 1) !== "" && Number.isInteger(n) && n >= 0 ? n : null, converted };
 }
 
+/**
+ * The `waiting` verdict's two remedies, in their load-bearing order (issue #1478): the CI self-heal
+ * runs FIRST and the head-current review ask is isolated, so a failing review request can never
+ * starve the head run the required checks are waiting on (nor vice versa).
+ */
+export async function runWaitingRemedies(
+  prKey: string,
+  deps: { nudgeCi: (() => Promise<unknown>) | null; askReview: () => Promise<string> },
+): Promise<void> {
+  if (deps.nudgeCi) {
+    try {
+      await deps.nudgeCi();
+    } catch (err) {
+      console.warn(`[poller] fresh-head-run self-heal failed -> ${prKey}: ${err}`);
+    }
+  }
+  try {
+    const asked = await deps.askReview();
+    if (asked !== "none" && asked !== "skipped") {
+      console.log(`[poller] no head-current review while waiting -> review ${asked} -> ${prKey}`);
+    }
+  } catch (err) {
+    console.warn(`[poller] head-current review ask failed -> ${prKey}: ${err}`);
+  }
+}
+
 export async function maybeEnsureFreshHeadRun(
   data: DataLayer,
   repo: string,
@@ -5820,17 +5846,12 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
         // flip, so every landing gate still runs on the next normal verdict.
         // The CI self-heal runs FIRST and the review ask is isolated (issue #1478): a failing review
         // request must never starve the head run that the required checks are waiting on.
-        if (protocol) {
-          await maybeEnsureFreshHeadRun(data, repo, number, prKey, protocol, verdict, st, pr, ensureFreshHeadRun, (r, n) => fetchDraftHold(r, n, token), (r, n) => fetchDraftTransitionCount(r, n, token));
-        }
-        try {
-          const asked = await ensureHeadReviewRequested(data, prKey, repo, number, token);
-          if (asked !== "none" && asked !== "skipped") {
-            console.log(`[poller] no head-current review while waiting -> review ${asked} -> ${prKey}`);
-          }
-        } catch (err) {
-          console.warn(`[poller] head-current review ask failed -> ${prKey}: ${err}`);
-        }
+        await runWaitingRemedies(prKey, {
+          nudgeCi: protocol
+            ? () => maybeEnsureFreshHeadRun(data, repo, number, prKey, protocol, verdict, st, pr, ensureFreshHeadRun, (r, n) => fetchDraftHold(r, n, token), (r, n) => fetchDraftTransitionCount(r, n, token))
+            : null,
+          askReview: () => ensureHeadReviewRequested(data, prKey, repo, number, token),
+        });
         continue; // GitHub still computing / checks pending
       }
       if (verdict === "review-threads") {
