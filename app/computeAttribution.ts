@@ -180,6 +180,7 @@ interface UsageGroup {
   command_kind: string;
   command_scope: string;
   measurement_state: string;
+  produced_at: string | null;
   n: number;
   measured: number;
   cpu: number | null;
@@ -190,7 +191,7 @@ interface UsageGroup {
 }
 
 const GROUP_COLS =
-  "agent_instance_key, activation_key, job_key, process_instance_key, root_process_instance_key, process_definition_id, element_id, commit_status, command_family, command_kind, command_scope, measurement_state";
+  "agent_instance_key, activation_key, job_key, process_instance_key, root_process_instance_key, process_definition_id, element_id, commit_status, command_family, command_kind, command_scope, measurement_state, produced_at";
 
 function loadGroups(db: SqliteDb, where = "", params: unknown[] = []): UsageGroup[] {
   return db.all<UsageGroup>(
@@ -250,6 +251,7 @@ interface EngineEndRow {
 export class AttributionIndex {
   readonly units = new Map<string, UnitRow>();
   readonly prs = new Map<string, PrRow>();
+  /** process key → the unit that OWNS it (not lifted), so its own PR survives the rollup. */
   private readonly unitByProcess = new Map<string, string>();
   private readonly unitByPr = new Map<string, string>();
   private readonly prByProcess = new Map<string, string>();
@@ -272,7 +274,7 @@ export class AttributionIndex {
       this.units.set(u.unit_id, u);
     for (const u of this.units.values()) {
       const top = this.top(u.unit_id);
-      if (u.process_key && !this.unitByProcess.has(u.process_key)) this.unitByProcess.set(u.process_key, top);
+      if (u.process_key && !this.unitByProcess.has(u.process_key)) this.unitByProcess.set(u.process_key, u.unit_id);
       if (u.pr_key && !this.unitByPr.has(u.pr_key)) this.unitByPr.set(u.pr_key, top);
     }
     for (const p of db.all<PrRow>("SELECT pr_key, repo, title, status, process_key, merged_at FROM pull_requests")) {
@@ -309,8 +311,12 @@ export class AttributionIndex {
   resolve(g: Pick<UsageGroup, "process_instance_key" | "root_process_instance_key">): { deliveryId: string; prKey: string | null } | null {
     for (const key of [g.process_instance_key, g.root_process_instance_key]) {
       if (!key) continue;
-      const unit = this.unitByProcess.get(key);
-      if (unit) return { deliveryId: unit, prKey: this.units.get(unit)?.pr_key ?? null };
+      const source = this.unitByProcess.get(key);
+      if (source) {
+        // Roll up only the delivery id; the PR stays the originating unit's (else the outer one's).
+        const deliveryId = this.top(source);
+        return { deliveryId, prKey: this.units.get(source)?.pr_key ?? this.units.get(deliveryId)?.pr_key ?? null };
+      }
       const pr = this.prByProcess.get(key);
       if (pr) {
         const owner = this.unitByPr.get(pr);
@@ -331,6 +337,11 @@ export class AttributionIndex {
       const at = g.first_at;
       const hit = at ? rounds.find((r) => at <= (r.ended_at ?? r.started_at)) : undefined;
       return hit ? `${hit.pr_key} round ${hit.round_no}` : `${rounds[0].pr_key} round unknown`;
+    }
+    // A known PR whose first round is not persisted yet: explicit unknown bucket, never dropped.
+    for (const key of [g.process_instance_key, g.root_process_instance_key]) {
+      const pr = key ? this.prByProcess.get(key) : undefined;
+      if (pr) return `${pr} round unknown`;
     }
     return null;
   }
@@ -392,7 +403,7 @@ export class AttributionIndex {
   /** Every process key that can resolve to `deliveryId` (for a bounded per-delivery read). */
   processKeysFor(deliveryId: string): string[] {
     const keys = new Set<string>();
-    for (const [k, v] of this.unitByProcess) if (v === deliveryId) keys.add(k);
+    for (const [k, v] of this.unitByProcess) if (this.top(v) === deliveryId) keys.add(k);
     const prKeys = new Set<string>();
     if (deliveryId.startsWith("pr:")) prKeys.add(deliveryId.slice(3));
     for (const [pr, unit] of this.unitByPr) if (unit === deliveryId) prKeys.add(pr);

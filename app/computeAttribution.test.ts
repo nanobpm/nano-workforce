@@ -6,7 +6,7 @@ import { test } from "node:test";
 import type { SqliteDb } from "@nanobpm/urban";
 import { assert, assertEquals } from "#test-assert";
 import { computeDb } from "../test/computeDb.ts";
-import { computeAgentReport, computeDeliveriesReport, computeDeliveryReport, computeStage, parseComputeRange } from "./computeAttribution.ts";
+import { AttributionIndex, computeAgentReport, computeDeliveriesReport, computeDeliveryReport, computeStage, parseComputeRange } from "./computeAttribution.ts";
 
 const NOW = Date.parse("2026-12-20T12:00:00.000Z");
 
@@ -232,4 +232,43 @@ test("in-flight vs completed, and cohorts with explicit denominators and windows
   assertEquals(r.perCompletedFeature.cpuUs, 120);
   assertEquals(r.perCompletedFeature.cpuUsPer, 120);
   assertEquals(r.window.to, new Date(NOW).toISOString());
+});
+
+test("executions sharing every column but spanning a round boundary keep their own rounds", () => {
+  const db = freshDb();
+  pr(db, "o/r#16", { process: "C16" });
+  db.run("INSERT INTO rounds (pr_key, round_no, started_at, ended_at, process_instance_key) VALUES ('o/r#16', 1, '2026-12-20T09:30:00.000Z', '2026-12-20T09:30:00.000Z', 'C16')");
+  exec(db, { pi: "C16", root: "C16", def: "convergence-loop", element: "review", cpu: 3, at: "2026-12-20T09:10:00.000Z" });
+  exec(db, { pi: "C16", root: "C16", def: "convergence-loop", element: "review", cpu: 5, at: "2026-12-20T10:10:00.000Z" });
+  const r = computeDeliveryReport(db, "pr:o/r#16");
+  assert(r);
+  assertEquals(Object.fromEntries(r.byRound.map((b) => [b.key, b.cpuUs])), { "o/r#16 round 1": 3, "o/r#16 round unknown": 5 });
+});
+
+test("a known PR with no persisted round yet keeps its executions in an explicit unknown-round bucket", () => {
+  const db = freshDb();
+  pr(db, "o/r#17", { process: "C17" });
+  exec(db, { pi: "C17", root: "C17", def: "convergence-loop", element: "review", cpu: 7 });
+  const r = computeDeliveryReport(db, "pr:o/r#17");
+  assert(r);
+  assertEquals(Object.fromEntries(r.byRound.map((b) => [b.key, b.cpuUs])), { "o/r#17 round unknown": 7 });
+});
+
+test("a nested slice keeps its own PR attribution while rolling up to the outer delivery", () => {
+  const db = freshDb();
+  unit(db, "epic:o/r#3", "epic", { process: "ROOT3" });
+  unit(db, "plan-task:o/r#3#0", "plan-task", { process: "CELL3", parent: "epic:o/r#3", pr: "o/r#30" });
+  pr(db, "o/r#30", { process: "CONV30" });
+  exec(db, { pi: "CELL3", root: "ROOT3", cpu: 100 });
+  const index = new AttributionIndex(db);
+  assertEquals(index.resolve({ process_instance_key: "CELL3", root_process_instance_key: "ROOT3" }), { deliveryId: "epic:o/r#3", prKey: "o/r#30" });
+});
+
+test("the per-delivery read is index-backed on both process-key arms", () => {
+  const db = freshDb();
+  const plan = db.all<{ detail: string }>(
+    "EXPLAIN QUERY PLAN SELECT * FROM compute_command_usage WHERE process_instance_key IN (?) OR root_process_instance_key IN (?)",
+    ["a", "a"],
+  );
+  assert(!plan.some((p) => /SCAN compute_command_usage/.test(p.detail)), JSON.stringify(plan));
 });
