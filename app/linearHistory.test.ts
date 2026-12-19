@@ -16,7 +16,10 @@ async function run(routes: Record<string, Route>, branch = "main", token = "t"):
     const u = String(url);
     urls.push(u);
     const path = new URL(u).pathname;
-    const hit = Object.entries(routes).find(([suffix]) => path.endsWith(suffix));
+    const page = new URL(u).searchParams.get("page");
+    const hit =
+      Object.entries(routes).find(([suffix]) => page !== null && page !== "1" && `${path}#${page}`.endsWith(suffix)) ??
+      Object.entries(routes).find(([suffix]) => path.endsWith(suffix));
     const route = hit?.[1] ?? { status: 404, body: { message: "Not Found" } };
     return Promise.resolve(new Response(JSON.stringify(route.body ?? {}), { status: route.status }));
   }) as typeof fetch;
@@ -78,5 +81,25 @@ test("no token on the token transport answers null without any request", async (
 test("a base branch containing '/' is path-encoded as one segment", async () => {
   const { result, urls } = await run({ "/rules/branches/release%2F1.x": { status: 200, body: [{ type: "required_linear_history" }] } }, "release/1.x");
   assertEquals(result, true);
-  assertEquals(urls[0], "https://api.github.com/repos/o/r/rules/branches/release%2F1.x");
+  assertEquals(urls[0], "https://api.github.com/repos/o/r/rules/branches/release%2F1.x?per_page=100&page=1");
+});
+
+test("a required_linear_history rule on a LATER page of branch rules is found (pagination)", async () => {
+  const full = Array.from({ length: 100 }, () => ({ type: "pull_request" }));
+  const { result, urls } = await run({
+    "/rules/branches/main": { status: 200, body: full },
+    "/rules/branches/main#2": { status: 200, body: [{ type: "required_linear_history" }] },
+  });
+  assertEquals(result, true);
+  assertEquals(urls.length, 2);
+});
+
+test("a failed later page of branch rules is not read as 'no rule' — falls back to classic protection", async () => {
+  const full = Array.from({ length: 100 }, () => ({ type: "pull_request" }));
+  const { result } = await run({
+    "/rules/branches/main": { status: 200, body: full },
+    "/rules/branches/main#2": { status: 500, body: {} },
+    "/branches/main/protection": { status: 403, body: {} },
+  });
+  assertEquals(result, null);
 });

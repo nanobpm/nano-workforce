@@ -5179,7 +5179,30 @@ export async function fetchBaseRequiresLinearHistory(
       return undefined;
     }
   };
-  const rules = await read(`repos/${repo}/rules/branches/${branchPath}`, "github.fetch-branch-rules");
+  // The rules endpoint is PAGINATED (30/page by default): read EVERY page, so a
+  // `required_linear_history` rule past page 1 is never missed. An unreadable page → undefined.
+  const readAllRules = async (): Promise<unknown[] | undefined> => {
+    const path = `repos/${repo}/rules/branches/${branchPath}?per_page=100`;
+    try {
+      if (await useGh()) {
+        const out: unknown = JSON.parse(
+          await runGh(["api", "--paginate", "--slurp", path], { site: "github.fetch-branch-rules", timeoutMs }),
+        );
+        return Array.isArray(out) ? out.flatMap((page) => (Array.isArray(page) ? page : [])) : undefined;
+      }
+    } catch {
+      return undefined;
+    }
+    const all: unknown[] = [];
+    for (let page = 1; page <= 20; page++) {
+      const batch = await read(`${path}&page=${page}`, "github.fetch-branch-rules");
+      if (!Array.isArray(batch)) return undefined;
+      all.push(...batch);
+      if (batch.length < 100) return all;
+    }
+    return undefined; // over the page cap: unverifiable, not "no rule"
+  };
+  const rules = await readAllRules();
   if (Array.isArray(rules) && rules.some((x) => typeof x === "object" && x !== null && "type" in x && x.type === "required_linear_history")) {
     return true;
   }

@@ -2,6 +2,7 @@
 import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import {
+  resolveKnownConflictStrategy,
   configuredConflictStrategy,
   parseConflictStrategySetting,
   renderConflictStrategyBrief,
@@ -66,4 +67,12 @@ test("conflictStrategyVars seeds the strategy and its brief for the job variable
   assertEquals(v.conflictStrategyBrief, renderConflictStrategyBrief("rebase"));
   const m = await conflictStrategyVars("acme/app", "main", { requiresLinearHistory: async () => false, env: {} });
   assertEquals(m.conflictStrategy, "merge");
+});
+
+test("resolveKnownConflictStrategy: unknown detection is null, never merge (#1537 review)", async () => {
+  const env = {};
+  assertEquals(await resolveKnownConflictStrategy("o/r", "main", { env, requiresLinearHistory: () => Promise.resolve(null) }), null);
+  assertEquals(await resolveKnownConflictStrategy("o/r", "main", { env, requiresLinearHistory: () => Promise.reject(new Error("x")) }), null);
+  assertEquals(await resolveKnownConflictStrategy("o/r", "main", { env, requiresLinearHistory: () => Promise.resolve(false) }), "merge");
+  assertEquals(await resolveKnownConflictStrategy("o/r", "main", { env, requiresLinearHistory: () => Promise.resolve(true) }), "rebase");
 });

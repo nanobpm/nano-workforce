@@ -108,3 +108,24 @@ export function renderConflictStrategyBrief(strategy: ConflictStrategy): string 
     "- **Rebase in place** on the work branch you are on (`git fetch origin && git rebase origin/<base>`) — never on a scratch branch or a detached HEAD.\n" +
     "- Resolve conflicts, run the affected tests, and push with `git push --force-with-lease`. This repo forbids merge commits in PR history: never `git merge` the base into the branch.\n";
 }
+
+/** The strategy only when it is KNOWN (issue #1537 review): a configured strategy, or a linear-history
+ * read that actually answered. `null` when detection could not answer (transport/read failure) — a
+ * caller taking an irreversible merge-mode action (the behind-base update-branch remedy) must treat
+ * `null` as "not merge", so a transient read failure never downgrades a rebase-only repo to merge. */
+export async function resolveKnownConflictStrategy(
+  repo: string,
+  baseBranch: string,
+  deps: ConflictStrategyDeps,
+): Promise<ConflictStrategy | null> {
+  const configured = configuredConflictStrategy(repo, deps.env ?? process.env);
+  if (configured) return configured.strategy;
+  try {
+    const linear = await deps.requiresLinearHistory(repo, baseBranch);
+    if (linear === true) return "rebase";
+    if (linear === false) return "merge";
+  } catch {
+    // unknown — fall through
+  }
+  return null;
+}
