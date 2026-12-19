@@ -18,7 +18,7 @@ import type { AppApi, AppJobHandler } from "@nanobpm/urban";
 import { captureFrictionFromJob } from "../../app/friction.ts";
 import { classifyPrLiveness, fetchPrState, type PrState } from "../../app/github.ts";
 import { maybeStartRetro } from "../../app/retro.ts";
-import { abandonClosedPr, parsePr } from "../../app/service.ts";
+import { abandonClosedPr, parsePr, releasePrRunLockBestEffort } from "../../app/service.ts";
 import type { WorkerInputs, WorkerOutputs } from "../../nano-generated/worker-io.d.ts";
 
 type In = WorkerInputs["pr.liveness-check"];
@@ -58,6 +58,8 @@ async function persistGone(
     const ts = new Date().toISOString();
     await prs.update(prKey, { status: "merged", merged_at: ts, updated_at: ts });
     await maybeStartRetro(app.data, app.engine, prKey, app.log);
+    // ...and the lock-release `pr.mark-merged` would run (issue #1316 review).
+    await releasePrRunLockBestEffort(app.data, app.engine, prKey, "liveness-check");
     return;
   }
   await abandonClosedPr(app.data, prKey, "PR closed without merging before an agent dispatch");

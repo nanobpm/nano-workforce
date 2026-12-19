@@ -14,7 +14,7 @@
 
 import { InvalidAgentSlaOverrideError, parseAgentSlaOverride } from "../app/agentSla.ts";
 import { withProcessInstanceKey } from "../app/apiShape.ts";
-import { autoAcceptPolicyLockKey, clearAutoAcceptPolicy, parseAutoAcceptAfterRounds, setAutoAcceptPolicy, withKeyLock } from "../app/autoAccept.ts";
+import { admitWithAutoAcceptPolicyHeld, autoAcceptPolicyLockKey, parseAutoAcceptAfterRounds, withKeyLock } from "../app/autoAccept.ts";
 import { explicitAutoResolveEscalations } from "../app/autoResolveEscalations.ts";
 import {
   ADOPTED_FEATURE_AUTO_RESOLVE_WARNING,
@@ -284,9 +284,15 @@ export default defineOperation("startFeature", async ({ body }, app) => {
   }
   // Policy init/cleanup is serialized with admission per feature (issue #1133 review): a concurrent
   // omitted-field request's post-admission clear must not erase another request's explicit opt-out.
+  // ONE policy resolver for every entry point (issue #1139): crash-safe init, cleared for a new run,
+  // kept for an adopted live run.
   const result = await withKeyLock(autoAcceptPolicyLockKey(parsed.planKey), async () => {
-  if (autoAccept.value !== undefined) setAutoAcceptPolicy(app.data, parsed.planKey, autoAccept.value);
-  const r = await startFeature(
+  const { result: r } = await admitWithAutoAcceptPolicyHeld(
+    app.data,
+    parsed.planKey,
+    autoAccept.value,
+    () =>
+      startFeature(
     app.data,
     app.engine,
     parsed,
@@ -299,10 +305,9 @@ export default defineOperation("startFeature", async ({ body }, app) => {
     autoResolveEscalations,
     agentSlaTimeout,
     exclusive,
+  ),
+    (r) => r.outcome === "started",
   );
-  // A NEW run admitted without the field starts with no per-run override (the repo default applies) —
-  // it must not inherit a settled previous run's threshold. An adopted live run keeps its own.
-  if (autoAccept.value === undefined && r.outcome === "started") await clearAutoAcceptPolicy(app.data, parsed.planKey);
   // Follow-up override: written only after validation, inside serialized admission, and AFTER the
   // re-seed froze the previous run's policy onto its unharvested PR (issue #1259 review).
   if (followUps !== undefined) setFollowUpPolicy(app.data, parsed.planKey, followUps);

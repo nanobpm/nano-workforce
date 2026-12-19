@@ -1,4 +1,4 @@
-// The repo-lock wait is bounded (issue #1318): in feature.bpmn and plan-fanout.bpmn the whole wait loop
+// The repo-lock wait is bounded (issue #1318): in feature.bpmn, plan-fanout.bpmn and convergence-loop.bpmn the whole wait loop
 // sits in a `lock-wait` subprocess raced by an interrupting drain-timeout boundary that escalates to a
 // human-only `lock-drain-escalation` task (keep waiting → re-enter the wait; abandon → lock.release).
 import assert from "node:assert/strict";
@@ -11,7 +11,11 @@ import { LOCK_DRAIN_ESCALATION_ELEMENT, lockDrainEscalationQuestion, userTaskKin
 
 const read = (f: string) => readFileSync(new URL(`../resources/processes/${f}`, import.meta.url), "utf8");
 
-for (const file of ["feature.bpmn", "plan-fanout.bpmn"]) {
+// What the held lock leads into, and which recorder persists a lock abandon, per process.
+const AFTER_LOCK: Record<string, string> = { "feature.bpmn": "ensure-base-branch", "plan-fanout.bpmn": "ensure-base-branch", "convergence-loop.bpmn": "capture-head" };
+const RECORDER: Record<string, string> = { "feature.bpmn": "pr.record-feature-abandoned", "plan-fanout.bpmn": "pr.record-plan-abandoned", "convergence-loop.bpmn": "pr.record-pr-abandoned" };
+
+for (const file of ["feature.bpmn", "plan-fanout.bpmn", "convergence-loop.bpmn"]) {
   const xml = read(file);
   const proc = xml.slice(xml.indexOf("<bpmn:process"), xml.indexOf("</bpmn:process>"));
   const flows = [...proc.matchAll(/<bpmn:sequenceFlow id="([^"]+)"[^>]*sourceRef="([^"]+)" targetRef="([^"]+)"/g)].map((m) => ({ source: m[2], target: m[3] }));
@@ -23,7 +27,7 @@ for (const file of ["feature.bpmn", "plan-fanout.bpmn"]) {
     for (const id of ["lock-acquire", "gw-lock", "gw-wait-lock", "wait-lock", "lock-recheck", "lock-wait-end"]) {
       assert.match(sub, new RegExp(`id="${id}"`), `${id} is inside lock-wait`);
     }
-    assert.deepEqual(outOf("lock-wait"), ["ensure-base-branch"]);
+    assert.deepEqual(outOf("lock-wait"), [AFTER_LOCK[file]]);
   });
 
   test(`${file}: an interrupting drain-timeout boundary escalates to the human lock-drain task`, () => {
@@ -51,7 +55,7 @@ for (const file of ["feature.bpmn", "plan-fanout.bpmn"]) {
   // PR #1504 review: an abandon that only releases the lock ends COMPLETED with a live row, which the
   // completion reconcilers fold to a success outcome. Every lock abandon must PERSIST the abandon.
   test(`${file}: the abandon edge records the abandonment before ending`, () => {
-    const recorder = file === "feature.bpmn" ? "pr.record-feature-abandoned" : "pr.record-plan-abandoned";
+    const recorder = RECORDER[file];
     const [src] = into("EndLockAbandoned");
     const task = new RegExp(`<bpmn:serviceTask id="${src}"[^>]*>\\s*<bpmn:extensionElements>\\s*<zeebe:taskDefinition type="([^"]+)"`).exec(proc);
     assert.equal(task?.[1], recorder);

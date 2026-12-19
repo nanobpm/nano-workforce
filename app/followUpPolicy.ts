@@ -47,11 +47,17 @@ export async function freezeFollowUpPolicyOntoPr(data: DataLayer, subjectKey: st
 
 /** The re-seed's other half (issue #1259 review): record the previous run's PR + its parent settings
  *  before `pr_key` is nulled, so a raise-only PR (never enrolled in `pull_requests`) stays discoverable
- *  by the follow-up harvest and keeps its parent. Already-harvested PRs and existing rows are left alone. */
+ *  by the follow-up harvest and keeps its parent. Already-harvested PRs and existing rows are left alone.
+ *  Always bumps `feature_runs.restarts` (even with no PR), the PR-independent restart evidence. */
 export async function recordPriorRunPr(
   data: DataLayer,
   run: { feature_key: string; pr_key?: string | null; base_branch: string; converge?: number | null; auto_merge?: number | null },
 ): Promise<void> {
+  // Restart evidence first, independent of whether the replaced run had a PR or was harvested
+  // (PR #1546 review): a branch-only follow-up from a PR-less run must still be seen as ambiguous.
+  const runs = data.table("feature_runs", "feature_key");
+  const live = await runs.get(run.feature_key);
+  if (live) await runs.update(run.feature_key, { restarts: Number(live.restarts ?? 0) + 1 });
   const prKey = run.pr_key;
   if (!prKey || prKey.toLowerCase() === run.feature_key.toLowerCase()) return;
   if (await data.table("followup_harvests", "pr_key").get(prKey)) return;

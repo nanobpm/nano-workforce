@@ -90,6 +90,7 @@ const TOOL_STARTS: readonly ToolStartSpec[] = [
       autoResolveEscalations: opt("boolean"),
       customInstructions: opt("string"),
       agentSlaTimeout: opt("string"),
+      autoAcceptAfterRounds: opt("integer"),
     },
   },
   {
@@ -113,6 +114,7 @@ const TOOL_STARTS: readonly ToolStartSpec[] = [
       agentSlaTimeout: opt("string"),
       exclusive: opt("boolean"),
       probeTimeout: opt("string"),
+      autoAcceptAfterRounds: opt("integer"),
     },
   },
   {

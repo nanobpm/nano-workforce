@@ -16,13 +16,15 @@
 // downstream arm is the same one the live poller feeds. A bounded `mergeStallRounds` counter
 // (incremented by this task's output mapping, capped by `mergeStallMax`) stops the probe from
 // re-arming forever: once exhausted, `gw-merge-stall` routes to human escalation instead.
-import type { AppJobHandler } from "@nanobpm/urban";
+import type { AppJobHandler, DataLayer, EngineClient } from "@nanobpm/urban";
 import { isBehindBaseUpdatePending } from "../../app/behindBaseRemedy.ts";
 import { classifyMergeability, classifyPrLiveness, fetchPrState, outstandingRequiredChecks, type PrState } from "../../app/github.ts";
 import { DEFAULT_CHECKS_PENDING_TIMEOUT } from "../../app/mergeableWait.ts";
 import { replayableSkewRoute, routedRow } from "../../app/mergeGroupSkew.ts";
 import { loadMergeProtocolChecked, type MergeProtocol } from "../../app/mergeProtocol.ts";
+import { claimMergeWorkLock, commitMergeWork } from "../../app/repoLockStore.ts";
 import { isoDurationToMs } from "../../app/reviewWait.ts";
+import { mergeLaneDecisionForPr, parseTogglePending } from "../../app/service.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
 // Input typed off the model data envelope (`MergeStallProbeIn` in merge-loop.bpmn) — ADR 0040.
@@ -70,7 +72,17 @@ export interface StallProbeDeps {
   isUpdatePending: (repo: string, prNumber: number, headOid: string) => boolean;
   /** Wall clock (ms) — injectable so tests drive the pending-checks budget with a fake clock. */
   now: () => number;
+  /** Take back a parked repo-lock hold (issue #1316 review); false while it still waits. Optional so
+   *  GitHub-only tests need not stub it. */
+  reacquireLock?: (data: DataLayer, engine: EngineClient | null, prKey: string, processKey?: string | null) => Promise<boolean>;
+  /** Commit to merge work for a work verdict (issue #1364 review): re-checks stage, lane and lock under
+   *  the repo mutex and records the claim (`waiting_merge` → `merging`). False → keep waiting. Optional
+   *  so GitHub-only tests need not stub it. */
+  commitWork?: (data: DataLayer, engine: EngineClient | null, prKey: string, mergeState: string, processKey?: string | null) => Promise<boolean>;
 }
+
+/** Verdicts whose `gw-mergeable` arm runs merge work under the repo lock (merge, CI-fix, rebase). */
+const WORK_VERDICTS: ReadonlySet<string> = new Set(["ready", "blocked", "conflict"]);
 
 /** Per-head stall accounting carried across probes in process variables (issue #1215). */
 export interface StallAccount {
@@ -102,12 +114,21 @@ export function accountStall(a: {
   nowMs: number;
   /** The GitHub read failed: no head was observed, so the pending clock is preserved, not reset. */
   unreadable?: boolean;
+  /**
+   * A bounded external wait (e.g. waiting to take back a parked repo-lock hold) that must NOT spend
+   * the stall budget: the round count is carried unchanged (reset only on a head change), so the
+   * first real verdict after the wait still gets the full remediation budget.
+   */
+  budgetHold?: boolean;
 }): StallAccount {
   const headMoved = a.head !== null && a.head !== "" && a.head !== a.prevHead;
   const baseRounds = headMoved ? 0 : a.rounds;
   const stallHead = a.head !== null && a.head !== "" ? a.head : a.prevHead;
   const sinceRaw = headMoved ? null : a.prevPendingSince;
   const idle = { pendingHold: false, pendingTimedOut: false, pendingChecksList: "", pendingMinutes: 0 };
+  if (a.budgetHold === true) {
+    return { stallRoundsNext: baseRounds, stallHead, checksPendingSince: sinceRaw, ...idle };
+  }
   if (a.mergeState !== "waiting" || a.pendingNames.length === 0) {
     // An unreadable probe observed nothing — keep the pending clock so a transient read failure
     // can't grant a fresh pending budget (PR #1219 review).
@@ -135,6 +156,16 @@ const realDeps: StallProbeDeps = {
   readProtocol: (repo, token) => loadMergeProtocolChecked(repo, token),
   isUpdatePending: (repo, prNumber, headOid) => isBehindBaseUpdatePending(repo, prNumber, headOid),
   now: () => Date.now(),
+  reacquireLock: (data, engine, prKey, processKey) => claimMergeWorkLock(data, engine, prKey, undefined, processKey),
+  commitWork: (data, engine, prKey, mergeState, processKey) =>
+    commitMergeWork(
+      data,
+      engine,
+      prKey,
+      mergeState === "ready" ? async () => (await mergeLaneDecisionForPr(data, prKey))?.isHeld === true : undefined,
+      undefined,
+      processKey,
+    ),
 };
 
 export function makeHandler(deps: StallProbeDeps): AppJobHandler<In, Out> {
@@ -145,7 +176,13 @@ export function makeHandler(deps: StallProbeDeps): AppJobHandler<In, Out> {
   const max = typeof v.mergeStallMax === "number" ? v.mergeStallMax : 0;
   const prevHead = v.stallHead ?? null;
   const prevPendingSince = v.checksPendingSince ?? null;
-  const account = (head: string | null, mergeState: string, pendingNames: string[], unreadable = false): StallAccount =>
+  const account = (
+    head: string | null,
+    mergeState: string,
+    pendingNames: string[],
+    unreadable = false,
+    budgetHold = false,
+  ): StallAccount =>
     accountStall({
       rounds,
       max,
@@ -157,6 +194,7 @@ export function makeHandler(deps: StallProbeDeps): AppJobHandler<In, Out> {
       timeout: v.checksPendingTimeout ?? DEFAULT_CHECKS_PENDING_TIMEOUT,
       nowMs: deps.now(),
       unreadable,
+      budgetHold,
     });
   const token = process.env.GITHUB_TOKEN ?? "";
 
@@ -193,6 +231,16 @@ export function makeHandler(deps: StallProbeDeps): AppJobHandler<In, Out> {
     // from an earlier round must not survive into `gw-merge-stall`'s bypass-cap condition.
     return { mergeState: "ready", updatePending: false, failingChecks: 0, failingChecksList: "", reviewThreads: 0, pendingChecks: 0, ...account(st.headRefOid || null, "ready", []) };
   }
+  // LOCK GATE (issue #1316 review), mirroring the poller's: a PR resumed after a dependency-wait
+  // timeout may still have its shared repo-lock hold parked. Until it is taken back, every remediation
+  // arm (merge, fix-ci, rebase) is off limits, so surface `waiting`. `updatePending: true` keeps
+  // `gw-merge-stall` re-polling past the stall cap: waiting on another run's lock is a bounded, live
+  // wait, not "mergeability never settled". The wait also carries the stall round count unchanged
+  // (`budgetHold`), so a long lock wait can't exhaust `mergeStallMax` before the first real verdict.
+  if (deps.reacquireLock && !(await deps.reacquireLock(app.data, app.engine ?? null, job.variables.prKey, job.processInstanceKey == null ? null : String(job.processInstanceKey)))) {
+    app.log.info("merge-stall-probe: repo lock not yet taken back — deferring merge work", { prKey: job.variables.prKey });
+    return { mergeState: "waiting", updatePending: true, failingChecks: 0, failingChecksList: "", reviewThreads: -1, pendingChecks: 0, ...account(st.headRefOid || null, "waiting", [], false, true) };
+  }
   const protocol = await deps.readProtocol(repo, token).catch(() => null);
   let mergeState = classifyMergeability(st, protocol ?? undefined);
 
@@ -217,6 +265,28 @@ export function makeHandler(deps: StallProbeDeps): AppJobHandler<In, Out> {
     if (skewOverride !== null) mergeState = "blocked";
   }
 
+  // PR #1480 review: an app-owned draft toggle (fresh-head-run nudge) stranded in draft on THIS head
+  // reads as `draft`, which would escalate and move the row off `waiting_merge` — the only status whose
+  // poll restores the toggle. Defer it as `waiting` instead: the bounded re-poll still charges a stall
+  // round, so a draft that never restores (or is really a human hold) escalates once the budget is spent.
+  // A toggle deferral is charged as an ordinary stall round — never as a pending-CI wait (PR #1480
+  // review), or a required check that is absent would hold the budget until the CI timeout.
+  let toggleDeferred = false;
+  if (mergeState === "draft" && st.headRefOid) {
+    const rows = await Promise.resolve()
+      .then(() => app.data.table<{ pr_key: string; fresh_head_run_head: string | null }>("pull_requests", "pr_key").find({ pr_key: job.variables.prKey }))
+      .catch(() => []);
+    const marker = parseTogglePending(rows[0]?.fresh_head_run_head ?? null);
+    if (marker !== null && marker.head === st.headRefOid) {
+      app.log.info("merge-stall-probe: draft is a pending app-owned toggle — deferring escalation for its restore", {
+        prKey: job.variables.prKey,
+        head: st.headRefOid,
+      });
+      mergeState = "waiting";
+      toggleDeferred = true;
+    }
+  }
+
   let updatePending = false;
   if (mergeState === "blocked" && st.headRefOid && deps.isUpdatePending(repo, prNumber, st.headRefOid)) {
     updatePending = true;
@@ -225,6 +295,14 @@ export function makeHandler(deps: StallProbeDeps): AppJobHandler<In, Out> {
       head: st.headRefOid,
     });
     mergeState = "waiting";
+  }
+
+  // WORK CLAIM (issue #1364 review): a work verdict records its claim atomically with a final stage /
+  // lane / lock check, so the poller's lane parking can neither strip the hold from in-flight CI-fix /
+  // rebase nor be bypassed by a merge. A refused claim is a bounded lock/lane wait like the gate above.
+  if (WORK_VERDICTS.has(mergeState) && deps.commitWork && !(await deps.commitWork(app.data, app.engine ?? null, job.variables.prKey, mergeState, job.processInstanceKey == null ? null : String(job.processInstanceKey)))) {
+    app.log.info("merge-stall-probe: merge work not claimable (lane or lock wait) — deferring", { prKey: job.variables.prKey, mergeState });
+    return { mergeState: "waiting", updatePending: true, failingChecks: 0, failingChecksList: "", reviewThreads: -1, pendingChecks: 0, ...account(st.headRefOid || null, "waiting", [], false, true) };
   }
 
   app.log.info("merge-stall-probe: poller stalled — re-derived mergeability", {
@@ -256,7 +334,7 @@ export function makeHandler(deps: StallProbeDeps): AppJobHandler<In, Out> {
     ...account(
       st.headRefOid || null,
       mergeState,
-      updatePending ? [] : outstandingRequiredChecks(st, protocol ?? undefined),
+      updatePending || toggleDeferred ? [] : outstandingRequiredChecks(st, protocol ?? undefined),
       protocol === null,
     ),
   };

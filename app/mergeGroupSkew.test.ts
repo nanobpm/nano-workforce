@@ -219,7 +219,7 @@ test("cap: counted evictions accumulate per PR across retries with new heads (#1
 // Issue #1472: a whole-repo guard test (e.g. serialTx.test.ts flagging this PR's new `db.tx(`) names
 // none of the PR's files, yet the failure is the PR's own merge skew. Batch-mates being present is
 // absence of evidence, never innocence.
-const guard: MergeGroupFailure = { name: "typecheck + test (Node)", excerpt: "not ok 1 - app/serialTx.test.ts\n  direct db.tx( call outside serialTx" };
+const guard: MergeGroupFailure = { name: "typecheck + test (Node)", workflowId: "ci", excerpt: "not ok 1 - app/serialTx.test.ts\n  direct db.tx( call outside serialTx" };
 
 test("attribution: batch-mates present + a guard-test log naming none of our files is unattributed, not innocent (#1472)", () => {
   assertEquals(attributeFailure({ failures: [guard], prFiles: ["app/unmanagedPrs.ts"], otherPrFiles: [["app/y.ts"], ["docs/z.md"]] }), "unattributed");
@@ -245,8 +245,8 @@ function trialPorts(trial: "clean" | "suite-failed" | null, calls: string[][]) {
       fetchFailures: async () => ({ failures: [guard], group: `gh-readonly-queue/main/pr-1270-g${rows.length}` }),
       prFiles: async () => ["app/unmanagedPrs.ts"],
       otherPrFiles: async () => [["app/y.ts"]],
-      trialMergeAlone: async (checks: readonly string[]) => {
-        calls.push([...checks]);
+      trialMergeAlone: async (checks: readonly { name: string; workflowId: string | null }[], head: string) => {
+        calls.push([...checks.map((c) => `${c.name}@${c.workflowId}`), head]);
         return trial;
       },
       insert: async (r: { outcome: string; method: string; detail: string }) => {
@@ -264,7 +264,7 @@ test("recordMergeGroupEviction: the 1270 case — trial merge fails alone → cu
   assertEquals([first?.record.attribution, first?.decision], ["culprit", "transient"]);
   assertEquals((await recordMergeGroupEviction(ports, st, null))?.decision, "skew");
   assertEquals(pendingSkewRoute(rows, HEAD)?.checks, ["typecheck + test (Node)"]);
-  assertEquals(calls[0], ["typecheck + test (Node)"]);
+  assertEquals(calls[0], ["typecheck + test (Node)@ci", HEAD]);
 });
 
 test("recordMergeGroupEviction: trial merge passes alone → innocent (#1472)", async () => {

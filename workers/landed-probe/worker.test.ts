@@ -3,7 +3,8 @@ import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import type { PrState } from "../../app/github.ts";
 import type { IssueComment } from "../../app/issuePrLink.ts";
-import { probeLanded as probe } from "./worker.ts";
+import { NO_ENTRY_EVICTED_OUTCOME } from "../../app/service.ts";
+import { probeLanded as probe, recoveryBudget } from "./worker.ts";
 
 const noComments = async () => [];
 const probeLanded = async (...a: [string, number, string, Parameters<typeof probe>[3]]) =>
@@ -127,4 +128,97 @@ test("landed-probe: a timer-won non-conflict eviction is recorded through the ca
     throw new Error("x");
   };
   assertEquals((await probe("a/b", 1, "", fake(dropped), noComments, 0, boom)).landedVerdict, "evicted");
+});
+
+test("an unexplained confirmed queue absence charges the shared recovery budget, then escalates once spent (#1474 review)", async () => {
+  const charges: string[] = [];
+  let spent = false;
+  const budget = { chargedByThisJob: async () => false, exhausted: async () => spent, charge: async (d: string) => void charges.push(d) };
+  const absent = fake({ ...base, mergeQueueEntry: false });
+  const first = await probe("a/b", 1, "", absent, noComments, 0, async () => null, budget);
+  assertEquals(first.landedVerdict, "evicted");
+  assertEquals(charges.length, 1);
+  spent = true;
+  const second = await probe("a/b", 1, "", absent, noComments, 0, async () => null, budget);
+  assertEquals(second.landedVerdict, "waiting");
+  assertEquals(charges.length, 1);
+  // A classified merge-group failure is explained: it re-arms without touching the budget.
+  const explained = await probe("a/b", 1, "", absent, noComments, 0, async () => ({ decision: "skew" }), budget);
+  assertEquals(explained.landedVerdict, "evicted");
+  assertEquals(charges.length, 1);
+});
+
+test("a failed recovery-budget charge never re-arms an unexplained absence (#1474 closer look)", async () => {
+  const budget = {
+    chargedByThisJob: async () => false,
+    exhausted: async () => false,
+    charge: async () => {
+      throw new Error("write failed");
+    },
+  };
+  const absent = fake({ ...base, mergeQueueEntry: false });
+  let verdict: string | null = null;
+  let threw = false;
+  try {
+    verdict = (await probe("a/b", 1, "", absent, noComments, 0, async () => null, budget)).landedVerdict;
+  } catch {
+    threw = true;
+  }
+  assertEquals(threw, true);
+  assertEquals(verdict, null);
+});
+
+test("an unreadable recovery history fails the probe instead of charging again (#1474 review)", async () => {
+  const charges: string[] = [];
+  const budget = {
+    chargedByThisJob: async (): Promise<boolean> => {
+      throw new Error("read failed");
+    },
+    exhausted: async () => false,
+    charge: async (d: string) => void charges.push(d),
+  };
+  const absent = fake({ ...base, mergeQueueEntry: false });
+  let threw = false;
+  try {
+    await probe("a/b", 1, "", absent, noComments, 0, async () => null, budget);
+  } catch {
+    threw = true;
+  }
+  assertEquals(threw, true);
+  assertEquals(charges.length, 0);
+});
+
+test("a redelivered landed probe replays its own recorded recovery instead of escalating (#1474 review)", async () => {
+  const rows: Record<string, unknown>[] = [
+    { id: 1, pr_key: "a/b#1", outcome: NO_ENTRY_EVICTED_OUTCOME, detail: "[job 7] earlier" },
+    { id: 2, pr_key: "a/b#1", outcome: NO_ENTRY_EVICTED_OUTCOME, detail: "[job 8] earlier" },
+  ];
+  const merges = {
+    find: async () => rows,
+    insert: async (r: Record<string, unknown>) => void rows.push({ id: rows.length + 1, ...r }),
+  };
+  const absent = fake({ ...base, mergeQueueEntry: false });
+  const first = await probe("a/b", 1, "", absent, noComments, 0, async () => null, recoveryBudget(merges, "a/b#1", "9"));
+  assertEquals(first.landedVerdict, "evicted");
+  assertEquals(rows.length, 3);
+  // Completion failed: the same job (jobKey 9) is redelivered and must replay, not escalate.
+  const retry = await probe("a/b", 1, "", absent, noComments, 0, async () => null, recoveryBudget(merges, "a/b#1", "9"));
+  assertEquals(retry.landedVerdict, "evicted");
+  assertEquals(rows.length, 3);
+  // A DIFFERENT job sees the budget spent and escalates.
+  const other = await probe("a/b", 1, "", absent, noComments, 0, async () => null, recoveryBudget(merges, "a/b#1", "10"));
+  assertEquals(other.landedVerdict, "waiting");
+});
+
+test("a redelivery whose queue membership reads indeterminate replays its recorded recovery (#1474 review)", async () => {
+  const charges: string[] = [];
+  const budget = { chargedByThisJob: async () => true, exhausted: async () => true, charge: async (d: string) => void charges.push(d) };
+  const unknown = fake({ ...base, mergeQueueEntry: null });
+  assertEquals((await probe("a/b", 1, "", unknown, noComments, 0, async () => null, budget)).landedVerdict, "evicted");
+  assertEquals(charges.length, 0);
+  // Not charged by this job: indeterminate membership stays "waiting" as before.
+  const fresh = { ...budget, chargedByThisJob: async () => false };
+  assertEquals((await probe("a/b", 1, "", unknown, noComments, 0, async () => null, fresh)).landedVerdict, "waiting");
+  // Terminal overrides win over the replay.
+  assertEquals((await probe("a/b", 1, "", fake({ ...base, mergeQueueEntry: null, merged: true }), noComments, 0, async () => null, budget)).landedVerdict, "landed");
 });
