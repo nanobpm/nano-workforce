@@ -11,6 +11,7 @@ import { _clearMergeProtocolCache } from "../../app/mergeProtocol.ts";
 import { reviewHeadToken } from "../../app/reviewWait.ts";
 import { noopLog } from "../../test/log.ts";
 import { withDependencyLock } from "../../app/service.ts";
+import { githubCancelSignal } from "../../app/githubTransient.ts";
 import handler, { makeHandler, readBackstopWithRetry, phaseCappedTimeoutMs, productionCarry } from "./worker.ts";
 
 function fakeApp() {
@@ -1734,6 +1735,29 @@ test("#901: a refused merge re-reads checks AFTER the refusal and reports the at
     assertEquals(out.blockedByChecks, true);
     assertEquals(out.attemptFailingChecks, 2);
     assertEquals(out.attemptFailingChecksList, "rustfmt\nlint");
+  });
+});
+
+test("#901: a timed-out post-refusal check read is CANCELLED, not left running past the lock", async () => {
+  await withGithub(refusingRoutes, async () => {
+    const { app } = fakeApp();
+    let aborted = false;
+    const h = makeHandler({
+      readReview: async () => ({ body: "lgtm", commitId: "reviewedhead" }),
+      readHeadSha: async () => "reviewedhead",
+      holdReadBudgetMs: 20,
+      readPrState: () =>
+        new Promise<any>((_, reject) => {
+          const signal = githubCancelSignal();
+          signal?.addEventListener("abort", () => {
+            aborted = true;
+            reject(new Error("aborted"));
+          });
+        }),
+    });
+    const out = (await h(job901, app)) as Record<string, unknown>;
+    assertEquals(out.blockedByChecks, false);
+    assertEquals(aborted, true);
   });
 });
 

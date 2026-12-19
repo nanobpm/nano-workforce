@@ -1138,7 +1138,9 @@ export function makeHandler(deps: {
         mergeStatus: "blocked",
         status: "blocked",
         ...landTimeFailingChecks(
-          checksRefusal ? await boundedRead(() => readPrState(repo, prNumber), holdBudgetMs) : null,
+          checksRefusal
+            ? await boundedRead((signal) => withGithubCancel(signal, () => readPrState(repo, prNumber)), holdBudgetMs)
+            : null,
           verifiedHead,
         ),
         question:
