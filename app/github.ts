@@ -3597,6 +3597,12 @@ export function nwfDraftToggleCount(body: string | null | undefined): number | n
   return m ? Number(m[1]) : null;
 }
 
+/** Pure: `gh pr ready --undo` refused because the PR is already a draft (a definite no-op). */
+export function isAlreadyDraftRefusal(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /already\s+"?in draft"?|already\s+(a\s+)?draft/i.test(msg);
+}
+
 /** Non-destructive draft→ready toggle (fires `ready_for_review`). Never closes the PR. */
 async function toggleDraft(
   run: (a: string[]) => Promise<string>,
@@ -3614,7 +3620,11 @@ async function toggleDraft(
   if (before === null) return "failed";
   try {
     await run(["pr", "ready", n, "--undo", "--repo", repo]);
-  } catch {
+  } catch (err) {
+    // PR #1307 review: a DEFINITE "already in draft" refusal proves our convert did not land — any
+    // transition since the baseline is a human's (an operator drafted the PR meanwhile). Never claim
+    // it or mark ready. Only an uncertain failure (timeout / lost response) falls through below.
+    if (isAlreadyDraftRefusal(err)) return "failed";
     undone = false;
   }
   // PR #1307 review: record ownership of the convert BEFORE restoring ready, so whatever happens to

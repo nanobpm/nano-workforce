@@ -310,3 +310,25 @@ test("toggle nudge: a human transition racing our convert (count moved by >1) ne
   assert.equal(count(f.calls, "ready"), 0);
   assert.equal(f.edited, null);
 });
+
+// PR #1307 review (3): an operator drafts the PR between the baseline read and `--undo`. The count
+// moves by exactly one (the HUMAN's convert) and `--undo` is definitively refused as already-draft.
+// That refusal proves the transition is not ours: never claim it, never mark ready.
+test("toggle nudge: a definite already-draft --undo refusal never claims the human's single transition", async () => {
+  const f = toggleFake({ undoLands: false, readyFails: false });
+  const inner = f.deps.run;
+  let humanDrafted = false;
+  f.deps.run = async (args) => {
+    if (args.includes("--undo")) {
+      humanDrafted = true;
+      f.calls.push("undo");
+      throw new Error('Pull request nanobpm/nano-workforce#7 is already "in draft"');
+    }
+    const out = await inner?.(args);
+    if (humanDrafted && args[0] === "api") return `${Number(out) + 1}\n`;
+    return out ?? "";
+  };
+  assert.equal(await ensureFreshHeadRun("o/r", 7, "toggle", f.deps), "failed");
+  assert.equal(count(f.calls, "ready"), 0, "the human draft hold is never lifted");
+  assert.equal(f.edited, null, "the human's convert is never recorded as nwf-owned");
+});
