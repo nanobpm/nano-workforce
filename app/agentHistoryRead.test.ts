@@ -1,0 +1,146 @@
+import { test } from "node:test";
+import { assert, assertEquals, assertRejects } from "#test-assert";
+import { mapBounded, type ReadPage, readAgentHistory, readBudget, readPaged } from "./agentHistoryRead.ts";
+
+interface Item {
+  id: string;
+  ts: string;
+  status?: string;
+}
+
+/** A scripted paged source: `pages[i]` is served for cursor `i` (undefined = 0). */
+function scripted(pages: Item[][], failAt: Set<number> = new Set()) {
+  const calls: (string | undefined)[] = [];
+  const fetchPage = async (after: string | undefined): Promise<ReadPage<Item>> => {
+    calls.push(after);
+    const i = after === undefined ? 0 : Number(after);
+    if (failAt.has(i)) {
+      failAt.delete(i);
+      throw new Error("transient");
+    }
+    return { items: pages[i] ?? [], page: { endCursor: i + 1 < pages.length ? String(i + 1) : null } };
+  };
+  return { fetchPage, calls };
+}
+
+const it = (id: string, ts = "2026-01-01T00:00:00.000Z", status = "COMMITTED"): Item => ({ id, ts, status });
+const big = () => readBudget({ bytes: 1 << 20 });
+
+test("duplicate pages are de-duplicated by stable key", async () => {
+  const { fetchPage } = scripted([[it("a"), it("b")], [it("a"), it("b")], [it("c")]]);
+  const r = await readPaged({ fetchPage, key: (x) => x.id, budget: big() });
+  assertEquals(r.stop, "complete");
+  assertEquals(r.resumeAfter, null);
+  assertEquals(
+    r.items.map((x) => x.id),
+    ["a", "b", "c"],
+  );
+});
+
+test("budget exhausted mid-page yields a partial read with a safe resume point", async () => {
+  const pages = [[it("a"), it("b")], [it("c"), it("d")], [it("e")]];
+  const one = Buffer.byteLength(JSON.stringify(it("a")), "utf8");
+  const budget = readBudget({ bytes: one * 3 });
+  const src = scripted(pages);
+  const first = await readPaged({ fetchPage: src.fetchPage, key: (x) => x.id, budget });
+  assertEquals(first.stop, "budget");
+  assert(budget.exhausted);
+  assertEquals(
+    first.items.map((x) => x.id),
+    ["a", "b", "c"],
+  );
+  assertEquals(first.resumeAfter, "1", "resumes at the start of the partially-read page");
+  const second = await readPaged({
+    fetchPage: src.fetchPage,
+    key: (x) => x.id,
+    budget: big(),
+    startAfter: first.resumeAfter ?? undefined,
+    seen: new Set(first.items.map((x) => x.id)),
+  });
+  assertEquals(second.stop, "complete");
+  assertEquals(
+    second.items.map((x) => x.id),
+    ["d", "e"],
+    "nothing skipped, nothing doubled",
+  );
+});
+
+test("page budget stops before fetching past the ceiling", async () => {
+  const src = scripted([[it("a")], [it("b")], [it("c")]]);
+  const r = await readPaged({ fetchPage: src.fetchPage, key: (x) => x.id, budget: readBudget({ bytes: 1 << 20, pages: 2 }) });
+  assertEquals(r.stop, "budget");
+  assertEquals(r.pages, 2);
+  assertEquals(r.resumeAfter, "2");
+});
+
+test("transient read failure: throws by default, or returns a resumable partial read", async () => {
+  await assertRejects(() => readPaged({ fetchPage: scripted([[it("a")], [it("b")]], new Set([1])).fetchPage, key: (x) => x.id, budget: big() }));
+  const src = scripted([[it("a")], [it("b")]], new Set([1]));
+  const r = await readPaged({ fetchPage: src.fetchPage, key: (x) => x.id, budget: big(), captureErrors: true });
+  assertEquals(r.stop, "error");
+  assert(r.error instanceof Error);
+  assertEquals(
+    r.items.map((x) => x.id),
+    ["a"],
+  );
+  assertEquals(r.resumeAfter, "1");
+  const resumed = await readPaged({ fetchPage: src.fetchPage, key: (x) => x.id, budget: big(), startAfter: "1" });
+  assertEquals(
+    resumed.items.map((x) => x.id),
+    ["b"],
+  );
+});
+
+test("records with equal timestamps are all kept (key, not timestamp, is identity)", async () => {
+  const ts = "2026-01-01T00:00:00.000Z";
+  const { fetchPage } = scripted([[it("a", ts), it("b", ts)], [it("c", ts)]]);
+  const r = await readPaged({ fetchPage, key: (x) => x.id, budget: big() });
+  assertEquals(r.items.length, 3);
+});
+
+test("status transition on reread: replace keeps the newer copy, keep-first the original", async () => {
+  const pages = [[it("a", undefined, "PENDING")], [it("a", undefined, "COMMITTED")]];
+  const replaced = await readPaged({ fetchPage: scripted(pages).fetchPage, key: (x) => x.id, budget: big(), onDuplicate: "replace" });
+  assertEquals(replaced.items.length, 1);
+  assertEquals(replaced.items[0]?.status, "COMMITTED");
+  const kept = await readPaged({ fetchPage: scripted(pages).fetchPage, key: (x) => x.id, budget: big() });
+  assertEquals(kept.items[0]?.status, "PENDING");
+});
+
+test("classify stop ends the read after the current page", async () => {
+  const src = scripted([[it("a"), it("x"), it("b")], [it("c")]]);
+  const r = await readPaged({ fetchPage: src.fetchPage, key: (x) => x.id, budget: big(), classify: (x) => (x.id === "x" ? "stop" : "keep") });
+  assertEquals(r.stop, "complete");
+  assertEquals(
+    r.items.map((x) => x.id),
+    ["a", "b"],
+  );
+  assertEquals(src.calls.length, 1);
+});
+
+test("readAgentHistory requests PENDING, DISCARDED and COMMITTED explicitly", async () => {
+  const seenFilters: unknown[] = [];
+  const engine = {
+    searchAgentInstanceHistoryPage: async (_k: string, q?: { filter?: unknown }) => {
+      seenFilters.push(q?.filter);
+      return { items: [], page: { totalItems: 0, hasMoreTotalItems: false, startCursor: null, endCursor: null } };
+    },
+  };
+  const r = await readAgentHistory(engine, "A1", { budget: big() });
+  assertEquals(r.stop, "complete");
+  assertEquals(seenFilters, [{ commitStatus: { $in: ["PENDING", "DISCARDED", "COMMITTED"] } }]);
+});
+
+test("mapBounded caps concurrency and preserves order", async () => {
+  let inFlight = 0;
+  let peak = 0;
+  const out = await mapBounded([5, 1, 4, 2, 3], 2, async (n) => {
+    inFlight += 1;
+    peak = Math.max(peak, inFlight);
+    await new Promise((r) => setTimeout(r, n));
+    inFlight -= 1;
+    return n * 10;
+  });
+  assertEquals(out, [50, 10, 40, 20, 30]);
+  assertEquals(peak, 2);
+});
