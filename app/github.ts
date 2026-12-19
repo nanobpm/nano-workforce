@@ -2367,6 +2367,7 @@ export async function prStateFromSnapshot(
     presentCheckNames: allCheckNames(rollup),
     pendingCheckNames: pendingCheckNames(rollup),
     checkGateConclusions: checkGateConclusions(rollup),
+    checkGateApps: checkGateApps(rollup),
     isDraft: snap.isDraft,
     headRefOid: snap.headRefOid,
     mergeQueueEntry,

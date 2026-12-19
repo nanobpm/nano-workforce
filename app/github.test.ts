@@ -2145,3 +2145,21 @@ test("fetchMergeGroupFailures pages past 100 unrelated runs and counts timed_out
   assert(urls[0].includes("created=%3E%3D2026-01-01T00%3A00%3A00.000Z"), "bounded to the enqueue time");
   assertEquals(isMergeGroupFailureConclusion("cancelled"), false);
 });
+
+test("PR #1396: the snapshot path (parseSnapshot → prStateFromSnapshot) carries app ids into checkGateApps", async () => {
+  const { githubRequiredChecksVerdict, prStateFromSnapshot } = await import("./github.ts");
+  const { parseSnapshot, PR_SNAPSHOT_FIELDS } = await import("./prSnapshot.ts");
+  assertStringIncludes(PR_SNAPSHOT_FIELDS, "app{databaseId}");
+  const run = (conclusion: string, completedAt: string, app: number) => ({
+    __typename: "CheckRun", databaseId: app, name: "build", status: "COMPLETED", conclusion, completedAt, checkSuite: { app: { databaseId: app }, workflowRun: null },
+  });
+  const pr = {
+    number: 1, state: "OPEN", mergedAt: null, isDraft: false, headRefOid: "abc", baseRefName: "main", mergeStateStatus: "UNSTABLE",
+    commits: { nodes: [{ commit: { statusCheckRollup: { contexts: { pageInfo: { hasNextPage: false }, nodes: [run("FAILURE", "2026-01-01T00:00:00Z", 123), run("SUCCESS", "2026-01-01T01:00:00Z", 999)] } } } }] },
+  };
+  const snap = parseSnapshot("o/r", 1, pr, Date.now());
+  const s = await prStateFromSnapshot(snap, "t");
+  assert(s !== null);
+  assertEquals(s.checkGateApps?.build?.slice().sort(), [123, 999]);
+  assertEquals(githubRequiredChecksVerdict(s, [{ name: "build", appId: 123 }]), "blocked");
+});
