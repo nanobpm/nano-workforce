@@ -193,13 +193,26 @@ test("boot-time registrations defer activation to ONE final drain; later registr
 // Tests that assert on the migration ledger itself need a real migrating boot.
 const MIGRATING_BOOT_ALLOWED = new Set(["e2e/retire-escalation-subsystem.e2e.ts"]);
 
+// Matches a direct `bootTestApp` import from the testkit, single- or multi-line.
+function importsBootTestApp(source: string): boolean {
+  return /import\s*(?:type\s*)?\{[^}]*\bbootTestApp\b[^}]*\}\s*from\s*["']@nanobpm\/urban-testkit["']/.test(source);
+}
+
+test("importsBootTestApp catches single- and multi-line imports", () => {
+  assertEquals(importsBootTestApp('import { bootTestApp } from "@nanobpm/urban-testkit";'), true);
+  assertEquals(importsBootTestApp('import {\n  WasmEngineClient,\n  bootTestApp,\n} from "@nanobpm/urban-testkit";'), true);
+  assertEquals(importsBootTestApp("import { bootTestApp } from '@nanobpm/urban-testkit';"), true);
+  assertEquals(importsBootTestApp('import { bootPreMigrated } from "#test-boot";'), false);
+});
+
 test("tests boot through bootPreMigrated, never bootTestApp directly (#1468)", () => {
-  const res = spawnSync("git", ["grep", "-l", "-E", "\\bbootTestApp\\b[^;]*from \"@nanobpm/urban-testkit\"", "--", "*.ts"], {
+  const res = spawnSync("git", ["grep", "-l", "-w", "bootTestApp", "--", "*.ts"], {
     cwd: APP_ROOT,
     encoding: "utf8",
   });
   const offenders = res.stdout
     .split("\n")
-    .filter((f) => f !== "" && !f.startsWith("test/bootApp") && !MIGRATING_BOOT_ALLOWED.has(f));
+    .filter((f) => f !== "" && !f.startsWith("test/bootApp") && !MIGRATING_BOOT_ALLOWED.has(f))
+    .filter((f) => importsBootTestApp(readFileSync(join(APP_ROOT, f), "utf8")));
   assertEquals(offenders, [], "boot via `bootPreMigrated` from #test-boot so boots stay cheap");
 });
