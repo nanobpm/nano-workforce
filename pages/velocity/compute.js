@@ -162,7 +162,10 @@ export function renderCompute(s, b, opts = {}) {
       : `<p class="muted coverage">${esc(`${t.measured ?? 0} of ${t.commands} command(s) measured (${pct(t.coverage)}). ${unmeasured} unmeasured command(s) are excluded from CPU and RSS figures — unmeasured is unknown, not zero. RSS is each command's own peak, not host memory use.`)}</p>`;
   const health = `<p class="compute-freshness ${fresh.state === "fresh" ? "muted" : "err"}" role="status" data-state="${esc(fresh.state)}">${esc(fresh.text)}</p>`;
   const series = s?.series ?? [];
-  const hasMeasured = series.some((p) => isNum(p.cpuSeconds));
+  // One predicate for "this hour has measured compute": the API emits `cpuSeconds: 0` for an
+  // empty hour, so a numeric value alone is not evidence of measurement.
+  const measuredHour = (p) => Boolean(p) && isNum(p.cpuSeconds) && (p.measured ?? 0) > 0;
+  const hasMeasured = series.some(measuredHour);
   let chart;
   if (!series.length || !hasMeasured) {
     chart = `<p class="muted">No measured compute for this range yet.</p>`;
@@ -170,7 +173,7 @@ export function renderCompute(s, b, opts = {}) {
     const axis = continuousHours(series);
     const labels = axis.times.map((x) => hourLabel(x, since));
     // An hour with no measured command is a gap, not zero spend.
-    const values = axis.rows.map((p) => (p && isNum(p.cpuSeconds) && (p.measured ?? 0) > 0 ? p.cpuSeconds : null));
+    const values = axis.rows.map((p) => (measuredHour(p) ? p.cpuSeconds : null));
     chart = `<section class="capacity-chart"><h3>CPU seconds per hour</h3>${renderLineChartSvg(
       labels,
       [{ name: "CPU s", values, title: (i, v) => `${axis.times[i]}: ${v} CPU s over ${axis.rows[i]?.measured ?? 0} measured of ${axis.rows[i]?.commands ?? 0} command(s)` }],

@@ -126,6 +126,18 @@ test("zero coverage: commands exist but none measured — figures are unknown, n
   assert(html.includes("No measured compute"));
 });
 
+test("API-shaped empty hours (cpuSeconds: 0, measured: 0) render the no-measured state, not a blank chart", () => {
+  const emptyHour = (t: string, commands: number) => ({ t, commands, measured: 0, cpuSeconds: 0, wallSeconds: 0, maxRssBytes: null });
+  for (const [totals, series] of [
+    [metrics({ commands: 0, measured: 0, coverage: null, cpuSeconds: 0, p95RssBytes: null, cpuSecondsPerCommand: null }), [emptyHour("2026-12-15T10:00:00.000Z", 0), emptyHour("2026-12-15T11:00:00.000Z", 0)]],
+    [metrics({ measured: 0, coverage: 0, cpuSeconds: null, cpuSecondsPerCommand: null, p95RssBytes: null }), [emptyHour("2026-12-15T10:00:00.000Z", 0), { t: "2026-12-15T11:00:00.000Z", commands: 3, measured: 0, cpuSeconds: null, wallSeconds: null, maxRssBytes: null }]],
+  ] as const) {
+    const html = renderCompute(summary({ totals, series: [...series] }), breakdown());
+    assert(html.includes("No measured compute for this range yet."));
+    assert(!html.includes("capacity-chart"), "no blank chart");
+  }
+});
+
 test("stale / partial / error / never-run collection health is explicit and distinct from coverage", () => {
   assertEquals(freshness(health({ lagMs: 2 * 3_600_000 })).state, "stale");
   assertEquals(freshness(health({ lagMs: null })).state, "stale");
