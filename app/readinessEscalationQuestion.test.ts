@@ -168,14 +168,23 @@ test("readinessWaitLabel: workflow-qualified check names (`CI / build`) are kept
 
 test("readinessWaitLabel: an http target is parsed as a URL; credentials, query and fragment never shown", () => {
   const ok = readinessWaitLabel([{ kind: "http", target: "https://user:pw@example.com/health?token=s3cr3t#frag" }]) ?? "";
-  assert.equal(ok, "waiting on https://example.com");
+  assert.equal(ok, "waiting on https://example.com (probe #1)");
   const pathSecret = readinessWaitLabel([{ kind: "http", target: "https://example.com/hooks/s3cr3tpath/health" }]) ?? "";
-  assert.equal(pathSecret, "waiting on https://example.com", "a path segment (may carry a credential) is never shown");
+  assert.equal(pathSecret, "waiting on https://example.com (probe #1)", "a path segment (may carry a credential) is never shown");
   for (const target of ["example.com/x?token=s3cr3t", "ftp://user:pw@example.com/x", "user:pw@example.com"]) {
     const l = readinessWaitLabel([{ kind: "http", target }]) ?? "";
     assert.ok(!l.includes("s3cr3t") && !l.includes("pw"), l);
-    assert.equal(l, "waiting on <redacted>");
+    assert.equal(l, "waiting on <redacted> (probe #1)");
   }
+});
+
+test("readinessWaitLabel: two http probes on one origin are distinguished by position and expected status", () => {
+  const l = readinessWaitLabel([
+    { kind: "http", target: "https://example.com/a/secret1" },
+    { kind: "http", target: "https://example.com/b/secret2", match: { status: 204 } },
+    { kind: "http", target: "https://example.com/c", match: { status: "x" } },
+  ]);
+  assert.equal(l, "waiting on https://example.com (probe #1), https://example.com (probe #2, status 204), https://example.com (probe #3)");
 });
 
 test("readinessWaitLabel: two npm probes on one tag requiring different exact versions differ", () => {

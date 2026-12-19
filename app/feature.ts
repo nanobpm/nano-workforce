@@ -170,10 +170,13 @@ export function readinessWaitLabel(
 ): string | null {
   if (!Array.isArray(probes) || probes.length === 0) return null;
   const parts: string[] = [];
-  for (const p of probes) {
+  for (const [i, p] of probes.entries()) {
     const [shown] = blockedOnOf([p]) ?? [];
     if (shown === undefined) continue;
-    const base = httpTargetForDisplay(p) ?? shown;
+    const http = httpTargetForDisplay(p);
+    // An http target shows only its origin, so two probes on one origin would read identically: name the
+    // probe by its 1-based position in the configured list and its expected status (paths stay redacted).
+    const base = http === null ? shown : `${http} (probe #${i + 1}${httpStatusDetail(p)})`;
     parts.push(base + capabilityDetail(p) + checkNameDetail(p) + npmVersionDetail(p) + prConditionDetail(p) + issueConditionDetail(p));
   }
   if (parts.length === 0) return null;
@@ -197,6 +200,15 @@ function httpTargetForDisplay(p: unknown): string | null {
   } catch {
     return "<redacted>";
   }
+}
+
+/** An `http` probe's configured `match.status` as `, status N` when it is an integer HTTP status code. */
+function httpStatusDetail(p: unknown): string {
+  if (typeof p !== "object" || p === null) return "";
+  const match: unknown = Reflect.get(p, "match");
+  if (typeof match !== "object" || match === null) return "";
+  const status: unknown = Reflect.get(match, "status");
+  return typeof status === "number" && Number.isInteger(status) && status >= 100 && status <= 599 ? `, status ${status}` : "";
 }
 
 /** A display-safe exact version (semver-ish: digits, dots, prerelease/build words), bounded length. */
