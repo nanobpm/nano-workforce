@@ -39,7 +39,13 @@ function memData(): { data: DataLayer; stores: Record<string, any[]> } {
   const data = {
     table: (n: string, pk?: string) => tbl(n, pk),
     open: () => ({
-      query: async () => [],
+      // The repo-lock reacquire fence (issue #1364 review) re-reads the row's stage + owner by pr_key.
+      query: async (sql: string, params: any[] = []) =>
+        sql.includes(`SELECT "status", "process_key" FROM "pull_requests" WHERE "pr_key" = ?`)
+          ? (stores["pull_requests"] ?? [])
+              .filter((r) => r.pr_key === params[0])
+              .map((r) => ({ status: r.status, process_key: r.process_key }))
+          : [],
       exec: async (sql: string, params: any[] = []) => {
         if (sql.includes("SET process_key = ?") && sql.includes("COALESCE(CAST(process_key AS TEXT), '') = ?")) {
           let changed = 0;
