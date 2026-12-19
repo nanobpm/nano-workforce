@@ -249,6 +249,14 @@ export const ENV_CONTRACTS = {
       "Opt-in per-repo auto-adopt policy for unmanaged open PRs (issue #1223): `owner/repo=bot,orphaned;owner/other=orphaned` (classes: bot | orphaned | external). The orphan scan starts a convergence loop for each matching non-draft PR — bot PRs auto-merge for patch/minor and converge-only for majors; others use the default merge policy. Empty/unset = off (operators adopt by hand).",
     default: "",
   },
+  NANO_CONFLICT_STRATEGY: {
+    category: "env",
+    name: "NANO_CONFLICT_STRATEGY",
+    owner: "app/conflictStrategy.ts",
+    semantics:
+      "Per-repo conflict strategy (issue #1537): `owner/repo=merge;owner/other=rebase`. How the branch-updating agents (merge-loop rebase, fix-ci, review round) bring a PR up to date with its base: `merge` merges the base in and pushes normally (no force-push); `rebase` rebases in place and force-pushes with lease. Overrides the built-in seed (camunda/camunda=rebase); a repo with neither uses `rebase` when its base branch requires linear history, else `merge`.",
+    default: "",
+  },
   NANO_TRIAGE_REPLY_TIMEOUT: {
     category: "env",
     name: "NANO_TRIAGE_REPLY_TIMEOUT",

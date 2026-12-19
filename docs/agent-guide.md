@@ -362,6 +362,26 @@ The merge-stage statuses only ever appear when the run's merge policy is effecti
 (`blockedBy: "env"`) and "waiting for human approval" (`blockedBy: "human-approval"`) from
 "converge-only" (`requested: false`).
 
+### Conflict strategy: merge or rebase (per repo)
+
+When a PR conflicts with or lags its base, the agent that updates the branch — the merge loop's
+`senior:rebase`, and `senior:fix-ci` / the review round when they bring the branch up to date —
+follows ONE per-repo **conflict strategy** (`app/conflictStrategy.ts`). The app resolves it when
+the convergence / merge loop starts, seeds it as `conflictStrategy`, and appends a
+"Conflict strategy (authoritative)" section to the agent's prompt; the agent never chooses it.
+
+- **`merge`** (default): with no conflict, GitHub's update-branch (`PUT /pulls/{n}/update-branch`,
+  pinned to `expected_head_sha`); with a conflict, `git merge origin/<base>` on the work branch,
+  resolve once, run the affected tests, push normally. **Never force-pushes**, so review threads and
+  head-bound markers on earlier commits stay valid.
+- **`rebase`**: rebase in place on the work branch (never a scratch branch or detached HEAD) and
+  push with `--force-with-lease` — for repos that forbid merge commits in PR history.
+
+Resolution order: the operator setting `NANO_CONFLICT_STRATEGY` (`owner/repo=merge;owner/other=rebase`)
+→ the built-in seed (`camunda/camunda` = `rebase`: it forbids merge commits but has no detectable
+rule) → **detection**: `rebase` when the base branch's rules (rulesets) or classic protection include
+`required_linear_history` → otherwise `merge`. A failed detection read falls back to `merge`.
+
 ### Overlap units: areas and edit-anywhere files
 
 In-flight PRs of one repo that change the same thing are serialised (`waiting_deps`, the

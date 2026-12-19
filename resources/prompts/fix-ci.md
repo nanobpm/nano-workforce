@@ -84,6 +84,10 @@ all required checks pass); better, push your fix and let the convergence loop ow
    warm-up pays the upstream reactor-compile tax inline and can block for many
    minutes.
 5. Commit (sign off with `-s` if the repo enforces DCO) and push to the branch.
+   If the fix needs the branch brought up to date with its base, follow the repo's
+   **conflict strategy** in the appended "## Conflict strategy (authoritative)" section
+   (`merge`: merge the base in and push normally, never force-push; `rebase`: rebase in
+   place and push with `--force-with-lease`). Never choose the strategy yourself.
 6. **Make CI re-validate your fix.** Some repos deliberately run CI only when a
    PR is *opened* (to keep review cheap), so a follow-up push does **not**
    re-run the checks — your fix would sit unverified and the merge would stay

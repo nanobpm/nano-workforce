@@ -47,6 +47,7 @@ import {
 import { type CapacityJob, deriveCapacityState, isAgentJobType, recordCapacitySamples, rollupCapacity } from "./capacity.ts";
 import { afterAssessmentRelease, type CloserLookState, isSameAssessmentWait, NEW_HEAD_TRIGGER, ownedAssessmentWait, readCloserLook, retireAssessmentWait, sameHead, writeCloserLook } from "./closerLook.ts";
 import { loadStewardGrants } from "./closerLookSteward.ts";
+import { type ConflictStrategy, type ConflictStrategyDeps, renderConflictStrategyBrief, resolveConflictStrategy } from "./conflictStrategy.ts";
 import {
   activeConformanceReviews,
   CONFORMANCE_ESCALATION_ELEMENT,
@@ -87,6 +88,7 @@ import {
   ensureFreshHeadRun,
   ensurePromotionPr,
   type FreshHeadRunResult,
+  fetchBaseRequiresLinearHistory,
   fetchBranchHead,
   fetchDefaultBranch,
   fetchDraftHold,
@@ -2021,6 +2023,7 @@ async function submitPrCritical(
     (isContinuation ? ((await getRunAgentSla(data, parsed.prKey)) ?? inheritedSla) : inheritedSla) ??
     { timeout: AGENT_SLA_TIMEOUT, source: "default" };
   await recordRunAgentSla(data, parsed.prKey, agentSla);
+  const conflict = await conflictStrategyVars(parsed.repo, baseRef);
   const seeded = {
     repo: parsed.repo,
     prNumber: parsed.number,
@@ -2093,6 +2096,10 @@ async function submitPrCritical(
     // stranding the round's commits OFF the PR (the head never advances → no-progress escalation).
     // With `ref == create == head` the harness does a no-op `checkout -B <head>` and commits/pushes
     // to the PR head branch itself. Mirrors the delivery-graph node path (`agentNodeRepoEnvelope`, #776).
+    // Per-repo conflict strategy (issue #1537): the review round brings the branch up to date the
+    // same way the merge loop does — merge the base in (default) or rebase (linear-history repos).
+    conflictStrategy: conflict.conflictStrategy,
+    conflictStrategyBrief: conflict.conflictStrategyBrief,
     ...repoEnvelopeVars(parsed.repo, headRef, baseRef, worldSha, headRef),
   };
   const { processInstanceKey } = await engine.createInstance({ processDefinitionId: PROCESS_ID, variables: seeded });
@@ -2282,6 +2289,23 @@ async function submitPrCritical(
   return { prKey: parsed.prKey, processKey, effective: deriveEffectiveSettings(seeded) };
 }
 
+/** The conflict-strategy process variables (issue #1537) seeded onto the convergence and merge-loop
+ * instances: the strategy itself plus the prompt brief the branch-updating agents' `appendPrompt`
+ * carries. Detection reads the base branch's rules once at seed time; it never throws. */
+export async function conflictStrategyVars(
+  repo: string,
+  baseRef: string | null,
+  deps: Partial<ConflictStrategyDeps> = {},
+): Promise<{ conflictStrategy: ConflictStrategy; conflictStrategyBrief: string }> {
+  const token = process.env.GITHUB_TOKEN ?? "";
+  const { strategy, source } = await resolveConflictStrategy(repo, baseRef, {
+    requiresLinearHistory: deps.requiresLinearHistory ?? ((r, b) => fetchBaseRequiresLinearHistory(r, b, token)),
+    ...(deps.env ? { env: deps.env } : {}),
+  });
+  console.log(`[conflict-strategy] ${repo}: ${strategy} (${source})`);
+  return { conflictStrategy: strategy, conflictStrategyBrief: renderConflictStrategyBrief(strategy) };
+}
+
 /** Start the merge-loop for a converged PR (called by the `pr.finalize` worker when AUTO_MERGE
  * is on). Carries the same PR identity + the converged round so the merge stage can escalate
  * with a round number. Idempotent-ish: the caller only invokes this once per convergence. */
@@ -2345,6 +2369,7 @@ export async function startMerge(
   // (issue #325, Slice 5/5) on the fleet advertising `durable-resume` — otherwise null, so the merge
   // agents redrive from scratch (graceful degradation).
   const worldSha = await worldRestoreSha(data, pr.prKey);
+  const conflict = await conflictStrategyVars(pr.repo, baseRef);
   const { processInstanceKey } = await engine.createInstance({
     processDefinitionId: MERGE_PROCESS_ID,
     variables: {
@@ -2357,6 +2382,9 @@ export async function startMerge(
       ciFixMax: MAX_CI_FIX_ROUNDS,
       rebaseRound: 0,
       rebaseMax: MAX_REBASE_ROUNDS,
+      // Per-repo conflict strategy (issue #1537): handed to the rebase / fix-ci agents, never chosen by them.
+      conflictStrategy: conflict.conflictStrategy,
+      conflictStrategyBrief: conflict.conflictStrategyBrief,
       mergeRetryRound: 0,
       mergeRetryMax: MAX_MERGE_RETRIES,
       agentSlaTimeout: agentSla.timeout,

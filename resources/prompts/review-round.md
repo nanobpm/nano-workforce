@@ -143,8 +143,10 @@ Because several agents may run on the same host at once:
 
    Make the code changes for all fixes + nitpicks in your workspace (`cwd`)
    in one coherent, signed-off commit (`git commit -s`). If the branch has drifted
-   behind its base and you need to **rebase / resolve a merge conflict** to keep it
-   mergeable, do that rebase **now, before validating** — never after the self-review
+   behind its base and you need to **update it / resolve a merge conflict** to keep it
+   mergeable, do it with the repo's **conflict strategy** (the appended "## Conflict
+   strategy (authoritative)" section: `merge` the base in and push normally, or `rebase`
+   in place and force-push with lease; with no such section, rebase) **now, before validating** — never after the self-review
    pass below. Then run the repo's build/test/lint locally.
 
    **Before you push, do one adversarial self-review pass over your own diff.**
@@ -172,8 +174,9 @@ Because several agents may run on the same host at once:
    block the round.
 
    Push to the PR's head branch (the branch
-   you are already on) — do not open a new branch or PR. A rebase/force-push
-   (`--force-with-lease`) is allowed when it is needed to keep the branch mergeable,
+   you are already on) — do not open a new branch or PR. Under the `rebase` conflict
+   strategy a rebase/force-push (`--force-with-lease`) is allowed when it is needed to keep
+   the branch mergeable (under `merge`, never force-push — merge the base in instead),
    but only **before** the validation + self-review above (or followed by re-running
    both). Any push this round — including a rebase/force-push with
    no reviewer comments to act on — is an **`addressed`** round (see the return table).
