@@ -1549,7 +1549,8 @@ async function collectFrictionOnce(deps: CollectDeps): Promise<CollectResult> {
         at,
         // An incomplete listing (page/byte ceiling) may hide an UPDATED run whose earlier run-log
         // entry was not revoked: withhold clean-run verification until a complete sweep (#1382 review).
-        listed.truncated ? 1 : null,
+        // Either listing counts: an updated run beyond the OVERLAP cap is just as unread (#1382 review).
+        listed.truncated || overlap?.truncated ? 1 : null,
       ],
     );
     return false;
@@ -1879,7 +1880,28 @@ export function isMissingIssueError(e: unknown): boolean {
  *  (outside any outage) is a regression: reopen with the evidence. Otherwise, once `verifyRuns` runs
  *  have been swept since the deploy, post a verified comment and close as completed. Signals that
  *  occurred at or before the deploy never count. A fix whose issue covers no signal stays pending. */
-export async function checkFixes(deps: FixCheckDeps): Promise<FixCheckResult> {
+export function checkFixes(deps: FixCheckDeps): Promise<FixCheckResult> {
+  // Serialized per data layer: two reactivated collect jobs sharing one sweep lease must not both read
+  // an empty notification ledger/comment list before either posts (duplicate comments, #1382 review).
+  const key = deps.data.source().db;
+  const prev = fixCheckChains.get(key) ?? Promise.resolve();
+  const run = prev.then(
+    () => checkFixesNow(deps),
+    () => checkFixesNow(deps),
+  );
+  fixCheckChains.set(
+    key,
+    run.then(
+      () => undefined,
+      () => undefined,
+    ),
+  );
+  return run;
+}
+
+const fixCheckChains = new WeakMap<object, Promise<void>>();
+
+async function checkFixesNow(deps: FixCheckDeps): Promise<FixCheckResult> {
   const { data, repo } = deps;
   const out: FixCheckResult = { regressed: [], verified: [], pending: [] };
   const db = data.source().db;
@@ -1943,7 +1965,9 @@ export async function checkFixes(deps: FixCheckDeps): Promise<FixCheckResult> {
       "SELECT COUNT(*) AS n FROM friction_fix_notifications WHERE repo = ? AND issue_number = ? AND version = ? AND deployed_at = ? AND event = ?",
       [repo, fix.issue_number, fix.version, fix.deployed_at, event],
     )[0]?.n === 1;
-  const notify = async (fix: FrictionFix, event: string, body: string): Promise<boolean> => {
+  // `stillDue` re-derives the verdict after every await, so an outage declared (or a covered signal
+  // persisted) while GitHub is answering never publishes a stale notification.
+  const notify = async (fix: FrictionFix, event: string, body: string, stillDue: () => boolean): Promise<boolean> => {
     if (notified(fix, event)) return true;
     if (!deps.leaseHeld()) throw new LeaseLostError(`friction sweep lease lost before posting a ${event} comment`);
     if (!current(fix)) return false;
@@ -1953,7 +1977,7 @@ export async function checkFixes(deps: FixCheckDeps): Promise<FixCheckResult> {
     const marked = `${body}\n${marker}`;
     const existing = (await deps.github.listComments(repo, fix.issue_number)).find((c) => c.body.includes(marker));
     if (!deps.leaseHeld()) throw new LeaseLostError(`friction sweep lease lost before posting a ${event} comment`);
-    if (!current(fix)) return false;
+    if (!current(fix) || !stillDue()) return false;
     if (existing) await deps.github.updateComment(repo, existing.id, marked);
     else await deps.github.comment(repo, fix.issue_number, marked);
     await syncTx(db, (t) =>
@@ -1982,7 +2006,7 @@ export async function checkFixes(deps: FixCheckDeps): Promise<FixCheckResult> {
           "<!-- nano-friction-regression -->",
         ].join("\n"),
       );
-      if (!(await notify(fix, "regressed", body))) return;
+      if (!(await notify(fix, "regressed", body, () => evaluate(fix).kind === "regressed"))) return;
       // Preserve the state found: reopen only an issue still closed as completed (the shipped fix),
       // never one a human closed otherwise or already reopened. Lease, revision and eligibility are
       // re-checked AFTER the GET, immediately before the state change (the GET is an await).
@@ -2001,7 +2025,7 @@ export async function checkFixes(deps: FixCheckDeps): Promise<FixCheckResult> {
     }
     const { swept } = verdict;
     const body = `verified: 0 occurrences across ${swept} runs since ${fix.version} deployed (${fix.deployed_at}).\n\n<!-- nano-friction-verified -->`;
-    if (!(await notify(fix, "verified", body))) return;
+    if (!(await notify(fix, "verified", body, () => evaluate(fix).kind === "verified"))) return;
     // Preserve the state found: close only an issue that is still open. Re-check lease, revision and
     // eligibility after the GET, immediately before the state change.
     const issue = await deps.github.getIssue(repo, fix.issue_number);

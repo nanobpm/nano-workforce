@@ -789,3 +789,32 @@ test("overlap matching ignores signal fingerprints not observed in this sweep (n
     assertEquals(calls, ["create"]);
   });
 });
+
+test("an outage declared while listComments is awaiting GitHub suppresses the stale regression comment (#1382 review)", async () => {
+  await withData(async (data) => {
+    await recordIssueSignals(data, CONFIG.repo, 9, ["fp"]);
+    await markFixed(data, { repo: CONFIG.repo, issue: 9, version: "v1.2.0", deployedAt: "2026-12-17T06:00:00Z" });
+    await insertSignal(data, "new", "fp", "2026-12-17T08:15:00.000Z");
+    const { github, calls } = githubStub();
+    const list = github.listComments;
+    github.listComments = async (r, n) => {
+      await addOutage(data, { start: "2026-12-17T08:00:00Z", end: "2026-12-17T09:00:00Z", reason: "engine outage" });
+      return list(r, n);
+    };
+    const res = await checkFixes({ data, github, repo: CONFIG.repo, verifyRuns: 3, leaseHeld: HELD, now: new Date("2026-12-17T12:00:00Z") });
+    assertEquals(calls, []);
+    assertEquals(res.regressed, []);
+  });
+});
+
+test("concurrent fix checks on one data layer post a single regression comment (#1382 review)", async () => {
+  await withData(async (data) => {
+    await recordIssueSignals(data, CONFIG.repo, 9, ["fp"]);
+    await markFixed(data, { repo: CONFIG.repo, issue: 9, version: "v1.2.0", deployedAt: "2026-12-17T06:00:00Z" });
+    await insertSignal(data, "new", "fp", "2026-12-17T08:15:00.000Z");
+    const { github, calls } = githubStub();
+    const deps = { data, github, repo: CONFIG.repo, verifyRuns: 3, leaseHeld: HELD, now: new Date("2026-12-17T12:00:00Z") };
+    await Promise.all([checkFixes(deps), checkFixes(deps)]);
+    assertEquals(calls.filter((c) => c.startsWith("comment:")).length, 1);
+  });
+});

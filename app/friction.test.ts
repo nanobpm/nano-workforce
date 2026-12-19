@@ -2208,6 +2208,9 @@ test("already-swept overlap rows are charged against the overlap budget and a tr
     assert(listed.bytes > 0, "swept pages are charged bytes too");
     await collectFriction({ data, engine, sweepKey: "S1", now: new Date(t0.getTime() + 60_000), config: CONFIG, baseUrl: "http://h", log: { warn: (m) => warns.push(m) } });
     assert(warns.some((m) => /overlap listing ceiling reached/.test(m)), JSON.stringify(warns));
+    // A truncated OVERLAP withholds clean-run verification just like a truncated new region (#1382 review).
+    const flag = data.source().db.all<{ t: number | null }>("SELECT listing_truncated AS t FROM friction_sweeps WHERE sweep_key = 'S1'")[0]?.t;
+    assertEquals(flag, 1);
   });
 });
 
