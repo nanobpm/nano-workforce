@@ -8838,6 +8838,22 @@ export async function readinessPreflightLabel(
       return undefined;
     }
   };
+  // The timed-out probe's 1-based position in the configured list, so same-origin http probes stay
+  // distinguishable. Only http probes need it (other kinds name their own target); it is read only then,
+  // and only a UNIQUE structural match counts — an ambiguous or failed lookup omits the number.
+  const positionOf = async (probe: unknown): Promise<number | null> => {
+    if (typeof probe !== "object" || probe === null || String(Reflect.get(probe, "kind") ?? "").trim() !== "http") return null;
+    try {
+      const rows = await engine.searchVariables({ processInstanceKey, scopeKey: processInstanceKey, name: "readinessProbes" });
+      const probes = await decodeRow(rows.find((r) => r.name === "readinessProbes"));
+      if (!Array.isArray(probes)) return null;
+      const want = JSON.stringify(probe);
+      const hits = probes.flatMap((p, i) => (JSON.stringify(p) === want ? [i + 1] : []));
+      return hits.length === 1 ? (hits[0] ?? null) : null;
+    } catch {
+      return null;
+    }
+  };
   try {
     let scopeKey = opts.elementInstanceKey?.trim() ?? "";
     if (!scopeKey) {
@@ -8853,7 +8869,7 @@ export async function readinessPreflightLabel(
     if (scopeKey) {
       const rows = await engine.searchVariables({ processInstanceKey, scopeKey, name: "escalatedProbe" });
       const probe = await decodeRow(rows.find((r) => r.name === "escalatedProbe"));
-      const label = probe === undefined || probe === null ? null : readinessWaitLabel([probe]);
+      const label = probe === undefined || probe === null ? null : readinessWaitLabel([probe], "blocker", await positionOf(probe));
       if (label) return label;
     }
   } catch (err) {
@@ -8864,7 +8880,7 @@ export async function readinessPreflightLabel(
     // `probe`: read it through the task's effective scope chain before falling back to the root list.
     const rows = await engine.searchVariables({ processInstanceKey, userTaskKey, name: "probe" });
     const probe = await decodeRow(rows.find((r) => r.name === "probe" && (r.processInstanceKey === undefined || String(r.processInstanceKey) === processInstanceKey)));
-    const label = probe === undefined || probe === null ? null : readinessWaitLabel([probe]);
+    const label = probe === undefined || probe === null ? null : readinessWaitLabel([probe], "blocker", await positionOf(probe));
     if (label) return label;
   } catch (err) {
     console.error(`[poller] readiness preflight task probe (${processInstanceKey}): ${err}`);

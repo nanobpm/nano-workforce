@@ -168,13 +168,13 @@ test("readinessWaitLabel: workflow-qualified check names (`CI / build`) are kept
 
 test("readinessWaitLabel: an http target is parsed as a URL; credentials, query and fragment never shown", () => {
   const ok = readinessWaitLabel([{ kind: "http", target: "https://user:pw@example.com/health?token=s3cr3t#frag" }]) ?? "";
-  assert.equal(ok, "waiting on https://example.com (probe #1)");
+  assert.equal(ok, "waiting on https://example.com");
   const pathSecret = readinessWaitLabel([{ kind: "http", target: "https://example.com/hooks/s3cr3tpath/health" }]) ?? "";
-  assert.equal(pathSecret, "waiting on https://example.com (probe #1)", "a path segment (may carry a credential) is never shown");
+  assert.equal(pathSecret, "waiting on https://example.com", "a path segment (may carry a credential) is never shown");
   for (const target of ["example.com/x?token=s3cr3t", "ftp://user:pw@example.com/x", "user:pw@example.com"]) {
     const l = readinessWaitLabel([{ kind: "http", target }]) ?? "";
     assert.ok(!l.includes("s3cr3t") && !l.includes("pw"), l);
-    assert.equal(l, "waiting on <redacted> (probe #1)");
+    assert.equal(l, "waiting on <redacted>");
   }
 });
 
@@ -185,6 +185,19 @@ test("readinessWaitLabel: two http probes on one origin are distinguished by pos
     { kind: "http", target: "https://example.com/c", match: { status: "x" } },
   ]);
   assert.equal(l, "waiting on https://example.com (probe #1), https://example.com (probe #2, status 204), https://example.com (probe #3)");
+});
+
+test("readinessWaitLabel: a lone http probe names its known configured position, omits an unknown one", () => {
+  const p = { kind: "http", target: "https://example.com/secret", match: { status: 200 } };
+  assert.equal(readinessWaitLabel([p], "blocker", 3), "waiting on https://example.com (probe #3, status 200)");
+  assert.equal(readinessWaitLabel([p]), "waiting on https://example.com (status 200)");
+  for (const bad of [0, -1, 1.5, Number.NaN, null]) assert.equal(readinessWaitLabel([p], "blocker", bad), "waiting on https://example.com (status 200)");
+});
+
+test("readinessWaitLabel: pr `released` names the awaited package so two packages on one PR differ", () => {
+  const rel = (pkg: string) => ({ kind: "pr", target: "o/r#5", match: { prState: "released", package: pkg } });
+  assert.equal(readinessWaitLabel([rel("@scope/a"), rel("b")]), "waiting on o/r#5 (awaiting released of @scope/a), o/r#5 (awaiting released of b)");
+  assert.equal(readinessWaitLabel([rel("https://user:tok@example.com")]), "waiting on o/r#5 (awaiting released)");
 });
 
 test("readinessWaitLabel: two npm probes on one tag requiring different exact versions differ", () => {

@@ -167,16 +167,23 @@ export function readinessWaitLabel(
   /** `"configured"` when the probes are the run's whole configured list rather than the one probe that
    *  timed out: the clause then names them as configured prerequisites, not as current blockers. */
   mode: "blocker" | "configured" = "blocker",
+  /** The single probe's 1-based position in the run's configured list, when the caller knows it. With
+   *  more than one probe, each probe's own list position is used instead. Unknown → no `probe #N`. */
+  position?: number | null,
 ): string | null {
   if (!Array.isArray(probes) || probes.length === 0) return null;
+  const knownPosition = typeof position === "number" && Number.isInteger(position) && position > 0 ? position : null;
   const parts: string[] = [];
   for (const [i, p] of probes.entries()) {
     const [shown] = blockedOnOf([p]) ?? [];
     if (shown === undefined) continue;
     const http = httpTargetForDisplay(p);
     // An http target shows only its origin, so two probes on one origin would read identically: name the
-    // probe by its 1-based position in the configured list and its expected status (paths stay redacted).
-    const base = http === null ? shown : `${http} (probe #${i + 1}${httpStatusDetail(p)})`;
+    // probe by its 1-based position in the configured list (when known) and its expected status (paths
+    // stay redacted). A lone probe of unknown position omits the number rather than claiming `#1`.
+    const pos = probes.length > 1 ? i + 1 : knownPosition;
+    const tags = [pos === null ? "" : `probe #${pos}`, httpStatusDetail(p)].filter((t) => t !== "");
+    const base = http === null || tags.length === 0 ? (http ?? shown) : `${http} (${tags.join(", ")})`;
     parts.push(base + capabilityDetail(p) + checkNameDetail(p) + npmVersionDetail(p) + prConditionDetail(p) + issueConditionDetail(p));
   }
   if (parts.length === 0) return null;
@@ -208,7 +215,7 @@ function httpStatusDetail(p: unknown): string {
   const match: unknown = Reflect.get(p, "match");
   if (typeof match !== "object" || match === null) return "";
   const status: unknown = Reflect.get(match, "status");
-  return typeof status === "number" && Number.isInteger(status) && status >= 100 && status <= 599 ? `, status ${status}` : "";
+  return typeof status === "number" && Number.isInteger(status) && status >= 100 && status <= 599 ? `status ${status}` : "";
 }
 
 /** A display-safe exact version (semver-ish: digits, dots, prerelease/build words), bounded length. */
@@ -239,7 +246,12 @@ function prConditionDetail(p: unknown): string {
   if (typeof kind !== "string" || kind.trim() !== "pr" || typeof match !== "object" || match === null) return "";
   const want: unknown = Reflect.get(match, "prState");
   const t = typeof want === "string" ? want.trim() : "";
-  return PR_CONDITIONS.some((c) => c === t) ? ` (awaiting ${t})` : "";
+  if (!PR_CONDITIONS.some((c) => c === t)) return "";
+  // `released` is checked per `match.package`: name it (allowlisted npm name only) so two probes awaiting
+  // different packages from one PR stay distinguishable.
+  const pkg: unknown = Reflect.get(match, "package");
+  const pkgName = t === "released" && typeof pkg === "string" && SAFE_NPM_PACKAGE.test(pkg.trim()) ? pkg.trim() : "";
+  return pkgName === "" ? ` (awaiting ${t})` : ` (awaiting ${t} of ${pkgName})`;
 }
 
 /** An `issue` probe's validated `match.issueState` condition (what the gate awaits), so two probes on one

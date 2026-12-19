@@ -1997,6 +1997,27 @@ test("pollUserTasks: sibling readiness escalations without an elementInstanceKey
   assertEquals(waitStateCalls, 1);
 });
 
+test("readinessPreflightLabel: same-origin http escalations name each probe's configured position (#1350)", async () => {
+  const { readinessPreflightLabel } = await import("./service.ts");
+  const probes = [
+    { kind: "http", target: "https://example.com/a/secret1", match: { status: 200 } },
+    { kind: "http", target: "https://example.com/b/secret2", match: { status: 200 } },
+  ];
+  const engine = {
+    searchVariables: async (q: { name: string; scopeKey?: string }) => {
+      if (q.name === "escalatedProbe") return [{ name: "escalatedProbe", value: JSON.stringify(q.scopeKey === "ei-a" ? probes[0] : probes[1]) }];
+      if (q.name === "readinessProbes") return [{ name: "readinessProbes", value: JSON.stringify(probes) }];
+      return [];
+    },
+    searchElementInstanceWaitStates: async () => [],
+  };
+  const a = await readinessPreflightLabel(engine as never, "9", "1", async () => undefined, { elementInstanceKey: "ei-a" });
+  const b = await readinessPreflightLabel(engine as never, "9", "2", async () => undefined, { elementInstanceKey: "ei-b" });
+  assertEquals(a, "waiting on https://example.com (probe #1, status 200)");
+  assertEquals(b, "waiting on https://example.com (probe #2, status 200)");
+  assertEquals(`${a}${b}`.includes("secret"), false);
+});
+
 test("readinessPreflightLabel: a blank owning instance key does no lookup (never another run's probes)", async () => {
   const { readinessPreflightLabel } = await import("./service.ts");
   let calls = 0;
