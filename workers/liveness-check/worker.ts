@@ -17,6 +17,7 @@
 import type { AppApi, AppJobHandler } from "@nanobpm/urban";
 import { captureFrictionFromJob } from "../../app/friction.ts";
 import { classifyPrLiveness, fetchPrState, type PrState } from "../../app/github.ts";
+import { agentTaskVarsFromJson } from "../../app/repoEnvelope.ts";
 import { maybeStartRetro } from "../../app/retro.ts";
 import { abandonClosedPr, parsePr, releasePrRunLockBestEffort } from "../../app/service.ts";
 import type { WorkerInputs, WorkerOutputs } from "../../nano-generated/worker-io.d.ts";
@@ -65,7 +66,7 @@ async function persistGone(
   await abandonClosedPr(app.data, prKey, "PR closed without merging before an agent dispatch");
 }
 
-export function makeHandler(deps: { readPrState?: PrStateReader } = {}): AppJobHandler<In, Out> {
+export function makeHandler(deps: { readPrState?: PrStateReader } = {}): AppJobHandler<In, Out & Record<string, unknown>> {
   return async (job, app) => {
     // Issue #1101: capture the preceding agent's self-reported `friction` result notes (idempotent, best-effort).
     await captureFrictionFromJob(app.data, job);
@@ -73,10 +74,13 @@ export function makeHandler(deps: { readPrState?: PrStateReader } = {}): AppJobH
     const parsed = parsePr(prKey);
     const ghRepo = repo ?? parsed?.repo;
     const ghNumber = typeof prNumber === "number" ? prNumber : parsed?.number;
-    if (!ghRepo || typeof ghNumber !== "number") return { prGone: "" };
+    // Issue #1548: this task runs right before every agent dispatch and declares NO output mappings, so
+    // its results reach the process scope — re-publish the per-round envelope capture-head rebuilt.
+    const envelope = agentTaskVarsFromJson(job.variables.roundAgentTask);
+    if (!ghRepo || typeof ghNumber !== "number") return { prGone: "", ...envelope };
     const state = await (deps.readPrState ?? defaultReadPrState)(ghRepo, ghNumber).catch(() => null);
     const liveness = classifyPrLiveness(state);
-    if (liveness !== "merged" && liveness !== "closed") return { prGone: "" };
+    if (liveness !== "merged" && liveness !== "closed") return { prGone: "", ...envelope };
     app.log.info(`PR ${liveness} before agent dispatch — ending the convergence loop (#1023)`, { prKey });
     // A persistence failure PROPAGATES (job fails → retried / incident) rather than ending the loop
     // with a stale `converging` row no later pass would repair. Fail-open applies only to an

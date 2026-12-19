@@ -97,3 +97,17 @@ test("liveness-check: a persistence failure PROPAGATES (terminal bookkeeping sta
     await assert.rejects(handler(job({ prKey: "o/r#1", repo: "o/r", prNumber: 1 }), app));
   }
 });
+
+test("an open PR re-publishes capture-head's per-round envelope under the reserved names (#1548)", async () => {
+  const handler = makeHandler({ readPrState: async () => st({ merged: false, state: "open" }) });
+  const env = { repository: { url: "https://github.com/o/r.git", ref: "feat/x", cloneTimeoutMs: 600000, baseRef: "main", sha: "" } };
+  const { app } = fakeApp([]);
+  const out: Record<string, unknown> = { ...(await handler(job({ prKey: "o/r#1", repo: "o/r", prNumber: 1, roundAgentTask: JSON.stringify(env) }), app)) };
+  assert.equal(out.prGone, "");
+  assert.deepEqual(out["io.nanobpm.agentTask"], env);
+  assert.equal(out["io.nanobpm.agentTask.repository.cloneTimeoutMs"], "600000");
+  assert.equal(out["io.nanobpm.agentTask.repository.sha"], "");
+  // No per-round envelope (e.g. the merge loop) → nothing re-published.
+  const bare: Record<string, unknown> = { ...(await handler(job({ prKey: "o/r#1", repo: "o/r", prNumber: 1 }), app)) };
+  assert.deepEqual(bare, { prGone: "" });
+});

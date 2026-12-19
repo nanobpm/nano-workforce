@@ -27,6 +27,7 @@ import { captureFrictionFromJob } from "../../app/friction.ts";
 import { getRunAgentSla } from "../../app/runAgentSla.ts";
 import { serialTx } from "../../app/serialTx.ts";
 import { ensurePr, ORPHANED_PR_STATUS, parsePr, terminatePrLoop } from "../../app/service.ts";
+import { WORKSPACE_FAULT_KIND } from "../../app/workspaceFault.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
 // Input typed off the model data envelope (`EscalationIn` in convergence-loop.bpmn) — ADR 0040.
@@ -151,7 +152,10 @@ const handler: AppJobHandler<In> = async (job, app) => {
   const pre = escalationRejection(await app.data.table<PrFenceRow>("pull_requests", "pr_key").get(prKey), pik);
   if (pre !== null) return reject(pre);
   if (disposition !== "decision-required" || question === undefined) return NOT_ESCALATED;
-  const kind = status === "needs_input" ? "question" : "blocker";
+  // Issue #1548: `pr.workspace-fault` routed a streak of no-workspace rounds here — a distinct
+  // infrastructure escalation, and those rounds are NOT review rounds (no round row).
+  const workspaceFault = job.variables.workspaceFaultEscalate === true;
+  const kind = workspaceFault ? WORKSPACE_FAULT_KIND : status === "needs_input" ? "question" : "blocker";
   // Issue #1424: the harness does not always complete the job with an `agent` variable, which left
   // `escalations.worker` NULL so nobody could tell which host serviced the round. Fall back to the
   // poller's activation ledger: the leasing worker of the latest activated agent job in this instance.
@@ -181,7 +185,7 @@ const handler: AppJobHandler<In> = async (job, app) => {
 
   // Skip the round insert when the caller already recorded this round (the "review stalled"
   // arm runs after `persist-round`): re-inserting would duplicate the `pr_key`/`round_no` row.
-  if (job.variables.recordRound !== false) {
+  if (job.variables.recordRound !== false && !workspaceFault) {
     await app.data.table("rounds", "id").insert({
       pr_key: prKey,
       round_no: round,
@@ -233,7 +237,18 @@ const handler: AppJobHandler<In> = async (job, app) => {
   });
   if (rejected !== null) return reject(rejected);
 
-  return { escalationId: Number(escalationId), escalated: true, question, agentSlaJobType: null };
+  return {
+    escalationId: Number(escalationId),
+    escalated: true,
+    question,
+    agentSlaJobType: null,
+    // An infrastructure escalation clears only its marker (pr.workspace-fault already reset the streak);
+    // any other escalation is a NON-infrastructure round, so it breaks the consecutive-fault streak
+    // exactly as pr.persist-round does — a later fault must not inherit a stale count/host/diagnostic.
+    ...(workspaceFault
+      ? { workspaceFaultEscalate: false }
+      : { workspaceFaultCount: 0, workspaceFaultHosts: "", workspaceFaultCloneError: "" }),
+  };
 };
 
 export default handler;
