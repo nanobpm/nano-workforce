@@ -113,10 +113,10 @@ export function parseComputeFilters(query: Readonly<Record<string, unknown>>): {
 /** The produced time a row is attributed to (the collect time when the engine reported none),
  *  normalised to UTC `YYYY-MM-DDTHH:MM:SS.SSSZ` so lexical window comparisons and hourly grouping
  *  are correct whatever precision/offset the engine reported (`…:00Z` vs `…:00.500Z`). */
-const AT = "strftime('%Y-%m-%dT%H:%M:%fZ', COALESCE(produced_at, collected_at))";
+export const COMPUTE_AT_SQL = "strftime('%Y-%m-%dT%H:%M:%fZ', COALESCE(produced_at, collected_at))";
 
 function whereClause(from: string, to: string, filters: ComputeFilters): { sql: string; params: string[] } {
-  const parts = [`${AT} >= ?`, `${AT} < ?`];
+  const parts = [`${COMPUTE_AT_SQL} >= ?`, `${COMPUTE_AT_SQL} < ?`];
   const params = [from, to];
   for (const k of FILTER_KEYS) {
     const v = filters[k];
@@ -276,7 +276,7 @@ export function computeSummary(db: SqliteDb, opts: ComputeReadOpts): ComputeSumm
   });
 
   const hourly = db.all<AggRow & { h: string }>(
-    `SELECT substr(${AT}, 1, 13) AS h, ${AGG_SELECT} FROM compute_command_usage WHERE ${where.sql} GROUP BY h`,
+    `SELECT substr(${COMPUTE_AT_SQL}, 1, 13) AS h, ${AGG_SELECT} FROM compute_command_usage WHERE ${where.sql} GROUP BY h`,
     where.params,
   );
   const byHour = new Map(hourly.map((r) => [r.h, r]));

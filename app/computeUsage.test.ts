@@ -7,6 +7,7 @@ import {
   computeAuthorized,
   computeBreakdown,
   computeCollectionStatus,
+  COMPUTE_AT_SQL,
   computeSummary,
   parseComputeFilters,
   parseComputeRange,
@@ -206,4 +207,15 @@ test("breakdown ranks by aggregated CPU, not a source row's cpu_us", () => {
   const b = computeBreakdown(db, { since: "24h", nowMs: NOW, by: "family", limit: 1, env: {} });
   assertEquals(b.rows.map((r) => r.key), ["cargo"]);
   assertEquals(b.truncated, true);
+});
+
+test("window bounds on the normalised produced time use the expression index, not a table scan", () => {
+  const db = computeDb();
+  const plan = db.all<{ detail: string }>(
+    `EXPLAIN QUERY PLAN SELECT count(*) FROM compute_command_usage WHERE ${COMPUTE_AT_SQL} >= ? AND ${COMPUTE_AT_SQL} < ?`,
+    ["2026-12-18T00:00:00.000Z", "2026-12-19T00:00:00.000Z"],
+  );
+  const details = plan.map((r) => r.detail).join("\n");
+  assert(details.includes("ix_compute_command_usage_at"), details);
+  assert(!/SCAN compute_command_usage\b/.test(details), details);
 });

@@ -6,7 +6,9 @@ import type { SqliteDb } from "@nanobpm/agentic/presence";
 
 export function computeDb(): SqliteDb {
   const raw = new DatabaseSync(":memory:");
-  raw.exec(readFileSync(new URL("../db/migrations/230_compute_usage.sql", import.meta.url), "utf8"));
+  for (const m of ["230_compute_usage.sql", "231_compute_usage_at_index.sql"]) {
+    raw.exec(readFileSync(new URL(`../db/migrations/${m}`, import.meta.url), "utf8"));
+  }
   return {
     exec: (sql: string) => raw.exec(sql),
     run: (sql: string, p: unknown[] = []) => raw.prepare(sql).run(...(p as string[])),
