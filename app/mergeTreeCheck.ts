@@ -10,6 +10,7 @@
 // (works for fork PRs). The fetch authenticates with the token when one is given (an
 // `http.extraHeader`, never on the command line of a shell), else with the host git credentials.
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -336,10 +337,11 @@ export async function conflictingFilesAgainstBase(
   return run.catch(() => null);
 }
 
-/** The cached ref for base branch `baseRef`, hex-encoded into ONE path component so no cached base
- * ref is ever a prefix directory of another (`feature` vs `feature/x` would otherwise D/F-conflict). */
+/** The cached ref for base branch `baseRef`, digested into ONE fixed-length path component so no
+ * cached base ref is ever a prefix directory of another (`feature` vs `feature/x` would otherwise
+ * D/F-conflict) and no branch name, however long, exceeds a filesystem's component-length limit. */
 export function baseCacheRef(baseRef: string): string {
-  return `refs/nwf/base/${Buffer.from(baseRef, "utf8").toString("hex")}`;
+  return `refs/nwf/base/${createHash("sha256").update(baseRef, "utf8").digest("hex")}`;
 }
 
 const conflictFilesChains = new Map<string, Promise<void>>();
