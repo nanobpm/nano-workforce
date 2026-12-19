@@ -83,6 +83,8 @@ export interface FrictionConfig {
   digestMaxChars: number;
   /** Singleton lease expiry (ms). */
   leaseMs: number;
+  /** Clean runs swept since a fix's deploy before it is verified (issue #1382). */
+  verifyRuns: number;
 }
 
 function positiveInt(raw: string, fallback: number): number {
@@ -118,6 +120,7 @@ export function frictionConfig(): FrictionConfig {
     minRuns: positiveInt(readEnvOr("NANO_FRICTION_MIN_RUNS"), 2),
     digestMaxChars: positiveInt(readEnvOr("NANO_FRICTION_DIGEST_MAX_CHARS"), 24000),
     leaseMs: positiveInt(readEnvOr("NANO_FRICTION_LEASE_MS"), 6 * 60 * 60 * 1000),
+    verifyRuns: positiveInt(readEnvOr("NANO_FRICTION_VERIFY_RUNS"), 20),
   };
 }
 
@@ -249,17 +252,23 @@ const HOME_PREFIX = /(^|[^\w.~/-]|file:\/\/)(?:\/(?:users|home)\/(?:\[user\]|[^/
 const WORKTREE_ROOT = /<home>(?:\/[^/\s"']+)*?\/(?:[^/\s"']*worktrees?\/[^/\s"']+|agent-runs\/(?:[^/\s"']+\/)*?workspace)(?=\/|[\s"']|$)/g;
 
 /** Normalise a message into a grouping fingerprint: redacted, lower-cased, volatile tokens (numbers,
- *  hex ids, quoted strings, temp paths) collapsed so the same friction across runs groups together. */
+ *  hex ids, quoted strings, absolute paths) collapsed so the same friction across runs groups together. */
 export function normaliseMessage(text: string): string {
   let out = redact(text)
     .toLowerCase()
-    .replace(/\/(?:tmp|var\/folders|private\/var)\/\S*/g, "<tmp>")
     // Home-directory worktrees (issue #1420): the same error from two checkouts must group, so the
     // home prefix (`/Users/[user]`, `/home/[user]`, `/root`, `~`) folds to `<home>` and a worktree
     // root under it (`…-worktrees/<name>`, `worktrees/<name>`, an agent-run `…/workspace`) folds
     // to `<worktree>`, keeping only the repo-relative tail.
     .replace(HOME_PREFIX, "$1<home>")
     .replace(WORKTREE_ROOT, "<worktree>")
+    // A home path outside a recognised worktree is as location-specific as any other absolute path,
+    // so it collapses to the same `<path>` placeholder (issue #1382); only a worktree root keeps its
+    // repo-relative tail, which is identical across checkouts.
+    .replace(/<home>(?:\/[^\s"'(),:\]]*)?/g, "<path>")
+    // Every other absolute path (after the home/worktree folds) collapses too (issue #1382), so one error doesn't split by worktree.
+    // Only a path at a token start: a URL's `//host/…` (preceded by `:`) is left alone.
+    .replace(/(?<=^|[\s"'(=,[])\/[^\s"'(),:\]]+/g, "<path>")
     .replace(/\b[0-9a-f]{7,}\b/g, "<hex>")
     .replace(/\d+/g, "<n>")
     .replace(/"[^"\n]{0,200}"|'[^'\n]{0,200}'/g, "<str>")
@@ -312,6 +321,15 @@ export interface FrictionSignal {
   runUrl: string | null;
   fingerprint: string;
   excerpt: string;
+  /** When the signal really happened (issue #1382), ISO; null when the source carries no time. */
+  occurredAt?: string | null;
+}
+
+/** Normalise a source timestamp to a canonical ISO instant (so SQL string comparison orders it), or null. */
+export function isoOrNull(ts: string | null | undefined): string | null {
+  if (!ts) return null;
+  const t = Date.parse(ts);
+  return Number.isFinite(t) ? new Date(t).toISOString() : null;
 }
 
 /** Ordered classifiers for one tool-result text; the FIRST match wins so a permission block is not
@@ -379,10 +397,10 @@ export function extractRunSignals(runKey: string, runUrl: string | null, records
   // Ids derive from a STABLE identity (the history item key, or a hash of the exact command), never an
   // ordinal: after a transcript prefix expires an ordinal shifts, so a new signal could inherit an id a
   // prior sweep already recorded and be discarded as a duplicate (issue #1074 review).
-  const push = (kind: SignalKind, identity: string, fingerprint: string, excerpt: string) => {
-    signals.push({ id: `${kind}:${runKey}:${identity}`, kind, runKey, runUrl, fingerprint, excerpt });
+  const push = (kind: SignalKind, identity: string, fingerprint: string, excerpt: string, occurredAt: string | null) => {
+    signals.push({ id: `${kind}:${runKey}:${identity}`, kind, runKey, runUrl, fingerprint, excerpt, occurredAt });
   };
-  const callCounts = new Map<string, { count: number; label: string }>();
+  const callCounts = new Map<string, { count: number; label: string; last: string | null }>();
   let tokens = 0;
   const iterations = new Set<number>();
   for (const rec of records) {
@@ -395,7 +413,7 @@ export function extractRunSignals(runKey: string, runUrl: string | null, records
       const hit = classifyToolResult(text);
       if (hit) {
         const line = text.slice(hit.index).split("\n")[0] ?? "";
-        push(hit.kind, rec.historyItemKey, normaliseMessage(line), excerptAround(text, hit.index));
+        push(hit.kind, rec.historyItemKey, normaliseMessage(line), excerptAround(text, hit.index), isoOrNull(rec.producedAt));
       }
     }
     // Only ASSISTANT records issue calls; a TOOL_RESULT's `toolCalls` merely references the originating
@@ -404,15 +422,19 @@ export function extractRunSignals(runKey: string, runUrl: string | null, records
     for (const call of rec.toolCalls) {
       const key = `${call.toolName} ${serialiseRedacted(call.arguments)}`;
       const prev = callCounts.get(key);
-      callCounts.set(key, { count: (prev?.count ?? 0) + 1, label: key });
+      const at = isoOrNull(rec.producedAt);
+      const last = prev?.last && (!at || prev.last > at) ? prev.last : at;
+      callCounts.set(key, { count: (prev?.count ?? 0) + 1, label: key, last });
     }
   }
-  for (const [key, { count, label }] of callCounts) {
+  for (const [key, { count, label, last }] of callCounts) {
     if (count < REPEAT_THRESHOLD) continue;
     // Group by the EXACT redacted command identity (hashed), never a normalised label: normalising
     // collapses distinct commands (`npm test` vs `curl …`) into one `{<str>:<str>}` group.
     const hash = createHash("sha256").update(key).digest("hex").slice(0, 16);
-    push("repeated_command", hash, `cmd:${hash}`, redact(`${count}× ${label}`).slice(0, 300));
+    // The repeat "happened" at its last occurrence. Its id carries that instant, so a re-read of the
+    // same transcript dedupes while a later repetition in a following sweep is a NEW signal (issue #1382).
+    push("repeated_command", last ? `${hash}@${last}` : hash, `cmd:${hash}`, redact(`${count}× ${label}`).slice(0, 300), last);
   }
   return { signals, tokens, turns: iterations.size };
 }
@@ -576,6 +598,7 @@ interface SelfReportRow {
   turns_lost: number | null;
   suggested_fix: string | null;
   target_repo: string | null;
+  captured_at: string;
 }
 
 /** The `self_reported` signals for the reports captured in `(start, end]`. */
@@ -583,7 +606,7 @@ export function selfReportedSignals(data: DataLayer, start: string, end: string,
   const rows = data
     .source()
     .db.all<SelfReportRow>(
-      "SELECT id, process_instance_key, what, surface, turns_lost, suggested_fix, target_repo FROM friction_self_reports WHERE captured_at > ? AND captured_at <= ? ORDER BY captured_at, id",
+      "SELECT id, process_instance_key, what, surface, turns_lost, suggested_fix, target_repo, captured_at FROM friction_self_reports WHERE captured_at > ? AND captured_at <= ? ORDER BY captured_at, id",
       [start, end],
     );
   return rows.map((r) => {
@@ -598,6 +621,9 @@ export function selfReportedSignals(data: DataLayer, start: string, end: string,
       runUrl: r.process_instance_key ? cockpitUrlFor(baseUrl, r.process_instance_key) : null,
       fingerprint: `${r.surface}:${normaliseMessage(r.what).slice(0, 120)}`,
       excerpt: redact(parts.join(" ")).replace(/\s+/g, " ").slice(0, 400),
+      // The record worker captures the note as soon as the agent's job completes, so the capture
+      // instant is the time of the agent's result (issue #1382).
+      occurredAt: isoOrNull(r.captured_at),
     };
   });
 }
@@ -667,13 +693,19 @@ export interface FrictionGithub {
    *  closed finding's fingerprint still dedupes. `more` is true when a further page may exist. */
   listIssuesPage(repo: string, label: string, page: number): Promise<{ issues: FrictionIssue[]; more: boolean }>;
   reopen(repo: string, issueNumber: number): Promise<void>;
+  /** One issue's current state (null when it does not exist) — read before a fix-check state change. */
+  getIssue(repo: string, issueNumber: number): Promise<FrictionIssue | null>;
+  /** Close an issue as completed (issue #1382 verified fix). */
+  close(repo: string, issueNumber: number): Promise<void>;
   /** One page (100) of issues of any state/label created or updated at or after `since` — a complete,
    *  paginated dedupe scan for a just-filed issue. `more` is true when a further page may exist. */
   listIssuesSincePage(repo: string, since: string, page: number): Promise<{ issues: FrictionIssue[]; more: boolean }>;
   createIssue(repo: string, issue: { title: string; body: string; labels: string[] }): Promise<{ number: number; url: string }>;
   comment(repo: string, issueNumber: number, body: string): Promise<{ url: string }>;
-  /** Every comment body on an issue — the write-replay reconcile reads them for this sweep's marker. */
-  listComments(repo: string, issueNumber: number): Promise<string[]>;
+  /** Every comment on an issue (id + body), paginated — used to find a marked comment before posting. */
+  listComments(repo: string, issueNumber: number): Promise<{ id: number; body: string }[]>;
+  /** Replace an existing issue comment's body. */
+  updateComment(repo: string, commentId: number, body: string): Promise<void>;
   /** Replace an issue's body. */
   updateIssueBody(repo: string, issueNumber: number, body: string): Promise<void>;
 }
@@ -777,8 +809,14 @@ export function frictionGithub(token: string): FrictionGithub {
     async updateIssueBody(repo, issueNumber, body) {
       await api("PATCH", `repos/${repo}/issues/${issueNumber}`, { body });
     },
+    async getIssue(repo, issueNumber) {
+      return toIssue(await api("GET", `repos/${repo}/issues/${issueNumber}`));
+    },
     async reopen(repo, issueNumber) {
       await api("PATCH", `repos/${repo}/issues/${issueNumber}`, { state: "open" });
+    },
+    async close(repo, issueNumber) {
+      await api("PATCH", `repos/${repo}/issues/${issueNumber}`, { state: "closed", state_reason: "completed" });
     },
     async createIssue(repo, issue) {
       const res = await api("POST", `repos/${repo}/issues`, { title: issue.title, body: issue.body, labels: issue.labels });
@@ -791,16 +829,30 @@ export function frictionGithub(token: string): FrictionGithub {
       return { url: isRecord(res) && typeof res.html_url === "string" ? res.html_url : `https://github.com/${repo}/issues/${issueNumber}` };
     },
     async listComments(repo, issueNumber) {
-      const out: string[] = [];
-      for (let page = 1; page <= ISSUE_PAGE_CAP; page++) {
+      const out: { id: number; body: string }[] = [];
+      for (let page = 1; page <= 50; page++) {
         const res = await api("GET", `repos/${repo}/issues/${issueNumber}/comments?per_page=100&page=${page}`);
         if (!Array.isArray(res)) throw new Error(`GitHub comments list for ${repo}#${issueNumber} returned a non-array`);
-        for (const c of res) if (isRecord(c) && typeof c.body === "string") out.push(c.body);
+        for (const r of res) {
+          if (isRecord(r) && typeof r.id === "number") out.push({ id: r.id, body: typeof r.body === "string" ? r.body : "" });
+        }
         if (res.length < 100) return out;
       }
-      throw new Error(`friction sweep: more than ${ISSUE_PAGE_CAP} pages of comments on ${repo}#${issueNumber} — refusing to write`);
+      // Fail closed: an unread page may hold the marked comment, and posting anyway could duplicate it.
+      throw new Error(`GitHub comments list for ${repo}#${issueNumber} exceeds the page cap`);
+    },
+    async updateComment(repo, commentId, body) {
+      await api("PATCH", `repos/${repo}/issues/comments/${commentId}`, { body });
     },
   };
+}
+
+/** The hidden marker identifying one fix-check notification (fix revision + event), so a retried or
+ *  recovered check updates its earlier comment instead of posting a duplicate (issue #1382). The
+ *  revision is hashed so operator-supplied version text can never break out of the HTML comment. */
+export function fixNotificationMarker(fix: { issue_number: number; version: string; deployed_at: string }, event: string): string {
+  const rev = createHash("sha256").update(`${fix.issue_number}\n${fix.version}\n${fix.deployed_at}`).digest("hex").slice(0, 16);
+  return `<!-- nano-friction-fix: ${event} ${rev} -->`;
 }
 
 /** The hidden marker a filed finding carries, so a later sweep dedupes by fingerprint, not by title. */
@@ -1039,6 +1091,8 @@ export interface WindowAgentInstances {
    *  operator decision), so such a tie cannot be paged past without a durable cursor (out of scope);
    *  the caller logs it loudly so an operator sees the stall. */
   tieStall: boolean;
+  /** Cursor to resume a truncated listing of the SAME window from (null when complete). */
+  resumeAfter: string | null;
 }
 
 /** The agent instances whose run instant falls in `(readStart, windowEnd]` — ONLY that window, never
@@ -1050,7 +1104,7 @@ export interface WindowAgentInstances {
 export async function listWindowAgentInstances(
   engine: Pick<EngineClient, "searchAgentInstancesPage">,
   window: { readStart: string; windowEnd: string },
-  limits: { maxPages?: number; maxBytes?: number } = {},
+  limits: { maxPages?: number; maxBytes?: number; startAfter?: string } = {},
 ): Promise<WindowAgentInstances> {
   const endMs = Date.parse(window.windowEnd);
   let lastInstant: string | null = null;
@@ -1068,6 +1122,7 @@ export async function listWindowAgentInstances(
     budget: readBudget({ bytes: limits.maxBytes ?? AGENT_INSTANCE_BYTE_CAP, pages: limits.maxPages ?? AGENT_INSTANCE_MAX_PAGES }),
     charge: "page",
     onDuplicate: "replace",
+    ...(limits.startAfter === undefined ? {} : { startAfter: limits.startAfter }),
     classify: (run) => {
       const instant = runInstant(run);
       const past = instant !== null && Date.parse(instant) > endMs;
@@ -1081,7 +1136,8 @@ export async function listWindowAgentInstances(
   const truncated = read.stop === "budget";
   const runs = read.items;
   const tieStall = truncated && firstInstant !== null && lastInstant !== null && Date.parse(firstInstant) === Date.parse(lastInstant);
-  return { runs, pages, bytes, truncated, lastInstant, tieStall };
+  const resumeAfter = truncated ? (read.resumeAfter ?? null) : null;
+  return { runs, pages, bytes, truncated, lastInstant, tieStall, resumeAfter };
 }
 
 /** In-progress collects, scoped per data layer then by sweep key (issue #1536) — the durable sweep
@@ -1114,7 +1170,8 @@ async function collectFrictionOnce(deps: CollectDeps): Promise<CollectResult> {
   const existing = await frictionSweeps(data).get(sweepKey);
   if (existing) {
     return {
-      status: existing.signal_count > 0 ? "collected" : "noop",
+      // An outage-only collection stored signals but an empty digest: replay it as a noop too.
+      status: existing.signal_count > 0 && (existing.digest ?? "") !== "" ? "collected" : "noop",
       windowStart: existing.window_start,
       windowEnd: existing.window_end,
       runsSwept: existing.runs_swept,
@@ -1180,12 +1237,16 @@ async function collectFrictionOnce(deps: CollectDeps): Promise<CollectResult> {
   const swept = sweptRunKeys(data, allRuns.map((r) => r.agentInstanceKey));
   const byInstant = (a: AgentInstanceSummary, b: AgentInstanceSummary) =>
     Date.parse(runInstant(a) ?? "") - Date.parse(runInstant(b) ?? "");
+  // Issue #1382: each run's own START instant (engine creationDate), canonicalised for SQL ordering.
+  const startedAt = new Map(allRuns.map((r) => [r.agentInstanceKey, isoOrNull(r.creationDate ?? null)]));
   const candidates = allRuns
     // Skip a ledgered run only while its instant is unchanged: an active run that gained history
     // since it was swept is re-read (earlier signals are deduped by id below) — #1098 review.
     .filter((run) => swept.get(run.agentInstanceKey) !== (runInstant(run) ?? windowEnd) && inWindow(runInstant(run), readStart, windowEnd))
     .sort(byInstant);
-  const fullyRead: { key: string; instant: string }[] = [];
+  // `truncated`: the history was cut by the byte cap, so the run is ledgered (never re-read) but does
+  // NOT count as a clean run toward fix verification — an unread covered error could hide beyond the cap.
+  const fullyRead: { key: string; instant: string; truncated?: boolean }[] = [];
   let firstUnread: string | null = null;
   for (const [i, run] of candidates.entries()) {
     const instant = runInstant(run) ?? windowEnd;
@@ -1198,7 +1259,7 @@ async function collectFrictionOnce(deps: CollectDeps): Promise<CollectResult> {
           run: run.agentInstanceKey,
         });
         pushRun(run, instant, history);
-        fullyRead.push({ key: run.agentInstanceKey, instant });
+        fullyRead.push({ key: run.agentInstanceKey, instant, truncated: true });
         // Every LATER candidate is still unread: clamp the watermark to the next one so it is never
         // skipped past (#1098 adversarial review).
         const next = candidates[i + 1];
@@ -1274,6 +1335,8 @@ async function collectFrictionOnce(deps: CollectDeps): Promise<CollectResult> {
         runUrl: job.processInstanceKey ? cockpitUrlFor(deps.baseUrl, String(job.processInstanceKey)) : null,
         fingerprint: normaliseMessage(`${job.type} ${state.toLowerCase()}`),
         excerpt: redact(`${job.type} @ ${job.elementId ?? "?"} (instance ${job.processInstanceKey}): ${what}`),
+        // A timed-out job's lease lapsed at its deadline; a failed job carries no time (issue #1382).
+        occurredAt: state === "TIMED_OUT" ? isoOrNull(job.deadline) : null,
       });
     }
   }
@@ -1297,6 +1360,7 @@ async function collectFrictionOnce(deps: CollectDeps): Promise<CollectResult> {
       runUrl: inc.processInstanceKey ? cockpitUrlFor(deps.baseUrl, String(inc.processInstanceKey)) : null,
       fingerprint: normaliseMessage(msg),
       excerpt: redact(`${inc.elementId ?? "?"} (instance ${inc.processInstanceKey}): ${msg}`).slice(0, 400),
+      occurredAt: null, // the engine reports no incident time
     });
   }
   const db = data.source().db;
@@ -1326,6 +1390,7 @@ async function collectFrictionOnce(deps: CollectDeps): Promise<CollectResult> {
       runUrl: escalationSubjectUrl(e.subject),
       fingerprint: normaliseMessage(q.split("\n")[0] ?? q),
       excerpt: redact(e.subject ? `[${e.subject}] ${q}` : q).replace(/\s+/g, " ").slice(0, 400),
+      occurredAt: isoOrNull(e.at),
     });
   }
 
@@ -1347,7 +1412,11 @@ async function collectFrictionOnce(deps: CollectDeps): Promise<CollectResult> {
   // A run re-read only through the overlap that yielded nothing new was already swept: drop it.
   for (let i = runs.length - 1; i >= 0; i--) if (runs[i]?.overlapOnly && runs[i]?.signals === 0) runs.splice(i, 1);
 
-  const digest = signals.length > 0 ? buildDigest({ start: windowStart, end: windowEnd }, signals, runs, config.digestMaxChars) : "";
+  // Outage signals are stored (below) but never shown to the analyst: its findings' evidence can then
+  // only cite the same eligible (non-outage) records the filing recount uses (issue #1382 review).
+  const outages = listOutages(data);
+  const eligible = signals.filter((s) => !inOutage(s.occurredAt, outages));
+  const digest = eligible.length > 0 ? buildDigest({ start: windowStart, end: windowEnd }, eligible, runs, config.digestMaxChars) : "";
   let openFindings: string[] = [];
   if (signals.length > 0 && deps.github) {
     try {
@@ -1361,7 +1430,9 @@ async function collectFrictionOnce(deps: CollectDeps): Promise<CollectResult> {
   // ── Commit: signals + sweep row + watermark CAS, atomically. ──
   const counts = countByKind(signals);
   const at = deps.now.toISOString();
-  const status: CollectResult["status"] = signals.length > 0 ? "collected" : "noop";
+  // Outage-only signals are stored for audit but give the analyst nothing: treat as a noop so the
+  // fix check runs now instead of launching an analyst with an empty digest (issue #1382 review).
+  const status: CollectResult["status"] = eligible.length > 0 ? "collected" : "noop";
   // The commit runs SYNCHRONOUSLY on the raw connection (issue #1075 review): the async gateway `tx`
   // awaits its callback on a SHARED connection without serialization, so an `acquireLease` takeover
   // landing at any `await` after the fence check would join this very transaction and the stale sweep
@@ -1388,20 +1459,41 @@ async function collectFrictionOnce(deps: CollectDeps): Promise<CollectResult> {
         at,
       ]);
     }
+    // Issue #1382: one row per distinct agent run, first-seen time — the fix-verification run budget.
+    // Populated from every run whose history was read (`fullyRead`, including a clean run first seen
+    // through the overlap and so dropped from `runs`) plus every signal-bearing run; INSERT OR IGNORE
+    // keeps re-reads from inflating the count.
+    // A truncated (byte-capped) history is excluded: it was not fully read, so it cannot vouch for a clean run.
+    const truncated = new Set(fullyRead.filter((r) => r.truncated).map((r) => r.key));
+    // Every candidate NOT fully read this sweep (deferred by the byte cap) also loses any earlier
+    // entry: a deferred re-read may carry new covered errors nobody has read yet (#1382 review).
+    const readKeys = new Set(fullyRead.map((r) => r.key));
+    for (const c of candidates) {
+      if (!readKeys.has(c.agentInstanceKey)) t.exec("DELETE FROM friction_run_log WHERE run_key = ?", [c.agentInstanceKey]);
+    }
+    for (const key of new Set([...fullyRead.map((r) => r.key), ...runs.map((r) => r.runKey)])) {
+      if (truncated.has(key)) {
+        // Revoke an earlier entry too: a re-read that is now truncated may hide a new covered error
+        // past the cap, so the run no longer vouches for a fix until a later sweep reads it in full.
+        t.exec("DELETE FROM friction_run_log WHERE run_key = ?", [key]);
+        continue;
+      }
+      t.exec("INSERT OR IGNORE INTO friction_run_log (run_key, first_seen_at, started_at) VALUES (?, ?, ?)", [key, at, startedAt.get(key) ?? null]);
+    }
     // Prune ledger rows the next sweep's read window can no longer reach.
     const horizon = new Date(Date.parse(windowEnd) - SWEEP_OVERLAP_MS).toISOString();
     t.exec("DELETE FROM friction_swept_runs WHERE run_instant <= ?", [horizon]);
     for (const s of signals) {
       t.exec(
-        "INSERT OR IGNORE INTO friction_signals (id, sweep_key, kind, run_key, run_url, fingerprint, excerpt, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        [s.id, sweepKey, s.kind, s.runKey, s.runUrl, s.fingerprint, s.excerpt, at],
+        "INSERT OR IGNORE INTO friction_signals (id, sweep_key, kind, run_key, run_url, fingerprint, excerpt, created_at, occurred_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [s.id, sweepKey, s.kind, s.runKey, s.runUrl, s.fingerprint, s.excerpt, at, s.occurredAt ?? null],
       );
     }
     t.exec(
       `INSERT INTO friction_sweeps (sweep_key, window_start, window_end, status, runs_swept, signal_count,
          tool_error_count, permission_block_count, timeout_count, missing_generated_count, repeated_command_count,
-         failed_job_count, incident_count, escalation_count, self_reported_count, tokens_total, digest, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         failed_job_count, incident_count, escalation_count, self_reported_count, tokens_total, digest, created_at, updated_at, listing_truncated)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         sweepKey,
         windowStart,
@@ -1422,6 +1514,10 @@ async function collectFrictionOnce(deps: CollectDeps): Promise<CollectResult> {
         digest || null,
         at,
         at,
+        // An incomplete listing (page/byte ceiling) may hide an UPDATED run whose earlier run-log
+        // entry was not revoked: withhold clean-run verification until a complete sweep (#1382 review).
+        // Either listing counts: an updated run beyond the OVERLAP cap is just as unread (#1382 review).
+        listed.truncated || overlap?.truncated ? 1 : null,
       ],
     );
     return false;
@@ -1521,6 +1617,14 @@ export interface FileDeps {
   /** Host-built evidence links (the `run_url` of each persisted signal behind `signalFingerprints`),
    *  deduplicated — appended to every issue body / recurrence comment, never left to the analyst. */
   evidenceLinks: (signalFingerprints: readonly string[]) => string[];
+  /** Issue #1382: the range of real times of the counted signals (printed in bodies/comments). */
+  occurredRange?: (signalFingerprints: readonly string[]) => { first: string; last: string } | null;
+  /** Issue #1382: issues already covering any of these signal fingerprints (recurrence by overlap). */
+  issuesForSignals?: (signalFingerprints: readonly string[]) => number[];
+  /** Issue #1382: persist the signal fingerprints an issue covers. */
+  recordIssueSignals?: (issueNumber: number, signalFingerprints: readonly string[]) => Promise<void>;
+  /** Issue #1382: whether the issue is marked fixed — its recurrences are then judged by {@link checkFixes}. */
+  hasFix?: (issueNumber: number) => boolean;
   /** The sweep's stable key (its process instance key). When set, every write carries
    *  {@link sweepMarker} and is reconciled against GitHub first, making a replayed job idempotent. */
   sweepKey?: string;
@@ -1534,9 +1638,12 @@ export interface FileDeps {
 export interface FrictionIssueIndex {
   byFp: Map<string, FrictionIssue>;
   bySha: Map<string, FrictionIssue>;
+  /** Every friction issue by number (issue #1382: recurrence by signal overlap). */
+  byNumber: Map<number, FrictionIssue>;
 }
 
 function indexIssue(index: FrictionIssueIndex, issue: FrictionIssue): void {
+  index.byNumber.set(issue.number, issue);
   const fp = parseFingerprintMarker(issue.body);
   // The redaction-proof digest marker wins; a legacy issue without one falls back to its slug.
   const sha = parseFingerprintShaMarker(issue.body) ?? (fp ? fingerprintSha(fp) : null);
@@ -1552,7 +1659,7 @@ function indexIssue(index: FrictionIssueIndex, issue: FrictionIssue): void {
 
 /** Drain the friction-issue listing into a dedupe index; throws (fail closed) when incomplete. */
 async function loadIssueIndex(github: FrictionGithub, repo: string): Promise<FrictionIssueIndex> {
-  const index: FrictionIssueIndex = { byFp: new Map(), bySha: new Map() };
+  const index: FrictionIssueIndex = { byFp: new Map(), bySha: new Map(), byNumber: new Map() };
   for (let page = 1; page <= ISSUE_PAGE_CAP; page++) {
     const { issues, more } = await github.listIssuesPage(repo, FRICTION_LABEL, page);
     for (const issue of issues) indexIssue(index, issue);
@@ -1564,6 +1671,352 @@ async function loadIssueIndex(github: FrictionGithub, repo: string): Promise<Fri
 /** Thrown when the sweep lost its lease mid-filing: the worker stops and reports `failed`. */
 export class LeaseLostError extends Error {}
 
+/** SQL predicate (over `friction_signals`) that is true unless the signal's real time falls inside an
+ *  operator-declared outage window (issue #1382). A signal with no known time is never excluded. Such
+ *  signals stay persisted; they just don't count toward thresholds, recurrence, reopening or regressions. */
+export const OUTSIDE_OUTAGE =
+  "NOT EXISTS (SELECT 1 FROM friction_outages o WHERE friction_signals.occurred_at IS NOT NULL AND friction_signals.occurred_at >= o.start_at AND friction_signals.occurred_at <= o.end_at)";
+
+export interface FrictionOutage {
+  id: number;
+  start_at: string;
+  end_at: string;
+  reason: string;
+  created_at: string;
+}
+
+/** Declare an outage window `[start, end]` (issue #1382). Returns the stored row, or an error string. */
+export async function addOutage(data: DataLayer, input: { start: unknown; end: unknown; reason: unknown }, now: Date = new Date()): Promise<FrictionOutage | string> {
+  const start = typeof input.start === "string" ? isoOrNull(input.start) : null;
+  const end = typeof input.end === "string" ? isoOrNull(input.end) : null;
+  const reason = typeof input.reason === "string" ? redact(input.reason.trim()).slice(0, 500) : "";
+  if (!start || !end) return "`start` and `end` must be ISO-8601 instants";
+  if (end < start) return "`end` must not be before `start`";
+  if (reason === "") return "`reason` is required";
+  const at = now.toISOString();
+  // Queued via syncTx: an unqueued write on the shared connection could join another handler's
+  // suspended transaction and be undone by its rollback after this API already reported success.
+  await syncTx(data.source().db, (t) => t.exec("INSERT INTO friction_outages (start_at, end_at, reason, created_at) VALUES (?, ?, ?, ?)", [start, end, reason, at]));
+  const row = data.source().db.all<FrictionOutage>("SELECT * FROM friction_outages WHERE start_at = ? AND end_at = ? AND created_at = ? ORDER BY id DESC LIMIT 1", [start, end, at])[0];
+  return row ?? "outage not stored";
+}
+
+/** Every declared outage window, oldest first. */
+export function listOutages(data: DataLayer): FrictionOutage[] {
+  return data.source().db.all<FrictionOutage>("SELECT * FROM friction_outages ORDER BY start_at, id");
+}
+
+/** Whether `ts` falls inside any of `outages` (pure; mirrors {@link OUTSIDE_OUTAGE}). */
+export function inOutage(ts: string | null | undefined, outages: readonly Pick<FrictionOutage, "start_at" | "end_at">[]): boolean {
+  const t = isoOrNull(ts);
+  return t !== null && outages.some((o) => t >= o.start_at && t <= o.end_at);
+}
+
+/** The range of real times of this sweep's counted (non-outage) signals behind `signalFingerprints`. */
+export function signalTimeRange(data: DataLayer, sweepKey: string, signalFingerprints: readonly string[]): { first: string; last: string } | null {
+  const fps = [...new Set(signalFingerprints)].slice(0, 200);
+  if (sweepKey === "" || fps.length === 0) return null;
+  const row = data
+    .source()
+    .db.all<{ a: string | null; b: string | null }>(
+      `SELECT MIN(occurred_at) AS a, MAX(occurred_at) AS b FROM friction_signals WHERE sweep_key = ? AND fingerprint IN (${fps.map(() => "?").join(", ")}) AND occurred_at IS NOT NULL AND ${OUTSIDE_OUTAGE}`,
+      [sweepKey, ...fps],
+    )[0];
+  return row?.a && row.b ? { first: row.a, last: row.b } : null;
+}
+
+/** Render a real-time range compactly: `2026-12-17 03:42–03:48Z` on one day, else both full instants. */
+export function formatOccurred(range: { first: string; last: string } | null | undefined): string | null {
+  if (!range) return null;
+  const a = range.first.slice(0, 16).replace("T", " ");
+  const b = range.last.slice(0, 16).replace("T", " ");
+  if (a === b) return `${a}Z`;
+  return a.slice(0, 10) === b.slice(0, 10) ? `${a}–${b.slice(11)}Z` : `${a}Z – ${b}Z`;
+}
+
+// ── Issue ↔ signal coverage and fix checks (issue #1382) ─────────────────────────────────────────
+
+/** Persist the signal fingerprints a filed issue covers (idempotent). */
+export async function recordIssueSignals(
+  data: DataLayer,
+  repo: string,
+  issueNumber: number,
+  signalFingerprints: readonly string[],
+  now: Date | (() => Date) = () => new Date(),
+  holder?: string,
+): Promise<void> {
+  const fps = [...new Set(signalFingerprints.filter((f) => f !== ""))].slice(0, 200);
+  if (fps.length === 0) return;
+  const clock = typeof now === "function" ? now : () => now;
+  // Synchronous critical section (issue #1382 review): `acquireLease` writes outside the `serialTx`
+  // queue, so an async transaction could let a takeover interleave at an `await` between the fence
+  // check and the inserts. With no await between BEGIN and COMMIT nothing can interleave.
+  await syncTx(data.source().db, (t) => {
+    // Read the clock INSIDE the queued callback (issue #1382 review): an instant captured before the
+    // queue wait would let a lease that expired while this write was queued still pass the fence.
+    const at = clock().toISOString();
+    // An expired or superseded sweep must not alter shared overlap/regression state.
+    if (holder !== undefined && !leaseFenceHolds(t, holder, at)) throw new LeaseLostError("friction sweep lease lost before recording issue coverage");
+    for (const fp of fps) {
+      t.exec("INSERT OR IGNORE INTO friction_issue_signals (repo, issue_number, fingerprint, created_at) VALUES (?, ?, ?, ?)", [repo, issueNumber, fp, at]);
+    }
+  });
+}
+
+/** Issues in `repo` that cover any of `signalFingerprints`, most-overlapping first. */
+export function issuesCoveringSignals(data: DataLayer, repo: string, signalFingerprints: readonly string[]): number[] {
+  const fps = [...new Set(signalFingerprints)].slice(0, 200);
+  if (fps.length === 0) return [];
+  return data
+    .source()
+    .db.all<{ n: number }>(
+      `SELECT issue_number AS n FROM friction_issue_signals WHERE repo = ? AND fingerprint IN (${fps.map(() => "?").join(", ")}) GROUP BY issue_number ORDER BY COUNT(*) DESC, issue_number`,
+      [repo, ...fps],
+    )
+    .map((r) => Number(r.n));
+}
+
+export interface FrictionFix {
+  repo: string;
+  issue_number: number;
+  version: string;
+  deployed_at: string;
+  status: string;
+  checked_at: string | null;
+  created_at: string;
+}
+
+/** Mark an issue "fixed in <version>, deployed at T" (issue #1382). Re-marking resets the check. */
+export async function markFixed(
+  data: DataLayer,
+  input: { repo: string; issue: unknown; version: unknown; deployedAt: unknown },
+  now: Date = new Date(),
+): Promise<FrictionFix | string> {
+  const issue = Number(input.issue);
+  const version = typeof input.version === "string" ? input.version.trim().slice(0, 100) : "";
+  const deployedAt = typeof input.deployedAt === "string" ? isoOrNull(input.deployedAt) : null;
+  if (!/^[\w.-]+\/[\w.-]+$/.test(input.repo)) return "no friction repo (`repo` or NANO_FRICTION_REPO)";
+  if (!Number.isInteger(issue) || issue <= 0) return "`issue` must be a positive issue number";
+  if (version === "") return "`version` is required";
+  if (!deployedAt) return "`deployedAt` must be an ISO-8601 instant";
+  // Without coverage a fix can never be judged (no signal to watch, verification stays pending
+  // forever): reject it with an actionable error instead of silently accepting it.
+  const covered = data.source().db.all<{ n: number }>("SELECT COUNT(*) AS n FROM friction_issue_signals WHERE repo = ? AND issue_number = ?", [input.repo, issue])[0];
+  if (Number(covered?.n ?? 0) === 0) {
+    return `issue #${issue} has no recorded signal coverage (filed before coverage tracking, or not a friction-filed issue); it cannot be fix-checked`;
+  }
+  const at = now.toISOString();
+  // Queued via syncTx (see addOutage): never joins another handler's open transaction.
+  await syncTx(data.source().db, (t) =>
+    t.exec(
+    `INSERT INTO friction_fixes (repo, issue_number, version, deployed_at, status, checked_at, created_at) VALUES (?, ?, ?, ?, 'pending', NULL, ?)
+     ON CONFLICT(repo, issue_number) DO UPDATE SET version = excluded.version, deployed_at = excluded.deployed_at, status = 'pending', checked_at = NULL`,
+    [input.repo, issue, version, deployedAt, at],
+    ),
+  );
+  return fixFor(data, input.repo, issue) ?? "fix not stored";
+}
+
+export function fixFor(data: DataLayer, repo: string, issueNumber: number): FrictionFix | null {
+  return data.source().db.all<FrictionFix>("SELECT * FROM friction_fixes WHERE repo = ? AND issue_number = ?", [repo, issueNumber])[0] ?? null;
+}
+
+export interface FixCheckDeps {
+  data: DataLayer;
+  github: Pick<FrictionGithub, "comment" | "listComments" | "updateComment" | "reopen" | "close" | "getIssue">;
+  repo: string;
+  /** Clean runs needed since the deploy before a fix counts as verified. */
+  verifyRuns: number;
+  leaseHeld: () => boolean;
+  now: Date;
+}
+
+export interface FixCheckResult {
+  regressed: number[];
+  verified: number[];
+  pending: number[];
+}
+
+/** A GitHub error meaning the issue itself is gone (deleted → 404, transferred/removed → 410). */
+export function isMissingIssueError(e: unknown): boolean {
+  const msg = e instanceof Error ? e.message : String(e);
+  return /(?:\bHTTP |→ )(?:404|410)\b|\bNot Found\b|\bGone\b/.test(msg);
+}
+
+/** Check every pending fix in `repo` (issue #1382). A covered signal that occurred after the deploy
+ *  (outside any outage) is a regression: reopen with the evidence. Otherwise, once `verifyRuns` runs
+ *  have been swept since the deploy, post a verified comment and close as completed. Signals that
+ *  occurred at or before the deploy never count. A fix whose issue covers no signal stays pending. */
+export function checkFixes(deps: FixCheckDeps): Promise<FixCheckResult> {
+  // Serialized per data layer: two reactivated collect jobs sharing one sweep lease must not both read
+  // an empty notification ledger/comment list before either posts (duplicate comments, #1382 review).
+  const key = deps.data.source().db;
+  const prev = fixCheckChains.get(key) ?? Promise.resolve();
+  const run = prev.then(
+    () => checkFixesNow(deps),
+    () => checkFixesNow(deps),
+  );
+  fixCheckChains.set(
+    key,
+    run.then(
+      () => undefined,
+      () => undefined,
+    ),
+  );
+  return run;
+}
+
+const fixCheckChains = new WeakMap<object, Promise<void>>();
+
+async function checkFixesNow(deps: FixCheckDeps): Promise<FixCheckResult> {
+  const { data, repo } = deps;
+  const out: FixCheckResult = { regressed: [], verified: [], pending: [] };
+  const db = data.source().db;
+  const fixes = db.all<FrictionFix>("SELECT * FROM friction_fixes WHERE repo = ? AND status IN ('pending', 'verified') ORDER BY issue_number", [repo]);
+  const at = deps.now.toISOString();
+  // Fence every GitHub action and status write by the fix revision this check read: an operator who
+  // re-marks the issue mid-check (new version/deploy, status reset to pending) must not have the stale
+  // verdict consume the new check.
+  const current = (fix: FrictionFix): boolean => {
+    const cur = fixFor(data, repo, fix.issue_number);
+    return !!cur && cur.version === fix.version && cur.deployed_at === fix.deployed_at && cur.status === fix.status;
+  };
+  const write = async (fix: FrictionFix, status: string): Promise<boolean> => {
+    // Queued via syncTx (see addOutage) so the status write commits on its own.
+    const r = await syncTx(db, (t) =>
+      t.exec("UPDATE friction_fixes SET status = ?, checked_at = ? WHERE repo = ? AND issue_number = ? AND version = ? AND deployed_at = ? AND status = ?", [
+        status,
+        at,
+        repo,
+        fix.issue_number,
+        fix.version,
+        fix.deployed_at,
+        fix.status,
+      ]),
+    );
+    return r.changed === 1;
+  };
+  const latestListingTruncated = (): boolean =>
+    db.all<{ t: number | null }>("SELECT listing_truncated AS t FROM friction_sweeps WHERE status <> 'skipped' ORDER BY window_end DESC, created_at DESC LIMIT 1")[0]?.t === 1;
+  type Verdict = { kind: "pending" } | { kind: "regressed"; hits: { occurred_at: string; run_url: string | null; run_key: string }[] } | { kind: "verified"; swept: number };
+  // Eligibility is re-derived from the DB on every call — before notifying AND again right before the
+  // state change — never cached from a first read (a signal landing mid-check flips the verdict).
+  const evaluate = (fix: FrictionFix): Verdict => {
+    const fps = db
+      .all<{ fingerprint: string }>("SELECT fingerprint FROM friction_issue_signals WHERE repo = ? AND issue_number = ?", [repo, fix.issue_number])
+      .map((r) => r.fingerprint);
+    if (fps.length === 0) return { kind: "pending" };
+    const marks = fps.map(() => "?").join(", ");
+    const hits = db.all<{ occurred_at: string; run_url: string | null; run_key: string }>(
+      `SELECT occurred_at, run_url, run_key FROM friction_signals WHERE fingerprint IN (${marks}) AND occurred_at IS NOT NULL AND occurred_at > ? AND ${OUTSIDE_OUTAGE} ORDER BY occurred_at`,
+      [...fps, fix.deployed_at],
+    );
+    if (hits.length > 0) return { kind: "regressed", hits };
+    // A verified fix is still watched for regressions, but never re-verified.
+    if (fix.status === "verified") return { kind: "pending" };
+    // The latest sweep's agent-instance listing hit its ceiling: a run updated past it may still hold
+    // a stale run-log entry, so clean-run verification waits for a complete listing (regressions above
+    // are still judged).
+    if (latestListingTruncated()) return { kind: "pending" };
+    // Count DISTINCT agent runs that STARTED after the deploy: a re-read of one ongoing run must not
+    // consume the verification budget, and a run started before the deploy (even if first swept
+    // after it) ran the old code, so it never vouches for the fix. An unknown start never counts.
+    const swept = Number(
+      db.all<{ n: number | null }>("SELECT COUNT(*) AS n FROM friction_run_log WHERE started_at IS NOT NULL AND started_at > ?", [fix.deployed_at])[0]?.n ?? 0,
+    );
+    return swept < deps.verifyRuns ? { kind: "pending" } : { kind: "verified", swept };
+  };
+  // Notifications are deduped by (fix revision, event): a retried check never comments twice.
+  const notified = (fix: FrictionFix, event: string): boolean =>
+    db.all<{ n: number }>(
+      "SELECT COUNT(*) AS n FROM friction_fix_notifications WHERE repo = ? AND issue_number = ? AND version = ? AND deployed_at = ? AND event = ?",
+      [repo, fix.issue_number, fix.version, fix.deployed_at, event],
+    )[0]?.n === 1;
+  // `stillDue` re-derives the verdict after every await, so an outage declared (or a covered signal
+  // persisted) while GitHub is answering never publishes a stale notification.
+  const notify = async (fix: FrictionFix, event: string, body: string, stillDue: () => boolean): Promise<boolean> => {
+    if (notified(fix, event)) return true;
+    if (!deps.leaseHeld()) throw new LeaseLostError(`friction sweep lease lost before posting a ${event} comment`);
+    if (!current(fix)) return false;
+    // Idempotent on GitHub too: a crash between the POST and the ledger insert must not duplicate the
+    // comment on recovery, so a comment already carrying this revision's marker is updated instead.
+    const marker = fixNotificationMarker(fix, event);
+    const marked = `${body}\n${marker}`;
+    const existing = (await deps.github.listComments(repo, fix.issue_number)).find((c) => c.body.includes(marker));
+    if (!deps.leaseHeld()) throw new LeaseLostError(`friction sweep lease lost before posting a ${event} comment`);
+    if (!current(fix) || !stillDue()) return false;
+    if (existing) await deps.github.updateComment(repo, existing.id, marked);
+    else await deps.github.comment(repo, fix.issue_number, marked);
+    await syncTx(db, (t) =>
+      t.exec("INSERT OR IGNORE INTO friction_fix_notifications (repo, issue_number, version, deployed_at, event, notified_at) VALUES (?, ?, ?, ?, ?, ?)", [
+        repo,
+        fix.issue_number,
+        fix.version,
+        fix.deployed_at,
+        event,
+        at,
+      ]),
+    );
+    return true;
+  };
+  const checkOne = async (fix: FrictionFix): Promise<void> => {
+    const verdict = evaluate(fix);
+    if (verdict.kind === "regressed") {
+      const { hits } = verdict;
+      const runs = new Set(hits.map((h) => h.run_key)).size;
+      const range = formatOccurred({ first: hits[0]?.occurred_at ?? "", last: hits[hits.length - 1]?.occurred_at ?? "" });
+      const body = redact(
+        [
+          `Regression: ${hits.length} occurrence(s) across ${runs} run(s) since ${fix.version} was deployed at ${fix.deployed_at}, occurred ${range}.`,
+          ...evidenceSection(hits.map((h) => h.run_url ?? "")),
+          "",
+          "<!-- nano-friction-regression -->",
+        ].join("\n"),
+      );
+      // stillDue compares the whole verdict (the hit snapshot the body cites), not just its kind: an
+      // outage excluding one of several hits keeps the verdict `regressed` but invalidates the body.
+      const snapshot = JSON.stringify(verdict);
+      if (!(await notify(fix, "regressed", body, () => JSON.stringify(evaluate(fix)) === snapshot))) return;
+      // Preserve the state found: reopen only an issue still closed as completed (the shipped fix),
+      // never one a human closed otherwise or already reopened. Lease, revision and eligibility are
+      // re-checked AFTER the GET, immediately before the state change (the GET is an await).
+      const issue = await deps.github.getIssue(repo, fix.issue_number);
+      if (!deps.leaseHeld()) throw new LeaseLostError("friction sweep lease lost before reopening a regressed fix");
+      if (!current(fix) || evaluate(fix).kind !== "regressed") return;
+      if (issue?.state === "closed" && issue.stateReason === "completed") await deps.github.reopen(repo, fix.issue_number);
+      if (await write(fix, "regressed")) out.regressed.push(fix.issue_number);
+      return;
+    }
+    if (verdict.kind === "pending") {
+      if (fix.status === "verified") return;
+      await write(fix, fix.status);
+      out.pending.push(fix.issue_number);
+      return;
+    }
+    const { swept } = verdict;
+    const body = `verified: 0 occurrences across ${swept} runs since ${fix.version} deployed (${fix.deployed_at}).\n\n<!-- nano-friction-verified -->`;
+    const snapshot = JSON.stringify(verdict);
+    if (!(await notify(fix, "verified", body, () => JSON.stringify(evaluate(fix)) === snapshot))) return;
+    // Preserve the state found: close only an issue that is still open. Re-check lease, revision and
+    // eligibility after the GET, immediately before the state change.
+    const issue = await deps.github.getIssue(repo, fix.issue_number);
+    if (!deps.leaseHeld()) throw new LeaseLostError("friction sweep lease lost before closing a verified fix");
+    if (!current(fix) || evaluate(fix).kind !== "verified") return;
+    if (issue?.state === "open") await deps.github.close(repo, fix.issue_number);
+    if (await write(fix, "verified")) out.verified.push(fix.issue_number);
+  };
+  for (const fix of fixes) {
+    try {
+      await checkOne(fix);
+    } catch (e) {
+      // A deleted/transferred issue must not wedge every later fix behind it: skip it and keep
+      // checking the rest. Lease loss (and any other failure) still aborts the sweep.
+      if (e instanceof LeaseLostError || !isMissingIssueError(e)) throw e;
+    }
+  }
+  return out;
+}
+
 /** Cap on host-built evidence links per issue/comment. */
 export const MAX_EVIDENCE_LINKS = 10;
 
@@ -1574,7 +2027,7 @@ export function signalRunUrls(data: DataLayer, sweepKey: string, signalFingerpri
   return data
     .source()
     .db.all<{ u: string }>(
-      `SELECT DISTINCT run_url AS u FROM friction_signals WHERE sweep_key = ? AND fingerprint IN (${fps.map(() => "?").join(", ")}) AND run_url IS NOT NULL AND run_url <> '' ORDER BY run_url LIMIT ?`,
+      `SELECT DISTINCT run_url AS u FROM friction_signals WHERE sweep_key = ? AND fingerprint IN (${fps.map(() => "?").join(", ")}) AND ${OUTSIDE_OUTAGE} AND run_url IS NOT NULL AND run_url <> '' ORDER BY run_url LIMIT ?`,
       [sweepKey, ...fps, MAX_EVIDENCE_LINKS],
     )
     .map((r) => String(r.u));
@@ -1636,7 +2089,7 @@ export function observedSignalCounts(data: DataLayer, sweepKey: string, signalFi
   const row = data
     .source()
     .db.all<{ n: number; r: number }>(
-      `SELECT COUNT(*) AS n, COUNT(DISTINCT run_key) AS r FROM friction_signals WHERE sweep_key = ? AND fingerprint IN (${fps.map(() => "?").join(", ")})`,
+      `SELECT COUNT(*) AS n, COUNT(DISTINCT run_key) AS r FROM friction_signals WHERE sweep_key = ? AND fingerprint IN (${fps.map(() => "?").join(", ")}) AND ${OUTSIDE_OUTAGE}`,
       [sweepKey, ...fps],
     )[0];
   return { occurrences: Number(row?.n ?? 0), runs: Number(row?.r ?? 0) };
@@ -1648,7 +2101,11 @@ export interface FileResult {
   skipped: number;
 }
 
-function issueBody(f: FrictionFinding, window: { start: string; end: string }, links: readonly string[], marker: string | null): string {
+function observedWhen(window: { start: string; end: string }, occurred: string | null): string {
+  return occurred ? `occurred ${occurred} (sweep window ${window.start} → ${window.end})` : `window ${window.start} → ${window.end}`;
+}
+
+function issueBody(f: FrictionFinding, window: { start: string; end: string }, links: readonly string[], marker: string | null, occurred: string | null = null): string {
   // The dedupe markers are appended AFTER redaction: they are computed from the stable, unredacted
   // fingerprint (as a digest, so no raw text leaks) and the sweep key, so redaction can never alter
   // or strip them — a replay must always find the issue it already filed (issue #1078).
@@ -1658,7 +2115,7 @@ function issueBody(f: FrictionFinding, window: { start: string; end: string }, l
       fingerprintMarker(f.fingerprint),
       `**Fix surface:** ${f.fixSurface}  `,
       `**Target repo:** ${f.targetRepo}  `,
-      `**Observed:** ${f.occurrences} occurrence(s) across ${f.runs} run(s), window ${window.start} → ${window.end}`,
+      `**Observed:** ${f.occurrences} occurrence(s) across ${f.runs} run(s), ${observedWhen(window, occurred)}`,
       "",
       "## Evidence",
       f.evidence || "_(none supplied)_",
@@ -1672,10 +2129,12 @@ function issueBody(f: FrictionFinding, window: { start: string; end: string }, l
   )}`;
 }
 
-function recurrenceComment(f: FrictionFinding, window: { start: string; end: string }, links: readonly string[], marker: string | null): string {
+function recurrenceComment(f: FrictionFinding, window: { start: string; end: string }, links: readonly string[], marker: string | null, occurred: string | null = null): string {
   return `${marker ? `${marker}\n` : ""}${redact(
     [
-      `Seen again: ${f.occurrences} occurrence(s) across ${f.runs} run(s) in ${window.start} → ${window.end}.`,
+      occurred
+        ? `Seen again: ${f.occurrences} occurrence(s) across ${f.runs} run(s), occurred ${occurred} (sweep window ${window.start} → ${window.end}).`
+        : `Seen again: ${f.occurrences} occurrence(s) across ${f.runs} run(s) in ${window.start} → ${window.end}.`,
       "",
       f.evidence || "_(no new evidence supplied)_",
       ...evidenceSection(links),
@@ -1715,6 +2174,7 @@ export async function fileFindings(deps: FileDeps, findingsIn: readonly Friction
   if (deps.issueIndex) deps.issueIndex.value = index;
   const openByFp = index.byFp;
   const openBySha = index.bySha;
+  const byNumber = index.byNumber;
   const marker = deps.sweepKey ? sweepMarker(deps.sweepKey) : null;
   for (const f of byFp.values()) {
     // Match by fingerprint only: an agent-supplied `existingIssue` is untrusted — a stale or wrong
@@ -1723,18 +2183,28 @@ export async function fileFindings(deps: FileDeps, findingsIn: readonly Friction
     // findings may have changed it, and a missed match would open a duplicate issue (issue #1078).
     // A stored original digest is authoritative: never fall back to the (possibly redacted, shared)
     // slug, or a different original that redacted to the same slug would update an unrelated issue.
-    const match = f.filedFingerprintSha
-      ? openBySha.get(f.filedFingerprintSha)
-      : (openBySha.get(fingerprintSha(f.fingerprint)) ?? openByFp.get(f.fingerprint));
+    // Fall back to signal-fingerprint overlap with an issue filed earlier (issue #1382), so a reworded
+    // slug still lands on the issue that covers the same signals.
+    // Only fingerprints this sweep actually observed may drive overlap matching and coverage writes:
+    // an unobserved one would select (and extend) an unrelated issue (issue #1382 review).
+    const fps = (f.signalFingerprints ?? []).filter((fp) => deps.observed([fp]).runs > 0);
+    const match =
+      (f.filedFingerprintSha ? openBySha.get(f.filedFingerprintSha) : (openBySha.get(fingerprintSha(f.fingerprint)) ?? openByFp.get(f.fingerprint))) ??
+      (deps.issuesForSignals?.(fps) ?? []).map((n) => byNumber.get(n)).find((i): i is FrictionIssue => i !== undefined);
     // Never trust the analyst's counts alone: take the smaller of its figure and the host recount —
     // for recurrences too, and skip one the persisted signals do not support at all.
-    const seen = deps.observed(f.signalFingerprints ?? []);
+    const seen = deps.observed(fps);
     f.occurrences = Math.min(f.occurrences, seen.occurrences);
     f.runs = Math.min(f.runs, seen.runs);
     const matchUrl = match ? match.url || `https://github.com/${deps.config.repo}/issues/${match.number}` : "";
     // Write-replay reconcile (issue #1077): this sweep already opened the issue on an earlier attempt.
     if (match && marker && match.body.includes(marker)) {
-      result.created.push(matchUrl);
+      // Persist coverage before returning (the original create's coverage write may have failed, or
+      // a sibling finding overlaps this issue) — fenced by the live lease (issue #1382 review).
+      if (!deps.leaseHeld()) throw new LeaseLostError("friction sweep lease lost before recording issue coverage");
+      await deps.recordIssueSignals?.(match.number, fps);
+      // Dedupe: a sibling finding overlapping an issue this sweep already counted must not count it twice.
+      if (!result.created.includes(matchUrl)) result.created.push(matchUrl);
       continue;
     }
     if (match) {
@@ -1742,14 +2212,34 @@ export async function fileFindings(deps: FileDeps, findingsIn: readonly Friction
         result.skipped++;
         continue;
       }
-      const alreadyCommented = marker !== null && (await deps.github.listComments(deps.config.repo, match.number)).some((b) => b.includes(marker));
+      if (!deps.leaseHeld()) throw new LeaseLostError("friction sweep lease lost before recording issue coverage");
+      await deps.recordIssueSignals?.(match.number, fps);
+      // A fixed issue's recurrences are judged mechanically by checkFixes against the deploy time:
+      // signals from before the deploy must never comment on or reopen it.
+      if (deps.hasFix?.(match.number)) {
+        result.skipped++;
+        continue;
+      }
+      // Re-derive eligibility after every await: an outage declared while GitHub is answering can
+      // exclude every cited signal, and a stale recount must never comment on or reopen the issue.
+      const stillEligible = (): boolean => {
+        const now = deps.observed(fps);
+        f.occurrences = Math.min(f.occurrences, now.occurrences);
+        f.runs = Math.min(f.runs, now.runs);
+        return f.occurrences >= 1 && f.runs >= 1;
+      };
+      const alreadyCommented = marker !== null && (await deps.github.listComments(deps.config.repo, match.number)).some((c) => c.body.includes(marker));
+      if (!stillEligible()) {
+        result.skipped++;
+        continue;
+      }
       if (!alreadyCommented) {
         if (!deps.leaseHeld()) throw new LeaseLostError("friction sweep lease lost before posting a recurrence comment");
-        await deps.github.comment(deps.config.repo, match.number, recurrenceComment(f, deps.window, deps.evidenceLinks(f.signalFingerprints ?? []), marker));
+        await deps.github.comment(deps.config.repo, match.number, recurrenceComment(f, deps.window, deps.evidenceLinks(fps), marker, formatOccurred(deps.occurredRange?.(fps))));
       }
       // A fix that was shipped (closed as completed) has regressed → reopen. Never reopen a
       // `not_planned` close: the operator decided not to act; the comment records the recurrence.
-      if (match.state === "closed" && match.stateReason === "completed") {
+      if (match.state === "closed" && match.stateReason === "completed" && stillEligible()) {
         if (!deps.leaseHeld()) throw new LeaseLostError("friction sweep lease lost before reopening an issue");
         await deps.github.reopen(deps.config.repo, match.number);
         match.state = "open";
@@ -1764,9 +2254,10 @@ export async function fileFindings(deps: FileDeps, findingsIn: readonly Friction
     }
     if (!deps.leaseHeld()) throw new LeaseLostError("friction sweep lease lost before creating an issue");
     const title = redact(f.title).slice(0, 200);
-    const body = issueBody(f, deps.window, deps.evidenceLinks(f.signalFingerprints ?? []), marker);
+    const body = issueBody(f, deps.window, deps.evidenceLinks(fps), marker, formatOccurred(deps.occurredRange?.(fps)));
     const made = await deps.github.createIssue(deps.config.repo, { title, body, labels: [FRICTION_LABEL] });
-    // Keep a shared index current so a later replay in this pass dedupes against this new issue.
+    await deps.recordIssueSignals?.(made.number, fps);
+    // Keep the index current so a later finding/replay dedupes against this new issue (by marker or signal overlap).
     indexIssue(index, { number: made.number, url: made.url, title, body, state: "open", stateReason: null });
     result.created.push(made.url || `https://github.com/${deps.config.repo}/issues/${made.number}`);
   }
@@ -1999,7 +2490,7 @@ export async function replayAndRelease(
   if (holder === "") return false;
   if (leaseHeldBy(data, holder, now())) {
     try {
-      const r = await replayFailedFilings(data, { ...deps, leaseHeld: () => leaseHeldBy(data, holder, now()) }, now(), holder);
+      const r = await replayFailedFilings(data, { ...deps, leaseHeld: () => leaseHeldBy(data, holder, now()) }, now(), holder, holder, now);
       if (r.replayed.length + r.failed.length > 0) onReplay(r);
     } catch (err) {
       onReplay({ error: String(err) });
@@ -2021,7 +2512,7 @@ function recordReplayFiled(db: SyncTx, sweepKey: string, res: FileResult, at: st
   }
 }
 
-export async function replayFailedFilings(data: DataLayer, deps: ReplayDeps, now: Date, excludeKey = ""): Promise<ReplayResult> {
+export async function replayFailedFilings(data: DataLayer, deps: ReplayDeps, now: Date, excludeKey = "", holder?: string, clock: () => Date = () => now): Promise<ReplayResult> {
   const out: ReplayResult = { replayed: [], failed: [] };
   // One dedupe scan per pass, not per replayed sweep (kept current with every create/reopen).
   const issueIndex: { value?: FrictionIssueIndex } = {};
@@ -2038,6 +2529,11 @@ export async function replayFailedFilings(data: DataLayer, deps: ReplayDeps, now
           observed: (fps) => observedSignalCounts(data, key, fps),
           leaseHeld: deps.leaseHeld,
           evidenceLinks: (fps) => signalRunUrls(data, key, fps),
+          occurredRange: (fps) => signalTimeRange(data, key, fps),
+          issuesForSignals: (fps) => issuesCoveringSignals(data, deps.config.repo, fps),
+          // Fence coverage writes with the REPLAYING holder, not the failed sweep's key.
+          recordIssueSignals: (n, fps) => recordIssueSignals(data, deps.config.repo, n, fps, clock, holder),
+          hasFix: (n) => fixFor(data, deps.config.repo, n) !== null,
           sweepKey: key,
           issueIndex,
         },

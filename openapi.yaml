@@ -4181,6 +4181,55 @@ components:
             - $ref: "#/components/schemas/CompileDeliveryGraphErrors"
         dispatch:
           $ref: "#/components/schemas/DeliveryGraphTextResult"
+    FrictionOutageRequest:
+      description: >-
+        Declare an outage window for the friction sweep (issue #1382). Signals whose real time falls
+        inside `[start, end]` are kept but excluded from thresholds, recurrence comments, reopening and
+        regression checks.
+      type: object
+      additionalProperties: false
+      required: [start, end, reason]
+      properties:
+        start:
+          type: string
+          description: ISO-8601 instant the outage began (inclusive).
+        end:
+          type: string
+          description: ISO-8601 instant the outage ended (inclusive).
+        reason:
+          type: string
+          description: Why (e.g. "engine outage").
+    FrictionFixRequest:
+      description: >-
+        Mark a friction issue "fixed in <version>, deployed at T" (issue #1382). Each sweep then reopens
+        it on a covered signal after T (outside outage windows), or closes it as verified once enough
+        clean runs were swept since T.
+      type: object
+      additionalProperties: false
+      required: [issue, version, deployedAt]
+      properties:
+        issue:
+          type: integer
+          description: The friction issue number in the findings repo.
+        version:
+          type: string
+          description: The release that carries the fix.
+        deployedAt:
+          type: string
+          description: ISO-8601 instant the fix was deployed.
+        repo:
+          type: string
+          description: The findings repo (owner/name); defaults to NANO_FRICTION_REPO.
+    FrictionActionResult:
+      description: "The outcome of a friction operator action (issue #1382)."
+      type: object
+      additionalProperties: true
+      required: [ok]
+      properties:
+        ok:
+          type: boolean
+        error:
+          type: string
     DeliveryGraphDismissRequest:
       description: >-
         The OPERATOR dismiss request (#520). The cockpit's staged-proposals grid posts the content
@@ -8729,6 +8778,62 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/DeliveryGraphCompileAndDispatchResult"
+  /actions/friction/outage:
+    post:
+      operationId: addFrictionOutage
+      x-cli:
+        command: [friction, outage]
+        audience: operator
+      x-mcp:
+        exclude: true
+      summary: "Declare a friction-sweep outage window (issue #1382)."
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FrictionOutageRequest"
+      responses:
+        "200":
+          description: The outage window was stored.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FrictionActionResult"
+        "400":
+          description: The request was invalid. Nothing changed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FrictionActionResult"
+  /actions/friction/fixed:
+    post:
+      operationId: markFrictionFixed
+      x-cli:
+        command: [friction, fixed]
+        audience: operator
+      x-mcp:
+        exclude: true
+      summary: "Mark a friction issue fixed in a version deployed at a time, so each sweep checks the fix (issue #1382)."
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FrictionFixRequest"
+      responses:
+        "200":
+          description: The fix was recorded (re-marking resets the check).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FrictionActionResult"
+        "400":
+          description: The request was invalid. Nothing changed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FrictionActionResult"
   /actions/delivery-graph/dismiss:
     post:
       operationId: dismissProposal

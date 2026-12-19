@@ -302,6 +302,40 @@ evidence-backed findings as GitHub issues labelled `friction`. It is **off by de
   owned by the singleton `friction_sweep_lock` lease (`NANO_FRICTION_LEASE_MS`, default 6h), so an
   overlapping instance records itself as `skipped`, and an expired or orphaned lease is taken over.
 - **Turn it off** by unsetting `NANO_FRICTION_REPO`; no new sweep starts.
+- **Real signal times.** Each signal stores `occurred_at`: the transcript record's own time, the
+  self-report's capture time (when the agent's result was recorded), a timed-out job's deadline, or
+  the escalation's time. Incidents and failed jobs carry no time (null). Issue bodies and "Seen again"
+  comments print the range of real times (`occurred 2026-12-17 03:42–03:48Z`); the sweep window is
+  shown after it as secondary information.
+- **Covered signals.** Every filed or commented issue records the signal fingerprints it covers
+  (`friction_issue_signals`). A later finding whose slug differs but whose signals overlap lands on
+  the same issue as a recurrence.
+- **Outage windows.** When an outage (engine down, a bad deploy) produced a burst of timeouts,
+  incidents or escalations, declare it:
+
+  ```bash
+  curl -s -X POST -H 'content-type: application/json' "$NWF/app/api/actions/friction/outage" \
+    -d '{"start":"2026-12-17T03:02:00Z","end":"2026-12-17T04:22:00Z","reason":"engine outage"}'
+  ```
+
+  Signals whose `occurred_at` falls inside a window stay recorded, but they don't count toward the
+  filing thresholds, recurrence comments, reopening or fix regressions. Signals with no known time
+  are never excluded.
+- **Checking a fix.** When a fix for a friction issue is deployed, record it:
+
+  ```bash
+  curl -s -X POST -H 'content-type: application/json' "$NWF/app/api/actions/friction/fixed" \
+    -d '{"issue":53,"version":"v0.263.0","deployedAt":"2026-12-17T09:00:00Z"}'
+  ```
+
+  (`repo` defaults to `NANO_FRICTION_REPO`; re-marking resets the check.) On every sweep after that:
+  - a covered signal with `occurred_at` after the deploy time, outside any outage window, is a
+    regression: the issue gets a comment with those occurrences and is reopened;
+  - otherwise, once `NANO_FRICTION_VERIFY_RUNS` (default 20) distinct agent runs that started after the deploy have been swept
+    with zero hits, the issue gets a `verified: 0 occurrences across N runs since <version> deployed`
+    comment and is closed as completed.
+
+  Signals that occurred at or before the deploy time never comment on or reopen a fixed issue.
 
 ### Open intermittent-test issues (the hourly sweep)
 
