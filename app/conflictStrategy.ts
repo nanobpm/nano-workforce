@@ -97,15 +97,16 @@ export async function resolveConflictStrategy(
 export function renderConflictStrategyBrief(strategy: ConflictStrategy): string {
   const head =
     "\n\n---\n\n## Conflict strategy (authoritative): `" + strategy + "`\n\n" +
-    "When you bring this branch up to date with its base or resolve a conflict with it, use this strategy — it is a per-repo setting, do not choose another.\n\n";
+    "When you bring this branch up to date with its base or resolve a conflict with it, use this strategy — it is a per-repo setting, do not choose another.\n\n" +
+    "**Base = the PR's BASE repository, never `origin`** (in a fork PR `origin` is the contributor's fork): fetch the base through a named remote — `git remote add nano-base https://github.com/<repo>.git 2>/dev/null || git remote set-url nano-base https://github.com/<repo>.git; git fetch nano-base <base>` — and integrate `FETCH_HEAD`. Pass `--repo <repo>` to every `gh` call. Pushes still go to `origin` (the PR head).\n\n";
   if (strategy === "merge") {
     return head +
-      "- **Merge, never rebase.** GitHub's update-branch is allowed ONLY when your checkout has no unpushed commits or changes and `HEAD` equals the PR's remote head: `gh api -X PUT repos/<repo>/pulls/<n>/update-branch -f expected_head_sha=<head sha>`. It is asynchronous (202): poll `gh pr view <n> --json headRefOid` until the head changes, then `git fetch origin && git merge --ff-only origin/<branch>` before continuing. If you have pending local fixes, or the head does not change, merge the base locally instead (next bullet).\n" +
-      "- With a conflict: `git fetch origin && git merge origin/<base>` on the work branch you are on, resolve the conflicts once, run the affected tests, commit the merge (`git commit -s`).\n" +
+      "- **Merge, never rebase.** GitHub's update-branch is allowed ONLY when your checkout has no unpushed commits or changes and `HEAD` equals the PR's remote head: `gh api -X PUT repos/<repo>/pulls/<n>/update-branch -f expected_head_sha=<head sha>`. It is asynchronous (202): poll `gh pr view <n> --repo <repo> --json headRefOid` until the head changes, then `git fetch origin <branch> && git merge --ff-only FETCH_HEAD` before continuing. If you have pending local fixes, or the head does not change, merge the base locally instead (next bullet).\n" +
+      "- With a conflict: `git fetch nano-base <base> && git merge FETCH_HEAD` on the work branch you are on, resolve the conflicts once, run the affected tests, commit the merge (`git commit -s`).\n" +
       "- Push normally (a fast-forward). **Never force-push** (`--force` / `--force-with-lease`) and never rebase or rewrite existing commits.\n";
   }
   return head +
-    "- **Rebase in place** on the work branch you are on (`git fetch origin && git rebase origin/<base>`) — never on a scratch branch or a detached HEAD.\n" +
+    "- **Rebase in place** on the work branch you are on (`git fetch nano-base <base> && git rebase FETCH_HEAD`) — never on a scratch branch or a detached HEAD.\n" +
     "- Resolve conflicts, run the affected tests, and push with `git push --force-with-lease`. This repo forbids merge commits in PR history: never `git merge` the base into the branch.\n";
 }
 

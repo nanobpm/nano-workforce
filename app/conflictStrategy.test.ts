@@ -49,14 +49,18 @@ test("malformed setting entries are ignored", () => {
 
 test("the merge brief never force-pushes; the rebase brief rebases in place with lease", () => {
   const merge = renderConflictStrategyBrief("merge");
-  assert(merge.includes("git merge origin/<base>"));
+  assert(merge.includes("git fetch nano-base <base> && git merge FETCH_HEAD"));
+  assert(!merge.includes("origin/<base>"));
+  assert(merge.includes("gh pr view <n> --repo <repo>"));
   assert(merge.includes("update-branch"));
   assert(merge.includes("--ff-only"), "async update-branch must be confirmed + fast-forwarded");
   assert(merge.includes("pending local fixes"), "update-branch is reserved for a clean checkout");
   assert(merge.includes("Never force-push"));
   assert(!/git push --force/.test(merge), "merge path must not instruct a force-push");
   const rebase = renderConflictStrategyBrief("rebase");
-  assert(rebase.includes("git rebase origin/<base>"));
+  assert(rebase.includes("git fetch nano-base <base> && git rebase FETCH_HEAD"));
+  assert(!rebase.includes("origin/<base>"));
+  assert(rebase.includes("nano-base https://github.com/<repo>.git"));
   assert(rebase.includes("--force-with-lease"));
   assert(rebase.includes("never on a scratch branch or a detached HEAD"));
 });

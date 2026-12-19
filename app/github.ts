@@ -5186,16 +5186,8 @@ export async function fetchBaseRequiresLinearHistory(
     typeof x === "object" && x !== null && "type" in x && x.type === "required_linear_history";
   const readAllRules = async (): Promise<unknown[] | undefined> => {
     const path = `repos/${repo}/rules/branches/${branchPath}?per_page=100`;
-    try {
-      if (await useGh()) {
-        const out: unknown = JSON.parse(
-          await runGh(["api", "--paginate", "--slurp", path], { site: "github.fetch-branch-rules", timeoutMs }),
-        );
-        return Array.isArray(out) ? out.flatMap((page) => (Array.isArray(page) ? page : [])) : undefined;
-      }
-    } catch {
-      return undefined;
-    }
+    // Page one request at a time on BOTH transports: a gh `--paginate --slurp` rejects whole on any
+    // failing page, discarding a hit already seen on an earlier page.
     const all: unknown[] = [];
     for (let page = 1; page <= 20; page++) {
       const batch = await read(`${path}&page=${page}`, "github.fetch-branch-rules");
