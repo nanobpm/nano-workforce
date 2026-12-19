@@ -211,6 +211,7 @@ import { ENGINE_TERMINAL_STATES, ORPHANED_STATUS } from "./reconcile.ts";
 // (submitPr/startMerge) and re-exported below so the long-standing `import { repoEnvelopeVars } from
 // "./service.ts"` call sites (and its tests) keep resolving.
 import { repoEnvelopeVars } from "./repoEnvelope.ts";
+import { LOCK_DRAIN_TIMEOUT } from "./repoLock.ts";
 import { parkPrRunSharedHold, reacquireParkedPrRunLock, rebindRepoLock, releaseGraphRunLocksConfirmed, releasePrRunLock, sweepStrandedGraphLocks, wakeLockWaiter } from "./repoLockStore.ts";
 import { isMissing, MissingRequiredVariableError } from "./requiredVariables.ts";
 import { maybeStartRetro } from "./retro.ts";
@@ -2045,6 +2046,9 @@ async function submitPrCritical(
     advMax: MAX_ADVERSARIAL_PASSES,
     // Per-PR adversarial budget (issue #1361): the stage runs only in rounds 1..advRounds.
     advRounds: ADVERSARIAL_ROUNDS,
+    // Bounded repo-lock wait (issue #1318): the interrupting drain-timeout boundary on the loop's
+    // `lock-wait` subprocess escalates to a human once the run has waited this long for its lock.
+    lockDrainTimeout: LOCK_DRAIN_TIMEOUT,
     // Lineage (issue #245): carry the origin identity onto the convergence instance so every
     // descendant (and any message it correlates) is stitched back to the originating request.
     // A human/webhook PR that is its own root carries its own `pr_key` (never NULL — see above).
