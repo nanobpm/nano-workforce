@@ -159,6 +159,7 @@ import {
   type MergeProtocol,
   mergeProtocolWarnings,
   refreshMergeProtocolDiagnostics,
+  withGithubRequiredChecks,
 } from "./mergeProtocol.ts";
 import { laneOrderEdges, type PrLaneDecision, planPrLane, taskDependencyDepths } from "./mergeTrain.ts";
 import { clearPrRelease, featureEscalationsOrphanStore, ingestLeaveAnswers, pollOrphanPrSweep, shouldClearReleaseOnSubmit, sqlPrReleaseStore } from "./orphanPrSweep.ts";
@@ -5850,7 +5851,7 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
       // Load the repo's merge protocol ONCE per PR iteration and pass it into the classifier so the
       // protocol-aware backstop (#392) can gate a red DECLARED-required check even when GitHub reports
       // the PR as UNSTABLE. The same handle is reused by the frugal-CI fresh-head-run branch below.
-      const protocol = await loadMergeProtocol(repo, token).catch(() => null);
+      const protocol = await withGithubRequiredChecks(await loadMergeProtocol(repo, token).catch(() => null), repo, token);
       const verdict = classifyMergeability(st, protocol ?? undefined);
       if (verdict === "draft") {
         // A draft PR is never landable — GitHub refuses the merge outright (issue #454). Three

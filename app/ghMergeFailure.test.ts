@@ -18,3 +18,15 @@ test("an unrecognised gh failure stays uncertain", () => {
   assert.equal(r.outcome, "blocked");
   assert.equal(r.uncertain, true);
 });
+
+test("a known non-CI refusal (conflict, draft) is flagged so it never routes to fix-ci", () => {
+  for (const msg of [
+    "Pull request #12 is not mergeable: the merge commit cannot be cleanly created.",
+    "Pull request #12 is not mergeable: it has merge conflicts.",
+    "Pull request #12 is not mergeable: the pull request is in draft mode.",
+  ]) assert.equal(classifyGhMergeFailure(msg).nonCiRefusal, true, msg);
+  assert.equal(
+    classifyGhMergeFailure("Pull request #3 is not mergeable: the base branch policy prohibits the merge.").nonCiRefusal,
+    undefined,
+  );
+});
