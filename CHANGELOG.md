@@ -1,3 +1,9 @@
+## [0.293.4](https://github.com/nanobpm/nano-workforce/compare/v0.293.3...v0.293.4) (2026-12-19)
+
+### Bug Fixes
+
+* **readiness:** name the real blocker in readiness escalations and stop hourly re-escalation on acknowledge ([#1365](https://github.com/nanobpm/nano-workforce/issues/1365)) ([cd61572](https://github.com/nanobpm/nano-workforce/commit/cd61572ced0a26ca1488197aee162cb15f366a0c)), closes [#1350](https://github.com/nanobpm/nano-workforce/issues/1350) [repo#N](https://github.com/nanobpm/repo/issues/N)
+
 ## [0.293.3](https://github.com/nanobpm/nano-workforce/compare/v0.293.2...v0.293.3) (2026-12-19)
 
 ### Bug Fixes
