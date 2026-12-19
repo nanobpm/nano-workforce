@@ -11,6 +11,7 @@
 // The poller's merge pass calls {@link recordConflictObservation} when GitHub reports a PR DIRTY; an
 // episode is keyed by (repo, PR, head), so the same conflicting head seen on every pass is recorded
 // once, and a rebase that conflicts again (a new head) is a new episode.
+import { createHash } from "node:crypto";
 import type { ConflictHotspot } from "../nano-generated/api-io.d.ts";
 import { readEnvOr } from "./contracts.ts";
 import { serialSync, serialTx } from "./serialTx.ts";
@@ -185,9 +186,11 @@ export function splitIssueText(h: Hotspot, threshold: number): { title: string; 
 /** The deterministic, hidden marker every split issue carries: the ONE key a stale claim is reconciled
  * against on GitHub, so a crash between the create and the ledger write never files a duplicate. */
 export function hotspotIssueMarker(repo: string, file: string): string {
-  // Lossless: `encodeURIComponent` maps every `>` to `%3E`, so no path can close the comment early,
-  // and distinct paths (e.g. `a-->b.ts` vs `ab.ts`) always yield distinct markers.
-  return `<!-- nwf-conflict-hotspot: ${encodeURIComponent(repo)}:${encodeURIComponent(file)} -->`;
+  // Fixed length (PR #1506 review): the marker is a GitHub search term, capped at 256 chars, so it is a
+  // SHA-256 of the unambiguous (length-prefixed) key, never the raw path — any path length stays
+  // searchable, distinct (repo, file) pairs get distinct markers, and hex can never close the comment.
+  const digest = createHash("sha256").update(`${repo.length}:${repo}\u0000${file}`).digest("hex");
+  return `<!-- nwf-conflict-hotspot: ${digest} -->`;
 }
 
 /** Look up an already-filed split issue by its marker: `null` = confirmed none; throws = unknown. */

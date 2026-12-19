@@ -310,6 +310,9 @@ test("hotspotIssueMarker is lossless: distinct paths never share a marker, and n
   assertEquals(hotspotIssueMarker("o/r", "x.ts:y") === hotspotIssueMarker("o/r:x.ts", "y"), false);
   assertEquals(a.slice(0, -3).includes("-->"), false);
   assertEquals(a.endsWith(" -->"), true);
+  // Searchable at any path length (GitHub caps search text at 256 chars).
+  assertEquals(hotspotIssueMarker("o/r", "d/".repeat(400) + "x.ts").length < 128, true);
+  assertEquals(hotspotIssueMarker("o/r", "x.ts") === hotspotIssueMarker("o/r", "x.ts"), true);
 });
 
 test("filing never ranks on a concurrent recording's uncommitted (later rolled-back) conflict rows", async () => {

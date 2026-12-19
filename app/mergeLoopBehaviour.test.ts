@@ -1924,6 +1924,7 @@ function realProbe(clock: { ms: number }, read: () => PrState): Responder {
     readState: () => Promise.resolve(read()),
     readProtocol: () => Promise.resolve(null),
     isUpdatePending: () => false,
+    recordConflict: () => {},
     now: () => clock.ms,
   });
   // biome-ignore lint/suspicious/noExplicitAny: minimal job/app doubles for the handler
