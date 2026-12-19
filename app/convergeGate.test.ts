@@ -2479,3 +2479,28 @@ test("converge-gate #1593 review: ending an assessment wait hands the cleanup IT
   await gate({ ...JOB, jobKey: "T1" }, {} as any);
   assertEquals(keys, ["o/r#1@wait:P1"]);
 });
+
+test("converge-gate #1407 review: the replay-authorizing closer-look read waits for any open serialTx (no uncommitted record)", async () => {
+  const { serialSection } = await import("./serialTx.ts");
+  const mem = memoryCloserLookStore();
+  let reads = 0;
+  const store = { ...mem.store, read: (k: string) => (reads++, mem.store.read(k)) };
+  const { makeHandler } = await import("../workers/converge-gate/worker.ts");
+  const gate = makeHandler({
+    readThreads: async () => [],
+    readReview: async () => ({ body: CLEAN_REVIEW, commitId: ASSESS_HEAD }),
+    readHeadSha: async () => ASSESS_HEAD,
+    readComments: async () => [],
+    closerLook: () => store,
+  });
+  // Another handler's transaction holds the process-wide queue (a park that may still roll back).
+  let release!: () => void;
+  const held = serialSection(() => new Promise<void>((r) => (release = r)));
+  const run = gate({ ...JOB, jobKey: "J1" }, {} as any);
+  await new Promise((r) => setTimeout(r, 20));
+  assertEquals(reads, 0);
+  release();
+  await held;
+  await run;
+  assert(reads >= 1);
+});
