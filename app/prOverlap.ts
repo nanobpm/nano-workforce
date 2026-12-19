@@ -511,23 +511,19 @@ function decodeFiles(raw: string): string[] {
 }
 
 /** Every recorded overlap that still ORDERS its pair, grouped by PR — the ONE projection `/status`
- * (`nwf status`) and every PR-body refresh read. Best-effort: a store predating migration 159 reads
- * as no overlaps. A row is live only while the dependency edge it describes exists (`waits-on`:
+ * (`nwf status`) and every PR-body refresh read. A failed read of `pr_overlaps`/`pr_dependencies`
+ * THROWS (#1496 review): an unreadable projection must never be mistaken for an empty one, or a body
+ * refresh would strip the overlap section and drop its durable queue row. Callers that want a
+ * best-effort view catch explicitly. A row is live only while the dependency edge it describes exists (`waits-on`:
  * `pr_key -> other`; `leads`: `other -> pr_key`) — derived from `pr_dependencies`, so a waived,
  * retired or reversed edge can never keep advertising an obsolete order (#1134 review). */
 export async function readOverlapsByPr(data: DataLayer): Promise<Map<string, PrOverlap[]>> {
   const out = new Map<string, PrOverlap[]>();
-  let rows: OverlapRow[] = [];
-  let edges = new Map<string, boolean>();
-  try {
-    rows = await overlapTable(data).all();
-    const depRows = await data
-      .table<{ pr_key: string; depends_on_key: string; source?: string | null }>("pr_dependencies", "pr_key")
-      .all();
-    edges = new Map(depRows.map((d) => [`${d.pr_key}->${d.depends_on_key}`, d.source !== "overlap"]));
-  } catch {
-    return out;
-  }
+  const rows: OverlapRow[] = await overlapTable(data).all();
+  const depRows = await data
+    .table<{ pr_key: string; depends_on_key: string; source?: string | null }>("pr_dependencies", "pr_key")
+    .all();
+  const edges = new Map(depRows.map((d) => [`${d.pr_key}->${d.depends_on_key}`, d.source !== "overlap"]));
   // The peers' live state (#1279: "why does this PR wait"). Best-effort: unreadable → no state.
   const prState = new Map<string, { status: string; current_round: number; waiting_deps_since?: string }>();
   try {
@@ -1022,7 +1018,10 @@ export async function refreshOverlapBodies(
         if (stamped === null) throw new Error("projection changed while stamping its revision — deferred");
         rev = stamped;
       } catch (err) {
-        console.warn(`[overlap] body refresh: ${err}`);
+        // Unreadable projection: NOT an empty one. Leave the body untouched, mark the PR stale and
+        // report no success, so a durable queue row survives for a later pass (#1496 review).
+        console.warn(`[overlap] ${key} body refresh: projection unreadable (${err}) — marked stale, retried next pass`);
+        staleBodies.delete(key);
         staleBodies.set(key, new Date().toISOString());
         return;
       }

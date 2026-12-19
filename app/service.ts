@@ -2648,7 +2648,8 @@ export async function projectPrRows(
     );
   }
   // Issue #1134: the PR's recorded overlaps with other in-flight PRs (one local read).
-  const overlapsByPr = await readOverlapsByPr(data);
+  // Best-effort for the read-only status view: an unreadable projection shows no overlaps here.
+  const overlapsByPr = await readOverlapsByPr(data).catch(() => new Map<string, PrOverlap[]>());
   // Issue #1397: each overlap edge's hold reason is derived from both PRs' current status.
   const statusByPr = new Map<string, string | null>();
   if (overlapsByPr.size > 0) {

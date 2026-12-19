@@ -627,3 +627,28 @@ test("retryStaleOverlapBodies: a queued PR that is terminal or untracked is drop
   assertEquals(calls, 0);
   assertEquals(pending, []);
 });
+
+test("retryStaleOverlapBodies: an unreadable projection keeps the queue row and never strips the section (#1496 review)", async () => {
+  for (const broken of ["pr_overlaps", "pr_dependencies"]) {
+    const { data, pending } = memData();
+    pending.push({ pr_key: B.prKey });
+    const realTable = data.table;
+    let down = true;
+    (data as any).table = (name: string, ...rest: unknown[]) => {
+      const t = (realTable as any)(name, ...rest);
+      if (down && name === broken)
+        return { ...t, all: async () => { throw new Error("SQLITE_BUSY"); } };
+      return t;
+    };
+    const shown = renderOverlapSection("hello", [{ prKey: B.prKey, other: A.prKey, relation: "informational", files: ["x"] }]);
+    const written: string[] = [];
+    const io = { fetchBody: async () => shown, updateBody: async (_r: string, _n: number | string, b: string) => written.push(b) };
+    assertEquals(await retryStaleOverlapBodies(data, "", io, 50, { attempts: 1, baseDelayMs: 1 }), [], broken);
+    assertEquals(written, [], broken);
+    assertEquals(pending, [{ pr_key: B.prKey }], broken);
+    assertEquals(staleOverlapBodies().has(B.prKey), true, broken);
+    down = false;
+    assertEquals(await retryStaleOverlapBodies(data, "", io, 50, { attempts: 1, baseDelayMs: 1 }), [B.prKey], broken);
+    assertEquals(pending, [], broken);
+  }
+});
