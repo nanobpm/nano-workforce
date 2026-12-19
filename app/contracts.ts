@@ -133,7 +133,7 @@ export const ENV_CONTRACTS = {
     name: "NANO_DELIVERY_LAYOUT_MAX_CONCURRENCY",
     owner: "app/layoutOffThread.ts",
     semantics:
-      "Maximum number of delivery-graph BPMN autolayout workers (`layoutBpmnOffThread`, issue #854) allowed to run CONCURRENTLY. Each layout is a CPU-bound `node:worker_threads` worker running the superlinear `bpmn-auto-layout` pass; overlapping preview/dispatch requests would otherwise spawn an UNBOUNDED number of them and saturate CPU/memory, starving the very event loop this off-thread move exists to protect. Excess layouts queue (FIFO) for a slot via the shared `Semaphore`. Capacity is fixed at first use, so a retune needs a restart (unlike the per-call timeout).",
+      "Maximum number of delivery-graph BPMN autolayout workers (`layoutBpmnOffThread`, issue #854) allowed to run CONCURRENTLY. Each layout is a CPU-bound `node:worker_threads` worker running the superlinear `bpmn-auto-layout` pass; overlapping preview/dispatch requests would otherwise spawn an UNBOUNDED number of them and saturate CPU/memory, starving the very event loop this off-thread move exists to protect. Excess layouts queue (FIFO) for a slot via the shared `Semaphore`. It also sizes the persistent pool of reusable layout workers (issue #1469): a worker that finished a layout is parked idle (unref'd) and reused, so the ~0.8s worker startup is not paid per layout; a timed-out/failed worker is terminated and replaced. Capacity is fixed at first use, so a retune needs a restart (unlike the per-call timeout).",
     default: "2",
   },
   NANO_PR_MAX_ROUNDS: {

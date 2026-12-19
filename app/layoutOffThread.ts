@@ -133,11 +133,69 @@ function layoutConcurrencyGate(): Semaphore {
 /** The worker message shape: a laid-out XML payload on success, or a server-side error string. */
 type LayoutWorkerMessage = { ok: true; laidOut: string } | { ok: false; error: string };
 
-/** Run `layoutBpmn(semanticBpmn)` in a dedicated `worker_threads` worker, OFF the main event loop,
+/** Idle PERSISTENT layout workers (issue #1469). Spawning a worker costs ~0.8s (TS strip + importing
+ * `@nanobpm/urban`/bpmn-auto-layout) even for a two-node diagram, so a worker that finished a layout
+ * cleanly is parked here and reused by the next layout instead of being terminated. The pool never
+ * exceeds {@link layoutMaxConcurrency}: a worker is only checked out while its caller holds a
+ * {@link Semaphore} slot. Idle workers are `unref()`'d so they never keep the process alive; a worker
+ * that timed out, errored or exited is terminated and DISCARDED (never returned here), so the #854
+ * hang protection is unchanged — the next layout gets a fresh worker. */
+const idleLayoutWorkers: Worker[] = [];
+
+/** Pooled workers that have errored or exited (issue #1469 review). Node can deliver
+ * `message → exit` before the caller's `finally` runs, so the lifetime `exit` handler finds nothing
+ * idle to evict; recording the death here lets the re-pool step refuse a dead worker. */
+const deadLayoutWorkers = new WeakSet<Worker>();
+
+let pooledWorkerFactory: () => Worker = () => new Worker(new URL("./layoutWorker.ts", import.meta.url));
+
+/** Test seam: replace (or, with no argument, restore) the factory that builds POOLED workers, so a
+ * test can supply a controllable fixture (e.g. one that withholds its reply). */
+export function setPooledLayoutWorkerFactory(factory?: () => Worker): void {
+  pooledWorkerFactory = factory ?? (() => new Worker(new URL("./layoutWorker.ts", import.meta.url)));
+}
+
+/** Spawn a pooled worker with LIFETIME `error`/`exit` handlers (issue #1469 review). The per-request
+ * handlers are detached once a layout settles, so without these an error raised while the worker sits
+ * idle would be an unhandled Worker `error` (crashing the app) and an idle exit would leave a dead
+ * worker available for checkout. Both evict the worker from the idle pool. */
+function spawnPooledLayoutWorker(): Worker {
+  const worker = pooledWorkerFactory();
+  const evict = (): void => {
+    const i = idleLayoutWorkers.indexOf(worker);
+    if (i !== -1) idleLayoutWorkers.splice(i, 1);
+  };
+  worker.on("error", () => {
+    deadLayoutWorkers.add(worker);
+    evict();
+    void worker.terminate();
+  });
+  worker.on("exit", () => {
+    deadLayoutWorkers.add(worker);
+    evict();
+  });
+  return worker;
+}
+
+/** Terminate every idle pooled layout worker (tests / clean shutdown). In-flight layouts are
+ * unaffected; their worker is discarded or re-pooled when they settle. */
+export async function shutdownLayoutPool(): Promise<void> {
+  const workers = idleLayoutWorkers.splice(0);
+  await Promise.all(workers.map((w) => w.terminate()));
+}
+
+/** Number of idle pooled layout workers (test observability). */
+export function idleLayoutWorkerCount(): number {
+  return idleLayoutWorkers.length;
+}
+
+/** Run `layoutBpmn(semanticBpmn)` in a `worker_threads` worker, OFF the main event loop,
  * bounded by `timeoutMs`. Resolves with the laid-out XML; rejects (and TERMINATES the worker — the
  * bound that stops a runaway layout) on timeout, a worker error, an early exit, or a layout failure
- * reported by the worker. The worker is always torn down before this resolves/rejects, so no isolate
- * leaks across calls. At most {@link layoutMaxConcurrency} workers run at once (the shared
+ * reported by the worker. By default the worker comes from a small persistent pool (issue #1469): a
+ * worker that delivered its result is parked idle (unref'd) for reuse; any worker that timed out,
+ * errored or exited is terminated and replaced, so no runaway isolate survives a call. At most
+ * {@link layoutMaxConcurrency} workers run at once (the shared
  * {@link Semaphore} gate) — a burst of overlapping preview/dispatch layouts queues for a slot rather
  * than spawning an unbounded number of superlinear CPU-bound workers that would saturate the host.
  * Without `opts.deadline`, the timeout covers only the ACTUAL layout (it starts after a slot is
@@ -145,14 +203,14 @@ type LayoutWorkerMessage = { ok: true; laidOut: string } | { ok: false; error: s
  * time IS charged: an unadmitted request is dropped from the queue at the deadline, and the worker runs
  * for at most `min(timeoutMs, deadline - now)` once admitted.
  *
- * `spawnWorker` is an injectable seam (default: the real `layoutWorker.ts` worker) so a test can force
- * a SYNCHRONOUS construction failure — `new Worker(...)` can throw (e.g. `ERR_WORKER_INIT_FAILED`
- * under resource pressure) — and prove the slot is still released (see below). */
+ * `spawnWorker` is an injectable seam: when supplied, the call runs a ONE-SHOT worker from it (the
+ * worker reads `workerData`, and is always terminated afterwards) so a test can force a SYNCHRONOUS
+ * construction failure — `new Worker(...)` can throw (e.g. `ERR_WORKER_INIT_FAILED` under resource
+ * pressure) — and prove the slot is still released (see below). */
 export async function layoutBpmnOffThread(
   semanticBpmn: string,
   timeoutMs: number = layoutTimeoutMs(),
-  spawnWorker: () => Worker = () =>
-    new Worker(new URL("./layoutWorker.ts", import.meta.url), { workerData: { semanticBpmn } }),
+  spawnWorker?: () => Worker,
   opts: { deadline?: number } = {},
 ): Promise<string> {
   // Acquire the slot, then wrap EVERYTHING — including worker construction — in the release `finally`.
@@ -166,10 +224,14 @@ export async function layoutBpmnOffThread(
       if (left < 1) throw new Error("layoutDeliveryDiagram: layout budget expired before the layout could start");
       timeoutMs = Math.min(timeoutMs, left);
     }
-    const worker = spawnWorker();
+    const pooled = spawnWorker === undefined;
+    const worker = pooled ? (idleLayoutWorkers.pop() ?? spawnPooledLayoutWorker()) : spawnWorker();
+    worker.ref(); // a busy worker keeps the process alive until its layout settles
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let reusable = false;
+    let detach = (): void => {};
     try {
-      return await new Promise<string>((resolve, reject) => {
+      const result = await new Promise<string>((resolve, reject) => {
         let settled = false;
         const settle = (fn: () => void) => {
           if (settled) return;
@@ -191,21 +253,38 @@ export async function layoutBpmnOffThread(
         }, timeoutMs);
         // A setTimeout in a hot dispatch path should not itself keep a draining process alive.
         timer.unref?.();
-        worker.once("message", (msg: LayoutWorkerMessage) => {
+        const onMessage = (msg: LayoutWorkerMessage) => {
           settle(() => {
+            reusable = true; // the worker answered: it is idle and healthy (a layout error is reported, not fatal)
             if (msg.ok) resolve(msg.laidOut);
             else reject(new Error(msg.error));
           });
-        });
-        worker.once("error", (err) => settle(() => reject(err)));
-        worker.once("exit", (code) => {
+        };
+        const onError = (err: Error) => settle(() => reject(err));
+        const onExit = (code: number) => {
           if (code === 0) return; // a clean exit after a delivered message is expected on teardown
           settle(() => reject(new Error(`layoutDeliveryDiagram: layout worker exited early with code ${code}`)));
-        });
+        };
+        worker.once("message", onMessage);
+        worker.once("error", onError);
+        worker.once("exit", onExit);
+        detach = () => {
+          worker.off("message", onMessage);
+          worker.off("error", onError);
+          worker.off("exit", onExit);
+        };
+        if (pooled) worker.postMessage({ semanticBpmn });
       });
+      return result;
     } finally {
       if (timer) clearTimeout(timer);
-      await worker.terminate();
+      detach();
+      if (pooled && reusable && !deadLayoutWorkers.has(worker)) {
+        worker.unref(); // an idle pooled worker must never keep the process alive
+        idleLayoutWorkers.push(worker);
+      } else {
+        await worker.terminate();
+      }
     }
   } finally {
     release(); // hand our slot to the next queued layout — ALWAYS, even on a construction throw/reject/terminate
