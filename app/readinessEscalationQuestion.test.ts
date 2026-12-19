@@ -168,7 +168,9 @@ test("readinessWaitLabel: workflow-qualified check names (`CI / build`) are kept
 
 test("readinessWaitLabel: an http target is parsed as a URL; credentials, query and fragment never shown", () => {
   const ok = readinessWaitLabel([{ kind: "http", target: "https://user:pw@example.com/health?token=s3cr3t#frag" }]) ?? "";
-  assert.equal(ok, "waiting on https://example.com/health");
+  assert.equal(ok, "waiting on https://example.com");
+  const pathSecret = readinessWaitLabel([{ kind: "http", target: "https://example.com/hooks/s3cr3tpath/health" }]) ?? "";
+  assert.equal(pathSecret, "waiting on https://example.com", "a path segment (may carry a credential) is never shown");
   for (const target of ["example.com/x?token=s3cr3t", "ftp://user:pw@example.com/x", "user:pw@example.com"]) {
     const l = readinessWaitLabel([{ kind: "http", target }]) ?? "";
     assert.ok(!l.includes("s3cr3t") && !l.includes("pw"), l);
@@ -181,6 +183,10 @@ test("readinessWaitLabel: two npm probes on one tag requiring different exact ve
   const b = readinessWaitLabel([{ kind: "npm", target: "@scope/pkg@next", match: { version: "1.3.0-rc.1" } }]);
   assert.notEqual(a, b);
   assert.match(a ?? "", /\(version 1\.2\.3\)/);
+  const c = readinessWaitLabel([{ kind: "npm", target: "@scope/pkg@next", match: { version: "1.2.3-rc.1+build.5" } }]) ?? "";
+  const d = readinessWaitLabel([{ kind: "npm", target: "@scope/pkg@next", match: { version: "1.2.3-rc.1+build.6" } }]) ?? "";
+  assert.match(c, /\(version 1\.2\.3-rc\.1\+build\.5\)/);
+  assert.notEqual(c, d);
   const bad = readinessWaitLabel([{ kind: "npm", target: "@scope/pkg@next", match: { version: "https://u:p@x" } }]) ?? "";
   assert.ok(!bad.includes("version"), bad);
 });

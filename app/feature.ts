@@ -180,8 +180,8 @@ export function readinessWaitLabel(
   return mode === "configured" ? `configured prerequisites: ${parts.join(", ")}` : `waiting on ${parts.join(", ")}`;
 }
 
-/** An `http` probe's target, PARSED as an http(s) URL and reduced to `scheme://host/path` (userinfo,
- *  query and fragment dropped). A target that does not parse as an http(s) URL is `<redacted>` (fail
+/** An `http` probe's target, PARSED as an http(s) URL and reduced to its origin `scheme://host[:port]` (userinfo,
+ *  path, query and fragment dropped — a path segment can carry a credential). A target that does not parse as an http(s) URL is `<redacted>` (fail
  *  closed), so a noncanonical credential-bearing target never reaches the persisted question. `null` for
  *  any other kind (the canonical {@link blockedOnOf} rendering applies). */
 function httpTargetForDisplay(p: unknown): string | null {
@@ -193,14 +193,14 @@ function httpTargetForDisplay(p: unknown): string | null {
   try {
     const u = new URL(target.trim());
     if (u.protocol !== "http:" && u.protocol !== "https:") return "<redacted>";
-    return `${u.protocol}//${u.host}${u.pathname}`;
+    return u.origin;
   } catch {
     return "<redacted>";
   }
 }
 
 /** A display-safe exact version (semver-ish: digits, dots, prerelease/build words), bounded length. */
-const SAFE_VERSION = /^v?\d{1,9}(?:\.\d{1,9}){0,3}(?:[-+][0-9A-Za-z.-]{1,64})?$/;
+const SAFE_VERSION = /^v?\d{1,9}(?:\.\d{1,9}){0,3}(?:-[0-9A-Za-z.-]{1,64})?(?:\+[0-9A-Za-z.-]{1,64})?$/;
 
 /** An `npm` probe's expected `match.version`, so two probes on one tag requiring different exact versions
  *  stay distinguishable. Only a {@link SAFE_VERSION} value is echoed (fail closed). */
