@@ -1,7 +1,7 @@
 // Issue #1498: merge-conflict hot-spot tracking — recording episodes with their files, ranking files
 // over the 7-day window, the read-model view the Velocity page renders, and the deduplicated split
 // issue filed once a file crosses the threshold. Runs against the REAL migration on in-memory SQLite.
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -17,7 +17,11 @@ import {
   splitIssueText,
 } from "./conflictHotspots.ts";
 import { serialTx } from "./serialTx.ts";
-import { parseMergeTreeConflicts, safeRef } from "./mergeTreeCheck.ts";
+import { baseCacheRef, conflictingFilesAgainstBase, parseMergeTreeConflicts, safeRef } from "./mergeTreeCheck.ts";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 const MIGRATION = fileURLToPath(new URL("../db/migrations/217_conflict_hotspots.sql", import.meta.url));
 
@@ -322,4 +326,37 @@ test("filing never ranks on a concurrent recording's uncommitted (later rolled-b
   await pending;
   assertEquals(await filing, []);
   assertEquals(calls, 0);
+});
+
+test("cached base refs never collide: 'feature' and 'feature/x' both probe, in either order (PR #1506)", async () => {
+  assertEquals(baseCacheRef("feature/x").split("/").length, 4);
+  for (const order of [["feature", "feature/x"], ["feature/x", "feature"]]) {
+    const root = mkdtempSync(join(tmpdir(), "nwf-dfref-"));
+    const g = (...a: string[]) => execFileSync("git", ["-C", root, "-c", "user.email=t@example.com", "-c", "user.name=t", ...a], { encoding: "utf8" }).trim();
+    try {
+      g("init", "--quiet", "-b", "main");
+      writeFileSync(join(root, "a.txt"), "base\n");
+      g("add", "."); g("commit", "--quiet", "-m", "base");
+      const start = g("rev-parse", "HEAD");
+      writeFileSync(join(root, "a.txt"), "pr\n");
+      g("commit", "--quiet", "-am", "pr");
+      const pr = g("rev-parse", "HEAD");
+      g("update-ref", "refs/pull/7/head", pr);
+      g("checkout", "--quiet", start);
+      writeFileSync(join(root, "a.txt"), "other\n");
+      g("commit", "--quiet", "-am", "base change");
+      const tip = g("rev-parse", "HEAD");
+      // `feature` and `feature/x` cannot coexist in the remote; recreate per probe.
+      const repo = `t/dfref-${process.pid}-${order[0].length}`;
+      rmSync(join(tmpdir(), "nwf-conflict-files", repo.replace("/", "__")), { recursive: true, force: true });
+      for (const base of order) {
+        for (const b of ["feature", "feature/x"]) if (g("for-each-ref", "--format=%(refname)", "refs/heads/") .split("\n").includes(`refs/heads/${b}`)) g("update-ref", "-d", `refs/heads/${b}`);
+        g("update-ref", `refs/heads/${base}`, tip);
+        assertEquals(await conflictingFilesAgainstBase(repo, 7, base, pr, "", 30_000, root), ["a.txt"]);
+      }
+      rmSync(join(tmpdir(), "nwf-conflict-files", repo.replace("/", "__")), { recursive: true, force: true });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
 });
