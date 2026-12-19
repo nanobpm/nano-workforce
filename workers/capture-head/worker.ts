@@ -172,7 +172,12 @@ export function makeHandler(deps: { readHead: HeadReader; readRefs?: PrRefsReade
         }`,
       );
     }
-    return { roundEntryHead, ...NO_RETRY, ...envelope };
+    // Issue #1548: ALSO re-emit the WHOLE-object envelope, rebuilt from the one canonical builder, so a
+    // loop started before an upgrade (whose stored seed lacks e.g. `cloneTimeoutMs` / `baseRef`) has its
+    // stale seed REPLACED on the next round — whichever channel (whole object or dotted keys) the harness
+    // reads. The dotted keys still carry the cleared `sha` pin, which deep-merges over the whole object.
+    const whole = repoEnvelopeVars(ghRepo, refs?.headRef ?? null, refs?.baseRef ?? null, null, refs?.headRef ?? null);
+    return { roundEntryHead, ...NO_RETRY, ...whole, ...envelope };
   };
 }
 

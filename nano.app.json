@@ -150,6 +150,10 @@
       "handler": "workers/liveness-check/worker.ts"
     },
     {
+      "taskType": "pr.workspace-fault",
+      "handler": "workers/workspace-fault/worker.ts"
+    },
+    {
       "taskType": "pr.persist-escalation",
       "handler": "workers/persist-escalation/worker.ts"
     },

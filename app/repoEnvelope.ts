@@ -160,7 +160,7 @@ function setPath(obj: Record<string, unknown>, path: string[], value: unknown): 
  * two. This is the ONE consumer-side mirror shared by the round-trip contract tests
  * (`app/repoEnvelope.test.ts`) and the e2e fan-out proof (`e2e/plan-fanout.e2e.ts`) so producer and
  * consumer can never drift into two readings of where `branch.create` lives. */
-function collectEnvelopeFrom(source: Record<string, unknown>): Record<string, unknown> {
+export function collectAgentTaskEnvelope(source: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   if (!isPlainObject(source)) return out;
   const whole = source[AGENT_TASK_NS];
@@ -196,7 +196,7 @@ export function recoverBranchCreate(
   customHeaders: Record<string, unknown>,
   variables: Record<string, unknown>,
 ): string | undefined {
-  const merged = deepMerge(collectEnvelopeFrom(customHeaders), collectEnvelopeFrom(variables));
+  const merged = deepMerge(collectAgentTaskEnvelope(customHeaders), collectAgentTaskEnvelope(variables));
   // deepMerge of two plain-object envelope slices is always a plain object; narrow via the type guard
   // (no `as` — the ban-`as` gate). A non-object merge (impossible here) reads as "no branch".
   const raw = isPlainObject(merged) ? merged : {};

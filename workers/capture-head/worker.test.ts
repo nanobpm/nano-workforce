@@ -170,3 +170,26 @@ test("capture-head: a PERMANENT refs failure still fails the task even on a retr
   const handler = makeHandler({ readHead: async () => "sha-1", readRefs: async () => { throw new Error("HTTP 401 bad credentials"); } });
   await assert.rejects(handler(job({ prKey: "o/r#1", repo: "o/r", prNumber: 1, captureRetryCapable: true }), {} as never), /refs read failed: HTTP 401/);
 });
+
+// Issue #1548: a loop started BEFORE an upgrade carries a STALE whole-object `io.nanobpm.agentTask` seed
+// (no `cloneTimeoutMs`, no `baseRef`). Every round must REBUILD the whole envelope from repoEnvelope.ts,
+// so a long-lived loop picks up the current repository settings on its next round — whether the harness
+// reads the whole object, the dotted keys, or both.
+test("capture-head: rebuilds the WHOLE agent-task envelope each round, replacing a stale pre-upgrade seed (#1548)", async () => {
+  const { collectAgentTaskEnvelope } = await import("../../app/repoEnvelope.ts");
+  const handler = makeHandler({ readHead: async () => "sha-1", readRefs: async () => ({ headRef: "feat/s1", baseRef: "main", headRepo: "o/r" }) });
+  const stale = { repository: { provider: "github", url: "https://github.com/o/r.git", ref: "feat/s1", singleBranch: true, filter: "blob:none" } };
+  const vars = { prKey: "o/r#9", repo: "o/r", prNumber: 9, "io.nanobpm.agentTask": stale };
+  const out: Record<string, unknown> = { ...(await handler(job(vars), {} as never)) };
+  const whole = out["io.nanobpm.agentTask"];
+  assert.ok(whole !== null && typeof whole === "object", "the whole-object envelope is re-emitted");
+  const repo = (whole as { repository: Record<string, unknown> }).repository;
+  assertEquals(repo.cloneTimeoutMs, 600000);
+  assertEquals(repo.baseRef, "main");
+  assertEquals(repo.url, "https://github.com/o/r.git");
+  // The harness view (whole ∪ dotted, as merged over the stale process vars) carries the fresh settings.
+  const merged = collectAgentTaskEnvelope({ ...vars, ...out }) as { repository: Record<string, unknown> };
+  assertEquals(String(merged.repository.cloneTimeoutMs), "600000");
+  assertEquals(merged.repository.baseRef, "main");
+  assertEquals(merged.repository.sha, "");
+});
