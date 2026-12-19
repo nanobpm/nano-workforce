@@ -263,9 +263,12 @@ async function exclusivePlan(data: ReturnType<typeof world>["data"], raw: Databa
 
 test("issue #1529 review: an exclusive request over its own HELD shared row is fenced even under an EXCLUSIVE plan cover", async () => {
   const { data, raw, engine, app } = world();
-  pr(raw, "o/r#50", "converging", "c1");
-  await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#50", mode: "shared", processKey: "c1" });
   await exclusivePlan(data, raw, engine);
+  assertEquals(lockRow(raw, "plan:o/r#7")?.state, "held", "the plan cover is HELD, so only the weaker-own-row guard can refuse");
+  pr(raw, "o/r#50", "converging", "c1");
+  assertEquals(await acquire(job({ prKey: "o/r#50", repo: REPO }), app), { lockGranted: true });
+  assertEquals(lockRow(raw, "o/r#50")?.state, "held");
+  assertEquals(lockRow(raw, "plan:o/r#7")?.state, "held");
   assertEquals(await acquire(job({ prKey: "o/r#50", repo: REPO, lockMode: "exclusive" }), app), { lockGranted: false });
   assertEquals(lockModeRow(raw, "o/r#50"), "shared");
   raw.prepare(`UPDATE plans SET status = 'completed' WHERE plan_key = 'o/r#7'`).run();
