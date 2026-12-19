@@ -82,10 +82,16 @@ import {
 import { isReviewMissingOrStale, parseReviewHead, REVIEW_WAIT_ENDED_OUTCOME, reviewHeadToken } from "../../app/reviewWait.ts";
 import {
   abandonClosedPr,
+  beginNwfCloseObservation,
+  clearNwfClosedMarkerIfOpen,
   ensurePr,
   firstPendingDependency,
+  healNwfClosedPr,
   MERGE_ADMIN,
   MERGE_METHOD,
+  NWF_RECOVERY_PROBE_TIMEOUT_MS,
+  nwfClosedEscalationQuestion,
+  type PullRequest,
   withDependencyLock,
 } from "../../app/service.ts";
 import { PR_WAIT_MERGE_ANSWER_ELEMENT } from "../../app/userTasks.ts";
@@ -230,6 +236,10 @@ export function makeHandler(deps: {
      * posted (null/throw ⇒ unreadable, not recorded this poll). Omitted ⇒ none (unit fixtures). */
     listComments?: (repo: string, prNumber: number) => Promise<readonly string[] | null>;
   };
+  /** Issue #1257: heal a PR nwf itself left closed (defaults to the canonical `healNwfClosedPr`). */
+  healNwfClosed?: typeof healNwfClosedPr;
+  /** Live PR-state read used to revalidate before abandoning (defaults to `fetchPrState`). */
+  fetchPrState?: typeof fetchPrState;
   /** Retry bounds for posting the enqueue comment (issue #1239); tests shrink them. */
   enqueueRetry?: { maxAttempts?: number; baseDelayMs?: number; maxDelayMs?: number; sleep?: (ms: number) => Promise<void>; now?: () => number };
   /** Retry bounds for the review-backstop reads (issue #1505); tests shrink them. */
@@ -286,9 +296,13 @@ export function makeHandler(deps: {
   // state first and complete the loop directly. Runs AFTER ensurePr so the `merges` audit row has its
   // FK parent, and BEFORE the base-guard/protocol logic. Best-effort: a transport hiccup falls through
   // to the normal path rather than blocking a genuine merge.
+  const closeObservation = beginNwfCloseObservation(prKey); // before the read (PR #1307 review)
   // Right before a merge: a FRESH read through the snapshot fragment, never a cached one (#1344).
-  const pre = await fetchPrState(repo, prNumber, token, { fresh: true }).catch(() => null);
+  const pre = await (deps.fetchPrState ?? fetchPrState)(repo, prNumber, token, { fresh: true }).catch(() => null);
   const liveness = classifyPrLiveness(pre);
+  // Issue #1257: a PR seen open again (e.g. a human reopened it after the escalation) clears nwf's
+  // close marker, so a later deliberate human close is abandoned rather than auto-reopened.
+  await clearNwfClosedMarkerIfOpen(app.data, prKey, liveness, closeObservation);
   // Verify-before-terminal (issue #1221, PR #1224 review): `fetchPrState`'s `merged` is a weaker OR
   // predicate, and a `merged` audit row alone makes the read model report terminal success. Only
   // short-circuit when GitHub canonically confirms the merge (state MERGED + mergedAt); otherwise
@@ -311,6 +325,33 @@ export function makeHandler(deps: {
   // user task: a closed PR is terminal state, not a human decision. Symmetric with the merged
   // short-circuit above and runs on the same live-state read, so one `fetchPrState` classifies both.
   if (liveness === "closed") {
+    // Issue #1257: a PR nwf ITSELF closed (the frugal-CI close+reopen nudge whose reopen failed) is
+    // not abandoned — reopen it and retry, or raise the actionable escalation if it still won't.
+    const healed = await (deps.healNwfClosed ?? healNwfClosedPr)(app.data, prKey, repo, prNumber, undefined, {
+      readLiveness: async () =>
+        classifyPrLiveness(
+          await (deps.fetchPrState ?? fetchPrState)(repo, prNumber, token, {
+            timeoutMs: NWF_RECOVERY_PROBE_TIMEOUT_MS,
+          }).catch(() => null),
+        ),
+    });
+    // PR #1307 review: a PR merged during recovery is merged — retry so the merged short-circuit
+    // (with its confirmMerged guard) records it, never abandon/fail it.
+    // A newer nudge replaced the close marker mid-recovery (`superseded`): nwf still owns the CLOSED
+    // state, so retry under the current owner — never abandon it as a human close.
+    if (healed === "reopened" || healed === "merged" || healed === "superseded") return { mergeStatus: "retry" };
+    if (healed === "still-closed") {
+      const row = await app.data.table<PullRequest>("pull_requests", "pr_key").get(prKey);
+      return { mergeStatus: "blocked", question: nwfClosedEscalationQuestion(repo, prNumber, row?.nwf_closed_at) };
+    }
+    // Revalidate before abandoning (PR #1307 review): the poller may have reopened this PR and
+    // cleared `nwf_closed_at` between our state read and the heal lookup, so `not-ours` alone is not
+    // proof of a human close. Re-read GitHub; abandon only on a fresh CLOSED, otherwise retry (an
+    // unreadable re-read defers the decision rather than abandoning a possibly-open PR).
+    const recheck = classifyPrLiveness(
+      await (deps.fetchPrState ?? fetchPrState)(repo, prNumber, token).catch(() => null),
+    );
+    if (recheck !== "closed") return { mergeStatus: "retry" };
     // One canonical abandon writer (`abandonClosedPr`, app/service.ts) records the terminal `merges`
     // audit row and flips the `pull_requests` row — and every `plan_tasks` row keyed to this PR — to
     // `abandoned`. Flipping the task row (not just the PR row) drops a dead wave member out of the

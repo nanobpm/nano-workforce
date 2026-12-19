@@ -501,6 +501,118 @@ test("pr.merge abandons a closed-not-merged PR without escalating (terminal aban
   );
 });
 
+// Issue #1257: a PR nwf ITSELF closed (the frugal-CI close+reopen nudge whose reopen failed) must not
+// be abandoned as "closed by a human" — it is reopened, or an actionable escalation is raised.
+function closedRoutes(url: string): Response | null {
+  if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, state: "closed", mergeable_state: "dirty" }));
+  return null;
+}
+
+test("pr.merge #1257: a PR nwf left closed is reopened and retried, not abandoned", async () => {
+  await withGithub(closedRoutes, async () => {
+    const { app, stores } = fakeApp();
+    const h = makeHandler({
+      readReview: async () => null,
+      readHeadSha: async () => null,
+      healNwfClosed: async () => "reopened",
+    });
+    const out = (await h({ variables: { prKey: "acme/widgets#14", repo: "acme/widgets", prNumber: 14 } } as any, app)) as Record<string, unknown>;
+    assertEquals(out, { mergeStatus: "retry" });
+    assertEquals(stores.merges.some((m) => m.outcome === "abandoned"), false);
+  });
+});
+
+test("pr.merge #1257: a PR merged concurrently during recovery retries as merged, never abandoned (PR #1307 review)", async () => {
+  await withGithub(closedRoutes, async () => {
+    const { app, stores } = fakeApp();
+    const h = makeHandler({
+      readReview: async () => null,
+      readHeadSha: async () => null,
+      healNwfClosed: async () => "merged",
+    });
+    const out = (await h({ variables: { prKey: "acme/widgets#14", repo: "acme/widgets", prNumber: 14 } } as any, app)) as Record<string, unknown>;
+    assertEquals(out, { mergeStatus: "retry" });
+    assertEquals(stores.merges.some((m) => m.outcome === "abandoned"), false);
+  });
+});
+
+test("pr.merge #1257: a PR nwf closed and cannot reopen escalates (never a silent abandon)", async () => {
+  await withGithub(closedRoutes, async () => {
+    const { app, stores } = fakeApp();
+    const h = makeHandler({
+      readReview: async () => null,
+      readHeadSha: async () => null,
+      healNwfClosed: async () => "still-closed",
+    });
+    const out = (await h({ variables: { prKey: "acme/widgets#15", repo: "acme/widgets", prNumber: 15 } } as any, app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "blocked");
+    assertEquals(/nano-workforce closed acme\/widgets#15/.test(String(out.question)), true);
+    assertEquals(/could NOT reopen/.test(String(out.question)), true);
+    assertEquals(/gh pr reopen 15 --repo acme\/widgets/.test(String(out.question)), true);
+    assertEquals(stores.merges.some((m) => m.outcome === "abandoned"), false);
+    const prRow = stores.pull_requests.find((r) => r.pr_key === "acme/widgets#15");
+    assertEquals(prRow?.status === "abandoned", false);
+  });
+});
+
+test("pr.merge #1257: a PR reopened (marker cleared) between the state read and the heal lookup is retried, not abandoned", async () => {
+  await withGithub(closedRoutes, async () => {
+    const { app, stores } = fakeApp();
+    let reads = 0;
+    const h = makeHandler({
+      readReview: async () => null,
+      readHeadSha: async () => null,
+      healNwfClosed: async () => "not-ours",
+      // First read: CLOSED (the poller is mid-reopen). Revalidation read: OPEN again.
+      fetchPrState: async () => (reads++ === 0 ? { merged: false, state: "closed" } : { merged: false, state: "open" }) as any,
+    });
+    const out = (await h({ variables: { prKey: "acme/widgets#16", repo: "acme/widgets", prNumber: 16 } } as any, app)) as Record<string, unknown>;
+    assertEquals(out, { mergeStatus: "retry" });
+    assertEquals(reads, 2);
+    assertEquals(stores.merges.some((m) => m.outcome === "abandoned"), false);
+  });
+});
+
+test("pr.merge #1257: a close marker replaced by a newer nudge (superseded) is retried, never abandoned", async () => {
+  await withGithub(closedRoutes, async () => {
+    const { app, stores } = fakeApp();
+    let reads = 0;
+    const h = makeHandler({
+      readReview: async () => null,
+      readHeadSha: async () => null,
+      healNwfClosed: async () => "superseded",
+      fetchPrState: async () => {
+        reads++;
+        return { merged: false, state: "closed" } as any;
+      },
+    });
+    const out = (await h({ variables: { prKey: "acme/widgets#18", repo: "acme/widgets", prNumber: 18 } } as any, app)) as Record<string, unknown>;
+    assertEquals(out, { mergeStatus: "retry" });
+    assertEquals(stores.merges.some((m) => m.outcome === "abandoned"), false);
+    const prRow = stores.pull_requests.find((r) => r.pr_key === "acme/widgets#18");
+    assertEquals(prRow?.status === "abandoned", false);
+  });
+});
+
+test("pr.merge #1257: an unreadable revalidation read defers instead of abandoning", async () => {
+  await withGithub(closedRoutes, async () => {
+    const { app, stores } = fakeApp();
+    let reads = 0;
+    const h = makeHandler({
+      readReview: async () => null,
+      readHeadSha: async () => null,
+      healNwfClosed: async () => "not-ours",
+      fetchPrState: async () => {
+        if (reads++ === 0) return { merged: false, state: "closed" } as any;
+        throw new Error("network");
+      },
+    });
+    const out = (await h({ variables: { prKey: "acme/widgets#17", repo: "acme/widgets", prNumber: 17 } } as any, app)) as Record<string, unknown>;
+    assertEquals(out, { mergeStatus: "retry" });
+    assertEquals(stores.merges.some((m) => m.outcome === "abandoned"), false);
+  });
+});
+
 // ── Merge-loop backstop (issue #923 §3) ──────────────────────────────────────
 // Just before landing, the worker re-checks that a HEAD-CURRENT Copilot review exists. A head that
 // moved between convergence and landing — or a review that never existed (the nano-bpm#1443

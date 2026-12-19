@@ -180,3 +180,19 @@ test("#1183: with github deferred the incident pass makes NO GitHub call, even f
   assertEquals(cancelled, []);
   assertEquals(row.incident_key, "INC-1");
 });
+
+// PR #1307 review: nwf's own frugal-CI close+reopen nudge left the PR CLOSED (`nwf_closed_at` set) and
+// its live run has an incident. That close is nwf's, not a human's: retirement must NOT terminate the
+// run and abandon the PR, or recovery would see a terminal run and never reopen it.
+test("#1307 review: an incident on a loop whose PR nwf itself closed is not retired or abandoned", async () => {
+  const { row, cancelled, stores } = await run({ merged: false, state: "closed" }, true, {
+    status: "merging",
+    nwf_closed_at: "2026-12-19T00:00:00Z",
+  });
+  assertEquals(cancelled, []);
+  assertEquals(row.status, "merging");
+  assertEquals(
+    stores.merges.rows.some((m: any) => m.outcome === "abandoned"),
+    false,
+  );
+});

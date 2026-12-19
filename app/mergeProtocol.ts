@@ -22,8 +22,10 @@ import { DEFAULT_OVERLAP_POLICY, type OverlapPolicy, parseAreas, parseOverlapPol
 /** How to give branch protection a fresh head `pull_request` run before landing. `none` = the
  * repo re-runs CI on every push, so no synthetic run is needed. `ready` = mark a draft ready
  * (`gh pr ready`). `reopen` = close+reopen. `ready-or-reopen` = ready when the PR is a draft,
- * otherwise reopen. */
-export type FreshHeadRun = "none" | "ready" | "reopen" | "ready-or-reopen";
+ * otherwise reopen. `toggle` = the NON-DESTRUCTIVE nudge (issue #1257): ready when the PR is a draft,
+ * otherwise convert to draft and back (`gh pr ready --undo` + `gh pr ready`), which fires
+ * `ready_for_review` without ever closing the PR — prefer it on repos whose CI listens to that event. */
+export type FreshHeadRun = "none" | "ready" | "reopen" | "ready-or-reopen" | "toggle";
 
 /** How to actually land the PR once its head checks are green. `gh-merge` = `gh pr merge`.
  * `admin` = `gh pr merge --admin` (bypass required checks). `mergify-queue` = post the enqueue
@@ -89,7 +91,7 @@ export function classifyMergeLanding(protocol: MergeProtocol): EscalationDisposi
   return classifyEscalation({ kind: "merge-protocol", landMethod: protocol.land.method });
 }
 
-const FRESH_HEAD_RUNS: ReadonlySet<string> = new Set(["none", "ready", "reopen", "ready-or-reopen"]);
+const FRESH_HEAD_RUNS: ReadonlySet<string> = new Set(["none", "ready", "reopen", "ready-or-reopen", "toggle"]);
 const LAND_METHODS: ReadonlySet<string> = new Set(["gh-merge", "admin", "mergify-queue", "ui"]);
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -417,7 +419,7 @@ export function freshHeadRunAction(
   headRunCount: number,
   isDraft: boolean,
   attempt: FreshHeadRunAttempt = {},
-): "ready" | "reopen" | null {
+): "ready" | "reopen" | "toggle" | null {
   if (protocol.freshHeadRun === "none") return null;
   if (verdict !== "waiting" && verdict !== "draft") return null; // ready = go land; blocked/conflict = other arms
   if (headRunCount !== 0) return null; // required run already present (or unknown in token mode) → wait
@@ -429,6 +431,8 @@ export function freshHeadRunAction(
       return isDraft ? null : "reopen";
     case "ready-or-reopen":
       return isDraft ? "ready" : "reopen";
+    case "toggle":
+      return isDraft ? "ready" : "toggle";
     default:
       return null;
   }

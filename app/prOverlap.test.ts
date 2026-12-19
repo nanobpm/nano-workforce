@@ -508,3 +508,25 @@ test("retryStaleOverlapBodies: the poller retries a stale body with no remaining
   assertEquals(staleOverlapBodies().has(B.prKey), false);
   assertEquals(await retryStaleOverlapBodies(data, "", good, 50, { attempts: 1, baseDelayMs: 1 }), []);
 });
+
+test("isOverlapEdgeMoot issue #1257: a leader nwf itself closed (nwf_closed_at set) keeps blocking despite its CLOSED state", async () => {
+  const { data } = memData();
+  const { io } = fakeIo({ 1: ["src/x.ts"], 2: ["src/x.ts"] }, {}, data);
+  await detectPrOverlaps(data, B, [A], new Set(), "", io);
+  const closed = async () => ({ merged: false, state: "closed" }) as any;
+  const row = (nwf_closed_at: string | null) => async () => ({ status: "waiting_merge", merge_requested: 1, nwf_closed_at });
+  assertEquals(await isOverlapEdgeMoot(data, auto(B.prKey, A.prKey), "", { fetchState: closed, fetchLeader: row("2026-12-16T00:00:00Z") }), false);
+  assertEquals(await isOverlapEdgeMoot(data, auto(B.prKey, A.prKey), "", { fetchState: closed, fetchLeader: row(null) }), true);
+  assertEquals(await isOverlapEdgeMoot(data, auto(B.prKey, A.prKey), "", { fetchState: closed, fetchLeader: row("") }), true);
+});
+
+test("close ownership is released when its run ends: a stale nwf_closed_at on a terminal leader no longer blocks", async () => {
+  const { data } = memData();
+  const { io } = fakeIo({ 1: ["src/x.ts"], 2: ["src/x.ts"] }, {}, data);
+  await detectPrOverlaps(data, B, [A], new Set(), "", io);
+  const closed = async () => ({ merged: false, state: "closed" }) as any;
+  for (const [status, derived_status] of [["failed", null], ["cancelled", null], ["waiting_merge", "cancelled"]]) {
+    const fetchLeader = async () => ({ status: status as string, derived_status, merge_requested: 1, nwf_closed_at: "2026-12-16T00:00:00Z" });
+    assertEquals(await isOverlapEdgeMoot(data, auto(B.prKey, A.prKey), "", { fetchState: closed, fetchLeader }), true);
+  }
+});

@@ -16,13 +16,14 @@
 // downstream arm is the same one the live poller feeds. A bounded `mergeStallRounds` counter
 // (incremented by this task's output mapping, capped by `mergeStallMax`) stops the probe from
 // re-arming forever: once exhausted, `gw-merge-stall` routes to human escalation instead.
-import type { AppJobHandler } from "@nanobpm/urban";
+import type { AppJobHandler, DataLayer } from "@nanobpm/urban";
 import { isBehindBaseUpdatePending } from "../../app/behindBaseRemedy.ts";
 import { classifyMergeability, classifyPrLiveness, fetchPrState, outstandingRequiredChecks, type PrState } from "../../app/github.ts";
 import { DEFAULT_CHECKS_PENDING_TIMEOUT } from "../../app/mergeableWait.ts";
 import { replayableSkewRoute, routedRow } from "../../app/mergeGroupSkew.ts";
 import { loadMergeProtocolChecked, type MergeProtocol } from "../../app/mergeProtocol.ts";
 import { isoDurationToMs } from "../../app/reviewWait.ts";
+import { freshHeadRunExhaustedFor, freshHeadRunNudgeInFlight, type PullRequest, parkForNoHeadRunEscalation, replaysNoHeadRunVerdict } from "../../app/service.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
 // Input typed off the model data envelope (`MergeStallProbeIn` in merge-loop.bpmn) — ADR 0040.
@@ -70,6 +71,11 @@ export interface StallProbeDeps {
   isUpdatePending: (repo: string, prNumber: number, headOid: string) => boolean;
   /** Wall clock (ms) — injectable so tests drive the pending-checks budget with a fake clock. */
   now: () => number;
+  /** PR #1307 review: read the PR row's fresh-head-run budget (null when the row is absent/unreadable). */
+  readPrRow?: (data: DataLayer, prKey: string) => Promise<PullRequest | null>;
+  /** Atomically park the row non-pollable (`waiting_merge` → `merging`) AND reset the fresh-head-run
+   * budget before routing `no-head-run`; false when the row already left `waiting_merge`. */
+  resetFreshHeadRun?: (data: DataLayer, prKey: string, prev: PullRequest, jobKey: string) => Promise<boolean>;
 }
 
 /** Per-head stall accounting carried across probes in process variables (issue #1215). */
@@ -135,6 +141,8 @@ const realDeps: StallProbeDeps = {
   readProtocol: (repo, token) => loadMergeProtocolChecked(repo, token),
   isUpdatePending: (repo, prNumber, headOid) => isBehindBaseUpdatePending(repo, prNumber, headOid),
   now: () => Date.now(),
+  readPrRow: async (data, prKey) => (await data.table<PullRequest>("pull_requests", "pr_key").get(prKey)) ?? null,
+  resetFreshHeadRun: parkForNoHeadRunEscalation,
 };
 
 export function makeHandler(deps: StallProbeDeps): AppJobHandler<In, Out> {
@@ -171,6 +179,32 @@ export function makeHandler(deps: StallProbeDeps): AppJobHandler<In, Out> {
   // `review-threads` verdict and route to their own arm instead of re-polling until the budget
   // exhausts into the misleading "mergeability never settled" escalation.
   const st = await deps.readState(repo, prNumber, token).catch(() => null);
+  // PR #1307 review: a redelivery of the job whose park already recorded `no-head-run` (its completion
+  // failed after the park) replays that verdict — the parked `merging` row would otherwise read as
+  // `waiting`, losing the escalation while no poll pass scans the row any more. Checked BEFORE the
+  // unreadable-GitHub fallback (a redelivery during an outage must still replay), and a failed read of
+  // the verdict row PROPAGATES (the job fails and is retried) rather than completing without it.
+  // A confirmed MERGED/CLOSED read takes precedence over the replay: the PR may have landed between
+  // the failed completion and this redelivery, and the liveness short-circuit below must confirm it
+  // rather than escalate an already-terminal PR. Replay stays the fallback when GitHub is unreadable.
+  const jobKey = job.jobKey == null ? "" : String(job.jobKey);
+  const confirmedTerminal = st !== null && ["merged", "closed"].includes(classifyPrLiveness(st));
+  if (deps.readPrRow && jobKey !== "" && !confirmedTerminal) {
+    const prKey = String(job.variables.prKey ?? "");
+    const parkedRow = prKey ? await deps.readPrRow(app.data, prKey) : null;
+    if (replaysNoHeadRunVerdict(parkedRow, jobKey)) {
+      app.log.info("merge-stall-probe: replaying the parked no-head-run verdict on redelivery", { prKey, jobKey });
+      return {
+        mergeState: "no-head-run",
+        updatePending: false,
+        failingChecks: st?.failingChecks ?? 0,
+        failingChecksList: st ? st.failingCheckNames.join("\n") : "",
+        reviewThreads: st?.unresolvedThreads ?? -1,
+        pendingChecks: st?.pendingCheckNames.length ?? 0,
+        ...account(st?.headRefOid || null, "no-head-run", [], st === null),
+      };
+    }
+  }
   if (st === null) {
     // Explicitly clear `updatePending` (PR #953 review): a failed/null read returns `waiting`
     // WITHOUT recomputing the hold, and an omitted field would leave any earlier `true` standing —
@@ -194,7 +228,7 @@ export function makeHandler(deps: StallProbeDeps): AppJobHandler<In, Out> {
     return { mergeState: "ready", updatePending: false, failingChecks: 0, failingChecksList: "", reviewThreads: 0, pendingChecks: 0, ...account(st.headRefOid || null, "ready", []) };
   }
   const protocol = await deps.readProtocol(repo, token).catch(() => null);
-  let mergeState = classifyMergeability(st, protocol ?? undefined);
+  let mergeState: ReturnType<typeof classifyMergeability> | "no-head-run" = classifyMergeability(st, protocol ?? undefined);
 
   // Issue #951 review: a `blocked` verdict on the OLD head while an accepted update-branch is still
   // pending is a stale-read, not a real block — the poller's behind-base remedy is holding that head
@@ -225,6 +259,32 @@ export function makeHandler(deps: StallProbeDeps): AppJobHandler<In, Out> {
       head: st.headRefOid,
     });
     mergeState = "waiting";
+  }
+
+  // PR #1307 review: the poller's bounded fresh-head-run nudges can exhaust AFTER the mergeable-wait
+  // timer withdrew the `merge-ready` subscription (the poller then defers instead of publishing into
+  // the void). Escalate `no-head-run` from HERE, through the live token, using the SAME exhaustion
+  // predicate; reset the budget so a human "retry" re-arms the bounded nudge loop.
+  if ((mergeState === "waiting" || mergeState === "draft") && protocol && deps.readPrRow) {
+    const prKey = String(job.variables.prKey ?? "");
+    const row = prKey ? await deps.readPrRow(app.data, prKey).catch(() => null) : null;
+    if (row && mergeState === "draft" && freshHeadRunNudgeInFlight(row, st.headRefOid ?? null, deps.now())) {
+      // PR #1307 review: a same-head nudge is still mid-toggle (draft between `ready --undo` and ready
+      // restoration). That draft is transient, not a verdict: hold (bounded by the stale-claim ceiling)
+      // and let the next probe re-read GitHub after the nudge completes.
+      app.log.info("merge-stall-probe: fresh-head-run nudge in flight — holding instead of a draft verdict", { prKey, head: st.headRefOid });
+      mergeState = "waiting";
+      updatePending = true;
+    } else if (row && freshHeadRunExhaustedFor(protocol, mergeState, st, row, deps.now())) {
+      // One CAS write parks the row non-pollable and resets the budget together, so no concurrent
+      // poll can start another destructive nudge before `pr.persist-escalation` lands. Only route the
+      // escalation when WE won the park; a row that already left `waiting_merge` was handled elsewhere.
+      const parked = deps.resetFreshHeadRun ? await deps.resetFreshHeadRun(app.data, prKey, row, jobKey) : true;
+      if (parked) {
+        app.log.info("merge-stall-probe: fresh-head-run nudges exhausted — escalating no-head-run", { prKey, head: st.headRefOid });
+        mergeState = "no-head-run";
+      }
+    }
   }
 
   app.log.info("merge-stall-probe: poller stalled — re-derived mergeability", {

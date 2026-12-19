@@ -27,6 +27,7 @@ import { withMergePolicyLock } from "./mergePolicyLock.ts";
 import { loadMergeProtocol } from "./mergeProtocol.ts";
 import { prHeadsMergeCleanly } from "./mergeTreeCheck.ts";
 import { mergifyQueueState } from "./mergifyEnqueue.ts";
+import { holdsNwfCloseOwnership } from "./nwfCloseOwnership.ts";
 import { DEFAULT_OVERLAP_IGNORE, DEFAULT_OVERLAP_POLICY, isAreaUnit, matchesAnyGlob, type OverlapPolicy, overlapUnitOf } from "./overlapPolicy.ts";
 import { parsePr } from "./prParse.ts";
 
@@ -466,6 +467,9 @@ export interface OverlapLeaderRow {
   /** The derived (ADR-0065) status — a cancelled run is `abandoned` here while `status` is frozen. */
   derived_status?: string | null;
   merge_requested?: number | null;
+  /** Issue #1257: set while nwf ITSELF has the PR closed (the close+reopen nudge) — recoverable, so
+   * the leader's closed GitHub state must not waive its follower's edge. */
+  nwf_closed_at?: string | null;
 }
 
 /** Whether `depKey` is an automatically derived overlap leader of `prKey` that will never land, so
@@ -527,6 +531,10 @@ export async function isOverlapEdgeMoot(
   }
   if (stopped) return true;
   if (io.signal?.aborted) return false;
+  // Issue #1257: a leader nwf itself closed (reopen nudge pending) will be reopened and recovered —
+  // its CLOSED state is transient, so it keeps blocking (fail closed) until the marker clears.
+  // Ownership is released when its run ends (stale marker on a terminal run never blocks).
+  if (holdsNwfCloseOwnership(leader)) return false;
   const st = await (io.fetchState ?? fetchPrState)(parsed.repo, parsed.number, token);
   return classifyPrLiveness(st) === "closed";
 }

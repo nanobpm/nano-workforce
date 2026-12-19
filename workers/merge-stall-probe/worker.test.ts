@@ -3,7 +3,7 @@
 // so `gw-merge-stall` routes it to `attempt-merge` (whose already-merged short-circuit ends the loop
 // as merged) instead of exhausting the stall budget into a "merge-blocked" escalation.
 import { test } from "node:test";
-import { assertEquals } from "#test-assert";
+import { assertEquals, assertRejects } from "#test-assert";
 import type { PrState } from "../../app/github.ts";
 import { _clearMergeProtocolCache, DEFAULT_MERGE_PROTOCOL, loadMergeProtocolChecked, type MergeProtocol } from "../../app/mergeProtocol.ts";
 import { noopLog } from "../../test/log.ts";
@@ -242,4 +242,147 @@ test("merge-stall-probe: a CLEAN head with a pending merge-group skew enters fix
   // Consumed: a later probe (a new job) on the same head is `ready` again (fresh budget after the fix round).
   const again = (await handler({ ...job, jobKey: "12" }, app)) as Record<string, unknown>;
   assertEquals(again.mergeState, "ready");
+});
+
+// PR #1307 review: the poller's bounded fresh-head-run nudges can exhaust AFTER the mergeable-wait
+// timer withdrew the `merge-ready` subscription. The probe (the live token) must escalate
+// `no-head-run` itself from the shared exhaustion predicate, and reset the budget once it does.
+const REOPEN: MergeProtocol = { ...DEFAULT_MERGE_PROTOCOL, freshHeadRun: "reopen", requiredChecks: [{ name: "build", acceptedConclusions: ["success"] }] };
+async function runWithRow(row: Record<string, unknown> | null, parked = true): Promise<{ out: Record<string, unknown>; resets: string[] }> {
+  const resets: string[] = [];
+  const handler = makeHandler({
+    readState: () => Promise.resolve(state({ presentCheckNames: [], checkGateConclusions: {}, totalChecks: 0 })),
+    readProtocol: () => Promise.resolve(REOPEN),
+    isUpdatePending: () => false,
+    now: () => Date.parse("2026-01-01T01:00:00Z"),
+    readPrRow: async () => row as never,
+    resetFreshHeadRun: async (_d, k) => {
+      resets.push(k);
+      return parked;
+    },
+  });
+  const job: any = { variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } };
+  const app: any = { log: noopLog(), data: {} };
+  return { out: (await handler(job, app)) as Record<string, unknown>, resets };
+}
+
+test("merge-stall-probe: exhausted fresh-head-run budget on this head escalates no-head-run and resets (PR #1307)", async () => {
+  const { out, resets } = await runWithRow({ fresh_head_run_head: "abc", fresh_head_run_attempts: 99, fresh_head_run_at: "2026-01-01T00:00:00Z" });
+  assertEquals(out.mergeState, "no-head-run");
+  assertEquals(resets, ["o/r#1"]);
+});
+
+test("merge-stall-probe: a lost park (row already left waiting_merge, e.g. a concurrent poll) never routes no-head-run (PR #1307)", async () => {
+  const { out, resets } = await runWithRow({ fresh_head_run_head: "abc", fresh_head_run_attempts: 99, fresh_head_run_at: "2026-01-01T00:00:00Z" }, false);
+  assertEquals(out.mergeState, "waiting");
+  assertEquals(resets, ["o/r#1"]);
+});
+
+test("merge-stall-probe: a budget for an OLD head (late head change) is not exhausted — keeps waiting (PR #1307)", async () => {
+  const { out, resets } = await runWithRow({ fresh_head_run_head: "old", fresh_head_run_attempts: 99, fresh_head_run_at: "2026-01-01T00:00:00Z" });
+  assertEquals(out.mergeState, "waiting");
+  assertEquals(resets, []);
+});
+
+test("merge-stall-probe: an unreadable PR row never fabricates no-head-run (PR #1307)", async () => {
+  const { out } = await runWithRow(null);
+  assertEquals(out.mergeState, "waiting");
+});
+
+test("merge-stall-probe: a redelivery after a failed completion replays the parked no-head-run verdict (PR #1307)", async () => {
+  // The row as the first delivery's park left it: `merging`, budget reset, verdict keyed by job.
+  const row: Record<string, unknown> = { fresh_head_run_head: "abc", fresh_head_run_attempts: 99, fresh_head_run_at: "2026-01-01T00:00:00Z", status: "waiting_merge" };
+  const handler = makeHandler({
+    readState: () => Promise.resolve(state({ presentCheckNames: [], checkGateConclusions: {}, totalChecks: 0 })),
+    readProtocol: () => Promise.resolve(REOPEN),
+    isUpdatePending: () => false,
+    now: () => Date.parse("2026-01-01T01:00:00Z"),
+    readPrRow: async () => ({ ...row }) as never,
+    resetFreshHeadRun: async (_d, _k, _prev, jobKey) => {
+      if (row.status !== "waiting_merge") return false;
+      Object.assign(row, { status: "merging", no_head_run_job_key: jobKey, fresh_head_run_head: null, fresh_head_run_attempts: 0, fresh_head_run_at: null });
+      return true;
+    },
+  });
+  const job: any = { jobKey: "41", variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } };
+  const app: any = { log: noopLog(), data: {} };
+  assertEquals(((await handler(job, app)) as Record<string, unknown>).mergeState, "no-head-run");
+  // Job completion failed; the engine redelivers the SAME job against the parked row.
+  assertEquals(((await handler(job, app)) as Record<string, unknown>).mergeState, "no-head-run");
+  // A different job never replays another job's verdict.
+  assertEquals(((await handler({ ...job, jobKey: "42" }, app)) as Record<string, unknown>).mergeState, "waiting");
+});
+
+test("merge-stall-probe: a redelivery while GitHub is unreadable still replays the parked no-head-run verdict (PR #1307)", async () => {
+  const row = { status: "merging", no_head_run_job_key: "41" };
+  const handler = makeHandler({
+    readState: () => Promise.reject(new Error("github down")),
+    readProtocol: () => Promise.resolve(REOPEN),
+    isUpdatePending: () => false,
+    now: () => Date.parse("2026-01-01T01:00:00Z"),
+    readPrRow: async () => ({ ...row }) as never,
+  });
+  const job: any = { jobKey: "41", variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } };
+  const app: any = { log: noopLog(), data: {} };
+  assertEquals(((await handler(job, app)) as Record<string, unknown>).mergeState, "no-head-run");
+  // Another job during the outage still falls back to `waiting`.
+  assertEquals(((await handler({ ...job, jobKey: "42" }, app)) as Record<string, unknown>).mergeState, "waiting");
+});
+
+for (const terminal of ["merged", "closed"] as const) {
+  test(`merge-stall-probe: a redelivery that reads a ${terminal} PR confirms the terminal state instead of replaying no-head-run (PR #1307)`, async () => {
+    const handler = makeHandler({
+      readState: () => Promise.resolve(state({ state: terminal, merged: terminal === "merged" })),
+      readProtocol: () => Promise.resolve(REOPEN),
+      isUpdatePending: () => false,
+      now: () => Date.parse("2026-01-01T01:00:00Z"),
+      readPrRow: async () => ({ status: "merging", no_head_run_job_key: "41" }) as never,
+    });
+    const job: any = { jobKey: "41", variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } };
+    const app: any = { log: noopLog(), data: {} };
+    assertEquals(((await handler(job, app)) as Record<string, unknown>).mergeState, "ready");
+  });
+}
+
+test("merge-stall-probe: a failed read of the verdict row propagates instead of completing without it (PR #1307)", async () => {
+  const handler = makeHandler({
+    readState: () => Promise.reject(new Error("github down")),
+    readProtocol: () => Promise.resolve(REOPEN),
+    isUpdatePending: () => false,
+    now: () => Date.parse("2026-01-01T01:00:00Z"),
+    readPrRow: async () => {
+      throw new Error("db unavailable");
+    },
+  });
+  const job: any = { jobKey: "41", variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } };
+  const app: any = { log: noopLog(), data: {} };
+  await assertRejects(() => handler(job, app), Error, "db unavailable");
+});
+
+// PR #1307 review: a probe that lands between `ready --undo` and ready restoration sees a transient
+// draft. While the same-head nudge is unfinished it must hold, not emit a draft verdict.
+async function runDraft(row: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const handler = makeHandler({
+    readState: () => Promise.resolve(state({ isDraft: true, mergeStateStatus: "DRAFT", presentCheckNames: [], checkGateConclusions: {}, totalChecks: 0 })),
+    readProtocol: () => Promise.resolve(REOPEN),
+    isUpdatePending: () => false,
+    now: () => Date.parse("2026-01-01T01:00:00Z"),
+    readPrRow: async () => row as never,
+    resetFreshHeadRun: async () => true,
+  });
+  const job: any = { variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } };
+  return (await handler(job, { log: noopLog(), data: {} } as any)) as Record<string, unknown>;
+}
+
+test("merge-stall-probe: a draft seen mid-nudge (unfinished same-head claim) holds as an update-pending wait (PR #1307)", async () => {
+  const out = await runDraft({ fresh_head_run_head: "abc", fresh_head_run_attempts: 1, fresh_head_run_at: "2026-01-01T00:59:00Z" });
+  assertEquals(out.mergeState, "waiting");
+  assertEquals(out.updatePending, true);
+});
+
+test("merge-stall-probe: a draft after the nudge completed (or for another head) is still a draft verdict (PR #1307)", async () => {
+  const done = await runDraft({ fresh_head_run_head: "abc", fresh_head_run_attempts: 1, fresh_head_run_at: "2026-01-01T00:59:00Z", fresh_head_run_done_at: "2026-01-01T00:59:30Z" });
+  assertEquals(done.mergeState, "draft");
+  const other = await runDraft({ fresh_head_run_head: "old", fresh_head_run_attempts: 1, fresh_head_run_at: "2026-01-01T00:59:00Z" });
+  assertEquals(other.mergeState, "draft");
 });

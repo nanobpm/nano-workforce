@@ -3154,6 +3154,71 @@ test("pollWaveGatesImpl releases the wave when a member PR is closed-unmerged an
   }
 });
 
+test("pollWaveGatesImpl keeps a member nwf itself closed (nwf_closed_at) pending — never abandons it (#1257)", async () => {
+  const prevMode = process.env["NANO_PR_GITHUB_TRANSPORT"];
+  const prevTok = process.env["GITHUB_TOKEN"];
+  process.env["NANO_PR_GITHUB_TRANSPORT"] = "token";
+  process.env["GITHUB_TOKEN"] = "test-token"; // token present → fetchPrState hits the stubbed REST GET
+  try {
+    const PLAN_KEY = "owner/repo#67";
+    const PI = "PI-13794";
+    const plan = { plan_key: PLAN_KEY, process_key: PI, gate_wave: 2 as number | null, updated_at: "t0" };
+    const stores: Record<string, { rows: any[]; key: string }> = {
+      plans: { rows: [plan], key: "plan_key" },
+      plan_tasks: {
+        rows: [
+          // A surviving MERGED member (tracked row → no network) and a member whose PR was CLOSED
+          // on GitHub without merging while its task was still `opened` (never reached merge stage).
+          { id: "owner/repo#67:a", plan_key: PLAN_KEY, wave: 2, status: "opened", pr_key: "owner/repo#68" },
+          { id: "owner/repo#67:b", plan_key: PLAN_KEY, wave: 2, status: "opened", pr_key: "owner/repo#70" },
+        ],
+        key: "id",
+      },
+      pull_requests: {
+        rows: [
+          { pr_key: "owner/repo#68", status: "merged" },
+          { pr_key: "owner/repo#70", status: "converging", nwf_closed_at: "t1" }, // not merged in the DB → falls to live GitHub read
+        ],
+        key: "pr_key",
+      },
+      merges: { rows: [], key: "id" },
+    };
+    const data = {
+      table: withTrackingViews((name: string, key: string) => memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)),
+    open: () => memOpen(stores),
+    } as any;
+
+    const published: { name: string; correlationKey?: string }[] = [];
+    const engine = {
+      publishMessage: (input: { name: string; correlationKey?: string }) => {
+        published.push(input);
+        return Promise.resolve();
+      },
+    } as any;
+    const headers = { "content-type": "application/json" };
+    const prevFetch = globalThis.fetch;
+
+    globalThis.fetch = closedMemberFetch(new Set([PI]), new Set([70])) as typeof fetch;
+    try {
+      await pollWaveGatesImpl(data, engine, "test-token", "http://engine/v2", headers);
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+
+    // nwf's own close is a recoverable state owned by healNwfClosedPr: the wave stays armed and
+    // the member is NOT abandoned.
+    assertEquals(published.length, 0, "a marked nwf-closed member must keep the wave blocked");
+    assertEquals(stores.pull_requests.rows.find((r) => r.pr_key === "owner/repo#70")?.status, "converging");
+    assertEquals(stores.plan_tasks.rows.find((r) => r.id === "owner/repo#67:b")?.status, "opened");
+    assertEquals(stores.merges.rows.length, 0);
+  } finally {
+    if (prevMode !== undefined) process.env["NANO_PR_GITHUB_TRANSPORT"] = prevMode;
+    else delete process.env["NANO_PR_GITHUB_TRANSPORT"];
+    if (prevTok !== undefined) process.env["GITHUB_TOKEN"] = prevTok;
+    else delete process.env["GITHUB_TOKEN"];
+  }
+});
+
 // #352 review: `abandonClosedPr` must be genuinely idempotent. It is reached from BOTH observers of a
 // closed-unmerged member (merge worker + wave gate) and can be retried by the poller, so an
 // unconditional `merges` insert would spam the audit with duplicate `outcome:"abandoned"/method:
