@@ -340,7 +340,8 @@ test("mountCapacity: a poll landing before `toggle` keeps the live open state; t
     get innerHTML() { return html; },
     set innerHTML(v: string) { html = v; writes++; },
     querySelectorAll: (sel: string) => (sel === "details[data-chart]" ? [live] : []),
-    addEventListener: (type: string, fn: (ev: unknown) => void) => { listeners[type] = fn; },
+    // Register `toggle` only in the capture phase: it does not bubble in a real browser.
+    addEventListener: (type: string, fn: (ev: unknown) => void, capture?: boolean) => { if (type !== "toggle" || capture === true) listeners[type] = fn; },
     removeEventListener: (type: string, fn: (ev: unknown) => void, capture?: boolean) => {
       if (listeners[type] === fn && (type !== "toggle" || capture === true)) listeners[type] = undefined;
     },
@@ -352,6 +353,7 @@ test("mountCapacity: a poll landing before `toggle` keeps the live open state; t
     assert(html.includes('data-chart="slots" open><summary>'), "the live open state survived the re-render");
     const before = writes;
     const d = { open: true, dataset: { chart: "queue-depth" }, querySelector: () => ({}), insertAdjacentHTML() {} };
+    assert(listeners.toggle, "toggle listener registered with the capture flag");
     listeners.toggle?.({ target: d });
     listeners.toggle?.({ target: { ...d, open: false, querySelector: () => null } });
     assertEquals(writes, before, "a toggle never rebuilds the whole section");
@@ -570,6 +572,31 @@ test("mountCapacity: a response that fails to draw after a filter change keeps t
   } finally {
     stop();
     mock.timers.reset();
+  }
+});
+
+test("mountCapacity: a 200 with a non-summary body (null, no series) keeps the last good response (issue #1327)", async () => {
+  for (const badBody of [null, {}, { series: "x" }]) {
+    mock.timers.enable({ apis: ["setTimeout"] });
+    const summary = seededSummary();
+    let broken = false;
+    const fakeFetch = async () => ({ ok: true, json: async () => (broken ? badBody : summary) });
+    const { host, toggle } = domHost();
+    const stop = mountCapacity(host, { fetch: fakeFetch, pollMs: 1000, dataUrl: "http://x/app/api/capacity" });
+    try {
+      await settle();
+      broken = true;
+      mock.timers.tick(1000);
+      await settle();
+      const stale = host.querySelector('[data-part="stale"]')?.textContent ?? "";
+      assert(stale.length > 0, `stale notice shown for ${JSON.stringify(badBody)}`);
+      openTable(host, toggle, "utilisation");
+      const rows = host.querySelectorAll('details[data-chart="utilisation"] tbody tr').length;
+      assertEquals(rows, summary.series.length, "opened table uses the last good response");
+    } finally {
+      stop();
+      mock.timers.reset();
+    }
   }
 });
 

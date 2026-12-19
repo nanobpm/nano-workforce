@@ -378,6 +378,9 @@ export function mountCapacity(host, opts = {}) {
       const res = await fetchFn(capacityUrl(base, sel), init);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const json = await res.json();
+      // A 200 with a body that is not a capacity summary (e.g. `null`) is a failed refresh: never
+      // replace the last good response with it, so the stale notice and table opens keep using that.
+      if (!json || typeof json !== "object" || !Array.isArray(json.series)) throw new Error("malformed capacity response");
       if (mine === seq && !disposed) {
         // Drawing can reject a response (e.g. a malformed hourly point): keep the last rendered
         // response and its filters then, so the stale notice, a resize and a table open all use them.
