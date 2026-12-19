@@ -252,3 +252,18 @@ test("#1359 a non-authoritative re-record never reopens a row GitHub sync closed
   syncDeferredFollowUps(sync, "o/r", [{ number: 5, url: "u", title: "t", body: "", createdAt: "2026-12-10T00:00:00Z" }]);
   assert.equal(state(), "open");
 });
+
+test("#1359 sync never closes a follow-up recorded AFTER the GitHub list was taken (record-vs-collect race)", () => {
+  const db = new DatabaseSync(":memory:");
+  db.exec(readFileSync(new URL("../db/migrations/211_deferred_followups.sql", import.meta.url), "utf8"));
+  const sync = { run: (sql: string, params: unknown[] = []) => db.prepare(sql).run(...(params as never[])) };
+  const state = (n: number) => (db.prepare("SELECT state FROM deferred_followups WHERE issue_number = ?").get(n) as { state: string }).state;
+  const row = { repo: "o/r", url: "u", title: "t", sourcePrUrl: null, sourceSha7: null };
+  recordDeferredFollowUp(sync, { ...row, number: 4 });
+  db.prepare("UPDATE deferred_followups SET updated_at = '2000-01-01T00:00:00.000Z'").run();
+  const listedAt = "2026-01-01T00:00:00.000Z"; // the collect step snapshots GitHub here…
+  recordDeferredFollowUp(sync, { ...row, number: 5 }); // …then a filer records #5, absent from that snapshot
+  syncDeferredFollowUps(sync, "o/r", [], listedAt);
+  assert.equal(state(4), "closed", "a row older than the snapshot that GitHub no longer lists is closed");
+  assert.equal(state(5), "open", "a row recorded after the snapshot is not closed by it");
+});

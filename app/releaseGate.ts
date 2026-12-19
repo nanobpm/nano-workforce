@@ -109,8 +109,10 @@ export async function collectReleaseGate(
   deps: { data: DataLayer; github: ReleaseGateGithub },
   gate: { gateKey: string; repo: string; mode: ReleaseGateMode },
 ): Promise<{ deferredCount: number; deferredListing: string; knownLimitations: string; lastReleaseTag: string | null }> {
+  // Snapshot time BEFORE the read: a follow-up recorded while the list is in flight stays open.
+  const listedAt = new Date().toISOString();
   const open = await deps.github.listOpenDeferred(gate.repo);
-  syncDeferredFollowUps(deps.data.source().db, gate.repo, open);
+  syncDeferredFollowUps(deps.data.source().db, gate.repo, open, listedAt);
   const release = await deps.github.latestRelease(gate.repo);
   const merged = new Map<string, SourceMerge | null>();
   for (const issue of open) {

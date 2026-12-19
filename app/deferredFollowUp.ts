@@ -329,8 +329,10 @@ export function recordDeferredFollowUp(
 }
 
 /** Reconcile a repo's read model against GitHub's full open list: upsert every open one (including
- *  hand-labelled ones), and mark rows no longer open as closed. */
-export function syncDeferredFollowUps(db: SyncDb, repo: string, open: DeferredIssue[]): void {
+ *  hand-labelled ones), and mark rows no longer open as closed. `listedAt` is when the list was READ:
+ *  only rows last written BEFORE it are closed, so a follow-up a filer records while the list is in
+ *  flight (absent from that snapshot) is never closed by a stale list. */
+export function syncDeferredFollowUps(db: SyncDb, repo: string, open: DeferredIssue[], listedAt?: string): void {
   for (const i of open) {
     const src = parseDeferredSource(i.body);
     recordDeferredFollowUp(
@@ -343,8 +345,8 @@ export function syncDeferredFollowUps(db: SyncDb, repo: string, open: DeferredIs
   const now = new Date().toISOString();
   db.run(
     `UPDATE deferred_followups SET state = 'closed', updated_at = ? WHERE repo = ? COLLATE NOCASE AND state = 'open'${
-      keep.length ? ` AND issue_key NOT IN (${keep.map(() => "?").join(", ")})` : ""
-    }`,
-    [now, repo, ...keep],
+      listedAt ? " AND updated_at < ?" : ""
+    }${keep.length ? ` AND issue_key NOT IN (${keep.map(() => "?").join(", ")})` : ""}`,
+    [now, repo, ...(listedAt ? [listedAt] : []), ...keep],
   );
 }

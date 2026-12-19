@@ -306,6 +306,9 @@ export function recordAssessment(
 export interface AssessorGithub {
   /** Create the deferred-follow-up label on demand (idempotent). */
   ensureLabel(repo: string, label: { name: string; color: string; description: string }): Promise<void>;
+  /** Ensure the label exists and is ON an adopted follow-up (idempotent): an issue filed before the
+   *  label, or by a crashed create, must still reach the release gate's label-filtered list. */
+  labelFollowUp(repo: string, number: number): Promise<void>;
   createIssue(repo: string, issue: { title: string; body: string; labels: string[] }): Promise<{ number: number; url: string }>;
   comment(repo: string, number: number, body: string): Promise<void>;
   /** A trusted-author issue filed at/after `since` whose body carries `marker`, else null. Must THROW
@@ -403,6 +406,8 @@ async function applyAssessmentExclusive(
     if (!filed) {
       await gh.ensureLabel(ctx.repo, { name: DEFERRED_LABEL, color: DEFERRED_LABEL_COLOR, description: DEFERRED_LABEL_DESCRIPTION });
       filed = await gh.createIssue(ctx.repo, { ...issue, labels: [DEFERRED_LABEL] });
+    } else {
+      await gh.labelFollowUp(ctx.repo, filed.number);
     }
     followUpUrl = filed.url;
     // Surface the follow-up on the Deferred page/badge now, not only at the next release-gate refresh.

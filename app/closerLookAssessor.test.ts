@@ -49,9 +49,13 @@ function fakeGithub(opts: { unreadable?: boolean } = {}) {
   const issues: Array<{ repo: string; title: string; body: string; labels: string[] }> = [];
   const comments: Array<{ repo: string; number: number; body: string }> = [];
   const labels: string[] = [];
+  const labelled: number[] = [];
   const gh: AssessorGithub = {
     ensureLabel: async (_repo, label) => {
       labels.push(label.name);
+    },
+    labelFollowUp: async (_repo, number) => {
+      labelled.push(number);
     },
     createIssue: async (repo, issue) => {
       issues.push({ repo, ...issue });
@@ -70,7 +74,7 @@ function fakeGithub(opts: { unreadable?: boolean } = {}) {
       return comments.some((c) => c.repo === repo && c.number === number && c.body.includes(marker));
     },
   };
-  return { gh, issues, comments, labels };
+  return { gh, issues, comments, labels, labelled };
 }
 
 const ctx = (head: string, raw: Parameters<typeof normaliseAssessment>[0]) => ({ prKey: PR, repo: "o/r", prNumber: 7, head, verdict: VERDICT, raw });
@@ -236,7 +240,7 @@ test("gate step and the per-repo switch: off restores the human path; an assesse
 
 test("accept: a lost write response is reconciled from the remote markers, never repeated", async () => {
   await withData(async (data) => {
-    const { gh, issues, comments } = fakeGithub();
+    const { gh, issues, comments, labelled } = fakeGithub();
     const raw = { decision: "accept", category: "performance", reason: "Bounded cost." };
     // Both writes land on GitHub but their responses are lost (the job fails after each).
     const lossy: AssessorGithub = {
@@ -259,6 +263,8 @@ test("accept: a lost write response is reconciled from the remote markers, never
     assertEquals(comments.length, 1);
     // Redelivery adopts the filed issue and the posted comment; nothing is written twice.
     const out = await applyAssessment(data, gh, ctx(HEAD, raw));
+    // The adopted issue is (re)labelled so the release gate's label-filtered list can see it.
+    assertEquals(labelled, [101]);
     assertEquals(out.followUpUrl, "https://github.com/o/r/issues/101");
     assertEquals(issues.length, 1);
     assertEquals(comments.length, 1);
@@ -308,6 +314,9 @@ test("apply: an accept whose reason names a security surface escalates and files
     let writes = 0;
     const gh: AssessorGithub = {
       ensureLabel: async () => {},
+      labelFollowUp: async () => {
+        writes++;
+      },
       createIssue: async () => {
         writes++;
         return { number: 1, url: "https://example.com/i/1" };
