@@ -3214,6 +3214,16 @@ export interface MergeResult {
    * 5xx): GitHub may still have armed auto-merge / enqueued the PR, so a caller holding a write-ahead
    * reservation must keep it outstanding until queue absence is confirmed (PR #1314 review). */
   uncertain?: boolean;
+  /** `true` when a confirmed `blocked` refusal has a KNOWN non-CI cause (a merge conflict, a draft PR):
+   * no CI fix can clear it, so the merge worker must never route it to fix-ci even when a check is
+   * red (PR #1396 review). Absent = cause unknown / possibly a check gate. */
+  nonCiRefusal?: boolean;
+}
+
+/** Known non-CI merge-refusal causes (gh's preflight and the REST endpoint's messages): a merge
+ * conflict or a draft PR. Pure; the ONE classifier for both transports. */
+export function isNonCiMergeRefusal(msg: string): boolean {
+  return /cannot be cleanly created|merge conflict|\bconflict(s|ing)?\b|\bis in draft\b|\bdraft (mode|pull request)\b/i.test(msg);
 }
 
 /** GitHub-flagged *retryable* merge races: the base (or head) branch advanced between the
@@ -3315,7 +3325,9 @@ async function verifiedMergeOutcome(
  * reservation need be held); every unrecognised failure stays `uncertain` (it may be a transport
  * error after GitHub accepted the request). Pure; unit-tested. */
 export function classifyGhMergeFailure(msg: string): MergeResult {
-  if (/\bis not mergeable\b/i.test(msg)) return { outcome: "blocked", detail: msg };
+  if (/\bis not mergeable\b/i.test(msg)) {
+    return isNonCiMergeRefusal(msg) ? { outcome: "blocked", detail: msg, nonCiRefusal: true } : { outcome: "blocked", detail: msg };
+  }
   return { outcome: "blocked", detail: msg, uncertain: true };
 }
 
@@ -3413,7 +3425,8 @@ async function mergePrUnfenced(
   // for the same transient race — classify it as retry, not a human-actionable block.
   if (isTransientMergeRace(detail)) return { outcome: "retry", detail };
   // A 5xx is not a confirmed refusal: the request may have been applied before the error.
-  return r.status >= 500 ? { outcome: "blocked", detail, uncertain: true } : { outcome: "blocked", detail };
+  if (r.status >= 500) return { outcome: "blocked", detail, uncertain: true };
+  return isNonCiMergeRefusal(detail) ? { outcome: "blocked", detail, nonCiRefusal: true } : { outcome: "blocked", detail };
 }
 
 // ── Merge-protocol execution helpers (issue #43) ────────────────────────────

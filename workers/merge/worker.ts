@@ -1062,7 +1062,7 @@ export function makeHandler(deps: {
       // The reservation is ALWAYS released in `finally` (a refusal, a throw, any non-queued answer)
       // unless the attempt ended queued, uncertain or threw mid-call; a crashed holder is bounded by the lease
       // (NATIVE_RESERVATION_TTL_MS in app/mergeAudit.ts), which never reclaims it while GitHub reports an armed merge.
-      let res: Awaited<ReturnType<typeof mergePr>> | { outcome: "blocked"; detail: string; uncertain: boolean } | undefined;
+      let res: Awaited<ReturnType<typeof mergePr>> | { outcome: "blocked"; detail: string; uncertain: boolean; nonCiRefusal?: boolean } | undefined;
       // Whether the external call was issued: a THROW from `mergePr` (a reset/timeout after GitHub
       // accepted the request) is as uncertain as an `uncertain` answer, so it must keep the entry.
       let attempted = false;
@@ -1106,7 +1106,9 @@ export function makeHandler(deps: {
       outcome = res?.outcome ?? "blocked";
       // An `uncertain` block (5xx / unrecognised gh failure) may already have armed the merge, and its
       // reservation is kept: never route it to a branch-modifying fix-ci (PR #1396 review).
-      checksRefusal = attempted && res?.outcome === "blocked" && res.uncertain !== true;
+      // A refusal with a KNOWN non-CI cause (merge conflict, draft) is never a checks refusal either:
+      // fix-ci cannot clear a conflict, even while an optional check is red (PR #1396 review).
+      checksRefusal = attempted && res?.outcome === "blocked" && res.uncertain !== true && res.nonCiRefusal !== true;
       detail = res?.detail ?? "no GitHub transport available (configure gh or GITHUB_TOKEN)";
       auditMethod = outcome === "queued" ? "queue" : MERGE_METHOD;
     }

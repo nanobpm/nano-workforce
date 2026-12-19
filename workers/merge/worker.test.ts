@@ -1852,6 +1852,23 @@ test("#901: an UNCERTAIN merge failure (5xx) on a red head never routes to fix-c
     },
   );
 });
+test("#901: a known non-CI refusal (merge conflict) on a red head never routes to fix-ci (PR #1396 review)", async () => {
+  await withGithub(
+    (url) => {
+      if (/\/pulls\/\d+\/merge$/.test(url)) return new Response("Pull Request is not mergeable: merge conflict", { status: 405 });
+      if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, mergeable_state: "dirty" }));
+      return null;
+    },
+    async () => {
+      const { app } = fakeApp();
+      let reads = 0;
+      const out = (await refusalHandler(async () => (reads++, redState("reviewedhead")))(job901, app)) as Record<string, unknown>;
+      assertEquals(out.mergeStatus, "blocked");
+      assertEquals(out.blockedByChecks, false);
+      assertEquals(reads, 0);
+    },
+  );
+});
 test("pr.merge #1246: a hung merge-protocol read inside the lock retries instead of holding the lock", async () => {
   await withGithub(
     (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, mergeable_state: "clean" })) : null),
