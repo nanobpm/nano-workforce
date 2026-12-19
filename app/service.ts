@@ -5693,10 +5693,12 @@ export async function reconcileStrandedDepsWaiters(
 /** Record a merge-loop conflict episode and file split issues for hot files (issue #1498). Never throws. */
 export async function trackConflictHotspot(data: DataLayer, repo: string, number: number, headSha: string, token: string): Promise<void> {
   try {
-    const meta = await fetchPrMeta(repo, number, token).catch(() => null);
+    // The base ref is resolved lazily inside the recorder's first-observation guard (PR #1506 review), so a
+    // repeat observation of an already-recorded DIRTY head makes no metadata request.
+    const baseRef = async () => (await fetchPrMeta(repo, number, token).catch(() => null))?.baseRef ?? null;
     const recorded = await recordConflictObservation(
       data,
-      { repo, prNumber: number, headSha, baseRef: meta?.baseRef ?? null },
+      { repo, prNumber: number, headSha, baseRef },
       (r, n, base, sha) => conflictingFilesAgainstBase(r, n, base, sha, token),
     );
     // Filing is NOT gated on a new episode: it runs as its own poller pass (fileConflictHotspotIssues).

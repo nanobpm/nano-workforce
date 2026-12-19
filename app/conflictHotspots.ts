@@ -39,7 +39,9 @@ export interface ConflictObservation {
   repo: string;
   prNumber: number;
   headSha: string;
-  baseRef: string | null;
+  /** The PR's base branch, or a resolver called only on a first observation of the head (so repeat
+   * observations of an already-recorded head make no metadata request). */
+  baseRef: string | null | (() => Promise<string | null>);
 }
 
 /** One ranked file — the wire shape `GET /conflict-hotspots` returns. */
@@ -79,14 +81,15 @@ export async function recordConflictObservation(
       ]);
     if (seen.length > 0) return false;
     inFlight.add(key);
-    const files = obs.baseRef ? await readFiles(obs.repo, obs.prNumber, obs.baseRef, obs.headSha).catch(() => null) : null;
+    const baseRef = typeof obs.baseRef === "function" ? await obs.baseRef().catch(() => null) : obs.baseRef;
+    const files = baseRef ? await readFiles(obs.repo, obs.prNumber, baseRef, obs.headSha).catch(() => null) : null;
     const list = files ?? [];
     // The episode row is the dedupe marker: write it and its file rows in ONE transaction, so a failed
     // file insert rolls the marker back and a later observation retries instead of an incomplete record.
     const inserted = await serialTx(data.open(), async (t) => {
       const res = await t.exec(
         "INSERT OR IGNORE INTO merge_conflicts (repo, pr_number, head_sha, base_ref, file_count, observed_at) VALUES (?, ?, ?, ?, ?, ?)",
-        [obs.repo, obs.prNumber, obs.headSha, obs.baseRef, list.length, nowIso],
+        [obs.repo, obs.prNumber, obs.headSha, baseRef, list.length, nowIso],
       );
       if (res.changed !== 1) return false;
       for (const file of list) {
