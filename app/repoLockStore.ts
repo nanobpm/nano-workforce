@@ -1009,9 +1009,20 @@ async function adoptOwnRowForVerifiedOwner(db: ReturnType<DataLayer["open"]>, re
       WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND "state" = '${RELEASED}' AND ("process_key" IS NULL OR "process_key" != ?)`,
     [new Date().toISOString(), processKey, repo, prKey, processKey],
   );
+  // A PARKED row left by a dependency/lane wait is likewise revived (re-queued) once the verified owner
+  // has resumed work: otherwise it is excluded from the implicit holders and an exclusive waiter is
+  // granted alongside the active slice once the cover ends. A slice still in a hold-parking stage keeps
+  // its park (the poller's reacquire owns leaving the wait).
+  const stage = (await db.query<{ status: string }>(`SELECT "status" FROM "pull_requests" WHERE "pr_key" = ?`, [prKey]))[0]?.status;
+  if (stage !== undefined && !HOLD_PARKING_STAGES.has(stage)) {
+    await db.exec(
+      `UPDATE "repo_locks" SET "state" = 'queued', "requested_at" = ?, "granted_at" = NULL WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND "state" = '${PARKED}'`,
+      [new Date().toISOString(), repo, prKey],
+    );
+  }
   // The verified current owner adopts its live row (owner rollover), so its own release — which names
-  // this process — finds and frees it.
-  await db.exec(`UPDATE "repo_locks" SET "process_key" = ? WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND "state" IN ('held','queued')`, [
+  // this process — finds and frees it (a still-parked row too, so its later reacquire/release follows).
+  await db.exec(`UPDATE "repo_locks" SET "process_key" = ? WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND "state" IN ('held','queued','${PARKED}')`, [
     processKey,
     repo,
     prKey,
