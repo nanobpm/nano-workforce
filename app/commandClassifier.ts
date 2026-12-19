@@ -702,8 +702,8 @@ const VERIFY_VALUE_OPTS: ReadonlySet<string> = new Set([
   "-k",
   "-m",
 ]);
-/** Test-runner options that select a subset of tests by name. */
-const VERIFY_FILTER_OPTS = ["-t", "--testNamePattern", "-g", "--grep", "-k", "--testPathPattern"];
+/** Test-runner options that select a subset of tests (by name, path, or shard). */
+const VERIFY_FILTER_OPTS = ["-t", "--testNamePattern", "-g", "--grep", "-k", "--testPathPattern", "--shard"];
 
 function verification(head: string, args: string[]): Partial {
   const lint = new Set(["eslint", "biome", "clippy", "ruff", "shellcheck", "actionlint", "golangci-lint"]);

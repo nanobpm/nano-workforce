@@ -179,6 +179,9 @@ const FIXTURES: Array<[string, string]> = [
   ["eslint --config eslint.config.js .", "verification/lint/workspace/ok"],
   ["vitest run -c vitest.config.ts", "verification/test/workspace/ok"],
   ["jest -t parses", "verification/test/targeted/ok"],
+  // a shard selector runs only a subset of the suite
+  ["vitest run --shard 1/2", "verification/test/targeted/ok"],
+  ["jest --shard=1/2", "verification/test/targeted/ok"],
   ["prettier -c .", "verification/format/workspace/ok"],
   // mutating gh operations are writes
   ["gh pr checkout 12", "gh/vcs-write/unknown/ok"],
