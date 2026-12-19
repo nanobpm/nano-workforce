@@ -43,6 +43,7 @@ import {
   renewClaim,
 } from "../../app/escalationSteward.ts";
 import { captureFrictionFromJob, frictionGithub } from "../../app/friction.ts";
+import { fetchLatestCopilotReview } from "../../app/github.ts";
 import { assessmentHeadFromQuestion } from "../../app/humanAssessment.ts";
 import { parsePr } from "../../app/prParse.ts";
 import { PR_WAIT_ANSWER_ELEMENT } from "../../app/userTasks.ts";
@@ -72,6 +73,10 @@ interface StewardDecision {
 export interface StewardRecordDeps {
   /** Post the agent-attributed acceptance comment on the PR. Throws on failure (⇒ abstain). */
   postPrComment(repo: string, number: number, body: string): Promise<void>;
+  /** Issue #1523: the FULL body of the latest Copilot review on the PR plus the commit it reviewed, so
+   * the host veto screens every paragraph — not only the 600-char verdict excerpt in `claim.question`.
+   * `null` = unverifiable (no transport). Throws on a transport failure (⇒ abstain). */
+  fetchLatestReview(repo: string, number: number): Promise<{ body: string; commitId: string | null } | null>;
   /** The closer-look round cap (default: `NANO_CLOSER_LOOK_MAX_ROUNDS`). */
   maxRounds?: number;
 }
@@ -80,7 +85,17 @@ export const defaultStewardRecordDeps = (): StewardRecordDeps => ({
   postPrComment: async (repo, number, body) => {
     await frictionGithub(process.env.GITHUB_TOKEN ?? "").comment(repo, number, body);
   },
+  fetchLatestReview: (repo, number) => fetchLatestCopilotReview(repo, number, process.env.GITHUB_TOKEN ?? ""),
 });
+
+/** Pure: the full review body to screen iff it was submitted against the claimed `head` (SHA prefix
+ * match either way, ≥7 chars); `null` when the review is missing or for another head (unverifiable). */
+export function headReviewBody(review: { body: string; commitId: string | null } | null, head: string): string | null {
+  if (review == null || review.commitId == null || review.body.trim() === "") return null;
+  const a = review.commitId.trim().toLowerCase();
+  const b = head.trim().toLowerCase();
+  return a.length >= 7 && b.length >= 7 && (a.startsWith(b) || b.startsWith(a)) ? review.body : null;
+}
 
 /** Pure: narrow the agent's optional `assessment` field (a type guard, never an `as` cast). */
 function readAssessment(v: unknown): CloserLookAssessment | null {
@@ -342,6 +357,14 @@ export function createRecordHandler(deps: StewardRecordDeps = defaultStewardReco
         outcome = "abstained";
         rationale = "abstained: closer-look assessment carried no evidence — left for a human";
       } else {
+        // Issue #1523: the question carries only a 600-char verdict excerpt, so screen the FULL head
+        // review too — a sensitive finding later in the review must still trip the abstain veto. Abstain
+        // (fail closed) when the full review for the claimed head cannot be fetched/verified.
+        const fullReview = headReviewBody(await deps.fetchLatestReview(pr.repo, pr.number).catch(() => null), head);
+        if (fullReview === null) {
+          outcome = "abstained";
+          rationale = "abstained: could not verify the full Copilot review for the claimed head — left for a human";
+        }
         const priorRounds = await countCloserLookRounds(app.data, `${pr.repo}#${pr.number}`);
         const decision = decideCloserLook({
           head,
@@ -350,9 +373,11 @@ export function createRecordHandler(deps: StewardRecordDeps = defaultStewardReco
           priorRounds,
           maxRounds: deps.maxRounds ?? closerLookMaxRounds(),
           // ALL decision prose reaches the sensitive-surface check (review r4961732964).
-          decisionTexts: [d.evidence, typeof d.rationale === "string" ? d.rationale : null],
+          decisionTexts: [d.evidence, typeof d.rationale === "string" ? d.rationale : null, fullReview],
         });
-        if (decision.kind === "abstain") {
+        if (fullReview === null) {
+          // already abstained above
+        } else if (decision.kind === "abstain") {
           outcome = "abstained";
           rationale = decision.reason;
         } else if (decision.kind === "fix") {

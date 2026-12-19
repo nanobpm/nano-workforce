@@ -784,12 +784,13 @@ async function seedCloserLook(data: DataLayer, opts: { elementId?: string; verdi
   await claimEscalations(data, [row], "PI-STEWARD");
 }
 
-function closerLookHandler(posted: { repo: string; number: number; body: string }[]) {
+function closerLookHandler(posted: { repo: string; number: number; body: string }[], review: { body: string; commitId: string | null } | null = { body: "**Needs a closer look.** naming could be clearer", commitId: CL_HEAD }) {
   return createRecordHandler({
     maxRounds: 3,
     postPrComment: async (repo, number, body) => {
       posted.push({ repo, number, body });
     },
+    fetchLatestReview: async () => review,
   });
 }
 
@@ -846,6 +847,27 @@ test("record worker: a closer-look finding in an abstain category is abstained, 
     closerLookHandler(posted),
   );
 });
+
+for (const [label, review] of [
+  ["a sensitive finding past the 600-char excerpt", { body: `naming could be clearer. ${"x".repeat(700)}\n\nAlso: the session token is logged in plaintext.`, commitId: CL_HEAD }],
+  ["no review for the claimed head", { body: "naming could be clearer", commitId: "ffffffffff" }],
+  ["an unverifiable review fetch", null],
+] as const) {
+  test(`record worker: a closer-look ACCEPT abstains on ${label} (#1523)`, async () => {
+    const posted: { repo: string; number: number; body: string }[] = [];
+    await run(
+      [{ userTaskKey: "UT-1", outcome: "resolved", assessment: { action: "accept", reason: "nit" }, rationale: "nit", evidence: "read diff" }],
+      (data) => seedCloserLook(data),
+      async (data, completed) => {
+        assertEquals(posted.length, 0);
+        assertEquals(completed.length, 0);
+        const rows = await escalationAutoResolutions(data).find({ user_task_key: "UT-1" });
+        assertEquals(rows[0].outcome, "abstained");
+      },
+      closerLookHandler(posted, review),
+    );
+  });
+}
 
 for (const [label, bad] of [
   ["findings array", { findings: ["the client_secret is printed to the console"] }],
@@ -978,6 +1000,7 @@ test("record worker: a retry after an applied completion recovers it WITHOUT re-
     postPrComment: async () => {
       throw new Error("github down");
     },
+    fetchLatestReview: async () => ({ body: "naming nit", commitId: CL_HEAD }),
   });
   await run(
     [{ userTaskKey: "UT-1", outcome: "resolved", assessment: { action: "accept", reason: "nit", followUps: ["o/r#9"] }, rationale: "nit", evidence: "read diff" }],
