@@ -132,3 +132,27 @@ test("releaseRepoLockOperator: releasing a feature hold that covers a live child
   const after = await repoLockViews(data, REPO);
   assertEquals(after[0].summary, "exclusive held: o/r#2");
 });
+
+test("operator tombstones are fenced to the run's incarnation: a redelivered acquire cannot revive them (#1320 review)", async () => {
+  const { data, raw, engine } = world();
+  feature(raw, "o/r#1", "p1");
+  raw.exec(`UPDATE feature_runs SET pr_key = 'o/r#50' WHERE feature_key = 'o/r#1'`);
+  raw.prepare(`INSERT INTO pull_requests (pr_key, repo, number, url, status, process_key, created_at, updated_at) VALUES ('o/r#50', ?, 50, 'u', 'converging', 'p50', 't', 't')`).run(REPO);
+  feature(raw, "o/r#9", "p9"); // implicit legacy holder
+  feature(raw, "o/r#2", "p2");
+  await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", mode: "shared", processKey: "p1" });
+  await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#2", mode: "exclusive", processKey: "p2" });
+  // biome-ignore lint/suspicious/noExplicitAny: AppApi double.
+  const app: any = { data, engine, log: { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} } } as AppApi;
+  await releaseRepoLockOperator(call({ repo: REPO, runKey: "o/r#1" }), app);
+  await releaseRepoLockOperator(call({ repo: REPO, runKey: "o/r#9" }), app);
+  assertEquals((await repoLockViews(data, REPO))[0].summary, "exclusive held: o/r#2");
+  // Duplicate acquires from the SAME incarnations (child PR + legacy holder) must not requeue the tombstones.
+  for (const [runKey, processKey] of [["o/r#50", "p50"], ["o/r#9", "p9"]]) {
+    const r = await acquireRepoLock(data, engine, { repo: REPO, runKey, mode: "shared", processKey });
+    assertEquals(r.granted, false, `${runKey} duplicate acquire is not granted`);
+  }
+  const rows = raw.prepare(`SELECT run_key, state FROM repo_locks WHERE run_key IN ('o/r#50','o/r#9') ORDER BY run_key`).all();
+  assertEquals(rows.map((r) => [r.run_key, r.state]), [["o/r#50", "released"], ["o/r#9", "released"]]);
+  assertEquals((await repoLockViews(data, REPO))[0].summary, "exclusive held: o/r#2");
+});

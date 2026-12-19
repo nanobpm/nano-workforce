@@ -489,6 +489,16 @@ export async function acquireRepoLock(
   });
 }
 
+/** The current owning incarnation of a tracked run, used to FENCE an operator-override tombstone
+ *  (issue #1320 review): an unbound (NULL) released row is requeued by any acquire, so a redelivered
+ *  `lock.acquire` from the same instance would revive it and undo the override. Bound to the owner, the
+ *  tombstone is final for that incarnation while a NEW incarnation can still acquire normally. */
+function ownerIncarnation(tracked: TrackedRuns, runKey: string): string | null {
+  const pr = tracked.prs.find((p) => p.pr_key === runKey);
+  if (pr) return pr.process_key;
+  return tracked.features.find((f) => f.feature_key === runKey)?.process_key ?? null;
+}
+
 /** Release (idempotently) `runKey`'s lock on `repo` and grant whoever is next. Returns the run keys granted.
  *
  *  `retainWhileChildPrLive` (the feature run's own `lock-release`, issue #1316 review): a feature run
@@ -535,8 +545,8 @@ export async function releaseRepoLock(
       const ins = await data
         .open()
         .exec(
-          `INSERT INTO "repo_locks" ("repo","run_key","mode","state","requested_at","granted_at","process_key") VALUES (?,?,'shared','${RELEASED}',?,NULL,NULL) ON CONFLICT("repo","run_key") DO NOTHING`,
-          [input.repo, input.runKey, ts],
+          `INSERT INTO "repo_locks" ("repo","run_key","mode","state","requested_at","granted_at","process_key") VALUES (?,?,'shared','${RELEASED}',?,NULL,?) ON CONFLICT("repo","run_key") DO NOTHING`,
+          [input.repo, input.runKey, ts, ownerIncarnation(tracked, input.runKey)],
         );
       tombstoned = ins.changed;
     }
@@ -551,8 +561,8 @@ export async function releaseRepoLock(
         const ins = await data
           .open()
           .exec(
-            `INSERT INTO "repo_locks" ("repo","run_key","mode","state","requested_at","granted_at","process_key") VALUES (?,?,'shared','${RELEASED}',?,NULL,NULL) ON CONFLICT("repo","run_key") DO NOTHING`,
-            [input.repo, child, ts],
+            `INSERT INTO "repo_locks" ("repo","run_key","mode","state","requested_at","granted_at","process_key") VALUES (?,?,'shared','${RELEASED}',?,NULL,?) ON CONFLICT("repo","run_key") DO NOTHING`,
+            [input.repo, child, ts, ownerIncarnation(tracked, child)],
           );
         tombstoned += ins.changed;
       }
