@@ -318,12 +318,13 @@ export async function conflictingFilesAgainstBase(
   headSha: string,
   token: string,
   timeoutMs = 60_000,
+  remote = `https://github.com/${repo}.git`,
 ): Promise<string[] | null> {
   if (!safeRepo(repo) || !Number.isInteger(prNumber) || !safeRef(baseRef) || !/^[0-9a-f]{40}$/.test(headSha)) return null;
   // Serialise the whole fetch/merge per repository: detached observations of different PRs share
   // this bare cache and the base ref, so concurrent fetches would contend on its lock (PR #1506).
   const prev = conflictFilesChains.get(repo) ?? Promise.resolve();
-  const run = prev.then(() => conflictingFilesUnlocked(repo, prNumber, baseRef, headSha, token, timeoutMs));
+  const run = prev.then(() => conflictingFilesUnlocked(repo, prNumber, baseRef, headSha, token, timeoutMs, remote));
   const tail = run.then(
     () => undefined,
     () => undefined,
@@ -335,6 +336,12 @@ export async function conflictingFilesAgainstBase(
   return run.catch(() => null);
 }
 
+/** The cached ref for base branch `baseRef`, hex-encoded into ONE path component so no cached base
+ * ref is ever a prefix directory of another (`feature` vs `feature/x` would otherwise D/F-conflict). */
+export function baseCacheRef(baseRef: string): string {
+  return `refs/nwf/base/${Buffer.from(baseRef, "utf8").toString("hex")}`;
+}
+
 const conflictFilesChains = new Map<string, Promise<void>>();
 
 async function conflictingFilesUnlocked(
@@ -344,6 +351,7 @@ async function conflictingFilesUnlocked(
   headSha: string,
   token: string,
   timeoutMs: number,
+  remote: string,
 ): Promise<string[] | null> {
   const deadlineAt = Date.now() + timeoutMs;
   const left = () => Math.max(1, deadlineAt - Date.now());
@@ -356,9 +364,9 @@ async function conflictingFilesUnlocked(
       if ((await git(["init", "--bare", "--quiet", dir], undefined, left(), undefined, ctl.signal)).code !== 0) return null;
     }
     const head = `refs/nwf/pr/${prNumber}`;
-    const base = `refs/nwf/base/${baseRef}`;
+    const base = baseCacheRef(baseRef);
     const fetched = await git(
-      ["fetch", "--quiet", "--no-tags", "--force", `https://github.com/${repo}.git`, `+refs/pull/${prNumber}/head:${head}`, `+refs/heads/${baseRef}:${base}`],
+      ["fetch", "--quiet", "--no-tags", "--force", remote, `+refs/pull/${prNumber}/head:${head}`, `+refs/heads/${baseRef}:${base}`],
       dir,
       left(),
       authEnv(token),
@@ -369,7 +377,7 @@ async function conflictingFilesUnlocked(
     // would misattribute another head's files). Fetch it by SHA if the PR ref has moved on.
     const have = async () => (await git(["rev-parse", "--verify", "--quiet", `${headSha}^{commit}`], dir, left(), undefined, ctl.signal)).code === 0;
     if (!(await have())) {
-      await git(["fetch", "--quiet", "--no-tags", `https://github.com/${repo}.git`, headSha], dir, left(), authEnv(token), ctl.signal);
+      await git(["fetch", "--quiet", "--no-tags", remote, headSha], dir, left(), authEnv(token), ctl.signal);
       if (!(await have())) return null;
     }
     const res = await git(["merge-tree", "-z", "--write-tree", "--name-only", "--no-messages", base, headSha], dir, left(), undefined, ctl.signal);
