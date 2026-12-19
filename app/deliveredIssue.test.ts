@@ -13,6 +13,7 @@ import {
   closeDeliveredIssue,
   DELIVERED_ISSUE_CLOSE_MARKER,
   decideSettle,
+  deliveredIssueEscalationRef,
   deliveredIssueCloseBody,
   noteRemainingScope,
   gateTargetHandle,
@@ -155,6 +156,21 @@ test("gate wording: links the target run's open issue-open-after-delivery escala
   assert.match(note ?? "", /still open after its run delivered.*task 555/);
   assert.equal(withReadinessTargetNotes("base", [null]), "base");
   assert.equal(withReadinessTargetNotes("base", ["a", null, "b"]), "base\n\na\n\nb");
+});
+
+test("gate wording: a readiness-gate escalation links the target's open issue-open-after-delivery task URL", () => {
+  const [handle] = gateTargetsFromProbeVar({ value: JSON.stringify({ kind: "issue", target: "o/r#7" }) });
+  const ref = deliveredIssueEscalationRef("555", "https://example.com/");
+  assert.equal(ref.url, "https://example.com/app/pages/tasks");
+  const q = withReadinessTargetNotes("Readiness gate timed out.", [readinessTargetNote({ handle: handle ?? "", liveRun: true, openEscalation: ref })]);
+  assert.ok(q.includes("task 555 (https://example.com/app/pages/tasks)"), q);
+});
+
+test("gate wording: a delivery-graph wait escalation links the target's open issue-open-after-delivery task URL", () => {
+  const [handle] = gateTargetsFromProbeTargetVar({ value: JSON.stringify("https://github.com/o/r/issues/7") });
+  const ref = deliveredIssueEscalationRef("777", "https://example.com");
+  const q = withReadinessTargetNotes("Delivery wait timed out.", [readinessTargetNote({ handle: handle ?? "", liveRun: false, openEscalation: ref })]);
+  assert.ok(q.includes("Target o/r#7 is still open") && q.includes("task 777 (https://example.com/app/pages/tasks)"), q);
 });
 
 test("gate targets: the task's OWN scoped probe — legacy issue-state command and native issue probes", () => {

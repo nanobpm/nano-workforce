@@ -196,6 +196,13 @@ export interface GateTargetState {
   readonly openEscalation?: { readonly userTaskKey: string; readonly url?: string | null } | null;
 }
 
+/** The navigable pointer to a target run's open issue-open-after-delivery escalation: its task key plus
+ *  the Tasks inbox page (`<base>/app/pages/tasks`, the same `/app/pages/<page>` scheme every app link
+ *  uses), where that task is listed and completable. */
+export function deliveredIssueEscalationRef(userTaskKey: string, baseUrl: string): { userTaskKey: string; url: string } {
+  return { userTaskKey, url: `${baseUrl.replace(/\/+$/, "")}/app/pages/tasks` };
+}
+
 /** The sentence appended to a readiness-gate timeout escalation about its target issue, or null when the
  *  target has a live run with nothing to say (the generic timeout text then stands). */
 export function readinessTargetNote(t: GateTargetState): string | null {

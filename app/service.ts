@@ -35,6 +35,7 @@ import {
   resolveAutoResolveEscalations,
 } from "./autoResolveEscalations.ts";
 import { maybeUpdateBehindBranch } from "./behindBaseRemedy.ts";
+import { publicBaseUrl } from "./blackboard.ts";
 import {
   CAPS_RESOLVED_MESSAGE,
   type CapabilityNeed,
@@ -56,7 +57,7 @@ import {
 import { envContract, readEnv, readEnvOr } from "./contracts.ts";
 import { makeDefaultReadHead } from "./currentHead.ts";
 import { isUniqueConstraintFence } from "./dbFence.ts";
-import { claimIssueSettle, gateTargetsFromProbeTargetVar, gateTargetsFromProbeVar, ISSUE_DELIVERY_SETTLE_PROCESS_ID, ISSUE_OPEN_AFTER_DELIVERY_ELEMENT, installIssueSettle, issueOpenAfterDeliveryQuestion, issueSettleSubjects, listUnsettledMergedRuns, pollDeliveredIssueSettle, readinessTargetNote, settleEscalationQuestion, withReadinessTargetNotes } from "./deliveredIssue.ts";
+import { claimIssueSettle, deliveredIssueEscalationRef, gateTargetsFromProbeTargetVar, gateTargetsFromProbeVar, ISSUE_DELIVERY_SETTLE_PROCESS_ID, ISSUE_OPEN_AFTER_DELIVERY_ELEMENT, installIssueSettle, issueOpenAfterDeliveryQuestion, issueSettleSubjects, listUnsettledMergedRuns, pollDeliveredIssueSettle, readinessTargetNote, settleEscalationQuestion, withReadinessTargetNotes } from "./deliveredIssue.ts";
 import { deriveDelivery, EPIC_LIVE_STATUSES, TERMINAL_STATUSES } from "./delivery.ts";
 import { DELIVERY_GRAPH_PROCESS_ID, isDeliveryHostDelegateJobType } from "./deliveryGraphCompiler.ts";
 import { fetchFullVariableValue } from "./deliveryGraphProgress.ts";
@@ -9310,7 +9311,7 @@ async function reconcileEscalationInboxPass(
         } catch (err) {
           console.error(`[poller] gate target ${handle}: ${err}`);
         }
-        targetNoteCache.set(handle, readinessTargetNote({ handle, liveRun, openEscalation: escKey ? { userTaskKey: escKey } : null }));
+        targetNoteCache.set(handle, readinessTargetNote({ handle, liveRun, openEscalation: escKey ? deliveredIssueEscalationRef(escKey, publicBaseUrl()) : null }));
       }
       notes.push(targetNoteCache.get(handle) ?? null);
     }
