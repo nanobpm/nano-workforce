@@ -17,6 +17,7 @@ import {
   knownLimitationsSection,
   parseDeferredSource,
   recordDeferredFollowUp,
+  syncDeferredFollowUps,
   releaseGateItems,
   releaseGateListing,
   releaseGateMode,
@@ -188,4 +189,36 @@ test("#1359 upsert corrects filed_at to an older GitHub createdAt, never to a ne
   assert.equal(read(), "2026-01-01T00:00:00Z");
   recordDeferredFollowUp(sync, { ...row, filedAt: "2026-12-15T00:00:00Z" });
   assert.equal(read(), "2026-01-01T00:00:00Z");
+});
+
+test("#1359 an authoritative sync clears a removed backlink; a plain filer never erases attribution", () => {
+  const db = new DatabaseSync(":memory:");
+  db.exec(readFileSync(new URL("../db/migrations/211_deferred_followups.sql", import.meta.url), "utf8"));
+  const sync = { run: (sql: string, params: unknown[] = []) => db.prepare(sql).run(...(params as never[])) };
+  const read = () => db.prepare("SELECT source_pr_url, source_sha7 FROM deferred_followups").get() as { source_pr_url: string | null; source_sha7: string | null };
+  const row = { repo: "o/r", number: 5, url: "u", title: "t", sourcePrUrl: "https://github.com/o/r/pull/7", sourceSha7: "68de21c" };
+  recordDeferredFollowUp(sync, row);
+  recordDeferredFollowUp(sync, { ...row, sourcePrUrl: null, sourceSha7: null });
+  assert.deepEqual({ ...read() }, { source_pr_url: "https://github.com/o/r/pull/7", source_sha7: "68de21c" });
+  syncDeferredFollowUps(sync, "o/r", [{ number: 5, url: "u", title: "t", body: "backlink removed", createdAt: "2026-12-10T00:00:00Z" }]);
+  assert.deepEqual({ ...read() }, { source_pr_url: null, source_sha7: null });
+});
+
+test("#1359 token transport bounds every request with an abort deadline", async () => {
+  const prevMode = process.env.NANO_PR_GITHUB_TRANSPORT;
+  const prevFetch = globalThis.fetch;
+  process.env.NANO_PR_GITHUB_TRANSPORT = "token";
+  const signals: unknown[] = [];
+  globalThis.fetch = async (_u: unknown, init?: RequestInit) => {
+    signals.push(init?.signal);
+    return new Response("[]", { status: 200, headers: { "content-type": "application/json" } });
+  };
+  try {
+    await defaultDeferredGithub("t").listOpenDeferred("o/r");
+    assert.ok(signals.length > 0 && signals.every((s) => s instanceof AbortSignal), "every token request carries a signal");
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevMode === undefined) delete process.env.NANO_PR_GITHUB_TRANSPORT;
+    else process.env.NANO_PR_GITHUB_TRANSPORT = prevMode;
+  }
 });

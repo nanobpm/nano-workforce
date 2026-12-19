@@ -661,6 +661,15 @@ async function applyAutoAcceptExclusive(
     if (n !== null) {
       await github.updateIssueBody(ctx.repo, n, issue.body);
       await github.labelFollowUp(ctx.repo, n);
+      // A pre-upgrade acceptance has a follow-up but no read-model row: surface it on the Deferred page.
+      recordDeferredFollowUp(data.source().db, {
+        repo: ctx.repo,
+        number: n,
+        url: followUpUrl,
+        title: issue.title,
+        sourcePrUrl: `https://github.com/${ctx.repo}/pull/${ctx.prNumber}`,
+        sourceSha7: ctx.head.slice(0, 7),
+      });
     }
   }
   if (row !== null && Number(row.comment_posted) !== 1) {
