@@ -110,8 +110,10 @@ export function parseComputeFilters(query: Readonly<Record<string, unknown>>): {
   return { filters };
 }
 
-/** The produced time a row is attributed to (the collect time when the engine reported none). */
-const AT = "COALESCE(produced_at, collected_at)";
+/** The produced time a row is attributed to (the collect time when the engine reported none),
+ *  normalised to UTC `YYYY-MM-DDTHH:MM:SS.SSSZ` so lexical window comparisons and hourly grouping
+ *  are correct whatever precision/offset the engine reported (`…:00Z` vs `…:00.500Z`). */
+const AT = "strftime('%Y-%m-%dT%H:%M:%fZ', COALESCE(produced_at, collected_at))";
 
 function whereClause(from: string, to: string, filters: ComputeFilters): { sql: string; params: string[] } {
   const parts = [`${AT} >= ?`, `${AT} < ?`];
@@ -227,6 +229,7 @@ export function computeCollectionStatus(db: SqliteDb, env: Record<string, string
   const partial = (s?.partial ?? 0) === 1;
   const budgetExhausted = (s?.budget_exhausted ?? 0) === 1;
   const lastError = s?.last_error ?? null;
+  // Informational only: an active agent whose history is fully read is not an incomplete collection.
   const runsPending = Number(s?.runs_pending ?? 0);
   const runsPartial = Number(runs?.partial ?? 0);
   const runsWithErrors = Number(runs?.errors ?? 0);
@@ -242,7 +245,7 @@ export function computeCollectionStatus(db: SqliteDb, env: Record<string, string
     runsPending,
     runsPartial,
     runsWithErrors,
-    complete: s !== undefined && !partial && !budgetExhausted && lastError === null && runsPending === 0 && runsPartial === 0 && runsWithErrors === 0,
+    complete: s !== undefined && !partial && !budgetExhausted && lastError === null && runsPartial === 0 && runsWithErrors === 0,
   };
 }
 
@@ -313,7 +316,7 @@ export function computeBreakdown(db: SqliteDb, opts: ComputeReadOpts & { by: Com
   const limit = Math.max(1, Math.min(500, opts.limit ?? COMPUTE_BREAKDOWN_DEFAULT_LIMIT));
   const groups = db.all<AggRow & { k: string }>(
     `SELECT ${keyExpr} AS k, ${AGG_SELECT} FROM compute_command_usage WHERE ${where.sql}
-     GROUP BY k ORDER BY COALESCE(cpu_us, -1) DESC, calls DESC, k ASC LIMIT ${limit + 1}`,
+     GROUP BY k ORDER BY COALESCE(SUM(CASE WHEN measurement_state = 'measured' THEN cpu_us END), -1) DESC, calls DESC, k ASC LIMIT ${limit + 1}`,
     where.params,
   );
   const truncated = groups.length > limit;

@@ -173,7 +173,10 @@ test("collection status keeps lag, truncation and errors apart from coverage", (
   assertEquals(st.runsPartial, 1);
   assertEquals(st.runsWithErrors, 1);
   assertEquals(st.complete, false);
-  db.run("UPDATE compute_collect_state SET budget_exhausted = 0, runs_pending = 0");
+  db.run("UPDATE compute_collect_state SET budget_exhausted = 0");
+  db.run("UPDATE compute_collect_runs SET partial = 0, last_error = NULL");
+  // Pending (still-active) runs are informational: they do not make a clean collection incomplete.
+  assertEquals(computeCollectionStatus(db, {}).complete, true);
   db.run("DELETE FROM compute_collect_runs");
   assertEquals(computeCollectionStatus(db, {}).complete, true);
 });
@@ -182,4 +185,25 @@ test("computeAuthorized: open when unset, header must match when set", () => {
   assertEquals(computeAuthorized(new Headers(), null), true);
   assertEquals(computeAuthorized(new Headers(), "s"), false);
   assertEquals(computeAuthorized(new Headers({ "x-hook-secret": "s" }), "s"), true);
+});
+
+test("window bounds compare normalised timestamps, not raw strings", () => {
+  const db = computeDb();
+  const now = Date.parse("2026-12-19T12:30:00.500Z");
+  // Without fractional seconds this is lexically AFTER the window start yet 500 ms before it.
+  insertUsage(db, { item: "1", at: "2026-12-18T12:30:00Z" });
+  insertUsage(db, { item: "2", at: "2026-12-19T12:00:00+00:00" });
+  const s = computeSummary(db, { since: "24h", nowMs: now, env: {} });
+  assertEquals(s.totals.calls, 1);
+  assertEquals(s.series.find((p) => p.t === "2026-12-19T12:00:00.000Z")?.calls, 1);
+});
+
+test("breakdown ranks by aggregated CPU, not a source row's cpu_us", () => {
+  const db = computeDb();
+  insertUsage(db, { item: "1", at: "2026-12-19T11:00:00.000Z", family: "cargo", cpuUs: 600_000 });
+  insertUsage(db, { item: "2", at: "2026-12-19T11:01:00.000Z", family: "cargo", cpuUs: 600_000 });
+  insertUsage(db, { item: "3", at: "2026-12-19T11:02:00.000Z", family: "npm", cpuUs: 1_000_000 });
+  const b = computeBreakdown(db, { since: "24h", nowMs: NOW, by: "family", limit: 1, env: {} });
+  assertEquals(b.rows.map((r) => r.key), ["cargo"]);
+  assertEquals(b.truncated, true);
 });
