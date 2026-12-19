@@ -37,3 +37,48 @@ test("fetchPrState timeoutMs kills the hung gh snapshot child on expiry", async 
     else process.env.NANO_PR_GITHUB_TRANSPORT = oldTransport;
   }
 });
+
+// PR #1307 review: an INCOMPLETE snapshot falls back to the paged `gh pr view` read. That fallback must
+// run under the SAME shared deadline + abort signal — not a fresh budget — so the whole-read deadline
+// kills its gh child too instead of leaving it running after `fetchPrState` has already rejected.
+test("fetchPrState timeoutMs kills the paged-fallback gh child at the SHARED deadline", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "nwf-gh-"));
+  const pidFile = join(dir, "pid");
+  const gh = join(dir, "gh");
+  const body = JSON.stringify({
+    data: { repository: { p1: { state: "OPEN", commits: { nodes: [{ commit: { statusCheckRollup: { contexts: { nodes: [], pageInfo: { hasNextPage: true } } } } }] } } } },
+  });
+  writeFileSync(join(dir, "body.json"), body);
+  // `api graphql` (the snapshot) answers an incomplete rollup after spending most of the budget; the
+  // paged `pr view` fallback then hangs.
+  writeFileSync(
+    gh,
+    `#!/bin/sh\nif [ "$1" = "api" ]; then sleep 1; printf 'HTTP/2.0 200 OK\\r\\nContent-Type: application/json\\r\\n\\r\\n'; cat "${join(dir, "body.json")}"; exit 0; fi\necho $$ > "${pidFile}"\nexec sleep 30\n`,
+  );
+  chmodSync(gh, 0o755);
+  const oldPath = process.env.PATH;
+  const oldTransport = process.env.NANO_PR_GITHUB_TRANSPORT;
+  process.env.PATH = `${dir}:${oldPath ?? ""}`;
+  process.env.NANO_PR_GITHUB_TRANSPORT = "gh";
+  try {
+    const { fetchPrState } = await import("./github.ts");
+    await assert.rejects(fetchPrState("o/r", 1, "", { fresh: true, timeoutMs: 1800 }), /timed out|deadline|aborted/);
+    for (let i = 0; i < 50 && !existsSync(pidFile); i++) await new Promise((r) => setTimeout(r, 20));
+    assert.ok(existsSync(pidFile), "the paged fallback ran");
+    const pid = Number(readFileSync(pidFile, "utf8").trim());
+    // Well inside the fallback's would-be FRESH 1800ms budget: the shared deadline must already have killed it.
+    await new Promise((r) => setTimeout(r, 300));
+    let alive = true;
+    try {
+      process.kill(pid, 0);
+    } catch {
+      alive = false;
+    }
+    if (alive) process.kill(pid, "SIGKILL");
+    assert.equal(alive, false, "the paged-fallback gh child was killed at the shared deadline");
+  } finally {
+    process.env.PATH = oldPath;
+    if (oldTransport === undefined) delete process.env.NANO_PR_GITHUB_TRANSPORT;
+    else process.env.NANO_PR_GITHUB_TRANSPORT = oldTransport;
+  }
+});

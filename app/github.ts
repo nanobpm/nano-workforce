@@ -2174,6 +2174,7 @@ export async function enrichRollupEvents(
   rollup: RollupEntry[],
   headSha?: string,
   deadline?: number,
+  signal?: AbortSignal,
 ): Promise<void> {
   if (rollup.length === 0) return;
   const [owner, name] = repo.split("/");
@@ -2190,8 +2191,12 @@ export async function enrichRollupEvents(
       // PR #1307 review: a caller-supplied deadline bounds EVERY page (gh child killed on expiry); an
       // exhausted budget leaves the rollup event-less, the same conservative fallback as a hiccup.
       const remaining = deadline === undefined ? undefined : deadline - Date.now();
-      if (remaining !== undefined && remaining <= 0) return;
-      const out = await runGh(args, { site: "github.enrich-rollup-events", ...(remaining === undefined ? {} : { timeoutMs: remaining }) });
+      if ((remaining !== undefined && remaining <= 0) || signal?.aborted) return;
+      const out = await runGh(args, {
+        site: "github.enrich-rollup-events",
+        ...(remaining === undefined ? {} : { timeoutMs: remaining }),
+        ...(signal ? { signal } : {}),
+      });
       // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
       const payload = JSON.parse(out) as CheckEventsResponse;
       const commit = payload.data?.repository?.pullRequest?.commits?.nodes?.[0]?.commit;
@@ -2373,6 +2378,7 @@ export async function fetchPrState(
   // The deadline ABORTS the underlying snapshot transport (PR #1307 review): the gh child is killed /
   // the fetch cancelled, so repeated bounded probes never accumulate hung subprocesses.
   const ctrl = new AbortController();
+  const deadline = Date.now() + timeoutMs;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const expired = new Promise<never>((_resolve, reject) => {
     timer = setTimeout(() => {
@@ -2381,7 +2387,7 @@ export async function fetchPrState(
     }, timeoutMs);
   });
   try {
-    return await Promise.race([fetchPrStateUnbounded(repo, number, token, opts, ctrl.signal), expired]);
+    return await Promise.race([fetchPrStateUnbounded(repo, number, token, opts, ctrl.signal, deadline), expired]);
   } finally {
     clearTimeout(timer);
   }
@@ -2393,6 +2399,7 @@ async function fetchPrStateUnbounded(
   token: string,
   opts?: { withMergeQueue?: boolean; withReviewThreads?: boolean; fresh?: boolean; post?: GraphqlPost; timeoutMs?: number },
   signal?: AbortSignal,
+  deadline?: number,
 ): Promise<PrState | null> {
   if (opts?.post || (await useGh())) {
     const n = Number(number);
@@ -2400,7 +2407,9 @@ async function fetchPrStateUnbounded(
     if (snap === null) snap = await fetchPrSnapshot(prSnapshots, opts?.post ?? snapshotGraphqlPost(token, signal), repo, n);
     if (snap?.rollupComplete) return prStateFromSnapshot(snap, token, opts);
     if (opts?.post) return null;
-    return fetchPrStateGhPaged(repo, number, token, opts);
+    // PR #1307 review: the paged fallback spends the REMAINING shared budget under the SAME abort
+    // signal, so the whole-read deadline kills its gh children too (never a fresh, unaborted budget).
+    return fetchPrStateGhPaged(repo, number, token, opts, signal, deadline);
   }
   return fetchPrStateToken(repo, number, token, opts);
 }
@@ -2412,10 +2421,19 @@ async function fetchPrStateGhPaged(
   number: number | string,
   token: string,
   opts?: { withMergeQueue?: boolean; withReviewThreads?: boolean; timeoutMs?: number },
+  signal?: AbortSignal,
+  sharedDeadline?: number,
 ): Promise<PrState | null> {
-  const timeoutMs = opts?.timeoutMs;
-  const deadline = timeoutMs === undefined ? undefined : Date.now() + timeoutMs;
+  const deadline = sharedDeadline ?? (opts?.timeoutMs === undefined ? undefined : Date.now() + opts.timeoutMs);
+  const remaining = (): number | undefined => {
+    if (signal?.aborted) throw new GithubReadError(`fetchPrState ${repo}#${number} aborted`, { timedOut: true });
+    if (deadline === undefined) return undefined;
+    const left = deadline - Date.now();
+    if (left <= 0) throw new GithubReadError(`fetchPrState ${repo}#${number} deadline exhausted`, { timedOut: true });
+    return left;
+  };
   {
+    const timeoutMs = remaining();
     const out = await runGh([
       "pr",
       "view",
@@ -2424,7 +2442,7 @@ async function fetchPrStateGhPaged(
       repo,
       "--json",
       "state,mergedAt,mergeStateStatus,statusCheckRollup,isDraft,headRefOid,baseRefName",
-    ], { site: "github.fetch-pr-state", ...(timeoutMs === undefined ? {} : { timeoutMs }) });
+    ], { site: "github.fetch-pr-state", ...(timeoutMs === undefined ? {} : { timeoutMs }), ...(signal ? { signal } : {}) });
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
     const j = JSON.parse(out) as {
       state?: string;
@@ -2441,7 +2459,7 @@ async function fetchPrStateGhPaged(
     // raw rollup would take the name-only fallback and a green `push` run would still hide a red
     // `pull_request` run of the same name — leaving #955 unfixed on the real transport. Enrich each
     // entry with its event (GraphQL `CheckRun.checkSuite.workflowRun.event`) before grouping.
-    await enrichRollupEvents(repo, number, rollup, j.headRefOid ?? undefined, deadline);
+    await enrichRollupEvents(repo, number, rollup, j.headRefOid ?? undefined, deadline, signal);
     const names = failingCheckNames(rollup);
     // A partial/contradictory merge signal is an UNKNOWN read, never a closed/open liveness verdict.
     if (isAmbiguousMergeSignal({ state: j.state ?? null, mergedAt: j.mergedAt ?? null })) return null;
@@ -2449,6 +2467,8 @@ async function fetchPrStateGhPaged(
     const merged = isConfirmedMerged({ state: j.state ?? null, mergedAt: j.mergedAt ?? null });
     // Probe native-queue membership only for the queued-PR reconciliation (block 4) — it is an extra
     // GraphQL round-trip, so every other caller leaves `mergeQueueEntry` null (unprobed).
+    // No further reads once the shared budget is spent or aborted (rejects; the caller already has).
+    if (opts?.withMergeQueue || opts?.withReviewThreads) remaining();
     const mergeQueueEntry = opts?.withMergeQueue
       ? await fetchMergeQueueMembership(repo, number, j.baseRefName ?? "", token)
       : null;
@@ -3460,6 +3480,10 @@ export interface FreshHeadRunDeps {
   countHeadRuns?: (sha: string) => Promise<number | null>;
   /** Delays between "did a new run start?" polls after a reopen nudge. */
   runCheckDelays?: readonly number[];
+  /** PR #1307 review: is the owning run still live? Re-checked immediately before the nudge's FIRST
+   * GitHub mutation (and again right before the destructive close), so a cancel landing mid-pass never
+   * closes/reopens a cancelled run's PR. `false` (or a rejection — fail closed) → no mutation, `failed`. */
+  stillWanted?: () => Promise<boolean>;
 }
 
 /** Polls (after the nudge) waiting for GitHub to register the fresh run before falling back. */
@@ -3683,6 +3707,8 @@ async function ensureFreshHeadRunUnfenced(
   deps: FreshHeadRunDeps,
 ): Promise<FreshHeadRunOutcome> {
   if (!(await (deps.gh ?? useGh)())) return "failed";
+  const wanted = async () => (deps.stillWanted ? await deps.stillWanted().catch(() => false) : true);
+  if (!(await wanted())) return "failed";
   const run = deps.run ?? boundedGh;
   const n = String(number);
   if (action === "ready") {
@@ -3698,6 +3724,8 @@ async function ensureFreshHeadRunUnfenced(
   const sha = deps.headSha ?? null;
   const count = (h: string) => (deps.countHeadRuns ? deps.countHeadRuns(h).catch(() => null) : countHeadRuns(run, repo, h));
   const baseline = sha ? await count(sha) : null;
+  // The baseline read can take a whole gh timeout: re-check cancellation right before the close.
+  if (!(await wanted())) return "failed";
   let closeErr = false;
   try {
     await run(["pr", "close", n, "--repo", repo]);

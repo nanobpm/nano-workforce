@@ -4485,7 +4485,16 @@ export async function maybeEnsureFreshHeadRun(
   // PR #1307 review: hold the in-flight guard (and generation ownership) through EVERY outcome-marker
   // write, not just the GitHub calls — releasing it first lets a racing OPEN read clear the marker
   // before the `left-closed` branch writes it back, mislabelling a later human close as nwf's.
-    outcome = await ensure(repo, number, action, { headSha: head, countHeadRuns }).catch(
+    // PR #1307 review: a cancel can land during any earlier await (the base row may stay
+    // `waiting_merge` while the tracking VIEW derives `abandoned`), so the claim alone does not prove
+    // the run is still wanted. Revalidate BOTH right before the nudge's mutations; an unreadable row
+    // fails closed (no GitHub side effect).
+    const stillWanted = async (): Promise<boolean> => {
+      const cur = await prs(data).get(prKey);
+      const tracked = await prsTracking(data).get(prKey);
+      return cur != null && !isNwfRecoveryRunTerminal(cur.status, tracked?.derived_status);
+    };
+    outcome = await ensure(repo, number, action, { headSha: head, countHeadRuns, stillWanted }).catch(
       (): FreshHeadRunOutcome => (destructive ? "left-closed" : "failed"),
     );
     if (destructive && outcome !== "left-closed") {
@@ -4633,7 +4642,9 @@ export async function escalateThenResetFreshHeadRun(
   // `merging` with its budget cleared. Confirm the subscription is LIVE before flipping; when it is
   // not, keep `waiting_merge` + the exhausted budget and let `merge-stall-probe` (which reads the same
   // budget via {@link freshHeadRunExhaustedFor}) route the escalation through the active token.
-  if (processKey && (await mergeReadySubscription(engine, processKey)) === false) {
+  // PR #1307 review: only a POSITIVE confirmation hands off — an unknown (`null`, lookup failed) is
+  // deferred too, since a publish into a withdrawn subscription is silently dropped.
+  if (processKey && (await mergeReadySubscription(engine, processKey)) !== true) {
     console.log(`[poller] ${prKey} merge-ready subscription not active — deferring ${message.name} to merge-stall-probe`);
     return false;
   }

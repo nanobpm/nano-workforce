@@ -332,3 +332,29 @@ test("toggle nudge: a definite already-draft --undo refusal never claims the hum
   assert.equal(count(f.calls, "ready"), 0, "the human draft hold is never lifted");
   assert.equal(f.edited, null, "the human's convert is never recorded as nwf-owned");
 });
+
+// PR #1307 review: a cancel landing mid-pass must never close/reopen a cancelled run's PR — the nudge
+// re-checks `stillWanted` before its first mutation AND right before the destructive close.
+for (const action of ["reopen", "toggle", "ready"] as const) {
+  test(`${action} nudge: a run cancelled before the nudge makes NO GitHub mutation`, async () => {
+    const f = fakeGitHub({});
+    assert.equal(await ensureFreshHeadRun("o/r", 7, action, { ...f.deps, stillWanted: async () => false }), "failed");
+    assert.equal(f.calls.length, 0);
+  });
+}
+
+test("reopen nudge: a cancel landing during the baseline read skips the close", async () => {
+  const f = fakeGitHub({});
+  let checks = 0;
+  const deps: FreshHeadRunDeps = { ...f.deps, headSha: "h1", countHeadRuns: async () => 0, stillWanted: async () => ++checks === 1 };
+  assert.equal(await ensureFreshHeadRun("o/r", 7, "reopen", deps), "failed");
+  assert.equal(count(f.calls, "close"), 0);
+  assert.equal(count(f.calls, "reopen"), 0);
+});
+
+test("reopen nudge: an unreadable cancellation state fails closed (no mutation)", async () => {
+  const f = fakeGitHub({});
+  const deps: FreshHeadRunDeps = { ...f.deps, stillWanted: async () => { throw new Error("db down"); } };
+  assert.equal(await ensureFreshHeadRun("o/r", 7, "reopen", deps), "failed");
+  assert.equal(f.calls.length, 0);
+});

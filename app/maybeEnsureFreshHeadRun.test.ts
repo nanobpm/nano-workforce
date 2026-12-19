@@ -741,6 +741,31 @@ test("FRESH_HEAD_RUN_STALE_CLAIM_MS exceeds the worst-case duration of a live re
 
 // Test-state isolation guard: the first test leaks an in-flight nudge (never resolves) and a bumped
 // generation; the second asserts it sees pristine state. It FAILS if beforeEach stops resetting.
+// PR #1307 review: the claim can succeed while the run was cancelled during an earlier await (base row
+// still `waiting_merge`, tracking VIEW `abandoned`); the nudge must revalidate and do nothing.
+test("maybeEnsureFreshHeadRun: hands the nudge a stillWanted check that sees a cancel landed after the claim", async () => {
+  const { data, row } = memData(prRow());
+  let wanted: boolean | null = null;
+  await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", READY, "draft", draftState(), prRow(),
+    async (_r, _n, _a, deps) => {
+      Object.assign(row(), { derived_status: "abandoned" }); // cancel lands mid-pass
+      wanted = deps?.stillWanted ? await deps.stillWanted() : null;
+      return "failed";
+    }, "", undefined, undefined, async () => false);
+  assertEquals(wanted, false);
+});
+
+test("maybeEnsureFreshHeadRun: a live run's stillWanted check passes", async () => {
+  const { data } = memData(prRow());
+  let wanted: boolean | null = null;
+  await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", READY, "draft", draftState(), prRow(),
+    async (_r, _n, _a, deps) => {
+      wanted = deps?.stillWanted ? await deps.stillWanted() : null;
+      return "ok";
+    }, "", undefined, undefined, async () => false);
+  assertEquals(wanted, true);
+});
+
 test("state isolation (1/2): leak an in-flight nudge on purpose", async () => {
   const { data } = memData(prRow());
   void maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", REOPEN, "waiting", nonDraft(), prRow(), () => new Promise(() => {}));
@@ -807,6 +832,21 @@ test("escalateThenResetFreshHeadRun: subscription NOT live → no flip, no publi
   const engine = {
     publishMessage: async () => { published = true; },
     searchElementInstances: async () => [],
+  } as unknown as EngineClient;
+  assertEquals(await escalateThenResetFreshHeadRun(f.data, engine, "o/r#1", true, MSG, "42"), false);
+  assertEquals(published, false);
+  assertEquals(f.status(), "waiting_merge");
+  assertEquals(f.row().fresh_head_run_attempts, FRESH_HEAD_RUN_MAX_ATTEMPTS);
+});
+
+// PR #1307 review: an UNKNOWN subscription (lookup failed → null) must defer too — only a positive
+// confirmation hands off, since a publish into a withdrawn subscription is silently dropped.
+test("escalateThenResetFreshHeadRun: subscription lookup FAILS → no flip, no publish, budget kept", async () => {
+  const f = escalationData(exhaustedSeed(), "waiting_merge");
+  let published = false;
+  const engine = {
+    publishMessage: async () => { published = true; },
+    searchElementInstances: async () => { throw new Error("engine read failed"); },
   } as unknown as EngineClient;
   assertEquals(await escalateThenResetFreshHeadRun(f.data, engine, "o/r#1", true, MSG, "42"), false);
   assertEquals(published, false);
