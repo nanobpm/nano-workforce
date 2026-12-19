@@ -3773,6 +3773,33 @@ test("submitPr handoffFrom: an internal hand-off preserves the stored escalation
   });
 });
 
+test("submitPr keyless recovery (PERSISTED_MAX_ROUNDS, null handoffFrom) preserves the stored escalation-steward flag AND its source (PR #1371 review)", async () => {
+  await withGithubOff(async () => {
+    const PR_KEY = "owner/repo#80";
+    for (const [flag, source] of [[0, "default"], [1, "default"], [0, "explicit"], [1, "explicit"]] as const) {
+      const stores: Record<string, { rows: any[]; key: string }> = {
+        pull_requests: {
+          rows: [{ pr_key: PR_KEY, repo: "owner/repo", number: 80, url: "https://github.com/owner/repo/pull/80", title: "t", status: "pending", current_round: 0, process_key: null, max_rounds: 7, auto_resolve_escalations: flag }],
+          key: "pr_key",
+        },
+        escalations: { rows: [], key: "id" },
+        pr_adjudications: { rows: [], key: "id" },
+        pr_dependencies: { rows: [], key: "pr_key" },
+        auto_resolve_escalations_sources: { rows: [{ subject_key: `pr:${PR_KEY}`, source, updated_at: "t" }], key: "subject_key" },
+      };
+      const data = { table: withTrackingViews((name: string, key: string) => memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)), open: () => memOpen(stores) } as any;
+      let seeded: any = null;
+      const engine = { createInstance: async (req: any) => { seeded = req.variables; return { processInstanceKey: "PI-REC" }; } } as any;
+      const parsed = { repo: "owner/repo", number: 80, url: "https://github.com/owner/repo/pull/80", prKey: PR_KEY };
+      // The poller's keyless recovery forwards the run's flag as a plain boolean (inverted here to prove it is ignored).
+      await submitPr(data, engine, parsed, [], PERSISTED_MAX_ROUNDS, false, null, false, flag !== 1, undefined, null);
+      assertEquals(stores.pull_requests.rows[0].auto_resolve_escalations, flag);
+      assertEquals(stores.auto_resolve_escalations_sources.rows[0].source, source, `recovery keeps ${flag}/${source}`);
+      assertEquals(seeded?.autoResolveEscalationsSource, source);
+    }
+  });
+});
+
 // Issue #941 review: a redelivered `pr.reconverge` can arrive AFTER its successor has already
 // settled the PR (merged/abandoned). The stale job still carries the OLD merge-loop instance key as
 // `handoffFrom`, and the settled row's `process_key` still names that same instance, so an owner

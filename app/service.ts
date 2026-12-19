@@ -1566,9 +1566,11 @@ async function submitPrCritical(
   // the row's stored flag as a plain boolean; that is an inherited value, not an operator override, so
   // it must preserve BOTH the stored value and its recorded source (PR #1371 review) — otherwise a
   // `0/default` PR is relabelled `0/explicit` and a later omitted-field submit can't adopt an enabled
-  // project default.
+  // project default. The keyless POLLER recovery (`PERSISTED_MAX_ROUNDS`, null `handoffFrom`) is the
+  // same continuation class — mirror the `isContinuation` predicate used for SLA/merge-policy.
+  const isAutoResolveContinuation = handoffFrom != null || maxRoundsArg === PERSISTED_MAX_ROUNDS;
   const autoResolve =
-    handoffFrom != null && priorAutoResolve !== null
+    isAutoResolveContinuation && priorAutoResolve !== null
       ? { value: priorAutoResolve.flag === 1, source: priorAutoResolve.source }
       : inheritExplicitAutoResolveEscalations(resolveAutoResolveEscalations(autoResolveEscalationsArg), priorAutoResolve);
   const autoResolveEscalations = autoResolve.value;
