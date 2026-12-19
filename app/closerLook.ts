@@ -44,6 +44,8 @@ export interface CloserLookResult {
   reviewWaitCutoff?: string;
   operatorFeedbackBrief?: string;
   assessmentPending?: boolean;
+  /** The per-wait `readiness-ready` correlation key the park armed (issue #1407). */
+  readinessWaitKey?: string;
 }
 
 /** Pure: the persisted result to replay when `jobKey` is a redelivery of the job that wrote `state`
@@ -83,6 +85,8 @@ export function replayCloserLook(state: CloserLookState | null, jobKey: string |
   if (brief !== undefined) out.operatorFeedbackBrief = brief;
   const pending = bool("assessmentPending");
   if (pending !== undefined) out.assessmentPending = pending;
+  const waitKey = str("readinessWaitKey");
+  if (waitKey !== undefined && waitKey !== "") out.readinessWaitKey = waitKey;
   return out;
 }
 

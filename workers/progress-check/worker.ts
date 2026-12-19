@@ -30,6 +30,7 @@ import {
 } from "../../app/github.ts";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { processInstanceActive } from "../../app/instanceLiveness.ts";
+import { armReadinessWait, readinessWaitKeyFor } from "../../app/readinessWait.ts";
 import { CHURN_WINDOW, type ChurnRound, detectChurn } from "../../app/roundChurn.ts";
 import {
   agentInstanceRan,
@@ -408,7 +409,11 @@ export function makeHandler(deps: {
     ): Promise<Out> => {
       // Always emit the #988 route flags so a prior round's `ciRed`/`prGone` can never linger in
       // process scope and mis-route this round at `gw-progress`/`gw-husk`.
-      const out: Out = { ciRed: false, convergedHead: false, prGone: "", ...rawOut };
+      // Issue #1407: a park arms a per-wait `readiness-ready` correlation key, deterministic in this
+      // job so a redelivery (or a replay of this recorded result) re-arms the same one. The wait's
+      // release clears it again (`consumeReview` / the assessment release, and the catch events).
+      const waitKey = opts.status === "waiting_review" && jobKey ? readinessWaitKeyFor(prKey, jobKey) : "";
+      const out: Out = { ciRed: false, convergedHead: false, prGone: "", ...rawOut, ...(waitKey !== "" ? { readinessWaitKey: waitKey } : {}) };
       const ts = new Date().toISOString();
       // Re-check ownership immediately before the write and drop it when this job no longer owns the
       // row — acking without persisting is correct (the straggler's token is in a terminated instance).
@@ -436,6 +441,9 @@ export function makeHandler(deps: {
       if (superseded) {
         return out;
       }
+      // Arm the wait BEFORE parking the row, so the poller never sees a parked row without its key.
+      // Arm BEFORE parking the row, so the poller never samples a parked row without its key.
+      if (waitKey !== "") await armReadinessWait(app.data, prKey, waitKey);
       await prs.update(prKey, {
         // Only overwrite the baseline when we actually read a head, so a null (unreadable) head
         // never clobbers a good `last_round_head`.

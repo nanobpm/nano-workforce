@@ -119,6 +119,7 @@ import {
   runStartOnIssue,
   toFeedbackReview,
 } from "../../app/operatorFeedback.ts";
+import { armReadinessWait, clearReadinessWait, readinessWaitKeyFor } from "../../app/readinessWait.ts";
 import { ORPHANED_STATUS } from "../../app/reconcile.ts";
 import { isReviewMissingOrStale } from "../../app/reviewWait.ts";
 import { parsePr, prsTracking } from "../../app/service.ts";
@@ -260,6 +261,8 @@ export function makeHandler(deps: {
     prKey: string,
     cutoff: string,
     processInstanceKey: string | null,
+    /** The per-wait `readiness-ready` correlation key to arm (issue #1407); "" ⇒ legacy `prKey`. */
+    waitKey: string,
   ) => Promise<boolean>;
   /** Take the PR row OFF the assessment wait (issue #1176 review): `converging`, fenced to the run
    * like {@link parkForAssessment}. Called whenever a gate pass ends an 'awaiting' record, so a pass
@@ -498,6 +501,9 @@ export function makeHandler(deps: {
           // agent round.
           if (!autoAccepted && store && nextCloserLookStep(closerState, headSha) === "already-escalated") {
             const cutoff = readCutoff;
+            // Issue #1407: arm a per-wait `readiness-ready` key (deterministic in this job, so a
+            // redelivery re-arms the same one) — a delayed publish for an earlier wait can't release it.
+            const waitKey = job.jobKey ? readinessWaitKeyFor(closerKey, job.jobKey) : "";
             const out = {
               convergeBlocked: false,
               convergeBlockReason: "",
@@ -506,10 +512,11 @@ export function makeHandler(deps: {
               assessmentPending: true,
               reviewWaitCutoff: cutoff,
               operatorFeedbackBrief: "",
+              ...(waitKey !== "" ? { readinessWaitKey: waitKey } : {}),
             };
             // Park the row FIRST, then persist phase 'awaiting' (the poller's release key) with the result
             // for replay: a crash between the two re-runs both on redelivery instead of replaying unparked.
-            const parked = deps.parkForAssessment ? await deps.parkForAssessment(app, closerKey, cutoff, pik) : true;
+            const parked = deps.parkForAssessment ? await deps.parkForAssessment(app, closerKey, cutoff, pik, waitKey) : true;
             // Superseded run: touch nothing durable — its token lives in a terminated instance.
             if (parked) store.write(closerKey, { phase: "awaiting", head: headSha, jobKey: job.jobKey, result: JSON.stringify(out), ...(pik !== null ? { owner: pik } : {}) });
             return out;
@@ -954,7 +961,7 @@ const handler = makeHandler({
     return owner === null || processInstanceKey === null || String(owner) === processInstanceKey;
   },
   ownsRunLive: ownsRunLive,
-  parkForAssessment: async (app, prKey, cutoff, processInstanceKey) => {
+  parkForAssessment: async (app, prKey, cutoff, processInstanceKey, waitKey) => {
     const prs = app.data.table<{
       pr_key: string;
       status: string | null;
@@ -965,6 +972,9 @@ const handler = makeHandler({
     // Same ownership fence as progress-check's commit: fail open only when either key is absent.
     const owner = (await prs.get(prKey))?.process_key ?? null;
     if (owner !== null && processInstanceKey !== null && String(owner) !== processInstanceKey) return false;
+    // Arm the wait BEFORE parking the row, so the poller never sees a parked row without its key.
+    if (waitKey !== "") await armReadinessWait(app.data, prKey, waitKey);
+    else await clearReadinessWait(app.data, prKey);
     await prs.update(prKey, { status: "waiting_review", waiting_since: cutoff, updated_at: cutoff });
     return true;
   },
@@ -974,6 +984,8 @@ const handler = makeHandler({
     const owner = row?.process_key ?? null;
     if (!row || (owner !== null && processInstanceKey !== null && String(owner) !== processInstanceKey)) return;
     if (row.status === "waiting_review") await prs.update(prKey, { status: "converging", updated_at: new Date().toISOString() });
+    // The assessment wait is over (issue #1407): its readiness key is spent.
+    await clearReadinessWait(app.data, prKey);
   },
   readThreads: defaultReadThreads,
   resolveThread: (id, repo, number) => resolveReviewThread(repo, number, id, process.env.GITHUB_TOKEN ?? ""),

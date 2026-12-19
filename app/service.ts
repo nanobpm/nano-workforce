@@ -141,6 +141,7 @@ import { pollLineage } from "./lineage.ts";
 import { DEQUEUED_OUTCOME, hasOutstandingQueueEntry, type NativeArmProbe, outstandingQueueEntry, queueObservationGeneration, recordDequeued } from "./mergeAudit.ts";
 import { mergeGroupWaitReason, pendingSkewRoute, recordMergeGroupEviction, routedRow, skewRouteOverride } from "./mergeGroupSkew.ts";
 import { conflictingFilesAgainstBase } from "./mergeTreeCheck.ts";
+import { clearReadinessWait, readinessCorrelationKey } from "./readinessWait.ts";
 import { type RebaseReviewDecision, rebaseReviewDecision, recordRebaseDecision, reviewVerdictClean } from "./rebaseReviewCarry.ts";
 
 /** The GitHub-backed {@link NativeArmProbe} for `prKey` (issue #1140): asked before an expired native
@@ -3442,10 +3443,13 @@ export async function reconcileReviewTimeout(
       if (fresh) {
         const held = await recheck();
         if (held !== "held") return held;
+        const waitKey = await readinessCorrelationKey(data, prKey);
         if (!(await consumeReview(data, prKey, sampled, fresh.id))) {
           const after = await recheck();
           return after === "held" ? none("review consumption lost a concurrent race") : after;
         }
+        // The wait is released through the timer arm (issue #1407): its key is spent.
+        await clearReadinessWait(data, prKey, waitKey);
         return { reviewFound: true, reviewPending: false, detail: `review ${fresh.id} (${fresh.state ?? "?"})` };
       }
     }
@@ -3600,10 +3604,13 @@ async function pollReviewWait(data: DataLayer, engine: EngineClient, pr: PullReq
         return "ok";
       }
       if (trigger !== null) {
+        const waitKey = await readinessCorrelationKey(data, prKey);
         const demoted = afterAssessmentRelease(assessment, trigger);
         if (demoted !== null) writeCloserLook(data, prKey, demoted);
         await prs(data).update(prKey, { status: "converging", updated_at: now() });
-        await engine.publishMessage({ name: READINESS_READY_MESSAGE, correlationKey: prKey, variables: { ready: true, detail: trigger } });
+        // Correlate on the armed per-wait key (issue #1407), sampled before the release write.
+        await engine.publishMessage({ name: READINESS_READY_MESSAGE, correlationKey: waitKey, variables: { ready: true, detail: trigger } });
+        await clearReadinessWait(data, prKey, waitKey);
         console.log(`[poller] assessment ${trigger} -> ${prKey}`);
         return "ok";
       }
@@ -3665,18 +3672,22 @@ async function pollReviewWait(data: DataLayer, engine: EngineClient, pr: PullReq
       return "ok";
     }
     if (attemptCancelled()) return "ok";
+    // The wait this review releases (issue #1407): read its key BEFORE the consume, so a publish can only
+    // ever address the wait that was parked when the review was consumed — never a later one.
+    const waitKey = await readinessCorrelationKey(data, prKey);
     if (!(await consumeReview(data, prKey, { lastReviewId: lastId, processKey: pr.process_key }, fresh.id))) {
       console.log(`[poller] review ${fresh.id} for ${prKey} consumed concurrently -> not republished`);
       return "ok";
     }
     await engine.publishMessage({
       name: READINESS_READY_MESSAGE,
-      correlationKey: prKey,
+      correlationKey: waitKey,
       // The canonical readiness-signal payload (`ReadinessReady` shape): the gate only needs to
       // know the probe went green. The fresh review's id/state is bookkept above on the PR row,
       // not carried on the message — the convergence-loop consumes only the round increment.
       variables: { ready: true, detail: `review ${fresh.id} (${fresh.state})` },
     });
+    await clearReadinessWait(data, prKey, waitKey);
     console.log(`[poller] review ${fresh.id} (${fresh.state}) -> ${prKey}`);
   } catch (err) {
     console.error(`[poller] ${prKey}: ${err}`);
@@ -4600,6 +4611,8 @@ export async function handoffWaitingMergeToConvergence(
     // restart after successor publication can never lose the predecessor's key. The retry pass only
     // acts once the row's owner is no longer this key (i.e. the successor is published); a rollback
     // clears it.
+    // The successor loop arms its own waits (issue #1407): drop the predecessor's key first.
+    await clearReadinessWait(data, prKey);
     await prs(data).update(prKey, {
       status: "waiting_review",
       waiting_since: handoffTs,
