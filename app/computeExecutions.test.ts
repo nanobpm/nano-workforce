@@ -187,7 +187,7 @@ test("a pinned window (from/to or a crafted cursor) must span exactly the suppor
   ]) {
     assertEquals(parseComputeExecutionsQuery(bad).ok, false, JSON.stringify(bad));
   }
-  const crafted = (f: string, t: string) => Buffer.from(JSON.stringify({ o: "cpu", f, t, s: 5, v: 1, a: "A", h: "1" }), "utf8").toString("base64url");
+  const crafted = (f: string, t: string) => Buffer.from(JSON.stringify({ o: "cpu", f, t, s: 5, v: 1, a: "A", h: "1", q: {} }), "utf8").toString("base64url");
   assertEquals(parseComputeExecutionsQuery({ cursor: crafted("1900-01-01T00:00:00.000Z", "2100-01-01T00:00:00.000Z") }).ok, false);
   assertEquals(parseComputeExecutionsQuery({ cursor: crafted("2026-12-20T12:00:00.000Z", from) }).ok, false);
   assertEquals(parseComputeExecutionsQuery({ cursor: crafted(from, "2026-12-20T12:00:00.000Z") }).ok, true);
@@ -282,4 +282,34 @@ test("following page.endCursor alone continues a non-24h listing (since inferred
   const next = computeExecutions(db, { ...parsed.value, nowMs: NOW + 60_000 });
   assertEquals(next.items.map((e) => e.historyItemKey), ["2"]);
   assertEquals(parseComputeExecutionsQuery({ cursor, since: "24h" }).ok, false, "an explicit since must still agree with the cursor");
+});
+
+test("following page.endCursor alone keeps the listing's filters; a conflicting filter is rejected", () => {
+  const db = freshDb();
+  insert(db, { key: "1", cpuUs: 5_000_000, family: "npm" });
+  insert(db, { key: "2", cpuUs: 4_000_000, family: "git" });
+  insert(db, { key: "3", cpuUs: 3_000_000, family: "npm" });
+  const first = computeExecutions(db, { ...q({ command: "npm", limit: "1" }), nowMs: NOW });
+  assertEquals(first.items.map((e) => e.historyItemKey), ["1"]);
+  assertEquals(first.page.totalItems, 2);
+  const cursor = first.page.endCursor ?? "";
+  const parsed = parseComputeExecutionsQuery({ cursor, limit: "1" });
+  assertEquals(parsed.ok, true);
+  if (!parsed.ok) return;
+  assertEquals(parsed.value.filters, { command: "npm" });
+  const next = computeExecutions(db, { ...parsed.value, nowMs: NOW });
+  assertEquals(next.items.map((e) => e.historyItemKey), ["3"]);
+  assertEquals(next.page.totalItems, 2);
+  assertEquals(parseComputeExecutionsQuery({ cursor, command: "npm" }).ok, true, "restating the same filters is fine");
+  assertEquals(parseComputeExecutionsQuery({ cursor, command: "git" }).ok, false, "a different filter value conflicts");
+  assertEquals(parseComputeExecutionsQuery({ cursor, command: "npm", kind: "x" }).ok, false, "an extra filter conflicts");
+});
+
+test("a cursor with a missing or invalid filter record is malformed", () => {
+  const enc = (o: Record<string, unknown>) => Buffer.from(JSON.stringify(o), "utf8").toString("base64url");
+  const base = { o: "cpu", f: "2026-12-19T12:00:00.000Z", t: "2026-12-20T12:00:00.000Z", s: 1, v: 1, a: "A", h: "1" };
+  for (const q of [undefined, null, [], { bogus: "x" }, { command: 1 }, { command: "" }]) {
+    assertEquals(parseComputeExecutionsQuery({ cursor: enc({ ...base, q }) }).ok, false, JSON.stringify(q));
+  }
+  assertEquals(parseComputeExecutionsQuery({ cursor: enc({ ...base, q: { command: "npm" } }) }).ok, true);
 });

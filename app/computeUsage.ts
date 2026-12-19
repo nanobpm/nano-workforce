@@ -341,6 +341,8 @@ interface ExecutionCursor {
   v: number | null;
   a: string;
   h: string;
+  /** The canonical filters the listing was issued for, so cursor-only continuation keeps them. */
+  q: ComputeFilters;
 }
 
 export type ExecutionsQueryResult =
@@ -374,10 +376,23 @@ function decodeCursor(raw: string): ExecutionCursor | null {
     if (!order || typeof f !== "string" || typeof t !== "string" || typeof snap !== "number" || typeof a !== "string" || typeof h !== "string") return null;
     if (!(val === null || (typeof val === "number" && Number.isFinite(val)))) return null;
     if (!Number.isSafeInteger(snap) || snap < 0) return null;
-    return { o: order, f, t, s: snap, v: val, a, h };
+    // Fail closed: a cursor without a filter record, or with an unknown/non-string entry, is malformed.
+    const rawQ = v.q;
+    if (!isRecord(rawQ)) return null;
+    const q: ComputeFilters = {};
+    for (const [k, fv] of Object.entries(rawQ)) {
+      const dim = COMPUTE_DIMENSIONS.find((d) => d === k);
+      if (!dim || typeof fv !== "string" || fv.trim() === "" || fv !== fv.trim()) return null;
+      q[dim] = fv;
+    }
+    return { o: order, f, t, s: snap, v: val, a, h, q };
   } catch {
     return null;
   }
+}
+
+function sameFilters(a: ComputeFilters, b: ComputeFilters): boolean {
+  return COMPUTE_DIMENSIONS.every((d) => a[d] === b[d]);
 }
 
 function encodeCursor(c: ExecutionCursor): string {
@@ -422,6 +437,11 @@ export function parseComputeExecutionsQuery(query: Record<string, string | numbe
     if (!cw) return { ok: false, error: `cursor window does not span ${since}` };
     if (window && (window.from !== cw.from || window.to !== cw.to)) return { ok: false, error: "cursor was issued for a different window" };
     cursor = { ...cursor, f: cw.from, t: cw.to };
+    // Filters omitted on continuation are restored from the cursor; any explicitly given filter
+    // set must equal the one the cursor was issued for (a different set would change membership).
+    const given = COMPUTE_DIMENSIONS.some((d) => filters[d] !== undefined);
+    if (given && !sameFilters(filters, cursor.q)) return { ok: false, error: "cursor was issued for different filters" };
+    return { ok: true, value: { since, order, limit, filters: { ...cursor.q }, window, cursor } };
   }
   return { ok: true, value: { since, order, limit, filters, window, cursor } };
 }
@@ -488,7 +508,8 @@ export function computeExecutions(
   // later inserts can carry an earlier time) and NOT rowid (retention deletes rows and SQLite can
   // reissue the highest deleted rowid). Upserts keep their sequence, so membership stays stable.
   const snapshot = cursor ? cursor.s : (db.all<{ m: number | null }>("SELECT n AS m FROM compute_command_usage_seq WHERE id = 1")[0]?.m ?? 0);
-  const filters = opts.filters ?? {};
+  // A cursor carries its listing's filters; they are authoritative for every later page.
+  const filters = cursor ? cursor.q : (opts.filters ?? {});
   const order = opts.order;
   const rows = applyFilters(computeRows(db, from, to, snapshot), filters)
     .map((r) => ({ r, v: metricOf(r, order) }))
@@ -533,7 +554,7 @@ export function computeExecutions(
     page: {
       totalItems: rows.length,
       limit: opts.limit,
-      endCursor: hasMore && last ? encodeCursor({ o: order, f: from, t: to, s: snapshot, v: last.v, a: last.r.agentInstanceKey, h: last.r.historyItemKey }) : null,
+      endCursor: hasMore && last ? encodeCursor({ o: order, f: from, t: to, s: snapshot, v: last.v, a: last.r.agentInstanceKey, h: last.r.historyItemKey, q: filters }) : null,
     },
     collection: computeCollection(db, opts.nowMs),
   };
