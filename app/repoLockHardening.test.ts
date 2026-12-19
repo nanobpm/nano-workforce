@@ -16,6 +16,7 @@ import {
   snapshotLockRowsIn,
   snapshotTrackedRuns,
   withRepoLock,
+  withTrackedRunsScanMemo,
 } from "./repoLockStore.ts";
 import { featureRunLiveness, queuedPrKeys } from "./runLockLiveness.ts";
 import { serialTx } from "./serialTx.ts";
@@ -402,4 +403,40 @@ test("#1366 review: a re-entrant body that throws synchronously still settles an
   const timeout = new Promise<"timeout">((r) => setTimeout(() => r("timeout"), 2000).unref());
   assertEquals(await Promise.race([next, timeout]), "next");
   assertEquals(caught, "Error: sync");
+});
+
+test("#1366 review: a memoised scan keeps the epoch it was taken at — an admission after it forces a rescan", async () => {
+  const { data, raw } = world();
+  const seen = await withTrackedRunsScanMemo(async () => {
+    await snapshotTrackedRuns(data, REPO); // populates the pass memo
+    await withRepoLock(REPO, async () => pr(raw, "o/r#9", "converging", "p9")); // independent admission
+    const snap = await snapshotTrackedRuns(data, REPO); // memo hit: must NOT be restamped as current
+    return withRepoLock(REPO, () => currentTrackedForTest(data, snap));
+  });
+  assertEquals(seen.prs.map((p) => p.pr_key), ["o/r#9"]);
+});
+
+test("#1366 review: a regrant by a caller already holding the mutex scans tracking history once", async () => {
+  const { data, raw, engine } = world();
+  feature(raw, "o/r#1", "running", "p1");
+  feature(raw, "o/r#2", "running", "p2");
+  await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", mode: "exclusive", processKey: "p1" });
+  await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#2", mode: "shared", processKey: "p2" });
+  let scans = 0;
+  const db = data.open();
+  const counting = new Proxy(db, {
+    get(t, p, r) {
+      if (p === "query")
+        return (sql: string, args?: unknown[]) => {
+          if (sql.includes("feature_runs__tracking")) scans++;
+          return t.query(sql, args);
+        };
+      const v = Reflect.get(t, p, r);
+      return typeof v === "function" ? v.bind(t) : v;
+    },
+  });
+  // biome-ignore lint/plugin: test double of the DataLayer seam
+  const spy = { ...data, open: () => counting } as typeof data;
+  await withRepoLock(REPO, () => regrantRepoLocks(spy, engine, REPO));
+  assertEquals(scans, 1);
 });

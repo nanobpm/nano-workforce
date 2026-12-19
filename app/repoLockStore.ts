@@ -140,6 +140,13 @@ async function settleCompetingAdmissions(key: string): Promise<void> {
     }
   }
 }
+/** The re-entrant bodies of `key`'s holding level the current context does NOT itself run inside. */
+function competingReentrant(key: string): number {
+  const owner = holder(key);
+  if (!owner) return 0;
+  const mine = new Set(ownReentrant.getStore() ?? []);
+  return [...owner.reentrant].filter((p) => !mine.has(p)).length;
+}
 /** Re-entrant bodies with a grant decision running in them (or in a body nested inside), ref-counted. */
 const deciding = new Map<Promise<unknown>, number>();
 /** Wakes waiters when a sibling enters its decision (so they stop awaiting it). */
@@ -172,10 +179,24 @@ const bumpEpoch = (key: string): number => {
   return n;
 };
 
+/** Per-repo ADMISSION generation (issue #1366 review): bumped on entry to every critical section that
+ *  may admit a tracked run — i.e. every one except the lock-bookkeeping sections run through
+ *  {@link withRepoLockBookkeeping} (which only move `repo_locks` rows). A pass-memoised scan is reused
+ *  only while it is unchanged, so a scan predating an admission is never trusted. */
+const admissionGens = new Map<string, number>();
+const bookkeeping = new AsyncLocalStorage<boolean>();
+/** {@link withRepoLock} for a section that only re-plans lock rows and never admits a tracked run. */
+function withRepoLockBookkeeping<T>(repo: string, fn: () => Promise<T>): Promise<T> {
+  return bookkeeping.run(true, () => withRepoLock(repo, fn));
+}
+
 /** Run `fn` holding the per-repo lock of `repo` (re-entrant within the same async context). Engine
  *  publishes scheduled with {@link deferUntilUnlocked} inside it run after the outermost lock is left. */
-export function withRepoLock<T>(repo: string, fn: () => Promise<T>): Promise<T> {
+export function withRepoLock<T>(repo: string, userFn: () => Promise<T>): Promise<T> {
   const key = normaliseRepo(repo);
+  if (!bookkeeping.getStore()) admissionGens.set(key, (admissionGens.get(key) ?? 0) + 1);
+  // The bookkeeping mark covers only the section's own entry: anything it nests is judged on its own.
+  const fn = () => bookkeeping.run(false, userFn);
   const owner = holder(key);
   if (owner) {
     // A re-entrant body may admit a run (issue #1366 review): bump the epoch on its entry and exit so a
@@ -294,12 +315,16 @@ export async function snapshotTrackedRuns(data: DataLayer, repo: string): Promis
   const heldAtStart = holds(key);
   const busy = !heldAtStart && repoChains.has(key);
   // A re-entrant body (possibly an admission) still in flight in this section makes the scan untrusted.
-  const reentrantAtStart = (holder(key)?.reentrant.size ?? 0) > 0;
-  const tracked = await scanTrackedRuns(data, key);
+  const reentrantAtStart = competingReentrant(key) > 0;
+  // A memo hit carries the stamp of when its scan STARTED (issue #1366 review): an older epoch or a busy
+  // start makes the snapshot untrusted, never restamped as current.
+  const stamped = scanTrackedRunsStamped(data, key);
+  const tracked = await stamped.scan;
   // `fresh` only if the critical section that started the scan is STILL held and unchanged when it ends:
   // an inherited context can finish its scan after that section ended (issue #1366 review).
-  const fresh = heldAtStart && !reentrantAtStart && holds(key) && (holder(key)?.reentrant.size ?? 0) === 0 && (repoEpochs.get(key) ?? 0) === epoch;
-  return { tracked, repo: key, epoch, busy: busy || (heldAtStart && !fresh), fresh };
+  const fresh =
+    heldAtStart && stamped.epoch === epoch && !stamped.busy && !reentrantAtStart && holds(key) && competingReentrant(key) === 0 && (repoEpochs.get(key) ?? 0) === epoch;
+  return { tracked, repo: key, epoch: stamped.epoch, busy: busy || stamped.busy || (heldAtStart && !fresh), fresh };
 }
 
 /** {@link snapshotTrackedRuns} bypassing (and refreshing) the pass memo (issue #1540 review): every
@@ -317,7 +342,7 @@ async function currentTracked(data: DataLayer, snap: TrackedSnapshot): Promise<T
   // Our own entry bumped the epoch once; anything more is an intervening critical section.
   // A `fresh` snapshot is trusted only inside the SAME critical section it was taken in (re-entrant
   // calls do not bump the epoch): a snapshot that outlived its section is never permanent.
-  if (snap.fresh && holds(snap.repo) && (holder(snap.repo)?.reentrant.size ?? 0) === 0 && (repoEpochs.get(snap.repo) ?? 0) === snap.epoch)
+  if (snap.fresh && holds(snap.repo) && competingReentrant(snap.repo) === 0 && (repoEpochs.get(snap.repo) ?? 0) === snap.epoch)
     return snap.tracked;
   if (!snap.fresh && (!snap.busy && (repoEpochs.get(snap.repo) ?? 0) === snap.epoch + 1)) return snap.tracked;
   return scanTrackedRunsFresh(data, snap.repo);
@@ -371,7 +396,17 @@ export interface TrackedRuns {
  *  snapshot shared. Safe: the snapshot is already taken OUTSIDE the repo mutex (issue #1338), so every
  *  consumer tolerates a run turning active after it; the fenced writes under the mutex stay
  *  authoritative. Keyed by the DataLayer too, so two apps in one process never share a snapshot. */
-const scanMemo = new AsyncLocalStorage<WeakMap<DataLayer, Map<string, Promise<TrackedRuns>>>>();
+const scanMemo = new AsyncLocalStorage<WeakMap<DataLayer, Map<string, MemoScan>>>();
+/** A memoised scan with the stamp taken when it STARTED (issue #1366 review): a hit is restamped as
+ *  current only while no admitting critical section started since (see {@link admissionGens}), so a
+ *  scan predating an admission is never trusted. */
+interface MemoScan {
+  scan: Promise<TrackedRuns>;
+  epoch: number;
+  busy: boolean;
+  /** The admission generation when the scan started. */
+  gen: number;
+}
 
 /** Run `fn` with a fresh pass-scoped tracked-runs memo (see {@link scanMemo}). Nested calls reuse the outer memo. */
 export function withTrackedRunsScanMemo<T>(fn: () => Promise<T>): Promise<T> {
@@ -380,22 +415,34 @@ export function withTrackedRunsScanMemo<T>(fn: () => Promise<T>): Promise<T> {
 }
 
 export function scanTrackedRuns(data: DataLayer, repo: string): Promise<TrackedRuns> {
+  return scanTrackedRunsStamped(data, repo).scan;
+}
+
+/** The (possibly memoised) scan with its epoch/busy/generation stamp. */
+function scanTrackedRunsStamped(data: DataLayer, repo: string): MemoScan {
+  const key = normaliseRepo(repo);
+  const stamp = () => ({ epoch: repoEpochs.get(key) ?? 0, busy: !holds(key) && repoChains.has(key), gen: admissionGens.get(key) ?? 0 });
   const memo = scanMemo.getStore();
-  if (!memo) return scanTrackedRunsUncached(data, repo);
+  if (!memo) return { ...stamp(), scan: scanTrackedRunsUncached(data, repo) };
   let perData = memo.get(data);
   if (!perData) {
     perData = new Map();
     memo.set(data, perData);
   }
-  const key = normaliseRepo(repo);
-  let hit = perData.get(key);
-  if (!hit) {
-    hit = scanTrackedRunsUncached(data, repo);
-    // A failed scan is not cached: the next consumer retries.
-    hit.catch(() => perData.delete(key));
-    perData.set(key, hit);
+  const hit = perData.get(key);
+  // Reuse only while NO admitting critical section started since the scan began (and none was running
+  // then): only lock bookkeeping intervened, so the scan is as current as one taken now and is restamped.
+  // Otherwise the stale entry is replaced by a fresh scan.
+  if (hit && !hit.busy && hit.gen === (admissionGens.get(key) ?? 0)) {
+    return { ...stamp(), scan: hit.scan };
   }
-  return hit;
+  const entry: MemoScan = { ...stamp(), scan: scanTrackedRunsUncached(data, repo) };
+  // A failed scan is not cached: the next consumer retries.
+  entry.scan.catch(() => {
+    if (perData.get(key) === entry) perData.delete(key);
+  });
+  perData.set(key, entry);
+  return entry;
 }
 
 /** A release follows a run settling (merged / abandoned / cancelled) — exactly the change a memoised
@@ -526,9 +573,13 @@ export async function wakeLockWaiter(engine: LockEngine | null, runKey: string):
  *  acquire/release and the lock reconciler (issue #1319). Returns the run keys granted. */
 export function regrantRepoLocks(data: DataLayer, engine: EngineClient | null, repo: string, now?: string): Promise<string[]> {
   const r = normaliseRepo(repo);
-  return snapshotTrackedRunsFresh(data, r).then((tracked) =>
-    withRepoLock(r, async () => (await regrant(data, engine, r, now ?? new Date().toISOString(), tracked)).grants),
-  );
+  return snapshotTrackedRunsFresh(data, r).then((tracked) => {
+    const run = async () => (await regrant(data, engine, r, now ?? new Date().toISOString(), tracked)).grants;
+    // A caller already holding the mutex (the reconciler under `tryRepoLock`) decides in its OWN critical
+    // section (issue #1366 review): a nested re-entry would bump the epoch and register a re-entrant body,
+    // invalidating the snapshot it just took and forcing a second history-sized scan under the mutex.
+    return holds(r) ? run() : withRepoLockBookkeeping(r, run);
+  });
 }
 
 /** Re-run the grant rule for `repo`, persist the grants, un-park the granted feature runs, and publish
@@ -1708,7 +1759,7 @@ export async function reacquireParkedPrRunLock(
   const repo = normaliseRepo(pr.repo);
   const ts = now ?? new Date().toISOString();
   const tracked = await scanIfReacquireNeeded(data, repo, prKey); // outside the mutex (issue #1338)
-  return withRepoLock(repo, async () => {
+  return withRepoLockBookkeeping(repo, async () => {
     // Observed-state fence (issue #1364 review): a poller pass that read the row before a successor
     // adopted the PR must not requeue/collapse/regrant the successor's holds. Revalidate the owner and
     // stage it observed under the repo mutex, before any lock mutation; stale → keep waiting.

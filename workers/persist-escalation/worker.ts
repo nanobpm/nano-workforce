@@ -180,6 +180,8 @@ const handler: AppJobHandler<In> = async (job, app) => {
       url: prUrl,
       round,
       abandonToken: abandonTokenFromUrl(abandonUrl),
+      // Bind the recovering job's instance as owner (issue #1366 review): insert-only, an existing owner is kept.
+      processKey: job.processInstanceKey != null ? String(job.processInstanceKey) : null,
     });
   }
 
