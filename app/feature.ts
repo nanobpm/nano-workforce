@@ -171,13 +171,51 @@ export function readinessWaitLabel(
   if (!Array.isArray(probes) || probes.length === 0) return null;
   const parts: string[] = [];
   for (const p of probes) {
-    const [base] = blockedOnOf([p]) ?? [];
-    if (base === undefined) continue;
-    parts.push(base + capabilityDetail(p) + checkNameDetail(p) + prConditionDetail(p) + issueConditionDetail(p));
+    const [shown] = blockedOnOf([p]) ?? [];
+    if (shown === undefined) continue;
+    const base = httpTargetForDisplay(p) ?? shown;
+    parts.push(base + capabilityDetail(p) + checkNameDetail(p) + npmVersionDetail(p) + prConditionDetail(p) + issueConditionDetail(p));
   }
   if (parts.length === 0) return null;
   return mode === "configured" ? `configured prerequisites: ${parts.join(", ")}` : `waiting on ${parts.join(", ")}`;
 }
+
+/** An `http` probe's target, PARSED as an http(s) URL and reduced to `scheme://host/path` (userinfo,
+ *  query and fragment dropped). A target that does not parse as an http(s) URL is `<redacted>` (fail
+ *  closed), so a noncanonical credential-bearing target never reaches the persisted question. `null` for
+ *  any other kind (the canonical {@link blockedOnOf} rendering applies). */
+function httpTargetForDisplay(p: unknown): string | null {
+  if (typeof p !== "object" || p === null) return null;
+  const kind: unknown = Reflect.get(p, "kind");
+  if (typeof kind !== "string" || kind.trim() !== "http") return null;
+  const target: unknown = Reflect.get(p, "target");
+  if (typeof target !== "string") return "<redacted>";
+  try {
+    const u = new URL(target.trim());
+    if (u.protocol !== "http:" && u.protocol !== "https:") return "<redacted>";
+    return `${u.protocol}//${u.host}${u.pathname}`;
+  } catch {
+    return "<redacted>";
+  }
+}
+
+/** A display-safe exact version (semver-ish: digits, dots, prerelease/build words), bounded length. */
+const SAFE_VERSION = /^v?\d{1,9}(?:\.\d{1,9}){0,3}(?:[-+][0-9A-Za-z.-]{1,64})?$/;
+
+/** An `npm` probe's expected `match.version`, so two probes on one tag requiring different exact versions
+ *  stay distinguishable. Only a {@link SAFE_VERSION} value is echoed (fail closed). */
+function npmVersionDetail(p: unknown): string {
+  if (typeof p !== "object" || p === null) return "";
+  const kind: unknown = Reflect.get(p, "kind");
+  const match: unknown = Reflect.get(p, "match");
+  if (typeof kind !== "string" || kind.trim() !== "npm" || typeof match !== "object" || match === null) return "";
+  const want: unknown = Reflect.get(match, "version");
+  const t = typeof want === "string" ? want.trim() : "";
+  return SAFE_VERSION.test(t) ? ` (version ${t})` : "";
+}
+
+/** The GitHub check-run conclusions a `github-check` probe may await; only these are echoed. */
+const CHECK_CONCLUSIONS = ["success", "failure", "neutral", "cancelled", "skipped", "timed_out", "action_required", "stale"] as const;
 
 /** A `pr` probe's validated `match.prState` condition, phrased as what the gate awaits (never as the PR's
  *  observed state), so two probes on one PR waiting on different conditions stay distinguishable. Only a
@@ -219,7 +257,10 @@ function checkNameDetail(p: unknown): string {
   if (typeof kind !== "string" || kind.trim() !== "github-check" || typeof match !== "object" || match === null) return "";
   const name: unknown = Reflect.get(match, "checkName");
   const t = typeof name === "string" ? name.trim() : "";
-  return SAFE_CHECK_NAME.test(t) ? ` (check ${t})` : "";
+  const want: unknown = Reflect.get(match, "conclusion");
+  const c = typeof want === "string" ? want.trim() : "";
+  const concl = c !== "success" && CHECK_CONCLUSIONS.some((k) => k === c) ? ` (awaiting ${c})` : "";
+  return (SAFE_CHECK_NAME.test(t) ? ` (check ${t})` : "") + concl;
 }
 
 function capabilityDetail(p: unknown): string {

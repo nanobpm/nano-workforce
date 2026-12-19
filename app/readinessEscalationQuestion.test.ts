@@ -165,3 +165,33 @@ test("readinessWaitLabel: workflow-qualified check names (`CI / build`) are kept
     assert.doesNotMatch(readinessWaitLabel([ck(bad)]) ?? "", /\(check /, bad);
   }
 });
+
+test("readinessWaitLabel: an http target is parsed as a URL; credentials, query and fragment never shown", () => {
+  const ok = readinessWaitLabel([{ kind: "http", target: "https://user:pw@example.com/health?token=s3cr3t#frag" }]) ?? "";
+  assert.equal(ok, "waiting on https://example.com/health");
+  for (const target of ["example.com/x?token=s3cr3t", "ftp://user:pw@example.com/x", "user:pw@example.com"]) {
+    const l = readinessWaitLabel([{ kind: "http", target }]) ?? "";
+    assert.ok(!l.includes("s3cr3t") && !l.includes("pw"), l);
+    assert.equal(l, "waiting on <redacted>");
+  }
+});
+
+test("readinessWaitLabel: two npm probes on one tag requiring different exact versions differ", () => {
+  const a = readinessWaitLabel([{ kind: "npm", target: "@scope/pkg@next", match: { version: "1.2.3" } }]);
+  const b = readinessWaitLabel([{ kind: "npm", target: "@scope/pkg@next", match: { version: "1.3.0-rc.1" } }]);
+  assert.notEqual(a, b);
+  assert.match(a ?? "", /\(version 1\.2\.3\)/);
+  const bad = readinessWaitLabel([{ kind: "npm", target: "@scope/pkg@next", match: { version: "https://u:p@x" } }]) ?? "";
+  assert.ok(!bad.includes("version"), bad);
+});
+
+test("readinessWaitLabel: github-check probes on one check differing only in expected conclusion differ", () => {
+  const a = readinessWaitLabel([{ kind: "github-check", target: "o/r@main", match: { checkName: "build" } }]);
+  const b = readinessWaitLabel([{ kind: "github-check", target: "o/r@main", match: { checkName: "build", conclusion: "neutral" } }]);
+  const s = readinessWaitLabel([{ kind: "github-check", target: "o/r@main", match: { checkName: "build", conclusion: "success" } }]);
+  const x = readinessWaitLabel([{ kind: "github-check", target: "o/r@main", match: { checkName: "build", conclusion: "evil//u:p@h" } }]);
+  assert.notEqual(a, b);
+  assert.match(b ?? "", /\(awaiting neutral\)/);
+  assert.equal(s, a);
+  assert.equal(x, a);
+});
