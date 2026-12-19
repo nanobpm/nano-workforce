@@ -10,6 +10,7 @@ import {
   implicitHolders,
   implicitHoldersFrom,
   rebindRepoLocks,
+  regrantRepoLocks,
   releaseRepoLock,
   restoreLockRows,
   snapshotLockRowsIn,
@@ -340,4 +341,37 @@ test("#1366 review: rollback never tombstones a row in a repo outside the snapsh
     ('x/y', 'o/r#4', 'shared', 'held', 't', 't', 'old')`);
   await restoreLockRows(data, snap);
   assertEquals(raw.prepare(`SELECT state FROM repo_locks WHERE repo = 'x/y'`).get()?.state, "held");
+});
+
+test("#1366 review: a completed feature handed off to a FOREIGN-repo PR is ended here, not an unknown holder", async () => {
+  const run = { derived_status: "converging", pr_key: "x/y#3", engine_completed_at: "t" };
+  assertEquals(featureRunLiveness(run, undefined, false, true), "ended");
+  // Still unresolved while its own instance runs, and without the known foreign handoff.
+  assertEquals(featureRunLiveness({ ...run, engine_completed_at: null }, undefined, false, true), "unknown");
+  assertEquals(featureRunLiveness(run, undefined), "unknown");
+  const { data, raw } = world();
+  feature(raw, "o/r#3", "converging", "p3", "x/y#3");
+  raw.exec(`UPDATE feature_runs SET engine_completed_at = 't' WHERE feature_key = 'o/r#3'`);
+  assertEquals(await implicitHolders(data, REPO, []), []);
+});
+
+test("#1366 review: a grant decision waits for a same-repo re-entrant admission still pending", async () => {
+  const { data, raw, engine } = world();
+  raw.exec(`INSERT INTO repo_locks (repo, run_key, mode, state, requested_at, granted_at, process_key) VALUES ('o/r', 'o/r#9', 'exclusive', 'queued', 't', NULL, 'p9')`);
+  let open: () => void = () => {};
+  const gate = new Promise<void>((r) => (open = r));
+  const granted = await withRepoLock(REPO, async () => {
+    // An admission paused BEFORE inserting its PR run (un-awaited re-entrant body).
+    const admission = withRepoLock(REPO, async () => {
+      await gate;
+      pr(raw, "o/r#7", "converging");
+    });
+    const decision = regrantRepoLocks(data, engine, REPO);
+    for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+    open();
+    await admission;
+    return decision;
+  });
+  assertEquals(granted, []);
+  assertEquals(lockRows(raw).find((r) => r.run_key === "o/r#9")?.state, "queued");
 });

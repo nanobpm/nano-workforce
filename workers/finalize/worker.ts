@@ -103,10 +103,12 @@ const handler: AppJobHandler<In> = async (job, app) => {
   // preparation above ran outside the locks. Re-checked under the locks; a stale run must neither hand
   // the replacement's lock to a merge loop nor overwrite the replacement's bookkeeping.
   const STALE = "stale";
+  const NEEDS_PREP = "needs-prep";
   const handoff = async (): Promise<string> => {
     const prRow = await readPolicyRow();
     if ((prRow?.process_key != null ? String(prRow.process_key) : null) !== ownerKey) return STALE;
     const status = await decide(prRow);
+    if (status === NEEDS_PREP) return status;
     // Bookkeeping stays INSIDE the repo mutex (issue #1366 review): released first, a queued
     // cancel/resubmit could re-own the PR before this write and have its status overwritten.
     // Converged bookkeeping is recorded in both modes; `outcome`/`converged_at` capture the review
@@ -127,6 +129,9 @@ const handler: AppJobHandler<In> = async (job, app) => {
         ? prRow.merge_requested === 1
         : autoMerge === true || (autoMerge == null && convergeOnly !== true);
     if (!(AUTO_MERGE && mergeRequested) || prepFailed) return "converged";
+    // Policy turned on after the unlocked pre-read (issue #1366 review): never prepare (slow GitHub
+    // reads) while holding the locks — release them, prepare outside, and re-check.
+    if (prep === undefined) return NEEDS_PREP;
     try {
       const { mergeProcessKey } = await startMerge(app.data, app.engine, mergeInput, prep);
       // `startMerge` can resolve without throwing yet with a null key (mirroring the engine's
@@ -144,7 +149,21 @@ const handler: AppJobHandler<In> = async (job, app) => {
   };
   // Lock ORDER (issue #1366): the repo mutex BEFORE the owner's policy lock — the order `submitPr`'s
   // adoption takes them in — so a concurrent adoption and finalization can never deadlock.
-  const status = await withRepoLock(repo, () => (ownerKey != null ? withMergePolicyLock(ownerKey, handoff) : handoff()));
+  const lockedHandoff = () => withRepoLock(repo, () => (ownerKey != null ? withMergePolicyLock(ownerKey, handoff) : handoff()));
+  let status = await lockedHandoff();
+  // Bounded: one unlocked preparation, then one re-check. A policy that flips again between them
+  // leaves the PR `converged` (a human/operator can start the merge) rather than preparing under lock.
+  if (status === NEEDS_PREP) {
+    try {
+      prep = await prepareMergeStart(app.data, app.engine, mergeInput);
+    } catch (err) {
+      prepFailed = true;
+      app.log.error(`finalize: could not prepare merge-loop for ${prKey}; leaving PR converged`, { err: String(err) });
+    }
+    status = await lockedHandoff();
+  }
+  // Unreachable after a preparation attempt (`prep` set or `prepFailed`), kept fail-safe.
+  if (status === NEEDS_PREP) status = "converged";
   if (status === STALE) {
     app.log.warn(`finalize: ${prKey} was re-owned while finalizing; skipping the stale handoff and bookkeeping`);
     // Terminal for THIS (superseded) run; its lock release is owner-fenced (lock.release `fencePrOwner`).

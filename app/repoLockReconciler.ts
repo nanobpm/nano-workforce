@@ -123,8 +123,9 @@ export function repoLockDeps(data: DataLayer, engine: EngineClient, _engineRest?
       if (run) {
         // Only an in-repo child PR keeps the parent's hold in THIS repo alive (issue #1366, the #1364
         // repository-scoped retention rule): a cross-repo PR locks its own repo in its own right.
-        const own = run.pr_key && prInRepo(run.pr_key, repo) ? await prsTracking(data).get(run.pr_key) : undefined;
-        return featureRunLiveness(run, own, await prQueued(data, own?.pr_key));
+        const foreign = !!run.pr_key && !prInRepo(run.pr_key, repo);
+        const own = run.pr_key && !foreign ? await prsTracking(data).get(run.pr_key) : undefined;
+        return featureRunLiveness(run, own, await prQueued(data, own?.pr_key), foreign);
       }
       // The PR may be keyed by its PR key or by its loop's process key (a lock alias).
       const pr = (await prsTracking(data).get(runKey)) ?? (await prsTracking(data).findOne({ process_key: runKey }));

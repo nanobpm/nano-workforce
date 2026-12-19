@@ -11,7 +11,7 @@ import { noopLog } from "../../test/log.ts";
 import handler from "./worker.ts";
 import { withMergePolicyLock } from "../../app/mergePolicyLock.ts";
 import { MERGE_PROCESS_ID } from "../../app/service.ts";
-import { withRepoLock } from "../../app/repoLockStore.ts";
+import { tryRepoLock, withRepoLock } from "../../app/repoLockStore.ts";
 
 function fakeApp() {
   const stores: Record<string, Record<string, unknown>[]> = {
@@ -26,7 +26,7 @@ function fakeApp() {
       data: {
         // startMerge commits the lock rebind + owner update in one `serialTx` (PR #1331); this double
         // has no lock rows, so the raw SQL surface is inert (no prior owner → no rebind query runs).
-        open: () => ({ tx: <T>(fn: (q: unknown) => Promise<T>) => fn({}), exec: async () => ({ changed: 0 }), query: async () => [] }),
+        open: () => ({ tx: <T>(fn: (q: unknown) => Promise<T>) => fn({ exec: async () => ({ changed: 0 }), query: async () => [] }), exec: async () => ({ changed: 0 }), query: async () => [] }),
         table(name: string, key: string) {
           const store = (stores[name] ??= []);
           return {
@@ -284,5 +284,48 @@ test("the converged bookkeeping is written inside the repo mutex, before a queue
     // The re-owner ran after finalize's bookkeeping, and finalize never overwrote the replacement.
     assertEquals(statusSeenByReowner === "converging", false);
     assertEquals(stores.pull_requests[0].status, "reviewing");
+  });
+});
+
+test("a merge policy enabled after the unlocked pre-read is prepared OUTSIDE the locks, then handed off (#1366 review)", async () => {
+  await withRetroOff(async () => {
+    const { app, stores, createdProcesses } = fakeApp();
+    // Review-only at the unlocked pre-read; the policy flips to merge before the locked re-read.
+    const row: Record<string, unknown> = { pr_key: BASE_VARS.prKey, merge_requested: 0, process_key: "LOOP-1", status: "converging" };
+    stores.pull_requests.push(row);
+    const rootResource = new AsyncResource("probe");
+    const lockedDuringPrep: boolean[] = [];
+    const table = app.data.table.bind(app.data);
+    let reads = 0;
+    app.data.table = (name: string, key: string) => {
+      const t = table(name, key);
+      if (name !== "pull_requests") return t;
+      return {
+        ...t,
+        get: async (k: unknown) => {
+          const policyRead = new Error().stack?.includes("readPolicyRow") === true;
+          if (policyRead) reads++;
+          if (new Error().stack?.includes("prepareMergeStart")) {
+            // From an unrelated async context: undefined ⇔ another context holds the repo mutex.
+            const free = await rootResource.runInAsyncScope(() => tryRepoLock(BASE_VARS.repo, async () => true));
+            lockedDuringPrep.push(free === undefined);
+          }
+          const v = await t.get(k);
+          const served = v ? { ...v } : v;
+          if (policyRead && reads === 1) row.merge_requested = 1; // flipped only after the pre-read is served
+          return served;
+        },
+      };
+    };
+    const out = await handler(
+      // biome-ignore lint/plugin: constructing the framework's job envelope for the handler under test
+      { processInstanceKey: "LOOP-1", variables: { ...BASE_VARS, autoMerge: false } } as never,
+      // biome-ignore lint/plugin: test double
+      app as never,
+    );
+    assertEquals(lockedDuringPrep.length > 0, true);
+    assertEquals(lockedDuringPrep.includes(true), false);
+    assertEquals(createdProcesses.includes(MERGE_PROCESS_ID), true);
+    assertEquals(out, { finalizeStatus: "waiting_deps" });
   });
 });

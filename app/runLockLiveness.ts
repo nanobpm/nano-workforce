@@ -25,14 +25,20 @@ export type PrLivenessRow = { derived_status: string; status?: string | null; [O
  *  predicate; anything else — `converging`, or an `opened` run whose engine instance is not yet known
  *  settled (no `engine_completed_at`, issue #810) — is an unresolved handoff → `unknown` (never released
  *  without terminal evidence). Pass `pr` only when the PR is in the repo being decided (issue #1366): a
- *  cross-repository child PR locks its own repo and never keeps the parent's hold elsewhere alive. */
+ *  cross-repository child PR locks its own repo and never keeps the parent's hold elsewhere alive; pass
+ *  `foreignHandoff` when the run's `pr_key` names such a cross-repository PR. */
 export function featureRunLiveness(
   run: { derived_status: string; pr_key?: string | null; converge?: unknown; engine_completed_at?: string | null },
   pr: PrLivenessRow | undefined,
   prQueued = false,
+  foreignHandoff = false,
 ): RunLiveness {
   if (FEATURE_ACTIVE.includes(run.derived_status)) return "live";
   if (pr) return prLockLiveness(pr, prQueued);
+  // A KNOWN handoff to a PR in ANOTHER repository (issue #1366 review) is not missing enrollment: once
+  // the feature's own engine instance has completed, its local work in THIS repo has ended — the
+  // foreign PR locks its own repo — so a `converging` row must not stay an implicit holder here.
+  if (foreignHandoff && run.engine_completed_at != null) return "ended";
   // `orphaned` (engine reset / vanished instance, app/reconcile.ts) is an explicit terminal too.
   if (run.derived_status === ORPHANED_STATUS) return "ended";
   return isFeatureDismissableTerminal(run) ? "ended" : "unknown";

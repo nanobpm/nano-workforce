@@ -52,6 +52,7 @@ interface RepoLockRow {
   requested_at: string;
   granted_at: string | null;
   process_key: string | null;
+  rev?: number | null;
 }
 
 const PLAN_RUN_KEY_PREFIX = "plan:";
@@ -109,6 +110,40 @@ interface DeferredQueue {
   active: number;
 }
 const repoHeld = new AsyncLocalStorage<RepoLockContext>();
+/** The settle promises of the re-entrant bodies the current async context runs inside. */
+const ownReentrant = new AsyncLocalStorage<Promise<unknown>[]>();
+/** Wait (caller holds `key`) until every re-entrant body of the holding level that is NOT one the caller
+ *  runs inside has settled (issue #1366 review): a same-repo admission paused before inserting its run
+ *  would otherwise be invisible to the grant decision, letting an exclusive waiter be granted beside it. */
+async function settleCompetingAdmissions(key: string): Promise<void> {
+  const chain = ownReentrant.getStore() ?? [];
+  const self = chain[chain.length - 1];
+  // A sibling already at its own grant decision is not awaited (it may be awaiting us): two concurrent
+  // re-entrant regrants must never wait on each other.
+  if (self) {
+    deciding.add(self);
+    noteDeciding();
+  }
+  try {
+    for (;;) {
+      const owner = holder(key);
+      if (!owner) return;
+      const mine = new Set(chain);
+      const others = [...owner.reentrant].filter((p) => !mine.has(p) && !deciding.has(p));
+      if (others.length === 0) return;
+      await Promise.race([Promise.all(others), new Promise<void>((r) => decidingChanged.add(r))]);
+    }
+  } finally {
+    if (self) deciding.delete(self);
+  }
+}
+const deciding = new Set<Promise<unknown>>();
+/** Wakes waiters when a sibling enters its decision (so they stop awaiting it). */
+const decidingChanged = new Set<() => void>();
+function noteDeciding(): void {
+  for (const r of [...decidingChanged]) r();
+  decidingChanged.clear();
+}
 /** The innermost STILL-HELD level of the current async context, if any. */
 function heldContext(): RepoLockContext | undefined {
   let c = repoHeld.getStore();
@@ -142,12 +177,15 @@ export function withRepoLock<T>(repo: string, fn: () => Promise<T>): Promise<T> 
     // A re-entrant body may admit a run (issue #1366 review): bump the epoch on its entry and exit so a
     // snapshot taken earlier in the same critical section is never trusted across it.
     bumpEpoch(key);
-    const p = fn();
-    const settled = p.then(
-      () => undefined,
-      () => undefined,
-    );
+    let markSettled: () => void = () => {};
+    const settled = new Promise<undefined>((resolve) => {
+      markSettled = () => resolve(undefined);
+    });
     owner.reentrant.add(settled);
+    // The body knows its OWN settle promise, so a grant decision inside it can await every COMPETING
+    // re-entrant admission without awaiting itself (see {@link settleCompetingAdmissions}).
+    const p = ownReentrant.run([...(ownReentrant.getStore() ?? []), settled], fn);
+    p.then(markSettled, markSettled);
     settled.then(() => {
       owner.reentrant.delete(settled);
       bumpEpoch(key);
@@ -338,8 +376,9 @@ export async function scanTrackedRuns(data: DataLayer, repo: string): Promise<Tr
   const featureInFlight = (f: ViewRow): boolean => {
     const prKey = optStr(f.pr_key);
     // Only an in-repo child PR keeps its parent in flight HERE (issue #1364 / #1366).
-    const own = prKey && prInRepo(prKey, repo) ? prByKey.get(prKey) : undefined;
-    return featureRunLiveness(f, own, own ? queued.has(String(own.pr_key)) : false) !== "ended";
+    const foreign = !!prKey && !prInRepo(prKey, repo);
+    const own = prKey && !foreign ? prByKey.get(prKey) : undefined;
+    return featureRunLiveness(f, own, own ? queued.has(String(own.pr_key)) : false, foreign) !== "ended";
   };
   return {
     features: features.filter(featureInFlight).map((f) => ({ feature_key: String(f.feature_key), pr_key: optStr(f.pr_key), process_key: optStr(f.process_key) })),
@@ -437,14 +476,33 @@ async function regrant(
   snap: TrackedSnapshot,
   self?: string,
 ): Promise<{ grants: string[]; rows: RepoLockRow[] }> {
-  const rows = await rowsFor(data, repo);
-  const live = rows.filter((r) => isLive(r.state));
-  const queued = live.some((r) => r.state === "queued");
+  // Competing same-repo admissions settle BEFORE the decision (issue #1366 review), never our own body.
+  await settleCompetingAdmissions(repo);
+  let rows = await rowsFor(data, repo);
+  let queued = rows.some((r) => r.state === "queued");
   // Nothing queued → nothing to grant: skip the (possibly re-scanned) holder snapshot entirely.
-  const grants = queued ? planGrants(live.map(toEntry), implicitHoldersFrom(rows, await currentTracked(data, snap))) : [];
+  const tracked = queued ? await currentTracked(data, snap) : undefined;
+  // The rows are re-read AFTER every await of the decision, so the plan sees the current modes/revisions.
+  if (tracked) {
+    rows = await rowsFor(data, repo);
+    queued = rows.some((r) => r.state === "queued");
+  }
+  const live = rows.filter((r) => isLive(r.state));
+  const planned = tracked && queued ? planGrants(live.map(toEntry), implicitHoldersFrom(rows, tracked)) : [];
   const db = data.open();
-  for (const runKey of grants) {
-    await db.exec(`UPDATE "repo_locks" SET "state" = 'held', "granted_at" = ?, "rev" = "rev" + 1 WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND "state" = 'queued'`, [ts, repo, runKey]);
+  const grants: string[] = [];
+  for (const runKey of planned) {
+    // Each grant is guarded on the row state it was planned against (mode, request time, revision): a
+    // row rebound in between (e.g. shared → exclusive) stops the plan — the next pass re-plans.
+    const seen = rows.find((r) => r.run_key === runKey && r.state === "queued");
+    if (!seen) break;
+    await db.exec(
+      `UPDATE "repo_locks" SET "state" = 'held', "granted_at" = ?, "rev" = "rev" + 1 WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND "state" = 'queued' AND "mode" = ? AND "requested_at" IS ? AND "rev" IS ?`,
+      [ts, repo, runKey, seen.mode, seen.requested_at, seen.rev],
+    );
+    const now = (await db.query<RepoLockRow>(`SELECT * FROM "repo_locks" WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ?`, [repo, runKey]))[0];
+    if (now?.state !== "held" || (seen.rev != null && Number(now.rev) !== Number(seen.rev) + 1)) break;
+    grants.push(runKey);
     await db.exec(`UPDATE "feature_runs" SET "status" = 'running', "updated_at" = ? WHERE "feature_key" = ? AND "status" = ?`, [ts, runKey, WAITING_LOCK_STATUS]);
   }
   if (engine) {
