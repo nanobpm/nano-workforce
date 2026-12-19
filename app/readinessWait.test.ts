@@ -425,6 +425,31 @@ test("#1593 review: an older same-owner delivery resuming after a newer park nev
   assert(await transitionWithReadinessWait(data, PR_KEY, { owner: "run", stamp: { observed: "J2", jobKey: "J2" } }, "K2", { status: "waiting_review", last_progress_job_key: "J2" }));
 });
 
+test("#1593 review: a stale progress-check delivery never overwrites a newer ASSESSMENT park (shared generation)", async () => {
+  const { transitionWithReadinessWait } = await import("./readinessWait.ts");
+  const rows: Row[] = [{ pr_key: PR_KEY, process_key: "run", status: "converging", last_progress_job_key: "J0" }];
+  const { data } = memData(rows);
+  // Progress-check J1 observed J0 then stalled. The gate G2 (also observing J0) parks the assessment
+  // wait, advancing the shared generation to G2 and arming K_G2.
+  assert(await transitionWithReadinessWait(data, PR_KEY, { owner: "run", stamp: { observed: "J0", jobKey: "G2" } }, "K_G2", { status: "waiting_review", last_progress_job_key: "G2" }));
+  const stale = await transitionWithReadinessWait(data, PR_KEY, { owner: "run", stamp: { observed: "J0", jobKey: "J1" } }, "K_J1", { status: "waiting_review", last_progress_job_key: "J1" });
+  assertEquals(stale, false);
+  assertEquals(await readinessCorrelationKey(data, PR_KEY), "K_G2");
+});
+
+test("#1593 review: a slow assessment delivery never overwrites a newer progress-check park after its redelivery advanced the process", async () => {
+  const { transitionWithReadinessWait } = await import("./readinessWait.ts");
+  const rows: Row[] = [{ pr_key: PR_KEY, process_key: "run", status: "converging", last_progress_job_key: "J0" }];
+  const { data } = memData(rows);
+  // Gate G1 delivery A observed J0 and stalled; its redelivery A' parked K_G1, the re-check timer
+  // fired, and progress-check J2 (observing G1) parked K_J2.
+  assert(await transitionWithReadinessWait(data, PR_KEY, { owner: "run", stamp: { observed: "J0", jobKey: "G1" } }, "K_G1", { status: "waiting_review", last_progress_job_key: "G1" }));
+  assert(await transitionWithReadinessWait(data, PR_KEY, { owner: "run", stamp: { observed: "G1", jobKey: "J2" } }, "K_J2", { status: "waiting_review", last_progress_job_key: "J2" }));
+  const stale = await transitionWithReadinessWait(data, PR_KEY, { owner: "run", stamp: { observed: "J0", jobKey: "G1" } }, "K_G1", { status: "waiting_review", last_progress_job_key: "G1" });
+  assertEquals(stale, false, "delivery A is fenced out: the generation moved past both J0 and G1");
+  assertEquals(await readinessCorrelationKey(data, PR_KEY), "K_J2");
+});
+
 test("#1593 review: the progress-check replay read waits for an in-flight park transaction (never sees an uncommitted stamp)", async () => {
   const { serialTx } = await import("./serialTx.ts");
   const { makeHandler } = await import("../workers/progress-check/worker.ts");
