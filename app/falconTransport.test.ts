@@ -376,8 +376,10 @@ test("Falcon: jobs are pushed over the socket and complete / fail / BPMN-error a
     assertEquals(stub.restCommands, [], "no job command went over REST");
     assertEquals(selectedWorkerTransport(), "falcon");
     assertEquals(await versionTransport(), "falcon");
-    await until("the boot log reports falcon", () => logs.length > 0);
-    assertEquals(logs, ["engine job workers: transport=falcon (CAMUNDA_TRANSPORT=auto)"]);
+    // Startup may log intermediate `mixed` summaries while workers settle; wait for the final one.
+    const falconLine = "engine job workers: transport=falcon (CAMUNDA_TRANSPORT=auto)";
+    await until("the boot log reports falcon", () => logs.at(-1) === falconLine);
+    assertEquals(logs.at(-1), falconLine);
   } finally {
     stopWatch();
     await engine.close();
@@ -444,8 +446,9 @@ test("Falcon refused: auto falls back to REST, jobs complete over REST, and the 
     assertEquals(stub.falconCommands, []);
     assertEquals(selectedWorkerTransport(), "rest");
     assertEquals(await versionTransport(), "rest");
-    await until("the boot log reports rest", () => logs.length > 0);
-    assertEquals(logs[0], "engine job workers: transport=rest (CAMUNDA_TRANSPORT=auto)");
+    const restLine = "engine job workers: transport=rest (CAMUNDA_TRANSPORT=auto)";
+    await until("the boot log reports rest", () => logs.at(-1) === restLine);
+    assertEquals(logs.at(-1), restLine);
   } finally {
     stopWatch();
     await engine.close();
