@@ -4,12 +4,14 @@
 // review-only by carrying `convergeOnly: true` on the instance. These drive the worker against an
 // in-memory data layer + a capturing engine and assert the hand-off happens iff auto-merge is on
 // AND the request did not force convergence-only.
+import { AsyncResource } from "node:async_hooks";
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import { noopLog } from "../../test/log.ts";
 import handler from "./worker.ts";
 import { withMergePolicyLock } from "../../app/mergePolicyLock.ts";
 import { MERGE_PROCESS_ID } from "../../app/service.ts";
+import { tryRepoLock, withRepoLock } from "../../app/repoLockStore.ts";
 
 function fakeApp() {
   const stores: Record<string, Record<string, unknown>[]> = {
@@ -24,7 +26,7 @@ function fakeApp() {
       data: {
         // startMerge commits the lock rebind + owner update in one `serialTx` (PR #1331); this double
         // has no lock rows, so the raw SQL surface is inert (no prior owner → no rebind query runs).
-        open: () => ({ tx: <T>(fn: (q: unknown) => Promise<T>) => fn({}), exec: async () => ({ changed: 0 }), query: async () => [] }),
+        open: () => ({ tx: <T>(fn: (q: unknown) => Promise<T>) => fn({ exec: async () => ({ changed: 0 }), query: async () => [] }), exec: async () => ({ changed: 0 }), query: async () => [] }),
         table(name: string, key: string) {
           const store = (stores[name] ??= []);
           return {
@@ -209,5 +211,121 @@ test("finalize serializes the merge handoff behind a concurrent review-only adop
     await finalizing;
     assertEquals(createdProcesses.includes(MERGE_PROCESS_ID), false);
     assertEquals(stores.pull_requests[0].status, "converged");
+  });
+});
+
+test("a finalize re-owned (cancel/resubmit) while preparing skips the handoff AND the bookkeeping (#1366 review)", async () => {
+  await withRetroOff(async () => {
+    const { app, stores, createdProcesses } = fakeApp();
+    stores.pull_requests.push({ pr_key: BASE_VARS.prKey, merge_requested: 1, process_key: "LOOP-1", status: "converging" });
+    let release: () => void = () => {};
+    // Hold the stale owner's policy lock while a resubmit replaces the owner underneath the finalize.
+    const replacement = withMergePolicyLock("LOOP-1", async () => {
+      await new Promise<void>((r) => (release = r));
+      Object.assign(stores.pull_requests[0], { process_key: "LOOP-2", status: "reviewing" });
+    });
+    // biome-ignore lint/plugin: constructing the framework's job envelope for the handler under test
+    const finalizing = handler({ variables: { ...BASE_VARS, autoMerge: true } } as never, app as never);
+    for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+    release();
+    await replacement;
+    const out = await finalizing;
+    assertEquals(createdProcesses.includes(MERGE_PROCESS_ID), false);
+    assertEquals(stores.pull_requests[0].status, "reviewing");
+    assertEquals(stores.pull_requests[0].process_key, "LOOP-2");
+    assertEquals(out, { finalizeStatus: "converged" });
+  });
+});
+
+test("a DELAYED finalize arriving after a resubmit re-owned the PR is fenced on its own processInstanceKey (#1366 review)", async () => {
+  await withRetroOff(async () => {
+    const { app, stores, createdProcesses } = fakeApp();
+    // The replacement owner is already installed BEFORE the stale job runs, so both row reads see LOOP-2.
+    stores.pull_requests.push({ pr_key: BASE_VARS.prKey, merge_requested: 1, process_key: "LOOP-2", status: "reviewing" });
+    const out = await handler(
+      // biome-ignore lint/plugin: constructing the framework's job envelope for the handler under test
+      { processInstanceKey: "LOOP-1", variables: { ...BASE_VARS, autoMerge: true } } as never,
+      // biome-ignore lint/plugin: test double
+      app as never,
+    );
+    assertEquals(createdProcesses.includes(MERGE_PROCESS_ID), false);
+    assertEquals(stores.pull_requests[0].status, "reviewing");
+    assertEquals(stores.pull_requests[0].process_key, "LOOP-2");
+    assertEquals(out, { finalizeStatus: "converged" });
+  });
+});
+
+test("the converged bookkeeping is written inside the repo mutex, before a queued re-owner runs (#1366 review)", async () => {
+  await withRetroOff(async () => {
+    const { app, stores } = fakeApp();
+    stores.pull_requests.push({ pr_key: BASE_VARS.prKey, merge_requested: 1, process_key: "LOOP-1", status: "converging" });
+    let statusSeenByReowner: unknown;
+    let reowner: Promise<void> = Promise.resolve();
+    const rootResource = new AsyncResource("reowner");
+    const createInstance = app.engine.createInstance;
+    // Queue a cancel/resubmit on the repo mutex WHILE finalize holds it (mid merge-loop start).
+    app.engine.createInstance = (req) => {
+      // A fresh async context (another request): the repo mutex is re-entrant within ours.
+      reowner = rootResource.runInAsyncScope(() =>
+        withRepoLock(BASE_VARS.repo, async () => {
+        statusSeenByReowner = stores.pull_requests[0].status;
+        Object.assign(stores.pull_requests[0], { process_key: "LOOP-2", status: "reviewing" });
+      }),
+      );
+      return createInstance(req);
+    };
+    await handler(
+      // biome-ignore lint/plugin: constructing the framework's job envelope for the handler under test
+      { processInstanceKey: "LOOP-1", variables: { ...BASE_VARS, autoMerge: true } } as never,
+      // biome-ignore lint/plugin: test double
+      app as never,
+    );
+    await reowner;
+    // The re-owner ran after finalize's bookkeeping, and finalize never overwrote the replacement.
+    assertEquals(statusSeenByReowner === "converging", false);
+    assertEquals(stores.pull_requests[0].status, "reviewing");
+  });
+});
+
+test("a merge policy enabled after the unlocked pre-read is prepared OUTSIDE the locks, then handed off (#1366 review)", async () => {
+  await withRetroOff(async () => {
+    const { app, stores, createdProcesses } = fakeApp();
+    // Review-only at the unlocked pre-read; the policy flips to merge before the locked re-read.
+    const row: Record<string, unknown> = { pr_key: BASE_VARS.prKey, merge_requested: 0, process_key: "LOOP-1", status: "converging" };
+    stores.pull_requests.push(row);
+    const rootResource = new AsyncResource("probe");
+    const lockedDuringPrep: boolean[] = [];
+    const table = app.data.table.bind(app.data);
+    let reads = 0;
+    app.data.table = (name: string, key: string) => {
+      const t = table(name, key);
+      if (name !== "pull_requests") return t;
+      return {
+        ...t,
+        get: async (k: unknown) => {
+          const policyRead = new Error().stack?.includes("readPolicyRow") === true;
+          if (policyRead) reads++;
+          if (new Error().stack?.includes("prepareMergeStart")) {
+            // From an unrelated async context: undefined ⇔ another context holds the repo mutex.
+            const free = await rootResource.runInAsyncScope(() => tryRepoLock(BASE_VARS.repo, async () => true));
+            lockedDuringPrep.push(free === undefined);
+          }
+          const v = await t.get(k);
+          const served = v ? { ...v } : v;
+          if (policyRead && reads === 1) row.merge_requested = 1; // flipped only after the pre-read is served
+          return served;
+        },
+      };
+    };
+    const out = await handler(
+      // biome-ignore lint/plugin: constructing the framework's job envelope for the handler under test
+      { processInstanceKey: "LOOP-1", variables: { ...BASE_VARS, autoMerge: false } } as never,
+      // biome-ignore lint/plugin: test double
+      app as never,
+    );
+    assertEquals(lockedDuringPrep.length > 0, true);
+    assertEquals(lockedDuringPrep.includes(true), false);
+    assertEquals(createdProcesses.includes(MERGE_PROCESS_ID), true);
+    assertEquals(out, { finalizeStatus: "waiting_deps" });
   });
 });

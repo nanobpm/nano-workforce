@@ -841,11 +841,22 @@ export function startFeature(
 ): Promise<StartFeatureResult> {
   // Per-repo admission mutex (PR #1331), inside the per-feature launch lock: the liveness check,
   // restart/re-seed and instance creation are one admission the lock reconciler never interleaves a grant into.
-  return withFeatureLaunchLock(parsed.planKey.toLowerCase(), () =>
-    withRepoLock(parsed.repo, () =>
-      startFeatureSerialized(data, engine, parsed, baseBranch, converge, autoMerge, customInstructions, readiness, humanApproval, autoResolveEscalations, agentSlaOverride, exclusive),
-    ),
-  );
+  // The GitHub reads (issue title, size labels) are unbounded I/O, so they run BEFORE the repo mutex
+  // (issue #1366): held across them, a slow read would stall every other admission of the repo (e.g.
+  // the poller's `submitPr` enrollment) behind this start.
+  return withFeatureLaunchLock(parsed.planKey.toLowerCase(), async () => {
+    const token = process.env.GITHUB_TOKEN ?? "";
+    const [issueTitle, issueLabels] = await Promise.all([
+      fetchIssueTitle(parsed.repo, parsed.number, token),
+      agentSlaOverride ? Promise.resolve<string[]>([]) : fetchIssueLabels(parsed.repo, parsed.number, token),
+    ]);
+    return withRepoLock(parsed.repo, () =>
+      startFeatureSerialized(data, engine, parsed, baseBranch, converge, autoMerge, customInstructions, readiness, humanApproval, autoResolveEscalations, agentSlaOverride, exclusive, {
+        title: issueTitle,
+        labels: issueLabels,
+      }),
+    );
+  });
 }
 
 async function startFeatureSerialized(
@@ -861,6 +872,7 @@ async function startFeatureSerialized(
   autoResolveEscalationsArg: boolean | undefined = undefined,
   agentSlaOverride: string | null = null,
   exclusive = false,
+  issue: { title: string | null; labels: string[] } = { title: null, labels: [] },
 ): Promise<StartFeatureResult> {
   // Intake-time readiness gate (issue #295): the probes the run must satisfy before it implements,
   // and the bound its preflight escalation timers fire off. Both are load-bearing together —
@@ -1025,7 +1037,7 @@ async function startFeatureSerialized(
   // row. The label read is best-effort (no labels ⇒ the default), like the title fetch below.
   const agentSla = resolveAgentSla({
     explicit: agentSlaOverride,
-    labels: agentSlaOverride ? [] : await fetchIssueLabels(parsed.repo, parsed.number, process.env.GITHUB_TOKEN ?? ""),
+    labels: agentSlaOverride ? [] : issue.labels,
   });
   const implementSla = agentSlaForJobType(agentSla, "senior:feature");
   const ts = now();
@@ -1034,7 +1046,7 @@ async function startFeatureSerialized(
   // interface note); a blank/whitespace fetch counts as missing. A fetch failure never blocks the
   // start (`fetchIssueTitle` returns null on any error).
   const title = coalesceTitle(
-    await fetchIssueTitle(parsed.repo, parsed.number, process.env.GITHUB_TOKEN ?? ""),
+    issue.title,
     parsed.planKey,
   );
   if (trackedExisting) {

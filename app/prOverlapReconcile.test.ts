@@ -328,7 +328,7 @@ function realDb(prs: [string, string, number][]) {
   db.exec(readFileSync(fileURLToPath(new URL("../db/migrations/170_pr_overlaps.sql", import.meta.url)), "utf8"));
   db.exec(`CREATE TABLE pull_requests (pr_key TEXT PRIMARY KEY, status TEXT, current_round INTEGER, updated_at TEXT, process_key TEXT)`);
   db.exec(readFileSync(fileURLToPath(new URL("../db/migrations/183_pr_waiting_deps_since.sql", import.meta.url)), "utf8"));
-  db.exec(`CREATE VIEW pull_requests__tracking AS SELECT *, status AS derived_status FROM pull_requests`);
+  db.exec(`CREATE VIEW pull_requests__tracking AS SELECT *, NULL AS owner_terminated, status AS derived_status FROM pull_requests`);
   for (const [k, s, r] of prs) db.prepare(`INSERT INTO pull_requests (pr_key, status, current_round, updated_at) VALUES (?, ?, ?, '2026-12-16T01:00:00Z')`).run(k, s, r);
   const q = {
     async exec(sql: string, params: unknown[] = []) {
@@ -593,7 +593,7 @@ test("#1279 review: the projection reads the derived status (an out-of-band canc
   ]);
   edge("o/r#2", "o/r#1");
   db.exec(`DROP VIEW pull_requests__tracking`);
-  db.exec(`CREATE VIEW pull_requests__tracking AS SELECT *, CASE WHEN pr_key = 'o/r#1' THEN 'abandoned' ELSE status END AS derived_status FROM pull_requests`);
+  db.exec(`CREATE VIEW pull_requests__tracking AS SELECT *, NULL AS owner_terminated, CASE WHEN pr_key = 'o/r#1' THEN 'abandoned' ELSE status END AS derived_status FROM pull_requests`);
   const view = await readOverlapsByPr(data);
   assertEquals(view.get("o/r#2")?.[0].otherState?.status, "abandoned");
   db.close();

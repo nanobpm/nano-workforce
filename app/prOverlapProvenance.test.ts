@@ -147,7 +147,7 @@ test("a dependency rewrite that adds an edge to ANOTHER PR holds that PR's depen
 test("PR #1137 review: reversing B -> A while A is QUEUED keeps B behind a landing barrier until A's dequeue is confirmed", async () => {
   const { data, db } = realDeps();
   db.exec(`CREATE TABLE pull_requests (pr_key TEXT PRIMARY KEY, status TEXT)`);
-  db.exec(`CREATE VIEW pull_requests__tracking AS SELECT *, status AS derived_status FROM pull_requests`);
+  db.exec(`CREATE VIEW pull_requests__tracking AS SELECT *, NULL AS owner_terminated, status AS derived_status FROM pull_requests`);
   db.exec(`INSERT INTO pull_requests VALUES ('o/r#1','queued'), ('o/r#2','waiting_deps')`);
   db.exec(`CREATE TABLE merges (id INTEGER PRIMARY KEY AUTOINCREMENT, pr_key TEXT, outcome TEXT, method TEXT, detail TEXT, at TEXT)`);
   await addOverlapDependency(data, "o/r#2", "o/r#1"); // automatic B(#2) -> A(#1); A enqueued
@@ -163,7 +163,7 @@ test("PR #1137 review: reversing B -> A while A is QUEUED keeps B behind a landi
 test("PR #1137 review: an ESCALATED follower with an unwithdrawn queue entry keeps its leader behind the barrier", async () => {
   const { data, db } = realDeps();
   db.exec(`CREATE TABLE pull_requests (pr_key TEXT PRIMARY KEY, status TEXT)`);
-  db.exec(`CREATE VIEW pull_requests__tracking AS SELECT *, status AS derived_status FROM pull_requests`);
+  db.exec(`CREATE VIEW pull_requests__tracking AS SELECT *, NULL AS owner_terminated, status AS derived_status FROM pull_requests`);
   db.exec(`INSERT INTO pull_requests VALUES ('o/r#1','escalated'), ('o/r#2','waiting_deps')`);
   db.exec(`CREATE TABLE merges (id INTEGER PRIMARY KEY AUTOINCREMENT, pr_key TEXT, outcome TEXT, method TEXT, detail TEXT, at TEXT)`);
   db.exec(`INSERT INTO merges (pr_key, outcome, method, detail, at) VALUES ('o/r#1','queued','queue','','t1')`);
@@ -192,7 +192,7 @@ test("PR #1137 review: an ESCALATED follower with an unwithdrawn queue entry kee
 test("PR #1137 review: an ESCALATED Mergify follower is released once Mergify reports it LEFT the queue", async () => {
   const { data, db } = realDeps();
   db.exec(`CREATE TABLE pull_requests (pr_key TEXT PRIMARY KEY, status TEXT)`);
-  db.exec(`CREATE VIEW pull_requests__tracking AS SELECT *, status AS derived_status FROM pull_requests`);
+  db.exec(`CREATE VIEW pull_requests__tracking AS SELECT *, NULL AS owner_terminated, status AS derived_status FROM pull_requests`);
   db.exec(`INSERT INTO pull_requests VALUES ('o/r#1','escalated'), ('o/r#2','waiting_deps')`);
   db.exec(`CREATE TABLE merges (id INTEGER PRIMARY KEY AUTOINCREMENT, pr_key TEXT, outcome TEXT, method TEXT, detail TEXT, at TEXT)`);
   db.exec(`INSERT INTO merges (pr_key, outcome, method, detail, at) VALUES ('o/r#1','queued','mergify-queue','','t1')`);
@@ -229,7 +229,7 @@ test("PR #1137 review: a CANCELLED peer whose queue entry is still outstanding s
 test("PR #1137 review: a CANCELLED queued follower releases its prerequisite once GitHub confirms the dequeue", async () => {
   const { data, db } = realDeps();
   db.exec(`CREATE TABLE pull_requests (pr_key TEXT PRIMARY KEY, status TEXT, cancelled INTEGER)`);
-  db.exec(`CREATE VIEW pull_requests__tracking AS SELECT *, CASE WHEN cancelled THEN 'abandoned' ELSE status END AS derived_status FROM pull_requests`);
+  db.exec(`CREATE VIEW pull_requests__tracking AS SELECT *, NULL AS owner_terminated, CASE WHEN cancelled THEN 'abandoned' ELSE status END AS derived_status FROM pull_requests`);
   db.exec(`INSERT INTO pull_requests VALUES ('o/r#1','queued',1), ('o/r#2','waiting_deps',0)`);
   db.exec(`CREATE TABLE merges (id INTEGER PRIMARY KEY AUTOINCREMENT, pr_key TEXT, outcome TEXT, method TEXT, detail TEXT, at TEXT)`);
   db.exec(`INSERT INTO merges (pr_key, outcome, method, detail, at) VALUES ('o/r#1','queued','queue','','2026-12-15T00:00:00Z')`);

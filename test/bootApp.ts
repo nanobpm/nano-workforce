@@ -31,6 +31,7 @@ import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { bootTestApp, type TestApp, WasmEngineClient } from "@nanobpm/urban-testkit";
+import { registerPullRequestTrackingReadModel } from "../app/prTrackingReadModel.ts";
 import { applyMigrationSet, readMigrationSetFromDisk } from "./migrations.ts";
 
 type BootOptions = NonNullable<Parameters<typeof bootTestApp>[1]>;
@@ -131,6 +132,9 @@ export function seedMigratedDb(env: Record<string, string | undefined> | undefin
 
 /** Boot the app like `bootTestApp`, with the DB pre-migrated from the cached template. */
 export async function bootPreMigrated(root: string, opts: BootOptions = {}): Promise<TestApp> {
+  // Boot like `main.ts` does: the app-owned merge-aware `pull_requests__tracking` VIEW (with its
+  // `owner_terminated` column, read by the repo lock) replaces the framework's default (issue #1366).
+  registerPullRequestTrackingReadModel();
   seedMigratedDb(opts.env);
   installBootDrainDeferral();
   const mine = new Set<object>();
