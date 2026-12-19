@@ -779,6 +779,11 @@ export interface OverlapIo {
   /** Total wall-clock budget for ALL merge-tree checks of one detection. Default
    * max(deadlineMs, {@link MERGE_TREE_TIMEOUT_MS}). */
   mergeTreeBudgetMs?: number;
+  /** Clock for the shared merge-tree budget (#1599). Default `Date.now`; tests inject a fake clock so
+   * budget accounting is deterministic under load. */
+  now?: () => number;
+  /** Deadline race for one merge-tree check (#1599). Default {@link withOverlapDeadline}. */
+  raceDeadline?: <T>(p: Promise<T>, ms: number, label: string) => Promise<T>;
   /** Persist informational (clean-merge) overlap rows. Default: {@link recordOverlaps} on `data`. */
   recordInformational?: (rows: readonly PrOverlap[]) => Promise<void>;
   /** Retire every AUTOMATIC (`source='overlap'`) edge between a clean pair and record its
@@ -898,7 +903,9 @@ export async function detectPrOverlaps(
   // ONE budget for the whole loop (not per peer): this runs under the repo-wide overlap lock, so N
   // slow peers must not hold it for N × the timeout. Out of budget → remaining pairs keep the file rule.
   const mergeTreeBudget = io.mergeTreeBudgetMs ?? Math.max(deadlineMs, MERGE_TREE_TIMEOUT_MS);
-  const mergeTreeDeadlineAt = Date.now() + mergeTreeBudget;
+  const now = io.now ?? Date.now;
+  const raceDeadline = io.raceDeadline ?? withOverlapDeadline;
+  const mergeTreeDeadlineAt = now() + mergeTreeBudget;
   for (const o of peers) {
     const theirs = filesByPr.get(o.prKey);
     if (!theirs) continue;
@@ -915,7 +922,7 @@ export async function detectPrOverlaps(
     if (shared.length === 0 || shared.length < policy.minSharedFiles) continue;
     // A shared area is serialised regardless of git's verdict (planOverlaps), so don't spend merge-tree on it.
     if (shared.some(isAreaUnit)) continue;
-    const remaining = mergeTreeDeadlineAt - Date.now();
+    const remaining = mergeTreeDeadlineAt - now();
     if (remaining <= 0) {
       console.warn(`[overlap] ${self.prKey}+${o.prKey} merge-tree: budget ${mergeTreeBudget}ms spent — falling back to the file rule`);
       continue;
@@ -924,7 +931,7 @@ export async function detectPrOverlaps(
     // and later stages never start, so nothing outlives the overlap lock on the shared bare cache.
     const ctl = new AbortController();
     try {
-      const clean = await withOverlapDeadline(
+      const clean = await raceDeadline(
         io.mergesCleanly(self.repo, self.number, o.number, token, remaining, ctl.signal),
         remaining,
         `${self.prKey}+${o.prKey} merge-tree`,
