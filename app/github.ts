@@ -23,7 +23,7 @@ export { isConfirmedMerged };
 // Type-only import (erased at runtime, so no runtime cycle with mergeProtocol.ts, which imports
 // `fetchRepoFile` from here): `classifyMergeability` reads a repo's declared required checks to gate
 // a merge independently of GitHub branch protection.
-import type { MergeProtocol } from "./mergeProtocol.ts";
+import type { FreshHeadRunAction, MergeProtocol } from "./mergeProtocol.ts";
 import { parsePr } from "./prParse.ts";
 import { fetchPrSnapshot, type GraphqlPost, type PrRef, type PrSnapshot, PrSnapshotStore, type RefreshStats, refreshPrSnapshots } from "./prSnapshot.ts";
 import { normalizePrTitle } from "./prTitle.ts";
@@ -3384,6 +3384,16 @@ export function isNotFoundMessage(msg: string): boolean {
   return /\(HTTP 404\)/.test(msg);
 }
 
+/** Outcome of {@link ensureFreshHeadRun}: `true` applied, `false` nothing changed (refused / no
+ * transport), `"stranded"` a draft toggle converted the PR to draft but could not mark it ready again,
+ * `"held"` a draft toggle found the PR already draft (or could not prove its convert was its own), so it
+ * left the draft alone — never mark ready / reopen a draft the app did not demonstrably create. */
+export type FreshHeadRunResult = boolean | "stranded" | "held";
+
+/** Deadline for every `gh` write in {@link ensureFreshHeadRun} (PR #1480 review): the poll loop awaits
+ * these, so an unbounded hung `gh` would block reconciliation for every PR. */
+export const FRESH_HEAD_RUN_TIMEOUT_MS = 30_000;
+
 /** Produce a fresh head `pull_request` run so branch protection has a run to count. `ready` marks
  * a draft ready (`gh pr ready`); `reopen` closes then reopens the PR (the `reopened` event fires a
  * fresh run). gh transport only — headless token mode can't reliably drive these, so it no-ops
@@ -3392,24 +3402,93 @@ export function isNotFoundMessage(msg: string): boolean {
 export async function ensureFreshHeadRun(
   repo: string,
   number: number | string,
-  action: "ready" | "reopen",
-): Promise<boolean> {
-  return await withPrWrite(repo, number, () => ensureFreshHeadRunUnfenced(repo, number, action));
+  action: FreshHeadRunAction,
+  onConverted?: () => Promise<void>,
+  verifyConverted?: () => Promise<boolean | null>,
+): Promise<FreshHeadRunResult> {
+  return await withPrWrite(repo, number, () => ensureFreshHeadRunUnfenced(repo, number, action, onConverted, verifyConverted));
 }
 
 async function ensureFreshHeadRunUnfenced(
   repo: string,
   number: number | string,
-  action: "ready" | "reopen",
-): Promise<boolean> {
+  action: FreshHeadRunAction,
+  onConverted?: () => Promise<void>,
+  // Toggle only (PR #1480 review): proves, AFTER the convert, that the PR's draft is the app's own
+  // convert (`gh pr ready --undo` exits 0 on an already-draft PR). `false` → leave the draft alone.
+  // `null` = the proof is UNREADABLE right now (not disproven).
+  verifyConverted?: () => Promise<boolean | null>,
+): Promise<FreshHeadRunResult> {
   if (!(await useGh())) return false;
   const n = String(number);
+  const gh = (args: string[]) => runGh(args, { site: "github.ensure-fresh-head-run", timeoutMs: FRESH_HEAD_RUN_TIMEOUT_MS });
   try {
     if (action === "ready") {
-      await runGh(["pr", "ready", n, "--repo", repo], { site: "github.ensure-fresh-head-run" });
+      await gh(["pr", "ready", n, "--repo", repo]);
+    } else if (action === "toggle") {
+      // Draft toggle (issue #1478): if the convert-to-draft is refused, nothing changed — report failure
+      // so the caller can fall back. Once converted, the PR MUST come back ready (a dangling draft would
+      // read as a human hold), so the mark-ready is retried once before reporting failure.
+      // PR #1480 review: `--undo` succeeds on an ALREADY-draft PR, so a person's convert landing after the
+      // caller's snapshot would be silently adopted and un-drafted. Re-read the draft state right before
+      // converting (draft or unreadable → hands off), and after it require proof the convert was ours.
+      // Closer-look fix: only `false` ("nothing changed") when the PR is PROVABLY unchanged. An unreadable
+      // pre-read → "held" (no fallback); a failed `--undo` may still have converted (timeout after GitHub
+      // applied it), so re-read and report `false` only on a confirmed still-non-draft PR.
+      const readIsDraft = async (): Promise<unknown> => {
+        try {
+          const v: unknown = JSON.parse(await gh(["pr", "view", n, "--repo", repo, "--json", "isDraft"]));
+          return v !== null && typeof v === "object" ? Reflect.get(v, "isDraft") : undefined;
+        } catch {
+          return undefined;
+        }
+      };
+      if ((await readIsDraft()) !== false) return "held";
+      // PR #1480 review: operation-specific evidence. `gh pr ready --undo` on a PR that became draft
+      // between the pre-read and the call exits 0 WITHOUT converting, reporting `is already "in draft"`
+      // on stderr. That draft is someone else's (an aggregate transition count cannot tell the two
+      // apart), so a no-op undo is "held" — never adopted, recorded as ours, or un-drafted.
+      const undo = await runGhIncluding(["pr", "ready", n, "--repo", repo, "--undo"], {
+        site: "github.ensure-fresh-head-run",
+        timeoutMs: FRESH_HEAD_RUN_TIMEOUT_MS,
+      });
+      if (!undo.ok) return (await readIsDraft()) === false ? false : "held";
+      // Match gh's specific no-op diagnostic only — the success message names the repo, which may
+      // itself contain "already" (PR #1480 review).
+      if (/is already\s+["\u201c]?in draft/i.test(`${undo.stdout}\n${undo.stderr}`)) return "held";
+      const proof = verifyConverted ? await verifyConverted().catch(() => null) : true;
+      if (proof === false) return "held";
+      if (proof === null) {
+        // The undo itself converted (exit 0, not the no-op diagnostic) but the count is unreadable: persist
+        // the conversion evidence and leave the PR draft. The restore pass re-verifies the count later
+        // (count === before + 1) before un-drafting, so an unverified hold is never removed.
+        await onConverted?.().catch(() => undefined);
+        return "stranded";
+      }
+      // Record that THIS convert happened (proof of app ownership for a later restore) before attempting
+      // the mark-ready. Best-effort: a failed write leaves the intent-only marker, whose draft restore
+      // fails closed into the hold-aware path.
+      await onConverted?.().catch(() => undefined);
+      // PR #1480 review: the awaited persistence is a window in which a person can mark ready and
+      // re-draft; re-prove ownership right before the first mark-ready (as the retry does).
+      if (verifyConverted && (await verifyConverted().catch(() => null)) !== true) return "stranded";
+      try {
+        await gh(["pr", "ready", n, "--repo", repo]);
+      } catch {
+        // The first request may have landed (lost response) and a person may have re-drafted since:
+        // re-prove ownership before retrying, else leave it to the hold-aware restore pass.
+        if (verifyConverted && (await verifyConverted().catch(() => null)) !== true) return "stranded";
+        try {
+          await gh(["pr", "ready", n, "--repo", repo]);
+        } catch {
+          // Converted but not restored (PR #1480 review): report it distinctly so the caller neither
+          // falls back to reopen nor records success; its persisted restore intent heals a later pass.
+          return "stranded";
+        }
+      }
     } else {
-      await runGh(["pr", "close", n, "--repo", repo], { site: "github.ensure-fresh-head-run" });
-      await runGh(["pr", "reopen", n, "--repo", repo], { site: "github.ensure-fresh-head-run" });
+      await gh(["pr", "close", n, "--repo", repo]);
+      await gh(["pr", "reopen", n, "--repo", repo]);
     }
     return true;
   } catch {
@@ -4555,6 +4634,47 @@ export async function fetchIsDraft(
     if (j === null || typeof j !== "object") return null;
     // Same reading as fetchPrStateToken (`!!j.draft`): REST always sends the flag; absent = not draft.
     return Reflect.get(j, "draft") === true;
+  } catch {
+    return null;
+  }
+}
+
+/** Pure: the draft-transition count from a `fetchDraftTransitionCount` GraphQL response, `null` when
+ * unreadable. Reads `filteredCount` — on a PR timeline `totalCount` IGNORES `itemTypes` and counts every
+ * event (comments, reviews…), so it is not the draft-transition count (PR #1480 review). */
+export function parseDraftTransitionCount(raw: unknown): number | null {
+  if (raw === null || typeof raw !== "object") return null;
+  const errors = Reflect.get(raw, "errors");
+  if (Array.isArray(errors) && errors.length > 0) return null;
+  const pull = Reflect.get(Reflect.get(Reflect.get(raw, "data") ?? {}, "repository") ?? {}, "pullRequest") ?? {};
+  const count = Reflect.get(Reflect.get(pull, "timelineItems") ?? {}, "filteredCount");
+  return typeof count === "number" && Number.isInteger(count) && count >= 0 ? count : null;
+}
+
+/** Total number of draft-state transitions (`ConvertToDraftEvent` + `ReadyForReviewEvent`) on a PR's
+ * timeline, or `null` when unreadable (PR #1480 review). The app's draft toggle snapshots this BEFORE it
+ * converts, so a later restore can prove the PR's current draft is exactly the app's own convert (count
+ * + 1) and never override a person's LATER conversion. Dual-transport; bounded by `timeoutMs`; never throws. */
+export async function fetchDraftTransitionCount(repo: string, number: number | string, token: string, timeoutMs = 15_000): Promise<number | null> {
+  const [owner, name] = repo.split("/");
+  const query = withRateLimitCost(
+    "query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){timelineItems(itemTypes:[CONVERT_TO_DRAFT_EVENT,READY_FOR_REVIEW_EVENT]){filteredCount}}}}",
+  );
+  const parse = parseDraftTransitionCount;
+  try {
+    if (await useGh()) {
+      const out = await runGh(["api", "graphql", "-f", `query=${query}`, "-f", `o=${owner}`, "-f", `r=${name}`, "-F", `n=${Number(number)}`], { timeoutMs, site: "github.fetch-draft-transition-count" });
+      return parse(JSON.parse(out));
+    }
+    if (!token) return null;
+    const res = await githubFetch("https://api.github.com/graphql", { site: "github.fetch-draft-transition-count",
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "content-type": "application/json" },
+      body: JSON.stringify({ query, variables: { o: owner, r: name, n: Number(number) } }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) return null;
+    return parse(await res.json());
   } catch {
     return null;
   }

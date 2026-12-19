@@ -25,6 +25,11 @@ import { DEFAULT_OVERLAP_POLICY, type OverlapPolicy, parseAreas, parseOverlapPol
  * otherwise reopen. */
 export type FreshHeadRun = "none" | "ready" | "reopen" | "ready-or-reopen";
 
+/** How the poller produces a fresh head `pull_request` run: `ready` marks a draft ready; `toggle`
+ * converts a NON-draft PR to draft and straight back to ready (fires `ready_for_review`, issue #1478);
+ * `reopen` closes then reopens it (fires `reopened`). */
+export type FreshHeadRunAction = "ready" | "toggle" | "reopen";
+
 /** How to actually land the PR once its head checks are green. `gh-merge` = `gh pr merge`.
  * `admin` = `gh pr merge --admin` (bypass required checks). `mergify-queue` = post the enqueue
  * comment (`land.comment`, default `@mergifyio queue`) and wait for the queue to land it.
@@ -457,18 +462,23 @@ export function freshHeadRunAction(
   headRunCount: number,
   isDraft: boolean,
   attempt: FreshHeadRunAttempt = {},
-): "ready" | "reopen" | null {
+): FreshHeadRunAction | null {
   if (protocol.freshHeadRun === "none") return null;
   if (verdict !== "waiting" && verdict !== "draft") return null; // ready = go land; blocked/conflict = other arms
   if (headRunCount !== 0) return null; // required run already present (or unknown in token mode) → wait
   if (attempt.headRefOid && attempt.headRefOid === attempt.lastActionHeadRefOid) return null;
   switch (protocol.freshHeadRun) {
     case "ready":
-      return isDraft ? "ready" : null;
+      // A NON-draft PR has nothing to mark ready, but the ready capability still produces a head run
+      // by toggling draft → ready (issue #1478: a repo whose CI skips `synchronize` left already-ready
+      // PRs with no required run on their review-push head, and this arm used to do nothing).
+      return isDraft ? "ready" : "toggle";
     case "reopen":
       return isDraft ? null : "reopen";
     case "ready-or-reopen":
-      return isDraft ? "ready" : "reopen";
+      // Prefer the draft toggle (what an operator does by hand); the poller falls back to close+reopen
+      // when the toggle cannot be performed (issue #1478).
+      return isDraft ? "ready" : "toggle";
     default:
       return null;
   }
