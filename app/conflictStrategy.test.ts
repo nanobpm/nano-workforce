@@ -50,6 +50,8 @@ test("the merge brief never force-pushes; the rebase brief rebases in place with
   const merge = renderConflictStrategyBrief("merge");
   assert(merge.includes("git merge origin/<base>"));
   assert(merge.includes("update-branch"));
+  assert(merge.includes("--ff-only"), "async update-branch must be confirmed + fast-forwarded");
+  assert(merge.includes("pending local fixes"), "update-branch is reserved for a clean checkout");
   assert(merge.includes("Never force-push"));
   assert(!/git push --force/.test(merge), "merge path must not instruct a force-push");
   const rebase = renderConflictStrategyBrief("rebase");

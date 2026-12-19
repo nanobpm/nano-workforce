@@ -68,10 +68,15 @@ host did not provision your workspace. That is an **infrastructure fault, not a 
 
    ### Strategy `merge` (the default)
 
-   - If the PR merely lags its base with **no conflict**, bring it up to date with
-     GitHub's update-branch, pinned to the head you inspected:
+   - If the PR merely lags its base with **no conflict** and your checkout is clean
+     (no unpushed commits or changes, `HEAD` equals the PR's remote head), you may bring it
+     up to date with GitHub's update-branch, pinned to that head:
      `gh api -X PUT repos/<repo>/pulls/<prNumber>/update-branch -f expected_head_sha=<head sha>`.
-     If GitHub accepts it, you are done — no local push is needed.
+     It is **asynchronous** (202 Accepted is not completion): poll
+     `gh pr view <prNumber> --repo <repo> --json headRefOid` until the head changes, then
+     `git fetch origin && git merge --ff-only origin/<branch>` so your checkout matches it, and
+     continue with step 5 (CI re-validation). If the head does not change within a few minutes,
+     or you have pending local commits, merge the base locally instead (next bullet).
    - With a **conflict**, on the provisioned branch you are on:
      `git fetch origin && git merge origin/<base>`, resolve the conflicts **once**, run the
      affected tests, and commit the merge (`git commit -s`).
