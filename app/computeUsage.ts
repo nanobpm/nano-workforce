@@ -390,7 +390,13 @@ export function parseComputeExecutionsQuery(query: Record<string, string | numbe
     const v = query[k];
     return v === undefined || v === null ? undefined : String(v);
   };
-  const since = parseComputeRange(str("since"));
+  // A cursor pins its window, so when `since` is absent it is inferred from the cursor's span
+  // (following `page.endCursor` alone must work for any range, not only the 24h default).
+  const rawSince = str("since")?.trim() || undefined;
+  const rawCursorEarly = str("cursor")?.trim();
+  const early = rawSince === undefined && rawCursorEarly ? decodeCursor(rawCursorEarly) : null;
+  const inferred = early ? COMPUTE_RANGES.find((r) => validWindow(r, early.f, early.t) !== null) : undefined;
+  const since = inferred ?? parseComputeRange(rawSince);
   if (!since) return { ok: false, error: `since must be one of ${COMPUTE_RANGES.join(", ")}` };
   const order = COMPUTE_EXECUTION_ORDERS.find((o) => o === (str("order") ?? "cpu").trim());
   if (!order) return { ok: false, error: `order must be one of ${COMPUTE_EXECUTION_ORDERS.join(", ")}` };

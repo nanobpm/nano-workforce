@@ -266,3 +266,20 @@ test("retention deleting the watermark row between pages cannot let a reused row
   assertEquals(next.page.totalItems, 2);
   assertEquals(next.items.map((e) => e.historyItemKey), ["05"]);
 });
+
+test("following page.endCursor alone continues a non-24h listing (since inferred from the cursor's span)", () => {
+  const db = freshDb();
+  insert(db, { key: "1", cpuUs: 3_000_000, at: iso(3 * 86_400_000) });
+  insert(db, { key: "2", cpuUs: 2_000_000, at: iso(4 * 86_400_000) });
+  insert(db, { key: "3", cpuUs: 1_000_000, at: iso(5 * 86_400_000) });
+  const first = computeExecutions(db, { ...q({ since: "7d", limit: "1" }), nowMs: NOW });
+  assertEquals(first.items.map((e) => e.historyItemKey), ["1"]);
+  const cursor = first.page.endCursor ?? "";
+  const parsed = parseComputeExecutionsQuery({ cursor, order: "cpu", limit: "1" });
+  assertEquals(parsed.ok, true);
+  if (!parsed.ok) return;
+  assertEquals(parsed.value.since, "7d");
+  const next = computeExecutions(db, { ...parsed.value, nowMs: NOW + 60_000 });
+  assertEquals(next.items.map((e) => e.historyItemKey), ["2"]);
+  assertEquals(parseComputeExecutionsQuery({ cursor, since: "24h" }).ok, false, "an explicit since must still agree with the cursor");
+});
