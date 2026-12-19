@@ -1,3 +1,9 @@
+## [0.289.0](https://github.com/nanobpm/nano-workforce/compare/v0.288.0...v0.289.0) (2026-12-19)
+
+### Features
+
+* **lock:** acquire and release the repo lock in the convergence loop ([#1364](https://github.com/nanobpm/nano-workforce/issues/1364)) ([8287a99](https://github.com/nanobpm/nano-workforce/commit/8287a99fda76082c31208d29dfbbf10713cfc786)), closes [#1316](https://github.com/nanobpm/nano-workforce/issues/1316)
+
 ## [0.288.0](https://github.com/nanobpm/nano-workforce/compare/v0.287.1...v0.288.0) (2026-12-19)
 
 ### Features
