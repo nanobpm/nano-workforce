@@ -5,8 +5,9 @@ import type { AppJobHandler } from "@nanobpm/urban";
 import { abandonTokenFromUrl } from "../../app/abandon.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
 import { withMergePolicyLock } from "../../app/mergePolicyLock.ts";
+import { withRepoLock } from "../../app/repoLockStore.ts";
 import { maybeStartRetro } from "../../app/retro.ts";
-import { AUTO_MERGE, ensurePr, startMerge } from "../../app/service.ts";
+import { AUTO_MERGE, ensurePr, type MergeStartPrep, prepareMergeStart, startMerge } from "../../app/service.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
 // Input typed off the model data envelope (`PrFinalizeIn` in convergence-loop.bpmn) — ADR 0040.
@@ -76,22 +77,31 @@ const handler: AppJobHandler<In> = async (job, app) => {
     (await app.data.table("pull_requests", "pr_key").get(prKey)) as
       | { merge_requested?: number | null; process_key?: string | null }
       | undefined;
-  const ownerKey = (await readPolicyRow())?.process_key ?? null;
+  const preRow = await readPolicyRow();
+  const ownerKey = preRow?.process_key ?? null;
+  const mergeInput = { repo, number: prNumber, url: prUrl, prKey, round };
+  // The merge start's GitHub/world reads run BEFORE any lock (issue #1366) — only when a merge is
+  // plausibly requested; the authoritative policy re-read stays inside the locks below.
+  const prePolicy = preRow?.merge_requested != null ? preRow.merge_requested === 1 : autoMerge === true || (autoMerge == null && convergeOnly !== true);
+  let prep: MergeStartPrep | undefined;
+  let prepFailed = false;
+  if (AUTO_MERGE && prePolicy) {
+    try {
+      prep = await prepareMergeStart(app.data, app.engine, mergeInput);
+    } catch (err) {
+      prepFailed = true;
+      app.log.error(`finalize: could not prepare merge-loop for ${prKey}; leaving PR converged`, { err: String(err) });
+    }
+  }
   const handoff = async (): Promise<string> => {
     const prRow = await readPolicyRow();
     const mergeRequested =
       prRow?.merge_requested != null
         ? prRow.merge_requested === 1
         : autoMerge === true || (autoMerge == null && convergeOnly !== true);
-    if (!(AUTO_MERGE && mergeRequested)) return "converged";
+    if (!(AUTO_MERGE && mergeRequested) || prepFailed) return "converged";
     try {
-      const { mergeProcessKey } = await startMerge(app.data, app.engine, {
-        repo,
-        number: prNumber,
-        url: prUrl,
-        prKey,
-        round,
-      });
+      const { mergeProcessKey } = await startMerge(app.data, app.engine, mergeInput, prep);
       // `startMerge` can resolve without throwing yet with a null key (mirroring the engine's
       // nullable `processInstanceKey`). Only park the PR in the merge-stage `waiting_deps` status
       // when merge-loop is actually running — otherwise leave it terminal as `converged` so a
@@ -105,7 +115,9 @@ const handler: AppJobHandler<In> = async (job, app) => {
     }
     return "converged";
   };
-  const status = ownerKey != null ? await withMergePolicyLock(ownerKey, handoff) : await handoff();
+  // Lock ORDER (issue #1366): the repo mutex BEFORE the owner's policy lock — the order `submitPr`'s
+  // adoption takes them in — so a concurrent adoption and finalization can never deadlock.
+  const status = await withRepoLock(repo, () => (ownerKey != null ? withMergePolicyLock(ownerKey, handoff) : handoff()));
 
   // Converged bookkeeping is recorded in both modes; `outcome`/`converged_at` capture the review
   // result. In auto-merge mode (when merge-loop started) the *status* moves into the merge stage

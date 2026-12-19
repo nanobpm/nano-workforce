@@ -224,10 +224,11 @@ import { pollRepoLocks } from "./repoLockReconciler.ts";
 import {
   parkPrRunSharedHold,
   reacquireParkedPrRunLock,
-  rebindRepoLocks,
   rebindRepoLocksIn,
   releaseGraphRunLocksConfirmed,
   releasePrRunLock,
+  restoreLockRows,
+  snapshotLockRowsIn,
   sweepStrandedGraphLocks,
   wakeLockWaiter,
   withLockFence,
@@ -2129,6 +2130,7 @@ async function submitPrCritical(
   // instance.
   let reopened = false;
   let rebound = false;
+  let lockSnapshot: Awaited<ReturnType<typeof snapshotLockRowsIn>> | null = null;
   // Snapshot BEFORE the reopen write — the row object may be a live reference the update mutates.
   const prior = existing
     ? {
@@ -2264,6 +2266,9 @@ async function submitPrCritical(
           // `table.update` runs on the same synchronous SQLite handle, so inside this tx it commits (or rolls
           // back) together with the rebind.
           await serialTx(data.open(), async (q) => {
+            // Snapshot the rows the rebind moves, so a failed handoff restores each lock to its ORIGINAL
+            // identity (issue #1366) instead of rekeying every PR-keyed hold onto the old process key.
+            if (priorKey) lockSnapshot = await snapshotLockRowsIn(q, [priorKey, parsed.prKey]);
             await table.update(parsed.prKey, reopenRow);
             if (priorKey) await rebindRepoLocksIn(q, priorKey, parsed.prKey, processKey ?? null);
           });
@@ -2328,9 +2333,9 @@ async function submitPrCritical(
           }
           // The restored row carries the OLD process key again, so the lock must follow it back —
           // left PR-keyed on a terminal row, the next poll would release the old owner's lock.
-          if (rebound && prior?.process_key) {
+          if (rebound && lockSnapshot) {
             try {
-              await rebindRepoLocks(data, parsed.prKey, String(prior.process_key), String(prior.process_key));
+              await restoreLockRows(data, lockSnapshot);
             } catch (rebindErr) {
               console.warn(`[submit] ${parsed.prKey} rollback-rebind failed: ${rebindErr}`);
             }
@@ -2352,11 +2357,21 @@ async function submitPrCritical(
 /** Start the merge-loop for a converged PR (called by the `pr.finalize` worker when AUTO_MERGE
  * is on). Carries the same PR identity + the converged round so the merge stage can escalate
  * with a round number. Idempotent-ish: the caller only invokes this once per convergence. */
-export async function startMerge(
-  data: DataLayer,
-  engine: EngineClient,
-  pr: { repo: string; number: number; url: string; prKey: string; round: number },
-) {
+export type MergeStartInput = { repo: string; number: number; url: string; prKey: string; round: number };
+
+/** The merge-loop start, prepared OUTSIDE every lock (issue #1366): the GitHub head read and the
+ *  row/world reads are unbounded I/O that must never run under the repo mutex. */
+export interface MergeStartPrep {
+  pr: MergeStartInput;
+  /** Create the merge-loop instance from the prepared seed — invoked UNDER the repo mutex. */
+  create: () => Promise<{ processInstanceKey?: string | null }>;
+}
+
+export async function startMerge(data: DataLayer, engine: EngineClient, pr: MergeStartInput, prep?: MergeStartPrep) {
+  return commitMergeStart(data, engine, prep ?? (await prepareMergeStart(data, engine, pr)));
+}
+
+export async function prepareMergeStart(data: DataLayer, engine: EngineClient, pr: MergeStartInput): Promise<MergeStartPrep> {
   // Issue #1369: check `prKey` when the merge loop starts — every merge-loop wait correlates on it,
   // so a null/blank key would only surface later as a persist NOT NULL or a correlation incident.
   // Fail fast here with an error that names the run, before any persist or correlation.
@@ -2421,9 +2436,12 @@ export async function startMerge(
   // (issue #325, Slice 5/5) on the fleet advertising `durable-resume` — otherwise null, so the merge
   // agents redrive from scratch (graceful degradation).
   const worldSha = await worldRestoreSha(data, pr.prKey);
-  const { processInstanceKey } = await engine.createInstance({
-    processDefinitionId: MERGE_PROCESS_ID,
-    variables: {
+  return {
+    pr,
+    create: () =>
+      engine.createInstance({
+        processDefinitionId: MERGE_PROCESS_ID,
+        variables: {
       repo: pr.repo,
       prNumber: pr.number,
       prUrl: pr.url,
@@ -2478,8 +2496,19 @@ export async function startMerge(
       // passed as `branch.create` (5th arg) so the harness commits/pushes to the PR head branch
       // instead of cutting a `nano/agent-work/*` fallback (jwulf/c8ctl-plugin-nano#231); see submitPr.
       ...repoEnvelopeVars(pr.repo, headRef, baseRef, worldSha, headRef, cloneRepo),
-    },
-  });
+        },
+      }),
+  };
+}
+
+/** Create the merge-loop instance and hand the PR's ownership (and lock binding) to it. The repo mutex
+ *  is held across the instance creation, the ownership transaction AND the rollback (issue #1366): the
+ *  lock reconciler can never release the old owner's exclusive hold and grant a waiter while the
+ *  successor is being created, only to have the rebind then skip the released row. */
+async function commitMergeStart(data: DataLayer, engine: EngineClient, prep: MergeStartPrep) {
+  const pr = prep.pr;
+  return withRepoLock(pr.repo, async () => {
+  const { processInstanceKey } = await prep.create();
   if (processInstanceKey != null) {
     // A repo lock keyed by the convergence loop's process key would become unresolvable once the key
     // is re-pointed at the merge loop: rebind it to the stable PR identity first (#1319).
@@ -2489,9 +2518,9 @@ export async function startMerge(
       // The rebind and the owner update commit in ONE transaction under the repo mutex (PR #1331
       // review): reconciliation (which decides each repo under the same mutex) can never observe the
       // successor-bound hold with the old, terminated owner still on the PR row.
-      await withRepoLock(pr.repo, () =>
-        serialTx(data.open(), async (q) => {
-      const prior = (await prs(data).get(pr.prKey))?.process_key;
+      await serialTx(data.open(), async (q) => {
+      const priorRow = await prs(data).get(pr.prKey);
+      const prior = priorRow?.process_key;
       if (prior) await rebindRepoLocksIn(q, String(prior), pr.prKey, String(processInstanceKey));
       await prs(data).update(pr.prKey, {
         process_key: String(processInstanceKey),
@@ -2500,12 +2529,11 @@ export async function startMerge(
         // merge stage of `/status` never pays an engine read either. A DURABLE operator hold (issue #1140:
         // `merge_requested = 0` carried across an internal reconverge handoff) survives this restart —
         // only an explicit operator `autoMerge=true` resubmit releases it.
-        merge_requested: existing?.merge_requested === 0 ? 0 : 1,
+        merge_requested: priorRow?.merge_requested === 0 ? 0 : 1,
         merge_human_approval: 0,
         updated_at: now(),
       });
-        }),
-      );
+      });
     } catch (err) {
       try {
         await engine.cancelInstance({ processInstanceKey: String(processInstanceKey) });
@@ -2516,6 +2544,7 @@ export async function startMerge(
     }
   }
   return { prKey: pr.prKey, mergeProcessKey: processInstanceKey };
+  });
 }
 
 /** The effective merge policy for a PR run, surfaced on every `/status` row (issue #916). */

@@ -103,7 +103,7 @@ test("legacy: in-flight runs without a lock row are implicit shared holders that
   assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#2", mode: "exclusive" })).granted, false);
   await releaseRepoLock(data, engine, { repo: REPO, runKey: "o/r#3" });
   assertEquals(statusOf(raw, "o/r#2"), "waiting_lock");
-  raw.exec(`UPDATE feature_runs SET status = 'opened' WHERE feature_key = 'o/r#legacy'`);
+  raw.exec(`UPDATE feature_runs SET status = 'opened', engine_completed_at = 't' WHERE feature_key = 'o/r#legacy'`);
   raw.exec(`UPDATE pull_requests SET status = 'merged' WHERE pr_key = 'o/r#40'`);
   assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#2", mode: "exclusive" })).granted, true);
 });
