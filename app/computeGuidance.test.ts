@@ -5,7 +5,7 @@ import { test } from "node:test";
 import type { SqliteDb } from "@nanobpm/urban";
 import { assertEquals } from "#test-assert";
 import { applyMigrationSet, readMigrationSetFromDisk } from "../test/migrations.ts";
-import { computeGuidance, deriveComputeGuidance, GUIDANCE_CAVEAT, MIN_MEASURED, parseGuidanceRepo, PROFILE_VERSION } from "./computeGuidance.ts";
+import { computeGuidance, deriveComputeGuidance, GUIDANCE_CAVEAT, MIN_MEASURED, parseGuidanceRepo, PROFILE_VERSION, sameRepo } from "./computeGuidance.ts";
 import type { ComputeCollection, ComputeRow } from "./computeUsage.ts";
 
 const NOW = Date.parse("2026-12-20T12:00:00.000Z");
@@ -179,4 +179,20 @@ test("the group cap never discards an eligible comparison or its groups", () => 
   assertEquals(g.comparisons.length, 1);
   assertEquals(g.groups.length, 64);
   assertEquals(g.groups.filter((x) => x.family === "verification").length, 2);
+});
+
+test("coverage eligibility is unrounded: 320,003 / 400,004 (rounds to 0.8) stays low-coverage", () => {
+  const ws = [...rows(320_003, { cpuS: 10 }), ...rows(80_001, { cpuS: 0, measurementState: "absent", cpuUs: null })];
+  const g = derive([...ws, ...rows(20, { cpuS: 2, scope: "targeted" })]);
+  const w = g.groups.find((x) => x.scope === "workspace");
+  assertEquals(w?.coverage, 0.8);
+  assertEquals(w?.reason, "low-coverage");
+  assertEquals(g.comparisons, []);
+});
+
+test("repository identity is compared case-insensitively", () => {
+  assertEquals(sameRepo("Acme/App", "acme/app"), true);
+  assertEquals(sameRepo("acme/app", "ACME/APP"), true);
+  assertEquals(sameRepo("acme/app", "acme/other"), false);
+  assertEquals(sameRepo(null, "acme/app"), false);
 });

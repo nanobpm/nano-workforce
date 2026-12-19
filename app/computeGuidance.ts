@@ -61,6 +61,11 @@ export function parseGuidanceRepo(raw: string | null | undefined): string | null
   return REPO_RE.test(v) && !v.includes("..") ? v : null;
 }
 
+/** Repository identities are case-insensitive on GitHub: `Acme/App` and `acme/app` are one repo. */
+export function sameRepo(a: string | null | undefined, b: string | null | undefined): boolean {
+  return typeof a === "string" && typeof b === "string" && a.toLowerCase() === b.toLowerCase();
+}
+
 const FAMILIES: ReadonlySet<string> = new Set(COMMAND_FAMILIES);
 const KINDS: ReadonlySet<string> = new Set(COMMAND_KINDS);
 const SCOPES: ReadonlySet<string> = new Set(COMMAND_SCOPES);
@@ -83,7 +88,9 @@ function groupOf(family: string, kind: string, scope: string, rows: readonly Com
   const medHalfUs = medianHalfUs(measured.map((r) => r.cpuUs ?? 0));
   const med = medHalfUs === null ? null : medHalfUs / 2;
   const rss = measured.flatMap((r) => (r.maxRssBytes === null ? [] : [r.maxRssBytes]));
-  const reason: GroupReason = measured.length < MIN_MEASURED ? "sparse" : (coverage ?? 0) < MIN_COVERAGE ? "low-coverage" : "ok";
+  // Eligibility uses the UNROUNDED ratio; `coverage` is rounded for display only (r6 could lift
+  // 0.7999995 to 0.8 and admit a below-threshold group).
+  const reason: GroupReason = measured.length < MIN_MEASURED ? "sparse" : measured.length < MIN_COVERAGE * rows.length ? "low-coverage" : "ok";
   const group: ProfileGroup = {
     family,
     kind,
@@ -220,6 +227,6 @@ export function deriveComputeGuidance(input: { repo: string; rows: readonly Comp
 export function computeGuidance(db: SqliteDb, opts: { repo: string; nowMs: number }): ComputeGuidance {
   const from = new Date(opts.nowMs - PROFILE_WINDOW_DAYS * 24 * 3_600_000).toISOString();
   const to = new Date(opts.nowMs).toISOString();
-  const rows = computeRows(db, from, to).filter((r) => r.repo === opts.repo);
+  const rows = computeRows(db, from, to).filter((r) => sameRepo(r.repo, opts.repo));
   return deriveComputeGuidance({ repo: opts.repo, rows, collection: computeCollection(db, opts.nowMs), from, to, nowMs: opts.nowMs });
 }
