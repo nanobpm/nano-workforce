@@ -437,3 +437,28 @@ test("PR #1363: an agent → converge connector handoff keeps the shared lock he
     assertEquals(rowOf(app, "excl")?.state, "queued", "an exclusive request cannot start during the handoff");
   });
 });
+
+test("issue #1494: a null snapshot read is inconclusive — the sweep retains the owner's step locks", async () => {
+  await withApp(async (app) => {
+    await app.engine.registerWorker("senior:feature", async () => ({ status: "done" }));
+    const run = await runDeliveryGraph(app.engine, oneStep(), { repository: REPO, baseBranch: "main", runKey: "null-snap-run" });
+    assert(run.ok, JSON.stringify(run));
+    await app.engine.drain();
+    const stepKey = agentStepLockRunKey(run.handle.runKey, "n0");
+    await app.db.open().exec(`UPDATE repo_locks SET state = 'held' WHERE run_key = ?`, [stepKey]);
+    await deliveryGraphRuns(app.db).insert({ ...graphRow(run.handle.runKey, String(run.handle.processInstanceKey)) });
+    // Model the tracking VIEW's cached TERMINATED edge (no mismatch flag set yet).
+    await app.db.open().exec(`DROP VIEW IF EXISTS delivery_graph_runs__tracking`, []);
+    await app.db.open().exec(`CREATE VIEW delivery_graph_runs__tracking AS SELECT *, 'abandoned' AS derived_status FROM delivery_graph_runs`, []);
+    // The instance read returns NO snapshot (non-throwing): ownership cannot be confirmed this pass.
+    const blind = new Proxy(app.engine, {
+      get: (t, p) => {
+        if (p === "searchProcessInstances") return async () => [];
+        const v = Reflect.get(t, p, t);
+        return typeof v === "function" ? v.bind(t) : v;
+      },
+    });
+    await pollDeliveryGraphPhase(app.db, blind);
+    assertEquals(rowOf(app, stepKey)?.state, "held", "an inconclusive (null-snapshot) owner keeps its lock");
+  });
+});

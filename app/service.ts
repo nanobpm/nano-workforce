@@ -8137,6 +8137,9 @@ export async function pollDeliveryGraphPhase(
         engine.searchElementInstanceWaitStates({ processInstanceKey: processKey, waitStateType: "USER_TASK" }),
       ]);
       const state = snapshots.find((s) => String(s.processInstanceKey) === processKey)?.state ?? null;
+      // A null snapshot read is inconclusive too: the active-element check was skipped, so the sweep
+      // must retain this owner's locks rather than trust a cached terminal edge (issue #1494 review).
+      if (state === null) inconclusive.add(run.run_key);
       const activeElements = await activeElementIdsOf(engine, processKey, state);
       if (activeElements.length > 0) {
         console.error(`[poller] delivery graph ${run.run_key}: engine reports ${state} for ${processKey} but ${activeElements.length} element(s) are still ACTIVE (${activeElements.join(", ")}) — holding the run running`);
