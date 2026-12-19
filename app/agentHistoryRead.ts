@@ -57,8 +57,11 @@ export interface PagedReadOptions<T> {
   budget: ReadBudget;
   /** Resume from a prior partial read's `resumeAfter`. */
   startAfter?: string;
-  /** Keys already held by the caller (skipped and not charged). */
-  seen?: ReadonlySet<string>;
+  /** Keys already held by the caller. With `keep-first` they are skipped and not charged. With
+   *  `replace` a newer copy of a held key IS returned (so a resumed read never loses a
+   *  PENDING → COMMITTED update): pass a Map of the held values to charge only the size delta,
+   *  or a Set to charge the newer copy in full. */
+  seen?: ReadonlySet<string> | ReadonlyMap<string, T>;
   /** On a repeated key: keep the first copy (default) or replace it with the newer one (e.g. a record
    *  that moved PENDING → COMMITTED between pages). `keep-first` duplicates are never charged; a `replace` in `item` charge mode
    *  charges the size delta (new − old), stopping with `budget` when the growth no longer fits. */
@@ -84,7 +87,9 @@ export async function readPaged<T>(opts: PagedReadOptions<T>): Promise<PagedRead
   const { budget, key } = opts;
   const sizeOf = opts.sizeOf ?? jsonBytes;
   const byKey = new Map<string, T>();
-  const seen = opts.seen ?? new Set<string>();
+  const seen: ReadonlySet<string> | ReadonlyMap<string, T> = opts.seen ?? new Set<string>();
+  // Prior copies of held keys a `replace` may supersede (only known when the caller passed a Map).
+  const priorOf = (k: string): T | undefined => (seen instanceof Map ? seen.get(k) : undefined);
   let after = opts.startAfter;
   // Every cursor visited so far: a repeat anywhere (A → B → A), not just a self-loop, ends the read.
   const visited = new Set<string>(after === undefined ? [] : [after]);
@@ -128,11 +133,11 @@ export async function readPaged<T>(opts: PagedReadOptions<T>): Promise<PagedRead
       if (verdict === "stop") stopAfterPage = true;
       if (verdict !== "keep") continue;
       const k = key(item);
-      if (seen.has(k)) continue;
-      if (byKey.has(k)) {
+      const held = seen.has(k);
+      if (held || byKey.has(k)) {
         if (opts.onDuplicate !== "replace") continue;
         if (!pageMode) {
-          const prev = byKey.get(k);
+          const prev = byKey.has(k) ? byKey.get(k) : priorOf(k);
           const delta = sizeOf(item) - (prev === undefined ? 0 : sizeOf(prev));
           if (delta > budget.remainingBytes) {
             budget.remainingBytes = 0;
@@ -180,7 +185,7 @@ export function readAgentHistory(
     statuses?: readonly AgentHistoryCommitStatus[];
     pageSize?: number;
     startAfter?: string;
-    seen?: ReadonlySet<string>;
+    seen?: ReadonlySet<string> | ReadonlyMap<string, AgentHistoryRecord>;
     onDuplicate?: "keep-first" | "replace";
     captureErrors?: boolean;
   },

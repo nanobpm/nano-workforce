@@ -124,6 +124,28 @@ test("replace charges the size delta: a larger replacement past the byte budget 
   assertEquals(fits.bytes, largeSize);
 });
 
+test("resume with replace: a held key's newer copy is returned, charged by delta (Map) or in full (Set)", async () => {
+  const small = it("a", undefined, "PENDING");
+  const large = { ...it("a", undefined, "COMMITTED"), ts: "x".repeat(500) };
+  const pages = [[small], [large]];
+  const smallSize = Buffer.byteLength(JSON.stringify(small), "utf8");
+  const largeSize = Buffer.byteLength(JSON.stringify(large), "utf8");
+  const tight = readBudget({ bytes: smallSize + 10 });
+  const first = await readPaged({ fetchPage: scripted(pages).fetchPage, key: (x) => x.id, budget: tight, onDuplicate: "replace" });
+  assertEquals(first.stop, "budget");
+  const resumeAfter = first.resumeAfter ?? undefined;
+  const held = new Map(first.items.map((x) => [x.id, x]));
+  const resumed = await readPaged({ fetchPage: scripted(pages).fetchPage, key: (x) => x.id, budget: readBudget({ bytes: largeSize }), onDuplicate: "replace", ...(resumeAfter === undefined ? {} : { startAfter: resumeAfter }), seen: held });
+  assertEquals(resumed.stop, "complete");
+  assertEquals(resumed.items[0]?.status, "COMMITTED");
+  assertEquals(resumed.bytes, largeSize - smallSize);
+  const viaSet = await readPaged({ fetchPage: scripted(pages).fetchPage, key: (x) => x.id, budget: readBudget({ bytes: largeSize }), onDuplicate: "replace", ...(resumeAfter === undefined ? {} : { startAfter: resumeAfter }), seen: new Set(held.keys()) });
+  assertEquals(viaSet.items[0]?.status, "COMMITTED");
+  assertEquals(viaSet.bytes, largeSize);
+  const keepFirst = await readPaged({ fetchPage: scripted(pages).fetchPage, key: (x) => x.id, budget: big(), ...(resumeAfter === undefined ? {} : { startAfter: resumeAfter }), seen: held });
+  assertEquals(keepFirst.items.length, 0);
+});
+
 test("classify stop ends the read after the current page", async () => {
   const src = scripted([[it("a"), it("x"), it("b")], [it("c")]]);
   const r = await readPaged({ fetchPage: src.fetchPage, key: (x) => x.id, budget: big(), classify: (x) => (x.id === "x" ? "stop" : "keep") });
