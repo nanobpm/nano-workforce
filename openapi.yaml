@@ -10264,6 +10264,18 @@ paths:
                             - skip
                         note:
                           type: string
+                    - title: issue-open-after-delivery
+                      type: object
+                      required:
+                        - resolution
+                      properties:
+                        resolution:
+                          type: string
+                          enum:
+                            - close
+                            - remaining
+                        note:
+                          type: string
                     - title: lock-drain-escalation
                       type: object
                       required:
