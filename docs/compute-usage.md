@@ -75,6 +75,36 @@ recovered. To re-collect, delete the `compute_collect_state` row and the
 with no double counting. Backfill is bounded by the same per-pass budgets, so it catches up over
 several passes. `lag_ms` and `runs_pending` show its progress.
 
+## Reading it: `/compute` and `d8ctl nwf compute`
+
+`app/computeUsage.ts` is the one read of the projection (issue #1557). It never scans the engine
+or reads transcript text. The Velocity Compute Usage panel and these operations share it:
+
+| Command | Operation | Owner |
+| --- | --- | --- |
+| `d8ctl nwf compute summary` | `getComputeSummary` — totals, measurement counts, coverage, status split, hourly series, collection health | #1557 |
+| `d8ctl nwf compute breakdown --by=<dim>` | `getComputeBreakdown` — one row per value, `unknown` kept | #1557 |
+| `d8ctl nwf compute status` | `getComputeStatus` — lag, truncation, errors, completeness | #1557 |
+| `d8ctl nwf compute agent` / `delivery` | `getComputeAgent` / `getComputeDelivery` | reserved for #1558 |
+| `d8ctl nwf compute executions` | `listComputeExecutions` | reserved for #1560 |
+| `d8ctl nwf compute guidance` | `getComputeGuidance` | reserved for #1561 |
+| `d8ctl nwf compute cohorts` | `getComputeCohortReport` | reserved for #1563 |
+
+Reserved operations answer 501 until their owner implements them. All take `since=24h|7d|30d|90d`
+(window `[from, to)`) and the filters `family`, `kind`, `scope`, `agent` (agent task element),
+`stage` (process definition), `status`, `repo`, `model` and `worker`. The projection does not
+record repo, model or worker yet, so every call is `unknown` there and a breakdown by them reports
+`available: false`.
+
+Semantics:
+
+- Counters sum only measured calls. When nothing in scope was measured they are `null`, not 0.
+- CPU (user + system) adds up. RSS is a per-command OS peak: only its max and P95 (nearest rank)
+  are reported, never a sum, and it is not concurrent fleet memory.
+- Coverage is measured calls over eligible calls. Collection health (`collection` / `status`) is
+  reported separately: lag, budget truncation, partial runs, errors and `complete`.
+- Superseded (DISCARDED) attempts count. A status change updates the one row per history item.
+
 ## Verification
 
 Synthetic, wire-shaped fixtures in `app/computeCollect.test.ts` cover duplicate reads, restarts,

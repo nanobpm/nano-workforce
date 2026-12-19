@@ -1560,6 +1560,160 @@ components:
         breakdown: { $ref: "#/components/schemas/GithubUsageBreakdown" }
         topSpenders: { type: array, items: { $ref: "#/components/schemas/GithubUsageKeyTotal" } }
         alerts: { type: array, items: { $ref: "#/components/schemas/GithubUsageAlert" } }
+    ComputeWindow:
+      type: string
+      description: A compute range (issue 1557). Shared by every /compute read.
+      enum: ["24h", "7d", "30d", "90d"]
+    ComputeFilterValue:
+      type: string
+      description: A compute filter value — a fixed label or `unknown` (issue 1557). Shared by every /compute read.
+      minLength: 1
+      maxLength: 200
+      pattern: "^[A-Za-z0-9._:/@-]+$"
+    ComputeCommitStatus:
+      type: string
+      description: The Agent History commit status of a call. Superseded (DISCARDED) attempts still count.
+      enum: [COMMITTED, PENDING, DISCARDED]
+    ComputeDimension:
+      type: string
+      description: A compute breakdown dimension (issue 1557).
+      enum: [command, family, kind, scope, agent, stage, status, repo, model, worker]
+    ComputeMeasurementCounts:
+      type: object
+      description: Calls by measurement state. Only `measured` calls carry counters; the rest are unmeasured, never zero.
+      required: [measured, absent, unknownVersion, malformed]
+      properties:
+        measured: { type: integer }
+        absent: { type: integer }
+        unknownVersion: { type: integer }
+        malformed: { type: integer }
+    ComputeCoverage:
+      type: object
+      description: Measurement coverage — measured calls over eligible foreground Bash calls (null when none). Distinct from collection completeness.
+      required: [eligible, measured, ratio]
+      properties:
+        eligible: { type: integer }
+        measured: { type: integer }
+        ratio: { type: [number, "null"] }
+    ComputeStatusSplit:
+      type: object
+      description: Calls and CPU seconds by commit status.
+      required: [status, calls, measuredCalls, cpuSeconds]
+      properties:
+        status: { $ref: "#/components/schemas/ComputeCommitStatus" }
+        calls: { type: integer }
+        measuredCalls: { type: integer }
+        cpuSeconds: { type: [number, "null"] }
+    ComputeTotals:
+      type: object
+      description: Compute totals over measured calls (null when nothing was measured). CPU is user+system and additive; RSS is per-command OS max RSS, not concurrent fleet memory.
+      required: [calls, measuredCalls, cpuSeconds, wallSeconds, cpuSecondsPerCall, wallSecondsPerCall, maxRssBytes, p95RssBytes]
+      properties:
+        calls: { type: integer }
+        measuredCalls: { type: integer }
+        cpuSeconds: { type: [number, "null"] }
+        wallSeconds: { type: [number, "null"] }
+        cpuSecondsPerCall: { type: [number, "null"] }
+        wallSecondsPerCall: { type: [number, "null"] }
+        maxRssBytes: { type: [integer, "null"] }
+        p95RssBytes: { type: [integer, "null"] }
+    ComputePoint:
+      type: object
+      description: One hour of the compute series (start of the hour, UTC).
+      required: [t, calls, measuredCalls, cpuSeconds, wallSeconds, maxRssBytes]
+      properties:
+        t: { type: string }
+        calls: { type: integer }
+        measuredCalls: { type: integer }
+        cpuSeconds: { type: [number, "null"] }
+        wallSeconds: { type: [number, "null"] }
+        maxRssBytes: { type: [integer, "null"] }
+    ComputeCollectionStatus:
+      type: object
+      description: Compute collection health (issue 1557) — lag, truncation, errors and completeness, kept apart from measurement coverage.
+      required: [enabled, lastPassAt, lastCompleteAt, lagMs, partial, budgetExhausted, lastError, runsTracked, runsPending, runsPartial, runsWithErrors, complete]
+      properties:
+        enabled: { type: boolean }
+        lastPassAt: { type: [string, "null"] }
+        lastCompleteAt: { type: [string, "null"] }
+        lagMs: { type: [integer, "null"] }
+        partial: { type: boolean }
+        budgetExhausted: { type: boolean }
+        lastError: { type: [string, "null"] }
+        runsTracked: { type: integer }
+        runsPending: { type: integer }
+        runsPartial: { type: integer }
+        runsWithErrors: { type: integer }
+        complete: { type: boolean, description: "The last pass read everything it discovered with no error, truncation or partial run." }
+    ComputeFilters:
+      type: object
+      description: The filters applied to a compute read (absent = not filtered).
+      properties:
+        family: { type: string }
+        kind: { type: string }
+        scope: { type: string }
+        agent: { type: string }
+        stage: { type: string }
+        status: { type: string }
+        repo: { type: string }
+        model: { type: string }
+        worker: { type: string }
+    ComputeSummary:
+      type: object
+      description: Foreground Bash compute usage over a range (issue 1557) — the ONE read the Velocity panel and d8ctl share.
+      required: [since, from, to, filters, totals, measurement, coverage, statuses, series, collection]
+      properties:
+        since: { $ref: "#/components/schemas/ComputeWindow" }
+        from: { type: string }
+        to: { type: string }
+        filters: { $ref: "#/components/schemas/ComputeFilters" }
+        totals: { $ref: "#/components/schemas/ComputeTotals" }
+        measurement: { $ref: "#/components/schemas/ComputeMeasurementCounts" }
+        coverage: { $ref: "#/components/schemas/ComputeCoverage" }
+        statuses: { type: array, items: { $ref: "#/components/schemas/ComputeStatusSplit" } }
+        series: { type: array, items: { $ref: "#/components/schemas/ComputePoint" } }
+        collection: { $ref: "#/components/schemas/ComputeCollectionStatus" }
+    ComputeBreakdownRow:
+      type: object
+      required: [key, totals, measurement, coverage]
+      properties:
+        key: { type: string }
+        totals: { $ref: "#/components/schemas/ComputeTotals" }
+        measurement: { $ref: "#/components/schemas/ComputeMeasurementCounts" }
+        coverage: { $ref: "#/components/schemas/ComputeCoverage" }
+    ComputeBreakdown:
+      type: object
+      description: Compute usage grouped by one dimension (issue 1557), CPU descending; `unknown` is its own row.
+      required: [since, from, to, by, available, filters, rows, truncated]
+      properties:
+        since: { $ref: "#/components/schemas/ComputeWindow" }
+        from: { type: string }
+        to: { type: string }
+        by: { $ref: "#/components/schemas/ComputeDimension" }
+        available: { type: boolean, description: "False when the projection does not record this dimension (every call is `unknown`)." }
+        filters: { $ref: "#/components/schemas/ComputeFilters" }
+        rows: { type: array, items: { $ref: "#/components/schemas/ComputeBreakdownRow" } }
+        truncated: { type: boolean, description: "More groups exist than `limit`." }
+    ComputeAgentReport:
+      type: object
+      description: "reserved for #1558"
+      properties: {}
+    ComputeDeliveryReport:
+      type: object
+      description: "reserved for #1558"
+      properties: {}
+    ComputeExecutionPage:
+      type: object
+      description: "reserved for #1560"
+      properties: {}
+    ComputeGuidanceReport:
+      type: object
+      description: "reserved for #1561"
+      properties: {}
+    ComputeCohortReport:
+      type: object
+      description: "reserved for #1563"
+      properties: {}
     GithubAgentCallBatch:
       type: object
       description: A batch of agent GitHub-call records from the supervisor's gh broker (issue 1345, wire contract githubUsage.agentCalls in app/contracts.ts). Records are validated one by one — a bad record is rejected without breaking the batch, so `records` items are loosely typed here.
@@ -6797,6 +6951,415 @@ paths:
                 $ref: "#/components/schemas/GithubUsageSummary"
         "400":
           description: Unknown range.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "401":
+          description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+  # ── /compute (epic 1551, Compute Usage) ─────────────────────────────────────────────────────
+  # RESERVATION MAP — every /compute operation of the epic is pre-declared here (wave-0 scaffold,
+  # issue 1557) so parallel slices fill in their OWN entry in place and never append a new block:
+  #   getComputeSummary       /compute/summary              → issue 1557 (implemented)
+  #   getComputeBreakdown     /compute/breakdown            → issue 1557 (implemented)
+  #   getComputeStatus        /compute/status               → issue 1557 (implemented)
+  #   getComputeAgent         /compute/agents/{agent}       → issue 1558 (reserved, 501)
+  #   getComputeDelivery      /compute/deliveries/{delivery} → issue 1558 (reserved, 501)
+  #   listComputeExecutions   /compute/executions           → issue 1560 (reserved, 501)
+  #   getComputeGuidance      /compute/guidance             → issue 1561 (reserved, 501)
+  #   getComputeCohortReport  /compute/cohorts              → issue 1563 (reserved, 501)
+  # Shared schemas: ComputeWindow, ComputeFilterValue, ComputeCommitStatus, ComputeMeasurementCounts,
+  # ComputeCoverage, ComputeTotals, ComputeCollectionStatus. Shared read module: app/computeUsage.ts.
+  # Each handler lives in its own operations/<operationId>.ts; d8ctl `nwf compute <word>` is the x-cli
+  # projection of each. Guard: operations/computeReservation.test.ts.
+  /compute/summary:
+    get:
+      operationId: getComputeSummary
+      tags: [compute]
+      x-cli:
+        command: [compute, summary]
+      summary: Foreground Bash compute usage over a range (issue 1557) — CPU and command wall seconds, per-call cost, max and P95 per-command OS max RSS, status splits, counters by measurement state, measurement coverage, an hourly series and collection health. Unmeasured calls are never counted as zero. Reads the compute projection only (no engine scan).
+      security:
+        - hookSecret: []
+        - {}
+      parameters:
+        - name: since
+          in: query
+          required: false
+          schema: { $ref: "#/components/schemas/ComputeWindow" }
+          description: "The range (default 24h)."
+        - name: family
+          in: query
+          required: false
+          example: "cargo"
+          schema: { $ref: "#/components/schemas/ComputeFilterValue" }
+          description: "Only this command family (a fixed classifier enum, or `unknown`)."
+        - name: kind
+          in: query
+          required: false
+          example: "test"
+          schema: { $ref: "#/components/schemas/ComputeFilterValue" }
+          description: "Only this command kind (a fixed classifier enum, or `unknown`)."
+        - name: scope
+          in: query
+          required: false
+          example: "workspace"
+          schema: { $ref: "#/components/schemas/ComputeFilterValue" }
+          description: "Only this command scope (workspace/package/targeted/unknown)."
+        - name: agent
+          in: query
+          required: false
+          example: "implement-task"
+          schema: { $ref: "#/components/schemas/ComputeFilterValue" }
+          description: "Only this agent (the agent task element id, or `unknown`)."
+        - name: stage
+          in: query
+          required: false
+          example: "feature"
+          schema: { $ref: "#/components/schemas/ComputeFilterValue" }
+          description: "Only this workflow stage (the process definition id, or `unknown`)."
+        - name: status
+          in: query
+          required: false
+          schema: { $ref: "#/components/schemas/ComputeCommitStatus" }
+          description: "Only this history commit status."
+        - name: repo
+          in: query
+          required: false
+          example: "unknown"
+          schema: { $ref: "#/components/schemas/ComputeFilterValue" }
+          description: "Only this repository (not yet recorded by the projection — every call is `unknown`)."
+        - name: model
+          in: query
+          required: false
+          example: "unknown"
+          schema: { $ref: "#/components/schemas/ComputeFilterValue" }
+          description: "Only this model (not yet recorded by the projection — every call is `unknown`)."
+        - name: worker
+          in: query
+          required: false
+          example: "unknown"
+          schema: { $ref: "#/components/schemas/ComputeFilterValue" }
+          description: "Only this worker host (not yet recorded by the projection — every call is `unknown`)."
+      responses:
+        "200":
+          description: The compute summary.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ComputeSummary"
+        "400":
+          description: Unknown range or invalid filter.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "401":
+          description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+  /compute/breakdown:
+    get:
+      operationId: getComputeBreakdown
+      tags: [compute]
+      x-cli:
+        command: [compute, breakdown]
+        audience: operator
+      # x-mcp exclusion: operator-audience compute read; agents use getComputeSummary.
+      x-mcp:
+        exclude: true
+      summary: Foreground Bash compute usage over a range grouped by one dimension (issue 1557) — command, family, kind, scope, agent, stage, status, repo, model or worker. Unknown values are kept as their own `unknown` row; a dimension the projection does not record reports `available=false`.
+      security:
+        - hookSecret: []
+        - {}
+      parameters:
+        - name: by
+          in: query
+          required: true
+          schema: { $ref: "#/components/schemas/ComputeDimension" }
+          description: "The dimension to group by."
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 500 }
+          description: "At most this many rows, by CPU descending (default 50)."
+        - name: since
+          in: query
+          required: false
+          schema: { $ref: "#/components/schemas/ComputeWindow" }
+          description: "The range (default 24h)."
+        - name: family
+          in: query
+          required: false
+          example: "cargo"
+          schema: { $ref: "#/components/schemas/ComputeFilterValue" }
+          description: "Only this command family (a fixed classifier enum, or `unknown`)."
+        - name: kind
+          in: query
+          required: false
+          example: "test"
+          schema: { $ref: "#/components/schemas/ComputeFilterValue" }
+          description: "Only this command kind (a fixed classifier enum, or `unknown`)."
+        - name: scope
+          in: query
+          required: false
+          example: "workspace"
+          schema: { $ref: "#/components/schemas/ComputeFilterValue" }
+          description: "Only this command scope (workspace/package/targeted/unknown)."
+        - name: agent
+          in: query
+          required: false
+          example: "implement-task"
+          schema: { $ref: "#/components/schemas/ComputeFilterValue" }
+          description: "Only this agent (the agent task element id, or `unknown`)."
+        - name: stage
+          in: query
+          required: false
+          example: "feature"
+          schema: { $ref: "#/components/schemas/ComputeFilterValue" }
+          description: "Only this workflow stage (the process definition id, or `unknown`)."
+        - name: status
+          in: query
+          required: false
+          schema: { $ref: "#/components/schemas/ComputeCommitStatus" }
+          description: "Only this history commit status."
+        - name: repo
+          in: query
+          required: false
+          example: "unknown"
+          schema: { $ref: "#/components/schemas/ComputeFilterValue" }
+          description: "Only this repository (not yet recorded by the projection — every call is `unknown`)."
+        - name: model
+          in: query
+          required: false
+          example: "unknown"
+          schema: { $ref: "#/components/schemas/ComputeFilterValue" }
+          description: "Only this model (not yet recorded by the projection — every call is `unknown`)."
+        - name: worker
+          in: query
+          required: false
+          example: "unknown"
+          schema: { $ref: "#/components/schemas/ComputeFilterValue" }
+          description: "Only this worker host (not yet recorded by the projection — every call is `unknown`)."
+      responses:
+        "200":
+          description: The compute breakdown.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ComputeBreakdown"
+        "400":
+          description: Unknown range or invalid filter.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "401":
+          description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+  /compute/status:
+    get:
+      operationId: getComputeStatus
+      tags: [compute]
+      x-cli:
+        command: [compute, status]
+        audience: operator
+      # x-mcp exclusion: operator-audience compute read; agents use getComputeSummary.
+      x-mcp:
+        exclude: true
+      summary: Compute collection health (issue 1557) — enabled, last pass, lag, truncation (budget exhausted / partial runs), errors and completeness. Distinct from measurement coverage.
+      security:
+        - hookSecret: []
+        - {}
+      responses:
+        "200":
+          description: The collection status.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ComputeCollectionStatus"
+        "401":
+          description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+  /compute/agents/{agent}:
+    get:
+      operationId: getComputeAgent
+      tags: [compute]
+      x-cli:
+        command: [compute, agent]
+        audience: operator
+      # x-mcp exclusion: reserved for issue 1558; returns 501 until implemented.
+      x-mcp:
+        exclude: true
+      summary: Per-agent compute read (reserved for issue 1558). Returns 501 until implemented.
+      security:
+        - hookSecret: []
+        - {}
+      parameters:
+        - name: agent
+          in: path
+          required: true
+          schema: { type: string }
+          description: "The agent."
+      responses:
+        "200":
+          description: Reserved for issue 1558.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ComputeAgentReport"
+        "501":
+          description: Not implemented yet — this operation is reserved for its owning sub-issue.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "401":
+          description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+  /compute/deliveries/{delivery}:
+    get:
+      operationId: getComputeDelivery
+      tags: [compute]
+      x-cli:
+        command: [compute, delivery]
+        audience: operator
+      # x-mcp exclusion: reserved for issue 1558; returns 501 until implemented.
+      x-mcp:
+        exclude: true
+      summary: Per-delivery compute read (reserved for issue 1558). Returns 501 until implemented.
+      security:
+        - hookSecret: []
+        - {}
+      parameters:
+        - name: delivery
+          in: path
+          required: true
+          schema: { type: string }
+          description: "The delivery."
+      responses:
+        "200":
+          description: Reserved for issue 1558.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ComputeDeliveryReport"
+        "501":
+          description: Not implemented yet — this operation is reserved for its owning sub-issue.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "401":
+          description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+  /compute/executions:
+    get:
+      operationId: listComputeExecutions
+      tags: [compute]
+      x-cli:
+        command: [compute, executions]
+        audience: operator
+      # x-mcp exclusion: reserved for issue 1560; returns 501 until implemented.
+      x-mcp:
+        exclude: true
+      summary: Expensive executions with links to Agent History (reserved for issue 1560). Returns 501 until implemented.
+      security:
+        - hookSecret: []
+        - {}
+      responses:
+        "200":
+          description: Reserved for issue 1560.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ComputeExecutionPage"
+        "501":
+          description: Not implemented yet — this operation is reserved for its owning sub-issue.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "401":
+          description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+  /compute/guidance:
+    get:
+      operationId: getComputeGuidance
+      tags: [compute]
+      x-cli:
+        command: [compute, guidance]
+        audience: operator
+      # x-mcp exclusion: reserved for issue 1561; returns 501 until implemented.
+      x-mcp:
+        exclude: true
+      summary: Repository command cost profiles for advisory guidance (reserved for issue 1561). Returns 501 until implemented.
+      security:
+        - hookSecret: []
+        - {}
+      responses:
+        "200":
+          description: Reserved for issue 1561.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ComputeGuidanceReport"
+        "501":
+          description: Not implemented yet — this operation is reserved for its owning sub-issue.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "401":
+          description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+  /compute/cohorts:
+    get:
+      operationId: getComputeCohortReport
+      tags: [compute]
+      x-cli:
+        command: [compute, cohorts]
+        audience: operator
+      # x-mcp exclusion: reserved for issue 1563; returns 501 until implemented.
+      x-mcp:
+        exclude: true
+      summary: Guidance cohort comparison report (reserved for issue 1563). Returns 501 until implemented.
+      security:
+        - hookSecret: []
+        - {}
+      responses:
+        "200":
+          description: Reserved for issue 1563.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ComputeCohortReport"
+        "501":
+          description: Not implemented yet — this operation is reserved for its owning sub-issue.
           content:
             application/json:
               schema:
