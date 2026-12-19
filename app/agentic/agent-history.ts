@@ -41,6 +41,7 @@ import type {
   AgentInstance as WireAgentInstance,
   AgentInstanceList as WireAgentInstanceList,
 } from "../../nano-generated/api-io.d.ts";
+import { AGENT_HISTORY_COMMIT_STATUSES } from "../agentHistoryRead.ts";
 import { listEnvelope } from "../apiShape.ts";
 
 /**
@@ -79,6 +80,12 @@ export interface AgentHistoryQuery {
   readonly role?: AgentHistoryRecord["role"];
   readonly loopIteration?: number;
   readonly elementInstanceKey?: string;
+  /** Select ONE history item (e.g. a compute drill-down's command), reachable even past the first
+   *  engine page of a long history (issue #1560 review). */
+  readonly historyItemKey?: string;
+  /** With `historyItemKey`: also return this correlated item (a tool result's ASSISTANT call item, which
+   *  carries the command). Ignored without `historyItemKey`. */
+  readonly callHistoryItemKey?: string;
 }
 
 /** Drop an empty/blank string filter value (No Drift Surfaces — the presence rule the key selectors
@@ -271,7 +278,7 @@ export function cachedAgentHistoryReader(
     }
   };
   return (reader, agentInstanceKey, query = {}) =>
-    shared(reader, JSON.stringify([agentInstanceKey, query.role, query.loopIteration, query.elementInstanceKey]), () =>
+    shared(reader, JSON.stringify([agentInstanceKey, query.role, query.loopIteration, query.elementInstanceKey, query.historyItemKey, query.callHistoryItemKey]), () =>
       limited(() => readAgentHistory(reader, agentInstanceKey, query)),
     );
 }
@@ -307,6 +314,16 @@ export async function readAgentHistory(
     ...(query.role !== undefined ? { role: query.role } : {}),
     ...(query.loopIteration !== undefined ? { loopIteration: query.loopIteration } : {}),
     ...(present(query.elementInstanceKey) ? { elementInstanceKey: query.elementInstanceKey } : {}),
+    // An item-specific read covers every commit status: the engine's COMMITTED-only default would
+    // hide a linked PENDING/DISCARDED execution. Ordinary reads keep the default.
+    ...(present(query.historyItemKey)
+      ? {
+          historyItemKey:
+            present(query.callHistoryItemKey) && query.callHistoryItemKey !== query.historyItemKey
+              ? { $in: [query.historyItemKey, query.callHistoryItemKey] }
+              : query.historyItemKey,
+          commitStatus: { $in: [...AGENT_HISTORY_COMMIT_STATUSES] } }
+      : {}),
   };
 
   // allSettled, not all: a rejection must not return (and so release a concurrency slot) while the

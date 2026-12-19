@@ -166,6 +166,27 @@ test("readAgentHistory sorts by loopIteration then key, enriches with the owning
   assert.equal(out.instance?.metrics?.inputTokens, 1);
 });
 
+test("readAgentHistory forwards a historyItemKey selector so one item is reachable past the first page", async () => {
+  const reader = new FakeReader([], [record({ historyItemKey: "h-9" })]);
+  await readAgentHistory(reader, "ai-1", { historyItemKey: "h-9" });
+  // Item-specific reads span every commit status, so a PENDING/DISCARDED linked item is reachable.
+  assert.deepEqual(reader.historyFilter, {
+    historyItemKey: "h-9",
+    commitStatus: { $in: ["PENDING", "DISCARDED", "COMMITTED"] },
+  });
+  // The correlated call item (which carries the command) rides alongside the result item.
+  await readAgentHistory(reader, "ai-1", { historyItemKey: "h-9", callHistoryItemKey: "h-8" });
+  assert.deepEqual(reader.historyFilter, {
+    historyItemKey: { $in: ["h-9", "h-8"] },
+    commitStatus: { $in: ["PENDING", "DISCARDED", "COMMITTED"] },
+  });
+  // Without historyItemKey a call key alone never widens an ordinary read.
+  await readAgentHistory(reader, "ai-1", { callHistoryItemKey: "h-8" });
+  assert.deepEqual(reader.historyFilter, {});
+  await readAgentHistory(reader, "ai-1", { historyItemKey: "" });
+  assert.deepEqual(reader.historyFilter, {});
+});
+
 test("readAgentHistory read-as-absence: a blank key yields an empty history and no engine call", async () => {
   const reader = new FakeReader([instance({ agentInstanceKey: "x" })], [record({ historyItemKey: "h" })]);
   const out = await readAgentHistory(reader, "");

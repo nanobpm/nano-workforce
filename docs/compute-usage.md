@@ -94,6 +94,7 @@ engine or transcripts, and never returns raw commands, output or environment.
 | `getComputeSummary` | `GET /app/api/compute` | `d8ctl … compute summary` |
 | `getComputeBreakdown` | `GET /app/api/compute/breakdown?by=…` | `d8ctl … compute breakdown` |
 | `getComputeStatus` | `GET /app/api/compute/status` | `d8ctl … compute status` |
+| `listComputeExecutions` | `GET /app/api/compute/executions` | `d8ctl … compute executions` |
 
 - `since` is `24h`, `7d`, `30d` or `90d`; the window is `[now - since, now)`. The summary carries an
   hourly series over the whole window (empty hours are zero points).
@@ -110,3 +111,28 @@ engine or transcripts, and never returns raw commands, output or environment.
   `complete`.
 - Access control matches the other Velocity reads: when `NANO_PR_WEBHOOK_SECRET` is set, callers
   must send it in `x-hook-secret`.
+
+## Drilling down to executions (issue #1560)
+
+`listComputeExecutions` lists the individual commands behind an aggregate. It reads the same rows
+and accepts the same filters as the summary and breakdown, so a drill-down total always equals the
+aggregate it came from.
+
+- `order` is `cpu` (default), `wall` or `rss`, highest first. Unmeasured commands sort last with
+  `null` counters. Ties are broken by agent instance key, then history item key.
+- `limit` is 1–200 (default 50). Pass `page.endCursor` back as `cursor` for the next page. The cursor
+  pins the first page's window and its membership (rows collected after the first page are left
+  out), so pages do not shift as time passes and never skip or repeat a row.
+- `from` and `to` (together) pin an exact window; the span must equal `since`.
+- Invalid `since`, `order`, `limit`, `status` (must be `PENDING`, `COMMITTED`, `DISCARDED` or
+  `unknown`), `from`/`to` or `cursor` values (including a cursor whose window does not span
+  `since`) are rejected with 400.
+- Each execution carries workflow, agent and history identifiers, the classification enums and the
+  counters. It never carries the command, arguments or output.
+- `historyUrl` points at `getAgentInstanceHistory` for the execution's agent instance, selecting
+  its exact history item (`historyItemKey`), so it resolves however long the history is. That read applies its own access check, and transcript data is not copied
+  into the projection. History the engine has already expired reads as empty, while the projection
+  row stays listed.
+- Every breakdown group carries `executionsUrl`: the executions query for that row, pinned to the
+  breakdown's exact `from`/`to` window so it matches the aggregate when followed later. Velocity rows
+  link through it, then on to `historyUrl`.

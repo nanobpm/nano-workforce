@@ -1580,9 +1580,54 @@ components:
       allOf:
         - $ref: "#/components/schemas/ComputeMetrics"
         - type: object
-          required: [key]
+          required: [key, executionsUrl]
           properties:
             key: { type: string }
+            executionsUrl: { type: string, description: "Drill-down (issue 1560) — the listComputeExecutions query (app-relative) for the commands behind this row." }
+    ComputeExecution:
+      type: object
+      description: One foreground Bash command behind a compute aggregate (issue 1560). Identifiers, classification enums and counters only — never the command, arguments or output. Counters are null unless measured.
+      required: [agentInstanceKey, historyItemKey, jobKey, elementInstanceKey, processInstanceKey, rootProcessInstanceKey, producedAt, command, kind, scope, repo, model, agent, worker, stage, status, measurementState, cpuSeconds, wallSeconds, maxRssBytes, historyUrl]
+      properties:
+        agentInstanceKey: { type: string }
+        historyItemKey: { type: string }
+        jobKey: { type: string, nullable: true }
+        elementInstanceKey: { type: string, nullable: true }
+        processInstanceKey: { type: string, nullable: true }
+        rootProcessInstanceKey: { type: string, nullable: true }
+        producedAt: { type: string }
+        command: { type: string }
+        kind: { type: string }
+        scope: { type: string }
+        repo: { type: string }
+        model: { type: string }
+        agent: { type: string }
+        worker: { type: string }
+        stage: { type: string }
+        status: { type: string }
+        measurementState: { type: string }
+        cpuSeconds: { type: number, nullable: true }
+        wallSeconds: { type: number, nullable: true }
+        maxRssBytes: { type: number, nullable: true }
+        historyUrl: { type: string, description: "The authorized getAgentInstanceHistory read (app-relative) for this command's agent history. Expired history reads as empty." }
+    ComputeExecutions:
+      type: object
+      required: [items, page, since, from, to, filters, order, collection]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/ComputeExecution" } }
+        page:
+          type: object
+          required: [totalItems, limit, endCursor]
+          properties:
+            totalItems: { type: integer }
+            limit: { type: integer }
+            endCursor: { type: string, nullable: true, description: "Pass as `cursor` for the next page; null on the last page." }
+        since: { type: string, enum: ["24h", "7d", "30d", "90d"] }
+        from: { type: string }
+        to: { type: string }
+        filters: { type: object, additionalProperties: { type: string } }
+        order: { type: string, enum: [cpu, wall, rss] }
+        collection: { $ref: "#/components/schemas/ComputeCollection" }
     ComputePoint:
       type: object
       required: [t, commands, measured, cpuSeconds, wallSeconds, maxRssBytes]
@@ -7073,6 +7118,126 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorBody"
+  /compute/executions:
+    get:
+      operationId: listComputeExecutions
+      x-cli:
+        command: [compute, executions]
+      summary: The individual foreground Bash commands behind a compute aggregate (issue 1560) — ordered by CPU, wall time or max RSS (unmeasured last, ties by agent instance and history item), with stable cursor pagination over a pinned window (`page.endCursor` → `cursor`). Returns workflow/agent/history identifiers, classification and counters, never commands or output; each row links to the authorized agent-history read. Same filters as getComputeSummary.
+      security:
+        - hookSecret: []
+        - {}
+      parameters:
+        - name: since
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: ["24h", "7d", "30d", "90d"]
+          description: "The range (default 24h). Ignored for later pages: the cursor pins the window."
+        - name: from
+          in: query
+          required: false
+          schema: { type: string, format: date-time }
+          example: "2026-01-01T00:00:00.000Z"
+          description: "Pin the window start (with `to`; the span must equal `since`). Breakdown drill-down links carry the breakdown's exact window so the executions match the aggregate."
+        - name: to
+          in: query
+          required: false
+          schema: { type: string, format: date-time }
+          example: "2026-01-02T00:00:00.000Z"
+          description: "Pin the window end (exclusive; with `from`)."
+        - name: order
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [cpu, wall, rss]
+          description: "Sort by CPU, wall time or max RSS, highest first (default cpu)."
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 200 }
+          description: "Page size (default 50, at most 200)."
+        - name: cursor
+          in: query
+          required: false
+          schema: { type: string }
+          example: "eyJvIjoiY3B1In0"
+          description: "The page.endCursor of the previous page."
+        - name: command
+          in: query
+          required: false
+          schema: { type: string }
+          example: "npm"
+          description: "Only commands whose command is this value (`unknown` selects unattributed ones)."
+        - name: kind
+          in: query
+          required: false
+          schema: { type: string }
+          example: "test"
+          description: "Only commands whose kind is this value (`unknown` selects unattributed ones)."
+        - name: scope
+          in: query
+          required: false
+          schema: { type: string }
+          example: "workspace"
+          description: "Only commands whose scope is this value (`unknown` selects unattributed ones)."
+        - name: repo
+          in: query
+          required: false
+          schema: { type: string }
+          example: "owner/repo"
+          description: "Only commands whose repo is this value (`unknown` selects unattributed ones)."
+        - name: model
+          in: query
+          required: false
+          schema: { type: string }
+          example: "unknown"
+          description: "Only commands whose model is this value (`unknown` selects unattributed ones)."
+        - name: agent
+          in: query
+          required: false
+          schema: { type: string }
+          example: "senior:feature"
+          description: "Only commands whose agent is this value (`unknown` selects unattributed ones)."
+        - name: worker
+          in: query
+          required: false
+          schema: { type: string }
+          example: "worker-1"
+          description: "Only commands whose worker is this value (`unknown` selects unattributed ones)."
+        - name: stage
+          in: query
+          required: false
+          schema: { type: string }
+          example: "implement"
+          description: "Only commands whose stage is this value (`unknown` selects unattributed ones)."
+        - name: status
+          in: query
+          required: false
+          schema: { type: string }
+          example: "COMMITTED"
+          description: "Only commands whose status is this value (`unknown` selects unattributed ones)."
+      responses:
+        "200":
+          description: One page of executions.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ComputeExecutions"
+        "400":
+          description: Invalid range, order, limit, status or cursor.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "401":
+          description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
   /compute/status:
     get:
       operationId: getComputeStatus
@@ -7537,6 +7702,20 @@ paths:
           schema:
             type: string
           description: Only turns produced under this element instance.
+        - name: historyItemKey
+          in: query
+          example: "2251799813685260"
+          required: false
+          schema:
+            type: string
+          description: Only this one history item (e.g. the command a compute drill-down links to), reachable beyond the first engine page.
+        - name: callHistoryItemKey
+          in: query
+          example: "2251799813685259"
+          required: false
+          schema:
+            type: string
+          description: With historyItemKey, also return this correlated tool-call item (it carries the command).
       responses:
         "200":
           description: The agent instance's history (turns + metrics), possibly empty.

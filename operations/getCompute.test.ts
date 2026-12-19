@@ -7,6 +7,7 @@ import { assertEquals } from "#test-assert";
 import { applyMigrationSet, readMigrationSetFromDisk } from "../test/migrations.ts";
 import { noopLog } from "../test/log.ts";
 import breakdown from "./getComputeBreakdown.ts";
+import executions from "./listComputeExecutions.ts";
 import status from "./getComputeStatus.ts";
 import summary from "./getComputeSummary.ts";
 
@@ -46,6 +47,23 @@ test("compute doors require the shared secret when one is set", async () => {
       assertEquals(((await h(input({}) as never, a)) as Res).status, 401);
       assertEquals(((await h(input({}, { "x-hook-secret": "s3" }) as never, a)) as Res).status, 200);
     }
+  } finally {
+    delete process.env.NANO_PR_WEBHOOK_SECRET;
+  }
+});
+
+test("listComputeExecutions: 200 for valid input, 400 for invalid filters, 401 without the secret", async () => {
+  const a = app();
+  const ok = (await executions(input({ order: "wall", limit: "5", status: "DISCARDED" }) as never, a)) as Res;
+  assertEquals(ok.status, 200);
+  assertEquals([ok.body.order, ok.body.page], ["wall", { totalItems: 0, limit: 5, endCursor: null }]);
+  for (const bad of [{ order: "x" }, { limit: "500" }, { status: "nope" }, { cursor: "%%" }]) {
+    assertEquals(((await executions(input(bad) as never, a)) as Res).status, 400);
+  }
+  process.env.NANO_PR_WEBHOOK_SECRET = "s3";
+  try {
+    assertEquals(((await executions(input({}) as never, a)) as Res).status, 401);
+    assertEquals(((await executions(input({}, { "x-hook-secret": "s3" }) as never, a)) as Res).status, 200);
   } finally {
     delete process.env.NANO_PR_WEBHOOK_SECRET;
   }

@@ -121,7 +121,12 @@ export const FRAMEWORK_TOOL_PREFIX = "urban_debug_";
  * `getComputeBreakdown` and `getComputeStatus` (agent-visible via d8ctl, so not x-mcp excluded).
  * Read/orient doors stay exposed per the x-mcp convention. Deliberate, documented growth.
  */
-export const MCP_TOOL_COUNT_BUDGET = 71;
+/*
+ * RAISE PROVENANCE — 71 → 72 (issue 1560): the read-only compute drill-down door
+ * `listComputeExecutions` (agent-visible via d8ctl `compute executions`, so not x-mcp excluded).
+ * Read/orient doors stay exposed per the x-mcp convention. Deliberate, documented growth.
+ */
+export const MCP_TOOL_COUNT_BUDGET = 72;
 
 /**
  * Hard CEILING on the serialized byte size of the full `tools/list` payload (the schema bytes a
@@ -233,7 +238,12 @@ export const MCP_TOOL_COUNT_BUDGET = 71;
  * RAISE PROVENANCE — 105_000 → 107_500 (PR 1608): the three read-only compute-usage doors (see
  * MCP_TOOL_COUNT_BUDGET). Measured 106,716 bytes serialized. Deliberate, documented growth.
  */
-export const MCP_SURFACE_BYTES_BUDGET = 107_500;
+/*
+ * RAISE PROVENANCE — 107_500 → 108_500 (issue 1560): the read-only compute drill-down door
+ * `listComputeExecutions` (summary + input schema) plus the `callHistoryItemKey` history selector. Measured 107,916 bytes serialized by
+ * e2e/mcp-tractability.e2e.ts. Deliberate, documented growth.
+ */
+export const MCP_SURFACE_BYTES_BUDGET = 108_500;
 
 /**
  * The eagerly-loaded curated subset MUST stay materially smaller than the full surface — otherwise it
