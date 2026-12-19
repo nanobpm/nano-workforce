@@ -27,6 +27,7 @@ import type { MergeProtocol } from "./mergeProtocol.ts";
 import { parsePr } from "./prParse.ts";
 import { fetchPrSnapshot, type GraphqlPost, type PrRef, type PrSnapshot, PrSnapshotStore, type RefreshStats, refreshPrSnapshots } from "./prSnapshot.ts";
 import { normalizePrTitle } from "./prTitle.ts";
+import { listingIncomplete, type PrRunJob, type PrWorkflowRun, runsForChecks, selectTrialRuns, type TrialCheck, type TrialMergeResult, trialMergeFromPrRuns } from "./trialMerge.ts";
 
 /** A GitHub pull-request review, narrowed to the fields the poller needs. */
 export interface GhReview {
@@ -4577,7 +4578,7 @@ export async function fetchMergeGroupFailures(
   prNumber: number | string,
   since: string | null,
   token: string,
-): Promise<{ failures: { name: string; excerpt: string }[]; group: string } | null> {
+): Promise<{ failures: { name: string; excerpt: string; workflowId?: string }[]; group: string } | null> {
   const get = async (path: string, raw = false): Promise<string | null> => {
     if (await useGh()) return await runGh(["api", path], { site: "github.fetch-merge-group-failures", timeoutMs: 30_000 });
     if (!token) return null;
@@ -4593,12 +4594,12 @@ export async function fetchMergeGroupFailures(
   // AND `timed_out`: a group whose required check keeps timing out is an eviction too.
   const sinceMs = since === null ? Number.NEGATIVE_INFINITY : Date.parse(since);
   const createdQ = since !== null && Number.isFinite(sinceMs) ? `&created=${encodeURIComponent(`>=${new Date(sinceMs).toISOString()}`)}` : "";
-  const runs: { id?: number; head_branch?: string; created_at?: string; conclusion?: string | null }[] = [];
+  const runs: { id?: number; workflow_id?: number; head_branch?: string; created_at?: string; conclusion?: string | null }[] = [];
   for (let page = 1; page <= MERGE_GROUP_RUN_MAX_PAGES; page++) {
     const runsText = await get(`repos/${repo}/actions/runs?event=merge_group&status=completed&per_page=100&page=${page}${createdQ}`);
     if (runsText === null) return null;
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
-    const batch = (JSON.parse(runsText) as { workflow_runs?: { id?: number; head_branch?: string; created_at?: string; conclusion?: string | null }[] }).workflow_runs ?? [];
+    const batch = (JSON.parse(runsText) as { workflow_runs?: { id?: number; workflow_id?: number; head_branch?: string; created_at?: string; conclusion?: string | null }[] }).workflow_runs ?? [];
     runs.push(...batch);
     if (batch.length < 100) break;
   }
@@ -4615,7 +4616,7 @@ export async function fetchMergeGroupFailures(
   const chosen = own;
   const group = chosen[0].head_branch ?? "";
   // Every failed workflow run of that ONE merge-group commit (several workflows may run per group).
-  const failures: { name: string; excerpt: string }[] = [];
+  const failures: { name: string; excerpt: string; workflowId?: string }[] = [];
   for (const run of chosen.filter((r) => r.head_branch === group)) {
     const jobsText = await get(`repos/${repo}/actions/runs/${run.id}/jobs?per_page=100`);
     if (jobsText === null) continue;
@@ -4630,10 +4631,87 @@ export async function fetchMergeGroupFailures(
       } catch {
         // best-effort: the check name alone still drives the decision
       }
-      failures.push({ name: job.name, excerpt });
+      failures.push(typeof run.workflow_id === "number" ? { name: job.name, excerpt, workflowId: String(run.workflow_id) } : { name: job.name, excerpt });
     }
   }
   return { failures, group };
+}
+
+/** Issue #1474: the live trial-merge runner behind `EvictionPorts.trialMergeAlone` — reads this PR's
+ * own `pull_request` CI (GitHub's test merge of head ⊕ base) and decides via the pure
+ * {@link trialMergeFromPrRuns} whether `checks` pass on the head merged with the CURRENT base alone.
+ * Null when unreadable, when the PR head is no longer `expectedHead` (the head the eviction is
+ * recorded against — CI of a later push is no evidence about it), or when no run fresher than the
+ * base tip exists (no verdict). */
+export async function fetchTrialMergeAlone(
+  repo: string,
+  prNumber: number | string,
+  checks: readonly TrialCheck[],
+  expectedHead: string,
+  token: string,
+): Promise<TrialMergeResult | null> {
+  const get = async (path: string): Promise<unknown> => {
+    let text: string | null;
+    if (await useGh()) text = await runGh(["api", path], { site: "github.trial-merge-alone", timeoutMs: 30_000 });
+    else {
+      if (!token) return null;
+      const r = await githubFetch(`https://api.github.com/${path}`, {
+        site: "github.trial-merge-alone",
+        headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
+        signal: AbortSignal.timeout(30_000),
+      });
+      if (!r.ok) throw await githubHttpErrorFrom(r);
+      text = await r.text();
+    }
+    return text === null ? null : JSON.parse(text);
+  };
+  const rec = (v: unknown): Record<string, unknown> => (typeof v === "object" && v !== null ? Object.fromEntries(Object.entries(v)) : {});
+  const str = (v: unknown): string | null => (typeof v === "string" ? v : null);
+  const pr = rec(await get(`repos/${repo}/pulls/${prNumber}`));
+  const headSha = str(rec(pr.head).sha);
+  const baseRef = str(rec(pr.base).ref);
+  if (headSha === null || baseRef === null || headSha !== expectedHead) return null;
+  const mergeable = typeof pr.mergeable === "boolean" ? pr.mergeable : null;
+  // A conflict GitHub confirmed for the eviction's head is decisive on its own: attribute it before any
+  // CI read, so an unreadable/truncated CI listing can never leave a confirmed conflict unattributed.
+  if (mergeable === false) return "merge-conflict";
+  const baseSha = str(rec(pr.base).sha);
+  const tip = rec(await get(`repos/${repo}/commits/${encodeURIComponent(baseRef)}`));
+  const baseTipAt = str(rec(rec(tip.commit).committer).date);
+  // The PR's recorded base sha must still be the base branch tip, or no run can be current evidence.
+  const currentBase = baseSha !== null && str(tip.sha) === baseSha ? baseSha : null;
+  const runsBody = rec(await get(`repos/${repo}/actions/runs?event=pull_request&head_sha=${headSha}&per_page=100`));
+  // A truncated listing could omit a workflow's failing latest run: no verdict rather than a false clean.
+  if (listingIncomplete(runsBody, "workflow_runs")) return null;
+  const runs: PrWorkflowRun[] = (Array.isArray(runsBody.workflow_runs) ? runsBody.workflow_runs.map(rec) : []).map((r) => ({
+    id: String(r.id),
+    workflowId: String(r.workflow_id),
+    createdAt: str(r.created_at) ?? "",
+    status: str(r.status),
+    pullRequests: (Array.isArray(r.pull_requests) ? r.pull_requests.map(rec) : []).map((p) => ({
+      number: typeof p.number === "number" ? p.number : Number.NaN,
+      headSha: str(rec(p.head).sha),
+      baseSha: str(rec(p.base).sha),
+    })),
+  }));
+  const jobs: PrRunJob[] = [];
+  // Only the named checks' workflows are evidence: an unrelated unfinished run never withholds the verdict.
+  const selected = runsForChecks(selectTrialRuns(runs, Number(prNumber), headSha, currentBase), checks);
+  // A queued/unfinished latest run may list no jobs yet; its gates are undecided, not absent.
+  const incompleteRuns = selected.filter((r) => r.status !== "completed").length;
+  // Any unfinished run already withholds the verdict: don't spend per-run jobs reads (quota + up to
+  // 30s each on the self-scheduling poller) on an answer that cannot change.
+  if (incompleteRuns > 0) return null;
+  for (const run of selected) {
+    const body = rec(await get(`repos/${repo}/actions/runs/${run.id}/jobs?per_page=100`));
+    // Same class: a job past the first page could be a failing same-named gate.
+    if (listingIncomplete(body, "jobs")) return null;
+    for (const j of Array.isArray(body.jobs) ? body.jobs.map(rec) : []) {
+      const name = str(j.name);
+      if (name !== null) jobs.push({ name, workflowId: run.workflowId, status: str(j.status), conclusion: str(j.conclusion), runCreatedAt: run.createdAt });
+    }
+  }
+  return trialMergeFromPrRuns({ checks, mergeable, baseTipAt, jobs, incompleteRuns });
 }
 
 /** Pure: the error-bearing tail of a job log (timestamps stripped), at most `max` lines. Each
