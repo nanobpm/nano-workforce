@@ -24,6 +24,7 @@
 import type { DataLayer } from "@nanobpm/urban";
 import { markerScanSince, securityTermIn, withKeyLock } from "./autoAccept.ts";
 import { writeCloserLook } from "./closerLook.ts";
+import { DEFERRED_LABEL, DEFERRED_LABEL_COLOR, DEFERRED_LABEL_DESCRIPTION, recordDeferredFollowUp } from "./deferredFollowUp.ts";
 import { assessmentAcceptMarker, assessmentQuestion } from "./humanAssessment.ts";
 import { AUTO_ACCEPT_NOTE_MARKER } from "./operatorFeedback.ts";
 import { reviewHeadToken } from "./reviewWait.ts";
@@ -32,7 +33,6 @@ import { reviewHeadToken } from "./reviewWait.ts";
 export const CLOSER_LOOK_SEND_BACK_CAP = 2;
 
 /** The label every assessor-filed follow-up issue carries. */
-export const DEFERRED_FROM_REVIEW_LABEL = "deferred-from-review";
 
 /** Hidden marker on the assessor's acceptance comment (provenance, and per-(PR, head) dedupe). */
 export function assessorCommentMarker(prKey: string, head: string): string {
@@ -304,6 +304,8 @@ export function recordAssessment(
 
 /** The GitHub side effects the assessor needs (injectable for tests). */
 export interface AssessorGithub {
+  /** Create the deferred-follow-up label on demand (idempotent). */
+  ensureLabel(repo: string, label: { name: string; color: string; description: string }): Promise<void>;
   createIssue(repo: string, issue: { title: string; body: string; labels: string[] }): Promise<{ number: number; url: string }>;
   comment(repo: string, number: number, body: string): Promise<void>;
   /** A trusted-author issue filed at/after `since` whose body carries `marker`, else null. Must THROW
@@ -395,11 +397,24 @@ async function applyAssessmentExclusive(
     if (prior?.decision !== "accept") accepted(null, false);
     const since = markerScanSince(readAssessment(data, ctx.prKey, ctx.head)?.createdAt);
     const existing = await gh.findIssueByMarker(ctx.repo, assessorFollowUpMarker(ctx.prKey, ctx.head), since);
-    if (existing) followUpUrl = existing.url;
-    else {
-      const issue = assessorFollowUpIssue({ prKey: ctx.prKey, prUrl: `https://github.com/${ctx.repo}/pull/${ctx.prNumber}`, head: ctx.head, verdict: ctx.verdict, a });
-      followUpUrl = (await gh.createIssue(ctx.repo, { ...issue, labels: [DEFERRED_FROM_REVIEW_LABEL] })).url;
+    const prUrl = `https://github.com/${ctx.repo}/pull/${ctx.prNumber}`;
+    const issue = assessorFollowUpIssue({ prKey: ctx.prKey, prUrl, head: ctx.head, verdict: ctx.verdict, a });
+    let filed = existing;
+    if (!filed) {
+      await gh.ensureLabel(ctx.repo, { name: DEFERRED_LABEL, color: DEFERRED_LABEL_COLOR, description: DEFERRED_LABEL_DESCRIPTION });
+      filed = await gh.createIssue(ctx.repo, { ...issue, labels: [DEFERRED_LABEL] });
     }
+    followUpUrl = filed.url;
+    // Surface the follow-up on the Deferred page/badge now, not only at the next release-gate refresh.
+    recordDeferredFollowUp(data.source().db, {
+      repo: ctx.repo,
+      number: filed.number,
+      url: filed.url,
+      title: issue.title,
+      sourcePrUrl: prUrl,
+      sourceSha7: ctx.head.slice(0, 7),
+      filedAt: new Date().toISOString(),
+    });
     accepted(followUpUrl, false);
   }
   if (!(prior?.decision === "accept" && prior.commentPosted)) {

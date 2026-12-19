@@ -10,6 +10,7 @@ import type { DataLayer } from "@nanobpm/urban";
 import { bootPreMigrated } from "#test-boot";
 import { readCloserLook } from "./closerLook.ts";
 import { loadStewardGrants } from "./closerLookSteward.ts";
+import { DEFERRED_LABEL } from "./deferredFollowUp.ts";
 import { parseReviewHead } from "./reviewWait.ts";
 import {
   type AssessorGithub,
@@ -17,7 +18,6 @@ import {
   assessorGateStep,
   CLOSER_LOOK_SEND_BACK_CAP,
   countSendBacks,
-  DEFERRED_FROM_REVIEW_LABEL,
   decideOutcome,
   listAssessments,
   normaliseAssessment,
@@ -48,7 +48,11 @@ async function withData(fn: (data: DataLayer) => Promise<void>): Promise<void> {
 function fakeGithub(opts: { unreadable?: boolean } = {}) {
   const issues: Array<{ repo: string; title: string; body: string; labels: string[] }> = [];
   const comments: Array<{ repo: string; number: number; body: string }> = [];
+  const labels: string[] = [];
   const gh: AssessorGithub = {
+    ensureLabel: async (_repo, label) => {
+      labels.push(label.name);
+    },
     createIssue: async (repo, issue) => {
       issues.push({ repo, ...issue });
       return { number: 100 + issues.length, url: `https://github.com/${repo}/issues/${100 + issues.length}` };
@@ -66,7 +70,7 @@ function fakeGithub(opts: { unreadable?: boolean } = {}) {
       return comments.some((c) => c.repo === repo && c.number === number && c.body.includes(marker));
     },
   };
-  return { gh, issues, comments };
+  return { gh, issues, comments, labels };
 }
 
 const ctx = (head: string, raw: Parameters<typeof normaliseAssessment>[0]) => ({ prKey: PR, repo: "o/r", prNumber: 7, head, verdict: VERDICT, raw });
@@ -82,7 +86,7 @@ test("accept: files a deferred-from-review follow-up and posts a gate-readable a
     assertEquals(out.convergeBlocked, false);
     assertEquals(out.assessorDecision, "accept");
     assertEquals(issues.length, 1);
-    assertEquals(issues[0].labels, [DEFERRED_FROM_REVIEW_LABEL]);
+    assertEquals(issues[0].labels, [DEFERRED_LABEL]);
     assertEquals(issues[0].title, "perf: cache lookup");
     assertEquals(comments.length, 1);
     const body = comments[0].body;
@@ -101,6 +105,27 @@ test("accept: files a deferred-from-review follow-up and posts a gate-readable a
     await applyAssessment(data, gh, ctx(HEAD, { decision: "accept", category: "performance", reason: "Bounded cost; an optimisation." }));
     assertEquals(issues.length, 1);
     assertEquals(comments.length, 1);
+  });
+});
+
+test("accept: records the filed follow-up in the deferred_followups read model (Deferred page/badge)", async () => {
+  await withData(async (data) => {
+    const { gh, labels } = fakeGithub();
+    const raw = { decision: "accept", category: "performance", reason: "Bounded cost.", followUpTitle: "perf: cache lookup" } as const;
+    await applyAssessment(data, gh, ctx(HEAD, raw));
+    // A redelivery reuses the issue and must not add a second row.
+    await applyAssessment(data, gh, ctx(HEAD, raw));
+    assertEquals(labels, [DEFERRED_LABEL]);
+    const rows = data.source().db.all<Record<string, unknown>>("SELECT repo, issue_number, issue_url, title, source_pr_url, source_sha7 FROM deferred_followups_open", []);
+    assertEquals(rows.length, 1);
+    assertEquals({ ...rows[0] }, {
+      repo: "o/r",
+      issue_number: 101,
+      issue_url: "https://github.com/o/r/issues/101",
+      title: "perf: cache lookup",
+      source_pr_url: "https://github.com/o/r/pull/7",
+      source_sha7: HEAD.slice(0, 7),
+    });
   });
 });
 
@@ -282,6 +307,7 @@ test("apply: an accept whose reason names a security surface escalates and files
   await withData(async (data) => {
     let writes = 0;
     const gh: AssessorGithub = {
+      ensureLabel: async () => {},
       createIssue: async () => {
         writes++;
         return { number: 1, url: "https://example.com/i/1" };
