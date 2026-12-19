@@ -16,6 +16,7 @@ import {
   recordConflictObservation,
   splitIssueText,
 } from "./conflictHotspots.ts";
+import { serialTx } from "./serialTx.ts";
 import { parseMergeTreeConflicts, safeRef } from "./mergeTreeCheck.ts";
 
 const MIGRATION = fileURLToPath(new URL("../db/migrations/217_conflict_hotspots.sql", import.meta.url));
@@ -282,4 +283,43 @@ test("safeRef accepts every valid Git branch name and refuses unsafe ones (PR #1
   for (const ok of ["main", "release/1.2+hotfix", "rélease", "feat/a_b-c", "v1.0,x"]) assertEquals(safeRef(ok), true, ok);
   for (const bad of ["", "-x", "a..b", "a b", "a:b", "a~1", "a^", "a?", "a*", "a[", "a\\b", "a/", "a.", "a//b", ".a", "a/.b", "a.lock", "@", "a@{1}", "a\u0001"])
     assertEquals(safeRef(bad), false, JSON.stringify(bad));
+});
+
+test("hotspotIssueMarker is lossless: distinct paths never share a marker, and no path closes the comment", () => {
+  const a = hotspotIssueMarker("o/r", "src/a-->b.ts");
+  assertEquals(a === hotspotIssueMarker("o/r", "src/ab.ts"), false);
+  assertEquals(hotspotIssueMarker("o/r", "x.ts:y") === hotspotIssueMarker("o/r:x.ts", "y"), false);
+  assertEquals(a.slice(0, -3).includes("-->"), false);
+  assertEquals(a.endsWith(" -->"), true);
+});
+
+test("filing never ranks on a concurrent recording's uncommitted (later rolled-back) conflict rows", async () => {
+  const { data } = store();
+  await recordConflictObservation(data, { repo: "o/r", prNumber: 1, headSha: "h1", baseRef: "main" }, async () => ["hot.ts"], iso(1));
+  let release: () => void = () => {};
+  const gate = new Promise<void>((r) => {
+    release = r;
+  });
+  // A concurrent transaction writes a second conflict row, then rolls back.
+  const pending = serialTx(data.open(), async (t) => {
+    await t.exec("INSERT INTO merge_conflict_files (repo, pr_number, head_sha, file, observed_at) VALUES (?, ?, ?, ?, ?)", [
+      "o/r",
+      2,
+      "h2",
+      "hot.ts",
+      iso(1),
+    ]);
+    await gate;
+    throw new Error("rollback");
+  }).catch(() => null);
+  let calls = 0;
+  const create = async () => {
+    calls++;
+    return { number: 1, url: "https://github.com/o/r/issues/1" };
+  };
+  const filing = fileHotspotIssues(data, create, none, { nowMs: NOW, threshold: 2 });
+  release();
+  await pending;
+  assertEquals(await filing, []);
+  assertEquals(calls, 0);
 });
