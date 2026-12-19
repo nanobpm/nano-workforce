@@ -48,7 +48,7 @@ const PR_KEY = `${REPO}#${NUMBER}`;
 // clear statements run with SQLite's own atomicity (#1593 review) rather than a JS imitation of it.
 function waitsDb() {
   const db = new DatabaseSync(":memory:");
-  db.exec(readFileSync(new URL("../db/migrations/221_readiness_waits.sql", import.meta.url), "utf8"));
+  db.exec(readFileSync(new URL("../db/migrations/231_readiness_waits.sql", import.meta.url), "utf8"));
   return db;
 }
 
