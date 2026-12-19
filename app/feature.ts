@@ -174,20 +174,32 @@ export function readinessWaitLabel(
 ): string | null {
   if (!Array.isArray(probes) || probes.length === 0) return null;
   const knownPosition = typeof position === "number" && Number.isInteger(position) && position > 0 ? position : null;
-  const parts: string[] = [];
-  for (const [i, p] of probes.entries()) {
+  const shownOf = probes.map((p) => {
     const [raw] = blockedOnOf([p]) ?? [];
-    if (raw === undefined) continue;
+    if (raw === undefined) return null;
     const http = httpTargetForDisplay(p);
     const shown = http ?? displaySafeProbeTarget(p, raw);
-    // An http target shows only its origin and a redacted target shows nothing, so two such probes would
-    // read identically: name the probe by its 1-based position in the configured list (when known) and,
-    // for http, its expected status. A lone probe of unknown position omits the number rather than `#1`.
+    const detail = capabilityDetail(p) + checkNameDetail(p) + npmVersionDetail(p) + prConditionDetail(p) + issueConditionDetail(p);
+    return { http, shown, detail };
+  });
+  // Probes collide when their WHOLE rendered clause (target + details) is identical.
+  const counts = new Map<string, number>();
+  for (const v of shownOf) if (v) counts.set(v.shown + v.detail, (counts.get(v.shown + v.detail) ?? 0) + 1);
+  const parts: string[] = [];
+  for (const [i, p] of probes.entries()) {
+    const v = shownOf[i];
+    if (!v) continue;
+    const { http, shown, detail } = v;
+    // An http target shows only its origin and a redacted target shows nothing, and different probe kinds
+    // can share one display (an issue and an epic probe on `o/r#7`), so such probes would read identically:
+    // name the probe by its 1-based position in the configured list (when known) and, for http, its
+    // expected status. A lone blocker whose position the caller resolved is always numbered, since a
+    // sibling task may show the same label. A lone probe of unknown position omits the number.
     const pos = probes.length > 1 ? i + 1 : knownPosition;
-    const needsTags = http !== null || shown === "<redacted>";
+    const needsTags = http !== null || shown === "<redacted>" || (counts.get(shown + detail) ?? 0) > 1 || (probes.length === 1 && knownPosition !== null);
     const tags = needsTags ? [pos === null ? "" : `probe #${pos}`, httpStatusDetail(p)].filter((t) => t !== "") : [];
     const base = tags.length === 0 ? shown : `${shown} (${tags.join(", ")})`;
-    parts.push(base + capabilityDetail(p) + checkNameDetail(p) + npmVersionDetail(p) + prConditionDetail(p) + issueConditionDetail(p));
+    parts.push(base + detail);
   }
   if (parts.length === 0) return null;
   return mode === "configured" ? `configured prerequisites: ${parts.join(", ")}` : `waiting on ${parts.join(", ")}`;

@@ -2077,8 +2077,8 @@ test("readinessPreflightLabel: a pre-#1350 task (no escalatedProbe) reads its ow
   };
   const a = await readinessPreflightLabel(engine as never, "9", "1", async () => undefined, { elementInstanceKey: "ei-1" });
   const b = await readinessPreflightLabel(engine as never, "9", "2", async () => undefined, { elementInstanceKey: "ei-2" });
-  assertEquals(a, "waiting on o/r@main (check check-1)");
-  assertEquals(b, "waiting on o/r@main (check check-2)");
+  assertEquals(a, "waiting on o/r@main (probe #1) (check check-1)");
+  assertEquals(b, "waiting on o/r@main (probe #2) (check check-2)");
 });
 
 test("pollUserTasks: without a REST context a clipped probe is never re-read from the process-wide engine", async () => {

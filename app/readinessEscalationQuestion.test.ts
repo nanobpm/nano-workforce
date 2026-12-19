@@ -244,3 +244,13 @@ test("readinessWaitLabel: an issue URL shows as its canonical ref; a malformed p
   const u = readinessWaitLabel([{ kind: "issue", target: "https://github.com/tok:s3cr3t/r/issues/5" }]) ?? "";
   assert.equal(u.includes("s3cr3t"), false, u);
 });
+
+test("readinessWaitLabel: an issue and an epic probe on one issue are distinguished by position", () => {
+  const issue = { kind: "issue", target: "o/r#7" };
+  const epic = { kind: "epic", target: "o/r#7" };
+  const both = readinessWaitLabel([issue, epic]) ?? "";
+  assert.match(both, /probe #1/);
+  assert.match(both, /probe #2/);
+  assert.match(readinessWaitLabel([epic], "blocker", 2) ?? "", /o\/r#7 \(probe #2\)/);
+  assert.doesNotMatch(readinessWaitLabel([epic]) ?? "", /probe #/);
+});

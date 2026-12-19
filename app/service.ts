@@ -8869,9 +8869,8 @@ export async function readinessPreflightLabel(
     return pending;
   };
   const positionOf = async (probe: unknown): Promise<number | null> => {
-    // Only probes whose display omits their identity need it: http (origin only) and redacted targets.
-    const kind = typeof probe === "object" && probe !== null ? String(Reflect.get(probe, "kind") ?? "").trim() : "";
-    if (kind !== "http" && !(readinessWaitLabel([probe]) ?? "").includes("<redacted>")) return null;
+    // Every kind needs it: http shows only its origin, a redacted target nothing, and an issue and an epic
+    // probe on one issue share a label — while Acknowledge affects only this task's probe.
     // Bounded well inside the task's budget: a slow lookup omits the number rather than delaying the
     // known blocker past the task deadline (the question must still name it).
     let timer: ReturnType<typeof setTimeout> | undefined;
