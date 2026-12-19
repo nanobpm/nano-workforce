@@ -122,6 +122,7 @@ import {
 import { endAssessmentWaitRow, readinessWaitKeyFor, transitionWithReadinessWait } from "../../app/readinessWait.ts";
 import { ORPHANED_STATUS } from "../../app/reconcile.ts";
 import { isReviewMissingOrStale } from "../../app/reviewWait.ts";
+import { serialSection } from "../../app/serialTx.ts";
 import { parsePr, prsTracking } from "../../app/service.ts";
 import type { WorkerInputs, WorkerOutputs } from "../../nano-generated/worker-io.d.ts";
 import { type HeadReader, makeDefaultReadHead } from "../progress-check/worker.ts";
@@ -338,7 +339,10 @@ export function makeHandler(deps: {
     if (deps.closerLook) {
       const entryKey = typeof prKey === "string" && prKey !== "" ? prKey : `${ghRepo}#${ghNumber}`;
       const entryStore = deps.closerLook(app);
-      const entryState = entryStore.read(entryKey);
+      // Read inside `serialSection` (as progress-check does): no other handler's `serialTx` is open
+      // for its duration, so a concurrent same-job redelivery can never replay `assessmentPending` /
+      // `readinessWaitKey` from a park that has not committed yet (and may still roll back).
+      const entryState = await serialSection(async () => entryStore.read(entryKey));
       // REDELIVERY REPLAY FIRST (issue #1176 review): a redelivery of the job that persisted this
       // record replays its stored result BEFORE any GitHub read or early-return guard — otherwise a
       // push between delivery and redelivery returns `reviewStale` and leaves the record 'awaiting'.
@@ -465,7 +469,8 @@ export function makeHandler(deps: {
           // head/verdict arrives or the human's `nano-assessment: accept <sha>` clears it.
           const store = !accepted && deps.closerLook ? deps.closerLook(app) : null;
           const closerKey = typeof prKey === "string" && prKey !== "" ? prKey : `${ghRepo}#${ghNumber}`;
-          const closerState = store ? store.read(closerKey) : null;
+          // Committed-state read (serialSection): never dedupe against another handler's uncommitted park.
+          const closerState = store ? await serialSection(async () => store.read(closerKey)) : null;
           // REDELIVERY of the job that persisted the record was already replayed at entry (above).
           // OPT-IN AUTO-ACCEPT (issue #1133): once the run has had N rounds, a classifier decides whether
           // the residual verdict may be accepted (follow-up filed, `nano-assessment: accept` posted) or
