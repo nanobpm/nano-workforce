@@ -147,13 +147,14 @@ export function computeRows(db: SqliteDb, fromIso: string, toIso: string): Compu
               (SELECT p.repo FROM plans p WHERE p.process_key IN (u.root_process_instance_key, u.process_instance_key) LIMIT 1)
             ) AS repo,
             a.job_type AS agent,
-            CASE WHEN (SELECT COUNT(DISTINCT u2.activation_key) FROM compute_command_usage u2
-                        WHERE u2.job_key = u.job_key AND u2.activation_key IS NOT NULL) <= 1
+            CASE WHEN COALESCE(ac.n, 0) <= 1
                   AND (a.activated_at IS NULL OR julianday(u.produced_at) >= julianday(a.activated_at))
                  THEN a.worker END AS worker,
             u.element_id, u.commit_status, u.measurement_state, u.cpu_us, u.wall_us, u.max_rss_bytes
        FROM compute_command_usage u
        LEFT JOIN agent_job_attempts a ON a.job_key = u.job_key
+       LEFT JOIN (SELECT job_key, COUNT(DISTINCT activation_key) AS n FROM compute_command_usage
+                   WHERE activation_key IS NOT NULL GROUP BY job_key) ac ON ac.job_key = u.job_key
       WHERE u.produced_at >= ? AND u.produced_at < ?`,
     [canonicalProducedAt(fromIso) ?? fromIso, canonicalProducedAt(toIso) ?? toIso],
   );
