@@ -145,12 +145,12 @@ test("#1139 policy resolver: the journal/finalize writes never join (and roll ba
 test("#1139 every run entry point admits through the ONE policy resolver", () => {
   // start (HTTP + MCP), converge-only/convergence loop (HTTP + MCP), Adopt, and the follow-up starter.
   const doors: [string, RegExp][] = [
-    ["operations/startFeature.ts", /admitWithAutoAcceptPolicy\(/],
-    ["operations/startConvergenceLoop.ts", /admitWithAutoAcceptPolicy\(/],
-    ["app/mcpStart.ts", /admitWithAutoAcceptPolicy\([\s\S]*startFeature\(/],
-    ["app/mcpStart.ts", /admitWithAutoAcceptPolicy\([\s\S]*submitPr\(/],
+    ["operations/startFeature.ts", /admitWithAutoAcceptPolicy(Held)?\(/],
+    ["operations/startConvergenceLoop.ts", /admitWithAutoAcceptPolicy(Held)?\(/],
+    ["app/mcpStart.ts", /admitWithAutoAcceptPolicy(Held)?\([\s\S]*startFeature\(/],
+    ["app/mcpStart.ts", /admitWithAutoAcceptPolicy(Held)?\([\s\S]*submitPr\(/],
     ["app/service.ts", /admitWithAutoAcceptPolicyHeld\(/],
-    ["app/autoAccept.ts", /admitWithAutoAcceptPolicy\([\s\S]*startFeature\(data, engine, parsed, base, true/],
+    ["app/autoAccept.ts", /admitWithAutoAcceptPolicy(Held)?\([\s\S]*startFeature\(data, engine, parsed, base, converge/],
   ];
   for (const [file, re] of doors) assert(re.test(readFileSync(join(APP_ROOT, file), "utf8")), `${file} must admit via the policy resolver`);
   for (const file of ["operations/startFeature.ts", "operations/startConvergenceLoop.ts", "app/mcpStart.ts", "app/service.ts"]) {
@@ -270,6 +270,23 @@ test("#1139 applyAutoAccept: a job superseded DURING the follow-up marker lookup
     const out = await applyAutoAccept(data, gh, { ...ctx, stillCurrent: async () => current });
     assertEquals(out.category, "superseded");
     assertEquals(calls, { issues: 0, comments: 0 }, "no follow-up is filed for the superseded job");
+  });
+});
+
+test("#1139 applyAutoAccept: a COMPLETED acceptance replay is still fenced — a superseded delivery never re-authorises it (PR #1457 review)", async () => {
+  await withData(async (data) => {
+    await seedPr(data, 7, { status: "waiting_merge" });
+    const { gh, calls } = fakeGithub();
+    const ok = await applyAutoAccept(data, gh, { ...ctx, stillCurrent: async () => true });
+    assertEquals(ok.decision, "accept");
+    assertEquals(calls.comments, 1);
+    // A delayed delivery that has since lost ownership replays the completed row: superseded, no effects.
+    const stale = await applyAutoAccept(data, gh, { ...ctx, stillCurrent: async () => false });
+    assertEquals([stale.decision, stale.category], ["escalate", "superseded"]);
+    assertEquals(calls, { issues: 1, comments: 1 });
+    // The stored acceptance is preserved for a still-current delivery.
+    const again = await applyAutoAccept(data, gh, { ...ctx, stillCurrent: async () => true });
+    assertEquals(again.decision, "accept");
   });
 });
 

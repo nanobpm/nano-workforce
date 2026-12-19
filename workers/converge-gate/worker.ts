@@ -178,6 +178,9 @@ const defaultReadReview: ReviewReader = (repo, prNumber) =>
 // head those steps do. Fails OPEN to `null` (unreadable head → not-stale, per {@link isReviewStale}).
 const defaultReadHead: HeadReader = makeDefaultReadHead({ fetchPrHead, fetchBranchHead });
 
+/** The block reason for a gate delivery whose run lost ownership of the PR (PR #1457 review). */
+const SUPERSEDED_GATE_REASON = "this gate delivery was superseded (another run owns the PR, or its head moved) — the superseded run ends at persist-escalation.";
+
 const BLOCK_UNVERIFIABLE =
   "Convergence blocked: could not verify the PR's review comments against GitHub. A human must confirm every Copilot review thread is resolved and every suppressed advisory acknowledged before this PR converges (reply to resume the loop).";
 
@@ -416,6 +419,7 @@ export function makeHandler(deps: {
           let autoNote = "";
           let autoAccepted = false;
           let protocolUnreadable = false;
+          let lostOwnership = false;
           if (!accepted && deps.autoAccept) {
             try {
               const outcome = await deps.autoAccept(app, {
@@ -433,6 +437,7 @@ export function makeHandler(deps: {
                   (await readHeadSha(ghRepo, ghNumber).catch(() => null)) === headSha && (await ownsLive(closerKey)),
               });
               if (outcome?.protocolUnreadable === true) protocolUnreadable = true;
+              if (outcome?.category === "superseded") lostOwnership = true;
               if (outcome?.decision === "accept") autoAccepted = true;
               else if (outcome) autoNote = ` Auto-accept classifier: escalated (${outcome.category ?? "unknown"}) — ${outcome.reason}.`;
             } catch (err) {
@@ -440,6 +445,18 @@ export function makeHandler(deps: {
               if (classifyGithubError(err).transient) throw err;
               autoNote = ` Auto-accept could not run (${(err instanceof Error ? err.message : String(err)).slice(0, 300)}) — escalating.`;
             }
+          }
+          // A delivery that LOST run ownership terminates strictly (PR #1457 review): never the same-head
+          // dedupe park (which would return `assessmentPending` and bypass persist-escalation's
+          // cancellation fence) nor the assessor. It blocks, touches no closer-look record, and routes
+          // through persist-escalation, whose ownership fence ends the superseded instance.
+          if (lostOwnership) {
+            return {
+              convergeBlocked: true,
+              convergeBlockReason: `Convergence blocked: ${SUPERSEDED_GATE_REASON}`,
+              convergeAckOnly: false,
+              reviewStale: false,
+            };
           }
           // Dedupe AFTER auto-accept (issue #1176 review): a same-head pass must still retry a failed or
           // below-threshold auto-accept; only the HUMAN escalation is raised once per head.

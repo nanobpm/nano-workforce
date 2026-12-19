@@ -561,6 +561,13 @@ async function applyAutoAcceptExclusive(
   ctx: AutoAcceptContext,
 ): Promise<AutoAcceptClassification & { followUpUrl: string | null }> {
   const existing = readAutoAcceptDecision(data, ctx.prKey, ctx.head);
+  const superseded = async () => ctx.stillCurrent !== undefined && !(await ctx.stillCurrent().catch(() => false));
+  // A COMPLETED acceptance replay is still an authorisation (PR #1457 review): preserving the stored
+  // decision must never let a delivery that has lost run ownership (or whose head moved) clear the
+  // review block. Fence it exactly like the pending path below.
+  if (existing?.decision === "accept" && Number(existing.comment_posted) === 1 && (await superseded())) {
+    return { ...SUPERSEDED_AUTO_ACCEPT, followUpUrl: null };
+  }
   // Only a FULLY APPLIED acceptance (the `nano-assessment: accept` comment is on the PR) is final. A
   // PENDING one (recorded, but a crash/failure interrupted the follow-up or the comment) is re-classified
   // against the CURRENT inputs on redelivery: a check that went red, a new scope-in line, or a new
@@ -598,7 +605,6 @@ async function applyAutoAcceptExclusive(
     round,
     findings: ctx.findings,
   });
-  const superseded = async () => ctx.stillCurrent !== undefined && !(await ctx.stillCurrent().catch(() => false));
   if (row !== null && Number(row.comment_posted) !== 1 && (await superseded())) return { ...SUPERSEDED_AUTO_ACCEPT, followUpUrl: null };
   if (followUpUrl === null) {
     // Crash-idempotent: an issue filed by an earlier delivery whose DB update never landed carries the
