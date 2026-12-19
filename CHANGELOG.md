@@ -1,3 +1,27 @@
+## [0.293.0](https://github.com/nanobpm/nano-workforce/compare/v0.292.0...v0.293.0) (2026-12-19)
+
+### Features
+
+* **cockpit:** show command and session compute in Agent Instance History ([#1590](https://github.com/nanobpm/nano-workforce/issues/1590)) ([0ea5521](https://github.com/nanobpm/nano-workforce/commit/0ea5521a58744ff3d379e77722225e1b0fa21b1a)), closes [#1556](https://github.com/nanobpm/nano-workforce/issues/1556)
+
+## [0.292.0](https://github.com/nanobpm/nano-workforce/compare/v0.291.0...v0.292.0) (2026-12-19)
+
+### Features
+
+* **lock:** bound the convergence loop's repo-lock wait with drainTimeout ([#1587](https://github.com/nanobpm/nano-workforce/issues/1587)) ([79085a9](https://github.com/nanobpm/nano-workforce/commit/79085a9658256d7f9cce4e5e3c2892d135349476)), closes [#1318](https://github.com/nanobpm/nano-workforce/issues/1318)
+* **merge:** turn off automatic overlap ordering by default ([#1501](https://github.com/nanobpm/nano-workforce/issues/1501)) ([6d5a37a](https://github.com/nanobpm/nano-workforce/commit/6d5a37a7f261d84348339ad245e2c53dfa32a99f)), closes [#1496](https://github.com/nanobpm/nano-workforce/issues/1496)
+
+### Bug Fixes
+
+* **merge-queue:** wire a live trial-merge runner and bound queued without a queue entry ([#1541](https://github.com/nanobpm/nano-workforce/issues/1541)) ([3812b28](https://github.com/nanobpm/nano-workforce/commit/3812b281328706552835aa5f0da9e7e0c36c19d3)), closes [#1474](https://github.com/nanobpm/nano-workforce/issues/1474)
+* **merge:** produce a head CI run when required checks are absent on a non-draft PR ([#1480](https://github.com/nanobpm/nano-workforce/issues/1480)) ([98f4499](https://github.com/nanobpm/nano-workforce/commit/98f4499c6e6aeefa80aa4512726ea313e615c6ac)), closes [#1478](https://github.com/nanobpm/nano-workforce/issues/1478) [#1246](https://github.com/nanobpm/nano-workforce/issues/1246)
+
+## [0.291.0](https://github.com/nanobpm/nano-workforce/compare/v0.290.0...v0.291.0) (2026-12-19)
+
+### Features
+
+* **compute:** classify shell command family and scope without retaining arguments ([#1573](https://github.com/nanobpm/nano-workforce/issues/1573)) ([4347dfc](https://github.com/nanobpm/nano-workforce/commit/4347dfca44a98873abbc95f5619917966dde87ba)), closes [#1554](https://github.com/nanobpm/nano-workforce/issues/1554)
+
 ## [0.290.0](https://github.com/nanobpm/nano-workforce/compare/v0.289.0...v0.290.0) (2026-12-19)
 
 ### Features

@@ -337,6 +337,10 @@
       "handler": "workers/record-feature-abandoned/worker.ts"
     },
     {
+      "taskType": "pr.record-pr-abandoned",
+      "handler": "workers/record-pr-abandoned/worker.ts"
+    },
+    {
       "taskType": "pr.record-plan-abandoned",
       "handler": "workers/record-plan-abandoned/worker.ts"
     },
