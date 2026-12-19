@@ -7,7 +7,7 @@
 import type { AppJobHandler } from "@nanobpm/urban";
 import { closeDeliveredIssue, DeliveredIssueUnreadableError, decideSettle, issueOpenAfterDeliveryQuestion, noteRemainingScope, settleEscalationJobKey, settleRunStillOwns, splitDeliveredPrs } from "../../app/deliveredIssue.ts";
 import type { Rest } from "../../app/deliveryPrecheck.ts";
-import { recordFeatureEscalation } from "../../app/feature.ts";
+import { recordFeatureEscalation, withFeatureLaunchLock } from "../../app/feature.ts";
 import { githubRest } from "../../app/github.ts";
 import { classifyGithubError } from "../../app/githubTransient.ts";
 import type { WorkerInputs, WorkerOutputs } from "../../nano-generated/worker-io.d.ts";
@@ -21,6 +21,9 @@ export interface SettleDeps {
   /** Does the originating run incarnation still own the feature? A re-dispatched successor owns the
    *  remaining scope, so an automated (classifier) close is skipped once it lost ownership. */
   stillOwns: () => Promise<boolean>;
+  /** Serialises the ownership check AND the GitHub writes against `startFeature` re-seeding the feature
+   *  (the feature launch lock), so a successor cannot take over between the check and the close. */
+  serialize?: <T>(fn: () => Promise<T>) => Promise<T>;
 }
 
 /** The settle step over injected seams (unit-testable). */
@@ -28,6 +31,11 @@ export async function runDeliveredIssueSettle(
   deps: SettleDeps,
   v: { repo: string; issueNumber: number; deliveredPrs?: string | null; issueDeliveryComplete?: boolean | null; issueDeliveryReason?: string | null; issueOpenResolution?: string | null; issueOpenNote?: string | null },
 ): Promise<Out> {
+  const serialize = deps.serialize ?? (<T>(fn: () => Promise<T>) => fn());
+  return serialize(() => settleUnderLock(deps, v));
+}
+
+async function settleUnderLock(deps: SettleDeps, v: Parameters<typeof runDeliveredIssueSettle>[1]): Promise<Out> {
   const prUrls = splitDeliveredPrs(v.deliveredPrs);
   const action = decideSettle({ complete: v.issueDeliveryComplete, resolution: v.issueOpenResolution, note: v.issueOpenNote });
   // Only an AUTOMATED settlement is fenced on ownership: an operator's answer is a human decision on the
@@ -62,10 +70,10 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   const recordQuestion = (question: string) => recordFeatureEscalation(app.data, { featureKey: job.variables.featureKey, question, jobKey: settleEscalationJobKey(settleInstanceKey, String(job.jobKey)) });
   const runProcessKey = job.variables.runProcessKey ?? "";
   // An instance started before the incarnation was carried has no key to compare: treat it as owning.
-  const stillOwns = () => (runProcessKey ? settleRunStillOwns(app.data, job.variables.featureKey, runProcessKey) : Promise.resolve(true));
+  const stillOwns = () => (runProcessKey ? settleRunStillOwns(app.data, job.variables.featureKey, runProcessKey, settleInstanceKey) : Promise.resolve(true));
   let out: Out;
   try {
-    out = await runDeliveredIssueSettle({ rest, recordQuestion, stillOwns }, job.variables);
+    out = await runDeliveredIssueSettle({ rest, recordQuestion, stillOwns, serialize: (fn) => withFeatureLaunchLock(job.variables.featureKey.toLowerCase(), fn) }, job.variables);
   } catch (err) {
     // Transient: throw so the job retries. Permanent (e.g. no permission to close): hand the operator
     // the same decision, with the failure, instead of parking on an incident.

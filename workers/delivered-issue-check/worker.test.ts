@@ -7,7 +7,7 @@ import { runDeliveredIssueCheck } from "./worker.ts";
 const rest =
   (issueState: string, merged: boolean): Rest =>
   async (_m, path) =>
-    path.includes("/pulls/") ? { merged } : { state: issueState };
+    path.includes("/pulls/") ? (merged ? { merged, state: "closed", merged_at: "2026-01-01T00:00:00Z" } : { merged, state: "open", merged_at: null }) : { state: issueState };
 
 test("check worker: merged PR + open issue → issueOpenAfterDelivery with the PR url", async () => {
   assert.deepEqual(await runDeliveredIssueCheck(rest("open", true), { repo: "o/r", issueNumber: 7, prKey: "o/r#9" }), {

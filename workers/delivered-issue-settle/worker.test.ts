@@ -84,3 +84,35 @@ test("#1511 a lost GitHub transport during settlement (read, comment, close) is 
   }
   assert.equal(isRetryableSettleError(new Error("403 forbidden")), false);
 });
+
+test("settle: the ownership check and the GitHub writes run INSIDE the feature launch lock", async () => {
+  const { rest, calls } = fakeRest();
+  const trace: string[] = [];
+  let inside = false;
+  const serialize = async <T>(fn: () => Promise<T>): Promise<T> => {
+    inside = true;
+    try {
+      return await fn();
+    } finally {
+      inside = false;
+    }
+  };
+  const out = await runDeliveredIssueSettle(
+    {
+      rest: async (m, p, b) => {
+        trace.push(`${m}:${inside}`);
+        return rest(m, p, b);
+      },
+      recordQuestion: async () => {},
+      stillOwns: async () => {
+        trace.push(`owns:${inside}`);
+        return true;
+      },
+      serialize,
+    },
+    { ...base, issueDeliveryComplete: true },
+  );
+  assert.deepEqual(out, { issueSettled: true });
+  assert.ok(calls.length > 0);
+  assert.ok(trace.every((t) => t.endsWith(":true")), trace.join(","));
+});

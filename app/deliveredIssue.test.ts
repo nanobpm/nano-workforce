@@ -3,6 +3,7 @@ import { test } from "node:test";
 import {
   checkDeliveredIssue,
   claimIssueSettle,
+  settleRunStillOwns,
   installIssueSettle,
   issueSettleSubjects,
   listUnsettledMergedRuns,
@@ -40,14 +41,14 @@ function fakeRest(routes: Record<string, unknown>): { rest: Rest; calls: string[
 }
 
 test("check: open issue + every PR merged → open-after-delivery with the PR urls", async () => {
-  const { rest } = fakeRest({ "GET repos/o/r/issues/7": { state: "open" }, "GET repos/o/r/pulls/9": { merged: true } });
+  const { rest } = fakeRest({ "GET repos/o/r/issues/7": { state: "open" }, "GET repos/o/r/pulls/9": { merged: true, state: "closed", merged_at: "2026-01-01T00:00:00Z" } });
   assert.deepEqual(await checkDeliveredIssue(rest, "o/r", 7, ["o/r#9"]), { state: "open-after-delivery", prUrls: ["https://github.com/o/r/pull/9"] });
 });
 
 test("check: closed issue, unmerged PR, or no PR → nothing to settle", async () => {
-  const closed = fakeRest({ "GET repos/o/r/issues/7": { state: "closed" }, "GET repos/o/r/pulls/9": { merged: true } });
+  const closed = fakeRest({ "GET repos/o/r/issues/7": { state: "closed" }, "GET repos/o/r/pulls/9": { merged: true, state: "closed", merged_at: "2026-01-01T00:00:00Z" } });
   assert.equal((await checkDeliveredIssue(closed.rest, "o/r", 7, ["o/r#9"])).state, "none");
-  const unmerged = fakeRest({ "GET repos/o/r/issues/7": { state: "open" }, "GET repos/o/r/pulls/9": { merged: false, merged_at: null } });
+  const unmerged = fakeRest({ "GET repos/o/r/issues/7": { state: "open" }, "GET repos/o/r/pulls/9": { merged: false, merged_at: null, state: "open" } });
   assert.equal((await checkDeliveredIssue(unmerged.rest, "o/r", 7, ["o/r#9"])).state, "none");
   const none = fakeRest({});
   assert.equal((await checkDeliveredIssue(none.rest, "o/r", 7, [])).state, "none");
@@ -82,10 +83,21 @@ test("close: a LATER delivery (issue reopened, new PR) still records its own evi
 });
 
 test("check: an unreadable issue or PR response is retryable, never 'nothing to settle'", async () => {
-  const nullIssue = fakeRest({ "GET repos/o/r/issues/7": null, "GET repos/o/r/pulls/9": { merged: true } });
+  const nullIssue = fakeRest({ "GET repos/o/r/issues/7": null, "GET repos/o/r/pulls/9": { merged: true, state: "closed", merged_at: "2026-01-01T00:00:00Z" } });
   await assert.rejects(checkDeliveredIssue(nullIssue.rest, "o/r", 7, ["o/r#9"]), DeliveredIssueUnreadableError);
   const nullPr = fakeRest({ "GET repos/o/r/issues/7": { state: "open" }, "GET repos/o/r/pulls/9": null });
   await assert.rejects(checkDeliveredIssue(nullPr.rest, "o/r", 7, ["o/r#9"]), DeliveredIssueUnreadableError);
+});
+
+test("check: a contradictory merge read (merged:false + merged_at, merged:true while open) retries, never settles", async () => {
+  for (const pull of [
+    { merged: false, merged_at: "2026-01-01T00:00:00Z", state: "closed" },
+    { merged: true, merged_at: "2026-01-01T00:00:00Z", state: "open" },
+    { merged: true, merged_at: null, state: "closed" },
+  ]) {
+    const { rest } = fakeRest({ "GET repos/o/r/issues/7": { state: "open" }, "GET repos/o/r/pulls/9": pull });
+    await assert.rejects(checkDeliveredIssue(rest, "o/r", 7, ["o/r#9"]), DeliveredIssueUnreadableError, JSON.stringify(pull));
+  }
 });
 
 test("close/remaining: an unreadable comments page throws instead of posting a possible duplicate", async () => {
@@ -285,6 +297,13 @@ test("store: merged incarnations are listed once, claimed once, installed, relea
   await installIssueSettle(data, run, "t3", "900");
   assert.deepEqual([...(await issueSettleSubjects(data))], [["900", "o/r#1"]]);
   assert.deepEqual(await listUnsettledMergedRuns(data, later), [], "an installed key is never stale");
+  // Ownership is fenced on the ledger row naming THIS settle instance (review: a retraction releases the
+  // row and a later genuine merge re-claims it for a new instance — the superseded one must bow out).
+  assert.equal(await settleRunStillOwns(data, "o/r#1", "p1", "900"), true);
+  assert.equal(await settleRunStillOwns(data, "o/r#1", "p1", "800"), false, "a superseded settle instance no longer owns");
+  db.prepare(`DELETE FROM feature_issue_settles WHERE feature_key = 'o/r#1'`).run();
+  assert.equal(await settleRunStillOwns(data, "o/r#1", "p1", "900"), false, "a released row retires the instance");
+  assert.equal(await settleRunStillOwns(data, "o/r#1", "p1"), true, "a legacy caller without an instance key keeps the run fence only");
   // A re-dispatched incarnation (new process_key) that merges again earns its own settle.
   db.prepare(`UPDATE feature_runs SET process_key = 'p1b' WHERE feature_key = 'o/r#1'`).run();
   assert.deepEqual(

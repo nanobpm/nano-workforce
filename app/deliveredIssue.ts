@@ -16,7 +16,9 @@
 //     target run's open escalation when there is one (`readinessTargetNote`).
 import type { DataLayer } from "@nanobpm/urban";
 import type { Rest } from "./deliveryPrecheck.ts";
+import { restMergeView } from "./github.ts";
 import { parseIssue } from "./issueParse.ts";
+import { isConfirmedMerged } from "./mergedTruth.ts";
 import { parsePr } from "./prParse.ts";
 import { handleOfIssueStateCommand } from "./readiness.ts";
 
@@ -67,7 +69,11 @@ export async function checkDeliveredIssue(rest: Rest, repo: string, issueNumber:
   for (const pr of prs) {
     const pull = rec(await rest("GET", `repos/${pr.repo}/pulls/${pr.number}`));
     if (!pull) throw new DeliveredIssueUnreadableError(pr.url);
-    if ((pull.merged !== true && !str(pull.merged_at))) return none;
+    // The ONE REST merge normaliser: a contradictory read (`merged:false` + `merged_at`, `merged:true` on an
+    // open PR) is UNKNOWN — retry it, never dispatch a close on an unconfirmed merge.
+    const view = restMergeView({ merged: typeof pull.merged === "boolean" ? pull.merged : undefined, merged_at: typeof pull.merged_at === "string" ? pull.merged_at : null, state: str(pull.state) });
+    if (view === null) throw new DeliveredIssueUnreadableError(`${pr.url} (contradictory merge signal)`);
+    if (!isConfirmedMerged(view)) return none;
     urls.push(pr.url);
   }
   return { state: "open-after-delivery", prUrls: urls };
@@ -392,9 +398,17 @@ export async function issueSettleSubjects(data: DataLayer): Promise<Map<string, 
 
 /** Does the run incarnation `runProcessKey` still own `featureKey` (its current, merged incarnation)? A
  *  re-dispatched successor run owns the remaining scope, so a delayed classifier verdict must not close it. */
-export async function settleRunStillOwns(data: DataLayer, featureKey: string, runProcessKey: string): Promise<boolean> {
-  const [row] = await data.open().query<{ process_key: string | null; status: string }>(`SELECT process_key, status FROM feature_runs WHERE feature_key = ?`, [featureKey]);
-  return !!row && row.process_key === runProcessKey && row.status === "merged";
+export async function settleRunStillOwns(data: DataLayer, featureKey: string, runProcessKey: string, settleInstanceKey = ""): Promise<boolean> {
+  const db = data.open();
+  const [row] = await db.query<{ process_key: string | null; status: string }>(`SELECT process_key, status FROM feature_runs WHERE feature_key = ?`, [featureKey]);
+  if (!row || row.process_key !== runProcessKey || row.status !== "merged") return false;
+  if (!settleInstanceKey) return true;
+  // The settle ledger row must still name THIS settle instance: a false-merge retraction releases the row,
+  // and a genuine merge later re-claims it for a NEW instance — the superseded one then bows out instead
+  // of settling (and escalating) the same incarnation twice. A still-transient claim is the start window
+  // of this very instance (its key is installed right after creation), so it counts as ours.
+  const [settle] = await db.query<{ settle_key: string }>(`SELECT settle_key FROM feature_issue_settles WHERE feature_key = ? AND run_process_key = ?`, [featureKey, runProcessKey]);
+  return !!settle && (settle.settle_key === settleInstanceKey || isSettleClaim(settle.settle_key));
 }
 
 /** The `feature_escalations.job_key` a settle instance records its question under: prefixed with the settle
