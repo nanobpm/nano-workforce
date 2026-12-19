@@ -37,7 +37,7 @@ after(async () => {
   await Promise.all(engines.map((e) => e.close()));
 });
 
-async function boot(overrides: Record<string, Output | ((n: number) => Output)>) {
+async function boot(overrides: Record<string, Output | ((n: number) => Output)>, extraVars: Record<string, unknown> = {}) {
   const engine = await createWasmEngineClient();
   engines.push(engine);
   await engine.deployResources([{ name: "convergence-loop.bpmn", content: MODEL, contentType: "text/xml" }]);
@@ -50,7 +50,7 @@ async function boot(overrides: Record<string, Output | ((n: number) => Output)>)
       return typeof out === "function" ? out(calls[type]) : out;
     });
   }
-  await engine.createInstance({ processDefinitionId: "convergence-loop", awaitCompletion: false, variables: VARS });
+  await engine.createInstance({ processDefinitionId: "convergence-loop", awaitCompletion: false, variables: { ...VARS, ...extraVars } });
   return { engine, calls };
 }
 
@@ -92,4 +92,43 @@ test("a PR merged/closed externally releases the lock on the way to EndPrGone", 
   const { engine, calls } = await boot({ "lock.acquire": { lockGranted: true }, "pr.liveness-check": { prGone: "closed" } });
   assertEquals(calls["lock.release"], 1);
   assertEquals(completed(engine, "EndPrGone"), 1);
+});
+
+// Issue #1318: the lock wait is bounded by `lockDrainTimeout`; when it fires a human decides.
+const openDrainTasks = async (engine: WasmEngineClient) =>
+  (await engine.searchUserTasks({})).filter((t) => t.elementId === "lock-drain-escalation");
+
+test("a lock wait past lockDrainTimeout escalates; keep waiting re-arms the wait and a grant resumes it", async () => {
+  let granted = false;
+  const { engine, calls } = await boot({ "lock.acquire": () => ({ lockGranted: granted }), "pr.finalize": { finalizeStatus: "converged" } }, { lockDrainTimeout: "PT5M" });
+  for (let i = 0; i < 6; i++) await engine.advanceTime(61_000);
+  const open = await openDrainTasks(engine);
+  assertEquals(open.length, 1, "the drain timer escalates to the human lock-drain task");
+  assertEquals(calls["senior:pr-review"], 0, "a timed-out wait dispatches no round");
+  await engine.completeUserTask(open[0].userTaskKey, { resolution: "wait" });
+  granted = true;
+  await engine.publishMessage({ name: "lock-granted", correlationKey: "o/r#1", variables: { lockGranted: true } });
+  assert(calls["senior:pr-review"] >= 1, "the re-armed wait resumes on grant");
+  assertEquals(completed(engine, "End"), 1);
+  assertEquals(completed(engine, "EndLockAbandoned"), 0);
+});
+
+test("abandoning at the drain escalation releases the lock and records the abandon before ending", async () => {
+  const { engine, calls } = await boot({ "lock.acquire": { lockGranted: false }, "pr.record-pr-abandoned": {} }, { lockDrainTimeout: "PT2M" });
+  for (let i = 0; i < 3; i++) await engine.advanceTime(61_000);
+  const open = await openDrainTasks(engine);
+  assertEquals(open.length, 1);
+  await engine.completeUserTask(open[0].userTaskKey, { resolution: "abandon" });
+  assertEquals(calls["lock.release"], 1, "the abandoned run leaves the lock queue");
+  assertEquals(calls["pr.record-pr-abandoned"], 1, "the abandon is persisted on the PR row");
+  assertEquals(calls["senior:pr-review"], 0);
+  assertEquals(completed(engine, "EndLockAbandoned"), 1);
+});
+
+test("without a seeded lockDrainTimeout the wait falls back to the canonical default", async () => {
+  const { engine } = await boot({ "lock.acquire": { lockGranted: false } });
+  await engine.advanceTime(5 * 60 * 60_000);
+  assertEquals((await openDrainTasks(engine)).length, 0, "not before the default");
+  await engine.advanceTime(61 * 60_000);
+  assertEquals((await openDrainTasks(engine)).length, 1, "escalates once the default PT6H elapses");
 });

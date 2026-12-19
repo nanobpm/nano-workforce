@@ -1165,8 +1165,8 @@ test("capture-head runs BEFORE review-round on EVERY round entry (round-entry he
   assertStringIncludes(capture[0], 'type="pr.capture-head"');
   // All four round-entry flows target capture-head, not review-round.
   for (const [id, src] of [
-    // Start → lock-acquire → gw-lock (granted) → capture-head (issue #1316).
-    ["f_start", "gw-lock"],
+    // Start → lock-wait (acquire → granted; drain-bounded, issue #1318) → capture-head (issue #1316).
+    ["f_start", "lock-wait"],
     ["f_reviewLoop", "wait-review"],
     // record-answer → gw-answer-route → (default) capture-head; the assessment-accept arm (#1037)
     // re-checks the gate instead and dispatches no round, so it never reaches capture-head.
