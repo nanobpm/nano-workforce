@@ -443,11 +443,14 @@ test("migration applies on a fresh database and on an existing one (forward-only
   applyMigrationSet(fresh, all);
   assert(fresh.prepare("SELECT name FROM sqlite_master WHERE name = 'compute_command_usage'").all().length === 1);
   const existing = new DatabaseSync(":memory:");
+  // An install from before this migration: everything earlier applied; it and any later ones pending.
   applyMigrationSet(
     existing,
     all.filter((f) => f.name < MIGRATION),
   );
-  assertEquals(applyMigrationSet(existing, all), all.filter((f) => f.name >= MIGRATION).map((f) => f.name));
+  const pending = all.filter((f) => f.name >= MIGRATION).map((f) => f.name);
+  assertEquals(pending[0], MIGRATION);
+  assertEquals(applyMigrationSet(existing, all), pending);
   assertEquals(applyMigrationSet(existing, all), [], "re-boot is a no-op");
 });
 

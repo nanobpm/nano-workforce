@@ -193,6 +193,23 @@
     },
     {
       "type": "text",
+      "id": "compute-subtitle",
+      "props": {
+        "text": "Compute \u2014 measured CPU of foreground agent commands, attributed once per delivery: CPU per merged PR and per completed feature with their denominators, and a delivery panel by stage, command purpose, attempt status, round and host. Unmeasured is unknown, not zero.",
+        "variant": "sub"
+      }
+    },
+    {
+      "type": "appView",
+      "id": "compute",
+      "props": {
+        "title": "Compute by delivery",
+        "embed": "./velocity/compute.html",
+        "height": "content"
+      }
+    },
+    {
+      "type": "text",
       "id": "adversarial-subtitle",
       "props": {
         "text": "Adversarial review — per-day hit rate of the local adversarial-review stage (passes whose blocking findings re-dispatched the review round), its finding counts and mean pass duration, next to the mean rounds-to-merge of the PRs merged that day.",
