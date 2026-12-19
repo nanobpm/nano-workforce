@@ -816,12 +816,19 @@ export function withOverlapDeadline<T>(p: Promise<T>, ms: number, label: string)
   return Promise.race([p, expiry]).finally(() => clearTimeout(timer));
 }
 
+/** The overlap policy of a loaded protocol: `null` ONLY when the protocol is unreadable (`null`); a
+ * read protocol without an `overlap` block (absent descriptor / no overlap keys) is the default. */
+export function overlapPolicyOf(protocol: { overlap?: OverlapPolicy } | null): OverlapPolicy | null {
+  if (protocol === null) return null;
+  return protocol.overlap ?? DEFAULT_OVERLAP_POLICY;
+}
+
 export const defaultOverlapIo = (addDependency: OverlapIo["addDependency"]): OverlapIo => ({
   mergesCleanly: (repo, a, b, token, budgetMs, signal) =>
     prHeadsMergeCleanly(repo, a, b, token, Math.min(budgetMs ?? MERGE_TREE_TIMEOUT_MS, MERGE_TREE_TIMEOUT_MS), signal),
   // Unknown ≠ opted out (#1496 review): a read failure with no cached policy yields null, never the
   // `serialize: false` default, so detection can't retire an opted-in repo's automatic edges.
-  policy: async (repo, token) => (await loadMergeProtocolChecked(repo, token))?.overlap ?? null,
+  policy: async (repo, token) => overlapPolicyOf(await loadMergeProtocolChecked(repo, token)),
   fetchFiles: (repo, number, token) => fetchPrFiles(repo, number, token, OVERLAP_IO_TIMEOUT_MS),
   fetchBody: async (repo, number, token) => (await fetchPrMeta(repo, number, token, OVERLAP_IO_TIMEOUT_MS))?.body ?? null,
   updateBody: (repo, number, body, token) => updatePrBody(repo, number, body, token, OVERLAP_IO_TIMEOUT_MS),

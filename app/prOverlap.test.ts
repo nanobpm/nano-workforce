@@ -652,3 +652,10 @@ test("retryStaleOverlapBodies: an unreadable projection keeps the queue row and 
     assertEquals(pending, [], broken);
   }
 });
+
+test("overlapPolicyOf: unreadable is null; a read protocol without an overlap block is the default", async () => {
+  const { overlapPolicyOf } = await import("./prOverlap.ts");
+  assertEquals(overlapPolicyOf(null), null);
+  assertEquals(overlapPolicyOf({}), DEFAULT_OVERLAP_POLICY);
+  assertEquals(overlapPolicyOf({ overlap: SERIALIZE }), SERIALIZE);
+});
