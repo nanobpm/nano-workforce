@@ -2188,9 +2188,14 @@ test("a concurrent re-activation of an in-progress sweep waits for it and replay
       release = r;
     });
     let reads = 0;
+    let started: () => void = () => {};
+    const readStarted = new Promise<void>((r) => {
+      started = r;
+    });
     const engine = {
       searchAgentInstancesPage: async () => {
         reads += 1;
+        started();
         await gate;
         return { items: [{ agentInstanceKey: "R1", status: "COMPLETED", completionDate: "2026-01-01T12:00:00.000Z", elementId: "x" }], page: {} };
       },
@@ -2200,8 +2205,9 @@ test("a concurrent re-activation of an in-progress sweep waits for it and replay
     } as any;
     const now = new Date("2026-01-02T00:00:00.000Z");
     const first = collectFriction({ data, engine, sweepKey: "SC1", now, config: CONFIG, baseUrl: "http://h" });
+    // Re-activate only once the first attempt is blocked mid page read (not merely at its start).
+    await readStarted;
     const second = collectFriction({ data, engine, sweepKey: "SC1", now, config: CONFIG, baseUrl: "http://h" });
-    await new Promise((r) => setTimeout(r, 10));
     release();
     const [a, b] = await Promise.all([first, second]);
     assertEquals(reads, 1, "the re-activation must not redo the window read");
@@ -2211,6 +2217,8 @@ test("a concurrent re-activation of an in-progress sweep waits for it and replay
     const third = await collectFriction({ data, engine, sweepKey: "SC1", now, config: CONFIG, baseUrl: "http://h" });
     assertEquals(third.signalCount, 1);
     assertEquals(reads, 1);
+    assert(third !== a, "a settled claim is released: the retry builds a fresh result from the stored sweep");
+    assertEquals(third.openFindings, []);
   });
 });
 
@@ -2241,9 +2249,39 @@ test("a failed in-progress sweep releases its claim so a later re-activation ret
 });
 
 test("listing byte accounting charges the whole response envelope, not just the item bodies (#1536)", async () => {
-  const items = [{ agentInstanceKey: "R1", status: "COMPLETED", completionDate: "2026-01-01T12:00:00.000Z" }];
-  const res = { items, page: { totalItems: 1, endCursor: "c".repeat(500), hasMoreTotalItems: false } };
-  const engine = { searchAgentInstancesPage: async () => res } as any;
+  const p1 = { items: [{ agentInstanceKey: "R1", status: "COMPLETED", completionDate: "2026-01-01T12:00:00.000Z" }], page: { totalItems: 2, endCursor: "c".repeat(500), hasMoreTotalItems: true } };
+  const p2 = { items: [{ agentInstanceKey: "R2", status: "COMPLETED", completionDate: "2026-01-01T13:00:00.000Z" }], page: { totalItems: 2, hasMoreTotalItems: false } };
+  const engine = { searchAgentInstancesPage: async (q: { page?: { after?: string } }) => (q.page?.after ? p2 : p1) } as any;
   const listed = await listWindowAgentInstances(engine, { readStart: "2026-01-01T00:00:00.000Z", windowEnd: "2026-01-02T00:00:00.000Z" });
-  assert(listed.bytes >= Buffer.byteLength(JSON.stringify(res), "utf8"), `bytes ${listed.bytes} must cover the full envelope`);
+  assertEquals(listed.bytes, Buffer.byteLength(JSON.stringify(p1), "utf8") + Buffer.byteLength(JSON.stringify(p2), "utf8"));
+});
+
+test("in-progress claims are scoped per data layer — another database's sweep never replays (#1536)", async () => {
+  await withData(async (dataA) => {
+    await withData(async (dataB) => {
+      let release: () => void = () => {};
+      const gate = new Promise<void>((r) => {
+        release = r;
+      });
+      let reads = 0;
+      const engine = {
+        searchAgentInstancesPage: async () => {
+          reads += 1;
+          await gate;
+          return { items: [], page: {} };
+        },
+        searchAgentInstanceHistoryPage: async () => ({ items: [], page: {} }),
+        searchJobs: async () => [],
+        searchIncidents: async () => [],
+      } as any;
+      const now = new Date("2026-01-02T00:00:00.000Z");
+      const a = collectFriction({ data: dataA, engine, sweepKey: "SD", now, config: CONFIG, baseUrl: "http://h" });
+      const b = collectFriction({ data: dataB, engine, sweepKey: "SD", now, config: CONFIG, baseUrl: "http://h" });
+      await new Promise((r) => setTimeout(r, 20));
+      release();
+      await Promise.all([a, b]);
+      assert(reads >= 2, `each database reads its own window (reads=${reads})`);
+      assert(dataB.source().db.all("SELECT 1 FROM friction_sweeps WHERE sweep_key = 'SD'").length === 1, "B recorded its own sweep");
+    });
+  });
 });

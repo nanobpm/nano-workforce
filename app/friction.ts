@@ -1125,19 +1125,26 @@ export async function listWindowAgentInstances(
   return { runs: [...byKey.values()], pages, bytes, truncated, lastInstant, tieStall };
 }
 
-/** In-progress collects by sweep key (issue #1536). A re-activated collect job (e.g. its lease timed
+/** In-progress collects, scoped per data layer then by sweep key (issue #1536) — the durable sweep
+ *  row is per database, so two app instances in one process never share a claim. A re-activated collect job (e.g. its lease timed
  *  out while the first attempt is still reading) joins the in-flight attempt and replays its result
  *  instead of re-reading the window. Released when the attempt settles, so a failure is retried. */
-const inFlightCollects = new Map<string, Promise<CollectResult>>();
+const inFlightByData = new WeakMap<DataLayer, Map<string, Promise<CollectResult>>>();
 
 export function collectFriction(deps: CollectDeps): Promise<CollectResult> {
+  let inFlightCollects = inFlightByData.get(deps.data);
+  if (!inFlightCollects) {
+    inFlightCollects = new Map();
+    inFlightByData.set(deps.data, inFlightCollects);
+  }
+  const claims = inFlightCollects;
   const running = inFlightCollects.get(deps.sweepKey);
   if (running) {
     deps.log?.info?.("friction collect: sweep already in progress — waiting for it instead of re-reading", { sweepKey: deps.sweepKey });
     return running;
   }
   const attempt = collectFrictionOnce(deps).finally(() => {
-    if (inFlightCollects.get(deps.sweepKey) === attempt) inFlightCollects.delete(deps.sweepKey);
+    if (claims.get(deps.sweepKey) === attempt) claims.delete(deps.sweepKey);
   });
   inFlightCollects.set(deps.sweepKey, attempt);
   return attempt;
