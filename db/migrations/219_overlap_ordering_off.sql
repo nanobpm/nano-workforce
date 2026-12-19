@@ -1,4 +1,4 @@
--- 211_overlap_ordering_off.sql — issue #1496: automatic overlap ordering is OFF by default.
+-- 219_overlap_ordering_off.sql — issue #1496: automatic overlap ordering is OFF by default.
 --
 -- Overlaps are still detected and shown, but no longer add `pr_dependencies` edges unless a repo opts
 -- in (merge-protocol `overlap.serialize`). Drop every existing automatic edge (`source = 'overlap'`);

@@ -12,7 +12,7 @@ test("migration 211 deletes source='overlap' edges, keeps explicit ones, and mak
   row.run("o/r#2", "o/r#1", "waits-on");
   row.run("o/r#1", "o/r#2", "leads");
   row.run("o/r#4", "o/r#5", "released");
-  db.exec(readFileSync(new URL("../db/migrations/211_overlap_ordering_off.sql", import.meta.url), "utf8"));
+  db.exec(readFileSync(new URL("../db/migrations/219_overlap_ordering_off.sql", import.meta.url), "utf8"));
   assertEquals(
     db.prepare("SELECT pr_key, depends_on_key FROM pr_dependencies ORDER BY pr_key").all().map((r) => `${r.pr_key}->${r.depends_on_key}`),
     ["o/r#3->o/r#1"],
