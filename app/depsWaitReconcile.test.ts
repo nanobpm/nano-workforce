@@ -40,13 +40,28 @@ function memData(): { data: DataLayer; stores: Record<string, any[]> } {
     table: (n: string, pk?: string) => tbl(n, pk),
     open: () => ({
       // The repo-lock reacquire fence (issue #1364 review) re-reads the row's stage + owner by pr_key.
-      query: async (sql: string, params: any[] = []) =>
-        sql.includes(`SELECT "status", "process_key" FROM "pull_requests" WHERE "pr_key" = ?`)
-          ? (stores["pull_requests"] ?? [])
-              .filter((r) => r.pr_key === params[0])
-              .map((r) => ({ status: r.status, process_key: r.process_key }))
-          : [],
+      query: async (sql: string, params: any[] = []) => {
+        if (sql.includes(`SELECT "status", "process_key" FROM "pull_requests" WHERE "pr_key" = ?`))
+          return (stores["pull_requests"] ?? [])
+            .filter((r) => r.pr_key === params[0])
+            .map((r) => ({ status: r.status, process_key: r.process_key }));
+        // The park eligibility probe: report this PR's shared held lock rows (issue #1364 review).
+        if (sql.includes(`SELECT COUNT(*) AS "n" FROM "repo_locks"`) && sql.includes(`"mode" = 'shared' AND "state" IN ('held','queued')`))
+          return [{ n: (stores["repo_locks"] ?? []).filter((r) => r.run_key === params[1] && r.mode === "shared" && r.state === "held").length }];
+        return [];
+      },
       exec: async (sql: string, params: any[] = []) => {
+        if (sql.includes(`UPDATE "repo_locks" SET "state" = 'parked'`)) {
+          let changed = 0;
+          for (const r of stores["repo_locks"] ?? [])
+            if (r.run_key === params[1] && r.mode === "shared" && r.state === "held") {
+              r.state = "parked";
+              changed++;
+            }
+          return { changed };
+        }
+        // Other repo-lock writes (the reacquire's re-queue of a parked row): nothing parked here.
+        if (sql.includes(`UPDATE "repo_locks"`)) return { changed: 0 };
         if (sql.includes("SET process_key = ?") && sql.includes("COALESCE(CAST(process_key AS TEXT), '') = ?")) {
           let changed = 0;
           for (const r of stores["pull_requests"] ?? []) {
@@ -195,6 +210,27 @@ test("a waiter whose row left waiting_deps is woken once its last dependency mer
   states.set(200, "merged");
   await pass(data, engine, stub(states, new Set()) as typeof fetch);
   assertEquals(messages.map((m) => m.name), ["deps-cleared"]);
+});
+
+test("a mis-staged live waiter parks its shared hold while a dependency is pending (#1364 review)", async () => {
+  const { data, stores } = memData();
+  const { engine, messages } = recordingEngine();
+  stores["pull_requests"] = [prRow("o/r#100", 100, "merging")];
+  stores["pr_dependencies"] = [{ pr_key: "o/r#100", depends_on_key: "o/r#200", created_at: "t" }];
+  stores["repo_locks"] = [{ repo: "o/r", run_key: "o/r#100", mode: "shared", state: "held" }];
+  await pass(data, engine, stub(new Map([[200, "open"]]), new Set()) as typeof fetch);
+  assertEquals(messages.length, 0, "dependency still open: no wake");
+  assertEquals(stores["repo_locks"][0].state, "parked", "a waiting merge loop must not keep a shared hold");
+});
+
+test("a mis-staged waiter whose row names another owner keeps its hold (owner fence, #1364 review)", async () => {
+  const { data, stores } = memData();
+  const { engine } = recordingEngine();
+  stores["pull_requests"] = [{ ...prRow("o/r#100", 100, "merging"), process_key: "PI-OTHER" }];
+  stores["pr_dependencies"] = [{ pr_key: "o/r#100", depends_on_key: "o/r#200", created_at: "t" }];
+  stores["repo_locks"] = [{ repo: "o/r", run_key: "o/r#100", mode: "shared", state: "held" }];
+  await pass(data, engine, stub(new Map([[200, "open"]]), new Set(), "ok", { "PI-1": "ACTIVE", "PI-OTHER": "ACTIVE" }) as typeof fetch);
+  assertEquals(stores["repo_locks"][0].state, "held");
 });
 
 test("a waiter whose own GitHub read fails as its last dependency merges is woken on the next pass", async () => {

@@ -1102,6 +1102,20 @@ test("startFeature: a redispatch is rejected when the settled PR's retained hold
   assertEquals(stores.feature_runs.rows[0].pr_key, "owner/repo#7", "the association survives so cleanup can still find the hold");
 });
 
+test("startFeature: a redispatch is rejected while the handoff has written pr_key but no PR run row exists yet (#1364 review)", async () => {
+  const stores = {
+    feature_runs: { rows: [{ feature_key: "owner/repo#42", status: "converging", process_key: "PI-OLD", pr_key: "owner/repo#7" }], key: "feature_key" },
+    pull_requests: { rows: [] as any[], key: "pr_key" },
+    repo_locks: { rows: [{ repo: "owner/repo", run_key: "owner/repo#42", state: "held" }], key: "run_key" },
+  };
+  let created = 0;
+  const engine = { createInstance: () => { created++; return Promise.resolve({ processInstanceKey: "PI-NEW" }); }, publishMessage: () => Promise.resolve() } as any;
+  await assertRejects(() => startFeature(memData(stores as any), engine, PARSED, "main", true, false), Error, "still being handed off");
+  assertEquals(created, 0);
+  assertEquals(stores.repo_locks.rows[0].state, "held", "the parent's cover survives the handoff window");
+  assertEquals(stores.feature_runs.rows[0].pr_key, "owner/repo#7");
+});
+
 // Issue #810 §A: the intake path writes `running`/`process_key=null` BEFORE awaiting `createInstance`,
 // and the already-active guard is null-blind by design (a keyless row is resubmittable). An interleaved
 // concurrent `startFeature` for the SAME key therefore saw `process_key=null`, bypassed the guard and

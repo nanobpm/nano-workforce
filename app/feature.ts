@@ -768,6 +768,17 @@ async function startFeatureSerialized(
   const childPr = trackedExisting?.pr_key
     ? await derivedTrackingTable<{ derived_status: string }>(data, "pull_requests", "pr_key").get(trackedExisting.pr_key)
     : null;
+  // A MISSING PR row is not evidence of settledness (issue #1364 review): `pr.converge-feature` writes
+  // `converging` + `pr_key` BEFORE it enrolls the PR, so a redispatch in that window would clear the
+  // association and release the parent's cover while the original handoff is still running. Fail closed
+  // while the run is at that handoff stage;
+  // the poller's re-enroll edge creates the row, after which the settled/in-flight rules below apply.
+  if (trackedExisting?.pr_key && !childPr && trackedExisting.derived_status === "converging") {
+    throw new Error(
+      `startFeature(${parsed.planKey}): its PR run ${trackedExisting.pr_key} is still being handed off (no PR run recorded yet) — ` +
+        "wait for the handoff to enroll it, then retry.",
+    );
+  }
   if (trackedExisting?.pr_key && childPr && activeStatusesFor("pull_requests").some((s) => s === childPr.derived_status)) {
     throw new Error(
       `startFeature(${parsed.planKey}): its PR run ${trackedExisting.pr_key} is still in flight — ` +

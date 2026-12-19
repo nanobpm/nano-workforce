@@ -5199,7 +5199,15 @@ export async function reconcileStrandedDepsWaiters(
       if (!row && parsed === null) continue; // unparseable correlation key: cannot restore a row
       const done = await withDependencyLock(prKey, async () => {
         if ((await messageSubscriptionOpen(base, headers, processKey, "deps-cleared", prKey)) !== true) return false;
-        if ((await firstPendingDependency(data, prKey, token)) !== null) return false;
+        if ((await firstPendingDependency(data, prKey, token)) !== null) {
+          // A live `wait-deps` waiter whose row is mis-staged out of the `waiting_deps` scan must not keep
+          // a SHARED repo-lock hold either (issue #1364 review) — the same A→B→X→A cycle block 1 breaks.
+          // Owner-fenced: park only when the row names this live subscription's instance.
+          if (row && row.process_key != null && String(row.process_key) === processKey) {
+            await parkPrRunSharedHold(data, engine, prKey, { status: row.status, processKey: row.process_key });
+          }
+          return false;
+        }
         const message = { name: "deps-cleared", correlationKey: prKey, variables: {} };
         if (row) {
           // Repair a missing or retired owner BEFORE the wake (PR #1492 review): `arm-merge` updates
@@ -5207,6 +5215,8 @@ export async function reconcileStrandedDepsWaiters(
           // `waiting_merge` pass start a spurious convergence handoff (null) or skip the PR as
           // cancelled (terminated). The live subscription's instance is the real owner.
           if (!(await repairDepsWaiterOwner(data, base, headers, prKey, row.status, row.process_key, processKey, row.retire_pending_key))) return false;
+          // Take back a hold parked above before the wake, exactly as block 1 does (stay parked otherwise).
+          if (!(await reacquireParkedPrRunLock(data, engine, prKey, undefined, { status: row.status, processKey }))) return false;
           return await flipToMergingThenPublish(data, engine, prKey, row.status, message);
         }
         // Absent row: restore it (owned by the waiting merge loop) at `waiting_deps` BEFORE publishing,
