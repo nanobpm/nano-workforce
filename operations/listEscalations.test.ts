@@ -506,13 +506,19 @@ test("listEscalations: failed enrichment preserves an already-enriched row (its 
 
 test("listEscalations: a task adopted after the open snapshot is kept, not hidden or deleted (issue #1479 review)", async () => {
   const { app, stores } = memApp([], []);
-  let calls = 0;
   const first = engineReportingTasks([{ userTaskKey: "ut-1", elementId: "feature-blocked", processInstanceKey: "pi-1" }]);
   const later = engineReportingTasks([
     { userTaskKey: "ut-1", elementId: "feature-blocked", processInstanceKey: "pi-1" },
     { userTaskKey: "ut-2", elementId: "feature-blocked", processInstanceKey: "pi-2" },
   ]);
-  engineFetch = (async (...args: Parameters<typeof fetch>) => (calls++ === 0 ? first(...args) : later(...args))) as typeof fetch;
+  // Switch to `later` only when a NEW sweep starts (page.from === 0 after the first sweep), so ut-2
+  // genuinely appears after the open snapshot rather than on page 2 of the initial sweep.
+  let sweeps = 0;
+  engineFetch = (async (...args: Parameters<typeof fetch>) => {
+    const from: number = JSON.parse(String(args[1]?.body ?? "{}"))?.page?.from ?? 0;
+    if (from === 0) sweeps++;
+    return sweeps <= 1 ? first(...args) : later(...args);
+  }) as typeof fetch;
   try {
     const res = await callList(app);
     assertEquals(res.status, 200);
