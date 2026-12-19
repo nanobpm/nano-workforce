@@ -1766,6 +1766,12 @@ test("newestPublishedVersion: prereleases only count when opted in, and rank bel
   assertEquals(newestPublishedVersion("pkg", [...releases, rel("pkg@1.2.0", [])], true), "1.2.0");
 });
 
+test("newestPublishedVersion: a leading-zero numeric prerelease identifier is invalid SemVer and ignored", () => {
+  const releases = [rel("pkg@1.1.0", []), rel("pkg@1.2.0-beta.01", []), rel("pkg@1.2.0-00", [])];
+  assertEquals(newestPublishedVersion("pkg", releases, true), "1.1.0");
+  assertEquals(newestPublishedVersion("pkg", [rel("pkg@1.2.0-0.x-01+001", [])], true), "1.2.0-0.x-01+001");
+});
+
 test("parseProbe: match.includePrereleases parses (boolean or 'true'), absent by default", () => {
   const base = { kind: "capability", target: "github-releases:o/r", match: { capabilityRef: "#1", package: "p" } };
   assertEquals(parseProbe(base).match?.includePrereleases, undefined);

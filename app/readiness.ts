@@ -665,7 +665,11 @@ const VERSION_CORE = /^\d+(\.\d+)*$/;
 
 /** The same core plus an optional SemVer prerelease suffix (`1.2.0-beta.1`) and ignored build metadata
  * (`+sha`). The ONE prerelease-tolerant grammar, used only when `match.includePrereleases` opts in. */
-const VERSION_WITH_PRERELEASE = /^\d+(\.\d+)*(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$/;
+const PRERELEASE_ID = "(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*)";
+/** Digit-only prerelease identifiers must not carry leading zeros (SemVer §9); build identifiers may. */
+const VERSION_WITH_PRERELEASE = new RegExp(
+  `^\\d+(\\.\\d+)*(-${PRERELEASE_ID}(\\.${PRERELEASE_ID})*)?(\\+[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?$`,
+);
 
 /** Does `v` match the release-version grammar — stable-only, or stable + prerelease when opted in? */
 function isReleaseVersion(v: string, includePrereleases: boolean): boolean {
