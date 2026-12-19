@@ -1938,6 +1938,26 @@ test("converge-gate #1176: an already-escalated pass parks the PR row for the po
   assertEquals(parked, [["o/r#1", second.reviewWaitCutoff]]);
 });
 
+test("converge-gate #1593: the assessment park is fenced on the job's OWN generation, not a stamp read mid-delivery", async () => {
+  const mem = memoryCloserLookStore();
+  const stamps: unknown[] = [];
+  const { makeHandler } = await import("../workers/converge-gate/worker.ts");
+  const gate = makeHandler({
+    readThreads: async () => [],
+    readReview: async () => ({ body: CLOSER_LOOK, commitId: ASSESS_HEAD }),
+    readHeadSha: async () => ASSESS_HEAD,
+    readComments: async () => [],
+    closerLook: () => mem.store,
+    parkForAssessment: async (_app, _k, _c, _p, _w, stamp) => {
+      stamps.push(stamp);
+      return true;
+    },
+  });
+  await gate({ ...JOB, jobKey: "101" }, {} as any);
+  await gate({ ...JOB, jobKey: "102" }, {} as any);
+  assertEquals(stamps, [{ jobKey: "102" }]);
+});
+
 test("converge-gate #1176: a redelivered escalation job replays its result instead of parking", async () => {
   const mem = memoryCloserLookStore();
   const gate = await closerLookGate({ body: () => CLOSER_LOOK, commit: () => ASSESS_HEAD, head: () => ASSESS_HEAD }, mem);
@@ -2439,4 +2459,48 @@ test("converge-gate #1179: WITHOUT an accept, closer-look + an open agent-only t
   assertEquals((out as any).assessmentPending ?? false, false);
   assertStringIncludes(out.convergeBlockReason, "1 unresolved agent-authored thread");
   assertEquals((out.convergeBlockReason ?? "").includes("a human assessment"), false);
+});
+
+test("converge-gate #1593 review: ending an assessment wait hands the cleanup ITS recorded wait key (never a blanket clear)", async () => {
+  const mem = memoryCloserLookStore();
+  mem.rows.set("o/r#1", { phase: "awaiting", head: ASSESS_HEAD, jobKey: "P1", result: JSON.stringify({ readinessWaitKey: "o/r#1@wait:P1" }) });
+  const keys: (string | undefined)[] = [];
+  const { makeHandler } = await import("../workers/converge-gate/worker.ts");
+  const gate = makeHandler({
+    readThreads: async () => [],
+    readReview: async () => ({ body: CLOSER_LOOK, commitId: ASSESS_HEAD }),
+    readHeadSha: async () => ASSESS_HEAD,
+    readComments: async () => [],
+    closerLook: () => mem.store,
+    endAssessmentRow: async (_a, _k, _p, waitKey) => {
+      keys.push(waitKey);
+    },
+  });
+  await gate({ ...JOB, jobKey: "T1" }, {} as any);
+  assertEquals(keys, ["o/r#1@wait:P1"]);
+});
+
+test("converge-gate #1407 review: the replay-authorizing closer-look read waits for any open serialTx (no uncommitted record)", async () => {
+  const { serialSection } = await import("./serialTx.ts");
+  const mem = memoryCloserLookStore();
+  let reads = 0;
+  const store = { ...mem.store, read: (k: string) => (reads++, mem.store.read(k)) };
+  const { makeHandler } = await import("../workers/converge-gate/worker.ts");
+  const gate = makeHandler({
+    readThreads: async () => [],
+    readReview: async () => ({ body: CLEAN_REVIEW, commitId: ASSESS_HEAD }),
+    readHeadSha: async () => ASSESS_HEAD,
+    readComments: async () => [],
+    closerLook: () => store,
+  });
+  // Another handler's transaction holds the process-wide queue (a park that may still roll back).
+  let release!: () => void;
+  const held = serialSection(() => new Promise<void>((r) => (release = r)));
+  const run = gate({ ...JOB, jobKey: "J1" }, {} as any);
+  await new Promise((r) => setTimeout(r, 20));
+  assertEquals(reads, 0);
+  release();
+  await held;
+  await run;
+  assert(reads >= 1);
 });

@@ -19,6 +19,7 @@ import { join } from "node:path";
 import { assert, assertEquals } from "#test-assert";
 import { memHeldQuery } from "../test/memHeldQuery.ts";
 import { memStatusCas } from "../test/memStatusCas.ts";
+import { applyWaitTransition } from "../test/waitTransition.ts";
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { pollMerges } from "./service.ts";
 
@@ -96,6 +97,9 @@ function memData(): { data: DataLayer; stores: Record<string, any[]> } {
       tx: async (fn: (q: { exec: (sql: string, params?: any[]) => Promise<{ changed: number }> }) => Promise<unknown>) =>
         fn({
           exec: async (sql: string, params: any[] = []) => {
+            const staged = applyWaitTransition(sql, params, (k) => (stores.pull_requests ?? []).find((r: any) => r.pr_key === k));
+            if (staged) return staged;
+            if (/^DELETE FROM "readiness_waits" WHERE "pr_key" = \?$/.test(sql)) return { changed: 0 };
             if (/^DELETE FROM "pr_dependencies" WHERE "pr_key" = \?$/.test(sql)) {
               const rows = (stores.pr_dependencies ??= [] as any[]);
               let changed = 0;

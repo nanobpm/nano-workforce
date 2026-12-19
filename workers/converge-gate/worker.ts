@@ -62,7 +62,7 @@ import {
   resolveAutoAcceptAfterRounds,
   withKeyLock,
 } from "../../app/autoAccept.ts";
-import { type CloserLookStore, dbCloserLookStore, endAssessmentWait, nextCloserLookStep, replayCloserLook } from "../../app/closerLook.ts";
+import { type CloserLookState, type CloserLookStore, dbCloserLookStore, demoteAssessmentWaitIn, endAssessmentWait, nextCloserLookStep, recordedReadinessWaitKey, replayCloserLook, writeCloserLookIn } from "../../app/closerLook.ts";
 import { assessorGateStep, readAssessment } from "../../app/closerLookAssessor.ts";
 import { loadStewardGrants } from "../../app/closerLookSteward.ts";
 import { type ConvergeGateResult, evaluateConvergeGate } from "../../app/convergeGate.ts";
@@ -117,8 +117,10 @@ import {
   runStartOnIssue,
   toFeedbackReview,
 } from "../../app/operatorFeedback.ts";
+import { endAssessmentWaitRow, readinessWaitKeyFor, transitionWithReadinessWait } from "../../app/readinessWait.ts";
 import { ORPHANED_STATUS } from "../../app/reconcile.ts";
 import { isReviewMissingOrStale } from "../../app/reviewWait.ts";
+import { serialSection } from "../../app/serialTx.ts";
 import { parsePr, prsTracking } from "../../app/service.ts";
 import type { WorkerInputs, WorkerOutputs } from "../../nano-generated/worker-io.d.ts";
 import { type HeadReader, makeDefaultReadHead } from "../progress-check/worker.ts";
@@ -252,12 +254,38 @@ export function makeHandler(deps: {
     prKey: string,
     cutoff: string,
     processInstanceKey: string | null,
-  ) => Promise<boolean>;
+    /** The per-wait `readiness-ready` correlation key to arm (issue #1407); "" ⇒ legacy `prKey`. */
+    waitKey: string,
+    /** Shared delivery-generation fence (#1593 review): this job's own (monotonic) key. The park
+     * advances `last_progress_job_key` to it, so progress-check and the gate share ONE generation; an
+     * older delivery of either worker resuming after the process moved on is fenced out, and a
+     * duplicate of an already-released park is a no-op. `undefined` ⇒ unfenced (no job key). */
+    stamp?: { jobKey: string },
+    /** The 'awaiting' record this park persists (#1593 review). An implementation that commits it
+     * ATOMICALLY with the park returns `"recorded"`; any other truthy result leaves the write to the
+     * gate's {@link closerLook} store. */
+    record?: CloserLookState,
+  ) => Promise<boolean | "recorded">;
   /** Take the PR row OFF the assessment wait (issue #1176 review): `converging`, fenced to the run
    * like {@link parkForAssessment}. Called whenever a gate pass ends an 'awaiting' record, so a pass
    * that routes to an agent round (operator feedback, a fix) never leaves the row `waiting_review`
    * for the poller to nudge Copilot / advance `last_review_id` while the agent runs. Omitted ⇒ no-op. */
-  endAssessmentRow?: (app: Parameters<AppJobHandler<In, Out>>[1], prKey: string, processInstanceKey: string | null) => Promise<void>;
+  endAssessmentRow?: (
+    app: Parameters<AppJobHandler<In, Out>>[1],
+    prKey: string,
+    processInstanceKey: string | null,
+    /** The exiting assessment wait's recorded `readiness-ready` key (issue #1407); only THAT wait is
+     * cleared, never a replacement run's. `undefined` ⇒ none was armed, nothing to clear. */
+    waitKey: string | undefined,
+    /** This delivery's own job key (#1593 review): the row transition and key cleanup apply only while
+     * it is a strictly NEWER generation than the row's park stamp, atomically with the writes. */
+    stamp?: { jobKey: string },
+    /** The exit record to persist (#1593 review) and the parking job whose 'awaiting' record it
+     * replaces. An implementation that demotes it ATOMICALLY with the fenced exit returns `"recorded"`;
+     * `false` means the fence rejected this (stale) delivery — nothing may be written; `true`/void leaves
+     * the write to the gate's {@link closerLook} store. */
+    record?: { state: CloserLookState; parkedJobKey: string | undefined },
+  ) => Promise<boolean | "recorded" | undefined>;
   /** The closer-look ASSESSOR agent (issue #1398): when on for the repo, an unaccepted, not-yet-assessed
    * thread-less closer-look head routes to the `senior:closer-look-assess` agent instead of a human.
    * Omitted ⇒ off (unit fixtures); the bound handler reads the repo's merge-protocol switch. */
@@ -303,7 +331,10 @@ export function makeHandler(deps: {
     if (deps.closerLook) {
       const entryKey = typeof prKey === "string" && prKey !== "" ? prKey : `${ghRepo}#${ghNumber}`;
       const entryStore = deps.closerLook(app);
-      const entryState = entryStore.read(entryKey);
+      // Read inside `serialSection` (as progress-check does): no other handler's `serialTx` is open
+      // for its duration, so a concurrent same-job redelivery can never replay `assessmentPending` /
+      // `readinessWaitKey` from a park that has not committed yet (and may still roll back).
+      const entryState = await serialSection(async () => entryStore.read(entryKey));
       // REDELIVERY REPLAY FIRST (issue #1176 review): a redelivery of the job that persisted this
       // record replays its stored result BEFORE any GitHub read or early-return guard — otherwise a
       // push between delivery and redelivery returns `reviewStale` and leaves the record 'awaiting'.
@@ -315,8 +346,14 @@ export function makeHandler(deps: {
         // throws or the worker stops in between, the record is still 'awaiting', so the redelivery
         // re-derives `exit` and finishes the transition. The reverse order would strand the row on
         // `waiting_review` behind an already-'escalated' record no retry ever revisits.
-        if (deps.endAssessmentRow) await deps.endAssessmentRow(app, entryKey, pik);
-        if (await owns(entryKey)) entryStore.write(entryKey, exit);
+        const ended = deps.endAssessmentRow
+          ? await deps.endAssessmentRow(app, entryKey, pik, recordedReadinessWaitKey(entryState), job.jobKey ? { jobKey: String(job.jobKey) } : undefined, {
+              state: exit,
+              parkedJobKey: entryState?.jobKey,
+            })
+          : undefined;
+        // `false`: a fenced-out (stale) delivery writes nothing; `"recorded"`: already committed atomically.
+        if (ended !== false && ended !== "recorded" && (await owns(entryKey))) entryStore.write(entryKey, exit);
       }
     }
 
@@ -411,7 +448,8 @@ export function makeHandler(deps: {
           // head/verdict arrives or the human's `nano-assessment: accept <sha>` clears it.
           const store = !accepted && deps.closerLook ? deps.closerLook(app) : null;
           const closerKey = typeof prKey === "string" && prKey !== "" ? prKey : `${ghRepo}#${ghNumber}`;
-          const closerState = store ? store.read(closerKey) : null;
+          // Committed-state read (serialSection): never dedupe against another handler's uncommitted park.
+          const closerState = store ? await serialSection(async () => store.read(closerKey)) : null;
           // REDELIVERY of the job that persisted the record was already replayed at entry (above).
           // OPT-IN AUTO-ACCEPT (issue #1133): once the run has had N rounds, a classifier decides whether
           // the residual verdict may be accepted (follow-up filed, `nano-assessment: accept` posted) or
@@ -477,6 +515,9 @@ export function makeHandler(deps: {
           // agent round.
           if (!autoAccepted && store && nextCloserLookStep(closerState, headSha) === "already-escalated") {
             const cutoff = readCutoff;
+            // Issue #1407: arm a per-wait `readiness-ready` key (deterministic in this job, so a
+            // redelivery re-arms the same one) — a delayed publish for an earlier wait can't release it.
+            const waitKey = job.jobKey ? readinessWaitKeyFor(closerKey, job.jobKey) : "";
             const out = {
               convergeBlocked: false,
               convergeBlockReason: "",
@@ -485,12 +526,16 @@ export function makeHandler(deps: {
               assessmentPending: true,
               reviewWaitCutoff: cutoff,
               operatorFeedbackBrief: "",
+              ...(waitKey !== "" ? { readinessWaitKey: waitKey } : {}),
             };
             // Park the row FIRST, then persist phase 'awaiting' (the poller's release key) with the result
             // for replay: a crash between the two re-runs both on redelivery instead of replaying unparked.
-            const parked = deps.parkForAssessment ? await deps.parkForAssessment(app, closerKey, cutoff, pik) : true;
+            const record: CloserLookState = { phase: "awaiting", head: headSha, jobKey: job.jobKey, result: JSON.stringify(out), ...(pik !== null ? { owner: pik } : {}) };
+            const parked = deps.parkForAssessment
+              ? await deps.parkForAssessment(app, closerKey, cutoff, pik, waitKey, job.jobKey ? { jobKey: String(job.jobKey) } : undefined, record)
+              : true;
             // Superseded run: touch nothing durable — its token lives in a terminated instance.
-            if (parked) store.write(closerKey, { phase: "awaiting", head: headSha, jobKey: job.jobKey, result: JSON.stringify(out), ...(pik !== null ? { owner: pik } : {}) });
+            if (parked === true) store.write(closerKey, record);
             return out;
           }
           if (autoAccepted || accepted) {
@@ -933,26 +978,33 @@ const handler = makeHandler({
     return owner === null || processInstanceKey === null || String(owner) === processInstanceKey;
   },
   ownsRunLive: ownsRunLive,
-  parkForAssessment: async (app, prKey, cutoff, processInstanceKey) => {
-    const prs = app.data.table<{
-      pr_key: string;
-      status: string | null;
-      waiting_since: string | null;
-      updated_at: string | null;
-      process_key: string | null;
-    }>("pull_requests", "pr_key");
-    // Same ownership fence as progress-check's commit: fail open only when either key is absent.
-    const owner = (await prs.get(prKey))?.process_key ?? null;
-    if (owner !== null && processInstanceKey !== null && String(owner) !== processInstanceKey) return false;
-    await prs.update(prKey, { status: "waiting_review", waiting_since: cutoff, updated_at: cutoff });
-    return true;
+  parkForAssessment: async (app, prKey, cutoff, processInstanceKey, waitKey, stamp, record) => {
+    // Same ownership fence as progress-check's commit (fail open only when either key is absent),
+    // checked ATOMICALLY with the park and the key arm/clear (#1593 review): a stale job can never
+    // overwrite — or, on the legacy keyless branch, delete — a replacement run's armed key. The
+    // generation fence is SHARED with progress-check: this park advances `last_progress_job_key`, so
+    // an older progress-check delivery can't overwrite it either, and vice versa.
+    // The 'awaiting' record commits in the SAME transaction (#1593 review): never an autocommitted write
+    // outside the queue that could join — and roll back with — another handler's transaction.
+    const held = await transitionWithReadinessWait(
+      app.data,
+      prKey,
+      { owner: processInstanceKey, ...(stamp ? { stamp } : {}) },
+      waitKey,
+      {
+        status: "waiting_review",
+        waiting_since: cutoff,
+        ...(stamp ? { last_progress_job_key: stamp.jobKey } : {}),
+        updated_at: cutoff,
+      },
+      record ? (q) => writeCloserLookIn(q, prKey, record) : undefined,
+    );
+    return held && record ? "recorded" : held;
   },
-  endAssessmentRow: async (app, prKey, processInstanceKey) => {
-    const prs = app.data.table<{ pr_key: string; status: string | null; updated_at: string | null; process_key: string | null }>("pull_requests", "pr_key");
-    const row = await prs.get(prKey);
-    const owner = row?.process_key ?? null;
-    if (!row || (owner !== null && processInstanceKey !== null && String(owner) !== processInstanceKey)) return;
-    if (row.status === "waiting_review") await prs.update(prKey, { status: "converging", updated_at: new Date().toISOString() });
+  endAssessmentRow: async (app, prKey, processInstanceKey, waitKey, stamp, record) => {
+    // Fence, row exit, key cleanup and record demotion are ONE transaction (#1593 review).
+    const held = await endAssessmentWaitRow(app.data, prKey, processInstanceKey, waitKey, stamp, record ? (q) => demoteAssessmentWaitIn(q, prKey, record.parkedJobKey, record.state) : undefined);
+    return held && record ? "recorded" : held;
   },
   readThreads: defaultReadThreads,
   readReview: defaultReadReview,
