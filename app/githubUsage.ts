@@ -39,6 +39,8 @@ export const USAGE_RAW_RETENTION_MS = 48 * 3_600_000;
 /** Hourly rollup rows are kept this long. */
 export const USAGE_HOURLY_RETENTION_MS = 365 * 86_400_000;
 const HOUR_MS = 3_600_000;
+/** GitHub's rate-limit reset window: each window opens one hour before its `reset_at`. */
+const RATE_WINDOW_MS = HOUR_MS;
 /** The in-memory buffer bound between poller flushes (oldest records are dropped beyond it). */
 const BUFFER_MAX = 20_000;
 
@@ -460,7 +462,11 @@ export function poolWindow(pool: string, samples: readonly RateSampleRow[], from
         // The previous-sample bound is exclusive (its calls are already in `prev.used`); the reset
         // bound is inclusive (a call stamped exactly at the reset belongs to the new window).
         const prevMs = Date.parse(prev.sampled_at);
-        const resetBound = !sameWindow && Number.isFinite(prevReset) && prevReset > prevMs ? prevReset : null;
+        // After several missed resets the intermediate windows expired too: only the window ending at
+        // `s.reset_at` (it opened one rate-limit window — an hour — before it) holds `delta`.
+        const latestStart = Date.parse(s.reset_at) - RATE_WINDOW_MS;
+        const newStart = Math.max(Number.isFinite(prevReset) ? prevReset : -Infinity, Number.isFinite(latestStart) ? latestStart : -Infinity);
+        const resetBound = !sameWindow && newStart > prevMs ? newStart : null;
         const inInterval = (ct: number) => (resetBound === null ? ct > prevMs : ct >= resetBound) && ct <= t;
         const attributed = callMs.reduce((a, c) => (inInterval(c.t) ? a + c.cost : a), 0);
         unattributed += Math.max(0, delta - attributed);
