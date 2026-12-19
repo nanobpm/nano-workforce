@@ -7,9 +7,13 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { after, test } from "node:test";
-import { bootTestApp } from "@nanobpm/urban-testkit";
+import { bootTestApp, WasmEngineClient } from "@nanobpm/urban-testkit";
 import { assert, assertEquals } from "#test-assert";
-import { bootPreMigrated, fileDbPath, isDrainDeferred, migratedTemplate, migrationSetHash, seedMigratedDb } from "./bootApp.ts";
+import {
+  bootPreMigrated,
+  fileDbPath,
+  installBootDrainDeferral,
+  isDrainDeferred, migratedTemplate, migrationSetHash, seedMigratedDb } from "./bootApp.ts";
 import { readMigrationSetFromDisk } from "./migrations.ts";
 
 const APP_ROOT = resolve(import.meta.dirname, "..");
@@ -152,6 +156,37 @@ test("a seed hook registering on an already-booted app never defers that app's d
     }
   } finally {
     await a.stop();
+  }
+});
+
+test("boot-time registrations defer activation to ONE final drain; later registrations drain normally", async () => {
+  installBootDrainDeferral();
+  const proto = WasmEngineClient.prototype;
+  const deferring = proto.drain;
+  // Spy OUTSIDE the deferral wrapper: classify every drain call as deferred (no-op) or real.
+  const calls = new Map<object, { deferred: number; real: number }>();
+  proto.drain = function (this: WasmEngineClient) {
+    const c = calls.get(this) ?? { deferred: 0, real: 0 };
+    calls.set(this, c);
+    if (isDrainDeferred(this)) c.deferred++;
+    else c.real++;
+    return deferring.apply(this);
+  };
+  try {
+    const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(scratch(), "spy.db")}` } });
+    try {
+      const atBoot = { ...(calls.get(app.engine) ?? { deferred: 0, real: 0 }) };
+      assert(atBoot.deferred > 0, `boot-time registration drains are deferred (got ${atBoot.deferred})`);
+      assertEquals(atBoot.real, 1, "exactly one real drain runs, when the boot returns");
+      await app.engine.registerWorker("test.after-boot", async () => ({}));
+      const later = calls.get(app.engine) ?? { deferred: 0, real: 0 };
+      assertEquals(later.deferred, atBoot.deferred, "no deferral after the boot");
+      assert(later.real > atBoot.real, "a registration after boot drains normally");
+    } finally {
+      await app.stop();
+    }
+  } finally {
+    proto.drain = deferring;
   }
 });
 
