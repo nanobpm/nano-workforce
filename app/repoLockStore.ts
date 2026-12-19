@@ -997,9 +997,17 @@ async function coveringLockFor(data: DataLayer, repo: string, prKey: string): Pr
  *  parent's hold ends first (plan completion/cancellation while the slice still converges), so a queued
  *  exclusive run is never granted alongside it. The parent is never parked or released here; an exclusive
  *  own row under a merely shared cover is kept queued. Caller holds the repo mutex. */
-async function grantRowRedundantUnderCover(data: DataLayer, repo: string, prKey: string, processKey: string | null = null): Promise<boolean> {
+async function grantRowRedundantUnderCover(
+  data: DataLayer,
+  repo: string,
+  prKey: string,
+  processKey: string | null = null,
+  requestedMode: LockMode | null = null,
+): Promise<boolean> {
   const cover = await coveringLockFor(data, repo, prKey);
   if (!cover?.held) return false;
+  // A requested exclusive mode is never satisfied by a merely shared cover (issue #1529 review).
+  const coverTooWeak = requestedMode === "exclusive" && cover.mode !== "exclusive";
   const db = data.open();
   if (processKey) await adoptOwnRowForVerifiedOwner(db, repo, prKey, processKey);
   const own = (await liveRowsForKeys(data, repo, new Set([prKey])))[0];
@@ -1007,15 +1015,19 @@ async function grantRowRedundantUnderCover(data: DataLayer, repo: string, prKey:
   // is never parked for one slice, so without a row a slice entering a dependency wait has nothing to
   // park and, once the plan's hold ends, counts as a legacy holder blocking the exclusive waiter. A
   // feature parent's handoff stays rowless (its parent hold is parked with it).
+  // The row keeps the REQUESTED mode; an exclusive request under a shared cover is recorded queued
+  // (not granted) so it is never run alongside unrelated shared holders.
   if (!own && processKey && cover.runKey.startsWith(PLAN_RUN_KEY_PREFIX)) {
     const ts = new Date().toISOString();
+    const mode: LockMode = requestedMode ?? "shared";
     await db.exec(
-      `INSERT INTO "repo_locks" ("repo","run_key","mode","state","requested_at","granted_at","process_key") VALUES (?,?,'shared','held',?,?,?)
+      `INSERT INTO "repo_locks" ("repo","run_key","mode","state","requested_at","granted_at","process_key") VALUES (?,?,?,?,?,?,?)
        ON CONFLICT("repo","run_key") DO NOTHING`,
-      [repo, prKey, ts, ts, processKey],
+      [repo, prKey, mode, coverTooWeak ? "queued" : "held", ts, coverTooWeak ? null : ts, processKey],
     );
-    return true;
+    return !coverTooWeak;
   }
+  if (!own && coverTooWeak) return false;
   if (own?.state !== "queued") return true;
   // An exclusive own request is NOT satisfied by a merely shared cover: report it unsatisfied so the
   // caller never reports a grant the run's own request does not have.
@@ -1068,7 +1080,7 @@ async function adoptOwnRowForVerifiedOwner(db: ReturnType<DataLayer["open"]>, re
  */
 export async function grantCoveredPrRun(
   data: DataLayer,
-  input: { repo: string; prKey: string; processKey: string | null },
+  input: { repo: string; prKey: string; processKey: string | null; mode?: LockMode },
 ): Promise<"granted" | "fenced" | "uncovered"> {
   const repo = normaliseRepo(input.repo);
   return withRepoLock(repo, async () => {
@@ -1082,7 +1094,7 @@ export async function grantCoveredPrRun(
     if (!(await isLiveIncarnation(data, input.prKey, input.processKey)).live) return "fenced";
     // A still-queued exclusive own request under a weaker (shared) cover is not protected: keep the run
     // waiting rather than reporting a grant it lacks.
-    return (await grantRowRedundantUnderCover(data, repo, input.prKey, input.processKey)) ? "granted" : "fenced";
+    return (await grantRowRedundantUnderCover(data, repo, input.prKey, input.processKey, input.mode ?? null)) ? "granted" : "fenced";
   });
 }
 

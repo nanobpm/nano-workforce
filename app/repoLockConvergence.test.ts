@@ -205,6 +205,32 @@ test("issue #1529 review: a first-acquired plan-covered slice is parkable — de
   assertEquals(lockRow(raw, "o/r#2")?.state, "held", "the waiting slice does not block the exclusive run");
   assertEquals(await reacquireParkedPrRunLock(full, engine, "o/r#50"), false);
 });
+test("issue #1529 review: a FIRST exclusive acquisition under a shared plan cover is not granted as shared", async () => {
+  const { data, raw, engine, app } = world();
+  await planAndExclusiveWaiter(data, raw, engine);
+  coveredSlice(raw);
+  pr(raw, "o/r#50", "converging", "c1");
+  assertEquals(await acquire(job({ prKey: "o/r#50", repo: REPO, lockMode: "exclusive" }), app), { lockGranted: false });
+  assertEquals(lockModeRow(raw, "o/r#50"), "exclusive", "the requested mode is preserved");
+  assertEquals(lockRow(raw, "o/r#50")?.state, "queued");
+});
+
+test("issue #1529 review: a FIRST exclusive acquisition under an exclusive plan cover keeps its exclusive mode", async () => {
+  const { data, raw, engine, app } = world();
+  raw
+    .prepare(`INSERT INTO plans (plan_key, repo, issue_number, issue_url, status, process_key, created_at, updated_at) VALUES ('o/r#7', ?, 7, 'u', 'planning', 'p1', 't', 't')`)
+    .run(REPO);
+  coveredSlice(raw);
+  await acquireRepoLock(data, engine, { repo: REPO, runKey: "plan:o/r#7", mode: "exclusive", processKey: "p1" });
+  pr(raw, "o/r#50", "converging", "c1");
+  assertEquals(await acquire(job({ prKey: "o/r#50", repo: REPO, lockMode: "exclusive" }), app), { lockGranted: true });
+  assertEquals(lockModeRow(raw, "o/r#50"), "exclusive");
+  assertEquals(lockRow(raw, "o/r#50")?.state, "held");
+});
+
+function lockModeRow(raw: DatabaseSync, runKey: string): unknown {
+  return raw.prepare(`SELECT mode FROM repo_locks WHERE run_key = ?`).get(runKey)?.mode;
+}
 function coveredSlice(raw: DatabaseSync) {
   raw
     .prepare(`INSERT INTO plan_tasks (plan_key, task_index, task_id, status, pr_key, created_at, updated_at) VALUES ('o/r#7', 0, 't0', 'opened', 'o/r#50', 't', 't')`)

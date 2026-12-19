@@ -20,14 +20,14 @@ const handler: AppJobHandler<In> = async (job, app) => {
   const processKey = job.processInstanceKey == null ? null : String(job.processInstanceKey);
   // The cover is fenced on the PR's published owner, under the repo mutex (issue #1364 review): an
   // unpublished or superseded instance is granted nothing and re-checks, like an independent acquire.
+  const mode = lockModeOf(job.variables.lockMode);
   if (!featureKey && !planKey) {
-    const covered = await grantCoveredPrRun(app.data, { repo, prKey: runKey, processKey });
+    const covered = await grantCoveredPrRun(app.data, { repo, prKey: runKey, processKey, mode });
     if (covered !== "uncovered") {
       app.log.info("lock.acquire", { runKey, repo, covered: true, granted: covered === "granted" });
       return { lockGranted: covered === "granted" };
     }
   }
-  const mode = lockModeOf(job.variables.lockMode);
   const { granted } = await acquireRepoLock(app.data, app.engine, { repo, runKey, mode, processKey });
   app.log.info("lock.acquire", { runKey, repo, mode, granted });
   return { lockGranted: granted };
