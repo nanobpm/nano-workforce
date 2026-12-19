@@ -345,7 +345,7 @@ export function gateTargetsFromProbeTargetVar(row: { value: string; isTruncated?
   return h ? [h] : [];
 }
 
-// ── `feature_issue_settles` store (db/migrations/213) ────────────────────────────────────────────
+// ── `feature_issue_settles` store (db/migrations/223) ────────────────────────────────────────────
 
 /** Merged run incarnations with no settle row yet (an indexed anti-join, so the pass stays cheap), plus
  *  incarnations whose claim went stale (an interrupted start), marked by `stale_claim`. */
