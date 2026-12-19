@@ -1,3 +1,9 @@
+## [0.287.0](https://github.com/nanobpm/nano-workforce/compare/v0.286.0...v0.287.0) (2026-12-19)
+
+### Features
+
+* **capacity:** index-backed latest-sample lookup and accessible chart data tables ([#1483](https://github.com/nanobpm/nano-workforce/issues/1483)) ([944987a](https://github.com/nanobpm/nano-workforce/commit/944987a37b40dee5cefe2db73ec8fc1d2ccfc4b4)), closes [#1327](https://github.com/nanobpm/nano-workforce/issues/1327)
+
 ## [0.286.0](https://github.com/nanobpm/nano-workforce/compare/v0.285.3...v0.286.0) (2026-12-19)
 
 ### Features
