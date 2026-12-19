@@ -27,6 +27,7 @@
           <nano:extend name="autoMerge" type="boolean" optional="true" />
           <nano:extend name="humanApproval" type="boolean" optional="true" />
           <nano:extend name="autoResolveEscalations" type="boolean" optional="true" />
+          <nano:extend name="autoResolveEscalationsSource" type="string" optional="true" />
           <nano:extend name="claimIssue" type="boolean" optional="true" />
           <nano:extend name="answer" type="string" optional="true" />
           <nano:extend name="status" type="string" optional="true" />
@@ -85,6 +86,7 @@
         <nano:shape id="LockAcquireIn" name="Repo lock acquire — input">
           <nano:extend name="featureKey" type="string" optional="true" />
           <nano:extend name="planKey" type="string" optional="true" />
+          <nano:extend name="prKey" type="string" optional="true" />
           <nano:extend name="repo" type="string" />
           <nano:extend name="lockMode" type="string" optional="true" />
         </nano:shape>
@@ -94,6 +96,7 @@
         <nano:shape id="LockReleaseIn" name="Repo lock release — input">
           <nano:extend name="featureKey" type="string" optional="true" />
           <nano:extend name="planKey" type="string" optional="true" />
+          <nano:extend name="prKey" type="string" optional="true" />
           <nano:extend name="repo" type="string" />
         </nano:shape>
         <nano:shape id="ConvergeFeatureIn" name="Converge feature PR — input">
@@ -118,6 +121,7 @@
           <nano:extend name="probeTimeout" type="string" optional="true" />
           <nano:extend name="agentSlaTimeout" type="string" optional="true" />
           <nano:extend name="exclusive" type="boolean" optional="true" />
+          <nano:extend name="autoAcceptAfterRounds" type="integer" optional="true" />
         </nano:shape>
       </nano:shapes>
     </bpmn:extensionElements>
@@ -160,6 +164,11 @@
       <bpmn:outgoing>f_readiness_skip</bpmn:outgoing>
     </bpmn:exclusiveGateway>
     <bpmn:subProcess id="readiness-preflight" name="Await upstream readiness (preflight)">
+      <bpmn:extensionElements>
+        <zeebe:ioMapping>
+          <zeebe:input source="=null" target="readinessResolution" />
+        </zeebe:ioMapping>
+      </bpmn:extensionElements>
       <bpmn:incoming>f_readiness_gate</bpmn:incoming>
       <bpmn:outgoing>f_readiness_done</bpmn:outgoing>
       <bpmn:multiInstanceLoopCharacteristics>
@@ -224,7 +233,7 @@
       <bpmn:boundaryEvent id="be_pf_probe_timeout" name="Probe timed out" attachedToRef="preflight-probe-loop">
         <bpmn:outgoing>pf_probeTimedOut</bpmn:outgoing>
         <bpmn:timerEventDefinition id="ted_pf_probe_timeout">
-          <bpmn:timeDuration xsi:type="bpmn:tFormalExpression">=if probe.poll.timeoutMs != null then duration("PT" + string(ceiling(probe.poll.timeoutMs / 1000)) + "S") else probeTimeout</bpmn:timeDuration>
+          <bpmn:timeDuration xsi:type="bpmn:tFormalExpression">=if readinessResolution = "acknowledge" then "P1D" else if probe.poll.timeoutMs != null then duration("PT" + string(ceiling(probe.poll.timeoutMs / 1000)) + "S") else probeTimeout</bpmn:timeDuration>
         </bpmn:timerEventDefinition>
       </bpmn:boundaryEvent>
       <bpmn:serviceTask id="preflight-probe-last-attempt" name="Probe readiness (last attempt)">
@@ -253,6 +262,7 @@
           <zeebe:userTask />
           <zeebe:assignmentDefinition candidateGroups="operators" assignee="=if (is defined(escalationAssignee) and escalationAssignee != null and trim(string(escalationAssignee)) != &#34;&#34;) then escalationAssignee else &#34;&#34;" />
           <zeebe:ioMapping>
+            <zeebe:input source="=probe" target="escalatedProbe" />
             <zeebe:output source="=resolution" target="readinessResolution" />
             <zeebe:output source="=null" target="resolution" />
             <zeebe:output source="=null" target="answer" />

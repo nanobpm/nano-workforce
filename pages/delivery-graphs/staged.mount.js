@@ -614,7 +614,9 @@ export function mountStagedProposals(host, config = {}) {
       // Construct only the selected mode's fields: disabled fallback text must never leak into node
       // or checkout-less dispatches, and repoless must never be inferred from blank fields. The
       // escalation-steward opt-in is mode-independent — include it whenever the operator checked it.
-      const autoResolve = pending.autoResolveEscalations === true ? { autoResolveEscalations: true } : {};
+      // Always send the checkbox state explicitly (issue #1357): omitting it on an unchecked box would
+      // fall back to the project default NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT, so an opt-out could enable it.
+      const autoResolve = { autoResolveEscalations: pending.autoResolveEscalations === true };
       const payload = mode === "fallback"
         ? { digest, repository, baseBranch, ...autoResolve }
         : mode === "repoless" ? { digest, repoless: true, ...autoResolve } : { digest, ...autoResolve };

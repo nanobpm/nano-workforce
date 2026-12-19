@@ -289,10 +289,13 @@ branch before escalating (`NANO_PR_MAX_CI_FIX_ROUNDS`, default 3). Conflicts, an
 exhausted budget, or an agent that can't fix the build escalate to a human; answer in
 the UI and the process re-arms and retries.
 
-Overlapping PRs are serialised automatically (always on). When a PR enrolls, nwf
-compares its changed files with the other in-flight PRs in the same repo. If they
-share files, the PR that is closer to merging goes first and the other waits for it
-(`waiting_deps`). An explicit `Depends-on:` always blocks; an
+Overlapping PRs are detected but **not** ordered by default (issue #1496). When a PR
+enrolls, nwf compares its changed files with the other in-flight PRs in the same repo
+and shows any overlap as informational; the merge queue and the rebase agent handle
+conflicts. Only an explicit `Depends-on:` / `dependsOn` makes a PR wait. A repo can opt
+back in with `"overlap": { "serialize": true, "minSharedFiles": 2 }` in its merge-protocol
+descriptor: then, for pairs sharing at least that many files, the PR that is closer to
+merging goes first and the other waits for it (`waiting_deps`). An explicit `Depends-on:` always blocks; an
 automatic overlap edge is waived if its leader stops (closed, cancelled, or converged
 without merge). Overlaps show in `nwf status`
 (`overlaps`) and in a section of each PR's body.

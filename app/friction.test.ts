@@ -16,8 +16,10 @@ import { renderFrictionNotes } from "./frictionNotes.ts";
 import { serialTx } from "./serialTx.ts";
 import {
   AGENT_INSTANCE_PAGE_SIZE,
-  listAllAgentInstances,
+  AGENT_INSTANCE_MAX_PAGES,
+  AGENT_INSTANCE_OVERLAP_MAX_PAGES,
   githubRestApi,
+  listWindowAgentInstances,
   acquireLease,
   buildDigest,
   captureFrictionFromJob,
@@ -63,7 +65,7 @@ import {
 } from "./friction.ts";
 
 const APP_ROOT = resolve(import.meta.dirname, "..");
-const CONFIG: FrictionConfig = { repo: "acme/friction", minOccurrences: 2, minRuns: 2, digestMaxChars: 24000, leaseMs: 6 * 60 * 60 * 1000 };
+const CONFIG: FrictionConfig = { repo: "acme/friction", minOccurrences: 2, minRuns: 2, digestMaxChars: 24000, leaseMs: 6 * 60 * 60 * 1000, verifyRuns: 3 };
 
 async function withData(fn: (data: DataLayer) => Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "nwf-friction-"));
@@ -158,14 +160,14 @@ test("buildDigest stays within its character bound", () => {
 
 // ── Collect: watermark ────────────────────────────────────────────────────────────────────────
 
-function engineStub(opts: { fail?: boolean; runs?: { key: string; at: string; records: AgentHistoryRecord[] }[] } = {}) {
+function engineStub(opts: { fail?: boolean; runs?: { key: string; at: string; startedAt?: string; records: AgentHistoryRecord[] }[] } = {}) {
   let reads = 0;
   const engine = {
     searchAgentInstancesPage: async () => {
       reads += 1;
       if (opts.fail) throw new Error("engine down");
       return {
-        items: (opts.runs ?? []).map((r) => ({ agentInstanceKey: r.key, status: "COMPLETED", completionDate: r.at, elementId: "implement-task" })),
+        items: (opts.runs ?? []).map((r) => ({ agentInstanceKey: r.key, status: "COMPLETED", completionDate: r.at, creationDate: r.startedAt, elementId: "implement-task" })),
         page: {},
       };
     },
@@ -251,8 +253,12 @@ function githubStub(open: FrictionIssue[] = [], pages?: FrictionIssue[][]) {
       calls.push("list");
       return { issues: allPages[page - 1] ?? [], more: page < allPages.length };
     },
+    getIssue: async () => null,
     reopen: async (_repo, n) => {
       calls.push(`reopen:${n}`);
+    },
+    close: async (_repo, n) => {
+      calls.push(`close:${n}`);
     },
     updateIssueBody: async (_repo, n) => {
       calls.push(`update:${n}`);
@@ -269,8 +275,9 @@ function githubStub(open: FrictionIssue[] = [], pages?: FrictionIssue[][]) {
     },
     listComments: async (_repo, n) => {
       calls.push(`comments:${n}`);
-      return comments.get(n) ?? [];
+      return (comments.get(n) ?? []).map((body, id) => ({ id, body }));
     },
+    updateComment: async () => {},
   };
   return { github, calls, created, comments };
 }
@@ -642,7 +649,8 @@ test("an inflated analyst count does not file: thresholds use the host recount (
     { github, config: CONFIG, window: WINDOW, observed: (fps) => (cited.push([...fps]), { occurrences: 1, runs: 1 }), leaseHeld: HELD, evidenceLinks: NOLINKS },
     parseFindings([finding({ occurrences: 50, runs: 20, signalFingerprints: ["fp-a"] })]).findings,
   );
-  assertEquals(cited, [["fp-a"]]);
+  // One per-fingerprint observation filter (issue #1382 review), then the aggregate recount.
+  assertEquals(cited, [["fp-a"], ["fp-a"]]);
   assertEquals(calls, ["list"]);
   assertEquals(res.skipped, 1);
 });
@@ -1162,6 +1170,30 @@ test("an oversized oldest run never advances the watermark past later unread run
   });
 });
 
+test("a byte-capped (truncated) run is ledgered but never counted as a clean run for fix verification (#1382 review)", async () => {
+  await withData(async (data) => {
+    const t0 = new Date("2026-01-02T00:00:00.000Z");
+    const huge = Array.from({ length: 20 }, (_, k) => rec("ASSISTANT", "q".repeat(1000), [], k));
+    const { engine } = engineStub({ runs: [{ key: "HUGE", at: new Date(t0.getTime() - 3600_000).toISOString(), records: huge }] });
+    await collectFriction({ data, engine, sweepKey: "S1", now: t0, config: CONFIG, baseUrl: "http://h", historyByteCap: 5000 });
+    assertEquals(data.source().db.all("SELECT run_key FROM friction_run_log"), [], "a truncated history cannot vouch for a clean run");
+  });
+});
+
+test("a truncated RE-READ revokes a run's earlier clean-run verification entry (#1382 review)", async () => {
+  await withData(async (data) => {
+    const t0 = new Date("2026-01-02T00:00:00.000Z");
+    const run = { key: "GROWS", at: new Date(t0.getTime() - 3600_000).toISOString(), records: [rec("ASSISTANT", "small", [], 0)] };
+    const { engine } = engineStub({ runs: [run] });
+    await collectFriction({ data, engine, sweepKey: "S1", now: t0, config: CONFIG, baseUrl: "http://h", historyByteCap: 5000 });
+    assertEquals(data.source().db.all<{ run_key: string }>("SELECT run_key FROM friction_run_log").map((r) => r.run_key), ["GROWS"]);
+    run.records = Array.from({ length: 20 }, (_, k) => rec("ASSISTANT", "q".repeat(1000), [], k));
+    run.at = new Date(t0.getTime() + 30 * 60_000).toISOString();
+    await collectFriction({ data, engine, sweepKey: "S2", now: new Date(t0.getTime() + 60 * 60_000), config: CONFIG, baseUrl: "http://h", historyByteCap: 5000 });
+    assertEquals(data.source().db.all("SELECT run_key FROM friction_run_log"), [], "a truncated re-read cannot keep vouching for the run");
+  });
+});
+
 // ── Self-reported friction (issue #1101) ─────────────────────────────────────────────────────
 
 test("parseFrictionNotes: absent/null/blank results are unchanged (no notes); valid notes are typed and redacted", () => {
@@ -1508,6 +1540,43 @@ test("a takeover racing the fenced commit cannot interleave writes after the fen
   });
 });
 
+test("collect records each run's own start time (creationDate) for fix verification (#1382)", async () => {
+  await withData(async (data) => {
+    const t0 = new Date("2026-01-02T00:00:00.000Z");
+    const at = new Date(t0.getTime() - 3600_000).toISOString();
+    const { engine } = engineStub({
+      runs: [
+        { key: "S", at, startedAt: "2026-01-01T20:00:00Z", records: [rec("ASSISTANT", "x", [], 0)] },
+        { key: "U", at, records: [rec("ASSISTANT", "y", [], 0)] },
+      ],
+    });
+    await collectFriction({ data, engine, sweepKey: "S1", now: t0, config: CONFIG, baseUrl: "http://h" });
+    const rows = data.source().db.all<{ run_key: string; started_at: string | null }>("SELECT run_key, started_at FROM friction_run_log ORDER BY run_key").map((r) => ({ ...r }));
+    assertEquals(rows, [
+      { run_key: "S", started_at: "2026-01-01T20:00:00.000Z" },
+      { run_key: "U", started_at: null },
+    ]);
+  });
+});
+
+test("a DEFERRED re-read (after a complete candidate) revokes the run's earlier verification entry (#1382 review)", async () => {
+  await withData(async (data) => {
+    const t0 = new Date("2026-01-02T00:00:00.000Z");
+    const run = { key: "GROWS", at: new Date(t0.getTime() - 3600_000).toISOString(), records: [rec("ASSISTANT", "small", [], 0)] };
+    const runs = [run];
+    const { engine } = engineStub({ runs });
+    await collectFriction({ data, engine, sweepKey: "S1", now: t0, config: CONFIG, baseUrl: "http://h", historyByteCap: 5000 });
+    assertEquals(data.source().db.all<{ run_key: string }>("SELECT run_key FROM friction_run_log").map((r) => r.run_key), ["GROWS"]);
+    // A small, older candidate is read in full first; the grown re-read then hits the cap and is deferred.
+    runs.unshift({ key: "SMALL", at: new Date(t0.getTime() + 10 * 60_000).toISOString(), records: [rec("ASSISTANT", "tiny", [], 0)] });
+    run.records = Array.from({ length: 20 }, (_, k) => rec("ASSISTANT", "q".repeat(1000), [], k));
+    run.at = new Date(t0.getTime() + 30 * 60_000).toISOString();
+    await collectFriction({ data, engine, sweepKey: "S2", now: new Date(t0.getTime() + 60 * 60_000), config: CONFIG, baseUrl: "http://h", historyByteCap: 5000 });
+    const keys = data.source().db.all<{ run_key: string }>("SELECT run_key FROM friction_run_log ORDER BY run_key").map((r) => r.run_key);
+    assertEquals(keys, ["SMALL"], "a deferred (unread) re-read cannot keep vouching for the run");
+  });
+});
+
 // ── Write-replay idempotency (issue #1077) ──────────────────────────────────────────────────────
 
 test("a replayed filing job reconciles by its sweep marker: no second recurrence comment", async () => {
@@ -1539,6 +1608,7 @@ test("a replayed filing job reports the issue it already created instead of comm
 });
 
 test("collect pages agent instances past the first server page (#1076)", async () => {
+  const at = "2026-01-01T12:00:00.000Z";
   const pages: Record<string, { keys: string[]; next?: string }> = {
     first: { keys: ["A1", "A2"], next: "c1" },
     c1: { keys: ["A2", "A3"], next: "c2" },
@@ -1549,15 +1619,134 @@ test("collect pages agent instances past the first server page (#1076)", async (
     searchAgentInstancesPage: async (q: { page?: { after?: string; limit?: number } }) => {
       requests.push(q.page);
       const p = pages[q.page?.after ?? "first"];
-      return { items: p.keys.map((k) => ({ agentInstanceKey: k, status: "COMPLETED" })), page: { endCursor: p.next } };
+      return { items: p.keys.map((k) => ({ agentInstanceKey: k, status: "COMPLETED", lastUpdatedDate: at })), page: { endCursor: p.next } };
     },
   } as any;
-  const all = await listAllAgentInstances(engine);
+  const listed = await listWindowAgentInstances(engine, { readStart: "2026-01-01T00:00:00.000Z", windowEnd: "2026-01-02T00:00:00.000Z" });
   assertEquals(
-    all.map((r) => r.agentInstanceKey),
+    listed.runs.map((r) => r.agentInstanceKey),
     ["A1", "A2", "A3", "A4"],
   );
+  assertEquals(listed.truncated, false);
   assertEquals(requests, [{ limit: AGENT_INSTANCE_PAGE_SIZE }, { after: "c1", limit: AGENT_INSTANCE_PAGE_SIZE }, { after: "c2", limit: AGENT_INSTANCE_PAGE_SIZE }]);
+});
+
+test("an empty mapped page with a continuation cursor does not end the listing (#1499 review)", async () => {
+  const at = "2026-01-01T12:00:00.000Z";
+  const pages: Record<string, { keys: string[]; next?: string }> = {
+    first: { keys: ["A1"], next: "c1" },
+    c1: { keys: [], next: "c2" },
+    c2: { keys: ["A2"] },
+  };
+  const engine = {
+    searchAgentInstancesPage: async (q: { page?: { after?: string } }) => {
+      const p = pages[q.page?.after ?? "first"];
+      return { items: p.keys.map((k) => ({ agentInstanceKey: k, status: "COMPLETED", lastUpdatedDate: at })), page: { endCursor: p.next } };
+    },
+  } as any;
+  const listed = await listWindowAgentInstances(engine, { readStart: "2026-01-01T00:00:00.000Z", windowEnd: "2026-01-02T00:00:00.000Z" });
+  assertEquals(listed.runs.map((r) => r.agentInstanceKey), ["A1", "A2"]);
+  assertEquals(listed.truncated, false);
+});
+
+/** A fake engine holding `total` agent instances, one per minute from `base`, that honours the
+ *  `lastUpdatedDate` window filter, the ASC sort and the cursor (issue #1491). */
+function bigEngine(total: number, base: number, opts: { honourFilter?: boolean; stepMs?: number } = {}) {
+  const all = Array.from({ length: total }, (_, i) => ({
+    agentInstanceKey: `K${i}`,
+    processInstanceKey: `P${i}`,
+    status: "COMPLETED",
+    elementId: "implement-task",
+    lastUpdatedDate: new Date(base + i * (opts.stepMs ?? 60_000)).toISOString(),
+  }));
+  const requests: { filter?: unknown; sort?: unknown; page?: { after?: string; limit?: number } }[] = [];
+  const engine = {
+    searchAgentInstancesPage: async (q: { filter?: { lastUpdatedDate?: { $gt: string; $lte: string } }; page?: { after?: string; limit?: number } }) => {
+      requests.push(q);
+      const w = q.filter?.lastUpdatedDate;
+      const matching = opts.honourFilter === false || !w ? all : all.filter((r) => r.lastUpdatedDate > w.$gt && r.lastUpdatedDate <= w.$lte);
+      const from = q.page?.after ? Number(q.page.after) : 0;
+      const limit = q.page?.limit ?? 100;
+      const items = matching.slice(from, from + limit);
+      return { items, page: { totalItems: matching.length, endCursor: from + limit < matching.length ? String(from + limit) : undefined } };
+    },
+    searchAgentInstanceHistoryPage: async () => ({ items: [], page: {} }),
+    searchJobs: async () => [],
+    searchIncidents: async () => [],
+  } as any;
+  return { engine, requests };
+}
+
+test("issue #1491: collect over a 22k-instance engine reads only the in-window pages", async () => {
+  await withData(async (data) => {
+    const now = new Date("2026-01-20T00:00:00.000Z");
+    // 22,000 runs, one per minute, ending at `now`: the first-sweep lookback holds only the newest ones.
+    const total = 22_000;
+    const { engine, requests } = bigEngine(total, now.getTime() - (total - 1) * 60_000);
+    const res = await collectFriction({ data, engine, sweepKey: "S1", now, config: CONFIG, baseUrl: "http://h" });
+    const inWindow = 24 * 60; // FIRST_SWEEP_LOOKBACK is one day
+    assert(res.runsSwept <= inWindow + 1, `swept ${res.runsSwept}`);
+    assert(requests.length <= Math.ceil(inWindow / AGENT_INSTANCE_PAGE_SIZE) + 1, `read ${requests.length} pages`);
+    for (const q of requests) assert(q.filter, "every agent-instance page carries a server-side filter");
+    // A re-activated job for the same sweep does not re-walk.
+    const before = requests.length;
+    await collectFriction({ data, engine, sweepKey: "S1", now, config: CONFIG, baseUrl: "http://h" });
+    assertEquals(requests.length, before, "a re-activated collect returns the stored result");
+  });
+});
+
+test("issue #1491: an engine that ignores the filter is still bounded by the page ceiling", async () => {
+  const base = Date.parse("2020-01-01T00:00:00.000Z");
+  const { engine, requests } = bigEngine(22_000, base, { honourFilter: false });
+  const listed = await listWindowAgentInstances(engine, { readStart: "2026-01-01T00:00:00.000Z", windowEnd: "2026-01-02T00:00:00.000Z" });
+  assertEquals(requests.length, AGENT_INSTANCE_MAX_PAGES);
+  assertEquals(listed.truncated, true);
+  assertEquals(listed.runs, []);
+});
+
+test("issue #1491: a window over the page ceiling clamps the watermark to the last listed run", async () => {
+  await withData(async (data) => {
+    const now = new Date("2026-01-02T00:00:00.000Z");
+    const total = (AGENT_INSTANCE_MAX_PAGES + 2) * AGENT_INSTANCE_PAGE_SIZE;
+    // Every run inside the one-day first-sweep window, one per second.
+    const start = Date.parse("2026-01-01T00:00:00.000Z") + 1000;
+    const all = bigEngine(total, start, { stepMs: 1000 });
+    const engine = all.engine;
+    const res = await collectFriction({ data, engine, sweepKey: "S1", now, config: CONFIG, baseUrl: "http://h" });
+    assertEquals(all.requests.length, AGENT_INSTANCE_MAX_PAGES);
+    // Tie-safe: the watermark sits strictly before the last listed instant, so a tie split by the
+    // page ceiling is re-listed next sweep.
+    const last = start + (AGENT_INSTANCE_MAX_PAGES * AGENT_INSTANCE_PAGE_SIZE - 1) * 1000;
+    const expected = new Date(last - 1).toISOString();
+    assertEquals(res.windowEnd, expected);
+    assertEquals(readWatermark(data), expected);
+  });
+});
+
+test("#1499 review: every page — already swept or not — is charged against the page/byte budget", async () => {
+  await withData(async (data) => {
+    const tie = Date.parse("2026-01-01T12:00:00.000Z");
+    const total = (AGENT_INSTANCE_MAX_PAGES + 2) * AGENT_INSTANCE_PAGE_SIZE;
+    const { engine, requests } = bigEngine(total, tie, { stepMs: 0 });
+    await collectFriction({ data, engine, sweepKey: "S1", now: new Date("2026-01-02T00:00:00.000Z"), config: CONFIG, baseUrl: "http://h" });
+    const before = requests.length;
+    const warns: { msg: string; meta?: Record<string, unknown> }[] = [];
+    const log = { warn: (msg: string, meta?: Record<string, unknown>) => warns.push({ msg, meta }) };
+    const second = await collectFriction({ data, engine, sweepKey: "S2", now: new Date("2026-01-02T01:00:00.000Z"), config: CONFIG, baseUrl: "http://h", log });
+    // The re-listed, already-swept tie pages are NOT free: the whole sweep stays within the ceiling.
+    assert(requests.length - before <= AGENT_INSTANCE_MAX_PAGES + AGENT_INSTANCE_OVERLAP_MAX_PAGES, `read ${requests.length - before} pages`);
+    assertEquals(second.runsSwept, 0);
+    // A tie filling the whole ceiling is logged loudly (durable continuation is out of scope).
+    assert(warns.some((w) => /STALLED/.test(w.msg) && w.meta?.tieInstant === new Date(tie).toISOString()), JSON.stringify(warns));
+  });
+});
+
+test("#1499 review: a truncated listing spanning distinct instants is not reported as a tie stall", async () => {
+  const { engine } = bigEngine((AGENT_INSTANCE_MAX_PAGES + 1) * AGENT_INSTANCE_PAGE_SIZE, Date.parse("2026-01-01T00:00:01.000Z"), { stepMs: 1 });
+  const listed = await listWindowAgentInstances(engine, { readStart: "2026-01-01T00:00:00.000Z", windowEnd: "2026-01-02T00:00:00.000Z" });
+  assertEquals(listed.truncated, true);
+  assertEquals(listed.tieStall, false);
+  assertEquals(listed.pages, AGENT_INSTANCE_MAX_PAGES);
 });
 
 test("issue #1078: a failed filing keeps its findings and the next sweep's replay re-files them once", async () => {
@@ -1975,4 +2164,202 @@ test("file:// URLs from different home-directory worktrees share a fingerprint (
   assertEquals(a, b);
   assert(!/alice|bob|fix-alpha|fix-beta/.test(a), a);
   assert(normaliseMessage("Cannot find module file:///home/alice/code/nwf-worktrees/fix-alpha/src/b.ts") !== a);
+});
+
+// ── #1499 review round 4: overlap listing starved by already-swept rows ─────────────────────────
+
+test("already-swept overlap rows are charged against the overlap budget and a truncated overlap is logged (#1499 review)", async () => {
+  await withData(async (data) => {
+    const t0 = new Date("2026-01-02T00:00:00.000Z");
+    type Row = { agentInstanceKey: string; processInstanceKey: string; status: string; elementId: string; lastUpdatedDate: string };
+    const rows: Row[] = [];
+    const row = (k: string, ms: number): Row => ({ agentInstanceKey: k, processInstanceKey: `P${k}`, status: "COMPLETED", elementId: "implement-task", lastUpdatedDate: new Date(ms).toISOString() });
+    // 600 rows in the hour behind t0 — more than the overlap's five-page budget.
+    for (let k = 0; k < 600; k++) rows.push(row(`OLD${k}`, t0.getTime() - 50 * 60_000 + k * 1000));
+    const engine = {
+      searchAgentInstancesPage: async (q: { filter?: { lastUpdatedDate?: { $gt: string; $lte: string } }; page?: { after?: string; limit?: number } }) => {
+        const w = q.filter?.lastUpdatedDate;
+        const m = rows.filter((r) => !w || (r.lastUpdatedDate > w.$gt && r.lastUpdatedDate <= w.$lte)).sort((a, b) => a.lastUpdatedDate.localeCompare(b.lastUpdatedDate));
+        const from = q.page?.after ? Number(q.page.after) : 0;
+        const limit = q.page?.limit ?? 100;
+        return { items: m.slice(from, from + limit), page: { endCursor: from + limit < m.length ? String(from + limit) : undefined } };
+      },
+      searchAgentInstanceHistoryPage: async (key: string) => ({
+        items: key === "LATE" ? [rec("TOOL_RESULT", "Blocked by nano-coder permissions: late", [], 9)] : [],
+        page: {},
+      }),
+      searchJobs: async () => [],
+      searchIncidents: async () => [],
+    } as any;
+    for (let i = 0; i < 5; i++) await collectFriction({ data, engine, sweepKey: `S0-${i}`, now: t0, config: CONFIG, baseUrl: "http://h" });
+    // Visible only now, AFTER every swept row in the overlap hour.
+    rows.push(row("LATE", t0.getTime() - 30_000));
+    // Operator decision (#1499): every page counts, so 600 swept overlap rows exhaust the five-page
+    // overlap budget; durable continuation past them is out of scope. The cost stays bounded and the
+    // truncation is surfaced instead of silently re-reading unbounded swept pages.
+    const warns: string[] = [];
+    const listed = await listWindowAgentInstances(
+      engine,
+      { readStart: new Date(t0.getTime() - 3600_000).toISOString(), windowEnd: t0.toISOString() },
+      { maxPages: AGENT_INSTANCE_OVERLAP_MAX_PAGES },
+    );
+    assertEquals(listed.pages, AGENT_INSTANCE_OVERLAP_MAX_PAGES);
+    assertEquals(listed.truncated, true);
+    assert(listed.bytes > 0, "swept pages are charged bytes too");
+    await collectFriction({ data, engine, sweepKey: "S1", now: new Date(t0.getTime() + 60_000), config: CONFIG, baseUrl: "http://h", log: { warn: (m) => warns.push(m) } });
+    assert(warns.some((m) => /overlap listing ceiling reached/.test(m)), JSON.stringify(warns));
+    // A truncated OVERLAP withholds clean-run verification just like a truncated new region (#1382 review).
+    const flag = data.source().db.all<{ t: number | null }>("SELECT listing_truncated AS t FROM friction_sweeps WHERE sweep_key = 'S1'")[0]?.t;
+    assertEquals(flag, 1);
+  });
+});
+
+test("a truncated overlap never holds the watermark: successive sweeps reach later runs past a full new region (#1499 review)", async () => {
+  await withData(async (data) => {
+    const t0 = new Date("2026-01-02T00:00:00.000Z");
+    type Row = { agentInstanceKey: string; processInstanceKey: string; status: string; elementId: string; lastUpdatedDate: string };
+    const rows: Row[] = [];
+    const row = (k: string, ms: number): Row => ({ agentInstanceKey: k, processInstanceKey: `P${k}`, status: "COMPLETED", elementId: "implement-task", lastUpdatedDate: new Date(ms).toISOString() });
+    // 600 distinct swept runs in the overlap hour — more than the overlap's page ceiling.
+    for (let k = 0; k < 600; k++) rows.push(row(`OLD${k}`, t0.getTime() - 50 * 60_000 + k * 1000));
+    const engine = {
+      searchAgentInstancesPage: async (q: { filter?: { lastUpdatedDate?: { $gt: string; $lte: string } }; page?: { after?: string; limit?: number } }) => {
+        const w = q.filter?.lastUpdatedDate;
+        const m = rows.filter((r) => !w || (r.lastUpdatedDate > w.$gt && r.lastUpdatedDate <= w.$lte)).sort((a, b) => a.lastUpdatedDate.localeCompare(b.lastUpdatedDate));
+        const from = q.page?.after ? Number(q.page.after) : 0;
+        const limit = q.page?.limit ?? 100;
+        return { items: m.slice(from, from + limit), page: { endCursor: from + limit < m.length ? String(from + limit) : undefined } };
+      },
+      searchAgentInstanceHistoryPage: async (key: string) => ({
+        items: key === "TARGET" ? [rec("TOOL_RESULT", "Blocked by nano-coder permissions: target", [], 9)] : [],
+        page: {},
+      }),
+      searchJobs: async () => [],
+      searchIncidents: async () => [],
+    } as any;
+    for (let i = 0; i < 8; i++) await collectFriction({ data, engine, sweepKey: `S0-${i}`, now: t0, config: CONFIG, baseUrl: "http://h" });
+    // A new region larger than its own ceiling, then the target run after it.
+    const newCount = AGENT_INSTANCE_PAGE_SIZE * AGENT_INSTANCE_MAX_PAGES + 50;
+    for (let k = 0; k < newCount; k++) rows.push(row(`NEW${k}`, t0.getTime() + 1000 + k * 10));
+    rows.push(row("TARGET", t0.getTime() + 1000 + newCount * 10 + 1000));
+    const now = new Date(t0.getTime() + 3600_000);
+    for (let i = 0; i < 4; i++) await collectFriction({ data, engine, sweepKey: `S1-${i}`, now, config: CONFIG, baseUrl: "http://h", log: { warn: () => {} } });
+    const hits = data.source().db.all<{ run_key: string }>("SELECT run_key FROM friction_signals WHERE run_key = 'pi:PTARGET'");
+    assert(hits.length > 0, "successive sweeps made forward progress past the truncated overlap and reached TARGET");
+  });
+});
+
+// ── Issue #1536: in-progress sweep claim + full-envelope byte accounting ─────────────────────────────
+
+test("a concurrent re-activation of an in-progress sweep waits for it and replays — no second window read (#1536)", async () => {
+  await withData(async (data) => {
+    let release: () => void = () => {};
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    let reads = 0;
+    let started: () => void = () => {};
+    const readStarted = new Promise<void>((r) => {
+      started = r;
+    });
+    const engine = {
+      searchAgentInstancesPage: async () => {
+        reads += 1;
+        started();
+        await gate;
+        return { items: [{ agentInstanceKey: "R1", status: "COMPLETED", completionDate: "2026-01-01T12:00:00.000Z", elementId: "x" }], page: {} };
+      },
+      searchAgentInstanceHistoryPage: async () => ({ items: [rec("TOOL_RESULT", "Blocked by nano-coder permissions: x")], page: {} }),
+      searchJobs: async () => [],
+      searchIncidents: async () => [],
+    } as any;
+    const now = new Date("2026-01-02T00:00:00.000Z");
+    const first = collectFriction({ data, engine, sweepKey: "SC1", now, config: CONFIG, baseUrl: "http://h" });
+    // Re-activate only once the first attempt is blocked mid page read (not merely at its start).
+    await readStarted;
+    const second = collectFriction({ data, engine, sweepKey: "SC1", now, config: CONFIG, baseUrl: "http://h" });
+    release();
+    const [a, b] = await Promise.all([first, second]);
+    assertEquals(reads, 1, "the re-activation must not redo the window read");
+    assertEquals(a.status, "collected");
+    assertEquals(b, a);
+    // The claim is released once settled: a later retry replays the stored row (still one read).
+    const third = await collectFriction({ data, engine, sweepKey: "SC1", now, config: CONFIG, baseUrl: "http://h" });
+    assertEquals(third.signalCount, 1);
+    assertEquals(reads, 1);
+    assert(third !== a, "a settled claim is released: the retry builds a fresh result from the stored sweep");
+    assertEquals(third.openFindings, []);
+  });
+});
+
+test("a failed in-progress sweep releases its claim so a later re-activation retries (#1536)", async () => {
+  await withData(async (data) => {
+    let fail = true;
+    let reads = 0;
+    const engine = {
+      searchAgentInstancesPage: async () => {
+        reads += 1;
+        if (fail) throw new Error("engine down");
+        return { items: [], page: {} };
+      },
+      searchAgentInstanceHistoryPage: async () => ({ items: [], page: {} }),
+      searchJobs: async () => [],
+      searchIncidents: async () => [],
+    } as any;
+    const now = new Date("2026-01-02T00:00:00.000Z");
+    await collectFriction({ data, engine, sweepKey: "SF", now, config: CONFIG, baseUrl: "http://h" }).then(
+      () => assert(false, "expected a throw"),
+      () => {},
+    );
+    fail = false;
+    const res = await collectFriction({ data, engine, sweepKey: "SF", now, config: CONFIG, baseUrl: "http://h" });
+    assertEquals(res.status, "noop");
+    assertEquals(reads, 2);
+  });
+});
+
+test("listing byte accounting charges the whole response envelope, not just the item bodies (#1536)", async () => {
+  const p1 = { items: [{ agentInstanceKey: "R1", status: "COMPLETED", completionDate: "2026-01-01T12:00:00.000Z" }], page: { totalItems: 2, endCursor: "c".repeat(500), hasMoreTotalItems: true } };
+  const p2 = { items: [{ agentInstanceKey: "R2", status: "COMPLETED", completionDate: "2026-01-01T13:00:00.000Z" }], page: { totalItems: 2, hasMoreTotalItems: false } };
+  const engine = { searchAgentInstancesPage: async (q: { page?: { after?: string } }) => (q.page?.after ? p2 : p1) } as any;
+  const listed = await listWindowAgentInstances(engine, { readStart: "2026-01-01T00:00:00.000Z", windowEnd: "2026-01-02T00:00:00.000Z" });
+  assertEquals(listed.bytes, Buffer.byteLength(JSON.stringify(p1), "utf8") + Buffer.byteLength(JSON.stringify(p2), "utf8"));
+});
+
+test("in-progress claims are scoped per data layer — another database's sweep never replays (#1536)", async () => {
+  await withData(async (dataA) => {
+    await withData(async (dataB) => {
+      let release: () => void = () => {};
+      const gate = new Promise<void>((r) => {
+        release = r;
+      });
+      let reads = 0;
+      const engine = {
+        searchAgentInstancesPage: async () => {
+          reads += 1;
+          await gate;
+          return { items: [], page: {} };
+        },
+        searchAgentInstanceHistoryPage: async () => ({ items: [], page: {} }),
+        searchJobs: async () => [],
+        searchIncidents: async () => [],
+      } as any;
+      const now = new Date("2026-01-02T00:00:00.000Z");
+      const a = collectFriction({ data: dataA, engine, sweepKey: "SD", now, config: CONFIG, baseUrl: "http://h" });
+      const b = collectFriction({ data: dataB, engine, sweepKey: "SD", now, config: CONFIG, baseUrl: "http://h" });
+      await new Promise((r) => setTimeout(r, 20));
+      release();
+      await Promise.all([a, b]);
+      assert(reads >= 2, `each database reads its own window (reads=${reads})`);
+      assert(dataB.source().db.all("SELECT 1 FROM friction_sweeps WHERE sweep_key = 'SD'").length === 1, "B recorded its own sweep");
+    });
+  });
+});
+
+test("a home path outside a worktree collapses like any other absolute path (#1382 review)", () => {
+  const home = normaliseMessage("ENOENT: no such file /home/alice/repo/src/x.ts");
+  const srv = normaliseMessage("ENOENT: no such file /srv/repo/src/x.ts");
+  const tilde = normaliseMessage("ENOENT: no such file ~/repo/src/x.ts");
+  assertEquals(home, srv);
+  assertEquals(tilde, srv);
 });

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { type LockEntry, planGrants, releaseLock, requestLock } from "./repoLock.ts";
+import { type LockEntry, lockBlockers, planGrants, releaseLock, requestLock } from "./repoLock.ts";
 
 const q = (runKey: string, mode: LockEntry["mode"], t: string, dependents: readonly string[] = []): LockEntry => ({
   runKey,
@@ -141,4 +141,25 @@ test("a held prerequisite's branch drains before a queued-only sibling on a time
     assert.deepEqual(planGrants(xs), ["z"]);
     assert.deepEqual(planGrants([...xs].reverse()), ["z"]);
   }
+});
+
+test("lockBlockers: mode-aware — a shared waiter is blocked by the exclusive queued ahead, not the shared holder", () => {
+  const b = lockBlockers([h("a", "shared", "1"), q("b", "exclusive", "2"), q("c", "shared", "3")]);
+  assert.deepEqual([...b], [["b", ["a"]], ["c", ["b"]]]);
+});
+
+test("lockBlockers: implicit holders block an exclusive waiter only; a prerequisite ignores its dependent", () => {
+  assert.deepEqual([...lockBlockers([q("x", "exclusive", "1"), q("s", "shared", "2")], ["legacy"])], [["x", ["legacy"]], ["s", ["x"]]]);
+  const pre: LockEntry = { ...q("p", "exclusive", "3"), dependents: ["x"] };
+  assert.deepEqual(lockBlockers([h("x", "exclusive", "1"), pre]).get("p"), []);
+});
+
+test("lockBlockers: walks the prerequisite-aware grant order, not raw FIFO", () => {
+  const d: LockEntry = { ...q("d", "shared", "3"), dependents: ["x"] };
+  const entries = [q("x", "exclusive", "1"), q("y", "exclusive", "2"), d];
+  assert.deepEqual(planGrants(entries), ["d"]);
+  const b = lockBlockers(entries);
+  assert.deepEqual(b.get("d"), []);
+  assert.deepEqual(b.get("x"), ["d"]);
+  assert.deepEqual(b.get("y"), ["d", "x"]);
 });

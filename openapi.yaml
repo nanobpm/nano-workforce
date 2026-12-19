@@ -1505,7 +1505,7 @@ components:
         limit: { type: [integer, "null"] }
         nwf: { type: number, description: "Points attributed to nwf's own calls." }
         agent: { type: number, description: "Points attributed to agent calls reported by the broker." }
-        unattributed: { type: [number, "null"], description: "used minus attributed (the operator's own gh, other tools, uncosted calls)." }
+        unattributed: { type: [number, "null"], description: "used minus attributed, PER SNAPSHOT (issue 1410) — each sample interval's burn matched only against the calls in that interval (the operator's own gh, other tools, uncosted calls)." }
         calls: { type: integer }
         uncostedCalls: { type: integer }
     GithubUsageAlert:
@@ -1560,6 +1560,84 @@ components:
         breakdown: { $ref: "#/components/schemas/GithubUsageBreakdown" }
         topSpenders: { type: array, items: { $ref: "#/components/schemas/GithubUsageKeyTotal" } }
         alerts: { type: array, items: { $ref: "#/components/schemas/GithubUsageAlert" } }
+    ComputeMetrics:
+      type: object
+      description: Compute metrics over a set of foreground Bash commands (issue 1557). CPU/wall/RSS aggregate MEASURED commands only — unmeasured is not zero. RSS is a per-command OS maximum (max and nearest-rank P95), never summed.
+      required: [commands, measured, coverage, cpuSeconds, wallSeconds, cpuSecondsPerCommand, wallSecondsPerCommand, maxRssBytes, p95RssBytes, byStatus, byMeasurementState]
+      properties:
+        commands: { type: integer }
+        measured: { type: integer }
+        coverage: { type: number, nullable: true }
+        cpuSeconds: { type: number, nullable: true }
+        wallSeconds: { type: number, nullable: true }
+        cpuSecondsPerCommand: { type: number, nullable: true }
+        wallSecondsPerCommand: { type: number, nullable: true }
+        maxRssBytes: { type: number, nullable: true }
+        p95RssBytes: { type: number, nullable: true }
+        byStatus: { type: object, additionalProperties: { type: integer } }
+        byMeasurementState: { type: object, additionalProperties: { type: integer } }
+    ComputeGroup:
+      allOf:
+        - $ref: "#/components/schemas/ComputeMetrics"
+        - type: object
+          required: [key]
+          properties:
+            key: { type: string }
+    ComputePoint:
+      type: object
+      required: [t, commands, measured, cpuSeconds, wallSeconds, maxRssBytes]
+      properties:
+        t: { type: string }
+        commands: { type: integer }
+        measured: { type: integer }
+        cpuSeconds: { type: number, nullable: true }
+        wallSeconds: { type: number, nullable: true }
+        maxRssBytes: { type: number, nullable: true }
+    ComputeCollection:
+      type: object
+      description: Compute-usage collection health (issue 1557) — distinct from measurement coverage.
+      required: [neverRan, lastPassAt, lastCompleteAt, lagMs, partial, budgetExhausted, truncated, lastError, runsPending, runs, complete]
+      properties:
+        neverRan: { type: boolean }
+        lastPassAt: { type: string, nullable: true }
+        lastCompleteAt: { type: string, nullable: true }
+        lagMs: { type: integer, nullable: true }
+        partial: { type: boolean }
+        budgetExhausted: { type: boolean }
+        truncated: { type: boolean }
+        lastError: { type: string, nullable: true }
+        runsPending: { type: integer }
+        runs:
+          type: object
+          required: [total, finalized, partial, errored]
+          properties:
+            total: { type: integer }
+            finalized: { type: integer }
+            partial: { type: integer }
+            errored: { type: integer }
+        complete: { type: boolean }
+    ComputeSummary:
+      type: object
+      required: [since, from, to, filters, totals, series, collection]
+      properties:
+        since: { type: string, enum: ["24h", "7d", "30d", "90d"] }
+        from: { type: string }
+        to: { type: string }
+        filters: { type: object, additionalProperties: { type: string } }
+        totals: { $ref: "#/components/schemas/ComputeMetrics" }
+        series: { type: array, items: { $ref: "#/components/schemas/ComputePoint" } }
+        collection: { $ref: "#/components/schemas/ComputeCollection" }
+    ComputeBreakdown:
+      type: object
+      required: [since, from, to, filters, by, groups, collection]
+      properties:
+        since: { type: string, enum: ["24h", "7d", "30d", "90d"] }
+        from: { type: string }
+        to: { type: string }
+        filters: { type: object, additionalProperties: { type: string } }
+        by: { type: string, enum: [command, kind, scope, repo, model, agent, worker, stage, status] }
+        groups: { type: array, items: { $ref: "#/components/schemas/ComputeGroup" } }
+        collection: { $ref: "#/components/schemas/ComputeCollection" }
     GithubAgentCallBatch:
       type: object
       description: A batch of agent GitHub-call records from the supervisor's gh broker (issue 1345, wire contract githubUsage.agentCalls in app/contracts.ts). Records are validated one by one — a bad record is rejected without breaking the batch, so `records` items are loosely typed here.
@@ -2811,7 +2889,7 @@ components:
         kind does not seed is null.
       type: object
       additionalProperties: false
-      required: [converge, autoMerge, convergeOnly, maxRounds, blockedOn, readiness, autoResolveEscalations, customInstructions, baseBranch, agentSla, implementAgentSla]
+      required: [converge, autoMerge, convergeOnly, maxRounds, blockedOn, readiness, autoResolveEscalations, autoResolveEscalationsSource, customInstructions, baseBranch, agentSla, implementAgentSla]
       properties:
         converge:
           type: boolean
@@ -2854,6 +2932,11 @@ components:
               nullable: true
         autoResolveEscalations:
           type: boolean
+        autoResolveEscalationsSource:
+          type: string
+          nullable: true
+          enum: [explicit, default, null]
+          description: "Where autoResolveEscalations came from (issue 1357): explicit (the caller passed it) or default (NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT supplied it); null when the run kind does not seed it."
         customInstructions:
           type: object
           additionalProperties: false
@@ -3010,6 +3093,9 @@ components:
         humanApproval:
           type: boolean
           description: The EFFECTIVE humanApproval flag for this request (issue 1041); present only when `outcome` is `started` — omitted for `already-active`, whose live run keeps its own flags.
+        autoResolveEscalations:
+          type: boolean
+          description: Present (true) only on an `already-active` outcome when the request's explicit `autoResolveEscalations` opt-in was adopted onto the live run (issue 1357) — acknowledges the opt-in took effect even though the run's other flags were not applied.
         effective:
           $ref: "#/components/schemas/EffectiveSettings"
         warnings:
@@ -3431,6 +3517,7 @@ components:
             prState: { type: string, enum: [ready, merged, mergeable, checks-green, released], description: "pr: the declared PR state to wait for (default merged); `released`: merge commit in a published release." }
             epicState: { type: string, enum: [merged, done], description: "epic: the declared plan-fanout aggregate state to wait for (default merged) — both mean 'fully merged' (issue #568)." }
             issueState: { type: string, enum: [closed, completed, closed-by-pr-merged], description: "issue: the declared issue state to wait for (default completed) — `closed-by-pr-merged` also binds the merged closing PR as `closingPr` (issue #997)." }
+            includePrereleases: { type: boolean, description: "Released: accept prereleases too." }
         poll:
           type: object
           additionalProperties: false
@@ -4173,6 +4260,55 @@ components:
             - $ref: "#/components/schemas/CompileDeliveryGraphErrors"
         dispatch:
           $ref: "#/components/schemas/DeliveryGraphTextResult"
+    FrictionOutageRequest:
+      description: >-
+        Declare an outage window for the friction sweep (issue #1382). Signals whose real time falls
+        inside `[start, end]` are kept but excluded from thresholds, recurrence comments, reopening and
+        regression checks.
+      type: object
+      additionalProperties: false
+      required: [start, end, reason]
+      properties:
+        start:
+          type: string
+          description: ISO-8601 instant the outage began (inclusive).
+        end:
+          type: string
+          description: ISO-8601 instant the outage ended (inclusive).
+        reason:
+          type: string
+          description: Why (e.g. "engine outage").
+    FrictionFixRequest:
+      description: >-
+        Mark a friction issue "fixed in <version>, deployed at T" (issue #1382). Each sweep then reopens
+        it on a covered signal after T (outside outage windows), or closes it as verified once enough
+        clean runs were swept since T.
+      type: object
+      additionalProperties: false
+      required: [issue, version, deployedAt]
+      properties:
+        issue:
+          type: integer
+          description: The friction issue number in the findings repo.
+        version:
+          type: string
+          description: The release that carries the fix.
+        deployedAt:
+          type: string
+          description: ISO-8601 instant the fix was deployed.
+        repo:
+          type: string
+          description: The findings repo (owner/name); defaults to NANO_FRICTION_REPO.
+    FrictionActionResult:
+      description: "The outcome of a friction operator action (issue #1382)."
+      type: object
+      additionalProperties: true
+      required: [ok]
+      properties:
+        ok:
+          type: boolean
+        error:
+          type: string
     DeliveryGraphDismissRequest:
       description: >-
         The OPERATOR dismiss request (#520). The cockpit's staged-proposals grid posts the content
@@ -5825,6 +5961,84 @@ components:
         error:
           type: string
           description: Present on a non-terminal failure — the reason the cancel did not take, the tracked record was not reconciled, or no tracked record owns the key.
+    RepoLockList:
+      type: object
+      additionalProperties: false
+      required: [items, page]
+      properties:
+        items:
+          type: array
+          description: "The list items — the Camunda list shape (#972). One per repo."
+          items:
+            $ref: "#/components/schemas/RepoLockEntry"
+        page:
+          $ref: "#/components/schemas/ListPage"
+    RepoLockEntry:
+      type: object
+      additionalProperties: false
+      required: [repo, holders, queue, exclusivePending, draining, summary]
+      properties:
+        repo:
+          type: string
+        holders:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [runKey, mode, implicit, since, processInstanceKey]
+            properties:
+              runKey: { type: string }
+              mode: { type: string, enum: [shared, exclusive] }
+              implicit: { type: boolean, description: "A run started before the lock shipped, counted as a shared holder." }
+              since: { type: [string, "null"] }
+              processInstanceKey: { type: [string, "null"] }
+        queue:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [runKey, mode, position, since, processInstanceKey, waitingFor]
+            properties:
+              runKey: { type: string }
+              mode: { type: string, enum: [shared, exclusive] }
+              position: { type: integer, description: "1-based FIFO position." }
+              since: { type: string }
+              processInstanceKey: { type: [string, "null"] }
+              waitingFor: { type: array, items: { type: string } }
+        exclusivePending:
+          type: [string, "null"]
+        draining:
+          type: integer
+        summary:
+          type: string
+    RepoLockReleaseIntent:
+      type: object
+      additionalProperties: false
+      required: [repo, runKey]
+      properties:
+        repo:
+          type: string
+          description: The owner/repo.
+        runKey:
+          type: string
+          description: The lock run key (a feature key, PR key, or graph node key) as shown by `listRepoLocks`.
+        actor:
+          type: string
+          description: Who is releasing (audited). Defaults to `operator`.
+        reason:
+          type: string
+          description: Why (audited).
+    RepoLockReleaseResult:
+      type: object
+      additionalProperties: false
+      required: [repo, runKey, released, granted, actor, reason]
+      properties:
+        repo: { type: string }
+        runKey: { type: string }
+        released: { type: boolean }
+        granted: { type: array, items: { type: string } }
+        actor: { type: string }
+        reason: { type: [string, "null"] }
     RetryIncidentIntent:
       type: object
       additionalProperties: false
@@ -6068,6 +6282,88 @@ paths:
                 $ref: "#/components/schemas/CancelInstanceResult"
         "503":
           description: The app has no data source configured, so the cancel cannot be reconciled into the record.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+  /locks:
+    get:
+      operationId: listRepoLocks
+      x-cli:
+        command: [lock, status]
+        positional: [repo]
+      summary: "The per-repo lock state (issue #1320): per repo, the holders, the FIFO queue (position, since, the runs each waiter drains behind) and any pending exclusive request."
+      security:
+        - hookSecret: []
+        - {}
+      parameters:
+        - name: repo
+          in: query
+          example: "owner/repo"
+          required: false
+          schema:
+            type: string
+          description: "Only this owner/repo."
+      responses:
+        "200":
+          description: The repos with a live lock row.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RepoLockList"
+        "401":
+          description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+  /actions/lock/release:
+    post:
+      operationId: releaseRepoLockOperator
+      x-cli:
+        command: [lock, release]
+        positional: [repo, runKey]
+        audience: operator
+      # x-mcp exclusion: operator-only override for a stuck holder; agents escalate instead.
+      x-mcp:
+        exclude: true
+      summary: "Operator override (issue #1320): release a run's repo lock (held or queued) and grant the next waiter. Audited (actor, reason, released/granted rows are logged)."
+      security:
+        - hookSecret: []
+        - {}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RepoLockReleaseIntent"
+      responses:
+        "200":
+          description: The lock row was released; `granted` names the waiters granted as a result.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RepoLockReleaseResult"
+        "400":
+          description: Missing `repo` or `runKey`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "401":
+          description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "404":
+          description: The run holds no live lock on the repo (nothing released).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RepoLockReleaseResult"
+        "503":
+          description: No data layer.
           content:
             application/json:
               schema:
@@ -6744,6 +7040,215 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorBody"
+        "401":
+          description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+  /compute:
+    get:
+      operationId: getComputeSummary
+      x-cli:
+        command: [compute, summary]
+      summary: Foreground Bash compute usage over a range (issue 1557) — totals and an hourly series of commands, CPU and wall seconds, per-command cost, max/P95 command RSS bytes, status and measurement-state counters, measurement coverage, and collection health (lag, truncation, errors, completeness). Reads the derived projection only. Filters by command, kind, scope, repo, model, agent, worker, stage, status.
+      security:
+        - hookSecret: []
+        - {}
+      parameters:
+        - name: since
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: ["24h", "7d", "30d", "90d"]
+          description: "The range (default 24h)."
+        - name: command
+          in: query
+          required: false
+          schema: { type: string }
+          example: "npm"
+          description: "Only commands whose command is this value (`unknown` selects unattributed ones)."
+        - name: kind
+          in: query
+          required: false
+          schema: { type: string }
+          example: "test"
+          description: "Only commands whose kind is this value (`unknown` selects unattributed ones)."
+        - name: scope
+          in: query
+          required: false
+          schema: { type: string }
+          example: "workspace"
+          description: "Only commands whose scope is this value (`unknown` selects unattributed ones)."
+        - name: repo
+          in: query
+          required: false
+          schema: { type: string }
+          example: "owner/repo"
+          description: "Only commands whose repo is this value (`unknown` selects unattributed ones)."
+        - name: model
+          in: query
+          required: false
+          schema: { type: string }
+          example: "unknown"
+          description: "Only commands whose model is this value (`unknown` selects unattributed ones)."
+        - name: agent
+          in: query
+          required: false
+          schema: { type: string }
+          example: "senior:feature"
+          description: "Only commands whose agent is this value (`unknown` selects unattributed ones)."
+        - name: worker
+          in: query
+          required: false
+          schema: { type: string }
+          example: "worker-1"
+          description: "Only commands whose worker is this value (`unknown` selects unattributed ones)."
+        - name: stage
+          in: query
+          required: false
+          schema: { type: string }
+          example: "implement"
+          description: "Only commands whose stage is this value (`unknown` selects unattributed ones)."
+        - name: status
+          in: query
+          required: false
+          schema: { type: string }
+          example: "COMMITTED"
+          description: "Only commands whose status is this value (`unknown` selects unattributed ones)."
+      responses:
+        "200":
+          description: The compute summary.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ComputeSummary"
+        "400":
+          description: Unknown range or dimension.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "401":
+          description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+  /compute/breakdown:
+    get:
+      operationId: getComputeBreakdown
+      x-cli:
+        command: [compute, breakdown]
+      summary: Foreground Bash compute usage grouped by one dimension (issue 1557) — command, kind, scope, repo, model, agent, worker, stage, status — highest CPU first; unattributed rows stay as the `unknown` group. Same metrics and filters as getComputeSummary.
+      security:
+        - hookSecret: []
+        - {}
+      parameters:
+        - name: since
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: ["24h", "7d", "30d", "90d"]
+          description: "The range (default 24h)."
+        - name: by
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [command, kind, scope, repo, model, agent, worker, stage, status]
+          description: "The dimension to group by (default command)."
+        - name: command
+          in: query
+          required: false
+          schema: { type: string }
+          example: "npm"
+          description: "Only commands whose command is this value (`unknown` selects unattributed ones)."
+        - name: kind
+          in: query
+          required: false
+          schema: { type: string }
+          example: "test"
+          description: "Only commands whose kind is this value (`unknown` selects unattributed ones)."
+        - name: scope
+          in: query
+          required: false
+          schema: { type: string }
+          example: "workspace"
+          description: "Only commands whose scope is this value (`unknown` selects unattributed ones)."
+        - name: repo
+          in: query
+          required: false
+          schema: { type: string }
+          example: "owner/repo"
+          description: "Only commands whose repo is this value (`unknown` selects unattributed ones)."
+        - name: model
+          in: query
+          required: false
+          schema: { type: string }
+          example: "unknown"
+          description: "Only commands whose model is this value (`unknown` selects unattributed ones)."
+        - name: agent
+          in: query
+          required: false
+          schema: { type: string }
+          example: "senior:feature"
+          description: "Only commands whose agent is this value (`unknown` selects unattributed ones)."
+        - name: worker
+          in: query
+          required: false
+          schema: { type: string }
+          example: "worker-1"
+          description: "Only commands whose worker is this value (`unknown` selects unattributed ones)."
+        - name: stage
+          in: query
+          required: false
+          schema: { type: string }
+          example: "implement"
+          description: "Only commands whose stage is this value (`unknown` selects unattributed ones)."
+        - name: status
+          in: query
+          required: false
+          schema: { type: string }
+          example: "COMMITTED"
+          description: "Only commands whose status is this value (`unknown` selects unattributed ones)."
+      responses:
+        "200":
+          description: The compute breakdown.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ComputeBreakdown"
+        "400":
+          description: Unknown range or dimension.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "401":
+          description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+  /compute/status:
+    get:
+      operationId: getComputeStatus
+      x-cli:
+        command: [compute, status]
+      summary: Compute-usage collection health (issue 1557) — last pass, lag, partial/budget-truncated reads, errors, pending and finalized runs, and whether the projection is complete. Distinct from measurement coverage.
+      security:
+        - hookSecret: []
+        - {}
+      responses:
+        "200":
+          description: The collection health.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ComputeCollection"
         "401":
           description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
           content:
@@ -8318,6 +8823,9 @@ paths:
                                       - completed
                                       - closed-by-pr-merged
                                     description: 'issue: the declared issue state to wait for (default completed) — `closed-by-pr-merged` also binds the merged closing PR as `closingPr` (issue #997).'
+                                  includePrereleases:
+                                    type: boolean
+                                    description: 'Released: accept prereleases too.'
                               poll:
                                 type: object
                                 additionalProperties: false
@@ -8721,6 +9229,62 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/DeliveryGraphCompileAndDispatchResult"
+  /actions/friction/outage:
+    post:
+      operationId: addFrictionOutage
+      x-cli:
+        command: [friction, outage]
+        audience: operator
+      x-mcp:
+        exclude: true
+      summary: "Declare a friction-sweep outage window (issue #1382)."
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FrictionOutageRequest"
+      responses:
+        "200":
+          description: The outage window was stored.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FrictionActionResult"
+        "400":
+          description: The request was invalid. Nothing changed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FrictionActionResult"
+  /actions/friction/fixed:
+    post:
+      operationId: markFrictionFixed
+      x-cli:
+        command: [friction, fixed]
+        audience: operator
+      x-mcp:
+        exclude: true
+      summary: "Mark a friction issue fixed in a version deployed at a time, so each sweep checks the fix (issue #1382)."
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FrictionFixRequest"
+      responses:
+        "200":
+          description: The fix was recorded (re-marking resets the check).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FrictionActionResult"
+        "400":
+          description: The request was invalid. Nothing changed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FrictionActionResult"
   /actions/delivery-graph/dismiss:
     post:
       operationId: dismissProposal
@@ -9699,6 +10263,9 @@ paths:
                                   - completed
                                   - closed-by-pr-merged
                                 description: 'issue: the declared issue state to wait for (default completed) — `closed-by-pr-merged` also binds the merged closing PR as `closingPr` (issue #997).'
+                              includePrereleases:
+                                type: boolean
+                                description: 'Released: accept prereleases too.'
                           poll:
                             type: object
                             additionalProperties: false
@@ -9885,6 +10452,9 @@ paths:
                                   - completed
                                   - closed-by-pr-merged
                                 description: 'issue: the declared issue state to wait for (default completed) — `closed-by-pr-merged` also binds the merged closing PR as `closingPr` (issue #997).'
+                              includePrereleases:
+                                type: boolean
+                                description: 'Released: accept prereleases too.'
                           poll:
                             type: object
                             additionalProperties: false

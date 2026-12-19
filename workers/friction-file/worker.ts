@@ -7,16 +7,21 @@
 import type { AppJobHandler } from "@nanobpm/urban";
 import {
   captureFrictionFromJob,
+  checkFixes,
   fileFindings,
+  fixFor,
   frictionConfig,
   frictionGithub,
   frictionSweeps,
+  issuesCoveringSignals,
   leaseHeldBy,
   markFailed,
   observedSignalCounts,
   parseFindings,
   recordFiled,
+  recordIssueSignals,
   signalRunUrls,
+  signalTimeRange,
 } from "../../app/friction.ts";
 
 interface Out extends Record<string, unknown> {
@@ -40,12 +45,20 @@ const handler: AppJobHandler<Record<string, unknown>, Out> = async (job, app) =>
   const github = frictionGithub(process.env.GITHUB_TOKEN ?? "");
   const config = frictionConfig();
   let res: Awaited<ReturnType<typeof fileFindings>>;
+  const leaseHeld = () => leaseHeldBy(app.data, sweepKey, new Date());
   try {
     res = await fileFindings(
-      { github, config, window: { start: windowStart, end: windowEnd },
+      {
+        github,
+        config,
+        window: { start: windowStart, end: windowEnd },
         observed: (fps) => observedSignalCounts(app.data, sweepKey, fps),
-        leaseHeld: () => leaseHeldBy(app.data, sweepKey, new Date()),
+        leaseHeld,
         evidenceLinks: (fps) => signalRunUrls(app.data, sweepKey, fps),
+        occurredRange: (fps) => signalTimeRange(app.data, sweepKey, fps),
+        issuesForSignals: (fps) => issuesCoveringSignals(app.data, config.repo, fps),
+        recordIssueSignals: (n, fps) => recordIssueSignals(app.data, config.repo, n, fps, () => new Date(), sweepKey),
+        hasFix: (n) => fixFor(app.data, config.repo, n) !== null,
         sweepKey,
       },
       findings,
@@ -59,6 +72,14 @@ const handler: AppJobHandler<Record<string, unknown>, Out> = async (job, app) =>
     app.log.warn("friction file failed", { sweepKey, error: String(err) });
     if (sweepKey !== "") await markFailed(app.data, sweepKey, String(err), new Date(), findings);
     return { fileStatus: "failed", createdIssues: [], updatedIssues: [], createdCount: 0, updatedCount: 0, skippedCount: 0 };
+  }
+  // Issue #1382: judge fixes only now, after filing persisted this sweep's issue coverage.
+  try {
+    const fixes = await checkFixes({ data: app.data, github, repo: config.repo, verifyRuns: config.verifyRuns, leaseHeld, now: new Date() });
+    if (fixes.regressed.length + fixes.verified.length > 0) app.log.info("friction fix check", { sweepKey, ...fixes });
+  } catch (err) {
+    // Filing is committed; a failed fix check is retried by the next sweep.
+    app.log.warn("friction fix check failed", { sweepKey, error: String(err) });
   }
   const at = new Date().toISOString();
   if (sweepKey !== "" && (await frictionSweeps(app.data).get(sweepKey))) await recordFiled(app.data, sweepKey, res, at);

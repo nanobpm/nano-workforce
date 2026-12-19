@@ -26,6 +26,8 @@ type Responder = Output | Output[] | ((job: Job) => Output);
 const ALL_JOB_TYPES = [
   "senior:pr-review",
   "senior:adversarial-review",
+  "lock.acquire",
+  "lock.release",
   "pr.adversarial-triage",
   "pr.capture-head",
   "pr.liveness-check",
@@ -44,6 +46,8 @@ const CLEAN = { adversarialFindings: "", adversarialSummary: "no findings" };
 const DEFAULT_RESPONSES: Record<string, Responder> = {
   "senior:pr-review": { status: "addressed", summary: "fixed" },
   "senior:adversarial-review": CLEAN,
+  "lock.acquire": { lockGranted: true },
+  "lock.release": {},
   // The real severity split (issue #1361), minus the worker's side effects (PR note, metrics row).
   "pr.adversarial-triage": (job) => {
     const v = job.variables;

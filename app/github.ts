@@ -23,10 +23,11 @@ export { isConfirmedMerged };
 // Type-only import (erased at runtime, so no runtime cycle with mergeProtocol.ts, which imports
 // `fetchRepoFile` from here): `classifyMergeability` reads a repo's declared required checks to gate
 // a merge independently of GitHub branch protection.
-import type { MergeProtocol } from "./mergeProtocol.ts";
+import type { FreshHeadRunAction, MergeProtocol } from "./mergeProtocol.ts";
 import { parsePr } from "./prParse.ts";
 import { fetchPrSnapshot, type GraphqlPost, type PrRef, type PrSnapshot, PrSnapshotStore, type RefreshStats, refreshPrSnapshots } from "./prSnapshot.ts";
 import { normalizePrTitle } from "./prTitle.ts";
+import { listingIncomplete, type PrRunJob, type PrWorkflowRun, runsForChecks, selectTrialRuns, type TrialCheck, type TrialMergeResult, trialMergeFromPrRuns } from "./trialMerge.ts";
 
 /** A GitHub pull-request review, narrowed to the fields the poller needs. */
 export interface GhReview {
@@ -1479,6 +1480,9 @@ export interface PrState {
    * `acceptedConclusions` precisely: EVERY retained gate must be accepted, and a settled rejection
    * routes to fix-ci even while a same-named sibling gate is still pending. */
   checkGateConclusions: Record<string, string[]>;
+  /** Issue #901: the producing app per gate, index-aligned with `checkGateConclusions`
+   * ({@link checkGateApps}). Optional: absent in token mode and on older snapshots. */
+  checkGateApps?: Record<string, (number | null)[]>;
   /** Whether the PR is a draft (a fresh head run is produced by marking it ready, not reopen). */
   isDraft: boolean;
   /** Current head commit. Used to scope one-shot merge-protocol nudges to a landing attempt. */
@@ -1551,6 +1555,11 @@ interface RollupEntry {
    * identity — never by array position, which can stamp one run's event onto another when the two
    * reads observe different runs (PR #957 review). Absent on legacy/un-enriched payloads. */
   databaseId?: number;
+  /** Issue #901 (PR #1396): the GitHub App that produced the check run (GraphQL
+   * `CheckRun.checkSuite.app.databaseId`), stamped by {@link applyRollupEvents}. A ruleset / branch
+   * protection can pin a required check to one app, so another app's same-named run neither
+   * satisfies nor blocks it. Absent on StatusContext entries and un-enriched payloads. */
+  appId?: number;
 }
 
 /** The canonical identity of a check across its reruns: its name (CheckRun) or context
@@ -1584,7 +1593,10 @@ function checkKey(c: RollupEntry): string {
 function gateKey(c: RollupEntry): string {
   const event = (c.event || "").trim().toLowerCase();
   const name = checkKey(c);
-  return `${name.length}:${name}${event}`;
+  // Issue #901: the producing app is part of the gate identity, so a newer run of a same-named
+  // check from a DIFFERENT app never collapses away the required app's run.
+  const app = typeof c.appId === "number" ? String(c.appId) : "";
+  return `${name.length}:${name}${event.length}:${event}${app}`;
 }
 
 /** A run's ordering timestamp (newest wins): its completion, else its start, else its creation.
@@ -1636,6 +1648,21 @@ export function latestRunPerCheck(rollup: RollupEntry[]): RollupEntry[] {
   return [...newest.values()];
 }
 
+/** Issue #901 (PR #1396): the producing app of every retained gate, keyed by check name and in the
+ * SAME order as {@link checkGateConclusions} (both iterate `latestRunPerCheck`), so index `i` of one
+ * names the app of index `i` of the other. `null` when the app is unknown (StatusContext /
+ * un-enriched run). */
+export function checkGateApps(rollup: RollupEntry[]): Record<string, (number | null)[]> {
+  const out: Record<string, (number | null)[]> = Object.create(null);
+  for (const c of latestRunPerCheck(rollup)) {
+    const name = checkKey(c);
+    const apps = out[name] ?? [];
+    apps.push(typeof c.appId === "number" ? c.appId : null);
+    out[name] = apps;
+  }
+  return out;
+}
+
 /** Names of the checks whose result is a hard failure (as opposed to pending/success). Covers
  * both the CheckRun shape (`conclusion` + `name`/`workflowName`) and the legacy StatusContext
  * shape (`state` + `context`). The names are what the CI-fix agent is handed so it knows which
@@ -1644,9 +1671,11 @@ export function latestRunPerCheck(rollup: RollupEntry[]): RollupEntry[] {
  * run on the identical head SHA is not counted as a failing gate (issue #348). A name is failed
  * when ANY non-superseded gate of that name is failed (issue #955): a green `push` run must not
  * satisfy a red `pull_request` run of the same name, so the names are deduped to the display name —
- * the required context (e.g. `build`) the fix-ci agent has to make green. */
+ * the required context (e.g. `build`) the fix-ci agent has to make green. `STALE` counts as failing
+ * (PR #1396): `githubRequiredChecksVerdict` blocks on it, so omitting it here left `failingChecks` 0 and
+ * escalated without spending the CI-fix budget. */
 export function failingCheckNames(rollup: RollupEntry[]): string[] {
-  const bad = new Set(["FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "ERROR"]);
+  const bad = new Set(["FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "ERROR", "STALE"]);
   const names: string[] = [];
   const seen = new Set<string>();
   for (const c of latestRunPerCheck(rollup)) {
@@ -2080,7 +2109,7 @@ export function applyRollupEvents(rollup: RollupEntry[], nodes: unknown[]): void
    * check start at different instants; two different checks have different names — so the pair
    * singles out one run unless the two reads genuinely disagree (handled by the size check). */
   const bucketKey = (name: string, startedAt: string): string => `${name.length}:${name}${startedAt}`;
-  type Stamp = { event: string; databaseId?: number };
+  type Stamp = { event?: string; databaseId?: number; appId?: number };
   const nodeBuckets = new Map<string, Stamp[]>();
   const byUrl = new Map<string, Stamp | null>(); // null = duplicate URL → ambiguous, never joined
   for (const node of nodes) {
@@ -2092,12 +2121,19 @@ export function applyRollupEvents(rollup: RollupEntry[], nodes: unknown[]): void
       name?: string;
       startedAt?: string | null;
       detailsUrl?: string | null;
-      checkSuite?: { workflowRun?: { event?: string | null } | null } | null;
+      checkSuite?: { app?: { databaseId?: number | null } | null; workflowRun?: { event?: string | null } | null } | null;
     };
     if (n.__typename !== "CheckRun") continue; // a StatusContext carries no triggering event
-    const event = n.checkSuite?.workflowRun?.event;
-    if (typeof event !== "string" || event.trim() === "") continue; // unreadable run — nothing to stamp
-    const stamp: Stamp = { event, ...(typeof n.databaseId === "number" ? { databaseId: n.databaseId } : {}) };
+    const rawEvent = n.checkSuite?.workflowRun?.event;
+    const event = typeof rawEvent === "string" && rawEvent.trim() !== "" ? rawEvent : undefined;
+    const appId = n.checkSuite?.app?.databaseId;
+    // A non-Actions app's run has no workflow event but still has its app identity (PR #1396).
+    if (event === undefined && typeof appId !== "number") continue; // unreadable run — nothing to stamp
+    const stamp: Stamp = {
+      ...(event !== undefined ? { event } : {}),
+      ...(typeof n.databaseId === "number" ? { databaseId: n.databaseId } : {}),
+      ...(typeof appId === "number" ? { appId } : {}),
+    };
     if (typeof n.detailsUrl === "string" && n.detailsUrl !== "") {
       byUrl.set(n.detailsUrl, byUrl.has(n.detailsUrl) ? null : stamp);
     }
@@ -2108,7 +2144,8 @@ export function applyRollupEvents(rollup: RollupEntry[], nodes: unknown[]): void
     nodeBuckets.set(bucketKey(name, startedAt), bucket);
   }
   const stampEntry = (entry: RollupEntry, stamp: Stamp): void => {
-    entry.event = stamp.event;
+    if (stamp.event !== undefined) entry.event = stamp.event;
+    if (stamp.appId !== undefined) entry.appId = stamp.appId;
     if (stamp.databaseId !== undefined) entry.databaseId = stamp.databaseId;
   };
   const rollupBuckets = new Map<string, RollupEntry[]>();
@@ -2117,8 +2154,12 @@ export function applyRollupEvents(rollup: RollupEntry[], nodes: unknown[]): void
     const url = entry.detailsUrl;
     if (typeof url === "string" && url !== "" && byUrl.has(url)) {
       const stamp = byUrl.get(url);
-      if (stamp) stampEntry(entry, stamp);
-      continue; // joined (or ambiguous) by identity — never fall back to the heuristic bucket
+      if (stamp) {
+        stampEntry(entry, stamp);
+        continue; // joined by identity — never fall back to the heuristic bucket
+      }
+      // A SHARED url (e.g. an external app's one dashboard link for several checks) identifies
+      // nothing: fall through to the `(name, startedAt)` bucket instead of dropping the app id.
     }
     const name = entry.name || entry.workflowName || "";
     const startedAt = entry.startedAt ?? "";
@@ -2138,8 +2179,8 @@ export function applyRollupEvents(rollup: RollupEntry[], nodes: unknown[]): void
       continue;
     }
     const event = nodeBucket[0].event;
-    if (!nodeBucket.every((st) => st.event === event)) continue;
-    for (const entry of entries) entry.event = event; // databaseId is ambiguous here — not stamped
+    if (event === undefined || !nodeBucket.every((st) => st.event === event)) continue;
+    for (const entry of entries) entry.event = event; // databaseId / appId are ambiguous here — not stamped
   }
 }
 
@@ -2150,7 +2191,7 @@ export function applyRollupEvents(rollup: RollupEntry[], nodes: unknown[]): void
 export const CHECK_EVENTS_QUERY = withRateLimitCost(
   "query($o:String!,$r:String!,$n:Int!,$after:String){repository(owner:$o,name:$r){pullRequest(number:$n){" +
   "commits(last:1){nodes{commit{oid statusCheckRollup{contexts(first:100,after:$after){nodes{" +
-  "__typename ... on CheckRun{databaseId name startedAt detailsUrl checkSuite{workflowRun{event}}}}" +
+  "__typename ... on CheckRun{databaseId name startedAt detailsUrl checkSuite{app{databaseId} workflowRun{event}}}}" +
   "pageInfo{hasNextPage endCursor}}}}}}}}}",
 );
 
@@ -2334,6 +2375,7 @@ export async function prStateFromSnapshot(
     presentCheckNames: allCheckNames(rollup),
     pendingCheckNames: pendingCheckNames(rollup),
     checkGateConclusions: checkGateConclusions(rollup),
+    checkGateApps: checkGateApps(rollup),
     isDraft: snap.isDraft,
     headRefOid: snap.headRefOid,
     mergeQueueEntry,
@@ -2421,6 +2463,7 @@ async function fetchPrStateGhPaged(
       presentCheckNames: allCheckNames(rollup),
       pendingCheckNames: pendingCheckNames(rollup),
       checkGateConclusions: checkGateConclusions(rollup),
+      checkGateApps: checkGateApps(rollup),
       isDraft: !!j.isDraft,
       headRefOid: j.headRefOid ?? null,
       mergeQueueEntry,
@@ -2651,19 +2694,26 @@ export async function fetchPrHead(
   number: number | string,
   token: string,
   opts: { timeoutMs?: number; signal?: AbortSignal } = {},
-): Promise<{ headRef: string | null; headSha: string | null; baseRef: string | null; headRepo: string | null } | null> {
+): Promise<{ headRef: string | null; headSha: string | null; baseRef: string | null; headRepo: string | null; headDefaultBranch: string | null; maintainerCanModify?: boolean } | null> {
   // `timeoutMs` (optional; 0/absent = unbounded, the historical behaviour) bounds BOTH transports —
   // the gh subprocess, and the token-mode request INCLUDING its body read (one AbortSignal) — so an
   // awaited caller on the poll loop (Adopt's fork preflight, #1223) can never stall on a hung read.
   const timeoutMs = opts.timeoutMs ?? 0;
+  // Both transports read the SAME REST pull object, so the head repository's `default_branch` (which
+  // `gh pr view --json` cannot surface) reaches the fork classifier on either path (issue #1441).
+  type PullHead = { head?: { ref?: string | null; sha?: string | null; repo?: { full_name?: string | null; default_branch?: string | null } | null }; base?: { ref?: string | null }; maintainer_can_modify?: boolean | null };
+  const parse = (j: PullHead) => ({
+    headRef: j.head?.ref ?? null,
+    headSha: j.head?.sha ?? null,
+    baseRef: j.base?.ref ?? null,
+    headRepo: j.head?.repo?.full_name ?? null,
+    headDefaultBranch: j.head?.repo?.default_branch ?? null,
+    maintainerCanModify: j.maintainer_can_modify === true,
+  });
   if (await useGh()) {
-    const out = await runGh(["pr", "view", String(number), "--repo", repo, "--json", "headRefName,headRefOid,baseRefName,headRepository,headRepositoryOwner"], { site: "github.fetch-pr-head", timeoutMs, ...(opts.signal ? { signal: opts.signal } : {}) });
+    const out = await runGh(["api", `repos/${repo}/pulls/${number}`, "-H", "Accept: application/vnd.github+json"], { site: "github.fetch-pr-head", timeoutMs, ...(opts.signal ? { signal: opts.signal } : {}) });
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
-    const j = JSON.parse(out) as { headRefName?: string | null; headRefOid?: string | null; baseRefName?: string | null; headRepository?: { name?: string | null } | null; headRepositoryOwner?: { login?: string | null } | null };
-    const owner = j.headRepositoryOwner?.login;
-    const name = j.headRepository?.name;
-    const headRepo = owner && name ? `${owner}/${name}` : null;
-    return { headRef: j.headRefName ?? null, headSha: j.headRefOid ?? null, baseRef: j.baseRefName ?? null, headRepo };
+    return parse(JSON.parse(out) as PullHead);
   }
   if (!token) return null;
   const r = await githubFetch(`https://api.github.com/repos/${repo}/pulls/${number}`, { site: "github.fetch-pr-head",
@@ -2672,8 +2722,7 @@ export async function fetchPrHead(
   });
   if (!r.ok) throw await githubHttpErrorFrom(r);
   // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
-  const j = (await r.json()) as { head?: { ref?: string | null; sha?: string | null; repo?: { full_name?: string | null } | null }; base?: { ref?: string | null } };
-  return { headRef: j.head?.ref ?? null, headSha: j.head?.sha ?? null, baseRef: j.base?.ref ?? null, headRepo: j.head?.repo?.full_name ?? null };
+  return parse((await r.json()) as PullHead);
 }
 
 /** The head commit SHA of `branch` on `repo`, read from the git-ref endpoint
@@ -2886,7 +2935,7 @@ export function requiredChecksVerdict(
   protocol?: MergeProtocol,
 ): "blocked" | "waiting" | "pass" {
   const required = protocol?.requiredChecks ?? [];
-  if (required.length === 0) return "pass";
+  if (required.length === 0) return githubRequiredChecksVerdict(s, protocol?.githubRequiredChecks ?? []);
   // Token mode: the transport can't enumerate checks (`failingChecks === -1`), so the per-check lists
   // are empty and absence is indistinguishable from not-yet-run. Do NOT newly block/wait — fall
   // through to today's `mergeStateStatus` behaviour. (A real gh-mode head with no checks yet reports
@@ -2932,6 +2981,52 @@ export function requiredChecksVerdict(
   // A failing required check outranks a pending one: it needs fix-ci now, not more waiting.
   if (anyBlocked) return "blocked";
   if (anyPending) return "waiting";
+  return "pass";
+}
+
+/** Issue #901: a check GitHub requires — its context name and, when the rule pins one, the GitHub
+ * App id (`integration_id` in rulesets, `app_id` in classic protection) that must produce it. */
+export interface GithubRequiredCheck {
+  name: string;
+  appId?: number;
+  /** PR #1396: the policy source exposed only the context NAME, so whether it is app-pinned is
+   * unknown (distinct from an explicitly unpinned requirement). Such a requirement blocks only when
+   * no same-named run passes — a green run may be the pinned app's, and GitHub stays the gate. */
+  appUnknown?: boolean;
+}
+
+/** Conclusions GitHub itself treats as satisfying a required status check. */
+const GITHUB_PASSING_CONCLUSIONS = new Set(["SUCCESS", "SKIPPED", "NEUTRAL"]);
+
+/** Issue #901: the backstop for a repo with NO declared merge protocol, over the checks GitHub
+ * requires (rulesets / classic protection on the default branch, {@link fetchGithubRequiredChecks}).
+ * It only ever answers `blocked` (a GitHub-required check settled red on the head → fix-ci) or
+ * `pass`. Absence and pending stay GitHub's call (`mergeStateStatus`): a ruleset check that only
+ * runs on `merge_group` is legitimately absent from the head, and waiting on it would wedge the
+ * loop. Token mode (`failingChecks < 0`, checks unenumerable) keeps today's behaviour: `pass`. */
+export function githubRequiredChecksVerdict(
+  s: Pick<PrState, "failingChecks" | "checkGateConclusions" | "checkGateApps">,
+  githubRequired: readonly GithubRequiredCheck[],
+): "blocked" | "pass" {
+  if (githubRequired.length === 0 || s.failingChecks < 0) return "pass";
+  for (const { name, appId, appUnknown } of githubRequired) {
+    const apps = s.checkGateApps?.[name] ?? [];
+    const gates = s.checkGateConclusions[name] ?? [];
+    if (appUnknown && appId === undefined) {
+      const settled = gates.map((g) => g.toUpperCase()).filter((g) => g !== "");
+      if (settled.length > 0 && !settled.some((g) => GITHUB_PASSING_CONCLUSIONS.has(g))) return "blocked";
+      continue;
+    }
+    for (let i = 0; i < gates.length; i++) {
+      // An app-pinned requirement is matched by name AND app (PR #1396): a run KNOWN to be another
+      // app's neither satisfies nor blocks it. A run whose app is unknown may be the pinned app's, so a
+      // red one still blocks (fail closed). Every run is checked — no green run ever satisfies it.
+      const app = apps[i];
+      if (appId !== undefined && typeof app === "number" && app !== appId) continue;
+      const conclusion = gates[i].toUpperCase();
+      if (conclusion !== "" && !GITHUB_PASSING_CONCLUSIONS.has(conclusion)) return "blocked";
+    }
+  }
   return "pass";
 }
 
@@ -3119,6 +3214,16 @@ export interface MergeResult {
    * 5xx): GitHub may still have armed auto-merge / enqueued the PR, so a caller holding a write-ahead
    * reservation must keep it outstanding until queue absence is confirmed (PR #1314 review). */
   uncertain?: boolean;
+  /** `true` when a confirmed `blocked` refusal has a KNOWN non-CI cause (a merge conflict, a draft PR):
+   * no CI fix can clear it, so the merge worker must never route it to fix-ci even when a check is
+   * red (PR #1396 review). Absent = cause unknown / possibly a check gate. */
+  nonCiRefusal?: boolean;
+}
+
+/** Known non-CI merge-refusal causes (gh's preflight and the REST endpoint's messages): a merge
+ * conflict or a draft PR. Pure; the ONE classifier for both transports. */
+export function isNonCiMergeRefusal(msg: string): boolean {
+  return /cannot be cleanly created|merge conflict|\bconflict(s|ing)?\b|\bis in draft\b|\bdraft (mode|pull request)\b/i.test(msg);
 }
 
 /** GitHub-flagged *retryable* merge races: the base (or head) branch advanced between the
@@ -3220,7 +3325,9 @@ async function verifiedMergeOutcome(
  * reservation need be held); every unrecognised failure stays `uncertain` (it may be a transport
  * error after GitHub accepted the request). Pure; unit-tested. */
 export function classifyGhMergeFailure(msg: string): MergeResult {
-  if (/\bis not mergeable\b/i.test(msg)) return { outcome: "blocked", detail: msg };
+  if (/\bis not mergeable\b/i.test(msg)) {
+    return isNonCiMergeRefusal(msg) ? { outcome: "blocked", detail: msg, nonCiRefusal: true } : { outcome: "blocked", detail: msg };
+  }
   return { outcome: "blocked", detail: msg, uncertain: true };
 }
 
@@ -3318,7 +3425,8 @@ async function mergePrUnfenced(
   // for the same transient race — classify it as retry, not a human-actionable block.
   if (isTransientMergeRace(detail)) return { outcome: "retry", detail };
   // A 5xx is not a confirmed refusal: the request may have been applied before the error.
-  return r.status >= 500 ? { outcome: "blocked", detail, uncertain: true } : { outcome: "blocked", detail };
+  if (r.status >= 500) return { outcome: "blocked", detail, uncertain: true };
+  return isNonCiMergeRefusal(detail) ? { outcome: "blocked", detail, nonCiRefusal: true } : { outcome: "blocked", detail };
 }
 
 // ── Merge-protocol execution helpers (issue #43) ────────────────────────────
@@ -3383,6 +3491,16 @@ export function isNotFoundMessage(msg: string): boolean {
   return /\(HTTP 404\)/.test(msg);
 }
 
+/** Outcome of {@link ensureFreshHeadRun}: `true` applied, `false` nothing changed (refused / no
+ * transport), `"stranded"` a draft toggle converted the PR to draft but could not mark it ready again,
+ * `"held"` a draft toggle found the PR already draft (or could not prove its convert was its own), so it
+ * left the draft alone — never mark ready / reopen a draft the app did not demonstrably create. */
+export type FreshHeadRunResult = boolean | "stranded" | "held";
+
+/** Deadline for every `gh` write in {@link ensureFreshHeadRun} (PR #1480 review): the poll loop awaits
+ * these, so an unbounded hung `gh` would block reconciliation for every PR. */
+export const FRESH_HEAD_RUN_TIMEOUT_MS = 30_000;
+
 /** Produce a fresh head `pull_request` run so branch protection has a run to count. `ready` marks
  * a draft ready (`gh pr ready`); `reopen` closes then reopens the PR (the `reopened` event fires a
  * fresh run). gh transport only — headless token mode can't reliably drive these, so it no-ops
@@ -3391,24 +3509,93 @@ export function isNotFoundMessage(msg: string): boolean {
 export async function ensureFreshHeadRun(
   repo: string,
   number: number | string,
-  action: "ready" | "reopen",
-): Promise<boolean> {
-  return await withPrWrite(repo, number, () => ensureFreshHeadRunUnfenced(repo, number, action));
+  action: FreshHeadRunAction,
+  onConverted?: () => Promise<void>,
+  verifyConverted?: () => Promise<boolean | null>,
+): Promise<FreshHeadRunResult> {
+  return await withPrWrite(repo, number, () => ensureFreshHeadRunUnfenced(repo, number, action, onConverted, verifyConverted));
 }
 
 async function ensureFreshHeadRunUnfenced(
   repo: string,
   number: number | string,
-  action: "ready" | "reopen",
-): Promise<boolean> {
+  action: FreshHeadRunAction,
+  onConverted?: () => Promise<void>,
+  // Toggle only (PR #1480 review): proves, AFTER the convert, that the PR's draft is the app's own
+  // convert (`gh pr ready --undo` exits 0 on an already-draft PR). `false` → leave the draft alone.
+  // `null` = the proof is UNREADABLE right now (not disproven).
+  verifyConverted?: () => Promise<boolean | null>,
+): Promise<FreshHeadRunResult> {
   if (!(await useGh())) return false;
   const n = String(number);
+  const gh = (args: string[]) => runGh(args, { site: "github.ensure-fresh-head-run", timeoutMs: FRESH_HEAD_RUN_TIMEOUT_MS });
   try {
     if (action === "ready") {
-      await runGh(["pr", "ready", n, "--repo", repo], { site: "github.ensure-fresh-head-run" });
+      await gh(["pr", "ready", n, "--repo", repo]);
+    } else if (action === "toggle") {
+      // Draft toggle (issue #1478): if the convert-to-draft is refused, nothing changed — report failure
+      // so the caller can fall back. Once converted, the PR MUST come back ready (a dangling draft would
+      // read as a human hold), so the mark-ready is retried once before reporting failure.
+      // PR #1480 review: `--undo` succeeds on an ALREADY-draft PR, so a person's convert landing after the
+      // caller's snapshot would be silently adopted and un-drafted. Re-read the draft state right before
+      // converting (draft or unreadable → hands off), and after it require proof the convert was ours.
+      // Closer-look fix: only `false` ("nothing changed") when the PR is PROVABLY unchanged. An unreadable
+      // pre-read → "held" (no fallback); a failed `--undo` may still have converted (timeout after GitHub
+      // applied it), so re-read and report `false` only on a confirmed still-non-draft PR.
+      const readIsDraft = async (): Promise<unknown> => {
+        try {
+          const v: unknown = JSON.parse(await gh(["pr", "view", n, "--repo", repo, "--json", "isDraft"]));
+          return v !== null && typeof v === "object" ? Reflect.get(v, "isDraft") : undefined;
+        } catch {
+          return undefined;
+        }
+      };
+      if ((await readIsDraft()) !== false) return "held";
+      // PR #1480 review: operation-specific evidence. `gh pr ready --undo` on a PR that became draft
+      // between the pre-read and the call exits 0 WITHOUT converting, reporting `is already "in draft"`
+      // on stderr. That draft is someone else's (an aggregate transition count cannot tell the two
+      // apart), so a no-op undo is "held" — never adopted, recorded as ours, or un-drafted.
+      const undo = await runGhIncluding(["pr", "ready", n, "--repo", repo, "--undo"], {
+        site: "github.ensure-fresh-head-run",
+        timeoutMs: FRESH_HEAD_RUN_TIMEOUT_MS,
+      });
+      if (!undo.ok) return (await readIsDraft()) === false ? false : "held";
+      // Match gh's specific no-op diagnostic only — the success message names the repo, which may
+      // itself contain "already" (PR #1480 review).
+      if (/is already\s+["\u201c]?in draft/i.test(`${undo.stdout}\n${undo.stderr}`)) return "held";
+      const proof = verifyConverted ? await verifyConverted().catch(() => null) : true;
+      if (proof === false) return "held";
+      if (proof === null) {
+        // The undo itself converted (exit 0, not the no-op diagnostic) but the count is unreadable: persist
+        // the conversion evidence and leave the PR draft. The restore pass re-verifies the count later
+        // (count === before + 1) before un-drafting, so an unverified hold is never removed.
+        await onConverted?.().catch(() => undefined);
+        return "stranded";
+      }
+      // Record that THIS convert happened (proof of app ownership for a later restore) before attempting
+      // the mark-ready. Best-effort: a failed write leaves the intent-only marker, whose draft restore
+      // fails closed into the hold-aware path.
+      await onConverted?.().catch(() => undefined);
+      // PR #1480 review: the awaited persistence is a window in which a person can mark ready and
+      // re-draft; re-prove ownership right before the first mark-ready (as the retry does).
+      if (verifyConverted && (await verifyConverted().catch(() => null)) !== true) return "stranded";
+      try {
+        await gh(["pr", "ready", n, "--repo", repo]);
+      } catch {
+        // The first request may have landed (lost response) and a person may have re-drafted since:
+        // re-prove ownership before retrying, else leave it to the hold-aware restore pass.
+        if (verifyConverted && (await verifyConverted().catch(() => null)) !== true) return "stranded";
+        try {
+          await gh(["pr", "ready", n, "--repo", repo]);
+        } catch {
+          // Converted but not restored (PR #1480 review): report it distinctly so the caller neither
+          // falls back to reopen nor records success; its persisted restore intent heals a later pass.
+          return "stranded";
+        }
+      }
     } else {
-      await runGh(["pr", "close", n, "--repo", repo], { site: "github.ensure-fresh-head-run" });
-      await runGh(["pr", "reopen", n, "--repo", repo], { site: "github.ensure-fresh-head-run" });
+      await gh(["pr", "close", n, "--repo", repo]);
+      await gh(["pr", "reopen", n, "--repo", repo]);
     }
     return true;
   } catch {
@@ -4559,6 +4746,184 @@ export async function fetchIsDraft(
   }
 }
 
+/** Pure: the draft-transition count from a `fetchDraftTransitionCount` GraphQL response, `null` when
+ * unreadable. Reads `filteredCount` — on a PR timeline `totalCount` IGNORES `itemTypes` and counts every
+ * event (comments, reviews…), so it is not the draft-transition count (PR #1480 review). */
+export function parseDraftTransitionCount(raw: unknown): number | null {
+  if (raw === null || typeof raw !== "object") return null;
+  const errors = Reflect.get(raw, "errors");
+  if (Array.isArray(errors) && errors.length > 0) return null;
+  const pull = Reflect.get(Reflect.get(Reflect.get(raw, "data") ?? {}, "repository") ?? {}, "pullRequest") ?? {};
+  const count = Reflect.get(Reflect.get(pull, "timelineItems") ?? {}, "filteredCount");
+  return typeof count === "number" && Number.isInteger(count) && count >= 0 ? count : null;
+}
+
+/** Total number of draft-state transitions (`ConvertToDraftEvent` + `ReadyForReviewEvent`) on a PR's
+ * timeline, or `null` when unreadable (PR #1480 review). The app's draft toggle snapshots this BEFORE it
+ * converts, so a later restore can prove the PR's current draft is exactly the app's own convert (count
+ * + 1) and never override a person's LATER conversion. Dual-transport; bounded by `timeoutMs`; never throws. */
+export async function fetchDraftTransitionCount(repo: string, number: number | string, token: string, timeoutMs = 15_000): Promise<number | null> {
+  const [owner, name] = repo.split("/");
+  const query = withRateLimitCost(
+    "query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){timelineItems(itemTypes:[CONVERT_TO_DRAFT_EVENT,READY_FOR_REVIEW_EVENT]){filteredCount}}}}",
+  );
+  const parse = parseDraftTransitionCount;
+  try {
+    if (await useGh()) {
+      const out = await runGh(["api", "graphql", "-f", `query=${query}`, "-f", `o=${owner}`, "-f", `r=${name}`, "-F", `n=${Number(number)}`], { timeoutMs, site: "github.fetch-draft-transition-count" });
+      return parse(JSON.parse(out));
+    }
+    if (!token) return null;
+    const res = await githubFetch("https://api.github.com/graphql", { site: "github.fetch-draft-transition-count",
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "content-type": "application/json" },
+      body: JSON.stringify({ query, variables: { o: owner, r: name, n: Number(number) } }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) return null;
+    return parse(await res.json());
+  } catch {
+    return null;
+  }
+}
+
+/** Pure (issue #901): the required status-check contexts a `GET /repos/{o}/{r}/rules/branches/{b}`
+ * response declares (every `required_status_checks` rule, from any active ruleset). Tolerates any
+ * malformed shape by contributing nothing. */
+export function rulesetRequiredCheckNames(rules: unknown): GithubRequiredCheck[] {
+  if (!Array.isArray(rules)) return [];
+  const out: GithubRequiredCheck[] = [];
+  for (const rule of rules) {
+    if (typeof rule !== "object" || rule === null || !("type" in rule) || rule.type !== "required_status_checks") continue;
+    const params = "parameters" in rule ? rule.parameters : null;
+    if (typeof params !== "object" || params === null || !("required_status_checks" in params)) continue;
+    const checks = params.required_status_checks;
+    if (!Array.isArray(checks)) continue;
+    for (const c of checks) {
+      if (typeof c === "object" && c !== null && "context" in c && typeof c.context === "string" && c.context !== "") {
+        const appId = "integration_id" in c && typeof c.integration_id === "number" ? c.integration_id : undefined;
+        out.push(appId !== undefined ? { name: c.context, appId } : { name: c.context });
+      }
+    }
+  }
+  return out;
+}
+
+/** Pure (issue #901): the classic branch-protection required contexts in a `GET
+ * /repos/{o}/{r}/branches/{b}` response (`protection.required_status_checks` — readable without
+ * admin rights, unlike the `/protection` endpoint). Both `contexts` and `checks[].context` count. */
+export function classicProtectionRequiredCheckNames(branch: unknown): GithubRequiredCheck[] {
+  if (typeof branch !== "object" || branch === null || !("protection" in branch)) return [];
+  const prot = branch.protection;
+  if (typeof prot !== "object" || prot === null || !("required_status_checks" in prot)) return [];
+  const rsc = prot.required_status_checks;
+  if (typeof rsc !== "object" || rsc === null) return [];
+  const out: GithubRequiredCheck[] = [];
+  // Structured `checks` first: GitHub mirrors each into `contexts` by name, so a name-only entry for
+  // a name `checks` already covers would add an unpinned requirement that defeats app matching.
+  const structured = new Set<string>();
+  // Without a `checks` list the source carries no app identity at all: mark name-only contexts
+  // app-unknown rather than explicitly unpinned (PR #1396).
+  const appAware = "checks" in rsc && Array.isArray(rsc.checks);
+  if ("checks" in rsc && Array.isArray(rsc.checks)) {
+    for (const c of rsc.checks) {
+      if (typeof c === "object" && c !== null && "context" in c && typeof c.context === "string" && c.context !== "") {
+        const appId = "app_id" in c && typeof c.app_id === "number" ? c.app_id : undefined;
+        out.push(appId !== undefined ? { name: c.context, appId } : { name: c.context });
+        structured.add(c.context);
+      }
+    }
+  }
+  if ("contexts" in rsc && Array.isArray(rsc.contexts)) {
+    for (const c of rsc.contexts) if (typeof c === "string" && c !== "" && !structured.has(c)) out.push(appAware ? { name: c } : { name: c, appUnknown: true });
+  }
+  return out;
+}
+
+/** Deadline for one policy read (PR #1396): `pollMerges` awaits these, so an unbounded `gh`/fetch
+ * would stall the self-scheduling poll loop. A timeout reads as `null` (unreadable). */
+export const GITHUB_POLICY_READ_TIMEOUT_MS = 15_000;
+
+/** GET a GitHub REST path as JSON via the configured transport; `null` when unreadable or when the
+ * read (including the response body) exceeds `timeoutMs`. Exported for tests. */
+export async function readGithubJson(apiPath: string, token: string, timeoutMs = GITHUB_POLICY_READ_TIMEOUT_MS): Promise<unknown> {
+  if (await useGh()) {
+    try {
+      return JSON.parse(await runGh(["api", apiPath], { site: "github.read-json", timeoutMs }));
+    } catch {
+      return null;
+    }
+  }
+  if (!token) return null;
+  try {
+    // One signal aborts both the request and the body read.
+    const r = await githubFetch(`https://api.github.com/${apiPath}`, {
+      site: "github.read-json",
+      signal: AbortSignal.timeout(timeoutMs),
+      headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
+    });
+    if (!r.ok) return null;
+    return await r.json();
+  } catch {
+    return null;
+  }
+}
+
+/** Concatenate every page of a paginated GitHub array endpoint (`per_page=100`). Any unreadable or
+ * non-array page makes the WHOLE read `null` — a partial rule list must never be mistaken for the
+ * complete policy (PR #1396). Bounded by `maxPages` (also `null` when exceeded). Exported for tests. */
+export async function collectGithubPages(
+  readPage: (page: number) => Promise<unknown>,
+  perPage = 100,
+  maxPages = 20,
+): Promise<unknown[] | null> {
+  const all: unknown[] = [];
+  for (let page = 1; page <= maxPages; page++) {
+    const body = await readPage(page);
+    if (!Array.isArray(body)) return null;
+    all.push(...body);
+    if (body.length < perPage) return all;
+  }
+  return null;
+}
+
+/** Issue #901: the checks GitHub itself requires on the repo's DEFAULT branch — the branch a PR
+ * lands on — from rulesets (`rules/branches/{b}`) plus classic branch protection. Evaluated
+ * against the default branch, not the PR's current base: a PR stacked on an unprotected branch
+ * reports `UNSTABLE` even when the same checks are required where it will land. Each source that
+ * cannot be read contributes nothing (never throws), so an unreadable repo keeps today's behaviour.
+ * Deduplicated, order-preserving. */
+const githubRequiredChecksCache = new Map<string, { at: number; names: GithubRequiredCheck[] }>();
+
+export async function fetchGithubRequiredChecks(repo: string, token: string): Promise<GithubRequiredCheck[]> {
+  const hit = githubRequiredChecksCache.get(repo);
+  if (hit && Date.now() - hit.at < DEFAULT_BRANCH_TTL_MS) return hit.names;
+  const branch = await fetchDefaultBranch(repo, token).catch(() => null);
+  if (!branch) return [];
+  const b = encodeURIComponent(branch);
+  const [rules, protectionChecks, branchInfo] = await Promise.all([
+    collectGithubPages((page) => readGithubJson(`repos/${repo}/rules/branches/${b}?per_page=100&page=${page}`, token)),
+    // App-aware source (`checks[].app_id`); needs admin read, so fall back to the branch response,
+    // whose name-only contexts are marked app-unknown (PR #1396).
+    readGithubJson(`repos/${repo}/branches/${b}/protection/required_status_checks`, token),
+    readGithubJson(`repos/${repo}/branches/${b}`, token),
+  ]);
+  const classic =
+    typeof protectionChecks === "object" && protectionChecks !== null && "contexts" in protectionChecks
+      ? classicProtectionRequiredCheckNames({ protection: { required_status_checks: protectionChecks } })
+      : classicProtectionRequiredCheckNames(branchInfo);
+  const seen = new Set<string>();
+  const names: GithubRequiredCheck[] = [];
+  for (const c of [...rulesetRequiredCheckNames(rules), ...classic]) {
+    const key = `${c.name}\u0000${c.appId ?? ""}\u0000${c.appUnknown ? "?" : ""}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    names.push(c);
+  }
+  githubRequiredChecksCache.set(repo, { at: Date.now(), names });
+  return names;
+}
+
 /** Max pages (100 runs each) of merge-group runs scanned since an enqueue. */
 const MERGE_GROUP_RUN_MAX_PAGES = 10;
 
@@ -4577,7 +4942,7 @@ export async function fetchMergeGroupFailures(
   prNumber: number | string,
   since: string | null,
   token: string,
-): Promise<{ failures: { name: string; excerpt: string }[]; group: string } | null> {
+): Promise<{ failures: { name: string; excerpt: string; workflowId?: string }[]; group: string } | null> {
   const get = async (path: string, raw = false): Promise<string | null> => {
     if (await useGh()) return await runGh(["api", path], { site: "github.fetch-merge-group-failures", timeoutMs: 30_000 });
     if (!token) return null;
@@ -4593,12 +4958,12 @@ export async function fetchMergeGroupFailures(
   // AND `timed_out`: a group whose required check keeps timing out is an eviction too.
   const sinceMs = since === null ? Number.NEGATIVE_INFINITY : Date.parse(since);
   const createdQ = since !== null && Number.isFinite(sinceMs) ? `&created=${encodeURIComponent(`>=${new Date(sinceMs).toISOString()}`)}` : "";
-  const runs: { id?: number; head_branch?: string; created_at?: string; conclusion?: string | null }[] = [];
+  const runs: { id?: number; workflow_id?: number; head_branch?: string; created_at?: string; conclusion?: string | null }[] = [];
   for (let page = 1; page <= MERGE_GROUP_RUN_MAX_PAGES; page++) {
     const runsText = await get(`repos/${repo}/actions/runs?event=merge_group&status=completed&per_page=100&page=${page}${createdQ}`);
     if (runsText === null) return null;
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
-    const batch = (JSON.parse(runsText) as { workflow_runs?: { id?: number; head_branch?: string; created_at?: string; conclusion?: string | null }[] }).workflow_runs ?? [];
+    const batch = (JSON.parse(runsText) as { workflow_runs?: { id?: number; workflow_id?: number; head_branch?: string; created_at?: string; conclusion?: string | null }[] }).workflow_runs ?? [];
     runs.push(...batch);
     if (batch.length < 100) break;
   }
@@ -4615,7 +4980,7 @@ export async function fetchMergeGroupFailures(
   const chosen = own;
   const group = chosen[0].head_branch ?? "";
   // Every failed workflow run of that ONE merge-group commit (several workflows may run per group).
-  const failures: { name: string; excerpt: string }[] = [];
+  const failures: { name: string; excerpt: string; workflowId?: string }[] = [];
   for (const run of chosen.filter((r) => r.head_branch === group)) {
     const jobsText = await get(`repos/${repo}/actions/runs/${run.id}/jobs?per_page=100`);
     if (jobsText === null) continue;
@@ -4630,10 +4995,87 @@ export async function fetchMergeGroupFailures(
       } catch {
         // best-effort: the check name alone still drives the decision
       }
-      failures.push({ name: job.name, excerpt });
+      failures.push(typeof run.workflow_id === "number" ? { name: job.name, excerpt, workflowId: String(run.workflow_id) } : { name: job.name, excerpt });
     }
   }
   return { failures, group };
+}
+
+/** Issue #1474: the live trial-merge runner behind `EvictionPorts.trialMergeAlone` — reads this PR's
+ * own `pull_request` CI (GitHub's test merge of head ⊕ base) and decides via the pure
+ * {@link trialMergeFromPrRuns} whether `checks` pass on the head merged with the CURRENT base alone.
+ * Null when unreadable, when the PR head is no longer `expectedHead` (the head the eviction is
+ * recorded against — CI of a later push is no evidence about it), or when no run fresher than the
+ * base tip exists (no verdict). */
+export async function fetchTrialMergeAlone(
+  repo: string,
+  prNumber: number | string,
+  checks: readonly TrialCheck[],
+  expectedHead: string,
+  token: string,
+): Promise<TrialMergeResult | null> {
+  const get = async (path: string): Promise<unknown> => {
+    let text: string | null;
+    if (await useGh()) text = await runGh(["api", path], { site: "github.trial-merge-alone", timeoutMs: 30_000 });
+    else {
+      if (!token) return null;
+      const r = await githubFetch(`https://api.github.com/${path}`, {
+        site: "github.trial-merge-alone",
+        headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
+        signal: AbortSignal.timeout(30_000),
+      });
+      if (!r.ok) throw await githubHttpErrorFrom(r);
+      text = await r.text();
+    }
+    return text === null ? null : JSON.parse(text);
+  };
+  const rec = (v: unknown): Record<string, unknown> => (typeof v === "object" && v !== null ? Object.fromEntries(Object.entries(v)) : {});
+  const str = (v: unknown): string | null => (typeof v === "string" ? v : null);
+  const pr = rec(await get(`repos/${repo}/pulls/${prNumber}`));
+  const headSha = str(rec(pr.head).sha);
+  const baseRef = str(rec(pr.base).ref);
+  if (headSha === null || baseRef === null || headSha !== expectedHead) return null;
+  const mergeable = typeof pr.mergeable === "boolean" ? pr.mergeable : null;
+  // A conflict GitHub confirmed for the eviction's head is decisive on its own: attribute it before any
+  // CI read, so an unreadable/truncated CI listing can never leave a confirmed conflict unattributed.
+  if (mergeable === false) return "merge-conflict";
+  const baseSha = str(rec(pr.base).sha);
+  const tip = rec(await get(`repos/${repo}/commits/${encodeURIComponent(baseRef)}`));
+  const baseTipAt = str(rec(rec(tip.commit).committer).date);
+  // The PR's recorded base sha must still be the base branch tip, or no run can be current evidence.
+  const currentBase = baseSha !== null && str(tip.sha) === baseSha ? baseSha : null;
+  const runsBody = rec(await get(`repos/${repo}/actions/runs?event=pull_request&head_sha=${headSha}&per_page=100`));
+  // A truncated listing could omit a workflow's failing latest run: no verdict rather than a false clean.
+  if (listingIncomplete(runsBody, "workflow_runs")) return null;
+  const runs: PrWorkflowRun[] = (Array.isArray(runsBody.workflow_runs) ? runsBody.workflow_runs.map(rec) : []).map((r) => ({
+    id: String(r.id),
+    workflowId: String(r.workflow_id),
+    createdAt: str(r.created_at) ?? "",
+    status: str(r.status),
+    pullRequests: (Array.isArray(r.pull_requests) ? r.pull_requests.map(rec) : []).map((p) => ({
+      number: typeof p.number === "number" ? p.number : Number.NaN,
+      headSha: str(rec(p.head).sha),
+      baseSha: str(rec(p.base).sha),
+    })),
+  }));
+  const jobs: PrRunJob[] = [];
+  // Only the named checks' workflows are evidence: an unrelated unfinished run never withholds the verdict.
+  const selected = runsForChecks(selectTrialRuns(runs, Number(prNumber), headSha, currentBase), checks);
+  // A queued/unfinished latest run may list no jobs yet; its gates are undecided, not absent.
+  const incompleteRuns = selected.filter((r) => r.status !== "completed").length;
+  // Any unfinished run already withholds the verdict: don't spend per-run jobs reads (quota + up to
+  // 30s each on the self-scheduling poller) on an answer that cannot change.
+  if (incompleteRuns > 0) return null;
+  for (const run of selected) {
+    const body = rec(await get(`repos/${repo}/actions/runs/${run.id}/jobs?per_page=100`));
+    // Same class: a job past the first page could be a failing same-named gate.
+    if (listingIncomplete(body, "jobs")) return null;
+    for (const j of Array.isArray(body.jobs) ? body.jobs.map(rec) : []) {
+      const name = str(j.name);
+      if (name !== null) jobs.push({ name, workflowId: run.workflowId, status: str(j.status), conclusion: str(j.conclusion), runCreatedAt: run.createdAt });
+    }
+  }
+  return trialMergeFromPrRuns({ checks, mergeable, baseTipAt, jobs, incompleteRuns });
 }
 
 /** Pure: the error-bearing tail of a job log (timestamps stripped), at most `max` lines. Each
@@ -4659,4 +5101,52 @@ export function logExcerpt(log: string, max = 25, context = 3): string {
 export function dependencyGraphqlPost(token: string): (query: string) => Promise<unknown> {
   const post = snapshotGraphqlPost(token);
   return async (query) => (await post(query, { site: "readiness.blocked-on" })).payload;
+}
+
+/** Workflow runs on `repo` for `headSha` that are parked awaiting maintainer approval (issue #1441) —
+ * the `action_required` state GitHub puts a first-time contributor's fork-PR runs in. Returns their
+ * run ids; `null` when no transport is usable. */
+export async function listActionRequiredRuns(
+  repo: string,
+  headSha: string,
+  token: string,
+  opts: { timeoutMs?: number } = {},
+): Promise<number[] | null> {
+  const path = `repos/${repo}/actions/runs?head_sha=${encodeURIComponent(headSha)}&status=action_required&per_page=100`;
+  const timeoutMs = opts.timeoutMs ?? 0;
+  let runs: { id?: number; status?: string | null; conclusion?: string | null }[];
+  if (await useGh()) {
+    const out = await runGh(["api", path, "-H", "Accept: application/vnd.github+json"], { site: "github.list-action-required-runs", timeoutMs });
+    // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
+    runs = (JSON.parse(out) as { workflow_runs?: typeof runs }).workflow_runs ?? [];
+  } else {
+    if (!token) return null;
+    const r = await githubFetch(`https://api.github.com/${path}`, { site: "github.list-action-required-runs", ...fetchSignal(timeoutMs),
+      headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
+    });
+    if (!r.ok) throw await githubHttpErrorFrom(r);
+    // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
+    runs = ((await r.json()) as { workflow_runs?: typeof runs }).workflow_runs ?? [];
+  }
+  return runs
+    .filter((w) => typeof w.id === "number" && (w.status === "action_required" || w.conclusion === "action_required"))
+    .map((w) => Number(w.id));
+}
+
+/** Approve one fork-PR workflow run parked in `action_required` (issue #1441):
+ * `POST /repos/{owner}/{repo}/actions/runs/{id}/approve`. `false` when no transport is usable. */
+export async function approveWorkflowRun(repo: string, runId: number, token: string, opts: { timeoutMs?: number } = {}): Promise<boolean> {
+  const path = `repos/${repo}/actions/runs/${runId}/approve`;
+  const timeoutMs = opts.timeoutMs ?? 0;
+  if (await useGh()) {
+    await runGh(["api", "-X", "POST", path, "-H", "Accept: application/vnd.github+json"], { site: "github.approve-workflow-run", timeoutMs });
+    return true;
+  }
+  if (!token) return false;
+  const r = await githubFetch(`https://api.github.com/${path}`, { site: "github.approve-workflow-run", ...fetchSignal(timeoutMs),
+    method: "POST",
+    headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
+  });
+  if (!r.ok) throw await githubHttpErrorFrom(r);
+  return true;
 }

@@ -90,7 +90,7 @@ function fakeGithub(opts: {
   body?: string;
   commits?: string[];
   headRef?: string;
-  provenance?: Array<{ number: number; body: string }>;
+  provenance?: Array<{ number: number; body: string; createdAt?: string | null }>;
   closedIssues?: number[];
   pullRequests?: number[];
   mergedAt?: string | null;
@@ -106,7 +106,7 @@ function fakeGithub(opts: {
         return { title: "feat: x", body: opts.body ?? "", baseRef: "main", headRef: opts.headRef ?? "feat/issue-1", commitMessages: opts.commits ?? [], mergedAt: opts.mergedAt === undefined ? NOW.toISOString() : opts.mergedAt };
       },
       async issuesWithProvenance() {
-        return (opts.provenance ?? []).map((p) => ({ ...p, url: `https://github.com/o/r/issues/${p.number}` }));
+        return (opts.provenance ?? []).map((p) => ({ ...p, createdAt: p.createdAt === undefined ? "2026-12-15T10:00:00Z" : p.createdAt, url: `https://github.com/o/r/issues/${p.number}` }));
       },
       async issueState(_repo, n) {
         if ((opts.pullRequests ?? []).includes(n)) return "pull_request";
@@ -727,11 +727,150 @@ test("#1259 a branch-matched issue already harvested under another PR is never r
     await seedMergedPr(data, 8);
     setFollowUpPolicy(data, "o/r#7", "off");
     setFollowUpPolicy(data, "o/r#8", "dispatch");
+    await seedFeature(data, 1, 7);
     const marker = "<!-- nwf:followup parent=o/r#1 branch=feat/issue-1 run=issue-1 -->";
     const fake = fakeGithub({ body: "Closes #1", provenance: [{ number: 12, body: marker }] });
     const { deps: d, started } = deps(fake);
     await pollFollowUps(data, d);
     assertEquals(followUpsForPr(data, "o/r#7").map((r) => r.issue_ref), ["o/r#12"]);
+    assertEquals(followUpsForPr(data, "o/r#8"), []);
+    assertEquals(started, []);
+  });
+});
+
+test("#1519 a branch-matched follow-up filed AFTER the PR merged belongs to a newer run on the reused branch", async () => {
+  await withData(async (data) => {
+    await seedMergedPr(data, 7);
+    setFollowUpPolicy(data, "o/r#7", "dispatch");
+    await seedFeature(data, 1, 7);
+    const marker = "<!-- nwf:followup parent=o/r#1 branch=feat/issue-1 run=issue-1 -->";
+    // #12 was filed by the older run (before the merge); #13 by a restarted run after it merged.
+    const fake = fakeGithub({
+      body: "Closes #1",
+      mergedAt: "2026-12-16T09:00:00Z",
+      provenance: [
+        { number: 12, body: marker, createdAt: "2026-12-16T08:00:00Z" },
+        { number: 13, body: marker, createdAt: "2026-12-16T09:30:00Z" },
+        { number: 14, body: marker, createdAt: null },
+      ],
+    });
+    const { deps: d, started } = deps(fake);
+    await pollFollowUps(data, d);
+    assertEquals(followUpsForPr(data, "o/r#7").map((r) => r.issue_ref), ["o/r#12"]);
+    assertEquals(started.map((s) => s.split("@")[0]), ["o/r#12"]);
+  });
+});
+
+test("#1519 a follow-up whose marker names this PR is harvested regardless of filing time", async () => {
+  await withData(async (data) => {
+    await seedMergedPr(data, 7);
+    setFollowUpPolicy(data, "o/r#7", "off");
+    const fake = fakeGithub({
+      body: "Closes #1",
+      mergedAt: "2026-12-16T09:00:00Z",
+      provenance: [{ number: 12, body: "<!-- nwf:followup parent=o/r#1 pr=o/r#7 run=issue-1 -->", createdAt: "2026-12-16T09:30:00Z" }],
+    });
+    const { deps: d } = deps(fake);
+    await pollFollowUps(data, d);
+    assertEquals(followUpsForPr(data, "o/r#7").map((r) => r.issue_ref), ["o/r#12"]);
+  });
+});
+
+async function seedPriorRun(data: DataLayer, issue: number, prNumber: number): Promise<void> {
+  await data.table("followup_prior_runs", "pr_key").insert({ pr_key: `o/r#${prNumber}`, feature_key: `o/r#${issue}`, base_branch: "epic/x", converge: 1, auto_merge: 0, recorded_at: "t" });
+}
+
+test("#1519 review: a replaced run's PR merging after a restart does not claim the newer run's pre-merge follow-up", async () => {
+  await withData(async (data) => {
+    await seedMergedPr(data, 7);
+    await seedPriorRun(data, 1, 7); // run A (PR #7) was replaced by run B, which has no PR yet
+    await seedFeature(data, 1, 0, "running");
+    setFollowUpPolicy(data, "o/r#7", "dispatch");
+    const marker = "<!-- nwf:followup parent=o/r#1 branch=feat/issue-1 run=issue-1 -->";
+    const fake = fakeGithub({ body: "Closes #1", mergedAt: "2026-12-16T09:00:00Z", provenance: [{ number: 13, body: marker, createdAt: "2026-12-16T08:30:00Z" }] });
+    const { deps: d, started } = deps(fake);
+    await pollFollowUps(data, d);
+    assertEquals(followUpsForPr(data, "o/r#7"), []);
+    assertEquals(started, []);
+  });
+});
+
+test("#1519 review: a newer PR harvested first never claims an older run's unharvested branch follow-up", async () => {
+  await withData(async (data) => {
+    await seedMergedPr(data, 8);
+    await seedPriorRun(data, 1, 7); // the older run's PR #7, not yet harvested
+    await seedFeature(data, 1, 8);
+    setFollowUpPolicy(data, "o/r#8", "dispatch");
+    const marker = "<!-- nwf:followup parent=o/r#1 branch=feat/issue-1 run=issue-1 -->";
+    const fake = fakeGithub({ body: "Closes #1", mergedAt: "2026-12-16T09:00:00Z", provenance: [{ number: 12, body: marker, createdAt: "2026-12-15T08:00:00Z" }] });
+    const { deps: d, started } = deps(fake);
+    await pollFollowUps(data, d);
+    assertEquals(followUpsForPr(data, "o/r#8"), []);
+    assertEquals(started, []);
+  });
+});
+
+test("#1519 review: a restart of a run that never opened a PR still makes a later run's branch match ambiguous", async () => {
+  await withData(async (data) => {
+    // Run A (no PR yet) is replaced through the real restart history writer; run B then opens PR #8.
+    await seedFeature(data, 1, 0, "running");
+    data.source().db.run("UPDATE feature_runs SET pr_key = NULL WHERE feature_key = 'o/r#1'");
+    await recordPriorRunPr(data, { feature_key: "o/r#1", pr_key: null, base_branch: "epic/x", converge: 1, auto_merge: 0 });
+    assertEquals(data.source().db.all("SELECT 1 FROM followup_prior_runs").length, 0);
+    data.source().db.run("UPDATE feature_runs SET pr_key = 'o/r#8' WHERE feature_key = 'o/r#1'");
+    await seedMergedPr(data, 8);
+    setFollowUpPolicy(data, "o/r#8", "dispatch");
+    const marker = "<!-- nwf:followup parent=o/r#1 branch=feat/issue-1 run=issue-1 -->";
+    const fake = fakeGithub({ body: "Closes #1", mergedAt: "2026-12-16T09:00:00Z", provenance: [{ number: 12, body: marker, createdAt: "2026-12-15T08:00:00Z" }] });
+    const { deps: d, started } = deps(fake);
+    await pollFollowUps(data, d);
+    assertEquals(followUpsForPr(data, "o/r#8"), []);
+    assertEquals(started, []);
+  });
+});
+
+test("#1519 review: a branch match with no proving feature run (epic re-plan / unknown parent) fails closed", async () => {
+  await withData(async (data) => {
+    // An epic re-plan reuses slice task ids and branches with no feature-run history.
+    await seedMergedPr(data, 8);
+    setFollowUpPolicy(data, "o/r#8", "dispatch");
+    const marker = "<!-- nwf:followup parent=o/r#1 branch=feat/issue-1 run=issue-1 -->";
+    const fake = fakeGithub({ body: "Closes #1", mergedAt: "2026-12-16T09:00:00Z", provenance: [{ number: 12, body: marker, createdAt: "2026-12-15T08:00:00Z" }] });
+    const { deps: d, started } = deps(fake);
+    await pollFollowUps(data, d);
+    assertEquals(followUpsForPr(data, "o/r#8"), []);
+    assertEquals(started, []);
+  });
+});
+
+test("#1519 review: a feature run with unknown (pre-upgrade) restart history fails closed", async () => {
+  await withData(async (data) => {
+    await seedFeature(data, 1, 8);
+    data.source().db.run("UPDATE feature_runs SET restarts = 1 WHERE feature_key = 'o/r#1'");
+    await seedMergedPr(data, 8);
+    setFollowUpPolicy(data, "o/r#8", "dispatch");
+    const marker = "<!-- nwf:followup parent=o/r#1 branch=feat/issue-1 run=issue-1 -->";
+    const fake = fakeGithub({ body: "Closes #1", mergedAt: "2026-12-16T09:00:00Z", provenance: [{ number: 12, body: marker, createdAt: "2026-12-15T08:00:00Z" }] });
+    const { deps: d, started } = deps(fake);
+    await pollFollowUps(data, d);
+    assertEquals(followUpsForPr(data, "o/r#8"), []);
+    assertEquals(started, []);
+  });
+});
+
+test("#1519 review: case-variant parent rows (O/R#1 and o/r#1) make a branch match ambiguous", async () => {
+  await withData(async (data) => {
+    // An older PR-less run keyed `O/R#1` and a newer run keyed `o/r#1` that opened PR #8.
+    await seedFeature(data, 1, 0, "running");
+    data.source().db.run("UPDATE feature_runs SET feature_key = 'O/R#1', pr_key = NULL WHERE feature_key = 'o/r#1'");
+    await seedFeature(data, 1, 8);
+    assertEquals(data.source().db.all("SELECT 1 FROM feature_runs").length, 2);
+    await seedMergedPr(data, 8);
+    setFollowUpPolicy(data, "o/r#8", "dispatch");
+    const marker = "<!-- nwf:followup parent=o/r#1 branch=feat/issue-1 run=issue-1 -->";
+    const fake = fakeGithub({ body: "Closes #1", mergedAt: "2026-12-16T09:00:00Z", provenance: [{ number: 12, body: marker, createdAt: "2026-12-15T08:00:00Z" }] });
+    const { deps: d, started } = deps(fake);
+    await pollFollowUps(data, d);
     assertEquals(followUpsForPr(data, "o/r#8"), []);
     assertEquals(started, []);
   });

@@ -7,7 +7,7 @@
 //
 // `renderGithubQuota` is pure (no DOM) so it is unit-tested under Node; the module performs no DOM
 // access at load.
-import { chartWidthFor, esc, observeChartWidth, renderLineChartSvg } from "./chart.js";
+import { chartWidthFor, continuousHours, esc, observeChartWidth, renderLineChartSvg } from "./chart.js";
 
 const POLL_MS = 60_000;
 // Anchored to this module's OWN url, like ./capacity.js (#279/#467).
@@ -96,19 +96,23 @@ export function renderGithubQuota(s, opts = {}) {
   if (!series.length) {
     return `<div class="velocity capacity github-quota">${filters}${tiles}${coverage}<p class="muted">No GitHub quota samples recorded for this range yet.</p>${alerts}${tables}</div>`;
   }
-  const labels = series.map((p) => hourLabel(p.t, since));
-  const at = (i) => series[i].t;
+  const axis = continuousHours(series);
+  const labels = axis.times.map((t) => hourLabel(t, since));
+  const at = (i) => axis.times[i];
+  // An hour with no pool coverage (missing, or `used` null) is a gap: EVERY line breaks there
+  // (#1377/#1410) — attributed spend is only charted against the sampled burn it is compared with.
+  const col = (f) => axis.rows.map((p) => (p && p.used !== null && p.used !== undefined ? f(p) : null));
   const chart = `<section class="capacity-chart"><h3>${esc(`${s.pool} points per hour`)}</h3>${renderLineChartSvg(
     labels,
     [
-      { name: "pool used", values: series.map((p) => p.used), title: (i, v) => `${at(i)}: ${v} used of ${series[i].limit ?? "?"}` },
-      { name: "nwf", values: series.map((p) => p.nwf), cls: "alt", title: (i, v) => `${at(i)}: nwf ${v}` },
-      { name: "agents", values: series.map((p) => p.agent), cls: "alt2", title: (i, v) => `${at(i)}: agents ${v}` },
-      { name: "unattributed", values: series.map((p) => p.unattributed), cls: "highlight", title: (i, v) => `${at(i)}: unattributed ${v}` },
+      { name: "pool used", values: col((p) => p.used), title: (i, v) => `${at(i)}: ${v} used of ${axis.rows[i]?.limit ?? "?"}` },
+      { name: "nwf", values: col((p) => p.nwf), cls: "alt", title: (i, v) => `${at(i)}: nwf ${v}` },
+      { name: "agents", values: col((p) => p.agent), cls: "alt2", title: (i, v) => `${at(i)}: agents ${v}` },
+      { name: "unattributed", values: col((p) => p.unattributed), cls: "highlight", title: (i, v) => `${at(i)}: unattributed ${v}` },
       // The pool limit is its own series (issue #1345): visible even when point markers are off.
-      { name: "limit", values: series.map((p) => p.limit), cls: "limit", title: (i, v) => `${at(i)}: limit ${v}` },
+      { name: "limit", values: col((p) => p.limit), cls: "limit", title: (i, v) => `${at(i)}: limit ${v}` },
     ],
-    { label: `${s.pool} points per hour`, width: opts.width, height: 240, points: series.length <= 48 },
+    { label: `${s.pool} points per hour`, width: opts.width, height: 240, points: axis.times.length <= 48 },
   )}</section>`;
   return `<div class="velocity capacity github-quota">${filters}${tiles}${coverage}<p class="muted">${esc(series.length)} hour(s) · ${esc(s.source === "raw" ? "raw samples" : "hourly rollup")}</p>${chart}${alerts}${tables}</div>`;
 }

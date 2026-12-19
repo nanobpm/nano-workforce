@@ -37,6 +37,9 @@ export interface SnapshotRollupEntry {
   workflowName?: string;
   event?: string;
   databaseId?: number;
+  /** Producing GitHub App (`checkSuite.app.databaseId`) — issue #901: an app-pinned required check
+   * must not be masked by a same-named run from another app. */
+  appId?: number;
 }
 
 export interface PrSnapshot {
@@ -90,7 +93,7 @@ export const PR_SNAPSHOT_FIELDS =
   `reviewThreads(first:${SNAPSHOT_THREADS_CAP}){pageInfo{hasNextPage} nodes{isResolved}} ` +
   `commits(last:1){nodes{commit{statusCheckRollup{contexts(first:${SNAPSHOT_CONTEXTS_CAP}){pageInfo{hasNextPage} nodes{` +
   "__typename ... on CheckRun{databaseId name status conclusion startedAt completedAt detailsUrl " +
-  "checkSuite{workflowRun{event workflow{name}}}} ... on StatusContext{context state createdAt}}}}}}}";
+  "checkSuite{app{databaseId} workflowRun{event workflow{name}}}} ... on StatusContext{context state createdAt}}}}}}}";
 
 export interface GraphqlContext {
   /** Call-site label for per-site quota instrumentation (issue #1345). */
@@ -184,6 +187,8 @@ function toRollupEntry(node: unknown): SnapshotRollupEntry | null {
     if (v !== null && v !== "") e[k] = v;
   }
   if (typeof n.databaseId === "number") e.databaseId = n.databaseId;
+  const appId = obj(obj(n.checkSuite)?.app)?.databaseId;
+  if (typeof appId === "number") e.appId = appId;
   const run = obj(obj(n.checkSuite)?.workflowRun);
   const event = str(run?.event);
   if (event !== null && event.trim() !== "") e.event = event;

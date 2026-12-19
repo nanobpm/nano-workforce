@@ -8,6 +8,7 @@ import { assert } from "#test-assert";
 import { readFileSync } from "node:fs";
 import { assertThatInstance, byProcessId, createWasmEngineClient, type WasmEngineClient } from "@nanobpm/urban-testkit";
 import { assessmentTrigger } from "./service.ts";
+import { stewardAssessmentMarker } from "./humanAssessment.ts";
 import { afterAssessmentRelease, endAssessmentWait, isSameAssessmentWait } from "./closerLook.ts";
 
 const MODEL = readFileSync("resources/processes/convergence-loop.bpmn", "utf8");
@@ -20,6 +21,8 @@ const CLEAN: Output = { convergeBlocked: false, convergeBlockReason: "", converg
 const RESPONSES: Record<string, Output> = {
   "senior:pr-review": { status: "converged", summary: "nothing left" },
   "senior:adversarial-review": { adversarialFindings: "", adversarialSummary: "" },
+  "lock.acquire": { lockGranted: true },
+  "lock.release": {},
   "pr.capture-head": { roundEntryHead: "sha-entry" },
   "pr.liveness-check": { prGone: "" },
   "pr.persist-round": {},
@@ -168,4 +171,14 @@ test("#1176 poller: a timer-driven gate re-entry during the trigger read voids t
   assert(!isSameAssessmentWait(sampled, { phase: "awaiting", head: H, jobKey: "9", result: "{}" }));
   assert(!isSameAssessmentWait(sampled, null));
   assert(isSameAssessmentWait(sampled, { ...sampled }));
+});
+
+test("#1525 poller: a host-granted steward acceptance releases the wait on the poller wakeup (live grants)", async () => {
+  const steward = [{ id: 2, body: `nano-assessment: accept 68de21c\n${stewardAssessmentMarker("42")}\n<!-- nano-agent -->`, login: "jwulf", association: "MEMBER", createdAt: "" }];
+  const deps = { readHead: async () => H, readComments: async () => steward };
+  assert((await assessmentTrigger("o/r", 1, "", H, deps)) === null, "without grants the steward marker grants nothing");
+  const t = await assessmentTrigger("o/r", 1, "", H, { ...deps, readGrants: async () => new Map([["42", H]]) });
+  assert(t === "assessment accepted 68de21c", String(t));
+  const failed = await assessmentTrigger("o/r", 1, "", H, { ...deps, readGrants: async () => { throw new Error("db"); } });
+  assert(failed === null, "a grant read failure fails closed");
 });

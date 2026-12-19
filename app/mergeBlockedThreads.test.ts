@@ -76,10 +76,14 @@ function memData(): { data: DataLayer; stores: Record<string, any[]> } {
     open: () => ({
       query: async (sql: string, params: any[] = []) => {
         const rows = memHeldQuery(stores, sql, params);
+        // The repo-lock reads (issue #1316) find no lock rows here.
+        if (!rows && /"repo_locks"|"feature_runs"|"pull_requests"|__tracking/.test(sql)) return [];
         if (!rows) throw new Error(`memData.open().query: unsupported statement: ${sql}`);
         return rows;
       },
       exec: async (sql: string, params: any[] = []) => {
+        // The merge pass takes back a parked PR-run repo-lock hold before any merge work (issue #1316); no lock rows here.
+        if (/"repo_locks"/.test(sql)) return { changed: 0 };
         const cas = memStatusCas(stores, sql, params);
         if (cas) return cas;
         const m = sql.match(/^\s*DELETE\s+FROM\s+"?(\w+)"?\s+WHERE\s+"?(\w+)"?\s*=\s*\?\s*$/i);
@@ -107,7 +111,13 @@ function memData(): { data: DataLayer; stores: Record<string, any[]> } {
               (stores.pr_dependencies ??= [] as any[]).push({ pr_key: params[0], depends_on_key: params[1], created_at: params[2] });
               return { changed: 1 };
             }
+            // The repo-lock rebind (issue #1319) — validated in app/repoLockReconciler.test.ts.
+            if (/"repo_locks"/.test(sql)) return { changed: 0 };
             throw new Error(`memData.open().tx: unsupported statement: ${sql}`);
+          },
+          query: async (sql: string) => {
+            if (/"repo_locks"/.test(sql)) return [];
+            throw new Error(`memData.open().tx: unsupported query: ${sql}`);
           },
         }),
     }),

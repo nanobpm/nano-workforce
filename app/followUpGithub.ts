@@ -48,13 +48,13 @@ export function defaultFollowUpGithub(token: string, isMerged: (prKey: string) =
         items.push(...res.items);
         if (res.items.length < 100 || items.length >= total) break;
       }
-      const out: Array<{ number: number; url: string; body: string }> = [];
+      const out: Array<{ number: number; url: string; body: string; createdAt: string | null }> = [];
       for (const i of items) {
         if (!isRecord(i) || typeof i.number !== "number") continue;
         // Marker possession is not authorisation: only a trusted author's issue is picked up.
         const login = isRecord(i.user) ? s(i.user.login) : "";
         if (!isTrustedAuthor(s(i.author_association), login)) continue;
-        out.push({ number: i.number, url: s(i.html_url), body: s(i.body) });
+        out.push({ number: i.number, url: s(i.html_url), body: s(i.body), createdAt: s(i.created_at) || null });
       }
       return out;
     },

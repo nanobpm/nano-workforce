@@ -107,7 +107,13 @@ test("mountVelocity preserves an expanded daily-counts disclosure and its focus 
       pending.push((merged) => resolve({ ok: true, json: async () => ({ rows: [{ day: "2026-12-01", merged }] }) }));
     });
   };
-  const tick = () => new Promise((r) => setTimeout(r, 10));
+  // Wait for conditions, never fixed wall-clock slices (issue #1514): under full-suite load the 1ms
+  // re-poll timer can fire well after any fixed tick. A poll is only re-scheduled after the previous
+  // result has been rendered (or skipped), so `calls === n` proves poll n-1 was fully processed.
+  const until = async (cond: () => boolean, what: string) => {
+    for (let i = 0; i < 1000 && !cond(); i++) await new Promise((r) => setTimeout(r, 5));
+    assert(cond(), `timed out waiting for: ${what}`);
+  };
   const summary = { focused: false, focus() { this.focused = true; } };
   const doc = { activeElement: null as unknown };
   let writes = 0;
@@ -123,20 +129,18 @@ test("mountVelocity preserves an expanded daily-counts disclosure and its focus 
     querySelector: () => details,
   };
   const stop = mountVelocity(host, { fetch: fakeFetch, pollMs: 1, dataUrl: "x", today: () => "2026-12-16" });
-  await tick();
+  await until(() => pending.length === 1, "first poll is pending");
   pending.shift()!(1);
-  await tick();
+  await until(() => calls === 2, "second poll is pending");
   assert(details, "table rendered");
   details!.open = true;
   doc.activeElement = summary;
   const before = writes;
-  assertEquals(calls, 2, "second poll is pending");
   pending.shift()!(1); // unchanged data
-  await tick();
+  await until(() => calls === 3, "third poll is pending");
   assertEquals(writes, before, "unchanged data does not rewrite the DOM");
-  assertEquals(calls, 3, "third poll is pending");
   pending.shift()!(7); // changed data
-  await tick();
+  await until(() => calls === 4, "fourth poll is pending");
   stop();
   pending.splice(0).forEach((r) => r(9));
   assertEquals(writes, before + 1, "changed data re-renders once");

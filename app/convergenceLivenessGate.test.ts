@@ -21,7 +21,8 @@ for (const agent of ["review-round", "adversarial-review", "classify-scope", "co
     assert(inbound.length > 0);
     for (const f of inbound) {
       const gw = f.source ?? "";
-      const gone = flows.find((g) => g.source === gw && g.target === "EndPrGone");
+      // The gone arm ends the loop at EndPrGone through its repo-lock release (issue #1316).
+      const gone = flows.find((g) => g.source === gw && g.target === "lock-release-gone");
       assert(gone, `${f.id} into ${agent} must leave a gateway with an EndPrGone arm (#1023)`);
       assert(gone!.cond.includes('prGone = "merged"') && gone!.cond.includes('prGone = "closed"'));
       const feeder = flows.find((g) => g.target === gw);

@@ -4,7 +4,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import { freshData } from "../test/reconcileDb.ts";
-import { acquireRepoLock, admitRepoLock, graphRunKeyOfLock, implicitHolders, isGraphNodeLockKey, releaseGraphRunLocksConfirmed, sweepStrandedGraphLocks, LOCK_GRANTED_MESSAGE, lockModeOf, lockRunKeyOf, liveRepoLocksForProcess, releaseRepoLock, releaseRepoLocksConfirmed, releaseRepoLocksForProcess } from "./repoLockStore.ts";
+import { acquireRepoLock, admitRepoLock, invalidateTrackedRunsScan, parkPrRunSharedHold, graphRunKeyOfLock, implicitHolders, isGraphNodeLockKey, releaseGraphRunLocksConfirmed, sweepStrandedGraphLocks, LOCK_GRANTED_MESSAGE, lockModeOf, lockRunKeyOf, liveRepoLocksForProcess, releaseRepoLock, releaseRepoLocksConfirmed, releaseRepoLocksForProcess, reacquireParkedPrRunLock, regrantRepoLocks, scanTrackedRuns, withTrackedRunsScanMemo } from "./repoLockStore.ts";
 
 const REPO = "o/r";
 
@@ -252,6 +252,16 @@ test("PR #1330 r5: a released row stays final for its bound incarnation — a de
   assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", mode: "exclusive", processKey: "p2" })).granted, true);
 });
 
+test("PR #1364 r16: a parent hold in ANOTHER repo is not counted live for the cancelled PR run", async () => {
+  const { data, raw, engine } = world();
+  feature(raw, "i/x#1", "running", "p-feat", "o/r#2");
+  pr(raw, "o/r#2", "reviewing");
+  raw.exec(`UPDATE pull_requests SET process_key = 'p-pr' WHERE pr_key = 'o/r#2'`);
+  await acquireRepoLock(data, engine, { repo: "i/x", runKey: "i/x#1", mode: "exclusive", processKey: "p-feat" });
+  assertEquals((await releaseRepoLocksConfirmed(data, engine, "p-pr")).confirmed, true);
+  assertEquals((raw.prepare(`SELECT state FROM repo_locks WHERE run_key = 'i/x#1'`).get() as { state: string }).state !== "released", true);
+});
+
 function lockRow(raw: DatabaseSync, runKey: string, processKey: string | null) {
   raw.prepare(
     `INSERT INTO repo_locks (repo, run_key, mode, state, requested_at, granted_at, process_key) VALUES (?, ?, 'shared', 'held', 't', 't', ?)`,
@@ -409,6 +419,80 @@ test("PR #1405 review: a plan acquire is fenced on the plan's tracked incarnatio
   assertEquals({ ...row }, { state: "held", mode: "exclusive", process_key: "p-new" });
 });
 
+test("lock sweep: a TERMINAL PR run's lock whose best-effort release failed is reclaimed; a live PR's is kept (issue #1364 review)", async () => {
+  const { data, raw, engine } = graphWorld();
+  pr(raw, "o/r#1", "merged");
+  pr(raw, "o/r#2", "abandoned");
+  pr(raw, "o/r#3", "waiting_review");
+  lockRow(raw, "o/r#1", "p1");
+  lockRow(raw, "o/r#2", "p2");
+  lockRow(raw, "o/r#3", "p3");
+  assertEquals(await sweepStrandedGraphLocks(data, engine), 2);
+  assertEquals(lockState(raw, "o/r#1"), "released");
+  assertEquals(lockState(raw, "o/r#2"), "released");
+  assertEquals(lockState(raw, "o/r#3"), "held");
+});
+
+test("lock sweep: a settled child PR's retained PARENT-only hold (no PR-owned row) is reclaimed (issue #1364 review)", async () => {
+  const { data, raw, engine } = graphWorld();
+  feature(raw, "o/r#10", "running", "pf", "o/r#11");
+  pr(raw, "o/r#11", "merged");
+  feature(raw, "o/r#20", "running", "pg", "o/r#21");
+  pr(raw, "o/r#21", "waiting_review");
+  lockRow(raw, "o/r#10", "pf");
+  lockRow(raw, "o/r#20", "pg");
+  assertEquals(await sweepStrandedGraphLocks(data, engine), 1);
+  assertEquals(lockState(raw, "o/r#10"), "released");
+  assertEquals(lockState(raw, "o/r#20"), "held");
+});
+
+test("lock sweep: PR settledness is read from the canonical tracking view (projected abandoned, orphaned) (issue #1364 review)", async () => {
+  const { data, raw, engine } = graphWorld();
+  // The tracking VIEW projects a terminated instance as `abandoned` while the base row still reads active.
+  raw.exec(`DROP VIEW pull_requests__tracking`);
+  raw.exec(`CREATE VIEW pull_requests__tracking AS SELECT *, CASE WHEN process_key = 'dead' THEN 'abandoned' ELSE status END AS derived_status FROM pull_requests`);
+  pr(raw, "o/r#1", "waiting_review");
+  raw.exec(`UPDATE pull_requests SET process_key = 'dead' WHERE pr_key = 'o/r#1'`);
+  pr(raw, "o/r#2", "orphaned");
+  pr(raw, "o/r#3", "waiting_review");
+  lockRow(raw, "o/r#1", "p1");
+  lockRow(raw, "o/r#2", "p2");
+  lockRow(raw, "o/r#3", "p3");
+  assertEquals(await sweepStrandedGraphLocks(data, engine), 2);
+  assertEquals(lockState(raw, "o/r#1"), "released");
+  assertEquals(lockState(raw, "o/r#2"), "released");
+  assertEquals(lockState(raw, "o/r#3"), "held");
+});
+
+test("lock sweep: a PR resubmitted between the sweep's settled read and its release keeps its lock and parent cover (issue #1364 review)", async () => {
+  const { data, raw, engine } = graphWorld();
+  pr(raw, "o/r#1", "merged");
+  lockRow(raw, "o/r#1", "p1");
+  feature(raw, "o/r#10", "running", "pf", "o/r#11");
+  pr(raw, "o/r#11", "merged");
+  lockRow(raw, "o/r#10", "pf");
+  // Resubmit lands right after the sweep reads settledness from the tracking view (before the mutex).
+  let armed = false;
+  const db = data.open();
+  const wrapped = {
+    ...db,
+    exec: db.exec.bind(db),
+    query: async <T>(sql: string, params: unknown[]): Promise<T[]> => {
+      if (armed) {
+        armed = false;
+        raw.exec(`UPDATE pull_requests SET status = 'waiting_review'`);
+      }
+      const out = await db.query<T>(sql, params);
+      if (sql.includes("pull_requests__tracking") && sql.includes(" IN (")) armed = true;
+      return out;
+    },
+  };
+  const racy = { ...data, open: () => wrapped };
+  assertEquals(await sweepStrandedGraphLocks(racy, engine), 0);
+  assertEquals(lockState(raw, "o/r#1"), "held");
+  assertEquals(lockState(raw, "o/r#10"), "held");
+});
+
 test("PR #1504 review: while a restarted plan's key is unbound, a delayed OLD acquire cannot take the lock", async () => {
   const { data, raw, engine } = world();
   raw
@@ -448,4 +532,100 @@ test("#1494 graph locks: an owner whose engine check was inconclusive this pass 
   assertEquals(lockState(raw, "g:n0:lock"), "held");
   assertEquals(await sweepStrandedGraphLocks(data, engine), 1);
   assertEquals(lockState(raw, "g:n0:lock"), "released");
+});
+
+test("issue #1540: N parked PRs re-checking their lock in one poll pass cost ONE tracking-history scan", async () => {
+  const { data, raw, engine } = world();
+  let scans = 0;
+  // Count the history-sized scan (the feature tracking view read) on a DataLayer double.
+  const counted = {
+    ...data,
+    open: () => {
+      const db = data.open();
+      return {
+        ...db,
+        exec: db.exec.bind(db),
+        query: <T,>(sql: string, params?: unknown[]) => {
+          if (sql.includes('FROM "feature_runs__tracking"')) scans++;
+          return db.query<T>(sql, params as never);
+        },
+      };
+    },
+  } as typeof data;
+  feature(raw, "o/r#100", "running", "px");
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#100", mode: "exclusive", processKey: "px" })).granted, true);
+  const keys = ["o/r#1", "o/r#2", "o/r#3"];
+  for (const k of keys) {
+    pr(raw, k, "waiting_deps");
+    raw.prepare(`INSERT INTO repo_locks (repo, run_key, mode, state, requested_at) VALUES (?, ?, 'shared', 'parked', 't')`).run(REPO, k);
+  }
+  const recheck = async () => {
+    for (const k of keys) assertEquals(await reacquireParkedPrRunLock(counted, engine, k), false, "blocked behind the exclusive holder");
+  };
+  await recheck();
+  assertEquals(scans, keys.length, "outside a pass every re-check scans (no stale cross-pass cache)");
+  raw.exec(`UPDATE repo_locks SET state = 'parked' WHERE run_key IN ('o/r#1','o/r#2','o/r#3')`);
+  scans = 0;
+  await withTrackedRunsScanMemo(recheck);
+  assertEquals(scans, 1, "one scan per repo per pass, not one per parked PR");
+});
+
+test("issue #1540 review: regrant never trusts a pass-cached snapshot — a PR turned active later in the pass still blocks an exclusive grant", async () => {
+  const { data, raw } = world();
+  feature(raw, "o/r#200", "running", "px");
+  raw.prepare(`INSERT INTO repo_locks (repo, run_key, mode, state, requested_at) VALUES (?, 'o/r#200', 'exclusive', 'queued', 't')`).run(REPO);
+  pr(raw, "o/r#60", "merged"); // inactive when the pass first scans
+  await withTrackedRunsScanMemo(async () => {
+    await scanTrackedRuns(data, REPO); // cached snapshot: no implicit holder
+    raw.exec(`UPDATE pull_requests SET status = 'converging' WHERE pr_key = 'o/r#60'`); // e.g. healFalseMerges / pollPromotion
+    assertEquals(await regrantRepoLocks(data, null, REPO), [], "lockless active PR is an implicit shared holder");
+  });
+  const row = raw.prepare(`SELECT state FROM repo_locks WHERE run_key = 'o/r#200'`).get() as { state: string };
+  assertEquals(row.state, "queued");
+});
+
+test("issue #1540 review: parking never trusts a pass-cached snapshot — cached scan, restore, park, then no exclusive grant", async () => {
+  const { data, raw } = world();
+  feature(raw, "o/r#300", "running", "px");
+  raw.prepare(`INSERT INTO repo_locks (repo, run_key, mode, state, requested_at) VALUES (?, 'o/r#300', 'exclusive', 'queued', 't')`).run(REPO);
+  pr(raw, "o/r#70", "waiting_deps");
+  raw.prepare(`INSERT INTO repo_locks (repo, run_key, mode, state, granted_at, requested_at) VALUES (?, 'o/r#70', 'shared', 'held', 't', 't')`).run(REPO);
+  await withTrackedRunsScanMemo(async () => {
+    await scanTrackedRuns(data, REPO); // cached snapshot: o/r#61 not yet tracked
+    pr(raw, "o/r#61", "waiting_deps"); // restored lockless waiter (reconcileStrandedDepsWaiters)
+    assertEquals(await parkPrRunSharedHold(data, null, "o/r#70", { status: "waiting_deps", processKey: null }), "parked");
+  });
+  const row = raw.prepare(`SELECT state FROM repo_locks WHERE run_key = 'o/r#300'`).get() as { state: string };
+  assertEquals(row.state, "queued", "the restored lockless PR is an implicit shared holder");
+});
+
+test("issue #1540 review: invalidateTrackedRunsScan drops the pass snapshot so the next consumer rescans", async () => {
+  const { data, raw } = world();
+  await withTrackedRunsScanMemo(async () => {
+    const a = await scanTrackedRuns(data, REPO);
+    pr(raw, "o/r#62", "waiting_deps");
+    assertEquals(await scanTrackedRuns(data, REPO), a, "memoised within the pass");
+    invalidateTrackedRunsScan(data, REPO);
+    const b = await scanTrackedRuns(data, REPO);
+    assertEquals(b.prs.some((p) => p.pr_key === "o/r#62"), true);
+  });
+});
+
+test("issue #1540 closer look: owner repair (process_key rewrite) mid-pass must invalidate the snapshot — no exclusive grant beside the now-implicit PR holder", async () => {
+  const run = async (invalidate: boolean) => {
+    const { data, raw, engine } = world();
+    feature(raw, "o/r#500", "running", "px");
+    pr(raw, "o/r#90", "waiting_deps");
+    raw.exec(`UPDATE pull_requests SET process_key = 'pk-old' WHERE pr_key = 'o/r#90'`);
+    // A lock row keyed by the PR's old owner (a rebind alias) makes the PR run lock-aware.
+    raw.prepare(`INSERT INTO repo_locks (repo, run_key, mode, state, requested_at) VALUES (?, 'pk-old', 'shared', 'released', 't')`).run(REPO);
+    return withTrackedRunsScanMemo(async () => {
+      assertEquals((await implicitHolders(data, REPO)).includes("o/r#90"), false, "cached snapshot: PR is lock-aware via its old owner");
+      raw.exec(`UPDATE pull_requests SET process_key = 'pk-new' WHERE pr_key = 'o/r#90'`); // repairDepsWaiterOwner
+      if (invalidate) invalidateTrackedRunsScan(data, REPO);
+      return (await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#500", mode: "exclusive", processKey: "px" })).granted;
+    });
+  };
+  assertEquals(await run(false), true, "without invalidation the snapshot is stale and the exclusive is wrongly granted");
+  assertEquals(await run(true), false, "after invalidation the repaired PR is an implicit holder and blocks the exclusive");
 });
