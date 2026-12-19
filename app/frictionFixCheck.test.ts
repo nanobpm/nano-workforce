@@ -5,9 +5,10 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { assert, assertEquals, assertRejects } from "#test-assert";
-import type { AgentHistoryRecord, DataLayer } from "@nanobpm/urban";
+import type { AgentHistoryRecord, DataLayer, EngineClient } from "@nanobpm/urban";
 import { bootPreMigrated } from "#test-boot";
 import {
+  acquireLease,
   addOutage,
   captureFrictionFromJob,
   checkFixes,
@@ -21,11 +22,13 @@ import {
   formatOccurred,
   inOutage,
   issuesCoveringSignals,
+  markFailed,
   markFixed,
   normaliseMessage,
   observedSignalCounts,
   parseFindings,
   recordIssueSignals,
+  replayAndRelease,
   replayFailedFilings,
   sweepMarker,
   signalTimeRange,
@@ -855,5 +858,42 @@ test("an outage declared during the recurrence listComments posts no comment and
     );
     assertEquals(calls, []);
     assertEquals(res.updated, []);
+  });
+});
+
+test("issue #1526: a failed filing's post-deploy recurrence is a regression after the release-step replay, never a verified close", async () => {
+  await withData(async (data) => {
+    await recordIssueSignals(data, CONFIG.repo, 9, ["fp-old"]);
+    await markFixed(data, { repo: CONFIG.repo, issue: 9, version: "v1.2.0", deployedAt: "2026-12-17T06:00:00Z" });
+    await insertRuns(data, "after", "2026-12-17T06:05:00.000Z", 5);
+    // Sweep F1 collected a post-deploy recurrence, but its filing failed: no issue coverage yet.
+    await data
+      .open()
+      .exec("INSERT INTO friction_sweeps (sweep_key, window_start, window_end, status, runs_swept, signal_count, created_at, updated_at) VALUES ('F1', ?, ?, 'collected', 1, 1, ?, ?)", [
+        "2026-12-17T06:00:00.000Z",
+        "2026-12-17T07:00:00.000Z",
+        "2026-12-17T07:00:00.000Z",
+        "2026-12-17T07:00:00.000Z",
+      ]);
+    await insertSignal(data, "recur", "fp-new", "2026-12-17T06:30:00.000Z", "F1");
+    const kept = parseFindings([{ fingerprint: "slug", title: "T", occurrences: 1, runs: 1, fixSurface: "prompt", targetRepo: "o/r", signalFingerprints: ["fp-new"] }]).findings;
+    await markFailed(data, "F1", "boom", new Date("2026-12-17T07:01:00Z"), kept);
+    const closed: FrictionIssue[] = [{ number: 9, url: "https://github.com/acme/friction/issues/9", title: "t", body: fingerprintMarker("slug"), state: "closed", stateReason: "completed" }];
+    const { github, calls, states } = githubStub(closed);
+    states.set(9, { state: "closed", stateReason: "completed" });
+    // Verification is withheld while the failed filing is unresolved.
+    const withheld = await checkFixes({ data, github, repo: CONFIG.repo, verifyRuns: 3, leaseHeld: HELD, now: new Date("2026-12-17T08:00:00Z") });
+    assertEquals(withheld.verified, []);
+    assertEquals(withheld.pending, [9]);
+    assertEquals(calls, []);
+    // The release step replays F1 (recording coverage) and only THEN runs the fix check.
+    const now = new Date("2026-12-17T09:00:00Z");
+    const engine = { searchProcessInstances: async () => [{ processInstanceKey: "S2", state: "ACTIVE" }] } as unknown as EngineClient;
+    assert((await acquireLease(data, engine, "S2", now, 3_600_000)).acquired);
+    const fixes: unknown[] = [];
+    assert(await replayAndRelease(data, "S2", { github, config: CONFIG }, () => now, () => {}, (r) => fixes.push(r)));
+    assertEquals(fixes, [{ regressed: [9], verified: [], pending: [] }]);
+    assert(calls.includes("reopen:9"), calls.join(","));
+    assert(!calls.includes("close:9"), calls.join(","));
   });
 });

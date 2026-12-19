@@ -1898,6 +1898,11 @@ async function checkFixesNow(deps: FixCheckDeps): Promise<FixCheckResult> {
   };
   const latestListingTruncated = (): boolean =>
     db.all<{ t: number | null }>("SELECT listing_truncated AS t FROM friction_sweeps WHERE status <> 'skipped' ORDER BY window_end DESC, created_at DESC LIMIT 1")[0]?.t === 1;
+  const unresolvedFailedFilingSince = (deployedAt: string): boolean =>
+    db.all<{ n: number }>(
+      `SELECT COUNT(*) AS n FROM friction_signals WHERE sweep_key IN (SELECT sweep_key FROM friction_sweeps WHERE status = 'failed' AND findings IS NOT NULL AND findings <> '') AND occurred_at IS NOT NULL AND occurred_at > ? AND ${OUTSIDE_OUTAGE}`,
+      [deployedAt],
+    )[0]?.n > 0;
   type Verdict = { kind: "pending" } | { kind: "regressed"; hits: { occurred_at: string; run_url: string | null; run_key: string }[] } | { kind: "verified"; swept: number };
   // Eligibility is re-derived from the DB on every call — before notifying AND again right before the
   // state change — never cached from a first read (a signal landing mid-check flips the verdict).
@@ -1914,6 +1919,9 @@ async function checkFixesNow(deps: FixCheckDeps): Promise<FixCheckResult> {
     if (hits.length > 0) return { kind: "regressed", hits };
     // A verified fix is still watched for regressions, but never re-verified.
     if (fix.status === "verified") return { kind: "pending" };
+    // Issue #1526: a failed filing's post-deploy signals have no issue coverage yet (the replay records
+    // it), so they may be this fix's regression. Withhold verification until that filing is resolved.
+    if (unresolvedFailedFilingSince(fix.deployed_at)) return { kind: "pending" };
     // The latest sweep's agent-instance listing hit its ceiling: a run updated past it may still hold
     // a stale run-log entry, so clean-run verification waits for a complete listing (regressions above
     // are still judged).
@@ -2479,21 +2487,34 @@ export interface ReplayResult {
  *  lease stops the pass immediately (the successor replays instead). */
 /** The sweep's release step (issue #1073/#1078), shared by EVERY outcome — filed, no-op (no new
  *  signals), failed, analyst SLA: while `holder` still holds the lease, replay earlier failed filings
- *  (best-effort), then release the lease. Returns whether the lease was released. */
+ *  (best-effort), THEN run the canonical fix check (issue #1526 — after the replay persisted any
+ *  failed filing's issue coverage, so a replayed post-deploy recurrence is judged a regression rather
+ *  than the fix being closed as verified), then release the lease. Returns whether the lease was released. */
 export async function replayAndRelease(
   data: DataLayer,
   holder: string,
   deps: Omit<ReplayDeps, "leaseHeld">,
   now: () => Date,
   onReplay: (r: ReplayResult | { error: string }) => void = () => {},
+  onFixes: (r: FixCheckResult | { error: string }) => void = () => {},
 ): Promise<boolean> {
   if (holder === "") return false;
-  if (leaseHeldBy(data, holder, now())) {
+  const leaseHeld = (): boolean => leaseHeldBy(data, holder, now());
+  if (leaseHeld()) {
     try {
-      const r = await replayFailedFilings(data, { ...deps, leaseHeld: () => leaseHeldBy(data, holder, now()) }, now(), holder, holder, now);
+      const r = await replayFailedFilings(data, { ...deps, leaseHeld }, now(), holder, holder, now);
       if (r.replayed.length + r.failed.length > 0) onReplay(r);
     } catch (err) {
       onReplay({ error: String(err) });
+    }
+  }
+  if (leaseHeld()) {
+    try {
+      const fixes = await checkFixes({ data, github: deps.github, repo: deps.config.repo, verifyRuns: deps.config.verifyRuns, leaseHeld, now: now() });
+      if (fixes.regressed.length + fixes.verified.length > 0) onFixes(fixes);
+    } catch (err) {
+      // A failed fix check is retried by the next sweep's release step.
+      onFixes({ error: String(err) });
     }
   }
   return releaseLease(data, holder, now());
