@@ -2199,6 +2199,13 @@ test("fetchTrialMergeAlone: an unfinished latest run withholds the verdict", asy
   assertEquals(got, null);
 });
 
+test("fetchTrialMergeAlone: an unfinished selected run short-circuits before any jobs read (PR #1541 review)", async () => {
+  const urls: string[] = [];
+  const got = await withTokenFetch(trialFetch({ runs: [trialRun(1, 42, 5, "h", "b", "in_progress")], jobs: { "1": [okJob("test")] } }, urls), () => fetchTrialMergeAlone("o/r", 5, testCheck, "h", "t"));
+  assertEquals(got, null);
+  assertEquals(urls.filter((u) => u.includes("/jobs")), [], "no per-run jobs request is spent on a verdict that is already withheld");
+});
+
 test("fetchTrialMergeAlone: truncated run or job listings yield no verdict", async () => {
   const runsCut = await withTokenFetch(trialFetch({ runs: [trialRun(1, 42)], runsTotal: 150, jobs: { "1": [okJob("test")] } }), () => fetchTrialMergeAlone("o/r", 5, testCheck, "h", "t"));
   assertEquals(runsCut, null);

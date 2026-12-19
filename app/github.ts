@@ -4699,6 +4699,9 @@ export async function fetchTrialMergeAlone(
   const selected = runsForChecks(selectTrialRuns(runs, Number(prNumber), headSha, currentBase), checks);
   // A queued/unfinished latest run may list no jobs yet; its gates are undecided, not absent.
   const incompleteRuns = selected.filter((r) => r.status !== "completed").length;
+  // Any unfinished run already withholds the verdict: don't spend per-run jobs reads (quota + up to
+  // 30s each on the self-scheduling poller) on an answer that cannot change.
+  if (incompleteRuns > 0) return null;
   for (const run of selected) {
     const body = rec(await get(`repos/${repo}/actions/runs/${run.id}/jobs?per_page=100`));
     // Same class: a job past the first page could be a failing same-named gate.
