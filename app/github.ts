@@ -27,7 +27,7 @@ import type { MergeProtocol } from "./mergeProtocol.ts";
 import { parsePr } from "./prParse.ts";
 import { fetchPrSnapshot, type GraphqlPost, type PrRef, type PrSnapshot, PrSnapshotStore, type RefreshStats, refreshPrSnapshots } from "./prSnapshot.ts";
 import { normalizePrTitle } from "./prTitle.ts";
-import { listingIncomplete, type PrRunJob, type PrWorkflowRun, selectTrialRuns, type TrialCheck, type TrialMergeResult, trialMergeFromPrRuns } from "./trialMerge.ts";
+import { listingIncomplete, type PrRunJob, type PrWorkflowRun, runsForChecks, selectTrialRuns, type TrialCheck, type TrialMergeResult, trialMergeFromPrRuns } from "./trialMerge.ts";
 
 /** A GitHub pull-request review, narrowed to the fields the poller needs. */
 export interface GhReview {
@@ -4692,7 +4692,8 @@ export async function fetchTrialMergeAlone(
     })),
   }));
   const jobs: PrRunJob[] = [];
-  const selected = selectTrialRuns(runs, Number(prNumber), headSha, currentBase);
+  // Only the named checks' workflows are evidence: an unrelated unfinished run never withholds the verdict.
+  const selected = runsForChecks(selectTrialRuns(runs, Number(prNumber), headSha, currentBase), checks);
   // A queued/unfinished latest run may list no jobs yet; its gates are undecided, not absent.
   const incompleteRuns = selected.filter((r) => r.status !== "completed").length;
   for (const run of selected) {

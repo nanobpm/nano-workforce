@@ -131,6 +131,12 @@ async function verdict(
       await budget.charge("no merge-queue entry (landing timeout)");
     }
   }
+  // Issue #1474 review: a redelivery whose membership probe now reads indeterminate (null) replays the
+  // recovery this same job already charged (the first delivery saw a confirmed absence) instead of
+  // escalating. Terminal states were decided above (closed → evicted, merged → landed via queuedVerdict).
+  if (v === "waiting" && st.mergeQueueEntry === null && !st.merged && budget !== null && (await budget.chargedByThisJob())) {
+    return { landedVerdict: "evicted", landedDetail: "replaying this job's recorded recovery (queue membership now indeterminate)" };
+  }
   if (v !== "waiting") return { landedVerdict: v, landedDetail: v };
   // Still open and not merged: ask Mergify's (edited-in-place) status comment whether the PR is
   // still in its queue (issue #1216). Unreadable → escalate as before (conservative).

@@ -7,6 +7,7 @@ import {
   resolveTrialMergeAttention,
   shouldRunTrialMerge,
   trialMergeDecision,
+  runsForChecks,
   selectTrialRuns,
   trialMergeFromPrRuns,
   trialMergeWaveFromTaskId,
@@ -178,4 +179,11 @@ test("listingIncomplete: a truncated or count-less page is not complete evidence
   assertEquals(listingIncomplete({ total_count: 1 }, "jobs"), true);
   assertEquals(listingIncomplete({ total_count: 2, jobs: [{}, {}] }, "jobs"), false);
   assertEquals(listingIncomplete({ total_count: 0, workflow_runs: [] }, "workflow_runs"), false);
+});
+
+test("runsForChecks: an unrelated unfinished workflow never withholds the verdict (#1474 review)", () => {
+  const r = (id: string, workflowId: string, status: string) => ({ id, workflowId, createdAt: "2026-01-01T00:00:00Z", status, pullRequests: [] });
+  const kept = runsForChecks([r("1", "ci", "completed"), r("2", "other", "queued")], [{ name: "test", workflowId: "ci" }]);
+  assertEquals(kept.map((x) => x.id), ["1"]);
+  assertEquals(runsForChecks([r("1", "ci", "queued")], [{ name: "test", workflowId: null }]), []);
 });

@@ -232,6 +232,14 @@ export function trialMergeFromPrRuns(input: {
   return failed ? "suite-failed" : "clean";
 }
 
+/** Pure (issue #1474 review): only the selected runs of a workflow a check names are evidence. An
+ *  unrelated workflow still queued/unfinished must never withhold the verdict (its jobs can't decide
+ *  any named gate), so the unfinished-run count and job fetch both scope to these runs. */
+export function runsForChecks(runs: readonly PrWorkflowRun[], checks: readonly TrialCheck[]): PrWorkflowRun[] {
+  const ids = new Set(checks.map((c) => c.workflowId).filter((id): id is string => id !== null && id !== ""));
+  return runs.filter((r) => ids.has(r.workflowId));
+}
+
 /** A workflow run as listed by the Actions API, narrowed to the identity fields the trial runner needs. */
 export interface PrWorkflowRun {
   id: string;

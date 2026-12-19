@@ -209,3 +209,16 @@ test("a redelivered landed probe replays its own recorded recovery instead of es
   const other = await probe("a/b", 1, "", absent, noComments, 0, async () => null, recoveryBudget(merges, "a/b#1", "10"));
   assertEquals(other.landedVerdict, "waiting");
 });
+
+test("a redelivery whose queue membership reads indeterminate replays its recorded recovery (#1474 review)", async () => {
+  const charges: string[] = [];
+  const budget = { chargedByThisJob: async () => true, exhausted: async () => true, charge: async (d: string) => void charges.push(d) };
+  const unknown = fake({ ...base, mergeQueueEntry: null });
+  assertEquals((await probe("a/b", 1, "", unknown, noComments, 0, async () => null, budget)).landedVerdict, "evicted");
+  assertEquals(charges.length, 0);
+  // Not charged by this job: indeterminate membership stays "waiting" as before.
+  const fresh = { ...budget, chargedByThisJob: async () => false };
+  assertEquals((await probe("a/b", 1, "", unknown, noComments, 0, async () => null, fresh)).landedVerdict, "waiting");
+  // Terminal overrides win over the replay.
+  assertEquals((await probe("a/b", 1, "", fake({ ...base, mergeQueueEntry: null, merged: true }), noComments, 0, async () => null, budget)).landedVerdict, "landed");
+});
