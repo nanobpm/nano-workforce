@@ -2163,3 +2163,12 @@ test("PR #1396: the snapshot path (parseSnapshot → prStateFromSnapshot) carrie
   assertEquals(s.checkGateApps?.build?.slice().sort(), [123, 999]);
   assertEquals(githubRequiredChecksVerdict(s, [{ name: "build", appId: 123 }]), "blocked");
 });
+
+test("PR #1396: a required check concluding STALE counts as failing, so the merge loop routes to fix-ci", () => {
+  const rollup = [{ name: "build", conclusion: "STALE", status: "COMPLETED", completedAt: "2026-12-19T00:00:00Z" }];
+  const names = failingCheckNames(rollup);
+  assertEquals(names, ["build"], "STALE is a hard (non-passing) conclusion");
+  const s = prState({ mergeStateStatus: "BLOCKED", failingChecks: names.length, failingCheckNames: names, unresolvedThreads: 0 });
+  assertEquals(classifyBlockedCause(s), "checks");
+  assertEquals(classifyMergeability(s), "blocked");
+});

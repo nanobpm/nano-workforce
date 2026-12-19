@@ -1666,9 +1666,11 @@ export function checkGateApps(rollup: RollupEntry[]): Record<string, (number | n
  * run on the identical head SHA is not counted as a failing gate (issue #348). A name is failed
  * when ANY non-superseded gate of that name is failed (issue #955): a green `push` run must not
  * satisfy a red `pull_request` run of the same name, so the names are deduped to the display name —
- * the required context (e.g. `build`) the fix-ci agent has to make green. */
+ * the required context (e.g. `build`) the fix-ci agent has to make green. `STALE` counts as failing
+ * (PR #1396): `githubRequiredChecksVerdict` blocks on it, so omitting it here left `failingChecks` 0 and
+ * escalated without spending the CI-fix budget. */
 export function failingCheckNames(rollup: RollupEntry[]): string[] {
-  const bad = new Set(["FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "ERROR"]);
+  const bad = new Set(["FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "ERROR", "STALE"]);
   const names: string[] = [];
   const seen = new Set<string>();
   for (const c of latestRunPerCheck(rollup)) {
