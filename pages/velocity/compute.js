@@ -78,6 +78,11 @@ export function renderComputeDelivery(d) {
   ].join("")}</section>`;
 }
 
+/** Escape a value for a double-quoted CSS attribute selector (delivery ids carry `#`, `/`, `:`). */
+export function cssAttr(v) {
+  return String(v).replace(/["\\]/g, "\\$&");
+}
+
 /** Mount the polling compute section into `host` (same lifecycle as ./github-quota.js). */
 export function mountCompute(host, opts = {}) {
   const base = opts.dataUrl ?? DEFAULT_DATA_URL;
@@ -92,7 +97,15 @@ export function mountCompute(host, opts = {}) {
   function render(html) {
     if (disposed || html === last) return;
     last = html;
+    // Replacing the host drops the focused control (range selector / delivery button); restore it by
+    // its stable data attribute, as ./github-quota.js does, so polling never steals keyboard focus.
+    const active = host.ownerDocument?.activeElement;
+    const inside = active && host.contains?.(active);
+    const filter = inside ? active.dataset?.filter : undefined;
+    const delivery = inside ? active.dataset?.delivery : undefined;
     host.innerHTML = html;
+    if (filter) host.querySelector?.(`[data-filter="${cssAttr(filter)}"]`)?.focus?.();
+    else if (delivery) host.querySelector?.(`[data-delivery="${cssAttr(delivery)}"]`)?.focus?.();
   }
   async function getJson(url) {
     const res = await fetchFn(url, init);

@@ -272,3 +272,35 @@ test("the per-delivery read is index-backed on both process-key arms", () => {
   );
   assert(!plan.some((p) => /SCAN compute_command_usage/.test(p.detail)), JSON.stringify(plan));
 });
+
+test("a job re-leased across hosts reports its host as unknown, never the latest lease's host", () => {
+  const db = freshDb();
+  unit(db, "feature:o/r#30", "feature", { process: "P1" });
+  // J1 ran two activations (L1 then L2 after a re-lease); the job-level record names only the last host.
+  exec(db, { job: "J1", activation: "L1", cpu: 10 });
+  exec(db, { job: "J1", activation: "L2", cpu: 20 });
+  exec(db, { job: "J2", activation: "L3", cpu: 5 });
+  db.run("INSERT INTO agentic_correlation (job_key, stream, instance, host, completed_at) VALUES ('J1', 's', 'w1', 'host-b', 'x'), ('J2', 's', 'w2', 'host-a', 'x')");
+  const index = new AttributionIndex(db);
+  assertEquals(index.host("J1"), null);
+  assertEquals(index.host("J2"), "host-a");
+  const r = computeDeliveryReport(db, "feature:o/r#30");
+  assert(r);
+  assertEquals(Object.fromEntries(r.byHost.map((b) => [b.key, b.cpuUs])), { unknown: 30, "host-a": 5 });
+});
+
+test("a feature completes into the cohort at its PR's merge, not its process's convergence handoff", () => {
+  const db = freshDb();
+  // Feature process settled 8 days ago (convergence handoff); its PR merged today.
+  unit(db, "feature:o/r#31", "feature", { process: "F31", pr: "o/r#31", status: "done" });
+  engine(db, "F31", "COMPLETED", "2026-12-12T10:00:00.000Z");
+  pr(db, "o/r#31", { status: "merged", merged: "2026-12-20T09:00:00.000Z" });
+  exec(db, { pi: "F31", root: "F31", cpu: 40 });
+  const index = new AttributionIndex(db);
+  const u = index.units.get("feature:o/r#31");
+  assert(u);
+  assertEquals(index.unitCompletedAt(u), "2026-12-20T09:00:00.000Z");
+  const r = computeDeliveriesReport(db, { since: "7d", nowMs: NOW });
+  assertEquals(r.perCompletedFeature.completed, 1);
+  assertEquals(r.perCompletedFeature.cpuUs, 40);
+});

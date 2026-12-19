@@ -293,7 +293,16 @@ export class AttributionIndex {
       this.roundsByProcess.set(r.process_instance_key, list);
       if (!this.prByProcess.has(r.process_instance_key)) this.prByProcess.set(r.process_instance_key, r.pr_key);
     }
-    for (const c of db.all<CorrRow>("SELECT job_key, host FROM agentic_correlation WHERE host IS NOT NULL")) this.hostByJob.set(c.job_key, c.host ?? "");
+    // `agentic_correlation` is keyed by job and last-write-wins, so it records only the host of the
+    // LAST lease. A job leased more than once (re-leased on another host) cannot say which host ran
+    // which activation, so its host is unknown — never charged to the latest host.
+    const multiLeased = new Set(
+      db.all<{ job_key: string }>(
+        "SELECT job_key FROM compute_command_usage WHERE job_key IS NOT NULL GROUP BY job_key HAVING COUNT(DISTINCT COALESCE(activation_key, '')) > 1",
+      ).map((r) => r.job_key),
+    );
+    for (const c of db.all<CorrRow>("SELECT job_key, host FROM agentic_correlation WHERE host IS NOT NULL"))
+      if (!multiLeased.has(c.job_key)) this.hostByJob.set(c.job_key, c.host ?? "");
   }
 
   /** A plan-task lifts to its parent epic: the delivery is the outermost unit. */
@@ -362,6 +371,11 @@ export class AttributionIndex {
    *  operator dismissal bump. `null` = completion time unknown, so it joins no cohort. */
   unitCompletedAt(u: UnitRow): string | null {
     if (!this.unitCompleted(u)) return null;
+    // A feature's process ends at the convergence handoff, before its PR is reviewed and merged: the
+    // delivery-terminal time is the linked PR's merge (or its run settling), not the handoff.
+    const pr = u.pr_key ? this.prs.get(u.pr_key) : undefined;
+    const prAt = pr ? (pr.merged_at ?? this.ended(pr.process_key)?.at ?? null) : null;
+    if (prAt) return prAt;
     return this.ended(u.process_key)?.at ?? u.engine_completed_at ?? null;
   }
 

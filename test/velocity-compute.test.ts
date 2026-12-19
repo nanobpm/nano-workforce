@@ -78,3 +78,33 @@ test("mountCompute loads the list, then the selected delivery's panel on click",
     stop();
   }
 });
+
+test("mountCompute restores keyboard focus to the focused control across a re-render", async () => {
+  const listeners: Record<string, (ev: unknown) => void> = {};
+  let focusedSelector = "";
+  const active = { dataset: { filter: "range" } };
+  const doc = { activeElement: active };
+  const host = {
+    innerHTML: "",
+    ownerDocument: doc,
+    contains: (el: unknown) => el === active,
+    querySelector: (sel: string) => ({ focus: () => { focusedSelector = sel; } }),
+    addEventListener: (t: string, f: (ev: unknown) => void) => { listeners[t] = f; },
+  };
+  const db = seeded();
+  const fetchFn = async (url: string) => {
+    const since = new URL(url).searchParams.get("since") === "30d" ? "30d" : "7d";
+    return { ok: true, status: 200, json: async () => computeDeliveriesReport(db, { since, nowMs: Date.now() }) };
+  };
+  const stop = mountCompute(host, { fetch: fetchFn, pollMs: 60_000, dataUrl: "http://localhost/app/api/compute/deliveries" });
+  try {
+    await new Promise((r) => setTimeout(r, 5));
+    assertEquals(focusedSelector, '[data-filter="range"]');
+    active.dataset = { delivery: 'feature:o/r#1' } as never;
+    listeners.change({ target: { dataset: { filter: "range" }, value: "30d" } });
+    await new Promise((r) => setTimeout(r, 5));
+    assertEquals(focusedSelector, '[data-delivery="feature:o/r#1"]');
+  } finally {
+    stop();
+  }
+});
