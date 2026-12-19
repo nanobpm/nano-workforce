@@ -5,7 +5,8 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
-import { bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
+import { type TestApp } from "@nanobpm/urban-testkit";
+import { bootPreMigrated } from "#test-boot";
 
 const APP_ROOT = resolve(import.meta.dirname, "..");
 const dirs: string[] = [];
@@ -18,7 +19,7 @@ after(async () => {
 async function boot(status: string): Promise<TestApp> {
   const d = mkdtempSync(join(tmpdir(), "nwf-fu-dispatch-"));
   dirs.push(d);
-  const app = await bootTestApp(APP_ROOT, { env: { NANO_PR_GITHUB_TRANSPORT: "token", GITHUB_TOKEN: "", NANO_APP_DB_URL: `file:${join(d, "app.db")}` } });
+  const app = await bootPreMigrated(APP_ROOT, { env: { NANO_PR_GITHUB_TRANSPORT: "token", GITHUB_TOKEN: "", NANO_APP_DB_URL: `file:${join(d, "app.db")}` } });
   apps.push(app);
   await app.db.table("followups", "pr_key").insert({
     pr_key: "o/r#7", issue_ref: "o/r#12", issue_url: "https://github.com/o/r/issues/12", source: "linked", parent_ref: "o/r#1",
