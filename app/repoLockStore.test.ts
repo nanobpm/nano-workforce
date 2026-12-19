@@ -4,7 +4,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import { freshData } from "../test/reconcileDb.ts";
-import { acquireRepoLock, admitRepoLock, graphRunKeyOfLock, implicitHolders, isGraphNodeLockKey, releaseGraphRunLocksConfirmed, sweepStrandedGraphLocks, LOCK_GRANTED_MESSAGE, lockModeOf, lockRunKeyOf, liveRepoLocksForProcess, releaseRepoLock, releaseRepoLocksConfirmed, releaseRepoLocksForProcess } from "./repoLockStore.ts";
+import { acquireRepoLock, admitRepoLock, graphRunKeyOfLock, implicitHolders, isGraphNodeLockKey, releaseGraphRunLocksConfirmed, sweepStrandedGraphLocks, LOCK_GRANTED_MESSAGE, lockModeOf, lockRunKeyOf, liveRepoLocksForProcess, releaseRepoLock, releaseRepoLocksConfirmed, releaseRepoLocksForProcess, reacquireParkedPrRunLock, withTrackedRunsScanMemo } from "./repoLockStore.ts";
 
 const REPO = "o/r";
 
@@ -508,4 +508,40 @@ test("PR #1504 review: while a restarted plan's key is unbound, a delayed OLD ac
   assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey, mode: "exclusive", processKey: "p-old" })).granted, false);
   const row = raw.prepare(`SELECT state, process_key FROM repo_locks WHERE run_key = ?`).get(runKey) as Record<string, string>;
   assertEquals({ ...row }, { state: "held", process_key: "p-new" });
+});
+
+test("issue #1540: N parked PRs re-checking their lock in one poll pass cost ONE tracking-history scan", async () => {
+  const { data, raw, engine } = world();
+  let scans = 0;
+  // Count the history-sized scan (the feature tracking view read) on a DataLayer double.
+  const counted = {
+    ...data,
+    open: () => {
+      const db = data.open();
+      return {
+        ...db,
+        exec: db.exec.bind(db),
+        query: <T,>(sql: string, params?: unknown[]) => {
+          if (sql.includes('FROM "feature_runs__tracking"')) scans++;
+          return db.query<T>(sql, params as never);
+        },
+      };
+    },
+  } as typeof data;
+  feature(raw, "o/r#100", "running", "px");
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#100", mode: "exclusive", processKey: "px" })).granted, true);
+  const keys = ["o/r#1", "o/r#2", "o/r#3"];
+  for (const k of keys) {
+    pr(raw, k, "waiting_deps");
+    raw.prepare(`INSERT INTO repo_locks (repo, run_key, mode, state, requested_at) VALUES (?, ?, 'shared', 'parked', 't')`).run(REPO, k);
+  }
+  const recheck = async () => {
+    for (const k of keys) assertEquals(await reacquireParkedPrRunLock(counted, engine, k), false, "blocked behind the exclusive holder");
+  };
+  await recheck();
+  assertEquals(scans, keys.length, "outside a pass every re-check scans (no stale cross-pass cache)");
+  raw.exec(`UPDATE repo_locks SET state = 'parked' WHERE run_key IN ('o/r#1','o/r#2','o/r#3')`);
+  scans = 0;
+  await withTrackedRunsScanMemo(recheck);
+  assertEquals(scans, 1, "one scan per repo per pass, not one per parked PR");
 });

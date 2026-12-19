@@ -233,6 +233,7 @@ import {
   wakeLockWaiter,
   withLockFence,
   withRepoLock,
+  withTrackedRunsScanMemo,
 } from "./repoLockStore.ts";
 import { isMissing, MissingRequiredVariableError } from "./requiredVariables.ts";
 import { maybeStartRetro } from "./retro.ts";
@@ -10257,7 +10258,7 @@ export async function pollOnce(
   opts: { github?: boolean; reviews?: boolean } = {},
 ) {
   // Issue #1344: the whole pass reuses the snapshots its prefetch validated (pass-scoped lifetime).
-  return runInPollPass(() => pollOncePass(data, engine, token, engineRest, opts));
+  return runInPollPass(() => withTrackedRunsScanMemo(() => pollOncePass(data, engine, token, engineRest, opts)));
 }
 
 async function pollOncePass(
