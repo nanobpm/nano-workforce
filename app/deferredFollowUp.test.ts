@@ -16,6 +16,7 @@ import {
   isTagContainsStatus,
   knownLimitationsSection,
   parseDeferredSource,
+  deferredIssueKey,
   recordDeferredFollowUp,
   syncDeferredFollowUps,
   releaseGateItems,
@@ -221,4 +222,17 @@ test("#1359 token transport bounds every request with an abort deadline", async 
     if (prevMode === undefined) delete process.env.NANO_PR_GITHUB_TRANSPORT;
     else process.env.NANO_PR_GITHUB_TRANSPORT = prevMode;
   }
+});
+
+test("#1359 issue_key is case-canonical: one open row per issue regardless of repo casing", () => {
+  const db = new DatabaseSync(":memory:");
+  db.exec(readFileSync(new URL("../db/migrations/211_deferred_followups.sql", import.meta.url), "utf8"));
+  const sync = { run: (sql: string, params: unknown[] = []) => db.prepare(sql).run(...(params as never[])) };
+  const row = { number: 5, url: "u", title: "t", sourcePrUrl: null, sourceSha7: null };
+  recordDeferredFollowUp(sync, { ...row, repo: "O/R" });
+  recordDeferredFollowUp(sync, { ...row, repo: "o/r" });
+  syncDeferredFollowUps(sync, "O/r", [{ number: 5, url: "u", title: "t", body: "", createdAt: "2026-12-10T00:00:00Z" }]);
+  const n = (db.prepare("SELECT COUNT(*) AS n FROM deferred_followups_open").get() as { n: number }).n;
+  assert.equal(n, 1);
+  assert.equal(deferredIssueKey("Owner/Repo", 9), "owner/repo#9");
 });
