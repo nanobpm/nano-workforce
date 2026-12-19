@@ -452,7 +452,12 @@ export function poolWindow(pool: string, samples: readonly RateSampleRow[], from
         const delta = prev.reset_at === s.reset_at ? Math.max(0, s.used - prev.used) : s.used;
         out.used += delta;
         // Per snapshot (#1410): only the calls stamped in THIS interval explain THIS increase.
-        const p = Date.parse(prev.sampled_at);
+        // Across a reset, `delta` is only the NEW window's spend, so only calls made after the old
+        // window closed (prev.reset_at — the earliest the new window, or any missed one, could start)
+        // can explain it; calls before that were spent against the old window.
+        const sameWindow = prev.reset_at === s.reset_at;
+        const prevReset = Date.parse(prev.reset_at);
+        const p = Math.max(Date.parse(prev.sampled_at), sameWindow || !Number.isFinite(prevReset) ? Number.NEGATIVE_INFINITY : prevReset);
         const attributed = callMs.reduce((a, c) => (c.t > p && c.t <= t ? a + c.cost : a), 0);
         unattributed += Math.max(0, delta - attributed);
       }

@@ -386,3 +386,13 @@ test("porcelain gh commands map to the pool they actually spend (issue #1429)", 
   assertEquals(ghCommandPool("run"), "core");
   assertEquals(ghCommandPool("version"), "none");
 });
+
+test("poolWindow: across a reset, calls spent against the OLD window don't explain the new window's usage", () => {
+  const s = (t: number, used: number, reset: number) => ({ pool: "graphql", sampled_at: iso(t), rate_limit: 5000, used, remaining: 5000 - used, reset_at: iso(reset) });
+  const samples = [s(T0 + 50 * 60_000, 0, T0 + H), s(T0 + 65 * 60_000, 10, T0 + 2 * H)];
+  // A 100-point call at 00:55 hit the old window; only calls after the reset (01:00) explain the new 10.
+  assertEquals(poolWindow("graphql", samples, T0, T0 + 2 * H, [{ ts: iso(T0 + 55 * 60_000), cost: 100 }]).unattributed, 10);
+  // A missed reset: prev.reset_at still bounds the old window's calls.
+  const missed = [s(T0 + 50 * 60_000, 0, T0 + H), s(T0 + 150 * 60_000, 10, T0 + 3 * H)];
+  assertEquals(poolWindow("graphql", missed, T0, T0 + 3 * H, [{ ts: iso(T0 + 55 * 60_000), cost: 100 }, { ts: iso(T0 + 140 * 60_000), cost: 4 }]).unattributed, 6);
+});
