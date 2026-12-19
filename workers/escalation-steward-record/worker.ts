@@ -359,12 +359,20 @@ export function createRecordHandler(deps: StewardRecordDeps = defaultStewardReco
       } else {
         // Issue #1523: the question carries only a 600-char verdict excerpt, so screen the FULL head
         // review too — a sensitive finding later in the review must still trip the abstain veto. Abstain
-        // (fail closed) when the full review for the claimed head cannot be fetched/verified. A RETRY whose
-        // earlier attempt already left a completion row skips the guard: that decision was screened when
-        // it was made, and must reach the engine-confirmed prior-completion recovery (with its
-        // competing-actor checks) below rather than be re-recorded as abstained (review r4987041152).
-        const retrying = (await priorAgentCompletion(app.data, key, agentId)) !== undefined;
-        const fullReview = retrying ? "" : headReviewBody(await deps.fetchLatestReview(pr.repo, pr.number).catch(() => null), head);
+        // (fail closed) when the full review for the claimed head cannot be fetched/verified. Only a
+        // retry whose earlier completion the ENGINE confirms landed (task COMPLETED) skips the guard: that
+        // decision was screened when made and must reach the prior-completion recovery (with its
+        // competing-actor checks) below (review r4987041152). A ledger row alone proves nothing — it is
+        // written BEFORE the engine completion — so a row for a not-yet-completed task is screened like a
+        // fresh decision before any replay (review r4987108007).
+        const priorRow = await priorAgentCompletion(app.data, key, agentId);
+        const landed = priorRow !== undefined && (await isEscalationTaskCompleted(app.engine, key, claim.process_instance_key ?? null));
+        const fullReview = landed ? "" : headReviewBody(await deps.fetchLatestReview(pr.repo, pr.number).catch(() => null), head);
+        if (fullReview === null && priorRow !== undefined) {
+          // Unverifiable review with an unconfirmed prior row: retain the row and retry the job rather
+          // than abstain (which would strand the row) or replay it unscreened.
+          throw new Error(`escalation-steward record: cannot verify the full review for ${pr.repo}#${pr.number} before replaying the prior completion of ${key} — retrying`);
+        }
         if (fullReview === null) {
           outcome = "abstained";
           rationale = "abstained: could not verify the full Copilot review for the claimed head — left for a human";
@@ -403,6 +411,11 @@ export function createRecordHandler(deps: StewardRecordDeps = defaultStewardReco
         // `accept`), so the agent's optional `choice` hint no longer describes what is submitted: drop
         // it and derive the recorded selection from the host-generated variables (review r4958641321).
         sel = selectedOption({ ...d, choice: undefined }, claim.element_id ?? null);
+        if (outcome === "abstained" && priorRow !== undefined && !landed) {
+          // The screen now vetoes a decision whose earlier attempt left a ledger row but never landed:
+          // drop that row so it can never be replayed or honoured as a grant (review r4987108007).
+          await taskCompletions(app.data).delete(priorRow.id);
+        }
       }
     }
     const selected = sel.value;

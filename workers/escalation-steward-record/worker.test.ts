@@ -1358,8 +1358,49 @@ for (const [label, review] of [
         assert(rows[0].outcome !== "abstained", "the applied decision is not abstained");
       },
       closerLookHandler(posted, review),
-      [],
-      { completeFails: true, expectError: /already completed/ },
+      // Engine-confirmed COMPLETED: only a landed completion skips the screen (review r4987108007).
+      ["UT-1"],
     );
   });
+}
+
+for (const [label, review] of [
+  ["a sensitive finding past the 600-char excerpt", { body: `naming could be clearer. ${"x".repeat(700)}\n\nAlso: the session token is logged in plaintext.`, commitId: CL_HEAD }],
+] as const) {
+  test(`record worker: an open-task replay of a ledgered accept is screened and abstains on ${label} (review r4987108007)`, async () => {
+    const posted: { repo: string; number: number; body: string }[] = [];
+    await run(
+      [{ userTaskKey: "UT-1", outcome: "resolved", assessment: { action: "accept", reason: "nit", followUps: ["o/r#9"] }, rationale: "nit", evidence: "read diff" }],
+      seedPriorStewardRow,
+      async (data, completed) => {
+        assertEquals(posted.length, 0);
+        assertEquals(completed.length, 0, "the unlanded row is never replayed");
+        assertEquals((await escalationAutoResolutions(data).find({ user_task_key: "UT-1" }))[0].outcome, "abstained");
+        assertEquals((await taskCompletions(data).find({ user_task_key: "UT-1" })).length, 0, "the unlanded row is dropped");
+        assertEquals((await loadStewardGrants(data, "o/r#1")).size, 0);
+      },
+      closerLookHandler(posted, review),
+    );
+  });
+}
+
+for (const [label, review] of [
+  ["an unverifiable review fetch", null],
+  ["no review for the claimed head", { body: "nit", commitId: "ffffffffff" }],
+] as const) {
+test(`record worker: an open-task replay with ${label} retains the row and retries (review r4987108007)`, async () => {
+  const posted: { repo: string; number: number; body: string }[] = [];
+  await run(
+    [{ userTaskKey: "UT-1", outcome: "resolved", assessment: { action: "accept", reason: "nit", followUps: ["o/r#9"] }, rationale: "nit", evidence: "read diff" }],
+    seedPriorStewardRow,
+    async (data, completed) => {
+      assertEquals(posted.length, 0);
+      assertEquals(completed.length, 0);
+      assertEquals((await taskCompletions(data).find({ user_task_key: "UT-1" })).length, 1, "the row is retained for the retry");
+    },
+    closerLookHandler(posted, review),
+    [],
+    { expectError: /cannot verify the full review/ },
+  );
+});
 }
