@@ -7,7 +7,7 @@ import { test } from "node:test";
 import type { AgentHistoryRecord, AgentInstanceSummary, SqliteDb } from "@nanobpm/urban";
 import { assert, assertEquals } from "#test-assert";
 import { applyMigrationSet, readMigrationSetFromDisk } from "../test/migrations.ts";
-import { type ComputeEngine, collectComputeUsage, compareHistoryKeys, computeCollectEnabled, errCode } from "./computeCollect.ts";
+import { type ComputeEngine, collectComputeUsage, activationKey, compareHistoryKeys, computeCollectEnabled, errCode } from "./computeCollect.ts";
 
 const MIGRATION = "230_compute_usage.sql";
 
@@ -560,4 +560,18 @@ test("discovery: the overlap cursor is not advanced when the discovery transacti
   assertEquals([st.overlap_start, st.overlap_end, st.overlap_after], ["2026-12-20T00:45:00.000Z", "2026-12-20T00:50:00.000Z", "0"]);
   await collectComputeUsage({ db, engine: fakeEngine({ instances, history }).engine, now: at(1) });
   assertEquals((raw.prepare("SELECT COUNT(*) AS n FROM compute_collect_runs WHERE agent_instance_key = 'OLD'").get() as { n: number }).n, 1);
+});
+
+test("the job lease token (a fence credential) is never stored raw — only a deterministic hash", async () => {
+  const { db, raw } = freshDb();
+  const lease = "LEASE-SECRET-TOKEN-xyz";
+  const history = new Map([["A1", [call("A1", "10", "c1", "npm test", lease), result("A1", "11", "c1", 5, lease)]]]);
+  const { engine } = fakeEngine({ instances: [instance("A1", "2026-12-20T00:30:00.000Z")], history });
+  await collectComputeUsage({ db, engine, now: NOW });
+  const out = rows(db);
+  assertEquals(out[0]?.command_family, "npm"); // still correlated within the activation
+  const dump = JSON.stringify(raw.prepare("SELECT * FROM compute_command_usage").all()) + JSON.stringify(raw.prepare("SELECT * FROM compute_tool_calls").all());
+  assert(!dump.includes(lease), dump);
+  assertEquals(activationKey({ jobLeaseToken: lease }), activationKey({ jobLeaseToken: lease }));
+  assert(activationKey({ jobLeaseToken: lease }) !== activationKey({ jobLeaseToken: "other" }));
 });

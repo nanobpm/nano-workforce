@@ -17,6 +17,7 @@
 //   never raw commands, arguments, output, paths, environment or credentials.
 // - Dashboards read the projection; they never scan transcripts.
 
+import { createHash } from "node:crypto";
 import type { AgentHistoryRecord, AgentInstanceSummary, EngineClient, SqliteDb } from "@nanobpm/urban";
 import { AGENT_HISTORY_COMMIT_STATUSES, AGENT_HISTORY_PAGE_SIZE, mapBounded, type ReadBudget, readBudget, readPaged } from "./agentHistoryRead.ts";
 import { classifyCommand } from "./commandClassifier.ts";
@@ -156,8 +157,12 @@ export function inTransaction<T>(db: SqliteDb, fn: () => T): T {
 /** The activation that produced a history item: correlation scope for its tool calls. Empty when the
  *  item carries no activation identifier — such an item is NEVER correlated (an unscoped toolCallId
  *  could belong to any attempt). */
-export function activationKey(r: Pick<AgentHistoryRecord, "jobLeaseToken" | "jobKey" | "elementInstanceKey">): string {
-  return r.jobLeaseToken ?? r.jobKey ?? r.elementInstanceKey ?? "";
+export function activationKey(r: Partial<Pick<AgentHistoryRecord, "jobLeaseToken" | "jobKey" | "elementInstanceKey">>): string {
+  // The lease token is a fence CREDENTIAL: it is only ever stored/compared as a deterministic,
+  // source-namespaced SHA-256 digest, never raw. The other identifiers are hashed the same way so
+  // the column has one uniform, non-reversible shape.
+  const [kind, raw] = r.jobLeaseToken ? ["lease", r.jobLeaseToken] : r.jobKey ? ["job", r.jobKey] : r.elementInstanceKey ? ["eik", r.elementInstanceKey] : ["", ""];
+  return raw ? createHash("sha256").update(`${kind}:${raw}`).digest("hex") : "";
 }
 
 function readState(db: SqliteDb): StateRow | null {
