@@ -104,6 +104,14 @@ export const ENV_CONTRACTS = {
     semantics: "Poller cadence in milliseconds for the self-scheduling reconciliation loop.",
     default: "60000",
   },
+  NANO_REVIEW_POLL_MS: {
+    category: "env",
+    name: "NANO_REVIEW_POLL_MS",
+    owner: "main.ts",
+    semantics:
+      "Cadence in milliseconds of the dedicated review-wait pass (issue #1390): `pollReviews` also runs on this faster loop so a waiting_review PR is visited every few minutes, independent of the full poll pass.",
+    default: "120000",
+  },
   NANO_PR_CLONE_TIMEOUT_MS: {
     category: "env",
     name: "NANO_PR_CLONE_TIMEOUT_MS",
@@ -125,7 +133,7 @@ export const ENV_CONTRACTS = {
     name: "NANO_DELIVERY_LAYOUT_MAX_CONCURRENCY",
     owner: "app/layoutOffThread.ts",
     semantics:
-      "Maximum number of delivery-graph BPMN autolayout workers (`layoutBpmnOffThread`, issue #854) allowed to run CONCURRENTLY. Each layout is a CPU-bound `node:worker_threads` worker running the superlinear `bpmn-auto-layout` pass; overlapping preview/dispatch requests would otherwise spawn an UNBOUNDED number of them and saturate CPU/memory, starving the very event loop this off-thread move exists to protect. Excess layouts queue (FIFO) for a slot via the shared `Semaphore`. Capacity is fixed at first use, so a retune needs a restart (unlike the per-call timeout).",
+      "Maximum number of delivery-graph BPMN autolayout workers (`layoutBpmnOffThread`, issue #854) allowed to run CONCURRENTLY. Each layout is a CPU-bound `node:worker_threads` worker running the superlinear `bpmn-auto-layout` pass; overlapping preview/dispatch requests would otherwise spawn an UNBOUNDED number of them and saturate CPU/memory, starving the very event loop this off-thread move exists to protect. Excess layouts queue (FIFO) for a slot via the shared `Semaphore`. It also sizes the persistent pool of reusable layout workers (issue #1469): a worker that finished a layout is parked idle (unref'd) and reused, so the ~0.8s worker startup is not paid per layout; a timed-out/failed worker is terminated and replaced. Capacity is fixed at first use, so a retune needs a restart (unlike the per-call timeout).",
     default: "2",
   },
   NANO_PR_MAX_ROUNDS: {
@@ -172,6 +180,14 @@ export const ENV_CONTRACTS = {
       "Maximum local adversarial-review agent passes per convergence round before the round parks for a Copilot review (#844); non-blank findings re-dispatch review-round. 0 disables the stage.",
     default: "1",
   },
+  NANO_PR_ADVERSARIAL_ROUNDS: {
+    category: "env",
+    name: "NANO_PR_ADVERSARIAL_ROUNDS",
+    owner: "app/service.ts",
+    semantics:
+      "Per-PR adversarial-review budget (#1361): the stage runs only in convergence rounds 1..N, in addition to the per-round NANO_PR_MAX_ADVERSARIAL_PASSES cap. 0 disables the stage.",
+    default: "2",
+  },
   NANO_PR_MAX_MERGE_STALL_ROUNDS: {
     category: "env",
     name: "NANO_PR_MAX_MERGE_STALL_ROUNDS",
@@ -201,6 +217,13 @@ export const ENV_CONTRACTS = {
     semantics:
       "How often the escalation-steward timer fires (FEEL/ISO-8601 duration or `R/PT…` cycle), pacing the steward tick (issue #889).",
     default: "R/PT30M",
+  },
+  NANO_COMPUTE_COLLECT: {
+    category: "env",
+    name: "NANO_COMPUTE_COLLECT",
+    owner: "app/computeCollect.ts",
+    semantics:
+      "Compute-usage collection switch (issue #1555): collection of foreground Bash resource usage from Agent Instance History into the `compute_command_usage` projection runs BY DEFAULT every minute, independent of the friction sweep. Set to `off` (or `false`/`0`) to disable it.",
   },
   NANO_FRICTION_REPO: {
     category: "env",
@@ -273,6 +296,14 @@ export const ENV_CONTRACTS = {
       "Hard cap (characters) on the bounded, redacted friction digest `pr.friction-collect` hands the `senior:friction-analyst` agent (issue #1073). Raw transcripts never leave the collector; over the cap the digest degrades to per-run summaries, then truncates.",
     default: "24000",
   },
+  NANO_FRICTION_VERIFY_RUNS: {
+    category: "env",
+    name: "NANO_FRICTION_VERIFY_RUNS",
+    owner: "app/friction.ts",
+    semantics:
+      "Friction fix check (issue #1382): once this many agent runs have been swept since a fix's deploy time with zero covered signals (outside outage windows), the sweep comments \"verified\" on the friction issue and closes it as completed.",
+    default: "20",
+  },
   NANO_FRICTION_LEASE_MS: {
     category: "env",
     name: "NANO_FRICTION_LEASE_MS",
@@ -280,6 +311,14 @@ export const ENV_CONTRACTS = {
     semantics:
       "Expiry (milliseconds) of the friction sweep's singleton DB lease (issue #1073). Exactly one friction-sweep instance sweeps at a time; a crashed or cancelled holder's lease lapses after this bound so the next poller-started sweep (every NANO_FRICTION_INTERVAL) takes over (the watermark makes the takeover safe).",
     default: "21600000",
+  },
+  NANO_CLOSER_LOOK_MAX_ROUNDS: {
+    category: "env",
+    name: "NANO_CLOSER_LOOK_MAX_ROUNDS",
+    owner: "app/closerLookSteward.ts",
+    semantics:
+      "Per-PR cap on escalation-steward assessments of a Copilot 'Needs a closer look' gate (issue #1358). Once the steward has assessed a PR's closer-look gate this many times it accepts with deferred follow-ups by default, unless an abstain rule applies.",
+    default: "3",
   },
   NANO_ESCALATION_STEWARD_MIN_AGE_MS: {
     category: "env",
@@ -441,6 +480,14 @@ export const ENV_CONTRACTS = {
     semantics: "Opt-out toggle for the epic retrospective stage (0/false disables).",
     default: "1",
   },
+  NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT: {
+    category: "env",
+    name: "NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT",
+    owner: "app/autoResolveEscalations.ts",
+    semantics:
+      "Project-level default for the escalation-steward opt-in `autoResolveEscalations` (issue #1357, steward #889): `true` makes every dispatch (feature, plan, converge, delivery graph) that does NOT pass `autoResolveEscalations` explicitly opt in; an explicit `false` still opts out. Any value other than true/1/yes/on is false. Resolved ONLY by `resolveAutoResolveEscalations`, which also yields the `source` (`explicit` | `default`) echoed as `EffectiveSettings.autoResolveEscalationsSource`.",
+    default: "false",
+  },
   NANO_ESCALATION_SLA_TIMEOUT: {
     category: "env",
     name: "NANO_ESCALATION_SLA_TIMEOUT",
@@ -591,8 +638,9 @@ export const ENV_CONTRACTS = {
   CAMUNDA_TRANSPORT: {
     category: "env",
     name: "CAMUNDA_TRANSPORT",
-    owner: "app/agentGuide.ts",
-    semantics: "Engine transport selector.",
+    owner: "app/engineAuth.ts",
+    semantics:
+      "Engine job-worker transport: auto (default — Falcon when the engine offers it, else REST) | falcon | rest. Mapped by app/engineAuth.ts onto oca-js's CAMUNDA_WORKER_TRANSPORT for EVERY auth strategy (issue #1486); the transport the workers actually selected is logged at boot and reported as `workerTransport` on /app/api/version.",
   },
   NANO_WORKFORCE_PERMISSION_ESCALATION: {
     category: "env",
@@ -804,13 +852,21 @@ export const WIRE_CONTRACTS = {
     name: "deliveryGraph.workerResult",
     owner: "app/deliveryGraph.ts",
     semantics:
-      "The delivery-graph worker-completion RESULT envelope (issue #863) — the canonical set of variable names a fleet worker (agent/connector) or an escalation completion returns on a delivery node's job, which the deliveryGraph compiler declares node-LOCAL on the node's subProcess (and clears on retry) so a parallel node never overwrites a sibling's result and a retry never reads a stale one. Three sibling sets, all exported from app/deliveryGraph.ts (the validator's home, so the reserved-fact-name set derives from them without an import cycle): `AGENT_RESULT_LOCAL_VARS` (status/summary/question/output/error/pr/prUrl/pullRequest/branch/commits/exitCode/next_steps/issue/completed/pushed/truncated/agentCheckpoint/transcriptUrl/delta/approved/findings/commentUrl/hasDeviations/slicesMet/slicesReduced/slicesNotVerified/deviationsRaised/deviationsUnraised, plus the prompt-contract outputs adopted/goalMet/dependsOn/adversarialFindings/adversarialSummary/scopeBlocked/scopeBlockReason/tasks/result/conflicts/failing/note, plus the self-reported `friction` notes captured in-body by `pr.capture-friction`, issue #1104), `CONNECTOR_RESULT_LOCAL_VARS` (connectorOutcome/connectorDedupeKey/connectorDetail), and `ESCALATION_LOCAL_VARS` (decision/value/escalationNote — the escalation-completion controls; the retry-guidance note is `escalationNote`, NOT the plain `note`, which is a plan.md WORKER result field that would otherwise be fed back as operator guidance on a note-less retry). These are job-completion outputs and escalation-form variables, NOT message payloads, so the scalar-only message-envelope rule does not apply (array-typed fields like dependsOn/tasks/conflicts/failing are legal here). A new worker/escalation result field MUST be added to the matching set here — never re-declared as a synonym list in the compiler or a worker — or it leaks to the shared root scope.",
+      "The delivery-graph worker-completion RESULT envelope (issue #863) — the canonical set of variable names a fleet worker (agent/connector) or an escalation completion returns on a delivery node's job, which the deliveryGraph compiler declares node-LOCAL on the node's subProcess (and clears on retry) so a parallel node never overwrites a sibling's result and a retry never reads a stale one. Three sibling sets, all exported from app/deliveryGraph.ts (the validator's home, so the reserved-fact-name set derives from them without an import cycle): `AGENT_RESULT_LOCAL_VARS` (status/summary/question/output/error/pr/prUrl/pullRequest/branch/commits/exitCode/next_steps/issue/completed/pushed/truncated/agentCheckpoint/transcriptUrl/delta/approved/findings/commentUrl/hasDeviations/slicesMet/slicesReduced/slicesNotVerified/deviationsRaised/deviationsUnraised, plus the prompt-contract outputs adopted/goalMet/dependsOn/adversarialFindings/adversarialSummary/adversarialMinor/scopeBlocked/scopeBlockReason/tasks/result/conflicts/failing/note, plus the self-reported `friction` notes captured in-body by `pr.capture-friction`, issue #1104), `CONNECTOR_RESULT_LOCAL_VARS` (connectorOutcome/connectorDedupeKey/connectorDetail), and `ESCALATION_LOCAL_VARS` (decision/value/escalationNote — the escalation-completion controls; the retry-guidance note is `escalationNote`, NOT the plain `note`, which is a plan.md WORKER result field that would otherwise be fed back as operator guidance on a note-less retry). These are job-completion outputs and escalation-form variables, NOT message payloads, so the scalar-only message-envelope rule does not apply (array-typed fields like dependsOn/tasks/conflicts/failing are legal here). A new worker/escalation result field MUST be added to the matching set here — never re-declared as a synonym list in the compiler or a worker — or it leaks to the shared root scope.",
     shape:
       "AGENT_RESULT_LOCAL_VARS: readonly string[] (28 base + 12 prompt-contract outputs + friction); CONNECTOR_RESULT_LOCAL_VARS: readonly ['connectorOutcome','connectorDedupeKey','connectorDetail']; ESCALATION_LOCAL_VARS: readonly ['decision','value','escalationNote']",
   },
 } as const satisfies Record<string, WireContract>;
 
 export const TYPE_CONTRACTS = {
+  ToolResourceParse: {
+    category: "type",
+    name: "ToolResourceParse",
+    owner: "app/toolResources.ts",
+    semantics:
+      "The ONE parse of a Bash TOOL_RESULT's terminal `nano.toolResources.v1` OBJECT (issue #1552): `measured` (allowlisted wallUs/userUs/systemUs/maxRssBytes + cpuUs = user + system), `unmeasured` with a distinct reason (absent | unknown_version | malformed — never zero), or `not_applicable` for non-Bash items. Shared by the compute cockpit and projection; RSS peaks combine with max, never sum.",
+    module: "app/toolResources.ts",
+  },
   ResolvedAgentSla: {
     category: "type",
     name: "ResolvedAgentSla",
@@ -826,6 +882,22 @@ export const TYPE_CONTRACTS = {
     semantics:
       "One entry of the OPTIONAL `friction` array in the canonical agent result every `senior:*` job writes to `AGENT_RESULT_FILE` / `report_outcome` (issue #1101): `{ what, turnsLost?, surface, suggestedFix?, targetRepo? }`, `surface` one of `FIX_SURFACES`. One shape for every job type (no per-job variant). Validated + redacted by `parseFrictionNotes`, captured from the propagated `friction` process variable by `captureFrictionFromJob` (the record worker after each agent task; idempotent by hash(processInstanceKey, note)) into `friction_self_reports`, and read by the collector as the `self_reported` signal kind. The prompt paragraph asking for it is the ONE `FRICTION_NOTES_PROMPT` in app/frictionNotes.ts.",
     module: "app/friction.ts",
+  },
+  ReadBudget: {
+    category: "type",
+    name: "ReadBudget",
+    owner: "app/agentHistoryRead.ts",
+    semantics:
+      "The ONE mutable byte/page budget for bounded Agent History reads (issue #1553): `{ remainingBytes, remainingPages, exhausted }`, built by `readBudget`. Shared across several reads (e.g. the friction sweep's per-run reads) to bound them together; `exhausted` flags any read the budget or page ceiling cut short. Every consumer (friction and future compute) uses this shape, never a parallel budget.",
+    module: "app/agentHistoryRead.ts",
+  },
+  PagedRead: {
+    category: "type",
+    name: "PagedRead",
+    owner: "app/agentHistoryRead.ts",
+    semantics:
+      "The result of the ONE canonical paged read `readPaged`/`readAgentHistory` (issue #1553): `{ items, stop, resumeAfter, pages, bytes, error? }`, `stop` one of `complete`/`budget`/`error`. A partial read's `resumeAfter` is always a safe cursor (may re-see, never skips); resume by passing it as `startAfter` plus the held items as `seen` (a Map lets `onDuplicate: replace` charge only the size delta).",
+    module: "app/agentHistoryRead.ts",
   },
   IssueLabellingProposal: {
     category: "type",
@@ -890,6 +962,14 @@ export const TYPE_CONTRACTS = {
     semantics:
       "A feature run's resolved merge-intent flags (issue #1041) — `{ converge, autoMerge, humanApproval }`, resolved from the optional caller `FeatureFlagInput` by the ONE resolver `resolveFeatureFlags`, shared by the API door (operations/startFeature.ts) and the MCP door (app/mcpStart.ts). Implication chain `humanApproval ⇒ autoMerge ⇒ converge`: a flag set `true` implies its prerequisites; a prerequisite explicitly set `false` contradicts it and throws `ContradictoryFeatureFlagsError` (never resolved by dropping a `true`). Both doors import this — do not re-declare a synonym flag shape or a second resolver.",
     module: "app/featureFlags.ts",
+  },
+  ProcessObservation: {
+    category: "type",
+    name: "ProcessObservation",
+    owner: "app/retroObservations.ts",
+    semantics:
+      "One typed process HYPOTHESIS the `senior:retro` agent feeds forward to the ProcessOS domain-signal plane (issue #85, PR #1447): `{ observation, role, classHint, scope, evidence[], candidateAction, confidence, origin }`. `role` is the closed `PROCESS_ROLES` vocabulary (`knowledge`|`claim`|`constraint`|`defect`|`handoff`|`decision`|`note`; unknown maps to `note` via `mapRole`), `scope` a flat generic `Record<string, string|number|boolean>` (never an app `kind`), and `origin` is always `RETRO_OBSERVATION_ORIGIN` (`agent-retro`) so the plane treats it as an unmeasured prior, never measured evidence. Parsed (absent-safe, capped at `MAX_OBSERVATIONS`) from the retro result's optional `processObservations[]` and persisted to `plan_retro_observations` by app/retroObservations.ts. Any other producer or consumer of process observations must import this ONE shape and its role vocabulary — do not re-declare a synonym observation type or a second role enum.",
+    module: "app/retroObservations.ts",
   },
 } as const satisfies Record<string, TypeContract>;
 

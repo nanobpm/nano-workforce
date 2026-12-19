@@ -113,6 +113,7 @@ known at submit time, carried as a process variable and stored on the DB row.
 │      ├── addressed  → <adversarial pass due? (#844)>                                             │
 │      │  (or waiting)    ├── pass due (addressed, or first push; budget unspent)                  │
 │      │                  │      → [Adversarial review] (service task, taskType: senior:adversarial-review) │
+│      │                  │          → [Triage findings by severity] (pr.adversarial-triage, #1361) │
 │      │                  │          → <findings?> ── findings → re-dispatch [Review round] (round unchanged) │
 │      │                  │                          └── clean → [Record round]                    │
 │      │                  └── disabled / budget spent → [Record round]                             │
@@ -159,6 +160,20 @@ before this app's poller solicits the Copilot review (the only `waiting_review` 
 clean result records the round and proceeds to `[Check progress]`. The pass budget is
 `MAX_ADVERSARIAL_PASSES` (default 1,
 `NANO_PR_MAX_ADVERSARIAL_PASSES=0` disables the stage).
+
+**Adversarial severity gate, budget and metrics (issue #1361).** The agent reports
+`adversarialFindings` (blocking) and `adversarialMinor`, each line tagged `(blocking)` or
+`(minor)`. A `[Triage findings by severity]` step (`pr.adversarial-triage`, the one canonical
+split in `app/adversarialTriage.ts`) runs after every pass: it keeps only **blocking**
+findings (correctness, security, data loss, a broken contract; an untagged line counts as
+blocking) in `adversarialFindings` — so only those re-dispatch `[Review round]` — drops
+findings on generated files (`*.gen.*`, `nano-generated/`, `generated/`), posts the minor
+findings as **one PR note**, and records `{round, pass, findingsBlocking, findingsMinor,
+durationMs}` on `adversarial_passes` (the Velocity page's `adversarial_hit_rate` grid shows
+the per-day hit rate next to rounds-to-merge). The stage also has a per-PR budget: it runs
+only in rounds `1..advRounds` (`NANO_PR_ADVERSARIAL_ROUNDS`, default 2; 0 disables it), on
+top of the per-round pass cap. From round 3 on the prompt confines the pass to this round's
+diff and skips the "whole class" hunt.
 
 **Durable adjudication auto-resume (issue #806).** A human's answer to a `wait-answer`
 is remembered durably, keyed by `(PR, canonical question fingerprint)` — the
@@ -882,6 +897,14 @@ start ─► wait: deps merged ─► arm merge ─► wait: mergeable ─┬─
   the owning merge-loop instance as `handoffFrom`) and the merge loop ends — the fresh
   convergence run fixes, pushes, re-reviews and starts a new merge loop on convergence.
   An *unreadable* review/head still fails closed to a human (#927).
+  **Clean-rebase carry (#1497):** before returning `review-pending`, the backstop compares
+  the last-reviewed head's PR-side diff with the new head's (the canonical `headDiffCarry`).
+  When the reviewed verdict was clean, the diff is byte-identical (git applied every hunk
+  unchanged) and no new PR commit was added, the verdict carries — no new review round,
+  the PR lands (required CI is already green: `attempt-merge` is only reached on a `ready`
+  head). When the rebase changed the PR's own diff (conflicts resolved by hand), the review
+  round runs scoped to the conflict-resolution files. Either path is recorded once per head
+  as a `merges` audit row (`review-carried` / `review-scoped`) plus a PR comment.
 
 - **Discovered dependency** — a `senior:fix-ci` or `senior:rebase` agent may find that
   the PR cannot land because **another PR must merge first** (a required linked-issue
@@ -898,7 +921,16 @@ start ─► wait: deps merged ─► arm merge ─► wait: mergeable ─┬─
   time** by a `fix-ci`/`rebase` agent (`status: "waiting-on-pr"`, above). `merge-loop`
   parks at *wait: deps merged*; the poller checks each dependency (own tracked row
   first, else GitHub `merged` state) and publishes `deps-cleared` once all have landed.
-- **Automatic overlap detection** (issue #1134, always on, no flag) — a fourth way a
+- **Automatic overlap detection** (issue #1134) — **ordering is off by default**
+  (issue #1496). Overlaps are always detected and recorded as `informational` (shown in
+  `/status` and the PR body), but they add **no** `pr_dependencies` edge and no
+  *wait: deps merged*: the merge queue and the rebase agent handle the conflicts. Only an
+  explicit `Depends-on:` / `dependsOn` blocks. A repo opts back into the ordering below in
+  its merge-protocol descriptor: `"overlap": { "serialize": true, "minSharedFiles": N }`
+  (a pair sharing fewer than N significant files, default 1, stays informational).
+  Migration 211 dropped every existing `source = 'overlap'` edge; the poller's dependency
+  pass then publishes `deps-cleared` for each `waiting_deps` PR left with none. With
+  `serialize` on, overlap detection is a fourth way a
   dependency is declared. When a PR enrolls (`submitPr`), `app/prOverlap.ts` compares its
   changed files with every other in-flight tracked PR in the same repo (lockfiles and
   `CHANGELOG.md` don't count; the overlap itself is the canonical `deriveExclusions`).
@@ -1483,6 +1515,22 @@ the subject row) is ever touched; everything else is fail-closed out.
   false `resolved`). Human-only / irreversible kinds (`merge-approval`, `acp-permission`,
   readiness gates, `feature-blocked`, `conformance-`/`empty-plan-`escalation) are refused before the
   agent is even dispatched.
+- **Closer-look gates (issue #1358, ADR 0007).** A Copilot "Needs a closer look" assessment
+  (`wait-answer`/`wait-merge-answer` parked by issue #1037) is steward-eligible on opted-in work. The
+  agent returns an `assessment` (`accept` + follow-up issues per residual finding, or `fix` + concrete
+  instructions and a test); the record step applies the ONE policy in `app/closerLookSteward.ts`:
+  **abstain** when the verdict or assessment touches security/credentials/secrets/auth, data loss, a
+  breaking API/wire change, or a design/scope question; a **per-PR round cap**
+  (`NANO_CLOSER_LOOK_MAX_ROUNDS`, default 3) after which it **accepts with deferred follow-ups by
+  default**; and a loop guard that abstains when the PR escalates again after that. An accept posts
+  `nano-assessment: accept <sha7> — reason` with AGENT attribution (`<!-- nano-agent -->` plus
+  `<!-- nano-steward-assessment task=<key> -->`, naming the user task) after every host guard has
+  passed, then completes the task as the steward. The marker is public text and grants nothing alone:
+  gates count it ONLY when the named task is a steward-claimed closer-look gate of THIS PR/head with an
+  unreverted steward `accept` completion in the ledger (`loadStewardGrants`), report it as
+  `escalation-steward` (never
+  resumed as a human decision), and the completer admits an automated closer-look answer only from
+  the steward record step. Merge audit rows for a steward decision use method `steward-assessment`.
 - **The reviewable record.** Every final decision (`resolved`/`abstained`) is listed in
   Auto-resolutions, attributed to the steward agent, where an operator can **Dismiss** (reviewed, no
   action) or **Intervene** (stepped in) with a note — a record is never a hidden machine decision.
@@ -1523,6 +1571,14 @@ deduplicated, actionable friction findings to `NANO_FRICTION_REPO`.
   (Tasks kind "Friction summary") links every issue opened or updated and closes itself after 24h.
 - **Friction page** (`pages/friction.page.json`): per-sweep window, runs, per-kind counts and
   filed issues, plus the redacted signals, so the trend is visible as fixes land.
+- **Real times, outages, fix checks (issue #1382).** Signals carry `occurred_at` (null when the
+  source has no time); bodies and recurrence comments print the real time range. Each issue records
+  the signal fingerprints it covers (`friction_issue_signals`), and recurrence also matches on their
+  overlap. Operator-declared outage windows (`POST /actions/friction/outage`) exclude the signals
+  inside them from thresholds, recurrence, reopening and regressions. `POST /actions/friction/fixed`
+  records "fixed in <version>, deployed at T"; every successful collect step (including a clean no-op sweep) then runs `checkFixes`: a covered signal
+  after T reopens the issue with evidence, and `NANO_FRICTION_VERIFY_RUNS` distinct clean agent runs that STARTED after T (engine `creationDate`; a run started before T or with an unknown start never counts)
+  close it as verified; each fix-check comment carries a revision marker, so a retried/recovered check updates it rather than duplicating it; a verified fix is still watched and reopens on a later covered signal. Signals at or before T never reopen a fixed issue.
 
 ## 13.6 Issue triage (`issue-triage.bpmn`) — issue #1157
 

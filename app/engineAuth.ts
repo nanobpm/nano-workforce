@@ -1,6 +1,6 @@
 // Engine authentication — the ONE source of engine auth for every engine call (issue #1122).
 //
-// THE PROBLEM: the main engine client (the Camunda SDK, via `@nanobpm/nano-sdk`) honours the SDK auth
+// THE PROBLEM: the main engine client (the Camunda orchestration-cluster SDK, oca-js) honours the SDK auth
 // env (`CAMUNDA_AUTH_STRATEGY=BASIC|OAUTH` + credentials), but every hand-rolled engine `fetch` side
 // channel (startup preflight, reconcile probes, activation/incident pollers, demand reader,
 // delivery-graph progress, operations) built its own `Authorization: Bearer $CAMUNDA_TOKEN` header —
@@ -12,11 +12,16 @@
 // `createNanoSdkEngineClient` via its `client` seam) and (b) the header provider for every raw
 // engine request ({@link engineFetch} / {@link engineHeaders}) — so the OAuth token cache is shared and
 // no call site ever constructs an engine `Authorization` header itself. `CAMUNDA_TOKEN` is kept as an
-// nwf extension and MAPPED to a real strategy: a static bearer injected through the SDK's `fetch`
-// seam, so it now authenticates the main client too. A guard test
+// nwf extension and MAPPED to the SDK's native `BEARER` strategy (`CAMUNDA_BEARER_TOKEN`), so it
+// authenticates the main client — REST calls AND the Falcon WebSocket upgrade — too.
+//
+// Issue #1486: the client is oca-js (`@camunda8/orchestration-cluster-api`) directly, not the
+// `@nanobpm/nano-sdk` wrapper. oca-js ships Falcon natively and its WebSocket upgrade reuses the
+// client's auth headers for EVERY strategy, so job workers run `CAMUNDA_WORKER_TRANSPORT=auto` under
+// NONE, BASIC, OAUTH and BEARER alike (the old "authenticated ⇒ pin REST" rule is gone). A guard test
 // (`app/engineAuth.guard.test.ts`) fails if engine auth is constructed anywhere else.
 
-import { createCamundaClient } from "@nanobpm/nano-sdk";
+import { createCamundaClient } from "@camunda8/orchestration-cluster-api";
 import type { createNanoSdkEngineClient } from "@nanobpm/urban";
 import { resolveEngineAddress } from "./enginePreflight.ts";
 
@@ -78,12 +83,17 @@ function lowerKeys(h: Record<string, string>): Record<string, string> {
   return out;
 }
 
-/** Pure: the SDK transport for a strategy. nano-sdk's `auto` topology detection (and its Falcon
- *  WebSocket) runs WITHOUT the SDK auth or custom fetch, so on a secured endpoint the probe 401s, is
- *  cached as non-Nano, and silently degrades; any non-NONE strategy is therefore pinned to `rest`
- *  (the only transport that carries the shared credentials) until the SDK authenticates detection. */
-export function resolveEngineTransport(strategy: EngineAuthStrategy, requested: string | undefined): string {
-  return strategy === "NONE" ? (requested ?? "auto") : "rest";
+/** The oca-js job-worker transports (`CAMUNDA_WORKER_TRANSPORT`). */
+export type EngineWorkerTransport = "auto" | "falcon" | "rest";
+
+/** Pure: the job-worker transport. Every auth strategy gets the requested transport (default
+ *  `auto`: Falcon when the engine offers it, else REST) — oca-js authenticates the Falcon upgrade
+ *  with the client's own auth headers, so there is no longer an auth-driven REST pin (issue #1486).
+ *  Throws on an unknown value so a typo is loud at boot. */
+export function resolveEngineTransport(requested: string | undefined): EngineWorkerTransport {
+  const t = nonBlank(requested)?.toLowerCase() ?? "auto";
+  if (t === "auto" || t === "falcon" || t === "rest") return t;
+  throw new Error(`CAMUNDA_TRANSPORT="${requested}" is not one of auto, falcon, rest`);
 }
 
 export interface EngineClientOptions {
@@ -92,14 +102,14 @@ export interface EngineClientOptions {
   env?: Env;
 }
 
-/** Build THE engine SDK client with auth resolved from the environment, plus its header provider. */
-export function createAuthenticatedEngineClient(opts: EngineClientOptions): { client: SdkClient; auth: EngineAuth } {
+/** Pure: the oca-js config for a strategy + environment (exported for tests). */
+export function engineClientConfig(opts: EngineClientOptions): Record<string, string> {
   const env = opts.env ?? process.env;
   const strategy = resolveEngineAuthStrategy(env);
   const config: Record<string, string> = {
     CAMUNDA_REST_ADDRESS: opts.restAddress,
-    CAMUNDA_TRANSPORT: resolveEngineTransport(strategy, opts.transport),
-    CAMUNDA_AUTH_STRATEGY: strategy === "BEARER" ? "NONE" : strategy,
+    CAMUNDA_WORKER_TRANSPORT: resolveEngineTransport(opts.transport),
+    CAMUNDA_AUTH_STRATEGY: strategy,
   };
   if (strategy === "BASIC" || strategy === "OAUTH") {
     for (const k of SDK_AUTH_KEYS) {
@@ -107,28 +117,45 @@ export function createAuthenticatedEngineClient(opts: EngineClientOptions): { cl
       if (v !== undefined && k !== "CAMUNDA_AUTH_STRATEGY") config[k] = v;
     }
   }
-  const bearer = strategy === "BEARER" ? presentVerbatim(env.CAMUNDA_TOKEN) : undefined;
-  if (bearer) {
-    // The SDK has no static-bearer strategy (and skips its auth interceptor under NONE), so the
-    // CAMUNDA_TOKEN mapping injects the header through the SDK's `fetch` seam — every SDK REST
-    // request then carries it, exactly like the raw side channels.
-    const authorization = `Bearer ${bearer}`;
-    const client = createCamundaClient({
-      config,
-      fetch: (input, init) => {
-        const request = new Request(input, init);
-        if (!request.headers.has("authorization")) request.headers.set("authorization", authorization);
-        return fetch(request);
-      },
-    });
-    return { client, auth: { strategy, headers: async () => ({ authorization }) } };
+  if (strategy === "BEARER") {
+    // oca-js's native static-bearer strategy: `Authorization: Bearer <token>` on every REST request
+    // and on the Falcon upgrade, via the same auth-header path as BASIC/OAUTH.
+    const bearer = presentVerbatim(env.CAMUNDA_TOKEN);
+    if (bearer !== undefined) config.CAMUNDA_BEARER_TOKEN = bearer;
   }
-  const client = createCamundaClient({ config });
+  return config;
+}
+
+/** Build THE engine SDK client with auth resolved from the environment, plus its header provider. */
+export function createAuthenticatedEngineClient(opts: EngineClientOptions): { client: SdkClient; auth: EngineAuth } {
+  const strategy = resolveEngineAuthStrategy(opts.env ?? process.env);
+  const client = decrementRetriesOnFail(createCamundaClient({ config: engineClientConfig(opts) }));
   const auth: EngineAuth = {
     strategy,
     headers: async () => lowerKeys(await client.getAuthHeaders()),
   };
   return { client, auth };
+}
+
+/** Urban's job adapter fails a job WITHOUT a retry count and relies on the SDK to decrement the
+ *  job's remaining retries (the nano-sdk contract). oca-js's `job.fail` sends the body verbatim, and
+ *  the REST API treats an omitted `retries` as 0 — a transient handler failure would raise an
+ *  incident at once instead of being redelivered. Restore the decrement on every worker's jobs: an
+ *  explicit `retries` (e.g. urban's `0` for a BPMN error) is kept as-is. */
+export function decrementRetriesOnFail<C extends { createJobWorker: SdkClient["createJobWorker"] }>(client: C): C {
+  const original = client.createJobWorker.bind(client);
+  const wrapped: SdkClient["createJobWorker"] = (config) =>
+    original({
+      ...config,
+      jobHandler: (job) => {
+        const fail = job.fail.bind(job);
+        job.fail = (reason) =>
+          fail(reason.retries === undefined ? { ...reason, retries: Math.max(0, (job.retries ?? 1) - 1) } : reason);
+        return config.jobHandler(job);
+      },
+    });
+  Object.defineProperty(client, "createJobWorker", { value: wrapped, configurable: true, writable: true });
+  return client;
 }
 
 let current: EngineAuth | undefined;

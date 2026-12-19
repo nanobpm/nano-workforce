@@ -13,7 +13,8 @@ import { join, resolve } from "node:path";
 import { test } from "node:test";
 import type { AppApi } from "@nanobpm/urban";
 import { assertEquals } from "#test-assert";
-import { bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
+import { type TestApp } from "@nanobpm/urban-testkit";
+import { bootPreMigrated } from "#test-boot";
 import type { AgentHistoryReader } from "../app/agentic/agent-history.ts";
 import { noopLog } from "../test/log.ts";
 import type { AgentHistory, AgentInstanceList } from "../nano-generated/api-io.d.ts";
@@ -22,7 +23,7 @@ const APP_ROOT = resolve(import.meta.dirname, "..");
 
 async function withApp(fn: (app: TestApp) => Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "nwf-agenthist-"));
-  const app = await bootTestApp(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
+  const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
   try {
     await fn(app);
   } finally {
@@ -60,7 +61,7 @@ test("getAgentInstanceHistory: an unknown key → 200 with an empty history (rea
 // refactor can't silently invert the condition or rename the header.
 const stubEngine: AgentHistoryReader = {
   searchAgentInstancesPage: async () => ({ items: [], page: { totalItems: 0 } }),
-  searchAgentInstanceHistory: async () => [],
+  searchAgentInstanceHistoryPage: async () => ({ items: [], page: {} }),
   getAgentInstance: async () => null,
 };
 const guardApp = { log: noopLog(), engine: stubEngine } as unknown as AppApi;

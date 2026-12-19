@@ -135,3 +135,10 @@ export function requestLock(entries: readonly LockEntry[], req: Omit<LockEntry, 
 export function releaseLock(entries: readonly LockEntry[], runKey: string): LockEntry[] {
   return entries.filter((e) => e.runKey !== runKey);
 }
+
+/** How long a feature, plan-fanout or PR convergence run waits for its per-repo lock before the interrupting timer
+ *  boundary on its `lock-wait` subprocess fires and a human is asked to keep waiting or abandon
+ *  (`lock-drain-escalation`, issue #1318). Seeded as the `lockDrainTimeout` process variable at run
+ *  start; the BPMN timer falls back to the same literal for instances started before the seed existed
+ *  (`app/repoLockDrain.test.ts` pins the two together). */
+export const LOCK_DRAIN_TIMEOUT = "PT6H";

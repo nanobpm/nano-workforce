@@ -11,7 +11,7 @@ import { _clearMergeProtocolCache } from "../../app/mergeProtocol.ts";
 import { reviewHeadToken } from "../../app/reviewWait.ts";
 import { noopLog } from "../../test/log.ts";
 import { withDependencyLock } from "../../app/service.ts";
-import handler, { makeHandler, phaseCappedTimeoutMs } from "./worker.ts";
+import handler, { makeHandler, readBackstopWithRetry, phaseCappedTimeoutMs, productionCarry } from "./worker.ts";
 
 function fakeApp() {
   const stores: Record<string, Record<string, unknown>[]> = {
@@ -21,6 +21,8 @@ function fakeApp() {
   return {
     app: {
       data: {
+        // Raw SQL surface: the closed-PR abandon releases the PR run's repo lock (issue #1316); no lock rows here.
+        open: () => ({ exec: async () => ({ changed: 0 }), query: async () => [] }),
         table(name: string, key: string) {
           const store = (stores[name] ??= []);
           return {
@@ -603,7 +605,7 @@ for (const [label, readReview, readHeadSha] of [
       },
       async (calls) => {
         const { app, stores } = fakeApp();
-        const backstop = makeHandler({ readReview, readHeadSha } as any);
+        const backstop = makeHandler({ readReview, readHeadSha, backstopRetry: { sleep: async () => {} } } as any);
         const out = (await backstop(
           { variables: { prKey: "acme/widgets#27", repo: "acme/widgets", prNumber: 27 } } as any,
           app,
@@ -633,7 +635,7 @@ test("pr.merge #927: reproduces nano-bpm#1467 — review REQUESTED but not yet a
       },
       async (calls) => {
         const { app, stores } = fakeApp();
-        const backstop = makeHandler({ readReview, readHeadSha: async () => "e597b399" } as any);
+        const backstop = makeHandler({ readReview, readHeadSha: async () => "e597b399", backstopRetry: { sleep: async () => {} } } as any);
         const out = (await backstop(
           { variables: { prKey: "acme/widgets#1467", repo: "acme/widgets", prNumber: 1467 } } as any,
           app,
@@ -1008,6 +1010,22 @@ test("pr.merge #1037: a verified acceptance for this head survives a landing ret
     });
     const out = (await assessHandler()(vars(), app)) as Record<string, unknown>;
     assertEquals(out.mergeStatus, "blocked");
+  });
+});
+
+test("pr.merge #1358: a cached STEWARD acceptance is re-validated on retry — without a live grant it does not land (review r4958641250)", async () => {
+  await withGithub(landRoutes, async (calls) => {
+    const { app } = fakeApp();
+    await app.data.table("merges", "id").insert({
+      pr_key: "acme/widgets#40",
+      outcome: "assessment-accepted",
+      method: "steward-assessment",
+      detail: `the escalation steward (agent) accepted the "Needs a closer look" verdict ${reviewHeadToken(AHEAD)}`,
+    });
+    await app.data.table("merges", "id").insert({ pr_key: "acme/widgets#40", outcome: "retry", detail: "x" });
+    const out = (await assessHandler()(vars(), app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "blocked");
+    assertEquals(calls.some((c) => /\/pulls\/\d+\/merge$/.test(c.url) && c.method === "PUT"), false);
   });
 });
 
@@ -1861,4 +1879,384 @@ test("phaseCappedTimeoutMs caps the transport timeout to the remaining phase bud
   assertEquals(phaseCappedTimeoutMs(5000, 0), 1);
   assertEquals(phaseCappedTimeoutMs(5000, -50), 1);
   assertEquals(phaseCappedTimeoutMs(5000, Number.NaN), 1);
+});
+
+// Issue #1430: the remaining in-lock reads (Mergify comment lookup, live draft re-check) are bounded by
+// the lock I/O budget AND cancelled on expiry, so the lock is released within budget plus a margin.
+test("pr.merge #1430: a hung Mergify comment lookup is cancelled and the lock released within the lock budget", async () => {
+  await withGithub(mergifyRoutes, async (calls) => {
+    const signals: AbortSignal[] = [];
+    const h = makeHandler({
+      readReview: async () => ({ body: "lgtm", commitId: "abcdef1234567" }),
+      readHeadSha: async () => "abcdef1234567",
+      readComments: (_r, _n, signal) => {
+        if (signal) signals.push(signal);
+        return new Promise(() => {});
+      },
+      lockIoBudgetMs: 50,
+      // A confirm bound far above the lock budget: the lookup must still honour the lock budget.
+      enqueueConfirm: { timeoutMs: 10_000, pollMs: 5 },
+    });
+    const { app } = fakeApp();
+    const started = Date.now();
+    const out = (await h({ variables: { prKey: "acme/widgets#61", repo: "acme/widgets", prNumber: 61 } } as any, app)) as Record<string, unknown>;
+    assertEquals(Date.now() - started < 50 + 2_000, true);
+    assertEquals(out.mergeStatus === "queued", false);
+    assertEquals(signals.length > 0 && signals.every((s) => s.aborted), true);
+    // An unreadable lookup never posts a queue command (fail closed).
+    assertEquals(calls.some((c) => /\/issues\/\d+\/comments$/.test(c.url) && c.method === "POST"), false);
+    assertEquals(await withDependencyLock("acme/widgets#61", async () => "free"), "free");
+  });
+});
+
+test("pr.merge #1430: a hung live draft re-check before landing is cancelled and holds the merge", async () => {
+  await withGithub(
+    (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, mergeable_state: "clean" })) : null),
+    async (calls) => {
+      let seen: AbortSignal | undefined;
+      const h = makeHandler({
+        readReview: async () => ({ body: "lgtm", commitId: "reviewedhead" }),
+        readHeadSha: async () => "reviewedhead",
+        readIsDraft: (_r, _n, signal) => {
+          seen = signal;
+          return new Promise(() => {});
+        },
+        holdReadBudgetMs: 50,
+        lockIoBudgetMs: 50,
+      });
+      const { app } = fakeApp();
+      const out = (await h({ variables: { prKey: "acme/widgets#62", repo: "acme/widgets", prNumber: 62 } } as any, app)) as Record<string, unknown>;
+      assertEquals(out.mergeStatus, "blocked");
+      assertEquals(seen?.aborted, true);
+      assertEquals(calls.some((c) => /\/merge$/.test(c.url)), false);
+      assertEquals(await withDependencyLock("acme/widgets#62", async () => "free"), "free");
+    },
+  );
+});
+
+// ── Clean-rebase review carry (issue #1497) ──────────────────────────────────
+// A rebase that applied every hunk unchanged keeps the converged review verdict (no new review
+// round); a rebase that hand-resolved conflicts runs a review round scoped to the changed files.
+const OLD_HEAD = "aaaaaaa111111111111111111111111111111111";
+const NEW_HEAD = "bbbbbbb222222222222222222222222222222222";
+
+const NO_OPEN_THREADS = {
+  data: { repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } } } },
+};
+
+function carryReader(newDiff: Map<string, string | null>, posts: string[]) {
+  return {
+    reader: () => ({
+      prSideDiff: async (sha: string) => (sha === OLD_HEAD ? new Map([["a.ts", "@@ -1 +1 @@\n-x\n+y"]]) : newDiff),
+      mergeOnly: async () => null, // a rebase: the new head is not a descendant of the reviewed head
+    }),
+    post: async (_r: string, _n: number, body: string) => {
+      posts.push(body);
+    },
+  };
+}
+
+test("pr.merge #1497: a CLEAN rebase carries the converged review and lands with no review round", async () => {
+  await withGithub(
+    (url) => {
+      if (/\/pulls\/\d+\/merge$/.test(url)) return new Response(JSON.stringify({ merged: true }), { status: 200 });
+      if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, mergeable_state: "clean", head: { sha: NEW_HEAD } }));
+      if (/\/graphql$/.test(url)) return new Response(JSON.stringify(NO_OPEN_THREADS));
+      return backstopRoutes(url);
+    },
+    async (calls) => {
+      const { app, stores } = fakeApp();
+      const posts: string[] = [];
+      const h = makeHandler({
+        readReview: async () => ({ body: "lgtm", commitId: OLD_HEAD }),
+        readHeadSha: async () => NEW_HEAD,
+        carry: carryReader(new Map([["a.ts", "@@ -1 +1 @@\n-x\n+y"]]), posts),
+      });
+      const out = (await h({ variables: { prKey: "acme/widgets#31", repo: "acme/widgets", prNumber: 31 } } as any, app)) as Record<
+        string,
+        unknown
+      >;
+      assertEquals(out.mergeStatus, "merged");
+      assertEquals(stores.merges.some((r) => r.outcome === "review-pending"), false);
+      const carried = stores.merges.filter((r) => r.outcome === "review-carried");
+      assertEquals(carried.length, 1);
+      assertEquals(carried[0].method, "rebase-review-carry");
+      assertEquals(posts.length, 1);
+      assertEquals(posts[0].startsWith("nano-review: carried bbbbbbb from aaaaaaa"), true);
+      assertEquals(calls.some((c) => /\/merge$/.test(c.url)), true);
+      // PR #1502 review: the carry's state read PROBES review threads, so protocol-aware readiness can
+      // classify a `BLOCKED` state (e.g. Mergify pre-enqueue) instead of reading `unresolvedThreads: -1`.
+      assertEquals(calls.some((c) => /\/graphql$/.test(c.url)), true);
+    },
+  );
+});
+
+test("pr.merge #1502 review: a clean rebase does NOT carry when required CI is not verified green on THAT head", async () => {
+  // `merge-ready` carries no SHA: the live state below reports a DIFFERENT head (or a non-clean one),
+  // so readiness is not pinned to the carried head and the review path applies (fail closed).
+  for (const pr of [
+    { merged: false, mergeable_state: "clean", head: { sha: OLD_HEAD } },
+    { merged: false, mergeable_state: "blocked", head: { sha: NEW_HEAD } },
+  ]) {
+    await withGithub(
+      (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify(pr)) : backstopRoutes(url)),
+      async (calls) => {
+        const { app, stores } = fakeApp();
+        const posts: string[] = [];
+        const h = makeHandler({
+          readReview: async () => ({ body: "lgtm", commitId: OLD_HEAD }),
+          readHeadSha: async () => NEW_HEAD,
+          carry: carryReader(new Map([["a.ts", "@@ -1 +1 @@\n-x\n+y"]]), posts),
+        });
+        const out = (await h({ variables: { prKey: "acme/widgets#35", repo: "acme/widgets", prNumber: 35 } } as any, app)) as Record<string, unknown>;
+        assertEquals(out, { mergeStatus: "review-pending", reviewHead: NEW_HEAD });
+        assertEquals(stores.merges.some((r) => r.outcome === "review-carried"), false);
+        assertEquals(posts.length, 0);
+        assertEquals(calls.some((c) => /\/merge$/.test(c.url)), false);
+      },
+    );
+  }
+});
+
+test("pr.merge #1497: a hand-resolved rebase runs a review round scoped to the conflict files", async () => {
+  await withGithub(backstopRoutes, async (calls) => {
+    const { app, stores } = fakeApp();
+    const posts: string[] = [];
+    const h = makeHandler({
+      readReview: async () => ({ body: "lgtm", commitId: OLD_HEAD }),
+      readHeadSha: async () => NEW_HEAD,
+      carry: carryReader(new Map([["a.ts", "@@ -1 +1 @@\n-x\n+z"]]), posts),
+    });
+    const vars = { variables: { prKey: "acme/widgets#32", repo: "acme/widgets", prNumber: 32 } } as any;
+    const out = (await h(vars, app)) as Record<string, unknown>;
+    assertEquals(out, { mergeStatus: "review-pending", reviewHead: NEW_HEAD });
+    const scoped = stores.merges.filter((r) => r.outcome === "review-scoped");
+    assertEquals(scoped.length, 1);
+    assertEquals(String(scoped[0].detail).includes("a.ts"), true);
+    assertEquals(posts.length, 1);
+    assertEquals(posts[0].includes("in: a.ts"), true);
+    // A re-poll of the same head does not re-record or re-post the scoping.
+    await h(vars, app);
+    assertEquals(stores.merges.filter((r) => r.outcome === "review-scoped").length, 1);
+    assertEquals(posts.length, 1);
+    assertEquals(calls.some((c) => /\/merge$/.test(c.url)), false);
+  });
+});
+
+test("pr.merge #1502 closer-look: a failed carry post writes no audit row and is retried on the next poll", async () => {
+  await withGithub(backstopRoutes, async () => {
+    const { app, stores } = fakeApp();
+    const posts: string[] = [];
+    const base = carryReader(new Map([["a.ts", "@@ -1 +1 @@\n-x\n+z"]]), posts);
+    let attempts = 0;
+    const h = makeHandler({
+      readReview: async () => ({ body: "lgtm", commitId: OLD_HEAD }),
+      readHeadSha: async () => NEW_HEAD,
+      carry: {
+        reader: base.reader,
+        post: async (r: string, n: number, body: string) => {
+          attempts += 1;
+          if (attempts === 1) throw new Error("github 502");
+          await base.post(r, n, body);
+        },
+      },
+    });
+    const vars = { variables: { prKey: "acme/widgets#36", repo: "acme/widgets", prNumber: 36 } } as any;
+    // The post failure must not throw out of the merge pass.
+    const out = (await h(vars, app)) as Record<string, unknown>;
+    assertEquals(out, { mergeStatus: "review-pending", reviewHead: NEW_HEAD });
+    assertEquals(stores.merges.filter((r) => r.outcome === "review-scoped").length, 0);
+    assertEquals(posts.length, 0);
+    // Re-poll the same head: the comment is posted exactly once and the audit row written once.
+    await h(vars, app);
+    assertEquals(posts.length, 1);
+    assertEquals(stores.merges.filter((r) => r.outcome === "review-scoped").length, 1);
+  });
+});
+
+test("pr.merge #1502 closer-look: the PRODUCTION rebase-carry poster rejects on a 500 comment POST — no audit row, retried next poll", async () => {
+  let fail = true;
+  let commentPosts = 0;
+  await withGithub(
+    (url, init) => {
+      if (/\/issues\/\d+\/comments$/.test(url) && (init?.method ?? "GET").toUpperCase() === "POST") {
+        commentPosts += 1;
+        return fail ? new Response("boom", { status: 500 }) : new Response(JSON.stringify({ id: 7 }), { status: 201 });
+      }
+      return backstopRoutes(url, init);
+    },
+    async () => {
+      const { app, stores } = fakeApp();
+      const h = makeHandler({
+        readReview: async () => ({ body: "lgtm", commitId: OLD_HEAD }),
+        readHeadSha: async () => NEW_HEAD,
+        carry: { ...carryReader(new Map([["a.ts", "@@ -1 +1 @@\n-x\n+z"]]), []), post: productionCarry.post, postStrict: productionCarry.postStrict },
+      });
+      const vars = { variables: { prKey: "acme/widgets#37", repo: "acme/widgets", prNumber: 37 } } as any;
+      await h(vars, app);
+      const carryRows = () => stores.merges.filter((r) => r.outcome === "review-scoped" || r.outcome === "review-carried").length;
+      assertEquals(carryRows(), 0);
+      const firstPosts = commentPosts;
+      assertEquals(firstPosts > 0, true);
+      fail = false;
+      await h(vars, app);
+      assertEquals(commentPosts > firstPosts, true);
+      assertEquals(carryRows(), 1);
+    },
+  );
+});
+
+test("pr.merge #1502 review: a CLEAN carry whose timeline post fails does NOT land — it takes the bounded merge-retry route (no review round), then lands", async () => {
+  await withGithub(
+    (url) => {
+      if (/\/pulls\/\d+\/merge$/.test(url)) return new Response(JSON.stringify({ merged: true }), { status: 200 });
+      if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, mergeable_state: "clean", head: { sha: NEW_HEAD } }));
+      if (/\/graphql$/.test(url)) return new Response(JSON.stringify(NO_OPEN_THREADS));
+      return backstopRoutes(url);
+    },
+    async (calls) => {
+      const { app, stores } = fakeApp();
+      const posts: string[] = [];
+      const base = carryReader(new Map([["a.ts", "@@ -1 +1 @@\n-x\n+y"]]), posts);
+      let fail = true;
+      const h = makeHandler({
+        readReview: async () => ({ body: "lgtm", commitId: OLD_HEAD }),
+        readHeadSha: async () => NEW_HEAD,
+        carry: {
+          reader: base.reader,
+          post: async (r: string, n: number, body: string) => {
+            if (fail) throw new Error("github 500");
+            await base.post(r, n, body);
+          },
+        },
+      });
+      const vars = { variables: { prKey: "acme/widgets#38", repo: "acme/widgets", prNumber: 38 } } as any;
+      const first = (await h(vars, app)) as Record<string, unknown>;
+      assertEquals(first, { mergeStatus: "retry", mergeCooldown: false });
+      assertEquals(stores.merges.some((r) => r.outcome === "review-pending"), false);
+      assertEquals(calls.some((c) => /\/merge$/.test(c.url)), false);
+      assertEquals(stores.merges.some((r) => r.outcome === "review-carried"), false);
+      fail = false;
+      const second = (await h(vars, app)) as Record<string, unknown>;
+      assertEquals(second.mergeStatus, "merged");
+      assertEquals(posts.length, 1);
+      assertEquals(stores.merges.filter((r) => r.outcome === "review-carried").length, 1);
+    },
+  );
+});
+
+test("pr.merge #1502 review: a retry RECONCILES a carry comment a crashed attempt already posted — no duplicate post", async () => {
+  await withGithub(backstopRoutes, async () => {
+    const { app, stores } = fakeApp();
+    const posts: string[] = [];
+    const base = carryReader(new Map([["a.ts", "@@ -1 +1 @@\n-x\n+z"]]), posts);
+    const already = `nano-review: scoped bbbbbbb from aaaaaaa (rebase resolved conflicts by hand)\n\nearlier body`;
+    const h = makeHandler({
+      readReview: async () => ({ body: "lgtm", commitId: OLD_HEAD }),
+      readHeadSha: async () => NEW_HEAD,
+      carry: { ...base, listComments: async () => [already] },
+    });
+    const out = (await h({ variables: { prKey: "acme/widgets#39", repo: "acme/widgets", prNumber: 39 } } as any, app)) as Record<string, unknown>;
+    assertEquals(out, { mergeStatus: "review-pending", reviewHead: NEW_HEAD });
+    assertEquals(posts.length, 0);
+    assertEquals(stores.merges.filter((r) => r.outcome === "review-scoped").length, 1);
+  });
+});
+
+test("pr.merge #1502 review: an UNREADABLE comment list records nothing and posts nothing (fail closed, retried)", async () => {
+  await withGithub(backstopRoutes, async () => {
+    const { app, stores } = fakeApp();
+    const posts: string[] = [];
+    const base = carryReader(new Map([["a.ts", "@@ -1 +1 @@\n-x\n+z"]]), posts);
+    const h = makeHandler({
+      readReview: async () => ({ body: "lgtm", commitId: OLD_HEAD }),
+      readHeadSha: async () => NEW_HEAD,
+      carry: { ...base, listComments: async () => null },
+    });
+    await h({ variables: { prKey: "acme/widgets#40", repo: "acme/widgets", prNumber: 40 } } as any, app);
+    assertEquals(posts.length, 0);
+    assertEquals(stores.merges.some((r) => r.outcome === "review-scoped"), false);
+  });
+});
+
+test("pr.merge #1497: a clean rebase of a review WITH open findings does not carry", async () => {
+  await withGithub(backstopRoutes, async () => {
+    const { app, stores } = fakeApp();
+    const posts: string[] = [];
+    const h = makeHandler({
+      readReview: async () => ({ body: "### 🟡 Changes recommended", commitId: OLD_HEAD }),
+      readHeadSha: async () => NEW_HEAD,
+      carry: carryReader(new Map([["a.ts", "@@ -1 +1 @@\n-x\n+y"]]), posts),
+    });
+    const out = (await h({ variables: { prKey: "acme/widgets#33", repo: "acme/widgets", prNumber: 33 } } as any, app)) as Record<
+      string,
+      unknown
+    >;
+    assertEquals(out.mergeStatus, "review-pending");
+    assertEquals(stores.merges.some((r) => r.outcome === "review-carried"), false);
+    assertEquals(posts.length, 0);
+  });
+});
+
+// Assembled at runtime so the source carries no token-shaped literal.
+const FAKE_TOKEN = ["ghp", "_", "a".repeat(36)].join("");
+
+test("readBackstopWithRetry #1505: a transient failure is retried with backoff and its real cause is logged", async () => {
+  const logs: string[] = [];
+  const sleeps: number[] = [];
+  let n = 0;
+  const out = await readBackstopWithRetry(
+    "head read",
+    async () => {
+      n++;
+      if (n === 1) throw new Error(`gh exited 1: token ${FAKE_TOKEN} rejected`);
+      if (n === 2) return "  ";
+      return "h1";
+    },
+    (v) => typeof v === "string" && v.trim() !== "",
+    (m) => logs.push(m),
+    { maxAttempts: 3, baseDelayMs: 10, sleep: async (ms) => { sleeps.push(ms); } },
+  );
+  assertEquals(out, "h1");
+  assertEquals(sleeps, [10, 20]);
+  assertEquals(logs.length, 2);
+  assertEquals(logs[0].includes("gh exited 1"), true);
+  assertEquals(logs[0].includes(FAKE_TOKEN), false);
+  assertEquals(logs[1].includes("empty value"), true);
+});
+
+test("readBackstopWithRetry #1505: a persistent failure resolves null after maxAttempts, each logged; a hung read times out", async () => {
+  const logs: string[] = [];
+  const out = await readBackstopWithRetry("review read", () => new Promise<null>(() => {}), (v) => v != null, (m) => logs.push(m), {
+    maxAttempts: 2,
+    attemptBudgetMs: 5,
+    sleep: async () => {},
+  });
+  assertEquals(out, null);
+  assertEquals(logs.length, 2);
+  assertEquals(logs.every((l) => l.includes("timed out")), true);
+});
+
+test("pr.merge #1505: a backstop read that fails once then recovers does NOT escalate", async () => {
+  await withGithub(
+    (url) => {
+      if (/\/pulls\/\d+\/merge$/.test(url)) return new Response(JSON.stringify({ merged: true }), { status: 200 });
+      return backstopRoutes(url);
+    },
+    async () => {
+      const { app, stores } = fakeApp();
+      let n = 0;
+      const backstop = makeHandler({
+        readReview: async () => {
+          if (n++ === 0) throw new Error("timeout");
+          return { body: "lgtm", commitId: "h9" };
+        },
+        readHeadSha: async () => "h9",
+        backstopRetry: { sleep: async () => {} },
+      } as any);
+      const out = (await backstop({ variables: { prKey: "acme/widgets#28", repo: "acme/widgets", prNumber: 28 } } as any, app)) as Record<string, unknown>;
+      assertEquals(out.mergeStatus === "blocked" && String(out.question).includes("could not be read"), false);
+      assertEquals(stores.merges.some((m) => m.method === "review-backstop" && m.outcome === "blocked"), false);
+    },
+  );
 });

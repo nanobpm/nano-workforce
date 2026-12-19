@@ -49,6 +49,7 @@
 // It FAILS CLOSED: if the live GitHub state cannot be read, it blocks (escalates) rather than
 // letting an unverifiable "converged" through — the opposite of the no-progress guard, because a
 // merge-gating check must escalate-on-uncertainty so #770 cannot recur.
+
 import type { AppJobHandler } from "@nanobpm/urban";
 import { githubAssessmentCarryReader, postAssessmentCarried } from "../../app/assessmentCarry.ts";
 import {
@@ -63,8 +64,10 @@ import {
 } from "../../app/autoAccept.ts";
 import { type CloserLookStore, dbCloserLookStore, endAssessmentWait, nextCloserLookStep, replayCloserLook } from "../../app/closerLook.ts";
 import { assessorGateStep, readAssessment } from "../../app/closerLookAssessor.ts";
+import { loadStewardGrants } from "../../app/closerLookSteward.ts";
 import { type ConvergeGateResult, evaluateConvergeGate } from "../../app/convergeGate.ts";
 import { scheduleConvergeShadow } from "../../app/convergeShadow.ts";
+import { TERMINAL_STATUSES } from "../../app/delivery.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
 import {
   describeGhTransportProblem,
@@ -100,7 +103,7 @@ import {
 } from "../../app/humanAssessment.ts";
 import { parseIssue } from "../../app/issueParse.ts";
 import { type IssueComment, listIssueComments } from "../../app/issuePrLink.ts";
-import { closerLookAssessorEnabled, loadMergeProtocolChecked, loadMergeProtocolStrict, type MergeProtocol } from "../../app/mergeProtocol.ts";
+import { closerLookAssessorEnabled, DEFAULT_MERGE_PROTOCOL, loadMergeProtocolOutcome, type MergeProtocol } from "../../app/mergeProtocol.ts";
 import {
   deriveOperatorFeedback,
   type FeedbackThread,
@@ -114,8 +117,9 @@ import {
   runStartOnIssue,
   toFeedbackReview,
 } from "../../app/operatorFeedback.ts";
+import { ORPHANED_STATUS } from "../../app/reconcile.ts";
 import { isReviewMissingOrStale } from "../../app/reviewWait.ts";
-import { parsePr } from "../../app/service.ts";
+import { parsePr, prsTracking } from "../../app/service.ts";
 import type { WorkerInputs, WorkerOutputs } from "../../nano-generated/worker-io.d.ts";
 import { type HeadReader, makeDefaultReadHead } from "../progress-check/worker.ts";
 
@@ -174,6 +178,9 @@ const defaultReadReview: ReviewReader = (repo, prNumber) =>
 // head those steps do. Fails OPEN to `null` (unreadable head → not-stale, per {@link isReviewStale}).
 const defaultReadHead: HeadReader = makeDefaultReadHead({ fetchPrHead, fetchBranchHead });
 
+/** The block reason for a gate delivery whose run lost ownership of the PR (PR #1457 review). */
+const SUPERSEDED_GATE_REASON = "this gate delivery was superseded (another run owns the PR, or its head moved) — the superseded run ends at persist-escalation.";
+
 const BLOCK_UNVERIFIABLE =
   "Convergence blocked: could not verify the PR's review comments against GitHub. A human must confirm every Copilot review thread is resolved and every suppressed advisory acknowledged before this PR converges (reply to resume the loop).";
 
@@ -231,6 +238,10 @@ export function makeHandler(deps: {
    * delayed gate job must not demote, escalate, park or clear the replacement run's record. Checked
    * immediately before each write (after the GitHub reads). Omitted ⇒ owned (unit fixtures). */
   ownsRun?: (app: Parameters<AppJobHandler<In, Out>>[1], prKey: string, processInstanceKey: string | null) => Promise<boolean>;
+  /** STRICT ownership fence for AUTHORISING an auto-accept (issue #1139): true only on a POSITIVE match —
+   * the PR row exists, both identities are present and equal, and the run is not terminal. Unlike
+   * {@link ownsRun} it never fails open on a missing identity. Omitted ⇒ falls back to `ownsRun`. */
+  ownsRunLive?: (app: Parameters<AppJobHandler<In, Out>>[1], prKey: string, processInstanceKey: string | null) => Promise<boolean>;
   /** Park the PR row for the assessment-aware wait (issue #1176): `waiting_review` with
    * `waiting_since = cutoff`, so the poller scans it and publishes `readiness-ready` on an accept
    * comment, a new head, or a new verdict. FENCED to the run: returns false (and writes nothing) when
@@ -271,6 +282,7 @@ export function makeHandler(deps: {
     const pik = job.processInstanceKey == null ? null : String(job.processInstanceKey);
     // The ONE fenced write path for the closer-look record: every mutation re-checks ownership first.
     const owns = async (key: string) => (deps.ownsRun ? await deps.ownsRun(app, key, pik).catch(() => false) : true);
+    const ownsLive = async (key: string) => (deps.ownsRunLive ? await deps.ownsRunLive(app, key, pik).catch(() => false) : await owns(key));
     // Issue #1101: capture the preceding agent's self-reported `friction` result notes (idempotent, best-effort).
     await captureFrictionFromJob(app.data, job);
     const { prKey, repo, prNumber } = job.variables;
@@ -385,7 +397,9 @@ export function makeHandler(deps: {
       if (headSha && isAssessmentOnly(openFindings, reviewerThreads)) {
         const comments = deps.readComments ? await deps.readComments(ghRepo, ghNumber).catch(nullUnlessTransient) : null;
         const acceptance: AssessmentAcceptance =
-          comments === null ? { kind: "none" } : await acceptanceFor(comments, headSha, deps.carry?.reader(ghRepo, ghNumber));
+          comments === null
+            ? { kind: "none" }
+            : await acceptanceFor(comments, headSha, deps.carry?.reader(ghRepo, ghNumber), await loadStewardGrants(app.data, `${ghRepo}#${ghNumber}`));
         if (acceptance.kind === "carried" && deps.carry) await deps.carry.post(ghRepo, ghNumber, acceptance.marker);
         const accepted = acceptance.kind === "exact" || acceptance.kind === "carried";
         // Without a current-head accept, an open agent-only thread keeps the pre-#1179 routing: it
@@ -404,6 +418,8 @@ export function makeHandler(deps: {
           // must still escalate (security / divergence / failing check / scoped-in). Off by default.
           let autoNote = "";
           let autoAccepted = false;
+          let protocolUnreadable = false;
+          let lostOwnership = false;
           if (!accepted && deps.autoAccept) {
             try {
               const outcome = await deps.autoAccept(app, {
@@ -413,7 +429,15 @@ export function makeHandler(deps: {
                 head: headSha,
                 round: typeof job.variables.round === "number" ? job.variables.round : null,
                 reviewBody: review.body,
+                // CAS fence (issue #1139): this job's instance still owns the PR row AND the live head
+                // is still the one being accepted — re-read before each auto-accept effect.
+                // The ownership read comes AFTER the awaited head read, so an ownership change during
+                // that read is still seen; it requires a positive, live owner match (fail closed).
+                stillCurrent: async () =>
+                  (await readHeadSha(ghRepo, ghNumber).catch(() => null)) === headSha && (await ownsLive(closerKey)),
               });
+              if (outcome?.protocolUnreadable === true) protocolUnreadable = true;
+              if (outcome?.category === "superseded") lostOwnership = true;
               if (outcome?.decision === "accept") autoAccepted = true;
               else if (outcome) autoNote = ` Auto-accept classifier: escalated (${outcome.category ?? "unknown"}) — ${outcome.reason}.`;
             } catch (err) {
@@ -421,6 +445,30 @@ export function makeHandler(deps: {
               if (classifyGithubError(err).transient) throw err;
               autoNote = ` Auto-accept could not run (${(err instanceof Error ? err.message : String(err)).slice(0, 300)}) — escalating.`;
             }
+          }
+          // A delivery that LOST run ownership terminates strictly (PR #1457 review): never the same-head
+          // dedupe park (which would return `assessmentPending` and bypass persist-escalation's
+          // cancellation fence) nor the assessor. It blocks, touches no closer-look record, and routes
+          // through persist-escalation, whose ownership fence ends the superseded instance.
+          // A `superseded` outcome also covers a HEAD change with run ownership intact (PR #1457 review):
+          // that is not a lost owner — route it through the existing `reviewStale` path so the loop
+          // waits for the new head's review instead of opening a human escalation.
+          if (lostOwnership && (await ownsLive(closerKey))) {
+            return {
+              convergeBlocked: false,
+              convergeBlockReason: "",
+              convergeAckOnly: false,
+              reviewStale: true,
+              reviewWaitCutoff: readCutoff,
+            };
+          }
+          if (lostOwnership) {
+            return {
+              convergeBlocked: true,
+              convergeBlockReason: `Convergence blocked: ${SUPERSEDED_GATE_REASON}`,
+              convergeAckOnly: false,
+              reviewStale: false,
+            };
           }
           // Dedupe AFTER auto-accept (issue #1176 review): a same-head pass must still retry a failed or
           // below-threshold auto-accept; only the HUMAN escalation is raised once per head.
@@ -463,7 +511,8 @@ export function makeHandler(deps: {
             // Only a definition that has the `f_assessorNeeded` arm seeds `assessorCapable`; an older
             // in-flight instance would read `convergeBlocked: false` as converged and bypass both the
             // assessor and the human block, so it keeps the human path.
-            if (deps.assessor && store && job.variables.assessorCapable === true) {
+            // An unreadable merge policy (seen by auto-accept) bypasses the assessor: human escalation.
+            if (deps.assessor && store && job.variables.assessorCapable === true && !protocolUnreadable) {
               const step = assessorGateStep({
                 enabled: await deps.assessor.enabled(app, ghRepo).catch(() => false),
                 assessedThisHead: deps.assessor.assessed(app, closerKey, headSha),
@@ -694,10 +743,45 @@ export function nullUnlessTransient(err: unknown): null {
   return null;
 }
 
+/** Whether the closer-look assessor may run for `repo` (PR #1457 review). Reads the merge policy
+ * through the SAME strict, uncached {@link loadMergeProtocolOutcome} the auto-accept path uses, so
+ * the two can never disagree: a fresh cached policy can no longer re-enable the assessor once the
+ * descriptor turned malformed. Unreadable (read failure / non-object JSON) → DISABLED; a parseable
+ * object that only fails the strict auto-accept rules → its loose closerLookAssessor setting (human escalation); a confirmed-absent
+ * descriptor → the default protocol; a transient failure rethrows (the caller treats it as disabled). */
+export async function closerLookAssessorEnabledFor(
+  repo: string,
+  token: string,
+  fetchFile?: (repo: string, path: string, token: string) => Promise<string | null>,
+): Promise<boolean> {
+  const outcome = await loadMergeProtocolOutcome(repo, token, fetchFile);
+  // Only a TRULY unreadable descriptor (read failure / non-object JSON) disables the assessor; a
+  // readable object that merely fails the strict auto-accept rules is honoured loosely.
+  if (outcome.kind === "unreadable") return outcome.loose ? closerLookAssessorEnabled(outcome.loose) : false;
+  return closerLookAssessorEnabled(outcome.kind === "ok" ? outcome.protocol : DEFAULT_MERGE_PROTOCOL);
+}
+
 export type AutoAcceptRunner = (
   app: Parameters<AppJobHandler<In, Out>>[1],
-  args: { prKey: string; repo: string; prNumber: number; head: string; round: number | null; reviewBody: string },
-) => Promise<{ decision: "accept" | "escalate"; category: string | null; reason: string; followUpUrl: string | null } | null>;
+  args: {
+    prKey: string;
+    repo: string;
+    prNumber: number;
+    head: string;
+    round: number | null;
+    reviewBody: string;
+    /** Compare-and-set fence on the job and head (issue #1139), checked before each effect. */
+    stillCurrent?: () => Promise<boolean>;
+  },
+) => Promise<{
+  decision: "accept" | "escalate";
+  category: string | null;
+  reason: string;
+  followUpUrl: string | null;
+  /** The merge policy was unreadable/malformed (PR #1457 review): the gate then bypasses the
+   *  closer-look assessor and escalates to a human, whatever any cached policy says. */
+  protocolUnreadable?: boolean;
+} | null>;
 
 /** The production auto-accept runner: resolve the opt-in (per-run policy for the PR or an issue it
  * closes, else the repo's merge-protocol default), read the classifier's inputs from GitHub, then
@@ -716,9 +800,23 @@ export const defaultAutoAccept: AutoAcceptRunner = async (app, args) => {
   const runPolicy = readAutoAcceptPolicy(app.data, [args.prKey, ...issueKeys.map((k) => `${k.repo}#${k.number}`)]);
   // The merge policy is read STRICTLY (uncached, no default fallback): a read failure or a missing
   // descriptor yields null, never the empty-requiredChecks default that would pass the check gate.
-  const protocol = await loadMergeProtocolStrict(args.repo, token);
-  return autoAcceptWithPolicy(app, args, { token, meta, issueKeys, runPolicy, protocol });
+  const outcome = await loadMergeProtocolOutcome(args.repo, token);
+  const protocol = outcome.kind === "ok" ? outcome.protocol : null;
+  return autoAcceptWithPolicy(app, args, { token, meta, issueKeys, runPolicy, protocol, ...unreadableFlags(outcome) });
 };
+
+/** Derive the fail-closed flags from a strict outcome (PR #1457 review). Auto-accept stays strict:
+ *  any `unreadable` outcome whose loose read is missing OR still opts into auto-accept fails closed.
+ *  But only a TRULY unreadable descriptor (no loose policy) may bypass the closer-look assessor —
+ *  a readable object that merely fails the strict rules keeps the assessor path. */
+export function unreadableFlags(outcome: Awaited<ReturnType<typeof loadMergeProtocolOutcome>>): {
+  protocolUnreadable: boolean;
+  looseReadable: boolean;
+} {
+  if (outcome.kind !== "unreadable") return { protocolUnreadable: false, looseReadable: false };
+  const loose = outcome.loose ?? null;
+  return { protocolUnreadable: loose === null || loose.autoAcceptAfterRounds !== undefined, looseReadable: loose !== null };
+}
 
 /** Policy-dependent half of {@link defaultAutoAccept}. With no per-run opt-in and no readable merge
  *  policy, auto-accept is simply not configured (null — the normal human-assessment path, no note).
@@ -732,6 +830,11 @@ export async function autoAcceptWithPolicy(
     issueKeys: Array<{ repo: string; number: number }>;
     runPolicy: number | null;
     protocol: MergeProtocol | null;
+    /** True when the descriptor exists but could not be read or parsed (issue #1139): the repo-level
+     *  opt-in is then UNKNOWN, so the decision fails closed (escalates) even with no per-run opt-in. */
+    protocolUnreadable?: boolean;
+    /** The descriptor parsed loosely (strict-invalid but readable): never bypass the assessor. */
+    looseReadable?: boolean;
   },
   fetchState: typeof fetchPrState = fetchPrState,
 ): ReturnType<AutoAcceptRunner> {
@@ -741,7 +844,10 @@ export async function autoAcceptWithPolicy(
     // auto-accept decision to make — returning null never accepts, so this stays closed.
     // An explicitly disabled run (a non-positive threshold) is likewise not opted in.
     const optedInAfter = resolveAutoAcceptAfterRounds(runPolicy, undefined);
-    if (optedInAfter === null) return null;
+    // A confirmed-ABSENT descriptor with no per-run opt-in: nothing is configured. An UNREADABLE one
+    // (issue #1139) may hold a repo-level opt-in we cannot see — fail closed: escalate, recorded.
+    // An explicit per-run `0` (off) still wins: the run opted out whatever the repo says.
+    if (optedInAfter === null && (ctx.protocolUnreadable !== true || runPolicy === 0)) return null;
     const failClosed = {
       decision: "escalate" as const,
       category: "failing-check" as const,
@@ -755,11 +861,11 @@ export async function autoAcceptWithPolicy(
         prKey: args.prKey,
         head: args.head,
         round: args.round,
-        afterRounds: optedInAfter,
+        afterRounds: optedInAfter ?? 0,
         baseBranch: meta?.baseRef ?? null,
         ...failClosed,
       });
-      return { ...failClosed, followUpUrl: null };
+      return { ...failClosed, followUpUrl: null, protocolUnreadable: ctx.protocolUnreadable === true && ctx.looseReadable !== true };
     });
   }
   const afterRounds = resolveAutoAcceptAfterRounds(runPolicy, runPolicy === null ? protocol.autoAcceptAfterRounds : undefined);
@@ -793,18 +899,31 @@ export async function autoAcceptWithPolicy(
     issueTexts,
     issueTextsUnreadable,
     baseBranch: meta?.baseRef ?? null,
+    stillCurrent: args.stillCurrent,
   });
 };
+
+/** Production strict ownership fence for authorising an auto-accept (issue #1139): a POSITIVE, live
+ *  match only — a missing row, a missing identity on either side, or a terminal run all fail closed. */
+export async function ownsRunLive(
+  app: { data: Parameters<AppJobHandler<In, Out>>[1]["data"] },
+  prKey: string,
+  processInstanceKey: string | null,
+): Promise<boolean> {
+  if (processInstanceKey === null) return false;
+  // `derived_status` is a projection, so read through the tracking table (the raw table has no such column).
+  const row = await prsTracking(app.data).get(prKey);
+  if (!row || row.process_key === null || row.process_key === undefined) return false;
+  if (row.derived_status !== null && row.derived_status !== undefined && TERMINAL_STATUSES.includes(row.derived_status)) return false;
+  // An orphaned run keeps its old owner key (reconcile does not clear it) but is not live.
+  if (row.status === ORPHANED_STATUS || row.derived_status === ORPHANED_STATUS) return false;
+  return String(row.process_key) === processInstanceKey;
+}
 
 const handler = makeHandler({
   autoAccept: defaultAutoAccept,
   assessor: {
-    // Checked load: an unreadable descriptor (null) means DISABLED, so a transient failure never
-    // overrides a repo's explicit `closerLookAssessor: false` with the default-on protocol.
-    enabled: async (_app, repo) => {
-      const protocol = await loadMergeProtocolChecked(repo, process.env.GITHUB_TOKEN ?? "");
-      return protocol !== null && closerLookAssessorEnabled(protocol);
-    },
+    enabled: async (_app, repo) => closerLookAssessorEnabledFor(repo, process.env.GITHUB_TOKEN ?? ""),
     assessed: (app, prKey, head) => readAssessment(app.data, prKey, head) !== null,
   },
   closerLook: (app) => dbCloserLookStore(app.data),
@@ -813,6 +932,7 @@ const handler = makeHandler({
     const owner = (await app.data.table<{ pr_key: string; process_key: string | null }>("pull_requests", "pr_key").get(prKey))?.process_key ?? null;
     return owner === null || processInstanceKey === null || String(owner) === processInstanceKey;
   },
+  ownsRunLive: ownsRunLive,
   parkForAssessment: async (app, prKey, cutoff, processInstanceKey) => {
     const prs = app.data.table<{
       pr_key: string;

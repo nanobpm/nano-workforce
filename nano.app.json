@@ -138,12 +138,20 @@
       "handler": "workers/persist-round/worker.ts"
     },
     {
+      "taskType": "pr.adversarial-triage",
+      "handler": "workers/adversarial-triage/worker.ts"
+    },
+    {
       "taskType": "pr.capture-head",
       "handler": "workers/capture-head/worker.ts"
     },
     {
       "taskType": "pr.liveness-check",
       "handler": "workers/liveness-check/worker.ts"
+    },
+    {
+      "taskType": "pr.workspace-fault",
+      "handler": "workers/workspace-fault/worker.ts"
     },
     {
       "taskType": "pr.persist-escalation",
@@ -311,6 +319,14 @@
       "handler": "workers/record-feature-abandoned/worker.ts"
     },
     {
+      "taskType": "pr.record-pr-abandoned",
+      "handler": "workers/record-pr-abandoned/worker.ts"
+    },
+    {
+      "taskType": "pr.record-plan-abandoned",
+      "handler": "workers/record-plan-abandoned/worker.ts"
+    },
+    {
       "taskType": "lock.acquire",
       "handler": "workers/lock-acquire/worker.ts"
     },
@@ -349,6 +365,10 @@
     {
       "taskType": "pr.friction-file",
       "handler": "workers/friction-file/worker.ts"
+    },
+    {
+      "taskType": "pr.followups-apply",
+      "handler": "workers/followups-apply/worker.ts"
     },
     {
       "taskType": "pr.start-feature-mcp",
@@ -430,6 +450,7 @@
     "pages": {
       "enabled": true,
       "pagesDir": "pages",
+      "pageWidth": "wide",
       "homePage": "overview",
       "sourceName": "app",
       "gridLayout": "cards"

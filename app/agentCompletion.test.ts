@@ -1205,6 +1205,28 @@ for (const elementId of ["wait-merge-answer", "wait-answer"]) {
   });
 }
 
+for (const elementId of ["wait-merge-answer", "wait-answer"]) {
+  test(`${elementId}: the steward record path (and only it) may answer a closer-look gate (#1358)`, async () => {
+    const stores = {
+      task_completions: { rows: [] as any[], key: "id" },
+      user_tasks: { rows: [{ user_task_key: "ut-s", element_id: elementId, question: ASSESS_Q }] as any[], key: "user_task_key" },
+    };
+    const data = memData(stores);
+    const { engine, completed } = fakeEngine([{ userTaskKey: "ut-s", elementId }]);
+    // A non-steward agent asserting the steward flag is still refused.
+    const forged = await completeEscalationAsAgent(data, engine, { userTaskKey: "ut-s", agentId: "implementer", variables: { answer: "accept" }, stewardAssessment: true });
+    assertEquals(forged.ok, false);
+    // The steward id without the record step's assertion is refused.
+    const bare = await completeEscalationAsAgent(data, engine, { userTaskKey: "ut-s", agentId: "escalation-steward:42", variables: { answer: "accept" } });
+    assertEquals(bare.ok, false);
+    assertEquals(completed.length, 0);
+    const steward = await completeEscalationAsAgent(data, engine, { userTaskKey: "ut-s", agentId: "escalation-steward:42", variables: { answer: "accept" }, stewardAssessment: true });
+    assertEquals(steward.ok, true);
+    assertEquals(stores.task_completions.rows[0].actor_kind, "agent");
+    assertEquals(stores.task_completions.rows[0].actor_id, "escalation-steward:42");
+  });
+}
+
 test("an ordinary PR escalation stays agent-answerable (#1037 refusal is assessment-scoped)", async () => {
   const stores = {
     task_completions: { rows: [] as any[], key: "id" },
@@ -1305,3 +1327,23 @@ test("issue #1194: a bare-key HUMAN completion finds an escalation beyond the en
   assertEquals(r.ok, true, r.reason);
   assertEquals(completed, ["ut-esc"]);
 });
+
+// Issue #1479 review: the poller's enrichment deadline can expire while the auto-apply's completion
+// lookup is stalled. The liveness fence must stop the ledger write and the engine completion, whether
+// it expires before the insert or between the insert and the engine call (the row is rolled back).
+for (const [label, flipAfter] of [["before the ledger insert", 0], ["between the ledger insert and the engine completion", 1]] as const) {
+  test(`issue #1479: an expired liveness fence ${label} makes no completion and leaves no ledger row`, async () => {
+    const stores = {
+      task_completions: { rows: [] as any[], key: "id" },
+      user_tasks: { rows: [{ user_task_key: "ut-f", element_id: "wait-answer", question: "Should getUser() throw?" }] as any[], key: "user_task_key" },
+    };
+    const data = memData(stores);
+    const { engine, completed } = fakeEngine([{ userTaskKey: "ut-f", elementId: "wait-answer" }]);
+    let checks = 0;
+    const live = () => checks++ < flipAfter;
+    const replay = await completeEscalationAutoApplied(data, engine, { userTaskKey: "ut-f", variables: { answer: "throw" }, actor: { kind: "human", id: "h" }, live });
+    assertEquals(replay.ok, false);
+    assertEquals(completed.length, 0);
+    assertEquals(stores.task_completions.rows.length, 0);
+  });
+}

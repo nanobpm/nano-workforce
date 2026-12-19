@@ -23,9 +23,11 @@
 // blank-variable run.
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { parseAgentSlaOverride, resolveRunAgentSla } from "./agentSla.ts";
+import { admitWithAutoAcceptPolicyHeld, autoAcceptPolicyLockKey, parseAutoAcceptAfterRounds, withKeyLock } from "./autoAccept.ts";
 import { type StartFeatureResult, startFeature } from "./feature.ts";
 import { resolveFeatureFlags } from "./featureFlags.ts";
 import { blockedOnWithIssueDependencies, type FeatureReadiness, parseFeatureReadiness } from "./featureReadiness.ts";
+import { clearFollowUpPolicy } from "./followUps.ts";
 import { fetchIssueLabels } from "./github.ts";
 import { admitPlan, parseIssue, startPlan } from "./plan.ts";
 import { clampRounds, MAX_ROUNDS, parsePr, submitPr } from "./service.ts";
@@ -88,7 +90,7 @@ export async function admitFeatureTool(
     autoMerge: optionalBool(variables, "autoMerge", tool),
     humanApproval: optionalBool(variables, "humanApproval", tool),
   });
-  const autoResolveEscalations = optionalBool(variables, "autoResolveEscalations", tool) === true;
+  const autoResolveEscalations = optionalBool(variables, "autoResolveEscalations", tool);
   const exclusive = optionalBool(variables, "exclusive", tool) === true;
   const customInstructions = optionalString(variables, "customInstructions", tool);
   // Per-run agent SLA (issue #1160): validated by the ONE parser; an invalid/over-cap value throws (→ incident).
@@ -103,25 +105,42 @@ export async function admitFeatureTool(
   const readiness: FeatureReadiness = parseFeatureReadiness({
     blockedOn: await blockedOnWithIssueDependencies(optionalStringList(variables, "blockedOn", tool), parsed, token),
     consumerPackage: variables.consumerPackage,
+    // Issue #1375: the same run-level probe bound as the HTTP door (an invalid duration throws → incident).
+    probeTimeout: variables.probeTimeout,
   });
   const normalizedBase = await admitPlan(data, parsed.repo, baseBranch, token, {
     allowSharedBase,
     confirmDefaultBase,
   });
-  const result = await startFeature(
+  // The ONE auto-accept policy resolver every entry point admits through (issue #1139), under the same
+  // per-subject lock as the HTTP door; a NEW run gets the repository defaults for every other override.
+  const autoAccept = parseAutoAcceptAfterRounds(variables.autoAcceptAfterRounds);
+  if ("error" in autoAccept) throw new Error(`${tool}: ${autoAccept.error}`);
+  const result = await withKeyLock(autoAcceptPolicyLockKey(parsed.planKey), async () => {
+  const { result: r } = await admitWithAutoAcceptPolicyHeld(
     data,
-    engine,
-    parsed,
-    normalizedBase,
-    converge,
-    autoMerge,
-    customInstructions,
-    { probes: readiness.probes, probeTimeout: readiness.probeTimeout, probePollEvery: readiness.probePollEvery },
-    humanApproval,
-    autoResolveEscalations,
-    agentSlaTimeout,
-    exclusive,
+    parsed.planKey,
+    autoAccept.value,
+    () =>
+      startFeature(
+        data,
+        engine,
+        parsed,
+        normalizedBase,
+        converge,
+        autoMerge,
+        customInstructions,
+        { probes: readiness.probes, probeTimeout: readiness.probeTimeout, probePollEvery: readiness.probePollEvery },
+        humanApproval,
+        autoResolveEscalations,
+        agentSlaTimeout,
+        exclusive,
+      ),
+    (r) => r.outcome === "started",
   );
+  if (r.outcome === "started") await clearFollowUpPolicy(data, parsed.planKey);
+  return r;
+  });
   assertFeatureDispatched(result);
 }
 
@@ -153,7 +172,7 @@ export async function admitPlanTool(
   const baseBranch = requireString(variables, "baseBranch", tool);
   const allowSharedBase = optionalBool(variables, "allowSharedBase", tool) === true;
   const confirmDefaultBase = optionalBool(variables, "confirmDefaultBase", tool) === true;
-  const autoResolveEscalations = optionalBool(variables, "autoResolveEscalations", tool) === true;
+  const autoResolveEscalations = optionalBool(variables, "autoResolveEscalations", tool);
   const token = process.env.GITHUB_TOKEN ?? "";
   const normalizedBase = await admitPlan(data, parsed.repo, baseBranch, token, {
     allowSharedBase,
@@ -178,28 +197,42 @@ export async function admitConvergenceTool(
   const dependsOn = optionalStringList(variables, "dependsOn", tool) ?? [];
   const maxRounds = clampRounds(requireOptionalPositiveInt(variables, "maxRounds", tool), MAX_ROUNDS);
   const autoMerge = optionalBool(variables, "autoMerge", tool);
-  const autoResolveEscalations = optionalBool(variables, "autoResolveEscalations", tool) === true;
+  const autoResolveEscalations = optionalBool(variables, "autoResolveEscalations", tool);
   const customInstructions = optionalString(variables, "customInstructions", tool);
   // Same explicit > size-label resolution as the HTTP door (issue #1160); invalid → throws (incident).
   const agentSla = await resolveRunAgentSla(variables.agentSlaTimeout, () =>
     fetchIssueLabels(parsed.repo, parsed.number, process.env.GITHUB_TOKEN ?? ""));
-  await submitPr(
+  // The ONE auto-accept policy resolver every entry point admits through (issue #1139): a NEW loop
+  // without `autoAcceptAfterRounds` (incl. converge-only) never inherits a stale per-run threshold.
+  const autoAccept = parseAutoAcceptAfterRounds(variables.autoAcceptAfterRounds);
+  if ("error" in autoAccept) throw new Error(`${tool}: ${autoAccept.error}`);
+  await withKeyLock(autoAcceptPolicyLockKey(parsed.prKey), async () => {
+  const { result: r } = await admitWithAutoAcceptPolicyHeld(
     data,
-    engine,
-    parsed,
-    dependsOn,
-    maxRounds,
-    false,
-    null,
-    false,
-    autoResolveEscalations,
-    autoMerge,
-    null,
-    null,
-    customInstructions,
-    agentSla,
-    true, // operator door: an explicit autoMerge=true releases a merge hold
+    parsed.prKey,
+    autoAccept.value,
+    () =>
+    submitPr(
+      data,
+      engine,
+      parsed,
+      dependsOn,
+      maxRounds,
+      false,
+      null,
+      false,
+      autoResolveEscalations,
+      autoMerge,
+      null,
+      null,
+      customInstructions,
+      agentSla,
+      true, // operator door: an explicit autoMerge=true releases a merge hold
+    ),
+    (r) => !("alreadyRunning" in r && r.alreadyRunning === true),
   );
+  if (!("alreadyRunning" in r && r.alreadyRunning === true)) await clearFollowUpPolicy(data, parsed.prKey);
+  });
 }
 
 /** An optional tool argument that, when supplied, must be a positive integer (openapi.yaml

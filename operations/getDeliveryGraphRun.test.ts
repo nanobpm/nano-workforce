@@ -6,7 +6,8 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { after, describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
+import { type TestApp } from "@nanobpm/urban-testkit";
+import { bootPreMigrated } from "#test-boot";
 import { buildDeliveryGraphRunRow, deliveryGraphRuns } from "../app/deliveryGraphRun.ts";
 
 const APP_ROOT = resolve(import.meta.dirname, "..");
@@ -39,7 +40,7 @@ describe("getDeliveryGraphRun — per-node progress", () => {
   const boot = async (): Promise<TestApp> => {
     const d = mkdtempSync(join(tmpdir(), "nwf-graph-progress-"));
     dirs.push(d);
-    const app = await bootTestApp(APP_ROOT, { env: { ...GITHUB_ENV, NANO_APP_DB_URL: `file:${join(d, "app.db")}` } });
+    const app = await bootPreMigrated(APP_ROOT, { env: { ...GITHUB_ENV, NANO_APP_DB_URL: `file:${join(d, "app.db")}` } });
     apps.push(app);
     return app;
   };

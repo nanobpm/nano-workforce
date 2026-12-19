@@ -53,10 +53,17 @@ const EXPECTED_EXCLUDED = [
   "acknowledgeDeliveryGraph",
   // #1151: the Overview "Dismiss selected" bulk door — operator-only, like the per-row doors.
   "acknowledgeBulk",
+  // #1259: the Follow-ups page Dispatch row action — operator-only, like the per-row doors.
+  "dispatchFollowUp",
   // #1057: the run long-poll holds a call for up to 25 min — not a useful MCP tool (agents read getRun).
   "waitRun",
+  // #1382: friction outage windows and fix records are operator decisions, not agent tools.
+  "addFrictionOutage",
+  "markFrictionFixed",
   // #1345: the supervisor gh broker's agent-call ingest — a machine door, not an agent tool.
   "ingestGithubAgentCalls",
+  // #364: the Velocity chart's browser read, bucketed by the browser's timezone header — a page door, not an agent tool.
+  "getMergesPerDay",
 ];
 
 // A representative set of agent-facing operations that MUST stay exposed as tools — the drive doors

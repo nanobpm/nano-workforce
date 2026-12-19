@@ -8,7 +8,7 @@
 //     reaches `ensure-base-branch` and `implement-task` — it never implements before the gate is
 //     green, and never escalates.
 //   • UNGATED — a feature seeded with `readinessProbes = null` skips the gate entirely
-//     (`gw-readiness → lock-acquire → ensure-base-branch`), implementing immediately as today's ungated features do.
+//     (`gw-readiness → lock-wait → ensure-base-branch`), implementing immediately as today's ungated features do.
 //
 // The probe is a deterministic shell builtin (`true`) with a bound artifact, so the gate itself is
 // hermetic (no network, no GitHub). The fan-out head (`pr.ensure-base-branch`) that follows a green
@@ -16,13 +16,15 @@
 // preflight e2e, so the whole flow runs offline. The implement agent (`senior:feature`) has no
 // worker registered here, so the instance simply parks on `implement-task` after the gate — we
 // assert on the cumulative taken sequence flows (the WASM engine folds completed variables away).
+import { advancePastTimer } from "./support/time.ts";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
+import { type TestApp } from "@nanobpm/urban-testkit";
+import { bootPreMigrated } from "#test-boot";
 import { admitGithubState, installAdmitGithub } from "./support/github-admit.ts";
 import { deterministicProbeSeam } from "./support/probe-exec.ts";
 import { __setProbeExecForTest } from "../workers/readiness-probe/worker.ts";
@@ -88,7 +90,7 @@ function featureVars(overrides: Record<string, unknown>): Record<string, unknown
 
 async function boot(): Promise<{ app: TestApp; dbDir: string }> {
   const dbDir = mkdtempSync(join(tmpdir(), "nwf-feature-preflight-"));
-  const app = await bootTestApp(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dbDir, "app.db")}` } });
+  const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dbDir, "app.db")}` } });
   return { app, dbDir };
 }
 
@@ -154,7 +156,7 @@ describe("single-issue feature intake readiness gate (feature.bpmn, issue #295)"
       // Only AFTER the gate does it reach ensure-base-branch and then implement-task — the gate is a
       // true PREFLIGHT, not a parallel afterthought.
       assert.ok(
-        flows.includes("readiness-preflight->lock-acquire"),
+        flows.includes("readiness-preflight->gw-lock-join"),
         "the green gate leads into the fan-out head",
       );
       assert.ok(
@@ -209,7 +211,7 @@ describe("single-issue feature intake readiness gate (feature.bpmn, issue #295)"
       let flows = takenFlows(app);
       assert.ok(flows.includes("gw-readiness->readiness-preflight"), "the gated feature enters the preflight");
       assert.ok(
-        !flows.includes("readiness-preflight->lock-acquire") && !flows.some((f) => f.endsWith("->implement-task")),
+        !flows.includes("readiness-preflight->gw-lock-join") && !flows.some((f) => f.endsWith("->implement-task")),
         `an unmet probe must never dispatch the implement agent (flows: ${flows.join(", ")})`,
       );
       const tasks = await app.engine.searchUserTasks({ processInstanceKey });
@@ -223,7 +225,7 @@ describe("single-issue feature intake readiness gate (feature.bpmn, issue #295)"
       flows = takenFlows(app);
       assert.ok(flows.includes("pf_gw->pf_end"), "the probe goes green once the dependency lands");
       assert.ok(
-        flows.includes("readiness-preflight->lock-acquire") && flows.includes("slice-branch->implement-sla-arm"),
+        flows.includes("readiness-preflight->gw-lock-join") && flows.includes("slice-branch->implement-sla-arm"),
         `the run dispatches after the dependency lands (flows: ${flows.join(", ")})`,
       );
     } finally {
@@ -262,7 +264,7 @@ describe("single-issue feature intake readiness gate (feature.bpmn, issue #295)"
       let flows = takenFlows(app);
       assert.ok(flows.includes("pf_gw->readiness-escalation-pf"), `a stalled probe escalates (flows: ${flows.join(", ")})`);
       assert.ok(
-        !flows.includes("readiness-preflight->lock-acquire"),
+        !flows.includes("readiness-preflight->gw-lock-join"),
         `an escalated, unmet probe must never dispatch (flows: ${flows.join(", ")})`,
       );
       const tasks = await app.engine.searchUserTasks({ processInstanceKey });
@@ -276,7 +278,7 @@ describe("single-issue feature intake readiness gate (feature.bpmn, issue #295)"
       await app.settle();
       flows = takenFlows(app);
       assert.ok(flows.includes("pf_gw_res->preflight-probe-loop"), "acknowledging re-parks the probe loop");
-      assert.ok(!flows.includes("readiness-preflight->lock-acquire"), "acknowledging never dispatches an unmet gate");
+      assert.ok(!flows.includes("readiness-preflight->gw-lock-join"), "acknowledging never dispatches an unmet gate");
 
       // The dependency lands → green → dispatch.
       upstreamLanded = true;
@@ -284,7 +286,102 @@ describe("single-issue feature intake readiness gate (feature.bpmn, issue #295)"
       await app.advanceTime(16_000);
       await app.settle();
       flows = takenFlows(app);
-      assert.ok(flows.includes("readiness-preflight->lock-acquire"), `dispatches once green (flows: ${flows.join(", ")})`);
+      assert.ok(flows.includes("readiness-preflight->gw-lock-join"), `dispatches once green (flows: ${flows.join(", ")})`);
+    } finally {
+      await app.stop();
+      __setProbeExecForTest(previousExec);
+      rmSync(dbDir, { recursive: true, force: true });
+    }
+  });
+
+  test("ACK QUIET (issue #1350): an acknowledged gate does not re-escalate within the next probeTimeout window while the upstream stays open", async () => {
+    const previousExec = __setProbeExecForTest({
+      run: () => Promise.resolve({ code: 1, stdout: "", stderr: "" }),
+      httpGet: () => Promise.reject(new Error("feature-preflight ACK QUIET e2e: unexpected HTTP probe")),
+    });
+    const { app, dbDir } = await boot();
+    try {
+      const { processInstanceKey } = await app.engine.createInstance({
+        processDefinitionId: "feature",
+        variables: featureVars({
+          featureKey: "owner/repo#13",
+          issue: "owner/repo#13",
+          readinessProbes: [{ kind: "command", target: "upstream-landed", onTimeout: "escalate" }],
+          probeTimeout: "PT1M",
+          probePollEvery: "PT15S",
+          gateKey: "feature-readiness:owner/repo#13",
+        }),
+      });
+      await app.settle();
+      for (let i = 0; i < 20; i++) await app.advanceTime(16_000);
+      await app.settle();
+      const escalations = async () =>
+        (await app.engine.searchUserTasks({ processInstanceKey })).filter(
+          (t) => t.elementId === "readiness-escalation-pf" && !acked.has(t.userTaskKey),
+        );
+      const acked = new Set<string>();
+      const open = await escalations();
+      assert.equal(open.length, 1, "the stalled probe escalates once");
+      await app.engine.completeUserTask(open[0].userTaskKey, { resolution: "acknowledge" });
+      acked.add(open[0].userTaskKey);
+      await app.settle();
+      // Several full probeTimeout (PT1M) windows pass with the upstream still open: before #1350 this
+      // re-escalated every window; an acknowledged gate now re-checks quietly for P1D.
+      for (let i = 0; i < 40; i++) await app.advanceTime(16_000);
+      await app.settle();
+      assert.equal((await escalations()).length, 0, "an acknowledged gate must not re-escalate within the next window");
+      // ...but acknowledging must not disable re-escalation: with the probe still failing, the gate
+      // stays quiet just before the P1D cap and escalates exactly once after it.
+      const DAY = 24 * 60 * 60 * 1000;
+      await advancePastTimer(app, DAY - 40 * 16_000 - 60_000);
+      assert.equal((await escalations()).length, 0, "no re-escalation just before the one-day cap");
+      await advancePastTimer(app, 120_000);
+      assert.equal((await escalations()).length, 1, "exactly one re-escalation once the one-day cap elapses");
+    } finally {
+      await app.stop();
+      __setProbeExecForTest(previousExec);
+      rmSync(dbDir, { recursive: true, force: true });
+    }
+  });
+
+  test("ACK ISOLATION (issue #1350): acknowledging one probe does not stretch a sibling probe's re-escalation window", async () => {
+    const previousExec = __setProbeExecForTest({
+      run: () => Promise.resolve({ code: 1, stdout: "", stderr: "" }),
+      httpGet: () => Promise.reject(new Error("feature-preflight ACK ISOLATION e2e: unexpected HTTP probe")),
+    });
+    const { app, dbDir } = await boot();
+    try {
+      const { processInstanceKey } = await app.engine.createInstance({
+        processDefinitionId: "feature",
+        variables: featureVars({
+          featureKey: "owner/repo#14",
+          issue: "owner/repo#14",
+          readinessProbes: [
+            { kind: "command", target: "upstream-a", onTimeout: "escalate" },
+            { kind: "command", target: "upstream-b", onTimeout: "escalate" },
+          ],
+          probeTimeout: "PT1M",
+          probePollEvery: "PT15S",
+          gateKey: "feature-readiness:owner/repo#14",
+        }),
+      });
+      await app.settle();
+      for (let i = 0; i < 20; i++) await app.advanceTime(16_000);
+      await app.settle();
+      const open = async () => (await app.engine.searchUserTasks({ processInstanceKey })).filter((t) => t.elementId === "readiness-escalation-pf");
+      const first = await open();
+      assert.equal(first.length, 2, "both stalled probes escalate");
+      // Acknowledge only ONE probe. Its resolution must stay local to that probe's iteration: written to
+      // the process root it would drive the SIBLING's `be_pf_probe_timeout` (evaluated at timer creation)
+      // to the acknowledged P1D cap although nobody acknowledged it.
+      await app.engine.completeUserTask(first[0].userTaskKey, { resolution: "acknowledge" });
+      await app.settle();
+      const rootRes = (await app.engine.searchVariables({ processInstanceKey, scopeKey: processInstanceKey, name: "readinessResolution" })).filter(
+        (r) => r.name === "readinessResolution" && r.value !== "null",
+      );
+      assert.deepEqual(rootRes, [], "an acknowledgement must not leak to the process root where a sibling probe's timer reads it");
+      const stillOpen = (await open()).filter((t) => t.userTaskKey !== first[0].userTaskKey);
+      assert.equal(stillOpen.length, 1, "the sibling's escalation stays open");
     } finally {
       await app.stop();
       __setProbeExecForTest(previousExec);
@@ -323,7 +420,7 @@ describe("single-issue feature intake readiness gate (feature.bpmn, issue #295)"
       await app.settle();
       const flows = takenFlows(app);
       assert.ok(flows.includes("record-feature-abandoned->EndReadinessAbandoned"), `abandon ends the run (flows: ${flows.join(", ")})`);
-      assert.ok(!flows.includes("readiness-preflight->lock-acquire"), "abandon never dispatches");
+      assert.ok(!flows.includes("readiness-preflight->gw-lock-join"), "abandon never dispatches");
       assert.ok(flows.includes("be_readiness_abandoned->record-feature-abandoned"), "abandon is recorded before the run ends");
       const row = await runs.findOne({ feature_key: "owner/repo#11" });
       assert.equal(row?.status, "abandoned", "the human's abandon is persisted, never folded to skipped");
@@ -345,7 +442,7 @@ describe("single-issue feature intake readiness gate (feature.bpmn, issue #295)"
 
       const flows = takenFlows(app);
       assert.ok(
-        flows.includes("gw-readiness->lock-acquire"),
+        flows.includes("gw-readiness->gw-lock-join"),
         `an ungated feature skips straight to the fan-out head (flows: ${flows.join(", ")})`,
       );
       assert.ok(!flows.includes("gw-readiness->readiness-preflight"), "an ungated feature never enters the preflight");

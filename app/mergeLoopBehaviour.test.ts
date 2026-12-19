@@ -1742,6 +1742,13 @@ test("a dependency-wait timeout held only by overlap ordering re-waits instead o
   assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasCompletedElements("arm-merge");
 });
 
+test("an IGNORED (stale/superseded) dependency-wait timeout ends the instance instead of re-arming wait-deps (#1139)", async () => {
+  const engine = await boot({ vars: { depsWaitTimeout: "PT1H" }, responses: { "pr.deps-timeout": { depsTimeoutVerdict: "ignored" } } });
+  await engine.advanceTime(60 * 60 * 1000 + 1);
+  assertThatInstance(engine, byProcessId("merge-loop")).hasCompleted().hasNoIncident().hasCompletedElements("deps-timeout-recheck", "MergeDepsTimerStale");
+  assertEquals((await engine.searchUserTasks({})).length, 0, "a stale timer never escalates");
+});
+
 test("a land-time deps-pending result re-parks at the bounded dependency wait (#1134)", async () => {
   const engine = await boot({ responses: { "pr.merge": { mergeStatus: "deps-pending" } } });
   await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });

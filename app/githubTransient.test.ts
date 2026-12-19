@@ -364,3 +364,197 @@ test("pacing: the GitHub-stage gate defers only GitHub passes to the quota deadl
   resetGithubBudgetForTests();
   assertEquals(githubPassDue(new Date(NOW.getTime() + 60_000)), true);
 });
+
+test("review reserve (#1421): a pool too low to fund a full pass still funds the review sweep", async () => {
+  const { fullPassDelayForQuotas, reviewSweepDue, markReviewSweep, reviewSweepReserve } = await import("./githubTransient.ts");
+  resetGithubBudgetForTests();
+  const reset = Math.floor(NOW.getTime() / 1000) + 1800;
+  recordGithubQuota(hdrs({ "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "500", "x-ratelimit-reset": String(reset) }), NOW);
+  beginGithubQuotaPass();
+  recordGithubQuota(hdrs({ "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "300", "x-ratelimit-reset": String(reset) }), NOW);
+  endGithubQuotaPass();
+  assertEquals(reviewSweepReserve({ limit: 5000 }), 250);
+  // 300 remaining minus the 250 reserve cannot fund a 200-cost full pass → full passes wait for reset…
+  assertEquals(fullPassDelayForQuotas(60_000, githubQuotaPools(), NOW), 1_805_000);
+  // …but the review sweep is still due every base tick from the reserve.
+  assertEquals(reviewSweepDue(githubQuotaPools(), 60_000, NOW), true);
+  markReviewSweep(NOW);
+  assertEquals(reviewSweepDue(githubQuotaPools(), 60_000, new Date(NOW.getTime() + 30_000)), false);
+  assertEquals(reviewSweepDue(githubQuotaPools(), 60_000, new Date(NOW.getTime() + 60_000)), true);
+  // A genuinely exhausted pool funds nothing until its reset.
+  recordGithubQuota(hdrs({ "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(reset) }), NOW);
+  assertEquals(reviewSweepDue(githubQuotaPools(), 60_000, new Date(NOW.getTime() + 60_000)), false);
+  assertEquals(reviewSweepDue(githubQuotaPools(), 60_000, new Date(NOW.getTime() + 1_801_000)), true);
+  resetGithubBudgetForTests();
+});
+
+test("full-pass admission (#1421): a due pass is deferred once review sweeps drain the pool to the reserve", async () => {
+  const { fullPassFundable } = await import("./githubTransient.ts");
+  resetGithubBudgetForTests();
+  const reset = Math.floor(NOW.getTime() / 1000) + 1800;
+  recordGithubQuota(hdrs({ "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "1000", "x-ratelimit-reset": String(reset) }), NOW);
+  beginGithubQuotaPass();
+  recordGithubQuota(hdrs({ "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "900", "x-ratelimit-reset": String(reset) }), NOW);
+  endGithubQuotaPass();
+  assertEquals(fullPassFundable(githubQuotaPools(), NOW), true);
+  // Review-only sweeps spent the headroom down to the 250 reserve: the scheduled pass must not run.
+  recordGithubQuota(hdrs({ "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "250", "x-ratelimit-reset": String(reset) }), NOW);
+  assertEquals(fullPassFundable(githubQuotaPools(), NOW), false);
+  // After the window resets the stale observation no longer blocks.
+  assertEquals(fullPassFundable(githubQuotaPools(), new Date(NOW.getTime() + 1_801_000)), true);
+  resetGithubBudgetForTests();
+});
+
+test("full-pass admission (#1421): headroom above the reserve must cover the measured pass cost", async () => {
+  const { fullPassFundable } = await import("./githubTransient.ts");
+  resetGithubBudgetForTests();
+  const reset = Math.floor(NOW.getTime() / 1000) + 1800;
+  recordGithubQuota(hdrs({ "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "1000", "x-ratelimit-reset": String(reset) }), NOW);
+  beginGithubQuotaPass();
+  recordGithubQuota(hdrs({ "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "800", "x-ratelimit-reset": String(reset) }), NOW);
+  endGithubQuotaPass();
+  // 450 remaining - 250 reserve = 200 covers the 200-cost pass: admitted.
+  recordGithubQuota(hdrs({ "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "450", "x-ratelimit-reset": String(reset) }), NOW);
+  assertEquals(fullPassFundable(githubQuotaPools(), NOW), true);
+  // 300 remaining - 250 reserve = 50 < the 200-cost pass: deferred, though above the reserve.
+  recordGithubQuota(hdrs({ "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "300", "x-ratelimit-reset": String(reset) }), NOW);
+  assertEquals(fullPassFundable(githubQuotaPools(), NOW), false);
+  resetGithubBudgetForTests();
+});
+
+test("review reserve (#1421): a consumed search pool carries no reserve, so it never starves full passes", async () => {
+  const { fullPassFundable, fullPassDelayForQuotas, reviewSweepReserve } = await import("./githubTransient.ts");
+  resetGithubBudgetForTests();
+  assertEquals(reviewSweepReserve({ resource: "search", limit: 30 }), 0);
+  assertEquals(reviewSweepReserve({ resource: "core", limit: 5000 }), 250);
+  const reset = Math.floor(NOW.getTime() / 1000) + 60;
+  recordGithubQuota(hdrs({ "x-ratelimit-resource": "search", "x-ratelimit-limit": "30", "x-ratelimit-remaining": "30", "x-ratelimit-reset": String(reset) }), NOW);
+  beginGithubQuotaPass();
+  recordGithubQuota(hdrs({ "x-ratelimit-resource": "search", "x-ratelimit-limit": "30", "x-ratelimit-remaining": "28", "x-ratelimit-reset": String(reset) }), NOW);
+  endGithubQuotaPass();
+  // A freshly refilled search pool (next window) must fund the pass.
+  const later = new Date(NOW.getTime() + 61_000);
+  const nextReset = Math.floor(later.getTime() / 1000) + 60;
+  recordGithubQuota(hdrs({ "x-ratelimit-resource": "search", "x-ratelimit-limit": "30", "x-ratelimit-remaining": "30", "x-ratelimit-reset": String(nextReset) }), later);
+  assertEquals(fullPassFundable(githubQuotaPools(), later), true);
+  assertEquals(fullPassDelayForQuotas(60_000, githubQuotaPools(), later), 60_000);
+  resetGithubBudgetForTests();
+});
+
+test("review reserve (#1421): a measured pass cost above the spendable window budget never wedges full passes", async () => {
+  const { fullPassFundable, fullPassDelayForQuotas } = await import("./githubTransient.ts");
+  resetGithubBudgetForTests();
+  const reset = Math.floor(NOW.getTime() / 1000) + 1800;
+  recordGithubQuota(hdrs({ "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "5000", "x-ratelimit-reset": String(reset) }), NOW);
+  beginGithubQuotaPass();
+  recordGithubQuota(hdrs({ "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "200", "x-ratelimit-reset": String(reset) }), NOW);
+  endGithubQuotaPass();
+  // Successive refills: each new window is full (5000) yet only 4750 is spendable above the reserve,
+  // below the measured 4800 cost. The pass must still be admitted and scheduled on every refill.
+  for (let w = 1; w <= 3; w++) {
+    const at = new Date(NOW.getTime() + w * 1_801_000);
+    const nextReset = Math.floor(at.getTime() / 1000) + 3600;
+    recordGithubQuota(hdrs({ "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "5000", "x-ratelimit-reset": String(nextReset) }), at);
+    assertEquals(fullPassFundable(githubQuotaPools(), at), true);
+    // Paced as one fundable pass across the window, not "wait for reset" (unclamped: 3_605_000).
+    assertEquals(fullPassDelayForQuotas(60_000, githubQuotaPools(), at), 3_600_000);
+  }
+  resetGithubBudgetForTests();
+});
+
+test("full-pass priority (#1421): a rolled quota window makes the deferred full pass due before any review sweep", async () => {
+  const { githubPassDue, scheduleNextGithubPass, fullPassDelayForQuotas, fullPassFundable } = await import("./githubTransient.ts");
+  resetGithubBudgetForTests();
+  const reset = Math.floor(NOW.getTime() / 1000) + 1800;
+  // A measured cost (4,800) above the spendable budget is clamped to 4,750 — a fresh window funds
+  // exactly one pass, so a single review-sweep point spent first would leave it unfundable.
+  recordGithubQuota(hdrs({ "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "5000", "x-ratelimit-reset": String(reset) }), NOW);
+  beginGithubQuotaPass();
+  recordGithubQuota(hdrs({ "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "200", "x-ratelimit-reset": String(reset) }), NOW);
+  endGithubQuotaPass();
+  scheduleNextGithubPass(fullPassDelayForQuotas(60_000, githubQuotaPools(), NOW), NOW);
+  assertEquals(githubPassDue(new Date(NOW.getTime() + 60_000)), false);
+  // Between the reset and the reset+5s deadline the full pass is ALREADY due, so the poll loop
+  // admits it (fundable on the full window) instead of granting a review-only sweep first.
+  const afterReset = new Date(reset * 1000 + 1000);
+  assertEquals(githubPassDue(afterReset), true);
+  recordGithubQuota(hdrs({ "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "5000", "x-ratelimit-reset": String(reset + 3600) }), afterReset);
+  assertEquals(fullPassFundable(githubQuotaPools(), afterReset), true);
+  resetGithubBudgetForTests();
+});
+
+test("full-pass priority (#1421): an unrelated pool's reset never bypasses another pool's pacing", async () => {
+  const { githubPassDue, scheduleNextGithubPass, fullPassDelayForQuotas } = await import("./githubTransient.ts");
+  resetGithubBudgetForTests();
+  const sec = (d: Date) => Math.floor(d.getTime() / 1000);
+  const rec = (resource: string, limit: number, remaining: number, reset: number, at: Date) =>
+    recordGithubQuota(hdrs({ "x-ratelimit-resource": resource, "x-ratelimit-limit": String(limit), "x-ratelimit-remaining": String(remaining), "x-ratelimit-reset": String(reset) }), at);
+  const coreReset = sec(NOW) + 3600;
+  const searchReset = sec(NOW) + 60;
+  rec("core", 5000, 1200, coreReset, NOW);
+  rec("search", 30, 30, searchReset, NOW);
+  beginGithubQuotaPass();
+  rec("core", 5000, 1000, coreReset, NOW); // measured core pass cost: 200
+  rec("search", 30, 0, searchReset, NOW); // search consumed, resets in a minute
+  endGithubQuotaPass();
+  const delay = fullPassDelayForQuotas(60_000, githubQuotaPools(), NOW);
+  scheduleNextGithubPass(delay, NOW);
+  // (1000 - 250 reserve) / 200 = 3 passes over the hour: core paces the full pass ~20 minutes out.
+  assert(delay >= 19 * 60_000, `core pacing expected ~20m, got ${delay}`);
+  // The search pool resetting after a minute must NOT make the full pass due ahead of core's pacing.
+  assertEquals(githubPassDue(new Date(searchReset * 1000 + 1000)), false);
+  assertEquals(githubPassDue(new Date(NOW.getTime() + 10 * 60_000)), false);
+  // Core's own deadline still holds.
+  assertEquals(githubPassDue(new Date(NOW.getTime() + delay)), true);
+  // Refill priority is retained: core itself rolling over makes the pass due before its old deadline.
+  resetGithubBudgetForTests();
+  rec("core", 5000, 5000, sec(NOW) + 600, NOW);
+  beginGithubQuotaPass();
+  rec("core", 5000, 300, sec(NOW) + 600, NOW);
+  endGithubQuotaPass();
+  scheduleNextGithubPass(fullPassDelayForQuotas(60_000, githubQuotaPools(), NOW), NOW);
+  assertEquals(githubPassDue(new Date(NOW.getTime() + 601_000)), true);
+  resetGithubBudgetForTests();
+});
+
+test("full-pass admission (#1421): offset core/graphql resets cannot starve the full pass beyond one window", async () => {
+  const { admitFullPass, FULL_PASS_MAX_DEFERRAL_MS } = await import("./githubTransient.ts");
+  resetGithubBudgetForTests();
+  const sec = (d: Date) => Math.floor(d.getTime() / 1000);
+  const rec = (resource: string, remaining: number, reset: number, at: Date) =>
+    recordGithubQuota(hdrs({ "x-ratelimit-resource": resource, "x-ratelimit-limit": "5000", "x-ratelimit-remaining": String(remaining), "x-ratelimit-reset": String(reset) }), at);
+  rec("core", 5000, sec(NOW) + 3600, NOW);
+  rec("graphql", 5000, sec(NOW) + 1800, NOW);
+  beginGithubQuotaPass();
+  rec("core", 200, sec(NOW) + 3600, NOW);
+  rec("graphql", 200, sec(NOW) + 1800, NOW);
+  endGithubQuotaPass();
+  // Staggered windows: whenever one pool has just refilled, review sweeps have spent the other.
+  let admitted = false;
+  let t = NOW.getTime();
+  for (let i = 1; i <= 8 && !admitted; i++) {
+    t += 30 * 60_000;
+    const at = new Date(t);
+    const fresh = i % 2 === 1 ? "graphql" : "core";
+    const spent = fresh === "graphql" ? "core" : "graphql";
+    rec(fresh, 5000, sec(at) + 3600, at);
+    rec(spent, 4000, sec(at) + 1800, at);
+    admitted = admitFullPass(githubQuotaPools(), at);
+    if (!admitted) assert(t - NOW.getTime() - 30 * 60_000 < FULL_PASS_MAX_DEFERRAL_MS, "deferred beyond the bound");
+  }
+  assert(admitted, "full pass never admitted under offset resets");
+  resetGithubBudgetForTests();
+});
+
+test("full-pass admission (#1421): the deferral bound never admits a pass against an exhausted pool", async () => {
+  const { admitFullPass, FULL_PASS_MAX_DEFERRAL_MS } = await import("./githubTransient.ts");
+  resetGithubBudgetForTests();
+  const reset = Math.floor(NOW.getTime() / 1000) + 7200;
+  recordGithubQuota(hdrs({ "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "1000", "x-ratelimit-reset": String(reset) }), NOW);
+  beginGithubQuotaPass();
+  recordGithubQuota(hdrs({ "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(reset) }), NOW);
+  endGithubQuotaPass();
+  assertEquals(admitFullPass(githubQuotaPools(), NOW), false);
+  assertEquals(admitFullPass(githubQuotaPools(), new Date(NOW.getTime() + FULL_PASS_MAX_DEFERRAL_MS + 1)), false);
+  resetGithubBudgetForTests();
+});

@@ -8,6 +8,12 @@ import type { MergeProtocol } from "./mergeProtocol.ts";
 
 const now = () => new Date().toISOString();
 
+/** A failed merge-group check to re-verify: its job name and the workflow it failed in (null: unknown). */
+export interface TrialCheck {
+  name: string;
+  workflowId: string | null;
+}
+
 export type TrialMergeResult = "clean" | "merge-conflict" | "suite-failed";
 export type TrialMergeDecision = "proceed" | "escalate";
 
@@ -159,4 +165,118 @@ export async function resolveTrialMergeAttention(
     }
   }
   return resolved;
+}
+
+/** One CI job observed on a PR's own `pull_request` runs (which GitHub executes on the PR's TEST
+ *  MERGE ref — the head merged with its base at trigger time). */
+export interface PrRunJob {
+  name: string;
+  /** The owning run's workflow id: same-named jobs in DIFFERENT workflows are distinct gates. */
+  workflowId: string;
+  /** `completed` once finished; anything else is still running. */
+  status: string | null;
+  conclusion: string | null;
+  /** When the owning workflow run was created (ISO). */
+  runCreatedAt: string;
+}
+
+/** Pure (issue #1474): the trial-merge result of a PR's head merged with the CURRENT base ALONE,
+ *  for the merge-group-eviction disambiguation (`EvictionPorts.trialMergeAlone`). The evidence is the
+ *  PR's own `pull_request` CI, which runs on GitHub's test merge of head ⊕ base — so a run created
+ *  after the base tip was committed exercised exactly "this PR alone with the current base", with no
+ *  batch-mate in the tree.
+ *   • `merge-conflict` — GitHub reports the PR unmergeable with its base.
+ *   • `suite-failed`   — a named check failed (or timed out) on a run fresher than the base tip.
+ *   • `clean`          — every named check passed on such a fresh run.
+ *   • null             — no verdict: unknown base tip, no checks, a check without a fresh completed
+ *                        run (stale evidence never decides — the eviction stays counted).
+ *  Each check names its failing workflow: only that workflow's same-named jobs are evidence (a green
+ *  `test` of an unrelated workflow never clears a failed one); a check with no workflow id → null.
+ *  The latest fresh run of that workflow wins; every such gate must pass for `clean`. */
+export function trialMergeFromPrRuns(input: {
+  checks: readonly TrialCheck[];
+  mergeable: boolean | null;
+  baseTipAt: string | null;
+  jobs: readonly PrRunJob[];
+  /** Selected evidence runs that have not completed yet (e.g. still queued with no jobs listed). Any
+   *  such run may hold a gate whose jobs are not visible yet, so it withholds a verdict. */
+  incompleteRuns?: number;
+}): TrialMergeResult | null {
+  if (input.mergeable === false) return "merge-conflict";
+  const tipMs = Date.parse(input.baseTipAt ?? "");
+  if (!Number.isFinite(tipMs) || input.checks.length === 0) return null;
+  if ((input.incompleteRuns ?? 0) > 0) return null;
+  let failed = false;
+  for (const check of input.checks) {
+    if (check.workflowId === null || check.workflowId === "") return null;
+    // Only the failing workflow's own jobs count; within it the latest fresh run wins.
+    // Keep EVERY matching job of the latest run: jobs of one run share its timestamp, so two
+    // same-named jobs in one run are both gates (a green first job never masks a red second one).
+    const latest = new Map<string, { at: number; jobs: PrRunJob[] }>();
+    for (const j of input.jobs) {
+      if (j.name !== check.name || j.workflowId !== check.workflowId) continue;
+      const at = Date.parse(j.runCreatedAt);
+      if (!Number.isFinite(at) || at < tipMs) continue;
+      const cur = latest.get(j.workflowId);
+      if (cur === undefined || at > cur.at) latest.set(j.workflowId, { at, jobs: [j] });
+      else if (at === cur.at) cur.jobs.push(j);
+    }
+    if (latest.size === 0) return null;
+    // Every retained gate must be decided; any failure fails, any undecided gate gives no verdict.
+    for (const j of [...latest.values()].flatMap((g) => g.jobs)) {
+      if (j.status !== "completed") return null;
+      if (j.conclusion === "failure" || j.conclusion === "timed_out") failed = true;
+      else if (j.conclusion !== "success") return null;
+    }
+  }
+  return failed ? "suite-failed" : "clean";
+}
+
+/** Pure (issue #1474 review): only the selected runs of a workflow a check names are evidence. An
+ *  unrelated workflow still queued/unfinished must never withhold the verdict (its jobs can't decide
+ *  any named gate), so the unfinished-run count and job fetch both scope to these runs. */
+export function runsForChecks(runs: readonly PrWorkflowRun[], checks: readonly TrialCheck[]): PrWorkflowRun[] {
+  const ids = new Set(checks.map((c) => c.workflowId).filter((id): id is string => id !== null && id !== ""));
+  return runs.filter((r) => ids.has(r.workflowId));
+}
+
+/** A workflow run as listed by the Actions API, narrowed to the identity fields the trial runner needs. */
+export interface PrWorkflowRun {
+  id: string;
+  workflowId: string;
+  createdAt: string;
+  /** The run's status (`completed` once finished); absent when unknown. */
+  status?: string | null;
+  /** The run's associated PRs, with the head/base SHAs GitHub recorded for each. */
+  pullRequests: readonly { number: number; headSha: string | null; baseSha: string | null }[];
+}
+
+/** Pure (issue #1474): the runs that may serve as trial-merge evidence for `prNumber` at the current
+ *  `headSha` ⊕ `baseSha` pair — only runs ASSOCIATED with this PR (a same-SHA run for another PR is no
+ *  evidence) whose recorded head AND base match the current pair (a run against an older base is
+ *  stale, however its timestamps look). Of those, only the LATEST run per workflow is kept, so a newer
+ *  run still queued/unfinished (no completed jobs yet) yields no verdict instead of letting an older
+ *  green run of the same workflow decide. Null base sha → nothing is evidence. */
+export function selectTrialRuns(runs: readonly PrWorkflowRun[], prNumber: number, headSha: string, baseSha: string | null): PrWorkflowRun[] {
+  if (baseSha === null) return [];
+  const latest = new Map<string, PrWorkflowRun>();
+  for (const run of runs) {
+    const pr = run.pullRequests.find((p) => p.number === prNumber);
+    if (pr === undefined || pr.headSha !== headSha || pr.baseSha !== baseSha) continue;
+    const at = Date.parse(run.createdAt);
+    if (!Number.isFinite(at)) continue;
+    const cur = latest.get(run.workflowId);
+    if (cur === undefined || at > Date.parse(cur.createdAt)) latest.set(run.workflowId, run);
+  }
+  return [...latest.values()];
+}
+
+/** Issue #1474: a paged GitHub listing (`{ total_count, <key>: [...] }`) is complete evidence only
+ * when every reported entry was retrieved. A truncated (or count-less) page could hide a failing
+ * gate, so callers must treat it as unreadable — no verdict — rather than as the full set. */
+export function listingIncomplete(body: Record<string, unknown>, key: string): boolean {
+  const items = body[key];
+  if (!Array.isArray(items)) return true;
+  const total = body.total_count;
+  return typeof total !== "number" || total > items.length;
 }
