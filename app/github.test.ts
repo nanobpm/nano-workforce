@@ -2141,13 +2141,13 @@ test("fetchMergeGroupFailures pages past 100 unrelated runs and counts timed_out
 });
 
 // PR #1541 review: the live trial-merge adapter (API parsing + evidence wiring), transport-stubbed.
-function trialFetch(opts: { head?: string; runs?: unknown[]; runsTotal?: number; jobs?: Record<string, unknown[]>; jobsTotal?: number }, urls: string[] = []) {
+function trialFetch(opts: { head?: string; mergeable?: boolean | null; runs?: unknown[]; runsTotal?: number; jobs?: Record<string, unknown[]>; jobsTotal?: number }, urls: string[] = []) {
   const json = (b: unknown) => new Response(JSON.stringify(b), { status: 200 });
   const runs = opts.runs ?? [];
   return (async (input: string | URL | Request) => {
     const url = String(input);
     urls.push(url);
-    if (/\/pulls\/5$/.test(url)) return json({ mergeable: true, head: { sha: opts.head ?? "h" }, base: { ref: "main", sha: "b" } });
+    if (/\/pulls\/5$/.test(url)) return json({ mergeable: opts.mergeable === undefined ? true : opts.mergeable, head: { sha: opts.head ?? "h" }, base: { ref: "main", sha: "b" } });
     if (url.includes("/commits/main")) return json({ sha: "b", commit: { committer: { date: "2026-12-18T10:00:00Z" } } });
     if (url.includes("/actions/runs?")) return json({ total_count: opts.runsTotal ?? runs.length, workflow_runs: runs });
     const m = /\/runs\/(\w+)\/jobs/.exec(url);
@@ -2206,4 +2206,14 @@ test("fetchTrialMergeAlone: truncated run or job listings yield no verdict", asy
   assertEquals(jobsCut, null);
   const failed = await withTokenFetch(trialFetch({ runs: [trialRun(1, 42)], jobs: { "1": [okJob("test", "failure")] } }), () => fetchTrialMergeAlone("o/r", 5, testCheck, "h", "t"));
   assertEquals(failed, "suite-failed");
+});
+
+test("fetchTrialMergeAlone: a confirmed conflict is attributed before (and regardless of) the CI reads", async () => {
+  const urls: string[] = [];
+  // A truncated run listing would otherwise yield null and leave the conflict unattributed.
+  const got = await withTokenFetch(trialFetch({ mergeable: false, runs: [trialRun(1, 42)], runsTotal: 150 }, urls), () => fetchTrialMergeAlone("o/r", 5, testCheck, "h", "t"));
+  assertEquals(got, "merge-conflict");
+  assertEquals(urls.some((u) => u.includes("/actions/")), false, "no CI evidence is fetched for a confirmed conflict");
+  const moved = await withTokenFetch(trialFetch({ mergeable: false, head: "h2" }), () => fetchTrialMergeAlone("o/r", 5, testCheck, "h", "t"));
+  assertEquals(moved, null, "a conflict on a later head is no evidence about the eviction's head");
 });

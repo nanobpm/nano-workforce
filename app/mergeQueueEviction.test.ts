@@ -407,10 +407,19 @@ const T0 = Date.parse(ENQUEUED_AT);
 
 /** GitHub stub for the overdue path: membership indeterminate (no native queue node), the PR open
  *  and BLOCKED, and the repo's merge protocol served from AGENTS.md (`null` → none: the default). */
-function overdueFetch(protocolBlock: string | null) {
+type SubscriptionMode = "open" | "closed" | "error";
+const ENGINE_BASE = "http://localhost:8080/v2";
+
+function overdueFetch(protocolBlock: string | null, subscription?: SubscriptionMode, searches: string[] = []) {
   const base = githubFetch({ mergeableState: "blocked", hasQueue: false, enrolled: false });
   return (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
     const u = new URL(String(url));
+    if (String(url).startsWith(ENGINE_BASE) && u.pathname.endsWith("/message-subscriptions/search")) {
+      searches.push(String(init?.body ?? ""));
+      if (subscription === "error") return Promise.resolve(new Response("boom", { status: 500 }));
+      const items = subscription === "open" ? [{ messageName: "merge-evicted", correlationKey: JSON.parse(String(init?.body)).filter.correlationKey, messageSubscriptionState: "CREATED" }] : [];
+      return Promise.resolve(new Response(JSON.stringify({ items }), { status: 200 }));
+    }
     if (u.pathname.endsWith("/contents/AGENTS.md") && protocolBlock !== null) {
       return Promise.resolve(new Response(`# repo\n\n\`\`\`merge-protocol\n${protocolBlock}\n\`\`\`\n`, { status: 200 }));
     }
@@ -419,16 +428,23 @@ function overdueFetch(protocolBlock: string | null) {
   };
 }
 
-async function pollAt(nowMs: number, data: DataLayer, engine: EngineClient, protocolBlock: string | null): Promise<void> {
+async function pollAt(
+  nowMs: number,
+  data: DataLayer,
+  engine: EngineClient,
+  protocolBlock: string | null,
+  subscription?: SubscriptionMode,
+  searches?: string[],
+): Promise<void> {
   const prevNow = Date.now;
   const prevMode = process.env["NANO_PR_GITHUB_TRANSPORT"];
   const prevFetch = globalThis.fetch;
   Date.now = () => nowMs;
   process.env["NANO_PR_GITHUB_TRANSPORT"] = "token";
-  globalThis.fetch = overdueFetch(protocolBlock) as typeof fetch;
+  globalThis.fetch = overdueFetch(protocolBlock, subscription, searches) as typeof fetch;
   _clearMergeProtocolCache();
   try {
-    await pollMerges(data, engine, "tok");
+    await pollMerges(data, engine, "tok", subscription === undefined ? undefined : { restAddress: ENGINE_BASE });
   } finally {
     Date.now = prevNow;
     globalThis.fetch = prevFetch;
@@ -512,3 +528,31 @@ test("#1474 poller: a failed re-arm handoff leaves the budget unchanged and the 
   assertEquals(messages[0].name, "merge-evicted");
   assertEquals(recoveries(stores), 1);
 });
+
+// Issue #1474 review: with an engine REST seam and a real process key, the overdue re-arm publishes only
+// into an OPEN `merge-evicted` subscription — a closed or unreadable one leaves the row queued, publishes
+// nothing, and charges no recovery; an open one permits the handoff.
+for (const [mode, n] of [["closed", 211], ["error", 212], ["open", 213]] as const) {
+  test(`#1474 poller: the overdue re-arm honours the subscription guard (${mode})`, async () => {
+    const { data, stores } = memData();
+    const { engine, messages } = recordingEngine();
+    seedEnqueued(stores, `o/r#${n}`, n);
+    stores["pull_requests"][0].process_key = "9001";
+    const searches: string[] = [];
+    await pollAt(T0 + 60_000, data, engine, null, mode, searches);
+    await pollAt(T0 + 60_000 + PAST_WINDOW, data, engine, null, mode, searches);
+    const guard = searches.map((b) => JSON.parse(b).filter ?? {}).filter((f) => f.messageName === "merge-evicted");
+    assertEquals(guard.length > 0, true, "the merge-evicted subscription guard is consulted");
+    assertEquals(guard[0].processInstanceKey, "9001");
+    if (mode === "open") {
+      assertEquals(messages.length, 1);
+      assertEquals(messages[0].name, "merge-evicted");
+      assertEquals(stores["pull_requests"][0].status, "merging");
+      assertEquals(recoveries(stores), 1);
+    } else {
+      assertEquals(messages.length, 0, "no publish into a closed/unknown subscription");
+      assertEquals(stores["pull_requests"][0].status, "queued");
+      assertEquals(recoveries(stores), 0, "nothing re-armed, nothing charged");
+    }
+  });
+}

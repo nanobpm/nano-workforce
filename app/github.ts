@@ -4672,6 +4672,9 @@ export async function fetchTrialMergeAlone(
   const baseRef = str(rec(pr.base).ref);
   if (headSha === null || baseRef === null || headSha !== expectedHead) return null;
   const mergeable = typeof pr.mergeable === "boolean" ? pr.mergeable : null;
+  // A conflict GitHub confirmed for the eviction's head is decisive on its own: attribute it before any
+  // CI read, so an unreadable/truncated CI listing can never leave a confirmed conflict unattributed.
+  if (mergeable === false) return "merge-conflict";
   const baseSha = str(rec(pr.base).sha);
   const tip = rec(await get(`repos/${repo}/commits/${encodeURIComponent(baseRef)}`));
   const baseTipAt = str(rec(rec(tip.commit).committer).date);
