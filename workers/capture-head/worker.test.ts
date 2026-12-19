@@ -136,6 +136,7 @@ test("capture-head: a fork PR without maintainer edits ESCALATES (can't push to 
   const out: Record<string, unknown> = { ...(await handler(job({ prKey: "o/r#1", repo: "o/r", prNumber: 1, captureRetryCapable: true }), {} as never)) };
   assertEquals(out.captureEscalate, true);
   assert.match(String(out.captureEscalateReason), /can't push to the contributor's fork/);
+  assert.match(String(out.captureEscalateReason), /enabled maintainer edits/, "read-only fork: enabling edits is the fix");
   assertEquals(out["io.nanobpm.agentTask.repository.url"], undefined, "no base-repo envelope for an unpushable fork");
 });
 
@@ -147,6 +148,10 @@ test("capture-head: a fork PR whose head is named like its base ESCALATES instea
   const out: Record<string, unknown> = { ...(await handler(job({ prKey: "o/r#1", repo: "o/r", prNumber: 1, captureRetryCapable: true }), {} as never)) };
   assertEquals(out.captureEscalate, true);
   assert.match(String(out.captureEscalateReason), /same name as its base branch/);
+  // Enabling edits can't change a branch name — resuming would re-raise the same escalation.
+  assert.doesNotMatch(String(out.captureEscalateReason), /maintainer edits/);
+  assert.match(String(out.captureEscalateReason), /topic branch/);
+  assert.match(String(out.captureEscalateReason), /new run/);
   assertEquals(out["io.nanobpm.agentTask.repository.url"], undefined);
 });
 

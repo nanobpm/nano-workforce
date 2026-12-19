@@ -153,7 +153,10 @@ export function makeHandler(deps: { readHead: HeadReader; readRefs?: PrRefsReade
           captureTransient: false,
           captureEscalate: true,
           captureRetryRound: 0,
-          captureEscalateReason: `Convergence paused: ${refusal}. Reply once the author has enabled maintainer edits to resume the loop.`,
+          captureEscalateReason:
+            cls.kind === "fork-readonly"
+              ? `Convergence paused: ${refusal}. Reply once the author has enabled maintainer edits to resume the loop.`
+              : `Convergence paused: ${refusal}. Resuming cannot fix a branch name and re-raises this escalation — once the author reopens the change from a topic branch on their fork, start a new run for that PR.`,
         };
       }
       throw new Error(`[capture-head] ${refusal}`);
