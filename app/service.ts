@@ -8802,6 +8802,10 @@ export async function pollDeliveryProposals(data: DataLayer) {
   }
 }
 
+/** Budget for the optional probe-number lookup in {@link readinessPreflightLabel}: well under the 15 s task
+ *  deadline, so a slow full-value read drops only the `probe #N` tag, never the known blocker. */
+export const PROBE_POSITION_LOOKUP_DEADLINE_MS = 3_000;
+
 /** The "waiting on …" clause for a parked feature-preflight `readiness-escalation-pf` task (issue #1350).
  *  Reads the probe that timed out from the task's own element-instance scope (`escalatedProbe`); when
  *  that can't be resolved, names the run's configured `readinessProbes` as configured prerequisites. A
@@ -8868,12 +8872,20 @@ export async function readinessPreflightLabel(
     // Only probes whose display omits their identity need it: http (origin only) and redacted targets.
     const kind = typeof probe === "object" && probe !== null ? String(Reflect.get(probe, "kind") ?? "").trim() : "";
     if (kind !== "http" && !(readinessWaitLabel([probe]) ?? "").includes("<redacted>")) return null;
+    // Bounded well inside the task's budget: a slow lookup omits the number rather than delaying the
+    // known blocker past the task deadline (the question must still name it).
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<null>((resolve) => {
+      timer = setTimeout(() => resolve(null), PROBE_POSITION_LOOKUP_DEADLINE_MS);
+    });
     try {
-      const configured = await configuredProbes();
+      const configured = await Promise.race([configuredProbes(), timeout]);
       const hits = configured?.index.get(JSON.stringify(probe)) ?? [];
       return hits.length === 1 ? (hits[0] ?? null) : null;
     } catch {
       return null;
+    } finally {
+      clearTimeout(timer);
     }
   };
   try {

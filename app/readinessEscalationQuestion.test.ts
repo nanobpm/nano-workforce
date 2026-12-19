@@ -234,3 +234,13 @@ test("readinessWaitLabel: a non-http URL target is never echoed (npm/capability/
   assert.equal(readinessWaitLabel([{ kind: "npm", target: "@scope/pkg@next" }]), "waiting on @scope/pkg@next");
   assert.equal(readinessWaitLabel([{ kind: "pr", target: "https://github.com/o/r/pull/7" }])?.startsWith("waiting on o/r#7"), true);
 });
+
+test("readinessWaitLabel: an issue URL shows as its canonical ref; a malformed parsed ref fails closed", () => {
+  assert.equal(readinessWaitLabel([{ kind: "issue", target: "https://github.com/o/r/issues/9" }])?.startsWith("waiting on o/r#9"), true);
+  for (const kind of ["pr", "issue", "epic"]) {
+    const l = readinessWaitLabel([{ kind, target: "tok:s3cr3t@x/r#5" }]) ?? "";
+    assert.equal(l.includes("s3cr3t"), false, `${kind}: ${l}`);
+  }
+  const u = readinessWaitLabel([{ kind: "issue", target: "https://github.com/tok:s3cr3t/r/issues/5" }]) ?? "";
+  assert.equal(u.includes("s3cr3t"), false, u);
+});

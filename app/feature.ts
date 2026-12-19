@@ -30,6 +30,7 @@ import { blockedOnOf, deriveEffectiveSettings, type EffectiveSettings } from "./
 import { freezeFollowUpPolicyOntoPr, recordPriorRunPr } from "./followUpPolicy.ts";
 import { coalesceTitle, fetchIssueLabels, fetchIssueTitle } from "./github.ts";
 import { activeStatusesFor, derivedTrackingTable } from "./instanceTracking.ts";
+import { parseIssue } from "./issueParse.ts";
 import { issueReadCommand } from "./operatorFeedback.ts";
 import { ESCALATION_SLA_TIMEOUT, normalizeBaseBranch, type ParsedIssue, renderBaseBranchBrief } from "./plan.ts";
 import { ISSUE_CONDITIONS, PR_CONDITIONS, parsePrTarget, type ReadinessProbe } from "./readiness.ts";
@@ -198,12 +199,19 @@ export function readinessWaitLabel(
  *  `owner/repo[@ref]` handle, an issue ref, or `github-releases:owner/repo` — passes. Anything else
  *  (any `//`, other `:` schemes, spaces) is `<redacted>` (fail closed). */
 const SAFE_PROBE_TOKEN = /^(?:github-releases:)?[A-Za-z0-9@._~#+-][A-Za-z0-9@._~#+/-]{0,199}$/;
+const SAFE_CANONICAL_REF = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9._-]{1,100}#\d{1,10}$/;
 function displaySafeProbeTarget(p: unknown, shown: string): string {
   if (shown === "<redacted>") return shown;
   const kind = typeof p === "object" && p !== null ? String(Reflect.get(p, "kind") ?? "").trim() : "";
   if (kind === "pr" || kind === "issue" || kind === "epic") {
-    const ref = parsePrTarget(shown);
-    if (ref) return `${ref.repo}#${ref.number}`;
+    // An issue probe accepts `/issues/N` URLs (parseIssue); pr/epic use the PR-target grammar. Either way
+    // the canonical ref is re-validated against the display allowlist: the parsers check structure, not
+    // the owner/repo characters, so a malformed ref fails closed rather than reaching the question.
+    const parsed = kind === "issue" ? parseIssue(shown) : parsePrTarget(shown);
+    if (parsed) {
+      const canonical = `${parsed.repo}#${parsed.number}`;
+      return SAFE_CANONICAL_REF.test(canonical) ? canonical : "<redacted>";
+    }
   }
   return SAFE_PROBE_TOKEN.test(shown) && !shown.includes("//") ? shown : "<redacted>";
 }

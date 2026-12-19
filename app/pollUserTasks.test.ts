@@ -2018,6 +2018,23 @@ test("readinessPreflightLabel: same-origin http escalations name each probe's co
   assertEquals(`${a}${b}`.includes("secret"), false);
 });
 
+test("readinessPreflightLabel: a hung probe-position lookup still names the known blocker, without a number", async (t) => {
+  const { readinessPreflightLabel } = await import("./service.ts");
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const probe = { kind: "http", target: "https://example.com/x", match: { status: 200 } };
+  const engine = {
+    searchVariables: async (q: { name: string }) => {
+      if (q.name === "escalatedProbe") return [{ name: "escalatedProbe", value: JSON.stringify(probe) }];
+      return new Promise<never>(() => {});
+    },
+    searchElementInstanceWaitStates: async () => [],
+  };
+  const pending = readinessPreflightLabel(engine as never, "9", "1", async () => undefined, { elementInstanceKey: "ei-a" });
+  for (let i = 0; i < 5; i++) await Promise.resolve();
+  t.mock.timers.tick(3_000);
+  assertEquals(await pending, "waiting on https://example.com (status 200)");
+});
+
 test("readinessPreflightLabel: a blank owning instance key does no lookup (never another run's probes)", async () => {
   const { readinessPreflightLabel } = await import("./service.ts");
   let calls = 0;
