@@ -683,7 +683,7 @@ test("PR #1330 — a cancel whose repo lock cannot be released is a 502, never a
   // biome-ignore lint/suspicious/noExplicitAny: test-only wrapping of the fake data layer.
   const data = app.data as any;
   // One lock row stays live no matter what the release does.
-  data.open = () => ({ query: async (sql: string) => (/"repo_locks" l WHERE/.test(sql) ? [{ run_key: "o/r#30" }] : []), exec: async () => ({ changed: 0 }) });
+  data.open = () => ({ query: async (sql: string) => (/"repo_locks" l WHERE/.test(sql) ? [{ run_key: "o/r#30", repo: "o/r" }] : []), exec: async () => ({ changed: 0 }) });
   const res = await call(app, { processInstanceKey: "1330" });
   assertEquals(res.status, 502);
   assertEquals(res.body.ok, false);
@@ -708,7 +708,7 @@ test("PR #1330 — a cancel RETRIED after a 502 lock failure re-attempts the rel
   let releaseWorks = false;
   let held = true;
   data.open = () => ({
-    query: async (sql: string) => (/"repo_locks" l WHERE/.test(sql) ? (held ? [{ run_key: "o/r#31" }] : []) : []),
+    query: async (sql: string) => (/"repo_locks" l WHERE/.test(sql) ? (held ? [{ run_key: "o/r#31", repo: "o/r" }] : []) : []),
     exec: async () => {
       if (releaseWorks) held = false;
       return { changed: releaseWorks ? 1 : 0 };

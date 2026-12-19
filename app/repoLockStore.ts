@@ -763,7 +763,17 @@ export async function parkPrRunSharedHold(
   const pr = parsePr(prKey);
   if (!pr) return "kept";
   const repo = normaliseRepo(pr.repo);
-  const tracked = await scanTrackedRuns(data, repo); // outside the mutex (issue #1338)
+  // Targeted eligibility check (issue #1364 review): the poller calls this every pass for every waiting
+  // PR, so only take the O(repository history) snapshot when there is a shared hold that parking could
+  // set aside — an already-parked (or exclusive / absent) hold never needs a regrant. The snapshot stays
+  // outside the mutex (issue #1338); the fenced UPDATE below stays authoritative.
+  const eligible = await data
+    .open()
+    .query<{ n: number }>(
+      `SELECT COUNT(*) AS "n" FROM "repo_locks" WHERE "repo" = ? COLLATE NOCASE AND ${PR_HOLD_KEYS} AND "mode" = 'shared' AND "state" IN ('held','queued')`,
+      [repo, prKey, prKey],
+    );
+  let tracked: TrackedRuns | null = Number(eligible[0]?.n ?? 0) > 0 ? await scanTrackedRuns(data, repo) : null;
   const home: ParkOutcome = await withKeyLock(lockKey(repo), async () => {
     const db = data.open();
     const cur = (await db.query<{ status: string; process_key: string | number | null }>(`SELECT "status", "process_key" FROM "pull_requests" WHERE "pr_key" = ?`, [prKey]))[0];
@@ -781,7 +791,11 @@ export async function parkPrRunSharedHold(
       `UPDATE "repo_locks" SET "state" = '${PARKED}', "granted_at" = NULL WHERE "repo" = ? COLLATE NOCASE AND ${PR_HOLD_KEYS} AND "mode" = 'shared' AND "state" IN ('held','queued')`,
       [repo, prKey, prKey],
     );
-    if (res.changed > 0) await regrant(data, engine, repo, now ?? new Date().toISOString(), tracked);
+    if (res.changed > 0) {
+      // A hold that became parkable after the eligibility check (rare race) still regrants correctly.
+      tracked ??= await scanTrackedRuns(data, repo);
+      await regrant(data, engine, repo, now ?? new Date().toISOString(), tracked);
+    }
     return res.changed > 0 ? "parked" : "kept";
   });
   return home;
