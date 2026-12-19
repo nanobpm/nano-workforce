@@ -30,7 +30,7 @@ function memData(): { data: DataLayer; rows: any[]; edges: any[]; pending: any[]
   const rows: any[] = [];
   // `pull_requests__tracking`: tracked PRs; B is in flight by default (queue pruning, #1496).
   const prs: any[] = [{ pr_key: "o/r#2", derived_status: "converging" }];
-  // `overlap_body_refresh`: the durable body-refresh queue seeded by migration 211 (#1496 review).
+  // `overlap_body_refresh`: the durable body-refresh queue seeded by migration 221 (#1496 review).
   const pending: any[] = [];
   // `pr_dependencies`: the projection only shows a row whose edge exists (#1134 review). Auto-derived
   // from each recorded `waits-on` row unless a test manages `edges` itself.
@@ -544,7 +544,7 @@ function stripRev(body: string | undefined): string {
   return (body ?? "").replace(/\n*<!-- nwf-overlap:rev \d+ -->/g, "");
 }
 
-test("retryStaleOverlapBodies: drains the migration-211 refresh queue once a body is re-rendered (#1496 review)", async () => {
+test("retryStaleOverlapBodies: drains the migration-221 refresh queue once a body is re-rendered (#1496 review)", async () => {
   const { data, pending } = memData();
   pending.push({ pr_key: B.prKey });
   const shown = renderOverlapSection("hello", [{ prKey: B.prKey, other: A.prKey, relation: "waits-on", files: ["x"] }]);

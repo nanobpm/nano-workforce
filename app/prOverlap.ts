@@ -1094,7 +1094,7 @@ export async function retryStaleOverlapBodies(
   deadlineMs: number = OVERLAP_IO_TIMEOUT_MS,
   retry: { attempts: number; baseDelayMs: number } = OVERLAP_BODY_RETRY,
 ): Promise<string[]> {
-  // Plus the durable queue seeded by migration 211 (#1496 review): PRs whose ordering section the
+  // Plus the durable queue seeded by migration 221 (#1496 review): PRs whose ordering section the
   // migration retired. Best-effort: an unreadable queue leaves it for the next pass.
   let pending: string[] = [];
   try {
@@ -1152,7 +1152,7 @@ async function dropOverlapBodyRefresh(data: DataLayer, k: string): Promise<void>
   }
 }
 
-/** Durable queue of PR bodies to re-render (migration 211, #1496): drained by {@link retryStaleOverlapBodies}. */
+/** Durable queue of PR bodies to re-render (migration 221, #1496): drained by {@link retryStaleOverlapBodies}. */
 export const OVERLAP_BODY_REFRESH_TABLE = "overlap_body_refresh";
 
 /** Lock key serialising one PR's overlap-section body refresh (issue #1232) — distinct from the
