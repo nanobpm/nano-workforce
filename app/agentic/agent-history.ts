@@ -187,6 +187,93 @@ export async function listAgentInstances(
   return { generatedAt: new Date().toISOString(), ...listEnvelope(instances) };
 }
 
+/** How long one engine agent-instance list is shared between callers (issue #1491). Every open
+ *  Cockpit tab polls the list every ~2 s, and each unfiltered page is ~100 items x ~20 KB; serving
+ *  every caller from one read per window bounds the gateway cost to one page per TTL, however many
+ *  tabs are open. */
+export const AGENT_INSTANCE_LIST_TTL_MS = 15_000;
+
+/** A per-reader, single-flight, TTL-bounded read cache: concurrent and repeated reads of the same
+ *  `key` on the same reader within `ttlMs` share ONE engine read. A failed read is not cached. */
+function sharedReads<T>(ttlMs: number, clock: () => number): (reader: AgentHistoryReader, key: string, read: () => Promise<T>) => Promise<T> {
+  // `at === null` marks a PENDING read: it is shared until it settles, however long it takes (a slow
+  // engine or a queued concurrency slot must never spawn a duplicate read). The TTL starts on success;
+  // a failure is evicted (#1499 review).
+  const caches = new WeakMap<AgentHistoryReader, Map<string, { at: number | null; value: Promise<T> }>>();
+  return (reader, key, read) => {
+    let cache = caches.get(reader);
+    if (cache === undefined) {
+      cache = new Map();
+      caches.set(reader, cache);
+    }
+    const now = clock();
+    const hit = cache.get(key);
+    if (hit && (hit.at === null || now - hit.at < ttlMs)) return hit.value;
+    for (const [k, v] of cache) if (v.at !== null && now - v.at >= ttlMs) cache.delete(k);
+    const value = read();
+    const entry: { at: number | null; value: Promise<T> } = { at: null, value };
+    cache.set(key, entry);
+    const own = cache;
+    value.then(
+      () => {
+        if (own.get(key) === entry) entry.at = clock();
+      },
+      () => {
+        if (own.get(key) === entry) own.delete(key);
+      },
+    );
+    return value;
+  };
+}
+
+/** A shared, single-flight, TTL-bounded {@link listAgentInstances}: concurrent and repeated calls with
+ *  the same reader and query within `ttlMs` share ONE engine read. A failed read is not cached. */
+export function cachedAgentInstanceLister(
+  ttlMs: number = AGENT_INSTANCE_LIST_TTL_MS,
+  clock: () => number = Date.now,
+): (reader: AgentHistoryReader, query?: AgentInstanceQuery) => Promise<WireAgentInstanceList> {
+  const shared = sharedReads<WireAgentInstanceList>(ttlMs, clock);
+  return (reader, query = {}) =>
+    shared(reader, JSON.stringify([query.processInstanceKey, query.rootProcessInstanceKey, query.status, query.elementId]), () =>
+      listAgentInstances(reader, query),
+    );
+}
+
+/** How long one agent instance's history read is shared between callers (issue #1491). */
+export const AGENT_HISTORY_READ_TTL_MS = 5_000;
+/** At most this many distinct history reads hit the engine at once (issue #1491); the rest queue. */
+export const AGENT_HISTORY_MAX_CONCURRENT_READS = 4;
+
+/** A shared {@link readAgentHistory}: identical reads within `ttlMs` share ONE engine read, and at most
+ *  `maxConcurrent` distinct reads are in flight against the engine at once, however many Cockpit tabs
+ *  poll. */
+export function cachedAgentHistoryReader(
+  ttlMs: number = AGENT_HISTORY_READ_TTL_MS,
+  maxConcurrent: number = AGENT_HISTORY_MAX_CONCURRENT_READS,
+  clock: () => number = Date.now,
+): (reader: AgentHistoryReader, agentInstanceKey: string, query?: AgentHistoryQuery) => Promise<WireAgentHistory> {
+  const shared = sharedReads<WireAgentHistory>(ttlMs, clock);
+  let active = 0;
+  const waiting: (() => void)[] = [];
+  const limited = async <T>(fn: () => Promise<T>): Promise<T> => {
+    // A queued waiter inherits the releasing read's slot directly (`active` is unchanged across the
+    // hand-off), so no read arriving in an intervening microtask can take it and exceed the cap.
+    if (active >= maxConcurrent) await new Promise<void>((resolve) => waiting.push(resolve));
+    else active += 1;
+    try {
+      return await fn();
+    } finally {
+      const next = waiting.shift();
+      if (next) next();
+      else active -= 1;
+    }
+  };
+  return (reader, agentInstanceKey, query = {}) =>
+    shared(reader, JSON.stringify([agentInstanceKey, query.role, query.loopIteration, query.elementInstanceKey]), () =>
+      limited(() => readAgentHistory(reader, agentInstanceKey, query)),
+    );
+}
+
 /**
  * Read one agent instance's durable conversation history (turns + per-turn metrics) from the engine,
  * projected onto the wire shape and sorted in conversational order — by `loopIteration`, then by the
@@ -208,10 +295,16 @@ export async function readAgentHistory(
     ...(present(query.elementInstanceKey) ? { elementInstanceKey: query.elementInstanceKey } : {}),
   };
 
-  const [rawRecords, summary] = await Promise.all([
+  // allSettled, not all: a rejection must not return (and so release a concurrency slot) while the
+  // sibling engine request is still outstanding (#1499 review).
+  const [recordsResult, summaryResult] = await Promise.allSettled([
     reader.searchAgentInstanceHistory(agentInstanceKey, filter),
     reader.getAgentInstance(agentInstanceKey),
   ]);
+  if (recordsResult.status === "rejected") throw recordsResult.reason;
+  if (summaryResult.status === "rejected") throw summaryResult.reason;
+  const rawRecords = recordsResult.value;
+  const summary = summaryResult.value;
   const records = rawRecords.map(toWireRecord).sort((a, b) => {
     if (a.loopIteration !== b.loopIteration) return a.loopIteration - b.loopIteration;
     return a.historyItemKey.localeCompare(b.historyItemKey);

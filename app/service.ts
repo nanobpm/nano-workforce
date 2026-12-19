@@ -23,7 +23,16 @@ import { completeEscalationAsHuman, completeEscalationAutoApplied, escalationFor
 import { currentClaimRegistry } from "./agentic/claim-registry.ts";
 import { currentPresenceRegistry } from "./agentic/families/presence.family.ts";
 import { AGENT_SLA_TIMEOUT, type ResolvedAgentSla } from "./agentSla.ts";
+import { githubAssessmentCarryReader, postAssessmentCarriedStrict } from "./assessmentCarry.ts";
 import { autoAcceptPolicyLockKey, clearFreshRunPolicies, defaultFollowUpStarter, pollAutoAcceptFollowUps, withKeyLock } from "./autoAccept.ts";
+import {
+  adoptsAutoResolveEscalations,
+  inheritExplicitAutoResolveEscalations,
+  promotesAutoResolveEscalationsSource,
+  readAutoResolveEscalationsSource,
+  recordAutoResolveEscalationsSource,
+  resolveAutoResolveEscalations,
+} from "./autoResolveEscalations.ts";
 import { maybeUpdateBehindBranch } from "./behindBaseRemedy.ts";
 import {
   CAPS_RESOLVED_MESSAGE,
@@ -87,6 +96,7 @@ import {
   fetchPrMeta,
   fetchPrReviews,
   fetchPrState,
+  fetchReviewThreads,
   githubRest,
   hasCopilotWorkStarted,
   hasPendingCopilotReviewer,
@@ -115,6 +125,7 @@ import { type IssueComment, listIssueComments, retryOutstandingIssuePrLinks } fr
 import { pollLineage } from "./lineage.ts";
 import { DEQUEUED_OUTCOME, hasOutstandingQueueEntry, type NativeArmProbe, outstandingQueueEntry, queueObservationGeneration, recordDequeued } from "./mergeAudit.ts";
 import { mergeGroupWaitReason, pendingSkewRoute, recordMergeGroupEviction, routedRow, skewRouteOverride } from "./mergeGroupSkew.ts";
+import { type RebaseReviewDecision, rebaseReviewDecision, recordRebaseDecision, reviewVerdictClean } from "./rebaseReviewCarry.ts";
 
 /** The GitHub-backed {@link NativeArmProbe} for `prKey` (issue #1140): asked before an expired native
  * merge reservation may be reclaimed. An unparseable key answers unknown (fail closed). */
@@ -1421,6 +1432,8 @@ export interface AdoptionSnapshot {
   /** `null` for a legacy row whose merge intent predates the projection. */
   autoMerge: boolean | null;
   autoResolveEscalations: boolean;
+  /** Provenance of {@link autoResolveEscalations} (issue #1357), when known. */
+  autoResolveEscalationsSource?: "explicit" | "default" | null;
   /** `null` only when {@link maxRoundsSource} is `"unknown"` (the engine read failed). */
   maxRounds: number | null;
   /** Where {@link maxRounds} came from: the row's explicit `max_rounds`, or — for a legacy row that
@@ -1474,7 +1487,7 @@ export async function submitPr(
   convergeOnly = false,
   rootRequestKey: string | null = null,
   humanApproval = false,
-  autoResolveEscalations = false,
+  autoResolveEscalations: boolean | undefined = undefined,
   autoMerge?: boolean,
   handoffFrom: string | null = null,
   headShaOverride: string | null = null,
@@ -1518,7 +1531,7 @@ async function submitPrCritical(
   convergeOnly = false,
   rootRequestKey: string | null = null,
   humanApproval = false,
-  autoResolveEscalations = false,
+  autoResolveEscalationsArg: boolean | undefined = undefined,
   autoMerge?: boolean,
   handoffFrom: string | null = null,
   headShaOverride: string | null = null,
@@ -1547,6 +1560,23 @@ async function submitPrCritical(
     : null;
   const table = prs(data);
   const existing = await table.get(parsed.prKey);
+  // Escalation-steward opt-in resolved against the project default (issue #1357); a retry/reopen of a
+  // known PR inherits its RECORDED explicit choice when this request omits the field (PR #1371 review).
+  const priorAutoResolve = existing
+    ? { flag: existing.auto_resolve_escalations, source: await readAutoResolveEscalationsSource(data, `pr:${parsed.prKey}`) }
+    : null;
+  // An INTERNAL hand-off/recovery (`handoffFrom` set — the merge→convergence reconverge channel) forwards
+  // the row's stored flag as a plain boolean; that is an inherited value, not an operator override, so
+  // it must preserve BOTH the stored value and its recorded source (PR #1371 review) — otherwise a
+  // `0/default` PR is relabelled `0/explicit` and a later omitted-field submit can't adopt an enabled
+  // project default. The keyless POLLER recovery (`PERSISTED_MAX_ROUNDS`, null `handoffFrom`) is the
+  // same continuation class — mirror the `isContinuation` predicate used for SLA/merge-policy.
+  const isAutoResolveContinuation = handoffFrom != null || maxRoundsArg === PERSISTED_MAX_ROUNDS;
+  const autoResolve =
+    isAutoResolveContinuation && priorAutoResolve !== null
+      ? { value: priorAutoResolve.flag === 1, source: priorAutoResolve.source }
+      : inheritExplicitAutoResolveEscalations(resolveAutoResolveEscalations(autoResolveEscalationsArg), priorAutoResolve);
+  const autoResolveEscalations = autoResolve.value;
   // Resolve a `persisted` budget under the lock, from the row as it is NOW (issue #1088 review).
   const maxRounds = maxRoundsArg === PERSISTED_MAX_ROUNDS ? persistedMaxRounds(existing) : maxRoundsArg;
   // ADR-0065: classify "already running" on the DERIVED terminal edge, not the base transient. A
@@ -1761,8 +1791,20 @@ async function submitPrCritical(
     const depsBefore = new Set(
       (await deps(data).find({ pr_key: parsed.prKey })).map((d) => d.depends_on_key).filter((k): k is string => typeof k === "string"),
     );
-    if (autoResolveEscalations && existing.auto_resolve_escalations !== 1) {
+    // Adoption resolves exactly like a fresh submit (issue #1357): the shared rule, default included.
+    const liveAutoResolve = {
+      flag: existing.auto_resolve_escalations,
+      source: await readAutoResolveEscalationsSource(data, `pr:${parsed.prKey}`),
+    };
+    const autoResolveEscalationsAdopted = adoptsAutoResolveEscalations(autoResolve, liveAutoResolve);
+    if (!autoResolveEscalationsAdopted && promotesAutoResolveEscalationsSource(autoResolve, liveAutoResolve)) {
+      // Same-value explicit request (PR #1371 review): record `explicit` provenance even though the flag
+      // is unchanged, so a later restart/retry with a changed default cannot override this choice.
+      await recordAutoResolveEscalationsSource(data, `pr:${parsed.prKey}`, "explicit");
+    }
+    if (autoResolveEscalationsAdopted) {
       await table.update(parsed.prKey, { auto_resolve_escalations: 1 });
+      await recordAutoResolveEscalationsSource(data, `pr:${parsed.prKey}`, autoResolve.source);
     }
     // Adoption reconciliation (issue #1007 review, F2): an adopted live loop must take on THIS caller's
     // merge policy, lineage root, and dependencies — not silently keep whatever an earlier submit set.
@@ -1811,18 +1853,22 @@ async function submitPrCritical(
       }
       if (!withdrawing) await reconcileMergeIntent();
     }
+    // The ACTUAL adoption outcome (PR #1371 review): report a default-derived opt-in, not the raw request.
     const after = await table.get(parsed.prKey);
     const depsAfter = (await deps(data).find({ pr_key: parsed.prKey }))
       .map((d) => d.depends_on_key)
       .filter((k): k is string => typeof k === "string");
     const adoption: AdoptionReport = {
       before: adoptBefore,
-      after: withLegacy(adoptionSnapshotOf(after ?? existing)),
+      after: {
+        ...withLegacy(adoptionSnapshotOf(after ?? existing)),
+        autoResolveEscalationsSource: await readAutoResolveEscalationsSource(data, `pr:${parsed.prKey}`),
+      },
       dependsOnBefore: [...depsBefore].sort(),
       dependsOnAfter: [...new Set(depsAfter)].sort(),
       dependsOnDiscarded: discarded,
     };
-    return { prKey: parsed.prKey, alreadyRunning: true, processKey: (after ?? existing).process_key ?? existing.process_key, adoption };
+    return { prKey: parsed.prKey, alreadyRunning: true, processKey: (after ?? existing).process_key ?? existing.process_key, adoption, ...(autoResolveEscalationsAdopted ? { autoResolveEscalationsAdopted: true } : {}) };
   }
 
   // Best-effort GitHub read: the title labels the row and the body may carry `Depends-on:` refs.
@@ -1922,6 +1968,7 @@ async function submitPrCritical(
       created_at: ts,
       updated_at: ts,
     });
+    await recordAutoResolveEscalationsSource(data, `pr:${parsed.prKey}`, autoResolve.source);
   }
   // Automatic overlap detection (issue #1134, always on): serialise this PR behind (or ahead of) any
   // in-flight PR in the same repo that changes the same files, and make the overlap visible. Runs
@@ -2014,6 +2061,7 @@ async function submitPrCritical(
     // `pull_requests` row (the durable source the steward's eligibility reads), so a clobbered
     // variable can never silently opt a PR in or out (#887/#888).
     autoResolveEscalations,
+    autoResolveEscalationsSource: autoResolve.source,
     // Cooperative abandon check (#76): the capability URL + the abort brief appended to the
     // review-round agent's prompt, so it can stop before pushing if the run is cancelled.
     abandonUrl: abUrl,
@@ -2150,6 +2198,7 @@ async function submitPrCritical(
         updated_at: ts,
       });
       reopened = true;
+      await recordAutoResolveEscalationsSource(data, `pr:${parsed.prKey}`, autoResolve.source);
       // Issue #1222: a fresh loop on a PR recorded `merged` resets the terminal row. The reopen above
       // cleared `merged_at`, but a `merges` `merged` audit row would still pin `derived_status = merged`
       // (landed wins) for the whole live run, so retract it when GitHub confirms the PR is still open.
@@ -2682,6 +2731,15 @@ export function workforceOwnedProcessKeys(data: DataLayer): string[] {
 }
 
 /** Issue #1344: the PRs this pass's stages will read — every PR row on an active status. */
+/** Issue #1421: the PRs a review-only sweep needs — exactly the `waiting_review` rows pollReviews visits. */
+export function reviewWaiterRefs(data: DataLayer): { repo: string; number: number }[] {
+  const rows = data.source().db.all<{ pr_key: string }>("SELECT pr_key FROM pull_requests WHERE status = 'waiting_review'");
+  return rows.flatMap((r) => {
+    const p = parsePr(r.pr_key);
+    return p ? [{ repo: p.repo, number: p.number }] : [];
+  });
+}
+
 export function trackedPrRefs(data: DataLayer): { repo: string; number: number }[] {
   return data.source().db.all<{ repo: string; number: number }>(
     `SELECT DISTINCT repo, number FROM pull_requests WHERE status IN (${PR_ACTIVE_STATUSES.map(() => "?").join(",")})`,
@@ -4418,13 +4476,29 @@ async function headReviewState(
   repo: string,
   number: number,
   token: string,
-): Promise<{ kind: "stale"; head: string } | { kind: "current" } | { kind: "unknown" }> {
+): Promise<
+  | { kind: "stale"; head: string; scoped?: Extract<RebaseReviewDecision, { kind: "scoped" }> }
+  | { kind: "current" }
+  | { kind: "carried" }
+  | { kind: "unknown" }
+> {
   const [review, head] = await Promise.all([
     fetchLatestCopilotReview(repo, number, token).catch(() => null),
     readCurrentHead(repo, number, token).catch(() => null),
   ]);
   if (review === null || !head) return { kind: "unknown" };
-  return isReviewMissingOrStale(review.commitId, head) ? { kind: "stale", head } : { kind: "current" };
+  if (!isReviewMissingOrStale(review.commitId, head)) return { kind: "current" };
+  // Issue #1497 / PR #1502 review: a head moved only by a clean rebase keeps its converged verdict, so
+  // asking for a fresh review here would start the very round the carry avoids. The SAME canonical
+  // decision `pr.merge` applies (CI-green is still re-verified there at land time); any doubt asks.
+  const decision = await rebaseReviewDecision({
+    reviewedHead: review.commitId,
+    head,
+    reviewClean: await reviewVerdictClean(review.body, () => fetchReviewThreads(repo, number, token)),
+    reader: githubAssessmentCarryReader(repo, number, token),
+  }).catch((): RebaseReviewDecision => ({ kind: "none" }));
+  if (decision.kind === "carried") return { kind: "carried" };
+  return decision.kind === "scoped" ? { kind: "stale", head, scoped: decision } : { kind: "stale", head };
 }
 
 /** Issue #1043: how long a poller-issued (or adopted) request may go without Copilot STARTING it
@@ -4461,7 +4535,7 @@ export async function ensureHeadReviewRequested(
 ): Promise<"none" | "adopted" | "requested" | "retried" | "unavailable" | "skipped" | "ended"> {
   const audit = data.table("merges", "id");
   const state = await headReviewState(repo, number, token);
-  if (state.kind === "unknown") return "none";
+  if (state.kind === "unknown" || state.kind === "carried") return "none";
   if (state.kind === "current") {
     const rows = (await audit.find({ pr_key: prKey })).map((r) => ({
       id: typeof r.id === "number" ? r.id : null,
@@ -4478,6 +4552,20 @@ export async function ensureHeadReviewRequested(
     return "ended";
   }
   const head = state.head;
+  // PR #1502 review: a hand-resolved rebase's `scoped` decision is recorded (audit row + conflict-file /
+  // range-diff timeline comment) BEFORE the review is asked for, through THE one shared recorder
+  // `pr.merge` uses — otherwise a review that lands before CI goes green makes the head review-current
+  // and `pr.merge` never records it. An unrecorded decision defers the ask to the next pass.
+  if (state.scoped) {
+    const recorded = await recordRebaseDecision(prKey, state.scoped, {
+      audit,
+      listComments: async () => (await listIssueComments(repo, number, token))?.map((c) => c.body) ?? null,
+      post: (body) => postAssessmentCarriedStrict(repo, number, body, token),
+      now: new Date(nowMs).toISOString(),
+      log: (msg) => console.warn(`[poll] ${msg}`),
+    });
+    if (!recorded) return "skipped";
+  }
   const marker = reviewHeadToken(head);
   // An `unavailable` ask (Copilot not assignable) is recorded under a NON-wait outcome: no review
   // was requested and none can arrive, so it must not open a /status `waiting_review` wait.
@@ -9228,7 +9316,8 @@ export async function adoptUnmanagedPr(
     if (await adoptionSettled(row, confirm)) return { prKey: parsed.prKey, alreadyRunning: true as const };
     // Reaching here with a `merged` row means GitHub confirmed it NOT merged: reconcile the audit too.
     if (row?.derived_status === "merged") await retireContradictedMergeAudit(data, parsed.prKey);
-    const r = await submitPr(data, engine, parsed, [], MAX_ROUNDS, false, null, false, false, autoMerge, null, null, null, null, false, !automatic);
+    // `undefined` (not `false`): a fresh adoption inherits the project default (PR #1371 review).
+    const r = await submitPr(data, engine, parsed, [], MAX_ROUNDS, false, null, false, undefined, autoMerge, null, null, null, null, false, !automatic);
     if (!("alreadyRunning" in r && r.alreadyRunning === true)) await clearFreshRunPolicies(data, parsed.prKey);
     return r;
   });
@@ -9365,7 +9454,7 @@ export async function pollOnce(
   engine: EngineClient,
   token: string,
   engineRest?: EngineRest,
-  opts: { github?: boolean } = {},
+  opts: { github?: boolean; reviews?: boolean } = {},
 ) {
   // Issue #1344: the whole pass reuses the snapshots its prefetch validated (pass-scoped lifetime).
   return runInPollPass(() => pollOncePass(data, engine, token, engineRest, opts));
@@ -9376,11 +9465,22 @@ async function pollOncePass(
   engine: EngineClient,
   token: string,
   engineRest: EngineRest | undefined,
-  opts: { github?: boolean },
+  opts: { github?: boolean; reviews?: boolean },
 ) {
   // `github: false` skips the GitHub-consuming stages (quota-paced by the caller, issue #1183) while
   // the local/engine reconciliation stages still run on the base cadence.
   const github = opts.github !== false;
+  // Issue #1421: a quota-paced tick (`github: false`) still runs the review sweep when the caller
+  // grants it from the reserved review budget, so pacing never delays detecting a newly parked PR.
+  // Only PRs waiting on a review are fingerprinted (pollReviews visits nothing else), without
+  // evicting the other cached snapshots; with no waiter the sweep spends nothing.
+  if (!github && opts.reviews === true) {
+    const waiters = reviewWaiterRefs(data);
+    if (waiters.length > 0) {
+      await prefetchPrSnapshots(waiters, token, { retain: false });
+      await withGithubStage("reviews", () => pollReviews(data, engine, token));
+    }
+  }
   if (github) {
     // Issue #1344: build this pass's PR snapshot set ONCE (batched fingerprint + changed-only full
     // reads); every stage's `fetchPrState` then reads it instead of re-querying GitHub per stage.

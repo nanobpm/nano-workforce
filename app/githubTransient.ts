@@ -461,15 +461,33 @@ export function reviewPassAllowed(baseMs: number, qs: GithubQuota[] = githubQuot
 /** When the next GitHub-consuming poll pass may run (null = now). Local/engine reconciliation keeps
  * the base cadence; only GitHub stages wait for the quota deadline (issue #1183 review). */
 let nextGithubPassAt: number | null = null;
+/** Per consumed pool at schedule time: its window reset and its OWN paced full-pass deadline. Once a
+ * pool's window rolls over, the pacing computed for its old window is stale and the refilled window
+ * belongs to the full pass FIRST (issue #1421): otherwise a review-only sweep between the reset and the
+ * `reset + 5s` deadline could spend the headroom a clamped full-pass cost needs and starve it. But a
+ * rollover of one pool must NOT bypass the pacing of pools that have not reset (e.g. a search reset
+ * every minute must not let full passes drain core early), so each unreset pool keeps its deadline. */
+let scheduledPools: { resetAt: number; deadline: number }[] = [];
 
-/** True when the quota-paced GitHub stages are due this pass. */
+/** True when the quota-paced GitHub stages are due this pass: the paced deadline has passed, or a
+ * quota window has rolled over since the pass was scheduled AND every pool that has not rolled over
+ * has reached its own paced deadline (full-pass priority on a new window, without pacing bypass). */
 export function githubPassDue(now: Date = new Date()): boolean {
-  return nextGithubPassAt === null || now.getTime() >= nextGithubPassAt;
+  if (nextGithubPassAt === null || now.getTime() >= nextGithubPassAt) return true;
+  const t = now.getTime();
+  if (!scheduledPools.some((p) => t >= p.resetAt)) return false;
+  return scheduledPools.every((p) => t >= p.resetAt || t >= p.deadline);
 }
 
 /** Defer the next GitHub-consuming pass by `delayMs` from `now`. */
 export function scheduleNextGithubPass(delayMs: number, now: Date = new Date()): void {
   nextGithubPassAt = now.getTime() + Math.max(0, delayMs);
+  scheduledPools = [];
+  for (const q of pools.values()) {
+    if (!q.consumed || q.resetAt === null || q.resetAt.getTime() <= now.getTime()) continue;
+    const own = fullPassDelayForQuotas(0, [q], now);
+    scheduledPools.push({ resetAt: q.resetAt.getTime(), deadline: Math.min(nextGithubPassAt, now.getTime() + own) });
+  }
 }
 
 interface CachedGet {
@@ -489,6 +507,9 @@ export function resetGithubBudgetForTests(): void {
   reviewPassStart = null;
   reviewPassOverlapped = false;
   nextGithubPassAt = null;
+  scheduledPools = [];
+  lastReviewSweepAt = null;
+  fullPassDeferredSince = null;
   etagCache.clear();
 }
 
@@ -646,4 +667,94 @@ export async function githubFetch(url: string, opts: GithubFetchInit, fetchImpl:
     return new Response(body, { status: r.status, statusText: r.statusText, headers: r.headers });
   }
   return r;
+}
+
+/** Issue #1421: the quota slice reserved for review sweeps. Full GitHub passes are paced against
+ * `remaining - reserve`, so a pool a full pass can no longer fund still funds the cheap review sweep
+ * that detects newly parked PRs / landed reviews — quota pacing never suppresses review detection. */
+export function reviewSweepReserve(q: Pick<GithubQuota, "limit"> & { resource?: string }): number {
+  // Only the pools the review sweep actually spends from (`core`/`graphql`) carry a reserve: a
+  // reserve on e.g. `search` (limit 30) would exceed the whole pool and starve full passes forever.
+  if (q.resource !== undefined && !POLLING_POOLS.has(q.resource)) return 0;
+  return Math.max(REVIEW_SWEEP_MIN_RESERVE, Math.ceil((q.limit ?? 5000) * REVIEW_SWEEP_RESERVE_FRACTION));
+}
+export const REVIEW_SWEEP_RESERVE_FRACTION = 0.05;
+export const REVIEW_SWEEP_MIN_RESERVE = 50;
+
+/** The full-pass poll delay with the review-sweep reserve carved out of every pool (issue #1421). */
+export function fullPassDelayForQuotas(baseMs: number, qs: GithubQuota[], now: Date = new Date()): number {
+  const carved = qs.map((q) =>
+    q.remaining === null
+      ? q
+      : { ...q, remaining: Math.max(0, q.remaining - reviewSweepReserve(q)), passCost: fundablePassCost(q) },
+  );
+  return pollDelayForQuotas(baseMs, carved, now);
+}
+
+/** The measured pass cost clamped to the most a full window can ever fund above the reserve
+ * (`limit - reserve`). A cost measured above that (e.g. 4,800 against a 5,000 pool with a 250
+ * reserve) would otherwise fail admission even right after a refill and, since no pass runs, never
+ * be remeasured — wedging full passes forever. Clamped, a full window always admits one pass. */
+export function fundablePassCost(q: GithubQuota): number | null {
+  if (q.passCost === null) return null;
+  const cap = Math.max(1, (q.limit ?? 5000) - reviewSweepReserve(q));
+  return Math.min(q.passCost, cap);
+}
+
+let lastReviewSweepAt: number | null = null;
+
+/** True when a review-only sweep should run on a tick where the full GitHub pass is NOT due (issue
+ * #1421): at most once per `minIntervalMs`, and only while no consumed pool is actually exhausted in
+ * its current window (the reserve is spendable; an empty pool is not). */
+export function reviewSweepDue(qs: GithubQuota[], minIntervalMs: number, now: Date = new Date()): boolean {
+  if (lastReviewSweepAt !== null && now.getTime() - lastReviewSweepAt < minIntervalMs) return false;
+  return !qs.some(
+    (q) => q.consumed && q.remaining !== null && q.remaining <= 0 && q.resetAt !== null && q.resetAt.getTime() > now.getTime(),
+  );
+}
+
+/** Record that a review sweep (full or review-only) ran at `now`. */
+export function markReviewSweep(now: Date = new Date()): void {
+  lastReviewSweepAt = now.getTime();
+}
+
+/** Issue #1421: whether the CURRENT quota can fund a full pass without dipping into the review-sweep
+ * reserve. A due full pass is deferred while any consumed pool, in its live window, has no headroom
+ * above the reserve to cover the measured pass cost (review-only sweeps may have drained it since
+ * the pass was scheduled). Before a cost is measured, any headroom above the reserve admits. */
+export function fullPassFundable(qs: GithubQuota[], now: Date = new Date()): boolean {
+  return !qs.some(
+    (q) =>
+      q.consumed &&
+      q.remaining !== null &&
+      q.remaining - reviewSweepReserve(q) < Math.max(1, fundablePassCost(q) ?? 0) &&
+      q.resetAt !== null &&
+      q.resetAt.getTime() > now.getTime(),
+  );
+}
+
+/** Upper bound on how long a due full pass may be deferred for lack of measured-cost headroom: one
+ * full quota window. Beyond it the pass is admitted on any live headroom so its cost is REMEASURED. */
+export const FULL_PASS_MAX_DEFERRAL_MS = 3_600_000;
+let fullPassDeferredSince: number | null = null;
+
+/** Issue #1421: the poll loop's full-pass admission. `fullPassFundable` alone can starve forever when
+ * independently-resetting pools (`core`/`graphql`) refill at offset times: each refill is spent by the
+ * other pool's review sweeps before both are simultaneously full, so a large measured cost is never
+ * admitted — and, since no pass runs, never remeasured. Bounded: once a due pass has been deferred
+ * for `FULL_PASS_MAX_DEFERRAL_MS`, it is admitted whenever no consumed pool is exhausted in its live
+ * window, and that pass remeasures the cost. Call once per tick on which the full pass is due. */
+export function admitFullPass(qs: GithubQuota[], now: Date = new Date()): boolean {
+  if (fullPassFundable(qs, now)) {
+    fullPassDeferredSince = null;
+    return true;
+  }
+  if (fullPassDeferredSince === null) fullPassDeferredSince = now.getTime();
+  if (now.getTime() - fullPassDeferredSince < FULL_PASS_MAX_DEFERRAL_MS) return false;
+  const exhausted = qs.some(
+    (q) => q.consumed && q.remaining !== null && q.remaining <= 0 && q.resetAt !== null && q.resetAt.getTime() > now.getTime(),
+  );
+  if (exhausted) return false;
+  fullPassDeferredSince = null;
+  return true;
 }
