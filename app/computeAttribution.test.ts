@@ -68,6 +68,14 @@ function unit(db: SqliteDb, id: string, kind: string, opts: { process?: string; 
   );
 }
 
+/** Record an engine lifecycle state in urban's canonical instance-state sidecar. */
+function engine(db: SqliteDb, processKey: string, state: "ACTIVE" | "COMPLETED" | "TERMINATED", at: string): void {
+  db.run(
+    "CREATE TABLE IF NOT EXISTS _urban_instance_state (process_instance_key TEXT NOT NULL PRIMARY KEY, state TEXT NOT NULL, waiting_on_human INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL)",
+  );
+  db.run("INSERT OR REPLACE INTO _urban_instance_state (process_instance_key, state, updated_at) VALUES (?, ?, ?)", [processKey, state, at]);
+}
+
 function pr(db: SqliteDb, key: string, opts: { process?: string; status?: string; merged?: string } = {}): void {
   db.run(
     "INSERT INTO pull_requests (pr_key, repo, number, url, status, process_key, merged_at, created_at, updated_at) VALUES (?, 'o/r', 1, 'https://example.com/pr', ?, ?, ?, '2026-12-19T00:00:00.000Z', '2026-12-19T00:00:00.000Z')",
@@ -81,6 +89,10 @@ test("computeStage: separate from purpose, derived from the process definition a
   assertEquals(computeStage("merge-loop", "fixci_cell"), "fix-ci");
   assertEquals(computeStage("merge-loop", "be_rebase"), "rebase");
   assertEquals(computeStage("merge-loop", "trial"), "merge");
+  // An explicit merge task is merge work even inside a non-merge process (plan-fanout's trial-merge).
+  assertEquals(computeStage("plan-fanout", "trial-merge"), "merge");
+  assertEquals(computeStage("feature", "merge_pr"), "merge");
+  assertEquals(computeStage("plan-fanout", "plan"), "plan");
   assertEquals(computeStage(null, null), "unknown");
   assertEquals(computeStage("dg-7f722f9dca6e", "n6_task"), "other");
   assertEquals(parseComputeRange(undefined), "7d");
@@ -156,18 +168,39 @@ test("missing linkage is unattributed, and unmeasured is unknown — not zero", 
   assertEquals(computeDeliveryReport(db, "feature:missing"), null);
 });
 
-test("review rounds are attributed by the round's process instance and time window", () => {
+test("rounds persist at their end: commands before persistence keep their round, later ones are unknown", () => {
   const db = freshDb();
-  pr(db, "o/r#5", { process: "C5" });
+  pr(db, "o/r#15", { process: "C15" });
+  // persist-round writes started_at = ended_at = persistence time, at the END of each round.
   db.run(
-    "INSERT INTO rounds (pr_key, round_no, started_at, ended_at, process_instance_key) VALUES ('o/r#5', 1, '2026-12-20T09:00:00.000Z', '2026-12-20T09:30:00.000Z', 'C5'), ('o/r#5', 2, '2026-12-20T09:31:00.000Z', NULL, 'C5')",
+    "INSERT INTO rounds (pr_key, round_no, started_at, ended_at, process_instance_key) VALUES ('o/r#15', 1, '2026-12-20T09:30:00.000Z', '2026-12-20T09:30:00.000Z', 'C15'), ('o/r#15', 2, '2026-12-20T10:30:00.000Z', '2026-12-20T10:30:00.000Z', 'C15')",
   );
-  exec(db, { pi: "C5", root: "C5", def: "convergence-loop", element: "review", activation: "R1", cpu: 3, at: "2026-12-20T09:10:00.000Z" });
-  exec(db, { pi: "C5", root: "C5", def: "convergence-loop", element: "review", activation: "R2", cpu: 4, at: "2026-12-20T10:00:00.000Z" });
-  const r = computeDeliveryReport(db, "pr:o/r#5");
+  exec(db, { pi: "C15", root: "C15", def: "convergence-loop", element: "review", activation: "R1", cpu: 3, at: "2026-12-20T09:10:00.000Z" });
+  exec(db, { pi: "C15", root: "C15", def: "convergence-loop", element: "review", activation: "R2", cpu: 4, at: "2026-12-20T10:10:00.000Z" });
+  exec(db, { pi: "C15", root: "C15", def: "convergence-loop", element: "review", activation: "R3", cpu: 5, at: "2026-12-20T11:10:00.000Z" });
+  const r = computeDeliveryReport(db, "pr:o/r#15");
   assert(r);
-  assertEquals(r.kind, "pr");
-  assertEquals(Object.fromEntries(r.byRound.map((b) => [b.key, b.cpuUs])), { "o/r#5 round 1": 3, "o/r#5 round 2": 4 });
+  assertEquals(Object.fromEntries(r.byRound.map((b) => [b.key, b.cpuUs])), { "o/r#15 round 1": 3, "o/r#15 round 2": 4, "o/r#15 round unknown": 5 });
+});
+
+test("engine termination completes a delivery; cohorts use the terminal transition, not updated_at", () => {
+  const db = freshDb();
+  // Terminated out-of-band while its base status still reads running: completed (cancelled).
+  unit(db, "feature:o/r#20", "feature", { process: "F20", status: "running" });
+  engine(db, "F20", "TERMINATED", "2026-12-19T00:00:00.000Z");
+  // Finished a month ago, dismissed today (updated_at bumped): NOT in this week's cohort.
+  unit(db, "feature:o/r#21", "feature", { process: "F21", status: "done", updated: "2026-12-20T11:00:00.000Z" });
+  engine(db, "F21", "COMPLETED", "2026-11-15T00:00:00.000Z");
+  // Closed / failed PRs and a terminated PR loop are completed too.
+  pr(db, "o/r#22", { process: "C22", status: "closed" });
+  pr(db, "o/r#23", { process: "C23", status: "failed" });
+  pr(db, "o/r#24", { process: "C24", status: "converging" });
+  engine(db, "C24", "TERMINATED", "2026-12-19T00:00:00.000Z");
+  for (const pi of ["F20", "F21", "C22", "C23", "C24"]) exec(db, { pi, root: pi, cpu: 1 });
+  const r = computeDeliveriesReport(db, { since: "7d", nowMs: NOW });
+  const state = Object.fromEntries(r.deliveries.map((d) => [d.deliveryId, d.state]));
+  assertEquals(state, { "feature:o/r#20": "completed", "feature:o/r#21": "completed", "pr:o/r#22": "completed", "pr:o/r#23": "completed", "pr:o/r#24": "completed" });
+  assertEquals(r.perCompletedFeature.completed, 1);
 });
 
 test("in-flight vs completed, and cohorts with explicit denominators and windows", () => {
@@ -176,6 +209,9 @@ test("in-flight vs completed, and cohorts with explicit denominators and windows
   unit(db, "feature:o/r#7", "feature", { process: "F7", status: "done", updated: "2026-12-19T00:00:00.000Z" });
   unit(db, "feature:o/r#8", "feature", { process: "F8", status: "running" });
   unit(db, "feature:o/r#9", "feature", { process: "F9", status: "done", updated: "2026-10-01T00:00:00.000Z" });
+  engine(db, "F6", "COMPLETED", "2026-12-19T00:00:00.000Z");
+  engine(db, "F7", "COMPLETED", "2026-12-19T00:00:00.000Z");
+  engine(db, "F9", "COMPLETED", "2026-10-01T00:00:00.000Z");
   pr(db, "o/r#60", { process: "C60", status: "merged", merged: "2026-12-19T00:00:00.000Z" });
   pr(db, "o/r#61", { status: "merged", merged: "2026-12-19T00:00:00.000Z" });
   exec(db, { pi: "F6", root: "F6", cpu: 100 });

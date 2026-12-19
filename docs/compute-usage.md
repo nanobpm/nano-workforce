@@ -127,8 +127,9 @@ all call it.
 `root_process_instance_key`, is looked up in `delivery_units.process_key` (a plan-task lifts to its
 parent epic, so nested processes roll up), then in `pull_requests.process_key` and
 `rounds.process_instance_key`. A PR that a delivery unit carries (`pr_key`) rolls up to that unit;
-otherwise the delivery is `pr:<owner/repo#N>`. The round is the `rounds` row of that process instance
-whose time window holds the execution. The host comes from `agentic_correlation` by `job_key`. The
+otherwise the delivery is `pr:<owner/repo#N>`. Rounds are persisted at their end, so an execution
+belongs to the first round of its process instance whose end is at or after it; one after the last
+persisted round (a round still running, or post-loop work) is reported as `round unknown`. The host comes from `agentic_correlation` by `job_key`. The
 model is not recorded by any existing identifier, so it is reported as `null` (unknown).
 
 **Rules.**
@@ -142,9 +143,13 @@ model is not recorded by any existing identifier, so it is reported as `null` (u
   coverage: measured vs unmeasured executions by reason.
 - Superseded (DISCARDED) and in-flight (PENDING) attempts count. The split is reported by attempt
   status.
-- A delivery is `completed` when its unit status is terminal (or the PR is merged, converged or
-  abandoned), otherwise `in_flight`.
+- A delivery is `completed` when its unit status is in the canonical terminal set (a PR: merged,
+  converged, abandoned, closed or failed, or `merged_at` set), or when its engine instance was
+  terminated (cancelled); otherwise `in_flight`.
 - **Cohorts.** CPU per merged PR covers PRs whose `merged_at` falls in the window. CPU per completed
-  feature covers non-plan-task delivery units that reached a terminal status in the window (by
-  `updated_at`). Each cohort reports `completed` (the population), `withExecutions`, `measured` (the
+  feature covers non-plan-task delivery units that completed in the window, timed by the engine's
+  terminal transition (`_urban_instance_state`, else `engine_completed_at`) — never `updated_at`,
+  which later edits such as a dismissal bump. A unit with no known completion time joins no cohort.
+- An explicit merge task (an element named `…merge…`, e.g. `trial-merge`) is the `merge` stage in
+  any process. Each cohort reports `completed` (the population), `withExecutions`, `measured` (the
   denominator of `cpuUsPer`), the total and its coverage.
