@@ -442,7 +442,10 @@ function parseMatch(raw: Record<string, unknown>): ProbeMatch {
     prState: parsePrCondition(raw.prState),
     epicState: parseEpicCondition(raw.epicState),
     issueState: parseIssueCondition(raw.issueState),
-    includePrereleases: raw.includePrereleases === true || str(raw.includePrereleases).trim().toLowerCase() === "true" ? true : undefined,
+    // Only an actual boolean `true` or string "true" opts in — a malformed value (e.g. `[true]`) fails
+    // closed, mirroring the compiler's `includePrereleasesEnabled` identity normalisation.
+    includePrereleases:
+      raw.includePrereleases === true || (typeof raw.includePrereleases === "string" && raw.includePrereleases.trim().toLowerCase() === "true") ? true : undefined,
   };
 }
 
@@ -668,7 +671,9 @@ const VERSION_CORE = /^\d+(\.\d+)*$/;
 const PRERELEASE_ID = "(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*)";
 /** Digit-only prerelease identifiers must not carry leading zeros (SemVer §9); build identifiers may. */
 const VERSION_WITH_PRERELEASE = new RegExp(
-  `^\\d+(\\.\\d+)*(-${PRERELEASE_ID}(\\.${PRERELEASE_ID})*)?(\\+[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?$`,
+  // A prerelease suffix requires a canonical SemVer `major.minor.patch` core (no leading zeros, exactly
+  // three parts); without one the legacy numeric-dotted stable grammar is preserved.
+  `^(?:\\d+(\\.\\d+)*|(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)-${PRERELEASE_ID}(\\.${PRERELEASE_ID})*)(\\+[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?$`,
 );
 
 /** Does `v` match the release-version grammar — stable-only, or stable + prerelease when opted in? */

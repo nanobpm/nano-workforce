@@ -1779,6 +1779,19 @@ test("parseProbe: match.includePrereleases parses (boolean or 'true'), absent by
   assertEquals(parseProbe({ ...base, match: { ...base.match, includePrereleases: "true" } }).match?.includePrereleases, true);
 });
 
+test("newestPublishedVersion: a prerelease needs a canonical major.minor.patch core; legacy stable cores still parse", () => {
+  const bad = [rel("pkg@1.1.0", []), rel("pkg@1.2.3.4-beta.1", []), rel("pkg@01.2.3-beta.1", []), rel("pkg@1.2-beta.1", [])];
+  assertEquals(newestPublishedVersion("pkg", bad, true), "1.1.0");
+  assertEquals(newestPublishedVersion("pkg", [rel("pkg@1.2.3.4", [])], true), "1.2.3.4");
+});
+
+test("parseProbe: a malformed (non-boolean, non-string) includePrereleases fails closed", () => {
+  const base = { kind: "capability", target: "github-releases:o/r", match: { capabilityRef: "#1", package: "p" } };
+  for (const v of [[true], ["true"], 1, { v: true }]) {
+    assertEquals(parseProbe({ ...base, match: { ...base.match, includePrereleases: v } }).match?.includePrereleases, undefined);
+  }
+});
+
 test("cmpSemver: numeric prerelease ids beyond MAX_SAFE_INTEGER compare exactly (issue #1518 review)", () => {
   assert(cmpSemver("1.0.0-9007199254740992", "1.0.0-9007199254740993") < 0);
   assert(cmpSemver("1.0.0-rc.9007199254740993", "1.0.0-rc.9007199254740992") > 0);
