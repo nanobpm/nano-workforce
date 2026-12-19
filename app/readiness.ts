@@ -132,6 +132,11 @@ export interface ProbeMatch {
    * `closed-by-pr-merged` (completed AND a closing PR is MERGED, bound downstream as a `pr` fact).
    * Issue #997. */
   readonly issueState?: IssueCondition;
+  /** capability / pr(`released`): also count SemVer PRERELEASE versions (`<pkg>@1.2.0-beta.1`), ordered by
+   * SemVer precedence (`1.2.0-beta.1` < `1.2.0`). Default `false`: a prerelease is not a release, so a
+   * gate on a prerelease-only package fails closed (waits, then the default escalate-on-timeout).
+   * Issue #1518. */
+  readonly includePrereleases?: boolean;
 }
 
 /** The poll cadence: how often to re-probe, how long to keep trying, and the backoff shape. */
@@ -437,6 +442,7 @@ function parseMatch(raw: Record<string, unknown>): ProbeMatch {
     prState: parsePrCondition(raw.prState),
     epicState: parseEpicCondition(raw.epicState),
     issueState: parseIssueCondition(raw.issueState),
+    includePrereleases: raw.includePrereleases === true || str(raw.includePrereleases).trim().toLowerCase() === "true" ? true : undefined,
   };
 }
 
@@ -657,6 +663,49 @@ function bodyReferences(body: string, num: string): boolean {
 /** A numeric-dotted SemVer-ish core, e.g. `1.58.0`. */
 const VERSION_CORE = /^\d+(\.\d+)*$/;
 
+/** The same core plus an optional SemVer prerelease suffix (`1.2.0-beta.1`) and ignored build metadata
+ * (`+sha`). The ONE prerelease-tolerant grammar, used only when `match.includePrereleases` opts in. */
+const VERSION_WITH_PRERELEASE = /^\d+(\.\d+)*(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$/;
+
+/** Does `v` match the release-version grammar — stable-only, or stable + prerelease when opted in? */
+function isReleaseVersion(v: string, includePrereleases: boolean): boolean {
+  return includePrereleases ? VERSION_WITH_PRERELEASE.test(v) : VERSION_CORE.test(v);
+}
+
+/** Compare two versions by SemVer precedence (spec §11): the numeric core via {@link cmpVersion}; then a
+ * version WITHOUT a prerelease outranks one with; prerelease identifiers compare left to right — numeric
+ * ones numerically and below alphanumeric ones, alphanumeric ones in ASCII order, a shorter prefix set
+ * first. Build metadata is ignored. For stable-only versions it is exactly {@link cmpVersion}. */
+export function cmpSemver(a: string, b: string): number {
+  const split = (v: string): [string, string[] | undefined] => {
+    const noBuild = v.split("+")[0] ?? "";
+    const dash = noBuild.indexOf("-");
+    return dash < 0 ? [noBuild, undefined] : [noBuild.slice(0, dash), noBuild.slice(dash + 1).split(".")];
+  };
+  const [ca, pa] = split(a);
+  const [cb, pb] = split(b);
+  const core = cmpVersion(ca, cb);
+  if (core !== 0) return core;
+  if (pa === undefined || pb === undefined) return pa === pb ? 0 : pa === undefined ? 1 : -1;
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const x = pa[i];
+    const y = pb[i];
+    if (x === undefined) return -1;
+    if (y === undefined) return 1;
+    const xn = /^\d+$/.test(x);
+    const yn = /^\d+$/.test(y);
+    if (xn && yn) {
+      const d = Number(x) - Number(y);
+      if (d !== 0) return d;
+    } else if (xn !== yn) {
+      return xn ? -1 : 1;
+    } else if (x !== y) {
+      return x < y ? -1 : 1;
+    }
+  }
+  return 0;
+}
+
 /** Is `tag` a **package-scoped** version tag — `<anything>@<version>` (numeric-dotted), the monorepo
  * convention (e.g. `@nanobpm/urban@0.54.0`, `c8ctl-plugin-nano@1.58.0`)? Used to decide whether a
  * repo follows the single-package (`v1.58.0` / bare) convention: a repo is "single-package" only when
@@ -665,7 +714,7 @@ const VERSION_CORE = /^\d+(\.\d+)*$/;
 function isPackageScopedVersionTag(tag: string): boolean {
   const at = tag.lastIndexOf("@");
   if (at <= 0) return false; // no `@`, or a leading `@` (scoped-name start) with nothing before it
-  return VERSION_CORE.test(tag.slice(at + 1).trim());
+  return VERSION_WITH_PRERELEASE.test(tag.slice(at + 1).trim());
 }
 
 /** True when the repo's observed release set contains NO `<anything>@<version>`-prefixed package-scoped
@@ -689,15 +738,15 @@ function repoIsSinglePackage(releases: readonly GithubRelease[]): boolean {
  *    AND the tag is `v<version>` or a bare `<version>` — the single-package / semantic-release-default
  *    convention (#764). In a monorepo (`singlePackage` false) bare `v` tags are ignored, so scoping
  *    stays airtight. */
-function versionForPackage(tag: string, pkg: string, singlePackage: boolean): string | undefined {
+function versionForPackage(tag: string, pkg: string, singlePackage: boolean, includePrereleases = false): string | undefined {
   const prefix = `${pkg}@`;
   if (tag.startsWith(prefix)) {
     const v = tag.slice(prefix.length).trim();
-    return VERSION_CORE.test(v) ? v : undefined;
+    return isReleaseVersion(v, includePrereleases) ? v : undefined;
   }
   if (singlePackage) {
     const v = (tag.startsWith("v") ? tag.slice(1) : tag).trim();
-    if (VERSION_CORE.test(v)) return v;
+    if (isReleaseVersion(v, includePrereleases)) return v;
   }
   return undefined;
 }
@@ -724,12 +773,12 @@ export function summariseCapabilityCandidates(
   const candidates: { version: string; refs: boolean }[] = [];
   for (const rel of releases) {
     if (!rel || typeof rel.tag !== "string" || typeof rel.body !== "string") continue;
-    const version = versionForPackage(rel.tag, pkg, singlePackage);
+    const version = versionForPackage(rel.tag, pkg, singlePackage, match?.includePrereleases === true);
     if (!version) continue;
     candidates.push({ version, refs: num !== undefined && bodyReferences(rel.body, num) });
   }
   if (candidates.length === 0) return `no ${pkg} releases observed`;
-  candidates.sort((a, b) => cmpVersion(b.version, a.version)); // newest first, deterministic
+  candidates.sort((a, b) => cmpSemver(b.version, a.version)); // newest first, deterministic
   const shown = candidates.slice(0, CAPABILITY_SUMMARY_LIMIT);
   const more = candidates.length > shown.length ? ` (+${candidates.length - shown.length} more)` : "";
   if (num === undefined) {
@@ -768,10 +817,10 @@ export function matchCapability(match: ProbeMatch | undefined, releases: readonl
   let firstVersion: string | undefined;
   for (const rel of releases) {
     if (!rel || typeof rel.tag !== "string" || typeof rel.body !== "string") continue;
-    const version = versionForPackage(rel.tag, pkg, singlePackage);
+    const version = versionForPackage(rel.tag, pkg, singlePackage, match?.includePrereleases === true);
     if (!version) continue;
     if (!bodyReferences(rel.body, num)) continue;
-    if (firstVersion === undefined || cmpVersion(version, firstVersion) < 0) firstVersion = version;
+    if (firstVersion === undefined || cmpSemver(version, firstVersion) < 0) firstVersion = version;
   }
   if (firstVersion === undefined) return { ready: false, detail: `capability #${num} not published in ${pkg} yet`, observed };
   const resolvedArtifact = `${pkg}@${firstVersion}`;
@@ -781,15 +830,19 @@ export function matchCapability(match: ProbeMatch | undefined, releases: readonl
 /** The **newest** published SemVer version of `pkg` across `releases` — the target of the gated
  * empirical fallback (decision 5), which installs the latest release and verifies the capability
  * behaviourally when deterministic provenance resolved nothing. PURE / never throws. */
-export function newestPublishedVersion(pkg: string | undefined, releases: readonly GithubRelease[]): string | undefined {
+export function newestPublishedVersion(
+  pkg: string | undefined,
+  releases: readonly GithubRelease[],
+  includePrereleases = false,
+): string | undefined {
   if (!pkg) return undefined;
   let newest: string | undefined;
   const singlePackage = repoIsSinglePackage(releases);
   for (const rel of releases) {
     if (!rel || typeof rel.tag !== "string") continue;
-    const version = versionForPackage(rel.tag, pkg, singlePackage);
+    const version = versionForPackage(rel.tag, pkg, singlePackage, includePrereleases);
     if (!version) continue;
-    if (newest === undefined || cmpVersion(version, newest) > 0) newest = version;
+    if (newest === undefined || cmpSemver(version, newest) > 0) newest = version;
   }
   return newest;
 }
@@ -956,8 +1009,10 @@ export async function probeReleased(
   const out = await exec.run(githubReleasesCommand(repo), env);
   if (out.code !== 0) return ghReadFailure("pr", out);
   const releases = parseReleases(parseJson(out.stdout));
-  const version = newestPublishedVersion(pkg, releases);
-  const tag = version === undefined ? undefined : releases.find((r) => versionForPackage(r.tag, pkg, repoIsSinglePackage(releases)) === version)?.tag;
+  const pre = match.includePrereleases === true;
+  const version = newestPublishedVersion(pkg, releases, pre);
+  const singlePackage = repoIsSinglePackage(releases);
+  const tag = version === undefined ? undefined : releases.find((r) => versionForPackage(r.tag, pkg, singlePackage, pre) === version)?.tag;
   if (tag === undefined) return { ready: false, detail: `pr merged (${pr.mergedSha}); no ${pkg} release yet (not ready)` };
   const cmp = await exec.run(compareCommand(repo, pr.mergedSha, tag), env);
   if (cmp.code !== 0) return ghReadFailure("pr", cmp);
@@ -1547,7 +1602,7 @@ export function makeCapabilityFallback(
     if (!verify || !pkg) return null;
     const listed = await exec.run(githubReleasesCommand(parseReleasesTarget(probe.target)), env);
     if (listed.code !== 0) return null;
-    const newest = newestPublishedVersion(pkg, parseReleases(parseJson(listed.stdout)));
+    const newest = newestPublishedVersion(pkg, parseReleases(parseJson(listed.stdout)), probe.match?.includePrereleases === true);
     if (!newest) return null;
     const artifact = `${pkg}@${newest}`;
     const res = await exec.run(verify, { ...env, RESOLVED_ARTIFACT: artifact, RESOLVED_VERSION: newest });
