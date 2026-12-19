@@ -307,7 +307,9 @@ export function deferredIssueKey(repo: string, number: number): string {
 
 /** Upsert one deferred follow-up into the `deferred_followups` read model (open). By default a null
  *  source keeps the stored attribution (a filer that doesn't know it never erases it); an
- *  `authoritative` refresh (GitHub's own issue body) replaces it, clearing a removed backlink. */
+ *  `authoritative` refresh (GitHub's own issue body) replaces it, clearing a removed backlink. Only an
+ *  authoritative write (GitHub says the issue is open) reopens a closed row; a plain re-record (e.g. an
+ *  auto-accept retry) keeps the stored state, so it can't resurrect an issue GitHub has closed. */
 export function recordDeferredFollowUp(
   db: SyncDb,
   row: { repo: string; number: number; url: string; title: string; sourcePrUrl: string | null; sourceSha7: string | null; filedAt?: string },
@@ -319,7 +321,7 @@ export function recordDeferredFollowUp(
     "INSERT INTO deferred_followups (issue_key, repo, issue_number, issue_url, title, source_pr_url, source_sha7, state, filed_at, updated_at) " +
       "VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?) ON CONFLICT(issue_key) DO UPDATE SET title = excluded.title, " +
       `source_pr_url = ${src("source_pr_url")}, ` +
-      `source_sha7 = ${src("source_sha7")}, state = 'open', ` +
+      `source_sha7 = ${src("source_sha7")}, state = ${opts.authoritative ? "'open'" : "deferred_followups.state"}, ` +
       "filed_at = CASE WHEN excluded.filed_at < deferred_followups.filed_at THEN excluded.filed_at ELSE deferred_followups.filed_at END, " +
       "updated_at = excluded.updated_at",
     [deferredIssueKey(row.repo, row.number), row.repo, row.number, row.url, row.title, row.sourcePrUrl, row.sourceSha7, row.filedAt || now, now],

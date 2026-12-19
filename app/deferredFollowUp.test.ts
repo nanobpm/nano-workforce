@@ -236,3 +236,19 @@ test("#1359 issue_key is case-canonical: one open row per issue regardless of re
   assert.equal(n, 1);
   assert.equal(deferredIssueKey("Owner/Repo", 9), "owner/repo#9");
 });
+
+test("#1359 a non-authoritative re-record never reopens a row GitHub sync closed; an authoritative sync does", () => {
+  const db = new DatabaseSync(":memory:");
+  db.exec(readFileSync(new URL("../db/migrations/211_deferred_followups.sql", import.meta.url), "utf8"));
+  const sync = { run: (sql: string, params: unknown[] = []) => db.prepare(sql).run(...(params as never[])) };
+  const state = () => (db.prepare("SELECT state FROM deferred_followups").get() as { state: string }).state;
+  const row = { repo: "o/r", number: 5, url: "u", title: "t", sourcePrUrl: null, sourceSha7: null };
+  recordDeferredFollowUp(sync, row);
+  assert.equal(state(), "open");
+  syncDeferredFollowUps(sync, "o/r", []);
+  assert.equal(state(), "closed");
+  recordDeferredFollowUp(sync, row); // e.g. an auto-accept retry re-filing the same issue
+  assert.equal(state(), "closed");
+  syncDeferredFollowUps(sync, "o/r", [{ number: 5, url: "u", title: "t", body: "", createdAt: "2026-12-10T00:00:00Z" }]);
+  assert.equal(state(), "open");
+});
