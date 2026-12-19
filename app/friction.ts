@@ -21,6 +21,14 @@
 
 import { createHash } from "node:crypto";
 import type { AgentHistoryRecord, AgentInstanceSummary, DataLayer, EngineClient } from "@nanobpm/urban";
+import {
+  AGENT_HISTORY_COMMIT_STATUSES,
+  AGENT_HISTORY_PAGE_SIZE,
+  type ReadBudget,
+  readAgentHistory,
+  readBudget,
+  readPaged,
+} from "./agentHistoryRead.ts";
 import { publicBaseUrl } from "./blackboard.ts";
 import { readEnvOr } from "./contracts.ts";
 import { runGh, useGh } from "./github.ts";
@@ -432,68 +440,28 @@ export function extractRunSignals(runKey: string, runUrl: string | null, records
  *  and a superseded attempt's DISCARDED ones — exactly where friction (a failed/expired attempt) lives.
  *  Each record keeps its unique `historyItemKey`, so signal ids stay idempotent per
  *  (sweep_key, fingerprint, run_key) across statuses and re-reads. */
-export const HISTORY_COMMIT_STATUSES = ["PENDING", "DISCARDED", "COMMITTED"] as const;
+export const HISTORY_COMMIT_STATUSES = AGENT_HISTORY_COMMIT_STATUSES;
 /** Page size for the paged history read. */
-export const HISTORY_PAGE_SIZE = 100;
+export const HISTORY_PAGE_SIZE = AGENT_HISTORY_PAGE_SIZE;
 /** Default per-sweep byte budget for history read across ALL runs (bounds a sweep's memory/time). */
 export const HISTORY_SWEEP_BYTE_CAP = 8 * 1024 * 1024;
-const MAX_PAGES = 5000;
 
 /** A mutable per-sweep read budget shared by every `fetchRunHistory` call in one sweep. */
-export interface HistoryBudget {
-  remainingBytes: number;
-  /** Set once the cap stopped a read early (the sweep reports it). */
-  exhausted: boolean;
-}
+export type HistoryBudget = ReadBudget;
 
 export function historyBudget(bytes: number = HISTORY_SWEEP_BYTE_CAP): HistoryBudget {
-  return { remainingBytes: bytes, exhausted: false };
+  return readBudget({ bytes });
 }
 
-function recordBytes(rec: AgentHistoryRecord): number {
-  return Buffer.byteLength(JSON.stringify(rec), "utf8");
-}
-
-/** Read one run's history across PENDING, DISCARDED and COMMITTED through the paged read-model
- *  query (`EngineClient.searchAgentInstanceHistoryPage`, never the engine REST API directly), following
- *  the page cursor until exhausted or the sweep's byte `budget` runs out. Records are de-duplicated by
- *  their unique `historyItemKey` so a page-boundary overlap never double-counts. */
+/** Read one run's history across PENDING, DISCARDED and COMMITTED via the shared bounded reader
+ *  ({@link readAgentHistory}, issue #1553), following the page cursor until exhausted or the sweep's
+ *  byte `budget` runs out. Records are de-duplicated by their unique `historyItemKey`. */
 export async function fetchRunHistory(
   engine: EngineClient,
   agentInstanceKey: string,
   budget: HistoryBudget = historyBudget(),
 ): Promise<AgentHistoryRecord[]> {
-  const all: AgentHistoryRecord[] = [];
-  const seen = new Set<string>();
-  let after: string | undefined;
-  for (let i = 0; i < MAX_PAGES; i++) {
-    if (budget.remainingBytes <= 0) {
-      budget.exhausted = true;
-      break;
-    }
-    const res = await engine.searchAgentInstanceHistoryPage(agentInstanceKey, {
-      filter: { commitStatus: { $in: [...HISTORY_COMMIT_STATUSES] } },
-      page: after === undefined ? { limit: HISTORY_PAGE_SIZE } : { limit: HISTORY_PAGE_SIZE, after },
-    });
-    for (const rec of res.items) {
-      if (seen.has(rec.historyItemKey)) continue;
-      const size = recordBytes(rec);
-      if (size > budget.remainingBytes) {
-        budget.remainingBytes = 0;
-        budget.exhausted = true;
-        return all;
-      }
-      budget.remainingBytes -= size;
-      seen.add(rec.historyItemKey);
-      all.push(rec);
-    }
-    const cursor = res.page.endCursor ?? undefined;
-    // Stop on cursor exhaustion/repetition ONLY: the mapper can drop malformed rows from a page while
-    // keeping its cursor, so a short page is not proof the history ended (#1098 review).
-    if (!cursor || cursor === after) break;
-    after = cursor;
-  }
-  return all;
+  return (await readAgentHistory(engine, agentInstanceKey, { budget })).items;
 }
 
 /** The instant an agent run last moved, used to place it in a window. Selected by `lastUpdatedDate`
@@ -1132,45 +1100,36 @@ export async function listWindowAgentInstances(
   window: { readStart: string; windowEnd: string },
   limits: { maxPages?: number; maxBytes?: number } = {},
 ): Promise<WindowAgentInstances> {
-  const maxPages = limits.maxPages ?? AGENT_INSTANCE_MAX_PAGES;
-  const maxBytes = limits.maxBytes ?? AGENT_INSTANCE_BYTE_CAP;
   const endMs = Date.parse(window.windowEnd);
-  const byKey = new Map<string, AgentInstanceSummary>();
-  let pages = 0;
-  let bytes = 0;
-  let truncated = false;
   let lastInstant: string | null = null;
   let firstInstant: string | null = null;
-  let after: string | undefined;
-  for (;;) {
+  const read = await readPaged<AgentInstanceSummary>({
+    fetchPage: (after) =>
+      engine.searchAgentInstancesPage({
+        filter: { lastUpdatedDate: { $gt: window.readStart, $lte: window.windowEnd } },
+        sort: [{ field: "lastUpdatedDate", order: "ASC" }],
+        page: after === undefined ? { limit: AGENT_INSTANCE_PAGE_SIZE } : { limit: AGENT_INSTANCE_PAGE_SIZE, after },
+      }),
+    key: (run) => run.agentInstanceKey,
     // EVERY page read is charged against the page and byte budget, already-swept or not: the engine
     // read is the cost this ceiling bounds (#1499 review).
-    if (pages >= maxPages || bytes >= maxBytes) {
-      truncated = true;
-      break;
-    }
-    const res = await engine.searchAgentInstancesPage({
-      filter: { lastUpdatedDate: { $gt: window.readStart, $lte: window.windowEnd } },
-      sort: [{ field: "lastUpdatedDate", order: "ASC" }],
-      page: after === undefined ? { limit: AGENT_INSTANCE_PAGE_SIZE } : { limit: AGENT_INSTANCE_PAGE_SIZE, after },
-    });
-    pages += 1;
-    bytes += Buffer.byteLength(JSON.stringify(res), "utf8");
-    let pastWindow = false;
-    for (const run of res.items) {
+    budget: readBudget({ bytes: limits.maxBytes ?? AGENT_INSTANCE_BYTE_CAP, pages: limits.maxPages ?? AGENT_INSTANCE_MAX_PAGES }),
+    charge: "page",
+    onDuplicate: "replace",
+    classify: (run) => {
       const instant = runInstant(run);
-      if (instant !== null && Date.parse(instant) > endMs) pastWindow = true;
-      if (!inWindow(instant, window.readStart, window.windowEnd)) continue;
-      byKey.set(run.agentInstanceKey, run);
+      const past = instant !== null && Date.parse(instant) > endMs;
+      if (!inWindow(instant, window.readStart, window.windowEnd)) return past ? "stop" : "skip";
       if (instant !== null && firstInstant === null) firstInstant = instant;
       if (instant !== null && (lastInstant === null || Date.parse(instant) > Date.parse(lastInstant))) lastInstant = instant;
-    }
-    const next = res.page.endCursor;
-    if (pastWindow || typeof next !== "string" || next === "" || next === after) break;
-    after = next;
-  }
+      return "keep";
+    },
+  });
+  const { pages, bytes } = read;
+  const truncated = read.stop === "budget";
+  const runs = read.items;
   const tieStall = truncated && firstInstant !== null && lastInstant !== null && Date.parse(firstInstant) === Date.parse(lastInstant);
-  return { runs: [...byKey.values()], pages, bytes, truncated, lastInstant, tieStall };
+  return { runs, pages, bytes, truncated, lastInstant, tieStall };
 }
 
 /** In-progress collects, scoped per data layer then by sweep key (issue #1536) — the durable sweep
