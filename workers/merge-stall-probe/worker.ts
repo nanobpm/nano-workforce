@@ -269,6 +269,9 @@ export function makeHandler(deps: StallProbeDeps): AppJobHandler<In, Out> {
   // reads as `draft`, which would escalate and move the row off `waiting_merge` — the only status whose
   // poll restores the toggle. Defer it as `waiting` instead: the bounded re-poll still charges a stall
   // round, so a draft that never restores (or is really a human hold) escalates once the budget is spent.
+  // A toggle deferral is charged as an ordinary stall round — never as a pending-CI wait (PR #1480
+  // review), or a required check that is absent would hold the budget until the CI timeout.
+  let toggleDeferred = false;
   if (mergeState === "draft" && st.headRefOid) {
     const rows = await Promise.resolve()
       .then(() => app.data.table<{ pr_key: string; fresh_head_run_head: string | null }>("pull_requests", "pr_key").find({ pr_key: job.variables.prKey }))
@@ -280,6 +283,7 @@ export function makeHandler(deps: StallProbeDeps): AppJobHandler<In, Out> {
         head: st.headRefOid,
       });
       mergeState = "waiting";
+      toggleDeferred = true;
     }
   }
 
@@ -330,7 +334,7 @@ export function makeHandler(deps: StallProbeDeps): AppJobHandler<In, Out> {
     ...account(
       st.headRefOid || null,
       mergeState,
-      updatePending ? [] : outstandingRequiredChecks(st, protocol ?? undefined),
+      updatePending || toggleDeferred ? [] : outstandingRequiredChecks(st, protocol ?? undefined),
       protocol === null,
     ),
   };

@@ -184,16 +184,27 @@ test("ensureFreshHeadRun toggle: an unreadable count after a real convert persis
 });
 
 test("ensureFreshHeadRun toggle: a failed mark-ready is retried only while ownership still verifies", async () => {
-  for (const [second, readies] of [[false, 1], [null, 1], [true, 2]] as const) {
+  for (const [third, readies] of [[false, 1], [null, 1], [true, 2]] as const) {
     await withFakeGh(
       false,
       async (log) => {
-        const proofs: (boolean | null)[] = [true, second];
+        const proofs: (boolean | null)[] = [true, true, third];
         const res = await ensureFreshHeadRun("acme/widgets", 7, "toggle", async () => {}, async () => proofs.shift() ?? null);
         assertEquals(res, "stranded");
         assertEquals(log().filter((l) => l === "pr ready 7 --repo acme/widgets").length, readies);
       },
       { readyFail: true },
     );
+  }
+});
+
+test("ensureFreshHeadRun toggle: ownership is re-proven after persistence, before the FIRST mark-ready (PR #1480 review)", async () => {
+  for (const second of [false, null] as const) {
+    await withFakeGh(false, async (log) => {
+      const proofs: (boolean | null)[] = [true, second];
+      const res = await ensureFreshHeadRun("acme/widgets", 7, "toggle", async () => {}, async () => proofs.shift() ?? null);
+      assertEquals(res, "stranded");
+      assertEquals(log().filter((l) => l === "pr ready 7 --repo acme/widgets").length, 0);
+    });
   }
 });

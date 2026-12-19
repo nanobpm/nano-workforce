@@ -3468,6 +3468,9 @@ async function ensureFreshHeadRunUnfenced(
       // the mark-ready. Best-effort: a failed write leaves the intent-only marker, whose draft restore
       // fails closed into the hold-aware path.
       await onConverted?.().catch(() => undefined);
+      // PR #1480 review: the awaited persistence is a window in which a person can mark ready and
+      // re-draft; re-prove ownership right before the first mark-ready (as the retry does).
+      if (verifyConverted && (await verifyConverted().catch(() => null)) !== true) return "stranded";
       try {
         await gh(["pr", "ready", n, "--repo", repo]);
       } catch {

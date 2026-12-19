@@ -354,3 +354,12 @@ test("merge-stall-probe: a draft with no toggle marker (or one for another head)
     assertEquals(out.mergeState, "draft");
   }
 });
+
+test("merge-stall-probe: a toggle deferral with a required check ABSENT still charges the stall budget, not the pending-CI clock (PR #1480 review)", async () => {
+  const st = state({ isDraft: true, mergeStateStatus: "DRAFT", presentCheckNames: [], checkGateConclusions: {}, totalChecks: 0 });
+  const out = await runWithMarker(st, "toggle-converted:abc@2");
+  assertEquals(out.mergeState, "waiting");
+  assertEquals(out.stallRoundsNext, 1);
+  assertEquals(out.pendingHold, false);
+  assertEquals(out.pendingChecksList, "");
+});
