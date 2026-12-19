@@ -13,7 +13,7 @@ import { reviewCasOpen } from "../test/reviewCas.ts";
 import { applyWaitTransition } from "../test/waitTransition.ts";
 import { withTrackingViews } from "../test/trackingViews.ts";
 import { READINESS_READY_MESSAGE } from "./readiness.ts";
-import { armReadinessWait, clearReadinessWait, readinessCorrelationKey, readinessWaitKeyFor, newerGeneration, STAMP_FENCE_SQL, transitionWithReadinessWait, WAIT_KEY_HELD_SQL } from "./readinessWait.ts";
+import { armReadinessWait, clearReadinessWait, endAssessmentWaitRow, readinessCorrelationKey, readinessWaitKeyFor, newerGeneration, STAMP_FENCE_SQL, transitionWithReadinessWait, WAIT_KEY_HELD_SQL } from "./readinessWait.ts";
 import { pollReviews, reconcileReviewTimeout } from "./service.ts";
 
 // biome-ignore lint/suspicious/noExplicitAny: minimal in-memory table double.
@@ -533,4 +533,73 @@ test("#1593 review: the progress-check replay read waits for an in-flight park t
   const out = await redelivery;
   assert(out.readinessWaitKey !== "never-armed", "the redelivery never replays a key from a rolled-back park");
   assertEquals(out.readinessWaitKey, readinessWaitKeyFor("o/r#1", "J9"), "it re-derives and durably arms its own key");
+});
+
+test("#1593 review: a delayed duplicate of the K1 timeout job never consumes or clears a newer wait K2", async () => {
+  const rows = [parkedRow()];
+  const { data, waits } = memData(rows);
+  // The instance parked K2 after K1's timeout job completed; a delayed duplicate of that job now runs.
+  await armReadinessWait(data, PR_KEY, "K2");
+  const before = { ...rows[0] };
+  const verdict = await reconcileReviewTimeout(
+    data,
+    PR_KEY,
+    {
+      fetchReviews: async () => [{ id: 5, state: "COMMENTED", submitted_at: "2026-09-16T00:45:33Z", commit_id: "SHA" }],
+      readHead: async () => "SHA",
+      reviewPending: async () => false,
+    },
+    { waitKey: "K1" },
+  );
+  assertEquals(verdict.reviewFound, false);
+  assertEquals(waits()[0]?.wait_key, "K2", "K2 stays armed");
+  assertEquals(rows[0]!.status, before.status, "K2's row is not consumed");
+  assertEquals(rows[0]!.last_review_id, before.last_review_id);
+});
+
+test("#1593 review: the timeout job's OWN wait key still consumes a fresh review", async () => {
+  const { data, waits } = memData([parkedRow()]);
+  await armReadinessWait(data, PR_KEY, "K1");
+  const verdict = await reconcileReviewTimeout(
+    data,
+    PR_KEY,
+    {
+      fetchReviews: async () => [{ id: 5, state: "COMMENTED", submitted_at: "2026-09-16T00:45:33Z", commit_id: "SHA" }],
+      readHead: async () => "SHA",
+      reviewPending: async () => false,
+    },
+    { waitKey: "K1" },
+  );
+  assertEquals(verdict.reviewFound, true);
+  assertEquals(waits().length, 0, "K1 is spent");
+});
+
+test("#1593 review: endAssessmentWaitRow (real SQLite) — an older gate delivery never demotes a newer park nor deletes its key", async () => {
+  const db = new DatabaseSync(":memory:");
+  db.exec(`CREATE TABLE pull_requests (pr_key TEXT PRIMARY KEY, status TEXT, process_key TEXT, last_progress_job_key TEXT, updated_at TEXT);
+    CREATE TABLE readiness_waits (pr_key TEXT PRIMARY KEY, wait_key TEXT, armed_at TEXT);`);
+  db.prepare(`INSERT INTO pull_requests VALUES (?, 'waiting_review', 'run', '200', NULL)`).run(PR_KEY);
+  db.prepare(`INSERT INTO readiness_waits VALUES (?, 'K2', 'x')`).run(PR_KEY);
+  // biome-ignore lint/suspicious/noExplicitAny: node:sqlite binding params.
+  const handle = { exec: async (sql: string, p: unknown[]) => ({ changed: Number(db.prepare(sql).run(...(p as any[])).changes) }), tx: <T>(fn: (h: unknown) => Promise<T>) => fn(handle) };
+  // biome-ignore lint/suspicious/noExplicitAny: DataLayer double.
+  const data = { open: () => handle } as any;
+  const state = () => [(db.prepare(`SELECT status FROM pull_requests`).get() as Row).status, (db.prepare(`SELECT wait_key FROM readiness_waits`).get() as Row | undefined)?.wait_key];
+  // Older delivery (job 150) read the newer 'awaiting' record recorded with K2.
+  await endAssessmentWaitRow(data, PR_KEY, "run", "K2", { jobKey: "150" });
+  assertEquals(state(), ["waiting_review", "K2"], "older delivery is fenced out atomically");
+  // A replay of the parking job itself (same generation) is fenced too.
+  await endAssessmentWaitRow(data, PR_KEY, "run", "K2", { jobKey: "200" });
+  assertEquals(state(), ["waiting_review", "K2"]);
+  // A genuinely newer gate delivery ends the wait.
+  await endAssessmentWaitRow(data, PR_KEY, "run", "K2", { jobKey: "1000" });
+  assertEquals(state(), ["converging", undefined]);
+});
+
+test("#1593 review: endAssessmentWait — an older gate delivery does not own the exit of a newer park", async () => {
+  const { endAssessmentWait } = await import("./closerLook.ts");
+  const parked = { phase: "awaiting" as const, head: "abc", jobKey: "200" };
+  assertEquals(endAssessmentWait(parked, "150"), null);
+  assertEquals(endAssessmentWait(parked, "99"), null, "numeric, not lexical");
+  assertEquals(endAssessmentWait(parked, "201")?.phase, "escalated");
 });

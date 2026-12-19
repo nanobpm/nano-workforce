@@ -3354,7 +3354,16 @@ export async function reconcileReviewTimeout(
   data: DataLayer,
   prKey: string,
   reads: ReviewTimeoutReads,
-  opts: { processInstanceKey?: string | number | null; deadlineMs?: number; canExtend?: boolean; nowMs?: () => number } = {},
+  opts: {
+    processInstanceKey?: string | number | null;
+    deadlineMs?: number;
+    canExtend?: boolean;
+    nowMs?: () => number;
+    /** The job's own `readinessWaitKey` (#1593 review). When set, the reconcile acts ONLY on that wait:
+     * a delayed duplicate of an older timeout job finding a newer wait armed is superseded, and the
+     * consume/cleanup are guarded on this identity, never on whatever key is armed at read time. */
+    waitKey?: string;
+  } = {},
 ): Promise<ReviewTimeoutVerdict> {
   const none = (detail: string, reviewPending = false): ReviewTimeoutVerdict => ({ reviewFound: false, reviewPending, detail });
   const jobOwner = opts.processInstanceKey ?? null;
@@ -3368,7 +3377,9 @@ export async function reconcileReviewTimeout(
   if (pr.status !== "waiting_review") return none(`PR row is ${pr.status}`);
   const { repo, number } = pr;
   // Snapshot the sampled wait identity now: the CAS below must compare against what THIS pass read.
-  const sampled = { lastReviewId: pr.last_review_id ?? 0, processKey: pr.process_key, waitKey: await readinessCorrelationKey(data, prKey) };
+  const armedKey = await readinessCorrelationKey(data, prKey);
+  if (opts.waitKey !== undefined && opts.waitKey !== armedKey) return none("superseded: a newer readiness wait is armed");
+  const sampled = { lastReviewId: pr.last_review_id ?? 0, processKey: pr.process_key, waitKey: opts.waitKey ?? armedKey };
   const deadlineMs = opts.deadlineMs ?? REVIEW_TIMEOUT_RECONCILE_DEADLINE_MS;
   const clock = opts.nowMs ?? Date.now;
   const startedAt = clock();
