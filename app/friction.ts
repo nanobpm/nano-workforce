@@ -1829,6 +1829,9 @@ export interface FixCheckDeps {
   verifyRuns: number;
   leaseHeld: () => boolean;
   now: Date;
+  /** Whether clean-run verification may close a fix this pass (default true). False when the current
+   *  sweep's collection failed: the run log may be stale, so only regressions are judged (#1526). */
+  allowVerify?: boolean;
 }
 
 export interface FixCheckResult {
@@ -1923,6 +1926,8 @@ async function checkFixesNow(deps: FixCheckDeps): Promise<FixCheckResult> {
     if (hits.length > 0) return { kind: "regressed", hits };
     // A verified fix is still watched for regressions, but never re-verified.
     if (fix.status === "verified") return { kind: "pending" };
+    // Issue #1526: the current sweep did not collect successfully, so unread recurrences may exist.
+    if (deps.allowVerify === false) return { kind: "pending" };
     // Issue #1526: a failed filing's (or an unanalysed collected sweep's) post-deploy signals have no
     // issue coverage yet, so they may be this fix's regression. Withhold verification until resolved.
     if (unresolvedFailedFilingSince(fix.deployed_at)) return { kind: "pending" };
@@ -2514,7 +2519,11 @@ export async function replayAndRelease(
   }
   if (leaseHeld()) {
     try {
-      const fixes = await checkFixes({ data, github: deps.github, repo: deps.config.repo, verifyRuns: deps.config.verifyRuns, leaseHeld, now: now() });
+      // Verification needs THIS sweep's successful collection: a failed read commits no sweep row and
+      // leaves stale run-log entries, so a new recurrence may be unread (regressions are still judged).
+      const collected =
+        data.source().db.all<{ n: number }>("SELECT COUNT(*) AS n FROM friction_sweeps WHERE sweep_key = ? AND status <> 'skipped'", [holder])[0]?.n > 0;
+      const fixes = await checkFixes({ data, github: deps.github, repo: deps.config.repo, verifyRuns: deps.config.verifyRuns, leaseHeld, now: now(), allowVerify: collected });
       if (fixes.regressed.length + fixes.verified.length > 0) onFixes(fixes);
     } catch (err) {
       // A failed fix check is retried by the next sweep's release step.

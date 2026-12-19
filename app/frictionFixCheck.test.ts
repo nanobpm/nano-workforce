@@ -920,3 +920,44 @@ test("issue #1526 review: an analyst-timeout sweep left `collected` withholds ve
     assertEquals(calls, []);
   });
 });
+
+test("issue #1526 review: a release after a FAILED collection (no current sweep row) never verifies a fix", async () => {
+  await withData(async (data) => {
+    await recordIssueSignals(data, CONFIG.repo, 9, ["fp-old"]);
+    await markFixed(data, { repo: CONFIG.repo, issue: 9, version: "v1.2.0", deployedAt: "2026-12-17T06:00:00Z" });
+    await insertRuns(data, "after", "2026-12-17T06:05:00.000Z", 5);
+    const now = new Date("2026-12-17T09:00:00Z");
+    const engine = { searchProcessInstances: async () => [{ processInstanceKey: "C1", state: "ACTIVE" }] } as unknown as EngineClient;
+    // Holder C1's collection failed: it committed no sweep row, so the run log may be stale.
+    assert((await acquireLease(data, engine, "C1", now, 3_600_000)).acquired);
+    const { github, calls } = githubStub();
+    const fixes: unknown[] = [];
+    assert(await replayAndRelease(data, "C1", { github, config: CONFIG }, () => now, () => {}, (r) => fixes.push(r)));
+    assertEquals(fixes, []);
+    assert(!calls.includes("close:9"), calls.join(","));
+  });
+});
+
+test("issue #1526 review: a release after a successful collection verifies a clean fix", async () => {
+  await withData(async (data) => {
+    await recordIssueSignals(data, CONFIG.repo, 9, ["fp-old"]);
+    await markFixed(data, { repo: CONFIG.repo, issue: 9, version: "v1.2.0", deployedAt: "2026-12-17T06:00:00Z" });
+    await insertRuns(data, "after", "2026-12-17T06:05:00.000Z", 5);
+    await data
+      .open()
+      .exec("INSERT INTO friction_sweeps (sweep_key, window_start, window_end, status, runs_swept, signal_count, created_at, updated_at) VALUES ('C2', ?, ?, 'noop', 5, 0, ?, ?)", [
+        "2026-12-17T06:00:00.000Z",
+        "2026-12-17T07:00:00.000Z",
+        "2026-12-17T07:00:00.000Z",
+        "2026-12-17T07:00:00.000Z",
+      ]);
+    const now = new Date("2026-12-17T09:00:00Z");
+    const engine = { searchProcessInstances: async () => [{ processInstanceKey: "C2", state: "ACTIVE" }] } as unknown as EngineClient;
+    assert((await acquireLease(data, engine, "C2", now, 3_600_000)).acquired);
+    const { github, states } = githubStub();
+    states.set(9, { state: "open", stateReason: null });
+    const fixes: { verified?: number[] }[] = [];
+    assert(await replayAndRelease(data, "C2", { github, config: CONFIG }, () => now, () => {}, (r) => fixes.push(r as { verified?: number[] })));
+    assertEquals(fixes[0]?.verified, [9]);
+  });
+});
