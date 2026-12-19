@@ -57,6 +57,21 @@ const MODULES: readonly BundleModule[] = [
       ["../transcript-display.ts", "./transcript-display.js"],
     ],
   },
+  // The engine agent-history projection + render (issue #1556): the cockpit renders the settled run
+  // list and a run's turns — including per-command compute and session totals parsed by the ONE
+  // resource parser (`app/toolResources.ts`) — from the SAME typed modules the Node tests pin, rather
+  // than a hand-twin in mount.js that silently omitted new fields.
+  { src: "app/toolResources.ts", out: "pages/cockpit/generated/tool-resources.js" },
+  {
+    src: "app/agentic/cockpit/agent-history-view.ts",
+    out: "pages/cockpit/generated/agent-history-view.js",
+    rewrites: [["../../toolResources.ts", "./tool-resources.js"]],
+  },
+  {
+    src: "app/agentic/cockpit/agent-history-render.ts",
+    out: "pages/cockpit/generated/agent-history-render.js",
+    rewrites: [["./agent-history-view.ts", "./agent-history-view.js"]],
+  },
 ];
 
 function banner(src: string): string {

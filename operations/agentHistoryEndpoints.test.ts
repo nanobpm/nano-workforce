@@ -61,7 +61,7 @@ test("getAgentInstanceHistory: an unknown key → 200 with an empty history (rea
 // refactor can't silently invert the condition or rename the header.
 const stubEngine: AgentHistoryReader = {
   searchAgentInstancesPage: async () => ({ items: [], page: { totalItems: 0 } }),
-  searchAgentInstanceHistory: async () => [],
+  searchAgentInstanceHistoryPage: async () => ({ items: [], page: {} }),
   getAgentInstance: async () => null,
 };
 const guardApp = { log: noopLog(), engine: stubEngine } as unknown as AppApi;
