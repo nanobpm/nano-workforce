@@ -293,7 +293,10 @@ export function computeBreakdown(db: SqliteDb, opts: { since: ComputeRange; nowM
   const from = new Date(fromMs).toISOString();
   const to = new Date(toMs).toISOString();
   const filters = opts.filters ?? {};
-  const rows = applyFilters(computeRows(db, from, to), filters);
+  // The insertion watermark is read with the rows and carried by every drill-down link, so a command
+  // collected inside the window after this read cannot join the linked executions (issue #1560).
+  const asOf = insertionWatermark(db);
+  const rows = applyFilters(computeRows(db, from, to, asOf), filters);
   const groups = new Map<string, ComputeRow[]>();
   for (const r of rows) {
     const list = groups.get(r[opts.by]) ?? [];
@@ -301,7 +304,7 @@ export function computeBreakdown(db: SqliteDb, opts: { since: ComputeRange; nowM
     groups.set(r[opts.by], list);
   }
   const out = [...groups.entries()]
-    .map(([key, g]): ComputeGroup => ({ key, ...metricsOf(g), executionsUrl: computeExecutionsUrl({ since: opts.since, from, to, filters: { ...filters, [opts.by]: key } }) }))
+    .map(([key, g]): ComputeGroup => ({ key, ...metricsOf(g), executionsUrl: computeExecutionsUrl({ since: opts.since, from, to, asOf, filters: { ...filters, [opts.by]: key } }) }))
     .sort((a, b) => (b.cpuSeconds ?? -1) - (a.cpuSeconds ?? -1) || b.commands - a.commands || a.key.localeCompare(b.key));
   return { since: opts.since, from, to, filters, by: opts.by, groups: out, collection: computeCollection(db, opts.nowMs) };
 }
@@ -327,8 +330,16 @@ export const COMPUTE_EXECUTION_ORDERS = ["cpu", "wall", "rss"] as const;
 export type ComputeExecutionOrder = (typeof COMPUTE_EXECUTION_ORDERS)[number];
 export const COMPUTE_EXECUTIONS_DEFAULT_LIMIT = 50;
 export const COMPUTE_EXECUTIONS_MAX_LIMIT = 200;
-const COMPUTE_PATH = "/app/api/compute";
-const HISTORY_PATH = "/app/api/agentic/agent-instances/";
+// Drill-down links are APP-MOUNT-RELATIVE (no leading slash): resolve them against the app's mount
+// base (`new URL(link, appMountBase)`), so they reach the app standalone (`/`) and under the console
+// App-View proxy (`/console/app-view/<App>/`) alike — a leading `/` would drop the mount prefix.
+const COMPUTE_PATH = "app/api/compute";
+const HISTORY_PATH = "app/api/agentic/agent-instances/";
+
+/** The never-reused insertion sequence of the compute projection (migration 236). */
+function insertionWatermark(db: SqliteDb): number {
+  return db.all<{ m: number | null }>("SELECT n AS m FROM compute_command_usage_seq WHERE id = 1")[0]?.m ?? 0;
+}
 
 /** Cursor = the pinned window, the membership snapshot (`s`: only rows collected at or before the
  *  first page), plus the last row's sort key — so later pages neither shift with `now`, nor skip a
@@ -346,7 +357,18 @@ interface ExecutionCursor {
 }
 
 export type ExecutionsQueryResult =
-  | { ok: true; value: { since: ComputeRange; order: ComputeExecutionOrder; limit: number; filters: ComputeFilters; window: { from: string; to: string } | null; cursor: ExecutionCursor | null } }
+  | {
+      ok: true;
+      value: {
+        since: ComputeRange;
+        order: ComputeExecutionOrder;
+        limit: number;
+        filters: ComputeFilters;
+        window: { from: string; to: string } | null;
+        asOf: number | null;
+        cursor: ExecutionCursor | null;
+      };
+    }
   | { ok: false; error: string };
 
 /** A pinned window is valid only when both ends parse and its span is exactly the `since` range —
@@ -431,6 +453,9 @@ export function parseComputeExecutionsQuery(query: Record<string, string | numbe
     window = rawFrom !== undefined && rawTo !== undefined ? validWindow(since, rawFrom, rawTo) : null;
     if (!window) return { ok: false, error: `from and to must be given together as dates spanning exactly ${since}` };
   }
+  const rawAsOf = str("asOf")?.trim() || undefined;
+  const asOf = rawAsOf === undefined ? null : /^\d+$/.test(rawAsOf) ? Number(rawAsOf) : Number.NaN;
+  if (asOf !== null && !Number.isSafeInteger(asOf)) return { ok: false, error: "asOf must be a non-negative integer insertion watermark" };
   const rawCursor = str("cursor")?.trim();
   let cursor: ExecutionCursor | null = null;
   if (rawCursor) {
@@ -440,14 +465,15 @@ export function parseComputeExecutionsQuery(query: Record<string, string | numbe
     const cw = validWindow(since, cursor.f, cursor.t);
     if (!cw) return { ok: false, error: `cursor window does not span ${since}` };
     if (window && (window.from !== cw.from || window.to !== cw.to)) return { ok: false, error: "cursor was issued for a different window" };
+    if (asOf !== null && asOf !== cursor.s) return { ok: false, error: "cursor was issued for a different asOf watermark" };
     cursor = { ...cursor, f: cw.from, t: cw.to };
     // Filters omitted on continuation are restored from the cursor; any explicitly given filter
     // set must equal the one the cursor was issued for (a different set would change membership).
     const given = COMPUTE_DIMENSIONS.some((d) => filters[d] !== undefined);
     if (given && !sameFilters(filters, cursor.q)) return { ok: false, error: "cursor was issued for different filters" };
-    return { ok: true, value: { since, order, limit, filters: { ...cursor.q }, window, cursor } };
+    return { ok: true, value: { since, order, limit, filters: { ...cursor.q }, window, asOf, cursor } };
   }
-  return { ok: true, value: { since, order, limit, filters, window, cursor } };
+  return { ok: true, value: { since, order, limit, filters, window, asOf, cursor } };
 }
 
 function metricOf(r: ComputeRow, order: ComputeExecutionOrder): number | null {
@@ -475,7 +501,14 @@ export function computeHistoryUrl(r: { agentInstanceKey: string; historyItemKey:
 }
 
 /** The drill-down link a Velocity row (a breakdown group) carries: the executions behind it. */
-export function computeExecutionsUrl(opts: { since: ComputeRange; from?: string; to?: string; filters: ComputeFilters; order?: ComputeExecutionOrder }): string {
+export function computeExecutionsUrl(opts: {
+  since: ComputeRange;
+  from?: string;
+  to?: string;
+  asOf?: number;
+  filters: ComputeFilters;
+  order?: ComputeExecutionOrder;
+}): string {
   const q = new URLSearchParams({ since: opts.since });
   if (opts.from !== undefined && opts.to !== undefined) {
     q.set("from", opts.from);
@@ -485,6 +518,7 @@ export function computeExecutionsUrl(opts: { since: ComputeRange; from?: string;
     const v = opts.filters[d];
     if (v !== undefined) q.set(d, v);
   }
+  if (opts.asOf !== undefined) q.set("asOf", String(opts.asOf));
   if (opts.order) q.set("order", opts.order);
   return `${COMPUTE_PATH}/executions?${q}`;
 }
@@ -498,6 +532,8 @@ export function computeExecutions(
     limit: number;
     filters?: ComputeFilters;
     window?: { from: string; to: string } | null;
+    /** A caller-pinned insertion watermark (a breakdown link's `asOf`); default: read now. */
+    asOf?: number | null;
     cursor?: ExecutionCursor | null;
   },
 ): ComputeExecutions {
@@ -511,7 +547,7 @@ export function computeExecutions(
   // page — NOT a timestamp (a collection pass stamps `collected_at` before it awaits history, so its
   // later inserts can carry an earlier time) and NOT rowid (retention deletes rows and SQLite can
   // reissue the highest deleted rowid). Upserts keep their sequence, so membership stays stable.
-  const snapshot = cursor ? cursor.s : (db.all<{ m: number | null }>("SELECT n AS m FROM compute_command_usage_seq WHERE id = 1")[0]?.m ?? 0);
+  const snapshot = cursor ? cursor.s : (opts.asOf ?? insertionWatermark(db));
   // A cursor carries its listing's filters; they are authoritative for every later page.
   const filters = cursor ? cursor.q : (opts.filters ?? {});
   const order = opts.order;

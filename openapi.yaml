@@ -1583,7 +1583,7 @@ components:
           required: [key, executionsUrl]
           properties:
             key: { type: string }
-            executionsUrl: { type: string, description: "Drill-down (issue 1560) — the listComputeExecutions query (app-relative) for the commands behind this row." }
+            executionsUrl: { type: string, description: "Drill-down (issue 1560) — the listComputeExecutions query (app-mount-relative: no leading slash; resolve against the app mount) for the commands behind this row." }
     ComputeExecution:
       type: object
       description: One foreground Bash command behind a compute aggregate (issue 1560). Identifiers, classification enums and counters only — never the command, arguments or output. Counters are null unless measured.
@@ -1609,7 +1609,7 @@ components:
         cpuSeconds: { type: number, nullable: true }
         wallSeconds: { type: number, nullable: true }
         maxRssBytes: { type: number, nullable: true }
-        historyUrl: { type: string, description: "The authorized getAgentInstanceHistory read (app-relative) for this command's agent history. Expired history reads as empty." }
+        historyUrl: { type: string, description: "The authorized getAgentInstanceHistory read (app-mount-relative: no leading slash; resolve against the app mount) for this command's agent history. Expired history reads as empty." }
     ComputeExecutions:
       type: object
       required: [items, page, since, from, to, filters, order, collection]
@@ -7146,6 +7146,11 @@ paths:
           schema: { type: string, format: date-time }
           example: "2026-01-02T00:00:00.000Z"
           description: "Pin the window end (exclusive; with `from`)."
+        - name: asOf
+          in: query
+          required: false
+          schema: { type: integer, minimum: 0 }
+          description: "Pin membership to rows collected at or before this insertion watermark (breakdown links carry it)."
         - name: order
           in: query
           required: false

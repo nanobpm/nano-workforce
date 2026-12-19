@@ -134,5 +134,9 @@ aggregate it came from.
   into the projection. History the engine has already expired reads as empty, while the projection
   row stays listed.
 - Every breakdown group carries `executionsUrl`: the executions query for that row, pinned to the
-  breakdown's exact `from`/`to` window so it matches the aggregate when followed later. Velocity rows
-  link through it, then on to `historyUrl`.
+  breakdown's exact `from`/`to` window and its insertion watermark (`asOf`), so it matches the
+  aggregate when followed later — even if a command inside that window is collected in between.
+  Velocity rows link through it, then on to `historyUrl`.
+- `executionsUrl` and `historyUrl` are app-mount-relative (no leading slash): resolve them against
+  the app's mount base (`new URL(link, appMountBase)`), so they work standalone and under the
+  console App-View proxy alike.

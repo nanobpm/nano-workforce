@@ -135,7 +135,7 @@ test("the history link also selects the correlated ASSISTANT call item that carr
      VALUES ('A', '5', 'L0', 'c1', 'npm', 'test', 'repo'), ('A', '6', 'L1', 'c1', 'npm', 'test', 'repo')`,
   );
   const [e] = computeExecutions(db, { ...q({}), nowMs: NOW }).items;
-  assertEquals(e?.historyUrl, "/app/api/agentic/agent-instances/A/history?historyItemKey=7&callHistoryItemKey=6");
+  assertEquals(e?.historyUrl, "app/api/agentic/agent-instances/A/history?historyItemKey=7&callHistoryItemKey=6");
 });
 
 test("a reused tool-call id links the LATEST call at or before the result, never an earlier or later one", () => {
@@ -147,7 +147,7 @@ test("a reused tool-call id links the LATEST call at or before the result, never
      VALUES ('A', '3', 'L1', 'c1', 'git', 'other', 'repo'), ('A', '6', 'L1', 'c1', 'npm', 'test', 'repo'), ('A', '9', 'L1', 'c1', 'rm', 'other', 'repo')`,
   );
   const [e] = computeExecutions(db, { ...q({}), nowMs: NOW }).items;
-  assertEquals(e?.historyUrl, "/app/api/agentic/agent-instances/A/history?historyItemKey=7&callHistoryItemKey=6");
+  assertEquals(e?.historyUrl, "app/api/agentic/agent-instances/A/history?historyItemKey=7&callHistoryItemKey=6");
 });
 
 test("a result whose only same-id call comes LATER links no call item", () => {
@@ -159,7 +159,7 @@ test("a result whose only same-id call comes LATER links no call item", () => {
      VALUES ('A', '10', 'L1', 'c1', 'npm', 'test', 'repo')`,
   );
   const [e] = computeExecutions(db, { ...q({}), nowMs: NOW }).items;
-  assertEquals(e?.historyUrl, "/app/api/agentic/agent-instances/A/history?historyItemKey=7");
+  assertEquals(e?.historyUrl, "app/api/agentic/agent-instances/A/history?historyItemKey=7");
 });
 
 test("invalid inputs are rejected, not ignored", () => {
@@ -220,8 +220,8 @@ test("rows carry identifiers, classification and counters only, plus the authori
     "measurementState", "model", "processInstanceKey", "producedAt", "repo", "rootProcessInstanceKey", "scope", "stage", "status", "wallSeconds", "worker",
   ]);
   assertEquals(e?.cpuSeconds, 2.5);
-  assertEquals(e?.historyUrl, "/app/api/agentic/agent-instances/A/history?historyItemKey=7");
-  assertEquals(computeHistoryUrl({ agentInstanceKey: "B/x", historyItemKey: "8" }), "/app/api/agentic/agent-instances/B%2Fx/history?historyItemKey=8");
+  assertEquals(e?.historyUrl, "app/api/agentic/agent-instances/A/history?historyItemKey=7");
+  assertEquals(computeHistoryUrl({ agentInstanceKey: "B/x", historyItemKey: "8" }), "app/api/agentic/agent-instances/B%2Fx/history?historyItemKey=8");
 });
 
 test("deleted history: an execution whose engine history expired is still listed from the projection", () => {
@@ -240,7 +240,7 @@ test("a Velocity breakdown row links to exactly the executions behind its aggreg
   const g = computeBreakdown(db, { since: "7d", by: "command", nowMs: NOW, filters: { status: "COMMITTED" } }).groups.find((x) => x.key === "git");
   assertEquals(
     g?.executionsUrl,
-    `/app/api/compute/executions?since=7d&from=${encodeURIComponent(iso(7 * 24 * 3_600_000))}&to=${encodeURIComponent(iso(0))}&command=git&status=COMMITTED`,
+    `app/api/compute/executions?since=7d&from=${encodeURIComponent(iso(7 * 24 * 3_600_000))}&to=${encodeURIComponent(iso(0))}&command=git&status=COMMITTED&asOf=2`,
   );
   const query = Object.fromEntries(new URL(g?.executionsUrl ?? "", "http://localhost").searchParams);
   // Followed later: the link carries the breakdown's exact window, so a newer command in the new
@@ -249,7 +249,7 @@ test("a Velocity breakdown row links to exactly the executions behind its aggreg
   const out = computeExecutions(db, { ...q(query), nowMs: NOW + 3_600_000 });
   assertEquals([out.from, out.to], [iso(7 * 24 * 3_600_000), iso(0)]);
   assertEquals([out.page.totalItems, out.items[0]?.historyItemKey], [g?.commands, "2"]);
-  assertEquals(computeExecutionsUrl({ since: "24h", filters: {}, order: "rss" }), "/app/api/compute/executions?since=24h&order=rss");
+  assertEquals(computeExecutionsUrl({ since: "24h", filters: {}, order: "rss" }), "app/api/compute/executions?since=24h&order=rss");
 });
 
 test("retention deleting the watermark row between pages cannot let a reused rowid join the pinned set", () => {
@@ -328,4 +328,45 @@ test("cursor-only continuation keeps a wall or RSS ordering (order inferred from
     assertEquals([...first.items, ...next.items].map((e) => e.historyItemKey), ["4", "3", "2", "1"]);
     assertEquals(parseComputeExecutionsQuery({ cursor, order: "cpu" }).ok, false, "explicit mismatched order still rejected");
   }
+});
+
+test("a breakdown link pins its insertion watermark: a late insert inside the window does not join the drill-down", () => {
+  const db = freshDb();
+  insert(db, { key: "1", family: "git" });
+  const g = computeBreakdown(db, { since: "24h", by: "command", nowMs: NOW }).groups.find((x) => x.key === "git");
+  assertEquals(g?.commands, 1);
+  // Collected later, but produced INSIDE the breakdown's window.
+  insert(db, { key: "2", family: "git", at: iso(60_000) });
+  const query = Object.fromEntries(new URL(g?.executionsUrl ?? "", "http://localhost/").searchParams);
+  const out = computeExecutions(db, { ...q(query), nowMs: NOW + 60_000 });
+  assertEquals([out.page.totalItems, out.items.map((e) => e.historyItemKey)], [1, ["1"]]);
+  // Without the watermark the same window would see both — the pin is what keeps the counts equal.
+  const { asOf: _drop, ...unpinned } = query;
+  assertEquals(computeExecutions(db, { ...q(unpinned), nowMs: NOW + 60_000 }).page.totalItems, 2);
+  for (const bad of ["-1", "1.5", "x", "99999999999999999999"]) assertEquals(parseComputeExecutionsQuery({ asOf: bad }).ok, false, bad);
+});
+
+test("an asOf that disagrees with the cursor's membership snapshot is rejected", () => {
+  const db = freshDb();
+  insert(db, { key: "1" });
+  insert(db, { key: "2" });
+  const cursor = computeExecutions(db, { ...q({ limit: "1" }), nowMs: NOW }).page.endCursor ?? "";
+  assertEquals(parseComputeExecutionsQuery({ cursor, asOf: "2" }).ok, true);
+  assertEquals(parseComputeExecutionsQuery({ cursor, asOf: "1" }).ok, false);
+});
+
+test("drill-down links are app-mount-relative: they resolve under the embedded console mount and standalone", () => {
+  const db = freshDb();
+  insert(db, { inst: "A", key: "7", family: "git" });
+  const g = computeBreakdown(db, { since: "24h", by: "command", nowMs: NOW }).groups[0];
+  const e = computeExecutions(db, { ...q({}), nowMs: NOW }).items[0];
+  for (const link of [g?.executionsUrl ?? "", e?.historyUrl ?? ""]) {
+    assertEquals(link.startsWith("/"), false, link);
+    const mounted = new URL(link, "https://example.com/console/app-view/Workforce/");
+    assertEquals(mounted.pathname.startsWith("/console/app-view/Workforce/app/api/"), true, mounted.href);
+    assertEquals(new URL(link, "https://example.com/").pathname.startsWith("/app/api/"), true);
+  }
+  // The embedded round trip: the mounted executions link parses back to the same listing.
+  const back = Object.fromEntries(new URL(g?.executionsUrl ?? "", "https://example.com/console/app-view/Workforce/").searchParams);
+  assertEquals(computeExecutions(db, { ...q(back), nowMs: NOW }).page.totalItems, g?.commands);
 });
