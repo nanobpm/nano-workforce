@@ -11,6 +11,7 @@
 // target/output is redacted before logging (ADR 0004 pinned decision 2).
 import type { AppJobHandler } from "@nanobpm/urban";
 import { listEnvelope } from "../../app/apiShape.ts";
+import { type DependencyStateBatcher, sharedDependencyStates } from "../../app/dependencyStates.ts";
 import { getLineage } from "../../app/lineage.ts";
 import {
   defaultProbeExec,
@@ -71,7 +72,14 @@ function unresolvedTargetDetail(rawProbe: unknown): string | null {
   const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null;
   const target = isRecord(rawProbe) ? rawProbe.target : undefined;
   assertWellFormedTarget(target);
-  if (typeof target !== "string" || target.trim() === "") return "wait gate: unresolved target (not ready)";
+  if (typeof target !== "string" || target.trim() === "") {
+    // A `pr` wait runs only after its upstream producer finished (#1495 review): a producer that did not
+    // skip yet emitted no PR can never bind one, so raise it now instead of waiting out the timeout.
+    // (A skipped producer is satisfied earlier by `skippedTargetDetail`.)
+    const kind = isRecord(rawProbe) && typeof rawProbe.kind === "string" ? rawProbe.kind.trim() : "";
+    if (kind === "pr") throw new ProbeUnobservableError("pr: cannot observe target — upstream emitted no PR reference (unresolved target)");
+    return "wait gate: unresolved target (not ready)";
+  }
   return null;
 }
 
@@ -206,7 +214,14 @@ export function __setProbeExecForTest(exec: ProbeExec | undefined): ProbeExec | 
 }
 
 function resolveProbeExec(): ProbeExec {
-  return probeExecOverride ?? defaultProbeExec();
+  return probeExecOverride ?? withDependencyStates(defaultProbeExec(), sharedDependencyStates());
+}
+
+/** Give the executor the batched `blockedOn` dependency read (issue #1509). An executor that already
+ * supplies one (a test seam) keeps it. */
+export function withDependencyStates(exec: ProbeExec, batcher: DependencyStateBatcher): ProbeExec {
+  if (exec.readDependencyState) return exec;
+  return { ...exec, readDependencyState: (repo, number) => batcher.lookup({ repo, number }) };
 }
 
 /** Give the executor an in-process lineage read over the app's own data (issue #1141), so an `epic`
@@ -221,6 +236,7 @@ export function withLineage(
   return {
     httpGet: (url, headers) => exec.httpGet(url, headers),
     run: (command, env) => exec.run(command, env),
+    ...(exec.readDependencyState ? { readDependencyState: exec.readDependencyState } : {}),
     readLineage: async (root) => {
       const thread = await read(data, root);
       return listEnvelope(thread ? [thread] : []);

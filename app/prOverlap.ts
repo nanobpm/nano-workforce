@@ -128,6 +128,21 @@ export function needsLiveReadiness(status: string | null | undefined): boolean {
 export interface OverlapLiveReadiness {
   follower?: boolean | null;
   leader?: boolean | null;
+  /** The leader is PARKED (issue #1416): its status reads merge-ready (`waiting_deps`) but it is itself
+   * held on a pending dependency OTHER than this follower, so it cannot land now. A parked leader has
+   * no readiness signal of its own; it is treated as not-ready-but-yieldable — a ready follower swaps
+   * ahead of it instead of waiting on the leader's unrelated prerequisite. */
+  leaderParked?: boolean;
+  /** The follower is parked on a pending dependency other than this leader: it cannot land first
+   * either, so the edge is never swapped toward it (no ping-pong between two parked PRs). */
+  followerParked?: boolean;
+}
+
+/** Whether a PR at `status` is PARKED on a dependency (issue #1416): it sits in `waiting_deps` and
+ * `hasOtherPendingDependency` — a dependency other than the overlap peer under evaluation is still
+ * unmerged. The ONE parked predicate the overlap re-evaluation shares. */
+export function isParked(status: string | null | undefined, hasOtherPendingDependency: boolean): boolean {
+  return String(status ?? "") === "waiting_deps" && hasOtherPendingDependency;
 }
 
 export function overlapHold(
@@ -137,9 +152,11 @@ export function overlapHold(
 ): OverlapHold {
   // Asymmetric on unknown, so the edge never flips on a guess: an unknown live verdict keeps the
   // LEADER ready (no swap) and keeps the FOLLOWER not-ready (no swap).
-  const leaderReady = isMergeReady(leaderStatus) && (!needsLiveReadiness(leaderStatus) || live.leader !== false);
+  const leaderReady =
+    isMergeReady(leaderStatus) && !live.leaderParked && (!needsLiveReadiness(leaderStatus) || live.leader !== false);
   if (leaderReady) return "leader-ready";
-  const followerReady = isMergeReady(followerStatus) && (!needsLiveReadiness(followerStatus) || live.follower === true);
+  const followerReady =
+    isMergeReady(followerStatus) && !live.followerParked && (!needsLiveReadiness(followerStatus) || live.follower === true);
   if (!followerReady) return "follower-not-ready";
   return "swap";
 }

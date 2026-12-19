@@ -732,6 +732,7 @@ test("startFeature: `effective` echoes exactly the seeded variables (issue #1059
     convergeOnly: null,
     maxRounds: null,
     blockedOn: null,
+    readiness: null,
     autoResolveEscalations: vars.autoResolveEscalations,
     customInstructions: { present: true, length: vars.customInstructions.length },
     baseBranch: vars.baseBranch,

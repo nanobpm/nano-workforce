@@ -19,19 +19,22 @@
 // the code-first twin) so the automated review stays decoupled from the orchestration.
 import { Server } from "node:http";
 import { createNanoSdkEngineClient, runFromEnv, selectHost } from "@nanobpm/urban";
+import { agentJobAttempts } from "./app/agentActivationLedger.ts";
 import { type AgenticChannelHandle, mountAgenticChannel } from "./app/agentic/channel.ts";
 import { makeElementInstanceResolver } from "./app/agentic/element-instance.ts";
 import { mountAgenticModeEndpoint } from "./app/agentic/mode-endpoint.ts";
 import { mountConsoleRedirect, resolveConsoleOrigin } from "./app/consoleRedirect.ts";
+import { readEnvOr } from "./app/contracts.ts";
 import { createAuthenticatedEngineClient, isNanoSdkClient, setEngineAuth } from "./app/engineAuth.ts";
 import { announceEngine, resolveEngineAddress } from "./app/enginePreflight.ts";
 import { checkGhTransportAtStartup, fetchRateLimit, sampleGhQuota } from "./app/github.ts";
-import { beginGithubQuotaPass, endGithubQuotaPass, githubPassDue, githubQuotaPools, pollDelayForQuotas, scheduleNextGithubPass } from "./app/githubTransient.ts";
+import { beginGithubQuotaPass, beginGithubReviewQuotaPass, endGithubQuotaPass, endGithubReviewQuotaPass, githubPassDue, githubQuotaPools, pollDelayForQuotas, reviewPassAllowed, scheduleNextGithubPass } from "./app/githubTransient.ts";
 import { withGithubStage } from "./app/githubUsage.ts";
 import { registerPullRequestTrackingReadModel } from "./app/prTrackingReadModel.ts";
 import { runEngineReconcile } from "./app/reconcile.ts";
-import { MAX_ROUNDS, pollOnce, sampleGithubUsage } from "./app/service.ts";
+import { MAX_ROUNDS, pollOnce, pollReviews, sampleGithubUsage } from "./app/service.ts";
 import { dependencyDrift, envVar } from "./app/version.ts";
+import { trackWorkerTransports, watchWorkerTransport } from "./app/workerTransport.ts";
 
 // Issue #959: register the app-owned, merge-aware `pull_requests__tracking` read model BEFORE the
 // runtime mounts workers/instance-tracking, so the framework provisions THIS derivation (a landed PR
@@ -77,12 +80,17 @@ try {
 // (`app/engineAuth.ts`), so the preflight, reconcile probes, pollers, demand reader and operations
 // authenticate exactly like the engine client (and share its OAuth token cache).
 const engineAddress = resolveEngineAddress();
+// The client is oca-js directly (issue #1486): its native Falcon authenticates the WebSocket upgrade
+// with the same auth headers, so every strategy runs the workers on `auto` (Falcon when offered).
+const requestedTransport = process.env.CAMUNDA_TRANSPORT ?? "auto";
 const engineSdk = createAuthenticatedEngineClient({
   restAddress: engineAddress.restAddress,
-  transport: process.env.CAMUNDA_TRANSPORT ?? "auto",
+  transport: requestedTransport,
 });
 setEngineAuth(engineSdk.auth);
-const engineSdkClient: unknown = engineSdk.client;
+// Track every job worker so the transport they ACTUALLY selected (rest/falcon) is logged and
+// reported on /app/api/version — a REST fallback must be visible.
+const engineSdkClient: unknown = trackWorkerTransports(engineSdk.client);
 if (!isNanoSdkClient(engineSdkClient)) throw new Error("engine SDK client does not implement the urban NanoSdkClient seam");
 await announceEngine(engineAddress, {
   info: (msg) => host.log("info", msg),
@@ -97,6 +105,7 @@ const engine = await createNanoSdkEngineClient({
 // Manage our own shutdown so the poller is stopped and the process exits (the runtime
 // signal handler would only stop the HTTP server, leaving the poller keeping us alive).
 const app = await runFromEnv({ engine, host, port: PORT, handleSignals: false });
+const stopTransportWatch = watchWorkerTransport((msg) => host.log("info", msg), { requested: requestedTransport });
 
 // Agentic visibility channel (ADR 0056, epic #142). Ride the app's OWN HTTP server so the channel
 // shares the app port (no sidecar). This is the ONLY main.ts wiring for the whole epic — sibling
@@ -132,7 +141,14 @@ if (httpServer instanceof Server) {
       // read model, so the relay slice can key a captured agent session on the element INSTANCE it
       // occupied (unambiguous across a looping / retried job), not just the static element id. A
       // narrow closure — the agentic families never hold the engine handle itself.
-      resolveElementInstance: makeElementInstanceResolver(engine),
+      // #1509: every lookup is scoped to the job's process instance — when the relay does not know it,
+      // it is read from the durable attempt ledger the activation poll fills from the activated jobs.
+      resolveElementInstance: makeElementInstanceResolver(engine, {
+        processInstanceOf: async (jobKey) => {
+          const data = app.data;
+          return data === undefined ? undefined : (await agentJobAttempts(data).get(jobKey))?.process_instance_key;
+        },
+      }),
       log: app.log,
     });
     if (!secure) {
@@ -245,10 +261,46 @@ async function pollLoop(): Promise<void> {
 // stored projection is required.
 if (app.data) void pollLoop();
 
+// Issue #1390: the review-wait pass also runs on its own faster cadence. A full `pollOnce` pass can
+// take ~10 minutes across many tracked PRs, so a PR that parked just after its slot was first visited
+// 15–20 minutes later and its review-wait timer could beat the poller to a landed review. This loop
+// visits every waiting_review PR every NANO_REVIEW_POLL_MS (quota-paced like the GitHub stages;
+// `pollReviews` skips itself while another review pass is in flight, so the two never overlap).
+const REVIEW_POLL_MS = Number(readEnvOr("NANO_REVIEW_POLL_MS"));
+let reviewTimer: ReturnType<typeof setTimeout> | null = null;
+async function reviewLoop(): Promise<void> {
+  try {
+    // Independent, quota-accounted schedule: NOT gated on the full pass being idle or due (a slow
+    // unrelated full-pass stage must not starve review checks), only on the shared quota pools.
+    // `pollReviews` still skips itself while another review pass is in flight (no overlap).
+    // gh mode hides response headers (review reads go through `runGh`), so refresh the quota
+    // observation here before the guard — otherwise this loop reuses the full loop's stale
+    // `remaining` and keeps spending after exhaustion. No-op on the token transport.
+    if (app.data) await sampleGhQuota();
+    // Budget on the REVIEW-sweep cost (measured around this call), not the full-poll cost.
+    if (app.data && reviewPassAllowed(REVIEW_POLL_MS)) {
+      beginGithubReviewQuotaPass();
+      try {
+        await pollReviews(app.data, engine, GITHUB_TOKEN);
+        // gh-transport review reads never refresh the tracker: re-sample before ending the
+        // measurement, or the delta reads 0 and under-budgets the sweep (as the full loop does).
+        await sampleGhQuota();
+      } finally {
+        endGithubReviewQuotaPass();
+      }
+    }
+  } catch (err) {
+    console.error("review poll error:", err);
+  }
+  if (!shuttingDown) reviewTimer = setTimeout(() => void reviewLoop(), REVIEW_POLL_MS);
+}
+if (app.data && Number.isFinite(REVIEW_POLL_MS) && REVIEW_POLL_MS > 0) reviewTimer = setTimeout(() => void reviewLoop(), REVIEW_POLL_MS);
+
 async function drainAndExit(): Promise<void> {
   if (shuttingDown) return;
   shuttingDown = true;
   if (pollTimer) clearTimeout(pollTimer);
+  if (reviewTimer) clearTimeout(reviewTimer);
   // Restore the original request listener set (drops the /console redirect wrapper).
   if (consoleRedirectTeardown) {
     try {
@@ -267,6 +319,7 @@ async function drainAndExit(): Promise<void> {
       await agentic.teardown();
     } catch { /* best-effort channel shutdown */ }
   }
+  stopTransportWatch();
   try {
     await app.stop();
   } catch { /* already stopped */ }

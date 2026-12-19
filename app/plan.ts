@@ -36,6 +36,8 @@ import { type ParsedIssue, parseIssue } from "./issueParse.ts";
 import { clearExclusions } from "./mergeExclusion.ts";
 import type { ReadinessProbe } from "./readiness.ts";
 import { requireRepoEnvelopeVars } from "./repoEnvelope.ts";
+import { LOCK_DRAIN_TIMEOUT } from "./repoLock.ts";
+import { lockRunKeyOf, wakeLockWaiter } from "./repoLockStore.ts";
 import { clearTaskDeltas } from "./taskDelta.ts";
 
 /** The BPMN process this module drives (resources/processes/plan-fanout.bpmn). */
@@ -229,7 +231,7 @@ export const plans = (data: DataLayer) => data.table<Plan>("plans", "plan_key");
 /** A plan row as seen through its derived tracking VIEW (`plans__tracking`): the base columns plus
  * urban's ADR-0065 `derived_status`, which folds the reconciler's terminal edge (out-of-band
  * terminate / in-app cancel → `abandoned`) over the worker-owned transient. */
-type TrackedPlan = Plan & { derived_status: string };
+export type TrackedPlan = Plan & { derived_status: string };
 /** Read-only accessor over the plan derived tracking VIEW. Use this — and read `derived_status`, not
  * `status` — for any terminal/active classification (the shared-base admission filter, the
  * epic-admission idempotency gate), so an out-of-band-terminated epic (whose base row is still
@@ -997,6 +999,10 @@ export async function startPlan(
     await table.update(parsed.planKey, {
       status: "planning",
       task_count: 0,
+      // Drop the prior incarnation's instance key atomically with the reset (PR #1504 review), as
+      // startFeature does: a redelivered job from the OLD instance (e.g. `foldAbandonedPlan`'s CAS
+      // on process_key) must not match the NEW run while createInstance is still pending.
+      process_key: null,
       issue_url: parsed.url,
       title,
       outcome: null,
@@ -1047,6 +1053,8 @@ export async function startPlan(
     // user tasks' `zeebe:assignmentDefinition` resolves (null = unassigned, routed via the
     // `operators` candidate group); an operator/agent can claim/reassign via the task inbox.
     escalationSlaTimeout: ESCALATION_SLA_TIMEOUT,
+    // Bound on the repo-lock wait (issue #1318): the `lock-wait` subprocess's drain-timeout boundary.
+    lockDrainTimeout: LOCK_DRAIN_TIMEOUT,
     escalationAssignee: null,
     // Opt-in escalation steward (issue #889): carried on the instance so child processes inherit it,
     // AND persisted on the `plans` row (the durable source the steward's eligibility reads), so an
@@ -1125,13 +1133,75 @@ export async function startPlan(
     // launch failure rather than a silent `{}` that would degrade every slice to the shared launch dir.
     ...requireRepoEnvelopeVars(parsed.repo, base),
   };
-  const { processInstanceKey } = await engine.createInstance({ processDefinitionId: PLAN_PROCESS_ID, variables: seeded });
+  let processInstanceKey: unknown;
+  try {
+    ({ processInstanceKey } = await engine.createInstance({ processDefinitionId: PLAN_PROCESS_ID, variables: seeded }));
+  } catch (err) {
+    // Dispatch-failure recovery (PR #1504 review): a failed create must not leave the row `planning`
+    // with no key — `alreadyRunning` would refuse every retry and the keyless-plan poller skips it. Fold
+    // it to `failed` (re-admittable) unless a concurrent launch already bound a key. If the create in
+    // fact landed engine-side, that orphan stays fenced: it never gets a bound key, so its lock acquire
+    // (exact incarnation match) and its process_key-CAS folds cannot touch the row.
+    // ONE conditional UPDATE (not read-then-write): a concurrent start that binds its key between a
+    // read and a write would otherwise be clobbered to `failed`.
+    await data
+      .open()
+      .exec(`UPDATE "plans" SET "status" = ?, "updated_at" = ? WHERE "plan_key" = ? AND "process_key" IS NULL AND "status" = ?`, [
+        "failed",
+        now(),
+        parsed.planKey,
+        "planning",
+      ]);
+    throw err;
+  }
   const processKey = processInstanceKey == null ? null : String(processInstanceKey);
   if (processKey != null) {
     await table.update(parsed.planKey, { process_key: processKey, updated_at: now() });
+    // Heal a sibling's dispatch-failure fold (PR #1504 review): if a concurrent start's create failed
+    // while ours was in flight, it folded this shared keyless row to `failed`. That fold requires
+    // process_key IS NULL, so once our key is bound it can no longer fire. Restore `planning` so the lock
+    // acquire does not reject our healthy instance — as ONE conditional UPDATE keyed on OUR process_key
+    // and `failed`: a newer retry that resets the row (clearing the key) in between is never clobbered.
+    // The read only skips the common no-op; the conditional UPDATE is the authoritative guard.
+    const bound = await table.get(parsed.planKey);
+    if (bound?.status === "failed" && bound.process_key === processKey) {
+      await data
+        .open()
+        .exec(`UPDATE "plans" SET "status" = ?, "updated_at" = ? WHERE "plan_key" = ? AND "process_key" = ? AND "status" = ?`, [
+        "planning",
+        now(),
+        parsed.planKey,
+          processKey,
+          "failed",
+        ]);
+    }
+    // The instance may already have reached `lock-acquire` and been refused by the exact incarnation
+    // fence while its key was unbound: wake it now that the key is bound (a lost wake falls back to
+    // the lock-recheck timer).
+    const runKey = lockRunKeyOf({ planKey: parsed.planKey });
+    if (runKey) await wakeLockWaiter(engine, runKey);
   }
   return { planKey: parsed.planKey, processKey, effective: deriveEffectiveSettings(seeded) };
 }
 
 /** The implement-cell's per-type SLA seed (issue #1336) for a plan run on the global default. */
 const IMPLEMENT_SLA = agentSlaForJobType({ timeout: AGENT_SLA_TIMEOUT, source: "default" }, "senior:feature");
+
+/** The `outcome` a plan carries when a human abandons it after its repo-lock wait timed out
+ *  (plan-fanout.bpmn `lock-drain-escalation`, issue #1318). */
+export const PLAN_LOCK_ABANDONED_OUTCOME = "repo lock never drained (abandoned)";
+
+/** Persist a human's lock-drain abandon on the EXACT plan incarnation the instance owns: a guarded CAS
+ * on plan_key + process_key + a live base status, so a resubmitted plan is never clobbered and a
+ * retried job is idempotent. Without it the instance ends COMPLETED with a taskless `planning` row,
+ * and {@link pollTasklessPlanTermination} (app/service.ts) would fold it to `done` / "planner emitted
+ * no tasks", losing the operator's decision. Returns whether a row was changed. */
+export async function foldAbandonedPlan(data: DataLayer, planKey: string, processKey: string, outcome: string): Promise<boolean> {
+  const res = await data
+    .open()
+    .exec(
+      `UPDATE "plans" SET "status" = ?, "outcome" = ?, "updated_at" = ? WHERE "plan_key" = ? AND "process_key" = ? AND "status" IN (?, ?)`,
+      ["abandoned", outcome, new Date().toISOString(), planKey, processKey, "planning", "dispatched"],
+    );
+  return res.changed > 0;
+}

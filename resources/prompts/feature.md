@@ -236,6 +236,19 @@ you on the right side of it:
 So: deliver the whole thing → `Closes #N`. Split it → `Refs #N`, file the
 remainder, and link it with `Deferred-to: #<new-issue>`.
 
+**Follow-up provenance (issue #1259).** Every follow-up issue you file (a deferred remainder, a residual
+finding, an out-of-scope bug you found) MUST carry this hidden marker as the LAST line of its body, so
+the app harvests it when your PR merges even if you forget to link it:
+
+```
+<!-- nwf:followup parent=<variables.issue> branch=feat/<task.id> run=<task.id> -->
+```
+
+Once your PR exists you may name it instead of the branch (`pr=owner/repo#<n>`). Still link each one in
+the PR body with `Deferred-to:` / `Tracked-in:` / `Follow-up:` — the marker is the safety net, not a
+substitute. On merge the app lists every harvested follow-up and, per the run's `followUps` policy,
+opens one review task (default) or dispatches them itself.
+
 
 > **Do not request the Copilot review yourself.** When you report your draft PR as
 > `opened`, the app enrolls it into the review-convergence loop and requests the initial

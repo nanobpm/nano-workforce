@@ -11,7 +11,7 @@ import { addOverlapDependency, releaseOverlapEdgesOnDepsTimeout, reevaluateOverl
 
 const noBodies = { fetchBody: async () => null, updateBody: async () => {} };
 const noRefresh = { refreshBodies: async () => {} };
-const noIo = { ...noRefresh, laneEdges: async () => [], liveLandable: async () => null };
+const noIo = { ...noRefresh, laneEdges: async () => [], liveLandable: async () => null, depMerged: async () => false };
 
 function realDb(statuses: Record<string, string>) {
   const db = new DatabaseSync(":memory:");
@@ -297,5 +297,141 @@ test("a deps-timeout rewait restores waiting_deps after a stale deps-cleared pub
   assertEquals(await restoreDepsWaitAfterTimeout(data, "o/r#1", ""), false);
   const st = db.prepare(`SELECT pr_key, status FROM pull_requests ORDER BY pr_key`).all().map((r) => `${r.pr_key}:${r.status}`);
   assertEquals(st, ["o/r#1:waiting_deps", "o/r#2:merging", "o/r#3:merged"]);
+  db.close();
+});
+
+// Issue #1416: a PARKED leader (waiting_deps, held on another pending prerequisite) has no readiness
+// signal of its own — it reads merge-ready by status yet cannot land. It must yield to a ready follower.
+test("a parked leader (waiting_deps on another pending prerequisite) yields to a ready follower", async () => {
+  const { data, db, edges } = realDb({ "o/r#1": "waiting_deps", "o/r#2": "waiting_deps", "o/r#9": "converging" });
+  await addOverlapDependency(data, "o/r#2", "o/r#1", [], rows("o/r#2", "o/r#1"));
+  await unionDependencies(data, "o/r#1", ["o/r#9"], "", noBodies);
+  const changed = await reevaluateOverlapOrdering(data, "", noIo);
+  assertEquals(changed, [{ pr_key: "o/r#2", depends_on_key: "o/r#1", action: "swapped" }]);
+  assertEquals(edges(), ["o/r#1->o/r#2", "o/r#1->o/r#9 (hard)"]);
+  // Stable: the new leader is not parked, so the order holds on the next pass.
+  assertEquals(await reevaluateOverlapOrdering(data, "", noIo), []);
+  db.close();
+});
+
+test("a waiting_deps leader whose other prerequisites have merged is ready (not parked) and keeps its follower", async () => {
+  const { data, db, edges } = realDb({ "o/r#1": "waiting_deps", "o/r#2": "waiting_deps", "o/r#9": "merged" });
+  await addOverlapDependency(data, "o/r#2", "o/r#1", [], rows("o/r#2", "o/r#1"));
+  await unionDependencies(data, "o/r#1", ["o/r#9"], "", noBodies);
+  assertEquals(await reevaluateOverlapOrdering(data, "", noIo), []);
+  assertEquals(edges(), ["o/r#1->o/r#9 (hard)", "o/r#2->o/r#1"]);
+  db.close();
+});
+
+test("two parked PRs never ping-pong: a parked follower does not take the lead from a parked leader", async () => {
+  const { data, db, edges } = realDb({ "o/r#1": "waiting_deps", "o/r#2": "waiting_deps", "o/r#8": "converging", "o/r#9": "converging" });
+  await addOverlapDependency(data, "o/r#2", "o/r#1", [], rows("o/r#2", "o/r#1"));
+  await unionDependencies(data, "o/r#1", ["o/r#9"], "", noBodies);
+  await unionDependencies(data, "o/r#2", ["o/r#8"], "", noBodies);
+  assertEquals(await reevaluateOverlapOrdering(data, "", noIo), []);
+  assertEquals(edges(), ["o/r#1->o/r#9 (hard)", "o/r#2->o/r#1", "o/r#2->o/r#8 (hard)"]);
+  db.close();
+});
+
+test("fan-in: a follower held only by several PARKED overlap leaders takes the lead on each (PR #1513 review)", async () => {
+  const { data, db, edges } = realDb({
+    "o/r#1": "waiting_deps",
+    "o/r#2": "waiting_deps",
+    "o/r#3": "waiting_deps",
+    "o/r#8": "converging",
+    "o/r#9": "converging",
+  });
+  await addOverlapDependency(data, "o/r#3", "o/r#1", [], rows("o/r#3", "o/r#1"));
+  await addOverlapDependency(data, "o/r#3", "o/r#2", [], rows("o/r#3", "o/r#2"));
+  await unionDependencies(data, "o/r#1", ["o/r#9"], "", noBodies);
+  await unionDependencies(data, "o/r#2", ["o/r#8"], "", noBodies);
+  const changed = await reevaluateOverlapOrdering(data, "", noIo);
+  assertEquals(changed.map((c) => `${c.pr_key}->${c.depends_on_key}:${c.action}`).sort(), ["o/r#3->o/r#1:swapped", "o/r#3->o/r#2:swapped"]);
+  assertEquals(edges(), ["o/r#1->o/r#3", "o/r#1->o/r#9 (hard)", "o/r#2->o/r#3", "o/r#2->o/r#8 (hard)"]);
+  assertEquals(await reevaluateOverlapOrdering(data, "", noIo), []);
+  db.close();
+});
+
+test("fan-in: a follower with its own pending HARD prerequisite stays behind its parked overlap leaders", async () => {
+  const { data, db, edges } = realDb({
+    "o/r#1": "waiting_deps",
+    "o/r#2": "waiting_deps",
+    "o/r#3": "waiting_deps",
+    "o/r#7": "converging",
+    "o/r#8": "converging",
+    "o/r#9": "converging",
+  });
+  await addOverlapDependency(data, "o/r#3", "o/r#1", [], rows("o/r#3", "o/r#1"));
+  await addOverlapDependency(data, "o/r#3", "o/r#2", [], rows("o/r#3", "o/r#2"));
+  await unionDependencies(data, "o/r#1", ["o/r#9"], "", noBodies);
+  await unionDependencies(data, "o/r#2", ["o/r#8"], "", noBodies);
+  await unionDependencies(data, "o/r#3", ["o/r#7"], "", noBodies);
+  assertEquals(await reevaluateOverlapOrdering(data, "", noIo), []);
+  assertEquals(edges(), ["o/r#1->o/r#9 (hard)", "o/r#2->o/r#8 (hard)", "o/r#3->o/r#1", "o/r#3->o/r#2", "o/r#3->o/r#7 (hard)"]);
+  db.close();
+});
+
+test("an untracked prerequisite already merged on GitHub does not park a follower (read once per pass)", async () => {
+  const { data, db, edges } = realDb({ "o/r#1": "waiting_deps", "o/r#2": "waiting_deps", "o/r#9": "converging" });
+  await addOverlapDependency(data, "o/r#2", "o/r#1", [], rows("o/r#2", "o/r#1"));
+  await unionDependencies(data, "o/r#1", ["o/r#9"], "", noBodies);
+  await unionDependencies(data, "o/r#2", ["o/r#7"], "", noBodies); // o/r#7 untracked
+  const reads: string[] = [];
+  const depMerged = async (k: string) => {
+    reads.push(k);
+    return k === "o/r#7";
+  };
+  const changed = await reevaluateOverlapOrdering(data, "", { ...noIo, depMerged });
+  assertEquals(changed, [{ pr_key: "o/r#2", depends_on_key: "o/r#1", action: "swapped" }]);
+  assertEquals(edges(), ["o/r#1->o/r#2", "o/r#1->o/r#9 (hard)", "o/r#2->o/r#7 (hard)"]);
+  assertEquals(reads.length, new Set(reads).size); // each key read at most once per pass
+  db.close();
+});
+
+test("an untracked prerequisite whose GitHub read fails stays pending (fail closed)", async () => {
+  const { data, db, edges } = realDb({ "o/r#1": "waiting_deps", "o/r#2": "waiting_deps", "o/r#9": "converging" });
+  await addOverlapDependency(data, "o/r#2", "o/r#1", [], rows("o/r#2", "o/r#1"));
+  await unionDependencies(data, "o/r#1", ["o/r#9"], "", noBodies);
+  await unionDependencies(data, "o/r#2", ["o/r#7"], "", noBodies);
+  const depMerged = async () => {
+    throw new Error("boom");
+  };
+  assertEquals(await reevaluateOverlapOrdering(data, "", { ...noIo, depMerged }), []);
+  assertEquals(edges(), ["o/r#1->o/r#9 (hard)", "o/r#2->o/r#1", "o/r#2->o/r#7 (hard)"]);
+  db.close();
+});
+
+test("a tracked prerequisite merged manually (row still converged) does not park a follower", async () => {
+  const { data, db, edges } = realDb({ "o/r#1": "waiting_deps", "o/r#2": "waiting_deps", "o/r#7": "converged", "o/r#9": "converging" });
+  await addOverlapDependency(data, "o/r#2", "o/r#1", [], rows("o/r#2", "o/r#1"));
+  await unionDependencies(data, "o/r#1", ["o/r#9"], "", noBodies);
+  await unionDependencies(data, "o/r#2", ["o/r#7"], "", noBodies); // o/r#7 tracked, merged out-of-band
+  const depMerged = async (k: string) => k === "o/r#7";
+  const changed = await reevaluateOverlapOrdering(data, "", { ...noIo, depMerged });
+  assertEquals(changed, [{ pr_key: "o/r#2", depends_on_key: "o/r#1", action: "swapped" }]);
+  assertEquals(edges(), ["o/r#1->o/r#2", "o/r#1->o/r#9 (hard)", "o/r#2->o/r#7 (hard)"]);
+  db.close();
+});
+
+test("overlapHold: parked flags make a side not ready", () => {
+  assertEquals(overlapHold("waiting_deps", "waiting_deps"), "leader-ready");
+  assertEquals(overlapHold("waiting_deps", "waiting_deps", { leaderParked: true }), "swap");
+  assertEquals(overlapHold("waiting_deps", "waiting_deps", { leaderParked: true, followerParked: true }), "follower-not-ready");
+});
+
+test("a follower that cannot take the lead never triggers prerequisite merge reads (status gate first)", async () => {
+  // F waiting_review is not merge-ready: no swap is possible whatever the leader's parked state, so
+  // the leader's unmerged prerequisite must not be probed (PR #1513 review — no wasted GitHub reads).
+  const { data, db, edges } = realDb({ "o/r#1": "waiting_deps", "o/r#2": "waiting_review", "o/r#9": "converged" });
+  await addOverlapDependency(data, "o/r#2", "o/r#1", [], rows("o/r#2", "o/r#1"));
+  await unionDependencies(data, "o/r#1", ["o/r#9"], "", noBodies);
+  const reads: string[] = [];
+  const depMerged = async (k: string) => {
+    reads.push(k);
+    return false;
+  };
+  assertEquals(await reevaluateOverlapOrdering(data, "", { ...noIo, depMerged }), []);
+  assertEquals(reads, []);
+  assertEquals(edges(), ["o/r#1->o/r#9 (hard)", "o/r#2->o/r#1"]);
   db.close();
 });

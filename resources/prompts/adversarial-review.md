@@ -53,7 +53,16 @@ global/host state. You may run the project's tests and linters to confirm a susp
    so `roundEntryHead == HEAD` and the range diff would be empty), or not an ancestor —
    review the whole PR (`gh pr diff <prNumber> --repo <repo>`). Read
    enough of the surrounding code to judge each change in context.
-2. **Read what the round was answering.** Skim the latest Copilot review and the open
+   - **Skip generated files.** Do not review or report on generated artifacts: `*.gen.*`
+     files, `nano-generated/` / `generated/` directories, files whose header says they are
+     generated (e.g. `// Code generated … DO NOT EDIT`, `@generated`), or paths marked
+     `linguist-generated` in `.gitattributes`. A defect there is fixed at its generator.
+   - **From round 3 on, stay inside this round's diff.** When `round` is greater than 2,
+     review only `roundEntryHead..HEAD` and judge only the lines it changed. Do **not**
+     expand to "was the whole class fixed" across the codebase — that hunt already ran in
+     the earlier rounds.
+2. **Read what the round was answering** (rounds 1–2 only; from round 3 on skip the
+   "whole class" question). Skim the latest Copilot review and the open
    review threads (`gh pr view <prNumber> --repo <repo> --comments`, or
    `gh api repos/<repo>/pulls/<prNumber>/reviews`). For each finding the round fixed,
    ask: **was the whole class fixed, or only the cited instance?**
@@ -79,12 +88,26 @@ global/host state. You may run the project's tests and linters to confirm a susp
 
 ## Result (job result variables)
 
-Return **exactly** these two variables (plus the optional `friction` key described below, if you hit friction):
+Return **exactly** these three variables (plus the optional `friction` key described below, if you hit friction):
 
 | var                   | type   | meaning                                                      |
 |-----------------------|--------|--------------------------------------------------------------|
-| `adversarialFindings` | string | the findings, one per line: `path:line: what breaks, and the fix (severity)`. **Empty string when there is nothing worth another pass.** A non-empty value sends the PR back to the review-round agent. |
+| `adversarialFindings` | string | the **blocking** findings, one per line: `path:line: what breaks, and the fix (blocking)`. **Empty string when nothing blocks.** A non-empty value sends the PR back to the review-round agent. |
+| `adversarialMinor`    | string | the **minor** findings, same one-per-line format ending `(minor)`. Empty string when none. They are posted once as a PR note and never re-dispatch the round. |
 | `adversarialSummary`  | string | one or two sentences on what you checked                     |
+
+### Severity — only blocking findings cost a round
+
+Classify every finding as exactly one of:
+
+- **blocking** — a correctness bug, a security hole, data loss, or a broken contract
+  (signature, wire shape, env key, caller/test/doc mismatch) **within this round's diff**.
+  Only these go in `adversarialFindings`.
+- **minor** — everything else: hardening ideas, a sibling that is not actually reachable,
+  naming, docs, an extra test that would be nice. These go in `adversarialMinor`.
+
+Tag every line with its severity, `(blocking)` or `(minor)`. An untagged line in
+`adversarialFindings` is treated as blocking; a finding on a generated file is dropped.
 
 Do **not** return `status`, `summary`, or any other variable (the optional `friction` key is the sole exception). They belong to the
 review-round agent, and overwriting them corrupts the round record.
@@ -96,7 +119,7 @@ Prose in your output is **not** parsed. Write a flat JSON object to
 
 ```sh
 cat > "$AGENT_RESULT_FILE" <<'EOF'
-{"adversarialFindings":"src/parse.ts:42: the new allow-list regex is unanchored, so 'xadmin' matches; anchor it with ^...$ (high)\nsrc/parse.test.ts:88: the test only covers the cited input, not the unanchored bypass; add a case (medium)","adversarialSummary":"Reviewed round-3 diff (2 files); the regex fix is incomplete."}
+{"adversarialFindings":"src/parse.ts:42: the new allow-list regex is unanchored, so 'xadmin' matches; anchor it with ^...$ (blocking)","adversarialMinor":"src/parse.test.ts:88: the test only covers the cited input, not the unanchored bypass; add a case (minor)","adversarialSummary":"Reviewed round-3 diff (2 files); the regex fix is incomplete."}
 EOF
 ```
 
@@ -104,7 +127,7 @@ Clean example:
 
 ```sh
 cat > "$AGENT_RESULT_FILE" <<'EOF'
-{"adversarialFindings":"","adversarialSummary":"Reviewed round-3 diff (4 files); siblings, error paths and tests check out."}
+{"adversarialFindings":"","adversarialMinor":"","adversarialSummary":"Reviewed round-3 diff (4 files); siblings, error paths and tests check out."}
 EOF
 ```
 

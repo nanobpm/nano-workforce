@@ -113,6 +113,7 @@ known at submit time, carried as a process variable and stored on the DB row.
 │      ├── addressed  → <adversarial pass due? (#844)>                                             │
 │      │  (or waiting)    ├── pass due (addressed, or first push; budget unspent)                  │
 │      │                  │      → [Adversarial review] (service task, taskType: senior:adversarial-review) │
+│      │                  │          → [Triage findings by severity] (pr.adversarial-triage, #1361) │
 │      │                  │          → <findings?> ── findings → re-dispatch [Review round] (round unchanged) │
 │      │                  │                          └── clean → [Record round]                    │
 │      │                  └── disabled / budget spent → [Record round]                             │
@@ -159,6 +160,20 @@ before this app's poller solicits the Copilot review (the only `waiting_review` 
 clean result records the round and proceeds to `[Check progress]`. The pass budget is
 `MAX_ADVERSARIAL_PASSES` (default 1,
 `NANO_PR_MAX_ADVERSARIAL_PASSES=0` disables the stage).
+
+**Adversarial severity gate, budget and metrics (issue #1361).** The agent reports
+`adversarialFindings` (blocking) and `adversarialMinor`, each line tagged `(blocking)` or
+`(minor)`. A `[Triage findings by severity]` step (`pr.adversarial-triage`, the one canonical
+split in `app/adversarialTriage.ts`) runs after every pass: it keeps only **blocking**
+findings (correctness, security, data loss, a broken contract; an untagged line counts as
+blocking) in `adversarialFindings` — so only those re-dispatch `[Review round]` — drops
+findings on generated files (`*.gen.*`, `nano-generated/`, `generated/`), posts the minor
+findings as **one PR note**, and records `{round, pass, findingsBlocking, findingsMinor,
+durationMs}` on `adversarial_passes` (the Velocity page's `adversarial_hit_rate` grid shows
+the per-day hit rate next to rounds-to-merge). The stage also has a per-PR budget: it runs
+only in rounds `1..advRounds` (`NANO_PR_ADVERSARIAL_ROUNDS`, default 2; 0 disables it), on
+top of the per-round pass cap. From round 3 on the prompt confines the pass to this round's
+diff and skips the "whole class" hunt.
 
 **Durable adjudication auto-resume (issue #806).** A human's answer to a `wait-answer`
 is remembered durably, keyed by `(PR, canonical question fingerprint)` — the
@@ -1483,6 +1498,22 @@ the subject row) is ever touched; everything else is fail-closed out.
   false `resolved`). Human-only / irreversible kinds (`merge-approval`, `acp-permission`,
   readiness gates, `feature-blocked`, `conformance-`/`empty-plan-`escalation) are refused before the
   agent is even dispatched.
+- **Closer-look gates (issue #1358, ADR 0007).** A Copilot "Needs a closer look" assessment
+  (`wait-answer`/`wait-merge-answer` parked by issue #1037) is steward-eligible on opted-in work. The
+  agent returns an `assessment` (`accept` + follow-up issues per residual finding, or `fix` + concrete
+  instructions and a test); the record step applies the ONE policy in `app/closerLookSteward.ts`:
+  **abstain** when the verdict or assessment touches security/credentials/secrets/auth, data loss, a
+  breaking API/wire change, or a design/scope question; a **per-PR round cap**
+  (`NANO_CLOSER_LOOK_MAX_ROUNDS`, default 3) after which it **accepts with deferred follow-ups by
+  default**; and a loop guard that abstains when the PR escalates again after that. An accept posts
+  `nano-assessment: accept <sha7> — reason` with AGENT attribution (`<!-- nano-agent -->` plus
+  `<!-- nano-steward-assessment task=<key> -->`, naming the user task) after every host guard has
+  passed, then completes the task as the steward. The marker is public text and grants nothing alone:
+  gates count it ONLY when the named task is a steward-claimed closer-look gate of THIS PR/head with an
+  unreverted steward `accept` completion in the ledger (`loadStewardGrants`), report it as
+  `escalation-steward` (never
+  resumed as a human decision), and the completer admits an automated closer-look answer only from
+  the steward record step. Merge audit rows for a steward decision use method `steward-assessment`.
 - **The reviewable record.** Every final decision (`resolved`/`abstained`) is listed in
   Auto-resolutions, attributed to the steward agent, where an operator can **Dismiss** (reviewed, no
   action) or **Intervene** (stepped in) with a note — a record is never a hidden machine decision.
