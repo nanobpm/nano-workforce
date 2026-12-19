@@ -117,18 +117,22 @@ export function filedBeforeMerge(createdAt: string | null | undefined, mergedAt:
  *  run's PR (null before it opens one). Any key other than `prKey` means the branch was reused. A
  *  restart of a run that never opened a PR leaves no prior-run row, so `feature_runs.restarts` (bumped on
  *  every re-seed; pre-upgrade rows are seeded as unknown = 1) is the PR-independent evidence. Returns
- *  true unless ONE unrestarted feature run whose PR is `prKey` proves a single incarnation. */
+ *  true unless the parent has exactly ONE feature run (case-insensitively), unrestarted, whose PR is `prKey` proves a single incarnation. */
 export function parentHasOtherIncarnation(db: { all: (sql: string, params?: unknown[]) => unknown[] }, parentRef: string, prKey: string): boolean {
   const prior = db.all("SELECT 1 FROM followup_prior_runs WHERE feature_key = ? COLLATE NOCASE AND pr_key <> ? COLLATE NOCASE LIMIT 1", [parentRef, prKey]);
   if (prior.length > 0) return true;
   // Fail closed on ABSENT evidence too (PR #1546 review): only a single-issue `feature_runs` row can
   // prove one incarnation. A parent with no such row (an epic, whose re-plan deletes and reuses slice
   // task ids/branches with no run history, or an unknown parent) cannot prove the branch names one run.
-  const proven = db.all(
-    "SELECT 1 FROM feature_runs WHERE feature_key = ? COLLATE NOCASE AND restarts = 0 AND pr_key = ? COLLATE NOCASE LIMIT 1",
-    [parentRef, prKey],
-  );
-  return proven.length === 0;
+  // Require EXACTLY ONE case-insensitive parent row (PR #1546 review): `feature_key` is stored
+  // case-sensitively, so `O/R#1` and `o/r#1` can be two runs of one issue; any ambiguity fails closed.
+  const rows = db.all("SELECT restarts, pr_key FROM feature_runs WHERE feature_key = ? COLLATE NOCASE LIMIT 2", [parentRef]);
+  if (rows.length !== 1) return true;
+  const row = rows[0];
+  if (!row || typeof row !== "object") return true;
+  const restarts = "restarts" in row ? row.restarts : null;
+  const pr = "pr_key" in row ? row.pr_key : null;
+  return !(restarts === 0 && typeof pr === "string" && pr.toLowerCase() === prKey.toLowerCase());
 }
 
 // ── Persistence ────────────────────────────────────────────────────────────────────────────────
