@@ -144,9 +144,9 @@ function seriesTimes(s) {
   return (s?.series ?? []).map((p) => p.t);
 }
 
-/** The displayed markup's identity (head + every chart SVG), from parts already built. Pure. */
+/** The displayed markup's identity (filters + head + every chart SVG), from parts already built. Pure. */
 export function partsKey(parts) {
-  return JSON.stringify([parts.shape, parts.head, parts.charts.map((c) => [c.id, c.svg])]);
+  return JSON.stringify([parts.shape, parts.filters, parts.head, parts.charts.map((c) => [c.id, c.svg])]);
 }
 
 /**
@@ -195,7 +195,7 @@ export function capacityChartRows(s, id) {
 }
 
 /**
- * The summary → its independently updatable parts: the head (filters, tiles, row count) and each
+ * The summary → its independently updatable parts: the filters, the head (tiles, row count) and each
  * chart's SVG. `shape` changes only when the section's structure does (samples vs none). Pure.
  */
 export function capacityParts(s, width) {
@@ -214,7 +214,7 @@ export function capacityParts(s, width) {
   ].join("")}</div>${coverageNote(since, t)}`;
   const series = s.series ?? [];
   if (!series.length) {
-    return { shape: "empty", head: `${filters}${tiles}<p class="muted">No capacity samples recorded for this range yet.</p>`, charts: [] };
+    return { shape: "empty", filters, head: `${tiles}<p class="muted">No capacity samples recorded for this range yet.</p>`, charts: [] };
   }
   const labels = series.map((p) => hourLabel(p.t, since));
   const charts = chartSpecs(series).map(({ id, title, lines, extra }) => ({
@@ -223,8 +223,8 @@ export function capacityParts(s, width) {
     lines,
     svg: renderLineChartSvg(labels, lines, { label: title, width, height: 220, points: series.length <= 48, ...extra }),
   }));
-  const head = `${filters}${tiles}<p class="muted">${esc(series.length)} hour(s) · ${esc(s.source === "raw" ? "raw samples" : "hourly rollup")}</p>`;
-  return { shape: `charts:${charts.map((c) => c.id).join(",")}`, head, charts };
+  const head = `${tiles}<p class="muted">${esc(series.length)} hour(s) · ${esc(s.source === "raw" ? "raw samples" : "hourly rollup")}</p>`;
+  return { shape: `charts:${charts.map((c) => c.id).join(",")}`, filters, head, charts };
 }
 
 /**
@@ -238,7 +238,7 @@ export function renderCapacity(s, opts = {}) {
 }
 
 /** Already-built parts → the section HTML, so a caller holding the parts never re-renders the SVGs. Pure. */
-function assembleCapacity(s, { head, charts }, openTables = new Set()) {
+function assembleCapacity(s, { filters, head, charts }, openTables = new Set()) {
   const times = (s.series ?? []).map((p) => p.t);
   const body = charts
     .map(({ id, title, lines, svg }) => {
@@ -249,7 +249,7 @@ function assembleCapacity(s, { head, charts }, openTables = new Set()) {
     .join("");
   // An EMPTY live region is mounted with the view so a later stale notice is announced when its
   // text changes (a region inserted already populated may not be read out).
-  return `<div class="velocity capacity"><p data-part="stale" role="status"></p><div data-part="head">${head}</div>${body}</div>`;
+  return `<div class="velocity capacity"><p data-part="stale" role="status"></p><div data-part="filters">${filters}</div><div data-part="head">${head}</div>${body}</div>`;
 }
 
 /**
@@ -313,18 +313,22 @@ export function mountCapacity(host, opts = {}) {
     host.innerHTML = html;
     restoreFocus(f);
   }
-  // Same structure as what is mounted: patch each part on its own (issue #1327). The head (filters,
-  // tiles) and each chart SVG are replaced only when their own markup changed; an open data table is
+  // Same structure as what is mounted: patch each part on its own (issue #1327). The filters, the head
+  // (tiles) and each chart SVG are replaced only when their own markup changed; an open data table is
   // never replaced — only the rows whose timestamp or values changed are, so a value change too small
   // to move the chart line still reaches the table, and a tile-only change leaves the table untouched.
   function patch(prev, next) {
+    const filtersEl = host.querySelector(`[data-part="filters"]`);
     const headEl = host.querySelector(`[data-part="head"]`);
-    if (!headEl) return false;
-    if (prev.parts.head !== next.parts.head) {
+    if (!filtersEl || !headEl) return false;
+    // The filter controls are their own part: a metrics-only refresh (tiles, coverage note) never
+    // remounts them, so an open select menu stays open for a keyboard user.
+    if (prev.parts.filters !== next.parts.filters) {
       const f = captureFocus();
-      headEl.innerHTML = next.parts.head;
+      filtersEl.innerHTML = next.parts.filters;
       if (f.filter) restoreFocus({ filter: f.filter });
     }
+    if (prev.parts.head !== next.parts.head) headEl.innerHTML = next.parts.head;
     // Timestamps are shared across every open table; each table's rows come from the lines the
     // parts already projected, so a poll never re-derives the chart specs.
     let times;

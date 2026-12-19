@@ -199,12 +199,16 @@ test("mountCapacity patches parts in place: an open table keeps its element, foc
     const table = host.querySelector('details[data-chart="utilisation"] table');
     assert(table, "opening fills the table");
     const rows = [...host.querySelectorAll('details[data-chart="utilisation"] tbody tr')];
+    const selects = [...host.querySelectorAll("select[data-filter]")];
+    assertEquals(selects.length, 3);
     // Tile-only change: the open table (and every row) is the same element afterwards.
     next = { ...summary, tiles: { ...summary.tiles, deepestQueue: 99 } };
     await pollOnce(1000);
     assertEquals(counter.writes, 1, "no full rebuild");
     assert(host.innerHTML.includes("99"), "tile updated");
     assert(host.querySelector('details[data-chart="utilisation"] table') === table, "table not replaced by a tile-only change");
+    // A metrics-only refresh keeps the filter controls mounted (an open select menu stays open).
+    assert([...host.querySelectorAll("select[data-filter]")].every((el, i) => el === selects[i]), "filter selects not replaced");
     assert([...host.querySelectorAll('details[data-chart="utilisation"] tbody tr')].every((r, i) => r === rows[i]), "rows untouched");
     // A value change too small to matter on the chart still reaches its row, and only that row.
     const series = summary.series.map((p: { utilisationPct: number | null }, i: number) => (i === 0 ? { ...p, utilisationPct: (p.utilisationPct ?? 0) + 0.01 } : p));
