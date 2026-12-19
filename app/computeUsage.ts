@@ -17,6 +17,7 @@
 
 import type { SqliteDb } from "@nanobpm/urban";
 import type { ComputeBreakdown, ComputeCollection, ComputeGroup, ComputeMetrics, ComputePoint, ComputeSummary } from "../nano-generated/api-io.d.ts";
+import { canonicalProducedAt } from "./computeCollect.ts";
 import { readEnv } from "./contracts.ts";
 
 export type { ComputeBreakdown, ComputeCollection, ComputeMetrics, ComputeSummary };
@@ -141,7 +142,7 @@ export function computeRows(db: SqliteDb, fromIso: string, toIso: string): Compu
        FROM compute_command_usage u
        LEFT JOIN agent_job_attempts a ON a.job_key = u.job_key
       WHERE u.produced_at >= ? AND u.produced_at < ?`,
-    [fromIso, toIso],
+    [canonicalProducedAt(fromIso) ?? fromIso, canonicalProducedAt(toIso) ?? toIso],
   );
   return rows.map((r) => ({
     producedAt: r.produced_at,

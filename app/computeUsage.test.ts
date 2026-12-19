@@ -5,8 +5,8 @@ import { test } from "node:test";
 import type { AgentHistoryRecord, SqliteDb } from "@nanobpm/urban";
 import { assertEquals } from "#test-assert";
 import { applyMigrationSet, readMigrationSetFromDisk } from "../test/migrations.ts";
-import { writeRunRecords } from "./computeCollect.ts";
-import { computeAuthorized, computeBreakdown, computeCollection, computeSummary, metricsOf, parseComputeDimension, parseComputeFilters, parseComputeRange, percentile } from "./computeUsage.ts";
+import { canonicalProducedAt, writeRunRecords } from "./computeCollect.ts";
+import { computeAuthorized, computeBreakdown, computeCollection, computeRows, computeSummary, metricsOf, parseComputeDimension, parseComputeFilters, parseComputeRange, percentile } from "./computeUsage.ts";
 
 function freshDb(): SqliteDb {
   const raw = new DatabaseSync(":memory:");
@@ -253,4 +253,20 @@ test("a nonempty bucket with no measured command reports unknown (null) CPU/wall
   const empty = metricsOf([]);
   assertEquals(empty.cpuSeconds, 0);
   assertEquals(empty.wallSeconds, 0);
+});
+
+test("produced_at is canonicalised so mixed-precision timestamps compare correctly at window bounds", () => {
+  assertEquals(canonicalProducedAt("2026-12-19T15:29:09Z"), "2026-12-19T15:29:09.000Z");
+  assertEquals(canonicalProducedAt("2026-12-19T15:29:09.374Z"), "2026-12-19T15:29:09.374Z");
+  assertEquals(canonicalProducedAt(null), null);
+  assertEquals(canonicalProducedAt("not-a-date"), "not-a-date");
+  const db = freshDb();
+  const run = { agent_instance_key: "A", process_instance_key: "P1", root_process_instance_key: "ROOT", process_definition_id: "feature", element_id: "implement" };
+  const at = (key: string, role: "ASSISTANT" | "TOOL_RESULT", producedAt: string) => ({ ...rec(key, role, "COMMITTED"), producedAt }) as AgentHistoryRecord;
+  // Inside the window: whole-second timestamp before a millisecond upper bound in the same second.
+  writeRunRecords(db, run, [at("h1", "ASSISTANT", "2026-12-19T15:29:09Z"), at("h2", "TOOL_RESULT", "2026-12-19T15:29:09Z")], iso(0));
+  assertEquals(computeRows(db, "2026-12-19T15:29:08.500Z", "2026-12-19T15:29:09.374Z").length, 1);
+  // Outside the window: a whole-second lower bound must not admit a millisecond-earlier row, and vice versa.
+  assertEquals(computeRows(db, "2026-12-19T15:29:09.001Z", "2026-12-19T15:29:10Z").length, 0);
+  assertEquals(computeRows(db, "2026-12-19T15:29:09Z", "2026-12-19T15:29:10Z").length, 1);
 });
