@@ -267,3 +267,17 @@ test("#1359 sync never closes a follow-up recorded AFTER the GitHub list was tak
   assert.equal(state(4), "closed", "a row older than the snapshot that GitHub no longer lists is closed");
   assert.equal(state(5), "open", "a row recorded after the snapshot is not closed by it");
 });
+
+test("#1359 a stale sync (list read before a newer sync closed the row) never reopens it", () => {
+  const db = new DatabaseSync(":memory:");
+  db.exec(readFileSync(new URL("../db/migrations/211_deferred_followups.sql", import.meta.url), "utf8"));
+  const sync = { run: (sql: string, params: unknown[] = []) => db.prepare(sql).run(...(params as never[])) };
+  const state = () => (db.prepare("SELECT state FROM deferred_followups").get() as { state: string }).state;
+  recordDeferredFollowUp(sync, { repo: "o/r", number: 5, url: "u", title: "t", sourcePrUrl: null, sourceSha7: null });
+  syncDeferredFollowUps(sync, "o/r", [], new Date(Date.now() + 60_000).toISOString());
+  assert.equal(state(), "closed");
+  const issue = { number: 5, url: "u", title: "stale", body: "", createdAt: "2026-12-10T00:00:00Z" };
+  syncDeferredFollowUps(sync, "o/r", [issue], "2000-01-01T00:00:00.000Z"); // listed before the close
+  assert.equal(state(), "closed");
+  assert.equal((db.prepare("SELECT title FROM deferred_followups").get() as { title: string }).title, "t");
+});
