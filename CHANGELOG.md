@@ -1,3 +1,11 @@
+## [0.294.0](https://github.com/nanobpm/nano-workforce/compare/v0.293.4...v0.294.0) (2026-12-19)
+
+### Features
+
+* **compute:** collect resource usage into a resumable, idempotent SQLite projection ([#1601](https://github.com/nanobpm/nano-workforce/issues/1601)) ([17036a0](https://github.com/nanobpm/nano-workforce/commit/17036a0631dd86bef83a0d60f7871eff69b06707)), closes [#1555](https://github.com/nanobpm/nano-workforce/issues/1555) [#1551](https://github.com/nanobpm/nano-workforce/issues/1551)
+* converge cross-repo (fork) PRs ([#1539](https://github.com/nanobpm/nano-workforce/issues/1539)) ([ab007c6](https://github.com/nanobpm/nano-workforce/commit/ab007c64a10bd15c75d8dda310bc851f231121c8)), closes [#1441](https://github.com/nanobpm/nano-workforce/issues/1441)
+* **friction:** real signal times, outage windows and mechanical fix checks ([#1383](https://github.com/nanobpm/nano-workforce/issues/1383)) ([58b6158](https://github.com/nanobpm/nano-workforce/commit/58b6158c71852d343ce2958359bea8ed1625655b)), closes [#1382](https://github.com/nanobpm/nano-workforce/issues/1382) [#1468](https://github.com/nanobpm/nano-workforce/issues/1468)
+
 ## [0.293.4](https://github.com/nanobpm/nano-workforce/compare/v0.293.3...v0.293.4) (2026-12-19)
 
 ### Bug Fixes
