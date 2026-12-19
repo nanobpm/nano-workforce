@@ -107,6 +107,13 @@ export function withRepoLock<T>(repo: string, fn: () => Promise<T>): Promise<T> 
   return run;
 }
 
+/** Run `fn` OUTSIDE every held per-repo lock context. An engine call (e.g. the `lock-granted` publish)
+ *  can synchronously drive OTHER runs' job handlers (an in-process engine does); they must not inherit
+ *  this context's re-entrancy, or a different run would bypass the mutex instead of queueing on it. */
+function outsideRepoLocks<T>(fn: () => T): T {
+  return repoHeld.exit(fn);
+}
+
 /** Run `fn` under the per-repo lock ONLY if it is free now (or held by this async context); otherwise
  *  resolve `undefined`. The reconciler uses it so a busy repo is retried next pass instead of stalling
  *  the poller behind an admission's unbounded I/O. */
@@ -209,7 +216,7 @@ export async function implicitHolders(data: DataLayer, repo: string, rows?: read
 export async function wakeLockWaiter(engine: LockEngine | null, runKey: string): Promise<void> {
   if (!engine) return;
   try {
-    await engine.publishMessage({ name: LOCK_GRANTED_MESSAGE, correlationKey: runKey, variables: {} });
+    await outsideRepoLocks(() => engine.publishMessage({ name: LOCK_GRANTED_MESSAGE, correlationKey: runKey, variables: {} }));
   } catch (err) {
     console.warn(`[repo-lock] wake ${runKey} failed: ${err}`);
   }
@@ -247,7 +254,7 @@ async function regrant(
       // The acquirer learns its grant from the job result; only a parked waiter needs the message.
       if (runKey === self) continue;
       try {
-        await engine.publishMessage({ name: LOCK_GRANTED_MESSAGE, correlationKey: runKey, variables: { lockGranted: true } });
+        await outsideRepoLocks(() => engine.publishMessage({ name: LOCK_GRANTED_MESSAGE, correlationKey: runKey, variables: { lockGranted: true } }));
       } catch (err) {
         // The waiter's re-check timer re-acquires and finds the row held, so a lost publish only delays.
         console.warn(`[repo-lock] publish ${LOCK_GRANTED_MESSAGE} to ${runKey} failed: ${err}`);
