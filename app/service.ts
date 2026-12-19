@@ -47,6 +47,7 @@ import {
 import { type CapacityJob, deriveCapacityState, isAgentJobType, recordCapacitySamples, rollupCapacity } from "./capacity.ts";
 import { afterAssessmentRelease, type CloserLookState, isSameAssessmentWait, NEW_HEAD_TRIGGER, ownedAssessmentWait, readCloserLook, retireAssessmentWait, sameHead, writeCloserLook } from "./closerLook.ts";
 import { loadStewardGrants } from "./closerLookSteward.ts";
+import { fileHotspotIssues, recordConflictObservation } from "./conflictHotspots.ts";
 import {
   activeConformanceReviews,
   CONFORMANCE_ESCALATION_ELEMENT,
@@ -83,6 +84,7 @@ import {
   classifyMergeability,
   classifyPrLiveness,
   coalesceTitle,
+  createIssue,
   dequeuePr,
   enqueueViaComment,
   ensureFreshHeadRun,
@@ -102,6 +104,7 @@ import {
   fetchPrState,
   fetchReviewThreads,
   fetchTrialMergeAlone,
+  findIssueByMarker,
   githubRest,
   hasCopilotWorkStarted,
   hasPendingCopilotReviewer,
@@ -130,6 +133,7 @@ import { type IssueComment, listIssueComments, retryOutstandingIssuePrLinks } fr
 import { pollLineage } from "./lineage.ts";
 import { DEQUEUED_OUTCOME, hasOutstandingQueueEntry, type NativeArmProbe, outstandingQueueEntry, queueObservationGeneration, recordDequeued } from "./mergeAudit.ts";
 import { mergeGroupWaitReason, pendingSkewRoute, recordMergeGroupEviction, routedRow, skewRouteOverride } from "./mergeGroupSkew.ts";
+import { conflictingFilesAgainstBase } from "./mergeTreeCheck.ts";
 import { type RebaseReviewDecision, rebaseReviewDecision, recordRebaseDecision, reviewVerdictClean } from "./rebaseReviewCarry.ts";
 
 /** The GitHub-backed {@link NativeArmProbe} for `prKey` (issue #1140): asked before an expired native
@@ -5590,6 +5594,45 @@ export async function reconcileStrandedDepsWaiters(
   return woken;
 }
 
+/** Record a merge-loop conflict episode and file split issues for hot files (issue #1498). Never throws. */
+export async function trackConflictHotspot(data: DataLayer, repo: string, number: number, headSha: string, token: string): Promise<void> {
+  try {
+    // The base ref is resolved lazily inside the recorder's first-observation guard (PR #1506 review), so a
+    // repeat observation of an already-recorded DIRTY head makes no metadata request.
+    const baseRef = async () => (await fetchPrMeta(repo, number, token).catch(() => null))?.baseRef ?? null;
+    const recorded = await recordConflictObservation(
+      data,
+      { repo, prNumber: number, headSha, baseRef },
+      (r, n, base, sha) => conflictingFilesAgainstBase(r, n, base, sha, token),
+    );
+    // Filing is NOT gated on a new episode: it runs as its own poller pass (fileConflictHotspotIssues).
+    // Not awaited (PR #1506 review): advisory filing must never delay the poller's merge work.
+    if (recorded) void fileConflictHotspotIssues(data, token);
+  } catch (err) {
+    console.warn(`[hotspots] ${repo}#${number}: ${err}`);
+  }
+}
+
+/** The independent, idempotent split-issue filing pass (issue #1498): every poll, so a failed or
+ * interrupted filing is retried even when no new conflict episode is recorded. Never throws. */
+let filingInFlight = false;
+export async function fileConflictHotspotIssues(data: DataLayer, token: string): Promise<void> {
+  if (filingInFlight) return;
+  filingInFlight = true;
+  try {
+    await fileHotspotIssues(
+      data,
+      (r, title, body) => createIssue(r, title, body, token),
+      (r, marker) => findIssueByMarker(r, marker, token),
+      { nowMs: Date.now() },
+    );
+  } catch (err) {
+    console.warn(`[hotspots] filing pass: ${err}`);
+  } finally {
+    filingInFlight = false;
+  }
+}
+
 export async function pollMerges(data: DataLayer, engine: EngineClient, token: string, engineRest?: EngineRest) {
   const rest = engineRest
     ? {
@@ -5603,6 +5646,11 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
   } catch (err) {
     console.error(`[poller] retire-retry: ${err}`);
   }
+  // 0a) Conflict hot-spot split issues (issue #1498): its own idempotent pass, independent of episodes.
+  // Started, NOT awaited (PR #1506 review): the advisory GitHub writes/searches are unbounded in
+  // count, so awaiting them could starve merge/dependency reconciliation. The in-flight guard keeps
+  // at most one pass running; it never throws.
+  void fileConflictHotspotIssues(data, token);
   // 0b) Overlap ordering is soft (issue #1397): re-evaluate it by readiness BEFORE the dependency
   // check, so a ready follower behind a not-ready leader is released (the edge reversed) this pass.
   try {
@@ -5764,6 +5812,14 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
       // the PR as UNSTABLE. The same handle is reused by the frugal-CI fresh-head-run branch below.
       const protocol = await loadMergeProtocol(repo, token).catch(() => null);
       const verdict = classifyMergeability(st, protocol ?? undefined);
+      // Gate on GitHub's DIRTY state, not the routing verdict: a DIRTY head with a red required check
+      // classifies as `blocked`, yet it is still a conflict episode (PR #1506 review).
+      if (st.mergeStateStatus === "DIRTY" && st.headRefOid) {
+        // Issue #1498: record the conflict episode with its files (once per head) and file a split
+        // issue for any file that crossed the hot-spot threshold. Fire-and-forget — it never delays
+        // or changes the merge routing below.
+        void trackConflictHotspot(data, repo, Number(number), st.headRefOid, token);
+      }
       if (verdict === "draft") {
         // A draft PR is never landable — GitHub refuses the merge outright (issue #454). Three
         // remedies, in order: (1) PROMOTE-AFTER-VALIDATION — a draft that has already passed every

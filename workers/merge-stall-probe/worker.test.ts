@@ -39,6 +39,7 @@ async function run(st: PrState, protocol: MergeProtocol | null, isUpdatePending 
     readState: () => Promise.resolve(st),
     readProtocol: () => Promise.resolve(protocol),
     isUpdatePending: () => isUpdatePending,
+    recordConflict: () => {},
     now: () => 0,
   });
   const job: any = { variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } };
@@ -51,6 +52,7 @@ async function runNullRead(isUpdatePending = false): Promise<Record<string, unkn
     readState: () => Promise.reject(new Error("GitHub unreachable")),
     readProtocol: () => Promise.resolve(null),
     isUpdatePending: () => isUpdatePending,
+    recordConflict: () => {},
     now: () => 0,
   });
   const job: any = { variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } };
@@ -175,6 +177,7 @@ test("merge-stall-probe: an unreadable merge policy keeps the pending clock on a
     readState: () => Promise.resolve(state({ presentCheckNames: [], checkGateConclusions: {}, totalChecks: 0 })),
     readProtocol: () => Promise.resolve(null),
     isUpdatePending: () => false,
+    recordConflict: () => {},
     now: () => 0,
   });
   const job: any = { variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1, stallHead: "abc", checksPendingSince: "2026-12-13T23:00:00Z" } };
@@ -291,6 +294,7 @@ test("merge-stall-probe: a CLEAN head with a pending merge-group skew enters fix
     readState: () => Promise.resolve(state({ mergeStateStatus: "CLEAN" })),
     readProtocol: () => Promise.resolve(DEFAULT_MERGE_PROTOCOL),
     isUpdatePending: () => false,
+    recordConflict: () => {},
     now: () => 0,
   });
   const job: any = { jobKey: "11", variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } };
@@ -362,4 +366,34 @@ test("merge-stall-probe: a toggle deferral with a required check ABSENT still ch
   assertEquals(out.stallRoundsNext, 1);
   assertEquals(out.pendingHold, false);
   assertEquals(out.pendingChecksList, "");
+});
+
+test("a conflict the probe routes straight to rebase is recorded for the hot-spot tracker (PR #1506 review)", async () => {
+  const calls: unknown[][] = [];
+  const mk = (st: PrState, protocol: MergeProtocol | null = null) =>
+    makeHandler({
+      readState: () => Promise.resolve(st),
+      readProtocol: () => Promise.resolve(protocol),
+      isUpdatePending: () => false,
+      recordConflict: (_d, repo, n, sha) => {
+        calls.push([repo, n, sha]);
+      },
+      now: () => 0,
+    });
+  // biome-ignore lint/suspicious/noExplicitAny: minimal job/app doubles for the handler
+  const job: any = { variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } };
+  // biome-ignore lint/suspicious/noExplicitAny: minimal job/app doubles for the handler
+  const app: any = { log: noopLog() };
+  const out = (await mk(state({ mergeStateStatus: "DIRTY", headRefOid: "h1" }))(job, app)) as Record<string, unknown>;
+  assertEquals(out.mergeState, "conflict");
+  assertEquals(calls, [["o/r", 1, "h1"]]);
+  await mk(state({ mergeStateStatus: "CLEAN" }))(job, app);
+  assertEquals(calls.length, 1);
+  // A DIRTY head that also has a failing check classifies as `blocked`, but it is still a genuine
+  // conflict episode: recording keys on GitHub's DIRTY state, not on the remediation verdict.
+  await mk(
+    state({ mergeStateStatus: "DIRTY", headRefOid: "h2", failingChecks: 1, failingCheckNames: ["build"], checkGateConclusions: { build: ["FAILURE"] } }),
+    MERGIFY,
+  )(job, app);
+  assertEquals(calls[1], ["o/r", 1, "h2"]);
 });

@@ -4355,6 +4355,45 @@ export async function addIssueLabels(repo: string, issue: number, labels: string
   if (res === null) throw new Error("no GitHub transport available (gh absent and no GITHUB_TOKEN)");
 }
 
+/** Open an issue in `repo` (issue #1498: the conflict hot-spot split issue). Returns its number and
+ *  URL. Throws on failure or when no transport is usable — a write must never silently no-op. */
+export async function createIssue(
+  repo: string,
+  title: string,
+  body: string,
+  token: string,
+): Promise<{ number: number; url: string }> {
+  if (!isRepoSlug(repo)) throw new Error(`invalid repo slug: ${repo}`);
+  const res = await githubJson("github.create-issue", "POST", `repos/${repo}/issues`, token, { title, body }, GITHUB_REST_TIMEOUT_MS);
+  if (res === null) throw new Error("no GitHub transport available (gh absent and no GITHUB_TOKEN)");
+  const rec = typeof res === "object" && res !== null ? new Map(Object.entries(res)) : new Map<string, unknown>();
+  const number = rec.get("number");
+  const url = rec.get("html_url");
+  if (typeof number !== "number" || typeof url !== "string") throw new Error("issue create returned no number/url");
+  return { number, url };
+}
+
+/** Find an issue (open or closed) in `repo` whose body contains the exact `marker` (issue #1498: the
+ * hot-spot filer reconciles a stale claim against GitHub before it may create again). `null` when the
+ * search answers with no match; THROWS when the search could not run, so the caller never mistakes an
+ * unknown for "never filed". */
+export async function findIssueByMarker(repo: string, marker: string, token: string): Promise<{ number: number; url: string } | null> {
+  if (!isRepoSlug(repo)) throw new Error(`invalid repo slug: ${repo}`);
+  const q = encodeURIComponent(`repo:${repo} is:issue in:body "${marker.replace(/"/g, "")}"`);
+  const res = await githubJson("github.search-issues", "GET", `search/issues?q=${q}&per_page=100`, token, undefined, GITHUB_REST_TIMEOUT_MS);
+  if (res === null || !isRecord(res) || !Array.isArray(res.items)) throw new Error("issue search returned no result");
+  // An incomplete or truncated search cannot prove absence: treat it as unknown (throw) so the caller
+  // never deletes a claim and files a duplicate on a partial read.
+  const total = typeof res.total_count === "number" ? res.total_count : Number.NaN;
+  const incomplete = res.incomplete_results === true || !Number.isFinite(total) || total > res.items.length;
+  for (const raw of res.items) {
+    if (!isRecord(raw) || typeof raw.number !== "number" || typeof raw.html_url !== "string") continue;
+    if (typeof raw.body === "string" && raw.body.includes(marker)) return { number: raw.number, url: raw.html_url };
+  }
+  if (incomplete) throw new Error("issue search incomplete; marker absence unknown");
+  return null;
+}
+
 /** Best-effort read of an issue's lifecycle state (issue #1243: the skipped-run ownership guard and
  * the poller's terminal-but-open reconcile). `null` on ANY failure — the caller decides how to treat
  * an unknown state (the record-feature guard fails CLOSED to an operator escalation; the poller pass
