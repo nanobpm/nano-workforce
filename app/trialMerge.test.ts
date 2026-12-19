@@ -114,7 +114,7 @@ test("trialMergeWaveFromTaskId parses only trial-merge task ids", () => {
 test("trialMergeFromPrRuns: PR-alone evidence decides only from runs fresher than the base tip (#1474)", () => {
   const tip = "2026-12-18T10:00:00Z";
   const job = (name: string, conclusion: string | null, at: string, status = "completed", workflowId = "ci") => ({ name, workflowId, status, conclusion, runCreatedAt: at });
-  const base = { checks: ["test"], mergeable: true, baseTipAt: tip };
+  const base = { checks: [{ name: "test", workflowId: "ci" }], mergeable: true, baseTipAt: tip };
   assertEquals(trialMergeFromPrRuns({ ...base, mergeable: false, jobs: [] }), "merge-conflict");
   assertEquals(trialMergeFromPrRuns({ ...base, jobs: [job("test", "success", "2026-12-18T10:05:00Z")] }), "clean");
   assertEquals(trialMergeFromPrRuns({ ...base, jobs: [job("test", "failure", "2026-12-18T10:05:00Z")] }), "suite-failed");
@@ -127,19 +127,19 @@ test("trialMergeFromPrRuns: PR-alone evidence decides only from runs fresher tha
     "clean",
   );
   assertEquals(trialMergeFromPrRuns({ ...base, jobs: [job("test", null, "2026-12-18T10:09:00Z", "in_progress")] }), null);
-  // Same-named jobs in different workflows are distinct gates: a later success elsewhere never masks a failure.
+  // Evidence must come from the FAILING workflow: an unrelated workflow's same-named green job is no evidence (PR #1541 review).
+  const wfA = { ...base, checks: [{ name: "test", workflowId: "wf-a" }] };
+  assertEquals(trialMergeFromPrRuns({ ...wfA, jobs: [job("test", "success", "2026-12-18T10:06:00Z", "completed", "wf-b")] }), null);
   assertEquals(
-    trialMergeFromPrRuns({ ...base, jobs: [job("test", "failure", "2026-12-18T10:05:00Z", "completed", "wf-a"), job("test", "success", "2026-12-18T10:06:00Z", "completed", "wf-b")] }),
+    trialMergeFromPrRuns({ ...wfA, jobs: [job("test", "failure", "2026-12-18T10:05:00Z", "completed", "wf-a"), job("test", "success", "2026-12-18T10:06:00Z", "completed", "wf-b")] }),
     "suite-failed",
   );
   assertEquals(
-    trialMergeFromPrRuns({ ...base, jobs: [job("test", "success", "2026-12-18T10:05:00Z", "completed", "wf-a"), job("test", null, "2026-12-18T10:06:00Z", "in_progress", "wf-b")] }),
-    null,
-  );
-  assertEquals(
-    trialMergeFromPrRuns({ ...base, jobs: [job("test", "success", "2026-12-18T10:05:00Z", "completed", "wf-a"), job("test", "success", "2026-12-18T10:06:00Z", "completed", "wf-b")] }),
+    trialMergeFromPrRuns({ ...wfA, jobs: [job("test", "success", "2026-12-18T10:05:00Z", "completed", "wf-a"), job("test", "failure", "2026-12-18T10:06:00Z", "completed", "wf-b")] }),
     "clean",
   );
+  // A failure whose workflow is unknown can never be cleared.
+  assertEquals(trialMergeFromPrRuns({ ...base, checks: [{ name: "test", workflowId: null }], jobs: [job("test", "success", "2026-12-18T10:05:00Z")] }), null);
   // Two same-named jobs in ONE run share its timestamp: both are gates, a red second job fails.
   assertEquals(
     trialMergeFromPrRuns({ ...base, jobs: [job("test", "success", "2026-12-18T10:05:00Z"), job("test", "failure", "2026-12-18T10:05:00Z")] }),
@@ -148,7 +148,7 @@ test("trialMergeFromPrRuns: PR-alone evidence decides only from runs fresher tha
   // A selected run still queued (no jobs listed yet) withholds the verdict even if another workflow is green.
   assertEquals(trialMergeFromPrRuns({ ...base, incompleteRuns: 1, jobs: [job("test", "success", "2026-12-18T10:05:00Z")] }), null);
   // Every named check needs fresh evidence.
-  assertEquals(trialMergeFromPrRuns({ ...base, checks: ["test", "lint"], jobs: [job("test", "success", "2026-12-18T10:05:00Z")] }), null);
+  assertEquals(trialMergeFromPrRuns({ ...base, checks: [{ name: "test", workflowId: "ci" }, { name: "lint", workflowId: "ci" }], jobs: [job("test", "success", "2026-12-18T10:05:00Z")] }), null);
   assertEquals(trialMergeFromPrRuns({ ...base, baseTipAt: null, jobs: [job("test", "success", "2026-12-18T10:05:00Z")] }), null);
 });
 

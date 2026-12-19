@@ -8,6 +8,12 @@ import type { MergeProtocol } from "./mergeProtocol.ts";
 
 const now = () => new Date().toISOString();
 
+/** A failed merge-group check to re-verify: its job name and the workflow it failed in (null: unknown). */
+export interface TrialCheck {
+  name: string;
+  workflowId: string | null;
+}
+
 export type TrialMergeResult = "clean" | "merge-conflict" | "suite-failed";
 export type TrialMergeDecision = "proceed" | "escalate";
 
@@ -184,9 +190,11 @@ export interface PrRunJob {
  *   • `clean`          — every named check passed on such a fresh run.
  *   • null             — no verdict: unknown base tip, no checks, a check without a fresh completed
  *                        run (stale evidence never decides — the eviction stays counted).
- *  The latest fresh run per (workflow, check name) wins; every such gate must pass for `clean`. */
+ *  Each check names its failing workflow: only that workflow's same-named jobs are evidence (a green
+ *  `test` of an unrelated workflow never clears a failed one); a check with no workflow id → null.
+ *  The latest fresh run of that workflow wins; every such gate must pass for `clean`. */
 export function trialMergeFromPrRuns(input: {
-  checks: readonly string[];
+  checks: readonly TrialCheck[];
   mergeable: boolean | null;
   baseTipAt: string | null;
   jobs: readonly PrRunJob[];
@@ -199,13 +207,14 @@ export function trialMergeFromPrRuns(input: {
   if (!Number.isFinite(tipMs) || input.checks.length === 0) return null;
   if ((input.incompleteRuns ?? 0) > 0) return null;
   let failed = false;
-  for (const check of new Set(input.checks)) {
-    // Supersede only WITHIN one workflow: a later success in workflow B never masks workflow A's failure.
+  for (const check of input.checks) {
+    if (check.workflowId === null || check.workflowId === "") return null;
+    // Only the failing workflow's own jobs count; within it the latest fresh run wins.
     // Keep EVERY matching job of the latest run: jobs of one run share its timestamp, so two
     // same-named jobs in one run are both gates (a green first job never masks a red second one).
     const latest = new Map<string, { at: number; jobs: PrRunJob[] }>();
     for (const j of input.jobs) {
-      if (j.name !== check) continue;
+      if (j.name !== check.name || j.workflowId !== check.workflowId) continue;
       const at = Date.parse(j.runCreatedAt);
       if (!Number.isFinite(at) || at < tipMs) continue;
       const cur = latest.get(j.workflowId);

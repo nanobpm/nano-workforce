@@ -27,7 +27,7 @@ import type { MergeProtocol } from "./mergeProtocol.ts";
 import { parsePr } from "./prParse.ts";
 import { fetchPrSnapshot, type GraphqlPost, type PrRef, type PrSnapshot, PrSnapshotStore, type RefreshStats, refreshPrSnapshots } from "./prSnapshot.ts";
 import { normalizePrTitle } from "./prTitle.ts";
-import { listingIncomplete, type PrRunJob, type PrWorkflowRun, selectTrialRuns, type TrialMergeResult, trialMergeFromPrRuns } from "./trialMerge.ts";
+import { listingIncomplete, type PrRunJob, type PrWorkflowRun, selectTrialRuns, type TrialCheck, type TrialMergeResult, trialMergeFromPrRuns } from "./trialMerge.ts";
 
 /** A GitHub pull-request review, narrowed to the fields the poller needs. */
 export interface GhReview {
@@ -4578,7 +4578,7 @@ export async function fetchMergeGroupFailures(
   prNumber: number | string,
   since: string | null,
   token: string,
-): Promise<{ failures: { name: string; excerpt: string }[]; group: string } | null> {
+): Promise<{ failures: { name: string; excerpt: string; workflowId?: string }[]; group: string } | null> {
   const get = async (path: string, raw = false): Promise<string | null> => {
     if (await useGh()) return await runGh(["api", path], { site: "github.fetch-merge-group-failures", timeoutMs: 30_000 });
     if (!token) return null;
@@ -4594,12 +4594,12 @@ export async function fetchMergeGroupFailures(
   // AND `timed_out`: a group whose required check keeps timing out is an eviction too.
   const sinceMs = since === null ? Number.NEGATIVE_INFINITY : Date.parse(since);
   const createdQ = since !== null && Number.isFinite(sinceMs) ? `&created=${encodeURIComponent(`>=${new Date(sinceMs).toISOString()}`)}` : "";
-  const runs: { id?: number; head_branch?: string; created_at?: string; conclusion?: string | null }[] = [];
+  const runs: { id?: number; workflow_id?: number; head_branch?: string; created_at?: string; conclusion?: string | null }[] = [];
   for (let page = 1; page <= MERGE_GROUP_RUN_MAX_PAGES; page++) {
     const runsText = await get(`repos/${repo}/actions/runs?event=merge_group&status=completed&per_page=100&page=${page}${createdQ}`);
     if (runsText === null) return null;
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
-    const batch = (JSON.parse(runsText) as { workflow_runs?: { id?: number; head_branch?: string; created_at?: string; conclusion?: string | null }[] }).workflow_runs ?? [];
+    const batch = (JSON.parse(runsText) as { workflow_runs?: { id?: number; workflow_id?: number; head_branch?: string; created_at?: string; conclusion?: string | null }[] }).workflow_runs ?? [];
     runs.push(...batch);
     if (batch.length < 100) break;
   }
@@ -4616,7 +4616,7 @@ export async function fetchMergeGroupFailures(
   const chosen = own;
   const group = chosen[0].head_branch ?? "";
   // Every failed workflow run of that ONE merge-group commit (several workflows may run per group).
-  const failures: { name: string; excerpt: string }[] = [];
+  const failures: { name: string; excerpt: string; workflowId?: string }[] = [];
   for (const run of chosen.filter((r) => r.head_branch === group)) {
     const jobsText = await get(`repos/${repo}/actions/runs/${run.id}/jobs?per_page=100`);
     if (jobsText === null) continue;
@@ -4631,7 +4631,7 @@ export async function fetchMergeGroupFailures(
       } catch {
         // best-effort: the check name alone still drives the decision
       }
-      failures.push({ name: job.name, excerpt });
+      failures.push(typeof run.workflow_id === "number" ? { name: job.name, excerpt, workflowId: String(run.workflow_id) } : { name: job.name, excerpt });
     }
   }
   return { failures, group };
@@ -4640,11 +4640,14 @@ export async function fetchMergeGroupFailures(
 /** Issue #1474: the live trial-merge runner behind `EvictionPorts.trialMergeAlone` — reads this PR's
  * own `pull_request` CI (GitHub's test merge of head ⊕ base) and decides via the pure
  * {@link trialMergeFromPrRuns} whether `checks` pass on the head merged with the CURRENT base alone.
- * Null when unreadable or when no run fresher than the base tip exists (no verdict). */
+ * Null when unreadable, when the PR head is no longer `expectedHead` (the head the eviction is
+ * recorded against — CI of a later push is no evidence about it), or when no run fresher than the
+ * base tip exists (no verdict). */
 export async function fetchTrialMergeAlone(
   repo: string,
   prNumber: number | string,
-  checks: readonly string[],
+  checks: readonly TrialCheck[],
+  expectedHead: string,
   token: string,
 ): Promise<TrialMergeResult | null> {
   const get = async (path: string): Promise<unknown> => {
@@ -4667,7 +4670,7 @@ export async function fetchTrialMergeAlone(
   const pr = rec(await get(`repos/${repo}/pulls/${prNumber}`));
   const headSha = str(rec(pr.head).sha);
   const baseRef = str(rec(pr.base).ref);
-  if (headSha === null || baseRef === null) return null;
+  if (headSha === null || baseRef === null || headSha !== expectedHead) return null;
   const mergeable = typeof pr.mergeable === "boolean" ? pr.mergeable : null;
   const baseSha = str(rec(pr.base).sha);
   const tip = rec(await get(`repos/${repo}/commits/${encodeURIComponent(baseRef)}`));

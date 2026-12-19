@@ -6084,7 +6084,7 @@ export async function classifyMergeGroupEviction(data: DataLayer, pr: { repo: st
       fetchFailures: (s) => fetchMergeGroupFailures(repo, number, s, token),
       prFiles: () => fetchPrFiles(repo, number, token, 30_000),
       // Issue #1474: the live trial-merge runner — this PR's head merged with the current base alone.
-      trialMergeAlone: (checks) => fetchTrialMergeAlone(repo, number, checks, token),
+      trialMergeAlone: (checks, head) => fetchTrialMergeAlone(repo, number, checks, head, token),
       otherPrFiles: async () => {
         const out: string[][] = [];
         for (const status of ["queued", "merging", "waiting_merge"]) {
