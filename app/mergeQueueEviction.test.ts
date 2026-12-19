@@ -14,7 +14,8 @@ import { memHeldQuery } from "../test/memHeldQuery.ts";
 import { memStatusCas } from "../test/memStatusCas.ts";
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { fetchMergeQueueMembership } from "./github.ts";
-import { pollMerges } from "./service.ts";
+import { _clearMergeProtocolCache } from "./mergeProtocol.ts";
+import { MAX_NO_ENTRY_EVICTIONS, NO_ENTRY_EVICTED_OUTCOME, pollMerges, QUEUED_WITHOUT_ENTRY_WINDOW_MS } from "./service.ts";
 
 function memData(): { data: DataLayer; stores: Record<string, any[]> } {
   const stores: Record<string, any[]> = {};
@@ -395,4 +396,119 @@ test("PR #1314 review: a held queued PR whose PR-state read FAILS still attempts
   });
   assertEquals(withdrawals.length > 0, true, "the withdrawal is attempted despite the failed state read");
   assertEquals((stores["merges"] ?? []).filter((r) => r.outcome === "dequeued").length, 0, "unconfirmed → not recorded");
+});
+
+// Issue #1474 review: poller-level coverage of the overdue missing-entry recovery and its bounded
+// budget. A seeded enqueue (`queued` ledger row) plus a controlled clock drives `pollMerges` itself,
+// not just the helpers it composes. Each test uses its own prKey: the unconfirmed-entry window is
+// tracked per PR in a module-level map.
+const ENQUEUED_AT = "2026-08-20T00:00:00.000Z";
+const T0 = Date.parse(ENQUEUED_AT);
+
+/** GitHub stub for the overdue path: membership indeterminate (no native queue node), the PR open
+ *  and BLOCKED, and the repo's merge protocol served from AGENTS.md (`null` → none: the default). */
+function overdueFetch(protocolBlock: string | null) {
+  const base = githubFetch({ mergeableState: "blocked", hasQueue: false, enrolled: false });
+  return (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const u = new URL(String(url));
+    if (u.pathname.endsWith("/contents/AGENTS.md") && protocolBlock !== null) {
+      return Promise.resolve(new Response(`# repo\n\n\`\`\`merge-protocol\n${protocolBlock}\n\`\`\`\n`, { status: 200 }));
+    }
+    if (u.pathname.includes("/contents/")) return Promise.resolve(new Response("not found", { status: 404 }));
+    return base(url, init);
+  };
+}
+
+async function pollAt(nowMs: number, data: DataLayer, engine: EngineClient, protocolBlock: string | null): Promise<void> {
+  const prevNow = Date.now;
+  const prevMode = process.env["NANO_PR_GITHUB_TRANSPORT"];
+  const prevFetch = globalThis.fetch;
+  Date.now = () => nowMs;
+  process.env["NANO_PR_GITHUB_TRANSPORT"] = "token";
+  globalThis.fetch = overdueFetch(protocolBlock) as typeof fetch;
+  _clearMergeProtocolCache();
+  try {
+    await pollMerges(data, engine, "tok");
+  } finally {
+    Date.now = prevNow;
+    globalThis.fetch = prevFetch;
+    _clearMergeProtocolCache();
+    if (prevMode === undefined) delete process.env["NANO_PR_GITHUB_TRANSPORT"];
+    else process.env["NANO_PR_GITHUB_TRANSPORT"] = prevMode;
+  }
+}
+
+function seedEnqueued(stores: Record<string, any[]>, prKey: string, number: number, priorRecoveries = 0): void {
+  stores["pull_requests"] = [queuedRow(prKey, number)];
+  stores["merges"] = [{ id: 1, pr_key: prKey, outcome: "queued", method: "queue", detail: "", at: ENQUEUED_AT }];
+  for (let i = 0; i < priorRecoveries; i++) {
+    stores["merges"].push({ id: 2 + i, pr_key: prKey, outcome: NO_ENTRY_EVICTED_OUTCOME, method: "queue", detail: "", at: ENQUEUED_AT });
+  }
+}
+
+const recoveries = (stores: Record<string, any[]>) => (stores["merges"] ?? []).filter((r) => r.outcome === NO_ENTRY_EVICTED_OUTCOME).length;
+const PAST_WINDOW = QUEUED_WITHOUT_ENTRY_WINDOW_MS + 60_000;
+
+test("#1474 poller: an overdue native missing entry publishes merge-evicted and charges the recovery budget", async () => {
+  const { data, stores } = memData();
+  const { engine, messages } = recordingEngine();
+  seedEnqueued(stores, "o/r#201", 201);
+  // First unconfirmed observation opens the window — nothing published yet.
+  await pollAt(T0 + 60_000, data, engine, null);
+  assertEquals(messages.length, 0, "the window starts at the first unconfirmed observation");
+  assertEquals(stores["pull_requests"][0].status, "queued");
+  // Past the window: re-armed once, and the recovery charged once.
+  await pollAt(T0 + 60_000 + PAST_WINDOW, data, engine, null);
+  assertEquals(messages.length, 1);
+  assertEquals(messages[0].name, "merge-evicted");
+  assertEquals(messages[0].correlationKey, "o/r#201");
+  assertEquals(stores["pull_requests"][0].status, "merging");
+  assertEquals(recoveries(stores), 1);
+});
+
+test("#1474 poller: a Mergify-landed repo never evicts for a missing native entry", async () => {
+  const { data, stores } = memData();
+  const { engine, messages } = recordingEngine();
+  seedEnqueued(stores, "o/r#202", 202);
+  const mergify = JSON.stringify({ land: { method: "mergify-queue" } });
+  await pollAt(T0 + 60_000, data, engine, mergify);
+  await pollAt(T0 + 60_000 + PAST_WINDOW, data, engine, mergify);
+  assertEquals(messages.length, 0, "Mergify has no native queue entry to wait for");
+  assertEquals(stores["pull_requests"][0].status, "queued");
+  assertEquals(recoveries(stores), 0);
+});
+
+test("#1474 poller: an exhausted recovery budget stops re-arming and leaves the landing timeout to escalate", async () => {
+  const { data, stores } = memData();
+  const { engine, messages } = recordingEngine();
+  seedEnqueued(stores, "o/r#203", 203, MAX_NO_ENTRY_EVICTIONS);
+  await pollAt(T0 + 60_000, data, engine, null);
+  await pollAt(T0 + 60_000 + PAST_WINDOW, data, engine, null);
+  assertEquals(messages.length, 0, "no re-arm once the budget is spent");
+  assertEquals(stores["pull_requests"][0].status, "queued");
+  assertEquals(recoveries(stores), MAX_NO_ENTRY_EVICTIONS);
+});
+
+test("#1474 poller: a failed re-arm handoff leaves the budget unchanged and the next pass retries", async () => {
+  const { data, stores } = memData();
+  let fail = true;
+  const messages: any[] = [];
+  const engine = {
+    async publishMessage(msg: any) {
+      if (fail) throw new Error("engine unavailable");
+      messages.push(msg);
+    },
+  } as any as EngineClient;
+  seedEnqueued(stores, "o/r#204", 204);
+  await pollAt(T0 + 60_000, data, engine, null);
+  await pollAt(T0 + 60_000 + PAST_WINDOW, data, engine, null);
+  assertEquals(messages.length, 0);
+  assertEquals(stores["pull_requests"][0].status, "queued", "a failed publish reverts the flip");
+  assertEquals(recoveries(stores), 0, "a failed handoff re-armed nothing, so it charges nothing");
+  // The window was not cleared, so the next pass retries the same recovery straight away.
+  fail = false;
+  await pollAt(T0 + 120_000 + PAST_WINDOW, data, engine, null);
+  assertEquals(messages.length, 1);
+  assertEquals(messages[0].name, "merge-evicted");
+  assertEquals(recoveries(stores), 1);
 });
