@@ -119,10 +119,14 @@ test("#1222 one canonical predicate: liveness (readPrState) agrees with isConfir
 // Issue #1246 review: the merge call's deadline must also bound the post-merge confirmation read —
 // a hung confirmation otherwise pins the transport and the per-PR write fence indefinitely.
 test("#1246 mergePr (gh): a hung post-merge confirmation is cut at the merge deadline -> queued", async () => {
+  // The deadline bounds the WHOLE call, including the stubbed `gh pr merge` spawn. A tight budget (was
+  // 400 ms) let a slow bash spawn under full-suite concurrency expire in the MERGE phase instead — an
+  // uncertain `blocked`, not the confirmation-phase `queued` this test pins (PR #1480 closer look). The
+  // hung read sleeps 30 s, so a 5 s budget still proves the cut while leaving the merge spawn ample slack.
   const t0 = Date.now();
-  const res = await withGhStub("", () => mergePr("o/r", 1137, "", { ...OPTS, timeoutMs: 400 }), "exec sleep 30");
+  const res = await withGhStub("", () => mergePr("o/r", 1137, "", { ...OPTS, timeoutMs: 5_000 }), "exec sleep 30");
   assert.equal(res?.outcome, "queued", "an unconfirmed (timed-out) merge stays uncertain/queued, never terminal");
-  assert.ok(Date.now() - t0 < 10_000, `bounded by the deadline (took ${Date.now() - t0} ms)`);
+  assert.ok(Date.now() - t0 < 20_000, `bounded by the deadline (took ${Date.now() - t0} ms)`);
 });
 
 test("#1246 mergePr (REST): a hung confirmation after an accepted-but-unmerged PUT is aborted at the deadline", async () => {

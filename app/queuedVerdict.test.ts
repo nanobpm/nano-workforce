@@ -10,7 +10,9 @@
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import type { PrState } from "./github.ts";
-import { queuedVerdict } from "./service.ts";
+import { MAX_NO_ENTRY_EVICTIONS, NO_ENTRY_EVICTED_OUTCOME, noEntryEvictionsExhausted, QUEUED_WITHOUT_ENTRY_WINDOW_MS, queuedVerdict, queuedWithoutEntryOverdue, settleNoEntryRecovery, trackUnconfirmedEntry, unexplainedQueueAbsence } from "./service.ts";
+import type { DataLayer } from "@nanobpm/urban";
+import { withTrackingViews } from "../test/trackingViews.ts";
 
 function st(over: Partial<PrState>): PrState {
   return {
@@ -74,4 +76,62 @@ test("#702: indeterminate membership (mergeQueueEntry=null, e.g. Mergify/token G
   }
   // …but a real conflict still evicts regardless of an unprobed membership (token-mode path).
   assertEquals(queuedVerdict(st({ merged: false, mergeStateStatus: "DIRTY", mergeQueueEntry: null })), "evicted");
+});
+
+test("queuedWithoutEntryOverdue: a queued PR with no confirmed queue entry is bounded (#1474)", () => {
+  const now = Date.parse("2026-12-18T12:00:00Z");
+  const old = new Date(now - QUEUED_WITHOUT_ENTRY_WINDOW_MS - 1).toISOString();
+  const fresh = new Date(now - 60_000).toISOString();
+  assertEquals(queuedWithoutEntryOverdue({ merged: false, mergeQueueEntry: null }, old, "gh-merge", now), true);
+  assertEquals(queuedWithoutEntryOverdue({ merged: false, mergeQueueEntry: false }, old, "gh-merge", now), true);
+  assertEquals(queuedWithoutEntryOverdue({ merged: false, mergeQueueEntry: null }, fresh, "gh-merge", now), false);
+  assertEquals(queuedWithoutEntryOverdue({ merged: false, mergeQueueEntry: true }, old, "gh-merge", now), false);
+  assertEquals(queuedWithoutEntryOverdue({ merged: true, mergeQueueEntry: null }, old, "gh-merge", now), false);
+  // Mergify has no native queue entry to observe; an unknown protocol never evicts.
+  assertEquals(queuedWithoutEntryOverdue({ merged: false, mergeQueueEntry: null }, old, "mergify-queue", now), false);
+  assertEquals(queuedWithoutEntryOverdue({ merged: false, mergeQueueEntry: null }, old, null, now), false);
+  assertEquals(queuedWithoutEntryOverdue({ merged: false, mergeQueueEntry: null }, null, "gh-merge", now), false);
+});
+
+test("trackUnconfirmedEntry: the window runs from the first UNCONFIRMED observation, not the enqueue (#1474)", () => {
+  const m = new Map<string, { since: string | null; firstAt: string }>();
+  const since = "2026-12-18T10:00:00Z";
+  const t0 = Date.parse("2026-12-18T10:25:00Z");
+  // Confirmed for 25 min: nothing tracked.
+  assertEquals(trackUnconfirmedEntry(m, "p", since, true, t0), null);
+  // One transient null probe starts a fresh window — it is NOT overdue just because enqueue was long ago.
+  const first = trackUnconfirmedEntry(m, "p", since, null, t0);
+  assertEquals(first, new Date(t0).toISOString());
+  assertEquals(queuedWithoutEntryOverdue({ merged: false, mergeQueueEntry: null }, first, "gh-merge", t0 + 1000), false);
+  // Persisting unconfirmed keeps the original start; past the window it is overdue.
+  const later = t0 + QUEUED_WITHOUT_ENTRY_WINDOW_MS + 1;
+  assertEquals(trackUnconfirmedEntry(m, "p", since, null, later), first);
+  assertEquals(queuedWithoutEntryOverdue({ merged: false, mergeQueueEntry: null }, first, "gh-merge", later), true);
+  // A confirmation clears it; a new generation restarts it.
+  assertEquals(trackUnconfirmedEntry(m, "p", since, true, later), null);
+  assertEquals(trackUnconfirmedEntry(m, "p", "2026-12-18T11:00:00Z", null, later), new Date(later).toISOString());
+});
+
+test("noEntryEvictionsExhausted: missing-entry re-arms are bounded since the last merge (#1474)", () => {
+  const e = (id: number) => ({ id, outcome: NO_ENTRY_EVICTED_OUTCOME });
+  assertEquals(noEntryEvictionsExhausted([e(1), e(2)]), false);
+  assertEquals(noEntryEvictionsExhausted([e(1), e(2), e(3)]), true);
+  assertEquals(MAX_NO_ENTRY_EVICTIONS, 3);
+  assertEquals(noEntryEvictionsExhausted([e(1), e(2), e(3), { id: 4, outcome: "merged" }, e(5)]), false);
+});
+
+test("settleNoEntryRecovery: a failed/lost re-arm handoff never charges the recovery budget (#1474)", async () => {
+  const rows: any[] = [];
+  const data = { table: withTrackingViews(() => ({ async insert(r: any) { rows.push(r); return rows.length; } })) } as any as DataLayer;
+  assertEquals(await settleNoEntryRecovery(data, "o/r#1", "x", false), false);
+  assertEquals(rows.length, 0);
+  assertEquals(await settleNoEntryRecovery(data, "o/r#1", "x", true), true);
+  assertEquals(rows.map((r) => r.outcome), [NO_ENTRY_EVICTED_OUTCOME]);
+});
+
+test("unexplainedQueueAbsence: only a non-conflict confirmed absence with no merge-group failure (#1474 review)", () => {
+  assertEquals(unexplainedQueueAbsence({ mergeQueueEntry: false, mergeStateStatus: "BLOCKED" }, null), true);
+  assertEquals(unexplainedQueueAbsence({ mergeQueueEntry: false, mergeStateStatus: "DIRTY" }, null), false);
+  assertEquals(unexplainedQueueAbsence({ mergeQueueEntry: false, mergeStateStatus: "BLOCKED" }, { decision: "skew" }), false);
+  assertEquals(unexplainedQueueAbsence({ mergeQueueEntry: null, mergeStateStatus: "BLOCKED" }, null), false);
 });

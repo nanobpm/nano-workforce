@@ -91,6 +91,12 @@ curl -sS -X POST __BASE__/actions/start/convergence-loop \
 | `agentSlaTimeout` | string | OPTIONAL per-run agent SLA (issue #1160): an ISO-8601 duration (e.g. `"PT4H"`) bounding this run's agent steps instead of the global `NANO_PR_AGENT_SLA_TIMEOUT` (default `PT2H`). Capped at `PT8H`; a malformed, zero or larger value is a `400` (`nwf start feature\|pr --agentSlaTimeout=PT4H`). Omitted ⇒ a `size:large` label on the issue/PR selects `PT4H`, else the global default (precedence: explicit > label > per-job-type default > global default). The implement (`senior:feature`) job alone has a per-type default of `PT3H` (`NANO_PR_AGENT_SLA_TIMEOUT_FEATURE`, issue #1336; source `type:senior:feature`); every other agent job keeps `PT2H`. A feature's PR (convergence + merge loops) inherits the run's SLA. Echoed as `effective.agentSla` `{timeout, source}`, shown as **Agent SLA** on the feature page, and named in the SLA escalation question. Also accepted by the feature start door. |
 | `customInstructions` | string | OPTIONAL free-text steering appended to **every** converge round's agent prompt (review-round and adversarial-review) under a `## Operator custom instructions` block — e.g. `"commit as josh.wulf@camunda.com"`, `"don't touch file X"`, `"keep the diff small"`. Blank/whitespace is treated as absent (the prompt stays byte-identical to no-instructions); a non-string is a `400`. Persists across reconverge re-dispatches. Read it back as `hasCustomInstructions` on the PR's `/status` row. |
 
+Overlapping PRs (shared changed files) are **not** ordered automatically (issue #1496): the
+overlap is shown as informational and the merge queue and rebase agent handle conflicts. To
+make a PR wait, declare it with `Depends-on: owner/repo#N` in the PR body or `dependsOn`. A
+repo can opt into automatic ordering with `"overlap": { "serialize": true, "minSharedFiles": N }`
+in its merge-protocol descriptor.
+
 Idempotent on the PR key: re-POSTing refreshes the record instead of starting a second
 loop. The 202 response echoes `prKey` and `processInstanceKey`.
 

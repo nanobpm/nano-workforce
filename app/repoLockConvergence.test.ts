@@ -1,10 +1,8 @@
 // Issue #1316: the repo lock on a PR run (convergence-loop.bpmn) — run key `prKey`, the feature-run
 // handoff covered by its parent's lock, the merge-stage rebind, and release on cancel / abandon / merge.
-import type { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
-import { noopLog } from "../test/log.ts";
-import { freshData } from "../test/reconcileDb.ts";
+import { feature, lockRow, pr, REPO, world } from "../test/lockWorld.ts";
 import acquire from "../workers/lock-acquire/worker.ts";
 import release from "../workers/lock-release/worker.ts";
 import { makeHandler as makeMarkMerged } from "../workers/mark-merged/worker.ts";
@@ -24,62 +22,7 @@ import {
 import { withKeyLock } from "./autoAccept.ts";
 import { abandonClosedPr } from "./service.ts";
 
-const REPO = "o/r";
 
-function world() {
-  const { data, raw } = freshData();
-  raw.exec(`CREATE VIEW IF NOT EXISTS feature_runs__tracking AS SELECT *, status AS derived_status FROM feature_runs`);
-  raw.exec(`CREATE VIEW IF NOT EXISTS pull_requests__tracking AS SELECT *, status AS derived_status FROM pull_requests`);
-  const published: string[] = [];
-  // biome-ignore lint/suspicious/noExplicitAny: engine double — only publishMessage is exercised.
-  const engine: any = { publishMessage: async (m: { correlationKey?: string }) => void published.push(String(m.correlationKey)) };
-  // A minimal `table()` surface over the same raw DB for the row-level writers (mark-merged, abandon).
-  const table = (name: string, key: string) => {
-    const where = (q: Record<string, unknown>) => {
-      const ks = Object.keys(q);
-      return { sql: ks.length ? ` WHERE ${ks.map((k) => `"${k}" = ?`).join(" AND ")}` : "", args: ks.map((k) => q[k]) as never[] };
-    };
-    const find = async (q: Record<string, unknown> = {}) => {
-      const w = where(q);
-      return raw.prepare(`SELECT * FROM "${name}"${w.sql}`).all(...w.args).map((r) => ({ ...r }));
-    };
-    return {
-      find,
-      findOne: async (q: Record<string, unknown>) => (await find(q))[0] ?? null,
-      get: async (k: unknown) => (await find({ [key]: k }))[0],
-      insert: async (row: Record<string, unknown>) => {
-        const ks = Object.keys(row);
-        raw.prepare(`INSERT INTO "${name}" (${ks.map((k) => `"${k}"`).join(",")}) VALUES (${ks.map(() => "?").join(",")})`).run(...(ks.map((k) => row[k]) as never[]));
-      },
-      update: async (k: unknown, patch: Record<string, unknown>) => {
-        const ks = Object.keys(patch);
-        raw.prepare(`UPDATE "${name}" SET ${ks.map((c) => `"${c}" = ?`).join(",")} WHERE "${key}" = ?`).run(...(ks.map((c) => patch[c]) as never[]), k as never);
-      },
-    };
-  };
-  // biome-ignore lint/suspicious/noExplicitAny: DataLayer double — raw SQL plus the table() surface above.
-  const full: any = { open: data.open, table };
-  // biome-ignore lint/suspicious/noExplicitAny: AppApi double — data, engine and log only.
-  const app: any = { data: full, engine, log: noopLog() };
-  return { data, full, raw, engine, published, app };
-}
-function pr(raw: DatabaseSync, key: string, status: string, processKey: string | null = null) {
-  raw
-    .prepare(`INSERT INTO pull_requests (pr_key, repo, number, url, status, process_key, created_at, updated_at) VALUES (?, ?, ?, 'u', ?, ?, 't', 't')`)
-    .run(key, REPO, Number(key.split("#")[1]), status, processKey);
-}
-function feature(raw: DatabaseSync, key: string, status: string, processKey: string, prKey: string | null = null) {
-  raw
-    .prepare(
-      `INSERT INTO feature_runs (feature_key, repo, issue_number, issue_url, base_branch, status, process_key, pr_key, created_at, updated_at)
-       VALUES (?, ?, 1, 'u', 'main', ?, ?, ?, 't', 't')`,
-    )
-    .run(key, REPO, status, processKey, prKey);
-}
-const lockRow = (raw: DatabaseSync, runKey: string) => {
-    const r = raw.prepare(`SELECT state, process_key FROM repo_locks WHERE run_key = ?`).get(runKey) as { state: string; process_key: string | null } | undefined;
-    return r ? { state: r.state, process_key: r.process_key } : undefined;
-  };
 // biome-ignore lint/suspicious/noExplicitAny: job double
 const job = (variables: Record<string, unknown>, processInstanceKey = "c1"): any => ({ variables, processInstanceKey });
 

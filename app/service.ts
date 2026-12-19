@@ -86,9 +86,11 @@ import {
   enqueueViaComment,
   ensureFreshHeadRun,
   ensurePromotionPr,
+  type FreshHeadRunResult,
   fetchBranchHead,
   fetchDefaultBranch,
   fetchDraftHold,
+  fetchDraftTransitionCount,
   fetchIssueState,
   fetchLatestCopilotReview,
   fetchMergeGroupFailures,
@@ -98,6 +100,7 @@ import {
   fetchPrReviews,
   fetchPrState,
   fetchReviewThreads,
+  fetchTrialMergeAlone,
   githubRest,
   hasCopilotWorkStarted,
   hasPendingCopilotReviewer,
@@ -144,6 +147,7 @@ import { mergeLandedWaitTimeout } from "./mergeLandedWait.ts";
 import { withMergePolicyLock } from "./mergePolicyLock.ts";
 import {
   draftPromotionReady,
+  type FreshHeadRunAction,
   freshHeadRunAction,
   headRunPresenceCount,
   loadMergeProtocol,
@@ -1974,8 +1978,9 @@ async function submitPrCritical(
     });
     await recordAutoResolveEscalationsSource(data, `pr:${parsed.prKey}`, autoResolve.source);
   }
-  // Automatic overlap detection (issue #1134, always on): serialise this PR behind (or ahead of) any
-  // in-flight PR in the same repo that changes the same files, and make the overlap visible. Runs
+  // Automatic overlap detection (issue #1134): make any overlap with an in-flight PR in the same repo
+  // visible, and — only in a repo that opts in (`overlap.serialize`, issue #1496) — serialise this PR
+  // behind (or ahead of) it. Runs
   // AFTER this PR's row exists, under a per-REPO lock: two overlapping PRs enrolling concurrently are
   // totally ordered, so the second always sees the first's row (and its edges) — neither can miss
   // the other and enroll unserialised.
@@ -2664,7 +2669,8 @@ export async function projectPrRows(
     );
   }
   // Issue #1134: the PR's recorded overlaps with other in-flight PRs (one local read).
-  const overlapsByPr = await readOverlapsByPr(data);
+  // Best-effort for the read-only status view: an unreadable projection shows no overlaps here.
+  const overlapsByPr = await readOverlapsByPr(data).catch(() => new Map<string, PrOverlap[]>());
   // Issue #1397: each overlap edge's hold reason is derived from both PRs' current status.
   const statusByPr = new Map<string, string | null>();
   if (overlapsByPr.size > 0) {
@@ -2701,7 +2707,7 @@ export async function projectPrRows(
         const [follower, leader] = o.relation === "waits-on" ? [p.pr_key, o.other] : [o.other, p.pr_key];
         const reason =
           o.relation === "informational"
-            ? "merges cleanly (no wait)"
+            ? "no merge order enforced (no wait)"
             : o.relation === "released"
               ? "released by the head-of-line cap"
               : overlapStatusReason(statusByPr.get(follower), statusByPr.get(leader), o.hard === true);
@@ -4135,8 +4141,16 @@ export async function promoteDraftUnlessHeld(
   number: number,
   st: PrState,
   protocol: MergeProtocol | undefined,
-  deps: { readDraftHold: DraftHoldReader; markReady: (repo: string, number: number) => Promise<boolean> },
+  deps: {
+    readDraftHold: DraftHoldReader;
+    markReady: (repo: string, number: number) => Promise<boolean>;
+    /** PR #1480 review: an app-owned, same-head pending draft toggle is reconciled BEFORE the hold
+     * guard — the app's own ConvertToDraftEvent must never read as a human hold that strands the PR in
+     * draft. Returns `true` when the restore was applied. Absent/`false` → the normal hold-aware path. */
+    reconcilePendingToggle?: () => Promise<boolean>;
+  },
 ): Promise<"held" | "promoted" | "unpromoted"> {
+  if (deps.reconcilePendingToggle && (await deps.reconcilePendingToggle())) return "promoted";
   if ((await deps.readDraftHold(repo, number)) !== false) return "held";
   if (!draftPromotionReady(st, protocol)) return "unpromoted";
   return (await deps.markReady(repo, number).catch(() => false)) ? "promoted" : "unpromoted";
@@ -4153,6 +4167,60 @@ export async function promoteDraftUnlessHeld(
  * self-heal that can never succeed. One implementation so the two verdicts can never drift (attempt
  * de-dupe, persistence, logging). `ensure` is injectable for tests; production uses the real
  * {@link ensureFreshHeadRun}. */
+/** Prefix of the `fresh_head_run_head` value recording an app-owned draft toggle INTENT for a head,
+ * persisted BEFORE converting (PR #1480 review). It proves nothing about who converted the PR. */
+export const TOGGLE_PENDING_PREFIX = "toggle-pending:";
+/** Prefix recording that the app's convert-to-draft for a head actually HAPPENED (persisted right after
+ * the convert succeeds, before the mark-ready). Only this phase may bypass the human-hold read. */
+export const TOGGLE_CONVERTED_PREFIX = "toggle-converted:";
+
+/** Reads a PR's total draft-state transition count, `null` when unreadable (PR #1480 review). */
+export type DraftTransitionCounter = (repo: string, number: number) => Promise<number | null>;
+
+/** The persisted restore marker: `toggle-pending:<head>@<before>` (intent) or
+ * `toggle-converted:<head>@<before>` (the app's convert is confirmed). */
+export function togglePendingMarker(head: string, transitionsBefore: number, converted = false): string {
+  return `${converted ? TOGGLE_CONVERTED_PREFIX : TOGGLE_PENDING_PREFIX}${head}@${transitionsBefore}`;
+}
+
+/** Pure: parse a restore marker. A marker without a valid snapshot (`before: null`) can never prove the
+ * current draft is the app's own convert, so its restore fails CLOSED into the hold-aware path. */
+export function parseTogglePending(value: string | null | undefined): { head: string; before: number | null; converted: boolean } | null {
+  const converted = value?.startsWith(TOGGLE_CONVERTED_PREFIX) === true;
+  if (!converted && !value?.startsWith(TOGGLE_PENDING_PREFIX)) return null;
+  const rest = (value ?? "").slice((converted ? TOGGLE_CONVERTED_PREFIX : TOGGLE_PENDING_PREFIX).length);
+  const at = rest.lastIndexOf("@");
+  if (at < 0) return { head: rest, before: null, converted };
+  const n = Number(rest.slice(at + 1));
+  return { head: rest.slice(0, at), before: rest.slice(at + 1) !== "" && Number.isInteger(n) && n >= 0 ? n : null, converted };
+}
+
+/**
+ * The `waiting` verdict's two remedies, in their load-bearing order (issue #1478): the CI self-heal
+ * runs FIRST and the head-current review ask is isolated, so a failing review request can never
+ * starve the head run the required checks are waiting on (nor vice versa).
+ */
+export async function runWaitingRemedies(
+  prKey: string,
+  deps: { nudgeCi: (() => Promise<unknown>) | null; askReview: () => Promise<string> },
+): Promise<void> {
+  if (deps.nudgeCi) {
+    try {
+      await deps.nudgeCi();
+    } catch (err) {
+      console.warn(`[poller] fresh-head-run self-heal failed -> ${prKey}: ${err}`);
+    }
+  }
+  try {
+    const asked = await deps.askReview();
+    if (asked !== "none" && asked !== "skipped") {
+      console.log(`[poller] no head-current review while waiting -> review ${asked} -> ${prKey}`);
+    }
+  } catch (err) {
+    console.warn(`[poller] head-current review ask failed -> ${prKey}: ${err}`);
+  }
+}
+
 export async function maybeEnsureFreshHeadRun(
   data: DataLayer,
   repo: string,
@@ -4164,10 +4232,55 @@ export async function maybeEnsureFreshHeadRun(
   pr: PullRequest,
   ensure: typeof ensureFreshHeadRun = ensureFreshHeadRun,
   readDraftHold: DraftHoldReader = (r, n) => fetchDraftHold(r, n, process.env.GITHUB_TOKEN ?? ""),
+  readTransitionCount: DraftTransitionCounter = (r, n) => fetchDraftTransitionCount(r, n, process.env.GITHUB_TOKEN ?? ""),
 ): Promise<boolean> {
+  // APP-OWNED RESTORE INTENT (PR #1480 review): a draft toggle persists `toggle-pending:<head>` BEFORE
+  // converting, so a convert whose mark-ready failed is reconciled on a later pass / after a restart —
+  // and our own ConvertToDraftEvent is never misread as a human hold that wedges the PR in draft.
+  let lastAction = pr.fresh_head_run_head;
+  const pending = parseTogglePending(lastAction);
+  if (pending) {
+    const pendingHead = pending.head;
+    if (!st.isDraft) {
+      if (!pending.converted) {
+        // Intent only: the poller may have stopped BEFORE converting, so the nudge may never have
+        // happened. Settle only on proof the toggle ran (transitions moved); an untouched count means
+        // the toggle never happened → drop the intent and retry the nudge below; unreadable → retry later.
+        const count = pending.before === null ? null : await readTransitionCount(repo, number).catch(() => null);
+        if (count === null) return false;
+        if (count === pending.before) {
+          await prs(data).update(prKey, { fresh_head_run_head: null, updated_at: now() });
+          lastAction = null;
+        } else {
+          await prs(data).update(prKey, { fresh_head_run_head: pendingHead, updated_at: now() });
+          return false;
+        }
+      } else {
+        // The app's convert happened and the PR is ready again (by us or a human): the nudge fired.
+        await prs(data).update(prKey, { fresh_head_run_head: pendingHead, updated_at: now() });
+        return false;
+      }
+    } else {
+      // Bind the bypass to the app's OWN, CONFIRMED convert: the marker must record that our convert
+      // happened AND the timeline must hold exactly one more transition than before it. An intent-only
+      // marker (interrupted before/around the convert — a person may have made this draft), a later
+      // human convert, or an unreadable count → the hold-aware path, never override it.
+      const ownConvert =
+        pending.converted &&
+        pending.before !== null &&
+        pendingHead === st.headRefOid &&
+        (await readTransitionCount(repo, number).catch(() => null)) === pending.before + 1;
+      if (ownConvert) {
+        const restored = (await ensure(repo, number, "ready").catch(() => false)) === true;
+        if (restored) await prs(data).update(prKey, { fresh_head_run_head: pendingHead, updated_at: now() });
+        console.log(`[poller] ${verdict} -> pending draft toggle restore ${restored ? "applied" : "failed"} -> ${prKey}`);
+        return restored;
+      }
+    }
+  }
   const action = freshHeadRunAction(protocol, verdict, headRunPresenceCount(protocol, st), st.isDraft, {
     headRefOid: st.headRefOid,
-    lastActionHeadRefOid: pr.fresh_head_run_head,
+    lastActionHeadRefOid: lastAction,
   });
   if (!action) return false;
   // HUMAN DRAFT HOLD (issue #1140, PR #1314 review): a `"ready"` self-heal UN-DRAFTS the PR, so it is a
@@ -4177,11 +4290,55 @@ export async function maybeEnsureFreshHeadRun(
     console.log(`[poller] ${verdict} -> fresh head run (ready) refused: draft is on a human hold -> ${prKey}`);
     return false;
   }
-  const ok = await ensure(repo, number, action).catch(() => false);
-  if (ok && st.headRefOid) {
-    await prs(data).update(prKey, { fresh_head_run_head: st.headRefOid, updated_at: now() });
+  let toggleUnprovable = false;
+  let onConverted: (() => Promise<void>) | undefined;
+  let verifyConverted: (() => Promise<boolean | null>) | undefined;
+  if (action === "toggle" && st.headRefOid) {
+    // Snapshot the transition count BEFORE converting; unreadable → don't toggle (the restore could not
+    // be proven app-owned later), fall back below like a refused toggle.
+    const before = await readTransitionCount(repo, number).catch(() => null);
+    if (before === null) {
+      toggleUnprovable = true;
+      console.log(`[poller] ${verdict} -> fresh head run (toggle) skipped: draft transitions unreadable -> ${prKey}`);
+    } else {
+      const head = st.headRefOid;
+      await prs(data).update(prKey, { fresh_head_run_head: togglePendingMarker(head, before), updated_at: now() });
+      onConverted = async () => {
+        await prs(data).update(prKey, { fresh_head_run_head: togglePendingMarker(head, before, true), updated_at: now() });
+      };
+      // The convert is ours only if it added exactly one transition to the pre-convert snapshot.
+      // Unreadable → `null` (unknown, not disproven) so the convert evidence is still persisted.
+      verifyConverted = async () => {
+        const count = await readTransitionCount(repo, number).catch(() => null);
+        return count === null ? null : count === before + 1;
+      };
+    }
   }
-  console.log(`[poller] ${verdict} -> fresh head run (${action}) ${ok ? "requested" : "skipped"} -> ${prKey}`);
+  const first = toggleUnprovable ? false : await ensure(repo, number, action, onConverted, verifyConverted).catch((): FreshHeadRunResult => false);
+  if (first === "held") {
+    // The PR was already draft (or the convert could not be proven ours): a person may be holding it.
+    // Never un-draft or reopen it. Closer-look fix: "held" also covers an unreadable/ambiguous gh failure
+    // where the draft state is UNKNOWN (possibly the app's own convert), so KEEP the toggle-pending marker:
+    // its fail-closed restore (intent-only → hold-aware path) is the recovery intent; never record success.
+    console.log(`[poller] ${verdict} -> fresh head run (toggle) left a draft alone: not provably the app's own convert -> ${prKey}`);
+    return false;
+  }
+  if (first === "stranded") {
+    console.log(`[poller] ${verdict} -> fresh head run (toggle) stranded the PR in draft; restore pending -> ${prKey}`);
+    return false;
+  }
+  let ok = first;
+  let applied: FreshHeadRunAction = action;
+  // Issue #1478: a refused draft toggle falls back to close+reopen where the protocol allows it.
+  if (!ok && action === "toggle" && protocol.freshHeadRun === "ready-or-reopen") {
+    applied = "reopen";
+    ok = (await ensure(repo, number, "reopen").catch(() => false)) === true;
+  }
+  if (st.headRefOid && (ok || action === "toggle")) {
+    // Success records the head; a refused toggle (nothing converted) clears the pending intent.
+    await prs(data).update(prKey, { fresh_head_run_head: ok ? st.headRefOid : (lastAction ?? null), updated_at: now() });
+  }
+  console.log(`[poller] ${verdict} -> fresh head run (${applied}) ${ok ? "requested" : "skipped"} -> ${prKey}`);
   return ok;
 }
 
@@ -5637,6 +5794,11 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
         const promotion = await promoteDraftUnlessHeld(repo, Number(number), st, protocol ?? undefined, {
           readDraftHold,
           markReady: (r, n) => markPullRequestReady(r, n, token),
+          // Only a SAME-head app-owned pending toggle bypasses the hold; any other draft keeps the guard.
+          reconcilePendingToggle: async () =>
+            protocol !== null &&
+            parseTogglePending(pr.fresh_head_run_head)?.head === st.headRefOid &&
+            (await maybeEnsureFreshHeadRun(data, repo, Number(number), prKey, protocol, verdict, st, pr, ensureFreshHeadRun, readDraftHold, (r, n) => fetchDraftTransitionCount(r, n, token))),
         });
         if (promotion === "held") {
           console.log(`[poller] draft is on a human hold (converted to draft) -> not promoting, not merging -> ${prKey}`);
@@ -5658,7 +5820,7 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
         // Not validated, or promotion refused (missing permission / repo policy) — fall through to the
         // actionable escalation rather than looping forever.
         if (protocol) {
-          if (await maybeEnsureFreshHeadRun(data, repo, number, prKey, protocol, verdict, st, pr, ensureFreshHeadRun, readDraftHold)) {
+          if (await maybeEnsureFreshHeadRun(data, repo, number, prKey, protocol, verdict, st, pr, ensureFreshHeadRun, readDraftHold, (r, n) => fetchDraftTransitionCount(r, n, token))) {
             continue; // re-poll: the mark-ready both un-drafts the PR and produces the required run
           }
         }
@@ -5689,13 +5851,14 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
         // approval) leaves no head-current Copilot review, and nothing in this stage asked for one.
         // Ask (or adopt an in-flight ask) once per head — review-only: no `merge-ready`, no status
         // flip, so every landing gate still runs on the next normal verdict.
-        const asked = await ensureHeadReviewRequested(data, prKey, repo, number, token);
-        if (asked !== "none" && asked !== "skipped") {
-          console.log(`[poller] no head-current review while waiting -> review ${asked} -> ${prKey}`);
-        }
-        if (protocol) {
-          await maybeEnsureFreshHeadRun(data, repo, number, prKey, protocol, verdict, st, pr, ensureFreshHeadRun, (r, n) => fetchDraftHold(r, n, token));
-        }
+        // The CI self-heal runs FIRST and the review ask is isolated (issue #1478): a failing review
+        // request must never starve the head run that the required checks are waiting on.
+        await runWaitingRemedies(prKey, {
+          nudgeCi: protocol
+            ? () => maybeEnsureFreshHeadRun(data, repo, number, prKey, protocol, verdict, st, pr, ensureFreshHeadRun, (r, n) => fetchDraftHold(r, n, token), (r, n) => fetchDraftTransitionCount(r, n, token))
+            : null,
+          askReview: () => ensureHeadReviewRequested(data, prKey, repo, number, token),
+        });
         continue; // GitHub still computing / checks pending
       }
       if (verdict === "review-threads") {
@@ -5995,17 +6158,52 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
       // still open, so the only remaining reason to leave `wait-landed` is a live queue DROP — a merge
       // CONFLICT (`DIRTY`) or a ground-truth `mergeQueueEntry === false`. `queuedVerdict` is the
       // canonical classifier for both.
-      if (queuedVerdict(st) === "evicted") {
-        let reason = st.mergeStateStatus === "DIRTY" ? "conflict" : "dropped from queue";
+      let verdict = queuedVerdict(st);
+      let overdueNoEntry = false;
+      if (verdict === "waiting") {
+        // Issue #1474: never `queued` without a confirmed queue entry beyond a bounded window. The
+        // window runs from the FIRST unconfirmed observation of this enqueue generation (cleared on
+        // any confirmed membership), so one transient null probe never satisfies it.
+        const rows = await data.table("merges", "id").find({ pr_key: prKey });
+        const since = outstandingQueueEntry(rows)?.since ?? null;
+        const unconfirmedFrom = trackUnconfirmedEntry(UNCONFIRMED_ENTRY_SINCE, prKey, since, st.mergeQueueEntry, Date.now());
+        // Bounded recovery: after MAX re-arms for a missing entry, stop re-enqueueing so the landed-wait
+        // timeout backstop (not reset by a re-arm) escalates instead of looping forever.
+        if (!noEntryEvictionsExhausted(rows) && queuedWithoutEntryOverdue(st, unconfirmedFrom, "gh-merge", Date.now())) {
+          const protocol = await loadMergeProtocolChecked(repo, token).catch(() => null);
+          if (queuedWithoutEntryOverdue(st, unconfirmedFrom, protocol?.land.method ?? null, Date.now())) {
+            verdict = "evicted";
+            overdueNoEntry = true;
+          }
+        }
+      }
+      if (verdict === "evicted") {
+        // Publish only into an OPEN `merge-evicted` subscription (#1137 review): a publish before the
+        // token reaches `wait-landed` is dropped and would strand the row at unscanned `merging`.
+        // Unknown/closed → stay `queued` and retry next pass.
+        if (rest) {
+          const owner = pr.process_key != null ? String(pr.process_key) : "";
+          if (owner === "") continue;
+          if ((await messageSubscriptionOpen(rest.base, rest.headers, owner, "merge-evicted", prKey)) !== true) continue;
+        }
+        let reason = st.mergeStateStatus === "DIRTY" ? "conflict" : overdueNoEntry ? "no merge-queue entry past the bounded window" : "dropped from queue";
         // Issue #1391: a non-conflicting drop may be a merge-GROUP failure. Classify it (innocent
         // batch-mate / transient / deterministic skew / cycle cap) into the audit ledger BEFORE the
         // re-arm, so the waiting_merge pass routes a skew to a fix round instead of re-enqueueing.
+        let unexplained = false;
         if (st.mergeStateStatus !== "DIRTY") {
           const skew = await classifyMergeGroupEviction(data, pr, st, token).catch((err) => {
             console.warn(`[poller] merge-group eviction classification ${prKey} (re-enqueues as before): ${err}`);
             return null;
           });
           if (skew !== null) reason = `merge group failed: ${skew.record.checks.join(", ")} — ${skew.decision}`;
+          // Issue #1474 review: a confirmed absence with no merge-group failure behind it shares the
+          // missing-entry recovery budget, so it can never re-arm (and reset the landing timer) forever.
+          unexplained = !overdueNoEntry && unexplainedQueueAbsence(st, skew);
+          if (unexplained && noEntryEvictionsExhausted(await data.table("merges", "id").find({ pr_key: prKey }))) {
+            console.log(`[poller] queued PR absent from the queue, recovery budget exhausted — leaving it to the landing timeout -> ${prKey}`);
+            continue;
+          }
         }
         // Persist the withdrawal BEFORE publishing the wake-up (PR #1137 review), but ONLY when the
         // queue authoritatively reports the entry absent: a `DIRTY` verdict alone is not confirmation
@@ -6018,11 +6216,12 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
         if (st.mergeQueueEntry === false && (await cancelPendingAutoMerge(repo, number, token)) === true) {
           await recordDequeued(data, prKey, `evicted: ${reason}`, now(), observedGeneration);
         }
-        await flipToMergingThenPublish(data, engine, prKey, "queued", {
+        const handedOff = await flipToMergingThenPublish(data, engine, prKey, "queued", {
           name: "merge-evicted",
           correlationKey: prKey,
           variables: {},
         });
+        if (overdueNoEntry || unexplained) await settleNoEntryRecovery(data, prKey, reason, handedOff);
         console.log(`[poller] queued PR evicted (${reason}) -> ${prKey}`);
       }
       // otherwise: still legitimately in the queue — keep waiting.
@@ -6030,6 +6229,16 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
       console.error(`[poller] queued ${prKey}: ${err}`);
     }
   }
+}
+
+/** Issue #1474: account a missing-entry recovery ONLY once its re-arm handoff succeeded. A failed
+ *  publish or a lost compare-and-set re-armed nothing, so it neither charges the bounded recovery
+ *  budget nor clears the unconfirmed-entry window (the next pass retries the same recovery). */
+export async function settleNoEntryRecovery(data: DataLayer, prKey: string, reason: string, handedOff: boolean): Promise<boolean> {
+  if (!handedOff) return false;
+  await data.table("merges", "id").insert({ pr_key: prKey, outcome: NO_ENTRY_EVICTED_OUTCOME, method: "queue", detail: reason, at: now() });
+  UNCONFIRMED_ENTRY_SINCE.delete(prKey);
+  return true;
 }
 
 /** Issue #1391: read the failed merge group behind a queue drop and record the classified eviction
@@ -6048,6 +6257,8 @@ export async function classifyMergeGroupEviction(data: DataLayer, pr: { repo: st
       readRows: () => merges.find({ pr_key: prKey }),
       fetchFailures: (s) => fetchMergeGroupFailures(repo, number, s, token),
       prFiles: () => fetchPrFiles(repo, number, token, 30_000),
+      // Issue #1474: the live trial-merge runner — this PR's head merged with the current base alone.
+      trialMergeAlone: (checks, head) => fetchTrialMergeAlone(repo, number, checks, head, token),
       otherPrFiles: async () => {
         const out: string[][] = [];
         for (const status of ["queued", "merging", "waiting_merge"]) {
@@ -6085,6 +6296,72 @@ export async function classifyMergeGroupEviction(data: DataLayer, pr: { repo: st
  *     `false` when the queue definitively dropped it; `null` (unprobed / token GraphQL error / a
  *     Mergify/plain repo with no native queue) leaves the #556 `landedWaitTimeout` backstop to
  *     handle a genuinely-never-lands wedge, so we never falsely evict there. */
+/** Issue #1474: how long a `queued` PR may go without a CONFIRMED native merge-queue entry
+ *  (`mergeQueueEntry !== true`) on a repo that does not land through Mergify before the queued pass
+ *  treats it as evicted and re-arms it. Bounds the "queued but not actually in any queue" status. */
+export const QUEUED_WITHOUT_ENTRY_WINDOW_MS = 20 * 60_000;
+
+/** Pure (issue #1474): a `queued` PR that is still "waiting" by {@link queuedVerdict} but has had no
+ *  confirmed merge-queue entry for longer than {@link QUEUED_WITHOUT_ENTRY_WINDOW_MS} since its last
+ *  enqueue attempt (`since`). A Mergify-landed repo has no native queue (its entry is never probed),
+ *  so it is exempt — its own `landedWaitTimeout` backstop applies. */
+export function queuedWithoutEntryOverdue(
+  st: Pick<PrState, "merged" | "mergeQueueEntry">,
+  since: string | null | undefined,
+  landMethod: string | null,
+  nowMs: number,
+  windowMs: number = QUEUED_WITHOUT_ENTRY_WINDOW_MS,
+): boolean {
+  if (st.merged || st.mergeQueueEntry === true) return false;
+  if (landMethod === null || landMethod === "mergify-queue") return false;
+  const sinceMs = Date.parse(since ?? "");
+  return Number.isFinite(sinceMs) && nowMs - sinceMs > windowMs;
+}
+
+/** Issue #1474: audit outcome recorded each time a `queued` PR is re-armed for a missing queue entry. */
+export const NO_ENTRY_EVICTED_OUTCOME = "no-entry-evicted";
+/** Issue #1474: how many missing-entry re-arms a PR gets (since its last `merged` row) before the
+ *  poller stops re-enqueueing and leaves the landed-wait timeout to escalate. */
+export const MAX_NO_ENTRY_EVICTIONS = 3;
+
+/** Pure (issue #1474): true once a PR has used up its {@link MAX_NO_ENTRY_EVICTIONS} missing-entry re-arms. */
+export function noEntryEvictionsExhausted(rows: readonly { id?: unknown; outcome?: unknown }[], max: number = MAX_NO_ENTRY_EVICTIONS): boolean {
+  let lastMerged = Number.NEGATIVE_INFINITY;
+  for (const r of rows) if (r.outcome === "merged") lastMerged = Math.max(lastMerged, Number(r.id));
+  return rows.filter((r) => r.outcome === NO_ENTRY_EVICTED_OUTCOME && Number(r.id) > lastMerged).length >= max;
+}
+
+/** Pure (issue #1474 review): a non-conflict, confirmed queue absence (`mergeQueueEntry === false`)
+ *  with no classified merge-group failure behind it. Such re-arms charge the SAME bounded
+ *  {@link MAX_NO_ENTRY_EVICTIONS} budget as an overdue missing entry, in the poller and the landed probe. */
+export function unexplainedQueueAbsence(st: Pick<PrState, "mergeQueueEntry" | "mergeStateStatus">, classification: unknown): boolean {
+  return st.mergeQueueEntry === false && st.mergeStateStatus !== "DIRTY" && classification == null;
+}
+
+/** Per-PR first unconfirmed-membership observation, keyed to its enqueue generation (`since`). */
+const UNCONFIRMED_ENTRY_SINCE = new Map<string, { since: string | null; firstAt: string }>();
+
+/** Issue #1474: record/clear the first time this enqueue generation was seen WITHOUT a confirmed
+ *  queue entry; returns that instant (ISO), or null while membership is confirmed. A new generation
+ *  (`since` changed) restarts the window. Process restarts restart it too (conservative: later eviction). */
+export function trackUnconfirmedEntry(
+  map: Map<string, { since: string | null; firstAt: string }>,
+  prKey: string,
+  since: string | null,
+  entry: boolean | null | undefined,
+  nowMs: number,
+): string | null {
+  if (entry === true || since === null) {
+    map.delete(prKey);
+    return null;
+  }
+  const cur = map.get(prKey);
+  if (cur && cur.since === since) return cur.firstAt;
+  const firstAt = new Date(nowMs).toISOString();
+  map.set(prKey, { since, firstAt });
+  return firstAt;
+}
+
 export function queuedVerdict(st: PrState): "landed" | "evicted" | "waiting" {
   if (st.merged) return "landed";
   // A live conflict is an eviction (works in token mode, where `mergeQueueEntry` is unprobed).
