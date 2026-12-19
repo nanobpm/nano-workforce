@@ -57,6 +57,12 @@ export class ReleaseGateInputError extends Error {}
 
 const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 
+/** `owner/repo` with no `.`/`..` segment: a dot segment survives the charset check but URL
+ *  normalisation collapses `repos/./../issues` to `/issues` (the caller's account-wide issues). */
+export function isValidReleaseGateRepo(repo: string): boolean {
+  return REPO_RE.test(repo) && repo.split("/").every((seg) => seg !== "." && seg !== "..");
+}
+
 /** Start one release-gate run for `repo`. `mode` overrides the per-repo `NANO_RELEASE_GATE_MODES`. */
 export async function startReleaseGate(
   deps: { data: DataLayer; engine: EngineClient },
@@ -64,7 +70,7 @@ export async function startReleaseGate(
   opts: { mode?: string } = {},
 ): Promise<{ gateKey: string; processInstanceKey: string; mode: ReleaseGateMode }> {
   const repo = repoRaw.trim();
-  if (!REPO_RE.test(repo)) throw new ReleaseGateInputError("repo must be owner/repo");
+  if (!isValidReleaseGateRepo(repo)) throw new ReleaseGateInputError("repo must be owner/repo");
   if (opts.mode !== undefined && opts.mode !== "approval" && opts.mode !== "notes") {
     throw new ReleaseGateInputError("mode must be approval or notes");
   }
