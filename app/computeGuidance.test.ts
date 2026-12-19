@@ -151,3 +151,32 @@ test("a fresh unrelated or excluded row never revives a comparison between two s
   const half = derive([...rows(20, { cpuS: 10 }), ...rows(20, { cpuS: 2, scope: "targeted" }, old)]);
   assertEquals(half.comparisons, []);
 });
+
+test("thresholds use exact medians: half-microsecond 2x boundary is material, rounding never admits", () => {
+  // Even-sized group split across 1,000,000 / 1,000,001 µs → median 1,000,000.5 µs.
+  const half = [...rows(10, { cpuS: 1 }), ...rows(10, { cpuS: 1.000001 })].map((r) => ({ ...r, scope: "targeted" }));
+  const exact = derive([...half, ...rows(MIN_MEASURED, { cpuS: 2.000001 })]);
+  assertEquals(exact.suppressed, null);
+  assertEquals(exact.comparisons.length, 1);
+  // Just below exactly 2x (by half a microsecond) must not be admitted by rounding.
+  const below = derive([...half, ...rows(MIN_MEASURED, { cpuS: 2 })]);
+  assertEquals(below.suppressed, "incomparable");
+});
+
+test("delta threshold has no floating-point subtraction error (0.4 s vs 1.4 s)", () => {
+  const g = derive([...rows(MIN_MEASURED, { cpuS: 0.4, scope: "targeted" }), ...rows(MIN_MEASURED, { cpuS: 1.4 })]);
+  assertEquals(g.suppressed, null);
+  assertEquals(g.comparisons.length, 1);
+});
+
+test("the group cap never discards an eligible comparison or its groups", () => {
+  // 72 sparse known groups that all sort before the two comparable "verification test" scopes.
+  const filler: ComputeRow[] = [];
+  for (const command of ["cargo", "d", "gh", "git", "jvm", "node", "npm", "typescript"])
+    for (const kind of ["build", "check", "format", "install", "lint", "query", "run", "vcs-read", "vcs-write"]) filler.push(...rows(1, { cpuS: 1, command, kind }));
+  const g = derive([...filler, ...rows(MIN_MEASURED, { cpuS: 10, command: "verification" }), ...rows(MIN_MEASURED, { cpuS: 2, command: "verification", scope: "targeted" })]);
+  assertEquals(g.suppressed, null);
+  assertEquals(g.comparisons.length, 1);
+  assertEquals(g.groups.length, 64);
+  assertEquals(g.groups.filter((x) => x.family === "verification").length, 2);
+});
