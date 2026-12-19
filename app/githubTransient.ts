@@ -461,27 +461,32 @@ export function reviewPassAllowed(baseMs: number, qs: GithubQuota[] = githubQuot
 /** When the next GitHub-consuming poll pass may run (null = now). Local/engine reconciliation keeps
  * the base cadence; only GitHub stages wait for the quota deadline (issue #1183 review). */
 let nextGithubPassAt: number | null = null;
-/** The earliest quota-window reset (consumed pools) known when the pass was scheduled. Once it
- * passes, the pacing computed for the old window is stale and the refilled window belongs to the
- * full pass FIRST (issue #1421): otherwise a review-only sweep between the reset and the
- * `reset + 5s` deadline could spend the headroom a clamped full-pass cost needs and starve it. */
-let scheduledWindowResetAt: number | null = null;
+/** Per consumed pool at schedule time: its window reset and its OWN paced full-pass deadline. Once a
+ * pool's window rolls over, the pacing computed for its old window is stale and the refilled window
+ * belongs to the full pass FIRST (issue #1421): otherwise a review-only sweep between the reset and the
+ * `reset + 5s` deadline could spend the headroom a clamped full-pass cost needs and starve it. But a
+ * rollover of one pool must NOT bypass the pacing of pools that have not reset (e.g. a search reset
+ * every minute must not let full passes drain core early), so each unreset pool keeps its deadline. */
+let scheduledPools: { resetAt: number; deadline: number }[] = [];
 
 /** True when the quota-paced GitHub stages are due this pass: the paced deadline has passed, or a
- * quota window has rolled over since the pass was scheduled (full-pass priority on a new window). */
+ * quota window has rolled over since the pass was scheduled AND every pool that has not rolled over
+ * has reached its own paced deadline (full-pass priority on a new window, without pacing bypass). */
 export function githubPassDue(now: Date = new Date()): boolean {
   if (nextGithubPassAt === null || now.getTime() >= nextGithubPassAt) return true;
-  return scheduledWindowResetAt !== null && now.getTime() >= scheduledWindowResetAt;
+  const t = now.getTime();
+  if (!scheduledPools.some((p) => t >= p.resetAt)) return false;
+  return scheduledPools.every((p) => t >= p.resetAt || t >= p.deadline);
 }
 
 /** Defer the next GitHub-consuming pass by `delayMs` from `now`. */
 export function scheduleNextGithubPass(delayMs: number, now: Date = new Date()): void {
   nextGithubPassAt = now.getTime() + Math.max(0, delayMs);
-  scheduledWindowResetAt = null;
+  scheduledPools = [];
   for (const q of pools.values()) {
     if (!q.consumed || q.resetAt === null || q.resetAt.getTime() <= now.getTime()) continue;
-    const t = q.resetAt.getTime();
-    if (scheduledWindowResetAt === null || t < scheduledWindowResetAt) scheduledWindowResetAt = t;
+    const own = fullPassDelayForQuotas(0, [q], now);
+    scheduledPools.push({ resetAt: q.resetAt.getTime(), deadline: Math.min(nextGithubPassAt, now.getTime() + own) });
   }
 }
 
@@ -502,7 +507,7 @@ export function resetGithubBudgetForTests(): void {
   reviewPassStart = null;
   reviewPassOverlapped = false;
   nextGithubPassAt = null;
-  scheduledWindowResetAt = null;
+  scheduledPools = [];
   lastReviewSweepAt = null;
   fullPassDeferredSince = null;
   etagCache.clear();

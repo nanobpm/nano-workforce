@@ -483,6 +483,40 @@ test("full-pass priority (#1421): a rolled quota window makes the deferred full 
   resetGithubBudgetForTests();
 });
 
+test("full-pass priority (#1421): an unrelated pool's reset never bypasses another pool's pacing", async () => {
+  const { githubPassDue, scheduleNextGithubPass, fullPassDelayForQuotas } = await import("./githubTransient.ts");
+  resetGithubBudgetForTests();
+  const sec = (d: Date) => Math.floor(d.getTime() / 1000);
+  const rec = (resource: string, limit: number, remaining: number, reset: number, at: Date) =>
+    recordGithubQuota(hdrs({ "x-ratelimit-resource": resource, "x-ratelimit-limit": String(limit), "x-ratelimit-remaining": String(remaining), "x-ratelimit-reset": String(reset) }), at);
+  const coreReset = sec(NOW) + 3600;
+  const searchReset = sec(NOW) + 60;
+  rec("core", 5000, 1200, coreReset, NOW);
+  rec("search", 30, 30, searchReset, NOW);
+  beginGithubQuotaPass();
+  rec("core", 5000, 1000, coreReset, NOW); // measured core pass cost: 200
+  rec("search", 30, 0, searchReset, NOW); // search consumed, resets in a minute
+  endGithubQuotaPass();
+  const delay = fullPassDelayForQuotas(60_000, githubQuotaPools(), NOW);
+  scheduleNextGithubPass(delay, NOW);
+  // (1000 - 250 reserve) / 200 = 3 passes over the hour: core paces the full pass ~20 minutes out.
+  assert(delay >= 19 * 60_000, `core pacing expected ~20m, got ${delay}`);
+  // The search pool resetting after a minute must NOT make the full pass due ahead of core's pacing.
+  assertEquals(githubPassDue(new Date(searchReset * 1000 + 1000)), false);
+  assertEquals(githubPassDue(new Date(NOW.getTime() + 10 * 60_000)), false);
+  // Core's own deadline still holds.
+  assertEquals(githubPassDue(new Date(NOW.getTime() + delay)), true);
+  // Refill priority is retained: core itself rolling over makes the pass due before its old deadline.
+  resetGithubBudgetForTests();
+  rec("core", 5000, 5000, sec(NOW) + 600, NOW);
+  beginGithubQuotaPass();
+  rec("core", 5000, 300, sec(NOW) + 600, NOW);
+  endGithubQuotaPass();
+  scheduleNextGithubPass(fullPassDelayForQuotas(60_000, githubQuotaPools(), NOW), NOW);
+  assertEquals(githubPassDue(new Date(NOW.getTime() + 601_000)), true);
+  resetGithubBudgetForTests();
+});
+
 test("full-pass admission (#1421): offset core/graphql resets cannot starve the full pass beyond one window", async () => {
   const { admitFullPass, FULL_PASS_MAX_DEFERRAL_MS } = await import("./githubTransient.ts");
   resetGithubBudgetForTests();
