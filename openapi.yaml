@@ -1568,8 +1568,8 @@ components:
         commands: { type: integer }
         measured: { type: integer }
         coverage: { type: number, nullable: true }
-        cpuSeconds: { type: number }
-        wallSeconds: { type: number }
+        cpuSeconds: { type: number, nullable: true }
+        wallSeconds: { type: number, nullable: true }
         cpuSecondsPerCommand: { type: number, nullable: true }
         wallSecondsPerCommand: { type: number, nullable: true }
         maxRssBytes: { type: number, nullable: true }
@@ -1590,8 +1590,8 @@ components:
         t: { type: string }
         commands: { type: integer }
         measured: { type: integer }
-        cpuSeconds: { type: number }
-        wallSeconds: { type: number }
+        cpuSeconds: { type: number, nullable: true }
+        wallSeconds: { type: number, nullable: true }
         maxRssBytes: { type: number, nullable: true }
     ComputeCollection:
       type: object

@@ -189,9 +189,9 @@ test("deduplication: a re-read and a PENDING → COMMITTED status change count t
 
 test("collection health is distinct from coverage: lag, truncation, errors and completeness", () => {
   const db = freshDb();
-  db.run("INSERT INTO compute_collect_state (id, last_pass_at, last_complete_at, lag_ms, partial, budget_exhausted, runs_pending) VALUES (1, ?, ?, 1200, 0, 0, 0)", [iso(0), iso(0)]);
+  db.run("INSERT INTO compute_collect_state (id, watermark, last_pass_at, last_complete_at, lag_ms, partial, budget_exhausted, runs_pending) VALUES (1, ?, ?, ?, 1200, 0, 0, 0)", [new Date(NOW - 1200).toISOString(), iso(0), iso(0)]);
   db.run("INSERT INTO compute_collect_runs (agent_instance_key, finalized, updated_at) VALUES ('A', 1, ?)", [iso(0)]);
-  let c = computeCollection(db);
+  let c = computeCollection(db, NOW);
   assertEquals(c.complete, true);
   assertEquals(c.truncated, false);
   assertEquals(c.lagMs, 1200);
@@ -199,7 +199,7 @@ test("collection health is distinct from coverage: lag, truncation, errors and c
   db.run("INSERT INTO compute_collect_runs (agent_instance_key, resume_after, last_error, updated_at) VALUES ('B', '5', 'history_read:timeout', ?)", [iso(0)]);
   db.run("UPDATE compute_collect_runs SET partial = 1 WHERE agent_instance_key = 'B'");
   db.run("UPDATE compute_collect_state SET budget_exhausted = 1");
-  c = computeCollection(db);
+  c = computeCollection(db, NOW);
   assertEquals(c.complete, false);
   assertEquals(c.truncated, true);
   assertEquals(c.budgetExhausted, true);
@@ -231,4 +231,26 @@ test("authorization: open without a secret, otherwise the x-hook-secret header m
   assertEquals(computeAuthorized(h(), { NANO_PR_WEBHOOK_SECRET: "s" }), false);
   assertEquals(computeAuthorized(h("x"), { NANO_PR_WEBHOOK_SECRET: "s" }), false);
   assertEquals(computeAuthorized(h("s"), { NANO_PR_WEBHOOK_SECRET: "s" }), true);
+});
+
+test("lag is computed at read time from the watermark, so a stalled collector's lag grows", () => {
+  const db = freshDb();
+  db.run("INSERT INTO compute_collect_state (id, watermark, last_pass_at, lag_ms, partial, budget_exhausted, runs_pending) VALUES (1, ?, ?, 0, 0, 0, 0)", [new Date(NOW).toISOString(), iso(0)]);
+  assertEquals(computeCollection(db, NOW).lagMs, 0);
+  assertEquals(computeCollection(db, NOW + 3_600_000).lagMs, 3_600_000);
+  db.run("UPDATE compute_collect_state SET watermark = NULL");
+  assertEquals(computeCollection(db, NOW).lagMs, null);
+});
+
+test("a nonempty bucket with no measured command reports unknown (null) CPU/wall, an empty one zero", () => {
+  const unmeasured = (state: string) => ({ producedAt: new Date(NOW).toISOString(), command: "npm", kind: "k", scope: "s", repo: "r", model: "unknown", agent: "a", worker: "w", stage: "st", status: "COMMITTED", measurementState: state, cpuUs: null, wallUs: null, maxRssBytes: null });
+  for (const state of ["absent", "unknown_version", "malformed"]) {
+    const m = metricsOf([unmeasured(state)]);
+    assertEquals(m.measured, 0);
+    assertEquals(m.cpuSeconds, null);
+    assertEquals(m.wallSeconds, null);
+  }
+  const empty = metricsOf([]);
+  assertEquals(empty.cpuSeconds, 0);
+  assertEquals(empty.wallSeconds, 0);
 });

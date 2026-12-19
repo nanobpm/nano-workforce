@@ -100,8 +100,9 @@ export function metricsOf(rows: readonly ComputeRow[]): ComputeMetrics {
     commands: rows.length,
     measured,
     coverage: rows.length === 0 ? null : r6(measured / rows.length),
-    cpuSeconds: r6(cpuUs / 1e6),
-    wallSeconds: r6(wallUs / 1e6),
+    // Nonempty but nothing measured → unknown (null), never a measured zero; empty → genuinely 0.
+    cpuSeconds: rows.length > 0 && measured === 0 ? null : r6(cpuUs / 1e6),
+    wallSeconds: rows.length > 0 && measured === 0 ? null : r6(wallUs / 1e6),
     cpuSecondsPerCommand: measured === 0 ? null : r6(cpuUs / 1e6 / measured),
     wallSecondsPerCommand: measured === 0 ? null : r6(wallUs / 1e6 / measured),
     maxRssBytes: maxRss,
@@ -174,9 +175,12 @@ function applyFilters(rows: readonly ComputeRow[], f: ComputeFilters): ComputeRo
   return rows.filter((r) => keys.every((d) => r[d] === f[d]));
 }
 
-/** Collection health, read from the collector's own state. Distinct from coverage. */
-export function computeCollection(db: SqliteDb): ComputeCollection {
+/** Collection health, read from the collector's own state. Distinct from coverage. Lag is computed
+ *  at READ time from the stored watermark (never the pass-time snapshot), so a stalled or disabled
+ *  collector shows a growing lag instead of a frozen one. */
+export function computeCollection(db: SqliteDb, nowMs: number = Date.now()): ComputeCollection {
   const s = db.all<{
+    watermark: string | null;
     last_pass_at: string | null;
     last_complete_at: string | null;
     lag_ms: number | null;
@@ -184,7 +188,7 @@ export function computeCollection(db: SqliteDb): ComputeCollection {
     budget_exhausted: number;
     last_error: string | null;
     runs_pending: number;
-  }>("SELECT last_pass_at, last_complete_at, lag_ms, partial, budget_exhausted, last_error, runs_pending FROM compute_collect_state WHERE id = 1")[0];
+  }>("SELECT watermark, last_pass_at, last_complete_at, lag_ms, partial, budget_exhausted, last_error, runs_pending FROM compute_collect_state WHERE id = 1")[0];
   const runs = db.all<{ total: number; finalized: number | null; partial: number | null; errored: number | null }>(
     `SELECT COUNT(*) AS total, SUM(finalized) AS finalized, SUM(CASE WHEN partial = 1 THEN 1 ELSE 0 END) AS partial,
             SUM(CASE WHEN last_error IS NOT NULL THEN 1 ELSE 0 END) AS errored FROM compute_collect_runs`,
@@ -199,7 +203,7 @@ export function computeCollection(db: SqliteDb): ComputeCollection {
     neverRan: s === undefined || s.last_pass_at === null,
     lastPassAt: s?.last_pass_at ?? null,
     lastCompleteAt: s?.last_complete_at ?? null,
-    lagMs: s?.lag_ms ?? null,
+    lagMs: readLagMs(s?.watermark ?? null, nowMs),
     partial,
     budgetExhausted,
     truncated,
@@ -208,6 +212,12 @@ export function computeCollection(db: SqliteDb): ComputeCollection {
     runs: runCounts,
     complete: s !== undefined && s.last_pass_at !== null && !truncated && runsPending === 0 && lastError === null && runCounts.errored === 0,
   };
+}
+
+function readLagMs(watermark: string | null, nowMs: number): number | null {
+  if (watermark === null) return null;
+  const w = Date.parse(watermark);
+  return Number.isFinite(w) ? Math.max(0, Math.round(nowMs - w)) : null;
 }
 
 function windowOf(since: ComputeRange, nowMs: number): { fromMs: number; toMs: number } {
@@ -233,7 +243,7 @@ export function computeSummary(db: SqliteDb, opts: { since: ComputeRange; nowMs:
     const m = metricsOf(byHour.get(h) ?? []);
     series.push({ t: new Date(h).toISOString(), commands: m.commands, measured: m.measured, cpuSeconds: m.cpuSeconds, wallSeconds: m.wallSeconds, maxRssBytes: m.maxRssBytes });
   }
-  return { since: opts.since, from, to, filters, totals: metricsOf(rows), series, collection: computeCollection(db) };
+  return { since: opts.since, from, to, filters, totals: metricsOf(rows), series, collection: computeCollection(db, opts.nowMs) };
 }
 
 /** Metrics grouped by one dimension, highest CPU first; `unknown` is a group like any other. */
@@ -251,8 +261,8 @@ export function computeBreakdown(db: SqliteDb, opts: { since: ComputeRange; nowM
   }
   const out = [...groups.entries()]
     .map(([key, g]): ComputeGroup => ({ key, ...metricsOf(g) }))
-    .sort((a, b) => b.cpuSeconds - a.cpuSeconds || b.commands - a.commands || a.key.localeCompare(b.key));
-  return { since: opts.since, from, to, filters, by: opts.by, groups: out, collection: computeCollection(db) };
+    .sort((a, b) => (b.cpuSeconds ?? -1) - (a.cpuSeconds ?? -1) || b.commands - a.commands || a.key.localeCompare(b.key));
+  return { since: opts.since, from, to, filters, by: opts.by, groups: out, collection: computeCollection(db, opts.nowMs) };
 }
 
 /** The shared-secret guard of the compute reads — the same access control as the other velocity
