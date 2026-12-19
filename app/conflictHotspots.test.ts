@@ -23,7 +23,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-const MIGRATION = fileURLToPath(new URL("../db/migrations/223_conflict_hotspots.sql", import.meta.url));
+const MIGRATION = fileURLToPath(new URL("../db/migrations/236_conflict_hotspots.sql", import.meta.url));
 
 const sqlArgs = (params: unknown[] = []): SQLInputValue[] =>
   params.map((p) => (p === undefined || p === null ? null : typeof p === "number" || typeof p === "string" ? p : String(p)));
