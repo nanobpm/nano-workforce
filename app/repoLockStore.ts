@@ -976,20 +976,26 @@ async function coveringLockFor(data: DataLayer, repo: string, prKey: string): Pr
   return row ? { runKey: row.run_key, held: row.state === "held", mode: row.mode } : null;
 }
 
-/** Retire PR run `prKey`'s OWN live row when a HELD cover (feature or plan parent) at least as strong
- *  already protects it (issue #1529 review): a request queued before the cover was recognised would
- *  otherwise sit behind an exclusive waiter that is itself waiting for the parent — a deadlock on merge
- *  reacquisition. The parent is never parked or released here; an exclusive own row under a merely
- *  shared cover is kept. Caller holds the repo mutex. */
-async function retireRowRedundantUnderCover(data: DataLayer, repo: string, prKey: string): Promise<void> {
+/** Grant PR run `prKey`'s OWN queued row IN PLACE when a HELD cover (feature or plan parent) at least
+ *  as strong already protects it (issue #1529 review): a request queued before the cover was recognised
+ *  would otherwise sit behind an exclusive waiter that is itself waiting for the parent — a deadlock on
+ *  merge reacquisition. The row is granted, never released: the slice keeps its own protection when the
+ *  parent's hold ends first (plan completion/cancellation while the slice still converges), so a queued
+ *  exclusive run is never granted alongside it. The parent is never parked or released here; an exclusive
+ *  own row under a merely shared cover is kept queued. Caller holds the repo mutex. */
+async function grantRowRedundantUnderCover(data: DataLayer, repo: string, prKey: string): Promise<void> {
   const cover = await coveringLockFor(data, repo, prKey);
   if (!cover?.held) return;
   const own = (await liveRowsForKeys(data, repo, new Set([prKey])))[0];
-  if (!own) return;
+  if (own?.state !== "queued") return;
   if (own.mode === "exclusive" && cover.mode !== "exclusive") return;
   await data
     .open()
-    .exec(`UPDATE "repo_locks" SET "state" = '${RELEASED}' WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND "state" IN ('held','queued')`, [repo, prKey]);
+    .exec(`UPDATE "repo_locks" SET "state" = 'held', "granted_at" = ? WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND "state" = 'queued'`, [
+      new Date().toISOString(),
+      repo,
+      prKey,
+    ]);
 }
 
 /**
@@ -1013,7 +1019,7 @@ export async function grantCoveredPrRun(
     const exists = await data.open().query<{ pr_key: string }>(`SELECT "pr_key" FROM "pull_requests" WHERE "pr_key" = ?`, [input.prKey]);
     if (exists.length === 0) return "fenced";
     if (!(await isLiveIncarnation(data, input.prKey, input.processKey)).live) return "fenced";
-    await retireRowRedundantUnderCover(data, repo, input.prKey);
+    await grantRowRedundantUnderCover(data, repo, input.prKey);
     return "granted";
   });
 }
@@ -1300,7 +1306,7 @@ async function reacquireUnderMutex(
   const keys = new Set((await db.query<{ feature_key: string }>(`SELECT "feature_key" FROM "feature_runs" WHERE "pr_key" = ?`, [prKey])).map((r) => r.feature_key));
   keys.add(prKey);
   await collapseDuplicatePrHold(data, repo, prKey, keys);
-  await retireRowRedundantUnderCover(data, repo, prKey);
+  await grantRowRedundantUnderCover(data, repo, prKey);
   const mine = await liveRowsForKeys(data, repo, keys);
   if (mine.length === 0) return true;
   if (mine.some((r) => r.state === "queued")) {
