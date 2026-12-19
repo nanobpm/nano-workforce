@@ -19,9 +19,11 @@ function realDeps() {
     pr_key TEXT NOT NULL, depends_on_key TEXT NOT NULL, created_at TEXT NOT NULL,
     PRIMARY KEY (pr_key, depends_on_key))`);
   db.exec(readFileSync(fileURLToPath(new URL("../db/migrations/170_pr_overlaps.sql", import.meta.url)), "utf8"));
+  db.exec("CREATE TABLE overlap_projection_rev (id INTEGER PRIMARY KEY, rev INTEGER NOT NULL, fp TEXT); INSERT INTO overlap_projection_rev VALUES (1, 1, NULL)");
   const q = {
     async exec(sql: string, params: unknown[] = []) {
-      db.prepare(sql).run(...params.map((p) => (p ?? null) as SQLInputValue));
+      const r = db.prepare(sql).run(...params.map((p) => (p ?? null) as SQLInputValue));
+      return { changed: Number(r.changes) };
     },
     async query(sql: string, params: unknown[] = []) {
       return db.prepare(sql).all(...params.map((p) => (p ?? null) as SQLInputValue));

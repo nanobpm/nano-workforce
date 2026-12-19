@@ -21,7 +21,14 @@
 
 import { createHash } from "node:crypto";
 import type { AgentHistoryRecord, AgentInstanceSummary, DataLayer, EngineClient } from "@nanobpm/urban";
-import { paginate } from "@nanobpm/urban";
+import {
+  AGENT_HISTORY_COMMIT_STATUSES,
+  AGENT_HISTORY_PAGE_SIZE,
+  type ReadBudget,
+  readAgentHistory,
+  readBudget,
+  readPaged,
+} from "./agentHistoryRead.ts";
 import { publicBaseUrl } from "./blackboard.ts";
 import { readEnvOr } from "./contracts.ts";
 import { runGh, useGh } from "./github.ts";
@@ -415,68 +422,28 @@ export function extractRunSignals(runKey: string, runUrl: string | null, records
  *  and a superseded attempt's DISCARDED ones — exactly where friction (a failed/expired attempt) lives.
  *  Each record keeps its unique `historyItemKey`, so signal ids stay idempotent per
  *  (sweep_key, fingerprint, run_key) across statuses and re-reads. */
-export const HISTORY_COMMIT_STATUSES = ["PENDING", "DISCARDED", "COMMITTED"] as const;
+export const HISTORY_COMMIT_STATUSES = AGENT_HISTORY_COMMIT_STATUSES;
 /** Page size for the paged history read. */
-export const HISTORY_PAGE_SIZE = 100;
+export const HISTORY_PAGE_SIZE = AGENT_HISTORY_PAGE_SIZE;
 /** Default per-sweep byte budget for history read across ALL runs (bounds a sweep's memory/time). */
 export const HISTORY_SWEEP_BYTE_CAP = 8 * 1024 * 1024;
-const MAX_PAGES = 5000;
 
 /** A mutable per-sweep read budget shared by every `fetchRunHistory` call in one sweep. */
-export interface HistoryBudget {
-  remainingBytes: number;
-  /** Set once the cap stopped a read early (the sweep reports it). */
-  exhausted: boolean;
-}
+export type HistoryBudget = ReadBudget;
 
 export function historyBudget(bytes: number = HISTORY_SWEEP_BYTE_CAP): HistoryBudget {
-  return { remainingBytes: bytes, exhausted: false };
+  return readBudget({ bytes });
 }
 
-function recordBytes(rec: AgentHistoryRecord): number {
-  return Buffer.byteLength(JSON.stringify(rec), "utf8");
-}
-
-/** Read one run's history across PENDING, DISCARDED and COMMITTED through the paged read-model
- *  query (`EngineClient.searchAgentInstanceHistoryPage`, never the engine REST API directly), following
- *  the page cursor until exhausted or the sweep's byte `budget` runs out. Records are de-duplicated by
- *  their unique `historyItemKey` so a page-boundary overlap never double-counts. */
+/** Read one run's history across PENDING, DISCARDED and COMMITTED via the shared bounded reader
+ *  ({@link readAgentHistory}, issue #1553), following the page cursor until exhausted or the sweep's
+ *  byte `budget` runs out. Records are de-duplicated by their unique `historyItemKey`. */
 export async function fetchRunHistory(
   engine: EngineClient,
   agentInstanceKey: string,
   budget: HistoryBudget = historyBudget(),
 ): Promise<AgentHistoryRecord[]> {
-  const all: AgentHistoryRecord[] = [];
-  const seen = new Set<string>();
-  let after: string | undefined;
-  for (let i = 0; i < MAX_PAGES; i++) {
-    if (budget.remainingBytes <= 0) {
-      budget.exhausted = true;
-      break;
-    }
-    const res = await engine.searchAgentInstanceHistoryPage(agentInstanceKey, {
-      filter: { commitStatus: { $in: [...HISTORY_COMMIT_STATUSES] } },
-      page: after === undefined ? { limit: HISTORY_PAGE_SIZE } : { limit: HISTORY_PAGE_SIZE, after },
-    });
-    for (const rec of res.items) {
-      if (seen.has(rec.historyItemKey)) continue;
-      const size = recordBytes(rec);
-      if (size > budget.remainingBytes) {
-        budget.remainingBytes = 0;
-        budget.exhausted = true;
-        return all;
-      }
-      budget.remainingBytes -= size;
-      seen.add(rec.historyItemKey);
-      all.push(rec);
-    }
-    const cursor = res.page.endCursor ?? undefined;
-    // Stop on cursor exhaustion/repetition ONLY: the mapper can drop malformed rows from a page while
-    // keeping its cursor, so a short page is not proof the history ended (#1098 review).
-    if (!cursor || cursor === after) break;
-    after = cursor;
-  }
-  return all;
+  return (await readAgentHistory(engine, agentInstanceKey, { budget })).items;
 }
 
 /** The instant an agent run last moved, used to place it in a window. Selected by `lastUpdatedDate`
@@ -888,7 +855,7 @@ export interface CollectDeps {
   github?: FrictionGithub;
   /** Base for per-run links (`NANO_WORKFORCE_BASE_URL`). */
   baseUrl: string;
-  log?: { warn(msg: string, meta?: Record<string, unknown>): void };
+  log?: { warn(msg: string, meta?: Record<string, unknown>): void; info?(msg: string, meta?: Record<string, unknown>): void };
   /** Per-sweep history byte cap (default {@link HISTORY_SWEEP_BYTE_CAP}). */
   historyByteCap?: number;
   /** Clock read at COMMIT time for the lease-expiry fence (default `() => new Date()`). `now` is the
@@ -1002,7 +969,7 @@ function openFindingLines(issues: readonly FrictionIssue[]): string[] {
 
 /** `searchJobs`/`searchIncidents` still read ONE server page (the Urban adapter pages only the
  *  agent-instance/history searches so far). A result that fills a page may have been truncated:
- *  say so loudly (follow-up #1460). Agent instances are paged fully — see {@link listAllAgentInstances}. */
+ *  say so loudly (follow-up #1460). Agent instances are read per window — see {@link listWindowAgentInstances}. */
 export const ENGINE_DEFAULT_PAGE_SIZE = 100;
 function warnIfFullPage(log: CollectDeps["log"], what: string, n: number): void {
   if (n >= ENGINE_DEFAULT_PAGE_SIZE) {
@@ -1044,20 +1011,105 @@ export function recordedSignalIds(data: DataLayer, ids: readonly string[]): Set<
 /** Page size for the agent-instance read. */
 export const AGENT_INSTANCE_PAGE_SIZE = 100;
 
-/** Every agent instance, read through the Urban paged seam (`searchAgentInstancesPage` +
- *  `paginate`, issue #1076) so a busy engine's runs beyond the first server page are never silently
- *  dropped. De-duplicated by `agentInstanceKey` so a page-boundary overlap never double-counts. */
-export async function listAllAgentInstances(engine: Pick<EngineClient, "searchAgentInstancesPage">): Promise<AgentInstanceSummary[]> {
-  const byKey = new Map<string, AgentInstanceSummary>();
-  for await (const run of paginate((page) => engine.searchAgentInstancesPage({ page: page ?? { limit: AGENT_INSTANCE_PAGE_SIZE } }), {
-    limit: AGENT_INSTANCE_PAGE_SIZE,
-  })) {
-    byKey.set(run.agentInstanceKey, run);
-  }
-  return [...byKey.values()];
+/** Hard ceiling on agent-instance pages one collect may read (issue #1491). A window holding more
+ *  runs than this is read oldest-first up to the ceiling and the watermark is clamped to the last
+ *  listed run, so the rest is swept next time — a collect can never walk the engine's whole history. */
+export const AGENT_INSTANCE_MAX_PAGES = 20;
+/** Hard ceiling on agent-instance summary bytes one collect may read (issue #1491). */
+export const AGENT_INSTANCE_BYTE_CAP = 32 * 1024 * 1024;
+/** Page ceiling for the late-visible overlap listing behind the watermark (budgeted apart from the
+ *  new region so already-swept overlap rows can never starve forward progress — #1499 review). */
+export const AGENT_INSTANCE_OVERLAP_MAX_PAGES = 5;
+/** The result of {@link listWindowAgentInstances}. */
+export interface WindowAgentInstances {
+  runs: AgentInstanceSummary[];
+  /** Pages requested from the engine. */
+  pages: number;
+  /** Bytes read: the JSON size of each WHOLE response envelope (items + page cursor/metadata), the
+   *  closest measure of gateway payload reachable above the engine SDK (which maps the raw body away).
+   *  Still excludes HTTP headers/compression — the ceiling is a bound, not a traffic meter. */
+  bytes: number;
+  /** True when the page/byte ceiling stopped the read before the window was exhausted: runs after
+   *  `lastInstant` may be unread. */
+  truncated: boolean;
+  /** The newest in-window run instant read (null when none). */
+  lastInstant: string | null;
+  /** True when the listing was truncated while every in-window row read shares ONE timestamp: a
+   *  tie at least as large as the ceiling. Every page is charged against the budget (#1499 review,
+   *  operator decision), so such a tie cannot be paged past without a durable cursor (out of scope);
+   *  the caller logs it loudly so an operator sees the stall. */
+  tieStall: boolean;
 }
 
-export async function collectFriction(deps: CollectDeps): Promise<CollectResult> {
+/** The agent instances whose run instant falls in `(readStart, windowEnd]` — ONLY that window, never
+ *  the engine's whole history (issue #1491: an unfiltered walk of ~22k instances at ~20 KB each pinned
+ *  the gateway). The window is a SERVER-SIDE `lastUpdatedDate` filter, sorted oldest-first, read
+ *  through the paged seam with a hard page and byte ceiling. Paging also stops as soon as a page
+ *  reaches past `windowEnd`, so an engine that ignores the filter is still bounded. De-duplicated by
+ *  `agentInstanceKey` so a page-boundary overlap never double-counts. */
+export async function listWindowAgentInstances(
+  engine: Pick<EngineClient, "searchAgentInstancesPage">,
+  window: { readStart: string; windowEnd: string },
+  limits: { maxPages?: number; maxBytes?: number } = {},
+): Promise<WindowAgentInstances> {
+  const endMs = Date.parse(window.windowEnd);
+  let lastInstant: string | null = null;
+  let firstInstant: string | null = null;
+  const read = await readPaged<AgentInstanceSummary>({
+    fetchPage: (after) =>
+      engine.searchAgentInstancesPage({
+        filter: { lastUpdatedDate: { $gt: window.readStart, $lte: window.windowEnd } },
+        sort: [{ field: "lastUpdatedDate", order: "ASC" }],
+        page: after === undefined ? { limit: AGENT_INSTANCE_PAGE_SIZE } : { limit: AGENT_INSTANCE_PAGE_SIZE, after },
+      }),
+    key: (run) => run.agentInstanceKey,
+    // EVERY page read is charged against the page and byte budget, already-swept or not: the engine
+    // read is the cost this ceiling bounds (#1499 review).
+    budget: readBudget({ bytes: limits.maxBytes ?? AGENT_INSTANCE_BYTE_CAP, pages: limits.maxPages ?? AGENT_INSTANCE_MAX_PAGES }),
+    charge: "page",
+    onDuplicate: "replace",
+    classify: (run) => {
+      const instant = runInstant(run);
+      const past = instant !== null && Date.parse(instant) > endMs;
+      if (!inWindow(instant, window.readStart, window.windowEnd)) return past ? "stop" : "skip";
+      if (instant !== null && firstInstant === null) firstInstant = instant;
+      if (instant !== null && (lastInstant === null || Date.parse(instant) > Date.parse(lastInstant))) lastInstant = instant;
+      return "keep";
+    },
+  });
+  const { pages, bytes } = read;
+  const truncated = read.stop === "budget";
+  const runs = read.items;
+  const tieStall = truncated && firstInstant !== null && lastInstant !== null && Date.parse(firstInstant) === Date.parse(lastInstant);
+  return { runs, pages, bytes, truncated, lastInstant, tieStall };
+}
+
+/** In-progress collects, scoped per data layer then by sweep key (issue #1536) — the durable sweep
+ *  row is per database, so two app instances in one process never share a claim. A re-activated collect job (e.g. its lease timed
+ *  out while the first attempt is still reading) joins the in-flight attempt and replays its result
+ *  instead of re-reading the window. Released when the attempt settles, so a failure is retried. */
+const inFlightByData = new WeakMap<DataLayer, Map<string, Promise<CollectResult>>>();
+
+export function collectFriction(deps: CollectDeps): Promise<CollectResult> {
+  let inFlightCollects = inFlightByData.get(deps.data);
+  if (!inFlightCollects) {
+    inFlightCollects = new Map();
+    inFlightByData.set(deps.data, inFlightCollects);
+  }
+  const claims = inFlightCollects;
+  const running = inFlightCollects.get(deps.sweepKey);
+  if (running) {
+    deps.log?.info?.("friction collect: sweep already in progress — waiting for it instead of re-reading", { sweepKey: deps.sweepKey });
+    return running;
+  }
+  const attempt = collectFrictionOnce(deps).finally(() => {
+    if (claims.get(deps.sweepKey) === attempt) claims.delete(deps.sweepKey);
+  });
+  inFlightCollects.set(deps.sweepKey, attempt);
+  return attempt;
+}
+
+async function collectFrictionOnce(deps: CollectDeps): Promise<CollectResult> {
   const { data, engine, sweepKey, config } = deps;
   const existing = await frictionSweeps(data).get(sweepKey);
   if (existing) {
@@ -1081,7 +1133,46 @@ export async function collectFriction(deps: CollectDeps): Promise<CollectResult>
   const signals: FrictionSignal[] = [];
   const runs: RunSummary[] = [];
   const budget = historyBudget(deps.historyByteCap);
-  const allRuns = await listAllAgentInstances(engine);
+  // Two separately-budgeted listings (#1499 review): the NEW region (watermark, windowEnd] and the
+  // late-visible OVERLAP (readStart, watermark]. Already-swept overlap rows can never consume the new
+  // region's page budget, so a window over the ceiling always makes forward progress next sweep.
+  const listed = await listWindowAgentInstances(engine, { readStart: windowStart, windowEnd });
+  const overlap =
+    readStart === windowStart
+      ? null
+      : await listWindowAgentInstances(engine, { readStart, windowEnd: windowStart }, { maxPages: AGENT_INSTANCE_OVERLAP_MAX_PAGES });
+  deps.log?.info?.("friction collect: agent instances read", {
+    pages: listed.pages + (overlap?.pages ?? 0),
+    bytes: listed.bytes + (overlap?.bytes ?? 0),
+    runs: listed.runs.length + (overlap?.runs.length ?? 0),
+    truncated: listed.truncated,
+  });
+  if (listed.truncated) {
+    deps.log?.warn("friction collect: agent-instance page/byte ceiling reached — later runs swept next time", {
+      pages: listed.pages,
+      bytes: listed.bytes,
+      lastInstant: listed.lastInstant,
+    });
+  }
+  for (const [region, l] of [["new", listed], ["overlap", overlap]] as const) {
+    if (!l?.tieStall) continue;
+    // Loud by design (#1499 operator decision): a single-timestamp tie at least as large as the page
+    // ceiling cannot be paged past without a durable cursor, which is out of scope. Every page is
+    // still charged against the budget, so the cost stays bounded; this flags the stall.
+    deps.log?.warn("friction collect: STALLED — a timestamp tie fills the whole page ceiling; runs past it are not swept until it clears", {
+      region,
+      tieInstant: l.lastInstant,
+      pages: l.pages,
+      runs: l.runs.length,
+    });
+  }
+  if (overlap?.truncated) {
+    deps.log?.warn("friction collect: overlap listing ceiling reached — some late-visible runs may be missed", {
+      pages: overlap.pages,
+      lastInstant: overlap.lastInstant,
+    });
+  }
+  const allRuns = [...new Map([...(overlap?.runs ?? []), ...listed.runs].map((r) => [r.agentInstanceKey, r])).values()];
   // Read every run in (readStart, windowEnd] that the per-run ledger (`friction_swept_runs`) does not
   // already hold, OLDEST-FIRST. Already-swept runs cost no budget (no overlap starvation), and a
   // late-visible overlap run or a timestamp tie left unread by the byte cap stays a candidate: it is
@@ -1120,6 +1211,18 @@ export async function collectFriction(deps: CollectDeps): Promise<CollectResult>
     }
     pushRun(run, instant, history);
     fullyRead.push({ key: run.agentInstanceKey, instant });
+  }
+  if (listed.truncated) {
+    // The listing ceiling left runs after (and possibly AT — a page can split a timestamp tie) the
+    // last listed instant unread: clamp strictly before it so the tie is re-listed next sweep (the
+    // ledger skips the already-swept ones). Degenerate: a single instant filling the whole ceiling
+    // can only progress by passing it.
+    let ceiling = listed.lastInstant === null ? windowStart : listed.lastInstant;
+    if (listed.lastInstant !== null && Date.parse(listed.lastInstant) - 1 <= Date.parse(windowStart)) {
+      deps.log?.warn("friction collect: one instant fills the listing ceiling — advancing past it", { lastInstant: listed.lastInstant });
+      ceiling = new Date(Date.parse(listed.lastInstant) + 1).toISOString();
+    }
+    if (firstUnread === null || Date.parse(ceiling) < Date.parse(firstUnread)) firstUnread = ceiling;
   }
   if (firstUnread !== null) {
     // Never advance past an unread run (but never rewind below the prior watermark either: the

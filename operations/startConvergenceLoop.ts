@@ -15,7 +15,8 @@
 
 import { InvalidAgentSlaOverrideError, type ResolvedAgentSla, resolveRunAgentSla } from "../app/agentSla.ts";
 import { withProcessInstanceKey } from "../app/apiShape.ts";
-import { autoAcceptPolicyLockKey, clearAutoAcceptPolicy, parseAutoAcceptAfterRounds, readAutoAcceptPolicy, setAutoAcceptPolicy, withKeyLock } from "../app/autoAccept.ts";
+import { admitWithAutoAcceptPolicyHeld, autoAcceptPolicyLockKey, parseAutoAcceptAfterRounds, withKeyLock } from "../app/autoAccept.ts";
+import { explicitAutoResolveEscalations } from "../app/autoResolveEscalations.ts";
 import { type AdoptionRequest, adoptedEffectiveSettings, customInstructionsWarnings, maxRoundsClampWarnings, reconcileAdoption } from "../app/effectiveSettings.ts";
 import { clearFollowUpPolicy, parseFollowUpPolicy, setFollowUpPolicy } from "../app/followUps.ts";
 import { fetchIssueLabels } from "../app/github.ts";
@@ -63,7 +64,8 @@ export default defineOperation("startConvergenceLoop", async ({ body }, app) => 
   const autoMerge = hasAutoMerge ? body.autoMerge : body.convergeOnly === true ? false : undefined;
   // Opt-in escalation steward (issue #889): only when explicitly requested do this loop's
   // escalations become eligible for steward auto-resolution. Default off.
-  const autoResolveEscalations = "autoResolveEscalations" in body && body.autoResolveEscalations === true;
+  // Absent ⇒ the project default NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT (issue #1357); explicit false opts out.
+  const autoResolveEscalations = explicitAutoResolveEscalations(body);
   // Optional operator steering (issue #956), mirrored from the feature door: a present-but-non-string
   // `customInstructions` is a 400 (the same way `autoMerge` is validated, #916) — silently dropping it
   // would leave the operator believing they steered the loop when nothing was appended. Blank is
@@ -104,14 +106,19 @@ export default defineOperation("startConvergenceLoop", async ({ body }, app) => 
   }
   // Policy init/cleanup is serialized with admission per PR (issue #1133 review): otherwise an
   // omitted-field request's post-admission clear could erase a concurrent request's explicit opt-out.
+  // ONE policy resolver for every entry point (issue #1139): crash-safe init, cleared for a new loop,
+  // kept for an adopted live loop.
   let autoAcceptBefore: number | null = null;
   const result = await withKeyLock(autoAcceptPolicyLockKey(parsed.prKey), async () => {
-    if (autoAccept.value !== undefined) autoAcceptBefore = readAutoAcceptPolicy(app.data, [parsed.prKey]);
-    if (autoAccept.value !== undefined) setAutoAcceptPolicy(app.data, parsed.prKey, autoAccept.value);
-    const r = await submitPr(app.data, app.engine, parsed, dependsOn, maxRounds, false, null, false, autoResolveEscalations, autoMerge, null, null, customInstructions, agentSla, true);
-    // A NEW loop enrolled without the field starts with no per-run override (the repo default applies) —
-    // it must not inherit a terminal previous loop's threshold. An adopted live loop keeps its own.
-    if (autoAccept.value === undefined && !("alreadyRunning" in r && r.alreadyRunning === true)) await clearAutoAcceptPolicy(app.data, parsed.prKey);
+    const admitted = await admitWithAutoAcceptPolicyHeld(
+      app.data,
+      parsed.prKey,
+      autoAccept.value,
+      () => submitPr(app.data, app.engine, parsed, dependsOn, maxRounds, false, null, false, autoResolveEscalations, autoMerge, null, null, customInstructions, agentSla, true),
+      (r) => !("alreadyRunning" in r && r.alreadyRunning === true),
+    );
+    autoAcceptBefore = admitted.before;
+    const r = admitted.result;
     // Follow-up override: written only after SUCCESSFUL admission (a throwing submitPr must not leave
     // a failed request's policy active), inside serialized admission (issue #1259 review).
     if (followUps !== undefined) setFollowUpPolicy(app.data, parsed.prKey, followUps);
@@ -146,6 +153,10 @@ export default defineOperation("startConvergenceLoop", async ({ body }, app) => 
       adoptWarnings.push("convergeOnly was ignored because autoMerge was also supplied (autoMerge wins)");
     }
     if ("autoResolveEscalations" in body && typeof body.autoResolveEscalations === "boolean") req.autoResolveEscalations = body.autoResolveEscalations;
+    // A project-default opt-in (issue #1357) can switch the steward on without the request naming it.
+    if (!("autoResolveEscalations" in body) && "autoResolveEscalationsAdopted" in result && result.autoResolveEscalationsAdopted === true) {
+      adoptWarnings.push("autoResolveEscalations was enabled on the live run by the project default (NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT)");
+    }
     if (typeof body.maxRounds === "number") {
       req.maxRounds = maxRounds;
       if (body.maxRounds !== maxRounds) req.maxRoundsRequested = body.maxRounds;

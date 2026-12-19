@@ -252,6 +252,16 @@ test("PR #1330 r5: a released row stays final for its bound incarnation — a de
   assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", mode: "exclusive", processKey: "p2" })).granted, true);
 });
 
+test("PR #1364 r16: a parent hold in ANOTHER repo is not counted live for the cancelled PR run", async () => {
+  const { data, raw, engine } = world();
+  feature(raw, "i/x#1", "running", "p-feat", "o/r#2");
+  pr(raw, "o/r#2", "reviewing");
+  raw.exec(`UPDATE pull_requests SET process_key = 'p-pr' WHERE pr_key = 'o/r#2'`);
+  await acquireRepoLock(data, engine, { repo: "i/x", runKey: "i/x#1", mode: "exclusive", processKey: "p-feat" });
+  assertEquals((await releaseRepoLocksConfirmed(data, engine, "p-pr")).confirmed, true);
+  assertEquals((raw.prepare(`SELECT state FROM repo_locks WHERE run_key = 'i/x#1'`).get() as { state: string }).state !== "released", true);
+});
+
 function lockRow(raw: DatabaseSync, runKey: string, processKey: string | null) {
   raw.prepare(
     `INSERT INTO repo_locks (repo, run_key, mode, state, requested_at, granted_at, process_key) VALUES (?, ?, 'shared', 'held', 't', 't', ?)`,
@@ -407,6 +417,80 @@ test("PR #1405 review: a plan acquire is fenced on the plan's tracked incarnatio
   assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: restarted, mode: "shared", processKey: "p-old" })).granted, false);
   const row = raw.prepare(`SELECT state, mode, process_key FROM repo_locks WHERE run_key = ?`).get(restarted) as Record<string, string>;
   assertEquals({ ...row }, { state: "held", mode: "exclusive", process_key: "p-new" });
+});
+
+test("lock sweep: a TERMINAL PR run's lock whose best-effort release failed is reclaimed; a live PR's is kept (issue #1364 review)", async () => {
+  const { data, raw, engine } = graphWorld();
+  pr(raw, "o/r#1", "merged");
+  pr(raw, "o/r#2", "abandoned");
+  pr(raw, "o/r#3", "waiting_review");
+  lockRow(raw, "o/r#1", "p1");
+  lockRow(raw, "o/r#2", "p2");
+  lockRow(raw, "o/r#3", "p3");
+  assertEquals(await sweepStrandedGraphLocks(data, engine), 2);
+  assertEquals(lockState(raw, "o/r#1"), "released");
+  assertEquals(lockState(raw, "o/r#2"), "released");
+  assertEquals(lockState(raw, "o/r#3"), "held");
+});
+
+test("lock sweep: a settled child PR's retained PARENT-only hold (no PR-owned row) is reclaimed (issue #1364 review)", async () => {
+  const { data, raw, engine } = graphWorld();
+  feature(raw, "o/r#10", "running", "pf", "o/r#11");
+  pr(raw, "o/r#11", "merged");
+  feature(raw, "o/r#20", "running", "pg", "o/r#21");
+  pr(raw, "o/r#21", "waiting_review");
+  lockRow(raw, "o/r#10", "pf");
+  lockRow(raw, "o/r#20", "pg");
+  assertEquals(await sweepStrandedGraphLocks(data, engine), 1);
+  assertEquals(lockState(raw, "o/r#10"), "released");
+  assertEquals(lockState(raw, "o/r#20"), "held");
+});
+
+test("lock sweep: PR settledness is read from the canonical tracking view (projected abandoned, orphaned) (issue #1364 review)", async () => {
+  const { data, raw, engine } = graphWorld();
+  // The tracking VIEW projects a terminated instance as `abandoned` while the base row still reads active.
+  raw.exec(`DROP VIEW pull_requests__tracking`);
+  raw.exec(`CREATE VIEW pull_requests__tracking AS SELECT *, CASE WHEN process_key = 'dead' THEN 'abandoned' ELSE status END AS derived_status FROM pull_requests`);
+  pr(raw, "o/r#1", "waiting_review");
+  raw.exec(`UPDATE pull_requests SET process_key = 'dead' WHERE pr_key = 'o/r#1'`);
+  pr(raw, "o/r#2", "orphaned");
+  pr(raw, "o/r#3", "waiting_review");
+  lockRow(raw, "o/r#1", "p1");
+  lockRow(raw, "o/r#2", "p2");
+  lockRow(raw, "o/r#3", "p3");
+  assertEquals(await sweepStrandedGraphLocks(data, engine), 2);
+  assertEquals(lockState(raw, "o/r#1"), "released");
+  assertEquals(lockState(raw, "o/r#2"), "released");
+  assertEquals(lockState(raw, "o/r#3"), "held");
+});
+
+test("lock sweep: a PR resubmitted between the sweep's settled read and its release keeps its lock and parent cover (issue #1364 review)", async () => {
+  const { data, raw, engine } = graphWorld();
+  pr(raw, "o/r#1", "merged");
+  lockRow(raw, "o/r#1", "p1");
+  feature(raw, "o/r#10", "running", "pf", "o/r#11");
+  pr(raw, "o/r#11", "merged");
+  lockRow(raw, "o/r#10", "pf");
+  // Resubmit lands right after the sweep reads settledness from the tracking view (before the mutex).
+  let armed = false;
+  const db = data.open();
+  const wrapped = {
+    ...db,
+    exec: db.exec.bind(db),
+    query: async <T>(sql: string, params: unknown[]): Promise<T[]> => {
+      if (armed) {
+        armed = false;
+        raw.exec(`UPDATE pull_requests SET status = 'waiting_review'`);
+      }
+      const out = await db.query<T>(sql, params);
+      if (sql.includes("pull_requests__tracking") && sql.includes(" IN (")) armed = true;
+      return out;
+    },
+  };
+  const racy = { ...data, open: () => wrapped };
+  assertEquals(await sweepStrandedGraphLocks(racy, engine), 0);
+  assertEquals(lockState(raw, "o/r#1"), "held");
+  assertEquals(lockState(raw, "o/r#10"), "held");
 });
 
 test("PR #1504 review: while a restarted plan's key is unbound, a delayed OLD acquire cannot take the lock", async () => {

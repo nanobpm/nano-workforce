@@ -897,6 +897,14 @@ start ─► wait: deps merged ─► arm merge ─► wait: mergeable ─┬─
   the owning merge-loop instance as `handoffFrom`) and the merge loop ends — the fresh
   convergence run fixes, pushes, re-reviews and starts a new merge loop on convergence.
   An *unreadable* review/head still fails closed to a human (#927).
+  **Clean-rebase carry (#1497):** before returning `review-pending`, the backstop compares
+  the last-reviewed head's PR-side diff with the new head's (the canonical `headDiffCarry`).
+  When the reviewed verdict was clean, the diff is byte-identical (git applied every hunk
+  unchanged) and no new PR commit was added, the verdict carries — no new review round,
+  the PR lands (required CI is already green: `attempt-merge` is only reached on a `ready`
+  head). When the rebase changed the PR's own diff (conflicts resolved by hand), the review
+  round runs scoped to the conflict-resolution files. Either path is recorded once per head
+  as a `merges` audit row (`review-carried` / `review-scoped`) plus a PR comment.
 
 - **Discovered dependency** — a `senior:fix-ci` or `senior:rebase` agent may find that
   the PR cannot land because **another PR must merge first** (a required linked-issue
@@ -913,7 +921,16 @@ start ─► wait: deps merged ─► arm merge ─► wait: mergeable ─┬─
   time** by a `fix-ci`/`rebase` agent (`status: "waiting-on-pr"`, above). `merge-loop`
   parks at *wait: deps merged*; the poller checks each dependency (own tracked row
   first, else GitHub `merged` state) and publishes `deps-cleared` once all have landed.
-- **Automatic overlap detection** (issue #1134, always on, no flag) — a fourth way a
+- **Automatic overlap detection** (issue #1134) — **ordering is off by default**
+  (issue #1496). Overlaps are always detected and recorded as `informational` (shown in
+  `/status` and the PR body), but they add **no** `pr_dependencies` edge and no
+  *wait: deps merged*: the merge queue and the rebase agent handle the conflicts. Only an
+  explicit `Depends-on:` / `dependsOn` blocks. A repo opts back into the ordering below in
+  its merge-protocol descriptor: `"overlap": { "serialize": true, "minSharedFiles": N }`
+  (a pair sharing fewer than N significant files, default 1, stays informational).
+  Migration 211 dropped every existing `source = 'overlap'` edge; the poller's dependency
+  pass then publishes `deps-cleared` for each `waiting_deps` PR left with none. With
+  `serialize` on, overlap detection is a fourth way a
   dependency is declared. When a PR enrolls (`submitPr`), `app/prOverlap.ts` compares its
   changed files with every other in-flight tracked PR in the same repo (lockfiles and
   `CHANGELOG.md` don't count; the overlap itself is the canonical `deriveExclusions`).

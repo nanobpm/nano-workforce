@@ -31,7 +31,8 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
+import type { TestApp } from "@nanobpm/urban-testkit";
+import { bootPreMigrated } from "#test-boot";
 import { recordAgentJobObservation } from "../app/agentActivationLedger.ts";
 import { AGENT_SLA_TIMEOUT } from "../app/agentSla.ts";
 import { featureEscalations } from "../app/feature.ts";
@@ -145,7 +146,7 @@ describe("agent-task SLA boundary — runtime escalation (#849)", () => {
     start: (app: TestApp) => Promise<string>,
   ): Promise<void> {
     const dbDir = mkdtempSync(join(tmpdir(), "nwf-849sla-"));
-    const app = await bootTestApp(APP_ROOT, {
+    const app = await bootPreMigrated(APP_ROOT, {
       env: { NANO_APP_DB_URL: `file:${join(dbDir, "app.db")}` },
     });
     try {
@@ -356,7 +357,7 @@ describe("agent-task SLA boundary — rerouted recorder→escalation arms (#849 
 
   async function bootApp(): Promise<{ app: TestApp; dbDir: string }> {
     const dbDir = mkdtempSync(join(tmpdir(), "nwf-849sla2-"));
-    const app = await bootTestApp(APP_ROOT, {
+    const app = await bootPreMigrated(APP_ROOT, {
       env: { NANO_APP_DB_URL: `file:${join(dbDir, "app.db")}` },
     });
     return { app, dbDir };

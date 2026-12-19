@@ -7,7 +7,7 @@ import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
-import { bootTestApp } from "@nanobpm/urban-testkit";
+import { bootPreMigrated } from "#test-boot";
 import { recordTriageDecision } from "../../app/issueLabelling.ts";
 import handler from "./worker.ts";
 
@@ -43,7 +43,7 @@ async function withApp(
   fn: (run: () => Promise<Out>, data: DataLayer) => Promise<void>,
 ): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "nwf-triage-col-"));
-  const app = await bootTestApp(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
+  const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
   const keys = ["NANO_ISSUE_LABELLING", "NANO_ISSUE_LABELLING_REPOS", "NANO_ISSUE_LABELLING_MAX_ISSUES", "NANO_PR_GITHUB_TRANSPORT", "GITHUB_TOKEN"];
   const prevEnv = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
   const prevFetch = globalThis.fetch;

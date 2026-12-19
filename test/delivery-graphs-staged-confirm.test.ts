@@ -141,7 +141,7 @@ test("#569/#729: Dispatch dispatches via the in-DOM confirmation with the repo e
     assertEquals(dispatched.length, 1, "confirming in-DOM must POST exactly once to the dispatch door");
     assertEquals(
       JSON.parse(dispatched[0].body),
-      { digest: PROPOSAL.digest, repository: "acme/widgets", baseBranch: "main" },
+      { digest: PROPOSAL.digest, repository: "acme/widgets", baseBranch: "main", autoResolveEscalations: false },
       "the dispatch POST carries the staged digest and the operator-supplied repo envelope",
     );
   } finally {
@@ -167,7 +167,7 @@ test("#729: Dispatch checkout-less posts `repoless: true` (no repo envelope) ins
     assertEquals(dispatched.length, 1, "confirming a checkout-less dispatch must POST exactly once");
     assertEquals(
       JSON.parse(dispatched[0].body),
-      { digest: PROPOSAL.digest, repoless: true },
+      { digest: PROPOSAL.digest, repoless: true, autoResolveEscalations: false },
       "a checkout-less dispatch posts `repoless: true` and omits repository/baseBranch (mutually exclusive, #729)",
     );
   } finally {
@@ -213,7 +213,7 @@ test("#758: node-provisioned graph confirms through the real mount with digest o
     await h.flush();
     const dispatched = posts(h.calls, DISPATCH_URL);
     assertEquals(dispatched.length, 1, "node repositories must reach the authoritative dispatch door");
-    assertEquals(JSON.parse(dispatched[0].body), { digest: PROPOSAL.digest });
+    assertEquals(JSON.parse(dispatched[0].body), { digest: PROPOSAL.digest, autoResolveEscalations: false });
     assert(h.host.querySelector("#dg-staged-status").textContent.includes("Dispatched"));
   } finally {
     h.teardown();
@@ -235,7 +235,7 @@ test("dispatch normalizes the attribute-sourced digest before POSTing (untrusted
     await h.flush();
     const dispatched = posts(h.calls, DISPATCH_URL);
     assertEquals(dispatched.length, 1, "the confirmed dispatch must POST despite the padded attribute");
-    assertEquals(JSON.parse(dispatched[0].body), { digest: PROPOSAL.digest }, "the digest is trimmed before dispatch");
+    assertEquals(JSON.parse(dispatched[0].body), { digest: PROPOSAL.digest, autoResolveEscalations: false }, "the digest is trimmed before dispatch");
   } finally {
     h.teardown();
   }
@@ -250,7 +250,7 @@ test("#758: node mode displays the server's missing-node provisioning error with
     h.click(h.host.querySelector("[data-dispatch-confirm]"));
     await h.flush();
     assertEquals(h.host.querySelector("#dg-staged-status").textContent, error);
-    assertEquals(posts(h.calls, DISPATCH_URL).map((call) => JSON.parse(call.body)), [{ digest: PROPOSAL.digest }]);
+    assertEquals(posts(h.calls, DISPATCH_URL).map((call) => JSON.parse(call.body)), [{ digest: PROPOSAL.digest, autoResolveEscalations: false }]);
     assert(h.host.querySelector("[data-dispatch]"), "the rejected proposal remains available");
   } finally {
     h.teardown();
@@ -292,10 +292,10 @@ for (const target of ["nodes", "repoless", "fallback"]) {
       h.click(h.host.querySelector("[data-dispatch-confirm]"));
       await h.flush();
       const expected = target === "fallback"
-        ? { digest: PROPOSAL.digest, repository: "acme/widgets", baseBranch: "main" }
+        ? { digest: PROPOSAL.digest, repository: "acme/widgets", baseBranch: "main", autoResolveEscalations: false }
         : target === "repoless"
-          ? { digest: PROPOSAL.digest, repoless: true }
-          : { digest: PROPOSAL.digest };
+          ? { digest: PROPOSAL.digest, repoless: true, autoResolveEscalations: false }
+          : { digest: PROPOSAL.digest, autoResolveEscalations: false };
       assertEquals(posts(h.calls, DISPATCH_URL).map((call) => JSON.parse(call.body)), [expected]);
     } finally {
       h.teardown();

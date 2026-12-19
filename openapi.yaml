@@ -1505,7 +1505,7 @@ components:
         limit: { type: [integer, "null"] }
         nwf: { type: number, description: "Points attributed to nwf's own calls." }
         agent: { type: number, description: "Points attributed to agent calls reported by the broker." }
-        unattributed: { type: [number, "null"], description: "used minus attributed (the operator's own gh, other tools, uncosted calls)." }
+        unattributed: { type: [number, "null"], description: "used minus attributed, PER SNAPSHOT (issue 1410) — each sample interval's burn matched only against the calls in that interval (the operator's own gh, other tools, uncosted calls)." }
         calls: { type: integer }
         uncostedCalls: { type: integer }
     GithubUsageAlert:
@@ -2811,7 +2811,7 @@ components:
         kind does not seed is null.
       type: object
       additionalProperties: false
-      required: [converge, autoMerge, convergeOnly, maxRounds, blockedOn, readiness, autoResolveEscalations, customInstructions, baseBranch, agentSla, implementAgentSla]
+      required: [converge, autoMerge, convergeOnly, maxRounds, blockedOn, readiness, autoResolveEscalations, autoResolveEscalationsSource, customInstructions, baseBranch, agentSla, implementAgentSla]
       properties:
         converge:
           type: boolean
@@ -2854,6 +2854,11 @@ components:
               nullable: true
         autoResolveEscalations:
           type: boolean
+        autoResolveEscalationsSource:
+          type: string
+          nullable: true
+          enum: [explicit, default, null]
+          description: "Where autoResolveEscalations came from (issue 1357): explicit (the caller passed it) or default (NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT supplied it); null when the run kind does not seed it."
         customInstructions:
           type: object
           additionalProperties: false
@@ -3010,6 +3015,9 @@ components:
         humanApproval:
           type: boolean
           description: The EFFECTIVE humanApproval flag for this request (issue 1041); present only when `outcome` is `started` — omitted for `already-active`, whose live run keeps its own flags.
+        autoResolveEscalations:
+          type: boolean
+          description: Present (true) only on an `already-active` outcome when the request's explicit `autoResolveEscalations` opt-in was adopted onto the live run (issue 1357) — acknowledges the opt-in took effect even though the run's other flags were not applied.
         effective:
           $ref: "#/components/schemas/EffectiveSettings"
         warnings:

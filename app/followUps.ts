@@ -104,6 +104,37 @@ export function provenanceNames(prov: Partial<FollowUpProvenance> | null, prKey:
   return !!(prov.parent && parentRef && prov.parent.toLowerCase() === parentRef.toLowerCase());
 }
 
+/** Pure: was an issue filed at or before the PR merged? A branch-only provenance match is accepted only
+ *  then (issue #1519); an unreadable time on either side fails closed. */
+export function filedBeforeMerge(createdAt: string | null | undefined, mergedAt: string | null | undefined): boolean {
+  const c = Date.parse(createdAt ?? "");
+  const m = Date.parse(mergedAt ?? "");
+  return Number.isFinite(c) && Number.isFinite(m) && c <= m;
+}
+
+/** Has `parentRef` had a feature-run incarnation other than the one that produced `prKey`? A restart
+ *  records the replaced run's PR in `followup_prior_runs`; the live `feature_runs` row names the newest
+ *  run's PR (null before it opens one). Any key other than `prKey` means the branch was reused. A
+ *  restart of a run that never opened a PR leaves no prior-run row, so `feature_runs.restarts` (bumped on
+ *  every re-seed; pre-upgrade rows are seeded as unknown = 1) is the PR-independent evidence. Returns
+ *  true unless the parent has exactly ONE feature run (case-insensitively), unrestarted, whose PR is `prKey` proves a single incarnation. */
+export function parentHasOtherIncarnation(db: { all: (sql: string, params?: unknown[]) => unknown[] }, parentRef: string, prKey: string): boolean {
+  const prior = db.all("SELECT 1 FROM followup_prior_runs WHERE feature_key = ? COLLATE NOCASE AND pr_key <> ? COLLATE NOCASE LIMIT 1", [parentRef, prKey]);
+  if (prior.length > 0) return true;
+  // Fail closed on ABSENT evidence too (PR #1546 review): only a single-issue `feature_runs` row can
+  // prove one incarnation. A parent with no such row (an epic, whose re-plan deletes and reuses slice
+  // task ids/branches with no run history, or an unknown parent) cannot prove the branch names one run.
+  // Require EXACTLY ONE case-insensitive parent row (PR #1546 review): `feature_key` is stored
+  // case-sensitively, so `O/R#1` and `o/r#1` can be two runs of one issue; any ambiguity fails closed.
+  const rows = db.all("SELECT restarts, pr_key FROM feature_runs WHERE feature_key = ? COLLATE NOCASE LIMIT 2", [parentRef]);
+  if (rows.length !== 1) return true;
+  const row = rows[0];
+  if (!row || typeof row !== "object") return true;
+  const restarts = "restarts" in row ? row.restarts : null;
+  const pr = "pr_key" in row ? row.pr_key : null;
+  return !(restarts === 0 && typeof pr === "string" && pr.toLowerCase() === prKey.toLowerCase());
+}
+
 // ── Persistence ────────────────────────────────────────────────────────────────────────────────
 
 export type FollowUpStatus = "pending" | "review" | "approved" | "held" | "close" | "dispatched" | "closed" | "skipped" | "listed" | "auto-accept";
@@ -312,7 +343,7 @@ export interface FollowUpGithub {
   ): Promise<{ title: string; body: string; baseRef: string | null; headRef: string | null; commitMessages: string[]; mergedAt: string | null } | null>;
   /** Issues (in the PR's repo, by trusted authors) carrying a provenance marker naming `prKey` or the
    *  PR's head branch. Candidates only — the caller re-checks the parsed marker. */
-  issuesWithProvenance(repo: string, prKey: string, headRef: string | null): Promise<Array<{ number: number; url: string; body: string }>>;
+  issuesWithProvenance(repo: string, prKey: string, headRef: string | null): Promise<Array<{ number: number; url: string; body: string; createdAt: string | null }>>;
   /** `pull_request` — the number names a PR (the issues endpoint returns those too): never acted on. */
   issueState(repo: string, number: number): Promise<FollowUpIssueState>;
   /** Close the issue as not planned (idempotent). */
@@ -454,6 +485,15 @@ async function harvestPr(data: DataLayer, deps: FollowUpPassDeps, pr: { pr_key: 
     if (!(prov?.pr && prov.pr.toLowerCase() === pr.pr_key.toLowerCase())) {
       const prior = db.all("SELECT 1 FROM followups WHERE issue_ref = ? COLLATE NOCASE AND pr_key <> ? LIMIT 1", [`${pr.repo}#${issue.number}`, pr.pr_key]);
       if (prior.length > 0) continue;
+      // A branch is reused across restarts of the same issue (issue #1519): an issue filed AFTER this
+      // PR merged was filed by a LATER run on the same branch, never this one. Its filing time must
+      // fall inside this run's window; an unreadable filing time fails closed (not harvested).
+      if (!filedBeforeMerge(issue.createdAt, texts.mergedAt)) continue;
+      // The merge cutoff alone is not a run identity (PR #1546 review): a restart may start before this
+      // PR merges, and a newer PR's cutoff also admits an older run's issues. The branch marker carries no
+      // unique run id, so once the parent has had MORE THAN ONE run incarnation a branch-only match is
+      // ambiguous and fails closed — only a `pr=` marker or an explicit link attributes it.
+      if (parentHasOtherIncarnation(db, parent.parentRef, pr.pr_key)) continue;
     }
     if (!found.has(key)) found.set(key, { url: issue.url, source: "provenance" });
   }

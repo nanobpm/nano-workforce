@@ -84,6 +84,8 @@ describe("retire escalation subsystem (U7 — destructive contract phase)", () =
       savedEnv.set(k, process.env[k]);
       process.env[k] = v;
     }
+    // A real migrating boot: this test asserts migration 027 is in the applied ledger,
+    // which a pre-migrated boot (no migrations applied) can never satisfy.
     app = await bootTestApp(APP_ROOT, { env: HARNESS_ENV });
     await app.engine.registerWorker("senior:pr-review", (job) => {
       reviewCalls += 1;

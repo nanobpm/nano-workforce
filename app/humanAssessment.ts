@@ -412,21 +412,40 @@ export async function acceptanceFor(
   const exact = assessmentAcceptor(comments, head, grants);
   if (exact !== null) return { kind: "exact", acceptor: exact };
   const prior = latestAcceptance(comments, grants);
-  if (prior === null || !reader || !/^[0-9a-f]{7,64}$/i.test(head.trim())) return { kind: "none" };
+  if (prior === null || !reader) return { kind: "none" };
+  const d = await headDiffCarry(prior.sha, head.trim(), reader);
+  if (d.kind === "carried") return { kind: "carried", acceptor: prior.login, from: prior.sha, marker: assessmentCarriedMarker(head.trim(), prior.sha, prior.login) };
+  return d.kind === "changed" && d.mergeOnly ? { kind: "conflicts", from: prior.sha, files: d.files } : { kind: "none" };
+}
+
+/** Outcome of comparing a head against an earlier (reviewed / accepted) head's PR-side diff. */
+export type HeadDiffCarry =
+  | { kind: "carried" }
+  | { kind: "changed"; files: string[]; mergeOnly: boolean }
+  | { kind: "none" };
+
+/** The ONE "is this head's PR change identical to `from`'s" decision (issues #1052, #1497), shared by
+ * the assessment carry and the clean-rebase review carry. `carried` — the PR-side diff is byte-identical
+ * (hunk ranges included) and `head` adds no new non-merge commit on top of `from` (a merge from base,
+ * or a rebase that applied every hunk unchanged). `changed` — the diff differs on a merge-only head or a
+ * rebase (a hand-resolved conflict), naming the files. `none` — a new PR commit on top of `from`, or an
+ * inconclusive/failed read (fail closed). */
+export async function headDiffCarry(from: string, head: string, reader: AssessmentCarryReader): Promise<HeadDiffCarry> {
+  if (!/^[0-9a-f]{7,64}$/i.test(from.trim()) || !/^[0-9a-f]{7,64}$/i.test(head.trim())) return { kind: "none" };
   try {
-    const [was, now] = await Promise.all([reader.prSideDiff(prior.sha), reader.prSideDiff(head.trim())]);
+    const [was, now] = await Promise.all([reader.prSideDiff(from.trim()), reader.prSideDiff(head.trim())]);
     if (!was || !now) return { kind: "none" };
     const delta = prDiffDelta(was, now);
     if (delta === null) return { kind: "none" };
     // Ancestry first: a new NON-merge commit can change code while leaving the normalised diff equal
     // (an edit moved between repeated blocks) — never carry across one. `null` (verified non-descendant,
     // e.g. a rebase) still carries an IDENTICAL diff; unreadable ancestry throws ⇒ `none` below.
-    const mergeOnly = await reader.mergeOnly(prior.sha, head.trim());
+    const mergeOnly = await reader.mergeOnly(from.trim(), head.trim());
     if (mergeOnly === false) return { kind: "none" };
     // Only a byte-identical (hunk ranges included) PR-side diff carries. Any other change — even one
-    // that only rewrote context — could relocate an edit, so a merge-only head escalates naming files.
-    if (delta.length === 0) return { kind: "carried", acceptor: prior.login, from: prior.sha, marker: assessmentCarriedMarker(head.trim(), prior.sha, prior.login) };
-    return mergeOnly === true ? { kind: "conflicts", from: prior.sha, files: delta } : { kind: "none" };
+    // that only rewrote context — could relocate an edit.
+    if (delta.length === 0) return { kind: "carried" };
+    return { kind: "changed", files: delta, mergeOnly: mergeOnly === true };
   } catch {
     return { kind: "none" };
   }

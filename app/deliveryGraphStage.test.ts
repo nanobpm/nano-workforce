@@ -29,7 +29,8 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { after, before, describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
+import { type TestApp } from "@nanobpm/urban-testkit";
+import { bootPreMigrated } from "#test-boot";
 import { compileDeliveryGraph, compileDeliveryGraphSemantic } from "./deliveryGraphCompiler.ts";
 import { getStagedProposal } from "./deliveryGraphProposals.ts";
 import { compileAndStageDeliveryGraph } from "./deliveryGraphStage.ts";
@@ -99,7 +100,7 @@ describe("compileAndStageDeliveryGraph — the agent-facing hot path does not ru
   before(async () => {
     const d = mkdtempSync(join(tmpdir(), "nwf-stage-hotpath-"));
     dirs.push(d);
-    app = await bootTestApp(APP_ROOT, {
+    app = await bootPreMigrated(APP_ROOT, {
       env: { NANO_PR_GITHUB_TRANSPORT: "token", GITHUB_TOKEN: "", NANO_APP_DB_URL: `file:${join(d, "app.db")}` },
     });
     apps.push(app);

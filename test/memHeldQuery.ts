@@ -22,5 +22,10 @@ export function memHeldQuery(stores: Record<string, Row[]>, sql: string, params:
     const keys = new Set(params.map(String));
     return merges.filter((m) => keys.has(String(m.pr_key)));
   }
+  // The repo-lock ownership fence (`reacquireParkedPrRunLock` / `parkPrRunSharedHold`, issue #1364
+  // review) reads the PR's live stage + owner by key; serve it from the store so the fence sees real rows.
+  if (/^SELECT "status", "process_key" FROM "pull_requests" WHERE "pr_key" = \?$/.test(sql.trim())) {
+    return prs.filter((p) => p.pr_key === params[0]).map((p) => ({ status: p.status, process_key: p.process_key ?? null }));
+  }
   return null;
 }

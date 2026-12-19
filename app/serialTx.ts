@@ -29,3 +29,14 @@ export function serialSync<T>(fn: () => T): Promise<T> {
   tail = run.catch(() => undefined);
   return run;
 }
+
+/** Run an ASYNC section (no BEGIN of its own) while holding the process-wide queue, so no other
+ *  handler's `serialTx` transaction is open for its duration: every read inside sees only COMMITTED
+ *  state, and each autocommitted write inside can never join (and be rolled back with) another
+ *  handler's suspended transaction (issue #1139 review). Must not call `serialTx`/`serialSync`
+ *  inside (deadlock), and must not perform slow external I/O (it blocks every writer). */
+export function serialSection<T>(fn: () => Promise<T>): Promise<T> {
+  const run = tail.then(() => fn());
+  tail = run.catch(() => undefined);
+  return run;
+}

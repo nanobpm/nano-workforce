@@ -25,11 +25,12 @@ import type { AppJobHandler } from "@nanobpm/urban";
 import { matchTags, tag } from "@nanobpm/urban/effect";
 import { abandonTokenFromUrl } from "../../app/abandon.ts";
 import { taskCompletions } from "../../app/agentCompletion.ts";
-import { githubAssessmentCarryReader, postAssessmentCarried } from "../../app/assessmentCarry.ts";
+import { githubAssessmentCarryReader, postAssessmentCarried, postAssessmentCarriedStrict } from "../../app/assessmentCarry.ts";
 import { checkBaseTarget, classifyBaseGuard } from "../../app/baseGuard.ts";
 import { loadStewardGrants } from "../../app/closerLookSteward.ts";
 import { type HeadReader, makeDefaultReadHead } from "../../app/currentHead.ts";
 import { findPostedCommand, parseRetryAt, postEnqueueCommentWithRetry, retryAtToken } from "../../app/enqueueComment.ts";
+import { redact } from "../../app/friction.ts";
 import {
   classifyPrLiveness,
   confirmMergedOnGitHub,
@@ -47,6 +48,7 @@ import {
   reconcileReviewOpenFindings,
   reviewVerdictExcerpt,
 } from "../../app/github.ts";
+import { withGithubCancel } from "../../app/githubTransient.ts";
 import {
   type AssessmentAcceptance,
   type AssessmentCarryReader,
@@ -71,6 +73,12 @@ function parseCommentId(detail: string | null): number | null {
   return m ? Number(m[1]) : null;
 }
 
+import {
+  headCiGreen,
+  rebaseReviewDecision,
+  recordRebaseDecision,
+  reviewVerdictClean,
+} from "../../app/rebaseReviewCarry.ts";
 import { isReviewMissingOrStale, parseReviewHead, REVIEW_WAIT_ENDED_OUTCOME, reviewHeadToken } from "../../app/reviewWait.ts";
 import {
   abandonClosedPr,
@@ -154,6 +162,50 @@ export const HOLD_READ_BUDGET_MS = 30_000;
  * that overrun fail closed (re-park / retry). */
 export const LOCK_IO_BUDGET_MS = 60_000;
 
+/** Retry bounds for the land-time review-backstop reads (issue #1505): a transient GitHub/gh failure is
+ * retried with exponential backoff INSIDE the job before the backstop fails closed and escalates. */
+export const BACKSTOP_READ_RETRY = { maxAttempts: 3, baseDelayMs: 2_000, maxDelayMs: 10_000, attemptBudgetMs: HOLD_READ_BUDGET_MS };
+
+/** Why one backstop read attempt yielded nothing usable (issue #1505) — logged, never swallowed. */
+function backstopReadFailure<T>(value: T | null, isUsable: (v: T | null) => boolean): string | null {
+  return isUsable(value) ? null : value === null || value === undefined ? "read returned null" : "read returned an empty value";
+}
+
+/**
+ * Read a backstop input with bounded retries (issue #1505). Each attempt is raced against a deadline;
+ * a throw, timeout, null or unusable value is LOGGED (redacted) and retried with backoff. Resolves the
+ * first usable value, or `null` once every attempt failed (the caller then fails CLOSED, issue #927).
+ */
+export async function readBackstopWithRetry<T>(
+  label: string,
+  read: (signal: AbortSignal) => Promise<T | null>,
+  isUsable: (v: T | null) => boolean,
+  log: (msg: string) => void,
+  opts: { maxAttempts?: number; baseDelayMs?: number; maxDelayMs?: number; attemptBudgetMs?: number; sleep?: (ms: number) => Promise<void> } = {},
+): Promise<T | null> {
+  const maxAttempts = Math.max(1, opts.maxAttempts ?? BACKSTOP_READ_RETRY.maxAttempts);
+  const base = opts.baseDelayMs ?? BACKSTOP_READ_RETRY.baseDelayMs;
+  const cap = opts.maxDelayMs ?? BACKSTOP_READ_RETRY.maxDelayMs;
+  const budget = opts.attemptBudgetMs ?? BACKSTOP_READ_RETRY.attemptBudgetMs;
+  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    let reason: string | null;
+    try {
+      const r = await withinDeadline(read, budget);
+      if (!r.done) reason = `timed out after ${budget} ms`;
+      else {
+        reason = backstopReadFailure(r.value, isUsable);
+        if (reason === null) return r.value;
+      }
+    } catch (err) {
+      reason = `threw: ${err instanceof Error ? `${err.name}: ${err.message}` : String(err)}`;
+    }
+    log(redact(`${label} attempt ${attempt}/${maxAttempts} failed — ${reason}`));
+    if (attempt < maxAttempts) await sleep(Math.min(cap, base * 2 ** (attempt - 1)));
+  }
+  return null;
+}
+
 export function makeHandler(deps: {
   readReview: MergeReviewReader;
   readHeadSha: HeadReader;
@@ -171,9 +223,17 @@ export function makeHandler(deps: {
   carry?: {
     reader: (repo: string, prNumber: number) => AssessmentCarryReader | null;
     post: (repo: string, prNumber: number, marker: string) => Promise<void>;
+    /** Rebase-carry comment poster that REJECTS on failure (the audit row is written only after it
+     * resolves). Omitted ⇒ `post`. */
+    postStrict?: (repo: string, prNumber: number, marker: string) => Promise<void>;
+    /** PR conversation comment bodies, to reconcile a rebase-carry comment a crashed attempt already
+     * posted (null/throw ⇒ unreadable, not recorded this poll). Omitted ⇒ none (unit fixtures). */
+    listComments?: (repo: string, prNumber: number) => Promise<readonly string[] | null>;
   };
   /** Retry bounds for posting the enqueue comment (issue #1239); tests shrink them. */
   enqueueRetry?: { maxAttempts?: number; baseDelayMs?: number; maxDelayMs?: number; sleep?: (ms: number) => Promise<void>; now?: () => number };
+  /** Retry bounds for the review-backstop reads (issue #1505); tests shrink them. */
+  backstopRetry?: { maxAttempts?: number; baseDelayMs?: number; maxDelayMs?: number; attemptBudgetMs?: number; sleep?: (ms: number) => Promise<void> };
   /** Deadline for each GitHub call inside the dependency lock (default {@link LOCK_IO_BUDGET_MS}). */
   lockIoBudgetMs?: number;
   /** Merge-protocol loader (tests stub a hung read); defaults to {@link loadMergeProtocolChecked}.
@@ -322,9 +382,18 @@ export function makeHandler(deps: {
   // at land time. Runs AFTER the merged/closed short-circuits (an already-terminal PR needs no
   // verdict) and BEFORE any land protocol (the `@mergifyio queue` comment is itself the landing
   // for a queue repo). Fails CLOSED on an UNREADABLE review/head too (issue #927).
+  const backstopLog = (msg: string) => app.log("warn", `merge: ${msg}`, { prKey });
   const [backstopReview, backstopHead] = await Promise.all([
-    readReview(repo, prNumber).catch(() => null),
-    readHeadSha(repo, prNumber).catch(() => null),
+    // Issue #1505: a transient read failure is retried with backoff and every failure is LOGGED with its
+    // real cause (timeout / gh error / parse / empty head) before the backstop fails closed below.
+    readBackstopWithRetry(`review-backstop ${prKey} review read`, (signal) => withGithubCancel(signal, () => readReview(repo, prNumber)), (v) => v != null, backstopLog, deps.backstopRetry),
+    readBackstopWithRetry(
+      `review-backstop ${prKey} head read`,
+      (signal) => readHeadSha(repo, prNumber, undefined, { signal, throwOnError: true }),
+      (v) => typeof v === "string" && v.trim() !== "",
+      backstopLog,
+      deps.backstopRetry,
+    ),
   ]);
   // FAIL CLOSED (issue #927): a gate whose job is "never land unreviewed" must not land on an
   // UNVERIFIABLE read. nano-bpm#1467 merged 49 s before its first Copilot review because a `null`
@@ -337,7 +406,51 @@ export function makeHandler(deps: {
   // rebase/fix push moved the head, or no review exists yet) is not a human decision — the only
   // remedy is "request a Copilot review and wait for it". Return `review-pending` so the model
   // requests the review itself and waits on a bounded timer, escalating only when it never arrives.
+  // CLEAN-REBASE CARRY (issue #1497): a head moved only by a rebase/merge from base that applied every
+  // hunk of the PR unchanged keeps the converged review verdict — no new review round. A rebase that
+  // resolved conflicts by hand still takes the review-pending path, scoped to the conflict resolution.
+  let carried = false;
   if (!unverifiable && isReviewMissingOrStale(backstopReview.commitId, headTrimmed)) {
+    const decision = await rebaseReviewDecision({
+      reviewedHead: backstopReview.commitId,
+      head: headTrimmed,
+      reviewClean: await reviewVerdictClean(backstopReview.body, () => readThreads(repo, prNumber)),
+      reader: carry.reader(repo, prNumber),
+    });
+    // A carry skips the review, so it must PIN required-CI-green to the exact head it carries onto:
+    // `merge-ready` carries no SHA, and a rebase pushed after that poll is not CI-verified (PR #1502
+    // review). A fresh state read for this head that isn't CLEAN falls back to the review path.
+    // Readiness is judged under the repo's merge protocol (declared requiredChecks, Mergify pre-enqueue);
+    // an unreadable protocol fails closed to the review path.
+    let carryCiGreen = false;
+    if (decision.kind === "carried") {
+      const [carryState, carryProtocol] = await Promise.all([
+        fetchPrState(repo, prNumber, token, { fresh: true, withReviewThreads: true }).catch(() => null),
+        boundedRead((signal) => loadProtocol(repo, token, signal), lockIoMs),
+      ]);
+      carryCiGreen = headCiGreen(carryState, headTrimmed, carryProtocol);
+    }
+    if (decision.kind === "scoped" || (decision.kind === "carried" && carryCiGreen)) {
+      // Record the path once per head in the PR timeline (the merge audit + one PR comment) through THE
+      // one shared recorder (also used by the poller): it reconciles a comment a crashed attempt already
+      // posted, and serializes check/post/record per PR, so a retry never duplicates the timeline entry.
+      // The carry LANDS only once its timeline record is durable (PR #1502 review): landing with a
+      // failed post would merge without the record, and the already-merged short-circuit then never
+      // retries it.
+      const recorded = await recordRebaseDecision(prKey, decision, {
+        audit: app.data.table("merges", "id"),
+        listComments: () => (carry.listComments ?? (async () => []))(repo, prNumber),
+        post: (body) => (carry.postStrict ?? carry.post)(repo, prNumber, body),
+        now,
+        log: (msg) => app.log("warn", `merge: ${msg}`, { prKey }),
+      });
+      carried = decision.kind === "carried" && recorded;
+      // A verified clean carry whose RECORDING failed is a transient I/O fault, not a missing review:
+      // take the bounded merge-retry route (no new review round), still never landing unrecorded.
+      if (decision.kind === "carried" && !recorded) return { mergeStatus: "retry", mergeCooldown: false };
+    }
+  }
+  if (!unverifiable && !carried && isReviewMissingOrStale(backstopReview.commitId, headTrimmed)) {
     await recordUnlessRepeat(app.data, {
       pr_key: prKey,
       outcome: "review-pending",
@@ -596,7 +709,7 @@ export function makeHandler(deps: {
       // A comment can't pin a SHA, so re-read the head right before enqueueing: if it moved past the
       // verified head, re-enter via the bounded retry (which re-runs the backstop on the new head).
       // Fail CLOSED (#927): an unreadable re-read retries rather than enqueueing an unverified head.
-      const headNow = await boundedRead((signal) => readHeadSha(repo, prNumber, undefined, { signal }), lockIoMs);
+      const headNow = await boundedRead((signal) => readHeadSha(repo, prNumber, undefined, { signal, throwOnError: true }), lockIoMs);
       if (priorUnreadable) {
         outcome = "retry";
         detail = `could not read the merge audit history for this PR; retrying without posting an enqueue`;
@@ -670,7 +783,7 @@ export function makeHandler(deps: {
           priorVerdict === "pending" && Number.isFinite(priorAt) && clock() - priorAt < confirmBoundMs;
         // The comment lookup can be slow (paginated): re-read the head AFTER it, so a push that
         // landed during the lookup can never get a queue command for an unreviewed head (fail closed).
-        const headAfterLookup = await boundedRead((signal) => readHeadSha(repo, prNumber, undefined, { signal }), lockIoMs);
+        const headAfterLookup = await boundedRead((signal) => readHeadSha(repo, prNumber, undefined, { signal, throwOnError: true }), lockIoMs);
         // Mergify's CURRENT queue status (its status comment is edited in place, issue #1216), checked
         // before RE-posting a same-head command whose acknowledgement we missed (e.g. a human retry
         // after an `unconfirmed` escalation): a PR already in the queue must not get a second command.
@@ -760,7 +873,7 @@ export function makeHandler(deps: {
           // post, so a push that landed meanwhile never gets a queue command for an unreviewed head.
           // Moved or unreadable → invalidate the reservation (it must not anchor a later lookup) and retry.
           const headBeforePost = await boundedRead(
-            (signal) => readHeadSha(repo, prNumber, undefined, { signal }),
+            (signal) => readHeadSha(repo, prNumber, undefined, { signal, throwOnError: true }),
             Math.min(confirmBoundMs, postPhaseDeadline - clock()),
           ).catch(() => null);
           const holdBeforePost =
@@ -809,7 +922,7 @@ export function makeHandler(deps: {
               beforeRetry: async () => {
                 const hold = await remoteHold();
                 if (hold !== null) return hold;
-                const h = await boundedRead((signal) => readHeadSha(repo, prNumber, undefined, { signal }), phaseCappedTimeoutMs(lockIoMs, postPhaseDeadline - clock()));
+                const h = await boundedRead((signal) => readHeadSha(repo, prNumber, undefined, { signal, throwOnError: true }), phaseCappedTimeoutMs(lockIoMs, postPhaseDeadline - clock()));
                 if (h === null) return "head could not be re-read before retrying the enqueue command";
                 if (h.trim() !== verifiedHead) return `head moved from ${verifiedHead} to ${h.trim()} before retrying the enqueue command`;
                 return await intentHold();
@@ -1010,13 +1123,19 @@ export function makeHandler(deps: {
   return handler;
 }
 
+/** The production carry deps: `post` stays best effort (#1052 assessment carry); `postStrict` rejects. */
+export const productionCarry: NonNullable<Parameters<typeof makeHandler>[0]["carry"]> = {
+  reader: (repo, prNumber) => githubAssessmentCarryReader(repo, prNumber, process.env.GITHUB_TOKEN ?? ""),
+  post: (repo, prNumber, marker) => postAssessmentCarried(repo, prNumber, marker, process.env.GITHUB_TOKEN ?? ""),
+  postStrict: (repo, prNumber, marker) => postAssessmentCarriedStrict(repo, prNumber, marker, process.env.GITHUB_TOKEN ?? ""),
+  listComments: async (repo, prNumber) =>
+    (await listIssueComments(repo, prNumber, process.env.GITHUB_TOKEN ?? ""))?.map((c) => c.body) ?? null,
+};
+
 const handler = makeHandler({
   readReview: defaultReadReview,
   readHeadSha: defaultReadHead,
-  carry: {
-    reader: (repo, prNumber) => githubAssessmentCarryReader(repo, prNumber, process.env.GITHUB_TOKEN ?? ""),
-    post: (repo, prNumber, marker) => postAssessmentCarried(repo, prNumber, marker, process.env.GITHUB_TOKEN ?? ""),
-  },
+  carry: productionCarry,
 });
 export default handler;
 

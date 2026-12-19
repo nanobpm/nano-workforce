@@ -1,5 +1,7 @@
-// lock.release — release a feature or plan-fanout run's per-repo lock and grant the next waiter (issue #1315).
-// Idempotent: releasing a run with no lock row is a no-op.
+// lock.release — release a run's per-repo lock and grant the next waiter (issue #1315). Shared by
+// feature.bpmn (run key `featureKey`), plan-fanout.bpmn (run key `plan:<planKey>`, issue #1317) and
+// convergence-loop.bpmn (run key `prKey`, issue #1316).
+// Idempotent: releasing a run with no lock row (or one covered by its feature run's lock) is a no-op.
 import type { AppJobHandler } from "@nanobpm/urban";
 import { lockRunKeyOf, releaseRepoLock } from "../../app/repoLockStore.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
@@ -10,11 +12,17 @@ const handler: AppJobHandler<In> = async (job, app) => {
   const { repo } = job.variables;
   const runKey = lockRunKeyOf(job.variables);
   if (!runKey || !repo) {
-    throw new Error("lock.release: a run key (featureKey or planKey) and repo are required — the lock-release dataEnvelope has regressed");
+    throw new Error("lock.release: a run key (featureKey, planKey or prKey) and repo are required — the lock-release dataEnvelope has regressed");
   }
   const processKey = job.processInstanceKey == null ? null : String(job.processInstanceKey);
-  const { released, granted } = await releaseRepoLock(app.data, app.engine, { repo, runKey, processKey });
-  app.log.info("lock.release", { runKey, repo, released, granted });
+  // A feature run whose PR run is still in flight RETAINS its hold until the PR settles (issue #1316
+  // review) — the PR's terminal release frees it — so an exclusive feature's PR keeps its protection.
+  const retainWhileChildPrLive = !!job.variables.featureKey;
+  // PR-owner fence (issue #1364 review): a PR run's lock follows the RUN across its instances, so a
+  // superseded predecessor's delayed release must not free a hold its published successor inherited.
+  const fencePrOwner = runKey === job.variables.prKey;
+  const { released, granted, retained } = await releaseRepoLock(app.data, app.engine, { repo, runKey, processKey, retainWhileChildPrLive, fencePrOwner });
+  app.log.info("lock.release", { runKey, repo, released, granted, retained: retained === true });
   return {};
 };
 

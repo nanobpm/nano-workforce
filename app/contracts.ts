@@ -465,6 +465,14 @@ export const ENV_CONTRACTS = {
     semantics: "Opt-out toggle for the epic retrospective stage (0/false disables).",
     default: "1",
   },
+  NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT: {
+    category: "env",
+    name: "NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT",
+    owner: "app/autoResolveEscalations.ts",
+    semantics:
+      "Project-level default for the escalation-steward opt-in `autoResolveEscalations` (issue #1357, steward #889): `true` makes every dispatch (feature, plan, converge, delivery graph) that does NOT pass `autoResolveEscalations` explicitly opt in; an explicit `false` still opts out. Any value other than true/1/yes/on is false. Resolved ONLY by `resolveAutoResolveEscalations`, which also yields the `source` (`explicit` | `default`) echoed as `EffectiveSettings.autoResolveEscalationsSource`.",
+    default: "false",
+  },
   NANO_ESCALATION_SLA_TIMEOUT: {
     category: "env",
     name: "NANO_ESCALATION_SLA_TIMEOUT",
@@ -836,6 +844,14 @@ export const WIRE_CONTRACTS = {
 } as const satisfies Record<string, WireContract>;
 
 export const TYPE_CONTRACTS = {
+  ToolResourceParse: {
+    category: "type",
+    name: "ToolResourceParse",
+    owner: "app/toolResources.ts",
+    semantics:
+      "The ONE parse of a Bash TOOL_RESULT's terminal `nano.toolResources.v1` OBJECT (issue #1552): `measured` (allowlisted wallUs/userUs/systemUs/maxRssBytes + cpuUs = user + system), `unmeasured` with a distinct reason (absent | unknown_version | malformed — never zero), or `not_applicable` for non-Bash items. Shared by the compute cockpit and projection; RSS peaks combine with max, never sum.",
+    module: "app/toolResources.ts",
+  },
   ResolvedAgentSla: {
     category: "type",
     name: "ResolvedAgentSla",
@@ -851,6 +867,22 @@ export const TYPE_CONTRACTS = {
     semantics:
       "One entry of the OPTIONAL `friction` array in the canonical agent result every `senior:*` job writes to `AGENT_RESULT_FILE` / `report_outcome` (issue #1101): `{ what, turnsLost?, surface, suggestedFix?, targetRepo? }`, `surface` one of `FIX_SURFACES`. One shape for every job type (no per-job variant). Validated + redacted by `parseFrictionNotes`, captured from the propagated `friction` process variable by `captureFrictionFromJob` (the record worker after each agent task; idempotent by hash(processInstanceKey, note)) into `friction_self_reports`, and read by the collector as the `self_reported` signal kind. The prompt paragraph asking for it is the ONE `FRICTION_NOTES_PROMPT` in app/frictionNotes.ts.",
     module: "app/friction.ts",
+  },
+  ReadBudget: {
+    category: "type",
+    name: "ReadBudget",
+    owner: "app/agentHistoryRead.ts",
+    semantics:
+      "The ONE mutable byte/page budget for bounded Agent History reads (issue #1553): `{ remainingBytes, remainingPages, exhausted }`, built by `readBudget`. Shared across several reads (e.g. the friction sweep's per-run reads) to bound them together; `exhausted` flags any read the budget or page ceiling cut short. Every consumer (friction and future compute) uses this shape, never a parallel budget.",
+    module: "app/agentHistoryRead.ts",
+  },
+  PagedRead: {
+    category: "type",
+    name: "PagedRead",
+    owner: "app/agentHistoryRead.ts",
+    semantics:
+      "The result of the ONE canonical paged read `readPaged`/`readAgentHistory` (issue #1553): `{ items, stop, resumeAfter, pages, bytes, error? }`, `stop` one of `complete`/`budget`/`error`. A partial read's `resumeAfter` is always a safe cursor (may re-see, never skips); resume by passing it as `startAfter` plus the held items as `seen` (a Map lets `onDuplicate: replace` charge only the size delta).",
+    module: "app/agentHistoryRead.ts",
   },
   IssueLabellingProposal: {
     category: "type",
@@ -915,6 +947,14 @@ export const TYPE_CONTRACTS = {
     semantics:
       "A feature run's resolved merge-intent flags (issue #1041) — `{ converge, autoMerge, humanApproval }`, resolved from the optional caller `FeatureFlagInput` by the ONE resolver `resolveFeatureFlags`, shared by the API door (operations/startFeature.ts) and the MCP door (app/mcpStart.ts). Implication chain `humanApproval ⇒ autoMerge ⇒ converge`: a flag set `true` implies its prerequisites; a prerequisite explicitly set `false` contradicts it and throws `ContradictoryFeatureFlagsError` (never resolved by dropping a `true`). Both doors import this — do not re-declare a synonym flag shape or a second resolver.",
     module: "app/featureFlags.ts",
+  },
+  ProcessObservation: {
+    category: "type",
+    name: "ProcessObservation",
+    owner: "app/retroObservations.ts",
+    semantics:
+      "One typed process HYPOTHESIS the `senior:retro` agent feeds forward to the ProcessOS domain-signal plane (issue #85, PR #1447): `{ observation, role, classHint, scope, evidence[], candidateAction, confidence, origin }`. `role` is the closed `PROCESS_ROLES` vocabulary (`knowledge`|`claim`|`constraint`|`defect`|`handoff`|`decision`|`note`; unknown maps to `note` via `mapRole`), `scope` a flat generic `Record<string, string|number|boolean>` (never an app `kind`), and `origin` is always `RETRO_OBSERVATION_ORIGIN` (`agent-retro`) so the plane treats it as an unmeasured prior, never measured evidence. Parsed (absent-safe, capped at `MAX_OBSERVATIONS`) from the retro result's optional `processObservations[]` and persisted to `plan_retro_observations` by app/retroObservations.ts. Any other producer or consumer of process observations must import this ONE shape and its role vocabulary — do not re-declare a synonym observation type or a second role enum.",
+    module: "app/retroObservations.ts",
   },
 } as const satisfies Record<string, TypeContract>;
 
