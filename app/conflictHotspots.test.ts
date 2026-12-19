@@ -16,7 +16,7 @@ import {
   recordConflictObservation,
   splitIssueText,
 } from "./conflictHotspots.ts";
-import { parseMergeTreeConflicts } from "./mergeTreeCheck.ts";
+import { parseMergeTreeConflicts, safeRef } from "./mergeTreeCheck.ts";
 
 const MIGRATION = fileURLToPath(new URL("../db/migrations/217_conflict_hotspots.sql", import.meta.url));
 
@@ -276,4 +276,10 @@ test("splitIssueText names the file, the count and the threshold", () => {
   );
   assertEquals(title, "refactor: split app/service.ts along its natural seams (merge-conflict hot spot)");
   assertEquals(body.includes("**6** merge-loop rebase conflicts in the last 7 days (threshold: 5)"), true);
+});
+
+test("safeRef accepts every valid Git branch name and refuses unsafe ones (PR #1506)", () => {
+  for (const ok of ["main", "release/1.2+hotfix", "rélease", "feat/a_b-c", "v1.0,x"]) assertEquals(safeRef(ok), true, ok);
+  for (const bad of ["", "-x", "a..b", "a b", "a:b", "a~1", "a^", "a?", "a*", "a[", "a\\b", "a/", "a.", "a//b", ".a", "a/.b", "a.lock", "@", "a@{1}", "a\u0001"])
+    assertEquals(safeRef(bad), false, JSON.stringify(bad));
 });
