@@ -1,0 +1,201 @@
+// Issue #1407: `readiness-ready` correlates PER WAIT, not per PR.
+//
+// Every review / assessment wait of a PR used to subscribe on `prKey`, so a publish delayed past the
+// wait it was meant for (buffered by the engine) could release a LATER wait on the same PR without a
+// new review. The parking worker now arms a per-wait key, the subscription correlates on it, and
+// every publisher correlates on the key it sampled with the wait — so a late publish addresses a wait
+// that no longer exists. These tests lock each side of that contract.
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+import { assert, assertEquals, assertStringIncludes } from "#test-assert";
+import { reviewCasOpen } from "../test/reviewCas.ts";
+import { withTrackingViews } from "../test/trackingViews.ts";
+import { READINESS_READY_MESSAGE } from "./readiness.ts";
+import { armReadinessWait, clearReadinessWait, readinessCorrelationKey, readinessWaitKeyFor } from "./readinessWait.ts";
+import { pollReviews, reconcileReviewTimeout } from "./service.ts";
+
+// biome-ignore lint/suspicious/noExplicitAny: minimal in-memory table double.
+type Row = Record<string, any>;
+function memTable(rows: Row[], key: string) {
+  return {
+    get: (k: unknown) => Promise.resolve(rows.find((r) => r[key] === k) ?? null),
+    all: () => Promise.resolve([...rows]),
+    find: (q: Row) => Promise.resolve(rows.filter((r) => Object.entries(q).every(([f, v]) => r[f] === v))),
+    findOne: (q: Row) => Promise.resolve(rows.find((r) => Object.entries(q).every(([f, v]) => r[f] === v)) ?? null),
+    insert: (r: Row) => {
+      rows.push(r);
+      return Promise.resolve(r);
+    },
+    update: (k: unknown, patch: Row) => {
+      const r = rows.find((x) => x[key] === k);
+      if (r) Object.assign(r, patch);
+      return Promise.resolve(r);
+    },
+    delete: (k: unknown) => {
+      for (let i = rows.length - 1; i >= 0; i--) if (rows[i]![key] === k) rows.splice(i, 1);
+      return Promise.resolve();
+    },
+  };
+}
+
+const REPO = "owner/repo";
+const NUMBER = 7;
+const PR_KEY = `${REPO}#${NUMBER}`;
+
+function memData(prRows: Row[] = []) {
+  const stores: Record<string, { rows: Row[]; key: string }> = {
+    pull_requests: { rows: prRows, key: "pr_key" },
+    readiness_waits: { rows: [], key: "pr_key" },
+  };
+  const data = {
+    table: withTrackingViews((name: string, key: string) => memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)),
+    open: reviewCasOpen(prRows as never),
+    // biome-ignore lint/suspicious/noExplicitAny: DataLayer double.
+  } as any;
+  return { data, waits: stores.readiness_waits!.rows };
+}
+
+test("readinessWaitKeyFor is deterministic per parking job and distinct across parks", () => {
+  assertEquals(readinessWaitKeyFor(PR_KEY, "J1"), readinessWaitKeyFor(PR_KEY, "J1"));
+  assert(readinessWaitKeyFor(PR_KEY, "J1") !== readinessWaitKeyFor(PR_KEY, "J2"), "two parks never share a key");
+  assert(readinessWaitKeyFor(PR_KEY, 1) !== PR_KEY, "an armed key never equals the legacy prKey");
+});
+
+test("readinessCorrelationKey: the armed key, the legacy prKey when unarmed, and onlyKey never clears a newer wait", async () => {
+  const { data } = memData();
+  assertEquals(await readinessCorrelationKey(data, PR_KEY), PR_KEY, "unarmed → legacy prKey");
+  await armReadinessWait(data, PR_KEY, "K1");
+  assertEquals(await readinessCorrelationKey(data, PR_KEY), "K1");
+  await armReadinessWait(data, PR_KEY, "K2");
+  assertEquals(await readinessCorrelationKey(data, PR_KEY), "K2", "a re-park replaces the key");
+  await clearReadinessWait(data, PR_KEY, "K1");
+  assertEquals(await readinessCorrelationKey(data, PR_KEY), "K2", "releasing an older wait leaves the newer one armed");
+  await clearReadinessWait(data, PR_KEY, "K2");
+  assertEquals(await readinessCorrelationKey(data, PR_KEY), PR_KEY);
+});
+
+function reviewFetch(reviewId = 5) {
+  return (url: string | URL | Request): Promise<Response> => {
+    const u = typeof url === "string" ? url : url.toString();
+    const json = (body: unknown) => Promise.resolve(new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } }));
+    if (u.includes(`/pulls/${NUMBER}/reviews`)) return json([{ id: reviewId, state: "COMMENTED", submitted_at: "2026-09-16T00:45:33Z", commit_id: "SHA" }]);
+    if (u.includes("/git/ref/heads/feat/x")) return json({ object: { sha: "SHA" } });
+    if (u.endsWith(`/pulls/${NUMBER}`)) return json({ head: { ref: "feat/x", sha: "SHA", repo: { full_name: REPO } }, base: { ref: "main" } });
+    throw new Error(`unexpected fetch: ${u}`);
+  };
+}
+
+async function withTokenTransport<T>(run: () => Promise<T>): Promise<T> {
+  const prevMode = process.env["NANO_PR_GITHUB_TRANSPORT"];
+  const prevTok = process.env["GITHUB_TOKEN"];
+  const prevFetch = globalThis.fetch;
+  process.env["NANO_PR_GITHUB_TRANSPORT"] = "token";
+  process.env["GITHUB_TOKEN"] = "test-token";
+  globalThis.fetch = reviewFetch() as typeof fetch;
+  try {
+    return await run();
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevMode !== undefined) process.env["NANO_PR_GITHUB_TRANSPORT"] = prevMode;
+    else delete process.env["NANO_PR_GITHUB_TRANSPORT"];
+    if (prevTok !== undefined) process.env["GITHUB_TOKEN"] = prevTok;
+    else delete process.env["GITHUB_TOKEN"];
+  }
+}
+
+const parkedRow = (): Row => ({
+  pr_key: PR_KEY,
+  repo: REPO,
+  number: NUMBER,
+  status: "waiting_review",
+  last_review_id: 0,
+  waiting_since: "2026-09-16T00:00:00Z",
+  last_nudge_at: "2000-01-01T00:00:00Z",
+  updated_at: "t0",
+});
+
+test("pollReviews #1407: a fresh review is published on the ARMED wait's key, never on the bare prKey", async () => {
+  const { data, waits } = memData([parkedRow()]);
+  await armReadinessWait(data, PR_KEY, "K1");
+  const published: { name: string; correlationKey: string }[] = [];
+  const engine = { publishMessage: async (m: { name: string; correlationKey: string }) => void published.push(m) };
+  await withTokenTransport(() => pollReviews(data, engine as never, "test-token"));
+  assertEquals(published.map((m) => [m.name, m.correlationKey]), [[READINESS_READY_MESSAGE, "K1"]]);
+  assertEquals(waits.length, 0, "the released wait's key is spent");
+});
+
+test("pollReviews #1407: a publish delayed past its wait cannot address the NEXT wait on the same PR", async () => {
+  // The race from the issue: the poller samples wait K1 and consumes the review, but its publish is
+  // delayed; meanwhile the loop moved on and parked a NEW wait K2. The late publish must still carry K1
+  // (which no subscription uses any more), and must not disarm K2.
+  const { data, waits } = memData([parkedRow()]);
+  await armReadinessWait(data, PR_KEY, "K1");
+  const published: string[] = [];
+  const engine = {
+    publishMessage: async (m: { correlationKey: string }) => {
+      await armReadinessWait(data, PR_KEY, "K2"); // the next wait parks before the delayed publish lands
+      published.push(m.correlationKey);
+    },
+  };
+  await withTokenTransport(() => pollReviews(data, engine as never, "test-token"));
+  assertEquals(published, ["K1"], "the delayed publish targets the wait it was sampled for");
+  assertEquals(waits[0]?.wait_key, "K2", "the newer wait stays armed — only a publish on K2 can release it");
+});
+
+test("pollReviews #1407: an unarmed wait (instance predating #1407) keeps the legacy prKey correlation", async () => {
+  const { data } = memData([parkedRow()]);
+  const published: string[] = [];
+  const engine = { publishMessage: async (m: { correlationKey: string }) => void published.push(m.correlationKey) };
+  await withTokenTransport(() => pollReviews(data, engine as never, "test-token"));
+  assertEquals(published, [PR_KEY]);
+});
+
+test("reconcileReviewTimeout #1407: a review consumed through the timer arm spends the wait's key", async () => {
+  const { data, waits } = memData([parkedRow()]);
+  await armReadinessWait(data, PR_KEY, "K1");
+  const verdict = await reconcileReviewTimeout(data, PR_KEY, {
+    fetchReviews: async () => [{ id: 5, state: "COMMENTED", submitted_at: "2026-09-16T00:45:33Z", commit_id: "SHA" }],
+    readHead: async () => "SHA",
+    reviewPending: async () => false,
+  });
+  assertEquals(verdict.reviewFound, true);
+  assertEquals(waits.length, 0);
+});
+
+test("progress-check #1407: a park arms a per-job wait key and hands it to the process (a redelivery re-arms the same key)", async () => {
+  const { makeHandler } = await import("../workers/progress-check/worker.ts");
+  const handler = makeHandler({
+    readHead: async () => "sha-2",
+    readAgentWork: async () => true,
+    readRounds: async () => [],
+    readPrState: async () => null,
+    promoteDraft: async () => "not-applicable",
+  });
+  const { data, waits } = memData([{ pr_key: "o/r#1", last_round_head: "sha-1", process_key: "pik" }]);
+  const app = {
+    engine: { searchAgentInstances: async () => [], searchProcessInstances: async () => [] },
+    log: { info() {}, warn() {}, error() {}, debug() {} },
+    data,
+  };
+  const job = { jobKey: "J9", processInstanceKey: "pik", variables: { prKey: "o/r#1", status: "waiting", repo: "o/r", prNumber: 1 } };
+  // biome-ignore lint/suspicious/noExplicitAny: worker test double.
+  const out = await handler(job as any, app as any);
+  const expected = readinessWaitKeyFor("o/r#1", "J9");
+  assertEquals(out.readinessWaitKey, expected, "the process subscribes on the key this park armed");
+  assertEquals(waits[0]?.wait_key, expected, "the publishers read back the same key");
+  // biome-ignore lint/suspicious/noExplicitAny: worker test double.
+  const replay = await handler(job as any, app as any);
+  assertEquals(replay.readinessWaitKey, expected, "a redelivery replays the same key");
+});
+
+test("convergence-loop.bpmn #1407: both readiness waits correlate per wait and spend the key when released", () => {
+  const flat = readFileSync("resources/processes/convergence-loop.bpmn", "utf8").replace(/\s+/g, " ");
+  const msg = flat.match(/<bpmn:message\b[^>]*\bname="readiness-ready"[\s\S]*?<\/bpmn:message>/)?.[0] ?? "";
+  assertStringIncludes(msg, "else readinessWaitKey");
+  const el = (tag: string, id: string) => flat.match(new RegExp(`<bpmn:${tag}\\b[^>]*\\bid="${id}"[\\s\\S]*?</bpmn:${tag}>`))?.[0] ?? "";
+  for (const id of ["wait-review", "wait-assessment"]) {
+    assertStringIncludes(el("intermediateCatchEvent", id), 'source="=&#34;&#34;" target="readinessWaitKey"', `${id} spends its key`);
+  }
+  assertStringIncludes(el("serviceTask", "check-converge"), 'target="readinessWaitKey"', "the gate hands the assessment wait its key");
+  assertStringIncludes(el("serviceTask", "reconcile-review-timeout"), 'target="readinessWaitKey"', "a timer-arm release spends the key");
+});
