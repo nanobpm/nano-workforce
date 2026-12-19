@@ -4862,8 +4862,9 @@ export function dependencyGraphqlPost(token: string): (query: string) => Promise
 /** Does the base branch require a linear history (issue #1537)? Reads the branch's ACTIVE rules
  * (`GET /repos/{repo}/rules/branches/{branch}` — rulesets, readable without admin) and, failing a hit
  * there, the classic branch protection (`required_linear_history.enabled`, which needs admin and so
- * may 403/404). `true`/`false` when a read answered; `null` when neither read was possible (no
- * transport, or every read failed) — the caller then falls back to its default. Never throws. */
+ * may 403/404). `true` as soon as either source shows the rule (a hit is kept even if a later rules
+ * page fails); `false` only when BOTH sources were read and neither has it; `null` otherwise (no
+ * transport, or a read failed with no hit — incomplete negative evidence is unknown, not merge) — the caller then falls back to its default. Never throws. */
 export async function fetchBaseRequiresLinearHistory(
   repo: string,
   branch: string,
@@ -4889,6 +4890,8 @@ export async function fetchBaseRequiresLinearHistory(
   };
   // The rules endpoint is PAGINATED (30/page by default): read EVERY page, so a
   // `required_linear_history` rule past page 1 is never missed. An unreadable page → undefined.
+  const isLinearRule = (x: unknown): boolean =>
+    typeof x === "object" && x !== null && "type" in x && x.type === "required_linear_history";
   const readAllRules = async (): Promise<unknown[] | undefined> => {
     const path = `repos/${repo}/rules/branches/${branchPath}?per_page=100`;
     try {
@@ -4904,14 +4907,15 @@ export async function fetchBaseRequiresLinearHistory(
     const all: unknown[] = [];
     for (let page = 1; page <= 20; page++) {
       const batch = await read(`${path}&page=${page}`, "github.fetch-branch-rules");
-      if (!Array.isArray(batch)) return undefined;
+      if (!Array.isArray(batch)) return all.some(isLinearRule) ? all : undefined; // keep an observed hit
       all.push(...batch);
+      if (batch.some(isLinearRule)) return all; // a positive rule is conclusive: stop paging
       if (batch.length < 100) return all;
     }
     return undefined; // over the page cap: unverifiable, not "no rule"
   };
   const rules = await readAllRules();
-  if (Array.isArray(rules) && rules.some((x) => typeof x === "object" && x !== null && "type" in x && x.type === "required_linear_history")) {
+  if (Array.isArray(rules) && rules.some(isLinearRule)) {
     return true;
   }
   const protection = await read(`repos/${repo}/branches/${branchPath}/protection`, "github.fetch-branch-protection");
@@ -4919,6 +4923,8 @@ export async function fetchBaseRequiresLinearHistory(
     const rlh = protection.required_linear_history;
     if (typeof rlh === "object" && rlh !== null && "enabled" in rlh && rlh.enabled === true) return true;
   }
-  if (Array.isArray(rules) || (typeof protection === "object" && protection !== null)) return false;
+  // A negative answer needs COMPLETE evidence: both the rules AND classic protection read. Either
+  // one unreadable leaves "no rule" unproven, so answer null (unknown) rather than false (merge).
+  if (Array.isArray(rules) && typeof protection === "object" && protection !== null) return false;
   return null;
 }
