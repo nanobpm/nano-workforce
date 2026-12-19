@@ -184,3 +184,23 @@ test("every node-kind entry's field sets are DERIVED from its OpenAPI DeliveryNo
   assert.match(agent.summary, /repoless/, "names the checkout-less opt-out");
   assert.match(agent.summary, /per-node ISO-8601 `timeout`/, "names the per-node SLA timeout override (#505)");
 });
+
+test("#1495 review: openapi ReadinessProbe match enums + the spec's vocabulary conditions match the closed condition sets", () => {
+  // The compile door validates the request body against the OpenAPI schema BEFORE `parseProbe`, so a
+  // condition missing from the spec's enum (e.g. `released`) is rejected at the door although the
+  // runtime accepts it. Derive from the parsed spec and compare to the code's closed sets.
+  const ROOT = decodeURIComponent(new URL("../", import.meta.url).pathname);
+  const spec = parseYaml(readFileSync(`${ROOT}openapi.yaml`, "utf8")) as Record<string, any>;
+  const match = spec.components.schemas.ReadinessProbe.properties.match.properties;
+  assert.deepEqual(sorted(match.prState.enum), sorted(PR_CONDITIONS), "openapi prState enum drifted from PR_CONDITIONS");
+  assert.deepEqual(sorted(match.epicState.enum), sorted(EPIC_CONDITIONS), "openapi epicState enum drifted");
+  assert.deepEqual(sorted(match.issueState.enum), sorted(ISSUE_CONDITIONS), "openapi issueState enum drifted");
+  const text = readFileSync(`${ROOT}openapi.yaml`, "utf8");
+  for (const m of text.matchAll(/prState:\n\s+type: string\n\s+enum:\n((?:\s+- .+\n)+)/g)) {
+    const inlined = m[1]!.split("\n").map((l) => l.trim().replace(/^- /, "")).filter(Boolean);
+    assert.deepEqual(sorted(inlined), sorted(PR_CONDITIONS), "an inlined prState enum drifted (run npm run gen:mcp-bodies)");
+  }
+  for (const m of text.matchAll(/kind: pr\n\s+target:.*\n\s+matchFields:.*\n\s+conditions: \[(.*)\]/g)) {
+    assert.deepEqual(sorted(m[1]!.split(",").map((x) => x.trim())), sorted(PR_CONDITIONS), "spec vocabulary pr conditions drifted");
+  }
+});

@@ -23,6 +23,7 @@
 // blank-variable run.
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { parseAgentSlaOverride, resolveRunAgentSla } from "./agentSla.ts";
+import { autoAcceptPolicyLockKey, clearFreshRunPolicies, withKeyLock } from "./autoAccept.ts";
 import { type StartFeatureResult, startFeature } from "./feature.ts";
 import { resolveFeatureFlags } from "./featureFlags.ts";
 import { blockedOnWithIssueDependencies, type FeatureReadiness, parseFeatureReadiness } from "./featureReadiness.ts";
@@ -110,7 +111,10 @@ export async function admitFeatureTool(
     allowSharedBase,
     confirmDefaultBase,
   });
-  const result = await startFeature(
+  // Fresh-run policy reset under the same per-subject lock as the HTTP door (issue #1259 review): the
+  // MCP tool carries no per-run overrides, so a NEW run gets the repository defaults.
+  const result = await withKeyLock(autoAcceptPolicyLockKey(parsed.planKey), async () => {
+  const r = await startFeature(
     data,
     engine,
     parsed,
@@ -124,6 +128,9 @@ export async function admitFeatureTool(
     agentSlaTimeout,
     exclusive,
   );
+  if (r.outcome === "started") await clearFreshRunPolicies(data, parsed.planKey);
+  return r;
+  });
   assertFeatureDispatched(result);
 }
 
@@ -185,7 +192,8 @@ export async function admitConvergenceTool(
   // Same explicit > size-label resolution as the HTTP door (issue #1160); invalid → throws (incident).
   const agentSla = await resolveRunAgentSla(variables.agentSlaTimeout, () =>
     fetchIssueLabels(parsed.repo, parsed.number, process.env.GITHUB_TOKEN ?? ""));
-  await submitPr(
+  await withKeyLock(autoAcceptPolicyLockKey(parsed.prKey), async () => {
+  const r = await submitPr(
     data,
     engine,
     parsed,
@@ -202,6 +210,8 @@ export async function admitConvergenceTool(
     agentSla,
     true, // operator door: an explicit autoMerge=true releases a merge hold
   );
+  if (!("alreadyRunning" in r && r.alreadyRunning === true)) await clearFreshRunPolicies(data, parsed.prKey);
+  });
 }
 
 /** An optional tool argument that, when supplied, must be a positive integer (openapi.yaml

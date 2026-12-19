@@ -313,4 +313,12 @@ export const PORTS: readonly PortEntry[] = [
       "option, an agent-marker option on task() and an explicit-join builder upstream in " +
       "@nanobpm/workflow (nano-ide).",
   },
+  {
+    model: "followup-review",
+    blockedReason:
+      "blocked (not yet ported): a linear single-start/single-end golden (start → " +
+      "`followup-review-task` user task → `apply` service task → done) added by the " +
+      "follow-up harvest feature; not yet ported to a @nanobpm/workflow `defineFlow` with " +
+      "whole-model parity (its user-task form binding and ioMappings need a faithful port).",
+  },
 ];

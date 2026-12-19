@@ -1,0 +1,27 @@
+{
+  "id": "followup-review",
+  "schemaVersion": 18,
+  "type": "default",
+  "components": [
+    {
+      "type": "text",
+      "text": "A PR merged and deferred the follow-up issues below. Decide each one: list it under **Dispatch** (start a run with the parent run's repo, base branch, converge and autoMerge settings), **Hold** (keep it open, no run; it stays listed on the Follow-ups page) or **Close** (close the issue). Separate refs with commas (`#12, owner/repo#34`). A ref left out of every list is held. All refs start under Dispatch.",
+      "label": "Follow-ups"
+    },
+    {
+      "type": "textfield",
+      "key": "dispatch",
+      "label": "Dispatch"
+    },
+    {
+      "type": "textfield",
+      "key": "hold",
+      "label": "Hold"
+    },
+    {
+      "type": "textfield",
+      "key": "close",
+      "label": "Close"
+    }
+  ]
+}

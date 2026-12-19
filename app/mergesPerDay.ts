@@ -33,7 +33,7 @@ export interface MergeAuditRow {
 }
 
 /** One projected calendar day of merge throughput. */
-export interface MergeDay {
+export type MergeDay = {
   /** Local calendar day, ISO `YYYY-MM-DD` (SQLite `date(at, 'localtime')` — issue #361). */
   day: string;
   /** Distinct PRs merged that day (`COUNT(DISTINCT pr_key)`). */
@@ -42,7 +42,7 @@ export interface MergeDay {
   cumulative: number;
   /** Proportional block-character bar (length scaled to the busiest day), for the prose chart. */
   bar: string;
-}
+};
 
 /** Widest bar (in block glyphs) the busiest day draws; every other day scales against it. */
 const BAR_WIDTH = 30;

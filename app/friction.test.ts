@@ -8,7 +8,7 @@ import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { assert, assertEquals, assertRejects } from "#test-assert";
 import type { AgentHistoryRecord, DataLayer } from "@nanobpm/urban";
-import { bootTestApp } from "@nanobpm/urban-testkit";
+import { bootPreMigrated } from "#test-boot";
 import type { DeliveryGraph } from "../nano-generated/api-io.d.ts";
 import { CAPTURE_FRICTION_JOB_TYPE, compileDeliveryGraphSemantic } from "./deliveryGraphCompiler.ts";
 import { prepareDeliveryGraph, runDeliveryGraph } from "./deliveryRunner.ts";
@@ -17,6 +17,7 @@ import { serialTx } from "./serialTx.ts";
 import {
   AGENT_INSTANCE_PAGE_SIZE,
   listAllAgentInstances,
+  githubRestApi,
   acquireLease,
   buildDigest,
   captureFrictionFromJob,
@@ -66,7 +67,7 @@ const CONFIG: FrictionConfig = { repo: "acme/friction", minOccurrences: 2, minRu
 
 async function withData(fn: (data: DataLayer) => Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "nwf-friction-"));
-  const app = await bootTestApp(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
+  const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
   try {
     await fn(app.db);
   } finally {
@@ -1302,7 +1303,7 @@ test("implement-cell captures friction on the common post-agent path, before the
 
 test("issue #1104: a compiled delivery-graph agent cell's self-reported friction note lands in friction_self_reports", async () => {
   const dir = mkdtempSync(join(tmpdir(), "nwf-friction-graph-"));
-  const app = await bootTestApp(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
+  const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
   try {
     // The fleet agent returns a friction note (with a secret, to prove redaction) in its result. No mock
     // for `pr.capture-friction`: the app's REAL worker (in-body step after the agent task) captures it.
@@ -1347,6 +1348,30 @@ test("issue #1104: every compiled agent cell asks for friction notes and runs th
   const work = bpmn.slice(bpmn.indexOf('_work" name='), bpmn.indexOf("</bpmn:subProcess>", bpmn.indexOf('_work" name=')));
   assert(!work.includes(CAPTURE_FRICTION_JOB_TYPE), "capture is not inside the SLA-guarded _work subProcess");
   assert(/target="friction"/.test(bpmn), "friction mapped out of the agent task node-locally");
+});
+
+test("githubRestApi token mode: a stalled response body is bounded by the deadline (no wedged poller)", async () => {
+  const prevTransport = process.env.NANO_PR_GITHUB_TRANSPORT;
+  const prevFetch = globalThis.fetch;
+  process.env.NANO_PR_GITHUB_TRANSPORT = "token";
+  // Headers arrive, but the body never completes until the request signal aborts.
+  globalThis.fetch = async (_url: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const signal = init?.signal;
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        signal?.addEventListener("abort", () => controller.error(signal.reason));
+      },
+    });
+    return new Response(body, { status: 200 });
+  };
+  try {
+    const api = githubRestApi("t", 50);
+    await assertRejects(() => api("GET", "repos/o/r/issues"));
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevTransport === undefined) delete process.env.NANO_PR_GITHUB_TRANSPORT;
+    else process.env.NANO_PR_GITHUB_TRANSPORT = prevTransport;
+  }
 });
 
 test("redact: fallback masks an unknown-vendor high-entropy token (issue #1082)", () => {

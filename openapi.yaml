@@ -831,12 +831,41 @@ components:
         answer:
           type: string
           description: "Answer / guidance for the implementation agent Required when resolution == \"answer\"."
+    EscalationAnswerFollowupReview:
+      title: followup-review
+      type: object
+      additionalProperties: true
+      description: "Answer variables for an escalation whose form is `followup-review` (issue #1259; see Escalation.formKey / expectedFields). Human-only. Comma-separated issue refs; a ref named nowhere is held."
+      properties:
+        dispatch:
+          type: string
+          description: "Dispatch"
+        hold:
+          type: string
+          description: "Hold"
+        close:
+          type: string
+          description: "Close"
     EscalationAnswerFrictionSummary:
       title: friction-summary
       type: object
       additionalProperties: true
       description: "Answer variables for an escalation whose form is `friction-summary` (see Escalation.formKey / expectedFields). Acknowledge-only: the friction-sweep summary carries no fields."
       properties: {}
+    EscalationAnswerLockDrainEscalation:
+      title: lock-drain-escalation
+      type: object
+      additionalProperties: true
+      description: "Answer variables for an escalation whose form is `lock-drain-escalation` (see Escalation.formKey / expectedFields)."
+      required: [resolution]
+      properties:
+        resolution:
+          type: string
+          enum: [wait, abandon]
+          description: "Resolution"
+        answer:
+          type: string
+          description: "Notes for the operator"
     EscalationAnswerIssueLabellingReview:
       title: issue-labelling-review
       type: object
@@ -3204,6 +3233,10 @@ components:
           minimum: 0
           maximum: 100
           description: "Opt-in (issue #1133): after this many assessment rounds, a residual needs-a-closer-look verdict is accepted with a follow-up issue instead of escalating (security/determinism/scoped-in findings still escalate). Omitted = repo default; 0 = off."
+        followUps:
+          type: string
+          enum: [task, dispatch, "off"]
+          description: "Issue #1259: merged-PR follow-ups — task (review task, default), dispatch (auto-start) or off. Omitted = repo default."
         customInstructions:
           type: string
           maxLength: 8000
@@ -3243,6 +3276,10 @@ components:
           minimum: 0
           maximum: 100
           description: "Opt-in (issue #1133): after this many assessment rounds, a residual needs-a-closer-look verdict is accepted with a follow-up issue instead of escalating (security/determinism/scoped-in findings still escalate). Omitted = repo default; 0 = off."
+        followUps:
+          type: string
+          enum: [task, dispatch, "off"]
+          description: "Issue #1259: merged-PR follow-ups — task (review task, default), dispatch (auto-start) or off. Omitted = repo default."
         customInstructions:
           type: string
           maxLength: 8000
@@ -3391,7 +3428,7 @@ components:
             capabilityRef: { type: string, description: "capability: the upstream issue/PR handle the resolved version must carry." }
             package: { type: string, description: "capability: the package whose releases are scanned for provenance." }
             verifyCommand: { type: string, description: "capability: optional empirical verifier run once at the gate boundary." }
-            prState: { type: string, enum: [ready, merged, mergeable, checks-green], description: "pr: the declared PR state to wait for (default merged)." }
+            prState: { type: string, enum: [ready, merged, mergeable, checks-green, released], description: "pr: the declared PR state to wait for (default merged); `released`: merge commit in a published release." }
             epicState: { type: string, enum: [merged, done], description: "epic: the declared plan-fanout aggregate state to wait for (default merged) — both mean 'fully merged' (issue #568)." }
             issueState: { type: string, enum: [closed, completed, closed-by-pr-merged], description: "issue: the declared issue state to wait for (default completed) — `closed-by-pr-merged` also binds the merged closing PR as `closingPr` (issue #997)." }
         poll:
@@ -4288,8 +4325,10 @@ components:
             - $ref: "#/components/schemas/EscalationAnswerEmptyPlanEscalation"
             - $ref: "#/components/schemas/EscalationAnswerFeatureBlocked"
             - $ref: "#/components/schemas/EscalationAnswerFeatureEscalation"
+            - $ref: "#/components/schemas/EscalationAnswerFollowupReview"
             - $ref: "#/components/schemas/EscalationAnswerFrictionSummary"
             - $ref: "#/components/schemas/EscalationAnswerIssueLabellingReview"
+            - $ref: "#/components/schemas/EscalationAnswerLockDrainEscalation"
             - $ref: "#/components/schemas/EscalationAnswerMergeApproval"
             - $ref: "#/components/schemas/EscalationAnswerPlanReviewDecision"
             - $ref: "#/components/schemas/EscalationAnswerPrEscalation"
@@ -5402,6 +5441,10 @@ components:
           minimum: 0
           maximum: 100
           description: "Opt-in (issue #1133): after this many assessment rounds, a residual needs-a-closer-look verdict is accepted with a follow-up issue instead of escalating (security/determinism/scoped-in findings still escalate). Omitted = repo default; 0 = off."
+        followUps:
+          type: string
+          enum: [task, dispatch, "off"]
+          description: "Issue #1259: merged-PR follow-ups — task (review task, default), dispatch (auto-start) or off. Omitted = repo default."
         customInstructions:
           type: string
           maxLength: 8000
@@ -5501,6 +5544,10 @@ components:
           minimum: 0
           maximum: 100
           description: "Opt-in (issue #1133): after this many assessment rounds, a residual needs-a-closer-look verdict is accepted with a follow-up issue instead of escalating (security/determinism/scoped-in findings still escalate). Omitted = repo default; 0 = off."
+        followUps:
+          type: string
+          enum: [task, dispatch, "off"]
+          description: "Issue #1259: merged-PR follow-ups — task (review task, default), dispatch (auto-start) or off. Omitted = repo default."
         customInstructions:
           type: string
           maxLength: 8000
@@ -6625,6 +6672,41 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorBody"
+  /merges-per-day:
+    get:
+      operationId: getMergesPerDay
+      x-cli:
+        exclude: true
+      # x-mcp exclusion: the Velocity chart's browser read, bucketed by the viewer's zone header.
+      x-mcp:
+        exclude: true
+      summary: PRs merged per calendar day with a burn-up total (issue 364), bucketed by the viewer's IANA timezone (the x-nano-timezone header the browser runtime sends; the host zone when it is absent or invalid).
+      responses:
+        "200":
+          description: The merged-per-day series in the viewer's zone.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [timeZone, rows]
+                properties:
+                  timeZone:
+                    type: string
+                    description: The IANA zone the days are bucketed in.
+                  rows:
+                    type: array
+                    items:
+                      type: object
+                      required: [day, merged, cumulative, bar]
+                      properties:
+                        day:
+                          type: string
+                        merged:
+                          type: integer
+                        cumulative:
+                          type: integer
+                        bar:
+                          type: string
   /github-usage:
     get:
       operationId: getGithubUsage
@@ -7472,6 +7554,13 @@ paths:
                       minimum: 0
                       maximum: 100
                       description: 'Opt-in (issue #1133): after this many assessment rounds, a residual needs-a-closer-look verdict is accepted with a follow-up issue instead of escalating (security/determinism/scoped-in findings still escalate). Omitted = repo default; 0 = off.'
+                    followUps:
+                      type: string
+                      enum:
+                        - task
+                        - dispatch
+                        - off
+                      description: 'Issue #1259: merged-PR follow-ups — task (review task, default), dispatch (auto-start) or off. Omitted = repo default.'
                     customInstructions:
                       type: string
                       maxLength: 8000
@@ -7510,6 +7599,13 @@ paths:
                       minimum: 0
                       maximum: 100
                       description: 'Opt-in (issue #1133): after this many assessment rounds, a residual needs-a-closer-look verdict is accepted with a follow-up issue instead of escalating (security/determinism/scoped-in findings still escalate). Omitted = repo default; 0 = off.'
+                    followUps:
+                      type: string
+                      enum:
+                        - task
+                        - dispatch
+                        - off
+                      description: 'Issue #1259: merged-PR follow-ups — task (review task, default), dispatch (auto-start) or off. Omitted = repo default.'
                     customInstructions:
                       type: string
                       maxLength: 8000
@@ -8207,7 +8303,8 @@ paths:
                                       - merged
                                       - mergeable
                                       - checks-green
-                                    description: 'pr: the declared PR state to wait for (default merged).'
+                                      - released
+                                    description: 'pr: the declared PR state to wait for (default merged); `released`: merge commit in a published release.'
                                   epicState:
                                     type: string
                                     enum:
@@ -9056,10 +9153,10 @@ paths:
                     - kind: pr
                       target: "an owner/repo#N PR (or a <node>.pr fact reference)"
                       matchFields: [prState]
-                      conditions: [ready, merged, mergeable, checks-green]
+                      conditions: [ready, merged, mergeable, checks-green, released]
                       observes: "the live GitHub state of one in-flight PR; only OBSERVES, level-triggered."
-                      ready: "the PR reaches match.prState (default merged)."
-                      binds: [mergedSha]
+                      ready: "the PR reaches match.prState (default merged); released = a published release contains its merge commit."
+                      binds: [mergedSha, releasedTag]
                     - kind: epic
                       target: "the epic's durable planKey (owner/repo#NN, the epic issue)"
                       matchFields: [epicState]
@@ -9497,6 +9594,13 @@ paths:
                       minimum: 0
                       maximum: 100
                       description: 'Opt-in (issue #1133): after this many assessment rounds, a residual needs-a-closer-look verdict is accepted with a follow-up issue instead of escalating (security/determinism/scoped-in findings still escalate). Omitted = repo default; 0 = off.'
+                    followUps:
+                      type: string
+                      enum:
+                        - task
+                        - dispatch
+                        - off
+                      description: 'Issue #1259: merged-PR follow-ups — task (review task, default), dispatch (auto-start) or off. Omitted = repo default.'
                     customInstructions:
                       type: string
                       maxLength: 8000
@@ -9580,7 +9684,8 @@ paths:
                                   - merged
                                   - mergeable
                                   - checks-green
-                                description: 'pr: the declared PR state to wait for (default merged).'
+                                  - released
+                                description: 'pr: the declared PR state to wait for (default merged); `released`: merge commit in a published release.'
                               epicState:
                                 type: string
                                 enum:
@@ -9675,6 +9780,13 @@ paths:
                       minimum: 0
                       maximum: 100
                       description: 'Opt-in (issue #1133): after this many assessment rounds, a residual needs-a-closer-look verdict is accepted with a follow-up issue instead of escalating (security/determinism/scoped-in findings still escalate). Omitted = repo default; 0 = off.'
+                    followUps:
+                      type: string
+                      enum:
+                        - task
+                        - dispatch
+                        - off
+                      description: 'Issue #1259: merged-PR follow-ups — task (review task, default), dispatch (auto-start) or off. Omitted = repo default.'
                     customInstructions:
                       type: string
                       maxLength: 8000
@@ -9758,7 +9870,8 @@ paths:
                                   - merged
                                   - mergeable
                                   - checks-green
-                                description: 'pr: the declared PR state to wait for (default merged).'
+                                  - released
+                                description: 'pr: the declared PR state to wait for (default merged); `released`: merge commit in a published release.'
                               epicState:
                                 type: string
                                 enum:
@@ -9999,6 +10112,15 @@ paths:
                             - abandon
                         answer:
                           type: string
+                    - title: followup-review
+                      type: object
+                      properties:
+                        dispatch:
+                          type: string
+                        hold:
+                          type: string
+                        close:
+                          type: string
                     - title: friction-summary
                       type: object
                       properties: {}
@@ -10013,6 +10135,18 @@ paths:
                             - apply
                             - skip
                         note:
+                          type: string
+                    - title: lock-drain-escalation
+                      type: object
+                      required:
+                        - resolution
+                      properties:
+                        resolution:
+                          type: string
+                          enum:
+                            - wait
+                            - abandon
+                        answer:
                           type: string
                     - title: merge-approval
                       type: object
@@ -10269,6 +10403,61 @@ paths:
                 $ref: "#/components/schemas/MessageResult"
         "409":
           description: The pull request is not terminal, so it cannot be dismissed yet.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResult"
+  /actions/followups/dispatch:
+    post:
+      operationId: dispatchFollowUp
+      x-cli:
+        command: [followups, dispatch]
+        audience: operator
+      # x-mcp exclusion (ADR 0067 §2): operator-only door — the Follow-ups page's Dispatch row action.
+      x-mcp:
+        exclude: true
+      summary: "Approve one harvested follow-up for dispatch (issue #1259). Moves a `review`, `held`,
+        `listed` or `skipped` follow-up row to `approved`; the poller's replay-safe dispatch loop then
+        starts it (a live run, closed issue or prior dispatch is still never restarted). Rejects (409)
+        a row that is already approved, dispatched or closed."
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [prKey, issueRef]
+              properties:
+                prKey:
+                  type: string
+                  minLength: 1
+                  description: The merged PR the follow-up was harvested from (followups.pr_key).
+                issueRef:
+                  type: string
+                  minLength: 1
+                  description: The follow-up issue (followups.issue_ref, owner/repo#N).
+      responses:
+        "200":
+          description: The follow-up was approved for dispatch.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResult"
+        "400":
+          description: prKey or issueRef was missing.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResult"
+        "404":
+          description: No follow-up matches prKey + issueRef.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResult"
+        "409":
+          description: The follow-up is not awaiting a decision.
           content:
             application/json:
               schema:

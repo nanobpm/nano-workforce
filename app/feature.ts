@@ -19,12 +19,14 @@ import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { TRANSCRIPT_URL_BASE_VAR, transcriptUrlBaseFor } from "./agentic/transcript-url.ts";
 import { agentSlaForJobType, resolveAgentSla } from "./agentSla.ts";
 import { deriveEffectiveSettings, type EffectiveSettings } from "./effectiveSettings.ts";
+import { freezeFollowUpPolicyOntoPr, recordPriorRunPr } from "./followUpPolicy.ts";
 import { coalesceTitle, fetchIssueLabels, fetchIssueTitle } from "./github.ts";
 import { derivedTrackingTable } from "./instanceTracking.ts";
 import { issueReadCommand } from "./operatorFeedback.ts";
 import { ESCALATION_SLA_TIMEOUT, normalizeBaseBranch, type ParsedIssue, renderBaseBranchBrief } from "./plan.ts";
 import type { ReadinessProbe } from "./readiness.ts";
 import { requireRepoEnvelopeVars, sliceBranchCreate } from "./repoEnvelope.ts";
+import { LOCK_DRAIN_TIMEOUT } from "./repoLock.ts";
 import { admitRepoLock, wakeLockWaiter } from "./repoLockStore.ts";
 import { recordRunAgentSla } from "./runAgentSla.ts";
 
@@ -107,6 +109,8 @@ export interface FeatureRun {
    * set, so a still-live run (the `record-feature`→gateway→End window) is never offered Dismiss. Cleared
    * on re-seed. */
   engine_completed_at?: string | null;
+  /** When the run was last (re-)seeded by `startFeature` (migration 212); never touched by a dismissal. */
+  launched_at?: string | null;
   /** RETIRED as a write-time projection (issue #439): the pipeline `stage` is now DERIVED by the
    * `feature_read_model` VIEW (073) from `status`/`pr_key`/`converge`/`auto_merge`, mirroring
    * `deriveStage` (app/stage.ts). The Feature page binds the VIEW's `stage`, never this base column,
@@ -651,6 +655,11 @@ async function startFeatureSerialized(
     parsed.planKey,
   );
   if (trackedExisting) {
+    // The re-seed below nulls `pr_key`: first freeze the previous run's follow-up policy onto its
+    // not-yet-harvested PR, so this run's override can never re-policy that PR (issue #1259 review).
+    await freezeFollowUpPolicyOntoPr(data, parsed.planKey, trackedExisting.pr_key);
+    // …and keep that PR discoverable with its parent settings (a raise-only PR has no other record).
+    await recordPriorRunPr(data, { ...trackedExisting, feature_key: parsed.planKey });
     await table.update(parsed.planKey, {
       status: "running",
       base_branch: base,
@@ -689,6 +698,7 @@ async function startFeatureSerialized(
       acknowledged_at: null,
       // A fresh incarnation re-earns its engine-completion marker (issue #810 §B).
       engine_completed_at: null,
+      launched_at: ts,
       updated_at: ts,
     });
   } else {
@@ -712,6 +722,7 @@ async function startFeatureSerialized(
       outcome: null,
       delivery_label: null,
       created_at: ts,
+      launched_at: ts,
       updated_at: ts,
     });
   }
@@ -773,6 +784,8 @@ async function startFeatureSerialized(
     // Escalation SLA + optional assignee — identical to the epic path (plan-fanout), read by the
     // `feature-escalation` user task's interrupting timer boundary and assignment definition.
     escalationSlaTimeout: ESCALATION_SLA_TIMEOUT,
+    // Bound on the repo-lock wait (issue #1318): the `lock-wait` subprocess's drain-timeout boundary.
+    lockDrainTimeout: LOCK_DRAIN_TIMEOUT,
     escalationAssignee: null,
     // Agent-task liveness SLA (issue #849): bounds the implement-cell's external agent task
     // (`implement-task`) — its interrupting timer boundary evaluates `=agentSlaTimeout` at timer

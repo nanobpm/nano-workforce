@@ -315,6 +315,10 @@
       "handler": "workers/record-feature-abandoned/worker.ts"
     },
     {
+      "taskType": "pr.record-plan-abandoned",
+      "handler": "workers/record-plan-abandoned/worker.ts"
+    },
+    {
       "taskType": "lock.acquire",
       "handler": "workers/lock-acquire/worker.ts"
     },
@@ -353,6 +357,10 @@
     {
       "taskType": "pr.friction-file",
       "handler": "workers/friction-file/worker.ts"
+    },
+    {
+      "taskType": "pr.followups-apply",
+      "handler": "workers/followups-apply/worker.ts"
     },
     {
       "taskType": "pr.start-feature-mcp",

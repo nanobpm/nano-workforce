@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { assert, assertEquals, assertRejects, assertStringIncludes } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
-import { bootTestApp } from "@nanobpm/urban-testkit";
+import { bootPreMigrated } from "#test-boot";
 import {
   AUTO_ACCEPT_NOTE_MARKER,
   autoAcceptCommentMarker,
@@ -41,7 +41,7 @@ const BENIGN = "### 🔵 Needs a closer look\n\nHuman assessment is needed to ev
 
 async function withData(fn: (data: DataLayer) => Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "nwf-auto-accept-"));
-  const app = await bootTestApp(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
+  const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
   try {
     await fn(app.db);
   } finally {
@@ -242,6 +242,36 @@ test("#1133 follow-up is dispatched ONLY after the PR has merged, exactly once",
     assertEquals(await pollAutoAcceptFollowUps(data, deps), 1);
     assertEquals(await pollAutoAcceptFollowUps(data, deps), 0);
     assertEquals(started, ["o/r#901@main:true"]);
+  });
+});
+
+test("#1259 auto-accept follow-up already dispatched by another PR's run is retired, never restarted", async () => {
+  await withData(async (data) => {
+    const { gh } = fakeGithub();
+    await seedPr(data);
+    await applyAutoAccept(data, gh, ctx);
+    // PR A (o/r#7) is unmerged; PR B's run harvests and dispatches the same follow-up issue.
+    const now = new Date().toISOString();
+    data
+      .source()
+      .db.run(
+        "INSERT INTO followups (pr_key, issue_ref, issue_url, source, parent_ref, depth, policy, status, base_branch, converge, auto_merge, created_at, updated_at) VALUES ('o/r#8','o/r#901','u','linked','o/r#8',1,'dispatch','dispatched','main',1,0,?,?)",
+        [now, now],
+      );
+    const started: string[] = [];
+    const deps = {
+      async start(ref: string) {
+        started.push(ref);
+      },
+    };
+    // Then PR A merges: its harvested follow-up must NOT start again, and is durably retired.
+    await data.table("pull_requests", "pr_key").update("o/r#7", { status: "merged" });
+    assertEquals(await pollAutoAcceptFollowUps(data, deps), 0);
+    assertEquals(started, []);
+    const row = readAutoAcceptDecision(data, "o/r#7", HEAD);
+    assertEquals(row?.dispatched_at != null, true);
+    assertEquals(await pollAutoAcceptFollowUps(data, deps), 0);
+    assertEquals(started, []);
   });
 });
 

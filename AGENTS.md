@@ -454,6 +454,15 @@ A fresh clone/agent workspace has no `node_modules`, so run **`npm ci`** before
 even where the host npm config sets `allow-remote=none` (otherwise `npm ci` fails
 with `EALLOWREMOTE`, issue #1148) — no extra flags needed. Don't delete it.
 
+### Boot the app with `bootPreMigrated`, not `bootTestApp`
+
+Tests that boot the app use `bootPreMigrated` from `#test-boot` (`test/bootApp.ts`), a drop-in for
+the testkit's `bootTestApp` (issue #1468). It copies a migrated template DB (built once per
+migration-set hash) into the test's `NANO_APP_DB_URL` file, and defers the testkit's
+per-registration drains during the boot (upstream: https://github.com/nanobpm/nano-ide/issues/720).
+This cut the slowest test files by 3–6× and the full suite from ~12 to ~6.5 min. A guard in
+`test/bootApp.test.ts` fails if a test imports `bootTestApp` directly.
+
 ### Generated facades are gitignored — regenerate before running a single test file
 
 `nano-generated/*` (the materialised Nano SDK facades — `operations.ts`, etc.) is

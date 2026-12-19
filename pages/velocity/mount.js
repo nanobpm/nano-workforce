@@ -2,9 +2,10 @@
 //
 // Draws merged-per-day throughput as an SVG line chart. Urban ships no chart page-node (its RENDERERS
 // set is text/actionForm/dataGrid/prose/nav/button/appView), so this is an App View embed — the same
-// pattern as pages/board and pages/cockpit. It reads the ONE canonical read model,
-// `merges_per_day_view` (062), over the app's generic `/app/data/<source>/<table>` door; it derives
-// nothing new server-side.
+// pattern as pages/board and pages/cockpit. It reads `GET /app/api/merges-per-day` (operation
+// `getMergesPerDay`, issue #364), which buckets merges by the VIEWER's calendar day: this module sends
+// the browser's IANA zone in the urban `x-nano-timezone` header (nano-ide#705), so a remote console
+// whose host zone differs from the viewer's no longer shifts merges across a midnight.
 //
 // `buildChartModel` / `renderChartSvg` are pure (no DOM) so they're unit-tested under Node; the module
 // performs no DOM access at load.
@@ -12,9 +13,26 @@
 import { chartWidthFor, esc, observeChartWidth, renderLineChartSvg } from "./chart.js";
 
 const POLL_MS = 5000;
-// Anchored to this module's OWN url (served at `<appMount>/velocity/mount.js`), so `../app/data/…`
-// lands on `<appMount>/app/data/…` standalone and under the console App-View proxy alike (#279/#467).
-const DEFAULT_DATA_URL = new URL("../app/data/app/merges_per_day_view?order=day%3Aasc", import.meta.url).href;
+// Anchored to this module's OWN url (served at `<appMount>/velocity/mount.js`), so `../app/api/…`
+// lands on `<appMount>/app/api/…` standalone and under the console App-View proxy alike (#279/#467).
+const DEFAULT_DATA_URL = new URL("../app/api/merges-per-day", import.meta.url).href;
+
+/** The urban viewer-timezone header (`VIEWER_TIMEZONE_HEADER`, @nanobpm/urban/runtime). */
+export const VIEWER_TIMEZONE_HEADER = "x-nano-timezone";
+
+/** The browser's IANA zone, or `undefined` when the runtime can't resolve one (server falls back). */
+export function browserTimeZone() {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Request headers carrying the viewer's zone, so the server buckets days in it (issue #364). */
+export function timeZoneHeaders(timeZone = browserTimeZone()) {
+  return timeZone ? { [VIEWER_TIMEZONE_HEADER]: timeZone } : {};
+}
 
 const DAY_MS = 86_400_000;
 const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -56,7 +74,7 @@ export const WINDOWS = [
 ];
 export const DEFAULT_WINDOW_DAYS = 30;
 
-/** Today's LOCAL calendar day as `YYYY-MM-DD` (the view's days are local too). */
+/** Today's LOCAL calendar day as `YYYY-MM-DD` (the server buckets in this same browser zone). */
 export function localToday(now = new Date()) {
   const p = (n) => String(n).padStart(2, "0");
   return `${now.getFullYear()}-${p(now.getMonth() + 1)}-${p(now.getDate())}`;
@@ -72,9 +90,9 @@ export function localToday(now = new Date()) {
 export function applyWindow(series, days, today) {
   if (!(days > 0) || !DAY_RE.test(String(today))) return series;
   const byDay = new Map(series.map((p) => [p.day, p.merged]));
-  // The view buckets days in the SERVER's timezone, the browser's `today` in its own; when the server
-  // is ahead, the latest bucketed day is "tomorrow" locally. End the window at whichever is later so a
-  // timezone skew can never drop the most recent merges (review r4941810507).
+  // The server buckets days in the viewer's zone (issue #364), but falls back to its host zone when the
+  // header is missing or invalid; then the latest bucketed day can be "tomorrow" locally. End the
+  // window at whichever is later so a timezone skew can never drop the most recent merges.
   const last = series.length ? series[series.length - 1].day : today;
   const end = Math.max(dayMs(today), DAY_RE.test(String(last)) ? dayMs(last) : 0);
   const out = [];
@@ -173,7 +191,7 @@ export function mountVelocity(host, opts = {}) {
   const unobserve = observeChartWidth(host, () => draw());
   async function refresh() {
     try {
-      const res = await fetchFn(dataUrl);
+      const res = await fetchFn(dataUrl, { headers: timeZoneHeaders(opts.timeZone) });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       rows = (await res.json()).rows ?? [];
       draw();

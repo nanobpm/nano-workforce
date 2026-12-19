@@ -60,7 +60,8 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
+import { type TestApp } from "@nanobpm/urban-testkit";
+import { bootPreMigrated } from "#test-boot";
 
 /** The app root (repo root — a sibling of this `e2e/support/` dir). */
 const APP_ROOT = resolve(import.meta.dirname, "..", "..");
@@ -187,7 +188,7 @@ export async function bootMcpHarness(opts: BootMcpHarnessOptions = {}): Promise<
 
   let app: TestApp;
   try {
-    app = await bootTestApp(APP_ROOT, { env });
+    app = await bootPreMigrated(APP_ROOT, { env });
   } catch (err) {
     rmSync(dbDir, { recursive: true, force: true });
     throw err;

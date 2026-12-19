@@ -21,6 +21,7 @@ import type { DataLayer } from "@nanobpm/urban";
 import { CONFORMANCE_ESCALATION_ELEMENT } from "./conformance.ts";
 import { DELIVERY_HUMAN_ELEMENT, isDeliveryHumanElement } from "./deliveryHuman.ts";
 import { FEATURE_BLOCKED_ELEMENT, FEATURE_ESCALATION_ELEMENT, type FeatureEscalationRow } from "./feature.ts";
+import { FOLLOWUP_REVIEW_ELEMENT } from "./followUps.ts";
 import { FRICTION_SUMMARY_ELEMENT } from "./friction.ts";
 import { ISSUE_LABELLING_REVIEW_ELEMENT } from "./issueLabelling.ts";
 import type { PlanReview } from "./plan.ts";
@@ -136,6 +137,19 @@ export const READINESS_ESCALATION_PF_ELEMENT = "readiness-escalation-pf";
  *  Same `readiness-escalation` `.form`, same HUMAN-only policy as `READINESS_ESCALATION_PF_ELEMENT`
  *  (issue #674). */
 export const READINESS_ESCALATION_ELEMENT = "readiness-escalation";
+
+/** The repo-lock drain escalation user task (issue #1318): a feature or plan-fanout run waited for its
+ *  per-repo lock longer than `lockDrainTimeout`, so the interrupting timer boundary on the `lock-wait`
+ *  subprocess fired. A human decides: keep waiting (re-arms the drain timeout, keeping the queue
+ *  position) or abandon (releases the queue entry and ends the run). HUMAN-only — abandoning a run is
+ *  irreversible, so an agent must never answer it. */
+export const LOCK_DRAIN_ESCALATION_ELEMENT = "lock-drain-escalation";
+
+/** Pure: the question line for a {@link LOCK_DRAIN_ESCALATION_ELEMENT} task. */
+export function lockDrainEscalationQuestion(repo?: string | null): string {
+  const r = typeof repo === "string" && repo.trim() ? repo.trim() : "its repository";
+  return `This run timed out waiting for the repo lock on ${r}: another run still holds it or is ahead in the queue. Keep waiting, or abandon the run.`;
+}
 
 /** One row per currently-open native user-task escalation, denormalised for the Tasks page. Keyed on
  *  the completable `user_task_key` (a task is open at most once). Present iff the engine reports the
@@ -254,6 +268,7 @@ export const USER_TASK_KIND_LABELS: Readonly<Record<string, string>> = {
   [CONFORMANCE_ESCALATION_ELEMENT]: "Conformance review",
   [READINESS_ESCALATION_PF_ELEMENT]: "Upstream readiness stalled",
   [READINESS_ESCALATION_ELEMENT]: "Readiness escalation",
+  [LOCK_DRAIN_ESCALATION_ELEMENT]: "Repo lock wait timed out",
   [DELIVERY_HUMAN_ELEMENT]: "Delivery: human step",
   [ACP_PERMISSION_ELEMENT]: "Agent permission",
   // Informational operator summary of a friction sweep (issue #1073) — acknowledge-only, auto-closed
@@ -262,6 +277,8 @@ export const USER_TASK_KIND_LABELS: Readonly<Record<string, string>> = {
   // Human review of an issue-triage before-video (issue #1157): approve posts it, reject re-records.
   [TRIAGE_REVIEW_ELEMENT]: "Triage video review",
   [ISSUE_LABELLING_REVIEW_ELEMENT]: "Issue label review",
+  // One review per merged PR that deferred follow-up issues (issue #1259): Dispatch / Hold / Close each.
+  [FOLLOWUP_REVIEW_ELEMENT]: "Follow-up review",
 };
 
 /** The Tasks-inbox label for an open user-task `elementId`, or `undefined` when the element is not a

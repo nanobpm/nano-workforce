@@ -13,7 +13,7 @@ import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
-import { bootTestApp } from "@nanobpm/urban-testkit";
+import { bootPreMigrated } from "#test-boot";
 import { assessmentQuestion } from "./humanAssessment.ts";
 import {
   claimEscalations,
@@ -41,7 +41,7 @@ const APP_ROOT = resolve(import.meta.dirname, "..");
 
 async function withData(fn: (data: DataLayer) => Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "nwf-steward-"));
-  const app = await bootTestApp(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
+  const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
   try {
     await fn(app.db);
   } finally {
@@ -77,11 +77,20 @@ test("isEligibleEscalation: requires opt-in (non-opted-in work is never touched)
   assertEquals(isEligibleEscalation(row, { ...base, optedIn: false }), false, "not opted in → ineligible");
 });
 
-test("isEligibleEscalation: a human-assessment park (Needs a closer look) is never claimed (#1037)", () => {
+test("isEligibleEscalation: a closer-look assessment is steward-eligible on opted-in work (#1358)", () => {
   const base = { minAgeMs: 300_000, claimedUserTaskKeys: new Set<string>(), at: Date.now(), optedIn: true };
   const q = assessmentQuestion({ repo: "o/r", prNumber: 5, head: "68de21c0", verdict: "v" });
-  assertEquals(isEligibleEscalation(taskRow({ element_id: "wait-merge-answer", question: q }), base), false);
-  assertEquals(isEligibleEscalation(taskRow({ question: q }), base), false);
+  assertEquals(isEligibleEscalation(taskRow({ element_id: "wait-merge-answer", question: q }), base), true);
+  assertEquals(isEligibleEscalation(taskRow({ question: q }), base), true);
+  assertEquals(isEligibleEscalation(taskRow({ question: q }), { ...base, optedIn: false }), false, "not opted in → still human-only");
+});
+
+test("isEligibleEscalation: a closer-look gate in an abstain category is refused up front (#1358)", () => {
+  const base = { minAgeMs: 300_000, claimedUserTaskKeys: new Set<string>(), at: Date.now(), optedIn: true };
+  for (const verdict of ["the token is written to a public log", "this may cause data loss on upgrade", "a breaking change to the wire format", "this is a design question"]) {
+    const q = assessmentQuestion({ repo: "o/r", prNumber: 5, head: "68de21c0", verdict });
+    assertEquals(isEligibleEscalation(taskRow({ question: q }), base), false, verdict);
+  }
 });
 
 test("isEligibleEscalation: enforces the minimum age so a human already answering wins", () => {

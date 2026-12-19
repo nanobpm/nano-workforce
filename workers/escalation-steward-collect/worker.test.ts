@@ -9,8 +9,9 @@ import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
-import { bootTestApp } from "@nanobpm/urban-testkit";
+import { bootPreMigrated } from "#test-boot";
 import { escalationAutoResolutions } from "../../app/escalationSteward.ts";
+import { assessmentQuestion } from "../../app/humanAssessment.ts";
 import handler from "./worker.ts";
 
 const APP_ROOT = resolve(import.meta.dirname, "..", "..");
@@ -19,7 +20,7 @@ async function withApp(
   fn: (data: DataLayer, run: (vars?: Record<string, unknown>, activeSteward?: string[]) => Promise<{ eligibleCount: number; claimed: string[]; skippedOverlap: boolean }>) => Promise<void>,
 ): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "nwf-steward-col-"));
-  const app = await bootTestApp(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
+  const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
   try {
     const run = async (vars: Record<string, unknown> = {}, activeSteward: string[] = []) => {
       const engine = {
@@ -48,7 +49,7 @@ async function withApp(
 /** Seed an open user_tasks row + its owning subject (with the given opt-in flag). */
 async function seedEscalation(
   data: DataLayer,
-  opts: { userTaskKey: string; processKey: string; optedIn: boolean; elementId?: string; ageMinutes?: number; subjectKey?: string; formKey?: string },
+  opts: { userTaskKey: string; processKey: string; optedIn: boolean; elementId?: string; ageMinutes?: number; subjectKey?: string; formKey?: string; question?: string },
 ): Promise<void> {
   const ts = new Date().toISOString();
   const created = new Date(Date.now() - (opts.ageMinutes ?? 10) * 60 * 1000).toISOString();
@@ -59,7 +60,7 @@ async function seedEscalation(
   await data.table("user_tasks", "user_task_key").insert({
     user_task_key: opts.userTaskKey, element_id: opts.elementId ?? "wait-answer", kind_label: "PR review",
     subject_type: "pr", subject_key: opts.subjectKey ?? "o/r#1", subject_title: "t", subject_url: "u",
-    question: "q", process_key: opts.processKey, form_key: opts.formKey ?? "pr-escalation", created_at: created, updated_at: ts,
+    question: opts.question ?? "q", process_key: opts.processKey, form_key: opts.formKey ?? "pr-escalation", created_at: created, updated_at: ts,
   });
 }
 
@@ -176,5 +177,25 @@ test("collect worker: an escalation the steward ALREADY abstained/resolved is ne
     const rows = await escalationAutoResolutions(data).find({ user_task_key: "UT-1" });
     assertEquals(rows.length, 1, "exactly ONE durable row — no repeated abstention records");
     assertEquals(rows[0].outcome, "abstained");
+  });
+});
+
+test("collect worker: an opted-in closer-look gate is claimed with its round context (#1358)", async () => {
+  await withApp(async (data, run) => {
+    const question = assessmentQuestion({ repo: "o/r", prNumber: 1, head: "68de21c0aa", verdict: "naming nit" });
+    await seedEscalation(data, { userTaskKey: "UT-CL", processKey: "PI-PR", optedIn: true, question });
+    const out = await run();
+    assertEquals(out.claimed.length, 1);
+    const claim: unknown = JSON.parse(out.claimed[0]);
+    const cl = typeof claim === "object" && claim !== null && "closerLook" in claim ? claim.closerLook : null;
+    assertEquals(cl, { head: "68de21c0aa", round: 1, maxRounds: 3, capReached: false });
+  });
+});
+
+test("collect worker: a closer-look gate on NON-opted-in work stays human-only (#1358)", async () => {
+  await withApp(async (data, run) => {
+    const question = assessmentQuestion({ repo: "o/r", prNumber: 1, head: "68de21c0aa", verdict: "naming nit" });
+    await seedEscalation(data, { userTaskKey: "UT-CL", processKey: "PI-PR", optedIn: false, question });
+    assertEquals((await run()).claimed.length, 0);
   });
 });

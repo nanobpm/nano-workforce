@@ -11,6 +11,7 @@
 // required); this delegate narrows the validated shape and applies the shared-secret guard.
 
 import { completeEscalationAsAgent } from "../app/agentCompletion.ts";
+import { unprojectedEscalationInstance } from "../app/service.ts";
 import { envVar } from "../app/version.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
 
@@ -41,6 +42,8 @@ export default defineOperation("agentCompleteEscalation", async ({ req, body }, 
     userTaskKey,
     agentId,
     variables,
+    // Issue #1479: a task the read model has not projected is located via the paged engine sweep.
+    processInstanceKey: await unprojectedEscalationInstance(app.data, userTaskKey),
   });
   if (r.ok) {
     app.log.info("agent completed escalation", { userTaskKey, agentId, elementId: r.elementId });

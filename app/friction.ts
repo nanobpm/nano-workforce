@@ -737,27 +737,42 @@ export const ISSUE_PAGE_CAP = 500;
 
 /** The production GitHub transport: the host `gh` CLI when present (the operator's own login reaches
  *  the private findings repo), else REST with `GITHUB_TOKEN` — the same selection app/github.ts uses. */
-export function frictionGithub(token: string): FrictionGithub {
-  const api = async (method: string, path: string, body?: Record<string, unknown>): Promise<unknown> => {
+/** Deadline for one friction-transport call — shared by the gh branch and the REST branch (request
+ *  AND body read), so a stalled GitHub response can never wedge the awaiting poller pass. */
+export const FRICTION_GITHUB_TIMEOUT_MS = 60_000;
+
+export function githubRestApi(
+  token: string,
+  timeoutMs: number = FRICTION_GITHUB_TIMEOUT_MS,
+): (method: string, path: string, body?: Record<string, unknown>) => Promise<unknown> {
+  return async (method: string, path: string, body?: Record<string, unknown>): Promise<unknown> => {
     if (await useGh()) {
       const args = ["api", "-X", method, path];
       for (const [k, v] of Object.entries(body ?? {})) {
         if (Array.isArray(v)) for (const item of v) args.push("-f", `${k}[]=${String(item)}`);
         else args.push("-f", `${k}=${String(v)}`);
       }
-      const out = await runGh(args, { site: "friction.friction-github", timeoutMs: 60_000 });
+      const out = await runGh(args, { site: "friction.friction-github", timeoutMs });
       return out.trim() === "" ? null : JSON.parse(out);
     }
     if (!token) throw new Error("friction sweep: no GitHub transport (no gh CLI and no GITHUB_TOKEN)");
+    // One signal spans the request and the body read: fetch's signal also aborts the body stream.
+    const signal = AbortSignal.timeout(timeoutMs);
     const r = await githubFetch(`https://api.github.com/${path}`, {
       site: "friction.friction-github",
       method,
+      signal,
       headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "content-type": "application/json" },
       body: body ? JSON.stringify(body) : undefined,
     });
     if (!r.ok) throw new Error(`GitHub ${method} ${path} → ${r.status}`);
     return r.status === 204 ? null : await r.json();
   };
+}
+
+/** The friction sweep's typed GitHub surface over {@link githubRestApi}. */
+export function frictionGithub(token: string): FrictionGithub {
+  const api = githubRestApi(token);
   return {
     async listOpenIssues(repo, label) {
       const out: FrictionIssue[] = [];

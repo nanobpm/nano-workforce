@@ -456,6 +456,34 @@ export function parseLinkedIssueNumbers(text: string, repo: string): number[] {
   return [...new Set([...closing, ...partOf])].sort((a, b) => a - b);
 }
 
+/** The follow-up TRACKER keywords (`Deferred-to: #N` / `Tracked-in: #N` / `Follow-up: #N`) — the ONE
+ *  vocabulary the feature prompt requires, the scope classifier reads (resources/prompts/scope-classify.md)
+ *  and the merge-time harvest parses (issue #1259, app/followUps.ts). */
+export const FOLLOW_UP_TRACKER_KEYWORDS = ["Deferred-to", "Tracked-in", "Follow-up"] as const;
+const FOLLOW_UP_TRACKER_RE = new RegExp(`\\b(?:${FOLLOW_UP_TRACKER_KEYWORDS.map((k) => k.replace("-", "[-\\s]")).join("|")})\\b:\\s*(\\S+)`, "gi");
+
+/** Every issue a PR's text links as a deferred follow-up — bare `#N` (this repo), cross-repo
+ *  `owner/repo#N` and issue URLs — through the ONE issue grammar (`parseIssue`). Several refs may follow
+ *  one keyword (`Follow-up: #3, #4`). */
+export function parseFollowUpRefs(text: string, repo: string): Array<{ repo: string; number: number }> {
+  const out = new Map<string, { repo: string; number: number }>();
+  for (const m of text.matchAll(FOLLOW_UP_TRACKER_RE)) {
+    const rest = text.slice((m.index ?? 0) + m[0].length - m[1].length).split(/\r?\n/)[0];
+    for (const raw of rest.split(/\s*,\s*|\s+and\s+/)) {
+      const token = (raw.trim().split(/\s+/)[0] ?? "").replace(/[.,;:)]+$/, "");
+      let ref: { repo: string; number: number } | null = null;
+      if (/^#\d+$/.test(token)) ref = { repo, number: Number(token.slice(1)) };
+      else {
+        const p = parseIssue(token);
+        if (p) ref = { repo: p.repo, number: p.number };
+      }
+      if (!ref) break;
+      out.set(`${ref.repo.toLowerCase()}#${ref.number}`, ref);
+    }
+  }
+  return [...out.values()];
+}
+
 /** The issue numbers named by the single reference token after each `keywordRe` match (capture 1). */
 function issueRefsAfter(keywordRe: RegExp, text: string, repo: string): number[] {
   // The keyword is followed by one reference token; a bare `#N` is this repo, and a qualified
