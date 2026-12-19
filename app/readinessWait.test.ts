@@ -7,7 +7,8 @@
 // that no longer exists. These tests lock each side of that contract.
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
-import { test } from "node:test";
+import { after, test } from "node:test";
+import { assertThatInstance, byProcessId, createWasmEngineClient, type WasmEngineClient } from "@nanobpm/urban-testkit";
 import { assert, assertEquals, assertRejects, assertStringIncludes } from "#test-assert";
 import { reviewCasOpen } from "../test/reviewCas.ts";
 import { applyWaitTransition } from "../test/waitTransition.ts";
@@ -719,4 +720,125 @@ test("#1593 review: endAssessmentWait — an older gate delivery does not own th
   assertEquals(endAssessmentWait(parked, "150"), null);
   assertEquals(endAssessmentWait(parked, "99"), null, "numeric, not lexical");
   assertEquals(endAssessmentWait(parked, "201")?.phase, "escalated");
+});
+
+// ── Engine-backed (#1593 review): the per-wait correlation in convergence-loop.bpmn, run through the
+// testkit WASM engine rather than XML inspection or a fake engine. A late `readiness-ready` addressed
+// to a released wait's key must never release the NEXT wait on the same PR, for both the review wait
+// and the assessment wait; an unarmed wait still correlates on the legacy prKey.
+const LOOP_MODEL = readFileSync(new URL("../resources/processes/convergence-loop.bpmn", import.meta.url), "utf8");
+const LOOP_PR = "o/r#1";
+const LOOP_VARS: Record<string, unknown> = {
+  prKey: LOOP_PR, repo: "o/r", prNumber: 1, prUrl: "https://example.test/pr/1", round: 1, maxRounds: 20,
+  reviewWaitTimeout: "PT30M", ackRetryRound: 0, ackRetryMax: 2, advPass: 0, advMax: 0, abandonBrief: null,
+  status: null, question: null, summary: null, answer: null, scopePending: false, scopeAnswer: null,
+  convergeBlocked: null, convergeBlockReason: null, convergeAckOnly: null, reviewStale: null,
+  assessmentPending: null, roundEntryHead: null, huskRetries: 0, progressed: true, escalated: null,
+  humanApproval: false, readinessWaitKey: "",
+};
+const loopEngines: WasmEngineClient[] = [];
+after(async () => {
+  await Promise.all(loopEngines.map((e) => e.close()));
+});
+
+type JobOut = Record<string, unknown>;
+async function bootLoop(handlers: Record<string, (n: number) => JobOut>) {
+  const engine = await createWasmEngineClient();
+  loopEngines.push(engine);
+  await engine.deployResources([{ name: "convergence-loop.bpmn", content: LOOP_MODEL, contentType: "text/xml" }]);
+  const calls: Record<string, number> = {};
+  for (const [jobType, h] of Object.entries(handlers)) {
+    calls[jobType] = 0;
+    await engine.registerWorker(jobType, () => h(++calls[jobType]!));
+  }
+  await engine.createInstance({ processDefinitionId: "convergence-loop", awaitCompletion: false, variables: LOOP_VARS });
+  return { engine, calls };
+}
+function completedAt(engine: WasmEngineClient, elementId: string): number {
+  const snap = engine.snapshot() as { elementStats?: { elementId: string; completed: number }[] };
+  return (snap.elementStats ?? []).find((s) => s.elementId === elementId)?.completed ?? 0;
+}
+const ready = (engine: WasmEngineClient, correlationKey: string) =>
+  engine.publishMessage({ name: READINESS_READY_MESSAGE, correlationKey, variables: { ready: true, detail: "review 1 (COMMENTED)" } });
+
+const COMMON: Record<string, (n: number) => JobOut> = {
+  "senior:adversarial-review": () => ({ adversarialFindings: "", adversarialSummary: "" }),
+  "lock.acquire": () => ({ lockGranted: true }),
+  "lock.release": () => ({}),
+  "pr.capture-head": () => ({ roundEntryHead: "sha-entry" }),
+  "pr.liveness-check": () => ({ prGone: "" }),
+  "pr.persist-round": () => ({}),
+  "senior:scope-classify": () => ({ scopeBlocked: false, scopeBlockReason: "" }),
+  "pr.finalize": () => ({}),
+  "pr.persist-escalation": () => ({ escalated: true }),
+  "pr.answer-escalation": () => ({}),
+};
+
+function reviewLoop(keys: string[]) {
+  return bootLoop({
+    ...COMMON,
+    "senior:pr-review": () => ({ status: "addressed", summary: "pushed" }),
+    "pr.progress-check": (n) => ({ progressed: true, huskRetries: 0, huskRetry: false, ciRed: false, prGone: "", readinessWaitKey: keys[n - 1] ?? "" }),
+  });
+}
+
+test("engine #1593: a late readiness-ready on review wait A never releases the next review wait B", async () => {
+  const { engine, calls } = await reviewLoop(["K-A", "K-B"]);
+  assertThatInstance(engine, byProcessId("convergence-loop")).hasNoIncident();
+  assertEquals(calls["senior:pr-review"], 1);
+  await ready(engine, "K-A");
+  assertEquals(completedAt(engine, "wait-review"), 1, "A releases the first review wait");
+  assertEquals(calls["senior:pr-review"], 2, "the loop ran the next round and parked on B");
+  await ready(engine, "K-A"); // late / buffered publish for the already-released wait A
+  assertEquals(completedAt(engine, "wait-review"), 1, "a late A publish must not release wait B");
+  assertEquals(calls["senior:pr-review"], 2, "still parked on B");
+  await ready(engine, "K-B");
+  assertEquals(completedAt(engine, "wait-review"), 2, "B's own key releases wait B");
+  assertEquals(calls["senior:pr-review"], 3);
+  assertThatInstance(engine, byProcessId("convergence-loop")).hasNoIncident();
+});
+
+test("engine #1593: an unarmed review wait (empty readinessWaitKey) correlates on the legacy prKey", async () => {
+  const { engine, calls } = await reviewLoop(["", ""]);
+  await ready(engine, "K-other");
+  assertEquals(completedAt(engine, "wait-review"), 0, "a foreign key must not release an unarmed wait");
+  await ready(engine, LOOP_PR);
+  assertEquals(completedAt(engine, "wait-review"), 1, "prKey releases the unarmed wait");
+  assertEquals(calls["senior:pr-review"], 2);
+});
+
+function assessmentLoop(keys: string[]) {
+  const pending = (k: string): JobOut => ({ convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: false, assessmentPending: true, reviewWaitCutoff: "2026-12-07T00:00:00Z", readinessWaitKey: k });
+  return bootLoop({
+    ...COMMON,
+    "senior:pr-review": () => ({ status: "converged", summary: "nothing left" }),
+    "pr.progress-check": () => ({ progressed: true, huskRetries: 0, huskRetry: false, ciRed: false, prGone: "" }),
+    "pr.converge-gate": (n) =>
+      n <= keys.length ? pending(keys[n - 1]!) : { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: false },
+  });
+}
+
+test("engine #1593: a late readiness-ready on assessment wait A never releases the next assessment wait B", async () => {
+  const { engine, calls } = await assessmentLoop(["K-A", "K-B"]);
+  assertThatInstance(engine, byProcessId("convergence-loop")).hasNoIncident();
+  assertEquals(calls["pr.converge-gate"], 1);
+  await ready(engine, "K-A");
+  assertEquals(completedAt(engine, "wait-assessment"), 1, "A releases the first assessment wait");
+  assertEquals(calls["pr.converge-gate"], 2, "the gate re-ran and parked on B");
+  await ready(engine, "K-A");
+  assertEquals(completedAt(engine, "wait-assessment"), 1, "a late A publish must not release wait B");
+  assertEquals(calls["pr.converge-gate"], 2, "still parked on B");
+  await ready(engine, "K-B");
+  assertEquals(completedAt(engine, "wait-assessment"), 2, "B's own key releases wait B");
+  assertEquals(calls["pr.converge-gate"], 3);
+  assertThatInstance(engine, byProcessId("convergence-loop")).hasNoIncident();
+});
+
+test("engine #1593: an unarmed assessment wait (empty readinessWaitKey) correlates on the legacy prKey", async () => {
+  const { engine, calls } = await assessmentLoop([""]);
+  await ready(engine, "K-other");
+  assertEquals(completedAt(engine, "wait-assessment"), 0, "a foreign key must not release an unarmed wait");
+  await ready(engine, LOOP_PR);
+  assertEquals(completedAt(engine, "wait-assessment"), 1, "prKey releases the unarmed wait");
+  assertEquals(calls["pr.converge-gate"], 2);
 });
