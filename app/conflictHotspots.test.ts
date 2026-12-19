@@ -429,3 +429,22 @@ test("cached base refs never collide: 'feature' and 'feature/x' both probe, in e
     }
   }
 });
+
+test("a stale claim adopts the App bot's own issue: GraphQL viewer login matches the REST [bot] author", async () => {
+  const { data } = store();
+  for (const pr of [1, 2]) {
+    await recordConflictObservation(data, { repo: "o/r", prNumber: pr, headSha: `h${pr}`, baseRef: "main" }, async () => ["hot.ts"], iso(1));
+  }
+  let calls = 0;
+  const flaky = async () => {
+    calls++;
+    throw new Error("boom");
+  };
+  const own = async () => [{ number: 5, url: "https://github.com/o/r/issues/5", author: "NWF-App[bot]" }];
+  const bot = { filerLogin: async () => "nwf-app" };
+  assertEquals(await fileHotspotIssues(data, flaky, own, { nowMs: NOW, threshold: 2, ...bot }), []);
+  const later = NOW + STALE_CLAIM_MS + 1;
+  await fileHotspotIssues(data, flaky, own, { nowMs: later, threshold: 2, ...bot });
+  assertEquals(calls, 1);
+  assertEquals(rankHotspots(data, { nowMs: later })[0].splitIssueUrl, "https://github.com/o/r/issues/5");
+});

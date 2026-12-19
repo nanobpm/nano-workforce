@@ -4511,11 +4511,32 @@ export async function findIssuesByMarker(
   return out;
 }
 
-/** The login of the account this app files issues as (`GET /user`). THROWS when it cannot be read. */
+/** The login of the account this app files issues as. THROWS when it cannot be read. GraphQL `viewer`
+ * first: unlike REST `GET /user`, it answers for a GitHub App installation token too (PR #1506 review),
+ * returning the App's bot login (without the REST `[bot]` suffix — compare via {@link sameGithubLogin}).
+ * `GET /user` remains the fallback for user tokens when GraphQL is unavailable. */
 export async function fetchViewerLogin(token: string): Promise<string> {
+  try {
+    const call = await strictGraphql(token, GITHUB_REST_TIMEOUT_MS);
+    if (call !== null) {
+      const res = await call("query{viewer{login}}", {});
+      const data = isRecord(res) && isRecord(res.data) ? res.data : null;
+      const viewer = data !== null && isRecord(data.viewer) ? data.viewer : null;
+      if (viewer !== null && typeof viewer.login === "string" && viewer.login !== "") return viewer.login;
+    }
+  } catch {
+    // fall through to REST
+  }
   const res = await githubJson("github.viewer", "GET", "user", token, undefined, GITHUB_REST_TIMEOUT_MS);
   if (res === null || !isRecord(res) || typeof res.login !== "string" || res.login === "") throw new Error("viewer login unavailable");
   return res.login;
+}
+
+/** Whether two GitHub logins name the same account: case-insensitive, and tolerant of the `[bot]`
+ * suffix REST adds to an App's bot login that GraphQL `viewer` omits. */
+export function sameGithubLogin(a: string, b: string): boolean {
+  const norm = (s: string): string => s.toLowerCase().replace(/\[bot\]$/, "");
+  return norm(a) === norm(b);
 }
 
 /** Best-effort read of an issue's lifecycle state (issue #1243: the skipped-run ownership guard and

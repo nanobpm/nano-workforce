@@ -14,6 +14,7 @@
 import { createHash } from "node:crypto";
 import type { ConflictHotspot } from "../nano-generated/api-io.d.ts";
 import { readEnvOr } from "./contracts.ts";
+import { sameGithubLogin } from "./github.ts";
 import { serialSync, serialTx } from "./serialTx.ts";
 
 /** The slice of the app's DataLayer this module uses (structural, so tests can back it with SQLite). */
@@ -287,7 +288,7 @@ async function reconcileStaleClaims(data: HotspotStore, findIssue: IssueFinder, 
   // An unknown filer identity is an unknown: keep every claim and retry next pass.
   let me: string;
   try {
-    me = (await filerLogin()).toLowerCase();
+    me = await filerLogin();
   } catch (err) {
     console.warn(`[hotspots] stale-claim reconcile deferred (filer login unknown): ${err}`);
     return;
@@ -295,7 +296,7 @@ async function reconcileStaleClaims(data: HotspotStore, findIssue: IssueFinder, 
   for (const c of stale) {
     try {
       const candidates = await findIssue(c.repo, hotspotIssueMarker(c.repo, c.file));
-      const found = candidates.find((i) => i.author !== null && i.author.toLowerCase() === me) ?? null;
+      const found = candidates.find((i) => i.author !== null && sameGithubLogin(i.author, me)) ?? null;
       if (found) {
         await ledgerWrite(data, "UPDATE conflict_hotspot_issues SET issue_number = ?, issue_url = ? WHERE repo = ? AND file = ? AND issue_url IS NULL", [
           found.number,
