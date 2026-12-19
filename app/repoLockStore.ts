@@ -795,13 +795,32 @@ export async function parkPrRunSharedHold(
  *  the PR waiting and retries on its next pass (the request keeps its place). Idempotent, so every path
  *  that resumes work after a dependency wait (deps cleared, or a human answer after its timeout) can
  *  gate on it. */
-export async function reacquireParkedPrRunLock(data: DataLayer, engine: EngineClient | null, prKey: string, now?: string): Promise<boolean> {
+export async function reacquireParkedPrRunLock(
+  data: DataLayer,
+  engine: EngineClient | null,
+  prKey: string,
+  now?: string,
+  expect?: { status: string; processKey: string | number | null | undefined },
+): Promise<boolean> {
   const pr = parsePr(prKey);
   if (!pr) return true;
   const repo = normaliseRepo(pr.repo);
   const ts = now ?? new Date().toISOString();
   const tracked = await scanIfReacquireNeeded(data, repo, prKey); // outside the mutex (issue #1338)
-  return withKeyLock(lockKey(repo), () => reacquireUnderMutex(data, engine, repo, prKey, ts, tracked));
+  return withKeyLock(lockKey(repo), async () => {
+    // Observed-state fence (issue #1364 review): a poller pass that read the row before a successor
+    // adopted the PR must not requeue/collapse/regrant the successor's holds. Revalidate the owner and
+    // stage it observed under the repo mutex, before any lock mutation; stale → keep waiting.
+    if (expect) {
+      const cur = (await data.open().query<{ status: string; process_key: string | number | null }>(
+        `SELECT "status", "process_key" FROM "pull_requests" WHERE "pr_key" = ?`,
+        [prKey],
+      ))[0];
+      const ownerOf = (k: string | number | null | undefined): string => (k == null ? "" : String(k));
+      if (!cur || cur.status !== expect.status || ownerOf(cur.process_key) !== ownerOf(expect.processKey)) return false;
+    }
+    return reacquireUnderMutex(data, engine, repo, prKey, ts, tracked);
+  });
 }
 
 /** Claim the repo lock for merge-loop remediation work (`pr.merge-stall-probe` — issue #1316 review):

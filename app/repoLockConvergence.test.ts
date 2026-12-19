@@ -796,3 +796,20 @@ test("review #8: reacquiring an already-held PR hold never reads the repo's whol
   assertEquals(historyReads, 0, "only the PR's own live rows are read");
   assertEquals(lockRow(raw, "o/r#1")?.state, "held");
 });
+
+test("poller reacquire is fenced on the observed owner+stage: a successor that took the PR mid-pass keeps its holds (issue #1364 review)", async () => {
+  const { raw, data, engine, app } = world();
+  pr(raw, "o/r#50", "waiting_merge", "m1");
+  assertEquals((await acquire(job({ prKey: "o/r#50", repo: REPO }, "m1"), app)).lockGranted, true);
+  // A successor converge run adopts the PR (owner + stage change) after the poller read its row.
+  raw.exec(`UPDATE pull_requests SET status = 'converging', process_key = 'c2' WHERE pr_key = 'o/r#50'`);
+  const before = lockRow(raw, "o/r#50");
+  for (const status of ["waiting_merge", "waiting_deps", "waiting_lane"]) {
+    assertEquals(await reacquireParkedPrRunLock(data, engine, "o/r#50", undefined, { status, processKey: "m1" }), false, `${status}: stale pass refused`);
+  }
+  assertEquals(lockRow(raw, "o/r#50"), before, "no lock mutation on a stale pass");
+  // Same owner but moved stage is also stale.
+  assertEquals(await reacquireParkedPrRunLock(data, engine, "o/r#50", undefined, { status: "waiting_merge", processKey: "c2" }), false);
+  // The matching expectation proceeds.
+  assertEquals(await reacquireParkedPrRunLock(data, engine, "o/r#50", undefined, { status: "converging", processKey: "c2" }), true);
+});

@@ -4797,7 +4797,7 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
           return false;
         }
         // Leave `waiting_deps` only once the hold is back; otherwise stay parked (the request keeps its place).
-        if (!(await reacquireParkedPrRunLock(data, engine, prKey))) return false;
+        if (!(await reacquireParkedPrRunLock(data, engine, prKey, undefined, { status: "waiting_deps", processKey: pr.process_key }))) return false;
         await flipToMergingThenPublish(data, engine, prKey, "waiting_deps", {
           name: "deps-cleared",
           correlationKey: prKey,
@@ -4875,7 +4875,7 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
       // wait WITHOUT the deps-cleared reacquire — a human answer after `wait-deps-timeout` routes straight
       // to `arm-merge`. Every merge verdict below dispatches work (merge, fix-ci, rebase), so none is
       // published until the hold is back; the request keeps its place and is retried next pass.
-      if (!(await reacquireParkedPrRunLock(data, engine, prKey))) {
+      if (!(await reacquireParkedPrRunLock(data, engine, prKey, undefined, { status: "waiting_merge", processKey: pr.process_key }))) {
         console.log(`[poller] ${prKey} waiting to take back its repo lock before any merge work`);
         continue;
       }
@@ -5090,7 +5090,7 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
       }
       // Leave the lane wait only once the parked hold is back (the request keeps its place otherwise);
       // the `waiting_merge` lock gate re-checks it before any merge verdict is published.
-      if (!(await reacquireParkedPrRunLock(data, engine, prKey))) continue;
+      if (!(await reacquireParkedPrRunLock(data, engine, prKey, undefined, { status: "waiting_lane", processKey: pr.process_key }))) continue;
       await prs(data).update(prKey, { status: "waiting_merge", updated_at: now() });
       await mirrorTaskStatusForPr(data, prKey, "opened");
       console.log(`[poller] merge lane released -> ${prKey}`);
