@@ -548,6 +548,14 @@ test("review #1392 r5: a delayed duplicate of a PRE-park acquire cannot regrant 
   assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", mode: "exclusive", processKey: "p-1" })).granted, false);
   assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", mode: "exclusive", processKey: "p-1", jobKey: "x" })).granted, false);
   assertEquals(stateOf(), "parked");
+  // No lock request is queued, so the replay must not report a repo-lock wait (review #1392 r9).
+  assertEquals(statusOf(raw, "o/r#1"), "running");
+  // Likewise a FINAL-released row's stray acquire is not a queued wait.
+  feature(raw, "o/r#9", "running", "p-9");
+  await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#9", mode: "shared", processKey: "p-9" });
+  await releaseRepoLock(data, engine, { repo: REPO, runKey: "o/r#9", processKey: "p-9" });
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#9", mode: "shared", processKey: "p-9" })).granted, false);
+  assertEquals(statusOf(raw, "o/r#9"), "running");
   // Another run is free to take the lock meanwhile.
   feature(raw, "o/r#2", "running", "p-2");
   assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#2", mode: "exclusive", processKey: "p-2", jobKey: "150" })).granted, true);

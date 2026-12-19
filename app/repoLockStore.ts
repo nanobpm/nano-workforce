@@ -593,7 +593,9 @@ export async function acquireRepoLock(
     const { rows } = await regrant(data, engine, input.repo, ts, tracked, input.runKey);
     const mine = rows.find((r) => r.run_key === input.runKey);
     const granted = mine?.state === "held";
-    if (!granted) {
+    // Only a genuinely QUEUED request is a repo-lock wait: a fenced replay that left the row PARKED (or a
+    // stray acquire on a final-RELEASED row) queued nothing, so it must not flip the run to waiting_lock.
+    if (mine?.state === "queued") {
       const guard = input.processKey ? ` AND "process_key" = ?` : "";
       await db.exec(
         `UPDATE "feature_runs" SET "status" = ?, "updated_at" = ? WHERE "feature_key" = ? AND "status" IN ('running', ?)${guard}`,
