@@ -114,12 +114,14 @@ export function filedBeforeMerge(createdAt: string | null | undefined, mergedAt:
 
 /** Has `parentRef` had a feature-run incarnation other than the one that produced `prKey`? A restart
  *  records the replaced run's PR in `followup_prior_runs`; the live `feature_runs` row names the newest
- *  run's PR (null before it opens one). Any key other than `prKey` means the branch was reused. */
+ *  run's PR (null before it opens one). Any key other than `prKey` means the branch was reused. A
+ *  restart of a run that never opened a PR leaves no prior-run row, so `feature_runs.restarts` (bumped on
+ *  every re-seed) is the PR-independent evidence. */
 export function parentHasOtherIncarnation(db: { all: (sql: string, params?: unknown[]) => unknown[] }, parentRef: string, prKey: string): boolean {
   const prior = db.all("SELECT 1 FROM followup_prior_runs WHERE feature_key = ? COLLATE NOCASE AND pr_key <> ? COLLATE NOCASE LIMIT 1", [parentRef, prKey]);
   if (prior.length > 0) return true;
   const live = db.all(
-    "SELECT 1 FROM feature_runs WHERE feature_key = ? COLLATE NOCASE AND (pr_key IS NULL OR pr_key = '' OR pr_key <> ? COLLATE NOCASE) LIMIT 1",
+    "SELECT 1 FROM feature_runs WHERE feature_key = ? COLLATE NOCASE AND (restarts > 0 OR pr_key IS NULL OR pr_key = '' OR pr_key <> ? COLLATE NOCASE) LIMIT 1",
     [parentRef, prKey],
   );
   return live.length > 0;
