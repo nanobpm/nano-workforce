@@ -3416,7 +3416,15 @@ export async function reconcileReviewTimeout(
   const { repo, number } = pr;
   // Snapshot the sampled wait identity now: the CAS below must compare against what THIS pass read.
   const armedKey = await readinessCorrelationKey(data, prKey);
-  if (opts.waitKey !== undefined && opts.waitKey !== armedKey) return none("superseded: a newer readiness wait is armed");
+  if (opts.waitKey !== undefined && opts.waitKey !== armedKey) {
+    // The key moved between the status read and the key read (#1593 review): the poller may have
+    // consumed THIS wait's review (status → converging, key cleared) — recognise that consumption
+    // instead of reporting superseded and escalating a review that was already acted on.
+    const cur = await prs(data).get(prKey);
+    if (cur && !superseded(cur.process_key) && cur.status === "converging" && (await readinessCorrelationKey(data, prKey)) === prKey)
+      return { reviewFound: true, reviewPending: false, detail: "review consumed by the poller during reconcile" };
+    return none("superseded: a newer readiness wait is armed");
+  }
   const sampled = { lastReviewId: pr.last_review_id ?? 0, processKey: pr.process_key, waitKey: opts.waitKey ?? armedKey };
   const deadlineMs = opts.deadlineMs ?? REVIEW_TIMEOUT_RECONCILE_DEADLINE_MS;
   const clock = opts.nowMs ?? Date.now;
