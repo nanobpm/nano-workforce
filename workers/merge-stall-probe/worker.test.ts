@@ -243,3 +243,16 @@ test("merge-stall-probe: a CLEAN head with a pending merge-group skew enters fix
   const again = (await handler({ ...job, jobKey: "12" }, app)) as Record<string, unknown>;
   assertEquals(again.mergeState, "ready");
 });
+
+test("loadMergeProtocolChecked: a MALFORMED descriptor is unreadable (null), never the default-on policy (PR #1457)", async () => {
+  _clearMergeProtocolCache();
+  const good = "```merge-protocol\n{\"closerLookAssessor\": false}\n```";
+  const ok = await loadMergeProtocolChecked("o/mal", "", (_r, p) => Promise.resolve(p === "AGENTS.md" ? good : null));
+  assertEquals(ok?.closerLookAssessor, false);
+  _clearMergeProtocolCache();
+  for (const bad of ["{ not json", "[1,2]", "42"]) {
+    const out = await loadMergeProtocolChecked("o/mal", "", (_r, p) => Promise.resolve(p === ".github/merge-protocol.json" ? bad : null));
+    assertEquals(out, null, bad);
+  }
+  _clearMergeProtocolCache();
+});

@@ -29,9 +29,23 @@ function memData(): { data: DataLayer; rows: any[]; edges: any[] } {
   // `pr_dependencies`: the projection only shows a row whose edge exists (#1134 review). Auto-derived
   // from each recorded `waits-on` row unless a test manages `edges` itself.
   const edges: any[] = [];
+  let rev = 1;
+  let fp: string | null = null;
   const data: any = {
     open: () => ({
-      async exec(_sql: string, p: any[]) {
+      // The durable projection revision (migration 208), bumped by every recorded mutation.
+      async query() {
+        return [{ rev, fp }];
+      },
+      async exec(sql: string, p: any[]) {
+        if (sql.startsWith("UPDATE overlap_projection_rev")) {
+          // stampOverlapProjection's CAS: [fp, expectedRev, expectedFp].
+          if (p[1] !== rev || p[2] !== fp) return { changed: 0 };
+          rev++;
+          fp = p[0];
+          return { changed: 1 };
+        }
+        rev++;
         const [pr_key, other_key, relation, files, created_at] = p;
         const r = rows.find((x) => x.pr_key === pr_key && x.other_key === other_key);
         if (r) Object.assign(r, { relation, files });
@@ -161,7 +175,7 @@ test("refreshOverlapBodies: drops a section whose ordering no longer exists", as
   const stale = renderOverlapSection("hello", [{ prKey: B.prKey, other: A.prKey, relation: "waits-on", files: ["x"] }]);
   const { io, written } = fakeIo({}, { 2: stale });
   await refreshOverlapBodies(data, [B.prKey], "", io);
-  assertEquals(written[2], "hello");
+  assertEquals(stripRev(written[2]), "hello");
 });
 
 test("detectPrOverlaps: no shared files → nothing recorded, no dependency", async () => {
@@ -451,7 +465,7 @@ test("refreshOverlapBodies: a stale refresh cannot overwrite a later corrected b
   await new Promise((r) => setTimeout(r, 5));
   releaseFirst();
   await Promise.all([stale, corrected]);
-  assertEquals(body, "hello");
+  assertEquals(stripRev(body), "hello");
 });
 
 test("refreshOverlapBodies: a failed refresh retries with backoff, then a success clears the released wait (#1279 review)", async () => {
@@ -470,9 +484,9 @@ test("refreshOverlapBodies: a failed refresh retries with backoff, then a succes
     updateBody: async (_r: string, _n: number | string, b: string) => written.push(b),
   };
   const ok = await refreshOverlapBodies(data, [B.prKey], "", io, 50, { attempts: 3, baseDelayMs: 1 });
-  assertEquals(calls, 3);
+  assertEquals(calls, 4, "three reads (two failed) + the CAS re-read before the write");
   assertEquals(ok, [B.prKey]);
-  assertEquals(written, ["hello"]);
+  assertEquals(written.map(stripRev), ["hello"]);
   assertEquals(staleOverlapBodies().has(B.prKey), false);
 });
 
@@ -489,7 +503,7 @@ test("refreshOverlapBodies: exhausted retries mark the PR stale; a later success
   const written: string[] = [];
   const good = { fetchBody: async () => shown, updateBody: async (_r: string, _n: number | string, b: string) => written.push(b) };
   assertEquals(await refreshOverlapBodies(data, [B.prKey], "", good, 50, { attempts: 2, baseDelayMs: 1 }), [B.prKey]);
-  assertEquals(written, ["hello"]);
+  assertEquals(written.map(stripRev), ["hello"]);
   assertEquals(staleOverlapBodies().has(B.prKey), false);
 });
 
@@ -504,7 +518,12 @@ test("retryStaleOverlapBodies: the poller retries a stale body with no remaining
   const written: string[] = [];
   const good = { fetchBody: async () => shown, updateBody: async (_r: string, _n: number | string, b: string) => written.push(b) };
   assertEquals(await retryStaleOverlapBodies(data, "", good, 50, { attempts: 1, baseDelayMs: 1 }), [B.prKey]);
-  assertEquals(written, ["hello"]);
+  assertEquals(written.map(stripRev), ["hello"]);
   assertEquals(staleOverlapBodies().has(B.prKey), false);
   assertEquals(await retryStaleOverlapBodies(data, "", good, 50, { attempts: 1, baseDelayMs: 1 }), []);
 });
+
+/** Strip the overlap revision marker (issue #1139) so body assertions compare the rendered content. */
+function stripRev(body: string | undefined): string {
+  return (body ?? "").replace(/\n*<!-- nwf-overlap:rev \d+ -->/g, "");
+}

@@ -119,6 +119,7 @@
           <nano:extend name="probeTimeout" type="string" optional="true" />
           <nano:extend name="agentSlaTimeout" type="string" optional="true" />
           <nano:extend name="exclusive" type="boolean" optional="true" />
+          <nano:extend name="autoAcceptAfterRounds" type="integer" optional="true" />
         </nano:shape>
       </nano:shapes>
     </bpmn:extensionElements>

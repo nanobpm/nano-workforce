@@ -315,18 +315,32 @@ export async function loadMergeProtocolChecked(
   if (hit && Date.now() - hit.at < CACHE_TTL_MS) return hit.protocol;
 
   let protocol = DEFAULT_MERGE_PROTOCOL;
+  // A descriptor that EXISTS but is not a JSON object (malformed / unparseable) is UNREADABLE (PR #1457
+  // review): degrading it to the default would silently re-enable every default-on policy (e.g. the
+  // closer-look assessor) the author may have tried to turn off. Return null — never the cached or
+  // default policy — so callers fail closed until the descriptor is fixed.
+  let malformed = false;
+  const parse = (text: string): MergeProtocol => {
+    const raw = parseJsonLoose(text);
+    if (raw === null || typeof raw !== "object" || Array.isArray(raw)) malformed = true;
+    return parseMergeProtocol(raw);
+  };
   try {
     const agents = await fetchFile(repo, "AGENTS.md", token, opts);
     const block = agents ? extractProtocolBlock(agents) : null;
     if (block !== null) {
-      protocol = parseMergeProtocol(parseJsonLoose(block));
+      protocol = parse(block);
     } else {
       const json = await fetchFile(repo, ".github/merge-protocol.json", token, opts);
-      if (json !== null) protocol = parseMergeProtocol(parseJsonLoose(json));
+      if (json !== null) protocol = parse(json);
     }
   } catch {
     // Unreadable: keep the last good policy (don't refresh its timestamp, so the next call retries).
     return hit ? hit.protocol : null;
+  }
+  if (malformed) {
+    cache.delete(repo);
+    return null;
   }
 
   cache.set(repo, { at: Date.now(), protocol });
@@ -344,20 +358,46 @@ export async function loadMergeProtocolStrict(
   token: string,
   fetchFile: (repo: string, path: string, token: string) => Promise<string | null> = fetchRepoFileStrict,
 ): Promise<MergeProtocol | null> {
+  const out = await loadMergeProtocolOutcome(repo, token, fetchFile);
+  return out.kind === "ok" ? out.protocol : null;
+}
+
+/** The outcome of a STRICT descriptor read (issue #1139): `absent` — confirmed no descriptor (nothing
+ *  configured); `unreadable` — a permanent read failure or a malformed/unparseable descriptor (a caller
+ *  that authorises anything off it must FAIL CLOSED); `ok` — the parsed protocol. A TRANSIENT read
+ *  failure is rethrown so the caller can retry it (issue #1183). */
+export type MergeProtocolOutcome = { kind: "ok"; protocol: MergeProtocol } | { kind: "absent" }
+  // `loose` is set when the descriptor IS a readable JSON object that merely fails the strict
+  // auto-accept rules (e.g. no requiredChecks): auto-accept still fails closed, but a non-safety
+  // setting such as the closer-look assessor toggle can be read from it (PR #1457 review).
+  | { kind: "unreadable"; loose?: MergeProtocol };
+
+export async function loadMergeProtocolOutcome(
+  repo: string,
+  token: string,
+  fetchFile: (repo: string, path: string, token: string) => Promise<string | null> = fetchRepoFileStrict,
+): Promise<MergeProtocolOutcome> {
+  const parsed = (raw: string): MergeProtocolOutcome => {
+    const json = parseJsonLoose(raw);
+    const p = parseMergeProtocolStrict(json);
+    if (p !== null) return { kind: "ok", protocol: p };
+    const isObject = json !== null && typeof json === "object" && !Array.isArray(json);
+    return isObject ? { kind: "unreadable", loose: parseMergeProtocol(json) } : { kind: "unreadable" };
+  };
   try {
     // `fetchFile` returns null ONLY for a confirmed-absent file and throws on any read failure. A
     // failed AGENTS.md read must NOT fall through to the weaker `.github/merge-protocol.json`: the
     // fallback is consulted only when AGENTS.md is confirmed missing or read without a protocol block.
     const agents = await fetchFile(repo, "AGENTS.md", token);
     const block = agents ? extractProtocolBlock(agents) : null;
-    if (block !== null) return parseMergeProtocolStrict(parseJsonLoose(block));
+    if (block !== null) return parsed(block);
     const json = await fetchFile(repo, ".github/merge-protocol.json", token);
-    return json !== null ? parseMergeProtocolStrict(parseJsonLoose(json)) : null;
+    return json !== null ? parsed(json) : { kind: "absent" };
   } catch (err) {
     // A TRANSIENT read failure (rate limit / 5xx / network) is rethrown so the caller can retry it
-    // (issue #1183); only a permanent failure degrades to the fail-closed null.
+    // (issue #1183); only a permanent failure degrades to the fail-closed `unreadable`.
     if (classifyGithubError(err).transient) throw err;
-    return null;
+    return { kind: "unreadable" };
   }
 }
 
