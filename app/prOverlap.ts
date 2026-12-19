@@ -311,8 +311,9 @@ export function planOverlaps(
     // when its different files merge cleanly (#1293 review) — that is what the area is declared for.
     // Automatic ordering is opt-in per repo (issue #1496): when off, or when the pair shares fewer
     // files than the repo's threshold, the overlap is shown but adds no edge.
-    // A declared area (#1293) is itself an explicit opt-in to serialise, so it orders regardless.
-    const ordered = files.some(isAreaUnit) || (opts.serialize === true && files.length >= (opts.minSharedFiles ?? 1));
+    // A declared area (#1293) orders regardless of the shared-file threshold, but still only when the
+    // repo opts in: with `serialize` off no overlap adds an edge (issue #1496).
+    const ordered = opts.serialize === true && (files.some(isAreaUnit) || files.length >= (opts.minSharedFiles ?? 1));
     if (!ordered || (!files.some(isAreaUnit) && opts.cleanPairs?.has(overlapPairKey(self.prKey, o.prKey)))) {
       out.push({ prKey: self.prKey, other: o.prKey, relation: "informational", files });
       out.push({ prKey: o.prKey, other: self.prKey, relation: "informational", files });
