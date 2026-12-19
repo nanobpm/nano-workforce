@@ -24,6 +24,7 @@ import { readFileSync } from "node:fs";
 import type { DataLayer, EngineClient, GatewayDataSource } from "@nanobpm/urban";
 import { invalidateAdjudication, invalidateAdjudicationByCompletion } from "./adjudications.ts";
 import { CONFORMANCE_ESCALATION_ELEMENT } from "./conformance.ts";
+import { ISSUE_OPEN_AFTER_DELIVERY_ELEMENT } from "./deliveredIssue.ts";
 import { DELIVERY_HUMAN_ELEMENT, ESCALATION_FORM, GENERIC_HUMAN_FORM, isDeliveryEscalationTwin, isDeliveryHumanElement, isDeliveryQueueEscalationTwin, isDeliveryWaitEscalationTwin } from "./deliveryHuman.ts";
 import { FOLLOWUP_REVIEW_ELEMENT, FOLLOWUP_REVIEW_FORM, normalizeFollowUpReviewCompletion } from "./followUps.ts";
 import { FRICTION_SUMMARY_ELEMENT, FRICTION_SUMMARY_FORM } from "./friction.ts";
@@ -159,6 +160,8 @@ export const HUMAN_COMPLETABLE_ELEMENTS: ReadonlySet<string> = new Set([
   ISSUE_LABELLING_REVIEW_ELEMENT,
   // Human-only (issue #1259): whether to spend a run on a deferred follow-up is the operator's call.
   FOLLOWUP_REVIEW_ELEMENT,
+  // Human-only (issue #1511): closing an issue, or naming its remaining scope, is an operator call.
+  ISSUE_OPEN_AFTER_DELIVERY_ELEMENT,
 ]);
 
 /** Each escalation `elementId` → the `.form` whose contract governs its completion variables (the
@@ -182,6 +185,7 @@ const ESCALATION_FORM_BY_ELEMENT: Readonly<Record<string, string>> = {
   [TRIAGE_REVIEW_ELEMENT]: TRIAGE_REVIEW_FORM,
   [ISSUE_LABELLING_REVIEW_ELEMENT]: "issue-labelling-review",
   [FOLLOWUP_REVIEW_ELEMENT]: FOLLOWUP_REVIEW_FORM,
+  [ISSUE_OPEN_AFTER_DELIVERY_ELEMENT]: "issue-open-after-delivery",
   // NOTE: the delivery-graph `human` node (`DELIVERY_HUMAN_ELEMENT`, ADR 0005 S3) is intentionally
   // ABSENT here. Unlike the fixed-form escalations above, ONE `delivery-human-task` element is DESIGNED
   // to render DIFFERENT forms per node (explicit → category → generic → agent-router, `app/deliveryHuman.ts`

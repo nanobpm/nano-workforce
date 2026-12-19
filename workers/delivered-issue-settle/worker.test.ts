@@ -1,0 +1,118 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import type { Rest } from "../../app/deliveryPrecheck.ts";
+import { isRetryableSettleError, runDeliveredIssueSettle } from "./worker.ts";
+
+function fakeRest(): { rest: Rest; calls: string[] } {
+  const calls: string[] = [];
+  const rest: Rest = async (method, path, body) => {
+    calls.push(`${method} ${path.split("?")[0]}${body ? ` ${JSON.stringify(body)}` : ""}`);
+    return method === "GET" ? [] : {};
+  };
+  return { rest, calls };
+}
+
+const base = { repo: "o/r", issueNumber: 7, deliveredPrs: "https://github.com/o/r/pull/9" };
+
+test("settle: classifier judged complete → issue closed with a comment linking the PRs", async () => {
+  const { rest, calls } = fakeRest();
+  const questions: string[] = [];
+  const out = await runDeliveredIssueSettle({ rest, recordQuestion: async (q) => void questions.push(q), stillOwns: async () => true }, { ...base, issueDeliveryComplete: true, issueDeliveryReason: "done" });
+  assert.deepEqual(out, { issueSettled: true });
+  assert.ok(calls.some((c) => c.startsWith("POST repos/o/r/issues/7/comments") && c.includes("pull/9")));
+  assert.ok(calls.includes('PATCH repos/o/r/issues/7 {"state":"closed","state_reason":"completed"}'));
+  assert.deepEqual(questions, []);
+});
+
+test("settle: not judged complete → one escalation question on the run, issue untouched", async () => {
+  const { rest, calls } = fakeRest();
+  const questions: string[] = [];
+  const out = await runDeliveredIssueSettle({ rest, recordQuestion: async (q) => void questions.push(q), stillOwns: async () => true }, { ...base, issueDeliveryComplete: false });
+  assert.deepEqual(out, { issueSettled: false });
+  assert.deepEqual(calls, []);
+  assert.deepEqual(questions, ["Issue o/r#7 is still open after its run delivered PRs https://github.com/o/r/pull/9; close it or name the remaining scope."]);
+});
+
+test("settle: operator names the remaining scope → noted on the issue, kept open", async () => {
+  const { rest, calls } = fakeRest();
+  const out = await runDeliveredIssueSettle({ rest, recordQuestion: async () => {}, stillOwns: async () => true }, { ...base, issueDeliveryComplete: false, issueOpenResolution: "remaining", issueOpenNote: "the docs page" });
+  assert.deepEqual(out, { issueSettled: true });
+  assert.ok(calls.some((c) => c.startsWith("POST") && c.includes("the docs page")));
+  assert.ok(!calls.some((c) => c.startsWith("PATCH")));
+});
+
+test("settle: operator says close → closed even though the classifier said incomplete", async () => {
+  const { rest, calls } = fakeRest();
+  const out = await runDeliveredIssueSettle({ rest, recordQuestion: async () => {}, stillOwns: async () => true }, { ...base, issueDeliveryComplete: false, issueOpenResolution: "close" });
+  assert.deepEqual(out, { issueSettled: true });
+  assert.ok(calls.some((c) => c.startsWith("PATCH")));
+});
+
+test("settle: a superseded incarnation never auto-closes or escalates (the successor run owns the issue)", async () => {
+  for (const v of [{ issueDeliveryComplete: true }, { issueDeliveryComplete: false }]) {
+    const { rest, calls } = fakeRest();
+    const questions: string[] = [];
+    const out = await runDeliveredIssueSettle({ rest, recordQuestion: async (q) => void questions.push(q), stillOwns: async () => false }, { ...base, ...v });
+    assert.deepEqual(out, { issueSettled: true });
+    assert.deepEqual(calls, []);
+    assert.deepEqual(questions, []);
+  }
+});
+
+test("settle: an operator answer is honoured even after the incarnation was superseded", async () => {
+  const { rest, calls } = fakeRest();
+  await runDeliveredIssueSettle({ rest, recordQuestion: async () => {}, stillOwns: async () => false }, { ...base, issueOpenResolution: "close" });
+  assert.ok(calls.some((c) => c.startsWith("PATCH")));
+});
+
+test("#1511 a lost GitHub transport during settlement (read, comment, close) is retryable, never parked on a human", async () => {
+  const { DeliveredIssueUnreadableError } = await import("../../app/deliveredIssue.ts");
+  const variants: Array<[string, Rest]> = [
+    ["comment read", async () => null],
+    ["comment post", async (method) => (method === "GET" ? [] : null)],
+    ["close", async (method) => (method === "GET" ? [] : method === "POST" ? { id: 1 } : null)],
+  ];
+  for (const [name, rest] of variants) {
+    const questions: string[] = [];
+    const err = await runDeliveredIssueSettle({ rest, recordQuestion: async (q) => void questions.push(q), stillOwns: async () => true }, { repo: "o/r", issueNumber: 7, deliveredPrs: "https://github.com/o/r/pull/1", issueDeliveryComplete: true, issueDeliveryReason: "done" }).then(
+      () => null,
+      (e: unknown) => e,
+    );
+    assert.ok(err instanceof DeliveredIssueUnreadableError, `${name}: expected an unreadable error, got ${String(err)}`);
+    assert.equal(isRetryableSettleError(err), true, name);
+    assert.deepEqual(questions, [], name);
+  }
+  assert.equal(isRetryableSettleError(new Error("403 forbidden")), false);
+});
+
+test("settle: the ownership check and the GitHub writes run INSIDE the feature launch lock", async () => {
+  const { rest, calls } = fakeRest();
+  const trace: string[] = [];
+  let inside = false;
+  const serialize = async <T>(fn: () => Promise<T>): Promise<T> => {
+    inside = true;
+    try {
+      return await fn();
+    } finally {
+      inside = false;
+    }
+  };
+  const out = await runDeliveredIssueSettle(
+    {
+      rest: async (m, p, b) => {
+        trace.push(`${m}:${inside}`);
+        return rest(m, p, b);
+      },
+      recordQuestion: async () => {},
+      stillOwns: async () => {
+        trace.push(`owns:${inside}`);
+        return true;
+      },
+      serialize,
+    },
+    { ...base, issueDeliveryComplete: true },
+  );
+  assert.deepEqual(out, { issueSettled: true });
+  assert.ok(calls.length > 0);
+  assert.ok(trace.every((t) => t.endsWith(":true")), trace.join(","));
+});

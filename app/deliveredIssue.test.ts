@@ -1,0 +1,344 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import {
+  checkDeliveredIssue,
+  claimIssueSettle,
+  settleRunStillOwns,
+  installIssueSettle,
+  issueSettleSubjects,
+  listUnsettledMergedRuns,
+  DeliveredIssueUnreadableError,
+  settleEscalationJobKey,
+  settleEscalationQuestion,
+  closeDeliveredIssue,
+  DELIVERED_ISSUE_CLOSE_MARKER,
+  decideSettle,
+  deliveredIssueEscalationRef,
+  deliveredIssueCloseBody,
+  noteRemainingScope,
+  gateTargetHandle,
+  gateTargetsFromProbeTargetVar,
+  gateTargetsFromProbeVar,
+  ISSUE_SETTLE_STALE_MS,
+  issueOpenAfterDeliveryQuestion,
+  type MergedRunRow,
+  pollDeliveredIssueSettle,
+  readinessTargetNote,
+  splitDeliveredPrs,
+  withReadinessTargetNotes,
+} from "./deliveredIssue.ts";
+import type { Rest } from "./deliveryPrecheck.ts";
+import { issueStateCommand } from "./readiness.ts";
+
+function fakeRest(routes: Record<string, unknown>): { rest: Rest; calls: string[] } {
+  const calls: string[] = [];
+  const rest: Rest = async (method, path, body) => {
+    calls.push(`${method} ${path.split("?")[0]}${body ? ` ${JSON.stringify(body)}` : ""}`);
+    const key = `${method} ${path.split("?")[0]}`;
+    if (!(key in routes)) throw new Error(`404 ${key}`);
+    return routes[key];
+  };
+  return { rest, calls };
+}
+
+test("check: open issue + every PR merged → open-after-delivery with the PR urls", async () => {
+  const { rest } = fakeRest({ "GET repos/o/r/issues/7": { state: "open" }, "GET repos/o/r/pulls/9": { merged: true, state: "closed", merged_at: "2026-01-01T00:00:00Z" } });
+  assert.deepEqual(await checkDeliveredIssue(rest, "o/r", 7, ["o/r#9"]), { state: "open-after-delivery", prUrls: ["https://github.com/o/r/pull/9"] });
+});
+
+test("check: closed issue, unmerged PR, or no PR → nothing to settle", async () => {
+  const closed = fakeRest({ "GET repos/o/r/issues/7": { state: "closed" }, "GET repos/o/r/pulls/9": { merged: true, state: "closed", merged_at: "2026-01-01T00:00:00Z" } });
+  assert.equal((await checkDeliveredIssue(closed.rest, "o/r", 7, ["o/r#9"])).state, "none");
+  const unmerged = fakeRest({ "GET repos/o/r/issues/7": { state: "open" }, "GET repos/o/r/pulls/9": { merged: false, merged_at: null, state: "open" } });
+  assert.equal((await checkDeliveredIssue(unmerged.rest, "o/r", 7, ["o/r#9"])).state, "none");
+  const none = fakeRest({});
+  assert.equal((await checkDeliveredIssue(none.rest, "o/r", 7, [])).state, "none");
+  assert.equal(none.calls.length, 0);
+});
+
+test("check: an object body with no recognised state is unreadable (fails closed, never 'none')", async () => {
+  const merged = { merged: true, state: "closed", merged_at: "2026-01-01T00:00:00Z" };
+  for (const issue of [{}, { state: "weird" }]) {
+    await assert.rejects(checkDeliveredIssue(fakeRest({ "GET repos/o/r/issues/7": issue, "GET repos/o/r/pulls/9": merged }).rest, "o/r", 7, ["o/r#9"]), DeliveredIssueUnreadableError);
+  }
+  for (const pull of [{}, { merged: false, merged_at: null }]) {
+    await assert.rejects(checkDeliveredIssue(fakeRest({ "GET repos/o/r/issues/7": { state: "open" }, "GET repos/o/r/pulls/9": pull }).rest, "o/r", 7, ["o/r#9"]), DeliveredIssueUnreadableError);
+  }
+});
+
+test("check: a GitHub read error propagates (the job retries, never silently skips)", async () => {
+  await assert.rejects(checkDeliveredIssue(fakeRest({}).rest, "o/r", 7, ["o/r#9"]), /404/);
+});
+
+test("close: posts the evidence comment linking the PRs, then closes as completed", async () => {
+  const { rest, calls } = fakeRest({ "GET repos/o/r/issues/7/comments": [], "POST repos/o/r/issues/7/comments": { id: 1 }, "PATCH repos/o/r/issues/7": { state: "closed" } });
+  await closeDeliveredIssue(rest, "o/r", 7, ["https://github.com/o/r/pull/9"], "all criteria shipped", "classifier");
+  assert.equal(calls.length, 3);
+  assert.match(calls[1], /POST repos\/o\/r\/issues\/7\/comments .*pull\/9.*all criteria shipped/);
+  assert.equal(calls[2], 'PATCH repos/o/r/issues/7 {"state":"closed","state_reason":"completed"}');
+});
+
+test("close: a retried job never posts the evidence comment twice", async () => {
+  const body = deliveredIssueCloseBody(["https://github.com/o/r/pull/9"], null, "operator");
+  const { rest, calls } = fakeRest({ "GET repos/o/r/issues/7/comments": [{ body }], "PATCH repos/o/r/issues/7": {} });
+  await closeDeliveredIssue(rest, "o/r", 7, ["https://github.com/o/r/pull/9"], null, "operator");
+  assert.ok(!calls.some((c) => c.startsWith("POST")));
+});
+
+test("close: a LATER delivery (issue reopened, new PR) still records its own evidence", async () => {
+  const old = deliveredIssueCloseBody(["https://github.com/o/r/pull/9"], null, "classifier");
+  const { rest, calls } = fakeRest({ "GET repos/o/r/issues/7/comments": [{ body: old }], "POST repos/o/r/issues/7/comments": { id: 2 }, "PATCH repos/o/r/issues/7": {} });
+  await closeDeliveredIssue(rest, "o/r", 7, ["https://github.com/o/r/pull/12"], null, "classifier");
+  assert.ok(calls.some((c) => c.startsWith("POST") && c.includes("pull/12")));
+  assert.ok(old.includes(DELIVERED_ISSUE_CLOSE_MARKER));
+});
+
+test("check: an unreadable issue or PR response is retryable, never 'nothing to settle'", async () => {
+  const nullIssue = fakeRest({ "GET repos/o/r/issues/7": null, "GET repos/o/r/pulls/9": { merged: true, state: "closed", merged_at: "2026-01-01T00:00:00Z" } });
+  await assert.rejects(checkDeliveredIssue(nullIssue.rest, "o/r", 7, ["o/r#9"]), DeliveredIssueUnreadableError);
+  const nullPr = fakeRest({ "GET repos/o/r/issues/7": { state: "open" }, "GET repos/o/r/pulls/9": null });
+  await assert.rejects(checkDeliveredIssue(nullPr.rest, "o/r", 7, ["o/r#9"]), DeliveredIssueUnreadableError);
+});
+
+test("check: a contradictory merge read (merged:false + merged_at, merged:true while open) retries, never settles", async () => {
+  for (const pull of [
+    { merged: false, merged_at: "2026-01-01T00:00:00Z", state: "closed" },
+    { merged: true, merged_at: "2026-01-01T00:00:00Z", state: "open" },
+    { merged: true, merged_at: null, state: "closed" },
+  ]) {
+    const { rest } = fakeRest({ "GET repos/o/r/issues/7": { state: "open" }, "GET repos/o/r/pulls/9": pull });
+    await assert.rejects(checkDeliveredIssue(rest, "o/r", 7, ["o/r#9"]), DeliveredIssueUnreadableError, JSON.stringify(pull));
+  }
+});
+
+test("close/remaining: an unreadable comments page throws instead of posting a possible duplicate", async () => {
+  const { rest, calls } = fakeRest({ "GET repos/o/r/issues/7/comments": null });
+  await assert.rejects(closeDeliveredIssue(rest, "o/r", 7, ["u"], null, "classifier"), /unreadable/);
+  await assert.rejects(noteRemainingScope(rest, "o/r", 7, ["u"], "docs"), /unreadable/);
+  assert.ok(!calls.some((c) => c.startsWith("POST")));
+});
+
+test("settle question: read by settlement instance, never a successor's newer escalation", () => {
+  const rows = [
+    { id: 1, job_key: settleEscalationJobKey("900", "j1"), question: "mine" },
+    { id: 2, job_key: "j-successor", question: "successor's question" },
+    { id: 3, job_key: settleEscalationJobKey("901", "j2"), question: "other settle" },
+  ];
+  assert.equal(settleEscalationQuestion(rows, "900"), "mine");
+  assert.equal(settleEscalationQuestion(rows, "902"), null);
+});
+
+test("decideSettle: operator answer wins; classifier complete closes; else escalate", () => {
+  assert.deepEqual(decideSettle({ complete: true }), { kind: "close", by: "classifier" });
+  assert.deepEqual(decideSettle({ complete: false }), { kind: "escalate" });
+  assert.deepEqual(decideSettle({}), { kind: "escalate" });
+  assert.deepEqual(decideSettle({ complete: false, resolution: "close" }), { kind: "close", by: "operator" });
+  assert.deepEqual(decideSettle({ resolution: "remaining", note: " docs page " }), { kind: "remaining", note: "docs page" });
+  assert.deepEqual(decideSettle({ resolution: "remaining", note: "  " }), { kind: "escalate" });
+});
+
+test("escalation question names the issue and the PRs", () => {
+  assert.equal(
+    issueOpenAfterDeliveryQuestion("o/r#7", ["https://github.com/o/r/pull/9", "https://github.com/o/r/pull/10"]),
+    "Issue o/r#7 is still open after its run delivered PRs https://github.com/o/r/pull/9, https://github.com/o/r/pull/10; close it or name the remaining scope.",
+  );
+  assert.deepEqual(splitDeliveredPrs("a\n\n b \n"), ["a", "b"]);
+});
+
+test("gate wording: a target with no live run is unsatisfiable until someone acts", () => {
+  const note = readinessTargetNote({ handle: "o/r#7", liveRun: false });
+  assert.match(note ?? "", /o\/r#7 has no live run of its own, so unless a run on one of its sub-issues closes it this gate is unsatisfiable until someone acts/);
+  assert.equal(readinessTargetNote({ handle: "o/r#7", liveRun: true }), null);
+});
+
+test("gate wording: links the target run's open issue-open-after-delivery escalation", () => {
+  const note = readinessTargetNote({ handle: "o/r#7", liveRun: false, openEscalation: { userTaskKey: "555" } });
+  assert.match(note ?? "", /still open after its run delivered.*task 555/);
+  assert.equal(withReadinessTargetNotes("base", [null]), "base");
+  assert.equal(withReadinessTargetNotes("base", ["a", null, "b"]), "base\n\na\n\nb");
+});
+
+test("gate wording: a readiness-gate escalation links the target's open issue-open-after-delivery task URL", () => {
+  const [handle] = gateTargetsFromProbeVar({ value: JSON.stringify({ kind: "issue", target: "o/r#7" }) });
+  const ref = deliveredIssueEscalationRef("555", "https://example.com/");
+  assert.equal(ref.url, "https://example.com/app/pages/tasks");
+  const q = withReadinessTargetNotes("Readiness gate timed out.", [readinessTargetNote({ handle: handle ?? "", liveRun: true, openEscalation: ref })]);
+  assert.ok(q.includes("task 555 (https://example.com/app/pages/tasks)"), q);
+});
+
+test("gate wording: a delivery-graph wait escalation links the target's open issue-open-after-delivery task URL", () => {
+  const [handle] = gateTargetsFromProbeTargetVar({ value: JSON.stringify("https://github.com/o/r/issues/7") });
+  const ref = deliveredIssueEscalationRef("777", "https://example.com");
+  const q = withReadinessTargetNotes("Delivery wait timed out.", [readinessTargetNote({ handle: handle ?? "", liveRun: false, openEscalation: ref })]);
+  assert.ok(q.includes("Target o/r#7 is still open") && q.includes("task 777 (https://example.com/app/pages/tasks)"), q);
+});
+
+test("gate targets: the task's OWN scoped probe — legacy issue-state command and native issue probes", () => {
+  assert.deepEqual(gateTargetsFromProbeVar({ value: JSON.stringify({ kind: "command", target: issueStateCommand("o/r", 7) }) }), ["o/r#7"]);
+  assert.deepEqual(gateTargetsFromProbeVar({ value: JSON.stringify({ kind: "issue", target: "o/r#7" }) }), ["o/r#7"]);
+  assert.deepEqual(gateTargetsFromProbeVar({ value: JSON.stringify({ kind: "issue", target: "https://github.com/o/r/issues/7" }) }), ["o/r#7"]);
+  assert.deepEqual(gateTargetsFromProbeVar({ value: JSON.stringify({ kind: "http", target: "https://example.com" }) }), []);
+  assert.deepEqual(gateTargetsFromProbeVar({ value: "nope" }), []);
+  assert.deepEqual(gateTargetsFromProbeVar({ value: "{}", isTruncated: true }), []);
+  assert.deepEqual(gateTargetsFromProbeVar(undefined), []);
+  assert.equal(gateTargetHandle({ kind: "issue", target: "https://github.com/o/r/pull/7" }), null, "a PR URL is not an issue target");
+});
+
+test("gate targets: a delivery-graph wait's structured probeTarget, not its prompt prose", () => {
+  assert.deepEqual(gateTargetsFromProbeTargetVar({ value: JSON.stringify("o/r#7") }), ["o/r#7"]);
+  assert.deepEqual(gateTargetsFromProbeTargetVar({ value: JSON.stringify("https://github.com/o/r/issues/7") }), ["o/r#7"]);
+  assert.deepEqual(gateTargetsFromProbeTargetVar({ value: JSON.stringify(issueStateCommand("o/r", 7)) }), ["o/r#7"]);
+  assert.deepEqual(gateTargetsFromProbeTargetVar({ value: JSON.stringify("https://example.com/x") }), []);
+  assert.deepEqual(gateTargetsFromProbeTargetVar({ value: "null" }), []);
+});
+
+test("close: the settlement marker is found past the first 100 comments (paginated, no duplicate post)", async () => {
+  const calls: string[] = [];
+  const rest: Rest = async (method, path) => {
+    calls.push(`${method} ${path}`);
+    if (method !== "GET") return {};
+    const page = Number(new URL(`https://x/${path}`).searchParams.get("page"));
+    if (page === 1) return Array.from({ length: 100 }, () => ({ body: "noise" }));
+    return [{ body: deliveredIssueCloseBody(["u"], null, "classifier") }];
+  };
+  await closeDeliveredIssue(rest, "o/r", 7, ["u"], null, "classifier");
+  assert.ok(!calls.some((c) => c.startsWith("POST")), "marker on page 2 → no duplicate comment");
+  assert.ok(calls.some((c) => c.includes("page=2")));
+});
+
+const passDeps = (over: Partial<Parameters<typeof pollDeliveredIssueSettle>[0]>, log: string[]) => ({
+  listMerged: async () => [],
+  claim: async (r: MergedRunRow, t: string) => (log.push(`claim ${r.feature_key} ${t}`), true),
+  adopt: async () => null,
+  start: async () => "900",
+  install: async (r: MergedRunRow, t: string, k: string) => void log.push(`install ${r.feature_key} ${t} ${k}`),
+  newToken: () => "tok",
+  agentSlaTimeout: "PT1H",
+  ...over,
+});
+
+test("poll pass: starts one settle instance per unstarted merged run, and un-claims when nothing was created", async () => {
+  const rows: MergedRunRow[] = [
+    { feature_key: "o/r#1", repo: "o/r", issue_number: 1, pr_key: "o/r#11", process_key: "p1" },
+    { feature_key: "o/r#3", repo: "o/r", issue_number: 3, pr_key: null, process_key: "p3" },
+    { feature_key: "o/r#4", repo: "o/r", issue_number: 4, pr_key: "o/r#14", process_key: "p4" },
+  ];
+  const log: string[] = [];
+  const started = await pollDeliveredIssueSettle(
+    passDeps(
+      {
+        listMerged: async () => rows,
+        start: async (v) => {
+          if (v.featureKey === "o/r#4") throw new Error("engine down");
+          assert.equal(v.issue, "o/r#1");
+          assert.equal(v.prKey, "o/r#11");
+          assert.equal(v.runProcessKey, "p1", "the originating incarnation rides into the settle");
+          assert.equal(v.settleClaim, "tok", "the claim token rides in so an interrupted start can be adopted");
+          return "900";
+        },
+      },
+      log,
+    ),
+  );
+  assert.deepEqual(started, ["o/r#1"]);
+  assert.deepEqual(log, ["claim o/r#1 tok", "install o/r#1 tok 900", "claim o/r#4 tok"], "a rejected start keeps its claim (stale recovery adopts any instance it created)");
+});
+
+test("poll pass: a failed install after a successful start KEEPS the claim (no duplicate settlement)", async () => {
+  const log: string[] = [];
+  await pollDeliveredIssueSettle(
+    passDeps(
+      {
+        listMerged: async () => [{ feature_key: "o/r#1", repo: "o/r", issue_number: 1, pr_key: "o/r#11", process_key: "p1" }],
+        install: async () => {
+          throw new Error("db busy");
+        },
+      },
+      log,
+    ),
+  );
+  assert.deepEqual(log, ["claim o/r#1 tok"], "never released once the instance exists");
+});
+
+test("poll pass: a stale claim adopts the instance its token created, else re-claims, else waits when unknown", async () => {
+  const stale = { feature_key: "o/r#1", repo: "o/r", issue_number: 1, pr_key: "o/r#11", process_key: "p1", stale_claim: "starting:old" };
+  let log: string[] = [];
+  let starts = 0;
+  await pollDeliveredIssueSettle(passDeps({ listMerged: async () => [stale], adopt: async (t) => (t === "old" ? "777" : null), start: async () => (starts++, "1") }, log));
+  assert.deepEqual(log, ["install o/r#1 old 777"]);
+  assert.equal(starts, 0, "adopted, never re-created");
+  log = [];
+  await pollDeliveredIssueSettle(passDeps({ listMerged: async () => [stale], adopt: async () => null }, log));
+  assert.deepEqual(log, ["claim o/r#1 tok", "install o/r#1 tok 900"], "no instance → re-claim and start");
+  log = [];
+  await pollDeliveredIssueSettle(passDeps({ listMerged: async () => [stale], adopt: async () => undefined, start: async () => (starts++, "1") }, log));
+  assert.deepEqual(log, []);
+  assert.equal(starts, 0, "an unknown engine answer never re-creates");
+});
+
+test("poll pass: a lost claim CAS never starts an instance", async () => {
+  let starts = 0;
+  await pollDeliveredIssueSettle(
+    passDeps(
+      {
+        listMerged: async () => [{ feature_key: "o/r#1", repo: "o/r", issue_number: 1, pr_key: "o/r#11", process_key: "p1" }],
+        claim: async () => false,
+        start: async () => (starts++, "1"),
+      },
+      [],
+    ),
+  );
+  assert.equal(starts, 0);
+});
+
+test("store: merged incarnations are listed once, claimed once, installed, released on failure (real migrations)", async () => {
+  const { readdirSync } = await import("node:fs");
+  const { memDataFor } = await import("../test/worldDb.ts");
+  const files = readdirSync(new URL("../db/migrations/", import.meta.url))
+    .filter((f) => f.endsWith(".sql"))
+    .sort();
+  const { data, db } = memDataFor(files);
+  const ins = (k: string, status: string, pk: string) =>
+    db.prepare(`INSERT INTO feature_runs (feature_key, repo, issue_number, issue_url, base_branch, status, process_key, pr_key, created_at, updated_at) VALUES (?, 'o/r', 1, 'u', 'main', ?, ?, 'o/r#9', 't', 't')`).run(k, status, pk);
+  ins("o/r#1", "merged", "p1");
+  ins("o/r#2", "converging", "p2");
+  const listed = await listUnsettledMergedRuns(data);
+  assert.deepEqual(
+    listed.map((r) => r.feature_key),
+    ["o/r#1"],
+  );
+  const [run] = listed;
+  assert.equal(await claimIssueSettle(data, run, "t1"), true);
+  assert.equal(await claimIssueSettle(data, run, "t2"), false, "a second pass never double-claims");
+  assert.deepEqual(await listUnsettledMergedRuns(data), []);
+  assert.deepEqual([...(await issueSettleSubjects(data))], [], "a bare claim is not a subject link");
+  // An interrupted start: once the claim is stale it is listed again for recovery.
+  const later = Date.now() + ISSUE_SETTLE_STALE_MS + 60_000;
+  const [staleRun] = await listUnsettledMergedRuns(data, later);
+  assert.equal(staleRun?.stale_claim, "starting:t1");
+  assert.equal(await claimIssueSettle(data, staleRun, "t3"), true, "a stale claim is taken over by CAS");
+  assert.equal(await claimIssueSettle(data, staleRun, "t4"), false, "only one pass wins the takeover");
+  await installIssueSettle(data, run, "t1", "800");
+  assert.deepEqual([...(await issueSettleSubjects(data))], [], "a superseded claim token cannot install");
+  await installIssueSettle(data, run, "t3", "900");
+  assert.deepEqual([...(await issueSettleSubjects(data))], [["900", "o/r#1"]]);
+  assert.deepEqual(await listUnsettledMergedRuns(data, later), [], "an installed key is never stale");
+  // Ownership is fenced on the ledger row naming THIS settle instance (review: a retraction releases the
+  // row and a later genuine merge re-claims it for a new instance — the superseded one must bow out).
+  assert.equal(await settleRunStillOwns(data, "o/r#1", "p1", "900"), true);
+  assert.equal(await settleRunStillOwns(data, "o/r#1", "p1", "800"), false, "a superseded settle instance no longer owns");
+  // A replacement's pending claim window: the old instance must not pass on someone else's claim.
+  db.prepare(`UPDATE feature_issue_settles SET settle_key = 'starting:tnew' WHERE feature_key = 'o/r#1'`).run();
+  assert.equal(await settleRunStillOwns(data, "o/r#1", "p1", "900", "t3"), false, "a replacement's pending claim does not fence in the superseded instance");
+  assert.equal(await settleRunStillOwns(data, "o/r#1", "p1", "901", "tnew"), true, "the claim's own instance owns during its start window");
+  assert.equal(await settleRunStillOwns(data, "o/r#1", "p1", "901"), false, "no claim token: a pending claim never proves ownership");
+  db.prepare(`DELETE FROM feature_issue_settles WHERE feature_key = 'o/r#1'`).run();
+  assert.equal(await settleRunStillOwns(data, "o/r#1", "p1", "900"), false, "a released row retires the instance");
+  assert.equal(await settleRunStillOwns(data, "o/r#1", "p1"), true, "a legacy caller without an instance key keeps the run fence only");
+  // A re-dispatched incarnation (new process_key) that merges again earns its own settle.
+  db.prepare(`UPDATE feature_runs SET process_key = 'p1b' WHERE feature_key = 'o/r#1'`).run();
+  assert.deepEqual(
+    (await listUnsettledMergedRuns(data)).map((r) => r.process_key),
+    ["p1b"],
+  );
+});

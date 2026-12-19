@@ -1,0 +1,284 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0" xmlns:nano="https://nanobpm.io/schema/shapes/1.0" id="Definitions_nano_workforce_issue_delivery_settle" targetNamespace="http://nanobpm.io/nano-workforce">
+  <bpmn:process id="issue-delivery-settle" name="Settle an issue left open after its feature run delivered" isExecutable="true">
+    <bpmn:documentation>Issue #1511. Started by the poller once a single-issue feature run reconciles to merged. If the issue is still open, the scope classifier judges whether the merged PRs delivered its full scope: complete closes the issue with an evidence comment; otherwise the run raises one operator escalation (close it, or name the remaining scope).</bpmn:documentation>
+    <bpmn:extensionElements>
+      <nano:shapes>
+        <nano:shape id="IssueDeliverySettleStartIn" name="Issue-delivery settle — start input">
+          <nano:extend name="featureKey" type="string" />
+          <nano:extend name="repo" type="string" />
+          <nano:extend name="issue" type="string" />
+          <nano:extend name="issueNumber" type="integer" />
+          <nano:extend name="prKey" type="string" />
+          <nano:extend name="agentSlaTimeout" type="string" />
+          <nano:extend name="runProcessKey" type="string" />
+          <nano:extend name="settleClaim" type="string" />
+        </nano:shape>
+        <nano:shape id="DeliveredIssueCheckIn" name="Delivered-issue check — input">
+          <nano:extend name="featureKey" type="string" />
+          <nano:extend name="repo" type="string" />
+          <nano:extend name="issueNumber" type="integer" />
+          <nano:extend name="prKey" type="string" />
+        </nano:shape>
+        <nano:shape id="DeliveredIssueCheckOut" name="Delivered-issue check — output">
+          <nano:extend name="issueOpenAfterDelivery" type="boolean" />
+          <nano:extend name="deliveredPrs" type="string" />
+        </nano:shape>
+        <nano:shape id="IssueDeliveryClassifyIn" name="Issue-delivery classifier — input">
+          <nano:extend name="repo" type="string" />
+          <nano:extend name="issue" type="string" />
+          <nano:extend name="issueNumber" type="integer" />
+          <nano:extend name="deliveredPrs" type="string" />
+        </nano:shape>
+        <nano:shape id="IssueDeliveryClassifyOut" name="Issue-delivery classifier — output">
+          <nano:extend name="issueDeliveryComplete" type="boolean" />
+          <nano:extend name="issueDeliveryReason" type="string" optional="true" />
+        </nano:shape>
+        <nano:shape id="DeliveredIssueSettleIn" name="Delivered-issue settle — input">
+          <nano:extend name="featureKey" type="string" />
+          <nano:extend name="runProcessKey" type="string" optional="true" />
+          <nano:extend name="settleClaim" type="string" optional="true" />
+          <nano:extend name="repo" type="string" />
+          <nano:extend name="issueNumber" type="integer" />
+          <nano:extend name="deliveredPrs" type="string" optional="true" />
+          <nano:extend name="issueDeliveryComplete" type="boolean" optional="true" />
+          <nano:extend name="issueDeliveryReason" type="string" optional="true" />
+          <nano:extend name="issueOpenResolution" type="string" optional="true" />
+          <nano:extend name="issueOpenNote" type="string" optional="true" />
+        </nano:shape>
+        <nano:shape id="DeliveredIssueSettleOut" name="Delivered-issue settle — output">
+          <nano:extend name="issueSettled" type="boolean" />
+        </nano:shape>
+      </nano:shapes>
+    </bpmn:extensionElements>
+    <bpmn:startEvent id="Start" name="Feature run merged">
+      <bpmn:extensionElements>
+        <zeebe:properties>
+          <zeebe:property name="io.nanobpm.dataEnvelope.in" value="IssueDeliverySettleStartIn" />
+        </zeebe:properties>
+      </bpmn:extensionElements>
+      <bpmn:outgoing>s_toCheck</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:serviceTask id="delivered-issue-check" name="Issue still open after delivery?">
+      <bpmn:extensionElements>
+        <zeebe:taskDefinition type="pr.delivered-issue-check" />
+        <zeebe:properties>
+          <zeebe:property name="io.nanobpm.dataEnvelope.in" value="DeliveredIssueCheckIn" />
+          <zeebe:property name="io.nanobpm.dataEnvelope.out" value="DeliveredIssueCheckOut" />
+        </zeebe:properties>
+      </bpmn:extensionElements>
+      <bpmn:incoming>s_toCheck</bpmn:incoming>
+      <bpmn:outgoing>s_toOpenGw</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:exclusiveGateway id="gw-issue-open" name="issue open after delivery?" default="s_nothing">
+      <bpmn:incoming>s_toOpenGw</bpmn:incoming>
+      <bpmn:outgoing>s_nothing</bpmn:outgoing>
+      <bpmn:outgoing>s_open</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:serviceTask id="classify-issue-delivery" name="Delivery complete? (scope classifier)">
+      <bpmn:extensionElements>
+        <zeebe:taskDefinition type="senior:scope-classify" />
+        <zeebe:agentDefinition agentType="external" />
+        <zeebe:linkedResources>
+          <zeebe:linkedResource resourceId="prompts/issue-delivery-classify.md" bindingType="latest" resourceType="GenericScript" linkName="prompt" />
+        </zeebe:linkedResources>
+        <zeebe:properties>
+          <zeebe:property name="io.nanobpm.dataEnvelope.in" value="IssueDeliveryClassifyIn" />
+          <zeebe:property name="io.nanobpm.dataEnvelope.out" value="IssueDeliveryClassifyOut" />
+        </zeebe:properties>
+        <zeebe:ioMapping>
+          <zeebe:input source="=null" target="friction" />
+          <zeebe:input source="=featureKey" target="guardFeatureKey" />
+          <zeebe:input source="=repo" target="guardRepo" />
+          <zeebe:input source="=issue" target="guardIssue" />
+          <zeebe:input source="=issueNumber" target="guardIssueNumber" />
+          <zeebe:input source="=prKey" target="guardPrKey" />
+          <zeebe:input source="=deliveredPrs" target="guardDeliveredPrs" />
+          <zeebe:input source="=if is defined(runProcessKey) then runProcessKey else null" target="guardRunProcessKey" />
+          <zeebe:input source="=agentSlaTimeout" target="guardAgentSlaTimeout" />
+          <zeebe:output source="=guardFeatureKey" target="featureKey" />
+          <zeebe:output source="=guardRepo" target="repo" />
+          <zeebe:output source="=guardIssue" target="issue" />
+          <zeebe:output source="=guardIssueNumber" target="issueNumber" />
+          <zeebe:output source="=guardPrKey" target="prKey" />
+          <zeebe:output source="=guardDeliveredPrs" target="deliveredPrs" />
+          <zeebe:output source="=guardRunProcessKey" target="runProcessKey" />
+          <zeebe:output source="=guardAgentSlaTimeout" target="agentSlaTimeout" />
+          <zeebe:output source="=null" target="issueOpenResolution" />
+          <zeebe:output source="=null" target="issueOpenNote" />
+          <zeebe:output source="=if is defined(issueDeliveryComplete) then issueDeliveryComplete = true else false" target="issueDeliveryComplete" />
+          <zeebe:output source="=if is defined(issueDeliveryReason) then issueDeliveryReason else null" target="issueDeliveryReason" />
+        </zeebe:ioMapping>
+      </bpmn:extensionElements>
+      <bpmn:incoming>s_open</bpmn:incoming>
+      <bpmn:outgoing>s_classified</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:boundaryEvent id="be_classify_sla" name="Classifier SLA" attachedToRef="classify-issue-delivery">
+      <bpmn:outgoing>s_classifySla</bpmn:outgoing>
+      <bpmn:timerEventDefinition id="ted_classify_sla">
+        <bpmn:timeDuration xsi:type="bpmn:tFormalExpression">=agentSlaTimeout</bpmn:timeDuration>
+      </bpmn:timerEventDefinition>
+    </bpmn:boundaryEvent>
+    <bpmn:serviceTask id="delivered-issue-settle" name="Close the issue, or escalate">
+      <bpmn:extensionElements>
+        <zeebe:taskDefinition type="pr.delivered-issue-settle" />
+        <zeebe:properties>
+          <zeebe:property name="io.nanobpm.dataEnvelope.in" value="DeliveredIssueSettleIn" />
+          <zeebe:property name="io.nanobpm.dataEnvelope.out" value="DeliveredIssueSettleOut" />
+        </zeebe:properties>
+      </bpmn:extensionElements>
+      <bpmn:incoming>s_classified</bpmn:incoming>
+      <bpmn:incoming>s_classifySla</bpmn:incoming>
+      <bpmn:incoming>s_answered</bpmn:incoming>
+      <bpmn:outgoing>s_toSettledGw</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:exclusiveGateway id="gw-issue-settled" name="settled?" default="s_escalate">
+      <bpmn:incoming>s_toSettledGw</bpmn:incoming>
+      <bpmn:outgoing>s_settled</bpmn:outgoing>
+      <bpmn:outgoing>s_escalate</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:userTask id="issue-open-after-delivery" name="Issue still open after delivery (human)">
+      <bpmn:extensionElements>
+        <zeebe:formDefinition formId="issue-open-after-delivery" />
+        <zeebe:userTask />
+        <zeebe:assignmentDefinition candidateGroups="operators" assignee="=if (is defined(escalationAssignee) and escalationAssignee != null and trim(string(escalationAssignee)) != &#34;&#34;) then escalationAssignee else &#34;&#34;" />
+        <zeebe:ioMapping>
+          <zeebe:output source="=if (is defined(resolution)) then resolution else null" target="issueOpenResolution" />
+          <zeebe:output source="=if (is defined(note)) then note else null" target="issueOpenNote" />
+          <zeebe:output source="=null" target="resolution" />
+          <zeebe:output source="=null" target="note" />
+        </zeebe:ioMapping>
+      </bpmn:extensionElements>
+      <bpmn:incoming>s_escalate</bpmn:incoming>
+      <bpmn:outgoing>s_answered</bpmn:outgoing>
+    </bpmn:userTask>
+    <bpmn:endEvent id="End" name="Settled">
+      <bpmn:incoming>s_nothing</bpmn:incoming>
+      <bpmn:incoming>s_settled</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:sequenceFlow id="s_toCheck" sourceRef="Start" targetRef="delivered-issue-check" />
+    <bpmn:sequenceFlow id="s_toOpenGw" sourceRef="delivered-issue-check" targetRef="gw-issue-open" />
+    <bpmn:sequenceFlow id="s_nothing" name="nothing to settle" sourceRef="gw-issue-open" targetRef="End" />
+    <bpmn:sequenceFlow id="s_open" name="open after delivery" sourceRef="gw-issue-open" targetRef="classify-issue-delivery">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=issueOpenAfterDelivery = true</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="s_classified" sourceRef="classify-issue-delivery" targetRef="delivered-issue-settle" />
+    <bpmn:sequenceFlow id="s_classifySla" name="classifier timed out" sourceRef="be_classify_sla" targetRef="delivered-issue-settle" />
+    <bpmn:sequenceFlow id="s_toSettledGw" sourceRef="delivered-issue-settle" targetRef="gw-issue-settled" />
+    <bpmn:sequenceFlow id="s_settled" name="settled" sourceRef="gw-issue-settled" targetRef="End">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=issueSettled = true</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="s_escalate" name="escalate" sourceRef="gw-issue-settled" targetRef="issue-open-after-delivery" />
+    <bpmn:sequenceFlow id="s_answered" sourceRef="issue-open-after-delivery" targetRef="delivered-issue-settle" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="BPMNDiagram_issue-delivery-settle">
+    <bpmndi:BPMNPlane id="BPMNPlane_issue-delivery-settle" bpmnElement="issue-delivery-settle">
+      <bpmndi:BPMNShape id="BPMNShape_Start" bpmnElement="Start">
+        <dc:Bounds x="80" y="102" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="58" y="143" width="80" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_delivered-issue-check" bpmnElement="delivered-issue-check">
+        <dc:Bounds x="216" y="80" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_gw-issue-open" bpmnElement="gw-issue-open" isMarkerVisible="true">
+        <dc:Bounds x="416" y="95" width="50" height="50" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="406" y="48" width="71" height="42" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_classify-issue-delivery" bpmnElement="classify-issue-delivery">
+        <dc:Bounds x="566" y="400" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_delivered-issue-settle" bpmnElement="delivered-issue-settle">
+        <dc:Bounds x="766" y="400" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_gw-issue-settled" bpmnElement="gw-issue-settled" isMarkerVisible="true">
+        <dc:Bounds x="966" y="415" width="50" height="50" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="961" y="470" width="60" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_issue-open-after-delivery" bpmnElement="issue-open-after-delivery">
+        <dc:Bounds x="1116" y="240" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_End" bpmnElement="End">
+        <dc:Bounds x="1148" y="102" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1139" y="83" width="55" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_be_classify_sla" bpmnElement="be_classify_sla">
+        <dc:Bounds x="598" y="462" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="578" y="523" width="76" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="BPMNEdge_s_toCheck" bpmnElement="s_toCheck">
+        <di:waypoint x="116" y="120" />
+        <di:waypoint x="216" y="120" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_s_toOpenGw" bpmnElement="s_toOpenGw">
+        <di:waypoint x="316" y="120" />
+        <di:waypoint x="416" y="120" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_s_nothing" bpmnElement="s_nothing">
+        <di:waypoint x="466" y="120" />
+        <di:waypoint x="1148" y="120" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="772" y="87" width="71" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_s_settled" bpmnElement="s_settled">
+        <di:waypoint x="991" y="415" />
+        <di:waypoint x="991" y="158" />
+        <di:waypoint x="1166" y="158" />
+        <di:waypoint x="1166" y="138" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1052" y="136" width="53" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_s_open" bpmnElement="s_open">
+        <di:waypoint x="441" y="145" />
+        <di:waypoint x="441" y="440" />
+        <di:waypoint x="566" y="440" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="446" y="279" width="71" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_s_escalate" bpmnElement="s_escalate">
+        <di:waypoint x="991" y="415" />
+        <di:waypoint x="991" y="280" />
+        <di:waypoint x="1116" y="280" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1024" y="258" width="60" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_s_classified" bpmnElement="s_classified">
+        <di:waypoint x="666" y="440" />
+        <di:waypoint x="766" y="440" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_s_toSettledGw" bpmnElement="s_toSettledGw">
+        <di:waypoint x="866" y="440" />
+        <di:waypoint x="966" y="440" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_s_classifySla" bpmnElement="s_classifySla">
+        <di:waypoint x="616" y="498" />
+        <di:waypoint x="616" y="518" />
+        <di:waypoint x="746" y="518" />
+        <di:waypoint x="746" y="440" />
+        <di:waypoint x="766" y="440" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="644" y="485" width="74" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_s_answered" bpmnElement="s_answered">
+        <di:waypoint x="1166" y="320" />
+        <di:waypoint x="1166" y="500" />
+        <di:waypoint x="816" y="500" />
+        <di:waypoint x="816" y="480" />
+      </bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>

@@ -880,6 +880,20 @@ components:
         note:
           type: string
           description: "Note (optional, recorded on each decision)"
+    EscalationAnswerIssueOpenAfterDelivery:
+      title: issue-open-after-delivery
+      type: object
+      additionalProperties: true
+      description: "Answer variables for an escalation whose form is `issue-open-after-delivery` (see Escalation.formKey / expectedFields). Human-only: agents and the escalation steward cannot answer it."
+      required: [resolution]
+      properties:
+        resolution:
+          type: string
+          enum: [close, remaining]
+          description: "Resolution"
+        note:
+          type: string
+          description: "Remaining scope (required to keep it open) or a closing note"
     EscalationAnswerMergeApproval:
       title: merge-approval
       type: object
@@ -4464,6 +4478,7 @@ components:
             - $ref: "#/components/schemas/EscalationAnswerFollowupReview"
             - $ref: "#/components/schemas/EscalationAnswerFrictionSummary"
             - $ref: "#/components/schemas/EscalationAnswerIssueLabellingReview"
+            - $ref: "#/components/schemas/EscalationAnswerIssueOpenAfterDelivery"
             - $ref: "#/components/schemas/EscalationAnswerLockDrainEscalation"
             - $ref: "#/components/schemas/EscalationAnswerMergeApproval"
             - $ref: "#/components/schemas/EscalationAnswerPlanReviewDecision"
@@ -10544,6 +10559,18 @@ paths:
                           enum:
                             - apply
                             - skip
+                        note:
+                          type: string
+                    - title: issue-open-after-delivery
+                      type: object
+                      required:
+                        - resolution
+                      properties:
+                        resolution:
+                          type: string
+                          enum:
+                            - close
+                            - remaining
                         note:
                           type: string
                     - title: lock-drain-escalation
