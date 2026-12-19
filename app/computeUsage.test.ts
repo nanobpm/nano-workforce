@@ -6,7 +6,7 @@ import type { AgentHistoryRecord, SqliteDb } from "@nanobpm/urban";
 import { assertEquals } from "#test-assert";
 import { applyMigrationSet, readMigrationSetFromDisk } from "../test/migrations.ts";
 import { writeRunRecords } from "./computeCollect.ts";
-import { computeAuthorized, computeBreakdown, computeCollection, computeSummary, parseComputeDimension, parseComputeFilters, parseComputeRange, percentile } from "./computeUsage.ts";
+import { computeAuthorized, computeBreakdown, computeCollection, computeSummary, metricsOf, parseComputeDimension, parseComputeFilters, parseComputeRange, percentile } from "./computeUsage.ts";
 
 function freshDb(): SqliteDb {
   const raw = new DatabaseSync(":memory:");
@@ -197,12 +197,32 @@ test("collection health is distinct from coverage: lag, truncation, errors and c
   assertEquals(c.lagMs, 1200);
   assertEquals(c.runs, { total: 1, finalized: 1, partial: 0, errored: 0 });
   db.run("INSERT INTO compute_collect_runs (agent_instance_key, resume_after, last_error, updated_at) VALUES ('B', '5', 'history_read:timeout', ?)", [iso(0)]);
+  db.run("UPDATE compute_collect_runs SET partial = 1 WHERE agent_instance_key = 'B'");
   db.run("UPDATE compute_collect_state SET budget_exhausted = 1");
   c = computeCollection(db);
   assertEquals(c.complete, false);
   assertEquals(c.truncated, true);
   assertEquals(c.budgetExhausted, true);
   assertEquals(c.runs, { total: 2, finalized: 1, partial: 1, errored: 1 });
+});
+
+test("a finalized multi-page run keeps its last-page cursor but is not counted partial", () => {
+  const db = freshDb();
+  db.run("INSERT INTO compute_collect_state (id, last_pass_at, last_complete_at, lag_ms, partial, budget_exhausted, runs_pending) VALUES (1, ?, ?, 0, 0, 0, 0)", [iso(0), iso(0)]);
+  db.run("INSERT INTO compute_collect_runs (agent_instance_key, resume_after, partial, finalized, updated_at) VALUES ('A', '100', 0, 1, ?)", [iso(0)]);
+  const c = computeCollection(db);
+  assertEquals(c.truncated, false);
+  assertEquals(c.complete, true);
+  assertEquals(c.runs.partial, 0);
+});
+
+test("metrics over a window larger than the spread-argument limit do not throw", () => {
+  const n = 300_000;
+  const base = { producedAt: iso(0), command: "npm", kind: "k", scope: "s", repo: "r", model: "m", agent: "a", worker: "w", stage: "x", status: "COMMITTED", measurementState: "measured", cpuUs: 1, wallUs: 1 };
+  const rows = Array.from({ length: n }, (_, i) => ({ ...base, maxRssBytes: i }));
+  const m = metricsOf(rows);
+  assertEquals(m.maxRssBytes, n - 1);
+  assertEquals(m.measured, n);
 });
 
 test("authorization: open without a secret, otherwise the x-hook-secret header must match", () => {

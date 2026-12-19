@@ -80,6 +80,7 @@ export function metricsOf(rows: readonly ComputeRow[]): ComputeMetrics {
   let cpuUs = 0;
   let wallUs = 0;
   const rss: number[] = [];
+  let maxRss: number | null = null;
   const byStatus: Record<string, number> = Object.fromEntries(COMMIT_STATUSES.map((s) => [s, 0]));
   const byMeasurementState: Record<string, number> = Object.fromEntries(MEASUREMENT_STATES.map((s) => [s, 0]));
   for (const r of rows) {
@@ -89,7 +90,11 @@ export function metricsOf(rows: readonly ComputeRow[]): ComputeMetrics {
     measured++;
     cpuUs += r.cpuUs ?? 0;
     wallUs += r.wallUs ?? 0;
-    if (r.maxRssBytes !== null) rss.push(r.maxRssBytes);
+    if (r.maxRssBytes !== null) {
+      rss.push(r.maxRssBytes);
+      // An incremental max, never `Math.max(...rss)`: spreading a large window exceeds the argument limit.
+      if (maxRss === null || r.maxRssBytes > maxRss) maxRss = r.maxRssBytes;
+    }
   }
   return {
     commands: rows.length,
@@ -99,7 +104,7 @@ export function metricsOf(rows: readonly ComputeRow[]): ComputeMetrics {
     wallSeconds: r6(wallUs / 1e6),
     cpuSecondsPerCommand: measured === 0 ? null : r6(cpuUs / 1e6 / measured),
     wallSecondsPerCommand: measured === 0 ? null : r6(wallUs / 1e6 / measured),
-    maxRssBytes: rss.length === 0 ? null : Math.max(...rss),
+    maxRssBytes: maxRss,
     p95RssBytes: percentile(rss, 95),
     byStatus,
     byMeasurementState,
@@ -181,7 +186,7 @@ export function computeCollection(db: SqliteDb): ComputeCollection {
     runs_pending: number;
   }>("SELECT last_pass_at, last_complete_at, lag_ms, partial, budget_exhausted, last_error, runs_pending FROM compute_collect_state WHERE id = 1")[0];
   const runs = db.all<{ total: number; finalized: number | null; partial: number | null; errored: number | null }>(
-    `SELECT COUNT(*) AS total, SUM(finalized) AS finalized, SUM(CASE WHEN partial = 1 OR resume_after IS NOT NULL THEN 1 ELSE 0 END) AS partial,
+    `SELECT COUNT(*) AS total, SUM(finalized) AS finalized, SUM(CASE WHEN partial = 1 THEN 1 ELSE 0 END) AS partial,
             SUM(CASE WHEN last_error IS NOT NULL THEN 1 ELSE 0 END) AS errored FROM compute_collect_runs`,
   )[0];
   const runCounts = { total: runs?.total ?? 0, finalized: runs?.finalized ?? 0, partial: runs?.partial ?? 0, errored: runs?.errored ?? 0 };
