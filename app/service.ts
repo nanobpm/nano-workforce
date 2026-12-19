@@ -4104,7 +4104,8 @@ async function advanceIfTerminalOutOfBand(
           await fetchPrState(pr.repo, pr.number, token, { timeoutMs: NWF_RECOVERY_PROBE_TIMEOUT_MS }).catch(() => null),
         ),
     });
-    if (healed === "reopened") return true;
+    // A newer nudge owns the close (`superseded`): re-poll next pass rather than routing to abandon.
+    if (healed === "reopened" || healed === "superseded") return true;
     // PR #1307 review: merged concurrently during recovery — merged wins over the stale closed read.
     if (healed === "merged") liveness = "merged";
   }
@@ -4147,6 +4148,8 @@ export async function promoteDraftUnlessHeld(
  *   • `not-ours`     — no marker: a genuine out-of-band close; the caller abandons as before.
  *   • `reopened`     — reopened (with retry) and the marker cleared; the caller re-polls.
  *   • `still-closed` — nwf closed it and still cannot reopen it; the caller must ESCALATE.
+ *   • `superseded`   — a NEWER nudge replaced the marker mid-recovery: nwf still owns the close, so
+ *                      the caller retries (never abandons); the current owner drives recovery.
  * `reopen` is injectable for tests. */
 export async function healNwfClosedPr(
   data: DataLayer,
@@ -4155,18 +4158,20 @@ export async function healNwfClosedPr(
   number: number | string,
   reopen: (repo: string, number: number | string, deps?: FreshHeadRunDeps) => Promise<boolean> = reopenPullRequest,
   opts: { readLiveness?: () => Promise<ReturnType<typeof classifyPrLiveness>>; probeTimeoutMs?: number } = {},
-): Promise<"not-ours" | "reopened" | "still-closed" | "run-terminal" | "merged"> {
+): Promise<"not-ours" | "reopened" | "still-closed" | "run-terminal" | "merged" | "superseded"> {
   const row = await prs(data).get(prKey);
   if (row?.nwf_closed_at == null || row.nwf_closed_at === "") return "not-ours";
   const ownedMarker = row.nwf_closed_at;
   // PR #1307 review: a concurrent healer may reopen the PR and clear (or a newer nudge replace) this
   // marker while our reopen is in backoff; a human may then close it. Re-verify the ORIGINAL marker
   // before every reopen attempt so a delayed retry never reopens a close nwf no longer owns.
-  let ownershipLost = false;
+  // A CLEARED marker means nwf no longer owns the close (`not-ours`); a REPLACED one means a newer
+  // nudge still owns it (`superseded`) — that must never read as a human close and be abandoned.
+  let ownershipLost: "cleared" | "replaced" | null = null;
   const markerStillOurs = async (): Promise<boolean> => {
     const cur = await prs(data).get(prKey);
     if (cur?.nwf_closed_at === ownedMarker) return true;
-    ownershipLost = true;
+    ownershipLost = cur?.nwf_closed_at == null || cur.nwf_closed_at === "" ? "cleared" : "replaced";
     return false;
   };
   // PR #1307 review (1): recovery must never reopen a PR whose owning run is terminal/cancelled. A
@@ -4213,7 +4218,8 @@ export async function healNwfClosedPr(
   // backoff); an unreadable check rejects -> the helper fails closed (no reopen).
   const stillWanted = async () => (await markerStillOurs()) && !(await runTerminal());
   if (!(await reopen(repo, number, { stillWanted }).catch(() => false))) {
-    if (ownershipLost) return "not-ours";
+    if (ownershipLost === "replaced") return "superseded";
+    if (ownershipLost === "cleared") return "not-ours";
     if (await runTerminal()) return "run-terminal";
     if (await mergedNow()) {
       await prs(data).update(prKey, { nwf_closed_at: null, updated_at: now() });

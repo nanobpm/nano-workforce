@@ -289,7 +289,9 @@ export function makeHandler(deps: {
     });
     // PR #1307 review: a PR merged during recovery is merged — retry so the merged short-circuit
     // (with its confirmMerged guard) records it, never abandon/fail it.
-    if (healed === "reopened" || healed === "merged") return { mergeStatus: "retry" };
+    // A newer nudge replaced the close marker mid-recovery (`superseded`): nwf still owns the CLOSED
+    // state, so retry under the current owner — never abandon it as a human close.
+    if (healed === "reopened" || healed === "merged" || healed === "superseded") return { mergeStatus: "retry" };
     if (healed === "still-closed") {
       const row = await app.data.table<PullRequest>("pull_requests", "pr_key").get(prKey);
       return { mergeStatus: "blocked", question: nwfClosedEscalationQuestion(repo, prNumber, row?.nwf_closed_at) };

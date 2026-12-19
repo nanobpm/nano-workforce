@@ -573,6 +573,27 @@ test("pr.merge #1257: a PR reopened (marker cleared) between the state read and 
   });
 });
 
+test("pr.merge #1257: a close marker replaced by a newer nudge (superseded) is retried, never abandoned", async () => {
+  await withGithub(closedRoutes, async () => {
+    const { app, stores } = fakeApp();
+    let reads = 0;
+    const h = makeHandler({
+      readReview: async () => null,
+      readHeadSha: async () => null,
+      healNwfClosed: async () => "superseded",
+      fetchPrState: async () => {
+        reads++;
+        return { merged: false, state: "closed" } as any;
+      },
+    });
+    const out = (await h({ variables: { prKey: "acme/widgets#18", repo: "acme/widgets", prNumber: 18 } } as any, app)) as Record<string, unknown>;
+    assertEquals(out, { mergeStatus: "retry" });
+    assertEquals(stores.merges.some((m) => m.outcome === "abandoned"), false);
+    const prRow = stores.pull_requests.find((r) => r.pr_key === "acme/widgets#18");
+    assertEquals(prRow?.status === "abandoned", false);
+  });
+});
+
 test("pr.merge #1257: an unreadable revalidation read defers instead of abandoning", async () => {
   await withGithub(closedRoutes, async () => {
     const { app, stores } = fakeApp();
