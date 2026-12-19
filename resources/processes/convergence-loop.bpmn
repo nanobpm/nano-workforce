@@ -48,6 +48,8 @@
           <nano:extend name="autoResolveEscalationsSource" type="string" optional="true" />
           <nano:extend name="abandonUrl" type="string" optional="true" />
           <nano:extend name="abandonBrief" type="string" optional="true" />
+          <nano:extend name="conflictStrategy" type="string" optional="true" />
+          <nano:extend name="conflictStrategyBrief" type="string" optional="true" />
           <nano:extend name="customInstructions" type="string" optional="true" />
         </nano:shape>
         <nano:shape id="PrReviewRoundIn" name="PR review round — input">
