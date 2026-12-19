@@ -155,6 +155,9 @@ test("a seed hook registering on an already-booted app never defers that app's d
   }
 });
 
+// Tests that assert on the migration ledger itself need a real migrating boot.
+const MIGRATING_BOOT_ALLOWED = new Set(["e2e/retire-escalation-subsystem.e2e.ts"]);
+
 test("tests boot through bootPreMigrated, never bootTestApp directly (#1468)", () => {
   const res = spawnSync("git", ["grep", "-l", "-E", "\\bbootTestApp\\b[^;]*from \"@nanobpm/urban-testkit\"", "--", "*.ts"], {
     cwd: APP_ROOT,
@@ -162,6 +165,6 @@ test("tests boot through bootPreMigrated, never bootTestApp directly (#1468)", (
   });
   const offenders = res.stdout
     .split("\n")
-    .filter((f) => f !== "" && !f.startsWith("test/bootApp"));
+    .filter((f) => f !== "" && !f.startsWith("test/bootApp") && !MIGRATING_BOOT_ALLOWED.has(f));
   assertEquals(offenders, [], "boot via `bootPreMigrated` from #test-boot so boots stay cheap");
 });
