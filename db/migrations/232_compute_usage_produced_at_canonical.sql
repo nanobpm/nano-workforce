@@ -2,18 +2,31 @@
 -- so the indexed text range comparisons in computeRows/retention order correctly. The SDK can emit
 -- timestamps without fractional seconds, which sort after same-second millisecond bounds. Ingestion now
 -- normalises (canonicalProducedAt in app/computeCollect.ts); this backfills rows written before that.
--- Precision must match ingestion, which TRUNCATES sub-millisecond digits (Date.parse). SQLite's %f
--- ROUNDS (.1239 -> .124), so the milliseconds are taken from the source's own fraction digits
--- (timezone offsets never change the sub-second part), and %S (whole seconds) supplies the rest.
+-- Precision must match ingestion, which TRUNCATES sub-millisecond digits (Date.parse). SQLite ROUNDS a
+-- parsed fraction (.9999 -> next second), so the fraction is split off first: `frac` is the source's
+-- leading fractional digits only, and `base` is the timestamp with that fraction removed (its zone
+-- suffix kept), so strftime converts only whole seconds to UTC. Offsets never change the sub-second part.
+CREATE TEMP TABLE _compute_produced_at_parts AS
+SELECT rowid AS rid,
+       produced_at AS src,
+       CASE WHEN substr(produced_at, 20, 1) = '.'
+            THEN substr(substr(produced_at, 21), 1,
+                        length(substr(produced_at, 21)) - length(ltrim(substr(produced_at, 21), '0123456789')))
+            ELSE '' END AS frac,
+       CASE WHEN substr(produced_at, 20, 1) = '.'
+            THEN substr(produced_at, 1, 19) || ltrim(substr(produced_at, 21), '0123456789')
+            ELSE produced_at END AS base
+  FROM compute_command_usage
+ WHERE produced_at IS NOT NULL;
+
 UPDATE compute_command_usage
-   SET produced_at = strftime('%Y-%m-%dT%H:%M:%S', produced_at) || '.' ||
-       CASE WHEN substr(produced_at, 20, 1) = '.'
-            THEN substr(rtrim(substr(produced_at, 21, 3), 'Zz+-:') || '000', 1, 3)
-            ELSE '000' END || 'Z'
- WHERE produced_at IS NOT NULL
-   AND strftime('%Y-%m-%dT%H:%M:%S', produced_at) IS NOT NULL
-   AND (substr(produced_at, 20, 1) <> '.' OR substr(rtrim(substr(produced_at, 21, 3), 'Zz+-:') || '000', 1, 3) GLOB '[0-9][0-9][0-9]')
-   AND produced_at <> strftime('%Y-%m-%dT%H:%M:%S', produced_at) || '.' ||
-       CASE WHEN substr(produced_at, 20, 1) = '.'
-            THEN substr(rtrim(substr(produced_at, 21, 3), 'Zz+-:') || '000', 1, 3)
-            ELSE '000' END || 'Z';
+   SET produced_at = (
+         SELECT strftime('%Y-%m-%dT%H:%M:%S', p.base) || '.' || substr(p.frac || '000', 1, 3) || 'Z'
+           FROM _compute_produced_at_parts p WHERE p.rid = compute_command_usage.rowid)
+ WHERE rowid IN (
+         SELECT rid FROM _compute_produced_at_parts
+          WHERE strftime('%Y-%m-%dT%H:%M:%S', base) IS NOT NULL
+            AND (substr(src, 20, 1) <> '.' OR frac <> '')
+            AND src <> strftime('%Y-%m-%dT%H:%M:%S', base) || '.' || substr(frac || '000', 1, 3) || 'Z');
+
+DROP TABLE _compute_produced_at_parts;
