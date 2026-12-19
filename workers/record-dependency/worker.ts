@@ -87,7 +87,13 @@ const handler: AppJobHandler<In> = async (job, app) => {
   // the canonical `owner/repo#N` prKey since the RecordDepIn envelope carries only prKey/dependsOn.
   const parsed = parsePr(prKey);
   if (parsed) {
-    await ensurePr(app.data, { prKey, repo: parsed.repo, number: parsed.number, url: parsed.url });
+    await ensurePr(app.data, {
+      prKey,
+      repo: parsed.repo,
+      number: parsed.number,
+      url: parsed.url,
+      processKey: job.processInstanceKey != null ? String(job.processInstanceKey) : null,
+    });
   }
 
   // Park the PR back in the merge-stage dependency wait so `pollMerges` block 1 watches it.

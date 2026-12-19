@@ -435,3 +435,10 @@ test("superseded delivery on the non-escalation path: a failed cancel fails the 
   const job = { processInstanceKey: 111, elementId: "persist-escalation", variables: { prKey: "o/r#1", round: 3, status: "needs_input", question: "" } };
   await assertRejects(() => handler(job as any, app as any));
 });
+
+test("#1366 review: persist-escalation's heal binds the recovering job's instance as the PR owner", async () => {
+  const { app, inserts } = fakeApp();
+  const job = { processInstanceKey: "proc-REC", variables: { prKey: "o/r#8", round: 4, status: "blocked", question: "q", repo: "o/r", prNumber: 8 } };
+  await handler(job as any, app as any);
+  assertEquals((inserts.pull_requests![0] as any).process_key, "proc-REC");
+});
