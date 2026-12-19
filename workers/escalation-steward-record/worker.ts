@@ -424,8 +424,15 @@ export function createRecordHandler(deps: StewardRecordDeps = defaultStewardReco
         // it and derive the recorded selection from the host-generated variables (review r4958641321).
         sel = selectedOption({ ...d, choice: undefined }, claim.element_id ?? null);
         if (outcome === "abstained" && priorRow !== undefined && !landed) {
-          // The screen now vetoes a decision whose earlier attempt left a ledger row but never landed:
-          // drop that row so it can never be replayed or honoured as a grant (review r4987108007).
+          // The screen vetoes a decision whose earlier attempt left a ledger row. Only a POSITIVELY
+          // CANCELED task proves the completion never applied: drop that row so it can never be replayed
+          // or honoured as a grant (review r4987108007). An OPEN read is not authoritative — the task
+          // projection can lag a landed completion — so neither delete the (possibly winning) row nor
+          // record the applied decision as abstained: keep both and retry until the engine reports a
+          // terminal lifecycle (review r4987262738).
+          if (!priorCanceled) {
+            throw new Error(`escalation-steward record: screening vetoes the prior completion of ${key} but its non-application is not authoritatively established (task reads OPEN, not CANCELED) — keeping its ledger row and retrying`);
+          }
           await taskCompletions(app.data).delete(priorRow.id);
         }
       }

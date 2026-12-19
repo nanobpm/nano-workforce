@@ -1367,19 +1367,39 @@ for (const [label, review] of [
 for (const [label, review] of [
   ["a sensitive finding past the 600-char excerpt", { body: `naming could be clearer. ${"x".repeat(700)}\n\nAlso: the session token is logged in plaintext.`, commitId: CL_HEAD }],
 ] as const) {
-  test(`record worker: an open-task replay of a ledgered accept is screened and abstains on ${label} (review r4987108007)`, async () => {
+  test(`record worker: an OPEN-read replay vetoed by ${label} keeps the possibly-landed row and retries, never abstains (review r4987262738)`, async () => {
     const posted: { repo: string; number: number; body: string }[] = [];
     await run(
       [{ userTaskKey: "UT-1", outcome: "resolved", assessment: { action: "accept", reason: "nit", followUps: ["o/r#9"] }, rationale: "nit", evidence: "read diff" }],
       seedPriorStewardRow,
       async (data, completed) => {
         assertEquals(posted.length, 0);
-        assertEquals(completed.length, 0, "the unlanded row is never replayed");
+        assertEquals(completed.length, 0, "the vetoed row is never replayed");
+        assertEquals((await taskCompletions(data).find({ user_task_key: "UT-1" })).length, 1, "an OPEN read never deletes the row");
+        const rows = await escalationAutoResolutions(data).find({ user_task_key: "UT-1" });
+        assert(rows[0].outcome !== "abstained", "no abstain while non-application is unproven");
+      },
+      closerLookHandler(posted, review),
+      [],
+      { expectError: /not authoritatively established/ },
+    );
+  });
+
+  test(`record worker: a CANCELED replay vetoed by ${label} abstains and drops the row (review r4987108007)`, async () => {
+    const posted: { repo: string; number: number; body: string }[] = [];
+    await run(
+      [{ userTaskKey: "UT-1", outcome: "resolved", assessment: { action: "accept", reason: "nit", followUps: ["o/r#9"] }, rationale: "nit", evidence: "read diff" }],
+      seedPriorStewardRow,
+      async (data, completed) => {
+        assertEquals(posted.length, 0);
+        assertEquals(completed.length, 0);
         assertEquals((await escalationAutoResolutions(data).find({ user_task_key: "UT-1" }))[0].outcome, "abstained");
-        assertEquals((await taskCompletions(data).find({ user_task_key: "UT-1" })).length, 0, "the unlanded row is dropped");
+        assertEquals((await taskCompletions(data).find({ user_task_key: "UT-1" })).length, 0, "the canceled row is dropped");
         assertEquals((await loadStewardGrants(data, "o/r#1")).size, 0);
       },
       closerLookHandler(posted, review),
+      ["UT-1"],
+      { canceled: ["UT-1"] },
     );
   });
 }
