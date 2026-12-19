@@ -3517,6 +3517,7 @@ components:
             prState: { type: string, enum: [ready, merged, mergeable, checks-green, released], description: "pr: the declared PR state to wait for (default merged); `released`: merge commit in a published release." }
             epicState: { type: string, enum: [merged, done], description: "epic: the declared plan-fanout aggregate state to wait for (default merged) — both mean 'fully merged' (issue #568)." }
             issueState: { type: string, enum: [closed, completed, closed-by-pr-merged], description: "issue: the declared issue state to wait for (default completed) — `closed-by-pr-merged` also binds the merged closing PR as `closingPr` (issue #997)." }
+            includePrereleases: { type: boolean, description: "Released: accept prereleases too." }
         poll:
           type: object
           additionalProperties: false
@@ -8662,6 +8663,9 @@ paths:
                                       - completed
                                       - closed-by-pr-merged
                                     description: 'issue: the declared issue state to wait for (default completed) — `closed-by-pr-merged` also binds the merged closing PR as `closingPr` (issue #997).'
+                                  includePrereleases:
+                                    type: boolean
+                                    description: 'Released: accept prereleases too.'
                               poll:
                                 type: object
                                 additionalProperties: false
@@ -10099,6 +10103,9 @@ paths:
                                   - completed
                                   - closed-by-pr-merged
                                 description: 'issue: the declared issue state to wait for (default completed) — `closed-by-pr-merged` also binds the merged closing PR as `closingPr` (issue #997).'
+                              includePrereleases:
+                                type: boolean
+                                description: 'Released: accept prereleases too.'
                           poll:
                             type: object
                             additionalProperties: false
@@ -10285,6 +10292,9 @@ paths:
                                   - completed
                                   - closed-by-pr-merged
                                 description: 'issue: the declared issue state to wait for (default completed) — `closed-by-pr-merged` also binds the merged closing PR as `closingPr` (issue #997).'
+                              includePrereleases:
+                                type: boolean
+                                description: 'Released: accept prereleases too.'
                           poll:
                             type: object
                             additionalProperties: false
