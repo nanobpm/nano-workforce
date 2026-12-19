@@ -1031,7 +1031,14 @@ async function grantRowRedundantUnderCover(
   // An existing row weaker than the request (a live shared hold asked to be exclusive) is never reported
   // granted under a merely shared cover, and the live hold is neither dropped nor upgraded in place
   // (issue #1529 review): the run stays fenced until the cover or its own row can protect it.
-  if (own && coverTooWeak && own.mode !== "exclusive") return false;
+  // An own row weaker than the request is never reported granted, REGARDLESS of cover strength (issue
+  // #1529 review): the cover may end first, leaving only the weaker row. A queued row is upgraded to the
+  // requested mode (it protects nothing yet); a live shared hold is neither dropped nor upgraded in place.
+  if (own && requestedMode === "exclusive" && own.mode !== "exclusive") {
+    if (own.state !== "queued") return false;
+    await db.exec(`UPDATE "repo_locks" SET "mode" = 'exclusive' WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND "state" = 'queued'`, [repo, prKey]);
+    own.mode = "exclusive";
+  }
   if (own?.state !== "queued") return true;
   // An exclusive own request is NOT satisfied by a merely shared cover: report it unsatisfied so the
   // caller never reports a grant the run's own request does not have.
@@ -1069,8 +1076,8 @@ async function adoptOwnRowForVerifiedOwner(
   const stage = (await db.query<{ status: string }>(`SELECT "status" FROM "pull_requests" WHERE "pr_key" = ?`, [prKey]))[0]?.status;
   if (stage !== undefined && !HOLD_PARKING_STAGES.has(stage)) {
     await db.exec(
-      `UPDATE "repo_locks" SET "state" = 'queued', "requested_at" = ?, "granted_at" = NULL WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND "state" = '${PARKED}'`,
-      [new Date().toISOString(), repo, prKey],
+      `UPDATE "repo_locks" SET "state" = 'queued', "requested_at" = ?, "granted_at" = NULL, "mode" = COALESCE(?, "mode") WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND "state" = '${PARKED}'`,
+      [new Date().toISOString(), requestedMode, repo, prKey],
     );
   }
   // The verified current owner adopts its live row (owner rollover), so its own release — which names
