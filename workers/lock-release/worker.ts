@@ -18,7 +18,10 @@ const handler: AppJobHandler<In> = async (job, app) => {
   // A feature run whose PR run is still in flight RETAINS its hold until the PR settles (issue #1316
   // review) — the PR's terminal release frees it — so an exclusive feature's PR keeps its protection.
   const retainWhileChildPrLive = !!job.variables.featureKey;
-  const { released, granted, retained } = await releaseRepoLock(app.data, app.engine, { repo, runKey, processKey, retainWhileChildPrLive });
+  // PR-owner fence (issue #1364 review): a PR run's lock follows the RUN across its instances, so a
+  // superseded predecessor's delayed release must not free a hold its published successor inherited.
+  const fencePrOwner = runKey === job.variables.prKey;
+  const { released, granted, retained } = await releaseRepoLock(app.data, app.engine, { repo, runKey, processKey, retainWhileChildPrLive, fencePrOwner });
   app.log.info("lock.release", { runKey, repo, released, granted, retained: retained === true });
   return {};
 };
