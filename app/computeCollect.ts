@@ -112,6 +112,7 @@ interface RunRow {
   resume_key: string | null;
   final_phase: number;
   pending_after: string | null;
+  pending_first: number;
 }
 
 interface StateRow {
@@ -545,10 +546,25 @@ export async function collectComputeUsage(deps: ComputeCollectDeps): Promise<Com
     const resuming = run.final_phase === 1;
     const finalRead = terminal && (resuming || run.resume_after === null || (run.partial === 0 && run.read_through === run.last_updated_date));
     const fromStart = finalRead && !resuming;
-    const inc = await readIncremental(engine, run, budget, limits, fromStart ? undefined : (run.resume_after ?? undefined), fromStart ? null : run.resume_key);
-    const pend: RunRead = inc.complete
-      ? await readPendingKeys(engine, db, run, budget, limits)
-      : { records: [], complete: false, resumeAfter: null, resumeKey: null, pendingAfter: run.pending_after };
+    // The tail and the PENDING re-read share one budget. A tail that fills it every pass would starve
+    // PENDING reconciliation forever (and vice versa), so a pass that starved the PENDING phase makes
+    // the next pass read it FIRST: the phases alternate, and each gets the full budget at least every
+    // other pass. The tail resumes by key, so reading it second never loses progress.
+    const pendingFirst = run.pending_first === 1;
+    const incRead = () =>
+      readIncremental(engine, run, budget, limits, fromStart ? undefined : (run.resume_after ?? undefined), fromStart ? null : run.resume_key);
+    let inc: RunRead;
+    let pend: RunRead;
+    if (pendingFirst) {
+      pend = await readPendingKeys(engine, db, run, budget, limits);
+      inc = await incRead();
+    } else {
+      inc = await incRead();
+      pend = inc.complete
+        ? await readPendingKeys(engine, db, run, budget, limits)
+        : { records: [], complete: false, resumeAfter: null, resumeKey: null, pendingAfter: run.pending_after };
+    }
+    const nextPendingFirst = !pendingFirst && !pend.complete ? 1 : 0;
     const records = [...inc.records, ...pend.records];
     const complete = inc.complete && pend.complete;
     const readError = inc.error ?? pend.error;
@@ -562,12 +578,13 @@ export async function collectComputeUsage(deps: ComputeCollectDeps): Promise<Com
         ])[0]?.n;
         const finalize = complete && finalRead && (pendingLeft ?? 0) === 0;
         db.run(
-          `UPDATE compute_collect_runs SET resume_after = ?, resume_key = ?, pending_after = ?, read_through = CASE WHEN ? THEN ? ELSE read_through END,
+          `UPDATE compute_collect_runs SET resume_after = ?, resume_key = ?, pending_after = ?, pending_first = ?, read_through = CASE WHEN ? THEN ? ELSE read_through END,
              partial = ?, finalized = ?, final_phase = ?, last_error = ?, last_attempt_at = ?, updated_at = ? WHERE agent_instance_key = ?`,
           [
             inc.resumeAfter,
             inc.resumeKey,
             pend.pendingAfter ?? null,
+            nextPendingFirst,
             complete ? 1 : 0,
             run.last_updated_date,
             complete ? 0 : 1,

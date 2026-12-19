@@ -80,6 +80,9 @@ CREATE TABLE IF NOT EXISTS compute_collect_runs (
   final_phase INTEGER NOT NULL DEFAULT 0,
   -- Rotating position of the PENDING-key re-read (NULL = from the first pending key).
   pending_after TEXT,
+  -- 1 when the last pass starved the PENDING re-read (the tail ran first and left it incomplete): the
+  -- next pass reads PENDING keys first, so the two phases alternate and neither starves the other.
+  pending_first INTEGER NOT NULL DEFAULT 0,
   -- Last collection attempt: the work list rotates least-recently-attempted first (no starvation).
   last_attempt_at TEXT,
   -- An allowlisted failure code (never a raw message).

@@ -575,3 +575,21 @@ test("the job lease token (a fence credential) is never stored raw — only a de
   assertEquals(activationKey({ jobLeaseToken: lease }), activationKey({ jobLeaseToken: lease }));
   assert(activationKey({ jobLeaseToken: lease }) !== activationKey({ jobLeaseToken: "other" }));
 });
+
+test("an incremental tail that fills the budget every pass cannot starve PENDING reconciliation", async () => {
+  const { db, raw } = freshDb();
+  const big = (r: AgentHistoryRecord, n: number) => ({ ...r, content: [{ contentType: "TEXT", text: "x".repeat(n) }] }) as unknown as AgentHistoryRecord;
+  const pending = big(result("A1", "10", "c1", null, "L1", "PENDING"), 8000);
+  const tail = big(result("A1", "20", "c2", null), 10000);
+  const state = { instances: [instance("A1", "2026-12-20T00:30:00.000Z")], history: new Map([["A1", [pending, tail]]]) };
+  await collectComputeUsage({ db, engine: fakeEngine(state).engine, now: NOW, limits: { pageSize: 1 } });
+  assertEquals(rows(db).find((r) => r.history_item_key === "10")?.commit_status, "PENDING");
+  // The pending result commits; every pass re-reads the tail page, which alone nearly fills the budget.
+  state.history.set("A1", [{ ...pending, commitStatus: "COMMITTED" }, tail]);
+  const tailSize = Buffer.byteLength(JSON.stringify(tail), "utf8");
+  const pendSize = Buffer.byteLength(JSON.stringify(pending), "utf8");
+  const limits = { pageSize: 1, historyBytes: Math.max(tailSize, pendSize) + 100 };
+  for (let i = 1; i <= 3; i++) await collectComputeUsage({ db, engine: fakeEngine(state).engine, now: at(i), limits });
+  assertEquals(rows(db).find((r) => r.history_item_key === "10")?.commit_status, "COMMITTED");
+  assert(raw.prepare("SELECT 1 FROM compute_collect_runs").get() !== undefined);
+});
