@@ -9,7 +9,7 @@ import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 type In = WorkerInputs["lock.release"];
 
 const handler: AppJobHandler<In> = async (job, app) => {
-  const { repo } = job.variables;
+  const { repo, park } = job.variables;
   const runKey = lockRunKeyOf(job.variables);
   if (!runKey || !repo) {
     throw new Error("lock.release: a run key (featureKey, planKey or prKey) and repo are required — the lock-release dataEnvelope has regressed");
@@ -21,8 +21,16 @@ const handler: AppJobHandler<In> = async (job, app) => {
   // PR-owner fence (issue #1364 review): a PR run's lock follows the RUN across its instances, so a
   // superseded predecessor's delayed release must not free a hold its published successor inherited.
   const fencePrOwner = runKey === job.variables.prKey;
-  const { released, granted, retained } = await releaseRepoLock(app.data, app.engine, { repo, runKey, processKey, retainWhileChildPrLive, fencePrOwner });
-  app.log.info("lock.release", { runKey, repo, released, granted, retained: retained === true });
+  const { released, granted, retained } = await releaseRepoLock(app.data, app.engine, {
+    repo,
+    runKey,
+    processKey,
+    park: park === true,
+    jobKey: job.jobKey ?? null,
+    retainWhileChildPrLive,
+    fencePrOwner,
+  });
+  app.log.info("lock.release", { runKey, repo, park: park === true, released, granted, retained: retained === true });
   return {};
 };
 

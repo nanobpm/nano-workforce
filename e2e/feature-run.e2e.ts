@@ -793,7 +793,7 @@ describe("single-issue feature run (#172 — feature.bpmn)", () => {
         assert.ok(!flows.includes("ic_gw_answer->record-implementing"), "the answer loop was NOT taken");
         // The abandoned cell completes and the parent routes to its terminal recorder exactly once.
         assert.ok(
-          flows.includes("implement->record-feature"),
+          flows.includes("implement->gw-parked") && flows.includes("gw-parked->record-feature"),
           `the completed cell routes the parent to record-feature (flows: ${flows.join(", ")})`,
         );
       },

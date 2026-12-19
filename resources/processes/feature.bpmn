@@ -98,6 +98,7 @@
           <nano:extend name="planKey" type="string" optional="true" />
           <nano:extend name="prKey" type="string" optional="true" />
           <nano:extend name="repo" type="string" />
+          <nano:extend name="park" type="boolean" optional="true" />
         </nano:shape>
         <nano:shape id="ConvergeFeatureIn" name="Converge feature PR — input">
           <nano:extend name="featureKey" type="string" />
@@ -315,6 +316,7 @@
       <bpmn:incoming>f_readiness_skip</bpmn:incoming>
       <bpmn:incoming>f_readiness_done</bpmn:incoming>
       <bpmn:incoming>f_lockDrainWait</bpmn:incoming>
+      <bpmn:incoming>f_prereqSettled</bpmn:incoming>
       <bpmn:outgoing>f_toLockWait</bpmn:outgoing>
     </bpmn:exclusiveGateway>
     <bpmn:subProcess id="lock-wait" name="Wait for the repo lock">
@@ -483,16 +485,57 @@
           <zeebe:input source="=if (is defined(repo)) then repo else null" target="repo" />
           <zeebe:input source="=if (is defined(issue)) then issue else null" target="issue" />
           <zeebe:input source="=if (is defined(claimIssue)) then claimIssue else null" target="claimIssue" />
+          <zeebe:input source="=true" target="parkInCaller" />
+          <zeebe:input source="=if (is defined(prerequisiteQuestion)) then prerequisiteQuestion else null" target="prerequisiteQuestion" />
+          <zeebe:input source="=if (is defined(retryNudge)) then retryNudge else null" target="retryNudge" />
+          <zeebe:input source="=if (is defined(parkedAnswer)) then parkedAnswer else null" target="answer" />
           <zeebe:output source="=status" target="status" />
           <zeebe:output source="=if (is defined(summary)) then summary else null" target="summary" />
           <zeebe:output source="=if (is defined(pr)) then pr else null" target="pr" />
           <zeebe:output source="=if (is defined(question)) then question else null" target="question" />
           <zeebe:output source="=if (is defined(transcriptUrl)) then transcriptUrl else null" target="transcriptUrl" />
           <zeebe:output source="=if (is defined(resolution)) then resolution else null" target="cellResolution" />
+          <zeebe:output source="=if (is defined(prerequisitePr)) then prerequisitePr else null" target="prerequisitePr" />
+          <zeebe:output source="=null" target="prerequisiteQuestion" />
+          <zeebe:output source="=null" target="retryNudge" />
+          <zeebe:output source="=if (is defined(prerequisitePr) and prerequisitePr != null and is defined(answer)) then answer else null" target="parkedAnswer" />
         </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>f_implementing</bpmn:incoming>
+      <bpmn:outgoing>f_toParkedGw</bpmn:outgoing>
+    </bpmn:callActivity>
+    <bpmn:exclusiveGateway id="gw-parked" name="parked behind a parent PR?" default="w_toRecord">
+      <bpmn:incoming>f_toParkedGw</bpmn:incoming>
       <bpmn:outgoing>w_toRecord</bpmn:outgoing>
+      <bpmn:outgoing>f_parked</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:serviceTask id="lock-release-parked" name="Release repo lock (parked)">
+      <bpmn:extensionElements>
+        <zeebe:taskDefinition type="lock.release" />
+        <zeebe:properties>
+          <zeebe:property name="io.nanobpm.dataEnvelope.in" value="LockReleaseIn" />
+        </zeebe:properties>
+        <zeebe:ioMapping>
+          <zeebe:input source="=true" target="park" />
+        </zeebe:ioMapping>
+      </bpmn:extensionElements>
+      <bpmn:incoming>f_parked</bpmn:incoming>
+      <bpmn:outgoing>f_toPrereqWait</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:callActivity id="prerequisite-wait" name="Parked: wait for parent PR (no lock held)">
+      <bpmn:extensionElements>
+        <zeebe:calledElement processId="prerequisite-wait" />
+        <zeebe:ioMapping>
+          <zeebe:input source="=prerequisitePr" target="prerequisitePr" />
+          <zeebe:input source="=featureKey" target="subjectKey" />
+          <zeebe:output source="=if (is defined(retryNudge)) then retryNudge else null" target="retryNudge" />
+          <zeebe:output source="=if (is defined(prerequisiteState) and (prerequisiteState = &#34;closed&#34; or prerequisiteState = &#34;timed_out&#34;)) then question else null" target="prerequisiteQuestion" />
+          <zeebe:output source="=null" target="prerequisiteState" />
+          <zeebe:output source="=null" target="prerequisitePr" />
+        </zeebe:ioMapping>
+      </bpmn:extensionElements>
+      <bpmn:incoming>f_toPrereqWait</bpmn:incoming>
+      <bpmn:outgoing>f_prereqSettled</bpmn:outgoing>
     </bpmn:callActivity>
     <bpmn:serviceTask id="record-feature-implementing" name="Record implementing">
       <bpmn:extensionElements>
@@ -500,6 +543,15 @@
         <zeebe:properties>
           <zeebe:property name="io.nanobpm.dataEnvelope.in" value="RecordFeatureImplementingIn" />
         </zeebe:properties>
+        <zeebe:ioMapping>
+          <zeebe:output source="=null" target="status" />
+          <zeebe:output source="=null" target="summary" />
+          <zeebe:output source="=null" target="pr" />
+          <zeebe:output source="=null" target="question" />
+          <zeebe:output source="=null" target="transcriptUrl" />
+          <zeebe:output source="=null" target="cellResolution" />
+          <zeebe:output source="=null" target="prerequisitePr" />
+        </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>f_toImplement</bpmn:incoming>
       <bpmn:outgoing>f_implementing</bpmn:outgoing>
@@ -599,7 +651,13 @@
       <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=deliveryVerdict != null and deliveryVerdict != "none"</bpmn:conditionExpression>
     </bpmn:sequenceFlow>
     <bpmn:sequenceFlow id="f_implementing" sourceRef="record-feature-implementing" targetRef="implement" />
-    <bpmn:sequenceFlow id="w_toRecord" sourceRef="implement" targetRef="record-feature" />
+    <bpmn:sequenceFlow id="f_toParkedGw" sourceRef="implement" targetRef="gw-parked" />
+    <bpmn:sequenceFlow id="w_toRecord" name="not parked" sourceRef="gw-parked" targetRef="record-feature" />
+    <bpmn:sequenceFlow id="f_parked" name="parked" sourceRef="gw-parked" targetRef="lock-release-parked">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=prerequisitePr != null</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="f_toPrereqWait" sourceRef="lock-release-parked" targetRef="prerequisite-wait" />
+    <bpmn:sequenceFlow id="f_prereqSettled" name="parent settled: re-acquire, then resume or escalate" sourceRef="prerequisite-wait" targetRef="gw-lock-join" />
     <bpmn:sequenceFlow id="f_toBlockedGw" sourceRef="record-feature" targetRef="gw-blocked" />
     <bpmn:sequenceFlow id="f_blocked" name="blocked" sourceRef="gw-blocked" targetRef="lock-release-blocked">
       <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=featureStatus = "blocked"</bpmn:conditionExpression>
@@ -682,11 +740,11 @@
       <bpmndi:BPMNShape id="BPMNShape_EndLockAbandoned" bpmnElement="EndLockAbandoned">
         <dc:Bounds x="1848" y="502" width="36" height="36" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="1831" y="543" width="71" height="56" />
+          <dc:Bounds x="1831" y="441" width="71" height="56" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_lock-release" bpmnElement="lock-release">
-        <dc:Bounds x="2966" y="320" width="100" height="80" />
+        <dc:Bounds x="3166" y="320" width="100" height="80" />
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_ensure-base-branch" bpmnElement="ensure-base-branch">
         <dc:Bounds x="1016" y="320" width="100" height="80" />
@@ -703,40 +761,52 @@
       <bpmndi:BPMNShape id="BPMNShape_implement" bpmnElement="implement">
         <dc:Bounds x="1816" y="320" width="100" height="80" />
       </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_gw-parked" bpmnElement="gw-parked" isMarkerVisible="true">
+        <dc:Bounds x="2016" y="335" width="50" height="50" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="2004" y="288" width="75" height="42" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_lock-release-parked" bpmnElement="lock-release-parked">
+        <dc:Bounds x="2166" y="480" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_prerequisite-wait" bpmnElement="prerequisite-wait">
+        <dc:Bounds x="2366" y="480" width="100" height="80" />
+      </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_record-feature-implementing" bpmnElement="record-feature-implementing">
         <dc:Bounds x="1616" y="320" width="100" height="80" />
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_record-feature" bpmnElement="record-feature">
-        <dc:Bounds x="2016" y="320" width="100" height="80" />
+        <dc:Bounds x="2166" y="320" width="100" height="80" />
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_gw-blocked" bpmnElement="gw-blocked" isMarkerVisible="true">
-        <dc:Bounds x="2216" y="335" width="50" height="50" />
+        <dc:Bounds x="2391" y="335" width="50" height="50" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="2211" y="316" width="60" height="14" />
+          <dc:Bounds x="2386" y="390" width="60" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_lock-release-blocked" bpmnElement="lock-release-blocked">
-        <dc:Bounds x="2366" y="640" width="100" height="80" />
-      </bpmndi:BPMNShape>
-      <bpmndi:BPMNShape id="BPMNShape_feature-blocked" bpmnElement="feature-blocked">
         <dc:Bounds x="2566" y="640" width="100" height="80" />
       </bpmndi:BPMNShape>
-      <bpmndi:BPMNShape id="BPMNShape_record-blocked-ack" bpmnElement="record-blocked-ack">
+      <bpmndi:BPMNShape id="BPMNShape_feature-blocked" bpmnElement="feature-blocked">
         <dc:Bounds x="2766" y="640" width="100" height="80" />
       </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_record-blocked-ack" bpmnElement="record-blocked-ack">
+        <dc:Bounds x="2966" y="640" width="100" height="80" />
+      </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_gw-converge" bpmnElement="gw-converge" isMarkerVisible="true">
-        <dc:Bounds x="2391" y="335" width="50" height="50" />
+        <dc:Bounds x="2591" y="335" width="50" height="50" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="2383" y="316" width="67" height="14" />
+          <dc:Bounds x="2583" y="316" width="67" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_converge" bpmnElement="converge">
-        <dc:Bounds x="2566" y="480" width="100" height="80" />
+        <dc:Bounds x="2766" y="480" width="100" height="80" />
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_End" bpmnElement="End">
-        <dc:Bounds x="3166" y="342" width="36" height="36" />
+        <dc:Bounds x="3366" y="342" width="36" height="36" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="3167" y="383" width="34" height="14" />
+          <dc:Bounds x="3367" y="383" width="34" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_be_readiness_abandoned" bpmnElement="be_readiness_abandoned">
@@ -779,8 +849,8 @@
         <di:waypoint x="1016" y="360" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_released" bpmnElement="f_released">
-        <di:waypoint x="3066" y="360" />
-        <di:waypoint x="3166" y="360" />
+        <di:waypoint x="3266" y="360" />
+        <di:waypoint x="3366" y="360" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_toPrecheck" bpmnElement="f_toPrecheck">
         <di:waypoint x="1116" y="360" />
@@ -801,26 +871,33 @@
         <di:waypoint x="1716" y="360" />
         <di:waypoint x="1816" y="360" />
       </bpmndi:BPMNEdge>
-      <bpmndi:BPMNEdge id="BPMNEdge_w_toRecord" bpmnElement="w_toRecord">
+      <bpmndi:BPMNEdge id="BPMNEdge_f_toParkedGw" bpmnElement="f_toParkedGw">
         <di:waypoint x="1916" y="360" />
         <di:waypoint x="2016" y="360" />
       </bpmndi:BPMNEdge>
-      <bpmndi:BPMNEdge id="BPMNEdge_f_toBlockedGw" bpmnElement="f_toBlockedGw">
-        <di:waypoint x="2116" y="360" />
-        <di:waypoint x="2216" y="360" />
+      <bpmndi:BPMNEdge id="BPMNEdge_w_toRecord" bpmnElement="w_toRecord">
+        <di:waypoint x="2066" y="360" />
+        <di:waypoint x="2166" y="360" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="2081" y="368" width="71" height="14" />
+        </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
-      <bpmndi:BPMNEdge id="BPMNEdge_f_notBlocked" bpmnElement="f_notBlocked">
+      <bpmndi:BPMNEdge id="BPMNEdge_f_toBlockedGw" bpmnElement="f_toBlockedGw">
         <di:waypoint x="2266" y="360" />
         <di:waypoint x="2391" y="360" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_notBlocked" bpmnElement="f_notBlocked">
+        <di:waypoint x="2441" y="360" />
+        <di:waypoint x="2591" y="360" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="2290" y="338" width="78" height="14" />
+          <dc:Bounds x="2455" y="338" width="78" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_noConverge" bpmnElement="f_noConverge">
-        <di:waypoint x="2441" y="360" />
-        <di:waypoint x="2966" y="360" />
+        <di:waypoint x="2641" y="360" />
+        <di:waypoint x="3166" y="360" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="2668" y="338" width="71" height="14" />
+          <dc:Bounds x="2868" y="338" width="71" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_lockDrainWait" bpmnElement="f_lockDrainWait">
@@ -829,7 +906,7 @@
         <di:waypoint x="666" y="580" />
         <di:waypoint x="666" y="385" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="922" y="558" width="88" height="14" />
+          <dc:Bounds x="1271" y="556" width="88" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_readiness_gate" bpmnElement="f_readiness_gate">
@@ -840,20 +917,29 @@
           <dc:Bounds x="271" y="446" width="39" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
-      <bpmndi:BPMNEdge id="BPMNEdge_f_blocked" bpmnElement="f_blocked">
-        <di:waypoint x="2241" y="385" />
-        <di:waypoint x="2241" y="680" />
-        <di:waypoint x="2366" y="680" />
+      <bpmndi:BPMNEdge id="BPMNEdge_f_parked" bpmnElement="f_parked">
+        <di:waypoint x="2041" y="385" />
+        <di:waypoint x="2041" y="520" />
+        <di:waypoint x="2166" y="520" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="2246" y="526" width="53" height="14" />
+          <dc:Bounds x="2046" y="446" width="46" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_blocked" bpmnElement="f_blocked">
+        <di:waypoint x="2441" y="360" />
+        <di:waypoint x="2546" y="360" />
+        <di:waypoint x="2546" y="680" />
+        <di:waypoint x="2566" y="680" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="2551" y="513" width="53" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_converge" bpmnElement="f_converge">
-        <di:waypoint x="2416" y="385" />
-        <di:waypoint x="2416" y="520" />
-        <di:waypoint x="2566" y="520" />
+        <di:waypoint x="2616" y="385" />
+        <di:waypoint x="2616" y="520" />
+        <di:waypoint x="2766" y="520" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="2421" y="446" width="60" height="14" />
+          <dc:Bounds x="2621" y="446" width="60" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_readiness_abandoned_recorded" bpmnElement="f_readiness_abandoned_recorded">
@@ -887,29 +973,33 @@
       <bpmndi:BPMNEdge id="BPMNEdge_f_alreadyDelivered" bpmnElement="f_alreadyDelivered">
         <di:waypoint x="1466" y="385" />
         <di:waypoint x="1466" y="420" />
-        <di:waypoint x="3016" y="420" />
-        <di:waypoint x="3016" y="400" />
+        <di:waypoint x="3216" y="420" />
+        <di:waypoint x="3216" y="400" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="2262" y="425" width="78" height="42" />
+          <dc:Bounds x="2302" y="425" width="78" height="42" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
-      <bpmndi:BPMNEdge id="BPMNEdge_f_toBlockedHuman" bpmnElement="f_toBlockedHuman">
-        <di:waypoint x="2466" y="680" />
-        <di:waypoint x="2566" y="680" />
+      <bpmndi:BPMNEdge id="BPMNEdge_f_toPrereqWait" bpmnElement="f_toPrereqWait">
+        <di:waypoint x="2266" y="520" />
+        <di:waypoint x="2366" y="520" />
       </bpmndi:BPMNEdge>
-      <bpmndi:BPMNEdge id="BPMNEdge_f_toBlockedAck" bpmnElement="f_toBlockedAck">
+      <bpmndi:BPMNEdge id="BPMNEdge_f_toBlockedHuman" bpmnElement="f_toBlockedHuman">
         <di:waypoint x="2666" y="680" />
         <di:waypoint x="2766" y="680" />
       </bpmndi:BPMNEdge>
-      <bpmndi:BPMNEdge id="BPMNEdge_f_blockedEnd" bpmnElement="f_blockedEnd">
+      <bpmndi:BPMNEdge id="BPMNEdge_f_toBlockedAck" bpmnElement="f_toBlockedAck">
         <di:waypoint x="2866" y="680" />
-        <di:waypoint x="3016" y="680" />
-        <di:waypoint x="3016" y="400" />
+        <di:waypoint x="2966" y="680" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_blockedEnd" bpmnElement="f_blockedEnd">
+        <di:waypoint x="3066" y="680" />
+        <di:waypoint x="3216" y="680" />
+        <di:waypoint x="3216" y="400" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_toEndConverged" bpmnElement="f_toEndConverged">
-        <di:waypoint x="2666" y="520" />
-        <di:waypoint x="3016" y="520" />
-        <di:waypoint x="3016" y="400" />
+        <di:waypoint x="2866" y="520" />
+        <di:waypoint x="3216" y="520" />
+        <di:waypoint x="3216" y="400" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_readiness_abandoned" bpmnElement="f_readiness_abandoned">
         <di:waypoint x="466" y="578" />
@@ -923,6 +1013,15 @@
         <di:waypoint x="866" y="418" />
         <di:waypoint x="866" y="520" />
         <di:waypoint x="1016" y="520" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_prereqSettled" bpmnElement="f_prereqSettled">
+        <di:waypoint x="2416" y="560" />
+        <di:waypoint x="2416" y="580" />
+        <di:waypoint x="666" y="580" />
+        <di:waypoint x="666" y="385" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1801" y="585" width="81" height="70" />
+        </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
     </bpmndi:BPMNPlane>
   </bpmndi:BPMNDiagram>

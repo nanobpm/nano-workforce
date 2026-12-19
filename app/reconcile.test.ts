@@ -720,3 +720,25 @@ test("#736: one instance backing several tracked rows is probed ONCE (engine tru
   };
   assertNotEquals(mirror.dispatch_status, "dispatched");
 });
+
+test("review #1392 r5: orphaning one vanished prerequisite edge never touches a live sibling sharing its subject_key", async () => {
+  const { data, raw } = freshData();
+  ensureInstanceState(raw);
+  const ins = raw.prepare(
+    `INSERT INTO feature_prerequisites (subject_key, depends_on_key, state, process_key, created_at, updated_at)
+     VALUES ('o/r#1', 'o/r#9', 'parked', ?, '2026-01-01', '2026-01-01')`,
+  );
+  ins.run("gone-1"); // vanished slice instance
+  ins.run("live-2"); // live sibling slice, no lifecycle projection row yet
+  const res = await reconcileVanishedInstances(data, {
+    now: AT,
+    runId: "van-sib",
+    engineActive: async (k: string) => k === "live-2",
+  });
+  assertEquals(res.orphanedCount, 1);
+  const states = raw.prepare("SELECT process_key, state FROM feature_prerequisites ORDER BY process_key").all();
+  assertEquals(
+    states.map((r) => `${r.process_key}=${r.state}`),
+    ["gone-1=" + ORPHANED_STATUS, "live-2=parked"],
+  );
+});

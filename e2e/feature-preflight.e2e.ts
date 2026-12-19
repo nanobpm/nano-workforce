@@ -162,7 +162,7 @@ describe("single-issue feature intake readiness gate (feature.bpmn, issue #295)"
         flows.includes("ensure-base-branch->delivery-precheck") &&
           flows.includes("gw-delivered->record-feature-implementing") &&
           flows.includes("record-feature-implementing->implement") &&
-          flows.includes("slice-branch->implement-sla-arm"),
+          flows.includes("ic_entry_gw->implement-sla-arm"),
         `the run reaches the implement agent (via the implement cell) only after the gate (flows: ${flows.join(", ")})`,
       );
       // A green probe never escalates.
@@ -224,7 +224,7 @@ describe("single-issue feature intake readiness gate (feature.bpmn, issue #295)"
       flows = takenFlows(app);
       assert.ok(flows.includes("pf_gw->pf_end"), "the probe goes green once the dependency lands");
       assert.ok(
-        flows.includes("readiness-preflight->gw-lock-join") && flows.includes("slice-branch->implement-sla-arm"),
+        flows.includes("readiness-preflight->gw-lock-join") && flows.includes("ic_entry_gw->implement-sla-arm"),
         `the run dispatches after the dependency lands (flows: ${flows.join(", ")})`,
       );
     } finally {
@@ -352,7 +352,7 @@ describe("single-issue feature intake readiness gate (feature.bpmn, issue #295)"
       assert.ok(!flows.includes("gw-readiness->readiness-preflight"), "an ungated feature never enters the preflight");
       assert.ok(
         flows.includes("record-feature-implementing->implement") &&
-          flows.includes("slice-branch->implement-sla-arm"),
+          flows.includes("ic_entry_gw->implement-sla-arm"),
         "an ungated feature reaches the implement agent (via the implement cell)",
       );
     } finally {
