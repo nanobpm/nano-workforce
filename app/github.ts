@@ -5150,3 +5150,44 @@ export async function approveWorkflowRun(repo: string, runId: number, token: str
   if (!r.ok) throw await githubHttpErrorFrom(r);
   return true;
 }
+
+/** Does the base branch require a linear history (issue #1537)? Reads the branch's ACTIVE rules
+ * (`GET /repos/{repo}/rules/branches/{branch}` — rulesets, readable without admin) and, failing a hit
+ * there, the classic branch protection (`required_linear_history.enabled`, which needs admin and so
+ * may 403/404). `true`/`false` when a read answered; `null` when neither read was possible (no
+ * transport, or every read failed) — the caller then falls back to its default. Never throws. */
+export async function fetchBaseRequiresLinearHistory(
+  repo: string,
+  branch: string,
+  token: string,
+  opts: { timeoutMs?: number } = {},
+): Promise<boolean | null> {
+  const timeoutMs = opts.timeoutMs ?? 15_000;
+  const branchPath = encodeURIComponent(branch);
+  const read = async (apiPath: string, site: string): Promise<unknown | undefined> => {
+    try {
+      if (await useGh()) return JSON.parse(await runGh(["api", apiPath], { site, timeoutMs }));
+      if (!token) return undefined;
+      const r = await githubFetch(`https://api.github.com/${apiPath}`, {
+        site,
+        headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
+        ...fetchSignal(timeoutMs),
+      });
+      if (!r.ok) return undefined;
+      return await r.json();
+    } catch {
+      return undefined;
+    }
+  };
+  const rules = await read(`repos/${repo}/rules/branches/${branchPath}`, "github.fetch-branch-rules");
+  if (Array.isArray(rules) && rules.some((x) => typeof x === "object" && x !== null && "type" in x && x.type === "required_linear_history")) {
+    return true;
+  }
+  const protection = await read(`repos/${repo}/branches/${branchPath}/protection`, "github.fetch-branch-protection");
+  if (typeof protection === "object" && protection !== null && "required_linear_history" in protection) {
+    const rlh = protection.required_linear_history;
+    if (typeof rlh === "object" && rlh !== null && "enabled" in rlh && rlh.enabled === true) return true;
+  }
+  if (Array.isArray(rules) || (typeof protection === "object" && protection !== null)) return false;
+  return null;
+}

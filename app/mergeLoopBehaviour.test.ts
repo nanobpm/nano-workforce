@@ -2142,3 +2142,42 @@ test("a CI block followed by a non-CI block that omits blockedByChecks escalates
   assertThatInstance(engine, byProcessId("merge-loop")).hasVariable("ciFixRound", 1);
   assert(completedElementIds(engine).has("merge-esc-attempt"), "the non-CI block escalates");
 });
+
+test("the per-repo conflict strategy reaches the rebase job's variables and prompt (#1537)", async () => {
+  // The strategy is seeded by `startMerge` (conflictStrategyVars) and must reach the `senior:rebase`
+  // job both as `conflictStrategy` and inside its `appendPrompt`, so the agent never chooses it.
+  let seen: Record<string, unknown> = {};
+  const engine = await boot({
+    vars: { conflictStrategy: "merge", conflictStrategyBrief: "\n\n## Conflict strategy (authoritative): `merge`" },
+    responses: {
+      "pr.merge-stall-probe": { mergeState: "conflict", failingChecks: 0, failingChecksList: "" },
+      "senior:rebase": (job) => {
+        seen = job.variables;
+        return { status: "rebased" };
+      },
+    },
+  });
+  await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });
+  await engine.advanceTime(MERGEABLE_WAIT_MS + 1);
+  assertEquals(seen.conflictStrategy, "merge");
+  assertStringIncludes(String(seen.appendPrompt), "Conflict strategy (authoritative): `merge`");
+});
+
+test("a merge loop seeded without a conflict strategy still dispatches the rebase job (#1537)", async () => {
+  // In-flight instances started before #1537 carry no `conflictStrategyBrief`; the FEEL guard must
+  // treat it as empty rather than raise an incident.
+  let seen: Record<string, unknown> | null = null;
+  const engine = await boot({
+    responses: {
+      "pr.merge-stall-probe": { mergeState: "conflict", failingChecks: 0, failingChecksList: "" },
+      "senior:rebase": (job) => {
+        seen = job.variables;
+        return { status: "rebased" };
+      },
+    },
+  });
+  await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });
+  await engine.advanceTime(MERGEABLE_WAIT_MS + 1);
+  assert(seen !== null, "rebase job dispatched");
+  assert(!String((seen as Record<string, unknown>).appendPrompt).includes("Conflict strategy"));
+});
