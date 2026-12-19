@@ -2095,3 +2095,50 @@ test("consumed merge-escalation guidance is not re-injected into a later, unrela
     assert(!String(later.appendPrompt ?? "").includes("skip the flaky lint job"), "stale guidance must not be re-injected");
   }
 });
+
+// Issue #901: a merge REFUSED at land time on a head with failing checks is a CI problem — it enters
+// fix-ci within `ciFixMax` instead of escalating "the merge did not land".
+test("a post-attempt blocked with failing checks enters fix-ci before escalating (#901)", async () => {
+  const engine = await boot({
+    responses: {
+      "pr.merge": [
+        { mergeStatus: "blocked", status: "blocked", blockedByChecks: true, attemptFailingChecks: 2, attemptFailingChecksList: "rustfmt\ncommitlint" },
+      ],
+      "senior:fix-ci": { status: "fixed" },
+    },
+  });
+  await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });
+  await engine.publishMessage({ name: "merge-ready", correlationKey: "pr-1", variables: { mergeState: "ready", failingChecks: 0, failingChecksList: "" } });
+  assertThatInstance(engine, byProcessId("merge-loop"))
+    .isActive()
+    .hasCompletedElements("attempt-merge", "fix-ci")
+    .hasVariable("ciFixRound", 1);
+  assert(!completedElementIds(engine).has("merge-esc-attempt"), "must not escalate while the CI-fix budget remains");
+});
+
+test("a post-attempt blocked WITHOUT failing checks still escalates (#901)", async () => {
+  const engine = await boot({
+    responses: { "pr.merge": { mergeStatus: "blocked", status: "blocked", blockedByChecks: false, question: "perms" } },
+  });
+  await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });
+  await engine.publishMessage({ name: "merge-ready", correlationKey: "pr-1", variables: { mergeState: "ready", failingChecks: 3, failingChecksList: "stale" } });
+  assert(completedElementIds(engine).has("merge-esc-attempt"), "a non-check block escalates");
+  assert(!completedElementIds(engine).has("fix-ci"), "a stale pre-attempt failingChecks must not route to fix-ci");
+});
+
+test("a CI block followed by a non-CI block that omits blockedByChecks escalates, not fix-ci again (#901)", async () => {
+  const engine = await boot({
+    responses: {
+      "pr.merge": [
+        { mergeStatus: "blocked", status: "blocked", blockedByChecks: true, attemptFailingChecks: 2, attemptFailingChecksList: "a\nb" },
+        { mergeStatus: "blocked", status: "blocked", question: "operator hold" },
+      ],
+      "senior:fix-ci": { status: "fixed" },
+    },
+  });
+  await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });
+  await engine.publishMessage({ name: "merge-ready", correlationKey: "pr-1", variables: { mergeState: "ready", failingChecks: 0, failingChecksList: "" } });
+  await engine.publishMessage({ name: "merge-ready", correlationKey: "pr-1", variables: { mergeState: "ready", failingChecks: 0, failingChecksList: "" } });
+  assertThatInstance(engine, byProcessId("merge-loop")).hasVariable("ciFixRound", 1);
+  assert(completedElementIds(engine).has("merge-esc-attempt"), "the non-CI block escalates");
+});
