@@ -4690,7 +4690,7 @@ export async function fetchTrialMergeAlone(
     const body = rec(await get(`repos/${repo}/actions/runs/${run.id}/jobs?per_page=100`));
     for (const j of Array.isArray(body.jobs) ? body.jobs.map(rec) : []) {
       const name = str(j.name);
-      if (name !== null) jobs.push({ name, status: str(j.status), conclusion: str(j.conclusion), runCreatedAt: run.createdAt });
+      if (name !== null) jobs.push({ name, workflowId: run.workflowId, status: str(j.status), conclusion: str(j.conclusion), runCreatedAt: run.createdAt });
     }
   }
   return trialMergeFromPrRuns({ checks, mergeable, baseTipAt, jobs });

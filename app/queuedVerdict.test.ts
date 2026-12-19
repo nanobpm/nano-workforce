@@ -10,7 +10,9 @@
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import type { PrState } from "./github.ts";
-import { MAX_NO_ENTRY_EVICTIONS, NO_ENTRY_EVICTED_OUTCOME, noEntryEvictionsExhausted, QUEUED_WITHOUT_ENTRY_WINDOW_MS, queuedVerdict, queuedWithoutEntryOverdue, trackUnconfirmedEntry } from "./service.ts";
+import { MAX_NO_ENTRY_EVICTIONS, NO_ENTRY_EVICTED_OUTCOME, noEntryEvictionsExhausted, QUEUED_WITHOUT_ENTRY_WINDOW_MS, queuedVerdict, queuedWithoutEntryOverdue, settleNoEntryRecovery, trackUnconfirmedEntry } from "./service.ts";
+import type { DataLayer } from "@nanobpm/urban";
+import { withTrackingViews } from "../test/trackingViews.ts";
 
 function st(over: Partial<PrState>): PrState {
   return {
@@ -116,4 +118,13 @@ test("noEntryEvictionsExhausted: missing-entry re-arms are bounded since the las
   assertEquals(noEntryEvictionsExhausted([e(1), e(2), e(3)]), true);
   assertEquals(MAX_NO_ENTRY_EVICTIONS, 3);
   assertEquals(noEntryEvictionsExhausted([e(1), e(2), e(3), { id: 4, outcome: "merged" }, e(5)]), false);
+});
+
+test("settleNoEntryRecovery: a failed/lost re-arm handoff never charges the recovery budget (#1474)", async () => {
+  const rows: any[] = [];
+  const data = { table: withTrackingViews(() => ({ async insert(r: any) { rows.push(r); return rows.length; } })) } as any as DataLayer;
+  assertEquals(await settleNoEntryRecovery(data, "o/r#1", "x", false), false);
+  assertEquals(rows.length, 0);
+  assertEquals(await settleNoEntryRecovery(data, "o/r#1", "x", true), true);
+  assertEquals(rows.map((r) => r.outcome), [NO_ENTRY_EVICTED_OUTCOME]);
 });

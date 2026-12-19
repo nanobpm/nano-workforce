@@ -165,6 +165,8 @@ export async function resolveTrialMergeAttention(
  *  MERGE ref — the head merged with its base at trigger time). */
 export interface PrRunJob {
   name: string;
+  /** The owning run's workflow id: same-named jobs in DIFFERENT workflows are distinct gates. */
+  workflowId: string;
   /** `completed` once finished; anything else is still running. */
   status: string | null;
   conclusion: string | null;
@@ -182,7 +184,7 @@ export interface PrRunJob {
  *   • `clean`          — every named check passed on such a fresh run.
  *   • null             — no verdict: unknown base tip, no checks, a check without a fresh completed
  *                        run (stale evidence never decides — the eviction stays counted).
- *  The latest fresh run per check name wins. */
+ *  The latest fresh run per (workflow, check name) wins; every such gate must pass for `clean`. */
 export function trialMergeFromPrRuns(input: {
   checks: readonly string[];
   mergeable: boolean | null;
@@ -194,16 +196,22 @@ export function trialMergeFromPrRuns(input: {
   if (!Number.isFinite(tipMs) || input.checks.length === 0) return null;
   let failed = false;
   for (const check of new Set(input.checks)) {
-    let latest: PrRunJob | null = null;
+    // Supersede only WITHIN one workflow: a later success in workflow B never masks workflow A's failure.
+    const latest = new Map<string, PrRunJob>();
     for (const j of input.jobs) {
       if (j.name !== check) continue;
       const at = Date.parse(j.runCreatedAt);
       if (!Number.isFinite(at) || at < tipMs) continue;
-      if (latest === null || at > Date.parse(latest.runCreatedAt)) latest = j;
+      const cur = latest.get(j.workflowId);
+      if (cur === undefined || at > Date.parse(cur.runCreatedAt)) latest.set(j.workflowId, j);
     }
-    if (latest === null || latest.status !== "completed") return null;
-    if (latest.conclusion === "failure" || latest.conclusion === "timed_out") failed = true;
-    else if (latest.conclusion !== "success") return null;
+    if (latest.size === 0) return null;
+    // Every retained gate must be decided; any failure fails, any undecided gate gives no verdict.
+    for (const j of latest.values()) {
+      if (j.status !== "completed") return null;
+      if (j.conclusion === "failure" || j.conclusion === "timed_out") failed = true;
+      else if (j.conclusion !== "success") return null;
+    }
   }
   return failed ? "suite-failed" : "clean";
 }

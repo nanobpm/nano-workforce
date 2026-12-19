@@ -112,7 +112,7 @@ test("trialMergeWaveFromTaskId parses only trial-merge task ids", () => {
 
 test("trialMergeFromPrRuns: PR-alone evidence decides only from runs fresher than the base tip (#1474)", () => {
   const tip = "2026-12-18T10:00:00Z";
-  const job = (name: string, conclusion: string | null, at: string, status = "completed") => ({ name, status, conclusion, runCreatedAt: at });
+  const job = (name: string, conclusion: string | null, at: string, status = "completed", workflowId = "ci") => ({ name, workflowId, status, conclusion, runCreatedAt: at });
   const base = { checks: ["test"], mergeable: true, baseTipAt: tip };
   assertEquals(trialMergeFromPrRuns({ ...base, mergeable: false, jobs: [] }), "merge-conflict");
   assertEquals(trialMergeFromPrRuns({ ...base, jobs: [job("test", "success", "2026-12-18T10:05:00Z")] }), "clean");
@@ -126,6 +126,19 @@ test("trialMergeFromPrRuns: PR-alone evidence decides only from runs fresher tha
     "clean",
   );
   assertEquals(trialMergeFromPrRuns({ ...base, jobs: [job("test", null, "2026-12-18T10:09:00Z", "in_progress")] }), null);
+  // Same-named jobs in different workflows are distinct gates: a later success elsewhere never masks a failure.
+  assertEquals(
+    trialMergeFromPrRuns({ ...base, jobs: [job("test", "failure", "2026-12-18T10:05:00Z", "completed", "wf-a"), job("test", "success", "2026-12-18T10:06:00Z", "completed", "wf-b")] }),
+    "suite-failed",
+  );
+  assertEquals(
+    trialMergeFromPrRuns({ ...base, jobs: [job("test", "success", "2026-12-18T10:05:00Z", "completed", "wf-a"), job("test", null, "2026-12-18T10:06:00Z", "in_progress", "wf-b")] }),
+    null,
+  );
+  assertEquals(
+    trialMergeFromPrRuns({ ...base, jobs: [job("test", "success", "2026-12-18T10:05:00Z", "completed", "wf-a"), job("test", "success", "2026-12-18T10:06:00Z", "completed", "wf-b")] }),
+    "clean",
+  );
   // Every named check needs fresh evidence.
   assertEquals(trialMergeFromPrRuns({ ...base, checks: ["test", "lint"], jobs: [job("test", "success", "2026-12-18T10:05:00Z")] }), null);
   assertEquals(trialMergeFromPrRuns({ ...base, baseTipAt: null, jobs: [job("test", "success", "2026-12-18T10:05:00Z")] }), null);
