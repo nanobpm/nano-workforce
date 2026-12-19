@@ -82,3 +82,47 @@ test("fetchPrState timeoutMs kills the paged-fallback gh child at the SHARED dea
     else process.env.NANO_PR_GITHUB_TRANSPORT = oldTransport;
   }
 });
+
+// PR #1307 closer-look: the paged path's AUXILIARY reads (merge-queue membership + review threads) must
+// also ride the shared deadline + signal, so their gh child is killed on expiry instead of outliving it.
+test("fetchPrState timeoutMs kills the auxiliary (merge-queue / review-thread) gh child at the deadline", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "nwf-gh-"));
+  const pidFile = join(dir, "pid");
+  const gh = join(dir, "gh");
+  const snap = JSON.stringify({
+    data: { repository: { p1: { state: "OPEN", commits: { nodes: [{ commit: { statusCheckRollup: { contexts: { nodes: [], pageInfo: { hasNextPage: true } } } } }] } } } },
+  });
+  writeFileSync(join(dir, "snap.json"), snap);
+  writeFileSync(join(dir, "view.json"), JSON.stringify({ state: "OPEN", mergedAt: null, mergeStateStatus: "BLOCKED", statusCheckRollup: [], isDraft: false, headRefOid: "abc", baseRefName: "main" }));
+  // The snapshot (`api graphql` with `-i`) answers incomplete → paged fallback; `pr view` answers; the
+  // auxiliary `api graphql` (no `-i`) hangs.
+  writeFileSync(
+    gh,
+    `#!/bin/sh\nif [ "$1" = "pr" ]; then cat "${join(dir, "view.json")}"; exit 0; fi\nfor a in "$@"; do if [ "$a" = "-i" ] || [ "$a" = "--include" ]; then printf 'HTTP/2.0 200 OK\\r\\nContent-Type: application/json\\r\\n\\r\\n'; cat "${join(dir, "snap.json")}"; exit 0; fi; done\necho $$ > "${pidFile}"\nexec sleep 30\n`,
+  );
+  chmodSync(gh, 0o755);
+  const oldPath = process.env.PATH;
+  const oldTransport = process.env.NANO_PR_GITHUB_TRANSPORT;
+  process.env.PATH = `${dir}:${oldPath ?? ""}`;
+  process.env.NANO_PR_GITHUB_TRANSPORT = "gh";
+  try {
+    const { fetchPrState } = await import("./github.ts");
+    await fetchPrState("o/r", 1, "", { fresh: true, timeoutMs: 1500, withMergeQueue: true, withReviewThreads: true }).catch(() => null);
+    for (let i = 0; i < 100 && !existsSync(pidFile); i++) await new Promise((r) => setTimeout(r, 20));
+    assert.ok(existsSync(pidFile), "an auxiliary gh read ran");
+    const pid = Number(readFileSync(pidFile, "utf8").trim());
+    await new Promise((r) => setTimeout(r, 300));
+    let alive = true;
+    try {
+      process.kill(pid, 0);
+    } catch {
+      alive = false;
+    }
+    if (alive) process.kill(pid, "SIGKILL");
+    assert.equal(alive, false, "the auxiliary gh child was killed at the shared deadline");
+  } finally {
+    process.env.PATH = oldPath;
+    if (oldTransport === undefined) delete process.env.NANO_PR_GITHUB_TRANSPORT;
+    else process.env.NANO_PR_GITHUB_TRANSPORT = oldTransport;
+  }
+});

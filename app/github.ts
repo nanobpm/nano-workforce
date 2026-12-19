@@ -76,6 +76,22 @@ export async function runGh(args: string[], opts: GhCallOpts): Promise<string> {
   });
 }
 
+/** An optional shared read bound (PR #1307 review): an absolute deadline and/or abort signal that a
+ * bounded caller threads into auxiliary reads so their gh children are killed on expiry. */
+export interface ReadBound {
+  readonly deadline?: number;
+  readonly signal?: AbortSignal;
+}
+
+/** Map a {@link ReadBound} to the per-call `timeoutMs`/`signal` gh options. An already-spent deadline
+ * maps to a 1ms timeout (the child is killed at once) rather than an unbounded call. */
+function boundGhOpts(bound?: ReadBound): { timeoutMs?: number; signal?: AbortSignal } {
+  const out: { timeoutMs?: number; signal?: AbortSignal } = {};
+  if (bound?.deadline !== undefined) out.timeoutMs = Math.max(1, bound.deadline - Date.now());
+  if (bound?.signal) out.signal = bound.signal;
+  return out;
+}
+
 /** Options every `gh` transport call takes: the REQUIRED call-site label (issue #1345 — no default, so
  * a new reader cannot go unattributed) and an optional kill timeout. */
 export interface GhCallOpts {
@@ -934,6 +950,7 @@ export async function fetchReviewThreads(
   repo: string,
   number: number | string,
   token: string,
+  bound?: ReadBound,
 ): Promise<ReviewThread[] | null> {
   const [owner, name] = repo.split("/");
   const query = withRateLimitCost(
@@ -948,7 +965,7 @@ export async function fetchReviewThreads(
     if (useGh) {
       const args = ["api", "graphql", "-f", `query=${query}`, "-f", `o=${owner}`, "-f", `r=${name}`, "-F", `n=${number}`];
       if (after !== null) args.push("-F", `after=${after}`);
-      const out = await runGh(args, { site: "github.fetch-review-threads" });
+      const out = await runGh(args, { site: "github.fetch-review-threads", ...boundGhOpts(bound) });
       const payload: unknown = JSON.parse(out);
       throwOnGraphqlErrors(payload);
       // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
@@ -1983,6 +2000,7 @@ export async function fetchMergeQueueMembership(
   number: number | string,
   baseBranch: string,
   token: string,
+  bound?: ReadBound,
 ): Promise<boolean | null> {
   if (!baseBranch) return null; // can't scope `mergeQueue(branch:)` without the base ref → stay conservative
   const [owner, name] = repo.split("/");
@@ -2009,7 +2027,7 @@ export async function fetchMergeQueueMembership(
         `n=${number}`,
         "-f",
         `b=${baseBranch}`,
-      ], { site: "github.fetch-merge-queue-membership" });
+      ], { site: "github.fetch-merge-queue-membership", ...boundGhOpts(bound) });
       // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
       payload = JSON.parse(out) as MergeQueueMembershipResponse;
     } else {
@@ -2470,9 +2488,10 @@ async function fetchPrStateGhPaged(
     // No further reads once the shared budget is spent or aborted (rejects; the caller already has).
     if (opts?.withMergeQueue || opts?.withReviewThreads) remaining();
     const mergeQueueEntry = opts?.withMergeQueue
-      ? await fetchMergeQueueMembership(repo, number, j.baseRefName ?? "", token)
+      ? await fetchMergeQueueMembership(repo, number, j.baseRefName ?? "", token, { deadline, signal })
       : null;
-    const unresolvedThreads = await countUnresolvedThreads(repo, number, token, opts);
+    // PR #1307 review: the auxiliary reads ride the SAME deadline + signal, so their gh children die too.
+    const unresolvedThreads = await countUnresolvedThreads(repo, number, token, opts, { deadline, signal });
     return {
       merged,
       state: merged ? "merged" : (j.state ?? "").toUpperCase() === "CLOSED" ? "closed" : "open",
@@ -2569,9 +2588,10 @@ async function countUnresolvedThreads(
   number: number | string,
   token: string,
   opts?: { withReviewThreads?: boolean },
+  bound?: ReadBound,
 ): Promise<number> {
   if (!opts?.withReviewThreads) return -1; // not probed — threads are not part of this caller's verdict
-  const threads = await fetchReviewThreads(repo, number, token).catch(() => null);
+  const threads = await fetchReviewThreads(repo, number, token, bound).catch(() => null);
   if (threads === null) return THREAD_PROBE_FAILED; // opted in but the read failed → UNKNOWN, not unprobed
   return threads.filter((t) => !t.isResolved).length;
 }
