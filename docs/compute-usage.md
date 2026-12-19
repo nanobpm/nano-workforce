@@ -121,14 +121,18 @@ aggregate it came from.
 - `order` is `cpu` (default), `wall` or `rss`, highest first. Unmeasured commands sort last with
   `null` counters. Ties are broken by agent instance key, then history item key.
 - `limit` is 1–200 (default 50). Pass `page.endCursor` back as `cursor` for the next page. The cursor
-  pins the first page's window, so pages do not shift as time passes and never skip or repeat a row.
+  pins the first page's window and its membership (rows collected after the first page are left
+  out), so pages do not shift as time passes and never skip or repeat a row.
+- `from` and `to` (together) pin an exact window; the span must equal `since`.
 - Invalid `since`, `order`, `limit`, `status` (must be `PENDING`, `COMMITTED`, `DISCARDED` or
-  `unknown`) or `cursor` values are rejected with 400.
+  `unknown`), `from`/`to` or `cursor` values (including a cursor whose window does not span
+  `since`) are rejected with 400.
 - Each execution carries workflow, agent and history identifiers, the classification enums and the
   counters. It never carries the command, arguments or output.
-- `historyUrl` points at `getAgentInstanceHistory` for the execution's agent instance (scoped to its
-  element instance). That read applies its own access check, and transcript data is not copied
+- `historyUrl` points at `getAgentInstanceHistory` for the execution's agent instance, selecting
+  its exact history item (`historyItemKey`), so it resolves however long the history is. That read applies its own access check, and transcript data is not copied
   into the projection. History the engine has already expired reads as empty, while the projection
   row stays listed.
-- Every breakdown group carries `executionsUrl`: the executions query for that row. Velocity rows
+- Every breakdown group carries `executionsUrl`: the executions query for that row, pinned to the
+  breakdown's exact `from`/`to` window so it matches the aggregate when followed later. Velocity rows
   link through it, then on to `historyUrl`.

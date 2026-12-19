@@ -23,7 +23,7 @@ function freshDb(): SqliteDb {
 const NOW = Date.parse("2026-12-20T12:00:00.000Z");
 const iso = (msAgo: number) => new Date(NOW - msAgo).toISOString();
 
-function insert(db: SqliteDb, r: { inst?: string; key: string; cpuUs?: number; wallUs?: number; rss?: number; state?: string; status?: string; family?: string; at?: string; element?: string | null }): void {
+function insert(db: SqliteDb, r: { inst?: string; key: string; cpuUs?: number; wallUs?: number; rss?: number; state?: string; status?: string; family?: string; at?: string; collectedAt?: string; element?: string | null }): void {
   const measured = (r.state ?? "measured") === "measured";
   const at = r.at ?? iso(60_000);
   db.run(
@@ -41,7 +41,7 @@ function insert(db: SqliteDb, r: { inst?: string; key: string; cpuUs?: number; w
       measured ? (r.wallUs ?? 1_000_000) : null,
       measured ? (r.cpuUs ?? 1_000_000) : null,
       measured ? (r.rss ?? 100) : null,
-      at,
+      r.collectedAt ?? at,
       at,
     ],
   );
@@ -93,6 +93,25 @@ test("pagination is stable across equal values and a moving clock, never skippin
   assertEquals(seen.at(-1), "A/u");
 });
 
+test("a row collected late INSIDE the pinned window does not skip or shift later pages", () => {
+  const db = freshDb();
+  insert(db, { key: "10", cpuUs: 10_000_000 });
+  insert(db, { key: "05", cpuUs: 5_000_000 });
+  insert(db, { key: "01", cpuUs: 1_000_000 });
+  const first = computeExecutions(db, { ...q({ limit: "1" }), nowMs: NOW });
+  assertEquals(first.items.map((e) => e.historyItemKey), ["10"]);
+  // Produced inside the window (and ahead of the cursor's sort key), but collected after page 1.
+  insert(db, { key: "20", cpuUs: 20_000_000, at: iso(30_000), collectedAt: new Date(NOW + 60_000).toISOString() });
+  const seen = ["10"];
+  let page = first;
+  while (page.page.endCursor) {
+    page = computeExecutions(db, { ...q({ limit: "1", cursor: page.page.endCursor }), nowMs: NOW + 120_000 });
+    assertEquals(page.page.totalItems, 3);
+    seen.push(...page.items.map((e) => e.historyItemKey));
+  }
+  assertEquals(seen, ["10", "05", "01"]);
+});
+
 test("invalid inputs are rejected, not ignored", () => {
   for (const bad of [{ since: "1y" }, { order: "tokens" }, { limit: "0" }, { limit: "201" }, { limit: "x" }, { status: "DONE" }, { cursor: "not-a-cursor" }]) {
     assertEquals(parseComputeExecutionsQuery(bad).ok, false, JSON.stringify(bad));
@@ -103,6 +122,30 @@ test("invalid inputs are rejected, not ignored", () => {
   const cursor = computeExecutions(db, { ...q({ limit: "1" }), nowMs: NOW }).page.endCursor ?? "";
   assertEquals(parseComputeExecutionsQuery({ cursor, order: "rss" }).ok, false);
   assertEquals(parseComputeExecutionsQuery({ cursor }).ok, true);
+  assertEquals(parseComputeExecutionsQuery({ cursor, since: "7d" }).ok, false, "cursor window must match since");
+});
+
+test("a pinned window (from/to or a crafted cursor) must span exactly the supported range", () => {
+  const from = "2026-12-19T12:00:00.000Z";
+  assertEquals(parseComputeExecutionsQuery({ from, to: "2026-12-20T12:00:00.000Z" }).ok, true);
+  for (const bad of [
+    { from },
+    { to: from },
+    { from, to: "2026-12-20T13:00:00.000Z" },
+    { from: "2026-12-20T12:00:00.000Z", to: from },
+    { from: "nope", to: "2026-12-20T12:00:00.000Z" },
+  ]) {
+    assertEquals(parseComputeExecutionsQuery(bad).ok, false, JSON.stringify(bad));
+  }
+  const crafted = (f: string, t: string) => Buffer.from(JSON.stringify({ o: "cpu", f, t, s: t, v: 1, a: "A", h: "1" }), "utf8").toString("base64url");
+  assertEquals(parseComputeExecutionsQuery({ cursor: crafted("1900-01-01T00:00:00.000Z", "2100-01-01T00:00:00.000Z") }).ok, false);
+  assertEquals(parseComputeExecutionsQuery({ cursor: crafted("2026-12-20T12:00:00.000Z", from) }).ok, false);
+  assertEquals(parseComputeExecutionsQuery({ cursor: crafted(from, "2026-12-20T12:00:00.000Z") }).ok, true);
+  assertEquals(
+    parseComputeExecutionsQuery({ cursor: crafted(from, "2026-12-20T12:00:00.000Z"), from: "2026-12-18T12:00:00.000Z", to: "2026-12-19T12:00:00.000Z" }).ok,
+    false,
+    "cursor and explicit window must agree",
+  );
 });
 
 test("status and dimension filters select the contributing commands, including superseded ones", () => {
@@ -127,8 +170,8 @@ test("rows carry identifiers, classification and counters only, plus the authori
     "measurementState", "model", "processInstanceKey", "producedAt", "repo", "rootProcessInstanceKey", "scope", "stage", "status", "wallSeconds", "worker",
   ]);
   assertEquals(e?.cpuSeconds, 2.5);
-  assertEquals(e?.historyUrl, "/app/api/agentic/agent-instances/A/history?elementInstanceKey=E1");
-  assertEquals(computeHistoryUrl({ agentInstanceKey: "B/x", elementInstanceKey: null }), "/app/api/agentic/agent-instances/B%2Fx/history");
+  assertEquals(e?.historyUrl, "/app/api/agentic/agent-instances/A/history?historyItemKey=7");
+  assertEquals(computeHistoryUrl({ agentInstanceKey: "B/x", historyItemKey: "8" }), "/app/api/agentic/agent-instances/B%2Fx/history?historyItemKey=8");
 });
 
 test("deleted history: an execution whose engine history expired is still listed from the projection", () => {
@@ -145,9 +188,16 @@ test("a Velocity breakdown row links to exactly the executions behind its aggreg
   insert(db, { key: "1", family: "npm" });
   insert(db, { key: "2", family: "git" });
   const g = computeBreakdown(db, { since: "7d", by: "command", nowMs: NOW, filters: { status: "COMMITTED" } }).groups.find((x) => x.key === "git");
-  assertEquals(g?.executionsUrl, "/app/api/compute/executions?since=7d&command=git&status=COMMITTED");
+  assertEquals(
+    g?.executionsUrl,
+    `/app/api/compute/executions?since=7d&from=${encodeURIComponent(iso(7 * 24 * 3_600_000))}&to=${encodeURIComponent(iso(0))}&command=git&status=COMMITTED`,
+  );
   const query = Object.fromEntries(new URL(g?.executionsUrl ?? "", "http://localhost").searchParams);
-  const out = computeExecutions(db, { ...q(query), nowMs: NOW });
+  // Followed later: the link carries the breakdown's exact window, so a newer command in the new
+  // "last 7d" does not join it and the drill-down still matches the aggregate.
+  insert(db, { key: "3", family: "git", at: new Date(NOW + 60_000).toISOString() });
+  const out = computeExecutions(db, { ...q(query), nowMs: NOW + 3_600_000 });
+  assertEquals([out.from, out.to], [iso(7 * 24 * 3_600_000), iso(0)]);
   assertEquals([out.page.totalItems, out.items[0]?.historyItemKey], [g?.commands, "2"]);
   assertEquals(computeExecutionsUrl({ since: "24h", filters: {}, order: "rss" }), "/app/api/compute/executions?since=24h&order=rss");
 });

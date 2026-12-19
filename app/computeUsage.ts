@@ -131,7 +131,7 @@ function nz(v: string | null | undefined): string {
  *  `unknown` for all of them, and a command produced before the recorded activation is `unknown`
  *  too — never charged to a worker that cannot be shown to own it. A missing join
  *  stays `unknown`. */
-export function computeRows(db: SqliteDb, fromIso: string, toIso: string): ComputeRow[] {
+export function computeRows(db: SqliteDb, fromIso: string, toIso: string, collectedAtOrBefore: string | null = null): ComputeRow[] {
   const rows = db.all<{
     agent_instance_key: string;
     history_item_key: string;
@@ -168,8 +168,8 @@ export function computeRows(db: SqliteDb, fromIso: string, toIso: string): Compu
        LEFT JOIN agent_job_attempts a ON a.job_key = u.job_key
        LEFT JOIN (SELECT job_key, COUNT(DISTINCT activation_key) AS n FROM compute_command_usage
                    WHERE activation_key IS NOT NULL GROUP BY job_key) ac ON ac.job_key = u.job_key
-      WHERE u.produced_at >= ? AND u.produced_at < ?`,
-    [canonicalProducedAt(fromIso) ?? fromIso, canonicalProducedAt(toIso) ?? toIso],
+      WHERE u.produced_at >= ? AND u.produced_at < ? AND (? IS NULL OR u.collected_at <= ?)`,
+    [canonicalProducedAt(fromIso) ?? fromIso, canonicalProducedAt(toIso) ?? toIso, collectedAtOrBefore, collectedAtOrBefore],
   );
   return rows.map((r) => ({
     agentInstanceKey: r.agent_instance_key,
@@ -294,7 +294,7 @@ export function computeBreakdown(db: SqliteDb, opts: { since: ComputeRange; nowM
     groups.set(r[opts.by], list);
   }
   const out = [...groups.entries()]
-    .map(([key, g]): ComputeGroup => ({ key, ...metricsOf(g), executionsUrl: computeExecutionsUrl({ since: opts.since, filters: { ...filters, [opts.by]: key } }) }))
+    .map(([key, g]): ComputeGroup => ({ key, ...metricsOf(g), executionsUrl: computeExecutionsUrl({ since: opts.since, from, to, filters: { ...filters, [opts.by]: key } }) }))
     .sort((a, b) => (b.cpuSeconds ?? -1) - (a.cpuSeconds ?? -1) || b.commands - a.commands || a.key.localeCompare(b.key));
   return { since: opts.since, from, to, filters, by: opts.by, groups: out, collection: computeCollection(db, opts.nowMs) };
 }
@@ -323,18 +323,32 @@ export const COMPUTE_EXECUTIONS_MAX_LIMIT = 200;
 const COMPUTE_PATH = "/app/api/compute";
 const HISTORY_PATH = "/app/api/agentic/agent-instances/";
 
-/** Cursor = the pinned window plus the last row's sort key, so later pages neither shift with `now`
- *  nor skip or repeat rows on ties. Opaque base64url JSON. */
+/** Cursor = the pinned window, the membership snapshot (`s`: only rows collected at or before the
+ *  first page), plus the last row's sort key — so later pages neither shift with `now`, nor skip a
+ *  late-collected row, nor skip or repeat rows on ties. Opaque base64url JSON. */
 interface ExecutionCursor {
   o: ComputeExecutionOrder;
   f: string;
   t: string;
+  s: string;
   v: number | null;
   a: string;
   h: string;
 }
 
-export type ExecutionsQueryResult = { ok: true; value: { since: ComputeRange; order: ComputeExecutionOrder; limit: number; filters: ComputeFilters; cursor: ExecutionCursor | null } } | { ok: false; error: string };
+export type ExecutionsQueryResult =
+  | { ok: true; value: { since: ComputeRange; order: ComputeExecutionOrder; limit: number; filters: ComputeFilters; window: { from: string; to: string } | null; cursor: ExecutionCursor | null } }
+  | { ok: false; error: string };
+
+/** A pinned window is valid only when both ends parse and its span is exactly the `since` range —
+ *  so neither a `from`/`to` pair nor a crafted cursor can widen a read past the supported ranges.
+ *  Returns the canonical ISO pair, or null. */
+function validWindow(since: ComputeRange, from: string, to: string): { from: string; to: string } | null {
+  const f = Date.parse(from);
+  const t = Date.parse(to);
+  if (!Number.isFinite(f) || !Number.isFinite(t) || t - f !== RANGE_MS[since]) return null;
+  return { from: new Date(f).toISOString(), to: new Date(t).toISOString() };
+}
 
 const STATUS_FILTER_VALUES: readonly string[] = [...COMMIT_STATUSES, UNKNOWN];
 
@@ -348,11 +362,12 @@ function decodeCursor(raw: string): ExecutionCursor | null {
     if (!isRecord(v)) return null;
     const { o, f, t, a, h } = v;
     const val = v.v;
+    const snap = v.s;
     const order = COMPUTE_EXECUTION_ORDERS.find((x) => x === o);
-    if (!order || typeof f !== "string" || typeof t !== "string" || typeof a !== "string" || typeof h !== "string") return null;
+    if (!order || typeof f !== "string" || typeof t !== "string" || typeof snap !== "string" || typeof a !== "string" || typeof h !== "string") return null;
     if (!(val === null || (typeof val === "number" && Number.isFinite(val)))) return null;
-    if (!Number.isFinite(Date.parse(f)) || !Number.isFinite(Date.parse(t))) return null;
-    return { o: order, f, t, v: val, a, h };
+    if (!Number.isFinite(Date.parse(snap))) return null;
+    return { o: order, f, t, s: snap, v: val, a, h };
   } catch {
     return null;
   }
@@ -377,14 +392,25 @@ export function parseComputeExecutionsQuery(query: Record<string, string | numbe
   if (!Number.isInteger(limit) || limit < 1 || limit > COMPUTE_EXECUTIONS_MAX_LIMIT) return { ok: false, error: `limit must be an integer from 1 to ${COMPUTE_EXECUTIONS_MAX_LIMIT}` };
   const filters = parseComputeFilters(Object.fromEntries(COMPUTE_DIMENSIONS.map((d) => [d, str(d)])));
   if (filters.status !== undefined && !STATUS_FILTER_VALUES.includes(filters.status)) return { ok: false, error: `status must be one of ${STATUS_FILTER_VALUES.join(", ")}` };
+  const rawFrom = str("from")?.trim() || undefined;
+  const rawTo = str("to")?.trim() || undefined;
+  let window: { from: string; to: string } | null = null;
+  if (rawFrom !== undefined || rawTo !== undefined) {
+    window = rawFrom !== undefined && rawTo !== undefined ? validWindow(since, rawFrom, rawTo) : null;
+    if (!window) return { ok: false, error: `from and to must be given together as dates spanning exactly ${since}` };
+  }
   const rawCursor = str("cursor")?.trim();
   let cursor: ExecutionCursor | null = null;
   if (rawCursor) {
     cursor = decodeCursor(rawCursor);
     if (!cursor) return { ok: false, error: "cursor is malformed" };
     if (cursor.o !== order) return { ok: false, error: "cursor was issued for a different order" };
+    const cw = validWindow(since, cursor.f, cursor.t);
+    if (!cw) return { ok: false, error: `cursor window does not span ${since}` };
+    if (window && (window.from !== cw.from || window.to !== cw.to)) return { ok: false, error: "cursor was issued for a different window" };
+    cursor = { ...cursor, f: cw.from, t: cw.to };
   }
-  return { ok: true, value: { since, order, limit, filters, cursor } };
+  return { ok: true, value: { since, order, limit, filters, window, cursor } };
 }
 
 function metricOf(r: ComputeRow, order: ComputeExecutionOrder): number | null {
@@ -402,15 +428,19 @@ function compareExecutions(av: number | null, aa: string, ah: string, bv: number
   return aa < ba ? -1 : aa > ba ? 1 : ah < bh ? -1 : ah > bh ? 1 : 0;
 }
 
-/** The authorized history read for one execution, scoped to its element instance when known. */
-export function computeHistoryUrl(r: { agentInstanceKey: string; elementInstanceKey: string | null }): string {
-  const q = r.elementInstanceKey ? `?${new URLSearchParams({ elementInstanceKey: r.elementInstanceKey })}` : "";
-  return `${HISTORY_PATH}${encodeURIComponent(r.agentInstanceKey)}/history${q}`;
+/** The authorized history read selecting exactly this execution's history item, so it is reachable
+ *  however long the agent's history is (not only within the engine's first page). */
+export function computeHistoryUrl(r: { agentInstanceKey: string; historyItemKey: string }): string {
+  return `${HISTORY_PATH}${encodeURIComponent(r.agentInstanceKey)}/history?${new URLSearchParams({ historyItemKey: r.historyItemKey })}`;
 }
 
 /** The drill-down link a Velocity row (a breakdown group) carries: the executions behind it. */
-export function computeExecutionsUrl(opts: { since: ComputeRange; filters: ComputeFilters; order?: ComputeExecutionOrder }): string {
+export function computeExecutionsUrl(opts: { since: ComputeRange; from?: string; to?: string; filters: ComputeFilters; order?: ComputeExecutionOrder }): string {
   const q = new URLSearchParams({ since: opts.since });
+  if (opts.from !== undefined && opts.to !== undefined) {
+    q.set("from", opts.from);
+    q.set("to", opts.to);
+  }
   for (const d of COMPUTE_DIMENSIONS) {
     const v = opts.filters[d];
     if (v !== undefined) q.set(d, v);
@@ -421,15 +451,26 @@ export function computeExecutionsUrl(opts: { since: ComputeRange; filters: Compu
 
 export function computeExecutions(
   db: SqliteDb,
-  opts: { since: ComputeRange; nowMs: number; order: ComputeExecutionOrder; limit: number; filters?: ComputeFilters; cursor?: ExecutionCursor | null },
+  opts: {
+    since: ComputeRange;
+    nowMs: number;
+    order: ComputeExecutionOrder;
+    limit: number;
+    filters?: ComputeFilters;
+    window?: { from: string; to: string } | null;
+    cursor?: ExecutionCursor | null;
+  },
 ): ComputeExecutions {
   const cursor = opts.cursor ?? null;
   const window = windowOf(opts.since, opts.nowMs);
-  const from = cursor ? cursor.f : new Date(window.fromMs).toISOString();
-  const to = cursor ? cursor.t : new Date(window.toMs).toISOString();
+  const from = cursor ? cursor.f : (opts.window?.from ?? new Date(window.fromMs).toISOString());
+  const to = cursor ? cursor.t : (opts.window?.to ?? new Date(window.toMs).toISOString());
+  // Membership snapshot: a row collected after the first page would otherwise slot in before the
+  // cursor's sort key and be skipped (or shift totals) — later pages see the first page's set.
+  const snapshot = cursor ? cursor.s : new Date(opts.nowMs).toISOString();
   const filters = opts.filters ?? {};
   const order = opts.order;
-  const rows = applyFilters(computeRows(db, from, to), filters)
+  const rows = applyFilters(computeRows(db, from, to, snapshot), filters)
     .map((r) => ({ r, v: metricOf(r, order) }))
     .sort((x, y) => compareExecutions(x.v, x.r.agentInstanceKey, x.r.historyItemKey, y.v, y.r.agentInstanceKey, y.r.historyItemKey));
   const start = cursor ? rows.findIndex((x) => compareExecutions(x.v, x.r.agentInstanceKey, x.r.historyItemKey, cursor.v, cursor.a, cursor.h) > 0) : 0;
@@ -472,7 +513,7 @@ export function computeExecutions(
     page: {
       totalItems: rows.length,
       limit: opts.limit,
-      endCursor: hasMore && last ? encodeCursor({ o: order, f: from, t: to, v: last.v, a: last.r.agentInstanceKey, h: last.r.historyItemKey }) : null,
+      endCursor: hasMore && last ? encodeCursor({ o: order, f: from, t: to, s: snapshot, v: last.v, a: last.r.agentInstanceKey, h: last.r.historyItemKey }) : null,
     },
     collection: computeCollection(db, opts.nowMs),
   };

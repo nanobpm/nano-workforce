@@ -79,6 +79,9 @@ export interface AgentHistoryQuery {
   readonly role?: AgentHistoryRecord["role"];
   readonly loopIteration?: number;
   readonly elementInstanceKey?: string;
+  /** Select ONE history item (e.g. a compute drill-down's command), reachable even past the first
+   *  engine page of a long history (issue #1560 review). */
+  readonly historyItemKey?: string;
 }
 
 /** Drop an empty/blank string filter value (No Drift Surfaces — the presence rule the key selectors
@@ -271,7 +274,7 @@ export function cachedAgentHistoryReader(
     }
   };
   return (reader, agentInstanceKey, query = {}) =>
-    shared(reader, JSON.stringify([agentInstanceKey, query.role, query.loopIteration, query.elementInstanceKey]), () =>
+    shared(reader, JSON.stringify([agentInstanceKey, query.role, query.loopIteration, query.elementInstanceKey, query.historyItemKey]), () =>
       limited(() => readAgentHistory(reader, agentInstanceKey, query)),
     );
 }
@@ -307,6 +310,7 @@ export async function readAgentHistory(
     ...(query.role !== undefined ? { role: query.role } : {}),
     ...(query.loopIteration !== undefined ? { loopIteration: query.loopIteration } : {}),
     ...(present(query.elementInstanceKey) ? { elementInstanceKey: query.elementInstanceKey } : {}),
+    ...(present(query.historyItemKey) ? { historyItemKey: query.historyItemKey } : {}),
   };
 
   // allSettled, not all: a rejection must not return (and so release a concurrency slot) while the

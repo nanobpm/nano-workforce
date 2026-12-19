@@ -7134,6 +7134,18 @@ paths:
             type: string
             enum: ["24h", "7d", "30d", "90d"]
           description: "The range (default 24h). Ignored for later pages: the cursor pins the window."
+        - name: from
+          in: query
+          required: false
+          schema: { type: string, format: date-time }
+          example: "2026-01-01T00:00:00.000Z"
+          description: "Pin the window start (with `to`; the span must equal `since`). Breakdown drill-down links carry the breakdown's exact window so the executions match the aggregate."
+        - name: to
+          in: query
+          required: false
+          schema: { type: string, format: date-time }
+          example: "2026-01-02T00:00:00.000Z"
+          description: "Pin the window end (exclusive; with `from`)."
         - name: order
           in: query
           required: false
@@ -7689,6 +7701,13 @@ paths:
           schema:
             type: string
           description: Only turns produced under this element instance.
+        - name: historyItemKey
+          in: query
+          example: "2251799813685260"
+          required: false
+          schema:
+            type: string
+          description: Only this one history item (e.g. the command a compute drill-down links to), reachable beyond the first engine page.
       responses:
         "200":
           description: The agent instance's history (turns + metrics), possibly empty.
