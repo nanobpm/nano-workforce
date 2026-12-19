@@ -2682,6 +2682,15 @@ export function workforceOwnedProcessKeys(data: DataLayer): string[] {
 }
 
 /** Issue #1344: the PRs this pass's stages will read — every PR row on an active status. */
+/** Issue #1421: the PRs a review-only sweep needs — exactly the `waiting_review` rows pollReviews visits. */
+export function reviewWaiterRefs(data: DataLayer): { repo: string; number: number }[] {
+  const rows = data.source().db.all<{ pr_key: string }>("SELECT pr_key FROM pull_requests WHERE status = 'waiting_review'");
+  return rows.flatMap((r) => {
+    const p = parsePr(r.pr_key);
+    return p ? [{ repo: p.repo, number: p.number }] : [];
+  });
+}
+
 export function trackedPrRefs(data: DataLayer): { repo: string; number: number }[] {
   return data.source().db.all<{ repo: string; number: number }>(
     `SELECT DISTINCT repo, number FROM pull_requests WHERE status IN (${PR_ACTIVE_STATUSES.map(() => "?").join(",")})`,
@@ -9405,7 +9414,7 @@ export async function pollOnce(
   engine: EngineClient,
   token: string,
   engineRest?: EngineRest,
-  opts: { github?: boolean } = {},
+  opts: { github?: boolean; reviews?: boolean } = {},
 ) {
   // Issue #1344: the whole pass reuses the snapshots its prefetch validated (pass-scoped lifetime).
   return runInPollPass(() => pollOncePass(data, engine, token, engineRest, opts));
@@ -9416,11 +9425,22 @@ async function pollOncePass(
   engine: EngineClient,
   token: string,
   engineRest: EngineRest | undefined,
-  opts: { github?: boolean },
+  opts: { github?: boolean; reviews?: boolean },
 ) {
   // `github: false` skips the GitHub-consuming stages (quota-paced by the caller, issue #1183) while
   // the local/engine reconciliation stages still run on the base cadence.
   const github = opts.github !== false;
+  // Issue #1421: a quota-paced tick (`github: false`) still runs the review sweep when the caller
+  // grants it from the reserved review budget, so pacing never delays detecting a newly parked PR.
+  // Only PRs waiting on a review are fingerprinted (pollReviews visits nothing else), without
+  // evicting the other cached snapshots; with no waiter the sweep spends nothing.
+  if (!github && opts.reviews === true) {
+    const waiters = reviewWaiterRefs(data);
+    if (waiters.length > 0) {
+      await prefetchPrSnapshots(waiters, token, { retain: false });
+      await withGithubStage("reviews", () => pollReviews(data, engine, token));
+    }
+  }
   if (github) {
     // Issue #1344: build this pass's PR snapshot set ONCE (batched fingerprint + changed-only full
     // reads); every stage's `fetchPrState` then reads it instead of re-querying GitHub per stage.
