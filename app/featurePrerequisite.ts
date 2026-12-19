@@ -48,6 +48,10 @@ export interface ParkedFeature {
   since: string;
 }
 
+/** The case-insensitive identity of a PR key: GitHub treats `Owner/Repo#7` and `owner/repo#7` as the
+ *  same PR, so every PR-key comparison here goes through this one fold. */
+const prKeyIdentity = (key: string): string => key.toLowerCase();
+
 const str = (v: unknown): string | null => (typeof v === "string" && v.trim().length > 0 ? v.trim() : null);
 
 /** Every distinct PR named in free text: a canonical PR URL or an `owner/repo#N` shorthand, plus a bare
@@ -58,10 +62,15 @@ export function prRefsIn(text: string, repo?: string | null): string[] {
     .split(/[\s()[\]{}<>,;"'`*]+/)
     .map((t) => t.replace(/[.:!?]+$/, ""))
     .filter((t) => t.length > 0);
-  const keys = new Set<string>();
+  // GitHub owner/repo names are case-insensitive, so two spellings of one PR are ONE parent: dedupe on
+  // the case-folded key, keeping the first spelling seen.
+  const keys = new Map<string, string>();
+  const add = (k: string) => {
+    if (!keys.has(prKeyIdentity(k))) keys.set(prKeyIdentity(k), k);
+  };
   for (const t of tokens) {
     const p = parsePr(t);
-    if (p) keys.add(p.prKey);
+    if (p) add(p.prKey);
   }
   // Bare `#N` / `PR N` refs are collected ALONGSIDE qualified ones (the Set deduplicates), so a text
   // naming `o/r#7` and a bare `#8` stays ambiguous (two parents) instead of silently parking on one.
@@ -71,10 +80,10 @@ export function prRefsIn(text: string, repo?: string | null): string[] {
       const prev = i > 0 ? tokens[i - 1].toLowerCase() : "";
       const num = /^#\d+$/.test(t) ? t.slice(1) : /^\d+$/.test(t) && (prev === "pr" || prev === "request") ? t : null;
       const p = num ? parsePr(`${r}#${num}`) : null;
-      if (p) keys.add(p.prKey);
+      if (p) add(p.prKey);
     });
   }
-  return [...keys];
+  return [...keys.values()];
 }
 
 /** Wording that says the work is blocked on a PR that has not merged yet (the "wait or stack?" shape). */
@@ -99,7 +108,9 @@ export function detectPrerequisite(input: {
 }): string | null {
   const status = str(input.status)?.toLowerCase() ?? null;
   const ownPr = parsePr(str(input.pr) ?? "")?.prKey ?? null;
-  const notSelf = (key: string | null): string | null => (key !== null && key === ownPr ? null : key);
+  // Case-insensitive: a differently-cased spelling of the attempt's own PR is still itself.
+  const notSelf = (key: string | null): string | null =>
+    key !== null && ownPr !== null && prKeyIdentity(key) === prKeyIdentity(ownPr) ? null : key;
   const explicit = parsePr(str(input.blockedOnPr) ?? "");
   if (explicit && (status === WAITING_STATUS || status === "escalated")) return notSelf(explicit.prKey);
   if (status !== WAITING_STATUS && status !== "escalated") return null;

@@ -79,3 +79,27 @@ test("stacking on a PR alone is not a prerequisite wait (a decision question sti
     null,
   );
 });
+
+test("review #1392: a differently-cased spelling of the attempt's own PR is still itself", () => {
+  // GitHub owner/repo names are case-insensitive: O/R#7 and o/r#7 are the same PR.
+  assertEquals(detectPrerequisite({ status: "waiting", blockedOnPr: "O/R#7", pr: "o/r#7" }), null);
+  assertEquals(
+    detectPrerequisite({ status: "waiting", blockedOnPr: "o/r#7", pr: "https://github.com/O/R/pull/7" }),
+    null,
+  );
+  assertEquals(
+    detectPrerequisite({
+      status: "escalated",
+      pr: "Owner/Repo#7",
+      question: "Which API should I implement?",
+      summary: "Work preserved in the unmerged draft PR owner/repo#7",
+    }),
+    null,
+  );
+  // Two spellings of ONE parent are one ref (not ambiguous), and it still parks.
+  assertEquals(prRefsIn("Blocked on unmerged O/R#3, see https://github.com/o/r/pull/3"), ["O/R#3"]);
+  assertEquals(
+    detectPrerequisite({ status: "escalated", question: "Wait for O/R#3 to merge? (https://github.com/o/r/pull/3)" }),
+    "O/R#3",
+  );
+});
