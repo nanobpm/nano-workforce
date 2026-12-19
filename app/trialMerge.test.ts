@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import { assertEquals, assertRejects } from "#test-assert";
 import {
+  listingIncomplete,
   type PrWorkflowRun,
   recordTrialMergeAudit,
   resolveTrialMergeAttention,
@@ -168,4 +169,13 @@ test("selectTrialRuns: only this PR's runs at the current head+base, latest per 
     "b",
   );
   assertEquals(picked.map((r) => r.id).sort(), ["new", "other"]);
+});
+
+test("listingIncomplete: a truncated or count-less page is not complete evidence (#1474)", () => {
+  assertEquals(listingIncomplete({ total_count: 101, jobs: new Array(100).fill({}) }, "jobs"), true);
+  assertEquals(listingIncomplete({ total_count: 150, workflow_runs: new Array(100).fill({}) }, "workflow_runs"), true);
+  assertEquals(listingIncomplete({ jobs: [] }, "jobs"), true);
+  assertEquals(listingIncomplete({ total_count: 1 }, "jobs"), true);
+  assertEquals(listingIncomplete({ total_count: 2, jobs: [{}, {}] }, "jobs"), false);
+  assertEquals(listingIncomplete({ total_count: 0, workflow_runs: [] }, "workflow_runs"), false);
 });

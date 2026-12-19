@@ -27,7 +27,7 @@ import type { MergeProtocol } from "./mergeProtocol.ts";
 import { parsePr } from "./prParse.ts";
 import { fetchPrSnapshot, type GraphqlPost, type PrRef, type PrSnapshot, PrSnapshotStore, type RefreshStats, refreshPrSnapshots } from "./prSnapshot.ts";
 import { normalizePrTitle } from "./prTitle.ts";
-import { type PrRunJob, type PrWorkflowRun, selectTrialRuns, type TrialMergeResult, trialMergeFromPrRuns } from "./trialMerge.ts";
+import { listingIncomplete, type PrRunJob, type PrWorkflowRun, selectTrialRuns, type TrialMergeResult, trialMergeFromPrRuns } from "./trialMerge.ts";
 
 /** A GitHub pull-request review, narrowed to the fields the poller needs. */
 export interface GhReview {
@@ -4675,6 +4675,8 @@ export async function fetchTrialMergeAlone(
   // The PR's recorded base sha must still be the base branch tip, or no run can be current evidence.
   const currentBase = baseSha !== null && str(tip.sha) === baseSha ? baseSha : null;
   const runsBody = rec(await get(`repos/${repo}/actions/runs?event=pull_request&head_sha=${headSha}&per_page=100`));
+  // A truncated listing could omit a workflow's failing latest run: no verdict rather than a false clean.
+  if (listingIncomplete(runsBody, "workflow_runs")) return null;
   const runs: PrWorkflowRun[] = (Array.isArray(runsBody.workflow_runs) ? runsBody.workflow_runs.map(rec) : []).map((r) => ({
     id: String(r.id),
     workflowId: String(r.workflow_id),
@@ -4692,6 +4694,8 @@ export async function fetchTrialMergeAlone(
   const incompleteRuns = selected.filter((r) => r.status !== "completed").length;
   for (const run of selected) {
     const body = rec(await get(`repos/${repo}/actions/runs/${run.id}/jobs?per_page=100`));
+    // Same class: a job past the first page could be a failing same-named gate.
+    if (listingIncomplete(body, "jobs")) return null;
     for (const j of Array.isArray(body.jobs) ? body.jobs.map(rec) : []) {
       const name = str(j.name);
       if (name !== null) jobs.push({ name, workflowId: run.workflowId, status: str(j.status), conclusion: str(j.conclusion), runCreatedAt: run.createdAt });

@@ -253,3 +253,13 @@ export function selectTrialRuns(runs: readonly PrWorkflowRun[], prNumber: number
   }
   return [...latest.values()];
 }
+
+/** Issue #1474: a paged GitHub listing (`{ total_count, <key>: [...] }`) is complete evidence only
+ * when every reported entry was retrieved. A truncated (or count-less) page could hide a failing
+ * gate, so callers must treat it as unreadable — no verdict — rather than as the full set. */
+export function listingIncomplete(body: Record<string, unknown>, key: string): boolean {
+  const items = body[key];
+  if (!Array.isArray(items)) return true;
+  const total = body.total_count;
+  return typeof total !== "number" || total > items.length;
+}
