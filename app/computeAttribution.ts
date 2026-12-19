@@ -27,6 +27,8 @@
 //   - Superseded (DISCARDED) and in-flight (PENDING) attempts COUNT; their split is reported by
 //     attempt status. A status change is an upsert in the projection, so it never double counts.
 import type { SqliteDb } from "@nanobpm/urban";
+import { DELIVERY_UNIT_TERMINAL_STATUSES } from "./deliveryUnitStatus.ts";
+import { PR_TERMINAL_STATUSES } from "./pullRequestReadModel.ts";
 
 /** The cohort windows of the per-merged-PR / per-completed-feature report. */
 export const COMPUTE_RANGES = ["24h", "7d", "30d", "90d"] as const;
@@ -65,6 +67,9 @@ export function computeStage(processDefinitionId: string | null, elementId: stri
   const el = (elementId ?? "").toLowerCase();
   if (/fix[-_]?ci/.test(el)) return "fix-ci";
   if (el.includes("rebase")) return "rebase";
+  // An explicit merge task (e.g. plan-fanout's `trial-merge`) is merge work in ANY process — it must
+  // not fall to its host process's default stage and hide merge CPU under `plan`.
+  if (/(^|[-_])merge([-_]|$)/.test(el)) return "merge";
   if (!processDefinitionId) return "unknown";
   const base = STAGE_BY_PROCESS[processDefinitionId];
   if (base) return base;
@@ -208,7 +213,7 @@ interface UnitRow {
   process_key: string | null;
   delivery_status: string | null;
   status: string | null;
-  updated_at: string | null;
+  engine_completed_at: string | null;
 }
 interface PrRow {
   pr_key: string;
@@ -230,8 +235,16 @@ interface CorrRow {
   host: string | null;
 }
 
-const UNIT_TERMINAL = new Set(["converged", "merged", "done", "skipped", "blocked", "failed", "abandoned"]);
-const PR_TERMINAL = new Set(["merged", "converged", "abandoned"]);
+// The canonical terminal vocabularies — never a local copy that can drift.
+const UNIT_TERMINAL: ReadonlySet<string> = new Set(DELIVERY_UNIT_TERMINAL_STATUSES);
+const PR_TERMINAL: ReadonlySet<string> = new Set(PR_TERMINAL_STATUSES);
+/** urban's canonical engine instance-state sidecar (`_urban_instance_state`, ADR 0065). */
+const INSTANCE_STATE_TABLE = "_urban_instance_state";
+interface EngineEndRow {
+  process_instance_key: string;
+  state: string;
+  updated_at: string;
+}
 
 /** The lineage lookups, read once per request from existing tables. */
 export class AttributionIndex {
@@ -242,10 +255,19 @@ export class AttributionIndex {
   private readonly prByProcess = new Map<string, string>();
   private readonly roundsByProcess = new Map<string, RoundRow[]>();
   private readonly hostByJob = new Map<string, string>();
+  /** Engine-settled instances (COMPLETED / TERMINATED) and the time they settled. The store only
+   *  bumps `updated_at` on a state change, so for a settled instance it IS the terminal transition. */
+  private readonly engineEnd = new Map<string, { state: string; at: string }>();
 
   constructor(db: SqliteDb) {
+    const hasEngineState = db.all<{ n: number }>("SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name = ?", [INSTANCE_STATE_TABLE])[0]?.n;
+    if (hasEngineState)
+      for (const e of db.all<EngineEndRow>(
+        `SELECT process_instance_key, state, updated_at FROM ${INSTANCE_STATE_TABLE} WHERE state IN ('COMPLETED', 'TERMINATED')`,
+      ))
+        this.engineEnd.set(e.process_instance_key, { state: e.state, at: e.updated_at });
     for (const u of db.all<UnitRow>(
-      "SELECT unit_id, kind, parent_unit_id, repo, title, pr_key, process_key, delivery_status, status, updated_at FROM delivery_units",
+      "SELECT unit_id, kind, parent_unit_id, repo, title, pr_key, process_key, delivery_status, status, engine_completed_at FROM delivery_units",
     ))
       this.units.set(u.unit_id, u);
     for (const u of this.units.values()) {
@@ -258,7 +280,11 @@ export class AttributionIndex {
       if (p.process_key) this.prByProcess.set(p.process_key, p.pr_key);
     }
     for (const r of db.all<RoundRow>(
-      "SELECT pr_key, round_no, process_instance_key, started_at, ended_at FROM rounds WHERE process_instance_key IS NOT NULL ORDER BY started_at",
+      // One boundary per round: rounds are persisted at the END of the round (started_at and
+      // ended_at are both the persistence time), so a round's execution interval is
+      // (previous round's end, this round's end]. Escalation rows share a round_no; keep the last.
+      `SELECT pr_key, round_no, process_instance_key, MIN(started_at) AS started_at, MAX(COALESCE(ended_at, started_at)) AS ended_at
+         FROM rounds WHERE process_instance_key IS NOT NULL GROUP BY process_instance_key, pr_key, round_no ORDER BY ended_at, round_no`,
     )) {
       const list = this.roundsByProcess.get(r.process_instance_key) ?? [];
       list.push(r);
@@ -294,18 +320,42 @@ export class AttributionIndex {
     return null;
   }
 
-  /** The review round an execution fell in (its process instance + produced_at window), if any. */
+  /** The review round an execution fell in: the first persisted round whose end is at or after the
+   *  execution (rounds persist at their end). An execution after the last persisted round (a round
+   *  still in flight, or post-loop work) or without a timestamp has no round linkage and is kept in
+   *  an explicit `round unknown` bucket rather than guessed or dropped. */
   round(g: Pick<UsageGroup, "process_instance_key" | "root_process_instance_key" | "first_at">): string | null {
     for (const key of [g.process_instance_key, g.root_process_instance_key]) {
       const rounds = key ? this.roundsByProcess.get(key) : undefined;
       if (!rounds?.length) continue;
       const at = g.first_at;
-      const hit = at ? rounds.find((r) => r.started_at <= at && (!r.ended_at || at <= r.ended_at)) : undefined;
-      if (hit) return `${hit.pr_key} round ${hit.round_no}`;
-      if (rounds.length === 1) return `${rounds[0].pr_key} round ${rounds[0].round_no}`;
-      return null;
+      const hit = at ? rounds.find((r) => at <= (r.ended_at ?? r.started_at)) : undefined;
+      return hit ? `${hit.pr_key} round ${hit.round_no}` : `${rounds[0].pr_key} round unknown`;
     }
     return null;
+  }
+
+  /** When an engine instance settled, and whether it was terminated (cancelled) — engine truth. */
+  private ended(processKey: string | null): { state: string; at: string } | null {
+    return processKey ? (this.engineEnd.get(processKey) ?? null) : null;
+  }
+
+  /** A unit is complete when its canonical status is terminal OR its engine run was terminated. */
+  unitCompleted(u: UnitRow): boolean {
+    const status = u.delivery_status ?? u.status;
+    return (!!status && UNIT_TERMINAL.has(status)) || this.ended(u.process_key)?.state === "TERMINATED";
+  }
+
+  /** The stable terminal-transition time of a completed unit: when its engine instance settled
+   *  (falling back to the engine-completed marker). Never `updated_at`, which later edits such as an
+   *  operator dismissal bump. `null` = completion time unknown, so it joins no cohort. */
+  unitCompletedAt(u: UnitRow): string | null {
+    if (!this.unitCompleted(u)) return null;
+    return this.ended(u.process_key)?.at ?? u.engine_completed_at ?? null;
+  }
+
+  private prCompleted(pr: PrRow): boolean {
+    return PR_TERMINAL.has(pr.status) || !!pr.merged_at || this.ended(pr.process_key)?.state === "TERMINATED";
   }
 
   host(jobKey: string | null): string | null {
@@ -323,7 +373,7 @@ export class AttributionIndex {
         title: unit.title,
         prKey: unit.pr_key,
         status,
-        state: status && UNIT_TERMINAL.has(status) ? "completed" : "in_flight",
+        state: this.unitCompleted(unit) ? "completed" : "in_flight",
       };
     }
     const prKey = deliveryId.startsWith("pr:") ? deliveryId.slice(3) : deliveryId;
@@ -335,7 +385,7 @@ export class AttributionIndex {
       title: pr?.title ?? null,
       prKey,
       status: pr?.status ?? null,
-      state: pr && (PR_TERMINAL.has(pr.status) || pr.merged_at) ? "completed" : "in_flight",
+      state: pr && this.prCompleted(pr) ? "completed" : "in_flight",
     };
   }
 
@@ -526,9 +576,9 @@ export function computeDeliveriesReport(db: SqliteDb, opts: { since: ComputeRang
   for (const p of index.prs.values()) if (p.merged_at && p.merged_at >= fromIso && p.merged_at <= toIso) mergedPrs.add(p.pr_key);
   const completedFeatures = new Set<string>();
   for (const u of index.units.values()) {
-    const status = u.delivery_status ?? u.status;
-    if (u.kind === "plan-task" || !status || !UNIT_TERMINAL.has(status)) continue;
-    if (u.updated_at && u.updated_at >= fromIso && u.updated_at <= toIso) completedFeatures.add(u.unit_id);
+    if (u.kind === "plan-task") continue;
+    const at = index.unitCompletedAt(u);
+    if (at && at >= fromIso && at <= toIso) completedFeatures.add(u.unit_id);
   }
   const accs = new Map([...byDelivery].map(([k, v]) => [k, v.acc]));
   const deliveries = [...byDelivery].map(([id, e]) => ({ ...index.ref(id), ...e.acc.totals(), activations: e.activations.size, lastExecutionAt: e.last }));
