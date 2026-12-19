@@ -9,7 +9,7 @@
 // reopen-CI repo is then produced by the canonical frugal-CI remedy (`maybeEnsureFreshHeadRun`,
 // once per head) when the NEW head reads as "no required run yet" — never by reopening the stale
 // head here. Attempted at most ONCE per head: a still-red, up-to-date head falls through to fix-ci.
-import { type ConflictStrategy, resolveConflictStrategy } from "./conflictStrategy.ts";
+import { type ConflictStrategy, resolveKnownConflictStrategy } from "./conflictStrategy.ts";
 import { compareCommits, fetchBaseRequiresLinearHistory, fetchPrBase, type PrState, updatePrBranch } from "./github.ts";
 import type { MergeProtocol } from "./mergeProtocol.ts";
 
@@ -22,8 +22,9 @@ export interface BehindBaseDeps {
   updateBranch: typeof updatePrBranch;
   now: () => number;
   /** The repo's conflict strategy (issue #1537). update-branch adds a MERGE commit, so a `rebase`
-   * repo (forbids merge commits) must never take this remedy — the agent path rebases instead. */
-  strategy: (repo: string, base: string, token: string) => Promise<ConflictStrategy>;
+   * repo (forbids merge commits) must never take this remedy — the agent path rebases instead.
+   * `null` = unknown (detection read failed): fail closed, never treated as `merge`. */
+  strategy: (repo: string, base: string, token: string) => Promise<ConflictStrategy | null>;
 }
 
 const realDeps: BehindBaseDeps = {
@@ -31,9 +32,8 @@ const realDeps: BehindBaseDeps = {
   compare: compareCommits,
   updateBranch: updatePrBranch,
   now: () => Date.now(),
-  strategy: async (repo, base, token) =>
-    (await resolveConflictStrategy(repo, base, { requiresLinearHistory: (r, b) => fetchBaseRequiresLinearHistory(r, b, token) }))
-      .strategy,
+  strategy: (repo, base, token) =>
+    resolveKnownConflictStrategy(repo, base, { requiresLinearHistory: (r, b) => fetchBaseRequiresLinearHistory(r, b, token) }),
 };
 
 /** Heads already remedied (`<repo>#<n>@<sha>`) — the once-per-head latch. In-process: a restart
@@ -89,7 +89,7 @@ export async function maybeUpdateBehindBranch(
   try {
     const base = await deps.readBase(repo, number, token);
     if (!base) return false;
-    // Fail closed: a merge-mode update on a rebase-only repo would add a forbidden merge commit.
+    // Fail closed (unknown or rebase): a merge-mode update on a rebase-only repo would add a forbidden merge commit.
     if ((await deps.strategy(repo, base, token)) !== "merge") return false;
     const cmp = await deps.compare(repo, base, st.headRefOid, token);
     if (!cmp || cmp.behindBy <= 0) return false;
