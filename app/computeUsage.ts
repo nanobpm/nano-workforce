@@ -52,6 +52,9 @@ export type ComputeFilters = Partial<Record<ComputeDimension, string>>;
 export interface ComputeRow {
   agentInstanceKey: string;
   historyItemKey: string;
+  /** The ASSISTANT item carrying the Bash call this result answers (same activation + toolCallId),
+   *  so the history drill-down can return the command alongside its result; null until correlated. */
+  callHistoryItemKey: string | null;
   jobKey: string | null;
   elementInstanceKey: string | null;
   processInstanceKey: string | null;
@@ -131,10 +134,11 @@ function nz(v: string | null | undefined): string {
  *  `unknown` for all of them, and a command produced before the recorded activation is `unknown`
  *  too — never charged to a worker that cannot be shown to own it. A missing join
  *  stays `unknown`. */
-export function computeRows(db: SqliteDb, fromIso: string, toIso: string, collectedAtOrBefore: string | null = null): ComputeRow[] {
+export function computeRows(db: SqliteDb, fromIso: string, toIso: string, insertedAtOrBeforeRowid: number | null = null): ComputeRow[] {
   const rows = db.all<{
     agent_instance_key: string;
     history_item_key: string;
+    call_history_item_key: string | null;
     job_key: string | null;
     element_instance_key: string | null;
     process_instance_key: string | null;
@@ -153,7 +157,11 @@ export function computeRows(db: SqliteDb, fromIso: string, toIso: string, collec
     wall_us: number | null;
     max_rss_bytes: number | null;
   }>(
-    `SELECT u.agent_instance_key, u.history_item_key, u.job_key, u.element_instance_key,
+    `SELECT u.agent_instance_key, u.history_item_key,
+            (SELECT c.history_item_key FROM compute_tool_calls c
+              WHERE c.agent_instance_key = u.agent_instance_key AND c.activation_key = u.activation_key
+                AND c.tool_call_id = u.tool_call_id LIMIT 1) AS call_history_item_key,
+            u.job_key, u.element_instance_key,
             u.process_instance_key, u.root_process_instance_key, u.produced_at, u.command_family, u.command_kind, u.command_scope,
             COALESCE(
               (SELECT fr.repo FROM feature_runs fr WHERE fr.process_key IN (u.root_process_instance_key, u.process_instance_key) LIMIT 1),
@@ -168,12 +176,13 @@ export function computeRows(db: SqliteDb, fromIso: string, toIso: string, collec
        LEFT JOIN agent_job_attempts a ON a.job_key = u.job_key
        LEFT JOIN (SELECT job_key, COUNT(DISTINCT activation_key) AS n FROM compute_command_usage
                    WHERE activation_key IS NOT NULL GROUP BY job_key) ac ON ac.job_key = u.job_key
-      WHERE u.produced_at >= ? AND u.produced_at < ? AND (? IS NULL OR u.collected_at <= ?)`,
-    [canonicalProducedAt(fromIso) ?? fromIso, canonicalProducedAt(toIso) ?? toIso, collectedAtOrBefore, collectedAtOrBefore],
+      WHERE u.produced_at >= ? AND u.produced_at < ? AND (? IS NULL OR u.rowid <= ?)`,
+    [canonicalProducedAt(fromIso) ?? fromIso, canonicalProducedAt(toIso) ?? toIso, insertedAtOrBeforeRowid, insertedAtOrBeforeRowid],
   );
   return rows.map((r) => ({
     agentInstanceKey: r.agent_instance_key,
     historyItemKey: r.history_item_key,
+    callHistoryItemKey: r.call_history_item_key,
     jobKey: r.job_key,
     elementInstanceKey: r.element_instance_key,
     processInstanceKey: r.process_instance_key,
@@ -330,7 +339,7 @@ interface ExecutionCursor {
   o: ComputeExecutionOrder;
   f: string;
   t: string;
-  s: string;
+  s: number;
   v: number | null;
   a: string;
   h: string;
@@ -364,9 +373,9 @@ function decodeCursor(raw: string): ExecutionCursor | null {
     const val = v.v;
     const snap = v.s;
     const order = COMPUTE_EXECUTION_ORDERS.find((x) => x === o);
-    if (!order || typeof f !== "string" || typeof t !== "string" || typeof snap !== "string" || typeof a !== "string" || typeof h !== "string") return null;
+    if (!order || typeof f !== "string" || typeof t !== "string" || typeof snap !== "number" || typeof a !== "string" || typeof h !== "string") return null;
     if (!(val === null || (typeof val === "number" && Number.isFinite(val)))) return null;
-    if (!Number.isFinite(Date.parse(snap))) return null;
+    if (!Number.isSafeInteger(snap) || snap < 0) return null;
     return { o: order, f, t, s: snap, v: val, a, h };
   } catch {
     return null;
@@ -430,8 +439,11 @@ function compareExecutions(av: number | null, aa: string, ah: string, bv: number
 
 /** The authorized history read selecting exactly this execution's history item, so it is reachable
  *  however long the agent's history is (not only within the engine's first page). */
-export function computeHistoryUrl(r: { agentInstanceKey: string; historyItemKey: string }): string {
-  return `${HISTORY_PATH}${encodeURIComponent(r.agentInstanceKey)}/history?${new URLSearchParams({ historyItemKey: r.historyItemKey })}`;
+export function computeHistoryUrl(r: { agentInstanceKey: string; historyItemKey: string; callHistoryItemKey?: string | null }): string {
+  const q = new URLSearchParams({ historyItemKey: r.historyItemKey });
+  // The result item carries output + metrics; the command is on its correlated ASSISTANT call item.
+  if (r.callHistoryItemKey) q.set("callHistoryItemKey", r.callHistoryItemKey);
+  return `${HISTORY_PATH}${encodeURIComponent(r.agentInstanceKey)}/history?${q}`;
 }
 
 /** The drill-down link a Velocity row (a breakdown group) carries: the executions behind it. */
@@ -465,9 +477,12 @@ export function computeExecutions(
   const window = windowOf(opts.since, opts.nowMs);
   const from = cursor ? cursor.f : (opts.window?.from ?? new Date(window.fromMs).toISOString());
   const to = cursor ? cursor.t : (opts.window?.to ?? new Date(window.toMs).toISOString());
-  // Membership snapshot: a row collected after the first page would otherwise slot in before the
-  // cursor's sort key and be skipped (or shift totals) — later pages see the first page's set.
-  const snapshot = cursor ? cursor.s : new Date(opts.nowMs).toISOString();
+  // Membership snapshot: a row inserted after the first page would otherwise slot in before the
+  // cursor's sort key and be skipped (or shift totals) — later pages see the first page's set. The
+  // watermark is the table's insertion order (rowid), read with the first page, NOT a timestamp: a
+  // collection pass stamps `collected_at` before it awaits history, so its later inserts can carry a
+  // time earlier than the first-page read. Upserts keep their rowid, so membership stays stable.
+  const snapshot = cursor ? cursor.s : (db.all<{ m: number | null }>("SELECT MAX(rowid) AS m FROM compute_command_usage")[0]?.m ?? 0);
   const filters = opts.filters ?? {};
   const order = opts.order;
   const rows = applyFilters(computeRows(db, from, to, snapshot), filters)

@@ -112,6 +112,32 @@ test("a row collected late INSIDE the pinned window does not skip or shift later
   assertEquals(seen, ["10", "05", "01"]);
 });
 
+test("a row inserted after page 1 by an in-flight pass stamped BEFORE the read is still excluded", () => {
+  const db = freshDb();
+  insert(db, { key: "10", cpuUs: 10_000_000 });
+  insert(db, { key: "05", cpuUs: 5_000_000 });
+  const first = computeExecutions(db, { ...q({ limit: "1" }), nowMs: NOW });
+  // collectComputeUsage captures its timestamp before awaiting history, so this insert lands after
+  // page 1 yet carries a collected_at earlier than the first-page read.
+  insert(db, { key: "20", cpuUs: 20_000_000, at: iso(30_000), collectedAt: iso(10_000) });
+  const next = computeExecutions(db, { ...q({ limit: "5", cursor: first.page.endCursor ?? "" }), nowMs: NOW + 1_000 });
+  assertEquals(next.page.totalItems, 2);
+  assertEquals(next.items.map((e) => e.historyItemKey), ["05"]);
+});
+
+test("the history link also selects the correlated ASSISTANT call item that carries the command", () => {
+  const db = freshDb();
+  insert(db, { inst: "A", key: "7" });
+  db.run("UPDATE compute_command_usage SET activation_key = 'L1', tool_call_id = 'c1' WHERE history_item_key = '7'");
+  // A same-id call in ANOTHER activation must not be picked: correlation is within the activation.
+  db.run(
+    `INSERT INTO compute_tool_calls (agent_instance_key, history_item_key, activation_key, tool_call_id, command_family, command_kind, command_scope)
+     VALUES ('A', '5', 'L0', 'c1', 'npm', 'test', 'repo'), ('A', '6', 'L1', 'c1', 'npm', 'test', 'repo')`,
+  );
+  const [e] = computeExecutions(db, { ...q({}), nowMs: NOW }).items;
+  assertEquals(e?.historyUrl, "/app/api/agentic/agent-instances/A/history?historyItemKey=7&callHistoryItemKey=6");
+});
+
 test("invalid inputs are rejected, not ignored", () => {
   for (const bad of [{ since: "1y" }, { order: "tokens" }, { limit: "0" }, { limit: "201" }, { limit: "x" }, { status: "DONE" }, { cursor: "not-a-cursor" }]) {
     assertEquals(parseComputeExecutionsQuery(bad).ok, false, JSON.stringify(bad));
@@ -137,7 +163,7 @@ test("a pinned window (from/to or a crafted cursor) must span exactly the suppor
   ]) {
     assertEquals(parseComputeExecutionsQuery(bad).ok, false, JSON.stringify(bad));
   }
-  const crafted = (f: string, t: string) => Buffer.from(JSON.stringify({ o: "cpu", f, t, s: t, v: 1, a: "A", h: "1" }), "utf8").toString("base64url");
+  const crafted = (f: string, t: string) => Buffer.from(JSON.stringify({ o: "cpu", f, t, s: 5, v: 1, a: "A", h: "1" }), "utf8").toString("base64url");
   assertEquals(parseComputeExecutionsQuery({ cursor: crafted("1900-01-01T00:00:00.000Z", "2100-01-01T00:00:00.000Z") }).ok, false);
   assertEquals(parseComputeExecutionsQuery({ cursor: crafted("2026-12-20T12:00:00.000Z", from) }).ok, false);
   assertEquals(parseComputeExecutionsQuery({ cursor: crafted(from, "2026-12-20T12:00:00.000Z") }).ok, true);

@@ -7708,6 +7708,13 @@ paths:
           schema:
             type: string
           description: Only this one history item (e.g. the command a compute drill-down links to), reachable beyond the first engine page.
+        - name: callHistoryItemKey
+          in: query
+          example: "2251799813685259"
+          required: false
+          schema:
+            type: string
+          description: With historyItemKey, also return this correlated tool-call item (it carries the command).
       responses:
         "200":
           description: The agent instance's history (turns + metrics), possibly empty.

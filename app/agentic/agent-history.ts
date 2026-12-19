@@ -83,6 +83,9 @@ export interface AgentHistoryQuery {
   /** Select ONE history item (e.g. a compute drill-down's command), reachable even past the first
    *  engine page of a long history (issue #1560 review). */
   readonly historyItemKey?: string;
+  /** With `historyItemKey`: also return this correlated item (a tool result's ASSISTANT call item, which
+   *  carries the command). Ignored without `historyItemKey`. */
+  readonly callHistoryItemKey?: string;
 }
 
 /** Drop an empty/blank string filter value (No Drift Surfaces — the presence rule the key selectors
@@ -275,7 +278,7 @@ export function cachedAgentHistoryReader(
     }
   };
   return (reader, agentInstanceKey, query = {}) =>
-    shared(reader, JSON.stringify([agentInstanceKey, query.role, query.loopIteration, query.elementInstanceKey, query.historyItemKey]), () =>
+    shared(reader, JSON.stringify([agentInstanceKey, query.role, query.loopIteration, query.elementInstanceKey, query.historyItemKey, query.callHistoryItemKey]), () =>
       limited(() => readAgentHistory(reader, agentInstanceKey, query)),
     );
 }
@@ -314,7 +317,12 @@ export async function readAgentHistory(
     // An item-specific read covers every commit status: the engine's COMMITTED-only default would
     // hide a linked PENDING/DISCARDED execution. Ordinary reads keep the default.
     ...(present(query.historyItemKey)
-      ? { historyItemKey: query.historyItemKey, commitStatus: { $in: [...AGENT_HISTORY_COMMIT_STATUSES] } }
+      ? {
+          historyItemKey:
+            present(query.callHistoryItemKey) && query.callHistoryItemKey !== query.historyItemKey
+              ? { $in: [query.historyItemKey, query.callHistoryItemKey] }
+              : query.historyItemKey,
+          commitStatus: { $in: [...AGENT_HISTORY_COMMIT_STATUSES] } }
       : {}),
   };
 

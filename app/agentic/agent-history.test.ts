@@ -174,6 +174,15 @@ test("readAgentHistory forwards a historyItemKey selector so one item is reachab
     historyItemKey: "h-9",
     commitStatus: { $in: ["PENDING", "DISCARDED", "COMMITTED"] },
   });
+  // The correlated call item (which carries the command) rides alongside the result item.
+  await readAgentHistory(reader, "ai-1", { historyItemKey: "h-9", callHistoryItemKey: "h-8" });
+  assert.deepEqual(reader.historyFilter, {
+    historyItemKey: { $in: ["h-9", "h-8"] },
+    commitStatus: { $in: ["PENDING", "DISCARDED", "COMMITTED"] },
+  });
+  // Without historyItemKey a call key alone never widens an ordinary read.
+  await readAgentHistory(reader, "ai-1", { callHistoryItemKey: "h-8" });
+  assert.deepEqual(reader.historyFilter, {});
   await readAgentHistory(reader, "ai-1", { historyItemKey: "" });
   assert.deepEqual(reader.historyFilter, {});
 });

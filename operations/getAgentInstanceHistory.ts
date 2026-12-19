@@ -34,6 +34,7 @@ export default defineOperation("getAgentInstanceHistory", async ({ params, query
     ...(query.loopIteration !== undefined ? { loopIteration: query.loopIteration } : {}),
     ...(query.elementInstanceKey !== undefined ? { elementInstanceKey: query.elementInstanceKey } : {}),
     ...(query.historyItemKey !== undefined ? { historyItemKey: query.historyItemKey } : {}),
+    ...(query.callHistoryItemKey !== undefined ? { callHistoryItemKey: query.callHistoryItemKey } : {}),
   };
   const body = await readAgentHistory(app.engine, params.agentInstanceKey, filter);
   return { status: 200, body };
