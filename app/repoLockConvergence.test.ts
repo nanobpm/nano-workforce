@@ -1,6 +1,7 @@
 // Issue #1316: the repo lock on a PR run (convergence-loop.bpmn) — run key `prKey`, the feature-run
 // handoff covered by its parent's lock, the merge-stage rebind, and release on cancel / abandon / merge.
 import { test } from "node:test";
+import type { DatabaseSync } from "node:sqlite";
 import { assertEquals } from "#test-assert";
 import { feature, lockRow, pr, REPO, world } from "../test/lockWorld.ts";
 import acquire from "../workers/lock-acquire/worker.ts";
