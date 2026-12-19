@@ -1,4 +1,4 @@
--- 218_repo_locks_park_fence.sql — issue #1384 review: fence re-acquisition of a PARKED repo lock.
+-- 222_repo_locks_park_fence.sql — issue #1384 review: fence re-acquisition of a PARKED repo lock.
 --
 -- A feature run parked behind an unmerged parent PR releases its lock as `parked`. Only the run's
 -- post-wait resume may re-queue it: `park_fence` records the engine job key of the parking release,
