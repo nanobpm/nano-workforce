@@ -293,17 +293,32 @@ export class AttributionIndex {
       this.roundsByProcess.set(r.process_instance_key, list);
       if (!this.prByProcess.has(r.process_instance_key)) this.prByProcess.set(r.process_instance_key, r.pr_key);
     }
-    // `agentic_correlation` is keyed by job and last-write-wins, so it records only the host of the
-    // LAST lease. A job leased more than once (re-leased on another host) cannot say which host ran
-    // which activation, so its host is unknown — never charged to the latest host.
-    const multiLeased = new Set(
-      db.all<{ job_key: string }>(
-        "SELECT job_key FROM compute_command_usage WHERE job_key IS NOT NULL GROUP BY job_key HAVING COUNT(DISTINCT COALESCE(activation_key, '')) > 1",
-      ).map((r) => r.job_key),
-    );
-    for (const c of db.all<CorrRow>("SELECT job_key, host FROM agentic_correlation WHERE host IS NOT NULL"))
-      if (!multiLeased.has(c.job_key)) this.hostByJob.set(c.job_key, c.host ?? "");
+    this.db = db;
   }
+
+  private readonly db: SqliteDb;
+
+  /** Resolve hosts for ONLY the requested jobs (never a fleet-wide scan). `agentic_correlation` is
+   *  keyed by job and last-write-wins, so it records only the host of the LAST lease. A job leased
+   *  more than once (re-leased on another host) cannot say which host ran which activation, so its
+   *  host is unknown — never charged to the latest host. Uses ix_compute_command_usage_job_activation. */
+  primeHosts(jobKeys: Iterable<string | null>): void {
+    const want = [...new Set([...jobKeys].filter((k): k is string => !!k && !this.hostByJob.has(k) && !this.hostChecked.has(k)))];
+    for (let i = 0; i < want.length; i += 500) {
+      const chunk = want.slice(i, i + 500);
+      const ph = chunk.map(() => "?").join(",");
+      for (const k of chunk) this.hostChecked.add(k);
+      const multiLeased = new Set(
+        this.db.all<{ job_key: string }>(
+          `SELECT job_key FROM compute_command_usage WHERE job_key IN (${ph}) GROUP BY job_key HAVING COUNT(DISTINCT COALESCE(activation_key, '')) > 1`,
+          chunk,
+        ).map((r) => r.job_key),
+      );
+      for (const c of this.db.all<CorrRow>(`SELECT job_key, host FROM agentic_correlation WHERE host IS NOT NULL AND job_key IN (${ph})`, chunk))
+        if (!multiLeased.has(c.job_key)) this.hostByJob.set(c.job_key, c.host ?? "");
+    }
+  }
+  private readonly hostChecked = new Set<string>();
 
   /** A plan-task lifts to its parent epic: the delivery is the outermost unit. */
   private top(unitId: string): string {
@@ -384,7 +399,9 @@ export class AttributionIndex {
   }
 
   host(jobKey: string | null): string | null {
-    return jobKey ? (this.hostByJob.get(jobKey) ?? null) : null;
+    if (!jobKey) return null;
+    this.primeHosts([jobKey]);
+    return this.hostByJob.get(jobKey) ?? null;
   }
 
   ref(deliveryId: string): ComputeDeliveryRef {
@@ -485,6 +502,7 @@ function breakdown(groups: UsageGroup[], index: AttributionIndex): ComputeBreakd
   const commands = new Buckets();
   const activations = new Set<string>();
   const agents = new Set<string>();
+  index.primeHosts(groups.map((g) => g.job_key));
   for (const g of groups) {
     total.add(g);
     stage.add(computeStage(g.process_definition_id, g.element_id), g);

@@ -289,6 +289,24 @@ test("a job re-leased across hosts reports its host as unknown, never the latest
   assertEquals(Object.fromEntries(r.byHost.map((b) => [b.key, b.cpuUs])), { unknown: 30, "host-a": 5 });
 });
 
+test("host ambiguity is checked only for the requested jobs, via the (job_key, activation_key) index", () => {
+  const db = freshDb();
+  const plan = db
+    .all<{ detail: string }>(
+      "EXPLAIN QUERY PLAN SELECT job_key FROM compute_command_usage WHERE job_key IN (?, ?) GROUP BY job_key HAVING COUNT(DISTINCT COALESCE(activation_key, '')) > 1",
+      ["J1", "J2"],
+    )
+    .map((r) => r.detail)
+    .join("\n");
+  assert(plan.includes("ix_compute_command_usage_job_activation"), plan);
+  // Constructing the index resolves no host: only the requested jobs are ever looked up.
+  exec(db, { job: "J9", activation: "L9", cpu: 1 });
+  db.run("INSERT INTO agentic_correlation (job_key, stream, instance, host, completed_at) VALUES ('J9', 's', 'w9', 'host-z', 'x')");
+  const index = new AttributionIndex(db);
+  assertEquals(index.host("J9"), "host-z");
+  assertEquals(index.host("J-missing"), null);
+});
+
 test("a feature completes into the cohort at its PR's merge, not its process's convergence handoff", () => {
   const db = freshDb();
   // Feature process settled 8 days ago (convergence handoff); its PR merged today.
