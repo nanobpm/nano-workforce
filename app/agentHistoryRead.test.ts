@@ -144,3 +144,50 @@ test("mapBounded caps concurrency and preserves order", async () => {
   assertEquals(out, [50, 10, 40, 20, 30]);
   assertEquals(peak, 2);
 });
+
+test("the safety page ceiling flags the budget exhausted (a capped read is never 'full')", async () => {
+  let n = 0;
+  const budget = big();
+  const r = await readPaged<Item>({
+    fetchPage: async () => ({ items: [], page: { endCursor: String(++n) } }),
+    key: (x) => x.id,
+    budget,
+  });
+  assertEquals(r.stop, "budget");
+  assertEquals(budget.exhausted, true);
+});
+
+test("concurrent reads sharing a page budget reserve pages before yielding", async () => {
+  const budget = readBudget({ bytes: 1 << 20, pages: 1 });
+  let fetches = 0;
+  const fetchPage = async (): Promise<ReadPage<Item>> => {
+    fetches += 1;
+    await new Promise((r) => setTimeout(r, 5));
+    return { items: [it(`x${fetches}`)], page: { endCursor: null } };
+  };
+  const rs = await Promise.all([readPaged({ fetchPage, key: (x) => x.id, budget }), readPaged({ fetchPage, key: (x) => x.id, budget })]);
+  assertEquals(fetches, 1);
+  assertEquals(budget.remainingPages, 0);
+  assertEquals(rs.map((r) => r.stop).sort(), ["budget", "complete"]);
+});
+
+test("a failed fetch releases its page reservation", async () => {
+  const budget = readBudget({ bytes: 1 << 20, pages: 1 });
+  const src = scripted([[it("a")]], new Set([0]));
+  const r = await readPaged({ fetchPage: src.fetchPage, key: (x) => x.id, budget, captureErrors: true });
+  assertEquals(r.stop, "error");
+  assertEquals(budget.remainingPages, 1);
+});
+
+test("page charging counts the whole response envelope, cursor included", async () => {
+  const cursor = "c".repeat(500);
+  const budget = big();
+  const r = await readPaged<Item>({
+    fetchPage: async (after) => ({ items: [], page: { endCursor: after === undefined ? cursor : null } }),
+    key: (x) => x.id,
+    budget,
+    charge: "page",
+  });
+  assertEquals(r.stop, "complete");
+  assert(r.bytes > 500, `expected cursor bytes charged, got ${r.bytes}`);
+});

@@ -100,18 +100,22 @@ export async function readPaged<T>(opts: PagedReadOptions<T>): Promise<PagedRead
       budget.exhausted = true;
       return done("budget", after);
     }
+    // Reserve the page BEFORE yielding so concurrent reads sharing this budget cannot all pass the
+    // allowance check; a failed fetch releases its reservation.
+    budget.remainingPages -= 1;
     let res: ReadPage<T>;
     try {
       res = await opts.fetchPage(after);
     } catch (err) {
+      budget.remainingPages += 1;
       if (!opts.captureErrors) throw err;
       return done("error", after, err);
     }
     pages += 1;
-    budget.remainingPages -= 1;
     const pageMode = opts.charge === "page";
     if (pageMode) {
-      const size = jsonBytes(res.items);
+      // Charge the whole response envelope (items + cursor/metadata), not just the item array.
+      const size = jsonBytes(res);
       budget.remainingBytes -= size;
       bytes += size;
     }
@@ -145,6 +149,8 @@ export async function readPaged<T>(opts: PagedReadOptions<T>): Promise<PagedRead
     if (stopAfterPage || !cursor || cursor === after) return done("complete", null);
     after = cursor;
   }
+  // The safety page ceiling is a budget stop: flag it so callers never treat a capped read as full.
+  budget.exhausted = true;
   return done("budget", after);
 }
 
