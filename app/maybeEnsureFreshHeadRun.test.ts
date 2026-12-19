@@ -13,7 +13,7 @@ import { isoDurationToMs } from "./reviewWait.ts";
 import { beforeEach, test } from "node:test";
 import { assert, assertEquals, assertRejects } from "#test-assert";
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
-import { NUDGE_GH_TIMEOUT_MS, type PrState } from "./github.ts";
+import { NUDGE_GH_TIMEOUT_MS, type PrState, REOPEN_RETRY_DELAYS_MS, RUN_CHECK_DELAYS_MS } from "./github.ts";
 import { parseMergeProtocol } from "./mergeProtocol.ts";
 import {
   mergeReadySubscription,
@@ -21,6 +21,7 @@ import {
   clearNwfClosedMarkerIfOpen,
   escalateThenResetFreshHeadRun,
   FRESH_HEAD_RUN_MAX_ATTEMPTS,
+  FRESH_HEAD_RUN_NUDGE_WORST_CASE_MS,
   FRESH_HEAD_RUN_STALE_CLAIM_MS,
   freshHeadRunBackoffMs,
   freshHeadRunRetryGate,
@@ -721,6 +722,21 @@ test("freshHeadRunBackoffMs: the full retry schedule finishes well inside the me
   // Crash recovery: the schedule up to the final claim plus the stale-claim ceiling also fits.
   const crash = total - freshHeadRunBackoffMs(FRESH_HEAD_RUN_MAX_ATTEMPTS) + FRESH_HEAD_RUN_STALE_CLAIM_MS;
   assert(crash < window, `crash-recovery schedule ${crash}ms must fit the ${window}ms mergeable wait`);
+});
+
+// PR #1307 closer-look: the stale-claim ceiling must strictly exceed a live reopen nudge's worst case
+// (every bounded gh call timing out, every sleep taken, toggle fallback included), recomputed here
+// independently, or a slow live nudge is treated as dead mid reopen-to-toggle.
+test("FRESH_HEAD_RUN_STALE_CLAIM_MS exceeds the worst-case duration of a live reopen nudge", () => {
+  const sum = (xs: readonly number[]) => xs.reduce((a, b) => a + b, 0);
+  const attempts = REOPEN_RETRY_DELAYS_MS.length + 1;
+  // baseline count + close + state re-read; reopen+re-read per attempt; run-count polls;
+  // toggle: count, --undo, count, body view, body edit; ready attempts.
+  const calls = 3 + 2 * attempts + RUN_CHECK_DELAYS_MS.length + 5 + attempts;
+  const worst = calls * NUDGE_GH_TIMEOUT_MS + 2 * sum(REOPEN_RETRY_DELAYS_MS) + sum(RUN_CHECK_DELAYS_MS);
+  assertEquals(FRESH_HEAD_RUN_NUDGE_WORST_CASE_MS, worst);
+  assert(FRESH_HEAD_RUN_STALE_CLAIM_MS > worst, `ceiling ${FRESH_HEAD_RUN_STALE_CLAIM_MS}ms must exceed worst case ${worst}ms`);
+  assert(FRESH_HEAD_RUN_STALE_CLAIM_MS > 10 * 60_000, "regression: the old 10-minute ceiling was below the worst case");
 });
 
 // Test-state isolation guard: the first test leaks an in-flight nudge (never resolves) and a bumped

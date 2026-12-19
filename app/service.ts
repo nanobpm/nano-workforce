@@ -109,6 +109,8 @@ import {
   nativeMergeArmed,
   type PrState,
   prefetchPrSnapshots,
+  REOPEN_RETRY_DELAYS_MS,
+  RUN_CHECK_DELAYS_MS,
   removeCopilotReviewer,
   reopenPullRequest,
   requestCopilotReview,
@@ -4356,10 +4358,23 @@ export function freshHeadRunNudgeInFlight(
   return !freshHeadRunNudgeDone(pr, last) && nowMs - last < FRESH_HEAD_RUN_STALE_CLAIM_MS;
 }
 
+/** Worst-case wall time of ONE live `ensureFreshHeadRun` reopen nudge (incl. the toggle fallback) when
+ * every GitHub call hits `NUDGE_GH_TIMEOUT_MS`: baseline run count, close, state re-read, up to
+ * `REOPEN_RETRY_DELAYS_MS.length + 1` reopen+re-read attempts (with their backoff sleeps), one run-count
+ * poll per `RUN_CHECK_DELAYS_MS` entry (with its sleep), then the toggle: count, `--undo`, count, body
+ * view+edit, and up to `REOPEN_RETRY_DELAYS_MS.length + 1` ready attempts (with their backoff sleeps). */
+export const FRESH_HEAD_RUN_NUDGE_WORST_CASE_MS = (() => {
+  const sum = (xs: readonly number[]) => xs.reduce((a, b) => a + b, 0);
+  const attempts = REOPEN_RETRY_DELAYS_MS.length + 1;
+  const ghCalls = 3 + 2 * attempts + RUN_CHECK_DELAYS_MS.length + 5 + attempts;
+  return ghCalls * NUDGE_GH_TIMEOUT_MS + 2 * sum(REOPEN_RETRY_DELAYS_MS) + sum(RUN_CHECK_DELAYS_MS);
+})();
+
 /** Crash-recovery ceiling for a fresh-head-run claim that never recorded completion (its process died
- * mid-nudge): well above a live nudge's worst case (each GitHub call is bounded by `NUDGE_GH_TIMEOUT_MS`),
- * and — added to the retry schedule — still inside the mergeable-wait timer (guarded by a test). */
-export const FRESH_HEAD_RUN_STALE_CLAIM_MS = 10 * 60_000;
+ * mid-nudge): DERIVED to strictly exceed a live nudge's worst case ({@link FRESH_HEAD_RUN_NUDGE_WORST_CASE_MS},
+ * +25% margin), so a slow live nudge is never mistaken for a dead one; and — added to the retry
+ * schedule — still inside the mergeable-wait timer (both guarded by tests). */
+export const FRESH_HEAD_RUN_STALE_CLAIM_MS = Math.ceil(FRESH_HEAD_RUN_NUDGE_WORST_CASE_MS * 1.25);
 
 /** True when the nudge claimed at `claimedMs` has durably recorded its completion. */
 function freshHeadRunNudgeDone(pr: Pick<PullRequest, "fresh_head_run_done_at">, claimedMs: number): boolean {
