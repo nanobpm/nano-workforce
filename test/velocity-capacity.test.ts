@@ -392,7 +392,7 @@ test("mountCapacity: a poll that changes only undisplayed fields does not rebuil
 test("latest-sample lookup is an indexed key walk with no full scan (issue #1327)", () => {
   const raw = new DatabaseSync(":memory:");
   raw.exec(readFileSync(`${ROOT}db/migrations/173_capacity_samples.sql`, "utf8"));
-  raw.exec(readFileSync(`${ROOT}db/migrations/217_capacity_latest_sample_index.sql`, "utf8"));
+  raw.exec(readFileSync(`${ROOT}db/migrations/219_capacity_latest_sample_index.sql`, "utf8"));
   const selects: string[] = [];
   const db = {
     exec: (sql: string) => raw.exec(sql),
