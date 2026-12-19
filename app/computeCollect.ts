@@ -41,6 +41,9 @@ export interface ComputeLimits {
   discoveryPages: number;
   /** Agent-instance discovery bytes per pass. */
   discoveryBytes: number;
+  /** Discovery pages for the late-visible overlap behind the watermark, budgeted APART from the
+   *  forward region so re-listed overlap rows can never starve forward progress. */
+  overlapPages: number;
   /** History bytes per pass, shared by every run read. */
   historyBytes: number;
   /** History pages per pass, shared by every run read. */
@@ -55,6 +58,7 @@ export interface ComputeLimits {
 export const DEFAULT_COMPUTE_LIMITS: ComputeLimits = {
   discoveryPages: 5,
   discoveryBytes: 8 * 1024 * 1024,
+  overlapPages: 2,
   historyBytes: 16 * 1024 * 1024,
   historyPages: 200,
   runsPerPass: 50,
@@ -86,8 +90,10 @@ export interface ComputePassResult {
   partial: boolean;
   budgetExhausted: boolean;
   errors: number;
-  /** A discovery failure (the watermark did not move). */
+  /** A discovery failure (the watermark did not move). An allowlisted code, never a raw message. */
   discoveryError?: string;
+  /** The first failure of any stage (discovery, history read, write) — an allowlisted code. */
+  lastError?: string;
 }
 
 interface RunRow {
@@ -102,16 +108,30 @@ interface RunRow {
   read_through: string | null;
   finalized: number;
   partial: number;
+  resume_offset: number;
+  final_phase: number;
+  pending_after: string | null;
 }
 
 interface StateRow {
   watermark: string | null;
 }
 
-function errText(err: unknown): string {
-  // Only the error class and a bounded message — never a payload.
-  const msg = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
-  return msg.slice(0, 300);
+/** Error classes whose NAME may be stored. Anything else collapses to `Error`. */
+const ERROR_NAMES = new Set(["Error", "TypeError", "RangeError", "SyntaxError", "AbortError", "TimeoutError", "FetchError", "SqliteError"]);
+export type ComputeStage = "discovery" | "history_read" | "write";
+
+/** A sanitised, allowlisted failure code: `<stage>:<ErrorClass>[:<http status>]`. The error MESSAGE
+ *  (which may carry a response body, a path or a token) and non-Error thrown values are never kept. */
+export function errCode(stage: ComputeStage, err: unknown): string {
+  const name = err instanceof Error && ERROR_NAMES.has(err.name) ? err.name : "Error";
+  const fields: unknown[] = [];
+  if (typeof err === "object" && err !== null) {
+    if ("status" in err) fields.push(err.status);
+    if ("statusCode" in err) fields.push(err.statusCode);
+  }
+  const http = fields.find((v) => typeof v === "number" && Number.isInteger(v) && v >= 100 && v <= 599);
+  return http === undefined ? `${stage}:${name}` : `${stage}:${name}:${http}`;
 }
 
 /** Run `fn` in one IMMEDIATE transaction; roll back (and rethrow) on any failure. */
@@ -127,7 +147,9 @@ export function inTransaction<T>(db: SqliteDb, fn: () => T): T {
   }
 }
 
-/** The activation that produced a history item: correlation scope for its tool calls. */
+/** The activation that produced a history item: correlation scope for its tool calls. Empty when the
+ *  item carries no activation identifier — such an item is NEVER correlated (an unscoped toolCallId
+ *  could belong to any attempt). */
 export function activationKey(r: Pick<AgentHistoryRecord, "jobLeaseToken" | "jobKey" | "elementInstanceKey">): string {
   return r.jobLeaseToken ?? r.jobKey ?? r.elementInstanceKey ?? "";
 }
@@ -152,6 +174,9 @@ function upsertDiscovered(db: SqliteDb, runs: readonly AgentInstanceSummary[], n
          finalized = CASE WHEN compute_collect_runs.last_updated_date IS NOT excluded.last_updated_date
                             OR compute_collect_runs.instance_status IS NOT excluded.instance_status
                           THEN 0 ELSE compute_collect_runs.finalized END,
+         final_phase = CASE WHEN compute_collect_runs.last_updated_date IS NOT excluded.last_updated_date
+                            OR compute_collect_runs.instance_status IS NOT excluded.instance_status
+                          THEN 0 ELSE compute_collect_runs.final_phase END,
          instance_status = excluded.instance_status,
          last_updated_date = excluded.last_updated_date,
          updated_at = excluded.updated_at`,
@@ -170,7 +195,9 @@ function upsertDiscovered(db: SqliteDb, runs: readonly AgentInstanceSummary[], n
 }
 
 /** Runs needing a read this pass: unfinalised, and either never/partly read, changed since the
- *  last full read, nonterminal with PENDING items, or terminal awaiting final reconciliation. */
+ *  last full read, nonterminal with PENDING items, or terminal awaiting final reconciliation.
+ *  Least-recently-ATTEMPTED first, so runs that stay eligible (e.g. long-PENDING items) rotate and
+ *  can never starve newer ones. `limit` is the caller's cap + 1 to detect deferred work. */
 function workList(db: SqliteDb, limit: number): RunRow[] {
   return db.all<RunRow>(
     `SELECT r.* FROM compute_collect_runs r
@@ -179,7 +206,7 @@ function workList(db: SqliteDb, limit: number): RunRow[] {
        OR r.instance_status = 'COMPLETED'
        OR EXISTS (SELECT 1 FROM compute_command_usage u WHERE u.agent_instance_key = r.agent_instance_key AND u.commit_status = 'PENDING')
      )
-     ORDER BY r.last_updated_date ASC, r.agent_instance_key ASC
+     ORDER BY r.last_attempt_at IS NOT NULL, r.last_attempt_at ASC, r.last_updated_date ASC, r.agent_instance_key ASC
      LIMIT ?`,
     [limit],
   );
@@ -189,13 +216,30 @@ interface RunRead {
   records: AgentHistoryRecord[];
   complete: boolean;
   resumeAfter: string | null;
+  /** Items of the `resumeAfter` page already consumed (skipped on resume). */
+  resumeOffset: number;
+  /** Next rotating PENDING-key position (readPendingKeys only). */
+  pendingAfter?: string | null;
   error?: unknown;
 }
 
-/** Incremental history read from `startAfter`; returns the cursor of the last page's START so the
- *  next pass re-reads only that page plus anything newer (upserts absorb the overlap). */
-async function readIncremental(engine: ComputeEngine, run: RunRow, budget: ReadBudget, limits: ComputeLimits, startAfter: string | undefined): Promise<RunRead> {
+/** Incremental history read from `startAfter` (skipping the first `skip` items of that page, already
+ *  consumed by an earlier budget-stopped pass). A budget stop records how far into the stopped page it
+ *  got, so a page larger than the per-pass budget still advances every pass instead of recharging the
+ *  same prefix forever. On completion returns the cursor of the last page's START so the next pass
+ *  re-reads only that page plus anything newer (upserts absorb the overlap). */
+async function readIncremental(
+  engine: ComputeEngine,
+  run: RunRow,
+  budget: ReadBudget,
+  limits: ComputeLimits,
+  startAfter: string | undefined,
+  skip: number,
+): Promise<RunRead> {
   let lastPageStart: string | undefined = startAfter;
+  let lastPageKeys: string[] = [];
+  let lastPageSkipped = 0;
+  let first = true;
   const statuses = [...AGENT_HISTORY_COMMIT_STATUSES];
   const read = await readPaged<AgentHistoryRecord>({
     fetchPage: async (after) => {
@@ -203,8 +247,13 @@ async function readIncremental(engine: ComputeEngine, run: RunRow, budget: ReadB
         filter: { commitStatus: { $in: statuses } },
         page: after === undefined ? { limit: limits.pageSize } : { limit: limits.pageSize, after },
       });
+      const dropped = first ? Math.min(skip, page.items.length) : 0;
+      first = false;
       if (page.items.length > 0) lastPageStart = after;
-      return page;
+      const items = dropped > 0 ? page.items.slice(dropped) : page.items;
+      lastPageKeys = items.map((r) => r.historyItemKey);
+      lastPageSkipped = dropped;
+      return dropped > 0 ? { ...page, items } : page;
     },
     key: (r) => r.historyItemKey,
     budget,
@@ -212,19 +261,38 @@ async function readIncremental(engine: ComputeEngine, run: RunRow, budget: ReadB
     onDuplicate: "replace",
     captureErrors: true,
   });
-  if (read.stop === "complete") return { records: read.items, complete: true, resumeAfter: lastPageStart ?? null };
-  return { records: read.items, complete: false, resumeAfter: read.resumeAfter ?? null, error: read.error };
+  if (read.stop === "complete") return { records: read.items, complete: true, resumeAfter: lastPageStart ?? null, resumeOffset: 0 };
+  // Progress within the page the read stopped on: the leading run of its items that were kept.
+  const resumeAfter = read.resumeAfter ?? null;
+  let offset = 0;
+  if (read.stop === "budget" && (resumeAfter ?? undefined) === lastPageStart) {
+    const kept = new Set(read.items.map((r) => r.historyItemKey));
+    let consumed = 0;
+    while (consumed < lastPageKeys.length && kept.has(lastPageKeys[consumed] ?? "")) consumed += 1;
+    offset = lastPageSkipped + consumed;
+  } else if (read.stop === "error" && (resumeAfter ?? undefined) === startAfter) {
+    offset = skip; // nothing new consumed on the resume page
+  }
+  return { records: read.items, complete: false, resumeAfter, resumeOffset: offset, error: read.error };
 }
 
 /** Re-read items still PENDING by key so a PENDING → COMMITTED/DISCARDED transition is reconciled. */
+/** The scan ROTATES: each pass re-reads the next `pageSize` pending keys after `pending_after`,
+ *  wrapping to the first key once the tail is reached, so every pending item is eventually re-read. */
 async function readPendingKeys(engine: ComputeEngine, db: SqliteDb, run: RunRow, budget: ReadBudget, limits: ComputeLimits): Promise<RunRead> {
-  const keys = db
-    .all<{ k: string }>("SELECT history_item_key AS k FROM compute_command_usage WHERE agent_instance_key = ? AND commit_status = 'PENDING' ORDER BY history_item_key LIMIT ?", [
-      run.agent_instance_key,
-      limits.pageSize,
-    ])
-    .map((r) => r.k);
-  if (keys.length === 0) return { records: [], complete: true, resumeAfter: null };
+  const select = (after: string | null) =>
+    db
+      .all<{ k: string }>(
+        `SELECT history_item_key AS k FROM compute_command_usage WHERE agent_instance_key = ? AND commit_status = 'PENDING'
+           AND (? IS NULL OR history_item_key > ?) ORDER BY history_item_key LIMIT ?`,
+        [run.agent_instance_key, after, after, limits.pageSize],
+      )
+      .map((r) => r.k);
+  let keys = select(run.pending_after);
+  if (keys.length === 0 && run.pending_after !== null) keys = select(null);
+  // A full batch continues from its last key next pass; a short one wraps to the start.
+  const pendingAfter = keys.length >= limits.pageSize ? (keys[keys.length - 1] ?? null) : null;
+  if (keys.length === 0) return { records: [], complete: true, resumeAfter: null, resumeOffset: 0, pendingAfter: null };
   const statuses = [...AGENT_HISTORY_COMMIT_STATUSES];
   const read = await readPaged<AgentHistoryRecord>({
     fetchPage: (after) =>
@@ -237,7 +305,9 @@ async function readPendingKeys(engine: ComputeEngine, db: SqliteDb, run: RunRow,
     onDuplicate: "replace",
     captureErrors: true,
   });
-  return { records: read.items, complete: read.stop === "complete", resumeAfter: null, error: read.error };
+  const complete = read.stop === "complete";
+  // An incomplete re-read keeps the scan position, so the same batch is retried.
+  return { records: read.items, complete, resumeAfter: null, resumeOffset: 0, pendingAfter: complete ? pendingAfter : run.pending_after, error: read.error };
 }
 
 /** Write one run's records (+ cursor) atomically. Returns the number of result rows written. */
@@ -251,6 +321,9 @@ export function writeRunRecords(
   // Calls first, so a result on the same page correlates.
   for (const r of records) {
     if (r.role === "TOOL_RESULT") continue;
+    const callAct = activationKey(r);
+    // An unscoped call can't be attributed to one attempt: never store it for correlation.
+    if (callAct === "") continue;
     for (const c of r.toolCalls) {
       if (c.toolName.toLowerCase() !== "bash") continue;
       const cls = classifyCommand(c.arguments.command);
@@ -258,13 +331,13 @@ export function writeRunRecords(
         `INSERT INTO compute_tool_calls (agent_instance_key, history_item_key, activation_key, tool_call_id, command_family, command_kind, command_scope)
          VALUES (?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (agent_instance_key, history_item_key, tool_call_id) DO NOTHING`,
-        [r.agentInstanceKey, r.historyItemKey, activationKey(r), c.toolCallId, cls.family, cls.kind, cls.scope],
+        [r.agentInstanceKey, r.historyItemKey, callAct, c.toolCallId, cls.family, cls.kind, cls.scope],
       );
       // A result read before its call (earlier pass) picks up the classification now.
       db.run(
         `UPDATE compute_command_usage SET command_family = ?, command_kind = ?, command_scope = ?, updated_at = ?
          WHERE agent_instance_key = ? AND activation_key = ? AND tool_call_id = ? AND command_family = 'unknown' AND command_kind = 'unknown'`,
-        [cls.family, cls.kind, cls.scope, nowIso, r.agentInstanceKey, activationKey(r), c.toolCallId],
+        [cls.family, cls.kind, cls.scope, nowIso, r.agentInstanceKey, callAct, c.toolCallId],
       );
     }
   }
@@ -273,9 +346,10 @@ export function writeRunRecords(
     if (parse.status === "not_applicable") continue;
     const act = activationKey(r);
     const callId = r.toolCalls.find((c) => c.toolName.toLowerCase() === "bash")?.toolCallId ?? null;
-    // Correlate within the activation: the latest call with this id at or before the result.
+    // Correlate within the activation: the latest call with this id at or before the result. With no
+    // activation scope the classification stays unknown (a reused id could belong to another attempt).
     const call =
-      callId === null
+      callId === null || act === ""
         ? undefined
         : db.all<{ f: string; k: string; s: string }>(
             `SELECT command_family AS f, command_kind AS k, command_scope AS s FROM compute_tool_calls
@@ -338,40 +412,71 @@ export async function collectComputeUsage(deps: ComputeCollectDeps): Promise<Com
   const nowIso = now.toISOString();
   const result: ComputePassResult = { discovered: 0, runsRead: 0, itemsWritten: 0, finalized: 0, partial: false, budgetExhausted: false, errors: 0 };
 
+  const fail = (stage: ComputeStage, err: unknown): string => {
+    const code = errCode(stage, err);
+    result.errors += 1;
+    result.partial = true;
+    result.lastError ??= code;
+    return code;
+  };
+
   // ── Discover ──
+  // The FORWARD region (watermark, now] and the late-visible OVERLAP (watermark − overlap, watermark]
+  // are listed with SEPARATE budgets: re-listed overlap rows can never consume the forward budget, so
+  // a capped pass always advances the watermark past what it listed.
   const prior = readState(db)?.watermark ?? null;
-  const readStart = new Date(prior === null ? now.getTime() - COMPUTE_FIRST_LOOKBACK_MS : Date.parse(prior) - COMPUTE_DISCOVERY_OVERLAP_MS).toISOString();
+  const forwardStart = prior ?? new Date(now.getTime() - COMPUTE_FIRST_LOOKBACK_MS).toISOString();
   let watermark = prior;
   try {
-    const listed = await listWindowAgentInstances(engine, { readStart, windowEnd: nowIso }, { maxPages: limits.discoveryPages, maxBytes: limits.discoveryBytes });
-    result.discovered = listed.runs.length;
+    const listed = await listWindowAgentInstances(engine, { readStart: forwardStart, windowEnd: nowIso }, { maxPages: limits.discoveryPages, maxBytes: limits.discoveryBytes });
+    const overlap =
+      prior === null
+        ? null
+        : await listWindowAgentInstances(
+            engine,
+            { readStart: new Date(Date.parse(prior) - COMPUTE_DISCOVERY_OVERLAP_MS).toISOString(), windowEnd: prior },
+            { maxPages: limits.overlapPages, maxBytes: limits.discoveryBytes },
+          );
+    const runs = [...(overlap?.runs ?? []), ...listed.runs];
+    result.discovered = new Set(runs.map((r) => r.agentInstanceKey)).size;
     const next = listed.truncated ? listed.lastInstant : nowIso;
-    inTransaction(db, () => upsertDiscovered(db, listed.runs, nowIso));
+    inTransaction(db, () => upsertDiscovered(db, runs, nowIso));
     if (next !== null && (watermark === null || Date.parse(next) > Date.parse(watermark))) watermark = next;
-    if (listed.truncated) {
+    if (listed.truncated || overlap?.truncated) {
       result.partial = true;
       result.budgetExhausted = true;
       if (listed.tieStall) deps.log?.warn("compute collect: discovery stalled on equal timestamps beyond the page ceiling", { pages: listed.pages });
     }
   } catch (err) {
-    result.discoveryError = errText(err);
-    result.errors += 1;
-    result.partial = true;
+    result.discoveryError = fail("discovery", err);
   }
 
   // ── Read ──
   const budget = readBudget({ bytes: limits.historyBytes, pages: limits.historyPages });
-  const runs = workList(db, limits.runsPerPass);
+  const eligible = workList(db, limits.runsPerPass + 1);
+  const runs = eligible.slice(0, limits.runsPerPass);
+  if (eligible.length > runs.length) {
+    // The run cap deferred eligible work: this is NOT a complete pass.
+    result.partial = true;
+    result.budgetExhausted = true;
+  }
   await mapBounded(runs, limits.concurrency, async (run) => {
     const terminal = run.instance_status !== null && TERMINAL_STATUSES.has(run.instance_status);
     // Final reconciliation: a terminal run is read whole once (from the start) — either because it was
-    // never read, or because its incremental reads already caught up with its final state.
-    const finalRead = terminal && (run.resume_after === null || (run.partial === 0 && run.read_through === run.last_updated_date));
-    const inc = await readIncremental(engine, run, budget, limits, finalRead ? undefined : (run.resume_after ?? undefined));
-    const pend = inc.complete ? await readPendingKeys(engine, db, run, budget, limits) : { records: [], complete: false, resumeAfter: null };
+    // never read, or because its incremental reads already caught up with its final state. Once begun,
+    // the final phase is PERSISTED, so a scan spanning several passes resumes and still finalises.
+    const resuming = run.final_phase === 1;
+    const finalRead = terminal && (resuming || run.resume_after === null || (run.partial === 0 && run.read_through === run.last_updated_date));
+    const fromStart = finalRead && !resuming;
+    const inc = await readIncremental(engine, run, budget, limits, fromStart ? undefined : (run.resume_after ?? undefined), fromStart ? 0 : run.resume_offset);
+    const pend: RunRead = inc.complete
+      ? await readPendingKeys(engine, db, run, budget, limits)
+      : { records: [], complete: false, resumeAfter: null, resumeOffset: 0, pendingAfter: run.pending_after };
     const records = [...inc.records, ...pend.records];
     const complete = inc.complete && pend.complete;
-    const error = inc.error ?? pend.error;
+    const readError = inc.error ?? pend.error;
+    const readCode = readError === undefined ? null : fail("history_read", readError);
+    if (!complete) result.partial = true;
     try {
       inTransaction(db, () => {
         result.itemsWritten += writeRunRecords(db, run, records, nowIso);
@@ -380,15 +485,19 @@ export async function collectComputeUsage(deps: ComputeCollectDeps): Promise<Com
         ])[0]?.n;
         const finalize = complete && finalRead && (pendingLeft ?? 0) === 0;
         db.run(
-          `UPDATE compute_collect_runs SET resume_after = ?, read_through = CASE WHEN ? THEN ? ELSE read_through END,
-             partial = ?, finalized = ?, last_error = ?, updated_at = ? WHERE agent_instance_key = ?`,
+          `UPDATE compute_collect_runs SET resume_after = ?, resume_offset = ?, pending_after = ?, read_through = CASE WHEN ? THEN ? ELSE read_through END,
+             partial = ?, finalized = ?, final_phase = ?, last_error = ?, last_attempt_at = ?, updated_at = ? WHERE agent_instance_key = ?`,
           [
             inc.resumeAfter,
+            inc.resumeOffset,
+            pend.pendingAfter ?? null,
             complete ? 1 : 0,
             run.last_updated_date,
             complete ? 0 : 1,
             finalize ? 1 : 0,
-            error === undefined ? null : errText(error),
+            finalRead && !complete ? 1 : 0,
+            readCode,
+            nowIso,
             nowIso,
             run.agent_instance_key,
           ],
@@ -397,12 +506,21 @@ export async function collectComputeUsage(deps: ComputeCollectDeps): Promise<Com
       });
       result.runsRead += 1;
     } catch (err) {
-      // Rolled back: cursor untouched, so the next pass re-reads the same items (upserts, no double charge).
-      result.errors += 1;
-      deps.log?.warn("compute collect: write failed; run will be re-read", { error: errText(err) });
+      // Rolled back: cursor untouched, so the next pass re-reads the same items (upserts, no double
+      // charge). The pass is PARTIAL and the failure is recorded (sanitised) on the run and the state.
+      const code = fail("write", err);
+      deps.log?.warn("compute collect: write failed; run will be re-read", { error: code });
+      try {
+        db.run("UPDATE compute_collect_runs SET partial = 1, last_error = ?, last_attempt_at = ?, updated_at = ? WHERE agent_instance_key = ?", [
+          code,
+          nowIso,
+          nowIso,
+          run.agent_instance_key,
+        ]);
+      } catch {
+        // Best effort: the singleton state still records the failure below.
+      }
     }
-    if (!complete) result.partial = true;
-    if (error !== undefined) result.errors += 1;
   });
   if (budget.exhausted) {
     result.budgetExhausted = true;
@@ -424,7 +542,7 @@ export async function collectComputeUsage(deps: ComputeCollectDeps): Promise<Com
          last_complete_at = COALESCE(excluded.last_complete_at, compute_collect_state.last_complete_at),
          lag_ms = excluded.lag_ms, partial = excluded.partial, budget_exhausted = excluded.budget_exhausted,
          last_error = excluded.last_error, runs_pending = excluded.runs_pending`,
-      [watermark, nowIso, result.partial ? null : nowIso, lag, result.partial ? 1 : 0, result.budgetExhausted ? 1 : 0, result.discoveryError ?? null, pending],
+      [watermark, nowIso, result.partial ? null : nowIso, lag, result.partial ? 1 : 0, result.budgetExhausted ? 1 : 0, result.lastError ?? null, pending],
     );
   });
   return result;

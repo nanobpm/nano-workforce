@@ -7,7 +7,7 @@ import { test } from "node:test";
 import type { AgentHistoryRecord, AgentInstanceSummary, SqliteDb } from "@nanobpm/urban";
 import { assert, assertEquals } from "#test-assert";
 import { applyMigrationSet, readMigrationSetFromDisk } from "../test/migrations.ts";
-import { type ComputeEngine, collectComputeUsage, computeCollectEnabled } from "./computeCollect.ts";
+import { type ComputeEngine, collectComputeUsage, computeCollectEnabled, errCode } from "./computeCollect.ts";
 
 const MIGRATION = "230_compute_usage.sql";
 
@@ -71,11 +71,17 @@ function fakeEngine(state: { instances: AgentInstanceSummary[]; history: Map<str
     searchAgentInstancesPage: async (q) => {
       calls.listing += 1;
       const f = (q?.filter ?? {}) as { lastUpdatedDate?: { $gt: string; $lte: string } };
-      const rows = state.instances.filter((r) => {
-        const t = Date.parse(r.lastUpdatedDate ?? "");
-        return !f.lastUpdatedDate || (t > Date.parse(f.lastUpdatedDate.$gt) && t <= Date.parse(f.lastUpdatedDate.$lte));
-      });
-      return { items: rows, page: { endCursor: null, totalItems: rows.length, hasMoreTotalItems: false, startCursor: null } };
+      const rows = state.instances
+        .filter((r) => {
+          const t = Date.parse(r.lastUpdatedDate ?? "");
+          return !f.lastUpdatedDate || (t > Date.parse(f.lastUpdatedDate.$gt) && t <= Date.parse(f.lastUpdatedDate.$lte));
+        })
+        .sort((x, y) => Date.parse(x.lastUpdatedDate ?? "") - Date.parse(y.lastUpdatedDate ?? ""));
+      const limit = q?.page && "limit" in q.page && q.page.limit ? q.page.limit : 100;
+      const start = q?.page && "after" in q.page && q.page.after ? Number(q.page.after) : 0;
+      const items = rows.slice(start, start + limit);
+      const end = start + items.length;
+      return { items, page: { endCursor: end < rows.length ? String(end) : null, totalItems: rows.length, hasMoreTotalItems: false, startCursor: null } };
     },
     searchAgentInstanceHistoryPage: async (key, q) => {
       calls.history += 1;
@@ -269,6 +275,166 @@ test("a completed instance gets one final reconciliation and is then never re-re
   await collectComputeUsage({ db, engine: later.engine, now: at(1) });
   assertEquals(later.calls.history, 0);
   assertEquals(cpuTotal(db), 100);
+});
+
+interface StateOut {
+  partial: number;
+  last_error: string | null;
+  last_complete_at: string | null;
+  budget_exhausted: number;
+}
+function collectState(db: SqliteDb): StateOut | undefined {
+  return db.all<StateOut>("SELECT partial, last_error, last_complete_at, budget_exhausted FROM compute_collect_state")[0];
+}
+
+test("errors are stored as allowlisted codes only — never a raw message or thrown value", () => {
+  const leaky = Object.assign(new Error("401 body={token: ghp_abc} at /home/user/x"), { status: 401 });
+  assertEquals(errCode("history_read", leaky), "history_read:Error:401");
+  class WeirdError extends Error {
+    override name = "Leaky /home/user secret";
+  }
+  assertEquals(errCode("write", new WeirdError("x")), "write:Error");
+  assertEquals(errCode("discovery", "raw string with /home/user/path"), "discovery:Error");
+  assertEquals(errCode("discovery", new TypeError("boom")), "discovery:TypeError");
+});
+
+test("a history-read failure is recorded (sanitised) on the run and in the collector state", async () => {
+  const { db } = freshDb();
+  const history = new Map([["A1", [result("A1", "11", "c1", 100)]]]);
+  const state = { instances: [instance("A1", "2026-12-20T00:30:00.000Z")], history, failHistory: 1 };
+  await collectComputeUsage({ db, engine: fakeEngine(state).engine, now: NOW });
+  const s = collectState(db);
+  assertEquals(s?.last_error, "history_read:Error");
+  assertEquals(s?.partial, 1);
+  assertEquals(s?.last_complete_at, null);
+  const run = db.all<{ last_error: string | null }>("SELECT last_error FROM compute_collect_runs")[0];
+  assertEquals(run?.last_error, "history_read:Error");
+  assert(!JSON.stringify(s).includes("transient"), "no raw message stored");
+});
+
+test("a rolled-back write marks the pass partial and records the failure", async () => {
+  const { db } = freshDb({ pattern: /INSERT INTO compute_command_usage/, times: 1 });
+  const history = new Map([["A1", [result("A1", "11", "c1", 100)]]]);
+  const state = { instances: [instance("A1", "2026-12-20T00:30:00.000Z")], history };
+  const r = await collectComputeUsage({ db, engine: fakeEngine(state).engine, now: NOW });
+  assert(r.partial);
+  const s = collectState(db);
+  assertEquals(s?.partial, 1);
+  assertEquals(s?.last_error, "write:Error");
+  assertEquals(s?.last_complete_at, null, "a failed write never records a complete pass");
+  assert(!JSON.stringify(s).includes("injected"));
+});
+
+test("reaching the run cap is reported as deferred work, not a complete pass", async () => {
+  const { db } = freshDb();
+  const history = new Map([
+    ["A1", [result("A1", "11", "c1", 1)]],
+    ["A2", [result("A2", "21", "c1", 2)]],
+  ]);
+  const state = { instances: [instance("A1", "2026-12-20T00:30:00.000Z"), instance("A2", "2026-12-20T00:31:00.000Z")], history };
+  const r = await collectComputeUsage({ db, engine: fakeEngine(state).engine, now: NOW, limits: { runsPerPass: 1 } });
+  assert(r.partial && r.budgetExhausted);
+  assertEquals(collectState(db)?.last_complete_at, null);
+  const r2 = await collectComputeUsage({ db, engine: fakeEngine(state).engine, now: at(1), limits: { runsPerPass: 1 } });
+  assertEquals(cpuTotal(db), 3);
+  assert(!r2.partial, "nothing left deferred");
+});
+
+test("runs that stay eligible rotate: they cannot starve a newer run", async () => {
+  const { db } = freshDb();
+  const history = new Map([
+    ["A1", [result("A1", "11", "c1", 1, "L1", "PENDING")]],
+    ["A2", [result("A2", "21", "c1", 2, "L1", "PENDING")]],
+    ["A3", [result("A3", "31", "c1", 4)]],
+  ]);
+  const state = {
+    instances: [instance("A1", "2026-12-20T00:10:00.000Z"), instance("A2", "2026-12-20T00:11:00.000Z"), instance("A3", "2026-12-20T00:50:00.000Z")],
+    history,
+  };
+  const limits = { runsPerPass: 2 };
+  // A1 and A2 stay PENDING (eligible) forever; A3 must still be read within a bounded number of passes.
+  for (let i = 0; i < 3; i++) await collectComputeUsage({ db, engine: fakeEngine(state).engine, now: at(i), limits });
+  assertEquals(cpuTotal(db), 7);
+});
+
+test("a page larger than the per-pass byte budget still makes progress every pass", async () => {
+  const { db } = freshDb();
+  const items: AgentHistoryRecord[] = [];
+  for (let i = 0; i < 10; i++) items.push(result("A1", String(100 + i), `c${i}`, 10));
+  const state = { instances: [instance("A1", "2026-12-20T00:30:00.000Z")], history: new Map([["A1", items]]) };
+  const one = Buffer.byteLength(JSON.stringify(items[0]), "utf8");
+  // A single 10-item page; the budget fits ~3 items per pass.
+  const limits = { pageSize: 10, historyBytes: one * 3 + 10 };
+  for (let i = 0; i < 8; i++) await collectComputeUsage({ db, engine: fakeEngine(state).engine, now: at(i), limits });
+  assertEquals(rows(db).length, 10);
+  assertEquals(cpuTotal(db), 100);
+});
+
+test("PENDING re-reads rotate so every pending item is eventually reconciled", async () => {
+  const { db } = freshDb();
+  const mk = (st: string) => Array.from({ length: 7 }, (_, i) => result("A1", String(100 + i), `c${i}`, 10, "L1", st));
+  const history = new Map([["A1", mk("PENDING")]]);
+  const state = { instances: [instance("A1", "2026-12-20T00:30:00.000Z")], history };
+  const limits = { pageSize: 2, historyPages: 100 };
+  await collectComputeUsage({ db, engine: fakeEngine(state).engine, now: NOW, limits });
+  assertEquals(rows(db).length, 7);
+  // The first two items STAY pending; the rest flip with no instance timestamp change (only the tail
+  // page is re-read incrementally), so a scan stuck on the first keys would never see them.
+  history.set("A1", [...mk("PENDING").slice(0, 2), ...mk("COMMITTED").slice(2)]);
+  for (let i = 1; i < 8; i++) await collectComputeUsage({ db, engine: fakeEngine(state).engine, now: at(i), limits });
+  assertEquals(
+    rows(db)
+      .filter((r) => r.commit_status === "PENDING")
+      .map((r) => r.history_item_key),
+    ["100", "101"],
+  );
+});
+
+test("an unscoped result (no activation identifiers) is never correlated by toolCallId alone", async () => {
+  const { db } = freshDb();
+  const strip = (r: AgentHistoryRecord): AgentHistoryRecord => {
+    const { jobKey: _j, jobLeaseToken: _l, elementInstanceKey: _e, ...rest } = r;
+    return rest;
+  };
+  const history = new Map([["A1", [strip(call("A1", "10", "c1", "cargo build")), strip(result("A1", "11", "c1", 100))]]]);
+  const { engine } = fakeEngine({ instances: [instance("A1", "2026-12-20T00:30:00.000Z")], history });
+  await collectComputeUsage({ db, engine, now: NOW });
+  assertEquals(
+    rows(db).map((r) => r.command_family),
+    ["unknown"],
+  );
+});
+
+test("a capped discovery pass advances: the overlap never starves forward listing", async () => {
+  const { db } = freshDb();
+  const instances: AgentInstanceSummary[] = [];
+  const history = new Map<string, AgentHistoryRecord[]>();
+  // 150 instances inside one minute: less than the overlap window.
+  for (let i = 0; i < 150; i++) {
+    const k = `A${i}`;
+    instances.push(instance(k, new Date(Date.parse("2026-12-20T00:58:00.000Z") + i * 100).toISOString()));
+    history.set(k, [result(k, "1", "c1", 1)]);
+  }
+  const limits = { discoveryPages: 1, runsPerPass: 500, historyPages: 1000 };
+  const first = await collectComputeUsage({ db, engine: fakeEngine({ instances, history }).engine, now: NOW, limits });
+  assert(first.budgetExhausted);
+  await collectComputeUsage({ db, engine: fakeEngine({ instances, history }).engine, now: at(1), limits });
+  assertEquals(cpuTotal(db), 150);
+});
+
+test("a completed instance whose final scan spans several passes still finalises", async () => {
+  const { db } = freshDb();
+  const items: AgentHistoryRecord[] = [];
+  for (let i = 0; i < 30; i++) items.push(result("A1", String(100 + i), `c${i}`, 10));
+  const state = { instances: [instance("A1", "2026-12-20T00:30:00.000Z", "COMPLETED")], history: new Map([["A1", items]]) };
+  const limits = { historyPages: 2, pageSize: 4 };
+  let finalized = 0;
+  for (let i = 0; i < 20 && finalized === 0; i++) finalized = (await collectComputeUsage({ db, engine: fakeEngine(state).engine, now: at(i), limits })).finalized;
+  assertEquals(finalized, 1);
+  const later = fakeEngine(state);
+  await collectComputeUsage({ db, engine: later.engine, now: at(30), limits });
+  assertEquals(later.calls.history, 0);
+  assertEquals(cpuTotal(db), 300);
 });
 
 test("migration applies on a fresh database and on an existing one (forward-only)", () => {

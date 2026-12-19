@@ -72,6 +72,15 @@ CREATE TABLE IF NOT EXISTS compute_collect_runs (
   -- 1 once a terminal instance's final reconciliation completed; never re-read afterwards.
   finalized INTEGER NOT NULL DEFAULT 0,
   partial INTEGER NOT NULL DEFAULT 0,
+  -- Items already consumed on the resume_after page (so an oversized page still makes progress).
+  resume_offset INTEGER NOT NULL DEFAULT 0,
+  -- 1 while a terminal instance's final full reconciliation spans several passes.
+  final_phase INTEGER NOT NULL DEFAULT 0,
+  -- Rotating position of the PENDING-key re-read (NULL = from the first pending key).
+  pending_after TEXT,
+  -- Last collection attempt: the work list rotates least-recently-attempted first (no starvation).
+  last_attempt_at TEXT,
+  -- An allowlisted failure code (never a raw message).
   last_error TEXT,
   updated_at TEXT NOT NULL
 );

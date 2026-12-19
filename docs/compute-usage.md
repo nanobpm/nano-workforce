@@ -46,12 +46,17 @@ Each pass:
   counters (`wall_us`, `user_us`, `system_us`, `cpu_us`, `max_rss_bytes`). The counters are
   NULL unless `measurement_state = 'measured'`, because a missing measurement is not zero.
 - `compute_tool_calls`: the classification enums of each Bash call, used for correlation.
-- `compute_collect_runs`: the cursor, partial flag and last error for each instance.
+- `compute_collect_runs`: the cursor (and the offset already consumed within the cursor's page),
+  the rotating PENDING re-read position, the final-reconciliation phase, the last attempt time
+  (the work list rotates least-recently-attempted first), the partial flag and the last error code
+  for each instance.
 - `compute_collect_state`: the discovery watermark, `lag_ms`, `partial`, `budget_exhausted`,
   `last_error`, `runs_pending`, `last_pass_at` and `last_complete_at`.
 
 The projection **never** stores raw commands, arguments, tool output, paths, environment or
-credentials. Error text is limited to the error class and a short message.
+credentials. Errors are stored only as allowlisted codes of the form `<stage>:<ErrorClass>[:<http
+status>]` (for example `history_read:Error:503`); error messages are never kept. A failure in any
+stage (discovery, history read or write) marks the pass partial and sets `last_error`.
 
 ## Retention
 
