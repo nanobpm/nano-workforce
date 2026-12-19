@@ -92,6 +92,19 @@ test("parseHotspotThreshold: integer, 0 disables, malformed falls back to 5", ()
   assertEquals(parseHotspotThreshold("-1"), 5);
 });
 
+test("the base ref is resolved lazily, only on a first observation of a head (PR 1506 review)", async () => {
+  const { data } = store();
+  let resolves = 0;
+  const baseRef = async () => {
+    resolves++;
+    return "main";
+  };
+  const obs = { repo: "o/r", prNumber: 9, headSha: "h1", baseRef };
+  assertEquals(await recordConflictObservation(data, obs, async () => ["a.ts"], iso(0)), true);
+  assertEquals(await recordConflictObservation(data, obs, async () => ["a.ts"], iso(0)), false);
+  assertEquals(resolves, 1);
+});
+
 test("an episode is recorded once per head, with its files; a new head is a new episode", async () => {
   const { data } = store();
   let reads = 0;
