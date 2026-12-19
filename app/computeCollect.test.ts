@@ -445,9 +445,11 @@ test("migration applies on a fresh database and on an existing one (forward-only
   const existing = new DatabaseSync(":memory:");
   applyMigrationSet(
     existing,
-    all.filter((f) => f.name !== MIGRATION),
+    all.filter((f) => f.name < MIGRATION),
   );
-  assertEquals(applyMigrationSet(existing, all), [MIGRATION]);
+  const added = all.filter((f) => f.name >= MIGRATION).map((f) => f.name);
+  assert(added.includes(MIGRATION));
+  assertEquals(applyMigrationSet(existing, all), added);
   assertEquals(applyMigrationSet(existing, all), [], "re-boot is a no-op");
 });
 
