@@ -159,18 +159,22 @@ ahead; an exclusive request is granted when it is first in the queue and nothing
 
 - **Where it is acquired.** Every run that writes to a repo takes the lock in a `lock-wait`
   subprocess (`lock.acquire` → granted? → else an event-based wait on `lock-granted` racing a
-  re-check timer, then acquire again): `feature.bpmn` before implementing; `plan-fanout.bpmn` per
-  agent cell (the cell's `exclusive` flag; an explicit graph prerequisite of an exclusive cell is
-  exempt from writer priority, so a graph cannot deadlock on itself); `convergence-loop.bpmn` (PR
-  runs, always `shared`) before the first round. A PR run already in flight when an exclusive
-  request arrives keeps its shared hold and finishes. Runs started before the lock shipped count as
+  re-check timer, then acquire again): `feature.bpmn` before implementing (its run's mode);
+  `plan-fanout.bpmn` once per plan, before planning, under the run key `plan:<planKey>` (one hold
+  for the whole plan, not per cell); compiled delivery-graph agent steps (`app/deliveryGraphCompiler.ts`)
+  per step, always `shared` — a graph is never dispatched exclusive, so its steps never block each
+  other; `convergence-loop.bpmn` (PR runs, always `shared`) before the first round, unless the PR is
+  covered by a parent hold (below). A PR run already in flight when an exclusive request arrives
+  keeps its shared hold and finishes. Runs started before the lock shipped count as
   implicit shared holders until they end.
-- **Ownership follows the PR (`pr_key`).** A feature/cell run's hold is retained while its child PR
-  run is live, so an exclusive feature keeps exclusive protection through convergence and merge. The
-  PR run holds its own row under its `pr_key`; the row follows the PR across its convergence/merge
-  instances and is fenced by `process_key`, so a superseded instance's late release never frees its
-  successor's lock. The lock is released on the PR process's terminal and cancel paths (merged,
-  abandoned, cancelled, failed) and by `nwf cancel`.
+- **Covering holds vs. PR-owned rows.** A feature/cell run's hold is retained while its child PR
+  run is live, so an exclusive feature keeps exclusive protection through convergence and merge. A
+  child PR **covered** by such a parent hold creates **no** row of its own (`grantCoveredPrRun`): it
+  runs under the parent's row, so `nwf lock status` shows only the parent's run key, and that is the
+  key to release. Only a PR run with no covering parent acquires its own row under its `pr_key`; that
+  row follows the PR across its convergence/merge instances and is fenced by `process_key`, so a
+  superseded instance's late release never frees its successor's lock. Locks are released on the
+  owning process's terminal and cancel paths (merged, abandoned, cancelled, failed) and by `nwf cancel`.
 - **Bounded wait (`drainTimeout`).** Each `lock-wait` carries an interrupting timer boundary
   (`lockDrainTimeout`, default `PT6H`). When it fires, a `lock-drain-escalation` asks a human, naming
   the repo: `{ "resolution": "wait" }` waits another round, `{ "resolution": "abandon" }` ends the run
