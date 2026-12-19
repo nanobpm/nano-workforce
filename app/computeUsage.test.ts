@@ -35,16 +35,18 @@ interface Ins {
   jobKey?: string | null;
   root?: string | null;
   element?: string | null;
+  activation?: string | null;
 }
 
 function insert(db: SqliteDb, r: Ins): void {
   const measured = (r.state ?? "measured") === "measured";
   db.run(
-    `INSERT INTO compute_command_usage (agent_instance_key, history_item_key, job_key, root_process_instance_key, element_id, produced_at, commit_status,
+    `INSERT INTO compute_command_usage (agent_instance_key, history_item_key, activation_key, job_key, root_process_instance_key, element_id, produced_at, commit_status,
        command_family, measurement_state, wall_us, cpu_us, max_rss_bytes, collected_at, updated_at)
-     VALUES ('A', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+     VALUES ('A', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       r.key,
+      r.activation ?? null,
       r.jobKey ?? null,
       r.root ?? null,
       r.element ?? null,
@@ -330,4 +332,29 @@ test("attribution: commands from before a job was re-leased are not charged to t
   const s = computeBreakdown(db, { since: "24h", nowMs: NOW, by: "worker" });
   const byKey = Object.fromEntries(s.groups.map((b) => [b.key, b.commands]));
   assertEquals(byKey, { "w-latest": 1, unknown: 1 });
+});
+
+test("attribution: a job leased to more than one worker charges none of its commands to the recorded (first) worker", () => {
+  const db = freshDb();
+  // recordAgentJobAttempt keeps the FIRST leasing worker; a later lease by w-B never updates the row.
+  db.run(
+    "INSERT INTO agent_job_attempts (job_key, process_instance_key, job_type, first_seen_at, activated_at, worker, updated_at) VALUES ('J1', 'P1', 'senior:feature', ?, ?, 'w-A', ?)",
+    [iso(9000), iso(9000), iso(9000)],
+  );
+  insert(db, { key: "a", at: iso(8000), jobKey: "J1", activation: "L1" });
+  insert(db, { key: "b", at: iso(2000), jobKey: "J1", activation: "L2" });
+  const s = computeBreakdown(db, { since: "24h", nowMs: NOW, by: "worker" });
+  assertEquals(s.groups.map((g) => [g.key, g.commands]), [["unknown", 2]]);
+});
+
+test("attribution: a single-lease job's commands are charged to its worker", () => {
+  const db = freshDb();
+  db.run(
+    "INSERT INTO agent_job_attempts (job_key, process_instance_key, job_type, first_seen_at, activated_at, worker, updated_at) VALUES ('J1', 'P1', 'senior:feature', ?, ?, 'w-A', ?)",
+    [iso(9000), iso(9000), iso(9000)],
+  );
+  insert(db, { key: "a", at: iso(8000), jobKey: "J1", activation: "L1" });
+  insert(db, { key: "b", at: iso(2000), jobKey: "J1", activation: "L1" });
+  const s = computeBreakdown(db, { since: "24h", nowMs: NOW, by: "worker" });
+  assertEquals(s.groups.map((g) => [g.key, g.commands]), [["w-A", 2]]);
 });

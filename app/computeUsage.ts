@@ -119,9 +119,11 @@ function nz(v: string | null | undefined): string {
 
 /** The attributed rows produced in [fromIso, toIso). Repo comes from the feature run owning the
  *  (root) process instance, else the plan (epic) run owning it (epic-child fan-out instances root at
- *  the plan). Agent comes from the job attempt. The attempt row tracks only the LATEST lease (a
- *  re-lease resets `activated_at`/`worker`), so a command produced before that activation ran under
- *  an earlier lease and its worker is `unknown`, never charged to the latest worker. A missing join
+ *  the plan). Agent comes from the job attempt. The attempt row records only the FIRST leasing worker
+ *  (recordAgentJobAttempt never overwrites it), so it is lease-specific only for a job that was
+ *  leased once: when the job's commands span more than one activation (lease) the worker is
+ *  `unknown` for all of them, and a command produced before the recorded activation is `unknown`
+ *  too — never charged to a worker that cannot be shown to own it. A missing join
  *  stays `unknown`. */
 export function computeRows(db: SqliteDb, fromIso: string, toIso: string): ComputeRow[] {
   const rows = db.all<{
@@ -145,7 +147,9 @@ export function computeRows(db: SqliteDb, fromIso: string, toIso: string): Compu
               (SELECT p.repo FROM plans p WHERE p.process_key IN (u.root_process_instance_key, u.process_instance_key) LIMIT 1)
             ) AS repo,
             a.job_type AS agent,
-            CASE WHEN a.activated_at IS NULL OR julianday(u.produced_at) >= julianday(a.activated_at)
+            CASE WHEN (SELECT COUNT(DISTINCT u2.activation_key) FROM compute_command_usage u2
+                        WHERE u2.job_key = u.job_key AND u2.activation_key IS NOT NULL) <= 1
+                  AND (a.activated_at IS NULL OR julianday(u.produced_at) >= julianday(a.activated_at))
                  THEN a.worker END AS worker,
             u.element_id, u.commit_status, u.measurement_state, u.cpu_us, u.wall_us, u.max_rss_bytes
        FROM compute_command_usage u
