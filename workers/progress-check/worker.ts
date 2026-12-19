@@ -39,6 +39,7 @@ import {
   isAddressedStatus,
   redCiRoute,
 } from "../../app/roundProgress.ts";
+import { serialSection } from "../../app/serialTx.ts";
 import { abandonClosedPr, parsePr } from "../../app/service.ts";
 import { WorldStore } from "../../app/world/index.ts";
 import { attemptNoAdvanceSelfHeal, type SelfHealResult } from "../../app/world/selfHeal.ts";
@@ -345,7 +346,13 @@ export function makeHandler(deps: {
       last_progress_agent_watermark: string | null;
       churn_escalated_round: number | null;
     }>("pull_requests", "pr_key");
-    const row = await prs.get(prKey);
+    // Read through the process-wide write queue (#1593 review): a plain read on the shared connection
+    // could observe another handler's UNCOMMITTED park (its idempotency stamp) and replay a wait key
+    // that a rollback then never arms. Inside `serialSection` no `serialTx` is open, so this sees
+    // only committed state.
+    const row = await serialSection(() => prs.get(prKey));
+    // The generation this delivery started from: the park below is fenced on it (see `stamp`).
+    const observedStamp = row?.last_progress_job_key ?? null;
 
     // REDELIVERY REPLAY GUARD (Copilot #789 / engine at-least-once delivery). A job whose
     // side-effects landed but whose completion-ack was lost is redelivered with the SAME job key.
@@ -443,7 +450,10 @@ export function makeHandler(deps: {
       // Park the row AND arm its wait in ONE owner-fenced transaction (#1593 review): a cancel/resubmit
       // that replaced the owner after the check above must never have its armed key overwritten by
       // this stale job — the fence re-checks ownership atomically with both writes.
-      const parked = await transitionWithReadinessWait(app.data, prKey, { owner: job.processInstanceKey != null ? String(job.processInstanceKey) : null }, waitKey !== "" ? waitKey : undefined, {
+      const parked = await transitionWithReadinessWait(app.data, prKey, {
+        owner: job.processInstanceKey != null ? String(job.processInstanceKey) : null,
+        ...(jobKey ? { stamp: { observed: observedStamp, jobKey: String(jobKey) } } : {}),
+      }, waitKey !== "" ? waitKey : undefined, {
         // Only overwrite the baseline when we actually read a head, so a null (unreadable) head
         // never clobbers a good `last_round_head`.
         ...(opts.head ? { last_round_head: opts.head } : {}),

@@ -79,6 +79,12 @@ export interface WaitTransitionFence {
   owner: string | null;
   strict?: boolean;
   status?: string;
+  /** Delivery-generation fence (#1593 review): the `last_progress_job_key` this delivery OBSERVED
+   * when it started, plus its own job key. The write holds only while the stamp is still the observed
+   * one (or already this job's own — a redelivery). A newer job of the SAME owner stamping meanwhile
+   * (the process moved on to a later wait) fails the fence, so an older delivery resuming from slow
+   * I/O can never overwrite the newer wait's armed key. */
+  stamp?: { observed: string | null; jobKey: string };
 }
 
 /** ONE atomic, owner-fenced transition of a PR row together with its readiness wait (#1593 review).
@@ -103,11 +109,13 @@ export async function transitionWithReadinessWait(
     ? `(("process_key" IS NULL AND ? IS NULL) OR CAST("process_key" AS TEXT) = ?)`
     : `(? IS NULL OR "process_key" IS NULL OR CAST("process_key" AS TEXT) = ?)`;
   const statusSql = fence.status !== undefined ? ` AND "status" = ?` : "";
+  const stampSql = fence.stamp !== undefined ? ` AND ("last_progress_job_key" IS ? OR "last_progress_job_key" = ?)` : "";
   const params: (string | number | null)[] = [...cols.map((c) => row[c] ?? null), prKey, fence.owner, fence.owner];
   if (fence.status !== undefined) params.push(fence.status);
+  if (fence.stamp !== undefined) params.push(fence.stamp.observed, fence.stamp.jobKey);
   const armed_at = new Date().toISOString();
   return serialTx(data.open(), async (q) => {
-    const res = await q.exec(`UPDATE "pull_requests" SET ${set} WHERE "pr_key" = ? AND ${ownerSql}${statusSql}`, params);
+    const res = await q.exec(`UPDATE "pull_requests" SET ${set} WHERE "pr_key" = ? AND ${ownerSql}${statusSql}${stampSql}`, params);
     if (res.changed === 0) return false;
     if (wait === "") await q.exec(`DELETE FROM "readiness_waits" WHERE "pr_key" = ?`, [prKey]);
     else if (wait !== undefined)
