@@ -63,6 +63,8 @@
           <nano:extend name="humanApproval" type="boolean" optional="true" />
           <nano:extend name="abandonUrl" type="string" optional="true" />
           <nano:extend name="abandonBrief" type="string" optional="true" />
+          <nano:extend name="conflictStrategy" type="string" optional="true" />
+          <nano:extend name="conflictStrategyBrief" type="string" optional="true" />
         </nano:shape>
         <nano:shape id="MergeArmIn" name="Arm merge poller — input">
           <nano:extend name="prKey" type="string" />
