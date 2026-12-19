@@ -81,7 +81,8 @@ export function rebaseCarriedComment(d: { from: string; head: string }): string 
   return (
     `nano-review: carried ${d.head.slice(0, 7)} from ${d.from.slice(0, 7)} (clean rebase; PR diff unchanged)\n\n` +
     `The rebase applied every hunk of this PR unchanged and required CI is green on the new head, so the ` +
-    `converged review verdict of ${d.from.slice(0, 7)} carries to ${d.head.slice(0, 7)}: no new review round.`
+    `converged review verdict of ${d.from.slice(0, 7)} carries to ${d.head.slice(0, 7)}: no new review round.\n\n` +
+    rebaseDecisionMarker({ kind: "carried", head: d.head })
   );
 }
 
@@ -90,7 +91,8 @@ export function rebaseScopedComment(d: { from: string; head: string; files: read
   return (
     `nano-review: scoped ${d.head.slice(0, 7)} from ${d.from.slice(0, 7)} (rebase resolved conflicts by hand)\n\n` +
     `The rebase changed this PR's own diff, so a full head-current review round runs. Focus on the ` +
-    `conflict resolution (\`git range-diff ${d.from.slice(0, 7)}...${d.head.slice(0, 7)}\`) in: ${d.files.join(", ")}.`
+    `conflict resolution (\`git range-diff ${d.from.slice(0, 7)}...${d.head.slice(0, 7)}\`) in: ${d.files.join(", ")}.\n\n` +
+    rebaseDecisionMarker({ kind: "scoped", head: d.head })
   );
 }
 
@@ -101,10 +103,28 @@ export function rebaseDecisionDetail(d: Exclude<RebaseReviewDecision, { kind: "n
     : `rebase resolved conflicts by hand: review required; conflict resolution in ${d.files.join(", ")} (range-diff ${d.from}...${d.head})`;
 }
 
-/** The first line of a decision's timeline comment — the head-specific key a retry reconciles on. */
+/** Pure: the hidden per-(PR, head) marker a decision's timeline comment carries (issue #1535). The
+ * comment lives on the PR, so the full head SHA + decision kind key it uniquely; a retry after a post
+ * that landed but reported failure finds it and neither reposts nor falls back to a review round. */
+export function rebaseDecisionMarker(d: { kind: "carried" | "scoped"; head: string }): string {
+  return `<!-- nwf:rebase-review kind=${d.kind} head=${d.head} -->`;
+}
+
+/** The visible first line of a decision's timeline comment — the legacy key for comments posted
+ * before the hidden marker existed. */
 export function rebaseDecisionHeadline(d: Exclude<RebaseReviewDecision, { kind: "none" }>): string {
   const body = d.kind === "carried" ? rebaseCarriedComment(d) : rebaseScopedComment(d);
   return body.split("\n", 1)[0];
+}
+
+/** Pure: whether `body` is this decision's timeline comment for this exact head — by hidden marker,
+ * or (legacy, pre-marker comments ONLY) by a visible first line equal to the headline. A marked comment
+ * never matches on its headline: the headline keys heads by a 7-char prefix, so a marked comment for a
+ * different full head sharing that prefix would otherwise reconcile this head falsely. */
+export function isRebaseDecisionComment(body: string, d: Exclude<RebaseReviewDecision, { kind: "none" }>): boolean {
+  if (body.includes(rebaseDecisionMarker(d))) return true;
+  if (body.includes("<!-- nwf:rebase-review ")) return false;
+  return body.split("\n", 1)[0].trim() === rebaseDecisionHeadline(d);
 }
 
 /** The audit table surface the recorder needs (the `merges` table). */
@@ -156,13 +176,12 @@ export function recordRebaseDecision(
     try {
       const prior = await deps.audit.find({ pr_key: prKey });
       if (prior.some((r) => r.outcome === outcome && r.detail === detail)) return true;
-      const headline = rebaseDecisionHeadline(decision);
       const comments = await deps.listComments();
       if (comments === null) {
         log(`rebase-carry: ${prKey} comment list unreadable — not recording ${outcome} this poll`);
         return false;
       }
-      if (!comments.some((b) => b.split("\n", 1)[0].trim() === headline)) {
+      if (!comments.some((b) => isRebaseDecisionComment(b, decision))) {
         await deps.post(decision.kind === "carried" ? rebaseCarriedComment(decision) : rebaseScopedComment(decision));
       }
       await deps.audit.insert({ pr_key: prKey, outcome, method: REBASE_REVIEW_METHOD, detail, at: deps.now });
