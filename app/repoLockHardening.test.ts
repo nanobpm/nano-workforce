@@ -4,6 +4,7 @@ import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import { freshData } from "../test/reconcileDb.ts";
 import {
+  pendingDecisionWakers,
   acquireRepoLock,
   currentTrackedForTest,
   deferUntilUnlockedForTest,
@@ -375,6 +376,8 @@ test("#1366 review: a grant decision waits for a same-repo re-entrant admission 
   });
   assertEquals(granted, []);
   assertEquals(lockRows(raw).find((r) => r.run_key === "o/r#9")?.state, "queued");
+  // The losing decision-wake resolver of the wait race is removed, not retained (issue #1366 review).
+  assertEquals(pendingDecisionWakers(), 0);
 });
 
 test("#1366 review: concurrent sibling bodies each deciding in a NESTED re-entrant body never deadlock", async () => {

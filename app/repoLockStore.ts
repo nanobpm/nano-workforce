@@ -130,7 +130,17 @@ async function settleCompetingAdmissions(key: string): Promise<void> {
       const mine = new Set(chain);
       const others = [...owner.reentrant].filter((p) => !mine.has(p) && !deciding.has(p));
       if (others.length === 0) return;
-      await Promise.race([Promise.all(others), new Promise<void>((r) => decidingChanged.add(r))]);
+      let wake: (() => void) | undefined;
+      const woken = new Promise<void>((r) => {
+        wake = r;
+        decidingChanged.add(r);
+      });
+      try {
+        await Promise.race([Promise.all(others), woken]);
+      } finally {
+        // The losing wake resolver must not linger in the process-global set (issue #1366 review).
+        if (wake) decidingChanged.delete(wake);
+      }
     }
   } finally {
     for (const p of chain) {
@@ -151,6 +161,10 @@ function competingReentrant(key: string): number {
 const deciding = new Map<Promise<unknown>, number>();
 /** Wakes waiters when a sibling enters its decision (so they stop awaiting it). */
 const decidingChanged = new Set<() => void>();
+/** Test seam: the number of registered decision-wake resolvers (must drain to 0 when idle). */
+export function pendingDecisionWakers(): number {
+  return decidingChanged.size;
+}
 function noteDeciding(): void {
   for (const r of [...decidingChanged]) r();
   decidingChanged.clear();
