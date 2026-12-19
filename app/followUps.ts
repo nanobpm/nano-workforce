@@ -112,6 +112,19 @@ export function filedBeforeMerge(createdAt: string | null | undefined, mergedAt:
   return Number.isFinite(c) && Number.isFinite(m) && c <= m;
 }
 
+/** Has `parentRef` had a feature-run incarnation other than the one that produced `prKey`? A restart
+ *  records the replaced run's PR in `followup_prior_runs`; the live `feature_runs` row names the newest
+ *  run's PR (null before it opens one). Any key other than `prKey` means the branch was reused. */
+export function parentHasOtherIncarnation(db: { all: (sql: string, params?: unknown[]) => unknown[] }, parentRef: string, prKey: string): boolean {
+  const prior = db.all("SELECT 1 FROM followup_prior_runs WHERE feature_key = ? COLLATE NOCASE AND pr_key <> ? COLLATE NOCASE LIMIT 1", [parentRef, prKey]);
+  if (prior.length > 0) return true;
+  const live = db.all(
+    "SELECT 1 FROM feature_runs WHERE feature_key = ? COLLATE NOCASE AND (pr_key IS NULL OR pr_key = '' OR pr_key <> ? COLLATE NOCASE) LIMIT 1",
+    [parentRef, prKey],
+  );
+  return live.length > 0;
+}
+
 // ── Persistence ────────────────────────────────────────────────────────────────────────────────
 
 export type FollowUpStatus = "pending" | "review" | "approved" | "held" | "close" | "dispatched" | "closed" | "skipped" | "listed" | "auto-accept";
@@ -466,6 +479,11 @@ async function harvestPr(data: DataLayer, deps: FollowUpPassDeps, pr: { pr_key: 
       // PR merged was filed by a LATER run on the same branch, never this one. Its filing time must
       // fall inside this run's window; an unreadable filing time fails closed (not harvested).
       if (!filedBeforeMerge(issue.createdAt, texts.mergedAt)) continue;
+      // The merge cutoff alone is not a run identity (PR #1546 review): a restart may start before this
+      // PR merges, and a newer PR's cutoff also admits an older run's issues. The branch marker carries no
+      // unique run id, so once the parent has had MORE THAN ONE run incarnation a branch-only match is
+      // ambiguous and fails closed — only a `pr=` marker or an explicit link attributes it.
+      if (parentHasOtherIncarnation(db, parent.parentRef, pr.pr_key)) continue;
     }
     if (!found.has(key)) found.set(key, { url: issue.url, source: "provenance" });
   }

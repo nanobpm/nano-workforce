@@ -774,6 +774,40 @@ test("#1519 a follow-up whose marker names this PR is harvested regardless of fi
   });
 });
 
+async function seedPriorRun(data: DataLayer, issue: number, prNumber: number): Promise<void> {
+  await data.table("followup_prior_runs", "pr_key").insert({ pr_key: `o/r#${prNumber}`, feature_key: `o/r#${issue}`, base_branch: "epic/x", converge: 1, auto_merge: 0, recorded_at: "t" });
+}
+
+test("#1519 review: a replaced run's PR merging after a restart does not claim the newer run's pre-merge follow-up", async () => {
+  await withData(async (data) => {
+    await seedMergedPr(data, 7);
+    await seedPriorRun(data, 1, 7); // run A (PR #7) was replaced by run B, which has no PR yet
+    await seedFeature(data, 1, 0, "running");
+    setFollowUpPolicy(data, "o/r#7", "dispatch");
+    const marker = "<!-- nwf:followup parent=o/r#1 branch=feat/issue-1 run=issue-1 -->";
+    const fake = fakeGithub({ body: "Closes #1", mergedAt: "2026-12-16T09:00:00Z", provenance: [{ number: 13, body: marker, createdAt: "2026-12-16T08:30:00Z" }] });
+    const { deps: d, started } = deps(fake);
+    await pollFollowUps(data, d);
+    assertEquals(followUpsForPr(data, "o/r#7"), []);
+    assertEquals(started, []);
+  });
+});
+
+test("#1519 review: a newer PR harvested first never claims an older run's unharvested branch follow-up", async () => {
+  await withData(async (data) => {
+    await seedMergedPr(data, 8);
+    await seedPriorRun(data, 1, 7); // the older run's PR #7, not yet harvested
+    await seedFeature(data, 1, 8);
+    setFollowUpPolicy(data, "o/r#8", "dispatch");
+    const marker = "<!-- nwf:followup parent=o/r#1 branch=feat/issue-1 run=issue-1 -->";
+    const fake = fakeGithub({ body: "Closes #1", mergedAt: "2026-12-16T09:00:00Z", provenance: [{ number: 12, body: marker, createdAt: "2026-12-15T08:00:00Z" }] });
+    const { deps: d, started } = deps(fake);
+    await pollFollowUps(data, d);
+    assertEquals(followUpsForPr(data, "o/r#8"), []);
+    assertEquals(started, []);
+  });
+});
+
 test("#1259 a branch-matched marker naming another parent is not harvested", async () => {
   await withData(async (data) => {
     await seedMergedPr(data, 7);
