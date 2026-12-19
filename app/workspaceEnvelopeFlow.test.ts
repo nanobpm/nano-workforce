@@ -56,6 +56,8 @@ async function boot(responses: Record<string, Responder>) {
     "senior:adversarial-review": () => ({ adversarialFindings: "", adversarialSummary: "clean" }),
     "senior:scope-classify": () => ({ scopeBlocked: false, scopeBlockReason: "" }),
     "pr.finalize": () => ({}),
+    "lock.acquire": () => ({ lockGranted: true }),
+    "lock.release": () => ({}),
     "pr.persist-escalation": () => ({ escalated: true }),
     "pr.answer-escalation": () => ({}),
     "pr.workspace-fault": () => ({ workspaceFaultCount: 1, workspaceFaultHosts: "h", workspaceFaultEscalate: false }),
