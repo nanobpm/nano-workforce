@@ -14,6 +14,7 @@
 //
 // `renderCompute` is pure (no DOM) so it is unit-tested under Node; the module performs no DOM access
 // at load.
+import { renderChartDisclosure, renderChartTable } from "./capacity.js";
 import { chartWidthFor, continuousHours, esc, observeChartWidth, renderLineChartSvg } from "./chart.js";
 
 const POLL_MS = 60_000;
@@ -33,6 +34,8 @@ export const SORT_COLUMNS = [
   ["p95RssBytes", "P95 command RSS"],
   ["maxRssBytes", "max command RSS"],
 ];
+const CHART_ID = "compute-cpu";
+const CHART_TITLE = "CPU seconds per hour";
 /** Collection lag beyond this marks the data stale. */
 export const STALE_LAG_MS = 30 * 60_000;
 
@@ -79,7 +82,13 @@ export function freshness(c) {
   if (!c || c.neverRan) return { state: "never", text: "The compute collector has not run yet; no data is available." };
   const asOf = c.lastPassAt ? ` Last pass ${c.lastPassAt.slice(0, 16).replace("T", " ")} UTC.` : "";
   const lag = isNum(c.lagMs) ? ` Lag ${Math.round(c.lagMs / 60_000)} min.` : " Lag unknown.";
-  if (c.lastError) return { state: "error", text: `Collection error: ${c.lastError}.${asOf}${lag}` };
+  // A run-level failure can leave `lastError` null (app/computeUsage.ts counts `runs.errored`
+  // separately), so both feed the error state.
+  const errored = isNum(c.runs?.errored) && c.runs.errored > 0 ? c.runs.errored : 0;
+  if (c.lastError || errored) {
+    const what = [c.lastError && `Collection error: ${c.lastError}.`, errored && `${errored} collection run(s) failed.`].filter(Boolean).join(" ");
+    return { state: "error", text: `${what}${asOf}${lag}` };
+  }
   if (!isNum(c.lagMs) || c.lagMs > STALE_LAG_MS) return { state: "stale", text: `Data is stale.${asOf}${lag}` };
   if (!c.complete || c.partial || c.truncated || c.budgetExhausted) {
     const why = [c.partial && "partial reads", c.truncated && "truncated reads", c.budgetExhausted && "read budget exhausted", c.runsPending ? `${c.runsPending} run(s) pending` : ""].filter(Boolean).join(", ");
@@ -136,7 +145,7 @@ function hourLabel(t, since) {
  * The summary (+ optional breakdown) → the Compute Usage section HTML. Pure.
  * @param {any} s the getComputeSummary body
  * @param {any} [b] the getComputeBreakdown body
- * @param {{ width?: number, by?: string, sort?: { key: string, dir: "asc"|"desc" } }} [opts]
+ * @param {{ width?: number, by?: string, sort?: { key: string, dir: "asc"|"desc" }, tableOpen?: boolean }} [opts]
  */
 export function renderCompute(s, b, opts = {}) {
   const since = s?.since ?? "24h";
@@ -160,7 +169,8 @@ export function renderCompute(s, b, opts = {}) {
     (t.commands ?? 0) === 0
       ? `<p class="muted coverage">No commands recorded in this range.</p>`
       : `<p class="muted coverage">${esc(`${t.measured ?? 0} of ${t.commands} command(s) measured (${pct(t.coverage)}). ${unmeasured} unmeasured command(s) are excluded from CPU and RSS figures — unmeasured is unknown, not zero. RSS is each command's own peak, not host memory use.`)}</p>`;
-  const health = `<p class="compute-freshness ${fresh.state === "fresh" ? "muted" : "err"}" role="status" data-state="${esc(fresh.state)}">${esc(fresh.text)}</p>`;
+  // Visible only: the announcement is the persistent live region `mountCompute` updates in place.
+  const health = `<p class="compute-freshness ${fresh.state === "fresh" ? "muted" : "err"}" data-state="${esc(fresh.state)}">${esc(fresh.text)}</p>`;
   const series = s?.series ?? [];
   // One predicate for "this hour has measured compute": the API emits `cpuSeconds: 0` for an
   // empty hour, so a numeric value alone is not evidence of measurement.
@@ -178,7 +188,7 @@ export function renderCompute(s, b, opts = {}) {
       labels,
       [{ name: "CPU s", values, title: (i, v) => `${axis.times[i]}: ${v} CPU s over ${axis.rows[i]?.measured ?? 0} measured of ${axis.rows[i]?.commands ?? 0} command(s)` }],
       { label: "CPU seconds per hour", width: opts.width, height: 220, points: axis.times.length <= 48 },
-    )}</section>`;
+    )}${renderChartDisclosure(CHART_ID, CHART_TITLE, opts.tableOpen ? renderChartTable(CHART_TITLE, axis.times, [{ name: "CPU s", values }]) : "", Boolean(opts.tableOpen))}</section>`;
   }
   return `<div class="velocity capacity compute">${filters}${health}${tileHtml}${coverage}${chart}${breakdownTable(b, sort)}</div>`;
 }
@@ -196,16 +206,27 @@ export function mountCompute(host, opts = {}) {
   let last;
   let seq = 0;
   let lastBody = null;
+  let tableOpen = false;
+  // An EMPTY live region mounted once and updated in place, so every freshness / error transition
+  // is announced (a region recreated already populated may not be read out) — as ./capacity.js.
+  host.innerHTML = `<p class="visually-hidden" data-part="status" role="status"></p><div data-part="body"></div>`;
+  const body = host.querySelector?.(`[data-part="body"]`) ?? host;
+  function announce(text) {
+    const el = host.querySelector?.(`[data-part="status"]`);
+    if (el && el.textContent !== text) el.textContent = text;
+  }
   function render(html) {
     if (disposed || html === last) return;
     last = html;
     const active = host.ownerDocument?.activeElement;
-    const focused = active && host.contains?.(active) ? (active.dataset?.filter ? `[data-filter="${active.dataset.filter}"]` : active.dataset?.sort ? `[data-sort="${active.dataset.sort}"]` : undefined) : undefined;
-    host.innerHTML = html;
+    const focused = active && host.contains?.(active) ? (active.dataset?.filter ? `[data-filter="${active.dataset.filter}"]` : active.dataset?.sort ? `[data-sort="${active.dataset.sort}"]` : active.tagName === "SUMMARY" ? `details[data-chart="${CHART_ID}"] > summary` : undefined) : undefined;
+    body.innerHTML = html;
     if (focused) host.querySelector?.(focused)?.focus?.();
   }
   const draw = (width = chartWidthFor(host)) => {
-    if (lastBody) render(renderCompute(lastBody.summary, lastBody.breakdown, { width, by: sel.by, sort }));
+    if (!lastBody) return;
+    announce(freshness(lastBody.summary?.collection).text);
+    render(renderCompute(lastBody.summary, lastBody.breakdown, { width, by: sel.by, sort, tableOpen }));
   };
   async function getJson(url) {
     const res = await fetchFn(url, init);
@@ -223,6 +244,7 @@ export function mountCompute(host, opts = {}) {
       }
     } catch (e) {
       if (mine === seq) lastBody = null;
+      if (mine === seq) announce(`Could not load compute usage: ${e?.message ?? e}`);
       if (mine === seq) render(`<div class="velocity capacity compute"><p class="err">Could not load compute usage: ${esc(e?.message ?? e)}</p></div>`);
     }
   }
@@ -244,6 +266,17 @@ export function mountCompute(host, opts = {}) {
     else Object.assign(sort, { key, dir: key === "key" ? "asc" : "desc" });
     draw();
   });
+  // `toggle` does not bubble: capture it so opening the data-table disclosure fills its rows and the
+  // open state survives every redraw.
+  host.addEventListener?.(
+    "toggle",
+    (ev) => {
+      if (ev?.target?.dataset?.chart !== CHART_ID || ev.target.open === tableOpen) return;
+      tableOpen = ev.target.open;
+      draw();
+    },
+    true,
+  );
   const unobserve = observeChartWidth(host, (width) => draw(width));
   loop();
   return () => {

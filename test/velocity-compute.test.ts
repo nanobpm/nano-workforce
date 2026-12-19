@@ -146,7 +146,7 @@ test("stale / partial / error / never-run collection health is explicit and dist
   assertEquals(freshness(health({ lastError: "boom" })).state, "error");
   assertEquals(freshness(health({ neverRan: true })).state, "never");
   const html = renderCompute(summary({ collection: health({ lagMs: 2 * 3_600_000 }) }), breakdown());
-  assert(html.includes('data-state="stale"') && html.includes('class="compute-freshness err"') && html.includes('role="status"'));
+  assert(html.includes('data-state="stale"') && html.includes('class="compute-freshness err"') && !html.includes('role="status"'));
   assert(html.includes("80%"), "coverage still reported alongside stale health");
 });
 
@@ -164,4 +164,20 @@ test("breakdown is sortable with aria-sort, keeps unknown rows, and only reorder
 test("untrusted keys are escaped", () => {
   const html = renderCompute(summary(), breakdown([{ key: "<img>", ...metrics() }]));
   assert(html.includes("&lt;img&gt;") && !html.includes("<img>"));
+});
+
+test("a failed collection run with no lastError still reports a collection error", () => {
+  const f = freshness(health({ lastError: null, complete: false, runs: { total: 3, finalized: 2, partial: 0, errored: 2 } }));
+  assertEquals(f.state, "error");
+  assert(f.text.includes("2 collection run(s) failed"));
+  const both = freshness(health({ lastError: "boom", runs: { total: 3, finalized: 3, partial: 0, errored: 1 } }));
+  assert(both.text.includes("boom") && both.text.includes("1 collection run(s) failed"));
+});
+
+test("the hourly chart has a data-table disclosure, empty when collapsed and filled when open", () => {
+  const closed = renderCompute(summary(), breakdown());
+  assert(closed.includes('data-chart="compute-cpu"') && closed.includes("Data table: CPU seconds per hour"));
+  assert(!closed.includes("<caption>CPU seconds per hour</caption>"));
+  const open = renderCompute(summary(), breakdown(), { tableOpen: true });
+  assert(open.includes('data-chart="compute-cpu" open') && open.includes("<caption>CPU seconds per hour</caption>"));
 });
