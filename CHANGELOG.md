@@ -1,3 +1,9 @@
+## [0.291.0](https://github.com/nanobpm/nano-workforce/compare/v0.290.0...v0.291.0) (2026-12-19)
+
+### Features
+
+* **compute:** classify shell command family and scope without retaining arguments ([#1573](https://github.com/nanobpm/nano-workforce/issues/1573)) ([4347dfc](https://github.com/nanobpm/nano-workforce/commit/4347dfca44a98873abbc95f5619917966dde87ba)), closes [#1554](https://github.com/nanobpm/nano-workforce/issues/1554)
+
 ## [0.290.0](https://github.com/nanobpm/nano-workforce/compare/v0.289.0...v0.290.0) (2026-12-19)
 
 ### Features
