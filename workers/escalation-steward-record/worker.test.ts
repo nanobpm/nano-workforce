@@ -856,7 +856,8 @@ for (const [label, review] of [
   test(`record worker: a closer-look ACCEPT abstains on ${label} (#1523)`, async () => {
     const posted: { repo: string; number: number; body: string }[] = [];
     await run(
-      [{ userTaskKey: "UT-1", outcome: "resolved", assessment: { action: "accept", reason: "nit" }, rationale: "nit", evidence: "read diff" }],
+      // A valid follow-up, so the decision would otherwise be ACCEPTED (review r4987041170).
+      [{ userTaskKey: "UT-1", outcome: "resolved", assessment: { action: "accept", reason: "nit", followUps: ["o/r#9"] }, rationale: "nit", evidence: "read diff" }],
       (data) => seedCloserLook(data),
       async (data, completed) => {
         assertEquals(posted.length, 0);
@@ -1328,3 +1329,37 @@ test("record worker: a prior steward ledger row for a CANCELED task closer-look 
     { canceled: ["UT-1"] },
   );
 });
+
+test("record worker: reviewer doubt in the full review does not trip the agent-uncertainty veto (review r4987041180)", async () => {
+  const posted: { repo: string; number: number; body: string }[] = [];
+  await run(
+    [{ userTaskKey: "UT-1", outcome: "resolved", assessment: { action: "fix", reason: "real bug", instructions: "handle the empty list; add a test" }, rationale: "bug", evidence: "repro in diff" }],
+    (data) => seedCloserLook(data, { elementId: "wait-merge-answer" }),
+    async (_data, completed) => {
+      assertEquals(completed.length, 1);
+      assertEquals(completed[0].variables.answer, "fix: handle the empty list; add a test");
+    },
+    closerLookHandler(posted, { body: "Not sure the empty list is handled.", commitId: CL_HEAD }),
+  );
+});
+
+for (const [label, review] of [
+  ["an unverifiable review fetch", null],
+  ["a different-head review", { body: "nit", commitId: "ffffffffff" }],
+] as const) {
+  test(`record worker: a retry with a landed completion recovers it despite ${label} (review r4987041152)`, async () => {
+    const posted: { repo: string; number: number; body: string }[] = [];
+    await run(
+      [{ userTaskKey: "UT-1", outcome: "resolved", assessment: { action: "accept", reason: "nit", followUps: ["o/r#9"] }, rationale: "nit", evidence: "read diff" }],
+      seedPriorStewardRow,
+      async (data) => {
+        assertEquals((await taskCompletions(data).find({ user_task_key: "UT-1" })).length, 1, "the valid row survives");
+        const rows = await escalationAutoResolutions(data).find({ user_task_key: "UT-1" });
+        assert(rows[0].outcome !== "abstained", "the applied decision is not abstained");
+      },
+      closerLookHandler(posted, review),
+      [],
+      { completeFails: true, expectError: /already completed/ },
+    );
+  });
+}

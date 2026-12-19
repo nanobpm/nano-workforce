@@ -359,8 +359,12 @@ export function createRecordHandler(deps: StewardRecordDeps = defaultStewardReco
       } else {
         // Issue #1523: the question carries only a 600-char verdict excerpt, so screen the FULL head
         // review too — a sensitive finding later in the review must still trip the abstain veto. Abstain
-        // (fail closed) when the full review for the claimed head cannot be fetched/verified.
-        const fullReview = headReviewBody(await deps.fetchLatestReview(pr.repo, pr.number).catch(() => null), head);
+        // (fail closed) when the full review for the claimed head cannot be fetched/verified. A RETRY whose
+        // earlier attempt already left a completion row skips the guard: that decision was screened when
+        // it was made, and must reach the engine-confirmed prior-completion recovery (with its
+        // competing-actor checks) below rather than be re-recorded as abstained (review r4987041152).
+        const retrying = (await priorAgentCompletion(app.data, key, agentId)) !== undefined;
+        const fullReview = retrying ? "" : headReviewBody(await deps.fetchLatestReview(pr.repo, pr.number).catch(() => null), head);
         if (fullReview === null) {
           outcome = "abstained";
           rationale = "abstained: could not verify the full Copilot review for the claimed head — left for a human";
@@ -373,7 +377,9 @@ export function createRecordHandler(deps: StewardRecordDeps = defaultStewardReco
           priorRounds,
           maxRounds: deps.maxRounds ?? closerLookMaxRounds(),
           // ALL decision prose reaches the sensitive-surface check (review r4961732964).
-          decisionTexts: [d.evidence, typeof d.rationale === "string" ? d.rationale : null, fullReview],
+          decisionTexts: [d.evidence, typeof d.rationale === "string" ? d.rationale : null],
+          // Reviewer prose: category screen ONLY, never the agent-uncertainty veto (review r4987041180).
+          reviewTexts: [fullReview],
         });
         if (fullReview === null) {
           // already abstained above
