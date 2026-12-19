@@ -338,6 +338,13 @@ Your commands run in a sandbox that does not expose GitHub credentials to you:
   credential is not a human decision: such an escalation is auto-resolved against the supervisor's push.
 <!-- push-contract:end -->
 
+## Follow-up provenance (issue #1259)
+
+If you file any issue yourself (a deferred remainder, an out-of-scope finding), end its body with the
+hidden marker `<!-- nwf:followup parent=<variables.issue> run=plan -->` and name it in your result's
+summary. Implementation agents add `branch=feat/<task.id>` to the same marker so the app harvests their
+follow-ups when the slice's PR merges.
+
 <!-- public-artefact-hygiene:begin -->
 ## Keep internal infrastructure out of public artefacts
 

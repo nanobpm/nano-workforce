@@ -213,13 +213,16 @@ const WAIT_PROBE_DETAIL: Record<string, Omit<WaitProbeEntry, "kind">> = {
   },
   pr: {
     target: "an `owner/repo#N` PR (or a `<node>.pr` fact reference the compiler late-binds at dispatch)",
-    matchFields: ["prState"],
+    matchFields: ["prState", "package"],
     conditions: [...PR_CONDITIONS],
     observes:
       "the live GitHub state of a single in-flight PR. The ACTION (landing it) stays in a connector/merge " +
       "node body; this kind only OBSERVES, so it is level-triggered (no missed edge).",
-    ready: "the PR reaches `match.prState` (default `merged`; one of the pr conditions).",
-    binds: ["mergedSha"],
+    ready:
+      "the PR reaches `match.prState` (default `merged`; one of the pr conditions). `released` also needs " +
+      "`match.package`: the newest release of that package in the PR's repo must contain the merge commit — " +
+      "bind it to the upstream node's emitted `<node>.pr`, never to whatever closed an issue (a hand-closed issue has no closing PR).",
+    binds: ["mergedSha", "releasedTag"],
   },
   epic: {
     target:

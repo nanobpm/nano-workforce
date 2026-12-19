@@ -6,7 +6,7 @@
 //
 // `renderCapacity` is pure (no DOM) so it is unit-tested under Node; the module performs no DOM access
 // at load.
-import { esc, renderLineChartSvg } from "./chart.js";
+import { chartWidthFor, esc, observeChartWidth, renderLineChartSvg } from "./chart.js";
 
 const POLL_MS = 30_000;
 // Anchored to this module's OWN url (served at `<appMount>/velocity/capacity.js`), so `../app/api/…`
@@ -67,8 +67,9 @@ function select(name, value, options, allLabel) {
 /**
  * The summary → the capacity section HTML (filters, tiles, charts). Pure.
  * @param {any} s the getCapacitySummary body
+ * @param {{ width?: number }} [size] the chart width (the container's measured width)
  */
-export function renderCapacity(s) {
+export function renderCapacity(s, size = {}) {
   const since = s.since ?? "24h";
   const filters = `<div class="capacity-filters">${select("range", since, RANGES, null)}${select("jobType", s.jobType ?? "", s.jobTypes ?? [], "all job types")}${select("host", s.host ?? "", s.hosts ?? [], "all hosts")}</div>`;
   const t = s.tiles ?? {};
@@ -89,7 +90,7 @@ export function renderCapacity(s) {
   const labels = series.map((p) => hourLabel(p.t, since));
   const at = (i) => series[i].t;
   const chart = (title, lines, extra = {}) =>
-    `<section class="capacity-chart"><h3>${esc(title)}</h3>${renderLineChartSvg(labels, lines, { label: title, height: 220, points: series.length <= 48, ...extra })}</section>`;
+    `<section class="capacity-chart"><h3>${esc(title)}</h3>${renderLineChartSvg(labels, lines, { label: title, width: size.width, height: 220, points: series.length <= 48, ...extra })}</section>`;
   const charts = [
     chart("Queue depth", [
       { name: "avg queued", values: series.map((p) => p.queued), title: (i, v) => `${at(i)}: ${v} queued (avg)` },
@@ -129,6 +130,7 @@ export function mountCapacity(host, opts = {}) {
   let timer;
   let last;
   let seq = 0;
+  let lastBody = null;
   function render(html) {
     if (disposed || html === last) return;
     last = html;
@@ -144,8 +146,13 @@ export function mountCapacity(host, opts = {}) {
       const res = await fetchFn(capacityUrl(base, sel), init);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const body = await res.json();
-      if (mine === seq) render(renderCapacity(body));
+      if (mine === seq) {
+        lastBody = body;
+        render(renderCapacity(body, { width: chartWidthFor(host) }));
+      }
     } catch (e) {
+      // Drop the cached body so a resize can't redraw stale data over the error.
+      if (mine === seq) lastBody = null;
       if (mine === seq) render(`<div class="velocity capacity"><p class="err">Could not load capacity: ${esc(e?.message ?? e)}</p></div>`);
     }
   }
@@ -159,9 +166,14 @@ export function mountCapacity(host, opts = {}) {
     sel[key === "range" ? "since" : key] = ev.target.value;
     refresh();
   });
+  // Redraw at the new width when the container resizes, so a wider page draws wider charts (#1340).
+  const unobserve = observeChartWidth(host, (width) => {
+    if (lastBody !== null) render(renderCapacity(lastBody, { width }));
+  });
   loop();
   return () => {
     disposed = true;
     clearTimeout(timer);
+    unobserve();
   };
 }

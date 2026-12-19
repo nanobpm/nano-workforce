@@ -19,6 +19,8 @@
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { startFeature } from "./feature.ts";
 import { type FeatureReadiness, issueDependencyReadiness } from "./featureReadiness.ts";
+import { type FollowUpDispatchDeps, runFollowUpDispatches } from "./followUpDispatch.ts";
+import { clearFollowUpPolicy } from "./followUps.ts";
 import { frictionGithub } from "./friction.ts";
 import { assessmentAcceptMarker } from "./humanAssessment.ts";
 import { parseIssue } from "./issueParse.ts";
@@ -265,6 +267,14 @@ export async function withKeyLock<T>(key: string, fn: () => Promise<T>): Promise
 export async function clearAutoAcceptPolicy(data: DataLayer, subjectKey: string): Promise<void> {
   // The key column is `COLLATE NOCASE` (migration 159), so `subject_key = ?` matches every case variant.
   await data.table("auto_accept_policies", "subject_key").delete(subjectKey);
+}
+
+/** Fresh-run policy reset shared by EVERY admission door (HTTP, MCP, unmanaged-PR adoption — issue
+ *  #1259 review): a NEW run admitted without per-run overrides gets the repository defaults for both
+ *  the auto-accept threshold and the follow-up policy. Call it under `autoAcceptPolicyLockKey`. */
+export async function clearFreshRunPolicies(data: DataLayer, subjectKey: string): Promise<void> {
+  await clearAutoAcceptPolicy(data, subjectKey);
+  await clearFollowUpPolicy(data, subjectKey);
 }
 
 /** Record (upsert) a per-run opt-in for a subject key (PR or issue `owner/repo#N`). */
@@ -557,29 +567,10 @@ async function applyAutoAcceptExclusive(
 
 // ── Post-merge dispatch (a poller pass) ─────────────────────────────────────────────────────────
 
-export interface FollowUpDispatchDeps {
-  /** Start the follow-up run (admission + `startFeature`). Injectable for tests. */
-  start(issueRef: string, baseBranch: string, autoMerge: boolean): Promise<void>;
-  /** Replay guard: has a follow-up run for `issueRef` been launched at/after `sinceIso` (a start whose
-   *  `dispatched_at` stamp was lost)? When true the row is stamped dispatched instead of restarted. */
-  launchedSince?(issueRef: string, sinceIso: string): Promise<boolean>;
-  /** Merge probe for a PR whose row is not `merged` (e.g. a review-only run left at `converged` that the
-   *  operator merged on GitHub — no merge pass scans it). Absent → only `merged` rows dispatch. */
-  isMerged?(prKey: string): Promise<boolean>;
-  /** Where a failed start is reported (default: console.warn). */
-  log?(msg: string): void;
-}
+export type { FollowUpDispatchDeps } from "./followUpDispatch.ts";
 
-/** Upper bound on the retry backoff for a failing follow-up start. */
-export const MAX_FOLLOWUP_BACKOFF_MS = 60 * 60_000;
-
-/** Pure: how long after its last failed attempt a follow-up becomes eligible again — exponential from
- *  one minute, capped at an hour. A follow-up is NEVER parked for good: an outage of any length
- *  dispatches it once GitHub/the engine recovers (the last error stays visible in `dispatch_error`). */
-export function followUpBackoffMs(attempts: number): number {
-  if (!Number.isFinite(attempts) || attempts <= 0) return 0;
-  return Math.min(MAX_FOLLOWUP_BACKOFF_MS, 60_000 * 2 ** Math.min(attempts - 1, 20));
-}
+// The retry backoff lives with the ONE shared dispatch loop (app/followUps.ts, issue #1259).
+export { followUpBackoffMs, MAX_FOLLOWUP_BACKOFF_MS } from "./followUpDispatch.ts";
 
 /** Poller pass: dispatch every auto-accept follow-up whose PR has MERGED and that has not been
  *  dispatched yet. Best-effort per row; a failing start is retried with backoff on a later pass. */
@@ -602,51 +593,67 @@ export async function pollAutoAcceptFollowUps(data: DataLayer, deps: FollowUpDis
         "JOIN pull_requests p ON p.pr_key = d.pr_key WHERE d.decision = 'accept' AND d.comment_posted = 1 " +
         "AND d.followup_issue IS NOT NULL AND d.dispatched_at IS NULL",
     );
-  const log = deps.log ?? ((m: string) => console.warn(m));
-  const stampDispatched = (r: { pr_key: string; head_sha: string }) =>
-    data
-      .source()
-      .db.run("UPDATE auto_accept_decisions SET dispatched_at = ? WHERE pr_key = ? AND head_sha = ?", [now.toISOString(), r.pr_key, r.head_sha]);
-  let dispatched = 0;
-  for (const r of rows) {
-    const last = r.dispatch_last_attempt_at ? Date.parse(r.dispatch_last_attempt_at) : Number.NaN;
-    if (Number.isFinite(last) && now.getTime() - last < followUpBackoffMs(Number(r.dispatch_attempts ?? 0))) continue;
-    try {
+  const at = now.toISOString();
+  const where = "WHERE pr_key = ? AND head_sha = ?";
+  // Issue #1259: the ONE replay-safe follow-up dispatch loop (shared with the harvested follow-ups).
+  return runFollowUpDispatches(
+    rows.map((r) => ({
+      row: r,
+      issueRef: r.followup_issue,
+      label: `auto-accept follow-up ${r.followup_issue} (${r.pr_key})`,
+      baseBranch: r.base_branch ?? "main",
+      autoMerge: Number(r.merge_requested ?? 0) === 1,
+      converge: true,
+      attempts: Number(r.dispatch_attempts ?? 0),
+      lastAttemptAt: r.dispatch_last_attempt_at,
+      claimedAt: r.dispatch_claimed_at,
+    })),
+    deps,
+    {
+      now,
       // Only a MERGED PR dispatches. A row the merge passes never mark merged (a review-only run parked
       // at `converged`, merged by the operator on GitHub) is reconciled against GitHub here.
       // (Only `converged` is probed: every other live status is advanced by the merge/review passes.)
-      if (r.pr_status !== "merged" && !(r.pr_status === "converged" && deps.isMerged && (await deps.isMerged(r.pr_key)))) continue;
-      // Replay safety: a previous pass claimed this dispatch; if the run it launched exists, the lost
-      // `dispatched_at` stamp is repaired instead of restarting (and duplicating) the follow-up.
-      if (r.dispatch_claimed_at && deps.launchedSince && (await deps.launchedSince(r.followup_issue, r.dispatch_claimed_at))) {
-        stampDispatched(r);
-        dispatched++;
-        continue;
-      }
-      data
-        .source()
-        .db.run("UPDATE auto_accept_decisions SET dispatch_claimed_at = ? WHERE pr_key = ? AND head_sha = ?", [
-          now.toISOString(),
-          r.pr_key,
-          r.head_sha,
-        ]);
-      await deps.start(r.followup_issue, r.base_branch ?? "main", Number(r.merge_requested ?? 0) === 1);
-      stampDispatched(r);
-      dispatched++;
-    } catch (err) {
+      eligible: async (c) => c.row.pr_status === "merged" || (c.row.pr_status === "converged" && deps.isMerged !== undefined && (await deps.isMerged(c.row.pr_key))),
+      // The SAME cross-ledger dedup as the harvested-follow-up dispatch (app/followUps.ts): an issue
+      // another merged PR's run already started (harvested `followups` ledger, or another auto-accept
+      // row) is never started again — e.g. PR A unmerged, PR B dispatches the issue, then A merges.
+      skip: async (c) => autoAcceptAlreadyDispatched(data, c.issueRef, c.row.pr_key),
+      // Durably retire an already-handled candidate WITHOUT starting it: stamp it dispatched (it was —
+      // by the other run) and keep the reason visible, so no later pass reconsiders it.
+      skipped: (c, reason) =>
+        data
+          .source()
+          .db.run(`UPDATE auto_accept_decisions SET dispatched_at = ?, dispatch_error = ? ${where}`, [at, `not started: ${reason}`, c.row.pr_key, c.row.head_sha]),
+      claim: (c) => data.source().db.run(`UPDATE auto_accept_decisions SET dispatch_claimed_at = ? ${where}`, [at, c.row.pr_key, c.row.head_sha]),
+      done: (c) => data.source().db.run(`UPDATE auto_accept_decisions SET dispatched_at = ? ${where}`, [at, c.row.pr_key, c.row.head_sha]),
       // Never parked: retried with exponential backoff; the last error stays visible on the row.
-      const msg = err instanceof Error ? err.message : String(err);
-      log(`auto-accept follow-up ${r.followup_issue} (${r.pr_key}) failed to start: ${msg}`);
-      data
-        .source()
-        .db.run(
-          "UPDATE auto_accept_decisions SET dispatch_attempts = COALESCE(dispatch_attempts, 0) + 1, dispatch_error = ?, " +
-            "dispatch_last_attempt_at = ? WHERE pr_key = ? AND head_sha = ?",
-          [msg, now.toISOString(), r.pr_key, r.head_sha],
-        );
-    }
-  }
-  return dispatched;
+      failed: (c, msg) =>
+        data
+          .source()
+          .db.run(
+            "UPDATE auto_accept_decisions SET dispatch_attempts = COALESCE(dispatch_attempts, 0) + 1, dispatch_error = ?, " +
+              `dispatch_last_attempt_at = ? ${where}`,
+            [msg, at, c.row.pr_key, c.row.head_sha],
+          ),
+    },
+  );
+}
+
+/** Cross-ledger dedup for an auto-accept follow-up: the reason it was already started from ANOTHER PR
+ *  (a harvested `followups` row that dispatched it, or another auto-accept row), else null. */
+export async function autoAcceptAlreadyDispatched(data: DataLayer, issueRef: string, prKey: string): Promise<string | null> {
+  const db = data.source().db;
+  const harvested = db.all<{ pr_key: string }>(
+    "SELECT pr_key FROM followups WHERE issue_ref = ? COLLATE NOCASE AND status = 'dispatched' AND pr_key <> ? LIMIT 1",
+    [issueRef, prKey],
+  )[0];
+  if (harvested) return `already dispatched from ${harvested.pr_key}`;
+  const ledger = db.all<{ pr_key: string }>(
+    "SELECT pr_key FROM auto_accept_decisions WHERE followup_issue = ? COLLATE NOCASE AND decision = 'accept' AND dispatched_at IS NOT NULL AND pr_key <> ? LIMIT 1",
+    [issueRef, prKey],
+  )[0];
+  return ledger ? `already dispatched from ${ledger.pr_key}` : null;
 }
 
 /** Pure-ish: did a follow-up feature run for `issueRef` get an engine instance at/after `sinceIso`?
@@ -655,12 +662,22 @@ export async function pollAutoAcceptFollowUps(data: DataLayer, deps: FollowUpDis
 export function followUpLaunchedSince(data: DataLayer, issueRef: string, sinceIso: string): boolean {
   const row = data
     .source()
-    .db.all<{ process_key: string | null; updated_at: string | null; created_at: string | null }>(
-      "SELECT process_key, updated_at, created_at FROM feature_runs WHERE feature_key = ?",
+    .db.all<{ process_key: string | null; updated_at: string | null; created_at: string | null; acknowledged_at: string | null; launched_at: string | null }>(
+      "SELECT process_key, updated_at, created_at, acknowledged_at, launched_at FROM feature_runs WHERE feature_key = ?",
       [issueRef],
     )[0];
   if (!row || row.process_key == null) return false;
   const since = Date.parse(sinceIso);
+  if (!Number.isFinite(since)) return false;
+  // `launched_at` is the durable launch identity: written only by a (re-)seed, never by a dismissal,
+  // so a run launched after the claim and later acknowledged still counts as that launch.
+  if (row.launched_at != null) {
+    const launched = Date.parse(row.launched_at);
+    return Number.isFinite(launched) && launched >= since;
+  }
+  // Legacy row (seeded before `launched_at` existed): `updated_at` is mutable by a dismissal, so a
+  // dismissed legacy row is conservatively never a launch.
+  if (row.acknowledged_at != null) return false;
   const at = Math.max(Date.parse(row.updated_at ?? ""), Date.parse(row.created_at ?? ""));
   return Number.isFinite(since) && Number.isFinite(at) && at >= since;
 }
@@ -676,17 +693,28 @@ export function defaultFollowUpStarter(
     issueDependencyReadiness(issue, process.env.GITHUB_TOKEN ?? ""),
 ): FollowUpDispatchDeps {
   return {
-    async start(issueRef, baseBranch, autoMerge) {
+    async start(issueRef, baseBranch, autoMerge, converge = true) {
       const parsed = parseIssue(issueRef);
       if (!parsed) throw new Error(`auto-accept follow-up: unparseable issue ${issueRef}`);
       const readiness = await readinessFor(parsed);
       const base = await admit(parsed.repo, baseBranch);
-      const result = await startFeature(data, engine, parsed, base, true, autoMerge, null, {
+      // Admission + override cleanup are serialized under the SAME subject-keyed policy lock the
+      // HTTP/MCP door holds (operations/startFeature.ts), so a concurrent operator request adopting the
+      // newly live run with an explicit override can never have it erased by this cleanup.
+      await withKeyLock(autoAcceptPolicyLockKey(parsed.planKey), async () => {
+      const result = await startFeature(data, engine, parsed, base, converge, autoMerge, null, {
         probes: readiness.probes,
         probeTimeout: readiness.probeTimeout,
         probePollEvery: readiness.probePollEvery,
       });
       if (result.outcome === "noop-terminal") throw new Error(`auto-accept follow-up ${issueRef}: no instance dispatched`);
+      // A fresh run starts with no per-run overrides (the repo defaults apply), exactly like the
+      // HTTP/MCP door — a settled earlier run's policy must not govern it. An adopted live run keeps its own.
+      if (result.outcome === "started") {
+        await clearFollowUpPolicy(data, parsed.planKey);
+        await clearAutoAcceptPolicy(data, parsed.planKey);
+      }
+      });
     },
     async launchedSince(issueRef, sinceIso) {
       const parsed = parseIssue(issueRef);

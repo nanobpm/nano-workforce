@@ -261,10 +261,10 @@ function incarnationOwnerOf(runKey: string): { table: "plans" | "feature_runs"; 
 
 /** Whether `processKey` is still the live incarnation of run `runKey` — a feature run (its
  *  `feature_runs` row) or a plan-fanout run (its `plans` row). A run with no tracking row is not
- *  fenced (nor is an active plan whose key is not published yet — see below); a terminal run, one re-seeded to a different instance, or one whose key is not published
+ *  fenced; a terminal run, one re-seeded to a different instance, or one whose key is not published
  *  yet (cleared mid-redispatch) is not live — an exact match is required, so a cancelled instance's
  *  delayed acquire can never bind the lock while the key is momentarily NULL. The new incarnation
- *  retries through its re-check timer once its key is published. */
+ *  is woken once its key is published (or retries through its re-check timer). */
 async function isLiveIncarnation(data: DataLayer, runKey: string, processKey: string): Promise<boolean> {
   const owner = incarnationOwnerOf(runKey);
   const fv = trackingTargetFor(owner.table);
@@ -280,11 +280,10 @@ async function isLiveIncarnation(data: DataLayer, runKey: string, processKey: st
   // not skip the graph fence (PR #1363 review).
   if (!row) return isLiveGraphIncarnation(data, runKey, processKey);
   if (!new Set(activeStatusesFor(owner.table)).has(row.derived_status)) return false;
-  // A plan publishes its `process_key` only AFTER `createInstance` returns (startPlan), while its
-  // lock-acquire runs at the very start of the instance — so an ACTIVE plan whose key is not yet
-  // published is its first incarnation's acquire, not a stale one. A published key must match exactly.
-  if (owner.table === "plans" && row.process_key == null) return true;
-  return row.process_key === processKey;
+  // Exact match for BOTH run kinds (PR #1504 review): a keyless ACTIVE plan may be a restart whose OLD
+  // instance's delayed acquire is still in flight, so it is not accepted. The new incarnation's acquire
+  // is retried once `startPlan` binds its key and wakes it (`wakeLockWaiter`), or on its re-check timer.
+  return row.process_key != null && row.process_key === processKey;
 }
 
 /** The graph-step leg of {@link isLiveIncarnation} (PR #1363 review): a delivery-graph agent step's

@@ -1,15 +1,15 @@
 // Issue #1279: readiness-first overlap leaders, real-collision check, ignored globs, head-of-line cap.
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { DataLayer } from "@nanobpm/urban";
 import { assert, assertEquals } from "#test-assert";
 import { parseMergeProtocol } from "./mergeProtocol.ts";
-import { authEnv, isAuthFailure, mergeTreeClean, mergeTreeVerdict } from "./mergeTreeCheck.ts";
+import { authEnv, conflictedPaths, gitignoreDirs, isAuthFailure, mergeTreeClean, mergeTreeVerdict, prHeadsMergeCleanly } from "./mergeTreeCheck.ts";
 import { DEFAULT_OVERLAP_POLICY, globToRegExp, parseOverlapPolicy } from "./overlapPolicy.ts";
 import {
   detectPrOverlaps,
@@ -144,11 +144,103 @@ test("detectPrOverlaps: merge-tree checks share ONE budget across peers (never-s
   assertEquals(added.length, 4, "every peer falls back to the file rule");
 });
 
-test("authEnv: the token rides the environment, never argv", () => {
-  const env = authEnv("s3cret");
-  assertEquals(env.GIT_CONFIG_KEY_0, "http.extraHeader");
-  assertEquals(env.GIT_CONFIG_VALUE_0, "Authorization: Bearer s3cret");
-  assertEquals(authEnv("").GIT_CONFIG_COUNT, undefined);
+test("authEnv: the token rides the environment as GitHub Basic auth, never argv (#1427)", () => {
+  const env = authEnv("s3cret", {});
+  assertEquals(env.GIT_CONFIG_COUNT, "3");
+  assertEquals(env.GIT_CONFIG_KEY_0, "credential.helper");
+  assertEquals(env.GIT_CONFIG_VALUE_0, "");
+  // An empty extraHeader resets the multi-valued list, dropping an inherited Authorization header.
+  assertEquals(env.GIT_CONFIG_KEY_1, "http.https://github.com/.extraHeader");
+  assertEquals(env.GIT_CONFIG_VALUE_1, "");
+  assertEquals(env.GIT_CONFIG_KEY_2, "http.https://github.com/.extraHeader");
+  assertEquals(env.GIT_CONFIG_VALUE_2, `Authorization: Basic ${Buffer.from("x-access-token:s3cret").toString("base64")}`);
+  assertEquals(authEnv("", {}).GIT_CONFIG_COUNT, undefined);
+  // Pre-existing env config entries are preserved, not clobbered.
+  const kept = authEnv("s3cret", {
+    GIT_CONFIG_COUNT: "1",
+    GIT_CONFIG_KEY_0: "http.https://github.com/.extraHeader",
+    GIT_CONFIG_VALUE_0: "Authorization: Bearer stale",
+  });
+  assertEquals(
+    [kept.GIT_CONFIG_COUNT, kept.GIT_CONFIG_VALUE_0, kept.GIT_CONFIG_KEY_2, kept.GIT_CONFIG_VALUE_2, kept.GIT_CONFIG_KEY_3],
+    ["4", "Authorization: Bearer stale", "http.https://github.com/.extraHeader", "", "http.https://github.com/.extraHeader"],
+  );
+});
+
+test("conflictedPaths / gitignoreDirs parse merge-tree output (#1427)", () => {
+  assertEquals(conflictedPaths("abc123\0dist/a.js\0src/b.ts\0dist/a.js\0\0msg\0"), ["dist/a.js", "src/b.ts"]);
+  // Raw NUL-delimited paths: non-ASCII and newline-bearing names are never C-quoted or split.
+  assertEquals(conflictedPaths("abc\0gen/é.js\0a\nb.txt\0\0"), ["gen/é.js", "a\nb.txt"]);
+  assertEquals(gitignoreDirs(["a/b/c.txt", "d.txt"]).sort(), ["", "a", "a/b"]);
+});
+
+test("mergeTreeClean: a conflict confined to gitignored files is not a real collision (#1427)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "nwf-mt-ign-"));
+  const g = (...a: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...a], { cwd: dir });
+  const branch = (name: string, files: Record<string, string>) => {
+    g("checkout", "-q", "main");
+    g("checkout", "-qb", name);
+    for (const [f, c] of Object.entries(files)) {
+      mkdirSync(dirname(join(dir, f)), { recursive: true });
+      writeFileSync(join(dir, f), c);
+    }
+    g("add", "-f", ".");
+    g("commit", "-qm", name);
+  };
+  try {
+    g("init", "-q", "-b", "main");
+    mkdirSync(join(dir, "gen"));
+    writeFileSync(join(dir, ".gitignore"), "*.lock\n");
+    writeFileSync(join(dir, "gen", ".gitignore"), "out.txt\n");
+    writeFileSync(join(dir, "x.lock"), "a\n");
+    writeFileSync(join(dir, "gen", "out.txt"), "a\n");
+    writeFileSync(join(dir, "src.txt"), "a\n");
+    g("add", "-f", ".");
+    g("commit", "-qm", "base");
+    branch("p", { "x.lock": "p\n", "gen/out.txt": "p\n" });
+    branch("q", { "x.lock": "q\n", "gen/out.txt": "q\n" });
+    branch("r", { "x.lock": "r\n", "src.txt": "r\n" });
+    branch("s", { "src.txt": "s\n" });
+    branch("u", { "gen/é.lock": "u\n" });
+    branch("v", { "gen/é.lock": "v\n" });
+    // w un-ignores x.lock: the conflict is real from either side (ignored at BOTH heads is required).
+    branch("w", { "x.lock": "w\n", ".gitignore": "\n" });
+    // p+q conflict only on ignored files → clean; p+r conflict on x.lock (ignored) but r+s on src.txt → real.
+    assertEquals(
+      await Promise.all([
+        mergeTreeClean(dir, "p", "q"),
+        mergeTreeClean(dir, "r", "s"),
+        mergeTreeClean(dir, "p", "r"),
+        mergeTreeClean(dir, "u", "v"),
+        mergeTreeClean(dir, "p", "w"),
+        mergeTreeClean(dir, "w", "p"),
+      ]),
+      [true, false, true, true, false, false],
+    );
+    // info/exclude matching a source conflict must NOT waive it (only committed rules count).
+    writeFileSync(join(dir, ".git", "info", "exclude"), "src.txt\n");
+    assertEquals(await mergeTreeClean(dir, "r", "s"), false);
+    // A symlinked .gitignore is never read by Git: its link target must not become ignore rules.
+    for (const n of ["l1", "l2"]) {
+      g("checkout", "-q", "main");
+      g("checkout", "-qb", n);
+      mkdirSync(join(dir, "ln"), { recursive: true });
+      symlinkSync("t.txt", join(dir, "ln", ".gitignore"));
+      writeFileSync(join(dir, "ln", "t.txt"), `${n}\n`);
+      g("add", "-f", ".");
+      g("commit", "-qm", n);
+    }
+    assertEquals(await mergeTreeClean(dir, "l1", "l2"), false, "symlinked .gitignore fails closed");
+    // An unreadable nested .gitignore (missing blob) that would un-ignore a file keeps the conflict.
+    branch("k1", { "sub/keep.lock": "k1\n", "sub/.gitignore": "!keep.lock\n# k\n" });
+    branch("k2", { "sub/keep.lock": "k2\n", "sub/.gitignore": "!keep.lock\n# k\n" });
+    assertEquals(await mergeTreeClean(dir, "k1", "k2"), false, "un-ignored at both heads");
+    const oid = execFileSync("git", ["rev-parse", "k1:sub/.gitignore"], { cwd: dir }).toString().trim();
+    rmSync(join(dir, ".git", "objects", oid.slice(0, 2), oid.slice(2)), { force: true });
+    assertEquals(await mergeTreeClean(dir, "k1", "k2"), false, "unreadable rules fail closed");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("the 2026-11-30 case (overlapping source files with conflicting designs) still serialises", async () => {
@@ -563,4 +655,115 @@ test("detectPrOverlaps aborts the merge-tree check's signal when its budget expi
   };
   await detectPrOverlaps(data, B, [A], new Set(), "", io);
   assertEquals(seen?.aborted, true);
+});
+
+// Issue #1416: the policy descriptor and the whole-table overlap projection are read ONCE per poll
+// pass, not once per waiting_deps PR.
+test("a shared pass cache reads the policy and the overlap projection once across PRs", async () => {
+  const { newOverlapPassCache } = await import("./service.ts");
+  const { data, db, edge } = realDb([
+    ["o/r#1", "waiting_review", 1],
+    ["o/r#2", "waiting_deps", 1],
+    ["o/r#3", "waiting_deps", 1],
+  ]);
+  edge("o/r#2", "o/r#1");
+  edge("o/r#3", "o/r#1");
+  let policyReads = 0;
+  let projectionReads = 0;
+  const pass = newOverlapPassCache();
+  const counted = {
+    ...io,
+    pass,
+    policy: async () => {
+      policyReads++;
+      return DEFAULT_OVERLAP_POLICY;
+    },
+    readProjection: async () => {
+      projectionReads++;
+      return readOverlapsByPr(data);
+    },
+  };
+  assertEquals(await reconcileOverlapLeaders(data, "o/r#2", "", counted), []);
+  assertEquals(await reconcileOverlapLeaders(data, "o/r#3", "", counted), []);
+  assertEquals(policyReads, 1);
+  assertEquals(projectionReads, 1);
+  db.close();
+});
+
+test("a release invalidates the pass's projection so later PRs never render stale overlaps", async () => {
+  const { newOverlapPassCache } = await import("./service.ts");
+  const { data, db, edge } = realDb([
+    ["o/r#1", "waiting_review", 9],
+    ["o/r#2", "waiting_deps", 1],
+  ]);
+  edge("o/r#2", "o/r#1");
+  let projectionReads = 0;
+  const pass = newOverlapPassCache();
+  pass.projection = Promise.resolve(new Map());
+  const counted = {
+    ...io,
+    pass,
+    readProjection: async () => {
+      projectionReads++;
+      return readOverlapsByPr(data);
+    },
+  };
+  assertEquals(await reconcileOverlapLeaders(data, "o/r#2", "", counted), [{ leader: "o/r#1", action: "release" }]);
+  assertEquals(projectionReads, 1);
+  db.close();
+});
+
+test("overlap-state recovery: an unreadable remote keeps the edge, never a stale cached verdict; recovery waives an ignored-file conflict and retires it (#1332)", async () => {
+  const root = mkdtempSync(join(tmpdir(), "nwf-mt-recover-"));
+  const origin = join(root, "origin");
+  const cacheRoot = join(root, "cache");
+  mkdirSync(origin);
+  const g = (...a: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...a], { cwd: origin });
+  const head = (n: number, name: string, files: Record<string, string>) => {
+    g("checkout", "-q", "main");
+    g("checkout", "-qB", name);
+    for (const [f, c] of Object.entries(files)) writeFileSync(join(origin, f), c);
+    g("add", "-f", ".");
+    g("commit", "-qm", name);
+    g("update-ref", `refs/pull/${n}/head`, name);
+  };
+  try {
+    g("init", "-q", "-b", "main");
+    writeFileSync(join(origin, ".gitignore"), "*.lock\n");
+    writeFileSync(join(origin, "x.lock"), "base\n");
+    writeFileSync(join(origin, "src.txt"), "base\n");
+    g("add", "-f", ".");
+    g("commit", "-qm", "base");
+    // Earlier heads conflict on a SOURCE file: a successful fetch caches them.
+    head(1, "old1", { "src.txt": "one\n" });
+    head(2, "old2", { "src.txt": "two\n" });
+    const good = { remote: origin, cacheRoot };
+    const bad = { remote: join(root, "unreadable"), cacheRoot };
+    assertEquals(await prHeadsMergeCleanly("o/r", 1, 2, "", 30_000, undefined, good), false);
+    // The PRs are force-pushed: now they collide only on a gitignored lockfile.
+    head(1, "new1", { "x.lock": "one\n" });
+    head(2, "new2", { "x.lock": "two\n" });
+    // Fetch fails (as for a private repo the token can't read): unknown, NOT the cached stale conflict.
+    assertEquals(await prHeadsMergeCleanly("o/r", 1, 2, "", 30_000, undefined, bad), null);
+
+    const data = { table: () => ({ all: async () => [] }) } as unknown as DataLayer;
+    const added: string[] = [];
+    const retired: string[] = [];
+    const ioFor = (src: typeof good): OverlapIo => ({
+      ...detectIo(null, added, []),
+      mergesCleanly: (repo, a, b, token, budget, signal) => prHeadsMergeCleanly(repo, a, b, token, budget, signal, src),
+      retirePairEdges: async (a, b) => void retired.push(`${a}|${b}`),
+    });
+    // Pass 1 (fetch failing): the file rule serialises the pair.
+    await detectPrOverlaps(data, B, [A], new Set(), "", ioFor(bad));
+    assertEquals(added, [`${B.prKey}->${A.prKey}`]);
+    assertEquals(retired, []);
+    // Pass 2 (resubmit, fetch recovered): the submit path drops self's own automatic edge from the
+    // cycle graph, so the pair is re-checked; the ignored-file conflict is waived and the edge retired.
+    await detectPrOverlaps(data, B, [A], new Set(), "", { ...ioFor(good), storedAutomaticEdges: new Set([`${B.prKey}->${A.prKey}`]) });
+    assertEquals(added, [`${B.prKey}->${A.prKey}`], "no new edge after recovery");
+    assertEquals(retired, [`${B.prKey}|${A.prKey}`]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

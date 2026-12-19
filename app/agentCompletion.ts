@@ -25,14 +25,15 @@ import type { DataLayer, EngineClient, GatewayDataSource } from "@nanobpm/urban"
 import { invalidateAdjudication, invalidateAdjudicationByCompletion } from "./adjudications.ts";
 import { CONFORMANCE_ESCALATION_ELEMENT } from "./conformance.ts";
 import { DELIVERY_HUMAN_ELEMENT, ESCALATION_FORM, GENERIC_HUMAN_FORM, isDeliveryEscalationTwin, isDeliveryHumanElement, isDeliveryQueueEscalationTwin, isDeliveryWaitEscalationTwin } from "./deliveryHuman.ts";
+import { FOLLOWUP_REVIEW_ELEMENT, FOLLOWUP_REVIEW_FORM, normalizeFollowUpReviewCompletion } from "./followUps.ts";
 import { FRICTION_SUMMARY_ELEMENT, FRICTION_SUMMARY_FORM } from "./friction.ts";
-import { assessmentHeadFromQuestion, isEscalationContextUnavailable } from "./humanAssessment.ts";
+import { assessmentHeadFromQuestion, isEscalationContextUnavailable, isStewardAgentId } from "./humanAssessment.ts";
 import { ISSUE_LABELLING_REVIEW_ELEMENT } from "./issueLabelling.ts";
 import { withMergePolicyLock } from "./mergePolicyLock.ts";
 import { mayAutoReplayAdjudication } from "./scopeDecision.ts";
 import { serialTx } from "./serialTx.ts";
 import { TRIAGE_REVIEW_ELEMENT, TRIAGE_REVIEW_FORM } from "./triage.ts";
-import { ACP_PERMISSION_ELEMENT, EMPTY_PLAN_ELEMENT, PR_MERGE_APPROVAL_ELEMENT, PR_WAIT_ANSWER_ELEMENT, PR_WAIT_MERGE_ANSWER_ELEMENT, READINESS_ESCALATION_ELEMENT, READINESS_ESCALATION_PF_ELEMENT, userTasks } from "./userTasks.ts";
+import { ACP_PERMISSION_ELEMENT, EMPTY_PLAN_ELEMENT, LOCK_DRAIN_ESCALATION_ELEMENT, PR_MERGE_APPROVAL_ELEMENT, PR_WAIT_ANSWER_ELEMENT, PR_WAIT_MERGE_ANSWER_ELEMENT, READINESS_ESCALATION_ELEMENT, READINESS_ESCALATION_PF_ELEMENT, userTasks } from "./userTasks.ts";
 
 const now = () => new Date().toISOString();
 
@@ -142,6 +143,8 @@ export const HUMAN_COMPLETABLE_ELEMENTS: ReadonlySet<string> = new Set([
   EMPTY_PLAN_TASK_ELEMENT,
   READINESS_ESCALATION_PF_TASK_ELEMENT,
   READINESS_ESCALATION_TASK_ELEMENT,
+  // Human-only (issue #1318): abandoning a run whose repo-lock wait timed out is irreversible.
+  LOCK_DRAIN_ESCALATION_ELEMENT,
   ACP_PERMISSION_ELEMENT,
   // Human-only (issue #826): never agent-answerable, so it stays OUT of ESCALATION_TASK_ELEMENTS and the
   // fleet can never auto-approve a merge.
@@ -154,6 +157,8 @@ export const HUMAN_COMPLETABLE_ELEMENTS: ReadonlySet<string> = new Set([
   // Human-only (issue #896): approving low-confidence label proposals is exactly the call the
   // confidence gate held back from the agent, so it stays OUT of ESCALATION_TASK_ELEMENTS.
   ISSUE_LABELLING_REVIEW_ELEMENT,
+  // Human-only (issue #1259): whether to spend a run on a deferred follow-up is the operator's call.
+  FOLLOWUP_REVIEW_ELEMENT,
 ]);
 
 /** Each escalation `elementId` → the `.form` whose contract governs its completion variables (the
@@ -171,10 +176,12 @@ const ESCALATION_FORM_BY_ELEMENT: Readonly<Record<string, string>> = {
   [CONFORMANCE_ESCALATION_TASK_ELEMENT]: "conformance-escalation",
   [READINESS_ESCALATION_PF_TASK_ELEMENT]: "readiness-escalation",
   [READINESS_ESCALATION_TASK_ELEMENT]: "readiness-escalation",
+  [LOCK_DRAIN_ESCALATION_ELEMENT]: "lock-drain-escalation",
   [PR_MERGE_APPROVAL_ELEMENT]: "merge-approval",
   [FRICTION_SUMMARY_ELEMENT]: FRICTION_SUMMARY_FORM,
   [TRIAGE_REVIEW_ELEMENT]: TRIAGE_REVIEW_FORM,
   [ISSUE_LABELLING_REVIEW_ELEMENT]: "issue-labelling-review",
+  [FOLLOWUP_REVIEW_ELEMENT]: FOLLOWUP_REVIEW_FORM,
   // NOTE: the delivery-graph `human` node (`DELIVERY_HUMAN_ELEMENT`, ADR 0005 S3) is intentionally
   // ABSENT here. Unlike the fixed-form escalations above, ONE `delivery-human-task` element is DESIGNED
   // to render DIFFERENT forms per node (explicit → category → generic → agent-router, `app/deliveryHuman.ts`
@@ -533,6 +540,9 @@ export async function completeUserTaskAttributed(
     created_at: now(),
   });
   const completionId = Number(id);
+  // A follow-up review completion always carries all three decision lists (issue #1259 review): an
+  // omitted list must not inherit the start's Dispatch seed.
+  const completionVariables = target.elementId === FOLLOWUP_REVIEW_ELEMENT ? normalizeFollowUpReviewCompletion(target.variables) : target.variables;
   // Merge-approval approve: serialize the engine completion + projection stamp against gated adoption
   // on the same loop (PR #950 review) so a concurrent adopter's stale `1` can never land after our `0`.
   const approvingMerge = target.elementId === PR_MERGE_APPROVAL_ELEMENT && target.variables.mergeDecision === "approve";
@@ -555,7 +565,7 @@ export async function completeUserTaskAttributed(
     // identifies the winning racer even when both racers submitted the IDENTICAL answer (answer
     // correlation alone cannot separate two same-answer rows on the same `user_task_key`; the higher-id
     // one may be the loser — Copilot review of #806). record-answer selects that exact row by id.
-    await engine.completeUserTask(userTaskKey, { ...target.variables, completedUserTaskKey: userTaskKey, completedCompletionId: completionId });
+    await engine.completeUserTask(userTaskKey, { ...completionVariables, completedUserTaskKey: userTaskKey, completedCompletionId: completionId });
   } catch (err) {
     // The completion did not take — roll the attribution row back so the ledger reflects only
     // completions that actually happened, and let the caller retry. The rollback is best-effort:
@@ -666,6 +676,46 @@ export interface AgentCompleteResult {
  *  (1) an explicit `processInstanceKey` scopes the scan, and a miss there is final (no fallback);
  *  (2) a bare-key caller is scoped via the projected `user_tasks.process_key`; (3) only when the task
  *  is not projected does it fall back to the last-resort engine-wide scan. */
+/** Is `userTaskKey` still an OPEN completable escalation task in the engine? Used to verify that a
+ *  ledger row really means the engine completion landed (the ledger row is written BEFORE
+ *  `engine.completeUserTask`, so a crash in between leaves a row for a still-open task). */
+export async function isEscalationTaskOpen(data: DataLayer, engine: EngineClient, userTaskKey: string, processInstanceKey?: string | null): Promise<boolean> {
+  return (await resolveEscalationTask(data, engine, userTaskKey, ESCALATION_TASK_ELEMENTS, processInstanceKey ?? undefined)).ok;
+}
+
+/** Positive proof that the engine COMPLETED a user task (not canceled/failed, not merely gone): the task
+ *  is reported in the `COMPLETED` lifecycle state. A canceled run's task is `CANCELED` (or absent), so a
+ *  recovery path that must prove its own completion landed can never mistake a cancel for success.
+ *  Read failures propagate (fail closed: the caller retries). */
+export async function isEscalationTaskCompleted(engine: EngineClient, userTaskKey: string, processInstanceKey?: string | null): Promise<boolean> {
+  const pik = processInstanceKey?.trim();
+  const tasks = await engine.searchUserTasks({ ...(pik ? { processInstanceKey: pik } : {}), state: "COMPLETED" });
+  return tasks.some((t) => t.userTaskKey === userTaskKey);
+}
+
+/** Positive proof that the engine CANCELED a user task (its run was torn down). Paired with
+ *  `isEscalationTaskCompleted`: a task reported in NEITHER terminal state is INCONCLUSIVE (task reads
+ *  are eventually consistent), never "canceled". Read failures propagate. */
+export async function isEscalationTaskCanceled(engine: EngineClient, userTaskKey: string, processInstanceKey?: string | null): Promise<boolean> {
+  const pik = processInstanceKey?.trim();
+  const tasks = await engine.searchUserTasks({ ...(pik ? { processInstanceKey: pik } : {}), state: "CANCELED" });
+  return tasks.some((t) => t.userTaskKey === userTaskKey);
+}
+
+/** Re-drive the engine completion for an EXISTING ledger row, keeping the row (never deleting it on an
+ *  inconclusive read). The engine command is authoritative: it succeeds (the task really was open) or
+ *  throws (e.g. it already completed — the caller's job retries and recovers from the row). */
+export async function recompleteFromLedger(engine: EngineClient, row: TaskCompletion): Promise<void> {
+  let vars: Record<string, unknown> = {};
+  try {
+    const parsed: unknown = JSON.parse(row.variables_json);
+    if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) vars = { ...parsed };
+  } catch {
+    throw new Error(`ledger row ${row.id} has malformed variables_json — cannot re-drive its completion`);
+  }
+  await engine.completeUserTask(row.user_task_key, { ...vars, completedUserTaskKey: row.user_task_key, completedCompletionId: row.id });
+}
+
 async function resolveEscalationTask(
   data: DataLayer,
   engine: EngineClient,
@@ -731,8 +781,12 @@ async function refuseAutomatedAssessment(
   userTaskKey: string,
   elementId: string,
   knownQuestion?: string | null,
+  stewardAssessment = false,
 ): Promise<string | null> {
   if (elementId !== PR_WAIT_ANSWER_ELEMENT && elementId !== PR_WAIT_MERGE_ANSWER_ELEMENT) return null;
+  // Issue #1358: the escalation steward's record step (and ONLY it) may assess a closer-look gate on
+  // opted-in work; the caller proves it via `stewardAssessment` + a steward agent id.
+  if (stewardAssessment) return null;
   const row = await userTasks(data).get(userTaskKey);
   // Fail CLOSED while neither the task's projection nor a caller-derived question is available: an
   // unknown question may be a human-only assessment.
@@ -752,12 +806,21 @@ async function refuseAutomatedAssessment(
 export async function completeEscalationAsAgent(
   data: DataLayer,
   engine: EngineClient,
-  input: { userTaskKey: string; variables: Record<string, unknown>; agentId: string; processInstanceKey?: string | null },
+  input: {
+    userTaskKey: string;
+    variables: Record<string, unknown>;
+    agentId: string;
+    processInstanceKey?: string | null;
+    /** Issue #1358: set ONLY by the escalation steward's record step, after its closer-look policy
+     *  (abstain rules, round cap, loop guard) passed. Honoured only with a steward agent id. */
+    stewardAssessment?: boolean;
+  },
 ): Promise<AgentCompleteResult> {
   const userTaskKey = input.userTaskKey.trim();
   if (!userTaskKey) return { ok: false, reason: "userTaskKey is required" };
   const agentId = input.agentId.trim();
   if (!agentId) return { ok: false, reason: "agentId is required" };
+  const stewardAssessment = input.stewardAssessment === true && isStewardAgentId(agentId);
 
   // When the caller already knows the task's owning process instance (the escalation-steward record
   // worker does — it holds the claim row's `process_instance_key`), scope the resolve scan to that ONE
@@ -768,7 +831,7 @@ export async function completeEscalationAsAgent(
   // falling back to the engine-wide scan only when the task is not projected (#1194).
   const resolved = await resolveEscalationTask(data, engine, userTaskKey, ESCALATION_TASK_ELEMENTS, input.processInstanceKey ?? undefined);
   if (!resolved.ok) return resolved;
-  const humanOnly = await refuseAutomatedAssessment(data, userTaskKey, resolved.elementId);
+  const humanOnly = await refuseAutomatedAssessment(data, userTaskKey, resolved.elementId, undefined, stewardAssessment);
   if (humanOnly) return { ok: false, reason: humanOnly };
 
   const invalid = validateEscalationVariables(resolved.elementId, input.variables);

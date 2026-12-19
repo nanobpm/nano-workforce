@@ -1,3 +1,31 @@
+## [0.284.0](https://github.com/nanobpm/nano-workforce/compare/v0.283.2...v0.284.0) (2026-12-18)
+
+### Features
+
+* **velocity:** bucket merged-per-day by the viewer's timezone ([#1532](https://github.com/nanobpm/nano-workforce/issues/1532)) ([4de029b](https://github.com/nanobpm/nano-workforce/commit/4de029be2defb05026fbf1ffe4d8541768fa8e4b)), closes [nanobpm/nano-ide#705](https://github.com/nanobpm/nano-ide/issues/705) [#364](https://github.com/nanobpm/nano-workforce/issues/364)
+
+### Bug Fixes
+
+* **overlap:** authenticate merge-tree fetch correctly and ignore gitignored conflicts ([#1530](https://github.com/nanobpm/nano-workforce/issues/1530)) ([22becbe](https://github.com/nanobpm/nano-workforce/commit/22becbea9676bb621279b12d4da03eba73461d38)), closes [#1427](https://github.com/nanobpm/nano-workforce/issues/1427)
+
+## [0.283.2](https://github.com/nanobpm/nano-workforce/compare/v0.283.1...v0.283.2) (2026-12-18)
+
+### Performance Improvements
+
+* **overlap:** yield parked leaders and cache overlap reads per poll pass ([#1513](https://github.com/nanobpm/nano-workforce/issues/1513)) ([ae134d4](https://github.com/nanobpm/nano-workforce/commit/ae134d4f877b0107571b579719102e115f116f60)), closes [#1416](https://github.com/nanobpm/nano-workforce/issues/1416)
+
+## [0.283.1](https://github.com/nanobpm/nano-workforce/compare/v0.283.0...v0.283.1) (2026-12-18)
+
+### Code Refactoring
+
+* **engine:** use oca-js directly (native Falcon with auth) instead of nano-sdk ([#1488](https://github.com/nanobpm/nano-workforce/issues/1488)) ([cc31d0a](https://github.com/nanobpm/nano-workforce/commit/cc31d0a49400e291959dad1568121b6fb627a866)), closes [#1486](https://github.com/nanobpm/nano-workforce/issues/1486)
+
+## [0.283.0](https://github.com/nanobpm/nano-workforce/compare/v0.282.1...v0.283.0) (2026-12-18)
+
+### Features
+
+* **ui:** use the full page width and content-sized panels (adopt nano-ide[#699](https://github.com/nanobpm/nano-workforce/issues/699)) ([#1503](https://github.com/nanobpm/nano-workforce/issues/1503)) ([d5d632c](https://github.com/nanobpm/nano-workforce/commit/d5d632ceb6b1f4c9efda7c6c88c80faac542a70e)), closes [#1340](https://github.com/nanobpm/nano-workforce/issues/1340)
+
 ## [0.282.1](https://github.com/nanobpm/nano-workforce/compare/v0.282.0...v0.282.1) (2026-12-18)
 
 ### Performance Improvements

@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import { assertEquals, assertRejects } from "#test-assert";
 import { noopLog } from "../../test/log.ts";
-import handler, { READINESS_ABANDONED_LABEL } from "./worker.ts";
+import handler, { abandonedLabelFor, LOCK_ABANDONED_LABEL, READINESS_ABANDONED_LABEL } from "./worker.ts";
 
 // biome-ignore lint/suspicious/noExplicitAny: tiny SQL double for the guarded CAS
 function fakeApp(row: Record<string, unknown> | null): any {
@@ -42,4 +42,9 @@ test("record-feature-abandoned: never clobbers a re-seeded incarnation (differen
 
 test("record-feature-abandoned: fails fast without featureKey", async () => {
   await assertRejects(() => Promise.resolve(handler(job({}), fakeApp(null))));
+});
+
+test("abandonedLabelFor: the lock-drain edge gets its own label (issue #1318)", () => {
+  assertEquals(abandonedLabelFor("lock"), LOCK_ABANDONED_LABEL);
+  assertEquals(abandonedLabelFor(undefined), READINESS_ABANDONED_LABEL);
 });

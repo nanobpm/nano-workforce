@@ -4946,3 +4946,44 @@ test("#1335 a skipped enrollment's connector diagnostics never publish through a
   const plain = await compileOk({ name: "plain-agent-emits", nodes: [{ id: "impl", kind: "agent", agent: { jobType: "senior:feature", prompt: "x" }, emits: [{ name: "note", type: "string" }] }], edges: [] });
   assert(!plain.bpmn.includes('connectorOutcome = "skipped"'), "a non-enrolling agent's emits are unmasked");
 });
+
+test("#1495 review: a `wait[pr released]` emitted `releasedTag` reads the probe's releasedTag bind, not `detail`", async () => {
+  const graph = {
+    name: "release gate",
+    nodes: [
+      { id: "rel", kind: "wait", wait: { kind: "pr", target: "o/r#3", match: { prState: "released", package: "p" } }, emits: [{ name: "releasedTag", type: "string" }] },
+      { id: "issue", kind: "wait", wait: { kind: "issue", target: "o/r#9", match: { issueState: "closed-by-pr-merged" } } },
+      { id: "after", kind: "agent", agent: { jobType: "senior:feature", prompt: "x" } },
+    ],
+    edges: [{ from: "rel.releasedTag", to: "after" }, { from: "issue", to: "after" }],
+  };
+  const r = await compileOk(graph);
+  const lifts = r.bpmn.match(/then releasedTag else null" target="releasedTag"/g) ?? [];
+  assertEquals(lifts.length, 1, "only the pr wait lifts releasedTag out of its probe loop");
+  assert(/then releasedTag else null" target="n\d+_releasedTag"/.test(r.bpmn), "the emit reads releasedTag");
+  assert(!/then detail else null" target="n\d+_releasedTag"/.test(r.bpmn), "the emit never reads diagnostic detail");
+});
+
+// #1495 review (human ask): the `released` gate must not change how an existing-shape graph resolves its
+// PR. A graph that references the producer's `pr` by node name compiles unchanged, and switching the
+// gate to `released` binds its target from the SAME emitted `<producer>_pr` variable.
+test("#1495 review: a `wait[pr released]` resolves its target PR exactly like the existing `merged` gate", async () => {
+  const graphFor = (match: Record<string, string>) => ({
+    name: "m",
+    nodes: [
+      { id: "fix", kind: "agent", agent: { jobType: "senior:feature", prompt: "fix it", converge: true, merge: true }, emits: [{ name: "pr", type: "pr" }] },
+      { id: "landed", kind: "wait", wait: { kind: "pr", target: "fix.pr", match } },
+      { id: "after", kind: "agent", agent: { jobType: "senior:feature", prompt: "next" } },
+    ],
+    edges: [{ from: "fix.pr", to: "landed" }, { from: "landed", to: "after" }],
+  });
+  const merged = await compileOk(graphFor({ prState: "merged" }));
+  const released = await compileOk(graphFor({ prState: "released", package: "p" }));
+  const fix = elementForNode(merged.bpmn, "fix");
+  assertEquals(elementForNode(released.bpmn, "fix"), fix, "same producer element id");
+  assertEquals(elementForNode(released.bpmn, "landed"), elementForNode(merged.bpmn, "landed"), "same gate element id");
+  const refs = (bpmn: string) => [...bpmn.matchAll(new RegExp(`<zeebe:input source='[^']*\\b${fix}_pr\\b[^']*' target="[^"]+"`, "g"))].map((m) => m[0]);
+  const mergedRefs = refs(merged.bpmn);
+  assert(mergedRefs.length > 0, "the merged gate binds its target from the emitted producer pr");
+  assertEquals(refs(released.bpmn), mergedRefs, "the released gate binds the same emitted PR the same way");
+});

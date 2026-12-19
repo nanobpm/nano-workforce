@@ -9,6 +9,7 @@ import { readDemand } from "./agentic/vocab/demand-report.ts";
 import { fetchFullVariableValue } from "./deliveryGraphProgress.ts";
 import {
   createAuthenticatedEngineClient,
+  engineClientConfig,
   resolveEngineTransport,
   type EngineAuth,
   ENGINE_AUTH_BACKOFF_MAX_MS,
@@ -194,11 +195,13 @@ test("engineHeaders/engineFetch fail soft: a rejecting auth provider never throw
   }
 });
 
-test("credential values are forwarded verbatim (significant whitespace is not trimmed)", async () => {
-  // nwf no longer trims what it hands on; the bearer mapping is nwf-owned end-to-end, so it is the
-  // observable surface (Basic/OAuth values go to the SDK's own config hydration unchanged).
-  const { auth } = createAuthenticatedEngineClient({ restAddress: rest, transport: "rest", env: { CAMUNDA_TOKEN: " tkn " } });
-  assertEquals(await auth.headers(), { authorization: "Bearer  tkn " });
+test("credential values are forwarded verbatim (significant whitespace is not trimmed)", () => {
+  // nwf never trims what it hands on: the config it builds carries every credential as given (the
+  // SDK's own config hydration then applies its normalisation to every strategy alike).
+  const bearer = engineClientConfig({ restAddress: rest, env: { CAMUNDA_TOKEN: " tkn " } });
+  assertEquals(bearer.CAMUNDA_BEARER_TOKEN, " tkn ");
+  const basicCfg = engineClientConfig({ restAddress: rest, env: { ...BASIC, CAMUNDA_BASIC_AUTH_PASSWORD: " pw " } });
+  assertEquals(basicCfg.CAMUNDA_BASIC_AUTH_PASSWORD, " pw ");
 });
 
 test("a stalled header provider does not outlast the caller's abort deadline", async () => {
@@ -283,12 +286,10 @@ test("engineHeaderSource resolves auth PER REQUEST (no stale token snapshot acro
   assertEquals(await resolveEngineHeaders({ a: "b" }), { a: "b" }, "a fixed map passes through");
 });
 
-test("an authenticated strategy pins the SDK transport to rest (auto detection is unauthenticated)", () => {
-  assertEquals(resolveEngineTransport("BASIC", "auto"), "rest");
-  assertEquals(resolveEngineTransport("OAUTH", undefined), "rest");
-  assertEquals(resolveEngineTransport("BEARER", "auto"), "rest");
-  assertEquals(resolveEngineTransport("NONE", undefined), "auto");
-  assertEquals(resolveEngineTransport("NONE", "rest"), "rest");
+test("the requested transport is honoured for every strategy (no auth-driven REST pin, issue #1486)", () => {
+  assertEquals(resolveEngineTransport(undefined), "auto");
+  assertEquals(resolveEngineTransport("auto"), "auto");
+  assertEquals(resolveEngineTransport("rest"), "rest");
 });
 
 // A real OAUTH-configured SDK client against a local token-endpoint stub: proves the OAuth config is
