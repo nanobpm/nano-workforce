@@ -49,6 +49,10 @@ const PR_KEY = `${REPO}#${NUMBER}`;
 function waitsDb() {
   const db = new DatabaseSync(":memory:");
   db.exec(readFileSync(new URL("../db/migrations/231_readiness_waits.sql", import.meta.url), "utf8"));
+  // The closer-look table (#1176) the poller's ASSESSMENT branch reads through `data.source()`, built
+  // from the shipped migrations so the keyed assessment release is exercised too (#1593 review).
+  db.exec(readFileSync(new URL("../db/migrations/160_closer_look_rounds.sql", import.meta.url), "utf8"));
+  db.exec(readFileSync(new URL("../db/migrations/165_closer_look_owner.sql", import.meta.url), "utf8"));
   return db;
 }
 
@@ -80,6 +84,14 @@ function memData(prRows: Row[] = []) {
       name === "readiness_waits" ? waitsTable : memTable(name === "pull_requests" ? prRows : [], key),
     ),
     open: () => handle,
+    source: () => ({
+      db: {
+        // biome-ignore lint/suspicious/noExplicitAny: node:sqlite binding params.
+        all: (sql: string, p: unknown[] = []) => db.prepare(sql).all(...(p as any[])),
+        // biome-ignore lint/suspicious/noExplicitAny: node:sqlite binding params.
+        run: (sql: string, p: unknown[] = []) => db.prepare(sql).run(...(p as any[])),
+      },
+    }),
     // biome-ignore lint/suspicious/noExplicitAny: DataLayer double.
   } as any;
   const waits = () => db.prepare(`SELECT * FROM readiness_waits`).all() as Row[];
@@ -351,4 +363,106 @@ test("#1593 review: a review release queued behind an in-flight park transaction
   await park;
   assertEquals(await release, false, "after the park re-armed K2, a K1 release loses");
   assertEquals(rows[0]!.status, "waiting_review");
+});
+
+// #1593 review: the ASSESSMENT release (gw-assessment-wait) is keyed exactly like the review release.
+const assessmentRow = (): Row => ({ ...parkedRow(), process_key: "run" });
+function parkAssessment(db: DatabaseSync) {
+  // Escalated on an OLD head, so the live head "SHA" is a new-head trigger.
+  db.prepare(`INSERT INTO closer_look_rounds (pr_key, phase, head_sha, process_key, updated_at) VALUES (?, 'awaiting', 'OLDHEAD', 'run', 't0')`).run(PR_KEY);
+}
+
+test("pollReviews #1593: an assessment release publishes on the ARMED wait key K1 and spends it", async () => {
+  const { data, waits, db } = memData([assessmentRow()]);
+  parkAssessment(db);
+  await armReadinessWait(data, PR_KEY, "K1");
+  const published: string[] = [];
+  const engine = { publishMessage: async (m: { correlationKey: string }) => void published.push(m.correlationKey) };
+  await withTokenTransport(() => pollReviews(data, engine as never, "test-token"));
+  assertEquals(published, ["K1"], "released on the assessment wait's own key, never the bare prKey");
+  assertEquals(waits().length, 0, "the released wait's key is spent");
+});
+
+test("pollReviews #1593: a delayed K1 assessment publish after a re-park on K2 leaves K2 armed and unreleased", async () => {
+  const { data, waits, db } = memData([assessmentRow()]);
+  parkAssessment(db);
+  await armReadinessWait(data, PR_KEY, "K1");
+  const published: string[] = [];
+  const engine = {
+    publishMessage: async (m: { correlationKey: string }) => {
+      await armReadinessWait(data, PR_KEY, "K2"); // the loop re-parks before the delayed publish lands
+      published.push(m.correlationKey);
+    },
+  };
+  await withTokenTransport(() => pollReviews(data, engine as never, "test-token"));
+  assertEquals(published, ["K1"], "the late publish addresses only the spent wait K1");
+  assertEquals(waits()[0]?.wait_key, "K2", "K2 stays armed: no publish on K2 means its model wait is not released");
+});
+
+test("pollReviews #1593: an assessment wait re-parked on K2 mid-pass is not released by the K1 sample", async () => {
+  const { data, waits, db } = memData([assessmentRow()]);
+  parkAssessment(db);
+  await armReadinessWait(data, PR_KEY, "K1");
+  const published: string[] = [];
+  const engine = { publishMessage: async (m: { correlationKey: string }) => void published.push(m.correlationKey) };
+  await withTokenTransport(() => pollReviews(data, engine as never, "test-token"), async () => armReadinessWait(data, PR_KEY, "K2"));
+  assertEquals(published, [], "nothing published for the replaced K1 wait");
+  assertEquals(waits()[0]?.wait_key, "K2");
+});
+
+test("#1593 review: an older same-owner delivery resuming after a newer park never overwrites the newer wait key", async () => {
+  const { transitionWithReadinessWait } = await import("./readinessWait.ts");
+  const rows: Row[] = [{ pr_key: PR_KEY, process_key: "run", status: "converging", last_progress_job_key: "J0" }];
+  const { data } = memData(rows);
+  // Job J1 started (observed stamp J0) then stalled in GitHub I/O. The process moved on: J2 observed J0
+  // too, parked and stamped itself, arming K2.
+  assert(await transitionWithReadinessWait(data, PR_KEY, { owner: "run", stamp: { observed: "J0", jobKey: "J2" } }, "K2", { status: "waiting_review", last_progress_job_key: "J2" }));
+  const stale = await transitionWithReadinessWait(data, PR_KEY, { owner: "run", stamp: { observed: "J0", jobKey: "J1" } }, "K1", { status: "waiting_review", last_progress_job_key: "J1" });
+  assertEquals(stale, false, "the older delivery's park is fenced out by the newer generation");
+  assertEquals(await readinessCorrelationKey(data, PR_KEY), "K2");
+  assertEquals(rows[0]!.last_progress_job_key, "J2");
+  // A redelivery of J2 itself (it observes its own stamp) still re-arms its same key.
+  assert(await transitionWithReadinessWait(data, PR_KEY, { owner: "run", stamp: { observed: "J2", jobKey: "J2" } }, "K2", { status: "waiting_review", last_progress_job_key: "J2" }));
+});
+
+test("#1593 review: the progress-check replay read waits for an in-flight park transaction (never sees an uncommitted stamp)", async () => {
+  const { serialTx } = await import("./serialTx.ts");
+  const { makeHandler } = await import("../workers/progress-check/worker.ts");
+  const handler = makeHandler({
+    readHead: async () => "sha-2",
+    readAgentWork: async () => true,
+    readRounds: async () => [],
+    readPrState: async () => null,
+    promoteDraft: async () => "not-applicable",
+  });
+  const rows: Row[] = [{ pr_key: "o/r#1", last_round_head: "sha-1", process_key: "pik" }];
+  const { data } = memData(rows);
+  const app = {
+    engine: { searchAgentInstances: async () => [], searchProcessInstances: async () => [] },
+    log: { info() {}, warn() {}, error() {}, debug() {} },
+    data,
+  };
+  let openGate!: () => void;
+  const gate = new Promise<void>((r) => {
+    openGate = r;
+  });
+  // A park of the SAME job holding the queue: its stamp is visible on the shared connection but then
+  // rolls back.
+  const park = serialTx(data.open(), async () => {
+    rows[0]!.last_progress_job_key = "J9";
+    rows[0]!.last_progress_result = JSON.stringify({ progressed: true, readinessWaitKey: "never-armed" });
+    await gate;
+    delete rows[0]!.last_progress_job_key;
+    delete rows[0]!.last_progress_result;
+    throw new Error("rollback");
+  }).catch(() => undefined);
+  const job = { jobKey: "J9", processInstanceKey: "pik", variables: { prKey: "o/r#1", status: "waiting", repo: "o/r", prNumber: 1 } };
+  // biome-ignore lint/suspicious/noExplicitAny: worker test double.
+  const redelivery = handler(job as any, app as any);
+  await new Promise((r) => setTimeout(r, 10));
+  openGate();
+  await park;
+  const out = await redelivery;
+  assert(out.readinessWaitKey !== "never-armed", "the redelivery never replays a key from a rolled-back park");
+  assertEquals(out.readinessWaitKey, readinessWaitKeyFor("o/r#1", "J9"), "it re-derives and durably arms its own key");
 });

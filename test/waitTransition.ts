@@ -3,7 +3,7 @@
 // not that statement, so a double can fall through to its other handlers.
 type Row = Record<string, unknown>;
 
-const RE = /^UPDATE "pull_requests" SET (.+?) WHERE "pr_key" = \? AND \((.+?)\)( AND "status" = \?)?$/s;
+const RE = /^UPDATE "pull_requests" SET (.+?) WHERE "pr_key" = \? AND \((.+?)\)( AND "status" = \?)?( AND \("last_progress_job_key" IS \? OR "last_progress_job_key" = \?\))?$/s;
 
 export function applyWaitTransition(
   sql: string,
@@ -21,8 +21,14 @@ export function applyWaitTransition(
   const prKey = String(params[cols.length]);
   const owner = params[cols.length + 1];
   const status = m[3] ? params[cols.length + 3] : undefined;
+  const stampAt = cols.length + 3 + (m[3] ? 1 : 0);
   const row = rowOf(prKey);
   if (!row) return { changed: 0 };
+  if (m[4]) {
+    const cur = row.last_progress_job_key ?? null;
+    const observed = params[stampAt] ?? null;
+    if (cur !== observed && cur !== params[stampAt + 1]) return { changed: 0 };
+  }
   const pk = row.process_key;
   const ownerOk = strict
     ? owner == null
