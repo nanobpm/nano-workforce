@@ -138,3 +138,16 @@ test("computeGuidance reads the canonical projection: an empty install is suppre
   assertEquals(g.suppressed, "collection-never-ran");
   assertEquals(g.window.days, 30);
 });
+
+test("a fresh unrelated or excluded row never revives a comparison between two stale groups", () => {
+  const old = 8 * 24 * HOUR;
+  const staleData = [...rows(20, { cpuS: 10 }, old), ...rows(20, { cpuS: 2, scope: "targeted" }, old)];
+  for (const fresh of [rows(1, { cpuS: 1, scope: "unknown" }), rows(1, { cpuS: 1, command: "npm" }), rows(1, { cpuS: 1, kind: "other" })]) {
+    const g = derive([...staleData, ...fresh]);
+    assertEquals(g.suppressed, "stale");
+    assertEquals(g.comparisons, []);
+  }
+  // One fresh group paired with one stale group is not a comparison either.
+  const half = derive([...rows(20, { cpuS: 10 }), ...rows(20, { cpuS: 2, scope: "targeted" }, old)]);
+  assertEquals(half.comparisons, []);
+});
