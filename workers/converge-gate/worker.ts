@@ -62,7 +62,7 @@ import {
   resolveAutoAcceptAfterRounds,
   withKeyLock,
 } from "../../app/autoAccept.ts";
-import { type CloserLookStore, dbCloserLookStore, endAssessmentWait, nextCloserLookStep, replayCloserLook } from "../../app/closerLook.ts";
+import { type CloserLookStore, dbCloserLookStore, endAssessmentWait, nextCloserLookStep, recordedReadinessWaitKey, replayCloserLook } from "../../app/closerLook.ts";
 import { assessorGateStep, readAssessment } from "../../app/closerLookAssessor.ts";
 import { loadStewardGrants } from "../../app/closerLookSteward.ts";
 import { type ConvergeGateResult, evaluateConvergeGate } from "../../app/convergeGate.ts";
@@ -260,7 +260,14 @@ export function makeHandler(deps: {
    * like {@link parkForAssessment}. Called whenever a gate pass ends an 'awaiting' record, so a pass
    * that routes to an agent round (operator feedback, a fix) never leaves the row `waiting_review`
    * for the poller to nudge Copilot / advance `last_review_id` while the agent runs. Omitted ⇒ no-op. */
-  endAssessmentRow?: (app: Parameters<AppJobHandler<In, Out>>[1], prKey: string, processInstanceKey: string | null) => Promise<void>;
+  endAssessmentRow?: (
+    app: Parameters<AppJobHandler<In, Out>>[1],
+    prKey: string,
+    processInstanceKey: string | null,
+    /** The exiting assessment wait's recorded `readiness-ready` key (issue #1407); only THAT wait is
+     * cleared, never a replacement run's. `undefined` ⇒ none was armed, nothing to clear. */
+    waitKey: string | undefined,
+  ) => Promise<void>;
   /** The closer-look ASSESSOR agent (issue #1398): when on for the repo, an unaccepted, not-yet-assessed
    * thread-less closer-look head routes to the `senior:closer-look-assess` agent instead of a human.
    * Omitted ⇒ off (unit fixtures); the bound handler reads the repo's merge-protocol switch. */
@@ -318,7 +325,7 @@ export function makeHandler(deps: {
         // throws or the worker stops in between, the record is still 'awaiting', so the redelivery
         // re-derives `exit` and finishes the transition. The reverse order would strand the row on
         // `waiting_review` behind an already-'escalated' record no retry ever revisits.
-        if (deps.endAssessmentRow) await deps.endAssessmentRow(app, entryKey, pik);
+        if (deps.endAssessmentRow) await deps.endAssessmentRow(app, entryKey, pik, recordedReadinessWaitKey(entryState));
         if (await owns(entryKey)) entryStore.write(entryKey, exit);
       }
     }
@@ -957,14 +964,15 @@ const handler = makeHandler({
     await prs.update(prKey, { status: "waiting_review", waiting_since: cutoff, updated_at: cutoff });
     return true;
   },
-  endAssessmentRow: async (app, prKey, processInstanceKey) => {
+  endAssessmentRow: async (app, prKey, processInstanceKey, waitKey) => {
     const prs = app.data.table<{ pr_key: string; status: string | null; updated_at: string | null; process_key: string | null }>("pull_requests", "pr_key");
     const row = await prs.get(prKey);
     const owner = row?.process_key ?? null;
     if (!row || (owner !== null && processInstanceKey !== null && String(owner) !== processInstanceKey)) return;
     if (row.status === "waiting_review") await prs.update(prKey, { status: "converging", updated_at: new Date().toISOString() });
-    // The assessment wait is over (issue #1407): its readiness key is spent.
-    await clearReadinessWait(app.data, prKey);
+    // The assessment wait is over (issue #1407): ITS readiness key is spent. Conditional on the recorded
+    // key, so a replacement run that armed K2 after the await above keeps its wait (#1593 review).
+    if (waitKey !== undefined) await clearReadinessWait(app.data, prKey, waitKey);
   },
   readThreads: defaultReadThreads,
   readReview: defaultReadReview,

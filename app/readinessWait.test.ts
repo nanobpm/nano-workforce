@@ -12,7 +12,7 @@ import { assert, assertEquals, assertStringIncludes } from "#test-assert";
 import { reviewCasOpen } from "../test/reviewCas.ts";
 import { withTrackingViews } from "../test/trackingViews.ts";
 import { READINESS_READY_MESSAGE } from "./readiness.ts";
-import { armReadinessWait, clearReadinessWait, readinessCorrelationKey, readinessWaitKeyFor } from "./readinessWait.ts";
+import { armReadinessWait, clearReadinessWait, readinessCorrelationKey, readinessWaitKeyFor, WAIT_KEY_HELD_SQL } from "./readinessWait.ts";
 import { pollReviews, reconcileReviewTimeout } from "./service.ts";
 
 // biome-ignore lint/suspicious/noExplicitAny: minimal in-memory table double.
@@ -55,6 +55,14 @@ function memData(prRows: Row[] = []) {
   const db = waitsDb();
   const cas = reviewCasOpen(prRows as never)();
   const exec = (sql: string, p: unknown[]) => {
+    // A pull_requests release guarded on the sampled wait key: evaluate the key predicate against the
+    // real readiness_waits table (its last two params), then the row CAS in the JS mirror.
+    if (sql.startsWith("UPDATE pull_requests") && sql.includes(WAIT_KEY_HELD_SQL)) {
+      const wk = String(p[p.length - 1]);
+      const armed = (db.prepare(`SELECT wait_key FROM readiness_waits WHERE pr_key = ?`).get(PR_KEY) as Row | undefined)?.wait_key;
+      const held = armed === undefined ? wk === PR_KEY : armed === wk;
+      return held ? cas.exec(sql.replace(` AND ${WAIT_KEY_HELD_SQL}`, ""), p.slice(0, -2)) : Promise.resolve({ changed: 0 });
+    }
     if (!sql.includes("readiness_waits")) return cas.exec(sql, p);
     // biome-ignore lint/suspicious/noExplicitAny: node:sqlite binding params.
     const r = db.prepare(sql).run(...(p as any[]));
@@ -105,13 +113,21 @@ function reviewFetch(reviewId = 5) {
   };
 }
 
-async function withTokenTransport<T>(run: () => Promise<T>): Promise<T> {
+async function withTokenTransport<T>(run: () => Promise<T>, onFetch?: () => Promise<void>): Promise<T> {
   const prevMode = process.env["NANO_PR_GITHUB_TRANSPORT"];
   const prevTok = process.env["GITHUB_TOKEN"];
   const prevFetch = globalThis.fetch;
   process.env["NANO_PR_GITHUB_TRANSPORT"] = "token";
   process.env["GITHUB_TOKEN"] = "test-token";
-  globalThis.fetch = reviewFetch() as typeof fetch;
+  const inner = reviewFetch() as typeof fetch;
+  let fired = false;
+  globalThis.fetch = (async (...a: Parameters<typeof fetch>) => {
+    if (onFetch && !fired) {
+      fired = true;
+      await onFetch();
+    }
+    return inner(...a);
+  }) as typeof fetch;
   try {
     return await run();
   } finally {
@@ -248,4 +264,30 @@ test("#1593 review: clearing a stale key never deletes a newer key armed after t
   await clearReadinessWait(data, PR_KEY, "K1");
   data.open = realOpen;
   assertEquals(await readinessCorrelationKey(data, PR_KEY), "K2", "the newer wait stays armed");
+});
+
+test("#1593 review: a review sampled for wait K1 cannot release a replacement wait K2 armed mid-pass", async () => {
+  const { data, waits } = memData([parkedRow()]);
+  await armReadinessWait(data, PR_KEY, "K1");
+  const published: string[] = [];
+  const engine = { publishMessage: async (m: { correlationKey: string }) => void published.push(m.correlationKey) };
+  // The re-park lands between the pass's wait sample and its consume (during the GitHub reads).
+  await withTokenTransport(() => pollReviews(data, engine as never, "test-token"), async () => armReadinessWait(data, PR_KEY, "K2"));
+  assertEquals(published, [], "nothing published: the sampled wait K1 is gone");
+  assertEquals(waits()[0]?.wait_key, "K2", "the replacement wait stays armed");
+});
+
+test("#1593 review: the timer-arm consume is guarded on the wait key sampled with the row", async () => {
+  const { data, waits } = memData([parkedRow()]);
+  await armReadinessWait(data, PR_KEY, "K1");
+  const verdict = await reconcileReviewTimeout(data, PR_KEY, {
+    fetchReviews: async () => {
+      await armReadinessWait(data, PR_KEY, "K2");
+      return [{ id: 5, state: "COMMENTED", submitted_at: "2026-09-16T00:45:33Z", commit_id: "SHA" }];
+    },
+    readHead: async () => "SHA",
+    reviewPending: async () => false,
+  });
+  assertEquals(verdict.reviewFound, false);
+  assertEquals(waits()[0]?.wait_key, "K2");
 });

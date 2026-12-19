@@ -2440,3 +2440,22 @@ test("converge-gate #1179: WITHOUT an accept, closer-look + an open agent-only t
   assertStringIncludes(out.convergeBlockReason, "1 unresolved agent-authored thread");
   assertEquals((out.convergeBlockReason ?? "").includes("a human assessment"), false);
 });
+
+test("converge-gate #1593 review: ending an assessment wait hands the cleanup ITS recorded wait key (never a blanket clear)", async () => {
+  const mem = memoryCloserLookStore();
+  mem.rows.set("o/r#1", { phase: "awaiting", head: ASSESS_HEAD, jobKey: "P1", result: JSON.stringify({ readinessWaitKey: "o/r#1@wait:P1" }) });
+  const keys: (string | undefined)[] = [];
+  const { makeHandler } = await import("../workers/converge-gate/worker.ts");
+  const gate = makeHandler({
+    readThreads: async () => [],
+    readReview: async () => ({ body: CLOSER_LOOK, commitId: ASSESS_HEAD }),
+    readHeadSha: async () => ASSESS_HEAD,
+    readComments: async () => [],
+    closerLook: () => mem.store,
+    endAssessmentRow: async (_a, _k, _p, waitKey) => {
+      keys.push(waitKey);
+    },
+  });
+  await gate({ ...JOB, jobKey: "T1" }, {} as any);
+  assertEquals(keys, ["o/r#1@wait:P1"]);
+});
