@@ -533,9 +533,14 @@ export async function releaseRepoLock(
     // one), so a superseded instance's late release never frees its replacement's lock.
     const pk = input.processKey ?? null;
     const guard = pk ? ` AND ("process_key" IS NULL OR "process_key" = ?)` : "";
+    // Operator override (issue #1320 review): an unfenced operator release also BINDS the row to the
+    // run's current owning incarnation, so a NULL- or predecessor-bound row becomes a final tombstone for
+    // that owner — its next (or redelivered) acquire cannot requeue it and undo the override.
+    const owner = input.releaseImplicit && !pk ? ownerIncarnation(tracked, input.runKey) : null;
+    const bind = owner ? `, "process_key" = ?` : "";
     const res = await data.open().exec(
-      `UPDATE "repo_locks" SET "state" = '${RELEASED}' WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND "state" != '${RELEASED}'${guard}`,
-      [input.repo, input.runKey, ...(pk ? [pk] : [])],
+      `UPDATE "repo_locks" SET "state" = '${RELEASED}'${bind} WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND "state" != '${RELEASED}'${guard}`,
+      [...(owner ? [owner] : []), input.repo, input.runKey, ...(pk ? [pk] : [])],
     );
     // Operator override (issue #1320): an implicit (legacy) holder has no row to release. Record a
     // released tombstone for it — a row marks the run lock-aware, so it stops counting as a holder —

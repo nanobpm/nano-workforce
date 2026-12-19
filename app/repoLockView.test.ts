@@ -156,3 +156,22 @@ test("operator tombstones are fenced to the run's incarnation: a redelivered acq
   assertEquals(rows.map((r) => [r.run_key, r.state]), [["o/r#50", "released"], ["o/r#9", "released"]]);
   assertEquals((await repoLockViews(data, REPO))[0].summary, "exclusive held: o/r#2");
 });
+
+test("operator release binds an existing NULL- or predecessor-bound row to the current owner, so its next acquire cannot revive it (#1320 review)", async () => {
+  for (const bound of [null, "p-old"]) {
+    const { data, raw, engine } = world();
+    feature(raw, "o/r#1", "p1");
+    feature(raw, "o/r#2", "p2");
+    await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", mode: "shared", processKey: "p1" });
+    await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#2", mode: "exclusive", processKey: "p2" });
+    raw.prepare(`UPDATE repo_locks SET process_key = ? WHERE run_key = 'o/r#1'`).run(bound);
+    // biome-ignore lint/suspicious/noExplicitAny: AppApi double.
+    const app: any = { data, engine, log: { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} } } as AppApi;
+    await releaseRepoLockOperator(call({ repo: REPO, runKey: "o/r#1" }), app);
+    assertEquals((await repoLockViews(data, REPO))[0].summary, "exclusive held: o/r#2", `bound=${bound}`);
+    const r = await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", mode: "shared", processKey: "p1" });
+    assertEquals(r.granted, false, `bound=${bound}: the current owner's acquire is not granted`);
+    const row = raw.prepare(`SELECT state, process_key FROM repo_locks WHERE run_key = 'o/r#1'`).get();
+    assertEquals([row?.state, row?.process_key], ["released", "p1"], `bound=${bound}`);
+  }
+});
