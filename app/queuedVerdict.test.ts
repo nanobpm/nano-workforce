@@ -10,7 +10,7 @@
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import type { PrState } from "./github.ts";
-import { QUEUED_WITHOUT_ENTRY_WINDOW_MS, queuedVerdict, queuedWithoutEntryOverdue } from "./service.ts";
+import { MAX_NO_ENTRY_EVICTIONS, NO_ENTRY_EVICTED_OUTCOME, noEntryEvictionsExhausted, QUEUED_WITHOUT_ENTRY_WINDOW_MS, queuedVerdict, queuedWithoutEntryOverdue, trackUnconfirmedEntry } from "./service.ts";
 
 function st(over: Partial<PrState>): PrState {
   return {
@@ -89,4 +89,31 @@ test("queuedWithoutEntryOverdue: a queued PR with no confirmed queue entry is bo
   assertEquals(queuedWithoutEntryOverdue({ merged: false, mergeQueueEntry: null }, old, "mergify-queue", now), false);
   assertEquals(queuedWithoutEntryOverdue({ merged: false, mergeQueueEntry: null }, old, null, now), false);
   assertEquals(queuedWithoutEntryOverdue({ merged: false, mergeQueueEntry: null }, null, "gh-merge", now), false);
+});
+
+test("trackUnconfirmedEntry: the window runs from the first UNCONFIRMED observation, not the enqueue (#1474)", () => {
+  const m = new Map<string, { since: string | null; firstAt: string }>();
+  const since = "2026-12-18T10:00:00Z";
+  const t0 = Date.parse("2026-12-18T10:25:00Z");
+  // Confirmed for 25 min: nothing tracked.
+  assertEquals(trackUnconfirmedEntry(m, "p", since, true, t0), null);
+  // One transient null probe starts a fresh window — it is NOT overdue just because enqueue was long ago.
+  const first = trackUnconfirmedEntry(m, "p", since, null, t0);
+  assertEquals(first, new Date(t0).toISOString());
+  assertEquals(queuedWithoutEntryOverdue({ merged: false, mergeQueueEntry: null }, first, "gh-merge", t0 + 1000), false);
+  // Persisting unconfirmed keeps the original start; past the window it is overdue.
+  const later = t0 + QUEUED_WITHOUT_ENTRY_WINDOW_MS + 1;
+  assertEquals(trackUnconfirmedEntry(m, "p", since, null, later), first);
+  assertEquals(queuedWithoutEntryOverdue({ merged: false, mergeQueueEntry: null }, first, "gh-merge", later), true);
+  // A confirmation clears it; a new generation restarts it.
+  assertEquals(trackUnconfirmedEntry(m, "p", since, true, later), null);
+  assertEquals(trackUnconfirmedEntry(m, "p", "2026-12-18T11:00:00Z", null, later), new Date(later).toISOString());
+});
+
+test("noEntryEvictionsExhausted: missing-entry re-arms are bounded since the last merge (#1474)", () => {
+  const e = (id: number) => ({ id, outcome: NO_ENTRY_EVICTED_OUTCOME });
+  assertEquals(noEntryEvictionsExhausted([e(1), e(2)]), false);
+  assertEquals(noEntryEvictionsExhausted([e(1), e(2), e(3)]), true);
+  assertEquals(MAX_NO_ENTRY_EVICTIONS, 3);
+  assertEquals(noEntryEvictionsExhausted([e(1), e(2), e(3), { id: 4, outcome: "merged" }, e(5)]), false);
 });

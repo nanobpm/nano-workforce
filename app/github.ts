@@ -27,7 +27,7 @@ import type { MergeProtocol } from "./mergeProtocol.ts";
 import { parsePr } from "./prParse.ts";
 import { fetchPrSnapshot, type GraphqlPost, type PrRef, type PrSnapshot, PrSnapshotStore, type RefreshStats, refreshPrSnapshots } from "./prSnapshot.ts";
 import { normalizePrTitle } from "./prTitle.ts";
-import { type PrRunJob, type TrialMergeResult, trialMergeFromPrRuns } from "./trialMerge.ts";
+import { type PrRunJob, type PrWorkflowRun, selectTrialRuns, type TrialMergeResult, trialMergeFromPrRuns } from "./trialMerge.ts";
 
 /** A GitHub pull-request review, narrowed to the fields the poller needs. */
 export interface GhReview {
@@ -4669,20 +4669,28 @@ export async function fetchTrialMergeAlone(
   const baseRef = str(rec(pr.base).ref);
   if (headSha === null || baseRef === null) return null;
   const mergeable = typeof pr.mergeable === "boolean" ? pr.mergeable : null;
+  const baseSha = str(rec(pr.base).sha);
   const tip = rec(await get(`repos/${repo}/commits/${encodeURIComponent(baseRef)}`));
   const baseTipAt = str(rec(rec(tip.commit).committer).date);
+  // The PR's recorded base sha must still be the base branch tip, or no run can be current evidence.
+  const currentBase = baseSha !== null && str(tip.sha) === baseSha ? baseSha : null;
   const runsBody = rec(await get(`repos/${repo}/actions/runs?event=pull_request&head_sha=${headSha}&per_page=100`));
-  const runs = Array.isArray(runsBody.workflow_runs) ? runsBody.workflow_runs.map(rec) : [];
-  const tipMs = Date.parse(baseTipAt ?? "");
+  const runs: PrWorkflowRun[] = (Array.isArray(runsBody.workflow_runs) ? runsBody.workflow_runs.map(rec) : []).map((r) => ({
+    id: String(r.id),
+    workflowId: String(r.workflow_id),
+    createdAt: str(r.created_at) ?? "",
+    pullRequests: (Array.isArray(r.pull_requests) ? r.pull_requests.map(rec) : []).map((p) => ({
+      number: typeof p.number === "number" ? p.number : Number.NaN,
+      headSha: str(rec(p.head).sha),
+      baseSha: str(rec(p.base).sha),
+    })),
+  }));
   const jobs: PrRunJob[] = [];
-  for (const run of runs) {
-    const createdAt = str(run.created_at);
-    // Only a run fresher than the base tip can be evidence; skip reading the others' jobs.
-    if (createdAt === null || !(Date.parse(createdAt) >= tipMs)) continue;
-    const body = rec(await get(`repos/${repo}/actions/runs/${String(run.id)}/jobs?per_page=100`));
+  for (const run of selectTrialRuns(runs, Number(prNumber), headSha, currentBase)) {
+    const body = rec(await get(`repos/${repo}/actions/runs/${run.id}/jobs?per_page=100`));
     for (const j of Array.isArray(body.jobs) ? body.jobs.map(rec) : []) {
       const name = str(j.name);
-      if (name !== null) jobs.push({ name, status: str(j.status), conclusion: str(j.conclusion), runCreatedAt: createdAt });
+      if (name !== null) jobs.push({ name, status: str(j.status), conclusion: str(j.conclusion), runCreatedAt: run.createdAt });
     }
   }
   return trialMergeFromPrRuns({ checks, mergeable, baseTipAt, jobs });

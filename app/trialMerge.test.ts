@@ -1,10 +1,12 @@
 import { test } from "node:test";
 import { assertEquals, assertRejects } from "#test-assert";
 import {
+  type PrWorkflowRun,
   recordTrialMergeAudit,
   resolveTrialMergeAttention,
   shouldRunTrialMerge,
   trialMergeDecision,
+  selectTrialRuns,
   trialMergeFromPrRuns,
   trialMergeWaveFromTaskId,
 } from "./trialMerge.ts";
@@ -127,4 +129,23 @@ test("trialMergeFromPrRuns: PR-alone evidence decides only from runs fresher tha
   // Every named check needs fresh evidence.
   assertEquals(trialMergeFromPrRuns({ ...base, checks: ["test", "lint"], jobs: [job("test", "success", "2026-12-18T10:05:00Z")] }), null);
   assertEquals(trialMergeFromPrRuns({ ...base, baseTipAt: null, jobs: [job("test", "success", "2026-12-18T10:05:00Z")] }), null);
+});
+
+test("selectTrialRuns: only this PR's runs at the current head+base, latest per workflow (#1474)", () => {
+  const pr = (number: number, headSha: string | null = "h", baseSha: string | null = "b") => [{ number, headSha, baseSha }];
+  const run = (id: string, workflowId: string, createdAt: string, pullRequests: PrWorkflowRun["pullRequests"]): PrWorkflowRun => ({ id, workflowId, createdAt, pullRequests });
+  // Another PR sharing the head SHA is no evidence; unassociated runs are no evidence.
+  assertEquals(selectTrialRuns([run("1", "w", "2026-01-01T00:00:00Z", pr(2)), run("2", "w", "2026-01-01T00:00:00Z", [])], 1, "h", "b"), []);
+  // A run against an older base (or another head) is stale; an unknown base yields nothing.
+  assertEquals(selectTrialRuns([run("1", "w", "2026-01-01T00:00:00Z", pr(1, "h", "old"))], 1, "h", "b"), []);
+  assertEquals(selectTrialRuns([run("1", "w", "2026-01-01T00:00:00Z", pr(1, "x", "b"))], 1, "h", "b"), []);
+  assertEquals(selectTrialRuns([run("1", "w", "2026-01-01T00:00:00Z", pr(1))], 1, "h", null), []);
+  // A newer (possibly still-queued) run supersedes an older green run of the same workflow.
+  const picked = selectTrialRuns(
+    [run("old", "w", "2026-01-01T00:00:00Z", pr(1)), run("new", "w", "2026-01-02T00:00:00Z", pr(1)), run("other", "v", "2026-01-01T00:00:00Z", pr(1))],
+    1,
+    "h",
+    "b",
+  );
+  assertEquals(picked.map((r) => r.id).sort(), ["new", "other"]);
 });

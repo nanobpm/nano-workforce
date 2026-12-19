@@ -5994,12 +5994,18 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
       // canonical classifier for both.
       let verdict = queuedVerdict(st);
       let overdueNoEntry = false;
-      if (verdict === "waiting" && st.mergeQueueEntry !== true) {
-        // Issue #1474: never `queued` without a confirmed queue entry beyond a bounded window.
-        const since = outstandingQueueEntry(await data.table("merges", "id").find({ pr_key: prKey }))?.since ?? null;
-        if (queuedWithoutEntryOverdue(st, since, "gh-merge", Date.now())) {
+      if (verdict === "waiting") {
+        // Issue #1474: never `queued` without a confirmed queue entry beyond a bounded window. The
+        // window runs from the FIRST unconfirmed observation of this enqueue generation (cleared on
+        // any confirmed membership), so one transient null probe never satisfies it.
+        const rows = await data.table("merges", "id").find({ pr_key: prKey });
+        const since = outstandingQueueEntry(rows)?.since ?? null;
+        const unconfirmedFrom = trackUnconfirmedEntry(UNCONFIRMED_ENTRY_SINCE, prKey, since, st.mergeQueueEntry, Date.now());
+        // Bounded recovery: after MAX re-arms for a missing entry, stop re-enqueueing so the landed-wait
+        // timeout backstop (not reset by a re-arm) escalates instead of looping forever.
+        if (!noEntryEvictionsExhausted(rows) && queuedWithoutEntryOverdue(st, unconfirmedFrom, "gh-merge", Date.now())) {
           const protocol = await loadMergeProtocolChecked(repo, token).catch(() => null);
-          if (queuedWithoutEntryOverdue(st, since, protocol?.land.method ?? null, Date.now())) {
+          if (queuedWithoutEntryOverdue(st, unconfirmedFrom, protocol?.land.method ?? null, Date.now())) {
             verdict = "evicted";
             overdueNoEntry = true;
           }
@@ -6035,6 +6041,10 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
         // dequeue only once auto-merge is confirmed disarmed; otherwise the entry stays outstanding.
         if (st.mergeQueueEntry === false && (await cancelPendingAutoMerge(repo, number, token)) === true) {
           await recordDequeued(data, prKey, `evicted: ${reason}`, now(), observedGeneration);
+        }
+        if (overdueNoEntry) {
+          await data.table("merges", "id").insert({ pr_key: prKey, outcome: NO_ENTRY_EVICTED_OUTCOME, method: "queue", detail: reason, at: now() });
+          UNCONFIRMED_ENTRY_SINCE.delete(prKey);
         }
         await flipToMergingThenPublish(data, engine, prKey, "queued", {
           name: "merge-evicted",
@@ -6125,6 +6135,43 @@ export function queuedWithoutEntryOverdue(
   if (landMethod === null || landMethod === "mergify-queue") return false;
   const sinceMs = Date.parse(since ?? "");
   return Number.isFinite(sinceMs) && nowMs - sinceMs > windowMs;
+}
+
+/** Issue #1474: audit outcome recorded each time a `queued` PR is re-armed for a missing queue entry. */
+export const NO_ENTRY_EVICTED_OUTCOME = "no-entry-evicted";
+/** Issue #1474: how many missing-entry re-arms a PR gets (since its last `merged` row) before the
+ *  poller stops re-enqueueing and leaves the landed-wait timeout to escalate. */
+export const MAX_NO_ENTRY_EVICTIONS = 3;
+
+/** Pure (issue #1474): true once a PR has used up its {@link MAX_NO_ENTRY_EVICTIONS} missing-entry re-arms. */
+export function noEntryEvictionsExhausted(rows: readonly { id?: unknown; outcome?: unknown }[], max: number = MAX_NO_ENTRY_EVICTIONS): boolean {
+  let lastMerged = Number.NEGATIVE_INFINITY;
+  for (const r of rows) if (r.outcome === "merged") lastMerged = Math.max(lastMerged, Number(r.id));
+  return rows.filter((r) => r.outcome === NO_ENTRY_EVICTED_OUTCOME && Number(r.id) > lastMerged).length >= max;
+}
+
+/** Per-PR first unconfirmed-membership observation, keyed to its enqueue generation (`since`). */
+const UNCONFIRMED_ENTRY_SINCE = new Map<string, { since: string | null; firstAt: string }>();
+
+/** Issue #1474: record/clear the first time this enqueue generation was seen WITHOUT a confirmed
+ *  queue entry; returns that instant (ISO), or null while membership is confirmed. A new generation
+ *  (`since` changed) restarts the window. Process restarts restart it too (conservative: later eviction). */
+export function trackUnconfirmedEntry(
+  map: Map<string, { since: string | null; firstAt: string }>,
+  prKey: string,
+  since: string | null,
+  entry: boolean | null | undefined,
+  nowMs: number,
+): string | null {
+  if (entry === true || since === null) {
+    map.delete(prKey);
+    return null;
+  }
+  const cur = map.get(prKey);
+  if (cur && cur.since === since) return cur.firstAt;
+  const firstAt = new Date(nowMs).toISOString();
+  map.set(prKey, { since, firstAt });
+  return firstAt;
 }
 
 export function queuedVerdict(st: PrState): "landed" | "evicted" | "waiting" {

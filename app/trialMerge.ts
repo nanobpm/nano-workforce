@@ -207,3 +207,32 @@ export function trialMergeFromPrRuns(input: {
   }
   return failed ? "suite-failed" : "clean";
 }
+
+/** A workflow run as listed by the Actions API, narrowed to the identity fields the trial runner needs. */
+export interface PrWorkflowRun {
+  id: string;
+  workflowId: string;
+  createdAt: string;
+  /** The run's associated PRs, with the head/base SHAs GitHub recorded for each. */
+  pullRequests: readonly { number: number; headSha: string | null; baseSha: string | null }[];
+}
+
+/** Pure (issue #1474): the runs that may serve as trial-merge evidence for `prNumber` at the current
+ *  `headSha` ⊕ `baseSha` pair — only runs ASSOCIATED with this PR (a same-SHA run for another PR is no
+ *  evidence) whose recorded head AND base match the current pair (a run against an older base is
+ *  stale, however its timestamps look). Of those, only the LATEST run per workflow is kept, so a newer
+ *  run still queued/unfinished (no completed jobs yet) yields no verdict instead of letting an older
+ *  green run of the same workflow decide. Null base sha → nothing is evidence. */
+export function selectTrialRuns(runs: readonly PrWorkflowRun[], prNumber: number, headSha: string, baseSha: string | null): PrWorkflowRun[] {
+  if (baseSha === null) return [];
+  const latest = new Map<string, PrWorkflowRun>();
+  for (const run of runs) {
+    const pr = run.pullRequests.find((p) => p.number === prNumber);
+    if (pr === undefined || pr.headSha !== headSha || pr.baseSha !== baseSha) continue;
+    const at = Date.parse(run.createdAt);
+    if (!Number.isFinite(at)) continue;
+    const cur = latest.get(run.workflowId);
+    if (cur === undefined || at > Date.parse(cur.createdAt)) latest.set(run.workflowId, run);
+  }
+  return [...latest.values()];
+}
