@@ -375,3 +375,31 @@ test("#1366 review: a grant decision waits for a same-repo re-entrant admission 
   assertEquals(granted, []);
   assertEquals(lockRows(raw).find((r) => r.run_key === "o/r#9")?.state, "queued");
 });
+
+test("#1366 review: concurrent sibling bodies each deciding in a NESTED re-entrant body never deadlock", async () => {
+  const { data, engine } = world();
+  const done = withRepoLock(REPO, async () => {
+    const sibling = () => withRepoLock(REPO, async () => withRepoLock(REPO, async () => regrantRepoLocks(data, engine, REPO)));
+    return Promise.all([sibling(), sibling()]);
+  });
+  const timeout = new Promise<"timeout">((r) => setTimeout(() => r("timeout"), 2000).unref());
+  assertEquals(await Promise.race([done.then(() => "done"), timeout]), "done");
+});
+
+test("#1366 review: a re-entrant body that throws synchronously still settles and releases the mutex", async () => {
+  let caught = "";
+  await withRepoLock(REPO, async () => {
+    try {
+      const throwsSync = (): Promise<void> => {
+        throw new Error("sync");
+      };
+      await withRepoLock(REPO, throwsSync);
+    } catch (e) {
+      caught = String(e);
+    }
+  }).catch(() => {});
+  const next = withRepoLock(REPO, async () => "next");
+  const timeout = new Promise<"timeout">((r) => setTimeout(() => r("timeout"), 2000).unref());
+  assertEquals(await Promise.race([next, timeout]), "next");
+  assertEquals(caught, "Error: sync");
+});

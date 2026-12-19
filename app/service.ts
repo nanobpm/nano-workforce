@@ -223,6 +223,7 @@ import { repoEnvelopeVars } from "./repoEnvelope.ts";
 import { LOCK_DRAIN_TIMEOUT } from "./repoLock.ts";
 import { pollRepoLocks } from "./repoLockReconciler.ts";
 import {
+  invalidateTrackedRunsScan,
   parkPrRunSharedHold,
   reacquireParkedPrRunLock,
   rebindRepoLocksIn,
@@ -234,6 +235,7 @@ import {
   wakeLockWaiter,
   withLockFence,
   withRepoLock,
+  withTrackedRunsScanMemo,
 } from "./repoLockStore.ts";
 import { isMissing, MissingRequiredVariableError } from "./requiredVariables.ts";
 import { maybeStartRetro } from "./retro.ts";
@@ -5634,6 +5636,10 @@ async function repairDepsWaiterOwner(
       [liveKey, ts, ts, recovered ?? null, prKey, status, owner],
     );
   if (res.changed === 0) return false;
+  // The owner rewrite changes which lock rows alias this PR run, so drop the pass-cached snapshot
+  // (issue #1540 closer look), mirroring the stranded-waiter restore below.
+  const repo = parsePr(prKey)?.repo;
+  if (repo) invalidateTrackedRunsScan(data, repo);
   console.log(`[poller] deps reconcile ${prKey}: owner ${owner || "(none)"} -> ${liveKey}`);
   return true;
 }
@@ -5706,6 +5712,7 @@ export async function reconcileStrandedDepsWaiters(
           created_at: ts,
           updated_at: ts,
         });
+        invalidateTrackedRunsScan(data, parsed.repo); // the restored row is a new implicit holder
         return await flipToMergingThenPublish(data, engine, prKey, "waiting_deps", message);
       });
       if (done) {
@@ -10297,7 +10304,7 @@ export async function pollOnce(
   opts: { github?: boolean; reviews?: boolean } = {},
 ) {
   // Issue #1344: the whole pass reuses the snapshots its prefetch validated (pass-scoped lifetime).
-  return runInPollPass(() => pollOncePass(data, engine, token, engineRest, opts));
+  return runInPollPass(() => withTrackedRunsScanMemo(() => pollOncePass(data, engine, token, engineRest, opts)));
 }
 
 async function pollOncePass(
