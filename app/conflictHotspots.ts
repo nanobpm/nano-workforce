@@ -152,9 +152,19 @@ export function rankHotspots(data: HotspotStore, opts: { nowMs: number; repo?: s
 }
 
 /** Pure: the split issue's title and body for a hot file, with the evidence attached. */
+/** GitHub's issue-title limit; a longer title makes the create fail on every pass. */
+export const GITHUB_TITLE_MAX = 256;
+/** Cap on the delayed-PR list so the body stays well under GitHub's 65536-char body limit. */
+export const HOTSPOT_ISSUE_MAX_PRS = 200;
+
 export function splitIssueText(h: Hotspot, threshold: number): { title: string; body: string } {
-  const title = `refactor: split ${h.file} along its natural seams (merge-conflict hot spot)`;
-  const prList = h.prs.map((n) => `- #${n}`).join("\n");
+  const titleOf = (f: string) => `refactor: split ${f} along its natural seams (merge-conflict hot spot)`;
+  const room = GITHUB_TITLE_MAX - titleOf("").length;
+  // Keep the path's tail (the file name is the informative end); the full path stays in the body.
+  const title = titleOf(h.file.length <= room ? h.file : `…${h.file.slice(h.file.length - (room - 1))}`);
+  const shown = h.prs.slice(0, HOTSPOT_ISSUE_MAX_PRS);
+  const more = h.prs.length - shown.length;
+  const prList = [...shown.map((n) => `- #${n}`), ...(more > 0 ? [`- …and ${more} more`] : [])].join("\n");
   const body = [
     `\`${h.file}\` caused **${h.conflicts}** merge-loop rebase conflicts in the last ${HOTSPOT_WINDOW_DAYS} days (threshold: ${threshold}).`,
     "",
