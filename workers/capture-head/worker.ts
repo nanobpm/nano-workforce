@@ -161,7 +161,10 @@ export function makeHandler(deps: { readHead: HeadReader; readRefs?: PrRefsReade
       }
       throw new Error(`[capture-head] ${refusal}`);
     }
-    const envelope = agentTaskEnvelopeVars(ghRepo, refs?.headRef ?? null, refs?.baseRef ?? null, workspaceRepoFor(ghRepo, cls));
+    // ONE workspace-repo derivation feeds BOTH envelope channels (dotted keys and the whole object /
+    // mapped `roundAgentTask`), so a fork's clone URL can never drift back to the base repo on one.
+    const workspaceRepo = workspaceRepoFor(ghRepo, cls);
+    const envelope = agentTaskEnvelopeVars(ghRepo, refs?.headRef ?? null, refs?.baseRef ?? null, workspaceRepo);
     if (Object.keys(envelope).length === 0 && refsError !== null) {
       // TRANSIENT READ FAILURE (issue #1252): a rate-limit window lasts up to an hour, but the job's
       // immediate-retry budget burns in seconds — throwing parked every loop on an incident. Within the
@@ -204,7 +207,7 @@ export function makeHandler(deps: { readHead: HeadReader; readRefs?: PrRefsReade
     // loop started before an upgrade (whose stored seed lacks e.g. `cloneTimeoutMs` / `baseRef`) has its
     // stale seed REPLACED on the next round — whichever channel (whole object or dotted keys) the harness
     // reads. The dotted keys still carry the cleared `sha` pin, which deep-merges over the whole object.
-    const whole = repoEnvelopeVars(ghRepo, refs?.headRef ?? null, refs?.baseRef ?? null, null, refs?.headRef ?? null);
+    const whole = repoEnvelopeVars(ghRepo, refs?.headRef ?? null, refs?.baseRef ?? null, null, refs?.headRef ?? null, workspaceRepo);
     // Issue #1548: capture-head declares `<zeebe:output>` mappings, so under Zeebe output scope (#1045)
     // its unmapped results — the whole/dotted envelope keys above — stay LOCAL and never reach the next
     // job. The merged envelope therefore also rides the mapped, scalar `roundAgentTask` (JSON), which the

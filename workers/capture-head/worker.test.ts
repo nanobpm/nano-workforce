@@ -128,6 +128,22 @@ test("capture-head: a pushable fork PR clones and pushes to the FORK's head bran
   assertEquals(out.captureEscalate, false);
 });
 
+test("capture-head: a pushable fork's mapped roundAgentTask (republished by liveness-check) clones the FORK (#1441 review)", async () => {
+  const { agentTaskVarsFromJson, collectAgentTaskEnvelope } = await import("../../app/repoEnvelope.ts");
+  const handler = makeHandler({
+    readHead: async () => "sha-1",
+    readRefs: async () => ({ headRef: "patch-1", baseRef: "main", headRepo: "contrib/r", headDefaultBranch: "main", maintainerCanModify: true }),
+  });
+  const out: Record<string, unknown> = { ...(await handler(job({ prKey: "o/r#1", repo: "o/r", prNumber: 1 }), {} as never)) };
+  const env = JSON.parse(String(out.roundAgentTask));
+  assertEquals(env.repository.url, "https://github.com/contrib/r.git", "the mapped envelope carries the fork URL");
+  assertEquals(env.branch.create, "patch-1");
+  const whole = out["io.nanobpm.agentTask"] as { repository: Record<string, unknown> };
+  assertEquals(whole.repository.url, "https://github.com/contrib/r.git", "the whole-object envelope carries the fork URL");
+  const republished = collectAgentTaskEnvelope(agentTaskVarsFromJson(out.roundAgentTask)) as { repository: Record<string, unknown> };
+  assertEquals(republished.repository.url, "https://github.com/contrib/r.git", "liveness-check republishes the fork URL");
+});
+
 test("capture-head: a fork PR without maintainer edits ESCALATES (can't push to the fork) on a retry-capable loop (#1441)", async () => {
   const handler = makeHandler({
     readHead: async () => "sha-1",
