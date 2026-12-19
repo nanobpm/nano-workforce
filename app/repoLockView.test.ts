@@ -113,3 +113,22 @@ test("releaseRepoLockOperator: an implicit legacy holder is released (tombstoned
   const none: any = await releaseRepoLockOperator(call({ repo: REPO, runKey: "o/r#404" }), app);
   assertEquals([none.status, none.body.released], [404, false]);
 });
+
+test("releaseRepoLockOperator: releasing a feature hold that covers a live child PR frees the repo for an exclusive waiter", async () => {
+  const { data, raw, engine } = world();
+  feature(raw, "o/r#1", "p1");
+  raw.exec(`UPDATE feature_runs SET pr_key = 'o/r#50' WHERE feature_key = 'o/r#1'`);
+  raw.prepare(`INSERT INTO pull_requests (pr_key, repo, number, url, status, created_at, updated_at) VALUES ('o/r#50', ?, 50, 'u', 'converging', 't', 't')`).run(REPO);
+  feature(raw, "o/r#2", "p2");
+  await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", mode: "shared", processKey: "p1" });
+  await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#2", mode: "exclusive", processKey: "p2" });
+  const before = await repoLockViews(data, REPO);
+  assertEquals(before[0].holders.map((h) => [h.runKey, h.implicit]), [["o/r#1", false]]);
+  // biome-ignore lint/suspicious/noExplicitAny: AppApi double.
+  const app: any = { data, engine, log: { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} } } as AppApi;
+  // biome-ignore lint/suspicious/noExplicitAny: response double.
+  const rel: any = await releaseRepoLockOperator(call({ repo: REPO, runKey: "o/r#1" }), app);
+  assertEquals([rel.status, rel.body.released, rel.body.granted], [200, true, ["o/r#2"]]);
+  const after = await repoLockViews(data, REPO);
+  assertEquals(after[0].summary, "exclusive held: o/r#2");
+});

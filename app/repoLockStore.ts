@@ -541,6 +541,22 @@ export async function releaseRepoLock(
       tombstoned = ins.changed;
     }
     const parents = await releaseRetainingParents(data, input.repo, input.runKey, false);
+    // Operator override (issue #1320 review): releasing a feature hold that covers a still-live child PR
+    // would turn that row-less child into an implicit shared holder, so an exclusive waiter stays blocked
+    // even though the release "succeeded". Tombstone every covered child that would surface as implicit.
+    if (input.releaseImplicit && res.changed + parents > 0) {
+      const covered = new Set(tracked.prOwners.filter((o) => o.feature_key === input.runKey).map((o) => o.pr_key));
+      const nowImplicit = implicitHoldersFrom(await rowsFor(data, input.repo), tracked).filter((k) => covered.has(k));
+      for (const child of nowImplicit) {
+        const ins = await data
+          .open()
+          .exec(
+            `INSERT INTO "repo_locks" ("repo","run_key","mode","state","requested_at","granted_at","process_key") VALUES (?,?,'shared','${RELEASED}',?,NULL,NULL) ON CONFLICT("repo","run_key") DO NOTHING`,
+            [input.repo, child, ts],
+          );
+        tombstoned += ins.changed;
+      }
+    }
     const { grants: granted } = await regrant(data, engine, input.repo, ts, tracked);
     return { released: res.changed + parents + tombstoned > 0, granted };
   });
