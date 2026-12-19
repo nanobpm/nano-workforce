@@ -129,6 +129,20 @@ test("issue #1529 review: a slice request queued before plan coverage is granted
   assertEquals(lockRow(raw, "o/r#2")?.state, "queued");
 });
 
+test("issue #1529 review: an EXCLUSIVE slice request under a merely SHARED plan cover is not reported granted", async () => {
+  const { data, raw, engine, app } = world();
+  raw
+    .prepare(`INSERT INTO plans (plan_key, repo, issue_number, issue_url, status, process_key, created_at, updated_at) VALUES ('o/r#7', ?, 7, 'u', 'planning', 'p1', 't', 't')`)
+    .run(REPO);
+  await acquireRepoLock(data, engine, { repo: REPO, runKey: "plan:o/r#7", mode: "shared", processKey: "p1" });
+  pr(raw, "o/r#50", "converging", "c1");
+  await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#50", mode: "exclusive", processKey: "c1" });
+  assertEquals(lockRow(raw, "o/r#50")?.state, "queued");
+  coveredSlice(raw);
+  assertEquals(await acquire(job({ prKey: "o/r#50", repo: REPO }), app), { lockGranted: false }, "a shared cover does not satisfy an exclusive request");
+  assertEquals(lockRow(raw, "o/r#50")?.state, "queued");
+});
+
 for (const ending of ["completed", "cancelled"]) {
   test(`issue #1529 review: plan ${ending} before its granted slice settles keeps the slice protected`, async () => {
     const { data, raw, engine, app } = world();

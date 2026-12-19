@@ -983,19 +983,22 @@ async function coveringLockFor(data: DataLayer, repo: string, prKey: string): Pr
  *  parent's hold ends first (plan completion/cancellation while the slice still converges), so a queued
  *  exclusive run is never granted alongside it. The parent is never parked or released here; an exclusive
  *  own row under a merely shared cover is kept queued. Caller holds the repo mutex. */
-async function grantRowRedundantUnderCover(data: DataLayer, repo: string, prKey: string, processKey: string | null = null): Promise<void> {
+async function grantRowRedundantUnderCover(data: DataLayer, repo: string, prKey: string, processKey: string | null = null): Promise<boolean> {
   const cover = await coveringLockFor(data, repo, prKey);
-  if (!cover?.held) return;
+  if (!cover?.held) return false;
   const db = data.open();
   if (processKey) await adoptOwnRowForVerifiedOwner(db, repo, prKey, processKey);
   const own = (await liveRowsForKeys(data, repo, new Set([prKey])))[0];
-  if (own?.state !== "queued") return;
-  if (own.mode === "exclusive" && cover.mode !== "exclusive") return;
+  if (own?.state !== "queued") return true;
+  // An exclusive own request is NOT satisfied by a merely shared cover: report it unsatisfied so the
+  // caller never reports a grant the run's own request does not have.
+  if (own.mode === "exclusive" && cover.mode !== "exclusive") return false;
   await db.exec(`UPDATE "repo_locks" SET "state" = 'held', "granted_at" = ? WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND "state" = 'queued'`, [
     new Date().toISOString(),
     repo,
     prKey,
   ]);
+  return true;
 }
 
 /** Bind PR run `prKey`'s own row to its VERIFIED current owner `processKey` (caller has fenced it live,
@@ -1050,8 +1053,9 @@ export async function grantCoveredPrRun(
     const exists = await data.open().query<{ pr_key: string }>(`SELECT "pr_key" FROM "pull_requests" WHERE "pr_key" = ?`, [input.prKey]);
     if (exists.length === 0) return "fenced";
     if (!(await isLiveIncarnation(data, input.prKey, input.processKey)).live) return "fenced";
-    await grantRowRedundantUnderCover(data, repo, input.prKey, input.processKey);
-    return "granted";
+    // A still-queued exclusive own request under a weaker (shared) cover is not protected: keep the run
+    // waiting rather than reporting a grant it lacks.
+    return (await grantRowRedundantUnderCover(data, repo, input.prKey, input.processKey)) ? "granted" : "fenced";
   });
 }
 
