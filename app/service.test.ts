@@ -62,7 +62,10 @@ function memOpen(stores: Record<string, { rows: any[]; key: string }>, ops?: str
       if (table === undefined) throw new Error(`unexpected query sql: ${sql}`);
       return (stores[table]?.rows ?? []).filter((r) => r.pr_key === params[0]);
     },
+    // The repo-lock rebind (issue #1319) is validated against real SQLite in app/repoLockReconciler.test.ts;
+    // its `repo_locks` statements are no-ops here (also in the `tx` channels below).
     exec: async (sql: string, params: any[] = []) => {
+      if (/"repo_locks"/.test(sql)) return { changed: 0 };
       // consumeReview's conditional cursor advance (params: id, ts, key, id, owner, since, status).
       if (/^UPDATE pull_requests SET last_review_id = \?/.test(sql)) {
         const r = stores.pull_requests?.rows.find((x) => x.pr_key === params[2]);
@@ -195,6 +198,7 @@ function memOpen(stores: Record<string, { rows: any[]; key: string }>, ops?: str
             rows.push({ pr_key: params[0], depends_on_key: params[1], created_at: params[2] });
             return { changed: 1 };
           }
+          if (/"repo_locks"/.test(sql)) return { changed: 0 };
           throw new Error(`unexpected tx exec sql: ${sql}`);
         },
       };
@@ -652,6 +656,7 @@ test("re-submit rolls back (cancels) the new instance when the adjudication rese
               stores.pr_dependencies.rows.push({ pr_key: params[0], depends_on_key: params[1], created_at: params[2] });
               return { changed: 1 };
             }
+            if (/"repo_locks"/.test(sql)) return { changed: 0 };
             throw new Error(`unexpected tx exec sql: ${sql}`);
           },
         }),

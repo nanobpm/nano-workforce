@@ -156,6 +156,34 @@ test("detectPrOverlaps: merge-tree checks share ONE budget across peers (never-s
   assertEquals(added.length, 4, "every peer falls back to the file rule");
 });
 
+test("detectPrOverlaps: a timed-out check spends the budget even if the wall clock lags the timer", async () => {
+  // A setTimeout can fire before Date.now() reaches the deadline; freeze the clock to model that skew
+  // deterministically. The expired check must still end the merge-tree loop.
+  const data = { table: () => ({ all: async () => [] }) } as unknown as DataLayer;
+  const peers = [2, 3, 4].map((n) => ({ ...A, prKey: `o/r#${n}`, number: n }));
+  const self = { ...B, prKey: "o/r#9", number: 9 };
+  const added: string[] = [];
+  let calls = 0;
+  const io: OverlapIo = {
+    ...detectIo(null, added, []),
+    mergesCleanly: () => {
+      calls++;
+      return new Promise<never>(() => {});
+    },
+    mergeTreeBudgetMs: 20,
+  };
+  const realNow = Date.now;
+  const frozen = realNow();
+  Date.now = () => frozen;
+  try {
+    await detectPrOverlaps(data, self, peers, new Set(), "", io);
+  } finally {
+    Date.now = realNow;
+  }
+  assertEquals(calls, 1, "an expired check ends the shared budget");
+  assertEquals(added.length, 3, "every peer falls back to the file rule");
+});
+
 test("authEnv: the token rides the environment as GitHub Basic auth, never argv (#1427)", () => {
   const env = authEnv("s3cret", {});
   assertEquals(env.GIT_CONFIG_COUNT, "3");

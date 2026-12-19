@@ -36,7 +36,7 @@ import { ESCALATION_SLA_TIMEOUT, normalizeBaseBranch, type ParsedIssue, renderBa
 import { ISSUE_CONDITIONS, PR_CONDITIONS, parsePrTarget, type ReadinessProbe } from "./readiness.ts";
 import { requireRepoEnvelopeVars, sliceBranchCreate } from "./repoEnvelope.ts";
 import { LOCK_DRAIN_TIMEOUT } from "./repoLock.ts";
-import { admitRepoLock, releaseSettledChildPrCover, wakeLockWaiter } from "./repoLockStore.ts";
+import { admitRepoLock, releaseRepoLocksOf, releaseSettledChildPrCover, wakeLockWaiter, withRepoLock } from "./repoLockStore.ts";
 import { recordRunAgentSla } from "./runAgentSla.ts";
 
 /** Optional intake-time readiness gate for a feature run (issue #295): the `capability`/`command`/…
@@ -839,8 +839,12 @@ export function startFeature(
   agentSlaOverride: string | null = null,
   exclusive = false,
 ): Promise<StartFeatureResult> {
+  // Per-repo admission mutex (PR #1331), inside the per-feature launch lock: the liveness check,
+  // restart/re-seed and instance creation are one admission the lock reconciler never interleaves a grant into.
   return withFeatureLaunchLock(parsed.planKey.toLowerCase(), () =>
-    startFeatureSerialized(data, engine, parsed, baseBranch, converge, autoMerge, customInstructions, readiness, humanApproval, autoResolveEscalations, agentSlaOverride, exclusive),
+    withRepoLock(parsed.repo, () =>
+      startFeatureSerialized(data, engine, parsed, baseBranch, converge, autoMerge, customInstructions, readiness, humanApproval, autoResolveEscalations, agentSlaOverride, exclusive),
+    ),
   );
 }
 
@@ -988,6 +992,23 @@ async function startFeatureSerialized(
         "could not be released — nothing was changed; retry the request.",
     );
   }
+  // An unresolved convergence handoff (e.g. `converging` before the worker enrolled its PR) is still in
+  // flight: the old worker may yet enroll and merge that PR. Restarting now would drop its exclusive
+  // lock with no terminal evidence, so defer — the SAME liveness predicate the lock reconciler uses.
+  if (trackedExisting && trackedExisting.process_key != null) {
+    const ownPr = trackedExisting.pr_key ? await data.table("pull_requests", "pr_key").get(trackedExisting.pr_key) : undefined;
+    // Lazy import: repoLockReconciler imports this module, so a static import would be an init-order cycle.
+    const { featureRunLiveness } = await import("./repoLockReconciler.ts");
+    if (!ownPr && featureRunLiveness(trackedExisting, undefined) === "unknown") {
+      return {
+        featureKey: parsed.planKey,
+        outcome: "already-active",
+        processKey: trackedExisting.process_key,
+        alreadyRunning: true,
+        baseBranch: trackedExisting.base_branch,
+      };
+    }
+  }
   const base = normalizeBaseBranch(baseBranch);
   // Escalation-steward opt-in (issue #889) resolved against the project default (issue #1357).
   // A retry/re-seed of a tracked run inherits its RECORDED explicit choice when this request omits the
@@ -1017,6 +1038,12 @@ async function startFeatureSerialized(
     parsed.planKey,
   );
   if (trackedExisting) {
+    // Issue #1319: the prior (terminal) incarnation's lock rows may be keyed by the process key this
+    // re-seed NULLs; once it moves on the reconciler could never resolve them again, so release them.
+    const priorIds = [trackedExisting.process_key ?? "", parsed.planKey];
+    // Any handed-off PR has settled and its retained cover was released above (issue #1364), so the
+    // prior incarnation's rows are tombstoned outright.
+    await releaseRepoLocksOf(data, priorIds);
     // The re-seed below nulls `pr_key`: first freeze the previous run's follow-up policy onto its
     // not-yet-harvested PR, so this run's override can never re-policy that PR (issue #1259 review).
     await freezeFollowUpPolicyOntoPr(data, parsed.planKey, trackedExisting.pr_key);
