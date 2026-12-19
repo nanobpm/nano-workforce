@@ -403,6 +403,33 @@ test("after N clean runs since the deploy the issue gets a verified comment and 
   });
 });
 
+test("clean-run verification waits while the latest sweep's listing was truncated (stale run-log may hide an updated run)", async () => {
+  await withData(async (data) => {
+    await recordIssueSignals(data, CONFIG.repo, 9, ["fp"]);
+    await markFixed(data, { repo: CONFIG.repo, issue: 9, version: "v1.2.0", deployedAt: "2026-12-17T06:00:00Z" });
+    await insertRuns(data, "after", "2026-12-17T06:05:00.000Z", 5);
+    const sweep = (key: string, end: string, truncated: number | null) =>
+      data
+        .open()
+        .exec("INSERT INTO friction_sweeps (sweep_key, window_start, window_end, status, runs_swept, signal_count, created_at, updated_at, listing_truncated) VALUES (?, ?, ?, 'noop', 0, 0, ?, ?, ?)", [
+          key,
+          end,
+          end,
+          end,
+          end,
+          truncated,
+        ]);
+    await sweep("s1", "2026-12-17T07:00:00.000Z", 1);
+    const { github, calls } = githubStub();
+    const held = await checkFixes({ data, github, repo: CONFIG.repo, verifyRuns: 3, leaseHeld: HELD, now: new Date("2026-12-17T07:00:00Z") });
+    assertEquals(held.pending, [9]);
+    assertEquals(calls, []);
+    await sweep("s2", "2026-12-17T08:00:00.000Z", null);
+    const done = await checkFixes({ data, github, repo: CONFIG.repo, verifyRuns: 3, leaseHeld: HELD, now: new Date("2026-12-17T08:00:00Z") });
+    assertEquals(done.verified, [9]);
+  });
+});
+
 test("a verified fix is still watched: a later covered signal reopens it, and it is never re-verified", async () => {
   await withData(async (data) => {
     await recordIssueSignals(data, CONFIG.repo, 9, ["fp"]);

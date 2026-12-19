@@ -63,3 +63,7 @@ CREATE TABLE IF NOT EXISTS friction_fix_notifications (
   notified_at  TEXT NOT NULL,
   PRIMARY KEY (repo, issue_number, version, deployed_at, event)
 );
+
+-- 1 when this sweep's agent-instance listing hit its page/byte ceiling (NULL otherwise): an updated run
+-- past the ceiling may keep a stale friction_run_log entry, so fix verification waits for a complete sweep.
+ALTER TABLE friction_sweeps ADD COLUMN listing_truncated INTEGER;

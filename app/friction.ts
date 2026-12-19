@@ -1525,8 +1525,8 @@ async function collectFrictionOnce(deps: CollectDeps): Promise<CollectResult> {
     t.exec(
       `INSERT INTO friction_sweeps (sweep_key, window_start, window_end, status, runs_swept, signal_count,
          tool_error_count, permission_block_count, timeout_count, missing_generated_count, repeated_command_count,
-         failed_job_count, incident_count, escalation_count, self_reported_count, tokens_total, digest, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         failed_job_count, incident_count, escalation_count, self_reported_count, tokens_total, digest, created_at, updated_at, listing_truncated)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         sweepKey,
         windowStart,
@@ -1547,6 +1547,9 @@ async function collectFrictionOnce(deps: CollectDeps): Promise<CollectResult> {
         digest || null,
         at,
         at,
+        // An incomplete listing (page/byte ceiling) may hide an UPDATED run whose earlier run-log
+        // entry was not revoked: withhold clean-run verification until a complete sweep (#1382 review).
+        listed.truncated ? 1 : null,
       ],
     );
     return false;
@@ -1723,7 +1726,9 @@ export async function addOutage(data: DataLayer, input: { start: unknown; end: u
   if (end < start) return "`end` must not be before `start`";
   if (reason === "") return "`reason` is required";
   const at = now.toISOString();
-  await data.open().exec("INSERT INTO friction_outages (start_at, end_at, reason, created_at) VALUES (?, ?, ?, ?)", [start, end, reason, at]);
+  // Queued via syncTx: an unqueued write on the shared connection could join another handler's
+  // suspended transaction and be undone by its rollback after this API already reported success.
+  await syncTx(data.source().db, (t) => t.exec("INSERT INTO friction_outages (start_at, end_at, reason, created_at) VALUES (?, ?, ?, ?)", [start, end, reason, at]));
   const row = data.source().db.all<FrictionOutage>("SELECT * FROM friction_outages WHERE start_at = ? AND end_at = ? AND created_at = ? ORDER BY id DESC LIMIT 1", [start, end, at])[0];
   return row ?? "outage not stored";
 }
@@ -1833,10 +1838,13 @@ export async function markFixed(
     return `issue #${issue} has no recorded signal coverage (filed before coverage tracking, or not a friction-filed issue); it cannot be fix-checked`;
   }
   const at = now.toISOString();
-  await data.open().exec(
+  // Queued via syncTx (see addOutage): never joins another handler's open transaction.
+  await syncTx(data.source().db, (t) =>
+    t.exec(
     `INSERT INTO friction_fixes (repo, issue_number, version, deployed_at, status, checked_at, created_at) VALUES (?, ?, ?, ?, 'pending', NULL, ?)
      ON CONFLICT(repo, issue_number) DO UPDATE SET version = excluded.version, deployed_at = excluded.deployed_at, status = 'pending', checked_at = NULL`,
     [input.repo, issue, version, deployedAt, at],
+    ),
   );
   return fixFor(data, input.repo, issue) ?? "fix not stored";
 }
@@ -1885,9 +1893,9 @@ export async function checkFixes(deps: FixCheckDeps): Promise<FixCheckResult> {
     return !!cur && cur.version === fix.version && cur.deployed_at === fix.deployed_at && cur.status === fix.status;
   };
   const write = async (fix: FrictionFix, status: string): Promise<boolean> => {
-    const r = await data
-      .open()
-      .exec("UPDATE friction_fixes SET status = ?, checked_at = ? WHERE repo = ? AND issue_number = ? AND version = ? AND deployed_at = ? AND status = ?", [
+    // Queued via syncTx (see addOutage) so the status write commits on its own.
+    const r = await syncTx(db, (t) =>
+      t.exec("UPDATE friction_fixes SET status = ?, checked_at = ? WHERE repo = ? AND issue_number = ? AND version = ? AND deployed_at = ? AND status = ?", [
         status,
         at,
         repo,
@@ -1895,9 +1903,12 @@ export async function checkFixes(deps: FixCheckDeps): Promise<FixCheckResult> {
         fix.version,
         fix.deployed_at,
         fix.status,
-      ]);
+      ]),
+    );
     return r.changed === 1;
   };
+  const latestListingTruncated = (): boolean =>
+    db.all<{ t: number | null }>("SELECT listing_truncated AS t FROM friction_sweeps WHERE status <> 'skipped' ORDER BY window_end DESC, created_at DESC LIMIT 1")[0]?.t === 1;
   type Verdict = { kind: "pending" } | { kind: "regressed"; hits: { occurred_at: string; run_url: string | null; run_key: string }[] } | { kind: "verified"; swept: number };
   // Eligibility is re-derived from the DB on every call — before notifying AND again right before the
   // state change — never cached from a first read (a signal landing mid-check flips the verdict).
@@ -1914,6 +1925,10 @@ export async function checkFixes(deps: FixCheckDeps): Promise<FixCheckResult> {
     if (hits.length > 0) return { kind: "regressed", hits };
     // A verified fix is still watched for regressions, but never re-verified.
     if (fix.status === "verified") return { kind: "pending" };
+    // The latest sweep's agent-instance listing hit its ceiling: a run updated past it may still hold
+    // a stale run-log entry, so clean-run verification waits for a complete listing (regressions above
+    // are still judged).
+    if (latestListingTruncated()) return { kind: "pending" };
     // Count DISTINCT agent runs that STARTED after the deploy: a re-read of one ongoing run must not
     // consume the verification budget, and a run started before the deploy (even if first swept
     // after it) ran the old code, so it never vouches for the fix. An unknown start never counts.
@@ -1941,16 +1956,16 @@ export async function checkFixes(deps: FixCheckDeps): Promise<FixCheckResult> {
     if (!current(fix)) return false;
     if (existing) await deps.github.updateComment(repo, existing.id, marked);
     else await deps.github.comment(repo, fix.issue_number, marked);
-    await data
-      .open()
-      .exec("INSERT OR IGNORE INTO friction_fix_notifications (repo, issue_number, version, deployed_at, event, notified_at) VALUES (?, ?, ?, ?, ?, ?)", [
+    await syncTx(db, (t) =>
+      t.exec("INSERT OR IGNORE INTO friction_fix_notifications (repo, issue_number, version, deployed_at, event, notified_at) VALUES (?, ?, ?, ?, ?, ?)", [
         repo,
         fix.issue_number,
         fix.version,
         fix.deployed_at,
         event,
         at,
-      ]);
+      ]),
+    );
     return true;
   };
   const checkOne = async (fix: FrictionFix): Promise<void> => {
