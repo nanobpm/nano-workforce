@@ -30,6 +30,7 @@ import { checkBaseTarget, classifyBaseGuard } from "../../app/baseGuard.ts";
 import { loadStewardGrants } from "../../app/closerLookSteward.ts";
 import { type HeadReader, makeDefaultReadHead } from "../../app/currentHead.ts";
 import { findPostedCommand, parseRetryAt, postEnqueueCommentWithRetry, retryAtToken } from "../../app/enqueueComment.ts";
+import { redact } from "../../app/friction.ts";
 import {
   classifyPrLiveness,
   confirmMergedOnGitHub,
@@ -160,6 +161,50 @@ export const HOLD_READ_BUDGET_MS = 30_000;
  * that overrun fail closed (re-park / retry). */
 export const LOCK_IO_BUDGET_MS = 60_000;
 
+/** Retry bounds for the land-time review-backstop reads (issue #1505): a transient GitHub/gh failure is
+ * retried with exponential backoff INSIDE the job before the backstop fails closed and escalates. */
+export const BACKSTOP_READ_RETRY = { maxAttempts: 3, baseDelayMs: 2_000, maxDelayMs: 10_000, attemptBudgetMs: HOLD_READ_BUDGET_MS };
+
+/** Why one backstop read attempt yielded nothing usable (issue #1505) — logged, never swallowed. */
+function backstopReadFailure<T>(value: T | null, isUsable: (v: T | null) => boolean): string | null {
+  return isUsable(value) ? null : value === null || value === undefined ? "read returned null" : "read returned an empty value";
+}
+
+/**
+ * Read a backstop input with bounded retries (issue #1505). Each attempt is raced against a deadline;
+ * a throw, timeout, null or unusable value is LOGGED (redacted) and retried with backoff. Resolves the
+ * first usable value, or `null` once every attempt failed (the caller then fails CLOSED, issue #927).
+ */
+export async function readBackstopWithRetry<T>(
+  label: string,
+  read: (signal: AbortSignal) => Promise<T | null>,
+  isUsable: (v: T | null) => boolean,
+  log: (msg: string) => void,
+  opts: { maxAttempts?: number; baseDelayMs?: number; maxDelayMs?: number; attemptBudgetMs?: number; sleep?: (ms: number) => Promise<void> } = {},
+): Promise<T | null> {
+  const maxAttempts = Math.max(1, opts.maxAttempts ?? BACKSTOP_READ_RETRY.maxAttempts);
+  const base = opts.baseDelayMs ?? BACKSTOP_READ_RETRY.baseDelayMs;
+  const cap = opts.maxDelayMs ?? BACKSTOP_READ_RETRY.maxDelayMs;
+  const budget = opts.attemptBudgetMs ?? BACKSTOP_READ_RETRY.attemptBudgetMs;
+  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    let reason: string | null;
+    try {
+      const r = await withinDeadline(read, budget);
+      if (!r.done) reason = `timed out after ${budget} ms`;
+      else {
+        reason = backstopReadFailure(r.value, isUsable);
+        if (reason === null) return r.value;
+      }
+    } catch (err) {
+      reason = `threw: ${err instanceof Error ? `${err.name}: ${err.message}` : String(err)}`;
+    }
+    log(redact(`${label} attempt ${attempt}/${maxAttempts} failed — ${reason}`));
+    if (attempt < maxAttempts) await sleep(Math.min(cap, base * 2 ** (attempt - 1)));
+  }
+  return null;
+}
+
 export function makeHandler(deps: {
   readReview: MergeReviewReader;
   readHeadSha: HeadReader;
@@ -186,6 +231,8 @@ export function makeHandler(deps: {
   };
   /** Retry bounds for posting the enqueue comment (issue #1239); tests shrink them. */
   enqueueRetry?: { maxAttempts?: number; baseDelayMs?: number; maxDelayMs?: number; sleep?: (ms: number) => Promise<void>; now?: () => number };
+  /** Retry bounds for the review-backstop reads (issue #1505); tests shrink them. */
+  backstopRetry?: { maxAttempts?: number; baseDelayMs?: number; maxDelayMs?: number; attemptBudgetMs?: number; sleep?: (ms: number) => Promise<void> };
   /** Deadline for each GitHub call inside the dependency lock (default {@link LOCK_IO_BUDGET_MS}). */
   lockIoBudgetMs?: number;
   /** Merge-protocol loader (tests stub a hung read); defaults to {@link loadMergeProtocolChecked}.
@@ -334,9 +381,18 @@ export function makeHandler(deps: {
   // at land time. Runs AFTER the merged/closed short-circuits (an already-terminal PR needs no
   // verdict) and BEFORE any land protocol (the `@mergifyio queue` comment is itself the landing
   // for a queue repo). Fails CLOSED on an UNREADABLE review/head too (issue #927).
+  const backstopLog = (msg: string) => app.log("warn", `merge: ${msg}`, { prKey });
   const [backstopReview, backstopHead] = await Promise.all([
-    readReview(repo, prNumber).catch(() => null),
-    readHeadSha(repo, prNumber).catch(() => null),
+    // Issue #1505: a transient read failure is retried with backoff and every failure is LOGGED with its
+    // real cause (timeout / gh error / parse / empty head) before the backstop fails closed below.
+    readBackstopWithRetry(`review-backstop ${prKey} review read`, () => readReview(repo, prNumber), (v) => v != null, backstopLog, deps.backstopRetry),
+    readBackstopWithRetry(
+      `review-backstop ${prKey} head read`,
+      (signal) => readHeadSha(repo, prNumber, undefined, { signal }),
+      (v) => typeof v === "string" && v.trim() !== "",
+      backstopLog,
+      deps.backstopRetry,
+    ),
   ]);
   // FAIL CLOSED (issue #927): a gate whose job is "never land unreviewed" must not land on an
   // UNVERIFIABLE read. nano-bpm#1467 merged 49 s before its first Copilot review because a `null`
