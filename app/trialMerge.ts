@@ -160,3 +160,50 @@ export async function resolveTrialMergeAttention(
   }
   return resolved;
 }
+
+/** One CI job observed on a PR's own `pull_request` runs (which GitHub executes on the PR's TEST
+ *  MERGE ref — the head merged with its base at trigger time). */
+export interface PrRunJob {
+  name: string;
+  /** `completed` once finished; anything else is still running. */
+  status: string | null;
+  conclusion: string | null;
+  /** When the owning workflow run was created (ISO). */
+  runCreatedAt: string;
+}
+
+/** Pure (issue #1474): the trial-merge result of a PR's head merged with the CURRENT base ALONE,
+ *  for the merge-group-eviction disambiguation (`EvictionPorts.trialMergeAlone`). The evidence is the
+ *  PR's own `pull_request` CI, which runs on GitHub's test merge of head ⊕ base — so a run created
+ *  after the base tip was committed exercised exactly "this PR alone with the current base", with no
+ *  batch-mate in the tree.
+ *   • `merge-conflict` — GitHub reports the PR unmergeable with its base.
+ *   • `suite-failed`   — a named check failed (or timed out) on a run fresher than the base tip.
+ *   • `clean`          — every named check passed on such a fresh run.
+ *   • null             — no verdict: unknown base tip, no checks, a check without a fresh completed
+ *                        run (stale evidence never decides — the eviction stays counted).
+ *  The latest fresh run per check name wins. */
+export function trialMergeFromPrRuns(input: {
+  checks: readonly string[];
+  mergeable: boolean | null;
+  baseTipAt: string | null;
+  jobs: readonly PrRunJob[];
+}): TrialMergeResult | null {
+  if (input.mergeable === false) return "merge-conflict";
+  const tipMs = Date.parse(input.baseTipAt ?? "");
+  if (!Number.isFinite(tipMs) || input.checks.length === 0) return null;
+  let failed = false;
+  for (const check of new Set(input.checks)) {
+    let latest: PrRunJob | null = null;
+    for (const j of input.jobs) {
+      if (j.name !== check) continue;
+      const at = Date.parse(j.runCreatedAt);
+      if (!Number.isFinite(at) || at < tipMs) continue;
+      if (latest === null || at > Date.parse(latest.runCreatedAt)) latest = j;
+    }
+    if (latest === null || latest.status !== "completed") return null;
+    if (latest.conclusion === "failure" || latest.conclusion === "timed_out") failed = true;
+    else if (latest.conclusion !== "success") return null;
+  }
+  return failed ? "suite-failed" : "clean";
+}

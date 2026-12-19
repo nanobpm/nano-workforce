@@ -98,6 +98,7 @@ import {
   fetchPrReviews,
   fetchPrState,
   fetchReviewThreads,
+  fetchTrialMergeAlone,
   githubRest,
   hasCopilotWorkStarted,
   hasPendingCopilotReviewer,
@@ -5991,8 +5992,29 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
       // still open, so the only remaining reason to leave `wait-landed` is a live queue DROP — a merge
       // CONFLICT (`DIRTY`) or a ground-truth `mergeQueueEntry === false`. `queuedVerdict` is the
       // canonical classifier for both.
-      if (queuedVerdict(st) === "evicted") {
-        let reason = st.mergeStateStatus === "DIRTY" ? "conflict" : "dropped from queue";
+      let verdict = queuedVerdict(st);
+      let overdueNoEntry = false;
+      if (verdict === "waiting" && st.mergeQueueEntry !== true) {
+        // Issue #1474: never `queued` without a confirmed queue entry beyond a bounded window.
+        const since = outstandingQueueEntry(await data.table("merges", "id").find({ pr_key: prKey }))?.since ?? null;
+        if (queuedWithoutEntryOverdue(st, since, "gh-merge", Date.now())) {
+          const protocol = await loadMergeProtocolChecked(repo, token).catch(() => null);
+          if (queuedWithoutEntryOverdue(st, since, protocol?.land.method ?? null, Date.now())) {
+            verdict = "evicted";
+            overdueNoEntry = true;
+          }
+        }
+      }
+      if (verdict === "evicted") {
+        // Publish only into an OPEN `merge-evicted` subscription (#1137 review): a publish before the
+        // token reaches `wait-landed` is dropped and would strand the row at unscanned `merging`.
+        // Unknown/closed → stay `queued` and retry next pass.
+        if (rest) {
+          const owner = pr.process_key != null ? String(pr.process_key) : "";
+          if (owner === "") continue;
+          if ((await messageSubscriptionOpen(rest.base, rest.headers, owner, "merge-evicted", prKey)) !== true) continue;
+        }
+        let reason = st.mergeStateStatus === "DIRTY" ? "conflict" : overdueNoEntry ? "no merge-queue entry past the bounded window" : "dropped from queue";
         // Issue #1391: a non-conflicting drop may be a merge-GROUP failure. Classify it (innocent
         // batch-mate / transient / deterministic skew / cycle cap) into the audit ledger BEFORE the
         // re-arm, so the waiting_merge pass routes a skew to a fix round instead of re-enqueueing.
@@ -6044,6 +6066,8 @@ export async function classifyMergeGroupEviction(data: DataLayer, pr: { repo: st
       readRows: () => merges.find({ pr_key: prKey }),
       fetchFailures: (s) => fetchMergeGroupFailures(repo, number, s, token),
       prFiles: () => fetchPrFiles(repo, number, token, 30_000),
+      // Issue #1474: the live trial-merge runner — this PR's head merged with the current base alone.
+      trialMergeAlone: (checks) => fetchTrialMergeAlone(repo, number, checks, token),
       otherPrFiles: async () => {
         const out: string[][] = [];
         for (const status of ["queued", "merging", "waiting_merge"]) {
@@ -6081,6 +6105,28 @@ export async function classifyMergeGroupEviction(data: DataLayer, pr: { repo: st
  *     `false` when the queue definitively dropped it; `null` (unprobed / token GraphQL error / a
  *     Mergify/plain repo with no native queue) leaves the #556 `landedWaitTimeout` backstop to
  *     handle a genuinely-never-lands wedge, so we never falsely evict there. */
+/** Issue #1474: how long a `queued` PR may go without a CONFIRMED native merge-queue entry
+ *  (`mergeQueueEntry !== true`) on a repo that does not land through Mergify before the queued pass
+ *  treats it as evicted and re-arms it. Bounds the "queued but not actually in any queue" status. */
+export const QUEUED_WITHOUT_ENTRY_WINDOW_MS = 20 * 60_000;
+
+/** Pure (issue #1474): a `queued` PR that is still "waiting" by {@link queuedVerdict} but has had no
+ *  confirmed merge-queue entry for longer than {@link QUEUED_WITHOUT_ENTRY_WINDOW_MS} since its last
+ *  enqueue attempt (`since`). A Mergify-landed repo has no native queue (its entry is never probed),
+ *  so it is exempt — its own `landedWaitTimeout` backstop applies. */
+export function queuedWithoutEntryOverdue(
+  st: Pick<PrState, "merged" | "mergeQueueEntry">,
+  since: string | null | undefined,
+  landMethod: string | null,
+  nowMs: number,
+  windowMs: number = QUEUED_WITHOUT_ENTRY_WINDOW_MS,
+): boolean {
+  if (st.merged || st.mergeQueueEntry === true) return false;
+  if (landMethod === null || landMethod === "mergify-queue") return false;
+  const sinceMs = Date.parse(since ?? "");
+  return Number.isFinite(sinceMs) && nowMs - sinceMs > windowMs;
+}
+
 export function queuedVerdict(st: PrState): "landed" | "evicted" | "waiting" {
   if (st.merged) return "landed";
   // A live conflict is an eviction (works in token mode, where `mergeQueueEntry` is unprobed).

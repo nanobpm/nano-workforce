@@ -10,7 +10,7 @@
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import type { PrState } from "./github.ts";
-import { queuedVerdict } from "./service.ts";
+import { QUEUED_WITHOUT_ENTRY_WINDOW_MS, queuedVerdict, queuedWithoutEntryOverdue } from "./service.ts";
 
 function st(over: Partial<PrState>): PrState {
   return {
@@ -74,4 +74,19 @@ test("#702: indeterminate membership (mergeQueueEntry=null, e.g. Mergify/token G
   }
   // …but a real conflict still evicts regardless of an unprobed membership (token-mode path).
   assertEquals(queuedVerdict(st({ merged: false, mergeStateStatus: "DIRTY", mergeQueueEntry: null })), "evicted");
+});
+
+test("queuedWithoutEntryOverdue: a queued PR with no confirmed queue entry is bounded (#1474)", () => {
+  const now = Date.parse("2026-12-18T12:00:00Z");
+  const old = new Date(now - QUEUED_WITHOUT_ENTRY_WINDOW_MS - 1).toISOString();
+  const fresh = new Date(now - 60_000).toISOString();
+  assertEquals(queuedWithoutEntryOverdue({ merged: false, mergeQueueEntry: null }, old, "gh-merge", now), true);
+  assertEquals(queuedWithoutEntryOverdue({ merged: false, mergeQueueEntry: false }, old, "gh-merge", now), true);
+  assertEquals(queuedWithoutEntryOverdue({ merged: false, mergeQueueEntry: null }, fresh, "gh-merge", now), false);
+  assertEquals(queuedWithoutEntryOverdue({ merged: false, mergeQueueEntry: true }, old, "gh-merge", now), false);
+  assertEquals(queuedWithoutEntryOverdue({ merged: true, mergeQueueEntry: null }, old, "gh-merge", now), false);
+  // Mergify has no native queue entry to observe; an unknown protocol never evicts.
+  assertEquals(queuedWithoutEntryOverdue({ merged: false, mergeQueueEntry: null }, old, "mergify-queue", now), false);
+  assertEquals(queuedWithoutEntryOverdue({ merged: false, mergeQueueEntry: null }, old, null, now), false);
+  assertEquals(queuedWithoutEntryOverdue({ merged: false, mergeQueueEntry: null }, null, "gh-merge", now), false);
 });

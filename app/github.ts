@@ -27,6 +27,7 @@ import type { MergeProtocol } from "./mergeProtocol.ts";
 import { parsePr } from "./prParse.ts";
 import { fetchPrSnapshot, type GraphqlPost, type PrRef, type PrSnapshot, PrSnapshotStore, type RefreshStats, refreshPrSnapshots } from "./prSnapshot.ts";
 import { normalizePrTitle } from "./prTitle.ts";
+import { type PrRunJob, type TrialMergeResult, trialMergeFromPrRuns } from "./trialMerge.ts";
 
 /** A GitHub pull-request review, narrowed to the fields the poller needs. */
 export interface GhReview {
@@ -4634,6 +4635,57 @@ export async function fetchMergeGroupFailures(
     }
   }
   return { failures, group };
+}
+
+/** Issue #1474: the live trial-merge runner behind `EvictionPorts.trialMergeAlone` — reads this PR's
+ * own `pull_request` CI (GitHub's test merge of head ⊕ base) and decides via the pure
+ * {@link trialMergeFromPrRuns} whether `checks` pass on the head merged with the CURRENT base alone.
+ * Null when unreadable or when no run fresher than the base tip exists (no verdict). */
+export async function fetchTrialMergeAlone(
+  repo: string,
+  prNumber: number | string,
+  checks: readonly string[],
+  token: string,
+): Promise<TrialMergeResult | null> {
+  const get = async (path: string): Promise<unknown> => {
+    let text: string | null;
+    if (await useGh()) text = await runGh(["api", path], { site: "github.trial-merge-alone", timeoutMs: 30_000 });
+    else {
+      if (!token) return null;
+      const r = await githubFetch(`https://api.github.com/${path}`, {
+        site: "github.trial-merge-alone",
+        headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
+        signal: AbortSignal.timeout(30_000),
+      });
+      if (!r.ok) throw await githubHttpErrorFrom(r);
+      text = await r.text();
+    }
+    return text === null ? null : JSON.parse(text);
+  };
+  const rec = (v: unknown): Record<string, unknown> => (typeof v === "object" && v !== null ? Object.fromEntries(Object.entries(v)) : {});
+  const str = (v: unknown): string | null => (typeof v === "string" ? v : null);
+  const pr = rec(await get(`repos/${repo}/pulls/${prNumber}`));
+  const headSha = str(rec(pr.head).sha);
+  const baseRef = str(rec(pr.base).ref);
+  if (headSha === null || baseRef === null) return null;
+  const mergeable = typeof pr.mergeable === "boolean" ? pr.mergeable : null;
+  const tip = rec(await get(`repos/${repo}/commits/${encodeURIComponent(baseRef)}`));
+  const baseTipAt = str(rec(rec(tip.commit).committer).date);
+  const runsBody = rec(await get(`repos/${repo}/actions/runs?event=pull_request&head_sha=${headSha}&per_page=100`));
+  const runs = Array.isArray(runsBody.workflow_runs) ? runsBody.workflow_runs.map(rec) : [];
+  const tipMs = Date.parse(baseTipAt ?? "");
+  const jobs: PrRunJob[] = [];
+  for (const run of runs) {
+    const createdAt = str(run.created_at);
+    // Only a run fresher than the base tip can be evidence; skip reading the others' jobs.
+    if (createdAt === null || !(Date.parse(createdAt) >= tipMs)) continue;
+    const body = rec(await get(`repos/${repo}/actions/runs/${String(run.id)}/jobs?per_page=100`));
+    for (const j of Array.isArray(body.jobs) ? body.jobs.map(rec) : []) {
+      const name = str(j.name);
+      if (name !== null) jobs.push({ name, status: str(j.status), conclusion: str(j.conclusion), runCreatedAt: createdAt });
+    }
+  }
+  return trialMergeFromPrRuns({ checks, mergeable, baseTipAt, jobs });
 }
 
 /** Pure: the error-bearing tail of a job log (timestamps stripped), at most `max` lines. Each
