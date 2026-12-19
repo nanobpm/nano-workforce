@@ -892,6 +892,20 @@ test("a cancelled run PR is never reopened (healNwfClosedPr, PR #1307 review)", 
   }
 });
 
+test("healNwfClosedPr: the reopen gets an ownership check that flips once the run is cancelled (PR #1307 review)", async () => {
+  const { data, row } = memData(prRow({ nwf_closed_at: "2026-12-14T09:37:52Z" }));
+  let before: boolean | undefined;
+  let after: boolean | undefined;
+  const r = await healNwfClosedPr(data, "o/r#1", "o/r", 1, async (_r, _n, deps) => {
+    before = await deps?.stillWanted?.();
+    Object.assign(row(), { status: "cancelled" }); // cancel lands during the reopen's backoff
+    after = await deps?.stillWanted?.();
+    return false;
+  }, CLOSED_LIVE);
+  assertEquals([before, after, r], [true, false, "run-terminal"]);
+  assertEquals(row().nwf_closed_at, null);
+});
+
 test("a merged PR is classified as merged (healNwfClosedPr, PR #1307 review)", async () => {
   const { data, row } = memData(prRow({ nwf_closed_at: "2026-12-14T09:37:52Z" }));
   let reopened = false;

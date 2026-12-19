@@ -180,6 +180,29 @@ test("reopenPullRequest: a reported success is NOT trusted when GitHub still rea
   assert.equal(await reopenPullRequest("o/r", 7, deps), false);
 });
 
+// PR #1307 review: the run is cancelled during the backoff after a failed first reopen → no 2nd reopen.
+test("reopenPullRequest: a cancel during backoff stops the retry (no second reopen)", async () => {
+  const f = fakeGitHub({ close: ["apply"], reopen: ["fail", "apply"] });
+  await f.deps.run?.(["pr", "close", "7", "--repo", "o/r"]);
+  let cancelled = false;
+  const deps: FreshHeadRunDeps = {
+    ...f.deps,
+    sleep: async () => {
+      cancelled = true;
+    },
+    stillWanted: async () => !cancelled,
+  };
+  assert.equal(await reopenPullRequest("o/r", 7, deps), false);
+  assert.equal(f.calls.filter((c) => c === "reopen").length, 1);
+});
+
+test("reopenPullRequest: an unreadable ownership check fails closed (no reopen)", async () => {
+  const f = fakeGitHub();
+  const deps: FreshHeadRunDeps = { ...f.deps, stillWanted: async () => Promise.reject(new Error("db")) };
+  assert.equal(await reopenPullRequest("o/r", 7, deps), false);
+  assert.equal(f.calls.includes("reopen"), false);
+});
+
 // PR #1307 review: an ancillary workflow started by the reopen must not count as the required run.
 test("reopen nudge: injected required-run count unchanged (only ancillary runs started) → toggle fallback", async () => {
   const f = fakeGitHub({ runsAfterReopen: 1 }); // raw workflow-run count WOULD grow

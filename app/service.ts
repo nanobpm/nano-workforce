@@ -85,6 +85,7 @@ import {
   enqueueViaComment,
   ensureFreshHeadRun,
   ensurePromotionPr,
+  type FreshHeadRunDeps,
   type FreshHeadRunOutcome,
   fetchBranchHead,
   fetchDefaultBranch,
@@ -4152,7 +4153,7 @@ export async function healNwfClosedPr(
   prKey: string,
   repo: string,
   number: number | string,
-  reopen: (repo: string, number: number | string) => Promise<boolean> = reopenPullRequest,
+  reopen: (repo: string, number: number | string, deps?: FreshHeadRunDeps) => Promise<boolean> = reopenPullRequest,
   opts: { readLiveness?: () => Promise<ReturnType<typeof classifyPrLiveness>>; probeTimeoutMs?: number } = {},
 ): Promise<"not-ours" | "reopened" | "still-closed" | "run-terminal" | "merged"> {
   const row = await prs(data).get(prKey);
@@ -4197,7 +4198,11 @@ export async function healNwfClosedPr(
   // this reopen started), or a restart before that nudge finishes strands an unmarked closed PR.
   if (await runTerminal()) return "run-terminal";
   const observation = beginNwfCloseObservation(prKey);
-  if (!(await reopen(repo, number).catch(() => false))) {
+  // PR #1307 review: the reopen's retry loop re-checks run ownership before EVERY attempt (incl. after
+  // backoff); an unreadable check rejects -> the helper fails closed (no reopen).
+  const stillWanted = async () => !(await runTerminal());
+  if (!(await reopen(repo, number, { stillWanted }).catch(() => false))) {
+    if (await runTerminal()) return "run-terminal";
     if (await mergedNow()) {
       await prs(data).update(prKey, { nwf_closed_at: null, updated_at: now() });
       return "merged";

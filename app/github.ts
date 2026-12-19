@@ -3581,7 +3581,14 @@ async function reopenPullRequestUnfenced(repo: string, number: number | string, 
   const sleep = deps.sleep ?? defaultSleep;
   const delays = deps.delays ?? REOPEN_RETRY_DELAYS_MS;
   const n = String(number);
+  // PR #1307 review: re-check the owning run before EVERY reopen attempt (after each backoff too), so a
+  // cancel landing mid-retry never reopens its PR. A rejected check fails closed (no reopen).
+  const wanted = async () => (deps.stillWanted ? await deps.stillWanted().catch(() => false) : true);
   for (let attempt = 0; ; attempt++) {
+    if (!(await wanted())) {
+      console.log(`[github] reopen ${repo}#${n} skipped: owning run no longer wanted`);
+      return false;
+    }
     let msg = "";
     try {
       await run(["pr", "reopen", n, "--repo", repo]);
@@ -3758,7 +3765,9 @@ async function ensureFreshHeadRunUnfenced(
     }
   }
   if (action === "toggle") return toggleDraft(run, repo, n, deps);
-  const reopenDeps = { ...deps, run, gh: async () => true };
+  // nwf's OWN close must always be undone: the reopen after it is not gated on stillWanted (a cancel
+  // landing between close and reopen must not strand a PR nwf itself closed).
+  const reopenDeps = { ...deps, run, gh: async () => true, stillWanted: undefined };
   const sha = deps.headSha ?? null;
   const count = (h: string) => (deps.countHeadRuns ? deps.countHeadRuns(h).catch(() => null) : countHeadRuns(run, repo, h));
   const baseline = sha ? await count(sha) : null;
