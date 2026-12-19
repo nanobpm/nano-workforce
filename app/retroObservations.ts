@@ -4,6 +4,9 @@
 // app `kind`, and every observation is stamped `origin: "agent-retro"` so the plane treats it as an
 // unmeasured prior, never measured evidence. Additive and absent-safe: absent / malformed input
 // yields no observations and the retro records exactly as before.
+//
+// Registered as the `ProcessObservation` type contract in app/contracts.ts (issue #1485): reuse this
+// shape and `PROCESS_ROLES` rather than declaring a synonym.
 import type { DataLayer } from "@nanobpm/urban";
 import { isUniqueViolation } from "./blackboard.ts";
 
