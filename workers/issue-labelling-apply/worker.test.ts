@@ -7,7 +7,7 @@ import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
-import { bootTestApp } from "@nanobpm/urban-testkit";
+import { bootPreMigrated } from "#test-boot";
 import { issueLabellingDecisions } from "../../app/issueLabelling.ts";
 import handler from "./worker.ts";
 
@@ -39,7 +39,7 @@ type Out = { appliedCount: number; escalatedCount: number; rejectedCount: number
 
 async function withApp(gh: Gh, fn: (run: (vars: Record<string, unknown>) => Promise<Out>, data: DataLayer) => Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "nwf-triage-apply-"));
-  const app = await bootTestApp(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
+  const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
   const prev = { mode: process.env.NANO_PR_GITHUB_TRANSPORT, token: process.env.GITHUB_TOKEN, fetch: globalThis.fetch };
   process.env.NANO_PR_GITHUB_TRANSPORT = "token";
   process.env.GITHUB_TOKEN = "tok";

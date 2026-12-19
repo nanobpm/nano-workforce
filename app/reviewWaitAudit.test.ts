@@ -7,7 +7,7 @@ import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import type { DataLayer, GatewayDataSource } from "@nanobpm/urban";
-import { bootTestApp } from "@nanobpm/urban-testkit";
+import { bootPreMigrated } from "#test-boot";
 import handler from "../workers/answer-escalation/worker.ts";
 import { reviewWaitReason } from "./reviewWait.ts";
 import { endOpenMergeAuditWait } from "./reviewWaitAudit.ts";
@@ -17,7 +17,7 @@ const PR = "o/r#1";
 
 async function withData(fn: (data: DataLayer) => Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "nwf-rwa-"));
-  const app = await bootTestApp(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
+  const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
   try {
     const ts = new Date().toISOString();
     await app.db.table("pull_requests", "pr_key").insert({

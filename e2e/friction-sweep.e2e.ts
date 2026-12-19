@@ -16,7 +16,8 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
+import { type TestApp } from "@nanobpm/urban-testkit";
+import { bootPreMigrated } from "#test-boot";
 
 // The analyst's SLA boundary reads `agentSlaTimeout`, resolved from env when the app modules load —
 // widen it BEFORE importing them so the overlap below (an analyst still running when the next 12h
@@ -106,7 +107,7 @@ describe("friction sweep (engine-level)", () => {
       }
       return new Response("not found", { status: 404 });
     };
-    app = await bootTestApp(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(DB_DIR, "app.db")}` } });
+    app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(DB_DIR, "app.db")}` } });
   });
 
   after(async () => {

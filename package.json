@@ -7,6 +7,7 @@
   "imports": {
     "#test-assert": "./test/assert.ts",
     "#test-migrations": "./test/migrations.ts",
+    "#test-boot": "./test/bootApp.ts",
     "#test-open-tx": "./test/openTx.ts"
   },
   "engines": {
