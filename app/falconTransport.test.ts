@@ -138,6 +138,8 @@ function job(jobKey: string, type: string): Record<string, unknown> {
 interface StubOptions {
   /** Advertise Falcon on /v2/topology but refuse every WebSocket upgrade. */
   refuseUpgrade?: boolean;
+  /** Record Falcon job commands but withhold their `commandResult` until the test calls `ack()`. */
+  holdAcks?: boolean;
 }
 
 /** A stub Nano engine: REST (topology + job activation/commands) plus a Falcon WebSocket endpoint.
@@ -149,6 +151,7 @@ async function falconEngineStub(jobTypes: string[], opts: StubOptions = {}) {
   const restActivations: string[] = [];
   const subscribes: { conn: number; jobType: string }[] = [];
   const connections: StubSocket[] = [];
+  const heldAcks: { frame: Frame; conn: StubSocket }[] = [];
   let upgrades = 0;
 
   const take = (type: string): string | undefined => {
@@ -203,7 +206,8 @@ async function falconEngineStub(jobTypes: string[], opts: StubOptions = {}) {
         if (key) c.send({ type: "job", job: job(key, jobType) });
       } else if (f.type === "completeJob" || f.type === "failJob" || f.type === "throwError") {
         falconCommands.push(f);
-        c.send({ type: "commandResult", corr: f["corr"], status: 204 });
+        if (opts.holdAcks) heldAcks.push({ frame: f, conn: c });
+        else c.send({ type: "commandResult", corr: f["corr"], status: 204 });
       }
     });
     connections.push(conn);
@@ -221,6 +225,19 @@ async function falconEngineStub(jobTypes: string[], opts: StubOptions = {}) {
     connections,
     get upgrades() {
       return upgrades;
+    },
+    /** Send a reply for an arbitrary correlation id on the connection that carried `frame`. */
+    replyWithCorr(frame: Frame, corr: unknown) {
+      const held = heldAcks.find((h) => h.frame === frame);
+      assert(held !== undefined, "the command's ack is held");
+      held.conn.send({ type: "commandResult", corr, status: 204 });
+    },
+    /** Release the held ack of `frame` with its matching correlation id. */
+    ack(frame: Frame) {
+      const i = heldAcks.findIndex((h) => h.frame === frame);
+      assert(i >= 0, "the command's ack is held");
+      const [held] = heldAcks.splice(i, 1);
+      held?.conn.send({ type: "commandResult", corr: frame["corr"], status: 204 });
     },
     /** Make a job type available again (pushed on the next subscribe / activation). */
     offer(jobType: string, jobKey: string) {
@@ -241,6 +258,50 @@ async function until(what: string, cond: () => boolean, timeoutMs = 15_000): Pro
     await new Promise((r) => setTimeout(r, 20));
   }
 }
+
+type Settled = { state: "pending" | "resolved" | "rejected"; error?: unknown };
+
+/** Capture the promise of every job command (`complete` / `fail` / `error`) the adapter issues, by
+ *  wrapping the oca-js job handed to each worker's handler, so a test can observe the command's
+ *  settlement (resolved only once its matching `commandResult` is correlated). */
+function captureJobCommands(client: { createJobWorker: (...args: never[]) => unknown }): Map<string, Settled> {
+  const settled = new Map<string, Settled>();
+  const original = client.createJobWorker.bind(client) as (cfg: Record<string, unknown>) => unknown;
+  const wrapped = (cfg: Record<string, unknown>): unknown => {
+    const handler = cfg["jobHandler"] as (j: Record<string, unknown>) => unknown;
+    return original({
+      ...cfg,
+      jobHandler: (j: Record<string, unknown>) => {
+        for (const m of ["complete", "fail", "error"]) {
+          const fn = j[m];
+          if (typeof fn !== "function") continue;
+          const bound = fn.bind(j) as (...a: unknown[]) => Promise<unknown>;
+          j[m] = (...a: unknown[]) => {
+            const s: Settled = { state: "pending" };
+            settled.set(`${m}:${String(j["jobKey"])}`, s);
+            const p = bound(...a);
+            p.then(
+              () => {
+                s.state = "resolved";
+              },
+              (error: unknown) => {
+                s.state = "rejected";
+                s.error = error;
+              },
+            );
+            return p;
+          };
+        }
+        return handler(j);
+      },
+    });
+  };
+  Object.defineProperty(client, "createJobWorker", { value: wrapped, configurable: true, writable: true });
+  return settled;
+}
+
+/** Let any already-queued socket data and promise reactions run. */
+const settle = () => new Promise((r) => setTimeout(r, 100));
 
 async function versionTransport(): Promise<unknown> {
   const res = await getVersion(
@@ -263,8 +324,9 @@ async function versionTransport(): Promise<unknown> {
 
 test("Falcon: jobs are pushed over the socket and complete / fail / BPMN-error are acked as Falcon commands", async () => {
   resetWorkerTransportsForTest();
-  const stub = await falconEngineStub(["falcon-complete", "falcon-fail", "falcon-bpmn"]);
+  const stub = await falconEngineStub(["falcon-complete", "falcon-fail", "falcon-bpmn"], { holdAcks: true });
   const { client } = createAuthenticatedEngineClient({ restAddress: stub.rest, transport: "auto", env: {} });
+  const commands = captureJobCommands(client);
   trackWorkerTransports(client);
   const engine = await createNanoSdkEngineClient({ client });
   const logs: string[] = [];
@@ -289,6 +351,27 @@ test("Falcon: jobs are pushed over the socket and complete / fail / BPMN-error a
     assertEquals(byType["throwError"]?.["errorCode"], "E_MODELLED");
     assertEquals(byType["throwError"]?.["errorMessage"], "modelled outcome");
 
+    // Each command promise stays pending until ITS matching commandResult arrives: a reply carrying
+    // a different correlation id must not settle it, and the matching reply must resolve it.
+    const keyOf = { completeJob: "complete:9100", failJob: "fail:9101", throwError: "error:9102" } as const;
+    await settle();
+    for (const k of Object.values(keyOf)) assertEquals(commands.get(k)?.state, "pending", `${k} awaits its ack`);
+    const [firstCmd, ...rest] = stub.falconCommands;
+    assert(firstCmd !== undefined, "a command was sent");
+    stub.replyWithCorr(firstCmd, "no-such-correlation");
+    await settle();
+    for (const k of Object.values(keyOf)) assertEquals(commands.get(k)?.state, "pending", `${k} ignores a foreign ack`);
+    for (const f of [firstCmd, ...rest]) {
+      stub.ack(f);
+      const key = keyOf[f.type as keyof typeof keyOf];
+      await until(`${key} resolves on its ack`, () => commands.get(key)?.state !== "pending");
+      assertEquals(commands.get(key)?.state, "resolved", `${key} resolves successfully`);
+      for (const other of stub.falconCommands.filter((o) => o !== f && stub.falconCommands.indexOf(o) > stub.falconCommands.indexOf(f))) {
+        const ok = keyOf[other.type as keyof typeof keyOf];
+        assertEquals(commands.get(ok)?.state, "pending", `${ok} is not settled by another command's ack`);
+      }
+    }
+
     assertEquals(stub.restActivations, [], "no job was activated over REST");
     assertEquals(stub.restCommands, [], "no job command went over REST");
     assertEquals(selectedWorkerTransport(), "falcon");
@@ -305,14 +388,20 @@ test("Falcon: jobs are pushed over the socket and complete / fail / BPMN-error a
 
 test("Falcon: a dropped socket is reconnected, the subscription resumed, and jobs keep flowing", async () => {
   resetWorkerTransportsForTest();
-  const stub = await falconEngineStub(["falcon-reconnect"]);
+  const stub = await falconEngineStub(["falcon-reconnect"], { holdAcks: true });
   const { client } = createAuthenticatedEngineClient({ restAddress: stub.rest, transport: "auto", env: {} });
+  const commands = captureJobCommands(client);
   trackWorkerTransports(client);
   const engine = await createNanoSdkEngineClient({ client });
   try {
     await engine.registerWorker("falcon-reconnect", () => ({ seen: "after-reconnect" }));
     await until("the first job is completed over Falcon", () => stub.falconCommands.length >= 1);
     assertEquals(stub.falconCommands[0]?.["jobKey"], "9100");
+    await settle();
+    assertEquals(commands.get("complete:9100")?.state, "pending", "the first completion awaits its ack");
+    stub.ack(stub.falconCommands[0] as Frame);
+    await until("the first completion resolves", () => commands.get("complete:9100")?.state !== "pending");
+    assertEquals(commands.get("complete:9100")?.state, "resolved");
 
     // Network blip: drop the live socket, then offer a second job.
     const first = stub.connections[0];
@@ -324,6 +413,9 @@ test("Falcon: a dropped socket is reconnected, the subscription resumed, and job
     await until("the second job is completed over the new socket", () => stub.falconCommands.length >= 2);
     assertEquals(stub.falconCommands[1]?.["jobKey"], "9200");
     assertEquals(stub.falconCommands[1]?.["variables"], { seen: "after-reconnect" });
+    stub.ack(stub.falconCommands[1] as Frame);
+    await until("the second completion resolves", () => commands.get("complete:9200")?.state !== "pending");
+    assertEquals(commands.get("complete:9200")?.state, "resolved", "the ack on the new socket resolves it");
     assert(stub.upgrades >= 2, "the client opened a second WebSocket");
     assertEquals(stub.restActivations, [], "a reconnect does not fall back to REST");
     assertEquals(selectedWorkerTransport(), "falcon");
