@@ -41,6 +41,7 @@ import type {
   AgentInstance as WireAgentInstance,
   AgentInstanceList as WireAgentInstanceList,
 } from "../../nano-generated/api-io.d.ts";
+import { AGENT_HISTORY_COMMIT_STATUSES } from "../agentHistoryRead.ts";
 import { listEnvelope } from "../apiShape.ts";
 
 /**
@@ -310,7 +311,11 @@ export async function readAgentHistory(
     ...(query.role !== undefined ? { role: query.role } : {}),
     ...(query.loopIteration !== undefined ? { loopIteration: query.loopIteration } : {}),
     ...(present(query.elementInstanceKey) ? { elementInstanceKey: query.elementInstanceKey } : {}),
-    ...(present(query.historyItemKey) ? { historyItemKey: query.historyItemKey } : {}),
+    // An item-specific read covers every commit status: the engine's COMMITTED-only default would
+    // hide a linked PENDING/DISCARDED execution. Ordinary reads keep the default.
+    ...(present(query.historyItemKey)
+      ? { historyItemKey: query.historyItemKey, commitStatus: { $in: [...AGENT_HISTORY_COMMIT_STATUSES] } }
+      : {}),
   };
 
   // allSettled, not all: a rejection must not return (and so release a concurrency slot) while the

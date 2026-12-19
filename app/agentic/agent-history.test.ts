@@ -169,7 +169,11 @@ test("readAgentHistory sorts by loopIteration then key, enriches with the owning
 test("readAgentHistory forwards a historyItemKey selector so one item is reachable past the first page", async () => {
   const reader = new FakeReader([], [record({ historyItemKey: "h-9" })]);
   await readAgentHistory(reader, "ai-1", { historyItemKey: "h-9" });
-  assert.deepEqual(reader.historyFilter, { historyItemKey: "h-9" });
+  // Item-specific reads span every commit status, so a PENDING/DISCARDED linked item is reachable.
+  assert.deepEqual(reader.historyFilter, {
+    historyItemKey: "h-9",
+    commitStatus: { $in: ["PENDING", "DISCARDED", "COMMITTED"] },
+  });
   await readAgentHistory(reader, "ai-1", { historyItemKey: "" });
   assert.deepEqual(reader.historyFilter, {});
 });
