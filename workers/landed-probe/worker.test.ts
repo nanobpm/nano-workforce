@@ -148,6 +148,26 @@ test("an unexplained confirmed queue absence charges the shared recovery budget,
   assertEquals(charges.length, 1);
 });
 
+test("a failed recovery-budget charge never re-arms an unexplained absence (#1474 closer look)", async () => {
+  const budget = {
+    chargedByThisJob: async () => false,
+    exhausted: async () => false,
+    charge: async () => {
+      throw new Error("write failed");
+    },
+  };
+  const absent = fake({ ...base, mergeQueueEntry: false });
+  let verdict: string | null = null;
+  let threw = false;
+  try {
+    verdict = (await probe("a/b", 1, "", absent, noComments, 0, async () => null, budget)).landedVerdict;
+  } catch {
+    threw = true;
+  }
+  assertEquals(threw, true);
+  assertEquals(verdict, null);
+});
+
 test("a redelivered landed probe replays its own recorded recovery instead of escalating (#1474 review)", async () => {
   const rows: Record<string, unknown>[] = [
     { id: 1, pr_key: "a/b#1", outcome: NO_ENTRY_EVICTED_OUTCOME, detail: "[job 7] earlier" },

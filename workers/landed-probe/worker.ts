@@ -126,7 +126,7 @@ async function verdict(
       if (await budget.exhausted().catch(() => true)) {
         return { landedVerdict: "waiting", landedDetail: "absent from the merge queue with no failed merge group, and the recovery budget is exhausted" };
       }
-      await budget.charge("no merge-queue entry (landing timeout)").catch(() => undefined);
+      await budget.charge("no merge-queue entry (landing timeout)");
     }
   }
   if (v !== "waiting") return { landedVerdict: v, landedDetail: v };
