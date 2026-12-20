@@ -1,7 +1,7 @@
 // Issue #1699: the ONE idempotent assessment-acceptance action across the convergence and merge parks.
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { type AcceptAssessmentIo, type AssessmentTask, acceptAssessment } from "./assessmentAcceptance.ts";
+import { type AcceptAssessmentIo, type AssessmentTask, acceptAssessment, sameFullSha } from "./assessmentAcceptance.ts";
 import { assessmentQuestion } from "./humanAssessment.ts";
 import type { IssueComment } from "./issuePrLink.ts";
 
@@ -79,7 +79,7 @@ function io(w: World): AcceptAssessmentIo {
   };
 }
 
-const input = { userTaskKey: "9", prKey: PR, expectedHead: HEAD.slice(0, 7), rationale: "reviewed the parser change; safe", actor: "jwulf" };
+const input = { userTaskKey: "9", prKey: PR, expectedHead: HEAD, rationale: "reviewed the parser change; safe", actor: "jwulf" };
 
 describe("acceptAssessment (issue #1699)", () => {
   it("convergence park: posts ONLY the sha marker, keeps the rationale on the completion, resumes to the gate (no fix round)", async () => {
@@ -287,5 +287,40 @@ describe("acceptAssessment (issue #1699)", () => {
       assert.ok(!r.ok, label);
       assert.equal(r.status, 409, label);
     }
+  });
+
+  // Issue #1725: an abbreviated expectedHead is refused — heads compare exactly, never by prefix.
+  it("refuses an abbreviated expectedHead (full 40/64-char sha required), writes nothing", async () => {
+    for (const short of [HEAD.slice(0, 7), HEAD.slice(0, 12), HEAD.slice(0, 39)]) {
+      const w = world("wait-answer");
+      const r = await acceptAssessment(io(w), { ...input, expectedHead: short });
+      assert.ok(!r.ok, short);
+      assert.equal(r.status, 400, short);
+      assert.deepEqual(w.posts, [], "no marker for an abbreviated head");
+      assert.equal(w.completions.length, 0);
+    }
+  });
+
+  it("accepts an uppercase full expectedHead (case-insensitive exact match)", async () => {
+    const r = await acceptAssessment(io(world("wait-answer")), { ...input, expectedHead: HEAD.toUpperCase() });
+    assert.ok(r.ok);
+  });
+
+  it("re-reads the live head after the marker write and refuses on a push in between", async () => {
+    const w = world("wait-answer");
+    let reads = 0;
+    const r = await acceptAssessment({ ...io(w), prHead: async () => (++reads === 1 ? HEAD : OTHER) }, input);
+    assert.equal(reads, 2, "the head is read again (uncached) after the marker write");
+    assert.ok(!r.ok);
+    assert.equal(r.status, 409);
+    assert.equal(w.completions.length, 0, "the park is not resumed");
+  });
+
+  it("sameFullSha: exact full-sha equality only", () => {
+    assert.ok(sameFullSha(HEAD, HEAD.toUpperCase()));
+    assert.ok(!sameFullSha(HEAD, HEAD.slice(0, 7)));
+    assert.ok(!sameFullSha(HEAD.slice(0, 7), HEAD.slice(0, 7)));
+    assert.ok(!sameFullSha(HEAD, OTHER));
+    assert.ok(sameFullSha("a".repeat(64), "A".repeat(64)));
   });
 });
