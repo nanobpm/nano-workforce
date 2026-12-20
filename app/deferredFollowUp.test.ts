@@ -192,9 +192,39 @@ test("#1359 upsert corrects filed_at to an older GitHub createdAt, never to a ne
   recordDeferredFollowUp(sync, { ...row, filedAt: "2026-12-10T00:00:00Z" });
   recordDeferredFollowUp(sync, { ...row, filedAt: "2026-01-01T00:00:00Z" });
   const read = () => (db.prepare("SELECT filed_at FROM deferred_followups").get() as { filed_at: string }).filed_at;
-  assert.equal(read(), "2026-01-01T00:00:00Z");
+  assert.equal(read(), "2026-01-01T00:00:00.000Z");
   recordDeferredFollowUp(sync, { ...row, filedAt: "2026-12-15T00:00:00Z" });
-  assert.equal(read(), "2026-01-01T00:00:00Z");
+  assert.equal(read(), "2026-01-01T00:00:00.000Z");
+});
+
+test("#1408 filed_at is normalised to one canonical ISO form, so mixed-precision stamps compare by instant", () => {
+  const db = new DatabaseSync(":memory:");
+  db.exec(readFileSync(new URL("../db/migrations/265_deferred_followups.sql", import.meta.url), "utf8"));
+  const sync = { run: (sql: string, params: unknown[] = []) => db.prepare(sql).run(...(params as never[])) };
+  const row = { repo: "o/r", number: 5, url: "u", title: "t", sourcePrUrl: null, sourceSha7: null };
+  const read = () => (db.prepare("SELECT filed_at FROM deferred_followups").get() as { filed_at: string }).filed_at;
+  // A local-clock stamp (millisecond precision) then GitHub's createdAt for an EARLIER instant in the
+  // same second-prefix: a raw string compare ('Z' > '.') would keep the later local stamp.
+  recordDeferredFollowUp(sync, { ...row, filedAt: "2026-12-10T00:00:00.500Z" });
+  recordDeferredFollowUp(sync, { ...row, filedAt: "2026-12-10T00:00:00Z" });
+  assert.equal(read(), "2026-12-10T00:00:00.000Z");
+  // A non-UTC offset is normalised to UTC too.
+  recordDeferredFollowUp(sync, { ...row, filedAt: "2026-12-09T20:00:00-05:00" });
+  assert.equal(read(), "2026-12-10T00:00:00.000Z");
+});
+
+test("#1408 an authoritative GitHub createdAt is the one clock: it replaces a locally-stamped filed_at", () => {
+  const db = new DatabaseSync(":memory:");
+  db.exec(readFileSync(new URL("../db/migrations/265_deferred_followups.sql", import.meta.url), "utf8"));
+  const sync = { run: (sql: string, params: unknown[] = []) => db.prepare(sql).run(...(params as never[])) };
+  const row = { repo: "o/r", number: 5, url: "u", title: "t", sourcePrUrl: null, sourceSha7: null };
+  const read = () => (db.prepare("SELECT filed_at FROM deferred_followups").get() as { filed_at: string }).filed_at;
+  recordDeferredFollowUp(sync, { ...row, filedAt: "2025-01-01T00:00:00Z" }); // a skewed local stamp
+  syncDeferredFollowUps(sync, "o/r", [{ number: 5, url: "u", title: "t", body: "", createdAt: "2026-03-01T00:00:00Z" }]);
+  assert.equal(read(), "2026-03-01T00:00:00.000Z");
+  // A non-authoritative re-record never moves it later; an invalid stamp never lands.
+  recordDeferredFollowUp(sync, { ...row, filedAt: "not a date" });
+  assert.equal(read(), "2026-03-01T00:00:00.000Z");
 });
 
 test("#1359 an authoritative sync clears a removed backlink; a plain filer never erases attribution", () => {
