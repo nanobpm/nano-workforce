@@ -4592,14 +4592,18 @@ export async function maybeEnsureFreshHeadRun(
       .exec(`UPDATE "pull_requests" SET "fresh_head_run_head" = ?, "updated_at" = ? WHERE "pr_key" = ? AND "process_key" IS ?${live}`, [marker, now(), prKey, owner, ...(requireLive ? [prKey, ...TERMINAL_STATUSES] : [])]);
     return res?.changed ?? 0;
   };
-  const onClosing = reopenHeadNow
+  // PR #1673 review: with no head SHA there is no recovery marker to persist, so the destructive close is
+  // vetoed outright — closing unmarked would leave the PR eligible for ordinary abandonment.
+  const onClosing = !reopenHeadNow
     ? async () => {
+        throw new Error(`reopen refused: no head SHA to record recovery evidence for ${prKey}`);
+      }
+    : async () => {
         // PR #1673 review: a replacement run that took the row before the close must veto it — closing
         // without a recovery marker would let the replacement abandon the PR as a human closure.
         if ((await writeOwnedMarker(reopenPendingMarker(reopenHeadNow), true)) === 0) throw new Error(`reopen marker not written: run no longer owns ${prKey} or is no longer live`);
         closingStarted = true;
-      }
-    : undefined;
+      };
   const onClosed = reopenHeadNow
     ? async () => {
         // PR #1673 review: a zero-row write (the run lost ownership mid-close) is NOT persisted.

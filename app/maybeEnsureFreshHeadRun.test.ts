@@ -578,3 +578,18 @@ test("maybeEnsureFreshHeadRun: a run cancelled before onClosing never closes the
   assertEquals([ret, closed], [false, false]);
   assertEquals(row().fresh_head_run_head ?? null, null);
 });
+
+// PR #1673 review: with no head SHA there is no recovery marker to persist, so the reopen's close is
+// vetoed (onClosing throws before `gh pr close`) — never an unmarked close a replacement could abandon.
+test("maybeEnsureFreshHeadRun: a reopen with no head SHA vetoes the close", async () => {
+  const REOPEN = parseMergeProtocol({ freshHeadRun: "reopen", land: { method: "gh-merge" } });
+  const { data } = memData(prRow());
+  let closed = false;
+  const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", REOPEN, "waiting", draftState({ isDraft: false, headRefOid: null }), prRow(), async (_r, _n, _a, _c, _v, onClosing) => {
+    if (onClosing) await onClosing();
+    closed = true;
+    return "closed";
+  }, async () => false);
+  assertEquals(ret, false);
+  assertEquals(closed, false, "the close never ran");
+});

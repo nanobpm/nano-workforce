@@ -17,7 +17,15 @@ function fakeApp(merges: Record<string, unknown>[]) {
       open() {
         return {
           query: (_sql: string, p: unknown[]) => Promise.resolve(merges.filter((r) => r.pr_key === p[0])),
-          exec: (_sql: string, p: unknown[]) => {
+          exec: (sql: string, p: unknown[]) => {
+            if (sql.startsWith('UPDATE "pull_requests"')) {
+              // The owner-fenced status write: `[now, prKey, jobKey?]`.
+              const row = stores.pull_requests.find((r) => r.pr_key === p[1]);
+              const owner = String(row?.process_key ?? "").trim();
+              if (!row || (p.length > 2 && owner !== "" && owner !== p[2])) return Promise.resolve({ changed: 0 });
+              Object.assign(row, { status: "waiting_merge", updated_at: p[0] });
+              return Promise.resolve({ changed: 1 });
+            }
             const [pr_key, outcome, method, detail, at, , expected] = p;
             const newest = Math.max(0, ...merges.filter((r) => r.pr_key === pr_key).map((r) => Number(r.id)));
             if (newest !== expected) return Promise.resolve({ changed: 0 });
@@ -88,4 +96,13 @@ test("arm-merge from a superseded run never re-stages the replacement run's PR (
   assertEquals(stores.pull_requests[0].status, "reviewing");
   await handler({ processInstanceKey: "run-2", variables: { prKey: "o/r#1" } } as any, app);
   assertEquals(stores.pull_requests[0].status, "waiting_merge");
+});
+
+// PR #1673 review: a superseded job neither ends the replacement's review wait nor re-stages its row.
+test("arm-merge from a superseded run touches neither the audit trail nor the status", async () => {
+  const { app, stores } = fakeApp([{ id: 1, pr_key: "o/r#1", outcome: "review-requested", detail: "requested" }]);
+  stores.pull_requests[0].process_key = "999";
+  await handler({ processInstanceKey: "111", variables: { prKey: "o/r#1" } } as any, app);
+  assertEquals(stores.merges.length, 1);
+  assertEquals(stores.pull_requests[0].status, "merging");
 });
