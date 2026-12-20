@@ -1,0 +1,87 @@
+// POST /app/api/actions/accept-assessment → operationId `acceptAssessment` (issue #1699).
+//
+// The ONE typed door for accepting a human assessment of a "Needs a closer look" verdict, on BOTH the
+// convergence loop (`wait-answer`) and the merge loop (`wait-merge-answer`). The decision logic lives in
+// app/assessmentAcceptance.ts; this delegate only wires its I/O seam to GitHub, the read model, the
+// completion ledger and the canonical human completer.
+
+import { completeEscalationAsHuman, taskCompletions } from "../app/agentCompletion.ts";
+import { type AcceptAssessmentIo, acceptAssessment } from "../app/assessmentAcceptance.ts";
+import { fetchLatestCopilotReview, fetchPrHead, fetchReviewThreads } from "../app/github.ts";
+import { listIssueComments, postIssueComment } from "../app/issuePrLink.ts";
+import { userTasks } from "../app/userTasks.ts";
+import { envVar } from "../app/version.ts";
+import { defineOperation } from "../nano-generated/operations.ts";
+
+const str = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
+
+const POST_TIMEOUT_MS = 15_000;
+
+// The same optional shared-secret guard as the other write hooks (x-hook-secret), enforced when
+// NANO_PR_WEBHOOK_SECRET is set — checked before any I/O: the server's GitHub account is the acceptor,
+// so an unauthenticated HTTP caller must never be able to drive it.
+const WEBHOOK_SECRET = envVar("NANO_PR_WEBHOOK_SECRET") ?? "";
+
+export default defineOperation("acceptAssessment", async ({ req, body }, app) => {
+  if (WEBHOOK_SECRET && req.headers.get("x-hook-secret") !== WEBHOOK_SECRET) {
+    app.log.warn("accept-assessment rejected: missing/invalid shared secret");
+    return { status: 401, body: { ok: false, error: "unauthorized" } };
+  }
+  if (!body || typeof body !== "object") return { status: 400, body: { ok: false, error: "request body is required" } };
+  const token = process.env.GITHUB_TOKEN ?? "";
+  const io: AcceptAssessmentIo = {
+    openTask: async (key) => {
+      const row = await userTasks(app.data).get(key);
+      return row ? { elementId: row.element_id, question: row.question, subjectKey: row.subject_key, processInstanceKey: row.process_key } : null;
+    },
+    priorAcceptance: async (key) => {
+      for (const r of await taskCompletions(app.data).find({ user_task_key: key })) {
+        if (Number(r.reverted) !== 0) continue;
+        try {
+          const v: unknown = JSON.parse(r.variables_json);
+          if (v !== null && typeof v === "object" && !Array.isArray(v) && "answer" in v && v.answer === "accept") {
+            return { completionId: r.id, acceptor: r.actor_id, elementId: r.element_id ?? null, variables: { ...v } };
+          }
+        } catch {
+          // an unreadable ledger row proves nothing
+        }
+      }
+      return null;
+    },
+    prHead: async (repo, n) => (await fetchPrHead(repo, n, token))?.headSha ?? null,
+    latestReview: (repo, n) => fetchLatestCopilotReview(repo, n, token),
+    threads: (repo, n) => fetchReviewThreads(repo, n, token),
+    comments: (repo, n) => listIssueComments(repo, n, token),
+    postComment: (repo, n, text) => postIssueComment(repo, n, text, token, POST_TIMEOUT_MS),
+    complete: async (key, task, variables, acceptor) => {
+      const r = await completeEscalationAsHuman(app.data, app.engine, {
+        userTaskKey: key,
+        operatorId: acceptor,
+        variables,
+        ...(task.processInstanceKey ? { processInstanceKey: task.processInstanceKey } : {}),
+      });
+      if (!r.ok || r.completionId === undefined) return { ok: false, reason: r.reason ?? "not completed" };
+      await userTasks(app.data).delete(key).catch(() => undefined);
+      return { ok: true, completionId: r.completionId };
+    },
+  };
+  let r: Awaited<ReturnType<typeof acceptAssessment>>;
+  try {
+    r = await acceptAssessment(io, {
+      userTaskKey: str(body.userTaskKey),
+      prKey: str(body.prKey),
+      expectedHead: str(body.expectedHead),
+      rationale: str(body.rationale),
+      actor: str(body.operator) || "operator",
+    });
+  } catch (err) {
+    app.log.warn("accept-assessment failed", { error: err instanceof Error ? err.message : String(err) });
+    return { status: 502, body: { ok: false, error: "GitHub or engine read failed; retry" } };
+  }
+  if (!r.ok) {
+    app.log.warn("accept-assessment refused", { error: r.error });
+    return { status: r.status, body: r };
+  }
+  app.log.info("assessment accepted", { outcome: r.outcome, workflow: r.workflow, head: r.head });
+  return { status: 200, body: r };
+});

@@ -9,6 +9,7 @@
 import type { IssueComment } from "./issuePrLink.ts";
 import { ASSESSMENT_ACCEPT_LINE_RE, hasAgentAttributionLine, isBotLogin, isTrustedAuthor, markdownProseLines } from "./operatorFeedback.ts";
 import { HUMAN_ASSESSMENT_WAIT_OUTCOME } from "./reviewWait.ts";
+import { PR_WAIT_ANSWER_ELEMENT } from "./userTasks.ts";
 
 /** The open-finding label `parseReviewOpenFindings` emits for the 🔵 verdict (app/github.ts). */
 export const NEEDS_CLOSER_LOOK = "needs a closer look";
@@ -135,6 +136,18 @@ export const ASSESSMENT_ACCEPT_PREFIX = "nano-assessment: accept";
 /** Pure: the PR-comment line that records a human acceptance of `head`. */
 export function assessmentAcceptMarker(head: string): string {
   return `${ASSESSMENT_ACCEPT_PREFIX} ${head}`;
+}
+
+/** The ONE completion-variable shape that resumes a parked assessment as ACCEPTED (issue #1699). Shared by
+ * the poller's marker resume and the typed `acceptAssessment` action so both workflows resume identically:
+ * on the convergence loop's `wait-answer` the completion carries `assessmentResume`, routing the token
+ * straight back to the converge-gate (acceptance alone never dispatches a fix round whose push would
+ * invalidate the accepted head); on the merge loop's `wait-merge-answer` it is the plain `accept`. */
+export function assessmentAcceptVariables(elementId: string, subject: { head: string; prKey: string }): Record<string, unknown> {
+  // `assessmentHead` / `assessmentPrKey` bind the recorded completion to the exact PR + head it accepted,
+  // so a replay of the acceptance can verify it answers the SAME assessment (issue #1699 review).
+  const bound = { answer: "accept", assessmentHead: subject.head, assessmentPrKey: subject.prKey };
+  return elementId === PR_WAIT_ANSWER_ELEMENT ? { ...bound, assessmentResume: true } : bound;
 }
 
 /** The open-issue / open-finding COUNT labels `parseReviewOpenFindings` emits from a review's summary
