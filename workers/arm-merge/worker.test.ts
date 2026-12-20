@@ -80,3 +80,12 @@ test("arm-merge with a null prKey fails the job by name and arms nothing (issue 
   );
   assertEquals(stores.pull_requests[0].status, "merging");
 });
+
+test("arm-merge from a superseded run never re-stages the replacement run's PR (PR #1673 review)", async () => {
+  const { app, stores } = fakeApp([]);
+  Object.assign(stores.pull_requests[0], { process_key: "run-2", status: "reviewing" });
+  await handler({ processInstanceKey: "run-1", variables: { prKey: "o/r#1" } } as any, app);
+  assertEquals(stores.pull_requests[0].status, "reviewing");
+  await handler({ processInstanceKey: "run-2", variables: { prKey: "o/r#1" } } as any, app);
+  assertEquals(stores.pull_requests[0].status, "waiting_merge");
+});

@@ -405,6 +405,13 @@ export function makeHandler(deps: {
       if (await reopen(repo, prNumber).catch(() => false)) {
         // Owner- and marker-conditional (PR #1673 review): a resubmission's marker is never clobbered.
         await releaseReopenMarker(app.data, prKey, actedOwner, [actedMarker], nwfClosedHead).catch(() => 0);
+        // Superseded while the reopen was awaited (PR #1673 review): exit instead of retrying into
+        // pr.arm-merge, which would re-stage the replacement run's PR.
+        const nowOwner = (await app.data.table("pull_requests", "pr_key").find({ pr_key: prKey }).catch(() => []))[0]?.process_key;
+        if (actedOwner != null && nowOwner != null && String(nowOwner) !== String(actedOwner)) {
+          app.log.info("merge: superseded during reopen; stale merge job exits", { prKey });
+          return { mergeStatus: "abandoned" };
+        }
         app.log.info("merge: reopened a PR nwf closed for a fresh head run", { prKey });
         return { mergeStatus: "retry", mergeCooldown: true };
       }

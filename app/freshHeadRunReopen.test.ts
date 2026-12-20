@@ -318,3 +318,9 @@ test("isAmbiguousCloseFailure: definite refusals are never reconciled; timeouts/
   for (const msg of ["HTTP 502: Bad Gateway", "connection reset by peer", "i/o timeout"]) assertEquals(isAmbiguousCloseFailure(msg, false), true, msg);
   assertEquals(isAmbiguousCloseFailure("", true), true);
 });
+
+test("isAmbiguousCloseFailure: a primary/secondary rate-limit refusal is definite — the close never landed (PR #1673 review)", () => {
+  for (const msg of ["HTTP 403: API rate limit exceeded for user", "HTTP 429: Too Many Requests", "You have exceeded a secondary rate limit"]) {
+    assertEquals(isAmbiguousCloseFailure(msg, false), false, msg);
+  }
+});

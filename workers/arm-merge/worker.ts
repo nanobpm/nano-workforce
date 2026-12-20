@@ -22,6 +22,12 @@ const handler: AppJobHandler<In> = async (job, app) => {
   // Issue #1034: re-arming ends any open review wait. Close it in the audit trail so /status stops
   // deriving `waiting_review(<sha7>)` when the next poll writes no merge row (e.g. CI still pending).
   await endOpenMergeAuditWait(app.data, prKey, "arm-merge", "merge poller re-armed; review wait ended", now);
+  // Ownership (PR #1673 review): a job from a run superseded by a resubmission never re-stages the
+  // replacement run's PR.
+  const row = (await app.data.table("pull_requests", "pr_key").find({ pr_key: prKey }))[0];
+  const ownerKey = row?.process_key == null ? "" : String(row.process_key).trim();
+  const jobKey = job.processInstanceKey == null ? "" : String(job.processInstanceKey);
+  if (ownerKey !== "" && jobKey !== "" && ownerKey !== jobKey) return {};
   await app.data.table("pull_requests", "pr_key").update(prKey, {
     status: "waiting_merge",
     updated_at: now,

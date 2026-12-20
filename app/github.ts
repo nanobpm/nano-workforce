@@ -3681,11 +3681,14 @@ async function closedSince(n: string, repo: string, sinceMs: number): Promise<bo
   return state === "CLOSED" && Number.isFinite(at) && at >= sinceMs;
 }
 
-/** Pure (PR #1673 review): whether a failed `gh pr close` is AMBIGUOUS (timeout, network, 5xx, rate limit —
+/** Pure (PR #1673 review): whether a failed `gh pr close` is AMBIGUOUS (timeout, network, 5xx —
  * GitHub may have applied it) rather than a definite refusal (auth/permission/not-found), via the shared
- * GitHub failure classifier. Only an ambiguous failure may be reconciled against the PR's state. */
+ * GitHub failure classifier. Rate-limit refusals are definite (never applied). Only an ambiguous failure may be reconciled against the PR's state. */
 export function isAmbiguousCloseFailure(stderr: string, timedOut: boolean): boolean {
-  return classifyGithubError(new GithubReadError(stderr.trim() || "gh pr close failed", { timedOut })).transient;
+  const f = classifyGithubError(new GithubReadError(stderr.trim() || "gh pr close failed", { timedOut }));
+  // A rate-limit refusal is transient but DEFINITE: GitHub rejected the request, so the close never
+  // landed and a recent human close must not be adopted as app-owned (PR #1673 review).
+  return f.transient && f.cause !== "rate-limit" && f.cause !== "secondary-rate-limit";
 }
 
 export async function ensureFreshHeadRun(

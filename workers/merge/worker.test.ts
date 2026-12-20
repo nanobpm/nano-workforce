@@ -536,8 +536,10 @@ test("pr.merge: a successful reopen never clobbers a resubmission's marker insta
           return true;
         },
       });
-      await h({ processInstanceKey: "run-1", variables: { prKey: "acme/widgets#13", repo: "acme/widgets", prNumber: 13 } } as any, app);
+      const out = await h({ processInstanceKey: "run-1", variables: { prKey: "acme/widgets#13", repo: "acme/widgets", prNumber: 13 } } as any, app);
       assertEquals(stores.pull_requests[0]?.fresh_head_run_head, "reopen-pending:h2");
+      // Superseded mid-reopen: the stale job exits instead of retrying into pr.arm-merge.
+      assertEquals(out, { mergeStatus: "abandoned" });
     },
   );
 });
