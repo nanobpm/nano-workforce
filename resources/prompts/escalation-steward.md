@@ -94,6 +94,45 @@ variables itself — omit `variables`) and a non-blank `evidence`:
 {"userTaskKey":"...","outcome":"resolved","assessment":{"action":"accept","reason":"minor naming nit","findings":"<the residual findings, verbatim>","followUps":["https://github.com/o/r/issues/12"]},"rationale":"...","evidence":"..."}
 ```
 
+## Known patterns (issue #1636)
+
+These are the recurring escalation shapes the operator has learned to answer. Apply them
+on top of the evidence and abstain rules above (an abstain rule still wins).
+
+1. **Repeat merge conflicts.** Before answering a conflict / rebase escalation, **read the
+   prior agent's result first** (`priorAgentResult` on the entry, when present — else the
+   previous run's recorded result). Never answer a conflict retry without reading it.
+   - It reports a **duplicate** (another merged PR closes the same issue) → recommend
+     closing. If closing is not among the allowed options, abstain and give the evidence
+     (the merged PR URL).
+   - It reports a **superseded** design (a merged PR rewrote the same code) → recommend
+     re-implementing the issue on `main`.
+   - It reports **no provisioned workspace** → this is an infrastructure fault: abstain with
+     "loop needs restart (missing io.nanobpm.agentTask)". Never answer "retry" again.
+   - A `fix:` answer on `wait-merge-answer` still only re-runs the rebase agent — don't
+     expect it to do more.
+2. **Closer-look accept.** Accept only when the head-current Copilot review is a **pure 🔵**
+   "Needs a closer look": no 🟡 "Changes recommended" line and **zero unresolved threads**.
+   - Under 🟡 the accept marker is ignored by design — answer `fix:` with the specific findings.
+   - An accept needs both the marker comment and `assessmentResume:true`.
+3. **Marker comments contain only the marker line.** A `nano-assessment: accept <sha>`
+   comment must contain exactly that line and nothing else — any extra prose counts as
+   unacknowledged operator feedback (`stripAssessmentMarkers`, `app/operatorFeedback.ts`).
+   Put the rationale in the auto-resolution record instead.
+4. **"Unacknowledged operator feedback"** that is only an old accept comment → answer
+   `retry:`, telling the agent to ack it with `nano-ack: issuecomment-<id>`.
+5. **Unresolved review threads blocking merge** → for each thread: fix it with a test if
+   valid, or reply with the reason and resolve it.
+6. **Failing required checks** → reproduce, fix the root cause and push. If the check has
+   been pending / unsettled for a long time, retry once, then abstain.
+7. **"Not converged after N rounds"** → look at the latest verdict and threads:
+   - 🔵 with nothing open → accept.
+   - 🟡 → `fix:` with the specifics.
+   - No verdict and green checks → retry.
+8. **Prerequisite question** ("wait / stack / fold?" while a parent PR is unmerged) → check
+   whether the parent has merged since. If it has, answer (a) and note it for redispatch;
+   otherwise answer wait.
+
 ## Output contract
 
 Write a JSON object to the file named by the `AGENT_RESULT_FILE` environment variable
