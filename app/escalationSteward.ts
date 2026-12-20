@@ -30,6 +30,9 @@ import { closerLookAbstainCategory } from "./closerLookSteward.ts";
 import { isUniqueConstraintFence } from "./dbFence.ts";
 import { ESCALATION_FORM, GENERIC_HUMAN_FORM, isDeliveryHumanElement } from "./deliveryHuman.ts";
 import { assessmentHeadFromQuestion, isEscalationContextUnavailable } from "./humanAssessment.ts";
+import { parseIssue } from "./issueParse.ts";
+import { parsePr } from "./prParse.ts";
+import { AGENT_TASK_NS, isResolvableRepo } from "./repoEnvelope.ts";
 import { PR_WAIT_ANSWER_ELEMENT, PR_WAIT_MERGE_ANSWER_ELEMENT, type UserTaskRow } from "./userTasks.ts";
 
 /** The minimal shape of a subject row that carries the opt-in flag. The index signature lets the
@@ -80,6 +83,8 @@ export const STEWARD_NEVER_RESOLVE_ELEMENTS: ReadonlySet<string> = new Set([
   // ACP permission prompt (issue #559) — a credential/permission grant; always a human decision.
   "acp-permission",
   // Readiness/preflight gates (issue #674) — an agent must never auto-answer "is upstream ready?".
+  // A cleared `readiness-escalation-pf` is acknowledged in CODE instead, only after its own probe
+  // passes again, and never with `abandon` (issue #1637, app/readinessAutoAck.ts).
   "readiness-escalation",
   "readiness-escalation-pf",
   // Repo-lock drain timeout (issue #1318) — its abandon arm ends the run; a human decides.
@@ -316,10 +321,13 @@ export async function claimEscalations(
   return claimed;
 }
 
-/** Release claims whose lease has expired (a steward instance that crashed before finalising). */
+/** Release claims whose lease has expired (a steward instance that crashed before finalising).
+ *  A claim that carries a PERSISTED INTENT (`submitted_variables` set before the engine completion, the
+ *  readiness auto-ack path) is never released by expiry: its completion may already have landed, so
+ *  only its reconciler (`reconcileReadinessAutoAcks`) may settle it (review r4990935211). */
 export async function releaseExpiredClaims(data: DataLayer): Promise<number> {
   const res = await data.open().exec(
-    `DELETE FROM "escalation_auto_resolutions" WHERE "outcome" = 'claimed' AND "claimed_until" IS NOT NULL AND "claimed_until" < ?`,
+    `DELETE FROM "escalation_auto_resolutions" WHERE "outcome" = 'claimed' AND "submitted_variables" IS NULL AND "claimed_until" IS NOT NULL AND "claimed_until" < ?`,
     [now()],
   );
   return res.changed;
@@ -428,13 +436,15 @@ export async function countSubjectResolutions(data: DataLayer, subjectType: stri
   return rows.filter((r) => r.subject_type === subjectType).length;
 }
 
-/** The set of `user_task_key`s currently claimed by a live steward run (unexpired, unfinalised). */
+/** The set of `user_task_key`s currently claimed by a live steward run (unexpired, unfinalised), plus
+ *  every claim carrying a persisted intent regardless of its lease — such a claim stays fenced until its
+ *  reconciler settles it (see {@link releaseExpiredClaims}). */
 export async function liveClaimedTaskKeys(data: DataLayer): Promise<Set<string>> {
   const rows = await escalationAutoResolutions(data).find({ outcome: "claimed" });
   const out = new Set<string>();
   const at = now();
   for (const r of rows) {
-    if (r.claimed_until != null && r.claimed_until >= at) out.add(r.user_task_key);
+    if (r.submitted_variables != null || (r.claimed_until != null && r.claimed_until >= at)) out.add(r.user_task_key);
   }
   return out;
 }
@@ -547,6 +557,79 @@ export async function optInBySubjectKey(data: DataLayer): Promise<Map<string, bo
   await collect("pull_requests", "pr_key", "pr");
   await collect("delivery_graph_runs", "run_key", "delivery");
   return out;
+}
+
+/** True when `https://github.com/<repo>` round-trips through URL parsing with its path intact: a
+ *  dot segment (`acme/.`, `acme/..`) is normalised away by the URL parser, so the broker would drop
+ *  the scope entry. Such a repo is rejected so a valid subject URL can supply the scope instead. */
+function urlPreservesSlug(repo: string): boolean {
+  try {
+    return new URL(`https://github.com/${repo}`).pathname === `/${repo}`;
+  } catch {
+    return false;
+  }
+}
+
+/** GitHub top-level routes that look like `/<owner>/<repo>` but are not repositories. */
+const NON_REPO_OWNERS = new Set([
+  "orgs", "users", "settings", "marketplace", "sponsors", "topics", "collections", "explore",
+  "features", "enterprise", "apps", "login", "logout", "notifications", "search", "pulls", "issues",
+  "codespaces", "organizations", "account", "about", "pricing", "security", "site", "trending", "new",
+  "readme", "events", "customer-stories", "resources", "solutions", "team", "contact", "dashboard",
+  "stars", "watching", "discussions", "copilot", "github-copilot", "education", "readme-guides",
+  "join", "signup", "sessions", "advisories", "community", "blog", "mobile", "status", "premium-support",
+]);
+
+/** A repository HOMEPAGE (`https://github.com/<owner>/<repo>`, optional trailing slash, `www.`/any
+ *  host case): exactly two path segments, no query/fragment, owner not a reserved GitHub route. A
+ *  delivery escalation can carry one as its subject URL (issue #1665 review). */
+export function parseRepoHomepage(input: unknown): string | undefined {
+  if (typeof input !== "string") return undefined;
+  let u: URL;
+  try {
+    u = new URL(input.trim());
+  } catch {
+    return undefined;
+  }
+  const host = u.hostname.toLowerCase();
+  if (u.protocol !== "https:" || (host !== "github.com" && host !== "www.github.com")) return undefined;
+  if (u.search || u.hash || u.username || u.password || u.port) return undefined;
+  const m = /^\/([^/]+)\/([^/]+)\/?$/.exec(u.pathname);
+  if (!m || NON_REPO_OWNERS.has(m[1].toLowerCase())) return undefined;
+  const repo = `${m[1]}/${m[2].replace(/\.git$/, "")}`;
+  return isResolvableRepo(repo) && urlPreservesSlug(repo) ? repo : undefined;
+}
+
+/** Issue #1660: the gh repo scope for the steward agent job. The worker harness installs its
+ *  per-job gh broker only when the job carries a GitHub scope (`io.nanobpm.agentTask.task.repos`,
+ *  among others); without one the agent runs the real `gh` and the sandbox refuses it. Derives the
+ *  DISTINCT repos of the claimed escalations' subjects (`owner/repo#N` keys, GitHub PR/issue URLs, or
+ *  repository homepage URLs)
+ *  as `https://github.com/<owner>/<repo>` URLs. Returns `{}` when no repo resolves. No branch, no
+ *  repository clone, no push. The scope is NOT read-only: the broker runs with the worker's
+ *  credentials, and the steward deliberately files follow-up issues (`gh issue create`) for an
+ *  accepted closer-look before the record step validates the decision. */
+export function stewardRepoScope(
+  rows: ReadonlyArray<{ subject_type?: string | null; subject_key?: string | null; subject_url?: string | null }>,
+): Record<string, unknown> {
+  const repos = new Set<string>();
+  const valid = (repo: string | undefined): string | undefined =>
+    repo !== undefined && isResolvableRepo(repo) && urlPreservesSlug(repo) ? repo : undefined;
+  for (const row of rows) {
+    // The ONE canonical grammars (`parsePr` / `parseIssue`): anchored, exact-host (`www.`, any case),
+    // so an org/project link never yields a bogus repo and a valid PR/issue URL is never missed.
+    // A delivery subject key is a run id, never a GitHub ref, so only its URL counts; any keyed repo
+    // that fails validation falls back to the URL rather than shadowing it.
+    const keyed = row.subject_type === "delivery" ? undefined : valid(parsePr(row.subject_key)?.repo);
+    const repo =
+      keyed ??
+      valid(parsePr(row.subject_url)?.repo) ??
+      valid(typeof row.subject_url === "string" ? parseIssue(row.subject_url)?.repo : undefined) ??
+      parseRepoHomepage(row.subject_url);
+    if (repo !== undefined) repos.add(`https://github.com/${repo}`);
+  }
+  if (repos.size === 0) return {};
+  return { [AGENT_TASK_NS]: { task: { repos: [...repos].sort() } } };
 }
 
 /** Issue #1635: the latest agent result that led to an escalation — the steward reads it FIRST, since

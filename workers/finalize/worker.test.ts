@@ -10,7 +10,7 @@ import { assertEquals } from "#test-assert";
 import { noopLog } from "../../test/log.ts";
 import handler from "./worker.ts";
 import { withMergePolicyLock } from "../../app/mergePolicyLock.ts";
-import { MERGE_PROCESS_ID } from "../../app/service.ts";
+import { MERGE_PROCESS_ID } from "../../app/serviceConfig.ts";
 import { tryRepoLock, withRepoLock } from "../../app/repoLockStore.ts";
 import { withCancelKeyLock } from "../../app/runTerminal.ts";
 

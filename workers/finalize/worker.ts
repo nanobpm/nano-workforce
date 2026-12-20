@@ -6,10 +6,11 @@ import { abandonTokenFromUrl } from "../../app/abandon.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { withMergePolicyLock } from "../../app/mergePolicyLock.ts";
+import { ensurePr, type MergeStartPrep, prepareMergeStart, startMerge } from "../../app/prSubmit.ts";
 import { withRepoLocksOf } from "../../app/repoLockStore.ts";
 import { maybeStartRetro } from "../../app/retro.ts";
 import { readRunCancellation, withCancelKeyLock } from "../../app/runTerminal.ts";
-import { AUTO_MERGE, ensurePr, type MergeStartPrep, prepareMergeStart, startMerge } from "../../app/service.ts";
+import { AUTO_MERGE } from "../../app/serviceConfig.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
 // Input typed off the model data envelope (`PrFinalizeIn` in convergence-loop.bpmn) — ADR 0040.

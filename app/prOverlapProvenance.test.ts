@@ -8,7 +8,8 @@ import { fileURLToPath } from "node:url";
 import type { DataLayer } from "@nanobpm/urban";
 import { assertEquals } from "#test-assert";
 import { renderOverlapSection } from "./prOverlap.ts";
-import { addOverlapDependency, isOverlapCandidatePeer, laneOrderedPeerKeys, NeedDependencyLocks, queuedFollowerBarrier, unionDependencies, withDependencyLock, withOverlapLock, withRewriteLocks } from "./service.ts";
+import { addOverlapDependency, isOverlapCandidatePeer, laneOrderedPeerKeys, NeedDependencyLocks, queuedFollowerBarrier, withDependencyLock, withOverlapLock, withRewriteLocks } from "./overlapOrdering.ts";
+import { unionDependencies } from "./prSubmit.ts";
 
 const noBodies = { fetchBody: async () => null, updateBody: async () => {} };
 

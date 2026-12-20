@@ -141,6 +141,15 @@
       }
     },
     {
+      "type": "appView",
+      "id": "pipeline",
+      "props": {
+        "title": "Delivery pipeline",
+        "embed": "./velocity/pipeline.html",
+        "height": "content"
+      }
+    },
+    {
       "type": "text",
       "id": "subtitle",
       "props": {
@@ -285,6 +294,60 @@
           {
             "field": "avg_rounds_to_merge",
             "header": "Rounds to merge"
+          }
+        ]
+      }
+    },
+    {
+      "type": "text",
+      "id": "hotspots-subtitle",
+      "props": {
+        "variant": "sub",
+        "text": "Conflict hot spots \u2014 files ranked by merge-loop rebase conflicts over the last 7 days, with the PRs those conflicts delayed. Rebase conflicts should drive refactoring, not merge serialisation: once a file reaches NANO_CONFLICT_HOTSPOT_THRESHOLD conflicts (default 5) a split issue is filed in its repo, once. Also available as `nwf hotspots`."
+      }
+    },
+    {
+      "type": "dataGrid",
+      "id": "conflict-hotspots",
+      "props": {
+        "title": "Conflict hot spots (last 7 days)",
+        "rowKey": "hotspot_key",
+        "refreshMs": 30000,
+        "data": {
+          "kind": "datasource",
+          "source": "app",
+          "table": "conflict_hotspots__read_model",
+          "orderBy": {
+            "field": "conflicts",
+            "dir": "desc"
+          }
+        },
+        "columns": [
+          {
+            "field": "repo",
+            "header": "Repo"
+          },
+          {
+            "field": "file",
+            "header": "File"
+          },
+          {
+            "field": "conflicts",
+            "header": "Conflicts"
+          },
+          {
+            "field": "prs",
+            "header": "PRs delayed"
+          },
+          {
+            "field": "last_conflict_at",
+            "header": "Last conflict",
+            "format": "datetime"
+          },
+          {
+            "field": "split_issue_number",
+            "header": "Split issue",
+            "linkField": "split_issue_url"
           }
         ]
       }

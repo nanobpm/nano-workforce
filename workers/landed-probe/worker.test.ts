@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import type { PrState } from "../../app/github.ts";
 import type { IssueComment } from "../../app/issuePrLink.ts";
-import { NO_ENTRY_EVICTED_OUTCOME } from "../../app/service.ts";
+import { NO_ENTRY_EVICTED_OUTCOME } from "../../app/mergeStage.ts";
 import { probeLanded as probe, recoveryBudget } from "./worker.ts";
 
 const noComments = async () => [];

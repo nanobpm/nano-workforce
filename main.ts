@@ -19,6 +19,7 @@
 // the code-first twin) so the automated review stays decoupled from the orchestration.
 import { Server } from "node:http";
 import { createNanoSdkEngineClient, runFromEnv, selectHost } from "@nanobpm/urban";
+import { sampleGithubUsage } from "./app/activationPasses.ts";
 import { agentJobAttempts } from "./app/agentActivationLedger.ts";
 import { type AgenticChannelHandle, mountAgenticChannel } from "./app/agentic/channel.ts";
 import { makeElementInstanceResolver } from "./app/agentic/element-instance.ts";
@@ -28,12 +29,15 @@ import { mountConsoleRedirect, resolveConsoleOrigin } from "./app/consoleRedirec
 import { readEnvOr } from "./app/contracts.ts";
 import { createAuthenticatedEngineClient, isNanoSdkClient, setEngineAuth } from "./app/engineAuth.ts";
 import { announceEngine, resolveEngineAddress } from "./app/enginePreflight.ts";
+import { reconcileEscalationInbox } from "./app/escalationPasses.ts";
 import { checkGhTransportAtStartup, fetchRateLimit, sampleGhQuota } from "./app/github.ts";
 import { admitFullPass, beginGithubQuotaPass, beginGithubReviewQuotaPass, endGithubQuotaPass, endGithubReviewQuotaPass, fullPassDelayForQuotas, githubPassDue, githubQuotaPools, markReviewSweep, reviewPassAllowed, reviewSweepDue, scheduleNextGithubPass } from "./app/githubTransient.ts";
 import { withGithubStage } from "./app/githubUsage.ts";
 import { registerPullRequestTrackingReadModel } from "./app/prTrackingReadModel.ts";
 import { runEngineReconcile } from "./app/reconcile.ts";
-import { MAX_ROUNDS, pollOnce, pollReviews, reconcileEscalationInbox, sampleGithubUsage } from "./app/service.ts";
+import { pollReviews } from "./app/reviewStage.ts";
+import { pollOnce } from "./app/service.ts";
+import { MAX_ROUNDS } from "./app/serviceConfig.ts";
 import { dependencyDrift, envVar } from "./app/version.ts";
 import { trackWorkerTransports, watchWorkerTransport } from "./app/workerTransport.ts";
 

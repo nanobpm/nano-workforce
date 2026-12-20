@@ -1666,6 +1666,11 @@ test("dependency probe: an impossible read (no gh, no token / 404) fails OPEN so
   assertStringIncludes(none.detail, "fail open");
   const gone = await probeOnce(depProbe(), stubExec({ command: noGh, http: { status: 404, body: "" } }), { GITHUB_TOKEN: "t" });
   assertEquals(gone.ready, true);
+  // Both are flagged fail-open so a caller that must prove the blocker cleared can refuse them (#1637).
+  assertEquals(none.failOpen, true);
+  assertEquals(gone.failOpen, true);
+  const closed = await probeOnce(depProbe(), stubExec({ command: noGh, http: { status: 200, body: JSON.stringify({ state: "closed" }) } }), { GITHUB_TOKEN: "t" });
+  assertEquals(closed.failOpen, undefined);
 });
 
 test("dependency probe: an installed gh that fails transiently with no GITHUB_TOKEN stays not ready", async () => {

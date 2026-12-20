@@ -27,6 +27,7 @@ export {
 import { featureRunsTracking } from "./feature.ts";
 import { activeStatusesFor, resolveTrackedInstance } from "./instanceTracking.ts";
 import { plansTracking } from "./plan.ts";
+import { prsTracking } from "./prSubmit.ts";
 import {
   isLockFenced,
   isRepoLockFenced,
@@ -43,7 +44,6 @@ import {
   tryRepoLock,
 } from "./repoLockStore.ts";
 import { featureRunLiveness, prLockLiveness, queuedPrKeys, type RunLiveness } from "./runLockLiveness.ts";
-import { prsTracking } from "./service.ts";
 
 export { featureRunLiveness, LOCK_GRANTED_MESSAGE, prLockLiveness, type RunLiveness };
 export type LockRow = ObservedLockRow;

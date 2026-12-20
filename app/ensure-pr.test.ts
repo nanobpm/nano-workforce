@@ -5,7 +5,7 @@
 import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
-import { canonicalPrUrl, ensurePr } from "./service.ts";
+import { canonicalPrUrl, ensurePr } from "./prSubmit.ts";
 
 // A tiny in-memory DataLayer backing only the `.get`/`.insert` surface ensurePr uses. `insert`
 // can be made to throw to exercise the race guard, optionally after seeding the row so the

@@ -15,7 +15,7 @@ import type { AppJobHandler, DataLayer } from "@nanobpm/urban";
 import { minorFindingsNote, triageAdversarialFindings } from "../../app/adversarialTriage.ts";
 import { enqueueViaComment } from "../../app/github.ts";
 import { classifyGithubError, retryingGithubWorker } from "../../app/githubTransient.ts";
-import { parsePr } from "../../app/service.ts";
+import { parsePr } from "../../app/prParse.ts";
 import type { WorkerInputs, WorkerOutputs } from "../../nano-generated/worker-io.d.ts";
 
 type In = WorkerInputs["pr.adversarial-triage"];

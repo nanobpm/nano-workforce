@@ -5,7 +5,7 @@
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import { withTrackingViews } from "../test/trackingViews.ts";
-import { pollReviews } from "./service.ts";
+import { pollReviews } from "./reviewStage.ts";
 
 const REPO = "owner/repo";
 const NUMBER = 9;
