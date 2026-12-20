@@ -1163,3 +1163,14 @@ test("tryRepoLock forwards its caller label, so a start queued behind reconcilia
     configureRepoLockWaitWarning();
   }
 });
+
+test("unscoped liveness (issue claims) keeps a feature with a cross-repo in-flight PR live; repo-scoped does not", async () => {
+  const { data, db } = fresh();
+  seedRun(db, "o/r#4", "converging");
+  seedPr(db, "x/y#88", "waiting_merge", "p9");
+  db.prepare(`UPDATE feature_runs SET process_key='9301', pr_key='x/y#88' WHERE feature_key='o/r#4'`).run();
+  const { engine } = fakeEngine();
+  const deps = repoLockDeps(data, engine);
+  assert.notEqual(await deps.liveness("o/r#4"), "ended", "a claim is not a per-repo hold: the in-flight PR keeps the run live");
+  assert.equal(await deps.liveness("o/r#4", "x/y"), await deps.liveness("o/r#4"), "the PR's own repo agrees with the unscoped view");
+});

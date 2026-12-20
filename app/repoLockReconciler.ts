@@ -52,8 +52,10 @@ export interface ReconcileDeps {
   /** The LIVE (held/queued) rows only: admitted rows and released tombstones are never waiters. With a
    *  repo, only that repo's rows (the per-repo re-read under the mutex, issue #1366). */
   locks(repo?: string): Promise<LockRow[]>;
-  /** The liveness of `runKey` as a holder in `repo` (a feature's cross-repo PR never keeps it live). */
-  liveness(runKey: string, repo: string): Promise<RunLiveness>;
+  /** The liveness of `runKey` as a holder in `repo` (a feature's cross-repo PR never keeps it live).
+   *  With no `repo` the check is not repository-scoped: any tracked child PR keeps the run live (the
+   *  issue-claim reconciler's question, issue #1349 — a claim is not a per-repo hold). */
+  liveness(runKey: string, repo?: string): Promise<RunLiveness>;
   /** Tombstone the OBSERVED row only: a no-op if it changed since it was read (e.g. a reopen rebound a
    *  fresh hold onto the same key), so a stale terminal observation never frees a live lock. */
   release(row: LockRow): Promise<boolean>;
@@ -123,7 +125,7 @@ export function repoLockDeps(data: DataLayer, engine: EngineClient, _engineRest?
       if (run) {
         // Only an in-repo child PR keeps the parent's hold in THIS repo alive (issue #1366, the #1364
         // repository-scoped retention rule): a cross-repo PR locks its own repo in its own right.
-        const foreign = !!run.pr_key && !prInRepo(run.pr_key, repo);
+        const foreign = repo !== undefined && !!run.pr_key && !prInRepo(run.pr_key, repo);
         const own = run.pr_key && !foreign ? await prsTracking(data).get(run.pr_key) : undefined;
         return featureRunLiveness(run, own, await prQueued(data, own?.pr_key), foreign);
       }
