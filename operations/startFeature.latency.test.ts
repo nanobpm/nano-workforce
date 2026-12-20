@@ -290,3 +290,28 @@ test("batch past its deadline reports every unattempted entry explicitly and dis
     }
   });
 });
+
+// PR #1772 review: batch entries bypass the typed single route, so each is checked against the canonical
+// FeatureStart schema — a malformed entry is an indexed 400 and its valid sibling still starts.
+test("batch entries are validated against FeatureStart per entry; valid siblings still start", async () => {
+  await withGithub(REPO, async () => {
+    const { app, started } = makeApp();
+    const res = (await startFeatureBatch(
+      input({ starts: [null, "owner/repo#1", { issue: `${REPO}#1723`, baseBranch: 42 }, { issue: `${REPO}#1723`, baseBranch: "main", confirmDefaultBase: true }] }),
+      app,
+    )) as any;
+    assertEquals(res.status, 207);
+    assertEquals(res.body.results.map((r: any) => [r.index, r.status]), [[0, 400], [1, 400], [2, 400], [3, 202]]);
+    assertEquals(started.length, 1);
+  });
+});
+
+test("the batch route leaves `starts` items unconstrained and declares the optional hookSecret", async () => {
+  const { parseSpec } = await import("@nanobpm/urban/toolkit");
+  const { readFileSync } = await import("node:fs");
+  const doc: any = parseSpec(readFileSync(new URL("../openapi.yaml", import.meta.url), "utf8"));
+  const op = doc.paths["/actions/start/feature-batch"].post;
+  const items = op.requestBody.content["application/json"].schema.properties.starts.items;
+  assertEquals(items.type, undefined);
+  assertEquals(op.security, [{ hookSecret: [] }, {}]);
+});

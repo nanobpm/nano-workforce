@@ -11540,6 +11540,9 @@ paths:
         an entry whose run is still live re-reports `already-active`, but an entry whose run has
         already FINISHED starts a new run on retry — retry only the entries that were not accepted.
         Operator-only: when the shared hook secret is configured, `x-hook-secret` must match (else 401)."
+      security:
+        - hookSecret: []
+        - {}
       requestBody:
         required: true
         content:
@@ -11551,9 +11554,10 @@ paths:
               properties:
                 starts:
                   type: array
+                  # items deliberately unconstrained (like GithubAgentCallBatch.records): a malformed entry
+                  # must reach per-entry FeatureStart validation, not reject the whole batch.
                   items:
-                    type: object
-                    description: A startFeature request body (FeatureStart); validated per entry by startFeature.
+                    description: A startFeature request body (FeatureStart); validated per entry against FeatureStart.
                   description: One startFeature request body per issue (1 to 50 entries; checked by the operation).
       responses:
         "200":

@@ -4,7 +4,7 @@
 // There is NO second start implementation here: every entry is dispatched through the SAME
 // `startFeature` operation (its validation, admission, idempotency, in-flight coalescing and its ONE
 // intake log line), sequentially, and its HTTP status + body are reported per entry. The route only
-// validates the envelope; each item is validated by `startFeature` itself, so an invalid item is a
+// validates the envelope; each item is shape-checked against the canonical FeatureStart schema and then by `startFeature` itself, so an invalid item is a
 // per-entry 400 and never blocks its valid siblings. The batch is 200 when every entry was accepted
 // (2xx), else 207 with the per-entry `results`.
 //
@@ -12,6 +12,7 @@
 // Bounded: a batch-wide deadline stops dispatching new entries; every unattempted entry is reported
 // explicitly as `not-attempted` (status 503), so a caller always learns which entries took effect.
 
+import { validateComponentShape } from "../app/deliveryGraphShape.ts";
 import { envVar } from "../app/version.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
 import startFeature, { startFeatureKey } from "./startFeature.ts";
@@ -46,6 +47,13 @@ export default defineOperation("startFeatureBatch", async (input, app) => {
     const issue = startFeatureKey(entry);
     if (Date.now() >= deadline) {
       results.push({ index, issue, status: 503, ok: false, body: { error: "not-attempted: batch deadline reached; retry this entry" } });
+      continue;
+    }
+    // Each entry bypasses the typed single-start route, so apply the SAME canonical FeatureStart schema
+    // the runtime enforces there; a shape failure is an indexed per-entry 400, never a lax dispatch.
+    const shape = validateComponentShape("FeatureStart", entry);
+    if (shape.length > 0) {
+      results.push({ index, issue, status: 400, ok: false, body: { error: "invalid FeatureStart entry", errors: shape } });
       continue;
     }
     let status = 500;
