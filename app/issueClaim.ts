@@ -152,13 +152,19 @@ export interface ClaimLedger {
   owns(runKey: string, repo: string, issueNumber: number): Promise<boolean>;
   /** The run's ledger state for the issue (`null` when it has no row). */
   state(runKey: string, repo: string, issueNumber: number): Promise<ClaimLedgerState | null>;
-  mark(runKey: string, repo: string, issueNumber: number, state: ClaimLedgerState): Promise<void>;
+  /** Record `state`; with `instance`, also record the owning process instance (the acquirer). */
+  mark(runKey: string, repo: string, issueNumber: number, state: ClaimLedgerState, instance?: string): Promise<void>;
+  /** The process instance that last acquired the row (`null` when unrecorded). A run key (`featureKey`)
+   *  is reused by a replacement run, so this — not the run key — tells a stale job from the owner. */
+  instance(runKey: string, repo: string, issueNumber: number): Promise<string | null>;
 }
 
 /** Where a claim lives in the ledger: both or neither are given. */
 export interface ClaimRef {
   ledger: ClaimLedger;
   runKey: string;
+  /** The acting job's process instance key; recorded on acquisition, checked on release. */
+  instance?: string;
 }
 
 /** The result of one claim evaluation. */
@@ -238,13 +244,13 @@ async function claimIssueUnlocked(
     return await claimIssueUnlocked(io, repo, issueNumber, { ...opts, claimedByUs: false });
   }
   if (decision === "ours") {
-    if (prior && ref) await ref.ledger.mark(ref.runKey, repo, issueNumber, "held");
+    if (prior && ref) await ref.ledger.mark(ref.runKey, repo, issueNumber, "held", ref.instance);
     return { outcome: "ours", holders: [], claimedByUs: prior };
   }
   if (decision === "held") return { outcome: "held", holders: assignees, claimedByUs: prior };
   // Record the intent BEFORE the write: if the POST lands but this job's completion is lost, the replay
   // (and the poller's release of an ended run) still knows this run added the assignment.
-  if (ref) await ref.ledger.mark(ref.runKey, repo, issueNumber, "claiming");
+  if (ref) await ref.ledger.mark(ref.runKey, repo, issueNumber, "claiming", ref.instance);
   if (!(await io.addAssignee(repo, issueNumber, self))) return { outcome: "unknown", holders: [], claimedByUs: prior || !!ref };
   const before = new Set(assignees.map((a) => a.toLowerCase()));
   const after = await io.assignees(repo, issueNumber);
@@ -257,7 +263,7 @@ async function claimIssueUnlocked(
     if (ref) await ref.ledger.mark(ref.runKey, repo, issueNumber, removed ? "released" : "release_pending");
     return { outcome: "held", holders: contenders, claimedByUs: !removed };
   }
-  if (ref) await ref.ledger.mark(ref.runKey, repo, issueNumber, "held");
+  if (ref) await ref.ledger.mark(ref.runKey, repo, issueNumber, "held", ref.instance);
   return { outcome: "claimed", holders: [], claimedByUs: true };
 }
 
@@ -277,6 +283,13 @@ export async function releaseIssueClaim(
 ): Promise<boolean> {
   return await withClaimLock(repo, issueNumber, async () => {
     if (guard && !(await guard())) return false;
+    // A stale job from a replaced instance never releases (PR #1669 review): the run key is reused by a
+    // replacement run, so ownership is the recorded acquiring instance, checked under the claim lock.
+    if (ref?.instance) {
+      const owner = await ref.ledger.instance(ref.runKey, repo, issueNumber);
+      // Settled for THIS instance: nothing of its own is left; the row and assignment are untouched.
+      if (owner !== null && owner !== ref.instance) return true;
+    }
     return await releaseUnlocked(io, repo, issueNumber, claimedByUs, ref);
   });
 }

@@ -132,11 +132,13 @@ test("feature.bpmn: the claim precedes the repo lock and every escalation answer
   assert.ok(!flows.includes("gw-readiness->gw-lock-join"), "the repo lock is never taken before the claim");
 });
 
-function memLedger(): ClaimLedger & { rows: Map<string, ClaimLedgerState> } {
+function memLedger(): ClaimLedger & { rows: Map<string, ClaimLedgerState>; owners: Map<string, string> } {
   const rows = new Map<string, ClaimLedgerState>();
+  const owners = new Map<string, string>();
   const k = (run: string, repo: string, n: number) => `${run}|${repo}|${n}`;
   return {
     rows,
+    owners,
     async owns(run, repo, n) {
       const s = rows.get(k(run, repo, n));
       return s === "claiming" || s === "held" || s === "release_pending";
@@ -144,8 +146,12 @@ function memLedger(): ClaimLedger & { rows: Map<string, ClaimLedgerState> } {
     async state(run, repo, n) {
       return rows.get(k(run, repo, n)) ?? null;
     },
-    async mark(run, repo, n, state) {
+    async mark(run, repo, n, state, instance) {
       rows.set(k(run, repo, n), state);
+      if (instance) owners.set(k(run, repo, n), instance);
+    },
+    async instance(run, repo, n) {
+      return owners.get(k(run, repo, n)) ?? null;
     },
   };
 }
@@ -199,6 +205,24 @@ test("pr.issue-claim-release: ledger ownership releases without the variable; a 
   const ok = fakeIo(["nwf", "alice"]);
   assert.deepEqual(await runRelease(ok, { repo: "o/r", issueNumber: 1, featureKey: "f1" }, ledger), { issueClaimedByUs: false });
   assert.deepEqual(ok.list, ["alice"]);
+  assert.equal(ledger.rows.get("f1|o/r|1"), "released");
+});
+
+test("pr.issue-claim-release: a stale job from a replaced instance never releases the replacement's claim", async () => {
+  // Instance 100 claimed, was cancelled; replacement 200 reuses the featureKey and acquires the claim.
+  const ledger = memLedger();
+  await claimIssue(fakeIo([]), "o/r", 1, { ref: { ledger, runKey: "f1", instance: "100" } });
+  const io = fakeIo(["nwf"]);
+  await claimIssue(io, "o/r", 1, { ref: { ledger, runKey: "f1", instance: "200" } });
+  assert.equal(ledger.owners.get("f1|o/r|1"), "200");
+  // The stale release job (instance 100), even carrying issueClaimedByUs=true, must not touch it.
+  const stale = await runRelease(io, { repo: "o/r", issueNumber: 1, featureKey: "f1", issueClaimedByUs: true }, ledger, "100");
+  assert.deepEqual(stale, { issueClaimedByUs: false });
+  assert.deepEqual(io.list, ["nwf"]);
+  assert.equal(ledger.rows.get("f1|o/r|1"), "held");
+  // The owning instance's release still works.
+  assert.deepEqual(await runRelease(io, { repo: "o/r", issueNumber: 1, featureKey: "f1" }, ledger, "200"), { issueClaimedByUs: false });
+  assert.deepEqual(io.list, []);
   assert.equal(ledger.rows.get("f1|o/r|1"), "released");
 });
 

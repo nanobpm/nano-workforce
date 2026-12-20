@@ -45,14 +45,24 @@ export function dbClaimLedger(data: DataLayer): ClaimLedger {
       const st = rows[0]?.state;
       return CLAIM_STATES.find((s) => s === st) ?? null;
     },
-    async mark(runKey, repo, issueNumber, state) {
+    async mark(runKey, repo, issueNumber, state, instance) {
       await data
         .open()
         .exec(
-          `INSERT INTO "issue_claims" ("repo","issue_number","run_key","state","updated_at") VALUES (?,?,?,?,?)
-             ON CONFLICT ("repo","issue_number","run_key") DO UPDATE SET "state" = excluded."state", "updated_at" = excluded."updated_at"`,
-          [repo, issueNumber, runKey, state, new Date().toISOString()],
+          `INSERT INTO "issue_claims" ("repo","issue_number","run_key","state","updated_at","instance_key") VALUES (?,?,?,?,?,?)
+             ON CONFLICT ("repo","issue_number","run_key") DO UPDATE SET "state" = excluded."state", "updated_at" = excluded."updated_at",
+               "instance_key" = COALESCE(excluded."instance_key", "issue_claims"."instance_key")`,
+          [repo, issueNumber, runKey, state, new Date().toISOString(), instance ?? null],
         );
+    },
+    async instance(runKey, repo, issueNumber) {
+      const rows = await data
+        .open()
+        .query<{ instance_key: string | null }>(
+          `SELECT "instance_key" FROM "issue_claims" WHERE "repo" = ? COLLATE NOCASE AND "issue_number" = ? AND "run_key" = ?`,
+          [repo, issueNumber, runKey],
+        );
+      return rows[0]?.instance_key ?? null;
     },
   };
 }

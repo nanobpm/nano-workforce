@@ -15,11 +15,11 @@ interface In {
   featureKey?: unknown;
 }
 
-export async function runRelease(io: ClaimIo, vars: In, ledger?: ClaimLedger): Promise<{ issueClaimedByUs: boolean }> {
+export async function runRelease(io: ClaimIo, vars: In, ledger?: ClaimLedger, instance?: string): Promise<{ issueClaimedByUs: boolean }> {
   const repo = typeof vars.repo === "string" ? vars.repo.trim() : "";
   const issueNumber = typeof vars.issueNumber === "number" ? vars.issueNumber : Number(vars.issueNumber);
   const runKey = typeof vars.featureKey === "string" ? vars.featureKey.trim() : "";
-  const ref = ledger && runKey ? { ledger, runKey } : undefined;
+  const ref = ledger && runKey ? { ledger, runKey, instance } : undefined;
   const valid = !!repo && Number.isInteger(issueNumber) && issueNumber > 0;
   // Ownership is the variable OR the durable ledger (a claim job whose completion was lost).
   const claimed = vars.issueClaimedByUs === true || (valid && ref ? await ref.ledger.owns(runKey, repo, issueNumber) : false);
@@ -31,7 +31,7 @@ export async function runRelease(io: ClaimIo, vars: In, ledger?: ClaimLedger): P
 
 export function makeHandler(io: () => ClaimIo): AppJobHandler<In, { issueClaimedByUs: boolean }> {
   return async (job, app) => {
-    const out = await runRelease(io(), job.variables, app?.data ? dbClaimLedger(app.data) : undefined);
+    const out = await runRelease(io(), job.variables, app?.data ? dbClaimLedger(app.data) : undefined, String(job.processInstanceKey));
     app?.log?.info("issue-claim-release", { repo: job.variables.repo, issueNumber: job.variables.issueNumber, stillClaimed: out.issueClaimedByUs });
     return out;
   };

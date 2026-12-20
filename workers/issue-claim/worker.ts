@@ -26,7 +26,7 @@ export interface ClaimOut extends Record<string, unknown> {
 }
 
 /** Pure-ish: the claim step's result variables for one job's inputs. */
-export async function runClaim(io: ClaimIo, vars: In, ledger?: ClaimLedger): Promise<ClaimOut> {
+export async function runClaim(io: ClaimIo, vars: In, ledger?: ClaimLedger, instance?: string): Promise<ClaimOut> {
   const repo = typeof vars.repo === "string" ? vars.repo.trim() : "";
   const issueNumber = typeof vars.issueNumber === "number" ? vars.issueNumber : Number(vars.issueNumber);
   const prior = vars.issueClaimedByUs === true;
@@ -34,7 +34,7 @@ export async function runClaim(io: ClaimIo, vars: In, ledger?: ClaimLedger): Pro
     return { claimOutcome: "unknown", claimHolders: "", issueClaimedByUs: prior, claimTakeover: false };
   }
   const runKey = typeof vars.featureKey === "string" ? vars.featureKey.trim() : "";
-  const ref = ledger && runKey ? { ledger, runKey } : undefined;
+  const ref = ledger && runKey ? { ledger, runKey, instance } : undefined;
   const r = await claimIssue(io, repo, issueNumber, { takeover: vars.claimTakeover === true, claimedByUs: prior, ref });
   // The take-over flag is one-shot: reset it so a later re-check never silently re-takes the issue.
   return { claimOutcome: r.outcome, claimHolders: formatHolders(r.holders), issueClaimedByUs: r.claimedByUs, claimTakeover: false };
@@ -42,7 +42,7 @@ export async function runClaim(io: ClaimIo, vars: In, ledger?: ClaimLedger): Pro
 
 export function makeHandler(io: () => ClaimIo): AppJobHandler<In, ClaimOut> {
   return async (job, app) => {
-    const out = await runClaim(io(), job.variables, app?.data ? dbClaimLedger(app.data) : undefined);
+    const out = await runClaim(io(), job.variables, app?.data ? dbClaimLedger(app.data) : undefined, String(job.processInstanceKey));
     if (out.claimOutcome === "unknown") app?.log?.warn("issue-claim: claim could not be evaluated; continuing", { repo: job.variables.repo, issueNumber: job.variables.issueNumber });
     else app?.log?.info("issue-claim", { repo: job.variables.repo, issueNumber: job.variables.issueNumber, outcome: out.claimOutcome });
     return out;
