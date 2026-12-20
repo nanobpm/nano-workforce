@@ -1,3 +1,9 @@
+## [0.317.1](https://github.com/nanobpm/nano-workforce/compare/v0.317.0...v0.317.1) (2026-12-20)
+
+### Bug Fixes
+
+* **plan-fanout:** escalate a stalled capability preflight when onTimeout = escalate ([#1739](https://github.com/nanobpm/nano-workforce/issues/1739)) ([bb9cac1](https://github.com/nanobpm/nano-workforce/commit/bb9cac10996e885b7c83b939f3dfe8b24ec7de9f)), closes [#1147](https://github.com/nanobpm/nano-workforce/issues/1147) [#1303](https://github.com/nanobpm/nano-workforce/issues/1303)
+
 ## [0.317.0](https://github.com/nanobpm/nano-workforce/compare/v0.316.0...v0.317.0) (2026-12-20)
 
 ### Features
