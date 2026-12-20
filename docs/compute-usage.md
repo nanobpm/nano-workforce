@@ -249,3 +249,29 @@ it enables no guidance and changes no verification gate.
 - **Sample sizes.** An arm or segment (repo, stage, model) below `minSample` runs is flagged
   `insufficient-sample` and its comparison is withheld. Control vs advisory is a randomized
   comparison; anything against baseline is observational. No comparison is labelled causal.
+
+## Wrapped versus mixed commands (issue #1706)
+
+`app/commandClassifier.ts` ignores segments that carry no workload of their own, so a single test
+run keeps its family, kind and scope when it is wrapped:
+
+- environment assignments and timing/scheduling wrappers: `env`, `time`, `nice`, `ionice`,
+  `taskset`, `timeout`, `stdbuf`, `nohup`, `sudo` (`ionice -p` / `taskset -p` act on an existing
+  process and are not unwrapped);
+- redirections (`> out.log 2>&1`, `&>`), dropped by the tokenizer;
+- exit-status plumbing and shell state: `exit`, `return`, `wait`, `ulimit`, `unset`, `set`,
+  `shopt`, `[[ … ]]`, `test`, and bare `rc=$?` assignments;
+- passive output filters: `tee`, `tail`, `head`, `grep`, `ts`, `nl`, `fold`, `strip-ansi`,
+  `ansi2txt` and similar.
+
+Anything else stays conservative. Two or more substantive commands (`npm test && cargo test`,
+`npm run build && npm test`) are `compound` and their CPU is never split or charged to tests.
+`source`, `xargs` and other dynamic commands count as substantive. Command substitution,
+subshells, heredocs and unterminated quotes are `malformed`. Quoted operators are data.
+
+Classification happens when a row is collected. Rows already stored keep the label they were
+given; they are not reclassified and no transcript is replayed. So a share of `compound` CPU in a
+window that starts before this change is historical, and it falls only as new rows arrive. To
+measure what is still unattributed, compare `GET /app/api/compute/breakdown?by=kind` (or
+`by=command`) over a window that starts after the upgrade: the `compound` and `unknown` groups'
+`cpuSeconds` are the residual.
