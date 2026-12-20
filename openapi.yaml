@@ -6748,7 +6748,7 @@ paths:
       x-cli:
         command: [status]
         table:
-          columns: [prKey, kind, status, round, merge.effective, openEscalation.kind, updatedAt]
+          columns: [prKey, runKey, subjectKey, kind, status, round, merge.effective, openEscalation.kind, updatedAt]
       summary: List every tracked PR currently in flight (not converged/abandoned), newest-updated first. Optional filters (issue 1060) combine with AND; page.totalItems is the filtered count.
       security:
         - hookSecret: []

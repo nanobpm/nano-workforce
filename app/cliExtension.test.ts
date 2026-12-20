@@ -187,6 +187,8 @@ type Schema = {
 	oneOf?: Schema[];
 	anyOf?: Schema[];
 	allOf?: Schema[];
+	required?: string[];
+	nullable?: boolean;
 };
 type ListSpec = {
 	paths?: Record<string, Record<string, { operationId?: string; responses?: Record<string, { content?: Record<string, { schema?: Schema }> }> }>>;
@@ -234,6 +236,26 @@ test("every list operation declares x-cli table columns that resolve against its
 		for (const c of columns) {
 			if (!pathResolves(spec, item, c.path.split("."))) problems.push(`${op.operationId}: column "${c.path}" not in item schema`);
 		}
+	}
+	assert(problems.length === 0, problems.join("; "));
+});
+
+test("listActivePrs table columns identify every row kind (pr, delivery, parked)", () => {
+	const spec: ListSpec = parseSpec(readFileSync(SPEC_PATH, "utf8"));
+	const op = ops().find((o) => o.operationId === "listActivePrs");
+	const columns = new Set((op?.cli?.table?.columns ?? []).map((c) => c.path));
+	const IDENTIFIERS = ["prKey", "runKey", "subjectKey", "processInstanceKey"];
+	const variants = spec.components?.schemas?.ActivePrList?.properties?.items?.items?.oneOf ?? [];
+	assert(variants.length === 3, `expected 3 item variants, found ${variants.length}`);
+	const problems: string[] = [];
+	for (const v of variants) {
+		const name = v.$ref?.split("/").pop() ?? "";
+		const s = spec.components?.schemas?.[name];
+		const required = new Set(s?.required ?? []);
+		const ok = IDENTIFIERS.some(
+			(id) => columns.has(id) && required.has(id) && s?.properties?.[id] !== undefined && s.properties[id]?.nullable !== true,
+		);
+		if (!ok) problems.push(`${name}: no non-nullable identifier among the table columns`);
 	}
 	assert(problems.length === 0, problems.join("; "));
 });
