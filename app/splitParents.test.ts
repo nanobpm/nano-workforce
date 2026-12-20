@@ -379,3 +379,44 @@ test("pollSplitParents selects due runs and caps them BEFORE histories load; lis
   assert(historyQueries <= SPLIT_PARENT_MAX_PER_PASS * 3);
   assertEquals(checked.get("o/r#1"), 0);
 });
+
+test("#1765 review: candidates excluded after selection are throttled, so later eligible runs are reached", async () => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const raw = new DatabaseSync(":memory:");
+  raw.exec(
+    "CREATE TABLE feature_runs (feature_key TEXT, repo TEXT, issue_number INTEGER, pr_key TEXT, status TEXT);" +
+      "CREATE TABLE followup_harvests (pr_key TEXT, followup_count INTEGER, skipped INTEGER);" +
+      "CREATE TABLE followups (pr_key TEXT, issue_ref TEXT, reason TEXT, parent_ref TEXT);" +
+      "CREATE TABLE followup_prior_runs (feature_key TEXT, pr_key TEXT);",
+  );
+  const total = SPLIT_PARENT_MAX_PER_PASS + 1;
+  for (let i = 1; i <= total; i++) {
+    raw.prepare("INSERT INTO feature_runs VALUES (?, 'o/r', ?, ?, 'merged')").run(`o/r#${i}`, i, `o/r#${100 + i}`);
+    raw.prepare("INSERT INTO followup_harvests VALUES (?, 1, NULL)").run(`o/r#${100 + i}`);
+    if (i < total) {
+      // Excluded: a skipped prior harvest (variant 1) or a case-variant duplicate (variant 2).
+      if (i % 2) {
+        raw.prepare("INSERT INTO followup_prior_runs VALUES (?, ?)").run(`o/r#${i}`, `o/r#${500 + i}`);
+        raw.prepare("INSERT INTO followup_harvests VALUES (?, 0, 1)").run(`o/r#${500 + i}`);
+      } else raw.prepare("INSERT INTO feature_runs VALUES (?, 'O/R', ?, NULL, 'running')").run(`O/R#${i}`, i);
+    }
+  }
+  const db = { all: <T>(sql: string, params: unknown[] = []): T[] => raw.prepare(sql).all(...(params as never[])) as T[] };
+  const checked = new Map<string, number>();
+  const processed: string[] = [];
+  const pass = (t: number) =>
+    pollSplitParents({
+      ...settleDeps({}).deps,
+      issueClosure: async (_r: string, n: number) => {
+        processed.push(`o/r#${n}`);
+        return { state: "closed", reason: "completed" };
+      },
+      listRuns: async (select) => listMergedSplitRuns(db, select),
+      checked,
+      now: () => t,
+    });
+  await pass(1);
+  for (let i = 1; i < total; i++) assertEquals(checked.get(`o/r#${i}`), 1);
+  await pass(2);
+  assert(processed.includes(`o/r#${total}`));
+});

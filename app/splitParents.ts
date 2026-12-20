@@ -145,8 +145,18 @@ export async function pollSplitParents(deps: SplitParentDeps): Promise<{ closed:
       .sort((a, b) => (checked.get(a) ?? -Infinity) - (checked.get(b) ?? -Infinity))
       .slice(0, SPLIT_PARENT_MAX_PER_PASS);
   // Re-apply the selection to the returned rows: a reader that ignores `select` still gets throttled.
-  const rows = await deps.listRuns(select);
+  // Every key the cap admitted is stamped in the throttle even when the reader then excludes it (a
+  // skipped prior harvest, a case-variant duplicate): otherwise the same excluded keys would fill the
+  // cap every pass and starve later eligible runs (#1765 review).
+  const admitted = new Set<string>();
+  const rows = await deps.listRuns((keys) => {
+    const chosen = select(keys);
+    for (const k of chosen) admitted.add(k);
+    return chosen;
+  });
   const keep = new Set(select(rows.map((r) => r.feature_key)));
+  for (const k of keep) admitted.add(k);
+  for (const k of admitted) if (!rows.some((r) => r.feature_key === k)) checked.set(k, now);
   rows.sort((a, b) => (checked.get(a.feature_key) ?? -Infinity) - (checked.get(b.feature_key) ?? -Infinity));
   for (const run of rows) {
     if (budget <= 0) break;
