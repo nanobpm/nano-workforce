@@ -30,6 +30,7 @@ import { blockedOnOf, deriveEffectiveSettings, type EffectiveSettings } from "./
 import { freezeFollowUpPolicyOntoPr, recordPriorRunPr } from "./followUpPolicy.ts";
 import { coalesceTitle, fetchIssueLabels, fetchIssueTitle } from "./github.ts";
 import { activeStatusesFor, derivedTrackingTable } from "./instanceTracking.ts";
+import { CLAIM_WAIT_TIMEOUT } from "./issueClaim.ts";
 import { parseIssue } from "./issueParse.ts";
 import { issueReadCommand } from "./operatorFeedback.ts";
 import { ESCALATION_SLA_TIMEOUT, normalizeBaseBranch, type ParsedIssue, renderBaseBranchBrief } from "./plan.ts";
@@ -1234,6 +1235,9 @@ async function startFeatureSerialized(
     // (plan-fanout) deliberately DO NOT set this — their `issue` is the shared parent epic, which
     // must never be claimed per-slice.
     claimIssue: true,
+    // The launch generation persisted on the row (`launched_at`) BEFORE this instance exists: the claim
+    // worker fences a replaced launch's delayed job with it while `process_key` is unbound (PR #1669).
+    launchedAt: ts,
     // Seed the agent-result variables so the escalation loop + record worker can reference them
     // before the first `senior:feature` job completes (the harness merges the real values in).
     answer: null,
@@ -1246,6 +1250,9 @@ async function startFeatureSerialized(
     escalationSlaTimeout: ESCALATION_SLA_TIMEOUT,
     // Bound on the repo-lock wait (issue #1318): the `lock-wait` subprocess's drain-timeout boundary.
     lockDrainTimeout: LOCK_DRAIN_TIMEOUT,
+    // Bound on one "wait" answer to the issue-claim lock warning (issue #1349): the `claim-wait`
+    // subprocess's timer boundary re-escalates once it runs out.
+    claimWaitTimeout: CLAIM_WAIT_TIMEOUT,
     escalationAssignee: null,
     // Agent-task liveness SLA (issue #849): bounds the implement-cell's external agent task
     // (`implement-task`) — its interrupting timer boundary evaluates `=agentSlaTimeout` at timer
