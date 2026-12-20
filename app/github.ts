@@ -1663,6 +1663,13 @@ export function checkGateApps(rollup: RollupEntry[]): Record<string, (number | n
   return out;
 }
 
+/** The ONE set of settled check conclusions counted as a hard failure (issue #1423), shared by
+ * {@link failingCheckNames} and {@link checkConclusions} so a failure count can never omit a
+ * conclusion that a blocking verdict rejects. Covers every settled non-passing CheckRun conclusion
+ * and StatusContext state (`STALE` included): a red required check concluding STALE must route to
+ * fix-ci, not escalate with `failingChecks: 0`. */
+export const HARD_FAILURE_CONCLUSIONS: ReadonlySet<string> = new Set(["FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "ERROR", "STALE"]);
+
 /** Names of the checks whose result is a hard failure (as opposed to pending/success). Covers
  * both the CheckRun shape (`conclusion` + `name`/`workflowName`) and the legacy StatusContext
  * shape (`state` + `context`). The names are what the CI-fix agent is handed so it knows which
@@ -1675,7 +1682,7 @@ export function checkGateApps(rollup: RollupEntry[]): Record<string, (number | n
  * (PR #1396): `githubRequiredChecksVerdict` blocks on it, so omitting it here left `failingChecks` 0 and
  * escalated without spending the CI-fix budget. */
 export function failingCheckNames(rollup: RollupEntry[]): string[] {
-  const bad = new Set(["FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "ERROR", "STALE"]);
+  const bad = HARD_FAILURE_CONCLUSIONS;
   const names: string[] = [];
   const seen = new Set<string>();
   for (const c of latestRunPerCheck(rollup)) {
@@ -1778,15 +1785,15 @@ export function checkGateConclusions(rollup: RollupEntry[]): Record<string, stri
 }
 
 /** The ground-truth conclusion of each head check, keyed by check name — a SINGLE value per name,
- * reduced from {@link checkGateConclusions} failure-first: a hard failure (`FAILURE`, `TIMED_OUT`,
- * `CANCELLED`, `ACTION_REQUIRED`, `STARTUP_FAILURE`, `ERROR`) on ANY non-superseded gate wins over
+ * reduced from {@link checkGateConclusions} failure-first: a hard failure
+ * ({@link HARD_FAILURE_CONCLUSIONS}, `STALE` included) on ANY non-superseded gate wins over
  * another gate's green (a green `push` run must not satisfy a red required `pull_request` run of
  * the same name, issue #955), then a concluded result wins over a still-in-flight `""`, so a pending
  * gate never masks a settled one. This is the lossy single-conclusion projection kept for callers
  * that want one answer per name; the mergeability gate uses {@link checkGateConclusions} instead so
  * no retained gate's terminal conclusion is collapsed away before `acceptedConclusions` is honoured. */
 export function checkConclusions(rollup: RollupEntry[]): Record<string, string> {
-  const bad = new Set(["FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "ERROR"]);
+  const bad = HARD_FAILURE_CONCLUSIONS;
   const out: Record<string, string> = {};
   for (const [name, gates] of Object.entries(checkGateConclusions(rollup))) {
     let best = "";
@@ -2788,18 +2795,19 @@ const DEFAULT_BRANCH_TTL_MS = 5 * 60_000;
 
 /** The repo's default branch (e.g. `main`), memoized per repo for 5 min. A PR that targets the
  * default branch can never be a dead-end, so the guard short-circuits on it. `null` when no
- * transport is usable. */
-export async function fetchDefaultBranch(repo: string, token: string): Promise<string | null> {
+ * transport is usable. `opts.timeoutMs` (issue #1423) bounds the WHOLE lookup — the `gh` process, or
+ * the REST request AND its body read under one shared signal — so a poll-path caller cannot stall. */
+export async function fetchDefaultBranch(repo: string, token: string, opts: { timeoutMs?: number } = {}): Promise<string | null> {
   const hit = defaultBranchCache.get(repo);
   if (hit && Date.now() - hit.at < DEFAULT_BRANCH_TTL_MS) return hit.name;
   let name: string | null = null;
   if (await useGh()) {
-    const out = await runGh(["repo", "view", repo, "--json", "defaultBranchRef"], { site: "github.fetch-default-branch" });
+    const out = await runGh(["repo", "view", repo, "--json", "defaultBranchRef"], { site: "github.fetch-default-branch", timeoutMs: opts.timeoutMs });
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
     const j = JSON.parse(out) as { defaultBranchRef?: { name?: string } };
     name = j.defaultBranchRef?.name ?? null;
   } else if (token) {
-    const r = await githubFetch(`https://api.github.com/repos/${repo}`, { site: "github.fetch-default-branch",
+    const r = await githubFetch(`https://api.github.com/repos/${repo}`, { site: "github.fetch-default-branch", ...fetchSignal(opts.timeoutMs ?? 0),
       headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
     });
     if (!r.ok) throw await githubHttpErrorFrom(r);
@@ -4903,7 +4911,9 @@ const githubRequiredChecksCache = new Map<string, { at: number; names: GithubReq
 export async function fetchGithubRequiredChecks(repo: string, token: string): Promise<GithubRequiredCheck[]> {
   const hit = githubRequiredChecksCache.get(repo);
   if (hit && Date.now() - hit.at < DEFAULT_BRANCH_TTL_MS) return hit.names;
-  const branch = await fetchDefaultBranch(repo, token).catch(() => null);
+  // Bounded like every other policy read (issue #1423): `pollMerges` awaits this, so an unbounded
+  // default-branch lookup would stall the self-scheduling poll loop.
+  const branch = await fetchDefaultBranch(repo, token, { timeoutMs: GITHUB_POLICY_READ_TIMEOUT_MS }).catch(() => null);
   if (!branch) return [];
   const b = encodeURIComponent(branch);
   const [rules, protectionChecks, branchInfo] = await Promise.all([
