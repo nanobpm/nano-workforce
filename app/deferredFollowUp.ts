@@ -29,13 +29,16 @@ export function deferredFollowUpBody(args: { prUrl: string; head: string; summar
 
 /** Pure: the source PR backlink out of a deferred follow-up body (first matching line), else null. */
 export function parseDeferredSource(body: string): { prUrl: string; repo: string; number: number; sha7: string } | null {
-  // Two authored forms: the canonical `Deferred from <URL> at <sha>` and the closer-look assessor's
+  // Authored forms: the canonical `Deferred from <URL> at <sha>` and the closer-look assessor's
   // `Deferred from the review of <URL> (head \`<sha>\`)` — both must feed the release gate.
   // The EARLIEST recognised header wins: a later line (e.g. a quoted canonical backlink inside an
   // assessor follow-up's findings) must never re-attribute the follow-up to another PR.
   const matches = [
     /^Deferred from (https:\/\/github\.com\/\S+) at ([0-9a-f]{7,40})\b/im.exec(body),
     /^Deferred from the review of (https:\/\/github\.com\/\S+?)\s+\(head `?([0-9a-f]{7,40})\b/im.exec(body),
+    // Legacy round-cap form (pre-#1359 app/autoAccept.ts): the URL on the header line, the sha on a
+    // later `Head sha:` line. Already-filed issues still carry it, so the gate must still see them.
+    /^Residual review findings auto-accepted on (https:\/\/github\.com\/\S+)[^\n]*\n[\s\S]*?^Head sha:\s*`?([0-9a-f]{7,40})\b/im.exec(body),
   ].filter((x): x is RegExpExecArray => x !== null);
   if (matches.length === 0) return null;
   const m = matches.reduce((a, b) => (b.index < a.index ? b : a));

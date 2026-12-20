@@ -317,3 +317,13 @@ test("#1359 the earliest recognised source header wins over a later backlink in 
     "Deferred from https://github.com/o/r/pull/7 at 68de21c\n\nDeferred from the review of https://github.com/o/r/pull/42 (head `abcdef1`).\n";
   assert.equal(parseDeferredSource(canonicalFirst)?.number, 7);
 });
+
+test("#1359 parseDeferredSource still recognises the legacy round-cap follow-up body", () => {
+  const body =
+    "<!-- nano-auto-accept-follow-up: o/r#9 abc -->\n" +
+    "Residual review findings auto-accepted on https://github.com/o/r/pull/9 after 3 assessment round(s) " +
+    "(opt-in `autoAcceptAfterRounds`, issue https://github.com/nanobpm/nano-workforce/issues/1133).\n\n" +
+    "Head sha: `68de21c0123456789`\n\n## Findings (verbatim, head-current review)\n\n> Deferred from https://github.com/x/y/pull/1 at 1234567\n";
+  assert.deepEqual(parseDeferredSource(body), { prUrl: "https://github.com/o/r/pull/9", repo: "o/r", number: 9, sha7: "68de21c" });
+  assert.equal(parseDeferredSource("Residual review findings auto-accepted on https://github.com/o/r/pull/9\n\nno sha"), null);
+});
