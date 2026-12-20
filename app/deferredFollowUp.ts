@@ -346,17 +346,20 @@ export function recordDeferredFollowUp(
 ): void {
   const now = new Date().toISOString();
   const filedAt = canonicalTimestamp(row.filedAt);
+  const authoritativeStamp = Boolean(opts.authoritative && filedAt);
   const src = (col: string) => (opts.authoritative ? `excluded.${col}` : `COALESCE(excluded.${col}, deferred_followups.${col})`);
   db.run(
-    "INSERT INTO deferred_followups (issue_key, repo, issue_number, issue_url, title, source_pr_url, source_sha7, state, filed_at, updated_at, rev) " +
-      `VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ${NEXT_REV}) ON CONFLICT(issue_key) DO UPDATE SET title = excluded.title, ` +
+    "INSERT INTO deferred_followups (issue_key, repo, issue_number, issue_url, title, source_pr_url, source_sha7, state, filed_at, filed_at_authoritative, updated_at, rev) " +
+      `VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ${authoritativeStamp ? "1" : "NULL"}, ?, ${NEXT_REV}) ON CONFLICT(issue_key) DO UPDATE SET title = excluded.title, ` +
       `source_pr_url = ${src("source_pr_url")}, ` +
       `source_sha7 = ${src("source_sha7")}, state = ${opts.authoritative ? "'open'" : "deferred_followups.state"}, ` +
-      // One clock source (issue #1408): GitHub's own createdAt (an authoritative refresh) wins outright;
-      // otherwise keep the earliest stamp seen, so a local-clock re-record never ages an issue forward.
-      (opts.authoritative && filedAt
-        ? "filed_at = excluded.filed_at, "
-        : "filed_at = CASE WHEN excluded.filed_at < deferred_followups.filed_at THEN excluded.filed_at ELSE deferred_followups.filed_at END, ") +
+      // One clock source (issue #1408): GitHub's own createdAt (an authoritative refresh) wins outright
+      // and is marked authoritative; a non-authoritative write never replaces an authoritative stamp
+      // (a host clock behind GitHub can't age it backwards); among provisional stamps the earliest wins.
+      (authoritativeStamp
+        ? "filed_at = excluded.filed_at, filed_at_authoritative = 1, "
+        : "filed_at = CASE WHEN deferred_followups.filed_at_authoritative IS NULL AND excluded.filed_at < deferred_followups.filed_at " +
+          "THEN excluded.filed_at ELSE deferred_followups.filed_at END, ") +
       `updated_at = excluded.updated_at, rev = excluded.rev${opts.asOf !== undefined ? " WHERE deferred_followups.rev <= ?" : ""}`,
     [
       deferredIssueKey(row.repo, row.number), row.repo, row.number, row.url, row.title, row.sourcePrUrl, row.sourceSha7, filedAt ?? now, now,
