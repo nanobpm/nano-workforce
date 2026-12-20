@@ -134,6 +134,7 @@ import { type IssueComment, listIssueComments, retryOutstandingIssuePrLinks } fr
 import { pollLineage } from "./lineage.ts";
 import { DEQUEUED_OUTCOME, hasOutstandingQueueEntry, type NativeArmProbe, outstandingQueueEntry, queueObservationGeneration, recordDequeued } from "./mergeAudit.ts";
 import { mergeGroupWaitReason, pendingSkewRoute, recordMergeGroupEviction, routedRow, skewRouteOverride } from "./mergeGroupSkew.ts";
+import { recordPipeline } from "./pipeline.ts";
 import { type RebaseReviewDecision, rebaseReviewDecision, recordRebaseDecision, reviewVerdictClean } from "./rebaseReviewCarry.ts";
 
 /** The GitHub-backed {@link NativeArmProbe} for `prKey` (issue #1140): asked before an expired native
@@ -6659,6 +6660,11 @@ export function sampleCapacity(
       : [];
     const state = deriveCapacityState(jobs, workers, { now: nowMs, baseTypes: AGENT_SLA_JOB_TYPES });
     recordCapacitySamples(db, state, new Date(nowMs).toISOString());
+    try {
+      recordPipeline(db, state, nowMs);
+    } catch (err) {
+      console.error(`[poller] pipeline sample: ${err instanceof Error ? err.message : String(err)}`);
+    }
     const hour = Math.floor(nowMs / 3_600_000);
     // Advance the hour marker only after the rollup actually ran: a deferral (another transaction
     // open on the shared connection) or a throw retries on the next pass, not next hour.
