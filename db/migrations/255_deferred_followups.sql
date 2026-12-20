@@ -21,6 +21,8 @@ CREATE TABLE IF NOT EXISTS deferred_followups (
   rev INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS ix_deferred_followups_repo_state ON deferred_followups (repo COLLATE NOCASE, state);
+-- MAX(rev) runs on every write and every refresh: index it so it is an O(log n) seek, not a scan.
+CREATE INDEX IF NOT EXISTS ix_deferred_followups_rev ON deferred_followups (rev);
 
 CREATE VIEW IF NOT EXISTS deferred_followups_open AS
 SELECT

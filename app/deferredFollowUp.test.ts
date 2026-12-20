@@ -327,3 +327,14 @@ test("#1359 parseDeferredSource still recognises the legacy round-cap follow-up 
   assert.deepEqual(parseDeferredSource(body), { prUrl: "https://github.com/o/r/pull/9", repo: "o/r", number: 9, sha7: "68de21c" });
   assert.equal(parseDeferredSource("Residual review findings auto-accepted on https://github.com/o/r/pull/9\n\nno sha"), null);
 });
+
+test("#1359 MAX(rev) (run on every write) is served by an index, not a full-table scan", () => {
+  const db = new DatabaseSync(":memory:");
+  db.exec(readFileSync(new URL("../db/migrations/255_deferred_followups.sql", import.meta.url), "utf8"));
+  const plan = db
+    .prepare("EXPLAIN QUERY PLAN SELECT COALESCE(MAX(rev), 0) FROM deferred_followups")
+    .all()
+    .map((r) => String(r.detail))
+    .join("\n");
+  assert.match(plan, /ix_deferred_followups_rev/);
+});
