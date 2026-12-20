@@ -4344,6 +4344,12 @@ export const REOPEN_PENDING_PREFIX = "reopen-pending:";
  * succeeds). Only this phase proves the nudge ran; an OPEN PR still on the intent-only phase is re-nudged. */
 export const REOPEN_CLOSED_PREFIX = "reopen-closed:";
 
+/** Every `fresh_head_run_head` prefix that is recovery evidence a replacement run owns (reopen or draft
+ * toggle, either phase). A value with none of these prefixes is an ordinary completed head. */
+export const RECOVERY_MARKER_PREFIXES: readonly string[] = [REOPEN_PENDING_PREFIX, REOPEN_CLOSED_PREFIX, TOGGLE_PENDING_PREFIX, TOGGLE_CONVERTED_PREFIX];
+/** SQL predicate (binds one `LIKE` pattern per {@link RECOVERY_MARKER_PREFIXES} entry): the row holds no recovery marker. */
+export const NO_RECOVERY_MARKER_SQL = `("fresh_head_run_head" IS NULL OR (${RECOVERY_MARKER_PREFIXES.map(() => `"fresh_head_run_head" NOT LIKE ?`).join(" AND ")}))`;
+
 export function reopenPendingMarker(head: string): string {
   return `${REOPEN_PENDING_PREFIX}${head}`;
 }
@@ -4639,10 +4645,12 @@ export async function maybeEnsureFreshHeadRun(
       // PR #1673 review: a replacement took the row while our confirmed close was in flight. Grant the
       // stale run no authority over the replacement's own marker, but never leave the app-closed PR
       // markerless (recovery would abandon it as a human closure): record the operation-scoped
-      // confirmed-close evidence only where the replacement has no marker of its own.
+      // confirmed-close evidence unless the replacement holds recovery evidence of its own (a reopen or
+      // toggle marker). An ordinary completed-head value is NOT recovery evidence: leaving it would let
+      // pr.merge abandon the app-closed PR, so it is replaced (the head is re-recorded once reopened).
       const res = await data
         .open()
-        .exec(`UPDATE "pull_requests" SET "fresh_head_run_head" = ?, "updated_at" = ? WHERE "pr_key" = ? AND "fresh_head_run_head" IS NULL`, [reopenClosedMarker(reopenHeadNow), now(), prKey])
+        .exec(`UPDATE "pull_requests" SET "fresh_head_run_head" = ?, "updated_at" = ? WHERE "pr_key" = ? AND ${NO_RECOVERY_MARKER_SQL}`, [reopenClosedMarker(reopenHeadNow), now(), prKey, ...RECOVERY_MARKER_PREFIXES.map((p) => `${p}%`)])
         .catch(() => undefined);
       if ((res?.changed ?? 0) > 0) closedPersisted = true;
     }

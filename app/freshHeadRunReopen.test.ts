@@ -241,12 +241,39 @@ test("maybeEnsureFreshHeadRun: a run replaced during an in-flight close never ov
   const { data, row } = memData(seed);
   const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", REOPEN, "waiting", state(), seed, async (_r, _n, _a, _c, _v, onClosing, _o, onClosed) => {
     await onClosing?.();
-    Object.assign(row(), { process_key: "new", fresh_head_run_head: "theirs" });
+    Object.assign(row(), { process_key: "new", fresh_head_run_head: reopenPendingMarker("h2") });
     await onClosed?.();
     return "closed";
   });
   assertEquals(ret, false);
-  assertEquals([row().process_key, row().fresh_head_run_head], ["new", "theirs"]);
+  assertEquals([row().process_key, row().fresh_head_run_head], ["new", reopenPendingMarker("h2")]);
+});
+
+for (const theirs of ["toggle-pending:h2", "toggle-converted:h2", "reopen-closed:h2"]) {
+  test(`maybeEnsureFreshHeadRun: a replacement's recovery marker ${theirs} survives a stale confirmed close — PR #1673 review`, async () => {
+    const seed = prRow({ process_key: "old" });
+    const { data, row } = memData(seed);
+    await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", REOPEN, "waiting", state(), seed, async (_r, _n, _a, _c, _v, onClosing, _o, onClosed) => {
+      await onClosing?.();
+      Object.assign(row(), { process_key: "new", fresh_head_run_head: theirs });
+      await onClosed?.();
+      return "closed";
+    });
+    assertEquals(row().fresh_head_run_head, theirs);
+  });
+}
+
+test("maybeEnsureFreshHeadRun: a replacement holding an ordinary completed head gets the confirmed-close evidence — PR #1673 review", async () => {
+  const seed = prRow({ process_key: "old" });
+  const { data, row } = memData(seed);
+  const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", REOPEN, "waiting", state(), seed, async (_r, _n, _a, _c, _v, onClosing, _o, onClosed) => {
+    await onClosing?.();
+    Object.assign(row(), { process_key: "new", fresh_head_run_head: "h2" });
+    await onClosed?.();
+    return "closed";
+  });
+  assertEquals(ret, false);
+  assertEquals([row().process_key, row().fresh_head_run_head], ["new", reopenClosedMarker("h1")]);
 });
 
 test("maybeEnsureFreshHeadRun: a zero-row confirmed-close write is not persisted; the markerless replacement gets the close evidence — PR #1673 review", async () => {
