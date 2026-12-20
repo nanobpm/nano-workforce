@@ -42,29 +42,38 @@ async function startStalled(probe: Record<string, unknown>, probeTimeout: string
   return engine;
 }
 
-/** Escalate once at `boundH` hours, acknowledge, then assert the quiet window lasts `windowH` hours. */
-async function assertAckWindow(engine: WasmEngineClient, boundH: number, windowH: number): Promise<void> {
-  await engine.advanceTime((boundH + 1) * HOUR);
+const MINUTE = 60_000;
+
+/**
+ * Assert the stalled probe escalates exactly at `boundMs` (not before, promptly after), then that
+ * the acknowledged quiet window lasts exactly `windowMs` (no re-escalation one minute before it,
+ * exactly one a minute after it) — so neither deadline can drift early without failing.
+ */
+async function assertAckWindow(engine: WasmEngineClient, boundMs: number, windowMs: number): Promise<void> {
+  const slack = Math.min(MINUTE, boundMs / 2);
+  await engine.advanceTime(boundMs - slack);
+  assertEquals((await open(engine)).length, 0, "no escalation before the probe's own bound");
+  await engine.advanceTime(2 * slack);
   const first = await open(engine);
   assertEquals(first.length, 1, "the stalled probe escalates on its own bound");
   await engine.completeUserTask(first[0] ?? "", { resolution: "acknowledge" });
-  await engine.advanceTime((windowH - 2) * HOUR);
-  assertEquals((await open(engine)).length, 0, `no re-escalation before the ${windowH}h acknowledged window`);
-  await engine.advanceTime(4 * HOUR);
-  assertEquals((await open(engine)).length, 1, `exactly one re-escalation after the ${windowH}h acknowledged window`);
+  await engine.advanceTime(windowMs - MINUTE);
+  assertEquals((await open(engine)).length, 0, "no re-escalation just before the acknowledged window");
+  await engine.advanceTime(2 * MINUTE);
+  assertEquals((await open(engine)).length, 1, "exactly one re-escalation just after the acknowledged window");
 }
 
 test("#1393: run-level probeTimeout P3D — acknowledging never shortens the window to P1D", async () => {
   const engine = await startStalled({ kind: "command", target: "upstream-landed" }, "P3D");
-  await assertAckWindow(engine, 72, 72);
+  await assertAckWindow(engine, 72 * HOUR, 72 * HOUR);
 });
 
 test("#1393: per-probe poll.timeoutMs above a day — the acknowledged window keeps the probe's own bound", async () => {
   const engine = await startStalled({ kind: "command", target: "upstream-landed", poll: { timeoutMs: 48 * HOUR } }, "PT1M");
-  await assertAckWindow(engine, 48, 48);
+  await assertAckWindow(engine, 48 * HOUR, 48 * HOUR);
 });
 
 test("#1393: per-probe poll.timeoutMs below a day — the acknowledged window stretches to the P1D cap", async () => {
   const engine = await startStalled({ kind: "command", target: "upstream-landed", poll: { timeoutMs: 60_000 } }, "P3D");
-  await assertAckWindow(engine, 0, 24);
+  await assertAckWindow(engine, MINUTE, 24 * HOUR);
 });
