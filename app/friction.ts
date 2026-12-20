@@ -1165,12 +1165,20 @@ export function collectFriction(deps: CollectDeps): Promise<CollectResult> {
   return attempt;
 }
 
-/** Sweeps released `unanalysed` (issue #1623 — the analyst SLA elapsed, so the release step found
- *  the sweep still `collected`), excluding `sweepKey` itself. */
-export function strandedSweeps(data: DataLayer, sweepKey: string): FrictionSweepRow[] {
+/** Sweeps whose analysis never finished (issue #1623), excluding `sweepKey` itself: released
+ *  `unanalysed` (the analyst SLA elapsed), or still `collected` but INACTIVE — no unexpired lease held
+ *  by it at `nowIso` (released before the `unanalysed` marker existed, or its lease expired before
+ *  its release step ran). A `collected` sweep still holding the lease is a live analyst: never adopted,
+ *  and with no lease row at all (no sweep ever leased) liveness is unknown, so nothing `collected` is. */
+export function strandedSweeps(data: DataLayer, sweepKey: string, nowIso: string): FrictionSweepRow[] {
   return data
     .source()
-    .db.all<FrictionSweepRow>("SELECT * FROM friction_sweeps WHERE status = 'unanalysed' AND sweep_key <> ? ORDER BY created_at, sweep_key", [sweepKey]);
+    .db.all<FrictionSweepRow>(
+      `SELECT * FROM friction_sweeps WHERE sweep_key <> ? AND (status = 'unanalysed' OR (status = 'collected'
+         AND EXISTS (SELECT 1 FROM friction_sweep_lock l WHERE l.id = ? AND (l.holder IS NULL OR l.holder <> friction_sweeps.sweep_key OR l.expires_at <= ?))))
+       ORDER BY created_at, sweep_key`,
+      [sweepKey, LEASE_ID, nowIso],
+    );
 }
 
 function strandedSignals(data: DataLayer, sweepKeys: readonly string[]): FrictionSignal[] {
@@ -1430,7 +1438,7 @@ async function collectFrictionOnce(deps: CollectDeps): Promise<CollectResult> {
   // Issue #1623: resume analysis of sweeps an analyst SLA released `unanalysed` (no findings): adopt their
   // signals into this sweep (re-keyed at commit) so this sweep's analyst sees them and their
   // post-deploy recurrences stop holding fix verification pending until the next deploy.
-  const stranded = strandedSweeps(data, sweepKey);
+  const stranded = strandedSweeps(data, sweepKey, deps.now.toISOString());
   const adopted = stranded.length > 0 ? strandedSignals(data, stranded.map((r) => r.sweep_key)) : [];
   signals.push(...adopted);
   // A run re-read only through the overlap that yielded nothing new was already swept: drop it.
@@ -1440,8 +1448,10 @@ async function collectFrictionOnce(deps: CollectDeps): Promise<CollectResult> {
   // only cite the same eligible (non-outage) records the filing recount uses (issue #1382 review).
   const outages = listOutages(data);
   const eligible = signals.filter((s) => !inOutage(s.occurredAt, outages));
-  const digestStart = stranded.reduce((min, r) => (r.window_start < min ? r.window_start : min), windowStart);
-  const digest = eligible.length > 0 ? buildDigest({ start: digestStart, end: windowEnd }, eligible, runs, config.digestMaxChars) : "";
+  // The ANALYSIS window spans the adopted sweeps too (persisted + returned, so filing labels it
+  // honestly and a second timeout keeps the original start); `windowStart` stays the read/watermark bound.
+  const analysisStart = stranded.reduce((min, r) => (r.window_start < min ? r.window_start : min), windowStart);
+  const digest = eligible.length > 0 ? buildDigest({ start: analysisStart, end: windowEnd }, eligible, runs, config.digestMaxChars) : "";
   let openFindings: string[] = [];
   if (signals.length > 0 && deps.github) {
     try {
@@ -1510,7 +1520,7 @@ async function collectFrictionOnce(deps: CollectDeps): Promise<CollectResult> {
     t.exec("DELETE FROM friction_swept_runs WHERE run_instant <= ?", [horizon]);
     for (const r of stranded) {
       t.exec("UPDATE friction_signals SET sweep_key = ? WHERE sweep_key = ?", [sweepKey, r.sweep_key]);
-      t.exec("UPDATE friction_sweeps SET status = 'resumed', error = ?, updated_at = ? WHERE sweep_key = ? AND status = 'unanalysed'", [
+      t.exec("UPDATE friction_sweeps SET status = 'resumed', error = ?, updated_at = ? WHERE sweep_key = ? AND status IN ('unanalysed', 'collected')", [
         `analysis resumed by sweep ${sweepKey}`,
         at,
         r.sweep_key,
@@ -1529,7 +1539,7 @@ async function collectFrictionOnce(deps: CollectDeps): Promise<CollectResult> {
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         sweepKey,
-        windowStart,
+        analysisStart,
         windowEnd,
         status,
         runs.length,
@@ -1556,7 +1566,7 @@ async function collectFrictionOnce(deps: CollectDeps): Promise<CollectResult> {
     return false;
   });
   if (superseded) return { status: "superseded", windowStart, windowEnd, runsSwept: 0, signalCount: 0, digest: "", openFindings: [] };
-  return { status, windowStart, windowEnd, runsSwept: runs.length, signalCount: signals.length, digest, openFindings };
+  return { status, windowStart: analysisStart, windowEnd, runsSwept: runs.length, signalCount: signals.length, digest, openFindings };
 }
 
 // ── File ─────────────────────────────────────────────────────────────────────────────────────────

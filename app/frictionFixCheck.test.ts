@@ -997,3 +997,48 @@ test("issue #1623: a sweep left `collected` by an analyst timeout is resumed by 
     assertEquals(observedSignalCounts(data, "S2", ["fp-stranded"]).occurrences, 1, "the filer recounts the adopted signals under the resuming sweep");
   });
 });
+
+test("issue #1623 review: inactive `collected` sweeps (released pre-upgrade or lease expired) are adopted; a live analyst's is not", async () => {
+  await withData(async (data) => {
+    const empty = {
+      searchAgentInstancesPage: async () => ({ items: [], page: {} }),
+      searchAgentInstanceHistoryPage: async () => ({ items: [], page: {} }),
+      searchJobs: async () => [],
+      searchIncidents: async () => [],
+    } as never;
+    const insertSweep = (key: string, start: string, end: string) =>
+      data
+        .open()
+        .exec("INSERT INTO friction_sweeps (sweep_key, window_start, window_end, status, runs_swept, signal_count, digest, created_at, updated_at) VALUES (?, ?, ?, 'collected', 1, 1, 'd', ?, ?)", [key, start, end, end, end]);
+    // OLD: released before the `unanalysed` marker existed (no lease at all).
+    await insertSweep("OLD", "2025-12-01T00:00:00.000Z", "2026-01-01T06:00:00.000Z");
+    await insertSignal(data, "old", "fp-old", "2026-01-01T03:00:00.000Z", "OLD");
+    // EXP: its lease expired before its release step ran.
+    await insertSweep("EXP", "2026-01-01T06:00:00.000Z", "2026-01-01T12:00:00.000Z");
+    await insertSignal(data, "exp", "fp-exp", "2026-01-01T09:00:00.000Z", "EXP");
+    assertEquals((await acquireLease(data, empty, "EXP", new Date("2026-01-01T12:00:00.000Z"), CONFIG.leaseMs)).acquired, true);
+    const s2Now = new Date("2026-01-01T12:00:00.000Z").getTime() + CONFIG.leaseMs + 60_000;
+    const res = await collectFriction({ data, engine: empty, sweepKey: "S2", now: new Date(s2Now), config: CONFIG, baseUrl: "http://h" });
+    assertEquals(res.status, "collected");
+    assertEquals(res.signalCount, 2);
+    assertEquals(res.windowStart, "2025-12-01T00:00:00.000Z", "the returned window spans the adopted sweeps");
+    const rows = new Map(data.source().db.all<{ sweep_key: string; status: string; window_start: string }>("SELECT sweep_key, status, window_start FROM friction_sweeps").map((r) => [r.sweep_key, r]));
+    assertEquals(rows.get("OLD")?.status, "resumed");
+    assertEquals(rows.get("EXP")?.status, "resumed");
+    assertEquals(rows.get("S2")?.window_start, "2025-12-01T00:00:00.000Z", "the persisted window spans the adopted sweeps");
+
+    // S2 times out too (left `collected`, lease expired): S3 adopts it and keeps the ORIGINAL start.
+    // Meanwhile LIVE holds an unexpired lease while still `collected`: it must not be adopted.
+    const liveAt = new Date(s2Now + CONFIG.leaseMs + 60_000);
+    await insertSweep("LIVE", "2026-01-02T00:00:00.000Z", "2026-01-02T01:00:00.000Z");
+    await insertSignal(data, "live", "fp-live", "2026-01-02T00:30:00.000Z", "LIVE");
+    assertEquals((await acquireLease(data, empty, "LIVE", liveAt, CONFIG.leaseMs)).acquired, true);
+    const res3 = await collectFriction({ data, engine: empty, sweepKey: "S3", now: liveAt, config: CONFIG, baseUrl: "http://h" });
+    assertEquals(res3.windowStart, "2025-12-01T00:00:00.000Z", "a second timeout keeps the original analysis start");
+    assertEquals(res3.signalCount, 2);
+    assert(!res3.digest.includes("fp-live"), res3.digest);
+    const after = new Map(data.source().db.all<{ sweep_key: string; status: string }>("SELECT sweep_key, status FROM friction_sweeps").map((r) => [r.sweep_key, r.status]));
+    assertEquals(after.get("S2"), "resumed");
+    assertEquals(after.get("LIVE"), "collected");
+  });
+});
