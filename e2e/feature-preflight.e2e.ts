@@ -263,7 +263,7 @@ describe("single-issue feature intake readiness gate (feature.bpmn, issue #295)"
       for (let i = 0; i < 20; i++) await app.advanceTime(16_000);
       await app.settle();
       let flows = takenFlows(app);
-      assert.ok(flows.includes("pf_gw->readiness-escalation-pf"), `a stalled probe escalates (flows: ${flows.join(", ")})`);
+      assert.ok(flows.includes("pf_gw->readiness-escalation-wait") && flows.includes("pf_esc_fork->readiness-escalation-pf"), `a stalled probe escalates (flows: ${flows.join(", ")})`);
       assert.ok(
         !flows.includes("readiness-preflight->issue-claim"),
         `an escalated, unmet probe must never dispatch (flows: ${flows.join(", ")})`,
