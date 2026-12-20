@@ -76,6 +76,8 @@ test("assignArm groups by assignment and excludes other experiments and mixed ro
   assertEquals(assignArm([{ cohort: "treatment", guidance_version: ACTIVATION_GUIDANCE_VERSION }], "mixed"), "mixed-assignment");
   assertEquals(assignArm([{ cohort: "control", guidance_version: ACTIVATION_GUIDANCE_VERSION }], true), "control");
   assertEquals(assignArm([{ cohort: "treatment", guidance_version: ACTIVATION_GUIDANCE_VERSION }], true), "advisory");
+  assertEquals(assignArm([{ cohort: "control", guidance_version: ACTIVATION_GUIDANCE_VERSION }], false), "mixed-assignment");
+  assertEquals(assignArm([{ cohort: "treatment", guidance_version: ACTIVATION_GUIDANCE_VERSION }], false), "mixed-assignment");
   assertEquals(assignArm([{ cohort: "treatment", guidance_version: "compiler.v1" }], true), "other-experiment");
   assertEquals(
     assignArm([

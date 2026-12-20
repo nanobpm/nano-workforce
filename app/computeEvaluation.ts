@@ -168,6 +168,8 @@ export function assignArm(
 ): EvaluationArm | "other-experiment" | "mixed-assignment" | "unassigned" {
   if (guidanceEnabled === "mixed") return "mixed-assignment";
   if (!rows.length) return guidanceEnabled === false ? "baseline" : "unassigned";
+  // Disabled dispatch evidence contradicts retained activation exposures: never pool into an arm.
+  if (guidanceEnabled === false) return "mixed-assignment";
   if (rows.some((r) => !r.guidance_version.startsWith(`${ACTIVATION_PREFIX}.`))) return "other-experiment";
   const cohorts = new Set(rows.map((r) => r.cohort));
   if (cohorts.size !== 1 || new Set(rows.map((r) => r.guidance_version)).size !== 1) return "mixed-assignment";
