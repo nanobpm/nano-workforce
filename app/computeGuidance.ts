@@ -116,7 +116,15 @@ export function medianOf(values: readonly number[]): number | null {
   return s.length % 2 === 1 ? s[m] : (s[m - 1] + s[m]) / 2;
 }
 
-function profileOf(family: string, kind: string, scope: string, rows: readonly ComputeRow[]): GuidanceProfile {
+/** Repository names are case-insensitive on GitHub: compare them case-folded. */
+export function sameRepo(a: string, b: string): boolean {
+  return a.toLowerCase() === b.toLowerCase();
+}
+
+/** A profile plus its UNROUNDED median, which every threshold decision must use (review r4991035045). */
+type ProfileWithRaw = { profile: GuidanceProfile; rawMedianCpuSeconds: number | null };
+
+function profileOf(family: string, kind: string, scope: string, rows: readonly ComputeRow[]): ProfileWithRaw {
   const cpu: number[] = [];
   const rss: number[] = [];
   for (const r of rows) {
@@ -129,7 +137,7 @@ function profileOf(family: string, kind: string, scope: string, rows: readonly C
   const median = medianOf(cpu);
   const t = GUIDANCE_THRESHOLDS;
   const insufficient = measured < t.minMeasuredPerGroup ? "sparse" : (coverage ?? 0) < t.minCoverage ? "low-coverage" : null;
-  return {
+  const profile: GuidanceProfile = {
     family,
     kind,
     scope,
@@ -140,6 +148,7 @@ function profileOf(family: string, kind: string, scope: string, rows: readonly C
     p95RssBytes: percentile(rss, 95),
     insufficient,
   };
+  return { profile, rawMedianCpuSeconds: median === null ? null : median / 1e6 };
 }
 
 function fmt(n: number): string {
@@ -175,14 +184,14 @@ export function deriveGuidance(
   }
   // Iterate the enums (never map keys) so output order and labels derive from the allowlist.
   const profiles: GuidanceProfile[] = [];
-  const byKey = new Map<string, GuidanceProfile>();
+  const byKey = new Map<string, ProfileWithRaw>();
   for (const f of KNOWN_FAMILIES)
     for (const k of KNOWN_KINDS)
       for (const s of KNOWN_SCOPES) {
         const g = groups.get(`${f}\u0000${k}\u0000${s}`);
         if (!g) continue;
         const p = profileOf(f, k, s, g);
-        profiles.push(p);
+        profiles.push(p.profile);
         byKey.set(`${f}\u0000${k}\u0000${s}`, p);
       }
 
@@ -193,8 +202,10 @@ export function deriveGuidance(
   for (const f of KNOWN_FAMILIES)
     for (const k of KNOWN_KINDS)
       for (const [narrow, broad] of SCOPE_PAIRS) {
-        const n = byKey.get(`${f}\u0000${k}\u0000${narrow}`);
-        const b = byKey.get(`${f}\u0000${k}\u0000${broad}`);
+        const nw = byKey.get(`${f}\u0000${k}\u0000${narrow}`);
+        const bw = byKey.get(`${f}\u0000${k}\u0000${broad}`);
+        const n = nw?.profile;
+        const b = bw?.profile;
         if (!n && !b) continue;
         const base: GuidanceComparison = {
           family: f,
@@ -215,8 +226,9 @@ export function deriveGuidance(
           continue;
         }
         const insufficient = n.insufficient ?? b.insufficient;
-        const nm = n.medianCpuSeconds;
-        const bm = b.medianCpuSeconds;
+        // Thresholds and ratio evaluate the UNROUNDED medians; only the display fields are rounded.
+        const nm = nw?.rawMedianCpuSeconds ?? null;
+        const bm = bw?.rawMedianCpuSeconds ?? null;
         const ratio = nm !== null && bm !== null && nm > 0 ? r6(bm / nm) : null;
         if (suppressed) {
           comparisons.push({ ...base, ratio, suppressed });
@@ -257,6 +269,6 @@ export function deriveGuidance(
 export function computeGuidance(db: SqliteDb, opts: { repo: string; nowMs: number }): ComputeGuidance {
   const to = new Date(opts.nowMs).toISOString();
   const from = new Date(opts.nowMs - GUIDANCE_THRESHOLDS.windowDays * 24 * 3_600_000).toISOString();
-  const rows = computeRows(db, from, to).filter((r) => r.repo === opts.repo);
+  const rows = computeRows(db, from, to).filter((r) => sameRepo(r.repo, opts.repo));
   return deriveGuidance(rows, computeCollection(db, opts.nowMs), { repo: opts.repo, from, to });
 }

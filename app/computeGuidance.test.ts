@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import type { ComputeCollection, ComputeRow } from "./computeUsage.ts";
-import { deriveGuidance, GUIDANCE_CAVEAT, GUIDANCE_THRESHOLDS, GUIDANCE_VERSION, medianOf, parseGuidanceRepo } from "./computeGuidance.ts";
+import { deriveGuidance, GUIDANCE_CAVEAT, GUIDANCE_THRESHOLDS, GUIDANCE_VERSION, medianOf, parseGuidanceRepo, sameRepo } from "./computeGuidance.ts";
 
 const OK: ComputeCollection = {
   neverRan: false, lastPassAt: "x", lastCompleteAt: "x", lagMs: 60_000, partial: false, budgetExhausted: false,
@@ -97,4 +97,33 @@ test("medianOf averages the two middle values for even-sized samples (review r49
   assertEquals(medianOf(vals), 10);
   assertEquals(medianOf([3, 1, 2]), 2);
   assertEquals(medianOf([]), null);
+});
+
+test("materiality uses unrounded medians at the boundary (review r4991035045)", () => {
+  // Workspace true median 9.9999995s rounds to 10s but must NOT pass the 2x ratio against 5s.
+  const fp = deriveGuidance(
+    [...rows(20, { scope: "targeted", cpuS: 5 }), ...rows(10, { scope: "workspace", cpuS: 9.999999 }), ...rows(10, { scope: "workspace", cpuS: 10 })],
+    OK,
+    W,
+  );
+  assertEquals(cmp(fp)?.outcome, "not-material");
+  // Narrow true median 5.0000005s rounds to 5s; 10s/5.0000005s < 2 must stay not-material.
+  const fp2 = deriveGuidance(
+    [...rows(10, { scope: "targeted", cpuS: 5 }), ...rows(10, { scope: "targeted", cpuS: 5.000001 }), ...rows(20, { scope: "workspace", cpuS: 10 })],
+    OK,
+    W,
+  );
+  assertEquals(cmp(fp2)?.outcome, "not-material");
+  // Narrow true median 4.9999995s rounds to 5s; the exact ratio exceeds 2 so it must be material.
+  const fn = deriveGuidance(
+    [...rows(10, { scope: "targeted", cpuS: 4.999999 }), ...rows(10, { scope: "targeted", cpuS: 5 }), ...rows(20, { scope: "workspace", cpuS: 10 })],
+    OK,
+    W,
+  );
+  assertEquals(cmp(fn)?.outcome, "material");
+});
+
+test("repository names compare case-insensitively (review r4991035057)", () => {
+  assert(sameRepo("NanoBPM/Nano-Workforce", "nanobpm/nano-workforce"));
+  assert(!sameRepo("nanobpm/nano-workforce", "nanobpm/other"));
 });
