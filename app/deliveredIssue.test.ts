@@ -342,7 +342,7 @@ test("store: merged incarnations are listed once, claimed once, installed, relea
   assert.equal(await settleRunStillOwns(data, "o/r#1", "p1"), true, "a legacy caller without an instance key keeps the run fence only");
   // Review (#1527): a case-variant sibling run of the same issue that is live (or of unknown liveness) owns
   // the remaining scope, so the stale incarnation's delayed classifier must not settle; dead siblings don't block.
-  for (const [status, owns] of [["running", false], ["waiting_review", false], ["mystery", false], ["failed", true], ["cancelled", true], ["abandoned", true], ["merged", true]] as const) {
+  for (const [status, owns] of [["running", false], ["waiting_review", false], ["mystery", false], ["failed", true], ["cancelled", true], ["abandoned", true], ["merged", true], ["blocked", true], ["skipped", true]] as const) {
     db.prepare(`INSERT INTO feature_runs (feature_key, repo, issue_number, issue_url, base_branch, status, process_key, created_at, updated_at) VALUES ('O/R#1', 'O/R', 1, 'u', 'main', ?, 'p9', 't', 't')`).run(status);
     assert.equal(await settleRunStillOwns(data, "o/r#1", "p1"), owns, `sibling ${status}`);
     db.prepare(`DELETE FROM feature_runs WHERE feature_key = 'O/R#1'`).run();

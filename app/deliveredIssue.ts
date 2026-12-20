@@ -427,7 +427,7 @@ export async function issueSettleSubjects(data: DataLayer): Promise<Map<string, 
 }
 
 /** Sibling run statuses that can no longer act on an issue's scope (a merged sibling settles itself). */
-const SETTLE_DEAD_SIBLING_STATUSES = ["merged", "failed", "cancelled", "abandoned", "completed", "closed"] as const;
+const SETTLE_DEAD_SIBLING_STATUSES = ["merged", "failed", "cancelled", "abandoned", "completed", "closed", "blocked", "skipped"] as const;
 
 /** Does the run incarnation `runProcessKey` still own `featureKey` (its current, merged incarnation)? A
  *  re-dispatched successor run owns the remaining scope, so a delayed classifier verdict must not close it. */
