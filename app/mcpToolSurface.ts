@@ -130,8 +130,12 @@ export const FRAMEWORK_TOOL_PREFIX = "urban_debug_";
  * RAISE PROVENANCE — 73 → 74 (issue 1498): the read-only `getConflictHotspots` door (the scriptable
  * read of the velocity conflict-hotspot view). Read/orient doors stay exposed per the x-mcp
  * convention. Deliberate, documented growth.
+ *
+ * RAISE PROVENANCE — 74 → 75 (issue 1561): the read-only `getComputeGuidance` door (repository
+ * command cost profiles, agent-visible via d8ctl, so not x-mcp excluded). Read/orient doors stay
+ * exposed per the x-mcp convention. Deliberate, documented growth.
  */
-export const MCP_TOOL_COUNT_BUDGET = 74;
+export const MCP_TOOL_COUNT_BUDGET = 75;
 
 /**
  * Hard CEILING on the serialized byte size of the full `tools/list` payload (the schema bytes a
