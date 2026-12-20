@@ -1,3 +1,9 @@
+## [0.313.1](https://github.com/nanobpm/nano-workforce/compare/v0.313.0...v0.313.1) (2026-12-20)
+
+### Bug Fixes
+
+* **workers:** bound worker read retry by the job lock and count lock overruns ([#1728](https://github.com/nanobpm/nano-workforce/issues/1728)) ([4c2b49e](https://github.com/nanobpm/nano-workforce/commit/4c2b49e2a8ed191b5158f12fb1e2a761a2d75070)), closes [#1724](https://github.com/nanobpm/nano-workforce/issues/1724)
+
 ## [0.313.0](https://github.com/nanobpm/nano-workforce/compare/v0.312.0...v0.313.0) (2026-12-20)
 
 ### Features
