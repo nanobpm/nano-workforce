@@ -2374,3 +2374,19 @@ test("startConvergenceLoop repeat submit adopts the live loop with an accurate r
     assertEquals(onlyBad.body.reconciled.ignored.map((i: any) => i.field), ["dependsOn"]);
   });
 });
+
+test("a lock-set widening whose instance rollback FAILED is not retried (PR #1613 review)", async () => {
+  const { nonRetryableUnlessRolledBack } = await import("./prSubmit.ts");
+  const { RepoLockSetWidenedError } = await import("./repoLockStore.ts");
+  const widened = new RepoLockSetWidenedError(["a/b", "c/d"]);
+  // Confirmed rollback: the widening stays retryable by the outermost lock set.
+  assertEquals(nonRetryableUnlessRolledBack(widened, true, "a/b#1"), widened);
+  // Unconfirmed rollback: a retry would create a second instance alongside a possibly-live first one.
+  const out = nonRetryableUnlessRolledBack(widened, false, "a/b#1");
+  assertEquals(out instanceof RepoLockSetWidenedError, false);
+  assert(out instanceof Error);
+  assertEquals(out.cause, widened);
+  // Any other error passes through unchanged either way.
+  const other = new Error("boom");
+  assertEquals(nonRetryableUnlessRolledBack(other, false, "a/b#1"), other);
+});

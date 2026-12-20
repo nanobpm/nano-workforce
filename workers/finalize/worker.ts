@@ -18,6 +18,14 @@ import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 type In = WorkerInputs["pr.finalize"];
 
 const AGENT_RESULT_KEY = "io.nanobpm.agentResult";
+/** Engine truth for a provisional cancellation (PR #1613 review): true when the owner is still ACTIVE,
+ *  false when the engine reports it gone/terminated. An unreadable engine THROWS, so the finalize job
+ *  fails and is retried instead of completing on an unproven cancellation. */
+async function ownerStillActive(app: Parameters<AppJobHandler>[1], processKey: string): Promise<boolean> {
+  const [snapshot] = await app.engine.searchProcessInstances({ processInstanceKeys: [processKey] });
+  return snapshot !== undefined && snapshot.state === "ACTIVE";
+}
+
 function transcriptOf(vars: Record<string, unknown>): string | null {
   // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
   const env = vars[AGENT_RESULT_KEY] as { output?: unknown } | undefined;
@@ -113,7 +121,13 @@ const handler: AppJobHandler<In> = async (job, app) => {
     // A CANCELLED owner (issue #1366 review): cancellation keeps `process_key`, so ownership alone cannot
     // see it. Under the owner's cancel lock a refused cancel has already removed its provisional row, so
     // a row present here means the run was torn down — fail closed: no merge, no bookkeeping.
-    if (ownerKey != null && (await readRunCancellation(app.data, ownerKey)) !== undefined) return STALE;
+    // Only a COMMITTED row proves termination (PR #1613 review): a provisional row can outlive a crash
+    // or a failed rollback delete. For one, ask the engine: a still-ACTIVE owner is live (proceed), a
+    // terminated one is stale, and an unreadable state fails the job so it retries — never completes.
+    if (ownerKey != null) {
+      const cx = await readRunCancellation(app.data, ownerKey);
+      if (cx !== undefined && (cx.committed === 1 || !(await ownerStillActive(app, ownerKey)))) return STALE;
+    }
     const status = await decide(prRow);
     if (status === NEEDS_PREP) return status;
     // Bookkeeping stays INSIDE the repo mutex (issue #1366 review): released first, a queued

@@ -20,8 +20,10 @@ function fakeApp() {
     rounds: [],
   };
   const createdProcesses: string[] = [];
+  const engineStates: Record<string, string> = {};
   return {
     createdProcesses,
+    engineStates,
     stores,
     app: {
       data: {
@@ -54,6 +56,13 @@ function fakeApp() {
         createInstance: (req: { processDefinitionId: string }) => {
           createdProcesses.push(req.processDefinitionId);
           return Promise.resolve({ processInstanceKey: "MERGE-1" });
+        },
+        // Engine liveness for a provisional cancellation (PR #1613 review): absent = not found.
+        searchProcessInstances: (req: { processInstanceKeys: string[] }) => {
+          const k = req.processInstanceKeys[0] ?? "";
+          const st = engineStates[k];
+          if (st === "THROW") return Promise.reject(new Error("engine unreachable"));
+          return Promise.resolve(st ? [{ processInstanceKey: k, state: st }] : []);
         },
       },
       log: noopLog(),
@@ -407,5 +416,63 @@ test("a finalize arriving during a cancel the engine later REFUSES still hands o
     await cancel;
     assertEquals(await out, { finalizeStatus: "waiting_deps" });
     assertEquals(createdProcesses.includes(MERGE_PROCESS_ID), true);
+  });
+});
+
+test("a PROVISIONAL cancellation row left behind with the owner still ACTIVE does not skip the handoff (PR #1613 review)", async () => {
+  await withRetroOff(async () => {
+    const { app, stores, createdProcesses, engineStates } = fakeApp();
+    stores.pull_requests.push({ pr_key: BASE_VARS.prKey, merge_requested: 1, process_key: "LOOP-1", status: "converging" });
+    // A crash / failed rollback delete left an uncommitted row, but the engine never terminated the run.
+    stores.run_cancellations = [{ process_key: "LOOP-1", committed: 0 }];
+    engineStates["LOOP-1"] = "ACTIVE";
+    const out = await handler(
+      // biome-ignore lint/plugin: constructing the framework's job envelope for the handler under test
+      { processInstanceKey: "LOOP-1", variables: { ...BASE_VARS, autoMerge: true } } as never,
+      // biome-ignore lint/plugin: test double
+      app as never,
+    );
+    assertEquals(out, { finalizeStatus: "waiting_deps" });
+    assertEquals(createdProcesses.includes(MERGE_PROCESS_ID), true);
+  });
+});
+
+test("a PROVISIONAL cancellation row with an unreadable engine fails the job instead of completing (PR #1613 review)", async () => {
+  await withRetroOff(async () => {
+    const { app, stores, createdProcesses, engineStates } = fakeApp();
+    stores.pull_requests.push({ pr_key: BASE_VARS.prKey, merge_requested: 1, process_key: "LOOP-1", status: "converging" });
+    stores.run_cancellations = [{ process_key: "LOOP-1", committed: 0 }];
+    engineStates["LOOP-1"] = "THROW";
+    let threw = false;
+    try {
+      await handler(
+        // biome-ignore lint/plugin: constructing the framework's job envelope for the handler under test
+        { processInstanceKey: "LOOP-1", variables: { ...BASE_VARS, autoMerge: true } } as never,
+        // biome-ignore lint/plugin: test double
+        app as never,
+      );
+    } catch {
+      threw = true;
+    }
+    assertEquals(threw, true);
+    assertEquals(createdProcesses.includes(MERGE_PROCESS_ID), false);
+    assertEquals(stores.pull_requests[0].status, "converging");
+  });
+});
+
+test("a COMMITTED cancellation is stale without consulting the engine (PR #1613 review)", async () => {
+  await withRetroOff(async () => {
+    const { app, stores, createdProcesses, engineStates } = fakeApp();
+    stores.pull_requests.push({ pr_key: BASE_VARS.prKey, merge_requested: 1, process_key: "LOOP-1", status: "converging" });
+    stores.run_cancellations = [{ process_key: "LOOP-1", committed: 1 }];
+    engineStates["LOOP-1"] = "THROW";
+    const out = await handler(
+      // biome-ignore lint/plugin: constructing the framework's job envelope for the handler under test
+      { processInstanceKey: "LOOP-1", variables: { ...BASE_VARS, autoMerge: true } } as never,
+      // biome-ignore lint/plugin: test double
+      app as never,
+    );
+    assertEquals(out, { finalizeStatus: "converged" });
+    assertEquals(createdProcesses.includes(MERGE_PROCESS_ID), false);
   });
 });

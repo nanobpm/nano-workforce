@@ -27,7 +27,7 @@ import { healPrTitle } from "./prTitleHeal.ts";
 import { ENGINE_TERMINAL_STATES, ORPHANED_STATUS } from "./reconcile.ts";
 import { repoEnvelopeVars } from "./repoEnvelope.ts";
 import { LOCK_DRAIN_TIMEOUT } from "./repoLock.ts";
-import { assertRepoLocksHeldIn, rebindRepoLocksIn, restoreLockRows, snapshotLockRowsIn, wakeLockWaiter, withLockFence, withRepoLocksOf } from "./repoLockStore.ts";
+import { assertRepoLocksHeldIn, RepoLockSetWidenedError, rebindRepoLocksIn, restoreLockRows, snapshotLockRowsIn, wakeLockWaiter, withLockFence, withRepoLocksOf } from "./repoLockStore.ts";
 import { isMissing, MissingRequiredVariableError } from "./requiredVariables.ts";
 import { clampRounds } from "./rounds.ts";
 import { getRunAgentSla, recordRunAgentSla } from "./runAgentSla.ts";
@@ -1104,14 +1104,17 @@ async function submitPrCritical(
   // any linked feature run's key + process key (a lock row may carry either alias). The repo is fenced
   // too, so a reopening run with no lock row (an implicit legacy holder) is never granted around.
   let entered = false;
-  const rollbackInstance = async () => {
-    if (processInstanceKey == null) return;
+  // Returns whether the rollback is CONFIRMED (no instance, or the cancel succeeded).
+  const rollbackInstance = async (): Promise<boolean> => {
+    if (processInstanceKey == null) return true;
     try {
       await engine.cancelInstance({ processInstanceKey: String(processInstanceKey) });
+      return true;
     } catch (cancelErr) {
       // Best-effort: a failed rollback-cancel leaves the instance for the abandon/reconcile poller
       // to reap, but must not mask the original error that the caller needs to see and retry on.
       console.warn(`[submit] ${parsed.prKey} rollback-cancel of ${processInstanceKey} failed: ${cancelErr}`);
+      return false;
     }
   };
   try {
@@ -1294,8 +1297,7 @@ async function submitPrCritical(
             }
           }
         }
-        await rollbackInstance();
-        throw err;
+        throw nonRetryableUnlessRolledBack(err, await rollbackInstance(), parsed.prKey);
       }
     });
   } catch (err) {
@@ -1482,6 +1484,16 @@ export async function prepareMergeStart(data: DataLayer, engine: EngineClient, p
   };
 }
 
+/** A {@link RepoLockSetWidenedError} asks the outermost lock set to RE-RUN the critical section, which
+ *  creates another instance (PR #1613 review). That is only safe once the first instance's rollback is
+ *  CONFIRMED: with the cancel failed it may still be live under the same PR correlation key, so a retry
+ *  would run two owners. An unconfirmed rollback therefore turns the widening into a plain,
+ *  non-retryable error; every other error passes through unchanged. Exported for tests. */
+export function nonRetryableUnlessRolledBack(err: unknown, rolledBack: boolean, prKey: string): unknown {
+  if (rolledBack || !(err instanceof RepoLockSetWidenedError)) return err;
+  return new Error(`${prKey}: lock set widened but the new instance's rollback-cancel failed; not retrying (${err.message})`, { cause: err });
+}
+
 /** Create the merge-loop instance and hand the PR's ownership (and lock binding) to it. The repo mutex
  *  is held across the instance creation, the ownership transaction AND the rollback (issue #1366): the
  *  lock reconciler can never release the old owner's exclusive hold and grant a waiter while the
@@ -1526,12 +1538,14 @@ async function commitMergeStart(data: DataLayer, engine: EngineClient, prep: Mer
       });
       });
     } catch (err) {
+      let rolledBack = true;
       try {
         await engine.cancelInstance({ processInstanceKey: String(processInstanceKey) });
       } catch (cancelErr) {
+        rolledBack = false;
         console.warn(`[merge] ${pr.prKey} rollback-cancel of ${processInstanceKey} failed: ${cancelErr}`);
       }
-      throw err;
+      throw nonRetryableUnlessRolledBack(err, rolledBack, pr.prKey);
     }
   }
   return { prKey: pr.prKey, mergeProcessKey: processInstanceKey };
