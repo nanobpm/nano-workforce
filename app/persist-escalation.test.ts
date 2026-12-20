@@ -489,23 +489,29 @@ test("a resolved-row rejection does not relabel the owning run's rounds", async 
   assertEquals((updates.rounds ?? []).length, 0);
 });
 
-test("an overlapping failing transaction cannot roll back the superseded hold mark (PR #1659 review)", async () => {
+test("superseded-hold marking and cancellation wait for an open transaction to release (PR #1659 review)", async () => {
   const { app, updates, rows } = fakeApp();
-  withEngine(app);
+  const cancelled = withEngine(app);
   (rows.pull_requests ??= new Map()).set("o/r#1", { pr_key: "o/r#1", process_key: "999", status: "reviewing" });
   seedRound(rows, 7, { pr_key: "o/r#1", round_no: 3, status: "blocked", process_instance_key: "111" });
   let release!: () => void;
   const gate = new Promise<void>((r) => {
     release = r;
   });
+  // Another handler's transaction is OPEN (not yet released) while this handler runs: an unqueued
+  // write would join it on the shared connection and be rolled back with it.
   const failing = serialTx(app.data.open() as any, async () => {
     await gate;
     throw new Error("boom");
   });
   const job = { processInstanceKey: 111, elementId: "persist-escalation", variables: { prKey: "o/r#1", round: 3, status: "blocked", question: "x", recordRound: false } };
   const done = handler(job as any, app as any);
+  for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+  assertEquals((updates.rounds ?? []).length, 0, "the hold mark must queue behind the open transaction");
+  assertEquals(cancelled, [], "the stale instance is not cancelled before its hold is durably marked");
   release();
   await assertRejects(() => failing);
   await done;
   assertEquals(((updates.rounds ?? []) as any[]).map((u) => [u.key, u.patch.status]), [[7, "superseded"]]);
+  assertEquals(cancelled, ["111"]);
 });
