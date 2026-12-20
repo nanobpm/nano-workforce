@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import { assert, assertEquals, assertRejects } from "#test-assert";
 import type { CommandResult, HttpResponse, ProbeExec, ReadinessProbe } from "../../app/readiness.ts";
-import { capabilityUpstream, capabilityUpstreamClosed, ProbeUnobservableError, parseProbe, probeOnce } from "../../app/readiness.ts";
+import { capabilityUpstream, capabilityUpstreamState, ProbeUnobservableError, parseProbe, probeOnce } from "../../app/readiness.ts";
 import handler, { __setProbeExecForTest, assertWellFormedTarget, proofProbeExec, probeSingleShot, READINESS_READY_MESSAGE, probeResultVars, readGateKey, readGateVars, safeBind, skippedTargetDetail, withDependencyStates, watchesUpstream, withLineage } from "./worker.ts";
 import { DependencyStateBatcher } from "../../app/dependencyStates.ts";
 
@@ -577,17 +577,19 @@ test("#1376 capabilityUpstream: a full ref names its repo; a bare ref lives in t
   assertEquals(capabilityUpstream(parseProbe({ kind: "command", target: "true" })), null);
 });
 
-test("#1376 capabilityUpstreamClosed: closed only on a readable `closed` state", async () => {
+test("#1376 capabilityUpstreamState: open/closed only on a readable state, unknown otherwise", async () => {
   const seen: string[] = [];
-  assertEquals(await capabilityUpstreamClosed(capability("#7"), stateExec("closed\n", 0, seen), {}), true);
+  assertEquals(await capabilityUpstreamState(capability("#7"), stateExec("closed\n", 0, seen), {}), "closed");
   assertEquals(seen[0], "gh api 'repos/octo/up/issues/7' --jq .state");
-  assertEquals(await capabilityUpstreamClosed(capability("#7"), stateExec("open"), {}), false);
-  assertEquals(await capabilityUpstreamClosed(capability("#7"), stateExec("closed", 1), {}), false, "a failed read never re-escalates");
+  assertEquals(await capabilityUpstreamState(capability("#7"), stateExec("open"), {}), "open");
+  assertEquals(await capabilityUpstreamState(capability("#7"), stateExec("closed", 1), {}), "", "a failed read is unknown, never a reopening");
+  assertEquals(await capabilityUpstreamState(capability("#7"), stateExec("weird"), {}), "", "an unrecognised answer is unknown");
+  assertEquals(await capabilityUpstreamState(parseProbe({ kind: "command", target: "true" }), stateExec("open"), {}), "");
 });
 
-test("#1376 probeResultVars: upstreamClosed is always emitted (false unless set)", () => {
-  assertEquals(probeResultVars({ ready: false, detail: "d" }).upstreamClosed, false);
-  assertEquals(probeResultVars({ ready: false, detail: "d", upstreamClosed: true }).upstreamClosed, true);
+test("#1376 probeResultVars: upstreamState is always emitted (unknown unless read)", () => {
+  assertEquals(probeResultVars({ ready: false, detail: "d" }).upstreamState, "");
+  assertEquals(probeResultVars({ ready: false, detail: "d", upstreamState: "closed" }).upstreamState, "closed");
 });
 
 test("#1376 watchesUpstream: reads upstream state when acknowledged OR on the escalating last attempt, never when ready", () => {

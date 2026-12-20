@@ -1656,19 +1656,24 @@ export function capabilityUpstream(probe: ReadinessProbe): { repo: string; numbe
   return { repo, number: Number(num) };
 }
 
-/** Is a `capability` probe's upstream issue/PR CLOSED (an issue closed for any reason, or a PR merged
- * or closed)? Issue #1376: once an acknowledged preflight sees its upstream close while no matching
- * release is published, it re-escalates at once instead of waiting out the re-escalation window. Any
- * read failure answers false — the bounded re-escalation timer still catches the stall. */
-export async function capabilityUpstreamClosed(
+/** A `capability` probe's upstream issue/PR state (issue #1376): `"closed"` (an issue closed for any
+ * reason, or a PR merged or closed), `"open"`, or `""` when it is UNKNOWN (no upstream, a failed read,
+ * an unrecognised answer). Unknown is never an observation: the process keeps its last CONFIRMED state
+ * and acknowledged baseline, so a transient read failure neither reads as a reopening (re-arming a
+ * re-escalation for an already-acknowledged closure) nor as a closure. */
+export type UpstreamState = "open" | "closed" | "";
+
+export async function capabilityUpstreamState(
   probe: ReadinessProbe,
   exec: ProbeExec,
   env: Record<string, string | undefined>,
-): Promise<boolean> {
+): Promise<UpstreamState> {
   const up = capabilityUpstream(probe);
-  if (up === null) return false;
+  if (up === null) return "";
   const out = await exec.run(`gh api ${shellQuote(`repos/${up.repo}/issues/${up.number}`)} --jq .state`, env).catch(() => null);
-  return out !== null && out.code === 0 && out.stdout.trim() === "closed";
+  if (out === null || out.code !== 0) return "";
+  const state = out.stdout.trim();
+  return state === "closed" || state === "open" ? state : "";
 }
 
 /** Resolve the credential a probe declares, from the typed env-contract only. Returns undefined

@@ -63,7 +63,7 @@
           <nano:extend name="closingPr" type="string" optional="true" />
           <nano:extend name="observed" type="string" optional="true" />
           <nano:extend name="waitSkipped" type="boolean" optional="true" />
-          <nano:extend name="upstreamClosed" type="boolean" optional="true" />
+          <nano:extend name="upstreamState" type="string" optional="true" />
         </nano:shape>
         <nano:shape id="ReadinessReady" name="readiness-ready message payload">
           <nano:extend name="ready" type="boolean" />

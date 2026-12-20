@@ -15,7 +15,7 @@ import { type DependencyStateBatcher, sharedDependencyStates } from "../../app/d
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { getLineage } from "../../app/lineage.ts";
 import {
-  capabilityUpstreamClosed,
+  capabilityUpstreamState,
   defaultProbeExec,
   makeCapabilityFallback,
   type ProbeExec,
@@ -26,6 +26,7 @@ import {
   READINESS_READY_MESSAGE,
   type ReadinessProbe,
   redactTarget,
+  type UpstreamState,
   WAIT_SKIPPED_DETAIL_PREFIX,
 } from "../../app/readiness.ts";
 import type { WorkerInputs, WorkerOutputs } from "../../nano-generated/worker-io.d.ts";
@@ -315,10 +316,10 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
     log: (msg) => app.log.info(msg),
     warn: (msg) => app.log.warn(msg),
   });
-  const upstreamClosed = watchesUpstream(result.ready, job.variables)
-    ? await capabilityUpstreamClosed(probe, exec, process.env)
-    : false;
-  return probeResultVars({ ...result, upstreamClosed });
+  const upstreamState = watchesUpstream(result.ready, job.variables)
+    ? await capabilityUpstreamState(probe, exec, process.env)
+    : "";
+  return probeResultVars({ ...result, upstreamState });
 };
 
 /** Issue #1376: does this not-ready probe read its upstream issue/PR state? An ACKNOWLEDGED preflight
@@ -341,13 +342,13 @@ export function probeResultVars(result: {
   detail: string;
   observed?: string;
   bind?: Record<string, string>;
-  upstreamClosed?: boolean;
-}): { ready: boolean; detail: string; observed: string; upstreamClosed: boolean } & Record<string, string | boolean> {
+  upstreamState?: UpstreamState;
+}): { ready: boolean; detail: string; observed: string; upstreamState: UpstreamState } & Record<string, string | boolean> {
   return {
     ready: result.ready,
     detail: result.detail,
     observed: result.observed ?? "",
-    upstreamClosed: result.upstreamClosed === true,
+    upstreamState: result.upstreamState ?? "",
     ...safeBind(result.bind),
   };
 }

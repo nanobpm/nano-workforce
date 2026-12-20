@@ -18,7 +18,10 @@ after(async () => {
 
 interface Probe {
   lastAttempts: number;
-  upstreamClosed: boolean;
+  /** The upstream issue/PR state the probe reports: "" = unread or the read failed (unknown). */
+  upstream: "open" | "closed" | "";
+  /** Whether the stub reads upstream only when the real worker would (acknowledged or last attempt). */
+  realGating?: boolean;
 }
 
 async function open(engine: WasmEngineClient): Promise<string[]> {
@@ -31,7 +34,8 @@ async function startStalled(state: Probe): Promise<WasmEngineClient> {
   await engine.deployResources([{ name: "feature.bpmn", content: MODEL, contentType: "text/xml" }]);
   await engine.registerWorker("pr.readiness-probe", (job) => {
     if (job.variables.lastAttempt === true) state.lastAttempts += 1;
-    return { ready: false, upstreamClosed: state.upstreamClosed };
+    const reads = state.realGating !== true || job.variables.lastAttempt === true || job.variables.readinessResolution === "acknowledge";
+    return { ready: false, upstreamState: reads ? state.upstream : "" };
   });
   await engine.createInstance({
     processDefinitionId: "feature",
@@ -63,7 +67,7 @@ async function escalateAndAck(engine: WasmEngineClient): Promise<void> {
 }
 
 test("#1376: acknowledged — verification keeps the probe's own cadence, re-escalation stays at P1D", async () => {
-  const state: Probe = { lastAttempts: 0, upstreamClosed: false };
+  const state: Probe = { lastAttempts: 0, upstream: "open" };
   const engine = await startStalled(state);
   await escalateAndAck(engine);
   const before = state.lastAttempts;
@@ -75,18 +79,18 @@ test("#1376: acknowledged — verification keeps the probe's own cadence, re-esc
 });
 
 test("#1376: acknowledged — an upstream closing without a matching release re-escalates at once", async () => {
-  const state: Probe = { lastAttempts: 0, upstreamClosed: false };
+  const state: Probe = { lastAttempts: 0, upstream: "open" };
   const engine = await startStalled(state);
   await escalateAndAck(engine);
   await engine.advanceTime(5 * MINUTE);
   assertEquals((await open(engine)).length, 0, "still parked while the upstream is open");
-  state.upstreamClosed = true;
+  state.upstream = "closed";
   await engine.advanceTime(2 * MINUTE);
   assertEquals((await open(engine)).length, 1, "the upstream closure re-escalates within a poll");
 });
 
 test("#1376: an upstream ALREADY closed when acknowledged does not re-escalate immediately", async () => {
-  const state: Probe = { lastAttempts: 0, upstreamClosed: true };
+  const state: Probe = { lastAttempts: 0, upstream: "closed" };
   const engine = await startStalled(state);
   await escalateAndAck(engine);
   await engine.advanceTime(HOUR);
@@ -96,27 +100,53 @@ test("#1376: an upstream ALREADY closed when acknowledged does not re-escalate i
 });
 
 test("#1376: an upstream that closed WHILE the escalation task was open re-escalates on the first acknowledged poll", async () => {
-  const state: Probe = { lastAttempts: 0, upstreamClosed: false };
+  const state: Probe = { lastAttempts: 0, upstream: "open" };
   const engine = await startStalled(state);
   await engine.advanceTime(11 * MINUTE);
   const first = await open(engine);
   assertEquals(first.length, 1, "the stalled probe escalates with the upstream observed open");
-  state.upstreamClosed = true;
+  state.upstream = "closed";
   await engine.completeUserTask(first[0] ?? "", { resolution: "acknowledge" });
   await engine.advanceTime(2 * MINUTE);
   assertEquals((await open(engine)).length, 1, "the baseline is the escalating probe's fresh read, so the closure is new");
 });
 
 test("#1376: an upstream reopened and closed again after the acknowledgement re-escalates", async () => {
-  const state: Probe = { lastAttempts: 0, upstreamClosed: true };
+  const state: Probe = { lastAttempts: 0, upstream: "closed" };
   const engine = await startStalled(state);
   await escalateAndAck(engine);
   await engine.advanceTime(5 * MINUTE);
   assertEquals((await open(engine)).length, 0, "the acknowledged closure stays quiet");
-  state.upstreamClosed = false;
+  state.upstream = "open";
   await engine.advanceTime(2 * MINUTE);
   assertEquals((await open(engine)).length, 0, "reopened: still parked");
-  state.upstreamClosed = true;
+  state.upstream = "closed";
   await engine.advanceTime(2 * MINUTE);
   assertEquals((await open(engine)).length, 1, "the NEW closure re-escalates within a poll");
+});
+
+test("#1376: a FAILED upstream read keeps the acknowledged closure baseline (closed → unknown → closed stays quiet)", async () => {
+  const state: Probe = { lastAttempts: 0, upstream: "closed" };
+  const engine = await startStalled(state);
+  await escalateAndAck(engine);
+  await engine.advanceTime(3 * MINUTE);
+  state.upstream = "";
+  await engine.advanceTime(2 * MINUTE);
+  assertEquals((await open(engine)).length, 0, "an unreadable upstream is not an observed reopening");
+  state.upstream = "closed";
+  await engine.advanceTime(3 * MINUTE);
+  assertEquals((await open(engine)).length, 0, "the same acknowledged closure must not re-escalate");
+});
+
+test("#1376: acknowledging after an escalation recheck keeps the confirmed closed baseline", async () => {
+  const state: Probe = { lastAttempts: 0, upstream: "closed", realGating: true };
+  const engine = await startStalled(state);
+  await engine.advanceTime(11 * MINUTE);
+  const first = await open(engine);
+  assertEquals(first.length, 1, "escalated with the upstream observed closed");
+  await advance(engine, 12 * MINUTE);
+  const tasks = await open(engine);
+  await engine.completeUserTask(tasks[0] ?? "", { resolution: "acknowledge" });
+  await engine.advanceTime(5 * MINUTE);
+  assertEquals((await open(engine)).length, 0, "a skipped recheck read must not overwrite the confirmed closed state");
 });
