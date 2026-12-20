@@ -216,8 +216,15 @@ export function mountComputeUsage(host, opts = {}) {
   let lastData = null;
   let tableOpen = false;
   let lastWidth;
+  // The browser flips `details.open` before delivering its queued `toggle`: read the mounted
+  // disclosure's live state before every redraw so a refresh/resize never reverts the user's choice.
+  function syncOpen() {
+    const d = host.querySelector?.("details.velocity-table");
+    if (d) tableOpen = !!d.open;
+  }
   const draw = (width) => {
     lastWidth = width;
+    syncOpen();
     return lastData ? renderComputeUsage(lastData.s, lastData.b, { width, deliveries: lastData.d, sort, by: sel.by, tableOpen, rowHref: opts.rowHref }) : null;
   };
   function render(html) {

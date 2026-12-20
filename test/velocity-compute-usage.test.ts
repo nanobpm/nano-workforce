@@ -246,6 +246,31 @@ test("mount: toggling the hourly disclosure open populates it, closing empties i
   }
 });
 
+test("mount: a redraw before the queued toggle event keeps the disclosure's live open state", async () => {
+  const fetchFn = async (url: string) => {
+    const body = url.includes("/breakdown") ? breakdown() : url.includes("/deliveries") ? {} : summary();
+    return { ok: true, status: 200, json: async () => body };
+  };
+  const listeners: Record<string, (ev: unknown) => void> = {};
+  const details = { open: false };
+  const host = { innerHTML: "", clientWidth: 900, addEventListener: (k: string, f: (ev: unknown) => void) => { listeners[k] = f; }, removeEventListener() {}, querySelector: (q: string) => (q === "details.velocity-table" ? details : null), contains: () => false, ownerDocument: undefined };
+  const stop = mountComputeUsage(host, { fetch: fetchFn, pollMs: 1000, dataUrl: "http://localhost/app/api/compute" });
+  try {
+    await new Promise((r) => setTimeout(r, 3));
+    // The user opens it; the browser flips `open` but the toggle event is still queued.
+    details.open = true;
+    listeners.click?.({ target: { closest: () => ({ dataset: { sort: "cpuSeconds" } }) } });
+    assert(host.innerHTML.includes('<details class="velocity-table" open>'));
+    assert(host.innerHTML.includes("Measured CPU per hour"));
+    // And the reverse: closed live, redraw before the event must not reopen it.
+    details.open = false;
+    listeners.click?.({ target: { closest: () => ({ dataset: { sort: "cpuSeconds" } }) } });
+    assert(!host.innerHTML.includes("Measured CPU per hour"));
+  } finally {
+    stop();
+  }
+});
+
 test("mount: restores focus to a breakdown drill-down link, falling back to the range selector", async () => {
   let gone = false;
   const fetchFn = async (url: string) => {
