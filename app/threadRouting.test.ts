@@ -192,3 +192,37 @@ test("dispute: fix confirmations and conditional explanations are not disputes (
     assertEquals(classifyThread(t({ bodies: ["x", body] })).route, "remediate", body);
   }
 });
+
+test("dispute: reasoned refusals with an explanatory continuation are disputes (#1749 round 3)", () => {
+  for (const body of [
+    `Not changing this because the caller already validates the input.${AGENT}`,
+    `Not applicable because the caller validates the input.${AGENT}`,
+    `Leaving it as-is since the caller validates.${AGENT}`,
+  ]) {
+    assertEquals(isDisputeReply(body), true, body);
+    assertEquals(classifyThread(t({ bodies: ["x", body] })).route, "escalate", body);
+  }
+});
+
+test("handoff: negated requests do not hand off (#1749 round 3)", () => {
+  for (const root of ["No need to escalate this; just add the missing null check.", "No maintainer approval is required for this rename.", "This does not require a human; add the guard."]) {
+    assertEquals(requestsHandoff(root), false, root);
+    assertEquals(classifyThread(t({ bodies: [root] })).route, "remediate", root);
+  }
+  for (const root of ["Not trivial; please escalate.", "This is risky, a maintainer should decide."]) assertEquals(requestsHandoff(root), true, root);
+});
+
+test("handoff: multiline inline-code and HTML-comment examples do not hand off (#1749 round 3)", () => {
+  for (const root of ["Change the message to `Do not auto-fix\nwithout checking inputs` for clarity.", "Rename the variable. <!-- do not auto-fix\nexample only -->"]) {
+    assertEquals(requestsHandoff(root), false, root);
+    assertEquals(classifyThread(t({ bodies: [root] })).route, "remediate", root);
+  }
+});
+
+test("handoff: a request soft-wrapped across lines of one paragraph hands off (#1749 round 3)", () => {
+  for (const root of ["Maintainer sign-off\nis required before changing this.", "Please\nescalate."]) {
+    assertEquals(requestsHandoff(root), true, root);
+    assertEquals(classifyThread(t({ bodies: [root] })).route, "escalate", root);
+  }
+  assertEquals(requestsHandoff("Fix the guard.\n\n```\nMaintainer sign-off\nis required\n```\n"), false);
+});

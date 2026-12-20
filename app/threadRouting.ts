@@ -36,12 +36,47 @@ const DESIGN_CHOICE_PATTERN =
 const HANDOFF_PATTERN =
   /\b(please escalate\b|escalat(e|ing) (this|it|to)|please (ask|check with|confirm with|consult|loop in|ping) (a |the )?(human|maintainer|owner|operator|team)|(human|maintainer|owner|operator) (review|judgement|judgment|input|sign-?off|approval|decision) (is )?(needed|required|necessary)|requires? (a )?(human|maintainer|owner|operator)|(needs?|requires?) (an? )?(human|maintainer|owner|operator) to (decide|confirm|review|weigh in)|(a |the )?(human|maintainer|owner|operator|team) should (decide|confirm|weigh in)|defer (this )?to (a |the )?(human|maintainer|owner|operator|team)|do not (auto-?)?fix|don'?t (auto-?)?fix|leave (this|it) for (a |the )?(human|maintainer|owner|operator))\b/i;
 
-/** True iff the root's PROSE asks for a human handoff. Fenced/indented/quoted examples, HTML comments
- * and inline code spans are examples (e.g. a suggested `Do not auto-fix` message), never a request. */
+/** A negation earlier in the SAME clause ("No need to escalate this", "No maintainer approval is
+ * required", "does not require a human") turns a handoff phrase into its opposite. */
+const NEGATION_PATTERN = /\b(?:no|not|never|nobody|without)\b|n't\b/i;
+
+/** Rendered prose paragraphs of `body`: consecutive prose lines joined by a space (a soft wrap renders
+ * as one sentence), with complete HTML-comment and inline-code spans removed across lines — an
+ * unterminated span runs to the paragraph's end (fail toward "example", never toward a request). */
+function proseParagraphs(body: string): string[] {
+  const prose = markdownProseLines(body);
+  const paras: string[] = [];
+  let cur: string[] = [];
+  let j = 0;
+  for (const line of body.split(/\r?\n/)) {
+    if (j < prose.length && line === prose[j]) {
+      cur.push(line.trim());
+      j++;
+    } else if (cur.length > 0) {
+      paras.push(cur.join(" "));
+      cur = [];
+    }
+  }
+  if (cur.length > 0) paras.push(cur.join(" "));
+  return paras.map((p) =>
+    p
+      .replace(/<!--[\s\S]*?(?:-->|$)/g, " ")
+      .replace(/(`+)[\s\S]*?(?:\1|$)/g, " "),
+  );
+}
+
+/** True iff the root's PROSE asks for a human handoff, affirmatively. Fenced/indented/quoted examples,
+ * HTML comments and inline code spans (even multiline ones) are examples, never a request; a request
+ * soft-wrapped across lines of one paragraph still counts; a negated request does not. */
 export function requestsHandoff(root: string): boolean {
-  return markdownProseLines(root)
-    .map((l) => l.replace(/<!--[\s\S]*?-->/g, "").replace(/`[^`]*`/g, ""))
-    .some((l) => HANDOFF_PATTERN.test(l));
+  const global = new RegExp(HANDOFF_PATTERN.source, "gi");
+  return proseParagraphs(root).some((p) => {
+    for (const m of p.matchAll(global)) {
+      const clause = p.slice(0, m.index).split(/[.;:!?,—–]|\s-\s/).pop() ?? "";
+      if (!NEGATION_PATTERN.test(clause)) return true;
+    }
+    return false;
+  });
 }
 
 export { isDisputeReply };
