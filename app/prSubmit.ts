@@ -1518,15 +1518,21 @@ export class MergeRollbackUnconfirmedError extends Error {
  *  starts until an operator confirms the cleanup. */
 export const ROLLBACK_PENDING_CREATING = "creating";
 
-/** Clear a resolved creation intent, fenced on its value so a newer intent is never wiped. Best-effort:
- *  a failed clear only leaves the PR blocked (fail closed), never untracked. */
-export async function clearRollbackPending(data: DataLayer, prKey: string, value: string): Promise<void> {
+/** Clear a resolved creation intent, fenced on its value(s) IN the UPDATE predicate (PR #1613 review):
+ *  the compare and the clear are ONE atomic statement, so a delayed caller holding a stale value can
+ *  never wipe a newer intent written in between. Best-effort: a failed clear only leaves the PR blocked
+ *  (fail closed), never untracked. */
+export async function clearRollbackPending(data: DataLayer, prKey: string, ...values: string[]): Promise<void> {
+  if (values.length === 0) return;
   try {
-    const row = await prs(data).get(prKey);
-    if (row?.rollback_pending_key != null && String(row.rollback_pending_key) === value)
-      await prs(data).update(prKey, { rollback_pending_key: null, updated_at: now() });
+    await data
+      .open()
+      .exec(
+        `UPDATE "pull_requests" SET "rollback_pending_key" = NULL, "updated_at" = ? WHERE "pr_key" = ? AND "rollback_pending_key" IN (${values.map(() => "?").join(",")})`,
+        [now(), prKey, ...values],
+      );
   } catch (err) {
-    console.error(`[merge] ${prKey}: clear rollback-pending ${value} failed: ${err}`);
+    console.error(`[merge] ${prKey}: clear rollback-pending ${values.join("/")} failed: ${err}`);
   }
 }
 
@@ -1618,7 +1624,9 @@ async function commitMergeStart(data: DataLayer, engine: EngineClient, prep: Mer
         }
         throw new MergeRollbackUnconfirmedError(pr.prKey, String(processInstanceKey), "could not be rolled back after a failed handoff", { cause: err });
       }
-      await clearRollbackPending(data, pr.prKey, String(processInstanceKey));
+      // Confirmed cleanup: clear this attempt's intent whether it was named or (a failed key write above)
+      // is still the unnamed `creating` sentinel — still under the repo locks (PR #1613 review).
+      await clearRollbackPending(data, pr.prKey, String(processInstanceKey), ROLLBACK_PENDING_CREATING);
       throw err;
     }
   }

@@ -1347,3 +1347,99 @@ test("unscoped liveness (issue claims) keeps a feature with a cross-repo in-flig
   assert.notEqual(await deps.liveness("o/r#4"), "ended", "a claim is not a per-repo hold: the in-flight PR keeps the run live");
   assert.equal(await deps.liveness("o/r#4", "x/y"), await deps.liveness("o/r#4"), "the PR's own repo agrees with the unscoped view");
 });
+
+test("PR#1613: clearRollbackPending is an atomic fence — a stale value never wipes a newer intent", async () => {
+  const { clearRollbackPending } = await import("./prSubmit.ts");
+  const { data, db } = fresh();
+  seedPr(db, "o/r#86", "converged", "p1");
+  db.prepare(`UPDATE pull_requests SET rollback_pending_key='creating' WHERE pr_key='o/r#86'`).run();
+  await clearRollbackPending(data, "o/r#86", "m-old");
+  assert.equal(db.prepare(`SELECT rollback_pending_key FROM pull_requests WHERE pr_key='o/r#86'`).get()?.rollback_pending_key, "creating");
+  await clearRollbackPending(data, "o/r#86", "m-old", "creating");
+  assert.equal(db.prepare(`SELECT rollback_pending_key FROM pull_requests WHERE pr_key='o/r#86'`).get()?.rollback_pending_key, null);
+});
+
+test("PR#1613: a confirmed rollback clears the attempt's still-unnamed `creating` intent, unblocking the next start", async () => {
+  const { startMerge } = await import("./prSubmit.ts");
+  const { data, db } = fresh();
+  seedPr(db, "o/r#87", "converged", "p1");
+  let created = 0;
+  let failNext = true;
+  const failing = new Proxy(data, {
+    get(target, prop, recv) {
+      if (prop === "table")
+        return (name: string, key: string) => {
+          const t = target.table(name, key);
+          if (name !== "pull_requests") return t;
+          return new Proxy(t, {
+            get(tt, p, r) {
+              const v = Reflect.get(tt, p, r);
+              if (p !== "update" || typeof v !== "function") return v;
+              // The key-naming write fails, so the intent stays `creating`.
+              return (k: unknown, patch: { rollback_pending_key?: unknown }) =>
+                failNext && patch?.rollback_pending_key === "m1" ? Promise.reject(new Error("name boom")) : v.call(tt, k, patch);
+            },
+          });
+        };
+      if (prop !== "open") return Reflect.get(target, prop, recv);
+      return () => {
+        const h = target.open();
+        return new Proxy(h, {
+          get(t, p, r) {
+            if (p === "tx" && failNext) return () => Promise.reject(new Error("tx boom"));
+            return Reflect.get(t, p, r);
+          },
+        });
+      };
+    },
+  });
+  const engine = {
+    createInstance: async () => ({ processInstanceKey: `m${++created}` }),
+    cancelInstance: async () => {},
+  } as unknown as EngineClient;
+  const pr = { repo: "o/r", number: 87, url: "https://github.com/o/r/pull/87", prKey: "o/r#87", round: 1 };
+  await withHermeticGithub(async () => {
+    await assert.rejects(startMerge(failing, engine, pr));
+    assert.equal(db.prepare(`SELECT rollback_pending_key FROM pull_requests WHERE pr_key='o/r#87'`).get()?.rollback_pending_key, null);
+    failNext = false;
+    await startMerge(failing, engine, pr);
+  });
+  assert.equal(created, 2);
+});
+
+test("PR#1613: the rollback pass re-reads under the repo locks and never cancels a successor published after its snapshot", async () => {
+  const { retryPendingRollbacks } = await import("./prTermination.ts");
+  const { data, db } = fresh();
+  seedPr(db, "o/r#88", "converged", "p1");
+  db.prepare(`UPDATE pull_requests SET rollback_pending_key='m1' WHERE pr_key='o/r#88'`).run();
+  const racing = new Proxy(data, {
+    get(target, prop, recv) {
+      if (prop !== "open") return Reflect.get(target, prop, recv);
+      return () => {
+        const h = target.open();
+        return new Proxy(h, {
+          get(t, p, r) {
+            if (p === "query")
+              return async (sql: string, params: unknown[]) => {
+                const rows = await t.query(sql, params as never);
+                // The handoff publishes m1 right after the pass's snapshot.
+                if (/rollback_pending_key" IS NOT NULL/.test(sql))
+                  db.prepare(`UPDATE pull_requests SET process_key='m1', rollback_pending_key=NULL WHERE pr_key='o/r#88'`).run();
+                return rows;
+              };
+            return Reflect.get(t, p, r);
+          },
+        });
+      };
+    },
+  });
+  const cancelled: string[] = [];
+  const engine = {
+    cancelInstance: async ({ processInstanceKey }: { processInstanceKey: string }) => {
+      cancelled.push(processInstanceKey);
+    },
+  } as unknown as EngineClient;
+  await retryPendingRollbacks(racing, engine);
+  assert.deepEqual(cancelled, []);
+  assert.equal(db.prepare(`SELECT process_key FROM pull_requests WHERE pr_key='o/r#88'`).get()?.process_key, "m1");
+});
