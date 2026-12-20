@@ -54,6 +54,7 @@
           <nano:extend name="verifyAtBound" type="boolean" optional="true" />
           <nano:extend name="onTimeout" type="string" optional="true" />
           <nano:extend name="readinessResolution" type="string" optional="true" />
+          <nano:extend name="upstreamClosedAtAck" type="boolean" optional="true" />
           <nano:reference name="probe" ref="ReadinessProbe" />
         </nano:shape>
         <nano:shape id="ReadinessProbeOut" name="Readiness probe — result">

@@ -659,3 +659,50 @@ test("#1376 acknowledgedVerify fails closed without an acknowledgement", () => {
   assertEquals(acknowledgedVerify({ verifyAtBound: true, readinessResolution: "escalate" }), false);
   assertEquals(acknowledgedVerify({ verifyAtBound: false, readinessResolution: "acknowledge" }), false);
 });
+
+test("#1754 acknowledgedVerify: a fresh closure the ack saw open is a re-escalation (WARN), not a verify", () => {
+  const acked = { verifyAtBound: true, readinessResolution: "acknowledge" };
+  assertEquals(acknowledgedVerify({ ...acked, upstreamClosedAtAck: false }, "closed"), false);
+  assertEquals(acknowledgedVerify({ ...acked, upstreamClosedAtAck: true }, "closed"), true, "closed at ack already");
+  assertEquals(acknowledgedVerify({ ...acked, upstreamClosedAtAck: false }, "open"), true);
+  assertEquals(acknowledgedVerify({ ...acked, upstreamClosedAtAck: false }, ""), true, "unknown read keeps the snapshot");
+  assertEquals(acknowledgedVerify({ ...acked }, "closed"), true, "no baseline: the model does not re-escalate");
+});
+
+test("#1754 handler: the boundary log level derives from the FRESH upstream read (one read, shared)", async () => {
+  for (const [fresh, closedAtAck, expectWarn] of [
+    ["closed", false, true],
+    ["open", false, false],
+    ["closed", true, false],
+  ] as const) {
+    const seen: string[] = [];
+    const restore = __setProbeExecForTest(stateExec(fresh, 0, seen));
+    const warnings: string[] = [];
+    try {
+      const app = {
+        log: { info() {}, warn(m: string) { warnings.push(m); } },
+        engine: { async publishMessage() { throw new Error("must never publish"); } },
+        data: undefined,
+      };
+      const job = {
+        variables: {
+          probe: { kind: "capability", target: "github-releases:octo/up", match: { package: "@octo/pkg", capabilityRef: "#7" } },
+          gateKey: "g1",
+          probeTimeout: "PT30M",
+          lastAttempt: true,
+          verifyAtBound: true,
+          readinessResolution: "acknowledge",
+          upstreamClosedAtAck: closedAtAck,
+        },
+      };
+      // biome-ignore lint/suspicious/noExplicitAny: minimal job/app stub over the real handler.
+      const out = await handler(job as any, app as any);
+      assertEquals(out.ready, false);
+      assertEquals(out.upstreamState, fresh);
+    } finally {
+      __setProbeExecForTest(restore);
+    }
+    assertEquals(warnings.some((m) => m.includes("gate escalating")), expectWarn, `fresh=${fresh} closedAtAck=${closedAtAck}`);
+    assertEquals(seen.filter((c) => c.includes("issues/7")).length, 1, "the upstream state is read exactly once");
+  }
+});
