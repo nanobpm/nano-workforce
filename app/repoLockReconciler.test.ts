@@ -1443,3 +1443,45 @@ test("PR#1613: the rollback pass re-reads under the repo locks and never cancels
   assert.deepEqual(cancelled, []);
   assert.equal(db.prepare(`SELECT process_key FROM pull_requests WHERE pr_key='o/r#88'`).get()?.process_key, "m1");
 });
+
+test("PR#1613: an ambiguous createInstance failure keeps the creating intent and is unconfirmed; a confirmed 4xx clears it", async () => {
+  const { startMerge, MergeRollbackUnconfirmedError, ROLLBACK_PENDING_CREATING, isConfirmedCreateRejection } = await import("./prSubmit.ts");
+  assert.equal(isConfirmedCreateRejection(Object.assign(new Error("bad"), { status: 400 })), true);
+  for (const e of [new Error("socket hang up"), Object.assign(new Error("x"), { status: 503 }), Object.assign(new Error("x"), { statusCode: 429 }), Object.assign(new Error("x"), { status: 408 })]) {
+    assert.equal(isConfirmedCreateRejection(e), false);
+  }
+  const pr = { repo: "o/r", number: 86, url: "https://github.com/o/r/pull/86", prKey: "o/r#86", round: 1 };
+  {
+    const { data, db } = fresh();
+    seedPr(db, "o/r#86", "converged", "p1");
+    const engine = { createInstance: async () => { throw new Error("response lost after commit"); } } as unknown as EngineClient;
+    await withHermeticGithub(async () => {
+      await assert.rejects(startMerge(data, engine, pr), MergeRollbackUnconfirmedError);
+    });
+    assert.equal(db.prepare(`SELECT rollback_pending_key FROM pull_requests WHERE pr_key='o/r#86'`).get()?.rollback_pending_key, ROLLBACK_PENDING_CREATING);
+  }
+  {
+    const { data, db } = fresh();
+    seedPr(db, "o/r#86", "converged", "p1");
+    const engine = { createInstance: async () => { throw Object.assign(new Error("invalid"), { status: 400 }); } } as unknown as EngineClient;
+    await withHermeticGithub(async () => {
+      await assert.rejects(startMerge(data, engine, pr), (e: unknown) => !(e instanceof MergeRollbackUnconfirmedError));
+    });
+    assert.equal(db.prepare(`SELECT rollback_pending_key FROM pull_requests WHERE pr_key='o/r#86'`).get()?.rollback_pending_key ?? null, null);
+  }
+});
+
+test("PR#1613: handoff fields commit atomically with the new owner", async () => {
+  const { startMerge } = await import("./prSubmit.ts");
+  const { data, db } = fresh();
+  seedPr(db, "o/r#87", "converging", "p1");
+  const engine = { createInstance: async () => ({ processInstanceKey: "m9" }) } as unknown as EngineClient;
+  const pr = { repo: "o/r", number: 87, url: "https://github.com/o/r/pull/87", prKey: "o/r#87", round: 3 };
+  await withHermeticGithub(async () => {
+    await startMerge(data, engine, pr, undefined, { status: "waiting_deps", current_round: 3 });
+  });
+  const row = db.prepare(`SELECT status, process_key, current_round FROM pull_requests WHERE pr_key='o/r#87'`).get();
+  assert.equal(row?.status, "waiting_deps");
+  assert.equal(row?.process_key, "m9");
+  assert.equal(row?.current_round, 3);
+});

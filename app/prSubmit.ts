@@ -1351,8 +1351,29 @@ export interface MergeStartPrep {
   create: () => Promise<{ processInstanceKey?: string | null }>;
 }
 
-export async function startMerge(data: DataLayer, engine: EngineClient, pr: MergeStartInput, prep?: MergeStartPrep) {
-  return commitMergeStart(data, engine, prep ?? (await prepareMergeStart(data, engine, pr)));
+/** Row fields a caller commits ATOMICALLY with the ownership handoff (PR #1613 review): finalize's
+ *  `waiting_deps` bookkeeping lands in the same write as the new owner, so a redelivered job can never
+ *  find the successor installed while the row is still `converging` (which no pass would repair). */
+export type MergeHandoffFields = Partial<Pick<PullRequest, "status" | "current_round" | "outcome" | "converged_at">>;
+
+export async function startMerge(
+  data: DataLayer,
+  engine: EngineClient,
+  pr: MergeStartInput,
+  prep?: MergeStartPrep,
+  handoffFields?: MergeHandoffFields,
+) {
+  return commitMergeStart(data, engine, prep ?? (await prepareMergeStart(data, engine, pr)), handoffFields);
+}
+
+/** Whether a failed `createInstance` is a CONFIRMED rejection (PR #1613 review): only an HTTP 4xx answer
+ *  (other than 408/409/429) proves the engine refused the create. A transport error, a timeout or a 5xx
+ *  may arrive AFTER the engine committed the instance, so it is ambiguous — fail closed. Exported for tests. */
+export function isConfirmedCreateRejection(err: unknown): boolean {
+  if (err == null || typeof err !== "object") return false;
+  const raw = "status" in err ? err.status : "statusCode" in err ? err.statusCode : undefined;
+  const code = typeof raw === "number" ? raw : Number.NaN;
+  return code >= 400 && code < 500 && code !== 408 && code !== 409 && code !== 429;
 }
 
 export async function prepareMergeStart(data: DataLayer, engine: EngineClient, pr: MergeStartInput): Promise<MergeStartPrep> {
@@ -1540,7 +1561,7 @@ export async function clearRollbackPending(data: DataLayer, prKey: string, ...va
  *  is held across the instance creation, the ownership transaction AND the rollback (issue #1366): the
  *  lock reconciler can never release the old owner's exclusive hold and grant a waiter while the
  *  successor is being created, only to have the rebind then skip the released row. */
-async function commitMergeStart(data: DataLayer, engine: EngineClient, prep: MergeStartPrep) {
+async function commitMergeStart(data: DataLayer, engine: EngineClient, prep: MergeStartPrep, handoffFields?: MergeHandoffFields) {
   const pr = prep.pr;
   // Every repo a lock row keyed by the PR or its current owner lives in (issue #1366 review): the
   // rebind moves rows across repos, so all those mutexes are held (sorted) across the creation.
@@ -1563,9 +1584,14 @@ async function commitMergeStart(data: DataLayer, engine: EngineClient, prep: Mer
   try {
     ({ processInstanceKey } = await prep.create());
   } catch (err) {
-    // The engine refused the create: no instance exists, so the intent is void.
-    await clearRollbackPending(data, pr.prKey, ROLLBACK_PENDING_CREATING);
-    throw err;
+    // Only a CONFIRMED refusal voids the intent (PR #1613 review): an ambiguous failure (transport, timeout,
+    // 5xx) can follow an engine-side commit, so the `creating` sentinel stays and blocks every later start
+    // — the caller must not end the PR terminal while an untracked successor may be running.
+    if (isConfirmedCreateRejection(err)) {
+      await clearRollbackPending(data, pr.prKey, ROLLBACK_PENDING_CREATING);
+      throw err;
+    }
+    throw new MergeRollbackUnconfirmedError(pr.prKey, ROLLBACK_PENDING_CREATING, "creation failed ambiguously; it may exist untracked", { cause: err });
   }
   if (processInstanceKey == null) await clearRollbackPending(data, pr.prKey, ROLLBACK_PENDING_CREATING);
   if (processInstanceKey != null) {
@@ -1602,6 +1628,7 @@ async function commitMergeStart(data: DataLayer, engine: EngineClient, prep: Mer
         merge_human_approval: 0,
         // Published: the instance owns the row, so the creation intent is resolved in the same commit.
         rollback_pending_key: null,
+        ...handoffFields,
         updated_at: now(),
       });
       });

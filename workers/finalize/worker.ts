@@ -164,7 +164,15 @@ const handler: AppJobHandler<In> = async (job, app) => {
     // reads) while holding the locks — release them, prepare outside, and re-check.
     if (prep === undefined) return NEEDS_PREP;
     try {
-      const { mergeProcessKey } = await startMerge(app.data, app.engine, mergeInput, prep);
+      // The `waiting_deps` bookkeeping commits WITH the ownership handoff (PR #1613 review): a failed
+      // write after it would otherwise leave the successor owning a `converging` row that a redelivery
+      // (now STALE against the new owner) and every reconciler skip.
+      const { mergeProcessKey } = await startMerge(app.data, app.engine, mergeInput, prep, {
+        status: "waiting_deps",
+        current_round: round,
+        outcome: summary,
+        converged_at: now,
+      });
       // `startMerge` can resolve without throwing yet with a null key (mirroring the engine's
       // nullable `processInstanceKey`). Only park the PR in the merge-stage `waiting_deps` status
       // when merge-loop is actually running — otherwise leave it terminal as `converged` so a
