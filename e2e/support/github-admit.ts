@@ -195,8 +195,9 @@ function admitFetch(state: AdmitGithubState) {
       const body = JSON.parse(String(init?.body ?? "{}")) as { assignees?: string[] };
       const names = body.assignees ?? [];
       const cur = state.assignees.get(n) ?? [];
-      state.assignees.set(n, method === "POST" ? [...cur, ...names.filter((x) => !cur.includes(x))] : cur.filter((x) => !names.includes(x)));
-      return Promise.resolve(json({ number: n }, method === "POST" ? 201 : 200));
+      const next = method === "POST" ? [...cur, ...names.filter((x) => !cur.includes(x))] : cur.filter((x) => !names.includes(x));
+      state.assignees.set(n, next);
+      return Promise.resolve(json({ number: n, assignees: next.map((login) => ({ login })) }, method === "POST" ? 201 : 200));
     }
     // Any other endpoint is a best-effort read the sealed transport used to skip → 404 (null).
     return Promise.resolve(new Response("Not Found", { status: 404 }));

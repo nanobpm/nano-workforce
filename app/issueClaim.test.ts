@@ -360,3 +360,17 @@ test("claimIssue: a stale job from a replaced instance never assigns nor re-owns
   assert.equal(await releaseIssueClaim(io, "o/r", 1, true, { ledger, runKey: "f1", instance: "old" }), true);
   assert.deepEqual(io.list, ["nwf"]);
 });
+
+test("releaseIssueClaim: a redelivered release after a durable `released` never removes a later re-assignment", async () => {
+  const ledger = memLedger();
+  await ledger.mark("f1", "o/r", 1, "held");
+  const io = fakeIo(["nwf"]);
+  assert.equal(await releaseIssueClaim(io, "o/r", 1, true, { ledger, runKey: "f1" }), true);
+  assert.equal(ledger.rows.get("f1|o/r|1"), "released");
+  io.list.push("nwf"); // someone re-assigns our login after the release
+  io.calls.length = 0;
+  // The redelivered job still carries the sticky claimedByUs=true.
+  assert.equal(await releaseIssueClaim(io, "o/r", 1, true, { ledger, runKey: "f1" }), true);
+  assert.deepEqual(io.calls, []);
+  assert.deepEqual(io.list, ["nwf"]);
+});

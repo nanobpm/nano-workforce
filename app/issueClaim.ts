@@ -319,6 +319,9 @@ export async function releaseIssueClaim(
 }
 
 async function releaseUnlocked(io: ClaimIo, repo: string, issueNumber: number, claimedByUs: boolean, ref?: ClaimRef): Promise<boolean> {
+  // A durable `released` row is authoritative (PR #1669 review): a redelivered release job still carries
+  // the sticky `claimedByUs`, and must never remove an assignment someone made after our release.
+  if (ref && (await ref.ledger.state(ref.runKey, repo, issueNumber)) === "released") return true;
   const owned = claimedByUs || (ref ? await ref.ledger.owns(ref.runKey, repo, issueNumber) : false);
   if (!owned) return false;
   const self = await io.viewerLogin();
