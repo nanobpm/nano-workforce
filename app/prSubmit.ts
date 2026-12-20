@@ -125,6 +125,10 @@ export interface PullRequest {
   // review). Durable so {@link retryPendingRetirements} re-attempts it on every poll pass instead of
   // dropping the key after a bounded in-memory retry. NULL when nothing is pending.
   retire_pending_key?: string | null;
+  // A merge-loop instance `commitMergeStart` is creating (sentinel `creating`) or created without a
+  // confirmed publish/rollback (264_pull_requests_rollback_pending_key.sql, PR #1613 review). It never
+  // owned the row, so {@link retryPendingRollbacks} cancels it whatever the owner is. NULL when idle.
+  rollback_pending_key?: string | null;
   // Operator Dismiss stamp (app/acknowledge.ts). Run-scoped: cleared on reopen so a dismissal of a
   // PRIOR run never hides an orphaning of the current one.
   acknowledged_at?: string | null;
@@ -1499,13 +1503,30 @@ export function nonRetryableUnlessRolledBack(err: unknown, rolledBack: boolean, 
  *  review), or an earlier such instance is still awaiting its durable cancel. The successor may still be
  *  running, so callers must NOT treat the PR as terminal (no `converged` bookkeeping, no lock release)
  *  and must not start another instance: they fail and retry once the poller's retirement pass
- *  (`retryPendingRetirements`, keyed on the durable `retire_pending_key`) confirms the cleanup. */
+ *  (`retryPendingRollbacks`, keyed on the durable `rollback_pending_key`) confirms the cleanup. */
 export class MergeRollbackUnconfirmedError extends Error {
   readonly successorKey: string;
   constructor(prKey: string, successorKey: string, detail: string, options?: { cause?: unknown }) {
     super(`${prKey}: merge-loop instance ${successorKey} ${detail}`, options);
     this.name = "MergeRollbackUnconfirmedError";
     this.successorKey = successorKey;
+  }
+}
+
+/** The `rollback_pending_key` sentinel written before the engine create (PR #1613 review): an instance
+ *  may exist but its key is unknown, so nothing can cancel it automatically — it blocks further merge
+ *  starts until an operator confirms the cleanup. */
+export const ROLLBACK_PENDING_CREATING = "creating";
+
+/** Clear a resolved creation intent, fenced on its value so a newer intent is never wiped. Best-effort:
+ *  a failed clear only leaves the PR blocked (fail closed), never untracked. */
+export async function clearRollbackPending(data: DataLayer, prKey: string, value: string): Promise<void> {
+  try {
+    const row = await prs(data).get(prKey);
+    if (row?.rollback_pending_key != null && String(row.rollback_pending_key) === value)
+      await prs(data).update(prKey, { rollback_pending_key: null, updated_at: now() });
+  } catch (err) {
+    console.error(`[merge] ${prKey}: clear rollback-pending ${value} failed: ${err}`);
   }
 }
 
@@ -1525,12 +1546,29 @@ async function commitMergeStart(data: DataLayer, engine: EngineClient, prep: Mer
   // An earlier attempt's successor whose rollback-cancel failed is durably pending retirement (PR #1613
   // review): never create ANOTHER instance until the poller confirms that one is gone.
   const pendingRow = await prs(data).get(pr.prKey);
-  const pending = pendingRow?.retire_pending_key;
-  if (pending != null && pending !== "" && String(pending) !== String(pendingRow?.process_key ?? "")) {
-    throw new MergeRollbackUnconfirmedError(pr.prKey, String(pending), "is still pending retirement; not starting another merge loop");
+  const pending = pendingRow?.rollback_pending_key;
+  if (pending != null && pending !== "") {
+    throw new MergeRollbackUnconfirmedError(pr.prKey, String(pending), "is still pending rollback; not starting another merge loop");
   }
-  const { processInstanceKey } = await prep.create();
+  // Persist the recoverable intent BEFORE creating the instance (PR #1613 review): if every later write
+  // fails, the sentinel still blocks further starts instead of leaving a live successor untracked.
+  await prs(data).update(pr.prKey, { rollback_pending_key: ROLLBACK_PENDING_CREATING, updated_at: now() });
+  let processInstanceKey: string | null | undefined;
+  try {
+    ({ processInstanceKey } = await prep.create());
+  } catch (err) {
+    // The engine refused the create: no instance exists, so the intent is void.
+    await clearRollbackPending(data, pr.prKey, ROLLBACK_PENDING_CREATING);
+    throw err;
+  }
+  if (processInstanceKey == null) await clearRollbackPending(data, pr.prKey, ROLLBACK_PENDING_CREATING);
   if (processInstanceKey != null) {
+    // Name the created instance on the intent so the poller can cancel it if nothing below confirms it.
+    try {
+      await prs(data).update(pr.prKey, { rollback_pending_key: String(processInstanceKey), updated_at: now() });
+    } catch (err) {
+      console.error(`[merge] ${pr.prKey} record created ${processInstanceKey} on rollback intent failed: ${err}`);
+    }
     // A repo lock keyed by the convergence loop's process key would become unresolvable once the key
     // is re-pointed at the merge loop: rebind it to the stable PR identity first (#1319).
     // A failed handoff must not leave an untracked merge instance running (PR #1331 review): the
@@ -1556,6 +1594,8 @@ async function commitMergeStart(data: DataLayer, engine: EngineClient, prep: Mer
         // only an explicit operator `autoMerge=true` resubmit releases it.
         merge_requested: priorRow?.merge_requested === 0 ? 0 : 1,
         merge_human_approval: 0,
+        // Published: the instance owns the row, so the creation intent is resolved in the same commit.
+        rollback_pending_key: null,
         updated_at: now(),
       });
       });
@@ -1568,15 +1608,17 @@ async function commitMergeStart(data: DataLayer, engine: EngineClient, prep: Mer
         console.warn(`[merge] ${pr.prKey} rollback-cancel of ${processInstanceKey} failed: ${cancelErr}`);
       }
       if (!rolledBack) {
-        // Track the possibly-live successor DURABLY so the poller keeps retiring it and no retry creates
-        // a second one; surface a distinct error so the caller never ends the PR as terminal.
+        // The intent (written before the create, keyed above) keeps the possibly-live successor tracked:
+        // the poller's `retryPendingRollbacks` cancels it and no retry creates a second one. Surface a
+        // distinct error so the caller never ends the PR as terminal.
         try {
-          await prs(data).update(pr.prKey, { retire_pending_key: String(processInstanceKey), updated_at: now() });
+          await prs(data).update(pr.prKey, { rollback_pending_key: String(processInstanceKey), updated_at: now() });
         } catch (persistErr) {
-          console.error(`[merge] ${pr.prKey} persist retire-pending ${processInstanceKey} failed: ${persistErr}`);
+          console.error(`[merge] ${pr.prKey} re-persist rollback-pending ${processInstanceKey} failed (intent still blocks): ${persistErr}`);
         }
         throw new MergeRollbackUnconfirmedError(pr.prKey, String(processInstanceKey), "could not be rolled back after a failed handoff", { cause: err });
       }
+      await clearRollbackPending(data, pr.prKey, String(processInstanceKey));
       throw err;
     }
   }

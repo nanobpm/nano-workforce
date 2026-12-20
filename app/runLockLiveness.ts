@@ -81,8 +81,15 @@ export async function queuedPrKeys(data: DataLayer, prKeys: readonly string[], n
       `SELECT "id","pr_key","outcome","at","detail" FROM "merges" WHERE "pr_key" IN (${cks.map(() => "?").join(",")}) AND "outcome" IN ('queued','enqueue-posted','merged','${DEQUEUED_OUTCOME}')`,
       cks,
     );
+    // Group once (PR #1613 review): each candidate reads only its own history, not the whole batch.
+    const byPr = new Map<string, typeof rows>();
+    for (const r of rows) {
+      const list = byPr.get(r.pr_key);
+      if (list) list.push(r);
+      else byPr.set(r.pr_key, [r]);
+    }
     for (const k of cks) {
-      if (outstandingQueueEntry(rows.filter((r) => r.pr_key === k), nowMs, { reclaimExpired: false }) !== null) out.add(k);
+      if (outstandingQueueEntry(byPr.get(k) ?? [], nowMs, { reclaimExpired: false }) !== null) out.add(k);
     }
   }
   return out;

@@ -741,14 +741,134 @@ test("startMerge with an UNCONFIRMED rollback tracks the successor durably and r
   const pr = { repo: "o/r", number: 83, url: "https://github.com/o/r/pull/83", prKey: "o/r#83", round: 1 };
   await withHermeticGithub(async () => {
     await assert.rejects(startMerge(failing, engine, pr), (e: unknown) => e instanceof MergeRollbackUnconfirmedError && e.successorKey === "m1");
-    const row = db.prepare(`SELECT process_key, retire_pending_key FROM pull_requests WHERE pr_key='o/r#83'`).get();
+    const row = db.prepare(`SELECT process_key, rollback_pending_key FROM pull_requests WHERE pr_key='o/r#83'`).get();
     assert.equal(row?.process_key, "p1");
-    assert.equal(row?.retire_pending_key, "m1", "the possibly-live successor is tracked for the retirement pass");
+    assert.equal(row?.rollback_pending_key, "m1", "the possibly-live successor is tracked for the rollback pass");
     // A retry (even one whose handoff would now succeed) must not create another instance.
     failRebind = false;
     await assert.rejects(startMerge(failing, engine, pr), MergeRollbackUnconfirmedError);
   });
   assert.equal(created, 1, "no second merge loop while the first is unconfirmed");
+});
+
+/** A data layer whose writes can be broken on demand: `repo_locks` writes inside a tx (the handoff),
+ *  and — with `all` — every `pull_requests` UPDATE too (the intent/marker writes). */
+function breakableData(data: ReturnType<typeof fresh>["data"], flags: { rebind: boolean; all: boolean }) {
+  const wrapExec = (exec: (sql: string, params: unknown[]) => unknown) => (sql: string, params: unknown[]) => {
+    if (flags.rebind && /repo_locks/.test(sql)) throw new Error("rebind boom");
+    if (flags.all && /UPDATE\s+"?pull_requests/i.test(sql)) throw new Error("write boom");
+    return exec(sql, params);
+  };
+  return new Proxy(data, {
+    get(target, prop, recv) {
+      if (prop === "table")
+        return (name: string, key: string) => {
+          const t = target.table(name, key);
+          if (name !== "pull_requests") return t;
+          return new Proxy(t, {
+            get(tt, p, r) {
+              const v = Reflect.get(tt, p, r);
+              if (p !== "update" || typeof v !== "function") return v;
+              return (...args: unknown[]) => {
+                if (flags.all) return Promise.reject(new Error("write boom"));
+                return v.apply(tt, args);
+              };
+            },
+          });
+        };
+      if (prop !== "open") return Reflect.get(target, prop, recv);
+      return () => {
+        const h = target.open();
+        return new Proxy(h, {
+          get(t, p, r) {
+            if (p === "exec") return wrapExec((sql, params) => t.exec(sql, params as never));
+            if (p === "tx")
+              return (fn: (q: { exec: (sql: string, params: unknown[]) => unknown }) => unknown) =>
+                t.tx((q) => fn({ ...q, exec: wrapExec((sql, params) => q.exec(sql, params as never)) }));
+            return Reflect.get(t, p, r);
+          },
+        });
+      };
+    },
+  });
+}
+
+test("PR#1613: a KEYLESS legacy row's unconfirmed rollback successor is retired by the rollback pass, unblocking the next start", async () => {
+  const { startMerge, MergeRollbackUnconfirmedError } = await import("./prSubmit.ts");
+  const { retryPendingRollbacks } = await import("./prTermination.ts");
+  const { data, db } = fresh();
+  seedPr(db, "o/r#84", "converged", null);
+  const flags = { rebind: false, all: false };
+  const failing = breakableData(data, flags);
+  let created = 0;
+  let cancelOk = false;
+  const cancelled: string[] = [];
+  const engine = {
+    createInstance: async () => ({ processInstanceKey: `m${++created}` }),
+    cancelInstance: async ({ processInstanceKey }: { processInstanceKey: string }) => {
+      if (!cancelOk) throw new Error("cancel boom");
+      cancelled.push(processInstanceKey);
+    },
+  } as unknown as EngineClient;
+  const pr = { repo: "o/r", number: 84, url: "https://github.com/o/r/pull/84", prKey: "o/r#84", round: 1 };
+  // Fail the handoff transaction itself (any write inside the tx) so the keyless row stays unpublished.
+  const txFailing = new Proxy(data, {
+    get(target, prop, recv) {
+      if (prop !== "open") return Reflect.get(target, prop, recv);
+      return () => {
+        const h = target.open();
+        return new Proxy(h, {
+          get(t, p, r) {
+            if (p === "tx") return () => Promise.reject(new Error("tx boom"));
+            return Reflect.get(t, p, r);
+          },
+        });
+      };
+    },
+  });
+  await withHermeticGithub(async () => {
+    await assert.rejects(startMerge(txFailing, engine, pr), MergeRollbackUnconfirmedError);
+    assert.equal(db.prepare(`SELECT rollback_pending_key FROM pull_requests WHERE pr_key='o/r#84'`).get()?.rollback_pending_key, "m1");
+    await assert.rejects(startMerge(failing, engine, pr), MergeRollbackUnconfirmedError);
+    cancelOk = true;
+    await retryPendingRollbacks(failing, engine);
+    assert.deepEqual(cancelled, ["m1"], "the keyless row's successor is retired despite no published owner");
+    assert.equal(db.prepare(`SELECT rollback_pending_key FROM pull_requests WHERE pr_key='o/r#84'`).get()?.rollback_pending_key, null);
+    await startMerge(failing, engine, pr);
+  });
+  assert.equal(created, 2, "the next start proceeds once the rollback is confirmed");
+  assert.equal(db.prepare(`SELECT process_key FROM pull_requests WHERE pr_key='o/r#84'`).get()?.process_key, "m2");
+});
+
+test("PR#1613: when the handoff, the rollback-cancel AND every marker write fail, the pre-create intent still blocks a second instance", async () => {
+  const { startMerge, MergeRollbackUnconfirmedError, ROLLBACK_PENDING_CREATING } = await import("./prSubmit.ts");
+  const { retryPendingRollbacks } = await import("./prTermination.ts");
+  const { data, db } = fresh();
+  seedPr(db, "o/r#85", "converged", "p1");
+  seedLock(db, "o/r", "p1", "exclusive", "held", "1");
+  const flags = { rebind: true, all: false };
+  const failing = breakableData(data, flags);
+  let created = 0;
+  const engine = {
+    createInstance: async () => {
+      flags.all = true; // every write after the create fails
+      return { processInstanceKey: `m${++created}` };
+    },
+    cancelInstance: async () => {
+      throw new Error("cancel boom");
+    },
+  } as unknown as EngineClient;
+  const pr = { repo: "o/r", number: 85, url: "https://github.com/o/r/pull/85", prKey: "o/r#85", round: 1 };
+  await withHermeticGithub(async () => {
+    await assert.rejects(startMerge(failing, engine, pr), MergeRollbackUnconfirmedError);
+    assert.equal(db.prepare(`SELECT rollback_pending_key FROM pull_requests WHERE pr_key='o/r#85'`).get()?.rollback_pending_key, ROLLBACK_PENDING_CREATING);
+    flags.all = false;
+    flags.rebind = false;
+    await assert.rejects(startMerge(failing, engine, pr), MergeRollbackUnconfirmedError);
+    await retryPendingRollbacks(failing, engine);
+    assert.equal(db.prepare(`SELECT rollback_pending_key FROM pull_requests WHERE pr_key='o/r#85'`).get()?.rollback_pending_key, ROLLBACK_PENDING_CREATING, "an unnamed intent is never cleared blindly");
+  });
+  assert.equal(created, 1, "no second merge loop while the first is untracked");
 });
 
 // Per-repo ADMISSION mutex (PR #1331 review): every admission path holds the repo's admission mutex
