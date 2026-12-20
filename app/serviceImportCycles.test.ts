@@ -23,6 +23,21 @@ function valueImports(file: string, src: string, peers: ReadonlySet<string>): Ma
   const sf = ts.createSourceFile(file, src, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
   const out = new Map<string, Set<string>>();
   for (const stmt of sf.statements) {
+    // A value re-export (`export { X } from` / `export * from`) is an ESM dependency edge: the
+    // peer is evaluated first, so it closes a cycle even though it binds no local name.
+    if (
+      ts.isExportDeclaration(stmt) &&
+      !stmt.isTypeOnly &&
+      stmt.moduleSpecifier !== undefined &&
+      ts.isStringLiteral(stmt.moduleSpecifier)
+    ) {
+      const spec = stmt.moduleSpecifier.text;
+      const peer = spec.startsWith("./") ? spec.slice(2) : "";
+      const ec = stmt.exportClause;
+      const allTypeOnly = ec !== undefined && ts.isNamedExports(ec) && ec.elements.length > 0 && ec.elements.every((e) => e.isTypeOnly);
+      if (peers.has(peer) && !allTypeOnly && !out.has(peer)) out.set(peer, new Set());
+      continue;
+    }
     if (!ts.isImportDeclaration(stmt) || !ts.isStringLiteral(stmt.moduleSpecifier)) continue;
     const spec = stmt.moduleSpecifier.text;
     if (!spec.startsWith("./")) continue;
@@ -85,14 +100,51 @@ function cycles(graph: ReadonlyMap<string, ReadonlySet<string>>): string[][] {
   return res;
 }
 
-/** Identifiers from `names` read by `file`'s code that runs while the module is evaluated. */
+/** Is `n` a function invoked on the spot (an IIFE — `(() => x)()`, `new (function () {})()`)? */
+function immediatelyInvoked(n: ts.Node): boolean {
+  let cur: ts.Node = n;
+  while (ts.isParenthesizedExpression(cur.parent)) cur = cur.parent;
+  const p = cur.parent;
+  return (ts.isCallExpression(p) || ts.isNewExpression(p)) && p.expression === cur;
+}
+
+/** Is `id` a reference that resolves to one of the import declarations in `importDecls`? */
+function readsImport(checker: ts.TypeChecker, id: ts.Identifier, importDecls: ReadonlySet<ts.Node>): boolean {
+  // `{ B }` shorthand reads the value binding, not the property symbol.
+  const sym = ts.isShorthandPropertyAssignment(id.parent)
+    ? checker.getShorthandAssignmentValueSymbol(id.parent)
+    : checker.getSymbolAtLocation(id);
+  return (sym?.declarations ?? []).some((d) => importDecls.has(d));
+}
+
+/** Imported bindings (from `names`) read by `file`'s code that runs while the module is evaluated.
+ *  References are resolved through the type checker, so a shadowing local or a property name that
+ *  merely shares the text is not a read of the import. */
 function topLevelReads(file: string, src: string, names: ReadonlySet<string>): string[] {
   const sf = ts.createSourceFile(file, src, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  const host = ts.createCompilerHost({});
+  const program = ts.createProgram({
+    rootNames: [file],
+    options: { noResolve: true, noLib: true, allowImportingTsExtensions: true, noEmit: true },
+    host: { ...host, getSourceFile: (f) => (f === file ? sf : undefined), fileExists: (f) => f === file },
+  });
+  const checker = program.getTypeChecker();
+  const progSf = program.getSourceFile(file) ?? sf;
+  const importDecls = new Set<ts.Node>();
+  for (const stmt of progSf.statements) {
+    const clause = ts.isImportDeclaration(stmt) ? stmt.importClause : undefined;
+    if (clause === undefined || clause.isTypeOnly) continue;
+    if (clause.name && names.has(clause.name.text)) importDecls.add(clause);
+    const nb = clause.namedBindings;
+    if (nb && ts.isNamespaceImport(nb) && names.has(nb.name.text)) importDecls.add(nb);
+    if (nb && ts.isNamedImports(nb)) {
+      for (const el of nb.elements) if (!el.isTypeOnly && names.has(el.name.text)) importDecls.add(el);
+    }
+  }
   const hits: string[] = [];
   const deferred = (n: ts.Node): boolean =>
+    ((ts.isFunctionExpression(n) || ts.isArrowFunction(n)) && !immediatelyInvoked(n)) ||
     ts.isFunctionDeclaration(n) ||
-    ts.isFunctionExpression(n) ||
-    ts.isArrowFunction(n) ||
     ts.isMethodDeclaration(n) ||
     ts.isConstructorDeclaration(n) ||
     ts.isGetAccessorDeclaration(n) ||
@@ -102,24 +154,24 @@ function topLevelReads(file: string, src: string, names: ReadonlySet<string>): s
       !(ts.getCombinedModifierFlags(n) & ts.ModifierFlags.Static) &&
       ts.isClassLike(n.parent));
   const walk = (n: ts.Node): void => {
-    if (deferred(n) || ts.isTypeNode(n) || ts.isImportDeclaration(n)) return;
+    if (ts.isTypeNode(n) || ts.isImportDeclaration(n)) return;
     if (ts.isInterfaceDeclaration(n) || ts.isTypeAliasDeclaration(n)) return;
     // `export { x }` / `export { x } from` re-exports a live binding without reading it
     if (ts.isExportDeclaration(n)) return;
-    if (ts.isIdentifier(n) && names.has(n.text)) {
-      const p = n.parent;
-      const isPropName =
-        (ts.isPropertyAccessExpression(p) && p.name === n) ||
-        (ts.isPropertyAssignment(p) && p.name === n) ||
-        (ts.isBindingElement(p) && p.propertyName === n);
-      if (!isPropName) {
-        const { line } = sf.getLineAndCharacterOfPosition(n.getStart(sf));
-        hits.push(`${file}:${line + 1} reads \`${n.text}\` at module evaluation`);
-      }
+    if (deferred(n)) {
+      // The body is deferred, but a computed member name (`[B]() {}`, `[B] = 0`) is evaluated
+      // when the class/object literal is defined.
+      const name = "name" in n ? n.name : undefined;
+      if (name !== undefined && ts.isComputedPropertyName(name as ts.Node)) walk(name as ts.Node);
+      return;
+    }
+    if (ts.isIdentifier(n) && names.has(n.text) && readsImport(checker, n, importDecls)) {
+      const { line } = progSf.getLineAndCharacterOfPosition(n.getStart(progSf));
+      hits.push(`${file}:${line + 1} reads \`${n.text}\` at module evaluation`);
     }
     ts.forEachChild(n, walk);
   };
-  walk(sf);
+  walk(progSf);
   return hits;
 }
 
@@ -179,4 +231,49 @@ test("the cycle guard flags a top-level read across a cycle and ignores deferred
     "b.ts": `export const B = 3;\n`,
   });
   assertEquals(acyclic, []);
+});
+
+const peerB = `import { A } from "./a.ts";\nexport const B = 3;\nexport function f() { return A; }\n`;
+const reads = (a: string): string[] => cyclicTopLevelReads({ "a.ts": a, "b.ts": peerB });
+
+test("the cycle guard follows value re-exports as dependency edges", () => {
+  const bad = cyclicTopLevelReads({
+    "a.ts": `import { B } from "./b.ts";\nexport const A = 1;\nexport const x = B + 1;\n`,
+    "b.ts": `export { B } from "./c.ts";\n`,
+    "c.ts": `import { A } from "./a.ts";\nexport const B = 3;\nexport function f() { return A; }\n`,
+  });
+  assertEquals(bad.length, 1);
+  assert(bad[0]?.startsWith("a.ts:3 reads `B`"), bad[0]);
+  const star = cyclicTopLevelReads({
+    "a.ts": `import { B } from "./b.ts";\nexport const A = 1;\nexport const x = B + 1;\n`,
+    "b.ts": `export * from "./c.ts";\n`,
+    "c.ts": `import { A } from "./a.ts";\nexport const B = 3;\nexport function f() { return A; }\n`,
+  });
+  assertEquals(star.length, 1);
+  // a type-only re-export is not an edge
+  const typeOnly = cyclicTopLevelReads({
+    "a.ts": `import { B } from "./b.ts";\nexport const A = 1;\nexport const x = B + 1;\n`,
+    "b.ts": `export type { T } from "./c.ts";\nexport const B = 3;\n`,
+    "c.ts": `import { A } from "./a.ts";\nexport type T = number;\nexport function f() { return A; }\n`,
+  });
+  assertEquals(typeOnly, []);
+});
+
+test("the cycle guard sees reads inside immediately invoked functions", () => {
+  assertEquals(reads(`import { B } from "./b.ts";\nexport const A = (() => B)();\n`).length, 1);
+  assertEquals(reads(`import { B } from "./b.ts";\nexport const A = (function () { return B; })();\n`).length, 1);
+  assertEquals(reads(`import { B } from "./b.ts";\nexport const A = [1].map(() => B);\n`), []);
+});
+
+test("the cycle guard sees reads in computed member names", () => {
+  assertEquals(reads(`import { B } from "./b.ts";\nexport const A = 1;\nclass C { [B]() { return 1; } }\n`).length, 1);
+  assertEquals(reads(`import { B } from "./b.ts";\nexport const A = 1;\nclass C { [B] = 0; }\n`).length, 1);
+  assertEquals(reads(`import { B } from "./b.ts";\nexport const A = 1;\nconst o = { get [B]() { return 1; } };\n`).length, 1);
+});
+
+test("the cycle guard ignores shadowing locals and property names sharing an import's name", () => {
+  assertEquals(reads(`import { B } from "./b.ts";\nexport const A = 1;\nif (true) { const B = 0; console.log(B); }\n`), []);
+  assertEquals(reads(`import { B } from "./b.ts";\nexport const A = 1;\nclass C { static B = 0; }\n`), []);
+  assertEquals(reads(`import { B } from "./b.ts";\nexport const A = 1;\nconst o = { B: 1 };\n`), []);
+  assertEquals(reads(`import { B } from "./b.ts";\nexport const A = 1;\nconst o = { B };\n`).length, 1);
 });
