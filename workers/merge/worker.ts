@@ -336,17 +336,25 @@ export function makeHandler(deps: {
     // NWF-CLOSED PR (issue #1257): the fresh-head-run close+reopen nudge closed this PR itself and could
     // not confirm the reopen. That is not a human close: reopen it, and if it still won't reopen,
     // escalate actionably — never abandon finished work silently.
-    const marker = await Promise.resolve()
-      .then(() => app.data.table<{ pr_key: string; fresh_head_run_head: string | null }>("pull_requests", "pr_key").find({ pr_key: prKey }))
-      .then((rows) => rows[0]?.fresh_head_run_head ?? null)
-      .catch(() => null);
-    const nwfClosedHead = parseReopenPending(marker);
+    // A failed lookup PROPAGATES (job retries): only a successful read with no marker may abandon.
+    const rows = await app.data.table<{ pr_key: string; fresh_head_run_head: string | null }>("pull_requests", "pr_key").find({ pr_key: prKey });
+    const nwfClosedHead = parseReopenPending(rows[0]?.fresh_head_run_head ?? null);
+    if (nwfClosedHead === null) {
+      // The poller may have reopened the PR (and replaced its marker) between `pre` and this read:
+      // re-check liveness before abandoning, and retry if it is no longer closed.
+      const again = classifyPrLiveness(await readPrState(repo, prNumber).catch(() => null));
+      if (again !== "closed") return { mergeStatus: "retry", mergeCooldown: true };
+    }
     if (nwfClosedHead !== null) {
       if (await reopen(repo, prNumber).catch(() => false)) {
         await app.data.table("pull_requests", "pr_key").update(prKey, { fresh_head_run_head: nwfClosedHead, updated_at: now }).catch(() => undefined);
         app.log.info("merge: reopened a PR nwf closed for a fresh head run", { prKey });
         return { mergeStatus: "retry", mergeCooldown: true };
       }
+      // Another actor may have reopened and merged it during the retry window: re-check before
+      // escalating so a merged PR takes the merged short-circuit on the retry instead.
+      const after = classifyPrLiveness(await readPrState(repo, prNumber).catch(() => null));
+      if (after !== "closed") return { mergeStatus: "retry", mergeCooldown: true };
       return {
         mergeStatus: "blocked",
         status: "blocked",

@@ -6,7 +6,7 @@ import type { DataLayer } from "@nanobpm/urban";
 import { assertEquals } from "#test-assert";
 import { type PrState, reopenPullRequestWithRetry } from "./github.ts";
 import { parseMergeProtocol } from "./mergeProtocol.ts";
-import { maybeEnsureFreshHeadRun, parseReopenPending, type PullRequest, reopenPendingMarker } from "./service.ts";
+import { isReopenCloseConfirmed, maybeEnsureFreshHeadRun, parseReopenPending, type PullRequest, reopenClosedMarker, reopenPendingMarker } from "./service.ts";
 
 const REOPEN = parseMergeProtocol({ freshHeadRun: "reopen", land: { method: "gh-merge" } });
 
@@ -168,4 +168,29 @@ test("maybeEnsureFreshHeadRun: an nwf-closed PR that still won't reopen keeps it
   );
   assertEquals(ret, false);
   assertEquals(row().fresh_head_run_head, reopenPendingMarker("h1"));
+});
+
+test("maybeEnsureFreshHeadRun: an OPEN PR on the intent-only marker (close never landed) is re-nudged, not recorded", async () => {
+  const seed = prRow({ fresh_head_run_head: reopenPendingMarker("h1") });
+  const { data, row } = memData(seed);
+  await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", REOPEN, "waiting", state(), seed, async () => true, async () => false, async () => 0, async () => true);
+  assertEquals(row().fresh_head_run_head, null);
+});
+
+test("maybeEnsureFreshHeadRun: an OPEN PR on the confirmed-close marker records the head", async () => {
+  const seed = prRow({ fresh_head_run_head: reopenClosedMarker("h1") });
+  const { data, row } = memData(seed);
+  await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", REOPEN, "waiting", state(), seed, async () => true, async () => false, async () => 0, async () => true);
+  assertEquals(row().fresh_head_run_head, "h1");
+});
+
+test("maybeEnsureFreshHeadRun: a landed close upgrades the marker to the confirmed phase", async () => {
+  const { data, row } = memData(prRow());
+  await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", REOPEN, "waiting", state(), prRow(), async (_r, _n, _a, _c, _v, onClosing, _o, onClosed) => {
+    await onClosing?.();
+    await onClosed?.();
+    return "closed";
+  });
+  assertEquals(row().fresh_head_run_head, reopenClosedMarker("h1"));
+  assertEquals(isReopenCloseConfirmed(row().fresh_head_run_head), true);
 });

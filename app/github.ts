@@ -3513,6 +3513,11 @@ export interface ReopenRetryOpts {
  * re-read: OPEN counts as success. Returns `false` only when every attempt failed and the PR is not
  * confirmed open — the caller must then escalate, never treat the PR as abandoned. Never throws. */
 export async function reopenPullRequestWithRetry(repo: string, number: number | string, opts: ReopenRetryOpts = {}): Promise<boolean> {
+  // Fenced like every PR mutation: a cached CLOSED snapshot must not outlive a successful reopen.
+  return await withPrWrite(repo, number, () => reopenPullRequestWithRetryUnfenced(repo, number, opts));
+}
+
+async function reopenPullRequestWithRetryUnfenced(repo: string, number: number | string, opts: ReopenRetryOpts): Promise<boolean> {
   const n = String(number);
   const gh = opts.gh ?? ((args: string[]) => runGh(args, { site: "github.ensure-fresh-head-run", timeoutMs: FRESH_HEAD_RUN_TIMEOUT_MS }));
   const attempts = Math.max(1, opts.attempts ?? 4);
@@ -3552,8 +3557,9 @@ export async function ensureFreshHeadRun(
   verifyConverted?: () => Promise<boolean | null>,
   onClosing?: () => Promise<void>,
   reopenOpts?: ReopenRetryOpts,
+  onClosed?: () => Promise<void>,
 ): Promise<FreshHeadRunResult> {
-  return await withPrWrite(repo, number, () => ensureFreshHeadRunUnfenced(repo, number, action, onConverted, verifyConverted, onClosing, reopenOpts));
+  return await withPrWrite(repo, number, () => ensureFreshHeadRunUnfenced(repo, number, action, onConverted, verifyConverted, onClosing, reopenOpts, onClosed));
 }
 
 async function ensureFreshHeadRunUnfenced(
@@ -3569,6 +3575,9 @@ async function ensureFreshHeadRunUnfenced(
   // crash or a failed reopen leaves durable evidence the merge path reopens from. Throws → no close.
   onClosing?: () => Promise<void>,
   reopenOpts?: ReopenRetryOpts,
+  // Reopen only: records that the close LANDED (vs. intent only), so an OPEN PR carrying the intent
+  // marker is re-nudged rather than treated as a completed close+reopen.
+  onClosed?: () => Promise<void>,
 ): Promise<FreshHeadRunResult> {
   if (!(await useGh())) return false;
   const n = String(number);
@@ -3643,7 +3652,8 @@ async function ensureFreshHeadRunUnfenced(
       // the caller keeps its reopen-pending marker and the merge path reopens or escalates.
       if (onClosing) await onClosing();
       await gh(["pr", "close", n, "--repo", repo]);
-      return (await reopenPullRequestWithRetry(repo, n, reopenOpts ?? { gh })) ? true : "closed";
+      if (onClosed) await onClosed().catch(() => undefined);
+      return (await reopenPullRequestWithRetryUnfenced(repo, n, reopenOpts ?? { gh })) ? true : "closed";
     }
     return true;
   } catch {

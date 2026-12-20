@@ -4241,7 +4241,10 @@ export async function advanceIfTerminalOutOfBand(
   // Issue #1257: a PR nwf closed itself (close+reopen nudge, reopen unconfirmed) is not a terminal
   // out-of-band close. Reopen it and keep polling; if it won't reopen, the merge path escalates.
   const nwfClosedHead = liveness === "closed" ? parseReopenPending(pr.fresh_head_run_head) : null;
-  if (nwfClosedHead !== null && (await reopen(pr.repo, pr.number).catch(() => false))) {
+  // Never resurrect a cancelled/terminal run's PR: only a live owner gets its PR reopened.
+  const owner = nwfClosedHead !== null ? await prsTracking(data).get(pr.pr_key) : null;
+  const ownerLive = owner != null && !TERMINAL_STATUSES.includes(owner.derived_status);
+  if (nwfClosedHead !== null && ownerLive && (await reopen(pr.repo, pr.number).catch(() => false))) {
     await prs(data).update(pr.pr_key, { fresh_head_run_head: nwfClosedHead, updated_at: now() });
     console.log(`[poller] reopened nwf-closed PR -> ${pr.pr_key}`);
     return true;
@@ -4310,13 +4313,28 @@ export const TOGGLE_CONVERTED_PREFIX = "toggle-converted:";
  * reopens it (or escalates), never abandons it. */
 export const REOPEN_PENDING_PREFIX = "reopen-pending:";
 
+/** Second phase of the reopen marker: the close is CONFIRMED landed (written right after `gh pr close`
+ * succeeds). Only this phase proves the nudge ran; an OPEN PR still on the intent-only phase is re-nudged. */
+export const REOPEN_CLOSED_PREFIX = "reopen-closed:";
+
 export function reopenPendingMarker(head: string): string {
   return `${REOPEN_PENDING_PREFIX}${head}`;
 }
 
-/** Pure: the head a reopen-pending marker was written for, `null` when the value is not one. */
+export function reopenClosedMarker(head: string): string {
+  return `${REOPEN_CLOSED_PREFIX}${head}`;
+}
+
+/** Pure: the head a reopen marker (either phase) was written for, `null` when the value is not one. */
 export function parseReopenPending(value: string | null | undefined): string | null {
-  return value?.startsWith(REOPEN_PENDING_PREFIX) === true ? value.slice(REOPEN_PENDING_PREFIX.length) : null;
+  if (value?.startsWith(REOPEN_PENDING_PREFIX) === true) return value.slice(REOPEN_PENDING_PREFIX.length);
+  if (value?.startsWith(REOPEN_CLOSED_PREFIX) === true) return value.slice(REOPEN_CLOSED_PREFIX.length);
+  return null;
+}
+
+/** Pure: true only when the marker records a CONFIRMED close (not merely the intent to close). */
+export function isReopenCloseConfirmed(value: string | null | undefined): boolean {
+  return value?.startsWith(REOPEN_CLOSED_PREFIX) === true;
 }
 
 /** Reads a PR's total draft-state transition count, `null` when unreadable (PR #1480 review). */
@@ -4389,7 +4407,9 @@ export async function maybeEnsureFreshHeadRun(
   const reopenHead = parseReopenPending(lastAction);
   if (reopenHead !== null) {
     if (st.state === "open") {
-      await prs(data).update(prKey, { fresh_head_run_head: reopenHead, updated_at: now() });
+      // Confirmed close → the PR is back open, so the nudge ran: record its head. Intent only (the close
+      // failed or crashed before landing) → CI was never triggered: clear the marker so it re-nudges.
+      await prs(data).update(prKey, { fresh_head_run_head: isReopenCloseConfirmed(lastAction) ? reopenHead : null, updated_at: now() });
       return false;
     }
     if (st.state !== "closed") return false;
@@ -4497,7 +4517,12 @@ export async function maybeEnsureFreshHeadRun(
         await prs(data).update(prKey, { fresh_head_run_head: reopenPendingMarker(reopenHeadNow), updated_at: now() });
       }
     : undefined;
-  const runReopen = async (): Promise<FreshHeadRunResult> => await ensure(repo, number, "reopen", undefined, undefined, onClosing).catch((): FreshHeadRunResult => false);
+  const onClosed = reopenHeadNow
+    ? async () => {
+        await prs(data).update(prKey, { fresh_head_run_head: reopenClosedMarker(reopenHeadNow), updated_at: now() });
+      }
+    : undefined;
+  const runReopen = async (): Promise<FreshHeadRunResult> => await ensure(repo, number, "reopen", undefined, undefined, onClosing, undefined, onClosed).catch((): FreshHeadRunResult => false);
   let result: FreshHeadRunResult = first;
   let applied: FreshHeadRunAction = action;
   if (action === "reopen") result = await runReopen();

@@ -493,6 +493,60 @@ for (const reopened of [true, false]) {
   });
 }
 
+test("pr.merge: a failed reopen of an nwf-closed PR that merged meanwhile retries instead of escalating (issue #1257)", async () => {
+  const { app, stores } = fakeApp();
+  stores.pull_requests.push({ pr_key: "acme/widgets#13", repo: "acme/widgets", number: 13, status: "merging", fresh_head_run_head: "reopen-pending:h1" });
+  await withGithub(
+    (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, state: "closed", mergeable_state: "clean" })) : null),
+    async () => {
+      const h = makeHandler({
+        readReview: async () => null,
+        readHeadSha: async () => null,
+        reopen: async () => false,
+        readPrState: async () => ({ merged: true, state: "merged" }) as any,
+      });
+      const out = (await h({ variables: { prKey: "acme/widgets#13", repo: "acme/widgets", prNumber: 13 } } as any, app)) as Record<string, unknown>;
+      assertEquals(out, { mergeStatus: "retry", mergeCooldown: true });
+    },
+  );
+});
+
+test("pr.merge: a closed PR the poller reopened between reads is retried, not abandoned (issue #1257)", async () => {
+  const { app, stores } = fakeApp();
+  stores.pull_requests.push({ pr_key: "acme/widgets#13", repo: "acme/widgets", number: 13, status: "merging", fresh_head_run_head: "h1" });
+  await withGithub(
+    (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, state: "closed", mergeable_state: "clean" })) : null),
+    async () => {
+      const h = makeHandler({ readReview: async () => null, readHeadSha: async () => null, readPrState: async () => ({ merged: false, state: "open" }) as any });
+      const out = (await h({ variables: { prKey: "acme/widgets#13", repo: "acme/widgets", prNumber: 13 } } as any, app)) as Record<string, unknown>;
+      assertEquals(out, { mergeStatus: "retry", mergeCooldown: true });
+      assertEquals(stores.merges.filter((r) => r.outcome === "abandoned").length, 0);
+    },
+  );
+});
+
+test("pr.merge: a failed marker lookup propagates instead of abandoning (issue #1257)", async () => {
+  const { app } = fakeApp();
+  const real = app.data.table.bind(app.data);
+  (app.data as any).table = (name: string, key: string) => {
+    const t = real(name, key);
+    return name === "pull_requests" ? { ...t, find: async () => { throw new Error("db down"); } } : t;
+  };
+  await withGithub(
+    (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, state: "closed", mergeable_state: "clean" })) : null),
+    async () => {
+      const h = makeHandler({ readReview: async () => null, readHeadSha: async () => null });
+      let threw = false;
+      try {
+        await h({ variables: { prKey: "acme/widgets#13", repo: "acme/widgets", prNumber: 13 } } as any, app);
+      } catch {
+        threw = true;
+      }
+      assert(threw);
+    },
+  );
+});
+
 test("pr.merge abandons a closed-not-merged PR without escalating (terminal abandon, #342)", async () => {
   // #342/#350: a PR CLOSED on GitHub without merging (e.g. superseded by a newer PR) can never
   // land. The worker must NOT fall through to the land protocol — that returns blocked/conflict and
