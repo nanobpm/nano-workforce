@@ -29,6 +29,7 @@
           <nano:extend name="autoResolveEscalations" type="boolean" optional="true" />
           <nano:extend name="autoResolveEscalationsSource" type="string" optional="true" />
           <nano:extend name="claimIssue" type="boolean" optional="true" />
+          <nano:extend name="launchedAt" type="string" optional="true" />
           <nano:extend name="answer" type="string" optional="true" />
           <nano:extend name="status" type="string" optional="true" />
           <nano:extend name="question" type="string" optional="true" />

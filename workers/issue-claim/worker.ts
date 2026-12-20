@@ -6,6 +6,7 @@
 // its take-over arm (`claimTakeover = true`). `issueClaimedByUs` records that THIS run added the
 // assignment, so a release removes only an assignment nwf added.
 import type { AppJobHandler } from "@nanobpm/urban";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { type ClaimIo, type ClaimLedger, claimIssue, formatHolders, githubClaimIo } from "../../app/issueClaim.ts";
 import { dbClaimLedger } from "../../app/issueClaimStore.ts";
 
@@ -52,4 +53,4 @@ export function makeHandler(io: () => ClaimIo): AppJobHandler<In, ClaimOut> {
   };
 }
 
-export default makeHandler(() => githubClaimIo());
+export default retryingGithubWorker(makeHandler(() => githubClaimIo()));

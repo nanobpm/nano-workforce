@@ -5,6 +5,7 @@
 // Non-blocking: a failed removal never fails the job; it is recorded `release_pending` in the durable
 // ledger and retried by the poller (`pollIssueClaims`) until GitHub confirms it.
 import type { AppJobHandler } from "@nanobpm/urban";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { type ClaimIo, type ClaimLedger, githubClaimIo, releaseIssueClaim } from "../../app/issueClaim.ts";
 import { dbClaimLedger } from "../../app/issueClaimStore.ts";
 
@@ -37,4 +38,4 @@ export function makeHandler(io: () => ClaimIo): AppJobHandler<In, { issueClaimed
   };
 }
 
-export default makeHandler(() => githubClaimIo());
+export default retryingGithubWorker(makeHandler(() => githubClaimIo()));
