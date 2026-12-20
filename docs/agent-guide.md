@@ -172,8 +172,11 @@ ahead; an exclusive request is granted when it is first in the queue and nothing
   (`plan:<planKey>`, via `plan_tasks.pr_key`/`draft_pr_key`) — see `grantCoveredPrRun`. A queued parent
   covers nothing yet (the child keeps waiting), and an `exclusive` request is never satisfied by a
   merely `shared` cover.
-  - *Feature parent.* The child stays row-less and runs under the feature's row, so
-    `nwf lock status` shows only the feature's run key, and that is the key to release. The feature's
+  - *Feature parent.* A child with no PR-owned row stays row-less and runs under the feature's row,
+    so `nwf lock status` shows only the feature's run key, and that is the key to release. If the PR
+    already acquired its own row before the feature association was recorded, that row is kept (and a
+    queued one is granted in place under the cover — `grantRowRedundantUnderCover`), so **both** keys
+    are holders and both must be released. The feature's
     own `lock-release` passes `retainWhileChildPrLive`, so its hold (and its mode) is **retained** while
     the child PR run is live — an exclusive feature keeps exclusive protection through convergence and
     merge — and is freed when the PR run's terminal release finds the PR settled.
