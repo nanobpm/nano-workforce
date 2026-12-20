@@ -243,7 +243,11 @@ async function claimIssueUnlocked(
     if (current !== null && current !== ref.instance) return { outcome: "unknown", holders: [], claimedByUs: false };
   }
   const ledgerState = ref ? await ref.ledger.state(ref.runKey, repo, issueNumber) : null;
-  const prior = opts.claimedByUs === true || ledgerState === "claiming" || ledgerState === "held" || ledgerState === "release_pending";
+  // With a ledger row, the ledger is authoritative (PR #1669 review): a durable `released`/`retained` row
+  // must never be re-owned through the process's sticky `claimedByUs` — a later assignment of our login
+  // was made by someone else. Only a fresh acquisition below re-establishes ownership.
+  const ledgerOwns = ledgerState === "claiming" || ledgerState === "held" || ledgerState === "release_pending";
+  const prior = ledgerState !== null ? ledgerOwns : opts.claimedByUs === true;
   const self = await io.viewerLogin();
   if (!self) return { outcome: "unknown", holders: [], claimedByUs: prior };
   const assignees = await io.assignees(repo, issueNumber);
@@ -272,7 +276,18 @@ async function claimIssueUnlocked(
   // Record the intent BEFORE the write: if the POST lands but this job's completion is lost, the replay
   // (and the poller's release of an ended run) still knows this run added the assignment.
   if (ref) await ref.ledger.mark(ref.runKey, repo, issueNumber, "claiming", ref.instance);
-  if (!(await io.addAssignee(repo, issueNumber, self))) return { outcome: "unknown", holders: [], claimedByUs: prior || !!ref };
+  // A write that GitHub CONFIRMS did not apply (a readable list without our login) owns nothing (PR #1669
+  // review): clear ownership so teardown never removes an assignment a person makes later. Only an
+  // ambiguous failure (the confirming read is unreadable) keeps `claiming` for recovery.
+  const notApplied = async (): Promise<ClaimResult> => {
+    if (ref) await ref.ledger.mark(ref.runKey, repo, issueNumber, "released");
+    return { outcome: "unknown", holders: [], claimedByUs: false };
+  };
+  if (!(await io.addAssignee(repo, issueNumber, self))) {
+    const check = await io.assignees(repo, issueNumber);
+    if (check !== null && !check.some((a) => a.toLowerCase() === me)) return await notApplied();
+    return { outcome: "unknown", holders: [], claimedByUs: prior || !!ref };
+  }
   const before = new Set(assignees.map((a) => a.toLowerCase()));
   const after = await io.assignees(repo, issueNumber);
   // An unreadable verification must never certify the claim (PR #1669 review): leave the ledger
@@ -284,9 +299,9 @@ async function claimIssueUnlocked(
     if (ref) await ref.ledger.mark(ref.runKey, repo, issueNumber, removed ? "released" : "release_pending");
     return { outcome: "held", holders: contenders, claimedByUs: !removed };
   }
-  // Never certify an assignment the verification read does not show (PR #1669 review): leave the row
-  // `claiming` so a replay re-verifies.
-  if (!after.some((a) => a.toLowerCase() === me)) return { outcome: "unknown", holders: [], claimedByUs: true };
+  // Never certify an assignment the verification read does not show (PR #1669 review): a readable list
+  // without our login confirms the write was silently ignored, so we own nothing.
+  if (!after.some((a) => a.toLowerCase() === me)) return await notApplied();
   if (ref) await ref.ledger.mark(ref.runKey, repo, issueNumber, "held", ref.instance);
   return { outcome: "claimed", holders: [], claimedByUs: true };
 }

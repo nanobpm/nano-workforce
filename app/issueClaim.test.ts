@@ -190,9 +190,33 @@ test("claimIssue: a replay after a lost completion recovers ownership from the l
 test("claimIssue: intent is recorded before the write, so a POST that fails ambiguously stays releasable", async () => {
   const io = fakeIo([]);
   io.addAssignee = async () => false;
+  let reads = 0;
+  io.assignees = async () => (reads++ === 0 ? [] : null); // the confirming read is unreadable: ambiguous
   const ledger = memLedger();
   await claimIssue(io, "o/r", 1, { ref: { ledger, runKey: "f1" } });
   assert.equal(ledger.rows.get("f1|o/r|1"), "claiming");
+});
+
+test("claimIssue: a POST GitHub confirms did not apply clears ownership (PR #1669 review)", async () => {
+  const io = fakeIo([]);
+  io.addAssignee = async () => false; // definitively rejected: the list is readable and lacks us
+  const ledger = memLedger();
+  const r = await claimIssue(io, "o/r", 1, { ref: { ledger, runKey: "f1" } });
+  assert.deepEqual(r, { outcome: "unknown", holders: [], claimedByUs: false });
+  assert.equal(ledger.rows.get("f1|o/r|1"), "released");
+  // A person later assigns our login: teardown never removes it.
+  io.list = ["nwf"];
+  assert.equal(await releaseIssueClaim(io, "o/r", 1, true, { ledger, runKey: "f1" }), true);
+  assert.deepEqual(io.list, ["nwf"]);
+});
+
+test("claimIssue: a wait recheck never re-owns a durably released row via sticky claimedByUs (PR #1669 review)", async () => {
+  const ledger = memLedger();
+  await ledger.mark("f1", "o/r", 1, "released");
+  const io = fakeIo(["nwf"]); // someone re-assigned our login after the release
+  const r = await claimIssue(io, "o/r", 1, { claimedByUs: true, ref: { ledger, runKey: "f1" } });
+  assert.deepEqual(r, { outcome: "ours", holders: [], claimedByUs: false });
+  assert.equal(ledger.rows.get("f1|o/r|1"), "released");
 });
 
 test("pr.issue-claim-release: ledger ownership releases without the variable; a failed release is pending", async () => {
@@ -304,6 +328,28 @@ test("reconcileIssueClaims: a stale snapshot never releases a replacement run's 
   assert.equal(ledger.rows.get("f2|o/r|2"), "held");
 });
 
+test("reconcileIssueClaims: a replacement instance that re-acquired the run key keeps its assignment (PR #1669 review)", async () => {
+  const ledger = memLedger();
+  await ledger.mark("f1", "o/r", 1, "held", "old");
+  await ledger.mark("f2", "o/r", 2, "held", "old");
+  const io = fakeIo(["nwf"]);
+  const snapshot = [
+    { run_key: "f1", repo: "o/r", issue_number: 1, state: "held", instance_key: "old" },
+    { run_key: "f2", repo: "o/r", issue_number: 2, state: "held", instance_key: "old" },
+  ];
+  // While the issue state is pending, each replacement acquires under a new instance and ends again
+  // in `held` with liveness `ended`.
+  const issueState = async (_r: string, n: number) => {
+    await ledger.mark(`f${n}`, "o/r", n, "held", "new");
+    return (n === 1 ? "open" : "closed") as "open" | "closed";
+  };
+  const r = await reconcileIssueClaims({ claims: async () => snapshot, ledger, io, liveness: async () => "ended" as RunLiveness, issueState });
+  assert.deepEqual(r, { released: [], retained: [], pending: [] });
+  assert.deepEqual(io.calls, []);
+  assert.equal(ledger.rows.get("f1|o/r|1"), "held");
+  assert.equal(ledger.rows.get("f2|o/r|2"), "held");
+});
+
 test("claimIssue: an unreadable post-write verification stays `claiming` and reports unknown (PR #1669 review)", async () => {
   const ledger = memLedger();
   const io = fakeIo([]);
@@ -338,8 +384,8 @@ test("claimIssue: a verification read without our login never certifies the clai
   io.addAssignee = async () => true; // reported success, but nothing was added
   const ledger = memLedger();
   const r = await claimIssue(io, "o/r", 1, { ref: { ledger, runKey: "f1" } });
-  assert.equal(r.outcome, "unknown");
-  assert.equal(ledger.rows.get("f1|o/r|1"), "claiming");
+  assert.deepEqual(r, { outcome: "unknown", holders: [], claimedByUs: false });
+  assert.equal(ledger.rows.get("f1|o/r|1"), "released");
   // Take-over: only the original holders remain after the write.
   const t = fakeIo(["alice"]);
   t.addAssignee = async () => true;

@@ -19,6 +19,8 @@ export interface IssueClaimRow {
   issue_number: number;
   run_key: string;
   state: string;
+  /** The acquiring process instance at snapshot time; re-validated under the claim lock. */
+  instance_key?: string | null;
 }
 
 /** The production {@link ClaimLedger} over the app DB. */
@@ -75,7 +77,7 @@ export function dbClaimLedger(data: DataLayer): ClaimLedger {
 export async function owningIssueClaims(data: DataLayer): Promise<IssueClaimRow[]> {
   return await data
     .open()
-    .query<IssueClaimRow>(`SELECT "repo","issue_number","run_key","state" FROM "issue_claims" WHERE "state" IN ('claiming','held','release_pending')`);
+    .query<IssueClaimRow>(`SELECT "repo","issue_number","run_key","state","instance_key" FROM "issue_claims" WHERE "state" IN ('claiming','held','release_pending')`);
 }
 
 export interface IssueClaimReconcileDeps {
@@ -99,6 +101,9 @@ export interface IssueClaimReconcileResult {
 export async function reconcileIssueClaims(deps: IssueClaimReconcileDeps): Promise<IssueClaimReconcileResult> {
   const out: IssueClaimReconcileResult = { released: [], retained: [], pending: [] };
   for (const row of await deps.claims()) {
+    // A replacement run reuses the run key under a new instance (PR #1669 review): the row is still the
+    // snapshotted one only if its acquiring instance is unchanged too.
+    const sameInstance = async () => (await deps.ledger.instance(row.run_key, row.repo, Number(row.issue_number))) === (row.instance_key ?? null);
     const id = { repo: row.repo, issueNumber: Number(row.issue_number), runKey: row.run_key };
     if (row.state !== "release_pending") {
       if ((await deps.liveness(row.run_key)) !== "ended") continue;
@@ -108,6 +113,7 @@ export async function reconcileIssueClaims(deps: IssueClaimReconcileDeps): Promi
         const kept = await withClaimLock(id.repo, id.issueNumber, async () => {
           if ((await deps.ledger.state(id.runKey, id.repo, id.issueNumber)) !== row.state) return false;
           if ((await deps.liveness(row.run_key)) !== "ended") return false;
+          if (!(await sameInstance())) return false;
           await deps.ledger.mark(id.runKey, id.repo, id.issueNumber, "retained");
           return true;
         });
@@ -122,7 +128,7 @@ export async function reconcileIssueClaims(deps: IssueClaimReconcileDeps): Promi
     let stale = false;
     const guard = async () => {
       const now = await deps.ledger.state(id.runKey, id.repo, id.issueNumber);
-      stale = now !== row.state || (row.state !== "release_pending" && (await deps.liveness(row.run_key)) !== "ended");
+      stale = now !== row.state || !(await sameInstance()) || (row.state !== "release_pending" && (await deps.liveness(row.run_key)) !== "ended");
       return !stale;
     };
     if (await releaseIssueClaim(deps.io, id.repo, id.issueNumber, true, ref, guard)) out.released.push(id);
