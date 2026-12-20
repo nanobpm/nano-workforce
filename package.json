@@ -72,7 +72,7 @@
   "dependencies": {
     "@camunda8/orchestration-cluster-api": "11.0.0-alpha.57",
     "@nanobpm/agentic": "^0.16.1",
-    "@nanobpm/urban": "^0.107.0",
+    "@nanobpm/urban": "^0.110.0",
     "bpmn-auto-layout": "https://github.com/jwulf/bpmn-auto-layout/releases/download/nano-uncapped-routing-25251a2/bpmn-auto-layout-2.0.0-alpha.2.tgz"
   },
   "devDependencies": {
