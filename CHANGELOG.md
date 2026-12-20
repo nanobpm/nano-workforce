@@ -1,3 +1,9 @@
+## [0.309.0](https://github.com/nanobpm/nano-workforce/compare/v0.308.0...v0.309.0) (2026-12-20)
+
+### Features
+
+* **claim:** issue assignment as a cross-instance claim for feature runs ([#1669](https://github.com/nanobpm/nano-workforce/issues/1669)) ([380c44d](https://github.com/nanobpm/nano-workforce/commit/380c44db70419914692424187226fae651991195)), closes [#1349](https://github.com/nanobpm/nano-workforce/issues/1349) [#1667](https://github.com/nanobpm/nano-workforce/issues/1667) [#1668](https://github.com/nanobpm/nano-workforce/issues/1668) [#1520](https://github.com/nanobpm/nano-workforce/issues/1520)
+
 ## [0.308.0](https://github.com/nanobpm/nano-workforce/compare/v0.307.0...v0.308.0) (2026-12-20)
 
 ### Features
