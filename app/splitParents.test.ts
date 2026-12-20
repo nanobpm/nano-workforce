@@ -84,15 +84,15 @@ test("listMergedSplitRuns reads harvested merged runs and their follow-ups (PR r
   raw.exec(
     "CREATE TABLE feature_runs (feature_key TEXT, repo TEXT, issue_number INTEGER, pr_key TEXT, status TEXT);" +
       "CREATE TABLE followup_harvests (pr_key TEXT, skipped INTEGER);" +
-      "CREATE TABLE followups (pr_key TEXT, issue_ref TEXT, reason TEXT);" +
+      "CREATE TABLE followups (pr_key TEXT, issue_ref TEXT, reason TEXT, parent_ref TEXT);" +
       "CREATE TABLE followup_prior_runs (pr_key TEXT, feature_key TEXT);" +
       "INSERT INTO feature_runs VALUES ('o/r#1','o/r',1,'o/r#10','merged'),('o/r#2','o/r',2,'o/r#20','merged'),('o/r#3','o/r',3,'o/r#30','converging'),('o/r#4','o/r',4,'o/r#40','merged');" +
       // o/r#40's harvest was SKIPPED (out of the no-backfill window): never read as "zero follow-ups".
       "INSERT INTO followup_harvests VALUES ('o/r#10',NULL),('o/r#30',NULL),('o/r#40',1);" +
-      "INSERT INTO followups VALUES ('o/r#10','o/r#11',NULL),('o/r#10','o/r#12','reference is a pull request, not an issue'),('o/r#10','o/r#1',NULL);",
+      "INSERT INTO followups VALUES ('o/r#10','o/r#11',NULL,NULL),('o/r#10','o/r#12','reference is a pull request, not an issue',NULL),('o/r#10','o/r#1',NULL,NULL);",
   );
   const db = { all: <T>(sql: string, params: unknown[] = []): T[] => raw.prepare(sql).all(...params.map(String)) as T[] };
-  assertEquals(listMergedSplitRuns(db), [{ feature_key: "o/r#1", repo: "o/r", issue_number: 1, pr_key: "o/r#10", followUps: ["o/r#11"] }]);
+  assertEquals(listMergedSplitRuns(db), [{ feature_key: "o/r#1", repo: "o/r", issue_number: 1, pr_key: "o/r#10", followUps: ["o/r#11"], pendingPriorPrs: [] }]);
 });
 
 test("a follow-up closed with an unknown reason never closes the parent (fails closed)", () => {
@@ -195,12 +195,12 @@ test("listMergedSplitRuns unions follow-ups across prior PR incarnations; isSpli
   raw.exec(
     "CREATE TABLE feature_runs (feature_key TEXT, repo TEXT, issue_number INTEGER, pr_key TEXT, status TEXT);" +
       "CREATE TABLE followup_harvests (pr_key TEXT, skipped INTEGER);" +
-      "CREATE TABLE followups (pr_key TEXT, issue_ref TEXT, reason TEXT);" +
+      "CREATE TABLE followups (pr_key TEXT, issue_ref TEXT, reason TEXT, parent_ref TEXT);" +
       "CREATE TABLE followup_prior_runs (pr_key TEXT, feature_key TEXT);" +
       "INSERT INTO feature_runs VALUES ('o/r#1','o/r',1,'o/r#20','merged');" +
       "INSERT INTO followup_harvests VALUES ('o/r#20',NULL);" +
       "INSERT INTO followup_prior_runs VALUES ('o/r#10','o/r#1');" +
-      "INSERT INTO followups VALUES ('o/r#10','o/r#11',NULL),('o/r#20','o/r#12',NULL),('o/r#20','O/R#11',NULL);",
+      "INSERT INTO followups VALUES ('o/r#10','o/r#11',NULL,NULL),('o/r#20','o/r#12',NULL,NULL),('o/r#20','O/R#11',NULL,NULL);",
   );
   const db = { all: <T>(sql: string, params: unknown[] = []): T[] => raw.prepare(sql).all(...params.map(String)) as T[] };
   const [r] = listMergedSplitRuns(db);
@@ -208,4 +208,51 @@ test("listMergedSplitRuns unions follow-ups across prior PR incarnations; isSpli
   assert(r !== undefined && isSplitRunCurrent(db, r));
   raw.exec("UPDATE feature_runs SET status = 'converging', pr_key = NULL");
   assert(r !== undefined && !isSplitRunCurrent(db, r));
+});
+
+test("listMergedSplitRuns: case-insensitive keys, parent_ref history, skipped/unharvested prior PRs", async () => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const raw = new DatabaseSync(":memory:");
+  raw.exec(
+    "CREATE TABLE feature_runs (feature_key TEXT, repo TEXT, issue_number INTEGER, pr_key TEXT, status TEXT);" +
+      "CREATE TABLE followup_harvests (pr_key TEXT, skipped INTEGER);" +
+      "CREATE TABLE followups (pr_key TEXT, issue_ref TEXT, reason TEXT, parent_ref TEXT);" +
+      "CREATE TABLE followup_prior_runs (pr_key TEXT, feature_key TEXT);" +
+      "INSERT INTO feature_runs VALUES ('o/r#1','o/r',1,'O/R#20','merged'),('o/r#2','o/r',2,'o/r#40','merged');" +
+      // Mixed-case harvest key still joins; a prior PR stored as O/R#10 still contributes; an
+      // already-harvested prior PR (o/r#5, never in followup_prior_runs) contributes via parent_ref.
+      "INSERT INTO followup_harvests VALUES ('o/r#20',NULL),('o/r#40',NULL),('o/r#30',1);" +
+      "INSERT INTO followup_prior_runs VALUES ('O/R#10','o/r#1'),('o/r#15','O/R#1'),('o/r#30','o/r#2');" +
+      "INSERT INTO followups VALUES ('o/r#10','o/r#11',NULL,NULL),('o/r#5','o/r#13',NULL,'O/R#1'),('o/r#20','o/r#12',NULL,NULL);",
+  );
+  const db = { all: <T>(sql: string, params: unknown[] = []): T[] => raw.prepare(sql).all(...params.map(String)) as T[] };
+  const runs = listMergedSplitRuns(db);
+  // o/r#2 is excluded: its prior PR o/r#30 merged but its harvest was skipped (follow-ups unknowable).
+  assertEquals(runs.map((r) => r.feature_key), ["o/r#1"]);
+  assertEquals(runs[0]?.followUps, ["o/r#11", "o/r#12", "o/r#13"]);
+  // Prior PRs without any harvest are surfaced so the pass can check whether they merged.
+  assertEquals(runs[0]?.pendingPriorPrs?.map((k) => k.toLowerCase()).sort(), ["o/r#10", "o/r#15"]);
+});
+
+test("pollSplitParents waits while an unharvested prior PR is merged, proceeds when it never merged", async () => {
+  for (const [priorMerged, expectClosed] of [[1, false], [null, true]] as const) {
+    let closed = 0;
+    const r = await pollSplitParents({
+      listRuns: async () => [{ feature_key: "o/r#1", repo: "o/r", issue_number: 1, pr_key: "o/r#20", followUps: ["o/r#11"], pendingPriorPrs: ["o/r#10"] }],
+      issueClosure: async (_repo, n) => (n === 1 ? { state: "open" } : { state: "closed", reason: "completed" }),
+      reopenedAt: async () => 0,
+      prMergedAt: async (k) => (k === "o/r#10" ? priorMerged : 5),
+      stillCurrent: () => true,
+      closeIssue: async () => {
+        closed++;
+      },
+      commentIssue: async () => {},
+      engine: { createInstance: async () => ({ processInstanceKey: "1" }) } as never,
+      store: { has: async () => false, record: async () => {} },
+      slaTimeout: "PT24H",
+      checked: new Map(),
+    });
+    assertEquals(r.closed.length > 0, expectClosed);
+    assertEquals(closed > 0, expectClosed);
+  }
 });

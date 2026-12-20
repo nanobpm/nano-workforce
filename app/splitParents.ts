@@ -32,6 +32,9 @@ export interface SplitParentRun {
   /** Follow-up issue refs collected from this run's PR AND every prior PR incarnation of the parent
    *  (`followup_prior_runs`), excluding confirmed PR references and the parent itself. */
   followUps: string[];
+  /** Prior PR incarnations with NO harvest yet: settlement waits while any of them proves merged (its
+   *  follow-ups are not yet known), and proceeds for one that never merged. */
+  pendingPriorPrs?: string[];
 }
 
 export type SplitParentDecision =
@@ -142,6 +145,10 @@ export async function pollSplitParents(deps: SplitParentDeps): Promise<{ closed:
       const reopened = await deps.reopenedAt(run.repo, run.issue_number);
       const merged = await deps.prMergedAt(run.pr_key);
       if (reopened === null || merged === null || (reopened > 0 && merged <= reopened)) continue;
+      // A merged prior incarnation whose harvest has not completed hides its follow-ups: wait for it.
+      let priorPending = false;
+      for (const pk of run.pendingPriorPrs ?? []) if ((await deps.prMergedAt(pk)) !== null) priorPending = true;
+      if (priorPending) continue;
       const fu = new Map<string, IssueClosure>();
       for (const ref of run.followUps) {
         const p = parseIssue(ref);
@@ -191,26 +198,41 @@ export function splitParentStore(table: { findOne(where: Record<string, unknown>
   };
 }
 
-/** Read the candidate runs: terminal `merged` single-issue runs whose PR's harvest completed. */
+/** Read the candidate runs: terminal `merged` single-issue runs whose PR's harvest completed. Every key
+ *  comparison is case-insensitive (`lower()` on both sides). Follow-ups are unioned across the current
+ *  PR, every recorded prior incarnation, and any harvested follow-up whose `parent_ref` names this
+ *  parent (a prior PR harvested before its restart is never recorded in `followup_prior_runs`). A run
+ *  with a prior incarnation whose harvest was SKIPPED (merged but unparsed) is excluded: its follow-ups
+ *  are unknowable, so it must never settle. */
 export function listMergedSplitRuns(db: { all<T>(sql: string, params?: unknown[]): T[] }): SplitParentRun[] {
   const runs = db.all<{ feature_key: string; repo: string; issue_number: number; pr_key: string }>(
-    "SELECT f.feature_key, f.repo, f.issue_number, f.pr_key FROM feature_runs f JOIN followup_harvests h ON h.pr_key = f.pr_key AND h.skipped IS NULL " +
+    "SELECT f.feature_key, f.repo, f.issue_number, f.pr_key FROM feature_runs f JOIN followup_harvests h ON lower(h.pr_key) = lower(f.pr_key) AND h.skipped IS NULL " +
       "WHERE f.status = 'merged' AND f.pr_key IS NOT NULL AND f.pr_key <> '' AND f.issue_number IS NOT NULL",
   );
-  return runs.map((r) => {
+  const out: SplitParentRun[] = [];
+  for (const r of runs) {
     const parent = `${r.repo}#${r.issue_number}`.toLowerCase();
+    const priors = db.all<{ pr_key: string; harvested: number | null; skipped: number | null }>(
+      "SELECT p.pr_key, (SELECT 1 FROM followup_harvests h WHERE lower(h.pr_key) = lower(p.pr_key) LIMIT 1) AS harvested, " +
+        "(SELECT 1 FROM followup_harvests h WHERE lower(h.pr_key) = lower(p.pr_key) AND h.skipped IS NOT NULL LIMIT 1) AS skipped " +
+        "FROM followup_prior_runs p WHERE lower(p.feature_key) = lower(?) AND lower(p.pr_key) <> lower(?)",
+      [r.feature_key, r.pr_key],
+    );
+    if (priors.some((p) => p.skipped)) continue;
     const refs = db
       .all<{ issue_ref: string; reason: string | null }>(
-        "SELECT issue_ref, reason FROM followups WHERE pr_key = ? COLLATE NOCASE " +
-          "OR pr_key IN (SELECT pr_key FROM followup_prior_runs WHERE feature_key = ? COLLATE NOCASE) ORDER BY issue_ref",
-        [r.pr_key, r.feature_key],
+        "SELECT issue_ref, reason FROM followups WHERE lower(pr_key) = lower(?) " +
+          "OR lower(pr_key) IN (SELECT lower(pr_key) FROM followup_prior_runs WHERE lower(feature_key) = lower(?)) " +
+          "OR lower(parent_ref) = ? ORDER BY issue_ref",
+        [r.pr_key, r.feature_key, parent],
       )
       .filter((f) => !(f.reason ?? "").startsWith("reference is a pull request") && f.issue_ref.toLowerCase() !== parent)
       .map((f) => f.issue_ref);
     const unique = new Map<string, string>();
     for (const ref of refs) if (!unique.has(ref.toLowerCase())) unique.set(ref.toLowerCase(), ref);
-    return { ...r, followUps: [...unique.values()] };
-  });
+    out.push({ ...r, followUps: [...unique.values()], pendingPriorPrs: priors.filter((p) => !p.harvested).map((p) => p.pr_key) });
+  }
+  return out;
 }
 
 /** Is the run still the SAME merged incarnation (same feature, `merged`, same PR)? */
