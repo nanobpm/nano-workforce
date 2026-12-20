@@ -81,9 +81,9 @@ export function repeatedSummaries(summaries: readonly (string | null)[]): string
   return [...counts.values()].filter((e) => e.n >= 2).map((e) => `${e.text} (×${e.n})`);
 }
 
-/** Pure: classify a cap escalation against live PR state. Conservative on unknowns: an unreadable
- *  head or review never fabricates a supersession — it falls through to a genuine exhaustion, which
- *  only ever leaves the decision with a human. `allowReviewRequest` is the run's policy gate for
+/** Pure: classify a cap escalation against live PR state. Live state must be KNOWN — an unreadable
+ *  head, review list or pending-review status is rejected by `readLive` (which throws), so the caller
+ *  defers the task to the next tick instead of inventing "no progress" context. `allowReviewRequest` is the run's policy gate for
  *  re-soliciting a missing review. */
 export function reconcileCapEscalation(
   snap: CapEscalationSnapshot,
@@ -95,29 +95,37 @@ export function reconcileCapEscalation(
   }
   const review = live.latestReview;
   const askedAt = Date.parse(snap.askedAt);
+  // Only a SUBMITTED review counts as an arrival (a pending review has no `submitted_at`), matching the
+  // freshness selector in reviewStage.ts — an unsubmitted one never fabricates a supersession.
+  const submittedAt = review?.submittedAt != null ? Date.parse(review.submittedAt) : Number.NaN;
   const newReview =
     review != null &&
+    !Number.isNaN(submittedAt) &&
     (snap.lastReviewId == null || review.id > snap.lastReviewId) &&
-    (review.submittedAt == null || Number.isNaN(askedAt) || Date.parse(review.submittedAt) >= askedAt);
+    (Number.isNaN(askedAt) || submittedAt >= askedAt);
+  // Head currency applies to EVERY supersession: a new review can itself target a stale head.
+  const liveHead = live.headSha;
+  const reviewedHead = review?.commitId ?? null;
+  const headMoved = liveHead != null && reviewedHead != null && reviewedHead !== liveHead;
+  const requestReview = headMoved && opts.allowReviewRequest && !live.reviewPending;
+  const pendingTail = live.reviewPending
+    ? "a review is already pending on it"
+    : requestReview
+      ? "a fresh review will be requested"
+      : "no review is pending and policy does not permit requesting one";
   if (newReview) {
     return {
       action: "superseded",
-      reason: `review ${review.id} arrived after the cap escalation was raised — the exhausted verdict is no longer the latest`,
-      requestReview: false,
+      reason: `review ${review.id} arrived after the cap escalation was raised — the exhausted verdict is no longer the latest${
+        headMoved ? `; it targets ${reviewedHead.slice(0, 12)}, not the current head ${liveHead.slice(0, 12)}; ${pendingTail}` : ""
+      }`,
+      requestReview,
     };
   }
-  const liveHead = live.headSha;
-  const reviewedHead = review?.commitId ?? null;
-  if (liveHead != null && reviewedHead != null && reviewedHead !== liveHead) {
-    const requestReview = opts.allowReviewRequest && !live.reviewPending;
-    const tail = live.reviewPending
-      ? "a review is already pending on it"
-      : requestReview
-        ? "a fresh review was requested"
-        : "no review is pending and policy does not permit requesting one";
+  if (headMoved) {
     return {
       action: "superseded",
-      reason: `head moved to ${liveHead.slice(0, 12)} past the last reviewed commit ${reviewedHead.slice(0, 12)}; ${tail}`,
+      reason: `head moved to ${liveHead.slice(0, 12)} past the last reviewed commit ${reviewedHead.slice(0, 12)}; ${pendingTail}`,
       requestReview,
     };
   }
@@ -141,11 +149,14 @@ export function reconcileCapEscalation(
 /** Injected I/O for {@link reconcileCapTasks}, so tests never touch GitHub or the engine. */
 export interface CapReconcileDeps<R extends CapTaskRow = CapTaskRow> {
   /** The recorded cap snapshot for a PR, `null` when no open cap escalation is recorded. */
-  readSnapshot: (prKey: string) => Promise<CapEscalationSnapshot | null>;
-  /** Live state for the PR + task. Throwing is treated as "unknown" (the task is left as-is). */
+  /** Scoped to the task's OWNING escalation + process instance, never the PR alone (several loop
+   *  instances can share a PR). Throwing is treated as "unknown" (the task is left as-is). */
+  readSnapshot: (prKey: string, userTaskKey: string, processKey: string | null) => Promise<CapEscalationSnapshot | null>;
+  /** Live state for the PR + task. Any unknown part MUST throw (treated as "unknown": left as-is). */
   readLive: (prKey: string, userTaskKey: string, processKey: string | null) => Promise<CapLiveState>;
-  /** Request a fresh review (only called when the decision asks for one). */
-  requestReview: (prKey: string) => Promise<void>;
+  /** Request a fresh review: `"requested"`, `"unavailable"` (Copilot cannot review this PR), or
+   *  `null` on a transient failure (the task stays retryable — nothing is recorded). */
+  requestReview: (prKey: string) => Promise<"requested" | "unavailable" | null>;
   /** Durably record a supersession (claim + abstained record carrying the reason). Idempotent. */
   recordSuperseded: (row: R, reason: string) => Promise<void>;
   log?: (msg: string) => void;
@@ -189,7 +200,7 @@ export async function reconcileCapTasks<R extends CapTaskRow>(
     const prKey = row.subject_key;
     let decision: CapDecision;
     try {
-      const snap = await deps.readSnapshot(prKey);
+      const snap = await deps.readSnapshot(prKey, row.user_task_key, row.process_key);
       if (snap == null) {
         // No recorded open cap escalation: the PR row already moved on (answered / resubmitted).
         decision = { action: "gone", reason: "no open cap escalation is recorded for this PR any more" };
@@ -212,14 +223,27 @@ export async function reconcileCapTasks<R extends CapTaskRow>(
       continue;
     }
     if (decision.action === "superseded") {
+      let reason = decision.reason;
       if (decision.requestReview) {
-        try {
-          await deps.requestReview(prKey);
-        } catch (err) {
+        const outcome = await deps.requestReview(prKey).catch((err: unknown) => {
           deps.log?.(`cap reconcile ${row.user_task_key}: review request failed: ${err}`);
+          return null;
+        });
+        if (outcome == null) {
+          // Transient: record nothing, so the next tick retries the request (a recorded abstention
+          // would exclude this task for good).
+          const why = "review request failed transiently — retrying next tick";
+          deps.log?.(`cap reconcile ${row.user_task_key}: ${why}`);
+          outcomes.push({ userTaskKey: row.user_task_key, action: "unknown", reason: why });
+          continue;
         }
+        reason = reason.replace(
+          "a fresh review will be requested",
+          outcome === "requested" ? "a fresh review was requested" : "a fresh review could not be requested (Copilot review unavailable for this PR)",
+        );
       }
-      await deps.recordSuperseded(row, decision.reason);
+      await deps.recordSuperseded(row, reason);
+      decision = { ...decision, reason };
     }
     deps.log?.(`cap reconcile ${row.user_task_key}: ${decision.action} — ${decision.reason}`);
     outcomes.push({ userTaskKey: row.user_task_key, action: decision.action, reason: decision.reason });

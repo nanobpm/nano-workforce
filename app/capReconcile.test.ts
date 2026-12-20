@@ -67,8 +67,18 @@ describe("reconcileCapEscalation", () => {
     assert.equal(c.action === "superseded" && c.requestReview, false);
   });
 
-  it("unreadable live state never fabricates a supersession", () => {
-    assert.equal(reconcileCapEscalation(snap(), live({ headSha: null, latestReview: null }), { allowReviewRequest: true }).action, "exhausted");
+  it("a new review on a stale head also requests the missing current-head review", () => {
+    const l = live({ headSha: "bbbbbbbbbbbbbbbb", latestReview: { id: 11, submittedAt: "2026-12-20T08:00:00Z", commitId: "aaaaaaaaaaaaaaaa" } });
+    const d = reconcileCapEscalation(snap(), l, { allowReviewRequest: true });
+    assert.equal(d.action === "superseded" && d.requestReview, true);
+    assert.match(d.action === "superseded" ? d.reason : "", /not the current head/);
+    const p = reconcileCapEscalation(snap(), { ...l, reviewPending: true }, { allowReviewRequest: true });
+    assert.equal(p.action === "superseded" && p.requestReview, false);
+  });
+
+  it("an unsubmitted (pending) review is never an arrival", () => {
+    const d = reconcileCapEscalation(snap(), live({ latestReview: { id: 11, submittedAt: null, commitId: "aaaaaaaaaaaaaaaa" } }), { allowReviewRequest: true });
+    assert.equal(d.action, "exhausted");
   });
 
   it("repeatedSummaries ignores blanks and normalises", () => {
@@ -81,7 +91,10 @@ describe("reconcileCapTasks", () => {
   const deps = (l: CapLiveState, calls: string[]): CapReconcileDeps => ({
     readSnapshot: async () => snap(),
     readLive: async () => l,
-    requestReview: async () => void calls.push("request"),
+    requestReview: async () => {
+      calls.push("request");
+      return "requested" as const;
+    },
     recordSuperseded: async (_r, reason) => void calls.push(`superseded:${reason}`),
   });
 
@@ -98,7 +111,33 @@ describe("reconcileCapTasks", () => {
     const res = await reconcileCapTasks(deps(live({ headSha: "cccccccccccccccc" }), calls), [row("2", Q)], { allowReviewRequest: () => true });
     assert.deepEqual(res.publish, []);
     assert.equal(calls[0], "request");
-    assert.match(calls[1], /^superseded:head moved/);
+    assert.match(calls[1], /^superseded:head moved.*a fresh review was requested/);
+  });
+
+  it("a transient review-request failure records nothing and stays retryable", async () => {
+    for (const fail of [async () => null, async () => { throw new Error("x"); }]) {
+      const calls: string[] = [];
+      const d = { ...deps(live({ headSha: "cccccccccccccccc" }), calls), requestReview: fail };
+      const res = await reconcileCapTasks(d, [row("2", Q)], { allowReviewRequest: () => true });
+      assert.deepEqual(res.publish, []);
+      assert.deepEqual(calls, []);
+      assert.equal(res.outcomes[0].action, "unknown");
+    }
+  });
+
+  it("an unavailable review is recorded truthfully", async () => {
+    const calls: string[] = [];
+    const d = { ...deps(live({ headSha: "cccccccccccccccc" }), calls), requestReview: async () => "unavailable" as const };
+    await reconcileCapTasks(d, [row("2", Q)], { allowReviewRequest: () => true });
+    assert.match(calls[0], /could not be requested/);
+    assert.doesNotMatch(calls[0], /was requested/);
+  });
+
+  it("passes the owning task and instance to the snapshot reader", async () => {
+    const seen: unknown[] = [];
+    const d = { ...deps(live(), []), readSnapshot: async (...a: unknown[]) => (seen.push(a), snap()) };
+    await reconcileCapTasks(d, [row("2", Q)], { allowReviewRequest: () => true });
+    assert.deepEqual(seen, [["o/r#1", "2", "p"]]);
   });
 
   it("drops a concurrently completed task without recording or requesting anything", async () => {

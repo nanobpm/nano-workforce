@@ -12,7 +12,7 @@ import type { DataLayer } from "@nanobpm/urban";
 import { bootPreMigrated } from "#test-boot";
 import { escalationAutoResolutions } from "../../app/escalationSteward.ts";
 import { assessmentQuestion } from "../../app/humanAssessment.ts";
-import handler from "./worker.ts";
+import handler, { latestSubmittedReview } from "./worker.ts";
 
 const APP_ROOT = resolve(import.meta.dirname, "..", "..");
 
@@ -753,4 +753,10 @@ test("collect worker: priorAgentResult is null when the agent reported nothing",
     const out = await run();
     assertEquals(JSON.parse(out.claimed[0]).priorAgentResult, null);
   });
+});
+
+test("latestSubmittedReview skips a pending (unsubmitted) review even when its id is highest (issue #1702)", () => {
+  const r = latestSubmittedReview([{ id: 1, submitted_at: "2026-01-01T00:00:00Z" }, { id: 3 }, { id: 2, submitted_at: "2026-01-02T00:00:00Z" }]);
+  assertEquals(r?.id, 2);
+  assertEquals(latestSubmittedReview([{ id: 5, submitted_at: null }]), null);
 });

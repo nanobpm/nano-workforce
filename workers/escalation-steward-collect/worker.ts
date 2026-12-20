@@ -31,10 +31,11 @@ import {
   recordResolution,
   stewardRepoScope,
 } from "../../app/escalationSteward.ts";
-import { fetchPrHead, fetchPrReviews, hasPendingCopilotReviewer, isCopilotReviewInFlight, requestCopilotReview } from "../../app/github.ts";
+import { fetchPrReviews, hasPendingCopilotReviewer, isCopilotReviewInFlight, requestCopilotReview } from "../../app/github.ts";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { assessmentHeadFromQuestion } from "../../app/humanAssessment.ts";
 import { autoAcknowledgeClearedReadiness, isReadinessAutoAckCandidate, isReadinessAutoAckEligible, type ReadinessAutoAckDeps, readEscalatedProbe, reconcileReadinessAutoAcks } from "../../app/readinessAutoAck.ts";
+import { readCurrentHead } from "../../app/reviewStage.ts";
 import { type UserTaskRow, userTasks } from "../../app/userTasks.ts";
 import { probeRawOnce } from "../readiness-probe/worker.ts";
 
@@ -57,6 +58,11 @@ export function __setCapReconcileDepsForTest(deps: Partial<CapReconcileDeps<User
   capReconcileDeps = deps;
 }
 
+/** The latest SUBMITTED review (a pending one has no `submitted_at` and is never an arrival). */
+export function latestSubmittedReview<R extends { id: number; submitted_at?: string | null }>(reviews: readonly R[]): R | null {
+  return reviews.reduce<R | null>((a, r) => (r.submitted_at && (a == null || r.id > a.id) ? r : a), null);
+}
+
 function splitPrKey(prKey: string): { repo: string; number: number } | null {
   const m = /^(.+\/.+)#(\d+)$/.exec(prKey);
   return m ? { repo: m[1], number: Number(m[2]) } : null;
@@ -67,18 +73,29 @@ function splitPrKey(prKey: string): { repo: string; number: number } | null {
 export function defaultCapReconcileDeps(data: DataLayer, engine: Parameters<AppJobHandler<In, Out>>[1]["engine"], stewardKey: string): CapReconcileDeps<UserTaskRow> {
   const token = process.env.GITHUB_TOKEN ?? "";
   return {
-    readSnapshot: async (prKey) => {
+    readSnapshot: async (prKey, userTaskKey, processKey) => {
+      // Scope to the task's OWNING escalation (the instance's seeded `escalationId`) and process
+      // instance — a PR can carry several loop instances, so the PR's newest escalation / whole round
+      // history may belong to another run. An unidentifiable owner throws (deferred, left for a human).
+      const rows = await engine.searchVariables({ userTaskKey, name: "escalationId" });
+      const raw = rows.find((r) => r.name === "escalationId")?.value;
+      const escalationId: unknown = raw == null ? null : JSON.parse(raw);
+      if (typeof escalationId !== "number" || !Number.isInteger(escalationId)) throw new Error(`no owning escalationId for task ${userTaskKey}`);
+      if (!processKey) throw new Error(`no owning process instance for task ${userTaskKey}`);
       const db = data.open();
       const esc = await db.query<{ asked_at: string }>(
-        `SELECT "asked_at" FROM "escalations" WHERE "pr_key" = ? AND "status" = 'open' AND "question" LIKE 'Not converged after %' ORDER BY "id" DESC LIMIT 1`,
-        [prKey],
+        `SELECT "asked_at" FROM "escalations" WHERE "id" = ? AND "pr_key" = ? AND "status" = 'open' AND "question" LIKE 'Not converged after %'`,
+        [escalationId, prKey],
       );
       if (esc.length === 0) return null;
       const pr = await db.query<{ last_review_id: number | null; max_rounds: number | null }>(
         `SELECT "last_review_id", "max_rounds" FROM "pull_requests" WHERE "pr_key" = ?`,
         [prKey],
       );
-      const rounds = await db.query<{ summary: string | null }>(`SELECT "summary" FROM "rounds" WHERE "pr_key" = ? ORDER BY "id"`, [prKey]);
+      const rounds = await db.query<{ summary: string | null }>(
+        `SELECT "summary" FROM "rounds" WHERE "pr_key" = ? AND "process_instance_key" = ? ORDER BY "id"`,
+        [prKey, processKey],
+      );
       return {
         askedAt: esc[0].asked_at,
         lastReviewId: pr[0]?.last_review_id ?? null,
@@ -92,20 +109,26 @@ export function defaultCapReconcileDeps(data: DataLayer, engine: Parameters<AppJ
       const open = await engine.searchUserTasks({ ...(processKey ? { processInstanceKey: processKey } : {}), state: "CREATED" });
       const taskOpen = open.some((t) => String(t.userTaskKey) === userTaskKey);
       if (!taskOpen) return { taskOpen, headSha: null, latestReview: null, reviewPending: false };
-      const head = await fetchPrHead(ref.repo, ref.number, token);
-      const reviews = (await fetchPrReviews(ref.repo, ref.number, token)) ?? [];
-      const latest = reviews.reduce<(typeof reviews)[number] | null>((a, r) => (a == null || r.id > a.id ? r : a), null);
-      const pending = (await hasPendingCopilotReviewer(ref.repo, ref.number, token)) === true || (await isCopilotReviewInFlight(ref.repo, ref.number, token)) === true;
+      // Every read must be KNOWN: an unreadable part throws, deferring the task to the next tick.
+      // The head is the canonical branch-ref-preferring reader the convergence gate uses.
+      const headSha = await readCurrentHead(ref.repo, ref.number, token);
+      if (headSha == null) throw new Error("current head unreadable");
+      const reviews = await fetchPrReviews(ref.repo, ref.number, token);
+      if (reviews == null) throw new Error("reviews unreadable");
+      const latest = latestSubmittedReview(reviews);
+      const requested = await hasPendingCopilotReviewer(ref.repo, ref.number, token);
+      const inFlight = requested === true ? false : await isCopilotReviewInFlight(ref.repo, ref.number, token);
+      if (requested == null || inFlight == null) throw new Error("review-pending status unreadable");
       return {
         taskOpen,
-        headSha: head?.headSha ?? null,
+        headSha,
         latestReview: latest ? { id: latest.id, submittedAt: latest.submitted_at ?? null, commitId: latest.commit_id ?? null } : null,
-        reviewPending: pending,
+        reviewPending: requested || inFlight,
       };
     },
     requestReview: async (prKey) => {
       const ref = splitPrKey(prKey);
-      if (ref) await requestCopilotReview(ref.repo, ref.number, token);
+      return ref ? requestCopilotReview(ref.repo, ref.number, token) : null;
     },
     recordSuperseded: async (row: UserTaskRow, reason: string) => {
       const [claim] = await claimEscalations(data, [row], stewardKey);
