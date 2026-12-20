@@ -16,7 +16,7 @@ import { assert, assertEquals } from "#test-assert";
 import { memHeldQuery } from "../test/memHeldQuery.ts";
 import { memStatusCas } from "../test/memStatusCas.ts";
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
-import { pollMerges, withDependencyLock } from "./service.ts";
+import { advanceIfTerminalOutOfBand, classifyWaveTarget, pollMerges, reopenClosedMarker, withDependencyLock } from "./service.ts";
 
 // In-memory record gateway (get/find/insert/update/delete), matching app/promotionPoll.test.ts.
 function memData(): { data: DataLayer; stores: Record<string, any[]> } {
@@ -575,4 +575,56 @@ test("waiting_deps: a subscription closed by a deps timeout after the outer chec
   assert(searches >= 2, "the subscription is re-checked inside the dependency lock");
   assertEquals(messages.length, 0, "no deps-cleared into a closed subscription");
   assertEquals(stores["pull_requests"][0].status, "waiting_deps", "the row stays scannable");
+});
+
+// Issue #1257 (PR #1673 review): the reopen marker must be read from the FRESH tracking row, and the
+// wave gate must not abandon a closed PR a live owner is still waiting to reopen.
+function trackedData(row: Record<string, unknown> | undefined) {
+  const tbl = { get: async () => row, update: async () => {} };
+  return { table: () => tbl } as any as DataLayer;
+}
+const nwfClosedRow = (marker: string | null, derived = "waiting_merge") => ({
+  pr_key: "o/r#7",
+  repo: "o/r",
+  number: 7,
+  status: "waiting_merge",
+  derived_status: derived,
+  fresh_head_run_head: marker,
+});
+
+test("advanceIfTerminalOutOfBand: a stale scan marker released since the scan never reopens the PR", async () => {
+  const { engine } = recordingEngine();
+  let reopened = 0;
+  const scan = nwfClosedRow(reopenClosedMarker("h1"));
+  await advanceIfTerminalOutOfBand(trackedData(nwfClosedRow(null)), engine, scan, "t", { merged: false, state: "closed" } as any, async () => {
+    reopened++;
+    return true;
+  }).catch(() => {});
+  assertEquals(reopened, 0);
+});
+
+test("advanceIfTerminalOutOfBand: a fresh live marker reopens the PR", async () => {
+  const { engine } = recordingEngine();
+  let reopened = 0;
+  const row = nwfClosedRow(reopenClosedMarker("h1"));
+  const advanced = await advanceIfTerminalOutOfBand(trackedData(row), engine, row, "t", { merged: false, state: "closed" } as any, async () => {
+    reopened++;
+    return true;
+  });
+  assertEquals([advanced, reopened], [true, 1]);
+});
+
+test("classifyWaveTarget: a closed PR whose live owner holds a reopen marker stays pending", async () => {
+  const state = await withGithub(new Map([[7, "closed"]]), () =>
+    classifyWaveTarget(trackedData(nwfClosedRow(reopenClosedMarker("h1"))), "o/r#7", "t"),
+  );
+  assertEquals(state, "pending");
+});
+
+test("classifyWaveTarget: a closed PR with no marker (or a terminal owner) is closed", async () => {
+  const plain = await withGithub(new Map([[7, "closed"]]), () => classifyWaveTarget(trackedData(nwfClosedRow(null)), "o/r#7", "t"));
+  const terminal = await withGithub(new Map([[7, "closed"]]), () =>
+    classifyWaveTarget(trackedData(nwfClosedRow(reopenClosedMarker("h1"), "converged")), "o/r#7", "t"),
+  );
+  assert(plain === "closed" && terminal === "closed");
 });

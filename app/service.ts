@@ -4048,7 +4048,7 @@ export async function releasePrRunLockBestEffort(
  * — the direct analogue of the merge stage's `classifyPrLiveness === "closed"` abandon. Conservative:
  * an unreadable PR never resolves to a terminal `cleared`/`closed`, so a false negative only costs a
  * retry while a false positive that would drop a live member is impossible. */
-async function classifyWaveTarget(
+export async function classifyWaveTarget(
   data: DataLayer,
   prKey: string,
   token: string,
@@ -4067,7 +4067,12 @@ async function classifyWaveTarget(
   }
   const liveness = classifyPrLiveness(st);
   if (liveness === "merged") return "cleared";
-  if (liveness === "closed") return "closed";
+  // Issue #1257: a closed PR whose LIVE owner holds an nwf reopen marker is nwf's own close+reopen
+  // nudge awaiting reopen — keep it blocking; the merge path reopens it or escalates.
+  if (liveness === "closed") {
+    const ownerLive = tracked != null && !TERMINAL_STATUSES.includes(tracked.derived_status);
+    return ownerLive && parseReopenPending(tracked.fresh_head_run_head) !== null ? "pending" : "closed";
+  }
   return "pending"; // read OK but open or ambiguous (`unknown`) live state → stay conservative and keep blocking
 }
 
@@ -4240,10 +4245,13 @@ export async function advanceIfTerminalOutOfBand(
   if (liveness !== "merged" && liveness !== "closed") return false;
   // Issue #1257: a PR nwf closed itself (close+reopen nudge, reopen unconfirmed) is not a terminal
   // out-of-band close. Reopen it and keep polling; if it won't reopen, the merge path escalates.
-  const nwfClosedHead = liveness === "closed" ? parseReopenPending(pr.fresh_head_run_head) : null;
+  // The scan row's marker only gates the extra read; the FRESH tracking row's marker authorises the
+  // reopen, so a marker released (pr.merge reopened + cleared it) while this pass awaited GitHub can
+  // never reopen a PR a person closed afterwards.
+  const owner = liveness === "closed" && parseReopenPending(pr.fresh_head_run_head) !== null ? await prsTracking(data).get(pr.pr_key) : null;
   // Never resurrect a cancelled/terminal run's PR: only a live owner gets its PR reopened.
-  const owner = nwfClosedHead !== null ? await prsTracking(data).get(pr.pr_key) : null;
   const ownerLive = owner != null && !TERMINAL_STATUSES.includes(owner.derived_status);
+  const nwfClosedHead = ownerLive ? parseReopenPending(owner.fresh_head_run_head) : null;
   if (nwfClosedHead !== null && ownerLive && (await reopen(pr.repo, pr.number).catch(() => false))) {
     await prs(data).update(pr.pr_key, { fresh_head_run_head: nwfClosedHead, updated_at: now() });
     console.log(`[poller] reopened nwf-closed PR -> ${pr.pr_key}`);
