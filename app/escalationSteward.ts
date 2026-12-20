@@ -80,6 +80,8 @@ export const STEWARD_NEVER_RESOLVE_ELEMENTS: ReadonlySet<string> = new Set([
   // ACP permission prompt (issue #559) — a credential/permission grant; always a human decision.
   "acp-permission",
   // Readiness/preflight gates (issue #674) — an agent must never auto-answer "is upstream ready?".
+  // A cleared `readiness-escalation-pf` is acknowledged in CODE instead, only after its own probe
+  // passes again, and never with `abandon` (issue #1637, app/readinessAutoAck.ts).
   "readiness-escalation",
   "readiness-escalation-pf",
   // Repo-lock drain timeout (issue #1318) — its abandon arm ends the run; a human decides.
@@ -318,10 +320,13 @@ export async function claimEscalations(
   return claimed;
 }
 
-/** Release claims whose lease has expired (a steward instance that crashed before finalising). */
+/** Release claims whose lease has expired (a steward instance that crashed before finalising).
+ *  A claim that carries a PERSISTED INTENT (`submitted_variables` set before the engine completion, the
+ *  readiness auto-ack path) is never released by expiry: its completion may already have landed, so
+ *  only its reconciler (`reconcileReadinessAutoAcks`) may settle it (review r4990935211). */
 export async function releaseExpiredClaims(data: DataLayer): Promise<number> {
   const res = await data.open().exec(
-    `DELETE FROM "escalation_auto_resolutions" WHERE "outcome" = 'claimed' AND "claimed_until" IS NOT NULL AND "claimed_until" < ?`,
+    `DELETE FROM "escalation_auto_resolutions" WHERE "outcome" = 'claimed' AND "submitted_variables" IS NULL AND "claimed_until" IS NOT NULL AND "claimed_until" < ?`,
     [now()],
   );
   return res.changed;
@@ -430,13 +435,15 @@ export async function countSubjectResolutions(data: DataLayer, subjectType: stri
   return rows.filter((r) => r.subject_type === subjectType).length;
 }
 
-/** The set of `user_task_key`s currently claimed by a live steward run (unexpired, unfinalised). */
+/** The set of `user_task_key`s currently claimed by a live steward run (unexpired, unfinalised), plus
+ *  every claim carrying a persisted intent regardless of its lease — such a claim stays fenced until its
+ *  reconciler settles it (see {@link releaseExpiredClaims}). */
 export async function liveClaimedTaskKeys(data: DataLayer): Promise<Set<string>> {
   const rows = await escalationAutoResolutions(data).find({ outcome: "claimed" });
   const out = new Set<string>();
   const at = now();
   for (const r of rows) {
-    if (r.claimed_until != null && r.claimed_until >= at) out.add(r.user_task_key);
+    if (r.submitted_variables != null || (r.claimed_until != null && r.claimed_until >= at)) out.add(r.user_task_key);
   }
   return out;
 }

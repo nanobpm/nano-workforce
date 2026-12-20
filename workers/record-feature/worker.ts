@@ -34,6 +34,7 @@ import { ALREADY_DELIVERED_LABEL, settleIssueWithEvidence, verifyDeliveredClaim 
 import { blockedFeatureQuestion, type FeatureRunStatus, featureRuns, featureRunsTracking, recordFeatureEscalation } from "../../app/feature.ts";
 import { reconcileBlockedFeature, shouldReconcileBlockedFeature } from "../../app/featureReconcile.ts";
 import { compareCommits, createPullRequest, type FirstPushDraftPromotion, fetchBranchHead, fetchIssueState, githubRest, listPrsForHead, promoteFirstPushDraft } from "../../app/github.ts";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { processInstanceActive } from "../../app/instanceLiveness.ts";
 import { resolveSkippedFeature } from "../../app/issueOwnership.ts";
 import { requestIssuePrLink } from "../../app/issuePrLink.ts";
@@ -273,4 +274,4 @@ const handle = async (
 
 const handler: AppJobHandler<In, Out> = makeHandler();
 
-export default handler;
+export default retryingGithubWorker(handler);

@@ -12,6 +12,7 @@ import type { AppJobHandler } from "@nanobpm/urban";
 import { ALREADY_DELIVERED_LABEL, type DeliveryVerdict, precheckIssueDelivery, SUPERSEDED_LABEL, settleIssueWithEvidence } from "../../app/deliveryPrecheck.ts";
 import { settlePrecheckedFeatureRun } from "../../app/feature.ts";
 import { githubRest } from "../../app/github.ts";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { sliceBranchCreate } from "../../app/repoEnvelope.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
@@ -54,4 +55,4 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   return { deliveryVerdict: d.verdict };
 };
 
-export default handler;
+export default retryingGithubWorker(handler);

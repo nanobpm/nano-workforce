@@ -94,9 +94,8 @@ import {
   classifyGithubError,
   describeGithubFailure,
   type GithubFailure,
-  isoSeconds,
-  transientRetryDelaySeconds,
-} from "../../app/githubTransient.ts";
+  isoSeconds,retryingGithubWorker, 
+  transientRetryDelaySeconds } from "../../app/githubTransient.ts";
 import {
   type AssessmentAcceptance,
   type AssessmentCarryReader,
@@ -989,4 +988,4 @@ const handler = makeHandler({
   },
   transportProblem: describeGhTransportProblem,
 });
-export default handler;
+export default retryingGithubWorker(handler);

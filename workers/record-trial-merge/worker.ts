@@ -4,6 +4,7 @@
 import type { AppJobHandler } from "@nanobpm/urban";
 import { agentSlaEscalationQuestion } from "../../app/agentSlaEscalation.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import {
   recordTrialMergeAudit,
   type TrialMergeResult,
@@ -98,5 +99,5 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   };
 };
 
-export default handler;
+export default retryingGithubWorker(handler);
 export { parseResult };

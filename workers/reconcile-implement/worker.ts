@@ -25,6 +25,7 @@ import type { AppJobHandler } from "@nanobpm/urban";
 import { runAuthoredHead, supervisorPush } from "../../app/authFaultEscalation.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
 import { compareCommits, createPullRequest, fetchBranchHead, listPrsForHead } from "../../app/github.ts";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { type ReconcileImplementResult, reconcileImplement } from "../../app/implementReconcile.ts";
 
 interface In extends Record<string, unknown> {
@@ -104,4 +105,4 @@ const handler: AppJobHandler<In, ReconcileImplementResult> = async (job, app) =>
   return res;
 };
 
-export default handler;
+export default retryingGithubWorker(handler);

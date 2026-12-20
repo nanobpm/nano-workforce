@@ -22,6 +22,7 @@ import {
   signalRunUrls,
   signalTimeRange,
 } from "../../app/friction.ts";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 
 interface Out extends Record<string, unknown> {
   /** `filed` (the summary task follows) or `failed` (the sweep releases its lease and ends). */
@@ -56,7 +57,7 @@ const handler: AppJobHandler<Record<string, unknown>, Out> = async (job, app) =>
         evidenceLinks: (fps) => signalRunUrls(app.data, sweepKey, fps),
         occurredRange: (fps) => signalTimeRange(app.data, sweepKey, fps),
         issuesForSignals: (fps) => issuesCoveringSignals(app.data, config.repo, fps),
-        recordIssueSignals: (n, fps) => recordIssueSignals(app.data, config.repo, n, fps, () => new Date(), sweepKey),
+        recordIssueSignals: (n, fps, created) => recordIssueSignals(app.data, config.repo, n, fps, () => new Date(), created ? undefined : sweepKey),
         hasFix: (n) => fixFor(app.data, config.repo, n) !== null,
         sweepKey,
       },
@@ -85,4 +86,4 @@ const handler: AppJobHandler<Record<string, unknown>, Out> = async (job, app) =>
   };
 };
 
-export default handler;
+export default retryingGithubWorker(handler);

@@ -10,6 +10,7 @@
 //   • Copilot still reviewing    → `reviewExtend` (bounded) → re-arm the wait;
 //   • otherwise                  → escalate as before.
 import type { AppJobHandler } from "@nanobpm/urban";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { REVIEW_WAIT_MAX_EXTENSIONS, reviewTimeoutExtension } from "../../app/reviewWait.ts";
 import { defaultReviewTimeoutReads, type ReviewTimeoutReads, reconcileReviewTimeout } from "../../app/service.ts";
 import type { WorkerInputs, WorkerOutputs } from "../../nano-generated/worker-io.d.ts";
@@ -38,4 +39,4 @@ export function makeHandler(deps: { reads: () => ReviewTimeoutReads }): AppJobHa
   };
 }
 
-export default makeHandler({ reads: () => defaultReviewTimeoutReads(process.env.GITHUB_TOKEN ?? "") });
+export default retryingGithubWorker(makeHandler({ reads: () => defaultReviewTimeoutReads(process.env.GITHUB_TOKEN ?? "") }));
