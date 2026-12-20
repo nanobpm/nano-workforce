@@ -488,3 +488,44 @@ test("read model: projects `delivery_run_key` for a delivery subject (link to it
     assertEquals(rows[1].subject_url, "https://github.com/o/r/pull/1", "PR subjects keep linking via subject_url");
   });
 });
+
+test("readPriorAgentResult: reads the TASK's effective scope chain, never a process-wide search (#1638 review)", async () => {
+  const { readPriorAgentResult } = await import("./escalationSteward.ts");
+  const filters: Record<string, unknown>[] = [];
+  // A process-wide search would return a conflicting root, a retained task-local and a sibling result;
+  // only the userTaskKey-scoped (effective) read must be consulted.
+  const processWide = [
+    { name: "status", value: JSON.stringify("root-stale"), scopeKey: "PI" },
+    { name: "status", value: JSON.stringify("retained-task"), scopeKey: "EI-OLD" },
+    { name: "status", value: JSON.stringify("sibling"), scopeKey: "EI-SIB" },
+  ];
+  const engine = {
+    searchVariables: (f: { userTaskKey?: string; processInstanceKey?: string; name: string }) => {
+      filters.push(f);
+      if (f.userTaskKey === "UT-1") return Promise.resolve(f.name === "status" ? [{ name: "status", value: JSON.stringify("escalated") }] : []);
+      return Promise.resolve(processWide.filter((r) => r.name === f.name));
+    },
+  };
+  const out = await readPriorAgentResult(engine, "UT-1");
+  assertEquals(out, { status: "escalated", summary: null });
+  assert(filters.every((f) => f.userTaskKey === "UT-1" && !("processInstanceKey" in f)), "only the effective per-task read is used");
+  assertEquals(await readPriorAgentResult(engine, null), null);
+});
+
+test("readPriorAgentResult: a clipped (isTruncated) value is replaced by its full value before tail-capping (#1638 review)", async () => {
+  const { readPriorAgentResult } = await import("./escalationSteward.ts");
+  const full = JSON.stringify(`${"x".repeat(6000)} VERDICT: duplicate`);
+  const engine = {
+    searchVariables: (f: { userTaskKey: string; name: string }) =>
+      Promise.resolve(
+        f.name === "summary" ? [{ name: "summary", value: JSON.stringify("x".repeat(100)), variableKey: "VK-S", isTruncated: true }]
+        : f.name === "question" ? [{ name: "question", value: "\"clipped", variableKey: "VK-Q", isTruncated: true }]
+        : [{ name: "status", value: JSON.stringify("escalated") }],
+      ),
+  };
+  const out = await readPriorAgentResult(engine, "UT-1", (k) => Promise.resolve(k === "VK-S" ? full : undefined));
+  assert(out?.summary?.endsWith("VERDICT: duplicate") === true, "the full value's tail reaches the steward");
+  assertEquals(out?.question, undefined, "a clipped value whose full read fails stays unknown, never a preview");
+  const noFetch = await readPriorAgentResult(engine, "UT-1");
+  assertEquals(noFetch, { status: "escalated", summary: null }, "without a full fetch a preview is never decoded");
+});
