@@ -82,6 +82,8 @@ const ME = { filerLogin: async () => "nwf-bot" };
 test("parseMergeTreeConflicts reads the conflicted paths after the tree OID", () => {
   assertEquals(parseMergeTreeConflicts("abc123\0app/service.ts\0openapi.yaml\0app/service.ts\0\0"), ["app/service.ts", "openapi.yaml"]);
   assertEquals(parseMergeTreeConflicts("abc123\0"), []);
+  assertEquals(parseMergeTreeConflicts("abc123\0dist/a.js\0src/b.ts\0dist/a.js\0\0msg\0"), ["dist/a.js", "src/b.ts"]);
+  assertEquals(parseMergeTreeConflicts("abc\0gen/é.js\0a\nb.txt\0\0"), ["gen/é.js", "a\nb.txt"]);
   // -z output is verbatim: no C-quoting, no trimming of whitespace-bearing or non-ASCII paths.
   assertEquals(parseMergeTreeConflicts("abc123\0 a b\té.ts \0line\nbreak\0"), [" a b\té.ts ", "line\nbreak"]);
 });

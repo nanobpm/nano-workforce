@@ -192,25 +192,13 @@ export async function mergeTreeClean(
   // generated artefacts) is regenerated, not hand-merged — it is not a real collision. A path must
   // be ignored at BOTH heads, so the verdict is symmetric in (a, b): one side dropping an ignore rule
   // keeps the conflict real whichever PR is scanned first.
-  const paths = conflictedPaths(res.stdout);
+  const paths = parseMergeTreeConflicts(res.stdout);
   if (paths.length === 0) return false;
   for (const ref of [a, b]) {
     const ignored = await ignoredPaths(dir, ref, paths, t, signal);
     if (ignored === null || !paths.every((p) => ignored.has(p))) return false;
   }
   return true;
-}
-
-/** Pure: the conflicted paths from `git merge-tree --write-tree --name-only --no-messages -z` output —
- * NUL-delimited raw paths (never C-quoted): the tree OID, then one path per entry until an empty one. */
-export function conflictedPaths(stdout: string): string[] {
-  const lines = stdout.split("\0");
-  const out: string[] = [];
-  for (const line of lines.slice(1)) {
-    if (line === "") break;
-    if (!out.includes(line)) out.push(line);
-  }
-  return out;
 }
 
 /** Pure: every directory (repo-relative, "" for the root) whose .gitignore can affect `paths`. */
@@ -287,7 +275,8 @@ async function isBare(dir: string, timeoutMs: number, signal?: AbortSignal): Pro
 /** Pure: the conflicted paths from `git merge-tree -z --write-tree --name-only --no-messages` stdout.
  * NUL-delimited (issue #1498): the first field is the result tree OID; on a conflict (exit 1) every
  * following non-empty field is one conflicted path, verbatim (no C-quoting, no trimming — a path may
- * contain spaces, tabs, newlines or non-ASCII). An empty field ends the list. Deduplicated, order kept. */
+ * contain spaces, tabs, newlines or non-ASCII). An empty field ends the list. Deduplicated, order kept.
+ * The ONE parser of this output (issue #1542): the overlap check and the hot-spot probe both use it. */
 export function parseMergeTreeConflicts(stdout: string): string[] {
   const fields = stdout.split("\0").slice(1);
   const out: string[] = [];
