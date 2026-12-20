@@ -2,6 +2,7 @@
 // opened PR into the review-convergence loop from inside the epic. The decision lives in the
 // canonical, unit-tested `app/sliceConverge.ts`; this handler is the thin engine seam over `submitPr`.
 import type { AppJobHandler } from "@nanobpm/urban";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { submitPr } from "../../app/prSubmit.ts";
 import { MAX_ROUNDS } from "../../app/serviceConfig.ts";
 import { convergeSlice, submitPrAsSliceSubmit } from "../../app/sliceConverge.ts";
@@ -25,4 +26,4 @@ const handler: AppJobHandler<In, Record<string, never>> = async (job, app) => {
   return {};
 };
 
-export default handler;
+export default retryingGithubWorker(handler);

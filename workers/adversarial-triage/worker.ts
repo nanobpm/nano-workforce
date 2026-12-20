@@ -14,7 +14,7 @@
 import type { AppJobHandler, DataLayer } from "@nanobpm/urban";
 import { minorFindingsNote, triageAdversarialFindings } from "../../app/adversarialTriage.ts";
 import { enqueueViaComment } from "../../app/github.ts";
-import { classifyGithubError } from "../../app/githubTransient.ts";
+import { classifyGithubError, retryingGithubWorker } from "../../app/githubTransient.ts";
 import { parsePr } from "../../app/prParse.ts";
 import type { WorkerInputs, WorkerOutputs } from "../../nano-generated/worker-io.d.ts";
 
@@ -129,4 +129,4 @@ export function makeHandler(deps: { postNote: NotePoster; now?: () => Date }): A
 }
 
 const handler = makeHandler({ postNote: defaultPostNote });
-export default handler;
+export default retryingGithubWorker(handler);

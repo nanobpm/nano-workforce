@@ -19,6 +19,7 @@ import {
   skippedConvergeSources,
 } from "../../app/deliveryConnector.ts";
 import { deliveryGraphRuns } from "../../app/deliveryGraphRun.ts";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { type ParsedPr, parsePr } from "../../app/prParse.ts";
 import { isPrSettled } from "../../app/prProjection.ts";
 import { submitPr } from "../../app/prSubmit.ts";
@@ -252,4 +253,4 @@ const handler: AppJobHandler<In, ConnectorDispatchResult> = async (job, app) => 
   return result;
 };
 
-export default handler;
+export default retryingGithubWorker(handler);

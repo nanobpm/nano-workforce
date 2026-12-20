@@ -4,6 +4,7 @@
 // re-entering this task — feature.bpmn (a feature run, parked as status `waiting_lock`, run key
 // `featureKey`) and convergence-loop.bpmn (a PR run, run key `prKey`, issue #1316).
 import type { AppJobHandler } from "@nanobpm/urban";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { acquireRepoLock, grantCoveredPrRun, lockModeOf, lockRunKeyOf } from "../../app/repoLockStore.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
@@ -33,4 +34,4 @@ const handler: AppJobHandler<In> = async (job, app) => {
   return { lockGranted: granted };
 };
 
-export default handler;
+export default retryingGithubWorker(handler);

@@ -19,6 +19,7 @@
 import type { AppJobHandler, DataLayer, EngineClient } from "@nanobpm/urban";
 import { isBehindBaseUpdatePending } from "../../app/behindBaseRemedy.ts";
 import { classifyMergeability, classifyPrLiveness, fetchPrState, type GithubRequiredCheck, outstandingRequiredChecks, type PrState } from "../../app/github.ts";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { DEFAULT_CHECKS_PENDING_TIMEOUT } from "../../app/mergeableWait.ts";
 import { replayableSkewRoute, routedRow } from "../../app/mergeGroupSkew.ts";
 import { loadMergeProtocolChecked, type MergeProtocol, withGithubRequiredChecks } from "../../app/mergeProtocol.ts";
@@ -357,4 +358,4 @@ export function makeHandler(deps: StallProbeDeps): AppJobHandler<In, Out> {
 
 const handler: AppJobHandler<In, Out> = makeHandler(realDeps);
 
-export default handler;
+export default retryingGithubWorker(handler);

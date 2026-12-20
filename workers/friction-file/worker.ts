@@ -22,6 +22,7 @@ import {
   signalRunUrls,
   signalTimeRange,
 } from "../../app/friction.ts";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 
 interface Out extends Record<string, unknown> {
   /** `filed` (the summary task follows) or `failed` (the sweep releases its lease and ends). */
@@ -85,4 +86,4 @@ const handler: AppJobHandler<Record<string, unknown>, Out> = async (job, app) =>
   };
 };
 
-export default handler;
+export default retryingGithubWorker(handler);

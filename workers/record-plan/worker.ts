@@ -25,6 +25,7 @@
 import type { AppJobHandler } from "@nanobpm/urban";
 import { type CapabilityNeed, parseCapabilityNeeds } from "../../app/capabilityNeed.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { plans, planTaskDeps, planTaskNeeds, planTasks } from "../../app/plan.ts";
 import { computeWaves, WaveError, type WaveTask } from "../../app/waves.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
@@ -185,4 +186,4 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   return { currentWave: 0, waveCount, taskCount: tasks.length };
 };
 
-export default handler;
+export default retryingGithubWorker(handler);

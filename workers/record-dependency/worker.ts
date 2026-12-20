@@ -12,6 +12,7 @@
 // duplicates, and insert missing edges idempotently — a worker retry never double-inserts, and an
 // already-recorded edge is a no-op.
 import type { AppJobHandler } from "@nanobpm/urban";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { parsePr } from "../../app/prParse.ts";
 import { ensurePr, unionDependencies } from "../../app/prSubmit.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
@@ -106,4 +107,4 @@ const handler: AppJobHandler<In> = async (job, app) => {
   return {};
 };
 
-export default handler;
+export default retryingGithubWorker(handler);

@@ -28,6 +28,7 @@ import {
   promoteFirstPushDraft,
   updateBranchRef,
 } from "../../app/github.ts";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { processInstanceActive } from "../../app/instanceLiveness.ts";
 import { parsePr } from "../../app/prParse.ts";
 import { abandonClosedPr } from "../../app/prTermination.ts";
@@ -758,4 +759,4 @@ export function makeHandler(deps: {
 }
 
 const handler = makeHandler({ readHead: defaultReadHead });
-export default handler;
+export default retryingGithubWorker(handler);

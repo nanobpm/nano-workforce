@@ -14,6 +14,7 @@
 // and the poll pass can never drift. An unreadable PR reads as `waiting` (escalate — conservative).
 import type { AppJobHandler } from "@nanobpm/urban";
 import { fetchPrState } from "../../app/github.ts";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { type IssueComment, listIssueComments } from "../../app/issuePrLink.ts";
 import { classifyMergeGroupEviction, NO_ENTRY_EVICTED_OUTCOME, noEntryEvictionsExhausted, queuedVerdict, unexplainedQueueAbsence } from "../../app/mergeStage.ts";
 import { mergifyQueueState } from "../../app/mergifyEnqueue.ts";
@@ -159,4 +160,4 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   return out;
 };
 
-export default handler;
+export default retryingGithubWorker(handler);

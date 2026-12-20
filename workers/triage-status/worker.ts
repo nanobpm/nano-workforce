@@ -1,6 +1,7 @@
 // pr.triage-status — sets a terminal triage status (`stale` on the reply timeout, `failed` when an
 // agent's SLA elapses). The status is a literal ioMapping on the task (issue #1157).
 import type { AppJobHandler } from "@nanobpm/urban";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { setTriageStatus, triageJobOwner } from "../../app/triage.ts";
 
 // Entering `recording` (first take or a redo after rejection) resets the previous take's outputs in
@@ -20,4 +21,4 @@ const handler: AppJobHandler<Record<string, unknown>, { videoUrl?: null; videoSu
   return statusResetVars(status);
 };
 
-export default handler;
+export default retryingGithubWorker(handler);
