@@ -27,6 +27,7 @@ import {
   resolveAutoResolveEscalations,
 } from "./autoResolveEscalations.ts";
 import { blockedOnOf, deriveEffectiveSettings, type EffectiveSettings } from "./effectiveSettings.ts";
+import { withFeatureLaunchLock } from "./featureLaunchLock.ts";
 import { freezeFollowUpPolicyOntoPr, recordPriorRunPr } from "./followUpPolicy.ts";
 import { coalesceTitle, fetchIssueLabels, fetchIssueTitle } from "./github.ts";
 import { activeStatusesFor, derivedTrackingTable } from "./instanceTracking.ts";
@@ -811,19 +812,7 @@ export function featureTaskId(issueNumber: number): string {
  * other launches of that key: the next caller only reads AFTER the prior launch installed its
  * `process_key`, so it classifies `already-active`. This is the intake twin of `withPrSubmitLock`
  * (app/service.ts), which closes the same TOCTOU shape on the convergence-enrollment path (§C). */
-const featureLaunchChains = new Map<string, Promise<void>>();
-
-export function withFeatureLaunchLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
-  const prev = featureLaunchChains.get(key) ?? Promise.resolve();
-  // Chain after the previous holder SETTLES (fulfilled or rejected), so one failed launch never wedges the key.
-  const run = prev.then(fn, fn);
-  const tail = run.then(() => undefined, () => undefined);
-  featureLaunchChains.set(key, tail);
-  tail.then(() => {
-    if (featureLaunchChains.get(key) === tail) featureLaunchChains.delete(key);
-  });
-  return run;
-}
+export { withFeatureLaunchLock };
 
 export function startFeature(
   data: DataLayer,

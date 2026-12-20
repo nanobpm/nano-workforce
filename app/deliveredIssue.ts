@@ -431,6 +431,26 @@ export async function issueSettleSubjects(data: DataLayer): Promise<Map<string, 
 /** Sibling run statuses that can no longer act on an issue's scope (a merged sibling settles itself). */
 const SETTLE_DEAD_SIBLING_STATUSES = ["merged", "failed", "cancelled", "abandoned", "completed", "closed", "blocked", "skipped"] as const;
 
+/** Plan statuses that can no longer act on an issue (mirrors `PLAN_TERMINAL_STATUSES`, app/plan.ts). */
+const SETTLE_DEAD_PLAN_STATUSES = ["done", "failed", "abandoned"] as const;
+
+/** Is a non-terminal plan registered for `issueKey` (case-insensitive)? Reads the derived tracking VIEW
+ *  (so an out-of-band-terminated epic counts as `abandoned`); where the VIEW is not provisioned, falls back
+ *  to the base `plans` row. An unknown/NULL status fails closed (counts as live). */
+export async function activePlanOwnsIssue(data: DataLayer, issueKey: string): Promise<boolean> {
+  const db = data.open();
+  const dead = SETTLE_DEAD_PLAN_STATUSES.map(() => "?").join(", ");
+  const q = (table: string, col: string) =>
+    db.query<{ n: number }>(`SELECT COUNT(*) AS n FROM ${table} WHERE plan_key = ? COLLATE NOCASE AND COALESCE(${col}, '') NOT IN (${dead})`, [issueKey, ...SETTLE_DEAD_PLAN_STATUSES]);
+  let rows: { n: number }[];
+  try {
+    rows = await q("plans__tracking", "derived_status");
+  } catch {
+    rows = await q("plans", "status");
+  }
+  return (rows[0]?.n ?? 0) > 0;
+}
+
 /** Does the run incarnation `runProcessKey` still own `featureKey` (its current, merged incarnation)? A
  *  re-dispatched successor run owns the remaining scope, so a delayed classifier verdict must not close it. */
 export async function settleRunStillOwns(data: DataLayer, featureKey: string, runProcessKey: string, settleInstanceKey = "", settleClaim = ""): Promise<boolean> {
@@ -444,6 +464,10 @@ export async function settleRunStillOwns(data: DataLayer, featureKey: string, ru
     [featureKey, featureKey, ...SETTLE_DEAD_SIBLING_STATUSES],
   );
   if ((live?.n ?? 0) > 0) return false;
+  // An epic (plan) admitted for the same issue — any case variant — that is not terminal owns the remaining
+  // scope too: `startPlan` never touches the merged feature row, so the feature fence alone misses it. Plan
+  // admission holds the same per-issue launch lock as the settle's check→close, so it cannot slip in between.
+  if (await activePlanOwnsIssue(data, featureKey)) return false;
   if (!settleInstanceKey) return true;
   // The settle ledger row must still name THIS settle instance: a false-merge retraction releases the row,
   // and a genuine merge later re-claims it for a NEW instance — the superseded one then bows out instead

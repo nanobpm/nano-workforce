@@ -348,6 +348,13 @@ test("store: merged incarnations are listed once, claimed once, installed, relea
     assert.equal(await settleRunStillOwns(data, "o/r#1", "p1"), owns, `sibling ${status}`);
     db.prepare(`DELETE FROM feature_runs WHERE feature_key = 'O/R#1'`).run();
   }
+  // Review (#1527): an epic admitted for the same issue (any case variant) owns the remaining scope while it
+  // is not terminal — startPlan never touches the merged feature row, so the feature fence alone misses it.
+  for (const [status, owns] of [["planning", false], ["dispatched", false], ["done", true], ["failed", true], ["abandoned", true]] as const) {
+    db.prepare(`INSERT INTO plans (plan_key, repo, issue_number, issue_url, base_branch, status, created_at, updated_at) VALUES ('O/R#1', 'O/R', 1, 'u', 'main', ?, 't', 't')`).run(status);
+    assert.equal(await settleRunStillOwns(data, "o/r#1", "p1"), owns, `plan ${status}`);
+    db.prepare(`DELETE FROM plans WHERE plan_key = 'O/R#1'`).run();
+  }
   // A re-dispatched incarnation (new process_key) that merges again earns its own settle.
   db.prepare(`UPDATE feature_runs SET process_key = 'p1b' WHERE feature_key = 'o/r#1'`).run();
   assert.deepEqual(
