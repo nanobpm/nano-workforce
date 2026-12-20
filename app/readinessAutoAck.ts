@@ -121,7 +121,18 @@ export async function reconcileReadinessAutoAcks(
       await release(r.id);
       continue;
     }
-    if (!completed) {
+    if (completed) {
+      // Our row only proves the steward TRIED. A crash after the ledger insert can be followed by a
+      // human answering (e.g. `abandon`): any other actor's live completion row means the steward's
+      // acknowledge did not win — revert our stale row and release, never record it (review r4991017864).
+      const competing = completions.some((c) => c.id !== ours.id && c.reverted !== 1 && !(c.actor_kind === "agent" && c.actor_id === actorId));
+      if (competing) {
+        await taskCompletions(data).delete(ours.id);
+        await release(r.id);
+        log?.(`readiness auto-ack reconcile ${key}: another actor completed the task — steward attempt discarded`);
+        continue;
+      }
+    } else {
       // Positively OPEN: our ledger row was written but the engine completion never landed (a crash in
       // between). Re-drive it from the row; any read/command failure stays inconclusive.
       let open = false;
@@ -224,9 +235,22 @@ export async function autoAcknowledgeClearedReadiness(
         { kind: "agent", id: `${STEWARD_AGENT_ID_PREFIX}${stewardInstanceKey}` },
       );
     } catch (err) {
-      // Release the claim so a later tick can retry; the task stays open.
-      await deps.data.open().exec(`DELETE FROM "escalation_auto_resolutions" WHERE "user_task_key" = ? AND "outcome" = 'claimed'`, [key]);
-      deps.log?.(`readiness auto-ack ${key}: completion failed: ${err}`);
+      // The failure is AMBIGUOUS: the engine may have applied the completion and only the response was
+      // lost (review r4991017893). `completeUserTaskAttributed` rolled its attribution row back, so
+      // restore it and KEEP the claim + persisted intent: the next tick's reconcile reads the engine and
+      // finalises (COMPLETED, no competing actor), re-drives (still OPEN) or releases (CANCELED).
+      // Should restoring the row fail, reconcile finds no ledger row and releases the claim.
+      try {
+        await taskCompletions(deps.data).insert({
+          user_task_key: key, process_instance_key: row.process_key ?? null, element_id: row.element_id, actor_kind: "agent",
+          actor_id: `${STEWARD_AGENT_ID_PREFIX}${stewardInstanceKey}`, variables_json: JSON.stringify(variables), reversible: 1,
+          auto_applied: 0, source_adjudication_id: null, reverted: 0, reverted_by: null, reverted_note: null, reverted_at: null,
+          created_at: new Date().toISOString(),
+        });
+      } catch (restoreErr) {
+        deps.log?.(`readiness auto-ack ${key}: could not restore the attribution row: ${restoreErr}`);
+      }
+      deps.log?.(`readiness auto-ack ${key}: completion failed (outcome ambiguous, reconciled next tick): ${err}`);
       out.push({ userTaskKey: key, outcome: "fenced", detail: `completion failed: ${err}` });
       continue;
     }
