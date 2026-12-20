@@ -44,6 +44,7 @@ import {
 } from "../../app/escalationSteward.ts";
 import { captureFrictionFromJob, frictionGithub } from "../../app/friction.ts";
 import { fetchLatestCopilotReview } from "../../app/github.ts";
+import { classifyGithubError, describeGithubFailure } from "../../app/githubTransient.ts";
 import { assessmentHeadFromQuestion } from "../../app/humanAssessment.ts";
 import { parsePr } from "../../app/prParse.ts";
 import { PR_WAIT_ANSWER_ELEMENT } from "../../app/userTasks.ts";
@@ -377,13 +378,20 @@ export function createRecordHandler(deps: StewardRecordDeps = defaultStewardReco
         if (priorRow !== undefined && !landed && !priorCanceled && !priorOpen) {
           throw new Error(`escalation-steward record: lifecycle of ${key} is unresolved (projection lag: neither COMPLETED, CANCELED nor open) — keeping its ledger row and retrying`);
         }
-        const fullReview = landed ? "" : headReviewBody(await deps.fetchLatestReview(pr.repo, pr.number).catch(() => null), head);
+        let reviewReadFailure = "";
+        const fullReview = landed ? "" : headReviewBody(
+              await deps.fetchLatestReview(pr.repo, pr.number).catch((err: unknown) => {
+                reviewReadFailure = describeGithubFailure(classifyGithubError(err));
+                return null;
+              }),
+              head,
+            );
         // A positively CANCELED task is never replayed, so it needs no verified review: let it abstain
         // and drop its stale row instead of retrying forever (review r4987204946).
         if (fullReview === null && priorRow !== undefined && !priorCanceled) {
           // Unverifiable review with an unconfirmed prior row: retain the row and retry the job rather
           // than abstain (which would strand the row) or replay it unscreened.
-          throw new Error(`escalation-steward record: cannot verify the full review for ${pr.repo}#${pr.number} before replaying the prior completion of ${key} — retrying`);
+          throw new Error(`escalation-steward record: cannot verify the full review for ${pr.repo}#${pr.number} before replaying the prior completion of ${key}${reviewReadFailure ? ` (${reviewReadFailure})` : ""} — retrying`);
         }
         if (fullReview === null) {
           outcome = "abstained";
