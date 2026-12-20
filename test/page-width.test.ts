@@ -27,7 +27,7 @@ test("full-screen workspaces (board, cockpit) take the full width and keep fill"
 
 test("every Velocity panel is content-sized (no inner scrollbar / clipping)", () => {
   const views = appViews("velocity");
-  assertEquals(views.length, 5);
+  assertEquals(views.length, 6);
   for (const v of views) {
     assertEquals(v.props.height, "content", v.id);
     assert(!("fill" in v.props), `${v.id} must not combine fill with height:content`);

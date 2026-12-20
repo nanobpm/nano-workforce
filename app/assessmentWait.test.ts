@@ -7,7 +7,7 @@ import { after, test } from "node:test";
 import { assert } from "#test-assert";
 import { readFileSync } from "node:fs";
 import { assertThatInstance, byProcessId, createWasmEngineClient, type WasmEngineClient } from "@nanobpm/urban-testkit";
-import { assessmentTrigger } from "./service.ts";
+import { assessmentTrigger } from "./reviewStage.ts";
 import { stewardAssessmentMarker } from "./humanAssessment.ts";
 import { afterAssessmentRelease, endAssessmentWait, isSameAssessmentWait } from "./closerLook.ts";
 

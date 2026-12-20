@@ -14,6 +14,7 @@ import { parseReviewHead } from "./reviewWait.ts";
 import {
   type AssessorGithub,
   applyAssessment,
+  assessorAcceptComment,
   assessorGateStep,
   CLOSER_LOOK_SEND_BACK_CAP,
   countSendBacks,
@@ -327,4 +328,25 @@ test("sandbox escape / host command execution is a security concern for accept a
     const sb = normaliseAssessment({ decision: "send-back", category: "correctness", instruction: `fix: ${v}` });
     assertEquals(decideOutcome(sb, 0), { action: "escalate", why: "security" }, v);
   }
+});
+
+test("accept: an unfinished accept row (follow-up or comment not yet done) is never honoured as a grant (#1524)", async () => {
+  await withData(async (data) => {
+    const raw = { decision: "accept", category: "performance", reason: "Bounded cost." } as const;
+    const body = assessorAcceptComment({ prKey: PR, head: HEAD, reason: "ok", followUpUrl: "https://github.com/o/r/issues/1" });
+    const opComment = [{ id: 1, login: "op", association: "OWNER", body, createdAt: "2026-01-01T00:00:00Z" }];
+    // Filing the follow-up fails: the pending accept row must not grant.
+    const failIssue = { ...fakeGithub().gh, createIssue: async () => Promise.reject(new Error("boom")) };
+    await rejects(applyAssessment(data, failIssue, ctx(HEAD, raw)));
+    assertEquals(readAssessment(data, PR, HEAD)?.decision, "accept");
+    assertEquals(assessmentAcceptor(opComment, HEAD, await loadStewardGrants(data, PR)), null);
+    // Follow-up filed but the acceptance comment fails: still no grant.
+    const failComment = { ...fakeGithub().gh, comment: async () => Promise.reject(new Error("boom")) };
+    await rejects(applyAssessment(data, failComment, ctx(HEAD, raw)));
+    assert(readAssessment(data, PR, HEAD)?.followUpUrl);
+    assertEquals(assessmentAcceptor(opComment, HEAD, await loadStewardGrants(data, PR)), null);
+    // Completed: the grant is issued.
+    await applyAssessment(data, fakeGithub().gh, ctx(HEAD, raw));
+    assertEquals(assessmentAcceptor(opComment, HEAD, await loadStewardGrants(data, PR)), "op");
+  });
 });

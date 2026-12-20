@@ -10,7 +10,7 @@
 import { listEnvelope, withProcessInstanceKey } from "../app/apiShape.ts";
 import { type ParkedFeature, readParkedPrerequisites } from "../app/featurePrerequisite.ts";
 import { applyStatusFilter, parseStatusFilter, repoOfKey, type StatusFilter } from "../app/listFilters.ts";
-import { activeDeliveries, activePrs } from "../app/service.ts";
+import { activeDeliveries, activePrs } from "../app/prProjection.ts";
 import { buildVersionInfo, envVar } from "../app/version.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
 

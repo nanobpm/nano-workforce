@@ -15,7 +15,7 @@ import { memStatusCas } from "../test/memStatusCas.ts";
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { fetchMergeQueueMembership } from "./github.ts";
 import { _clearMergeProtocolCache } from "./mergeProtocol.ts";
-import { MAX_NO_ENTRY_EVICTIONS, NO_ENTRY_EVICTED_OUTCOME, pollMerges, QUEUED_WITHOUT_ENTRY_WINDOW_MS } from "./service.ts";
+import { MAX_NO_ENTRY_EVICTIONS, NO_ENTRY_EVICTED_OUTCOME, pollMerges, QUEUED_WITHOUT_ENTRY_WINDOW_MS } from "./mergeStage.ts";
 
 function memData(): { data: DataLayer; stores: Record<string, any[]> } {
   const stores: Record<string, any[]> = {};

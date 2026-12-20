@@ -10,7 +10,7 @@
 import { after, test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import type { AppApi } from "@nanobpm/urban";
-import { engineOpenEscalationKeys, escalationEnrichmentTimeout } from "../app/service.ts";
+import { engineOpenEscalationKeys, escalationEnrichmentTimeout } from "../app/escalationPasses.ts";
 import { noopLog } from "../test/log.ts";
 import completeHandler from "./completeUserTask.ts";
 import listHandler from "./listEscalations.ts";

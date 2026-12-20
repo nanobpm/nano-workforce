@@ -17,7 +17,11 @@ import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import { withTrackingViews } from "../test/trackingViews.ts";
 import { findActivePlansByBase, startPlan } from "./plan.ts";
-import { activePrs, mergeLaneDecisionForPr, pollIncidentsImpl, pollWaveGatesImpl, submitPr } from "./service.ts";
+import { pollIncidentsImpl } from "./activationPasses.ts";
+import { pollWaveGatesImpl } from "./gatePasses.ts";
+import { mergeLaneDecisionForPr } from "./mergeStage.ts";
+import { activePrs } from "./prProjection.ts";
+import { submitPr } from "./prSubmit.ts";
 
 function memTable(rows: any[], key: string) {
   return {

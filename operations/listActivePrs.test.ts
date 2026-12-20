@@ -653,7 +653,7 @@ test("issue #947: a legacy row whose engine read fails degrades to the default, 
 
 // ── PR #950 review: the legacy fallback is BOUNDED and SELF-HEALING ───────────────────────────────
 test("PR #950 review: truncated pages bound legacy per-instance probes, regardless of legacy row count", async () => {
-  const { MAX_PROBED_LEGACY_INSTANCES } = await import("../app/service.ts");
+  const { MAX_PROBED_LEGACY_INSTANCES } = await import("../app/prProjection.ts");
   const N = 20; // an upgraded install: every row unstamped
   const rows = Array.from({ length: N }, (_, i) => prRow936(i + 1));
   // Every engine-wide page is truncated to nothing, so every legacy instance would need probes.
@@ -723,7 +723,7 @@ test("PR #950 review: hydration never overwrites a concurrently stamped approval
 });
 
 test("PR #950 review: the bounded probe window rotates so unhydratable leading rows cannot starve later rows", async () => {
-  const { MAX_PROBED_LEGACY_INSTANCES } = await import("../app/service.ts");
+  const { MAX_PROBED_LEGACY_INSTANCES } = await import("../app/prProjection.ts");
   const N = MAX_PROBED_LEGACY_INSTANCES * 3;
   const rows = Array.from({ length: N }, (_, i) => prRow936(i + 1));
   const probed = new Set<string>();

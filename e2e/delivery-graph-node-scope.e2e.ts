@@ -20,7 +20,7 @@ import { type TestApp } from "@nanobpm/urban-testkit";
 import { bootPreMigrated } from "#test-boot";
 import { runDeliveryGraph } from "../app/deliveryRunner.ts";
 import { deliveryGraphRuns } from "../app/deliveryGraphRun.ts";
-import { pollUserTasks } from "../app/service.ts";
+import { pollUserTasks } from "../app/escalationPasses.ts";
 import { userTasks } from "../app/userTasks.ts";
 import type { DeliveryGraph } from "../nano-generated/api-io.d.ts";
 

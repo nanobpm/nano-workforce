@@ -24,7 +24,7 @@ import { bootPreMigrated } from "#test-boot";
 // sweep lands) is not cut short by the 2h default.
 process.env.NANO_PR_AGENT_SLA_TIMEOUT = "PT48H";
 const { FRICTION_PROCESS_ID, FRICTION_SUMMARY_ELEMENT, frictionSweeps, leaseHolder, normaliseMessage, parseFingerprintMarker } = await import("../app/friction.ts");
-const { pollUserTasks } = await import("../app/service.ts");
+const { pollUserTasks } = await import("../app/escalationPasses.ts");
 const { userTasks } = await import("../app/userTasks.ts");
 
 const APP_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");

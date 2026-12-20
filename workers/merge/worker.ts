@@ -74,6 +74,9 @@ function parseCommentId(detail: string | null): number | null {
   return m ? Number(m[1]) : null;
 }
 
+import { firstPendingDependency, withDependencyLock } from "../../app/overlapOrdering.ts";
+import { ensurePr } from "../../app/prSubmit.ts";
+import { abandonClosedPr } from "../../app/prTermination.ts";
 import {
   headCiGreen,
   rebaseReviewDecision,
@@ -81,14 +84,7 @@ import {
   reviewVerdictClean,
 } from "../../app/rebaseReviewCarry.ts";
 import { isReviewMissingOrStale, parseReviewHead, REVIEW_WAIT_ENDED_OUTCOME, reviewHeadToken } from "../../app/reviewWait.ts";
-import {
-  abandonClosedPr,
-  ensurePr,
-  firstPendingDependency,
-  MERGE_ADMIN,
-  MERGE_METHOD,
-  withDependencyLock,
-} from "../../app/service.ts";
+import { MERGE_ADMIN, MERGE_METHOD } from "../../app/serviceConfig.ts";
 import { PR_WAIT_MERGE_ANSWER_ELEMENT } from "../../app/userTasks.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
