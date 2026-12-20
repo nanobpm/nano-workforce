@@ -298,25 +298,23 @@ async function claimIssueUnlocked(
     if (ref) await ref.ledger.mark(ref.runKey, repo, issueNumber, "released");
     return { outcome: "unknown", holders: [], claimedByUs: false };
   };
-  if (!(await io.addAssignee(repo, issueNumber, self))) {
-    const check = await io.assignees(repo, issueNumber);
-    if (check !== null && !check.some((a) => a.toLowerCase() === me)) return await notApplied();
-    return { outcome: "unknown", holders: [], claimedByUs: prior || !!ref };
-  }
+  const posted = await io.addAssignee(repo, issueNumber, self);
   const before = new Set(assignees.map((a) => a.toLowerCase()));
   const after = await io.assignees(repo, issueNumber);
   // An unreadable verification must never certify the claim (PR #1669 review): leave the ledger
-  // `claiming` so a replay re-verifies, and report `unknown`.
-  if (after === null) return { outcome: "unknown", holders: [], claimedByUs: true };
+  // `claiming` so a replay re-verifies, and report `unknown` (fail-open: ambiguous ownership kept).
+  if (after === null) return { outcome: "unknown", holders: [], claimedByUs: posted ? true : prior || !!ref };
+  // A readable list without our login confirms the write did not apply — whatever the POST reported.
+  if (!after.some((a) => a.toLowerCase() === me)) return await notApplied();
+  // Every readable confirming list showing our login runs the contender check — including one after a
+  // POST whose acknowledgement was lost (PR #1669 review): the write landed, so a new competing
+  // assignee must still make us withdraw rather than proceed alongside it.
   const contenders = after.filter((a) => a.toLowerCase() !== me && !before.has(a.toLowerCase()));
   if (contenders.length > 0) {
     const removed = await io.removeAssignee(repo, issueNumber, self);
     if (ref) await ref.ledger.mark(ref.runKey, repo, issueNumber, removed ? "released" : "release_pending");
     return { outcome: "held", holders: contenders, claimedByUs: !removed };
   }
-  // Never certify an assignment the verification read does not show (PR #1669 review): a readable list
-  // without our login confirms the write was silently ignored, so we own nothing.
-  if (!after.some((a) => a.toLowerCase() === me)) return await notApplied();
   if (ref) await ref.ledger.mark(ref.runKey, repo, issueNumber, "held", ref.instance);
   return { outcome: "claimed", holders: [], claimedByUs: true };
 }

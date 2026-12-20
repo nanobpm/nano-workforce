@@ -210,6 +210,34 @@ test("claimIssue: a POST GitHub confirms did not apply clears ownership (PR #166
   assert.deepEqual(io.list, ["nwf"]);
 });
 
+test("claimIssue: a POST whose ack is lost still runs the contender check and withdraws (PR #1669 review)", async () => {
+  const io = fakeIo([]);
+  const add = io.addAssignee.bind(io);
+  io.addAssignee = async (r, n, login) => {
+    await add(r, n, login); // the write lands…
+    io.list.push("other"); // …a competing claimant lands alongside it…
+    return false; // …but our acknowledgement is lost
+  };
+  const ledger = memLedger();
+  const r = await claimIssue(io, "o/r", 1, { ref: { ledger, runKey: "f1" } });
+  assert.deepEqual(r, { outcome: "held", holders: ["other"], claimedByUs: false });
+  assert.deepEqual(io.list, ["other"]);
+  assert.equal(ledger.rows.get("f1|o/r|1"), "released");
+});
+
+test("claimIssue: a POST whose ack is lost but whose write landed uncontested is certified (PR #1669 review)", async () => {
+  const io = fakeIo([]);
+  const add = io.addAssignee.bind(io);
+  io.addAssignee = async (r, n, login) => {
+    await add(r, n, login);
+    return false;
+  };
+  const ledger = memLedger();
+  const r = await claimIssue(io, "o/r", 1, { ref: { ledger, runKey: "f1" } });
+  assert.deepEqual(r, { outcome: "claimed", holders: [], claimedByUs: true });
+  assert.equal(ledger.rows.get("f1|o/r|1"), "held");
+});
+
 test("claimIssue: a wait recheck never re-owns a durably released row via sticky claimedByUs (PR #1669 review)", async () => {
   const ledger = memLedger();
   await ledger.mark("f1", "o/r", 1, "released");
