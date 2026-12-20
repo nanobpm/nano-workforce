@@ -611,9 +611,11 @@ async function makeUnderTest(deps: {
   readComments?: (repo: string, n: number) => Promise<any[] | null>;
   autoAccept?: any;
   carry?: any;
+  resolveThread?: (id: string) => Promise<boolean | null>;
 }) {
   const { makeHandler } = await import("../workers/converge-gate/worker.ts");
   return makeHandler({
+    resolveThread: deps.resolveThread,
     autoAccept: deps.autoAccept,
     carry: deps.carry,
     readComments: deps.readComments,
@@ -644,6 +646,38 @@ test("converge-gate: an unresolved thread blocks convergence", async () => {
   assertEquals(out.convergeBlocked, true);
   assertStringIncludes(out.convergeBlockReason ?? "", "unresolved review thread");
   assertEquals(out.convergeAckOnly, false);
+});
+
+test("converge-gate (#1629): a thread the loop already dispositioned is resolved, not blocking", async () => {
+  const resolved: string[] = [];
+  const handler = await makeUnderTest({
+    readThreads: async () => [
+      { id: "T1", isResolved: false, path: "a.ts", bodies: ["please fix", "Fixed.\n\n<!-- nano-agent -->"] },
+    ],
+    readReviewBody: async () => "",
+    resolveThread: async (id) => {
+      resolved.push(id);
+      return true;
+    },
+  });
+  const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
+  assertEquals(resolved, ["T1"]);
+  assertEquals(out.convergeBlocked, false);
+});
+
+test("converge-gate (#1629): a thread with no recorded disposition stays open and blocks", async () => {
+  const resolved: string[] = [];
+  const handler = await makeUnderTest({
+    readThreads: async () => [{ id: "T1", isResolved: false, path: "a.ts", bodies: ["please fix"] }],
+    readReviewBody: async () => "",
+    resolveThread: async (id) => {
+      resolved.push(id);
+      return true;
+    },
+  });
+  const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
+  assertEquals(resolved, []);
+  assertEquals(out.convergeBlocked, true);
 });
 
 test("converge-gate: an unacknowledged suppressed advisory blocks convergence", async () => {

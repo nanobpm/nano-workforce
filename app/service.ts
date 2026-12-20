@@ -54,6 +54,7 @@ import {
   conformanceEscalationQuestion,
 } from "./conformance.ts";
 import { envContract, readEnv, readEnvOr } from "./contracts.ts";
+import { resolveConvergedPrThreads } from "./convergedThreads.ts";
 import { makeDefaultReadHead } from "./currentHead.ts";
 import { isUniqueConstraintFence } from "./dbFence.ts";
 import { deriveDelivery, EPIC_LIVE_STATUSES, TERMINAL_STATUSES } from "./delivery.ts";
@@ -5987,6 +5988,11 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
         continue; // GitHub still computing / checks pending
       }
       if (verdict === "review-threads") {
+        // Issue #1629: resolve the threads the loop already dispositioned (agent reply, nothing since)
+        // before handing back. If that clears every open thread, re-poll next pass instead of
+        // re-entering convergence; threads with no recorded disposition still hand off below.
+        const healed = await resolveConvergedPrThreads(repo, number, token).catch(() => null);
+        if (healed !== null && healed.resolved > 0 && healed.remaining === 0) continue;
         // BLOCKED by unresolved review threads with every check green (issue #921): the threads are
         // findings from the reviewer this loop converges with, so route them back into convergence
         // rather than escalating to a human. Requesting another Copilot review alone does NOT

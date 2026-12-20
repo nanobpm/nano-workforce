@@ -65,6 +65,7 @@ import {
 import { type CloserLookStore, dbCloserLookStore, endAssessmentWait, nextCloserLookStep, replayCloserLook } from "../../app/closerLook.ts";
 import { assessorGateStep, readAssessment } from "../../app/closerLookAssessor.ts";
 import { loadStewardGrants } from "../../app/closerLookSteward.ts";
+import { resolveConvergedThreads, type ThreadResolver } from "../../app/convergedThreads.ts";
 import { type ConvergeGateResult, evaluateConvergeGate } from "../../app/convergeGate.ts";
 import { scheduleConvergeShadow } from "../../app/convergeShadow.ts";
 import { TERMINAL_STATUSES } from "../../app/delivery.ts";
@@ -85,6 +86,7 @@ import {
   type ReviewThread,
   reconcileReviewOpenFindings,
   requiredChecksVerdict,
+  resolveReviewThread,
   reviewVerdictExcerpt,
 } from "../../app/github.ts";
 import {
@@ -215,6 +217,9 @@ export function makeHandler(deps: {
   readThreads: ThreadsReader;
   readReview: ReviewReader;
   readHeadSha?: HeadReader;
+  /** Issue #1629: resolve a thread the loop already dispositioned (agent reply, nothing since).
+   * Omitted ⇒ no auto-resolve (unit fixtures); the bound default handler wires the real mutation. */
+  resolveThread?: ThreadResolver;
   /** Omitted ⇒ no operator-feedback read (unit fixtures); the bound default handler wires the real one. */
   readOperatorFeedback?: OperatorFeedbackReader;
   /** PR conversation comments (issue #1037: the `nano-assessment: accept <sha>` marker). */
@@ -323,7 +328,9 @@ export function makeHandler(deps: {
     let result: ConvergeGateResult;
     let operatorFeedbackBrief = "";
     try {
-      const threadsRead = await deps.readThreads(ghRepo, ghNumber);
+      const rawThreads = await deps.readThreads(ghRepo, ghNumber);
+      const threadsRead =
+        rawThreads !== null && deps.resolveThread ? (await resolveConvergedThreads(rawThreads, deps.resolveThread)).threads : rawThreads;
       // A null threads read is an unverifiable gate — fail closed. (An empty ARRAY is a verified
       // "no threads" and is fine.) An unverifiable block is NOT ack-only: it needs a human to
       // confirm GitHub state, so it must not enter the bounded agent auto-ack path (#796).
@@ -955,6 +962,7 @@ const handler = makeHandler({
     if (row.status === "waiting_review") await prs.update(prKey, { status: "converging", updated_at: new Date().toISOString() });
   },
   readThreads: defaultReadThreads,
+  resolveThread: (id) => resolveReviewThread(id, process.env.GITHUB_TOKEN ?? ""),
   readReview: defaultReadReview,
   readHeadSha: defaultReadHead,
   readOperatorFeedback: defaultReadOperatorFeedback,

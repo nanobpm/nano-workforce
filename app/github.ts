@@ -335,6 +335,9 @@ export async function fetchPrReviews(
 
 /** One PR review thread, narrowed to what the convergence gate needs. */
 export interface ReviewThread {
+  /** The thread's GraphQL node id (issue #1629: needed to `resolveReviewThread`). Optional — absent on
+   * fixtures/reads that don't carry it, which makes the thread un-resolvable by the app (left as-is). */
+  id?: string;
   isResolved: boolean;
   path: string | null;
   bodies: string[];
@@ -864,6 +867,7 @@ export interface ReviewThreadsResponse {
         reviewThreads?: {
           pageInfo?: { hasNextPage?: boolean; endCursor?: string | null };
           nodes?: {
+            id?: string | null;
             isResolved?: boolean;
             path?: string | null;
             comments?: { pageInfo?: { hasNextPage?: boolean } | null; nodes?: { databaseId?: number | null; fullDatabaseId?: string | number | null; body?: string; authorAssociation?: string | null; author?: { login?: string | null } | null }[] };
@@ -899,6 +903,7 @@ export function parseReviewThreadsPage(payload: ReviewThreadsResponse): ReviewTh
       const comments = t.comments?.nodes ?? [];
       const root = comments[0];
       return {
+        ...(typeof t.id === "string" && t.id !== "" ? { id: t.id } : {}),
         isResolved: !!t.isResolved,
         path: t.path ?? null,
         bodies: comments.map((c) => c.body ?? ""),
@@ -935,7 +940,7 @@ export async function fetchReviewThreads(
   const [owner, name] = repo.split("/");
   const query = withRateLimitCost(
     "query($o:String!,$r:String!,$n:Int!,$after:String){repository(owner:$o,name:$r){pullRequest(number:$n){" +
-      "reviewThreads(first:100,after:$after){pageInfo{hasNextPage endCursor}nodes{isResolved path comments(first:100){pageInfo{hasNextPage}nodes{fullDatabaseId databaseId body authorAssociation author{login}}}}}}}}",
+      "reviewThreads(first:100,after:$after){pageInfo{hasNextPage endCursor}nodes{id isResolved path comments(first:100){pageInfo{hasNextPage}nodes{fullDatabaseId databaseId body authorAssociation author{login}}}}}}}}",
   );
   const mode = githubTransport();
   const useGh = mode === "gh" || (mode === "auto" && (await isGhAvailable()));
@@ -1908,6 +1913,24 @@ export async function cancelPendingAutoMerge(
   }
   const after = await readNativeMergeArm(call, repo, number);
   return after !== undefined && !after.armed;
+}
+
+/** Resolve ONE review thread by its GraphQL node id (`resolveReviewThread`, issue #1629). `true` when
+ * GitHub confirms the thread resolved, `false` on a refused/errored mutation, `null` with no usable
+ * transport. Never throws. */
+export async function resolveReviewThread(threadId: string, token: string, timeoutMs = 15_000): Promise<boolean | null> {
+  const call = await strictGraphql(token, timeoutMs);
+  if (call === null) return null;
+  try {
+    const res = await call("mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{isResolved}}}", { id: threadId });
+    const thread =
+      isRecord(res) && isRecord(res.data) && isRecord(res.data.resolveReviewThread) && isRecord(res.data.resolveReviewThread.thread)
+        ? res.data.resolveReviewThread.thread
+        : null;
+    return thread !== null && thread.isResolved === true;
+  } catch {
+    return false;
+  }
 }
 
 type StrictGraphql = (query: string, vars: Record<string, string | number>) => Promise<unknown>;
