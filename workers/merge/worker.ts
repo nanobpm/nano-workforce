@@ -1039,9 +1039,6 @@ export function makeHandler(deps: {
           } else {
             // Issue #1239: retry transient post failures (bounded, backoff honouring retry-after), never
             // re-posting one that actually landed, and keep the failure reason for the audit/escalation.
-            // PR #1744 review: the enclosing post-phase timer can win while a draft re-read is still in
-            // flight; that timeout must still surface as a draft READ FAILURE, never a generic retry.
-            let draftReadInFlight = false;
             const postOutcome = await postEnqueueCommentWithRetry({
               post: () => enqueueViaComment(repo, prNumber, token, comment, phaseCappedTimeoutMs(lockIoMs, postPhaseDeadline - clock())),
               // Bounded like the preliminary lookup: an overrunning scan is an UNREADABLE lookup (null →
@@ -1061,9 +1058,7 @@ export function makeHandler(deps: {
               // A retry can come minutes later: re-check the head before each one so a push during the
               // backoff never gets a queue command for an unreviewed head.
               beforeRetry: async () => {
-                draftReadInFlight = true;
                 const hold = await remoteHold(postPhaseDeadline, clock);
-                draftReadInFlight = false;
                 if (hold !== null) return hold;
                 const h = await boundedRead((signal) => readHeadSha(repo, prNumber, undefined, { signal, throwOnError: true }), phaseCappedTimeoutMs(lockIoMs, postPhaseDeadline - clock()));
                 if (h === null) return "head could not be re-read before retrying the enqueue command";
@@ -1072,9 +1067,6 @@ export function makeHandler(deps: {
               },
               ...deps.enqueueRetry,
             });
-            // PR #1744 review: sample the in-flight flag BEFORE any further await — a later ledger write
-            // lets the draft read's own deadline fire and clear it, misreporting the abort as a retry.
-            const draftReadWasInFlight = draftReadInFlight;
             const posted = postOutcome.ok ? { id: postOutcome.id, at: postOutcome.postedAt } : null;
             const ok = posted !== null;
             if (!postOutcome.ok) {
@@ -1117,9 +1109,10 @@ export function makeHandler(deps: {
                   detail: `not retried: ${postOutcome.reason} ${reviewHeadToken(verifiedHead ?? "")}`,
                 })
                 .catch(() => undefined);
-              const abortReason = draftReadWasInFlight
-                ? `${READ_FAILURE_PREFIX} draft state could not be re-read before retrying the enqueue command (${postOutcome.reason}) — this is a GitHub read failure, not an operator hold`
-                : postOutcome.reason;
+              // remoteHold's draft retry is bounded by postPhaseDeadline (its timer is armed after, and
+              // never longer than, the enclosing one), so a stalled draft read surfaces as its own
+              // READ_FAILURE veto rather than as the enclosing phase's timeout.
+              const abortReason = postOutcome.reason;
               if (abortReason.startsWith(READ_FAILURE_PREFIX)) {
                 // An exhausted draft re-read (issue #1743) is a GitHub read failure the bounded retry
                 // already gave up on: escalate it with its cause instead of looping as retryable.
