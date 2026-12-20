@@ -198,18 +198,30 @@ export async function endAssessmentWaitRow(
       [prKey, ...fp],
     );
     if (Number(rows[0] ? Reflect.get(rows[0], "held") : 0) !== 1) return false;
-    // The exit ADVANCES the shared generation to this job (#1593 review) in the same write: a
-    // concurrent duplicate delivery of THIS job that later tries to park K2 then meets its own stamp
-    // with no park in force, so the STAMP_FENCE_SQL replay arm fences it out instead of arming a
-    // wait for a job that already completed through this non-park exit.
-    await q.exec(
-      `UPDATE "pull_requests" SET "status" = CASE WHEN "status" = 'waiting_review' THEN 'converging' ELSE "status" END,
-         "last_progress_job_key" = COALESCE(?, "last_progress_job_key"), "updated_at" = ?
-       WHERE ${fence} AND ("status" = 'waiting_review' OR ? IS NOT NULL)`,
-      [jk, now, ...fp, jk],
-    );
+    // The ENTRY exit never advances the generation (#1593 review): the same handler may still re-park
+    // (an assessment-timer recheck on an unaccepted head), and stamping here would make STAMP_FENCE_SQL
+    // fence out that re-park. A non-park outcome advances it at the END via {@link advanceGeneration}.
+    await q.exec(`UPDATE "pull_requests" SET "status" = 'converging', "updated_at" = ? WHERE ${fence} AND "status" = 'waiting_review'`, [now, ...fp]);
     if (waitKey !== undefined) await q.exec(`DELETE FROM "readiness_waits" WHERE "pr_key" = ? AND "wait_key" = ?`, [prKey, waitKey]);
     if (also) await also(q);
     return true;
+  });
+}
+
+/** Advance the shared generation to `jobKey` once a gate job has COMPLETED through a non-park outcome
+ * (#1593 review), owner-fenced and only when strictly NEWER than the row's stamp. A concurrent duplicate
+ * delivery of the same job that later tries to park then meets its own stamp with no park in force, so
+ * the {@link STAMP_FENCE_SQL} replay arm fences it out. Run AFTER the outcome is known — never at the
+ * entry exit, where the same handler may still legitimately re-park. Returns whether it stamped. */
+export async function advanceGeneration(data: DataLayer, prKey: string, owner: string | null, jobKey: string): Promise<boolean> {
+  return serialTx(data.open(), async (q) => {
+    const res = await q.exec(
+      `UPDATE "pull_requests" SET "last_progress_job_key" = ?, "updated_at" = ?
+       WHERE "pr_key" = ? AND (? IS NULL OR "process_key" IS NULL OR CAST("process_key" AS TEXT) = ?)
+         AND ("last_progress_job_key" IS NULL OR length("last_progress_job_key") < length(?)
+           OR (length("last_progress_job_key") = length(?) AND "last_progress_job_key" < ?))`,
+      [jobKey, new Date().toISOString(), prKey, owner, owner, jobKey, jobKey, jobKey],
+    );
+    return res.changed > 0;
   });
 }

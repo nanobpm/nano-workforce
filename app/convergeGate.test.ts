@@ -2522,6 +2522,42 @@ test("converge-gate #1593 review: ending an assessment wait hands the cleanup IT
   assertEquals(keys, ["o/r#1@wait:P1"]);
 });
 
+test("converge-gate #1593 review: a recheck exit followed by a same-head re-park does NOT advance the generation; a non-park exit does", async () => {
+  const mem = memoryCloserLookStore();
+  const calls: string[] = [];
+  const { makeHandler } = await import("../workers/converge-gate/worker.ts");
+  let comments: any[] = [];
+  const gate = makeHandler({
+    readThreads: async () => [],
+    readReview: async () => ({ body: CLOSER_LOOK, commitId: ASSESS_HEAD }),
+    readHeadSha: async () => ASSESS_HEAD,
+    readComments: async () => comments,
+    closerLook: () => mem.store,
+    endAssessmentRow: async () => {
+      calls.push("exit");
+    },
+    parkForAssessment: async () => {
+      calls.push("park");
+      return true;
+    },
+    advanceGeneration: async (_a, _k, _p, jk) => {
+      calls.push(`advance:${jk}`);
+    },
+  });
+  // Timer recheck on the same unaccepted head: exit then re-park, no advance (it would fence the park out).
+  mem.rows.set("o/r#1", { phase: "awaiting", head: ASSESS_HEAD, jobKey: "1", result: "{}" });
+  const out = await gate({ ...JOB, jobKey: "2" }, {} as any);
+  assertEquals(out.assessmentPending, true);
+  assertEquals(calls, ["exit", "park"]);
+  // Accepted: a non-park exit advances the generation to this job after the outcome.
+  calls.length = 0;
+  comments = [{ id: 1, body: "nano-assessment: accept 68de21c", login: "jwulf", association: "MEMBER", createdAt: "" }];
+  mem.rows.set("o/r#1", { phase: "awaiting", head: ASSESS_HEAD, jobKey: "2", result: "{}" });
+  const done = await gate({ ...JOB, jobKey: "3" }, {} as any);
+  assertEquals(done.assessmentPending === true, false);
+  assertEquals(calls, ["exit", "advance:3"]);
+});
+
 test("converge-gate #1407 review: the replay-authorizing closer-look read waits for any open serialTx (no uncommitted record)", async () => {
   const { serialSection } = await import("./serialTx.ts");
   const mem = memoryCloserLookStore();

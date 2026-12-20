@@ -119,7 +119,7 @@ import {
   runStartOnIssue,
   toFeedbackReview,
 } from "../../app/operatorFeedback.ts";
-import { endAssessmentWaitRow, readinessWaitKeyFor, transitionWithReadinessWait } from "../../app/readinessWait.ts";
+import { advanceGeneration, endAssessmentWaitRow, readinessWaitKeyFor, transitionWithReadinessWait } from "../../app/readinessWait.ts";
 import { ORPHANED_STATUS } from "../../app/reconcile.ts";
 import { isReviewMissingOrStale } from "../../app/reviewWait.ts";
 import { serialSection } from "../../app/serialTx.ts";
@@ -294,6 +294,10 @@ export function makeHandler(deps: {
      * the write to the gate's {@link closerLook} store. */
     record?: { state: CloserLookState; parkedJobKey: string | undefined },
   ) => Promise<boolean | "recorded" | undefined>;
+  /** Advance the shared generation to this job after a pass that EXITED an assessment wait completes
+   * WITHOUT re-parking (#1593 review), so a concurrent duplicate delivery can't park afterwards. Called
+   * once the outcome is known — never at the entry exit, which a same-head re-park follows. Omitted ⇒ no-op. */
+  advanceGeneration?: (app: Parameters<AppJobHandler<In, Out>>[1], prKey: string, processInstanceKey: string | null, jobKey: string) => Promise<unknown>;
   /** The closer-look ASSESSOR agent (issue #1398): when on for the repo, an unaccepted, not-yet-assessed
    * thread-less closer-look head routes to the `senior:closer-look-assess` agent instead of a human.
    * Omitted ⇒ off (unit fixtures); the bound handler reads the repo's merge-protocol switch. */
@@ -314,6 +318,8 @@ export function makeHandler(deps: {
   // a non-transient result explicitly clears `convergeTransient`/`transientRetryRound`, so a stale
   // process-scope `true` left by an earlier transient retry can never route a successful re-check
   // back to the retry timer.
+  // Set by `inner` when this pass exited an assessment wait (#1593 review): the PR key to advance.
+  const exited = new WeakMap<object, string>();
   const inner: AppJobHandler<In, Out> = async (job, app) => {
     const pik = job.processInstanceKey == null ? null : String(job.processInstanceKey);
     // The ONE fenced write path for the closer-look record: every mutation re-checks ownership first.
@@ -362,6 +368,7 @@ export function makeHandler(deps: {
           : undefined;
         // `false`: a fenced-out (stale) delivery writes nothing; `"recorded"`: already committed atomically.
         if (ended !== false && ended !== "recorded" && (await owns(entryKey))) entryStore.write(entryKey, exit);
+        if (ended !== false) exited.set(job, entryKey);
       }
     }
 
@@ -749,7 +756,15 @@ export function makeHandler(deps: {
       ...(operatorFeedbackBrief !== "" || deps.readOperatorFeedback ? { operatorFeedbackBrief } : {}),
     };
   };
-  return async (job, app) => clearTransientUnlessSet((await inner(job, app)) ?? undefined);
+  return async (job, app) => {
+    const out = (await inner(job, app)) ?? undefined;
+    const exitKey = exited.get(job);
+    if (exitKey !== undefined && deps.advanceGeneration && job.jobKey && !(out && Reflect.get(out, "assessmentPending") === true)) {
+      const pik = job.processInstanceKey == null ? null : String(job.processInstanceKey);
+      await deps.advanceGeneration(app, exitKey, pik, String(job.jobKey));
+    }
+    return clearTransientUnlessSet(out);
+  };
 }
 
 /** Normalise a gate result: unless it is itself a transient-retry result, explicitly clear the
@@ -1027,6 +1042,7 @@ const handler = makeHandler({
     const held = await endAssessmentWaitRow(app.data, prKey, processInstanceKey, waitKey, stamp, record ? (q) => demoteAssessmentWaitIn(q, prKey, record.parkedJobKey, record.state) : undefined);
     return held && record ? "recorded" : held;
   },
+  advanceGeneration: (app, prKey, processInstanceKey, jobKey) => advanceGeneration(app.data, prKey, processInstanceKey, jobKey),
   readThreads: defaultReadThreads,
   resolveThread: (id, repo, number) => resolveReviewThread(repo, number, id, process.env.GITHUB_TOKEN ?? ""),
   readThread: (id) => fetchReviewThreadById(id, process.env.GITHUB_TOKEN ?? ""),

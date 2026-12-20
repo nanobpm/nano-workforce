@@ -14,7 +14,7 @@ import { reviewCasOpen } from "../test/reviewCas.ts";
 import { applyWaitTransition } from "../test/waitTransition.ts";
 import { withTrackingViews } from "../test/trackingViews.ts";
 import { READINESS_READY_MESSAGE } from "./readiness.ts";
-import { armReadinessWait, clearReadinessWait, endAssessmentWaitRow, readinessCorrelationKey, readinessWaitKeyFor, newerGeneration, STAMP_FENCE_SQL, transitionWithReadinessWait, WAIT_KEY_HELD_SQL } from "./readinessWait.ts";
+import { advanceGeneration, armReadinessWait, clearReadinessWait, endAssessmentWaitRow, readinessCorrelationKey, readinessWaitKeyFor, newerGeneration, STAMP_FENCE_SQL, transitionWithReadinessWait, WAIT_KEY_HELD_SQL } from "./readinessWait.ts";
 import { pollReviews, reconcileReviewTimeout } from "./service.ts";
 
 // biome-ignore lint/suspicious/noExplicitAny: minimal in-memory table double.
@@ -649,25 +649,36 @@ test("#1593 review: endAssessmentWaitRow (real SQLite) — an older gate deliver
   assertEquals(state(), ["converging", undefined]);
 });
 
-test("#1593 review: a non-park gate exit advances the generation, so a concurrent duplicate of the SAME job can never park afterwards", async () => {
+test("#1593 review: the entry exit does NOT stamp, so the SAME job's recheck re-park still holds", async () => {
   const { db, data, state } = sqliteData();
-  // J1 (100) parked K1; J2 (200) is delivered twice concurrently.
   db.prepare(`INSERT INTO pull_requests VALUES (?, 'waiting_review', 'run', '100', NULL, NULL)`).run(PR_KEY);
   db.prepare(`INSERT INTO readiness_waits VALUES (?, 'K1', 'x')`).run(PR_KEY);
-  // Delivery A exits J1's wait (and returns a non-park outcome such as reviewStale).
+  // J2 (a timer recheck on the same unaccepted head) exits J1's wait at entry...
   assertEquals(await endAssessmentWaitRow(data, PR_KEY, "run", "K1", { jobKey: "200" }), true);
   assertEquals(state(), ["converging", undefined]);
-  assertEquals((db.prepare(`SELECT last_progress_job_key AS k FROM pull_requests`).get() as Row).k, "200", "the exit stamps J2");
-  // Delivery B of the same job J2 later tries to park K2: fenced out — J2 already completed without a park.
+  assertEquals((db.prepare(`SELECT last_progress_job_key AS k FROM pull_requests`).get() as Row).k, "100", "entry exit leaves the stamp");
+  // ...then re-parks K2: must hold, else the engine waits on an unarmed key.
+  const row = { status: "waiting_review", waiting_since: "t", last_progress_job_key: "200", updated_at: "t" };
+  assertEquals(await transitionWithReadinessWait(data, PR_KEY, { owner: "run", stamp: { jobKey: "200" } }, "K2", row), true);
+  assertEquals(state(), ["waiting_review", "K2"]);
+});
+
+test("#1593 review: advanceGeneration after a non-park outcome fences out a concurrent duplicate of the SAME job", async () => {
+  const { db, data, state } = sqliteData();
+  db.prepare(`INSERT INTO pull_requests VALUES (?, 'waiting_review', 'run', '100', NULL, NULL)`).run(PR_KEY);
+  db.prepare(`INSERT INTO readiness_waits VALUES (?, 'K1', 'x')`).run(PR_KEY);
+  assertEquals(await endAssessmentWaitRow(data, PR_KEY, "run", "K1", { jobKey: "200" }), true);
+  // Delivery A finishes non-park (e.g. reviewStale) and advances the generation.
+  assertEquals(await advanceGeneration(data, PR_KEY, "run", "200"), true);
+  assertEquals((db.prepare(`SELECT last_progress_job_key AS k FROM pull_requests`).get() as Row).k, "200");
+  // Delivery B of J2 later tries to park K2: fenced out.
   const row = { status: "waiting_review", waiting_since: "t", last_progress_job_key: "200", updated_at: "t" };
   assertEquals(await transitionWithReadinessWait(data, PR_KEY, { owner: "run", stamp: { jobKey: "200" } }, "K2", row), false);
-  assertEquals(state(), ["converging", undefined], "no stale waiting_review / K2 after the job completed");
-  // A genuinely newer job still parks.
+  assertEquals(state(), ["converging", undefined]);
+  // Never regresses the generation, and is owner-fenced.
+  assertEquals(await advanceGeneration(data, PR_KEY, "run", "150"), false);
+  assertEquals(await advanceGeneration(data, PR_KEY, "other", "900"), false);
   assertEquals(await transitionWithReadinessWait(data, PR_KEY, { owner: "run", stamp: { jobKey: "300" } }, "K3", { ...row, last_progress_job_key: "300" }), true);
-  // The exit also stamps a row that was not waiting (no status change), so the fence still advances.
-  db.prepare(`UPDATE pull_requests SET status = 'converging'`).run();
-  assertEquals(await endAssessmentWaitRow(data, PR_KEY, "run", undefined, { jobKey: "400" }), true);
-  assertEquals((db.prepare(`SELECT status, last_progress_job_key AS k FROM pull_requests`).get() as Row).k, "400");
 });
 
 test("#1593 review: a stale gate exit never overwrites a newer park's closer-look record (fence + record are one tx)", async () => {
