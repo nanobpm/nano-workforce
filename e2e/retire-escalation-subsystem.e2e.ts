@@ -18,7 +18,7 @@
 //
 // Run with `npm run e2e`.
 
-import { testTmpDir } from "#test-boot";
+import { relativeDbUrl, testTmpDir } from "#test-boot";
 import assert from "node:assert/strict";
 import { rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -36,9 +36,12 @@ const GITHUB_ENV_OVERRIDES: Record<string, string> = {
 };
 const savedEnv = new Map<string, string | undefined>();
 
+// This suite needs the REAL migrating boot (bootTestApp, not bootPreMigrated), so it must confine
+// the absolute testTmpDir() path to an app-root-relative URL itself: urban rejects absolute
+// datasource paths, and only bootPreMigrated applies that rewrite automatically.
 const HARNESS_ENV = {
-  NANO_APP_DB_URL: `file:${join(DB_DIR, "app.db")}`,
-} as const;
+  NANO_APP_DB_URL: relativeDbUrl(`file:${join(DB_DIR, "app.db")}`, APP_ROOT) ?? "",
+};
 
 interface InboxTask {
   userTaskKey: string;
