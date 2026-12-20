@@ -29,6 +29,8 @@ export interface SplitParentRun {
   repo: string;
   issue_number: number;
   pr_key: string;
+  /** The branch the run's PR targets: a merge elsewhere (another branch, a fork) delivered nothing. */
+  base_branch?: string;
   /** Follow-up issue refs collected from this run's PR AND every prior PR incarnation of the parent
    *  (`followup_prior_runs`), excluding confirmed PR references and the parent itself. */
   followUps: string[];
@@ -102,12 +104,14 @@ export interface SplitParentDeps {
   /** Does a LIVE delivery unit own the parent (`parentLiveOwner`: a run/plan on it or a sub-issue)?
    *  `null` = unreadable. Settlement acts only on a confirmed `false`: a remainder dispatched as a new
    *  plan/run owns the parent, so it must be neither closed nor reported unowned. */
-  liveOwner: (repo: string, n: number) => Promise<boolean | null>;
+  liveOwner: (repo: string, n: number, excludeSubs?: readonly string[]) => Promise<boolean | null>;
   issueClosure: (repo: string, n: number) => Promise<IssueClosure>;
   /** The parent's latest reopen (ms, `0` = never); `null` = unreadable (decide nothing). */
   reopenedAt: (repo: string, n: number) => Promise<number | null>;
-  /** Confirmed merge time; `null` ONLY when confirmed unmerged. Must THROW when unreadable (the pass skips). */
-  prMergedAt: (prKey: string) => Promise<number | null>;
+  /** Confirmed merge time; `null` ONLY when confirmed unmerged — or, given `dest`, merged somewhere other
+   *  than `dest.repo` (and `dest.base` when set): a fork/other-branch merge delivered nothing to the
+   *  parent (`deliveredInto`). Must THROW when unreadable (the pass skips). */
+  prMergedAt: (prKey: string, dest?: { repo: string; base?: string }) => Promise<number | null>;
   /** Re-read (synchronously, from the store) that the SAME incarnation — this feature still `merged`
    *  on this PR — is current, immediately before acting: a redispatch during the awaited GitHub reads
    *  must never be settled with the old run's evidence. */
@@ -171,7 +175,7 @@ export async function pollSplitParents(deps: SplitParentDeps): Promise<{ closed:
       // Evidence predating the parent's latest reopen is stale: a human reopened it for more work, so
       // the old merge and its follow-ups must not settle it again (deliveryPrecheck's reopen rule).
       const reopened = await deps.reopenedAt(run.repo, run.issue_number);
-      const merged = await deps.prMergedAt(run.pr_key);
+      const merged = await deps.prMergedAt(run.pr_key, { repo: run.repo, base: run.base_branch || undefined });
       if (reopened === null || merged === null || (reopened > 0 && merged <= reopened)) continue;
       // A merged prior incarnation whose harvest has not completed hides its follow-ups: wait for it.
       let priorPending = false;
@@ -199,7 +203,10 @@ export async function pollSplitParents(deps: SplitParentDeps): Promise<{ closed:
       if (d.kind === "none") continue;
       // A live owner (e.g. the remainder dispatched as a new plan/run) owns the parent: never close it
       // or report it unowned. Unreadable ownership fails closed (retry next pass).
-      if ((await deps.liveOwner(run.repo, run.issue_number)) !== false) continue;
+      // For a lost remainder, a live sibling FOLLOW-UP owns only its own scope, not the abandoned one: it
+      // must not suppress the escalation (#1768 review). Only the parent itself or a NEW sub-issue can.
+      const exclude = d.kind === "escalate" && d.reason === "remainder-lost" ? run.followUps : undefined;
+      if ((await deps.liveOwner(run.repo, run.issue_number, exclude)) !== false) continue;
       if (!deps.stillCurrent(run)) continue;
       if (d.kind === "close") {
         // Close FIRST: a failed close never leaves a stray comment; a failed comment after a close is
@@ -253,8 +260,8 @@ export function listMergedSplitRuns(
   db: { all<T>(sql: string, params?: unknown[]): T[] },
   select: (featureKeys: string[]) => string[] = (k) => k,
 ): SplitParentRun[] {
-  const candidates = db.all<{ feature_key: string; repo: string; issue_number: number; pr_key: string }>(
-    "SELECT f.feature_key, f.repo, f.issue_number, f.pr_key FROM feature_runs f JOIN followup_harvests h ON lower(h.pr_key) = lower(f.pr_key) AND h.skipped IS NULL " +
+  const candidates = db.all<{ feature_key: string; repo: string; issue_number: number; pr_key: string; base_branch: string }>(
+    "SELECT f.feature_key, f.repo, f.issue_number, f.pr_key, f.base_branch FROM feature_runs f JOIN followup_harvests h ON lower(h.pr_key) = lower(f.pr_key) AND h.skipped IS NULL " +
       "WHERE f.status = 'merged' AND f.pr_key IS NOT NULL AND f.pr_key <> '' AND f.issue_number IS NOT NULL",
   );
   // Filter/cap BEFORE loading any per-run history (the per-run queries below are the expensive part).
@@ -284,7 +291,8 @@ export function listMergedSplitRuns(
       .map((f) => f.issue_ref);
     const unique = new Map<string, string>();
     for (const ref of refs) if (!unique.has(ref.toLowerCase())) unique.set(ref.toLowerCase(), ref);
-    out.push({ ...r, followUps: [...unique.values()], pendingPriorPrs: priors.filter((p) => !p.harvested).map((p) => p.pr_key) });
+    const { base_branch, ...row } = r;
+    out.push({ ...row, ...(base_branch ? { base_branch } : {}), followUps: [...unique.values()], pendingPriorPrs: priors.filter((p) => !p.harvested).map((p) => p.pr_key) });
   }
   return out;
 }

@@ -2,7 +2,7 @@
 // REST/gh transport (`githubRestApi`, app/friction.ts). Kept out of app/followUps.ts so the pure
 // pipeline stays importable from the user-task modules without pulling the transport in.
 
-import { issueReopenedAt } from "./deliveryPrecheck.ts";
+import { deliveredInto, issueReopenedAt } from "./deliveryPrecheck.ts";
 import type { FollowUpGithub } from "./followUps.ts";
 import { githubRestApi } from "./friction.ts";
 import { isTrustedAuthor } from "./operatorFeedback.ts";
@@ -127,13 +127,15 @@ export function defaultIssueReopenedAt(token: string, api: RestApi = githubRestA
 /** A PR's confirmed merge time (ms); `null` ONLY for a confirmed `merged: false`. An unreadable PR
  *  (bad key, failed GET, malformed response or merge timestamp) THROWS, so a caller can never mistake
  *  "unknown" for "not merged" and settle on it (#1765 review). */
-export function defaultPrMergedAt(token: string, api: RestApi = githubRestApi(token)): (prKey: string) => Promise<number | null> {
-  return async (prKey) => {
+export function defaultPrMergedAt(token: string, api: RestApi = githubRestApi(token)): (prKey: string, dest?: { repo: string; base?: string }) => Promise<number | null> {
+  return async (prKey, dest) => {
     const m = /^([^/\s]+\/[^#\s]+)#(\d+)$/.exec(prKey);
     if (!m) throw new Error(`unreadable PR key ${prKey}`);
     const res = await api("GET", `repos/${m[1]}/pulls/${m[2]}`);
     if (!isRecord(res) || typeof res.merged !== "boolean") throw new Error(`unreadable PR ${prKey}`);
     if (res.merged === false) return null;
+    // Merged, but into another repository (a fork) or branch: nothing was delivered to `dest`.
+    if (dest && !deliveredInto(res, dest.repo, 0, dest.base)) return null;
     const t = Date.parse(s(res.merged_at));
     if (!Number.isFinite(t)) throw new Error(`unreadable merge time for ${prKey}`);
     return t;

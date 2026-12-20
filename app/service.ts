@@ -51,8 +51,9 @@ import { ADOPT_HEAD_TIMEOUT_MS, pollUnmanagedPrs } from "./unmanagedPrPass.ts";
 /** The ONE "does a live delivery unit own issue repo#n" reader (#1243/#1254/#1765): a live epic plan
  *  for the issue itself, or a live run/plan on any open sub-issue, read through the TRACKING views (a
  *  cancelled instance is `abandoned`) — and a converging run is live only while its PR is. */
-function issueLiveOwner(data: DataLayer, token: string): (repo: string, n: number) => Promise<boolean | null> {
-  return async (repo, n) => {
+function issueLiveOwner(data: DataLayer, token: string): (repo: string, n: number, excludeSubs?: readonly string[]) => Promise<boolean | null> {
+  return async (repo, n, excludeSubs) => {
+    const excluded = new Set((excludeSubs ?? []).map((k) => k.toLowerCase()));
     const readers: DeliveryOwnerReaders = {
       plan: async (k) => {
         // Case-insensitive key resolution (#1768 review): a differently cased stored key must
@@ -70,7 +71,10 @@ function issueLiveOwner(data: DataLayer, token: string): (repo: string, n: numbe
       runActive: FEATURE_ACTIVE_STATUSES,
       prActive: PR_ACTIVE_STATUSES,
     };
-    return parentLiveOwner(`${repo}#${n}`, readers, () => fetchSubIssueKeys(githubRest("service.fetch-sub-issue-keys", token), repo, n)).catch(() => null);
+    return parentLiveOwner(`${repo}#${n}`, readers, async () => {
+      const subs = await fetchSubIssueKeys(githubRest("service.fetch-sub-issue-keys", token), repo, n);
+      return subs === null ? null : subs.filter((k) => !excluded.has(k.toLowerCase()));
+    }).catch(() => null);
   };
 }
 

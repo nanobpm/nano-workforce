@@ -84,11 +84,11 @@ test("listMergedSplitRuns reads harvested merged runs and their follow-ups (PR r
   const { DatabaseSync } = await import("node:sqlite");
   const raw = new DatabaseSync(":memory:");
   raw.exec(
-    "CREATE TABLE feature_runs (feature_key TEXT, repo TEXT, issue_number INTEGER, pr_key TEXT, status TEXT);" +
+    "CREATE TABLE feature_runs (feature_key TEXT, repo TEXT, issue_number INTEGER, pr_key TEXT, status TEXT, base_branch TEXT DEFAULT NULL);" +
       "CREATE TABLE followup_harvests (pr_key TEXT, skipped INTEGER);" +
       "CREATE TABLE followups (pr_key TEXT, issue_ref TEXT, reason TEXT, parent_ref TEXT);" +
       "CREATE TABLE followup_prior_runs (pr_key TEXT, feature_key TEXT);" +
-      "INSERT INTO feature_runs VALUES ('o/r#1','o/r',1,'o/r#10','merged'),('o/r#2','o/r',2,'o/r#20','merged'),('o/r#3','o/r',3,'o/r#30','converging'),('o/r#4','o/r',4,'o/r#40','merged');" +
+      "INSERT INTO feature_runs (feature_key, repo, issue_number, pr_key, status) VALUES ('o/r#1','o/r',1,'o/r#10','merged'),('o/r#2','o/r',2,'o/r#20','merged'),('o/r#3','o/r',3,'o/r#30','converging'),('o/r#4','o/r',4,'o/r#40','merged');" +
       // o/r#40's harvest was SKIPPED (out of the no-backfill window): never read as "zero follow-ups".
       "INSERT INTO followup_harvests VALUES ('o/r#10',NULL),('o/r#30',NULL),('o/r#40',1);" +
       "INSERT INTO followups VALUES ('o/r#10','o/r#11',NULL,NULL),('o/r#10','o/r#12','reference is a pull request, not an issue',NULL),('o/r#10','o/r#1',NULL,NULL);",
@@ -233,11 +233,11 @@ test("listMergedSplitRuns unions follow-ups across prior PR incarnations; isSpli
   const { DatabaseSync } = await import("node:sqlite");
   const raw = new DatabaseSync(":memory:");
   raw.exec(
-    "CREATE TABLE feature_runs (feature_key TEXT, repo TEXT, issue_number INTEGER, pr_key TEXT, status TEXT);" +
+    "CREATE TABLE feature_runs (feature_key TEXT, repo TEXT, issue_number INTEGER, pr_key TEXT, status TEXT, base_branch TEXT DEFAULT NULL);" +
       "CREATE TABLE followup_harvests (pr_key TEXT, skipped INTEGER);" +
       "CREATE TABLE followups (pr_key TEXT, issue_ref TEXT, reason TEXT, parent_ref TEXT);" +
       "CREATE TABLE followup_prior_runs (pr_key TEXT, feature_key TEXT);" +
-      "INSERT INTO feature_runs VALUES ('o/r#1','o/r',1,'o/r#20','merged');" +
+      "INSERT INTO feature_runs (feature_key, repo, issue_number, pr_key, status) VALUES ('o/r#1','o/r',1,'o/r#20','merged');" +
       "INSERT INTO followup_harvests VALUES ('o/r#20',NULL);" +
       "INSERT INTO followup_prior_runs VALUES ('o/r#10','o/r#1');" +
       "INSERT INTO followups VALUES ('o/r#10','o/r#11',NULL,NULL),('o/r#20','o/r#12',NULL,NULL),('o/r#20','O/R#11',NULL,NULL);",
@@ -254,11 +254,11 @@ test("listMergedSplitRuns: case-insensitive keys, parent_ref history, skipped/un
   const { DatabaseSync } = await import("node:sqlite");
   const raw = new DatabaseSync(":memory:");
   raw.exec(
-    "CREATE TABLE feature_runs (feature_key TEXT, repo TEXT, issue_number INTEGER, pr_key TEXT, status TEXT);" +
+    "CREATE TABLE feature_runs (feature_key TEXT, repo TEXT, issue_number INTEGER, pr_key TEXT, status TEXT, base_branch TEXT DEFAULT NULL);" +
       "CREATE TABLE followup_harvests (pr_key TEXT, skipped INTEGER);" +
       "CREATE TABLE followups (pr_key TEXT, issue_ref TEXT, reason TEXT, parent_ref TEXT);" +
       "CREATE TABLE followup_prior_runs (pr_key TEXT, feature_key TEXT);" +
-      "INSERT INTO feature_runs VALUES ('o/r#1','o/r',1,'O/R#20','merged'),('o/r#2','o/r',2,'o/r#40','merged');" +
+      "INSERT INTO feature_runs (feature_key, repo, issue_number, pr_key, status) VALUES ('o/r#1','o/r',1,'O/R#20','merged'),('o/r#2','o/r',2,'o/r#40','merged');" +
       // Mixed-case harvest key still joins; a prior PR stored as O/R#10 still contributes; an
       // already-harvested prior PR (o/r#5, never in followup_prior_runs) contributes via parent_ref.
       "INSERT INTO followup_harvests VALUES ('o/r#20',NULL),('o/r#40',NULL),('o/r#30',1);" +
@@ -348,18 +348,18 @@ test("#1765 review: case-variant incarnations of one issue never settle (list + 
   const { DatabaseSync } = await import("node:sqlite");
   const raw = new DatabaseSync(":memory:");
   raw.exec(
-    "CREATE TABLE feature_runs (feature_key TEXT, repo TEXT, issue_number INTEGER, pr_key TEXT, status TEXT);" +
+    "CREATE TABLE feature_runs (feature_key TEXT, repo TEXT, issue_number INTEGER, pr_key TEXT, status TEXT, base_branch TEXT DEFAULT NULL);" +
       "CREATE TABLE followup_harvests (pr_key TEXT, skipped INTEGER);" +
       "CREATE TABLE followups (pr_key TEXT, issue_ref TEXT, reason TEXT, parent_ref TEXT);" +
       "CREATE TABLE followup_prior_runs (pr_key TEXT, feature_key TEXT);" +
-      "INSERT INTO feature_runs VALUES ('o/r#1','o/r',1,'o/r#20','merged');" +
+      "INSERT INTO feature_runs (feature_key, repo, issue_number, pr_key, status) VALUES ('o/r#1','o/r',1,'o/r#20','merged');" +
       "INSERT INTO followup_harvests VALUES ('o/r#20',NULL);" +
       "INSERT INTO followups VALUES ('o/r#20','o/r#11',NULL,NULL);",
   );
   const db = { all: <T>(sql: string, params: unknown[] = []): T[] => raw.prepare(sql).all(...params.map(String)) as T[] };
   const [r] = listMergedSplitRuns(db);
   assert(r !== undefined && isSplitRunCurrent(db, r));
-  raw.exec("INSERT INTO feature_runs VALUES ('O/R#1','O/R',1,NULL,'running');");
+  raw.exec("INSERT INTO feature_runs (feature_key, repo, issue_number, pr_key, status) VALUES ('O/R#1','O/R',1,NULL,'running');");
   assertEquals(listMergedSplitRuns(db), []);
   assert(!isSplitRunCurrent(db, r));
 });
@@ -379,13 +379,13 @@ test("pollSplitParents selects due runs and caps them BEFORE histories load; lis
   const { DatabaseSync } = await import("node:sqlite");
   const raw = new DatabaseSync(":memory:");
   raw.exec(
-    "CREATE TABLE feature_runs (feature_key TEXT, repo TEXT, issue_number INTEGER, pr_key TEXT, status TEXT);" +
+    "CREATE TABLE feature_runs (feature_key TEXT, repo TEXT, issue_number INTEGER, pr_key TEXT, status TEXT, base_branch TEXT DEFAULT NULL);" +
       "CREATE TABLE followup_harvests (pr_key TEXT, followup_count INTEGER, skipped INTEGER);" +
       "CREATE TABLE followups (pr_key TEXT, issue_ref TEXT, reason TEXT, parent_ref TEXT);" +
       "CREATE TABLE followup_prior_runs (feature_key TEXT, pr_key TEXT);",
   );
   for (let i = 1; i <= 25; i++) {
-    raw.prepare("INSERT INTO feature_runs VALUES (?, 'o/r', ?, ?, 'merged')").run(`o/r#${i}`, i, `o/r#${100 + i}`);
+    raw.prepare("INSERT INTO feature_runs (feature_key, repo, issue_number, pr_key, status) VALUES (?, 'o/r', ?, ?, 'merged')").run(`o/r#${i}`, i, `o/r#${100 + i}`);
     raw.prepare("INSERT INTO followup_harvests VALUES (?, 1, NULL)").run(`o/r#${100 + i}`);
   }
   let historyQueries = 0;
@@ -420,21 +420,21 @@ test("#1765 review: candidates excluded after selection are throttled, so later 
   const { DatabaseSync } = await import("node:sqlite");
   const raw = new DatabaseSync(":memory:");
   raw.exec(
-    "CREATE TABLE feature_runs (feature_key TEXT, repo TEXT, issue_number INTEGER, pr_key TEXT, status TEXT);" +
+    "CREATE TABLE feature_runs (feature_key TEXT, repo TEXT, issue_number INTEGER, pr_key TEXT, status TEXT, base_branch TEXT DEFAULT NULL);" +
       "CREATE TABLE followup_harvests (pr_key TEXT, followup_count INTEGER, skipped INTEGER);" +
       "CREATE TABLE followups (pr_key TEXT, issue_ref TEXT, reason TEXT, parent_ref TEXT);" +
       "CREATE TABLE followup_prior_runs (feature_key TEXT, pr_key TEXT);",
   );
   const total = SPLIT_PARENT_MAX_PER_PASS + 1;
   for (let i = 1; i <= total; i++) {
-    raw.prepare("INSERT INTO feature_runs VALUES (?, 'o/r', ?, ?, 'merged')").run(`o/r#${i}`, i, `o/r#${100 + i}`);
+    raw.prepare("INSERT INTO feature_runs (feature_key, repo, issue_number, pr_key, status) VALUES (?, 'o/r', ?, ?, 'merged')").run(`o/r#${i}`, i, `o/r#${100 + i}`);
     raw.prepare("INSERT INTO followup_harvests VALUES (?, 1, NULL)").run(`o/r#${100 + i}`);
     if (i < total) {
       // Excluded: a skipped prior harvest (variant 1) or a case-variant duplicate (variant 2).
       if (i % 2) {
         raw.prepare("INSERT INTO followup_prior_runs VALUES (?, ?)").run(`o/r#${i}`, `o/r#${500 + i}`);
         raw.prepare("INSERT INTO followup_harvests VALUES (?, 0, 1)").run(`o/r#${500 + i}`);
-      } else raw.prepare("INSERT INTO feature_runs VALUES (?, 'O/R', ?, NULL, 'running')").run(`O/R#${i}`, i);
+      } else raw.prepare("INSERT INTO feature_runs (feature_key, repo, issue_number, pr_key, status) VALUES (?, 'O/R', ?, NULL, 'running')").run(`O/R#${i}`, i);
     }
   }
   const db = { all: <T>(sql: string, params: unknown[] = []): T[] => raw.prepare(sql).all(...(params as never[])) as T[] };
@@ -455,4 +455,41 @@ test("#1765 review: candidates excluded after selection are throttled, so later 
   for (let i = 1; i < total; i++) assertEquals(checked.get(`o/r#${i}`), 1);
   await pass(2);
   assert(processed.includes(`o/r#${total}`));
+});
+
+test("#1768 review: a merge into a fork or another branch is not delivery to the parent", async () => {
+  const pr = (repo: string, ref: string) => ({ merged: true, merged_at: "2026-01-01T00:00:00Z", state: "closed", base: { ref, repo: { full_name: repo } } });
+  const at = (res: unknown) => defaultPrMergedAt("t", async () => res);
+  const t = Date.parse("2026-01-01T00:00:00Z");
+  assertEquals(await at(pr("o/r", "main"))("o/r#1", { repo: "o/r", base: "main" }), t);
+  assertEquals(await at(pr("fork/r", "main"))("fork/r#1", { repo: "o/r", base: "main" }), null);
+  assertEquals(await at(pr("o/r", "other"))("o/r#1", { repo: "o/r", base: "main" }), null);
+  assertEquals(await at(pr("o/r", "other"))("o/r#1", { repo: "o/r" }), t);
+  // The pass passes the run's repo/base as the destination.
+  const seen: unknown[] = [];
+  const s = settleDeps({
+    listRuns: async () => [{ ...run(["o/r#1441"]), base_branch: "main" }],
+    prMergedAt: async (_k: string, dest?: unknown) => (seen.push(dest), null),
+  });
+  assertEquals(await pollSplitParents(s.deps), { closed: [], raised: [] });
+  assertEquals(seen, [{ repo: "o/r", base: "main" }]);
+});
+
+test("#1768 review: a live sibling follow-up does not suppress a remainder-lost escalation", async () => {
+  const excludes: unknown[] = [];
+  const s = settleDeps({
+    listRuns: async () => [run(["o/r#1441", "o/r#1442"])],
+    issueClosure: async (_r: string, n: number): Promise<IssueClosure> => (n === 969 || n === 1442 ? open : notPlanned),
+    // Only the sibling follow-up o/r#1442 is live; excluding it leaves no owner.
+    liveOwner: async (_r: string, _n: number, ex?: readonly string[]) => (excludes.push(ex), !(ex ?? []).includes("o/r#1442")),
+  });
+  assertEquals(await pollSplitParents(s.deps), { closed: [], raised: ["o/r#969"] });
+  assertEquals(excludes, [["o/r#1441", "o/r#1442"]]);
+  // A NEW live sub-issue (not a known follow-up) still owns the remainder: no task.
+  const owned = settleDeps({
+    listRuns: async () => [run(["o/r#1441"])],
+    issueClosure: async (_r: string, n: number): Promise<IssueClosure> => (n === 969 ? open : notPlanned),
+    liveOwner: async () => true,
+  });
+  assertEquals(await pollSplitParents(owned.deps), { closed: [], raised: [] });
 });
