@@ -2130,3 +2130,75 @@ test("readinessPreflightLabel: redacted command escalations name each probe's co
   // N parked tasks on one instance read the configured list ONCE per poll.
   assertEquals(listReads, 1);
 });
+
+test("pollUserTasks: preflight blocker lookups share one per-pass time budget, then fall back (#1520)", async () => {
+  const { readinessPreflightPassBudget } = await import("./service.ts");
+  const saved = readinessPreflightPassBudget.ms;
+  readinessPreflightPassBudget.ms = 50;
+  try {
+    const { data, stores } = memData({
+      feature_runs: [{ feature_key: "o/r#1520", status: "running", process_key: "fp-1520", issue_url: "https://github.com/o/r/issues/1520", title: "t", delivery_label: null }],
+    });
+    const base = fakeEngine({
+      "fp-1520": [
+        { userTaskKey: "ut-a", elementId: "readiness-escalation-pf", formKey: "26" },
+        { userTaskKey: "ut-b", elementId: "readiness-escalation-pf", formKey: "26" },
+      ],
+    });
+    const engine = Object.assign(base, {
+      searchElementInstanceWaitStates: async () => [
+        { elementInstanceKey: "ei-a", processInstanceKey: "fp-1520", elementId: "readiness-escalation-pf", waitStateType: "USER_TASK", userTaskKey: "ut-a" },
+        { elementInstanceKey: "ei-b", processInstanceKey: "fp-1520", elementId: "readiness-escalation-pf", waitStateType: "USER_TASK", userTaskKey: "ut-b" },
+      ],
+      searchVariables: async (q: { name?: string; scopeKey?: string }) =>
+        q.name === "escalatedProbe" ? [{ name: "escalatedProbe", value: "{", isTruncated: true, variableKey: `vk-${q.scopeKey}` }] : [],
+    });
+    const fetched: string[] = [];
+    const started = Date.now();
+    await pollUserTasks(data, engine, undefined, {
+      // Every clipped full-value read hangs: only the budget can release the pass.
+      fetchFullVariable: (k) => {
+        fetched.push(k);
+        return new Promise<never>(() => {});
+      },
+    });
+    assertEquals(Date.now() - started < 5_000, true);
+    // The first task spends the budget; the second skips its lookup entirely.
+    assertEquals(fetched.length, 1);
+    for (const k of ["ut-a", "ut-b"]) {
+      const q = (stores.user_tasks ?? []).find((r) => r.user_task_key === k)?.question;
+      // The raw stored question must be the timeout fallback — a null/absent one is a regression.
+      assertEquals(q, readinessEscalationQuestion(null, "feature-preflight"));
+    }
+  } finally {
+    readinessPreflightPassBudget.ms = saved;
+  }
+});
+
+test("pollUserTasks: the preflight budget starts at the first lookup, not before slow discovery (#1520)", async () => {
+  const { readinessPreflightPassBudget } = await import("./service.ts");
+  const saved = readinessPreflightPassBudget.ms;
+  readinessPreflightPassBudget.ms = 50;
+  try {
+    const { data, stores } = memData({
+      feature_runs: [{ feature_key: "o/r#1521", status: "running", process_key: "fp-1521", issue_url: "https://github.com/o/r/issues/1521", title: "t", delivery_label: null }],
+    });
+    const base = fakeEngine({ "fp-1521": [{ userTaskKey: "ut-s", elementId: "readiness-escalation-pf", formKey: "26" }] });
+    const slow = <T>(v: Promise<T>) => new Promise<T>((r) => setTimeout(() => r(v), 120));
+    const { searchUserTasks, openUserTasks } = base;
+    const engine = Object.assign(base, {
+      // Discovery outlasts the whole budget; the (instant) lookup must still run.
+      searchUserTasks: (f?: { processInstanceKey?: string }) => slow(Promise.resolve(searchUserTasks(f))),
+      openUserTasks: (f?: { processInstanceKey?: string }) => slow(Promise.resolve(openUserTasks(f))),
+      searchElementInstanceWaitStates: async () => [{ elementInstanceKey: "ei-s", waitStateType: "USER_TASK", userTaskKey: "ut-s" }],
+      searchVariables: async (q: { name?: string }) =>
+        q.name === "escalatedProbe" ? [{ name: "escalatedProbe", value: JSON.stringify({ kind: "check", target: "o/r@main", check: "c1" }) }] : [],
+    });
+    await pollUserTasks(data, engine);
+    const q = (stores.user_tasks ?? []).find((r) => r.user_task_key === "ut-s")?.question;
+    assertEquals(q === readinessEscalationQuestion(null, "feature-preflight"), false);
+    assertEquals(String(q).includes("(waiting on <redacted>)"), true);
+  } finally {
+    readinessPreflightPassBudget.ms = saved;
+  }
+});

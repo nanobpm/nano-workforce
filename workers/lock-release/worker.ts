@@ -3,6 +3,7 @@
 // convergence-loop.bpmn (run key `prKey`, issue #1316).
 // Idempotent: releasing a run with no lock row (or one covered by its feature run's lock) is a no-op.
 import type { AppJobHandler } from "@nanobpm/urban";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { lockRunKeyOf, releaseRepoLock } from "../../app/repoLockStore.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
@@ -26,4 +27,4 @@ const handler: AppJobHandler<In> = async (job, app) => {
   return {};
 };
 
-export default handler;
+export default retryingGithubWorker(handler);

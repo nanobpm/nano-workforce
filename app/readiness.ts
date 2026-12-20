@@ -640,11 +640,21 @@ function versionOf(target: string): string | undefined {
  * nano-ide `scripts/publish.mjs` `cmpVersion` so the resolver and the publisher agree on ordering.
  * Missing trailing segments count as 0; returns <0, 0, or >0. */
 export function cmpVersion(a: string, b: string): number {
-  const pa = a.split(".").map(Number);
-  const pb = b.split(".").map(Number);
+  // Compare each component EXACTLY (BigInt) so components above Number.MAX_SAFE_INTEGER never lose
+  // precision and mis-order newest-release selection (issue #1617). A non-digit segment keeps the
+  // legacy Number() coercion semantics (blank → 0, otherwise NaN → treated as equal).
+  const pa = a.split(".");
+  const pb = b.split(".");
   for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
-    const d = (pa[i] ?? 0) - (pb[i] ?? 0);
-    if (d !== 0) return d;
+    const x = (pa[i] ?? "0").trim();
+    const y = (pb[i] ?? "0").trim();
+    if (/^\d+$/.test(x) && /^\d+$/.test(y)) {
+      const d = BigInt(x) - BigInt(y);
+      if (d !== 0n) return d < 0n ? -1 : 1;
+      continue;
+    }
+    const d = Number(x) - Number(y);
+    if (d !== 0 && !Number.isNaN(d)) return d < 0 ? -1 : 1;
   }
   return 0;
 }
@@ -719,7 +729,12 @@ export function cmpSemver(a: string, b: string): number {
  * convention (e.g. `@nanobpm/urban@0.54.0`, `c8ctl-plugin-nano@1.58.0`)? Used to decide whether a
  * repo follows the single-package (`v1.58.0` / bare) convention: a repo is "single-package" only when
  * it emits NO package-scoped tags at all. Anchored on the LAST `@` so scoped npm names (`@org/name@1.0.0`)
- * are recognised. */
+ * are recognised.
+ *
+ * Detection is deliberately INDEPENDENT of a probe's `includePrereleases` opt-in (#1586): a prerelease
+ * `pkg@1.2.0-beta.1` tag still reveals the package-scoped convention, so a repo whose only scoped tags
+ * are prereleases is a monorepo and its `v` tags are ignored. The opt-in only governs which versions
+ * are eligible to resolve; this fails closed (wait/escalate) rather than mis-attributing a `v` tag. */
 function isPackageScopedVersionTag(tag: string): boolean {
   const at = tag.lastIndexOf("@");
   if (at <= 0) return false; // no `@`, or a leading `@` (scoped-name start) with nothing before it

@@ -11,6 +11,7 @@
 import type { AppJobHandler } from "@nanobpm/urban";
 import { abandonTokenFromUrl } from "../../app/abandon.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { requireVariables } from "../../app/requiredVariables.ts";
 import { serialSync } from "../../app/serialTx.ts";
 import { ensurePr, parsePr, terminatePrLoop } from "../../app/service.ts";
@@ -254,4 +255,4 @@ const handler: AppJobHandler<In> = async (job, app) => {
   return {};
 };
 
-export default handler;
+export default retryingGithubWorker(handler);

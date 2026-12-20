@@ -841,22 +841,102 @@ export function startFeature(
 ): Promise<StartFeatureResult> {
   // Per-repo admission mutex (PR #1331), inside the per-feature launch lock: the liveness check,
   // restart/re-seed and instance creation are one admission the lock reconciler never interleaves a grant into.
+  // Lock-free pre-check (issue #1666): a start that would be REFUSED (already active, its PR run still in
+  // flight or being handed off) creates nothing, so it need not queue behind every other holder of the
+  // per-repo lock. Only refusals short-circuit here; anything that might create an instance still goes
+  // through the locks, where `startFeatureSerialized` re-runs the same checks race-safely.
   // The GitHub reads (issue title, size labels) are unbounded I/O, so they run BEFORE the repo mutex
   // (issue #1366): held across them, a slow read would stall every other admission of the repo (e.g.
   // the poller's `submitPr` enrollment) behind this start.
-  return withFeatureLaunchLock(parsed.planKey.toLowerCase(), async () => {
-    const token = process.env.GITHUB_TOKEN ?? "";
-    const [issueTitle, issueLabels] = await Promise.all([
-      fetchIssueTitle(parsed.repo, parsed.number, token),
-      agentSlaOverride ? Promise.resolve<string[]>([]) : fetchIssueLabels(parsed.repo, parsed.number, token),
-    ]);
-    return withRepoLock(parsed.repo, () =>
-      startFeatureSerialized(data, engine, parsed, baseBranch, converge, autoMerge, customInstructions, readiness, humanApproval, autoResolveEscalations, agentSlaOverride, exclusive, {
-        title: issueTitle,
-        labels: issueLabels,
+  return precheckFeatureRefusal(data, parsed, autoResolveEscalations).then(
+    (refused) =>
+      refused ??
+      withFeatureLaunchLock(parsed.planKey.toLowerCase(), async () => {
+        const token = process.env.GITHUB_TOKEN ?? "";
+        const [issueTitle, issueLabels] = await Promise.all([
+          fetchIssueTitle(parsed.repo, parsed.number, token),
+          agentSlaOverride ? Promise.resolve<string[]>([]) : fetchIssueLabels(parsed.repo, parsed.number, token),
+        ]);
+        return withRepoLock(
+          parsed.repo,
+          () =>
+            startFeatureSerialized(data, engine, parsed, baseBranch, converge, autoMerge, customInstructions, readiness, humanApproval, autoResolveEscalations, agentSlaOverride, exclusive, {
+              title: issueTitle,
+              labels: issueLabels,
+            }),
+          "start-feature",
+        );
       }),
+  );
+}
+
+/** A start refused because the feature (or its PR run) is still in flight — nothing was created. The
+ *  start operation maps it to HTTP 409 Conflict (issue #1666), not a 500. */
+export class FeatureStartRefusedError extends Error {
+  override readonly name = "FeatureStartRefusedError";
+}
+
+
+/** The ONE live-run predicate for admission: a dispatched run whose derived edge is non-terminal, or an
+ *  `opened` incarnation the engine has not yet completed (issue #810 §B). */
+function isLiveFeatureRun(t: TrackedFeatureRun | undefined | null): t is TrackedFeatureRun & { process_key: string } {
+  return (
+    !!t &&
+    t.process_key != null &&
+    (!FEATURE_TERMINAL_STATUSES.some((s) => s === t.derived_status) || (t.derived_status === "opened" && t.engine_completed_at == null))
+  );
+}
+
+/** The ONE PR-run refusal classification (handoff pending / PR run in flight), shared by the lock-free
+ *  pre-check and the under-lock re-check. Returns the refusal error, or null to proceed. Read-only. */
+async function prRunRefusal(data: DataLayer, planKey: string, t: TrackedFeatureRun | undefined | null): Promise<FeatureStartRefusedError | null> {
+  if (!t?.pr_key) return null;
+  const childPr = await derivedTrackingTable<{ derived_status: string }>(data, "pull_requests", "pr_key").get(t.pr_key);
+  // A MISSING PR row is not evidence of settledness (issue #1364 review): `pr.converge-feature` writes
+  // `converging` + `pr_key` BEFORE it enrolls the PR, so a redispatch in that window would clear the
+  // association and release the parent's cover while the original handoff is still running.
+  if (!childPr && t.derived_status === "converging") {
+    return new FeatureStartRefusedError(
+      `startFeature(${planKey}): its PR run ${t.pr_key} is still being handed off (no PR run recorded yet) — ` +
+        "wait for the handoff to enroll it, then retry.",
     );
-  });
+  }
+  if (childPr && activeStatusesFor("pull_requests").some((s) => s === childPr.derived_status)) {
+    return new FeatureStartRefusedError(
+      `startFeature(${planKey}): its PR run ${t.pr_key} is still in flight — ` +
+        "wait for that PR to merge or be abandoned (or cancel it) before re-dispatching this issue.",
+    );
+  }
+  return null;
+}
+
+/** Lock-free, read-only refusal pre-check (issue #1666). Throws a refusal, resolves an `already-active`
+ *  result ONLY when the under-lock path would write nothing (no auto-resolve opt-in adoption or
+ *  provenance write), else resolves null so the caller takes the locked path. */
+export async function precheckFeatureRefusal(
+  data: DataLayer,
+  parsed: ParsedIssue,
+  autoResolveEscalationsArg: boolean | undefined,
+): Promise<StartFeatureResult | null> {
+  const t = await featureRunsTracking(data).get(parsed.planKey);
+  if (isLiveFeatureRun(t)) {
+    const incoming = resolveAutoResolveEscalations(autoResolveEscalationsArg);
+    if (incoming.source === "explicit") return null;
+    const current = { flag: t.auto_resolve_escalations, source: await readAutoResolveEscalationsSource(data, `feature:${parsed.planKey}`) };
+    if (adoptsAutoResolveEscalations(incoming, current)) return null;
+    return { featureKey: parsed.planKey, outcome: "already-active", processKey: t.process_key, alreadyRunning: true, baseBranch: t.base_branch };
+  }
+  const refusal = await prRunRefusal(data, parsed.planKey, t);
+  if (refusal) throw refusal;
+  // An unresolved convergence handoff with no PR key yet: the under-lock path defers it read-only
+  // (no cover release, no write) via the SAME canonical liveness predicate, so answer it here too.
+  if (t && t.process_key != null && !t.pr_key) {
+    const { featureRunLiveness } = await import("./repoLockReconciler.ts");
+    if (featureRunLiveness(t, undefined) === "unknown") {
+      return { featureKey: parsed.planKey, outcome: "already-active", processKey: t.process_key, alreadyRunning: true, baseBranch: t.base_branch };
+    }
+  }
+  return null;
 }
 
 async function startFeatureSerialized(
@@ -923,15 +1003,7 @@ async function startFeatureSerialized(
   // (there is no terminated instance to fold to `abandoned`). Without this guard that phantom row
   // would short-circuit every retry as `already-active`, wedging resubmission forever even though
   // nothing was ever dispatched.
-  if (
-    trackedExisting &&
-    trackedExisting.process_key != null &&
-    (!FEATURE_TERMINAL_STATUSES.some((s) => s === trackedExisting.derived_status) ||
-      // `record-feature` writes `opened` BEFORE the instance reaches its End event (issue #810 §B), so
-      // an `opened` incarnation WITHOUT the engine-completion marker may still be live: never launch a
-      // second instance over it. Edge (4)/(2) of the poller stamps the marker once it settles.
-      (trackedExisting.derived_status === "opened" && trackedExisting.engine_completed_at == null))
-  ) {
+  if (isLiveFeatureRun(trackedExisting)) {
     // Live opt-in (issue #1357): an EXPLICIT `autoResolveEscalations: true` adopted onto a live run sets
     // the durable subject-row flag the steward's eligibility reads — the feature twin of `nwf converge`
     // adopting the opt-in onto a live PR loop (`submitPrCritical`). Monotonic: never cleared here. Resolves
@@ -975,26 +1047,9 @@ async function startFeatureSerialized(
   // A settled feature run whose handed-off PR run is still in flight must not be re-dispatched (issue
   // #1316 review): re-seeding clears `pr_key`, the association the PR's terminal release uses to free the
   // hold the feature run retains for it — stranding an exclusive lock or stripping its protection.
-  const childPr = trackedExisting?.pr_key
-    ? await derivedTrackingTable<{ derived_status: string }>(data, "pull_requests", "pr_key").get(trackedExisting.pr_key)
-    : null;
-  // A MISSING PR row is not evidence of settledness (issue #1364 review): `pr.converge-feature` writes
-  // `converging` + `pr_key` BEFORE it enrolls the PR, so a redispatch in that window would clear the
-  // association and release the parent's cover while the original handoff is still running. Fail closed
-  // while the run is at that handoff stage;
-  // the poller's re-enroll edge creates the row, after which the settled/in-flight rules below apply.
-  if (trackedExisting?.pr_key && !childPr && trackedExisting.derived_status === "converging") {
-    throw new Error(
-      `startFeature(${parsed.planKey}): its PR run ${trackedExisting.pr_key} is still being handed off (no PR run recorded yet) — ` +
-        "wait for the handoff to enroll it, then retry.",
-    );
-  }
-  if (trackedExisting?.pr_key && childPr && activeStatusesFor("pull_requests").some((s) => s === childPr.derived_status)) {
-    throw new Error(
-      `startFeature(${parsed.planKey}): its PR run ${trackedExisting.pr_key} is still in flight — ` +
-        "wait for that PR to merge or be abandoned (or cancel it) before re-dispatching this issue.",
-    );
-  }
+  // ONE classification shared with the lock-free pre-check (issue #1666) — re-run here under the locks.
+  const prRefusal = await prRunRefusal(data, parsed.planKey, trackedExisting);
+  if (prRefusal) throw prRefusal;
   // The PR settled, but its terminal cleanup (which frees the hold this feature retained for it) runs
   // AFTER the terminal status write and can fail (issue #1364 review). Release that retained cover now and
   // confirm it is gone BEFORE re-seeding clears `pr_key` — otherwise the hold is orphaned for good.

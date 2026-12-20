@@ -194,6 +194,23 @@ const bumpEpoch = (key: string): number => {
   return n;
 };
 
+/** Lock-wait observability (issue #1666): a caller that waits longer than this for the per-repo lock
+ *  is logged with the repo, its own label, the wait, and the label of the holder it queued behind. */
+export const REPO_LOCK_WAIT_WARN_MS = 2_000;
+export type RepoLockWaitWarning = { repo: string; label: string; waitMs: number; holder: string };
+let lockWaitWarnMs = REPO_LOCK_WAIT_WARN_MS;
+let lockWaitSink: (w: RepoLockWaitWarning) => void = (w) =>
+  console.warn(`[repo-lock] slow lock wait: repo=${w.repo} caller=${w.label} waited=${w.waitMs}ms holder=${w.holder}`);
+/** Test seam: override the slow-wait threshold and sink; call with no argument to restore defaults. */
+export function configureRepoLockWaitWarning(opts?: { thresholdMs?: number; sink?: (w: RepoLockWaitWarning) => void }): void {
+  lockWaitWarnMs = opts?.thresholdMs ?? REPO_LOCK_WAIT_WARN_MS;
+  lockWaitSink =
+    opts?.sink ??
+    ((w) => console.warn(`[repo-lock] slow lock wait: repo=${w.repo} caller=${w.label} waited=${w.waitMs}ms holder=${w.holder}`));
+}
+/** The label of the current holder per repo key (for the slow-wait warning). */
+const repoHolders = new Map<string, string>();
+
 /** Per-repo ADMISSION generation (issue #1366 review): bumped on entry to every critical section that
  *  may admit a tracked run — i.e. every one except the lock-bookkeeping sections run through
  *  {@link withRepoLockBookkeeping} (which only move `repo_locks` rows). A pass-memoised scan is reused
@@ -201,13 +218,14 @@ const bumpEpoch = (key: string): number => {
 const admissionGens = new Map<string, number>();
 const bookkeeping = new AsyncLocalStorage<boolean>();
 /** {@link withRepoLock} for a section that only re-plans lock rows and never admits a tracked run. */
-function withRepoLockBookkeeping<T>(repo: string, fn: () => Promise<T>): Promise<T> {
-  return bookkeeping.run(true, () => withRepoLock(repo, fn));
+function withRepoLockBookkeeping<T>(repo: string, fn: () => Promise<T>, label = "bookkeeping"): Promise<T> {
+  return bookkeeping.run(true, () => withRepoLock(repo, fn, label));
 }
 
 /** Run `fn` holding the per-repo lock of `repo` (re-entrant within the same async context). Engine
- *  publishes scheduled with {@link deferUntilUnlocked} inside it run after the outermost lock is left. */
-export function withRepoLock<T>(repo: string, userFn: () => Promise<T>): Promise<T> {
+ *  publishes scheduled with {@link deferUntilUnlocked} inside it run after the outermost lock is left.
+ *  `label` names the caller in the slow-wait warning (issue #1666). */
+export function withRepoLock<T>(repo: string, userFn: () => Promise<T>, label = "unlabelled"): Promise<T> {
   const key = normaliseRepo(repo);
   // An admitting section bumps the generation on entry AND on completion (issue #1366 review): a scan
   // taken while it ran may miss the run it admits afterwards, so it must not be reused once it completes.
@@ -250,7 +268,17 @@ export function withRepoLock<T>(repo: string, userFn: () => Promise<T>): Promise
   const parent = heldContext();
   const next: RepoLockContext = { key, parent, done: false, deferred: parent ? parent.deferred : { jobs: [], active: 0 }, reentrant: new Set() };
   next.deferred.active++;
+  const queuedAt = Date.now();
   const body = async () => {
+    const waitMs = Date.now() - queuedAt;
+    if (waitMs > lockWaitWarnMs) {
+      try {
+        lockWaitSink({ repo: key, label, waitMs, holder: repoHolders.get(key) ?? "none" });
+      } catch {
+        // observability must never break the lock
+      }
+    }
+    repoHolders.set(key, label);
     bumpEpoch(key);
     try {
       return await repoHeld.run(next, fn);
@@ -270,7 +298,10 @@ export function withRepoLock<T>(repo: string, userFn: () => Promise<T>): Promise
   );
   repoChains.set(key, tail);
   tail.then(() => {
-    if (repoChains.get(key) === tail) repoChains.delete(key);
+    if (repoChains.get(key) === tail) {
+      repoChains.delete(key);
+      repoHolders.delete(key);
+    }
   });
   // The mutex is released once `run` settles; flush the deferred publishes only then, outside any lock —
   // and only when this was the LAST level sharing the queue still holding (or awaiting) its mutex: an
@@ -387,10 +418,10 @@ function outsideRepoLocks<T>(fn: () => T): T {
 /** Run `fn` under the per-repo lock ONLY if it is free now (or held by this async context); otherwise
  *  resolve `undefined`. The reconciler uses it so a busy repo is retried next pass instead of stalling
  *  the poller behind an admission's unbounded I/O. */
-export function tryRepoLock<T>(repo: string, fn: () => Promise<T>): Promise<T | undefined> {
+export function tryRepoLock<T>(repo: string, fn: () => Promise<T>, label = "unlabelled"): Promise<T | undefined> {
   const key = normaliseRepo(repo);
   if (!holds(key) && repoChains.has(key)) return Promise.resolve(undefined);
-  return withRepoLock(repo, fn);
+  return withRepoLock(repo, fn, label);
 }
 
 async function rowsFor(data: DataLayer, repo: string): Promise<RepoLockRow[]> {
@@ -605,7 +636,7 @@ export function regrantRepoLocks(data: DataLayer, engine: EngineClient | null, r
     // A caller already holding the mutex (the reconciler under `tryRepoLock`) decides in its OWN critical
     // section (issue #1366 review): a nested re-entry would bump the epoch and register a re-entrant body,
     // invalidating the snapshot it just took and forcing a second history-sized scan under the mutex.
-    return holds(r) ? run() : withRepoLockBookkeeping(r, run);
+    return holds(r) ? run() : withRepoLockBookkeeping(r, run, "regrant");
   });
 }
 
@@ -832,7 +863,7 @@ export async function admitRepoLock(data: DataLayer, input: { repo: string; runK
         `INSERT INTO "repo_locks" ("repo","run_key","mode","state","requested_at","granted_at","process_key") VALUES (?,?,'shared','${ADMITTED}',?,NULL,NULL) ON CONFLICT("repo","run_key") DO NOTHING`,
         [repo, input.runKey, ts],
       );
-  });
+  }, "admit");
 }
 
 export interface AcquireResult {
@@ -913,7 +944,7 @@ export async function acquireRepoLock(
       );
     }
     return { granted, mode: lockModeOf(mine?.mode ?? input.mode) };
-  });
+  }, "acquire");
 }
 
 /** The current owning incarnation of a tracked run, used to FENCE an operator-override tombstone
@@ -1008,7 +1039,7 @@ export async function releaseRepoLock(
     }
     const { grants: granted } = await regrant(data, engine, input.repo, ts, tracked);
     return { released: res.changed + parents + tombstoned > 0, granted };
-  });
+  }, "release");
 }
 
 /**
@@ -1061,7 +1092,7 @@ export async function releaseRepoLocksForProcess(data: DataLayer, engine: LockEn
       const parents = await releaseRetainingParents(data, r, prKey, true);
       await regrant(data, engine, r, new Date().toISOString(), tracked);
       return own.changed + parents;
-    });
+    }, "release-for-process");
     released += n;
   }
   return released;
@@ -1260,7 +1291,7 @@ export async function rebindRepoLocks(
     const locked = repos;
     const run = (i: number): Promise<string[] | null> =>
       i < locked.length
-        ? withRepoLock(locked[i] ?? "", () => run(i + 1))
+        ? withRepoLock(locked[i] ?? "", () => run(i + 1), "rebind")
         : serialTx(data.open(), async (q) => {
             const now = await reposOf(q);
             if (now.some((r) => !locked.includes(r))) return [...new Set([...locked, ...now])].sort();
@@ -1285,6 +1316,7 @@ export async function withRepoLocksOf<T>(
   baseRepo: string,
   keys: () => Promise<readonly (string | null | undefined)[]>,
   fn: () => Promise<T>,
+  label = "unlabelled",
 ): Promise<T> {
   const reposOf = async (): Promise<string[]> => {
     const ks = [...new Set((await keys()).filter((k): k is string => !!k))];
@@ -1300,7 +1332,7 @@ export async function withRepoLocksOf<T>(
     const locked = repos;
     const run = (i: number): Promise<T | typeof WIDENED> =>
       i < locked.length
-        ? withRepoLock(locked[i] ?? "", () => run(i + 1))
+        ? withRepoLock(locked[i] ?? "", () => run(i + 1), label)
         : (async () => {
             const now = await reposOf();
             if (now.some((r) => !locked.includes(r))) {
@@ -1725,7 +1757,7 @@ export async function grantCoveredPrRun(
     // A still-queued exclusive own request under a weaker (shared) cover is not protected: keep the run
     // waiting rather than reporting a grant it lacks.
     return (await grantRowRedundantUnderCover(data, repo, input.prKey, input.processKey, input.mode ?? null)) ? "granted" : "fenced";
-  });
+  }, "grant-covered-pr");
 }
 
 /**
@@ -1744,7 +1776,7 @@ export async function rebindRepoLock(data: DataLayer, input: { repo: string; run
         repo,
         input.runKey,
       ]);
-  });
+  }, "rebind");
 }
 
 /** Release PR run `prKey`'s lock on its terminal edge (merged / abandoned — issue #1316). Incarnation-
@@ -1829,7 +1861,7 @@ export async function parkPrRunSharedHold(
       await regrant(data, engine, repo, now ?? new Date().toISOString(), tracked);
     }
     return res.changed > 0 ? "parked" : "kept";
-  });
+  }, "park");
   return home;
 }
 
@@ -1865,7 +1897,7 @@ export async function reacquireParkedPrRunLock(
       if (!cur || cur.status !== expect.status || ownerOf(cur.process_key) !== ownerOf(expect.processKey)) return false;
     }
     return reacquireUnderMutex(data, engine, repo, prKey, ts, tracked);
-  });
+  }, "reacquire-parked");
 }
 
 /** Claim the repo lock for merge-loop remediation work (`pr.merge-stall-probe` — issue #1316 review):
@@ -1897,7 +1929,7 @@ export async function claimMergeWorkLock(
     if (owner !== null && (!cur || (cur.process_key == null ? "" : String(cur.process_key)) !== owner)) return false;
     if (cur && HOLD_PARKING_STAGES.has(cur.status)) return false;
     return reacquireUnderMutex(data, engine, repo, prKey, ts, tracked);
-  });
+  }, "claim-merge-work");
 }
 
 /** Commit merge-loop remediation work (`pr.merge-stall-probe` — issue #1364 review) once the probe has
@@ -1942,7 +1974,7 @@ export async function commitMergeWork(
     const res = await db.exec(`UPDATE "pull_requests" SET "status" = 'merging', "updated_at" = ? WHERE "pr_key" = ? AND "status" = 'waiting_merge'`, [ts, prKey]);
     // A zero-row update is only a success when it is this owner's own (verified) idempotent claim.
     return res.changed > 0 || (await fenced());
-  });
+  }, "commit-merge-work");
 }
 
 /** The repository-history scan a reacquire needs, taken ONLY when PR run `prKey`'s own row or a

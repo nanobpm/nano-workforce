@@ -4,6 +4,7 @@
 import type { AppJobHandler } from "@nanobpm/urban";
 import { abandonTokenFromUrl } from "../../app/abandon.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { withMergePolicyLock } from "../../app/mergePolicyLock.ts";
 import { withRepoLocksOf } from "../../app/repoLockStore.ts";
 import { maybeStartRetro } from "../../app/retro.ts";
@@ -162,7 +163,7 @@ const handler: AppJobHandler<In> = async (job, app) => {
   // cancel the engine later refuses) — under the lock a cancellation row is settled.
   const affectedKeys = async () => [prKey, ownerKey];
   const repoLocked = () =>
-    withRepoLocksOf(app.data, repo, affectedKeys, () => (ownerKey != null ? withMergePolicyLock(ownerKey, handoff) : handoff()));
+    withRepoLocksOf(app.data, repo, affectedKeys, () => (ownerKey != null ? withMergePolicyLock(ownerKey, handoff) : handoff()), "finalize-handoff");
   const lockedHandoff = () => (ownerKey != null ? withCancelKeyLock(ownerKey, repoLocked) : repoLocked());
   let status = await lockedHandoff();
   // Bounded: one unlocked preparation, then one re-check. A policy that flips again between them
@@ -198,4 +199,4 @@ const handler: AppJobHandler<In> = async (job, app) => {
   return { finalizeStatus: status };
 };
 
-export default handler;
+export default retryingGithubWorker(handler);
