@@ -8,7 +8,7 @@ import { runRelease } from "../workers/issue-claim-release/worker.ts";
 import { ESCALATION_TASK_ELEMENTS, HUMAN_COMPLETABLE_ELEMENTS } from "./agentCompletion.ts";
 import { STEWARD_NEVER_RESOLVE_ELEMENTS } from "./escalationSteward.ts";
 import { assigneeWriteLanded, type ClaimIo, type ClaimLedger, type ClaimLedgerState, claimIssue, decideClaim, formatHolders, releaseIssueClaim, shouldRelease } from "./issueClaim.ts";
-import { reconcileIssueClaims } from "./issueClaimStore.ts";
+import { type ClaimBackoff, reconcileIssueClaims } from "./issueClaimStore.ts";
 import type { RunLiveness } from "./repoLockReconciler.ts";
 import { ISSUE_CLAIM_ESCALATION_ELEMENT, issueClaimEscalationQuestion, userTaskKindLabel } from "./userTasks.ts";
 
@@ -770,4 +770,91 @@ test("reconcileIssueClaims: the wall-clock budget stops GitHub calls and the cur
   const r2 = await pass();
   assert.deepEqual(seen, [1, 2, 3, 4]);
   assert.equal(r2.deferred, 2);
+});
+
+function heldClaims(ledger: ReturnType<typeof memLedger>) {
+  return async () =>
+    [...ledger.rows].filter(([, s]) => s === "held" || s === "release_pending").map(([key, state]) => {
+      const [run_key, repo, n] = key.split("|");
+      return { run_key, repo, issue_number: Number(n), state };
+    });
+}
+
+test("reconcileIssueClaims: backoff doubles per failure, caps at maxBackoffMs, and resets on success (#1696)", async () => {
+  const ledger = memLedger();
+  await ledger.mark("r1", "o/r", 1, "held");
+  const key = "r1|o/r|1";
+  let t = 0;
+  const backoff: ClaimBackoff = new Map();
+  const limits = { baseBackoffMs: 1000, maxBackoffMs: 4000, outageAfter: 99, maxRows: 99, budgetMs: 1e9 };
+  let state: "open" | "closed" | null = null;
+  const pass = () =>
+    reconcileIssueClaims({ claims: heldClaims(ledger), ledger, io: fakeIo([]), liveness: async () => "ended" as RunLiveness, issueState: async () => state, limits, backoff, now: () => t });
+  const delays: number[] = [];
+  for (let i = 0; i < 4; i++) {
+    t = backoff.get(key)?.until ?? t;
+    await pass();
+    const e = backoff.get(key);
+    assert.ok(e);
+    assert.equal(e.failures, i + 1);
+    delays.push(e.until - t);
+  }
+  assert.deepEqual(delays, [1000, 2000, 4000, 4000]);
+  // Deferred before the backoff elapses: no read happens and the entry is unchanged.
+  const before = backoff.get(key);
+  t += 1;
+  const r = await pass();
+  assert.equal(r.deferred, 1);
+  assert.deepEqual(backoff.get(key), before);
+  // A successful read (closed issue -> retained) deletes the entry.
+  t = before?.until ?? t;
+  state = "closed";
+  await pass();
+  assert.equal(backoff.has(key), false);
+  // A later failure on the same key starts again at baseBackoffMs.
+  await ledger.mark("r1", "o/r", 1, "held");
+  state = null;
+  await pass();
+  assert.deepEqual(backoff.get(key), { failures: 1, until: t + 1000 });
+});
+
+test("reconcileIssueClaims: an unconfirmed release is pending, backs off, is deferred, and resets on success (#1696)", async () => {
+  const ledger = memLedger();
+  await ledger.mark("r1", "o/r", 1, "release_pending", undefined, [], "nwf");
+  const key = "r1|o/r|1";
+  let t = 0;
+  const backoff: ClaimBackoff = new Map();
+  const limits = { baseBackoffMs: 1000, maxBackoffMs: 4000, outageAfter: 99, maxRows: 99, budgetMs: 1e9 };
+  const io = fakeIo(["nwf"]);
+  let removeOk = false;
+  io.removeAssignee = async () => removeOk;
+  const pass = () =>
+    reconcileIssueClaims({ claims: heldClaims(ledger), ledger, io, liveness: async () => "ended" as RunLiveness, issueState: async () => "open", limits, backoff, now: () => t });
+  const r1 = await pass();
+  assert.deepEqual(r1.pending, [{ repo: "o/r", issueNumber: 1, runKey: "r1" }]);
+  assert.deepEqual(backoff.get(key), { failures: 1, until: 1000 });
+  t = 999;
+  const r2 = await pass();
+  assert.equal(r2.deferred, 1);
+  assert.equal(r2.pending.length, 0);
+  assert.deepEqual(backoff.get(key), { failures: 1, until: 1000 });
+  t = 1000;
+  await pass();
+  assert.deepEqual(backoff.get(key), { failures: 2, until: 3000 });
+  // A confirmed release deletes the entry.
+  t = 3000;
+  removeOk = true;
+  io.removeAssignee = async (_r, _n, login) => {
+    io.list = io.list.filter((a) => a !== login);
+    return true;
+  };
+  const r4 = await pass();
+  assert.equal(r4.released.length, 1);
+  assert.equal(backoff.has(key), false);
+  // The next failure on a fresh claim for the same key starts again at baseBackoffMs.
+  await ledger.mark("r1", "o/r", 1, "release_pending", undefined, [], "nwf");
+  io.list = ["nwf"];
+  io.removeAssignee = async () => false;
+  await pass();
+  assert.deepEqual(backoff.get(key), { failures: 1, until: 4000 });
 });
