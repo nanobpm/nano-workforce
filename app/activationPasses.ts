@@ -126,8 +126,9 @@ export async function pollAgentActivationsImpl(
   // Issue #1717: a scan aborted by the collector's timeout is not fresh — it must never write a sample,
   // and the sample is stamped with the completion time, never an older pass-start time.
   if (!complete || observationFailed || signal?.aborted) return "incomplete";
-  sampleCapacity(data, seen, Date.now(), liveJobKeys);
-  return "complete";
+  // Issue #1717: a failed required write (capacity or pipeline sample) is not a fresh sample — report
+  // it so the collector does not advance `lastSuccessAt` over a sample that was never written.
+  return sampleCapacity(data, seen, Date.now(), liveJobKeys) ? "complete" : "incomplete";
 }
 
 let lastGithubUsageRollupHour = -1;
@@ -152,15 +153,18 @@ export function sampleGithubUsage(data: DataLayer, rateLimitBody: unknown, nowMs
 let lastCapacityRollupHour = -1;
 
 /** Issue #1262: write the change-only capacity sample for this pass and, once per hour, fold complete
- * hours into `capacity_hourly` and prune the raw samples and the activation ledger. Best-effort. */
+ * hours into `capacity_hourly` and prune the raw samples and the activation ledger. Never throws.
+ * Returns whether the REQUIRED writes (capacity + pipeline samples) succeeded; the hourly
+ * rollup/prune stays best-effort and does not affect the result. */
 export function sampleCapacity(
   data: DataLayer,
   jobs: readonly CapacityJob[],
   nowMs: number,
   liveJobKeys: readonly string[] = [],
-): void {
+): boolean {
   const db = typeof data.source === "function" ? data.source()?.db : undefined;
-  if (!db) return;
+  if (!db) return false;
+  let state: ReturnType<typeof deriveCapacityState>;
   try {
     const registry = currentPresenceRegistry();
     const claims = currentClaimRegistry();
@@ -172,13 +176,19 @@ export function sampleCapacity(
           busy: w.jobKeys.length > 0,
         }))
       : [];
-    const state = deriveCapacityState(jobs, workers, { now: nowMs, baseTypes: AGENT_SLA_JOB_TYPES });
+    state = deriveCapacityState(jobs, workers, { now: nowMs, baseTypes: AGENT_SLA_JOB_TYPES });
     recordCapacitySamples(db, state, new Date(nowMs).toISOString());
-    try {
-      recordPipeline(db, state, nowMs);
-    } catch (err) {
-      console.error(`[poller] pipeline sample: ${err instanceof Error ? err.message : String(err)}`);
-    }
+  } catch (err) {
+    console.error(`[poller] capacity sample: ${err instanceof Error ? err.message : String(err)}`);
+    return false;
+  }
+  try {
+    recordPipeline(db, state, nowMs);
+  } catch (err) {
+    console.error(`[poller] pipeline sample: ${err instanceof Error ? err.message : String(err)}`);
+    return false;
+  }
+  try {
     const hour = Math.floor(nowMs / 3_600_000);
     // Advance the hour marker only after the rollup actually ran: a deferral (another transaction
     // open on the shared connection) or a throw retries on the next pass, not next hour.
@@ -187,8 +197,9 @@ export function sampleCapacity(
       lastCapacityRollupHour = hour;
     }
   } catch (err) {
-    console.error(`[poller] capacity sample: ${err instanceof Error ? err.message : String(err)}`);
+    console.error(`[poller] capacity rollup: ${err instanceof Error ? err.message : String(err)}`);
   }
+  return true;
 }
 
 /** The activation-ledger key for one open job, or `null` when the job is not SLA-bounded. A

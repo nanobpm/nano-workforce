@@ -234,3 +234,60 @@ test("pollAgentActivationsImpl reports a non-OK engine answer as incomplete", as
     globalThis.fetch = prev;
   }
 });
+
+test("a timed-out scan that ignores its signal keeps the single-flight guard until it settles", async () => {
+  const clock = fakeClock();
+  const first = deferred<ScanOutcome>();
+  let calls = 0;
+  let concurrent = 0;
+  let maxConcurrent = 0;
+  const c = createActivationCollector({
+    timers: clock.t,
+    timeoutMs: 30_000,
+    scan: async () => {
+      calls++;
+      concurrent++;
+      maxConcurrent = Math.max(maxConcurrent, concurrent);
+      try {
+        return calls === 1 ? await first.promise : "complete";
+      } finally {
+        concurrent--;
+      }
+    },
+  });
+  c.start();
+  await clock.advance(31_000);
+  assertEquals(c.health().phase, "failed", "timeout is recorded on time");
+  await clock.advance(2 * MIN);
+  assertEquals(calls, 1, "no overlapping scan while the timed-out one is still running");
+  assertEquals(c.health().skippedTicks, 2);
+  let stopped = false;
+  const stopping = c.stop().then(() => {
+    stopped = true;
+  });
+  await clock.advance(0);
+  assertEquals(stopped, false, "stop waits for the real scan to settle");
+  first.resolve("complete");
+  await stopping;
+  assertEquals(maxConcurrent, 1);
+  assertEquals(c.health().lastSuccessAt, null, "the late completion never counts as fresh");
+});
+
+test("a scan running past its next slot reports slow with its current elapsed time", async () => {
+  const clock = fakeClock();
+  const second = deferred<ScanOutcome>();
+  let calls = 0;
+  const c = createActivationCollector({
+    timers: clock.t,
+    timeoutMs: 110_000,
+    scan: () => (++calls === 1 ? Promise.resolve<ScanOutcome>("complete") : second.promise),
+  });
+  c.start();
+  await clock.advance(MIN);
+  assertEquals(c.health().phase, "healthy", "in flight but within its slot");
+  await clock.advance(MIN + 5_000);
+  assertEquals(c.health().phase, "slow");
+  assertEquals(c.health().lastDurationMs, MIN + 5_000);
+  second.resolve("complete");
+  await c.stop();
+});

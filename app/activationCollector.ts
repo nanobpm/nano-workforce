@@ -98,6 +98,8 @@ export function createActivationCollector(opts: ActivationCollectorOptions): Act
   let anchor = 0;
   let timer: (() => void) | null = null;
   let running: Promise<void> | null = null;
+  /** Start time of the in-flight scan (null when idle) — health reports an overdue scan as slow. */
+  let inFlightSince: number | null = null;
   let controller: AbortController | null = null;
   let stopped = false;
   let started = false;
@@ -113,36 +115,42 @@ export function createActivationCollector(opts: ActivationCollectorOptions): Act
   const runOnce = async () => {
     const begin = t.now();
     h.lastAttemptAt = begin;
+    inFlightSince = begin;
     const ac = new AbortController();
     controller = ac;
-    let resolveTimeout: (v: "timeout") => void = () => {};
-    const timedOut = new Promise<"timeout">((resolve) => {
-      resolveTimeout = resolve;
-    });
+    let recorded = false;
+    // Record the attempt's verdict exactly once: at timeout (so health turns failed on time) or when
+    // the scan settles. Ownership of the single-flight guard stays with the ACTUAL scan promise
+    // (issue #1717 review): a timed-out scan that ignores its signal still blocks the next tick and
+    // `stop()` until it settles, so scans never overlap.
+    const record = (outcome: ScanOutcome | "timeout" | "error") => {
+      if (recorded) return;
+      recorded = true;
+      const end = t.now();
+      h.lastDurationMs = end - begin;
+      if (stopped) return;
+      if (outcome === "complete" && !ac.signal.aborted) {
+        h.phase = h.consecutiveFailures > 0 ? "recovered" : end - begin > intervalMs ? "slow" : "healthy";
+        h.consecutiveFailures = 0;
+        h.lastSuccessAt = end;
+      } else {
+        if (h.consecutiveFailures === 0) log(`[activation-collector] scan ${outcome === "complete" ? "aborted" : outcome}; retrying next tick`);
+        h.consecutiveFailures += 1;
+        h.phase = "failed";
+      }
+    };
     const cancelTimeout = t.setTimeout(() => {
       ac.abort();
-      resolveTimeout("timeout");
+      record("timeout");
     }, timeoutMs);
-    let outcome: ScanOutcome | "timeout" | "error";
     try {
-      outcome = await Promise.race([opts.scan(ac.signal), timedOut]);
+      record(await opts.scan(ac.signal));
     } catch {
-      outcome = "error";
+      record("error");
     } finally {
       cancelTimeout();
       controller = null;
-    }
-    const end = t.now();
-    h.lastDurationMs = end - begin;
-    if (stopped) return;
-    if (outcome === "complete" && !ac.signal.aborted) {
-      h.phase = h.consecutiveFailures > 0 ? "recovered" : end - begin > intervalMs ? "slow" : "healthy";
-      h.consecutiveFailures = 0;
-      h.lastSuccessAt = end;
-    } else {
-      if (h.consecutiveFailures === 0) log(`[activation-collector] scan ${outcome === "complete" ? "aborted" : outcome}; retrying next tick`);
-      h.consecutiveFailures += 1;
-      h.phase = "failed";
+      inFlightSince = null;
     }
   };
 
@@ -177,7 +185,19 @@ export function createActivationCollector(opts: ActivationCollectorOptions): Act
       controller?.abort();
       await running;
     },
-    health: () => ({ ...h }),
+    health: () => {
+      const snap = { ...h };
+      // A scan still running past its next slot means the newest sample is ageing un-replaced:
+      // report it as slow now (with its current elapsed time), not only once it finishes or times out.
+      if (inFlightSince !== null && !stopped && snap.phase !== "failed") {
+        const elapsed = t.now() - inFlightSince;
+        if (elapsed > intervalMs) {
+          snap.phase = "slow";
+          snap.lastDurationMs = elapsed;
+        }
+      }
+      return snap;
+    },
   };
 }
 

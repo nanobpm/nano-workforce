@@ -198,7 +198,7 @@ test("sampleCapacity (poller pass) records the sweep's jobs and is change-only a
   const origError = console.error;
   console.error = (...a: unknown[]) => errors.push(a);
   try {
-    sampleCapacity(data, jobs, T0 + 60_000);
+    assertEquals(sampleCapacity(data, jobs, T0 + 60_000), true, "required writes succeeded");
   } finally {
     console.error = origError;
   }
@@ -531,4 +531,17 @@ test("#1265 wait histograms merge and yield nearest-rank percentiles", () => {
   assertEquals([histPercentile(h, 50), histPercentile(h, 90), histPercentile([], 90)], [2, 9, null]);
   assertEquals(parseWaitHist("nope"), null);
   assertEquals(parseWaitHist(null), null);
+});
+
+test("sampleCapacity reports failure when a required pipeline write fails (issue #1717)", async () => {
+  const { sampleCapacity } = await import("./activationPasses.ts");
+  const db = memDb();
+  const data = { source: () => ({ db }) } as never;
+  const origError = console.error;
+  console.error = () => {};
+  try {
+    assertEquals(sampleCapacity(data, [{ type: "senior:feature", worker: null, firstSeenAt: iso(T0) }], T0 + 60_000), false);
+  } finally {
+    console.error = origError;
+  }
 });
