@@ -286,11 +286,13 @@ export async function autoAcknowledgeClearedReadiness(
       // finalises (COMPLETED, no competing actor), re-drives (still OPEN) or releases (CANCELED).
       // Should restoring the row fail, reconcile finds no ledger row and releases the claim.
       // Reuse a row that survived a failed best-effort rollback, so an attempt never carries two
-      // attribution rows (review r4991147770).
+      // attribution rows (review r4991147770). A surviving REVERTED row (an operator reverted this
+      // attempt and the rollback DELETE failed) is the operator's veto: never restore attribution over
+      // it, so reconcile finds no live row and releases the claim (review r4991179055).
       const actorId = `${STEWARD_AGENT_ID_PREFIX}${stewardInstanceKey}`;
       try {
         const surviving = (await taskCompletions(deps.data).find({ user_task_key: key })).some(
-          (c) => c.actor_kind === "agent" && c.actor_id === actorId && c.reverted !== 1,
+          (c) => c.actor_kind === "agent" && c.actor_id === actorId,
         );
         if (!surviving) await taskCompletions(deps.data).insert({
           user_task_key: key, process_instance_key: row.process_key ?? null, element_id: row.element_id, actor_kind: "agent",

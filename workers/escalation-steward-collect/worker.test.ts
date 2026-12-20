@@ -613,3 +613,43 @@ test("autoAcknowledgeClearedReadiness: a failed rollback delete never leaves two
     assertEquals(ledger.map((r) => r.actor_id), ["escalation-steward:NEW"]);
   });
 });
+
+test("autoAcknowledgeClearedReadiness: a reverted row surviving a failed rollback is never re-attributed (review r4991179055)", async () => {
+  const { autoAcknowledgeClearedReadiness } = await import("../../app/readinessAutoAck.ts");
+  const { taskCompletions } = await import("../../app/agentCompletion.ts");
+  await withReadinessApp(false, async (data) => {
+    const [row] = await data.open().query<UserTaskRowForTest>(`SELECT * FROM "user_tasks" WHERE "user_task_key" = 'UT-RD'`);
+    // The rollback DELETE fails, so the attribution row written before the engine call survives.
+    const failingDelete = new Proxy(data, {
+      get(target, prop, recv) {
+        if (prop !== "table") {
+          const v: unknown = Reflect.get(target, prop, recv);
+          return typeof v === "function" ? v.bind(target) : v;
+        }
+        return (name: string, pk: string) => {
+          const t = target.table(name, pk);
+          if (name !== "task_completions") return t;
+          return new Proxy(t, { get: (tt, p, r) => {
+            if (p === "delete") return () => Promise.reject(new Error("db locked"));
+            const v: unknown = Reflect.get(tt, p, r);
+            return typeof v === "function" ? v.bind(tt) : v;
+          } });
+        };
+      },
+    });
+    const engine = {
+      completeUserTask: async () => {
+        await data.open().exec(`UPDATE "task_completions" SET "reverted" = 1, "reverted_by" = 'alice' WHERE "user_task_key" = 'UT-RD'`);
+        throw new Error("socket hang up");
+      },
+    };
+    const out = await autoAcknowledgeClearedReadiness(
+      { data: failingDelete, engine: engine as never, readProbe: () => Promise.resolve({ kind: "issue" }), runProbe: () => Promise.resolve({ ready: true, detail: "closed" }) },
+      [row as never],
+      "NEW",
+    );
+    assertEquals(out[0].outcome, "fenced");
+    const ledger = await taskCompletions(data).find({ user_task_key: "UT-RD" });
+    assertEquals(ledger.map((r) => [r.actor_id, r.reverted]), [["escalation-steward:NEW", 1]]);
+  });
+});
