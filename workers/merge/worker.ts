@@ -111,6 +111,9 @@ interface Out extends Record<string, unknown> {
   /** Issue #901: the failing-check count/names read at land time, for the fix-ci route. */
   attemptFailingChecks?: number;
   attemptFailingChecksList?: string;
+  /** Issue #898: on `blocked`, which guard refused the merge (`base-guard`, `github-refusal`), so the
+   * escalation and engine variables name the cause directly. */
+  mergeBlockMethod?: string;
 }
 
 // The backstop's review reader — the SAME shape the converge-gate binds (`{ body, commitId }`,
@@ -768,6 +771,7 @@ export function makeHandler(deps: {
     return {
       mergeStatus: "blocked",
       status: "blocked",
+      mergeBlockMethod: "base-guard",
       question:
         `This PR targets '${guard.base}', which has already merged into '${guard.defaultBranch}'. ` +
         `Merging now would land into a dead-end branch and never reach '${guard.defaultBranch}'. ` +
@@ -1233,6 +1237,7 @@ export function makeHandler(deps: {
       blocked: async (o) => ({
         mergeStatus: "blocked",
         status: "blocked",
+        mergeBlockMethod: "github-refusal",
         ...landTimeFailingChecks(
           checksRefusal
             ? await boundedRead((signal) => withGithubCancel(signal, () => readPrState(repo, prNumber)), holdBudgetMs)

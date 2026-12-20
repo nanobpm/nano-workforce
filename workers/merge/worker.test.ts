@@ -414,6 +414,7 @@ test("pr.merge routes a refused merge through the blocked branch (escalation pay
       assertEquals(out.status, "blocked");
       assertEquals(typeof out.question, "string");
       assertEquals((out.question as string).startsWith("Automated merge was blocked:"), true);
+      assertEquals(out.mergeBlockMethod, "github-refusal", "issue #898: the refusal names its cause");
 
       // Attempted a real merge PUT (not an enqueue comment), and recorded a blocked audit row.
       assertEquals(
