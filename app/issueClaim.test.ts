@@ -527,3 +527,51 @@ test("releaseIssueClaim: a release racing terminal reconciliation never removes 
   assert.deepEqual(io.list, ["nwf"]);
   assert.equal(ledger.rows.get("f1|o/r|1"), "retained");
 });
+
+test("claimIssue: a reseed between the launch and instance reads cannot pass a stale job (PR #1669 review)", async () => {
+  // Split reads straddling the reseed see L1 (launch, read first) then a cleared instance; the one-row
+  // snapshot sees the reseeded run (L2, unbound) and fences the stale L1 job.
+  const ledger = Object.assign(memLedger(), {
+    currentLaunch: async () => "L1",
+    currentInstance: async () => null,
+    currentRun: async () => ({ launch: "L2", instance: null }),
+  });
+  const io = fakeIo([]);
+  const r = await claimIssue(io, "o/r", 1, { ref: { ledger, runKey: "f1", instance: "old", launch: "L1" } });
+  assert.deepEqual(r, { outcome: "unknown", holders: [], claimedByUs: false });
+  assert.deepEqual(io.calls, []);
+});
+
+test("claimIssue: a reseed landing during the reads or the write never leaves the stale job assigned (PR #1669 review)", async () => {
+  // Variant 1: reseeded while the assignee read awaited GitHub -> no write at all.
+  let run = { launch: "L1", instance: "old" as string | null };
+  const ledger = Object.assign(memLedger(), { currentRun: async () => run });
+  const io = fakeIo([]);
+  const read = io.assignees.bind(io);
+  io.assignees = async (repo, n) => {
+    run = { launch: "L2", instance: null };
+    return await read(repo, n);
+  };
+  assert.equal((await claimIssue(io, "o/r", 1, { ref: { ledger, runKey: "f1", instance: "old", launch: "L1" } })).outcome, "unknown");
+  assert.deepEqual(io.list, []);
+  assert.equal(ledger.rows.get("f1|o/r|1"), undefined);
+  // Variant 2: reseeded during the POST -> the stale job withdraws what it added.
+  run = { launch: "L1", instance: "old" };
+  const io2 = fakeIo([]);
+  const add = io2.addAssignee.bind(io2);
+  io2.addAssignee = async (repo, n, login) => {
+    run = { launch: "L2", instance: null };
+    return await add(repo, n, login);
+  };
+  const ledger2 = Object.assign(memLedger(), { currentRun: async () => run });
+  assert.equal((await claimIssue(io2, "o/r", 1, { ref: { ledger: ledger2, runKey: "f1", instance: "old", launch: "L1" } })).outcome, "unknown");
+  assert.deepEqual(io2.list, []);
+  assert.equal(ledger2.rows.get("f1|o/r|1"), "released");
+});
+
+test("decideClaim/shouldRelease: an App bot login matches its REST `[bot]` assignee form (PR #1669 review)", async () => {
+  assert.equal(decideClaim(["nwf-app[bot]"], "nwf-app"), "ours");
+  assert.equal(shouldRelease(["NWF-App[bot]"], "nwf-app", true), true);
+  const io = fakeIo(["nwf-app[bot]", "alice"], "nwf-app");
+  assert.equal((await claimIssue(io, "o/r", 1)).outcome, "ours");
+});

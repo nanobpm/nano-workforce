@@ -9,7 +9,7 @@
 // rule ({@link shouldRelease}), and the GitHub I/O ({@link githubClaimIo}). The `pr.issue-claim` worker
 // is the single step every entry path drives — never a check copied into each operation.
 
-import { ISSUE_BODY_TIMEOUT_MS, runGh, useGh } from "./github.ts";
+import { fetchViewerLogin, ISSUE_BODY_TIMEOUT_MS, runGh, sameGithubLogin, useGh } from "./github.ts";
 import { githubFetch } from "./githubTransient.ts";
 
 /** Default bound on one "wait" answer to the issue-claim lock warning (feature.bpmn `claim-wait`
@@ -33,8 +33,7 @@ export type ClaimOutcome =
  *  escalation's "take over" answer) claims even when other logins hold it — adding us, never removing
  *  them. Logins compare case-insensitively (GitHub logins are case-insensitive). */
 export function decideClaim(assignees: readonly string[], self: string, takeover = false): "claim" | "ours" | "held" {
-  const me = self.toLowerCase();
-  if (assignees.some((a) => a.toLowerCase() === me)) return "ours";
+  if (assignees.some((a) => sameGithubLogin(a, self))) return "ours";
   if (assignees.length === 0 || takeover) return "claim";
   return "held";
 }
@@ -43,8 +42,7 @@ export function decideClaim(assignees: readonly string[], self: string, takeover
  *  user's assignment is never touched — the remove call names only our login. */
 export function shouldRelease(assignees: readonly string[] | null, self: string | null, claimedByUs: boolean): boolean {
   if (!claimedByUs || !self || assignees === null) return false;
-  const me = self.toLowerCase();
-  return assignees.some((a) => a.toLowerCase() === me);
+  return assignees.some((a) => sameGithubLogin(a, self));
 }
 
 /** Pure: the human-readable holder list carried to the lock-warning escalation (a scalar — it crosses
@@ -82,19 +80,12 @@ export function githubClaimIo(token: string = process.env.GITHUB_TOKEN ?? "", ti
   return {
     async viewerLogin() {
       if (cachedViewer) return cachedViewer;
+      // The ONE viewer resolver (PR #1669 review): GraphQL `viewer` first, so a GitHub App installation
+      // token (which REST `/user` rejects) still resolves; logins then compare via `sameGithubLogin`.
       try {
-        let login: unknown = null;
-        if (await useGh()) {
-          login = (await runGh(["api", "user", "--jq", ".login"], { site: "github.issue-claim-viewer", timeoutMs })).trim();
-        } else {
-          if (!token) return null;
-          const r = await githubFetch("https://api.github.com/user", { site: "github.issue-claim-viewer", headers, signal: AbortSignal.timeout(timeoutMs) });
-          if (!r.ok) return null;
-          const j: unknown = await r.json();
-          login = j !== null && typeof j === "object" && "login" in j ? j.login : null;
-        }
-        if (typeof login !== "string" || login.trim() === "") return null;
-        cachedViewer = login.trim();
+        const login = (await fetchViewerLogin(token)).trim();
+        if (login === "") return null;
+        cachedViewer = login;
         return cachedViewer;
       } catch {
         return null;
@@ -150,7 +141,7 @@ export function githubClaimIo(token: string = process.env.GITHUB_TOKEN ?? "", ti
 export function assigneeWriteLanded(method: "POST" | "DELETE", response: unknown, login: string): boolean {
   const logins = loginsOf(response);
   if (logins === null) return false;
-  const present = logins.some((a) => a.toLowerCase() === login.toLowerCase());
+  const present = logins.some((a) => sameGithubLogin(a, login));
   return method === "POST" ? present : !present;
 }
 
@@ -177,6 +168,9 @@ export interface ClaimLedger {
   /** The run's CURRENT launch generation (`null` when unknown), persisted BEFORE its instance is created
    *  and seeded into it. It fences the pre-binding window, where `currentInstance` is still `null`. */
   currentLaunch?(runKey: string): Promise<string | null>;
+  /** The run's CURRENT launch generation AND process instance, read in ONE statement (PR #1669 review):
+   *  two separate reads can straddle a reseed (L1 then a cleared instance) and pass a stale job. */
+  currentRun?(runKey: string): Promise<{ launch: string | null; instance: string | null } | null>;
 }
 
 /** Where a claim lives in the ledger: both or neither are given. */
@@ -240,10 +234,19 @@ export async function claimIssue(
  *  the replacement instance exists, so it also fences the window where the run's `process_key` is still
  *  unbound (PR #1669 review): there, a job without the current launch token is never trusted. */
 async function isStaleAcquirer(ref: ClaimRef): Promise<boolean> {
-  const launch = ref.ledger.currentLaunch ? await ref.ledger.currentLaunch(ref.runKey) : null;
+  let launch: string | null;
+  let current: string | null;
+  if (ref.ledger.currentRun) {
+    // One consistent snapshot of (launch, instance): never two reads a reseed can land between.
+    const run = await ref.ledger.currentRun(ref.runKey);
+    launch = run?.launch ?? null;
+    current = run?.instance ?? null;
+  } else {
+    launch = ref.ledger.currentLaunch ? await ref.ledger.currentLaunch(ref.runKey) : null;
+    current = ref.instance && ref.ledger.currentInstance ? await ref.ledger.currentInstance(ref.runKey) : null;
+  }
   if (launch !== null && ref.launch !== undefined && ref.launch !== launch) return true;
-  if (!ref.instance || !ref.ledger.currentInstance) return false;
-  const current = await ref.ledger.currentInstance(ref.runKey);
+  if (!ref.instance || !(ref.ledger.currentRun || ref.ledger.currentInstance)) return false;
   if (current !== null) return current !== ref.instance;
   // Pre-binding: only a job proven to carry the current launch generation may acquire.
   return launch !== null && ref.launch !== launch;
@@ -270,8 +273,7 @@ async function claimIssueUnlocked(
   if (!self) return { outcome: "unknown", holders: [], claimedByUs: prior };
   const assignees = await io.assignees(repo, issueNumber);
   if (assignees === null) return { outcome: "unknown", holders: [], claimedByUs: prior };
-  const me = self.toLowerCase();
-  const others = assignees.filter((a) => a.toLowerCase() !== me);
+  const others = assignees.filter((a) => !sameGithubLogin(a, self));
   const decision = decideClaim(assignees, self, opts.takeover === true);
   if (decision === "ours" && ref && (ledgerState === "release_pending" || (ledgerState === "claiming" && others.length > 0 && opts.takeover !== true))) {
     // Never promote an unfinished state straight to `held` (PR #1669 review). `release_pending`: our
@@ -304,6 +306,10 @@ async function claimIssueUnlocked(
     return { outcome: "ours", holders: [], claimedByUs: prior };
   }
   if (decision === "held") return { outcome: "held", holders: assignees, claimedByUs: prior };
+  // Re-fence right before the write (PR #1669 review): a reseed can land while the reads above await
+  // GitHub, and a stale job must never assign the issue on a replacement's behalf.
+  // Nothing is written to the shared ledger row: it may already belong to the replacement.
+  if (ref && (await isStaleAcquirer(ref))) return { outcome: "unknown", holders: [], claimedByUs: false };
   // Record the intent BEFORE the write: if the POST lands but this job's completion is lost, the replay
   // (and the poller's release of an ended run) still knows this run added the assignment.
   if (ref) await ref.ledger.mark(ref.runKey, repo, issueNumber, "claiming", ref.instance, assignees);
@@ -318,17 +324,27 @@ async function claimIssueUnlocked(
     return { outcome: "unknown", holders: [], claimedByUs: false };
   };
   const posted = await io.addAssignee(repo, issueNumber, self);
+  // A reseed that landed DURING the write: withdraw what we just added rather than hold it for a
+  // cancelled launch while the replacement waits on it.
+  if (ref && (await isStaleAcquirer(ref))) {
+    const removed = await io.removeAssignee(repo, issueNumber, self);
+    // Settle the row only while it is still OURS (the replacement may have re-owned it since).
+    if ((await ref.ledger.instance(ref.runKey, repo, issueNumber)) === (ref.instance ?? null)) {
+      await ref.ledger.mark(ref.runKey, repo, issueNumber, removed ? "released" : "release_pending");
+    }
+    return { outcome: "unknown", holders: [], claimedByUs: !removed };
+  }
   const before = new Set(assignees.map((a) => a.toLowerCase()));
   const after = await io.assignees(repo, issueNumber);
   // An unreadable verification must never certify the claim (PR #1669 review): leave the ledger
   // `claiming` so a replay re-verifies, and report `unknown` (fail-open: ambiguous ownership kept).
   if (after === null) return { outcome: "unknown", holders: [], claimedByUs: posted ? true : prior || !!ref };
   // A readable list without our login confirms the write did not apply — whatever the POST reported.
-  if (!after.some((a) => a.toLowerCase() === me)) return await notApplied(after);
+  if (!after.some((a) => sameGithubLogin(a, self))) return await notApplied(after);
   // Every readable confirming list showing our login runs the contender check — including one after a
   // POST whose acknowledgement was lost (PR #1669 review): the write landed, so a new competing
   // assignee must still make us withdraw rather than proceed alongside it.
-  const contenders = after.filter((a) => a.toLowerCase() !== me && !before.has(a.toLowerCase()));
+  const contenders = after.filter((a) => !sameGithubLogin(a, self) && !before.has(a.toLowerCase()));
   if (contenders.length > 0) {
     const removed = await io.removeAssignee(repo, issueNumber, self);
     if (ref) await ref.ledger.mark(ref.runKey, repo, issueNumber, removed ? "released" : "release_pending");
