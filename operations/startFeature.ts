@@ -25,7 +25,7 @@ import { FeatureStartRefusedError, precheckFeatureRefusal, type StartFeatureResu
 import { ContradictoryFeatureFlagsError, type FeatureFlags, resolveFeatureFlags } from "../app/featureFlags.ts";
 import { blockedOnWithIssueDependencies, type FeatureReadiness, InvalidProbeTimeoutError, parseFeatureReadiness } from "../app/featureReadiness.ts";
 import { clearFollowUpPolicy, parseFollowUpPolicy, setFollowUpPolicy } from "../app/followUps.ts";
-import { BaseBranchMustExistError, fetchDefaultBranch } from "../app/github.ts";
+import { BaseBranchMustExistError, fetchDefaultBranch, fetchIssueMeta } from "../app/github.ts";
 import {
   admitPlan,
   DefaultBaseNotConfirmedError,
@@ -34,6 +34,7 @@ import {
   parseIssue,
   SharedBaseError,
 } from "../app/plan.ts";
+import { newStartTimings, startTimingFields, timePhase } from "../app/startTimings.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
 
 export default defineOperation("startFeature", async ({ body }, app) => {
@@ -69,17 +70,24 @@ export default defineOperation("startFeature", async ({ body }, app) => {
   // `fetchDefaultBranch` THROWS on any GitHub error (a non-ok fetch for an unknown/private repo, a
   // GitHub outage, or a gh/JSON.parse failure on the gh path). Catch → null so the failure degrades
   // into admitPlan's MissingBaseBranchError → the 400 below, instead of escaping as an unhandled 500.
-  let resolvedDefault: string | null = null;
-  if (omittedBase) {
-    try {
-      resolvedDefault = await fetchDefaultBranch(parsed.repo, token);
-    } catch (err) {
-      app.log.warn("start-feature: default branch lookup failed — treating as unresolvable", {
-        repo: parsed.repo,
-        message: err instanceof Error ? err.message : String(err),
-      });
-    }
-  }
+  // Issue #1723: every read-only GitHub read of the start runs HERE, before any lock, in parallel —
+  // the default-branch lookup and ONE issue read (title + body + labels) that replaces the three
+  // separate reads (body for declared dependencies, labels + title under the per-repo lock).
+  const timings = newStartTimings();
+  const [resolvedDefault, issueMeta] = await timePhase(timings, "githubReads", () =>
+    Promise.all([
+      omittedBase
+        ? fetchDefaultBranch(parsed.repo, token).catch((err: unknown) => {
+            app.log.warn("start-feature: default branch lookup failed — treating as unresolvable", {
+              repo: parsed.repo,
+              message: err instanceof Error ? err.message : String(err),
+            });
+            return null;
+          })
+        : Promise.resolve(null),
+      fetchIssueMeta(parsed.repo, parsed.number, token),
+    ]),
+  );
   const rawBase = omittedBase ? resolvedDefault : explicitBase;
   const confirmDefaultBase = omittedBase || ("confirmDefaultBase" in body && body.confirmDefaultBase === true);
   let normalizedBase: string;
@@ -211,7 +219,8 @@ export default defineOperation("startFeature", async ({ body }, app) => {
   const blockedOn = await blockedOnWithIssueDependencies(
     "blockedOn" in body ? body.blockedOn : undefined,
     parsed,
-    process.env.GITHUB_TOKEN ?? "",
+    token,
+    async () => issueMeta?.body ?? null,
   );
   let readiness: FeatureReadiness;
   try {
@@ -316,6 +325,7 @@ export default defineOperation("startFeature", async ({ body }, app) => {
     autoResolveEscalations,
     agentSlaTimeout,
     exclusive,
+    { prefetched: issueMeta ? { title: issueMeta.title, labels: issueMeta.labels } : undefined, timings },
   ),
     (r) => r.outcome === "started",
   );
@@ -345,6 +355,8 @@ export default defineOperation("startFeature", async ({ body }, app) => {
     blockedOn: Array.isArray(blockedOn) ? blockedOn : null,
     outcome: result.outcome,
     alreadyRunning: result.alreadyRunning,
+    // Per-phase start latency (issue #1723): ONE line per start carries every phase timing.
+    ...startTimingFields(timings),
   });
   // Discriminated intake outcome (issue #704): a `noop-terminal` means the engine accepted the start
   // but returned no instance key, so NOTHING was dispatched. That is not a success — surface it as a
