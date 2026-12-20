@@ -889,6 +889,14 @@ export const WIRE_CONTRACTS = {
 } as const satisfies Record<string, WireContract>;
 
 export const TYPE_CONTRACTS = {
+  ReleaseGateMode: {
+    category: "type",
+    name: "ReleaseGateMode",
+    owner: "app/deferredFollowUp.ts",
+    semantics:
+      "The per-repo release-gate policy for open deferred follow-ups (issue #1359): `approval` (the default: block the release on a release-approval human task) | `notes` (list them under Known limitations in the release notes). Resolved ONLY by `releaseGateMode` (app/deferredFollowUp.ts) from NANO_RELEASE_GATE_MODES; unlisted repos and unknown values fall back to `approval`, repo match case-insensitive. Consumed by app/releaseGate.ts. Every release path must reuse this resolver; do not add a second resolver or a synonym vocabulary.",
+    module: "app/deferredFollowUp.ts",
+  },
   ConflictStrategy: {
     category: "type",
     name: "ConflictStrategy",
