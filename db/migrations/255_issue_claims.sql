@@ -1,4 +1,4 @@
--- 254_issue_claims.sql — issue #1349 (PR #1669 review): the durable cross-instance issue-claim ledger.
+-- 255_issue_claims.sql — issue #1349 (PR #1669 review): the durable cross-instance issue-claim ledger.
 --
 -- One row per (repo, issue_number, run_key). The claim step writes `claiming` BEFORE it assigns us on
 -- GitHub, so a replayed claim job (assignment landed, completion lost) recovers that THIS run added the
