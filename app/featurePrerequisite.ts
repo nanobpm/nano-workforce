@@ -132,18 +132,21 @@ export function recordPrerequisite(
   e: { subjectKey: string; dependsOnKey: string; processKey: string | null; runKey?: string | null },
 ): void {
   const ts = new Date().toISOString();
+  // A settled edge is terminal: a late, boundary-interrupted probe never re-parks it.
   // A probe that could not resolve the root this time never erases a root an earlier probe recorded.
   table(data).run(
     `INSERT INTO feature_prerequisites (subject_key, depends_on_key, source, state, process_key, run_key, reason, created_at, updated_at)
      VALUES (?, ?, ?, 'parked', ?, ?, NULL, ?, ?)
      ON CONFLICT (subject_key, depends_on_key, process_key) DO UPDATE SET state = 'parked',
        run_key = COALESCE(excluded.run_key, feature_prerequisites.run_key),
-       reason = NULL, updated_at = excluded.updated_at`,
+       reason = NULL, updated_at = excluded.updated_at
+     WHERE feature_prerequisites.state = 'parked'`,
     [e.subjectKey, e.dependsOnKey, PREREQUISITE_SOURCE, e.processKey ?? "", e.runKey ?? null, ts, ts],
   );
 }
 
-/** Settle a parked edge once the probe has a verdict — only the edge owned by THIS cell instance. */
+/** Settle a parked edge once the probe has a verdict — only the edge owned by THIS cell instance.
+ *  First verdict wins: an already-settled edge is never overwritten by a late stale probe. */
 export function settlePrerequisite(
   data: DataLayer,
   e: {
@@ -155,7 +158,7 @@ export function settlePrerequisite(
   },
 ): void {
   table(data).run(
-    "UPDATE feature_prerequisites SET state = ?, reason = ?, updated_at = ? WHERE subject_key = ? AND depends_on_key = ? AND process_key = ?",
+    "UPDATE feature_prerequisites SET state = ?, reason = ?, updated_at = ? WHERE subject_key = ? AND depends_on_key = ? AND process_key = ? AND state = 'parked'",
     [e.state, e.reason ?? null, new Date().toISOString(), e.subjectKey, e.dependsOnKey, e.processKey ?? ""],
   );
 }

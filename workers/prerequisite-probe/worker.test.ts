@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
 import { bootPreMigrated } from "#test-boot";
-import { readParkedPrerequisites } from "../../app/featurePrerequisite.ts";
+import { readParkedPrerequisites, recordPrerequisite, settlePrerequisite } from "../../app/featurePrerequisite.ts";
 import { makeHandler as makeDetect } from "../detect-prerequisite/worker.ts";
 import { makeHandler as makeProbe } from "./worker.ts";
 
@@ -147,5 +147,22 @@ test("review #1392: an engine read failure or no engine leaves runKey null witho
     const probe = makeProbe(async () => ({ merged: false, state: "open" }));
     assertEquals(await probe(job({ prerequisitePr: "o/r#7", subjectKey: "o/r#1" }, "PI-a"), { data, log, engine } as never), { prerequisiteState: "open" });
     assertEquals(readParkedPrerequisites(data)[0].runKey, null);
+  });
+});
+
+test("review #1392: a settled edge is terminal — a late stale probe never re-parks or overwrites it", async () => {
+  await withApp(async (data) => {
+    const edge = { subjectKey: "o/r#1", dependsOnKey: "o/r#7", processKey: "PI-late" };
+    recordPrerequisite(data, edge);
+    settlePrerequisite(data, { ...edge, state: "timed_out", reason: "final" });
+    // The stale, boundary-interrupted probe finishes after the last-attempt verdict.
+    recordPrerequisite(data, edge);
+    settlePrerequisite(data, { ...edge, state: "merged" });
+    const rows = data.source().db.all<{ state: string; reason: string | null }>(
+      "SELECT state, reason FROM feature_prerequisites WHERE subject_key = ? AND depends_on_key = ? AND process_key = ?",
+      [edge.subjectKey, edge.dependsOnKey, edge.processKey],
+    );
+    assertEquals(rows.map((r) => ({ state: r.state, reason: r.reason })), [{ state: "timed_out", reason: "final" }]);
+    assertEquals(readParkedPrerequisites(data).length, 0);
   });
 });
