@@ -5,8 +5,10 @@
 
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { maybeUpdateBehindBranch } from "./behindBaseRemedy.ts";
+import { resolveConvergedPrThreads } from "./convergedThreads.ts";
 import { TERMINAL_STATUSES } from "./delivery.ts";
 import { type EngineRest, engineHeaderSource } from "./engineAuth.ts";
+import { holdForForkCiApproval } from "./forkPr.ts";
 import { messageSubscriptionOpen } from "./gatePasses.ts";
 import { cancelPendingAutoMerge, classifyMergeability, classifyPrLiveness, dequeuePr, enqueueViaComment, ensureFreshHeadRun, type FreshHeadRunResult, fetchDraftHold, fetchDraftTransitionCount, fetchMergeGroupFailures, fetchPrFiles, fetchPrMeta, fetchPrState, fetchTrialMergeAlone, markPullRequestReady, nativeMergeArmed, type PrState } from "./github.ts";
 import { listIssueComments } from "./issuePrLink.ts";
@@ -255,6 +257,13 @@ export type DraftTransitionCounter = (repo: string, number: number) => Promise<n
 
 /** The persisted restore marker: `toggle-pending:<head>@<before>` (intent) or
  * `toggle-converted:<head>@<before>` (the app's convert is confirmed). */
+/** Pure: whether the draft path should hand a pending restore marker to `maybeEnsureFreshHeadRun`.
+ * Deliberately head-agnostic (issue #1594): after h0→h1 the app's own convert must still be restored;
+ * ownership is proven by the transition-count snapshot there, not by the marker's head. */
+export function hasPendingToggle(protocol: unknown, marker: string | null | undefined): boolean {
+  return protocol !== null && protocol !== undefined && parseTogglePending(marker) !== null;
+}
+
 export function togglePendingMarker(head: string, transitionsBefore: number, converted = false): string {
   return `${converted ? TOGGLE_CONVERTED_PREFIX : TOGGLE_PENDING_PREFIX}${head}@${transitionsBefore}`;
 }
@@ -341,10 +350,13 @@ export async function maybeEnsureFreshHeadRun(
       // happened AND the timeline must hold exactly one more transition than before it. An intent-only
       // marker (interrupted before/around the convert — a person may have made this draft), a later
       // human convert, or an unreadable count → the hold-aware path, never override it.
+      // HEAD CHANGE (issue #1594): the transition count does not depend on the head, so a CONFIRMED convert
+      // for an older head still proves ownership when the count is exactly before+1 (a push landed between
+      // our convert and mark-ready). Restore it and record the OLD head: the caller re-polls and the next
+      // pass re-evaluates the fresh-head-run step for the new head (its head ≠ the recorded one).
       const ownConvert =
         pending.converted &&
         pending.before !== null &&
-        pendingHead === st.headRefOid &&
         (await readTransitionCount(repo, number).catch(() => null)) === pending.before + 1;
       if (ownConvert) {
         const restored = (await ensure(repo, number, "ready").catch(() => false)) === true;
@@ -654,7 +666,13 @@ async function setRetirePending(data: DataLayer, prKey: string, mergeKey: string
   }
 }
 
-export async function pollMerges(data: DataLayer, engine: EngineClient, token: string, engineRest?: EngineRest) {
+export async function pollMerges(
+  data: DataLayer,
+  engine: EngineClient,
+  token: string,
+  engineRest?: EngineRest,
+  opts: { forkCiApproved?: ReadonlySet<string> } = {},
+) {
   const rest = engineRest
     ? {
         base: engineRest.restAddress.replace(/\/+$/, ""),
@@ -859,10 +877,11 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
         const promotion = await promoteDraftUnlessHeld(repo, Number(number), st, protocol ?? undefined, {
           readDraftHold,
           markReady: (r, n) => markPullRequestReady(r, n, token),
-          // Only a SAME-head app-owned pending toggle bypasses the hold; any other draft keeps the guard.
+          // Any app-owned pending toggle (even one recorded on an OLDER head, issue #1594) may bypass
+          // the hold; `maybeEnsureFreshHeadRun` validates ownership via the transition-count snapshot.
           reconcilePendingToggle: async () =>
+            hasPendingToggle(protocol, pr.fresh_head_run_head) &&
             protocol !== null &&
-            parseTogglePending(pr.fresh_head_run_head)?.head === st.headRefOid &&
             (await maybeEnsureFreshHeadRun(data, repo, Number(number), prKey, protocol, verdict, st, pr, ensureFreshHeadRun, readDraftHold, (r, n) => fetchDraftTransitionCount(r, n, token))),
         });
         if (promotion === "held") {
@@ -927,6 +946,21 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
         continue; // GitHub still computing / checks pending
       }
       if (verdict === "review-threads") {
+        // Issue #1629: resolve the threads the loop already dispositioned (agent reply, nothing since)
+        // before handing back. If no unresolved thread remains (resolved by us OR by anyone since the
+        // mergeability probe), re-poll next pass instead of re-entering convergence; threads with no
+        // recorded disposition still hand off below.
+        // Every mutation is fenced on the CAPTURED owner: a pass superseded mid-loop (cancelled,
+        // resubmitted, merge intent withdrawn) must not resolve conversations with app credentials.
+        const capturedOwner = pr.process_key;
+        const stillOwns = async (): Promise<boolean> => {
+          const row = await prs(data).get(prKey);
+          if (row?.status !== "waiting_merge" || row.merge_requested === 0 || row.process_key !== capturedOwner) return false;
+          const tracked = await prsTracking(data).get(prKey);
+          return !(tracked && TERMINAL_STATUSES.includes(tracked.derived_status));
+        };
+        const healed = await resolveConvergedPrThreads(repo, number, token, stillOwns).catch(() => null);
+        if (healed !== null && healed.remaining === 0) continue;
         // BLOCKED by unresolved review threads with every check green (issue #921): the threads are
         // findings from the reviewer this loop converges with, so route them back into convergence
         // rather than escalating to a human. Requesting another Copilot review alone does NOT
@@ -943,6 +977,13 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
           pr,
           `blocked by ${st.unresolvedThreads} unresolved review thread(s)`,
         );
+        continue;
+      }
+      if (holdForForkCiApproval(verdict, prKey, opts.forkCiApproved)) {
+        // Issue #1606: this pass just approved the fork's parked workflow runs, so a `blocked` verdict
+        // may be the stale pre-approval ACTION_REQUIRED rollup — treat those checks as pending, not
+        // failed, and re-route on the next pass's fresh read instead of dispatching fix-ci now.
+        console.log(`[poller] fork CI approved this pass -> treat as pending, no fix-ci -> ${prKey}`);
         continue;
       }
       if (verdict === "blocked" && (await maybeUpdateBehindBranch(repo, number, token, st, protocol))) {

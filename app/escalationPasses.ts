@@ -461,6 +461,12 @@ export const ESCALATION_RECONCILE_SWEEP_TIMEOUT_MS = 60_000;
  * tests can shorten it; a timed-out enrichment is treated exactly like a failed one. */
 export const escalationEnrichmentTimeout = { ms: 15_000 };
 
+/** Shared per-pass time budget for the feature-preflight blocker lookups (issue #1520): `pollUserTasks`
+ * would otherwise await each parked preflight task's lookup in turn, and a clipped row's full-value read
+ * can take seconds each. Once spent, the remaining tasks use the subject's fallback label without a
+ * lookup. Mutable only so tests can shorten it. */
+export const readinessPreflightPassBudget = { ms: 10_000 };
+
 let escalationInboxInflight: Promise<EscalationInboxReconcile> | null = null;
 
 /** Reconcile the `user_tasks` escalation read model against the ENGINE's open user tasks (issue #1479).
@@ -662,6 +668,9 @@ async function reconcileEscalationInboxPass(
   const waitStatesByInstance = new Map<string, Promise<readonly { waitStateType?: string; userTaskKey?: string | number | null; elementInstanceKey?: string | number | null }[]>>();
   const configuredLabelsByInstance = new Map<string, Promise<string | null>>();
   const configuredProbesByInstance = new Map<string, Promise<{ list: unknown[]; index: Map<string, number[]> } | null>>();
+  // Issue #1520: ONE time budget shared by every preflight blocker lookup in this pass. It starts at the
+  // FIRST lookup (not pass start), so slow discovery/enrichment never pre-spends it.
+  let preflightDeadline: number | null = null;
   const contextFor = async (elementId: string, userTaskKey: string, processInstanceKey: string, rootProcessInstanceKey: string, formKey: string, elementInstanceKey = ""): Promise<UserTaskContext | null> => {
     if (userTaskKindLabel(elementId) === undefined) return null;
     const root = rootProcessInstanceKey.trim();
@@ -743,15 +752,23 @@ async function reconcileEscalationInboxPass(
           // element instance); fall back to the root `readinessProbes` list, labelled as configured
           // prerequisites (not current blockers). Fail-open to the subject's label.
           let pfLabel: string | null = null;
-          try {
-            pfLabel = await readinessPreflightLabel(engine, processInstanceKey, userTaskKey, fetchFullVariable ?? (engineRest ? fullVariableReader(engineRest) : async () => undefined), {
-              elementInstanceKey,
-              waitStates: waitStatesByInstance,
-              configuredLabels: configuredLabelsByInstance,
-              configuredProbes: configuredProbesByInstance,
-            });
-          } catch (err) {
-            console.error(`[poller] readiness preflight probes (${processInstanceKey}): ${err}`);
+          preflightDeadline ??= Date.now() + readinessPreflightPassBudget.ms;
+          const remaining = preflightDeadline - Date.now();
+          if (remaining > 0) {
+            try {
+              let budgetTimer: ReturnType<typeof setTimeout> | undefined;
+              const budget = new Promise<null>((resolve) => {
+                budgetTimer = setTimeout(() => resolve(null), remaining);
+              });
+              pfLabel = await Promise.race([budget, readinessPreflightLabel(engine, processInstanceKey, userTaskKey, fetchFullVariable ?? (engineRest ? fullVariableReader(engineRest) : async () => undefined), {
+                elementInstanceKey,
+                waitStates: waitStatesByInstance,
+                configuredLabels: configuredLabelsByInstance,
+                configuredProbes: configuredProbesByInstance,
+              })]).finally(() => clearTimeout(budgetTimer));
+            } catch (err) {
+              console.error(`[poller] readiness preflight probes (${processInstanceKey}): ${err}`);
+            }
           }
           question = readinessEscalationQuestion(pfLabel ?? subj?.waitGateLabel ?? null, "feature-preflight");
         } else {

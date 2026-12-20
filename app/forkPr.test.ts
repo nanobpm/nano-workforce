@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { beforeEach, test } from "node:test";
-import { approveForkCiRuns, classifyPrHead, forkRefusal, pollForkCiApprovals, resetForkCiCache, workspaceRepoFor } from "./forkPr.ts";
+import { approveForkCiRuns, classifyPrHead, forkCiApprovedKeys, forkRefusal, holdForForkCiApproval, pollForkCiApprovals, resetForkCiCache, workspaceRepoFor } from "./forkPr.ts";
 import { repoEnvelopeVars } from "./repoEnvelope.ts";
 
 beforeEach(() => resetForkCiCache());
@@ -119,4 +119,33 @@ test("PR-round prompts qualify every gh pr|run|issue command with the base --rep
     const bare = commands.filter((c) => !/(?:--repo|-R)\s/.test(c));
     assert.deepEqual(bare, [], `${file} has gh commands without --repo/-R`);
   }
+});
+
+test("a fork PR whose runs were approved this pass is not routed to fix-ci on a stale blocked verdict (#1606)", async () => {
+  resetForkCiCache();
+  const invalidated: string[] = [];
+  const deps = {
+    readHead: async () => ({ headRef: "y", headRepo: "c/r", headDefaultBranch: "main", headSha: "s2", maintainerCanModify: true }),
+    listActionRequired: async () => [7],
+    approve: async () => true,
+    invalidate: (repo: string, n: number) => invalidated.push(`${repo}#${n}`),
+  };
+  const results = await pollForkCiApprovals([{ repo: "o/r", number: 5 }], deps);
+  assert.deepEqual(invalidated, ["o/r#5"], "the cached pre-approval snapshot is dropped");
+  // The post-approval refresh failed: the stale snapshot still reads ACTION_REQUIRED → `blocked`.
+  const approved = forkCiApprovedKeys(results);
+  assert.equal(holdForForkCiApproval("blocked", "O/R#5", approved), true, "no fix-ci round this pass");
+  assert.equal(holdForForkCiApproval("ready", "o/r#5", approved), false);
+  assert.equal(holdForForkCiApproval("blocked", "o/r#6", approved), false, "other PRs still route");
+  assert.equal(holdForForkCiApproval("blocked", "o/r#5", undefined), false);
+});
+
+test("pollMerges holds a fork-CI-approved PR before any fix-ci routing (#1606)", async () => {
+  const { readFileSync } = await import("node:fs");
+  const stage = readFileSync(new URL("./mergeStage.ts", import.meta.url), "utf8");
+  const src = readFileSync(new URL("./service.ts", import.meta.url), "utf8");
+  const body = stage.slice(stage.indexOf("export async function pollMerges("));
+  const hold = body.indexOf("holdForForkCiApproval(verdict");
+  assert.ok(hold > 0 && hold < body.indexOf("Carried for the senior:fix-ci branch"), "hold precedes the merge-ready publish");
+  assert.match(src, /pollMerges\(data, engine, token, engineRest, \{ forkCiApproved: forkCiApprovedKeys\(forkApproved\) \}\)/);
 });

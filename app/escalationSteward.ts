@@ -548,3 +548,91 @@ export async function optInBySubjectKey(data: DataLayer): Promise<Map<string, bo
   await collect("delivery_graph_runs", "run_key", "delivery");
   return out;
 }
+
+/** Issue #1635: the latest agent result that led to an escalation — the steward reads it FIRST, since
+ *  the cause of a repeat escalation is usually in the prior agent's summary, not in the question. */
+export interface PriorAgentResult {
+  status: string | null;
+  summary: string | null;
+  question?: string;
+}
+
+/** Byte cap on the prior agent's summary (UTF-8); the TAIL is kept, where agents put the verdict. */
+export const PRIOR_AGENT_RESULT_MAX_BYTES = 4096;
+
+/** Pure: keep the last `maxBytes` UTF-8 bytes of `text`, prefixed with an ellipsis when cut. */
+export function capTailBytes(text: string, maxBytes: number = PRIOR_AGENT_RESULT_MAX_BYTES): string {
+  const buf = Buffer.from(text, "utf8");
+  if (buf.length <= maxBytes) return text;
+  // Skip UTF-8 continuation bytes so the cut never splits a code point.
+  let start = buf.length - maxBytes;
+  while (start < buf.length && (buf[start] & 0xc0) === 0x80) start++;
+  return `…${buf.subarray(start).toString("utf8")}`;
+}
+
+function decodeVar(value: unknown): string | null {
+  if (value == null) return null;
+  let v: unknown = value;
+  if (typeof v === "string") {
+    try {
+      v = JSON.parse(v);
+    } catch {
+      // a raw (non-JSON) string value
+    }
+  }
+  if (v == null) return null;
+  const s = typeof v === "string" ? v : JSON.stringify(v);
+  return s.trim() === "" ? null : s;
+}
+
+interface VariableRow {
+  name: string;
+  value: string;
+  variableKey?: string;
+  isTruncated?: boolean;
+}
+
+/** Pure: derive the prior agent result from the escalation task's EFFECTIVE variables (one row per
+ *  name, already resolved along the task's own scope chain by the engine — so a retained task-local
+ *  or a sibling scope's stale result can never be picked). Null when the agent reported neither a
+ *  status nor a summary. A row whose value is still a clipped preview (`isTruncated`) is treated as
+ *  unknown: a preview's HEAD is the wrong half of a summary whose verdict sits at the tail. */
+export function priorAgentResultFromVariables(rows: readonly VariableRow[]): PriorAgentResult | null {
+  const pick = (name: string): string | null => {
+    const r = rows.find((row) => row.name === name);
+    return r && r.isTruncated !== true ? decodeVar(r.value) : null;
+  };
+  const status = pick("status");
+  const summary = pick("summary");
+  if (status === null && summary === null) return null;
+  const out: PriorAgentResult = { status, summary: summary === null ? null : capTailBytes(summary) };
+  const question = pick("question");
+  if (question !== null) out.question = capTailBytes(question);
+  return out;
+}
+
+/** Best-effort engine read of {@link priorAgentResultFromVariables} for one escalation user task. Reads
+ *  the task's effective variables (`userTaskKey` filter, #704) and replaces any clipped preview with
+ *  its full value via `fetchFull` (a failed/absent fetch leaves that field unknown). */
+export async function readPriorAgentResult(
+  engine: { searchVariables: (filter: { userTaskKey: string; name: string }) => Promise<VariableRow[]> },
+  userTaskKey: string | null,
+  fetchFull?: (variableKey: string) => Promise<string | undefined>,
+): Promise<PriorAgentResult | null> {
+  if (!userTaskKey) return null;
+  try {
+    const rows: VariableRow[] = [];
+    for (const name of ["status", "summary", "question"]) {
+      const r = (await engine.searchVariables({ userTaskKey, name })).find((row) => row.name === name);
+      if (!r) continue;
+      if (r.isTruncated !== true) rows.push(r);
+      else {
+        const full = r.variableKey && fetchFull ? await fetchFull(r.variableKey) : undefined;
+        rows.push(full === undefined ? r : { name, value: full, isTruncated: false });
+      }
+    }
+    return priorAgentResultFromVariables(rows);
+  } catch {
+    return null;
+  }
+}

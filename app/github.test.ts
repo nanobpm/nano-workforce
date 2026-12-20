@@ -3,7 +3,7 @@
 // the merge-exclusion graph. Force the token transport and stub `globalThis.fetch`.
 import { test } from "node:test";
 import { assert, assertEquals, assertRejects, assertStringIncludes } from "#test-assert";
-import { BaseBranchMustExistError, cancelPendingAutoMerge, nativeMergeArmed, fetchDraftHold, fetchIsDraft, outstandingRequiredChecks, checkConclusions, checkGateConclusions, hasCopilotWorkStarted, classifyBlockedCause, copilotWorkStartedSince, classifyMergeability, classifyPrLiveness, coalesceTitle, compareCommits, createPullRequest, ensureBaseBranch, ensurePromotionPr, failingCheckNames, fetchBranchHead, fetchIssueLabels, fetchIssueTitle, fetchPrFiles, fetchPrHead, fetchPrReviews, readGithubJson, isNotAPullRequestError, listOpenIssues, logExcerpt, fetchMergeGroupFailures, fetchTrialMergeAlone, isMergeGroupFailureConclusion, restMergeView, listPrsForHead, markPullRequestReady, THREAD_PROBE_FAILED, updateBranchRef, type GhReview, type Mergeability, type PrState } from "./github.ts";
+import { BaseBranchMustExistError, cancelPendingAutoMerge, nativeMergeArmed, fetchDraftHold, fetchIsDraft, outstandingRequiredChecks, checkConclusions, fetchDefaultBranch, HARD_FAILURE_CONCLUSIONS, resetDefaultBranchCache, checkGateConclusions, hasCopilotWorkStarted, classifyBlockedCause, copilotWorkStartedSince, classifyMergeability, classifyPrLiveness, coalesceTitle, compareCommits, createPullRequest, ensureBaseBranch, ensurePromotionPr, failingCheckNames, fetchBranchHead, fetchIssueLabels, fetchIssueTitle, fetchPrFiles, fetchPrHead, fetchPrReviews, readGithubJson, isNotAPullRequestError, listOpenIssues, logExcerpt, fetchMergeGroupFailures, fetchTrialMergeAlone, isMergeGroupFailureConclusion, restMergeView, listPrsForHead, markPullRequestReady, THREAD_PROBE_FAILED, updateBranchRef, type GhReview, type Mergeability, type PrState } from "./github.ts";
 import { DEFAULT_MERGE_PROTOCOL, type MergeProtocol, type RequiredCheck } from "./mergeProtocol.ts";
 
 // A fake `fetch` that serves `pages` of file batches; each page N (1-based) returns `pages[N-1]`
@@ -2295,4 +2295,41 @@ test("fetchTrialMergeAlone: a confirmed conflict is attributed before (and regar
   assertEquals(urls.some((u) => u.includes("/actions/")), false, "no CI evidence is fetched for a confirmed conflict");
   const moved = await withTokenFetch(trialFetch({ mergeable: false, head: "h2" }), () => fetchTrialMergeAlone("o/r", 5, testCheck, "h", "t"));
   assertEquals(moved, null, "a conflict on a later head is no evidence about the eviction's head");
+});
+
+// Issue #1423: the default-branch lookup is awaited on the poll path (fetchGithubRequiredChecks), so
+// it must honour a bound — the REST request AND its body read — and never stall the loop.
+test("issue #1423: fetchDefaultBranch with timeoutMs settles on a stalled response body", async () => {
+  resetDefaultBranchCache();
+  const stalled = ((_u: string | URL | Request, init?: RequestInit) => {
+    const body = new ReadableStream({
+      start(c) {
+        c.enqueue(new TextEncoder().encode("{"));
+        init?.signal?.addEventListener("abort", () => c.error(init.signal?.reason), { once: true });
+      },
+    });
+    return Promise.resolve(new Response(body, { status: 200 }));
+  }) as typeof fetch;
+  const out = await withTokenFetch(stalled, () => fetchDefaultBranch("o/stall-body", "t", { timeoutMs: 50 }).then(() => "resolved", () => "rejected"));
+  assertEquals(out, "rejected");
+});
+test("issue #1423: fetchDefaultBranch with timeoutMs settles on a hung request", async () => {
+  resetDefaultBranchCache();
+  const hung = ((_u: string | URL | Request, init?: RequestInit) => abortable(init, () => new Promise<Response>(() => {}))) as typeof fetch;
+  const out = await withTokenFetch(hung, () => fetchDefaultBranch("o/stall-req", "t", { timeoutMs: 50 }).then(() => "resolved", () => "rejected"));
+  assertEquals(out, "rejected");
+});
+
+// Issue #1423: every settled conclusion a blocking verdict rejects must be counted as failing, so a
+// red required check routes to fix-ci (failingChecks > 0) instead of escalating with a zero count.
+test("issue #1423: every settled non-passing conclusion is a hard failure in both projections", () => {
+  for (const conclusion of ["FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "ERROR", "STALE"]) {
+    const rollup = [
+      { name: "build", conclusion, status: "COMPLETED", event: "pull_request", completedAt: "2026-12-19T00:00:00Z" },
+      { name: "build", conclusion: "SUCCESS", status: "COMPLETED", event: "push", completedAt: "2026-12-19T00:00:01Z" },
+    ];
+    assertEquals(HARD_FAILURE_CONCLUSIONS.has(conclusion), true, conclusion);
+    assertEquals(failingCheckNames(rollup), ["build"], conclusion);
+    assertEquals(checkConclusions(rollup), { build: conclusion }, `${conclusion} wins over a green sibling gate`);
+  }
 });

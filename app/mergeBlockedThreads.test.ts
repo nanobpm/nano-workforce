@@ -651,3 +651,60 @@ fi
     "the cancelled row is left in place (not flipped to the transient merging) — the abandon terminal edge is derived, not poller-written",
   );
 });
+
+/** Issue #1606: run `pollMerges` (gh transport) over a fork PR whose rollup still reads the STALE
+ * pre-approval `ACTION_REQUIRED` check — the state a pass sees when the post-approval snapshot
+ * refresh failed — with or without this pass's fork-CI approval set. */
+async function pollStaleActionRequired(forkCiApproved?: ReadonlySet<string>) {
+  const { data, stores } = memData();
+  const { engine, messages } = recordingEngine();
+  stores["pull_requests"] = [waitingMergeRow("o/r#100", 100)];
+  const bin = await mkdtemp(join(tmpdir(), "gh-stub-"));
+  const script = `#!/usr/bin/env bash
+set -euo pipefail
+if [[ "$*" == *"pr view"* ]]; then
+  echo '{"state":"OPEN","mergedAt":null,"mergeStateStatus":"BLOCKED","statusCheckRollup":[{"name":"build","status":"COMPLETED","conclusion":"ACTION_REQUIRED"}],"isDraft":false,"headRefOid":"deadbeef","baseRefName":"main"}'
+elif [[ "$*" == *"graphql"* ]]; then
+  echo '${graphqlThreads(0)}'
+elif [[ "$*" == *"compare"* ]]; then
+  echo '{"behind_by":0,"status":"ahead"}'
+else
+  echo '{}'
+fi
+`;
+  await writeFile(join(bin, "gh"), script, { mode: 0o755 });
+  const prevPath = process.env.PATH;
+  const prevFetch = globalThis.fetch;
+  const prevMode = process.env["NANO_PR_GITHUB_TRANSPORT"];
+  process.env.PATH = `${bin}:${prevPath ?? ""}`;
+  process.env["NANO_PR_GITHUB_TRANSPORT"] = "gh";
+  globalThis.fetch = (() => Promise.resolve(new Response("no fetch in gh mode", { status: 500 }))) as typeof fetch;
+  try {
+    await pollMerges(data, engine, "tok", undefined, forkCiApproved ? { forkCiApproved } : {});
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevPath === undefined) delete process.env.PATH;
+    else process.env.PATH = prevPath;
+    if (prevMode === undefined) delete process.env["NANO_PR_GITHUB_TRANSPORT"];
+    else process.env["NANO_PR_GITHUB_TRANSPORT"] = prevMode;
+    await rm(bin, { recursive: true, force: true });
+  }
+  return { stores, messages };
+}
+
+test("#1606 poller: a fork PR approved this pass is NOT routed to fix-ci on a stale ACTION_REQUIRED rollup", async () => {
+  const { stores, messages } = await pollStaleActionRequired(new Set(["o/r#100"]));
+  assertEquals(
+    messages.filter((m) => m.name === "merge-ready").length,
+    0,
+    "no merge-ready (blocked → fix-ci) publish while the just-approved checks are pending",
+  );
+  assertEquals(stores["pull_requests"][0].status, "waiting_merge", "the PR stays parked for the next pass's fresh read");
+});
+
+test("#1606 poller (control): without a fork-CI approval this pass the same stale rollup routes as blocked", async () => {
+  const { messages } = await pollStaleActionRequired();
+  const ready = messages.filter((m) => m.name === "merge-ready");
+  assert(ready.length > 0, "the control pass publishes merge-ready — proves the hold, not the stub, suppresses it");
+  assertEquals(ready[0].variables.mergeState, "blocked", "the stale ACTION_REQUIRED rollup is a blocked verdict");
+});

@@ -1,3 +1,17 @@
+## [0.301.0](https://github.com/nanobpm/nano-workforce/compare/v0.300.1...v0.301.0) (2026-12-20)
+
+### Features
+
+* **steward:** pass the prior agent's result to the escalation steward ([#1638](https://github.com/nanobpm/nano-workforce/issues/1638)) ([b3ee693](https://github.com/nanobpm/nano-workforce/commit/b3ee69327ece9216eb59eb47456ef75701b94e47)), closes [#1635](https://github.com/nanobpm/nano-workforce/issues/1635)
+* **velocity:** add Compute Usage alongside Capacity and GitHub quota ([#1614](https://github.com/nanobpm/nano-workforce/issues/1614)) ([efdb91b](https://github.com/nanobpm/nano-workforce/commit/efdb91b87f7a429f1fbb626d238e5fb10fa726f7)), closes [#1609](https://github.com/nanobpm/nano-workforce/issues/1609)
+
+## [0.300.1](https://github.com/nanobpm/nano-workforce/compare/v0.300.0...v0.300.1) (2026-12-20)
+
+### Bug Fixes
+
+* **delivery-graph:** hold run running while engine still has active elements ([#1500](https://github.com/nanobpm/nano-workforce/issues/1500)) ([faa9c53](https://github.com/nanobpm/nano-workforce/commit/faa9c5365ec357b553ac03f6e7124e8dc9df2766)), closes [#1494](https://github.com/nanobpm/nano-workforce/issues/1494) [#1494](https://github.com/nanobpm/nano-workforce/issues/1494) [#1494](https://github.com/nanobpm/nano-workforce/issues/1494) [#1494](https://github.com/nanobpm/nano-workforce/issues/1494) [#1494](https://github.com/nanobpm/nano-workforce/issues/1494) [#1494](https://github.com/nanobpm/nano-workforce/issues/1494) [#1494](https://github.com/nanobpm/nano-workforce/issues/1494) [#1494](https://github.com/nanobpm/nano-workforce/issues/1494) [#1494](https://github.com/nanobpm/nano-workforce/issues/1494)
+* **github:** retry transient GitHub network errors in ensure-base-branch ([#1630](https://github.com/nanobpm/nano-workforce/issues/1630)) ([640efac](https://github.com/nanobpm/nano-workforce/commit/640efacdeeb443664352c4ed478ad8ac9828cdeb)), closes [#1628](https://github.com/nanobpm/nano-workforce/issues/1628)
+
 ## [0.300.0](https://github.com/nanobpm/nano-workforce/compare/v0.299.0...v0.300.0) (2026-12-20)
 
 ### Features

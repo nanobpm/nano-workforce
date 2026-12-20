@@ -19,9 +19,9 @@ import { featureEscalations, featureRuns, featureRunsTracking } from "./feature.
 import { issueDependencyReadiness } from "./featureReadiness.ts";
 import { defaultFollowUpGithub } from "./followUpGithub.ts";
 import { pollFollowUps } from "./followUps.ts";
-import { pollForkCiApprovals } from "./forkPr.ts";
+import { forkCiApprovedKeys, pollForkCiApprovals } from "./forkPr.ts";
 import { pollCapabilityGatesImpl, pollPromotion, pollWaitGate, pollWaveGatesImpl } from "./gatePasses.ts";
-import { approveWorkflowRun, fetchIssueState, fetchPrHead, fetchPrState, githubRest, listActionRequiredRuns, prefetchPrSnapshots, runInPollPass } from "./github.ts";
+import { approveWorkflowRun, fetchIssueState, fetchPrHead, fetchPrState, githubRest, listActionRequiredRuns, prefetchPrSnapshots, prSnapshots, runInPollPass } from "./github.ts";
 import { pollGithubTransientIncidents } from "./githubIncidentRevival.ts";
 import { withGithubStage } from "./githubUsage.ts";
 import { refreshIntermittentTests } from "./intermittentTests.ts";
@@ -180,18 +180,20 @@ async function pollOncePass(
     // Runs FIRST — before the snapshot prefetch and before `pollMerges` — so an `ACTION_REQUIRED`
     // fork check is approved before any merge decision, and this pass's snapshot already reflects
     // the post-approval (queued/pending) check state instead of routing the PR to fix-ci/escalation.
-    await withGithubStage("fork-ci", () =>
+    const forkApproved = await withGithubStage("fork-ci", () =>
       pollForkCiApprovals(trackedPrRefs(data), {
         readHead: (repo, number) => fetchPrHead(repo, number, token, { timeoutMs: ADOPT_HEAD_TIMEOUT_MS }),
         listActionRequired: (repo, sha) => listActionRequiredRuns(repo, sha, token, { timeoutMs: ADOPT_HEAD_TIMEOUT_MS }),
         approve: (repo, id) => approveWorkflowRun(repo, id, token, { timeoutMs: ADOPT_HEAD_TIMEOUT_MS }),
+        // Issue #1606: never let a later stage reuse the pre-approval ACTION_REQUIRED snapshot.
+        invalidate: (repo, number) => prSnapshots.invalidate(repo, number),
       }),
     );
     // Issue #1344: build this pass's PR snapshot set ONCE (batched fingerprint + changed-only full
     // reads); every stage's `fetchPrState` then reads it instead of re-querying GitHub per stage.
     await prefetchPrSnapshots(trackedPrRefs(data), token);
     await withGithubStage("reviews", () => pollReviews(data, engine, token));
-    await withGithubStage("merges", () => pollMerges(data, engine, token, engineRest));
+    await withGithubStage("merges", () => pollMerges(data, engine, token, engineRest, { forkCiApproved: forkCiApprovedKeys(forkApproved) }));
     await withGithubStage("merge-protocol-diagnostics", () =>
       refreshMergeProtocolDiagnostics(
         trackedPrRefs(data).map((r) => r.repo),
