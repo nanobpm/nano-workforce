@@ -136,6 +136,7 @@ test("unsupported shape (beyond the compiler's edge ceiling) is an error mapped 
   for (const e of r.errors) {
     assertEquals(e.code, "graph_invalid");
     assert(typeof e.graphPath === "string");
+    assertEquals(e.graphCode, "too-many-edges");
     assert(e.path === "issues" || e.path.startsWith("issues["));
   }
 });
