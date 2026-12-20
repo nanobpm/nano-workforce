@@ -139,8 +139,12 @@ export const FRAMEWORK_TOOL_PREFIX = "urban_debug_";
  * `planDeliveryIntent` (pure plan) and `stageDeliveryIntent` (stage only; dispatch stays operator-only).
  * Agent-facing drive/preview doors stay exposed per the x-mcp convention (an x-mcp-excluded op must be
  * operator-audience). Deliberate, documented growth.
+ *
+ * RAISE PROVENANCE — 77 → 78 (issue 1703): the read-only `listStewardEligibility` door (why each
+ * open escalation is or is not eligible for the escalation steward). Read/orient doors stay exposed
+ * per the x-mcp convention. Deliberate, documented growth.
  */
-export const MCP_TOOL_COUNT_BUDGET = 77;
+export const MCP_TOOL_COUNT_BUDGET = 78;
 
 /**
  * Hard CEILING on the serialized byte size of the full `tools/list` payload (the schema bytes a
@@ -269,8 +273,11 @@ export const MCP_TOOL_COUNT_BUDGET = 77;
  * escalation-answer variant and the `release` subject kind on the escalation doors (the
  * `startReleaseGate` door itself is MCP-excluded). Measured 114,374 bytes serialized. Deliberate,
  * documented growth.
+ *
+ * RAISE PROVENANCE — 114_600 → 114_800 (issue 1703): the read-only `listStewardEligibility` door
+ * (see MCP_TOOL_COUNT_BUDGET). Measured 114,208 bytes serialized. Deliberate, documented growth.
  */
-export const MCP_SURFACE_BYTES_BUDGET = 114_600;
+export const MCP_SURFACE_BYTES_BUDGET = 114_800;
 
 /**
  * The eagerly-loaded curated subset MUST stay materially smaller than the full surface — otherwise it

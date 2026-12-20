@@ -1,3 +1,19 @@
+## [0.314.0](https://github.com/nanobpm/nano-workforce/compare/v0.313.1...v0.314.0) (2026-12-20)
+
+### Features
+
+* **steward:** support repository-scoped PR enrolment and explain per-task eligibility ([#1708](https://github.com/nanobpm/nano-workforce/issues/1708)) ([54b321c](https://github.com/nanobpm/nano-workforce/commit/54b321c733eb2bc39fc7ca4e501a369172729bf6)), closes [#1703](https://github.com/nanobpm/nano-workforce/issues/1703)
+
+### Bug Fixes
+
+* **merge-loop:** keep the merge worker's blocked question on escalation ([#1737](https://github.com/nanobpm/nano-workforce/issues/1737)) ([44d454d](https://github.com/nanobpm/nano-workforce/commit/44d454d0be6fef6de61f6b0d51a3b7020f372d40)), closes [#898](https://github.com/nanobpm/nano-workforce/issues/898)
+
+## [0.313.1](https://github.com/nanobpm/nano-workforce/compare/v0.313.0...v0.313.1) (2026-12-20)
+
+### Bug Fixes
+
+* **workers:** bound worker read retry by the job lock and count lock overruns ([#1728](https://github.com/nanobpm/nano-workforce/issues/1728)) ([4c2b49e](https://github.com/nanobpm/nano-workforce/commit/4c2b49e2a8ed191b5158f12fb1e2a761a2d75070)), closes [#1724](https://github.com/nanobpm/nano-workforce/issues/1724)
+
 ## [0.313.0](https://github.com/nanobpm/nano-workforce/compare/v0.312.0...v0.313.0) (2026-12-20)
 
 ### Features
