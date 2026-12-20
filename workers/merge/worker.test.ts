@@ -512,7 +512,10 @@ for (const reopened of [true, false]) {
           assertEquals(row?.fresh_head_run_head, "h1");
         } else {
           assertEquals(out.mergeStatus, "blocked");
-          assert(String(out.question).includes("could not reopen"));
+          assert(String(out.question).includes("could not safely confirm or complete the reopen"));
+          // PR #1780 review: never asserts the PR was not closed by a person — a later human close is possible.
+          assert(!String(out.question).includes("NOT closed by a person"));
+          assert(String(out.question).includes("cancel this run"));
           assertEquals(row?.fresh_head_run_head, "reopen-closed:h1@1000");
         }
       },

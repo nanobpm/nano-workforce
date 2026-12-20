@@ -95,7 +95,7 @@ function parseCommentId(detail: string | null): number | null {
   return m ? Number(m[1]) : null;
 }
 
-import { isReopenCloseConfirmed, parseReopenClosedSince, parseReopenPending, releaseReopenMarker } from "../../app/mergeStage.ts";
+import { isReopenCloseConfirmed, parseReopenPending, releaseReopenMarker, reopenWithMarkerEvidence } from "../../app/mergeStage.ts";
 import { firstPendingDependency, withDependencyLock } from "../../app/overlapOrdering.ts";
 import { ensurePr } from "../../app/prSubmit.ts";
 import { abandonClosedPr } from "../../app/prTermination.ts";
@@ -276,7 +276,7 @@ export function makeHandler(deps: {
   loadProtocol?: (repo: string, token: string, signal?: AbortSignal) => Promise<MergeProtocol | null>;
   /** Bounds for the Mergify enqueue-confirmation poll (issue #1165); tests shrink them. */
   /** Reopens a PR nwf closed for a fresh head run (issue #1257); tests inject it. */
-  reopen?: (repo: string, prNumber: number, closedSinceMs: number) => Promise<boolean>;
+  reopen?: (repo: string, prNumber: number, closedSinceMs: number, closedEventId?: number) => Promise<boolean>;
   /** Live PR-state reader for the post-refusal check re-read (issue #901); tests inject it. */
   readPrState?: (repo: string, prNumber: number) => Promise<PrState | null>;
   /** Dead-end-base retarget + ancestry transport (issue #899); tests inject it. */
@@ -301,7 +301,7 @@ export function makeHandler(deps: {
   const readThreads = deps.readThreads ?? defaultReadThreads;
   const readComments = deps.readComments ?? defaultReadComments;
   const confirmMerged = deps.confirmMerged ?? confirmMergedOnGitHub;
-  const reopen = deps.reopen ?? ((r: string, n: number, closedSinceMs: number) => reopenPullRequestWithRetry(r, n, { closedSinceMs }));
+  const reopen = deps.reopen ?? ((r: string, n: number, closedSinceMs: number, closedEventId?: number) => reopenPullRequestWithRetry(r, n, { closedSinceMs, ...(closedEventId !== undefined ? { closedEventId } : {}) }));
   const carry = deps.carry ?? { reader: () => null, post: async () => {} };
   const readPrState =
     deps.readPrState ?? ((r: string, n: number) => fetchPrState(r, n, process.env.GITHUB_TOKEN ?? ""));
@@ -431,8 +431,7 @@ export function makeHandler(deps: {
       const actedOwner = row?.process_key ?? null;
       const actedMarker = row?.fresh_head_run_head ?? "";
       // PR #1780 review: bound to the close evidence persisted with the marker; none → fail closed (escalate below).
-      const closedSinceMs = parseReopenClosedSince(actedMarker);
-      if (closedSinceMs !== null && (await reopen(repo, prNumber, closedSinceMs).catch(() => false))) {
+      if (await reopenWithMarkerEvidence(reopen, repo, prNumber, actedMarker)) {
         // Owner- and marker-conditional (PR #1673 review): a resubmission's marker is never clobbered.
         await releaseReopenMarker(app.data, prKey, actedOwner, [actedMarker], nwfClosedHead).catch(() => 0);
         // Superseded while the reopen was awaited (PR #1673 review): exit instead of retrying into
@@ -454,8 +453,9 @@ export function makeHandler(deps: {
         mergeStatus: "blocked",
         status: "blocked",
         question:
-          "nwf closed this PR itself (close+reopen to trigger a fresh CI run on its head) and could not reopen it after retrying. " +
-          "The PR was NOT closed by a person and its work is not abandoned. Reopen it on GitHub, then reply to retry.",
+          "nwf closed this PR (close+reopen to trigger a fresh CI run on its head) but could not safely confirm or complete the reopen: " +
+          "it may have failed, or the PR may since have been closed again by a person, which nwf never overrides. " +
+          "If that later close was intentional, cancel this run; otherwise confirm reopening is wanted, reopen it on GitHub, then reply to retry.",
       };
     }
     // One canonical abandon writer (`abandonClosedPr`, app/service.ts) records the terminal `merges`

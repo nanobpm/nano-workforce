@@ -194,7 +194,7 @@ export async function advanceIfTerminalOutOfBand(
   pr: { repo: string; number: number | string; pr_key: string; status: string; fresh_head_run_head?: string | null },
   token: string,
   st?: PrState | null,
-  reopen: (repo: string, number: number | string, closedSinceMs: number) => Promise<boolean> = (r, n, closedSinceMs) => reopenPullRequestWithRetry(r, n, { closedSinceMs }),
+  reopen: (repo: string, number: number, closedSinceMs: number, closedEventId?: number) => Promise<boolean> = (r, n, closedSinceMs, closedEventId) => reopenPullRequestWithRetry(r, n, { closedSinceMs, ...(closedEventId !== undefined ? { closedEventId } : {}) }),
 ): Promise<boolean> {
   const state = st !== undefined ? st : await fetchPrState(pr.repo, pr.number, token);
   const liveness = classifyPrLiveness(state);
@@ -211,8 +211,7 @@ export async function advanceIfTerminalOutOfBand(
   // that never landed, so a later human close must not be reopened on its authority (PR #1673 review).
   const nwfClosedHead = ownerLive && isReopenCloseConfirmed(owner.fresh_head_run_head) ? parseReopenPending(owner.fresh_head_run_head) : null;
   // PR #1780 review: the reopen is bound to the close evidence persisted with the marker.
-  const closedSinceMs = parseReopenClosedSince(owner?.fresh_head_run_head);
-  if (nwfClosedHead !== null && ownerLive && closedSinceMs !== null && (await reopen(pr.repo, pr.number, closedSinceMs).catch(() => false))) {
+  if (nwfClosedHead !== null && ownerLive && (await reopenWithMarkerEvidence(reopen, pr.repo, Number(pr.number), owner.fresh_head_run_head))) {
     // Conditional on the owner AND the marker we acted on: a replacement's marker is never overwritten.
     await releaseReopenMarker(data, pr.pr_key, owner.process_key, [owner.fresh_head_run_head ?? ""], nwfClosedHead);
     console.log(`[poller] reopened nwf-closed PR -> ${pr.pr_key}`);
@@ -299,8 +298,34 @@ export function reopenPendingMarker(head: string): string {
 /** The confirmed-close marker. `closedSinceMs` (PR #1780 review) is this operation's close evidence — the
  * earliest time (skew applied) nwf's own close could have landed — persisted WITH the marker so every
  * recovery reopen is bound to nwf's close, never to a later same-account manual re-close. */
-export function reopenClosedMarker(head: string, closedSinceMs?: number): string {
-  return closedSinceMs === undefined ? `${REOPEN_CLOSED_PREFIX}${head}` : `${REOPEN_CLOSED_PREFIX}${head}${CLOSED_SINCE_SEP}${Math.trunc(closedSinceMs)}`;
+export function reopenClosedMarker(head: string, closedSinceMs?: number, closedEventId?: number): string {
+  if (closedSinceMs === undefined) return `${REOPEN_CLOSED_PREFIX}${head}`;
+  const id = closedEventId !== undefined && Number.isSafeInteger(closedEventId) && closedEventId >= 0 ? `${CLOSED_EVENT_SEP}${closedEventId}` : "";
+  return `${REOPEN_CLOSED_PREFIX}${head}${CLOSED_SINCE_SEP}${Math.trunc(closedSinceMs)}${id}`;
+}
+
+/** Separator before the optional close-event id in a confirmed-close marker's evidence (PR #1780 review). */
+const CLOSED_EVENT_SEP = "~";
+
+/** Pure (PR #1780 review): the id of nwf's own close event a confirmed-close marker carries; `null` when
+ * absent (recovery then falls back to the time-window evidence). */
+export function parseReopenClosedEventId(value: string | null | undefined): number | null {
+  if (value?.startsWith(REOPEN_CLOSED_PREFIX) !== true) return null;
+  const m = /@\d+~(\d+)$/.exec(value);
+  return m ? Number(m[1]) : null;
+}
+
+/** The reopen call with the close evidence a confirmed-close marker carries (PR #1780 review). */
+export async function reopenWithMarkerEvidence(
+  reopen: (repo: string, number: number, closedSinceMs: number, closedEventId?: number) => Promise<boolean>,
+  repo: string,
+  number: number,
+  marker: string | null | undefined,
+): Promise<boolean> {
+  const since = parseReopenClosedSince(marker);
+  if (since === null) return false;
+  const id = parseReopenClosedEventId(marker);
+  return await (id === null ? reopen(repo, number, since) : reopen(repo, number, since, id)).catch(() => false);
 }
 
 /** Separator between a confirmed-close marker's head and its close evidence (a hex SHA never contains it). */
@@ -312,7 +337,7 @@ export function parseReopenClosedSince(value: string | null | undefined): number
   if (value?.startsWith(REOPEN_CLOSED_PREFIX) !== true) return null;
   const i = value.lastIndexOf(CLOSED_SINCE_SEP);
   if (i < 0) return null;
-  const raw = value.slice(i + 1);
+  const raw = value.slice(i + 1).split(CLOSED_EVENT_SEP)[0] ?? "";
   return /^\d+$/.test(raw) ? Number(raw) : null;
 }
 
@@ -415,7 +440,7 @@ export async function maybeEnsureFreshHeadRun(
   ensure: typeof ensureFreshHeadRun = ensureFreshHeadRun,
   readDraftHold: DraftHoldReader = (r, n) => fetchDraftHold(r, n, process.env.GITHUB_TOKEN ?? ""),
   readTransitionCount: DraftTransitionCounter = (r, n) => fetchDraftTransitionCount(r, n, process.env.GITHUB_TOKEN ?? ""),
-  reopen: (repo: string, number: number, closedSinceMs: number) => Promise<boolean> = (r, n, closedSinceMs) => reopenPullRequestWithRetry(r, n, { closedSinceMs }),
+  reopen: (repo: string, number: number, closedSinceMs: number, closedEventId?: number) => Promise<boolean> = (r, n, closedSinceMs, closedEventId) => reopenPullRequestWithRetry(r, n, { closedSinceMs, ...(closedEventId !== undefined ? { closedEventId } : {}) }),
 ): Promise<boolean> {
   // APP-OWNED RESTORE INTENT (PR #1480 review): a draft toggle persists `toggle-pending:<head>` BEFORE
   // converting, so a convert whose mark-ready failed is reconciled on a later pass / after a restart —
@@ -440,8 +465,7 @@ export async function maybeEnsureFreshHeadRun(
       return false;
     }
     // PR #1780 review: no persisted close evidence → never reopen (fail closed; the merge path escalates).
-    const closedSinceMs = parseReopenClosedSince(lastAction);
-    const reopened = closedSinceMs !== null && (await reopen(repo, number, closedSinceMs).catch(() => false));
+    const reopened = await reopenWithMarkerEvidence(reopen, repo, number, lastAction);
     if (reopened) await releaseReopenMarker(data, prKey, pr.process_key, [lastAction ?? ""], reopenHead);
     console.log(`[poller] ${verdict} -> reopen of nwf-closed PR ${reopened ? "applied" : "FAILED (merge path escalates)"} -> ${prKey}`);
     return reopened;
@@ -573,8 +597,8 @@ export async function maybeEnsureFreshHeadRun(
         closingStarted = true;
       };
   const onClosed = reopenHeadNow
-    ? async (closedSinceMs: number) => {
-        confirmedMarker = reopenClosedMarker(reopenHeadNow, closedSinceMs);
+    ? async (closedSinceMs: number, closedEventId?: number) => {
+        confirmedMarker = reopenClosedMarker(reopenHeadNow, closedSinceMs, closedEventId);
         // PR #1673 review: a zero-row write (the run lost ownership mid-close) is NOT persisted.
         if ((await writeOwnedMarker(confirmedMarker)) > 0) closedPersisted = true;
       }
@@ -607,7 +631,8 @@ export async function maybeEnsureFreshHeadRun(
     // No evidence reached us (onClosed never ran): still record the confirmed close, evidence-less, so recovery
     // escalates rather than reopening unbound or abandoning it as a human close (PR #1780 review).
     const persistClosed = async (): Promise<void> => {
-      if (evidence !== null) return await onClosed?.(evidence);
+      const eventId = parseReopenClosedEventId(confirmedMarker);
+      if (evidence !== null) return await onClosed?.(evidence, eventId ?? undefined);
       if (reopenHeadNow && (await writeOwnedMarker(reopenClosedMarker(reopenHeadNow))) > 0) closedPersisted = true;
     };
     for (let i = 0; onClosed && !closedPersisted && i < 3; i++) await persistClosed().catch(() => undefined);

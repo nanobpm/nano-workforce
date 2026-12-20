@@ -4,11 +4,11 @@
 import { test } from "node:test";
 import type { DataLayer } from "@nanobpm/urban";
 import { assertEquals } from "#test-assert";
-import { classifyLastCloser, isAmbiguousCloseFailure, type PrState, reopenPullRequestWithRetry } from "./github.ts";
+import { classifyLastCloser, findOwnCloseEventId, isAmbiguousCloseFailure, type PrState, reopenPullRequestWithRetry } from "./github.ts";
 import { withCloser } from "../test/reopenCloserGh.ts";
 import { execReopenMarkerSql } from "../test/reopenMarkerSql.ts";
 import { parseMergeProtocol } from "./mergeProtocol.ts";
-import { isReopenCloseConfirmed, maybeEnsureFreshHeadRun, parseReopenClosedSince, parseReopenPending, reopenClosedMarker, reopenPendingMarker } from "./mergeStage.ts";
+import { isReopenCloseConfirmed, maybeEnsureFreshHeadRun, parseReopenClosedEventId, parseReopenClosedSince, parseReopenPending, reopenClosedMarker, reopenPendingMarker } from "./mergeStage.ts";
 import type { PullRequest } from "./prSubmit.ts";
 
 const REOPEN = parseMergeProtocol({ freshHeadRun: "reopen", land: { method: "gh-merge" } });
@@ -476,4 +476,34 @@ test("reopenPullRequestWithRetry (PR #1780 review): an installation token (REST 
   });
   assertEquals(ok, true);
   assertEquals(calls.includes("pr reopen"), true);
+});
+
+test("classifyLastCloser (PR #1780 review): the persisted close-event id binds the reopen to nwf's exact close", () => {
+  const since = Date.parse("2026-01-01T00:00:05Z");
+  const self = { login: "nwf-operator" };
+  // An earlier same-account close/reopen INSIDE the skew window, then nwf's own close (id 3): restorable.
+  const earlierCycle = [[{ id: 1, event: "closed", actor: self, created_at: "2026-01-01T00:00:06Z" }, { id: 2, event: "reopened", actor: self, created_at: "2026-01-01T00:00:07Z" }, { id: 3, event: "closed", actor: self, created_at: "2026-01-01T00:00:10Z" }]];
+  assertEquals(classifyLastCloser(earlierCycle, "nwf-operator", since, 3), { kind: "self" });
+  // nwf's close (id 1) was reopened and re-closed by the same account: refused.
+  assertEquals(classifyLastCloser(earlierCycle, "nwf-operator", since, 1).kind, "other");
+  // A different actor's last close is refused regardless of the id.
+  assertEquals(classifyLastCloser([[{ id: 3, event: "closed", actor: { login: "Human" }, created_at: "2026-01-01T00:00:10Z" }]], "nwf-operator", since, 3).kind, "other");
+});
+
+test("findOwnCloseEventId (PR #1780 review): only the viewer's last in-window close is pinned", () => {
+  const since = Date.parse("2026-01-01T00:00:05Z");
+  const self = { login: "nwf-operator" };
+  const ev = [[{ id: 1, event: "closed", actor: self, created_at: "2026-01-01T00:00:06Z" }, { id: 2, event: "reopened", actor: self, created_at: "2026-01-01T00:00:07Z" }], [{ id: 3, event: "closed", actor: self, created_at: "2026-01-01T00:00:10Z" }]];
+  assertEquals(findOwnCloseEventId(ev, "nwf-operator", since), 3);
+  assertEquals(findOwnCloseEventId([[{ id: 3, event: "closed", actor: { login: "Human" }, created_at: "2026-01-01T00:00:10Z" }]], "nwf-operator", since), undefined);
+  assertEquals(findOwnCloseEventId([[{ id: 3, event: "closed", actor: self, created_at: "2026-01-01T00:00:01Z" }]], "nwf-operator", since), undefined);
+  assertEquals(findOwnCloseEventId([[{ event: "closed", actor: self, created_at: "2026-01-01T00:00:10Z" }]], "nwf-operator", since), undefined);
+});
+
+test("reopenClosedMarker (PR #1780 review): the close-event id round-trips alongside the close time", () => {
+  const m = reopenClosedMarker("abc123", 1700000000000, 42);
+  assertEquals(parseReopenPending(m), "abc123");
+  assertEquals(parseReopenClosedSince(m), 1700000000000);
+  assertEquals(parseReopenClosedEventId(m), 42);
+  assertEquals(parseReopenClosedEventId(reopenClosedMarker("abc123", 1700000000000)), null);
 });
