@@ -1,3 +1,26 @@
+## [0.320.1](https://github.com/nanobpm/nano-workforce/compare/v0.320.0...v0.320.1) (2026-12-20)
+
+### Bug Fixes
+
+* **repo-lock:** harden the repo lock reconciler (follow-ups from PR 1331) ([#1613](https://github.com/nanobpm/nano-workforce/issues/1613)) ([06f0585](https://github.com/nanobpm/nano-workforce/commit/06f0585001735aef7883c3ac9ce8cdfb69094830)), closes [#1366](https://github.com/nanobpm/nano-workforce/issues/1366) [#1349](https://github.com/nanobpm/nano-workforce/issues/1349) [#1366](https://github.com/nanobpm/nano-workforce/issues/1366)
+
+## [0.320.0](https://github.com/nanobpm/nano-workforce/compare/v0.319.0...v0.320.0) (2026-12-20)
+
+### Features
+
+* **feature:** batch feature start and coalesce replayed start requests ([#1772](https://github.com/nanobpm/nano-workforce/issues/1772)) ([fe77e46](https://github.com/nanobpm/nano-workforce/commit/fe77e46efe8c4de25c8dd56ce7dccf8c2620bd8c)), closes [#1731](https://github.com/nanobpm/nano-workforce/issues/1731)
+* **merge-loop:** auto-retarget and rebase a PR whose base already landed ([#1752](https://github.com/nanobpm/nano-workforce/issues/1752)) ([28fdcee](https://github.com/nanobpm/nano-workforce/commit/28fdceed8d90ea4e535ae7fec3721eead5a1a67f)), closes [#899](https://github.com/nanobpm/nano-workforce/issues/899)
+* **spec:** x-cli table columns on list operations for d8ctl ([#1775](https://github.com/nanobpm/nano-workforce/issues/1775)) ([a9d8364](https://github.com/nanobpm/nano-workforce/commit/a9d8364b591c3328ed5577f5b6632f47ffe4d383)), closes [#1062](https://github.com/nanobpm/nano-workforce/issues/1062)
+
+### Bug Fixes
+
+* **convergence:** harden threadRouting heuristics (handoffs, disputes, dedupe key) ([#1758](https://github.com/nanobpm/nano-workforce/issues/1758)) ([b787d89](https://github.com/nanobpm/nano-workforce/commit/b787d89d3bfb005f1fd15ece293b3e1546ed52ed)), closes [#1749](https://github.com/nanobpm/nano-workforce/issues/1749) [#1749](https://github.com/nanobpm/nano-workforce/issues/1749) [#1749](https://github.com/nanobpm/nano-workforce/issues/1749) [#1749](https://github.com/nanobpm/nano-workforce/issues/1749) [#1749](https://github.com/nanobpm/nano-workforce/issues/1749) [#1749](https://github.com/nanobpm/nano-workforce/issues/1749) [#1749](https://github.com/nanobpm/nano-workforce/issues/1749) [#1749](https://github.com/nanobpm/nano-workforce/issues/1749) [#1749](https://github.com/nanobpm/nano-workforce/issues/1749) [#1749](https://github.com/nanobpm/nano-workforce/issues/1749)
+* **convergence:** reconcile max-round escalations with live progress before claim ([#1741](https://github.com/nanobpm/nano-workforce/issues/1741)) ([2cf0a1a](https://github.com/nanobpm/nano-workforce/commit/2cf0a1a91169674aa9b86ae4b6256c6cb94b914f)), closes [#1702](https://github.com/nanobpm/nano-workforce/issues/1702) [#1702](https://github.com/nanobpm/nano-workforce/issues/1702) [#1702](https://github.com/nanobpm/nano-workforce/issues/1702) [#1702](https://github.com/nanobpm/nano-workforce/issues/1702) [#1702](https://github.com/nanobpm/nano-workforce/issues/1702) [#1702](https://github.com/nanobpm/nano-workforce/issues/1702) [#1702](https://github.com/nanobpm/nano-workforce/issues/1702) [#1702](https://github.com/nanobpm/nano-workforce/issues/1702)
+
+### Performance Improvements
+
+* **issue-claims:** bound per-pass work and back off on unreadable issue state ([#1774](https://github.com/nanobpm/nano-workforce/issues/1774)) ([c703618](https://github.com/nanobpm/nano-workforce/commit/c703618c0846fe5ef986e1c0adb1edd7e1a0c307)), closes [#1696](https://github.com/nanobpm/nano-workforce/issues/1696) [#1696](https://github.com/nanobpm/nano-workforce/issues/1696)
+
 ## [0.319.0](https://github.com/nanobpm/nano-workforce/compare/v0.318.0...v0.319.0) (2026-12-20)
 
 ### Features

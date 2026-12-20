@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
-import { bootPreMigrated } from "#test-boot";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
 import type { DeliveryGraph } from "../nano-generated/api-io.d.ts";
 import { compileDeliveryGraphSemantic, DELIVERY_LOCK_GRANTED_MESSAGE_ID, LOCK_ACQUIRE_JOB_TYPE, LOCK_RELEASE_JOB_TYPE } from "./deliveryGraphCompiler.ts";
 import { buildDeliveryGraphRunRow, DELIVERY_PHASE, deliveryGraphRuns, LAUNCH_CLAIM_TTL_MS, settleEndedRunningRun } from "./deliveryGraphRun.ts";
@@ -20,7 +20,7 @@ const REPO = "o/r";
 type App = Awaited<ReturnType<typeof bootPreMigrated>>;
 
 async function withApp(fn: (app: App) => Promise<void>): Promise<void> {
-  const dir = mkdtempSync(join(tmpdir(), "nwf-graph-lock-"));
+  const dir = testTmpDir("nwf-graph-lock-");
   const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
   try {
     await fn(app);

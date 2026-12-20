@@ -10,7 +10,7 @@ import { join, resolve } from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import type { AppApi, DataLayer } from "@nanobpm/urban";
-import { bootPreMigrated } from "#test-boot";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
 import { deliveryGraphProposals, listStagedProposals } from "../app/deliveryGraphProposals.ts";
 import { deliveryGraphRuns } from "../app/deliveryGraphRun.ts";
 import { issueIntentNodeIds, previewIssueIntent } from "../app/issueIntentGraph.ts";
@@ -68,7 +68,7 @@ afterEach(() => {
 });
 
 async function withApp(fn: (app: AppApi, data: DataLayer) => Promise<void>): Promise<void> {
-  const dir = mkdtempSync(join(tmpdir(), "nwf-compute-usage-"));
+  const dir = testTmpDir("nwf-compute-usage-");
   const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
   try {
     await fn({ data: app.db, log: noopLog() } as unknown as AppApi, app.db);

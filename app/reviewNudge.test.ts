@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import { type PullRequest } from "./prSubmit.ts";
-import { maybeRerequestReview, type ReviewNudgeOps } from "./reviewStage.ts";
+import { maybeRerequestReview, type ReviewNudgeOps, reviewRequestRegistered } from "./reviewStage.ts";
 
 function memData() {
   const updates: Record<string, unknown>[] = [];
@@ -61,4 +61,18 @@ test("#1470 nudge: a request Copilot already started counts as registered", asyn
   const calls = { request: 0 };
   await maybeRerequestReview(data, pr, "t", ops({ hasPending: async () => false, inFlight: async () => true }, calls));
   assertEquals(updates.length, 1);
+});
+
+test("r4993854552: reviewRequestRegistered — only a pending or in-flight review confirms registration", async () => {
+  const mk = (p: boolean | null, f: boolean | null | "throw") => ({
+    hasPending: async () => p,
+    inFlight: async () => {
+      if (f === "throw") throw new Error("x");
+      return f;
+    },
+  });
+  assertEquals(await reviewRequestRegistered(mk(true, false), "o/r", 1), true);
+  assertEquals(await reviewRequestRegistered(mk(false, true), "o/r", 1), true);
+  assertEquals(await reviewRequestRegistered(mk(false, false), "o/r", 1), false);
+  assertEquals(await reviewRequestRegistered(mk(null, "throw"), "o/r", 1), false);
 });

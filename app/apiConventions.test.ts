@@ -19,6 +19,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { collectOperations, type OpenApiDoc, type OperationInfo, parseSpec, validateValue } from "@nanobpm/urban/toolkit";
 import { assert } from "#test-assert";
+import { NAMED_LIST_OPS } from "../test/namedListOps.ts";
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const SPEC_PATH = join(ROOT, "openapi.yaml");
@@ -60,19 +61,6 @@ export const DENIED_KEYS: readonly string[] = [
   "jobId",
 ];
 
-/** List operations named by #972 — always checked, even if not detected generically. */
-export const NAMED_LIST_OPS: readonly string[] = [
-  "listActivePrs",
-  "listEscalations",
-  "listIncidents",
-  "listAutoResolutions",
-  "getLineage",
-  "listAgentInstances",
-  "getAgentInstanceHistory",
-  "listStagedProposals",
-  "listLibrary",
-  "readBlackboard",
-];
 
 const norm = (s: string): string => s.replaceAll("_", "").toLowerCase();
 const CANONICAL_NORM = new Map(CANONICAL_KEYS.map((k) => [norm(k), k]));

@@ -13,6 +13,7 @@
 // reports `skippedOverlap` — the process's gateway then routes straight to done (a no-op tick), so
 // two steward runs never double-answer.
 import type { AppJobHandler, DataLayer } from "@nanobpm/urban";
+import { type CapReconcileDeps, confirmCapPublish, reconcileCapTasks } from "../../app/capReconcile.ts";
 import { closerLookMaxRounds, countCloserLookRounds, isCloserLookRow } from "../../app/closerLookSteward.ts";
 import { fetchFullVariableValue } from "../../app/deliveryGraphProgress.ts";
 import { fullVariableReader } from "../../app/escalationPasses.ts";
@@ -29,15 +30,19 @@ import {
   optInByProcessKey,
   optInBySubjectKey,
   readPriorAgentResult,
+  recordResolution,
   recordStewardTick,
   type StewardTaskDiagnostic,
   type StewardTaskOutcome,
   stewardRepoScope,
   tallyStewardOutcomes,
 } from "../../app/escalationSteward.ts";
-import { retryingGithubWorker } from "../../app/githubTransient.ts";
+import { fetchPrReviews, hasPendingCopilotReviewer, isCopilot, isCopilotReviewInFlight, requestCopilotReview } from "../../app/github.ts";
+import { classifyGithubError, retryingGithubWorker } from "../../app/githubTransient.ts";
 import { assessmentHeadFromQuestion } from "../../app/humanAssessment.ts";
+import { parsePr } from "../../app/prParse.ts";
 import { autoAcknowledgeClearedReadiness, hasSelfRecheckLoop, isReadinessAutoAckCandidate, isReadinessAutoAckEligible, type ReadinessAutoAckDeps, readEscalatedProbe, reconcileReadinessAutoAcks } from "../../app/readinessAutoAck.ts";
+import { readCurrentHead, reviewRequestRegistered } from "../../app/reviewStage.ts";
 import { type UserTaskRow, userTasks } from "../../app/userTasks.ts";
 import { probeRawOnce } from "../readiness-probe/worker.ts";
 
@@ -52,6 +57,149 @@ export async function withCloserLook(
   if (head === null || row.subject_type !== "pr" || !row.subject_key) return row;
   const prior = await countCloserLookRounds(data, row.subject_key);
   return { ...row, closerLook: { head, round: prior + 1, maxRounds, capReached: prior >= maxRounds } };
+}
+
+/** Test seam (issue #1702): fake live-state I/O for the cap-escalation reconcile. */
+let capReconcileDeps: Partial<CapReconcileDeps<UserTaskRow>> | undefined;
+export function __setCapReconcileDepsForTest(deps: Partial<CapReconcileDeps<UserTaskRow>> | undefined): void {
+  capReconcileDeps = deps;
+}
+
+/** The latest SUBMITTED review by SUBMISSION time (a pending one has no `submitted_at` and is never an
+ *  arrival). Review ids track creation, not submission, so a lower-id review submitted later must win
+ *  (r4993543977); the id only breaks an exact submission-time tie. Unparseable times are skipped. */
+/** Pure: does any SUBMITTED **Copilot** review target `head`? Independent of arrival order, so a delayed
+ *  stale-head review never masks current-head evidence (r4994377783). Copilot-only via the canonical
+ *  author filter: a human review of the head must not suppress the Copilot request the convergence
+ *  gate still needs (r4995043751). */
+export function hasSubmittedReviewOf(
+  reviews: readonly { commit_id?: string | null; submitted_at?: string | null; user?: { login?: string } | null }[],
+  head: string,
+): boolean {
+  return reviews.some((r) => r.commit_id === head && r.submitted_at != null && isCopilot(r.user?.login));
+}
+
+export function latestSubmittedReview<R extends { id: number; submitted_at?: string | null }>(reviews: readonly R[]): R | null {
+  let best: R | null = null;
+  let bestAt = Number.NEGATIVE_INFINITY;
+  for (const r of reviews) {
+    if (!r.submitted_at) continue;
+    const at = Date.parse(r.submitted_at);
+    if (Number.isNaN(at)) continue;
+    if (best == null || at > bestAt || (at === bestAt && r.id > best.id)) {
+      best = r;
+      bestAt = at;
+    }
+  }
+  return best;
+}
+
+function splitPrKey(prKey: string): { repo: string; number: number } | null {
+  return parsePr(prKey);
+}
+
+/** The production cap-reconcile I/O (issue #1702): the recorded escalation + round history from the
+ *  read model, the live head/review from GitHub, the task's openness from the engine. */
+export function defaultCapReconcileDeps(data: DataLayer, engine: Parameters<AppJobHandler<In, Out>>[1]["engine"], stewardKey: string): CapReconcileDeps<UserTaskRow> {
+  const token = process.env.GITHUB_TOKEN ?? "";
+  const isTaskOpen = async (userTaskKey: string, processKey: string | null): Promise<boolean> => {
+    const open = await engine.searchUserTasks({ ...(processKey ? { processInstanceKey: processKey } : {}), state: "CREATED" });
+    return open.some((t) => String(t.userTaskKey) === userTaskKey);
+  };
+  return {
+    readSnapshot: async (prKey, userTaskKey, processKey) => {
+      // Scope to the task's OWNING escalation (the instance's seeded `escalationId`) and process
+      // instance — a PR can carry several loop instances, so the PR's newest escalation / whole round
+      // history may belong to another run. An unidentifiable owner throws (deferred, left for a human).
+      const rows = await engine.searchVariables({ userTaskKey, name: "escalationId" });
+      const raw = rows.find((r) => r.name === "escalationId")?.value;
+      const escalationId: unknown = raw == null ? null : JSON.parse(raw);
+      if (typeof escalationId !== "number" || !Number.isInteger(escalationId)) throw new Error(`no owning escalationId for task ${userTaskKey}`);
+      if (!processKey) throw new Error(`no owning process instance for task ${userTaskKey}`);
+      const db = data.open();
+      const esc = await db.query<{ asked_at: string }>(
+        `SELECT "asked_at" FROM "escalations" WHERE "id" = ? AND "pr_key" = ? AND "status" = 'open' AND "question" LIKE 'Not converged after %'`,
+        [escalationId, prKey],
+      );
+      if (esc.length === 0) return null;
+      const pr = await db.query<{ last_round_head: string | null; max_rounds: number | null; process_key: string | null }>(
+        `SELECT "last_round_head", "max_rounds", "process_key" FROM "pull_requests" WHERE "pr_key" = ?`,
+        [prKey],
+      );
+      const rounds = await db.query<{ summary: string | null }>(
+        `SELECT "summary" FROM "rounds" WHERE "pr_key" = ? AND "process_instance_key" = ? ORDER BY "id"`,
+        [prKey, processKey],
+      );
+      // The round head and budget are task-owned only while the PR row still tracks THIS loop
+      // instance — a replacement run's values must never describe an older parked cap (r4993854533).
+      const owned = pr[0] != null && String(pr[0].process_key ?? "") === processKey ? pr[0] : null;
+      return {
+        askedAt: esc[0].asked_at,
+        baselineHead: owned?.last_round_head ?? null,
+        maxRounds: owned?.max_rounds ?? null,
+        roundSummaries: rounds.map((r) => r.summary),
+      };
+    },
+    readLive: async (prKey, userTaskKey, processKey) => {
+      const ref = splitPrKey(prKey);
+      if (!ref) throw new Error(`unparseable PR key ${prKey}`);
+      const taskOpen = await isTaskOpen(userTaskKey, processKey);
+      if (!taskOpen) return { taskOpen, headSha: null, latestReview: null, currentHeadReviewed: false, latestCopilotReviewCommit: null, reviewPending: false };
+      // Every read must be KNOWN: an unreadable part throws, deferring the task to the next tick.
+      // The head is the canonical branch-ref-preferring reader the convergence gate uses.
+      // A thrown GitHub read is classified (#1252) so the deferral reason names its cause.
+      const read = async <T>(what: string, f: () => Promise<T>): Promise<T> => {
+        try {
+          return await f();
+        } catch (err) {
+          const c = classifyGithubError(err);
+          throw new Error(`${what} unreadable (${c.transient ? "transient" : "permanent"}: ${c.cause})`);
+        }
+      };
+      const headSha = await read("current head", () => readCurrentHead(ref.repo, ref.number, token));
+      if (headSha == null) throw new Error("current head unreadable");
+      const reviews = await read("reviews", () => fetchPrReviews(ref.repo, ref.number, token));
+      if (reviews == null) throw new Error("reviews unreadable");
+      const latest = latestSubmittedReview(reviews);
+      const requested = await read("review requests", () => hasPendingCopilotReviewer(ref.repo, ref.number, token));
+      const inFlight = requested === true ? false : await read("review status", () => isCopilotReviewInFlight(ref.repo, ref.number, token));
+      if (requested == null || inFlight == null) throw new Error("review-pending status unreadable");
+      return {
+        taskOpen,
+        headSha,
+        latestReview: latest ? { id: latest.id, submittedAt: latest.submitted_at ?? null, commitId: latest.commit_id ?? null } : null,
+        currentHeadReviewed: hasSubmittedReviewOf(reviews, headSha),
+        latestCopilotReviewCommit: latestSubmittedReview(reviews.filter((r) => isCopilot(r.user?.login)))?.commit_id ?? null,
+        reviewPending: requested || inFlight,
+      };
+    },
+    isTaskOpen,
+    releaseClaim: async (row) => {
+      // Fenced on THIS steward's still-unsubmitted claim, so a concurrent finalisation is a no-op.
+      await data.open().exec(
+        `DELETE FROM "escalation_auto_resolutions" WHERE "user_task_key" = ? AND "outcome" = 'claimed' AND "claimed_by" = ? AND "submitted_variables" IS NULL`,
+        [row.user_task_key, stewardKey],
+      );
+    },
+    requestReview: async (prKey) => {
+      const ref = splitPrKey(prKey);
+      if (!ref) return null;
+      const res = await requestCopilotReview(ref.repo, ref.number, token);
+      if (res !== "requested") return res;
+      // A "requested" that never registered must stay retryable, never finalise an abstention
+      // (r4993854552) — the same registration check the review nudge uses.
+      const ops = {
+        hasPending: (repo: string, n: number) => hasPendingCopilotReviewer(repo, n, token),
+        inFlight: (repo: string, n: number) => isCopilotReviewInFlight(repo, n, token),
+      };
+      return (await reviewRequestRegistered(ops, ref.repo, ref.number)) ? "requested" : null;
+    },
+    recordSuperseded: async (row: UserTaskRow, reason: string) => {
+      const [claim] = await claimEscalations(data, [row], stewardKey);
+      if (!claim) return; // already claimed/recorded — idempotent
+      await recordResolution(data, row.user_task_key, { outcome: "abstained", rationale: `superseded: ${reason}`, worker: "cap-reconcile" }, stewardKey);
+    },
+  };
 }
 
 /** Pure: the skip reason for a readiness auto-ack candidate that is not auto-ack eligible, mirroring
@@ -187,7 +335,18 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
     app.log.info("escalation-steward readiness auto-ack", { checked: acks.length, acknowledged: acks.filter((a) => a.outcome === "acknowledged").length });
   }
 
-  const claimed = await claimEscalations(app.data, eligible, stewardKey);
+  // Issue #1702: reconcile max-round cap tasks with live progress BEFORE publishing them — a gone or
+  // superseded cap task is never handed to the agent; a genuine exhaustion carries what changed,
+  // what repeated and the decision needed.
+  // r4994117815: wire reconciliation logging to app.log so a repeatedly deferred cap task is diagnosable.
+  const capDeps = { log: (m: string) => app.log.info(m), ...defaultCapReconcileDeps(app.data, app.engine, stewardKey), ...capReconcileDeps };
+  const cap = await reconcileCapTasks(capDeps, eligible, { allowReviewRequest: () => true });
+  // Re-check cap tasks' openness AFTER claiming (r4993543958): reconcile awaited GitHub, so a task can
+  // have completed meanwhile; a closed one is released, never handed to the agent.
+  const claimedRaw = await claimEscalations(app.data, cap.publish, stewardKey);
+  const claimedKeySet = new Set(claimedRaw.map((r) => r.user_task_key));
+  const stillOpen = new Set((await confirmCapPublish(capDeps, cap.publish.filter((r) => claimedKeySet.has(r.user_task_key)), cap.exhausted)).map((r) => r.user_task_key));
+  const claimed = claimedRaw.filter((r) => stillOpen.has(r.user_task_key));
   const maxRounds = closerLookMaxRounds();
   for (const r of claimed) {
     // Diagnostics are best-effort (review r4992539541): a failed read must never discard claimed work.
@@ -217,7 +376,8 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
     claimed: await Promise.all(
       claimed.map(async (r) => {
         const priorAgentResult = await readPriorAgentResult(app.engine, r.user_task_key, (k) => fetchFullVariableValue(k));
-        return JSON.stringify({ ...(await withCloserLook(app.data, r, maxRounds)), priorAgentResult });
+        const capExhaustion = cap.exhausted.get(r.user_task_key);
+        return JSON.stringify({ ...(await withCloserLook(app.data, r, maxRounds)), priorAgentResult, ...(capExhaustion ? { capExhaustion } : {}) });
       }),
     ),
     skippedOverlap: false,

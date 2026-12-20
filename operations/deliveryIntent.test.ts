@@ -10,7 +10,7 @@ import { assert, assertEquals } from "#test-assert";
 import type { AppApi, DataLayer } from "@nanobpm/urban";
 import { collectOperations, parseSpec } from "@nanobpm/urban/toolkit";
 import { parse } from "yaml";
-import { bootPreMigrated } from "#test-boot";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
 import { deliveryGraphProposals, listStagedProposals } from "../app/deliveryGraphProposals.ts";
 import { deliveryGraphRuns } from "../app/deliveryGraphRun.ts";
 import { previewIssueIntent } from "../app/issueIntentGraph.ts";
@@ -28,7 +28,7 @@ const DIAMOND = {
 };
 
 async function withApp(fn: (app: AppApi, data: DataLayer) => Promise<void>): Promise<void> {
-  const dir = mkdtempSync(join(tmpdir(), "nwf-intent-"));
+  const dir = testTmpDir("nwf-intent-");
   const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
   try {
     const edge = { data: app.db, log: noopLog() } as unknown as AppApi;

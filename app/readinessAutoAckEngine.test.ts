@@ -11,7 +11,7 @@ import { test } from "node:test";
 import type { EngineClient } from "@nanobpm/urban";
 import type { TestApp } from "@nanobpm/urban-testkit";
 import { assert, assertEquals } from "#test-assert";
-import { bootPreMigrated } from "#test-boot";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
 import { taskCompletions } from "./agentCompletion.ts";
 import { escalationAutoResolutions } from "./escalationSteward.ts";
 import { autoAcknowledgeClearedReadiness, hasSelfRecheckLoop, readEscalatedProbe, reconcileReadinessAutoAcks } from "./readinessAutoAck.ts";
@@ -22,7 +22,7 @@ const FEATURE = "octo/cat#1679";
 const PROBE = { kind: "command", target: "upstream-landed", onTimeout: "escalate" };
 
 async function withEscalation(fn: (app: TestApp, row: UserTaskRow) => Promise<void>): Promise<void> {
-  const dir = mkdtempSync(join(tmpdir(), "nwf-readiness-autoack-engine-"));
+  const dir = testTmpDir("nwf-readiness-autoack-engine-");
   const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
   try {
     app.mockWorker("pr.readiness-probe").completeWith({ ready: false });

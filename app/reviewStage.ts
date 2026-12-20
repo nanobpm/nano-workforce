@@ -675,6 +675,22 @@ function withTimeout<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
   return Promise.race([p, t]).finally(() => clearTimeout(timer));
 }
 
+/** Issue #1470: did a `"requested"` Copilot review request actually REGISTER (a pending reviewer, or
+ *  Copilot already running)? An unreadable verify counts as NOT registered. The ONE check shared by the
+ *  review nudge and the cap reconcile (r4993854552). */
+export async function reviewRequestRegistered(
+  ops: Pick<ReviewNudgeOps, "hasPending" | "inFlight">,
+  repo: string,
+  number: number,
+  callTimeoutMs: number = REVIEW_NUDGE_CALL_TIMEOUT_MS,
+): Promise<boolean> {
+  const [p, f] = await Promise.all([
+    withTimeout(ops.hasPending(repo, number), callTimeoutMs, "pending-reviewer read").catch(() => null),
+    withTimeout(ops.inFlight(repo, number), callTimeoutMs, "in-flight read").catch(() => null),
+  ]);
+  return p === true || f === true;
+}
+
 export async function maybeRerequestReview(
   data: DataLayer,
   pr: PullRequest,
@@ -699,11 +715,7 @@ export async function maybeRerequestReview(
       // Issue #1470: verify the request actually REGISTERED (a pending reviewer, or Copilot already
       // running) before spending the cooldown. A request that "succeeded" but left no trace — or a
       // verify read that fails — is retried next tick instead of silently waiting out the timeout.
-      const [p, f] = await Promise.all([
-        withTimeout(ops.hasPending(pr.repo, pr.number), callTimeoutMs, "pending-reviewer read").catch(() => null),
-        withTimeout(ops.inFlight(pr.repo, pr.number), callTimeoutMs, "in-flight read").catch(() => null),
-      ]);
-      if (p !== true && f !== true) {
+      if (!(await reviewRequestRegistered(ops, pr.repo, pr.number, callTimeoutMs))) {
         console.warn(`[poller] Copilot review request on ${pr.pr_key} did not register — retrying next pass`);
         return;
       }

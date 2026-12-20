@@ -6,13 +6,12 @@
 // cancel) and implements nothing; a run that ends without closing the issue removes ONLY the
 // assignment it added.
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { after, afterEach, beforeEach, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { type TestApp } from "@nanobpm/urban-testkit";
-import { bootPreMigrated } from "#test-boot";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
 import { resetViewerLoginCache } from "../app/issueClaim.ts";
 import { type AdmitGithubState, admitGithubState, installAdmitGithub } from "./support/github-admit.ts";
 
@@ -74,7 +73,7 @@ describe("feature.bpmn issue claim (issue #1349)", () => {
     state.viewerLogin = US;
     resetViewerLoginCache();
     restore = installAdmitGithub(state);
-    dbDir = mkdtempSync(join(tmpdir(), "nwf-feature-claim-"));
+    dbDir = testTmpDir("nwf-feature-claim-");
     app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dbDir, "app.db")}` } });
   });
   afterEach(async () => {

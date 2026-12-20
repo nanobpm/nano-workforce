@@ -38,6 +38,8 @@ export interface GhReview {
    * review that predates the PR's current HEAD — a STALE review whose advisories are about code the
    * head has since moved past (issue #799). Absent on data GitHub did not carry a `commit_id` for. */
   commit_id?: string | null;
+  /** The review's author (GitHub's `user`), used to tell Copilot reviews from human ones. */
+  user?: { login?: string } | null;
 }
 
 export type GithubTransport = "gh" | "token" | "auto";
@@ -1096,7 +1098,7 @@ export const COPILOT_REVIEWER = "copilot-pull-request-reviewer[bot]";
 /** The `requested_reviewers` GET surfaces the pending Copilot reviewer under its *display* login
  * `Copilot`, whereas the POST requires the `[bot]` login above — so a pending check must match
  * either spelling. */
-function isCopilot(login: string | undefined): boolean {
+export function isCopilot(login: string | undefined): boolean {
   return login === "Copilot" || login === COPILOT_REVIEWER;
 }
 
@@ -2829,6 +2831,46 @@ export async function updatePrTitle(
   throw await githubHttpErrorFrom(r);
 }
 
+/** Retarget a PR onto a new base branch (issue #899: the dead-end-base auto-retarget). `null` when no transport is usable. */
+export async function updatePrBase(
+  repo: string,
+  number: number | string,
+  base: string,
+  token: string,
+  timeoutMs?: number,
+): Promise<"updated" | null> {
+  // Under the PR write fence: a snapshot cached against the OLD base (its CLEAN/check state) must not
+  // be reused by the waiting_merge poller after the retarget.
+  return await withPrWrite(repo, number, () => updatePrBaseUnfenced(repo, number, base, token, timeoutMs));
+}
+
+async function updatePrBaseUnfenced(
+  repo: string,
+  number: number | string,
+  base: string,
+  token: string,
+  timeoutMs?: number,
+): Promise<"updated" | null> {
+  const path = `repos/${repo}/pulls/${number}`;
+  if (await useGh()) {
+    await runGh(["api", path, "-X", "PATCH", "-f", `base=${base}`], { site: "github.update-pr-base", ...(timeoutMs === undefined ? {} : { timeoutMs }) });
+    return "updated";
+  }
+  if (!token) return null;
+  const r = await githubFetch(`https://api.github.com/${path}`, { site: "github.update-pr-base",
+    method: "PATCH",
+    headers: {
+      authorization: `Bearer ${token}`,
+      accept: "application/vnd.github+json",
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ base }),
+    ...(timeoutMs === undefined ? {} : { signal: AbortSignal.timeout(timeoutMs) }),
+  });
+  if (r.ok) return "updated";
+  throw await githubHttpErrorFrom(r);
+}
+
 /** The PR head ref/sha for D3's trial-merge gate. `null` when no transport is usable. `headRepo` is
  * the head branch's OWNING repository as `owner/repo` — the FORK for a cross-repo PR, else the base
  * repo — so a caller that resolves the head ref (e.g. the no-progress head reader, #786) queries the
@@ -2967,16 +3009,26 @@ export function resetDefaultBranchCache(): void {
 }
 
 /** Whether a branch has already *landed* — i.e. it is the head of a `MERGED` PR. Returns:
- *   • `landed`  — a merged PR exists from this branch → the branch is a dead-end target
- *   • `open`    — an open PR exists from it (still alive)
- *   • `unknown` — no PR references it, or no transport (ambiguous → never treated as dead-end)
- * The guard blocks a merge only on a positive `landed` signal, so a valid stacked merge is never
+ *   • `landed`           — a merged PR exists from this branch into `into` (when given)
+ *   • `landed-elsewhere` — it merged, but only into some other branch (e.g. a still-open parent)
+ *   • `open`             — an open PR exists from it (still alive)
+ *   • `unknown`          — no PR references it, or no transport (ambiguous → never a dead-end)
+ * The guard blocks a merge only on a positive landed signal, so a valid stacked merge is never
  * wrongly held. */
 export async function baseBranchLanded(
   repo: string,
   branch: string,
   token: string,
-): Promise<"landed" | "open" | "unknown"> {
+  into?: string,
+): Promise<"landed" | "landed-elsewhere" | "open" | "unknown"> {
+  const verdict = (prs: { merged: boolean; open: boolean; base: string }[]) => {
+    // An OPEN PR from the branch is a live base even when an earlier PR from a reused branch name
+    // merged: the open one's commits have not landed, so it is never treated as landed.
+    if (prs.some((p) => p.open)) return "open";
+    const merged = prs.filter((p) => p.merged);
+    if (merged.length > 0) return !into || merged.some((p) => p.base === into) ? "landed" : "landed-elsewhere";
+    return "unknown";
+  };
   if (await useGh()) {
     const out = await runGh([
       "pr",
@@ -2988,15 +3040,17 @@ export async function baseBranchLanded(
       "--state",
       "all",
       "--json",
-      "state",
+      "state,baseRefName",
       "--limit",
       "20",
     ], { site: "github.base-branch-landed" });
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
-    const arr = JSON.parse(out) as { state?: string }[];
-    if (arr.some((p) => (p.state ?? "").toUpperCase() === "MERGED")) return "landed";
-    if (arr.some((p) => (p.state ?? "").toUpperCase() === "OPEN")) return "open";
-    return "unknown";
+    const arr = JSON.parse(out) as { state?: string; baseRefName?: string }[];
+    return verdict(arr.map((p) => ({
+      merged: (p.state ?? "").toUpperCase() === "MERGED",
+      open: (p.state ?? "").toUpperCase() === "OPEN",
+      base: p.baseRefName ?? "",
+    })));
   }
   if (!token) return "unknown";
   const owner = repo.split("/")[0];
@@ -3006,10 +3060,12 @@ export async function baseBranchLanded(
   );
   if (!r.ok) throw await githubHttpErrorFrom(r);
   // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
-  const arr = (await r.json()) as { state?: string; merged_at?: string | null }[];
-  if (arr.some((p) => p.merged_at || (p.state ?? "").toUpperCase() === "MERGED")) return "landed";
-  if (arr.some((p) => (p.state ?? "").toLowerCase() === "open")) return "open";
-  return "unknown";
+  const arr = (await r.json()) as { state?: string; merged_at?: string | null; base?: { ref?: string } }[];
+  return verdict(arr.map((p) => ({
+    merged: Boolean(p.merged_at) || (p.state ?? "").toUpperCase() === "MERGED",
+    open: (p.state ?? "").toLowerCase() === "open",
+    base: p.base?.ref ?? "",
+  })));
 }
 
 /** A settled landability verdict, or `waiting` when GitHub hasn't determined it yet (or is
@@ -4103,6 +4159,9 @@ export interface CommitComparison {
   /** The compared head commits' messages (GitHub returns up to 250), when the response lists them.
    *  Used to tie a recovered branch's commits to its issue (issue #1138). */
   readonly commitMessages?: readonly string[];
+  /** The merge base of the two refs (`merge_base_commit.sha`), when the response carries a valid SHA.
+   *  Used to pin a dead-end base's immutable replay cutoff (issue #899). */
+  readonly mergeBase?: string;
 }
 
 export async function compareCommits(
@@ -4110,6 +4169,7 @@ export async function compareCommits(
   base: string,
   head: string,
   token: string,
+  opts: { signal?: AbortSignal } = {},
 ): Promise<CommitComparison | null> {
   // Encode each ref/SHA so a branch name containing git-legal-but-URL-significant characters
   // (`#`, `?`, spaces) can't truncate the path (same hazard branchHeadSha guards). The `...`
@@ -4118,7 +4178,7 @@ export async function compareCommits(
   const apiPath = `repos/${repo}/compare/${enc(base)}...${enc(head)}`;
   const parse = (body: string): CommitComparison => {
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
-    const j = JSON.parse(body) as { status?: unknown; ahead_by?: unknown; behind_by?: unknown; commits?: unknown };
+    const j = JSON.parse(body) as { status?: unknown; ahead_by?: unknown; behind_by?: unknown; commits?: unknown; merge_base_commit?: unknown };
     const status = j.status === "ahead" || j.status === "behind" || j.status === "identical" || j.status === "diverged" ? j.status : "diverged";
     // Validate the commit counts at THIS transport boundary rather than lean on the downstream
     // `Number.isInteger` gate (Copilot review of #819). A bare `Number(j.ahead_by ?? 0)` silently
@@ -4144,15 +4204,18 @@ export async function compareCommits(
           return typeof msg === "string" ? [msg] : [];
         })
       : undefined;
-    const counts: CommitComparison = { status, aheadBy: count(j.ahead_by, "ahead_by"), behindBy: count(j.behind_by, "behind_by") };
+    const mb = j.merge_base_commit && typeof j.merge_base_commit === "object" && "sha" in j.merge_base_commit ? j.merge_base_commit.sha : undefined;
+    const mergeBase = typeof mb === "string" && /^[0-9a-f]{40}$/.test(mb) ? mb : undefined;
+    const counts: CommitComparison = { status, aheadBy: count(j.ahead_by, "ahead_by"), behindBy: count(j.behind_by, "behind_by"), ...(mergeBase ? { mergeBase } : {}) };
     return commitMessages ? { ...counts, commitMessages } : counts;
   };
   if (await useGh()) {
-    const out = await runGh(["api", apiPath, "-H", "Accept: application/vnd.github+json"], { site: "github.compare-commits" });
+    const out = await runGh(["api", apiPath, "-H", "Accept: application/vnd.github+json"], { site: "github.compare-commits", ...(opts.signal ? { signal: opts.signal } : {}) });
     return parse(out);
   }
   if (!token) return null;
   const r = await githubFetch(`https://api.github.com/${apiPath}`, { site: "github.compare-commits",
+    ...(opts.signal ? { signal: opts.signal } : {}),
     headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
   });
   if (!r.ok) throw await githubHttpErrorFrom(r);
