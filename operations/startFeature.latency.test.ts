@@ -8,7 +8,7 @@ import { createLogger } from "@nanobpm/urban/runtime";
 import { policySqlite } from "../test/policySqlite.ts";
 import { withTrackingViews } from "../test/trackingViews.ts";
 import startFeature from "./startFeature.ts";
-import startFeatureBatch from "./startFeatureBatch.ts";
+import startFeatureBatch, { setBatchDeadlineMsForTest } from "./startFeatureBatch.ts";
 
 // ── in-memory github model (default branch = main, so `confirmDefaultBase` is required) ───────────
 const calls: string[] = [];
@@ -214,17 +214,79 @@ test("batch start dispatches each entry through startFeature with a per-entry ou
   await withGithub(REPO, async () => {
     const { app, started, logs } = makeApp();
     const res = (await startFeatureBatch(
-      input({ starts: [{ issue: `${REPO}#1723`, baseBranch: "main", confirmDefaultBase: true }, { issue: "not an issue" }] }),
+      input({
+        starts: [
+          { issue: `${REPO}#1723`, baseBranch: "main", confirmDefaultBase: true },
+          { issue: "not an issue" },
+          { issue: `${REPO}#1723`, converge: "true" },
+        ],
+      }),
       app,
     )) as any;
     assertEquals(res.status, 207);
     assertEquals(res.body.results.map((r: any) => [r.index, r.issue, r.status, r.ok]), [
       [0, `${REPO}#1723`, 202, true],
-      [1, "not an issue", 400, false],
+      [1, null, 400, false],
+      [2, `${REPO}#1723`, 400, false],
     ]);
     assertEquals(started.length, 1);
     assertEquals(logs.filter((l) => l.msg === "feature run intake").length, 1);
     const empty = (await startFeatureBatch(input({ starts: [] }), app)) as any;
     assertEquals(empty.status, 400);
+    const tooMany = (await startFeatureBatch(input({ starts: Array.from({ length: 51 }, () => ({ issue: `${REPO}#1723` })) }), app)) as any;
+    assertEquals(tooMany.status, 400);
+    assertEquals(started.length, 1);
+  });
+});
+
+test("identical starts on two independent app instances each start once (no cross-app coalescing)", async () => {
+  await withGithub(REPO, async () => {
+    const a = makeApp();
+    const b = makeApp();
+    const body = { issue: `${REPO}#1723`, baseBranch: "main", confirmDefaultBase: true };
+    const res = (await Promise.all([startFeature(input(body), a.app), startFeature(input(body), b.app)])) as any[];
+    assertEquals(res.map((r) => r.status), [202, 202]);
+    assertEquals([a.started.length, b.started.length], [1, 1]);
+  });
+});
+
+test("coalesced replay logs the canonical feature key, never the raw URL", async () => {
+  await withGithub(REPO, async () => {
+    const { app, logs } = makeApp();
+    const body = { url: `https://github.com/${REPO}/issues/1723?secret=x#frag`, baseBranch: "main", confirmDefaultBase: true };
+    await Promise.all([startFeature(input(body), app), startFeature(input(body), app)]);
+    const replay = logs.find((l) => l.msg === "feature run intake replay coalesced");
+    assertEquals(replay?.fields.featureKey, `${REPO}#1723`);
+  });
+});
+
+test("batch start rejects a missing/wrong shared secret before dispatching anything", async () => {
+  await withGithub(REPO, async () => {
+    const prev = process.env["NANO_PR_WEBHOOK_SECRET"];
+    process.env["NANO_PR_WEBHOOK_SECRET"] = "s3cret";
+    try {
+      const { app, started } = makeApp();
+      const res = (await startFeatureBatch(input({ starts: [{ issue: `${REPO}#1723` }] }), app)) as any;
+      assertEquals(res.status, 401);
+      assertEquals(started.length, 0);
+    } finally {
+      if (prev === undefined) delete process.env["NANO_PR_WEBHOOK_SECRET"];
+      else process.env["NANO_PR_WEBHOOK_SECRET"] = prev;
+    }
+  });
+});
+
+test("batch past its deadline reports every unattempted entry explicitly and dispatches none", async () => {
+  await withGithub(REPO, async () => {
+    const prev = setBatchDeadlineMsForTest(0);
+    try {
+      const { app, started } = makeApp();
+      const res = (await startFeatureBatch(input({ starts: [{ issue: `${REPO}#1723`, baseBranch: "main", confirmDefaultBase: true }] }), app)) as any;
+      assertEquals(res.status, 207);
+      assertEquals(res.body.results.map((r: any) => [r.issue, r.status, r.ok]), [[`${REPO}#1723`, 503, false]]);
+      assertEquals(started.length, 0);
+    } finally {
+      setBatchDeadlineMsForTest(prev);
+    }
   });
 });

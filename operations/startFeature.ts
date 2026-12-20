@@ -43,8 +43,21 @@ type StartFeatureInput = Parameters<StartFeatureHandler>[0];
 type StartFeatureApp = Parameters<StartFeatureHandler>[1];
 type StartFeatureOutcome = Awaited<ReturnType<StartFeatureHandler>>;
 
-/** In-flight identical start requests (issue #1731), keyed by the canonical body fingerprint. */
-const inFlightStarts = new Map<string, Promise<StartFeatureOutcome>>();
+/** In-flight identical start requests (issue #1731), keyed by the canonical body fingerprint and
+ *  SCOPED to the app's data layer: two independent app instances in one process never join each
+ *  other's start (each must start in its own engine). */
+const inFlightStartsByApp = new WeakMap<object, Map<string, Promise<StartFeatureOutcome>>>();
+const unscopedInFlight = new Map<string, Promise<StartFeatureOutcome>>();
+function inFlightFor(app: StartFeatureApp): Map<string, Promise<StartFeatureOutcome>> {
+  const scope: unknown = app.data;
+  if (!scope || typeof scope !== "object") return unscopedInFlight;
+  let m = inFlightStartsByApp.get(scope);
+  if (!m) {
+    m = new Map();
+    inFlightStartsByApp.set(scope, m);
+  }
+  return m;
+}
 
 // Issue #1731: one `d8ctl nwf start feature` was seen logging SIX intake lines — a client/proxy
 // replaying the same request while the first was still running. A byte-identical body that arrives
@@ -52,10 +65,10 @@ const inFlightStarts = new Map<string, Promise<StartFeatureOutcome>>();
 // of re-running admission. This is the server-side guard; it holds for every client (CLI, MCP, page,
 // batch). A replay that arrives after the first finished is already idempotent (`already-active`).
 export default defineOperation("startFeature", async (input, app) => {
-  const { value, joined } = await coalesceInFlight(inFlightStarts, requestFingerprint(input.body), () =>
+  const { value, joined } = await coalesceInFlight(inFlightFor(app), requestFingerprint(input.body), () =>
     startFeatureOnce(input, app),
   );
-  if (joined) app.log.info("feature run intake replay coalesced", { issue: startTarget(input.body) });
+  if (joined) app.log.info("feature run intake replay coalesced", { featureKey: startFeatureKey(input.body) });
   return value;
 });
 
@@ -451,6 +464,13 @@ export function parseExclusive(body: object): boolean | null {
 }
 
 /** The `issue`/`url` a start body names (for logs and batch outcomes); null when absent. */
+/** The CANONICAL feature key (`owner/repo#N`) a start body targets, or null when unparseable — what
+ *  logs and batch results carry, never the raw URL (its query/fragment is not part of the key). */
+export function startFeatureKey(body: unknown): string | null {
+  const t = startTarget(body);
+  return t === null ? null : (parseIssue(t.trim())?.planKey ?? null);
+}
+
 export function startTarget(body: unknown): string | null {
   if (!body || typeof body !== "object") return null;
   const t: unknown = Reflect.get(body, "issue") ?? Reflect.get(body, "url");
