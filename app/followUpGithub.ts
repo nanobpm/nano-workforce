@@ -6,6 +6,7 @@ import { deliveredInto, issueReopenedAt } from "./deliveryPrecheck.ts";
 import type { FollowUpGithub } from "./followUps.ts";
 import { githubRestApi } from "./friction.ts";
 import { isTrustedAuthor } from "./operatorFeedback.ts";
+import { parsePr } from "./prParse.ts";
 import type { IssueClosure } from "./splitParents.ts";
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -129,9 +130,9 @@ export function defaultIssueReopenedAt(token: string, api: RestApi = githubRestA
  *  "unknown" for "not merged" and settle on it (#1765 review). */
 export function defaultPrMergedAt(token: string, api: RestApi = githubRestApi(token)): (prKey: string, dest?: { repo: string; base?: string }) => Promise<number | null> {
   return async (prKey, dest) => {
-    const m = /^([^/\s]+\/[^#\s]+)#(\d+)$/.exec(prKey);
-    if (!m) throw new Error(`unreadable PR key ${prKey}`);
-    const res = await api("GET", `repos/${m[1]}/pulls/${m[2]}`);
+    const pr = parsePr(prKey);
+    if (!pr) throw new Error(`unreadable PR key ${prKey}`);
+    const res = await api("GET", `repos/${pr.repo}/pulls/${pr.number}`);
     if (!isRecord(res) || typeof res.merged !== "boolean") throw new Error(`unreadable PR ${prKey}`);
     if (res.merged === false) return null;
     // Merged, but into another repository (a fork) or branch: nothing was delivered to `dest`.
