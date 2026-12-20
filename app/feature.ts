@@ -916,6 +916,14 @@ export async function precheckFeatureRefusal(
   }
   const refusal = await prRunRefusal(data, parsed.planKey, t);
   if (refusal) throw refusal;
+  // An unresolved convergence handoff with no PR key yet: the under-lock path defers it read-only
+  // (no cover release, no write) via the SAME canonical liveness predicate, so answer it here too.
+  if (t && t.process_key != null && !t.pr_key) {
+    const { featureRunLiveness } = await import("./repoLockReconciler.ts");
+    if (featureRunLiveness(t, undefined) === "unknown") {
+      return { featureKey: parsed.planKey, outcome: "already-active", processKey: t.process_key, alreadyRunning: true, baseBranch: t.base_branch };
+    }
+  }
   return null;
 }
 

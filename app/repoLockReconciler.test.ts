@@ -1088,6 +1088,23 @@ test("a refused start returns while the repo lock is held by a long-running hold
   }
 });
 
+test("a converging handoff with no PR key yet returns already-active while the repo lock is held (lock-free pre-check)", async () => {
+  const { data, db } = fresh();
+  seedRun(db, "o/r#4", "converging"); // handoff: process key recorded, no pr_key yet
+  db.prepare(`UPDATE feature_runs SET process_key='9501' WHERE feature_key='o/r#4'`).run();
+  const holder = holdRepoLock("o/r", "fake-long-holder");
+  try {
+    const timeout = new Promise<"timeout">((r) => setTimeout(() => r("timeout"), 2_000).unref());
+    const outcome = await Promise.race([startFeature(data, restartEngine("9502"), RESTART_ISSUE, "main", false, false), timeout]);
+    assert.notEqual(outcome, "timeout", "the start queued behind the repo lock instead of returning from the pre-check");
+    assert.equal(typeof outcome === "object" && outcome.outcome, "already-active");
+    assert.equal(typeof outcome === "object" && outcome.processKey, "9501");
+  } finally {
+    holder.release();
+    await holder.held;
+  }
+});
+
 test("the under-lock re-check still refuses when a concurrent change wins the race after the pre-check", async () => {
   const { data, db } = fresh();
   seedRun(db, "o/r#4", "converging");
