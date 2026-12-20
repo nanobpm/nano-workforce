@@ -162,9 +162,11 @@ export function seedMigratedDb(env: Record<string, string | undefined> | undefin
 
 /** Boot the app like `bootTestApp`, with the DB pre-migrated from the cached template. */
 export async function bootPreMigrated(root: string, opts: BootOptions = {}): Promise<TestApp> {
-  seedMigratedDb(opts.env);
+  // Validate confinement BEFORE seeding, so a rejected url never writes outside the root.
   const dbUrl = opts.env?.NANO_APP_DB_URL;
-  if (dbUrl) opts = { ...opts, env: { ...opts.env, NANO_APP_DB_URL: relativeDbUrl(dbUrl, root) ?? dbUrl } };
+  const confined = dbUrl ? (relativeDbUrl(dbUrl, root) ?? dbUrl) : undefined;
+  seedMigratedDb(opts.env);
+  if (confined) opts = { ...opts, env: { ...opts.env, NANO_APP_DB_URL: confined } };
   installBootDrainDeferral();
   const mine = new Set<object>();
   try {

@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { collectOperations, parseSpec } from "@nanobpm/urban/toolkit";
 import { assert } from "#test-assert";
+import { NAMED_LIST_OPS } from "../test/namedListOps.ts";
 
 const SPEC_PATH = join(dirname(dirname(fileURLToPath(import.meta.url))), "openapi.yaml");
 const ops = () => collectOperations(parseSpec(readFileSync(SPEC_PATH, "utf8")));
@@ -80,7 +81,6 @@ type IdemOp = {
 	parameters?: Array<{ name?: string; in?: string }>;
 	requestBody?: { content?: Record<string, { schema?: Schema }> };
 };
-type Schema = { $ref?: string; oneOf?: Schema[]; allOf?: Schema[]; properties?: Record<string, Schema> };
 type IdemSpec = { paths?: Record<string, Record<string, IdemOp>>; components?: { schemas?: Record<string, Schema> } };
 
 /** Expand a request schema into its concrete body variants (`$ref` followed, `oneOf` split, `allOf`
@@ -205,7 +205,13 @@ function pathResolves(spec: ListSpec, schema: Schema | undefined, parts: string[
 
 test("every list operation declares x-cli table columns that resolve against its items (issue #1062)", () => {
 	const spec: ListSpec = parseSpec(readFileSync(SPEC_PATH, "utf8"));
-	const lists = ops().filter((op) => /^list[A-Z]/.test(op.operationId) && op.cli?.exclude !== true);
+	// The generic `list*` detection PLUS the named list-operation set apiConventions classifies
+	// (getLineage, getAgentInstanceHistory, readBlackboard … are lists without a `list` prefix).
+	const named = new Set(NAMED_LIST_OPS);
+	const lists = ops().filter(
+		(op) => (/^list[A-Z]/.test(op.operationId) || named.has(op.operationId)) && op.cli?.exclude !== true,
+	);
+	for (const id of named) assert(ops().some((op) => op.operationId === id), `named list op ${id} missing from spec`);
 	assert(lists.length >= 10, `expected the list operations, found ${lists.length}`);
 	const problems: string[] = [];
 	for (const op of lists) {

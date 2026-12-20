@@ -18,11 +18,10 @@
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { dirname, join, resolve } from "node:path";
-import { mkdtempSync, rmSync, readFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { rmSync, readFileSync } from "node:fs";
 import { after, before, describe, test } from "node:test";
 import { assertThatResponse, type TestApp } from "@nanobpm/urban-testkit";
-import { bootPreMigrated } from "#test-boot";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
 import { trackingTargetFor } from "../app/instanceTracking.ts";
 
 // The app root is this repo's root (one level up from `e2e/`) — where nano.app.json + openapi.yaml
@@ -31,7 +30,7 @@ const APP_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
 // Provision the app's SQLite in a throwaway temp dir so the pilot never touches (or leaks into) the
 // repo's real ./app.db, and every run starts from a freshly-migrated, empty schema.
-const DB_DIR = mkdtempSync(join(tmpdir(), "nwf-e2e-"));
+const DB_DIR = testTmpDir("nwf-e2e-");
 
 // Derive the reconciler's poll interval from the app manifest (its single source of truth) rather
 // than hard-coding it, so this test tracks nano.app.json instead of duplicating the value: a change

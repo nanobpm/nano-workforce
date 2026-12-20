@@ -7345,6 +7345,8 @@ paths:
       operationId: getLineage
       x-cli:
         command: [lineage]
+        table:
+          columns: [rootRequestKey, kind, title, stageLabel, prCount, active]
       summary: "Intent to progress lineage projection (issue #245): every request stitched into one arc (request, implementation, PRs, convergence, merge, outcome), active frontier first. Pass root to fetch a single origin's thread."
       security:
         - hookSecret: []
@@ -8778,6 +8780,8 @@ paths:
       x-cli:
         command: [agentic, instances, history]
         positional: [agentInstanceKey]
+        table:
+          columns: [loopIteration, role, commitStatus, producedAt]
       summary: >-
         Fetch one AgentInstance's durable conversation history (turns + per-turn metrics) from
         engine `searchAgentInstanceHistory` (issue #745/#747), in conversational order, with the owning
