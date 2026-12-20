@@ -2,7 +2,8 @@
 // record a terminal `merged` for a PR GitHub definitely reports as not merged.
 import { test } from "node:test";
 import { strict as assert } from "node:assert";
-import { makeHandler } from "./worker.ts";
+import { readFileSync } from "node:fs";
+import { makeHandler, worstCaseSleepMs } from "./worker.ts";
 
 function fakeApp() {
   const updates: unknown[] = [];
@@ -187,4 +188,16 @@ test("#1713 adapter: persistent null fails with retries left, writes nothing, an
     server.closeAllConnections();
     server.close();
   }
+});
+
+test("pr.mark-merged declares a job timeout that bounds the worst-case confirm backoff (issue #1713 review)", () => {
+  const manifest: { workers: { taskType: string; timeoutMs?: number }[] } = JSON.parse(
+    readFileSync(new URL("../../nano.app.json", import.meta.url), "utf8"),
+  );
+  const entry = manifest.workers.find((w) => w.taskType === "pr.mark-merged");
+  const timeoutMs = entry?.timeoutMs;
+  assert.ok(typeof timeoutMs === "number", "pr.mark-merged must declare timeoutMs (SDK default is 60s)");
+  // Leave room for the reads themselves (each up to ~30s) on top of the sleeps.
+  assert.ok(timeoutMs >= worstCaseSleepMs() + 4 * 30_000, `timeoutMs ${timeoutMs} too small for ${worstCaseSleepMs()}ms backoff`);
+  assert.equal(worstCaseSleepMs(), 70_000);
 });

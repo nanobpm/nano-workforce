@@ -184,7 +184,8 @@
     },
     {
       "taskType": "pr.mark-merged",
-      "handler": "workers/mark-merged/worker.ts"
+      "handler": "workers/mark-merged/worker.ts",
+      "timeoutMs": 300000
     },
     {
       "taskType": "pr.landed-probe",

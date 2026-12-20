@@ -32,6 +32,17 @@ export interface ConfirmRetryOpts {
   sleep?: (ms: number) => Promise<void>;
 }
 
+/** Worst-case total backoff `confirmWithRetry` can sleep for under `opts` (one false-recheck plus every
+ * null backoff). The job's `timeoutMs` in nano.app.json must exceed this plus the reads themselves, or
+ * the lease expires mid-handler and the job is re-activated concurrently (issue #1713 review). */
+export function worstCaseSleepMs(opts: ConfirmRetryOpts = {}): number {
+  const nullAttempts = Math.max(1, opts.nullAttempts ?? 3);
+  const base = opts.nullBaseDelayMs ?? 20_000;
+  let total = opts.notMergedRecheckDelayMs ?? 10_000;
+  for (let n = 1; n < nullAttempts; n++) total += base * 2 ** (n - 1);
+  return total;
+}
+
 /** Ask GitHub whether the PR merged, telling an unreadable answer from a definite one (issue #1713):
  * `null` (read failed/lagged) is re-read with backoff; a definite `false` is re-read ONCE after a
  * short delay to ride out read-after-merge lag. Returns the final verdict. */
