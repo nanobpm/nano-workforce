@@ -64,6 +64,8 @@ const EXPECTED_EXCLUDED = [
   "markFrictionFixed",
   // #1345: the supervisor gh broker's agent-call ingest — a machine door, not an agent tool.
   "ingestGithubAgentCalls",
+  "getComputeAgent",
+  "getComputeDeliveries",
   // #364: the Velocity chart's browser read, bucketed by the browser's timezone header — a page door, not an agent tool.
   "getMergesPerDay",
 ];
