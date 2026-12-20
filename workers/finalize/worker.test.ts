@@ -476,3 +476,22 @@ test("a COMMITTED cancellation is stale without consulting the engine (PR #1613 
     assertEquals(createdProcesses.includes(MERGE_PROCESS_ID), false);
   });
 });
+
+test("a finalize job RETRIED after the cancellation probe threw records its converged round only once (PR #1613 review)", async () => {
+  await withRetroOff(async () => {
+    const { app, stores, engineStates } = fakeApp();
+    stores.pull_requests.push({ pr_key: BASE_VARS.prKey, merge_requested: 1, process_key: "LOOP-1", status: "converging" });
+    stores.run_cancellations = [{ process_key: "LOOP-1", committed: 0 }];
+    engineStates["LOOP-1"] = "THROW";
+    // biome-ignore lint/plugin: constructing the framework's job envelope for the handler under test
+    const job = { processInstanceKey: "LOOP-1", variables: { ...BASE_VARS, autoMerge: true } } as never;
+    for (let i = 0; i < 2; i++) {
+      // biome-ignore lint/plugin: test double
+      await handler(job, app as never).catch(() => undefined);
+    }
+    engineStates["LOOP-1"] = "ACTIVE";
+    // biome-ignore lint/plugin: test double
+    await handler(job, app as never);
+    assertEquals(stores.rounds.filter((r) => r.round_no === BASE_VARS.round && r.status === "converged").length, 1);
+  });
+});

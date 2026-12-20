@@ -52,15 +52,25 @@ const handler: AppJobHandler<In> = async (job, app) => {
     processKey: job.processInstanceKey != null ? String(job.processInstanceKey) : null,
   });
 
-  await app.data.table("rounds", "id").insert({
-    pr_key: prKey,
-    round_no: round,
-    status: "converged",
-    summary,
-    transcript: transcriptOf(job.variables),
-    started_at: now,
-    ended_at: now,
-  });
+  // Idempotent per run (PR #1613 review): the cancellation probe below can throw after this write, and
+  // a retried finalize job must not append a second converged round. Reuse the row THIS run (same
+  // process instance) already wrote for this round; a keyless job falls back to the plain insert.
+  const runKey = job.processInstanceKey != null ? String(job.processInstanceKey) : null;
+  const rounds = app.data.table("rounds", "id");
+  const already =
+    runKey != null && (await rounds.find({ pr_key: prKey, round_no: round, status: "converged", process_instance_key: runKey })).length > 0;
+  if (!already) {
+    await rounds.insert({
+      pr_key: prKey,
+      round_no: round,
+      status: "converged",
+      summary,
+      transcript: transcriptOf(job.variables),
+      started_at: now,
+      ended_at: now,
+      process_instance_key: runKey,
+    });
+  }
 
   // In auto-merge mode, start the separate merge-loop instance (keyed on prKey) that lands the
   // PR *before* advancing the row into the merge stage. Best-effort: a failure here must not fail
