@@ -1,3 +1,9 @@
+## [0.308.0](https://github.com/nanobpm/nano-workforce/compare/v0.307.0...v0.308.0) (2026-12-20)
+
+### Features
+
+* **intent:** project compact agent-readable plans and source diagnostics ([#1694](https://github.com/nanobpm/nano-workforce/issues/1694)) ([31ebf4b](https://github.com/nanobpm/nano-workforce/commit/31ebf4ba86b2137275720df2621d7a90e1e64997)), closes [#1576](https://github.com/nanobpm/nano-workforce/issues/1576)
+
 ## [0.307.0](https://github.com/nanobpm/nano-workforce/compare/v0.306.0...v0.307.0) (2026-12-20)
 
 ### Features
