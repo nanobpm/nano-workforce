@@ -14,7 +14,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import type { EnqueuePostAttempt } from "./enqueueComment.ts";
-import { GithubReadError, githubCancelSignal, githubDeadlineMs, githubFetch, githubHttpErrorFrom, isReadOnlyGhCommand, recordGithubQuota, recordGithubQuotaFromRateLimit, retryAtFromHeaders, retryTransientGithub, scopedReadRetry, type TransientRetryOpts, throwOnGraphqlErrors } from "./githubTransient.ts";
+import { classifyGithubError, GithubReadError, githubCancelSignal, githubDeadlineMs, githubFetch, githubHttpErrorFrom, isReadOnlyGhCommand, recordGithubQuota, recordGithubQuotaFromRateLimit, retryAtFromHeaders, retryTransientGithub, scopedReadRetry, type TransientRetryOpts, throwOnGraphqlErrors } from "./githubTransient.ts";
 import { attributedSite, ghCommandClass, ghCommandPool, graphqlCostOfText, isRateLimited, recordGithubCall, requireSite, withRateLimitCost } from "./githubUsage.ts";
 import { isAmbiguousMergeSignal, isConfirmedMerged, isMergedOnGitHub } from "./mergedTruth.ts";
 
@@ -1988,7 +1988,9 @@ export async function cancelPendingAutoMerge(
 
 /** Resolve ONE review thread by its GraphQL node id (`resolveReviewThread`, issue #1629). `true` when
  * GitHub confirms the thread resolved, `false` on a refused/errored mutation, `null` with no usable
- * transport. Never throws. Runs under the PR write fence (`withPrWrite`) so a snapshot cached before
+ * transport. The (idempotent) mutation is retried in-process on a transient network/timeout/5xx blip;
+ * a TRANSIENT failure that outlasts that budget is rethrown so the caller re-polls instead of treating
+ * it as a definitive refusal (issue #1661). Runs under the PR write fence (`withPrWrite`) so a snapshot cached before
  * the resolution is dropped and no merge poll reuses the stale unresolved-thread count. */
 export async function resolveReviewThread(
   repo: string,
@@ -2004,13 +2006,17 @@ async function resolveReviewThreadUnfenced(threadId: string, token: string, time
   const call = await strictGraphql(token, timeoutMs);
   if (call === null) return null;
   try {
-    const res = await call("mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{isResolved}}}", { id: threadId });
+    // Resolving an already-resolved thread is a no-op, so a retried mutation is safe.
+    const res = await retryTransientGithub(() =>
+      call("mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{isResolved}}}", { id: threadId }),
+    );
     const thread =
       isRecord(res) && isRecord(res.data) && isRecord(res.data.resolveReviewThread) && isRecord(res.data.resolveReviewThread.thread)
         ? res.data.resolveReviewThread.thread
         : null;
     return thread !== null && thread.isResolved === true;
-  } catch {
+  } catch (err) {
+    if (classifyGithubError(err).transient) throw err;
     return false;
   }
 }
