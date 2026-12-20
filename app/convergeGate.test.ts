@@ -1307,8 +1307,10 @@ test("record-answer captures a scope answer into scopeAnswer only while scopePen
   // mis-read as a scope override; otherwise scopeAnswer is preserved.
   assertStringIncludes(
     task[0],
-    'source="=(if scopePending = true then answer else scopeAnswer)" target="scopeAnswer"',
+    'source="=(if scopePending = true then answer + (if is defined(question) and question != null then',
   );
+  // The answered ruling keeps the question it decided (affected issue + material), issue #1704.
+  assertStringIncludes(task[0], '+ question else &#34;&#34;) else scopeAnswer)" target="scopeAnswer"');
 });
 
 test("review-round resets the scopePending marker after record-answer has consumed it", () => {

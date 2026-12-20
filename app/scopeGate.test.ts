@@ -201,7 +201,10 @@ for (const [who, expected] of [["agent", "agent"], ["operator", "operator"]] as 
     assertThatInstance(engine, byProcessId("convergence-loop")).hasNoIncident();
     const second = seen["senior:scope-classify"][1];
     assert(second, "the classifier re-runs after the answer");
-    assertEquals(second.scopeAnswer, "MVP scope agreed");
+    assert(typeof second.scopeAnswer === "string" && second.scopeAnswer.startsWith("MVP scope agreed"), "the answer text leads");
+    // The answered ruling keeps its context: the scope question (affected issue + material marker) it decided.
+    assert(second.scopeAnswer.includes("Ruling context"), "the answered ruling carries its question context");
+    assert(second.scopeAnswer.includes("Scope integrity:"), "the decided question rides with the answer");
     assertEquals(second.scopeAnsweredBy, expected);
     assertEquals(second.autoMerge, true, "the classifier sees autoMerge");
   });
@@ -230,7 +233,7 @@ test("#1109: a review agent forging scopeAnsweredBy/scopeAnswer cannot launder a
   assertThatInstance(engine, byProcessId("convergence-loop")).hasNoIncident();
   const second = seen["senior:scope-classify"][1];
   assertEquals(second?.scopeAnsweredBy, "agent", "provenance survives intervening agent tasks");
-  assertEquals(second?.scopeAnswer, "MVP scope agreed", "the answer survives intervening agent tasks");
+  assert(second?.scopeAnswer?.startsWith("MVP scope agreed\n\n---\nRuling context"), "the answer and its ruling context survive intervening agent tasks");
 });
 
 for (const forger of ["senior:scope-classify", "senior:pr-review"] as const) {
@@ -296,7 +299,7 @@ for (const [who, expected] of [["operator", "operator"], ["agent", "agent"]] as 
     assertThatInstance(engine, byProcessId("convergence-loop")).hasNoIncident();
     const cls = seen["senior:scope-classify"][0];
     assert(cls, "the scope gate evaluates after the ruling");
-    assertEquals(cls.scopeAnswer, "Close it; the rest is a non-goal");
+    assert(cls.scopeAnswer?.startsWith("Close it; the rest is a non-goal\n\n---\nRuling context"), "the ruling carries its decided question");
     assertEquals(cls.scopeAnsweredBy, expected, "provenance comes from the completer identity, never text");
   });
 }

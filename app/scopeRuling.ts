@@ -77,7 +77,7 @@ const FILLER = new Set(["a", "an", "the", "is", "are", "was", "were", "be", "bee
 const NEGATION = new Set(["not", "no", "never", "isnt", "arent", "wasnt", "werent", "wont", "isn't", "aren't", "wasn't", "weren't", "won't", "n't"]);
 
 function normText(s: string): string {
-  return s.normalize("NFKC").toLowerCase().replace(/[`*_"“”]/gu, "").replace(/[‘’]/gu, "'");
+  return s.normalize("NFKC").toLowerCase().replace(/[`*"“”]/gu, "").replace(/[‘’]/gu, "'");
 }
 
 /** One clause as an ORDERED token sequence: filler dropped, negation canonicalised, every other token
@@ -93,14 +93,17 @@ function clauseKey(clause: string): string {
   return out.join(" ");
 }
 
-/** Clauses of a text. A text is first split into SENTENCES (`;`, `.`, `!`, `?`, newline, dash, brackets).
+/** Clauses of a text. A text is first split into SENTENCES (`;`, `.`, `!`, `?`, newline);
+ *  parentheticals (brackets, dashes) stay inside their sentence.
  *  A sentence without negation is further split on list commas and `and`/`while`/`but`/`plus`, so
  *  reordering list items is wording-only. A sentence that carries negation is kept WHOLE (ordered):
  *  a coordinated predicate shares its negation ("CLI and migration are not deferred"), and splitting it
  *  would detach the negation from all but one conjunct — so negated scope fails closed to order-sensitive. */
 function clauses(text: string): string[] {
   const out: string[] = [];
-  for (const sentence of normText(text).split(/[;.!?\n]+(?:\s|$)|[;()[\]\n—–]/u)) {
+  // Brackets and dashes are NOT sentence breaks: a parenthetical stays inside its sentence, so the sentence's
+  // negation still governs it and merely adding parentheses is wording-only.
+  for (const sentence of normText(text).split(/[;.!?\n]+(?:\s|$)|[;\n]/u)) {
     const whole = clauseKey(sentence);
     if (whole === "" || whole === "not") continue;
     if (whole.split(" ").includes("not")) {

@@ -174,6 +174,11 @@ the worker fence says held), and do not bother writing a result.
 
 5. **Honor an operator decision — only an operator's.** If `scopeAnswer` is present,
    someone answered a scope escalation you raised. Check `scopeAnsweredBy`:
+   - The answer is followed by a **"Ruling context"** block: the exact scope question it
+     decided (affected issue, undelivered remainder, material evidence). The ruling applies
+     **only** to that issue and that material scope. If the PR now closes a different issue,
+     or the remainder/evidence has materially changed, the ruling does **not** cover it —
+     escalate again with the typed request (step 6).
    - **`operator`** — the operator ruled. Treat their decision as authoritative (e.g.
      "close it, the rest is a non-goal" is honoured): return **`scopeBlocked: false`**
      and record in `scopeBlockReason`/summary that you deferred to the operator, unless

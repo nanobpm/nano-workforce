@@ -182,3 +182,19 @@ test("opposite agent phrasings get ONE fixed decision question; legacy markers n
   const legacy = `Scope integrity: ok?\n<!-- nwf:scope-ruling issue=12 material=${scopeMaterialFingerprint(base)} -->`;
   assertEquals(scopeAdjudicationFingerprint(legacy), undefined);
 });
+
+test("interior underscores are identifier characters: read_env and readenv never share a key", () => {
+  const a = { issue: 3, remainder: "read_env command deferred", evidence: ["read_env command"] };
+  const b = { issue: 3, remainder: "readenv command deferred", evidence: ["readenv command"] };
+  const bold = { issue: 3, remainder: "__read_env__ command deferred", evidence: ["_read_env_ command"] };
+  assertEquals(scopeMaterialFingerprint(a) === scopeMaterialFingerprint(b), false);
+  assertEquals(scopeMaterialFingerprint(a), scopeMaterialFingerprint(bold), "markdown emphasis underscores are trimmed");
+});
+
+test("a parenthetical stays in its sentence: negation governs it, and adding parentheses is wording-only", () => {
+  const notDeferred = { issue: 3, remainder: "CLI (including migrations) is not deferred; API is deferred", evidence: [] };
+  const deferred = { issue: 3, remainder: "CLI (including migrations) is deferred; API is deferred", evidence: [] };
+  const plain = { issue: 3, remainder: "CLI including migrations is deferred; API is deferred", evidence: [] };
+  assertEquals(scopeMaterialFingerprint(notDeferred) === scopeMaterialFingerprint(deferred), false);
+  assertEquals(scopeMaterialFingerprint(deferred), scopeMaterialFingerprint(plain));
+});
