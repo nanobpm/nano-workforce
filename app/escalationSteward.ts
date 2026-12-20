@@ -588,21 +588,19 @@ function decodeVar(value: unknown): string | null {
 interface VariableRow {
   name: string;
   value: string;
-  scopeKey?: string | number | null;
+  variableKey?: string;
+  isTruncated?: boolean;
 }
 
-/** Pure: derive the prior agent result from the escalation process's variables. Prefers a non-root
- *  (closest) scope over the root, so a multi-instance child's own result wins. Null when the agent
- *  reported neither a status nor a summary. */
-export function priorAgentResultFromVariables(rows: readonly VariableRow[], processKey: string): PriorAgentResult | null {
+/** Pure: derive the prior agent result from the escalation task's EFFECTIVE variables (one row per
+ *  name, already resolved along the task's own scope chain by the engine — so a retained task-local
+ *  or a sibling scope's stale result can never be picked). Null when the agent reported neither a
+ *  status nor a summary. A row whose value is still a clipped preview (`isTruncated`) is treated as
+ *  unknown: a preview's HEAD is the wrong half of a summary whose verdict sits at the tail. */
+export function priorAgentResultFromVariables(rows: readonly VariableRow[]): PriorAgentResult | null {
   const pick = (name: string): string | null => {
-    const named = rows.filter((r) => r.name === name);
-    const inner = named.filter((r) => r.scopeKey != null && String(r.scopeKey) !== processKey);
-    for (const r of [...inner.reverse(), ...named.filter((r) => !inner.includes(r)).reverse()]) {
-      const v = decodeVar(r.value);
-      if (v !== null) return v;
-    }
-    return null;
+    const r = rows.find((row) => row.name === name);
+    return r && r.isTruncated !== true ? decodeVar(r.value) : null;
   };
   const status = pick("status");
   const summary = pick("summary");
@@ -613,18 +611,27 @@ export function priorAgentResultFromVariables(rows: readonly VariableRow[], proc
   return out;
 }
 
-/** Best-effort engine read of {@link priorAgentResultFromVariables} for one escalation's process. */
+/** Best-effort engine read of {@link priorAgentResultFromVariables} for one escalation user task. Reads
+ *  the task's effective variables (`userTaskKey` filter, #704) and replaces any clipped preview with
+ *  its full value via `fetchFull` (a failed/absent fetch leaves that field unknown). */
 export async function readPriorAgentResult(
-  engine: { searchVariables: (filter: { processInstanceKey: string; name: string }) => Promise<VariableRow[]> },
-  processKey: string | null,
+  engine: { searchVariables: (filter: { userTaskKey: string; name: string }) => Promise<VariableRow[]> },
+  userTaskKey: string | null,
+  fetchFull?: (variableKey: string) => Promise<string | undefined>,
 ): Promise<PriorAgentResult | null> {
-  if (!processKey) return null;
+  if (!userTaskKey) return null;
   try {
     const rows: VariableRow[] = [];
     for (const name of ["status", "summary", "question"]) {
-      for (const r of await engine.searchVariables({ processInstanceKey: processKey, name })) if (r.name === name) rows.push(r);
+      const r = (await engine.searchVariables({ userTaskKey, name })).find((row) => row.name === name);
+      if (!r) continue;
+      if (r.isTruncated !== true) rows.push(r);
+      else {
+        const full = r.variableKey && fetchFull ? await fetchFull(r.variableKey) : undefined;
+        rows.push(full === undefined ? r : { name, value: full, isTruncated: false });
+      }
     }
-    return priorAgentResultFromVariables(rows, processKey);
+    return priorAgentResultFromVariables(rows);
   } catch {
     return null;
   }

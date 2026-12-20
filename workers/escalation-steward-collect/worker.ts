@@ -14,6 +14,7 @@
 // two steward runs never double-answer.
 import type { AppJobHandler, DataLayer } from "@nanobpm/urban";
 import { closerLookMaxRounds, countCloserLookRounds } from "../../app/closerLookSteward.ts";
+import { fetchFullVariableValue } from "../../app/deliveryGraphProgress.ts";
 import {
   claimEscalations,
   DEFAULT_MIN_AGE_MS,
@@ -113,7 +114,7 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
     // the work escalated, not just the question.
     claimed: await Promise.all(
       claimed.map(async (r) => {
-        const priorAgentResult = await readPriorAgentResult(app.engine, r.process_instance_key);
+        const priorAgentResult = await readPriorAgentResult(app.engine, r.user_task_key, (k) => fetchFullVariableValue(k));
         return JSON.stringify({ ...(await withCloserLook(app.data, r, maxRounds)), priorAgentResult });
       }),
     ),

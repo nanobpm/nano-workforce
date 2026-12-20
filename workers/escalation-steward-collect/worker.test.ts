@@ -16,7 +16,8 @@ import handler from "./worker.ts";
 
 const APP_ROOT = resolve(import.meta.dirname, "..", "..");
 
-/** Engine variable rows per process instance key, served by the stub's `searchVariables`. */
+/** A user task's EFFECTIVE variable rows (one per name, nearest scope wins), keyed by user task key and
+ *  served by the stub's `searchVariables({ userTaskKey })` like the engine's effective-variables search. */
 const engineVars: Record<string, { name: string; value: string; scopeKey: string }[]> = {};
 
 async function withApp(
@@ -34,8 +35,10 @@ async function withApp(
             : [];
           return Promise.resolve(list);
         },
-        searchVariables: (filter: { processInstanceKey: string; name: string }) =>
-          Promise.resolve((engineVars[filter.processInstanceKey] ?? []).filter((r) => r.name === filter.name)),
+        // Only the effective (per-user-task) search is served: a process-wide read would see retained
+        // task-local and sibling scopes, so the reader must never fall back to it (#1638 review).
+        searchVariables: (filter: { userTaskKey?: string; name: string }) =>
+          Promise.resolve(filter.userTaskKey ? (engineVars[filter.userTaskKey] ?? []).filter((r) => r.name === filter.name) : []),
       };
       const job = { jobKey: "J-1", processInstanceKey: "PI-THIS", variables: vars };
       return (await handler(job as never, { data: app.db, engine: engine as never, log: { info: () => {}, warn: () => {}, error: () => {} } } as never)) as {
@@ -209,7 +212,7 @@ for (const elementId of ["wait-merge-answer", "wait-answer", "escalation"]) {
   test(`collect worker: attaches priorAgentResult for a ${elementId} task (issue #1635)`, async () => {
     await withApp(async (data, run) => {
       const pk = `PI-PRIOR-${elementId}`;
-      engineVars[pk] = [
+      engineVars[`UT-${elementId}`] = [
         { name: "status", value: JSON.stringify("escalated"), scopeKey: pk },
         { name: "summary", value: JSON.stringify("x".repeat(5000) + " duplicates o/r#1608 which already merged"), scopeKey: "EI-1" },
         { name: "question", value: JSON.stringify("could not resolve conflicts"), scopeKey: pk },
