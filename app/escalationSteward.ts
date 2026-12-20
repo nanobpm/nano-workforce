@@ -570,10 +570,38 @@ function urlPreservesSlug(repo: string): boolean {
   }
 }
 
+/** GitHub top-level routes that look like `/<owner>/<repo>` but are not repositories. */
+const NON_REPO_OWNERS = new Set([
+  "orgs", "users", "settings", "marketplace", "sponsors", "topics", "collections", "explore",
+  "features", "enterprise", "apps", "login", "logout", "notifications", "search", "pulls", "issues",
+  "codespaces", "organizations", "account", "about", "pricing", "security", "site", "trending", "new",
+]);
+
+/** A repository HOMEPAGE (`https://github.com/<owner>/<repo>`, optional trailing slash, `www.`/any
+ *  host case): exactly two path segments, no query/fragment, owner not a reserved GitHub route. A
+ *  delivery escalation can carry one as its subject URL (issue #1665 review). */
+export function parseRepoHomepage(input: unknown): string | undefined {
+  if (typeof input !== "string") return undefined;
+  let u: URL;
+  try {
+    u = new URL(input.trim());
+  } catch {
+    return undefined;
+  }
+  const host = u.hostname.toLowerCase();
+  if (u.protocol !== "https:" || (host !== "github.com" && host !== "www.github.com")) return undefined;
+  if (u.search || u.hash || u.username || u.password || u.port) return undefined;
+  const m = /^\/([^/]+)\/([^/]+)\/?$/.exec(u.pathname);
+  if (!m || NON_REPO_OWNERS.has(m[1].toLowerCase())) return undefined;
+  const repo = `${m[1]}/${m[2].replace(/\.git$/, "")}`;
+  return isResolvableRepo(repo) && urlPreservesSlug(repo) ? repo : undefined;
+}
+
 /** Issue #1660: the gh repo scope for the steward agent job. The worker harness installs its
  *  per-job gh broker only when the job carries a GitHub scope (`io.nanobpm.agentTask.task.repos`,
  *  among others); without one the agent runs the real `gh` and the sandbox refuses it. Derives the
- *  DISTINCT repos of the claimed escalations' subjects (`owner/repo#N` keys or GitHub PR/issue URLs)
+ *  DISTINCT repos of the claimed escalations' subjects (`owner/repo#N` keys, GitHub PR/issue URLs, or
+ *  repository homepage URLs)
  *  as `https://github.com/<owner>/<repo>` URLs. Returns `{}` when no repo resolves. No branch, no
  *  repository clone, no push. The scope is NOT read-only: the broker runs with the worker's
  *  credentials, and the steward deliberately files follow-up issues (`gh issue create`) for an
@@ -593,7 +621,8 @@ export function stewardRepoScope(
     const repo =
       keyed ??
       valid(parsePr(row.subject_url)?.repo) ??
-      valid(typeof row.subject_url === "string" ? parseIssue(row.subject_url)?.repo : undefined);
+      valid(typeof row.subject_url === "string" ? parseIssue(row.subject_url)?.repo : undefined) ??
+      parseRepoHomepage(row.subject_url);
     if (repo !== undefined) repos.add(`https://github.com/${repo}`);
   }
   if (repos.size === 0) return {};

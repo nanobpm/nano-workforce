@@ -34,6 +34,7 @@ import {
   renewClaim,
   reviewResolution,
   STEWARD_NEVER_RESOLVE_ELEMENTS,
+  parseRepoHomepage,
   stewardRepoScope,
 } from "./escalationSteward.ts";
 import type { UserTaskRow } from "./userTasks.ts";
@@ -576,5 +577,25 @@ test("stewardRepoScope: a dot-segment keyed repo falls back to the subject URL (
       { "io.nanobpm.agentTask": { task: { repos: ["https://github.com/acme/widgets"] } } },
       key,
     );
+  }
+});
+
+test("stewardRepoScope: a repository homepage subject URL supplies the scope; non-repo pages do not (issue #1665 review)", () => {
+  assertEquals(stewardRepoScope([{ subject_type: "delivery", subject_key: "run-1", subject_url: "https://github.com/acme/widgets" }]), {
+    "io.nanobpm.agentTask": { task: { repos: ["https://github.com/acme/widgets"] } },
+  });
+  assertEquals(parseRepoHomepage("https://WWW.GitHub.com/acme/widgets/"), "acme/widgets");
+  assertEquals(parseRepoHomepage("https://github.com/acme/widgets.git"), "acme/widgets");
+  for (const bad of [
+    "https://github.com/orgs/acme",
+    "https://github.com/settings/profile",
+    "https://github.com/acme/widgets/tree/main",
+    "https://github.com/acme/widgets?tab=readme",
+    "https://github.com/acme/..",
+    "https://gitlab.com/acme/widgets",
+    "http://github.com/acme/widgets",
+    null,
+  ]) {
+    assertEquals(parseRepoHomepage(bad), undefined, String(bad));
   }
 });
