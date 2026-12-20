@@ -284,6 +284,11 @@ The app records the edge, parks this run (visible in `nwf status`), and re-dispa
 automatically from the latest base branch once the parent **merges**; if the parent is closed
 unmerged, it escalates to a human once. Do not commit speculative work for a parked run.
 
+**Exception — epic (plan-fanout) slices.** When this prompt runs as a slice of a plan-fanout epic,
+the process does not park: reporting `waiting` there routes to a **human escalation** instead (no
+edge is recorded and nothing resumes automatically on merge). Report `waiting` the same way; a human
+then decides how the slice proceeds.
+
 **Stacking is an explicit operator override, not the default.** Build on the parent's branch only
 when `variables.answer` or the operator custom instructions tell you to stack.
 
