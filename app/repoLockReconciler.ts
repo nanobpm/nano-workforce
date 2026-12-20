@@ -72,7 +72,7 @@ export interface ReconcileDeps {
   repoFencedSince?: (repo: string, since: number) => boolean;
   /** Run one repo's decision under its per-repo lock, or skip it (`undefined`) when busy
    *  (default: the non-blocking {@link tryRepoLock}). */
-  admission?: <T>(repo: string, fn: () => Promise<T>) => Promise<T | undefined>;
+  admission?: <T>(repo: string, fn: () => Promise<T>, label?: string) => Promise<T | undefined>;
 }
 
 export interface ReconcileResult {
@@ -106,7 +106,7 @@ export async function reconcileRepoLocks(deps: ReconcileDeps): Promise<Reconcile
       }
       if (stale || !queued || repoMoved(repoKey)) return;
       for (const runKey of await deps.regrant(repoKey)) result.granted.push({ repo: repoKey, runKey });
-    });
+    }, "reconcile");
   }
   return result;
 }
