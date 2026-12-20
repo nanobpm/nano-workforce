@@ -5,7 +5,7 @@
 // closes the issue with an evidence comment linking the PRs. Anything else records the escalation
 // question on the run and reports `issueSettled = false`, parking the run on the human task.
 import type { AppJobHandler } from "@nanobpm/urban";
-import { closeDeliveredIssue, DeliveredIssueUnreadableError, decideSettle, issueOpenAfterDeliveryQuestion, noteRemainingScope, settleEscalationJobKey, settleRunStillOwns, splitDeliveredPrs } from "../../app/deliveredIssue.ts";
+import { closeDeliveredIssue, DeliveredIssueUnreadableError, decideSettle, issueOpenAfterDeliveryQuestion, noteRemainingScope, resolveSettleTarget, settleEscalationJobKey, settleRunStillOwns, splitDeliveredPrs } from "../../app/deliveredIssue.ts";
 import type { Rest } from "../../app/deliveryPrecheck.ts";
 import { recordFeatureEscalation, withFeatureLaunchLock } from "../../app/feature.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
@@ -86,12 +86,18 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   const rest = githubRest("delivered-issue-settle.rest", process.env.GITHUB_TOKEN ?? "");
   // Keyed by THIS settle instance, so its human task reads its own question (never a successor's).
   const settleInstanceKey = job.processInstanceKey != null ? String(job.processInstanceKey) : "";
-  const recordQuestion = (question: string) => recordFeatureEscalation(app.data, { featureKey: job.variables.featureKey, question, jobKey: settleEscalationJobKey(settleInstanceKey, String(job.jobKey)) });
-  const runProcessKey = job.variables.runProcessKey ?? "";
-  // An instance started before the incarnation was carried has no key to compare: treat it as owning.
-  const stillOwns = () => (runProcessKey ? settleRunStillOwns(app.data, job.variables.featureKey, runProcessKey, settleInstanceKey, job.variables.settleClaim ?? "") : Promise.resolve(true));
-  const out = await runDeliveredIssueSettle({ rest, recordQuestion, stillOwns, serialize: (fn) => withFeatureLaunchLock(job.variables.featureKey.toLowerCase(), fn) }, job.variables);
-  app.log.info("delivered-issue-settle", { featureKey: job.variables.featureKey, settled: out.issueSettled });
+  // The target (issue, repo, delivered PRs, incarnation) is re-derived from the settle ledger row naming THIS
+  // instance — never from job variables, which the scope classifier's completion in this same instance could
+  // overwrite (including the guard* snapshots) to redirect the close or bypass the ownership fence.
+  const target = await resolveSettleTarget(app.data, settleInstanceKey, job.variables.settleClaim ?? "");
+  if (!target) throw new Error(`delivered-issue-settle: no settle ledger row names instance ${settleInstanceKey}; refusing to act on job variables`);
+  const recordQuestion = (question: string) => recordFeatureEscalation(app.data, { featureKey: target.featureKey, question, jobKey: settleEscalationJobKey(settleInstanceKey, String(job.jobKey)) });
+  const stillOwns = () => settleRunStillOwns(app.data, target.featureKey, target.runProcessKey, settleInstanceKey, job.variables.settleClaim ?? "");
+  const out = await runDeliveredIssueSettle(
+    { rest, recordQuestion, stillOwns, serialize: (fn) => withFeatureLaunchLock(target.featureKey.toLowerCase(), fn) },
+    { ...job.variables, repo: target.repo, issueNumber: target.issueNumber, deliveredPrs: target.deliveredPrs },
+  );
+  app.log.info("delivered-issue-settle", { featureKey: target.featureKey, settled: out.issueSettled });
   return out;
 };
 

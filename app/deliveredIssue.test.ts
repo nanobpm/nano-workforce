@@ -3,6 +3,7 @@ import { test } from "node:test";
 import {
   checkDeliveredIssue,
   claimIssueSettle,
+  resolveSettleTarget,
   settleRunStillOwns,
   installIssueSettle,
   recordIssueSettleInstance,
@@ -396,4 +397,24 @@ test("settleScopeRepos scopes the classifier to the issue repo AND a cross-repo 
   assert.deepEqual(settleScopeRepos("owner/repo", "Owner/Repo#9"), ["owner/repo"]);
   assert.deepEqual(settleScopeRepos("owner/repo", null), ["owner/repo"]);
   assert.equal(SETTLE_SCOPE_REPOS_VAR, "io.nanobpm.agentTask.task.repos");
+});
+
+test("resolveSettleTarget: the target comes from the ledger row naming THIS instance, never from agent-writable variables", async () => {
+  const { readdirSync } = await import("node:fs");
+  const { memDataFor } = await import("../test/worldDb.ts");
+  const files = readdirSync(new URL("../db/migrations/", import.meta.url))
+    .filter((f) => f.endsWith(".sql"))
+    .sort();
+  const { data, db } = memDataFor(files);
+  db.prepare(`INSERT INTO feature_runs (feature_key, repo, issue_number, issue_url, base_branch, status, process_key, pr_key, created_at, updated_at) VALUES ('o/r#1', 'o/r', 1, 'u', 'main', 'merged', 'p1', 'o/code#9', 't', 't')`).run();
+  db.prepare(`INSERT INTO feature_runs (feature_key, repo, issue_number, issue_url, base_branch, status, process_key, pr_key, created_at, updated_at) VALUES ('o/r#2', 'o/r', 2, 'u', 'main', 'merged', 'p2', 'o/r#10', 't', 't')`).run();
+  const [run] = await listUnsettledMergedRuns(data);
+  assert.equal(await claimIssueSettle(data, run, "t1"), true);
+  assert.deepEqual(await resolveSettleTarget(data, "900", "t1"), { featureKey: "o/r#1", runProcessKey: "p1", repo: "o/r", issueNumber: 1, deliveredPrs: "https://github.com/o/code/pull/9" }, "start window: the instance's own claim");
+  await installIssueSettle(data, run, "t1", "900");
+  assert.equal((await resolveSettleTarget(data, "900"))?.issueNumber, 1);
+  // A classifier completion that rewrote featureKey/guardIssue to "o/r#2" cannot redirect: the instance key does not name that row.
+  assert.equal(await resolveSettleTarget(data, "777"), null, "an instance no ledger row names resolves to nothing (fail closed)");
+  assert.equal(await resolveSettleTarget(data, "", ""), null);
+  assert.equal(await resolveSettleTarget(data, "777", "t-forged"), null, "a forged claim token matches nothing");
 });

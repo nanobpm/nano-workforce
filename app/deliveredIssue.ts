@@ -518,3 +518,31 @@ export function settleScopeRepos(repo: string, prKey: string | null | undefined)
   }
   return out;
 }
+
+/** The settle target, re-derived from worker-owned state (the settle ledger row naming THIS settle instance
+ *  joined to its merged run) — never from job variables, which an agent's completion (the scope classifier
+ *  runs in this same instance) could overwrite to redirect which issue is closed. Null when no ledger row
+ *  names this instance (or its claim), so the caller fails closed. */
+export interface SettleTarget {
+  featureKey: string;
+  runProcessKey: string;
+  repo: string;
+  issueNumber: number;
+  deliveredPrs: string;
+}
+
+export async function resolveSettleTarget(data: DataLayer, settleInstanceKey: string, settleClaim = ""): Promise<SettleTarget | null> {
+  const keys = [settleInstanceKey, settleClaim ? `${ISSUE_SETTLE_CLAIM}:${settleClaim}` : ""].filter((k) => k !== "");
+  if (keys.length === 0) return null;
+  const rows = await data
+    .open()
+    .query<{ feature_key: string; run_process_key: string; repo: string; issue_number: number; pr_key: string | null }>(
+      `SELECT s.feature_key, s.run_process_key, fr.repo, fr.issue_number, fr.pr_key FROM feature_issue_settles s JOIN feature_runs fr ON fr.feature_key = s.feature_key WHERE s.settle_key IN (${keys.map(() => "?").join(", ")})`,
+      keys,
+    );
+  const row = rows[0];
+  if (!row || rows.length !== 1 || !row.repo || !row.issue_number) return null;
+  const [prRepo, prNum] = (row.pr_key ?? "").split("#");
+  const deliveredPrs = prRepo && prNum ? `https://github.com/${prRepo}/pull/${prNum}` : "";
+  return { featureKey: row.feature_key, runProcessKey: row.run_process_key, repo: row.repo, issueNumber: Number(row.issue_number), deliveredPrs };
+}
