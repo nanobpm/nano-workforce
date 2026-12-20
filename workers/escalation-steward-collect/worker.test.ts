@@ -16,6 +16,9 @@ import handler from "./worker.ts";
 
 const APP_ROOT = resolve(import.meta.dirname, "..", "..");
 
+/** Engine variable rows per process instance key, served by the stub's `searchVariables`. */
+const engineVars: Record<string, { name: string; value: string; scopeKey: string }[]> = {};
+
 async function withApp(
   fn: (data: DataLayer, run: (vars?: Record<string, unknown>, activeSteward?: string[]) => Promise<{ eligibleCount: number; claimed: string[]; skippedOverlap: boolean }>) => Promise<void>,
 ): Promise<void> {
@@ -31,6 +34,8 @@ async function withApp(
             : [];
           return Promise.resolve(list);
         },
+        searchVariables: (filter: { processInstanceKey: string; name: string }) =>
+          Promise.resolve((engineVars[filter.processInstanceKey] ?? []).filter((r) => r.name === filter.name)),
       };
       const job = { jobKey: "J-1", processInstanceKey: "PI-THIS", variables: vars };
       return (await handler(job as never, { data: app.db, engine: engine as never, log: { info: () => {}, warn: () => {}, error: () => {} } } as never)) as {
@@ -197,5 +202,34 @@ test("collect worker: a closer-look gate on NON-opted-in work stays human-only (
     const question = assessmentQuestion({ repo: "o/r", prNumber: 1, head: "68de21c0aa", verdict: "naming nit" });
     await seedEscalation(data, { userTaskKey: "UT-CL", processKey: "PI-PR", optedIn: false, question });
     assertEquals((await run()).claimed.length, 0);
+  });
+});
+
+for (const elementId of ["wait-merge-answer", "wait-answer", "escalation"]) {
+  test(`collect worker: attaches priorAgentResult for a ${elementId} task (issue #1635)`, async () => {
+    await withApp(async (data, run) => {
+      const pk = `PI-PRIOR-${elementId}`;
+      engineVars[pk] = [
+        { name: "status", value: JSON.stringify("escalated"), scopeKey: pk },
+        { name: "summary", value: JSON.stringify("x".repeat(5000) + " duplicates o/r#1608 which already merged"), scopeKey: "EI-1" },
+        { name: "question", value: JSON.stringify("could not resolve conflicts"), scopeKey: pk },
+      ];
+      await seedEscalation(data, { userTaskKey: `UT-${elementId}`, processKey: pk, optedIn: true, elementId, formKey: elementId === "escalation" ? "escalation" : "pr-escalation" });
+      const out = await run();
+      assertEquals(out.claimed.length, 1);
+      const prior = JSON.parse(out.claimed[0]).priorAgentResult;
+      assertEquals(prior.status, "escalated");
+      assertEquals(prior.question, "could not resolve conflicts");
+      assertEquals(prior.summary.endsWith("which already merged"), true);
+      assertEquals(Buffer.byteLength(prior.summary.slice(1), "utf8") <= 4096, true);
+    });
+  });
+}
+
+test("collect worker: priorAgentResult is null when the agent reported nothing", async () => {
+  await withApp(async (data, run) => {
+    await seedEscalation(data, { userTaskKey: "UT-NONE", processKey: "PI-NONE", optedIn: true });
+    const out = await run();
+    assertEquals(JSON.parse(out.claimed[0]).priorAgentResult, null);
   });
 });

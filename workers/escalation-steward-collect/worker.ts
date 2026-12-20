@@ -24,6 +24,7 @@ import {
   liveClaimedTaskKeys,
   optInByProcessKey,
   optInBySubjectKey,
+  readPriorAgentResult,
 } from "../../app/escalationSteward.ts";
 import { assessmentHeadFromQuestion } from "../../app/humanAssessment.ts";
 import { type UserTaskRow, userTasks } from "../../app/userTasks.ts";
@@ -108,7 +109,14 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   // carry each as a compact JSON string the agent + record step parse).
   return {
     eligibleCount: claimed.length,
-    claimed: await Promise.all(claimed.map(async (r) => JSON.stringify(await withCloserLook(app.data, r, maxRounds)))),
+    // Issue #1635: attach the prior agent's result (status/summary/question) so the steward sees WHY
+    // the work escalated, not just the question.
+    claimed: await Promise.all(
+      claimed.map(async (r) => {
+        const priorAgentResult = await readPriorAgentResult(app.engine, r.process_instance_key);
+        return JSON.stringify({ ...(await withCloserLook(app.data, r, maxRounds)), priorAgentResult });
+      }),
+    ),
     skippedOverlap: false,
   };
 };

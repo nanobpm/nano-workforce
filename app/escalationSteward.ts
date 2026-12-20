@@ -548,3 +548,84 @@ export async function optInBySubjectKey(data: DataLayer): Promise<Map<string, bo
   await collect("delivery_graph_runs", "run_key", "delivery");
   return out;
 }
+
+/** Issue #1635: the latest agent result that led to an escalation — the steward reads it FIRST, since
+ *  the cause of a repeat escalation is usually in the prior agent's summary, not in the question. */
+export interface PriorAgentResult {
+  status: string | null;
+  summary: string | null;
+  question?: string;
+}
+
+/** Byte cap on the prior agent's summary (UTF-8); the TAIL is kept, where agents put the verdict. */
+export const PRIOR_AGENT_RESULT_MAX_BYTES = 4096;
+
+/** Pure: keep the last `maxBytes` UTF-8 bytes of `text`, prefixed with an ellipsis when cut. */
+export function capTailBytes(text: string, maxBytes: number = PRIOR_AGENT_RESULT_MAX_BYTES): string {
+  const buf = Buffer.from(text, "utf8");
+  if (buf.length <= maxBytes) return text;
+  // Skip UTF-8 continuation bytes so the cut never splits a code point.
+  let start = buf.length - maxBytes;
+  while (start < buf.length && (buf[start] & 0xc0) === 0x80) start++;
+  return `…${buf.subarray(start).toString("utf8")}`;
+}
+
+function decodeVar(value: unknown): string | null {
+  if (value == null) return null;
+  let v: unknown = value;
+  if (typeof v === "string") {
+    try {
+      v = JSON.parse(v);
+    } catch {
+      // a raw (non-JSON) string value
+    }
+  }
+  if (v == null) return null;
+  const s = typeof v === "string" ? v : JSON.stringify(v);
+  return s.trim() === "" ? null : s;
+}
+
+interface VariableRow {
+  name: string;
+  value: string;
+  scopeKey?: string | number | null;
+}
+
+/** Pure: derive the prior agent result from the escalation process's variables. Prefers a non-root
+ *  (closest) scope over the root, so a multi-instance child's own result wins. Null when the agent
+ *  reported neither a status nor a summary. */
+export function priorAgentResultFromVariables(rows: readonly VariableRow[], processKey: string): PriorAgentResult | null {
+  const pick = (name: string): string | null => {
+    const named = rows.filter((r) => r.name === name);
+    const inner = named.filter((r) => r.scopeKey != null && String(r.scopeKey) !== processKey);
+    for (const r of [...inner.reverse(), ...named.filter((r) => !inner.includes(r)).reverse()]) {
+      const v = decodeVar(r.value);
+      if (v !== null) return v;
+    }
+    return null;
+  };
+  const status = pick("status");
+  const summary = pick("summary");
+  if (status === null && summary === null) return null;
+  const out: PriorAgentResult = { status, summary: summary === null ? null : capTailBytes(summary) };
+  const question = pick("question");
+  if (question !== null) out.question = capTailBytes(question);
+  return out;
+}
+
+/** Best-effort engine read of {@link priorAgentResultFromVariables} for one escalation's process. */
+export async function readPriorAgentResult(
+  engine: { searchVariables: (filter: { processInstanceKey: string; name: string }) => Promise<VariableRow[]> },
+  processKey: string | null,
+): Promise<PriorAgentResult | null> {
+  if (!processKey) return null;
+  try {
+    const rows: VariableRow[] = [];
+    for (const name of ["status", "summary", "question"]) {
+      for (const r of await engine.searchVariables({ processInstanceKey: processKey, name })) if (r.name === name) rows.push(r);
+    }
+    return priorAgentResultFromVariables(rows, processKey);
+  } catch {
+    return null;
+  }
+}
