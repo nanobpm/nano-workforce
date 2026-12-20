@@ -153,3 +153,52 @@ model is not recorded by any existing identifier, so it is reported as `null` (u
 - An explicit merge task (an element named `…merge…`, e.g. `trial-merge`) is the `merge` stage in
   any process. Each cohort reports `completed` (the population), `withExecutions`, `measured` (the
   denominator of `cpuUsPer`), the total and its coverage.
+
+## Repository cost profiles (issue #1561)
+
+`app/computeGuidance.ts` derives a versioned (`version: 1`), bounded profile per repository from
+the same canonical read. `getComputeGuidance` (`GET /app/api/compute/guidance?repo=owner/name`,
+`d8ctl … compute guidance --repo owner/name`) exposes it. It is a read only: nothing injects it
+into an agent prompt, and it changes no admission, toolchain, required check or merge criterion.
+Advisory guidance stays a separate, default-off experiment.
+
+- Window: the last 30 days. Groups are known command categories (family + kind) by scope;
+  `unknown`, `other` and `compound` are excluded. Each group reports commands, measured commands,
+  coverage, median CPU seconds per measured command and nearest-rank P95 command RSS.
+- A group is comparable with at least 20 measured commands and at least 80% coverage. Two scopes of
+  the same category are compared only when the costlier median CPU is at least 2x the cheaper one
+  and at least 1 CPU second more per command.
+- `suppressed` names why no comparison is offered: `collection-never-ran`,
+  `collection-incomplete` (partial, truncated or erroring collection), `collection-lagging` (lag
+  over 24 hours), `no-observations`, `stale` (newest observation over 7 days old), `sparse` (no
+  comparable group) or `incomparable` (no material difference). Suppressed profiles keep their
+  group numbers but carry no comparisons.
+- Profiles are not stratified by platform or toolchain (`stratified: false`): the projection has no
+  reliable source for either, so mixed cohorts are pooled rather than split on guesses.
+- Cost never implies equivalence. Every profile carries a fixed caveat: a cheaper scope may verify
+  less, and cost says nothing about cache state or correctness.
+- Output is only allowlisted classifier labels, numbers and fixed templates. A stored label outside
+  the allowlist is counted in `untrusted` and dropped.
+
+## Activation guidance experiment (issue #1562)
+
+Off by default. Leave it off while collecting the baseline. Set `NANO_COMPUTE_GUIDANCE=on` to
+enable it (`app/computeActivationGuidance.ts`).
+
+- **Cohort.** Each delivery run is put in `control` or `treatment` by a hash of its run key. Retries,
+  re-dispatches and relaunches of the same run always get the same arm.
+- **What is appended.** Treatment agent nodes get one fixed template at the end of the seeded
+  `appendPrompt`. It holds up to three of the repository's profile comparisons, with measured median
+  CPU and sample counts. Labels are checked against the classifier allowlists and numbers must be
+  finite. A stored string, raw command or transcript text is never used. The template suggests
+  targeted checks during development only. It says that every required acceptance check must still
+  run, and that it sets no command limit and changes no tool.
+- **Fail open.** If the experiment is disabled, the profile is unavailable, stale or suppressed,
+  there is no repository, or nothing is comparable, the prompt is unchanged. The profile is read once
+  per repository at dispatch from the local projection. There is no network call and no per-command
+  work.
+- **Exposure log.** While enabled, `compute_guidance_exposures` gets one row per agent node:
+  `cohort`, `guidance_version`, `seeded` (guidance was written into the node's prompt), and a `reason` when it was not (`control`,
+  `stale`, `unavailable`, `sparse`, …). Seeded is the dispatch-time decision, not exposure: a node
+  that never activates (an unselected branch, a cancel while queued) never sees its prompt, so count
+  exposure as seeded nodes whose job activated.

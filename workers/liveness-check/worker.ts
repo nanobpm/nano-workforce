@@ -17,6 +17,7 @@
 import type { AppApi, AppJobHandler } from "@nanobpm/urban";
 import { captureFrictionFromJob } from "../../app/friction.ts";
 import { classifyPrLiveness, fetchPrState, type PrState } from "../../app/github.ts";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { agentTaskVarsFromJson } from "../../app/repoEnvelope.ts";
 import { maybeStartRetro } from "../../app/retro.ts";
 import { abandonClosedPr, parsePr, releasePrRunLockBestEffort } from "../../app/service.ts";
@@ -91,4 +92,4 @@ export function makeHandler(deps: { readPrState?: PrStateReader } = {}): AppJobH
 }
 
 const handler = makeHandler();
-export default handler;
+export default retryingGithubWorker(handler);

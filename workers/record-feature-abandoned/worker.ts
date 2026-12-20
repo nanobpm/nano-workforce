@@ -11,6 +11,7 @@
 // idempotent (the second write matches zero rows).
 import type { AppJobHandler } from "@nanobpm/urban";
 import { foldCompletedFeatureRun } from "../../app/feature.ts";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { WAITING_LOCK_STATUS } from "../../app/repoLockStore.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
@@ -49,4 +50,4 @@ const handler: AppJobHandler<In> = async (job, app) => {
   return {};
 };
 
-export default handler;
+export default retryingGithubWorker(handler);

@@ -10,6 +10,7 @@
 // (works for fork PRs). The fetch authenticates with the token when one is given (an
 // `http.extraHeader`, never on the command line of a shell), else with the host git credentials.
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -281,4 +282,113 @@ async function ignoredPaths(
 async function isBare(dir: string, timeoutMs: number, signal?: AbortSignal): Promise<boolean> {
   const r = await git(["rev-parse", "--is-bare-repository"], dir, timeoutMs, undefined, signal);
   return r.code === 0 && r.stdout.trim() === "true";
+}
+
+/** Pure: the conflicted paths from `git merge-tree -z --write-tree --name-only --no-messages` stdout.
+ * NUL-delimited (issue #1498): the first field is the result tree OID; on a conflict (exit 1) every
+ * following non-empty field is one conflicted path, verbatim (no C-quoting, no trimming — a path may
+ * contain spaces, tabs, newlines or non-ASCII). An empty field ends the list. Deduplicated, order kept. */
+export function parseMergeTreeConflicts(stdout: string): string[] {
+  const fields = stdout.split("\0").slice(1);
+  const out: string[] = [];
+  for (const path of fields) {
+    if (path === "") break;
+    if (!out.includes(path)) out.push(path);
+  }
+  return out;
+}
+
+/** Git's branch-name rules (`git check-ref-format --branch`), so any valid base branch — e.g.
+ * `release/1.2+hotfix` or a non-ASCII name — is accepted, while anything that could be read as an
+ * option or break the refspec is refused. */
+export function safeRef(ref: string): boolean {
+  if (ref === "" || ref === "@" || ref.startsWith("-") || ref.endsWith("/") || ref.endsWith(".")) return false;
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: control characters are what this rejects
+  if (/[\x00-\x20\x7f~^:?*[\\]/.test(ref) || ref.includes("..") || ref.includes("@{")) return false;
+  return ref.split("/").every((c) => c !== "" && !c.startsWith(".") && !c.endsWith(".lock"));
+}
+
+/** The files PR `prNumber` of `repo` at exactly `headSha` conflicts on against the tip of `baseRef` (issue #1498), from
+ * `git merge-tree`. `[]` when it merges cleanly; `null` when the check could not run (bad input, fetch
+ * refused, timeout) — the caller records the conflict without files rather than guessing. Uses its own
+ * bare cache so it never races the overlap check's repo-wide lock. */
+export async function conflictingFilesAgainstBase(
+  repo: string,
+  prNumber: number,
+  baseRef: string,
+  headSha: string,
+  token: string,
+  timeoutMs = 60_000,
+  remote = `https://github.com/${repo}.git`,
+): Promise<string[] | null> {
+  if (!safeRepo(repo) || !Number.isInteger(prNumber) || !safeRef(baseRef) || !/^[0-9a-f]{40}$/.test(headSha)) return null;
+  // Serialise the whole fetch/merge per repository: detached observations of different PRs share
+  // this bare cache and the base ref, so concurrent fetches would contend on its lock (PR #1506).
+  const prev = conflictFilesChains.get(repo) ?? Promise.resolve();
+  const run = prev.then(() => conflictingFilesUnlocked(repo, prNumber, baseRef, headSha, token, timeoutMs, remote));
+  const tail = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  conflictFilesChains.set(repo, tail);
+  void tail.then(() => {
+    if (conflictFilesChains.get(repo) === tail) conflictFilesChains.delete(repo);
+  });
+  return run.catch(() => null);
+}
+
+/** The cached ref for base branch `baseRef`, digested into ONE fixed-length path component so no
+ * cached base ref is ever a prefix directory of another (`feature` vs `feature/x` would otherwise
+ * D/F-conflict) and no branch name, however long, exceeds a filesystem's component-length limit. */
+export function baseCacheRef(baseRef: string): string {
+  return `refs/nwf/base/${createHash("sha256").update(baseRef, "utf8").digest("hex")}`;
+}
+
+const conflictFilesChains = new Map<string, Promise<void>>();
+
+async function conflictingFilesUnlocked(
+  repo: string,
+  prNumber: number,
+  baseRef: string,
+  headSha: string,
+  token: string,
+  timeoutMs: number,
+  remote: string,
+): Promise<string[] | null> {
+  const deadlineAt = Date.now() + timeoutMs;
+  const left = () => Math.max(1, deadlineAt - Date.now());
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), timeoutMs);
+  try {
+    const dir = join(tmpdir(), "nwf-conflict-files", repo.replace("/", "__"));
+    await mkdir(dir, { recursive: true });
+    if (!(await isBare(dir, left(), ctl.signal))) {
+      if ((await git(["init", "--bare", "--quiet", dir], undefined, left(), undefined, ctl.signal)).code !== 0) return null;
+    }
+    const head = `refs/nwf/pr/${prNumber}`;
+    const base = baseCacheRef(baseRef);
+    const fetched = await git(
+      ["fetch", "--quiet", "--no-tags", "--force", remote, `+refs/pull/${prNumber}/head:${head}`, `+refs/heads/${baseRef}:${base}`],
+      dir,
+      left(),
+      authEnv(token),
+      ctl.signal,
+    );
+    if (fetched.code !== 0) return null;
+    // Merge the EXACT observed head, never whatever the PR points at now (a push/rebase mid-flight
+    // would misattribute another head's files). Fetch it by SHA if the PR ref has moved on.
+    const have = async () => (await git(["rev-parse", "--verify", "--quiet", `${headSha}^{commit}`], dir, left(), undefined, ctl.signal)).code === 0;
+    if (!(await have())) {
+      await git(["fetch", "--quiet", "--no-tags", remote, headSha], dir, left(), authEnv(token), ctl.signal);
+      if (!(await have())) return null;
+    }
+    const res = await git(["merge-tree", "-z", "--write-tree", "--name-only", "--no-messages", base, headSha], dir, left(), undefined, ctl.signal);
+    const verdict = mergeTreeVerdict(res.code);
+    if (verdict === null) return null;
+    return verdict ? [] : parseMergeTreeConflicts(res.stdout);
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
 }

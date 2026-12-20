@@ -25,7 +25,7 @@
 // records `false` (fail closed). Runs once per implement-cell instance, so a retry keeps the original.
 import type { AppJobHandler } from "@nanobpm/urban";
 import { fetchBranchHeadStrict } from "../../app/github.ts";
-import { classifyGithubError } from "../../app/githubTransient.ts";
+import { classifyGithubError, retryingGithubWorker } from "../../app/githubTransient.ts";
 import { parsePr } from "../../app/prParse.ts";
 import { AGENT_TASK_BRANCH_CREATE_VAR, sliceBranchCreate } from "../../app/repoEnvelope.ts";
 
@@ -113,4 +113,4 @@ export function makeHandler(probe: HeadProbe): AppJobHandler<In, Record<string, 
 
 const handler = makeHandler(fetchBranchHeadStrict);
 
-export default handler;
+export default retryingGithubWorker(handler);

@@ -127,8 +127,15 @@ export const FRAMEWORK_TOOL_PREFIX = "urban_debug_";
  * RAISE PROVENANCE — 72 → 73 (issue 1558): the read-only `getComputeDelivery` door (one delivery's
  * compute attribution). Its siblings `getComputeDeliveries`/`getComputeAgent` are x-mcp excluded
  * (operator/dashboard reads). Deliberate, documented growth.
+ * RAISE PROVENANCE — 73 → 74 (issue 1498): the read-only `getConflictHotspots` door (the scriptable
+ * read of the velocity conflict-hotspot view). Read/orient doors stay exposed per the x-mcp
+ * convention. Deliberate, documented growth.
+ *
+ * RAISE PROVENANCE — 74 → 75 (issue 1561): the read-only `getComputeGuidance` door (repository
+ * command cost profiles, agent-visible via d8ctl, so not x-mcp excluded). Read/orient doors stay
+ * exposed per the x-mcp convention. Deliberate, documented growth.
  */
-export const MCP_TOOL_COUNT_BUDGET = 73;
+export const MCP_TOOL_COUNT_BUDGET = 75;
 
 /**
  * Hard CEILING on the serialized byte size of the full `tools/list` payload (the schema bytes a
@@ -245,8 +252,11 @@ export const MCP_TOOL_COUNT_BUDGET = 73;
  *
  * RAISE PROVENANCE — 109_000 → 109_600 (issue 1558): the read-only `getComputeDelivery` door (see
  * MCP_TOOL_COUNT_BUDGET). Deliberate, documented growth.
+ *
+ * RAISE PROVENANCE — 109_600 → 111_100 (issue 1498): the read-only `getConflictHotspots` door (see
+ * MCP_TOOL_COUNT_BUDGET). Deliberate, documented growth.
  */
-export const MCP_SURFACE_BYTES_BUDGET = 109_600;
+export const MCP_SURFACE_BYTES_BUDGET = 111_100;
 
 /**
  * The eagerly-loaded curated subset MUST stay materially smaller than the full surface — otherwise it

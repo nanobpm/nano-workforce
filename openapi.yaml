@@ -1469,6 +1469,25 @@ components:
         deepestQueueApprox: { type: boolean, description: "True when some hours predate the fleet-wide rollup column, so per-type peaks were summed (an upper bound)." }
         coveredFrom: { type: [string, "null"], description: First sampled instant in range (ISO-8601); null when there are no samples. }
         coveredMinutes: { type: number, description: Minutes of sampled history the tiles cover. }
+    ConflictHotspot:
+      type: object
+      description: One file's merge-loop rebase conflicts over the window (issue 1498).
+      required: [repo, file, conflicts, prs, lastConflictAt, splitIssueUrl]
+      properties:
+        repo: { type: string }
+        file: { type: string }
+        conflicts: { type: integer, description: Conflict episodes on this file in the window. }
+        prs: { type: array, items: { type: integer }, description: The PRs the conflicts delayed. }
+        lastConflictAt: { type: string, description: Last conflict (ISO-8601). }
+        splitIssueUrl: { type: [string, "null"], description: The refactor issue filed for this file, if any. }
+    ConflictHotspots:
+      type: object
+      description: Files ranked by merge-loop rebase conflicts (issue 1498).
+      required: [windowDays, threshold, hotspots]
+      properties:
+        windowDays: { type: integer }
+        threshold: { type: integer, description: "Conflicts in the window that file a split issue (0 = filing off)." }
+        hotspots: { type: array, items: { $ref: "#/components/schemas/ConflictHotspot" } }
     CapacitySummary:
       type: object
       description: Worker capacity and queue depth for a range (issue 1262).
@@ -1641,6 +1660,65 @@ components:
         filters: { type: object, additionalProperties: { type: string } }
         by: { type: string, enum: [command, kind, scope, repo, model, agent, worker, stage, status] }
         groups: { type: array, items: { $ref: "#/components/schemas/ComputeGroup" } }
+        collection: { $ref: "#/components/schemas/ComputeCollection" }
+    ComputeGuidanceGroup:
+      type: object
+      required: [family, kind, scope, commands, measured, coverage, medianCpuSeconds, p95RssBytes, comparable, reason]
+      properties:
+        family: { type: string }
+        kind: { type: string }
+        scope: { type: string }
+        commands: { type: integer }
+        measured: { type: integer }
+        coverage: { type: number, nullable: true }
+        medianCpuSeconds: { type: number, nullable: true }
+        p95RssBytes: { type: number, nullable: true }
+        comparable: { type: boolean }
+        reason: { type: string, enum: [ok, sparse, low-coverage] }
+    ComputeGuidanceComparison:
+      type: object
+      required: [family, kind, cheaperScope, costlierScope, cheaperMedianCpuSeconds, costlierMedianCpuSeconds, ratio, text]
+      properties:
+        family: { type: string }
+        kind: { type: string }
+        cheaperScope: { type: string }
+        costlierScope: { type: string }
+        cheaperMedianCpuSeconds: { type: number }
+        costlierMedianCpuSeconds: { type: number }
+        ratio: { type: number, nullable: true }
+        text: { type: string }
+    ComputeGuidance:
+      type: object
+      description: A versioned, bounded repository command cost profile (issue 1561). Advisory read only — never injected into prompts. Suppressed (with a reason) when stale, partial, sparse or incomparable; comparisons never imply equivalent verification.
+      required: [version, repo, window, thresholds, stratified, observations, untrusted, newestAt, suppressed, groups, comparisons, caveat, collection]
+      properties:
+        version: { type: integer }
+        repo: { type: string }
+        window:
+          type: object
+          required: [days, from, to]
+          properties:
+            days: { type: integer }
+            from: { type: string }
+            to: { type: string }
+        thresholds:
+          type: object
+          required: [minMeasured, minCoverage, minRatio, minDeltaCpuSeconds, maxStalenessMs, maxLagMs]
+          properties:
+            minMeasured: { type: integer }
+            minCoverage: { type: number }
+            minRatio: { type: number }
+            minDeltaCpuSeconds: { type: number }
+            maxStalenessMs: { type: integer }
+            maxLagMs: { type: integer }
+        stratified: { type: boolean }
+        observations: { type: integer }
+        untrusted: { type: integer }
+        newestAt: { type: string, nullable: true }
+        suppressed: { type: string, nullable: true, enum: [collection-never-ran, collection-incomplete, collection-lagging, stale, no-observations, sparse, incomparable, null] }
+        groups: { type: array, items: { $ref: "#/components/schemas/ComputeGuidanceGroup" } }
+        comparisons: { type: array, items: { $ref: "#/components/schemas/ComputeGuidanceComparison" } }
+        caveat: { type: string }
         collection: { $ref: "#/components/schemas/ComputeCollection" }
     GithubAgentCallBatch:
       type: object
@@ -7007,6 +7085,50 @@ paths:
                           type: integer
                         bar:
                           type: string
+  /conflict-hotspots:
+    get:
+      operationId: getConflictHotspots
+      x-cli:
+        command: [hotspots]
+      summary: Merge-conflict hot-spot files (issue 1498) — files ranked by merge-loop rebase conflicts over the last 7 days, the PRs those conflicts delayed, and the split issue filed for the file once it crossed NANO_CONFLICT_HOTSPOT_THRESHOLD.
+      security:
+        - hookSecret: []
+        - {}
+      parameters:
+        - name: repo
+          in: query
+          required: false
+          example: "owner/repo"
+          schema:
+            type: string
+          description: "Only this repository (owner/name)."
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+          description: "At most this many files (default 50)."
+      responses:
+        "200":
+          description: The ranked hot-spot list.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ConflictHotspots"
+        "400":
+          description: Bad repo or limit.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "401":
+          description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
   /github-usage:
     get:
       operationId: getGithubUsage
@@ -7338,6 +7460,41 @@ paths:
                 $ref: "#/components/schemas/ErrorBody"
         "404":
           description: Unknown delivery.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+  /compute/guidance:
+    get:
+      operationId: getComputeGuidance
+      x-cli:
+        command: [compute, guidance]
+      summary: Repository command cost profile (issue 1561) — over the last 30 days, per known command category and scope, observation count, coverage, median CPU seconds and P95 command RSS, plus fixed-template comparisons where the cost difference is material. Suppressed when stale, partial, sparse or incomparable. Read-only; never injected into prompts.
+      security:
+        - hookSecret: []
+        - {}
+      parameters:
+        - name: repo
+          in: query
+          required: true
+          schema: { type: string }
+          example: "owner/repo"
+          description: "The repository, owner/name."
+      responses:
+        "200":
+          description: The repository profile.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ComputeGuidance"
+        "400":
+          description: Missing or malformed repo.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "401":
+          description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
           content:
             application/json:
               schema:
@@ -10641,7 +10798,9 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorBody"
         "409":
-          description: The base branch is already in use by another active epic.
+          description: >-
+            The base branch is already in use by another active epic, or the start was refused because
+            the issue's PR run is still in flight or being handed off (issue #1666). Nothing was started.
           content:
             application/json:
               schema:

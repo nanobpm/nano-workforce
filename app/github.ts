@@ -14,7 +14,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import type { EnqueuePostAttempt } from "./enqueueComment.ts";
-import { classifyGithubError, GithubReadError, githubCancelSignal, githubDeadlineMs, githubFetch, githubHttpErrorFrom, recordGithubQuota, recordGithubQuotaFromRateLimit, retryAtFromHeaders, throwOnGraphqlErrors } from "./githubTransient.ts";
+import { classifyGithubError, GithubReadError, githubCancelSignal, githubDeadlineMs, githubFetch, githubHttpErrorFrom, isReadOnlyGhCommand, recordGithubQuota, recordGithubQuotaFromRateLimit, retryAtFromHeaders, retryTransientGithub, scopedReadRetry, type TransientRetryOpts, throwOnGraphqlErrors } from "./githubTransient.ts";
 import { attributedSite, ghCommandClass, ghCommandPool, graphqlCostOfText, isRateLimited, recordGithubCall, requireSite, withRateLimitCost } from "./githubUsage.ts";
 import { isAmbiguousMergeSignal, isConfirmedMerged, isMergedOnGitHub } from "./mergedTruth.ts";
 
@@ -53,6 +53,12 @@ export function githubTransport(): GithubTransport {
  * non-zero exit with stderr as the message. Exported so sibling host-glue modules (e.g.
  * app/issuePrLink.ts) ride the ONE gh transport instead of re-deriving it. */
 export async function runGh(args: string[], opts: GhCallOpts): Promise<string> {
+  // A read-only gh verb is retried on a transient failure inside a worker's read-retry scope (#1633).
+  // An explicit `timeoutMs` bounds the whole invocation (all attempts + backoff), not each attempt.
+  return await scopedReadRetry(isReadOnlyGhCommand(args), (left) => runGhOnce(args, left === undefined ? opts : { ...opts, timeoutMs: left }), undefined, opts?.signal, opts?.timeoutMs);
+}
+
+async function runGhOnce(args: string[], opts: GhCallOpts): Promise<string> {
   const site = requireSite(opts?.site);
   const { execFile } = await import("node:child_process");
   const started = Date.now();
@@ -120,12 +126,22 @@ function fetchSignal(timeoutMs: number, signal?: AbortSignal): { signal?: AbortS
 
 /** Run gh keeping BOTH streams on failure (an `api -i` call prints the response headers to stdout). */
 async function runGhIncluding(args: string[], opts: GhCallOpts): Promise<{ ok: boolean; stdout: string; stderr: string; timedOut: boolean }> {
+  return await scopedReadRetry(
+    isReadOnlyGhCommand(args),
+    (left) => runGhIncludingOnce(args, left === undefined ? opts : { ...opts, timeoutMs: left }),
+    (r) => (r.ok ? null : new GithubReadError(r.stderr, { timedOut: r.timedOut })),
+    opts?.signal,
+    opts?.timeoutMs,
+  );
+}
+
+async function runGhIncludingOnce(args: string[], opts: GhCallOpts): Promise<{ ok: boolean; stdout: string; stderr: string; timedOut: boolean }> {
   const site = requireSite(opts?.site);
   const timeoutMs = githubDeadlineMs(opts.timeoutMs);
   const { execFile } = await import("node:child_process");
   const started = Date.now();
   return await new Promise((resolve) => {
-    execFile("gh", args, { maxBuffer: 16 * 1024 * 1024, timeout: timeoutMs, signal: githubCancelSignal() }, (err, stdout, stderr) => {
+    execFile("gh", args, { maxBuffer: 16 * 1024 * 1024, timeout: timeoutMs, signal: githubCancelSignal(opts.signal) }, (err, stdout, stderr) => {
       recordGhCall(site, args, err ? 1 : 0, String(stdout ?? ""), String(stderr ?? ""), started);
       // Carry the kill signal (a deadline hit) so ghIncludeError classifies it as a transient timeout.
       const timedOut = err !== null && "killed" in err && err.killed === true;
@@ -335,6 +351,9 @@ export async function fetchPrReviews(
 
 /** One PR review thread, narrowed to what the convergence gate needs. */
 export interface ReviewThread {
+  /** The thread's GraphQL node id (issue #1629: needed to `resolveReviewThread`). Optional — absent on
+   * fixtures/reads that don't carry it, which makes the thread un-resolvable by the app (left as-is). */
+  id?: string;
   isResolved: boolean;
   path: string | null;
   bodies: string[];
@@ -343,6 +362,11 @@ export interface ReviewThread {
    * on reads/fixtures that don't carry it, which classifies the thread as non-operator (unchanged). */
   rootLogin?: string | null;
   rootAssociation?: string | null;
+  /** The LAST comment's author login / `authorAssociation` (issue #1629: the app only auto-resolves a
+   * thread whose closing reply came from a trusted author — the attribution marker alone is editable,
+   * spoofable comment text). Optional — absent ⇒ untrusted (fail closed). */
+  lastLogin?: string | null;
+  lastAssociation?: string | null;
   /** Every comment's REST `databaseId` (issue #1018: links a review-summary finding's
    * `#discussion_r<id>` anchor to its live thread). Decimal STRINGS sourced from GraphQL
    * `fullDatabaseId` (a BigInt scalar) so ids above 2^31-1 — which the deprecated `Int` `databaseId`
@@ -864,6 +888,7 @@ export interface ReviewThreadsResponse {
         reviewThreads?: {
           pageInfo?: { hasNextPage?: boolean; endCursor?: string | null };
           nodes?: {
+            id?: string | null;
             isResolved?: boolean;
             path?: string | null;
             comments?: { pageInfo?: { hasNextPage?: boolean } | null; nodes?: { databaseId?: number | null; fullDatabaseId?: string | number | null; body?: string; authorAssociation?: string | null; author?: { login?: string | null } | null }[] };
@@ -898,7 +923,9 @@ export function parseReviewThreadsPage(payload: ReviewThreadsResponse): ReviewTh
     threads: nodes.map((t) => {
       const comments = t.comments?.nodes ?? [];
       const root = comments[0];
+      const last = comments[comments.length - 1];
       return {
+        ...(typeof t.id === "string" && t.id !== "" ? { id: t.id } : {}),
         isResolved: !!t.isResolved,
         path: t.path ?? null,
         bodies: comments.map((c) => c.body ?? ""),
@@ -911,6 +938,8 @@ export function parseReviewThreadsPage(payload: ReviewThreadsResponse): ReviewTh
         })(),
         ...(root?.author?.login ? { rootLogin: root.author.login } : {}),
         ...(root?.authorAssociation ? { rootAssociation: root.authorAssociation } : {}),
+        ...(last?.author?.login ? { lastLogin: last.author.login } : {}),
+        ...(last?.authorAssociation ? { lastAssociation: last.authorAssociation } : {}),
         ...(t.comments?.pageInfo?.hasNextPage === true ? { commentsTruncated: true } : {}),
       };
     }),
@@ -935,7 +964,7 @@ export async function fetchReviewThreads(
   const [owner, name] = repo.split("/");
   const query = withRateLimitCost(
     "query($o:String!,$r:String!,$n:Int!,$after:String){repository(owner:$o,name:$r){pullRequest(number:$n){" +
-      "reviewThreads(first:100,after:$after){pageInfo{hasNextPage endCursor}nodes{isResolved path comments(first:100){pageInfo{hasNextPage}nodes{fullDatabaseId databaseId body authorAssociation author{login}}}}}}}}",
+      "reviewThreads(first:100,after:$after){pageInfo{hasNextPage endCursor}nodes{id isResolved path comments(first:100){pageInfo{hasNextPage}nodes{fullDatabaseId databaseId body authorAssociation author{login}}}}}}}}",
   );
   const mode = githubTransport();
   const useGh = mode === "gh" || (mode === "auto" && (await isGhAvailable()));
@@ -980,6 +1009,46 @@ export async function fetchReviewThreads(
   }
   // Exceeded the page cap and GitHub still reports more — unverifiable, fail closed.
   return null;
+}
+
+/** Fetch ONE review thread by its GraphQL node id (issue #1629 review: the per-mutation revalidation
+ * reads just the thread it is about to resolve, not the whole PR). `null` when no transport is usable
+ * or the node is missing/not a review thread (fail closed); THROWS on a transport failure so a
+ * transient error reaches the caller's retry handling instead of being mistaken for state. */
+export async function fetchReviewThreadById(threadId: string, token: string): Promise<ReviewThread | null> {
+  const query = withRateLimitCost(
+    "query($id:ID!){node(id:$id){... on PullRequestReviewThread{id isResolved path comments(first:100){pageInfo{hasNextPage}nodes{fullDatabaseId databaseId body authorAssociation author{login}}}}}}",
+  );
+  const mode = githubTransport();
+  const useGh = mode === "gh" || (mode === "auto" && (await isGhAvailable()));
+  if (!useGh && !token) return null;
+  let payload: unknown;
+  if (useGh) {
+    payload = JSON.parse(await runGh(["api", "graphql", "-f", `query=${query}`, "-f", `id=${threadId}`], { site: "github.fetch-review-thread" }));
+    throwOnGraphqlErrors(payload);
+  } else {
+    const r = await githubFetch("https://api.github.com/graphql", { site: "github.fetch-review-thread",
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ query, variables: { id: threadId } }),
+    });
+    if (!r.ok) throw await githubHttpErrorFrom(r);
+    payload = await r.json();
+    throwOnGraphqlErrors(payload, r.headers);
+  }
+  return parseReviewThreadNode(payload);
+}
+
+/** Parse a `node(id:)` review-thread payload into a {@link ReviewThread}; `null` when absent. Pure. */
+export function parseReviewThreadNode(payload: unknown): ReviewThread | null {
+  if (!isRecord(payload) || !isRecord(payload.data) || !isRecord(payload.data.node)) return null;
+  const node = payload.data.node;
+  if (typeof node.id !== "string" || node.id === "" || typeof node.isResolved !== "boolean") return null;
+  const parsed = parseReviewThreadsPage({
+    // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
+    data: { repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage: false }, nodes: [node as never] } } } },
+  });
+  return parsed?.threads[0] ?? null;
 }
 
 // ── Copilot re-request (review-wait liveness) ───────────────────────────────
@@ -1663,6 +1732,13 @@ export function checkGateApps(rollup: RollupEntry[]): Record<string, (number | n
   return out;
 }
 
+/** The ONE set of settled check conclusions counted as a hard failure (issue #1423), shared by
+ * {@link failingCheckNames} and {@link checkConclusions} so a failure count can never omit a
+ * conclusion that a blocking verdict rejects. Covers every settled non-passing CheckRun conclusion
+ * and StatusContext state (`STALE` included): a red required check concluding STALE must route to
+ * fix-ci, not escalate with `failingChecks: 0`. */
+export const HARD_FAILURE_CONCLUSIONS: ReadonlySet<string> = new Set(["FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "ERROR", "STALE"]);
+
 /** Names of the checks whose result is a hard failure (as opposed to pending/success). Covers
  * both the CheckRun shape (`conclusion` + `name`/`workflowName`) and the legacy StatusContext
  * shape (`state` + `context`). The names are what the CI-fix agent is handed so it knows which
@@ -1675,7 +1751,7 @@ export function checkGateApps(rollup: RollupEntry[]): Record<string, (number | n
  * (PR #1396): `githubRequiredChecksVerdict` blocks on it, so omitting it here left `failingChecks` 0 and
  * escalated without spending the CI-fix budget. */
 export function failingCheckNames(rollup: RollupEntry[]): string[] {
-  const bad = new Set(["FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "ERROR", "STALE"]);
+  const bad = HARD_FAILURE_CONCLUSIONS;
   const names: string[] = [];
   const seen = new Set<string>();
   for (const c of latestRunPerCheck(rollup)) {
@@ -1778,15 +1854,15 @@ export function checkGateConclusions(rollup: RollupEntry[]): Record<string, stri
 }
 
 /** The ground-truth conclusion of each head check, keyed by check name — a SINGLE value per name,
- * reduced from {@link checkGateConclusions} failure-first: a hard failure (`FAILURE`, `TIMED_OUT`,
- * `CANCELLED`, `ACTION_REQUIRED`, `STARTUP_FAILURE`, `ERROR`) on ANY non-superseded gate wins over
+ * reduced from {@link checkGateConclusions} failure-first: a hard failure
+ * ({@link HARD_FAILURE_CONCLUSIONS}, `STALE` included) on ANY non-superseded gate wins over
  * another gate's green (a green `push` run must not satisfy a red required `pull_request` run of
  * the same name, issue #955), then a concluded result wins over a still-in-flight `""`, so a pending
  * gate never masks a settled one. This is the lossy single-conclusion projection kept for callers
  * that want one answer per name; the mergeability gate uses {@link checkGateConclusions} instead so
  * no retained gate's terminal conclusion is collapsed away before `acceptedConclusions` is honoured. */
 export function checkConclusions(rollup: RollupEntry[]): Record<string, string> {
-  const bad = new Set(["FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "ERROR"]);
+  const bad = HARD_FAILURE_CONCLUSIONS;
   const out: Record<string, string> = {};
   for (const [name, gates] of Object.entries(checkGateConclusions(rollup))) {
     let best = "";
@@ -1908,6 +1984,35 @@ export async function cancelPendingAutoMerge(
   }
   const after = await readNativeMergeArm(call, repo, number);
   return after !== undefined && !after.armed;
+}
+
+/** Resolve ONE review thread by its GraphQL node id (`resolveReviewThread`, issue #1629). `true` when
+ * GitHub confirms the thread resolved, `false` on a refused/errored mutation, `null` with no usable
+ * transport. Never throws. Runs under the PR write fence (`withPrWrite`) so a snapshot cached before
+ * the resolution is dropped and no merge poll reuses the stale unresolved-thread count. */
+export async function resolveReviewThread(
+  repo: string,
+  number: number | string,
+  threadId: string,
+  token: string,
+  timeoutMs = 15_000,
+): Promise<boolean | null> {
+  return await withPrWrite(repo, number, () => resolveReviewThreadUnfenced(threadId, token, timeoutMs));
+}
+
+async function resolveReviewThreadUnfenced(threadId: string, token: string, timeoutMs: number): Promise<boolean | null> {
+  const call = await strictGraphql(token, timeoutMs);
+  if (call === null) return null;
+  try {
+    const res = await call("mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{isResolved}}}", { id: threadId });
+    const thread =
+      isRecord(res) && isRecord(res.data) && isRecord(res.data.resolveReviewThread) && isRecord(res.data.resolveReviewThread.thread)
+        ? res.data.resolveReviewThread.thread
+        : null;
+    return thread !== null && thread.isResolved === true;
+  } catch {
+    return false;
+  }
 }
 
 type StrictGraphql = (query: string, vars: Record<string, string | number>) => Promise<unknown>;
@@ -2788,18 +2893,19 @@ const DEFAULT_BRANCH_TTL_MS = 5 * 60_000;
 
 /** The repo's default branch (e.g. `main`), memoized per repo for 5 min. A PR that targets the
  * default branch can never be a dead-end, so the guard short-circuits on it. `null` when no
- * transport is usable. */
-export async function fetchDefaultBranch(repo: string, token: string): Promise<string | null> {
+ * transport is usable. `opts.timeoutMs` (issue #1423) bounds the WHOLE lookup — the `gh` process, or
+ * the REST request AND its body read under one shared signal — so a poll-path caller cannot stall. */
+export async function fetchDefaultBranch(repo: string, token: string, opts: { timeoutMs?: number } = {}): Promise<string | null> {
   const hit = defaultBranchCache.get(repo);
   if (hit && Date.now() - hit.at < DEFAULT_BRANCH_TTL_MS) return hit.name;
   let name: string | null = null;
   if (await useGh()) {
-    const out = await runGh(["repo", "view", repo, "--json", "defaultBranchRef"], { site: "github.fetch-default-branch" });
+    const out = await runGh(["repo", "view", repo, "--json", "defaultBranchRef"], { site: "github.fetch-default-branch", timeoutMs: opts.timeoutMs });
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
     const j = JSON.parse(out) as { defaultBranchRef?: { name?: string } };
     name = j.defaultBranchRef?.name ?? null;
   } else if (token) {
-    const r = await githubFetch(`https://api.github.com/repos/${repo}`, { site: "github.fetch-default-branch",
+    const r = await githubFetch(`https://api.github.com/repos/${repo}`, { site: "github.fetch-default-branch", ...fetchSignal(opts.timeoutMs ?? 0),
       headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
     });
     if (!r.ok) throw await githubHttpErrorFrom(r);
@@ -4122,23 +4228,28 @@ export async function ensureBaseBranch(
   repo: string,
   branch: string,
   token: string,
+  retry: TransientRetryOpts = {},
 ): Promise<EnsureBaseBranchResult> {
-  const existing = await branchHeadSha(repo, branch, token);
+  // Every GitHub call here is idempotent, so a transient network blip (dial / i/o timeout, reset,
+  // 5xx) is retried with backoff in-process instead of failing the durable job outright (#1628).
+  const r = <T>(fn: () => Promise<T>): Promise<T> => retryTransientGithub(fn, retry);
+  const existing = await r(() => branchHeadSha(repo, branch, token));
   if (existing !== null) return "exists"; // never reset an existing ref
 
   if (!isEpicBranch(branch)) throw new BaseBranchMustExistError(branch);
 
-  const defaultBranch = await fetchDefaultBranch(repo, token);
+  const defaultBranch = await r(() => fetchDefaultBranch(repo, token));
   if (!defaultBranch) {
     throw new Error(`cannot resolve the default branch of ${repo} to create ${branch}`);
   }
-  const defaultSha = await branchHeadSha(repo, defaultBranch, token);
+  const defaultSha = await r(() => branchHeadSha(repo, defaultBranch, token));
   if (!defaultSha) {
     throw new Error(`cannot resolve HEAD of default branch ${defaultBranch} on ${repo} to create ${branch}`);
   }
   // A concurrent create / re-plan may have raced us to the ref (GitHub 422); in that case it
   // already exists and we did not create it, so report "exists" rather than misleading "created".
-  const created = await createBranchRef(repo, branch, defaultSha, token);
+  // A retried POST whose first attempt actually landed then sees 422 → "exists", still correct.
+  const created = await r(() => createBranchRef(repo, branch, defaultSha, token));
   return created ? "created" : "exists";
 }
 
@@ -4568,6 +4679,83 @@ export async function addIssueLabels(repo: string, issue: number, labels: string
   if (labels.length === 0) return;
   const res = await githubJson("github.add-issue-labels", "POST", `repos/${repo}/issues/${issue}/labels`, token, { labels });
   if (res === null) throw new Error("no GitHub transport available (gh absent and no GITHUB_TOKEN)");
+}
+
+/** Open an issue in `repo` (issue #1498: the conflict hot-spot split issue). Returns its number and
+ *  URL. Throws on failure or when no transport is usable — a write must never silently no-op. */
+export async function createIssue(
+  repo: string,
+  title: string,
+  body: string,
+  token: string,
+): Promise<{ number: number; url: string }> {
+  if (!isRepoSlug(repo)) throw new Error(`invalid repo slug: ${repo}`);
+  const res = await githubJson("github.create-issue", "POST", `repos/${repo}/issues`, token, { title, body }, GITHUB_REST_TIMEOUT_MS);
+  if (res === null) throw new Error("no GitHub transport available (gh absent and no GITHUB_TOKEN)");
+  const rec = typeof res === "object" && res !== null ? new Map(Object.entries(res)) : new Map<string, unknown>();
+  const number = rec.get("number");
+  const url = rec.get("html_url");
+  if (typeof number !== "number" || typeof url !== "string") throw new Error("issue create returned no number/url");
+  return { number, url };
+}
+
+/** Find EVERY issue (open or closed) in `repo` whose body contains the exact `marker` (issue #1498: the
+ * hot-spot filer reconciles a stale claim against GitHub before it may create again), each with its
+ * author login so the caller can reject a marker-bearing issue it did not file (the marker is a
+ * deterministic hash anyone can compute — PR #1506 review). `[]` when the search answers with no match;
+ * THROWS when the search could not run or was truncated, so the caller never mistakes an unknown for
+ * "never filed". */
+export async function findIssuesByMarker(
+  repo: string,
+  marker: string,
+  token: string,
+): Promise<Array<{ number: number; url: string; author: string | null }>> {
+  if (!isRepoSlug(repo)) throw new Error(`invalid repo slug: ${repo}`);
+  const q = encodeURIComponent(`repo:${repo} is:issue in:body "${marker.replace(/"/g, "")}"`);
+  const res = await githubJson("github.search-issues", "GET", `search/issues?q=${q}&per_page=100`, token, undefined, GITHUB_REST_TIMEOUT_MS);
+  if (res === null || !isRecord(res) || !Array.isArray(res.items)) throw new Error("issue search returned no result");
+  // An incomplete or truncated search cannot prove absence: treat it as unknown (throw) so the caller
+  // never deletes a claim and files a duplicate on a partial read.
+  const total = typeof res.total_count === "number" ? res.total_count : Number.NaN;
+  if (res.incomplete_results === true || !Number.isFinite(total) || total > res.items.length) {
+    throw new Error("issue search incomplete; marker absence unknown");
+  }
+  const out: Array<{ number: number; url: string; author: string | null }> = [];
+  for (const raw of res.items) {
+    if (!isRecord(raw) || typeof raw.number !== "number" || typeof raw.html_url !== "string") continue;
+    if (typeof raw.body !== "string" || !raw.body.includes(marker)) continue;
+    const login = isRecord(raw.user) && typeof raw.user.login === "string" ? raw.user.login : null;
+    out.push({ number: raw.number, url: raw.html_url, author: login });
+  }
+  return out;
+}
+
+/** The login of the account this app files issues as. THROWS when it cannot be read. GraphQL `viewer`
+ * first: unlike REST `GET /user`, it answers for a GitHub App installation token too (PR #1506 review),
+ * returning the App's bot login (without the REST `[bot]` suffix — compare via {@link sameGithubLogin}).
+ * `GET /user` remains the fallback for user tokens when GraphQL is unavailable. */
+export async function fetchViewerLogin(token: string): Promise<string> {
+  try {
+    const call = await strictGraphql(token, GITHUB_REST_TIMEOUT_MS);
+    if (call !== null) {
+      const res = await call("query{viewer{login}}", {});
+      const data = isRecord(res) && isRecord(res.data) ? res.data : null;
+      const viewer = data !== null && isRecord(data.viewer) ? data.viewer : null;
+      if (viewer !== null && typeof viewer.login === "string" && viewer.login !== "") return viewer.login;
+    }
+  } catch {
+    // fall through to REST
+  }
+  const res = await githubJson("github.viewer", "GET", "user", token, undefined, GITHUB_REST_TIMEOUT_MS);
+  if (res === null || !isRecord(res) || typeof res.login !== "string" || res.login === "") throw new Error("viewer login unavailable");
+  return res.login;
+}
+
+/** Whether two GitHub logins name the same account: case-insensitive, and tolerant of the `[bot]`
+ * suffix REST adds to an App's bot login that GraphQL `viewer` omits. */
+export function sameGithubLogin(a: string, b: string): boolean {
+  const norm = (s: string): string => s.toLowerCase().replace(/\[bot\]$/, "");
+  return norm(a) === norm(b);
 }
 
 /** Best-effort read of an issue's lifecycle state (issue #1243: the skipped-run ownership guard and
@@ -5006,7 +5194,9 @@ const githubRequiredChecksCache = new Map<string, { at: number; names: GithubReq
 export async function fetchGithubRequiredChecks(repo: string, token: string): Promise<GithubRequiredCheck[]> {
   const hit = githubRequiredChecksCache.get(repo);
   if (hit && Date.now() - hit.at < DEFAULT_BRANCH_TTL_MS) return hit.names;
-  const branch = await fetchDefaultBranch(repo, token).catch(() => null);
+  // Bounded like every other policy read (issue #1423): `pollMerges` awaits this, so an unbounded
+  // default-branch lookup would stall the self-scheduling poll loop.
+  const branch = await fetchDefaultBranch(repo, token, { timeoutMs: GITHUB_POLICY_READ_TIMEOUT_MS }).catch(() => null);
   if (!branch) return [];
   const b = encodeURIComponent(branch);
   const [rules, protectionChecks, branchInfo] = await Promise.all([

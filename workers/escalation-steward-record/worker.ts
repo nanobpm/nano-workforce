@@ -43,6 +43,7 @@ import {
   renewClaim,
 } from "../../app/escalationSteward.ts";
 import { captureFrictionFromJob, frictionGithub } from "../../app/friction.ts";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { assessmentHeadFromQuestion } from "../../app/humanAssessment.ts";
 import { parsePr } from "../../app/prParse.ts";
 import { PR_WAIT_ANSWER_ELEMENT } from "../../app/userTasks.ts";
@@ -597,4 +598,4 @@ export function createRecordHandler(deps: StewardRecordDeps = defaultStewardReco
   };
 }
 
-export default createRecordHandler();
+export default retryingGithubWorker(createRecordHandler());

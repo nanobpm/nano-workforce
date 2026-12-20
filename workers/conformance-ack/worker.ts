@@ -9,6 +9,7 @@
 // Persistence goes through the record gateway (`app.data`), never hand-written SQL.
 import type { AppJobHandler } from "@nanobpm/urban";
 import { acknowledgeConformance } from "../../app/conformance.ts";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { CLEARED_RETRO_OUTCOME } from "../../app/retroPromotion.ts";
 
 interface In extends Record<string, unknown> {
@@ -30,4 +31,4 @@ const handler: AppJobHandler<In, typeof CLEARED_RETRO_OUTCOME> = async (job, app
   return { ...CLEARED_RETRO_OUTCOME };
 };
 
-export default handler;
+export default retryingGithubWorker(handler);

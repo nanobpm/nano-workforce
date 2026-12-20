@@ -15,6 +15,7 @@ import { createHash } from "node:crypto";
 import type { AppApi } from "@nanobpm/urban";
 import type { DeliveryGraph } from "../nano-generated/api-io.d.ts";
 import { resolveAutoResolveEscalations } from "./autoResolveEscalations.ts";
+import { activationGuidanceSource, type GuidanceExposure, recordGuidanceExposures } from "./computeActivationGuidance.ts";
 import { canonicalJson, validateDeliveryGraph } from "./deliveryGraph.ts";
 import { compileDeliveryGraphSemantic, DELIVERY_GRAPH_PROCESS_ID, digestInvisibleRawValues, graphCarriesRedactedSecrets } from "./deliveryGraphCompiler.ts";
 import {
@@ -31,6 +32,7 @@ import {
   isStaleLaunchClaim,
   reconcileOriginalInstanceBeforeRelaunch,
   releaseLostLaunchClaim,
+  reopenMisclassifiedTerminalRun,
   settleEndedRunningRun,
 } from "./deliveryGraphRun.ts";
 import type { DeliveryRunTimeouts } from "./deliveryRunner.ts";
@@ -218,6 +220,24 @@ export async function dispatchDeliveryGraphRun(
 
   // Idempotency short-circuit — a re-dispatch onto a still-running run does NOT double-launch.
   let existing = await runs.get(runKey);
+  // Never TRUST a terminal row either (issue #1494): a `done`/`abandoned` row whose instance still has
+  // ACTIVE elements (gates still polling) is reopened to `running` first, so the short-circuit below
+  // fires instead of launching a replacement next to the live original. A read failure fails CLOSED —
+  // refuse the relaunch rather than risk a duplicate.
+  if (existing && (existing.status === "done" || existing.status === "abandoned") && existing.process_key) {
+    try {
+      if (await reopenMisclassifiedTerminalRun(app.data, app.engine, existing)) {
+        app.log.info("dispatch-delivery-graph reopened a terminal row whose instance still has active elements", { runKey, processInstanceKey: existing.process_key });
+      }
+      existing = await runs.get(runKey);
+    } catch (err) {
+      app.log.warn("dispatch-delivery-graph could not check the terminal row against the engine", { runKey, error: String(err) });
+      return {
+        ok: false,
+        errors: [{ path: "runKey", message: "could not confirm the previous run's instance has no active elements; retry the dispatch" }],
+      };
+    }
+  }
   // Never TRUST a `running` row (issue #1111): if its launched instance has already ended in the engine
   // (the poller's COMPLETED→done pass lagging or wedged), close it through the poller's own projection —
   // `done`/`abandoned`, process key kept — so this dispatch relaunches instead of short-circuiting
@@ -443,6 +463,16 @@ export async function dispatchDeliveryGraphRun(
 
   // Launch — deploy + start the compiled definition.
   let launched: Awaited<ReturnType<typeof runDeliveryGraph>>;
+  // Opt-in activation guidance (issue #1562): null while `NANO_COMPUTE_GUIDANCE` is off (the default),
+  // which leaves every prompt unchanged and records nothing. Any failure fails open.
+  const guidanceExposures: GuidanceExposure[] = [];
+  let guidanceSource: ReturnType<typeof activationGuidanceSource> = null;
+  try {
+    guidanceSource = activationGuidanceSource(app.data.source().db, runKey, Date.now());
+  } catch {
+    guidanceSource = null;
+  }
+  const source = guidanceSource;
   try {
     // Thread the operator-supplied run-level timeouts (#505) so a submission override reaches every
     // node's seeded `nodeInputs` (absent → the runner's PT1H/PT30M/P1D defaults).
@@ -466,6 +496,15 @@ export async function dispatchDeliveryGraphRun(
       // escalation inherits it (and the delivery-connector propagates it to any enrolled PR).
       autoResolveEscalations: autoResolve.value,
       autoResolveEscalationsSource: autoResolve.source,
+      ...(source
+        ? {
+            activationGuidance: (nodeId: string, repo: string | null) => {
+              const e = source(nodeId, repo);
+              guidanceExposures.push(e);
+              return e;
+            },
+          }
+        : {}),
     });
   } catch (err) {
     await markClaimFailed();
@@ -479,6 +518,13 @@ export async function dispatchDeliveryGraphRun(
   }
 
   launchSucceeded = true;
+  if (guidanceExposures.length > 0) {
+    try {
+      recordGuidanceExposures(app.data.source().db, runKey, String(launched.handle.processInstanceKey), guidanceExposures, Date.now());
+    } catch {
+      app.log.warn("compute guidance exposure record failed", { runKey });
+    }
+  }
   // Stamp the started instance key onto the claimed row.
   {
     const running = buildDeliveryGraphRunRow({

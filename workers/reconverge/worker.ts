@@ -15,6 +15,7 @@
 
 import type { AppJobHandler } from "@nanobpm/urban";
 import { classifyPrLiveness, fetchPrHead, fetchPrState } from "../../app/github.ts";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { recordMergedOnce } from "../../app/mergeAudit.ts";
 import { parsePr } from "../../app/prParse.ts";
 import { maybeStartRetro } from "../../app/retro.ts";
@@ -147,4 +148,4 @@ export function makeHandler(
 }
 
 const handler = makeHandler(submitPr);
-export default handler;
+export default retryingGithubWorker(handler);

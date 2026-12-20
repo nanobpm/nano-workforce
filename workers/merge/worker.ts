@@ -50,7 +50,7 @@ import {
   reopenPullRequestWithRetry,
   reviewVerdictExcerpt,
 } from "../../app/github.ts";
-import { withGithubCancel } from "../../app/githubTransient.ts";
+import { retryingGithubWorker, withGithubCancel } from "../../app/githubTransient.ts";
 import {
   type AssessmentAcceptance,
   type AssessmentCarryReader,
@@ -1243,7 +1243,7 @@ const handler = makeHandler({
   readHeadSha: defaultReadHead,
   carry: productionCarry,
 });
-export default handler;
+export default retryingGithubWorker(handler);
 
 /** Race `run` against a real-time deadline, propagating its errors: `{done:false}` when it overran
  * (the caller fails closed / treats the outcome as uncertain), never a hang (issue #1246). */

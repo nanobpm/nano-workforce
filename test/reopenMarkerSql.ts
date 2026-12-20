@@ -1,16 +1,22 @@
 // In-memory emulation of the reopen-marker UPDATEs in app/service.ts (PR #1673 review), shared by the
 // test doubles that exercise them: the owner-conditional write, the owner- AND marker-conditional
 // release (`releaseReopenMarker`), and the markerless-only fallback. Returns `null` for other SQL.
-type Row = { pr_key: string; process_key?: unknown; fresh_head_run_head?: string | null; updated_at?: string };
+type Row = { pr_key: string; process_key?: unknown; derived_status?: string; status?: string; fresh_head_run_head?: string | null; updated_at?: string };
 
 export function execReopenMarkerSql(rows: Row[], sql: string, params: unknown[]): { changed: number } | null {
   if (!/^UPDATE "pull_requests" SET "fresh_head_run_head" = \?, "updated_at" = \? WHERE "pr_key" = \?/.test(sql)) return null;
-  const [marker, ts, key, owner, ...expected] = params;
+  const [marker, ts, key, owner, ...rest] = params;
+  // The liveness-gated closing write: `AND NOT EXISTS (… tracking … derived_status IN (…))` binds the
+  // pr_key then the terminal statuses after the owner.
+  const liveGate = /__tracking" t WHERE/.test(sql);
+  const terminal = liveGate ? rest.slice(1) : [];
+  const expected = liveGate ? [] : rest;
   const match = (x: Row): boolean => {
     if (x.pr_key !== key) return false;
     if (/"fresh_head_run_head" IS NULL$/.test(sql)) return (x.fresh_head_run_head ?? null) === null;
     if ((x.process_key ?? null) !== owner) return false;
-    return / IN \(/.test(sql) ? expected.includes(x.fresh_head_run_head ?? null) : true;
+    if (liveGate && terminal.includes(x.derived_status ?? x.status)) return false;
+    return !liveGate && / IN \(/.test(sql) ? expected.includes(x.fresh_head_run_head ?? null) : true;
   };
   const r = rows.find(match);
   if (r) Object.assign(r, { fresh_head_run_head: marker, updated_at: ts });
