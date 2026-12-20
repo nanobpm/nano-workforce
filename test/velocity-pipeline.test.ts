@@ -170,3 +170,20 @@ test("mountPipeline: a superseded request's late authorization failure never sto
     mock.timers.reset();
   }
 });
+
+test("issue #1717: shows sample age and collector health for startup, slow, failed and recovery", async () => {
+  const { collectorHtml, formatAge } = await import("../pages/velocity/pipeline.js");
+  assertEquals([formatAge(45000), formatAge(251000)], ["45s", "4m 11s"]);
+  const base = { intervalMs: 60000, startedAt: 0, lastAttemptAt: 0, lastSuccessAt: null, lastDurationMs: null, consecutiveFailures: 0, skippedTicks: 0 };
+  assert(collectorHtml({ ...base, phase: "starting" }, 1000).includes("starting"));
+  assert(collectorHtml({ ...base, phase: "slow", lastDurationMs: 130000, skippedTicks: 2, lastSuccessAt: 0 }, 130000).includes("2 tick(s) skipped"));
+  assert(collectorHtml({ ...base, phase: "failed", consecutiveFailures: 3 }, 1000).includes("3 consecutive failed"));
+  assert(collectorHtml({ ...base, phase: "recovered", lastSuccessAt: 0 }, 5000).includes("recovered"));
+  assertEquals(collectorHtml(null, 0), "");
+  const p = { busy: 1, idle: 0, ready: 0, observed: 0, convergence: 0, review: 0, dependencies: 0, merge_wait: 0, merging: 0, attention: 0, other: 0 };
+  // Age is taken from the sample's own observation: a 251s-old sample stays stale, never relabelled.
+  const stale = pipelineHtml({ latest: p, now: 251000, ageMs: 251000, step: 15, start: 0, end: 4, series: [], collector: { ...base, phase: "failed", consecutiveFailures: 1 } }, 600);
+  assert(stale.includes("Stale sample") && stale.includes("sample age 4m 11s") && stale.includes('data-phase="failed"'));
+  const fresh = pipelineHtml({ latest: p, now: 30000, ageMs: 30000, step: 15, start: 0, end: 4, series: [], collector: { ...base, phase: "healthy", lastSuccessAt: 0 } }, 600);
+  assert(!fresh.includes("Stale sample") && fresh.includes("sample age 30s"));
+});

@@ -1508,6 +1508,24 @@ components:
             merging: {type: integer}
             attention: {type: integer}
             other: {type: integer}
+        ageMs:
+          type: integer
+          nullable: true
+          description: Age of the latest sample (now minus its observation time); null when there is none.
+        collector:
+          type: object
+          nullable: true
+          description: Health of the independent activation collector that writes samples (no error details); null when none runs.
+          required: [phase, intervalMs, startedAt, lastAttemptAt, lastSuccessAt, lastDurationMs, consecutiveFailures, skippedTicks]
+          properties:
+            phase: {type: string, enum: [starting, healthy, slow, failed, recovered, stopped]}
+            intervalMs: {type: integer}
+            startedAt: {type: integer, nullable: true}
+            lastAttemptAt: {type: integer, nullable: true}
+            lastSuccessAt: {type: integer, nullable: true}
+            lastDurationMs: {type: integer, nullable: true}
+            consecutiveFailures: {type: integer}
+            skippedTicks: {type: integer}
         series:
           type: array
           description: Means per observed minute; spare, contended and unclaimed count sampled minutes, not jobs.

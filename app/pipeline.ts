@@ -106,5 +106,8 @@ export function pipelineSummary(db: SqliteDb, since: CapacityRange, now: number)
  FROM pipeline_samples WHERE minute BETWEEN ? AND ? GROUP BY 1 ORDER BY 1`,
     [start, end],
   );
-  return { since, now, start, end, step, latest: latest ?? null, series };
+  // Issue #1717: the sample's age is derived from its own observation time — an old sample is never
+  // relabelled as fresh.
+  const ageMs = latest ? Math.max(0, now - latest.observed) : null;
+  return { since, now, start, end, step, latest: latest ?? null, ageMs, series };
 }
