@@ -24,7 +24,7 @@
 // segments below `minSample` runs are flagged `insufficient` and their comparison is withheld.
 import type { SqliteDb } from "@nanobpm/urban";
 import { ACTIVATION_GUIDANCE_VERSION } from "./computeActivationGuidance.ts";
-import { Acc, AttributionIndex, type ComputeCoverage, type ComputeRange, computeStage, loadGroups, RANGE_MS } from "./computeAttribution.ts";
+import { Acc, AttributionIndex, type ComputeCoverage, type ComputeRange, computeStage, loadGroups, RANGE_MS, type UsageGroup } from "./computeAttribution.ts";
 import { type ComputeCollection, computeCollection } from "./computeUsage.ts";
 
 export const EVALUATION_VERSION = 1;
@@ -133,6 +133,24 @@ function median(xs: number[]): number | null {
 
 const ratio = (n: number, d: number): number | null => (d > 0 ? n / d : null);
 
+/** The usage groups of executions under any of `keys` (own or root instance), chunked to stay under
+ *  SQLite's bound-parameter limit. A group matching across chunks is de-duplicated by identity. */
+export function loadSelectedGroups(db: SqliteDb, keys: readonly string[]): UsageGroup[] {
+  const out: UsageGroup[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i < keys.length; i += 400) {
+    const chunk = keys.slice(i, i + 400);
+    const ph = chunk.map(() => "?").join(",");
+    for (const g of loadGroups(db, `WHERE process_instance_key IN (${ph}) OR root_process_instance_key IN (${ph})`, [...chunk, ...chunk])) {
+      const id = JSON.stringify(g);
+      if (seen.has(id)) continue;
+      seen.add(id);
+      out.push(g);
+    }
+  }
+  return out;
+}
+
 /** Assign a run from its exposure rows: `baseline` (none), an arm, or an exclusion reason. */
 export function assignArm(rows: readonly Pick<ExposureRow, "cohort" | "guidance_version">[]): EvaluationArm | "other-experiment" | "mixed-assignment" {
   if (!rows.length) return "baseline";
@@ -186,7 +204,14 @@ export function computeEvaluationReport(db: SqliteDb, opts: { since: ComputeRang
   // Attribute every execution to at most one run (each execution counts once).
   const inWindow = new Set(runs.map((r) => r.run_key));
   const perRun = new Map<string, RunAcc>();
-  for (const g of loadGroups(db)) {
+  // Read only the executions of the selected runs and their member PRs (every historical convergence
+  // instance included) — never the whole retained history — and skip the read with no runs selected.
+  const keys = new Set<string>();
+  for (const runKey of inWindow) {
+    for (const k of index.processKeysFor(`delivery-graph:${runKey}`)) keys.add(k);
+    for (const p of memberPrs.get(runKey) ?? []) for (const k of index.processKeysFor(`pr:${p.pr_key}`)) keys.add(k);
+  }
+  for (const g of loadSelectedGroups(db, [...keys])) {
     const d = index.resolve(g);
     if (!d) continue;
     const runKey = d.deliveryId.startsWith("delivery-graph:") ? d.deliveryId.slice("delivery-graph:".length) : d.prKey ? runByPr.get(d.prKey) : undefined;

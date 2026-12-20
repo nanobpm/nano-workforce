@@ -262,3 +262,17 @@ test("a run without member PRs is segmented by its exposure repository", () => {
   const r = computeEvaluationReport(db, { since: "7d", nowMs: NOW, minSample: 1 });
   assertEquals(r.segments.filter((s) => s.dimension === "repo").map((s) => s.key), ["o/r"]);
 });
+
+test("reads command history only for the selected runs, and not at all with no runs selected", () => {
+  const db = computeDb();
+  collected(db);
+  const queries: string[] = [];
+  const all = db.all.bind(db);
+  db.all = <T>(sql: string, params?: unknown[]): T[] => {
+    queries.push(sql);
+    return all<T>(sql, params);
+  };
+  computeEvaluationReport(db, { since: "24h", nowMs: Date.now() });
+  const usageReads = queries.filter((q) => /FROM compute_command_usage/.test(q) && /GROUP BY/.test(q) && !/HAVING/.test(q));
+  assertEquals(usageReads.length, 0);
+});
