@@ -208,6 +208,506 @@ test("collect worker: a closer-look gate on NON-opted-in work stays human-only (
   });
 });
 
+// ── Issue #1637: readiness auto-acknowledge ──────────────────────────────────────────────────────
+
+async function withReadinessApp(
+  probeReady: boolean | "fail-open",
+  fn: (data: DataLayer, completed: { key: string; vars: Record<string, unknown> }[], out: { eligibleCount: number }) => Promise<void>,
+  opts: { optedIn?: boolean; beforeTick?: (data: DataLayer) => Promise<void>; engineExtra?: (data: DataLayer) => Record<string, unknown> } = {},
+): Promise<void> {
+  const { __setReadinessAutoAckDepsForTest } = await import("./worker.ts");
+  const dir = mkdtempSync(join(tmpdir(), "nwf-steward-rd-"));
+  const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
+  const completed: { key: string; vars: Record<string, unknown> }[] = [];
+  __setReadinessAutoAckDepsForTest({
+    readProbe: () => Promise.resolve({ kind: "issue", target: "o/up#7" }),
+    runProbe: () =>
+      Promise.resolve(
+        probeReady === "fail-open"
+          ? { ready: true, failOpen: true, detail: "dependency o/up#7: unreadable (HTTP 404) (fail open)" }
+          : { ready: probeReady, detail: probeReady ? "o/up#7 closed" : "o/up#7 open (not ready)" },
+      ),
+  });
+  try {
+    await seedEscalation(app.db, {
+      userTaskKey: "UT-RD", processKey: "PI-F", optedIn: opts.optedIn ?? true,
+      elementId: "readiness-escalation-pf", formKey: "readiness-escalation",
+    });
+    const engine = {
+      searchProcessInstances: () => Promise.resolve([]),
+      completeUserTask: (key: string, vars: Record<string, unknown>) => {
+        completed.push({ key, vars });
+        return Promise.resolve();
+      },
+      ...opts.engineExtra?.(app.db),
+    };
+    await opts.beforeTick?.(app.db);
+    const job = { jobKey: "J-1", processInstanceKey: "PI-THIS", variables: {} };
+    const out = (await handler(job as never, { data: app.db, engine: engine as never, log: { info: () => {}, warn: () => {}, error: () => {} } } as never)) as {
+      eligibleCount: number;
+    };
+    await fn(app.db, completed, out);
+  } finally {
+    __setReadinessAutoAckDepsForTest(undefined);
+    await app.stop?.();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("collect worker: a readiness escalation whose probe now passes is acknowledged and recorded in one tick", async () => {
+  await withReadinessApp(true, async (data, completed, out) => {
+    assertEquals(completed.length, 1);
+    assertEquals(completed[0].key, "UT-RD");
+    assertEquals(completed[0].vars.resolution, "acknowledge");
+    // Never handed to the agent.
+    assertEquals(out.eligibleCount, 0);
+    const rows = await escalationAutoResolutions(data).find({ user_task_key: "UT-RD" });
+    assertEquals(rows.length, 1);
+    assertEquals(rows[0].outcome, "resolved");
+    assertEquals(rows[0].selected_option, "acknowledge");
+    // The claim-time options snapshot survives finalisation (review r4990850311).
+    assertEquals(rows[0].options != null && rows[0].options.includes("acknowledge"), true);
+  });
+});
+
+test("collect worker: an unreadable dependency (fail-open probe) is never auto-acknowledged (fail closed)", async () => {
+  await withReadinessApp("fail-open", async (data, completed) => {
+    assertEquals(completed.length, 0);
+    assertEquals((await escalationAutoResolutions(data).find({ user_task_key: "UT-RD" })).length, 0);
+  });
+});
+
+test("collect worker: a readiness escalation whose probe still fails is left untouched", async () => {
+  await withReadinessApp(false, async (data, completed, out) => {
+    assertEquals(completed.length, 0);
+    assertEquals(out.eligibleCount, 0);
+    assertEquals((await escalationAutoResolutions(data).find({ user_task_key: "UT-RD" })).length, 0);
+  });
+});
+
+test("collect worker: a readiness escalation on non-opted-in work is never auto-acknowledged", async () => {
+  await withReadinessApp(true, async (_data, completed) => {
+    assertEquals(completed.length, 0);
+  }, { optedIn: false });
+});
+
+test("reconcileReadinessAutoAcks: finalises only on positive engine completion + matching steward attribution; keeps inconclusive claims", async () => {
+  const { reconcileReadinessAutoAcks } = await import("../../app/readinessAutoAck.ts");
+  const { taskCompletions } = await import("../../app/agentCompletion.ts");
+  await withReadinessApp(false, async (data) => {
+    const claim = (key: string) => ({
+      user_task_key: key, escalation_kind: null, element_id: "readiness-escalation-pf", subject_type: null, subject_key: null,
+      subject_url: null, process_instance_key: "PI-F", question: null, options: JSON.stringify(["acknowledge", "abandon"]),
+      outcome: "claimed" as const, submitted_variables: JSON.stringify({ resolution: "acknowledge" }), selected_option: "acknowledge",
+      rationale: "r", evidence: "o/up#7 closed", steward_instance_key: "OLD", agent_job_key: null, worker: "escalation-steward-collect",
+      model: null, created_at: "2026-12-20T00:00:00Z", review_state: "pending" as const, reviewed_by: null, reviewed_at: null,
+      review_note: null, claimed_by: "OLD", claimed_until: "2099-01-01T00:00:00Z",
+    });
+    const ledger = (key: string, actorId = "escalation-steward:OLD") =>
+      taskCompletions(data).insert({
+        user_task_key: key, process_instance_key: "PI-F", element_id: "readiness-escalation-pf", actor_kind: "agent",
+        actor_id: actorId, variables_json: "{}", reversible: 1, auto_applied: 0, source_adjudication_id: null, reverted: 0,
+        reverted_by: null, reverted_note: null, reverted_at: null, created_at: "2026-12-20T00:00:00Z",
+      });
+    // DONE: completed in the engine (even though a stale inbox might still list it) → finalised.
+    // STALE: ledger row but engine reports neither terminal state yet → claim + intent kept.
+    // CANCELED: ledger row written, then the run was canceled → released, never `resolved`.
+    // NOLEDGER: completion never attempted → released.
+    // OTHER: completed by a DIFFERENT steward run → not ours → released.
+    for (const k of ["UT-DONE", "UT-STALE", "UT-CANCELED", "UT-NOLEDGER", "UT-OTHER"]) await escalationAutoResolutions(data).insert(claim(k));
+    await ledger("UT-DONE");
+    await ledger("UT-STALE");
+    await ledger("UT-CANCELED");
+    await ledger("UT-OTHER", "escalation-steward:SOMEONE-ELSE");
+    const engine = {
+      searchUserTasks: (q: { state: string }) =>
+        Promise.resolve(
+          q.state === "COMPLETED" ? [{ userTaskKey: "UT-DONE" }, { userTaskKey: "UT-OTHER" }] : q.state === "CANCELED" ? [{ userTaskKey: "UT-CANCELED" }] : [],
+        ),
+    };
+    assertEquals(await reconcileReadinessAutoAcks(data, engine as never), 1);
+    const outcome = async (k: string) => (await escalationAutoResolutions(data).find({ user_task_key: k })).map((r) => r.outcome);
+    assertEquals(await outcome("UT-DONE"), ["resolved"]);
+    const done = await escalationAutoResolutions(data).find({ user_task_key: "UT-DONE" });
+    assertEquals(done[0].options, JSON.stringify(["acknowledge", "abandon"]));
+    assertEquals(await outcome("UT-STALE"), ["claimed"]);
+    const stale = await escalationAutoResolutions(data).find({ user_task_key: "UT-STALE" });
+    assertEquals(stale[0].submitted_variables, JSON.stringify({ resolution: "acknowledge" }));
+    assertEquals(await outcome("UT-CANCELED"), []);
+    // The canceled task's unapplied steward ledger row is dropped too (review r4991147741).
+    assertEquals((await taskCompletions(data).find({ user_task_key: "UT-CANCELED" })).length, 0);
+    assertEquals(await outcome("UT-NOLEDGER"), []);
+    assertEquals(await outcome("UT-OTHER"), []);
+
+    // An engine read failure is inconclusive: the claim is kept, nothing finalised.
+    const broken = { searchUserTasks: () => Promise.reject(new Error("engine down")) };
+    assertEquals(await reconcileReadinessAutoAcks(data, broken as never), 0);
+    assertEquals(await outcome("UT-STALE"), ["claimed"]);
+  });
+});
+
+test("reconcileReadinessAutoAcks: a crash between the ledger insert and the engine completion re-drives it from the ledger (review r4990971356)", async () => {
+  const { reconcileReadinessAutoAcks } = await import("../../app/readinessAutoAck.ts");
+  const { taskCompletions } = await import("../../app/agentCompletion.ts");
+  await withReadinessApp(false, async (data) => {
+    for (const key of ["UT-OPEN", "UT-REDRIVE-FAILS"]) {
+      await escalationAutoResolutions(data).insert({
+        user_task_key: key, escalation_kind: null, element_id: "readiness-escalation-pf", subject_type: null, subject_key: null,
+        subject_url: null, process_instance_key: "PI-F", question: null, options: null, outcome: "claimed",
+        submitted_variables: JSON.stringify({ resolution: "acknowledge" }), selected_option: "acknowledge", rationale: "r",
+        evidence: "o/up#7 closed", steward_instance_key: "OLD", agent_job_key: null, worker: "escalation-steward-collect", model: null,
+        created_at: "2026-12-20T00:00:00Z", review_state: "pending", reviewed_by: null, reviewed_at: null, review_note: null,
+        claimed_by: "OLD", claimed_until: "2099-01-01T00:00:00Z",
+      });
+      await taskCompletions(data).insert({
+        user_task_key: key, process_instance_key: "PI-F", element_id: "readiness-escalation-pf", actor_kind: "agent",
+        actor_id: "escalation-steward:OLD", variables_json: JSON.stringify({ resolution: "acknowledge" }), reversible: 1, auto_applied: 0,
+        source_adjudication_id: null, reverted: 0, reverted_by: null, reverted_note: null, reverted_at: null, created_at: "2026-12-20T00:00:00Z",
+      });
+    }
+    const redriven: { key: string; vars: Record<string, unknown> }[] = [];
+    const engine = {
+      searchUserTasks: () => Promise.resolve([]),
+      openUserTasks: () =>
+        Promise.resolve([
+          { userTaskKey: "UT-OPEN", elementId: "readiness-escalation-pf", processInstanceKey: "PI-F" },
+          { userTaskKey: "UT-REDRIVE-FAILS", elementId: "readiness-escalation-pf", processInstanceKey: "PI-F" },
+        ]),
+      completeUserTask: (key: string, vars: Record<string, unknown>) => {
+        if (key === "UT-REDRIVE-FAILS") return Promise.reject(new Error("engine busy"));
+        redriven.push({ key, vars });
+        return Promise.resolve();
+      },
+    };
+    assertEquals(await reconcileReadinessAutoAcks(data, engine as never), 1);
+    assertEquals(redriven.map((c) => [c.key, c.vars.resolution]), [["UT-OPEN", "acknowledge"]]);
+    const outcome = async (k: string) => (await escalationAutoResolutions(data).find({ user_task_key: k })).map((r) => r.outcome);
+    assertEquals(await outcome("UT-OPEN"), ["resolved"]);
+    // A failed re-drive is inconclusive: the claim and its intent survive for a later tick.
+    assertEquals(await outcome("UT-REDRIVE-FAILS"), ["claimed"]);
+    // An open-task read failure is inconclusive too.
+    const broken = { searchUserTasks: () => Promise.resolve([]), openUserTasks: () => Promise.reject(new Error("down")) };
+    assertEquals(await reconcileReadinessAutoAcks(data, broken as never), 0);
+    assertEquals(await outcome("UT-REDRIVE-FAILS"), ["claimed"]);
+  });
+});
+
+test("collect worker: an EXPIRED inconclusive readiness claim keeps its intent and is not re-eligible (review r4990935211)", async () => {
+  const { taskCompletions } = await import("../../app/agentCompletion.ts");
+  await withReadinessApp(
+    true,
+    async (data, completed, out) => {
+      // The engine cannot confirm completion (the mock has no searchUserTasks) → inconclusive: the
+      // expired claim must survive the tick's expiry cleanup and block a re-acknowledge.
+      assertEquals(completed.length, 0);
+      assertEquals(out.eligibleCount, 0);
+      const rows = await escalationAutoResolutions(data).find({ user_task_key: "UT-RD" });
+      assertEquals(rows.map((r) => r.outcome), ["claimed"]);
+      assertEquals(rows[0].submitted_variables, JSON.stringify({ resolution: "acknowledge" }));
+    },
+    {
+      beforeTick: async (data) => {
+        await escalationAutoResolutions(data).insert({
+          user_task_key: "UT-RD", escalation_kind: null, element_id: "readiness-escalation-pf", subject_type: null, subject_key: null,
+          subject_url: null, process_instance_key: "PI-F", question: null, options: null, outcome: "claimed",
+          submitted_variables: JSON.stringify({ resolution: "acknowledge" }), selected_option: "acknowledge", rationale: "r",
+          evidence: "o/up#7 closed", steward_instance_key: "OLD", agent_job_key: null, worker: "escalation-steward-collect", model: null,
+          created_at: "2026-12-20T00:00:00Z", review_state: "pending", reviewed_by: null, reviewed_at: null, review_note: null,
+          claimed_by: "OLD", claimed_until: "2000-01-01T00:00:00Z",
+        });
+        await taskCompletions(data).insert({
+          user_task_key: "UT-RD", process_instance_key: "PI-F", element_id: "readiness-escalation-pf", actor_kind: "agent",
+          actor_id: "escalation-steward:OLD", variables_json: "{}", reversible: 1, auto_applied: 0, source_adjudication_id: null,
+          reverted: 0, reverted_by: null, reverted_note: null, reverted_at: null, created_at: "2026-12-20T00:00:00Z",
+        });
+      },
+    },
+  );
+});
+
+test("reconcileReadinessAutoAcks: a human completion after an interrupted steward attempt wins — the steward row is discarded (review r4991017864)", async () => {
+  const { reconcileReadinessAutoAcks } = await import("../../app/readinessAutoAck.ts");
+  const { taskCompletions } = await import("../../app/agentCompletion.ts");
+  await withReadinessApp(false, async (data) => {
+    await escalationAutoResolutions(data).insert({
+      user_task_key: "UT-HUMAN", escalation_kind: null, element_id: "readiness-escalation-pf", subject_type: null, subject_key: null,
+      subject_url: null, process_instance_key: "PI-F", question: null, options: null, outcome: "claimed",
+      submitted_variables: JSON.stringify({ resolution: "acknowledge" }), selected_option: "acknowledge", rationale: "r",
+      evidence: "o/up#7 closed", steward_instance_key: "OLD", agent_job_key: null, worker: "escalation-steward-collect", model: null,
+      created_at: "2026-12-20T00:00:00Z", review_state: "pending", reviewed_by: null, reviewed_at: null, review_note: null,
+      claimed_by: "OLD", claimed_until: "2099-01-01T00:00:00Z",
+    });
+    const base = {
+      user_task_key: "UT-HUMAN", process_instance_key: "PI-F", element_id: "readiness-escalation-pf", reversible: 1, auto_applied: 0,
+      source_adjudication_id: null, reverted: 0, reverted_by: null, reverted_note: null, reverted_at: null, created_at: "2026-12-20T00:00:00Z",
+    };
+    await taskCompletions(data).insert({ ...base, actor_kind: "agent", actor_id: "escalation-steward:OLD", variables_json: JSON.stringify({ resolution: "acknowledge" }) });
+    await taskCompletions(data).insert({ ...base, actor_kind: "human", actor_id: "operator", variables_json: JSON.stringify({ resolution: "abandon" }) });
+    const engine = { searchUserTasks: (q: { state: string }) => Promise.resolve(q.state === "COMPLETED" ? [{ userTaskKey: "UT-HUMAN" }] : []) };
+    assertEquals(await reconcileReadinessAutoAcks(data, engine as never), 0);
+    assertEquals((await escalationAutoResolutions(data).find({ user_task_key: "UT-HUMAN" })).length, 0);
+    const rows = await taskCompletions(data).find({ user_task_key: "UT-HUMAN" });
+    assertEquals(rows.map((r) => r.actor_kind), ["human"]);
+  });
+});
+
+test("reconcileReadinessAutoAcks: a human completion landing DURING the engine read still wins — the ledger is re-read (review r4991061564)", async () => {
+  const { reconcileReadinessAutoAcks } = await import("../../app/readinessAutoAck.ts");
+  const { taskCompletions } = await import("../../app/agentCompletion.ts");
+  await withReadinessApp(false, async (data) => {
+    await escalationAutoResolutions(data).insert({
+      user_task_key: "UT-RACE", escalation_kind: null, element_id: "readiness-escalation-pf", subject_type: null, subject_key: null,
+      subject_url: null, process_instance_key: "PI-F", question: null, options: null, outcome: "claimed",
+      submitted_variables: JSON.stringify({ resolution: "acknowledge" }), selected_option: "acknowledge", rationale: "r",
+      evidence: "o/up#7 closed", steward_instance_key: "OLD", agent_job_key: null, worker: "escalation-steward-collect", model: null,
+      created_at: "2026-12-20T00:00:00Z", review_state: "pending", reviewed_by: null, reviewed_at: null, review_note: null,
+      claimed_by: "OLD", claimed_until: "2099-01-01T00:00:00Z",
+    });
+    const base = {
+      user_task_key: "UT-RACE", process_instance_key: "PI-F", element_id: "readiness-escalation-pf", reversible: 1, auto_applied: 0,
+      source_adjudication_id: null, reverted: 0, reverted_by: null, reverted_note: null, reverted_at: null, created_at: "2026-12-20T00:00:00Z",
+    };
+    await taskCompletions(data).insert({ ...base, actor_kind: "agent", actor_id: "escalation-steward:OLD", variables_json: JSON.stringify({ resolution: "acknowledge" }) });
+    let raced = false;
+    const engine = {
+      searchUserTasks: async (q: { state: string }) => {
+        if (!raced) {
+          raced = true;
+          await taskCompletions(data).insert({ ...base, actor_kind: "human", actor_id: "operator", variables_json: JSON.stringify({ resolution: "abandon" }) });
+        }
+        return q.state === "COMPLETED" ? [{ userTaskKey: "UT-RACE" }] : [];
+      },
+    };
+    assertEquals(await reconcileReadinessAutoAcks(data, engine as never), 0);
+    assertEquals((await escalationAutoResolutions(data).find({ user_task_key: "UT-RACE" })).length, 0);
+    const rows = await taskCompletions(data).find({ user_task_key: "UT-RACE" });
+    assertEquals(rows.map((r) => r.actor_kind), ["human"]);
+  });
+});
+
+test("collect worker: an ambiguous completion failure keeps the attribution row and the claim; the next reconcile finalises it (review r4991017893)", async () => {
+  const { autoAcknowledgeClearedReadiness, reconcileReadinessAutoAcks } = await import("../../app/readinessAutoAck.ts");
+  const { taskCompletions } = await import("../../app/agentCompletion.ts");
+  await withReadinessApp(false, async (data) => {
+    const [row] = await data.open().query<UserTaskRowForTest>(`SELECT * FROM "user_tasks" WHERE "user_task_key" = 'UT-RD'`);
+    // The engine APPLIES the completion but the response is lost.
+    const engine = {
+      completeUserTask: () => Promise.reject(new Error("socket hang up")),
+      searchUserTasks: (q: { state: string }) => Promise.resolve(q.state === "COMPLETED" ? [{ userTaskKey: "UT-RD" }] : []),
+    };
+    const out = await autoAcknowledgeClearedReadiness(
+      { data, engine: engine as never, readProbe: () => Promise.resolve({ kind: "issue" }), runProbe: () => Promise.resolve({ ready: true, detail: "closed" }) },
+      [row as never],
+      "NEW",
+    );
+    assertEquals(out[0].outcome, "fenced");
+    assertEquals((await escalationAutoResolutions(data).find({ user_task_key: "UT-RD" })).map((r) => r.outcome), ["claimed"]);
+    const ledger = await taskCompletions(data).find({ user_task_key: "UT-RD" });
+    assertEquals(ledger.map((r) => r.actor_id), ["escalation-steward:NEW"]);
+    assertEquals(await reconcileReadinessAutoAcks(data, engine as never), 1);
+    assertEquals((await escalationAutoResolutions(data).find({ user_task_key: "UT-RD" })).map((r) => r.outcome), ["resolved"]);
+  });
+});
+
+type UserTaskRowForTest = Record<string, unknown>;
+
+test("reconcileReadinessAutoAcks: an operator revert landing DURING the open-task read is honoured — no replay, claim released (review r4991109090)", async () => {
+  const { reconcileReadinessAutoAcks } = await import("../../app/readinessAutoAck.ts");
+  const { taskCompletions } = await import("../../app/agentCompletion.ts");
+  await withReadinessApp(false, async (data) => {
+    await escalationAutoResolutions(data).insert({
+      user_task_key: "UT-REVERTED", escalation_kind: null, element_id: "readiness-escalation-pf", subject_type: null, subject_key: null,
+      subject_url: null, process_instance_key: "PI-F", question: null, options: null, outcome: "claimed",
+      submitted_variables: JSON.stringify({ resolution: "acknowledge" }), selected_option: "acknowledge", rationale: "r",
+      evidence: "o/up#7 closed", steward_instance_key: "OLD", agent_job_key: null, worker: "escalation-steward-collect", model: null,
+      created_at: "2026-12-20T00:00:00Z", review_state: "pending", reviewed_by: null, reviewed_at: null, review_note: null,
+      claimed_by: "OLD", claimed_until: "2099-01-01T00:00:00Z",
+    });
+    await taskCompletions(data).insert({
+      user_task_key: "UT-REVERTED", process_instance_key: "PI-F", element_id: "readiness-escalation-pf", actor_kind: "agent",
+      actor_id: "escalation-steward:OLD", variables_json: JSON.stringify({ resolution: "acknowledge" }), reversible: 1, auto_applied: 0,
+      source_adjudication_id: null, reverted: 0, reverted_by: null, reverted_note: null, reverted_at: null, created_at: "2026-12-20T00:00:00Z",
+    });
+    const replayed: string[] = [];
+    const engine = {
+      searchUserTasks: () => Promise.resolve([]),
+      openUserTasks: async () => {
+        // The operator reverts the steward's pending completion while the engine read is in flight.
+        await data.open().exec(`UPDATE "task_completions" SET "reverted" = 1, "reverted_by" = 'alice', "reverted_at" = ? WHERE "user_task_key" = ?`, [
+          "2026-12-20T00:01:00Z",
+          "UT-REVERTED",
+        ]);
+        return [{ userTaskKey: "UT-REVERTED", elementId: "readiness-escalation-pf", processInstanceKey: "PI-F" }];
+      },
+      completeUserTask: (key: string) => {
+        replayed.push(key);
+        return Promise.resolve();
+      },
+    };
+    assertEquals(await reconcileReadinessAutoAcks(data, engine as never), 0);
+    assertEquals(replayed, []);
+    assertEquals((await escalationAutoResolutions(data).find({ user_task_key: "UT-REVERTED" })).length, 0);
+  });
+});
+
+test("collect worker: a revert during the open-task read is not undone by a fresh acknowledge in the same tick (review r4991147755)", async () => {
+  const { taskCompletions } = await import("../../app/agentCompletion.ts");
+  await withReadinessApp(
+    true,
+    async (data, completed) => {
+      assertEquals(completed.length, 0);
+      assertEquals((await escalationAutoResolutions(data).find({ user_task_key: "UT-RD" })).length, 0);
+      const ledger = await taskCompletions(data).find({ user_task_key: "UT-RD" });
+      assertEquals(ledger.map((r) => r.reverted), [1]);
+    },
+    {
+      beforeTick: async (data) => {
+        await escalationAutoResolutions(data).insert({
+          user_task_key: "UT-RD", escalation_kind: null, element_id: "readiness-escalation-pf", subject_type: null, subject_key: null,
+          subject_url: null, process_instance_key: "PI-F", question: null, options: null, outcome: "claimed",
+          submitted_variables: JSON.stringify({ resolution: "acknowledge" }), selected_option: "acknowledge", rationale: "r",
+          evidence: "o/up#7 closed", steward_instance_key: "OLD", agent_job_key: null, worker: "escalation-steward-collect", model: null,
+          created_at: "2026-12-20T00:00:00Z", review_state: "pending", reviewed_by: null, reviewed_at: null, review_note: null,
+          claimed_by: "OLD", claimed_until: "2099-01-01T00:00:00Z",
+        });
+        await taskCompletions(data).insert({
+          user_task_key: "UT-RD", process_instance_key: "PI-F", element_id: "readiness-escalation-pf", actor_kind: "agent",
+          actor_id: "escalation-steward:OLD", variables_json: JSON.stringify({ resolution: "acknowledge" }), reversible: 1, auto_applied: 0,
+          source_adjudication_id: null, reverted: 0, reverted_by: null, reverted_note: null, reverted_at: null, created_at: "2026-12-20T00:00:00Z",
+        });
+      },
+      engineExtra: (data) => ({
+        searchUserTasks: () => Promise.resolve([]),
+        openUserTasks: async () => {
+          await data.open().exec(`UPDATE "task_completions" SET "reverted" = 1, "reverted_by" = 'alice' WHERE "user_task_key" = 'UT-RD'`);
+          return [{ userTaskKey: "UT-RD", elementId: "readiness-escalation-pf", processInstanceKey: "PI-F" }];
+        },
+      }),
+    },
+  );
+});
+
+/** Wrap `data` so every SQL `DELETE FROM "task_completions"` (the guarded rollback in
+ *  `completeUserTaskAttributed`, issued through `open().exec`) fails; `faults()` counts the injections
+ *  so a test can assert the failure path was really exercised (review r4991262106). */
+function failTaskCompletionDeletes<D extends { open: () => unknown }>(data: D): { data: D; faults: () => number } {
+  let faults = 0;
+  const wrapped = new Proxy(data, {
+    get(target, prop, recv) {
+      const v: unknown = Reflect.get(target, prop, recv);
+      if (prop !== "open" || typeof v !== "function") return typeof v === "function" ? v.bind(target) : v;
+      return (...args: unknown[]) => {
+        const db: unknown = Reflect.apply(v, target, args);
+        if (typeof db !== "object" || db === null) return db;
+        return new Proxy(db, {
+          get(dt, p, r) {
+            const f: unknown = Reflect.get(dt, p, r);
+            if (typeof f !== "function") return f;
+            if (p !== "exec") return f.bind(dt);
+            return (sql: string, ...rest: unknown[]) => {
+              if (/^\s*DELETE FROM "task_completions"/.test(sql)) {
+                faults++;
+                return Promise.reject(new Error("db locked"));
+              }
+              return Reflect.apply(f, dt, [sql, ...rest]);
+            };
+          },
+        });
+      };
+    },
+  });
+  return { data: wrapped, faults: () => faults };
+}
+
+test("autoAcknowledgeClearedReadiness: a failed rollback delete never leaves two attribution rows (review r4991147770)", async () => {
+  const { autoAcknowledgeClearedReadiness } = await import("../../app/readinessAutoAck.ts");
+  const { taskCompletions } = await import("../../app/agentCompletion.ts");
+  await withReadinessApp(false, async (data) => {
+    const [row] = await data.open().query<UserTaskRowForTest>(`SELECT * FROM "user_tasks" WHERE "user_task_key" = 'UT-RD'`);
+    // The rollback DELETE fails, so the attribution row written before the engine call survives.
+    const failingDelete = failTaskCompletionDeletes(data);
+    const engine = { completeUserTask: () => Promise.reject(new Error("socket hang up")) };
+    const out = await autoAcknowledgeClearedReadiness(
+      { data: failingDelete.data, engine: engine as never, readProbe: () => Promise.resolve({ kind: "issue" }), runProbe: () => Promise.resolve({ ready: true, detail: "closed" }) },
+      [row as never],
+      "NEW",
+    );
+    assertEquals(out[0].outcome, "fenced");
+    assertEquals(failingDelete.faults() > 0, true, "the rollback DELETE fault must actually fire");
+    const ledger = await taskCompletions(data).find({ user_task_key: "UT-RD" });
+    assertEquals(ledger.map((r) => r.actor_id), ["escalation-steward:NEW"]);
+  });
+});
+
+test("autoAcknowledgeClearedReadiness: a reverted row surviving a failed rollback is never re-attributed (review r4991179055)", async () => {
+  const { autoAcknowledgeClearedReadiness } = await import("../../app/readinessAutoAck.ts");
+  const { taskCompletions } = await import("../../app/agentCompletion.ts");
+  await withReadinessApp(false, async (data) => {
+    const [row] = await data.open().query<UserTaskRowForTest>(`SELECT * FROM "user_tasks" WHERE "user_task_key" = 'UT-RD'`);
+    // The rollback DELETE fails, so the attribution row written before the engine call survives.
+    const failingDelete = failTaskCompletionDeletes(data);
+    const engine = {
+      completeUserTask: async () => {
+        await data.open().exec(`UPDATE "task_completions" SET "reverted" = 1, "reverted_by" = 'alice' WHERE "user_task_key" = 'UT-RD'`);
+        throw new Error("socket hang up");
+      },
+    };
+    const out = await autoAcknowledgeClearedReadiness(
+      { data: failingDelete.data, engine: engine as never, readProbe: () => Promise.resolve({ kind: "issue" }), runProbe: () => Promise.resolve({ ready: true, detail: "closed" }) },
+      [row as never],
+      "NEW",
+    );
+    assertEquals(out[0].outcome, "fenced");
+    assertEquals(failingDelete.faults() > 0, true, "the rollback DELETE fault must actually fire");
+    const ledger = await taskCompletions(data).find({ user_task_key: "UT-RD" });
+    assertEquals(ledger.map((r) => [r.actor_id, r.reverted]), [["escalation-steward:NEW", 1]]);
+  });
+});
+
+test("autoAcknowledgeClearedReadiness: an operator revert during a SUCCESSFUL engine call is never recorded (review r4991262091)", async () => {
+  const { autoAcknowledgeClearedReadiness } = await import("../../app/readinessAutoAck.ts");
+  const { taskCompletions } = await import("../../app/agentCompletion.ts");
+  await withReadinessApp(false, async (data) => {
+    const [row] = await data.open().query<UserTaskRowForTest>(`SELECT * FROM "user_tasks" WHERE "user_task_key" = 'UT-RD'`);
+    const engine = {
+      completeUserTask: async () => {
+        await data.open().exec(`UPDATE "task_completions" SET "reverted" = 1, "reverted_by" = 'alice' WHERE "user_task_key" = 'UT-RD'`);
+      },
+    };
+    const out = await autoAcknowledgeClearedReadiness(
+      { data, engine: engine as never, readProbe: () => Promise.resolve({ kind: "issue" }), runProbe: () => Promise.resolve({ ready: true, detail: "closed" }) },
+      [row as never],
+      "NEW",
+    );
+    assertEquals(out[0].outcome, "fenced");
+    assertEquals((await escalationAutoResolutions(data).find({ user_task_key: "UT-RD" })).length, 0);
+    const ledger = await taskCompletions(data).find({ user_task_key: "UT-RD" });
+    assertEquals(ledger.map((r) => [r.actor_id, r.reverted]), [["escalation-steward:NEW", 1]]);
+  });
+});
+
+test("autoAcknowledgeClearedReadiness: a successful rollback keeps an operator-reverted row as the veto (review r4991208087)", async () => {
+  const { autoAcknowledgeClearedReadiness } = await import("../../app/readinessAutoAck.ts");
+  const { taskCompletions } = await import("../../app/agentCompletion.ts");
+  await withReadinessApp(false, async (data) => {
+    const [row] = await data.open().query<UserTaskRowForTest>(`SELECT * FROM "user_tasks" WHERE "user_task_key" = 'UT-RD'`);
+    const engine = {
+      completeUserTask: async () => {
+        await data.open().exec(`UPDATE "task_completions" SET "reverted" = 1, "reverted_by" = 'alice' WHERE "user_task_key" = 'UT-RD'`);
+        throw new Error("socket hang up");
+      },
+    };
+    const out = await autoAcknowledgeClearedReadiness(
+      { data, engine: engine as never, readProbe: () => Promise.resolve({ kind: "issue" }), runProbe: () => Promise.resolve({ ready: true, detail: "closed" }) },
+      [row as never],
+      "NEW",
+    );
+    assertEquals(out[0].outcome, "fenced");
+    const ledger = await taskCompletions(data).find({ user_task_key: "UT-RD" });
+    assertEquals(ledger.map((r) => [r.actor_id, r.reverted]), [["escalation-steward:NEW", 1]]);
+  });
+});
+
 for (const elementId of ["wait-merge-answer", "wait-answer", "escalation"]) {
   test(`collect worker: attaches priorAgentResult for a ${elementId} task (issue #1635)`, async () => {
     await withApp(async (data, run) => {

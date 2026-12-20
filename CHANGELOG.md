@@ -1,3 +1,34 @@
+## [0.304.0](https://github.com/nanobpm/nano-workforce/compare/v0.303.0...v0.304.0) (2026-12-20)
+
+### Features
+
+* **insights:** track conflict hot-spot files and file split issues for them ([#1506](https://github.com/nanobpm/nano-workforce/issues/1506)) ([04de6c5](https://github.com/nanobpm/nano-workforce/commit/04de6c55e71ade89d6c95dac7ab2d6f79e987e85)), closes [#1498](https://github.com/nanobpm/nano-workforce/issues/1498)
+* **steward:** auto-acknowledge readiness escalations whose blockers have cleared ([#1642](https://github.com/nanobpm/nano-workforce/issues/1642)) ([231da9b](https://github.com/nanobpm/nano-workforce/commit/231da9b7fd5466c9b960e08dc6f76431f42f1fe6)), closes [#1637](https://github.com/nanobpm/nano-workforce/issues/1637)
+
+### Bug Fixes
+
+* **friction:** resume analysis of sweeps left collected by an analyst timeout ([#1647](https://github.com/nanobpm/nano-workforce/issues/1647)) ([74361e5](https://github.com/nanobpm/nano-workforce/commit/74361e5f96b3441e1f7eceef15b1b0edbe4ed963)), closes [#1623](https://github.com/nanobpm/nano-workforce/issues/1623)
+
+### Documentation
+
+* **contracts:** register the ConflictStrategy policy type ([#1656](https://github.com/nanobpm/nano-workforce/issues/1656)) ([25d3e84](https://github.com/nanobpm/nano-workforce/commit/25d3e84c94f0e6c47c962ab7ac1c6d8a2b02a498)), closes [#1626](https://github.com/nanobpm/nano-workforce/issues/1626) [#1626](https://github.com/nanobpm/nano-workforce/issues/1626)
+
+## [0.303.0](https://github.com/nanobpm/nano-workforce/compare/v0.302.0...v0.303.0) (2026-12-20)
+
+### Features
+
+* **compute:** offer opt-in activation guidance without weakening verification ([#1675](https://github.com/nanobpm/nano-workforce/issues/1675)) ([dbc71ce](https://github.com/nanobpm/nano-workforce/commit/dbc71ce7c54cd5af5e582d66c9b76d75ba85ef9c)), closes [#1562](https://github.com/nanobpm/nano-workforce/issues/1562)
+
+### Bug Fixes
+
+* **github:** retry transient GitHub read failures in every service worker ([#1662](https://github.com/nanobpm/nano-workforce/issues/1662)) ([19b7f45](https://github.com/nanobpm/nano-workforce/commit/19b7f45252b464bc6f8f4393fbf4de1dd3de59c4)), closes [#1633](https://github.com/nanobpm/nano-workforce/issues/1633)
+* mark a superseded run's human-hold round when its escalation is rejected ([#1659](https://github.com/nanobpm/nano-workforce/issues/1659)) ([3f74f0a](https://github.com/nanobpm/nano-workforce/commit/3f74f0a97509eca4489f8ed2a1c10e4666d76ecd)), closes [#1564](https://github.com/nanobpm/nano-workforce/issues/1564)
+* **readiness:** never let an acknowledgement shorten a longer preflight timeout ([#1663](https://github.com/nanobpm/nano-workforce/issues/1663)) ([7ff818a](https://github.com/nanobpm/nano-workforce/commit/7ff818a4e5999ed4be91de7df86c9c9ebd26b06f)), closes [#1393](https://github.com/nanobpm/nano-workforce/issues/1393)
+
+### Performance Improvements
+
+* **feature:** refuse in-flight starts without queueing on the repo lock ([#1672](https://github.com/nanobpm/nano-workforce/issues/1672)) ([e8c21a5](https://github.com/nanobpm/nano-workforce/commit/e8c21a5724ee01cc924b6f106ba548ee890dc3c0)), closes [#1666](https://github.com/nanobpm/nano-workforce/issues/1666)
+
 ## [0.302.0](https://github.com/nanobpm/nano-workforce/compare/v0.301.0...v0.302.0) (2026-12-20)
 
 ### Features

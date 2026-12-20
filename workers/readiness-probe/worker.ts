@@ -218,6 +218,25 @@ function resolveProbeExec(): ProbeExec {
   return probeExecOverride ?? withDependencyStates(defaultProbeExec(), sharedDependencyStates());
 }
 
+/** The executor for a one-shot proof-of-readiness attempt (the steward's auto-acknowledge): it never
+ *  consults the shared dependency cache, whose `closed` entries never expire — a closure cached by
+ *  another probe must not prove an issue that has since REOPENED is done (review r4991061591). Without
+ *  `readDependencyState` the executor reads each dependency fresh from GitHub. */
+export function proofProbeExec(override: ProbeExec | undefined = probeExecOverride, base: () => ProbeExec = defaultProbeExec): ProbeExec {
+  return override ?? base();
+}
+
+/** Run ONE attempt of a raw (job-variable shaped) probe exactly as this worker would, for a caller
+ *  outside the probe loop — the steward's readiness auto-acknowledge (issue #1637). A skipped producer
+ *  counts as ready; an unresolved target as not ready. */
+export async function probeRawOnce(rawProbe: unknown, data: Parameters<typeof getLineage>[0]): Promise<ProbeResult> {
+  const skipped = skippedTargetDetail(rawProbe);
+  if (skipped !== null) return { ready: true, detail: skipped };
+  const unresolved = unresolvedTargetDetail(rawProbe);
+  if (unresolved !== null) return { ready: false, detail: unresolved };
+  return probeOnce(parseProbe(rawProbe), withLineage(proofProbeExec(), data), process.env);
+}
+
 /** Give the executor the batched `blockedOn` dependency read (issue #1509). An executor that already
  * supplies one (a test seam) keeps it. */
 export function withDependencyStates(exec: ProbeExec, batcher: DependencyStateBatcher): ProbeExec {
