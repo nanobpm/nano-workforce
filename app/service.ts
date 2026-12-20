@@ -10,7 +10,7 @@
 
 import { randomUUID } from "node:crypto";
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
-import { pollAgentActivations, pollIncidents, pollJobActivation } from "./activationPasses.ts";
+import { pollIncidents, pollJobActivation } from "./activationPasses.ts";
 import { AGENT_SLA_TIMEOUT } from "./agentSla.ts";
 import { defaultFollowUpStarter, pollAutoAcceptFollowUps } from "./autoAccept.ts";
 import { claimIssueSettle, ISSUE_DELIVERY_SETTLE_PROCESS_ID, installIssueSettle, listUnsettledMergedRuns, pollDeliveredIssueSettle, SETTLE_SCOPE_REPOS_VAR, settleScopeRepos } from "./deliveredIssue.ts";
@@ -345,7 +345,6 @@ async function pollOncePass(
     if (plan.waveGates) await pollWaveGatesImpl(data, engine, token, base, headers);
     await pollCapabilityGatesImpl(data, engine, base, headers);
     await pollJobActivation(data, engineRest);
-    await pollAgentActivations(data, engineRest);
     await pollIncidents(data, engineRest, plan.incidentFinisher);
   }
 }

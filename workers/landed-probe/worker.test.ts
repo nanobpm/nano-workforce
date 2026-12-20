@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import type { PrState } from "../../app/github.ts";
 import type { IssueComment } from "../../app/issuePrLink.ts";
+import { MERGE_GROUP_PENDING } from "../../app/mergeGroupSkew.ts";
 import { NO_ENTRY_EVICTED_OUTCOME } from "../../app/mergeStage.ts";
 import { probeLanded as probe, recoveryBudget } from "./worker.ts";
 
@@ -221,4 +222,10 @@ test("a redelivery whose queue membership reads indeterminate replays its record
   assertEquals((await probe("a/b", 1, "", unknown, noComments, 0, async () => null, fresh)).landedVerdict, "waiting");
   // Terminal overrides win over the replay.
   assertEquals((await probe("a/b", 1, "", fake({ ...base, mergeQueueEntry: null, merged: true }), noComments, 0, async () => null, budget)).landedVerdict, "landed");
+});
+
+test("landed-probe: a still-running merge group defers the re-arm instead of evicting (#1433 review)", async () => {
+  const dropped = { ...base, mergeQueueEntry: false };
+  const pending = async () => MERGE_GROUP_PENDING;
+  assertEquals((await probe("a/b", 1, "", fake(dropped), noComments, 0, pending)).landedVerdict, "queued");
 });

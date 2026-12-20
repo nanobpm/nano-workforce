@@ -21,6 +21,7 @@
 // reply that landed mid-loop, or a superseded job, never closes a live objection.
 
 import { fetchReviewThreadById, fetchReviewThreads, type ReviewThread, resolveReviewThread } from "./github.ts";
+import { classifyGithubError } from "./githubTransient.ts";
 import { hasAgentAttributionLine, isTrustedAuthor, markdownProseLines } from "./operatorFeedback.ts";
 
 /** The explicit closing-disposition marker (a line of its own in the agent's final reply). */
@@ -84,8 +85,10 @@ export async function resolveConvergedThreads(
       if (!before || now.id !== id || !hasRecordedDisposition(now) || now.bodies.length !== before.bodies.length) continue;
     }
     // Ownership is re-checked AFTER the (awaited) re-read, immediately before the mutation.
-    if (guards.guard && !(await guards.guard().catch(() => false))) break;
-    if ((await resolve(id).catch(() => false)) === true) done.add(id);
+    // A TRANSIENT failure (network, timeout, 5xx, rate limit) propagates so the caller re-polls instead
+    // of treating the blip as a definitive "not resolved" (issue #1661); a definitive one fails closed.
+    if (guards.guard && !(await guards.guard().catch(definitively(false)))) break;
+    if ((await resolve(id).catch(definitively(false))) === true) done.add(id);
   }
   if (guards.rereadAll && (done.size > 0 || snapshotChanged)) {
     // Final verification read. Unavailable → fail closed: retain the ORIGINAL blocking state (a
@@ -98,6 +101,29 @@ export async function resolveConvergedThreads(
     threads: current.map((t) => (t.id && done.has(t.id) ? { ...t, isResolved: true } : t)),
     resolved: done.size,
   };
+}
+
+/** A catch handler that rethrows a TRANSIENT GitHub failure and maps a definitive one to `value`. */
+function definitively<T>(value: T): (err: unknown) => T {
+  return (err) => {
+    if (classifyGithubError(err).transient) throw err;
+    return value;
+  };
+}
+
+/** What the merge stage does with a `review-threads` verdict after trying to resolve dispositioned
+ * threads (issue #1661): `repoll` when no unresolved thread remains OR the attempt hit a TRANSIENT
+ * GitHub failure (the next poll retries — never spend a review round on a blip); `handoff` back to
+ * convergence when threads remain, the state is unreadable, or the failure is definitive. */
+export async function threadHealRoute(
+  heal: () => Promise<{ resolved: number; remaining: number } | null>,
+): Promise<"repoll" | "handoff"> {
+  try {
+    const healed = await heal();
+    return healed !== null && healed.remaining === 0 ? "repoll" : "handoff";
+  } catch (err) {
+    return classifyGithubError(err).transient ? "repoll" : "handoff";
+  }
 }
 
 /** Live: read a PR's threads, resolve the dispositioned ones (each re-validated against a fresh read

@@ -55,6 +55,7 @@ test("sample PR stages separately from ready jobs; count slots once; missing min
     attention: 2,
     other: 0,
   });
+  assertEquals(p.ageMs, 1, "age derives from the sample's own observation time");
   sample(now + 60000, false, true);
   sample(now + 120000, true, true);
   const [hour] = pipelineSummary(db, "7d", now + 3600000).series;
@@ -67,7 +68,7 @@ test("read-only pipeline handler: empty history and invalid range", async () => 
   const db = fixture();
   const app = { data: { source: () => ({ db }) } } as unknown as AppApi;
   const read = (since: string) => handler({ req: { headers: new Headers() }, query: { since } } as never, app);
-  const res = await read("30d") as { status: number; body: { latest: unknown; series: unknown[] } };
-  assertEquals([res.status, res.body.latest, res.body.series], [200, null, []]);
+  const res = await read("30d") as { status: number; body: { latest: unknown; series: unknown[]; ageMs: unknown; collector: unknown } };
+  assertEquals([res.status, res.body.latest, res.body.series, res.body.ageMs, res.body.collector], [200, null, [], null, null]);
   assertEquals((await read("junk") as { status: number }).status, 400);
 });

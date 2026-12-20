@@ -25,7 +25,7 @@ import { FeatureStartRefusedError, precheckFeatureRefusal, type StartFeatureResu
 import { ContradictoryFeatureFlagsError, type FeatureFlags, resolveFeatureFlags } from "../app/featureFlags.ts";
 import { blockedOnWithIssueDependencies, type FeatureReadiness, InvalidProbeTimeoutError, parseFeatureReadiness } from "../app/featureReadiness.ts";
 import { clearFollowUpPolicy, parseFollowUpPolicy, setFollowUpPolicy } from "../app/followUps.ts";
-import { BaseBranchMustExistError, fetchDefaultBranch } from "../app/github.ts";
+import { BaseBranchMustExistError, fetchDefaultBranch, fetchIssueMeta } from "../app/github.ts";
 import {
   admitPlan,
   DefaultBaseNotConfirmedError,
@@ -34,6 +34,7 @@ import {
   parseIssue,
   SharedBaseError,
 } from "../app/plan.ts";
+import { newStartTimings, startTimingFields, timePhase } from "../app/startTimings.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
 
 export default defineOperation("startFeature", async ({ body }, app) => {
@@ -69,17 +70,24 @@ export default defineOperation("startFeature", async ({ body }, app) => {
   // `fetchDefaultBranch` THROWS on any GitHub error (a non-ok fetch for an unknown/private repo, a
   // GitHub outage, or a gh/JSON.parse failure on the gh path). Catch → null so the failure degrades
   // into admitPlan's MissingBaseBranchError → the 400 below, instead of escaping as an unhandled 500.
-  let resolvedDefault: string | null = null;
-  if (omittedBase) {
-    try {
-      resolvedDefault = await fetchDefaultBranch(parsed.repo, token);
-    } catch (err) {
-      app.log.warn("start-feature: default branch lookup failed — treating as unresolvable", {
-        repo: parsed.repo,
-        message: err instanceof Error ? err.message : String(err),
-      });
-    }
-  }
+  // Issue #1723: every read-only GitHub read of the start runs HERE, before any lock, in parallel —
+  // the default-branch lookup and ONE issue read (title + body + labels) that replaces the three
+  // separate reads (body for declared dependencies, labels + title under the per-repo lock).
+  const timings = newStartTimings();
+  const [resolvedDefault, issueMeta] = await timePhase(timings, "githubReads", () =>
+    Promise.all([
+      omittedBase
+        ? fetchDefaultBranch(parsed.repo, token).catch((err: unknown) => {
+            app.log.warn("start-feature: default branch lookup failed — treating as unresolvable", {
+              repo: parsed.repo,
+              message: err instanceof Error ? err.message : String(err),
+            });
+            return null;
+          })
+        : Promise.resolve(null),
+      fetchIssueMeta(parsed.repo, parsed.number, token),
+    ]),
+  );
   const rawBase = omittedBase ? resolvedDefault : explicitBase;
   const confirmDefaultBase = omittedBase || ("confirmDefaultBase" in body && body.confirmDefaultBase === true);
   let normalizedBase: string;
@@ -88,10 +96,14 @@ export default defineOperation("startFeature", async ({ body }, app) => {
     // own plan to exclude from the shared-base guard (rule 4). Passing `parsed.planKey` here would
     // exclude an ACTIVE EPIC sharing the same `owner/repo#N` key, silently bypassing shared-base
     // protection. Feature-run idempotency is enforced separately by `startFeature` on `feature_runs`.
-    normalizedBase = await admitPlan(app.data, parsed.repo, rawBase, token, {
-      allowSharedBase,
-      confirmDefaultBase,
-    });
+    // admitPlan's canonical branch reads (base-branch head, cold default-branch lookup) are GitHub
+    // reads too — attribute them so a slow base check is not hidden in totalMs (issue #1723 review).
+    normalizedBase = await timePhase(timings, "githubReads", () =>
+      admitPlan(app.data, parsed.repo, rawBase, token, {
+        allowSharedBase,
+        confirmDefaultBase,
+      }),
+    );
   } catch (err) {
     if (err instanceof MissingBaseBranchError) {
       app.log.warn("start-feature rejected: missing base branch");
@@ -211,7 +223,8 @@ export default defineOperation("startFeature", async ({ body }, app) => {
   const blockedOn = await blockedOnWithIssueDependencies(
     "blockedOn" in body ? body.blockedOn : undefined,
     parsed,
-    process.env.GITHUB_TOKEN ?? "",
+    token,
+    async () => issueMeta?.body ?? null,
   );
   let readiness: FeatureReadiness;
   try {
@@ -297,7 +310,10 @@ export default defineOperation("startFeature", async ({ body }, app) => {
     autoAccept.value === undefined && followUps === undefined
       ? await precheckFeatureRefusal(app.data, parsed, autoResolveEscalations)
       : null;
+  const policyQueuedAt = Date.now();
   result = lockFree ?? await withKeyLock(autoAcceptPolicyLockKey(parsed.planKey), async () => {
+  // The policy lock's queue-to-acquisition time is lock contention too (issue #1723 review).
+  timings.phases.lockWait = (timings.phases.lockWait ?? 0) + (Date.now() - policyQueuedAt);
   const { result: r } = await admitWithAutoAcceptPolicyHeld(
     app.data,
     parsed.planKey,
@@ -316,6 +332,9 @@ export default defineOperation("startFeature", async ({ body }, app) => {
     autoResolveEscalations,
     agentSlaTimeout,
     exclusive,
+    // A failed/timed-out metadata read still passes an EMPTY prefetch (title/SLA defaults) so the
+    // in-lock path never re-reads GitHub while holding the repo mutex (issue #1723 review).
+    { prefetched: issueMeta ? { title: issueMeta.title, labels: issueMeta.labels } : { title: null, labels: [] }, timings },
   ),
     (r) => r.outcome === "started",
   );
@@ -345,6 +364,8 @@ export default defineOperation("startFeature", async ({ body }, app) => {
     blockedOn: Array.isArray(blockedOn) ? blockedOn : null,
     outcome: result.outcome,
     alreadyRunning: result.alreadyRunning,
+    // Per-phase start latency (issue #1723): ONE line per start carries every phase timing.
+    ...startTimingFields(timings),
   });
   // Discriminated intake outcome (issue #704): a `noop-terminal` means the engine accepted the start
   // but returned no instance key, so NOTHING was dispatched. That is not a success — surface it as a

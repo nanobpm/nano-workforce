@@ -341,6 +341,52 @@ components:
               type: string
               nullable: true
               description: The incident's creationTime (ISO).
+    ParkedFollowUp:
+      type: object
+      additionalProperties: false
+      description: >-
+        A follow-up parked behind an unmerged parent PR (issue 1384), oldest first. It resumes
+        automatically when its parent merges, and escalates once if the parent closes unmerged.
+      required: [kind, subjectKey, waitsOnPr, processInstanceKey, runKey, since, repo, status, updatedAt, openEscalation]
+      properties:
+        kind:
+          type: string
+          enum: [parked]
+        subjectKey:
+          type: string
+          description: The parked feature run or epic slice subject (owner/repo#N or a plan key).
+        waitsOnPr:
+          type: string
+          description: The unmerged parent PR (owner/repo#N) it waits on.
+        processInstanceKey:
+          type: string
+          nullable: true
+          description: >-
+            The prerequisite-wait helper instance parked on the parent (lifecycle tracking only;
+            cancelling it does not release the owning run).
+        runKey:
+          type: string
+          nullable: true
+          description: >-
+            The owning run's root process-instance key — cancel THIS to cancel the parked run.
+            Null when the engine did not report the helper's root.
+        since:
+          type: string
+          description: When it parked (ISO-8601).
+        repo:
+          type: string
+          nullable: true
+          description: The subject's repository (owner/repo); null when it cannot be derived from subjectKey.
+        status:
+          type: string
+          enum: [parked]
+        updatedAt:
+          type: string
+          description: Same as `since`.
+        openEscalation:
+          type: object
+          nullable: true
+          description: Always null for a parked follow-up.
     ActivePrList:
       type: object
       required:
@@ -350,12 +396,13 @@ components:
       properties:
         items:
           type: array
-          description: "The list items — the Camunda list shape (#972): ONE list over both kinds, discriminated by `kind`."
+          description: "The list items — the Camunda list shape (#972): ONE list over every kind, discriminated by `kind`."
           items:
             oneOf:
               - $ref: "#/components/schemas/ActivePr"
               - $ref: "#/components/schemas/ActiveDelivery"
-            description: "One row per in-flight PR (`kind: pr`) then per in-flight delivery-graph run (`kind: delivery`)."
+              - $ref: "#/components/schemas/ParkedFollowUp"
+            description: "One row per in-flight PR (`kind: pr`), then per in-flight delivery-graph run (`kind: delivery`), then per follow-up parked behind an unmerged parent PR (`kind: parked`)."
         page:
           $ref: "#/components/schemas/ListPage"
         version:
@@ -1522,6 +1569,24 @@ components:
             merging: {type: integer}
             attention: {type: integer}
             other: {type: integer}
+        ageMs:
+          type: integer
+          nullable: true
+          description: Age of the latest sample (now minus its observation time); null when there is none.
+        collector:
+          type: object
+          nullable: true
+          description: Health of the independent activation collector that writes samples (no error details); null when none runs.
+          required: [phase, intervalMs, startedAt, lastAttemptAt, lastSuccessAt, lastDurationMs, consecutiveFailures, skippedTicks]
+          properties:
+            phase: {type: string, enum: [starting, healthy, slow, failed, recovered, stopped]}
+            intervalMs: {type: integer}
+            startedAt: {type: integer, nullable: true}
+            lastAttemptAt: {type: integer, nullable: true}
+            lastSuccessAt: {type: integer, nullable: true}
+            lastDurationMs: {type: integer, nullable: true}
+            consecutiveFailures: {type: integer}
+            skippedTicks: {type: integer}
         series:
           type: array
           description: Means per observed minute; spare, contended and unclaimed count sampled minutes, not jobs.
@@ -1733,7 +1798,7 @@ components:
         from: { type: string }
         to: { type: string }
         filters: { type: object, additionalProperties: { type: string } }
-        by: { type: string, enum: [command, kind, scope, repo, model, agent, worker, stage, status] }
+        by: { type: string, enum: [command, kind, scope, repo, model, agent, worker, stage, status, repoSource] }
         groups: { type: array, items: { $ref: "#/components/schemas/ComputeGroup" } }
         collection: { $ref: "#/components/schemas/ComputeCollection" }
     ComputeGuidanceGroup:
@@ -1793,6 +1858,27 @@ components:
         suppressed: { type: string, nullable: true, enum: [collection-never-ran, collection-incomplete, collection-lagging, stale, no-observations, sparse, incomparable, null] }
         groups: { type: array, items: { $ref: "#/components/schemas/ComputeGuidanceGroup" } }
         comparisons: { type: array, items: { $ref: "#/components/schemas/ComputeGuidanceComparison" } }
+        caveat: { type: string }
+        collection: { $ref: "#/components/schemas/ComputeCollection" }
+    ComputeEvaluation:
+      type: object
+      description: Guidance cohort evaluation (issue 1563). Arms are baseline (guidance disabled), control and advisory, grouped by assignment. Unknown is null, never zero; comparisons with baseline are observational (causal is always false).
+      required: [version, since, window, minSample, population, arms, comparisons, segments, model, caveat, collection]
+      properties:
+        version: { type: integer }
+        since: { type: string }
+        window:
+          type: object
+          required: [from, to]
+          properties:
+            from: { type: string }
+            to: { type: string }
+        minSample: { type: integer }
+        population: { type: object, additionalProperties: true }
+        arms: { type: array, items: { type: object, additionalProperties: true } }
+        comparisons: { type: array, items: { type: object, additionalProperties: true } }
+        segments: { type: array, items: { type: object, additionalProperties: true } }
+        model: { type: object, additionalProperties: true }
         caveat: { type: string }
         collection: { $ref: "#/components/schemas/ComputeCollection" }
     GithubAgentCallBatch:
@@ -5648,6 +5734,351 @@ components:
             64. The compiler's node ceiling is enforced SEPARATELY by a node-budget guard (interleaved
             gates each add nodes, so a fully-gated 64-issue sequence can exceed the ceiling and is
             rejected there) — `maxItems: 64` bounds the entry count, not the generated node count.
+    DeliveryIssueIntent:
+      description: >-
+        An issue-dependency delivery INTENT (epic nano-workforce#1576) — an explicit DAG of issues in ONE
+        repository. Each `issues[]` entry is a bare positive issue number or `{ issue, id?, after? }`:
+        `id` is an optional unique symbolic alias (starting with a letter); `after` lists the issues
+        (by NUMBER) or aliases (by STRING) whose implementation PRs must ALL have merged before this
+        issue starts. Array order implies no dependency; an entry without `after` is an independent
+        root. Unknown fields, duplicates, unknown/ambiguous references, self-edges and cycles are
+        rejected with stable codes.
+      type: object
+      additionalProperties: false
+      example:
+        name: Diamond
+        repository: nanobpm/nano-workforce
+        baseBranch: main
+        issues:
+          - 1
+          - issue: 2
+            id: api
+            after: [1]
+          - issue: 3
+            after: [1]
+          - issue: 4
+            after: [api, 3]
+      required:
+        - name
+        - repository
+        - baseBranch
+        - issues
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 200
+          description: A human-readable name for the delivery graph (also its staged-proposal logical key).
+        repository:
+          type: string
+          minLength: 3
+          maxLength: 255
+          description: The ONE `owner/repo` every issue in the intent belongs to.
+        baseBranch:
+          type: string
+          minLength: 1
+          maxLength: 255
+          description: The branch every issue's PR lands on.
+        issues:
+          type: array
+          minItems: 1
+          maxItems: 64
+          description: The issues to deliver — at least one; at most 64.
+          items:
+            oneOf:
+              - type: integer
+                minimum: 1
+                description: A bare issue number — an independent root.
+              - type: object
+                additionalProperties: false
+                required: [issue]
+                properties:
+                  issue:
+                    type: integer
+                    minimum: 1
+                    description: The issue number (the canonical identity).
+                  id:
+                    type: string
+                    minLength: 1
+                    maxLength: 64
+                    description: OPTIONAL unique symbolic alias, starting with a letter.
+                  after:
+                    type: array
+                    maxItems: 32
+                    description: Predecessors — issue NUMBERS or alias STRINGS; ALL their implementation PRs must have merged first.
+                    items:
+                      oneOf:
+                        - type: integer
+                          minimum: 1
+                        - type: string
+                          minLength: 1
+                          maxLength: 64
+    DeliveryIntentPlan:
+      description: >-
+        The compact, agent-readable plan of a valid intent (issue #1580) — name, counts, roots, leaves,
+        per-issue predecessors, logical depth groups, the longest dependency chain, approval-relevant
+        side effects and the content `digest` staging would use. Every list is bounded
+        (`{ items, total, truncated }`). No XML and no expanded graph.
+      type: object
+      additionalProperties: true
+      required: [ok, name, repository, baseBranch, digest, counts, roots, leaves, issues, depthGroups, longestChain, sideEffects]
+      properties:
+        ok:
+          type: boolean
+          description: Always `true` for a plan.
+        name:
+          type: string
+          description: The intent name.
+        repository:
+          type: string
+          description: The intent repository.
+        baseBranch:
+          type: string
+          description: The intent base branch.
+        digest:
+          type: string
+          description: The compiled graph's content digest (the staged-proposal identity).
+        counts:
+          type: object
+          additionalProperties: false
+          required: [issues, dependencies, roots, leaves, depthGroups, longestChain, nodes, sideEffects, humanNodes]
+          description: Issue, dependency, root, leaf, depth-group, chain, node, side-effect and human-node counts.
+          properties:
+            issues:
+              type: integer
+            dependencies:
+              type: integer
+            roots:
+              type: integer
+            leaves:
+              type: integer
+            depthGroups:
+              type: integer
+            longestChain:
+              type: integer
+            nodes:
+              type: integer
+            sideEffects:
+              type: integer
+            humanNodes:
+              type: integer
+        roots:
+          $ref: "#/components/schemas/DeliveryIntentBoundedIssueNumbers"
+        leaves:
+          $ref: "#/components/schemas/DeliveryIntentBoundedIssueNumbers"
+        issues:
+          description: Per-issue entries (bounded).
+          type: object
+          additionalProperties: false
+          required: [items, total, truncated]
+          properties:
+            items:
+              type: array
+              items:
+                $ref: "#/components/schemas/DeliveryIntentPlanIssue"
+            total:
+              type: integer
+            truncated:
+              type: boolean
+        depthGroups:
+          description: Issues grouped by logical depth (group i = depth i), each a bounded list (bounded).
+          type: object
+          additionalProperties: false
+          required: [items, total, truncated]
+          properties:
+            items:
+              type: array
+              items:
+                $ref: "#/components/schemas/DeliveryIntentBoundedIssueNumbers"
+            total:
+              type: integer
+            truncated:
+              type: boolean
+        longestChain:
+          $ref: "#/components/schemas/DeliveryIntentBoundedIssueNumbers"
+        sideEffects:
+          type: object
+          additionalProperties: false
+          required: [total, byKind, summary, effects]
+          description: The approval-relevant side effects of the generated graph.
+          properties:
+            total:
+              type: integer
+            byKind:
+              type: object
+              additionalProperties: false
+              required: [agent, connector]
+              properties:
+                agent:
+                  type: integer
+                connector:
+                  type: integer
+            summary:
+              type: object
+              additionalProperties: false
+              required: [items, total, truncated]
+              properties:
+                items:
+                  type: array
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required: [kind, description, count]
+                    properties:
+                      kind:
+                        type: string
+                      description:
+                        type: string
+                      count:
+                        type: integer
+                total:
+                  type: integer
+                truncated:
+                  type: boolean
+            effects:
+              type: object
+              additionalProperties: false
+              required: [items, total, truncated]
+              properties:
+                items:
+                  type: array
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required: [issue, nodeId, kind, description]
+                    properties:
+                      issue:
+                        type: [integer, "null"]
+                      nodeId:
+                        type: string
+                      kind:
+                        type: string
+                      description:
+                        type: string
+                total:
+                  type: integer
+                truncated:
+                  type: boolean
+    DeliveryIntentBoundedIssueNumbers:
+      description: A bounded list of issue numbers (`{ items, total, truncated }`).
+      type: object
+      additionalProperties: false
+      required: [items, total, truncated]
+      properties:
+        items:
+          type: array
+          items:
+            type: integer
+        total:
+          type: integer
+        truncated:
+          type: boolean
+    DeliveryIntentPlanIssue:
+      description: One issue in the compact plan.
+      type: object
+      additionalProperties: false
+      required: [issue, ref, alias, path, after, depth]
+      properties:
+        issue:
+          type: integer
+        ref:
+          type: string
+        alias:
+          type: [string, "null"]
+        path:
+          type: string
+          description: The intent input path of this issue entry.
+        after:
+          $ref: "#/components/schemas/DeliveryIntentBoundedIssueNumbers"
+        depth:
+          type: integer
+    DeliveryIntentDiagnostic:
+      description: One stable-coded intent diagnostic.
+      type: object
+      additionalProperties: false
+      required: [code, path, message, hint]
+      properties:
+        code:
+          type: string
+          description: Stable diagnostic code.
+        path:
+          type: string
+          description: The intent input path the diagnostic refers to.
+        issue:
+          type: integer
+          description: The issue number, when known.
+        message:
+          type: string
+        hint:
+          type: string
+          description: What to change in the input to fix it.
+        graphPath:
+          type: string
+          description: For a compiler rejection, the generated-graph path.
+        graphCode:
+          type: string
+          description: For a compiler rejection, the underlying generated-graph code.
+    DeliveryIntentRejected:
+      description: >-
+        A rejected issue-dependency intent. `errors` is a bounded list (`{ items, total, truncated }`)
+        of diagnostics, each carrying a stable `code`, the intent input `path`, the `issue` when known, a
+        `message` and a correction `hint` (plus the underlying generated-graph `graphPath`/`graphCode`
+        for a compiler rejection). Nothing was persisted.
+      type: object
+      additionalProperties: false
+      required: [error, errors]
+      properties:
+        error:
+          type: string
+          description: A human-readable summary of why the intent was rejected.
+        errors:
+          description: The bounded diagnostics `{ items, total, truncated }`.
+          type: object
+          additionalProperties: false
+          required: [items, total, truncated]
+          properties:
+            items:
+              type: array
+              items:
+                $ref: "#/components/schemas/DeliveryIntentDiagnostic"
+            total:
+              type: integer
+            truncated:
+              type: boolean
+    DeliveryIntentStaged:
+      description: >-
+        A successfully STAGED issue-dependency intent — the shared compile-and-stage result (`status`,
+        `message`, `digest`, `preview`, navigational `reviewUrl`, `superseded`, `siblingsStaged`) plus
+        the compact `plan`. Nothing in it can trigger a run: dispatch is an operator cockpit action.
+      type: object
+      additionalProperties: false
+      required: [status, message, digest, preview, reviewUrl, plan]
+      properties:
+        status:
+          type: string
+          enum: [ready]
+          description: "`ready` — the graph compiled and is staged for operator review."
+        message:
+          type: string
+          description: The instruction that the agent's role ends here; an operator approves and dispatches.
+        digest:
+          type: string
+          description: The staged proposal's content digest.
+        preview:
+          $ref: "#/components/schemas/DeliveryProposalPreview"
+        reviewUrl:
+          type: string
+          description: A navigational cockpit deep-link to the staged proposal — a pointer, not a dispatch handle.
+        superseded:
+          type: array
+          items:
+            type: string
+          description: Digests of prior same-name proposals this stage superseded.
+        siblingsStaged:
+          type: integer
+          description: How many OTHER live staged proposals remain.
+        plan:
+          $ref: "#/components/schemas/DeliveryIntentPlan"
     SequenceIssuesRejected:
       description: >-
         A rejected `sequenceIssues` intent — the input failed validation (empty/oversized `issues`, an
@@ -6268,7 +6699,7 @@ paths:
             type: array
             items:
               type: string
-              enum: [pr, delivery]
+              enum: [pr, delivery, parked]
           description: "Only rows of this kind (repeatable; OR within, AND with other filters)."
         - name: repo
           in: query
@@ -6287,7 +6718,7 @@ paths:
             type: array
             items:
               type: string
-          description: "Only the row with this key — a PR's prKey (owner/repo#N) or a delivery run's runKey (repeatable)."
+          description: "Only the row with this key — a PR's prKey (owner/repo#N), a delivery run's runKey, or a parked follow-up's subjectKey (repeatable)."
         - name: status
           in: query
           required: false
@@ -6295,7 +6726,7 @@ paths:
             type: array
             items:
               type: string
-              enum: [converging, waiting_review, escalated, waiting_deps, waiting_merge, merging, waiting_lane, queued, converged, merged, abandoned, incident, orphaned, awaiting-approval, running, done, failed]
+              enum: [converging, waiting_review, escalated, waiting_deps, waiting_merge, merging, waiting_lane, queued, converged, merged, abandoned, incident, orphaned, awaiting-approval, running, done, failed, parked]
           description: "Only rows in this status (repeatable)."
         - name: hasEscalation
           in: query
@@ -7293,7 +7724,7 @@ paths:
       operationId: getComputeSummary
       x-cli:
         command: [compute, summary]
-      summary: Foreground Bash compute usage over a range (issue 1557) — totals and an hourly series of commands, CPU and wall seconds, per-command cost, max/P95 command RSS bytes, status and measurement-state counters, measurement coverage, and collection health (lag, truncation, errors, completeness). Reads the derived projection only. Filters by command, kind, scope, repo, model, agent, worker, stage, status.
+      summary: Foreground Bash compute usage over a range (issue 1557) — totals and an hourly series of commands, CPU and wall seconds, per-command cost, max/P95 command RSS bytes, status and measurement-state counters, measurement coverage, and collection health (lag, truncation, errors, completeness). Reads the derived projection only. Filters by command, kind, scope, repo, model, agent, worker, stage, status, repoSource (how repo was resolved — process, root, ambiguous, unlinked).
       security:
         - hookSecret: []
         - {}
@@ -7359,6 +7790,12 @@ paths:
           schema: { type: string }
           example: "COMMITTED"
           description: "Only commands whose status is this value (`unknown` selects unattributed ones)."
+        - name: repoSource
+          in: query
+          required: false
+          schema: { type: string, enum: [process, root, ambiguous, unlinked] }
+          example: "root"
+          description: "Only commands whose repo was resolved this way (issue 1705): `process` (exact process evidence), `root` (root fallback), `ambiguous` or `unlinked` (both reported as repo `unknown`)."
       responses:
         "200":
           description: The compute summary.
@@ -7383,7 +7820,7 @@ paths:
       operationId: getComputeBreakdown
       x-cli:
         command: [compute, breakdown]
-      summary: Foreground Bash compute usage grouped by one dimension (issue 1557) — command, kind, scope, repo, model, agent, worker, stage, status — highest CPU first; unattributed rows stay as the `unknown` group. Same metrics and filters as getComputeSummary.
+      summary: Foreground Bash compute usage grouped by one dimension (issue 1557) — command, kind, scope, repo, model, agent, worker, stage, status, repoSource — highest CPU first; unattributed rows stay as the `unknown` group. Same metrics and filters as getComputeSummary.
       security:
         - hookSecret: []
         - {}
@@ -7400,7 +7837,7 @@ paths:
           required: false
           schema:
             type: string
-            enum: [command, kind, scope, repo, model, agent, worker, stage, status]
+            enum: [command, kind, scope, repo, model, agent, worker, stage, status, repoSource]
           description: "The dimension to group by (default command)."
         - name: command
           in: query
@@ -7456,6 +7893,12 @@ paths:
           schema: { type: string }
           example: "COMMITTED"
           description: "Only commands whose status is this value (`unknown` selects unattributed ones)."
+        - name: repoSource
+          in: query
+          required: false
+          schema: { type: string, enum: [process, root, ambiguous, unlinked] }
+          example: "root"
+          description: "Only commands whose repo was resolved this way (issue 1705): `process` (exact process evidence), `root` (root fallback), `ambiguous` or `unlinked` (both reported as repo `unknown`)."
       responses:
         "200":
           description: The compute breakdown.
@@ -7605,6 +8048,54 @@ paths:
                 $ref: "#/components/schemas/ComputeGuidance"
         "400":
           description: Missing or malformed repo.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "401":
+          description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+  /compute/evaluation:
+    get:
+      operationId: getComputeEvaluation
+      x-cli:
+        command: [compute, evaluation]
+        audience: operator
+      # x-mcp exclusion (issue 1563): an operator report (d8ctl); agents do not evaluate their own guidance.
+      x-mcp:
+        exclude: true
+      summary: Guidance cohort evaluation (issue 1563) — baseline, control and advisory delivery-graph runs launched in an explicit window, grouped by assignment with actual exposure and guidance version, segmented by repo, stage and model where sampled. Reports CPU per successful delivery over all attempts, outcomes (failed and unfinished visible), elapsed time, AI credits when recorded, verification failures, remediation rounds, escalation and merge rates, with sample sizes, coverage and insufficient-data flags. Baseline comparisons are observational and make no causal claim. Read-only.
+      security:
+        - hookSecret: []
+        - {}
+      parameters:
+        - name: since
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: ["24h", "7d", "30d", "90d"]
+          description: "The launch window (default 30d)."
+        - name: minSample
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 10000
+          description: "Minimum runs per arm or segment before a figure is compared (default 10)."
+      responses:
+        "200":
+          description: The cohort evaluation report.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ComputeEvaluation"
+        "400":
+          description: Unknown window or invalid minSample.
           content:
             application/json:
               schema:
@@ -8936,6 +9427,250 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/SequenceIssuesRejected"
+  /actions/graph-intent/plan:
+    post:
+      operationId: planDeliveryIntent
+      # x-urban-eject: the canonical intent parser (app/issueIntentGraph.ts) owns validation, so a
+      # schema-invalid body still gets the coded `errors.items` diagnostics + hints, not Urban's generic
+      # `{ error, issues }` pre-delegate 400.
+      x-urban-eject: true
+      x-cli:
+        command: [graph, plan]
+      summary: "PURE preview of an issue-dependency intent — validate, lower through the delivery-graph compiler and return a compact plan (never persists). (epic #1576 / #1581)"
+      description: >-
+        The PURE planning door for an issue-dependency INTENT (epic nano-workforce#1576, issue #1581).
+        It takes the explicit-DAG intent `{ name, repository, baseBranch, issues[] }`, validates and
+        normalizes it, lowers each issue to the canonical issue-to-merge lifecycle (the same one
+        `sequenceIssues` emits), wires every `after` predecessor's MERGED exit into its consumer, and
+        compiles the result with the SAME compiler and authoring gate the raw graph doors use. It returns
+        a compact, agent-readable plan — counts, roots, leaves, per-issue predecessors, logical depth
+        groups, the longest dependency chain, the approval-relevant side effects and the content
+        `digest` staging would use — and omits the XML and expanded graph.
+
+
+        INPUT — the intent OBJECT (see the request schema). SIDE EFFECTS — none: nothing is persisted,
+        deployed or dispatched. IDEMPOTENCY — total (a pure function of the input). VALIDATION — an
+        invalid intent is a `400` carrying stable-coded diagnostics mapped to the intent input path and
+        issue, each with a correction hint. NEXT — send the SAME intent to `stageDeliveryIntent` to
+        stage it for operator review.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              # BEGIN generated:mcp-body source=#/components/schemas/DeliveryIssueIntent (scripts/inline-mcp-bodies.ts — do not hand-edit)
+              description: 'An issue-dependency delivery INTENT (epic nano-workforce#1576) — an explicit DAG of issues in ONE repository. Each `issues[]` entry is a bare positive issue number or `{ issue, id?, after? }`: `id` is an optional unique symbolic alias (starting with a letter); `after` lists the issues (by NUMBER) or aliases (by STRING) whose implementation PRs must ALL have merged before this issue starts. Array order implies no dependency; an entry without `after` is an independent root. Unknown fields, duplicates, unknown/ambiguous references, self-edges and cycles are rejected with stable codes.'
+              type: object
+              additionalProperties: false
+              example:
+                name: Diamond
+                repository: nanobpm/nano-workforce
+                baseBranch: main
+                issues:
+                  - 1
+                  - issue: 2
+                    id: api
+                    after:
+                      - 1
+                  - issue: 3
+                    after:
+                      - 1
+                  - issue: 4
+                    after:
+                      - api
+                      - 3
+              required:
+                - name
+                - repository
+                - baseBranch
+                - issues
+              properties:
+                name:
+                  type: string
+                  minLength: 1
+                  maxLength: 200
+                  description: A human-readable name for the delivery graph (also its staged-proposal logical key).
+                repository:
+                  type: string
+                  minLength: 3
+                  maxLength: 255
+                  description: The ONE `owner/repo` every issue in the intent belongs to.
+                baseBranch:
+                  type: string
+                  minLength: 1
+                  maxLength: 255
+                  description: The branch every issue's PR lands on.
+                issues:
+                  type: array
+                  minItems: 1
+                  maxItems: 64
+                  description: The issues to deliver — at least one; at most 64.
+                  items:
+                    oneOf:
+                      - type: integer
+                        minimum: 1
+                        description: A bare issue number — an independent root.
+                      - type: object
+                        additionalProperties: false
+                        required:
+                          - issue
+                        properties:
+                          issue:
+                            type: integer
+                            minimum: 1
+                            description: The issue number (the canonical identity).
+                          id:
+                            type: string
+                            minLength: 1
+                            maxLength: 64
+                            description: OPTIONAL unique symbolic alias, starting with a letter.
+                          after:
+                            type: array
+                            maxItems: 32
+                            description: Predecessors — issue NUMBERS or alias STRINGS; ALL their implementation PRs must have merged first.
+                            items:
+                              oneOf:
+                                - type: integer
+                                  minimum: 1
+                                - type: string
+                                  minLength: 1
+                                  maxLength: 64
+              # END generated:mcp-body
+      responses:
+        "200":
+          description: The intent is valid and compiles — the compact plan is returned; nothing is persisted.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeliveryIntentPlan"
+        "400":
+          description: The intent is invalid — stable-coded, path-qualified diagnostics with hints; nothing is persisted.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeliveryIntentRejected"
+  /actions/graph-intent/stage:
+    post:
+      operationId: stageDeliveryIntent
+      # x-urban-eject: the canonical intent parser (app/issueIntentGraph.ts) owns validation, so a
+      # schema-invalid body still gets the coded `errors.items` diagnostics + hints, not Urban's generic
+      # `{ error, issues }` pre-delegate 400.
+      x-urban-eject: true
+      x-cli:
+        command: [graph, stage-intent]
+      summary: "Validate + lower an issue-dependency intent and STAGE the compiled graph for operator review (never deploys or dispatches). (epic #1576 / #1581)"
+      description: >-
+        The STAGING door for an issue-dependency INTENT (epic nano-workforce#1576, issue #1581). It runs
+        exactly the same validation and lowering as `planDeliveryIntent`, then hands the lowered graph
+        to the shared compile-and-stage flow (`compileAndStageDeliveryGraph`) the raw
+        `compileDeliveryGraph` and `sequenceIssues` doors use — one compiler, one staging path, one
+        digest. It persists a `staged` proposal ONLY; it returns the `digest`, a navigational cockpit
+        `reviewUrl` and the compact plan, and NOTHING that can trigger a run. Dispatch stays an
+        operator-only cockpit action (ADR 0005 Decision 7 / issue #460).
+
+
+        INPUT — the intent OBJECT (same as `planDeliveryIntent`). SIDE EFFECTS — impure: a valid intent
+        is STAGED as a proposal; nothing is deployed or dispatched. IDEMPOTENCY — content-addressed by
+        the compiled `digest` (an identical intent re-stages the same digest, never a duplicate).
+        VALIDATION — an invalid intent is a `400` with the same diagnostics as `planDeliveryIntent`;
+        nothing is staged. NEXT — hand the `reviewUrl` and `digest` to the operator to approve and
+        dispatch in the cockpit.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              # BEGIN generated:mcp-body source=#/components/schemas/DeliveryIssueIntent (scripts/inline-mcp-bodies.ts — do not hand-edit)
+              description: 'An issue-dependency delivery INTENT (epic nano-workforce#1576) — an explicit DAG of issues in ONE repository. Each `issues[]` entry is a bare positive issue number or `{ issue, id?, after? }`: `id` is an optional unique symbolic alias (starting with a letter); `after` lists the issues (by NUMBER) or aliases (by STRING) whose implementation PRs must ALL have merged before this issue starts. Array order implies no dependency; an entry without `after` is an independent root. Unknown fields, duplicates, unknown/ambiguous references, self-edges and cycles are rejected with stable codes.'
+              type: object
+              additionalProperties: false
+              example:
+                name: Diamond
+                repository: nanobpm/nano-workforce
+                baseBranch: main
+                issues:
+                  - 1
+                  - issue: 2
+                    id: api
+                    after:
+                      - 1
+                  - issue: 3
+                    after:
+                      - 1
+                  - issue: 4
+                    after:
+                      - api
+                      - 3
+              required:
+                - name
+                - repository
+                - baseBranch
+                - issues
+              properties:
+                name:
+                  type: string
+                  minLength: 1
+                  maxLength: 200
+                  description: A human-readable name for the delivery graph (also its staged-proposal logical key).
+                repository:
+                  type: string
+                  minLength: 3
+                  maxLength: 255
+                  description: The ONE `owner/repo` every issue in the intent belongs to.
+                baseBranch:
+                  type: string
+                  minLength: 1
+                  maxLength: 255
+                  description: The branch every issue's PR lands on.
+                issues:
+                  type: array
+                  minItems: 1
+                  maxItems: 64
+                  description: The issues to deliver — at least one; at most 64.
+                  items:
+                    oneOf:
+                      - type: integer
+                        minimum: 1
+                        description: A bare issue number — an independent root.
+                      - type: object
+                        additionalProperties: false
+                        required:
+                          - issue
+                        properties:
+                          issue:
+                            type: integer
+                            minimum: 1
+                            description: The issue number (the canonical identity).
+                          id:
+                            type: string
+                            minLength: 1
+                            maxLength: 64
+                            description: OPTIONAL unique symbolic alias, starting with a letter.
+                          after:
+                            type: array
+                            maxItems: 32
+                            description: Predecessors — issue NUMBERS or alias STRINGS; ALL their implementation PRs must have merged first.
+                            items:
+                              oneOf:
+                                - type: integer
+                                  minimum: 1
+                                - type: string
+                                  minLength: 1
+                                  maxLength: 64
+              # END generated:mcp-body
+      responses:
+        "200":
+          description: The intent compiled and is STAGED for operator review — digest, reviewUrl and plan (no dispatch handle).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeliveryIntentStaged"
+        "400":
+          description: The intent is invalid — stable-coded, path-qualified diagnostics with hints; nothing is staged.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeliveryIntentRejected"
   /actions/compile-delivery-graph:
     post:
       operationId: compileDeliveryGraph
@@ -11351,6 +12086,92 @@ paths:
                 $ref: "#/components/schemas/MessageResult"
         "409":
           description: The epic is not yet resolved (still planning/dispatched, or converging), so it cannot be dismissed yet.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResult"
+  /actions/accept-assessment:
+    post:
+      operationId: acceptAssessment
+      x-cli:
+        command: [accept, assessment]
+        audience: operator
+      x-mcp:
+        exclude: true
+      summary: "Accept a human assessment of a 'Needs a closer look' verdict (issue #1699). One idempotent
+        action for both the convergence (`wait-answer`) and merge (`wait-merge-answer`) parks: validates
+        the task, the expected head (refuses a concurrent push) and an assessment-only head-current
+        verdict; posts ONLY the `nano-assessment: accept <sha>` marker when no trusted acceptance of the
+        head exists; retains the rationale on the completion ledger; resumes the parked task; and reports
+        whether the gate advanced. A retry reuses an existing marker and an existing completion."
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [userTaskKey, prKey, expectedHead, rationale]
+              properties:
+                userTaskKey:
+                  type: string
+                  minLength: 1
+                  description: The parked assessment user task.
+                prKey:
+                  type: string
+                  minLength: 1
+                  description: The PR (owner/repo#N) the task is parked on.
+                expectedHead:
+                  type: string
+                  minLength: 7
+                  description: The head sha the operator assessed.
+                rationale:
+                  type: string
+                  minLength: 1
+                  description: Why the head is accepted (kept on the ledger, not in the PR comment).
+                operator:
+                  type: string
+                  description: The requesting operator, for the audit record.
+      responses:
+        "200":
+          description: The assessment is accepted (or was already) and the gate advanced.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          description: A required field is missing or malformed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResult"
+        "401":
+          description: Missing or invalid x-hook-secret (enforced when NANO_PR_WEBHOOK_SECRET is set).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResult"
+        "403":
+          description: The actor or the marker's author lacks authority.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResult"
+        "404":
+          description: No open or completed assessment task has that key.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResult"
+        "409":
+          description: The task, head or verdict is no longer current for an acceptance.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResult"
+        "502":
+          description: GitHub could not be read or written; retry is safe.
           content:
             application/json:
               schema:

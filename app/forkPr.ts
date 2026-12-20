@@ -16,6 +16,7 @@
 //
 // Every door (`startConvergenceLoop`, Adopt's `assertAdoptableHead`) and the per-round `capture-head`
 // task classify through {@link classifyPrHead}, so the three can never drift on what a fork is.
+import { repoEnvelopeVars } from "./repoEnvelope.ts";
 import { identityOf } from "./unmanagedPrs.ts";
 
 /** The head read every classifier input carries (a subset of `fetchPrHead`'s result). */
@@ -81,6 +82,34 @@ export function forkRefusal(repo: string, number: number, cls: PrHeadClass, verb
 /** Thrown when a stage would provision a workspace for a fork PR it cannot push to. */
 export class ForkUnservableError extends Error {
   override name = "ForkUnservableError";
+}
+
+/** The repository envelope the merge-stage agents (fix-ci, rebase) run in: an isolated checkout of the
+ * PR head branch, cloned from the fork for a pushable fork PR (issue #1441). The ONE derivation shared by
+ * the merge-loop seed (`startMerge`) and the in-loop rebuild of a legacy instance that carries no
+ * envelope (`pr.rebase-failure`, issue #1700). Throws {@link ForkUnservableError} for a fork the loop
+ * can't push to; returns `{}` when the head branch is unresolved. */
+export function mergeAgentEnvelopeVars(
+  repo: string,
+  number: number,
+  head: (PrHeadRefs & { baseRef?: string | null }) | null,
+  worldSha: string | null = null,
+): Record<string, unknown> {
+  const headRef = head?.headRef ?? null;
+  // `headRef` is also `branch.create` (5th arg) so the harness commits/pushes to the PR head branch
+  // instead of cutting a `nano/agent-work/*` fallback (jwulf/c8ctl-plugin-nano#231).
+  return repoEnvelopeVars(repo, headRef, head?.baseRef ?? null, worldSha, headRef, mergeAgentCloneRepo(repo, number, head));
+}
+
+/** The repository a merge-loop agent clones and pushes to (issue #1441: the fork for a fork PR).
+ *  Fails closed (#1441 review): a fork the loop can no longer push to (maintainer edits revoked,
+ *  fork deleted, head named like base) throws {@link ForkUnservableError} — never a same-named
+ *  BASE-repo branch. Shared by `startMerge` and the #1700 legacy envelope rebuild. */
+export function mergeAgentCloneRepo(repo: string, number: number, head: PrHeadRefs | null): string | null {
+  const cls = classifyPrHead(repo, head);
+  const refusal = forkRefusal(repo, number, cls, "merged");
+  if (refusal !== null) throw new ForkUnservableError(refusal);
+  return workspaceRepoFor(repo, cls);
 }
 
 export type ForkCiDeps = {

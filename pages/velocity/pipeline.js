@@ -8,10 +8,34 @@ export function signal(p) {
   return "Spare slots · no queued agent jobs";
 }
 
+/** Human age, e.g. "45s", "4m 11s". */
+export function formatAge(ms) {
+  const s = Math.max(0, Math.round(ms / 1000));
+  return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${s % 60}s`;
+}
+
+/** Collector health line (issue #1717): distinguishes startup, slow, failed and recovered scans.
+ * Built only from phase and counters — the API carries no error details. */
+export function collectorHtml(c, now) {
+  if (!c) return "";
+  const since = (t) => t == null ? "never" : `${formatAge(now - t)} ago`;
+  const text = {
+    starting: ["signal", "Collector starting — first scan in progress"],
+    healthy: ["signal", "Collector healthy"],
+    slow: ["err", `Collector slow — last scan took ${formatAge(c.lastDurationMs ?? 0)}, ${c.skippedTicks} tick(s) skipped`],
+    failed: ["err", `Collector failing — ${c.consecutiveFailures} consecutive failed scan(s), retrying every ${formatAge(c.intervalMs)}`],
+    recovered: ["signal", "Collector recovered after failed scans"],
+    stopped: ["err", "Collector stopped"],
+  }[c.phase] ?? ["err", "Collector state unknown"];
+  return `<p class="${text[0]} collector" data-phase="${esc(c.phase)}">${esc(text[1])} · last complete scan ${esc(since(c.lastSuccessAt))}</p>`;
+}
+
 export function pipelineHtml(data, width, openTables = new Set()) {
   const { latest: p, now, series, step, start, end } = data;
-  if (!p) return "<p>No pipeline samples in this window yet.</p>";
-  const stale = now - p.observed > 120000;
+  const health = collectorHtml(data.collector, now);
+  if (!p) return `${health}<p>No pipeline samples in this window yet.</p>`;
+  const age = typeof data.ageMs === "number" ? data.ageMs : now - p.observed;
+  const stale = age > 120000;
   const card = (name, value, cls = "") => `<div class="${cls}">${name}<b>${esc(value)}</b></div>`;
   const total = (k) => series.reduce((n, row) => n + row[k], 0);
   const samples = total("samples");
@@ -41,9 +65,9 @@ export function pipelineHtml(data, width, openTables = new Set()) {
       })),
       { width, height: 210, label },
     ) + table(label, lines);
-  return `<p class="${stale ? "err" : "signal"}"><strong>${stale ? "Stale sample — live state unknown" : signal(p)}</strong> · ${
+  return `${health}<p class="${stale ? "err" : "signal"}"><strong>${stale ? "Stale sample — live state unknown" : signal(p)}</strong> · ${
     esc(new Date(p.observed).toLocaleString())
-  }</p>
+  } · <span class="age">sample age ${esc(formatAge(age))}</span></p>
  <div class="strip">${card("Queued jobs", p.ready)}${card("Busy slots", p.busy)}${card("Idle slots", p.idle)}</div>
  <strong>Tracked PRs</strong><div class="strip">${card("Converging", p.convergence)}${
     card("Awaiting review", p.review, "waiting")

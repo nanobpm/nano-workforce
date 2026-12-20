@@ -48,9 +48,10 @@ engine profile (see `c8ctl help`), or open the instance's Tasks page.
 | Implement one issue (feature) | `c8ctl nwf start feature` | `owner/repo#N` (issue) |
 | Converge an existing PR | `c8ctl nwf start pr` | `owner/repo#N` (PR) |
 | Epic: plan, fan out, converge | `c8ctl nwf start epic` | `owner/repo#N` (issue) |
-| Several issues, one after another | `c8ctl nwf sequence` (stages a graph; you dispatch it) | issue keys |
+| Several issues, one after another or all in parallel, optionally behind gates | `c8ctl nwf sequence` (stages a graph; the operator dispatches it) | issue keys |
+| Issues in one repo with explicit dependencies (a DAG) | `c8ctl nwf graph plan`, then `c8ctl nwf graph stage-intent` | intent name |
 | Several epics at once | `c8ctl nwf start epic-set` (starts every root now) | issue keys |
-| Staged delivery graph | `c8ctl nwf graph compile`, then `c8ctl nwf graph show` | graph digest |
+| Anything else (humans, probes, several repos): a raw delivery graph | `c8ctl nwf graph compile`, then `c8ctl nwf graph show` | graph digest |
 
 These two are not interchangeable. `c8ctl nwf sequence` stages a sequential delivery graph:
 nothing runs until the operator dispatches it, and each issue waits for the previous one to
@@ -71,6 +72,32 @@ the same key again does not start a second run. A delivery graph is staged, neve
 dispatching it (`c8ctl nwf graph dispatch`) is the operator's call, after they have inspected the
 staged graph with `c8ctl nwf graph show`. (`c8ctl nwf graph preview` renders a serialized
 graph you pass in, not a staged digest.) List staged graphs with `c8ctl nwf graph staged`.
+
+### Plan and stage an issue DAG
+
+Use this when the user names dependencies between issues in one repository ("1555 needs 1552,
+1553 and 1554"). Stage ONE graph. Never start the issues one by one with `c8ctl nwf start feature`
+instead: that loses the merge gates and duplicates work when the graph is dispatched later.
+
+The intent is `{ name, repository, baseBranch, issues[] }`. An entry is a bare issue number (an
+independent root) or `{ issue, id?, after? }`, where `after` lists issue numbers or `id` aliases
+whose PRs must ALL merge first. Array order means nothing; write every dependency explicitly. The
+live guide (section `delivery-graphs`, §9.7) has a tested 12-issue example.
+
+1. **Check for existing work.** `c8ctl nwf status` and `c8ctl nwf graph staged`. Nothing adopts
+   in-flight work yet: every issue in a staged graph starts from scratch. If an issue is already
+   running or merged, ask the user before including it. If the same graph is already staged, hand
+   over that digest instead of staging again.
+2. **Preview.** `c8ctl nwf graph plan --body @intent.json` stores nothing. Check `roots`, `leaves`,
+   each issue's `after`, `depthGroups` and `longestChain` against the request, and tell the user the
+   `sideEffects` (an agent run and a `converge-merge` per issue).
+3. **Correct.** A rejected intent returns `errors.items[]` with a `code`, the input `path`, the
+   `issue` and a `hint`. Fix that path and run `graph plan` again. Never stage an intent that did not
+   plan cleanly.
+4. **Stage.** `c8ctl nwf graph stage-intent --body @intent.json` returns `digest`, `reviewUrl` and
+   the same `plan`. Staging the same intent again returns the same digest.
+5. **Hand off.** Give the user the `digest` and `reviewUrl` (or `c8ctl nwf graph show <digest>`).
+   Stop: dispatch is the operator's action in the cockpit.
 
 ## 4. Answer escalations
 

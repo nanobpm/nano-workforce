@@ -1,0 +1,164 @@
+// Issue #1723: start latency — every GitHub read happens ONCE and outside the per-repo lock, and one
+// start request logs exactly ONE `feature run intake` line carrying the per-phase timings.
+import { test } from "node:test";
+import { assertEquals } from "#test-assert";
+import type { AppApi } from "@nanobpm/urban";
+import { resetDefaultBranchCache } from "../app/github.ts";
+import { createLogger } from "@nanobpm/urban/runtime";
+import { policySqlite } from "../test/policySqlite.ts";
+import { withTrackingViews } from "../test/trackingViews.ts";
+import startFeature from "./startFeature.ts";
+
+// ── in-memory github model (default branch = main, so `confirmDefaultBase` is required) ───────────
+const calls: string[] = [];
+function githubFetch(repo: string) {
+  return (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const u = new URL(String(url));
+    const method = (init?.method ?? "GET").toUpperCase();
+    const path = u.pathname;
+    calls.push(`${method} ${path}`);
+    const json = (obj: unknown, status = 200) =>
+      new Response(JSON.stringify(obj), { status, headers: { "content-type": "application/json" } });
+    if (method === "GET" && path === `/repos/${repo}/issues/1723`) {
+      return Promise.resolve(json({ title: "Speed up starts", body: "no deps", labels: [{ name: "size:large" }] }));
+    }
+    if (method === "GET" && path === `/repos/${repo}`) return Promise.resolve(json({ default_branch: "main" }));
+    const refPrefix = `/repos/${repo}/git/ref/heads/`;
+    if (method === "GET" && path.startsWith(refPrefix)) {
+      const branch = decodeURIComponent(path.slice(refPrefix.length));
+      if (branch !== "main" && branch !== "epic/integration") return Promise.resolve(new Response("Not Found", { status: 404 }));
+      return Promise.resolve(json({ ref: `refs/heads/${branch}`, object: { sha: `${branch}-sha` } }));
+    }
+    return Promise.resolve(new Response(`unexpected ${method} ${path}`, { status: 500 }));
+  };
+}
+
+async function withGithub<T>(repo: string, fn: () => Promise<T>): Promise<T> {
+  const prevMode = process.env["NANO_PR_GITHUB_TRANSPORT"];
+  const prevTok = process.env["GITHUB_TOKEN"];
+  const prevFetch = globalThis.fetch;
+  process.env["NANO_PR_GITHUB_TRANSPORT"] = "token";
+  process.env["GITHUB_TOKEN"] = "tok";
+  resetDefaultBranchCache();
+  globalThis.fetch = githubFetch(repo) as typeof fetch;
+  try {
+    return await fn();
+  } finally {
+    resetDefaultBranchCache();
+    globalThis.fetch = prevFetch;
+    if (prevMode === undefined) delete process.env["NANO_PR_GITHUB_TRANSPORT"];
+    else process.env["NANO_PR_GITHUB_TRANSPORT"] = prevMode;
+    if (prevTok === undefined) delete process.env["GITHUB_TOKEN"];
+    else process.env["GITHUB_TOKEN"] = prevTok;
+  }
+}
+
+// ── in-memory app (data + engine) ────────────────────────────────────────────
+// `started` records each engine.createInstance call so a test can assert the run's seeded variables.
+function makeApp() {
+  const tables = new Map<string, Record<string, unknown>[]>();
+  const logs: { level: string; msg: string; fields: Record<string, unknown> }[] = [];
+  const started: { processDefinitionId?: string; variables?: Record<string, unknown> }[] = [];
+  const table = (name: string, key: string) => {
+    const rows = tables.get(name) ?? (() => {
+      const fresh: Record<string, unknown>[] = [];
+      tables.set(name, fresh);
+      return fresh;
+    })();
+    return {
+      get: (k: unknown) => Promise.resolve(rows.find((r) => r[key] === k) ?? null),
+      find: (q: Record<string, unknown>) =>
+        Promise.resolve(rows.filter((r) => Object.entries(q).every(([f, v]) => r[f] === v))),
+      findOne: (q: Record<string, unknown>) =>
+        Promise.resolve(rows.find((r) => Object.entries(q).every(([f, v]) => r[f] === v)) ?? null),
+      insert: (r: Record<string, unknown>) => {
+        rows.push(r);
+        return Promise.resolve(r);
+      },
+      update: (k: unknown, patch: Record<string, unknown>) => {
+        const row = rows.find((r) => r[key] === k);
+        if (row) Object.assign(row, patch);
+        return Promise.resolve(row);
+      },
+      delete: (k: unknown) => {
+        const i = rows.findIndex((r) => r[key] === k);
+        if (i >= 0) rows.splice(i, 1);
+        return Promise.resolve();
+      },
+    };
+  };
+  const app = {
+    // `open()` is the raw-SQL seam (repo-lock admission); a no-op here.
+    data: { table: withTrackingViews(table), open: () => ({ exec: async () => ({ changed: 0 }), query: async () => [] }), source: policySqlite().source },
+    engine: {
+      createInstance: (req: { processDefinitionId?: string; variables?: Record<string, unknown> }) => {
+        started.push(req);
+        return Promise.resolve({ processInstanceKey: "PI-F1" });
+      },
+      publishMessage: () => Promise.resolve({}),
+    },
+    log: createLogger((level: string, msg: string, fields?: Record<string, unknown>) => {
+      logs.push({ level, msg, fields: fields ?? {} });
+    }),
+  } as any as AppApi;
+  return { app, started, logs };
+}
+
+function input(body: unknown) {
+  return {
+    req: { method: "POST", path: "/", query: new URLSearchParams(), headers: new Headers(), text: async () => "" } as any,
+    params: {},
+    query: {},
+    body,
+  };
+}
+
+const REPO = "owner/repo";
+
+test("one start request → ONE issue read, no in-lock label/title reads, ONE intake line with timings", async () => {
+  await withGithub(REPO, async () => {
+    calls.length = 0;
+    const { app, started, logs } = makeApp();
+    const res = (await startFeature(input({ issue: `${REPO}#1723`, baseBranch: "main", confirmDefaultBase: true }), app)) as any;
+    assertEquals(res.status, 202);
+    assertEquals(started.length, 1);
+    // The single prefetched read feeds the title, the size-label SLA and the dependency scan.
+    assertEquals(calls.filter((c) => c.includes("/issues/")), [`GET /repos/${REPO}/issues/1723`]);
+    assertEquals(started[0].variables?.agentSlaTimeout, "PT4H");
+    const intakes = logs.filter((l) => l.msg === "feature run intake");
+    assertEquals(intakes.length, 1);
+    for (const k of ["githubReadsMs", "lockWaitMs", "admissionMs", "engineCreateMs", "totalMs"]) {
+      assertEquals(typeof intakes[0].fields[k], "number", k);
+    }
+  });
+});
+
+test("omitted baseBranch → the default-branch lookup and the issue read both run before the lock", async () => {
+  await withGithub(REPO, async () => {
+    calls.length = 0;
+    const { app, logs } = makeApp();
+    const res = (await startFeature(input({ issue: `${REPO}#1723` }), app)) as any;
+    assertEquals(res.status, 202);
+    assertEquals(calls.filter((c) => c.includes("/issues/")).length, 1);
+    assertEquals(logs.filter((l) => l.msg === "feature run intake").length, 1);
+  });
+});
+
+test("a failed metadata read is NOT retried under the repo lock — defaults apply, ONE issue read", async () => {
+  await withGithub(REPO, async () => {
+    const ok = globalThis.fetch;
+    globalThis.fetch = ((url: string | URL | Request, init?: RequestInit) => {
+      if (new URL(String(url)).pathname.includes("/issues/")) {
+        calls.push(`GET ${new URL(String(url)).pathname}`);
+        return Promise.resolve(new Response("boom", { status: 502 }));
+      }
+      return ok(url, init);
+    }) as typeof fetch;
+    calls.length = 0;
+    const { app, started } = makeApp();
+    const res = (await startFeature(input({ issue: `${REPO}#1723`, baseBranch: "main", confirmDefaultBase: true }), app)) as any;
+    assertEquals(res.status, 202);
+    assertEquals(started.length, 1);
+    assertEquals(calls.filter((c) => c.includes("/issues/")).length, 1);
+  });
+});

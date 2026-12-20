@@ -200,6 +200,61 @@ const FIXTURES: Array<[string, string]> = [
   ["echo $(cargo test)", "unknown/unknown/unknown/malformed"],
   ["(cd a; cargo test)", "unknown/unknown/unknown/malformed"],
   ["# only a comment", "unknown/unknown/unknown/empty"],
+  // issue #1706: wrapped single-workload test invocations (exit-status plumbing, timing/scheduling
+  // wrappers, passive output filters) keep their family/kind/scope; real mixes stay compound.
+  ["npm test; exit $?", "npm/test/workspace/ok"],
+  ["cargo test -p a 2>&1 | tail -50; exit ${PIPESTATUS[0]}", "cargo/test/package/ok"],
+  ["npm test; rc=$?; echo done; exit $rc", "npm/test/workspace/ok"],
+  ["npm test || exit 1", "npm/test/workspace/ok"],
+  ["ulimit -n 4096 && cargo test parse_feel", "cargo/test/targeted/ok"],
+  ["unset CI; npm -w packages/a test", "npm/test/package/ok"],
+  ["[[ -d node_modules ]] && node --test", "node/test/workspace/ok"],
+  ["npm test & wait", "npm/test/workspace/ok"],
+  ["ionice -c 3 cargo test --workspace", "cargo/test/workspace/ok"],
+  ["nice -n 5 ionice -c2 -n7 cargo test", "cargo/test/workspace/ok"],
+  ["taskset -c 0-3 cargo test -p a", "cargo/test/package/ok"],
+  ["taskset 0x3 node --test a.test.ts", "node/test/targeted/ok"],
+  ["npm test 2>&1 | ts | nl", "npm/test/workspace/ok"],
+  ["cargo test 2>&1 | strip-ansi | fold -w 120", "cargo/test/workspace/ok"],
+  ["TZ=UTC /usr/bin/time -v npm run test:unit > out.log 2>&1; exit $?", "npm/test/workspace/ok"],
+  // quoting: an operator inside quotes is data, not a second workload
+  ["cargo test -- 'a && b'; exit $?", "cargo/test/targeted/ok"],
+  ['npm test -- --grep "x | y"', "npm/test/targeted/ok"],
+  // negative: genuinely mixed or dynamic stays conservative
+  ["npm test && cargo test; exit $?", "compound/compound/unknown/compound"],
+  ["npm run build && npm test | tail", "compound/compound/unknown/compound"],
+  ["source ./env.sh && npm test", "compound/compound/unknown/compound"],
+  ["npm test 2>&1 | xargs echo", "compound/compound/unknown/compound"],
+  ["taskset -p 0x3 1234", "other/other/unknown/ok"],
+  ["ionice -p 1234 && npm test", "compound/compound/unknown/compound"],
+  ["exit $?", "other/other/unknown/ok"],
+  ["[[ -d node_modules && -f package.json ]] && npm test", "npm/test/workspace/ok"],
+  ["[[ -d a || -d b ]] && cargo test", "cargo/test/workspace/ok"],
+  ["ionice --pid=1234 && npm test", "compound/compound/unknown/compound"],
+  ["ionice --pgid=1234 && npm test", "compound/compound/unknown/compound"],
+  ["ionice --uid=1000 && npm test", "compound/compound/unknown/compound"],
+  ["ionice -P1234 && npm test", "compound/compound/unknown/compound"],
+  ["ionice -u1000 && npm test", "compound/compound/unknown/compound"],
+  ["taskset -ap 0x3 1234 && npm test", "compound/compound/unknown/compound"],
+  // malformed stays unknown
+  ["npm test; exit $(cat rc)", "unknown/unknown/unknown/malformed"],
+  ["npm test | ts |", "unknown/unknown/unknown/malformed"],
+  ["npm test; exit 'rc", "unknown/unknown/unknown/malformed"],
+  ["[[ -d node_modules && npm test", "unknown/unknown/unknown/malformed"],
+  ["[[ -d a | npm test ]]", "unknown/unknown/unknown/malformed"],
+  // A quoted `]]` is an operand, never the closing delimiter.
+  ['[[ "$x" == "]]" && -d node_modules ]] && npm test', "npm/test/workspace/ok"],
+  ['[[ a == \\]] && -d b ]] && npm test', "npm/test/workspace/ok"],
+  ['[[ a == "]]" && npm test', "unknown/unknown/unknown/malformed"],
+  // A newline inside the conditional is whitespace.
+  ["[[ -d node_modules\n && -f package.json ]] && npm test", "npm/test/workspace/ok"],
+  ["[[ -d node_modules\n]] && npm test", "npm/test/workspace/ok"],
+  // Dangling / consecutive logical operators and empty conditionals are Bash syntax errors.
+  ["[[ -d node_modules && ]] && npm test", "unknown/unknown/unknown/malformed"],
+  ["[[ -d a || ]] && npm test", "unknown/unknown/unknown/malformed"],
+  ["[[ && -d a ]] && npm test", "unknown/unknown/unknown/malformed"],
+  ["[[ -d a && || -d b ]] && npm test", "unknown/unknown/unknown/malformed"],
+  ["[[ ]] && npm test", "unknown/unknown/unknown/malformed"],
 ];
 
 for (const [cmd, want] of FIXTURES) {

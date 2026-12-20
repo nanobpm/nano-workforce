@@ -19,7 +19,8 @@
 // the code-first twin) so the automated review stays decoupled from the orchestration.
 import { Server } from "node:http";
 import { createNanoSdkEngineClient, runFromEnv, selectHost } from "@nanobpm/urban";
-import { sampleGithubUsage } from "./app/activationPasses.ts";
+import { createActivationCollector, setCurrentActivationCollector } from "./app/activationCollector.ts";
+import { pollAgentActivations, sampleGithubUsage } from "./app/activationPasses.ts";
 import { agentJobAttempts } from "./app/agentActivationLedger.ts";
 import { type AgenticChannelHandle, mountAgenticChannel } from "./app/agentic/channel.ts";
 import { makeElementInstanceResolver } from "./app/agentic/element-instance.ts";
@@ -275,6 +276,23 @@ async function pollLoop(): Promise<void> {
 // stored projection is required.
 if (app.data) void pollLoop();
 
+// Issue #1717: the shared open-agent-job scan (activation ledger + capacity/pipeline samples) has ONE
+// independent owner with an immediate first scan and a fixed 60s start-to-start cadence, so a slow
+// reconciliation pass can no longer stretch the sample cadence past the Board's two-minute staleness
+// threshold. `pollOnce` no longer runs it. Single-flight, bounded, and stopped on shutdown.
+const activationCollector = app.data
+  ? createActivationCollector({
+    scan: (signal) => {
+      const data = app.data;
+      if (!data) return Promise.resolve("incomplete");
+      return pollAgentActivations(data, { restAddress: engineAddress.restAddress }, signal);
+    },
+    log: (m) => app.log.warn(m),
+  })
+  : null;
+setCurrentActivationCollector(activationCollector);
+activationCollector?.start();
+
 // Issue #1390: the review-wait pass also runs on its own faster cadence. A full `pollOnce` pass can
 // take ~10 minutes across many tracked PRs, so a PR that parked just after its slot was first visited
 // 15–20 minutes later and its review-wait timer could beat the poller to a landed review. This loop
@@ -346,6 +364,9 @@ async function drainAndExit(): Promise<void> {
   if (reviewTimer) clearTimeout(reviewTimer);
   if (escalationTimer) clearTimeout(escalationTimer);
   if (computeTimer) clearTimeout(computeTimer);
+  try {
+    await activationCollector?.stop();
+  } catch { /* best-effort collector shutdown */ }
   // Restore the original request listener set (drops the /console redirect wrapper).
   if (consoleRedirectTeardown) {
     try {
