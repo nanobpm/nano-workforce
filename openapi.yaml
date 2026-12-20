@@ -1175,6 +1175,49 @@ components:
         reviewNote:
           type: string
           nullable: true
+    StewardEligibility:
+      type: object
+      additionalProperties: false
+      required: [items, page]
+      properties:
+        page:
+          $ref: "#/components/schemas/ListPage"
+        items:
+          type: array
+          description: "The recent ticks, newest first — the Camunda list shape (#972)."
+          items:
+            type: object
+            required: [tickKey, at, skippedOverlap, open, totals, tasks]
+            properties:
+              tickKey:
+                type: string
+              at:
+                type: string
+              skippedOverlap:
+                type: boolean
+                description: The tick was a no-op because a previous steward run was still active.
+              open:
+                type: integer
+              totals:
+                type: object
+                additionalProperties:
+                  type: integer
+              tasks:
+                type: array
+                items:
+                  type: object
+                  required: [userTaskKey, elementId, outcome]
+                  properties:
+                    userTaskKey:
+                      type: string
+                    elementId:
+                      type: string
+                    subjectType:
+                      type: [string, "null"]
+                    subjectKey:
+                      type: [string, "null"]
+                    outcome:
+                      type: string
     AutoResolutionList:
       type: object
       additionalProperties: false
@@ -7045,6 +7088,55 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/AutoResolutionList"
+        "401":
+          description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+  /auto-resolutions/eligibility:
+    get:
+      operationId: listStewardEligibility
+      x-cli:
+        command: [auto-resolutions, eligibility]
+      summary: Explain the escalation steward's per-task eligibility on recent ticks (read-only).
+      description: >-
+        The newest escalation-steward collect ticks (issue #1703), each with per-outcome totals and the
+        outcome for every open escalation task: `opt_out`, `unsupported`, `policy_filter`,
+        `prior_decision`, `claimed`, `too_young`, `stale`, `budget`, `readiness_auto_ack`,
+        `eligible_not_processed` or `processed`. Identifiers only — never the question text.
+      security:
+        - hookSecret: []
+        - {}
+      parameters:
+        - name: limit
+          in: query
+          example: "10"
+          required: false
+          schema:
+            type: string
+          description: How many recent ticks to return (default 10, max 50).
+        - name: userTaskKey
+          in: query
+          example: "2251799813685249"
+          required: false
+          schema:
+            type: string
+          description: Only report this escalation task's line on each tick.
+        - name: subject
+          in: query
+          example: "owner/repo#123"
+          required: false
+          schema:
+            type: string
+          description: Only report tasks of this subject key.
+      responses:
+        "200":
+          description: The recent ticks.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StewardEligibility"
         "401":
           description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
           content:

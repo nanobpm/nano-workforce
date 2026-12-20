@@ -111,7 +111,7 @@ export default defineOperation("startEpicSet", async ({ body }, app) => {
       // Absent ⇒ the project default NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT (issue #1357), resolved at
       // admission since the staged row carries only the resolved 0/1.
       ...(() => {
-        const r = resolveAutoResolveEscalations(explicitAutoResolveEscalations(m));
+        const r = resolveAutoResolveEscalations(explicitAutoResolveEscalations(m), process.env, parsed.repo);
         return { autoResolveEscalations: r.value, autoResolveEscalationsSource: r.source };
       })(),
     });

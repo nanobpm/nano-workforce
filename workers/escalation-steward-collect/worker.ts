@@ -13,21 +13,27 @@
 // reports `skippedOverlap` — the process's gateway then routes straight to done (a no-op tick), so
 // two steward runs never double-answer.
 import type { AppJobHandler, DataLayer } from "@nanobpm/urban";
-import { closerLookMaxRounds, countCloserLookRounds } from "../../app/closerLookSteward.ts";
+import { closerLookMaxRounds, countCloserLookRounds, isCloserLookRow } from "../../app/closerLookSteward.ts";
 import { fetchFullVariableValue } from "../../app/deliveryGraphProgress.ts";
 import { fullVariableReader } from "../../app/escalationPasses.ts";
 import {
   claimEscalations,
+  classifyEscalationEligibility,
+  countSubjectResolutions,
   DEFAULT_MIN_AGE_MS,
   ESCALATION_STEWARD_PROCESS_ID,
   type EscalationAutoResolution,
   finalRecordedTaskKeys,
-  isEligibleEscalation,
   liveClaimedTaskKeys,
+  loopGuardTripped,
   optInByProcessKey,
   optInBySubjectKey,
   readPriorAgentResult,
+  recordStewardTick,
+  type StewardTaskDiagnostic,
+  type StewardTaskOutcome,
   stewardRepoScope,
+  tallyStewardOutcomes,
 } from "../../app/escalationSteward.ts";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { assessmentHeadFromQuestion } from "../../app/humanAssessment.ts";
@@ -48,6 +54,29 @@ export async function withCloserLook(
   return { ...row, closerLook: { head, round: prior + 1, maxRounds, capReached: prior >= maxRounds } };
 }
 
+/** Pure: the skip reason for a readiness auto-ack candidate that is not auto-ack eligible, mirroring
+ *  {@link isReadinessAutoAckEligible}'s rules in order (review r4992539488). */
+export function readinessSkipReason(
+  row: Pick<UserTaskRow, "user_task_key" | "created_at">,
+  opts: { optedIn: boolean; minAgeMs: number; claimedUserTaskKeys: ReadonlySet<string>; priorDecisionKeys?: ReadonlySet<string>; at: number },
+): StewardTaskOutcome {
+  if (!opts.optedIn) return "opt_out";
+  if (opts.priorDecisionKeys?.has(row.user_task_key)) return "prior_decision";
+  if (opts.claimedUserTaskKeys.has(row.user_task_key)) return "claimed";
+  const openedAt = Date.parse(row.created_at);
+  if (Number.isNaN(openedAt)) return "stale";
+  return opts.at - openedAt >= opts.minAgeMs ? "unsupported" : "too_young";
+}
+
+/** Is a claimed task's resolution budget spent? Mirrors the record step's task-specific guard
+ *  (review r4992539517): a closer-look gate uses its own round cap (abstains when priorRounds >
+ *  maxRounds); every other task uses the generic subject loop guard. */
+async function budgetSpent(data: DataLayer, r: EscalationAutoResolution, maxRounds: number): Promise<boolean> {
+  if (r.subject_key == null || r.subject_key === "") return false;
+  if (isCloserLookRow(r)) return r.subject_type === "pr" && (await countCloserLookRounds(data, r.subject_key)) > maxRounds;
+  return loopGuardTripped(await countSubjectResolutions(data, r.subject_type, r.subject_key));
+}
+
 /** Test seam (issue #1637): a fake probe reader/runner for the readiness auto-acknowledge. */
 let readinessAutoAckDeps: Pick<ReadinessAutoAckDeps, "readProbe" | "runProbe"> | undefined;
 export function __setReadinessAutoAckDepsForTest(deps: Pick<ReadinessAutoAckDeps, "readProbe" | "runProbe"> | undefined): void {
@@ -66,6 +95,15 @@ interface Out extends Record<string, unknown> {
   skippedOverlap: boolean;
 }
 
+/** Diagnostics are best-effort: a failed write never blocks the tick. */
+async function recordTick(data: DataLayer, tick: Parameters<typeof recordStewardTick>[1]): Promise<void> {
+  try {
+    await recordStewardTick(data, tick);
+  } catch {
+    // read-only diagnostics; the tick's real work proceeds
+  }
+}
+
 const handler: AppJobHandler<In, Out> = async (job, app) => {
   const stewardKey = job.processInstanceKey != null ? String(job.processInstanceKey) : `steward-${Date.now()}`;
   const minAgeMs = typeof job.variables.minAgeMs === "number" && job.variables.minAgeMs >= 0 ? job.variables.minAgeMs : DEFAULT_MIN_AGE_MS;
@@ -75,6 +113,7 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   const prior = active.filter((i) => String(i.processInstanceKey) !== stewardKey);
   if (prior.length > 0) {
     app.log.info("escalation-steward collect: prior run still active — no-op tick", { active: prior.length });
+    await recordTick(app.data, { tickKey: stewardKey, at: new Date().toISOString(), skippedOverlap: true, open: 0, totals: tallyStewardOutcomes([]), tasks: [] });
     return { eligibleCount: 0, claimed: [], skippedOverlap: true };
   }
 
@@ -90,7 +129,8 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   // before anything below releases expired claims or re-claims.
   await reconcileReadinessAutoAcks(app.data, app.engine, (m) => app.log.warn(m));
   const claimedKeys = await liveClaimedTaskKeys(app.data);
-  for (const k of await finalRecordedTaskKeys(app.data)) claimedKeys.add(k);
+  const priorDecisionKeys = await finalRecordedTaskKeys(app.data);
+  for (const k of priorDecisionKeys) claimedKeys.add(k);
   const at = Date.now();
 
   // Resolve each task's opt-in from its owning subject. A top-level escalation's `process_key` IS the
@@ -105,6 +145,8 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   // can't cross-match. A task with no tracked subject either way is NOT opted in (fail-closed).
   const eligible: UserTaskRow[] = [];
   const readinessCandidates: UserTaskRow[] = [];
+  // Issue #1703: one diagnostic line per open task (identifiers + outcome; never the question text).
+  const outcomes = new Map<string, StewardTaskOutcome>();
   for (const row of open) {
     const procKey = row.process_key ?? "";
     const directOptIn = procKey !== "" ? optInByProc.get(procKey) : undefined;
@@ -113,10 +155,18 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
         ? directOptIn
         : row.subject_key != null && row.subject_key !== "" &&
           optInBySubject.get(`${row.subject_type}:${row.subject_key}`) === true;
-    if (isEligibleEscalation(row, { optedIn, minAgeMs, claimedUserTaskKeys: claimedKeys, at })) {
+    const reason = classifyEscalationEligibility(row, { optedIn, minAgeMs, claimedUserTaskKeys: claimedKeys, priorDecisionKeys, at });
+    if (reason === "eligible") {
       eligible.push(row);
+      outcomes.set(row.user_task_key, "eligible_not_processed");
     } else if (isReadinessAutoAckCandidate(row) && isReadinessAutoAckEligible(row, { optedIn, minAgeMs, claimedUserTaskKeys: claimedKeys, at })) {
       readinessCandidates.push(row);
+      outcomes.set(row.user_task_key, "readiness_auto_ack");
+    } else if (isReadinessAutoAckCandidate(row) && reason === "unsupported") {
+      // Review r4992539488: report the readiness path's OWN skip reason (it is never agent-answerable).
+      outcomes.set(row.user_task_key, readinessSkipReason(row, { optedIn, minAgeMs, claimedUserTaskKeys: claimedKeys, priorDecisionKeys, at }));
+    } else {
+      outcomes.set(row.user_task_key, reason);
     }
   }
 
@@ -137,7 +187,25 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
 
   const claimed = await claimEscalations(app.data, eligible, stewardKey);
   const maxRounds = closerLookMaxRounds();
-  app.log.info("escalation-steward collect", { open: open.length, eligible: eligible.length, claimed: claimed.length });
+  for (const r of claimed) {
+    // Diagnostics are best-effort (review r4992539541): a failed read must never discard claimed work.
+    outcomes.set(r.user_task_key, "processed");
+    try {
+      if (await budgetSpent(app.data, r, maxRounds)) outcomes.set(r.user_task_key, "budget");
+    } catch (err) {
+      app.log.warn(`escalation-steward collect: budget diagnostic failed for ${r.user_task_key}: ${String(err)}`);
+    }
+  }
+  const tasks: StewardTaskDiagnostic[] = open.map((row) => ({
+    userTaskKey: row.user_task_key,
+    elementId: row.element_id,
+    subjectType: row.subject_type ?? null,
+    subjectKey: row.subject_key ?? null,
+    outcome: outcomes.get(row.user_task_key) ?? "unsupported",
+  }));
+  const totals = tallyStewardOutcomes(tasks);
+  await recordTick(app.data, { tickKey: stewardKey, at: new Date(at).toISOString(), skippedOverlap: false, open: open.length, totals, tasks });
+  app.log.info("escalation-steward collect", { open: open.length, eligible: eligible.length, claimed: claimed.length, totals });
   // Serialise the claimed rows for the agent (the message/job envelope is scalar-only for lists, so
   // carry each as a compact JSON string the agent + record step parse).
   return {

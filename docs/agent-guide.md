@@ -290,6 +290,24 @@ default: every dispatch (feature, plan/epic, converge, delivery graph) that does
 `autoResolveEscalations` gets `true`; passing `false` still opts out. The start response's
 `effective.autoResolveEscalationsSource` says which applied (`explicit` or `default`).
 
+**Repository defaults.** `NANO_AUTO_RESOLVE_ESCALATIONS_REPOS` scopes the default to repositories:
+a comma-separated list of `owner/repo` (on) or `owner/repo=false` (off), case-insensitive. Precedence,
+highest first: an explicit run choice (`true` or `false`) → the repository entry → the project default.
+A repository default is still `source: default`, so it applies on creation, hand-off, adoption and
+retry exactly like the project default: it never overrides a recorded explicit opt-out and never
+widens a run on its own authority. Nothing is enabled unless you list it.
+
+**Why was a task skipped?** Every steward tick records, per open escalation task, one outcome:
+`opt_out` (work not opted in), `unsupported` (human-only/protected kind or form, or unknown context),
+`policy_filter` (refused by policy, e.g. a closer-look abstain category), `prior_decision` (already
+resolved/abstained), `claimed` (a live steward run holds it), `too_young` (under the minimum age),
+`stale` (unreadable timestamp), `budget` (claimed, but the subject's loop-guard budget is spent, so it
+will abstain), `readiness_auto_ack` (handled by the readiness auto-acknowledge),
+`eligible_not_processed` (eligible but not claimed this tick) or `processed`, plus per-tick totals.
+An overlap no-op tick is recorded with `skippedOverlap: true`. Read them with `listStewardEligibility`
+(`GET __BASE__/auto-resolutions/eligibility?subject=owner/repo%23123` or `?userTaskKey=…`); identifiers
+only, never the question text.
+
 **Opting in a live run.** Re-submitting with an explicit `autoResolveEscalations: true` switches it on
 for work already in flight: `nwf converge` adopts it onto a live PR loop, and `start feature` adopts it
 onto a live feature run (setting the run's durable flag). Adoption resolves like a fresh submit: an omitted field takes the project default too, while an explicit `false` never widens and a staged epic's explicit opt-out survives a default resubmission.
