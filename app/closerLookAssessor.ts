@@ -26,6 +26,7 @@ import { markerScanSince, securityTermIn, withKeyLock } from "./autoAccept.ts";
 import { writeCloserLook } from "./closerLook.ts";
 import { DEFERRED_LABEL, DEFERRED_LABEL_COLOR, DEFERRED_LABEL_DESCRIPTION, recordDeferredFollowUp } from "./deferredFollowUp.ts";
 import { assessmentAcceptMarker, assessmentQuestion } from "./humanAssessment.ts";
+import { parseIssue } from "./issueParse.ts";
 import { AUTO_ACCEPT_NOTE_MARKER } from "./operatorFeedback.ts";
 import { reviewHeadToken } from "./reviewWait.ts";
 
@@ -425,7 +426,7 @@ async function applyAssessmentExclusive(
     // A PENDING pre-upgrade acceptance already carries its follow-up URL: reconcile its label and
     // read-model row too (as autoAccept's pending-reuse path does), or it stays invisible to the
     // Deferred page and the release gate.
-    const n = Number(/\/issues\/(\d+)$/.exec(followUpUrl)?.[1] ?? Number.NaN);
+    const n = parseIssue(followUpUrl)?.number ?? Number.NaN;
     if (Number.isInteger(n) && n > 0) {
       const issue = assessorFollowUpIssue({ prKey: ctx.prKey, prUrl: `https://github.com/${ctx.repo}/pull/${ctx.prNumber}`, head: ctx.head, verdict: ctx.verdict, a });
       await gh.labelFollowUp(ctx.repo, n);
