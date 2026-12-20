@@ -1719,7 +1719,7 @@ components:
         from: { type: string }
         to: { type: string }
         filters: { type: object, additionalProperties: { type: string } }
-        by: { type: string, enum: [command, kind, scope, repo, model, agent, worker, stage, status] }
+        by: { type: string, enum: [command, kind, scope, repo, model, agent, worker, stage, status, repoSource] }
         groups: { type: array, items: { $ref: "#/components/schemas/ComputeGroup" } }
         collection: { $ref: "#/components/schemas/ComputeCollection" }
     ComputeGuidanceGroup:
@@ -7623,7 +7623,7 @@ paths:
       operationId: getComputeSummary
       x-cli:
         command: [compute, summary]
-      summary: Foreground Bash compute usage over a range (issue 1557) — totals and an hourly series of commands, CPU and wall seconds, per-command cost, max/P95 command RSS bytes, status and measurement-state counters, measurement coverage, and collection health (lag, truncation, errors, completeness). Reads the derived projection only. Filters by command, kind, scope, repo, model, agent, worker, stage, status.
+      summary: Foreground Bash compute usage over a range (issue 1557) — totals and an hourly series of commands, CPU and wall seconds, per-command cost, max/P95 command RSS bytes, status and measurement-state counters, measurement coverage, and collection health (lag, truncation, errors, completeness). Reads the derived projection only. Filters by command, kind, scope, repo, model, agent, worker, stage, status, repoSource (how repo was resolved — process, root, ambiguous, unlinked).
       security:
         - hookSecret: []
         - {}
@@ -7689,6 +7689,12 @@ paths:
           schema: { type: string }
           example: "COMMITTED"
           description: "Only commands whose status is this value (`unknown` selects unattributed ones)."
+        - name: repoSource
+          in: query
+          required: false
+          schema: { type: string, enum: [process, root, ambiguous, unlinked] }
+          example: "root"
+          description: "Only commands whose repo was resolved this way (issue 1705): `process` (exact process evidence), `root` (root fallback), `ambiguous` or `unlinked` (both reported as repo `unknown`)."
       responses:
         "200":
           description: The compute summary.
@@ -7713,7 +7719,7 @@ paths:
       operationId: getComputeBreakdown
       x-cli:
         command: [compute, breakdown]
-      summary: Foreground Bash compute usage grouped by one dimension (issue 1557) — command, kind, scope, repo, model, agent, worker, stage, status — highest CPU first; unattributed rows stay as the `unknown` group. Same metrics and filters as getComputeSummary.
+      summary: Foreground Bash compute usage grouped by one dimension (issue 1557) — command, kind, scope, repo, model, agent, worker, stage, status, repoSource — highest CPU first; unattributed rows stay as the `unknown` group. Same metrics and filters as getComputeSummary.
       security:
         - hookSecret: []
         - {}
@@ -7730,7 +7736,7 @@ paths:
           required: false
           schema:
             type: string
-            enum: [command, kind, scope, repo, model, agent, worker, stage, status]
+            enum: [command, kind, scope, repo, model, agent, worker, stage, status, repoSource]
           description: "The dimension to group by (default command)."
         - name: command
           in: query
@@ -7786,6 +7792,12 @@ paths:
           schema: { type: string }
           example: "COMMITTED"
           description: "Only commands whose status is this value (`unknown` selects unattributed ones)."
+        - name: repoSource
+          in: query
+          required: false
+          schema: { type: string, enum: [process, root, ambiguous, unlinked] }
+          example: "root"
+          description: "Only commands whose repo was resolved this way (issue 1705): `process` (exact process evidence), `root` (root fallback), `ambiguous` or `unlinked` (both reported as repo `unknown`)."
       responses:
         "200":
           description: The compute breakdown.

@@ -18,6 +18,7 @@
 import type { SqliteDb } from "@nanobpm/urban";
 import type { ComputeBreakdown, ComputeCollection, ComputeGroup, ComputeMetrics, ComputePoint, ComputeSummary } from "../nano-generated/api-io.d.ts";
 import { canonicalProducedAt } from "./computeCollect.ts";
+import { normalizeRepo, repoEvidence, resolveRepo } from "./computeRepo.ts";
 import { readEnv } from "./contracts.ts";
 
 export type { ComputeBreakdown, ComputeCollection, ComputeMetrics, ComputeSummary };
@@ -34,7 +35,7 @@ export function parseComputeRange(raw: string | null | undefined): ComputeRange 
 }
 
 /** Breakdown dimensions. `command` is the command family; `model` has no source yet, so it is `unknown`. */
-export const COMPUTE_DIMENSIONS = ["command", "kind", "scope", "repo", "model", "agent", "worker", "stage", "status"] as const;
+export const COMPUTE_DIMENSIONS = ["command", "kind", "scope", "repo", "model", "agent", "worker", "stage", "status", "repoSource"] as const;
 export type ComputeDimension = (typeof COMPUTE_DIMENSIONS)[number];
 
 export function parseComputeDimension(raw: string | null | undefined): ComputeDimension | null {
@@ -55,6 +56,8 @@ export interface ComputeRow {
   kind: string;
   scope: string;
   repo: string;
+  /** How `repo` was resolved (app/computeRepo.ts): process | root | ambiguous | unlinked. */
+  repoSource: string;
   model: string;
   agent: string;
   worker: string;
@@ -117,9 +120,9 @@ function nz(v: string | null | undefined): string {
   return v === null || v === undefined || v.trim() === "" ? UNKNOWN : v;
 }
 
-/** The attributed rows produced in [fromIso, toIso). Repo comes from the feature run owning the
- *  (root) process instance, else the plan (epic) run owning it (epic-child fan-out instances root at
- *  the plan). Agent comes from the job attempt. The attempt row records only the FIRST leasing worker
+/** The attributed rows produced in [fromIso, toIso). Repo is the WORKFLOW owner resolved by the
+ *  canonical app/computeRepo.ts (exact process evidence first, root fallback, ambiguous/unlinked stay
+ *  `unknown` with their reason in `repoSource`). Agent comes from the job attempt. The attempt row records only the FIRST leasing worker
  *  (recordAgentJobAttempt never overwrites it), so it is lease-specific only for a job that was
  *  leased once: when the job's commands span more than one activation (lease) the worker is
  *  `unknown` for all of them, and a command produced before the recorded activation is `unknown`
@@ -131,7 +134,8 @@ export function computeRows(db: SqliteDb, fromIso: string, toIso: string): Compu
     command_family: string;
     command_kind: string;
     command_scope: string;
-    repo: string | null;
+    process_instance_key: string | null;
+    root_process_instance_key: string | null;
     agent: string | null;
     worker: string | null;
     element_id: string | null;
@@ -142,10 +146,7 @@ export function computeRows(db: SqliteDb, fromIso: string, toIso: string): Compu
     max_rss_bytes: number | null;
   }>(
     `SELECT u.produced_at, u.command_family, u.command_kind, u.command_scope,
-            COALESCE(
-              (SELECT fr.repo FROM feature_runs fr WHERE fr.process_key IN (u.root_process_instance_key, u.process_instance_key) LIMIT 1),
-              (SELECT p.repo FROM plans p WHERE p.process_key IN (u.root_process_instance_key, u.process_instance_key) LIMIT 1)
-            ) AS repo,
+            u.process_instance_key, u.root_process_instance_key,
             a.job_type AS agent,
             CASE WHEN COALESCE(ac.n, 0) <= 1 AND a.worker_changed_at IS NULL
                   AND (a.activated_at IS NULL OR julianday(u.produced_at) >= julianday(a.activated_at))
@@ -158,12 +159,16 @@ export function computeRows(db: SqliteDb, fromIso: string, toIso: string): Compu
       WHERE u.produced_at >= ? AND u.produced_at < ?`,
     [canonicalProducedAt(fromIso) ?? fromIso, canonicalProducedAt(toIso) ?? toIso],
   );
-  return rows.map((r) => ({
+  const evidence = repoEvidence(db, rows.flatMap((r) => [r.process_instance_key, r.root_process_instance_key]));
+  return rows.map((r) => {
+    const owner = resolveRepo(evidence, r.process_instance_key, r.root_process_instance_key);
+    return {
     producedAt: r.produced_at,
     command: nz(r.command_family),
     kind: nz(r.command_kind),
     scope: nz(r.command_scope),
-    repo: nz(r.repo),
+    repo: nz(owner.repo),
+    repoSource: owner.source,
     model: UNKNOWN,
     agent: nz(r.agent),
     worker: nz(r.worker),
@@ -173,7 +178,8 @@ export function computeRows(db: SqliteDb, fromIso: string, toIso: string): Compu
     cpuUs: r.cpu_us,
     wallUs: r.wall_us,
     maxRssBytes: r.max_rss_bytes,
-  }));
+    };
+  });
 }
 
 export function parseComputeFilters(query: Record<string, string | undefined | null>): ComputeFilters {
@@ -187,7 +193,8 @@ export function parseComputeFilters(query: Record<string, string | undefined | n
 
 function applyFilters(rows: readonly ComputeRow[], f: ComputeFilters): ComputeRow[] {
   const keys = COMPUTE_DIMENSIONS.filter((d) => f[d] !== undefined);
-  return rows.filter((r) => keys.every((d) => r[d] === f[d]));
+  // Repo compares on the canonical (lower-cased) spelling, the same as the grouping key.
+  return rows.filter((r) => keys.every((d) => (d === "repo" ? r.repo === (normalizeRepo(f.repo) ?? UNKNOWN) : r[d] === f[d])));
 }
 
 /** Collection health, read from the collector's own state. Distinct from coverage. Lag is computed
