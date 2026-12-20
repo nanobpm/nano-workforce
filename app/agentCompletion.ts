@@ -589,8 +589,12 @@ export async function completeUserTaskAttributed(
     // The completion did not take — roll the attribution row back so the ledger reflects only
     // completions that actually happened, and let the caller retry. The rollback is best-effort:
     // if the delete itself throws, the engine failure remains the primary signal we re-raise.
+    // Guarded on `reverted = 0`: an operator may revert this attribution while the engine call is in
+    // flight, and that reverted row is the operator's veto (review r4991208087) — deleting it would let
+    // a later reconcile re-attribute and replay the acknowledgement. One atomic statement, no
+    // read-then-delete window.
     try {
-      await taskCompletions(data).delete(completionId);
+      await data.open().exec(`DELETE FROM "task_completions" WHERE "id" = ? AND "reverted" = 0`, [completionId]);
     } catch {
       // swallow — never let a rollback failure mask the original engine error
     }
