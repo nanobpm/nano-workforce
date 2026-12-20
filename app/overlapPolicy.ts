@@ -18,6 +18,15 @@
 // Overlap works on UNITS: a changed file maps to the first area whose globs match it (`area:<name>`),
 // or to itself when it is in no area. `editAnywhere` files never form a unit (append-style files:
 // a rebase keeps both sides). Without either key, units are files — unchanged behaviour.
+//
+// Automatic ordering is OFF by default (issue #1496): overlaps are still detected and shown as
+// `informational`, but they add no `pr_dependencies` edge (so no `waiting_deps`). The merge queue and
+// the rebase agent handle the conflicts. A repo opts back into the old serialisation with
+//
+//   "overlap": { "serialize": true, "minSharedFiles": 3 }
+//
+// `minSharedFiles` (default 1) is the fewest shared significant files a pair needs before it is
+// ordered; a smaller overlap stays informational. Explicit `Depends-on:` / `--dependsOn` always block.
 
 /** Paths ignored by default: tests, scenario/docs Markdown and generated docs (#1279). */
 export const DEFAULT_OVERLAP_IGNORE: readonly string[] = [
@@ -31,6 +40,10 @@ export const DEFAULT_OVERLAP_IGNORE: readonly string[] = [
 ];
 
 export interface OverlapPolicy {
+  /** Order overlapping PRs with an automatic dependency edge (issue #1496: default false). */
+  serialize: boolean;
+  /** With `serialize`, the fewest shared significant files that order a pair (default 1). */
+  minSharedFiles: number;
   /** Globs of changed files that never count toward an overlap. */
   ignore: readonly string[];
   /** Release a waiting follower once its leader has had MORE than this many convergence rounds. */
@@ -46,6 +59,8 @@ export interface OverlapPolicy {
 }
 
 export const DEFAULT_OVERLAP_POLICY: OverlapPolicy = {
+  serialize: false,
+  minSharedFiles: 1,
   ignore: DEFAULT_OVERLAP_IGNORE,
   maxLeaderRounds: 4,
   maxLeaderEscalatedMinutes: 30,
@@ -140,6 +155,8 @@ export function parseOverlapPolicy(raw: unknown): OverlapPolicy {
     ? raw.ignore.filter((g): g is string => typeof g === "string" && g.trim() !== "").map((g) => g.trim())
     : undefined;
   return {
+    serialize: raw.serialize === true,
+    minSharedFiles: positiveInt(raw.minSharedFiles) ?? DEFAULT_OVERLAP_POLICY.minSharedFiles,
     ignore: ignore ?? DEFAULT_OVERLAP_IGNORE,
     maxLeaderRounds: positiveInt(raw.maxLeaderRounds) ?? DEFAULT_OVERLAP_POLICY.maxLeaderRounds,
     maxLeaderEscalatedMinutes: positiveInt(raw.maxLeaderEscalatedMinutes) ?? DEFAULT_OVERLAP_POLICY.maxLeaderEscalatedMinutes,

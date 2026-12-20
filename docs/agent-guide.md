@@ -91,6 +91,12 @@ curl -sS -X POST __BASE__/actions/start/convergence-loop \
 | `agentSlaTimeout` | string | OPTIONAL per-run agent SLA (issue #1160): an ISO-8601 duration (e.g. `"PT4H"`) bounding this run's agent steps instead of the global `NANO_PR_AGENT_SLA_TIMEOUT` (default `PT2H`). Capped at `PT8H`; a malformed, zero or larger value is a `400` (`nwf start feature\|pr --agentSlaTimeout=PT4H`). Omitted ⇒ a `size:large` label on the issue/PR selects `PT4H`, else the global default (precedence: explicit > label > per-job-type default > global default). The implement (`senior:feature`) job alone has a per-type default of `PT3H` (`NANO_PR_AGENT_SLA_TIMEOUT_FEATURE`, issue #1336; source `type:senior:feature`); every other agent job keeps `PT2H`. A feature's PR (convergence + merge loops) inherits the run's SLA. Echoed as `effective.agentSla` `{timeout, source}`, shown as **Agent SLA** on the feature page, and named in the SLA escalation question. Also accepted by the feature start door. |
 | `customInstructions` | string | OPTIONAL free-text steering appended to **every** converge round's agent prompt (review-round and adversarial-review) under a `## Operator custom instructions` block — e.g. `"commit as josh.wulf@camunda.com"`, `"don't touch file X"`, `"keep the diff small"`. Blank/whitespace is treated as absent (the prompt stays byte-identical to no-instructions); a non-string is a `400`. Persists across reconverge re-dispatches. Read it back as `hasCustomInstructions` on the PR's `/status` row. |
 
+Overlapping PRs (shared changed files) are **not** ordered automatically (issue #1496): the
+overlap is shown as informational and the merge queue and rebase agent handle conflicts. To
+make a PR wait, declare it with `Depends-on: owner/repo#N` in the PR body or `dependsOn`. A
+repo can opt into automatic ordering with `"overlap": { "serialize": true, "minSharedFiles": N }`
+in its merge-protocol descriptor.
+
 Idempotent on the PR key: re-POSTing refreshes the record instead of starting a second
 loop. The 202 response echoes `prKey` and `processInstanceKey`.
 
@@ -146,6 +152,61 @@ in the repo has finished — including runs started before the lock shipped, whi
 shared holders — and no other run starts while it holds the repo. A waiting run shows status
 `waiting_lock`. The lock is released when the run ends, and on `nwf cancel`.
 
+**How the repo lock behaves (issues #1290, #1315–#1320).** One readers-writer lock per repo, held
+in `repo_locks` (`app/repoLockStore.ts`; the grant rule is `planGrants` in `app/repoLock.ts`: FIFO with
+writer priority — shared runs are granted side by side unless an exclusive request is held or queued
+ahead; an exclusive request is granted when it is first in the queue and nothing is held).
+
+- **Where it is acquired.** Every run that writes to a repo takes the lock in a `lock-wait`
+  subprocess (`lock.acquire` → granted? → else an event-based wait on `lock-granted` racing a
+  re-check timer, then acquire again): `feature.bpmn` before implementing (its run's mode);
+  `plan-fanout.bpmn` once per plan, before planning, under the run key `plan:<planKey>` (one hold
+  for the whole plan, not per cell); compiled delivery-graph agent steps (`app/deliveryGraphCompiler.ts`)
+  per step, always `shared` — a graph is never dispatched exclusive, so its steps never block each
+  other; `convergence-loop.bpmn` (PR runs, always `shared`) before the first round, unless the PR is
+  covered by a parent hold (below). A PR run already in flight when an exclusive request arrives
+  keeps its shared hold and finishes. Runs started before the lock shipped count as
+  implicit shared holders until they end.
+- **Covering holds vs. PR-owned rows.** A child PR run is **covered** by its parent's hold when that
+  hold is `held`: the owning feature run (`feature_runs.pr_key`) or the owning plan-fanout run
+  (`plan:<planKey>`, via `plan_tasks.pr_key`/`draft_pr_key`) — see `grantCoveredPrRun`. A queued parent
+  covers nothing yet (the child keeps waiting), and an `exclusive` request is never satisfied by a
+  merely `shared` cover.
+  - *Feature parent.* A child with no PR-owned row stays row-less and runs under the feature's row,
+    so `nwf lock status` shows only the feature's run key, and that is the key to release. If the PR
+    already acquired its own row before the feature association was recorded, that row is kept (and a
+    queued one is granted in place under the cover — `grantRowRedundantUnderCover`), so **both** keys
+    are holders and both must be released. The feature's
+    own `lock-release` passes `retainWhileChildPrLive`, so its hold (and its mode) is **retained** while
+    the child PR run is live — an exclusive feature keeps exclusive protection through convergence and
+    merge — and is freed when the PR run's terminal release finds the PR settled.
+  - *Plan parent.* The plan hold is never retained for, or parked by, one slice. A row-less slice
+    granted under it gets its **own** row under its `pr_key` (its requested mode, `held` — or `queued`
+    if it asked for `exclusive` under the plan's `shared` hold), so it keeps protection after the plan's
+    hold ends. The plan's `plan:` prefix keeps its row and `lock-granted` correlation distinct from a
+    feature run of the same issue key (`lockRunKeyOf`).
+  - *No cover.* The PR run acquires its own row under its `pr_key`.
+
+  A PR-owned row follows the PR across its convergence/merge instances (`rebindRepoLock`) and is fenced
+  by `process_key` (`fencePrOwner` on cancel, plus the incarnation guard on release), so a superseded
+  instance's late release never frees its successor's lock. Locks are released on the owning process's
+  terminal and cancel paths (merged, abandoned, cancelled, failed) and by `nwf cancel`.
+- **Bounded wait (`drainTimeout`).** Each `lock-wait` carries an interrupting timer boundary
+  (`lockDrainTimeout`, default `PT6H`). When it fires, a `lock-drain-escalation` asks a human, naming
+  the repo: `{ "resolution": "wait" }` waits another round, `{ "resolution": "abandon" }` ends the run
+  (and releases its row).
+- **Reconciler (restart safety).** A poller pass (`pollRepoLocks`, `app/repoLockReconciler.ts`)
+  tombstones any live row whose run has reached a terminal state in the read model (a run it does
+  not know is left alone) and re-runs the grant rule, so an exclusive request is granted on the pass
+  after the last holder ends, even if a `lock-granted` publish was lost.
+- **Inspect and override.** `nwf lock status [repo]` (`GET /app/api/locks?repo=owner/repo`) lists,
+  per repo, the holders (`implicit: true` for legacy runs), the FIFO queue (`position`, `since`, and
+  `waitingFor` — the runs it drains behind), and `exclusivePending`/`draining`, summarised as e.g.
+  `exclusive pending: o/r#12, draining 4 runs`. `nwf lock release <repo> <runKey>`
+  (`POST /app/api/actions/lock/release { repo, runKey, actor?, reason? }`) is the operator-only,
+  audited override for a stuck holder: it releases the row and grants the next waiter (`404` when the
+  run holds nothing). It is not on the MCP surface — agents escalate instead.
+
 Idempotent on the plan key. The 202 response echoes `planKey` and `processInstanceKey`, and the
 plan's PRs appear in `/status` as ordinary convergence loops. Both doors accept
 `autoResolveEscalations` (absent ⇒ `NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT`), and it propagates to every child the run spawns.
@@ -195,6 +256,7 @@ agent identity for attribution.
 | Implementation task (`feature-escalation`) | `{ "resolution": "answer", "answer": "…" }` or `{ "resolution": "abandon" }` |
 | Plan review (`plan-review-decision`) | `{ "directive": "revise", "notes": "…" }` (fresh review budget) or `{ "directive": "proceed" }` |
 | Trial merge (`trial-merge-decision`) | `{ "action": "rebase", "notes": "…" }`; `action` is `proceed`, `rebase` or `abandon` (`notes` optional) |
+| Feature readiness preflight (`readiness-escalation-pf`) | `{ "resolution": "acknowledge" }` keeps waiting: the gate re-checks silently and dispatches once the blocker lands, re-escalating only if it is still not ready after `P1D` (not every `probeTimeout`; runs started on a pre-#1350 `feature` definition stay pinned and keep the old cadence); while acknowledged, the last-attempt capability verification also runs on that `P1D` cadence; `{ "resolution": "abandon" }` ends the run |
 
 ```bash
 # tool: completeUserTask
@@ -295,6 +357,40 @@ evidence-backed findings as GitHub issues labelled `friction`. It is **off by de
   owned by the singleton `friction_sweep_lock` lease (`NANO_FRICTION_LEASE_MS`, default 6h), so an
   overlapping instance records itself as `skipped`, and an expired or orphaned lease is taken over.
 - **Turn it off** by unsetting `NANO_FRICTION_REPO`; no new sweep starts.
+- **Real signal times.** Each signal stores `occurred_at`: the transcript record's own time, the
+  self-report's capture time (when the agent's result was recorded), a timed-out job's deadline, or
+  the escalation's time. Incidents and failed jobs carry no time (null). Issue bodies and "Seen again"
+  comments print the range of real times (`occurred 2026-12-17 03:42–03:48Z`); the sweep window is
+  shown after it as secondary information.
+- **Covered signals.** Every filed or commented issue records the signal fingerprints it covers
+  (`friction_issue_signals`). A later finding whose slug differs but whose signals overlap lands on
+  the same issue as a recurrence.
+- **Outage windows.** When an outage (engine down, a bad deploy) produced a burst of timeouts,
+  incidents or escalations, declare it:
+
+  ```bash
+  curl -s -X POST -H 'content-type: application/json' "$NWF/app/api/actions/friction/outage" \
+    -d '{"start":"2026-12-17T03:02:00Z","end":"2026-12-17T04:22:00Z","reason":"engine outage"}'
+  ```
+
+  Signals whose `occurred_at` falls inside a window stay recorded, but they don't count toward the
+  filing thresholds, recurrence comments, reopening or fix regressions. Signals with no known time
+  are never excluded.
+- **Checking a fix.** When a fix for a friction issue is deployed, record it:
+
+  ```bash
+  curl -s -X POST -H 'content-type: application/json' "$NWF/app/api/actions/friction/fixed" \
+    -d '{"issue":53,"version":"v0.263.0","deployedAt":"2026-12-17T09:00:00Z"}'
+  ```
+
+  (`repo` defaults to `NANO_FRICTION_REPO`; re-marking resets the check.) On every sweep after that:
+  - a covered signal with `occurred_at` after the deploy time, outside any outage window, is a
+    regression: the issue gets a comment with those occurrences and is reopened;
+  - otherwise, once `NANO_FRICTION_VERIFY_RUNS` (default 20) distinct agent runs that started after the deploy have been swept
+    with zero hits, the issue gets a `verified: 0 occurrences across N runs since <version> deployed`
+    comment and is closed as completed.
+
+  Signals that occurred at or before the deploy time never comment on or reopen a fixed issue.
 
 ### Open intermittent-test issues (the hourly sweep)
 
@@ -355,6 +451,26 @@ The merge-stage statuses only ever appear when the run's merge policy is effecti
 `merge` block in `/status` (§0) to distinguish "merge requested but disabled by env"
 (`blockedBy: "env"`) and "waiting for human approval" (`blockedBy: "human-approval"`) from
 "converge-only" (`requested: false`).
+
+### Conflict strategy: merge or rebase (per repo)
+
+When a PR conflicts with or lags its base, the agent that updates the branch — the merge loop's
+`senior:rebase`, and `senior:fix-ci` / the review round when they bring the branch up to date —
+follows ONE per-repo **conflict strategy** (`app/conflictStrategy.ts`). The app resolves it when
+the convergence / merge loop starts, seeds it as `conflictStrategy`, and appends a
+"Conflict strategy (authoritative)" section to the agent's prompt; the agent never chooses it.
+
+- **`merge`** (default): with no conflict, GitHub's update-branch (`PUT /pulls/{n}/update-branch`,
+  pinned to `expected_head_sha`); with a conflict, `git merge origin/<base>` on the work branch,
+  resolve once, run the affected tests, push normally. **Never force-pushes**, so review threads and
+  head-bound markers on earlier commits stay valid.
+- **`rebase`**: rebase in place on the work branch (never a scratch branch or detached HEAD) and
+  push with `--force-with-lease` — for repos that forbid merge commits in PR history.
+
+Resolution order: the operator setting `NANO_CONFLICT_STRATEGY` (`owner/repo=merge;owner/other=rebase`)
+→ the built-in seed (`camunda/camunda` = `rebase`: it forbids merge commits but has no detectable
+rule) → **detection**: `rebase` when the base branch's rules (rulesets) or classic protection include
+`required_linear_history` → otherwise `merge`. A failed detection read falls back to `merge`.
 
 ### Overlap units: areas and edit-anywhere files
 

@@ -11,6 +11,7 @@ import { _clearMergeProtocolCache } from "../../app/mergeProtocol.ts";
 import { reviewHeadToken } from "../../app/reviewWait.ts";
 import { noopLog } from "../../test/log.ts";
 import { withDependencyLock } from "../../app/service.ts";
+import { githubCancelSignal } from "../../app/githubTransient.ts";
 import handler, { makeHandler, readBackstopWithRetry, phaseCappedTimeoutMs, productionCarry } from "./worker.ts";
 
 function fakeApp() {
@@ -21,6 +22,8 @@ function fakeApp() {
   return {
     app: {
       data: {
+        // Raw SQL surface: the closed-PR abandon releases the PR run's repo lock (issue #1316); no lock rows here.
+        open: () => ({ exec: async () => ({ changed: 0 }), query: async () => [] }),
         table(name: string, key: string) {
           const store = (stores[name] ??= []);
           return {
@@ -1706,6 +1709,95 @@ test("pr.merge #1140: a refusal after the write-ahead reservation releases the r
   });
 });
 
+// Issue #901 (PR #1396 review): the CI-refusal classification for a land-time `blocked`.
+const refusingRoutes = (url: string): Response | null => {
+  if (/\/pulls\/\d+\/merge$/.test(url)) return new Response("Required status check failing", { status: 405 });
+  if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, mergeable_state: "blocked" }));
+  return null;
+};
+const redState = (head: string) =>
+  ({ failingChecks: 2, failingCheckNames: ["rustfmt", "lint"], headRefOid: head }) as any;
+function refusalHandler(readPrState: () => Promise<any>) {
+  return makeHandler({
+    readReview: async () => ({ body: "lgtm", commitId: "reviewedhead" }),
+    readHeadSha: async () => "reviewedhead",
+    readPrState,
+  });
+}
+const job901 = { variables: { prKey: "acme/widgets#9", repo: "acme/widgets", prNumber: 9 } } as any;
+
+test("#901: a refused merge re-reads checks AFTER the refusal and reports the attempted head's failures", async () => {
+  await withGithub(refusingRoutes, async () => {
+    const { app } = fakeApp();
+    let reads = 0;
+    const out = (await refusalHandler(async () => (reads++, redState("reviewedhead")))(job901, app)) as Record<string, unknown>;
+    assertEquals(reads, 1);
+    assertEquals(out.blockedByChecks, true);
+    assertEquals(out.attemptFailingChecks, 2);
+    assertEquals(out.attemptFailingChecksList, "rustfmt\nlint");
+  });
+});
+
+test("#901: a timed-out post-refusal check read is CANCELLED, not left running past the lock", async () => {
+  await withGithub(refusingRoutes, async () => {
+    const { app } = fakeApp();
+    let aborted = false;
+    const h = makeHandler({
+      readReview: async () => ({ body: "lgtm", commitId: "reviewedhead" }),
+      readHeadSha: async () => "reviewedhead",
+      holdReadBudgetMs: 20,
+      readPrState: () =>
+        new Promise<any>((_, reject) => {
+          const signal = githubCancelSignal();
+          signal?.addEventListener("abort", () => {
+            aborted = true;
+            reject(new Error("aborted"));
+          });
+        }),
+    });
+    const out = (await h(job901, app)) as Record<string, unknown>;
+    assertEquals(out.blockedByChecks, false);
+    assertEquals(aborted, true);
+  });
+});
+
+test("#901: a post-refusal check read of a DIFFERENT head is not trusted", async () => {
+  await withGithub(refusingRoutes, async () => {
+    const { app } = fakeApp();
+    const out = (await refusalHandler(async () => redState("otherhead"))(job901, app)) as Record<string, unknown>;
+    assertEquals(out.blockedByChecks, false);
+  });
+});
+
+test("#901: an unreadable post-refusal check read keeps the escalation", async () => {
+  await withGithub(refusingRoutes, async () => {
+    const { app } = fakeApp();
+    const out = (await refusalHandler(async () => {
+      throw new Error("boom");
+    })(job901, app)) as Record<string, unknown>;
+    assertEquals(out.blockedByChecks, false);
+  });
+});
+
+test("#901: a manual-UI protocol block is never a CI refusal, even with a red check, and carries an explicit false", async () => {
+  await withGithub(
+    (url) => {
+      if (/\/contents\/AGENTS\.md$/.test(url))
+        return new Response('# r\n\n```merge-protocol\n{ "land": { "method": "ui" } }\n```\n');
+      if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, mergeable_state: "clean" }));
+      return null;
+    },
+    async () => {
+      const { app } = fakeApp();
+      let reads = 0;
+      const out = (await refusalHandler(async () => (reads++, redState("reviewedhead")))(job901, app)) as Record<string, unknown>;
+      assertEquals(out.mergeStatus, "blocked");
+      assertEquals(out.blockedByChecks, false);
+      assertEquals(reads, 0);
+    },
+  );
+});
+
 // Issue #1246: every GitHub/Mergify call inside the land-time dependency lock carries a transport
 // deadline, so a hung call can never hold the lock (overlap enrollment waits on it while holding the
 // repo-wide overlap lock). An expired merge is UNCERTAIN: its write-ahead reservation stays outstanding.
@@ -1743,6 +1835,40 @@ test("pr.merge #1246: a hung native merge PUT is aborted at the lock-section dea
   );
 });
 
+test("#901: an UNCERTAIN merge failure (5xx) on a red head never routes to fix-ci", async () => {
+  await withGithub(
+    (url) => {
+      if (/\/pulls\/\d+\/merge$/.test(url)) return new Response("upstream error", { status: 502 });
+      if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, mergeable_state: "blocked" }));
+      return null;
+    },
+    async () => {
+      const { app } = fakeApp();
+      let reads = 0;
+      const out = (await refusalHandler(async () => (reads++, redState("reviewedhead")))(job901, app)) as Record<string, unknown>;
+      assertEquals(out.mergeStatus, "blocked");
+      assertEquals(out.blockedByChecks, false);
+      assertEquals(reads, 0);
+    },
+  );
+});
+test("#901: a known non-CI refusal (merge conflict) on a red head never routes to fix-ci (PR #1396 review)", async () => {
+  await withGithub(
+    (url) => {
+      if (/\/pulls\/\d+\/merge$/.test(url)) return new Response("Pull Request is not mergeable: merge conflict", { status: 405 });
+      if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, mergeable_state: "dirty" }));
+      return null;
+    },
+    async () => {
+      const { app } = fakeApp();
+      let reads = 0;
+      const out = (await refusalHandler(async () => (reads++, redState("reviewedhead")))(job901, app)) as Record<string, unknown>;
+      assertEquals(out.mergeStatus, "blocked");
+      assertEquals(out.blockedByChecks, false);
+      assertEquals(reads, 0);
+    },
+  );
+});
 test("pr.merge #1246: a hung merge-protocol read inside the lock retries instead of holding the lock", async () => {
   await withGithub(
     (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, mergeable_state: "clean" })) : null),

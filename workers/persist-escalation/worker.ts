@@ -26,7 +26,8 @@ import { classifyEscalation } from "../../app/escalationTaxonomy.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
 import { getRunAgentSla } from "../../app/runAgentSla.ts";
 import { serialTx } from "../../app/serialTx.ts";
-import { ensurePr, parsePr } from "../../app/service.ts";
+import { ensurePr, ORPHANED_PR_STATUS, parsePr, terminatePrLoop } from "../../app/service.ts";
+import { WORKSPACE_FAULT_KIND } from "../../app/workspaceFault.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
 // Input typed off the model data envelope (`EscalationIn` in convergence-loop.bpmn) — ADR 0040.
@@ -56,6 +57,23 @@ function transcriptOf(vars: Record<string, unknown>): string | null {
 // from the durable history. Reuses the `nonBlank` domain rule (blank/absent -> NULL column).
 function workerOf(vars: Record<string, unknown>): string | undefined {
   return nonBlank(vars.agent);
+}
+
+/** PR-row statuses after which a run is RESOLVED: no escalation may be opened or stamped on top of them
+ * (PR #1457 review) — a late delivery would otherwise overwrite `merged`/`orphaned` with `escalated`. */
+export const RESOLVED_PR_STATUSES: ReadonlySet<string> = new Set(["merged", "abandoned", ORPHANED_PR_STATUS]);
+
+type PrFenceRow = { pr_key: string; process_key: string | null; status?: string | null };
+
+/** Why a job may NOT escalate on `row`: `superseded` (another run owns it), `resolved:<status>` (the run
+ * already reached a resolved terminal), or null (may escalate). Ownership fails open when either identity
+ * is absent (fresh row / unit fixtures), matching the converge-gate `ownsRun` rule. */
+export function escalationRejection(row: PrFenceRow | undefined, processInstanceKey: string | null): string | null {
+  if (!row) return null;
+  const owner = row.process_key ?? null;
+  if (owner !== null && processInstanceKey !== null && String(owner) !== processInstanceKey) return "superseded";
+  if (typeof row.status === "string" && RESOLVED_PR_STATUSES.has(row.status)) return `resolved:${row.status}`;
+  return null;
 }
 
 const handler: AppJobHandler<In> = async (job, app) => {
@@ -107,10 +125,37 @@ const handler: AppJobHandler<In> = async (job, app) => {
     // rounds, …) may carry a STALE envelope from an earlier agent job, so it never suppresses.
     supervisorPushed: slaQuestion === undefined && job.elementId === AGENT_VERDICT_ELEMENT && supervisorPush(job.variables).pushed,
   });
-  if (disposition !== "decision-required" || question === undefined) {
-    return { escalationId: null, escalated: false, agentSlaJobType: null };
-  }
-  const kind = status === "needs_input" ? "question" : "blocker";
+  // Ownership fence (issue #1139): EVERY escalation arm — agent verdict, converge-gate block, a stale
+  // merge-loop's deps timeout on a pre-change definition — funnels through this ONE writer, so it is
+  // fenced here once rather than at each caller. A job whose process instance no longer owns the PR row
+  // (`pull_requests.process_key` names another run) is superseded: it opens nothing and never stamps the
+  // replacement run's row `escalated`. Fails open only when either identity is absent (fresh row / unit
+  // fixtures), matching the converge-gate `ownsRun` rule. `escalated:false` routes both loops' gateways
+  // away from the durable answer wait. The fence runs BEFORE the non-escalation early return below
+  // (PR #1457 review): a superseded job that would merely return `escalated:false` (supervisor-push
+  // suppression, blank question) would otherwise route on to pr.persist-round and overwrite the
+  // replacement run's `current_round`.
+  const pik = job.processInstanceKey != null ? String(job.processInstanceKey) : null;
+  const NOT_ESCALATED = { escalationId: null, escalated: false, agentSlaJobType: null };
+  // A rejected delivery must NOT continue its loop: returning the ordinary `escalated:false` would route a
+  // superseded merge loop on to `pr.arm-merge` / a convergence loop on to `pr.persist-round`, mutating the
+  // replacement run's row (PR #1457 review). Terminate the stale instance through the canonical loop door
+  // instead — this works on every deployed process definition, since it needs no model change.
+  // Cancellation is STRICT: a swallowed cancel failure would complete this job with `escalated:false`
+  // while the stale instance stays live and routes on to mutate the replacement run's row. Throwing fails
+  // the job instead (retried / incident), so the stale instance can never proceed past this step.
+  const reject = async (reason: string) => {
+    console.log(`[persist-escalation]: ${prKey} ${reason} (instance ${pik}) — no escalation opened; terminating the stale instance`);
+    if (pik !== null && app.engine) await terminatePrLoop(app.data, app.engine, prKey, pik, `stale escalation rejected (${reason})`, true);
+    return NOT_ESCALATED;
+  };
+  const pre = escalationRejection(await app.data.table<PrFenceRow>("pull_requests", "pr_key").get(prKey), pik);
+  if (pre !== null) return reject(pre);
+  if (disposition !== "decision-required" || question === undefined) return NOT_ESCALATED;
+  // Issue #1548: `pr.workspace-fault` routed a streak of no-workspace rounds here — a distinct
+  // infrastructure escalation, and those rounds are NOT review rounds (no round row).
+  const workspaceFault = job.variables.workspaceFaultEscalate === true;
+  const kind = workspaceFault ? WORKSPACE_FAULT_KIND : status === "needs_input" ? "question" : "blocker";
   // Issue #1424: the harness does not always complete the job with an `agent` variable, which left
   // `escalations.worker` NULL so nobody could tell which host serviced the round. Fall back to the
   // poller's activation ledger: the leasing worker of the latest activated agent job in this instance.
@@ -140,7 +185,7 @@ const handler: AppJobHandler<In> = async (job, app) => {
 
   // Skip the round insert when the caller already recorded this round (the "review stalled"
   // arm runs after `persist-round`): re-inserting would duplicate the `pr_key`/`round_no` row.
-  if (job.variables.recordRound !== false) {
+  if (job.variables.recordRound !== false && !workspaceFault) {
     await app.data.table("rounds", "id").insert({
       pr_key: prKey,
       round_no: round,
@@ -169,7 +214,11 @@ const handler: AppJobHandler<In> = async (job, app) => {
   // so its snapshot-fenced CAS misses (the discriminator moved) and never clobbers. The same transaction
   // also means a crash mid-write rolls back cleanly — never an `open` escalation row with no `escalated` PR.
   let escalationId: number | bigint = 0;
+  let rejected: string | null = null;
   await serialTx(app.data.open(), async (t) => {
+    // Re-check the fence inside the transaction: a takeover between the pre-check and here must not escalate.
+    rejected = escalationRejection(await t.table<PrFenceRow>("pull_requests", "pr_key").get(prKey), pik);
+    if (rejected !== null) return;
     escalationId = await t.table("escalations", "id").insert({
       pr_key: prKey,
       round_no: round,
@@ -186,8 +235,20 @@ const handler: AppJobHandler<In> = async (job, app) => {
       updated_at: now,
     });
   });
+  if (rejected !== null) return reject(rejected);
 
-  return { escalationId: Number(escalationId), escalated: true, question, agentSlaJobType: null };
+  return {
+    escalationId: Number(escalationId),
+    escalated: true,
+    question,
+    agentSlaJobType: null,
+    // An infrastructure escalation clears only its marker (pr.workspace-fault already reset the streak);
+    // any other escalation is a NON-infrastructure round, so it breaks the consecutive-fault streak
+    // exactly as pr.persist-round does — a later fault must not inherit a stale count/host/diagnostic.
+    ...(workspaceFault
+      ? { workspaceFaultEscalate: false }
+      : { workspaceFaultCount: 0, workspaceFaultHosts: "", workspaceFaultCloneError: "" }),
+  };
 };
 
 export default handler;

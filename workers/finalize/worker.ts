@@ -126,7 +126,10 @@ const handler: AppJobHandler<In> = async (job, app) => {
     await maybeStartRetro(app.data, app.engine, prKey, app.log);
   }
 
-  return {};
+  // `finalizeStatus` routes convergence-loop.bpmn's `gw-finalized` (issue #1316): a PR handed to the
+  // merge loop (`waiting_deps`) keeps its repo lock into the merge stage; any other outcome is terminal
+  // here and releases it.
+  return { finalizeStatus: status };
 };
 
 export default handler;

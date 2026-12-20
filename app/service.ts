@@ -8,7 +8,7 @@
 // Data access goes through the record-oriented gateway (`data.table<T>(name, pk)` — the RAD
 // `Table<T>` surface), not hand-written SQL. Row shapes are declared inline here.
 
-import type { DataLayer, EngineClient } from "@nanobpm/urban";
+import type { DataLayer, EngineClient, GatewayDataSource } from "@nanobpm/urban";
 import { ABANDONED_STATUS, abandonTokenFromUrl, abandonUrl, mintAbandonToken, renderAbandonBrief } from "./abandon.ts";
 import { matchAdjudication, prAdjudications, resetAdjudications } from "./adjudications.ts";
 import {
@@ -24,7 +24,7 @@ import { currentClaimRegistry } from "./agentic/claim-registry.ts";
 import { currentPresenceRegistry } from "./agentic/families/presence.family.ts";
 import { AGENT_SLA_TIMEOUT, type ResolvedAgentSla } from "./agentSla.ts";
 import { githubAssessmentCarryReader, postAssessmentCarriedStrict } from "./assessmentCarry.ts";
-import { autoAcceptPolicyLockKey, clearFreshRunPolicies, defaultFollowUpStarter, pollAutoAcceptFollowUps, withKeyLock } from "./autoAccept.ts";
+import { admitWithAutoAcceptPolicyHeld, autoAcceptPolicyLockKey, defaultFollowUpStarter, pollAutoAcceptFollowUps, withKeyLock } from "./autoAccept.ts";
 import {
   adoptsAutoResolveEscalations,
   inheritExplicitAutoResolveEscalations,
@@ -47,18 +47,21 @@ import {
 import { type CapacityJob, deriveCapacityState, isAgentJobType, recordCapacitySamples, rollupCapacity } from "./capacity.ts";
 import { afterAssessmentRelease, type CloserLookState, isSameAssessmentWait, NEW_HEAD_TRIGGER, ownedAssessmentWait, readCloserLook, retireAssessmentWait, sameHead, writeCloserLook } from "./closerLook.ts";
 import { loadStewardGrants } from "./closerLookSteward.ts";
+import { type ConflictStrategy, type ConflictStrategyDeps, renderConflictStrategyBrief, resolveConflictStrategy } from "./conflictStrategy.ts";
 import {
   activeConformanceReviews,
   CONFORMANCE_ESCALATION_ELEMENT,
   conformanceEscalationQuestion,
 } from "./conformance.ts";
 import { envContract, readEnv, readEnvOr } from "./contracts.ts";
+import { resolveConvergedPrThreads } from "./convergedThreads.ts";
 import { makeDefaultReadHead } from "./currentHead.ts";
 import { isUniqueConstraintFence } from "./dbFence.ts";
 import { deriveDelivery, EPIC_LIVE_STATUSES, TERMINAL_STATUSES } from "./delivery.ts";
 import { DELIVERY_GRAPH_PROCESS_ID, isDeliveryHostDelegateJobType } from "./deliveryGraphCompiler.ts";
+import { fetchFullVariableValue } from "./deliveryGraphProgress.ts";
 import { sweepExpiredProposals } from "./deliveryGraphProposals.ts";
-import { DELIVERY_GRAPH_TERMINAL_STATUSES, deliveryGraphRuns, deliveryGraphRunsTracking, deriveDeliveryPhase, parseHumanLabels, reconcileOriginalInstanceBeforeRelaunch, reconcileStaleLaunchClaim, type TrackedDeliveryGraphRun } from "./deliveryGraphRun.ts";
+import { activeElementIdsOf, DELIVERY_GRAPH_TERMINAL_STATUSES, type DeliveryGraphRun, deliveryGraphRuns, deliveryGraphRunsTracking, deriveDeliveryPhase, effectiveDeliveryRunStatus, parseHumanLabels, reconcileOriginalInstanceBeforeRelaunch, reconcileStaleLaunchClaim, reopenMisclassifiedTerminalRun, type TrackedDeliveryGraphRun } from "./deliveryGraphRun.ts";
 import { decodeLivePrompt, deliveryHumanContextQuestion, deliveryHumanContextUrl, isDeliveryHumanElement, needsLiveDeliveryPrompt } from "./deliveryHuman.ts";
 import { fetchSubIssueKeys } from "./deliveryPrecheck.ts";
 import { fleetSupportsDurableResume } from "./durableResume.ts";
@@ -67,10 +70,10 @@ import { type EngineHeaderSource, type EngineRest, engineHeaderSource, resolveEn
 import { resolveEngineAddress } from "./enginePreflight.ts";
 import { deriveEpicPhaseLive, deriveTerminalEpicPhase } from "./epicPhase.ts";
 import { ESCALATION_STEWARD_PROCESS_ID } from "./escalationSteward.ts";
-import { blockedFeatureQuestion, deriveFeatureCompletion, deriveFeatureDelivery, FEATURE_BLOCKED_ELEMENT, FEATURE_ESCALATION_ELEMENT, FEATURE_RUN_STATUSES, type FeatureRunStatus, featureEscalations, featureRuns, featureRunsTracking, foldCompletedFeatureRun, foldKeylessFeatureRun, projectFeatureLease, stampFeatureEngineCompleted, withFeatureLaunchLock } from "./feature.ts";
+import { blockedFeatureQuestion, deriveFeatureCompletion, deriveFeatureDelivery, FEATURE_BLOCKED_ELEMENT, FEATURE_ESCALATION_ELEMENT, FEATURE_RUN_STATUSES, type FeatureRunStatus, featureEscalations, featureRuns, featureRunsTracking, foldCompletedFeatureRun, foldKeylessFeatureRun, projectFeatureLease, readinessWaitLabel, stampFeatureEngineCompleted, withFeatureLaunchLock } from "./feature.ts";
 import { issueDependencyReadiness } from "./featureReadiness.ts";
 import { defaultFollowUpGithub } from "./followUpGithub.ts";
-import { FOLLOWUP_REVIEW_ELEMENT, followUpReviewSubjects, openFollowUpReviewKeys, pollFollowUps } from "./followUps.ts";
+import { clearFollowUpPolicy, FOLLOWUP_REVIEW_ELEMENT, followUpReviewSubjects, openFollowUpReviewKeys, pollFollowUps } from "./followUps.ts";
 import {
   FRICTION_PROCESS_ID,
   FRICTION_SUMMARY_ELEMENT,
@@ -78,6 +81,7 @@ import {
   frictionIntervalMs,
   frictionRepo, frictionSummaryMayBeOpen, frictionSweepSummary, frictionSweeps } from "./friction.ts";
 import {
+  approveWorkflowRun,
   cancelPendingAutoMerge,
   classifyMergeability,
   classifyPrLiveness,
@@ -86,9 +90,12 @@ import {
   enqueueViaComment,
   ensureFreshHeadRun,
   ensurePromotionPr,
+  type FreshHeadRunResult,
+  fetchBaseRequiresLinearHistory,
   fetchBranchHead,
   fetchDefaultBranch,
   fetchDraftHold,
+  fetchDraftTransitionCount,
   fetchIssueState,
   fetchLatestCopilotReview,
   fetchMergeGroupFailures,
@@ -98,16 +105,19 @@ import {
   fetchPrReviews,
   fetchPrState,
   fetchReviewThreads,
+  fetchTrialMergeAlone,
   githubRest,
   hasCopilotWorkStarted,
   hasPendingCopilotReviewer,
   isCopilotReviewInFlight,
   isNotAPullRequestError,
+  listActionRequiredRuns,
   type MergeMethod,
   markPullRequestReady,
   nativeMergeArmed,
   type PrState,
   prefetchPrSnapshots,
+  prSnapshots,
   removeCopilotReviewer,
   requestCopilotReview,
   runGh,
@@ -137,6 +147,7 @@ export function nativeArmProbeFor(prKey: string, token: string): NativeArmProbe 
   };
 }
 
+import { classifyPrHead, ForkUnservableError, forkCiApprovedKeys, forkRefusal, holdForForkCiApproval, pollForkCiApprovals, workspaceRepoFor } from "./forkPr.ts";
 import { checksPendingTimeout, mergeableRepollInterval, mergeableWaitTimeout } from "./mergeableWait.ts";
 import { healFalseMerges, isAmbiguousMergeSignal, isConfirmedMerged, landedRevision, retractFalseMerge } from "./mergedTruth.ts";
 import { mergeLanes, readExclusions } from "./mergeExclusion.ts";
@@ -144,6 +155,7 @@ import { mergeLandedWaitTimeout } from "./mergeLandedWait.ts";
 import { withMergePolicyLock } from "./mergePolicyLock.ts";
 import {
   draftPromotionReady,
+  type FreshHeadRunAction,
   freshHeadRunAction,
   headRunPresenceCount,
   loadMergeProtocol,
@@ -151,6 +163,7 @@ import {
   type MergeProtocol,
   mergeProtocolWarnings,
   refreshMergeProtocolDiagnostics,
+  withGithubRequiredChecks,
 } from "./mergeProtocol.ts";
 import { laneOrderEdges, type PrLaneDecision, planPrLane, taskDependencyDepths } from "./mergeTrain.ts";
 import { clearPrRelease, featureEscalationsOrphanStore, ingestLeaveAnswers, pollOrphanPrSweep, shouldClearReleaseOnSubmit, sqlPrReleaseStore } from "./orphanPrSweep.ts";
@@ -175,6 +188,7 @@ import {
   isParked,
   needsLiveReadiness,
   OVERLAP_IO_TIMEOUT_MS,
+  type OverlapCandidate,
   type OverlapRelation,
   overlapEdgeAction,
   overlapEdgesClosingCycle,
@@ -185,6 +199,7 @@ import {
   readOverlapsByPr,
   recordOverlaps,
   refreshOverlapBodies,
+  resolveReversedOverlapEdges,
   retryStaleOverlapBodies,
   reverseRetiredOverlapEdges,
   withOverlapDeadline,
@@ -209,7 +224,22 @@ import { ENGINE_TERMINAL_STATES, ORPHANED_STATUS } from "./reconcile.ts";
 // (submitPr/startMerge) and re-exported below so the long-standing `import { repoEnvelopeVars } from
 // "./service.ts"` call sites (and its tests) keep resolving.
 import { repoEnvelopeVars } from "./repoEnvelope.ts";
-import { releaseGraphRunLocksConfirmed, sweepStrandedGraphLocks } from "./repoLockStore.ts";
+import { LOCK_DRAIN_TIMEOUT } from "./repoLock.ts";
+import { pollRepoLocks } from "./repoLockReconciler.ts";
+import {
+  invalidateTrackedRunsScan,
+  parkPrRunSharedHold,
+  reacquireParkedPrRunLock,
+  rebindRepoLocks,
+  rebindRepoLocksIn,
+  releaseGraphRunLocksConfirmed,
+  releasePrRunLock,
+  sweepStrandedGraphLocks,
+  wakeLockWaiter,
+  withLockFence,
+  withRepoLock,
+  withTrackedRunsScanMemo,
+} from "./repoLockStore.ts";
 import { isMissing, MissingRequiredVariableError } from "./requiredVariables.ts";
 import { maybeStartRetro } from "./retro.ts";
 import {
@@ -1502,7 +1532,9 @@ export async function submitPr(
    *  a convergence cutoff that would void an operator's `leave:` answer recorded around it. */
   clearRelease = true,
 ) {
-  return withPrSubmitLock(parsed.prKey, async () => {
+  // Per-repo admission mutex (PR #1331): held across the check-and-insert/reopen so the lock
+  // reconciler can never grant between this admission being decided and being recorded.
+  return withPrSubmitLock(parsed.prKey, () => withRepoLock(parsed.repo, async () => {
     try {
       const result = await submitPrCritical(data, engine, parsed, dependsOn, maxRoundsArg, convergeOnly, rootRequestKey, humanApproval, autoResolveEscalations, autoMerge, handoffFrom, headShaOverride, customInstructions, agentSla, releaseHold);
       // Issue #1379: converging a PR re-enters it into nwf, clearing any deliberate `released` mark.
@@ -1520,7 +1552,7 @@ export async function submitPr(
     } finally {
       enrollingByRepo.get(parsed.repo)?.delete(parsed.prKey);
     }
-  });
+  }));
 }
 
 async function submitPrCritical(
@@ -1971,8 +2003,9 @@ async function submitPrCritical(
     });
     await recordAutoResolveEscalationsSource(data, `pr:${parsed.prKey}`, autoResolve.source);
   }
-  // Automatic overlap detection (issue #1134, always on): serialise this PR behind (or ahead of) any
-  // in-flight PR in the same repo that changes the same files, and make the overlap visible. Runs
+  // Automatic overlap detection (issue #1134): make any overlap with an in-flight PR in the same repo
+  // visible, and — only in a repo that opts in (`overlap.serialize`, issue #1496) — serialise this PR
+  // behind (or ahead of) it. Runs
   // AFTER this PR's row exists, under a per-REPO lock: two overlapping PRs enrolling concurrently are
   // totally ordered, so the second always sees the first's row (and its edges) — neither can miss
   // the other and enroll unserialised.
@@ -2013,6 +2046,7 @@ async function submitPrCritical(
     (isContinuation ? ((await getRunAgentSla(data, parsed.prKey)) ?? inheritedSla) : inheritedSla) ??
     { timeout: AGENT_SLA_TIMEOUT, source: "default" };
   await recordRunAgentSla(data, parsed.prKey, agentSla);
+  const conflict = await conflictStrategyVars(parsed.repo, baseRef);
   const seeded = {
     repo: parsed.repo,
     prNumber: parsed.number,
@@ -2043,6 +2077,9 @@ async function submitPrCritical(
     advMax: MAX_ADVERSARIAL_PASSES,
     // Per-PR adversarial budget (issue #1361): the stage runs only in rounds 1..advRounds.
     advRounds: ADVERSARIAL_ROUNDS,
+    // Bounded repo-lock wait (issue #1318): the interrupting drain-timeout boundary on the loop's
+    // `lock-wait` subprocess escalates to a human once the run has waited this long for its lock.
+    lockDrainTimeout: LOCK_DRAIN_TIMEOUT,
     // Lineage (issue #245): carry the origin identity onto the convergence instance so every
     // descendant (and any message it correlates) is stitched back to the originating request.
     // A human/webhook PR that is its own root carries its own `pr_key` (never NULL — see above).
@@ -2082,6 +2119,10 @@ async function submitPrCritical(
     // stranding the round's commits OFF the PR (the head never advances → no-progress escalation).
     // With `ref == create == head` the harness does a no-op `checkout -B <head>` and commits/pushes
     // to the PR head branch itself. Mirrors the delivery-graph node path (`agentNodeRepoEnvelope`, #776).
+    // Per-repo conflict strategy (issue #1537): the review round brings the branch up to date the
+    // same way the merge loop does — merge the base in (default) or rebase (linear-history repos).
+    conflictStrategy: conflict.conflictStrategy,
+    conflictStrategyBrief: conflict.conflictStrategyBrief,
     ...repoEnvelopeVars(parsed.repo, headRef, baseRef, worldSha, headRef),
   };
   const { processInstanceKey } = await engine.createInstance({ processDefinitionId: PROCESS_ID, variables: seeded });
@@ -2099,6 +2140,7 @@ async function submitPrCritical(
   // the atomic reopen write lands, so no straggler ever sees a fresh-run row still owned by the old
   // instance.
   let reopened = false;
+  let rebound = false;
   // Snapshot BEFORE the reopen write — the row object may be a live reference the update mutates.
   const prior = existing
     ? {
@@ -2117,154 +2159,223 @@ async function submitPrCritical(
         custom_instructions_text: existing.custom_instructions_text ?? null,
       }
     : null;
+  // Fence lock reconciliation across the whole reopen (owner reset → rebind → false-landing repair, or
+  // the rollback): the read model reports the run terminal until all of it lands (PR #1331 review).
+  // The fence covers EVERY lock identity of the reopening run: the PR key, its prior process key, and
+  // any linked feature run's key + process key (a lock row may carry either alias). The repo is fenced
+  // too, so a reopening run with no lock row (an implicit legacy holder) is never granted around.
+  let entered = false;
+  const rollbackInstance = async () => {
+    if (processInstanceKey == null) return;
+    try {
+      await engine.cancelInstance({ processInstanceKey: String(processInstanceKey) });
+    } catch (cancelErr) {
+      // Best-effort: a failed rollback-cancel leaves the instance for the abandon/reconcile poller
+      // to reap, but must not mask the original error that the caller needs to see and retry on.
+      console.warn(`[submit] ${parsed.prKey} rollback-cancel of ${processInstanceKey} failed: ${cancelErr}`);
+    }
+  };
   try {
+    const fenceKeys: (string | null)[] = [];
     if (existing) {
-      // ATOMIC REOPEN (Copilot review of #819): reset the row to the fresh run's shape AND publish the
-      // new run identity (`process_key`) in a SINGLE write, so the row never presents as `converging`
-      // round 1 while still owned by the OLD instance. A delayed old-run straggler is therefore never
-      // accepted as the current owner of a row that already belongs to the fresh run.
-      await table.update(parsed.prKey, {
-        status: "converging",
-        current_round: 1,
-        url: parsed.url,
-        // Coalesce to the key so `pull_requests.title` stays non-blank for the title-led grids
-        // (issue #248): a fresh fetch wins, else the prior title, else the `owner/repo#N` key.
-        // A blank/whitespace title counts as missing (matches the 036 backfill), so an empty
-        // external title never lands as an unlabeled row.
-        title: coalesceTitle(title, existing.title, parsed.prKey),
-        waiting_since: null,
-        last_review_id: null,
-        last_nudge_at: null,
-        // Clear the no-progress head baseline: it is scoped to the PRIOR convergence run, and a fresh
-        // run at round 1 must compare its first addressed round against a clean slate. Leaving a stale
-        // `last_round_head` lets a resubmission whose branch changed read `currentHead !== previousHead`
-        // on its first husked round, mis-route it as progress, and bypass the bounded husk retry (#786).
-        last_round_head: null,
-        // Clear the attempt watermark too: it is scoped to the prior convergence run's `review-round`
-        // instances (Copilot #789). A fresh run mints new, higher-keyed instances so a carried-over
-        // watermark would still be below them, but clearing keeps the per-run husk-correlation state
-        // unambiguous and self-contained.
-        last_progress_agent_watermark: null,
-        // Clear the at-least-once REPLAY stamp too (Copilot PR #789). The idempotency guard replays a
-        // recorded outcome whenever a redelivered job key matches this row; if the stamp survived a
-        // re-open, an OLD `pr.progress-check` delivery redelivered after the NEW convergence instance
-        // starts would still match its job key here and replay a stale escalation/progress effect into
-        // the fresh run. Clearing it makes the new run treat any such straggler as an unknown key (a
-        // normal, freshly-computed decision) rather than replaying the prior run's outcome.
-        last_progress_job_key: null,
-        last_progress_result: null,
-        // Clear the run-scoped churn-reset watermark (issue #870): it names a round number in the
-        // PRIOR convergence run's numbering. A fresh run restarts at round 1, so a carried-over
-        // watermark could drop the new run's early rounds from the churn window (or, after the new
-        // run passes that number, silently expire). Reset it so the new run's churn clock starts clean.
-        churn_escalated_round: null,
-        // Run-scoped termination provenance (issue #943): a prior run's cancel reason must not mask a
-        // later orphaning of THIS run in `/status`.
-        termination_reason: null,
-        termination_process_key: null,
-        // The operator Dismiss is run-scoped too (PR #944 review): a dismissal of the PRIOR run must not
-        // count as acknowledging a later unexplained termination of THIS run.
-        acknowledged_at: null,
-        outcome: null,
-        converged_at: null,
-        merged_at: null,
-        abandon_token: abandonToken,
-        root_request_key: effectiveRoot,
-        // Record the opt-in on the row (the durable source the steward's eligibility reads) so a
-        // fresh run's flag is authoritative even across a reopen (issue #889).
-        auto_resolve_escalations: autoResolveEscalations ? 1 : 0,
-        // Merge-policy projection (issue #947): run-scoped like every other field in this reset —
-        // the fresh run's intent wins, and the approval state mirrors the fresh loop's `humanApproval` seed.
-        // An INTERNAL handoff (`handingBack`, e.g. `pr.reconverge`) carries the run's durable operator
-        // hold (issue #1140): a `merge_requested = 0` the operator stamped must not be reset to 1 by the
-        // handoff's stale `autoMerge=true` — only an explicit operator request restores it.
-        // Keyed on `handoffFrom` (an internal caller), NOT `handingBack` (PR #1314 review): a keyless
-        // handoff retry (first attempt wrote `process_key = null`) is no longer owner-matched, yet it is
-        // still the internal handoff carrying the stale `autoMerge=true`. `isContinuation` also covers
-        // the keyless POLLER recovery (`PERSISTED_MAX_ROUNDS`, null `handoffFrom`) — PR #1314 review.
-        merge_requested: isContinuation && existing?.merge_requested === 0 ? 0 : mergeIntent ? 1 : 0,
-        merge_human_approval: gated ? 1 : 0,
-        // The SUBMITTED setting is the RUN's, not this call's: an internal merge->convergence handoff
-        // (`handingBack`) passes `humanApproval=false` because the gate was already decided, so it must
-        // keep the stamp the run was submitted with (else `/run` reports approval as disabled).
-        human_approval_submitted: handingBack ? (existing?.human_approval_submitted ?? null) : humanApproval ? 1 : 0,
-        // The run's round budget (issue #1088): run-scoped, the fresh run's (clamped) budget wins.
-        max_rounds: clampRounds(maxRounds, MAX_ROUNDS),
-        // Operator-steering projection (issue #956): run-scoped too — the fresh run's steering wins.
-        custom_instructions: instructions != null ? 1 : 0,
-        custom_instructions_text: instructions,
-        // Publish the fresh run's identity in the SAME write as the status flip (may be null if the
-        // instance could not be created — a phantom row a retry re-enrolls, as on first submit).
-        process_key: processKey,
-        updated_at: ts,
-      });
-      reopened = true;
-      await recordAutoResolveEscalationsSource(data, `pr:${parsed.prKey}`, autoResolve.source);
-      // Issue #1222: a fresh loop on a PR recorded `merged` resets the terminal row. The reopen above
-      // cleared `merged_at`, but a `merges` `merged` audit row would still pin `derived_status = merged`
-      // (landed wins) for the whole live run, so retract it when GitHub confirms the PR is still open.
-      // Only on a FRESH, bounded GitHub read that confirms OPEN: a public submit can restart a PR that
-      // genuinely merged, and an unreadable state must never erase a valid landing from merge history.
-      // The GitHub read is only paid when the PR actually carries a `merged` audit signal to retract.
-      // The landed-state revision is captured BEFORE the GitHub read; the retraction aborts if a real
-      // merge was recorded concurrently (a stale OPEN must never erase a newer landing).
-      // Any prior landing signal counts — a `merges` audit row, the prior row's `merged` status /
-      // `merged_at`, or a linked feature run still `merged` — so a feature-only false landing is repaired too.
-      // An unknown GitHub read leaves the signals in place for the poller's self-heal (it selects them).
-      const landedAudit = await data.table("merges", "id").find({ pr_key: parsed.prKey, outcome: "merged" });
-      const landedFeature = await data.table("feature_runs", "feature_key").find({ pr_key: parsed.prKey, status: "merged" });
-      const priorLanded = existing.status === "merged" || existing.merged_at != null;
-      const revision =
-        landedAudit.length > 0 || landedFeature.length > 0 || priorLanded ? await landedRevision(data, parsed.prKey) : undefined;
-      if (revision !== undefined && (await lookupMissingPr(parsed.repo, parsed.number, process.env.GITHUB_TOKEN ?? "")) === "open") {
-        await retractFalseMerge(data, parsed.prKey, "a new convergence loop started on the PR (issue #1222)", "converging", revision);
+      fenceKeys.push(parsed.prKey, prior?.process_key == null ? null : String(prior.process_key));
+      for (const f of await data.table("feature_runs", "feature_key").find({ pr_key: parsed.prKey })) {
+        fenceKeys.push(f.feature_key == null ? null : String(f.feature_key), f.process_key == null ? null : String(f.process_key));
       }
-    } else if (processKey != null) {
-      // First submit: the row was INSERTED keyless before `createInstance` (the phantom-row pattern,
-      // #704/#497); publish its `process_key` now that the instance exists.
-      await table.update(parsed.prKey, { process_key: processKey });
     }
-    // A (re)submitted run never inherits an earlier run's assessment wait (issue #1176): retire any
-    // 'awaiting' row the new instance does not own (the per-head escalation record is kept).
-    retireAssessmentWait(data, parsed.prKey, processKey == null ? null : String(processKey));
-    // Invalidate this PR's durable adjudication memory for the fresh run (issue #806, Copilot review) —
-    // deferred to HERE, after `process_key` is advanced to the new instance above, so the reset happens
-    // UNDER the new run identity. On reopen (`existing`), any delayed old-instance answer job is now
-    // rejected by the worker's staleness gate (its `processInstanceKey` no longer matches the advanced
-    // `process_key`), so it cannot reinsert a stale adjudication after the reset; and the worker reads
-    // `process_key` as late as possible so it observes this advance. The insert-if-absent record then
-    // re-learns the operator's new answer for the new run. The wipe is a SINGLE atomic `DELETE`
-    // (`resetAdjudications`), never a row-by-row loop, so a crash mid-reset cannot leave a partially
-    // cleared memory (Copilot review of #806).
-    if (existing) {
-      await resetAdjudications(data, parsed.prKey);
-    }
+    await withLockFence(data, existing ? parsed.repo : null, fenceKeys, async () => {
+      entered = true;
+      try {
+        if (existing) {
+          // ATOMIC REOPEN (Copilot review of #819): reset the row to the fresh run's shape AND publish the
+          // new run identity (`process_key`) in a SINGLE write, so the row never presents as `converging`
+          // round 1 while still owned by the OLD instance. A delayed old-run straggler is therefore never
+          // accepted as the current owner of a row that already belongs to the fresh run.
+          const reopenRow: Partial<PullRequest> = {
+            status: "converging",
+            current_round: 1,
+            url: parsed.url,
+            // Coalesce to the key so `pull_requests.title` stays non-blank for the title-led grids
+            // (issue #248): a fresh fetch wins, else the prior title, else the `owner/repo#N` key.
+            // A blank/whitespace title counts as missing (matches the 036 backfill), so an empty
+            // external title never lands as an unlabeled row.
+            title: coalesceTitle(title, existing.title, parsed.prKey),
+            waiting_since: null,
+            last_review_id: null,
+            last_nudge_at: null,
+            // Clear the no-progress head baseline: it is scoped to the PRIOR convergence run, and a fresh
+            // run at round 1 must compare its first addressed round against a clean slate. Leaving a stale
+            // `last_round_head` lets a resubmission whose branch changed read `currentHead !== previousHead`
+            // on its first husked round, mis-route it as progress, and bypass the bounded husk retry (#786).
+            last_round_head: null,
+            // Clear the attempt watermark too: it is scoped to the prior convergence run's `review-round`
+            // instances (Copilot #789). A fresh run mints new, higher-keyed instances so a carried-over
+            // watermark would still be below them, but clearing keeps the per-run husk-correlation state
+            // unambiguous and self-contained.
+            last_progress_agent_watermark: null,
+            // Clear the at-least-once REPLAY stamp too (Copilot PR #789). The idempotency guard replays a
+            // recorded outcome whenever a redelivered job key matches this row; if the stamp survived a
+            // re-open, an OLD `pr.progress-check` delivery redelivered after the NEW convergence instance
+            // starts would still match its job key here and replay a stale escalation/progress effect into
+            // the fresh run. Clearing it makes the new run treat any such straggler as an unknown key (a
+            // normal, freshly-computed decision) rather than replaying the prior run's outcome.
+            last_progress_job_key: null,
+            last_progress_result: null,
+            // Clear the run-scoped churn-reset watermark (issue #870): it names a round number in the
+            // PRIOR convergence run's numbering. A fresh run restarts at round 1, so a carried-over
+            // watermark could drop the new run's early rounds from the churn window (or, after the new
+            // run passes that number, silently expire). Reset it so the new run's churn clock starts clean.
+            churn_escalated_round: null,
+            // Run-scoped termination provenance (issue #943): a prior run's cancel reason must not mask a
+            // later orphaning of THIS run in `/status`.
+            termination_reason: null,
+            termination_process_key: null,
+            // The operator Dismiss is run-scoped too (PR #944 review): a dismissal of the PRIOR run must not
+            // count as acknowledging a later unexplained termination of THIS run.
+            acknowledged_at: null,
+            outcome: null,
+            converged_at: null,
+            merged_at: null,
+            abandon_token: abandonToken,
+            root_request_key: effectiveRoot,
+            // Record the opt-in on the row (the durable source the steward's eligibility reads) so a
+            // fresh run's flag is authoritative even across a reopen (issue #889).
+            auto_resolve_escalations: autoResolveEscalations ? 1 : 0,
+            // Merge-policy projection (issue #947): run-scoped like every other field in this reset —
+            // the fresh run's intent wins, and the approval state mirrors the fresh loop's `humanApproval` seed.
+            // An INTERNAL handoff (`handingBack`, e.g. `pr.reconverge`) carries the run's durable operator
+            // hold (issue #1140): a `merge_requested = 0` the operator stamped must not be reset to 1 by the
+            // handoff's stale `autoMerge=true` — only an explicit operator request restores it.
+            // Keyed on `handoffFrom` (an internal caller), NOT `handingBack` (PR #1314 review): a keyless
+            // handoff retry (first attempt wrote `process_key = null`) is no longer owner-matched, yet it is
+            // still the internal handoff carrying the stale `autoMerge=true`. `isContinuation` also covers
+            // the keyless POLLER recovery (`PERSISTED_MAX_ROUNDS`, null `handoffFrom`) — PR #1314 review.
+            merge_requested: isContinuation && existing?.merge_requested === 0 ? 0 : mergeIntent ? 1 : 0,
+            merge_human_approval: gated ? 1 : 0,
+            // The SUBMITTED setting is the RUN's, not this call's: an internal merge->convergence handoff
+            // (`handingBack`) passes `humanApproval=false` because the gate was already decided, so it must
+            // keep the stamp the run was submitted with (else `/run` reports approval as disabled).
+            human_approval_submitted: handingBack ? (existing?.human_approval_submitted ?? null) : humanApproval ? 1 : 0,
+            // The run's round budget (issue #1088): run-scoped, the fresh run's (clamped) budget wins.
+            max_rounds: clampRounds(maxRounds, MAX_ROUNDS),
+            // Operator-steering projection (issue #956): run-scoped too — the fresh run's steering wins.
+            custom_instructions: instructions != null ? 1 : 0,
+            custom_instructions_text: instructions,
+            // Publish the fresh run's identity in the SAME write as the status flip (may be null if the
+            // instance could not be created — a phantom row a retry re-enrolls, as on first submit).
+            process_key: processKey,
+            updated_at: ts,
+          };
+          // Issue #1319 (PR #1331 review): the reopen write and the lock rebind commit in ONE transaction.
+          // Two separate writes left a crash window after `process_key` advanced but before the rebind, where
+          // the replaced run's lock sat under an old process key no row resolves (`unknown` forever).
+          // Rebind the replaced run's lock row from the old process key to the stable PR key in the SAME
+          // tx, so no observer (or restart) ever sees one write without the other.
+          // Read the PRE-reopen key from the snapshot: `existing` may be a live reference the write mutated.
+          const priorKey = prior?.process_key ? String(prior.process_key) : null;
+          // `table.update` runs on the same synchronous SQLite handle, so inside this tx it commits (or rolls
+          // back) together with the rebind.
+          await serialTx(data.open(), async (q) => {
+            await table.update(parsed.prKey, reopenRow);
+            if (priorKey) await rebindRepoLocksIn(q, priorKey, parsed.prKey, processKey ?? null);
+          });
+          reopened = true;
+          if (priorKey) rebound = true;
+          await recordAutoResolveEscalationsSource(data, `pr:${parsed.prKey}`, autoResolve.source);
+          // Issue #1222: a fresh loop on a PR recorded `merged` resets the terminal row. The reopen above
+          // cleared `merged_at`, but a `merges` `merged` audit row would still pin `derived_status = merged`
+          // (landed wins) for the whole live run, so retract it when GitHub confirms the PR is still open.
+          // Only on a FRESH, bounded GitHub read that confirms OPEN: a public submit can restart a PR that
+          // genuinely merged, and an unreadable state must never erase a valid landing from merge history.
+          // The GitHub read is only paid when the PR actually carries a `merged` audit signal to retract.
+          // The landed-state revision is captured BEFORE the GitHub read; the retraction aborts if a real
+          // merge was recorded concurrently (a stale OPEN must never erase a newer landing).
+          // Any prior landing signal counts — a `merges` audit row, the prior row's `merged` status /
+          // `merged_at`, or a linked feature run still `merged` — so a feature-only false landing is repaired too.
+          // An unknown GitHub read leaves the signals in place for the poller's self-heal (it selects them).
+          const landedAudit = await data.table("merges", "id").find({ pr_key: parsed.prKey, outcome: "merged" });
+          const landedFeature = await data.table("feature_runs", "feature_key").find({ pr_key: parsed.prKey, status: "merged" });
+          const priorLanded = existing.status === "merged" || existing.merged_at != null;
+          const revision =
+            landedAudit.length > 0 || landedFeature.length > 0 || priorLanded ? await landedRevision(data, parsed.prKey) : undefined;
+          if (revision !== undefined && (await lookupMissingPr(parsed.repo, parsed.number, process.env.GITHUB_TOKEN ?? "")) === "open") {
+            await retractFalseMerge(data, parsed.prKey, "a new convergence loop started on the PR (issue #1222)", "converging", revision);
+          }
+        } else if (processKey != null) {
+          // First submit: the row was INSERTED keyless before `createInstance` (the phantom-row pattern,
+          // #704/#497); publish its `process_key` now that the instance exists.
+          await table.update(parsed.prKey, { process_key: processKey });
+        }
+        // The fresh instance's `lock-acquire` is fenced on this PR's published `process_key` (issue #1316
+        // review), so an acquire that ran before the publish was refused: wake it to re-acquire now instead
+        // of on its re-check timer. Purely a wake-up (the acquire re-runs the fence); a lost publish only delays.
+        if (processKey != null) await wakeLockWaiter(engine, parsed.prKey);
+        // A (re)submitted run never inherits an earlier run's assessment wait (issue #1176): retire any
+        // 'awaiting' row the new instance does not own (the per-head escalation record is kept).
+        retireAssessmentWait(data, parsed.prKey, processKey == null ? null : String(processKey));
+        // Invalidate this PR's durable adjudication memory for the fresh run (issue #806, Copilot review) —
+        // deferred to HERE, after `process_key` is advanced to the new instance above, so the reset happens
+        // UNDER the new run identity. On reopen (`existing`), any delayed old-instance answer job is now
+        // rejected by the worker's staleness gate (its `processInstanceKey` no longer matches the advanced
+        // `process_key`), so it cannot reinsert a stale adjudication after the reset; and the worker reads
+        // `process_key` as late as possible so it observes this advance. The insert-if-absent record then
+        // re-learns the operator's new answer for the new run. The wipe is a SINGLE atomic `DELETE`
+        // (`resetAdjudications`), never a row-by-row loop, so a crash mid-reset cannot leave a partially
+        // cleared memory (Copilot review of #806).
+        if (existing) {
+          await resetAdjudications(data, parsed.prKey);
+        }
+      } catch (err) {
+        // Restore the prior row (#941 review): the atomic reopen already advanced `process_key` to the
+        // instance we are about to cancel. Leaving that cancelled key on the row would make a dead run its
+        // "owner" — once tracking derives `abandoned`, a retried merge-loop hand-off would be fenced as
+        // stale (settled row) and the merge loop would end with no live convergence owner. Restoring the
+        // pre-reopen shape (owner key + status) keeps the retry the owning hand-off, and a public retry
+        // still sees the old terminal row as resubmittable.
+        if (reopened && prior) {
+          try {
+            await table.update(parsed.prKey, { ...prior, updated_at: now() });
+          } catch (restoreErr) {
+            console.warn(`[submit] ${parsed.prKey} rollback-restore failed: ${restoreErr}`);
+          }
+          // The restored row carries the OLD process key again, so the lock must follow it back —
+          // left PR-keyed on a terminal row, the next poll would release the old owner's lock.
+          if (rebound && prior?.process_key) {
+            try {
+              await rebindRepoLocks(data, parsed.prKey, String(prior.process_key), String(prior.process_key));
+            } catch (rebindErr) {
+              console.warn(`[submit] ${parsed.prKey} rollback-rebind failed: ${rebindErr}`);
+            }
+          }
+        }
+        await rollbackInstance();
+        throw err;
+      }
+    });
   } catch (err) {
-    // Restore the prior row (#941 review): the atomic reopen already advanced `process_key` to the
-    // instance we are about to cancel. Leaving that cancelled key on the row would make a dead run its
-    // "owner" — once tracking derives `abandoned`, a retried merge-loop hand-off would be fenced as
-    // stale (settled row) and the merge loop would end with no live convergence owner. Restoring the
-    // pre-reopen shape (owner key + status) keeps the retry the owning hand-off, and a public retry
-    // still sees the old terminal row as resubmittable.
-    if (reopened && prior) {
-      try {
-        await table.update(parsed.prKey, { ...prior, updated_at: now() });
-      } catch (restoreErr) {
-        console.warn(`[submit] ${parsed.prKey} rollback-restore failed: ${restoreErr}`);
-      }
-    }
-    if (processInstanceKey != null) {
-      try {
-        await engine.cancelInstance({ processInstanceKey: String(processInstanceKey) });
-      } catch (cancelErr) {
-        // Best-effort: a failed rollback-cancel leaves the instance for the abandon/reconcile poller
-        // to reap, but must not mask the original error that the caller needs to see and retry on.
-        console.warn(`[submit] ${parsed.prKey} rollback-cancel of ${processInstanceKey} failed: ${cancelErr}`);
-      }
-    }
+    // Fence entry (the identity lookup or the revision bump) failed BEFORE the callback ran: nothing
+    // was written, but the new instance is live — cancel it so a retry cannot start a second run.
+    if (!entered) await rollbackInstance();
     throw err;
   }
   return { prKey: parsed.prKey, processKey, effective: deriveEffectiveSettings(seeded) };
+}
+
+/** The conflict-strategy process variables (issue #1537) seeded onto the convergence and merge-loop
+ * instances: the strategy itself plus the prompt brief the branch-updating agents' `appendPrompt`
+ * carries. Detection reads the base branch's rules once at seed time; it never throws. */
+export async function conflictStrategyVars(
+  repo: string,
+  baseRef: string | null,
+  deps: Partial<ConflictStrategyDeps> = {},
+): Promise<{ conflictStrategy: ConflictStrategy; conflictStrategyBrief: string }> {
+  const token = process.env.GITHUB_TOKEN ?? "";
+  const { strategy, source } = await resolveConflictStrategy(repo, baseRef, {
+    requiresLinearHistory: deps.requiresLinearHistory ?? ((r, b) => fetchBaseRequiresLinearHistory(r, b, token)),
+    ...(deps.env ? { env: deps.env } : {}),
+  });
+  console.log(`[conflict-strategy] ${repo}: ${strategy} (${source})`);
+  return { conflictStrategy: strategy, conflictStrategyBrief: renderConflictStrategyBrief(strategy) };
 }
 
 /** Start the merge-loop for a converged PR (called by the `pr.finalize` worker when AUTO_MERGE
@@ -2315,11 +2426,20 @@ export async function startMerge(
   const token = process.env.GITHUB_TOKEN ?? "";
   let headRef: string | null = null;
   let baseRef: string | null = null;
+  // Issue #1441: a fork PR's fix-ci/rebase agents clone (and push to) the fork's head branch.
+  let cloneRepo: string | null = null;
   try {
     const head = await fetchPrHead(pr.repo, pr.number, token);
     headRef = head?.headRef ?? null;
     baseRef = head?.baseRef ?? null;
+    const cls = classifyPrHead(pr.repo, head);
+    // Fail closed (#1441 review): a fork the loop can no longer push to (maintainer edits revoked,
+    // fork deleted, head named like base) must never fall back to a same-named BASE-repo branch.
+    const refusal = forkRefusal(pr.repo, pr.number, cls, "merged");
+    if (refusal !== null) throw new ForkUnservableError(refusal);
+    cloneRepo = workspaceRepoFor(pr.repo, cls);
   } catch (err) {
+    if (err instanceof ForkUnservableError) throw err;
     console.warn(`[startMerge] ${pr.prKey} head branch fetch: ${err}`);
   }
   if (!headRef) {
@@ -2330,6 +2450,7 @@ export async function startMerge(
   // (issue #325, Slice 5/5) on the fleet advertising `durable-resume` — otherwise null, so the merge
   // agents redrive from scratch (graceful degradation).
   const worldSha = await worldRestoreSha(data, pr.prKey);
+  const conflict = await conflictStrategyVars(pr.repo, baseRef);
   const { processInstanceKey } = await engine.createInstance({
     processDefinitionId: MERGE_PROCESS_ID,
     variables: {
@@ -2342,6 +2463,9 @@ export async function startMerge(
       ciFixMax: MAX_CI_FIX_ROUNDS,
       rebaseRound: 0,
       rebaseMax: MAX_REBASE_ROUNDS,
+      // Per-repo conflict strategy (issue #1537): handed to the rebase / fix-ci agents, never chosen by them.
+      conflictStrategy: conflict.conflictStrategy,
+      conflictStrategyBrief: conflict.conflictStrategyBrief,
       mergeRetryRound: 0,
       mergeRetryMax: MAX_MERGE_RETRIES,
       agentSlaTimeout: agentSla.timeout,
@@ -2386,21 +2510,43 @@ export async function startMerge(
       // fix-ci/rebase agents operate on an isolated checkout of the PR head branch. `headRef` is
       // passed as `branch.create` (5th arg) so the harness commits/pushes to the PR head branch
       // instead of cutting a `nano/agent-work/*` fallback (jwulf/c8ctl-plugin-nano#231); see submitPr.
-      ...repoEnvelopeVars(pr.repo, headRef, baseRef, worldSha, headRef),
+      ...repoEnvelopeVars(pr.repo, headRef, baseRef, worldSha, headRef, cloneRepo),
     },
   });
   if (processInstanceKey != null) {
-    await prs(data).update(pr.prKey, {
-      process_key: String(processInstanceKey),
-      // Merge-policy projection (issue #947): a merge loop only starts for a requested, approved
-      // merge (`pr.finalize`'s gate), so the merge-stage policy is known here — stamp it and the
-      // merge stage of `/status` never pays an engine read either. A DURABLE operator hold (issue #1140:
-      // `merge_requested = 0` carried across an internal reconverge handoff) survives this restart —
-      // only an explicit operator `autoMerge=true` resubmit releases it.
-      merge_requested: existing?.merge_requested === 0 ? 0 : 1,
-      merge_human_approval: 0,
-      updated_at: now(),
-    });
+    // A repo lock keyed by the convergence loop's process key would become unresolvable once the key
+    // is re-pointed at the merge loop: rebind it to the stable PR identity first (#1319).
+    // A failed handoff must not leave an untracked merge instance running (PR #1331 review): the
+    // caller marks the PR `converged`, so reconciliation would release its lock under it. Cancel it.
+    try {
+      // The rebind and the owner update commit in ONE transaction under the repo mutex (PR #1331
+      // review): reconciliation (which decides each repo under the same mutex) can never observe the
+      // successor-bound hold with the old, terminated owner still on the PR row.
+      await withRepoLock(pr.repo, () =>
+        serialTx(data.open(), async (q) => {
+      const prior = (await prs(data).get(pr.prKey))?.process_key;
+      if (prior) await rebindRepoLocksIn(q, String(prior), pr.prKey, String(processInstanceKey));
+      await prs(data).update(pr.prKey, {
+        process_key: String(processInstanceKey),
+        // Merge-policy projection (issue #947): a merge loop only starts for a requested, approved
+        // merge (`pr.finalize`'s gate), so the merge-stage policy is known here — stamp it and the
+        // merge stage of `/status` never pays an engine read either. A DURABLE operator hold (issue #1140:
+        // `merge_requested = 0` carried across an internal reconverge handoff) survives this restart —
+        // only an explicit operator `autoMerge=true` resubmit releases it.
+        merge_requested: existing?.merge_requested === 0 ? 0 : 1,
+        merge_human_approval: 0,
+        updated_at: now(),
+      });
+        }),
+      );
+    } catch (err) {
+      try {
+        await engine.cancelInstance({ processInstanceKey: String(processInstanceKey) });
+      } catch (cancelErr) {
+        console.warn(`[merge] ${pr.prKey} rollback-cancel of ${processInstanceKey} failed: ${cancelErr}`);
+      }
+      throw err;
+    }
   }
   return { prKey: pr.prKey, mergeProcessKey: processInstanceKey };
 }
@@ -2645,7 +2791,8 @@ export async function projectPrRows(
     );
   }
   // Issue #1134: the PR's recorded overlaps with other in-flight PRs (one local read).
-  const overlapsByPr = await readOverlapsByPr(data);
+  // Best-effort for the read-only status view: an unreadable projection shows no overlaps here.
+  const overlapsByPr = await readOverlapsByPr(data).catch(() => new Map<string, PrOverlap[]>());
   // Issue #1397: each overlap edge's hold reason is derived from both PRs' current status.
   const statusByPr = new Map<string, string | null>();
   if (overlapsByPr.size > 0) {
@@ -2682,7 +2829,7 @@ export async function projectPrRows(
         const [follower, leader] = o.relation === "waits-on" ? [p.pr_key, o.other] : [o.other, p.pr_key];
         const reason =
           o.relation === "informational"
-            ? "merges cleanly (no wait)"
+            ? "no merge order enforced (no wait)"
             : o.relation === "released"
               ? "released by the head-of-line cap"
               : overlapStatusReason(statusByPr.get(follower), statusByPr.get(leader), o.hard === true);
@@ -3067,7 +3214,7 @@ export async function activeDeliveries(data: DataLayer): Promise<ActiveDelivery[
   // idiom `TERMINAL_STATUSES: readonly string[]` gives the PR side) rather than a banned `as` cast.
   const terminal: readonly string[] = DELIVERY_GRAPH_TERMINAL_STATUSES;
   const active = (await deliveryGraphRunsTracking(data).all())
-    .filter((r) => !terminal.includes(r.derived_status))
+    .filter((r) => !terminal.includes(effectiveDeliveryRunStatus(r)))
     .sort((a, b) => (a.updated_at < b.updated_at ? 1 : a.updated_at > b.updated_at ? -1 : 0));
   return projectDeliveryRows(data, active);
 }
@@ -3669,6 +3816,9 @@ export async function retireTerminalReviewWait(
   if (liveness === "merged") {
     const ts = now();
     await prs(data).update(pr.pr_key, { status: "merged", merged_at: ts, updated_at: ts });
+    // The retired loop never reaches a lock-release task: free the PR run's repo lock (and any parent
+    // hold retained for it) here, exactly as `pr.mark-merged` does (issue #1316 review).
+    await releasePrRunLockBestEffort(data, engine, pr.pr_key, "retireTerminalReviewWait");
     // Reuse the merged-completion side effect `pr.mark-merged`/`pr.finalize` run: an externally
     // merged PR may be its plan's last to settle, so its automatic retrospective must still start.
     // `maybeStartRetro` is best-effort and never throws.
@@ -3858,6 +4008,29 @@ export async function abandonClosedPr(data: DataLayer, prKey: string, detail: st
     await tasks.update(t.id, { status: ABANDONED_STATUS, updated_at: ts });
   }
   await prs(data).update(prKey, { status: ABANDONED_STATUS, updated_at: ts });
+  // An abandoned PR run never reaches its loop's lock-release: free its repo lock here (issue #1316).
+  // No engine handle on this writer — a waiter picks the grant up on its lock re-check timer.
+  // Best-effort AFTER the abandon has settled: a failed release must not un-settle it — the repo-lock
+  // reconciler releases a lock whose run has ended.
+  await releasePrRunLockBestEffort(data, null, prKey, "abandonClosedPr", { onlyIfPrSettled: true });
+}
+
+/** The ONE out-of-band terminal lock release for a PR run (issue #1316): every terminal path that
+ *  does not run a BPMN `lock-release` (abandon, out-of-band merge, a retired/cancelled loop) frees the
+ *  run's repo lock — plus any parent hold retained for it — through here. Best-effort AFTER the terminal
+ *  row write has settled: a failed release must not un-settle it. */
+export async function releasePrRunLockBestEffort(
+  data: DataLayer,
+  engine: EngineClient | null,
+  prKey: string,
+  site: string,
+  opts: { onlyIfPrSettled?: boolean } = {},
+): Promise<void> {
+  try {
+    await releasePrRunLock(data, engine, prKey, opts);
+  } catch (err) {
+    console.warn(`[${site}] ${prKey} repo-lock release failed:`, err);
+  }
 }
 
 /** Classify a wave-merge target PR against GitHub ground truth for the wave gate (#352):
@@ -4090,8 +4263,16 @@ export async function promoteDraftUnlessHeld(
   number: number,
   st: PrState,
   protocol: MergeProtocol | undefined,
-  deps: { readDraftHold: DraftHoldReader; markReady: (repo: string, number: number) => Promise<boolean> },
+  deps: {
+    readDraftHold: DraftHoldReader;
+    markReady: (repo: string, number: number) => Promise<boolean>;
+    /** PR #1480 review: an app-owned, same-head pending draft toggle is reconciled BEFORE the hold
+     * guard — the app's own ConvertToDraftEvent must never read as a human hold that strands the PR in
+     * draft. Returns `true` when the restore was applied. Absent/`false` → the normal hold-aware path. */
+    reconcilePendingToggle?: () => Promise<boolean>;
+  },
 ): Promise<"held" | "promoted" | "unpromoted"> {
+  if (deps.reconcilePendingToggle && (await deps.reconcilePendingToggle())) return "promoted";
   if ((await deps.readDraftHold(repo, number)) !== false) return "held";
   if (!draftPromotionReady(st, protocol)) return "unpromoted";
   return (await deps.markReady(repo, number).catch(() => false)) ? "promoted" : "unpromoted";
@@ -4108,6 +4289,67 @@ export async function promoteDraftUnlessHeld(
  * self-heal that can never succeed. One implementation so the two verdicts can never drift (attempt
  * de-dupe, persistence, logging). `ensure` is injectable for tests; production uses the real
  * {@link ensureFreshHeadRun}. */
+/** Prefix of the `fresh_head_run_head` value recording an app-owned draft toggle INTENT for a head,
+ * persisted BEFORE converting (PR #1480 review). It proves nothing about who converted the PR. */
+export const TOGGLE_PENDING_PREFIX = "toggle-pending:";
+/** Prefix recording that the app's convert-to-draft for a head actually HAPPENED (persisted right after
+ * the convert succeeds, before the mark-ready). Only this phase may bypass the human-hold read. */
+export const TOGGLE_CONVERTED_PREFIX = "toggle-converted:";
+
+/** Reads a PR's total draft-state transition count, `null` when unreadable (PR #1480 review). */
+export type DraftTransitionCounter = (repo: string, number: number) => Promise<number | null>;
+
+/** The persisted restore marker: `toggle-pending:<head>@<before>` (intent) or
+ * `toggle-converted:<head>@<before>` (the app's convert is confirmed). */
+export function togglePendingMarker(head: string, transitionsBefore: number, converted = false): string {
+  return `${converted ? TOGGLE_CONVERTED_PREFIX : TOGGLE_PENDING_PREFIX}${head}@${transitionsBefore}`;
+}
+
+/** Pure: whether the draft path should hand a pending restore marker to `maybeEnsureFreshHeadRun`.
+ * Deliberately head-agnostic (issue #1594): after h0→h1 the app's own convert must still be restored;
+ * ownership is proven by the transition-count snapshot there, not by the marker's head. */
+export function hasPendingToggle(protocol: unknown, marker: string | null | undefined): boolean {
+  return protocol !== null && protocol !== undefined && parseTogglePending(marker) !== null;
+}
+
+/** Pure: parse a restore marker. A marker without a valid snapshot (`before: null`) can never prove the
+ * current draft is the app's own convert, so its restore fails CLOSED into the hold-aware path. */
+export function parseTogglePending(value: string | null | undefined): { head: string; before: number | null; converted: boolean } | null {
+  const converted = value?.startsWith(TOGGLE_CONVERTED_PREFIX) === true;
+  if (!converted && !value?.startsWith(TOGGLE_PENDING_PREFIX)) return null;
+  const rest = (value ?? "").slice((converted ? TOGGLE_CONVERTED_PREFIX : TOGGLE_PENDING_PREFIX).length);
+  const at = rest.lastIndexOf("@");
+  if (at < 0) return { head: rest, before: null, converted };
+  const n = Number(rest.slice(at + 1));
+  return { head: rest.slice(0, at), before: rest.slice(at + 1) !== "" && Number.isInteger(n) && n >= 0 ? n : null, converted };
+}
+
+/**
+ * The `waiting` verdict's two remedies, in their load-bearing order (issue #1478): the CI self-heal
+ * runs FIRST and the head-current review ask is isolated, so a failing review request can never
+ * starve the head run the required checks are waiting on (nor vice versa).
+ */
+export async function runWaitingRemedies(
+  prKey: string,
+  deps: { nudgeCi: (() => Promise<unknown>) | null; askReview: () => Promise<string> },
+): Promise<void> {
+  if (deps.nudgeCi) {
+    try {
+      await deps.nudgeCi();
+    } catch (err) {
+      console.warn(`[poller] fresh-head-run self-heal failed -> ${prKey}: ${err}`);
+    }
+  }
+  try {
+    const asked = await deps.askReview();
+    if (asked !== "none" && asked !== "skipped") {
+      console.log(`[poller] no head-current review while waiting -> review ${asked} -> ${prKey}`);
+    }
+  } catch (err) {
+    console.warn(`[poller] head-current review ask failed -> ${prKey}: ${err}`);
+  }
+}
+
 export async function maybeEnsureFreshHeadRun(
   data: DataLayer,
   repo: string,
@@ -4119,10 +4361,58 @@ export async function maybeEnsureFreshHeadRun(
   pr: PullRequest,
   ensure: typeof ensureFreshHeadRun = ensureFreshHeadRun,
   readDraftHold: DraftHoldReader = (r, n) => fetchDraftHold(r, n, process.env.GITHUB_TOKEN ?? ""),
+  readTransitionCount: DraftTransitionCounter = (r, n) => fetchDraftTransitionCount(r, n, process.env.GITHUB_TOKEN ?? ""),
 ): Promise<boolean> {
+  // APP-OWNED RESTORE INTENT (PR #1480 review): a draft toggle persists `toggle-pending:<head>` BEFORE
+  // converting, so a convert whose mark-ready failed is reconciled on a later pass / after a restart —
+  // and our own ConvertToDraftEvent is never misread as a human hold that wedges the PR in draft.
+  let lastAction = pr.fresh_head_run_head;
+  const pending = parseTogglePending(lastAction);
+  if (pending) {
+    const pendingHead = pending.head;
+    if (!st.isDraft) {
+      if (!pending.converted) {
+        // Intent only: the poller may have stopped BEFORE converting, so the nudge may never have
+        // happened. Settle only on proof the toggle ran (transitions moved); an untouched count means
+        // the toggle never happened → drop the intent and retry the nudge below; unreadable → retry later.
+        const count = pending.before === null ? null : await readTransitionCount(repo, number).catch(() => null);
+        if (count === null) return false;
+        if (count === pending.before) {
+          await prs(data).update(prKey, { fresh_head_run_head: null, updated_at: now() });
+          lastAction = null;
+        } else {
+          await prs(data).update(prKey, { fresh_head_run_head: pendingHead, updated_at: now() });
+          return false;
+        }
+      } else {
+        // The app's convert happened and the PR is ready again (by us or a human): the nudge fired.
+        await prs(data).update(prKey, { fresh_head_run_head: pendingHead, updated_at: now() });
+        return false;
+      }
+    } else {
+      // Bind the bypass to the app's OWN, CONFIRMED convert: the marker must record that our convert
+      // happened AND the timeline must hold exactly one more transition than before it. An intent-only
+      // marker (interrupted before/around the convert — a person may have made this draft), a later
+      // human convert, or an unreadable count → the hold-aware path, never override it.
+      // HEAD CHANGE (issue #1594): the transition count does not depend on the head, so a CONFIRMED convert
+      // for an older head still proves ownership when the count is exactly before+1 (a push landed between
+      // our convert and mark-ready). Restore it and record the OLD head: the caller re-polls and the next
+      // pass re-evaluates the fresh-head-run step for the new head (its head ≠ the recorded one).
+      const ownConvert =
+        pending.converted &&
+        pending.before !== null &&
+        (await readTransitionCount(repo, number).catch(() => null)) === pending.before + 1;
+      if (ownConvert) {
+        const restored = (await ensure(repo, number, "ready").catch(() => false)) === true;
+        if (restored) await prs(data).update(prKey, { fresh_head_run_head: pendingHead, updated_at: now() });
+        console.log(`[poller] ${verdict} -> pending draft toggle restore ${restored ? "applied" : "failed"} -> ${prKey}`);
+        return restored;
+      }
+    }
+  }
   const action = freshHeadRunAction(protocol, verdict, headRunPresenceCount(protocol, st), st.isDraft, {
     headRefOid: st.headRefOid,
-    lastActionHeadRefOid: pr.fresh_head_run_head,
+    lastActionHeadRefOid: lastAction,
   });
   if (!action) return false;
   // HUMAN DRAFT HOLD (issue #1140, PR #1314 review): a `"ready"` self-heal UN-DRAFTS the PR, so it is a
@@ -4132,11 +4422,55 @@ export async function maybeEnsureFreshHeadRun(
     console.log(`[poller] ${verdict} -> fresh head run (ready) refused: draft is on a human hold -> ${prKey}`);
     return false;
   }
-  const ok = await ensure(repo, number, action).catch(() => false);
-  if (ok && st.headRefOid) {
-    await prs(data).update(prKey, { fresh_head_run_head: st.headRefOid, updated_at: now() });
+  let toggleUnprovable = false;
+  let onConverted: (() => Promise<void>) | undefined;
+  let verifyConverted: (() => Promise<boolean | null>) | undefined;
+  if (action === "toggle" && st.headRefOid) {
+    // Snapshot the transition count BEFORE converting; unreadable → don't toggle (the restore could not
+    // be proven app-owned later), fall back below like a refused toggle.
+    const before = await readTransitionCount(repo, number).catch(() => null);
+    if (before === null) {
+      toggleUnprovable = true;
+      console.log(`[poller] ${verdict} -> fresh head run (toggle) skipped: draft transitions unreadable -> ${prKey}`);
+    } else {
+      const head = st.headRefOid;
+      await prs(data).update(prKey, { fresh_head_run_head: togglePendingMarker(head, before), updated_at: now() });
+      onConverted = async () => {
+        await prs(data).update(prKey, { fresh_head_run_head: togglePendingMarker(head, before, true), updated_at: now() });
+      };
+      // The convert is ours only if it added exactly one transition to the pre-convert snapshot.
+      // Unreadable → `null` (unknown, not disproven) so the convert evidence is still persisted.
+      verifyConverted = async () => {
+        const count = await readTransitionCount(repo, number).catch(() => null);
+        return count === null ? null : count === before + 1;
+      };
+    }
   }
-  console.log(`[poller] ${verdict} -> fresh head run (${action}) ${ok ? "requested" : "skipped"} -> ${prKey}`);
+  const first = toggleUnprovable ? false : await ensure(repo, number, action, onConverted, verifyConverted).catch((): FreshHeadRunResult => false);
+  if (first === "held") {
+    // The PR was already draft (or the convert could not be proven ours): a person may be holding it.
+    // Never un-draft or reopen it. Closer-look fix: "held" also covers an unreadable/ambiguous gh failure
+    // where the draft state is UNKNOWN (possibly the app's own convert), so KEEP the toggle-pending marker:
+    // its fail-closed restore (intent-only → hold-aware path) is the recovery intent; never record success.
+    console.log(`[poller] ${verdict} -> fresh head run (toggle) left a draft alone: not provably the app's own convert -> ${prKey}`);
+    return false;
+  }
+  if (first === "stranded") {
+    console.log(`[poller] ${verdict} -> fresh head run (toggle) stranded the PR in draft; restore pending -> ${prKey}`);
+    return false;
+  }
+  let ok = first;
+  let applied: FreshHeadRunAction = action;
+  // Issue #1478: a refused draft toggle falls back to close+reopen where the protocol allows it.
+  if (!ok && action === "toggle" && protocol.freshHeadRun === "ready-or-reopen") {
+    applied = "reopen";
+    ok = (await ensure(repo, number, "reopen").catch(() => false)) === true;
+  }
+  if (st.headRefOid && (ok || action === "toggle")) {
+    // Success records the head; a refused toggle (nothing converted) clears the pending intent.
+    await prs(data).update(prKey, { fresh_head_run_head: ok ? st.headRefOid : (lastAction ?? null), updated_at: now() });
+  }
+  console.log(`[poller] ${verdict} -> fresh head run (${applied}) ${ok ? "requested" : "skipped"} -> ${prKey}`);
   return ok;
 }
 
@@ -4767,8 +5101,17 @@ export async function reevaluateOverlapOrdering(
     return p;
   };
   const out: { pr_key: string; depends_on_key: string; action: "swapped" | "dropped" }[] = [];
+  // A reversed dependency (A waits on B AND B waits on A) is resolved FIRST and deterministically
+  // (issue #1139), so the readiness re-evaluation below never acts on a mutual wait.
+  for (const d of await resolveReversedOverlapDependencies(data)) {
+    out.push({ ...d, action: "dropped" });
+    await (io.refreshBodies ?? ((keys) => refreshOverlapBodies(data, keys, token)))([d.pr_key, d.depends_on_key]);
+  }
   const allDeps = await deps(data).all();
-  const edges = allDeps.filter((d) => d.source === "overlap");
+  // Sorted, so the pass's outcome never depends on the order the table returns rows in.
+  const edges = allDeps
+    .filter((d) => d.source === "overlap")
+    .sort((x, y) => (x.pr_key === y.pr_key ? (x.depends_on_key < y.depends_on_key ? -1 : 1) : x.pr_key < y.pr_key ? -1 : 1));
   if (edges.length === 0) return out;
   // Tracking rows memoised per pass: a PR on many edges is read once.
   // Prerequisites grouped by PR once per pass: a parked check inspects only that PR's own edges, never
@@ -4901,6 +5244,57 @@ export async function reevaluateOverlapOrdering(
   return out;
 }
 
+/** Drop the losing edge of every reversed dependency pair (issue #1139, {@link resolveReversedOverlapEdges}).
+ * Each drop is re-derived inside one transaction under both PRs' dependency locks and the graph lock,
+ * so a concurrent writer can neither re-introduce nor double-resolve the pair. Returns the dropped edges. */
+export async function resolveReversedOverlapDependencies(data: DataLayer): Promise<{ pr_key: string; depends_on_key: string }[]> {
+  const candidateOf = async (keys: readonly string[]) => {
+    const m = new Map<string, OverlapCandidate>();
+    for (const k of keys) {
+      const row = await prsTracking(data).get(k);
+      if (row) m.set(k, { prKey: k, status: TERMINAL_STATUSES.includes(row.derived_status) ? "" : row.status, createdAt: row.created_at });
+    }
+    return m;
+  };
+  const all = await deps(data).all();
+  const planned = resolveReversedOverlapEdges(all, () => null);
+  if (planned.length === 0) return [];
+  const dropped: { pr_key: string; depends_on_key: string }[] = [];
+  for (const p of planned) {
+    const pair = [p.pr_key, p.depends_on_key];
+    const cands = await candidateOf(pair);
+    try {
+      const gone = await withRewriteLocks(
+        p.pr_key,
+        () =>
+          serialTx(data.open(), async (q) => {
+            const live = (await q.query<PrDependency>(`SELECT "pr_key", "depends_on_key", "source" FROM "pr_dependencies"`)).filter(
+              (e) => pair.includes(e.pr_key) && pair.includes(e.depends_on_key),
+            );
+            const loser = resolveReversedOverlapEdges(live, (k) => cands.get(k) ?? null)[0];
+            if (!loser) return null;
+            await q.exec(`DELETE FROM "pr_dependencies" WHERE "pr_key" = ? AND "depends_on_key" = ? AND "source" = 'overlap'`, [
+              loser.pr_key,
+              loser.depends_on_key,
+            ]);
+            // The surviving order is `depends_on_key -> pr_key`: the loser's head now leads.
+            await q.exec(`UPDATE "pr_overlaps" SET "relation" = 'leads' WHERE "pr_key" = ? AND "other_key" = ?`, [loser.pr_key, loser.depends_on_key]);
+            await q.exec(`UPDATE "pr_overlaps" SET "relation" = 'waits-on' WHERE "pr_key" = ? AND "other_key" = ?`, [loser.depends_on_key, loser.pr_key]);
+            return loser;
+          }),
+        [p.depends_on_key],
+      );
+      if (gone) {
+        dropped.push(gone);
+        console.log(`[overlap] reversed dependency ${gone.pr_key} <-> ${gone.depends_on_key}: dropped ${gone.pr_key} -> ${gone.depends_on_key}`);
+      }
+    } catch (err) {
+      console.warn(`[overlap] reversed dependency ${p.pr_key} <-> ${p.depends_on_key}: ${err}`);
+    }
+  }
+  return dropped;
+}
+
 /** Live landability of `prKey` for overlap ordering (PR #1400 review): false when merge intent was
  * withdrawn or GitHub's mergeability verdict is anything but `ready` (pending/red checks, conflict,
  * draft — incl. a human draft hold — or blocked); null when it cannot be read. */
@@ -4929,48 +5323,149 @@ export async function releaseOverlapEdgesOnDepsTimeout(
   data: DataLayer,
   prKey: string,
   token: string,
-  io: { isMerged?: (depKey: string) => Promise<boolean>; refreshBodies?: (keys: readonly string[]) => Promise<void> } = {},
+  io: DepsTimeoutIo = {},
 ): Promise<"rewait" | "escalate"> {
+  const out = await releaseOverlapEdgesFenced(data, prKey, token, io, undefined);
+  if (typeof out !== "string") throw new Error(`[overlap] ${prKey}: unfenced release cannot be fenced`);
+  return out;
+}
+
+type DepsTimeoutIo = { isMerged?: (depKey: string) => Promise<boolean>; refreshBodies?: (keys: readonly string[]) => Promise<void> };
+
+async function releaseOverlapEdgesFenced(
+  data: DataLayer,
+  prKey: string,
+  token: string,
+  io: DepsTimeoutIo,
+  fence: DepsTimeoutFence | undefined,
+): Promise<"rewait" | "escalate" | DepsTimeoutFenced> {
   const isMerged = io.isMerged ?? ((k: string) => isDepMerged(data, k, token));
-  const released: string[] = [];
+  let released: string[] = [];
   let hardPending = false;
+  let fenced: DepsTimeoutFenced | null = null;
   // Read, classify and delete under ONE dependency lock (PR #1400 review): a concurrent `Depends-on`
   // adoption that upgrades an overlap edge to hard is then seen here, so the decision escalates on it
   // instead of re-waiting a full dependency timeout.
   await withDependencyLock(prKey, async () => {
-    const rows = await deps(data).find({ pr_key: prKey });
-    for (const d of rows) {
-      // An overlap edge is released whether or not its leader merged (deleting a satisfied edge is
-      // harmless), so no GitHub read gates it; a hard edge whose merged state cannot be read counts
-      // as still pending (PR #1400 review) — a transient failure never aborts the release.
-      if (d.source === "overlap") {
-        released.push(d.depends_on_key);
-        continue;
+    // The hard-edge merged-state reads hit GitHub, so they run BEFORE the transaction (never inside it).
+    const hardMerged = new Map<string, boolean>();
+    for (const d of await deps(data).find({ pr_key: prKey })) {
+      if (d.source === "overlap") continue;
+      // A hard edge whose merged state cannot be read counts as still pending (PR #1400 review).
+      hardMerged.set(
+        d.depends_on_key,
+        await isMerged(d.depends_on_key).catch((err) => {
+          console.warn(`[overlap] ${prKey}: merged-state read for ${d.depends_on_key} failed: ${err}`);
+          return false;
+        }),
+      );
+    }
+    // Issue #1139: the replay lookup, the FRESH ownership/terminal guard, the edge deletes and the
+    // recorded verdict commit together in ONE transaction, still under the dependency lock that
+    // enrollment takes — a timer that passed an earlier check can never delete a replacement run's
+    // edges, and a crash or redelivery can never repeat a release whose verdict did not commit.
+    await serialTx(data.open(), async (t: GatewayDataSource) => {
+      if (fence) {
+        fenced = await fence.check(t);
+        if (fenced !== null) return;
       }
-      const merged = await isMerged(d.depends_on_key).catch((err) => {
-        console.warn(`[overlap] ${prKey}: merged-state read for ${d.depends_on_key} failed: ${err}`);
-        return false;
-      });
-      if (!merged) hardPending = true;
-    }
-    for (const k of released) {
-      await data
-        .open()
-        .exec(`DELETE FROM "pr_dependencies" WHERE "pr_key" = ? AND "depends_on_key" = ? AND "source" = 'overlap'`, [prKey, k]);
-    }
-    // Any "released" edge still present was upgraded to hard before its guarded DELETE: it blocks.
-    const survivors = new Set((await deps(data).find({ pr_key: prKey })).map((d) => d.depends_on_key));
-    for (let i = released.length - 1; i >= 0; i--) {
-      if (!survivors.has(released[i])) continue;
-      hardPending = true;
-      released.splice(i, 1);
-    }
+      const rows = await t.query<{ depends_on_key: string; source: string }>(
+        `SELECT "depends_on_key", "source" FROM "pr_dependencies" WHERE "pr_key" = ?`,
+        [prKey],
+      );
+      released = [];
+      hardPending = false;
+      for (const d of rows) {
+        // An overlap edge is released whether or not its leader merged (deleting a satisfied edge is
+        // harmless). A hard edge not read above (adopted since) counts as pending.
+        if (d.source === "overlap") released.push(d.depends_on_key);
+        else if (hardMerged.get(d.depends_on_key) !== true) hardPending = true;
+      }
+      for (const k of released) {
+        await t.exec(`DELETE FROM "pr_dependencies" WHERE "pr_key" = ? AND "depends_on_key" = ? AND "source" = 'overlap'`, [prKey, k]);
+      }
+      if (fence) await fence.commit(t, hardPending ? "escalate" : "rewait");
+    });
   });
+  if (fenced !== null) return fenced;
   if (released.length > 0) {
     console.log(`[overlap] ${prKey}: dependency-wait timeout released overlap edge(s) on ${released.join(", ")}`);
+    // Bodies are refreshed only AFTER the transaction committed (never inside it: GitHub I/O).
     await (io.refreshBodies ?? ((keys) => refreshOverlapBodies(data, keys, token)))([prKey, ...released]);
   }
   return hardPending ? "escalate" : "rewait";
+}
+
+/** A {@link releaseOverlapEdgesOnDepsTimeout} short-circuit decided INSIDE its transaction. */
+export type DepsTimeoutFenced = { fenced: "replay"; verdict: string } | { fenced: "ignored"; reason: string };
+interface DepsTimeoutFence {
+  check(t: GatewayDataSource): Promise<DepsTimeoutFenced | null>;
+  commit(t: GatewayDataSource, verdict: "rewait" | "escalate"): Promise<void>;
+}
+
+/** The dependency-wait timer fired for `prKey` — the PERSISTED and GUARDED entry the `pr.deps-timeout`
+ * worker uses (issue #1139). Each firing is recorded in `pr_deps_timeouts` keyed by its job:
+ *   • a redelivered job replays its recorded verdict and acts on nothing again — but only while its run
+ *     is still live and owned (a resolved/superseded run is ignored even on replay);
+ *   • a timer that fires after its run RESOLVED (the PR merged, its run is terminal, or the row is gone)
+ *     or was ORPHANED, or whose instance was SUPERSEDED (the row's `process_key` is another instance)
+ *     releases nothing — it is recorded `ignored` and reported `ignored: true`; the worker routes it to
+ *     the stale-timer END of merge-loop (never back into `wait-deps`, where a live stale token would
+ *     share the replacement's correlation key), so a stale timer can never act on a replacement run.
+ * The replay lookup, guard, deletes and verdict all commit in ONE transaction under the dependency lock. */
+export async function fireDepsTimeout(
+  data: DataLayer,
+  prKey: string,
+  jobKey: string,
+  owner: string,
+  token: string,
+  io: DepsTimeoutIo = {},
+): Promise<{ verdict: "rewait" | "escalate"; ignored: boolean }> {
+  const record = (t: GatewayDataSource, verdict: string, reason: string | null) =>
+    t.exec(
+      "INSERT INTO pr_deps_timeouts (pr_key, job_key, owner, verdict, reason, fired_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(pr_key, job_key) DO NOTHING",
+      [prKey, jobKey, owner === "" ? null : owner, verdict, reason, now()],
+    );
+  const out = await releaseOverlapEdgesFenced(data, prKey, token, io, {
+    async check(t) {
+      // `derived_status` is a derived projection (not a column), read just before the transaction; a
+      // terminal status is sticky, so that read cannot go stale towards "live". Ownership and the raw
+      // status are re-read FRESH inside the transaction.
+      const derived = (await prsTracking(data).get(prKey))?.derived_status ?? null;
+      const raw = (
+        await t.query<{ status: string | null; process_key: unknown }>("SELECT status, process_key FROM pull_requests WHERE pr_key = ?", [prKey])
+      )[0];
+      const row = raw ? { ...raw, derived_status: derived } : undefined;
+      const rowOwner = row?.process_key == null ? "" : String(row.process_key);
+      const resolved = !row
+        ? "the PR is no longer tracked"
+        : row.status === "merged" || row.derived_status === "merged"
+          ? "the PR already merged"
+          : row.derived_status !== null && TERMINAL_STATUSES.includes(row.derived_status)
+            ? `the run already resolved (${row.derived_status})`
+            : row.status === ORPHANED_STATUS || row.derived_status === ORPHANED_STATUS
+              ? "the run was orphaned (its owner key is retained but no longer live)"
+              : owner === "" || rowOwner === ""
+              ? "the timer's owning instance could not be established (fail closed)"
+              : rowOwner !== owner
+                ? `the timer's instance ${owner} was superseded by ${rowOwner}`
+                : null;
+      // The lifecycle/ownership guard runs BEFORE the replay (PR #1457 review): a redelivery whose
+      // run resolved or was superseded after the verdict committed must not replay a stale `escalate`
+      // into the replacement run. Its recorded row is kept (ON CONFLICT DO NOTHING).
+      const recorded = (await t.query<{ verdict: string }>("SELECT verdict FROM pr_deps_timeouts WHERE pr_key = ? AND job_key = ?", [prKey, jobKey]))[0];
+      if (resolved === null) return recorded ? { fenced: "replay", verdict: recorded.verdict } : null;
+      await record(t, "ignored", resolved);
+      return { fenced: "ignored", reason: resolved };
+    },
+    async commit(t, verdict) {
+      await record(t, verdict, null);
+    },
+  });
+  if (typeof out === "string") return { verdict: out, ignored: false };
+  if (out.fenced === "replay") return { verdict: out.verdict === "escalate" ? "escalate" : "rewait", ignored: out.verdict === "ignored" };
+  console.log(`[overlap] ${prKey}: dependency-wait timeout ignored — ${out.reason}`);
+  return { verdict: "rewait", ignored: true };
 }
 
 /** Restore the pollable `waiting_deps` state after a dependency-wait timeout re-waits (PR #1400
@@ -5141,6 +5636,10 @@ async function repairDepsWaiterOwner(
       [liveKey, ts, ts, recovered ?? null, prKey, status, owner],
     );
   if (res.changed === 0) return false;
+  // The owner rewrite changes which lock rows alias this PR run, so drop the pass-cached snapshot
+  // (issue #1540 closer look), mirroring the stranded-waiter restore below.
+  const repo = parsePr(prKey)?.repo;
+  if (repo) invalidateTrackedRunsScan(data, repo);
   console.log(`[poller] deps reconcile ${prKey}: owner ${owner || "(none)"} -> ${liveKey}`);
   return true;
 }
@@ -5168,7 +5667,15 @@ export async function reconcileStrandedDepsWaiters(
       if (!row && parsed === null) continue; // unparseable correlation key: cannot restore a row
       const done = await withDependencyLock(prKey, async () => {
         if ((await messageSubscriptionOpen(base, headers, processKey, "deps-cleared", prKey)) !== true) return false;
-        if ((await firstPendingDependency(data, prKey, token)) !== null) return false;
+        if ((await firstPendingDependency(data, prKey, token)) !== null) {
+          // A live `wait-deps` waiter whose row is mis-staged out of the `waiting_deps` scan must not keep
+          // a SHARED repo-lock hold either (issue #1364 review) — the same A→B→X→A cycle block 1 breaks.
+          // Owner-fenced: park only when the row names this live subscription's instance.
+          if (row && row.process_key != null && String(row.process_key) === processKey) {
+            await parkPrRunSharedHold(data, engine, prKey, { status: row.status, processKey: row.process_key });
+          }
+          return false;
+        }
         const message = { name: "deps-cleared", correlationKey: prKey, variables: {} };
         if (row) {
           // Repair a missing or retired owner BEFORE the wake (PR #1492 review): `arm-merge` updates
@@ -5176,6 +5683,8 @@ export async function reconcileStrandedDepsWaiters(
           // `waiting_merge` pass start a spurious convergence handoff (null) or skip the PR as
           // cancelled (terminated). The live subscription's instance is the real owner.
           if (!(await repairDepsWaiterOwner(data, base, headers, prKey, row.status, row.process_key, processKey, row.retire_pending_key))) return false;
+          // Take back a hold parked above before the wake, exactly as block 1 does (stay parked otherwise).
+          if (!(await reacquireParkedPrRunLock(data, engine, prKey, undefined, { status: row.status, processKey }))) return false;
           return await flipToMergingThenPublish(data, engine, prKey, row.status, message);
         }
         // Absent row: restore it (owned by the waiting merge loop) at `waiting_deps` BEFORE publishing,
@@ -5203,6 +5712,7 @@ export async function reconcileStrandedDepsWaiters(
           created_at: ts,
           updated_at: ts,
         });
+        invalidateTrackedRunsScan(data, parsed.repo); // the restored row is a new implicit holder
         return await flipToMergingThenPublish(data, engine, prKey, "waiting_deps", message);
       });
       if (done) {
@@ -5216,7 +5726,13 @@ export async function reconcileStrandedDepsWaiters(
   return woken;
 }
 
-export async function pollMerges(data: DataLayer, engine: EngineClient, token: string, engineRest?: EngineRest) {
+export async function pollMerges(
+  data: DataLayer,
+  engine: EngineClient,
+  token: string,
+  engineRest?: EngineRest,
+  opts: { forkCiApproved?: ReadonlySet<string> } = {},
+) {
   const rest = engineRest
     ? {
         base: engineRest.restAddress.replace(/\/+$/, ""),
@@ -5283,7 +5799,15 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
           depsVisited.delete(prKey);
           return false;
         }
-        if ((await firstPendingDependency(data, prKey, token)) !== null) return false;
+        if ((await firstPendingDependency(data, prKey, token)) !== null) {
+          // Waiting on another PR must not keep a SHARED repo-lock hold (issue #1316 review): A holding
+          // while it waits on B, with an exclusive run X queued behind A and B queued behind X, is a
+          // cycle no re-check breaks. Park it; it is taken back below once the deps clear.
+          await parkPrRunSharedHold(data, engine, prKey, { status: "waiting_deps", processKey: pr.process_key });
+          return false;
+        }
+        // Leave `waiting_deps` only once the hold is back; otherwise stay parked (the request keeps its place).
+        if (!(await reacquireParkedPrRunLock(data, engine, prKey, undefined, { status: "waiting_deps", processKey: pr.process_key }))) return false;
         await flipToMergingThenPublish(data, engine, prKey, "waiting_deps", {
           name: "deps-cleared",
           correlationKey: prKey,
@@ -5369,10 +5893,18 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
         console.log(`[poller] merge intent withdrawn (autoMerge=false) -> holding, not merging -> ${prKey}`);
         continue;
       }
+      // LOCK GATE (issue #1316 review): a PR whose shared hold was parked in `waiting_deps` can reach this
+      // wait WITHOUT the deps-cleared reacquire — a human answer after `wait-deps-timeout` routes straight
+      // to `arm-merge`. Every merge verdict below dispatches work (merge, fix-ci, rebase), so none is
+      // published until the hold is back; the request keeps its place and is retried next pass.
+      if (!(await reacquireParkedPrRunLock(data, engine, prKey, undefined, { status: "waiting_merge", processKey: pr.process_key }))) {
+        console.log(`[poller] ${prKey} waiting to take back its repo lock before any merge work`);
+        continue;
+      }
       // Load the repo's merge protocol ONCE per PR iteration and pass it into the classifier so the
       // protocol-aware backstop (#392) can gate a red DECLARED-required check even when GitHub reports
       // the PR as UNSTABLE. The same handle is reused by the frugal-CI fresh-head-run branch below.
-      const protocol = await loadMergeProtocol(repo, token).catch(() => null);
+      const protocol = await withGithubRequiredChecks(await loadMergeProtocol(repo, token).catch(() => null), repo, token);
       const verdict = classifyMergeability(st, protocol ?? undefined);
       if (verdict === "draft") {
         // A draft PR is never landable — GitHub refuses the merge outright (issue #454). Three
@@ -5405,6 +5937,12 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
         const promotion = await promoteDraftUnlessHeld(repo, Number(number), st, protocol ?? undefined, {
           readDraftHold,
           markReady: (r, n) => markPullRequestReady(r, n, token),
+          // Any app-owned pending toggle (even one recorded on an OLDER head, issue #1594) may bypass
+          // the hold; `maybeEnsureFreshHeadRun` validates ownership via the transition-count snapshot.
+          reconcilePendingToggle: async () =>
+            hasPendingToggle(protocol, pr.fresh_head_run_head) &&
+            protocol !== null &&
+            (await maybeEnsureFreshHeadRun(data, repo, Number(number), prKey, protocol, verdict, st, pr, ensureFreshHeadRun, readDraftHold, (r, n) => fetchDraftTransitionCount(r, n, token))),
         });
         if (promotion === "held") {
           console.log(`[poller] draft is on a human hold (converted to draft) -> not promoting, not merging -> ${prKey}`);
@@ -5426,7 +5964,7 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
         // Not validated, or promotion refused (missing permission / repo policy) — fall through to the
         // actionable escalation rather than looping forever.
         if (protocol) {
-          if (await maybeEnsureFreshHeadRun(data, repo, number, prKey, protocol, verdict, st, pr, ensureFreshHeadRun, readDraftHold)) {
+          if (await maybeEnsureFreshHeadRun(data, repo, number, prKey, protocol, verdict, st, pr, ensureFreshHeadRun, readDraftHold, (r, n) => fetchDraftTransitionCount(r, n, token))) {
             continue; // re-poll: the mark-ready both un-drafts the PR and produces the required run
           }
         }
@@ -5457,16 +5995,32 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
         // approval) leaves no head-current Copilot review, and nothing in this stage asked for one.
         // Ask (or adopt an in-flight ask) once per head — review-only: no `merge-ready`, no status
         // flip, so every landing gate still runs on the next normal verdict.
-        const asked = await ensureHeadReviewRequested(data, prKey, repo, number, token);
-        if (asked !== "none" && asked !== "skipped") {
-          console.log(`[poller] no head-current review while waiting -> review ${asked} -> ${prKey}`);
-        }
-        if (protocol) {
-          await maybeEnsureFreshHeadRun(data, repo, number, prKey, protocol, verdict, st, pr, ensureFreshHeadRun, (r, n) => fetchDraftHold(r, n, token));
-        }
+        // The CI self-heal runs FIRST and the review ask is isolated (issue #1478): a failing review
+        // request must never starve the head run that the required checks are waiting on.
+        await runWaitingRemedies(prKey, {
+          nudgeCi: protocol
+            ? () => maybeEnsureFreshHeadRun(data, repo, number, prKey, protocol, verdict, st, pr, ensureFreshHeadRun, (r, n) => fetchDraftHold(r, n, token), (r, n) => fetchDraftTransitionCount(r, n, token))
+            : null,
+          askReview: () => ensureHeadReviewRequested(data, prKey, repo, number, token),
+        });
         continue; // GitHub still computing / checks pending
       }
       if (verdict === "review-threads") {
+        // Issue #1629: resolve the threads the loop already dispositioned (agent reply, nothing since)
+        // before handing back. If no unresolved thread remains (resolved by us OR by anyone since the
+        // mergeability probe), re-poll next pass instead of re-entering convergence; threads with no
+        // recorded disposition still hand off below.
+        // Every mutation is fenced on the CAPTURED owner: a pass superseded mid-loop (cancelled,
+        // resubmitted, merge intent withdrawn) must not resolve conversations with app credentials.
+        const capturedOwner = pr.process_key;
+        const stillOwns = async (): Promise<boolean> => {
+          const row = await prs(data).get(prKey);
+          if (row?.status !== "waiting_merge" || row.merge_requested === 0 || row.process_key !== capturedOwner) return false;
+          const tracked = await prsTracking(data).get(prKey);
+          return !(tracked && TERMINAL_STATUSES.includes(tracked.derived_status));
+        };
+        const healed = await resolveConvergedPrThreads(repo, number, token, stillOwns).catch(() => null);
+        if (healed !== null && healed.remaining === 0) continue;
         // BLOCKED by unresolved review threads with every check green (issue #921): the threads are
         // findings from the reviewer this loop converges with, so route them back into convergence
         // rather than escalating to a human. Requesting another Copilot review alone does NOT
@@ -5483,6 +6037,13 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
           pr,
           `blocked by ${st.unresolvedThreads} unresolved review thread(s)`,
         );
+        continue;
+      }
+      if (holdForForkCiApproval(verdict, prKey, opts.forkCiApproved)) {
+        // Issue #1606: this pass just approved the fork's parked workflow runs, so a `blocked` verdict
+        // may be the stale pre-approval ACTION_REQUIRED rollup — treat those checks as pending, not
+        // failed, and re-route on the next pass's fresh read instead of dispatching fix-ci now.
+        console.log(`[poller] fork CI approved this pass -> treat as pending, no fix-ci -> ${prKey}`);
         continue;
       }
       if (verdict === "blocked" && (await maybeUpdateBehindBranch(repo, number, token, st, protocol))) {
@@ -5523,7 +6084,14 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
       if (verdict === "ready") {
         const lane = await mergeLaneDecisionForPr(data, prKey);
         if (lane?.isHeld) {
-          await prs(data).update(prKey, { status: "waiting_lane", updated_at: now() });
+          // A lane wait is ordered separately from the repo lock, so holding a SHARED hold across it can
+          // deadlock (A waits on lane predecessor B, B's acquire queues behind exclusive X, X waits on A —
+          // issue #1316 review). Park it like `waiting_deps`; the lock gate above takes it back before
+          // any merge work resumes.
+          // Fenced on the stage + owner this pass read: a successor owner or a stage change since is left alone.
+          // The stage write happens in the park's own critical section (`moveTo`), so a merge-work claim
+          // can't re-take the hold between the two (issue #1364 review).
+          if ((await parkPrRunSharedHold(data, engine, prKey, { status: "waiting_merge", processKey: pr.process_key, moveTo: "waiting_lane" })) === "stale") continue;
           await mirrorTaskStatusForPr(data, prKey, "waiting-for-lane");
           console.log(`[poller] merge lane held by ${lane.laneHeadOf ?? "unknown"} -> ${prKey}`);
           continue;
@@ -5566,7 +6134,14 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
       // `wait-mergeable`, so the shared pre-check publishes `merge-ready {ready}` (→ attempt-merge).
       if (await advanceIfTerminalOutOfBand(data, engine, pr, token)) continue;
       const lane = await mergeLaneDecisionForPr(data, prKey);
-      if (lane?.isHeld) continue;
+      if (lane?.isHeld) {
+        // Idempotent: also covers a row that entered `waiting_lane` before holds were parked here.
+        await parkPrRunSharedHold(data, engine, prKey, { status: "waiting_lane", processKey: pr.process_key });
+        continue;
+      }
+      // Leave the lane wait only once the parked hold is back (the request keeps its place otherwise);
+      // the `waiting_merge` lock gate re-checks it before any merge verdict is published.
+      if (!(await reacquireParkedPrRunLock(data, engine, prKey, undefined, { status: "waiting_lane", processKey: pr.process_key }))) continue;
       await prs(data).update(prKey, { status: "waiting_merge", updated_at: now() });
       await mirrorTaskStatusForPr(data, prKey, "opened");
       console.log(`[poller] merge lane released -> ${prKey}`);
@@ -5749,17 +6324,52 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
       // still open, so the only remaining reason to leave `wait-landed` is a live queue DROP — a merge
       // CONFLICT (`DIRTY`) or a ground-truth `mergeQueueEntry === false`. `queuedVerdict` is the
       // canonical classifier for both.
-      if (queuedVerdict(st) === "evicted") {
-        let reason = st.mergeStateStatus === "DIRTY" ? "conflict" : "dropped from queue";
+      let verdict = queuedVerdict(st);
+      let overdueNoEntry = false;
+      if (verdict === "waiting") {
+        // Issue #1474: never `queued` without a confirmed queue entry beyond a bounded window. The
+        // window runs from the FIRST unconfirmed observation of this enqueue generation (cleared on
+        // any confirmed membership), so one transient null probe never satisfies it.
+        const rows = await data.table("merges", "id").find({ pr_key: prKey });
+        const since = outstandingQueueEntry(rows)?.since ?? null;
+        const unconfirmedFrom = trackUnconfirmedEntry(UNCONFIRMED_ENTRY_SINCE, prKey, since, st.mergeQueueEntry, Date.now());
+        // Bounded recovery: after MAX re-arms for a missing entry, stop re-enqueueing so the landed-wait
+        // timeout backstop (not reset by a re-arm) escalates instead of looping forever.
+        if (!noEntryEvictionsExhausted(rows) && queuedWithoutEntryOverdue(st, unconfirmedFrom, "gh-merge", Date.now())) {
+          const protocol = await loadMergeProtocolChecked(repo, token).catch(() => null);
+          if (queuedWithoutEntryOverdue(st, unconfirmedFrom, protocol?.land.method ?? null, Date.now())) {
+            verdict = "evicted";
+            overdueNoEntry = true;
+          }
+        }
+      }
+      if (verdict === "evicted") {
+        // Publish only into an OPEN `merge-evicted` subscription (#1137 review): a publish before the
+        // token reaches `wait-landed` is dropped and would strand the row at unscanned `merging`.
+        // Unknown/closed → stay `queued` and retry next pass.
+        if (rest) {
+          const owner = pr.process_key != null ? String(pr.process_key) : "";
+          if (owner === "") continue;
+          if ((await messageSubscriptionOpen(rest.base, rest.headers, owner, "merge-evicted", prKey)) !== true) continue;
+        }
+        let reason = st.mergeStateStatus === "DIRTY" ? "conflict" : overdueNoEntry ? "no merge-queue entry past the bounded window" : "dropped from queue";
         // Issue #1391: a non-conflicting drop may be a merge-GROUP failure. Classify it (innocent
         // batch-mate / transient / deterministic skew / cycle cap) into the audit ledger BEFORE the
         // re-arm, so the waiting_merge pass routes a skew to a fix round instead of re-enqueueing.
+        let unexplained = false;
         if (st.mergeStateStatus !== "DIRTY") {
           const skew = await classifyMergeGroupEviction(data, pr, st, token).catch((err) => {
             console.warn(`[poller] merge-group eviction classification ${prKey} (re-enqueues as before): ${err}`);
             return null;
           });
           if (skew !== null) reason = `merge group failed: ${skew.record.checks.join(", ")} — ${skew.decision}`;
+          // Issue #1474 review: a confirmed absence with no merge-group failure behind it shares the
+          // missing-entry recovery budget, so it can never re-arm (and reset the landing timer) forever.
+          unexplained = !overdueNoEntry && unexplainedQueueAbsence(st, skew);
+          if (unexplained && noEntryEvictionsExhausted(await data.table("merges", "id").find({ pr_key: prKey }))) {
+            console.log(`[poller] queued PR absent from the queue, recovery budget exhausted — leaving it to the landing timeout -> ${prKey}`);
+            continue;
+          }
         }
         // Persist the withdrawal BEFORE publishing the wake-up (PR #1137 review), but ONLY when the
         // queue authoritatively reports the entry absent: a `DIRTY` verdict alone is not confirmation
@@ -5772,11 +6382,12 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
         if (st.mergeQueueEntry === false && (await cancelPendingAutoMerge(repo, number, token)) === true) {
           await recordDequeued(data, prKey, `evicted: ${reason}`, now(), observedGeneration);
         }
-        await flipToMergingThenPublish(data, engine, prKey, "queued", {
+        const handedOff = await flipToMergingThenPublish(data, engine, prKey, "queued", {
           name: "merge-evicted",
           correlationKey: prKey,
           variables: {},
         });
+        if (overdueNoEntry || unexplained) await settleNoEntryRecovery(data, prKey, reason, handedOff);
         console.log(`[poller] queued PR evicted (${reason}) -> ${prKey}`);
       }
       // otherwise: still legitimately in the queue — keep waiting.
@@ -5784,6 +6395,16 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
       console.error(`[poller] queued ${prKey}: ${err}`);
     }
   }
+}
+
+/** Issue #1474: account a missing-entry recovery ONLY once its re-arm handoff succeeded. A failed
+ *  publish or a lost compare-and-set re-armed nothing, so it neither charges the bounded recovery
+ *  budget nor clears the unconfirmed-entry window (the next pass retries the same recovery). */
+export async function settleNoEntryRecovery(data: DataLayer, prKey: string, reason: string, handedOff: boolean): Promise<boolean> {
+  if (!handedOff) return false;
+  await data.table("merges", "id").insert({ pr_key: prKey, outcome: NO_ENTRY_EVICTED_OUTCOME, method: "queue", detail: reason, at: now() });
+  UNCONFIRMED_ENTRY_SINCE.delete(prKey);
+  return true;
 }
 
 /** Issue #1391: read the failed merge group behind a queue drop and record the classified eviction
@@ -5802,6 +6423,8 @@ export async function classifyMergeGroupEviction(data: DataLayer, pr: { repo: st
       readRows: () => merges.find({ pr_key: prKey }),
       fetchFailures: (s) => fetchMergeGroupFailures(repo, number, s, token),
       prFiles: () => fetchPrFiles(repo, number, token, 30_000),
+      // Issue #1474: the live trial-merge runner — this PR's head merged with the current base alone.
+      trialMergeAlone: (checks, head) => fetchTrialMergeAlone(repo, number, checks, head, token),
       otherPrFiles: async () => {
         const out: string[][] = [];
         for (const status of ["queued", "merging", "waiting_merge"]) {
@@ -5839,6 +6462,72 @@ export async function classifyMergeGroupEviction(data: DataLayer, pr: { repo: st
  *     `false` when the queue definitively dropped it; `null` (unprobed / token GraphQL error / a
  *     Mergify/plain repo with no native queue) leaves the #556 `landedWaitTimeout` backstop to
  *     handle a genuinely-never-lands wedge, so we never falsely evict there. */
+/** Issue #1474: how long a `queued` PR may go without a CONFIRMED native merge-queue entry
+ *  (`mergeQueueEntry !== true`) on a repo that does not land through Mergify before the queued pass
+ *  treats it as evicted and re-arms it. Bounds the "queued but not actually in any queue" status. */
+export const QUEUED_WITHOUT_ENTRY_WINDOW_MS = 20 * 60_000;
+
+/** Pure (issue #1474): a `queued` PR that is still "waiting" by {@link queuedVerdict} but has had no
+ *  confirmed merge-queue entry for longer than {@link QUEUED_WITHOUT_ENTRY_WINDOW_MS} since its last
+ *  enqueue attempt (`since`). A Mergify-landed repo has no native queue (its entry is never probed),
+ *  so it is exempt — its own `landedWaitTimeout` backstop applies. */
+export function queuedWithoutEntryOverdue(
+  st: Pick<PrState, "merged" | "mergeQueueEntry">,
+  since: string | null | undefined,
+  landMethod: string | null,
+  nowMs: number,
+  windowMs: number = QUEUED_WITHOUT_ENTRY_WINDOW_MS,
+): boolean {
+  if (st.merged || st.mergeQueueEntry === true) return false;
+  if (landMethod === null || landMethod === "mergify-queue") return false;
+  const sinceMs = Date.parse(since ?? "");
+  return Number.isFinite(sinceMs) && nowMs - sinceMs > windowMs;
+}
+
+/** Issue #1474: audit outcome recorded each time a `queued` PR is re-armed for a missing queue entry. */
+export const NO_ENTRY_EVICTED_OUTCOME = "no-entry-evicted";
+/** Issue #1474: how many missing-entry re-arms a PR gets (since its last `merged` row) before the
+ *  poller stops re-enqueueing and leaves the landed-wait timeout to escalate. */
+export const MAX_NO_ENTRY_EVICTIONS = 3;
+
+/** Pure (issue #1474): true once a PR has used up its {@link MAX_NO_ENTRY_EVICTIONS} missing-entry re-arms. */
+export function noEntryEvictionsExhausted(rows: readonly { id?: unknown; outcome?: unknown }[], max: number = MAX_NO_ENTRY_EVICTIONS): boolean {
+  let lastMerged = Number.NEGATIVE_INFINITY;
+  for (const r of rows) if (r.outcome === "merged") lastMerged = Math.max(lastMerged, Number(r.id));
+  return rows.filter((r) => r.outcome === NO_ENTRY_EVICTED_OUTCOME && Number(r.id) > lastMerged).length >= max;
+}
+
+/** Pure (issue #1474 review): a non-conflict, confirmed queue absence (`mergeQueueEntry === false`)
+ *  with no classified merge-group failure behind it. Such re-arms charge the SAME bounded
+ *  {@link MAX_NO_ENTRY_EVICTIONS} budget as an overdue missing entry, in the poller and the landed probe. */
+export function unexplainedQueueAbsence(st: Pick<PrState, "mergeQueueEntry" | "mergeStateStatus">, classification: unknown): boolean {
+  return st.mergeQueueEntry === false && st.mergeStateStatus !== "DIRTY" && classification == null;
+}
+
+/** Per-PR first unconfirmed-membership observation, keyed to its enqueue generation (`since`). */
+const UNCONFIRMED_ENTRY_SINCE = new Map<string, { since: string | null; firstAt: string }>();
+
+/** Issue #1474: record/clear the first time this enqueue generation was seen WITHOUT a confirmed
+ *  queue entry; returns that instant (ISO), or null while membership is confirmed. A new generation
+ *  (`since` changed) restarts the window. Process restarts restart it too (conservative: later eviction). */
+export function trackUnconfirmedEntry(
+  map: Map<string, { since: string | null; firstAt: string }>,
+  prKey: string,
+  since: string | null,
+  entry: boolean | null | undefined,
+  nowMs: number,
+): string | null {
+  if (entry === true || since === null) {
+    map.delete(prKey);
+    return null;
+  }
+  const cur = map.get(prKey);
+  if (cur && cur.since === since) return cur.firstAt;
+  const firstAt = new Date(nowMs).toISOString();
+  map.set(prKey, { since, firstAt });
+  return firstAt;
+}
+
 export function queuedVerdict(st: PrState): "landed" | "evicted" | "waiting" {
   if (st.merged) return "landed";
   // A live conflict is an eviction (works in token mode, where `mergeQueueEntry` is unprobed).
@@ -6419,7 +7108,7 @@ async function reconcileDeliveryIncidents(
   const terminal: readonly string[] = DELIVERY_GRAPH_TERMINAL_STATUSES;
   const all = await deliveryGraphRunsTracking(data).all();
   for (const run of all) {
-    if (!run.process_key || terminal.includes(run.derived_status)) {
+    if (!run.process_key || terminal.includes(effectiveDeliveryRunStatus(run))) {
       await clearIncidentMirror(run, (patch) => deliveryGraphRuns(data).update(run.run_key, patch));
       continue;
     }
@@ -6634,10 +7323,11 @@ const READINESS_GATE_PROCESS_ID = "readiness-gate";
  * search server-side by `correlationKey` too — filtering only on process + message could return a page
  * of sibling tasks' subscriptions that overflows the page limit and omits THIS task's, a false negative
  * that wedges the gate forever. The client-side re-filter below is retained defensively. */
-async function messageSubscriptionOpen(
+export async function messageSubscriptionOpen(
   base: string,
   headers: EngineHeaderSource,
-  processKey: string,
+  /** Scope to one instance; `null` searches every instance (the correlation key alone identifies it). */
+  processKey: string | null,
   messageName: string,
   correlationKey: string,
 ): Promise<boolean | null> {
@@ -6646,7 +7336,7 @@ async function messageSubscriptionOpen(
       method: "POST",
       headers: await resolveEngineHeaders(headers),
       body: JSON.stringify({
-        filter: { processInstanceKey: processKey, messageName, correlationKey, messageSubscriptionState: "CREATED" },
+        filter: { ...(processKey != null ? { processInstanceKey: processKey } : {}), messageName, correlationKey, messageSubscriptionState: "CREATED" },
         page: { limit: 50 },
       }),
     });
@@ -7745,6 +8435,9 @@ interface UserTaskSearchItem {
    *  tracked feature/plan subject (issue #633). Absent (`null`) on a pre-#977 engine or a top-level
    *  task. The wire may send a JSON number or string. */
   rootProcessInstanceKey?: string | number | null;
+  /** The element instance the task parks on (the scope its task-local variables live in). The wire may
+   *  send a JSON number or string; absent on surfaces that omit it. */
+  elementInstanceKey?: string | number | null;
   state?: string;
   /** The engine's resolution of the task's `.form` linkage (its `formId="X"`) to the deployed form's
    *  key, attached to the open task. Denormalised onto the row so the collapsed Tasks grid can render
@@ -7764,6 +8457,8 @@ interface OpenUserTask {
   /** The engine-reported `formKey`, or "" when the search omitted it (the poller then falls back to the
    *  kind's static `.form` linkage). */
   formKey: string;
+  /** The element instance the task parks on, or "" when the search omitted it. */
+  elementInstanceKey: string;
 }
 
 /** Engine-first sweep (issue #358): read EVERY open (`CREATED`) native user task from the engine over
@@ -7812,7 +8507,7 @@ async function sweepOpenEscalationTasks(
       const userTaskKey = it.userTaskKey == null ? "" : String(it.userTaskKey);
       if (!userTaskKey || seen.has(userTaskKey)) continue;
       seen.add(userTaskKey);
-      out.push({ userTaskKey, elementId, processInstanceKey: it.processInstanceKey == null ? "" : String(it.processInstanceKey), rootProcessInstanceKey: it.rootProcessInstanceKey == null ? "" : String(it.rootProcessInstanceKey), formKey: it.formKey == null ? "" : String(it.formKey) });
+      out.push({ userTaskKey, elementId, processInstanceKey: it.processInstanceKey == null ? "" : String(it.processInstanceKey), rootProcessInstanceKey: it.rootProcessInstanceKey == null ? "" : String(it.rootProcessInstanceKey), formKey: it.formKey == null ? "" : String(it.formKey), elementInstanceKey: it.elementInstanceKey == null ? "" : String(it.elementInstanceKey) });
     }
     // Only an EMPTY page proves the end (issue #940): an engine that clamps `page.limit` below the
     // requested size returns a full-but-short page, and treating that as the last page silently
@@ -8162,7 +8857,7 @@ export async function pollTasklessPlanTermination(
  * Scoped to `running` rows (an `awaiting-approval` run has no instance yet), so it stays O(in-flight). */
 export async function pollDeliveryGraphPhase(
   data: DataLayer,
-  engine: Pick<EngineClient, "searchProcessInstances" | "searchElementInstanceWaitStates" | "searchUserTasks" | "searchVariables" | "cancelInstance" | "publishMessage">,
+  engine: Pick<EngineClient, "searchProcessInstances" | "searchElementInstanceWaitStates" | "searchUserTasks" | "searchVariables" | "cancelInstance" | "publishMessage" | "searchElementInstances">,
 ) {
   // A cancelled graph instance never reaches its steps' lock release: free (and confirm) the repo locks
   // its steps hold or queue (PR #1363 review). Throws when unconfirmed so the caller keeps the cleanup
@@ -8173,13 +8868,8 @@ export async function pollDeliveryGraphPhase(
     const lock = await releaseGraphRunLocksConfirmed(data, engine, runKey, 3, processKey);
     if (!lock.confirmed) throw new Error(`could not release the repo locks of graph run ${runKey}: ${lock.error ?? "unknown"}`);
   };
-  // Lock-row sweep (PR #1363 review): reclaims graph-step locks of runs that left `running` without this
-  // pass (orphaned by the instance reconciler) or that a delayed acquire inserted after terminal cleanup.
-  try {
-    await sweepStrandedGraphLocks(data, engine);
-  } catch (err) {
-    console.error(`[poller] delivery graph lock sweep: ${err}`);
-  }
+  // Owners whose engine check failed this pass: the lock sweep retains their locks (fail closed).
+  const inconclusive = new Set<string>();
   for (const run of await deliveryGraphRuns(data).find({ status: "running" })) {
     if (!run.process_key) {
       // #852: a launch claim that never got an instance key within the TTL died mid-launch (the dispatch
@@ -8238,11 +8928,29 @@ export async function pollDeliveryGraphPhase(
         engine.searchElementInstanceWaitStates({ processInstanceKey: processKey, waitStateType: "USER_TASK" }),
       ]);
       const state = snapshots.find((s) => String(s.processInstanceKey) === processKey)?.state ?? null;
-      const projection = deriveDeliveryPhase(state, parks, parseHumanLabels(run.human_labels));
+      // A null snapshot read is inconclusive too: the active-element check was skipped, so the sweep
+      // must retain this owner's locks rather than trust a cached terminal edge (issue #1494 review).
+      if (state === null) inconclusive.add(run.run_key);
+      const activeElements = await activeElementIdsOf(engine, processKey, state);
+      if (activeElements.length > 0) {
+        console.error(`[poller] delivery graph ${run.run_key}: engine reports ${state} for ${processKey} but ${activeElements.length} element(s) are still ACTIVE (${activeElements.join(", ")}) — holding the run running`);
+      }
+      const derived = deriveDeliveryPhase(state, parks, parseHumanLabels(run.human_labels), activeElements);
+      // An inconclusive instance read (no snapshot for this key) skips the active-element read, so it
+      // cannot confirm the mismatch has cleared: preserve any stored flag rather than clearing it and
+      // flipping the effective status back to the cached terminal edge (issue #1494 review).
+      // Preserve the mismatch PHASE too — the UI shows `phase`, so replacing it would hide the warning.
+      const projection =
+        state === null && run.engine_mismatch ? { ...derived, phase: run.phase ?? derived.phase, phase_node_id: null, engine_mismatch: run.engine_mismatch } : derived;
       // Terminal reconciliation releases the steps' repo locks FIRST (a step that held to the end, or one
       // cut off by a terminate); an unconfirmed release leaves the row `running` so the next pass retries.
       if (DELIVERY_GRAPH_TERMINAL_STATUSES.includes(projection.status)) await releaseGraphLocks(run.run_key, processKey);
-      if (run.status !== projection.status || run.phase !== projection.phase || run.phase_node_id !== projection.phase_node_id) {
+      if (
+        run.status !== projection.status ||
+        run.phase !== projection.phase ||
+        run.phase_node_id !== projection.phase_node_id ||
+        (run.engine_mismatch ?? null) !== projection.engine_mismatch
+      ) {
         // CAS on the snapshot we projected from (issue #1111 review): a dispatch may have settled this row
         // and launched a REPLACEMENT instance between our `find()` and here. Matching only `run_key` would
         // write the OLD instance's COMPLETED projection over the live replacement (marking it `done` and
@@ -8250,13 +8958,43 @@ export async function pollDeliveryGraphPhase(
         await data
           .open()
           .exec(
-            `UPDATE "delivery_graph_runs" SET "status" = ?, "phase" = ?, "phase_node_id" = ?, "updated_at" = ? WHERE "run_key" = ? AND "status" = 'running' AND "process_key" = ?`,
-            [projection.status, projection.phase, projection.phase_node_id, now(), run.run_key, processKey],
+            `UPDATE "delivery_graph_runs" SET "status" = ?, "phase" = ?, "phase_node_id" = ?, "engine_mismatch" = ?, "updated_at" = ? WHERE "run_key" = ? AND "status" = 'running' AND "process_key" = ?`,
+            [projection.status, projection.phase, projection.phase_node_id, projection.engine_mismatch, now(), run.run_key, processKey],
           );
       }
     } catch (err) {
+      inconclusive.add(run.run_key);
       console.error(`[poller] delivery graph ${run.run_key}: ${err}`);
     }
+  }
+  // Issue #1494: a run stored terminal (`done`/`abandoned`) while its instance still had ACTIVE elements
+  // — misclassified before the mismatch guard existed — is reopened to `running` so the pass above follows
+  // it from the next poll. Scoped to UNACKNOWLEDGED terminal rows (an operator-dismissed run is filed
+  // history), so the scan stays bounded by the Active grid rather than all of history.
+  // Filtered IN the database (PR #1500 review) so a poll never materialises dismissed history.
+  const unacknowledgedTerminal = await data
+    .open()
+    .query<DeliveryGraphRun>(
+      `SELECT * FROM "delivery_graph_runs" WHERE "status" IN ('done', 'abandoned') AND "acknowledged_at" IS NULL AND "process_key" IS NOT NULL`,
+    );
+  for (const run of unacknowledgedTerminal) {
+    try {
+      if (await reopenMisclassifiedTerminalRun(data, engine, run)) {
+        console.error(`[poller] delivery graph ${run.run_key}: reopened a ${run.status} run whose instance ${run.process_key} still has ACTIVE elements`);
+      }
+    } catch (err) {
+      inconclusive.add(run.run_key);
+      console.error(`[poller] delivery graph ${run.run_key}: ${err}`);
+    }
+  }
+  // Lock-row sweep (PR #1363 review): reclaims graph-step locks of runs that left `running` without this
+  // pass (orphaned by the instance reconciler) or that a delayed acquire inserted after terminal cleanup.
+  // Runs LAST (issue #1494 review): the passes above flag/reopen engine-state mismatches first, so the
+  // sweep's mismatch-aware liveness never reclaims the locks of a run whose gates are still ACTIVE.
+  try {
+    await sweepStrandedGraphLocks(data, engine, inconclusive);
+  } catch (err) {
+    console.error(`[poller] delivery graph lock sweep: ${err}`);
   }
 }
 
@@ -8273,12 +9011,152 @@ export async function pollDeliveryProposals(data: DataLayer) {
   }
 }
 
+/** Budget for the optional probe-number lookup in {@link readinessPreflightLabel}: well under the 15 s task
+ *  deadline, so a slow full-value read drops only the `probe #N` tag, never the known blocker. */
+export const PROBE_POSITION_LOOKUP_DEADLINE_MS = 3_000;
+
+/** The "waiting on …" clause for a parked feature-preflight `readiness-escalation-pf` task (issue #1350).
+ *  Reads the probe that timed out from the task's own element-instance scope (`escalatedProbe`); when
+ *  that can't be resolved, names the run's configured `readinessProbes` as configured prerequisites. A
+ *  search row the engine clipped (`isTruncated`) is re-read in full via `fetchFull`. `null` when nothing
+ *  is readable. */
+export async function readinessPreflightLabel(
+  engine: Pick<EngineClient, "searchVariables" | "searchElementInstanceWaitStates">,
+  processInstanceKey: string,
+  userTaskKey: string,
+  fetchFull: (variableKey: string) => Promise<string | undefined>,
+  opts: {
+    /** The task's element instance when the discovery surface already reported it: skips the wait-state
+     *  lookup entirely (some gateways reject its `USER_TASK` filter). */
+    elementInstanceKey?: string;
+    /** Per-poll memo of the instance's USER_TASK wait states, so sibling escalations share ONE lookup. */
+    waitStates?: Map<string, Promise<readonly { waitStateType?: string; userTaskKey?: string | number | null; elementInstanceKey?: string | number | null }[]>>;
+    /** Per-poll memo of the instance's configured-prerequisites label, so sibling tasks on a pre-#1350
+     *  definition (no `escalatedProbe`) fetch and decode `readinessProbes` ONCE per instance per poll. */
+    configuredLabels?: Map<string, Promise<string | null>>;
+    /** Per-poll memo of the instance's decoded `readinessProbes` list and its probe→position index, so N
+     *  parked tasks on one instance read and scan the list ONCE per poll. */
+    configuredProbes?: Map<string, Promise<{ list: unknown[]; index: Map<string, number[]> } | null>>;
+  } = {},
+): Promise<string | null> {
+  // A blank owning instance key would reach the variable search as an empty filter, which adapters drop:
+  // the query would then match ANOTHER run's probes. Fail closed before any lookup.
+  processInstanceKey = processInstanceKey.trim();
+  if (!processInstanceKey) return null;
+  const decodeRow = async (row: { value: string; isTruncated?: boolean; variableKey?: string } | undefined): Promise<unknown> => {
+    if (!row) return undefined;
+    let raw: string | undefined = row.value;
+    if (row.isTruncated === true) raw = row.variableKey ? await fetchFull(row.variableKey) : undefined;
+    if (raw === undefined) return undefined;
+    try {
+      return JSON.parse(raw);
+    } catch {
+      return undefined;
+    }
+  };
+  // The timed-out probe's 1-based position in the configured list, so same-origin http probes stay
+  // distinguishable. Only http probes need it (other kinds name their own target); it is read only then,
+  // and only a UNIQUE structural match counts — an ambiguous or failed lookup omits the number.
+  // The configured list is read and indexed ONCE per instance per poll (shared via `opts.configuredProbes`
+  // across sibling tasks), and reused by the configured-prerequisites fallback below.
+  const configuredProbes = (): Promise<{ list: unknown[]; index: Map<string, number[]> } | null> => {
+    let pending = opts.configuredProbes?.get(processInstanceKey);
+    if (!pending) {
+      pending = (async () => {
+        const rows = await engine.searchVariables({ processInstanceKey, scopeKey: processInstanceKey, name: "readinessProbes" });
+        const list = await decodeRow(rows.find((r) => r.name === "readinessProbes"));
+        if (!Array.isArray(list)) return null;
+        const index = new Map<string, number[]>();
+        for (const [i, p] of list.entries()) {
+          const k = JSON.stringify(p);
+          index.set(k, [...(index.get(k) ?? []), i + 1]);
+        }
+        return { list, index };
+      })();
+      opts.configuredProbes?.set(processInstanceKey, pending);
+    }
+    return pending;
+  };
+  const positionOf = async (probe: unknown): Promise<number | null> => {
+    // Every kind needs it: http shows only its origin, a redacted target nothing, and an issue and an epic
+    // probe on one issue share a label — while Acknowledge affects only this task's probe.
+    // Bounded well inside the task's budget: a slow lookup omits the number rather than delaying the
+    // known blocker past the task deadline (the question must still name it).
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<null>((resolve) => {
+      timer = setTimeout(() => resolve(null), PROBE_POSITION_LOOKUP_DEADLINE_MS);
+    });
+    try {
+      const configured = await Promise.race([configuredProbes(), timeout]);
+      const hits = configured?.index.get(JSON.stringify(probe)) ?? [];
+      return hits.length === 1 ? (hits[0] ?? null) : null;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  try {
+    let scopeKey = opts.elementInstanceKey?.trim() ?? "";
+    if (!scopeKey) {
+      let pending = opts.waitStates?.get(processInstanceKey);
+      if (!pending) {
+        pending = engine.searchElementInstanceWaitStates({ processInstanceKey, waitStateType: "USER_TASK" });
+        opts.waitStates?.set(processInstanceKey, pending);
+      }
+      const parks = await pending;
+      const park = parks.find((p) => p.waitStateType === "USER_TASK" && String(p.userTaskKey ?? "") === userTaskKey);
+      scopeKey = park?.elementInstanceKey == null ? "" : String(park.elementInstanceKey);
+    }
+    if (scopeKey) {
+      const rows = await engine.searchVariables({ processInstanceKey, scopeKey, name: "escalatedProbe" });
+      const probe = await decodeRow(rows.find((r) => r.name === "escalatedProbe"));
+      const label = probe === undefined || probe === null ? null : readinessWaitLabel([probe], "blocker", await positionOf(probe));
+      if (label) return label;
+    }
+  } catch (err) {
+    console.error(`[poller] readiness preflight escalated probe (${processInstanceKey}): ${err}`);
+  }
+  try {
+    // A pre-#1350 run has no `escalatedProbe`, but each multi-instance iteration still carries its own
+    // `probe`: read it through the task's effective scope chain before falling back to the root list.
+    const rows = await engine.searchVariables({ processInstanceKey, userTaskKey, name: "probe" });
+    const probe = await decodeRow(rows.find((r) => r.name === "probe" && (r.processInstanceKey === undefined || String(r.processInstanceKey) === processInstanceKey)));
+    const label = probe === undefined || probe === null ? null : readinessWaitLabel([probe], "blocker", await positionOf(probe));
+    if (label) return label;
+  } catch (err) {
+    console.error(`[poller] readiness preflight task probe (${processInstanceKey}): ${err}`);
+  }
+  const readConfigured = async (): Promise<string | null> => {
+    const configured = await configuredProbes();
+    return configured ? readinessWaitLabel(configured.list, "configured") : null;
+  };
+  let configured = opts.configuredLabels?.get(processInstanceKey);
+  if (!configured) {
+    configured = readConfigured();
+    opts.configuredLabels?.set(processInstanceKey, configured);
+  }
+  return await configured;
+}
+
+/** The full-value variable reader bound to a poll's raw-REST context, so a clipped variable is re-read
+ *  from the SAME engine (address + auth) the poll searched, not the process-wide defaults. */
+export function fullVariableReader(
+  engineRest?: EngineRest,
+  fetchImpl?: typeof fetch,
+): (variableKey: string) => Promise<string | undefined> {
+  return (k) => fetchFullVariableValue(k, { restAddress: engineRest?.restAddress, auth: engineRest?.auth, fetchImpl });
+}
+
 /** Options for the escalation-inbox reconcile ({@link reconcileEscalationInbox} / {@link pollUserTasks}). */
 export interface UserTaskReconcileOpts {
   /** PR conversation-comment reader for the human-assessment marker resume (issue #1037). Defaults
    *  to the GitHub reader when `githubToken` is set; absent both, no marker resume is attempted. */
   readAssessmentComments?: (repo: string, prNumber: number) => Promise<IssueComment[] | null>;
   githubToken?: string;
+  /** Full-value read for a variable the engine search clipped (`isTruncated`); defaults to the
+   *  engine REST `GET /variables/{key}` with the canonical engine auth. A test seam. */
+  fetchFullVariable?: (variableKey: string) => Promise<string | undefined>;
 }
 
 /** The outcome of one escalation-inbox reconcile: the desired (engine-open, enriched) rows, and whether
@@ -8308,6 +9186,12 @@ export const ESCALATION_RECONCILE_SWEEP_TIMEOUT_MS = 60_000;
  * tests can shorten it; a timed-out enrichment is treated exactly like a failed one. */
 export const escalationEnrichmentTimeout = { ms: 15_000 };
 
+/** Shared per-pass time budget for the feature-preflight blocker lookups (issue #1520): `pollUserTasks`
+ * would otherwise await each parked preflight task's lookup in turn, and a clipped row's full-value read
+ * can take seconds each. Once spent, the remaining tasks use the subject's fallback label without a
+ * lookup. Mutable only so tests can shorten it. */
+export const readinessPreflightPassBudget = { ms: 10_000 };
+
 let escalationInboxInflight: Promise<EscalationInboxReconcile> | null = null;
 
 /** Reconcile the `user_tasks` escalation read model against the ENGINE's open user tasks (issue #1479).
@@ -8325,9 +9209,10 @@ export function reconcileEscalationInbox(
   data: DataLayer,
   engine: EngineClient,
   engineRest?: EngineRest,
+  fetchFullVariable?: (variableKey: string) => Promise<string | undefined>,
 ): Promise<EscalationInboxReconcile> {
   if (escalationInboxInflight) return escalationInboxInflight;
-  const run = reconcileEscalationInboxPass(data, engine, engineRest).finally(() => {
+  const run = reconcileEscalationInboxPass(data, engine, engineRest, fetchFullVariable).finally(() => {
     escalationInboxInflight = null;
   });
   escalationInboxInflight = run;
@@ -8338,6 +9223,7 @@ async function reconcileEscalationInboxPass(
   data: DataLayer,
   engine: EngineClient,
   engineRest: EngineRest | undefined,
+  fetchFullVariable: ((variableKey: string) => Promise<string | undefined>) | undefined,
 ): Promise<EscalationInboxReconcile> {
   const at = now();
   // Raw-REST context (present in production; the reduced-capability seam host passes no `engineRest`) —
@@ -8503,7 +9389,14 @@ async function reconcileEscalationInboxPass(
   // the engine reports (Magikcraft/nano-bpm#977). So the subject resolves off the DIRECT instance first
   // and falls back to the ROOT (top-level ancestor) instance, correlating the child-instance escalation
   // back to the parent run rather than stranding it as an orphan.
-  const contextFor = async (elementId: string, userTaskKey: string, processInstanceKey: string, rootProcessInstanceKey: string, formKey: string): Promise<UserTaskContext | null> => {
+  // One wait-state lookup per instance per poll, shared by sibling readiness escalations (#1350 review).
+  const waitStatesByInstance = new Map<string, Promise<readonly { waitStateType?: string; userTaskKey?: string | number | null; elementInstanceKey?: string | number | null }[]>>();
+  const configuredLabelsByInstance = new Map<string, Promise<string | null>>();
+  const configuredProbesByInstance = new Map<string, Promise<{ list: unknown[]; index: Map<string, number[]> } | null>>();
+  // Issue #1520: ONE time budget shared by every preflight blocker lookup in this pass. It starts at the
+  // FIRST lookup (not pass start), so slow discovery/enrichment never pre-spends it.
+  let preflightDeadline: number | null = null;
+  const contextFor = async (elementId: string, userTaskKey: string, processInstanceKey: string, rootProcessInstanceKey: string, formKey: string, elementInstanceKey = ""): Promise<UserTaskContext | null> => {
     if (userTaskKindLabel(elementId) === undefined) return null;
     const root = rootProcessInstanceKey.trim();
     const subj =
@@ -8577,7 +9470,35 @@ async function reconcileEscalationInboxPass(
         // The leading readiness/capability gate stalled: surface WHAT it is waiting on. The wait-gate
         // projection already rendered that clause on the subject row (`plans.wait_gate_label`, or the
         // feature preflight's `delivery_label`), with a static readiness-stalled fallback (#674).
-        question = readinessEscalationQuestion(subj?.waitGateLabel ?? null);
+        if (elementId === READINESS_ESCALATION_PF_ELEMENT) {
+          // Issue #1350 review: derive the feature preflight's blocker clause from the instance's OWN probes
+          // at the moment it is parked, never a persisted `delivery_label` (stale once the preflight exits).
+          // Prefer the ONE probe whose timeout opened THIS task (`escalatedProbe`, local to the user task's
+          // element instance); fall back to the root `readinessProbes` list, labelled as configured
+          // prerequisites (not current blockers). Fail-open to the subject's label.
+          let pfLabel: string | null = null;
+          preflightDeadline ??= Date.now() + readinessPreflightPassBudget.ms;
+          const remaining = preflightDeadline - Date.now();
+          if (remaining > 0) {
+            try {
+            let budgetTimer: ReturnType<typeof setTimeout> | undefined;
+            const budget = new Promise<null>((resolve) => {
+              budgetTimer = setTimeout(() => resolve(null), remaining);
+            });
+            pfLabel = await Promise.race([budget, readinessPreflightLabel(engine, processInstanceKey, userTaskKey, fetchFullVariable ?? (engineRest ? fullVariableReader(engineRest) : async () => undefined), {
+              elementInstanceKey,
+              waitStates: waitStatesByInstance,
+              configuredLabels: configuredLabelsByInstance,
+              configuredProbes: configuredProbesByInstance,
+            })]).finally(() => clearTimeout(budgetTimer));
+          } catch (err) {
+            console.error(`[poller] readiness preflight probes (${processInstanceKey}): ${err}`);
+          }
+          }
+          question = readinessEscalationQuestion(pfLabel ?? subj?.waitGateLabel ?? null, "feature-preflight");
+        } else {
+          question = readinessEscalationQuestion(subj?.waitGateLabel ?? null, "readiness-gate");
+        }
         break;
       case LOCK_DRAIN_ESCALATION_ELEMENT:
         question = lockDrainEscalationQuestion(subj?.key?.match(/^([^/#\s]+\/[^/#\s]+)#/)?.[1] ?? null);
@@ -8629,11 +9550,11 @@ async function reconcileEscalationInboxPass(
   // `live()` turns false once the per-task enrichment bound fires: a timed-out enrichment that later
   // resumes must not apply late mutations (project a row, record a resume, queue an assessment, or
   // auto-complete a task) on top of the fallback decision already taken for it.
-  const project = async (elementId: string | undefined, userTaskKey: string, processInstanceKey: string, rootProcessInstanceKey: string, formKey: string, live: () => boolean) => {
+  const project = async (elementId: string | undefined, userTaskKey: string, processInstanceKey: string, rootProcessInstanceKey: string, formKey: string, live: () => boolean, elementInstanceKey = "") => {
     if (!elementId) return;
     const rowKey = userTaskKey.trim();
     if (!rowKey || desiredByKey.has(rowKey) || resumedByKey.has(rowKey)) return;
-    const ctx = await contextFor(elementId, userTaskKey, processInstanceKey, rootProcessInstanceKey, formKey);
+    const ctx = await contextFor(elementId, userTaskKey, processInstanceKey, rootProcessInstanceKey, formKey, elementInstanceKey);
     if (!ctx || !live()) return;
     // Durable adjudication auto-resume (issue #806): before surfacing a NEW convergence `wait-answer`
     // to a human, check whether THIS PR already has a settled adjudication for the SAME question
@@ -8720,7 +9641,7 @@ async function reconcileEscalationInboxPass(
   // GitHub assessment read, an auto-resume throw) must never abort the reconcile and leave EVERY other
   // open escalation un-ingested. Fall back to the bare engine-derived row (kind + instance) so the task
   // is still listed and answerable, and treat the pass as incomplete so no delete is decided on it.
-  const projectIsolated = async (elementId: string | undefined, userTaskKey: string, processInstanceKey: string, rootProcessInstanceKey: string, formKey: string) => {
+  const projectIsolated = async (elementId: string | undefined, userTaskKey: string, processInstanceKey: string, rootProcessInstanceKey: string, formKey: string, elementInstanceKey = "") => {
     // Bounded per task (issue #1479 review): a stalled enrichment read (engine variable/element search,
     // read-model query) must not hold the shared single flight and starve every later healthy task.
     let alive = true;
@@ -8732,7 +9653,7 @@ async function reconcileEscalationInboxPass(
       }, escalationEnrichmentTimeout.ms);
     });
     try {
-      await Promise.race([project(elementId, userTaskKey, processInstanceKey, rootProcessInstanceKey, formKey, () => alive), bound]);
+      await Promise.race([project(elementId, userTaskKey, processInstanceKey, rootProcessInstanceKey, formKey, () => alive, elementInstanceKey), bound]);
     } catch (err) {
       alive = false;
       console.error(`[poller] user task ${userTaskKey}: enrichment failed, projecting the bare engine row: ${err}`);
@@ -8764,7 +9685,7 @@ async function reconcileEscalationInboxPass(
     const sweep = await sweepOpenEscalationTasks(rest.base, rest.headers, controller.signal).finally(() => clearTimeout(timer));
     if (!sweep.complete || controller.signal.aborted) sweepComplete = false;
     for (const t of sweep.tasks) {
-      await projectIsolated(t.elementId, t.userTaskKey, t.processInstanceKey, t.rootProcessInstanceKey, t.formKey);
+      await projectIsolated(t.elementId, t.userTaskKey, t.processInstanceKey, t.rootProcessInstanceKey, t.formKey, t.elementInstanceKey);
     }
   } else {
     // Reduced-capability fallback (no raw-REST surface): typed-seam per-active-subject scan. The typed
@@ -8885,7 +9806,7 @@ export async function pollUserTasks(
         headers: engineHeaderSource({ "content-type": "application/json" }, engineRest.auth),
       }
     : null;
-  const reconciled = await reconcileEscalationInbox(data, engine, engineRest);
+  const reconciled = await reconcileEscalationInbox(data, engine, engineRest, opts.fetchFullVariable);
   const readAssessmentComments =
     opts.readAssessmentComments ??
     (opts.githubToken !== undefined ? (repo: string, n: number) => listIssueComments(repo, n, opts.githubToken ?? "") : undefined);
@@ -9268,7 +10189,7 @@ async function retireContradictedMergeAudit(data: DataLayer, prKey: string): Pro
  *    - a NEWLY admitted run clears any stale per-run `autoAcceptAfterRounds` override a previous run
  *      left behind (Adopt supplies no opt-in, so the repo default must apply).
  *  `autoMerge` undefined = the global default policy. */
-export type AdoptHeadReader = (repo: string, number: number) => Promise<{ headRef: string | null; headRepo: string | null } | null>;
+export type AdoptHeadReader = (repo: string, number: number) => Promise<{ headRef: string | null; headRepo: string | null; maintainerCanModify?: boolean } | null>;
 
 /** Deadline for Adopt's fork preflight head read: it is awaited by the poller's auto-adopt, so a
  *  stalled read must abort (leaving the PR listed) rather than block `pollOnce` (#1223 review). */
@@ -9277,16 +10198,15 @@ export const ADOPT_HEAD_TIMEOUT_MS = SUBMIT_META_TIMEOUT_MS;
 export const defaultAdoptHeadReader: AdoptHeadReader = (repo, number) =>
   fetchPrHead(repo, number, readEnv("GITHUB_TOKEN") ?? "", { timeoutMs: ADOPT_HEAD_TIMEOUT_MS });
 
-/** Reject a cross-repo (fork) PR BEFORE enrollment (issue #1223 review): the convergence loop's first
- *  task (`capture-head`) throws for a fork head, so admitting one would report success, drop its
- *  unmanaged row, and wedge the loop. Mirrors capture-head's rule exactly (a resolved head ref whose
- *  owning repo differs — or is unresolvable, e.g. a deleted fork — is unsupported). An unreadable PR
- *  (`null`) is left to the loop, which fails it loudly the same way. */
-export async function assertAdoptableHead(repo: string, number: number, readHead: AdoptHeadReader): Promise<void> {
-  const refs = await readHead(repo, number);
-  if (refs?.headRef && identityOf(refs.headRepo ?? "") !== identityOf(repo)) {
-    throw new Error(`${repo}#${number} head branch lives in ${refs.headRepo ?? "an unresolvable fork"} — cross-repo (fork) PRs cannot be adopted (fork workspaces are unsupported)`);
-  }
+/** Reject a cross-repo (fork) PR the loop cannot serve BEFORE enrollment (issue #1223 review, #1441):
+ *  the convergence loop's first task (`capture-head`) refuses such a head, so admitting one would
+ *  report success, drop its unmanaged row, and wedge the loop. Classifies through the ONE canonical
+ *  `classifyPrHead` capture-head uses: a fork whose author allows maintainer edits is converged (its
+ *  workspace clones the fork); a fork without that permission, or whose repository is gone, is
+ *  refused. An unreadable PR (`null`) is left to the loop, which classifies it the same way. */
+export async function assertAdoptableHead(repo: string, number: number, readHead: AdoptHeadReader, verb = "adopted"): Promise<void> {
+  const refusal = forkRefusal(repo, number, classifyPrHead(repo, await readHead(repo, number)), verb);
+  if (refusal !== null) throw new Error(refusal);
 }
 
 export async function adoptUnmanagedPr(
@@ -9300,7 +10220,7 @@ export async function adoptUnmanagedPr(
    *  under the enrollment lock (after the head preflight) and never clears a release. */
   automatic = false,
 ) {
-  // Fork PRs are unsupported by the loop: fail BEFORE enrollment and keep the unmanaged row listed.
+  // A fork PR the loop can't push to fails BEFORE enrollment and keeps the unmanaged row listed.
   await assertAdoptableHead(requested.repo, requested.number, readHead);
   // The policy lock is keyed on the lowercase identity, so every case variant queues here; resolve the
   // EXISTING tracked identity INSIDE it, so a queued caller sees a row a case-variant caller just
@@ -9325,9 +10245,17 @@ export async function adoptUnmanagedPr(
     // Reaching here with a `merged` row means GitHub confirmed it NOT merged: reconcile the audit too.
     if (row?.derived_status === "merged") await retireContradictedMergeAudit(data, parsed.prKey);
     // `undefined` (not `false`): a fresh adoption inherits the project default (PR #1371 review).
-    const r = await submitPr(data, engine, parsed, [], MAX_ROUNDS, false, null, false, undefined, autoMerge, null, null, null, null, false, !automatic);
-    if (!("alreadyRunning" in r && r.alreadyRunning === true)) await clearFreshRunPolicies(data, parsed.prKey);
-    return r;
+    // The ONE policy resolver (issue #1139), lock already held: Adopt supplies no opt-in, so a newly
+    // admitted run clears any stale per-run override (crash-safe), and an adopted live run keeps its own.
+    const admitted = await admitWithAutoAcceptPolicyHeld(
+      data,
+      parsed.prKey,
+      undefined,
+      () => submitPr(data, engine, parsed, [], MAX_ROUNDS, false, null, false, undefined, autoMerge, null, null, null, null, false, !automatic),
+      (r) => !("alreadyRunning" in r && r.alreadyRunning === true),
+    );
+    if (!("alreadyRunning" in admitted.result && admitted.result.alreadyRunning === true)) await clearFollowUpPolicy(data, parsed.prKey);
+    return admitted.result;
   });
   // Only drop the row once a loop actually owns the PR — never on a no-op submit.
   // Post-submit: a row a fresh loop now owns is managed; a still-`merged` row (submit no-op) is
@@ -9465,7 +10393,7 @@ export async function pollOnce(
   opts: { github?: boolean; reviews?: boolean } = {},
 ) {
   // Issue #1344: the whole pass reuses the snapshots its prefetch validated (pass-scoped lifetime).
-  return runInPollPass(() => pollOncePass(data, engine, token, engineRest, opts));
+  return runInPollPass(() => withTrackedRunsScanMemo(() => pollOncePass(data, engine, token, engineRest, opts)));
 }
 
 async function pollOncePass(
@@ -9490,11 +10418,24 @@ async function pollOncePass(
     }
   }
   if (github) {
+    // Issue #1441: approve fork-PR workflow runs parked in `action_required` so CI actually runs.
+    // Runs FIRST — before the snapshot prefetch and before `pollMerges` — so an `ACTION_REQUIRED`
+    // fork check is approved before any merge decision, and this pass's snapshot already reflects
+    // the post-approval (queued/pending) check state instead of routing the PR to fix-ci/escalation.
+    const forkApproved = await withGithubStage("fork-ci", () =>
+      pollForkCiApprovals(trackedPrRefs(data), {
+        readHead: (repo, number) => fetchPrHead(repo, number, token, { timeoutMs: ADOPT_HEAD_TIMEOUT_MS }),
+        listActionRequired: (repo, sha) => listActionRequiredRuns(repo, sha, token, { timeoutMs: ADOPT_HEAD_TIMEOUT_MS }),
+        approve: (repo, id) => approveWorkflowRun(repo, id, token, { timeoutMs: ADOPT_HEAD_TIMEOUT_MS }),
+        // Issue #1606: never let a later stage reuse the pre-approval ACTION_REQUIRED snapshot.
+        invalidate: (repo, number) => prSnapshots.invalidate(repo, number),
+      }),
+    );
     // Issue #1344: build this pass's PR snapshot set ONCE (batched fingerprint + changed-only full
     // reads); every stage's `fetchPrState` then reads it instead of re-querying GitHub per stage.
     await prefetchPrSnapshots(trackedPrRefs(data), token);
     await withGithubStage("reviews", () => pollReviews(data, engine, token));
-    await withGithubStage("merges", () => pollMerges(data, engine, token, engineRest));
+    await withGithubStage("merges", () => pollMerges(data, engine, token, engineRest, { forkCiApproved: forkCiApprovedKeys(forkApproved) }));
     await withGithubStage("merge-protocol-diagnostics", () =>
       refreshMergeProtocolDiagnostics(
         trackedPrRefs(data).map((r) => r.repo),
@@ -9521,6 +10462,8 @@ async function pollOncePass(
     await retryStaleOverlapBodies(data, token).catch((err) => console.warn(`[overlap] stale body retry: ${err}`));
   }
   await withGithubStage("feature-delivery", () => pollFeatureDelivery(data, engine, { github }));
+  // Issue #1319: release stale repo locks of ended runs; re-evaluate grants (legacy holders included).
+  await pollRepoLocks(data, engine, engineRest);
   // Issue #1243: flag terminal `skipped` runs whose issue is still OPEN (unowned) — throttled, capped.
   if (github) {
     try {

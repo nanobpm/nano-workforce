@@ -43,6 +43,7 @@ import {
   fetchPrState,
   fetchReviewThreads,
   mergePr,
+  type PrState,
   parseReviewOpenFindings,
   type ReviewThread,
   reconcileReviewOpenFindings,
@@ -106,6 +107,12 @@ interface Out extends Record<string, unknown> {
   /** A human's `fix: …` answer to a "Needs a closer look" assessment (issue #1037), carried into the
    * reconvergence hand-off as the round agent's instructions. */
   assessmentAnswer?: string;
+  /** Issue #901: on a land-time `blocked`, true when the live head carried failing checks — the
+   * model routes it to fix-ci (within `ciFixMax`) instead of escalating. */
+  blockedByChecks?: boolean;
+  /** Issue #901: the failing-check count/names read at land time, for the fix-ci route. */
+  attemptFailingChecks?: number;
+  attemptFailingChecksList?: string;
 }
 
 // The backstop's review reader — the SAME shape the converge-gate binds (`{ body, commitId }`,
@@ -240,6 +247,8 @@ export function makeHandler(deps: {
    * Resolves `null` when the policy is UNREADABLE so the land fails closed instead of defaulting. */
   loadProtocol?: (repo: string, token: string, signal?: AbortSignal) => Promise<MergeProtocol | null>;
   /** Bounds for the Mergify enqueue-confirmation poll (issue #1165); tests shrink them. */
+  /** Live PR-state reader for the post-refusal check re-read (issue #901); tests inject it. */
+  readPrState?: (repo: string, prNumber: number) => Promise<PrState | null>;
   enqueueConfirm?: {
     timeoutMs?: number;
     pollMs?: number;
@@ -259,9 +268,17 @@ export function makeHandler(deps: {
   const readComments = deps.readComments ?? defaultReadComments;
   const confirmMerged = deps.confirmMerged ?? confirmMergedOnGitHub;
   const carry = deps.carry ?? { reader: () => null, post: async () => {} };
+  const readPrState =
+    deps.readPrState ?? ((r: string, n: number) => fetchPrState(r, n, process.env.GITHUB_TOKEN ?? ""));
+  // Issue #901 (PR #1396 review): EVERY outcome carries an explicit `blockedByChecks`, so a later
+  // non-CI `blocked` can never inherit a stale `true` from an earlier attempt's process variable.
   const lockIoMs = deps.lockIoBudgetMs ?? LOCK_IO_BUDGET_MS;
   const loadProtocol = deps.loadProtocol ?? ((r: string, t: string, signal?: AbortSignal) => loadMergeProtocolChecked(r, t, undefined, signal ? { signal } : {}));
   const handler: AppJobHandler<In, Out> = async (job, app) => {
+    const r = await attempt(job, app);
+    return r && r.mergeStatus === "blocked" ? { blockedByChecks: false, ...r } : r;
+  };
+  const attempt: AppJobHandler<In, Out> = async (job, app) => {
   const { prKey, repo, prNumber, round, abandonUrl } = job.variables;
   const token = process.env.GITHUB_TOKEN ?? "";
   const now = new Date().toISOString();
@@ -701,6 +718,10 @@ export function makeHandler(deps: {
     let cooldown = false;
     let detail: string;
     let auditMethod: string;
+    // Issue #901: only a refusal GitHub returned to an issued merge call can be a CI refusal. Operator
+    // holds, the manual-UI protocol, Mergify enqueue failures and audit/head races are NOT — those
+    // keep escalating even when an unrelated (optional) check is red.
+    let checksRefusal = false;
 
     if (method === "mergify-queue") {
       // Land via the repo's on-demand queue: post the enqueue comment; the poller's queued→landed
@@ -1041,7 +1062,7 @@ export function makeHandler(deps: {
       // The reservation is ALWAYS released in `finally` (a refusal, a throw, any non-queued answer)
       // unless the attempt ended queued, uncertain or threw mid-call; a crashed holder is bounded by the lease
       // (NATIVE_RESERVATION_TTL_MS in app/mergeAudit.ts), which never reclaims it while GitHub reports an armed merge.
-      let res: Awaited<ReturnType<typeof mergePr>> | { outcome: "blocked"; detail: string; uncertain: boolean } | undefined;
+      let res: Awaited<ReturnType<typeof mergePr>> | { outcome: "blocked"; detail: string; uncertain: boolean; nonCiRefusal?: boolean } | undefined;
       // Whether the external call was issued: a THROW from `mergePr` (a reset/timeout after GitHub
       // accepted the request) is as uncertain as an `uncertain` answer, so it must keep the entry.
       let attempted = false;
@@ -1083,6 +1104,11 @@ export function makeHandler(deps: {
       // No usable transport → treat as a block so a human is asked to configure/merge, rather than
       // silently completing the process without landing the PR.
       outcome = res?.outcome ?? "blocked";
+      // An `uncertain` block (5xx / unrecognised gh failure) may already have armed the merge, and its
+      // reservation is kept: never route it to a branch-modifying fix-ci (PR #1396 review).
+      // A refusal with a KNOWN non-CI cause (merge conflict, draft) is never a checks refusal either:
+      // fix-ci cannot clear a conflict, even while an optional check is red (PR #1396 review).
+      checksRefusal = attempted && res?.outcome === "blocked" && res.uncertain !== true && res.nonCiRefusal !== true;
       detail = res?.detail ?? "no GitHub transport available (configure gh or GITHUB_TOKEN)";
       auditMethod = outcome === "queued" ? "queue" : MERGE_METHOD;
     }
@@ -1113,6 +1139,12 @@ export function makeHandler(deps: {
       blocked: async (o) => ({
         mergeStatus: "blocked",
         status: "blocked",
+        ...landTimeFailingChecks(
+          checksRefusal
+            ? await boundedRead((signal) => withGithubCancel(signal, () => readPrState(repo, prNumber)), holdBudgetMs)
+            : null,
+          verifiedHead,
+        ),
         question:
           `Automated merge was blocked: ${o.detail}. ` +
           `Resolve it on GitHub (rebase / fix a required check / grant merge rights), then reply to retry.${docHint}`,
@@ -1171,4 +1203,24 @@ async function boundedRead<T>(read: (signal: AbortSignal) => Promise<T>, budgetM
     }, Math.max(0, budgetMs));
   });
   return await Promise.race([read(ctl.signal).catch(() => null), expired]).finally(() => clearTimeout(timer));
+}
+
+/** Issue #901: a land-time `blocked` on a head with failing checks (re-read AFTER the refusal, and
+ * only trusted when it observed the attempted head) is a CI problem, not a human decision — surface it so the model's
+ * `gw-merge` routes to fix-ci within its budget. Unreadable / token-mode (`failingChecks < 0`) or
+ * green state keeps the escalation. */
+export function landTimeFailingChecks(
+  st: Pick<PrState, "failingChecks" | "failingCheckNames" | "headRefOid"> | null,
+  attemptedHead: string | null | undefined,
+): Pick<Out, "blockedByChecks" | "attemptFailingChecks" | "attemptFailingChecksList"> {
+  // The re-read IS the current head's checks. They are stale only when the snapshot's head SHA is
+  // known AND differs from the attempted head (PR #1396 review); an unknown attempted head is not a
+  // difference. A snapshot with no head SHA cannot be tied to any head, so it is unreadable.
+  if (!st?.headRefOid || st.failingChecks <= 0) return { blockedByChecks: false };
+  if (attemptedHead && st.headRefOid !== attemptedHead) return { blockedByChecks: false };
+  return {
+    blockedByChecks: true,
+    attemptFailingChecks: st.failingChecks,
+    attemptFailingChecksList: st.failingCheckNames.join("\n"),
+  };
 }

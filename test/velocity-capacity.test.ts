@@ -667,3 +667,17 @@ test("mountCapacity: focus on a chart summary that a refresh removes falls back 
     mock.timers.reset();
   }
 });
+
+test("capacity charts keep missing hours as gaps on a continuous axis; data tables list only real hours (#1377)", () => {
+  const base = hourlySummary(3);
+  const t0 = Date.parse("2026-12-10T00:00:00.000Z");
+  // Hours 0, 1, then a 3-hour sampling gap, then hour 5.
+  const series = [0, 1, 5].map((i, k) => ({ ...base.series[k], t: new Date(t0 + i * 3_600_000).toISOString() }));
+  const html = renderCapacity({ ...base, since: "7d", series }, { openTables: new Set(["utilisation"]) });
+  const runs = [...html.matchAll(/data-series="utilisation" points="([^"]*)"/g)].map((m) => (m[1] ?? "").split(" "));
+  assertEquals(runs.map((r) => r.length), [2, 1]);
+  const x = (p: string | undefined) => Number((p ?? "").split(",")[0]);
+  const step = x(runs[0]?.[1]) - x(runs[0]?.[0]);
+  assertEquals(Math.round((x(runs[1]?.[0]) - x(runs[0]?.[1])) / step), 4);
+  assertEquals(capacityChartRows({ ...base, series }, "utilisation").length, 3);
+});

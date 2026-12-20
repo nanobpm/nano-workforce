@@ -69,8 +69,9 @@ Because several agents may run on the same host at once:
 ## What to do in a round
 
 1. **Read the latest review AND every still-open thread.** Fetch the newest Copilot
-   review + its inline comments on the PR (`gh pr view`, `gh api .../pulls/{n}/reviews`,
-   `.../comments`). Then **also enumerate every UNRESOLVED review thread on the PR**,
+   review + its inline comments on the PR (`gh pr view PR --repo OWNER/REPO`, `gh api repos/OWNER/REPO/pulls/{n}/reviews`,
+   `.../comments`). In a fork PR workspace `origin` is the fork, so every `gh` call must pass the
+   base repo (`--repo OWNER/REPO`) — an unqualified one targets the fork. Then **also enumerate every UNRESOLVED review thread on the PR**,
    not just the latest review's comments — findings accumulate as durable threads, so
    an earlier round's comment stays open until someone resolves it, and the newest
    review will **not** re-list it. Treat the full set of open threads as your backlog
@@ -143,8 +144,10 @@ Because several agents may run on the same host at once:
 
    Make the code changes for all fixes + nitpicks in your workspace (`cwd`)
    in one coherent, signed-off commit (`git commit -s`). If the branch has drifted
-   behind its base and you need to **rebase / resolve a merge conflict** to keep it
-   mergeable, do that rebase **now, before validating** — never after the self-review
+   behind its base and you need to **update it / resolve a merge conflict** to keep it
+   mergeable, do it with the repo's **conflict strategy** (the appended "## Conflict
+   strategy (authoritative)" section: `merge` the base in and push normally, or `rebase`
+   in place and force-push with lease; with no such section, rebase) **now, before validating** — never after the self-review
    pass below. Then run the repo's build/test/lint locally.
 
    **Before you push, do one adversarial self-review pass over your own diff.**
@@ -155,8 +158,11 @@ Because several agents may run on the same host at once:
    then diff it against `HEAD` — correct before and after any rebase:
 
    ```sh
-   BASE=$(gh pr view --json baseRefName --jq .baseRefName)   # the PR's current base branch
-   git fetch origin "$BASE"
+   BASE=$(gh pr view PR --repo OWNER/REPO --json baseRefName --jq .baseRefName)   # the PR's current base branch
+   # The BASE repo, not origin (a fork PR's origin is the fork), via a NAMED remote: the brokered
+   # `git fetch` rejects bare-URL destinations.
+   git remote add nano-base "https://github.com/OWNER/REPO.git" 2>/dev/null || git remote set-url nano-base "https://github.com/OWNER/REPO.git"
+   git fetch nano-base "$BASE"
    git diff FETCH_HEAD...HEAD                                # the diff the reviewer actually sees
    ```
 
@@ -172,8 +178,9 @@ Because several agents may run on the same host at once:
    block the round.
 
    Push to the PR's head branch (the branch
-   you are already on) — do not open a new branch or PR. A rebase/force-push
-   (`--force-with-lease`) is allowed when it is needed to keep the branch mergeable,
+   you are already on) — do not open a new branch or PR. Under the `rebase` conflict
+   strategy a rebase/force-push (`--force-with-lease`) is allowed when it is needed to keep
+   the branch mergeable (under `merge`, never force-push — merge the base in instead),
    but only **before** the validation + self-review above (or followed by re-running
    both). Any push this round — including a rebase/force-push with
    no reviewer comments to act on — is an **`addressed`** round (see the return table).
@@ -265,7 +272,7 @@ gh api repos/OWNER/REPO/pulls/PR/comments -f commit_id="$CID" -f path="PATH" -F 
    is the *only* actor that should touch reviewer membership. You just **push your
    commits** (step 3) — that is what triggers a fresh review of your changes. Never
    run `gh api .../requested_reviewers` (POST *or* DELETE) or
-   `gh pr edit --add-reviewer/--remove-reviewer`: adding races the poller, and
+   `gh pr edit --repo OWNER/REPO --add-reviewer/--remove-reviewer`: adding races the poller, and
    deleting a pending request cancels an in-flight review (GitHub then debounces
    the re-add, so no review ever lands and this process wedges). If there is no
    review yet, that is expected — return `waiting` (see below) and let the process
@@ -410,7 +417,7 @@ tool that fought you); omit `friction` entirely when there was none. Never put s
 
 You post under the operator's own GitHub account, so the app cannot tell your comments from
 the operator's by author. End **every** comment, in-thread reply, and review body you post
-(`gh pr comment`, `gh issue comment`, `gh pr review`, review-thread replies) with this hidden
+(`gh pr comment --repo OWNER/REPO`, `gh issue comment --repo OWNER/REPO`, `gh pr review --repo OWNER/REPO`, review-thread replies) with this hidden
 marker on its own line:
 
 ```
@@ -419,6 +426,16 @@ marker on its own line:
 
 Without it, your own reply is mistaken for unacknowledged operator feedback and blocks
 convergence. Never add it to text a human wrote.
+
+On an in-thread reply to a finding you **fixed or declined** (a thread you consider closed), also
+add this line just above the attribution marker, so the app can resolve the thread for you if you
+did not:
+
+```
+<!-- nano-disposition: closed -->
+```
+
+Never add it to a reply on a *needs human input* thread — that thread must stay open.
 
 <!-- push-contract:begin -->
 ## Git and GitHub access — commit, don't push (the supervisor pushes)

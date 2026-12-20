@@ -8,10 +8,12 @@ import { test } from "node:test";
 import type {
   AgentHistoryFilter,
   AgentHistoryRecord,
+  AgentHistorySearchQuery,
   AgentInstanceFilter,
   AgentInstanceSearchQuery,
   AgentInstanceSummary,
   SearchPage,
+  SearchPageInfo,
 } from "@nanobpm/urban";
 import {
   AGENT_INSTANCES_PAGE_LIMIT,
@@ -29,6 +31,7 @@ class FakeReader implements AgentHistoryReader {
   instanceQuery: AgentInstanceSearchQuery | undefined;
   historyFilter: AgentHistoryFilter | undefined;
   historyKey: string | undefined;
+  historyPage: SearchPageInfo | undefined;
   readonly #instances: readonly AgentInstanceSummary[];
   readonly #history: readonly AgentHistoryRecord[];
   readonly #byKey: Record<string, AgentInstanceSummary>;
@@ -46,13 +49,13 @@ class FakeReader implements AgentHistoryReader {
     this.instanceFilter = query?.filter;
     return { items: [...this.#instances], page: { totalItems: this.#instances.length } };
   }
-  async searchAgentInstanceHistory(
+  async searchAgentInstanceHistoryPage(
     agentInstanceKey: string,
-    filter?: AgentHistoryFilter,
-  ): Promise<readonly AgentHistoryRecord[]> {
+    query?: AgentHistorySearchQuery,
+  ): Promise<SearchPage<AgentHistoryRecord>> {
     this.historyKey = agentInstanceKey;
-    this.historyFilter = filter;
-    return this.#history;
+    this.historyFilter = query?.filter;
+    return { items: [...this.#history], page: this.historyPage ?? { totalItems: this.#history.length } };
   }
   async getAgentInstance(agentInstanceKey: string): Promise<AgentInstanceSummary | null> {
     return this.#byKey[agentInstanceKey] ?? null;
@@ -187,7 +190,7 @@ test("issue #1491: cachedAgentInstanceLister shares one engine read per TTL acro
       reads += 1;
       return reader.searchAgentInstancesPage(q);
     },
-    searchAgentInstanceHistory: (k, f) => reader.searchAgentInstanceHistory(k, f),
+    searchAgentInstanceHistoryPage: (k, q) => reader.searchAgentInstanceHistoryPage(k, q),
     getAgentInstance: (k) => reader.getAgentInstance(k),
   };
   let now = 0;
@@ -211,7 +214,7 @@ test("issue #1491: cachedAgentInstanceLister does not cache a failed read", asyn
       reads += 1;
       throw new Error("engine down");
     },
-    searchAgentInstanceHistory: async () => [],
+    searchAgentInstanceHistoryPage: async () => ({ items: [], page: {} }),
     getAgentInstance: async () => null,
   };
   const list = cachedAgentInstanceLister(1000, () => 0);
@@ -227,13 +230,13 @@ test("issue #1491: cachedAgentHistoryReader shares reads and caps concurrent eng
   let reads = 0;
   const slow: AgentHistoryReader = {
     searchAgentInstancesPage: async () => ({ items: [], page: {} }),
-    searchAgentInstanceHistory: async () => {
+    searchAgentInstanceHistoryPage: async () => {
       reads += 1;
       inFlight += 1;
       peak = Math.max(peak, inFlight);
       await new Promise((r) => setTimeout(r, 5));
       inFlight -= 1;
-      return [];
+      return { items: [], page: {} };
     },
     getAgentInstance: async () => null,
   };
@@ -249,12 +252,12 @@ test("#1499 review: a released slot is handed to a queued read, never stolen by 
   const releases: (() => void)[] = [];
   const gated: AgentHistoryReader = {
     searchAgentInstancesPage: async () => ({ items: [], page: {} }),
-    searchAgentInstanceHistory: async () => {
+    searchAgentInstanceHistoryPage: async () => {
       inFlight += 1;
       peak = Math.max(peak, inFlight);
       await new Promise<void>((r) => releases.push(r));
       inFlight -= 1;
-      return [];
+      return { items: [], page: {} };
     },
     getAgentInstance: async () => null,
   };
@@ -284,7 +287,7 @@ test("#1499 review: a pending read is shared past the TTL until it settles; the 
       await gate;
       return { items: [], page: {} };
     },
-    searchAgentInstanceHistory: async () => [],
+    searchAgentInstanceHistoryPage: async () => ({ items: [], page: {} }),
     getAgentInstance: async () => null,
   };
   let now = 0;
@@ -310,7 +313,7 @@ test("#1499 review: a failed history request keeps its slot until its sibling re
   const releases: (() => void)[] = [];
   const reader: AgentHistoryReader = {
     searchAgentInstancesPage: async () => ({ items: [], page: {} }),
-    searchAgentInstanceHistory: async () => {
+    searchAgentInstanceHistoryPage: async () => {
       throw new Error("boom");
     },
     getAgentInstance: async () => {
@@ -329,4 +332,26 @@ test("#1499 review: a failed history request keeps its slot until its sibling re
   }
   await Promise.all(all);
   assert.equal(peak, 1, `outstanding engine requests ${peak}`);
+});
+
+test("#1590 review: a truncated engine history page keeps its engine total so the cockpit can flag partial history", async () => {
+  const reader = new FakeReader([], [record({ historyItemKey: "h1" }), record({ historyItemKey: "h2" })]);
+  reader.historyPage = { totalItems: 250, hasMoreTotalItems: false, startCursor: null, endCursor: "c" };
+  const out = await readAgentHistory(reader, "ai-1");
+  assert.equal(out.items.length, 2);
+  assert.equal(out.page.totalItems, 250, "engine total, not the returned-item count");
+});
+
+test("#1590 review: hasMoreTotalItems without an exact total still reports more than was returned", async () => {
+  const reader = new FakeReader([], [record({ historyItemKey: "h1" })]);
+  reader.historyPage = { totalItems: 1, hasMoreTotalItems: true, startCursor: null, endCursor: "c" };
+  const out = await readAgentHistory(reader, "ai-1");
+  assert.ok(out.page.totalItems > out.items.length);
+});
+
+test("#1590 review: a complete page (or a page without totals) reports exactly the returned count", async () => {
+  const reader = new FakeReader([], [record({ historyItemKey: "h1" })]);
+  assert.equal((await readAgentHistory(reader, "ai-1")).page.totalItems, 1);
+  reader.historyPage = {};
+  assert.equal((await readAgentHistory(reader, "ai-1")).page.totalItems, 1);
 });

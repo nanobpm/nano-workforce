@@ -1742,6 +1742,13 @@ test("a dependency-wait timeout held only by overlap ordering re-waits instead o
   assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasCompletedElements("arm-merge");
 });
 
+test("an IGNORED (stale/superseded) dependency-wait timeout ends the instance instead of re-arming wait-deps (#1139)", async () => {
+  const engine = await boot({ vars: { depsWaitTimeout: "PT1H" }, responses: { "pr.deps-timeout": { depsTimeoutVerdict: "ignored" } } });
+  await engine.advanceTime(60 * 60 * 1000 + 1);
+  assertThatInstance(engine, byProcessId("merge-loop")).hasCompleted().hasNoIncident().hasCompletedElements("deps-timeout-recheck", "MergeDepsTimerStale");
+  assertEquals((await engine.searchUserTasks({})).length, 0, "a stale timer never escalates");
+});
+
 test("a land-time deps-pending result re-parks at the bounded dependency wait (#1134)", async () => {
   const engine = await boot({ responses: { "pr.merge": { mergeStatus: "deps-pending" } } });
   await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });
@@ -2088,3 +2095,115 @@ test("consumed merge-escalation guidance is not re-injected into a later, unrela
     assert(!String(later.appendPrompt ?? "").includes("skip the flaky lint job"), "stale guidance must not be re-injected");
   }
 });
+
+// Issue #901: a merge REFUSED at land time on a head with failing checks is a CI problem — it enters
+// fix-ci within `ciFixMax` instead of escalating "the merge did not land".
+test("a post-attempt blocked with failing checks enters fix-ci before escalating (#901)", async () => {
+  const engine = await boot({
+    responses: {
+      "pr.merge": [
+        { mergeStatus: "blocked", status: "blocked", blockedByChecks: true, attemptFailingChecks: 2, attemptFailingChecksList: "rustfmt\ncommitlint" },
+      ],
+      "senior:fix-ci": { status: "fixed" },
+    },
+  });
+  await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });
+  await engine.publishMessage({ name: "merge-ready", correlationKey: "pr-1", variables: { mergeState: "ready", failingChecks: 0, failingChecksList: "" } });
+  assertThatInstance(engine, byProcessId("merge-loop"))
+    .isActive()
+    .hasCompletedElements("attempt-merge", "fix-ci")
+    .hasVariable("ciFixRound", 1);
+  assert(!completedElementIds(engine).has("merge-esc-attempt"), "must not escalate while the CI-fix budget remains");
+});
+
+test("a post-attempt blocked WITHOUT failing checks still escalates (#901)", async () => {
+  const engine = await boot({
+    responses: { "pr.merge": { mergeStatus: "blocked", status: "blocked", blockedByChecks: false, question: "perms" } },
+  });
+  await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });
+  await engine.publishMessage({ name: "merge-ready", correlationKey: "pr-1", variables: { mergeState: "ready", failingChecks: 3, failingChecksList: "stale" } });
+  assert(completedElementIds(engine).has("merge-esc-attempt"), "a non-check block escalates");
+  assert(!completedElementIds(engine).has("fix-ci"), "a stale pre-attempt failingChecks must not route to fix-ci");
+});
+
+test("a CI block followed by a non-CI block that omits blockedByChecks escalates, not fix-ci again (#901)", async () => {
+  const engine = await boot({
+    responses: {
+      "pr.merge": [
+        { mergeStatus: "blocked", status: "blocked", blockedByChecks: true, attemptFailingChecks: 2, attemptFailingChecksList: "a\nb" },
+        { mergeStatus: "blocked", status: "blocked", question: "operator hold" },
+      ],
+      "senior:fix-ci": { status: "fixed" },
+    },
+  });
+  await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });
+  await engine.publishMessage({ name: "merge-ready", correlationKey: "pr-1", variables: { mergeState: "ready", failingChecks: 0, failingChecksList: "" } });
+  await engine.publishMessage({ name: "merge-ready", correlationKey: "pr-1", variables: { mergeState: "ready", failingChecks: 0, failingChecksList: "" } });
+  assertThatInstance(engine, byProcessId("merge-loop")).hasVariable("ciFixRound", 1);
+  assert(completedElementIds(engine).has("merge-esc-attempt"), "the non-CI block escalates");
+});
+
+test("the per-repo conflict strategy reaches the rebase job's variables and prompt (#1537)", async () => {
+  // The strategy is seeded by `startMerge` (conflictStrategyVars) and must reach the `senior:rebase`
+  // job both as `conflictStrategy` and inside its `appendPrompt`, so the agent never chooses it.
+  let seen: Record<string, unknown> = {};
+  const engine = await boot({
+    vars: { conflictStrategy: "merge", conflictStrategyBrief: "\n\n## Conflict strategy (authoritative): `merge`" },
+    responses: {
+      "pr.merge-stall-probe": { mergeState: "conflict", failingChecks: 0, failingChecksList: "" },
+      "senior:rebase": (job) => {
+        seen = job.variables;
+        return { status: "rebased" };
+      },
+    },
+  });
+  await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });
+  await engine.advanceTime(MERGEABLE_WAIT_MS + 1);
+  assertEquals(seen.conflictStrategy, "merge");
+  assertStringIncludes(String(seen.appendPrompt), "Conflict strategy (authoritative): `merge`");
+});
+
+test("a merge loop seeded without a conflict strategy still dispatches the rebase job (#1537)", async () => {
+  // In-flight instances started before #1537 carry no `conflictStrategyBrief`; the FEEL guard must
+  // treat it as empty rather than raise an incident.
+  let seen: Record<string, unknown> | null = null;
+  const engine = await boot({
+    responses: {
+      "pr.merge-stall-probe": { mergeState: "conflict", failingChecks: 0, failingChecksList: "" },
+      "senior:rebase": (job) => {
+        seen = job.variables;
+        return { status: "rebased" };
+      },
+    },
+  });
+  await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });
+  await engine.advanceTime(MERGEABLE_WAIT_MS + 1);
+  assert(seen !== null, "rebase job dispatched");
+  assert(!String((seen as Record<string, unknown>).appendPrompt).includes("Conflict strategy"));
+});
+
+// Issue #1537 review: an agent completion is merged into process scope unfiltered, so a
+// `senior:fix-ci`/`senior:rebase` result echoing `conflictStrategy`/`conflictStrategyBrief` must not
+// replace the authoritative policy (or break later prompt concatenation with a non-string brief).
+const STRATEGY_BRIEF = "\n\n## Conflict strategy (authoritative): `rebase`";
+for (const [jobType, mergeState, failingChecks, failingChecksList, status] of [
+  ["senior:fix-ci", "blocked", 1, "build", "fixed"],
+  ["senior:rebase", "conflict", 0, "", "rebased"],
+] as const) {
+  test(`${jobType} completion echoing conflictStrategy/conflictStrategyBrief cannot override the policy (#1537)`, async () => {
+    const engine = await boot({
+      vars: { conflictStrategy: "rebase", conflictStrategyBrief: STRATEGY_BRIEF },
+      responses: {
+        "pr.merge-stall-probe": { mergeState, failingChecks, failingChecksList },
+        [jobType]: () => ({ status, conflictStrategy: "merge", conflictStrategyBrief: 42 }),
+      },
+    });
+    await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });
+    await engine.advanceTime(MERGEABLE_WAIT_MS + 1);
+    assertThatInstance(engine, byProcessId("merge-loop"))
+      .isActive()
+      .hasNoIncident()
+      .hasVariable("conflictStrategy", "rebase")
+      .hasVariable("conflictStrategyBrief", STRATEGY_BRIEF);
+  });
+}

@@ -65,7 +65,7 @@ import {
 } from "./friction.ts";
 
 const APP_ROOT = resolve(import.meta.dirname, "..");
-const CONFIG: FrictionConfig = { repo: "acme/friction", minOccurrences: 2, minRuns: 2, digestMaxChars: 24000, leaseMs: 6 * 60 * 60 * 1000 };
+const CONFIG: FrictionConfig = { repo: "acme/friction", minOccurrences: 2, minRuns: 2, digestMaxChars: 24000, leaseMs: 6 * 60 * 60 * 1000, verifyRuns: 3 };
 
 async function withData(fn: (data: DataLayer) => Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "nwf-friction-"));
@@ -160,14 +160,14 @@ test("buildDigest stays within its character bound", () => {
 
 // ── Collect: watermark ────────────────────────────────────────────────────────────────────────
 
-function engineStub(opts: { fail?: boolean; runs?: { key: string; at: string; records: AgentHistoryRecord[] }[] } = {}) {
+function engineStub(opts: { fail?: boolean; runs?: { key: string; at: string; startedAt?: string; records: AgentHistoryRecord[] }[] } = {}) {
   let reads = 0;
   const engine = {
     searchAgentInstancesPage: async () => {
       reads += 1;
       if (opts.fail) throw new Error("engine down");
       return {
-        items: (opts.runs ?? []).map((r) => ({ agentInstanceKey: r.key, status: "COMPLETED", completionDate: r.at, elementId: "implement-task" })),
+        items: (opts.runs ?? []).map((r) => ({ agentInstanceKey: r.key, status: "COMPLETED", completionDate: r.at, creationDate: r.startedAt, elementId: "implement-task" })),
         page: {},
       };
     },
@@ -253,8 +253,12 @@ function githubStub(open: FrictionIssue[] = [], pages?: FrictionIssue[][]) {
       calls.push("list");
       return { issues: allPages[page - 1] ?? [], more: page < allPages.length };
     },
+    getIssue: async () => null,
     reopen: async (_repo, n) => {
       calls.push(`reopen:${n}`);
+    },
+    close: async (_repo, n) => {
+      calls.push(`close:${n}`);
     },
     updateIssueBody: async (_repo, n) => {
       calls.push(`update:${n}`);
@@ -271,8 +275,9 @@ function githubStub(open: FrictionIssue[] = [], pages?: FrictionIssue[][]) {
     },
     listComments: async (_repo, n) => {
       calls.push(`comments:${n}`);
-      return comments.get(n) ?? [];
+      return (comments.get(n) ?? []).map((body, id) => ({ id, body }));
     },
+    updateComment: async () => {},
   };
   return { github, calls, created, comments };
 }
@@ -644,7 +649,8 @@ test("an inflated analyst count does not file: thresholds use the host recount (
     { github, config: CONFIG, window: WINDOW, observed: (fps) => (cited.push([...fps]), { occurrences: 1, runs: 1 }), leaseHeld: HELD, evidenceLinks: NOLINKS },
     parseFindings([finding({ occurrences: 50, runs: 20, signalFingerprints: ["fp-a"] })]).findings,
   );
-  assertEquals(cited, [["fp-a"]]);
+  // One per-fingerprint observation filter (issue #1382 review), then the aggregate recount.
+  assertEquals(cited, [["fp-a"], ["fp-a"]]);
   assertEquals(calls, ["list"]);
   assertEquals(res.skipped, 1);
 });
@@ -1164,6 +1170,30 @@ test("an oversized oldest run never advances the watermark past later unread run
   });
 });
 
+test("a byte-capped (truncated) run is ledgered but never counted as a clean run for fix verification (#1382 review)", async () => {
+  await withData(async (data) => {
+    const t0 = new Date("2026-01-02T00:00:00.000Z");
+    const huge = Array.from({ length: 20 }, (_, k) => rec("ASSISTANT", "q".repeat(1000), [], k));
+    const { engine } = engineStub({ runs: [{ key: "HUGE", at: new Date(t0.getTime() - 3600_000).toISOString(), records: huge }] });
+    await collectFriction({ data, engine, sweepKey: "S1", now: t0, config: CONFIG, baseUrl: "http://h", historyByteCap: 5000 });
+    assertEquals(data.source().db.all("SELECT run_key FROM friction_run_log"), [], "a truncated history cannot vouch for a clean run");
+  });
+});
+
+test("a truncated RE-READ revokes a run's earlier clean-run verification entry (#1382 review)", async () => {
+  await withData(async (data) => {
+    const t0 = new Date("2026-01-02T00:00:00.000Z");
+    const run = { key: "GROWS", at: new Date(t0.getTime() - 3600_000).toISOString(), records: [rec("ASSISTANT", "small", [], 0)] };
+    const { engine } = engineStub({ runs: [run] });
+    await collectFriction({ data, engine, sweepKey: "S1", now: t0, config: CONFIG, baseUrl: "http://h", historyByteCap: 5000 });
+    assertEquals(data.source().db.all<{ run_key: string }>("SELECT run_key FROM friction_run_log").map((r) => r.run_key), ["GROWS"]);
+    run.records = Array.from({ length: 20 }, (_, k) => rec("ASSISTANT", "q".repeat(1000), [], k));
+    run.at = new Date(t0.getTime() + 30 * 60_000).toISOString();
+    await collectFriction({ data, engine, sweepKey: "S2", now: new Date(t0.getTime() + 60 * 60_000), config: CONFIG, baseUrl: "http://h", historyByteCap: 5000 });
+    assertEquals(data.source().db.all("SELECT run_key FROM friction_run_log"), [], "a truncated re-read cannot keep vouching for the run");
+  });
+});
+
 // ── Self-reported friction (issue #1101) ─────────────────────────────────────────────────────
 
 test("parseFrictionNotes: absent/null/blank results are unchanged (no notes); valid notes are typed and redacted", () => {
@@ -1507,6 +1537,43 @@ test("a takeover racing the fenced commit cannot interleave writes after the fen
     assertEquals(res.status, "collected");
     assertEquals(committedBeforeTakeover, true, "the fenced commit must finish before any other task can run");
     assertEquals(leaseHolder(data), "P2");
+  });
+});
+
+test("collect records each run's own start time (creationDate) for fix verification (#1382)", async () => {
+  await withData(async (data) => {
+    const t0 = new Date("2026-01-02T00:00:00.000Z");
+    const at = new Date(t0.getTime() - 3600_000).toISOString();
+    const { engine } = engineStub({
+      runs: [
+        { key: "S", at, startedAt: "2026-01-01T20:00:00Z", records: [rec("ASSISTANT", "x", [], 0)] },
+        { key: "U", at, records: [rec("ASSISTANT", "y", [], 0)] },
+      ],
+    });
+    await collectFriction({ data, engine, sweepKey: "S1", now: t0, config: CONFIG, baseUrl: "http://h" });
+    const rows = data.source().db.all<{ run_key: string; started_at: string | null }>("SELECT run_key, started_at FROM friction_run_log ORDER BY run_key").map((r) => ({ ...r }));
+    assertEquals(rows, [
+      { run_key: "S", started_at: "2026-01-01T20:00:00.000Z" },
+      { run_key: "U", started_at: null },
+    ]);
+  });
+});
+
+test("a DEFERRED re-read (after a complete candidate) revokes the run's earlier verification entry (#1382 review)", async () => {
+  await withData(async (data) => {
+    const t0 = new Date("2026-01-02T00:00:00.000Z");
+    const run = { key: "GROWS", at: new Date(t0.getTime() - 3600_000).toISOString(), records: [rec("ASSISTANT", "small", [], 0)] };
+    const runs = [run];
+    const { engine } = engineStub({ runs });
+    await collectFriction({ data, engine, sweepKey: "S1", now: t0, config: CONFIG, baseUrl: "http://h", historyByteCap: 5000 });
+    assertEquals(data.source().db.all<{ run_key: string }>("SELECT run_key FROM friction_run_log").map((r) => r.run_key), ["GROWS"]);
+    // A small, older candidate is read in full first; the grown re-read then hits the cap and is deferred.
+    runs.unshift({ key: "SMALL", at: new Date(t0.getTime() + 10 * 60_000).toISOString(), records: [rec("ASSISTANT", "tiny", [], 0)] });
+    run.records = Array.from({ length: 20 }, (_, k) => rec("ASSISTANT", "q".repeat(1000), [], k));
+    run.at = new Date(t0.getTime() + 30 * 60_000).toISOString();
+    await collectFriction({ data, engine, sweepKey: "S2", now: new Date(t0.getTime() + 60 * 60_000), config: CONFIG, baseUrl: "http://h", historyByteCap: 5000 });
+    const keys = data.source().db.all<{ run_key: string }>("SELECT run_key FROM friction_run_log ORDER BY run_key").map((r) => r.run_key);
+    assertEquals(keys, ["SMALL"], "a deferred (unread) re-read cannot keep vouching for the run");
   });
 });
 
@@ -2141,6 +2208,9 @@ test("already-swept overlap rows are charged against the overlap budget and a tr
     assert(listed.bytes > 0, "swept pages are charged bytes too");
     await collectFriction({ data, engine, sweepKey: "S1", now: new Date(t0.getTime() + 60_000), config: CONFIG, baseUrl: "http://h", log: { warn: (m) => warns.push(m) } });
     assert(warns.some((m) => /overlap listing ceiling reached/.test(m)), JSON.stringify(warns));
+    // A truncated OVERLAP withholds clean-run verification just like a truncated new region (#1382 review).
+    const flag = data.source().db.all<{ t: number | null }>("SELECT listing_truncated AS t FROM friction_sweeps WHERE sweep_key = 'S1'")[0]?.t;
+    assertEquals(flag, 1);
   });
 });
 
@@ -2177,4 +2247,119 @@ test("a truncated overlap never holds the watermark: successive sweeps reach lat
     const hits = data.source().db.all<{ run_key: string }>("SELECT run_key FROM friction_signals WHERE run_key = 'pi:PTARGET'");
     assert(hits.length > 0, "successive sweeps made forward progress past the truncated overlap and reached TARGET");
   });
+});
+
+// ── Issue #1536: in-progress sweep claim + full-envelope byte accounting ─────────────────────────────
+
+test("a concurrent re-activation of an in-progress sweep waits for it and replays — no second window read (#1536)", async () => {
+  await withData(async (data) => {
+    let release: () => void = () => {};
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    let reads = 0;
+    let started: () => void = () => {};
+    const readStarted = new Promise<void>((r) => {
+      started = r;
+    });
+    const engine = {
+      searchAgentInstancesPage: async () => {
+        reads += 1;
+        started();
+        await gate;
+        return { items: [{ agentInstanceKey: "R1", status: "COMPLETED", completionDate: "2026-01-01T12:00:00.000Z", elementId: "x" }], page: {} };
+      },
+      searchAgentInstanceHistoryPage: async () => ({ items: [rec("TOOL_RESULT", "Blocked by nano-coder permissions: x")], page: {} }),
+      searchJobs: async () => [],
+      searchIncidents: async () => [],
+    } as any;
+    const now = new Date("2026-01-02T00:00:00.000Z");
+    const first = collectFriction({ data, engine, sweepKey: "SC1", now, config: CONFIG, baseUrl: "http://h" });
+    // Re-activate only once the first attempt is blocked mid page read (not merely at its start).
+    await readStarted;
+    const second = collectFriction({ data, engine, sweepKey: "SC1", now, config: CONFIG, baseUrl: "http://h" });
+    release();
+    const [a, b] = await Promise.all([first, second]);
+    assertEquals(reads, 1, "the re-activation must not redo the window read");
+    assertEquals(a.status, "collected");
+    assertEquals(b, a);
+    // The claim is released once settled: a later retry replays the stored row (still one read).
+    const third = await collectFriction({ data, engine, sweepKey: "SC1", now, config: CONFIG, baseUrl: "http://h" });
+    assertEquals(third.signalCount, 1);
+    assertEquals(reads, 1);
+    assert(third !== a, "a settled claim is released: the retry builds a fresh result from the stored sweep");
+    assertEquals(third.openFindings, []);
+  });
+});
+
+test("a failed in-progress sweep releases its claim so a later re-activation retries (#1536)", async () => {
+  await withData(async (data) => {
+    let fail = true;
+    let reads = 0;
+    const engine = {
+      searchAgentInstancesPage: async () => {
+        reads += 1;
+        if (fail) throw new Error("engine down");
+        return { items: [], page: {} };
+      },
+      searchAgentInstanceHistoryPage: async () => ({ items: [], page: {} }),
+      searchJobs: async () => [],
+      searchIncidents: async () => [],
+    } as any;
+    const now = new Date("2026-01-02T00:00:00.000Z");
+    await collectFriction({ data, engine, sweepKey: "SF", now, config: CONFIG, baseUrl: "http://h" }).then(
+      () => assert(false, "expected a throw"),
+      () => {},
+    );
+    fail = false;
+    const res = await collectFriction({ data, engine, sweepKey: "SF", now, config: CONFIG, baseUrl: "http://h" });
+    assertEquals(res.status, "noop");
+    assertEquals(reads, 2);
+  });
+});
+
+test("listing byte accounting charges the whole response envelope, not just the item bodies (#1536)", async () => {
+  const p1 = { items: [{ agentInstanceKey: "R1", status: "COMPLETED", completionDate: "2026-01-01T12:00:00.000Z" }], page: { totalItems: 2, endCursor: "c".repeat(500), hasMoreTotalItems: true } };
+  const p2 = { items: [{ agentInstanceKey: "R2", status: "COMPLETED", completionDate: "2026-01-01T13:00:00.000Z" }], page: { totalItems: 2, hasMoreTotalItems: false } };
+  const engine = { searchAgentInstancesPage: async (q: { page?: { after?: string } }) => (q.page?.after ? p2 : p1) } as any;
+  const listed = await listWindowAgentInstances(engine, { readStart: "2026-01-01T00:00:00.000Z", windowEnd: "2026-01-02T00:00:00.000Z" });
+  assertEquals(listed.bytes, Buffer.byteLength(JSON.stringify(p1), "utf8") + Buffer.byteLength(JSON.stringify(p2), "utf8"));
+});
+
+test("in-progress claims are scoped per data layer — another database's sweep never replays (#1536)", async () => {
+  await withData(async (dataA) => {
+    await withData(async (dataB) => {
+      let release: () => void = () => {};
+      const gate = new Promise<void>((r) => {
+        release = r;
+      });
+      let reads = 0;
+      const engine = {
+        searchAgentInstancesPage: async () => {
+          reads += 1;
+          await gate;
+          return { items: [], page: {} };
+        },
+        searchAgentInstanceHistoryPage: async () => ({ items: [], page: {} }),
+        searchJobs: async () => [],
+        searchIncidents: async () => [],
+      } as any;
+      const now = new Date("2026-01-02T00:00:00.000Z");
+      const a = collectFriction({ data: dataA, engine, sweepKey: "SD", now, config: CONFIG, baseUrl: "http://h" });
+      const b = collectFriction({ data: dataB, engine, sweepKey: "SD", now, config: CONFIG, baseUrl: "http://h" });
+      await new Promise((r) => setTimeout(r, 20));
+      release();
+      await Promise.all([a, b]);
+      assert(reads >= 2, `each database reads its own window (reads=${reads})`);
+      assert(dataB.source().db.all("SELECT 1 FROM friction_sweeps WHERE sweep_key = 'SD'").length === 1, "B recorded its own sweep");
+    });
+  });
+});
+
+test("a home path outside a worktree collapses like any other absolute path (#1382 review)", () => {
+  const home = normaliseMessage("ENOENT: no such file /home/alice/repo/src/x.ts");
+  const srv = normaliseMessage("ENOENT: no such file /srv/repo/src/x.ts");
+  const tilde = normaliseMessage("ENOENT: no such file ~/repo/src/x.ts");
+  assertEquals(home, srv);
+  assertEquals(tilde, srv);
 });

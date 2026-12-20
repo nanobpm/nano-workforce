@@ -13,7 +13,8 @@ import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
 import { bootPreMigrated } from "#test-boot";
-import { taskCompletions } from "../../app/agentCompletion.ts";
+import { revertAgentCompletion, taskCompletions } from "../../app/agentCompletion.ts";
+import { assessmentTrigger } from "../../app/service.ts";
 import { recordAgentJobObservation } from "../../app/agentActivationLedger.ts";
 import { claimEscalations, escalationAutoResolutions, LOOP_GUARD_MAX_RESOLUTIONS, recordResolution } from "../../app/escalationSteward.ts";
 import { type UserTaskRow, userTasks } from "../../app/userTasks.ts";
@@ -1457,5 +1458,29 @@ test("record worker: a CANCELED task with an unverifiable review abstains and dr
     closerLookHandler(posted, null),
     ["UT-1"],
     { canceled: ["UT-1"] },
+  );
+});
+
+// Issue #1422: handler-level — the steward's recorded accept CLEARS the closer-look gate through the real
+// poller trigger (`assessmentTrigger` reading live `loadStewardGrants`), and a human revocation of that
+// completion (`revertAgentCompletion`) RESTORES the gate with the same comment still on the PR.
+test("record worker → gate: a steward grant clears the closer-look gate and its revocation restores it (#1422)", async () => {
+  const posted: { repo: string; number: number; body: string }[] = [];
+  await run(
+    [{ userTaskKey: "UT-1", outcome: "resolved", assessment: { action: "accept", reason: "minor naming nit", followUps: ["o/r#9"] }, rationale: "nit", evidence: "read diff" }],
+    (data) => seedCloserLook(data),
+    async (data) => {
+      assertEquals(posted.length, 1);
+      const comments = [{ id: 1, login: "jwulf", association: "OWNER", body: posted[0].body, createdAt: "t" }];
+      const deps = { readHead: async () => CL_HEAD, readComments: async () => comments, readGrants: () => loadStewardGrants(data, "o/r#1") };
+      assertEquals(await assessmentTrigger("o/r", 1, "", CL_HEAD, deps), `assessment accepted ${CL_HEAD.slice(0, 7)}`, "the steward grant clears the gate");
+
+      const [completion] = await taskCompletions(data).find({ user_task_key: "UT-1" });
+      const revert = await revertAgentCompletion(data, completion.id, { kind: "human", id: "op" }, "not convinced");
+      assertEquals(revert.ok, true);
+      assertEquals((await loadStewardGrants(data, "o/r#1")).size, 0, "revocation withdraws the grant");
+      assertEquals(await assessmentTrigger("o/r", 1, "", CL_HEAD, deps), null, "revocation restores the gate");
+    },
+    closerLookHandler(posted),
   );
 });

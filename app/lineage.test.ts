@@ -470,3 +470,75 @@ test("feature: a redispatched run parked on the repo lock is pre-handoff, not it
   assert(t.active, "a run waiting on the lock is still active");
   assertEquals(t.processKey, "f2", "points at the current run, not the historical PR's process");
 });
+
+// ── issue #1632: a cancelled/terminated run settles; only a live PR loop keeps it active ───────
+
+test("feature: a cancelled run with no PR settles as cancelled (inactive)", () => {
+  const t = deriveLineage(
+    { kind: "feature", key: "o/r#9", title: "X", issueUrl: "u", status: "cancelled", processKey: "f9" },
+    [],
+  );
+  assertEquals(t.stage, "cancelled");
+  assertEquals(t.stageLabel, "Cancelled");
+  assertEquals(t.active, false);
+});
+
+test("feature: a cancelled run whose PR loop is still live stays active at the PR's stage", () => {
+  const t = deriveLineage(
+    { kind: "feature", key: "o/r#9", title: "X", issueUrl: "u", status: "cancelled", processKey: "f9" },
+    [pr({ prKey: "o/r#90", status: "waiting_merge" })],
+  );
+  assertEquals(t.stage, "merging");
+  assert(t.active, "a live merge loop keeps the arc active");
+});
+
+test("epic: a cancelled plan with no slice PR settles as cancelled", () => {
+  const t = deriveLineage(
+    { kind: "epic", key: "o/r#8", title: "E", issueUrl: "u", status: "cancelled", processKey: "e8", epicPhase: null },
+    [],
+  );
+  assertEquals(t.stage, "cancelled");
+  assertEquals(t.active, false);
+});
+
+test("pollLineage: a feature whose instance was terminated by an operator cancel reads cancelled, not its frozen base status", async () => {
+  const { data, stores } = memData();
+  stores.feature_runs = [
+    // Base status frozen at `running`; the tracking VIEW folds the terminated edge to `abandoned`.
+    { feature_key: "o/r#1", title: "F", issue_url: "u", status: "running", derived_status: "abandoned", process_key: "f1", pr_key: null },
+    // Terminated out of band (no cancellation record) → abandoned.
+    { feature_key: "o/r#2", title: "G", issue_url: "u", status: "running", derived_status: "abandoned", process_key: "f2", pr_key: null },
+  ];
+  stores.plans = [];
+  stores.plan_tasks = [];
+  stores.pull_requests = [];
+  stores.run_cancellations = [
+    { process_key: "f1", run_table: "feature_runs", cancelled_by: "op", cancel_reason: null, cancelled_at: "2026-12-01T00:00:00Z", committed: 1 },
+  ];
+  await pollLineage(data);
+  const rows: LineageThreadRow[] = stores.lineage_threads;
+  const f1 = rows.find((r) => r.root_request_key === "o/r#1");
+  const f2 = rows.find((r) => r.root_request_key === "o/r#2");
+  assertEquals(f1?.stage, "cancelled");
+  assertEquals(f1?.active, 0);
+  assertEquals(f2?.stage, "abandoned");
+  assertEquals(f2?.active, 0);
+});
+
+test("delivery: an abandoned run whose member PR is still converging stays active (#1632)", () => {
+  const t = deriveLineage(
+    { kind: "delivery", key: "dg-x", title: "W", status: "abandoned", phase: "Running", processKey: "d1" },
+    [pr({ prKey: "o/r#1", status: "converging" })],
+  );
+  assertEquals(t.stage, "converging");
+  assertEquals(t.active, true);
+});
+
+test("delivery: a terminal run with no live PR labels by status, not its stale phase (#1632)", () => {
+  for (const [status, stage, label] of [["cancelled", "cancelled", "Cancelled"], ["abandoned", "abandoned", "Abandoned"], ["failed", "abandoned", "Failed"]]) {
+    const t = deriveLineage({ kind: "delivery", key: "dg-x", title: "W", status, phase: "Running", processKey: "d1" }, []);
+    assertEquals(t.stage, stage);
+    assertEquals(t.stageLabel, label);
+    assertEquals(t.active, false);
+  }
+});

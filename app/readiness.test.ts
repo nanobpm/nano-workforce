@@ -10,6 +10,7 @@ import {
   ProbeUnobservableError,
   type CommandResult,
   cmpVersion,
+  cmpSemver,
   DEFAULT_ATTEMPT_TIMEOUT_MS,
   issueStateCommand,
   DEFAULT_EVERY_MS,
@@ -346,6 +347,15 @@ test("cmpVersion: numeric dotted compare (0.9 < 0.54 < 0.60), matching nano-ide 
   assert(cmpVersion("0.9.0", "0.54.0") < 0);
   assert(cmpVersion("0.54.0", "0.60.0") < 0);
   assertEquals(cmpVersion("1.2", "1.2.0"), 0);
+});
+
+test("cmpVersion/cmpSemver: core components above 2^53 compare exactly (#1617)", () => {
+  // Number() collapses both to 9007199254740992 — a lossy compare would call them equal.
+  assert(cmpVersion("9007199254740992.0.0", "9007199254740993.0.0") < 0);
+  assert(cmpVersion("1.9007199254740993.0", "1.9007199254740992.0") > 0);
+  assert(cmpVersion("1.0.9007199254740993", "1.0.9007199254740992") > 0);
+  assertEquals(cmpVersion("9007199254740993.0", "9007199254740993"), 0);
+  assert(cmpSemver("9007199254740993.0.0-beta.1", "9007199254740992.0.0") > 0);
 });
 
 test("newestPublishedVersion: picks the highest version of the named package only", () => {
@@ -1733,4 +1743,66 @@ test("#1495 review: parseReleases drops DRAFT releases, so an unpublished tag ne
   const res = await probeOnce(parseProbe({ kind: "pr", target: "o/r#1", match: { prState: "released", package: "@nanobpm/urban" } }), exec, {});
   assertEquals(res.ready, false, "a draft-only release is not a release");
   assert(!calls.some((c) => c.includes("/compare/")), "no containment check against a draft tag");
+});
+
+// ── includePrereleases opt-in (issue #1518) ──────────────────────────────────────────────────────
+test("cmpSemver: orders by SemVer precedence (prerelease < release, numeric < alphanumeric ids)", () => {
+  const ordered = ["1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-alpha.beta", "1.0.0-beta", "1.0.0-beta.2", "1.0.0-beta.11", "1.0.0-rc.1", "1.0.0"];
+  for (let i = 0; i + 1 < ordered.length; i++) {
+    assert(cmpSemver(ordered[i] ?? "", ordered[i + 1] ?? "") < 0, `${ordered[i]} < ${ordered[i + 1]}`);
+    assert(cmpSemver(ordered[i + 1] ?? "", ordered[i] ?? "") > 0);
+  }
+  assertEquals(cmpSemver("1.2.0+build.5", "1.2.0"), 0);
+  assertEquals(cmpSemver("0.9.0", "0.54.0") < 0, true);
+});
+
+test("matchCapability: prerelease tags are ignored by default (fail closed)", () => {
+  const res = matchCapability(capMatch, [rel("@nanobpm/urban@1.2.0-beta.1", [274])]);
+  assertEquals(res.ready, false);
+});
+
+test("matchCapability: includePrereleases accepts prerelease tags and resolves the lowest by SemVer precedence", () => {
+  const releases = [rel("@nanobpm/urban@1.2.0", [274]), rel("@nanobpm/urban@1.2.0-rc.1", [274]), rel("@nanobpm/urban@1.2.0-beta.2", [274])];
+  const res = matchCapability({ ...capMatch, includePrereleases: true }, releases);
+  assert(res.ready);
+  assertEquals(res.bind?.resolvedArtifact, "@nanobpm/urban@1.2.0-beta.2");
+});
+
+test("newestPublishedVersion: prereleases only count when opted in, and rank below their release", () => {
+  const releases = [rel("pkg@1.1.0", []), rel("pkg@1.2.0-beta.1", [])];
+  assertEquals(newestPublishedVersion("pkg", releases), "1.1.0");
+  assertEquals(newestPublishedVersion("pkg", releases, true), "1.2.0-beta.1");
+  assertEquals(newestPublishedVersion("pkg", [...releases, rel("pkg@1.2.0", [])], true), "1.2.0");
+});
+
+test("newestPublishedVersion: a leading-zero numeric prerelease identifier is invalid SemVer and ignored", () => {
+  const releases = [rel("pkg@1.1.0", []), rel("pkg@1.2.0-beta.01", []), rel("pkg@1.2.0-00", [])];
+  assertEquals(newestPublishedVersion("pkg", releases, true), "1.1.0");
+  assertEquals(newestPublishedVersion("pkg", [rel("pkg@1.2.0-0.x-01+001", [])], true), "1.2.0-0.x-01+001");
+});
+
+test("parseProbe: match.includePrereleases parses (boolean or 'true'), absent by default", () => {
+  const base = { kind: "capability", target: "github-releases:o/r", match: { capabilityRef: "#1", package: "p" } };
+  assertEquals(parseProbe(base).match?.includePrereleases, undefined);
+  assertEquals(parseProbe({ ...base, match: { ...base.match, includePrereleases: true } }).match?.includePrereleases, true);
+  assertEquals(parseProbe({ ...base, match: { ...base.match, includePrereleases: "true" } }).match?.includePrereleases, true);
+});
+
+test("newestPublishedVersion: a prerelease needs a canonical major.minor.patch core; legacy stable cores still parse", () => {
+  const bad = [rel("pkg@1.1.0", []), rel("pkg@1.2.3.4-beta.1", []), rel("pkg@01.2.3-beta.1", []), rel("pkg@1.2-beta.1", [])];
+  assertEquals(newestPublishedVersion("pkg", bad, true), "1.1.0");
+  assertEquals(newestPublishedVersion("pkg", [rel("pkg@1.2.3.4", [])], true), "1.2.3.4");
+});
+
+test("parseProbe: a malformed (non-boolean, non-string) includePrereleases fails closed", () => {
+  const base = { kind: "capability", target: "github-releases:o/r", match: { capabilityRef: "#1", package: "p" } };
+  for (const v of [[true], ["true"], 1, { v: true }]) {
+    assertEquals(parseProbe({ ...base, match: { ...base.match, includePrereleases: v } }).match?.includePrereleases, undefined);
+  }
+});
+
+test("cmpSemver: numeric prerelease ids beyond MAX_SAFE_INTEGER compare exactly (issue #1518 review)", () => {
+  assert(cmpSemver("1.0.0-9007199254740992", "1.0.0-9007199254740993") < 0);
+  assert(cmpSemver("1.0.0-rc.9007199254740993", "1.0.0-rc.9007199254740992") > 0);
+  assertEquals(cmpSemver("1.0.0-9007199254740993", "1.0.0-9007199254740993"), 0);
 });

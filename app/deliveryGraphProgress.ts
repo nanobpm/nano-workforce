@@ -495,11 +495,13 @@ export function createReadLimiter(maxInFlight: number, maxCalls: number, onCap: 
 export async function fetchFullVariableValue(
   variableKey: string,
   /** `auth` defaults to the ONE engine auth provider (`app/engineAuth.ts`, issue #1122); `fetchImpl` is a test seam. */
-  opts: { auth?: EngineAuth; fetchImpl?: typeof fetch } = {},
+  /** `restAddress` overrides the canonical engine address (a poll's explicit `EngineRest` context). */
+  opts: { auth?: EngineAuth; fetchImpl?: typeof fetch; restAddress?: string } = {},
 ): Promise<string | undefined> {
   try {
+    const base = (opts.restAddress ?? resolveEngineAddress().restAddress).replace(/\/+$/, "");
     const res = await engineFetch(
-      `${resolveEngineAddress().restAddress}/variables/${encodeURIComponent(variableKey)}`,
+      `${base}/variables/${encodeURIComponent(variableKey)}`,
       { signal: AbortSignal.timeout(10_000) },
       { auth: opts.auth, fetchImpl: opts.fetchImpl },
     );

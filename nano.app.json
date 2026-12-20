@@ -150,6 +150,10 @@
       "handler": "workers/liveness-check/worker.ts"
     },
     {
+      "taskType": "pr.workspace-fault",
+      "handler": "workers/workspace-fault/worker.ts"
+    },
+    {
       "taskType": "pr.persist-escalation",
       "handler": "workers/persist-escalation/worker.ts"
     },
@@ -313,6 +317,10 @@
     {
       "taskType": "pr.record-feature-abandoned",
       "handler": "workers/record-feature-abandoned/worker.ts"
+    },
+    {
+      "taskType": "pr.record-pr-abandoned",
+      "handler": "workers/record-pr-abandoned/worker.ts"
     },
     {
       "taskType": "pr.record-plan-abandoned",

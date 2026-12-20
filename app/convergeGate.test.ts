@@ -611,9 +611,11 @@ async function makeUnderTest(deps: {
   readComments?: (repo: string, n: number) => Promise<any[] | null>;
   autoAccept?: any;
   carry?: any;
+  resolveThread?: (id: string) => Promise<boolean | null>;
 }) {
   const { makeHandler } = await import("../workers/converge-gate/worker.ts");
   return makeHandler({
+    resolveThread: deps.resolveThread,
     autoAccept: deps.autoAccept,
     carry: deps.carry,
     readComments: deps.readComments,
@@ -644,6 +646,46 @@ test("converge-gate: an unresolved thread blocks convergence", async () => {
   assertEquals(out.convergeBlocked, true);
   assertStringIncludes(out.convergeBlockReason ?? "", "unresolved review thread");
   assertEquals(out.convergeAckOnly, false);
+});
+
+test("converge-gate (#1629): a thread the loop already dispositioned is resolved, not blocking", async () => {
+  const resolved: string[] = [];
+  const handler = await makeUnderTest({
+    // Stateful like GitHub: once resolved, the (final verification) re-read reports it resolved.
+    readThreads: async () => [
+      {
+        id: "T1",
+        isResolved: resolved.includes("T1"),
+        path: "a.ts",
+        bodies: ["please fix", "Fixed.\n\n<!-- nano-disposition: closed -->\n<!-- nano-agent -->"],
+        lastLogin: "op",
+        lastAssociation: "OWNER",
+      },
+    ],
+    readReviewBody: async () => "",
+    resolveThread: async (id) => {
+      resolved.push(id);
+      return true;
+    },
+  });
+  const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
+  assertEquals(resolved, ["T1"]);
+  assertEquals(out.convergeBlocked, false);
+});
+
+test("converge-gate (#1629): a thread with no recorded disposition stays open and blocks", async () => {
+  const resolved: string[] = [];
+  const handler = await makeUnderTest({
+    readThreads: async () => [{ id: "T1", isResolved: false, path: "a.ts", bodies: ["please fix"] }],
+    readReviewBody: async () => "",
+    resolveThread: async (id) => {
+      resolved.push(id);
+      return true;
+    },
+  });
+  const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
+  assertEquals(resolved, []);
+  assertEquals(out.convergeBlocked, true);
 });
 
 test("converge-gate: an unacknowledged suppressed advisory blocks convergence", async () => {
@@ -1986,6 +2028,56 @@ test("converge-gate #1176: a superseded run's same-head pass persists no 'awaiti
   await gate({ ...JOB, jobKey: "J2", processInstanceKey: "100" } as any, {} as any);
   assertEquals(seen, ["100"]);
   assertEquals(mem.rows.get("o/r#1").phase, "escalated");
+});
+
+test("converge-gate #1139: a delivery whose auto-accept lost run ownership never takes the same-head dedupe park (PR #1457 review)", async () => {
+  const mem = memoryCloserLookStore();
+  let superseded = false;
+  const parked: string[] = [];
+  const { makeHandler } = await import("../workers/converge-gate/worker.ts");
+  const gate = makeHandler({
+    readThreads: async () => [],
+    readReview: async () => ({ body: CLOSER_LOOK, commitId: ASSESS_HEAD }),
+    readHeadSha: async () => ASSESS_HEAD,
+    readComments: async () => [],
+    closerLook: () => mem.store,
+    autoAccept: async () =>
+      superseded
+        ? { decision: "escalate", category: "superseded", reason: "superseded", followUpUrl: null }
+        : { decision: "escalate", category: "security", reason: "below threshold", followUpUrl: null },
+    parkForAssessment: async (_app, prKey) => {
+      parked.push(prKey);
+      return false; // a replacement run owns the row
+    },
+  ownsRunLive: async () => !superseded, // ownership is lost along with the supersede
+  });
+  // First pass records the same-head closer-look escalation.
+  assertEquals(isEscalation(await gate({ ...JOB, jobKey: "J1", processInstanceKey: "100" } as any, {} as any)), true);
+  const before = JSON.stringify(mem.rows.get("o/r#1"));
+  superseded = true;
+  const out = await gate({ ...JOB, jobKey: "J2", processInstanceKey: "100" } as any, {} as any);
+  // Strict termination: blocked (routes through persist-escalation's fence), never `assessmentPending`.
+  assertEquals([out.convergeBlocked, out.assessmentPending, out.convergeAckOnly, out.reviewStale], [true, undefined, false, false]);
+  assertStringIncludes(out.convergeBlockReason ?? "", "superseded");
+  assertEquals(parked, [], "the dedupe park is never attempted");
+  assertEquals(JSON.stringify(mem.rows.get("o/r#1")), before, "the closer-look record is untouched");
+});
+
+test("converge-gate #1139: a superseded auto-accept caused by a HEAD change with ownership intact routes to reviewStale, not an escalation (PR #1457 review)", async () => {
+  const mem = memoryCloserLookStore();
+  const { makeHandler } = await import("../workers/converge-gate/worker.ts");
+  const gate = makeHandler({
+    readThreads: async () => [],
+    readReview: async () => ({ body: CLOSER_LOOK, commitId: ASSESS_HEAD }),
+    readHeadSha: async () => ASSESS_HEAD,
+    readComments: async () => [],
+    closerLook: () => mem.store,
+    autoAccept: async () => ({ decision: "escalate", category: "superseded", reason: "head moved", followUpUrl: null }),
+    ownsRunLive: async () => true,
+  });
+  const out = await gate({ ...JOB, jobKey: "J1", processInstanceKey: "100" } as any, {} as any);
+  assertEquals([out.convergeBlocked, out.reviewStale], [false, true]);
+  assertEquals(isEscalation(out), false);
 });
 
 test("converge-gate #1176: a superseded run's delayed job never demotes the replacement's 'awaiting' record", async () => {

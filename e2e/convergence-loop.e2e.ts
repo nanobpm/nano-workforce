@@ -183,6 +183,10 @@ describe("nano-workforce e2e (urban-testkit pilot)", () => {
 
     // Terminate the instance out-of-band (the class of event the reconciler exists to catch — a
     // PR merged or cancelled independently of the loop). The row is still `converging` until a poll.
+    // Let the in-flight lock handshake finish first: the `lock-granted` wake is published outside the
+    // per-repo mutex, so the woken `lock.acquire` job queues on it and completes after the start call
+    // returns — cancelling under it would leave that handler completing a job the cancel removed.
+    await app.settle();
     await app.engine.cancelInstance({ processInstanceKey });
     const stillActive = await prs.findOne({ pr_key: prKey });
     assert.equal(stillActive?.status, "converging", "row not yet reconciled before any poll fires");

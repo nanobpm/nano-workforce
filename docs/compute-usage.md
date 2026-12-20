@@ -1,0 +1,181 @@
+# Compute usage collection
+
+Issue #1555, part of the compute-usage epic #1551.
+
+The app collects the measured cost of foreground Bash commands from Nano Engine **Agent Instance
+History** into a derived SQLite projection. Engine history stays authoritative. The projection is
+the one read model for operators and API consumers, so dashboards never scan transcripts on refresh.
+
+## When it runs
+
+Collection is **on by default**. It runs in its own self-scheduling loop in `main.ts`, every minute,
+separate from the friction sweep and off the workflow critical path (no BPMN task waits on it). To
+turn it off, set `NANO_COMPUTE_COLLECT=off`.
+
+Each pass:
+
+1. **Discovers** agent instances updated since the watermark (minus a 5-minute overlap) through the
+   shared bounded `listWindowAgentInstances`. Page and byte limits apply. The overlap re-lists rows
+   that became visible late and rows sharing the watermark instant. A window the limits cut short is
+   stored with its listing cursor and resumed next pass; the watermark moves to the window end only
+   once the whole window is listed, so a large equal-timestamp tie is never skipped.
+2. **Reads history incrementally** from each instance's stored cursor through the shared `readPaged`
+   (`app/agentHistoryRead.ts`). It reads PENDING, DISCARDED and COMMITTED items. Concurrency, pages
+   and bytes are bounded for the whole pass.
+3. **Reconciles nonterminal statuses.** Items stored as PENDING are re-read by key until they become
+   COMMITTED or DISCARDED.
+4. **Final reconciliation.** When an instance is `COMPLETED`, it is read once from the start and then
+   marked finalized. A finalized instance is read again only if its `lastUpdatedDate` changes.
+
+## Idempotency
+
+- `compute_command_usage` has one row per `(agent_instance_key, history_item_key)`. Every write is
+  an upsert, so a duplicate read, a restart or a status change never charges a command twice.
+  Superseded (DISCARDED) attempts are kept with their status, not deleted.
+- A run's rows and its cursor commit in one transaction. If the write fails, it rolls back and the
+  next pass re-reads the same items.
+- A budget stop or a read error stores a safe resume cursor. Resuming may re-read items but never
+  skips one.
+- A tool result is matched to its call **within its activation** (`jobLeaseToken`, else `jobKey`).
+  A `toolCallId` alone is never used, because a retried attempt can reuse it.
+
+## What is stored
+
+- `compute_command_usage`: activation and workflow references (`job_key`,
+  `element_instance_key`, `process_instance_key`, `root_process_instance_key`,
+  `process_definition_id`, `element_id`), `produced_at`, `commit_status`, the command
+  family, kind and scope enums (`app/commandClassifier.ts`), `measurement_state`, and the
+  counters (`wall_us`, `user_us`, `system_us`, `cpu_us`, `max_rss_bytes`). The counters are
+  NULL unless `measurement_state = 'measured'`, because a missing measurement is not zero.
+- `compute_tool_calls`: the classification enums of each Bash call, used for correlation.
+- `compute_collect_runs`: the cursor (and the offset already consumed within the cursor's page),
+  the rotating PENDING re-read position, the final-reconciliation phase, the last attempt time
+  (the work list rotates least-recently-attempted first), the partial flag and the last error code
+  for each instance.
+- `compute_collect_state`: the discovery watermark, `lag_ms`, `partial`, `budget_exhausted`,
+  `last_error`, `runs_pending`, `last_pass_at` and `last_complete_at`.
+
+The projection **never** stores raw commands, arguments, tool output, paths, environment or
+credentials. Errors are stored only as allowlisted codes of the form `<stage>:<ErrorClass>[:<http
+status>]` (for example `history_read:Error:503`); error messages are never kept. A failure in any
+stage (discovery, history read or write) marks the pass partial and sets `last_error`.
+
+## Retention
+
+Detail rows are kept for **90 days** (`COMPUTE_DETAIL_RETENTION_DAYS`) by `produced_at`. Finalized
+cursor rows older than that are pruned too. Aggregates built on this projection should be rolled up
+before detail expires.
+
+## Backfill
+
+Backfill is safe and needs no special mode. A fresh install starts with a 24-hour lookback, which
+matches the engine's transcript retention. History older than the engine retains cannot be
+recovered. To re-collect, delete the `compute_collect_state` row and the
+`compute_collect_runs` rows. The next passes re-read the retained history and upsert it in place,
+with no double counting. Backfill is bounded by the same per-pass budgets, so it catches up over
+several passes. `lag_ms` and `runs_pending` show its progress.
+
+## Verification
+
+Synthetic, wire-shaped fixtures in `app/computeCollect.test.ts` cover duplicate reads, restarts,
+failed transactions, budget exhaustion, equal timestamps, PENDING to DISCARDED or COMMITTED
+transitions, and reused call ids. The same file checks the migration on fresh and existing
+databases. An isolated end-to-end round trip against a live engine is to be confirmed once the
+producers (nano-coder resource telemetry and its relay) are rolled out.
+
+## Reading the projection (issue #1557)
+
+One canonical read, `app/computeUsage.ts`, serves Velocity and the CLI. It reads only the
+projection (plus the app's own `feature_runs` and `agent_job_attempts` for attribution), never the
+engine or transcripts, and never returns raw commands, output or environment.
+
+| Operation | Path | CLI |
+| --- | --- | --- |
+| `getComputeSummary` | `GET /app/api/compute` | `d8ctl … compute summary` |
+| `getComputeBreakdown` | `GET /app/api/compute/breakdown?by=…` | `d8ctl … compute breakdown` |
+| `getComputeStatus` | `GET /app/api/compute/status` | `d8ctl … compute status` |
+
+- `since` is `24h`, `7d`, `30d` or `90d`; the window is `[now - since, now)`. The summary carries an
+  hourly series over the whole window (empty hours are zero points).
+- Breakdown and filter dimensions: `command` (family), `kind`, `scope`, `repo`, `model`, `agent`
+  (job type), `worker`, `stage` (BPMN element) and `status` (commit status). A row that cannot be
+  attributed keeps the key `unknown`; filter on `unknown` to select those rows. `model` has no
+  source yet, so it is always `unknown`.
+- Metrics: commands, measured commands, coverage (`measured / commands`), CPU and wall seconds,
+  CPU and wall seconds per measured command, maximum and nearest-rank P95 command RSS bytes, and
+  counters by commit status and measurement state. CPU and wall time are additive. RSS is a
+  per-command OS maximum, never summed. Unmeasured commands count as commands, never as zero cost.
+- `collection` (and `getComputeStatus`) reports collector health separately from coverage: last
+  pass, lag, `partial`/`budgetExhausted`/`truncated` reads, errors, pending and finalized runs, and
+  `complete`.
+- Access control matches the other Velocity reads: when `NANO_PR_WEBHOOK_SECRET` is set, callers
+  must send it in `x-hook-secret`.
+
+## Attribution (issue #1558)
+
+`app/computeAttribution.ts` is the ONE read that attributes the projection to deliveries, workflow
+stages and agents. The API doors, `d8ctl nwf compute …` and the Velocity **Compute by delivery** panel
+all call it.
+
+| Read | Operation | CLI |
+| --- | --- | --- |
+| Deliveries + cohorts | `GET /app/api/compute/deliveries?since=7d` (`getComputeDeliveries`) | `d8ctl nwf compute deliveries --since=7d` |
+| One delivery | `GET /app/api/compute/delivery?id=feature:owner/repo#12` (`getComputeDelivery`) | `d8ctl nwf compute delivery --id=…` |
+| One agent instance | `GET /app/api/compute/agent?key=…` (`getComputeAgent`) | `d8ctl nwf compute agent --key=…` |
+
+**Correlation uses existing identifiers only.** An execution's `process_instance_key`, then its
+`root_process_instance_key`, is looked up in `delivery_units.process_key` (a plan-task lifts to its
+parent epic, so nested processes roll up), then in `pull_requests.process_key` and
+`rounds.process_instance_key`. A PR that a delivery unit carries (`pr_key`) rolls up to that unit;
+otherwise the delivery is `pr:<owner/repo#N>`. Rounds are persisted at their end, so an execution
+belongs to the first round of its process instance whose end is at or after it; one after the last
+persisted round (a round still running, or post-loop work) is reported as `round unknown`. The host comes from `agentic_correlation` by `job_key`. The
+model is not recorded by any existing identifier, so it is reported as `null` (unknown).
+
+**Rules.**
+
+- Each execution resolves to at most one delivery, so it counts once. Executions with no linkage are
+  reported as `unattributed`, never dropped or merged into a delivery.
+- Stage (where in the workflow: plan, implement, review, fix-ci, rebase, merge, …) and purpose (the
+  command kind: build, test, check, …) are separate breakdowns of the same total. Verification is a
+  purpose, not a stage, so it is never counted twice.
+- A CPU figure is `null` ("unknown") when nothing in the bucket was measured. Every total carries its
+  coverage: measured vs unmeasured executions by reason.
+- Superseded (DISCARDED) and in-flight (PENDING) attempts count. The split is reported by attempt
+  status.
+- A delivery is `completed` when its unit status is in the canonical terminal set (a PR: merged,
+  converged, abandoned, closed or failed, or `merged_at` set), or when its engine instance was
+  terminated (cancelled); otherwise `in_flight`.
+- **Cohorts.** CPU per merged PR covers PRs whose `merged_at` falls in the window. CPU per completed
+  feature covers non-plan-task delivery units that completed in the window, timed by the engine's
+  terminal transition (`_urban_instance_state`, else `engine_completed_at`) — never `updated_at`,
+  which later edits such as a dismissal bump. A unit with no known completion time joins no cohort.
+- An explicit merge task (an element named `…merge…`, e.g. `trial-merge`) is the `merge` stage in
+  any process. Each cohort reports `completed` (the population), `withExecutions`, `measured` (the
+  denominator of `cpuUsPer`), the total and its coverage.
+
+## Repository cost profiles (issue #1561)
+
+`app/computeGuidance.ts` derives a versioned (`version: 1`), bounded profile per repository from
+the same canonical read. `getComputeGuidance` (`GET /app/api/compute/guidance?repo=owner/name`,
+`d8ctl … compute guidance --repo owner/name`) exposes it. It is a read only: nothing injects it
+into an agent prompt, and it changes no admission, toolchain, required check or merge criterion.
+Advisory guidance stays a separate, default-off experiment.
+
+- Window: the last 30 days. Groups are known command categories (family + kind) by scope;
+  `unknown`, `other` and `compound` are excluded. Each group reports commands, measured commands,
+  coverage, median CPU seconds per measured command and nearest-rank P95 command RSS.
+- A group is comparable with at least 20 measured commands and at least 80% coverage. Two scopes of
+  the same category are compared only when the costlier median CPU is at least 2x the cheaper one
+  and at least 1 CPU second more per command.
+- `suppressed` names why no comparison is offered: `collection-never-ran`,
+  `collection-incomplete` (partial, truncated or erroring collection), `collection-lagging` (lag
+  over 24 hours), `no-observations`, `stale` (newest observation over 7 days old), `sparse` (no
+  comparable group) or `incomparable` (no material difference). Suppressed profiles keep their
+  group numbers but carry no comparisons.
+- Profiles are not stratified by platform or toolchain (`stratified: false`): the projection has no
+  reliable source for either, so mixed cohorts are pooled rather than split on guesses.
+- Cost never implies equivalence. Every profile carries a fixed caveat: a cheaper scope may verify
+  less, and cost says nothing about cache state or correctness.
+- Output is only allowlisted classifier labels, numbers and fixed templates. A stored label outside
+  the allowlist is counted in `untrusted` and dropped.

@@ -24,9 +24,10 @@ closer-look gates. `app/closerLookSteward.ts` holds the single policy:
    follow-up issue per residual finding) or sends back with concrete instructions and a test.
 2. It abstains, and the host forces abstention, when the finding touches security, credentials,
    secrets or auth; data loss; a breaking API or wire change; or a design or scope question.
-3. Per-PR round cap `NANO_CLOSER_LOOK_MAX_ROUNDS` (default 3). At the cap the steward accepts with
-   deferred follow-ups by default, unless an abstain rule applies. A further re-escalation trips the
-   loop guard (abstain).
+3. Per-PR round cap `NANO_CLOSER_LOOK_MAX_ROUNDS` (default 3, `maxRounds`). The steward assesses
+   rounds `1 … maxRounds` normally. Round `maxRounds + 1` (the cap is reached) accepts with deferred
+   follow-ups by default, unless an abstain rule applies. Any later re-escalation trips the loop
+   guard (abstain). The generic two-resolution loop guard does not apply to closer-look gates.
 4. Every assessment is a row in `escalation_auto_resolutions` (the Auto-resolutions view).
 5. Attribution, amending ADR 0046's "agent answers are never human decisions" for this gate:
    - The accept comment `nano-assessment: accept <sha7> — reason` is posted by the host with the

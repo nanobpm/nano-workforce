@@ -26,6 +26,8 @@ type Responder = Output | Output[] | ((job: Job) => Output);
 const ALL_JOB_TYPES = [
   "senior:pr-review",
   "senior:adversarial-review",
+  "lock.acquire",
+  "lock.release",
   "pr.adversarial-triage",
   "pr.capture-head",
   "pr.liveness-check",
@@ -44,6 +46,8 @@ const CLEAN = { adversarialFindings: "", adversarialSummary: "no findings" };
 const DEFAULT_RESPONSES: Record<string, Responder> = {
   "senior:pr-review": { status: "addressed", summary: "fixed" },
   "senior:adversarial-review": CLEAN,
+  "lock.acquire": { lockGranted: true },
+  "lock.release": {},
   // The real severity split (issue #1361), minus the worker's side effects (PR note, metrics row).
   "pr.adversarial-triage": (job) => {
     const v = job.variables;
@@ -641,4 +645,25 @@ test("#1361: an agent echo of advRounds cannot change or break the budget", asyn
     assertThatInstance(engine, byProcessId("convergence-loop")).isActive().hasNoIncident();
     assert(completions(engine, "adversarial-review") === 0, `echo ${String(echo)} must not re-enable: ${runs(engine)}`);
   }
+});
+
+// Issue #1537 review: a review-round completion echoing conflictStrategy/conflictStrategyBrief (a
+// replacement policy, or a non-string brief that would break prompt concatenation) must not reach
+// the next round — the snapshot/restore guard owns both.
+test("#1537 review: a review-round completion echoing the conflict strategy cannot override it", async () => {
+  const BRIEF = "\n\n## Conflict strategy (authoritative): `rebase`";
+  const { engine, seen } = await boot({
+    responses: {
+      "senior:pr-review": [{ status: "addressed", summary: "fixed", conflictStrategy: "merge", conflictStrategyBrief: 7 }, { status: "addressed", summary: "fixed" }],
+      "senior:adversarial-review": CLEAN,
+    },
+    vars: { advMax: 1, conflictStrategy: "rebase", conflictStrategyBrief: BRIEF },
+  });
+  assertThatInstance(engine, byProcessId("convergence-loop")).isActive().hasNoIncident();
+  await engine.publishMessage({ name: "readiness-ready", correlationKey: "o/r#1", variables: { ready: true } });
+  assertThatInstance(engine, byProcessId("convergence-loop")).isActive().hasNoIncident();
+  assert(completions(engine, "review-round") === 2, runs(engine));
+  const roundTwo = seen["senior:pr-review"][1];
+  assert(roundTwo?.conflictStrategy === "rebase", `strategy overwritten: ${JSON.stringify(roundTwo?.conflictStrategy)}`);
+  assert(String(roundTwo?.appendPrompt ?? "").startsWith(BRIEF), `brief lost: ${JSON.stringify(roundTwo?.appendPrompt)}`);
 });
