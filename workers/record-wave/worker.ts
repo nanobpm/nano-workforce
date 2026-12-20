@@ -14,6 +14,7 @@
 // Enrollment itself lives in the wave body's converge-cell call (issue #1007), not here.
 import type { AppJobHandler } from "@nanobpm/urban";
 import { appendEntry } from "../../app/blackboard.ts";
+import { REPLAN_STATUS, serializeAfter } from "../../app/featurePrerequisite.ts";
 import { fetchPrFiles, fetchPrHead } from "../../app/github.ts";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { deriveExclusions, recordExclusions } from "../../app/mergeExclusion.ts";
@@ -23,6 +24,7 @@ import {
   type PlanTask,
   type PlanTaskStatus,
   plans,
+  planTaskDeps,
   planTasks,
 } from "../../app/plan.ts";
 import { significantFiles } from "../../app/prOverlap.ts";
@@ -46,6 +48,7 @@ export interface OpenedPr {
 }
 interface Out extends Record<string, unknown> {
   currentWave: number;
+  waveCount: number;
   hasMoreWaves: boolean;
   waveOpenHeads: TrialMergeHead[];
   runTrialMerge: boolean;
@@ -74,7 +77,7 @@ const toWave = (v: unknown): number => {
 const handler: AppJobHandler<In, Out> = async (job, app) => {
   const planKey = job.variables.planKey;
   const currentWave = toWave(job.variables.currentWave);
-  const waveCount = toWave(job.variables.waveCount);
+  let waveCount = toWave(job.variables.waveCount);
   const waveTasks = Array.isArray(job.variables.waveTasks) ? job.variables.waveTasks : [];
   const results = Array.isArray(job.variables.waveResults) ? job.variables.waveResults : [];
   const ts = new Date().toISOString();
@@ -98,9 +101,26 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   // and computed the trial-merge decision (issue #1007 review, F3).
   const openedPrs: OpenedPr[] = [];
 
+  // Issue #1419 — slices whose prerequisite PR is owned by a same-wave sibling. They go back to
+  // replanning: a `dependsOn` edge on the sibling, re-levelled into a later wave (below).
+  const replans = new Map<string, string>();
+  for (let i = 0; i < waveTasks.length; i++) {
+    const taskId = str(waveTasks[i]?.id);
+    const res = results[i] ?? {};
+    const after = str(res.replanAfterTask);
+    if (taskId && str(res.status) === REPLAN_STATUS && after && after !== taskId && byTaskId.has(after)) {
+      replans.set(taskId, after);
+    }
+  }
+  const replanned = await serializeReplans(app, planKey, replans, byTaskId, ts);
+  if (replanned.length > 0) {
+    waveCount = Math.max(waveCount, ...(await taskTable.find({ plan_key: planKey })).map((t) => (t.wave ?? 0) + 1));
+  }
+
   for (let i = 0; i < waveTasks.length; i++) {
     const taskId = str(waveTasks[i]?.id);
     if (!taskId) continue;
+    if (replanned.includes(taskId)) continue;
     const res = results[i] ?? {};
     const rawStatus = str(res.status);
     const status: WaveResultStatus = rawStatus && isWaveResultStatus(rawStatus)
@@ -329,6 +349,7 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
 
   return {
     currentWave: nextWave,
+    waveCount,
     hasMoreWaves,
     waveOpenHeads,
     runTrialMerge,
@@ -337,5 +358,52 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
     openedPrs,
   };
 };
+
+/** Issue #1419 — serialize each replanned slice behind its same-wave sibling: record the `dependsOn`
+ *  edge, keep the slice `pending`, and re-level it (and its transitive dependents) into later waves.
+ *  A replan that would close a cycle (two siblings each waiting on the other) is NOT serialized — the
+ *  slice falls through to the ordinary (blocked) recording below. Idempotent: a retried job finds the
+ *  edge already present and the waves already moved. Returns the task ids it serialized. */
+async function serializeReplans(
+  app: Parameters<AppJobHandler<In, Out>>[1],
+  planKey: string,
+  replans: ReadonlyMap<string, string>,
+  byTaskId: Map<string, PlanTask>,
+  ts: string,
+): Promise<string[]> {
+  if (replans.size === 0) return [];
+  const depTable = planTaskDeps(app.data);
+  const deps = await depTable.find({ plan_key: planKey });
+  const waves = new Map<string, number>();
+  for (const [id, r] of byTaskId) waves.set(id, r.wave ?? 0);
+  const done: string[] = [];
+  for (const [taskId, after] of replans) {
+    const has = deps.some((d) => d.task_id === taskId && d.depends_on_task_id === after);
+    const moved = serializeAfter(waves, has ? deps : [...deps, { plan_key: planKey, task_id: taskId, depends_on_task_id: after }], taskId, after);
+    if (moved === null) {
+      app.log.warn("record-wave: replan would close a dependency cycle — not serializing", { planKey, taskId, after });
+      continue;
+    }
+    if (!has) {
+      const edge = { plan_key: planKey, task_id: taskId, depends_on_task_id: after };
+      await depTable.insert(edge);
+      deps.push(edge);
+    }
+    for (const [id, wave] of moved) {
+      waves.set(id, wave);
+      const row = byTaskId.get(id);
+      if (!row) continue;
+      const patch: Partial<PlanTask> = { wave, updated_at: ts };
+      if (id === taskId) {
+        patch.status = "pending";
+        patch.summary = `Serialized after same-wave sibling ${after} (its PR is this slice's prerequisite): re-runs in wave ${wave + 1}.`;
+      }
+      await planTasks(app.data).update(row.id, patch);
+      row.wave = wave;
+    }
+    done.push(taskId);
+  }
+  return done;
+}
 
 export default retryingGithubWorker(handler);

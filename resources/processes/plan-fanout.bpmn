@@ -96,6 +96,7 @@
           <nano:extend name="summary" type="string" optional="true" />
           <nano:extend name="pr" type="string" optional="true" />
           <nano:extend name="delta" type="RecordWaveDelta" optional="true" />
+          <nano:extend name="replanAfterTask" type="string" optional="true" />
         </nano:shape>
         <nano:shape id="RecordWaveIn" name="Record wave — input">
           <nano:extend name="planKey" type="string" />
@@ -639,13 +640,14 @@
           <zeebe:input source="=null" target="pr" />
           <zeebe:input source="=null" target="delta" />
           <zeebe:input source="=null" target="resolvedDepsBrief" />
+          <zeebe:input source="=null" target="replanAfterTask" />
         </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>f_toImplement</bpmn:incoming>
       <bpmn:outgoing>f_toRecordWave</bpmn:outgoing>
       <bpmn:multiInstanceLoopCharacteristics>
         <bpmn:extensionElements>
-          <zeebe:loopCharacteristics inputCollection="=waveTasks" inputElement="task" outputCollection="waveResults" outputElement="={status: status, summary: summary, pr: pr, delta: delta}" />
+          <zeebe:loopCharacteristics inputCollection="=waveTasks" inputElement="task" outputCollection="waveResults" outputElement="={status: status, summary: summary, pr: pr, delta: delta, replanAfterTask: replanAfterTask}" />
         </bpmn:extensionElements>
       </bpmn:multiInstanceLoopCharacteristics>
       <bpmn:startEvent id="w_start" name="Task">
@@ -721,6 +723,7 @@
             <zeebe:output source="=if (is defined(pr)) then pr else null" target="pr" />
             <zeebe:output source="=if (is defined(delta)) then delta else null" target="delta" />
             <zeebe:output source="=if (is defined(question)) then question else null" target="question" />
+            <zeebe:output source="=if (is defined(replanAfterTask)) then replanAfterTask else null" target="replanAfterTask" />
             <zeebe:output source="=null" target="taskAnswer" />
           </zeebe:ioMapping>
         </bpmn:extensionElements>

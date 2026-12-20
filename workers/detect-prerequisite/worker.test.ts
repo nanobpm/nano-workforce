@@ -25,3 +25,34 @@ test("noPark keeps the agent's own question", async () => {
   const out = await detect(job({ status: "escalated", blockedOnPr: "o/r#7", question: "Stack on o/r#7?", noPark: true }), app);
   assertEquals(out, { prerequisitePr: "o/r#7" });
 });
+
+// Issue #1419: a parent PR owned by a SAME-WAVE sibling slice routes to replanning, not a human.
+const rows = [
+  { task_id: "a", wave: 0, pr_key: null },
+  { task_id: "b", wave: 0, pr_key: null },
+  { task_id: "c", wave: 1, pr_key: "o/r#8" },
+];
+const siblingDetect = makeHandler(
+  async () => ({ merged: false, state: "OPEN" }),
+  async (_r, n) => (n === 7 ? "feat/a" : n === 8 ? "feat/c" : "x"),
+  async () => rows,
+);
+
+test("noPark: a parent PR on a same-wave sibling's slice branch routes to replan", async () => {
+  const out = await siblingDetect(job({ status: "waiting", blockedOnPr: "o/r#7", noPark: true, subjectKey: "o/r#1", task: { id: "b" } }), app);
+  assertEquals(out.status, "replan");
+  assertEquals(out.replanAfterTask, "a");
+  assertEquals(out.prerequisitePr, "o/r#7");
+  assertEquals(out.question, undefined);
+});
+
+test("noPark: a parent PR owned by a task of ANOTHER wave still escalates", async () => {
+  const out = await siblingDetect(job({ status: "waiting", blockedOnPr: "o/r#8", noPark: true, subjectKey: "o/r#1", task: { id: "b" } }), app);
+  assertEquals(out.status, "escalated");
+  assertEquals(out.replanAfterTask, undefined);
+});
+
+test("a parkable (non-epic) cell never consults siblings", async () => {
+  const out = await siblingDetect(job({ status: "waiting", blockedOnPr: "o/r#7", subjectKey: "o/r#1", task: { id: "b" } }), app);
+  assertEquals(out, { prerequisitePr: "o/r#7" });
+});
