@@ -17,6 +17,7 @@ import { coalesceTitle, fetchBaseRequiresLinearHistory, fetchPrHead, fetchPrMeta
 import { derivedTrackingTable, trackingTargetFor } from "./instanceTracking.ts";
 import { landedRevision, retractFalseMerge } from "./mergedTruth.ts";
 import { withMergePolicyLock } from "./mergePolicyLock.ts";
+import { parseReopenPending } from "./mergeStage.ts";
 import { lookupMissingPr } from "./missingPr.ts";
 import { clearPrRelease, shouldClearReleaseOnSubmit } from "./orphanPrSweep.ts";
 import { detectOverlapsOnSubmit, enrollingByRepo, laneSerialisedPairs, NeedDependencyLocks, withOverlapLock, withPrSubmitLock, withRewriteLocks } from "./overlapOrdering.ts";
@@ -1070,6 +1071,9 @@ async function submitPrCritical(
         status: existing.status,
         current_round: existing.current_round,
         process_key: existing.process_key,
+        // The reopen marker is run-scoped and cleared with ownership in the reset (PR #1673 review), so a
+        // rollback must restore it alongside `process_key` or the app-owned close evidence is lost.
+        fresh_head_run_head: existing.fresh_head_run_head ?? null,
         // Restore the merge-policy projection WITH ownership (PR #950 review): a rollback that put the
         // old `process_key` back but kept the failed run's policy would serve a mismatched policy as
         // authoritative (`stale: false`) in `/status`.
@@ -1187,6 +1191,10 @@ async function submitPrCritical(
             // Publish the fresh run's identity in the SAME write as the status flip (may be null if the
             // instance could not be created — a phantom row a retry re-enrolls, as on first submit).
             process_key: processKey,
+            // Reopen ownership is run-scoped (PR #1673 review): a replaced run's close+reopen marker must
+            // never authorise the fresh run to reopen a PR a person closes later. Other nudge markers
+            // (head/toggle) carry over unchanged. A rollback restores `prior` wholesale, marker included.
+            ...(parseReopenPending(existing.fresh_head_run_head) !== null ? { fresh_head_run_head: null } : {}),
             updated_at: ts,
           };
           // Issue #1319 (PR #1331 review): the reopen write and the lock rebind commit in ONE transaction.

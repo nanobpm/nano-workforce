@@ -12,6 +12,7 @@ import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
 import type { PrState } from "./github.ts";
+import { execReopenMarkerSql } from "../test/reopenMarkerSql.ts";
 import { parseMergeProtocol } from "./mergeProtocol.ts";
 import { hasPendingToggle, maybeEnsureFreshHeadRun, runWaitingRemedies, togglePendingMarker } from "./mergeStage.ts";
 import { type PullRequest } from "./prSubmit.ts";
@@ -26,7 +27,8 @@ function memData(seed: PullRequest): { data: DataLayer; row: () => PullRequest }
       if (r) Object.assign(r, patch);
     },
   };
-  const data = { table: () => table } as unknown as DataLayer;
+  const open = () => ({ exec: async (sql: string, params: unknown[]) => execReopenMarkerSql(rows, sql, params) ?? { changed: 0 } });
+  const data = { table: () => table, open } as unknown as DataLayer;
   return { data, row: () => rows[0] };
 }
 
@@ -537,10 +539,58 @@ test("runWaitingRemedies: a throwing CI nudge does not skip the review ask", asy
   assertEquals(order, ["nudge", "review"]);
 });
 
+// PR #1673 review: a refused toggle whose reopen fallback was VETOED (a resubmission replaced the owner
+// before onClosing) must not let the toggle cleanup overwrite the replacement's recovery marker.
+test("maybeEnsureFreshHeadRun: a vetoed reopen fallback never overwrites the replacement's marker", async () => {
+  const seed = prRow({ process_key: "old" });
+  const { data, row } = memData(seed);
+  const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", READY_OR_REOPEN, "waiting", absentOnReadyHead(), seed, async (_r, _n, act, _c, _v, onClosing) => {
+    if (act === "toggle") return false;
+    Object.assign(row(), { process_key: "new", fresh_head_run_head: "theirs" });
+    await onClosing?.();
+    return true;
+  }, async () => false, COUNT);
+  assertEquals(ret, false);
+  assertEquals([row().process_key, row().fresh_head_run_head], ["new", "theirs"]);
+});
+
 test("hasPendingToggle: the draft path reconciles an app toggle recorded on an older head (#1594)", () => {
   assertEquals(hasPendingToggle(READY_OR_REOPEN, togglePendingMarker("h0", 2, true)), true);
   assertEquals(hasPendingToggle(READY_OR_REOPEN, togglePendingMarker("h1", 2)), true);
   assertEquals(hasPendingToggle(READY_OR_REOPEN, "h1"), false);
   assertEquals(hasPendingToggle(READY_OR_REOPEN, null), false);
   assertEquals(hasPendingToggle(null, togglePendingMarker("h0", 2, true)), false);
+});
+
+// PR #1673 review: a run CANCELLED after the poller's terminal-owner check but before `onClosing` keeps
+// its `process_key`, so the closing marker write must also require a LIVE owner — else a cancelled run
+// closes a PR that no live job can reopen or escalate.
+test("maybeEnsureFreshHeadRun: a run cancelled before onClosing never closes the PR", async () => {
+  const seed = prRow({ process_key: "old" });
+  const { data, row } = memData(seed);
+  let closed = false;
+  const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", READY_OR_REOPEN, "waiting", absentOnReadyHead(), seed, async (_r, _n, act, _c, _v, onClosing) => {
+    if (act === "toggle") return false;
+    Object.assign(row(), { derived_status: "abandoned" });
+    await onClosing?.();
+    closed = true;
+    return true;
+  }, async () => false, COUNT);
+  assertEquals([ret, closed], [false, false]);
+  assertEquals(row().fresh_head_run_head ?? null, null);
+});
+
+// PR #1673 review: with no head SHA there is no recovery marker to persist, so the reopen's close is
+// vetoed (onClosing throws before `gh pr close`) — never an unmarked close a replacement could abandon.
+test("maybeEnsureFreshHeadRun: a reopen with no head SHA vetoes the close", async () => {
+  const REOPEN = parseMergeProtocol({ freshHeadRun: "reopen", land: { method: "gh-merge" } });
+  const { data } = memData(prRow());
+  let closed = false;
+  const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", REOPEN, "waiting", draftState({ isDraft: false, headRefOid: null }), prRow(), async (_r, _n, _a, _c, _v, onClosing) => {
+    if (onClosing) await onClosing();
+    closed = true;
+    return "closed";
+  }, async () => false);
+  assertEquals(ret, false);
+  assertEquals(closed, false, "the close never ran");
 });

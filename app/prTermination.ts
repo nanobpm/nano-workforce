@@ -8,8 +8,9 @@ import { ABANDONED_STATUS } from "./abandon.ts";
 import { githubAssessmentCarryReader } from "./assessmentCarry.ts";
 import { retireAssessmentWait } from "./closerLook.ts";
 import { isUniqueConstraintFence } from "./dbFence.ts";
+import { TERMINAL_STATUSES } from "./delivery.ts";
 import { classifyPrLiveness, fetchLatestCopilotReview, fetchPrState, fetchReviewThreads, isNotAPullRequestError } from "./github.ts";
-import { retireHandedOffMergeLoop } from "./mergeStage.ts";
+import { parseReopenPending, retireHandedOffMergeLoop } from "./mergeStage.ts";
 import { planTasks } from "./plan.ts";
 import { parsePr } from "./prParse.ts";
 import { ensurePr, type PullRequest, prs, prsTracking } from "./prSubmit.ts";
@@ -172,7 +173,12 @@ export async function classifyWaveTarget(
   }
   const liveness = classifyPrLiveness(st);
   if (liveness === "merged") return "cleared";
-  if (liveness === "closed") return "closed";
+  // Issue #1257: a closed PR whose LIVE owner holds an nwf reopen marker is nwf's own close+reopen
+  // nudge awaiting reopen — keep it blocking; the merge path reopens it or escalates.
+  if (liveness === "closed") {
+    const ownerLive = tracked != null && !TERMINAL_STATUSES.includes(tracked.derived_status);
+    return ownerLive && parseReopenPending(tracked.fresh_head_run_head) !== null ? "pending" : "closed";
+  }
   return "pending"; // read OK but open or ambiguous (`unknown`) live state → stay conservative and keep blocking
 }
 
