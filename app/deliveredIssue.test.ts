@@ -355,6 +355,13 @@ test("store: merged incarnations are listed once, claimed once, installed, relea
     assert.equal(await settleRunStillOwns(data, "o/r#1", "p1"), owns, `plan ${status}`);
     db.prepare(`DELETE FROM plans WHERE plan_key = 'O/R#1'`).run();
   }
+  // Review (#1527): a `done` plan whose slice PRs are still in flight (canonical delivery = converging) still
+  // delivers the issue — the fence reads the plan_read_model delivery signal, not the status alone.
+  db.prepare(`INSERT INTO plans (plan_key, repo, issue_number, issue_url, base_branch, status, created_at, updated_at) VALUES ('O/R#1', 'O/R', 1, 'u', 'main', 'done', 't', 't')`).run();
+  db.prepare(`INSERT INTO plan_tasks (plan_key, task_index, task_id, title, status, pr_key, created_at, updated_at) VALUES ('O/R#1', 0, 't0', 'x', 'opened', 'O/R#55', 't', 't')`).run();
+  assert.equal(await settleRunStillOwns(data, "o/r#1", "p1"), false, "a done plan with a slice PR in flight owns the issue");
+  db.prepare(`DELETE FROM plan_tasks WHERE plan_key = 'O/R#1'`).run();
+  db.prepare(`DELETE FROM plans WHERE plan_key = 'O/R#1'`).run();
   // A re-dispatched incarnation (new process_key) that merges again earns its own settle.
   db.prepare(`UPDATE feature_runs SET process_key = 'p1b' WHERE feature_key = 'o/r#1'`).run();
   assert.deepEqual(

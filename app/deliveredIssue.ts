@@ -434,7 +434,7 @@ const SETTLE_DEAD_SIBLING_STATUSES = ["merged", "failed", "cancelled", "abandone
 /** Plan statuses that can no longer act on an issue (mirrors `PLAN_TERMINAL_STATUSES`, app/plan.ts). */
 const SETTLE_DEAD_PLAN_STATUSES = ["done", "failed", "abandoned"] as const;
 
-/** Is a non-terminal plan registered for `issueKey` (case-insensitive)? Reads the derived tracking VIEW
+/** Is a non-terminal plan — or a `done` plan whose slices are still converging — registered for `issueKey` (case-insensitive)? Reads the derived tracking VIEW
  *  (so an out-of-band-terminated epic counts as `abandoned`); where the VIEW is not provisioned, falls back
  *  to the base `plans` row. An unknown/NULL status fails closed (counts as live). */
 export async function activePlanOwnsIssue(data: DataLayer, issueKey: string): Promise<boolean> {
@@ -448,7 +448,21 @@ export async function activePlanOwnsIssue(data: DataLayer, issueKey: string): Pr
   } catch {
     rows = await q("plans", "status");
   }
-  return (rows[0]?.n ?? 0) > 0;
+  if ((rows[0]?.n ?? 0) > 0) return true;
+  // A terminal (`done`) plan whose slice PRs are still in flight keeps delivering the issue: read the
+  // canonical delivery rollup (`plan_read_model.delivery`, the same signal `isLiveDeliveryOwner` honours).
+  // Where the read model's tracking VIEW is not provisioned, apply the same rule over the base `plans` row
+  // and the base `plan_tasks` → `pull_requests` join (the `plan_delivery_counts` in-flight rule).
+  let conv: { n: number }[];
+  try {
+    conv = await db.query<{ n: number }>(`SELECT COUNT(*) AS n FROM plan_read_model WHERE plan_key = ? COLLATE NOCASE AND delivery = 'converging'`, [issueKey]);
+  } catch {
+    conv = await db.query<{ n: number }>(
+      `SELECT COUNT(*) AS n FROM plans pl JOIN plan_tasks t ON t.plan_key = pl.plan_key LEFT JOIN pull_requests p ON p.pr_key = t.pr_key WHERE pl.plan_key = ? COLLATE NOCASE AND pl.status = 'done' AND t.pr_key IS NOT NULL AND (p.status IS NULL OR p.status NOT IN ('converged', 'merged', 'abandoned'))`,
+      [issueKey],
+    );
+  }
+  return (conv[0]?.n ?? 0) > 0;
 }
 
 /** Does the run incarnation `runProcessKey` still own `featureKey` (its current, merged incarnation)? A
