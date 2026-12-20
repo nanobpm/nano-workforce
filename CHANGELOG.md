@@ -1,3 +1,9 @@
+## [0.311.1](https://github.com/nanobpm/nano-workforce/compare/v0.311.0...v0.311.1) (2026-12-20)
+
+### Bug Fixes
+
+* **merge:** retry transient failures when resolving dispositioned review threads ([#1709](https://github.com/nanobpm/nano-workforce/issues/1709)) ([87265e5](https://github.com/nanobpm/nano-workforce/commit/87265e56fafea42bfc36cb7114957673a6f922b6)), closes [#1661](https://github.com/nanobpm/nano-workforce/issues/1661)
+
 ## [0.311.0](https://github.com/nanobpm/nano-workforce/compare/v0.310.0...v0.311.0) (2026-12-20)
 
 ### Features
