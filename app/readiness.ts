@@ -729,7 +729,12 @@ export function cmpSemver(a: string, b: string): number {
  * convention (e.g. `@nanobpm/urban@0.54.0`, `c8ctl-plugin-nano@1.58.0`)? Used to decide whether a
  * repo follows the single-package (`v1.58.0` / bare) convention: a repo is "single-package" only when
  * it emits NO package-scoped tags at all. Anchored on the LAST `@` so scoped npm names (`@org/name@1.0.0`)
- * are recognised. */
+ * are recognised.
+ *
+ * Detection is deliberately INDEPENDENT of a probe's `includePrereleases` opt-in (#1586): a prerelease
+ * `pkg@1.2.0-beta.1` tag still reveals the package-scoped convention, so a repo whose only scoped tags
+ * are prereleases is a monorepo and its `v` tags are ignored. The opt-in only governs which versions
+ * are eligible to resolve; this fails closed (wait/escalate) rather than mis-attributing a `v` tag. */
 function isPackageScopedVersionTag(tag: string): boolean {
   const at = tag.lastIndexOf("@");
   if (at <= 0) return false; // no `@`, or a leading `@` (scoped-name start) with nothing before it
