@@ -10735,7 +10735,9 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorBody"
         "409":
-          description: The base branch is already in use by another active epic.
+          description: >-
+            The base branch is already in use by another active epic, or the start was refused because
+            the issue's PR run is still in flight or being handed off (issue #1666). Nothing was started.
           content:
             application/json:
               schema:
