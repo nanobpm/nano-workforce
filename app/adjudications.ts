@@ -22,6 +22,7 @@
 import type { DataLayer, GatewayDataSource } from "@nanobpm/urban";
 import { isUniqueConstraintFence } from "./dbFence.ts";
 import { questionFingerprint } from "./github.ts";
+import { scopeAdjudicationFingerprint } from "./scopeRuling.ts";
 import { isWorkspaceFaultQuestion } from "./workspaceFault.ts";
 
 /** One durable human adjudication of a convergence question, keyed by `(pr_key, question_fingerprint)`
@@ -56,6 +57,14 @@ export interface PrAdjudicationRow {
   source_completion_id: number | null;
 }
 
+/** The durable key of an adjudicated question: a canonical scope-ruling question (issue #1704) keys by
+ *  its MATERIAL scope (affected issue + material evidence), so a reworded but materially equivalent
+ *  re-raise reuses the ruling while a changed remainder or a different issue reopens it; every other
+ *  question keeps the #806 text fingerprint. */
+export function adjudicationFingerprint(question: string): string {
+  return scopeAdjudicationFingerprint(question) ?? questionFingerprint(question);
+}
+
 export const prAdjudications = (data: DataLayer) => data.table<PrAdjudicationRow>("pr_adjudications", "id");
 
 /** Pure: the durable adjudication whose fingerprint matches `question` (via the canonical
@@ -71,7 +80,7 @@ export function matchAdjudication(
 ): PrAdjudicationRow | undefined {
   // An infrastructure retry answer is per-occurrence, never a replayable decision (issue #1548 review).
   if (isWorkspaceFaultQuestion(question)) return undefined;
-  const fp = questionFingerprint(question);
+  const fp = adjudicationFingerprint(question);
   return rows.find(
     (r) =>
       r.question_fingerprint === fp &&
@@ -184,7 +193,7 @@ export async function recordAdjudication(data: DataLayer, input: RecordAdjudicat
   // Never persist an infrastructure retry answer: replaying it onto a later fault streak would retry an
   // unresolved provisioning failure forever without re-escalating (issue #1548 review).
   if (isWorkspaceFaultQuestion(question)) return;
-  const fp = questionFingerprint(question);
+  const fp = adjudicationFingerprint(question);
   const db = data.open();
   const guard = generationGuard(input.prKey, input.expectedProcessKey);
   const revertGuard = notRevertedGuard(input.sourceCompletionId);

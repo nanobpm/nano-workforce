@@ -274,3 +274,40 @@ test("#1109: a rewordable block followed by a non-rewordable one that OMITS scop
   const esc = seen["pr.persist-escalation"].at(-1);
   assert(String(esc?.question).startsWith("Scope integrity: "), `scope question carries the marker: ${JSON.stringify(esc?.question)}`);
 });
+
+// ── Issue #1704: typed closing-scope requests route through the canonical scope ruling ───────────
+
+for (const [who, expected] of [["operator", "operator"], ["agent", "agent"]] as const) {
+  test(`#1704: a review agent's typed scope request, ${who}-answered, reaches the classifier as a scope answer (scopeAnsweredBy=${expected})`, async () => {
+    const { engine, seen } = await boot({
+      "senior:pr-review": [
+        { status: "needs_input", summary: "scope?", question: "May this keep Closes #1960?", scopeRulingIssue: 1960, scopeRulingRemainder: "three harnesses deferred", scopeRulingEvidence: "harness B\nharness C" },
+        { status: "converged", summary: "done" },
+      ],
+      // Mirrors the real worker's contract: a typed request opens a scope escalation (scopePending).
+      "pr.persist-escalation": (job) => (job.variables.scopeRulingIssue != null ? { escalated: true, scopePending: true, scopeRulingIssue: null, scopeRulingRemainder: null, scopeRulingEvidence: null } : { escalated: true }),
+      "pr.answer-escalation": { answeredBy: who },
+    });
+    assertEquals(seen["pr.persist-escalation"][0]?.scopeRulingIssue, 1960, "the typed request reaches persist-escalation");
+    assertEquals(seen["pr.persist-escalation"][0]?.scopeRulingEvidence, "harness B\nharness C");
+    const open = await engine.openUserTasks();
+    assertEquals(open.length, 1);
+    await engine.completeUserTask(open[0].userTaskKey, { answer: "Close it; the rest is a non-goal" });
+    assertThatInstance(engine, byProcessId("convergence-loop")).hasNoIncident();
+    const cls = seen["senior:scope-classify"][0];
+    assert(cls, "the scope gate evaluates after the ruling");
+    assertEquals(cls.scopeAnswer, "Close it; the rest is a non-goal");
+    assertEquals(cls.scopeAnsweredBy, expected, "provenance comes from the completer identity, never text");
+  });
+}
+
+test("#1704: a free-form (untyped) needs_input answer is never promoted to a scope answer", async () => {
+  const { engine, seen } = await boot({
+    "senior:pr-review": [{ status: "needs_input", summary: "?", question: "Can I keep Closes #1960?" }, { status: "converged", summary: "done" }],
+    "pr.answer-escalation": { answeredBy: "operator" },
+  });
+  const open = await engine.openUserTasks();
+  await engine.completeUserTask(open[0].userTaskKey, { answer: "yes" });
+  assertThatInstance(engine, byProcessId("convergence-loop")).hasNoIncident();
+  assertEquals(seen["senior:scope-classify"][0]?.scopeAnswer ?? null, null);
+});

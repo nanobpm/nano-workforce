@@ -333,6 +333,20 @@ Notes:
     the PR body was later reworded to `Part of #N`. Such a PR — body `Part of #N`,
     a commit body still `Closes #N`, part of #N undelivered and untracked — is a
     genuine under-delivery the gate blocks (naming the offending commit to reword).
+  - **Canonical operator scope ruling (issue #1704, `app/scopeRuling.ts`).** A
+    closing-scope question is never asked as free text: the review-round agent (or
+    the classifier) returns the typed request `scopeRulingIssue` /
+    `scopeRulingRemainder` / `scopeRulingEvidence`, and `pr.persist-escalation`
+    renders it as the canonical `Scope integrity:` escalation (PR, affected issue,
+    remainder, material evidence, plus a hidden material marker) with
+    `scopePending = true`, so `record-answer` sets `scopeAnswer`/`scopeAnsweredBy`
+    from the completion's auth identity. The durable adjudication store keys such a
+    question by its **material** scope (issue + normalised evidence items), not its
+    wording: an operator ruling auto-replays onto a materially equivalent re-raise,
+    while a changed remainder/evidence or a different issue reopens it. Only human
+    rulings replay (`mayAutoReplayAdjudication`); agent/steward answers never carry
+    authority, forged markers in untrusted text are stripped, and the steward
+    receives the PR's recorded operator rulings as `scopeRuling` context.
 - **No-progress guard + husk classification (issue #786).** Before the review
   wait, an `addressed` round passes through `pr.progress-check`
   (`workers/progress-check/worker.ts`, mirrored by `app/roundProgress.ts`): it

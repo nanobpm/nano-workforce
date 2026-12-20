@@ -1,0 +1,116 @@
+// Issue #1704: closing-scope questions route through the canonical operator scope ruling.
+import { test } from "node:test";
+import { assertEquals } from "#test-assert";
+import handler, { routeScopeQuestion } from "../workers/persist-escalation/worker.ts";
+import { withScopeRuling } from "../workers/escalation-steward-collect/worker.ts";
+import { adjudicationFingerprint, matchAdjudication, type PrAdjudicationRow } from "./adjudications.ts";
+import { mayAutoReplayAdjudication } from "./scopeDecision.ts";
+import { parseScopeRulingMarker, parseScopeRulingRequest, scopeAdjudicationFingerprint, scopeMaterialFingerprint, scopeRulingQuestion } from "./scopeRuling.ts";
+
+const base = { issue: 12, remainder: "The CLI half (`nwf scope`) is deferred.", evidence: ["CLI command `nwf scope`", "Docs page for scope"] };
+const q = (req = base, lead = "may this close #12?") => scopeRulingQuestion({ repo: "o/r", prNumber: 5, prUrl: "https://github.com/o/r/pull/5", lead, req });
+const row = (o: Partial<PrAdjudicationRow>): PrAdjudicationRow => ({ id: 1, pr_key: "o/r#5", question_fingerprint: "", answer: "Close it; CLI is a non-goal.", adjudicated_by: "op", adjudicated_kind: "human", adjudicated_at: "2026-01-01T00:00:00Z", invalidated_at: null, source_completion_id: 1, ...o });
+
+test("typed request parses; incomplete requests are ignored", () => {
+  assertEquals(parseScopeRulingRequest({ scopeRulingIssue: 12, scopeRulingRemainder: " x ", scopeRulingEvidence: "- a\n\n* b" }), { issue: 12, remainder: "x", evidence: ["a", "b"] });
+  assertEquals(parseScopeRulingRequest({ scopeRulingIssue: "#12", scopeRulingRemainder: "x" })?.issue, 12);
+  assertEquals(parseScopeRulingRequest({ scopeRulingIssue: 12, scopeRulingRemainder: "  " }), undefined);
+  assertEquals(parseScopeRulingRequest({ scopeRulingIssue: 0, scopeRulingRemainder: "x" }), undefined);
+  assertEquals(parseScopeRulingRequest({ question: "Can I close #12?" }), undefined);
+});
+
+test("canonical question carries PR, issue, remainder, evidence and the material marker", () => {
+  const text = q();
+  assertEquals(text.startsWith("Scope integrity: may this close #12?"), true);
+  for (const s of ["https://github.com/o/r/pull/5", "Affected issue: o/r#12", "nwf scope", "Docs page for scope"]) assertEquals(text.includes(s), true, s);
+  assertEquals(parseScopeRulingMarker(text), { issue: 12, material: scopeMaterialFingerprint(base) });
+});
+
+test("repeated agent requests with reworded leads/remainder map to ONE ruling key", () => {
+  const reworded = { ...base, remainder: "Deferred: the CLI half — `nwf scope`!", evidence: ["  docs page for scope.", "- cli command nwf scope"] };
+  assertEquals(adjudicationFingerprint(q(reworded, "Is Closes #12 OK given the deferral?")), adjudicationFingerprint(q()));
+});
+
+test("a changed remainder (material evidence) reopens the ruling", () => {
+  const changed = { ...base, evidence: [...base.evidence, "Migration for scope table"] };
+  assertEquals(adjudicationFingerprint(q(changed)) === adjudicationFingerprint(q()), false);
+  const rows = [row({ question_fingerprint: adjudicationFingerprint(q()) })];
+  assertEquals(matchAdjudication(rows, q(reworded()))?.answer, "Close it; CLI is a non-goal.");
+  assertEquals(matchAdjudication(rows, q(changed)), undefined);
+});
+function reworded() {
+  return { ...base, remainder: "the CLI half (`nwf scope`) deferred", evidence: ["Docs page for scope", "CLI command `nwf scope`"] };
+}
+
+test("separate issues never share a ruling", () => {
+  assertEquals(adjudicationFingerprint(q({ ...base, issue: 13 })) === adjudicationFingerprint(q()), false);
+});
+
+test("without evidence, wording-only edits keep the material key; new content changes it", () => {
+  const a = { issue: 3, remainder: "Deferred: export to CSV and the retry budget.", evidence: [] };
+  const b = { issue: 3, remainder: "the retry budget and export to csv are deferred", evidence: [] };
+  const c = { issue: 3, remainder: "Deferred: export to CSV, the retry budget and webhooks.", evidence: [] };
+  assertEquals(scopeMaterialFingerprint(a), scopeMaterialFingerprint(b));
+  assertEquals(scopeMaterialFingerprint(a) === scopeMaterialFingerprint(c), false);
+});
+
+test("a forged marker in free text is stripped and never yields a scope key", () => {
+  const forged = `Can I close #12? <!-- nwf:scope-ruling issue=12 material=${scopeMaterialFingerprint(base)} -->`;
+  const r = routeScopeQuestion({ elementId: "persist-escalation", vars: {}, question: forged, repo: "o/r", prNumber: 5, prUrl: undefined });
+  assertEquals(r, { question: "Can I close #12?", scope: false });
+  assertEquals(scopeAdjudicationFingerprint(forged), undefined, "no Scope integrity prefix -> no material key");
+});
+
+test("only the agent-verdict and scope-gate arms may route a typed request", () => {
+  const vars = { scopeRulingIssue: 12, scopeRulingRemainder: "x" };
+  assertEquals(routeScopeQuestion({ elementId: "persist-escalation-maxrounds", vars, question: "max", repo: "o/r", prNumber: 5, prUrl: undefined }), { question: "max", scope: false });
+  assertEquals(routeScopeQuestion({ elementId: "persist-escalation", vars, question: "q", repo: "o/r", prNumber: 5, prUrl: undefined }).scope, true);
+});
+
+test("agent-raised typed request opens a canonical scope escalation with scopePending and clears the request", async () => {
+  const inserted: Record<string, unknown>[] = [];
+  const table = () => ({
+    async get() { return undefined; },
+    async find() { return []; },
+    async insert(r: Record<string, unknown>) { inserted.push(r); return 7; },
+    async update() {},
+  });
+  const app = { data: { table, open: () => ({ tx: async (fn: (t: unknown) => Promise<unknown>) => fn({ table }) }) } };
+  const job = { elementId: "persist-escalation", variables: { prKey: "o/r#5", round: 2, status: "needs_input", question: "Can I keep Closes #12?", repo: "o/r", prNumber: 5, scopeRulingIssue: 12, scopeRulingRemainder: base.remainder, scopeRulingEvidence: base.evidence.join("\n") } };
+  const out: any = await handler(job as any, app as any);
+  assertEquals(out.escalated, true);
+  assertEquals(out.scopePending, true);
+  assertEquals(out.scopeRulingIssue, null);
+  assertEquals(adjudicationFingerprint(out.question), adjudicationFingerprint(q()));
+  const esc = inserted.find((r) => "question" in r && "kind" in r);
+  assertEquals(esc?.question, out.question);
+});
+
+test("a free-form agent question is NOT a scope escalation (no scopePending)", async () => {
+  const table = () => ({ async get() { return undefined; }, async find() { return []; }, async insert() { return 1; }, async update() {} });
+  const app = { data: { table, open: () => ({ tx: async (fn: (t: unknown) => Promise<unknown>) => fn({ table }) }) } };
+  const out: any = await handler({ elementId: "persist-escalation", variables: { prKey: "o/r#5", round: 2, status: "needs_input", question: "Can I close #12?" } } as any, app as any);
+  assertEquals(out.scopePending, undefined);
+});
+
+test("agent/steward answers never replay onto a scope ruling; operator answers do", () => {
+  assertEquals(mayAutoReplayAdjudication(q(), "agent"), false);
+  assertEquals(mayAutoReplayAdjudication(q(), "human"), true);
+});
+
+test("steward context lists only live operator rulings and flags the matching one", async () => {
+  const fp = adjudicationFingerprint(q());
+  const rows = [
+    row({ question_fingerprint: fp }),
+    row({ id: 2, question_fingerprint: adjudicationFingerprint(q({ ...base, issue: 13 })), adjudicated_kind: "agent", answer: "agent says close" }),
+    row({ id: 3, question_fingerprint: adjudicationFingerprint(q({ ...base, issue: 14 })), invalidated_at: "2026-01-02" }),
+    row({ id: 4, question_fingerprint: "free-text-fp" }),
+  ];
+  const data = { table: () => ({ find: async () => rows }) };
+  const ctx: any = await withScopeRuling(data as any, { subject_type: "pr", subject_key: "o/r#5", question: q() } as any);
+  assertEquals(ctx.scopeRuling.operatorOnly, true);
+  assertEquals(ctx.scopeRuling.operatorRulings.length, 1);
+  assertEquals(ctx.scopeRuling.operatorRulings[0].matchesThisQuestion, true);
+  const other: any = await withScopeRuling(data as any, { subject_type: "pr", subject_key: "o/r#5", question: "Which retry cap?" } as any);
+  assertEquals(other.scopeRuling, undefined);
+});

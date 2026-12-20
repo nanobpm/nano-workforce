@@ -188,6 +188,14 @@ the worker fence says held), and do not bother writing a result.
      fix) if a closing keyword remains. The loop posts a visible "scope reduced by agent
      decision" note on the PR and issue.
 
+6. **Name the material scope when you escalate (issue #1704).** When you block or
+   are unsure, also return the typed request — `scopeRulingIssue` (the affected issue
+   number), `scopeRulingRemainder` (the undelivered remainder), and
+   `scopeRulingEvidence` (the unmet acceptance criteria, one per line). The operator's
+   ruling is then keyed by that material scope, not by your wording, so it is reused
+   on later rounds that raise the same remainder and reopened only when the remainder,
+   the evidence, or the issue changes. List evidence as stable criteria, not prose.
+
 ## Verdict (job result variables)
 
 Return these two required variables (plus the optional routing flags below when they apply):
