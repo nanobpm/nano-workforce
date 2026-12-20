@@ -8154,11 +8154,14 @@ export function caseInsensitiveOwnerReaders(data: DataLayer, base: DeliveryOwner
       ),
     run: (k) =>
       best(variants("feature_runs", "feature_key", k), base.run, async (r) => {
-        if (base.runActive.includes(r.derived_status) && keyed(r)) return 3;
+        if (base.runActive.includes(r.derived_status) && keyed(r)) return 4;
         if (r.derived_status !== "converging") return 0;
-        // A converging run is only as live as its PR: prefer the variant whose PR is active + keyed.
+        // A converging run is only as live as its PR: confirmed-live (active + keyed PR) ranks highest,
+        // then UNKNOWN (no pr_key / unreadable PR row), then confirmed-dead — so a known-terminal
+        // exact-case variant never hides a sibling whose ownership is unknown.
         const pr = r.pr_key ? await base.pr(r.pr_key) : null;
-        return pr && base.prActive.includes(pr.derived_status) && keyed(pr) ? 2 : 1;
+        if (!pr) return 2;
+        return base.prActive.includes(pr.derived_status) && keyed(pr) ? 3 : 1;
       }),
   };
 }

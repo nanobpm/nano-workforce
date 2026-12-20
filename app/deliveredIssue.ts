@@ -189,7 +189,9 @@ export function safeIssueHandle(handle: string | null): string | null {
  *  the native `{ kind: "issue" }` probe, or the legacy issue-state `command` probe. */
 export function gateTargetHandle(probe: unknown): string | null {
   const p = rec(probe);
-  if (p?.kind === "issue") return issueHandleOfTarget(p.target);
+  // An `epic` probe can also be satisfied by its issue closing (readiness.ts #992 fallback), so its
+  // `owner/repo#N` target is an issue handle too.
+  if (p?.kind === "issue" || p?.kind === "epic") return issueHandleOfTarget(p.target);
   if (p?.kind !== "command") return null;
   return safeIssueHandle(handleOfIssueStateCommand(str(p.target)));
 }

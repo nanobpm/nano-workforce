@@ -86,3 +86,27 @@ test("caseInsensitiveOwnerReaders prefers a converging variant whose PR is activ
   };
   assert.equal(await isLiveDeliveryOwner("owner/repo#7", caseInsensitiveOwnerReaders(data, base)), true);
 });
+
+// Review on 8057854: a known-terminal exact-case PR must not hide a variant whose PR row is unreadable.
+test("caseInsensitiveOwnerReaders ranks unknown PR ownership above a confirmed-dead PR", async () => {
+  const stored = ["owner/repo#7", "Owner/Repo#7"];
+  const db = {
+    all: (_sql: string, params: unknown[]) => {
+      const k = String(params[0]);
+      return stored
+        .filter((v) => v.toLowerCase() === k.toLowerCase())
+        .sort((a, b) => Number(b === k) - Number(a === k))
+        .map((v) => ({ feature_key: v }));
+    },
+  };
+  const data = { source: () => ({ db }) } as unknown as DataLayer;
+  const base: DeliveryOwnerReaders = {
+    plan: async () => undefined,
+    run: async (k) => ({ derived_status: "converging", process_key: "1", pr_key: k === "owner/repo#7" ? "pr-merged" : "pr-missing" }),
+    pr: async (k) => (k === "pr-merged" ? { derived_status: "merged", process_key: "2" } : undefined),
+    planActive: [],
+    runActive: [],
+    prActive: ["open"],
+  };
+  assert.equal(await isLiveDeliveryOwner("owner/repo#7", caseInsensitiveOwnerReaders(data, base)), null);
+});
