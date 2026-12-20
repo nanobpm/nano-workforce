@@ -66,6 +66,8 @@ const EXPECTED_EXCLUDED = [
   "ingestGithubAgentCalls",
   "getComputeAgent",
   "getComputeDeliveries",
+  // #1563: the guidance cohort evaluation — an operator report, not an agent tool.
+  "getComputeEvaluation",
   // #364: the Velocity chart's browser read, bucketed by the browser's timezone header — a page door, not an agent tool.
   "getMergesPerDay",
   // Velocity pipeline-pressure panel's browser read — a page door, not an agent tool.
