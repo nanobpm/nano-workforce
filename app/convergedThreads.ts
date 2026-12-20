@@ -9,7 +9,7 @@
 //
 // A thread has a RECORDED DISPOSITION when its LAST comment is a reply that (a) carries the explicit
 // closing marker `<!-- nano-disposition: closed -->` on its own line — written by the review-round
-// agent ONLY on a thread it fixed or declined, never on one awaiting human input (agent attribution
+// agent ONLY on a thread it fixed, never on a disputed one or one awaiting human input (agent attribution
 // alone is NOT enough: every agent reply carries it), (b) is attributed to the agent, (c) is authored
 // by a TRUSTED login (the marker is editable public text; an external author must not be able to
 // close a maintainer's finding with it), and (d) follows a non-agent root. Everything else is left:
@@ -56,7 +56,9 @@ export function hasRecordedDisposition(t: ReviewThread): boolean {
   if (!isTrustedAuthor(t.lastAssociation, t.lastLogin)) return false;
   // A DISPUTED finding is a human decision (issue #1701): never auto-resolve it, so the routing
   // policy escalates it instead of the dispute silently closing the thread.
-  if (t.bodies.slice(1).some((b) => hasAgentAttributionLine(b) && isDisputeReply(b))) return false;
+  // Any NON-agent reply (a reviewer or human pushing back, e.g. "the issue is still present") is a
+  // live conversation the agent's closing marker must not paper over — leave it for routing.
+  if (t.bodies.slice(1).some((b) => !hasAgentAttributionLine(b) || isDisputeReply(b))) return false;
   return hasAgentAttributionLine(last) && hasClosedDispositionLine(last);
 }
 

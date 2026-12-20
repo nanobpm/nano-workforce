@@ -228,3 +228,17 @@ test("a DISPUTED finding is never auto-resolved — it stays open for human esca
   assert.deepEqual(resolved, []);
   assert.equal(out.threads[0]?.isResolved, false);
 });
+
+test("a reviewer/human reply anywhere after the root blocks auto-resolution, even under a later closing reply (#1701)", () => {
+  assert.equal(hasRecordedDisposition(t("T", ["finding", "I disagree; the issue is still present.", AGENT])), false);
+  assert.equal(hasRecordedDisposition(t("T", ["finding", AGENT, "still broken", AGENT])), false);
+});
+
+test("the review-round prompt never tells the agent to resolve or close a disputed thread (#1701)", async () => {
+  const { readFileSync } = await import("node:fs");
+  const md = readFileSync(new URL("../resources/prompts/review-round.md", import.meta.url), "utf8");
+  const step5 = md.slice(md.indexOf("5. **Resolve the thread**"), md.indexOf("5a."));
+  assert.doesNotMatch(step5, /every \*push back\* you consider closed/);
+  assert.match(step5, /Do \*\*not\*\* resolve a \*push back\*/);
+  assert.doesNotMatch(md, /finding you \*\*fixed or declined\*\*/);
+});
