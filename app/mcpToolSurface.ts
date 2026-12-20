@@ -264,8 +264,13 @@ export const MCP_TOOL_COUNT_BUDGET = 77;
  * RAISE PROVENANCE — 111_100 → 114_200 (issue 1581): the two intent doors `planDeliveryIntent` /
  * `stageDeliveryIntent` (see MCP_TOOL_COUNT_BUDGET). Measured 113,696 bytes serialized. Deliberate,
  * documented growth.
+ *
+ * RAISE PROVENANCE — 114_200 → 114_600 (issue 1359): the release gate's `release-approval`
+ * escalation-answer variant and the `release` subject kind on the escalation doors (the
+ * `startReleaseGate` door itself is MCP-excluded). Measured 114,374 bytes serialized. Deliberate,
+ * documented growth.
  */
-export const MCP_SURFACE_BYTES_BUDGET = 114_200;
+export const MCP_SURFACE_BYTES_BUDGET = 114_600;
 
 /**
  * The eagerly-loaded curated subset MUST stay materially smaller than the full surface — otherwise it
