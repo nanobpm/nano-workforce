@@ -125,7 +125,10 @@ export async function reconcileReadinessAutoAcks(
       // Our row only proves the steward TRIED. A crash after the ledger insert can be followed by a
       // human answering (e.g. `abandon`): any other actor's live completion row means the steward's
       // acknowledge did not win — revert our stale row and release, never record it (review r4991017864).
-      const competing = completions.some((c) => c.id !== ours.id && c.reverted !== 1 && !(c.actor_kind === "agent" && c.actor_id === actorId));
+      // Re-read the ledger AFTER confirming completion: the earlier snapshot predates the engine read, so a
+      // human completion landing during it would be missed (review r4991061564).
+      const fresh = await taskCompletions(data).find({ user_task_key: key });
+      const competing = fresh.some((c) => c.id !== ours.id && c.reverted !== 1 && !(c.actor_kind === "agent" && c.actor_id === actorId));
       if (competing) {
         await taskCompletions(data).delete(ours.id);
         await release(r.id);

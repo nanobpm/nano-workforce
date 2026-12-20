@@ -440,6 +440,40 @@ test("reconcileReadinessAutoAcks: a human completion after an interrupted stewar
   });
 });
 
+test("reconcileReadinessAutoAcks: a human completion landing DURING the engine read still wins — the ledger is re-read (review r4991061564)", async () => {
+  const { reconcileReadinessAutoAcks } = await import("../../app/readinessAutoAck.ts");
+  const { taskCompletions } = await import("../../app/agentCompletion.ts");
+  await withReadinessApp(false, async (data) => {
+    await escalationAutoResolutions(data).insert({
+      user_task_key: "UT-RACE", escalation_kind: null, element_id: "readiness-escalation-pf", subject_type: null, subject_key: null,
+      subject_url: null, process_instance_key: "PI-F", question: null, options: null, outcome: "claimed",
+      submitted_variables: JSON.stringify({ resolution: "acknowledge" }), selected_option: "acknowledge", rationale: "r",
+      evidence: "o/up#7 closed", steward_instance_key: "OLD", agent_job_key: null, worker: "escalation-steward-collect", model: null,
+      created_at: "2026-12-20T00:00:00Z", review_state: "pending", reviewed_by: null, reviewed_at: null, review_note: null,
+      claimed_by: "OLD", claimed_until: "2099-01-01T00:00:00Z",
+    });
+    const base = {
+      user_task_key: "UT-RACE", process_instance_key: "PI-F", element_id: "readiness-escalation-pf", reversible: 1, auto_applied: 0,
+      source_adjudication_id: null, reverted: 0, reverted_by: null, reverted_note: null, reverted_at: null, created_at: "2026-12-20T00:00:00Z",
+    };
+    await taskCompletions(data).insert({ ...base, actor_kind: "agent", actor_id: "escalation-steward:OLD", variables_json: JSON.stringify({ resolution: "acknowledge" }) });
+    let raced = false;
+    const engine = {
+      searchUserTasks: async (q: { state: string }) => {
+        if (!raced) {
+          raced = true;
+          await taskCompletions(data).insert({ ...base, actor_kind: "human", actor_id: "operator", variables_json: JSON.stringify({ resolution: "abandon" }) });
+        }
+        return q.state === "COMPLETED" ? [{ userTaskKey: "UT-RACE" }] : [];
+      },
+    };
+    assertEquals(await reconcileReadinessAutoAcks(data, engine as never), 0);
+    assertEquals((await escalationAutoResolutions(data).find({ user_task_key: "UT-RACE" })).length, 0);
+    const rows = await taskCompletions(data).find({ user_task_key: "UT-RACE" });
+    assertEquals(rows.map((r) => r.actor_kind), ["human"]);
+  });
+});
+
 test("collect worker: an ambiguous completion failure keeps the attribution row and the claim; the next reconcile finalises it (review r4991017893)", async () => {
   const { autoAcknowledgeClearedReadiness, reconcileReadinessAutoAcks } = await import("../../app/readinessAutoAck.ts");
   const { taskCompletions } = await import("../../app/agentCompletion.ts");
