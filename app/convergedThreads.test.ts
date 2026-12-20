@@ -112,3 +112,40 @@ test("parseReviewThreadsPage carries the last comment's author", () => {
   assert.equal(page?.threads[0]?.lastLogin, "op");
   assert.equal(page?.threads[0]?.lastAssociation, "OWNER");
 });
+
+test("a closing marker inside a code example is not a disposition", () => {
+  const fenced = "Example:\n\n```\n<!-- nano-disposition: closed -->\n```\n\n<!-- nano-agent -->";
+  const indented = "Example:\n\n    <!-- nano-disposition: closed -->\n\n<!-- nano-agent -->";
+  assert.equal(hasRecordedDisposition(t("T", ["finding", fenced])), false, "fenced");
+  assert.equal(hasRecordedDisposition(t("T", ["finding", indented])), false, "indented");
+});
+
+test("resolveConvergedThreads re-checks ownership after the re-read, right before the mutation", async () => {
+  const calls: string[] = [];
+  let owned = true;
+  const snap = [t("A", ["f", AGENT])];
+  const out = await resolveConvergedThreads(snap, async (id) => (calls.push(id), true), {
+    guard: async () => owned,
+    reread: async () => {
+      owned = false; // cancelled while the re-read was in flight
+      return snap;
+    },
+  });
+  assert.deepEqual(calls, []);
+  assert.equal(out.resolved, 0);
+});
+
+test("resolveConvergedThreads preserves new threads seen on a re-read and fails closed without a final read", async () => {
+  const snap = [t("A", ["f", AGENT])];
+  const withB = [t("A", ["f", AGENT]), t("B", ["new finding"])];
+  const out = await resolveConvergedThreads(snap, async () => true, { reread: async () => withB });
+  assert.deepEqual(
+    out.threads.filter((x) => !x.isResolved).map((x) => x.id),
+    ["A", "B"],
+    "final read is authoritative (stub never flips A) and B is kept",
+  );
+  let n = 0;
+  const out2 = await resolveConvergedThreads(snap, async () => true, { reread: async () => (n++ === 0 ? withB : null) });
+  assert.equal(out2.resolved, 0);
+  assert.ok(out2.threads.some((x) => x.id === "B" && !x.isResolved));
+});

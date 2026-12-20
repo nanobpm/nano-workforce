@@ -651,10 +651,11 @@ test("converge-gate: an unresolved thread blocks convergence", async () => {
 test("converge-gate (#1629): a thread the loop already dispositioned is resolved, not blocking", async () => {
   const resolved: string[] = [];
   const handler = await makeUnderTest({
+    // Stateful like GitHub: once resolved, the (final verification) re-read reports it resolved.
     readThreads: async () => [
       {
         id: "T1",
-        isResolved: false,
+        isResolved: resolved.includes("T1"),
         path: "a.ts",
         bodies: ["please fix", "Fixed.\n\n<!-- nano-disposition: closed -->\n<!-- nano-agent -->"],
         lastLogin: "op",

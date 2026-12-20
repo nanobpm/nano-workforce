@@ -21,13 +21,14 @@
 // reply that landed mid-loop, or a superseded job, never closes a live objection.
 
 import { fetchReviewThreads, type ReviewThread, resolveReviewThread } from "./github.ts";
-import { hasAgentAttributionLine, isTrustedAuthor } from "./operatorFeedback.ts";
+import { hasAgentAttributionLine, isTrustedAuthor, markdownProseLines } from "./operatorFeedback.ts";
 
 /** The explicit closing-disposition marker (a line of its own in the agent's final reply). */
 export const NANO_DISPOSITION_CLOSED_MARKER = "<!-- nano-disposition: closed -->";
 
 function hasClosedDispositionLine(body: string): boolean {
-  return body.split(/\r?\n/).some((l) => l.trim() === NANO_DISPOSITION_CLOSED_MARKER);
+  // Prose lines only: a marker inside a fenced/indented code example is not a disposition.
+  return markdownProseLines(body).some((l) => l.trim() === NANO_DISPOSITION_CLOSED_MARKER);
 }
 
 /** True when `t` is an unresolved thread whose finding the loop already dispositioned (see above). Pure. */
@@ -64,19 +65,31 @@ export async function resolveConvergedThreads(
   guards: ResolveGuards = {},
 ): Promise<{ threads: ReviewThread[]; resolved: number }> {
   const done = new Set<string>();
+  // The freshest observed thread set: re-reads REPLACE the snapshot so a new or reopened thread seen
+  // mid-loop is never dropped from the result.
+  let current = threads;
   for (const id of convergedThreadIds(threads)) {
-    if (guards.guard && !(await guards.guard().catch(() => false))) break;
     if (guards.reread) {
       const fresh = await guards.reread().catch(() => null);
       if (fresh === null) break;
       const before = threads.find((t) => t.id === id);
+      current = fresh;
       const now = fresh.find((t) => t.id === id);
       if (!now || !before || !hasRecordedDisposition(now) || now.bodies.length !== before.bodies.length) continue;
     }
+    // Ownership is re-checked AFTER the (awaited) re-read, immediately before the mutation.
+    if (guards.guard && !(await guards.guard().catch(() => false))) break;
     if ((await resolve(id).catch(() => false)) === true) done.add(id);
   }
+  if (guards.reread && done.size > 0) {
+    // Final verification read: the authoritative post-mutation state. Unavailable → fail closed:
+    // report the last observed state WITHOUT the unverified resolutions.
+    const final = await guards.reread().catch(() => null);
+    if (final === null) return { threads: current, resolved: 0 };
+    return { threads: final, resolved: done.size };
+  }
   return {
-    threads: threads.map((t) => (t.id && done.has(t.id) ? { ...t, isResolved: true } : t)),
+    threads: current.map((t) => (t.id && done.has(t.id) ? { ...t, isResolved: true } : t)),
     resolved: done.size,
   };
 }
