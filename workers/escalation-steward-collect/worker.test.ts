@@ -231,7 +231,13 @@ test("collect worker: no gh scope on an empty tick (issue #1660)", async () => {
 async function withReadinessApp(
   probeReady: boolean | "fail-open",
   fn: (data: DataLayer, completed: { key: string; vars: Record<string, unknown> }[], out: { eligibleCount: number }) => Promise<void>,
-  opts: { optedIn?: boolean; beforeTick?: (data: DataLayer) => Promise<void>; engineExtra?: (data: DataLayer) => Record<string, unknown> } = {},
+  opts: {
+    optedIn?: boolean;
+    beforeTick?: (data: DataLayer) => Promise<void>;
+    engineExtra?: (data: DataLayer) => Record<string, unknown>;
+    selfRechecks?: () => Promise<boolean>;
+    onProbe?: () => void;
+  } = {},
 ): Promise<void> {
   const { __setReadinessAutoAckDepsForTest } = await import("./worker.ts");
   const dir = mkdtempSync(join(tmpdir(), "nwf-steward-rd-"));
@@ -239,12 +245,15 @@ async function withReadinessApp(
   const completed: { key: string; vars: Record<string, unknown> }[] = [];
   __setReadinessAutoAckDepsForTest({
     readProbe: () => Promise.resolve({ kind: "issue", target: "o/up#7" }),
-    runProbe: () =>
-      Promise.resolve(
+    selfRechecks: opts.selfRechecks,
+    runProbe: () => {
+      opts.onProbe?.();
+      return Promise.resolve(
         probeReady === "fail-open"
           ? { ready: true, failOpen: true, detail: "dependency o/up#7: unreadable (HTTP 404) (fail open)" }
           : { ready: probeReady, detail: probeReady ? "o/up#7 closed" : "o/up#7 open (not ready)" },
-      ),
+      );
+    },
   });
   try {
     await seedEscalation(app.db, {
@@ -301,6 +310,32 @@ test("collect worker: a readiness escalation whose probe still fails is left unt
     assertEquals(out.eligibleCount, 0);
     assertEquals((await escalationAutoResolutions(data).find({ user_task_key: "UT-RD" })).length, 0);
   });
+});
+
+// Issue #1431 review: a run on a definition that re-checks its own probe while escalated is left to the
+// process — no duplicate steward probe, no acknowledgement racing the process's own auto-cancellation.
+test("collect worker: a readiness escalation whose run self-rechecks (#1431) is neither probed nor acknowledged", async () => {
+  let probes = 0;
+  await withReadinessApp(true, async (data, completed) => {
+    assertEquals(probes, 0, "no duplicate external probe");
+    assertEquals(completed.length, 0);
+    assertEquals((await escalationAutoResolutions(data).find({ user_task_key: "UT-RD" })).length, 0);
+  }, { selfRechecks: () => Promise.resolve(true), onProbe: () => probes++ });
+});
+
+test("collect worker: a self-recheck lookup failure skips the task this tick (no probe, no ack)", async () => {
+  let probes = 0;
+  await withReadinessApp(true, async (_data, completed) => {
+    assertEquals(probes, 0);
+    assertEquals(completed.length, 0);
+  }, { selfRechecks: () => Promise.reject(new Error("engine down")), onProbe: () => probes++ });
+});
+
+test("collect worker: a run pinned to a pre-#1431 definition (no self-recheck loop) is still auto-acknowledged", async () => {
+  await withReadinessApp(true, async (_data, completed) => {
+    assertEquals(completed.length, 1);
+    assertEquals(completed[0].vars.resolution, "acknowledge");
+  }, { selfRechecks: () => Promise.resolve(false) });
 });
 
 test("collect worker: a readiness escalation on non-opted-in work is never auto-acknowledged", async () => {

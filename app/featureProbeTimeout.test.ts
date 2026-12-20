@@ -10,6 +10,7 @@ import { assert, assertEquals } from "#test-assert";
 import { parseFeatureReadiness } from "./featureReadiness.ts";
 import { readinessWaitLabel } from "./feature.ts";
 import { readinessPreflightLabel } from "./escalationPasses.ts";
+import { READINESS_ESCALATION_WAIT_ELEMENT } from "./readinessAutoAck.ts";
 
 const MODEL = readFileSync(new URL("../resources/processes/feature.bpmn", import.meta.url), "utf8");
 const HOUR = 3_600_000;
@@ -225,4 +226,65 @@ test("#1431: a human abandon while the probe is pending still abandons the gate"
   await engine.advanceTime(HOUR);
   assertEquals(state.claimed, 0, "a later green probe does not resurrect an abandoned run");
   assertEquals(state.probes, afterAnswer, "the answer terminated the re-check loop");
+});
+
+// Issue #1431 review: with TWO prerequisites each MI child re-checks its OWN probe. One going green must
+// clear only its own escalation (never a sibling's, never the whole preflight); the run proceeds only
+// once both are green.
+test("#1431: two prerequisites — one green clears only its own escalation; the run waits for the other", async () => {
+  const readiness = parseFeatureReadiness({ blockedOn: ["octo/cat#7", "octo/cat#8"], probeTimeout: "PT1H" }, {});
+  const engine = await createWasmEngineClient();
+  engines.push(engine);
+  await engine.deployResources([{ name: "feature.bpmn", content: MODEL, contentType: "text/xml" }]);
+  const closed = new Set<string>();
+  const probed: string[] = [];
+  let claimed = 0;
+  const issueOf = (job: { variables: unknown }): string => {
+    const v = job.variables;
+    const probe = typeof v === "object" && v !== null && "probe" in v ? v.probe : undefined;
+    const target = typeof probe === "object" && probe !== null && "target" in probe ? String(probe.target) : "";
+    const m = /issues\/(\d+)/.exec(target);
+    return m ? m[1] : "?";
+  };
+  await engine.registerWorker("pr.readiness-probe", (job) => {
+    const issue = issueOf(job);
+    probed.push(issue);
+    return { ready: closed.has(issue), detail: issue };
+  });
+  await engine.registerWorker("pr.issue-claim", () => {
+    claimed++;
+    return {};
+  });
+  await engine.createInstance({
+    processDefinitionId: "feature",
+    awaitCompletion: false,
+    variables: {
+      featureKey: "octo/cat#1",
+      readinessProbes: readiness.probes,
+      probeTimeout: readiness.probeTimeout,
+      probePollEvery: "PT6H",
+      gateKey: "feature-readiness:octo/cat#1",
+      resolvedArtifacts: null,
+      escalationAssignee: null,
+    },
+  });
+  await engine.advanceTime(HOUR + 60_000);
+  assertEquals(await escalations(engine), 2, "both prerequisites escalated");
+  assert(probed.includes("7") && probed.includes("8"), "each child probes its own prerequisite");
+
+  closed.add("7");
+  probed.length = 0;
+  await engine.advanceTime(11 * 60_000);
+  assert(probed.includes("7") && probed.includes("8"), "each re-check uses its own child's probe");
+  assertEquals(await escalations(engine), 1, "only the green prerequisite's escalation closed");
+  assertEquals(claimed, 0, "one green prerequisite does not release the whole preflight");
+
+  closed.add("8");
+  await engine.advanceTime(11 * 60_000);
+  assertEquals(await escalations(engine), 0);
+  assertEquals(claimed, 1, "the run proceeds once both prerequisites are green");
+});
+
+test("#1431: the self-recheck subprocess id matches the steward's exclusion constant", () => {
+  assert(MODEL.includes(`<bpmn:subProcess id="${READINESS_ESCALATION_WAIT_ELEMENT}"`), "feature.bpmn hosts the escalation in the wait subprocess");
 });
