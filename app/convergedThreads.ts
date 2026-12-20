@@ -50,14 +50,15 @@ export function isDisputeReply(body: string): boolean {
       const m = DISPUTE_LINE_PATTERN.exec(l);
       if (m === null) return false;
       // A "because/since …" continuation that reports a COMPLETED fix ("Working as intended because I
-      // fixed the cache key") explains a remediation, not a refusal (issue #1749).
-      return !(/(?:because|since|as|given (?:that|the))$/i.test(m[0]) && COMPLETED_FIX_PATTERN.test(l.slice(m[0].length)));
+      // fixed the cache key") explains a remediation, not a refusal (issue #1749). The completion
+      // report must OPEN the reason: one buried in a hypothetical ("because if I fixed it, …") is a refusal.
+      return !(/(?:because|since|as|given (?:that|the))$/i.test(m[0]) && COMPLETED_FIX_PATTERN.test(l.slice(m[0].length).trimStart()));
     });
 }
 
 /** A first-person report of a completed remediation ("I fixed", "we've addressed", "it was fixed"). */
 const COMPLETED_FIX_PATTERN =
-  /\b(?:(?:i|we)(?:'ve| have)?|(?:it|this|that) (?:was|has been|is now|is))\s+(?:now\s+|already\s+)?(?:fixed|addressed|corrected|changed|updated|patched|resolved)\b/i;
+  /^(?:(?:i|we)(?:'ve| have)?|(?:it|this|that) (?:was|has been|is now|is))\s+(?:now\s+|already\s+)?(?:fixed|addressed|corrected|changed|updated|patched|resolved)\b/i;
 
 /** True when `t` is an unresolved thread whose finding the loop already dispositioned (see above). Pure. */
 export function hasRecordedDisposition(t: ReviewThread): boolean {

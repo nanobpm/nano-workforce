@@ -242,3 +242,15 @@ test("the review-round prompt never tells the agent to resolve or close a disput
   assert.match(step5, /Do \*\*not\*\* resolve a \*push back\*/);
   assert.doesNotMatch(md, /finding you \*\*fixed or declined\*\*/);
 });
+
+test("#1749 round 7: a refusal with a hypothetical completion clause never auto-resolves", () => {
+  for (const reply of [
+    "Not changing this because if I fixed it as requested, it would break compatibility.",
+    "Working as intended because, had we fixed it, callers would break.",
+  ]) {
+    const body = `${reply}\n\n<!-- nano-disposition: closed -->\n<!-- nano-agent -->`;
+    assert.equal(hasRecordedDisposition(t("T", ["finding", body])), false, reply);
+  }
+  const fixed = "Not changing this because it was already fixed upstream.\n\n<!-- nano-disposition: closed -->\n<!-- nano-agent -->";
+  assert.equal(hasRecordedDisposition(t("T", ["finding", fixed])), true);
+});

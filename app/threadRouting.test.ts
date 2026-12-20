@@ -244,4 +244,5 @@ test("#1749 round 5: a because-clause reporting a completed fix is not a dispute
   assertEquals(isDisputeReply("Working as intended because I fixed the cache key in abc123."), false);
   assertEquals(isDisputeReply("Not changing this because it was already fixed upstream."), false);
   assertEquals(isDisputeReply("Working as intended because the caller validates."), true);
+  assertEquals(isDisputeReply("Not changing this because if I fixed it as requested, it would break compatibility."), true);
 });
