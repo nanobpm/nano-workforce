@@ -121,10 +121,12 @@ on top of the evidence and abstain rules above (an abstain rule still wins).
    Put the rationale in the auto-resolution record instead.
 4. **"Unacknowledged operator feedback"** that is only an old accept comment → answer
    `retry:`, telling the agent to ack it with `nano-ack: issuecomment-<id>`.
-5. **Unresolved review threads blocking merge** → for each thread: fix it with a test if
-   valid, or reply with the reason and resolve it.
-6. **Failing required checks** → reproduce, fix the root cause and push. If the check has
-   been pending / unsettled for a long time, retry once, then abstain.
+5. **Unresolved review threads blocking merge** → you are read-only: never edit, commit or
+   push yourself. Answer `fix:` naming each thread to address — fix it with a test if
+   valid, or reply with the reason and resolve it — so the owning repair agent does the work.
+6. **Failing required checks** → answer `fix:` with the failing check names and the
+   evidence, telling the repair agent to reproduce, fix the root cause and push. If the
+   check has been pending / unsettled for a long time, answer `retry:` once, then abstain.
 7. **"Not converged after N rounds"** → look at the latest verdict and threads:
    - 🔵 with nothing open → **abstain** (leave it to the operator). This question is not
      recognised by `assessmentHeadFromQuestion`, so the record worker cannot post a
