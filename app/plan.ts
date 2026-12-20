@@ -967,6 +967,25 @@ export interface StartPlanOptions {
   autoMerge?: boolean;
 }
 
+/** Canonicalise a seeded `probeTimeout` to a form FEEL `duration()` parses (PR #1739 review). FEEL
+ * accepts only day-time durations (`PnDTnHnMnS`) or pure year-month ones, so any calendar/week part
+ * (Y=365D, M=30D, W=7D) is folded into a single day count: `P1M5D` → `P35D`, `P1Y2M` → `P425D`,
+ * `P1M2DT6H` → `P32DT6H`. Anything not a valid ISO-8601 duration is rejected with a clear error, so
+ * only FEEL-parseable bounds reach plan-fanout.bpmn's preflight timers. */
+export function canonicalProbeTimeout(raw: string): string {
+  const v = raw.trim();
+  const m = /^P(?:(\d+)Y)?(?:(\d+)M)?(?:(\d+)W)?(?:(\d+)D)?(T(?:\d+H)?(?:\d+M)?(?:\d+(?:\.\d+)?S)?)?$/.exec(v);
+  if (!m || v === "P" || m[5] === "T" || /^PT?$/.test(v)) {
+    throw new Error(`probeTimeout must be an ISO-8601 duration (e.g. P2D, PT12H); got ${JSON.stringify(raw)}`);
+  }
+  const days = Number(m[1] ?? 0) * 365 + Number(m[2] ?? 0) * 30 + Number(m[3] ?? 0) * 7 + Number(m[4] ?? 0);
+  const time = m[5] ?? "";
+  if (days === 0 && !/[1-9]/.test(time)) {
+    throw new Error(`probeTimeout must be a positive duration; got ${JSON.stringify(raw)}`);
+  }
+  return days > 0 ? `P${days}D${time}` : `P${time}`;
+}
+
 /** Register a plan row (if new) and start the plan-fanout process. Idempotent on
  * planKey: a plan already in flight is not restarted. */
 export async function startPlan(
@@ -1161,7 +1180,7 @@ export async function startPlan(
     // bound version. Seeded `null` here so a ROOT (which never runs the preflight) still resolves
     // the variable in that FEEL expression instead of raising an incident.
     readinessProbes: probes,
-    probeTimeout: opts.probeTimeout ?? null,
+    probeTimeout: (opts.probeTimeout ?? "").trim() === "" ? null : canonicalProbeTimeout(opts.probeTimeout ?? ""),
     probePollEvery: opts.probePollEvery ?? null,
     // The preflight probe worker (`pr.readiness-probe`) requires a non-blank `gateKey` correlation
     // key (it publishes `readiness-ready` on it). The typed `ReadinessProbeIn` envelope projects it

@@ -105,3 +105,21 @@ test("the bound resolvedArtifacts version rides the implement cell's appendPromp
   assert(task, "implement-cell must own the implement-task");
   assertStringIncludes(task![0], "resolvedArtifacts", "the cell's implement-task appendPrompt consumes the bound pkg@version");
 });
+
+test("PR #1739 closer-look: mixed calendar/week probeTimeouts are canonicalised to FEEL-parseable day form", async () => {
+  const { canonicalProbeTimeout } = await import("./plan.ts");
+  assertEquals(canonicalProbeTimeout("P1M5D"), "P35D");
+  assertEquals(canonicalProbeTimeout("P1Y2M"), "P425D");
+  assertEquals(canonicalProbeTimeout("P1M2DT6H"), "P32DT6H");
+  assertEquals(canonicalProbeTimeout("P1M1W"), "P37D");
+  assertEquals(canonicalProbeTimeout(" PT30M "), "PT30M");
+  for (const bad of ["P", "PT", "P0D", "1D", "P1DT", "P1.5D", "garbage"]) {
+    let threw = false;
+    try {
+      canonicalProbeTimeout(bad);
+    } catch {
+      threw = true;
+    }
+    assert(threw, `expected ${bad} to be rejected`);
+  }
+});
