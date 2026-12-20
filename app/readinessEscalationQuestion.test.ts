@@ -254,3 +254,14 @@ test("readinessWaitLabel: an issue and an epic probe on one issue are distinguis
   assert.match(readinessWaitLabel([epic], "blocker", 2) ?? "", /o\/r#7 \(probe #2\)/);
   assert.doesNotMatch(readinessWaitLabel([epic]) ?? "", /probe #/);
 });
+
+test("readinessEscalationQuestion (issue #1603): the no-blockedOn fallback still explains acknowledge, its quiet re-check cap, and abandon", () => {
+  for (const label of [null, readinessWaitLabel(null), readinessWaitLabel([])]) {
+    const q = readinessEscalationQuestion(label, "feature-preflight");
+    assert.match(q, /timed out without confirming that the upstream is ready/);
+    assert.doesNotMatch(q, /ready \(/, "no blocker label parenthetical on the fallback");
+    assert.match(q, /Acknowledge = keep waiting/);
+    assert.ok(q.includes(READINESS_ACK_RECHECK_CAP), q);
+    assert.match(q, /Abandon = end the run/);
+  }
+});
