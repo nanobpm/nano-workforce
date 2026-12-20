@@ -24,7 +24,9 @@ function memData(seed: PullRequest): { data: DataLayer; row: () => PullRequest }
     async exec(sql: string, params: unknown[]) {
       if (!/^UPDATE "pull_requests" SET "fresh_head_run_head"/.test(sql)) throw new Error(`unexpected sql ${sql}`);
       const [marker, ts, key, owner] = params;
-      const r = rows.find((x) => x.pr_key === key && (x.process_key ?? null) === owner);
+      const r = /"fresh_head_run_head" IS NULL$/.test(sql)
+        ? rows.find((x) => x.pr_key === key && (x.fresh_head_run_head ?? null) === null)
+        : rows.find((x) => x.pr_key === key && (x.process_key ?? null) === owner);
       if (r) Object.assign(r, { fresh_head_run_head: marker, updated_at: ts });
       return { changed: r ? 1 : 0 };
     },
@@ -236,7 +238,20 @@ test("maybeEnsureFreshHeadRun: a confirmed close whose marker write failed is re
   assertEquals(isReopenCloseConfirmed(row().fresh_head_run_head), true);
 });
 
-test("maybeEnsureFreshHeadRun: a run replaced during an in-flight close never writes its marker onto the replacement — PR #1673 review", async () => {
+test("maybeEnsureFreshHeadRun: a run replaced during an in-flight close never overwrites the replacement's marker — PR #1673 review", async () => {
+  const seed = prRow({ process_key: "old" });
+  const { data, row } = memData(seed);
+  const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", REOPEN, "waiting", state(), seed, async (_r, _n, _a, _c, _v, onClosing, _o, onClosed) => {
+    await onClosing?.();
+    Object.assign(row(), { process_key: "new", fresh_head_run_head: "theirs" });
+    await onClosed?.();
+    return "closed";
+  });
+  assertEquals(ret, false);
+  assertEquals([row().process_key, row().fresh_head_run_head], ["new", "theirs"]);
+});
+
+test("maybeEnsureFreshHeadRun: a zero-row confirmed-close write is not persisted; the markerless replacement gets the close evidence — PR #1673 review", async () => {
   const seed = prRow({ process_key: "old" });
   const { data, row } = memData(seed);
   const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", REOPEN, "waiting", state(), seed, async (_r, _n, _a, _c, _v, onClosing, _o, onClosed) => {
@@ -247,7 +262,7 @@ test("maybeEnsureFreshHeadRun: a run replaced during an in-flight close never wr
     return "closed";
   });
   assertEquals(ret, false);
-  assertEquals([row().process_key, row().fresh_head_run_head], ["new", null]);
+  assertEquals([row().process_key, row().fresh_head_run_head], ["new", reopenClosedMarker("h1")]);
 });
 
 test("maybeEnsureFreshHeadRun: a run replaced BEFORE onClosing vetoes the close (no markerless close) — PR #1673 review", async () => {

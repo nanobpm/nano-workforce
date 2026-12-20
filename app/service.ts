@@ -4555,8 +4555,8 @@ export async function maybeEnsureFreshHeadRun(
     : undefined;
   const onClosed = reopenHeadNow
     ? async () => {
-        await writeOwnedMarker(reopenClosedMarker(reopenHeadNow));
-        closedPersisted = true;
+        // PR #1673 review: a zero-row write (the run lost ownership mid-close) is NOT persisted.
+        if ((await writeOwnedMarker(reopenClosedMarker(reopenHeadNow))) > 0) closedPersisted = true;
       }
     : undefined;
   const runReopen = async (): Promise<FreshHeadRunResult> => await ensure(repo, number, "reopen", undefined, undefined, onClosing, undefined, onClosed).catch((): FreshHeadRunResult => false);
@@ -4573,6 +4573,17 @@ export async function maybeEnsureFreshHeadRun(
     // still holds only the intent marker, which recovery treats as a possible human close (and drops).
     // Retry the confirmed-close persistence so the app's own close is never mistaken for a human one.
     for (let i = 0; onClosed && !closedPersisted && i < 3; i++) await onClosed().catch(() => undefined);
+    if (onClosed && !closedPersisted && reopenHeadNow) {
+      // PR #1673 review: a replacement took the row while our confirmed close was in flight. Grant the
+      // stale run no authority over the replacement's own marker, but never leave the app-closed PR
+      // markerless (recovery would abandon it as a human closure): record the operation-scoped
+      // confirmed-close evidence only where the replacement has no marker of its own.
+      const res = await data
+        .open()
+        .exec(`UPDATE "pull_requests" SET "fresh_head_run_head" = ?, "updated_at" = ? WHERE "pr_key" = ? AND "fresh_head_run_head" IS NULL`, [reopenClosedMarker(reopenHeadNow), now(), prKey])
+        .catch(() => undefined);
+      if ((res?.changed ?? 0) > 0) closedPersisted = true;
+    }
     if (onClosed && !closedPersisted) console.error(`[poller] ${verdict} -> nwf closed the PR but could not persist the confirmed-close marker -> ${prKey}`);
     console.warn(`[poller] ${verdict} -> fresh head run (reopen) closed the PR but could not reopen it; reopen pending -> ${prKey}`);
     return false;

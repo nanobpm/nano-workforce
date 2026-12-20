@@ -20,13 +20,13 @@ async function withFakeGh(
     "#!/bin/sh",
     'if [ "$1" = "--version" ]; then echo "gh version 2.60.0 (2026-01-01)"; exit 0; fi',
     `echo "$*" >> '${logFile}'`,
+    ...(fail.closeScript ? [fail.closeScript] : []),
     ...(fail.view ? ['if [ "$1" = "pr" ] && [ "$2" = "view" ]; then echo boom >&2; exit 1; fi'] : []),
     `if [ "$1" = "pr" ] && [ "$2" = "view" ]; then if grep -q -- '--undo' '${logFile}'; then echo '{"isDraft":${fail.draftAfterUndo ?? isDraft}}'; else echo '{"isDraft":${isDraft}}'; fi; exit 0; fi`,
     ...(fail.undo ? ['case "$*" in *--undo*) echo boom >&2; exit 1 ;; esac'] : []),
     ...(fail.undoNoop ? ['case "$*" in *--undo*) echo \'! Pull request acme/widgets#7 is already "in draft"\' >&2; exit 0 ;; esac'] : []),
     ...(fail.undoMsg ? [`case "$*" in *--undo*) echo '${fail.undoMsg}'; exit 0 ;; esac`] : []),
     ...(fail.readyFail ? ['case "$*" in *--undo*) ;; "pr ready"*) echo boom >&2; exit 1 ;; esac'] : []),
-    ...(fail.closeScript ? [fail.closeScript] : []),
     "exit 0",
   ].join("\n");
   writeFileSync(join(dir, "gh"), script);
@@ -263,3 +263,27 @@ for (const [name, closeScript] of [
     );
   });
 }
+
+test("ensureFreshHeadRun reopen: a gh-reported (non-killed) failure after GitHub applied the close is reconciled, confirmed and reopened — PR #1673 review", async () => {
+  await withFakeGh(
+    false,
+    async () => {
+      let confirmed = false;
+      let reopened = false;
+      const res = await ensureFreshHeadRun("acme/widgets", 7, "reopen", undefined, undefined, async () => {}, {
+        attempts: 1,
+        sleep: async () => {},
+        gh: async () => {
+          reopened = true;
+          return "";
+        },
+      }, async () => {
+        confirmed = true;
+      });
+      assertEquals([res, confirmed, reopened], [true, true, true]);
+    },
+    {
+      closeScript: `case "$*" in "pr close"*) echo 'read: connection reset by peer' >&2; exit 1 ;; "pr view 7 --repo acme/widgets --json state,closedAt") echo "{\\"state\\":\\"CLOSED\\",\\"closedAt\\":\\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\\"}"; exit 0 ;; esac`,
+    },
+  );
+});

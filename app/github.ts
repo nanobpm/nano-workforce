@@ -3679,8 +3679,8 @@ async function ensureFreshHeadRunUnfenced(
       const close = await runGhIncluding(["pr", "close", n, "--repo", repo], { site: "github.ensure-fresh-head-run", timeoutMs: FRESH_HEAD_RUN_TIMEOUT_MS });
       if (close.ok && isAlreadyClosedNoop(close.stderr, close.stdout)) return false;
       if (!close.ok) {
-        if (!close.timedOut) return false;
-        // Ambiguous (a timeout after GitHub may have applied it): reconcile with evidence of THIS close
+        // PR #1673 review: ANY failure (a gh-reported reset/timeout/5xx, not only a killed subprocess) may
+        // have landed after GitHub applied the close. Reconcile with evidence of THIS close
         // operation — CLOSED with a `closedAt` no earlier than the request (minus clock skew). A close
         // that predates the request is someone else's.
         if (!(await closedSince(n, repo, closeStarted - CLOSE_EVIDENCE_SKEW_MS))) return false;
