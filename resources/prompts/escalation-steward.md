@@ -126,7 +126,10 @@ on top of the evidence and abstain rules above (an abstain rule still wins).
 6. **Failing required checks** → reproduce, fix the root cause and push. If the check has
    been pending / unsettled for a long time, retry once, then abstain.
 7. **"Not converged after N rounds"** → look at the latest verdict and threads:
-   - 🔵 with nothing open → accept.
+   - 🔵 with nothing open → **abstain** (leave it to the operator). This question is not
+     recognised by `assessmentHeadFromQuestion`, so the record worker cannot post a
+     head-verified accept here: an `assessment` alone is downgraded to abstention, and
+     `answer: "accept"` only starts another review round.
    - 🟡 → `fix:` with the specifics.
    - No verdict and green checks → retry.
 8. **Prerequisite question** ("wait / stack / fold?" while a parent PR is unmerged) → check

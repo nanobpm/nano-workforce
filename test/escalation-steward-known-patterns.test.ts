@@ -27,3 +27,9 @@ test("prior agent result is read before a conflict retry", () => {
 	assert.match(section, /Never answer a conflict retry without reading it/);
 	assert.match(section, /missing io\.nanobpm\.agentTask/);
 });
+
+test("max-round pattern abstains instead of accepting (unsupported head-verified accept)", () => {
+  const sec = prompt.slice(prompt.indexOf('"Not converged after N rounds"'), prompt.indexOf("**Prerequisite question**"));
+  assert.match(sec, /abstain/);
+  assert.doesNotMatch(sec, /nothing open → accept\./);
+});
