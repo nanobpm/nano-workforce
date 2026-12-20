@@ -17,6 +17,7 @@
 import type { DataLayer } from "@nanobpm/urban";
 import type { Rest } from "./deliveryPrecheck.ts";
 import { restMergeView } from "./github.ts";
+import { UNREADABLE_GITHUB_RESPONSE } from "./githubTransient.ts";
 import { trackingTargetFor } from "./instanceTracking.ts";
 import { type DeliveryOwnerReaders, isLiveDeliveryOwner } from "./issueOwnership.ts";
 import { parseIssue } from "./issueParse.ts";
@@ -51,7 +52,7 @@ export interface DeliveredIssueCheck {
  *  on an unreadable response would skip the settlement for good. */
 export class DeliveredIssueUnreadableError extends Error {
   constructor(what: string) {
-    super(`delivered-issue check: unreadable GitHub response for ${what} (no transport or malformed body); retrying`);
+    super(`delivered-issue check: ${UNREADABLE_GITHUB_RESPONSE} for ${what} (no transport or malformed body); retrying`);
     this.name = "DeliveredIssueUnreadableError";
   }
 }
@@ -140,18 +141,26 @@ export function deliveredIssueCloseBody(prUrls: readonly string[], reason: strin
  *  classifier/operator step, so an issue someone closed meanwhile (e.g. as not planned) is left untouched —
  *  never re-closed as `completed` nor given misleading completion evidence. */
 export async function closeDeliveredIssue(rest: Rest, repo: string, n: number, prUrls: readonly string[], reason: string | null, by: "classifier" | "operator"): Promise<void> {
-  const issue = rec(await rest("GET", `repos/${repo}/issues/${n}`));
-  const state = str(issue?.state);
-  if (state === "closed") return;
-  if (state !== "open") throw new DeliveredIssueUnreadableError(`${repo}#${n}`);
+  if (!(await isIssueStillOpen(rest, repo, n))) return;
   const body = deliveredIssueCloseBody(prUrls, reason, by);
   await postOnce(rest, repo, n, body, body);
   const closed = await rest("PATCH", `repos/${repo}/issues/${n}`, { state: "closed", state_reason: "completed" });
   if (closed === null || closed === undefined) throw new DeliveredIssueUnreadableError(`closing ${repo}#${n}`);
 }
 
-/** Record the operator's remaining-scope answer on the issue (idempotent per answer text). */
+/** Re-read the issue right before a settle write/escalation: the open check ran before the (possibly
+ *  hours-long) classifier/operator step. Closed → false; an unreadable answer throws (retryable). */
+export async function isIssueStillOpen(rest: Rest, repo: string, n: number): Promise<boolean> {
+  const state = str(rec(await rest("GET", `repos/${repo}/issues/${n}`))?.state);
+  if (state === "closed") return false;
+  if (state !== "open") throw new DeliveredIssueUnreadableError(`${repo}#${n}`);
+  return true;
+}
+
+/** Record the operator's remaining-scope answer on the issue (idempotent per answer text). An issue closed
+ *  meanwhile gets no "stays open" note. */
 export async function noteRemainingScope(rest: Rest, repo: string, n: number, prUrls: readonly string[], note: string): Promise<void> {
+  if (!(await isIssueStillOpen(rest, repo, n))) return;
   const body = [
     DELIVERED_ISSUE_REMAINING_MARKER,
     `This issue stays open after its feature run delivered ${prUrls.join(", ") || "its PRs"}. Remaining scope, per the operator:`,

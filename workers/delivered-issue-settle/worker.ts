@@ -5,7 +5,7 @@
 // closes the issue with an evidence comment linking the PRs. Anything else records the escalation
 // question on the run and reports `issueSettled = false`, parking the run on the human task.
 import type { AppJobHandler } from "@nanobpm/urban";
-import { closeDeliveredIssue, DeliveredIssueUnreadableError, decideSettle, isRetiredSettle, issueOpenAfterDeliveryQuestion, markIssueSettleDone, noteRemainingScope, resolveSettleTarget, settleEscalationJobKey, settleRunStillOwns, splitDeliveredPrs } from "../../app/deliveredIssue.ts";
+import { closeDeliveredIssue, DeliveredIssueUnreadableError, decideSettle, isIssueStillOpen, isRetiredSettle, issueOpenAfterDeliveryQuestion, markIssueSettleDone, noteRemainingScope, resolveSettleTarget, settleEscalationJobKey, settleRunStillOwns, splitDeliveredPrs } from "../../app/deliveredIssue.ts";
 import type { Rest } from "../../app/deliveryPrecheck.ts";
 import { recordFeatureEscalation, withFeatureLaunchLock } from "../../app/feature.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
@@ -60,6 +60,9 @@ export async function runDeliveredIssueSettle(
 
 async function settleUnderLock(deps: SettleDeps, v: Parameters<typeof runDeliveredIssueSettle>[1], action: ReturnType<typeof decideSettle>): Promise<Out> {
   const prUrls = splitDeliveredPrs(v.deliveredPrs);
+  // An issue closed while classification / the operator's answer was pending is already settled: never
+  // escalate it as "still open" nor post a "stays open" note (#1527 review). `close` re-reads it itself.
+  if (action.kind !== "close" && !(await isIssueStillOpen(deps.rest, v.repo, v.issueNumber))) return { issueSettled: true };
   switch (action.kind) {
     case "close":
       await closeDeliveredIssue(deps.rest, v.repo, v.issueNumber, prUrls, action.by === "classifier" ? (v.issueDeliveryReason ?? null) : (v.issueOpenNote ?? null), action.by);

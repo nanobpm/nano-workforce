@@ -100,6 +100,9 @@ const NETWORK_RE =
 const SERVER_RE = /\bHTTP 5\d\d\b|\bgithub 5\d\d\b|\b(502 Bad Gateway|503 Service Unavailable|504 Gateway Time-?out|500 Internal Server Error)\b|server error/i;
 const NOT_FOUND_RE = /\bHTTP 404\b|\bgithub 404\b|Not Found|Could not resolve to a/i;
 const AUTH_RE = /\bHTTP 401\b|\bgithub 401\b|Bad credentials|requires authentication|Resource not accessible|\bHTTP 403\b|\bgithub 403\b|must have admin rights|SAML/i;
+/** The ONE phrase every "GitHub gave no readable answer" error carries (see app/deliveredIssue.ts). */
+export const UNREADABLE_GITHUB_RESPONSE = "unreadable GitHub response";
+const UNREADABLE_RE = /unreadable GitHub response/i;
 const MALFORMED_RE = /Unexpected token|JSON|unknown flag|unknown command/i;
 const RESET_RE = /(?:reset(?:s)?(?: at)?|retry after)\s*[:=]?\s*(\d{9,11})/i;
 
@@ -183,6 +186,9 @@ export function classifyGithubError(err: unknown): GithubFailure {
   // the transport's own try/catch) carries only its error NAME — recognise it as a timeout too.
   const nativeTimeout = err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError");
   if (structured?.timedOut || nativeTimeout || TIMEOUT_RE.test(detail) || /operation was aborted/i.test(detail)) return t("timeout");
+  // An unreadable GitHub response (no transport / a null or malformed body — `DeliveredIssueUnreadableError`)
+  // is a server-side blip, never a verdict: classifying it transient lets incident revival recover the job.
+  if (UNREADABLE_RE.test(detail)) return t("server");
   if ((status !== null && status >= 500 && status <= 599) || SERVER_RE.test(detail)) return t("server");
   if (NETWORK_RE.test(detail)) return t("network");
   if (status === 404 || NOT_FOUND_RE.test(detail)) return p("not-found");

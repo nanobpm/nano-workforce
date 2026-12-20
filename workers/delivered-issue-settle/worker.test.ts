@@ -30,7 +30,7 @@ test("settle: not judged complete → one escalation question on the run, issue 
   const questions: string[] = [];
   const out = await runDeliveredIssueSettle({ rest, recordQuestion: async (q) => void questions.push(q), stillOwns: async () => true }, { ...base, issueDeliveryComplete: false });
   assert.deepEqual(out, { issueSettled: false });
-  assert.deepEqual(calls, []);
+  assert.deepEqual(calls, ["GET repos/o/r/issues/7"]);
   assert.deepEqual(questions, ["Issue o/r#7 is still open after its run delivered PRs https://github.com/o/r/pull/9; close it or name the remaining scope."]);
 });
 
@@ -160,5 +160,30 @@ test("settle: an ownership-read failure propagates (retry) — never a human tas
       /database is locked/,
     );
   }
+  assert.deepEqual(questions, []);
+});
+
+test("#1527 review: an issue closed while classification/an operator answer was pending is never escalated or noted", async () => {
+  for (const v of [{ issueDeliveryComplete: false }, { issueOpenResolution: "remaining", issueOpenNote: "the docs page" }]) {
+    const calls: string[] = [];
+    const rest: Rest = async (method, path) => {
+      calls.push(`${method} ${path.split("?")[0]}`);
+      return method === "GET" && path === "repos/o/r/issues/7" ? { state: "closed" } : [];
+    };
+    const questions: string[] = [];
+    const out = await runDeliveredIssueSettle({ rest, recordQuestion: async (q) => void questions.push(q), stillOwns: async () => true }, { ...base, ...v });
+    assert.deepEqual(out, { issueSettled: true }, JSON.stringify(v));
+    assert.deepEqual(questions, [], JSON.stringify(v));
+    assert.ok(!calls.some((c) => !c.startsWith("GET")), JSON.stringify(v));
+  }
+});
+
+test("#1527 review: an unreadable issue re-read before escalating retries instead of escalating", async () => {
+  const questions: string[] = [];
+  const err = await runDeliveredIssueSettle({ rest: async () => null, recordQuestion: async (q) => void questions.push(q), stillOwns: async () => true }, { ...base, issueDeliveryComplete: false }).then(
+    () => null,
+    (e: unknown) => e,
+  );
+  assert.equal(isRetryableSettleError(err), true);
   assert.deepEqual(questions, []);
 });

@@ -296,3 +296,13 @@ test("#1511 review: retracting a false landing restores the run's issue-settle e
   assertEquals(row(raw, "SELECT COUNT(*) AS n FROM feature_issue_settle_retirements WHERE settle_key = 'k-settle'").n, 1);
   assertEquals(row(raw, "SELECT COUNT(*) AS n FROM feature_issue_settle_retirements WHERE settle_key = 'pre-1511'").n, 0);
 });
+
+test("#1527 review: retracting a false landing also releases THAT incarnation's pre-1511 sentinel", async () => {
+  const { data, raw } = freshData();
+  seedFalselyMerged(raw, "o/r#1511");
+  raw.prepare("UPDATE feature_runs SET process_key = 'p1' WHERE pr_key = ?").run("o/r#1511");
+  raw.prepare("INSERT INTO feature_issue_settles (feature_key, run_process_key, settle_key, created_at) VALUES (?, 'p1', 'pre-1511', 't')").run("o/r#1511-feature");
+  assertEquals(await retractFalseMerge(data, "o/r#1511", "heal", "abandoned"), true);
+  assertEquals(row(raw, "SELECT COUNT(*) AS n FROM feature_issue_settles WHERE feature_key = ?", "o/r#1511-feature").n, 0);
+  assertEquals(row(raw, "SELECT COUNT(*) AS n FROM feature_issue_settle_retirements WHERE settle_key = 'pre-1511'").n, 0);
+});
