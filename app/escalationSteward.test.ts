@@ -611,7 +611,7 @@ test("stewardRepoScope: a repository homepage subject URL supplies the scope; no
 // ── Steward tick diagnostics: filters, ordering/limit, retention ────────────────────────────────
 
 function tick(i: number, tasks: Array<{ userTaskKey: string; subjectKey: string }>) {
-  const lines = tasks.map((t) => ({ ...t, subjectType: "pr", outcome: "too_young" as const }));
+  const lines = tasks.map((t) => ({ ...t, subjectType: "pr", elementId: "converge-escalation", outcome: "too_young" as const }));
   return {
     tickKey: `tick-${i}`,
     at: new Date(Date.UTC(2026, 0, 1, 0, 0, i)).toISOString(),
