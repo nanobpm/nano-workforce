@@ -132,3 +132,26 @@ test("ensure-base-branch worker: retries a simulated GitHub i/o timeout (#1628)"
   assertEquals((out as { baseBranchResult: string }).baseBranchResult, "exists");
   assertEquals(calls.n, 2);
 });
+
+test("ensureBaseBranch: a POST that lands but loses its response retries into 422 → exists (#1628)", async () => {
+  const { ensureBaseBranch } = await import("../../app/github.ts");
+  const state: FakeRepo = { repo: "o/w-lost", defaultBranch: "main", branches: new Map([["main", "shaMain"]]), creates: [] };
+  const inner = githubFetch(state);
+  let posts = 0;
+  const f = async (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const isPost = (init?.method ?? "GET").toUpperCase() === "POST";
+    if (!isPost) return inner(url, init);
+    posts++;
+    const res = await inner(url, init); // the create lands server-side…
+    if (posts === 1) throw new TypeError("fetch failed", { cause: new Error("read ECONNRESET") }); // …but the response is lost
+    return res;
+  };
+  const out = await withGithub(state, async () => {
+    globalThis.fetch = f as typeof fetch;
+    return ensureBaseBranch(state.repo, "epic/lost", "tok", { sleep: () => Promise.resolve() });
+  });
+  assertEquals(out, "exists");
+  assertEquals(posts, 2);
+  assertEquals(state.creates.length, 1);
+  assertEquals(state.branches.get("epic/lost"), "shaMain");
+});
