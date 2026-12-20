@@ -1,9 +1,11 @@
 // Issue #1358: the steward's closer-look policy — abstain categories, the round cap's default accept,
 // the loop guard, the agent-attributed accept comment, and which acceptances the gates count.
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { assertEquals } from "#test-assert";
+import { assert, assertEquals } from "#test-assert";
 import {
   closerLookAbstainCategory,
+  DEFAULT_CLOSER_LOOK_MAX_ROUNDS,
   closerLookMaxRounds,
   decideCloserLook,
   isStewardAcceptanceComment,
@@ -281,4 +283,24 @@ test("closerLookAbstainCategory: shares the canonical auto-accept security scree
   ]) {
     assertEquals(closerLookAbstainCategory([f]), "security", f);
   }
+});
+
+// Issue #1422: the steward guidance and the ADR state the SAME round limits the policy enforces.
+test("guidance: the prompt and ADR round limits match decideCloserLook's boundaries (#1422)", () => {
+  const root = new URL("..", import.meta.url);
+  const prompt = readFileSync(new URL("resources/prompts/escalation-steward.md", root), "utf8");
+  const adr = readFileSync(new URL("docs/adr/0007-steward-assessed-closer-look-gates.md", root), "utf8");
+  for (const doc of [prompt, adr]) {
+    assert(doc.includes(`default ${DEFAULT_CLOSER_LOOK_MAX_ROUNDS}`), "documents the default cap");
+    assert(doc.includes("maxRounds + 1"), "documents the cap round as maxRounds + 1");
+  }
+  const max = DEFAULT_CLOSER_LOOK_MAX_ROUNDS;
+  const base = { head: "abc1234", question: null, assessment: { action: "accept" as const, reason: "nit", followUps: ["o/r#9"] } };
+  // round = priorRounds + 1: rounds 1..max assess normally, round max+1 is the cap default, later trips the guard.
+  const normal = decideCloserLook({ ...base, priorRounds: max - 1, maxRounds: max });
+  assert(normal.kind === "accept" && !normal.capDefault);
+  const cap = decideCloserLook({ ...base, priorRounds: max, maxRounds: max });
+  assert(cap.kind === "accept" && cap.capDefault);
+  const guard = decideCloserLook({ ...base, priorRounds: max + 1, maxRounds: max });
+  assert(guard.kind === "abstain" && guard.reason.includes("loop guard"));
 });
