@@ -706,12 +706,20 @@ export async function settleEndedRunningRun(
   const active = await activeElementIdsOf(engine, processKey, state);
   if (active.length > 0) {
     const mismatch = deriveDeliveryPhase(state, [], {}, active);
-    await data
+    const persisted = await data
       .open()
       .exec(
         `UPDATE "delivery_graph_runs" SET "status" = ?, "phase" = ?, "phase_node_id" = NULL, "engine_mismatch" = ?, "updated_at" = ? WHERE "run_key" = ? AND "status" = ? AND "process_key" = ?`,
         [mismatch.status, mismatch.phase, mismatch.engine_mismatch, now(), run.run_key, "running", processKey],
       );
+    // The CAS lost (PR #1500 review): a concurrent writer (e.g. the poller) moved the row off the
+    // observed snapshot — possibly to `done`/`abandoned` — AFTER dispatch's terminal-row check ran.
+    // Returning `null` would let dispatch re-read that terminal row and launch a replacement next to the
+    // still-active elements, so fail closed: throw, keeping dispatch on its conservative running
+    // short-circuit (its catch never re-reads the row).
+    if (persisted.changed !== 1) {
+      throw new Error(`delivery-graph run ${run.run_key}: instance ${processKey} still has active elements (${active.join(", ")}) but the running row changed concurrently`);
+    }
     return null;
   }
   // Release the ended run's repo locks BEFORE settling (PR #1363 review) — the same confirmed release the

@@ -848,3 +848,16 @@ test("#1494 settleEndedRunningRun: does not settle a COMPLETED instance that sti
     assertEquals((await runs.get("rk"))?.engine_mismatch, "COMPLETED: n3-probe");
   });
 });
+
+test("#1494 settleEndedRunningRun: throws (fail closed) when the mismatch CAS loses to a concurrent settle while elements are still active", async () => {
+  await withData(async (data) => {
+    const runs = deliveryGraphRuns(data);
+    // The row was already settled `done` by a racing poller after the caller read it as running.
+    await runs.insert({ ...claimRow("done"), process_key: "PI-9" });
+    const engine = {
+      searchElementInstances: async () => [{ elementInstanceKey: "e1", processInstanceKey: "PI-9", elementId: "n3-probe", state: "ACTIVE" as const }],
+      searchProcessInstances: async () => [{ processInstanceKey: "PI-9", state: "COMPLETED" as const }],
+    };
+    await assertRejects(() => settleEndedRunningRun(data, engine as never, { run_key: "rk", status: "running", process_key: "PI-9" }), Error, "still has active elements");
+  });
+});
