@@ -43,10 +43,10 @@ export function repositoryAutoResolveDefaults(env: Record<string, string | undef
   return out;
 }
 
-/** `owner/repo` (lower-case) from a slug or a GitHub repository URL (`https://github.com/o/r(.git)`); null otherwise. */
+/** `owner/repo` (lower-case) from a slug or a GitHub repository URL (`https://github.com/o/r(.git)(/)`); null otherwise. */
 export function normaliseRepo(repo: string | null | undefined): string | null {
   if (typeof repo !== "string") return null;
-  const slug = repo.trim().replace(/^https:\/\/(www\.)?github\.com\//i, "").replace(/\.git$/i, "").replace(/\/$/, "");
+  const slug = repo.trim().replace(/^https:\/\/(www\.)?github\.com\//i, "").replace(/\/+$/, "").replace(/\.git$/i, "");
   return /^[\w.-]+\/[\w.-]+$/.test(slug) ? slug.toLowerCase() : null;
 }
 

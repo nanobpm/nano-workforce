@@ -62,6 +62,8 @@ test("resolveAutoResolveEscalations: repository default applies per repo; explic
   assertEquals(resolveAutoResolveEscalations(undefined, env, "acme/one"), { value: true, source: "default" });
   assertEquals(resolveAutoResolveEscalations(undefined, env, "ACME/ONE"), { value: true, source: "default" });
   assertEquals(resolveAutoResolveEscalations(undefined, env, "https://github.com/acme/one.git"), { value: true, source: "default" });
+  assertEquals(resolveAutoResolveEscalations(undefined, env, "https://github.com/acme/one.git/"), { value: true, source: "default" });
+  assertEquals(resolveAutoResolveEscalations(undefined, env, "https://github.com/acme/one/"), { value: true, source: "default" });
   assertEquals(resolveAutoResolveEscalations(undefined, env, "acme/two"), { value: false, source: "default" });
   assertEquals(resolveAutoResolveEscalations(undefined, env, "acme/other"), { value: false, source: "default" });
   assertEquals(resolveAutoResolveEscalations(false, env, "acme/one"), { value: false, source: "explicit" });
