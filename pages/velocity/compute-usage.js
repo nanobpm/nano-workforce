@@ -161,7 +161,9 @@ function hourLabel(t, since) {
  * Summary (+ breakdown, + optional deliveries) → the Compute Usage section HTML. Pure.
  * @param {any} s getComputeSummary body
  * @param {any} [b] getComputeBreakdown body
- * @param {{ width?: number, deliveries?: any, sort?: {key: string, dir: string}, by?: string, rowHref?: (dim: string, key: string) => string | null }} [opts]
+ * The hourly disclosure carries NO rows while closed (a 90-day range is ~2k rows): pass
+ * `opts.tableOpen` to render it open and populated (same lifecycle as ./capacity.js).
+ * @param {{ width?: number, deliveries?: any, sort?: {key: string, dir: string}, by?: string, tableOpen?: boolean, rowHref?: (dim: string, key: string) => string | null }} [opts]
  */
 export function renderComputeUsage(s, b, opts = {}) {
   const since = s?.since ?? "24h";
@@ -192,9 +194,10 @@ export function renderComputeUsage(s, b, opts = {}) {
     [{ name: "CPU hours", values: cpuH, title: (i, v) => `${axis.times[i]}: ${v} CPU h · ${axis.rows[i]?.measured ?? 0} of ${axis.rows[i]?.commands ?? 0} measured` }],
     { label: "Measured CPU hours per hour", width: opts.width, height: 220, points: axis.times.length <= 48 },
   )}</section>`;
-  const table = `<details class="velocity-table"><summary>Hourly expenditure</summary><table><caption>Measured CPU per hour</caption><thead><tr><th scope="col">Hour (UTC)</th><th scope="col">Commands</th><th scope="col">Measured</th><th scope="col">CPU</th><th scope="col">Max command RSS</th></tr></thead><tbody>${series
+  const tableHtml = !opts.tableOpen ? "" : `<table><caption>Measured CPU per hour</caption><thead><tr><th scope="col">Hour (UTC)</th><th scope="col">Commands</th><th scope="col">Measured</th><th scope="col">CPU</th><th scope="col">Max command RSS</th></tr></thead><tbody>${series
     .map((p) => `<tr><th scope="row">${esc(String(p.t).slice(0, 13).replace("T", " "))}:00</th><td>${esc(p.commands)}</td><td>${esc(p.measured)}</td><td>${esc(p.commands ? secondsText(p.cpuSeconds) : "—")}</td><td>${esc(p.commands ? bytesText(p.maxRssBytes) : "—")}</td></tr>`)
-    .join("")}</tbody></table></details>`;
+    .join("")}</tbody></table>`;
+  const table = `<details class="velocity-table"${opts.tableOpen ? " open" : ""}><summary>Hourly expenditure</summary>${tableHtml}</details>`;
   return `<div class="velocity capacity compute-usage">${filters}${tiles}${notes}${chart}${table}${breakdown}</div>`;
 }
 
@@ -211,7 +214,12 @@ export function mountComputeUsage(host, opts = {}) {
   let last;
   let seq = 0;
   let lastData = null;
-  const draw = (width) => (lastData ? renderComputeUsage(lastData.s, lastData.b, { width, deliveries: lastData.d, sort, by: sel.by, rowHref: opts.rowHref }) : null);
+  let tableOpen = false;
+  let lastWidth;
+  const draw = (width) => {
+    lastWidth = width;
+    return lastData ? renderComputeUsage(lastData.s, lastData.b, { width, deliveries: lastData.d, sort, by: sel.by, tableOpen, rowHref: opts.rowHref }) : null;
+  };
   function render(html) {
     if (disposed || html === null || html === last) return;
     last = html;
@@ -221,11 +229,15 @@ export function mountComputeUsage(host, opts = {}) {
     const sortKey = inside ? active.dataset?.sort : undefined;
     // The disclosure's <summary> has no data-* hook, so recognise it structurally.
     const summaryFocused = !!inside && String(active.tagName ?? "").toUpperCase() === "SUMMARY";
-    const wasOpen = !!host.querySelector?.(".velocity-table")?.open;
+    // A focused breakdown drill-down link (opts.rowHref): remember its row identity.
+    const row = inside && String(active.tagName ?? "").toUpperCase() === "A" ? active.closest?.("[data-compute-row]") : null;
+    const rowId = row ? { dimension: row.dataset?.dimension, key: row.dataset?.key } : null;
     host.innerHTML = html;
-    if (wasOpen) {
-      const d = host.querySelector?.(".velocity-table");
-      if (d) d.open = true;
+    if (rowId) {
+      const rows = [...(host.querySelectorAll?.("[data-compute-row]") ?? [])];
+      const match = rows.find((r) => r.dataset?.dimension === rowId.dimension && r.dataset?.key === rowId.key);
+      // The row vanished (range/dimension changed): fall back to the range selector, never <body>.
+      (match?.querySelector?.("a") ?? host.querySelector?.('[data-filter="range"]'))?.focus?.();
     }
     if (filter) host.querySelector?.(`[data-filter="${filter}"]`)?.focus?.();
     if (sortKey) host.querySelector?.(`[data-sort="${sortKey}"]`)?.focus?.();
@@ -278,8 +290,17 @@ export function mountComputeUsage(host, opts = {}) {
     sort = { key: k, dir: sort.key === k && sort.dir === "desc" ? "asc" : "desc" };
     render(draw(chartWidthFor(host)));
   }
+  // `toggle` does not bubble: listen in the capture phase. Populate the hourly table only when open.
+  function onToggle(ev) {
+    const d = ev?.target;
+    if (!d?.classList?.contains?.("velocity-table")) return;
+    if (!!d.open === tableOpen) return;
+    tableOpen = !!d.open;
+    render(draw(lastWidth ?? chartWidthFor(host)));
+  }
   host.addEventListener?.("change", onChange);
   host.addEventListener?.("click", onClick);
+  host.addEventListener?.("toggle", onToggle, true);
   const unobserve = observeChartWidth(host, (width) => render(draw(width)));
   loop();
   return () => {
@@ -287,6 +308,7 @@ export function mountComputeUsage(host, opts = {}) {
     clearTimeout(timer);
     host.removeEventListener?.("change", onChange);
     host.removeEventListener?.("click", onClick);
+    host.removeEventListener?.("toggle", onToggle, true);
     unobserve();
   };
 }

@@ -92,7 +92,7 @@ test("the section reuses the shared chart module and reads the canonical module-
 });
 
 test("representative: CPU hours, P95 per-command RSS, coverage, freshness, hourly expenditure", () => {
-  const html = renderComputeUsage(summary(), breakdown());
+  const html = renderComputeUsage(summary(), breakdown(), { tableOpen: true });
   assert(html.includes("2.00 h"), "CPU hours from canonical cpuSeconds");
   assert(html.includes("P95 command RSS (per command, not host)") && html.includes("512.0 MiB"));
   assert(html.includes("Measurement coverage 75%: 3 of 4 command(s) measured (unmeasured: 1 absent)"));
@@ -212,6 +212,67 @@ test("mount: restores focus to the Hourly expenditure summary, falling back to t
     await new Promise((r) => setTimeout(r, 3));
     assert(focused.includes("summary"), `summary focus not restored: ${focused}`);
     empty = true;
+    await new Promise((r) => setTimeout(r, 20));
+    assert(focused.at(-1) === "range", `expected range fallback: ${focused}`);
+  } finally {
+    stop();
+  }
+});
+
+test("render: the closed hourly disclosure carries no rows; open populates it", () => {
+  const closed = renderComputeUsage(summary(), breakdown());
+  assert(closed.includes("<summary>Hourly expenditure</summary></details>"), "closed disclosure must be empty");
+  const open = renderComputeUsage(summary(), breakdown(), { tableOpen: true });
+  assert(open.includes('<details class="velocity-table" open><summary>Hourly expenditure</summary><table>'));
+});
+
+test("mount: toggling the hourly disclosure open populates it, closing empties it", async () => {
+  const fetchFn = async (url: string) => {
+    const body = url.includes("/breakdown") ? breakdown() : url.includes("/deliveries") ? {} : summary();
+    return { ok: true, status: 200, json: async () => body };
+  };
+  const listeners: Record<string, (ev: unknown) => void> = {};
+  const host = { innerHTML: "", clientWidth: 900, addEventListener: (k: string, f: (ev: unknown) => void) => { listeners[k] = f; }, removeEventListener() {}, querySelector: () => null, contains: () => false, ownerDocument: undefined };
+  const stop = mountComputeUsage(host, { fetch: fetchFn, pollMs: 1000, dataUrl: "http://localhost/app/api/compute" });
+  try {
+    await new Promise((r) => setTimeout(r, 3));
+    assert(!host.innerHTML.includes("Measured CPU per hour"));
+    listeners.toggle?.({ target: { open: true, classList: { contains: (c: string) => c === "velocity-table" } } });
+    assert(host.innerHTML.includes("Measured CPU per hour"));
+    listeners.toggle?.({ target: { open: false, classList: { contains: (c: string) => c === "velocity-table" } } });
+    assert(!host.innerHTML.includes("Measured CPU per hour"));
+  } finally {
+    stop();
+  }
+});
+
+test("mount: restores focus to a breakdown drill-down link, falling back to the range selector", async () => {
+  let gone = false;
+  const fetchFn = async (url: string) => {
+    const b = breakdown();
+    const body = url.includes("/breakdown") ? (gone ? { ...b, groups: [] } : b) : url.includes("/deliveries") ? {} : summary();
+    return { ok: true, status: 200, json: async () => body };
+  };
+  const focused: string[] = [];
+  const key = breakdown().groups[0]?.key ?? "";
+  const row = { dataset: { dimension: "command", key } };
+  const link = { tagName: "A", dataset: {}, closest: () => row };
+  const host = {
+    innerHTML: "",
+    clientWidth: 900,
+    addEventListener() {},
+    removeEventListener() {},
+    contains: (el: unknown) => el === link,
+    ownerDocument: { activeElement: link as unknown },
+    querySelectorAll: (sel: string) =>
+      sel === "[data-compute-row]" && host.innerHTML.includes(`data-key="${key}"`) ? [{ dataset: { dimension: "command", key }, querySelector: () => ({ focus: () => focused.push("link") }) }] : [],
+    querySelector: (sel: string) => (sel === '[data-filter="range"]' ? { focus: () => focused.push("range") } : null),
+  };
+  const stop = mountComputeUsage(host, { fetch: fetchFn, pollMs: 5, dataUrl: "http://localhost/app/api/compute", rowHref: (d: string, k: string) => `/x/${d}/${k}` });
+  try {
+    await new Promise((r) => setTimeout(r, 3));
+    assert(focused.includes("link"), `link focus not restored: ${focused}`);
+    gone = true;
     await new Promise((r) => setTimeout(r, 20));
     assert(focused.at(-1) === "range", `expected range fallback: ${focused}`);
   } finally {
