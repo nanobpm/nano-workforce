@@ -305,7 +305,7 @@ resolved/abstained), `claimed` (a live steward run holds it), `too_young` (under
 will abstain), `readiness_auto_ack` (handled by the readiness auto-acknowledge),
 `eligible_not_processed` (eligible but not claimed this tick) or `processed`, plus per-tick totals.
 An overlap no-op tick is recorded with `skippedOverlap: true`. Read them with `listStewardEligibility`
-(`GET __BASE__/auto-resolutions/eligibility?subject=owner/repo#123` or `?userTaskKey=…`); identifiers
+(`GET __BASE__/auto-resolutions/eligibility?subject=owner/repo%23123` or `?userTaskKey=…`); identifiers
 only, never the question text.
 
 **Opting in a live run.** Re-submitting with an explicit `autoResolveEscalations: true` switches it on
