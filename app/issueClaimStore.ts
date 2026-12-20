@@ -125,12 +125,43 @@ export interface IssueClaimReconcileDeps {
   io: ClaimIo;
   liveness(runKey: string): Promise<RunLiveness>;
   issueState(repo: string, issueNumber: number): Promise<"open" | "closed" | null>;
+  /** Bounds a pass's GitHub work (issue #1696); defaults to {@link DEFAULT_CLAIM_PASS_LIMITS}. */
+  limits?: Partial<ClaimPassLimits>;
+  /** Per-row backoff after a failed issue read/release; shared across passes (issue #1696). */
+  backoff?: ClaimBackoff;
+  now?: () => number;
 }
+
+/** Per-pass bounds so a GitHub outage cannot stretch the self-scheduling poll pass (issue #1696). */
+export interface ClaimPassLimits {
+  /** Max rows that may touch GitHub in one pass; the rest wait for the next pass. */
+  maxRows: number;
+  /** Wall-clock budget for one pass; rows past it wait for the next pass. */
+  budgetMs: number;
+  /** Consecutive GitHub failures after which the pass stops early (likely outage). */
+  outageAfter: number;
+  /** First backoff after a failure; doubles per consecutive failure up to `maxBackoffMs`. */
+  baseBackoffMs: number;
+  maxBackoffMs: number;
+}
+
+export const DEFAULT_CLAIM_PASS_LIMITS: ClaimPassLimits = {
+  maxRows: 20,
+  budgetMs: 60_000,
+  outageAfter: 3,
+  baseBackoffMs: 60_000,
+  maxBackoffMs: 30 * 60_000,
+};
+
+/** Row key → backoff state. In-memory: a restart only forgets backoff, never a release decision. */
+export type ClaimBackoff = Map<string, { failures: number; until: number }>;
 
 export interface IssueClaimReconcileResult {
   released: { repo: string; issueNumber: number; runKey: string }[];
   retained: { repo: string; issueNumber: number; runKey: string }[];
   pending: { repo: string; issueNumber: number; runKey: string }[];
+  /** Rows left for a later pass: backing off, over the row/time budget, or after an early outage stop. */
+  deferred: number;
 }
 
 /** One idempotent pass. A `release_pending` row is retried whatever its run's state (its release already
@@ -138,17 +169,45 @@ export interface IssueClaimReconcileResult {
  *  issue retains the assignment, an open one is released. An unreadable issue state is left for the next
  *  pass — never a guessed release. */
 export async function reconcileIssueClaims(deps: IssueClaimReconcileDeps): Promise<IssueClaimReconcileResult> {
-  const out: IssueClaimReconcileResult = { released: [], retained: [], pending: [] };
+  const out: IssueClaimReconcileResult = { released: [], retained: [], pending: [], deferred: 0 };
+  const lim = { ...DEFAULT_CLAIM_PASS_LIMITS, ...deps.limits };
+  const now = deps.now ?? Date.now;
+  const backoff = deps.backoff ?? new Map();
+  const start = now();
+  let touched = 0;
+  let consecutiveFailures = 0;
+  let stop = false;
+  const fail = (key: string) => {
+    const prev = backoff.get(key)?.failures ?? 0;
+    const delay = Math.min(lim.maxBackoffMs, lim.baseBackoffMs * 2 ** prev);
+    backoff.set(key, { failures: prev + 1, until: now() + delay });
+    consecutiveFailures += 1;
+    if (consecutiveFailures >= lim.outageAfter) stop = true;
+  };
+  const ok = (key: string) => {
+    backoff.delete(key);
+    consecutiveFailures = 0;
+  };
   for (const row of await deps.claims()) {
+    const key = `${row.run_key}|${row.repo}|${Number(row.issue_number)}`;
+    if (stop || touched >= lim.maxRows || now() - start >= lim.budgetMs || (backoff.get(key)?.until ?? 0) > now()) {
+      out.deferred += 1;
+      continue;
+    }
     // A replacement run reuses the run key under a new instance (PR #1669 review): the row is still the
     // snapshotted one only if its acquiring instance is unchanged too.
     const sameInstance = async () => (await deps.ledger.instance(row.run_key, row.repo, Number(row.issue_number))) === (row.instance_key ?? null);
     const id = { repo: row.repo, issueNumber: Number(row.issue_number), runKey: row.run_key };
     if (row.state !== "release_pending") {
       if ((await deps.liveness(row.run_key)) !== "ended") continue;
+      touched += 1;
       const st = await deps.issueState(id.repo, id.issueNumber);
-      if (st === null) continue;
+      if (st === null) {
+        fail(key);
+        continue;
+      }
       if (st === "closed") {
+        ok(key);
         const kept = await withClaimLock(id.repo, id.issueNumber, async () => {
           if ((await deps.ledger.state(id.runKey, id.repo, id.issueNumber)) !== row.state) return false;
           if ((await deps.liveness(row.run_key)) !== "ended") return false;
@@ -159,7 +218,7 @@ export async function reconcileIssueClaims(deps: IssueClaimReconcileDeps): Promi
         if (kept) out.retained.push(id);
         continue;
       }
-    }
+    } else touched += 1;
     const ref = { ledger: deps.ledger, runKey: id.runKey };
     // Re-validate under the claim lock (PR #1669 review): while this pass awaited GitHub, the same run key
     // may have been restarted and re-acquired the row. Release only if the row is still in the snapshotted
@@ -170,18 +229,27 @@ export async function reconcileIssueClaims(deps: IssueClaimReconcileDeps): Promi
       stale = now !== row.state || !(await sameInstance()) || (row.state !== "release_pending" && (await deps.liveness(row.run_key)) !== "ended");
       return !stale;
     };
-    if (await releaseIssueClaim(deps.io, id.repo, id.issueNumber, true, ref, guard)) out.released.push(id);
-    else if (!stale) out.pending.push(id);
+    if (await releaseIssueClaim(deps.io, id.repo, id.issueNumber, true, ref, guard)) {
+      ok(key);
+      out.released.push(id);
+    } else if (!stale) {
+      fail(key);
+      out.pending.push(id);
+    }
   }
   return out;
 }
 
+/** Backoff shared by every poller pass in this process (issue #1696). */
+const pollerClaimBackoff: ClaimBackoff = new Map();
+
 /** The poller pass: best-effort, logs and never throws. */
 export async function pollIssueClaims(data: DataLayer, deps: Pick<IssueClaimReconcileDeps, "io" | "liveness" | "issueState">): Promise<void> {
   try {
-    const r = await reconcileIssueClaims({ claims: () => owningIssueClaims(data), ledger: dbClaimLedger(data), ...deps });
+    const r = await reconcileIssueClaims({ claims: () => owningIssueClaims(data), ledger: dbClaimLedger(data), backoff: pollerClaimBackoff, ...deps });
     for (const x of r.released) console.log(`[poller] issue-claim ${x.repo}#${x.issueNumber} ${x.runKey}: run ended -> claim released (#1349)`);
     for (const x of r.pending) console.warn(`[poller] issue-claim ${x.repo}#${x.issueNumber} ${x.runKey}: release not confirmed, will retry (#1349)`);
+    if (r.deferred > 0) console.warn(`[poller] issue-claim reconcile: ${r.deferred} claim(s) deferred to a later pass (backoff/budget, #1696)`);
   } catch (err) {
     console.error(`[poller] issue-claim reconcile: ${err instanceof Error ? err.message : String(err)}`);
   }

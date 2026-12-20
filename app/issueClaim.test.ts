@@ -373,7 +373,7 @@ test("reconcileIssueClaims: a stale snapshot never releases a replacement run's 
     return "open" as const;
   };
   const r = await reconcileIssueClaims({ claims: async () => snapshot, ledger, io, liveness, issueState });
-  assert.deepEqual(r, { released: [], retained: [], pending: [] });
+  assert.deepEqual(r, { released: [], retained: [], pending: [], deferred: 0 });
   assert.deepEqual(io.calls, []);
   assert.equal(ledger.rows.get("f1|o/r|1"), "held");
   assert.equal(ledger.rows.get("f2|o/r|2"), "held");
@@ -395,7 +395,7 @@ test("reconcileIssueClaims: a replacement instance that re-acquired the run key 
     return (n === 1 ? "open" : "closed") as "open" | "closed";
   };
   const r = await reconcileIssueClaims({ claims: async () => snapshot, ledger, io, liveness: async () => "ended" as RunLiveness, issueState });
-  assert.deepEqual(r, { released: [], retained: [], pending: [] });
+  assert.deepEqual(r, { released: [], retained: [], pending: [], deferred: 0 });
   assert.deepEqual(io.calls, []);
   assert.equal(ledger.rows.get("f1|o/r|1"), "held");
   assert.equal(ledger.rows.get("f2|o/r|2"), "held");
@@ -681,4 +681,39 @@ test("claim ledger: the claiming login is persisted and only that login is relea
   assert.equal(r.outcome, "unknown");
   assert.deepEqual(io3.calls, []);
   assert.equal(ledger.rows.get("f2|o/r|2"), "held");
+});
+
+test("reconcileIssueClaims: bounds per-pass work, backs off unreadable rows, stops early on an outage (#1696)", async () => {
+  const ledger = memLedger();
+  for (let n = 1; n <= 6; n++) await ledger.mark(`r${n}`, "o/r", n, "held");
+  const claims = async () =>
+    [...ledger.rows].filter(([, s]) => s === "held").map(([key, state]) => {
+      const [run_key, repo, n] = key.split("|");
+      return { run_key, repo, issue_number: Number(n), state };
+    });
+  const liveness = async () => "ended" as RunLiveness;
+  let reads = 0;
+  let t = 0;
+  const now = () => t;
+  const backoff = new Map();
+  const limits = { maxRows: 4, outageAfter: 2, baseBackoffMs: 1000, maxBackoffMs: 4000, budgetMs: 1e9 };
+  // Outage: two consecutive unreadable states stop the pass early; the rest are deferred.
+  const down = async () => {
+    reads++;
+    return null;
+  };
+  const r1 = await reconcileIssueClaims({ claims, ledger, io: fakeIo([]), liveness, issueState: down, limits, backoff, now });
+  assert.equal(reads, 2);
+  assert.equal(r1.deferred, 4);
+  // Backed-off rows are skipped; the row cap bounds the rest.
+  reads = 0;
+  const r2 = await reconcileIssueClaims({ claims, ledger, io: fakeIo([]), liveness, issueState: async () => (reads++, "closed"), limits, backoff, now });
+  assert.equal(reads, 4);
+  assert.equal(r2.retained.length, 4);
+  assert.equal(r2.deferred, 2);
+  // After the backoff elapses the failed rows are retried.
+  t = 1000;
+  const r3 = await reconcileIssueClaims({ claims, ledger, io: fakeIo([]), liveness, issueState: async () => "closed", limits, backoff, now });
+  assert.equal(r3.retained.length, 2);
+  assert.equal(backoff.size, 0);
 });
