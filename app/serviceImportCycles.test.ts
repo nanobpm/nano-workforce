@@ -107,7 +107,26 @@ function cycles(graph: ReadonlyMap<string, ReadonlySet<string>>): string[][] {
  *  fails closed: any callback argument evaluated at module level counts as eagerly invoked. */
 function immediatelyInvoked(n: ts.Node): boolean {
   let cur: ts.Node = n;
-  while (ts.isParenthesizedExpression(cur.parent)) cur = cur.parent;
+  // Erased TS wrappers (`as`, `satisfies`, `!`, `<T>x`) and parens are transparent at runtime.
+  while (
+    ts.isParenthesizedExpression(cur.parent) ||
+    ts.isAsExpression(cur.parent) ||
+    ts.isSatisfiesExpression(cur.parent) ||
+    ts.isNonNullExpression(cur.parent) ||
+    ts.isTypeAssertionExpression(cur.parent)
+  ) {
+    cur = cur.parent;
+  }
+  // `(() => B).call(null)` / `.apply(...)` invoke the function immediately.
+  if (
+    ts.isPropertyAccessExpression(cur.parent) &&
+    cur.parent.expression === cur &&
+    (cur.parent.name.text === "call" || cur.parent.name.text === "apply") &&
+    ts.isCallExpression(cur.parent.parent) &&
+    cur.parent.parent.expression === cur.parent
+  ) {
+    return true;
+  }
   const p = cur.parent;
   if (!(ts.isCallExpression(p) || ts.isNewExpression(p))) return false;
   return p.expression === cur || (p.arguments ?? []).some((a) => a === cur);
@@ -160,18 +179,48 @@ function topLevelReads(file: string, src: string, names: ReadonlySet<string>): s
     }
   }
   const hits: string[] = [];
+  // A class expression constructed on the spot (`new (class { x = B })()`) runs its constructor
+  // and instance field initialisers during module evaluation.
+  const constructedNow = (cls: ts.Node): boolean => ts.isClassExpression(cls) && immediatelyInvoked(cls);
   const deferred = (n: ts.Node): boolean =>
     ((ts.isFunctionExpression(n) || ts.isArrowFunction(n)) && !immediatelyInvoked(n)) ||
     ts.isFunctionDeclaration(n) ||
     ts.isMethodDeclaration(n) ||
-    ts.isConstructorDeclaration(n) ||
+    (ts.isConstructorDeclaration(n) && !constructedNow(n.parent)) ||
     ts.isGetAccessorDeclaration(n) ||
     ts.isSetAccessorDeclaration(n) ||
     // instance (non-static) field initialisers run at construction, not class definition
     (ts.isPropertyDeclaration(n) &&
       !(ts.getCombinedModifierFlags(n) & ts.ModifierFlags.Static) &&
-      ts.isClassLike(n.parent));
+      ts.isClassLike(n.parent) &&
+      !constructedNow(n.parent));
+  // Bodies of same-file functions called during module evaluation (`function init() { return B }
+  // export const A = init();`) run eagerly too; each is followed once.
+  const followed = new Set<ts.Node>();
+  const localCallee = (call: ts.CallExpression | ts.NewExpression): ts.Node | undefined => {
+    let e: ts.Expression = call.expression;
+    while (ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isNonNullExpression(e)) e = e.expression;
+    if (!ts.isIdentifier(e)) return undefined;
+    for (const d of checker.getSymbolAtLocation(e)?.declarations ?? []) {
+      if (d.getSourceFile() !== progSf) continue;
+      if (ts.isFunctionDeclaration(d) && d.body) return d.body;
+      if (ts.isVariableDeclaration(d) && d.initializer) {
+        const init = d.initializer;
+        if ((ts.isArrowFunction(init) || ts.isFunctionExpression(init)) && init.body) return init.body;
+      }
+    }
+    return undefined;
+  };
   const walk = (n: ts.Node): void => {
+    // `declare …` is erased entirely by Node's type stripping.
+    if (ts.canHaveModifiers(n) && ts.getModifiers(n)?.some((m) => m.kind === ts.SyntaxKind.DeclareKeyword)) return;
+    if (ts.isCallExpression(n) || ts.isNewExpression(n)) {
+      const body = localCallee(n);
+      if (body !== undefined && !followed.has(body)) {
+        followed.add(body);
+        walk(body);
+      }
+    }
     // A class `extends X` heritage expression is a runtime read even though TS models it as a
     // type node (`ExpressionWithTypeArguments`); `implements` and interface heritage are types.
     const classExtends =
@@ -334,4 +383,26 @@ test("the cycle guard flags reads evaluated at class definition", () => {
   assertEquals(reads(`${pre}class C extends B {}\n`).length, 1);
   assertEquals(reads(`${pre}class C { @B m() {} }\n`).length, 1);
   assertEquals(reads(`${pre}class C { @B p = 0; }\n`).length, 1);
+});
+
+test("the cycle guard follows eager calls through TS wrappers, .call/.apply and local functions", () => {
+  const pre = `import { B } from "./b.ts";\n`;
+  assertEquals(reads(`${pre}export const A = (() => B).call(null);\n`).length, 1);
+  assertEquals(reads(`${pre}export const A = (() => B).apply(null, []);\n`).length, 1);
+  assertEquals(reads(`${pre}export const A = ((() => B) as () => number)();\n`).length, 1);
+  assertEquals(reads(`${pre}export const A = ((() => B) satisfies () => number)();\n`).length, 1);
+  assertEquals(reads(`${pre}export const A = (() => B)!();\n`).length, 1);
+  assertEquals(reads(`${pre}function init() { return B; }\nexport const A = init();\n`).length, 1);
+  assertEquals(reads(`${pre}const init = () => B;\nexport const A = init();\n`).length, 1);
+  // uncalled local functions stay deferred; recursion terminates
+  assertEquals(reads(`${pre}export const A = 1;\nfunction later() { return B; }\n`), []);
+  assertEquals(reads(`${pre}function r(): number { return r(); }\nexport const A = 1;\n`), []);
+});
+
+test("the cycle guard flags immediately constructed classes but not declared ones", () => {
+  const pre = `import { B } from "./b.ts";\nexport const A = 1;\n`;
+  assertEquals(reads(`${pre}new (class { value = B; })();\n`).length, 1);
+  assertEquals(reads(`${pre}new (class { constructor() { B; } })();\n`).length, 1);
+  assertEquals(reads(`${pre}const K = class { value = B; };\n`), []);
+  assertEquals(reads(`${pre}declare class C { [B](): void; }\n`), []);
 });
