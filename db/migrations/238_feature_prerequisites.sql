@@ -1,4 +1,4 @@
--- 236_feature_prerequisites.sql — issue #1384: park a follow-up behind its unmerged parent PR.
+-- 238_feature_prerequisites.sql — issue #1384: park a follow-up behind its unmerged parent PR.
 --
 -- When an implement agent reports that its subject code exists only on an unmerged PR
 -- (`status: "waiting"` + `blockedOnPr`, or an escalation that names one), the implement cell records
