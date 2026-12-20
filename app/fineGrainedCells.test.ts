@@ -306,7 +306,9 @@ test("implement-cell never completes `opened` without `pr` (issue #1067)", () =>
   const xml = flat("implement-cell");
   const into = [...xml.matchAll(/<bpmn:sequenceFlow\b[^>]*\btargetRef="ic_end"[^>]*?(?:\/>|>[\s\S]*?<\/bpmn:sequenceFlow>)/g)].map((m) => m[0]);
   const ids = into.map((f) => f.match(/\bid="([^"]+)"/)?.[1]).sort();
-  assertEquals(ids, ["ic_abandon", "ic_done", "ic_reconciled"], "only the three audited arcs reach ic_end");
+  assertEquals(ids, ["ic_abandon", "ic_done", "ic_reconciled", "ic_replan"], "only the four audited arcs reach ic_end");
+  // Issue #1419: the same-wave-sibling replan arc ends the cell only with a named sibling (status "replan").
+  assert(/replanAfterTask != null/.test(into.find((f) => f.includes('id="ic_replan"')) ?? ""), "ic_replan requires a sibling");
   const done = into.find((f) => f.includes('id="ic_done"')) ?? "";
   assert(/status = "opened" and is defined\(pr\) and pr != null and string length\(trim\(string\(pr\)\)\) &gt; 0/.test(done), "ic_done needs a non-blank pr for opened");
   assert(/=reconciled = true/.test(into.find((f) => f.includes('id="ic_reconciled"')) ?? ""), "ic_reconciled requires an adoption");
