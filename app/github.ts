@@ -3495,7 +3495,45 @@ export function isNotFoundMessage(msg: string): boolean {
  * transport), `"stranded"` a draft toggle converted the PR to draft but could not mark it ready again,
  * `"held"` a draft toggle found the PR already draft (or could not prove its convert was its own), so it
  * left the draft alone — never mark ready / reopen a draft the app did not demonstrably create. */
-export type FreshHeadRunResult = boolean | "stranded" | "held";
+export type FreshHeadRunResult = boolean | "stranded" | "held" | "closed";
+
+/** Bounds for {@link reopenPullRequestWithRetry} (issue #1257). */
+export interface ReopenRetryOpts {
+  /** Total reopen attempts (default 4). */
+  attempts?: number;
+  /** First backoff delay; doubles per attempt (default 2 s). */
+  baseDelayMs?: number;
+  sleep?: (ms: number) => Promise<void>;
+  /** The `gh` runner; tests inject it. Defaults to {@link runGh} with the fresh-head-run deadline. */
+  gh?: (args: string[]) => Promise<string>;
+}
+
+/** Reopen a PR that nwf itself closed, retrying with exponential backoff (issue #1257). A failed
+ * `gh pr reopen` may still have landed (lost response), so after each failure the PR's state is
+ * re-read: OPEN counts as success. Returns `false` only when every attempt failed and the PR is not
+ * confirmed open — the caller must then escalate, never treat the PR as abandoned. Never throws. */
+export async function reopenPullRequestWithRetry(repo: string, number: number | string, opts: ReopenRetryOpts = {}): Promise<boolean> {
+  const n = String(number);
+  const gh = opts.gh ?? ((args: string[]) => runGh(args, { site: "github.ensure-fresh-head-run", timeoutMs: FRESH_HEAD_RUN_TIMEOUT_MS }));
+  const attempts = Math.max(1, opts.attempts ?? 4);
+  const base = opts.baseDelayMs ?? 2_000;
+  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  for (let i = 0; i < attempts; i++) {
+    if (i > 0) await sleep(base * 2 ** (i - 1));
+    try {
+      await gh(["pr", "reopen", n, "--repo", repo]);
+      return true;
+    } catch {
+      try {
+        const v: unknown = JSON.parse(await gh(["pr", "view", n, "--repo", repo, "--json", "state"]));
+        if (v !== null && typeof v === "object" && Reflect.get(v, "state") === "OPEN") return true;
+      } catch {
+        // unreadable — retry the reopen
+      }
+    }
+  }
+  return false;
+}
 
 /** Deadline for every `gh` write in {@link ensureFreshHeadRun} (PR #1480 review): the poll loop awaits
  * these, so an unbounded hung `gh` would block reconciliation for every PR. */
@@ -3512,8 +3550,10 @@ export async function ensureFreshHeadRun(
   action: FreshHeadRunAction,
   onConverted?: () => Promise<void>,
   verifyConverted?: () => Promise<boolean | null>,
+  onClosing?: () => Promise<void>,
+  reopenOpts?: ReopenRetryOpts,
 ): Promise<FreshHeadRunResult> {
-  return await withPrWrite(repo, number, () => ensureFreshHeadRunUnfenced(repo, number, action, onConverted, verifyConverted));
+  return await withPrWrite(repo, number, () => ensureFreshHeadRunUnfenced(repo, number, action, onConverted, verifyConverted, onClosing, reopenOpts));
 }
 
 async function ensureFreshHeadRunUnfenced(
@@ -3525,6 +3565,10 @@ async function ensureFreshHeadRunUnfenced(
   // convert (`gh pr ready --undo` exits 0 on an already-draft PR). `false` → leave the draft alone.
   // `null` = the proof is UNREADABLE right now (not disproven).
   verifyConverted?: () => Promise<boolean | null>,
+  // Reopen only (issue #1257): persists the app's "I am closing this PR" marker BEFORE the close, so a
+  // crash or a failed reopen leaves durable evidence the merge path reopens from. Throws → no close.
+  onClosing?: () => Promise<void>,
+  reopenOpts?: ReopenRetryOpts,
 ): Promise<FreshHeadRunResult> {
   if (!(await useGh())) return false;
   const n = String(number);
@@ -3594,8 +3638,12 @@ async function ensureFreshHeadRunUnfenced(
         }
       }
     } else {
+      // Issue #1257: once the close landed the PR MUST come back open — a swallowed reopen failure
+      // silently abandoned finished work. Retry with backoff; if it still fails report "closed" so
+      // the caller keeps its reopen-pending marker and the merge path reopens or escalates.
+      if (onClosing) await onClosing();
       await gh(["pr", "close", n, "--repo", repo]);
-      await gh(["pr", "reopen", n, "--repo", repo]);
+      return (await reopenPullRequestWithRetry(repo, n, reopenOpts ?? { gh })) ? true : "closed";
     }
     return true;
   } catch {

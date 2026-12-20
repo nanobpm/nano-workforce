@@ -6,7 +6,7 @@
 // token transport and stubs `globalThis.fetch` so the single-PR GET reports `merged: true`.
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { assertEquals } from "#test-assert";
+import { assert, assertEquals } from "#test-assert";
 import { _clearMergeProtocolCache } from "../../app/mergeProtocol.ts";
 import { reviewHeadToken } from "../../app/reviewWait.ts";
 import { noopLog } from "../../test/log.ts";
@@ -458,6 +458,40 @@ test("pr.merge routes a transient base-moved race through the retry branch (no e
     },
   );
 });
+
+for (const reopened of [true, false]) {
+  test(`pr.merge: a PR nwf closed itself is ${reopened ? "reopened" : "escalated"}, never abandoned (issue #1257)`, async () => {
+    await withGithub(
+      (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, state: "closed", mergeable_state: "clean" })) : null),
+      async () => {
+        const { app, stores } = fakeApp();
+        stores.pull_requests.push({ pr_key: "acme/widgets#13", repo: "acme/widgets", number: 13, status: "merging", fresh_head_run_head: "reopen-pending:h1" });
+        let asked = 0;
+        const h = makeHandler({
+          readReview: async () => null,
+          readHeadSha: async () => null,
+          reopen: async () => {
+            asked++;
+            return reopened;
+          },
+        });
+        const out = (await h({ variables: { prKey: "acme/widgets#13", repo: "acme/widgets", prNumber: 13 } } as any, app)) as Record<string, unknown>;
+        assertEquals(asked, 1);
+        assertEquals(stores.merges.filter((r) => r.outcome === "abandoned").length, 0);
+        const row = stores.pull_requests.find((r) => r.pr_key === "acme/widgets#13");
+        assert(row?.status !== "abandoned");
+        if (reopened) {
+          assertEquals(out, { mergeStatus: "retry", mergeCooldown: true });
+          assertEquals(row?.fresh_head_run_head, "h1");
+        } else {
+          assertEquals(out.mergeStatus, "blocked");
+          assert(String(out.question).includes("could not reopen"));
+          assertEquals(row?.fresh_head_run_head, "reopen-pending:h1");
+        }
+      },
+    );
+  });
+}
 
 test("pr.merge abandons a closed-not-merged PR without escalating (terminal abandon, #342)", async () => {
   // #342/#350: a PR CLOSED on GitHub without merging (e.g. superseded by a newer PR) can never

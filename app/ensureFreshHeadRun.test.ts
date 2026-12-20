@@ -208,3 +208,30 @@ test("ensureFreshHeadRun toggle: ownership is re-proven after persistence, befor
     });
   }
 });
+
+test("ensureFreshHeadRun reopen (issue #1257): marks closing before the close, and a reopen that never lands reports 'closed'", async () => {
+  await withFakeGh(false, async (log) => {
+    const order: string[] = [];
+    const res = await ensureFreshHeadRun(
+      "acme/widgets",
+      7,
+      "reopen",
+      undefined,
+      undefined,
+      async () => {
+        order.push(`marker-before-close:${log().filter((l) => l.startsWith("pr close")).length}`);
+      },
+      {
+        attempts: 2,
+        sleep: async () => {},
+        gh: async (args) => {
+          if (args[1] === "reopen") throw new Error("HTTP 502");
+          return JSON.stringify({ state: "CLOSED" });
+        },
+      },
+    );
+    assertEquals(res, "closed");
+    assertEquals(order, ["marker-before-close:0"]);
+    assertEquals(log().filter((l) => l.startsWith("pr close")), ["pr close 7 --repo acme/widgets"]);
+  });
+});

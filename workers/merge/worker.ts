@@ -47,6 +47,7 @@ import {
   parseReviewOpenFindings,
   type ReviewThread,
   reconcileReviewOpenFindings,
+  reopenPullRequestWithRetry,
   reviewVerdictExcerpt,
 } from "../../app/github.ts";
 import { withGithubCancel } from "../../app/githubTransient.ts";
@@ -87,6 +88,7 @@ import {
   firstPendingDependency,
   MERGE_ADMIN,
   MERGE_METHOD,
+  parseReopenPending,
   withDependencyLock,
 } from "../../app/service.ts";
 import { PR_WAIT_MERGE_ANSWER_ELEMENT } from "../../app/userTasks.ts";
@@ -247,6 +249,8 @@ export function makeHandler(deps: {
    * Resolves `null` when the policy is UNREADABLE so the land fails closed instead of defaulting. */
   loadProtocol?: (repo: string, token: string, signal?: AbortSignal) => Promise<MergeProtocol | null>;
   /** Bounds for the Mergify enqueue-confirmation poll (issue #1165); tests shrink them. */
+  /** Reopens a PR nwf closed for a fresh head run (issue #1257); tests inject it. */
+  reopen?: (repo: string, prNumber: number) => Promise<boolean>;
   /** Live PR-state reader for the post-refusal check re-read (issue #901); tests inject it. */
   readPrState?: (repo: string, prNumber: number) => Promise<PrState | null>;
   enqueueConfirm?: {
@@ -267,6 +271,7 @@ export function makeHandler(deps: {
   const readThreads = deps.readThreads ?? defaultReadThreads;
   const readComments = deps.readComments ?? defaultReadComments;
   const confirmMerged = deps.confirmMerged ?? confirmMergedOnGitHub;
+  const reopen = deps.reopen ?? ((r: string, n: number) => reopenPullRequestWithRetry(r, n));
   const carry = deps.carry ?? { reader: () => null, post: async () => {} };
   const readPrState =
     deps.readPrState ?? ((r: string, n: number) => fetchPrState(r, n, process.env.GITHUB_TOKEN ?? ""));
@@ -328,6 +333,28 @@ export function makeHandler(deps: {
   // user task: a closed PR is terminal state, not a human decision. Symmetric with the merged
   // short-circuit above and runs on the same live-state read, so one `fetchPrState` classifies both.
   if (liveness === "closed") {
+    // NWF-CLOSED PR (issue #1257): the fresh-head-run close+reopen nudge closed this PR itself and could
+    // not confirm the reopen. That is not a human close: reopen it, and if it still won't reopen,
+    // escalate actionably — never abandon finished work silently.
+    const marker = await Promise.resolve()
+      .then(() => app.data.table<{ pr_key: string; fresh_head_run_head: string | null }>("pull_requests", "pr_key").find({ pr_key: prKey }))
+      .then((rows) => rows[0]?.fresh_head_run_head ?? null)
+      .catch(() => null);
+    const nwfClosedHead = parseReopenPending(marker);
+    if (nwfClosedHead !== null) {
+      if (await reopen(repo, prNumber).catch(() => false)) {
+        await app.data.table("pull_requests", "pr_key").update(prKey, { fresh_head_run_head: nwfClosedHead, updated_at: now }).catch(() => undefined);
+        app.log.info("merge: reopened a PR nwf closed for a fresh head run", { prKey });
+        return { mergeStatus: "retry", mergeCooldown: true };
+      }
+      return {
+        mergeStatus: "blocked",
+        status: "blocked",
+        question:
+          "nwf closed this PR itself (close+reopen to trigger a fresh CI run on its head) and could not reopen it after retrying. " +
+          "The PR was NOT closed by a person and its work is not abandoned. Reopen it on GitHub, then reply to retry.",
+      };
+    }
     // One canonical abandon writer (`abandonClosedPr`, app/service.ts) records the terminal `merges`
     // audit row and flips the `pull_requests` row — and every `plan_tasks` row keyed to this PR — to
     // `abandoned`. Flipping the task row (not just the PR row) drops a dead wave member out of the

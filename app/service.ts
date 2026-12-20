@@ -117,6 +117,7 @@ import {
   type PrState,
   prefetchPrSnapshots,
   removeCopilotReviewer,
+  reopenPullRequestWithRetry,
   requestCopilotReview,
   runGh,
   runInPollPass,
@@ -4226,16 +4227,25 @@ function outOfBandEscapeMessage(
  * normal per-status logic. Conservative: an unreadable (`null`) or ambiguous (`unknown`/open) state
  * never resolves terminal, so a false negative only costs a retry while dropping a live PR is
  * impossible. */
-async function advanceIfTerminalOutOfBand(
+export async function advanceIfTerminalOutOfBand(
   data: DataLayer,
   engine: EngineClient,
-  pr: { repo: string; number: number | string; pr_key: string; status: string },
+  pr: { repo: string; number: number | string; pr_key: string; status: string; fresh_head_run_head?: string | null },
   token: string,
   st?: PrState | null,
+  reopen: (repo: string, number: number | string) => Promise<boolean> = reopenPullRequestWithRetry,
 ): Promise<boolean> {
   const state = st !== undefined ? st : await fetchPrState(pr.repo, pr.number, token);
   const liveness = classifyPrLiveness(state);
   if (liveness !== "merged" && liveness !== "closed") return false;
+  // Issue #1257: a PR nwf closed itself (close+reopen nudge, reopen unconfirmed) is not a terminal
+  // out-of-band close. Reopen it and keep polling; if it won't reopen, the merge path escalates.
+  const nwfClosedHead = liveness === "closed" ? parseReopenPending(pr.fresh_head_run_head) : null;
+  if (nwfClosedHead !== null && (await reopen(pr.repo, pr.number).catch(() => false))) {
+    await prs(data).update(pr.pr_key, { fresh_head_run_head: nwfClosedHead, updated_at: now() });
+    console.log(`[poller] reopened nwf-closed PR -> ${pr.pr_key}`);
+    return true;
+  }
   const fromStatus = pr.status; // capture before flip: flipToMergingThenPublish mutates it to `merging`
   await flipToMergingThenPublish(
     data,
@@ -4293,6 +4303,21 @@ export const TOGGLE_PENDING_PREFIX = "toggle-pending:";
 /** Prefix recording that the app's convert-to-draft for a head actually HAPPENED (persisted right after
  * the convert succeeds, before the mark-ready). Only this phase may bypass the human-hold read. */
 export const TOGGLE_CONVERTED_PREFIX = "toggle-converted:";
+
+/** Prefix of the `fresh_head_run_head` value recording that nwf is closing (or closed) the PR for a
+ * close+reopen fresh-head-run nudge (issue #1257). Persisted BEFORE the close and replaced only once the
+ * PR is confirmed open again, so a PR nwf closed is never read as closed by a person: the merge path
+ * reopens it (or escalates), never abandons it. */
+export const REOPEN_PENDING_PREFIX = "reopen-pending:";
+
+export function reopenPendingMarker(head: string): string {
+  return `${REOPEN_PENDING_PREFIX}${head}`;
+}
+
+/** Pure: the head a reopen-pending marker was written for, `null` when the value is not one. */
+export function parseReopenPending(value: string | null | undefined): string | null {
+  return value?.startsWith(REOPEN_PENDING_PREFIX) === true ? value.slice(REOPEN_PENDING_PREFIX.length) : null;
+}
 
 /** Reads a PR's total draft-state transition count, `null` when unreadable (PR #1480 review). */
 export type DraftTransitionCounter = (repo: string, number: number) => Promise<number | null>;
@@ -4353,11 +4378,26 @@ export async function maybeEnsureFreshHeadRun(
   ensure: typeof ensureFreshHeadRun = ensureFreshHeadRun,
   readDraftHold: DraftHoldReader = (r, n) => fetchDraftHold(r, n, process.env.GITHUB_TOKEN ?? ""),
   readTransitionCount: DraftTransitionCounter = (r, n) => fetchDraftTransitionCount(r, n, process.env.GITHUB_TOKEN ?? ""),
+  reopen: (repo: string, number: number) => Promise<boolean> = (r, n) => reopenPullRequestWithRetry(r, n),
 ): Promise<boolean> {
   // APP-OWNED RESTORE INTENT (PR #1480 review): a draft toggle persists `toggle-pending:<head>` BEFORE
   // converting, so a convert whose mark-ready failed is reconciled on a later pass / after a restart —
   // and our own ConvertToDraftEvent is never misread as a human hold that wedges the PR in draft.
   let lastAction = pr.fresh_head_run_head;
+  // NWF-CLOSED PR (issue #1257): a previous close+reopen nudge closed this PR and could not confirm the
+  // reopen. Reopen it now; never re-nudge or read it as terminal while the marker stands.
+  const reopenHead = parseReopenPending(lastAction);
+  if (reopenHead !== null) {
+    if (st.state === "open") {
+      await prs(data).update(prKey, { fresh_head_run_head: reopenHead, updated_at: now() });
+      return false;
+    }
+    if (st.state !== "closed") return false;
+    const reopened = await reopen(repo, number).catch(() => false);
+    if (reopened) await prs(data).update(prKey, { fresh_head_run_head: reopenHead, updated_at: now() });
+    console.log(`[poller] ${verdict} -> reopen of nwf-closed PR ${reopened ? "applied" : "FAILED (merge path escalates)"} -> ${prKey}`);
+    return reopened;
+  }
   const pending = parseTogglePending(lastAction);
   if (pending) {
     const pendingHead = pending.head;
@@ -4434,7 +4474,7 @@ export async function maybeEnsureFreshHeadRun(
       };
     }
   }
-  const first = toggleUnprovable ? false : await ensure(repo, number, action, onConverted, verifyConverted).catch((): FreshHeadRunResult => false);
+  const first = action === "reopen" ? false : toggleUnprovable ? false : await ensure(repo, number, action, onConverted, verifyConverted).catch((): FreshHeadRunResult => false);
   if (first === "held") {
     // The PR was already draft (or the convert could not be proven ours): a person may be holding it.
     // Never un-draft or reopen it. Closer-look fix: "held" also covers an unreadable/ambiguous gh failure
@@ -4447,14 +4487,32 @@ export async function maybeEnsureFreshHeadRun(
     console.log(`[poller] ${verdict} -> fresh head run (toggle) stranded the PR in draft; restore pending -> ${prKey}`);
     return false;
   }
-  let ok = first;
+  // Issue #1257: a close+reopen persists the reopen-pending marker BEFORE closing; a "closed" result
+  // keeps it, so the next pass / the merge path reopens (or escalates) instead of abandoning the PR.
+  const reopenHeadNow = st.headRefOid;
+  let closingStarted = false;
+  const onClosing = reopenHeadNow
+    ? async () => {
+        closingStarted = true;
+        await prs(data).update(prKey, { fresh_head_run_head: reopenPendingMarker(reopenHeadNow), updated_at: now() });
+      }
+    : undefined;
+  const runReopen = async (): Promise<FreshHeadRunResult> => await ensure(repo, number, "reopen", undefined, undefined, onClosing).catch((): FreshHeadRunResult => false);
+  let result: FreshHeadRunResult = first;
   let applied: FreshHeadRunAction = action;
+  if (action === "reopen") result = await runReopen();
   // Issue #1478: a refused draft toggle falls back to close+reopen where the protocol allows it.
-  if (!ok && action === "toggle" && protocol.freshHeadRun === "ready-or-reopen") {
+  if (result === false && action === "toggle" && protocol.freshHeadRun === "ready-or-reopen") {
     applied = "reopen";
-    ok = (await ensure(repo, number, "reopen").catch(() => false)) === true;
+    result = await runReopen();
   }
-  if (st.headRefOid && (ok || action === "toggle")) {
+  if (result === "closed") {
+    console.warn(`[poller] ${verdict} -> fresh head run (reopen) closed the PR but could not reopen it; reopen pending -> ${prKey}`);
+    return false;
+  }
+  const ok = result === true;
+  // A failed close+reopen keeps its reopen-pending marker (the close may have landed on a timeout).
+  if (st.headRefOid && (ok || (action === "toggle" && !closingStarted))) {
     // Success records the head; a refused toggle (nothing converted) clears the pending intent.
     await prs(data).update(prKey, { fresh_head_run_head: ok ? st.headRefOid : (lastAction ?? null), updated_at: now() });
   }

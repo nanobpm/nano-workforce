@@ -1,0 +1,171 @@
+// Issue #1257: a close+reopen fresh-head-run nudge must never leave a PR CLOSED. A failed reopen is
+// retried with backoff; if it still fails the app keeps a reopen-pending marker, reopens on a later
+// pass, and — when it cannot — escalates instead of abandoning the PR.
+import { test } from "node:test";
+import type { DataLayer } from "@nanobpm/urban";
+import { assertEquals } from "#test-assert";
+import { type PrState, reopenPullRequestWithRetry } from "./github.ts";
+import { parseMergeProtocol } from "./mergeProtocol.ts";
+import { maybeEnsureFreshHeadRun, parseReopenPending, type PullRequest, reopenPendingMarker } from "./service.ts";
+
+const REOPEN = parseMergeProtocol({ freshHeadRun: "reopen", land: { method: "gh-merge" } });
+
+function memData(seed: PullRequest): { data: DataLayer; row: () => PullRequest } {
+  const rows: PullRequest[] = [{ ...seed }];
+  const table = {
+    async update(id: string, patch: Partial<PullRequest>) {
+      const r = rows.find((x) => x.pr_key === id);
+      if (r) Object.assign(r, patch);
+    },
+  };
+  // biome-ignore lint/plugin: minimal DataLayer test double
+  const data = { table: () => table } as unknown as DataLayer;
+  return { data, row: () => rows[0] };
+}
+
+function state(overrides: Partial<PrState> = {}): PrState {
+  return {
+    merged: false,
+    state: "open",
+    mergeStateStatus: "BLOCKED",
+    failingChecks: 0,
+    failingCheckNames: [],
+    totalChecks: 0,
+    presentCheckNames: [],
+    pendingCheckNames: [],
+    checkGateConclusions: {},
+    isDraft: false,
+    headRefOid: "h1",
+    ...overrides,
+  };
+}
+
+function prRow(overrides: Partial<PullRequest> = {}): PullRequest {
+  return {
+    pr_key: "o/r#1",
+    repo: "o/r",
+    number: 1,
+    url: "https://github.com/o/r/pull/1",
+    title: "t",
+    status: "waiting_merge",
+    current_round: 0,
+    process_key: null,
+    waiting_since: null,
+    last_review_id: null,
+    outcome: null,
+    created_at: "t",
+    updated_at: "t",
+    converged_at: null,
+    merged_at: null,
+    active_worker: null,
+    lease_until: null,
+    last_nudge_at: null,
+    fresh_head_run_head: null,
+    abandon_token: null,
+    incident_key: null,
+    incident_message: null,
+    root_request_key: null,
+    ...overrides,
+  };
+}
+
+test("reopenPullRequestWithRetry: a reopen that fails once then succeeds leaves the PR open", async () => {
+  const calls: string[] = [];
+  const sleeps: number[] = [];
+  let reopens = 0;
+  const ok = await reopenPullRequestWithRetry("o/r", 1, {
+    baseDelayMs: 10,
+    sleep: async (ms) => {
+      sleeps.push(ms);
+    },
+    gh: async (args) => {
+      calls.push(args.slice(0, 2).join(" "));
+      if (args[1] === "reopen" && reopens++ === 0) throw new Error("HTTP 502");
+      if (args[1] === "view") return JSON.stringify({ state: "CLOSED" });
+      return "";
+    },
+  });
+  assertEquals(ok, true);
+  assertEquals(calls, ["pr reopen", "pr view", "pr reopen"]);
+  assertEquals(sleeps, [10]);
+});
+
+test("reopenPullRequestWithRetry: a failed reopen whose request landed counts as open", async () => {
+  const ok = await reopenPullRequestWithRetry("o/r", 1, {
+    sleep: async () => {},
+    gh: async (args) => {
+      if (args[1] === "reopen") throw new Error("timeout");
+      return JSON.stringify({ state: "OPEN" });
+    },
+  });
+  assertEquals(ok, true);
+});
+
+test("reopenPullRequestWithRetry: a reopen that always fails reports false after bounded backoff", async () => {
+  const sleeps: number[] = [];
+  const ok = await reopenPullRequestWithRetry("o/r", 1, {
+    attempts: 3,
+    baseDelayMs: 5,
+    sleep: async (ms) => {
+      sleeps.push(ms);
+    },
+    gh: async (args) => {
+      if (args[1] === "reopen") throw new Error("rate limited");
+      return JSON.stringify({ state: "CLOSED" });
+    },
+  });
+  assertEquals(ok, false);
+  assertEquals(sleeps, [5, 10]);
+});
+
+test("maybeEnsureFreshHeadRun: a close whose reopen failed keeps the reopen-pending marker", async () => {
+  const { data, row } = memData(prRow());
+  const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", REOPEN, "waiting", state(), prRow(), async (_r, _n, act, _c, _v, onClosing) => {
+    assertEquals(act, "reopen");
+    await onClosing?.();
+    return "closed";
+  });
+  assertEquals(ret, false);
+  assertEquals(row().fresh_head_run_head, reopenPendingMarker("h1"));
+  assertEquals(parseReopenPending(row().fresh_head_run_head), "h1");
+});
+
+test("maybeEnsureFreshHeadRun: a successful close+reopen records the head, replacing the marker", async () => {
+  const { data, row } = memData(prRow());
+  const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", REOPEN, "waiting", state(), prRow(), async (_r, _n, _a, _c, _v, onClosing) => {
+    await onClosing?.();
+    return true;
+  });
+  assertEquals(ret, true);
+  assertEquals(row().fresh_head_run_head, "h1");
+});
+
+test("maybeEnsureFreshHeadRun: an nwf-closed PR is reopened on the next pass, never re-nudged", async () => {
+  const seed = prRow({ fresh_head_run_head: reopenPendingMarker("h1") });
+  const { data, row } = memData(seed);
+  const nudges: string[] = [];
+  const ret = await maybeEnsureFreshHeadRun(
+    data, "o/r", 1, "o/r#1", REOPEN, "waiting", state({ state: "closed" }), seed,
+    async (_r, _n, act) => {
+      nudges.push(act);
+      return true;
+    },
+    async () => false,
+    async () => 0,
+    async () => true,
+  );
+  assertEquals(ret, true);
+  assertEquals(nudges, []);
+  assertEquals(row().fresh_head_run_head, "h1");
+});
+
+test("maybeEnsureFreshHeadRun: an nwf-closed PR that still won't reopen keeps its marker", async () => {
+  const seed = prRow({ fresh_head_run_head: reopenPendingMarker("h1") });
+  const { data, row } = memData(seed);
+  const ret = await maybeEnsureFreshHeadRun(
+    data, "o/r", 1, "o/r#1", REOPEN, "waiting", state({ state: "closed" }), seed,
+    async () => true, async () => false, async () => 0, async () => false,
+  );
+  assertEquals(ret, false);
+  assertEquals(row().fresh_head_run_head, reopenPendingMarker("h1"));
+});
