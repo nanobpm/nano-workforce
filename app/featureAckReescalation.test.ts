@@ -188,3 +188,21 @@ test("#1376: two prerequisites — an open sibling never clears another child's 
   await advance(engine, 3 * MINUTE);
   assertEquals((await open(engine)).length, 1, "the sibling's own new closure re-escalates only that child");
 });
+
+// Review on #1750: a FAILED initial read is unknown, not confirmed open. Acknowledging over an unknown
+// state must not baseline it as open, or the first successful `closed` read re-escalates an existing
+// closure and bypasses the quiet window.
+test("#1376: a failed initial read acknowledged then read closed stays quiet (unknown is not open)", async () => {
+  const state: Probe = { lastAttempts: 0, upstream: "" };
+  const engine = await startStalled(state);
+  await escalateAndAck(engine);
+  await engine.advanceTime(3 * MINUTE);
+  state.upstream = "closed";
+  await engine.advanceTime(3 * MINUTE);
+  assertEquals((await open(engine)).length, 0, "the first confirmed read is closed: no observed open → closed transition");
+  state.upstream = "open";
+  await engine.advanceTime(2 * MINUTE);
+  state.upstream = "closed";
+  await engine.advanceTime(2 * MINUTE);
+  assertEquals((await open(engine)).length, 1, "a confirmed open → closed transition still re-escalates");
+});

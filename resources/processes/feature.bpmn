@@ -194,7 +194,7 @@
       <bpmn:extensionElements>
         <zeebe:ioMapping>
           <zeebe:input source="=null" target="readinessResolution" />
-          <zeebe:input source="=false" target="upstreamClosed" />
+          <zeebe:input source="=null" target="upstreamClosed" />
           <zeebe:input source="=null" target="upstreamClosedAtAck" />
           <zeebe:input source="=if probeTimeout = null then null else if matches(trim(probeTimeout), &#34;^P[0-9]+W[0-9]+D(T.*)?$&#34;) then &#34;P&#34; + string(number(substring before(substring after(trim(probeTimeout), &#34;P&#34;), &#34;W&#34;)) * 7 + number(substring before(substring after(trim(probeTimeout), &#34;W&#34;), &#34;D&#34;))) + &#34;D&#34; + substring after(trim(probeTimeout), &#34;D&#34;) else if matches(trim(probeTimeout), &#34;^P[0-9]+W(T.*)?$&#34;) then &#34;P&#34; + string(number(substring before(substring after(trim(probeTimeout), &#34;P&#34;), &#34;W&#34;)) * 7) + &#34;D&#34; + substring after(trim(probeTimeout), &#34;W&#34;) else if matches(trim(probeTimeout), &#34;^P[0-9]+M$&#34;) then &#34;P&#34; + string(number(substring before(substring after(trim(probeTimeout), &#34;P&#34;), &#34;M&#34;)) * 30) + &#34;D&#34; else if matches(trim(probeTimeout), &#34;^P[0-9]+Y$&#34;) then &#34;P&#34; + string(number(substring before(substring after(trim(probeTimeout), &#34;P&#34;), &#34;Y&#34;)) * 365) + &#34;D&#34; else trim(probeTimeout)" target="probeTimeout" />
         </zeebe:ioMapping>
@@ -224,7 +224,7 @@
               <zeebe:output source="=if (is defined(detail)) then detail else null" target="detail" />
               <zeebe:output source="=if (is defined(resolvedArtifact)) then resolvedArtifact else null" target="resolvedArtifact" />
               <zeebe:output source="=if (is defined(mergedSha)) then mergedSha else null" target="mergedSha" />
-              <zeebe:output source="=if (is defined(upstreamClosed)) then upstreamClosed = true else false" target="upstreamClosed" />
+              <zeebe:output source="=if (is defined(upstreamClosed)) then upstreamClosed else null" target="upstreamClosed" />
             </zeebe:ioMapping>
           </bpmn:extensionElements>
           <bpmn:incoming>pfa_toLoop</bpmn:incoming>
@@ -245,7 +245,7 @@
                 <zeebe:output source="=if (is defined(detail)) then detail else null" target="detail" />
                 <zeebe:output source="=if (is defined(resolvedArtifact)) then resolvedArtifact else null" target="resolvedArtifact" />
                 <zeebe:output source="=if (is defined(mergedSha)) then mergedSha else null" target="mergedSha" />
-                <zeebe:output source="=if (is defined(upstreamState)) and upstreamState = &#34;closed&#34; then true else if (is defined(upstreamState)) and upstreamState = &#34;open&#34; then false else if (is defined(upstreamClosed)) then upstreamClosed = true else false" target="upstreamClosed" />
+                <zeebe:output source="=if (is defined(upstreamState)) and upstreamState = &#34;closed&#34; then true else if (is defined(upstreamState)) and upstreamState = &#34;open&#34; then false else if (is defined(upstreamClosed)) then upstreamClosed else null" target="upstreamClosed" />
                 <zeebe:output source="=if (is defined(upstreamState)) and upstreamState = &#34;open&#34; then false else if (is defined(upstreamClosedAtAck)) then upstreamClosedAtAck else null" target="upstreamClosedAtAck" />
               </zeebe:ioMapping>
             </bpmn:extensionElements>
@@ -302,7 +302,7 @@
               <zeebe:output source="=if (is defined(detail)) then detail else null" target="detail" />
               <zeebe:output source="=if (is defined(resolvedArtifact)) then resolvedArtifact else null" target="resolvedArtifact" />
               <zeebe:output source="=if (is defined(mergedSha)) then mergedSha else null" target="mergedSha" />
-              <zeebe:output source="=if (is defined(upstreamState)) and upstreamState = &#34;closed&#34; then true else if (is defined(upstreamState)) and upstreamState = &#34;open&#34; then false else if (is defined(upstreamClosed)) then upstreamClosed = true else false" target="upstreamClosed" />
+              <zeebe:output source="=if (is defined(upstreamState)) and upstreamState = &#34;closed&#34; then true else if (is defined(upstreamState)) and upstreamState = &#34;open&#34; then false else if (is defined(upstreamClosed)) then upstreamClosed else null" target="upstreamClosed" />
               <zeebe:output source="=if (is defined(upstreamState)) and upstreamState = &#34;open&#34; then false else if (is defined(upstreamClosedAtAck)) then upstreamClosedAtAck else null" target="upstreamClosedAtAck" />
             </zeebe:ioMapping>
           </bpmn:extensionElements>
@@ -346,7 +346,7 @@
             <zeebe:output source="=if (is defined(detail)) then detail else null" target="detail" />
             <zeebe:output source="=if (is defined(resolvedArtifact)) then resolvedArtifact else null" target="resolvedArtifact" />
             <zeebe:output source="=if (is defined(mergedSha)) then mergedSha else null" target="mergedSha" />
-            <zeebe:output source="=if (is defined(upstreamState)) and upstreamState = &#34;closed&#34; then true else if (is defined(upstreamState)) and upstreamState = &#34;open&#34; then false else if (is defined(upstreamClosed)) then upstreamClosed = true else false" target="upstreamClosed" />
+            <zeebe:output source="=if (is defined(upstreamState)) and upstreamState = &#34;closed&#34; then true else if (is defined(upstreamState)) and upstreamState = &#34;open&#34; then false else if (is defined(upstreamClosed)) then upstreamClosed else null" target="upstreamClosed" />
             <zeebe:output source="=if (is defined(upstreamState)) and upstreamState = &#34;open&#34; then false else if (is defined(upstreamClosedAtAck)) then upstreamClosedAtAck else null" target="upstreamClosedAtAck" />
           </zeebe:ioMapping>
         </bpmn:extensionElements>
@@ -386,7 +386,7 @@
             <zeebe:ioMapping>
               <zeebe:input source="=probe" target="escalatedProbe" />
               <zeebe:output source="=resolution" target="readinessResolution" />
-              <zeebe:output source="=if (is defined(upstreamClosed)) then upstreamClosed = true else false" target="upstreamClosedAtAck" />
+              <zeebe:output source="=if (is defined(upstreamClosed)) then upstreamClosed else null" target="upstreamClosedAtAck" />
               <zeebe:output source="=null" target="resolution" />
               <zeebe:output source="=null" target="answer" />
             </zeebe:ioMapping>
@@ -406,7 +406,7 @@
               <zeebe:output source="=if (is defined(detail)) then detail else null" target="detail" />
               <zeebe:output source="=if (is defined(resolvedArtifact)) then resolvedArtifact else null" target="resolvedArtifact" />
               <zeebe:output source="=if (is defined(mergedSha)) then mergedSha else null" target="mergedSha" />
-              <zeebe:output source="=if (is defined(upstreamState)) and upstreamState = &#34;closed&#34; then true else if (is defined(upstreamState)) and upstreamState = &#34;open&#34; then false else if (is defined(upstreamClosed)) then upstreamClosed = true else false" target="upstreamClosed" />
+              <zeebe:output source="=if (is defined(upstreamState)) and upstreamState = &#34;closed&#34; then true else if (is defined(upstreamState)) and upstreamState = &#34;open&#34; then false else if (is defined(upstreamClosed)) then upstreamClosed else null" target="upstreamClosed" />
               <zeebe:output source="=if (is defined(upstreamState)) and upstreamState = &#34;open&#34; then false else if (is defined(upstreamClosedAtAck)) then upstreamClosedAtAck else null" target="upstreamClosedAtAck" />
             </zeebe:ioMapping>
           </bpmn:extensionElements>
