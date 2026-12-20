@@ -1002,6 +1002,22 @@ export const TYPE_CONTRACTS = {
       "One typed process HYPOTHESIS the `senior:retro` agent feeds forward to the ProcessOS domain-signal plane (issue #85, PR #1447): `{ observation, role, classHint, scope, evidence[], candidateAction, confidence, origin }`. `role` is the closed `PROCESS_ROLES` vocabulary (`knowledge`|`claim`|`constraint`|`defect`|`handoff`|`decision`|`note`; unknown maps to `note` via `mapRole`), `scope` a flat generic `Record<string, string|number|boolean>` (never an app `kind`), and `origin` is always `RETRO_OBSERVATION_ORIGIN` (`agent-retro`) so the plane treats it as an unmeasured prior, never measured evidence. Parsed (absent-safe, capped at `MAX_OBSERVATIONS`) from the retro result's optional `processObservations[]` and persisted to `plan_retro_observations` by app/retroObservations.ts. Any other producer or consumer of process observations must import this ONE shape and its role vocabulary — do not re-declare a synonym observation type or a second role enum.",
     module: "app/retroObservations.ts",
   },
+  LoweredIssueIntent: {
+    category: "type",
+    name: "LoweredIssueIntent",
+    owner: "app/issueIntentGraph.ts",
+    semantics:
+      "The issue-dependency intent lowered to a canonical `DeliveryGraph` (issue #1579): `{ graph, sources, handles }` — every issue N uses `buildIssueLifecycle` with ids `issue-N-open|land|merged`, each predecessor's merged exit feeds the consumer's entry, and `sources` maps every generated node id back to its intent `{ issue, path, role }`. Built by `lowerIssueIntent`; previewed (pure, same compiler as raw graphs) by `previewIssueIntent`. Projections and doors consume this ONE shape.",
+    module: "app/issueIntentGraph.ts",
+  },
+  IssueIntentPreviewError: {
+    category: "type",
+    name: "IssueIntentPreviewError",
+    owner: "app/issueIntentGraph.ts",
+    semantics:
+      "One `previewIssueIntent` rejection (issue #1579): `{ code, path, issue?, message, graphPath? }` — a parser code (`parseIssueIntent`) or a compiler/policy rejection (`graph_invalid` / the policy code) mapped back to the intent input path and issue, with the generated-graph path kept in `graphPath`.",
+    module: "app/issueIntentGraph.ts",
+  },
   IssueLifecycleIds: {
     category: "type",
     name: "IssueLifecycleIds",
