@@ -4,7 +4,11 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { parseHTML } from "linkedom";
-import { RELEASES_URL, VERSION_PATH, releaseUrl, renderVersion, versionTag, versionTooltip } from "../pages/app.js";
+import {
+  RELEASES_URL,
+  VERSION_PATH,
+  mountVersionObserver,
+  releaseUrl, renderVersion, versionTag, versionTooltip } from "../pages/app.js";
 
 const info = {
   version: "0.310.0",
@@ -59,4 +63,27 @@ test("#1719: the one version source is the getVersion operation's route", () => 
   assert.ok(openapi.includes("/version"), "openapi routes /version");
   assert.equal(VERSION_PATH, "app/api/version");
   assert.ok(readFileSync("pages/app.css", "utf8").includes(".nwf-version"));
+});
+
+test("#1719: re-inserts the link from the cached payload after Urban replaces the nav on navigation", async () => {
+  const w = parseHTML(
+    `<!doctype html><html><body><div id="root"><nav><span class="pc-nav-title">Nano Workforce</span></nav></div></body></html>`,
+  );
+  const saved = globalThis.MutationObserver;
+  globalThis.MutationObserver = w.MutationObserver;
+  try {
+    const obs = mountVersionObserver(w.document, info, 0);
+    assert.ok(w.document.getElementById("nwf-version"));
+    // Simulate hash navigation: Urban replaces the page nodes, dropping the link.
+    const root = w.document.getElementById("root");
+    root.innerHTML = `<nav><span class="pc-nav-title">Nano Workforce</span></nav>`;
+    await new Promise((r) => setTimeout(r, 20));
+    const a = w.document.getElementById("nwf-version");
+    assert.ok(a, "link re-inserted after navigation");
+    assert.equal(a.previousElementSibling?.className, "pc-nav-title");
+    assert.equal(w.document.querySelectorAll("#nwf-version").length, 1);
+    obs.disconnect();
+  } finally {
+    globalThis.MutationObserver = saved;
+  }
 });

@@ -356,25 +356,41 @@ export function renderVersion(doc, info) {
   return a;
 }
 
+/**
+ * Keep the version link placed for the life of the page. Urban replaces the page nodes (nav
+ * included) on every hash navigation, dropping the link, so the observer never disconnects: on
+ * each mutation it re-renders from the CACHED payload (no refetch) when the link is missing or
+ * not yet next to the nav title. Re-rendering is a no-op once placed, so it cannot loop.
+ * Without a nav title after a grace period, it floats instead (and moves to the nav once one appears).
+ */
+export function mountVersionObserver(doc, info, graceMs = 3000) {
+  let graceOver = false;
+  const sync = () => {
+    const a = doc.getElementById("nwf-version");
+    const title = doc.querySelector(".pc-nav-title");
+    if (title) {
+      if (!a || a.previousElementSibling !== title) {
+        a?.remove();
+        renderVersion(doc, info);
+      }
+    } else if (!a && graceOver) renderVersion(doc, info);
+  };
+  const obs = new MutationObserver(sync);
+  obs.observe(doc.body, { childList: true, subtree: true });
+  sync();
+  setTimeout(() => {
+    graceOver = true;
+    sync();
+  }, graceMs);
+  return obs;
+}
+
 async function mountVersion(doc) {
   try {
     const r = await fetch(new URL(VERSION_PATH, new URL(".", import.meta.url)));
     if (!r.ok) return;
     const info = await r.json();
-    const place = () => renderVersion(doc, info);
-    // The nav may render after this script; wait for its title briefly, then fall back to floating.
-    if (doc.querySelector(".pc-nav-title")) return void place();
-    const obs = new MutationObserver(() => {
-      if (doc.querySelector(".pc-nav-title")) {
-        obs.disconnect();
-        place();
-      }
-    });
-    obs.observe(doc.body, { childList: true, subtree: true });
-    setTimeout(() => {
-      obs.disconnect();
-      place();
-    }, 3000);
+    mountVersionObserver(doc, info);
   } catch {
     /* version is best-effort: never break the page */
   }
