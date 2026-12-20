@@ -5227,6 +5227,9 @@ export async function fetchGithubRequiredChecks(repo: string, token: string): Pr
 
 /** Max pages (100 runs each) of merge-group runs scanned since an enqueue. */
 const MERGE_GROUP_RUN_MAX_PAGES = 10;
+/** Bounded page budget for a failing job's check-run annotations (100 per page): a failure annotation
+ * past the first page (behind warnings/notices) is still evidence (issue #1433 review). */
+const MERGE_GROUP_ANNOTATION_MAX_PAGES = 5;
 
 /** Pure: a run/job conclusion that evicts a merge group — `failure` or `timed_out` (issue #1391). */
 export function isMergeGroupFailureConclusion(conclusion: string | null | undefined): boolean {
@@ -5296,7 +5299,16 @@ export async function fetchMergeGroupFailures(
       // unavailable", never "names nobody": attribution then stays `unattributed` (counted).
       const parts: string[] = [];
       try {
-        const ann = annotationExcerpt((await get(`repos/${repo}/check-runs/${job.id}/annotations?per_page=50`)) ?? "");
+        const all: unknown[] = [];
+        for (let page = 1; page <= MERGE_GROUP_ANNOTATION_MAX_PAGES; page++) {
+          const text = await get(`repos/${repo}/check-runs/${job.id}/annotations?per_page=100&page=${page}`);
+          if (text === null) break;
+          const batch: unknown = JSON.parse(text);
+          if (!Array.isArray(batch)) break;
+          all.push(...batch);
+          if (batch.length < 100) break;
+        }
+        const ann = annotationExcerpt(JSON.stringify(all));
         if (ann !== "") parts.push(ann);
       } catch {
         // best-effort

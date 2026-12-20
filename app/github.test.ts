@@ -2350,6 +2350,23 @@ test("fetchMergeGroupFailures reads the failing job's check-run annotations as e
   assertStringIncludes(got?.failures[0]?.excerpt ?? "", "app/openapiParamExamples.test.ts:12");
 });
 
+test("fetchMergeGroupFailures pages annotations so a failure beyond the first page is evidence (issue #1433 review)", async () => {
+  const ours = { id: 7, workflow_id: 42, head_branch: "gh-readonly-queue/main/pr-5-abc", created_at: "2026-01-02T00:00:00Z", conclusion: "failure" };
+  const warnings = Array.from({ length: 100 }, (_, i) => ({ path: "w.ts", start_line: i, annotation_level: "warning", message: "meh" }));
+  const impl = (async (input: string | URL | Request) => {
+    const url = String(input);
+    const json = (b: unknown) => new Response(JSON.stringify(b), { status: 200 });
+    if (url.includes("/actions/runs?")) return json({ workflow_runs: [ours] });
+    if (url.includes("/runs/7/jobs")) return json({ jobs: [{ id: 70, name: "test", conclusion: "failure" }] });
+    if (url.includes("/check-runs/70/annotations")) {
+      return url.includes("page=2") ? json([{ path: "app/b.ts", start_line: 9, annotation_level: "failure", message: "late boom" }]) : json(warnings);
+    }
+    return new Response("", { status: 200 });
+  }) as typeof fetch;
+  const got = await withTokenFetch(impl, () => fetchMergeGroupFailures("o/r", 5, "2026-01-01T00:00:00Z", "t"));
+  assertStringIncludes(got?.failures[0]?.excerpt ?? "", "app/b.ts:9: late boom");
+});
+
 test("fetchMergeGroupFailures reads a completed failing job while a sibling job of the run is still running (issue #1433 review)", async () => {
   const urls: string[] = [];
   const ours = { id: 7, workflow_id: 42, head_branch: "gh-readonly-queue/main/pr-5-abc", created_at: "2026-01-02T00:00:00Z", status: "in_progress", conclusion: null };
