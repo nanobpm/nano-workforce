@@ -167,6 +167,7 @@
       <bpmn:extensionElements>
         <zeebe:ioMapping>
           <zeebe:input source="=null" target="readinessResolution" />
+          <zeebe:input source="=if probeTimeout = null then null else if matches(probeTimeout, &#34;^P[0-9]+W(T.*)?$&#34;) then &#34;P&#34; + string(number(substring before(substring after(probeTimeout, &#34;P&#34;), &#34;W&#34;)) * 7) + &#34;D&#34; + substring after(probeTimeout, &#34;W&#34;) else if matches(probeTimeout, &#34;^P[0-9]+M$&#34;) then &#34;P&#34; + string(number(substring before(substring after(probeTimeout, &#34;P&#34;), &#34;M&#34;)) * 30) + &#34;D&#34; else if matches(probeTimeout, &#34;^P[0-9]+Y$&#34;) then &#34;P&#34; + string(number(substring before(substring after(probeTimeout, &#34;P&#34;), &#34;Y&#34;)) * 365) + &#34;D&#34; else probeTimeout" target="probeTimeout" />
         </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>f_readiness_gate</bpmn:incoming>

@@ -77,3 +77,15 @@ test("#1393: per-probe poll.timeoutMs below a day — the acknowledged window st
   const engine = await startStalled({ kind: "command", target: "upstream-landed", poll: { timeoutMs: 60_000 } }, "P3D");
   await assertAckWindow(engine, MINUTE, 24 * HOUR);
 });
+
+// PR #1663 review: a DIRECT `feature` start bypasses parseFeatureReadiness, so the process entry must
+// itself normalise a week-based probeTimeout (FEEL duration() rejects weeks) or the timer never arms.
+test("#1393: direct start with probeTimeout P1W — both one-week deadlines still fire", async () => {
+  const engine = await startStalled({ kind: "command", target: "upstream-landed" }, "P1W");
+  await assertAckWindow(engine, 7 * 24 * HOUR, 7 * 24 * HOUR);
+});
+
+test("#1393: direct start with probeTimeout P1WT12H — week+time form normalises too", async () => {
+  const engine = await startStalled({ kind: "command", target: "upstream-landed" }, "P1WT12H");
+  await assertAckWindow(engine, 180 * HOUR, 180 * HOUR);
+});
