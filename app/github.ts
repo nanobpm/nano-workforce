@@ -1988,9 +1988,9 @@ export async function cancelPendingAutoMerge(
 
 /** Resolve ONE review thread by its GraphQL node id (`resolveReviewThread`, issue #1629). `true` when
  * GitHub confirms the thread resolved, `false` on a refused/errored mutation, `null` with no usable
- * transport. The (idempotent) mutation is retried in-process on a transient network/timeout/5xx blip;
- * a TRANSIENT failure that outlasts that budget is rethrown so the caller re-polls instead of treating
- * it as a definitive refusal (issue #1661). Runs under the PR write fence (`withPrWrite`) so a snapshot cached before
+ * transport. A TRANSIENT failure (network, timeout, 5xx, rate limit — incl. an HTTP-200 GraphQL
+ * `RATE_LIMITED`) is rethrown so the caller re-polls and re-validates the thread before retrying,
+ * instead of treating it as a definitive refusal (issue #1661). Runs under the PR write fence (`withPrWrite`) so a snapshot cached before
  * the resolution is dropped and no merge poll reuses the stale unresolved-thread count. */
 export async function resolveReviewThread(
   repo: string,
@@ -2006,10 +2006,10 @@ async function resolveReviewThreadUnfenced(threadId: string, token: string, time
   const call = await strictGraphql(token, timeoutMs);
   if (call === null) return null;
   try {
-    // Resolving an already-resolved thread is a no-op, so a retried mutation is safe.
-    const res = await retryTransientGithub(() =>
-      call("mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{isResolved}}}", { id: threadId }),
-    );
+    // ONE attempt, no in-process retry: a retry here would skip the caller's fresh-thread read and
+    // ownership guard. A transient failure is rethrown so the caller re-polls, and the next pass re-runs
+    // the WHOLE guarded operation (re-read + disposition + ownership) before mutating again.
+    const res = await call("mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{isResolved}}}", { id: threadId });
     const thread =
       isRecord(res) && isRecord(res.data) && isRecord(res.data.resolveReviewThread) && isRecord(res.data.resolveReviewThread.thread)
         ? res.data.resolveReviewThread.thread
@@ -2049,6 +2049,11 @@ async function strictGraphql(token: string, timeoutMs: number): Promise<StrictGr
   };
   return async (query, vars) => {
     const res = await rawCall(query, vars);
+    // An HTTP-200 GraphQL RATE_LIMITED payload is a TRANSIENT failure: surface it as the classified
+    // rate-limit error (not the generic one below) so callers re-poll rather than fail definitively.
+    if (isRecord(res) && Array.isArray(res.errors) && res.errors.some((e) => isRecord(e) && e.type === "RATE_LIMITED")) {
+      throwOnGraphqlErrors(res);
+    }
     if (!isRecord(res) || ("errors" in res && res.errors != null && !(Array.isArray(res.errors) && res.errors.length === 0))) {
       throw new Error("GraphQL response carried errors");
     }
