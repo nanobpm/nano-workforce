@@ -1,3 +1,13 @@
+## [0.311.0](https://github.com/nanobpm/nano-workforce/compare/v0.310.0...v0.311.0) (2026-12-20)
+
+### Features
+
+* **compute:** compare guidance cohorts on cost per successful delivery and quality ([#1685](https://github.com/nanobpm/nano-workforce/issues/1685)) ([31705d8](https://github.com/nanobpm/nano-workforce/commit/31705d815f4980a34c73f599b9d03ac5ab4a5fb5)), closes [#1563](https://github.com/nanobpm/nano-workforce/issues/1563)
+
+### Bug Fixes
+
+* **merge:** never leave a PR closed after a failed fresh-head-run reopen ([#1673](https://github.com/nanobpm/nano-workforce/issues/1673)) ([5edb7f0](https://github.com/nanobpm/nano-workforce/commit/5edb7f06d86771bd07a5984a96b96c4fc9d6fb57)), closes [#1257](https://github.com/nanobpm/nano-workforce/issues/1257)
+
 ## [0.310.0](https://github.com/nanobpm/nano-workforce/compare/v0.309.0...v0.310.0) (2026-12-20)
 
 ### Features
