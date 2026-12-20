@@ -176,7 +176,14 @@ const blankAttrs = (text: string): string =>
  *  lines (4+ spaces or a tab) are examples, never markers. The ONE fence rule every line-start marker
  *  reader shares (agent attribution, assessment acceptance), so an illustrated marker never counts. */
 export function markdownProseLines(body: string): string[] {
-  const out: string[] = [];
+  return markdownProseLinesAt(body).map((p) => p.text);
+}
+
+/** Pure: `markdownProseLines` with each prose line's SOURCE line index (`body.split(/\r?\n/)`), so a
+ *  caller can group prose by its original position even when a line was transformed (the tail after a
+ *  multiline HTML tag closes). The ONE implementation; `markdownProseLines` derives from it. */
+export function markdownProseLinesAt(body: string): { index: number; text: string }[] {
+  const out: { index: number; text: string }[] = [];
   let fence: string | null = null;
   // An open raw-HTML quoting/preformatted block (`<blockquote>`, `<pre>`, …): its content renders as a
   // quote/example, so every line up to its closing tag is skipped (fail closed — Copilot review of #1217).
@@ -302,7 +309,7 @@ export function markdownProseLines(body: string): string[] {
       // The text after the tag's closing `>` is ordinary prose on that line (adversarial review).
       const rest = l.slice(end);
       if (rest.trim() === "") continue;
-      out.push(rest);
+      out.push({ index: idx, text: rest });
       scanTicks(rest);
       if (tickOpen === null) opensTag(rest.replace(/(`+)[\s\S]*?\1/g, ""));
       continue;
@@ -327,13 +334,13 @@ export function markdownProseLines(body: string): string[] {
       if (l.trim() === "") {
         inHtmlBlock = false;
         htmlQuoting = false;
-        out.push(l);
+        out.push({ index: idx, text: l });
         continue;
       }
       if (QUOTING_TAG.test(scrubHtml(l).text)) htmlQuoting = true;
       quoteDepth = Math.max(0, quoteDepth + quoteDelta(l));
       inHtmlComment = opens;
-      if (!htmlQuoting && !opens) out.push(l);
+      if (!htmlQuoting && !opens) out.push({ index: idx, text: l });
       continue;
     }
     if (htmlTag !== null) {
@@ -358,7 +365,7 @@ export function markdownProseLines(body: string): string[] {
     if (l.trim() === "") {
       inQuote = false;
       tickOpen = null;
-      out.push(l);
+      out.push({ index: idx, text: l });
       continue;
     }
     if (/^ {0,3}>/.test(l)) {
@@ -394,14 +401,14 @@ export function markdownProseLines(body: string): string[] {
       quoteDepth = Math.max(0, quoteDelta(l));
       tickOpen = null;
       inHtmlComment = scrubHtml(l).opensComment;
-      if (!htmlQuoting && !inHtmlComment) out.push(l);
+      if (!htmlQuoting && !inHtmlComment) out.push({ index: idx, text: l });
       continue;
     }
     if (/^( {4}|\t)/.test(l)) continue;
     const insideCode = tickOpen !== null;
     scanTicks(l);
     if (insideCode) continue;
-    out.push(l);
+    out.push({ index: idx, text: l });
     // An HTML comment opened mid-line (outside a code span) hides the following lines too — not
     // only one opened at line start (adversarial review of #1217).
     if (tickOpen === null) {

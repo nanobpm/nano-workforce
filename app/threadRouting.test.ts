@@ -226,3 +226,22 @@ test("handoff: a request soft-wrapped across lines of one paragraph hands off (#
   }
   assertEquals(requestsHandoff("Fix the guard.\n\n```\nMaintainer sign-off\nis required\n```\n"), false);
 });
+
+test("#1749 round 5: handoff paragraphs group by source line, flush on blank lines, scope negation", () => {
+  for (const root of [
+    'See <span title="context\n">the note.</span>\n\nPlease escalate.',
+    "No public API changes\n\nPlease escalate this to a maintainer.",
+    "This is not safe and requires a human to decide.",
+  ]) {
+    assertEquals(requestsHandoff(root), true, root);
+  }
+  for (const root of ["No need to escalate this.", "No maintainer approval is required.", "This does not require a human."]) {
+    assertEquals(requestsHandoff(root), false, root);
+  }
+});
+
+test("#1749 round 5: a because-clause reporting a completed fix is not a dispute", () => {
+  assertEquals(isDisputeReply("Working as intended because I fixed the cache key in abc123."), false);
+  assertEquals(isDisputeReply("Not changing this because it was already fixed upstream."), false);
+  assertEquals(isDisputeReply("Working as intended because the caller validates."), true);
+});
