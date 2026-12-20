@@ -19,7 +19,7 @@
 // graph-level rejection (e.g. the compiler's node/edge ceilings) is surfaced as an error mapped back
 // to the intent's input path/issue — the graph is never silently serialized.
 import type { DeliveryEdge, DeliveryGraph, DeliveryNode } from "../nano-generated/api-io.d.ts";
-import { completionPolicyErrors } from "./deliveryGraph.ts";
+import { completionPolicyErrors, validateDeliveryGraph } from "./deliveryGraph.ts";
 import { type CompiledDeliveryGraphSemantic, compileDeliveryGraphSemantic } from "./deliveryGraphCompiler.ts";
 import { deliveryGraphDigest } from "./deliveryRunner.ts";
 import { type IssueIntentError, type NormalizedIssueIntent, parseIssueIntent } from "./issueIntent.ts";
@@ -85,6 +85,8 @@ export interface IssueIntentPreviewError {
   message: string;
   /** For a graph-level rejection: the generated-graph path the compiler reported (`nodes[3].agent`). */
   graphPath?: string;
+  /** For a graph-level rejection: the underlying stable generated-graph code (`too-many-nodes`, …). */
+  graphCode?: string;
 }
 
 export interface IssueIntentPreview {
@@ -106,7 +108,7 @@ function fromParseError(e: IssueIntentError): IssueIntentPreviewError {
 function mapGraphError(
   graph: DeliveryGraph,
   sources: Record<string, IssueIntentNodeSource>,
-  err: { path: string; message: string },
+  err: { path: string; message: string; code?: string },
   code: string,
 ): IssueIntentPreviewError {
   const m = /^(nodes|edges)\[(\d+)\]/.exec(err.path);
@@ -122,6 +124,7 @@ function mapGraphError(
     ...(src ? { issue: src.issue } : {}),
     message: err.message,
     graphPath: err.path,
+    ...(err.code !== undefined ? { graphCode: err.code } : {}),
   };
 }
 
@@ -131,6 +134,12 @@ export async function previewIssueIntent(input: unknown): Promise<IssueIntentPre
   const parsed = parseIssueIntent(input);
   if (!parsed.ok) return { ok: false, errors: parsed.errors.map(fromParseError) };
   const lowered = lowerIssueIntent(parsed.intent);
+  // Validate first so each rejection keeps its stable graph code (the compiler forwards only
+  // `{ path, message }`); the compiler re-runs the same validator, so this adds no second rule set.
+  const invalid = validateDeliveryGraph(lowered.graph);
+  if (invalid.length > 0) {
+    return { ok: false, errors: invalid.map((e) => mapGraphError(lowered.graph, lowered.sources, e, "graph_invalid")) };
+  }
   const compiled = await compileDeliveryGraphSemantic(lowered.graph);
   if (!compiled.ok) {
     return { ok: false, errors: compiled.errors.map((e) => mapGraphError(lowered.graph, lowered.sources, e, "graph_invalid")) };
