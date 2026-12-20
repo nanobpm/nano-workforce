@@ -89,3 +89,20 @@ test("#1393: direct start with probeTimeout P1WT12H — week+time form normalise
   const engine = await startStalled({ kind: "command", target: "upstream-landed" }, "P1WT12H");
   await assertAckWindow(engine, 180 * HOUR, 180 * HOUR);
 });
+
+// PR #1663 review: the engine timer parser accepts week+day combos and surrounding whitespace that
+// FEEL duration() rejects, so the entry normaliser must trim and fold weeks AND days (keeping T…).
+test("#1393: direct start with probeTimeout P1W2D — week+day form normalises", async () => {
+  const engine = await startStalled({ kind: "command", target: "upstream-landed" }, "P1W2D");
+  await assertAckWindow(engine, 9 * 24 * HOUR, 9 * 24 * HOUR);
+});
+
+test("#1393: direct start with probeTimeout P1W2DT6H — week+day+time form normalises", async () => {
+  const engine = await startStalled({ kind: "command", target: "upstream-landed" }, "P1W2DT6H");
+  await assertAckWindow(engine, 222 * HOUR, 222 * HOUR);
+});
+
+test("#1393: direct start with whitespace-padded probeTimeout ' P3D ' — trimmed", async () => {
+  const engine = await startStalled({ kind: "command", target: "upstream-landed" }, " P3D ");
+  await assertAckWindow(engine, 72 * HOUR, 72 * HOUR);
+});
