@@ -2995,16 +2995,24 @@ export function resetDefaultBranchCache(): void {
 }
 
 /** Whether a branch has already *landed* — i.e. it is the head of a `MERGED` PR. Returns:
- *   • `landed`  — a merged PR exists from this branch → the branch is a dead-end target
- *   • `open`    — an open PR exists from it (still alive)
- *   • `unknown` — no PR references it, or no transport (ambiguous → never treated as dead-end)
- * The guard blocks a merge only on a positive `landed` signal, so a valid stacked merge is never
+ *   • `landed`           — a merged PR exists from this branch into `into` (when given)
+ *   • `landed-elsewhere` — it merged, but only into some other branch (e.g. a still-open parent)
+ *   • `open`             — an open PR exists from it (still alive)
+ *   • `unknown`          — no PR references it, or no transport (ambiguous → never a dead-end)
+ * The guard blocks a merge only on a positive landed signal, so a valid stacked merge is never
  * wrongly held. */
 export async function baseBranchLanded(
   repo: string,
   branch: string,
   token: string,
-): Promise<"landed" | "open" | "unknown"> {
+  into?: string,
+): Promise<"landed" | "landed-elsewhere" | "open" | "unknown"> {
+  const verdict = (prs: { merged: boolean; open: boolean; base: string }[]) => {
+    const merged = prs.filter((p) => p.merged);
+    if (merged.length > 0) return !into || merged.some((p) => p.base === into) ? "landed" : "landed-elsewhere";
+    if (prs.some((p) => p.open)) return "open";
+    return "unknown";
+  };
   if (await useGh()) {
     const out = await runGh([
       "pr",
@@ -3016,15 +3024,17 @@ export async function baseBranchLanded(
       "--state",
       "all",
       "--json",
-      "state",
+      "state,baseRefName",
       "--limit",
       "20",
     ], { site: "github.base-branch-landed" });
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
-    const arr = JSON.parse(out) as { state?: string }[];
-    if (arr.some((p) => (p.state ?? "").toUpperCase() === "MERGED")) return "landed";
-    if (arr.some((p) => (p.state ?? "").toUpperCase() === "OPEN")) return "open";
-    return "unknown";
+    const arr = JSON.parse(out) as { state?: string; baseRefName?: string }[];
+    return verdict(arr.map((p) => ({
+      merged: (p.state ?? "").toUpperCase() === "MERGED",
+      open: (p.state ?? "").toUpperCase() === "OPEN",
+      base: p.baseRefName ?? "",
+    })));
   }
   if (!token) return "unknown";
   const owner = repo.split("/")[0];
@@ -3034,10 +3044,12 @@ export async function baseBranchLanded(
   );
   if (!r.ok) throw await githubHttpErrorFrom(r);
   // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
-  const arr = (await r.json()) as { state?: string; merged_at?: string | null }[];
-  if (arr.some((p) => p.merged_at || (p.state ?? "").toUpperCase() === "MERGED")) return "landed";
-  if (arr.some((p) => (p.state ?? "").toLowerCase() === "open")) return "open";
-  return "unknown";
+  const arr = (await r.json()) as { state?: string; merged_at?: string | null; base?: { ref?: string } }[];
+  return verdict(arr.map((p) => ({
+    merged: Boolean(p.merged_at) || (p.state ?? "").toUpperCase() === "MERGED",
+    open: (p.state ?? "").toLowerCase() === "open",
+    base: p.base?.ref ?? "",
+  })));
 }
 
 /** A settled landability verdict, or `waiting` when GitHub hasn't determined it yet (or is

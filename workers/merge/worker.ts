@@ -29,7 +29,17 @@ import { matchTags, tag } from "@nanobpm/urban/effect";
 import { abandonTokenFromUrl } from "../../app/abandon.ts";
 import { taskCompletions } from "../../app/agentCompletion.ts";
 import { githubAssessmentCarryReader, postAssessmentCarried, postAssessmentCarriedStrict } from "../../app/assessmentCarry.ts";
-import { checkBaseTarget, classifyBaseGuard, type DeadEndDeps, resolveDeadEndBase } from "../../app/baseGuard.ts";
+import {
+  advanceDeadEnd,
+  checkBaseTarget,
+  classifyBaseGuard,
+  DEAD_END_INTENT,
+  DEAD_END_REPLAY,
+  DEAD_END_RESOLVED,
+  type DeadEndDeps,
+  landedElsewhereQuestion,
+  pendingDeadEnd,
+} from "../../app/baseGuard.ts";
 import { loadStewardGrants } from "../../app/closerLookSteward.ts";
 import { type HeadReader, makeDefaultReadHead } from "../../app/currentHead.ts";
 import { findPostedCommand, parseRetryAt, postEnqueueCommentWithRetry, retryAtToken } from "../../app/enqueueComment.ts";
@@ -774,32 +784,69 @@ export function makeHandler(deps: {
   // base (typical in a stacked epic) stays the target and reads CLEAN, so nothing else catches it.
   // Best-effort: a transport hiccup leaves `deadEnd:false`, so this never blocks a valid merge.
   const guard = await (deps.checkBase ?? checkBaseTarget)(repo, prNumber, token).catch(() => null);
+  // Issue #899: fix a dead end mechanically instead of escalating. The intent (the old base) is
+  // persisted in the audit BEFORE the retarget, so a redelivery after the retarget — or a replay
+  // agent that returned no status — resumes the replay instead of seeing a PR that already targets
+  // the default branch and landing the old base's commits. Each step is re-derived from GitHub.
+  const audit = app.data.table("merges", "id");
+  const blockedDeadEnd = async (detail: string, question: string): Promise<Out> => {
+    await audit.insert({ pr_key: prKey, outcome: "blocked", method: "base-guard", detail, at: now });
+    return { mergeStatus: "blocked", status: "blocked", mergeBlockMethod: "base-guard", question };
+  };
+  const auditRows = await audit.find({ pr_key: prKey }).catch(() => null);
+  // Fail closed: an unreadable audit could hide a pending replay, so never land past it.
+  if (auditRows === null) return { mergeStatus: "retry" };
+  let pending = pendingDeadEnd(auditRows);
   if (guard && classifyBaseGuard(guard) === "decision-required") {
-    // Issue #899: fix the dead end mechanically instead of escalating — retarget onto the default
-    // branch here; the model replays the PR's own commits when needed and re-arms the merge.
+    if (guard.landed === "landed-elsewhere") {
+      return await blockedDeadEnd(
+        `base '${guard.base}' merged into a branch other than '${guard.defaultBranch}'; not retargeted`,
+        landedElsewhereQuestion(repo, prNumber, guard.base, guard.defaultBranch),
+      );
+    }
+    if (pending?.oldBase !== guard.base) {
+      await audit.insert({ pr_key: prKey, outcome: DEAD_END_INTENT, method: "base-guard", detail: guard.base, at: now });
+      pending = { oldBase: guard.base, dispatches: 0 };
+    }
+  }
+  if (pending) {
+    if (!guard?.base || !guard.defaultBranch) {
+      // Fail closed: a pending replay must never land on an unresolved base read.
+      return { mergeStatus: "retry" };
+    }
     const deadEndDeps: DeadEndDeps = deps.deadEnd ?? {
       retarget: (r, n, b) => updatePrBase(r, n, b, token),
       compare: (r, b, h) => compareCommits(r, b, h, token),
     };
-    const res = await resolveDeadEndBase(repo, prNumber, guard, deadEndDeps);
-    if (res.kind === "failed") {
-      await app.data.table("merges", "id").insert({
-        pr_key: prKey,
-        outcome: "blocked",
-        method: "base-guard",
-        detail: `base '${guard.base}' has already merged into '${guard.defaultBranch}' (dead-end target); retarget failed`,
-        at: now,
-      });
-      return { mergeStatus: "blocked", status: "blocked", mergeBlockMethod: "base-guard", question: res.question };
+    const step = await advanceDeadEnd(
+      {
+        repo,
+        prNumber,
+        oldBase: pending.oldBase,
+        defaultBranch: guard.defaultBranch,
+        prBase: guard.base,
+        head: verifiedHead ?? null,
+        dispatches: pending.dispatches,
+      },
+      deadEndDeps,
+    );
+    if (step.kind === "failed") {
+      return await blockedDeadEnd(`dead-end base '${pending.oldBase}' could not be fixed automatically`, step.question);
     }
-    await app.data.table("merges", "id").insert({
+    if (step.kind === "replay") {
+      await audit.insert({ pr_key: prKey, outcome: DEAD_END_REPLAY, method: "base-guard", detail: pending.oldBase, at: now });
+      return { mergeStatus: "dead-end-base", deadEndRebase: true, deadEndBase: pending.oldBase, deadEndRebaseBrief: step.brief };
+    }
+    await audit.insert({
       pr_key: prKey,
-      outcome: "retargeted",
+      outcome: DEAD_END_RESOLVED,
       method: "base-guard",
-      detail: `base '${guard.base}' had already merged into '${guard.defaultBranch}' — retargeted${res.rebase ? "; replaying own commits" : ""}`,
+      detail: `dead-end base '${pending.oldBase}' resolved onto '${guard.defaultBranch}'`,
       at: now,
     });
-    return { mergeStatus: "dead-end-base", deadEndRebase: res.rebase, deadEndBase: guard.base, deadEndRebaseBrief: res.brief };
+    if (step.kind === "rearm") {
+      return { mergeStatus: "dead-end-base", deadEndRebase: false, deadEndBase: pending.oldBase, deadEndRebaseBrief: null };
+    }
   }
 
   // LAND-TIME DEPENDENCY RE-CHECK (issue #1134): an edge recorded after `deps-cleared` (an overlap
