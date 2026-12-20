@@ -228,7 +228,7 @@ capability):
 | `feature` | `senior:feature` | `plan-fanout` | Implement one planned task → open a PR |
 | `trial-merge` | `senior:trial-merge` | `plan-fanout` | Integration gate: trial-merge a wave, catch semantic conflicts CI can't see |
 | `fix-ci` | `senior:fix-ci` | `merge-loop` | Green a `blocked` PR's failing checks |
-| `rebase` | `senior:rebase` | `merge-loop` | Rebase a conflicting PR up to date with its base |
+| `rebase` | `senior:rebase` | `merge-loop` | Bring a conflicting PR up to date with its base (merge or rebase, per the repo's conflict strategy) |
 | `retro` | `senior:retro` | `retro` | Synthesize a finished epic's learnings and promote the recurring ones |
 | `conformance` | `senior:conformance` | `retro` | Examine a finished epic's implementation against its spec; report met/deviations on the issue, and escalate an unmet/undisclosed deviation to the Tasks inbox as a non-blocking ack |
 
@@ -395,6 +395,7 @@ agent at that URL to author, compile, and submit a graph unaided. See
 | `NANO_PR_WEBHOOK_SECRET` | — | optional shared secret (`x-hook-secret`) for guarded operations (e.g. `GET /app/api/agent`, `/app/api/version`, `/app/api/status`); unset = open |
 | `NANO_PR_AUTO_MERGE` | `1` | after convergence, run the merge stage; `0` = stop at `converged` (review-only). Per-submit override via the positive `autoMerge` field on `start/convergence-loop` |
 | `NANO_PR_MERGE_METHOD` | `squash` | merge method: `squash`, `merge`, or `rebase` |
+| `NANO_CONFLICT_STRATEGY` | — | per-repo conflict strategy, `owner/repo=merge;owner/other=rebase`: how the rebase / fix-ci / review-round agents bring a PR up to date with its base (`merge` = merge the base in, no force-push; `rebase` = rebase in place, `--force-with-lease`). Unset repos: built-in seed (camunda/camunda=`rebase`), else `rebase` when the base branch requires linear history, else `merge`. See docs/agent-guide.md |
 | `NANO_PR_MERGE_ADMIN` | `0` | pass `--admin` to override failing non-required checks (use with care) |
 | `NANO_PR_MAX_CI_FIX_ROUNDS` | `3` | max `senior:fix-ci` attempts to green a `blocked` PR before escalating; `0` disables (escalate immediately), clamped 0–20 |
 | `NANO_PR_MAX_ACK_RETRIES` | `2` | max bounded review-round re-dispatches to recover an ack-only converge block — unacknowledged suppressed advisories and/or unresolved canonical `nano-ack:` threads (`app/convergeGate.ts` `ackOnly`) — before escalating to a human (#796); `0` escalates on the first ack-only block, clamped 0–20 |

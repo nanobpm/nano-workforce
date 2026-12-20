@@ -223,6 +223,15 @@ test("review r3: the NOCASE repo lookup is index-backed (no full scan of lock hi
   assertEquals(plan.some((p) => /USING INDEX ix_repo_locks_repo_nocase_state/.test(p.detail)), true);
 });
 
+test("issue #1595: the coveringLockFor lookups on feature_runs/plan_tasks are index-backed", () => {
+  const { raw } = world();
+  const uses = (sql: string, idx: string) =>
+    (raw.prepare(`EXPLAIN QUERY PLAN ${sql}`).all("k", "k") as { detail: string }[]).some((p) => p.detail.includes(`INDEX ${idx}`));
+  assertEquals(uses(`SELECT feature_key FROM feature_runs WHERE pr_key = ? OR pr_key = ?`, "idx_feature_runs_pr_key"), true);
+  assertEquals(uses(`SELECT plan_key FROM plan_tasks WHERE pr_key = ? OR draft_pr_key = ?`, "idx_plan_tasks_pr_key"), true);
+  assertEquals(uses(`SELECT plan_key FROM plan_tasks WHERE pr_key = ? OR draft_pr_key = ?`, "idx_plan_tasks_draft_pr_key"), true);
+});
+
 test("PR #1330: releaseRepoLocksConfirmed confirms no live lock remains, and fails closed when the release cannot land", async () => {
   const { data, raw, engine } = world();
   feature(raw, "o/r#1", "running", "p1");
@@ -601,6 +610,30 @@ test("review #1392 r8: a takeover by a NEW incarnation drops the old park fence 
   // ...and its own parking release (key 100 < the old fence 400) parks, freeing the lock.
   assertEquals((await releaseRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", processKey: "p-2", park: true, jobKey: "100" })).released, true);
   assertEquals(rowOf().state, "parked");
+});
+
+test("#1494 graph locks: a flagged engine-mismatch run (derived terminal, gates still ACTIVE) keeps and can acquire its step locks", async () => {
+  const { data, raw, engine } = world();
+  // The tracking VIEW's cached terminal edge reads TERMINATED while the poller holds the base row
+  // `running` with the mismatch flag set.
+  raw.exec(`DROP VIEW delivery_graph_runs__tracking`);
+  raw.exec(`CREATE VIEW delivery_graph_runs__tracking AS SELECT *, CASE WHEN engine_mismatch IS NOT NULL THEN 'abandoned' ELSE status END AS derived_status FROM delivery_graph_runs`);
+  graphRun(raw, "g", "running", "p1");
+  raw.prepare(`UPDATE delivery_graph_runs SET engine_mismatch = 'TERMINATED: n3-probe' WHERE run_key = 'g'`).run();
+  lockRow(raw, "g:n0:lock", "p1");
+  assertEquals(await sweepStrandedGraphLocks(data, engine), 0);
+  assertEquals(lockState(raw, "g:n0:lock"), "held");
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "g:n1:lock", mode: "shared", processKey: "p1" })).granted, true);
+});
+
+test("#1494 graph locks: an owner whose engine check was inconclusive this pass keeps its locks", async () => {
+  const { data, raw, engine } = graphWorld();
+  graphRun(raw, "g", "abandoned", "p1");
+  lockRow(raw, "g:n0:lock", "p1");
+  assertEquals(await sweepStrandedGraphLocks(data, engine, new Set(["g"])), 0);
+  assertEquals(lockState(raw, "g:n0:lock"), "held");
+  assertEquals(await sweepStrandedGraphLocks(data, engine), 1);
+  assertEquals(lockState(raw, "g:n0:lock"), "released");
 });
 
 test("issue #1540: N parked PRs re-checking their lock in one poll pass cost ONE tracking-history scan", async () => {

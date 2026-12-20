@@ -16,6 +16,14 @@ recorded as a human decision.
 |----------------|-------------------------------------------------------------------------|
 | `claimedTasks` | an array of JSON strings, one per claimed escalation. Parse each.        |
 
+**Read `priorAgentResult` FIRST.** Each claimed entry carries `priorAgentResult`
+(`{ status, summary, question? }`, or `null` when unknown): the result the previous agent
+reported for the job that led to this escalation (the summary is capped to its last 4 KB).
+The cause of a repeat escalation is usually there — e.g. the PR duplicates one that already
+merged, collides with a rewrite, or the run had no provisioned workspace. An answer derived
+only from the question ("retry") just repeats the failure: if the prior result shows that
+retrying cannot succeed, pick the option that addresses that cause, or abstain.
+
 Each parsed entry carries:
 
 | field                 | meaning                                                        |
@@ -72,7 +80,8 @@ also carries `closerLook: { head, round, maxRounds, capReached }`. For it:
    `gh api repos/<repo>/pulls/<n>/reviews`), and CI (`gh pr checks`).
 2. **Abstain** (leave it for a human) when the finding touches **security, credentials or secrets,
    auth**, **data loss**, a **breaking API or wire change**, or a **design or scope question**;
-   when you cannot decide; or when the loop guard trips. The host enforces the same rules and will
+   when you cannot decide; or when the closer-look loop guard trips (`closerLook.round` is greater
+   than `closerLook.maxRounds + 1` — see 4). The host enforces the same rules and will
    abstain for you if any of those surfaces appears in the verdict or your assessment.
 3. Otherwise decide:
    - **accept** — the finding is vague, minor or already handled. **File one follow-up issue per
@@ -82,10 +91,14 @@ also carries `closerLook: { head, round, maxRounds, capReached }`. For it:
      accept with no valid follow-up reference (an issue URL or `owner/repo#N`) is abstained by the host.
    - **fix** — a real bug: give a concrete send-back in `assessment.instructions` (what to change
      **plus a test**).
-4. When `closerLook.capReached` is true the PR has hit the round cap
-   (`NANO_CLOSER_LOOK_MAX_ROUNDS`, default 3): **accept with deferred follow-ups** (file them) unless an
-   abstain rule applies. List those follow-ups in `assessment.followUps`; without at least one the
-   host abstains instead of accepting.
+4. Round limits (`NANO_CLOSER_LOOK_MAX_ROUNDS`, default 3; `closerLook.round` = the steward
+   closer-look rounds already resolved on this PR + 1):
+   - rounds `1 … maxRounds` (`capReached` false): assess normally — accept or fix.
+   - round `maxRounds + 1` (`capReached` true — the cap is reached): **accept with deferred
+     follow-ups** (file them) unless an abstain rule applies. List those follow-ups in
+     `assessment.followUps`; without at least one the host abstains instead of accepting.
+   - any later round (the PR escalated again after the cap's default accept): the loop guard
+     trips — abstain; the host abstains for you regardless.
 
 Return the entry as `outcome: "resolved"` with an `assessment` object (the host builds the form
 variables itself — omit `variables`) and a non-blank `evidence`:
