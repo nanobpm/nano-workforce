@@ -89,8 +89,10 @@ export function withDeadEndContext(v: Vars, question: string): string {
   if (oldBase === null) return question;
   return (
     `Dead-end base: this PR's base '${oldBase}' had already merged, so the merge loop retargeted it to the default branch ` +
-    `and tried to replay only its own commits (git rebase --onto <default> origin/${oldBase}), but that replay failed. ` +
-    `Replay the commits by hand, then reply to retry.\n\n${question}`
+    `and tried to replay only its own commits onto the default branch, but that replay failed. ` +
+    `Replay the commits by hand from refs fetched from the BASE repository (never origin, which is the contributor's fork in a fork PR): ` +
+    `git remote add nano-base https://github.com/<repo>.git; git fetch nano-base <default>; ` +
+    `git rebase --onto refs/remotes/nano-base/<default> <fork point from '${oldBase}'> — then reply to retry.\n\n${question}`
   );
 }
 

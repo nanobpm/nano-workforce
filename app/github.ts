@@ -4143,6 +4143,9 @@ export interface CommitComparison {
   /** The compared head commits' messages (GitHub returns up to 250), when the response lists them.
    *  Used to tie a recovered branch's commits to its issue (issue #1138). */
   readonly commitMessages?: readonly string[];
+  /** The merge base of the two refs (`merge_base_commit.sha`), when the response carries a valid SHA.
+   *  Used to pin a dead-end base's immutable replay cutoff (issue #899). */
+  readonly mergeBase?: string;
 }
 
 export async function compareCommits(
@@ -4158,7 +4161,7 @@ export async function compareCommits(
   const apiPath = `repos/${repo}/compare/${enc(base)}...${enc(head)}`;
   const parse = (body: string): CommitComparison => {
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
-    const j = JSON.parse(body) as { status?: unknown; ahead_by?: unknown; behind_by?: unknown; commits?: unknown };
+    const j = JSON.parse(body) as { status?: unknown; ahead_by?: unknown; behind_by?: unknown; commits?: unknown; merge_base_commit?: unknown };
     const status = j.status === "ahead" || j.status === "behind" || j.status === "identical" || j.status === "diverged" ? j.status : "diverged";
     // Validate the commit counts at THIS transport boundary rather than lean on the downstream
     // `Number.isInteger` gate (Copilot review of #819). A bare `Number(j.ahead_by ?? 0)` silently
@@ -4184,7 +4187,9 @@ export async function compareCommits(
           return typeof msg === "string" ? [msg] : [];
         })
       : undefined;
-    const counts: CommitComparison = { status, aheadBy: count(j.ahead_by, "ahead_by"), behindBy: count(j.behind_by, "behind_by") };
+    const mb = j.merge_base_commit && typeof j.merge_base_commit === "object" && "sha" in j.merge_base_commit ? j.merge_base_commit.sha : undefined;
+    const mergeBase = typeof mb === "string" && /^[0-9a-f]{40}$/.test(mb) ? mb : undefined;
+    const counts: CommitComparison = { status, aheadBy: count(j.ahead_by, "ahead_by"), behindBy: count(j.behind_by, "behind_by"), ...(mergeBase ? { mergeBase } : {}) };
     return commitMessages ? { ...counts, commitMessages } : counts;
   };
   if (await useGh()) {

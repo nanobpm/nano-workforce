@@ -99,8 +99,8 @@ export type DeadEndStep =
 export interface DeadEndDeps {
   /** Retarget the PR's base. Resolves `null` when no transport is usable; throws on a refusal. */
   retarget: (repo: string, number: number, base: string) => Promise<"updated" | null>;
-  /** GitHub's ancestry verdict for `compare/<base>...<head>`; `null` when unknown. */
-  compare: (repo: string, base: string, head: string) => Promise<{ status: string } | null>;
+  /** GitHub's ancestry verdict for `compare/<base>...<head>` (with its merge base); `null` when unknown. */
+  compare: (repo: string, base: string, head: string) => Promise<{ status: string; mergeBase?: string } | null>;
 }
 
 /** How many replay dispatches an unconfirmed replay gets before it escalates. */
@@ -115,21 +115,72 @@ export const DEAD_END_INTENT = "dead-end-intent";
 export const DEAD_END_REPLAY = "replay-dispatched";
 export const DEAD_END_RESOLVED = "dead-end-resolved";
 
+const SHA_RE = /^[0-9a-f]{40}$/;
+
+/** The intent row's `detail`: the old base AND the immutable replay cutoff — the merge base of the old
+ * base and the PR head, pinned when the dead end was first seen. The cutoff (not the old base's live
+ * tip) is the replay boundary: the old base can advance after the child branched or after it landed,
+ * so `compare(<old-base>...<head>)` can read `diverged` before any replay ever happened. */
+export function encodeDeadEndIntent(oldBase: string, cutoff: string): string {
+  return JSON.stringify({ oldBase, cutoff });
+}
+
+/** The replay-dispatch row's `detail`, keyed by the job that dispatched it so a redelivered job whose
+ * completion failed is charged once, not once per delivery. */
+export function encodeDeadEndReplay(oldBase: string, jobKey: string): string {
+  return JSON.stringify({ oldBase, jobKey });
+}
+
+function parseDetail(detail: unknown): Record<string, unknown> | null {
+  if (typeof detail !== "string" || !detail.startsWith("{")) return null;
+  try {
+    const j: unknown = JSON.parse(detail);
+    return j && typeof j === "object" && !Array.isArray(j) ? Object.fromEntries(Object.entries(j)) : null;
+  } catch {
+    return null;
+  }
+}
+
+export interface PendingDeadEnd {
+  oldBase: string;
+  /** The immutable replay cutoff, or `null` when it was never established (a legacy intent row) —
+   * {@link advanceDeadEnd} then fails closed rather than guessing a boundary. */
+  cutoff: string | null;
+  /** Distinct replay handoffs charged so far (excluding `currentJobKey`'s own). */
+  dispatches: number;
+  /** Whether `currentJobKey` already recorded a dispatch (a redelivery of the same handoff). */
+  dispatchedByCurrentJob: boolean;
+}
+
 /** The pending dead-end replay recorded in a PR's audit rows, or `null` when none is open. */
 export function pendingDeadEnd(
   rows: readonly { id?: unknown; method?: unknown; outcome?: unknown; detail?: unknown }[],
-): { oldBase: string; dispatches: number } | null {
+  currentJobKey = "",
+): PendingDeadEnd | null {
   const own = rows
     .map((r, idx) => ({ r, ord: typeof r.id === "number" ? r.id : idx }))
     .filter(({ r }) => r.method === "base-guard")
     .sort((a, b) => a.ord - b.ord);
-  let pending: { oldBase: string; dispatches: number } | null = null;
-  for (const { r } of own) {
-    if (r.outcome === DEAD_END_INTENT && typeof r.detail === "string" && r.detail) pending = { oldBase: r.detail, dispatches: 0 };
-    else if (r.outcome === DEAD_END_RESOLVED) pending = null;
-    else if (r.outcome === DEAD_END_REPLAY && pending) pending.dispatches += 1;
+  let pending: { oldBase: string; cutoff: string | null; handoffs: Set<string> } | null = null;
+  for (const { r, ord } of own) {
+    if (r.outcome === DEAD_END_INTENT && typeof r.detail === "string" && r.detail) {
+      const j = parseDetail(r.detail);
+      if (j) {
+        const oldBase = typeof j.oldBase === "string" ? j.oldBase : "";
+        if (!oldBase) continue;
+        pending = { oldBase, cutoff: typeof j.cutoff === "string" && SHA_RE.test(j.cutoff) ? j.cutoff : null, handoffs: new Set() };
+      } else {
+        pending = { oldBase: r.detail, cutoff: null, handoffs: new Set() };
+      }
+    } else if (r.outcome === DEAD_END_RESOLVED) pending = null;
+    else if (r.outcome === DEAD_END_REPLAY && pending) {
+      const jobKey = parseDetail(r.detail)?.jobKey;
+      pending.handoffs.add(typeof jobKey === "string" && jobKey ? `job:${jobKey}` : `row:${ord}`);
+    }
   }
-  return pending;
+  if (!pending) return null;
+  const mine = currentJobKey !== "" && pending.handoffs.has(`job:${currentJobKey}`);
+  return { oldBase: pending.oldBase, cutoff: pending.cutoff, dispatches: pending.handoffs.size - (mine ? 1 : 0), dispatchedByCurrentJob: mine };
 }
 
 /** Did the old base land as real ancestry of the default branch (a merge commit / fast-forward)?
@@ -141,24 +192,34 @@ export function oldBaseIsAncestor(cmp: { status: string } | null): boolean {
   return cmp !== null && (cmp.status === "behind" || cmp.status === "identical");
 }
 
-/** Does the head still contain the old base's tip? `compare/<old-base>...<head>` reads
- * `ahead`/`identical` exactly when it does — i.e. the replay has not happened. Unknown fails closed. */
+/** Does the head still contain the replay cutoff? `compare/<cutoff>...<head>` reads `ahead`/`identical`
+ * exactly when it does — i.e. the replay has not happened. Unknown fails closed. */
 export function headContainsOldBase(cmp: { status: string } | null): boolean {
   return cmp === null || cmp.status === "ahead" || cmp.status === "identical";
 }
 
+/** POSIX single-quote a value for a copy-pasteable shell command: every interpolated branch name / ref
+ * is inert (no `$VAR`, backtick, or `$(…)` expansion), whatever characters git allows in it. */
+export function shq(v: string): string {
+  return `'${v.replace(/'/g, `'\\''`)}'`;
+}
+
 /** The instructions handed to the `senior:rebase` agent for the squash/rebase-merged-base case.
- * Both refs are fetched from the BASE repository through the `nano-base` remote — in a fork PR
- * `origin` is the contributor's fork, which may lack (or hold stale copies of) these branches. */
-export function deadEndRebaseBrief(repo: string, oldBase: string, defaultBranch: string): string {
+ * The default branch is fetched from the BASE repository through the `nano-base` remote — in a fork
+ * PR `origin` is the contributor's fork — and the replay starts at the pinned `cutoff` SHA (the
+ * immutable fork point from the old base), never the old base's live tip. Every interpolated value is
+ * shell-quoted. */
+export function deadEndRebaseBrief(repo: string, oldBase: string, defaultBranch: string, cutoff: string): string {
+  const url = shq(`https://github.com/${repo}.git`);
   return (
     "\n\n---\n\n## Dead-end base: replay only this PR's own commits\n\n" +
-    `This PR was stacked on '${oldBase}', which has already landed in '${defaultBranch}' by squash or rebase, ` +
-    `so its commits are not ancestors of '${defaultBranch}'. The merge loop has retargeted the PR to '${defaultBranch}'. ` +
-    `Ignore the conflictStrategy for this attempt and replay ONLY the PR's own commits, fetching both refs from the base repository:\n\n` +
-    `    git remote add nano-base https://github.com/${repo}.git 2>/dev/null || git remote set-url nano-base https://github.com/${repo}.git\n` +
-    `    git fetch nano-base ${defaultBranch} ${oldBase}\n` +
-    `    git rebase --onto nano-base/${defaultBranch} nano-base/${oldBase}\n\n` +
+    `This PR was stacked on ${shq(oldBase)}, which has already landed in ${shq(defaultBranch)} by squash or rebase, ` +
+    `so its commits are not ancestors of ${shq(defaultBranch)}. The merge loop has retargeted the PR to ${shq(defaultBranch)}. ` +
+    `Ignore the conflictStrategy for this attempt and replay ONLY the PR's own commits — those after the fork point ${cutoff} — ` +
+    `onto the default branch fetched from the base repository (run these commands verbatim; every value is already quoted):\n\n` +
+    `    git remote add nano-base ${url} 2>/dev/null || git remote set-url nano-base ${url}\n` +
+    `    git fetch nano-base ${shq(`refs/heads/${defaultBranch}:refs/remotes/nano-base/${defaultBranch}`)}\n` +
+    `    git rebase --onto ${shq(`refs/remotes/nano-base/${defaultBranch}`)} ${shq(cutoff)}\n\n` +
     "Resolve any conflicts, then force-push (with lease) the branch to `origin`. Do not merge the old base or the default branch into it."
   );
 }
@@ -170,12 +231,15 @@ export function deadEndQuestion(
   oldBase: string,
   defaultBranch: string,
   failure: string,
+  cutoff: string | null = null,
 ): string {
+  const from = cutoff ? shq(cutoff) : `"$(git merge-base ${shq(`refs/remotes/nano-base/${oldBase}`)} HEAD)"`;
   return (
     `Dead-end base: this PR targets '${oldBase}', which has already merged, so merging it would never reach '${defaultBranch}'. ` +
     `The merge loop tried to fix it automatically but ${failure}. ` +
-    `Retarget it (gh pr edit ${prNumber} --repo ${repo} --base ${defaultBranch}) and, if '${oldBase}' was squash- or rebase-merged, ` +
-    `replay only this PR's own commits (git rebase --onto <base-remote>/${defaultBranch} <base-remote>/${oldBase}), then reply to retry.`
+    `Retarget it (gh pr edit ${prNumber} --repo ${shq(repo)} --base ${shq(defaultBranch)}) and, if '${oldBase}' was squash- or rebase-merged, ` +
+    `replay only this PR's own commits from the base repository (nano-base = https://github.com/${repo}.git): ` +
+    `git rebase --onto ${shq(`refs/remotes/nano-base/${defaultBranch}`)} ${from} — then reply to retry.`
   );
 }
 
@@ -186,7 +250,7 @@ export function landedElsewhereQuestion(repo: string, prNumber: number, oldBase:
   return (
     `Dead-end base: this PR targets '${oldBase}', which has already merged — but not into '${defaultBranch}', ` +
     `so its parent changes have not reached '${defaultBranch}' yet. Retargeting it automatically would drop them. ` +
-    `Retarget it onto the branch '${oldBase}' merged into (gh pr edit ${prNumber} --repo ${repo} --base <branch>), then reply to retry.`
+    `Retarget it onto the branch '${oldBase}' merged into (gh pr edit ${prNumber} --repo ${shq(repo)} --base <branch>), then reply to retry.`
   );
 }
 
@@ -194,13 +258,23 @@ export function landedElsewhereQuestion(repo: string, prNumber: number, oldBase:
  * a redelivery or an unconfirmed replay resumes where it stopped:
  *   1. retarget the PR onto the default branch if it does not target it yet;
  *   2. when the old base is not an ancestor of the default branch and the head still contains the
- *      old base's tip, dispatch the replay (bounded by {@link DEAD_END_REPLAY_MAX});
+ *      pinned cutoff, dispatch the replay (bounded by {@link DEAD_END_REPLAY_MAX}); a missing cutoff
+ *      fails closed (escalates) — the boundary is never guessed from the old base's live tip;
  *   3. otherwise the fix is done — `rearm` if this call retargeted, else `done`. */
 export async function advanceDeadEnd(
-  args: { repo: string; prNumber: number; oldBase: string; defaultBranch: string; prBase: string; head: string | null; dispatches: number },
+  args: {
+    repo: string;
+    prNumber: number;
+    oldBase: string;
+    cutoff: string | null;
+    defaultBranch: string;
+    prBase: string;
+    head: string | null;
+    dispatches: number;
+  },
   deps: DeadEndDeps,
 ): Promise<DeadEndStep> {
-  const { repo, prNumber, oldBase, defaultBranch } = args;
+  const { repo, prNumber, oldBase, defaultBranch, cutoff } = args;
   let retargeted = false;
   if (args.prBase !== defaultBranch) {
     let res: "updated" | null;
@@ -208,24 +282,30 @@ export async function advanceDeadEnd(
       res = await deps.retarget(repo, prNumber, defaultBranch);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      return { kind: "failed", question: deadEndQuestion(repo, prNumber, oldBase, defaultBranch, `retargeting it to '${defaultBranch}' failed (${msg})`) };
+      return { kind: "failed", question: deadEndQuestion(repo, prNumber, oldBase, defaultBranch, `retargeting it to '${defaultBranch}' failed (${msg})`, cutoff) };
     }
     if (res === null) {
-      return { kind: "failed", question: deadEndQuestion(repo, prNumber, oldBase, defaultBranch, "no GitHub transport was available to retarget it") };
+      return { kind: "failed", question: deadEndQuestion(repo, prNumber, oldBase, defaultBranch, "no GitHub transport was available to retarget it", cutoff) };
     }
     retargeted = true;
   }
   const ancestor = oldBaseIsAncestor(await deps.compare(repo, defaultBranch, oldBase).catch(() => null));
   if (!ancestor) {
-    const headCmp = args.head ? await deps.compare(repo, oldBase, args.head).catch(() => null) : null;
+    if (cutoff === null) {
+      return {
+        kind: "failed",
+        question: deadEndQuestion(repo, prNumber, oldBase, defaultBranch, `the replay boundary (the fork point from '${oldBase}') could not be established`),
+      };
+    }
+    const headCmp = args.head ? await deps.compare(repo, cutoff, args.head).catch(() => null) : null;
     if (headContainsOldBase(headCmp)) {
       if (args.dispatches >= DEAD_END_REPLAY_MAX) {
         return {
           kind: "failed",
-          question: deadEndQuestion(repo, prNumber, oldBase, defaultBranch, `${args.dispatches} replay attempt(s) did not remove '${oldBase}''s commits from the head`),
+          question: deadEndQuestion(repo, prNumber, oldBase, defaultBranch, `${args.dispatches} replay attempt(s) did not remove '${oldBase}''s commits from the head`, cutoff),
         };
       }
-      return { kind: "replay", brief: deadEndRebaseBrief(repo, oldBase, defaultBranch) };
+      return { kind: "replay", brief: deadEndRebaseBrief(repo, oldBase, defaultBranch, cutoff) };
     }
   }
   return retargeted ? { kind: "rearm" } : { kind: "done" };

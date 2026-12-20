@@ -2518,6 +2518,29 @@ test("#899: a squash-merged dead-end base replays only the PR's own commits, the
   assertEquals((await engine.searchUserTasks({})).filter((t) => t.elementId === "wait-merge-answer").length, 0);
 });
 
+test("#899: a dead-end replay honours the rebase budget — exhausted, it classifies with the dead-end context and dispatches no agent", async () => {
+  let dispatched = 0;
+  let classifiedBase: unknown = null;
+  const engine = await boot({
+    vars: { rebaseMax: 0 },
+    responses: {
+      "pr.merge": { mergeStatus: "dead-end-base", deadEndRebase: true, deadEndBase: "feat/x", deadEndRebaseBrief: "replay" },
+      "senior:rebase": () => {
+        dispatched += 1;
+        return { status: "rebased" };
+      },
+      "pr.rebase-failure": (job) => {
+        classifiedBase = job.variables.deadEndBase;
+        return { rebaseFailureAction: "escalate", rebaseFailureQuestion: "Dead-end base: budget exhausted." };
+      },
+    },
+  });
+  await driveToAttempt(engine);
+  assertEquals(dispatched, 0);
+  assertEquals(classifiedBase, "feat/x");
+  await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
+});
+
 test("#899: a failed dead-end replay escalates with the dead-end question", async () => {
   const engine = await boot({
     responses: {

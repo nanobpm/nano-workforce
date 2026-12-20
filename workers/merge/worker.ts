@@ -37,6 +37,8 @@ import {
   DEAD_END_REPLAY,
   DEAD_END_RESOLVED,
   type DeadEndDeps,
+  encodeDeadEndIntent,
+  encodeDeadEndReplay,
   landedElsewhereQuestion,
   pendingDeadEnd,
 } from "../../app/baseGuard.ts";
@@ -796,7 +798,8 @@ export function makeHandler(deps: {
   const auditRows = await audit.find({ pr_key: prKey }).catch(() => null);
   // Fail closed: an unreadable audit could hide a pending replay, so never land past it.
   if (auditRows === null) return { mergeStatus: "retry" };
-  let pending = pendingDeadEnd(auditRows);
+  const jobKey = job.jobKey == null ? "" : String(job.jobKey);
+  let pending = pendingDeadEnd(auditRows, jobKey);
   if (guard && classifyBaseGuard(guard) === "decision-required") {
     if (guard.landed === "landed-elsewhere") {
       return await blockedDeadEnd(
@@ -805,48 +808,73 @@ export function makeHandler(deps: {
       );
     }
     if (pending?.oldBase !== guard.base) {
-      await audit.insert({ pr_key: prKey, outcome: DEAD_END_INTENT, method: "base-guard", detail: guard.base, at: now });
-      pending = { oldBase: guard.base, dispatches: 0 };
+      // Pin the IMMUTABLE replay cutoff now, while the head still sits on the old base: the merge base
+      // of the old base and the head (the child's fork point). The old base's live tip is NOT a safe
+      // boundary — it can advance after the child branched or after it landed. Fail closed (retry,
+      // never land) when the cutoff cannot be established.
+      const cmp = verifiedHead
+        ? await (deps.deadEnd?.compare ?? ((r: string, b: string, h: string) => compareCommits(r, b, h, token)))(repo, guard.base, verifiedHead).catch(() => null)
+        : null;
+      const cutoff = cmp?.mergeBase && /^[0-9a-f]{40}$/.test(cmp.mergeBase) ? cmp.mergeBase : null;
+      if (cutoff === null) return { mergeStatus: "retry" };
+      await audit.insert({ pr_key: prKey, outcome: DEAD_END_INTENT, method: "base-guard", detail: encodeDeadEndIntent(guard.base, cutoff), at: now });
+      pending = { oldBase: guard.base, cutoff, dispatches: 0, dispatchedByCurrentJob: false };
     }
   }
   if (pending) {
+    const open = pending;
     if (!guard?.base || !guard.defaultBranch) {
       // Fail closed: a pending replay must never land on an unresolved base read.
       return { mergeStatus: "retry" };
     }
-    const deadEndDeps: DeadEndDeps = deps.deadEnd ?? {
-      retarget: (r, n, b) => updatePrBase(r, n, b, token),
-      compare: (r, b, h) => compareCommits(r, b, h, token),
-    };
-    const step = await advanceDeadEnd(
-      {
-        repo,
-        prNumber,
-        oldBase: pending.oldBase,
-        defaultBranch: guard.defaultBranch,
-        prBase: guard.base,
-        head: verifiedHead ?? null,
-        dispatches: pending.dispatches,
-      },
-      deadEndDeps,
-    );
-    if (step.kind === "failed") {
-      return await blockedDeadEnd(`dead-end base '${pending.oldBase}' could not be fixed automatically`, step.question);
-    }
-    if (step.kind === "replay") {
-      await audit.insert({ pr_key: prKey, outcome: DEAD_END_REPLAY, method: "base-guard", detail: pending.oldBase, at: now });
-      return { mergeStatus: "dead-end-base", deadEndRebase: true, deadEndBase: pending.oldBase, deadEndRebaseBrief: step.brief };
-    }
-    await audit.insert({
-      pr_key: prKey,
-      outcome: DEAD_END_RESOLVED,
-      method: "base-guard",
-      detail: `dead-end base '${pending.oldBase}' resolved onto '${guard.defaultBranch}'`,
-      at: now,
+    const base = guard.base;
+    const defaultBranch = guard.defaultBranch;
+    // The retarget and the replay dispatch are GitHub side effects: run them under the dependency lock,
+    // after a LATE operator-hold re-check, so a hold placed during the review/base/audit reads above
+    // (intent withdrawn, PR re-drafted) refuses them without touching GitHub.
+    const step = await withDependencyLock(prKey, async (): Promise<Out | null> => {
+      const hold = await lateHold();
+      if (hold !== null) {
+        await audit.insert({ pr_key: prKey, outcome: "blocked", method: "operator-hold", detail: hold, at: now });
+        return {
+          mergeStatus: "blocked",
+          status: "blocked",
+          mergeBlockMethod: "operator-hold",
+          question: `Merge refused: ${hold}. The dead-end base '${open.oldBase}' was not retargeted or replayed. Release the hold and reply to retry, or cancel the run.`,
+        };
+      }
+      const deadEndDeps: DeadEndDeps = deps.deadEnd ?? {
+        retarget: (r, n, b) => updatePrBase(r, n, b, token),
+        compare: (r, b, h) => compareCommits(r, b, h, token),
+      };
+      const next = await advanceDeadEnd(
+        { repo, prNumber, oldBase: open.oldBase, cutoff: open.cutoff, defaultBranch, prBase: base, head: verifiedHead ?? null, dispatches: open.dispatches },
+        deadEndDeps,
+      );
+      if (next.kind === "failed") {
+        return await blockedDeadEnd(`dead-end base '${open.oldBase}' could not be fixed automatically`, next.question);
+      }
+      if (next.kind === "replay") {
+        // Charge each handoff ONCE: a redelivery of this job (its completion failed) replays the
+        // recorded decision instead of inserting a second dispatch row.
+        if (!open.dispatchedByCurrentJob) {
+          await audit.insert({ pr_key: prKey, outcome: DEAD_END_REPLAY, method: "base-guard", detail: encodeDeadEndReplay(open.oldBase, jobKey), at: now });
+        }
+        return { mergeStatus: "dead-end-base", deadEndRebase: true, deadEndBase: open.oldBase, deadEndRebaseBrief: next.brief };
+      }
+      await audit.insert({
+        pr_key: prKey,
+        outcome: DEAD_END_RESOLVED,
+        method: "base-guard",
+        detail: `dead-end base '${open.oldBase}' resolved onto '${defaultBranch}'`,
+        at: now,
+      });
+      if (next.kind === "rearm") {
+        return { mergeStatus: "dead-end-base", deadEndRebase: false, deadEndBase: open.oldBase, deadEndRebaseBrief: null };
+      }
+      return null;
     });
-    if (step.kind === "rearm") {
-      return { mergeStatus: "dead-end-base", deadEndRebase: false, deadEndBase: pending.oldBase, deadEndRebaseBrief: null };
-    }
+    if (step !== null) return step;
   }
 
   // LAND-TIME DEPENDENCY RE-CHECK (issue #1134): an edge recorded after `deps-cleared` (an overlap

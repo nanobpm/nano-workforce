@@ -2547,6 +2547,8 @@ test("pr.merge #1505: a backstop read that fails once then recovers does NOT esc
 });
 
 // Issue #899: a dead-end base is retargeted onto the default branch instead of escalating.
+const DEAD_END_CUT = "c".repeat(40);
+const DEAD_END_INTENT_DETAIL = JSON.stringify({ oldBase: "feat/x", cutoff: DEAD_END_CUT });
 type Landed = "landed" | "landed-elsewhere" | "open" | "unknown";
 function deadEndHandler(
   opts: { landed: Landed; compare: string | null; headCompare?: string | null; retargetFails?: boolean; base?: string },
@@ -2565,7 +2567,7 @@ function deadEndHandler(
       },
       compare: async (_r, b) => {
         const s = b === "main" ? opts.compare : opts.headCompare === undefined ? "ahead" : opts.headCompare;
-        return s === null ? null : { status: s };
+        return s === null ? null : { status: s, mergeBase: DEAD_END_CUT };
       },
     },
   });
@@ -2592,7 +2594,8 @@ test("pr.merge #899: a squash-merged base is retargeted and replays only the PR'
     assertEquals(out.mergeStatus, "dead-end-base");
     assertEquals(out.deadEndRebase, true);
     assertEquals(out.deadEndBase, "feat/x");
-    assertEquals(/git rebase --onto nano-base\/main nano-base\/feat\/x/.test(String(out.deadEndRebaseBrief)), true);
+    assertEquals(String(out.deadEndRebaseBrief).includes(`git rebase --onto 'refs/remotes/nano-base/main' '${DEAD_END_CUT}'`), true);
+    assertEquals(stores.merges[0].detail, DEAD_END_INTENT_DETAIL); // the immutable cutoff is pinned with the intent
     assertEquals(retargets, ["main"]);
     assertEquals(stores.merges.map((r) => r.outcome), ["dead-end-intent", "replay-dispatched"]);
   });
@@ -2601,7 +2604,7 @@ test("pr.merge #899: a squash-merged base is retargeted and replays only the PR'
 test("pr.merge #899: the intent survives a redelivery / unconfirmed replay — a PR already on main still replays, then escalates", async () => {
   await withGithub(mergifyRoutes, async () => {
     const { app, stores } = fakeApp();
-    stores.merges.push({ id: 1, pr_key: "acme/widgets#7", method: "base-guard", outcome: "dead-end-intent", detail: "feat/x" });
+    stores.merges.push({ id: 1, pr_key: "acme/widgets#7", method: "base-guard", outcome: "dead-end-intent", detail: DEAD_END_INTENT_DETAIL });
     const retargets: string[] = [];
     const h = deadEndHandler({ landed: "unknown", compare: "diverged", base: "main" }, retargets);
     const first = (await h(DEAD_END_JOB, app)) as Record<string, unknown>;
@@ -2618,7 +2621,7 @@ test("pr.merge #899: the intent survives a redelivery / unconfirmed replay — a
 test("pr.merge #899: an interrupted retarget resumes on redelivery without a second intent row", async () => {
   await withGithub(mergifyRoutes, async () => {
     const { app, stores } = fakeApp();
-    stores.merges.push({ id: 1, pr_key: "acme/widgets#7", method: "base-guard", outcome: "dead-end-intent", detail: "feat/x" });
+    stores.merges.push({ id: 1, pr_key: "acme/widgets#7", method: "base-guard", outcome: "dead-end-intent", detail: DEAD_END_INTENT_DETAIL });
     const retargets: string[] = [];
     const out = (await deadEndHandler({ landed: "landed", compare: "diverged" }, retargets)(DEAD_END_JOB, app)) as Record<string, unknown>;
     assertEquals(out.deadEndRebase, true);
@@ -2645,6 +2648,55 @@ test("pr.merge #899: a failed retarget escalates with the dead-end-base question
     assertEquals(out.mergeStatus, "blocked");
     assertEquals(out.mergeBlockMethod, "base-guard");
     assertEquals(/^Dead-end base: .*retargeting it to 'main' failed \(HTTP 422\)/.test(String(out.question)), true);
+  });
+});
+
+test("pr.merge #899: a redelivered replay handoff (same job key) is charged once", async () => {
+  await withGithub(mergifyRoutes, async () => {
+    const { app, stores } = fakeApp();
+    const h = deadEndHandler({ landed: "landed", compare: "diverged" }, []);
+    const job = { ...DEAD_END_JOB, jobKey: "42" };
+    for (let i = 0; i < 3; i++) assertEquals(((await h(job, app)) as Record<string, unknown>).deadEndRebase, true);
+    assertEquals(stores.merges.filter((r) => r.outcome === "replay-dispatched").length, 1);
+  });
+});
+
+test("pr.merge #899: an unresolvable replay cutoff fails closed without recording intent or retargeting", async () => {
+  await withGithub(mergifyRoutes, async () => {
+    const { app, stores } = fakeApp();
+    const retargets: string[] = [];
+    const h = makeHandler({
+      readReview: async () => ({ body: "lgtm", commitId: "abcdef1234567" }),
+      readHeadSha: async () => "abcdef1234567",
+      checkBase: async () => ({ deadEnd: true, base: "feat/x", defaultBranch: "main", landed: "landed" }),
+      deadEnd: { retarget: async (_r, _n, b) => (retargets.push(b), "updated"), compare: async () => ({ status: "diverged" }) },
+    });
+    const out = (await h(DEAD_END_JOB, app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "retry");
+    assertEquals(retargets, []);
+    assertEquals(stores.merges.some((r) => r.outcome === "dead-end-intent"), false);
+  });
+});
+
+test("pr.merge #899: a hold placed before the retarget refuses it without touching GitHub", async () => {
+  await withGithub(mergifyRoutes, async () => {
+    const { app, stores } = fakeApp();
+    stores.pull_requests.push({ pr_key: "acme/widgets#7", repo: "acme/widgets", number: 7, merge_requested: 1 });
+    const retargets: string[] = [];
+    const h = makeHandler({
+      readReview: async () => ({ body: "lgtm", commitId: "abcdef1234567" }),
+      readHeadSha: async () => "abcdef1234567",
+      readIsDraft: async () => {
+        stores.pull_requests[0].merge_requested = 0; // intent withdrawn during the reads
+        return false;
+      },
+      checkBase: async () => ({ deadEnd: true, base: "feat/x", defaultBranch: "main", landed: "landed" }),
+      deadEnd: { retarget: async (_r, _n, b) => (retargets.push(b), "updated"), compare: async () => ({ status: "diverged", mergeBase: DEAD_END_CUT }) },
+    } as any);
+    const out = (await h(DEAD_END_JOB, app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "blocked");
+    assertEquals(out.mergeBlockMethod, "operator-hold");
+    assertEquals(retargets, []);
   });
 });
 

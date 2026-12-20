@@ -9,6 +9,10 @@ import {
   DEAD_END_REPLAY,
   DEAD_END_REPLAY_MAX,
   DEAD_END_RESOLVED,
+  deadEndQuestion,
+  encodeDeadEndIntent,
+  encodeDeadEndReplay,
+  shq,
   isDeadEndBase,
   landedElsewhereQuestion,
   oldBaseIsAncestor,
@@ -57,8 +61,9 @@ test("classifyBaseGuard: a confirmed dead end is decision-required, else none", 
 
 // Issue #899: a dead end is fixed one idempotent step at a time, re-derived from GitHub.
 
-const ARGS = { repo: "o/r", prNumber: 1, oldBase: "feat/x", defaultBranch: "main", prBase: "feat/x", head: "h1", dispatches: 0 };
-/** `def` = compare(main...feat/x) verdict; `head` = compare(feat/x...h1) verdict. */
+const CUT = "c".repeat(40);
+const ARGS = { repo: "o/r", prNumber: 1, oldBase: "feat/x", cutoff: CUT as string | null, defaultBranch: "main", prBase: "feat/x", head: "h1", dispatches: 0 };
+/** `def` = compare(main...feat/x) verdict; `head` = compare(<cutoff>...h1) verdict. */
 const deps = (def: string | null, head: string | null = "ahead", retarget: () => Promise<"updated" | null> = async () => "updated") => {
   const calls: string[] = [];
   return {
@@ -68,6 +73,7 @@ const deps = (def: string | null, head: string | null = "ahead", retarget: () =>
       return retarget();
     },
     compare: async (_r: string, base: string) => {
+      calls.push(`compare:${base}`);
       const s = base === "main" ? def : head;
       return s === null ? null : { status: s };
     },
@@ -84,8 +90,8 @@ test("#899: a squash-merged base (diverged) or an unknown verdict replays via th
     const r = await advanceDeadEnd(ARGS, deps(s));
     assertEquals(r.kind, "replay");
     const brief = r.kind === "replay" ? r.brief : "";
-    assertEquals(/git rebase --onto nano-base\/main nano-base\/feat\/x/.test(brief), true);
-    assertEquals(/git fetch nano-base main feat\/x/.test(brief), true);
+    assertEquals(brief.includes(`git rebase --onto 'refs/remotes/nano-base/main' '${CUT}'`), true);
+    assertEquals(brief.includes("git fetch nano-base 'refs/heads/main:refs/remotes/nano-base/main'"), true);
     assertEquals(/https:\/\/github\.com\/o\/r\.git/.test(brief), true);
     assertEquals(/origin\/(main|feat)/.test(brief), false);
   }
@@ -94,7 +100,9 @@ test("#899: a squash-merged base (diverged) or an unknown verdict replays via th
 test("#899: a resumed fix (PR already on the default branch) still replays until the head drops the old base", async () => {
   const d = deps("diverged", "ahead");
   assertEquals((await advanceDeadEnd({ ...ARGS, prBase: "main" }, d)).kind, "replay");
-  assertEquals(d.calls, []); // no second retarget
+  assertEquals(d.calls.includes("retarget"), false); // no second retarget
+  assertEquals(d.calls.includes(`compare:${CUT}`), true); // replay is verified against the pinned cutoff, not the old base's tip
+  assertEquals(d.calls.includes("compare:feat/x"), false);
   assertEquals((await advanceDeadEnd({ ...ARGS, prBase: "main", head: null }, deps("diverged", "diverged"))).kind, "replay"); // unknown head fails closed
   assertEquals(await advanceDeadEnd({ ...ARGS, prBase: "main" }, deps("diverged", "diverged")), { kind: "done" });
 });
@@ -114,10 +122,43 @@ test("#899: a failed or transport-less retarget yields the dead-end question", a
 test("#899: pendingDeadEnd tracks the intent until it is resolved, counting replay dispatches", () => {
   const row = (id: number, outcome: string, detail = "feat/x") => ({ id, method: "base-guard", outcome, detail });
   assertEquals(pendingDeadEnd([]), null);
-  assertEquals(pendingDeadEnd([row(1, DEAD_END_INTENT)]), { oldBase: "feat/x", dispatches: 0 });
-  assertEquals(pendingDeadEnd([row(1, DEAD_END_INTENT), row(2, DEAD_END_REPLAY), row(3, "blocked"), row(4, DEAD_END_REPLAY)]), { oldBase: "feat/x", dispatches: 2 });
+  const legacy = { oldBase: "feat/x", cutoff: null, dispatchedByCurrentJob: false };
+  assertEquals(pendingDeadEnd([row(1, DEAD_END_INTENT)]), { ...legacy, dispatches: 0 });
+  assertEquals(pendingDeadEnd([row(1, DEAD_END_INTENT), row(2, DEAD_END_REPLAY), row(3, "blocked"), row(4, DEAD_END_REPLAY)]), { ...legacy, dispatches: 2 });
+  assertEquals(pendingDeadEnd([row(1, DEAD_END_INTENT, encodeDeadEndIntent("feat/x", CUT))])?.cutoff, CUT);
+  assertEquals(pendingDeadEnd([row(1, DEAD_END_INTENT, encodeDeadEndIntent("feat/x", "not-a-sha"))])?.cutoff, null);
   assertEquals(pendingDeadEnd([row(1, DEAD_END_INTENT), row(2, DEAD_END_RESOLVED)]), null);
   assertEquals(pendingDeadEnd([{ id: 1, method: "queue", outcome: DEAD_END_INTENT, detail: "x" }]), null);
+});
+
+test("#899: a redelivered job's replay handoff is charged once (keyed by job key)", () => {
+  const row = (id: number, outcome: string, detail: string) => ({ id, method: "base-guard", outcome, detail });
+  const rows = [row(1, DEAD_END_INTENT, encodeDeadEndIntent("feat/x", CUT)), row(2, DEAD_END_REPLAY, encodeDeadEndReplay("feat/x", "j1")), row(3, DEAD_END_REPLAY, encodeDeadEndReplay("feat/x", "j1"))];
+  assertEquals(pendingDeadEnd(rows)?.dispatches, 1);
+  assertEquals(pendingDeadEnd(rows, "j1"), { oldBase: "feat/x", cutoff: CUT, dispatches: 0, dispatchedByCurrentJob: true });
+  assertEquals(pendingDeadEnd(rows, "j2")?.dispatches, 1);
+});
+
+test("#899: an unknown replay cutoff fails closed — never inferred from the old base's live tip", async () => {
+  // The old base advanced after the child branched: compare(feat/x...head) would read `diverged`
+  // even though no replay happened. Without a pinned cutoff the step escalates instead of landing.
+  const d = deps("diverged", "diverged");
+  const r = await advanceDeadEnd({ ...ARGS, prBase: "main", cutoff: null }, d);
+  assertEquals(r.kind === "failed" && /replay boundary/.test(r.question), true);
+  assertEquals(d.calls.includes("compare:feat/x"), false);
+});
+
+test("#899: every interpolated ref in the brief and the questions is shell-quoted", async () => {
+  assertEquals(shq("feat/$USER"), "'feat/$USER'");
+  assertEquals(shq("a'b"), "'a'\\''b'");
+  const r = await advanceDeadEnd({ ...ARGS, defaultBranch: "ma$(id)in", prBase: "ma$(id)in" }, deps("diverged"));
+  const brief = r.kind === "replay" ? r.brief : "";
+  const bare = brief.split("$(id)").length - 1;
+  assertEquals(bare > 0, true);
+  assertEquals(brief.replace(/'[^'\s]*\$\(id\)[^'\s]*'/g, "").includes("$(id)"), false); // every occurrence sits inside a quoted token
+  const q = deadEndQuestion("o/r", 1, "feat/$X", "main", "boom", CUT);
+  assertEquals(q.includes(`'${CUT}'`), true);
+  assertEquals(q.includes("--base 'main'"), true);
 });
 
 test("#899: a base merged into a non-default branch is a dead end, but never auto-retargeted", () => {
