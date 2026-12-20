@@ -200,7 +200,7 @@ describe("escalation-steward orchestration (engine-level)", () => {
     assert.ok(flows.includes("gw_any->steward-agent"), `the eligible tick dispatched the agent (flows: ${flows.join(", ")})`);
     assert.ok(flows.includes("steward-agent->record") && flows.includes("record->done"), "the agent's resolutions reached the record worker and the tick completed");
     assert.equal(agentCalls, agentBefore + 1, "the steward agent ran once for the eligible tick");
-    // Issue #1660: the read-only gh scope reaches the AGENT job's envelope (the job-level handoff).
+    // Issue #1660: the gh repo scope reaches the AGENT job's envelope (the job-level handoff).
     assert.deepEqual(
       capturedAgentTask,
       { task: { repos: ["https://github.com/acme/widgets"] } },

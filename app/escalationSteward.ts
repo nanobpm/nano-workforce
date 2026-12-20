@@ -552,6 +552,17 @@ export async function optInBySubjectKey(data: DataLayer): Promise<Map<string, bo
   return out;
 }
 
+/** True when `https://github.com/<repo>` round-trips through URL parsing with its path intact: a
+ *  dot segment (`acme/.`, `acme/..`) is normalised away by the URL parser, so the broker would drop
+ *  the scope entry. Such a repo is rejected so a valid subject URL can supply the scope instead. */
+function urlPreservesSlug(repo: string): boolean {
+  try {
+    return new URL(`https://github.com/${repo}`).pathname === `/${repo}`;
+  } catch {
+    return false;
+  }
+}
+
 /** Issue #1660: the gh repo scope for the steward agent job. The worker harness installs its
  *  per-job gh broker only when the job carries a GitHub scope (`io.nanobpm.agentTask.task.repos`,
  *  among others); without one the agent runs the real `gh` and the sandbox refuses it. Derives the
@@ -565,7 +576,7 @@ export function stewardRepoScope(
 ): Record<string, unknown> {
   const repos = new Set<string>();
   const valid = (repo: string | undefined): string | undefined =>
-    repo !== undefined && isResolvableRepo(repo) ? repo : undefined;
+    repo !== undefined && isResolvableRepo(repo) && urlPreservesSlug(repo) ? repo : undefined;
   for (const row of rows) {
     // The ONE canonical grammars (`parsePr` / `parseIssue`): anchored, exact-host (`www.`, any case),
     // so an org/project link never yields a bogus repo and a valid PR/issue URL is never missed.

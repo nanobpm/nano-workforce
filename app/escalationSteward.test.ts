@@ -568,3 +568,13 @@ test("readPriorAgentResult: a clipped (isTruncated) value is replaced by its ful
   const noFetch = await readPriorAgentResult(engine, "UT-1");
   assertEquals(noFetch, { status: "escalated", summary: null }, "without a full fetch a preview is never decoded");
 });
+
+test("stewardRepoScope: a dot-segment keyed repo falls back to the subject URL (issue #1660)", () => {
+  for (const key of ["acme/.#1", "acme/..#1", "./widgets#1"]) {
+    assertEquals(
+      stewardRepoScope([{ subject_type: "pr", subject_key: key, subject_url: "https://github.com/acme/widgets/pull/1" }]),
+      { "io.nanobpm.agentTask": { task: { repos: ["https://github.com/acme/widgets"] } } },
+      key,
+    );
+  }
+});
