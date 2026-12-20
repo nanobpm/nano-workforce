@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { assert, assertEquals, assertRejects } from "#test-assert";
 import type { CommandResult, HttpResponse, ProbeExec, ReadinessProbe } from "../../app/readiness.ts";
 import { capabilityUpstream, capabilityUpstreamClosed, ProbeUnobservableError, parseProbe, probeOnce } from "../../app/readiness.ts";
-import handler, { __setProbeExecForTest, assertWellFormedTarget, proofProbeExec, probeSingleShot, READINESS_READY_MESSAGE, probeResultVars, readGateKey, readGateVars, safeBind, skippedTargetDetail, withDependencyStates, withLineage } from "./worker.ts";
+import handler, { __setProbeExecForTest, assertWellFormedTarget, proofProbeExec, probeSingleShot, READINESS_READY_MESSAGE, probeResultVars, readGateKey, readGateVars, safeBind, skippedTargetDetail, withDependencyStates, watchesUpstream, withLineage } from "./worker.ts";
 import { DependencyStateBatcher } from "../../app/dependencyStates.ts";
 
 function execReturning(seq: Array<HttpResponse>, counts: { http: number } = { http: 0 }): ProbeExec {
@@ -588,4 +588,11 @@ test("#1376 capabilityUpstreamClosed: closed only on a readable `closed` state",
 test("#1376 probeResultVars: upstreamClosed is always emitted (false unless set)", () => {
   assertEquals(probeResultVars({ ready: false, detail: "d" }).upstreamClosed, false);
   assertEquals(probeResultVars({ ready: false, detail: "d", upstreamClosed: true }).upstreamClosed, true);
+});
+
+test("#1376 watchesUpstream: reads upstream state when acknowledged OR on the escalating last attempt, never when ready", () => {
+  assertEquals(watchesUpstream(false, { readinessResolution: "acknowledge" }), true);
+  assertEquals(watchesUpstream(false, { lastAttempt: true }), true, "the escalating probe captures a fresh baseline");
+  assertEquals(watchesUpstream(false, {}), false, "an ordinary pre-ack poll pays no extra read");
+  assertEquals(watchesUpstream(true, { readinessResolution: "acknowledge", lastAttempt: true }), false);
 });

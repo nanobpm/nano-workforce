@@ -238,6 +238,10 @@
                 <zeebe:property name="io.nanobpm.dataEnvelope.in" value="ReadinessProbeIn" />
                 <zeebe:property name="io.nanobpm.dataEnvelope.out" value="ReadinessProbeOut" />
               </zeebe:properties>
+              <zeebe:ioMapping>
+                <zeebe:output source="=if (is defined(upstreamClosed)) then upstreamClosed = true else false" target="upstreamClosed" />
+                <zeebe:output source="=if (is defined(upstreamClosed)) and upstreamClosed = true then (if (is defined(upstreamClosedAtAck)) then upstreamClosedAtAck else null) else false" target="upstreamClosedAtAck" />
+              </zeebe:ioMapping>
             </bpmn:extensionElements>
             <bpmn:incoming>pf_loop_toProbe</bpmn:incoming>
             <bpmn:incoming>pf_pollBack</bpmn:incoming>
@@ -267,8 +271,8 @@
           <bpmn:sequenceFlow id="pf_loop_ready" name="ready" sourceRef="pf_loop_gw" targetRef="pf_loop_end">
             <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=ready = true</bpmn:conditionExpression>
           </bpmn:sequenceFlow>
-          <bpmn:sequenceFlow id="pf_loop_upstreamClosed" name="acknowledged and upstream closed since" sourceRef="pf_loop_gw" targetRef="pf_loop_closed_end">
-            <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=ready != true and readinessResolution = "acknowledge" and upstreamClosed = true and upstreamClosedAtAck != true</bpmn:conditionExpression>
+          <bpmn:sequenceFlow id="pf_loop_upstreamClosed" name="acknowledged and upstream observed open, now closed" sourceRef="pf_loop_gw" targetRef="pf_loop_closed_end">
+            <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=ready != true and readinessResolution = "acknowledge" and upstreamClosed = true and upstreamClosedAtAck = false</bpmn:conditionExpression>
           </bpmn:sequenceFlow>
           <bpmn:sequenceFlow id="pf_notReady" name="not ready" sourceRef="pf_loop_gw" targetRef="pf_wait_poll" />
           <bpmn:sequenceFlow id="pf_pollBack" sourceRef="pf_wait_poll" targetRef="preflight-probe" />
@@ -1692,7 +1696,7 @@
         <di:waypoint x="441" y="280" />
         <di:waypoint x="566" y="280" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="461" y="219" width="85" height="56" />
+          <dc:Bounds x="462" y="191" width="84" height="84" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_pf_notReady" bpmnElement="pf_notReady">

@@ -315,12 +315,20 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
     log: (msg) => app.log.info(msg),
     warn: (msg) => app.log.warn(msg),
   });
-  // Issue #1376: only an ACKNOWLEDGED preflight watches its upstream for a closure without a matching
-  // release (one extra read per poll, never paid before an operator chose to keep waiting).
-  const upstreamClosed =
-    !result.ready && job.variables.readinessResolution === "acknowledge" ? await capabilityUpstreamClosed(probe, exec, process.env) : false;
+  const upstreamClosed = watchesUpstream(result.ready, job.variables)
+    ? await capabilityUpstreamClosed(probe, exec, process.env)
+    : false;
   return probeResultVars({ ...result, upstreamClosed });
 };
+
+/** Issue #1376: does this not-ready probe read its upstream issue/PR state? An ACKNOWLEDGED preflight
+ * watches every poll for a closure without a matching release; the LAST attempt at the bound (the probe
+ * that escalates) also reads it, so the escalation task captures a FRESH baseline the acknowledgement
+ * compares against — never a stale `false` from a poll that skipped the read. Otherwise the extra read
+ * is never paid. */
+export function watchesUpstream(ready: boolean, vars: { readinessResolution?: unknown; lastAttempt?: unknown }): boolean {
+  return !ready && (vars.readinessResolution === "acknowledge" || vars.lastAttempt === true);
+}
 
 /**
  * The job-completion variables for one probe poll. `observed` is ALWAYS emitted
