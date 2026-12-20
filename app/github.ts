@@ -3799,8 +3799,13 @@ export function classifyLastCloser(events: unknown, viewer: string, closedSinceM
  * GitHub App installation token (PR #1780 review, mirrors {@link fetchViewerLogin}) — then REST. */
 async function readViewerLogin(gh: (args: string[]) => Promise<string>): Promise<string> {
   try {
-    const login = (await gh(["api", "graphql", "-f", "query=query{viewer{login}}", "--jq", ".data.viewer.login"])).trim();
-    if (login !== "" && login !== "null") return login;
+    // PR #1780 review: cost-accounted like every other GraphQL read — keep the JSON stdout (no `--jq`)
+    // so `ghGraphqlCost` can read `rateLimit.cost`, and extract the login locally.
+    const res: unknown = JSON.parse(await gh(["api", "graphql", "-f", `query=${withRateLimitCost("query{viewer{login}}")}`]));
+    const data = isRecord(res) ? res.data : undefined;
+    const viewer = isRecord(data) ? data.viewer : undefined;
+    const login = isRecord(viewer) && typeof viewer.login === "string" ? viewer.login.trim() : "";
+    if (login !== "") return login;
   } catch {
     // fall through to REST
   }
@@ -3822,15 +3827,22 @@ async function readLastCloser(gh: (args: string[]) => Promise<string>, repo: str
  * the event nwf just created; `undefined` when it cannot be identified (time-based evidence only). */
 export function findOwnCloseEventId(events: unknown, viewer: string, closedSinceMs: number): number | undefined {
   const flat: unknown[] = Array.isArray(events) ? events.flat() : [];
-  for (let i = flat.length - 1; i >= 0; i--) {
-    const e = flat[i];
-    if (!isRecord(e) || e.event !== "closed") continue;
-    const actor = isRecord(e.actor) && typeof e.actor.login === "string" ? e.actor.login : "";
-    const at = Date.parse(typeof e.created_at === "string" ? e.created_at : "");
-    if (viewer === "" || !sameGithubLogin(actor, viewer) || !Number.isFinite(at) || at < closedSinceMs) return undefined;
-    return typeof e.id === "number" && Number.isSafeInteger(e.id) ? e.id : undefined;
-  }
-  return undefined;
+  if (viewer === "") return undefined;
+  // PR #1780 review: the close nwf made is the FIRST close inside the evidence window, and it must still be
+  // the last event of its kind — a reopen (or any other close) after it means someone cycled the PR before
+  // the id was read, so a manual re-close is never pinned as nwf's own. Fail closed (undefined) instead.
+  const first = flat.findIndex((x) => {
+    if (!isRecord(x) || x.event !== "closed") return false;
+    const at = Date.parse(typeof x.created_at === "string" ? x.created_at : "");
+    return Number.isFinite(at) && at >= closedSinceMs;
+  });
+  if (first < 0) return undefined;
+  const e = flat[first];
+  if (!isRecord(e)) return undefined;
+  const actor = isRecord(e.actor) && typeof e.actor.login === "string" ? e.actor.login : "";
+  if (!sameGithubLogin(actor, viewer)) return undefined;
+  if (flat.slice(first + 1).some((x) => isRecord(x) && (x.event === "reopened" || x.event === "closed"))) return undefined;
+  return typeof e.id === "number" && Number.isSafeInteger(e.id) ? e.id : undefined;
 }
 
 async function readOwnCloseEventId(gh: (args: string[]) => Promise<string>, repo: string, n: string, closedSinceMs: number): Promise<number | undefined> {

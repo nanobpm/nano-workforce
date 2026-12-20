@@ -468,7 +468,7 @@ test("reopenPullRequestWithRetry (PR #1780 review): an installation token (REST 
     sleep: async () => {},
     gh: async (args) => {
       calls.push(args.slice(0, 2).join(" "));
-      if (args[0] === "api" && args[1] === "graphql") return "nwf-app";
+      if (args[0] === "api" && args[1] === "graphql") return JSON.stringify({ data: { rateLimit: { cost: 1 }, viewer: { login: "nwf-app" } } });
       if (args[0] === "api" && args[1] === "user") throw new Error("HTTP 403: Resource not accessible by integration");
       if (args[0] === "api") return JSON.stringify([[{ event: "closed", actor: { login: "nwf-app[bot]" } }]]);
       return "";
@@ -490,11 +490,15 @@ test("classifyLastCloser (PR #1780 review): the persisted close-event id binds t
   assertEquals(classifyLastCloser([[{ id: 3, event: "closed", actor: { login: "Human" }, created_at: "2026-01-01T00:00:10Z" }]], "nwf-operator", since, 3).kind, "other");
 });
 
-test("findOwnCloseEventId (PR #1780 review): only the viewer's last in-window close is pinned", () => {
+test("findOwnCloseEventId (PR #1780 review): only the viewer's sole in-window close is pinned", () => {
   const since = Date.parse("2026-01-01T00:00:05Z");
   const self = { login: "nwf-operator" };
   const ev = [[{ id: 1, event: "closed", actor: self, created_at: "2026-01-01T00:00:06Z" }, { id: 2, event: "reopened", actor: self, created_at: "2026-01-01T00:00:07Z" }], [{ id: 3, event: "closed", actor: self, created_at: "2026-01-01T00:00:10Z" }]];
-  assertEquals(findOwnCloseEventId(ev, "nwf-operator", since), 3);
+  // A reopen/re-close cycle inside the window before the id is read: the manual re-close is never pinned.
+  assertEquals(findOwnCloseEventId(ev, "nwf-operator", since), undefined);
+  assertEquals(findOwnCloseEventId([[{ id: 3, event: "closed", actor: self, created_at: "2026-01-01T00:00:10Z" }]], "nwf-operator", since), 3);
+  // An older (pre-window) cycle does not disqualify nwf's in-window close.
+  assertEquals(findOwnCloseEventId([[{ id: 1, event: "closed", actor: self, created_at: "2026-01-01T00:00:01Z" }, { id: 2, event: "reopened", actor: self, created_at: "2026-01-01T00:00:02Z" }, { id: 3, event: "closed", actor: self, created_at: "2026-01-01T00:00:10Z" }]], "nwf-operator", since), 3);
   assertEquals(findOwnCloseEventId([[{ id: 3, event: "closed", actor: { login: "Human" }, created_at: "2026-01-01T00:00:10Z" }]], "nwf-operator", since), undefined);
   assertEquals(findOwnCloseEventId([[{ id: 3, event: "closed", actor: self, created_at: "2026-01-01T00:00:01Z" }]], "nwf-operator", since), undefined);
   assertEquals(findOwnCloseEventId([[{ event: "closed", actor: self, created_at: "2026-01-01T00:00:10Z" }]], "nwf-operator", since), undefined);
