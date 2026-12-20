@@ -1,3 +1,9 @@
+## [0.316.0](https://github.com/nanobpm/nano-workforce/compare/v0.315.0...v0.316.0) (2026-12-20)
+
+### Features
+
+* **release:** track deferred-from-review follow-ups and gate releases on them ([#1380](https://github.com/nanobpm/nano-workforce/issues/1380)) ([aaa9d5a](https://github.com/nanobpm/nano-workforce/commit/aaa9d5aeb3c023687a57ee4b758b6cfb29c3907b)), closes [#1359](https://github.com/nanobpm/nano-workforce/issues/1359) [#1468](https://github.com/nanobpm/nano-workforce/issues/1468) [#857](https://github.com/nanobpm/nano-workforce/issues/857) [#1359](https://github.com/nanobpm/nano-workforce/issues/1359)
+
 ## [0.315.0](https://github.com/nanobpm/nano-workforce/compare/v0.314.0...v0.315.0) (2026-12-20)
 
 ### Features
