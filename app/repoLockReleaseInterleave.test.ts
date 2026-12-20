@@ -80,26 +80,52 @@ test("issue #1619: operator release BEFORE the handoff — the late rebind canno
   assertReleaseHolds(w);
 });
 
-test("issue #1619: release, handoff and a redelivered acquire fired CONCURRENTLY — the release still holds and the waiter is granted", async () => {
-  for (let i = 0; i < 25; i++) {
+test("issue #1619: release and handoff queued CONCURRENTLY on the repo mutex, in BOTH orders — the release still holds and the waiter is granted", async () => {
+  for (const releaseFirst of [true, false, true, false]) {
     const w = await setup();
-    // Interleave start order across iterations; the repo mutex serialises them in some order.
+    // Hold the repo mutex with a gate so BOTH operations are in flight and queued on it at once; the
+    // mutex is FIFO, so the order they enqueue in is the order they run in. The release scans tracked
+    // runs before it requests the mutex (synchronous SQLite: microtasks only), so one macrotask turn
+    // is enough for it to enqueue; the handoff requests the mutex immediately.
+    let openGate!: () => void;
+    const gate = withRepoLock(REPO, () => new Promise<void>((r) => (openGate = r)));
+    const turn = () => new Promise<void>((r) => setImmediate(r));
     let releasedFirst: boolean | undefined;
-    const ops = [
-      () => releaseRepoLock(w.data, w.engine, { repo: REPO, runKey: PR, releaseImplicit: true }),
-      () => handoff(w, "p-pr2", (r) => (releasedFirst = r)),
-    ];
-    if (i % 2) ops.reverse();
-    await Promise.all(ops.map((f) => f()));
-    // The release-time owner is established from the observed order, NOT read back from the tombstone,
-    // so an incorrect binding fails here instead of being replayed as if it were correct.
-    assertEquals(typeof releasedFirst, "boolean");
-    const owner = releasedFirst ? "p-pr1" : "p-pr2";
-    assertEquals(row(w.raw, PR).process_key, owner);
-    // Redeliveries from BOTH incarnations (the release-time owner and the other) must be refused.
-    for (const pk of [owner, owner === "p-pr1" ? "p-pr2" : "p-pr1"]) {
-      assertEquals((await acquireRepoLock(w.data, w.engine, { repo: REPO, runKey: PR, mode: "shared", processKey: pk })).granted, false);
+    const release = () => releaseRepoLock(w.data, w.engine, { repo: REPO, runKey: PR, releaseImplicit: true });
+    const hand = () => handoff(w, "p-pr2", (r) => (releasedFirst = r));
+    const inFlight: Promise<unknown>[] = [];
+    if (releaseFirst) {
+      inFlight.push(release());
+      await turn();
+      inFlight.push(hand());
+    } else {
+      inFlight.push(hand());
+      await turn();
+      inFlight.push(release());
     }
+    await turn();
+    openGate();
+    await gate;
+    await Promise.all(inFlight);
+    // The order is asserted from what the handoff observed under the mutex, so both orderings are
+    // proven exercised; the release-time owner is NOT read back from the tombstone.
+    assertEquals(releasedFirst, releaseFirst);
+    const owner = releaseFirst ? "p-pr1" : "p-pr2";
+    assertEquals(row(w.raw, PR).process_key, owner);
+    // Replay only the release-time owner's redelivered acquire. When the release wins, the successor
+    // (p-pr2) is a NEW live incarnation and may legitimately requeue the p-pr1-bound tombstone — that
+    // successor reacquisition is covered separately below.
+    assertEquals((await acquireRepoLock(w.data, w.engine, { repo: REPO, runKey: PR, mode: "shared", processKey: owner })).granted, false);
     assertReleaseHolds(w);
   }
+});
+
+test("issue #1619: release BEFORE the handoff — the successor's own acquire requeues the predecessor-bound tombstone behind the granted exclusive waiter", async () => {
+  const w = await setup();
+  assertEquals((await releaseRepoLock(w.data, w.engine, { repo: REPO, runKey: PR, releaseImplicit: true })).released, true);
+  await handoff(w, "p-pr2");
+  assertEquals((await acquireRepoLock(w.data, w.engine, { repo: REPO, runKey: PR, mode: "shared", processKey: "p-pr2" })).granted, false);
+  assertEquals(row(w.raw, PR).state, "queued");
+  assertEquals(row(w.raw, PR).process_key, "p-pr2");
+  assertEquals(row(w.raw, WAITER).state, "held");
 });
