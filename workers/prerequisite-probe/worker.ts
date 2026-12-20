@@ -6,7 +6,7 @@
 // The `feature_prerequisites` edge is recorded on every probe and settled on every terminal verdict,
 // so `/status` shows it exactly while the wait instance is parked.
 import type { AppJobHandler } from "@nanobpm/urban";
-import { classifyParent, type ProbeVerdict, prerequisiteQuestion, recordPrerequisite, resumeNudge, settlePrerequisite } from "../../app/featurePrerequisite.ts";
+import { classifyParent, type ProbeVerdict, prerequisiteQuestion, readSettledReason, recordPrerequisite, resumeNudge, settlePrerequisite } from "../../app/featurePrerequisite.ts";
 import { fetchPrState } from "../../app/github.ts";
 import { classifyGithubError, retryingGithubWorker } from "../../app/githubTransient.ts";
 import { parsePr } from "../../app/prParse.ts";
@@ -42,9 +42,21 @@ export function makeHandler(read: PrReader): AppJobHandler<In, Record<string, un
     const verdict: ProbeVerdict = replayed ? stored : observed;
     app.log.info("prerequisite-probe", { subjectKey, prerequisitePr: parent.prKey, verdict, replayed });
     if (verdict === "open") return { prerequisiteState: verdict };
-    if (!replayed) settlePrerequisite(app.data, { subjectKey, dependsOnKey: parent.prKey, processKey, state: verdict });
-    if (verdict === "merged") return { prerequisiteState: verdict, retryNudge: resumeNudge(parent.prKey) };
-    return { prerequisiteState: verdict, status: "escalated", question: prerequisiteQuestion(verdict, parent.prKey, subjectKey, !replayed && st === null) };
+    const edge = { subjectKey, dependsOnKey: parent.prKey, processKey };
+    if (verdict === "merged") {
+      if (!replayed) settlePrerequisite(app.data, { ...edge, state: verdict });
+      return { prerequisiteState: verdict, retryNudge: resumeNudge(parent.prKey) };
+    }
+    // The escalation question is persisted WITH the verdict, so a redelivery replays the original
+    // evidence (e.g. "state UNKNOWN") rather than re-deriving a claim from a later, different read.
+    let question = replayed ? readSettledReason(app.data, edge) : null;
+    if (question === null) {
+      // A legacy settled row with no persisted question must not assert "has not merged": its
+      // original evidence is lost, so it is reported as unknown.
+      question = prerequisiteQuestion(verdict, parent.prKey, subjectKey, replayed ? verdict === "timed_out" : st === null);
+      if (!replayed) settlePrerequisite(app.data, { ...edge, state: verdict, reason: question });
+    }
+    return { prerequisiteState: verdict, status: "escalated", question };
   };
 }
 

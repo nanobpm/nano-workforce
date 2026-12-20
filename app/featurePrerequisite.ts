@@ -153,6 +153,16 @@ export function recordPrerequisite(
   return st === "merged" || st === "closed" || st === "timed_out" ? st : "parked";
 }
 
+/** The `reason` an earlier probe persisted with a settled edge's verdict — for an escalation, the
+ *  exact question it raised (including "state UNKNOWN" evidence), so a redelivery replays it verbatim. */
+export function readSettledReason(data: DataLayer, e: { subjectKey: string; dependsOnKey: string; processKey: string | null }): string | null {
+  const row = table(data).all<{ reason: string | null }>(
+    "SELECT reason FROM feature_prerequisites WHERE subject_key = ? AND depends_on_key = ? AND process_key = ? AND state <> 'parked'",
+    [e.subjectKey, e.dependsOnKey, e.processKey ?? ""],
+  )[0];
+  return typeof row?.reason === "string" && row.reason !== "" ? row.reason : null;
+}
+
 /** Settle a parked edge once the probe has a verdict — only the edge owned by THIS cell instance.
  *  First verdict wins: an already-settled edge is never overwritten by a late stale probe. */
 export function settlePrerequisite(

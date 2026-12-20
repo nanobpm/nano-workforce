@@ -186,3 +186,18 @@ test("review #1392: a redelivered probe replays the persisted terminal verdict i
     assertEquals(readParkedPrerequisites(data).length, 0);
   });
 });
+
+test("review #1392: a redelivered timed_out probe replays the persisted UNKNOWN-state question", async () => {
+  await withApp(async (data) => {
+    const app = { data, log } as never;
+    const v = { prerequisitePr: "o/r#7", subjectKey: "o/r#1" };
+    // last attempt: GitHub unreadable → timed_out with UNKNOWN evidence; completion lost.
+    const t1 = await makeProbe(async () => null)(job({ ...v, lastAttempt: true }, "PI-u"), app);
+    assert(String(t1.question).includes("UNKNOWN"));
+    // redelivery reads a (stale) open state — must not turn UNKNOWN into "has not merged".
+    const t2 = await makeProbe(async () => ({ merged: false, state: "open" }))(job(v, "PI-u"), app);
+    assertEquals(t2, t1);
+    const t3 = await makeProbe(async () => null)(job({ ...v, lastAttempt: true }, "PI-u"), app);
+    assertEquals(t3, t1);
+  });
+});
