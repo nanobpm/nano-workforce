@@ -2,7 +2,7 @@
 // lock-drain escalation must persist `abandoned`, never be folded to `done` by the taskless reconciler.
 import { test } from "node:test";
 import { assertEquals, assertRejects } from "#test-assert";
-import { PLAN_LOCK_ABANDONED_OUTCOME } from "../../app/plan.ts";
+import { PLAN_LOCK_ABANDONED_OUTCOME, PLAN_READINESS_ABANDONED_OUTCOME } from "../../app/plan.ts";
 import { noopLog } from "../../test/log.ts";
 import handler from "./worker.ts";
 
@@ -48,4 +48,11 @@ test("record-plan-abandoned: never clobbers a re-seeded incarnation or a termina
 test("record-plan-abandoned: fails fast without planKey or processInstanceKey", async () => {
   await assertRejects(() => Promise.resolve(handler(job({}), fakeApp({}))));
   await assertRejects(() => Promise.resolve(handler(job({ planKey: "p1" }, null), fakeApp({}))));
+});
+
+test("record-plan-abandoned: a readiness-preflight abandon carries the readiness outcome (issue #1303)", async () => {
+  const row = { plan_key: "p1", process_key: "pi-1", status: "planning", outcome: null };
+  await handler(job({ planKey: "p1", abandonReason: "readiness" }), fakeApp(row));
+  assertEquals(row.status, "abandoned");
+  assertEquals(row.outcome, PLAN_READINESS_ABANDONED_OUTCOME);
 });

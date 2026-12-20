@@ -55,20 +55,32 @@ test("the preflight reuses the pr.readiness-probe worker (no reinvention)", () =
   assertStringIncludes(flat, 'value="ReadinessProbeOut"', "reads the shared probe output envelope");
 });
 
-test("issue #1147: a never-green producer PARKS the dependent — no escalation, and never a dispatch past an unmet gate", () => {
-  // The probe loop is still bounded by =probeTimeout (each bound runs one last empirical probe), but a
-  // still-not-ready result re-parks into the loop instead of escalating — and nothing but a green probe
-  // reaches pf_end, so the fan-out can never run ahead of an unmet capability (the pi:773674 class:
-  // an escalation's acknowledge/SLA/abandon arms used to fall through to pf_end and dispatch).
+test("issue #1147: a never-green producer PARKS the dependent — never a dispatch past an unmet gate", () => {
   assertStringIncludes(flat, "=probeTimeout", "the probe loop is bounded by the reused =probeTimeout");
   assertStringIncludes(flat, "=probePollEvery", "retry cadence is driven by the engine timer");
   assert(hasFlow("be_pf_probe_timeout", "preflight-probe-last-attempt"), "a timed-out loop routes to one last empirical probe");
   assert(hasFlow("preflight-probe-last-attempt", "pf_gw"), "the last attempt can still take the ready path");
-  assert(hasFlow("pf_gw", "preflight-probe-loop"), "a not-ready final probe re-parks into the probe loop");
-  assert(!flat.includes('id="readiness-escalation-pf"'), "the preflight opens no escalation task");
+  assert(hasFlow("pf_gw", "preflight-probe-loop"), "a not-ready final probe (no escalate) re-parks into the probe loop");
   const intoEnd = [...flat.matchAll(/<bpmn:sequenceFlow\b[^>]*\btargetRef="pf_end"[^>]*>/g)];
   assertEquals(intoEnd.length, 1, "only the ready path settles the preflight");
   assert(hasFlow("pf_gw", "pf_end"), "the one path into pf_end is the ready gateway arm");
+});
+
+test("issue #1303: a stalled probe with onTimeout = escalate raises readiness-escalation-pf; ack re-parks, abandon ends without dispatch", () => {
+  const esc = flat.match(/<bpmn:sequenceFlow\b[^>]*\bid="pf_escalate"[\s\S]*?<\/bpmn:sequenceFlow>/);
+  assert(esc, "pf_escalate must exist");
+  assert(hasFlow("pf_gw", "readiness-escalation-pf"), "the escalate arm opens the escalation task");
+  assertStringIncludes(esc![0], 'probe.onTimeout = "escalate"', "only an escalate-on-timeout probe escalates");
+  assertStringIncludes(esc![0], "ready != true", "a ready probe never escalates");
+  assert(hasFlow("readiness-escalation-pf", "pf_gw_res"), "the human resolution is routed");
+  assert(hasFlow("pf_gw_res", "preflight-probe-loop"), "acknowledge re-parks (never dispatches)");
+  assert(hasFlow("pf_gw_res", "pf_abandoned"), "abandon ends the preflight");
+  assertStringIncludes(flat, 'errorRef="Error_readinessAbandoned"', "abandon throws the readiness-abandoned error");
+  assert(hasFlow("be_readiness_abandoned", "record-plan-readiness-abandoned"), "the abandon is persisted");
+  assert(hasFlow("record-plan-readiness-abandoned", "EndReadinessAbandoned"), "and ends without dispatch");
+  const be = flat.match(/<bpmn:boundaryEvent\b[^>]*\bid="be_readiness_abandoned"[^>]*>/);
+  assertStringIncludes(be![0], 'attachedToRef="readiness-preflight"', "caught on the preflight subprocess");
+  assert(!hasFlow("pf_gw_res", "pf_end"), "no resolution arm settles the gate");
 });
 
 test("the bound resolvedArtifacts version rides the implement cell's appendPrompt", () => {

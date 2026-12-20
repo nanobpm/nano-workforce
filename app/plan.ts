@@ -1241,6 +1241,10 @@ const IMPLEMENT_SLA = agentSlaForJobType({ timeout: AGENT_SLA_TIMEOUT, source: "
  *  (plan-fanout.bpmn `lock-drain-escalation`, issue #1318). */
 export const PLAN_LOCK_ABANDONED_OUTCOME = "repo lock never drained (abandoned)";
 
+/** The `outcome` a plan carries when a human abandons its stalled producer-capability preflight
+ *  (plan-fanout.bpmn `readiness-escalation-pf`, issue #1303). */
+export const PLAN_READINESS_ABANDONED_OUTCOME = "producer capability never ready (abandoned)";
+
 /** Persist a human's lock-drain abandon on the EXACT plan incarnation the instance owns: a guarded CAS
  * on plan_key + process_key + a live base status, so a resubmitted plan is never clobbered and a
  * retried job is idempotent. Without it the instance ends COMPLETED with a taskless `planning` row,

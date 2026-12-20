@@ -73,6 +73,10 @@ test("drift guard: every deployed human user task is a known Tasks-inbox kind (i
     tasks.some((t) => t.file === "feature.bpmn" && t.elementId === "readiness-escalation-pf"),
     "expected feature.bpmn's readiness-escalation-pf among the deployed user tasks (issue #1244)",
   );
+  assert(
+    tasks.some((t) => t.file === "plan-fanout.bpmn" && t.elementId === "readiness-escalation-pf"),
+    "expected plan-fanout.bpmn's readiness-escalation-pf among the deployed user tasks (issue #1303)",
+  );
 
   const unsurfaced = tasks.filter((t) => userTaskKindLabel(t.elementId) === undefined);
   assertEquals(
