@@ -43,7 +43,10 @@ for (const file of ["feature.bpmn", "plan-fanout.bpmn", "convergence-loop.bpmn"]
   });
 
   test(`${file}: keep waiting re-enters the wait; abandon releases the lock before ending`, () => {
-    assert.deepEqual(outOf("gw-lock-drain"), ["gw-lock-join", "lock-release-abandoned"]);
+    // feature.bpmn drops its cross-instance issue claim first (issue #1349), then releases the lock.
+    const abandonHead = file === "feature.bpmn" ? "issue-claim-release-abandoned" : "lock-release-abandoned";
+    assert.deepEqual(outOf("gw-lock-drain"), ["gw-lock-join", abandonHead]);
+    if (file === "feature.bpmn") assert.deepEqual(outOf(abandonHead), ["lock-release-abandoned"]);
     assert.match(proc, /<bpmn:exclusiveGateway id="gw-lock-drain"[^>]*default="f_lockDrainWait"/);
     assert.deepEqual(outOf("gw-lock-join"), ["lock-wait"]);
     assert.match(proc, /<bpmn:serviceTask id="lock-release-abandoned"[^>]*>\s*<bpmn:extensionElements>\s*<zeebe:taskDefinition type="lock.release" \/>/);

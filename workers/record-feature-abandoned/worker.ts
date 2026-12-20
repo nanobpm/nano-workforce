@@ -24,10 +24,16 @@ export const READINESS_ABANDONED_LABEL = "upstream never ready (abandoned)";
  *  (feature.bpmn `lock-drain-escalation`, issue #1318). */
 export const LOCK_ABANDONED_LABEL = "repo lock never drained (abandoned)";
 
-/** The label for an abandon edge's `abandonReason` (`"lock"` from the lock-drain edge; absent on the
- *  readiness edge). */
+/** The `delivery_label` a run carries when a human cancels it because its issue is claimed by another
+ *  login (feature.bpmn `issue-claim-escalation`, issue #1349). */
+export const CLAIM_CANCELLED_LABEL = "issue claimed elsewhere (cancelled)";
+
+/** The label for an abandon edge's `abandonReason` (`"lock"` from the lock-drain edge, `"claim"` from the
+ *  issue-claim cancel edge; absent on the readiness edge). */
 export function abandonedLabelFor(reason: string | null | undefined): string {
-  return reason === "lock" ? LOCK_ABANDONED_LABEL : READINESS_ABANDONED_LABEL;
+  if (reason === "lock") return LOCK_ABANDONED_LABEL;
+  if (reason === "claim") return CLAIM_CANCELLED_LABEL;
+  return READINESS_ABANDONED_LABEL;
 }
 
 const handler: AppJobHandler<In> = async (job, app) => {

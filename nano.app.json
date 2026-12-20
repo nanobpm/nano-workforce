@@ -215,6 +215,14 @@
       "handler": "workers/select-wave/worker.ts"
     },
     {
+      "taskType": "pr.issue-claim",
+      "handler": "workers/issue-claim/worker.ts"
+    },
+    {
+      "taskType": "pr.issue-claim-release",
+      "handler": "workers/issue-claim-release/worker.ts"
+    },
+    {
       "taskType": "pr.slice-branch",
       "handler": "workers/slice-branch/worker.ts"
     },

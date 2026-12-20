@@ -152,6 +152,21 @@ export function lockDrainEscalationQuestion(repo?: string | null): string {
   return `This run timed out waiting for the repo lock on ${r}: another run still holds it or is ahead in the queue. Keep waiting, or abandon the run.`;
 }
 
+/** The issue-claim lock-warning escalation (issue #1349): a feature run's issue is assigned only to
+ *  other GitHub logins — another nwf instance or a person claimed it — so no agent work starts. A human
+ *  decides: take over (add us and continue), wait (re-check until unassigned, bounded by a timer that
+ *  asks again), or cancel (end the run). HUMAN-only — taking over another's work is a human call. */
+export const ISSUE_CLAIM_ESCALATION_ELEMENT = "issue-claim-escalation";
+
+/** Pure: the question line for an {@link ISSUE_CLAIM_ESCALATION_ELEMENT} task, naming the issue, its
+ *  current holder(s) and the run. */
+export function issueClaimEscalationQuestion(issue?: string | null, holders?: string | null, run?: string | null): string {
+  const i = typeof issue === "string" && issue.trim() ? issue.trim() : "This run's issue";
+  const h = typeof holders === "string" && holders.trim() ? holders.trim() : "other GitHub logins";
+  const r = typeof run === "string" && run.trim() ? ` (run ${run.trim()})` : "";
+  return `${i} is assigned to ${h}, so another instance or person has claimed it${r}. Take over, wait for it to be unassigned, or cancel the run.`;
+}
+
 /** One row per currently-open native user-task escalation, denormalised for the Tasks page. Keyed on
  *  the completable `user_task_key` (a task is open at most once). Present iff the engine reports the
  *  task open; `pollUserTasks` deletes it once the task is gone. */
@@ -272,6 +287,7 @@ export const USER_TASK_KIND_LABELS: Readonly<Record<string, string>> = {
   [READINESS_ESCALATION_PF_ELEMENT]: "Upstream readiness stalled",
   [READINESS_ESCALATION_ELEMENT]: "Readiness escalation",
   [LOCK_DRAIN_ESCALATION_ELEMENT]: "Repo lock wait timed out",
+  [ISSUE_CLAIM_ESCALATION_ELEMENT]: "Issue claimed elsewhere",
   [DELIVERY_HUMAN_ELEMENT]: "Delivery: human step",
   [ACP_PERMISSION_ELEMENT]: "Agent permission",
   // Informational operator summary of a friction sweep (issue #1073) — acknowledge-only, auto-closed

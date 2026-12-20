@@ -29,6 +29,8 @@ import { approveWorkflowRun, fetchIssueState, fetchPrHead, fetchPrState, githubR
 import { pollGithubTransientIncidents } from "./githubIncidentRevival.ts";
 import { withGithubStage } from "./githubUsage.ts";
 import { refreshIntermittentTests } from "./intermittentTests.ts";
+import { githubClaimIo } from "./issueClaim.ts";
+import { pollIssueClaims } from "./issueClaimStore.ts";
 import { parentLiveOwner, pollUnownedSkippedFeatures, unownedLabelPatch } from "./issueOwnership.ts";
 import { retryOutstandingIssuePrLinks } from "./issuePrLink.ts";
 import { pollLineage } from "./lineage.ts";
@@ -42,7 +44,7 @@ import { retryStaleOverlapBodies } from "./prOverlap.ts";
 import { parsePr } from "./prParse.ts";
 import { reviewWaiterRefs, trackedPrRefs, workforceOwnedProcessKeys } from "./prProjection.ts";
 import { prsTracking } from "./prSubmit.ts";
-import { pollRepoLocks } from "./repoLockReconciler.ts";
+import { pollRepoLocks, repoLockDeps } from "./repoLockReconciler.ts";
 import { withTrackedRunsScanMemo } from "./repoLockStore.ts";
 import { pollReviews } from "./reviewStage.ts";
 import { currentTriageGithub, pollTriageReplies } from "./triage.ts";
@@ -252,6 +254,17 @@ async function pollOncePass(
     });
   } catch (err) {
     console.error(`[poller] issue-delivery settle: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  // Issue #1349: release the issue claims of ended runs (any door: cancel, supersede, abandon) and retry
+  // failed releases until GitHub confirms them.
+  if (github) {
+    await withGithubStage("issue-claims", () =>
+      pollIssueClaims(data, {
+        io: githubClaimIo(token),
+        liveness: repoLockDeps(data, engine, engineRest).liveness,
+        issueState: (repo, n) => fetchIssueState(repo, n, token),
+      }),
+    );
   }
   // Issue #1243: flag terminal `skipped` runs whose issue is still OPEN (unowned) — throttled, capped.
   if (github) {
