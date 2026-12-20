@@ -19,6 +19,13 @@ export function execReopenMarkerSql(rows: Row[], sql: string, params: unknown[])
     if (r) Object.assign(r, { close_recovery_marker: marker, updated_at: ts });
     return { changed: r ? 1 : 0 };
   }
+  // Issue #1711 (PR #1770 review): the owner-agnostic, marker-conditional primary-slot settle.
+  if (/^UPDATE "pull_requests" SET "fresh_head_run_head" = \?, "updated_at" = \? WHERE "pr_key" = \? AND "fresh_head_run_head" = \?$/.test(sql)) {
+    const [marker, ts, key, expected] = params;
+    const r = rows.find((x) => x.pr_key === key && (x.fresh_head_run_head ?? null) === expected);
+    if (r) Object.assign(r, { fresh_head_run_head: marker, updated_at: ts });
+    return { changed: r ? 1 : 0 };
+  }
   if (!/^UPDATE "pull_requests" SET "fresh_head_run_head" = \?, "updated_at" = \? WHERE "pr_key" = \?/.test(sql)) return null;
   const [marker, ts, key, owner, ...rest] = params;
   // The liveness-gated closing write: `AND NOT EXISTS (… tracking … derived_status IN (…))` binds the

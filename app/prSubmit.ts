@@ -17,7 +17,7 @@ import { coalesceTitle, fetchBaseRequiresLinearHistory, fetchPrHead, fetchPrMeta
 import { derivedTrackingTable, trackingTargetFor } from "./instanceTracking.ts";
 import { landedRevision, retractFalseMerge } from "./mergedTruth.ts";
 import { withMergePolicyLock } from "./mergePolicyLock.ts";
-import { parseReopenPending } from "./mergeStage.ts";
+import { parseReopenPending, releaseCloseRecoveryMarker } from "./mergeStage.ts";
 import { lookupMissingPr } from "./missingPr.ts";
 import { clearPrRelease, shouldClearReleaseOnSubmit } from "./orphanPrSweep.ts";
 import { detectOverlapsOnSubmit, enrollingByRepo, laneSerialisedPairs, NeedDependencyLocks, withOverlapLock, withPrSubmitLock, withRewriteLocks } from "./overlapOrdering.ts";
@@ -1069,6 +1069,9 @@ async function submitPrCritical(
   // instance.
   let reopened = false;
   let rebound = false;
+  // Issue #1711: the primary reopen marker the owner reset cleared, and the value it moved to the side slot.
+  let clearedPrimary: string | null = null;
+  let transferredSide: string | null = null;
   // Snapshot BEFORE the reopen write — the row object may be a live reference the update mutates.
   const prior = existing
     ? {
@@ -1198,14 +1201,9 @@ async function submitPrCritical(
             // Reopen ownership is run-scoped (PR #1673 review): a replaced run's close+reopen marker must
             // never authorise the fresh run to reopen a PR a person closes later. Other nudge markers
             // (head/toggle) carry over unchanged. A rollback restores `prior` wholesale, marker included.
-            ...(parseReopenPending(existing.fresh_head_run_head) !== null ? { fresh_head_run_head: null } : {}),
-            // Issue #1711 (PR #1770 review): but the close it records may be in flight or landed. Move that
-            // outstanding evidence to the side slot IN THE SAME WRITE (never overwriting side evidence), so
-            // the replacement's merge job never sees an app-closed PR with no evidence. An OPEN observation
-            // settles it (settleSideEvidenceOnOpen), so it cannot authorise reopening a later human close.
-            ...(parseReopenPending(existing.fresh_head_run_head) !== null && parseReopenPending(existing.close_recovery_marker) === null
-              ? { close_recovery_marker: existing.fresh_head_run_head }
-              : {}),
+            // Issue #1711 (PR #1770 review): the marker reset + side-slot transfer is computed from the
+            // CURRENT row inside the owner-reset transaction below (never the pre-createInstance `existing`
+            // read, which a concurrent close may have upgraded from pending to confirmed).
             updated_at: ts,
           };
           // Issue #1319 (PR #1331 review): the reopen write and the lock rebind commit in ONE transaction.
@@ -1218,6 +1216,19 @@ async function submitPrCritical(
           // `table.update` runs on the same synchronous SQLite handle, so inside this tx it commits (or rolls
           // back) together with the rebind.
           await serialTx(data.open(), async (q) => {
+            // Issue #1711 (PR #1770 review): read the CURRENT recovery slots in the reset tx. A reopen marker in
+            // the primary slot is cleared (run-scoped) and moved to the side slot in the SAME write, never
+            // overwriting side evidence, so an in-flight/landed close stays recoverable by the replacement.
+            const cur = await table.get(parsed.prKey);
+            const curPrimary = recoveryCell(cur, "fresh_head_run_head");
+            if (curPrimary !== null && parseReopenPending(curPrimary) !== null) {
+              clearedPrimary = curPrimary;
+              reopenRow.fresh_head_run_head = null;
+              if (recoveryCell(cur, "close_recovery_marker") === null) {
+                reopenRow.close_recovery_marker = curPrimary;
+                transferredSide = curPrimary;
+              }
+            }
             await table.update(parsed.prKey, reopenRow);
             if (priorKey) await rebindRepoLocksIn(q, priorKey, parsed.prKey, processKey ?? null);
           });
@@ -1276,7 +1287,22 @@ async function submitPrCritical(
         // still sees the old terminal row as resubmittable.
         if (reopened && prior) {
           try {
-            await table.update(parsed.prKey, { ...prior, updated_at: now() });
+            // Issue #1711 (PR #1770 review): undo the side-slot transfer conditionally — only while the side
+            // slot still holds this transfer's evidence (or its confirmed upgrade for the same head) — and put
+            // THAT current value back in the primary slot, so no duplicate and no newer evidence is erased.
+            let restoredPrimary = clearedPrimary ?? prior.fresh_head_run_head;
+            if (transferredSide !== null) {
+              try {
+                const side = recoveryCell(await table.get(parsed.prKey), "close_recovery_marker");
+              if (side !== null && parseReopenPending(side) === parseReopenPending(transferredSide)) {
+                await releaseCloseRecoveryMarker(data, parsed.prKey, side);
+                  restoredPrimary = side;
+                }
+              } catch (undoErr) {
+                console.warn(`[submit] ${parsed.prKey} rollback side-slot undo failed: ${undoErr}`);
+              }
+            }
+            await table.update(parsed.prKey, { ...prior, fresh_head_run_head: restoredPrimary, updated_at: now() });
           } catch (restoreErr) {
             console.warn(`[submit] ${parsed.prKey} rollback-restore failed: ${restoreErr}`);
           }
@@ -1542,4 +1568,11 @@ export function statusIncidentFor(row: {
     message: row.incident_message ?? null,
     since: row.incident_since ?? null,
   };
+}
+
+/** Issue #1711: a raw-row recovery-slot cell as `string | null` (anything non-string reads as absent). */
+function recoveryCell(row: unknown, col: "fresh_head_run_head" | "close_recovery_marker"): string | null {
+  if (typeof row !== "object" || row === null) return null;
+  const v: unknown = Reflect.get(row, col);
+  return typeof v === "string" ? v : null;
 }

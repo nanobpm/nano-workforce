@@ -635,8 +635,25 @@ export async function maybeEnsureFreshHeadRun(
       .open()
       .exec(`UPDATE "pull_requests" SET "fresh_head_run_head" = ?, "updated_at" = ? WHERE "pr_key" = ? AND ${NO_RECOVERY_MARKER_SQL}`, [marker, now(), prKey, ...RECOVERY_MARKER_PREFIXES.map((p) => `${p}%`)])
       .catch(() => undefined);
-    if ((res?.changed ?? 0) > 0) return true;
+    if ((res?.changed ?? 0) > 0) {
+      preservedPrimary.add(marker);
+      return true;
+    }
     return (await writeCloseRecoveryEvidence(data, prKey, marker, upgradeFrom).catch(() => 0)) > 0;
+  };
+  // Issue #1711 (PR #1770 review): owner-agnostic evidence this operation wrote (or a reset transferred) for
+  // THIS head. Settled marker-conditionally once the PR is provably open again, or the close disproven, so
+  // it can never authorise reopening a later human close.
+  const preservedPrimary = new Set<string>();
+  const settleOperationEvidence = async (head: string, markers: string[]): Promise<void> => {
+    for (const m of markers) await releaseCloseRecoveryMarker(data, prKey, m).catch(() => 0);
+    for (const m of preservedPrimary) {
+      if (parseReopenPending(m) !== head) continue;
+      await data
+        .open()
+        .exec(`UPDATE "pull_requests" SET "fresh_head_run_head" = ?, "updated_at" = ? WHERE "pr_key" = ? AND "fresh_head_run_head" = ?`, [null, now(), prKey, m])
+        .catch(() => undefined);
+    }
   };
   const runReopen = async (): Promise<FreshHeadRunResult> => await ensure(repo, number, "reopen", undefined, undefined, onClosing, undefined, onClosed).catch((): FreshHeadRunResult => false);
   let result: FreshHeadRunResult = first;
@@ -661,6 +678,8 @@ export async function maybeEnsureFreshHeadRun(
     // The close was DISPROVEN (refused, no-op, or provably not landed): drop this operation's intent
     // marker (owner- and marker-conditional) so a later human close is not mistaken for ours.
     await releaseReopenMarker(data, prKey, owner, [reopenPendingMarker(reopenHeadNow)], lastAction ?? null).catch(() => 0);
+    // PR #1770 review: an owner reset may have moved our intent marker to the side slot; settle it too.
+    await settleOperationEvidence(reopenHeadNow, [reopenPendingMarker(reopenHeadNow)]);
   }
   if (result === "closed") {
     // PR #1673 review: "closed" means the close was CONFIRMED. If the confirmed-close write failed, the row
@@ -692,6 +711,9 @@ export async function maybeEnsureFreshHeadRun(
     // PR #1673 review: success cleanup is conditional on the captured owner AND this operation's marker —
     // a resubmission that installed its own recovery marker mid-flight keeps it.
     await releaseReopenMarker(data, prKey, owner, [reopenPendingMarker(reopenHeadNow), reopenClosedMarker(reopenHeadNow)], st.headRefOid);
+    // PR #1770 review: also settle evidence preserved/transferred after an owner replacement (side slot,
+    // or the primary slot written owner-agnostically) — the PR is open again, so it must not linger.
+    await settleOperationEvidence(reopenHeadNow, [reopenPendingMarker(reopenHeadNow), reopenClosedMarker(reopenHeadNow)]);
   } else if (st.headRefOid && !ok && action === "toggle" && applied === "reopen" && !closingStarted) {
     // PR #1673 review: the reopen fallback never started closing (refused, or VETOED because a
     // resubmission took the row). Restore the pre-toggle value only while this run still owns the row —

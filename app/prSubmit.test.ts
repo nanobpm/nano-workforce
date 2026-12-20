@@ -2361,3 +2361,69 @@ test("startConvergenceLoop repeat submit adopts the live loop with an accurate r
     assertEquals(onlyBad.body.reconciled.ignored.map((i: any) => i.field), ["dependsOn"]);
   });
 });
+
+// Issue #1711 (PR #1770 review): the owner reset transfers the CURRENT primary marker (read inside the
+// reset tx), not the pre-createInstance snapshot — a close confirmed while the instance was being created
+// must not be downgraded to the stale pending value (nor lost when the primary is cleared).
+test("submitPr resubmit transfers the CURRENT reopen marker, not a stale pre-createInstance read (#1711)", async () => {
+  await withGithubOff(async () => {
+    const { data, engine, stores } = captureRoot();
+    const row: Record<string, unknown> = { pr_key: "owner/repo#8", repo: "owner/repo", number: 8, url: "https://github.com/owner/repo/pull/8", status: "abandoned", current_round: 3, fresh_head_run_head: "reopen-pending:h1" };
+    (stores.pull_requests.rows as unknown[]).push(row);
+    const create = engine.createInstance;
+    engine.createInstance = async (...a: unknown[]) => {
+      row.fresh_head_run_head = "reopen-closed:h1"; // the close is confirmed mid-createInstance
+      return create(...a);
+    };
+    await submitPr(data, engine, { repo: "owner/repo", number: 8, url: "https://github.com/owner/repo/pull/8", prKey: "owner/repo#8" });
+    assertEquals(row.fresh_head_run_head, null);
+    assertEquals(row.close_recovery_marker, "reopen-closed:h1");
+  });
+});
+
+for (const upgraded of [false, true]) {
+  test(`submitPr failed reset undoes the side-slot transfer conditionally (upgraded=${upgraded}) — #1711`, async () => {
+    await withGithubOff(async () => {
+      const PR_KEY = "owner/repo#80";
+      const stores: Record<string, { rows: any[]; key: string }> = {
+        pull_requests: { rows: [{ pr_key: PR_KEY, repo: "owner/repo", number: 80, url: "https://github.com/owner/repo/pull/80", title: "t", status: "abandoned", current_round: 4, process_key: "PI-OLD", fresh_head_run_head: "reopen-pending:h1" }], key: "pr_key" },
+        escalations: { rows: [], key: "id" },
+        pr_adjudications: { rows: [], key: "id" },
+        pr_dependencies: { rows: [], key: "pr_key" },
+      };
+      const open = () => {
+        const real = memOpen(stores);
+        return {
+          ...real,
+          exec: async (sql: string, ...rest: unknown[]) => {
+            if (/DELETE FROM "pr_adjudications"/.test(sql)) {
+              // A concurrent recovery confirmed the close in the side slot before the reset failed.
+              if (upgraded) stores.pull_requests.rows[0].close_recovery_marker = "reopen-closed:h1";
+              throw new Error("boom: reset failed");
+            }
+            if (/^UPDATE "pull_requests" SET "close_recovery_marker" = \?,.* AND "close_recovery_marker" = \?$/.test(sql)) {
+              const p = rest[0] as unknown[];
+              const r = stores.pull_requests.rows.find((x) => x.pr_key === p[2] && x.close_recovery_marker === p[3]);
+              if (r) r.close_recovery_marker = p[0];
+              return { changed: r ? 1 : 0 };
+            }
+            return (real as any).exec(sql, ...rest);
+          },
+        };
+      };
+      const data = { table: withTrackingViews((name: string, key: string) => memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)), open } as any;
+      const engine = { createInstance: async () => ({ processInstanceKey: "PI-NEW" }), cancelInstance: async () => {} } as any;
+      let threw = false;
+      try {
+        await submitPr(data, engine, { repo: "owner/repo", number: 80, url: "https://github.com/owner/repo/pull/80", prKey: PR_KEY });
+      } catch {
+        threw = true;
+      }
+      assertEquals(threw, true);
+      const r = stores.pull_requests.rows[0];
+      assertEquals(r.process_key, "PI-OLD");
+      assertEquals(r.close_recovery_marker ?? null, null, "the transferred side evidence is undone (no duplicate)");
+      assertEquals(r.fresh_head_run_head, upgraded ? "reopen-closed:h1" : "reopen-pending:h1", "the CURRENT evidence returns to the primary slot");
+    });
+  });
+}
