@@ -327,3 +327,22 @@ describe("cap reconcile review round 6 (r4993854419 / r4993854462 / r4993854487)
     assert.equal(res.outcomes[0].action, "unknown");
   });
 });
+
+describe("second-precision submitted_at vs millisecond asked_at (r4995009883)", () => {
+  it("a review submitted in the same second as the raise supersedes rather than publishing exhausted", () => {
+    const d = reconcileCapEscalation(
+      snap({ askedAt: "2026-12-20T07:00:00.100Z" }),
+      live({ latestReview: { id: 11, submittedAt: "2026-12-20T07:00:00Z", commitId: "aaaaaaaaaaaaaaaa" } }),
+      { allowReviewRequest: true },
+    );
+    assert.equal(d.action, "superseded");
+  });
+  it("a review from the previous second is still not an arrival", () => {
+    const d = reconcileCapEscalation(
+      snap({ askedAt: "2026-12-20T07:00:00.100Z" }),
+      live({ latestReview: { id: 11, submittedAt: "2026-12-20T06:59:59Z", commitId: "aaaaaaaaaaaaaaaa" } }),
+      { allowReviewRequest: true },
+    );
+    assert.equal(d.action, "exhausted");
+  });
+});

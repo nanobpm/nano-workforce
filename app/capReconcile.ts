@@ -109,7 +109,13 @@ export function reconcileCapEscalation(
   // judged by submission time against the OWNING escalation's raise time — never by the PR-wide review
   // id cursor, which another loop can advance and which tracks creation, not submission (r4993543977).
   const submittedAt = review?.submittedAt != null ? Date.parse(review.submittedAt) : Number.NaN;
-  const newReview = review != null && !Number.isNaN(submittedAt) && submittedAt >= askedAt;
+  // GitHub's `submitted_at` has SECOND precision while `asked_at` keeps milliseconds, so a review
+  // submitted in the same second as the raise (e.g. 07:00:00.900 vs a cap at 07:00:00.100) parses
+  // as 07:00:00.000 — "before" the cap. Compare at the coarser precision: a same-second review is
+  // treated as an arrival (fail toward "superseded", which never acts, rather than publishing an
+  // obsolete prompt as a genuine exhaustion) (r4995009883).
+  const askedAtSecond = Math.floor(askedAt / 1000) * 1000;
+  const newReview = review != null && !Number.isNaN(submittedAt) && submittedAt >= askedAtSecond;
   // Head currency applies to EVERY supersession: a new review can itself target a stale head. The
   // baseline is the latest review's commit, else the task-owned round head; with neither, head currency
   // cannot be established, so defer rather than publish an "unchanged head" claim (r4993543929).
