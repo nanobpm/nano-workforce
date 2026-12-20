@@ -925,7 +925,7 @@ export async function precheckFeatureRefusal(
 ): Promise<StartFeatureResult | null> {
   const t = await featureRunsTracking(data).get(parsed.planKey);
   if (isLiveFeatureRun(t)) {
-    const incoming = resolveAutoResolveEscalations(autoResolveEscalationsArg);
+    const incoming = resolveAutoResolveEscalations(autoResolveEscalationsArg, process.env, parsed.repo);
     if (incoming.source === "explicit") return null;
     const current = { flag: t.auto_resolve_escalations, source: await readAutoResolveEscalationsSource(data, `feature:${parsed.planKey}`) };
     if (adoptsAutoResolveEscalations(incoming, current)) return null;
@@ -1013,7 +1013,7 @@ async function startFeatureSerialized(
     // the durable subject-row flag the steward's eligibility reads — the feature twin of `nwf converge`
     // adopting the opt-in onto a live PR loop (`submitPrCritical`). Monotonic: never cleared here. Resolves
     // exactly like a fresh submit via the ONE shared rule, so the project default is inherited too.
-    const incoming = resolveAutoResolveEscalations(autoResolveEscalationsArg);
+    const incoming = resolveAutoResolveEscalations(autoResolveEscalationsArg, process.env, parsed.repo);
     const liveCurrent = {
       flag: trackedExisting.auto_resolve_escalations,
       source: await readAutoResolveEscalationsSource(data, `feature:${parsed.planKey}`),
@@ -1086,7 +1086,7 @@ async function startFeatureSerialized(
   // A retry/re-seed of a tracked run inherits its RECORDED explicit choice when this request omits the
   // field (PR #1371 review): the project default never re-defaults an operator's explicit opt-out.
   const autoResolve = inheritExplicitAutoResolveEscalations(
-    resolveAutoResolveEscalations(autoResolveEscalationsArg),
+    resolveAutoResolveEscalations(autoResolveEscalationsArg, process.env, parsed.repo),
     trackedExisting
       ? { flag: trackedExisting.auto_resolve_escalations, source: await readAutoResolveEscalationsSource(data, `feature:${parsed.planKey}`) }
       : null,

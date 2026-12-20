@@ -96,6 +96,8 @@ export const STEWARD_NEVER_RESOLVE_ELEMENTS: ReadonlySet<string> = new Set([
   "feature-blocked",
   "conformance-escalation",
   "empty-plan-escalation",
+  // Release approval (issue #1359) — shipping a release past open deferred follow-ups is a human call.
+  "release-approval",
 ]);
 
 /** An `escalation_auto_resolutions` row — the durable, reviewable record of one steward action. */
@@ -187,32 +189,166 @@ export function isStewardAnswerableForm(elementId: string, formKey: string | nul
   return formKey != null && STEWARD_SAFE_DELIVERY_HUMAN_FORMS.has(formKey);
 }
 
+/** Why one open escalation user task is (not) steward-eligible on a tick (issue #1703). The ONE
+ *  classification: {@link isEligibleEscalation} is `classifyEscalationEligibility(...) === "eligible"`. */
+export type EscalationEligibilityReason =
+  | "eligible"
+  /** The owning work did not opt in (explicit opt-out, default-off, or no tracked subject). */
+  | "opt_out"
+  /** A human-only / protected kind or form, or a task whose context is unknown. */
+  | "unsupported"
+  /** Refused by policy before claim (e.g. a closer-look abstain category). */
+  | "policy_filter"
+  /** The steward already recorded a decision (resolved/abstained) on this task. */
+  | "prior_decision"
+  /** A live steward run holds the claim. */
+  | "claimed"
+  /** Opened less than the minimum age ago — a human may be answering. */
+  | "too_young"
+  /** The task's open-since timestamp is unreadable, so its age cannot be judged. */
+  | "stale";
+
+/** Pure: classify one open escalation user task for this tick. Order matters — the first failing rule
+ *  is the reported reason. `priorDecisionKeys` (optional) separates an already-recorded decision from a
+ *  live claim; without it both read as `claimed` via `claimedUserTaskKeys`. `at` is the current time
+ *  (ms epoch); the task's `created_at` is its open-since timestamp. */
+export function classifyEscalationEligibility(
+  row: Pick<UserTaskRow, "user_task_key" | "element_id" | "created_at" | "form_key"> & { question?: string | null },
+  opts: { optedIn: boolean; minAgeMs: number; claimedUserTaskKeys: ReadonlySet<string>; priorDecisionKeys?: ReadonlySet<string>; at: number },
+): EscalationEligibilityReason {
+  if (!opts.optedIn) return "opt_out";
+  if (!isStewardAnswerableElement(row.element_id)) return "unsupported";
+  // A "Needs a closer look" assessment (issue #1037) is steward-eligible on opted-in work since issue
+  // #1358 — the record step enforces the closer-look policy (abstain categories, round cap, loop guard,
+  // app/closerLookSteward.ts). An abstain category visible in the question is refused up front.
+  if (assessmentHeadFromQuestion(row.question ?? null) !== null && closerLookAbstainCategory([row.question]) !== null) return "policy_filter";
+  // A recovered task whose owning escalation is unknown may be such an assessment — human-only until recovered.
+  if (isEscalationContextUnavailable(row.question)) return "unsupported";
+  // A PR wait task with NO known question is equally unrecognisable — fail closed (the completer refuses it too).
+  if ((row.element_id === PR_WAIT_ANSWER_ELEMENT || row.element_id === PR_WAIT_MERGE_ANSWER_ELEMENT) && row.question == null) return "unsupported";
+  if (!isStewardAnswerableForm(row.element_id, row.form_key)) return "unsupported";
+  if (opts.priorDecisionKeys?.has(row.user_task_key)) return "prior_decision";
+  if (opts.claimedUserTaskKeys.has(row.user_task_key)) return "claimed";
+  const openedAt = Date.parse(row.created_at);
+  if (Number.isNaN(openedAt)) return "stale";
+  return opts.at - openedAt >= opts.minAgeMs ? "eligible" : "too_young";
+}
+
 /** Pure: is one open escalation user task ELIGIBLE for the steward right now? Requires:
  *   • the owning work opted in (`optedIn` — derived by the caller from the subject row);
  *   • the kind is steward-answerable ({@link isStewardAnswerableElement});
  *   • for a dynamic delivery-human task, its resolved form is steward-safe ({@link isStewardAnswerableForm});
  *   • the task is past the minimum age (`minAgeMs`) so a human already answering wins;
  *   • the task is not currently claimed by a live steward run (`claimedUserTaskKeys`).
- * `at` is the current time (ms epoch); the task's `created_at` is its open-since timestamp. */
+ * Delegates to {@link classifyEscalationEligibility}. */
 export function isEligibleEscalation(
   row: Pick<UserTaskRow, "user_task_key" | "element_id" | "created_at" | "form_key"> & { question?: string | null },
   opts: { optedIn: boolean; minAgeMs: number; claimedUserTaskKeys: ReadonlySet<string>; at: number },
 ): boolean {
-  if (!opts.optedIn) return false;
-  if (!isStewardAnswerableElement(row.element_id)) return false;
-  // A "Needs a closer look" assessment (issue #1037) is steward-eligible on opted-in work since issue
-  // #1358 — the record step enforces the closer-look policy (abstain categories, round cap, loop guard,
-  // app/closerLookSteward.ts). An abstain category visible in the question is refused up front.
-  if (assessmentHeadFromQuestion(row.question ?? null) !== null && closerLookAbstainCategory([row.question]) !== null) return false;
-  // A recovered task whose owning escalation is unknown may be such an assessment — human-only until recovered.
-  if (isEscalationContextUnavailable(row.question)) return false;
-  // A PR wait task with NO known question is equally unrecognisable — fail closed (the completer refuses it too).
-  if ((row.element_id === PR_WAIT_ANSWER_ELEMENT || row.element_id === PR_WAIT_MERGE_ANSWER_ELEMENT) && row.question == null) return false;
-  if (!isStewardAnswerableForm(row.element_id, row.form_key)) return false;
-  if (opts.claimedUserTaskKeys.has(row.user_task_key)) return false;
-  const openedAt = Date.parse(row.created_at);
-  if (Number.isNaN(openedAt)) return false;
-  return opts.at - openedAt >= opts.minAgeMs;
+  return classifyEscalationEligibility(row, opts) === "eligible";
+}
+
+/** The per-task outcome a tick reports (issue #1703): the eligibility reason, or for an eligible task
+ *  what the tick did with it. `processed` = claimed for this run; `budget` = claimed but the subject's
+ *  loop-guard budget is spent, so the record step will abstain; `eligible_not_processed` = eligible but
+ *  not claimed this tick (a racing claim, or an overlap no-op tick); `readiness_auto_ack` = handed to the
+ *  in-code readiness auto-acknowledge instead of the agent. */
+export type StewardTaskOutcome =
+  | Exclude<EscalationEligibilityReason, "eligible">
+  | "processed"
+  | "budget"
+  | "eligible_not_processed"
+  | "readiness_auto_ack";
+
+export const STEWARD_TASK_OUTCOMES: readonly StewardTaskOutcome[] = [
+  "opt_out", "unsupported", "policy_filter", "prior_decision", "claimed", "too_young", "stale",
+  "budget", "readiness_auto_ack", "eligible_not_processed", "processed",
+];
+
+/** One task's diagnostic line — identifiers only, NEVER the question text (it can carry sensitive content). */
+export type StewardTaskDiagnostic = {
+  userTaskKey: string;
+  elementId: string;
+  subjectType: string | null;
+  subjectKey: string | null;
+  outcome: StewardTaskOutcome;
+};
+
+export type StewardTickDiagnostics = {
+  tickKey: string;
+  at: string;
+  skippedOverlap: boolean;
+  open: number;
+  totals: Record<StewardTaskOutcome, number>;
+  tasks: StewardTaskDiagnostic[];
+};
+
+/** Pure: per-outcome totals (every outcome present, zero-filled, so "no eligible tasks" is explicit). */
+export function tallyStewardOutcomes(tasks: ReadonlyArray<{ outcome: StewardTaskOutcome }>): Record<StewardTaskOutcome, number> {
+  const totals = Object.fromEntries(STEWARD_TASK_OUTCOMES.map((o) => [o, 0]));
+  for (const t of tasks) totals[t.outcome] = (totals[t.outcome] ?? 0) + 1;
+  // biome-ignore lint/plugin: every StewardTaskOutcome key is zero-filled above
+  return totals as Record<StewardTaskOutcome, number>;
+}
+
+interface StewardTickRow {
+  tick_key: string;
+  at: string;
+  skipped_overlap: number;
+  open_count: number;
+  totals: string;
+  tasks: string;
+}
+
+const STEWARD_TICK_RETENTION = 50;
+
+/** Persist one tick's diagnostics (migration 256). Keeps the newest {@link STEWARD_TICK_RETENTION} ticks.
+ *  Idempotent on `tick_key` (a replayed collect job overwrites its own row). */
+export async function recordStewardTick(data: DataLayer, tick: StewardTickDiagnostics): Promise<void> {
+  const table = data.table<StewardTickRow>("escalation_steward_ticks", "tick_key");
+  const row = {
+    at: tick.at,
+    skipped_overlap: tick.skippedOverlap ? 1 : 0,
+    open_count: tick.open,
+    totals: JSON.stringify(tick.totals),
+    tasks: JSON.stringify(tick.tasks),
+  };
+  if (await table.get(tick.tickKey)) await table.update(tick.tickKey, row);
+  else await table.insert({ tick_key: tick.tickKey, ...row });
+  await data.open().exec(
+    `DELETE FROM "escalation_steward_ticks" WHERE "tick_key" NOT IN (SELECT "tick_key" FROM "escalation_steward_ticks" ORDER BY "at" DESC LIMIT ?)`,
+    [STEWARD_TICK_RETENTION],
+  );
+}
+
+function isTaskDiagnostic(v: unknown): v is StewardTaskDiagnostic {
+  return typeof v === "object" && v !== null && "userTaskKey" in v && "outcome" in v;
+}
+
+/** Read recorded ticks newest first (read-only), optionally only the per-task lines for one task/subject. */
+export async function listStewardTicks(
+  data: DataLayer,
+  filter: { limit?: number; userTaskKey?: string; subjectKey?: string } = {},
+): Promise<StewardTickDiagnostics[]> {
+  const rows = await data.table<StewardTickRow>("escalation_steward_ticks", "tick_key").all();
+  rows.sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : 0));
+  const out: StewardTickDiagnostics[] = [];
+  for (const r of rows.slice(0, filter.limit ?? 10)) {
+    let tasks: StewardTaskDiagnostic[] = [];
+    let totals: Record<StewardTaskOutcome, number> = tallyStewardOutcomes([]);
+    try {
+      const parsed: unknown = JSON.parse(r.tasks);
+      if (Array.isArray(parsed)) tasks = parsed.filter(isTaskDiagnostic);
+      const t: unknown = JSON.parse(r.totals);
+      if (typeof t === "object" && t !== null) totals = { ...totals, ...t };
+    } catch {
+      // a malformed row reads as empty
+    }
+    if (filter.userTaskKey) tasks = tasks.filter((t) => t.userTaskKey === filter.userTaskKey);
+    if (filter.subjectKey) tasks = tasks.filter((t) => t.subjectKey === filter.subjectKey);
+    out.push({ tickKey: r.tick_key, at: r.at, skippedOverlap: r.skipped_overlap === 1, open: r.open_count, totals, tasks });
+  }
+  return out;
 }
 
 /** Pure: the loop guard. Given the count of prior steward RESOLUTIONS for a subject, whether the

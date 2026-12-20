@@ -190,10 +190,12 @@ Because several agents may run on the same host at once:
    reply recording the decision (e.g. "accepted, tracked in #N") and nothing new has
    been said since, do **not** post it again — a re-dispatched round re-reads the same
    frozen review, and a duplicate reply only adds noise.
-5. **Resolve the thread** for every comment you handled — every *fix*, *nitpick*,
-   and every *push back* you consider closed. Resolving keeps the PR's "unresolved"
-   count honest, so the next round (and any human) sees only what is genuinely open.
-   Do **not** resolve a *needs human input* thread — leave it open for the human.
+5. **Resolve the thread** for every comment you **fixed** — every *fix* and *nitpick*.
+   Resolving keeps the PR's "unresolved" count honest, so the next round (and any human)
+   sees only what is genuinely open. Do **not** resolve a *push back* (a finding you
+   dispute / decline) or a *needs human input* thread — leave it open: a disputed finding
+   is a human decision, and the process routes it to a human instead of letting the
+   dispute silently close it.
    Review threads are a GraphQL concept, so map each REST review comment to its
    thread and resolve it:
 
@@ -427,7 +429,7 @@ marker on its own line:
 Without it, your own reply is mistaken for unacknowledged operator feedback and blocks
 convergence. Never add it to text a human wrote.
 
-On an in-thread reply to a finding you **fixed or declined** (a thread you consider closed), also
+On an in-thread reply to a finding you **fixed** (a thread you consider closed), also
 add this line just above the attribution marker, so the app can resolve the thread for you if you
 did not:
 
@@ -435,7 +437,7 @@ did not:
 <!-- nano-disposition: closed -->
 ```
 
-Never add it to a reply on a *needs human input* thread — that thread must stay open.
+Never add it to a reply on a *push back* (disputed) or *needs human input* thread — those threads must stay open.
 
 <!-- push-contract:begin -->
 ## Git and GitHub access — commit, don't push (the supervisor pushes)

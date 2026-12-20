@@ -275,3 +275,48 @@ window that starts before this change is historical, and it falls only as new ro
 measure what is still unattributed, compare `GET /app/api/compute/breakdown?by=kind` (or
 `by=command`) over a window that starts after the upgrade: the `compound` and `unknown` groups'
 `cpuSeconds` are the residual.
+
+## Test economics (issue #1707)
+
+`GET /app/api/compute/tests` (`getComputeTestEconomics`, `d8ctl … compute tests --since=7d`) and the
+**Test economics** block at the bottom of the Velocity → Compute usage panel answer "where does measured
+test CPU go?". It is a derived read over the same canonical rows as `compute summary|breakdown`
+(`app/computeTestEconomics.ts` over `computeRows`): the same windows (24h/7d/30d/90d), the same filters
+(`kind` is fixed to `test`), the same shared-secret guard and the same repository ownership (#1705) and
+classifier scopes (#1706). One request reads the window once — no per-repo requests, no transcript
+scans, no external calls.
+
+What it shows:
+
+- **Leaderboard** — repositories ranked by measured test CPU, with the `unknown` (unattributed) row kept.
+  Per repo: invocations, measurement coverage, full-suite (workspace) share, median/P95 wall and CPU,
+  P95 per-command RSS, how its repo was resolved (`repoSources`), and the **residual** CPU of
+  `compound`/`unknown`-kind commands in the same repo (it may hide tests the classifier could not prove,
+  and is never charged to tests). The four scopes — `workspace`, `package`, `targeted`, `unknown` — sit
+  side by side.
+- **Drill-down** (all repos, or the `repo` filter / the panel's *drill-down repo* picker): by runner ×
+  scope (the runner is the classifier's command family — the only safe runner signature recorded), by
+  workflow stage (BPMN element), repeats within a run (process instance, else job; invocations with no
+  run linkage are counted apart), **tests per merged PR** with the explicit denominator (every PR merged
+  in the window, linked through `computeAttribution`'s delivery index) and a trend whose empty intervals
+  are `no-data`, `unmeasured` or `not-collected` (past the collector's watermark) — never zero.
+- **Unavailable dimensions** are named, not invented: there is no per-suite signature (no suite name or
+  argv is stored) and no model.
+- **Advisory candidates**, per (repo, runner), only with ≥ `minSamples` measured runs at ≥ `minCoverage`
+  (the thresholds ship in the response): `missing-light-path` (full-suite runs, no targeted/package run
+  seen), `targeted-guidance` (a light path is used but the full suite is ≥ `fullSuiteShare` of runs),
+  `expensive-targeted` (targeted median CPU ≥ `expensiveTargetedCpuSeconds`). Workspace and targeted
+  runs test different populations, so the read never subtracts one from the other, never claims a saving
+  or equivalence, and changes no verification gate.
+
+### Before/after workflow
+
+1. **Before:** `d8ctl … compute tests --since=30d` (or the panel at 30d). Note the top repositories, their
+   full-suite share, attribution/measurement coverage and any candidates; check the residual CPU so a
+   large `compound`/`unknown` share is not mistaken for "no tests".
+2. **Change** one thing for one repo (e.g. document a targeted test command in its `AGENTS.md`, or ship a
+   cheaper light path).
+3. **After:** wait for a full window to pass (or compare the 7d read a week later) with
+   `--repo=<owner/name>`; compare the same repo's same scope rows (run counts, full-suite share and
+   per-run medians), the per-run full-suite frequency and tests per merged PR — always with their
+   coverage and denominators. Treat a coverage or denominator shift as a confounder, not a result.

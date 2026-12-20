@@ -30,6 +30,7 @@ import { FRICTION_SUMMARY_ELEMENT, FRICTION_SUMMARY_FORM } from "./friction.ts";
 import { assessmentHeadFromQuestion, isEscalationContextUnavailable, isStewardAgentId } from "./humanAssessment.ts";
 import { ISSUE_LABELLING_REVIEW_ELEMENT } from "./issueLabelling.ts";
 import { withMergePolicyLock } from "./mergePolicyLock.ts";
+import { RELEASE_APPROVAL_ELEMENT, releaseApprovalRejection } from "./releaseGate.ts";
 import { mayAutoReplayAdjudication } from "./scopeDecision.ts";
 import { serialTx } from "./serialTx.ts";
 import { TRIAGE_REVIEW_ELEMENT, TRIAGE_REVIEW_FORM } from "./triage.ts";
@@ -161,6 +162,8 @@ export const HUMAN_COMPLETABLE_ELEMENTS: ReadonlySet<string> = new Set([
   ISSUE_LABELLING_REVIEW_ELEMENT,
   // Human-only (issue #1259): whether to spend a run on a deferred follow-up is the operator's call.
   FOLLOWUP_REVIEW_ELEMENT,
+  // Human-only (issue #1359): approving a release past open deferred follow-ups is an operator call.
+  RELEASE_APPROVAL_ELEMENT,
 ]);
 
 /** Each escalation `elementId` → the `.form` whose contract governs its completion variables (the
@@ -185,6 +188,7 @@ const ESCALATION_FORM_BY_ELEMENT: Readonly<Record<string, string>> = {
   [TRIAGE_REVIEW_ELEMENT]: TRIAGE_REVIEW_FORM,
   [ISSUE_LABELLING_REVIEW_ELEMENT]: "issue-labelling-review",
   [FOLLOWUP_REVIEW_ELEMENT]: FOLLOWUP_REVIEW_FORM,
+  [RELEASE_APPROVAL_ELEMENT]: "release-approval",
   // NOTE: the delivery-graph `human` node (`DELIVERY_HUMAN_ELEMENT`, ADR 0005 S3) is intentionally
   // ABSENT here. Unlike the fixed-form escalations above, ONE `delivery-human-task` element is DESIGNED
   // to render DIFFERENT forms per node (explicit → category → generic → agent-router, `app/deliveryHuman.ts`
@@ -891,6 +895,10 @@ export async function completeEscalationAsHuman(
 
   const invalid = validateEscalationVariables(resolved.elementId, input.variables);
   if (invalid) return { ok: false, reason: invalid };
+  if (resolved.elementId === RELEASE_APPROVAL_ELEMENT) {
+    const rejected = await releaseApprovalRejection(data, resolved.processInstanceKey ?? "", input.variables);
+    if (rejected) return { ok: false, reason: rejected };
+  }
 
   const { completionId } = await completeUserTaskAttributed(
     data,

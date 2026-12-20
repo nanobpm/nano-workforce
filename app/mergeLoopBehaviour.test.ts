@@ -65,6 +65,7 @@ const ALL_JOB_TYPES = [
   "pr.answer-escalation",
   "pr.record-dependency",
   "pr.deps-timeout",
+  "pr.deps-check",
   "pr.request-review",
   "pr.reconverge",
   "pr.rebase-failure",
@@ -75,6 +76,8 @@ const DEFAULT_RESPONSES: Record<string, Responder> = {
   "pr.mark-merged": {},
   "pr.record-dependency": {},
   "pr.deps-timeout": { depsTimeoutVerdict: "escalate" },
+  // Most tests drive the dependency wait explicitly (`deps-cleared`), so default to a pending dependency.
+  "pr.deps-check": { depsPending: true, depsBlockedOn: "acme/app#99" },
   "pr.answer-escalation": {},
   "pr.persist-escalation": { escalated: true },
   "pr.landed-probe": { landedVerdict: "waiting" },
@@ -1078,6 +1081,48 @@ test("a worker-supplied block question (review backstop #923) reaches the human 
   assertStringIncludes(q, "no head-current Copilot review", "the backstop's recovery instructions must reach the human");
   assert(!q.includes("Investigate why GitHub refused"), "must not be overwritten by the generic refusal text");
 });
+
+// Issue #898: each blocked source's worker question reaches the escalation verbatim; the generic
+// "investigate why GitHub refused" text appears only when the worker supplied no question.
+const BASE_GUARD_Q =
+  "This PR targets 'feat/x', which has already merged into 'main'. Merging now would land into a dead-end branch and never reach 'main'. Retarget it (gh pr edit 1 --repo acme/widgets --base main), then reply to retry.";
+const REFUSAL_Q = "Automated merge was blocked: Required status check \"build\" is expected. Resolve it on GitHub, then reply to retry.";
+for (const [source, out, expected] of [
+  ["dead-end-base guard", { mergeBlockMethod: "base-guard", question: BASE_GUARD_Q }, BASE_GUARD_Q],
+  ["GitHub refusal", { mergeBlockMethod: "github-refusal", question: REFUSAL_Q }, REFUSAL_Q],
+] as const) {
+  test(`a blocked merge from the ${source} escalates with the worker's question verbatim (#898)`, async () => {
+    const engine = await boot({ responses: { "pr.merge": { mergeStatus: "blocked", status: "blocked", ...out } } });
+    await driveToAttempt(engine);
+    await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
+    const q = String(escalation(engine).question ?? "");
+    assertStringIncludes(q, expected);
+    assert(!q.includes("Investigate why GitHub refused"), "the worker's question must not be overwritten");
+    assertThatInstance(engine, byProcessId("merge-loop")).hasVariable("mergeBlockMethod", out.mergeBlockMethod);
+  });
+}
+
+test("a blocked attempt that names no cause never inherits a prior attempt's mergeBlockMethod (#898)", async () => {
+  // A previous attempt's cause is already in process scope; this attempt blocks without naming one.
+  const engine = await boot({
+    responses: { "pr.merge": { mergeStatus: "blocked", status: "blocked", question: "Merge held." } },
+    vars: { mergeBlockMethod: "base-guard" },
+  });
+  await driveToAttempt(engine);
+  await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
+  assertThatInstance(engine, byProcessId("merge-loop")).hasVariable("mergeBlockMethod", null);
+});
+
+for (const [label, question] of [["absent", undefined], ["blank", ""]] as const) {
+  test(`the generic refusal text appears only when the worker's question is ${label} (#898)`, async () => {
+    const engine = await boot({
+      responses: { "pr.merge": { mergeStatus: "blocked", status: "blocked", ...(question === undefined ? {} : { question }) } },
+    });
+    await driveToAttempt(engine);
+    await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
+    assertStringIncludes(String(escalation(engine).question ?? ""), "Investigate why GitHub refused");
+  });
+}
 
 // ---------------------------------------------------------------------------
 // Head-current review after a loop-authored head move (issue #939)
@@ -2388,4 +2433,42 @@ test("budget exhaustion after a successful rebase reports the budget, not a stal
   const q = String(escalation(engine).question ?? "");
   assertStringIncludes(q, "Rebase budget exhausted");
   assert(!q.includes("Rebase failed"), `stale success classified as a failure: ${q}`);
+});
+
+// ---------------------------------------------------------------------------
+// Dependency pre-check (issue #1367): no dependencies → never park at gw-deps-wait
+// ---------------------------------------------------------------------------
+
+test("with no pending dependency the merge loop skips gw-deps-wait and reaches the mergeability wait (#1367)", async () => {
+  const engine = await boot({ responses: { "pr.deps-check": { depsPending: false, depsBlockedOn: null } } });
+  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasNoIncident().hasActiveElement("gw-merge-wait").hasCompletedElements("deps-check", "arm-merge");
+  assert(!completedElementIds(engine).has("gw-deps-wait"), "gw-deps-wait must not be entered without a pending dependency");
+});
+
+test("a pending dependency parks at gw-deps-wait and names the blocker on the instance (#1367)", async () => {
+  const engine = await boot();
+  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("gw-deps-wait");
+  assertEquals(instanceVars(engine).depsBlockedOn, "acme/app#99");
+});
+
+test("a PR closed and reopened during the merge loop still merges without any deps-cleared message (#1367)", async () => {
+  // Routing-level test: no dependency → no deps-cleared is needed; the mergeability wait's timer+probe
+  // keeps re-polling while the probe reports `waiting`, and merges once it reports `ready`. (What the
+  // real probe/merge worker do with a human-CLOSED PR — abandon it — is pre-existing merge-stage policy
+  // this change does not alter; it is covered by those workers' own tests.)
+  const engine = await boot({
+    responses: {
+      "pr.deps-check": { depsPending: false, depsBlockedOn: null },
+      "pr.merge-stall-probe": [
+        { mergeState: "waiting", failingChecks: 0, failingChecksList: "" },
+        { mergeState: "ready", failingChecks: 0, failingChecksList: "" },
+      ],
+      "pr.merge": { mergeStatus: "merged" },
+    },
+  });
+  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("gw-merge-wait");
+  for (let i = 0; i < 6 && completedElementIds(engine).has("mark-merged") === false; i++) {
+    await engine.advanceTime(MERGEABLE_WAIT_MS + 1);
+  }
+  assertThatInstance(engine, byProcessId("merge-loop")).hasCompleted().hasNoIncident().hasCompletedElements("attempt-merge", "mark-merged");
 });

@@ -645,7 +645,8 @@ test("converge-gate: an unresolved thread blocks convergence", async () => {
   const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
   assertEquals(out.convergeBlocked, true);
   assertStringIncludes(out.convergeBlockReason ?? "", "unresolved review thread");
-  assertEquals(out.convergeAckOnly, false);
+  // Issue #1701: a routine actionable thread routes to bounded remediation, not a human.
+  assertEquals(out.convergeAckOnly, true);
 });
 
 test("converge-gate (#1629): a thread the loop already dispositioned is resolved, not blocking", async () => {
@@ -1079,7 +1080,8 @@ test("converge-gate #811: a THROWING shadow datasource leaves the gate verdict u
   const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, throwingApp as any);
   assertEquals(out.convergeBlocked, true);
   assertStringIncludes(out.convergeBlockReason ?? "", "unresolved review thread");
-  assertEquals(out.convergeAckOnly, false);
+  // Issue #1701: a routine actionable thread routes to bounded remediation, not a human.
+  assertEquals(out.convergeAckOnly, true);
   assertEquals(out.reviewStale, false);
 });
 
@@ -2218,7 +2220,7 @@ test("converge-gate #1156: an unresolved agent-rooted thread is not substantive 
   for (const t of [{ ...agentRoot, rootLogin: "rando", rootAssociation: "NONE", bodies: ["<!-- nano-agent -->"] }]) {
     const handler = await makeUnderTest({ readThreads: async () => [t], readReviewBody: async () => "" });
     const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
-    assertEquals([out.convergeBlocked, out.convergeAckOnly], [true, false]);
+    assertEquals([out.convergeBlocked, out.convergeAckOnly], [true, true]); // substantive, but routine (#1701): still blocks
   }
 });
 
@@ -2728,4 +2730,32 @@ test("converge-gate #1593 review: an escalation whose finalisation is REJECTED n
   const out = await gate({ ...JOB, jobKey: "2" }, {} as any);
   assertEquals(out.assessmentPending, true);
   assertEquals(mem.rows.get("o/r#1")?.phase, "awaiting");
+});
+
+test("converge-gate #1701: a nonempty summary fully backed by open routine threads → bounded remediation, not wait-answer", async () => {
+  const handler = await makeUnderTest({
+    readThreads: async () => [thread(false, [11]), { ...thread(false, [22]), bodies: ["y"] }],
+    readReviewBody: async () => V2_OPEN_TWO,
+  });
+  const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
+  assertEquals([out.convergeBlocked, out.convergeAckOnly], [true, true]);
+  assertStringIncludes(out.convergeBlockReason, "routed to bounded remediation");
+});
+
+test("converge-gate #1701: a summary with a finding NOT backed by a known thread still escalates", async () => {
+  const handler = await makeUnderTest({
+    readThreads: async () => [thread(false, [11])],
+    readReviewBody: async () => V2_OPEN_TWO,
+  });
+  const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
+  assertEquals([out.convergeBlocked, out.convergeAckOnly], [true, false]);
+});
+
+test("isSummaryThreadBacked #1701: known open threads back it; unknown link / closer look / unlinked item do not", async () => {
+  const { isSummaryThreadBacked } = await import("./github.ts");
+  assertEquals(isSummaryThreadBacked(V2_OPEN_TWO, [thread(false, [11]), thread(true, [22])]), true);
+  assertEquals(isSummaryThreadBacked(V2_OPEN_TWO, [thread(false, [11])]), false);
+  assertEquals(isSummaryThreadBacked(V2_OPEN_TWO.replace("(https://github.com/o/r/pull/1#discussion_r22)", ""), [thread(false, [11]), thread(false, [22])]), false);
+  assertEquals(isSummaryThreadBacked(`🔵 Needs a closer look\n${V2_OPEN_TWO}`, [thread(false, [11]), thread(false, [22])]), false);
+  assertEquals(isSummaryThreadBacked("### 🟡 Changes recommended", []), false);
 });

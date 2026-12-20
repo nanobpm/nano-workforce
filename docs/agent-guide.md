@@ -256,7 +256,7 @@ agent identity for attribution.
 | Implementation task (`feature-escalation`) | `{ "resolution": "answer", "answer": "…" }` or `{ "resolution": "abandon" }` |
 | Plan review (`plan-review-decision`) | `{ "directive": "revise", "notes": "…" }` (fresh review budget) or `{ "directive": "proceed" }` |
 | Trial merge (`trial-merge-decision`) | `{ "action": "rebase", "notes": "…" }`; `action` is `proceed`, `rebase` or `abandon` (`notes` optional) |
-| Feature readiness preflight (`readiness-escalation-pf`) | `{ "resolution": "acknowledge" }` keeps waiting: the gate re-checks silently and dispatches once the blocker lands, re-escalating only if it is still not ready after the acknowledged window. On the current `feature` definition that window is `P1D` or the probe's own effective timeout, whichever is longer (an acknowledgement never shortens a longer `probeTimeout` / `poll.timeoutMs`). Runs stay pinned to the definition they started on: pre-#1350 runs keep the old cadence, and runs on the #1365 definition re-escalate every `P1D` regardless of a longer timeout; while acknowledged, the last-attempt capability verification also runs on that cadence; `{ "resolution": "abandon" }` ends the run |
+| Feature readiness preflight (`readiness-escalation-pf`) | `{ "resolution": "acknowledge" }` keeps waiting: the gate re-checks silently and dispatches once the blocker lands, re-escalating only if it is still not ready after the acknowledged window. On the current `feature` definition that window is `P1D` or the probe's own effective timeout, whichever is longer (an acknowledgement never shortens a longer `probeTimeout` / `poll.timeoutMs`). Runs stay pinned to the definition they started on: pre-#1350 runs keep the old cadence, and runs on the #1365 definition re-escalate every `P1D` regardless of a longer timeout; while acknowledged, the last-attempt capability verification also runs on that cadence; `{ "resolution": "abandon" }` ends the run. On runs started on the current `feature` definition, while the task is open the preflight re-checks the same probe in a serial 10-minute loop (`pf_esc_tick`, at most one re-check outstanding); when it goes green the task is cancelled by the gate (no human answer) and the run proceeds once ALL prerequisites are ready. An answer terminates the loop, cancelling any in-flight re-check. Runs pinned to an older definition never re-check and need an answer (issue #1431); the escalation steward skips its own readiness re-probe for runs with this loop and keeps it only for older pinned runs |
 
 ```bash
 # tool: completeUserTask
@@ -289,6 +289,24 @@ disables it). The steward submits the recommended choice through `completeUserTa
 default: every dispatch (feature, plan/epic, converge, delivery graph) that does not pass
 `autoResolveEscalations` gets `true`; passing `false` still opts out. The start response's
 `effective.autoResolveEscalationsSource` says which applied (`explicit` or `default`).
+
+**Repository defaults.** `NANO_AUTO_RESOLVE_ESCALATIONS_REPOS` scopes the default to repositories:
+a comma-separated list of `owner/repo` (on) or `owner/repo=false` (off), case-insensitive. Precedence,
+highest first: an explicit run choice (`true` or `false`) → the repository entry → the project default.
+A repository default is still `source: default`, so it applies on creation, hand-off, adoption and
+retry exactly like the project default: it never overrides a recorded explicit opt-out and never
+widens a run on its own authority. Nothing is enabled unless you list it.
+
+**Why was a task skipped?** Every steward tick records, per open escalation task, one outcome:
+`opt_out` (work not opted in), `unsupported` (human-only/protected kind or form, or unknown context),
+`policy_filter` (refused by policy, e.g. a closer-look abstain category), `prior_decision` (already
+resolved/abstained), `claimed` (a live steward run holds it), `too_young` (under the minimum age),
+`stale` (unreadable timestamp), `budget` (claimed, but the subject's loop-guard budget is spent, so it
+will abstain), `readiness_auto_ack` (handled by the readiness auto-acknowledge),
+`eligible_not_processed` (eligible but not claimed this tick) or `processed`, plus per-tick totals.
+An overlap no-op tick is recorded with `skippedOverlap: true`. Read them with `listStewardEligibility`
+(`GET __BASE__/auto-resolutions/eligibility?subject=owner/repo%23123` or `?userTaskKey=…`); identifiers
+only, never the question text.
 
 **Opting in a live run.** Re-submitting with an explicit `autoResolveEscalations: true` switches it on
 for work already in flight: `nwf converge` adopts it onto a live PR loop, and `start feature` adopts it

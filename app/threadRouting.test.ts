@@ -1,0 +1,140 @@
+// Issue #1701: route routine unresolved review threads to bounded remediation; escalate only true
+// human decisions, with thread links and previous actions.
+import { test } from "node:test";
+import { assertEquals, assertStringIncludes } from "#test-assert";
+import { evaluateConvergeGate } from "./convergeGate.ts";
+import type { ReviewThread } from "./github.ts";
+import { classifyThread, isDisputeReply, isRemediationAttempt, routeThreads, routineThreads, threadEscalations } from "./threadRouting.ts";
+
+const AGENT = "\n<!-- nano-agent -->";
+const t = (o: Partial<ReviewThread>): ReviewThread => ({ isResolved: false, path: "app/a.ts", bodies: ["Null check missing here."], ...o });
+
+function gate(threads: ReviewThread[]) {
+  const routed = routeThreads(threads, "o/r", 7);
+  return evaluateConvergeGate({
+    unresolvedThreadCount: threads.filter((x) => !x.isResolved).length,
+    suppressedAdvisories: [],
+    acknowledgedKeys: [],
+    threadEscalations: threadEscalations(routed),
+    routineThreads: routineThreads(routed),
+  });
+}
+
+test("a current actionable thread is routine — bounded remediation, no human", () => {
+  assertEquals(classifyThread(t({})), { route: "remediate" });
+  const r = gate([t({ commentIds: ["11"] })]);
+  assertEquals([r.convergeBlocked, r.ackOnly], [true, true]);
+  assertStringIncludes(r.convergeBlockReason, "https://github.com/o/r/pull/7#discussion_r11");
+});
+
+test("each escalation class needs a human decision", () => {
+  const cases: [ReviewThread, string][] = [
+    [t({ bodies: ["x", "I disagree with this"] }), "disputed"],
+    [t({ bodies: ["x", `This is intentional.${AGENT}`] }), "disputed"],
+    [t({ path: ".github/workflows/ci.yml" }), "sensitive"],
+    [t({ path: "db/migrations/090_x.sql" }), "sensitive"],
+    [t({ bodies: ["This is a design choice: should we instead use a queue?"] }), "design"],
+    [t({ bodies: ["x", `Fixed in a1.\n<!-- nano-disposition: closed -->${AGENT}`, `Fixed again in b2.\n<!-- nano-disposition: closed -->${AGENT}`] }), "repeated"],
+    [t({ commentsTruncated: true }), "fail closed"],
+  ];
+  for (const [thread, why] of cases) {
+    const c = classifyThread(thread);
+    assertEquals(c.route, "escalate", why);
+    if (c.route === "escalate") assertStringIncludes(c.reason, why);
+  }
+});
+
+test("mixed findings: one escalating thread escalates the block, with links and previous actions", () => {
+  const r = gate([
+    t({ commentIds: ["1"] }),
+    t({ path: ".github/workflows/ci.yml", bodies: ["pin this", `Pinned in c3.${AGENT}`], commentIds: ["2", "3"] }),
+  ]);
+  assertEquals([r.convergeBlocked, r.ackOnly], [true, false]);
+  assertStringIncludes(r.convergeBlockReason, "#discussion_r2");
+  assertStringIncludes(r.convergeBlockReason, "previous actions: Pinned in c3.");
+  assertStringIncludes(r.convergeBlockReason, "#discussion_r1");
+});
+
+test("redelivery / re-posted finding dedupes by material finding; escalate wins a duplicate", () => {
+  const same = [t({ commentIds: ["1"] }), t({ commentIds: ["2"], bodies: ["Null  check missing here. "] })];
+  assertEquals(routeThreads(same, "o/r", 7).length, 1);
+  // Routing is deterministic across a redelivery of the same snapshot.
+  assertEquals(routeThreads(same, "o/r", 7), routeThreads(same, "o/r", 7));
+  const dup = routeThreads([t({}), t({ bodies: ["Null check missing here.", "no"] })], "o/r", 7);
+  assertEquals(dup.length, 1);
+  assertEquals(dup[0]?.route.route, "escalate");
+});
+
+test("a newly opened thread on a later head is routed afresh; resolved threads are never routed", () => {
+  const routed = routeThreads([t({ isResolved: true }), t({ bodies: ["New: off-by-one."] })], "o/r", 7);
+  assertEquals(routed.length, 1);
+  assertEquals(routed[0]?.route.route, "remediate");
+});
+
+test("nothing is dismissed: a routed block still blocks, and an unrouted (legacy) input escalates", () => {
+  assertEquals(gate([t({})]).convergeBlocked, true);
+  const legacy = evaluateConvergeGate({ unresolvedThreadCount: 1, suppressedAdvisories: [], acknowledgedKeys: [] });
+  assertEquals([legacy.convergeBlocked, legacy.ackOnly], [true, false]);
+});
+
+test("exhaustion: repeated failed attempts on one thread escalate even though it was routine", () => {
+  const r = gate([t({ bodies: ["x", `Fixed.\n<!-- nano-disposition: closed -->${AGENT}`, `Fixed.\n<!-- nano-disposition: closed -->${AGENT}`], commentIds: ["9", "10", "11"] })]);
+  assertEquals(r.ackOnly, false);
+  assertStringIncludes(r.convergeBlockReason, "repeated failed attempts");
+});
+
+test("dispute detection is affirmative and unquoted: negations and quoted reviewer text stay routine", () => {
+  for (const body of [`This was not intentional; corrected in abc123.${AGENT}`, `> reviewer: is this by design?\nFixed in abc.${AGENT}`, `It wasn't a false positive after all; fixed.${AGENT}`]) {
+    assertEquals(isDisputeReply(body), false, body);
+    assertEquals(classifyThread(t({ bodies: ["x", body] })).route, "remediate", body);
+  }
+  for (const body of [`Declined, false positive — validated upstream.${AGENT}`, `Won't fix: by design.${AGENT}`, `This is intentional.${AGENT}`]) {
+    assertEquals(isDisputeReply(body), true, body);
+  }
+});
+
+test("progress replies do not consume the remediation budget; only evidenced attempts do", () => {
+  const progress = t({ bodies: ["x", `Investigating this.${AGENT}`, `Found the cause; preparing a fix.${AGENT}`] });
+  assertEquals(classifyThread(progress).route, "remediate");
+  const one = t({ bodies: ["x", `Investigating.${AGENT}`, `Fixed in a1.\n<!-- nano-disposition: closed -->${AGENT}`] });
+  assertEquals(classifyThread(one).route, "remediate");
+});
+
+test("dedupe preserves every constituent thread's link and previous actions (both survival orders)", () => {
+  const a = t({ commentIds: ["1", "2"], bodies: ["Null check missing here.", `Tried a fix.${AGENT}`] });
+  const b = t({ commentIds: ["3", "4"], path: "app/a.ts", bodies: ["Null check missing here.", "no, wrong"] });
+  for (const order of [[a, b], [b, a]]) {
+    const r = routeThreads(order, "o/r", 7);
+    assertEquals(r.length, 1);
+    assertEquals(r[0]?.route.route, "escalate");
+    const reason = threadEscalations(r)[0]?.label ?? "";
+    assertStringIncludes(reason, "#discussion_r1");
+    assertStringIncludes(reason, "#discussion_r3");
+    assertStringIncludes(reason, "Tried a fix.");
+    assertStringIncludes(reason, "no, wrong");
+  }
+});
+
+test("affirmative subject-prefixed disagreement is a dispute (#1742 review)", () => {
+  for (const body of [`I disagree with this finding.${AGENT}`, `This is not a bug.${AGENT}`, `We respectfully disagree.${AGENT}`, `This isn't an issue.${AGENT}`]) {
+    assertEquals(isDisputeReply(body), true, body);
+  }
+});
+
+test("dispute phrases in fenced, indented or HTML-quoted examples are ignored", () => {
+  for (const body of [
+    "Fixed in abc.\n\n```\nWon't fix: by design\n```" + AGENT,
+    "Fixed in abc.\n\n    Won't fix: by design" + AGENT,
+    "Fixed in abc.\n<blockquote>\nWon't fix: by design\n</blockquote>" + AGENT,
+  ]) {
+    assertEquals(isDisputeReply(body), false, body);
+  }
+});
+
+test("closing markers in quoted/fenced examples or inline mentions are not remediation attempts", () => {
+  const quoted = `Working on it; the reply will end with:\n> <!-- nano-disposition: closed -->${AGENT}`;
+  const fenced = "Still investigating, e.g.\n```\n<!-- nano-disposition: closed -->\n```" + AGENT;
+  const inline = `Investigating; will add \`<!-- nano-disposition: closed -->\` when done.${AGENT}`;
+  for (const body of [quoted, fenced, inline]) assertEquals(isRemediationAttempt(body), false, body);
+  assertEquals(classifyThread(t({ bodies: ["x", quoted, fenced] })).route, "remediate");
+});

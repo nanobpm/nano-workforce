@@ -13,6 +13,7 @@
     </bpmn:extensionElements>
   </bpmn:message>
   <bpmn:error id="Error_readinessAbandoned" name="readiness abandoned" errorCode="readiness-abandoned" />
+  <bpmn:error id="Error_readinessCleared" name="readiness cleared while escalated" errorCode="readiness-cleared" />
   <bpmn:process id="feature" name="Single-issue feature run" isExecutable="true">
     <bpmn:extensionElements>
       <nano:shapes>
@@ -283,21 +284,79 @@
         <bpmn:outgoing>pf_repark</bpmn:outgoing>
         <bpmn:outgoing>pf_escalate</bpmn:outgoing>
       </bpmn:exclusiveGateway>
-      <bpmn:userTask id="readiness-escalation-pf" name="Upstream readiness stalled (human)">
-        <bpmn:extensionElements>
-          <zeebe:formDefinition formId="readiness-escalation" />
-          <zeebe:userTask />
-          <zeebe:assignmentDefinition candidateGroups="operators" assignee="=if (is defined(escalationAssignee) and escalationAssignee != null and trim(string(escalationAssignee)) != &#34;&#34;) then escalationAssignee else &#34;&#34;" />
-          <zeebe:ioMapping>
-            <zeebe:input source="=probe" target="escalatedProbe" />
-            <zeebe:output source="=resolution" target="readinessResolution" />
-            <zeebe:output source="=null" target="resolution" />
-            <zeebe:output source="=null" target="answer" />
-          </zeebe:ioMapping>
-        </bpmn:extensionElements>
+      <bpmn:subProcess id="readiness-escalation-wait" name="Await answer while re-checking readiness">
         <bpmn:incoming>pf_escalate</bpmn:incoming>
         <bpmn:outgoing>pf_toResolution</bpmn:outgoing>
-      </bpmn:userTask>
+        <bpmn:startEvent id="pf_esc_start" name="Escalated">
+          <bpmn:outgoing>pf_esc_toFork</bpmn:outgoing>
+        </bpmn:startEvent>
+        <bpmn:parallelGateway id="pf_esc_fork" name="Await answer and re-check">
+          <bpmn:incoming>pf_esc_toFork</bpmn:incoming>
+          <bpmn:outgoing>pf_esc_toTask</bpmn:outgoing>
+          <bpmn:outgoing>pf_esc_toTick</bpmn:outgoing>
+        </bpmn:parallelGateway>
+        <bpmn:intermediateCatchEvent id="pf_esc_tick" name="Wait 10 minutes (issue #1431)">
+          <bpmn:incoming>pf_esc_toTick</bpmn:incoming>
+          <bpmn:incoming>pf_esc_stillBlocked</bpmn:incoming>
+          <bpmn:outgoing>pf_esc_toRecheck</bpmn:outgoing>
+          <bpmn:timerEventDefinition id="ted_pf_esc_tick">
+            <bpmn:timeDuration xsi:type="bpmn:tFormalExpression">PT10M</bpmn:timeDuration>
+          </bpmn:timerEventDefinition>
+        </bpmn:intermediateCatchEvent>
+        <bpmn:userTask id="readiness-escalation-pf" name="Upstream readiness stalled (human)">
+          <bpmn:extensionElements>
+            <zeebe:formDefinition formId="readiness-escalation" />
+            <zeebe:userTask />
+            <zeebe:assignmentDefinition candidateGroups="operators" assignee="=if (is defined(escalationAssignee) and escalationAssignee != null and trim(string(escalationAssignee)) != &#34;&#34;) then escalationAssignee else &#34;&#34;" />
+            <zeebe:ioMapping>
+              <zeebe:input source="=probe" target="escalatedProbe" />
+              <zeebe:output source="=resolution" target="readinessResolution" />
+              <zeebe:output source="=null" target="resolution" />
+              <zeebe:output source="=null" target="answer" />
+            </zeebe:ioMapping>
+          </bpmn:extensionElements>
+          <bpmn:incoming>pf_esc_toTask</bpmn:incoming>
+          <bpmn:outgoing>pf_esc_answered</bpmn:outgoing>
+        </bpmn:userTask>
+        <bpmn:serviceTask id="preflight-escalation-recheck" name="Re-probe readiness while escalated">
+          <bpmn:extensionElements>
+            <zeebe:taskDefinition type="pr.readiness-probe" />
+            <zeebe:properties>
+              <zeebe:property name="io.nanobpm.dataEnvelope.in" value="ReadinessProbeIn" />
+              <zeebe:property name="io.nanobpm.dataEnvelope.out" value="ReadinessProbeOut" />
+            </zeebe:properties>
+          </bpmn:extensionElements>
+          <bpmn:incoming>pf_esc_toRecheck</bpmn:incoming>
+          <bpmn:outgoing>pf_esc_rechecked</bpmn:outgoing>
+        </bpmn:serviceTask>
+        <bpmn:exclusiveGateway id="pf_esc_gw" name="ready now?" default="pf_esc_stillBlocked">
+          <bpmn:incoming>pf_esc_rechecked</bpmn:incoming>
+          <bpmn:outgoing>pf_esc_cleared</bpmn:outgoing>
+          <bpmn:outgoing>pf_esc_stillBlocked</bpmn:outgoing>
+        </bpmn:exclusiveGateway>
+        <bpmn:endEvent id="pf_esc_cleared_end" name="Gate went green">
+          <bpmn:incoming>pf_esc_cleared</bpmn:incoming>
+          <bpmn:errorEventDefinition id="eed_pf_esc_cleared" errorRef="Error_readinessCleared" />
+        </bpmn:endEvent>
+        <bpmn:endEvent id="pf_esc_end" name="Answered">
+          <bpmn:incoming>pf_esc_answered</bpmn:incoming>
+          <bpmn:terminateEventDefinition id="ted_pf_esc_answered" />
+        </bpmn:endEvent>
+        <bpmn:sequenceFlow id="pf_esc_toFork" sourceRef="pf_esc_start" targetRef="pf_esc_fork" />
+        <bpmn:sequenceFlow id="pf_esc_toTask" sourceRef="pf_esc_fork" targetRef="readiness-escalation-pf" />
+        <bpmn:sequenceFlow id="pf_esc_toTick" sourceRef="pf_esc_fork" targetRef="pf_esc_tick" />
+        <bpmn:sequenceFlow id="pf_esc_answered" sourceRef="readiness-escalation-pf" targetRef="pf_esc_end" />
+        <bpmn:sequenceFlow id="pf_esc_toRecheck" sourceRef="pf_esc_tick" targetRef="preflight-escalation-recheck" />
+        <bpmn:sequenceFlow id="pf_esc_rechecked" sourceRef="preflight-escalation-recheck" targetRef="pf_esc_gw" />
+        <bpmn:sequenceFlow id="pf_esc_cleared" name="ready" sourceRef="pf_esc_gw" targetRef="pf_esc_cleared_end">
+          <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=ready = true</bpmn:conditionExpression>
+        </bpmn:sequenceFlow>
+        <bpmn:sequenceFlow id="pf_esc_stillBlocked" name="not ready" sourceRef="pf_esc_gw" targetRef="pf_esc_tick" />
+      </bpmn:subProcess>
+      <bpmn:boundaryEvent id="be_pf_esc_cleared" name="Readiness cleared (auto-resolved)" attachedToRef="readiness-escalation-wait">
+        <bpmn:outgoing>pf_escClearedReady</bpmn:outgoing>
+        <bpmn:errorEventDefinition id="eed_be_pf_esc_cleared" errorRef="Error_readinessCleared" />
+      </bpmn:boundaryEvent>
       <bpmn:exclusiveGateway id="pf_gw_res" name="resolution?" default="pf_escalationAcked">
         <bpmn:incoming>pf_toResolution</bpmn:incoming>
         <bpmn:outgoing>pf_escalationAcked</bpmn:outgoing>
@@ -310,20 +369,24 @@
       <bpmn:endEvent id="pf_end" name="Readiness settled">
         <bpmn:incoming>pf_ready</bpmn:incoming>
       </bpmn:endEvent>
+      <bpmn:endEvent id="pf_end_cleared" name="Readiness settled (went green while escalated)">
+        <bpmn:incoming>pf_escClearedReady</bpmn:incoming>
+      </bpmn:endEvent>
       <bpmn:sequenceFlow id="pf_toProbe" sourceRef="pf_start" targetRef="preflight-probe-loop" />
       <bpmn:sequenceFlow id="pf_probed" sourceRef="preflight-probe-loop" targetRef="pf_gw" />
       <bpmn:sequenceFlow id="pf_ready" name="ready" sourceRef="pf_gw" targetRef="pf_end">
         <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=ready = true</bpmn:conditionExpression>
       </bpmn:sequenceFlow>
       <bpmn:sequenceFlow id="pf_repark" name="still not ready: keep parked" sourceRef="pf_gw" targetRef="preflight-probe-loop" />
-      <bpmn:sequenceFlow id="pf_escalate" name="still not ready, onTimeout = escalate" sourceRef="pf_gw" targetRef="readiness-escalation-pf">
+      <bpmn:sequenceFlow id="pf_escalate" name="still not ready, onTimeout = escalate" sourceRef="pf_gw" targetRef="readiness-escalation-wait">
         <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=ready != true and probe != null and probe.onTimeout = "escalate"</bpmn:conditionExpression>
       </bpmn:sequenceFlow>
-      <bpmn:sequenceFlow id="pf_toResolution" sourceRef="readiness-escalation-pf" targetRef="pf_gw_res" />
+      <bpmn:sequenceFlow id="pf_toResolution" sourceRef="readiness-escalation-wait" targetRef="pf_gw_res" />
       <bpmn:sequenceFlow id="pf_escalationAcked" name="acknowledge: keep parked" sourceRef="pf_gw_res" targetRef="preflight-probe-loop" />
       <bpmn:sequenceFlow id="pf_abandon" name="abandon" sourceRef="pf_gw_res" targetRef="pf_abandoned">
         <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=readinessResolution = "abandon"</bpmn:conditionExpression>
       </bpmn:sequenceFlow>
+      <bpmn:sequenceFlow id="pf_escClearedReady" name="gate went green: proceed" sourceRef="be_pf_esc_cleared" targetRef="pf_end_cleared" />
       <bpmn:sequenceFlow id="pf_probeTimedOut" name="timed out" sourceRef="be_pf_probe_timeout" targetRef="preflight-probe-last-attempt" />
       <bpmn:sequenceFlow id="pf_lastAttemptDone" sourceRef="preflight-probe-last-attempt" targetRef="pf_gw" />
     </bpmn:subProcess>
@@ -1338,7 +1401,7 @@
           <dc:Bounds x="570" y="150" width="63" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
-      <bpmndi:BPMNShape id="BPMNShape_readiness-escalation-pf" bpmnElement="readiness-escalation-pf">
+      <bpmndi:BPMNShape id="BPMNShape_readiness-escalation-wait" bpmnElement="readiness-escalation-wait">
         <dc:Bounds x="766" y="240" width="100" height="80" />
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_pf_gw_res" bpmnElement="pf_gw_res" isMarkerVisible="true">
@@ -1359,10 +1422,22 @@
           <dc:Bounds x="782" y="143" width="69" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_pf_end_cleared" bpmnElement="pf_end_cleared">
+        <dc:Bounds x="973" y="422" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="951" y="463" width="81" height="70" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_be_pf_probe_timeout" bpmnElement="be_pf_probe_timeout">
         <dc:Bounds x="248" y="142" width="36" height="36" />
         <bpmndi:BPMNLabel>
           <dc:Bounds x="165" y="183" width="83" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_be_pf_esc_cleared" bpmnElement="be_pf_esc_cleared">
+        <dc:Bounds x="798" y="302" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="712" y="343" width="88" height="56" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNEdge id="BPMNEdge_pf_toProbe" bpmnElement="pf_toProbe">
@@ -1412,6 +1487,14 @@
         <di:waypoint x="466" y="400" />
         <di:waypoint x="466" y="120" />
         <di:waypoint x="616" y="120" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_pf_escClearedReady" bpmnElement="pf_escClearedReady">
+        <di:waypoint x="816" y="338" />
+        <di:waypoint x="816" y="440" />
+        <di:waypoint x="973" y="440" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="821" y="368" width="67" height="42" />
+        </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_pf_probeTimedOut" bpmnElement="pf_probeTimedOut">
         <di:waypoint x="266" y="178" />
@@ -1489,6 +1572,93 @@
         <di:waypoint x="584" y="318" />
         <di:waypoint x="266" y="318" />
         <di:waypoint x="266" y="160" />
+      </bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+  <bpmndi:BPMNDiagram id="BPMNDiagram_readiness-escalation-wait">
+    <bpmndi:BPMNPlane id="BPMNPlane_readiness-escalation-wait" bpmnElement="readiness-escalation-wait">
+      <bpmndi:BPMNShape id="BPMNShape_pf_esc_start" bpmnElement="pf_esc_start">
+        <dc:Bounds x="80" y="102" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="64" y="143" width="69" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_pf_esc_fork" bpmnElement="pf_esc_fork" isMarkerVisible="true">
+        <dc:Bounds x="216" y="95" width="50" height="50" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="204" y="48" width="74" height="42" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_pf_esc_tick" bpmnElement="pf_esc_tick">
+        <dc:Bounds x="398" y="262" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="388" y="303" width="56" height="56" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_readiness-escalation-pf" bpmnElement="readiness-escalation-pf">
+        <dc:Bounds x="366" y="80" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_preflight-escalation-recheck" bpmnElement="preflight-escalation-recheck">
+        <dc:Bounds x="566" y="240" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_pf_esc_gw" bpmnElement="pf_esc_gw" isMarkerVisible="true">
+        <dc:Bounds x="766" y="255" width="50" height="50" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="754" y="310" width="74" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_pf_esc_cleared_end" bpmnElement="pf_esc_cleared_end">
+        <dc:Bounds x="916" y="262" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="900" y="303" width="69" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_pf_esc_end" bpmnElement="pf_esc_end">
+        <dc:Bounds x="598" y="102" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="584" y="143" width="65" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="BPMNEdge_pf_esc_toFork" bpmnElement="pf_esc_toFork">
+        <di:waypoint x="116" y="120" />
+        <di:waypoint x="216" y="120" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_pf_esc_toTask" bpmnElement="pf_esc_toTask">
+        <di:waypoint x="266" y="120" />
+        <di:waypoint x="366" y="120" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_pf_esc_answered" bpmnElement="pf_esc_answered">
+        <di:waypoint x="466" y="120" />
+        <di:waypoint x="598" y="120" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_pf_esc_cleared" bpmnElement="pf_esc_cleared">
+        <di:waypoint x="816" y="280" />
+        <di:waypoint x="916" y="280" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="847" y="258" width="39" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_pf_esc_toTick" bpmnElement="pf_esc_toTick">
+        <di:waypoint x="241" y="145" />
+        <di:waypoint x="241" y="280" />
+        <di:waypoint x="398" y="280" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_pf_esc_toRecheck" bpmnElement="pf_esc_toRecheck">
+        <di:waypoint x="434" y="280" />
+        <di:waypoint x="566" y="280" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_pf_esc_rechecked" bpmnElement="pf_esc_rechecked">
+        <di:waypoint x="666" y="280" />
+        <di:waypoint x="766" y="280" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_pf_esc_stillBlocked" bpmnElement="pf_esc_stillBlocked">
+        <di:waypoint x="791" y="255" />
+        <di:waypoint x="791" y="220" />
+        <di:waypoint x="416" y="220" />
+        <di:waypoint x="416" y="262" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="572" y="198" width="64" height="14" />
+        </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
     </bpmndi:BPMNPlane>
   </bpmndi:BPMNDiagram>

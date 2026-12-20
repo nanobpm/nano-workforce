@@ -121,6 +121,23 @@
             "page": "velocity"
           },
           {
+            "label": "Deferred",
+            "page": "deferred",
+            "badge": {
+              "source": "app",
+              "table": "deferred_followups",
+              "filter": [
+                {
+                  "field": "state",
+                  "eq": "open"
+                }
+              ],
+              "tone": "warn",
+              "refreshMs": 30000,
+              "hideWhenZero": true
+            }
+          },
+          {
             "label": "Friction",
             "page": "friction"
           },
@@ -221,7 +238,7 @@
       "type": "text",
       "id": "compute-usage-subtitle",
       "props": {
-        "text": "Compute usage \u2014 CPU hours, P95 per-command peak memory (RSS; one command's own peak, not host memory use), how many commands carried a measurement, how fresh the data is, and CPU spent per hour, with a sortable breakdown. Unmeasured commands are unknown, not zero.",
+        "text": "Compute usage \u2014 CPU hours, P95 per-command peak memory (RSS; one command's own peak, not host memory use), how many commands carried a measurement, how fresh the data is, and CPU spent per hour, with a sortable breakdown, and test economics: test CPU by repository and verification scope, its drill-down and advisory candidates. Unmeasured commands are unknown, not zero.",
         "variant": "sub"
       }
     },

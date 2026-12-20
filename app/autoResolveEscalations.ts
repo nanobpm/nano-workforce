@@ -26,13 +26,51 @@ export function autoResolveEscalationsDefault(env: Record<string, string | undef
   return raw === "true" || raw === "1" || raw === "yes" || raw === "on";
 }
 
-/** Resolve the effective opt-in: an explicit boolean wins; `undefined`/`null` takes the project default. */
+/** Parse the repository-scoped defaults (`NANO_AUTO_RESOLVE_ESCALATIONS_REPOS`, issue #1703): a comma /
+ * whitespace separated list of `owner/repo` (on) or `owner/repo=<bool>` entries, keyed lower-case. A
+ * malformed entry is ignored; a malformed value reads as false (fail closed). Empty ⇒ no repository default. */
+export function repositoryAutoResolveDefaults(env: Record<string, string | undefined> = process.env): Map<string, boolean> {
+  const out = new Map<string, boolean>();
+  const raw = readEnvOr("NANO_AUTO_RESOLVE_ESCALATIONS_REPOS", "", env);
+  for (const entry of raw.split(/[\s,]+/)) {
+    if (entry === "") continue;
+    const eq = entry.indexOf("=");
+    const repo = (eq < 0 ? entry : entry.slice(0, eq)).trim().toLowerCase();
+    if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) continue;
+    const v = eq < 0 ? "true" : entry.slice(eq + 1).trim().toLowerCase();
+    out.set(repo, v === "true" || v === "1" || v === "yes" || v === "on");
+  }
+  return out;
+}
+
+/** `owner/repo` (lower-case) from a slug or a GitHub repository URL (`https://github.com/o/r(.git)(/)`); null otherwise. */
+export function normaliseRepo(repo: string | null | undefined): string | null {
+  if (typeof repo !== "string") return null;
+  const slug = repo.trim().replace(/^https:\/\/(www\.)?github\.com\//i, "").replace(/\/+$/, "").replace(/\.git$/i, "");
+  return /^[\w.-]+\/[\w.-]+$/.test(slug) ? slug.toLowerCase() : null;
+}
+
+/** The default that applies to `repo` (issue #1703): its repository-scoped entry when one is configured,
+ * else the project default. Precedence: explicit run choice > repository default > project default. */
+export function autoResolveEscalationsDefaultFor(
+  repo: string | null | undefined,
+  env: Record<string, string | undefined> = process.env,
+): boolean {
+  const key = normaliseRepo(repo);
+  const scoped = key !== null ? repositoryAutoResolveDefaults(env).get(key) : undefined;
+  return scoped ?? autoResolveEscalationsDefault(env);
+}
+
+/** Resolve the effective opt-in: an explicit boolean wins; `undefined`/`null` takes the default for `repo`
+ * (its repository-scoped default, else the project default — issue #1703). Either default is still
+ * `source: "default"`, so a later explicit choice (and an explicit opt-out) keeps winning. */
 export function resolveAutoResolveEscalations(
   explicit: boolean | null | undefined,
   env: Record<string, string | undefined> = process.env,
+  repo?: string | null,
 ): ResolvedAutoResolveEscalations {
   if (typeof explicit === "boolean") return { value: explicit, source: "explicit" };
-  return { value: autoResolveEscalationsDefault(env), source: "default" };
+  return { value: autoResolveEscalationsDefaultFor(repo, env), source: "default" };
 }
 
 /** Retry/re-seed provenance rule (PR #1371 steward review): a re-dispatch onto a subject that already

@@ -70,8 +70,12 @@ const EXPECTED_EXCLUDED = [
   "getComputeDeliveries",
   // #1563: the guidance cohort evaluation — an operator report, not an agent tool.
   "getComputeEvaluation",
+  // #1707: the test-economics leaderboard — an operator/dashboard report, not an agent tool.
+  "getComputeTestEconomics",
   // #364: the Velocity chart's browser read, bucketed by the browser's timezone header — a page door, not an agent tool.
   "getMergesPerDay",
+  // #1359: the release gate is a human release decision — operator-only, kept off MCP (tool budget).
+  "startReleaseGate",
   // Velocity pipeline-pressure panel's browser read — a page door, not an agent tool.
   "getPipelineSummary",
 ];

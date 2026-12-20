@@ -24,6 +24,7 @@ import {
   isStewardAnswerableElement,
   isStewardAnswerableForm,
   listAutoResolutions,
+  listStewardTicks,
   liveClaimedTaskKeys,
   loopGuardTripped,
   LOOP_GUARD_MAX_RESOLUTIONS,
@@ -31,7 +32,9 @@ import {
   optInBySubjectKey,
   pendingAutoResolutionCount,
   recordResolution,
+  recordStewardTick,
   renewClaim,
+  tallyStewardOutcomes,
   reviewResolution,
   STEWARD_NEVER_RESOLVE_ELEMENTS,
   parseRepoHomepage,
@@ -570,6 +573,11 @@ test("readPriorAgentResult: a clipped (isTruncated) value is replaced by its ful
   assertEquals(noFetch, { status: "escalated", summary: null }, "without a full fetch a preview is never decoded");
 });
 
+test("#1359 release approval is human-only: the steward never resolves it", () => {
+  assertEquals(STEWARD_NEVER_RESOLVE_ELEMENTS.has("release-approval"), true);
+  assertEquals(isStewardAnswerableElement("release-approval"), false);
+});
+
 test("stewardRepoScope: a dot-segment keyed repo falls back to the subject URL (issue #1660)", () => {
   for (const key of ["acme/.#1", "acme/..#1", "./widgets#1"]) {
     assertEquals(
@@ -603,4 +611,51 @@ test("stewardRepoScope: a repository homepage subject URL supplies the scope; no
     assertEquals(parseRepoHomepage(bad), undefined, String(bad));
   }
   assertEquals(stewardRepoScope([{ subject_type: "delivery", subject_key: "run-1", subject_url: "https://github.com/readme/guides" }]), {});
+});
+
+// ── Steward tick diagnostics: filters, ordering/limit, retention ────────────────────────────────
+
+function tick(i: number, tasks: Array<{ userTaskKey: string; subjectKey: string }>) {
+  const lines = tasks.map((t) => ({ ...t, subjectType: "pr", elementId: "converge-escalation", outcome: "too_young" as const }));
+  return {
+    tickKey: `tick-${i}`,
+    at: new Date(Date.UTC(2026, 0, 1, 0, 0, i)).toISOString(),
+    skippedOverlap: false,
+    open: lines.length,
+    totals: tallyStewardOutcomes(lines),
+    tasks: lines,
+  };
+}
+
+test("listStewardTicks filters task lines by userTaskKey, subjectKey and both", async () => {
+  await withData(async (data) => {
+    await recordStewardTick(
+      data,
+      tick(1, [
+        { userTaskKey: "UT-1", subjectKey: "o/r#1" },
+        { userTaskKey: "UT-2", subjectKey: "o/r#1" },
+        { userTaskKey: "UT-3", subjectKey: "o/r#2" },
+      ]),
+    );
+    const keys = async (f: { userTaskKey?: string; subjectKey?: string }) =>
+      (await listStewardTicks(data, f))[0].tasks.map((t) => t.userTaskKey).sort();
+    assertEquals(await keys({}), ["UT-1", "UT-2", "UT-3"]);
+    assertEquals(await keys({ userTaskKey: "UT-2" }), ["UT-2"]);
+    assertEquals(await keys({ subjectKey: "o/r#1" }), ["UT-1", "UT-2"]);
+    assertEquals(await keys({ userTaskKey: "UT-3", subjectKey: "o/r#2" }), ["UT-3"]);
+    assertEquals(await keys({ userTaskKey: "UT-3", subjectKey: "o/r#1" }), []);
+  });
+});
+
+test("listStewardTicks returns newest first, honours limit, and retention keeps the newest 50", async () => {
+  await withData(async (data) => {
+    for (let i = 1; i <= 55; i++) await recordStewardTick(data, tick(i, [{ userTaskKey: `UT-${i}`, subjectKey: "o/r#1" }]));
+    const top3 = await listStewardTicks(data, { limit: 3 });
+    assertEquals(top3.map((t) => t.tickKey), ["tick-55", "tick-54", "tick-53"]);
+    assertEquals((await listStewardTicks(data)).length, 10);
+    const all = await listStewardTicks(data, { limit: 1000 });
+    assertEquals(all.length, 50);
+    assertEquals(all[0].tickKey, "tick-55");
+    assertEquals(all[49].tickKey, "tick-6");
+  });
 });
