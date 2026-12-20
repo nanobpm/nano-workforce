@@ -1642,6 +1642,65 @@ components:
         by: { type: string, enum: [command, kind, scope, repo, model, agent, worker, stage, status] }
         groups: { type: array, items: { $ref: "#/components/schemas/ComputeGroup" } }
         collection: { $ref: "#/components/schemas/ComputeCollection" }
+    ComputeGuidanceGroup:
+      type: object
+      required: [family, kind, scope, commands, measured, coverage, medianCpuSeconds, p95RssBytes, comparable, reason]
+      properties:
+        family: { type: string }
+        kind: { type: string }
+        scope: { type: string }
+        commands: { type: integer }
+        measured: { type: integer }
+        coverage: { type: number, nullable: true }
+        medianCpuSeconds: { type: number, nullable: true }
+        p95RssBytes: { type: number, nullable: true }
+        comparable: { type: boolean }
+        reason: { type: string, enum: [ok, sparse, low-coverage] }
+    ComputeGuidanceComparison:
+      type: object
+      required: [family, kind, cheaperScope, costlierScope, cheaperMedianCpuSeconds, costlierMedianCpuSeconds, ratio, text]
+      properties:
+        family: { type: string }
+        kind: { type: string }
+        cheaperScope: { type: string }
+        costlierScope: { type: string }
+        cheaperMedianCpuSeconds: { type: number }
+        costlierMedianCpuSeconds: { type: number }
+        ratio: { type: number, nullable: true }
+        text: { type: string }
+    ComputeGuidance:
+      type: object
+      description: A versioned, bounded repository command cost profile (issue 1561). Advisory read only — never injected into prompts. Suppressed (with a reason) when stale, partial, sparse or incomparable; comparisons never imply equivalent verification.
+      required: [version, repo, window, thresholds, stratified, observations, untrusted, newestAt, suppressed, groups, comparisons, caveat, collection]
+      properties:
+        version: { type: integer }
+        repo: { type: string }
+        window:
+          type: object
+          required: [days, from, to]
+          properties:
+            days: { type: integer }
+            from: { type: string }
+            to: { type: string }
+        thresholds:
+          type: object
+          required: [minMeasured, minCoverage, minRatio, minDeltaCpuSeconds, maxStalenessMs, maxLagMs]
+          properties:
+            minMeasured: { type: integer }
+            minCoverage: { type: number }
+            minRatio: { type: number }
+            minDeltaCpuSeconds: { type: number }
+            maxStalenessMs: { type: integer }
+            maxLagMs: { type: integer }
+        stratified: { type: boolean }
+        observations: { type: integer }
+        untrusted: { type: integer }
+        newestAt: { type: string, nullable: true }
+        suppressed: { type: string, nullable: true, enum: [collection-never-ran, collection-incomplete, collection-lagging, stale, no-observations, sparse, incomparable, null] }
+        groups: { type: array, items: { $ref: "#/components/schemas/ComputeGuidanceGroup" } }
+        comparisons: { type: array, items: { $ref: "#/components/schemas/ComputeGuidanceComparison" } }
+        caveat: { type: string }
+        collection: { $ref: "#/components/schemas/ComputeCollection" }
     GithubAgentCallBatch:
       type: object
       description: A batch of agent GitHub-call records from the supervisor's gh broker (issue 1345, wire contract githubUsage.agentCalls in app/contracts.ts). Records are validated one by one — a bad record is rejected without breaking the batch, so `records` items are loosely typed here.
@@ -7338,6 +7397,41 @@ paths:
                 $ref: "#/components/schemas/ErrorBody"
         "404":
           description: Unknown delivery.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+  /compute/guidance:
+    get:
+      operationId: getComputeGuidance
+      x-cli:
+        command: [compute, guidance]
+      summary: Repository command cost profile (issue 1561) — over the last 30 days, per known command category and scope, observation count, coverage, median CPU seconds and P95 command RSS, plus fixed-template comparisons where the cost difference is material. Suppressed when stale, partial, sparse or incomparable. Read-only; never injected into prompts.
+      security:
+        - hookSecret: []
+        - {}
+      parameters:
+        - name: repo
+          in: query
+          required: true
+          schema: { type: string }
+          example: "owner/repo"
+          description: "The repository, owner/name."
+      responses:
+        "200":
+          description: The repository profile.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ComputeGuidance"
+        "400":
+          description: Missing or malformed repo.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "401":
+          description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
           content:
             application/json:
               schema:
