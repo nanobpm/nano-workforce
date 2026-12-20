@@ -117,6 +117,7 @@ import {
   nativeMergeArmed,
   type PrState,
   prefetchPrSnapshots,
+  prSnapshots,
   removeCopilotReviewer,
   requestCopilotReview,
   runGh,
@@ -146,7 +147,7 @@ export function nativeArmProbeFor(prKey: string, token: string): NativeArmProbe 
   };
 }
 
-import { classifyPrHead, ForkUnservableError, forkRefusal, pollForkCiApprovals, workspaceRepoFor } from "./forkPr.ts";
+import { classifyPrHead, ForkUnservableError, forkCiApprovedKeys, forkRefusal, holdForForkCiApproval, pollForkCiApprovals, workspaceRepoFor } from "./forkPr.ts";
 import { checksPendingTimeout, mergeableRepollInterval, mergeableWaitTimeout } from "./mergeableWait.ts";
 import { healFalseMerges, isAmbiguousMergeSignal, isConfirmedMerged, landedRevision, retractFalseMerge } from "./mergedTruth.ts";
 import { mergeLanes, readExclusions } from "./mergeExclusion.ts";
@@ -5725,7 +5726,13 @@ export async function reconcileStrandedDepsWaiters(
   return woken;
 }
 
-export async function pollMerges(data: DataLayer, engine: EngineClient, token: string, engineRest?: EngineRest) {
+export async function pollMerges(
+  data: DataLayer,
+  engine: EngineClient,
+  token: string,
+  engineRest?: EngineRest,
+  opts: { forkCiApproved?: ReadonlySet<string> } = {},
+) {
   const rest = engineRest
     ? {
         base: engineRest.restAddress.replace(/\/+$/, ""),
@@ -6030,6 +6037,13 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
           pr,
           `blocked by ${st.unresolvedThreads} unresolved review thread(s)`,
         );
+        continue;
+      }
+      if (holdForForkCiApproval(verdict, prKey, opts.forkCiApproved)) {
+        // Issue #1606: this pass just approved the fork's parked workflow runs, so a `blocked` verdict
+        // may be the stale pre-approval ACTION_REQUIRED rollup — treat those checks as pending, not
+        // failed, and re-route on the next pass's fresh read instead of dispatching fix-ci now.
+        console.log(`[poller] fork CI approved this pass -> treat as pending, no fix-ci -> ${prKey}`);
         continue;
       }
       if (verdict === "blocked" && (await maybeUpdateBehindBranch(repo, number, token, st, protocol))) {
@@ -10408,18 +10422,20 @@ async function pollOncePass(
     // Runs FIRST — before the snapshot prefetch and before `pollMerges` — so an `ACTION_REQUIRED`
     // fork check is approved before any merge decision, and this pass's snapshot already reflects
     // the post-approval (queued/pending) check state instead of routing the PR to fix-ci/escalation.
-    await withGithubStage("fork-ci", () =>
+    const forkApproved = await withGithubStage("fork-ci", () =>
       pollForkCiApprovals(trackedPrRefs(data), {
         readHead: (repo, number) => fetchPrHead(repo, number, token, { timeoutMs: ADOPT_HEAD_TIMEOUT_MS }),
         listActionRequired: (repo, sha) => listActionRequiredRuns(repo, sha, token, { timeoutMs: ADOPT_HEAD_TIMEOUT_MS }),
         approve: (repo, id) => approveWorkflowRun(repo, id, token, { timeoutMs: ADOPT_HEAD_TIMEOUT_MS }),
+        // Issue #1606: never let a later stage reuse the pre-approval ACTION_REQUIRED snapshot.
+        invalidate: (repo, number) => prSnapshots.invalidate(repo, number),
       }),
     );
     // Issue #1344: build this pass's PR snapshot set ONCE (batched fingerprint + changed-only full
     // reads); every stage's `fetchPrState` then reads it instead of re-querying GitHub per stage.
     await prefetchPrSnapshots(trackedPrRefs(data), token);
     await withGithubStage("reviews", () => pollReviews(data, engine, token));
-    await withGithubStage("merges", () => pollMerges(data, engine, token, engineRest));
+    await withGithubStage("merges", () => pollMerges(data, engine, token, engineRest, { forkCiApproved: forkCiApprovedKeys(forkApproved) }));
     await withGithubStage("merge-protocol-diagnostics", () =>
       refreshMergeProtocolDiagnostics(
         trackedPrRefs(data).map((r) => r.repo),
