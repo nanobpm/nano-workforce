@@ -717,3 +717,30 @@ test("reconcileIssueClaims: bounds per-pass work, backs off unreadable rows, sto
   assert.equal(r3.retained.length, 2);
   assert.equal(backoff.size, 0);
 });
+
+test("reconcileIssueClaims: rotates the scan so a budget-consuming prefix cannot starve later rows (#1696)", async () => {
+  const ledger = memLedger();
+  for (let n = 1; n <= 3; n++) await ledger.mark(`r${n}`, "o/r", n, "held");
+  const claims = async () =>
+    [...ledger.rows].filter(([, s]) => s === "held").map(([key, state]) => {
+      const [run_key, repo, n] = key.split("|");
+      return { run_key, repo, issue_number: Number(n), state };
+    });
+  const seen: number[] = [];
+  const cursor = { nextKey: null };
+  const limits = { maxRows: 1, outageAfter: 99, baseBackoffMs: 0, maxBackoffMs: 0, budgetMs: 1e9 };
+  // Unreadable state (no backoff delay) keeps every row "held", so without rotation row 1 would win every pass.
+  const issueState = async (_r: string, n: number) => {
+    seen.push(n);
+    return null;
+  };
+  for (let i = 0; i < 3; i++) await reconcileIssueClaims({ claims, ledger, io: fakeIo([]), liveness: async () => "ended" as RunLiveness, issueState, limits, cursor, backoff: new Map(), now: () => 0 });
+  assert.deepEqual(seen, [1, 2, 3]);
+});
+
+test("reconcileIssueClaims: prunes backoff entries for claims no longer owned (#1696)", async () => {
+  const ledger = memLedger();
+  const backoff = new Map([["gone|o/r|9", { failures: 3, until: 1e12 }]]);
+  await reconcileIssueClaims({ claims: async () => [], ledger, io: fakeIo([]), liveness: async () => "ended" as RunLiveness, issueState: async () => null, backoff });
+  assert.equal(backoff.size, 0);
+});

@@ -129,6 +129,9 @@ export interface IssueClaimReconcileDeps {
   limits?: Partial<ClaimPassLimits>;
   /** Per-row backoff after a failed issue read/release; shared across passes (issue #1696). */
   backoff?: ClaimBackoff;
+  /** Scan cursor shared across passes: each pass starts where the last one was cut off, so a budget-
+   *  consuming prefix cannot starve later rows (e.g. `release_pending`) forever (issue #1696). */
+  cursor?: ClaimScanCursor;
   now?: () => number;
 }
 
@@ -155,6 +158,11 @@ export const DEFAULT_CLAIM_PASS_LIMITS: ClaimPassLimits = {
 
 /** Row key → backoff state. In-memory: a restart only forgets backoff, never a release decision. */
 export type ClaimBackoff = Map<string, { failures: number; until: number }>;
+
+/** Rotating scan start, keyed by row so inserts/deletes between passes don't skip rows. */
+export interface ClaimScanCursor {
+  nextKey: string | null;
+}
 
 export interface IssueClaimReconcileResult {
   released: { repo: string; issueNumber: number; runKey: string }[];
@@ -188,9 +196,23 @@ export async function reconcileIssueClaims(deps: IssueClaimReconcileDeps): Promi
     backoff.delete(key);
     consecutiveFailures = 0;
   };
-  for (const row of await deps.claims()) {
-    const key = `${row.run_key}|${row.repo}|${Number(row.issue_number)}`;
-    if (stop || touched >= lim.maxRows || now() - start >= lim.budgetMs || (backoff.get(key)?.until ?? 0) > now()) {
+  const keyOf = (row: IssueClaimRow) => `${row.run_key}|${row.repo}|${Number(row.issue_number)}`;
+  const all = await deps.claims();
+  // Prune backoff for rows no longer owned (settled elsewhere) so the shared map stays bounded.
+  const live = new Set(all.map(keyOf));
+  for (const k of [...backoff.keys()]) if (!live.has(k)) backoff.delete(k);
+  const cursor = deps.cursor ?? { nextKey: null };
+  const at = cursor.nextKey === null ? -1 : all.findIndex((r) => keyOf(r) === cursor.nextKey);
+  const rows = at > 0 ? [...all.slice(at), ...all.slice(0, at)] : all;
+  let cutAt: string | null = null;
+  for (const row of rows) {
+    const key = keyOf(row);
+    if (stop || touched >= lim.maxRows || now() - start >= lim.budgetMs) {
+      if (cutAt === null) cutAt = key;
+      out.deferred += 1;
+      continue;
+    }
+    if ((backoff.get(key)?.until ?? 0) > now()) {
       out.deferred += 1;
       continue;
     }
@@ -237,16 +259,18 @@ export async function reconcileIssueClaims(deps: IssueClaimReconcileDeps): Promi
       out.pending.push(id);
     }
   }
+  cursor.nextKey = cutAt;
   return out;
 }
 
 /** Backoff shared by every poller pass in this process (issue #1696). */
 const pollerClaimBackoff: ClaimBackoff = new Map();
+const pollerClaimCursor: ClaimScanCursor = { nextKey: null };
 
 /** The poller pass: best-effort, logs and never throws. */
 export async function pollIssueClaims(data: DataLayer, deps: Pick<IssueClaimReconcileDeps, "io" | "liveness" | "issueState">): Promise<void> {
   try {
-    const r = await reconcileIssueClaims({ claims: () => owningIssueClaims(data), ledger: dbClaimLedger(data), backoff: pollerClaimBackoff, ...deps });
+    const r = await reconcileIssueClaims({ claims: () => owningIssueClaims(data), ledger: dbClaimLedger(data), backoff: pollerClaimBackoff, cursor: pollerClaimCursor, ...deps });
     for (const x of r.released) console.log(`[poller] issue-claim ${x.repo}#${x.issueNumber} ${x.runKey}: run ended -> claim released (#1349)`);
     for (const x of r.pending) console.warn(`[poller] issue-claim ${x.repo}#${x.issueNumber} ${x.runKey}: release not confirmed, will retry (#1349)`);
     if (r.deferred > 0) console.warn(`[poller] issue-claim reconcile: ${r.deferred} claim(s) deferred to a later pass (backoff/budget, #1696)`);
