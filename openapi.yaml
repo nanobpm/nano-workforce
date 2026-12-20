@@ -1723,7 +1723,7 @@ components:
     ComputeEvaluation:
       type: object
       description: Guidance cohort evaluation (issue 1563). Arms are baseline (guidance disabled), control and advisory, grouped by assignment. Unknown is null, never zero; comparisons with baseline are observational (causal is always false).
-      required: [version, since, window, minSample, population, arms, comparisons, segments, model, caveat]
+      required: [version, since, window, minSample, population, arms, comparisons, segments, model, caveat, collection]
       properties:
         version: { type: integer }
         since: { type: string }
@@ -1740,6 +1740,7 @@ components:
         segments: { type: array, items: { type: object, additionalProperties: true } }
         model: { type: object, additionalProperties: true }
         caveat: { type: string }
+        collection: { $ref: "#/components/schemas/ComputeCollection" }
     GithubAgentCallBatch:
       type: object
       description: A batch of agent GitHub-call records from the supervisor's gh broker (issue 1345, wire contract githubUsage.agentCalls in app/contracts.ts). Records are validated one by one — a bad record is rejected without breaking the batch, so `records` items are loosely typed here.
