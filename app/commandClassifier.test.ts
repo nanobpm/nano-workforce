@@ -280,6 +280,16 @@ const FIXTURES: Array<[string, string]> = [
   ["[[ < a ]] && npm test", "unknown/unknown/unknown/malformed"],
   ["[[ a > b ]] && npm test", "npm/test/workspace/ok"],
   ["[[ a<b ]] && npm test", "npm/test/workspace/ok"],
+  // a bare `<`/`>` is never an operand; quoted it is a literal
+  ["[[ -d > ]] && npm test", "unknown/unknown/unknown/malformed"],
+  ["[[ a == > ]] && npm test", "unknown/unknown/unknown/malformed"],
+  ["[[ a > > ]] && npm test", "unknown/unknown/unknown/malformed"],
+  ["[[ > ]] && npm test", "unknown/unknown/unknown/malformed"],
+  ["[[ a == \">\" ]] && npm test", "npm/test/workspace/ok"],
+  ["[[ -n '<' ]] && npm test", "npm/test/workspace/ok"],
+  // `>` right after the closing `]]` is a redirection again and needs its operand
+  ["[[ -d x ]]> && npm test", "unknown/unknown/unknown/malformed"],
+  ["[[ -d x ]]>out.log && npm test", "npm/test/workspace/ok"],
   ["[[ \"-d\" == x ]] && npm test", "npm/test/workspace/ok"],
 ];
 
