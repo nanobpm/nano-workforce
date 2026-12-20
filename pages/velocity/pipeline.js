@@ -8,7 +8,7 @@ export function signal(p) {
   return "Spare slots · no queued agent jobs";
 }
 
-export function pipelineHtml(data, width) {
+export function pipelineHtml(data, width, openTables = new Set()) {
   const { latest: p, now, series, step, start, end } = data;
   if (!p) return "<p>No pipeline samples in this window yet.</p>";
   const stale = now - p.observed > 120000;
@@ -21,7 +21,7 @@ export function pipelineHtml(data, width) {
   for (let t = Math.floor(start / step) * step; t <= end; t += step) times.push(t);
   const labels = times.map((t) => new Date(t * 60000).toISOString().slice(step === 1440 ? 5 : 11, step === 1440 ? 10 : 16));
   const table = (label, lines) =>
-    `<details><summary>${esc(label)} data table</summary><table><caption>${esc(label)}</caption><thead><tr><th scope="col">Time (UTC)</th>${
+    `<details data-chart="${esc(label)}"${openTables.has(label) ? " open" : ""}><summary>${esc(label)} data table</summary><table><caption>${esc(label)}</caption><thead><tr><th scope="col">Time (UTC)</th>${
       lines.map(([name]) => `<th scope="col">${esc(name)}</th>`).join("")
     }<th scope="col">Samples</th></tr></thead><tbody>${
       times.map((t) => {
@@ -76,8 +76,20 @@ export function mountPipeline(host, opts = {}) {
     article = host.querySelector("article"),
     error = host.querySelector("[role=status]");
   let data, controller, timer, stopped = false;
+  // A redraw (poll or resize) replaces the markup: keep open data tables open and the focused
+  // table summary focused, as the Capacity panel does.
   const draw = () => {
-    if (data) article.innerHTML = pipelineHtml(data, chartWidthFor(host));
+    if (!data) return;
+    const open = new Set();
+    for (const d of article.querySelectorAll?.("details[data-chart]") ?? []) if (d.open) open.add(d.dataset.chart);
+    const active = host.ownerDocument?.activeElement;
+    const focused = active?.tagName === "SUMMARY" && article.contains?.(active) ? active.parentElement?.dataset?.chart : null;
+    article.innerHTML = pipelineHtml(data, chartWidthFor(host), open);
+    if (focused) {
+      for (const d of article.querySelectorAll?.("details[data-chart]") ?? []) {
+        if (d.dataset.chart === focused) d.querySelector("summary")?.focus?.();
+      }
+    }
   };
   const unobserve = observeChartWidth(host, draw);
   async function refresh() {

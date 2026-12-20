@@ -41,3 +41,12 @@ test("history charts carry an accessible data table with gaps and sample counts"
   assertEquals(html.includes("<caption>PR waits</caption>"), true);
   assertEquals(html.includes("0 (gap)"), true);
 });
+
+test("a redraw keeps open data tables open and closed ones closed", () => {
+  const p = { observed: 0, ready: 0, busy: 1, idle: 0, convergence: 0, review: 0, dependencies: 0, merge_wait: 0, merging: 0, attention: 0, other: 0 };
+  const data = { latest: p, now: 0, step: 1, start: 0, end: 0, series: [] };
+  const html = pipelineHtml(data, 600, new Set(["PR waits"]));
+  assertEquals(html.includes('<details data-chart="PR waits" open>'), true);
+  assertEquals(html.includes('<details data-chart="Agent work and slots">'), true);
+  assertEquals(pipelineHtml(data, 600).includes(" open>"), false);
+});
