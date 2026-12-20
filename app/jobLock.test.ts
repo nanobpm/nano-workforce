@@ -3,7 +3,7 @@
 // handler past the engine's 60 s lock, the engine re-activated the job, and `completeJob` 404'd.
 import { test } from "node:test";
 import { assert, assertEquals, assertRejects } from "#test-assert";
-import { retryingGithubWorker, scopedReadRetry } from "./githubTransient.ts";
+import { GITHUB_CALL_DEADLINE_MS, githubFetch, retryingGithubWorker, scopedReadRetry } from "./githubTransient.ts";
 import {
   classifyJobRun,
   jobLockOverrunCounts,
@@ -114,4 +114,38 @@ test("a read retry rechecks the job-lock deadline after its backoff", async () =
   );
   await assertRejects(() => handler({ jobType: "pr.finalize" }, { log: { warn: () => {} } }));
   assertEquals(calls, 1);
+});
+
+test("a long lock never widens a signal-less attempt past the default transport deadline", async () => {
+  let seen: number | undefined;
+  const handler = retryingGithubWorker(
+    async () =>
+      scopedReadRetry(true, async (remainingMs) => {
+        seen = remainingMs;
+        return 1;
+      }),
+    { now: () => 0, deadline: 595_000 },
+  );
+  await handler({ jobType: "pr.merge" }, { log: { warn: () => {} } });
+  assertEquals(seen, GITHUB_CALL_DEADLINE_MS);
+});
+
+test("a caller signal is combined with the remaining lock budget at the token transport", async () => {
+  const caller = new AbortController(); // never fires — only the lock budget may cut the read
+  let aborted: unknown;
+  const hang: typeof fetch = (_u, init) =>
+    new Promise((_r, rej) => {
+      init?.signal?.addEventListener("abort", () => {
+        aborted = init.signal?.reason;
+        rej(init.signal?.reason);
+      });
+    });
+  const started = Date.now();
+  const handler = retryingGithubWorker(
+    async () => githubFetch("https://api.github.com/repos/o/r", { site: "test", signal: caller.signal }, hang),
+    { deadline: Date.now() + 50, attempts: 1 },
+  );
+  await assertRejects(() => handler({ jobType: "pr.finalize" }, { log: { warn: () => {} } }));
+  assert(aborted !== undefined, "the lock budget must abort the read despite the caller signal");
+  assert(Date.now() - started < 5_000);
 });

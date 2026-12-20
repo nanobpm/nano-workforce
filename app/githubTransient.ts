@@ -664,8 +664,10 @@ async function githubFetchOnce(url: string, opts: GithubFetchInit, fetchImpl: Fe
   try {
     // A read with no caller signal gets the default cancellable deadline (issue #1406), so no
     // token-transport read can hang forever. A caller's own signal (a per-walk budget shared by every
-    // page) is passed through verbatim.
-    const signal = init.signal ?? AbortSignal.timeout(githubDeadlineMs(deadlineMs));
+    // page) is honoured too — combined with an explicit `deadlineMs` (e.g. the remaining job-lock
+    // budget), so neither can stretch the other.
+    const timeout = AbortSignal.timeout(githubDeadlineMs(deadlineMs));
+    const signal = init.signal ? (deadlineMs !== undefined ? AbortSignal.any([init.signal, timeout]) : init.signal) : timeout;
     r = await fetchImpl(url, { ...init, headers, signal: githubCancelSignal(signal) });
   } catch (err) {
     recordGithubCall({ ts: new Date(started).toISOString(), site: attributedSite(site), pool: urlPool(url, null), transport: "token", status: null, rateLimited: false, cost: null, durationMs: Date.now() - started });
@@ -1027,7 +1029,11 @@ export async function scopedReadRetry<T>(
   const remaining = () => {
     const budgets: number[] = [];
     if (deadline !== null) budgets.push(deadline - Date.now());
-    if (opts.deadline !== undefined) budgets.push(opts.deadline - lockNow());
+    if (opts.deadline !== undefined) {
+      budgets.push(opts.deadline - lockNow());
+      // Without a caller budget the lock must never WIDEN the transport's default per-call deadline.
+      if (deadline === null) budgets.push(GITHUB_CALL_DEADLINE_MS);
+    }
     return budgets.length === 0 ? undefined : Math.max(1, Math.min(...budgets));
   };
   const cancelled = () => signal?.aborted === true || githubCancelSignal()?.aborted === true;
