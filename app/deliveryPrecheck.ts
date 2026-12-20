@@ -157,6 +157,12 @@ async function readTimeline(rest: Rest, repo: string, n: number): Promise<unknow
   throw new Error(`timeline for ${repo}#${n} exceeds ${TIMELINE_MAX_PAGES * 100} events (incomplete)`);
 }
 
+/** The issue's latest reopen (ms, `0` = never) from its WHOLE timeline; throws when unreadable. The ONE
+ *  reopen-epoch reader, shared with split-parent settlement (issue #1765). */
+export async function issueReopenedAt(rest: Rest, repo: string, n: number): Promise<number> {
+  return latestReopenedAt(await readTimeline(rest, repo, n));
+}
+
 /** The ONE delivery predicate for a full REST pull object (issue #1254): GitHub CONFIRMS the merge
  *  (the canonical {@link restMergeView} + {@link isConfirmedMerged} — a contradictory `merged:false` +
  *  `merged_at` response is rejected), it merged strictly after the issue's latest reopen, its

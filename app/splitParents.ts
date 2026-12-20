@@ -22,14 +22,15 @@ import { orphanWindowKeys } from "./orphanPrSweep.ts";
 import { isoDurationToMs } from "./reviewWait.ts";
 
 /** A follow-up (or parent) issue's GitHub state with its close reason; `null` = unreadable. */
-export type IssueClosure = { state: "open" } | { state: "closed"; reason: "completed" | "not_planned" | "duplicate" | null } | null;
+export type IssueClosure = { state: "open" } | { state: "pull_request" } | { state: "closed"; reason: "completed" | "not_planned" | "duplicate" | null } | null;
 
 export interface SplitParentRun {
   feature_key: string;
   repo: string;
   issue_number: number;
   pr_key: string;
-  /** Follow-up issue refs collected from the PR (excluding PR references and the parent itself). */
+  /** Follow-up issue refs collected from this run's PR AND every prior PR incarnation of the parent
+   *  (`followup_prior_runs`), excluding confirmed PR references and the parent itself. */
   followUps: string[];
 }
 
@@ -41,8 +42,11 @@ export type SplitParentDecision =
 /** Pure: what to do with one merged run's still-open (or closed) parent. */
 export function decideSplitParent(run: SplitParentRun, parent: IssueClosure, followUps: ReadonlyMap<string, IssueClosure>): SplitParentDecision {
   const key = `${run.repo}#${run.issue_number}`;
-  if (parent === null || parent.state === "closed") return { kind: "none" };
-  if (run.followUps.length === 0) {
+  if (parent === null || parent.state !== "open") return { kind: "none" };
+  // A ref confirmed as a PR (possibly unreadable at harvest time, so stored without the PR reason) is
+  // not a follow-up: exclude it and decide on the remaining issue set.
+  const issueRefs = run.followUps.filter((ref) => followUps.get(ref)?.state !== "pull_request");
+  if (issueRefs.length === 0) {
     return {
       kind: "escalate",
       reason: "no-followups",
@@ -53,7 +57,7 @@ export function decideSplitParent(run: SplitParentRun, parent: IssueClosure, fol
         "delivered, then acknowledge this task.",
     };
   }
-  const states = run.followUps.map((ref) => ({ ref, c: followUps.get(ref) ?? null }));
+  const states = issueRefs.map((ref) => ({ ref, c: followUps.get(ref) ?? null }));
   // Fail closed on an unreadable follow-up: decide nothing on a guess, retry next pass.
   if (states.some((s) => s.c === null)) return { kind: "none" };
   const lost = states.filter((s) => s.c?.state === "closed" && (s.c.reason === "not_planned" || s.c.reason === "duplicate"));
@@ -91,6 +95,14 @@ export interface SplitParentDeps {
   /** Merged feature runs whose PR's follow-up harvest completed, with their collected follow-ups. */
   listRuns: () => Promise<SplitParentRun[]>;
   issueClosure: (repo: string, n: number) => Promise<IssueClosure>;
+  /** The parent's latest reopen (ms, `0` = never); `null` = unreadable (decide nothing). */
+  reopenedAt: (repo: string, n: number) => Promise<number | null>;
+  /** The run's PR confirmed merge time (ms); `null` = unreadable / not merged (decide nothing). */
+  prMergedAt: (prKey: string) => Promise<number | null>;
+  /** Re-read (synchronously, from the store) that the SAME incarnation — this feature still `merged`
+   *  on this PR — is current, immediately before acting: a redispatch during the awaited GitHub reads
+   *  must never be settled with the old run's evidence. */
+  stillCurrent: (run: SplitParentRun) => boolean;
   closeIssue: (repo: string, n: number) => Promise<void>;
   commentIssue: (repo: string, n: number, body: string) => Promise<void>;
   engine: Pick<EngineClient, "createInstance">;
@@ -125,12 +137,18 @@ export async function pollSplitParents(deps: SplitParentDeps): Promise<{ closed:
     try {
       const parent = await deps.issueClosure(run.repo, run.issue_number);
       if (parent === null || parent.state === "closed") continue;
+      // Evidence predating the parent's latest reopen is stale: a human reopened it for more work, so
+      // the old merge and its follow-ups must not settle it again (deliveryPrecheck's reopen rule).
+      const reopened = await deps.reopenedAt(run.repo, run.issue_number);
+      const merged = await deps.prMergedAt(run.pr_key);
+      if (reopened === null || merged === null || (reopened > 0 && merged <= reopened)) continue;
       const fu = new Map<string, IssueClosure>();
       for (const ref of run.followUps) {
         const p = parseIssue(ref);
         fu.set(ref, p ? await deps.issueClosure(p.repo, p.number) : null);
       }
       const d = decideSplitParent(run, parent, fu);
+      if (d.kind !== "none" && !deps.stillCurrent(run)) continue;
       if (d.kind === "close") {
         // Close FIRST: a failed close never leaves a stray comment; a failed comment after a close is
         // not retried (the parent then reads closed) — the close itself is the settlement.
@@ -182,9 +200,23 @@ export function listMergedSplitRuns(db: { all<T>(sql: string, params?: unknown[]
   return runs.map((r) => {
     const parent = `${r.repo}#${r.issue_number}`.toLowerCase();
     const refs = db
-      .all<{ issue_ref: string; reason: string | null }>("SELECT issue_ref, reason FROM followups WHERE pr_key = ? ORDER BY issue_ref", [r.pr_key])
+      .all<{ issue_ref: string; reason: string | null }>(
+        "SELECT issue_ref, reason FROM followups WHERE pr_key = ? COLLATE NOCASE " +
+          "OR pr_key IN (SELECT pr_key FROM followup_prior_runs WHERE feature_key = ? COLLATE NOCASE) ORDER BY issue_ref",
+        [r.pr_key, r.feature_key],
+      )
       .filter((f) => !(f.reason ?? "").startsWith("reference is a pull request") && f.issue_ref.toLowerCase() !== parent)
       .map((f) => f.issue_ref);
-    return { ...r, followUps: refs };
+    const unique = new Map<string, string>();
+    for (const ref of refs) if (!unique.has(ref.toLowerCase())) unique.set(ref.toLowerCase(), ref);
+    return { ...r, followUps: [...unique.values()] };
   });
+}
+
+/** Is the run still the SAME merged incarnation (same feature, `merged`, same PR)? */
+export function isSplitRunCurrent(db: { all<T>(sql: string, params?: unknown[]): T[] }, run: SplitParentRun): boolean {
+  return (
+    db.all("SELECT 1 FROM feature_runs WHERE feature_key = ? AND status = 'merged' AND pr_key = ? COLLATE NOCASE LIMIT 1", [run.feature_key, run.pr_key])
+      .length > 0
+  );
 }

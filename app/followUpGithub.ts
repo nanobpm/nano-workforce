@@ -2,6 +2,7 @@
 // REST/gh transport (`githubRestApi`, app/friction.ts). Kept out of app/followUps.ts so the pure
 // pipeline stays importable from the user-task modules without pulling the transport in.
 
+import { issueReopenedAt } from "./deliveryPrecheck.ts";
 import type { FollowUpGithub } from "./followUps.ts";
 import { githubRestApi } from "./friction.ts";
 import { isTrustedAuthor } from "./operatorFeedback.ts";
@@ -83,7 +84,8 @@ export function defaultFollowUpGithub(token: string, isMerged: (prKey: string) =
   };
 }
 
-/** Issue #1765: an issue's state WITH its close reason (split-parent settlement); `null` = unreadable or a PR. */
+/** Issue #1765: an issue's state WITH its close reason (split-parent settlement); `null` = unreadable,
+ *  `pull_request` = the reference is a CONFIRMED PR (not a follow-up issue). */
 export function defaultIssueClosure(token: string, api: RestApi = githubRestApi(token)): (repo: string, number: number) => Promise<IssueClosure> {
   return async (repo, number) => {
     let res: unknown;
@@ -92,7 +94,8 @@ export function defaultIssueClosure(token: string, api: RestApi = githubRestApi(
     } catch {
       return null;
     }
-    if (!isRecord(res) || res.pull_request != null) return null;
+    if (!isRecord(res)) return null;
+    if (res.pull_request != null) return { state: "pull_request" };
     const st = s(res.state).toLowerCase();
     if (st === "open") return { state: "open" };
     if (st !== "closed") return null;
@@ -105,5 +108,32 @@ export function defaultIssueClosure(token: string, api: RestApi = githubRestApi(
 export function defaultCloseCompleted(token: string, api: RestApi = githubRestApi(token)): (repo: string, number: number) => Promise<void> {
   return async (repo, number) => {
     await api("PATCH", `repos/${repo}/issues/${number}`, { state: "closed", state_reason: "completed" });
+  };
+}
+
+/** The parent's latest reopen (ms, `0` = never); `null` when the timeline is unreadable (#1765). */
+export function defaultIssueReopenedAt(token: string, api: RestApi = githubRestApi(token)): (repo: string, number: number) => Promise<number | null> {
+  return async (repo, number) => {
+    try {
+      return await issueReopenedAt((m, path, body) => api(m, path, isRecord(body) ? body : undefined), repo, number);
+    } catch {
+      return null;
+    }
+  };
+}
+
+/** A PR's confirmed merge time (ms); `null` when unreadable or not merged (#1765). */
+export function defaultPrMergedAt(token: string, api: RestApi = githubRestApi(token)): (prKey: string) => Promise<number | null> {
+  return async (prKey) => {
+    const m = /^([^/\s]+\/[^#\s]+)#(\d+)$/.exec(prKey);
+    if (!m) return null;
+    try {
+      const res = await api("GET", `repos/${m[1]}/pulls/${m[2]}`);
+      if (!isRecord(res) || res.merged !== true) return null;
+      const t = Date.parse(s(res.merged_at));
+      return Number.isFinite(t) ? t : null;
+    } catch {
+      return null;
+    }
   };
 }

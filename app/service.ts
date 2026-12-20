@@ -17,7 +17,7 @@ import { type EngineRest, engineHeaderSource } from "./engineAuth.ts";
 import { pollEscalationSteward, pollFrictionSweep, pollUserTasks } from "./escalationPasses.ts";
 import { featureEscalations, featureRuns, featureRunsTracking } from "./feature.ts";
 import { issueDependencyReadiness } from "./featureReadiness.ts";
-import { defaultCloseCompleted, defaultFollowUpGithub, defaultIssueClosure } from "./followUpGithub.ts";
+import { defaultCloseCompleted, defaultFollowUpGithub, defaultIssueClosure, defaultIssueReopenedAt, defaultPrMergedAt } from "./followUpGithub.ts";
 import { pollFollowUps } from "./followUps.ts";
 import { forkCiApprovedKeys, pollForkCiApprovals } from "./forkPr.ts";
 import { pollCapabilityGatesImpl, pollPromotion, pollWaitGate, pollWaveGatesImpl } from "./gatePasses.ts";
@@ -43,7 +43,7 @@ import { prsTracking } from "./prSubmit.ts";
 import { pollRepoLocks, repoLockDeps } from "./repoLockReconciler.ts";
 import { withTrackedRunsScanMemo } from "./repoLockStore.ts";
 import { pollReviews } from "./reviewStage.ts";
-import { listMergedSplitRuns, pollSplitParents, splitParentStore } from "./splitParents.ts";
+import { isSplitRunCurrent, listMergedSplitRuns, pollSplitParents, splitParentStore } from "./splitParents.ts";
 import { currentTriageGithub, pollTriageReplies } from "./triage.ts";
 import { ADOPT_HEAD_TIMEOUT_MS, pollUnmanagedPrs } from "./unmanagedPrPass.ts";
 
@@ -104,6 +104,9 @@ async function pollGithubFollowUps(data: DataLayer, engine: EngineClient, token:
     const settled = await pollSplitParents({
       listRuns: async () => listMergedSplitRuns(data.source().db),
       issueClosure: defaultIssueClosure(token),
+      reopenedAt: defaultIssueReopenedAt(token),
+      prMergedAt: defaultPrMergedAt(token),
+      stillCurrent: (run) => isSplitRunCurrent(data.source().db, run),
       closeIssue: defaultCloseCompleted(token),
       commentIssue: (repo, n, body) => followUpGithub.commentIssue(repo, n, body),
       engine,

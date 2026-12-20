@@ -2,7 +2,7 @@
 // no follow-ups, surface a remainder lost to a not-planned follow-up.
 import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
-import { decideSplitParent, type IssueClosure, listMergedSplitRuns, pollSplitParents, SPLIT_PARENT_RECHECK_MS, type SplitParentRun } from "./splitParents.ts";
+import { decideSplitParent, type IssueClosure, isSplitRunCurrent, listMergedSplitRuns, pollSplitParents, SPLIT_PARENT_RECHECK_MS, type SplitParentRun } from "./splitParents.ts";
 
 const run = (followUps: string[]): SplitParentRun => ({ feature_key: "o/r#969", repo: "o/r", issue_number: 969, pr_key: "o/r#1442", followUps });
 const open: IssueClosure = { state: "open" };
@@ -53,6 +53,9 @@ test("pollSplitParents closes, raises once (durable dedupe), and throttles", asy
   const deps = {
     listRuns: async () => runs,
     issueClosure: async (_r: string, n: number) => states[n] ?? null,
+    reopenedAt: async () => 0,
+    prMergedAt: async () => 1,
+    stillCurrent: () => true,
     closeIssue: async (_r: string, n: number) => {
       closed.push(n);
       states[n] = done;
@@ -82,6 +85,7 @@ test("listMergedSplitRuns reads harvested merged runs and their follow-ups (PR r
     "CREATE TABLE feature_runs (feature_key TEXT, repo TEXT, issue_number INTEGER, pr_key TEXT, status TEXT);" +
       "CREATE TABLE followup_harvests (pr_key TEXT, skipped INTEGER);" +
       "CREATE TABLE followups (pr_key TEXT, issue_ref TEXT, reason TEXT);" +
+      "CREATE TABLE followup_prior_runs (pr_key TEXT, feature_key TEXT);" +
       "INSERT INTO feature_runs VALUES ('o/r#1','o/r',1,'o/r#10','merged'),('o/r#2','o/r',2,'o/r#20','merged'),('o/r#3','o/r',3,'o/r#30','converging'),('o/r#4','o/r',4,'o/r#40','merged');" +
       // o/r#40's harvest was SKIPPED (out of the no-backfill window): never read as "zero follow-ups".
       "INSERT INTO followup_harvests VALUES ('o/r#10',NULL),('o/r#30',NULL),('o/r#40',1);" +
@@ -108,6 +112,9 @@ test("pollSplitParents re-arms an escalation whose SLA expired unanswered, but n
   const deps = {
     listRuns: async () => runs,
     issueClosure: async () => open,
+    reopenedAt: async () => 0,
+    prMergedAt: async () => 1,
+    stillCurrent: () => true,
     closeIssue: async () => {},
     commentIssue: async () => {},
     engine,
@@ -125,4 +132,80 @@ test("pollSplitParents re-arms an escalation whose SLA expired unanswered, but n
   t += 2 * 60 * 60 * 1000; // two windows on: the SLA expired unanswered → re-armed
   await pollSplitParents(deps);
   assertEquals(created, 2);
+});
+
+// Review round 3 (#1765): settlement-evidence classes.
+const settleDeps = (over: Record<string, unknown>) => {
+  const raised: string[] = [];
+  const closed: number[] = [];
+  // biome-ignore lint/suspicious/noExplicitAny: test double for the engine seam
+  const engine: any = { createInstance: async () => ({ processInstanceKey: String(raised.push("x")) }) };
+  return {
+    raised,
+    closed,
+    deps: {
+      listRuns: async () => [run(["o/r#1441"])],
+      issueClosure: async (_r: string, n: number): Promise<IssueClosure> => (n === 969 ? open : done),
+      reopenedAt: async (): Promise<number | null> => 0,
+      prMergedAt: async (): Promise<number | null> => 1_000,
+      stillCurrent: () => true,
+      closeIssue: async (_r: string, n: number) => void closed.push(n),
+      commentIssue: async () => {},
+      engine,
+      store: { has: async () => false, record: async () => {} },
+      slaTimeout: "PT24H",
+      checked: new Map<string, number>(),
+      log: () => {},
+      ...over,
+    },
+  };
+};
+
+test("a parent reopened after the merge is never re-settled with the old evidence (close → reopen)", async () => {
+  const a = settleDeps({ reopenedAt: async () => 2_000 });
+  assertEquals(await pollSplitParents(a.deps), { closed: [], raised: [] });
+  const b = settleDeps({ reopenedAt: async () => 2_000, listRuns: async () => [run([])] });
+  assertEquals(await pollSplitParents(b.deps), { closed: [], raised: [] });
+  // Unreadable reopen history or merge time fails closed.
+  assertEquals((await pollSplitParents(settleDeps({ reopenedAt: async () => null }).deps)).closed, []);
+  assertEquals((await pollSplitParents(settleDeps({ prMergedAt: async () => null }).deps)).closed, []);
+  // A reopen BEFORE the merge does not block.
+  assertEquals((await pollSplitParents(settleDeps({ reopenedAt: async () => 500 }).deps)).closed, ["o/r#969"]);
+});
+
+test("a redispatched run (no longer the same merged incarnation) is neither closed nor escalated", async () => {
+  const a = settleDeps({ stillCurrent: () => false });
+  assertEquals(await pollSplitParents(a.deps), { closed: [], raised: [] });
+  assertEquals(a.closed, []);
+  const b = settleDeps({ stillCurrent: () => false, listRuns: async () => [run([])] });
+  assertEquals(await pollSplitParents(b.deps), { closed: [], raised: [] });
+  assertEquals(b.raised, []);
+});
+
+test("a ref confirmed as a PR at settlement is excluded; the remaining issues decide", () => {
+  const pr: IssueClosure = { state: "pull_request" };
+  assertEquals(decideSplitParent(run(["o/r#5", "o/r#1441"]), open, new Map([["o/r#5", pr], ["o/r#1441", done]])).kind, "close");
+  const d = decideSplitParent(run(["o/r#5"]), open, new Map([["o/r#5", pr]]));
+  assert(d.kind === "escalate" && d.reason === "no-followups");
+});
+
+test("listMergedSplitRuns unions follow-ups across prior PR incarnations; isSplitRunCurrent pins the incarnation", async () => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const raw = new DatabaseSync(":memory:");
+  raw.exec(
+    "CREATE TABLE feature_runs (feature_key TEXT, repo TEXT, issue_number INTEGER, pr_key TEXT, status TEXT);" +
+      "CREATE TABLE followup_harvests (pr_key TEXT, skipped INTEGER);" +
+      "CREATE TABLE followups (pr_key TEXT, issue_ref TEXT, reason TEXT);" +
+      "CREATE TABLE followup_prior_runs (pr_key TEXT, feature_key TEXT);" +
+      "INSERT INTO feature_runs VALUES ('o/r#1','o/r',1,'o/r#20','merged');" +
+      "INSERT INTO followup_harvests VALUES ('o/r#20',NULL);" +
+      "INSERT INTO followup_prior_runs VALUES ('o/r#10','o/r#1');" +
+      "INSERT INTO followups VALUES ('o/r#10','o/r#11',NULL),('o/r#20','o/r#12',NULL),('o/r#20','O/R#11',NULL);",
+  );
+  const db = { all: <T>(sql: string, params: unknown[] = []): T[] => raw.prepare(sql).all(...params.map(String)) as T[] };
+  const [r] = listMergedSplitRuns(db);
+  assertEquals(r?.followUps.map((x) => x.toLowerCase()), ["o/r#11", "o/r#12"]);
+  assert(r !== undefined && isSplitRunCurrent(db, r));
+  raw.exec("UPDATE feature_runs SET status = 'converging', pr_key = NULL");
+  assert(r !== undefined && !isSplitRunCurrent(db, r));
 });
