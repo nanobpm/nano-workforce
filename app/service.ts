@@ -236,7 +236,6 @@ import {
   sweepStrandedGraphLocks,
   wakeLockWaiter,
   withLockFence,
-  withRepoLock,
   withRepoLocksOf,
   withTrackedRunsScanMemo,
 } from "./repoLockStore.ts";
@@ -2561,7 +2560,13 @@ export async function prepareMergeStart(data: DataLayer, engine: EngineClient, p
  *  successor is being created, only to have the rebind then skip the released row. */
 async function commitMergeStart(data: DataLayer, engine: EngineClient, prep: MergeStartPrep) {
   const pr = prep.pr;
-  return withRepoLock(pr.repo, async () => {
+  // Every repo a lock row keyed by the PR or its current owner lives in (issue #1366 review): the
+  // rebind moves rows across repos, so all those mutexes are held (sorted) across the creation.
+  const affectedKeys = async () => {
+    const row = await prs(data).get(pr.prKey);
+    return [pr.prKey, row?.process_key != null ? String(row.process_key) : null];
+  };
+  return withRepoLocksOf(data, pr.repo, affectedKeys, async () => {
   const { processInstanceKey } = await prep.create();
   if (processInstanceKey != null) {
     // A repo lock keyed by the convergence loop's process key would become unresolvable once the key

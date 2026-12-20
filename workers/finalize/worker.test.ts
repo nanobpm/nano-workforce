@@ -12,6 +12,7 @@ import handler from "./worker.ts";
 import { withMergePolicyLock } from "../../app/mergePolicyLock.ts";
 import { MERGE_PROCESS_ID } from "../../app/service.ts";
 import { tryRepoLock, withRepoLock } from "../../app/repoLockStore.ts";
+import { withCancelKeyLock } from "../../app/runTerminal.ts";
 
 function fakeApp() {
   const stores: Record<string, Record<string, unknown>[]> = {
@@ -346,5 +347,65 @@ test("a merge policy enabled after the unlocked pre-read is prepared OUTSIDE the
     assertEquals(lockedDuringPrep.includes(true), false);
     assertEquals(createdProcesses.includes(MERGE_PROCESS_ID), true);
     assertEquals(out, { finalizeStatus: "waiting_deps" });
+  });
+});
+
+test("a cancel of the owner that BEGINS during the merge handoff waits for it to finish (#1366 review)", async () => {
+  await withRetroOff(async () => {
+    const { app, stores, createdProcesses } = fakeApp();
+    stores.pull_requests.push({ pr_key: BASE_VARS.prKey, merge_requested: 1, process_key: "LOOP-1", status: "converging" });
+    let cancelRanAt: { merged: boolean } | undefined;
+    let cancel: Promise<void> = Promise.resolve();
+    const rootResource = new AsyncResource("cancel");
+    const createInstance = app.engine.createInstance;
+    app.engine.createInstance = (req) => {
+      // A cancel request for the old owner arrives while the successor is being created.
+      cancel = rootResource.runInAsyncScope(() =>
+        withCancelKeyLock("LOOP-1", async () => {
+          cancelRanAt = { merged: createdProcesses.includes(MERGE_PROCESS_ID) && stores.pull_requests[0].status === "waiting_deps" };
+        }),
+      );
+      return createInstance(req);
+    };
+    await handler(
+      // biome-ignore lint/plugin: constructing the framework's job envelope for the handler under test
+      { processInstanceKey: "LOOP-1", variables: { ...BASE_VARS, autoMerge: true } } as never,
+      // biome-ignore lint/plugin: test double
+      app as never,
+    );
+    await cancel;
+    // The cancel ran only after the handoff committed — it then sees (and tears down) the successor.
+    assertEquals(cancelRanAt, { merged: true });
+  });
+});
+
+test("a finalize arriving during a cancel the engine later REFUSES still hands off (#1366 review)", async () => {
+  await withRetroOff(async () => {
+    const { app, stores, createdProcesses } = fakeApp();
+    stores.pull_requests.push({ pr_key: BASE_VARS.prKey, merge_requested: 1, process_key: "LOOP-1", status: "converging" });
+    let refuse!: () => void;
+    const gate = new Promise<void>((r) => {
+      refuse = r;
+    });
+    // The cancel door holds the owner's cancel lock with its provisional row written…
+    const cancel = new AsyncResource("cancel").runInAsyncScope(() =>
+      withCancelKeyLock("LOOP-1", async () => {
+        stores.run_cancellations = [{ process_key: "LOOP-1", committed: 0 }];
+        await gate;
+        // …then the engine refuses and the door deletes its provisional row.
+        stores.run_cancellations = [];
+      }),
+    );
+    const out = handler(
+      // biome-ignore lint/plugin: constructing the framework's job envelope for the handler under test
+      { processInstanceKey: "LOOP-1", variables: { ...BASE_VARS, autoMerge: true } } as never,
+      // biome-ignore lint/plugin: test double
+      app as never,
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    refuse();
+    await cancel;
+    assertEquals(await out, { finalizeStatus: "waiting_deps" });
+    assertEquals(createdProcesses.includes(MERGE_PROCESS_ID), true);
   });
 });

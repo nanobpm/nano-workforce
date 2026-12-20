@@ -5,9 +5,9 @@ import type { AppJobHandler } from "@nanobpm/urban";
 import { abandonTokenFromUrl } from "../../app/abandon.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
 import { withMergePolicyLock } from "../../app/mergePolicyLock.ts";
-import { withRepoLock } from "../../app/repoLockStore.ts";
+import { withRepoLocksOf } from "../../app/repoLockStore.ts";
 import { maybeStartRetro } from "../../app/retro.ts";
-import { readRunCancellation } from "../../app/runTerminal.ts";
+import { readRunCancellation, withCancelKeyLock } from "../../app/runTerminal.ts";
 import { AUTO_MERGE, ensurePr, type MergeStartPrep, prepareMergeStart, startMerge } from "../../app/service.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
@@ -109,9 +109,8 @@ const handler: AppJobHandler<In> = async (job, app) => {
     const prRow = await readPolicyRow();
     if ((prRow?.process_key != null ? String(prRow.process_key) : null) !== ownerKey) return STALE;
     // A CANCELLED owner (issue #1366 review): cancellation keeps `process_key`, so ownership alone cannot
-    // see it. The cancel door records its provenance row BEFORE terminating the instance and releases
-    // the run's lock under this same repo mutex afterwards, so a row present here (committed or still
-    // provisional) means the run is being torn down — fail closed: no merge, no bookkeeping.
+    // see it. Under the owner's cancel lock a refused cancel has already removed its provisional row, so
+    // a row present here means the run was torn down — fail closed: no merge, no bookkeeping.
     if (ownerKey != null && (await readRunCancellation(app.data, ownerKey)) !== undefined) return STALE;
     const status = await decide(prRow);
     if (status === NEEDS_PREP) return status;
@@ -155,7 +154,16 @@ const handler: AppJobHandler<In> = async (job, app) => {
   };
   // Lock ORDER (issue #1366): the repo mutex BEFORE the owner's policy lock — the order `submitPr`'s
   // adoption takes them in — so a concurrent adoption and finalization can never deadlock.
-  const lockedHandoff = () => withRepoLock(repo, () => (ownerKey != null ? withMergePolicyLock(ownerKey, handoff) : handoff()));
+  // The repo set is EVERY repo a lock row keyed by the PR or its owner lives in (issue #1366 review):
+  // the merge handoff rebinds all of them, so each mutex is held (sorted) from before the instance
+  // creation. The whole handoff also runs under the owner's per-run CANCEL lock, outermost (the cancel
+  // door takes it before any repo mutex): a cancel can neither begin mid-handoff (terminating the old
+  // owner but leaving the new merge loop running) nor be observed half-way (a provisional row whose
+  // cancel the engine later refuses) — under the lock a cancellation row is settled.
+  const affectedKeys = async () => [prKey, ownerKey];
+  const repoLocked = () =>
+    withRepoLocksOf(app.data, repo, affectedKeys, () => (ownerKey != null ? withMergePolicyLock(ownerKey, handoff) : handoff()));
+  const lockedHandoff = () => (ownerKey != null ? withCancelKeyLock(ownerKey, repoLocked) : repoLocked());
   let status = await lockedHandoff();
   // Bounded: one unlocked preparation, then one re-check. A policy that flips again between them
   // leaves the PR `converged` (a human/operator can start the merge) rather than preparing under lock.
