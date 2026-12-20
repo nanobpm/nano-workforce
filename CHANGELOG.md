@@ -1,3 +1,15 @@
+## [0.317.0](https://github.com/nanobpm/nano-workforce/compare/v0.316.0...v0.317.0) (2026-12-20)
+
+### Features
+
+* **convergence:** route routine unresolved review threads to bounded remediation ([#1742](https://github.com/nanobpm/nano-workforce/issues/1742)) ([98cef71](https://github.com/nanobpm/nano-workforce/commit/98cef71e387a4902b7fb03c284eb969cbbe33306)), closes [#1701](https://github.com/nanobpm/nano-workforce/issues/1701)
+
+### Bug Fixes
+
+* **merge-loop:** skip the dependency wait when no dependency is pending ([#1745](https://github.com/nanobpm/nano-workforce/issues/1745)) ([f07b8bc](https://github.com/nanobpm/nano-workforce/commit/f07b8bc4573ce7c63824bca3d35bed6ce90bc7d2)), closes [#1367](https://github.com/nanobpm/nano-workforce/issues/1367)
+* **readiness:** proceed automatically when the gate goes green while escalated ([#1740](https://github.com/nanobpm/nano-workforce/issues/1740)) ([df5c967](https://github.com/nanobpm/nano-workforce/commit/df5c967821f31cfbbf7d4f29a60d0d50086b28e9)), closes [#1431](https://github.com/nanobpm/nano-workforce/issues/1431)
+* **release:** canonicalise deferred follow-up filed_at to one clock source ([#1747](https://github.com/nanobpm/nano-workforce/issues/1747)) ([e5149a9](https://github.com/nanobpm/nano-workforce/commit/e5149a929fb694d205432bf31490d114e3177583)), closes [#1408](https://github.com/nanobpm/nano-workforce/issues/1408)
+
 ## [0.316.0](https://github.com/nanobpm/nano-workforce/compare/v0.315.0...v0.316.0) (2026-12-20)
 
 ### Features
