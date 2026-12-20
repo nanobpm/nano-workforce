@@ -612,7 +612,7 @@ test("fetchFullVariableValue sends the engine auth provider's credential (and no
 });
 
 test("fullVariableReader re-reads a clipped variable from the poll's explicit engine address and auth", async () => {
-  const { fullVariableReader } = await import("./service.ts");
+  const { fullVariableReader } = await import("./escalationPasses.ts");
   const { staticEngineAuth } = await import("./engineAuth.ts");
   const seen: { url: string; auth: string | null }[] = [];
   const fetchImpl: typeof fetch = async (url, init) => {

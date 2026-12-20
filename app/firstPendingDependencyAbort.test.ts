@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { readdirSync } from "node:fs";
 import { assertEquals } from "#test-assert";
 import { memDataFor } from "../test/worldDb.ts";
-import { firstPendingDependency } from "./service.ts";
+import { firstPendingDependency } from "./overlapOrdering.ts";
 
 const MIGRATIONS = readdirSync(new URL("../db/migrations/", import.meta.url)).filter((f) => f.endsWith(".sql")).sort();
 
@@ -50,7 +50,7 @@ test("#1246 firstPendingDependency: an uncancelled check still retires a moot ov
 
 test("#1246 review: once cancelled, the readers behind firstPendingDependency start no further probe", async () => {
   const { isOverlapEdgeMoot } = await import("./prOverlap.ts");
-  const { queuedFollowerBarrier } = await import("./service.ts");
+  const { queuedFollowerBarrier } = await import("./overlapOrdering.ts");
   const { data, db } = await seedMootEdge();
   const ctl = new AbortController();
   ctl.abort();

@@ -17,7 +17,7 @@ import {
 import { serialTx } from "./serialTx.ts";
 import { closerLookAssessorEnabled, loadMergeProtocolChecked, loadMergeProtocolOutcome } from "./mergeProtocol.ts";
 import { nextOverlapRev, type OverlapIo, overlapBodyRev, readOverlapProjectionRev, recordOverlaps, stampOverlapProjection, refreshOverlapBodies, renderOverlapSection, resolveReversedOverlapEdges } from "./prOverlap.ts";
-import { fireDepsTimeout, resolveReversedOverlapDependencies } from "./service.ts";
+import { fireDepsTimeout, resolveReversedOverlapDependencies } from "./overlapOrdering.ts";
 import { autoAcceptWithPolicy, closerLookAssessorEnabledFor, ownsRunLive, unreadableFlags } from "../workers/converge-gate/worker.ts";
 
 const APP_ROOT = resolve(import.meta.dirname, "..");
@@ -149,11 +149,11 @@ test("#1139 every run entry point admits through the ONE policy resolver", () =>
     ["operations/startConvergenceLoop.ts", /admitWithAutoAcceptPolicy(Held)?\(/],
     ["app/mcpStart.ts", /admitWithAutoAcceptPolicy(Held)?\([\s\S]*startFeature\(/],
     ["app/mcpStart.ts", /admitWithAutoAcceptPolicy(Held)?\([\s\S]*submitPr\(/],
-    ["app/service.ts", /admitWithAutoAcceptPolicyHeld\(/],
+    ["app/unmanagedPrPass.ts", /admitWithAutoAcceptPolicyHeld\(/],
     ["app/autoAccept.ts", /admitWithAutoAcceptPolicy(Held)?\([\s\S]*startFeature\(data, engine, parsed, base, converge/],
   ];
   for (const [file, re] of doors) assert(re.test(readFileSync(join(APP_ROOT, file), "utf8")), `${file} must admit via the policy resolver`);
-  for (const file of ["operations/startFeature.ts", "operations/startConvergenceLoop.ts", "app/mcpStart.ts", "app/service.ts"]) {
+  for (const file of ["operations/startFeature.ts", "operations/startConvergenceLoop.ts", "app/mcpStart.ts", "app/unmanagedPrPass.ts", "app/prSubmit.ts"]) {
     const src = readFileSync(join(APP_ROOT, file), "utf8");
     assert(!/\bsetAutoAcceptPolicy\(|\bclearAutoAcceptPolicy\(/.test(src), `${file} must not write the policy outside the resolver`);
   }

@@ -14,7 +14,7 @@ import type { DataLayer } from "@nanobpm/urban";
 import { bootPreMigrated } from "#test-boot";
 import { EPIC_PHASE } from "./epicPhase.ts";
 import { plans, planTasks } from "./plan.ts";
-import { pollEpicPhase } from "./service.ts";
+import { pollEpicPhase } from "./deliveryPasses.ts";
 
 const APP_ROOT = resolve(import.meta.dirname, "..");
 

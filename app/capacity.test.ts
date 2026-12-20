@@ -182,13 +182,13 @@ test("capacitySummary: 24h tiles from raw samples, 7d from the hourly rollup", (
 });
 
 test("sampleCapacity (poller pass) records the sweep's jobs and is change-only across passes", async () => {
-  const { sampleCapacity } = await import("./service.ts");
+  const { sampleCapacity } = await import("./activationPasses.ts");
   const db = memDb();
   // The pass also records the pipeline sample (migration 240 + the PR tracking view) and prunes the
   // activation ledger (migration 119); without them
   // the swallowed "no such table" error would let this test pass without exercising it.
   db.exec(readFileSync(fileURLToPath(new URL("../db/migrations/119_agent_job_activations.sql", import.meta.url)), "utf8"));
-  db.exec(readFileSync(fileURLToPath(new URL("../db/migrations/253_pipeline_samples.sql", import.meta.url)), "utf8"));
+  db.exec(readFileSync(fileURLToPath(new URL("../db/migrations/254_pipeline_samples.sql", import.meta.url)), "utf8"));
   db.exec(
     `CREATE VIEW "${trackingTargetFor("pull_requests").view}" AS SELECT 'converging' AS status, 'converging' AS derived_status, NULL AS incident_key, NULL AS process_key, NULL AS termination_reason, NULL AS termination_process_key, NULL AS merged_at, NULL AS acknowledged_at`,
   );

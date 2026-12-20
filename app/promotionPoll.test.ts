@@ -11,7 +11,7 @@ import { assert, assertEquals } from "#test-assert";
 import { memOpenWithDepsTx } from "#test-open-tx";
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { resetDefaultBranchCache } from "./github.ts";
-import { pollPromotion } from "./service.ts";
+import { pollPromotion } from "./gatePasses.ts";
 
 // In-memory record gateway (all/get/find/insert/update/delete), mirroring app/delivery.test.ts but
 // with `delete` (submitPr's `registerDependencies` clears the PR's dep set on submit).

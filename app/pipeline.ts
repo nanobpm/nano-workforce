@@ -3,7 +3,7 @@ import type { SqliteDb } from "@nanobpm/agentic/presence";
 import type { CapacityRange, CapacityState } from "./capacity.ts";
 import { MERGE_STAGE_STATUSES, TERMINAL_STATUSES } from "./deliveryStatuses.ts";
 import { trackingTargetFor } from "./instanceTracking.ts";
-import { isOrphanedPr } from "./service.ts";
+import { isOrphanedPr } from "./prProjection.ts";
 
 const MINUTE = 60_000;
 const DAYS = { "24h": 1, "7d": 7, "30d": 30, "90d": 90 };

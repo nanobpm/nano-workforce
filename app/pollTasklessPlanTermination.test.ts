@@ -16,7 +16,7 @@ import { assertEquals } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
 import { bootPreMigrated } from "#test-boot";
 import { plans } from "./plan.ts";
-import { pollTasklessPlanTermination } from "./service.ts";
+import { pollTasklessPlanTermination } from "./deliveryPasses.ts";
 import { withTrackingViews } from "../test/trackingViews.ts";
 
 const APP_ROOT = resolve(import.meta.dirname, "..");

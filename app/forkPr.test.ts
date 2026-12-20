@@ -142,8 +142,9 @@ test("a fork PR whose runs were approved this pass is not routed to fix-ci on a 
 
 test("pollMerges holds a fork-CI-approved PR before any fix-ci routing (#1606)", async () => {
   const { readFileSync } = await import("node:fs");
+  const stage = readFileSync(new URL("./mergeStage.ts", import.meta.url), "utf8");
   const src = readFileSync(new URL("./service.ts", import.meta.url), "utf8");
-  const body = src.slice(src.indexOf("export async function pollMerges("));
+  const body = stage.slice(stage.indexOf("export async function pollMerges("));
   const hold = body.indexOf("holdForForkCiApproval(verdict");
   assert.ok(hold > 0 && hold < body.indexOf("Carried for the senior:fix-ci branch"), "hold precedes the merge-ready publish");
   assert.match(src, /pollMerges\(data, engine, token, engineRest, \{ forkCiApproved: forkCiApprovedKeys\(forkApproved\) \}\)/);

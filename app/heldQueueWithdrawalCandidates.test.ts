@@ -7,7 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
-import { HELD_WITHDRAWAL_TERMINAL_WINDOW_MS, heldQueueWithdrawalCandidates } from "./service.ts";
+import { HELD_WITHDRAWAL_TERMINAL_WINDOW_MS, heldQueueWithdrawalCandidates } from "./mergeStage.ts";
 
 const NOW = Date.parse("2026-12-17T00:00:00Z");
 const RECENT = new Date(NOW - 60_000).toISOString();
