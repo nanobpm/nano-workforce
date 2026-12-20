@@ -225,6 +225,13 @@ export const ENV_CONTRACTS = {
     semantics:
       "Compute-usage collection switch (issue #1555): collection of foreground Bash resource usage from Agent Instance History into the `compute_command_usage` projection runs BY DEFAULT every minute, independent of the friction sweep. Set to `off` (or `false`/`0`) to disable it.",
   },
+  NANO_COMPUTE_GUIDANCE: {
+    category: "env",
+    name: "NANO_COMPUTE_GUIDANCE",
+    owner: "app/computeActivationGuidance.ts",
+    semantics:
+      "Opt-in activation-guidance experiment (issue #1562): OFF by default. `on` (or `true`/`1`) appends a bounded, measured-cost advisory to treatment-cohort delivery agent prompts (cohort is stable per run key) and records exposures in `compute_guidance_exposures`. Never changes required checks, tools or command limits; fails open when unavailable or stale.",
+  },
   NANO_FRICTION_REPO: {
     category: "env",
     name: "NANO_FRICTION_REPO",

@@ -15,6 +15,7 @@ import { createHash } from "node:crypto";
 import type { AppApi } from "@nanobpm/urban";
 import type { DeliveryGraph } from "../nano-generated/api-io.d.ts";
 import { resolveAutoResolveEscalations } from "./autoResolveEscalations.ts";
+import { activationGuidanceSource, type GuidanceExposure, recordGuidanceExposures } from "./computeActivationGuidance.ts";
 import { canonicalJson, validateDeliveryGraph } from "./deliveryGraph.ts";
 import { compileDeliveryGraphSemantic, DELIVERY_GRAPH_PROCESS_ID, digestInvisibleRawValues, graphCarriesRedactedSecrets } from "./deliveryGraphCompiler.ts";
 import {
@@ -462,6 +463,16 @@ export async function dispatchDeliveryGraphRun(
 
   // Launch — deploy + start the compiled definition.
   let launched: Awaited<ReturnType<typeof runDeliveryGraph>>;
+  // Opt-in activation guidance (issue #1562): null while `NANO_COMPUTE_GUIDANCE` is off (the default),
+  // which leaves every prompt unchanged and records nothing. Any failure fails open.
+  const guidanceExposures: GuidanceExposure[] = [];
+  let guidanceSource: ReturnType<typeof activationGuidanceSource> = null;
+  try {
+    guidanceSource = activationGuidanceSource(app.data.source().db, runKey, Date.now());
+  } catch {
+    guidanceSource = null;
+  }
+  const source = guidanceSource;
   try {
     // Thread the operator-supplied run-level timeouts (#505) so a submission override reaches every
     // node's seeded `nodeInputs` (absent → the runner's PT1H/PT30M/P1D defaults).
@@ -485,6 +496,15 @@ export async function dispatchDeliveryGraphRun(
       // escalation inherits it (and the delivery-connector propagates it to any enrolled PR).
       autoResolveEscalations: autoResolve.value,
       autoResolveEscalationsSource: autoResolve.source,
+      ...(source
+        ? {
+            activationGuidance: (nodeId: string, repo: string | null) => {
+              const e = source(nodeId, repo);
+              guidanceExposures.push(e);
+              return e;
+            },
+          }
+        : {}),
     });
   } catch (err) {
     await markClaimFailed();
@@ -498,6 +518,13 @@ export async function dispatchDeliveryGraphRun(
   }
 
   launchSucceeded = true;
+  if (guidanceExposures.length > 0) {
+    try {
+      recordGuidanceExposures(app.data.source().db, runKey, guidanceExposures, Date.now());
+    } catch {
+      app.log.warn("compute guidance exposure record failed", { runKey });
+    }
+  }
   // Stamp the started instance key onto the claimed row.
   {
     const running = buildDeliveryGraphRunRow({
