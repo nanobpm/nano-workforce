@@ -49,7 +49,7 @@ const PR_KEY = `${REPO}#${NUMBER}`;
 // clear statements run with SQLite's own atomicity (#1593 review) rather than a JS imitation of it.
 function waitsDb() {
   const db = new DatabaseSync(":memory:");
-  db.exec(readFileSync(new URL("../db/migrations/253_readiness_waits.sql", import.meta.url), "utf8"));
+  db.exec(readFileSync(new URL("../db/migrations/255_readiness_waits.sql", import.meta.url), "utf8"));
   // The closer-look table (#1176) the poller's ASSESSMENT branch reads through `data.source()`, built
   // from the shipped migrations so the keyed assessment release is exercised too (#1593 review).
   db.exec(readFileSync(new URL("../db/migrations/160_closer_look_rounds.sql", import.meta.url), "utf8"));
