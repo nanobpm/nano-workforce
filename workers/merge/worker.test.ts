@@ -1761,9 +1761,83 @@ test("pr.merge #1140: a stalled late draft read times out as a hold and never me
       readDraftHold: async () => false,
       readIsDraft: () => new Promise<boolean | null>(() => {}),
       holdReadBudgetMs: 10,
+      draftReadRetry: { sleep: async () => {}, baseDelayMs: 0, maxDelayMs: 0, totalBudgetMs: 100 },
     });
     const out = (await handler({ variables: { prKey: "acme/widgets#9", repo: "acme/widgets", prNumber: 9 } } as any, app)) as Record<string, unknown>;
     assertEquals(out.mergeStatus, "blocked");
+    assertEquals(calls.some((c) => /\/merge$/.test(c.url) && c.method === "PUT"), false);
+  });
+});
+
+// Issue #1743: an unreadable draft state is transient — retry before escalating, and never call it a hold.
+test("pr.merge #1743: a transient draft re-read failure followed by success lands without escalation", async () => {
+  await withGithub(holdRoutes(false), async (calls) => {
+    const { app, stores } = fakeApp();
+    stores.pull_requests.push({ pr_key: "acme/widgets#9", repo: "acme/widgets", number: 9, merge_requested: 1 });
+    let reads = 0;
+    const handler = makeHandler({
+      readReview: async () => ({ body: "lgtm", commitId: "reviewedhead" }),
+      readHeadSha: async () => "reviewedhead",
+      readDraftHold: async () => false,
+      readIsDraft: async () => {
+        reads++;
+        if (reads === 1) throw new Error("socket hang up");
+        return false;
+      },
+      draftReadRetry: { sleep: async () => {} },
+    });
+    const out = (await handler({ variables: { prKey: "acme/widgets#9", repo: "acme/widgets", prNumber: 9 } } as any, app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus === "blocked", false, JSON.stringify(out));
+    assertEquals(reads >= 2, true);
+    assertEquals(calls.some((c) => /\/merge$/.test(c.url) && c.method === "PUT"), true);
+  });
+});
+
+test("pr.merge #1743: a persistent draft re-read failure escalates once as a read failure with the cause", async () => {
+  await withGithub(holdRoutes(false), async (calls) => {
+    const { app, stores } = fakeApp();
+    stores.pull_requests.push({ pr_key: "acme/widgets#9", repo: "acme/widgets", number: 9, merge_requested: 1 });
+    let reads = 0;
+    const handler = makeHandler({
+      readReview: async () => ({ body: "lgtm", commitId: "reviewedhead" }),
+      readHeadSha: async () => "reviewedhead",
+      readDraftHold: async () => false,
+      readIsDraft: async () => {
+        reads++;
+        throw new Error("HTTP 502 bad gateway");
+      },
+      draftReadRetry: { sleep: async () => {}, maxAttempts: 3 },
+    });
+    const out = (await handler({ variables: { prKey: "acme/widgets#9", repo: "acme/widgets", prNumber: 9 } } as any, app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "blocked");
+    assertEquals(reads, 3);
+    const q = String(out.question);
+    assertEquals(q.includes("read failure"), true, q);
+    assertEquals(q.includes("HTTP 502 bad gateway"), true, q);
+    assertEquals(q.includes("operator hold:"), false, q);
+    assertEquals(calls.some((c) => /\/merge$/.test(c.url) && c.method === "PUT"), false);
+  });
+});
+
+test("pr.merge #1743: a real draft hold still escalates immediately without retrying", async () => {
+  await withGithub(holdRoutes(false), async (calls) => {
+    const { app, stores } = fakeApp();
+    stores.pull_requests.push({ pr_key: "acme/widgets#9", repo: "acme/widgets", number: 9, merge_requested: 1 });
+    let reads = 0;
+    const handler = makeHandler({
+      readReview: async () => ({ body: "lgtm", commitId: "reviewedhead" }),
+      readHeadSha: async () => "reviewedhead",
+      readDraftHold: async () => true,
+      readIsDraft: async () => {
+        reads++;
+        return true;
+      },
+      draftReadRetry: { sleep: async () => {} },
+    });
+    const out = (await handler({ variables: { prKey: "acme/widgets#9", repo: "acme/widgets", prNumber: 9 } } as any, app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "blocked");
+    assertEquals(reads, 1);
+    assertEquals(String(out.question).includes("operator hold"), true);
     assertEquals(calls.some((c) => /\/merge$/.test(c.url) && c.method === "PUT"), false);
   });
 });
