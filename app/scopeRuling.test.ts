@@ -23,7 +23,7 @@ test("canonical question carries PR, issue, remainder, evidence and the material
   const text = q();
   assertEquals(text.startsWith("Scope integrity: may this close #12?"), true);
   for (const s of ["https://github.com/o/r/pull/5", "Affected issue: o/r#12", "nwf scope", "Docs page for scope"]) assertEquals(text.includes(s), true, s);
-  assertEquals(parseScopeRulingMarker(text), { issue: 12, material: scopeMaterialFingerprint(base) });
+  assertEquals(parseScopeRulingMarker(text), { issue: 12, material: scopeMaterialFingerprint({ ...base, repo: "o/r" }) });
 });
 
 test("repeated agent requests with reworded leads/remainder map to ONE ruling key", () => {
@@ -126,4 +126,35 @@ test("short numeric quantities are material", () => {
   const b = { issue: 4, remainder: "9 harnesses are undelivered", evidence: [] };
   assertEquals(scopeMaterialFingerprint(a) === scopeMaterialFingerprint(b), false);
   assertEquals(scopeMaterialFingerprint({ ...a, evidence: ["Harnesses"] }) === scopeMaterialFingerprint({ ...b, evidence: ["Harnesses"] }), false);
+});
+
+test("cross-repo affected issue is named and keyed apart from a same-numbered local issue", () => {
+  const cross = parseScopeRulingRequest({ scopeRulingIssue: 12, scopeRulingRemainder: base.remainder, scopeRulingEvidence: base.evidence.join("\n"), scopeRulingRepo: "X/Y" });
+  assertEquals(cross?.repo, "x/y");
+  if (!cross) throw new Error("parse");
+  const text = q(cross);
+  assertEquals(text.includes("Affected issue: x/y#12"), true);
+  assertEquals(adjudicationFingerprint(text) === adjudicationFingerprint(q()), false);
+  assertEquals(adjudicationFingerprint(q({ ...base, repo: "o/r" })), adjudicationFingerprint(q()), "explicit own repo == implicit");
+  assertEquals(parseScopeRulingRequest({ scopeRulingIssue: 12, scopeRulingRemainder: "x", scopeRulingRepo: "not a repo" }), undefined);
+});
+
+test("short deliverable identifiers stay material (UI vs DB)", () => {
+  const ui = { issue: 12, remainder: "UI implementation deferred", evidence: [] };
+  const db = { issue: 12, remainder: "DB implementation deferred", evidence: [] };
+  assertEquals(scopeMaterialFingerprint(ui) === scopeMaterialFingerprint(db), false);
+  assertEquals(scopeMaterialFingerprint({ ...ui, evidence: ["x"] }) === scopeMaterialFingerprint({ ...db, evidence: ["x"] }), false);
+});
+
+test("a negation swap between deliverables reopens the ruling", () => {
+  const a = { issue: 12, remainder: "CLI is deferred; database migration is not deferred", evidence: [] };
+  const b = { issue: 12, remainder: "CLI is not deferred; database migration is deferred", evidence: [] };
+  assertEquals(scopeMaterialFingerprint(a) === scopeMaterialFingerprint(b), false);
+});
+
+test("grammatical and synonymous deferral rewording keeps one key", () => {
+  const k = (remainder: string) => scopeMaterialFingerprint({ issue: 12, remainder, evidence: ["CLI command"] });
+  assertEquals(k("CLI command has been deferred"), k("CLI command deferred"));
+  assertEquals(k("CLI command postponed"), k("CLI command deferred"));
+  assertEquals(k("Database migration deferred") === k("CLI command deferred"), false);
 });

@@ -55,7 +55,7 @@ export const AGENT_VERDICT_ELEMENT = "persist-escalation";
 export const SCOPE_GATE_ELEMENT = "persist-escalation-scope";
 
 /** Clears the typed scope-ruling request on every return, so a later escalation never inherits it. */
-const CLEAR_SCOPE_REQUEST = { scopeRulingIssue: null, scopeRulingRemainder: null, scopeRulingEvidence: null };
+const CLEAR_SCOPE_REQUEST = { scopeRulingIssue: null, scopeRulingRemainder: null, scopeRulingEvidence: null, scopeRulingRepo: null };
 
 /**
  * Issue #1704: route a TYPED closing-scope ruling request through the canonical scope-integrity gate.

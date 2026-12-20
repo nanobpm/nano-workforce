@@ -23,13 +23,18 @@ import { SCOPE_ESCALATION_PREFIX } from "./scopeDecision.ts";
 
 /** A typed closing-scope ruling request. */
 export interface ScopeRulingRequest {
-  /** The affected (closing-keyword) issue number, in the PR's repository. */
+  /** The affected (closing-keyword) issue number. */
   issue: number;
+  /** The affected issue's repository (`owner/name`) when it is not the PR's own; resolved to the PR's
+   *  repository by the router, so the fingerprint always names a fully-qualified issue. */
+  repo?: string;
   /** The undelivered remainder, in prose. */
   remainder: string;
   /** Material scope evidence items (acceptance criteria / deliverables left undelivered). */
   evidence: string[];
 }
+
+const REPO_RE = /^[\w.-]+\/[\w.-]+$/u;
 
 function own(vars: object, key: string): unknown {
   return Object.getOwnPropertyDescriptor(vars, key)?.value;
@@ -56,45 +61,62 @@ export function parseScopeRulingRequest(vars: object): ScopeRulingRequest | unde
   const rawRemainder = own(vars, "scopeRulingRemainder");
   const remainder = typeof rawRemainder === "string" ? rawRemainder.trim() : "";
   if (issue === undefined || remainder === "") return undefined;
-  return { issue, remainder, evidence: splitEvidence(own(vars, "scopeRulingEvidence")) };
+  const rawRepo = own(vars, "scopeRulingRepo");
+  const repo = typeof rawRepo === "string" && rawRepo.trim() !== "" ? rawRepo.trim() : undefined;
+  // A malformed repo is not silently dropped onto the PR's repo (that would name the wrong issue).
+  if (repo !== undefined && !REPO_RE.test(repo)) return undefined;
+  return { issue, remainder, evidence: splitEvidence(own(vars, "scopeRulingEvidence")), ...(repo ? { repo: repo.toLowerCase() } : {}) };
 }
 
-const STOP = new Set(["the", "and", "for", "with", "that", "this", "from", "into", "not", "are", "was", "will", "still", "only", "also", "remaining", "remainder", "deferred", "undelivered", "missing", "part", "half"]);
+// Words that carry no material scope: articles, auxiliaries, and the status verbs a deferral is phrased
+// with ("deferred", "postponed", "has been deferred", "left for later"). Dropping them makes grammatical and
+// synonymous rewording of the SAME remainder stable. Negation is NOT dropped — it is canonicalised to
+// `not` and kept in its clause, so "CLI is not deferred; migration is deferred" never collides with the
+// swapped scope.
+const FILLER = new Set(["a", "an", "the", "is", "are", "was", "were", "be", "been", "being", "has", "have", "had", "will", "would", "should", "still", "currently", "now", "yet", "also", "only", "deferred", "defer", "defers", "deferring", "postponed", "postpone", "punted", "delayed", "undelivered", "missing", "remaining", "remainder", "outstanding", "pending", "later", "left", "for", "until", "follow-up", "followup"]);
+const NEGATION = new Set(["not", "no", "never", "isnt", "arent", "wasnt", "werent", "wont", "isn't", "aren't", "wasn't", "weren't", "won't", "n't"]);
 
-function normItem(s: string): string {
-  return s
-    .normalize("NFC")
-    .toLowerCase()
-    .replace(/^\s*[-*•]\s+/u, "")
-    .replace(/[`*_"'“”‘’]/gu, "")
-    .replace(/[.,;:!?)\]]+$/u, "")
-    .replace(/\s+/gu, " ")
-    .trim();
+function normText(s: string): string {
+  return s.normalize("NFKC").toLowerCase().replace(/[`*_"“”]/gu, "").replace(/[‘’]/gu, "'");
 }
 
-/** The MATERIAL scope items of a request: the normalised evidence items when given (the material
- *  contract) plus the distinct content words of the remainder (numeric tokens at any length). Issue/PR refs and code spans in the
- *  remainder are always included. Sorted and de-duplicated, so reordering, punctuation, casing, and
- *  bullet style never change it — only adding/removing/changing a material item does. */
+/** One clause as an ORDERED token sequence: filler dropped, negation canonicalised, every other token
+ *  (short identifiers like `ui`/`db` and numbers included) kept in order. */
+function clauseKey(clause: string): string {
+  const out: string[] = [];
+  for (const raw of clause.split(/[^\p{L}\p{N}/#._'-]+/u)) {
+    const t = raw.replace(/^[._'-]+|[._'-]+$/gu, "");
+    if (t === "" || FILLER.has(t)) continue;
+    out.push(NEGATION.has(t) ? "not" : t);
+  }
+  return out.join(" ");
+}
+
+/** Clauses of a text: split on sentence/list punctuation and on `and`/`while`, so reordering clauses is
+ *  wording-only, but each clause keeps its own (ordered) items and negation. */
+function clauses(text: string): string[] {
+  return normText(text)
+    .split(/[;:,.!?()[\]\n—–]+(?:\s|$)|[;:()[\]\n—–]|\s(?:and|while|but|plus|as well as)\s/u)
+    .map(clauseKey)
+    .filter((c) => c !== "" && c !== "not");
+}
+
+/** The MATERIAL scope items of a request: the normalised evidence items plus the remainder's clauses,
+ *  each an ordered token sequence (filler words dropped, negation kept with its clause). Sorted and
+ *  de-duplicated, so clause order, punctuation, casing, bullet style and deferral phrasing never change
+ *  it — but a changed, added, removed, or negation-swapped deliverable does. */
 export function materialItems(req: ScopeRulingRequest): string[] {
   const items = new Set<string>();
-  for (const m of req.remainder.matchAll(/(?:[\w.-]+\/[\w.-]+)?#\d+|`[^`]+`/gu)) items.add(normItem(m[0]));
-  // Evidence items AND the remainder's content words are both material: evidence alone would let an
-  // added remainder deliverable ("… and database migration deferred") keep the old key and replay a
-  // stale ruling. Numeric tokens are kept at any length ("2" vs "9 harnesses" must differ).
-  for (const e of req.evidence.map(normItem)) if (e !== "") items.add(e);
-  for (const w of normItem(req.remainder).split(/[^\p{L}\p{N}/#._-]+/u)) {
-    const t = w.replace(/^[._-]+|[._-]+$/gu, "");
-    if (t === "" || STOP.has(t)) continue;
-    if (t.length >= 3 || /\p{N}/u.test(t)) items.add(t);
-  }
+  for (const e of req.evidence) for (const c of clauses(e.replace(/^\s*[-*•]\s+/u, ""))) items.add(`e:${c}`);
+  for (const c of clauses(req.remainder)) items.add(`r:${c}`);
   return [...items].sort();
 }
 
-/** Material fingerprint of a request: issue + material items. Wording-only edits keep it stable. */
+/** Material fingerprint of a request: affected issue (repo-qualified) + material items. */
 export function scopeMaterialFingerprint(req: ScopeRulingRequest): string {
+  const issue = req.repo ? `${req.repo.toLowerCase()}#${req.issue}` : `${req.issue}`;
   return createHash("sha256")
-    .update(`issue:${req.issue}\n${materialItems(req).join("\n")}`, "utf8")
+    .update(`issue:${issue}\n${materialItems(req).join("\n")}`, "utf8")
     .digest("hex")
     .slice(0, 32);
 }
@@ -132,17 +154,19 @@ export function scopeAdjudicationFingerprint(question: string | null | undefined
  *  agent's/classifier's own sentence (untrusted: any marker in it is stripped, and a leading prefix is
  *  not doubled). */
 export function scopeRulingQuestion(input: { repo: string; prNumber: number | undefined; prUrl?: string | null; lead?: string | null; req: ScopeRulingRequest }): string {
-  const { req } = input;
+  // Always fingerprint a fully-qualified issue: a local #12 and a cross-repo x/y#12 never share a key.
+  const req: ScopeRulingRequest = { ...input.req, repo: (input.req.repo ?? input.repo).toLowerCase() };
+  const issueRef = `${req.repo}#${req.issue}`;
   let lead = stripScopeRulingMarkers(input.lead ?? "");
   if (lead.startsWith(SCOPE_ESCALATION_PREFIX)) lead = lead.slice(SCOPE_ESCALATION_PREFIX.length).trim();
-  if (lead === "") lead = `may this PR close ${input.repo}#${req.issue} while the remainder below is undelivered?`;
+  if (lead === "") lead = `may this PR close ${issueRef} while the remainder below is undelivered?`;
   const pr = input.prUrl?.trim() || (input.prNumber !== undefined ? `${input.repo}#${input.prNumber}` : input.repo);
   const evidence = req.evidence.length > 0 ? req.evidence.map((e) => `  - ${stripScopeRulingMarkers(e)}`) : ["  - (none listed)"];
   return [
     `${SCOPE_ESCALATION_PREFIX}${lead}`,
     "",
     `- PR: ${pr}`,
-    `- Affected issue: ${input.repo}#${req.issue}`,
+    `- Affected issue: ${issueRef}`,
     `- Undelivered remainder: ${stripScopeRulingMarkers(req.remainder)}`,
     "- Material scope evidence:",
     ...evidence,

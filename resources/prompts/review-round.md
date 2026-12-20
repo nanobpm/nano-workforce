@@ -363,7 +363,8 @@ question recurs every round. Return `needs_input` with the typed request instead
 
 | var | meaning |
 |-----|---------|
-| `scopeRulingIssue` | the affected issue number (integer, this repo) |
+| `scopeRulingIssue` | the affected issue number (integer) |
+| `scopeRulingRepo` | the affected issue's `owner/name`, only when it is NOT this PR's repository |
 | `scopeRulingRemainder` | the undelivered remainder, in one or two sentences |
 | `scopeRulingEvidence` | the material scope items (unmet acceptance criteria / deliverables), one per line |
 

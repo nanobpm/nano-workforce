@@ -190,7 +190,8 @@ the worker fence says held), and do not bother writing a result.
 
 6. **Name the material scope when you escalate (issue #1704).** When you block or
    are unsure, also return the typed request — `scopeRulingIssue` (the affected issue
-   number), `scopeRulingRemainder` (the undelivered remainder), and
+   number; plus `scopeRulingRepo` as `owner/name` when the issue is in another
+   repository), `scopeRulingRemainder` (the undelivered remainder), and
    `scopeRulingEvidence` (the unmet acceptance criteria, one per line). The operator's
    ruling is then keyed by that material scope, not by your wording, so it is reused
    on later rounds that raise the same remainder and reopened only when the remainder,
