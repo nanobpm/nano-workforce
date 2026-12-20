@@ -114,3 +114,16 @@ test("steward context lists only live operator rulings and flags the matching on
   const other: any = await withScopeRuling(data as any, { subject_type: "pr", subject_key: "o/r#5", question: "Which retry cap?" } as any);
   assertEquals(other.scopeRuling, undefined);
 });
+
+test("with evidence, a remainder-only material change still reopens the ruling", () => {
+  const a = { issue: 4, remainder: "CLI command deferred", evidence: ["CLI command"] };
+  const b = { issue: 4, remainder: "CLI command and database migration deferred", evidence: ["CLI command"] };
+  assertEquals(scopeMaterialFingerprint(a) === scopeMaterialFingerprint(b), false);
+});
+
+test("short numeric quantities are material", () => {
+  const a = { issue: 4, remainder: "2 harnesses are undelivered", evidence: [] };
+  const b = { issue: 4, remainder: "9 harnesses are undelivered", evidence: [] };
+  assertEquals(scopeMaterialFingerprint(a) === scopeMaterialFingerprint(b), false);
+  assertEquals(scopeMaterialFingerprint({ ...a, evidence: ["Harnesses"] }) === scopeMaterialFingerprint({ ...b, evidence: ["Harnesses"] }), false);
+});

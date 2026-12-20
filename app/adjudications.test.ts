@@ -12,6 +12,7 @@ import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
 import { bootPreMigrated } from "#test-boot";
+import { scopeRulingQuestion } from "./scopeRuling.ts";
 import { invalidateAdjudication, invalidateAdjudicationByCompletion, matchAdjudication, prAdjudications, type PrAdjudicationRow, recordAdjudication, resetAdjudications } from "./adjudications.ts";
 import { revertAgentCompletion, taskCompletions } from "./agentCompletion.ts";
 import { questionFingerprint } from "./github.ts";
@@ -104,6 +105,19 @@ test("recordAdjudication: persists one settled row keyed by the canonical finger
     assertEquals(rows[0].adjudicated_by, "alice");
     assertEquals(rows[0].adjudicated_kind, "human", "the adjudicator's kind is preserved for a faithful auto-resume attribution");
     assertEquals(typeof rows[0].adjudicated_at, "string");
+  });
+});
+
+test("recordAdjudication: a non-human answer never occupies a canonical scope ruling key (#1704)", async () => {
+  await withData(async (data, seedPr) => {
+    await seedPr("o/r#1");
+    const question = scopeRulingQuestion({ repo: "o/r", prNumber: 1, req: { issue: 12, remainder: "CLI deferred", evidence: [] } });
+    await recordAdjudication(data, { prKey: "o/r#1", question, answer: "Close it.", adjudicatedBy: "bot", adjudicatedKind: "agent" });
+    assertEquals((await findAdj(data, "o/r#1")).length, 0, "an agent answer is not stored as a scope ruling");
+    await recordAdjudication(data, { prKey: "o/r#1", question, answer: "Keep it open.", adjudicatedBy: "alice", adjudicatedKind: "human" });
+    const rows = await findAdj(data, "o/r#1");
+    assertEquals(rows.length, 1);
+    assertEquals(rows[0].answer, "Keep it open.", "the operator ruling is stored");
   });
 });
 

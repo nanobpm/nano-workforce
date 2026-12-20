@@ -73,20 +73,20 @@ function normItem(s: string): string {
 }
 
 /** The MATERIAL scope items of a request: the normalised evidence items when given (the material
- *  contract), else the distinct content words of the remainder. Issue/PR refs and code spans in the
+ *  contract) plus the distinct content words of the remainder (numeric tokens at any length). Issue/PR refs and code spans in the
  *  remainder are always included. Sorted and de-duplicated, so reordering, punctuation, casing, and
  *  bullet style never change it — only adding/removing/changing a material item does. */
 export function materialItems(req: ScopeRulingRequest): string[] {
   const items = new Set<string>();
   for (const m of req.remainder.matchAll(/(?:[\w.-]+\/[\w.-]+)?#\d+|`[^`]+`/gu)) items.add(normItem(m[0]));
-  const evidence = req.evidence.map(normItem).filter((e) => e !== "");
-  if (evidence.length > 0) {
-    for (const e of evidence) items.add(e);
-  } else {
-    for (const w of normItem(req.remainder).split(/[^\p{L}\p{N}/#._-]+/u)) {
-      const t = w.replace(/^[._-]+|[._-]+$/gu, "");
-      if (t.length >= 3 && !STOP.has(t)) items.add(t);
-    }
+  // Evidence items AND the remainder's content words are both material: evidence alone would let an
+  // added remainder deliverable ("… and database migration deferred") keep the old key and replay a
+  // stale ruling. Numeric tokens are kept at any length ("2" vs "9 harnesses" must differ).
+  for (const e of req.evidence.map(normItem)) if (e !== "") items.add(e);
+  for (const w of normItem(req.remainder).split(/[^\p{L}\p{N}/#._-]+/u)) {
+    const t = w.replace(/^[._-]+|[._-]+$/gu, "");
+    if (t === "" || STOP.has(t)) continue;
+    if (t.length >= 3 || /\p{N}/u.test(t)) items.add(t);
   }
   return [...items].sort();
 }

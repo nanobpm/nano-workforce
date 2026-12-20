@@ -194,6 +194,10 @@ export async function recordAdjudication(data: DataLayer, input: RecordAdjudicat
   // unresolved provisioning failure forever without re-escalating (issue #1548 review).
   if (isWorkspaceFaultQuestion(question)) return;
   const fp = adjudicationFingerprint(question);
+  // A canonical scope question's key is a MATERIAL identity shared across rounds: only a human ruling
+  // may occupy it, or an agent answer would claim the immutable row and block the operator's ruling
+  // (the agent answer stays in the completion audit).
+  if (scopeAdjudicationFingerprint(question) !== undefined && input.adjudicatedKind?.trim() !== "human") return;
   const db = data.open();
   const guard = generationGuard(input.prKey, input.expectedProcessKey);
   const revertGuard = notRevertedGuard(input.sourceCompletionId);
