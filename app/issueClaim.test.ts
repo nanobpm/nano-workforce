@@ -136,6 +136,7 @@ function memLedger(): ClaimLedger & { rows: Map<string, ClaimLedgerState>; owner
   const rows = new Map<string, ClaimLedgerState>();
   const owners = new Map<string, string>();
   const prior = new Map<string, string[]>();
+  const logins = new Map<string, string>();
   const k = (run: string, repo: string, n: number) => `${run}|${repo}|${n}`;
   return {
     rows,
@@ -147,10 +148,14 @@ function memLedger(): ClaimLedger & { rows: Map<string, ClaimLedgerState>; owner
     async state(run, repo, n) {
       return rows.get(k(run, repo, n)) ?? null;
     },
-    async mark(run, repo, n, state, instance, priorHolders) {
+    async mark(run, repo, n, state, instance, priorHolders, login) {
       rows.set(k(run, repo, n), state);
       if (instance) owners.set(k(run, repo, n), instance);
       if (priorHolders) prior.set(k(run, repo, n), [...priorHolders]);
+      if (login) logins.set(k(run, repo, n), login);
+    },
+    async claimLogin(run, repo, n) {
+      return logins.get(k(run, repo, n)) ?? null;
     },
     async priorHolders(run, repo, n) {
       return prior.get(k(run, repo, n)) ?? null;
@@ -606,4 +611,74 @@ test("claimIssue: an already-owned claim whose assignee read straddles a reseed 
   assert.deepEqual(r, { outcome: "unknown", holders: [], claimedByUs: false });
   assert.deepEqual(io.list, []);
   assert.equal(ledger.rows.get("f1|o/r|1"), "released");
+});
+
+test("claimIssue: a recheck that finds our held assignment gone marks the row released (issue #1687)", async () => {
+  const io = fakeIo([]);
+  const ledger = memLedger();
+  const ref = { ledger, runKey: "f1" };
+  assert.equal((await claimIssue(io, "o/r", 1, { ref })).outcome, "claimed");
+  io.list = ["alice"]; // someone removed our assignment
+  const r = await claimIssue(io, "o/r", 1, { ref, claimedByUs: true });
+  assert.deepEqual(r, { outcome: "held", holders: ["alice"], claimedByUs: false });
+  assert.equal(ledger.rows.get("f1|o/r|1"), "released");
+  // A later manual assignment of our login is never treated as run-owned on release.
+  io.list = ["alice", "nwf"];
+  assert.equal(await releaseIssueClaim(io, "o/r", 1, true, ref), true);
+  assert.deepEqual(io.list, ["alice", "nwf"]);
+});
+
+test("claimIssue: a lost `release_pending` assignment settles as released (issue #1687)", async () => {
+  const io = fakeIo(["alice"]);
+  const ledger = memLedger();
+  const ref = { ledger, runKey: "f1" };
+  await ledger.mark("f1", "o/r", 1, "release_pending", undefined, [], "nwf");
+  const r = await claimIssue(io, "o/r", 1, { ref, claimedByUs: true });
+  assert.deepEqual(r, { outcome: "held", holders: ["alice"], claimedByUs: false });
+  assert.equal(ledger.rows.get("f1|o/r|1"), "released");
+  // A later manual assignment of our login is preserved on release.
+  io.list = ["alice", "nwf"];
+  assert.equal(await releaseIssueClaim(io, "o/r", 1, r.claimedByUs, ref), true);
+  assert.deepEqual(io.list, ["alice", "nwf"]);
+});
+
+test("claimIssue: a take-over replay with our login absent keeps the persisted pre-write holders (issue #1687)", async () => {
+  const io = fakeIo(["alice"]);
+  io.addAssignee = async () => false;
+  let reads = 0;
+  io.assignees = async () => (reads++ === 0 ? [...io.list] : null); // first attempt: ambiguous
+  const ledger = memLedger();
+  const ref = { ledger, runKey: "f1" };
+  assert.equal((await claimIssue(io, "o/r", 1, { ref, takeover: true })).outcome, "unknown");
+  assert.equal(ledger.rows.get("f1|o/r|1"), "claiming");
+  io.list.push("bob"); // a contender arrives after the original attempt
+  io.assignees = async () => [...io.list];
+  io.addAssignee = async (_r, _n, login) => {
+    io.list.push(login);
+    return true;
+  };
+  const r = await claimIssue(io, "o/r", 1, { ref, takeover: true });
+  assert.deepEqual(r, { outcome: "held", holders: ["bob"], claimedByUs: false });
+  assert.deepEqual(io.list, ["alice", "bob"]);
+  assert.deepEqual(await ledger.priorHolders("f1", "o/r", 1), ["alice"]);
+});
+
+test("claim ledger: the claiming login is persisted and only that login is released (issue #1687)", async () => {
+  const ledger = memLedger();
+  const ref = { ledger, runKey: "f1" };
+  const io = fakeIo([]);
+  await claimIssue(io, "o/r", 1, { ref });
+  assert.equal(await ledger.claimLogin("f1", "o/r", 1), "nwf");
+  // Restart under a different login: release never deletes the new viewer's (unowned) assignment.
+  const io2 = fakeIo(["nwf", "nwf2"], "nwf2");
+  assert.equal(await releaseIssueClaim(io2, "o/r", 1, true, ref), true);
+  assert.deepEqual(io2.calls, ["remove:nwf"]);
+  assert.deepEqual(io2.list, ["nwf2"]);
+  // A recheck under the new login refuses to treat the old login's row as its own.
+  await ledger.mark("f2", "o/r", 2, "held", undefined, [], "nwf");
+  const io3 = fakeIo(["nwf", "nwf2"], "nwf2");
+  const r = await claimIssue(io3, "o/r", 2, { ref: { ledger, runKey: "f2" }, claimedByUs: true });
+  assert.equal(r.outcome, "unknown");
+  assert.deepEqual(io3.calls, []);
+  assert.equal(ledger.rows.get("f2|o/r|2"), "held");
 });
