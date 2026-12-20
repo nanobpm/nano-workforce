@@ -27,6 +27,7 @@ import {
   optInByProcessKey,
   optInBySubjectKey,
   readPriorAgentResult,
+  stewardRepoScope,
 } from "../../app/escalationSteward.ts";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { assessmentHeadFromQuestion } from "../../app/humanAssessment.ts";
@@ -150,6 +151,9 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
       }),
     ),
     skippedOverlap: false,
+    // Issue #1660: the gh repo scope (`io.nanobpm.agentTask.task.repos`; not read-only — the steward files follow-up issues) for the steward agent
+    // job, so the worker harness installs its gh broker instead of the sandbox refusing `gh`.
+    ...stewardRepoScope(claimed),
   };
 };
 
