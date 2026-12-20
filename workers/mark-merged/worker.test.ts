@@ -14,6 +14,7 @@ function fakeApp() {
         insert: async (row: unknown) => void updates.push({ table: name, row }),
       }),
       query: async () => [],
+      open: () => ({ query: async () => [], exec: async () => ({ changes: 0 }) }),
     },
     engine: {},
     log: { info() {}, warn() {}, error() {} },
@@ -100,4 +101,90 @@ test("#1713 a false confirmed by the re-read raises the not-merged incident afte
   await assert.rejects(h({ variables: { prKey: "o/r#1" } } as any, app as any), /refusing to mark o\/r#1 merged/);
   assert.equal(calls.n, 2);
   assert.deepEqual(updates, []);
+});
+
+// Review on PR #1715: prove the unreadable failure reaches the engine as a RETRYABLE job failure
+// (retries decremented, not zeroed into a JOB_NO_RETRIES incident), writes nothing, and that the
+// redelivered job records `merged` once GitHub confirms — over urban's real job adapter.
+test("#1713 adapter: persistent null fails with retries left, writes nothing, and the redelivery records merged", async () => {
+  const { createServer } = await import("node:http");
+  const { createNanoSdkEngineClient } = await import("@nanobpm/urban");
+  const { createAuthenticatedEngineClient } = await import("../../app/engineAuth.ts");
+  const calls: { path: string; body: unknown }[] = [];
+  let deliveries = 2;
+  const server = createServer((req, res) => {
+    let raw = "";
+    req.on("data", (c) => {
+      raw += c;
+    });
+    req.on("end", () => {
+      const path = (req.url ?? "").replace(/^\/v2/, "").split("?")[0] ?? "";
+      const body: unknown = raw ? JSON.parse(raw) : undefined;
+      let reply: unknown = {};
+      if (path === "/topology") reply = { brokers: [] };
+      else if (path === "/jobs/activation") {
+        const job = (key: string) => ({
+          jobKey: key,
+          type: "pr.mark-merged",
+          processInstanceKey: "1",
+          processDefinitionKey: "2",
+          processDefinitionId: "p",
+          processDefinitionVersion: 1,
+          elementId: "task",
+          elementInstanceKey: "3",
+          retries: 3,
+          deadline: Date.now() + 60_000,
+          variables: { prKey: "o/r#1" },
+          customHeaders: {},
+          worker: "w",
+          tenantId: "<default>",
+          kind: "BPMN_ELEMENT",
+          listenerEventType: "UNSPECIFIED",
+        });
+        // Deliver the job, then redeliver it only after its first failure has been reported.
+        const ready = deliveries === 2 || (deliveries === 1 && calls.length === 1);
+        reply = { jobs: ready && deliveries > 0 ? [job(String(9000 + 2 - deliveries--))] : [] };
+      } else if (path.startsWith("/jobs/")) {
+        calls.push({ path, body });
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(reply));
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const address = server.address();
+  const port = typeof address === "object" && address !== null ? address.port : 0;
+  const { client } = createAuthenticatedEngineClient({ restAddress: `http://127.0.0.1:${port}/v2`, transport: "rest", env: {} });
+  const engine = await createNanoSdkEngineClient({ client });
+  const { app, updates } = fakeApp();
+  // GitHub stays unreadable for the whole first delivery (3 reads), then confirms on redelivery.
+  const { confirm } = seq([null, null, null, true]);
+  const h = makeHandler(confirm, { sleep: async () => {} });
+  const updatesAfterFailure: unknown[][] = [];
+  try {
+    await engine.registerWorker("pr.mark-merged", async (job) => {
+      try {
+        // biome-ignore lint/suspicious/noExplicitAny: minimal app double
+        return await h(job as any, app as any);
+      } finally {
+        if (calls.length === 0) updatesAfterFailure.push([...updates]);
+      }
+    });
+    const deadline = Date.now() + 10_000;
+    while (!calls.some((c) => c.path.endsWith("/completion")) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 25));
+    const failure = calls.find((c) => c.path === "/jobs/9000/failure")?.body as { retries?: number; errorMessage?: string } | undefined;
+    assert.equal(failure?.retries, 2, "an unreadable read must leave retries, not raise a no-retry incident");
+    assert.match(failure?.errorMessage ?? "", /could not read o\/r#1/);
+    assert.ok(!calls.some((c) => c.path === "/jobs/9000/error"), "never a BPMN error");
+    assert.deepEqual(updatesAfterFailure[0], [], "no merged state written by the failed delivery");
+    assert.ok(calls.some((c) => c.path === "/jobs/9001/completion"), `the redelivered job completes: ${JSON.stringify(calls)}`);
+    assert.equal((updates[1] as { status?: string } | undefined)?.status, "merged");
+  } finally {
+    await engine.close();
+    server.closeAllConnections();
+    server.close();
+  }
 });
