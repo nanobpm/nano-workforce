@@ -38,7 +38,11 @@ export async function checkDependencies(
     const row = (await data.table("pull_requests", "pr_key").find({ pr_key: prKey }))[0];
     if (!row) return { depsPending: true, depsBlockedOn: null };
     const rowOwner = row.process_key == null ? "" : String(row.process_key).trim();
-    if (rowOwner !== "" && owner !== "" && rowOwner !== owner) return { depsPending: true, depsBlockedOn: null };
+    // Ownership fence (#1745 review): bypass only when the row names THIS run. A null/blank owner (or a
+    // blank job key) is unproven ownership — arming the merge then leaves `waiting_merge` ownerless, which
+    // the poller treats as a dead owner and hands back to convergence. Wait instead; the dependency
+    // pass's reconcile repairs ownership.
+    if (rowOwner === "" || owner === "" || rowOwner !== owner) return { depsPending: true, depsBlockedOn: null };
     // Handoff fence (#1745 review): finalize starts this loop and only THEN writes `waiting_deps`. If we
     // armed the merge before that write landed, finalize's unconditional write would overwrite the
     // advanced `waiting_merge` stage. Bypass only once the row is in the dependency stage; any other

@@ -45,3 +45,10 @@ test("fails closed until finalize's waiting_deps handoff write lands (#1745 revi
     assertEquals((await checkDependencies(fakeData([{ ...ROW, status }]), "o/r#1", "42", "", deps(null))).depsPending, true, status);
   }
 });
+
+test("fails closed on an unproven owner: null/blank row owner or blank job key (#1745 review)", async () => {
+  for (const process_key of [null, "", "  "]) {
+    assertEquals((await checkDependencies(fakeData([{ ...ROW, process_key }]), "o/r#1", "42", "", deps(null))).depsPending, true, String(process_key));
+  }
+  assertEquals((await checkDependencies(fakeData([ROW]), "o/r#1", "", "", deps(null))).depsPending, true);
+});
