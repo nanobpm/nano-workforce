@@ -4539,15 +4539,18 @@ export async function maybeEnsureFreshHeadRun(
   // the marker) while `gh pr close` is in flight, so each marker write is ONE conditional UPDATE that
   // lands only while the run that started the nudge still owns the row — never on a replacement.
   const owner = pr.process_key ?? null;
-  const writeOwnedMarker = async (marker: string): Promise<void> => {
-    await data
+  const writeOwnedMarker = async (marker: string): Promise<number> => {
+    const res = await data
       .open()
       .exec(`UPDATE "pull_requests" SET "fresh_head_run_head" = ?, "updated_at" = ? WHERE "pr_key" = ? AND "process_key" IS ?`, [marker, now(), prKey, owner]);
+    return res?.changed ?? 0;
   };
   const onClosing = reopenHeadNow
     ? async () => {
+        // PR #1673 review: a replacement run that took the row before the close must veto it — closing
+        // without a recovery marker would let the replacement abandon the PR as a human closure.
+        if ((await writeOwnedMarker(reopenPendingMarker(reopenHeadNow))) === 0) throw new Error(`reopen marker not written: run no longer owns ${prKey}`);
         closingStarted = true;
-        await writeOwnedMarker(reopenPendingMarker(reopenHeadNow));
       }
     : undefined;
   const onClosed = reopenHeadNow

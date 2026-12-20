@@ -11,7 +11,7 @@ import { ensureFreshHeadRun, fetchDraftTransitionCount, parseDraftTransitionCoun
 async function withFakeGh(
   isDraft: boolean,
   run: (log: () => string[]) => Promise<void>,
-  fail: { view?: boolean; undo?: boolean; draftAfterUndo?: boolean; undoNoop?: boolean; undoMsg?: string; readyFail?: boolean } = {},
+  fail: { view?: boolean; undo?: boolean; draftAfterUndo?: boolean; undoNoop?: boolean; undoMsg?: string; readyFail?: boolean; closeScript?: string } = {},
 ): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "fake-gh-"));
   const logFile = join(dir, "calls.log");
@@ -26,6 +26,7 @@ async function withFakeGh(
     ...(fail.undoNoop ? ['case "$*" in *--undo*) echo \'! Pull request acme/widgets#7 is already "in draft"\' >&2; exit 0 ;; esac'] : []),
     ...(fail.undoMsg ? [`case "$*" in *--undo*) echo '${fail.undoMsg}'; exit 0 ;; esac`] : []),
     ...(fail.readyFail ? ['case "$*" in *--undo*) ;; "pr ready"*) echo boom >&2; exit 1 ;; esac'] : []),
+    ...(fail.closeScript ? [fail.closeScript] : []),
     "exit 0",
   ].join("\n");
   writeFileSync(join(dir, "gh"), script);
@@ -235,3 +236,30 @@ test("ensureFreshHeadRun reopen (issue #1257): marks closing before the close, a
     assertEquals(log().filter((l) => l.startsWith("pr close")), ["pr close 7 --repo acme/widgets"]);
   });
 });
+
+for (const [name, closeScript] of [
+  ["an already-closed no-op close (a person closed it first)", `case "$*" in "pr close"*) echo '! Pull request acme/widgets#7 (t) is already closed' >&2; exit 0 ;; esac`],
+  ["a definite (non-timeout) close refusal on a PR a person closed", `case "$*" in "pr close"*) echo 'HTTP 403' >&2; exit 1 ;; esac`],
+] as const) {
+  test(`ensureFreshHeadRun reopen: ${name} never confirms the close or reopens — PR #1673 review`, async () => {
+    await withFakeGh(
+      false,
+      async () => {
+        let confirmed = false;
+        let reopened = false;
+        const res = await ensureFreshHeadRun("acme/widgets", 7, "reopen", undefined, undefined, async () => {}, {
+          attempts: 1,
+          sleep: async () => {},
+          gh: async () => {
+            reopened = true;
+            return "";
+          },
+        }, async () => {
+          confirmed = true;
+        });
+        assertEquals([res, confirmed, reopened], [false, false, false]);
+      },
+      { closeScript },
+    );
+  });
+}

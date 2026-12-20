@@ -26,6 +26,7 @@ function memData(seed: PullRequest): { data: DataLayer; row: () => PullRequest }
       const [marker, ts, key, owner] = params;
       const r = rows.find((x) => x.pr_key === key && (x.process_key ?? null) === owner);
       if (r) Object.assign(r, { fresh_head_run_head: marker, updated_at: ts });
+      return { changed: r ? 1 : 0 };
     },
   });
   // biome-ignore lint/plugin: minimal DataLayer test double
@@ -245,6 +246,21 @@ test("maybeEnsureFreshHeadRun: a run replaced during an in-flight close never wr
     await onClosed?.();
     return "closed";
   });
+  assertEquals(ret, false);
+  assertEquals([row().process_key, row().fresh_head_run_head], ["new", null]);
+});
+
+test("maybeEnsureFreshHeadRun: a run replaced BEFORE onClosing vetoes the close (no markerless close) — PR #1673 review", async () => {
+  const seed = prRow({ process_key: "old" });
+  const { data, row } = memData(seed);
+  Object.assign(row(), { process_key: "new" });
+  let closed = false;
+  const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", REOPEN, "waiting", state(), seed, async (_r, _n, _a, _c, _v, onClosing) => {
+    await onClosing?.();
+    closed = true;
+    return true;
+  }).catch(() => false);
+  assertEquals(closed, false);
   assertEquals(ret, false);
   assertEquals([row().process_key, row().fresh_head_run_head], ["new", null]);
 });

@@ -3549,6 +3549,26 @@ export const FRESH_HEAD_RUN_TIMEOUT_MS = 30_000;
  * fresh run). gh transport only — headless token mode can't reliably drive these, so it no-ops
  * (the poller then simply keeps waiting, i.e. today's behaviour). Best-effort: resolves even on
  * failure so a transient error never wedges the merge-loop. */
+/** Clock-skew allowance when matching a PR's `closedAt` against the local close-request time. */
+const CLOSE_EVIDENCE_SKEW_MS = 5_000;
+
+/** `gh pr close` on an already-closed PR exits 0 with this diagnostic (PR #1673 review): a no-op close. */
+export function isAlreadyClosedNoop(stderr: string, stdout = ""): boolean {
+  return /^\s*!?\s*Pull request\b.*\bis already closed\s*$/im.test(`${stderr}\n${stdout}`);
+}
+
+/** Whether the PR is CLOSED with a `closedAt` at or after `sinceMs` (unreadable → false: fail closed). */
+async function closedSince(n: string, repo: string, sinceMs: number): Promise<boolean> {
+  try {
+    const v: unknown = JSON.parse(await runGh(["pr", "view", n, "--repo", repo, "--json", "state,closedAt"], { site: "github.ensure-fresh-head-run", timeoutMs: FRESH_HEAD_RUN_TIMEOUT_MS }));
+    if (v === null || typeof v !== "object") return false;
+    const at = Date.parse(String(Reflect.get(v, "closedAt") ?? ""));
+    return Reflect.get(v, "state") === "CLOSED" && Number.isFinite(at) && at >= sinceMs;
+  } catch {
+    return false;
+  }
+}
+
 export async function ensureFreshHeadRun(
   repo: string,
   number: number | string,
@@ -3651,13 +3671,19 @@ async function ensureFreshHeadRunUnfenced(
       // silently abandoned finished work. Retry with backoff; if it still fails report "closed" so
       // the caller keeps its reopen-pending marker and the merge path reopens or escalates.
       if (onClosing) await onClosing();
-      try {
-        await gh(["pr", "close", n, "--repo", repo]);
-      } catch (err) {
-        // Ambiguous close (e.g. a timeout after GitHub applied it): confirm it landed by re-reading the
-        // state; only a verified CLOSED state records the confirmed-close marker (PR #1673 review).
-        const state = (await gh(["pr", "view", n, "--repo", repo, "--json", "state", "--jq", ".state"]).catch(() => "")).trim();
-        if (state !== "CLOSED") throw err;
+      // PR #1673 review: only a close THIS call performed may authorize recovery. `gh pr close` exits 0
+      // on an already-closed PR (a person closed it after the caller's OPEN snapshot) with an
+      // `is already closed` diagnostic, and a definite refusal (non-timeout failure) closed nothing —
+      // neither is ours, so neither records the confirmed-close marker or reopens.
+      const closeStarted = Date.now();
+      const close = await runGhIncluding(["pr", "close", n, "--repo", repo], { site: "github.ensure-fresh-head-run", timeoutMs: FRESH_HEAD_RUN_TIMEOUT_MS });
+      if (close.ok && isAlreadyClosedNoop(close.stderr, close.stdout)) return false;
+      if (!close.ok) {
+        if (!close.timedOut) return false;
+        // Ambiguous (a timeout after GitHub may have applied it): reconcile with evidence of THIS close
+        // operation — CLOSED with a `closedAt` no earlier than the request (minus clock skew). A close
+        // that predates the request is someone else's.
+        if (!(await closedSince(n, repo, closeStarted - CLOSE_EVIDENCE_SKEW_MS))) return false;
       }
       if (onClosed) await onClosed().catch(() => undefined);
       return (await reopenPullRequestWithRetryUnfenced(repo, n, reopenOpts ?? { gh })) ? true : "closed";
