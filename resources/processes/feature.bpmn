@@ -247,6 +247,10 @@
                 <zeebe:output source="=if (is defined(mergedSha)) then mergedSha else null" target="mergedSha" />
                 <zeebe:output source="=if (is defined(upstreamState)) and upstreamState = &#34;closed&#34; then true else if (is defined(upstreamState)) and upstreamState = &#34;open&#34; then false else if (is defined(upstreamClosed)) then upstreamClosed else null" target="upstreamClosed" />
                 <zeebe:output source="=if (is defined(upstreamState)) and upstreamState = &#34;open&#34; then false else if (is defined(upstreamClosedAtAck)) then upstreamClosedAtAck else null" target="upstreamClosedAtAck" />
+                <zeebe:output source="=if (is defined(closingPr)) then closingPr else null" target="closingPr" />
+                <zeebe:output source="=if (is defined(observed)) then observed else null" target="observed" />
+                <zeebe:output source="=if (is defined(waitSkipped)) then waitSkipped else null" target="waitSkipped" />
+                <zeebe:output source="=if (is defined(upstreamState)) then upstreamState else null" target="upstreamState" />
               </zeebe:ioMapping>
             </bpmn:extensionElements>
             <bpmn:incoming>pf_loop_toProbe</bpmn:incoming>
@@ -305,6 +309,10 @@
               <zeebe:output source="=if (is defined(mergedSha)) then mergedSha else null" target="mergedSha" />
               <zeebe:output source="=if (is defined(upstreamState)) and upstreamState = &#34;closed&#34; then true else if (is defined(upstreamState)) and upstreamState = &#34;open&#34; then false else if (is defined(upstreamClosed)) then upstreamClosed else null" target="upstreamClosed" />
               <zeebe:output source="=if (is defined(upstreamState)) and upstreamState = &#34;open&#34; then false else if (is defined(upstreamClosedAtAck)) then upstreamClosedAtAck else null" target="upstreamClosedAtAck" />
+              <zeebe:output source="=if (is defined(closingPr)) then closingPr else null" target="closingPr" />
+              <zeebe:output source="=if (is defined(observed)) then observed else null" target="observed" />
+              <zeebe:output source="=if (is defined(waitSkipped)) then waitSkipped else null" target="waitSkipped" />
+              <zeebe:output source="=if (is defined(upstreamState)) then upstreamState else null" target="upstreamState" />
             </zeebe:ioMapping>
           </bpmn:extensionElements>
           <bpmn:incoming>pf_probeTimedOut</bpmn:incoming>
@@ -359,6 +367,10 @@
             <zeebe:output source="=if (is defined(mergedSha)) then mergedSha else null" target="mergedSha" />
             <zeebe:output source="=if (is defined(upstreamState)) and upstreamState = &#34;closed&#34; then true else if (is defined(upstreamState)) and upstreamState = &#34;open&#34; then false else if (is defined(upstreamClosed)) then upstreamClosed else null" target="upstreamClosed" />
             <zeebe:output source="=if (is defined(upstreamState)) and upstreamState = &#34;open&#34; then false else if (is defined(upstreamClosedAtAck)) then upstreamClosedAtAck else null" target="upstreamClosedAtAck" />
+            <zeebe:output source="=if (is defined(closingPr)) then closingPr else null" target="closingPr" />
+            <zeebe:output source="=if (is defined(observed)) then observed else null" target="observed" />
+            <zeebe:output source="=if (is defined(waitSkipped)) then waitSkipped else null" target="waitSkipped" />
+            <zeebe:output source="=if (is defined(upstreamState)) then upstreamState else null" target="upstreamState" />
           </zeebe:ioMapping>
         </bpmn:extensionElements>
         <bpmn:incoming>pf_reescalateDue</bpmn:incoming>
@@ -419,6 +431,10 @@
               <zeebe:output source="=if (is defined(mergedSha)) then mergedSha else null" target="mergedSha" />
               <zeebe:output source="=if (is defined(upstreamState)) and upstreamState = &#34;closed&#34; then true else if (is defined(upstreamState)) and upstreamState = &#34;open&#34; then false else if (is defined(upstreamClosed)) then upstreamClosed else null" target="upstreamClosed" />
               <zeebe:output source="=if (is defined(upstreamState)) and upstreamState = &#34;open&#34; then false else if (is defined(upstreamClosedAtAck)) then upstreamClosedAtAck else null" target="upstreamClosedAtAck" />
+              <zeebe:output source="=if (is defined(closingPr)) then closingPr else null" target="closingPr" />
+              <zeebe:output source="=if (is defined(observed)) then observed else null" target="observed" />
+              <zeebe:output source="=if (is defined(waitSkipped)) then waitSkipped else null" target="waitSkipped" />
+              <zeebe:output source="=if (is defined(upstreamState)) then upstreamState else null" target="upstreamState" />
             </zeebe:ioMapping>
           </bpmn:extensionElements>
           <bpmn:incoming>pf_esc_toRecheck</bpmn:incoming>
