@@ -1,3 +1,25 @@
+## [0.318.0](https://github.com/nanobpm/nano-workforce/compare/v0.317.1...v0.318.0) (2026-12-20)
+
+### Features
+
+* **plan-fanout:** route a same-wave sibling prerequisite to replanning instead of parking ([#1753](https://github.com/nanobpm/nano-workforce/issues/1753)) ([43ace84](https://github.com/nanobpm/nano-workforce/commit/43ace84c2666b4f5bf1e2ba5cedd8e37a6256957)), closes [#1419](https://github.com/nanobpm/nano-workforce/issues/1419)
+* **readiness:** re-escalate an acknowledged preflight on upstream closure and keep its verification cadence ([#1750](https://github.com/nanobpm/nano-workforce/issues/1750)) ([4c38c01](https://github.com/nanobpm/nano-workforce/commit/4c38c01b063f1774466bd027a8f4967742b5eaf7)), closes [#1376](https://github.com/nanobpm/nano-workforce/issues/1376)
+
+### Bug Fixes
+
+* **assessment:** require a full expectedHead sha and compare heads exactly ([#1762](https://github.com/nanobpm/nano-workforce/issues/1762)) ([df3b81e](https://github.com/nanobpm/nano-workforce/commit/df3b81e0105794045dfd972a0f1bfb95841d934e)), closes [#1725](https://github.com/nanobpm/nano-workforce/issues/1725)
+* **compute:** validate [[ ]] conditional term grammar in the command classifier ([#1756](https://github.com/nanobpm/nano-workforce/issues/1756)) ([9ac6c5d](https://github.com/nanobpm/nano-workforce/commit/9ac6c5da10c819b43c8724fde9dcc409794f3e5c)), closes [#1735](https://github.com/nanobpm/nano-workforce/issues/1735)
+* **issue-claim:** settle lost claims, keep pre-write holders, release only the claiming login ([#1767](https://github.com/nanobpm/nano-workforce/issues/1767)) ([6d3963f](https://github.com/nanobpm/nano-workforce/commit/6d3963f2f4f9b3558db5eddc8dbb962aaf5492fa)), closes [#1687](https://github.com/nanobpm/nano-workforce/issues/1687)
+* **merge:** retry a timed-out draft-state re-read before escalating ([#1744](https://github.com/nanobpm/nano-workforce/issues/1744)) ([68f2c4a](https://github.com/nanobpm/nano-workforce/commit/68f2c4af9ff66412ad2f9fae77f2d178612966e1)), closes [#1743](https://github.com/nanobpm/nano-workforce/issues/1743)
+
+### Performance Improvements
+
+* **feature:** fail fast on an invalid base branch before awaiting the issue read ([#1757](https://github.com/nanobpm/nano-workforce/issues/1757)) ([5b886c0](https://github.com/nanobpm/nano-workforce/commit/5b886c02c752afef6a14be2ef38b8fda8ae5f904)), closes [#1736](https://github.com/nanobpm/nano-workforce/issues/1736)
+
+### Documentation
+
+* URL-encode the subject in the steward eligibility example ([#1755](https://github.com/nanobpm/nano-workforce/issues/1755)) ([879db3c](https://github.com/nanobpm/nano-workforce/commit/879db3c1a79d344a531f4e86e0b405d6e665ad91)), closes [#1722](https://github.com/nanobpm/nano-workforce/issues/1722)
+
 ## [0.317.1](https://github.com/nanobpm/nano-workforce/compare/v0.317.0...v0.317.1) (2026-12-20)
 
 ### Bug Fixes
