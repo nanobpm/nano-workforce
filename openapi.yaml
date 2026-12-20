@@ -1740,6 +1740,23 @@ components:
         by: { type: string, enum: [command, kind, scope, repo, model, agent, worker, stage, status, repoSource] }
         groups: { type: array, items: { $ref: "#/components/schemas/ComputeGroup" } }
         collection: { $ref: "#/components/schemas/ComputeCollection" }
+    ComputeTestEconomics:
+      type: object
+      description: Test economics (issue 1707, app/computeTestEconomics.ts). CPU/wall/RSS aggregate measured test commands only (unmeasured is unknown, not zero); unattributed tests stay in the `unknown` repo; `unavailable` names dimensions the projection does not record. Candidates are advisory and never claim savings across different test populations.
+      required: [since, from, to, filters, thresholds, coverage, repos, truncated, drilldown, unavailable, collection]
+      additionalProperties: true
+      properties:
+        since: { type: string, enum: ["24h", "7d", "30d", "90d"] }
+        from: { type: string }
+        to: { type: string }
+        filters: { type: object, additionalProperties: { type: string } }
+        thresholds: { type: object, additionalProperties: true }
+        coverage: { type: object, additionalProperties: true }
+        repos: { type: array, items: { type: object, additionalProperties: true } }
+        truncated: { type: boolean }
+        drilldown: { type: object, additionalProperties: true }
+        unavailable: { type: array, items: { type: object, additionalProperties: true } }
+        collection: { $ref: "#/components/schemas/ComputeCollection" }
     ComputeGuidanceGroup:
       type: object
       required: [family, kind, scope, commands, measured, coverage, medianCpuSeconds, p95RssBytes, comparable, reason]
@@ -7872,6 +7889,101 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ComputeCollection"
+        "401":
+          description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+  /compute/tests:
+    get:
+      operationId: getComputeTestEconomics
+      x-cli:
+        command: [compute, tests]
+        audience: operator
+      # x-mcp exclusion (issue 1707): an operator/dashboard read (d8ctl + Velocity Compute Usage panel).
+      # Keeps the MCP surface within its #715 budget.
+      x-mcp:
+        exclude: true
+      summary: Test economics (issue 1707) — measured test CPU by repository ranked highest first (unattributed kept as `unknown`), workspace/package/targeted/unknown scopes side by side with counts, full-suite frequency, median/P95 wall and CPU, P95 command RSS, measurement and attribution coverage and residual compound/unknown CPU; a drill-down by runner and scope, workflow stage, repeats within a run, tests per merged PR (explicit denominator) and a trend with missing intervals distinguished; advisory candidate flags with their sample thresholds. Same range, filters (kind is fixed to test) and guard as getComputeSummary. Never raw commands.
+      security:
+        - hookSecret: []
+        - {}
+      parameters:
+        - name: since
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: ["24h", "7d", "30d", "90d"]
+          description: "The range (default 24h)."
+        - name: command
+          in: query
+          required: false
+          schema: { type: string }
+          example: "npm"
+          description: "Only commands whose command is this value (`unknown` selects unattributed ones)."
+        - name: scope
+          in: query
+          required: false
+          schema: { type: string }
+          example: "workspace"
+          description: "Only commands whose scope is this value (`unknown` selects unattributed ones)."
+        - name: repo
+          in: query
+          required: false
+          schema: { type: string }
+          example: "owner/repo"
+          description: "Only commands whose repo is this value (`unknown` selects unattributed ones)."
+        - name: model
+          in: query
+          required: false
+          schema: { type: string }
+          example: "unknown"
+          description: "Only commands whose model is this value (`unknown` selects unattributed ones)."
+        - name: agent
+          in: query
+          required: false
+          schema: { type: string }
+          example: "senior:feature"
+          description: "Only commands whose agent is this value (`unknown` selects unattributed ones)."
+        - name: worker
+          in: query
+          required: false
+          schema: { type: string }
+          example: "worker-1"
+          description: "Only commands whose worker is this value (`unknown` selects unattributed ones)."
+        - name: stage
+          in: query
+          required: false
+          schema: { type: string }
+          example: "implement"
+          description: "Only commands whose stage is this value (`unknown` selects unattributed ones)."
+        - name: status
+          in: query
+          required: false
+          schema: { type: string }
+          example: "COMMITTED"
+          description: "Only commands whose status is this value (`unknown` selects unattributed ones)."
+        - name: repoSource
+          in: query
+          required: false
+          schema: { type: string, enum: [process, root, ambiguous, unlinked] }
+          example: "root"
+          description: "Only commands whose repo was resolved this way (issue 1705): `process` (exact process evidence), `root` (root fallback), `ambiguous` or `unlinked` (both reported as repo `unknown`)."
+      responses:
+        "200":
+          description: The test-economics read.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ComputeTestEconomics"
+        "400":
+          description: Unknown range.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
         "401":
           description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
           content:

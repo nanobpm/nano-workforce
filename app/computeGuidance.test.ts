@@ -40,6 +40,9 @@ function rows(n: number, o: Partial<ComputeRow> & { cpuS: number }, agoMs = HOUR
     cpuUs: o.cpuS * 1e6,
     wallUs: 1e6,
     maxRssBytes: 1000 + i,
+    processKey: null,
+    rootKey: null,
+    runKey: null,
     ...o,
   }));
 }

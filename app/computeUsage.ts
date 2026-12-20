@@ -67,6 +67,11 @@ export interface ComputeRow {
   cpuUs: number | null;
   wallUs: number | null;
   maxRssBytes: number | null;
+  /** Linkage keys (never displayed): the command's own and root process instance, and its job/activation.
+   *  Used by derived reads (app/computeTestEconomics.ts) for per-run repeats and delivery linkage. */
+  processKey: string | null;
+  rootKey: string | null;
+  runKey: string | null;
 }
 
 const r6 = (n: number) => Math.round(n * 1e6) / 1e6;
@@ -144,6 +149,8 @@ export function computeRows(db: SqliteDb, fromIso: string, toIso: string): Compu
     cpu_us: number | null;
     wall_us: number | null;
     max_rss_bytes: number | null;
+    job_key: string | null;
+    activation_key: string | null;
   }>(
     `SELECT u.produced_at, u.command_family, u.command_kind, u.command_scope,
             u.process_instance_key, u.root_process_instance_key,
@@ -151,7 +158,8 @@ export function computeRows(db: SqliteDb, fromIso: string, toIso: string): Compu
             CASE WHEN COALESCE(ac.n, 0) <= 1 AND a.worker_changed_at IS NULL
                   AND (a.activated_at IS NULL OR julianday(u.produced_at) >= julianday(a.activated_at))
                  THEN a.worker END AS worker,
-            u.element_id, u.commit_status, u.measurement_state, u.cpu_us, u.wall_us, u.max_rss_bytes
+            u.element_id, u.commit_status, u.measurement_state, u.cpu_us, u.wall_us, u.max_rss_bytes,
+            u.job_key, u.activation_key
        FROM compute_command_usage u
        LEFT JOIN agent_job_attempts a ON a.job_key = u.job_key
        LEFT JOIN (SELECT job_key, COUNT(DISTINCT activation_key) AS n FROM compute_command_usage
@@ -178,6 +186,9 @@ export function computeRows(db: SqliteDb, fromIso: string, toIso: string): Compu
     cpuUs: r.cpu_us,
     wallUs: r.wall_us,
     maxRssBytes: r.max_rss_bytes,
+    processKey: r.process_instance_key,
+    rootKey: r.root_process_instance_key,
+    runKey: r.job_key ?? r.activation_key,
     };
   });
 }
@@ -191,7 +202,7 @@ export function parseComputeFilters(query: Record<string, string | undefined | n
   return f;
 }
 
-function applyFilters(rows: readonly ComputeRow[], f: ComputeFilters): ComputeRow[] {
+export function applyFilters(rows: readonly ComputeRow[], f: ComputeFilters): ComputeRow[] {
   const keys = COMPUTE_DIMENSIONS.filter((d) => f[d] !== undefined);
   // Repo compares on the canonical (lower-cased) spelling, the same as the grouping key.
   return rows.filter((r) => keys.every((d) => (d === "repo" ? r.repo === (normalizeRepo(f.repo) ?? UNKNOWN) : r[d] === f[d])));
@@ -242,7 +253,7 @@ function readLagMs(watermark: string | null, nowMs: number): number | null {
   return Number.isFinite(w) ? Math.max(0, Math.round(nowMs - w)) : null;
 }
 
-function windowOf(since: ComputeRange, nowMs: number): { fromMs: number; toMs: number } {
+export function windowOf(since: ComputeRange, nowMs: number): { fromMs: number; toMs: number } {
   return { fromMs: nowMs - RANGE_MS[since], toMs: nowMs };
 }
 

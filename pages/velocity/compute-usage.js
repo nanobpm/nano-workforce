@@ -46,7 +46,10 @@ export function computeUrls(base, sel) {
   const b = new URL(`${base.replace(/\/$/, "")}/breakdown`);
   b.searchParams.set("since", sel.since ?? "24h");
   b.searchParams.set("by", sel.by ?? "command");
-  return { summary: s.href, breakdown: b.href };
+  const t = new URL(`${base.replace(/\/$/, "")}/tests`);
+  t.searchParams.set("since", sel.since ?? "24h");
+  if (sel.repo) t.searchParams.set("repo", sel.repo);
+  return { summary: s.href, breakdown: b.href, tests: t.href };
 }
 
 const isNum = (v) => typeof v === "number" && Number.isFinite(v);
@@ -197,7 +200,71 @@ export function renderComputeUsage(s, b, opts = {}) {
       { label: "CPU seconds per hour", width: opts.width, height: 220, points: axis.times.length <= 48 },
     )}${renderChartDisclosure(CHART_ID, CHART_TITLE, opts.tableOpen ? renderChartTable(CHART_TITLE, axis.times, [{ name: "CPU s", values }]) : "", Boolean(opts.tableOpen))}</section>`;
   }
-  return `<div class="velocity capacity compute">${filters}${health}${tileHtml}${coverage}${chart}${breakdownTable(b, sort)}</div>`;
+  const testsHtml = opts.tests === undefined ? "" : renderTestEconomics(opts.tests, { since, repo: opts.repo ?? "" });
+  return `<div class="velocity capacity compute">${filters}${health}${tileHtml}${coverage}${chart}${breakdownTable(b, sort)}${testsHtml}</div>`;
+}
+
+const SCOPES = ["workspace", "package", "targeted", "unknown"];
+const sec = (v) => (isNum(v) ? `${num(v, 1)} s` : "—");
+const TREND_TEXT = { measured: "", unmeasured: "unmeasured", "no-data": "no data", "not-collected": "not collected yet" };
+
+/**
+ * The Test economics section (issue #1707) from the getComputeTestEconomics body. Pure. Renders API
+ * values as given (never recomputed); an error body or a read for another range renders a notice.
+ * @param {any} t the getComputeTestEconomics body, or `{ error }`
+ * @param {{ since: string, repo?: string }} sel
+ */
+export function renderTestEconomics(t, sel) {
+  const head = `<h3>Test economics</h3>`;
+  const wrap = (inner) => `<section class="test-economics" aria-label="Test economics">${head}${inner}</section>`;
+  if (!t || t.error) return wrap(`<p class="err">${esc(`Test economics unavailable${t?.error ? `: ${t.error}` : "."}`)}</p>`);
+  if (t.since !== sel.since || (t.drilldown?.repo ?? "") !== (sel.repo ?? "")) return wrap(`<p class="muted" data-state="loading">${esc(`Loading test economics for ${sel.since}…`)}</p>`);
+  const repos = t.repos ?? [];
+  const c = t.coverage ?? {};
+  const repoOpts = ["", ...new Set([...(sel.repo ? [sel.repo] : []), ...repos.map((r) => r.repo)])];
+  const picker = `<div class="capacity-filters"><label>drill-down repo <select data-filter="repo" aria-label="Test economics repository">${repoOpts
+    .map((o) => `<option value="${esc(o)}"${o === (sel.repo ?? "") ? " selected" : ""}>${esc(o || "all repositories")}</option>`)
+    .join("")}</select></label></div>`;
+  const cov = `<p class="muted coverage">${esc(
+    `${c.testCommands ?? 0} test invocation(s); ${c.measured ?? 0} measured (${pct(c.measurementCoverage)}); ${c.attributed ?? 0} attributed to a repository (${pct(c.attributionCoverage)}). Residual compound/unknown commands: ${c.residualCommands ?? 0} (${cpuHours(c.residualCpuSeconds)} CPU) — they may contain tests the classifier could not prove and are never charged to tests.`,
+  )}</p>`;
+  if (!repos.length) return wrap(`${picker}${cov}<p class="muted">No test invocations in this range.</p>`);
+  const scopeHead = SCOPES.map((s) => `<th scope="col">${esc(s)}</th>`).join("");
+  const scopeCell = (x) => (x && x.commands > 0 ? `${x.commands} · ${pct(x.coverage)} · ${cpuHours(x.cpuSeconds)} · p50 ${sec(x.medianCpuSeconds)}` : "—");
+  const rows = repos
+    .map((r) => {
+      const by = Object.fromEntries((r.scopes ?? []).map((x) => [x.scope, x]));
+      return `<tr><th scope="row">${esc(r.attributed ? r.repo : "unknown (unattributed)")}</th><td>${esc(cpuHours(r.cpuSeconds))}</td><td>${esc(r.commands)}</td><td>${esc(pct(r.coverage))}</td><td>${esc(pct(r.fullSuiteShare))}</td><td>${esc(`${sec(r.medianWallSeconds)} / ${sec(r.p95WallSeconds)}`)}</td><td>${esc(`${sec(r.medianCpuSeconds)} / ${sec(r.p95CpuSeconds)}`)}</td><td>${esc(bytes(r.p95RssBytes))}</td><td>${esc(cpuHours(r.residual?.cpuSeconds))}</td>${SCOPES.map((s) => `<td>${esc(scopeCell(by[s]))}</td>`).join("")}</tr>`;
+    })
+    .join("");
+  const board = `<div class="quota-table"><table><caption>Repositories ranked by measured test CPU (scope cells: runs · coverage · CPU · median CPU)</caption><thead><tr><th scope="col">repository</th><th scope="col">test CPU</th><th scope="col">runs</th><th scope="col">coverage</th><th scope="col">full-suite share</th><th scope="col">wall p50 / p95</th><th scope="col">CPU p50 / p95</th><th scope="col">P95 command RSS</th><th scope="col">residual CPU</th>${scopeHead}</tr></thead><tbody>${rows}</tbody></table></div>`;
+  const d = t.drilldown ?? {};
+  const group = (caption, gs) =>
+    gs?.length
+      ? `<div class="quota-table"><table><caption>${esc(caption)}</caption><thead><tr><th scope="col">key</th><th scope="col">runs</th><th scope="col">coverage</th><th scope="col">CPU</th><th scope="col">CPU p50 / p95</th><th scope="col">wall p50 / p95</th></tr></thead><tbody>${gs
+          .map((g) => `<tr><th scope="row">${esc(g.key)}</th><td>${esc(g.commands)}</td><td>${esc(pct(g.coverage))}</td><td>${esc(cpuHours(g.cpuSeconds))}</td><td>${esc(`${sec(g.medianCpuSeconds)} / ${sec(g.p95CpuSeconds)}`)}</td><td>${esc(`${sec(g.medianWallSeconds)} / ${sec(g.p95WallSeconds)}`)}</td></tr>`)
+          .join("")}</tbody></table></div>`
+      : "";
+  const rp = d.repeats ?? {};
+  const pr = d.perMergedPr ?? {};
+  const facts = `<ul class="muted">${[
+    `Runs with tests: ${rp.runs ?? 0}; with a full-suite run: ${rp.fullSuiteRuns ?? 0}; full-suite runs per run: ${num(rp.fullSuitePerRun, 2)}; runs repeating a test: ${rp.runsWithRepeats ?? 0} (median ${num(rp.medianPerRun, 1)}, max ${num(rp.maxPerRun, 0)} per run); ${rp.unlinked ?? 0} invocation(s) without run linkage.`,
+    `Tests per merged PR: ${num(pr.testsPerMergedPr, 2)} (${pr.testCommands ?? 0} test invocation(s) linked to ${pr.withTests ?? 0} of ${pr.mergedPrs ?? 0} PR(s) merged in this range — the denominator); measured test CPU per merged PR: ${sec(pr.cpuSecondsPerMergedPr)}.`,
+    ...(t.unavailable ?? []).map((u) => `Unavailable: ${u.dimension} — ${u.reason}.`),
+  ]
+    .map((x) => `<li>${esc(x)}</li>`)
+    .join("")}</ul>`;
+  const points = d.trend?.points ?? [];
+  const trendRows = points
+    .map((p) => `<tr><th scope="row">${esc(d.trend?.bucket === "hour" ? `${p.t.slice(11, 13)}:00` : p.t.slice(0, 10))}</th><td>${esc(p.commands)}</td><td>${esc(p.state === "measured" ? cpuHours(p.cpuSeconds) : TREND_TEXT[p.state] ?? p.state)}</td></tr>`)
+    .join("");
+  const trendHtml = `<details data-part="test-trend"><summary>Test CPU trend (${esc(points.length)} ${esc(d.trend?.bucket ?? "")} intervals; no data and not-yet-collected intervals are marked, never zero)</summary><div class="quota-table"><table><thead><tr><th scope="col">interval</th><th scope="col">runs</th><th scope="col">test CPU</th></tr></thead><tbody>${trendRows}</tbody></table></div></details>`;
+  const th = t.thresholds ?? {};
+  const cands = repos.flatMap((r) => r.candidates ?? []);
+  const candHtml = `<h4>Advisory candidates</h4><p class="muted">${esc(
+    `Flagged only with ≥${th.minSamples} measured runs at ≥${pct(th.minCoverage)} coverage, per runner. Different scopes test different populations: no savings or equivalence are implied, and verification gates are unchanged.`,
+  )}</p>${cands.length ? `<ul class="candidates">${cands.map((x) => `<li><strong>${esc(x.kind)}</strong> ${esc(`${x.repo} (${x.runner}): ${x.text}`)}</li>`).join("")}</ul>` : `<p class="muted">No candidates in this range.</p>`}`;
+  return wrap(`${picker}${cov}${board}<h4>${esc(`Drill-down — ${d.repo || "all repositories"}`)}</h4>${facts}${group("By runner and scope", d.byRunner)}${group("By workflow stage", d.byStage)}${trendHtml}${candHtml}`);
 }
 
 /** Mount the polling Compute Usage section into `host` (same lifecycle as ./github-quota.js). */
@@ -206,7 +273,7 @@ export function mountComputeUsage(host, opts = {}) {
   const fetchFn = opts.fetch ?? fetch;
   const init = opts.hookSecret ? { headers: { "x-hook-secret": opts.hookSecret } } : {};
   const pollMs = opts.pollMs ?? POLL_MS;
-  const sel = { since: "24h", by: "command" };
+  const sel = { since: "24h", by: "command", repo: "" };
   const sort = { key: "cpuSeconds", dir: "desc" };
   let disposed = false;
   let timer;
@@ -242,7 +309,7 @@ export function mountComputeUsage(host, opts = {}) {
     if (mounted) tableOpen = Boolean(mounted.open);
     const stale = (lastBody.summary?.since && lastBody.summary.since !== sel.since) || (lastBody.breakdown?.by && lastBody.breakdown.by !== sel.by);
     announce(stale ? `Loading compute usage for ${sel.since}…` : freshness(lastBody.summary?.collection).text);
-    render(renderComputeUsage(lastBody.summary, lastBody.breakdown, { width, since: sel.since, by: sel.by, sort, tableOpen }));
+    render(renderComputeUsage(lastBody.summary, lastBody.breakdown, { width, since: sel.since, by: sel.by, sort, tableOpen, tests: lastBody.tests, repo: sel.repo }));
   };
   async function getJson(url, signal) {
     const res = await fetchFn(url, { ...init, signal });
@@ -257,10 +324,15 @@ export function mountComputeUsage(host, opts = {}) {
     inflight = ctl;
     try {
       const urls = computeUrls(base, sel);
-      const [summary, breakdown] = await Promise.all([getJson(urls.summary, ctl?.signal), getJson(urls.breakdown, ctl?.signal)]);
+      // The test-economics read degrades on its own: its failure never hides the usage figures.
+      const [summary, breakdown, tests] = await Promise.all([
+        getJson(urls.summary, ctl?.signal),
+        getJson(urls.breakdown, ctl?.signal),
+        getJson(urls.tests, ctl?.signal).catch((e) => ({ error: String(e?.message ?? e) })),
+      ]);
       if (disposed) return;
       if (mine === seq) {
-        lastBody = { summary, breakdown };
+        lastBody = { summary, breakdown, tests };
         draw();
       }
     } catch (e) {
