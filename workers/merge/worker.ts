@@ -872,17 +872,19 @@ export function makeHandler(deps: {
         }
         return { mergeStatus: "dead-end-base", deadEndRebase: true, deadEndBase: open.oldBase, deadEndRebaseBrief: next.brief };
       }
+      // Resolving a pending recovery ALWAYS re-arms, even when this pass did no retarget (`done`):
+      // a run interrupted after GitHub accepted the retarget but before this insert leaves only the
+      // intent, and its redelivery sees the PR already on the default branch. Landing then would skip
+      // the new base's readiness checks, so re-arm conservatively; the re-armed pass finds no pending
+      // recovery and lands normally.
       await audit.insert({
         pr_key: prKey,
         outcome: DEAD_END_RESOLVED,
         method: "base-guard",
-        detail: encodeDeadEndResolved(open.oldBase, defaultBranch, verifiedHead ?? null, { rearm: next.kind === "rearm", jobKey }),
+        detail: encodeDeadEndResolved(open.oldBase, defaultBranch, verifiedHead ?? null, { rearm: true, jobKey }),
         at: now,
       });
-      if (next.kind === "rearm") {
-        return { mergeStatus: "dead-end-base", deadEndRebase: false, deadEndBase: open.oldBase, deadEndRebaseBrief: null };
-      }
-      return null;
+      return { mergeStatus: "dead-end-base", deadEndRebase: false, deadEndBase: open.oldBase, deadEndRebaseBrief: null };
     });
     if (step !== null) return step;
   }

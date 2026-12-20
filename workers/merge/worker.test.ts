@@ -2741,3 +2741,17 @@ test("pr.merge #899: a pending recovery never overwrites an operator-retargeted 
     assertEquals(retargets, []);
   });
 });
+
+test("pr.merge #899: a redelivery after the retarget but before the resolution insert still re-arms", async () => {
+  await withGithub(mergifyRoutes, async () => {
+    const { app, stores } = fakeApp();
+    // Interrupted run: intent recorded and GitHub accepted the retarget, but no resolution row.
+    stores.merges.push({ id: 1, pr_key: "acme/widgets#7", method: "base-guard", outcome: "dead-end-intent", detail: DEAD_END_INTENT_DETAIL });
+    const retargets: string[] = [];
+    const out = (await deadEndHandler({ landed: "unknown", compare: "behind", base: "main" }, retargets)(DEAD_END_JOB, app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "dead-end-base");
+    assertEquals(out.deadEndRebase, false);
+    assertEquals(retargets, []);
+    assertEquals(stores.merges.map((r) => r.outcome), ["dead-end-intent", "dead-end-resolved"]);
+  });
+});
