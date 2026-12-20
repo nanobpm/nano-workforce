@@ -456,6 +456,10 @@
     {
       "taskType": "pr.apply-closer-look-assessment",
       "handler": "workers/apply-closer-look-assessment/worker.ts"
+    },
+    {
+      "taskType": "pr.deps-check",
+      "handler": "workers/deps-check/worker.ts"
     }
   ],
   "externalTaskTypes": [
