@@ -8,7 +8,7 @@ import {
   renderConflictStrategyBrief,
   resolveConflictStrategy,
 } from "./conflictStrategy.ts";
-import { conflictStrategyVars } from "./service.ts";
+import { conflictStrategyVars } from "./prSubmit.ts";
 
 const noLinear = { requiresLinearHistory: async () => false, env: {} };
 

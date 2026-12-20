@@ -1469,6 +1469,53 @@ components:
         deepestQueueApprox: { type: boolean, description: "True when some hours predate the fleet-wide rollup column, so per-type peaks were summed (an upper bound)." }
         coveredFrom: { type: [string, "null"], description: First sampled instant in range (ISO-8601); null when there are no samples. }
         coveredMinutes: { type: number, description: Minutes of sampled history the tiles cover. }
+    PipelineSummary:
+      type: object
+      required: [since, now, start, end, step, latest, series]
+      properties:
+        since: {type: string, enum: ["24h", "7d", "30d", "90d"]}
+        now: {type: integer, description: Server time in epoch milliseconds.}
+        start: {type: integer, description: First UTC epoch minute inclusive.}
+        end: {type: integer, description: Last UTC epoch minute inclusive.}
+        step: {type: integer, description: Bucket width in minutes.}
+        latest:
+          type: object
+          nullable: true
+          required: [observed, idle, busy, ready, convergence, review, dependencies, merge_wait, merging, attention, other]
+          properties:
+            observed: {type: integer, description: Sample time in epoch milliseconds.}
+            idle: {type: integer}
+            busy: {type: integer}
+            ready: {type: integer}
+            convergence: {type: integer}
+            review: {type: integer}
+            dependencies: {type: integer}
+            merge_wait: {type: integer}
+            merging: {type: integer}
+            attention: {type: integer}
+            other: {type: integer}
+        series:
+          type: array
+          description: Means per observed minute; spare, contended and unclaimed count sampled minutes, not jobs.
+          items:
+            type: object
+            required: [bucket, samples, spare, contended, unclaimed, idle, busy, ready, convergence, review, dependencies, merge_wait, merging, attention, other]
+            properties:
+              bucket: {type: integer}
+              samples: {type: integer}
+              spare: {type: integer}
+              contended: {type: integer}
+              unclaimed: {type: integer}
+              idle: {type: number}
+              busy: {type: number}
+              ready: {type: number}
+              convergence: {type: number}
+              review: {type: number}
+              dependencies: {type: number}
+              merge_wait: {type: number}
+              merging: {type: number}
+              attention: {type: number}
+              other: {type: number}
     ConflictHotspot:
       type: object
       description: One file's merge-loop rebase conflicts over the window (issue 1498).
@@ -7015,6 +7062,45 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/AgenticSupplyReport"
+        "401":
+          description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+  /pipeline:
+    get:
+      operationId: getPipelineSummary
+      x-cli:
+        command: [pipeline]
+        audience: operator
+      x-mcp:
+        exclude: true
+      summary: Fleet queue, slots and tracked PR stage counts sampled once per observed minute. No inference of causal bottlenecks.
+      security:
+        - hookSecret: []
+        - {}
+      parameters:
+        - name: since
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: ["24h", "7d", "30d", "90d"]
+          description: "The range (default 24h)."
+      responses:
+        "200":
+          description: The pipeline summary.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PipelineSummary"
+        "400":
+          description: Unknown range.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
         "401":
           description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
           content:

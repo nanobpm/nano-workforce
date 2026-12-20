@@ -9,7 +9,7 @@ import { readFileSync } from "node:fs";
 import { assert, assertEquals } from "#test-assert";
 import { assertThatInstance, byProcessId, createWasmEngineClient, type WasmEngineClient } from "@nanobpm/urban-testkit";
 import { REVIEW_WAIT_MAX_EXTENSIONS, reviewTimeoutExtension } from "./reviewWait.ts";
-import { consumeReview, reconcileReviewTimeout, type ReviewTimeoutReads, selectFreshReview } from "./service.ts";
+import { consumeReview, reconcileReviewTimeout, type ReviewTimeoutReads, selectFreshReview } from "./reviewStage.ts";
 import { reviewCasOpen } from "../test/reviewCas.ts";
 import { makeHandler } from "../workers/review-timeout-reconcile/worker.ts";
 

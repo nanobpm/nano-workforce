@@ -25,7 +25,7 @@ import { dirname, join, resolve } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { assertThatResponse, bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
-import { pollUserTasks } from "../app/service.ts";
+import { pollUserTasks } from "../app/escalationPasses.ts";
 
 const APP_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const DB_DIR = mkdtempSync(join(tmpdir(), "nwf-u7-"));

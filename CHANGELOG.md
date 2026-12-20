@@ -1,3 +1,37 @@
+## [0.306.0](https://github.com/nanobpm/nano-workforce/compare/v0.305.1...v0.306.0) (2026-12-20)
+
+### Features
+
+* **intent:** lower normalized issue intent and preview through the BPMN compiler ([#1686](https://github.com/nanobpm/nano-workforce/issues/1686)) ([40db3d7](https://github.com/nanobpm/nano-workforce/commit/40db3d7229f17ae457112aef4236685d1ecfee87)), closes [#1576](https://github.com/nanobpm/nano-workforce/issues/1576)
+
+### Bug Fixes
+
+* **closer-look:** grant assessor acceptance only once follow-up and comment are finalized ([#1691](https://github.com/nanobpm/nano-workforce/issues/1691)) ([c51e173](https://github.com/nanobpm/nano-workforce/commit/c51e173001ef4f021c9d3586e3a57b009c5ba30d)), closes [#1524](https://github.com/nanobpm/nano-workforce/issues/1524)
+* **friction:** compare-and-set fix checks on a fix revision ([#1690](https://github.com/nanobpm/nano-workforce/issues/1690)) ([e7dd6e5](https://github.com/nanobpm/nano-workforce/commit/e7dd6e59842eadf694122038087058986b612e58)), closes [#1604](https://github.com/nanobpm/nano-workforce/issues/1604)
+* **steward:** give the escalation-steward job a gh repo scope ([#1665](https://github.com/nanobpm/nano-workforce/issues/1665)) ([8c55075](https://github.com/nanobpm/nano-workforce/commit/8c550758811d5a0c3b443f1bb82f766b52c4d212)), closes [#1660](https://github.com/nanobpm/nano-workforce/issues/1660)
+
+### Code Refactoring
+
+* **service:** split app/service.ts into per-pass modules ([#1671](https://github.com/nanobpm/nano-workforce/issues/1671)) ([61a9377](https://github.com/nanobpm/nano-workforce/commit/61a93777384764ed80560df76568d8c0b1576a1d)), closes [#1473](https://github.com/nanobpm/nano-workforce/issues/1473) [#1594](https://github.com/nanobpm/nano-workforce/issues/1594) [#1506](https://github.com/nanobpm/nano-workforce/issues/1506)
+
+## [0.305.1](https://github.com/nanobpm/nano-workforce/compare/v0.305.0...v0.305.1) (2026-12-20)
+
+### Bug Fixes
+
+* **friction:** re-check fix records before each recurrence write ([#1684](https://github.com/nanobpm/nano-workforce/issues/1684)) ([6b9c768](https://github.com/nanobpm/nano-workforce/commit/6b9c768e78eb62cce1545df7ff307761de7133b6)), closes [#1607](https://github.com/nanobpm/nano-workforce/issues/1607)
+* **steward:** screen the full head review before authorizing a closer-look action ([#1570](https://github.com/nanobpm/nano-workforce/issues/1570)) ([eb87c99](https://github.com/nanobpm/nano-workforce/commit/eb87c992074cd00a0a1c3789c3caf53ab113f10f)), closes [#1523](https://github.com/nanobpm/nano-workforce/issues/1523)
+
+## [0.305.0](https://github.com/nanobpm/nano-workforce/compare/v0.304.0...v0.305.0) (2026-12-20)
+
+### Features
+
+* **intent:** validate and normalize explicit issue dependencies ([#1676](https://github.com/nanobpm/nano-workforce/issues/1676)) ([9f75d06](https://github.com/nanobpm/nano-workforce/commit/9f75d060c2a4f75a8cf83308a49585c53abda0f0)), closes [#1578](https://github.com/nanobpm/nano-workforce/issues/1578) [#1576](https://github.com/nanobpm/nano-workforce/issues/1576)
+
+### Code Refactoring
+
+* **graph:** extract the shared issue-to-merge lifecycle from sequenceIssues ([#1664](https://github.com/nanobpm/nano-workforce/issues/1664)) ([b893864](https://github.com/nanobpm/nano-workforce/commit/b893864abbc328f5e2a87112fd277bab862448b6)), closes [#1577](https://github.com/nanobpm/nano-workforce/issues/1577) [#1576](https://github.com/nanobpm/nano-workforce/issues/1576)
+* share one merge-tree conflict-path parser ([#1683](https://github.com/nanobpm/nano-workforce/issues/1683)) ([f4c9172](https://github.com/nanobpm/nano-workforce/commit/f4c91729b78730daa6a816ecb09f5f06129facb7)), closes [#1542](https://github.com/nanobpm/nano-workforce/issues/1542)
+
 ## [0.304.0](https://github.com/nanobpm/nano-workforce/compare/v0.303.0...v0.304.0) (2026-12-20)
 
 ### Features

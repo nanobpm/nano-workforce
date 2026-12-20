@@ -10,7 +10,7 @@ import { assert, assertEquals } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
 import { bootPreMigrated } from "#test-boot";
 import { afterAssessmentRelease, endAssessmentWait, ownedAssessmentWait, readCloserLook, replayCloserLook, retireAssessmentWait, writeCloserLook } from "./closerLook.ts";
-import { recordTerminationProvenance } from "./service.ts";
+import { recordTerminationProvenance } from "./prTermination.ts";
 
 const APP_ROOT = resolve(import.meta.dirname, "..");
 const KEY = "o/r#1";

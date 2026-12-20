@@ -2327,6 +2327,32 @@ test("listing byte accounting charges the whole response envelope, not just the 
   assertEquals(listed.bytes, Buffer.byteLength(JSON.stringify(p1), "utf8") + Buffer.byteLength(JSON.stringify(p2), "utf8"));
 });
 
+test("envelope metadata alone trips the listing byte ceiling; one page may overshoot it (#1585)", async () => {
+  const p1 = { items: [{ agentInstanceKey: "R1", status: "COMPLETED", completionDate: "2026-01-01T12:00:00.000Z" }], page: { totalItems: 2, endCursor: "c".repeat(500), hasMoreTotalItems: true } };
+  const p2 = { items: [{ agentInstanceKey: "R2", status: "COMPLETED", completionDate: "2026-01-01T13:00:00.000Z" }], page: { totalItems: 2, hasMoreTotalItems: false } };
+  const itemBytes = Buffer.byteLength(JSON.stringify(p1.items), "utf8") + Buffer.byteLength(JSON.stringify(p2.items), "utf8");
+  const p1Bytes = Buffer.byteLength(JSON.stringify(p1), "utf8");
+  // Every item body of BOTH pages fits under the ceiling; only page 1's cursor/metadata crosses it.
+  const maxBytes = itemBytes + 10;
+  assert(maxBytes < p1Bytes, "the ceiling must sit between the item bodies and the first envelope");
+  let fetched = 0;
+  const engine = {
+    searchAgentInstancesPage: async (q: { page?: { after?: string } }) => {
+      fetched += 1;
+      return q.page?.after ? p2 : p1;
+    },
+  } as any;
+  const listed = await listWindowAgentInstances(engine, { readStart: "2026-01-01T00:00:00.000Z", windowEnd: "2026-01-02T00:00:00.000Z" }, { maxBytes });
+  assertEquals(listed.truncated, true, "metadata bytes count toward the ceiling");
+  assertEquals(fetched, 1, "the ceiling stops further page fetches");
+  assertEquals(listed.pages, 1);
+  assertEquals(listed.runs.map((r) => r.agentInstanceKey), ["R1"]);
+  // The ceiling is a stop-after-threshold bound: the page that crosses it is still read in full.
+  assertEquals(listed.bytes, p1Bytes);
+  assert(listed.bytes > maxBytes, "one page may overshoot the ceiling");
+  assertEquals(listed.resumeAfter, "c".repeat(500));
+});
+
 test("in-progress claims are scoped per data layer — another database's sweep never replays (#1536)", async () => {
   await withData(async (dataA) => {
     await withData(async (dataB) => {
@@ -2429,3 +2455,42 @@ test("issue #1623 review: an excerpt quoting a later group's heading never makes
     assert(digestOmittedIds({ start: "a", end: "b" }, signals, [], max).has("s2"), `max=${max}: s2 heading absent but reported shown`);
   }
 });
+
+// Issue #1607: an outage or fix recorded while a GitHub lookup is in flight must gate the next write.
+function racingRecurrence(closed: boolean) {
+  const sweepKey = "race-1607";
+  const open = [{ number: 9, url: "https://github.com/acme/friction/issues/9", title: "t", body: fingerprintMarker("redirect-blocked"), ...(closed ? { state: "closed" as const, stateReason: "completed" } : {}) }];
+  const stub = githubStub(open);
+  const state = { outage: false, fixed: false };
+  const observed = () => (state.outage ? { occurrences: 0, runs: 0 } : { occurrences: 1e9, runs: 1e9 });
+  const deps = { github: stub.github, config: CONFIG, window: WINDOW, observed, leaseHeld: HELD, evidenceLinks: NOLINKS, hasFix: () => state.fixed, sweepKey };
+  return { ...stub, state, deps };
+}
+
+for (const kind of ["outage", "fixed"] as const) {
+  test(`#1607: ${kind} recorded during the comment lookup → no recurrence comment, no reopen`, async () => {
+    const r = racingRecurrence(true);
+    const list = r.github.listComments;
+    r.github.listComments = async (repo, n) => {
+      const out = await list(repo, n);
+      r.state[kind] = true;
+      return out;
+    };
+    const res = await fileFindings(r.deps, parseFindings([finding({ occurrences: 1, runs: 1 })]).findings);
+    assertEquals(r.calls, ["list", "comments:9"]);
+    assertEquals(res.updated, []);
+    assertEquals(res.skipped, 1);
+  });
+
+  test(`#1607: ${kind} recorded during the recurrence comment write → no reopen`, async () => {
+    const r = racingRecurrence(true);
+    const post = r.github.comment;
+    r.github.comment = async (repo, n, body) => {
+      const out = await post(repo, n, body);
+      r.state[kind] = true;
+      return out;
+    };
+    await fileFindings(r.deps, parseFindings([finding({ occurrences: 1, runs: 1 })]).findings);
+    assertEquals(r.calls, ["list", "comments:9", "comment:9"]);
+  });
+}

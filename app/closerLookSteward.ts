@@ -117,6 +117,9 @@ export function decideCloserLook(input: {
   /** Every other free-text field of the decision (evidence, rationale) — scanned for abstain
    *  categories too, so a finding reported anywhere in the decision reaches the policy. */
   decisionTexts?: readonly (string | null | undefined)[];
+  /** Reviewer-authored prose (e.g. the full head Copilot review, issue #1523): scanned for abstain
+   *  categories ONLY — never for the agent's own uncertainty, since a reviewer may voice doubt. */
+  reviewTexts?: readonly (string | null | undefined)[];
 }): CloserLookDecision {
   const { assessment, priorRounds, maxRounds } = input;
   if (priorRounds > maxRounds) {
@@ -125,7 +128,7 @@ export function decideCloserLook(input: {
       reason: `abstained: loop guard — the steward already assessed this PR's closer-look gate ${priorRounds}× (cap ${maxRounds}, incl. the default accept) and it escalated again; a human must decide`,
     };
   }
-  const category = closerLookAbstainCategory([input.question, assessment?.findings, assessment?.reason, assessment?.instructions, ...(input.decisionTexts ?? [])]);
+  const category = closerLookAbstainCategory([input.question, assessment?.findings, assessment?.reason, assessment?.instructions, ...(input.decisionTexts ?? []), ...(input.reviewTexts ?? [])]);
   if (category !== null) {
     return { kind: "abstain", reason: `abstained: the closer-look finding touches ${category} — human-only` };
   }
@@ -289,13 +292,14 @@ export async function loadStewardGrants(data: DataLayer, prKey: string): Promise
   } catch {
     return new Map();
   }
-  // Host-recorded closer-look ASSESSOR acceptances (app/closerLookAssessor.ts writes the row before it
-  // posts its agent-attributed accept comment): the row, not the public comment text, is the grant. A
+  // Host-recorded closer-look ASSESSOR acceptances: the row, not the public comment text, is the grant.
+  // app/closerLookAssessor.ts writes a pending accept row BEFORE it files the follow-up and posts the
+  // acceptance comment, so only a FINISHED row (follow-up recorded + comment finalized) grants (#1524). A
   // read failure here grants no assessor acceptance but keeps the steward grants (fail closed per source).
   try {
     const accepted = data
       .source()
-      .db.all<{ head_sha: string }>("SELECT head_sha FROM closer_look_assessments WHERE pr_key = ? AND decision = 'accept'", [prKey]);
+      .db.all<{ head_sha: string }>("SELECT head_sha FROM closer_look_assessments WHERE pr_key = ? AND decision = 'accept' AND followup_url IS NOT NULL AND followup_url <> '' AND comment_posted = 1", [prKey]);
     for (const a of accepted) grants.set(assessorGrantKey(prKey, a.head_sha), a.head_sha);
   } catch {
     // no assessor grants

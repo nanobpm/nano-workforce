@@ -22,8 +22,8 @@
 import { escalationExpectedFields } from "../app/agentCompletion.ts";
 import { listEnvelope, withProcessInstanceKey } from "../app/apiShape.ts";
 import { resolveEngineAddress } from "../app/enginePreflight.ts";
+import { engineOpenEscalationKeys, reconcileEscalationInbox } from "../app/escalationPasses.ts";
 import { applyEscalationFilter, parseEscalationFilter } from "../app/listFilters.ts";
-import { engineOpenEscalationKeys, reconcileEscalationInbox } from "../app/service.ts";
 import { toEscalationView, userTasks } from "../app/userTasks.ts";
 import { envVar } from "../app/version.ts";
 import { defineOperation } from "../nano-generated/operations.ts";

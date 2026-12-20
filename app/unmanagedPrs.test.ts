@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { beforeEach, test } from "node:test";
 import { assertEquals } from "#test-assert";
-import { isManagedPrRow } from "./service.ts";
+import { isManagedPrRow } from "./unmanagedPrPass.ts";
 import {
   autoAdoptDecision,
   autoAdoptPolicy,

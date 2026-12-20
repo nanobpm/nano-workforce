@@ -16,7 +16,7 @@ import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import { withTrackingViews } from "../test/trackingViews.ts";
 import { READINESS_READY_MESSAGE } from "./readiness.ts";
-import { isFreshReview, pollReviews } from "./service.ts";
+import { isFreshReview, pollReviews } from "./reviewStage.ts";
 
 function memTable(rows: any[], key: string) {
   return {

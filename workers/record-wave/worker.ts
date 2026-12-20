@@ -26,7 +26,7 @@ import {
   planTasks,
 } from "../../app/plan.ts";
 import { significantFiles } from "../../app/prOverlap.ts";
-import { parsePr } from "../../app/service.ts";
+import { parsePr } from "../../app/prParse.ts";
 import { parseTaskDelta, readTaskDeltas, recordTaskDelta } from "../../app/taskDelta.ts";
 import { shouldRunTrialMerge, type TrialMergeHead } from "../../app/trialMerge.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";

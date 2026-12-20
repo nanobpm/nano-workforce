@@ -208,6 +208,24 @@ test("collect worker: a closer-look gate on NON-opted-in work stays human-only (
   });
 });
 
+test("collect worker: emits the gh repo scope for every claimed subject (issue #1660)", async () => {
+  await withApp(async (data, run) => {
+    await seedEscalation(data, { userTaskKey: "UT-A", processKey: "PI-A", optedIn: true, subjectKey: "o/r#1" });
+    await seedEscalation(data, { userTaskKey: "UT-B", processKey: "PI-B", optedIn: true, subjectKey: "o/s#2" });
+    const out = (await run()) as Record<string, unknown>;
+    assertEquals(out.eligibleCount, 2);
+    assertEquals(out["io.nanobpm.agentTask"], { task: { repos: ["https://github.com/o/r", "https://github.com/o/s"] } });
+  });
+});
+
+test("collect worker: no gh scope on an empty tick (issue #1660)", async () => {
+  await withApp(async (_data, run) => {
+    const out = (await run()) as Record<string, unknown>;
+    assertEquals(out.eligibleCount, 0);
+    assertEquals("io.nanobpm.agentTask" in out, false);
+  });
+});
+
 // ── Issue #1637: readiness auto-acknowledge ──────────────────────────────────────────────────────
 
 async function withReadinessApp(
