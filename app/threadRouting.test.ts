@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { assertEquals, assertStringIncludes } from "#test-assert";
 import { evaluateConvergeGate } from "./convergeGate.ts";
 import type { ReviewThread } from "./github.ts";
-import { classifyThread, isDisputeReply, routeThreads, routineThreads, threadEscalations } from "./threadRouting.ts";
+import { classifyThread, isDisputeReply, isRemediationAttempt, routeThreads, routineThreads, threadEscalations } from "./threadRouting.ts";
 
 const AGENT = "\n<!-- nano-agent -->";
 const t = (o: Partial<ReviewThread>): ReviewThread => ({ isResolved: false, path: "app/a.ts", bodies: ["Null check missing here."], ...o });
@@ -113,4 +113,28 @@ test("dedupe preserves every constituent thread's link and previous actions (bot
     assertStringIncludes(reason, "Tried a fix.");
     assertStringIncludes(reason, "no, wrong");
   }
+});
+
+test("affirmative subject-prefixed disagreement is a dispute (#1742 review)", () => {
+  for (const body of [`I disagree with this finding.${AGENT}`, `This is not a bug.${AGENT}`, `We respectfully disagree.${AGENT}`, `This isn't an issue.${AGENT}`]) {
+    assertEquals(isDisputeReply(body), true, body);
+  }
+});
+
+test("dispute phrases in fenced, indented or HTML-quoted examples are ignored", () => {
+  for (const body of [
+    "Fixed in abc.\n\n```\nWon't fix: by design\n```" + AGENT,
+    "Fixed in abc.\n\n    Won't fix: by design" + AGENT,
+    "Fixed in abc.\n<blockquote>\nWon't fix: by design\n</blockquote>" + AGENT,
+  ]) {
+    assertEquals(isDisputeReply(body), false, body);
+  }
+});
+
+test("closing markers in quoted/fenced examples or inline mentions are not remediation attempts", () => {
+  const quoted = `Working on it; the reply will end with:\n> <!-- nano-disposition: closed -->${AGENT}`;
+  const fenced = "Still investigating, e.g.\n```\n<!-- nano-disposition: closed -->\n```" + AGENT;
+  const inline = `Investigating; will add \`<!-- nano-disposition: closed -->\` when done.${AGENT}`;
+  for (const body of [quoted, fenced, inline]) assertEquals(isRemediationAttempt(body), false, body);
+  assertEquals(classifyThread(t({ bodies: ["x", quoted, fenced] })).route, "remediate");
 });

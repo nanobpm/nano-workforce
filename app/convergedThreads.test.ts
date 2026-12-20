@@ -216,3 +216,15 @@ test("threadHealRoute re-polls on a transient error and on a fully healed PR, ha
   assert.equal(await threadHealRoute(() => Promise.reject(new Error("HTTP 502 Bad Gateway"))), "repoll");
   assert.equal(await threadHealRoute(() => Promise.reject(new Error("HTTP 404 Not Found"))), "handoff");
 });
+
+test("a DISPUTED finding is never auto-resolved — it stays open for human escalation (#1701)", async () => {
+  const declined = t("T9", ["finding", "Declined, false positive — validated upstream.\n\n<!-- nano-disposition: closed -->\n<!-- nano-agent -->"]);
+  assert.equal(hasRecordedDisposition(declined), false);
+  const resolved: string[] = [];
+  const out = await resolveConvergedThreads([declined], async (id) => {
+    resolved.push(id);
+    return true;
+  });
+  assert.deepEqual(resolved, []);
+  assert.equal(out.threads[0]?.isResolved, false);
+});

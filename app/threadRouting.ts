@@ -12,6 +12,7 @@
 // resolved — this only decides who is asked to dispose of it. The merge gates are untouched.
 // Distinct from #1661 (retrying the resolution of already-dispositioned threads).
 
+import { hasClosedDispositionLine, isDisputeReply } from "./convergedThreads.ts";
 import type { ReviewThread } from "./github.ts";
 import { hasAgentAttributionLine } from "./operatorFeedback.ts";
 
@@ -30,28 +31,12 @@ const SENSITIVE_PATH_PATTERNS: readonly RegExp[] = [
 const DESIGN_CHOICE_PATTERN =
   /\b(design (choice|decision)|architectur(e|al) (choice|decision|concern)|trade-?off|should (we|this|the team) (instead|consider|decide)|product decision|needs? (a )?(human|maintainer|team) decision)\b/i;
 
-/** An AFFIRMATIVE disposition statement with which the run disputes a finding (a reasoned
- * won't-fix). Anchored at the start of an UNQUOTED line, so a negated explanation ("This was not
- * intentional; corrected in abc123") or quoted reviewer text (`> … by design …`) never matches. */
-const DISPUTE_LINE_PATTERN =
-  /^\s*(?:[*_]{1,2})?(declined|won'?t fix|will not fix|push(?:ing)? back|disagree|false positive|not (?:a|an) (?:bug|issue)|(?:this is |it is |it's )?(?:intentional|by design))\b/i;
+export { isDisputeReply };
 
-/** The marker a reply carries when it records a COMPLETED remediation (fixed or declined) — the
- * evidence of one remediation attempt. A progress update ("Investigating…") carries none. */
-const DISPOSITION_MARKER = /<!--\s*nano-disposition:\s*closed\s*-->/i;
-
-/** True iff the reply affirmatively disputes the finding (quoted lines and comments ignored). */
-export function isDisputeReply(body: string): boolean {
-  return body
-    .replace(/<!--[\s\S]*?-->/g, "")
-    .split("\n")
-    .filter((l) => !l.trim().startsWith(">"))
-    .some((l) => DISPUTE_LINE_PATTERN.test(l));
-}
-
-/** True iff the reply evidences a completed remediation attempt (not a mere progress update). */
+/** True iff the reply evidences a completed remediation attempt (not a mere progress update): a
+ * STANDALONE prose closing marker — the canonical check shared with thread auto-resolution. */
 export function isRemediationAttempt(body: string): boolean {
-  return DISPOSITION_MARKER.test(body);
+  return hasClosedDispositionLine(body);
 }
 
 /** Agent remediation attempts on one still-open thread after which it is a repeated failure. */

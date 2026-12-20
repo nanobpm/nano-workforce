@@ -27,9 +27,23 @@ import { hasAgentAttributionLine, isTrustedAuthor, markdownProseLines } from "./
 /** The explicit closing-disposition marker (a line of its own in the agent's final reply). */
 export const NANO_DISPOSITION_CLOSED_MARKER = "<!-- nano-disposition: closed -->";
 
-function hasClosedDispositionLine(body: string): boolean {
-  // Prose lines only: a marker inside a fenced/indented code example is not a disposition.
+/** True iff `body` carries the closing marker as a standalone PROSE line (canonical check: a marker
+ * inside a fenced/indented/quoted example or mentioned inline is not a disposition). */
+export function hasClosedDispositionLine(body: string): boolean {
   return markdownProseLines(body).some((l) => l.trim() === NANO_DISPOSITION_CLOSED_MARKER);
+}
+
+/** An AFFIRMATIVE statement disputing a finding (a reasoned won't-fix), anchored at the start of a
+ * prose line, so a negated explanation ("This was not intentional; fixed") never matches. */
+const DISPUTE_LINE_PATTERN =
+  /^\s*(?:[*_]{1,2})?(?:declined|won'?t fix|will not fix|push(?:ing)? back|(?:i |we )?(?:strongly |respectfully )?disagree|false positive|(?:this |that |it )?(?:is not|isn'?t|'s not) (?:a|an) (?:bug|issue|problem)|not (?:a|an) (?:bug|issue)|(?:this is |it is |it's )?(?:intentional|by design))\b/i;
+
+/** True iff the reply affirmatively disputes the finding. Only prose lines count: quotes, HTML
+ * quotations, fenced/indented code and HTML comments are examples, never a dispute. */
+export function isDisputeReply(body: string): boolean {
+  return markdownProseLines(body)
+    .map((l) => l.replace(/<!--[\s\S]*?-->/g, ""))
+    .some((l) => DISPUTE_LINE_PATTERN.test(l));
 }
 
 /** True when `t` is an unresolved thread whose finding the loop already dispositioned (see above). Pure. */
@@ -40,6 +54,9 @@ export function hasRecordedDisposition(t: ReviewThread): boolean {
   if (root === undefined || last === undefined || t.bodies.length < 2) return false;
   if (hasAgentAttributionLine(root)) return false;
   if (!isTrustedAuthor(t.lastAssociation, t.lastLogin)) return false;
+  // A DISPUTED finding is a human decision (issue #1701): never auto-resolve it, so the routing
+  // policy escalates it instead of the dispute silently closing the thread.
+  if (t.bodies.slice(1).some((b) => hasAgentAttributionLine(b) && isDisputeReply(b))) return false;
   return hasAgentAttributionLine(last) && hasClosedDispositionLine(last);
 }
 
