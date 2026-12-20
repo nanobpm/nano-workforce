@@ -89,6 +89,8 @@ export const STEWARD_NEVER_RESOLVE_ELEMENTS: ReadonlySet<string> = new Set([
   "readiness-escalation-pf",
   // Repo-lock drain timeout (issue #1318) — its abandon arm ends the run; a human decides.
   "lock-drain-escalation",
+  // Issue claimed by another login (issue #1349) — taking over another's work is a human decision.
+  "issue-claim-escalation",
   // Human-only terminal acknowledgements — a blocked run / a conformance shortfall / an empty plan are
   // exactly the "the automatic path produced nothing usable" cases a human must adjudicate.
   "feature-blocked",
