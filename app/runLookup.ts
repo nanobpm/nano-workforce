@@ -13,7 +13,7 @@ import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { humanizeMs } from "./agentSlaEscalation.ts";
 import { type AssessorDecision, listAssessments } from "./closerLookAssessor.ts";
 import { epicIsAcknowledgeable } from "./delivery.ts";
-import { DELIVERY_GRAPH_TERMINAL_STATUSES, deliveryGraphRunsTracking } from "./deliveryGraphRun.ts";
+import { DELIVERY_GRAPH_TERMINAL_STATUSES, deliveryGraphRunsTracking, effectiveDeliveryRunStatus } from "./deliveryGraphRun.ts";
 import { blockedOnOf } from "./effectiveSettings.ts";
 import { deriveFeatureDelivery, featureRunsTracking } from "./feature.ts";
 import { isFeatureDismissableTerminal } from "./featureReadModel.ts";
@@ -524,8 +524,9 @@ export async function lookupRun(data: DataLayer, engine: Engine | undefined, key
   const run = await deliveryGraphRunsTracking(data).get(key);
   if (run) {
     const [d]: ActiveDelivery[] = await projectDeliveryRows(data, [run]);
-    const terminal = DELIVERY_GRAPH_TERMINAL_STATUSES.some((s) => s === run.derived_status);
-    const status = d.incident && !terminal ? d.status : await effectiveStatus(data, run.derived_status, run.process_key);
+    const runStatus = effectiveDeliveryRunStatus(run);
+    const terminal = DELIVERY_GRAPH_TERMINAL_STATUSES.some((s) => s === runStatus);
+    const status = d.incident && !terminal ? d.status : await effectiveStatus(data, runStatus, run.process_key);
     return {
       key,
       kind: "delivery",

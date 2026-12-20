@@ -8,6 +8,7 @@
 // release racing in this process can never both read the same snapshot and over-grant.
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
+import { effectiveDeliveryRunStatus } from "./deliveryGraphRun.ts";
 import { activeStatusesFor, trackingTargetFor } from "./instanceTracking.ts";
 import { parsePr } from "./prParse.ts";
 import { type LockEntry, type LockMode, planGrants } from "./repoLock.ts";
@@ -444,11 +445,13 @@ async function isLiveGraphIncarnation(data: DataLayer, runKey: string, processKe
   // projection, not the base `status`, so the base column still says `running` after a cancel.
   const gv = trackingTargetFor("delivery_graph_runs");
   const active = new Set(activeStatusesFor("delivery_graph_runs"));
-  const bound = await db.query<{ run_key: string; status: string }>(
-    `SELECT "run_key", "${gv.statusColumn}" AS "status" FROM "${gv.view}" WHERE "process_key" = ?`,
+  // Mismatch-aware (issue #1494 review): a flagged `running` row whose instance reads terminal while its
+  // elements are still ACTIVE is live, so its steps can still acquire.
+  const bound = await db.query<{ run_key: string; status: string; derived_status: string; engine_mismatch: string | null }>(
+    `SELECT "run_key", "status", "${gv.statusColumn}" AS "derived_status", "engine_mismatch" FROM "${gv.view}" WHERE "process_key" = ?`,
     [processKey],
   );
-  if (bound.some((r) => runKey.startsWith(`${r.run_key}:`))) return bound.some((r) => runKey.startsWith(`${r.run_key}:`) && active.has(r.status));
+  if (bound.some((r) => runKey.startsWith(`${r.run_key}:`))) return bound.some((r) => runKey.startsWith(`${r.run_key}:`) && active.has(effectiveDeliveryRunStatus(r)));
   const ownerKey = graphRunKeyOfLock(runKey);
   if (ownerKey === null) return true;
   const owners = await db.query<{ run_key: string }>(`SELECT "run_key" FROM "delivery_graph_runs" WHERE "run_key" = ?`, [ownerKey]);
@@ -1568,9 +1571,12 @@ async function sweepTerminalPrRunLocks(
  *    an empty lock set (the fence and the cleanup do not share a mutex across repos).
  * A row bound to a process key other than its run's current one (a superseded instance) is released too;
  * an unbound row of a still-active run, and a key no graph run claims, are left alone.
+ * `retain` names graph runs whose owner check was INCONCLUSIVE this pass (an engine read failed before
+ * a mismatch could be flagged): their locks are kept until a successful check confirms they can go
+ * (issue #1494 review — fail closed, never release a lock whose gates may still be ACTIVE).
  * Returns the number of rows released.
  */
-export async function sweepStrandedGraphLocks(data: DataLayer, engine: LockEngine | null): Promise<number> {
+export async function sweepStrandedGraphLocks(data: DataLayer, engine: LockEngine | null, retain: ReadonlySet<string> = new Set()): Promise<number> {
   const db = data.open();
   const rows = await db.query<{ repo: string; run_key: string; process_key: string | null }>(
     `SELECT "repo", "run_key", "process_key" FROM "repo_locks" WHERE "state" != '${RELEASED}' AND "state" != '${ADMITTED}'`,
@@ -1590,16 +1596,17 @@ export async function sweepStrandedGraphLocks(data: DataLayer, engine: LockEngin
   const runs = new Map<string, { process_key: string | null; status: string }>();
   for (let i = 0; i < ownerKeys.length; i += 500) {
     const chunk = ownerKeys.slice(i, i + 500);
-    const found = await db.query<{ run_key: string; process_key: string | null; status: string }>(
-      `SELECT "run_key", "process_key", "${gv.statusColumn}" AS "status" FROM "${gv.view}" WHERE "run_key" IN (${chunk.map(() => "?").join(",")})`,
+    const found = await db.query<{ run_key: string; process_key: string | null; status: string; derived_status: string; engine_mismatch: string | null }>(
+      `SELECT "run_key", "process_key", "status", "${gv.statusColumn}" AS "derived_status", "engine_mismatch" FROM "${gv.view}" WHERE "run_key" IN (${chunk.map(() => "?").join(",")})`,
       chunk,
     );
-    for (const r of found) runs.set(r.run_key, r);
+    // Mismatch-aware (issue #1494 review): see isLiveGraphIncarnation.
+    for (const r of found) runs.set(r.run_key, { process_key: r.process_key, status: effectiveDeliveryRunStatus(r) });
   }
   for (const row of rows) {
     const ownerKey = graphRunKeyOfLock(row.run_key);
     const owner = ownerKey === null ? undefined : runs.get(ownerKey);
-    if (!owner) continue;
+    if (!owner || (ownerKey !== null && retain.has(ownerKey))) continue;
     const live = active.has(owner.status) && (row.process_key === null || row.process_key === owner.process_key);
     if (live) continue;
     if ((await releaseRepoLock(data, engine, { repo: row.repo, runKey: row.run_key, processKey: row.process_key })).released) released++;
