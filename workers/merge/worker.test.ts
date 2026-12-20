@@ -2709,3 +2709,35 @@ test("pr.merge #899: a still-open base is left untouched", async () => {
     assertEquals(retargets, []);
   });
 });
+
+test("pr.merge #899: a redelivery after the resolution insert replays the re-arm instead of landing", async () => {
+  await withGithub(mergifyRoutes, async () => {
+    const { app, stores } = fakeApp();
+    const retargets: string[] = [];
+    const job = { ...DEAD_END_JOB, jobKey: "job-1" };
+    const first = (await deadEndHandler({ landed: "landed", compare: "behind" }, retargets)(job, app)) as Record<string, unknown>;
+    assertEquals(first.deadEndRebase, false);
+    // Completion failed; the job is redelivered and now sees the default base and no pending recovery.
+    const again = (await deadEndHandler({ landed: "unknown", compare: "behind", base: "main" }, retargets)(job, app)) as Record<string, unknown>;
+    assertEquals(again.mergeStatus, "dead-end-base");
+    assertEquals(again.deadEndRebase, false);
+    assertEquals(again.deadEndBase, "feat/x");
+    assertEquals(retargets, ["main"]);
+    // A DIFFERENT job (the post-re-arm attempt) is not re-armed again.
+    const next = (await deadEndHandler({ landed: "unknown", compare: "behind", base: "main" }, retargets)({ ...DEAD_END_JOB, jobKey: "job-2" }, app)) as Record<string, unknown>;
+    assertEquals(next.mergeStatus === "dead-end-base", false);
+    assertEquals(stores.merges.filter((r) => r.outcome === "dead-end-resolved").length, 1);
+  });
+});
+
+test("pr.merge #899: a pending recovery never overwrites an operator-retargeted open parent", async () => {
+  await withGithub(mergifyRoutes, async () => {
+    const { app, stores } = fakeApp();
+    stores.merges.push({ id: 1, pr_key: "acme/widgets#7", method: "base-guard", outcome: "dead-end-intent", detail: DEAD_END_INTENT_DETAIL });
+    const retargets: string[] = [];
+    const out = (await deadEndHandler({ landed: "open", compare: "diverged", base: "feat/y" }, retargets)(DEAD_END_JOB, app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "blocked");
+    assertEquals(String(out.question).includes("now targets 'feat/y'"), true);
+    assertEquals(retargets, []);
+  });
+});

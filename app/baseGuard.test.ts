@@ -12,6 +12,7 @@ import {
   deadEndQuestion,
   encodeDeadEndIntent,
   encodeDeadEndReplay,
+  resolvedRearmForJob,
   shq,
   isDeadEndBase,
   landedElsewhereQuestion,
@@ -211,4 +212,25 @@ test("#899: successive resolutions and post-resolution replays keep the retained
   // And a resolution after that replay keeps both handoffs.
   const again = [...replayed, row(5, DEAD_END_RESOLVED, encodeDeadEndResolved("feat/x", "main", H2))];
   assertEquals(pendingDeadEnd(again, "", H3), { oldBase: "feat/x", cutoff: CUT, dispatches: 2, dispatchedByCurrentJob: false });
+});
+
+test("advanceDeadEnd: a base retargeted elsewhere by an operator pauses without retargeting", async () => {
+  const calls: string[] = [];
+  const d = { retarget: async (_r: string, _n: number, b: string) => (calls.push(b), "updated" as const), compare: async () => ({ status: "behind" }) };
+  const r = await advanceDeadEnd({ ...ARGS, prBase: "feat/y" }, d);
+  assertEquals(r.kind, "failed");
+  assertEquals(calls, []);
+});
+
+test("resolvedRearmForJob: only the resolving job's own re-arm on the same head is replayed", () => {
+  const rows = [
+    { id: 1, method: "base-guard", outcome: "dead-end-intent", detail: JSON.stringify({ oldBase: "feat/x", cutoff: CUT }) },
+    { id: 2, method: "base-guard", outcome: "dead-end-resolved", detail: encodeDeadEndResolved("feat/x", "main", "a".repeat(40), { rearm: true, jobKey: "j1" }) },
+  ];
+  assertEquals(resolvedRearmForJob(rows, "j1", "a".repeat(40)), "feat/x");
+  assertEquals(resolvedRearmForJob(rows, "j2", "a".repeat(40)), null);
+  assertEquals(resolvedRearmForJob(rows, "j1", "b".repeat(40)), null);
+  assertEquals(resolvedRearmForJob(rows, "", "a".repeat(40)), null);
+  const noRearm = [rows[0], { ...rows[1], detail: encodeDeadEndResolved("feat/x", "main", "a".repeat(40), { rearm: false, jobKey: "j1" }) }];
+  assertEquals(resolvedRearmForJob(noRearm, "j1", "a".repeat(40)), null);
 });

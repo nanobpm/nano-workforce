@@ -201,6 +201,30 @@ export function pendingDeadEnd(
   return { oldBase: pending.oldBase, cutoff: pending.cutoff, dispatches: pending.handoffs.size - (mine ? 1 : 0), dispatchedByCurrentJob: mine };
 }
 
+/** The re-arm decision a resolution recorded for `currentJobKey`: when this job's own LAST base-guard
+ * row is a resolution that re-armed (the retarget happened in this job) for the same head, a
+ * redelivery (its completion failed after the insert) must replay that re-arm — it now sees the
+ * default base and no pending recovery, and would otherwise land without the new base's readiness.
+ * Returns the old base to re-arm for, or `null`. */
+export function resolvedRearmForJob(
+  rows: readonly { id?: unknown; method?: unknown; outcome?: unknown; detail?: unknown }[],
+  currentJobKey: string,
+  currentHead: string | null,
+): string | null {
+  if (!currentJobKey) return null;
+  const own = rows
+    .map((r, idx) => ({ r, ord: typeof r.id === "number" ? r.id : idx }))
+    .filter(({ r }) => r.method === "base-guard")
+    .sort((a, b) => a.ord - b.ord);
+  const last = own.at(-1)?.r;
+  if (!last || last.outcome !== DEAD_END_RESOLVED) return null;
+  const j = parseDetail(last.detail);
+  if (j?.rearm !== true || j.jobKey !== currentJobKey) return null;
+  if (!j || typeof j.oldBase !== "string" || !j.oldBase) return null;
+  if (currentHead !== null && j.head !== currentHead) return null;
+  return j.oldBase;
+}
+
 /** Did the old base land as real ancestry of the default branch (a merge commit / fast-forward)?
  * `compare/<default>...<old-base>` reads `behind`/`identical` exactly when every old-base commit is
  * already in the default branch. Anything else (`ahead`/`diverged` — the squash/rebase case — or an
@@ -272,6 +296,17 @@ export function landedElsewhereQuestion(repo: string, prNumber: number, oldBase:
   );
 }
 
+/** The question for a pending dead-end fix whose PR was retargeted (not by the loop) onto a branch
+ * that is neither the dead old base nor the default branch: the loop never overwrites that choice. */
+export function retargetedElsewhereQuestion(repo: string, prNumber: number, oldBase: string, prBase: string, defaultBranch: string): string {
+  return (
+    `Dead-end base recovery paused: this PR was stacked on '${oldBase}' (already merged), but it now targets '${prBase}', ` +
+    `which is neither '${oldBase}' nor '${defaultBranch}'. The merge loop will not overwrite that base. ` +
+    `If '${prBase}' is intended, make sure the PR contains only its own commits on top of it and reply to retry; ` +
+    `otherwise retarget it (gh pr edit ${prNumber} --repo ${shq(repo)} --base ${shq(defaultBranch)}) and reply to retry.`
+  );
+}
+
 /** Advance a pending dead-end fix one step. Idempotent and re-derived from GitHub on every call, so
  * a redelivery or an unconfirmed replay resumes where it stopped:
  *   1. retarget the PR onto the default branch if it does not target it yet;
@@ -294,6 +329,12 @@ export async function advanceDeadEnd(
 ): Promise<DeadEndStep> {
   const { repo, prNumber, oldBase, defaultBranch, cutoff } = args;
   let retargeted = false;
+  // Only the loop's OWN retarget (old base -> default branch) is automatic. A PR that now targets a
+  // third branch was retargeted by someone else (an operator re-stacking it onto a still-open
+  // parent): overwriting that with the default branch could land it before its new parent, so pause.
+  if (args.prBase !== defaultBranch && args.prBase !== oldBase) {
+    return { kind: "failed", question: retargetedElsewhereQuestion(repo, prNumber, oldBase, args.prBase, defaultBranch) };
+  }
   if (args.prBase !== defaultBranch) {
     let res: "updated" | null;
     try {
@@ -334,6 +375,11 @@ export async function advanceDeadEnd(
 
 /** The `DEAD_END_RESOLVED` audit detail: binds the resolution to the head SHA it was verified against,
  * so {@link pendingDeadEnd} revalidates when the live head differs. */
-export function encodeDeadEndResolved(oldBase: string, defaultBranch: string, head: string | null): string {
-  return JSON.stringify({ oldBase, defaultBranch, head, note: `dead-end base '${oldBase}' resolved onto '${defaultBranch}'` });
+export function encodeDeadEndResolved(
+  oldBase: string,
+  defaultBranch: string,
+  head: string | null,
+  decision: { rearm: boolean; jobKey: string } = { rearm: false, jobKey: "" },
+): string {
+  return JSON.stringify({ oldBase, defaultBranch, head, rearm: decision.rearm, jobKey: decision.jobKey, note: `dead-end base '${oldBase}' resolved onto '${defaultBranch}'` });
 }

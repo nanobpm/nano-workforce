@@ -42,6 +42,7 @@ import {
   encodeDeadEndResolved,
   landedElsewhereQuestion,
   pendingDeadEnd,
+  resolvedRearmForJob,
 } from "../../app/baseGuard.ts";
 import { loadStewardGrants } from "../../app/closerLookSteward.ts";
 import { type HeadReader, makeDefaultReadHead } from "../../app/currentHead.ts";
@@ -822,6 +823,12 @@ export function makeHandler(deps: {
       pending = { oldBase: guard.base, cutoff, dispatches: 0, dispatchedByCurrentJob: false };
     }
   }
+  // A redelivery of the job that resolved-and-re-armed (its completion failed after the resolution
+  // insert) sees the default base and no pending recovery: replay the recorded re-arm, never land.
+  const replayedRearm = pending ? null : resolvedRearmForJob(auditRows, jobKey, verifiedHead ?? null);
+  if (replayedRearm !== null) {
+    return { mergeStatus: "dead-end-base", deadEndRebase: false, deadEndBase: replayedRearm, deadEndRebaseBrief: null };
+  }
   if (pending) {
     const open = pending;
     if (!guard?.base || !guard.defaultBranch) {
@@ -869,7 +876,7 @@ export function makeHandler(deps: {
         pr_key: prKey,
         outcome: DEAD_END_RESOLVED,
         method: "base-guard",
-        detail: encodeDeadEndResolved(open.oldBase, defaultBranch, verifiedHead ?? null),
+        detail: encodeDeadEndResolved(open.oldBase, defaultBranch, verifiedHead ?? null, { rearm: next.kind === "rearm", jobKey }),
         at: now,
       });
       if (next.kind === "rearm") {
