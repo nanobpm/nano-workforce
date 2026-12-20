@@ -4,7 +4,7 @@
 // rate-limit classification of a batched response.
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
-import { fetchPrState, POLL_PASS_SNAPSHOT_MAX_MS, prefetchPrSnapshots, prSnapshots, runInPollPass, withPrWrite } from "./github.ts";
+import { fetchPrState, POLL_PASS_SNAPSHOT_MAX_MS, prefetchPrSnapshots, prSnapshots, runInPollPass, updatePrBase, withPrWrite } from "./github.ts";
 import { classifyGithubError } from "./githubTransient.ts";
 import { buildBatchQuery, fetchPrSnapshot, fingerprintOf, type GraphqlPost, PR_FINGERPRINT_FIELDS, PR_SNAPSHOT_FIELDS, PrSnapshotStore, refreshPrSnapshots } from "./prSnapshot.ts";
 
@@ -454,4 +454,19 @@ test("#1344 a read started after the last write cannot repopulate a pruned PR wi
   store.retain([]);
   assert.equal(store.put(snapOf({ state: "OPEN" }), staleEpoch, staleTicket), false);
   assert.equal(store.get("o/r", 1), null);
+});
+
+test("#899 retargeting a PR's base runs under the write fence (drops the snapshot cached against the old base)", async () => {
+  const t = fakeTransport(new Map([[8, prNode(8)]]));
+  await fetchPrSnapshot(prSnapshots, t.post, "o/retarget", 8);
+  assert.ok(prSnapshots.get("o/retarget", 8));
+  const prev = process.env.NANO_PR_GITHUB_TRANSPORT;
+  process.env.NANO_PR_GITHUB_TRANSPORT = "token";
+  try {
+    assert.equal(await updatePrBase("o/retarget", 8, "main", ""), null); // no token → no transport, still fenced
+  } finally {
+    if (prev === undefined) delete process.env.NANO_PR_GITHUB_TRANSPORT;
+    else process.env.NANO_PR_GITHUB_TRANSPORT = prev;
+  }
+  assert.equal(prSnapshots.get("o/retarget", 8), null);
 });

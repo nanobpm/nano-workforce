@@ -16,6 +16,7 @@ import {
   isDeadEndBase,
   landedElsewhereQuestion,
   oldBaseIsAncestor,
+  encodeDeadEndResolved,
   pendingDeadEnd,
 } from "./baseGuard.ts";
 
@@ -164,4 +165,31 @@ test("#899: every interpolated ref in the brief and the questions is shell-quote
 test("#899: a base merged into a non-default branch is a dead end, but never auto-retargeted", () => {
   assertEquals(isDeadEndBase(t("feat/b", "main", "landed-elsewhere")), true);
   assertEquals(/not into 'main'/.test(landedElsewhereQuestion("o/r", 1, "feat/b", "main")), true);
+});
+
+test("#899: ancestry is checked on the pinned cutoff, not the old base's mutable tip", async () => {
+  const seen: string[] = [];
+  const d = {
+    retarget: async () => "updated" as const,
+    compare: async (_r: string, base: string, head: string) => {
+      seen.push(`${base}...${head}`);
+      // The old base's tip advanced after landing via merge commit (diverged), but the cutoff landed.
+      if (base === "main") return { status: head === CUT ? "behind" : "diverged" };
+      return { status: "ahead" };
+    },
+  };
+  assertEquals(await advanceDeadEnd({ ...ARGS, prBase: "main" }, d), { kind: "done" });
+  assertEquals(seen, [`main...${CUT}`]);
+});
+
+test("#899: a resolution is bound to its verified head — a moved head reopens the fix for revalidation", () => {
+  const H1 = "1".repeat(40);
+  const H2 = "2".repeat(40);
+  const row = (id: number, outcome: string, detail: string) => ({ id, method: "base-guard", outcome, detail });
+  const rows = [row(1, DEAD_END_INTENT, encodeDeadEndIntent("feat/x", CUT)), row(2, DEAD_END_REPLAY, JSON.stringify({ jobKey: "j1" })), row(3, DEAD_END_RESOLVED, encodeDeadEndResolved("feat/x", "main", H1))];
+  assertEquals(pendingDeadEnd(rows, "", H1), null);
+  assertEquals(pendingDeadEnd(rows, "", null), null);
+  assertEquals(pendingDeadEnd(rows, "", H2), { oldBase: "feat/x", cutoff: CUT, dispatches: 1, dispatchedByCurrentJob: false });
+  // A newer resolution against the new head closes it again.
+  assertEquals(pendingDeadEnd([...rows, row(4, DEAD_END_RESOLVED, encodeDeadEndResolved("feat/x", "main", H2))], "", H2), null);
 });

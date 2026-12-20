@@ -39,6 +39,7 @@ import {
   type DeadEndDeps,
   encodeDeadEndIntent,
   encodeDeadEndReplay,
+  encodeDeadEndResolved,
   landedElsewhereQuestion,
   pendingDeadEnd,
 } from "../../app/baseGuard.ts";
@@ -799,7 +800,7 @@ export function makeHandler(deps: {
   // Fail closed: an unreadable audit could hide a pending replay, so never land past it.
   if (auditRows === null) return { mergeStatus: "retry" };
   const jobKey = job.jobKey == null ? "" : String(job.jobKey);
-  let pending = pendingDeadEnd(auditRows, jobKey);
+  let pending = pendingDeadEnd(auditRows, jobKey, verifiedHead ?? null);
   if (guard && classifyBaseGuard(guard) === "decision-required") {
     if (guard.landed === "landed-elsewhere") {
       return await blockedDeadEnd(
@@ -843,9 +844,11 @@ export function makeHandler(deps: {
           question: `Merge refused: ${hold}. The dead-end base '${open.oldBase}' was not retargeted or replayed. Release the hold and reply to retry, or cancel the run.`,
         };
       }
+      // Every GitHub call here runs under the dependency lock, so each is bounded by `lockIoMs`
+      // (issue #1246): a timed-out compare reads as unknown (which fails closed in advanceDeadEnd).
       const deadEndDeps: DeadEndDeps = deps.deadEnd ?? {
-        retarget: (r, n, b) => updatePrBase(r, n, b, token),
-        compare: (r, b, h) => compareCommits(r, b, h, token),
+        retarget: (r, n, b) => updatePrBase(r, n, b, token, lockIoMs),
+        compare: (r, b, h) => boundedRead((signal) => compareCommits(r, b, h, token, { signal }), lockIoMs),
       };
       const next = await advanceDeadEnd(
         { repo, prNumber, oldBase: open.oldBase, cutoff: open.cutoff, defaultBranch, prBase: base, head: verifiedHead ?? null, dispatches: open.dispatches },
@@ -866,7 +869,7 @@ export function makeHandler(deps: {
         pr_key: prKey,
         outcome: DEAD_END_RESOLVED,
         method: "base-guard",
-        detail: `dead-end base '${open.oldBase}' resolved onto '${defaultBranch}'`,
+        detail: encodeDeadEndResolved(open.oldBase, defaultBranch, verifiedHead ?? null),
         at: now,
       });
       if (next.kind === "rearm") {

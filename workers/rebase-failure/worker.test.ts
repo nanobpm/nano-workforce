@@ -149,3 +149,14 @@ test("#899: a failed dead-end replay escalates with the dead-end context; other 
   assert.match(q, /Rebase failed\.$/);
   assert.equal(withDeadEndContext({ deadEndBase: null }, "Rebase failed."), "Rebase failed.");
 });
+
+test("#899: a dead-end replay on the budget-exhausted edge keeps the old-base recovery context, saying no replay ran", async () => {
+  for (const [round, max] of [[0, 0], [2, 2]]) {
+    const out = await run({ rebaseRound: round, rebaseMax: max, rebaseOutcome: null, deadEndBase: "feat/x" });
+    assert.equal(out.rebaseFailureAction, "escalate");
+    const q = String(out.rebaseFailureQuestion);
+    assert.match(q, /Dead-end base: this PR's base 'feat\/x'/);
+    assert.match(q, /no new replay ran/);
+    assert.doesNotMatch(q, /replay failed/);
+  }
+});

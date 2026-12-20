@@ -2837,6 +2837,18 @@ export async function updatePrBase(
   token: string,
   timeoutMs?: number,
 ): Promise<"updated" | null> {
+  // Under the PR write fence: a snapshot cached against the OLD base (its CLEAN/check state) must not
+  // be reused by the waiting_merge poller after the retarget.
+  return await withPrWrite(repo, number, () => updatePrBaseUnfenced(repo, number, base, token, timeoutMs));
+}
+
+async function updatePrBaseUnfenced(
+  repo: string,
+  number: number | string,
+  base: string,
+  token: string,
+  timeoutMs?: number,
+): Promise<"updated" | null> {
   const path = `repos/${repo}/pulls/${number}`;
   if (await useGh()) {
     await runGh(["api", path, "-X", "PATCH", "-f", `base=${base}`], { site: "github.update-pr-base", ...(timeoutMs === undefined ? {} : { timeoutMs }) });
@@ -3008,9 +3020,11 @@ export async function baseBranchLanded(
   into?: string,
 ): Promise<"landed" | "landed-elsewhere" | "open" | "unknown"> {
   const verdict = (prs: { merged: boolean; open: boolean; base: string }[]) => {
+    // An OPEN PR from the branch is a live base even when an earlier PR from a reused branch name
+    // merged: the open one's commits have not landed, so it is never treated as landed.
+    if (prs.some((p) => p.open)) return "open";
     const merged = prs.filter((p) => p.merged);
     if (merged.length > 0) return !into || merged.some((p) => p.base === into) ? "landed" : "landed-elsewhere";
-    if (prs.some((p) => p.open)) return "open";
     return "unknown";
   };
   if (await useGh()) {
@@ -4153,6 +4167,7 @@ export async function compareCommits(
   base: string,
   head: string,
   token: string,
+  opts: { signal?: AbortSignal } = {},
 ): Promise<CommitComparison | null> {
   // Encode each ref/SHA so a branch name containing git-legal-but-URL-significant characters
   // (`#`, `?`, spaces) can't truncate the path (same hazard branchHeadSha guards). The `...`
@@ -4193,11 +4208,12 @@ export async function compareCommits(
     return commitMessages ? { ...counts, commitMessages } : counts;
   };
   if (await useGh()) {
-    const out = await runGh(["api", apiPath, "-H", "Accept: application/vnd.github+json"], { site: "github.compare-commits" });
+    const out = await runGh(["api", apiPath, "-H", "Accept: application/vnd.github+json"], { site: "github.compare-commits", ...(opts.signal ? { signal: opts.signal } : {}) });
     return parse(out);
   }
   if (!token) return null;
   const r = await githubFetch(`https://api.github.com/${apiPath}`, { site: "github.compare-commits",
+    ...(opts.signal ? { signal: opts.signal } : {}),
     headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
   });
   if (!r.ok) throw await githubHttpErrorFrom(r);

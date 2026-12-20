@@ -156,12 +156,16 @@ export interface PendingDeadEnd {
 export function pendingDeadEnd(
   rows: readonly { id?: unknown; method?: unknown; outcome?: unknown; detail?: unknown }[],
   currentJobKey = "",
+  currentHead: string | null = null,
 ): PendingDeadEnd | null {
   const own = rows
     .map((r, idx) => ({ r, ord: typeof r.id === "number" ? r.id : idx }))
     .filter(({ r }) => r.method === "base-guard")
     .sort((a, b) => a.ord - b.ord);
   let pending: { oldBase: string; cutoff: string | null; handoffs: Set<string> } | null = null;
+  // The last resolution, bound to the head it verified. A head that moved since (e.g. a force-push
+  // restored the unreplayed commits) reopens the fix for revalidation.
+  let resolved: { prior: { oldBase: string; cutoff: string | null; handoffs: Set<string> }; head: string } | null = null;
   for (const { r, ord } of own) {
     if (r.outcome === DEAD_END_INTENT && typeof r.detail === "string" && r.detail) {
       const j = parseDetail(r.detail);
@@ -172,12 +176,18 @@ export function pendingDeadEnd(
       } else {
         pending = { oldBase: r.detail, cutoff: null, handoffs: new Set() };
       }
-    } else if (r.outcome === DEAD_END_RESOLVED) pending = null;
+      resolved = null;
+    } else if (r.outcome === DEAD_END_RESOLVED) {
+      const head = parseDetail(r.detail)?.head;
+      resolved = pending && typeof head === "string" && SHA_RE.test(head) ? { prior: pending, head } : null;
+      pending = null;
+    }
     else if (r.outcome === DEAD_END_REPLAY && pending) {
       const jobKey = parseDetail(r.detail)?.jobKey;
       pending.handoffs.add(typeof jobKey === "string" && jobKey ? `job:${jobKey}` : `row:${ord}`);
     }
   }
+  if (!pending && resolved && currentHead !== null && currentHead !== resolved.head) pending = resolved.prior;
   if (!pending) return null;
   const mine = currentJobKey !== "" && pending.handoffs.has(`job:${currentJobKey}`);
   return { oldBase: pending.oldBase, cutoff: pending.cutoff, dispatches: pending.handoffs.size - (mine ? 1 : 0), dispatchedByCurrentJob: mine };
@@ -289,7 +299,10 @@ export async function advanceDeadEnd(
     }
     retargeted = true;
   }
-  const ancestor = oldBaseIsAncestor(await deps.compare(repo, defaultBranch, oldBase).catch(() => null));
+  // Ancestry of the PINNED cutoff, never the old base's mutable tip: an old base that landed via a
+  // merge commit and then advanced reads `diverged`, yet a head containing only the (already-landed)
+  // cutoff needs no replay.
+  const ancestor = oldBaseIsAncestor(await deps.compare(repo, defaultBranch, cutoff ?? oldBase).catch(() => null));
   if (!ancestor) {
     if (cutoff === null) {
       return {
@@ -309,4 +322,10 @@ export async function advanceDeadEnd(
     }
   }
   return retargeted ? { kind: "rearm" } : { kind: "done" };
+}
+
+/** The `DEAD_END_RESOLVED` audit detail: binds the resolution to the head SHA it was verified against,
+ * so {@link pendingDeadEnd} revalidates when the live head differs. */
+export function encodeDeadEndResolved(oldBase: string, defaultBranch: string, head: string | null): string {
+  return JSON.stringify({ oldBase, defaultBranch, head, note: `dead-end base '${oldBase}' resolved onto '${defaultBranch}'` });
 }
