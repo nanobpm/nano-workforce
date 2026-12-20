@@ -385,7 +385,7 @@ describe("single-issue feature intake readiness gate (feature.bpmn, issue #295)"
       const flows = takenFlows(app);
       assert.ok(flows.includes("pf_gw->pf_end"), `the probe goes green once the blocker lands (flows: ${flows.join(", ")})`);
       assert.ok(
-        flows.includes("readiness-preflight->gw-lock-join") && flows.includes("slice-branch->implement-sla-arm"),
+        flows.includes("gw-claim->gw-lock-join") && flows.includes("slice-branch->implement-sla-arm"),
         `the run dispatches after the blocker lands (flows: ${flows.join(", ")})`,
       );
       const after = (await escalations()).filter((t) => t.userTaskKey !== open[0].userTaskKey);
