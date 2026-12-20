@@ -830,16 +830,24 @@ export async function retryTransientGithub<T>(fn: () => Promise<T>, opts: Transi
   const attempts = Math.max(1, opts.attempts ?? 4);
   const base = opts.baseDelayMs ?? 1000;
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  // Issue #1724: inherit the worker's job-lock deadline when the caller passes none, so this explicit
+  // loop and every read inside it stay bounded by the lock.
+  const ambient = readRetryScope.getStore();
+  const deadline = opts.deadline ?? ambient?.deadline;
+  const now = opts.now ?? ambient?.now ?? Date.now;
+  // The per-call retry owns this call: suspend the transport-level read retry (attempts: 1) so the two
+  // budgets never multiply (issue #1633), but keep the lock deadline bounding each read's timeout.
+  const call = (): Promise<T> =>
+    deadline === undefined ? readRetryScope.exit(fn) : readRetryScope.run({ attempts: 1, deadline, now }, fn);
   for (let attempt = 1; ; attempt++) {
     try {
-      // The per-call retry owns this call: suspend the worker's transport-level read retry inside it so
-      // the two budgets never multiply (issue #1633).
-      return await readRetryScope.exit(fn);
+      return await call();
     } catch (err) {
       if (attempt >= attempts) throw err;
       const f = classifyGithubError(err);
       if (!f.transient || !IN_JOB_RETRYABLE.has(f.cause)) throw err;
       const delayMs = base * 2 ** (attempt - 1);
+      if (deadline !== undefined && now() + delayMs >= deadline) throw err;
       opts.onRetry?.(f, attempt, delayMs);
       await sleep(delayMs);
     }
