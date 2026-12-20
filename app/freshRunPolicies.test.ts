@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
-import { bootPreMigrated } from "#test-boot";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
 import { setAutoAcceptPolicy } from "./autoAccept.ts";
 import { readFollowUpPolicy, setFollowUpPolicy } from "./followUps.ts";
 import { admitConvergenceTool } from "./mcpStart.ts";
@@ -16,7 +16,7 @@ const APP_ROOT = resolve(import.meta.dirname, "..");
 
 
 test("#1259 the MCP convergence door clears a previous run's followUps + auto-accept overrides", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "nwf-fresh-policy-"));
+  const dir = testTmpDir("nwf-fresh-policy-");
   const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
   try {
     setFollowUpPolicy(app.db, "o/r#5", "dispatch");
@@ -31,7 +31,7 @@ test("#1259 the MCP convergence door clears a previous run's followUps + auto-ac
 });
 
 test("#1264 review: a failed convergence admission does not leave its followUps override behind", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "nwf-fresh-policy-"));
+  const dir = testTmpDir("nwf-fresh-policy-");
   const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
   try {
     setFollowUpPolicy(app.db, "o/r#6", "off");

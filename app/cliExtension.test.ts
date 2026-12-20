@@ -174,3 +174,60 @@ test("every start door declares x-idempotency-key resolving to a real lookup ope
 	}
 	assert(problems.length === 0, problems.join("; "));
 });
+
+// Issue #1062 (d8ctl#44): every list operation carries `x-cli.table.columns` (dotted paths into the
+// list item) so `d8ctl nwf … --output table` renders sensible default columns. Each column must
+// resolve against the item schema of the 200 response's `items[]`, so a renamed field can't leave a
+// dangling column.
+type Schema = {
+	$ref?: string;
+	type?: unknown;
+	properties?: Record<string, Schema>;
+	items?: Schema;
+	oneOf?: Schema[];
+	anyOf?: Schema[];
+	allOf?: Schema[];
+};
+type ListSpec = {
+	paths?: Record<string, Record<string, { operationId?: string; responses?: Record<string, { content?: Record<string, { schema?: Schema }> }> }>>;
+	components?: { schemas?: Record<string, Schema> };
+};
+
+function pathResolves(spec: ListSpec, schema: Schema | undefined, parts: string[]): boolean {
+	if (schema === undefined) return false;
+	if (schema.$ref !== undefined) return pathResolves(spec, spec.components?.schemas?.[schema.$ref.split("/").pop() ?? ""], parts);
+	const alts = [...(schema.oneOf ?? []), ...(schema.anyOf ?? []), ...(schema.allOf ?? [])];
+	if (alts.length > 0) return alts.some((s) => pathResolves(spec, s, parts));
+	if (parts.length === 0) return true;
+	const [head, ...rest] = parts;
+	return pathResolves(spec, schema.properties?.[head ?? ""], rest);
+}
+
+test("every list operation declares x-cli table columns that resolve against its items (issue #1062)", () => {
+	const spec: ListSpec = parseSpec(readFileSync(SPEC_PATH, "utf8"));
+	const lists = ops().filter((op) => /^list[A-Z]/.test(op.operationId) && op.cli?.exclude !== true);
+	assert(lists.length >= 10, `expected the list operations, found ${lists.length}`);
+	const problems: string[] = [];
+	for (const op of lists) {
+		const columns = op.cli?.table?.columns ?? [];
+		if (columns.length === 0) {
+			problems.push(`${op.operationId}: no x-cli.table.columns`);
+			continue;
+		}
+		const raw = spec.paths?.[op.path]?.[op.method.toLowerCase()];
+		const body = raw?.responses?.["200"]?.content?.["application/json"]?.schema;
+		const itemsOf = (s: Schema | undefined): Schema[] => {
+			if (s === undefined) return [];
+			if (s.$ref !== undefined) return itemsOf(spec.components?.schemas?.[s.$ref.split("/").pop() ?? ""]);
+			const alts = s.oneOf ?? s.anyOf;
+			if (alts !== undefined) return alts.flatMap(itemsOf);
+			const items = s.properties?.items?.items;
+			return items === undefined ? [] : [items];
+		};
+		const item = { oneOf: itemsOf(body) };
+		for (const c of columns) {
+			if (!pathResolves(spec, item, c.path.split("."))) problems.push(`${op.operationId}: column "${c.path}" not in item schema`);
+		}
+	}
+	assert(problems.length === 0, problems.join("; "));
+});

@@ -12,7 +12,7 @@ import { after, test } from "node:test";
 import { assert, assertEquals, assertRejects } from "#test-assert";
 import type { JobHandler } from "@nanobpm/urban";
 import { type TestApp } from "@nanobpm/urban-testkit";
-import { bootPreMigrated } from "#test-boot";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
 import type { IssueComment } from "./issuePrLink.ts";
 import { isoDurationToMs } from "./reviewWait.ts";
 import {
@@ -193,7 +193,7 @@ after(async () => {
 });
 
 async function boot(): Promise<{ app: TestApp; stub: Stub }> {
-  const dir = mkdtempSync(join(tmpdir(), "nwf-triage-"));
+  const dir = testTmpDir("nwf-triage-");
   dirs.push(dir);
   const app = await bootPreMigrated(APP_ROOT, {
     env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}`, NANO_PR_GITHUB_TRANSPORT: "token", GITHUB_TOKEN: "" },

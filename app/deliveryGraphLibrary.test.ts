@@ -9,7 +9,7 @@ import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
-import { bootPreMigrated } from "#test-boot";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
 import {
   buildLibraryEntryRow,
   deleteLibraryEntry,
@@ -24,7 +24,7 @@ import {
 const APP_ROOT = resolve(import.meta.dirname, "..");
 
 async function withData(fn: (data: DataLayer) => Promise<void>): Promise<void> {
-  const dir = mkdtempSync(join(tmpdir(), "nwf-dglib-"));
+  const dir = testTmpDir("nwf-dglib-");
   const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
   try {
     await fn(app.db);

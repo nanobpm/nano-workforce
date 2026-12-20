@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { type TestApp } from "@nanobpm/urban-testkit";
-import { bootPreMigrated } from "#test-boot";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
 
 const APP_ROOT = resolve(import.meta.dirname, "..");
 const dirs: string[] = [];
@@ -21,7 +21,7 @@ interface View {
 }
 
 test("lists the external job types nwf issues and a one-line internal health summary", async () => {
-  const d = mkdtempSync(join(tmpdir(), "nwf-workers-"));
+  const d = testTmpDir("nwf-workers-");
   dirs.push(d);
   const app = await bootPreMigrated(APP_ROOT, {
     env: { NANO_PR_GITHUB_TRANSPORT: "token", GITHUB_TOKEN: "", NANO_APP_DB_URL: `file:${join(d, "app.db")}` },

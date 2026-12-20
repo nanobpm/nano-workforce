@@ -14,7 +14,7 @@ import { test } from "node:test";
 import type { AppApi } from "@nanobpm/urban";
 import { assertEquals } from "#test-assert";
 import { type TestApp } from "@nanobpm/urban-testkit";
-import { bootPreMigrated } from "#test-boot";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
 import type { AgentHistoryReader } from "../app/agentic/agent-history.ts";
 import { noopLog } from "../test/log.ts";
 import type { AgentHistory, AgentInstanceList } from "../nano-generated/api-io.d.ts";
@@ -22,7 +22,7 @@ import type { AgentHistory, AgentInstanceList } from "../nano-generated/api-io.d
 const APP_ROOT = resolve(import.meta.dirname, "..");
 
 async function withApp(fn: (app: TestApp) => Promise<void>): Promise<void> {
-  const dir = mkdtempSync(join(tmpdir(), "nwf-agenthist-"));
+  const dir = testTmpDir("nwf-agenthist-");
   const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
   try {
     await fn(app);
