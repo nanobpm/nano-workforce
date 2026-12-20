@@ -135,6 +135,7 @@ test("feature.bpmn: the claim precedes the repo lock and every escalation answer
 function memLedger(): ClaimLedger & { rows: Map<string, ClaimLedgerState>; owners: Map<string, string> } {
   const rows = new Map<string, ClaimLedgerState>();
   const owners = new Map<string, string>();
+  const prior = new Map<string, string[]>();
   const k = (run: string, repo: string, n: number) => `${run}|${repo}|${n}`;
   return {
     rows,
@@ -146,9 +147,13 @@ function memLedger(): ClaimLedger & { rows: Map<string, ClaimLedgerState>; owner
     async state(run, repo, n) {
       return rows.get(k(run, repo, n)) ?? null;
     },
-    async mark(run, repo, n, state, instance) {
+    async mark(run, repo, n, state, instance, priorHolders) {
       rows.set(k(run, repo, n), state);
       if (instance) owners.set(k(run, repo, n), instance);
+      if (priorHolders) prior.set(k(run, repo, n), [...priorHolders]);
+    },
+    async priorHolders(run, repo, n) {
+      return prior.get(k(run, repo, n)) ?? null;
     },
     async instance(run, repo, n) {
       return owners.get(k(run, repo, n)) ?? null;
@@ -313,8 +318,8 @@ test("claimIssue: an unverified `claiming` replay with another login present yie
   assert.deepEqual(r, { outcome: "held", holders: ["other"], claimedByUs: false });
   assert.deepEqual(io.list, ["other"]);
   assert.equal(ledger.rows.get("f1|o/r|1"), "released");
-  // A take-over replay keeps the claim beside the holders it took over from.
-  await ledger.mark("f2", "o/r", 2, "claiming");
+  // A take-over replay keeps the claim beside the holders it took over from (recorded with the intent).
+  await ledger.mark("f2", "o/r", 2, "claiming", undefined, ["alice"]);
   assert.equal((await claimIssue(fakeIo(["nwf", "alice"]), "o/r", 2, { takeover: true, ref: { ledger, runKey: "f2" } })).outcome, "ours");
 });
 
@@ -467,4 +472,45 @@ test("claimIssue: a replaced launch's delayed job is fenced while the replacemen
   // Even once bound, an old launch's token is refused.
   const bound = Object.assign(memLedger(), { currentInstance: async () => "new", currentLaunch: async () => "L2" });
   assert.equal((await claimIssue(fakeIo([]), "o/r", 2, { ref: { ledger: bound, runKey: "f1", instance: "new", launch: "L1" } })).outcome, "unknown");
+});
+
+test("claimIssue: a replayed take-over yields to a contender that arrived after the original read (PR #1669 review)", async () => {
+  const io = fakeIo(["alice"]);
+  let reads = 0;
+  io.assignees = async () => (reads++ === 0 ? [...io.list] : null); // the confirming read is lost
+  const ledger = memLedger();
+  const ref = { ledger, runKey: "f1" };
+  await claimIssue(io, "o/r", 1, { ref, takeover: true });
+  assert.equal(ledger.rows.get("f1|o/r|1"), "claiming");
+  io.assignees = async () => [...io.list];
+  io.list.push("bob"); // a new contender lands before the replay
+  // Unrecorded holders fail closed too: every other login is a contender.
+  await ledger.mark("f9", "o/r", 9, "claiming");
+  assert.equal((await claimIssue(fakeIo(["nwf", "carol"]), "o/r", 9, { ref: { ledger, runKey: "f9" }, takeover: true })).outcome, "held");
+  const r = await claimIssue(io, "o/r", 1, { ref, takeover: true });
+  assert.deepEqual(r, { outcome: "held", holders: ["bob"], claimedByUs: false });
+  assert.deepEqual(io.list, ["alice", "bob"]);
+  assert.equal(ledger.rows.get("f1|o/r|1"), "released");
+});
+
+test("claimIssue: a replayed take-over with only the original holders is promoted to held", async () => {
+  const io = fakeIo(["alice"]);
+  let reads = 0;
+  io.assignees = async () => (reads++ === 0 ? ["alice"] : null);
+  const ledger = memLedger();
+  const ref = { ledger, runKey: "f1" };
+  await claimIssue(io, "o/r", 1, { ref, takeover: true });
+  io.assignees = async () => [...io.list];
+  const r = await claimIssue(io, "o/r", 1, { ref, takeover: true });
+  assert.equal(r.outcome, "ours");
+  assert.equal(ledger.rows.get("f1|o/r|1"), "held");
+});
+
+test("releaseIssueClaim: a release racing terminal reconciliation never removes a `retained` assignment (PR #1669 review)", async () => {
+  const io = fakeIo(["nwf"]);
+  const ledger = memLedger();
+  await ledger.mark("f1", "o/r", 1, "retained");
+  assert.equal(await releaseIssueClaim(io, "o/r", 1, true, { ledger, runKey: "f1" }), true);
+  assert.deepEqual(io.list, ["nwf"]);
+  assert.equal(ledger.rows.get("f1|o/r|1"), "retained");
 });

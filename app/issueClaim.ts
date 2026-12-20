@@ -164,7 +164,10 @@ export interface ClaimLedger {
   /** The run's ledger state for the issue (`null` when it has no row). */
   state(runKey: string, repo: string, issueNumber: number): Promise<ClaimLedgerState | null>;
   /** Record `state`; with `instance`, also record the owning process instance (the acquirer). */
-  mark(runKey: string, repo: string, issueNumber: number, state: ClaimLedgerState, instance?: string): Promise<void>;
+  mark(runKey: string, repo: string, issueNumber: number, state: ClaimLedgerState, instance?: string, priorHolders?: string[]): Promise<void>;
+  /** The assignee set read BEFORE this run's acquisition write (recorded with `claiming`), or `null`
+   *  when unrecorded. A replayed take-over yields to any login outside it (PR #1669 review). */
+  priorHolders(runKey: string, repo: string, issueNumber: number): Promise<string[] | null>;
   /** The process instance that last acquired the row (`null` when unrecorded). A run key (`featureKey`)
    *  is reused by a replacement run, so this — not the run key — tells a stale job from the owner. */
   instance(runKey: string, repo: string, issueNumber: number): Promise<string | null>;
@@ -283,6 +286,19 @@ async function claimIssueUnlocked(
     // The contention is gone (or a take-over was authorised) and our withdrawal landed: evaluate afresh.
     return await claimIssueUnlocked(io, repo, issueNumber, { ...opts, claimedByUs: false });
   }
+  if (decision === "ours" && ref && ledgerState === "claiming" && opts.takeover === true && others.length > 0) {
+    // A replayed take-over whose write was never verified (PR #1669 review): apply the same new-contender
+    // check the post-write path does, against the holder set persisted with the acquisition intent. An
+    // unrecorded set fails closed — every other login is then treated as a contender.
+    const recorded = await ref.ledger.priorHolders(ref.runKey, repo, issueNumber);
+    const before = new Set((recorded ?? []).map((a) => a.toLowerCase()));
+    const contenders = others.filter((a) => !before.has(a.toLowerCase()));
+    if (contenders.length > 0) {
+      const removed = await io.removeAssignee(repo, issueNumber, self);
+      await ref.ledger.mark(ref.runKey, repo, issueNumber, removed ? "released" : "release_pending");
+      return { outcome: "held", holders: contenders, claimedByUs: !removed };
+    }
+  }
   if (decision === "ours") {
     if (prior && ref) await ref.ledger.mark(ref.runKey, repo, issueNumber, "held", ref.instance);
     return { outcome: "ours", holders: [], claimedByUs: prior };
@@ -290,7 +306,7 @@ async function claimIssueUnlocked(
   if (decision === "held") return { outcome: "held", holders: assignees, claimedByUs: prior };
   // Record the intent BEFORE the write: if the POST lands but this job's completion is lost, the replay
   // (and the poller's release of an ended run) still knows this run added the assignment.
-  if (ref) await ref.ledger.mark(ref.runKey, repo, issueNumber, "claiming", ref.instance);
+  if (ref) await ref.ledger.mark(ref.runKey, repo, issueNumber, "claiming", ref.instance, assignees);
   // A write that GitHub CONFIRMS did not apply (a readable list without our login) owns nothing (PR #1669
   // review): clear ownership so teardown never removes an assignment a person makes later. Only an
   // ambiguous failure (the confirming read is unreadable) keeps `claiming` for recovery.
@@ -347,9 +363,14 @@ export async function releaseIssueClaim(
 }
 
 async function releaseUnlocked(io: ClaimIo, repo: string, issueNumber: number, claimedByUs: boolean, ref?: ClaimRef): Promise<boolean> {
-  // A durable `released` row is authoritative (PR #1669 review): a redelivered release job still carries
+  // A durable `released`/`retained` row is authoritative (PR #1669 review): a redelivered release job still carries
   // the sticky `claimedByUs`, and must never remove an assignment someone made after our release.
-  if (ref && (await ref.ledger.state(ref.runKey, repo, issueNumber)) === "released") return true;
+  // `retained` is settled the same way: terminal reconciliation kept the assignment as the delivery
+  // record, so an in-flight release must neither remove it nor overwrite the row.
+  if (ref) {
+    const settledState = await ref.ledger.state(ref.runKey, repo, issueNumber);
+    if (settledState === "released" || settledState === "retained") return true;
+  }
   const owned = claimedByUs || (ref ? await ref.ledger.owns(ref.runKey, repo, issueNumber) : false);
   if (!owned) return false;
   const self = await io.viewerLogin();

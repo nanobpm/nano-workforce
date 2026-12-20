@@ -16,6 +16,9 @@ CREATE TABLE IF NOT EXISTS issue_claims (
   -- The process instance that acquired the row: a replacement run reuses run_key, so a stale release
   -- job from the replaced instance is rejected by this, not by run_key (PR #1669 review).
   instance_key TEXT,
+  -- JSON array of the assignees read BEFORE this run's acquisition write (recorded with `claiming`): a
+  -- replayed take-over yields to any login outside it (PR #1669 review).
+  prior_holders TEXT,
   PRIMARY KEY (repo, issue_number, run_key)
 );
 CREATE INDEX IF NOT EXISTS ix_issue_claims_state ON issue_claims (state);

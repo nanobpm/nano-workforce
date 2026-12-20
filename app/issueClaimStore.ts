@@ -47,15 +47,32 @@ export function dbClaimLedger(data: DataLayer): ClaimLedger {
       const st = rows[0]?.state;
       return CLAIM_STATES.find((s) => s === st) ?? null;
     },
-    async mark(runKey, repo, issueNumber, state, instance) {
+    async mark(runKey, repo, issueNumber, state, instance, priorHolders) {
       await data
         .open()
         .exec(
-          `INSERT INTO "issue_claims" ("repo","issue_number","run_key","state","updated_at","instance_key") VALUES (?,?,?,?,?,?)
+          `INSERT INTO "issue_claims" ("repo","issue_number","run_key","state","updated_at","instance_key","prior_holders") VALUES (?,?,?,?,?,?,?)
              ON CONFLICT ("repo","issue_number","run_key") DO UPDATE SET "state" = excluded."state", "updated_at" = excluded."updated_at",
-               "instance_key" = COALESCE(excluded."instance_key", "issue_claims"."instance_key")`,
-          [repo, issueNumber, runKey, state, new Date().toISOString(), instance ?? null],
+               "instance_key" = COALESCE(excluded."instance_key", "issue_claims"."instance_key"),
+               "prior_holders" = COALESCE(excluded."prior_holders", "issue_claims"."prior_holders")`,
+          [repo, issueNumber, runKey, state, new Date().toISOString(), instance ?? null, priorHolders ? JSON.stringify(priorHolders) : null],
         );
+    },
+    async priorHolders(runKey, repo, issueNumber) {
+      const rows = await data
+        .open()
+        .query<{ prior_holders: string | null }>(
+          `SELECT "prior_holders" FROM "issue_claims" WHERE "repo" = ? COLLATE NOCASE AND "issue_number" = ? AND "run_key" = ?`,
+          [repo, issueNumber, runKey],
+        );
+      const raw = rows[0]?.prior_holders;
+      if (!raw) return null;
+      try {
+        const parsed: unknown = JSON.parse(raw);
+        return Array.isArray(parsed) && parsed.every((x) => typeof x === "string") ? parsed : null;
+      } catch {
+        return null;
+      }
     },
     async instance(runKey, repo, issueNumber) {
       const rows = await data
