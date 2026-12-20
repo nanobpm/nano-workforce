@@ -61,8 +61,10 @@ test("readinessEscalationQuestion: a plan wait-gate label is wrapped, not replac
 test("the acknowledge re-check cap in feature.bpmn matches READINESS_ACK_RECHECK_CAP (no drift)", () => {
   const bpmn = readFileSync(new URL("../resources/processes/feature.bpmn", import.meta.url), "utf8");
   assert.ok(
-    bpmn.includes(`=if readinessResolution = "acknowledge" then "${READINESS_ACK_RECHECK_CAP}" else `),
-    "be_pf_probe_timeout must use the acknowledged re-check cap",
+    bpmn.includes(`=if readinessResolution = "acknowledge" then (if `) &&
+      bpmn.includes(`&gt; duration("${READINESS_ACK_RECHECK_CAP}") then `) &&
+      bpmn.includes(`else duration("${READINESS_ACK_RECHECK_CAP}")) else `),
+    "be_pf_probe_timeout must use max(the acknowledged re-check cap, the probe's own timeout) (issue #1393)",
   );
 });
 
@@ -72,8 +74,12 @@ test("readinessEscalationQuestion: a plan readiness-escalation promises neither 
   assert.match(q, /capability readiness-gate keeps waiting/);
 });
 
+test("readinessEscalationQuestion: the quiet window never promises less than a longer configured timeout (#1393)", () => {
+  assert.match(readinessEscalationQuestion(null), new RegExp(`after ${READINESS_ACK_RECHECK_CAP} or its own configured timeout, whichever is longer`));
+});
+
 test("readinessEscalationQuestion: the feature preflight states the quiet window applies to current runs only", () => {
-  assert.match(readinessEscalationQuestion(null), /runs started before this change re-escalate every probeTimeout/);
+  assert.match(readinessEscalationQuestion(null), /runs started on an older definition keep that definition.s timing/);
 });
 
 test("displaySafeCapabilityToken: only issue refs and npm package names are displayed (no credential-bearing URLs)", () => {
