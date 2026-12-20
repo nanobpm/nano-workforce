@@ -1217,6 +1217,10 @@ async function submitPrCritical(
           await serialTx(data.open(), async (q) => {
             // Snapshot the rows the rebind moves, so a failed handoff restores each lock to its ORIGINAL
             // identity (issue #1366) instead of rekeying every PR-keyed hold onto the old process key.
+            // A lock row may have appeared in another repo while `createInstance` awaited the engine (PR
+            // #1613 review): never snapshot/rebind a row whose repo mutex is not held — fail BEFORE any
+            // write (the catch cancels the new instance) so the outermost lock set re-takes the widened set.
+            if (priorKey) await assertRepoLocksHeldIn(q, [priorKey, parsed.prKey, processKey ?? null]);
             if (priorKey) lockSnapshot = await snapshotLockRowsIn(q, [priorKey, parsed.prKey]);
             await table.update(parsed.prKey, reopenRow);
             if (priorKey) await rebindRepoLocksIn(q, priorKey, parsed.prKey, processKey ?? null);
