@@ -144,7 +144,7 @@ export function defaultCapReconcileDeps(data: DataLayer, engine: Parameters<AppJ
       const ref = splitPrKey(prKey);
       if (!ref) throw new Error(`unparseable PR key ${prKey}`);
       const taskOpen = await isTaskOpen(userTaskKey, processKey);
-      if (!taskOpen) return { taskOpen, headSha: null, latestReview: null, currentHeadReviewed: false, reviewPending: false };
+      if (!taskOpen) return { taskOpen, headSha: null, latestReview: null, currentHeadReviewed: false, latestCopilotReviewCommit: null, reviewPending: false };
       // Every read must be KNOWN: an unreadable part throws, deferring the task to the next tick.
       // The head is the canonical branch-ref-preferring reader the convergence gate uses.
       // A thrown GitHub read is classified (#1252) so the deferral reason names its cause.
@@ -169,6 +169,7 @@ export function defaultCapReconcileDeps(data: DataLayer, engine: Parameters<AppJ
         headSha,
         latestReview: latest ? { id: latest.id, submittedAt: latest.submitted_at ?? null, commitId: latest.commit_id ?? null } : null,
         currentHeadReviewed: hasSubmittedReviewOf(reviews, headSha),
+        latestCopilotReviewCommit: latestSubmittedReview(reviews.filter((r) => isCopilot(r.user?.login)))?.commit_id ?? null,
         reviewPending: requested || inFlight,
       };
     },

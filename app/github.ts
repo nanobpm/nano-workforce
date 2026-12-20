@@ -38,6 +38,8 @@ export interface GhReview {
    * review that predates the PR's current HEAD — a STALE review whose advisories are about code the
    * head has since moved past (issue #799). Absent on data GitHub did not carry a `commit_id` for. */
   commit_id?: string | null;
+  /** The review's author (GitHub's `user`), used to tell Copilot reviews from human ones. */
+  user?: { login?: string } | null;
 }
 
 export type GithubTransport = "gh" | "token" | "auto";

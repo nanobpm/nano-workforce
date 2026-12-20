@@ -20,13 +20,40 @@ const snap = (o: Partial<CapEscalationSnapshot> = {}): CapEscalationSnapshot => 
   maxRounds: 5,
   ...o,
 });
-const live = (o: Partial<CapLiveState> = {}): CapLiveState => ({
-  taskOpen: true,
-  headSha: "aaaaaaaaaaaaaaaa",
-  latestReview: { id: 10, submittedAt: "2026-12-20T06:00:00Z", commitId: "aaaaaaaaaaaaaaaa" },
-  currentHeadReviewed: false,
-  reviewPending: false,
-  ...o,
+// By default the latest review IS Copilot's, so its commit doubles as the Copilot head evidence;
+// override `latestCopilotReviewCommit` to model a newer human review.
+const live = (o: Partial<CapLiveState> = {}): CapLiveState => {
+  const base = {
+    taskOpen: true,
+    headSha: "aaaaaaaaaaaaaaaa",
+    latestReview: { id: 10, submittedAt: "2026-12-20T06:00:00Z", commitId: "aaaaaaaaaaaaaaaa" },
+    currentHeadReviewed: false,
+    reviewPending: false,
+    ...o,
+  };
+  return { ...base, latestCopilotReviewCommit: "latestCopilotReviewCommit" in o ? (o.latestCopilotReviewCommit ?? null) : (base.latestReview?.commitId ?? null) };
+};
+
+describe("head currency uses Copilot reviews only (r4995079155)", () => {
+  it("a human review of the baseline does not make an un-Copilot-reviewed head look current", () => {
+    // Copilot last reviewed A; the head is B (the cap's baseline); a human then reviewed B before the cap.
+    const l = live({
+      headSha: "bbbbbbbbbbbbbbbb",
+      latestReview: { id: 12, submittedAt: "2026-12-20T06:30:00Z", commitId: "bbbbbbbbbbbbbbbb" },
+      latestCopilotReviewCommit: "aaaaaaaaaaaaaaaa",
+    });
+    const d = reconcileCapEscalation(snap({ baselineHead: "bbbbbbbbbbbbbbbb" }), l, { allowReviewRequest: true });
+    assert.equal(d.action, "superseded");
+    assert.equal(d.action === "superseded" && d.requestReview, true, "Copilot must be asked to review B");
+  });
+  it("with no Copilot review at all, a human review does not establish head currency", () => {
+    const l = live({
+      headSha: "bbbbbbbbbbbbbbbb",
+      latestReview: { id: 12, submittedAt: "2026-12-20T06:30:00Z", commitId: "bbbbbbbbbbbbbbbb" },
+      latestCopilotReviewCommit: null,
+    });
+    assert.equal(reconcileCapEscalation(snap(), l, { allowReviewRequest: true }).action, "unknown");
+  });
 });
 
 describe("current-head review evidence (r4994377783)", () => {

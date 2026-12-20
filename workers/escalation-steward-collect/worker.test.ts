@@ -951,7 +951,7 @@ async function seedCap(data: DataLayer, opts: { escalationId?: number | null } =
   engineVars["UT-CAP"] = opts.escalationId === null ? [] : [{ name: "escalationId", value: JSON.stringify(opts.escalationId ?? 7), scopeKey: "PI-PR" }];
 }
 
-type Live = Partial<{ taskOpen: boolean; headSha: string | null; latestReview: { id: number; submittedAt: string | null; commitId: string | null } | null; currentHeadReviewed: boolean; reviewPending: boolean }>;
+type Live = Partial<{ taskOpen: boolean; headSha: string | null; latestReview: { id: number; submittedAt: string | null; commitId: string | null } | null; currentHeadReviewed: boolean; latestCopilotReviewCommit: string | null; reviewPending: boolean }>;
 
 function stubLive(liveSeq: (Live | Error)[], openSeq: boolean[] = [true]): { requests: number } {
   const counters = { requests: 0, live: 0, open: 0 };
@@ -959,7 +959,7 @@ function stubLive(liveSeq: (Live | Error)[], openSeq: boolean[] = [true]): { req
     readLive: () => {
       const l = liveSeq[Math.min(counters.live++, liveSeq.length - 1)];
       if (l instanceof Error) return Promise.reject(l);
-      return Promise.resolve({ taskOpen: true, headSha: HEAD, latestReview: null, currentHeadReviewed: false, reviewPending: false, ...l });
+      return Promise.resolve({ taskOpen: true, headSha: HEAD, latestReview: null, currentHeadReviewed: false, latestCopilotReviewCommit: null, reviewPending: false, ...l });
     },
     isTaskOpen: () => Promise.resolve(openSeq[Math.min(counters.open++, openSeq.length - 1)]),
     requestReview: () => {

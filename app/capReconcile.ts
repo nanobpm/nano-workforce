@@ -54,6 +54,10 @@ export interface CapLiveState {
   /** Some SUBMITTED review (not necessarily the latest arrival) targets `headSha`. A delayed review of
    *  an older head can land after the current head was reviewed; it must not mask that evidence. */
   currentHeadReviewed: boolean;
+  /** The commit of the newest SUBMITTED **Copilot** review, `null` when none. Head currency is judged
+   *  against this — never against `latestReview`, which includes human reviews: a human review of the
+   *  baseline does not satisfy the convergence gate's Copilot-review requirement (r4995079155). */
+  latestCopilotReviewCommit: string | null;
   /** A review is already requested or running (so a fresh request would be a duplicate). */
   reviewPending: boolean;
 }
@@ -122,7 +126,7 @@ export function reconcileCapEscalation(
   const liveHead = live.headSha;
   // Current-head review evidence wins over the latest arrival: a stale review submitted later must not
   // turn an already-reviewed, unchanged head into a false "head moved" (r4994377783).
-  const reviewedHead = live.currentHeadReviewed ? liveHead : (review?.commitId ?? null);
+  const reviewedHead = live.currentHeadReviewed ? liveHead : live.latestCopilotReviewCommit;
   const baseline = reviewedHead ?? snap.baselineHead;
   if (liveHead == null || baseline == null) {
     return { action: "unknown", reason: "head currency cannot be established (no reviewed commit and no task-owned round head)" };
