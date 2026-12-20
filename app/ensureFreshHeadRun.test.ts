@@ -1,6 +1,7 @@
 // PR #1480 review: the draft toggle must never adopt a draft it did not create (`gh pr ready --undo`
 // exits 0 on an already-draft PR), and the draft-transition count must read `filteredCount` (a PR
 // timeline's `totalCount` ignores `itemTypes`).
+import { withCloser } from "../test/reopenCloserGh.ts";
 import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -225,10 +226,10 @@ test("ensureFreshHeadRun reopen (issue #1257): marks closing before the close, a
       {
         attempts: 2,
         sleep: async () => {},
-        gh: async (args) => {
+        gh: withCloser(async (args) => {
           if (args[1] === "reopen") throw new Error("HTTP 502");
           return JSON.stringify({ state: "CLOSED" });
-        },
+        }),
       },
     );
     assertEquals(res, "closed");
@@ -250,10 +251,10 @@ for (const [name, closeScript] of [
         const res = await ensureFreshHeadRun("acme/widgets", 7, "reopen", undefined, undefined, async () => {}, {
           attempts: 1,
           sleep: async () => {},
-          gh: async () => {
+          gh: withCloser(async () => {
             reopened = true;
             return "";
-          },
+          }),
         }, async () => {
           confirmed = true;
         });
@@ -273,10 +274,10 @@ test("ensureFreshHeadRun reopen: a gh-reported (non-killed) failure after GitHub
       const res = await ensureFreshHeadRun("acme/widgets", 7, "reopen", undefined, undefined, async () => {}, {
         attempts: 1,
         sleep: async () => {},
-        gh: async () => {
+        gh: withCloser(async () => {
           reopened = true;
           return "";
-        },
+        }),
       }, async () => {
         confirmed = true;
       });

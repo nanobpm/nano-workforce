@@ -3730,6 +3730,16 @@ async function reopenPullRequestWithRetryUnfenced(repo: string, number: number |
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   for (let i = 0; i < attempts; i++) {
     if (i > 0) await sleep(base * 2 ** (i - 1));
+    // Issue #1346: never reopen a PR a person closed. nwf's own close is made under the viewer's
+    // account, so the PR's LAST `closed` event must be by the viewer; any other actor is a human
+    // (or another tool) and the reopen is refused for good. An unreadable closer is retried, then
+    // fails closed (false) so the caller escalates rather than resurrecting a deliberate close.
+    const closer = await readLastCloser(gh, repo, n);
+    if (closer.kind === "other") {
+      console.warn(`[reopen] refusing to reopen ${repo}#${n}: last closed by ${closer.login}, not nwf (${closer.viewer})`);
+      return false;
+    }
+    if (closer.kind === "unknown") continue;
     try {
       await gh(["pr", "reopen", n, "--repo", repo]);
       return true;
@@ -3743,6 +3753,33 @@ async function reopenPullRequestWithRetryUnfenced(repo: string, number: number |
     }
   }
   return false;
+}
+
+/** Who closed a PR last, relative to the account nwf acts as (issue #1346). */
+export type LastCloser = { kind: "self" } | { kind: "other"; login: string; viewer: string } | { kind: "unknown" };
+
+/** Pure: classify the actor of the LAST `closed` event in a PR's issue events (pages may be
+ * `--slurp`-nested) against the viewer login. No `closed` event, or one without an actor, is unknown. */
+export function classifyLastCloser(events: unknown, viewer: string): LastCloser {
+  const flat: unknown[] = Array.isArray(events) ? events.flat() : [];
+  for (let i = flat.length - 1; i >= 0; i--) {
+    const e = flat[i];
+    if (!isRecord(e) || e.event !== "closed") continue;
+    const actor = isRecord(e.actor) && typeof e.actor.login === "string" ? e.actor.login : "";
+    if (actor === "" || viewer === "") return { kind: "unknown" };
+    return sameGithubLogin(actor, viewer) ? { kind: "self" } : { kind: "other", login: actor, viewer };
+  }
+  return { kind: "unknown" };
+}
+
+async function readLastCloser(gh: (args: string[]) => Promise<string>, repo: string, n: string): Promise<LastCloser> {
+  try {
+    const viewer = (await gh(["api", "user", "--jq", ".login"])).trim();
+    const events: unknown = JSON.parse(await gh(["api", `repos/${repo}/issues/${n}/events?per_page=100`, "--paginate", "--slurp"]));
+    return classifyLastCloser(events, viewer);
+  } catch {
+    return { kind: "unknown" };
+  }
 }
 
 /** Deadline for every `gh` write in {@link ensureFreshHeadRun} (PR #1480 review): the poll loop awaits

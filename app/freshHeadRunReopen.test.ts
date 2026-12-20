@@ -4,7 +4,8 @@
 import { test } from "node:test";
 import type { DataLayer } from "@nanobpm/urban";
 import { assertEquals } from "#test-assert";
-import { isAmbiguousCloseFailure, type PrState, reopenPullRequestWithRetry } from "./github.ts";
+import { classifyLastCloser, isAmbiguousCloseFailure, type PrState, reopenPullRequestWithRetry } from "./github.ts";
+import { withCloser } from "../test/reopenCloserGh.ts";
 import { execReopenMarkerSql } from "../test/reopenMarkerSql.ts";
 import { parseMergeProtocol } from "./mergeProtocol.ts";
 import { isReopenCloseConfirmed, maybeEnsureFreshHeadRun, parseReopenPending, reopenClosedMarker, reopenPendingMarker } from "./mergeStage.ts";
@@ -89,12 +90,12 @@ test("reopenPullRequestWithRetry: a reopen that fails once then succeeds leaves 
     sleep: async (ms) => {
       sleeps.push(ms);
     },
-    gh: async (args) => {
+    gh: withCloser(async (args) => {
       calls.push(args.slice(0, 2).join(" "));
       if (args[1] === "reopen" && reopens++ === 0) throw new Error("HTTP 502");
       if (args[1] === "view") return JSON.stringify({ state: "CLOSED" });
       return "";
-    },
+    }),
   });
   assertEquals(ok, true);
   assertEquals(calls, ["pr reopen", "pr view", "pr reopen"]);
@@ -104,10 +105,10 @@ test("reopenPullRequestWithRetry: a reopen that fails once then succeeds leaves 
 test("reopenPullRequestWithRetry: a failed reopen whose request landed counts as open", async () => {
   const ok = await reopenPullRequestWithRetry("o/r", 1, {
     sleep: async () => {},
-    gh: async (args) => {
+    gh: withCloser(async (args) => {
       if (args[1] === "reopen") throw new Error("timeout");
       return JSON.stringify({ state: "OPEN" });
-    },
+    }),
   });
   assertEquals(ok, true);
 });
@@ -120,10 +121,10 @@ test("reopenPullRequestWithRetry: a reopen that always fails reports false after
     sleep: async (ms) => {
       sleeps.push(ms);
     },
-    gh: async (args) => {
+    gh: withCloser(async (args) => {
       if (args[1] === "reopen") throw new Error("rate limited");
       return JSON.stringify({ state: "CLOSED" });
-    },
+    }),
   });
   assertEquals(ok, false);
   assertEquals(sleeps, [5, 10]);
@@ -367,4 +368,40 @@ test("isAmbiguousCloseFailure: a primary/secondary rate-limit refusal is definit
   for (const msg of ["HTTP 403: API rate limit exceeded for user", "HTTP 429: Too Many Requests", "You have exceeded a secondary rate limit"]) {
     assertEquals(isAmbiguousCloseFailure(msg, false), false, msg);
   }
+});
+
+test("reopenPullRequestWithRetry (issue #1346): never reopens a PR a person closed", async () => {
+  const calls: string[] = [];
+  const ok = await reopenPullRequestWithRetry("o/r", 1, {
+    sleep: async () => {},
+    gh: withCloser(async (args) => {
+      calls.push(args.slice(0, 2).join(" "));
+      return "";
+    }, "a-human"),
+  });
+  assertEquals(ok, false);
+  assertEquals(calls, []);
+});
+
+test("reopenPullRequestWithRetry (issue #1346): an unreadable closer fails closed after bounded retries", async () => {
+  const calls: string[] = [];
+  const ok = await reopenPullRequestWithRetry("o/r", 1, {
+    attempts: 2,
+    sleep: async () => {},
+    gh: async (args) => {
+      calls.push(args.slice(0, 2).join(" "));
+      if (args[0] === "api") throw new Error("HTTP 502");
+      return "";
+    },
+  });
+  assertEquals(ok, false);
+  assertEquals(calls.includes("pr reopen"), false);
+});
+
+test("classifyLastCloser (issue #1346): reads the LAST closed event across slurped pages", () => {
+  const ev = [[{ event: "closed", actor: { login: "nwf-operator" } }, { event: "reopened", actor: { login: "x" } }], [{ event: "closed", actor: { login: "Human" } }]];
+  assertEquals(classifyLastCloser(ev, "nwf-operator"), { kind: "other", login: "Human", viewer: "nwf-operator" });
+  assertEquals(classifyLastCloser([[{ event: "closed", actor: { login: "NWF-Operator" } }]], "nwf-operator"), { kind: "self" });
+  assertEquals(classifyLastCloser([[{ event: "labeled" }]], "nwf-operator"), { kind: "unknown" });
+  assertEquals(classifyLastCloser(null, "nwf-operator"), { kind: "unknown" });
 });
