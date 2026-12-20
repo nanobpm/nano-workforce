@@ -1126,3 +1126,23 @@ test("a slow per-repo lock wait is reported with repo, caller, wait and holder",
     configureRepoLockWaitWarning();
   }
 });
+
+test("tryRepoLock forwards its caller label, so a start queued behind reconciliation names the holder", async () => {
+  const warnings: RepoLockWaitWarning[] = [];
+  configureRepoLockWaitWarning({ thresholdMs: 20, sink: (w) => warnings.push(w) });
+  try {
+    let release = () => {};
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const held = tryRepoLock("o/try-label", () => gate, "reconcile");
+    const waiter = withRepoLock("o/try-label", async () => "ok", "start-feature");
+    await new Promise((r) => setTimeout(r, 60));
+    release();
+    assert.equal(await waiter, "ok");
+    await held;
+    assert.equal(warnings[0]?.holder, "reconcile");
+  } finally {
+    configureRepoLockWaitWarning();
+  }
+});

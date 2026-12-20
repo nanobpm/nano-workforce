@@ -151,10 +151,10 @@ function outsideRepoLocks<T>(fn: () => T): T {
 /** Run `fn` under the per-repo lock ONLY if it is free now (or held by this async context); otherwise
  *  resolve `undefined`. The reconciler uses it so a busy repo is retried next pass instead of stalling
  *  the poller behind an admission's unbounded I/O. */
-export function tryRepoLock<T>(repo: string, fn: () => Promise<T>): Promise<T | undefined> {
+export function tryRepoLock<T>(repo: string, fn: () => Promise<T>, label = "unlabelled"): Promise<T | undefined> {
   const key = normaliseRepo(repo);
   if (!repoHeld.getStore()?.has(key) && repoChains.has(key)) return Promise.resolve(undefined);
-  return withRepoLock(repo, fn);
+  return withRepoLock(repo, fn, label);
 }
 
 async function rowsFor(data: DataLayer, repo: string): Promise<RepoLockRow[]> {
@@ -324,7 +324,7 @@ export function regrantRepoLocks(data: DataLayer, engine: EngineClient | null, r
   // can turn a lockless PR active after the memo was taken; a stale snapshot would omit that implicit
   // shared holder and grant an exclusive lock alongside it.
   return scanTrackedRunsFresh(data, r).then((tracked) =>
-    withRepoLock(r, async () => (await regrant(data, engine, r, now ?? new Date().toISOString(), tracked)).grants, "reconcile-regrant"),
+    withRepoLock(r, async () => (await regrant(data, engine, r, now ?? new Date().toISOString(), tracked)).grants, "regrant"),
   );
 }
 

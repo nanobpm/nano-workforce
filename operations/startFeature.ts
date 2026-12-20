@@ -21,7 +21,7 @@ import {
   ALREADY_RUNNING_WARNING,
   customInstructionsWarnings,
 } from "../app/effectiveSettings.ts";
-import { FeatureStartRefusedError, type StartFeatureResult, startFeature } from "../app/feature.ts";
+import { FeatureStartRefusedError, precheckFeatureRefusal, type StartFeatureResult, startFeature } from "../app/feature.ts";
 import { ContradictoryFeatureFlagsError, type FeatureFlags, resolveFeatureFlags } from "../app/featureFlags.ts";
 import { blockedOnWithIssueDependencies, type FeatureReadiness, InvalidProbeTimeoutError, parseFeatureReadiness } from "../app/featureReadiness.ts";
 import { clearFollowUpPolicy, parseFollowUpPolicy, setFollowUpPolicy } from "../app/followUps.ts";
@@ -290,7 +290,14 @@ export default defineOperation("startFeature", async ({ body }, app) => {
   // 500 server failure (issue #1666).
   let result: StartFeatureResult;
   try {
-  result = await withKeyLock(autoAcceptPolicyLockKey(parsed.planKey), async () => {
+  // A request that changes no policy (no autoAcceptAfterRounds / followUps) can be refused or answered
+  // `already-active` by the shared read-only pre-check BEFORE the per-feature policy lock, so it never
+  // queues behind a policy-writing sibling that is itself waiting on the repo lock (issue #1666 review).
+  const lockFree =
+    autoAccept.value === undefined && followUps === undefined
+      ? await precheckFeatureRefusal(app.data, parsed, autoResolveEscalations)
+      : null;
+  result = lockFree ?? await withKeyLock(autoAcceptPolicyLockKey(parsed.planKey), async () => {
   const { result: r } = await admitWithAutoAcceptPolicyHeld(
     app.data,
     parsed.planKey,

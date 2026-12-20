@@ -901,7 +901,7 @@ async function prRunRefusal(data: DataLayer, planKey: string, t: TrackedFeatureR
 /** Lock-free, read-only refusal pre-check (issue #1666). Throws a refusal, resolves an `already-active`
  *  result ONLY when the under-lock path would write nothing (no auto-resolve opt-in adoption or
  *  provenance write), else resolves null so the caller takes the locked path. */
-async function precheckFeatureRefusal(
+export async function precheckFeatureRefusal(
   data: DataLayer,
   parsed: ParsedIssue,
   autoResolveEscalationsArg: boolean | undefined,
