@@ -291,3 +291,65 @@ test("a scan running past its next slot reports slow with its current elapsed ti
   second.resolve("complete");
   await c.stop();
 });
+
+test("while a scan overruns, health reports slow with the overrun counters (issue #1729)", async () => {
+  const clock = fakeClock();
+  const second = deferred<ScanOutcome>();
+  let calls = 0;
+  const c = createActivationCollector({
+    timers: clock.t,
+    timeoutMs: 10 * MIN,
+    scan: () => (++calls === 1 ? Promise.resolve<ScanOutcome>("complete") : second.promise),
+  });
+  const t0 = clock.now();
+  c.start();
+  await clock.advance(MIN); // second scan starts at t0+1m and hangs
+  await clock.advance(2 * MIN + 30_000); // ticks at 2m and 3m are skipped while it overruns
+  const h = c.health();
+  assertEquals({ ...h, startedAt: (h.startedAt ?? 0) - t0, lastAttemptAt: (h.lastAttemptAt ?? 0) - t0, lastSuccessAt: (h.lastSuccessAt ?? 0) - t0 }, {
+    phase: "slow",
+    intervalMs: MIN,
+    startedAt: 0,
+    lastAttemptAt: MIN,
+    lastSuccessAt: 0,
+    lastDurationMs: 2 * MIN + 30_000,
+    consecutiveFailures: 0,
+    skippedTicks: 2,
+  });
+  assertEquals(calls, 2, "single flight while overrunning");
+  second.resolve("complete");
+  await clock.advance(1);
+  assertEquals([c.health().phase, c.health().lastDurationMs], ["slow", 2 * MIN + 30_000], "completion keeps slow");
+  await c.stop();
+});
+
+test("startActivationCollector publishes and starts the collector; null opts publishes none (issue #1729)", async () => {
+  const { startActivationCollector, currentCollectorHealth, setCurrentActivationCollector } = await import("./activationCollector.ts");
+  const clock = fakeClock();
+  let calls = 0;
+  const c = startActivationCollector({
+    timers: clock.t,
+    scan: () => {
+      calls++;
+      return Promise.resolve<ScanOutcome>("complete");
+    },
+  });
+  await clock.advance(1);
+  assertEquals(calls, 1, "started: immediate first scan");
+  assertEquals(currentCollectorHealth()?.phase, "healthy", "published for the health read");
+  await c?.stop();
+  assertEquals(currentCollectorHealth()?.phase, "stopped");
+  assertEquals(clock.pending(), 0);
+  assertEquals(startActivationCollector(null), null);
+  assertEquals(currentCollectorHealth(), null, "no data layer → no collector published");
+  setCurrentActivationCollector(null);
+});
+
+test("main.ts wires the collector through startActivationCollector and stops it on shutdown (issue #1729)", async () => {
+  const { readFileSync } = await import("node:fs");
+  const src = readFileSync(new URL("../main.ts", import.meta.url), "utf8");
+  assertEquals(/const activationCollector = startActivationCollector\(\s*app\.data/.test(src), true, "boot wiring");
+  const drain = src.slice(src.indexOf("async function drainAndExit"));
+  assertEquals(/await activationCollector\?\.stop\(\)/.test(drain.slice(0, drain.indexOf("\n}\n"))), true, "stopped in drainAndExit");
+  assertEquals(/createActivationCollector\(/.test(src), false, "no second wiring path in main.ts");
+});

@@ -19,7 +19,7 @@
 // the code-first twin) so the automated review stays decoupled from the orchestration.
 import { Server } from "node:http";
 import { createNanoSdkEngineClient, runFromEnv, selectHost } from "@nanobpm/urban";
-import { createActivationCollector, setCurrentActivationCollector } from "./app/activationCollector.ts";
+import { startActivationCollector } from "./app/activationCollector.ts";
 import { pollAgentActivations, sampleGithubUsage } from "./app/activationPasses.ts";
 import { agentJobAttempts } from "./app/agentActivationLedger.ts";
 import { type AgenticChannelHandle, mountAgenticChannel } from "./app/agentic/channel.ts";
@@ -280,18 +280,18 @@ if (app.data) void pollLoop();
 // independent owner with an immediate first scan and a fixed 60s start-to-start cadence, so a slow
 // reconciliation pass can no longer stretch the sample cadence past the Board's two-minute staleness
 // threshold. `pollOnce` no longer runs it. Single-flight, bounded, and stopped on shutdown.
-const activationCollector = app.data
-  ? createActivationCollector({
-    scan: (signal) => {
-      const data = app.data;
-      if (!data) return Promise.resolve("incomplete");
-      return pollAgentActivations(data, { restAddress: engineAddress.restAddress }, signal);
-    },
-    log: (m) => app.log.warn(m),
-  })
-  : null;
-setCurrentActivationCollector(activationCollector);
-activationCollector?.start();
+const activationCollector = startActivationCollector(
+  app.data
+    ? {
+      scan: (signal) => {
+        const data = app.data;
+        if (!data) return Promise.resolve("incomplete");
+        return pollAgentActivations(data, { restAddress: engineAddress.restAddress }, signal);
+      },
+      log: (m) => app.log.warn(m),
+    }
+    : null,
+);
 
 // Issue #1390: the review-wait pass also runs on its own faster cadence. A full `pollOnce` pass can
 // take ~10 minutes across many tracked PRs, so a PR that parked just after its slot was first visited
