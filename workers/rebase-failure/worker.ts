@@ -30,7 +30,7 @@ import {
   rebaseFailureKey,
   rebaseFailureQuestion,
 } from "../../app/rebaseFailure.ts";
-import { collectAgentTaskEnvelope } from "../../app/repoEnvelope.ts";
+import { AGENT_TASK_NS, agentTaskVarsFromJson, collectAgentTaskEnvelope } from "../../app/repoEnvelope.ts";
 
 const REBASE_JOB_TYPE = "senior:rebase";
 
@@ -65,6 +65,21 @@ export function hasRepoEnvelope(vars: Vars): boolean {
 export function budgetExhaustedQuestion(prKey: string, rebaseRound: number | null, rebaseMax: number | null): string {
   const used = rebaseRound === null || rebaseMax === null ? "" : ` (${rebaseRound} of ${rebaseMax} used)`;
   return `Rebase budget exhausted: ${prKey} needs another rebase onto its base, but its automatic rebase attempts are used up${used}, so no new attempt was made. Bring the branch up to date with its base (or reply with resolution instructions for the rebase agent), then reply to retry.`;
+}
+
+/** Publish a rebuilt envelope under BOTH representations the harness reads. The harness deep-merges
+ * dotted `io.nanobpm.agentTask.*` keys OVER the whole object, so a stale dotted key (an old clone
+ * timeout, repository URL, …) would override the rebuilt value: re-publish every rebuilt leaf as a
+ * dotted key, and blank any existing dotted key the rebuild no longer sets. */
+export function republishEnvelope(current: Record<string, unknown>, rebuilt: Record<string, unknown>): Record<string, unknown> {
+  const whole = rebuilt[AGENT_TASK_NS];
+  if (whole === undefined) return rebuilt;
+  const out = agentTaskVarsFromJson(JSON.stringify(whole));
+  if (Object.keys(out).length === 0) return rebuilt;
+  for (const key of Object.keys(current)) {
+    if (key.startsWith(`${AGENT_TASK_NS}.`) && !(key in out)) out[key] = "";
+  }
+  return out;
 }
 
 export function makeHandler(deps: RebaseFailureDeps): AppJobHandler<Vars> {
@@ -121,7 +136,7 @@ export function makeHandler(deps: RebaseFailureDeps): AppJobHandler<Vars> {
     let rebuildRefusal: string | null = null;
     if (category === "missing-workspace" && head?.headRef) {
       try {
-        rebuilt = mergeAgentEnvelopeVars(repo, prNumber, head);
+        rebuilt = republishEnvelope(v, mergeAgentEnvelopeVars(repo, prNumber, head));
       } catch (err) {
         if (!(err instanceof ForkUnservableError)) throw err;
         rebuilt = {};

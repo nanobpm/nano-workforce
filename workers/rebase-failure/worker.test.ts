@@ -1,7 +1,8 @@
 // Issue #1700: the pr.rebase-failure handler gathers evidence and decides retry vs escalate.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { hasRepoEnvelope, makeHandler, type RebaseFailureDeps } from "./worker.ts";
+import { collectAgentTaskEnvelope } from "../../app/repoEnvelope.ts";
+import { hasRepoEnvelope, makeHandler, type RebaseFailureDeps, republishEnvelope } from "./worker.ts";
 
 type Handler = ReturnType<typeof makeHandler>;
 type Job = Parameters<Handler>[0];
@@ -125,4 +126,19 @@ test("an SLA escalation clears the SLA marker so the classified question survive
   assert.equal(out.rebaseFailureAction, "escalate");
   assert.ok("agentSlaJobType" in out);
   assert.equal(out.agentSlaJobType, null);
+});
+
+test("a rebuilt envelope overrides stale dotted settings the harness would merge over it", () => {
+  const out = republishEnvelope(
+    {
+      "io.nanobpm.agentTask.repository.cloneTimeoutMs": "1",
+      "io.nanobpm.agentTask.repository.url": "https://github.com/stale/x.git",
+      "io.nanobpm.agentTask.repository.obsolete": "x",
+    },
+    { "io.nanobpm.agentTask": { repository: { url: "https://github.com/o/r.git", cloneTimeoutMs: 600000 } } },
+  );
+  const seen = collectAgentTaskEnvelope(out) as { repository: Record<string, unknown> };
+  assert.equal(seen.repository.url, "https://github.com/o/r.git");
+  assert.equal(seen.repository.cloneTimeoutMs, "600000");
+  assert.equal(seen.repository.obsolete, "");
 });
