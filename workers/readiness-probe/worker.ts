@@ -12,6 +12,7 @@
 import type { AppJobHandler } from "@nanobpm/urban";
 import { listEnvelope } from "../../app/apiShape.ts";
 import { type DependencyStateBatcher, sharedDependencyStates } from "../../app/dependencyStates.ts";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { getLineage } from "../../app/lineage.ts";
 import {
   defaultProbeExec,
@@ -317,4 +318,4 @@ export function probeResultVars(result: {
   };
 }
 
-export default handler;
+export default retryingGithubWorker(handler);

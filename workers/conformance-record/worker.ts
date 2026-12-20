@@ -12,6 +12,7 @@ import type { AppJobHandler } from "@nanobpm/urban";
 import { agentSlaEscalationQuestion } from "../../app/agentSlaEscalation.ts";
 import { markConformanceSynthesisSla, recordConformance } from "../../app/conformance.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { CLEARED_RETRO_OUTCOME } from "../../app/retroPromotion.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
@@ -169,4 +170,4 @@ const handler: AppJobHandler<In> = async (job, app) => {
   return { ...CLEARED_RETRO_OUTCOME, hasDeviations };
 };
 
-export default handler;
+export default retryingGithubWorker(handler);

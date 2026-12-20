@@ -14,7 +14,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import type { EnqueuePostAttempt } from "./enqueueComment.ts";
-import { GithubReadError, githubCancelSignal, githubDeadlineMs, githubFetch, githubHttpErrorFrom, recordGithubQuota, recordGithubQuotaFromRateLimit, retryAtFromHeaders, retryTransientGithub, type TransientRetryOpts, throwOnGraphqlErrors } from "./githubTransient.ts";
+import { GithubReadError, githubCancelSignal, githubDeadlineMs, githubFetch, githubHttpErrorFrom, isReadOnlyGhCommand, recordGithubQuota, recordGithubQuotaFromRateLimit, retryAtFromHeaders, retryTransientGithub, scopedReadRetry, type TransientRetryOpts, throwOnGraphqlErrors } from "./githubTransient.ts";
 import { attributedSite, ghCommandClass, ghCommandPool, graphqlCostOfText, isRateLimited, recordGithubCall, requireSite, withRateLimitCost } from "./githubUsage.ts";
 import { isAmbiguousMergeSignal, isConfirmedMerged, isMergedOnGitHub } from "./mergedTruth.ts";
 
@@ -53,6 +53,11 @@ export function githubTransport(): GithubTransport {
  * non-zero exit with stderr as the message. Exported so sibling host-glue modules (e.g.
  * app/issuePrLink.ts) ride the ONE gh transport instead of re-deriving it. */
 export async function runGh(args: string[], opts: GhCallOpts): Promise<string> {
+  // A read-only gh verb is retried on a transient failure inside a worker's read-retry scope (#1633).
+  return await scopedReadRetry(isReadOnlyGhCommand(args), () => runGhOnce(args, opts), undefined, opts?.signal);
+}
+
+async function runGhOnce(args: string[], opts: GhCallOpts): Promise<string> {
   const site = requireSite(opts?.site);
   const { execFile } = await import("node:child_process");
   const started = Date.now();
@@ -120,6 +125,12 @@ function fetchSignal(timeoutMs: number, signal?: AbortSignal): { signal?: AbortS
 
 /** Run gh keeping BOTH streams on failure (an `api -i` call prints the response headers to stdout). */
 async function runGhIncluding(args: string[], opts: GhCallOpts): Promise<{ ok: boolean; stdout: string; stderr: string; timedOut: boolean }> {
+  return await scopedReadRetry(isReadOnlyGhCommand(args), () => runGhIncludingOnce(args, opts), (r) =>
+    r.ok ? null : new GithubReadError(r.stderr, { timedOut: r.timedOut }),
+  );
+}
+
+async function runGhIncludingOnce(args: string[], opts: GhCallOpts): Promise<{ ok: boolean; stdout: string; stderr: string; timedOut: boolean }> {
   const site = requireSite(opts?.site);
   const timeoutMs = githubDeadlineMs(opts.timeoutMs);
   const { execFile } = await import("node:child_process");

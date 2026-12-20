@@ -17,6 +17,7 @@ import {
   removeCopilotReviewer,
   requestCopilotReview,
 } from "../../app/github.ts";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
 // Input typed off the model data envelope (`RequestReviewIn` in merge-loop.bpmn) — ADR 0040.
@@ -132,4 +133,4 @@ async function withdrawIfPending(
 }
 
 const handler = makeHandler(defaultOps);
-export default handler;
+export default retryingGithubWorker(handler);

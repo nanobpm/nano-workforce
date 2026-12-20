@@ -1,6 +1,7 @@
 // pr.triage-verdict — persists the triage agent's completeness verdict on the triage row and returns
 // the strict routing boolean `triageComplete` the `gw-complete` gateway reads (issue #1157).
 import type { AppJobHandler } from "@nanobpm/urban";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { recordVerdict, triageJobOwner } from "../../app/triage.ts";
 
 const handler: AppJobHandler<Record<string, unknown>, { triageComplete: boolean }> = async (job, app) => {
@@ -12,4 +13,4 @@ const handler: AppJobHandler<Record<string, unknown>, { triageComplete: boolean 
   return { triageComplete };
 };
 
-export default handler;
+export default retryingGithubWorker(handler);

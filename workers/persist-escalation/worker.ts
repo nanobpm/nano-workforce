@@ -24,6 +24,7 @@ import { agentSlaEscalationQuestion } from "../../app/agentSlaEscalation.ts";
 import { supervisorPush } from "../../app/authFaultEscalation.ts";
 import { classifyEscalation } from "../../app/escalationTaxonomy.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { getRunAgentSla } from "../../app/runAgentSla.ts";
 import { serialTx } from "../../app/serialTx.ts";
 import { ensurePr, ORPHANED_PR_STATUS, parsePr, terminatePrLoop } from "../../app/service.ts";
@@ -251,4 +252,4 @@ const handler: AppJobHandler<In> = async (job, app) => {
   };
 };
 
-export default handler;
+export default retryingGithubWorker(handler);

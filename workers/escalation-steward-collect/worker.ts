@@ -25,6 +25,7 @@ import {
   optInByProcessKey,
   optInBySubjectKey,
 } from "../../app/escalationSteward.ts";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { assessmentHeadFromQuestion } from "../../app/humanAssessment.ts";
 import { type UserTaskRow, userTasks } from "../../app/userTasks.ts";
 
@@ -113,4 +114,4 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   };
 };
 
-export default handler;
+export default retryingGithubWorker(handler);

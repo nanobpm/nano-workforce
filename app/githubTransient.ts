@@ -609,6 +609,18 @@ export function githubCancelSignal(own?: AbortSignal | null): AbortSignal | unde
 }
 
 export async function githubFetch(url: string, opts: GithubFetchInit, fetchImpl: FetchFn = fetch): Promise<Response> {
+  // Inside a worker's read-retry scope an idempotent read is retried on a transient failure — a
+  // thrown network/timeout error or a 5xx response (issue #1633). Writes always go through once.
+  const method = (opts?.method ?? "GET").toUpperCase();
+  return await scopedReadRetry(
+    isIdempotentGithubRequest(url, method, opts?.body),
+    () => githubFetchOnce(url, opts, fetchImpl),
+    (r) => (r.status >= 500 && r.status <= 599 ? githubHttpError(r) : null),
+    opts?.signal,
+  );
+}
+
+async function githubFetchOnce(url: string, opts: GithubFetchInit, fetchImpl: FetchFn): Promise<Response> {
   const { site: rawSite, deadlineMs, ...init } = opts ?? { site: "" };
   const site = requireSite(rawSite);
   const started = Date.now();
@@ -783,7 +795,9 @@ export async function retryTransientGithub<T>(fn: () => Promise<T>, opts: Transi
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   for (let attempt = 1; ; attempt++) {
     try {
-      return await fn();
+      // The per-call retry owns this call: suspend the worker's transport-level read retry inside it so
+      // the two budgets never multiply (issue #1633).
+      return await readRetryScope.exit(fn);
     } catch (err) {
       if (attempt >= attempts) throw err;
       const f = classifyGithubError(err);
@@ -792,5 +806,111 @@ export async function retryTransientGithub<T>(fn: () => Promise<T>, opts: Transi
       opts.onRetry?.(f, attempt, delayMs);
       await sleep(delayMs);
     }
+  }
+}
+
+// ── Worker-scoped transient retry for idempotent GitHub READS (issue #1633) ─────────────────
+// `retryTransientGithub` is the per-call primitive (#1628). Every GitHub-calling service worker runs
+// its handler inside {@link withGithubReadRetry} (via {@link retryingGithubWorker}), and the ONE
+// transport (`githubFetch` / the host `gh` runner) retries each IDEMPOTENT read started inside that
+// scope — a GET/HEAD, a GraphQL query, a read-only `gh` verb — on a transient network/timeout/5xx
+// failure. Writes (POST/PATCH/PUT/DELETE, GraphQL mutations, write `gh` verbs) are never retried by
+// the transport: they are not idempotent, so a caller that wants one retried must check first and
+// wrap the call itself (as `ensureBaseBranch` does). The poller is NOT in scope: it is already a
+// self-scheduling retry loop with its own budgets, so it keeps failing fast.
+
+const readRetryScope = new AsyncLocalStorage<TransientRetryOpts>();
+
+/** Run `fn` with transport-level transient retry enabled for every idempotent GitHub read it starts. */
+export function withGithubReadRetry<T>(fn: () => Promise<T>, opts: TransientRetryOpts = {}): Promise<T> {
+  return readRetryScope.run(opts, fn);
+}
+
+/** The active read-retry options, or null outside a {@link withGithubReadRetry} scope. */
+export function githubReadRetryOpts(): TransientRetryOpts | null {
+  return readRetryScope.getStore() ?? null;
+}
+
+/** Wrap a service-worker job handler so every idempotent GitHub read it makes (directly or through
+ * any app module) is retried on a transient failure instead of failing the job into a
+ * `JOB_NO_RETRIES` incident (issue #1633). `opts` is for tests (instant sleep). */
+export function retryingGithubWorker<J, A, R>(
+  handler: (job: J, app: A) => R,
+  opts: TransientRetryOpts = {},
+): (job: J, app: A) => Promise<Awaited<R>> {
+  return (job, app) => withGithubReadRetry(async (): Promise<Awaited<R>> => await Promise.resolve(handler(job, app)), opts);
+}
+
+/** True for a fetch that is an idempotent read: GET/HEAD, or a GraphQL POST whose query is not a mutation. */
+export function isIdempotentGithubRequest(url: string, method: string, body: unknown): boolean {
+  if (method === "GET" || method === "HEAD") return true;
+  if (method !== "POST" || !/\/graphql$/.test(url) || typeof body !== "string") return false;
+  try {
+    const q = Reflect.get(JSON.parse(body), "query");
+    return typeof q === "string" && !/^\s*mutation\b/.test(q);
+  } catch {
+    return false;
+  }
+}
+
+const GH_READ_VERBS: ReadonlySet<string> = new Set(["view", "list", "checks", "diff", "status"]);
+
+/** True for a `gh` invocation that only reads: a read porcelain verb, a REST `api` call that is a GET
+ * (no method override, no fields/input — gh POSTs when given fields), or an `api graphql` query. */
+export function isReadOnlyGhCommand(args: readonly string[]): boolean {
+  const first = args[0] ?? "";
+  if (first !== "api") return GH_READ_VERBS.has(args[1] ?? "");
+  const rest = args.slice(1);
+  if (rest.includes("graphql")) {
+    const q = rest.find((a) => a.startsWith("query="));
+    return q !== undefined && !/^query=\s*mutation\b/.test(q);
+  }
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i] ?? "";
+    if (a === "-X" || a === "--method") {
+      if ((rest[i + 1] ?? "").toUpperCase() !== "GET") return false;
+    } else if (/^--method=/.test(a)) {
+      if (a.slice("--method=".length).toUpperCase() !== "GET") return false;
+    } else if (/^-X./.test(a)) {
+      if (a.slice(2).toUpperCase() !== "GET") return false;
+    } else if (a === "--input" || /^(-f|-F|--field|--raw-field)$/.test(a) || /^--(field|raw-field|input)=/.test(a)) {
+      // gh switches to POST when fields are given unless the method is pinned to GET.
+      if (!rest.some((x, j) => (x === "-X" || x === "--method") && (rest[j + 1] ?? "").toUpperCase() === "GET")) return false;
+    }
+  }
+  return true;
+}
+
+/** Run one idempotent read with the scoped transient retry (no-op outside a scope or for a write).
+ * `retryable` additionally retries a NON-throwing outcome (e.g. a 5xx `Response`) except on the last attempt. */
+export async function scopedReadRetry<T>(
+  idempotent: boolean,
+  fn: () => Promise<T>,
+  retryable: (v: T) => Error | null = () => null,
+  signal?: AbortSignal | null,
+): Promise<T> {
+  const opts = readRetryScope.getStore();
+  if (!opts || !idempotent) return await fn();
+  const attempts = Math.max(1, opts.attempts ?? 4);
+  const base = opts.baseDelayMs ?? 1000;
+  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  for (let attempt = 1; ; attempt++) {
+    const last = attempt >= attempts;
+    let failure: GithubFailure;
+    try {
+      const v = await fn();
+      const err = last ? null : retryable(v);
+      if (err === null) return v;
+      failure = classifyGithubError(err);
+      if (!failure.transient || !IN_JOB_RETRYABLE.has(failure.cause)) return v;
+    } catch (err) {
+      // A caller-owned deadline/abort that fired is the caller's decision, not a blip to retry.
+      if (last || signal?.aborted || githubCancelSignal()?.aborted) throw err;
+      failure = classifyGithubError(err);
+      if (!failure.transient || !IN_JOB_RETRYABLE.has(failure.cause)) throw err;
+    }
+    const delayMs = base * 2 ** (attempt - 1);
+    opts.onRetry?.(failure, attempt, delayMs);
+    await sleep(delayMs);
   }
 }
