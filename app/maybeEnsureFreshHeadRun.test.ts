@@ -353,6 +353,48 @@ test("maybeEnsureFreshHeadRun: a pending toggle for an OLD head never un-drafts 
   assertEquals(actions, []);
 });
 
+// Issue #1594: a push between the app's convert and its mark-ready changes the head; a CONFIRMED convert
+// for the old head still proves ownership when the (head-independent) count is exactly before+1.
+test("maybeEnsureFreshHeadRun: a confirmed toggle for an old head is restored across a head change", async () => {
+  const pending = { ...prRow(), fresh_head_run_head: togglePendingMarker("h0", 2, true) };
+  const { data, row } = memData(pending);
+  const actions: string[] = [];
+  let holdRead = false;
+  const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", READY_OR_REOPEN, "draft", draftState({ isDraft: true, headRefOid: "h1" }), pending, async (_r, _n, act) => {
+    actions.push(act);
+    return true;
+  }, async () => {
+    holdRead = true;
+    return true;
+  }, COUNT);
+  assertEquals(ret, true);
+  assertEquals(actions, ["ready"]);
+  assertEquals(holdRead, false);
+  // The OLD head is recorded, so the fresh-head-run step re-evaluates for h1 on the next pass.
+  assertEquals(row().fresh_head_run_head, "h0");
+  const next = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", READY_OR_REOPEN, "waiting", absentOnReadyHead(), row(), async (_r, _n, act) => {
+    actions.push(act);
+    return true;
+  }, async () => false, COUNT);
+  assertEquals(next, true);
+  assertEquals(actions, ["ready", "toggle"]);
+  assertEquals(row().fresh_head_run_head, "h1");
+});
+
+test("maybeEnsureFreshHeadRun: a confirmed toggle for an old head with count > before+1 stays held", async () => {
+  const marker = togglePendingMarker("h0", 2, true);
+  const pending = { ...prRow(), fresh_head_run_head: marker };
+  const { data, row } = memData(pending);
+  const actions: string[] = [];
+  const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", READY_OR_REOPEN, "draft", draftState({ isDraft: true, headRefOid: "h1" }), pending, async (_r, _n, act) => {
+    actions.push(act);
+    return true;
+  }, async () => true, async () => 4);
+  assertEquals(ret, false);
+  assertEquals(actions, []);
+  assertEquals(row().fresh_head_run_head, marker);
+});
+
 // PR #1480 review: the pending-restore bypass is bound to the app's OWN convert. A person converting the
 // same head back to draft after our toggle (count moved past before+1), a stale count, or a legacy marker
 // with no snapshot must fall through to the hold-aware path and never mark the PR ready.
@@ -493,4 +535,12 @@ test("runWaitingRemedies: a throwing CI nudge does not skip the review ask", asy
     },
   });
   assertEquals(order, ["nudge", "review"]);
+});
+
+test("hasPendingToggle: the draft path reconciles an app toggle recorded on an older head (#1594)", () => {
+  assertEquals(hasPendingToggle(READY_OR_REOPEN, togglePendingMarker("h0", 2, true)), true);
+  assertEquals(hasPendingToggle(READY_OR_REOPEN, togglePendingMarker("h1", 2)), true);
+  assertEquals(hasPendingToggle(READY_OR_REOPEN, "h1"), false);
+  assertEquals(hasPendingToggle(READY_OR_REOPEN, null), false);
+  assertEquals(hasPendingToggle(null, togglePendingMarker("h0", 2, true)), false);
 });
