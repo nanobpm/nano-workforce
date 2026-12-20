@@ -4,6 +4,7 @@
 // points over the shipping schema with a large tombstone set, captures every SQL statement they issue
 // against `repo_locks`, and asserts SQLite's query plan for each never scans the whole table.
 import type { DatabaseSync } from "node:sqlite";
+import assert from "node:assert/strict";
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import { type DataLayer, makeGateway } from "@nanobpm/urban";
@@ -14,6 +15,7 @@ import {
   liveRepoLocksForProcess,
   releaseGraphRunLocksConfirmed,
   releaseRepoLocksForProcess,
+  RepoLockSetWidenedError,
   releaseRepoLocksOf,
   snapshotLockRowsIn,
 } from "./repoLockStore.ts";
@@ -79,7 +81,14 @@ test("graph polling, cleanup and cancel lock reads never scan retained tombstone
   await releaseRepoLocksForProcess(c.data, null, "78");
   await releaseRepoLocksOf(c.data, ["old-1:n:lock", "o/r#5"]);
   await snapshotLockRowsIn(c.tx, ["old-2:n:lock", "o/r#5"]);
-  await assertRepoLocksHeldIn(c.tx, []).catch(() => undefined);
+  // A seeded key so the tombstone lookup really issues SQL; outside any held mutex it must throw the
+  // widened-lock-set error (and only that).
+  const before = c.seen.length;
+  await assertRepoLocksHeldIn(c.tx, ["old-3:n:lock"]).then(
+    () => assert.fail("expected RepoLockSetWidenedError"),
+    (err: unknown) => assertEquals(err instanceof RepoLockSetWidenedError, true),
+  );
+  assertEquals(c.seen.length > before, true);
   assertEquals(c.seen.length > 5, true);
   assertEquals(fullScans(raw, c.seen), []);
   // Cleanup really ran: the live graph-node lock is now a tombstone too.
