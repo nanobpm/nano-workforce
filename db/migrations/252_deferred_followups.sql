@@ -15,7 +15,10 @@ CREATE TABLE IF NOT EXISTS deferred_followups (
   source_sha7 TEXT,
   state TEXT NOT NULL DEFAULT 'open',
   filed_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
+  updated_at TEXT NOT NULL,
+  -- Monotonic write revision (MAX(rev)+1 on every write): orders refreshes and filings even when
+  -- they land in the same millisecond, so a stale snapshot never overwrites a newer write.
+  rev INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS ix_deferred_followups_repo_state ON deferred_followups (repo COLLATE NOCASE, state);
 

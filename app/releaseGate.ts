@@ -13,6 +13,7 @@ import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { withKeyLock } from "./autoAccept.ts";
 import {
   defaultDeferredGithub,
+  deferredRevision,
   knownLimitationsSection,
   parseDeferredSource,
   type ReleaseGateGithub,
@@ -111,12 +112,13 @@ export async function collectReleaseGate(
   gate: { gateKey: string; repo: string; mode: ReleaseGateMode },
 ): Promise<{ deferredCount: number; deferredListing: string; knownLimitations: string; lastReleaseTag: string | null }> {
   // Serialize each repo's whole list-and-sync (review on #1380): two overlapping refreshes could
-  // otherwise apply an older snapshot after a newer one started, leaving stale open rows. Snapshot
-  // time is taken BEFORE the read: a follow-up recorded while the list is in flight stays open.
+  // otherwise apply an older snapshot after a newer one started, leaving stale open rows. The write
+  // revision is taken BEFORE the read: a follow-up recorded while the list is in flight stays open,
+  // and a preceding sync's writes (even in the same millisecond) are still refreshed.
   const open = await withKeyLock(`deferred-sync:${gate.repo.trim().toLowerCase()}`, async () => {
-    const listedAt = new Date().toISOString();
+    const asOfRev = deferredRevision(deps.data.source().db);
     const listed = await deps.github.listOpenDeferred(gate.repo);
-    syncDeferredFollowUps(deps.data.source().db, gate.repo, listed, listedAt);
+    syncDeferredFollowUps(deps.data.source().db, gate.repo, listed, asOfRev);
     return listed;
   });
   const release = await deps.github.latestRelease(gate.repo);

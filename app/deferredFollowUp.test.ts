@@ -18,6 +18,7 @@ import {
   parseDeferredSource,
   deferredIssueKey,
   recordDeferredFollowUp,
+  deferredRevision,
   syncDeferredFollowUps,
   releaseGateItems,
   releaseGateListing,
@@ -26,6 +27,10 @@ import {
 import { classifyGithubError, GithubReadError } from "./githubTransient.ts";
 
 const HEAD = "68de21cabcdef0123456789abcdef0123456789a";
+
+function all(db: DatabaseSync) {
+  return { all: <T>(sql: string, params: unknown[] = []) => db.prepare(sql).all(...(params as never[])) as T[] };
+}
 
 test("#1359 body starts with the backlink, then the finding summary and why it was deferred", () => {
   const body = deferredFollowUpBody({ prUrl: "https://github.com/o/r/pull/7", head: HEAD, summary: "naming nit", reason: "round cap", extra: "<!-- m -->" });
@@ -260,10 +265,9 @@ test("#1359 sync never closes a follow-up recorded AFTER the GitHub list was tak
   const state = (n: number) => (db.prepare("SELECT state FROM deferred_followups WHERE issue_number = ?").get(n) as { state: string }).state;
   const row = { repo: "o/r", url: "u", title: "t", sourcePrUrl: null, sourceSha7: null };
   recordDeferredFollowUp(sync, { ...row, number: 4 });
-  db.prepare("UPDATE deferred_followups SET updated_at = '2000-01-01T00:00:00.000Z'").run();
-  const listedAt = "2026-01-01T00:00:00.000Z"; // the collect step snapshots GitHub here…
+  const asOf = deferredRevision(all(db)); // the collect step snapshots GitHub here…
   recordDeferredFollowUp(sync, { ...row, number: 5 }); // …then a filer records #5, absent from that snapshot
-  syncDeferredFollowUps(sync, "o/r", [], listedAt);
+  syncDeferredFollowUps(sync, "o/r", [], asOf);
   assert.equal(state(4), "closed", "a row older than the snapshot that GitHub no longer lists is closed");
   assert.equal(state(5), "open", "a row recorded after the snapshot is not closed by it");
 });
@@ -274,10 +278,33 @@ test("#1359 a stale sync (list read before a newer sync closed the row) never re
   const sync = { run: (sql: string, params: unknown[] = []) => db.prepare(sql).run(...(params as never[])) };
   const state = () => (db.prepare("SELECT state FROM deferred_followups").get() as { state: string }).state;
   recordDeferredFollowUp(sync, { repo: "o/r", number: 5, url: "u", title: "t", sourcePrUrl: null, sourceSha7: null });
-  syncDeferredFollowUps(sync, "o/r", [], new Date(Date.now() + 60_000).toISOString());
+  const staleAsOf = deferredRevision(all(db)); // the stale sync snapshots here, before the close
+  syncDeferredFollowUps(sync, "o/r", [], deferredRevision(all(db)));
   assert.equal(state(), "closed");
   const issue = { number: 5, url: "u", title: "stale", body: "", createdAt: "2026-12-10T00:00:00Z" };
-  syncDeferredFollowUps(sync, "o/r", [issue], "2000-01-01T00:00:00.000Z"); // listed before the close
+  syncDeferredFollowUps(sync, "o/r", [issue], staleAsOf); // listed before the close
   assert.equal(state(), "closed");
   assert.equal((db.prepare("SELECT title FROM deferred_followups").get() as { title: string }).title, "t");
+});
+
+test("#1359 consecutive serialized refreshes in the SAME millisecond still apply the newer snapshot (frozen clock)", (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-20T00:00:00.000Z") });
+  const db = new DatabaseSync(":memory:");
+  db.exec(readFileSync(new URL("../db/migrations/252_deferred_followups.sql", import.meta.url), "utf8"));
+  const sync = { run: (sql: string, params: unknown[] = []) => db.prepare(sql).run(...(params as never[])) };
+  const get = () => db.prepare("SELECT state, title, source_pr_url AS pr FROM deferred_followups").get() as { state: string; title: string; pr: string | null };
+  const issue = { number: 5, url: "u", title: "first", body: "", createdAt: "2026-12-10T00:00:00Z" };
+  syncDeferredFollowUps(sync, "o/r", [issue], deferredRevision(all(db)));
+  // A second refresh, same millisecond: GitHub now reports the issue closed.
+  syncDeferredFollowUps(sync, "o/r", [], deferredRevision(all(db)));
+  assert.equal(get().state, "closed", "a same-ms close is not rejected by the preceding sync's write");
+  // A third, same millisecond: reopened with a new title.
+  syncDeferredFollowUps(sync, "o/r", [{ ...issue, title: "third" }], deferredRevision(all(db)));
+  assert.equal(get().state, "open");
+  assert.equal(get().title, "third", "a same-ms refresh overwrites the preceding sync's attribution");
+  // A filing made during the next read (same ms) is still protected from that snapshot.
+  const asOf = deferredRevision(all(db));
+  recordDeferredFollowUp(sync, { repo: "o/r", number: 6, url: "u6", title: "filed", sourcePrUrl: null, sourceSha7: null });
+  syncDeferredFollowUps(sync, "o/r", [{ ...issue, title: "third" }], asOf);
+  assert.equal((db.prepare("SELECT state FROM deferred_followups WHERE issue_number = 6").get() as { state: string }).state, "open");
 });

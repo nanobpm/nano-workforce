@@ -2866,7 +2866,7 @@ export const ORPHANED_PR_STATUS = "orphaned";
 
 /** Issue #1252: the root process instances this app owns and that are still live — active PR loops
  *  plus every not-yet-settled delivery unit (feature, epic/plan, plan-task, delivery-graph, bugfix,
- *  chore). Children (call activities, implement cells) are covered by the revival pass's parent/root
+ *  chore) and live release gates. Children (call activities, implement cells) are covered by the revival pass's parent/root
  *  check. The ownership boundary for incident revival; exported for tests. */
 export function workforceOwnedProcessKeys(data: DataLayer): string[] {
   const db = data.source().db;
@@ -2877,7 +2877,14 @@ export function workforceOwnedProcessKeys(data: DataLayer): string[] {
   const units = db.all<{ k: string }>(
     "SELECT DISTINCT process_key AS k FROM delivery_units WHERE process_key IS NOT NULL AND (dispatch_status IS NULL OR dispatch_status != 'settled')",
   );
-  return [...new Set([...prs, ...units].map((r) => r.k))];
+  // Release gates (issue #1359 review): a transient GitHub incident on the collect step must stay
+  // revivable. Selected by the ADR-0065 DERIVED status so a terminated gate is never revived.
+  const gateActive = activeStatusesFor("release_gates");
+  const gates = db.all<{ k: string }>(
+    `SELECT DISTINCT process_key AS k FROM "${trackingTargetFor("release_gates").view}" WHERE process_key IS NOT NULL AND derived_status IN (${gateActive.map(() => "?").join(",")})`,
+    [...gateActive],
+  );
+  return [...new Set([...prs, ...units, ...gates].map((r) => r.k))];
 }
 
 /** Issue #1344: the PRs this pass's stages will read — every PR row on an active status. */

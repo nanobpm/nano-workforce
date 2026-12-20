@@ -299,6 +299,17 @@ interface SyncDb {
   run(sql: string, params?: unknown[]): unknown;
 }
 
+/** The next write revision: every read-model write stamps `rev` with it. */
+const NEXT_REV = "(SELECT COALESCE(MAX(rev), 0) + 1 FROM deferred_followups)";
+
+/** The read model's current write revision — snapshot it BEFORE reading GitHub and pass it to
+ *  {@link syncDeferredFollowUps}: rows written after it (e.g. a filing made while the list was in
+ *  flight) are protected, rows written at or before it (including a preceding sync, even in the same
+ *  millisecond) are refreshed. A counter, not a timestamp, so equal clocks can't tie. */
+export function deferredRevision(db: { all<T>(sql: string, params?: unknown[]): T[] }): number {
+  return db.all<{ r: number }>("SELECT COALESCE(MAX(rev), 0) AS r FROM deferred_followups")[0]?.r ?? 0;
+}
+
 /** The ONE canonical `deferred_followups.issue_key`: repo lowercased (GitHub repo names are
  *  case-insensitive), so `Owner/Repo#5` and `owner/repo#5` share one row. */
 export function deferredIssueKey(repo: string, number: number): string {
@@ -310,49 +321,49 @@ export function deferredIssueKey(repo: string, number: number): string {
  *  `authoritative` refresh (GitHub's own issue body) replaces it, clearing a removed backlink. Only an
  *  authoritative write (GitHub says the issue is open) reopens a closed row; a plain re-record (e.g. an
  *  auto-accept retry) keeps the stored state, so it can't resurrect an issue GitHub has closed. With
- *  `asOf` (when the source snapshot was READ), a stored row written at or after it is left untouched,
+ *  `asOf` (the {@link deferredRevision} taken before the source snapshot was READ), a stored row written after it is left untouched,
  *  so a stale snapshot can never reopen or overwrite a row a newer sync already wrote. */
 export function recordDeferredFollowUp(
   db: SyncDb,
   row: { repo: string; number: number; url: string; title: string; sourcePrUrl: string | null; sourceSha7: string | null; filedAt?: string },
-  opts: { authoritative?: boolean; asOf?: string } = {},
+  opts: { authoritative?: boolean; asOf?: number } = {},
 ): void {
   const now = new Date().toISOString();
   const src = (col: string) => (opts.authoritative ? `excluded.${col}` : `COALESCE(excluded.${col}, deferred_followups.${col})`);
   db.run(
-    "INSERT INTO deferred_followups (issue_key, repo, issue_number, issue_url, title, source_pr_url, source_sha7, state, filed_at, updated_at) " +
-      "VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?) ON CONFLICT(issue_key) DO UPDATE SET title = excluded.title, " +
+    "INSERT INTO deferred_followups (issue_key, repo, issue_number, issue_url, title, source_pr_url, source_sha7, state, filed_at, updated_at, rev) " +
+      `VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ${NEXT_REV}) ON CONFLICT(issue_key) DO UPDATE SET title = excluded.title, ` +
       `source_pr_url = ${src("source_pr_url")}, ` +
       `source_sha7 = ${src("source_sha7")}, state = ${opts.authoritative ? "'open'" : "deferred_followups.state"}, ` +
       "filed_at = CASE WHEN excluded.filed_at < deferred_followups.filed_at THEN excluded.filed_at ELSE deferred_followups.filed_at END, " +
-      `updated_at = excluded.updated_at${opts.asOf ? " WHERE deferred_followups.updated_at < ?" : ""}`,
+      `updated_at = excluded.updated_at, rev = excluded.rev${opts.asOf !== undefined ? " WHERE deferred_followups.rev <= ?" : ""}`,
     [
       deferredIssueKey(row.repo, row.number), row.repo, row.number, row.url, row.title, row.sourcePrUrl, row.sourceSha7, row.filedAt || now, now,
-      ...(opts.asOf ? [opts.asOf] : []),
+      ...(opts.asOf !== undefined ? [opts.asOf] : []),
     ],
   );
 }
 
 /** Reconcile a repo's read model against GitHub's full open list: upsert every open one (including
- *  hand-labelled ones), and mark rows no longer open as closed. `listedAt` is when the list was READ:
- *  only rows last written BEFORE it are closed, so a follow-up a filer records while the list is in
+ *  hand-labelled ones), and mark rows no longer open as closed. `asOfRev` is the {@link deferredRevision}
+ *  taken before the list was READ: only rows last written at or before it are closed, so a follow-up a filer records while the list is in
  *  flight (absent from that snapshot) is never closed by a stale list, and only rows last written
- *  before it are reopened/overwritten, so a stale list never reopens a row a newer sync closed. */
-export function syncDeferredFollowUps(db: SyncDb, repo: string, open: DeferredIssue[], listedAt?: string): void {
+ *  at or before it are reopened/overwritten, so a stale list never reopens a row a newer sync closed. */
+export function syncDeferredFollowUps(db: SyncDb, repo: string, open: DeferredIssue[], asOfRev?: number): void {
   for (const i of open) {
     const src = parseDeferredSource(i.body);
     recordDeferredFollowUp(
       db,
       { repo, number: i.number, url: i.url, title: i.title, sourcePrUrl: src?.prUrl ?? null, sourceSha7: src?.sha7 ?? null, filedAt: i.createdAt },
-      { authoritative: true, asOf: listedAt },
+      { authoritative: true, asOf: asOfRev },
     );
   }
   const keep = open.map((i) => deferredIssueKey(repo, i.number));
   const now = new Date().toISOString();
   db.run(
-    `UPDATE deferred_followups SET state = 'closed', updated_at = ? WHERE repo = ? COLLATE NOCASE AND state = 'open'${
-      listedAt ? " AND updated_at < ?" : ""
+    `UPDATE deferred_followups SET state = 'closed', updated_at = ?, rev = ${NEXT_REV} WHERE repo = ? COLLATE NOCASE AND state = 'open'${
+      asOfRev !== undefined ? " AND rev <= ?" : ""
     }${keep.length ? ` AND issue_key NOT IN (${keep.map(() => "?").join(", ")})` : ""}`,
-    [now, repo, ...(listedAt ? [listedAt] : []), ...keep],
+    [now, repo, ...(asOfRev !== undefined ? [asOfRev] : []), ...keep],
   );
 }
