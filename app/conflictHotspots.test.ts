@@ -484,3 +484,24 @@ test("a stale claim with no recorded filer is kept, never released (unknown iden
   assertEquals(calls, 0);
   assertEquals((db.prepare("SELECT COUNT(*) AS n FROM conflict_hotspot_issues").get() as { n: number }).n, 1);
 });
+
+test("the filer identity is resolved only when a new claim is needed (PR 1506 review)", async () => {
+  const { data } = store();
+  let lookups = 0;
+  const counted = { filerLogin: async () => { lookups++; return "nwf-bot"; } };
+  const create = async () => ({ number: 5, url: "https://github.com/o/r/issues/5" });
+  // Empty DB: no lookup.
+  assertEquals(await fileHotspotIssues(data, create, none, { nowMs: NOW, threshold: 2, ...counted }), []);
+  assertEquals(lookups, 0);
+  // Below threshold: no lookup.
+  await recordConflictObservation(data, { repo: "o/r", prNumber: 1, headSha: "a", baseRef: "main" }, async () => ["hot.ts"], iso(1));
+  assertEquals(await fileHotspotIssues(data, create, none, { nowMs: NOW, threshold: 2, ...counted }), []);
+  assertEquals(lookups, 0);
+  // Crosses threshold: one lookup, filed.
+  await recordConflictObservation(data, { repo: "o/r", prNumber: 2, headSha: "b", baseRef: "main" }, async () => ["hot.ts"], iso(1));
+  assertEquals(await fileHotspotIssues(data, create, none, { nowMs: NOW, threshold: 2, ...counted }), ["o/r:hot.ts"]);
+  assertEquals(lookups, 1);
+  // Already filed: no further lookup.
+  assertEquals(await fileHotspotIssues(data, create, none, { nowMs: NOW, threshold: 2, ...counted }), []);
+  assertEquals(lookups, 1);
+});

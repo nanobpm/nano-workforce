@@ -221,8 +221,25 @@ export async function fileHotspotIssues(
   if (threshold <= 0) return [];
   const filed: string[] = [];
   await reconcileStaleClaims(data, findIssue, opts.nowMs);
+  // Rank through the same process-wide queue as `recordConflictObservation`'s transaction, so the read
+  // never sees a concurrent recording's uncommitted (possibly rolled-back) file rows. Candidates are
+  // filtered locally FIRST — above threshold and with no ledger row at all (filed OR claimed) — so a pass
+  // with nothing to file never pays for an identity lookup (PR #1506 review).
+  const candidates = await serialSync(() => {
+    const claimed = new Set(
+      data
+        .source()
+        .db.all<{ repo: string; file: string }>("SELECT repo, file FROM conflict_hotspot_issues", [])
+        .map((r) => `${r.repo}\u0000${r.file}`),
+    );
+    return rankHotspots(data, { nowMs: opts.nowMs }).filter(
+      (h) => h.conflicts >= threshold && h.splitIssueUrl === null && !claimed.has(`${h.repo}\u0000${h.file}`),
+    );
+  });
+  if (candidates.length === 0) return filed;
   // The claim records WHO files (PR #1506 review), so a later reconcile — possibly under another filing
-  // account — adopts only this account's issue. An unknown identity files nothing this pass.
+  // account — adopts only this account's issue. An unknown identity files nothing this pass. Resolved
+  // only once a new claim is actually needed.
   let filer: string;
   try {
     filer = await opts.filerLogin();
@@ -230,9 +247,7 @@ export async function fileHotspotIssues(
     console.warn(`[hotspots] filing deferred (filer login unknown): ${err}`);
     return [];
   }
-  // Rank through the same process-wide queue as `recordConflictObservation`'s transaction, so the read
-  // never sees a concurrent recording's uncommitted (possibly rolled-back) file rows.
-  const ranked = await serialSync(() => rankHotspots(data, { nowMs: opts.nowMs }));
+  const ranked = candidates;
   for (const h of ranked) {
     if (h.conflicts < threshold) break; // ranked descending
     if (h.splitIssueUrl !== null) continue;
