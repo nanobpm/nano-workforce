@@ -850,16 +850,17 @@ export function startFeature(
   exclusive = false,
   opts: StartFeatureOptions = {},
 ): Promise<StartFeatureResult> {
-  const lockQueuedAt = Date.now();
   // Per-repo admission mutex (PR #1331), inside the per-feature launch lock: the liveness check,
   // restart/re-seed and instance creation are one admission the lock reconciler never interleaves a grant into.
   // Lock-free pre-check (issue #1666): a start that would be REFUSED (already active, its PR run still in
   // flight or being handed off) creates nothing, so it need not queue behind every other holder of the
   // per-repo lock. Only refusals short-circuit here; anything that might create an instance still goes
   // through the locks, where `startFeatureSerialized` re-runs the same checks race-safely.
-  return precheckFeatureRefusal(data, parsed, autoResolveEscalations).then((refused) =>
-    refused ??
-    withFeatureLaunchLock(parsed.planKey.toLowerCase(), () =>
+  return precheckFeatureRefusal(data, parsed, autoResolveEscalations).then((refused) => {
+    if (refused) return refused;
+    // Started AFTER the async precheck so its DB latency is not reported as lock contention.
+    const lockQueuedAt = Date.now();
+    return withFeatureLaunchLock(parsed.planKey.toLowerCase(), () =>
       withRepoLock(
         parsed.repo,
         () => {
@@ -870,8 +871,8 @@ export function startFeature(
         },
         "start-feature",
       ),
-    ),
-  );
+    );
+  });
 }
 
 /** A start refused because the feature (or its PR run) is still in flight — nothing was created. The

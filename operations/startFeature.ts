@@ -96,10 +96,14 @@ export default defineOperation("startFeature", async ({ body }, app) => {
     // own plan to exclude from the shared-base guard (rule 4). Passing `parsed.planKey` here would
     // exclude an ACTIVE EPIC sharing the same `owner/repo#N` key, silently bypassing shared-base
     // protection. Feature-run idempotency is enforced separately by `startFeature` on `feature_runs`.
-    normalizedBase = await admitPlan(app.data, parsed.repo, rawBase, token, {
-      allowSharedBase,
-      confirmDefaultBase,
-    });
+    // admitPlan's canonical branch reads (base-branch head, cold default-branch lookup) are GitHub
+    // reads too — attribute them so a slow base check is not hidden in totalMs (issue #1723 review).
+    normalizedBase = await timePhase(timings, "githubReads", () =>
+      admitPlan(app.data, parsed.repo, rawBase, token, {
+        allowSharedBase,
+        confirmDefaultBase,
+      }),
+    );
   } catch (err) {
     if (err instanceof MissingBaseBranchError) {
       app.log.warn("start-feature rejected: missing base branch");
@@ -306,7 +310,10 @@ export default defineOperation("startFeature", async ({ body }, app) => {
     autoAccept.value === undefined && followUps === undefined
       ? await precheckFeatureRefusal(app.data, parsed, autoResolveEscalations)
       : null;
+  const policyQueuedAt = Date.now();
   result = lockFree ?? await withKeyLock(autoAcceptPolicyLockKey(parsed.planKey), async () => {
+  // The policy lock's queue-to-acquisition time is lock contention too (issue #1723 review).
+  timings.phases.lockWait = (timings.phases.lockWait ?? 0) + (Date.now() - policyQueuedAt);
   const { result: r } = await admitWithAutoAcceptPolicyHeld(
     app.data,
     parsed.planKey,
@@ -325,7 +332,9 @@ export default defineOperation("startFeature", async ({ body }, app) => {
     autoResolveEscalations,
     agentSlaTimeout,
     exclusive,
-    { prefetched: issueMeta ? { title: issueMeta.title, labels: issueMeta.labels } : undefined, timings },
+    // A failed/timed-out metadata read still passes an EMPTY prefetch (title/SLA defaults) so the
+    // in-lock path never re-reads GitHub while holding the repo mutex (issue #1723 review).
+    { prefetched: issueMeta ? { title: issueMeta.title, labels: issueMeta.labels } : { title: null, labels: [] }, timings },
   ),
     (r) => r.outcome === "started",
   );

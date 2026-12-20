@@ -143,3 +143,22 @@ test("omitted baseBranch → the default-branch lookup and the issue read both r
     assertEquals(logs.filter((l) => l.msg === "feature run intake").length, 1);
   });
 });
+
+test("a failed metadata read is NOT retried under the repo lock — defaults apply, ONE issue read", async () => {
+  await withGithub(REPO, async () => {
+    const ok = globalThis.fetch;
+    globalThis.fetch = ((url: string | URL | Request, init?: RequestInit) => {
+      if (new URL(String(url)).pathname.includes("/issues/")) {
+        calls.push(`GET ${new URL(String(url)).pathname}`);
+        return Promise.resolve(new Response("boom", { status: 502 }));
+      }
+      return ok(url, init);
+    }) as typeof fetch;
+    calls.length = 0;
+    const { app, started } = makeApp();
+    const res = (await startFeature(input({ issue: `${REPO}#1723`, baseBranch: "main", confirmDefaultBase: true }), app)) as any;
+    assertEquals(res.status, 202);
+    assertEquals(started.length, 1);
+    assertEquals(calls.filter((c) => c.includes("/issues/")).length, 1);
+  });
+});
