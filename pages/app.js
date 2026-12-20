@@ -294,8 +294,111 @@ function mountBulkSelect(doc) {
   run();
 }
 
+// ── Running version in the top bar (issue #1719) ─────────────────────────────────────────────────
+// The pinned @nanobpm/urban nav renders only table-count badges, not a text value, so the version
+// is layered on here (pages/app.js runs on EVERY page) next to the nav title. Its ONE source is
+// GET /app/api/version (operations/getVersion.ts → app/version.ts `buildVersionInfo`, the same data
+// `nwf version` reads) — nothing here derives a version on its own. Fetched once per page load; a
+// failed/guarded fetch simply shows nothing. No GitHub call is made.
+
+export const VERSION_PATH = "app/api/version";
+export const RELEASES_URL = "https://github.com/nanobpm/nano-workforce/releases";
+
+/** The release tag of a /version payload: the baked `gitTag`, else `v<version>`; null if unknown. */
+export function versionTag(info) {
+  if (!info || typeof info !== "object") return null;
+  if (typeof info.gitTag === "string" && info.gitTag.trim()) return info.gitTag.trim();
+  if (typeof info.version === "string" && info.version.trim()) {
+    const v = info.version.trim();
+    return v.startsWith("v") ? v : `v${v}`;
+  }
+  return null;
+}
+
+/** The GitHub release page for the running version (null when the version is unknown). */
+export function releaseUrl(info) {
+  const tag = versionTag(info);
+  return tag ? `${RELEASES_URL}/tag/${encodeURIComponent(tag)}` : null;
+}
+
+/** Tooltip detail: short git SHA, build time and process start time (whichever are known). */
+export function versionTooltip(info) {
+  const parts = [];
+  const tag = versionTag(info);
+  if (tag) parts.push(`nano-workforce ${tag}`);
+  if (typeof info?.gitSha === "string" && info.gitSha) parts.push(`commit ${info.gitSha.slice(0, 7)}`);
+  if (typeof info?.builtAt === "string" && info.builtAt) parts.push(`built ${info.builtAt}`);
+  if (typeof info?.startedAt === "string" && info.startedAt) parts.push(`started ${info.startedAt}`);
+  return parts.join("\n");
+}
+
+/** Render (idempotently) the version link into the document; returns the element or null. */
+export function renderVersion(doc, info) {
+  const tag = versionTag(info);
+  if (!tag) return null;
+  let a = doc.getElementById("nwf-version");
+  if (!a) {
+    a = doc.createElement("a");
+    a.id = "nwf-version";
+    a.className = "nwf-version";
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    const title = doc.querySelector(".pc-nav-title");
+    if (title) title.after(a);
+    else {
+      a.classList.add("nwf-version-floating");
+      doc.body.appendChild(a);
+    }
+  }
+  a.textContent = tag;
+  a.href = releaseUrl(info);
+  a.title = versionTooltip(info);
+  return a;
+}
+
+/**
+ * Keep the version link placed for the life of the page. Urban replaces the page nodes (nav
+ * included) on every hash navigation, dropping the link, so the observer never disconnects: on
+ * each mutation it re-renders from the CACHED payload (no refetch) when the link is missing or
+ * not yet next to the nav title. Re-rendering is a no-op once placed, so it cannot loop.
+ * Without a nav title after a grace period, it floats instead (and moves to the nav once one appears).
+ */
+export function mountVersionObserver(doc, info, graceMs = 3000) {
+  let graceOver = false;
+  const sync = () => {
+    const a = doc.getElementById("nwf-version");
+    const title = doc.querySelector(".pc-nav-title");
+    if (title) {
+      if (!a || a.previousElementSibling !== title) {
+        a?.remove();
+        renderVersion(doc, info);
+      }
+    } else if (!a && graceOver) renderVersion(doc, info);
+  };
+  const obs = new MutationObserver(sync);
+  obs.observe(doc.body, { childList: true, subtree: true });
+  sync();
+  setTimeout(() => {
+    graceOver = true;
+    sync();
+  }, graceMs);
+  return obs;
+}
+
+async function mountVersion(doc) {
+  try {
+    const r = await fetch(new URL(VERSION_PATH, new URL(".", import.meta.url)));
+    if (!r.ok) return;
+    const info = await r.json();
+    mountVersionObserver(doc, info);
+  } catch {
+    /* version is best-effort: never break the page */
+  }
+}
+
 if (typeof document !== "undefined") {
   applyTheme(document, readStored());
   mountPicker(document);
   mountBulkSelect(document);
+  mountVersion(document);
 }
