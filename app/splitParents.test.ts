@@ -174,7 +174,27 @@ test("a parent reopened after the merge is never re-settled with the old evidenc
   assertEquals((await pollSplitParents(settleDeps({ reopenedAt: async () => null }).deps)).closed, []);
   assertEquals((await pollSplitParents(settleDeps({ prMergedAt: async () => null }).deps)).closed, []);
   // A reopen BEFORE the merge does not block.
-  assertEquals((await pollSplitParents(settleDeps({ reopenedAt: async () => 500 }).deps)).closed, ["o/r#969"]);
+  assertEquals((await pollSplitParents(settleDeps({ reopenedAt: async () => 500, issueClosure: async (_r: string, n: number): Promise<IssueClosure> => (n === 969 ? open : { ...done, closedAt: 800 }) }).deps)).closed, ["o/r#969"]);
+});
+
+test("reopen epoch: pre-reopen completed follow-ups never settle the parent; unfinished prior work is kept", async () => {
+  // Reopen at 2_000, a new partial PR merged at 3_000 with an empty harvest; the old follow-up closed at 1_500.
+  const old: IssueClosure = { state: "closed", reason: "completed", closedAt: 1_500 };
+  const fresh: IssueClosure = { state: "closed", reason: "completed", closedAt: 2_500 };
+  const at = (fu: IssueClosure) => async (_r: string, n: number): Promise<IssueClosure> => (n === 969 ? open : fu);
+  const base = { reopenedAt: async () => 2_000, prMergedAt: async () => 3_000 };
+  const stale = settleDeps({ ...base, issueClosure: at(old) });
+  assertEquals(await pollSplitParents(stale.deps), { closed: [], raised: ["o/r#969"] });
+  // Unknown close time is treated as pre-reopen (fail closed: never close on it).
+  const unknown = settleDeps({ ...base, issueClosure: at(done) });
+  assertEquals(await pollSplitParents(unknown.deps), { closed: [], raised: ["o/r#969"] });
+  // Not-planned before the reopen is stale too: no remainder-lost task from the previous epoch.
+  const np = settleDeps({ ...base, issueClosure: at({ state: "closed", reason: "not_planned", closedAt: 1_500 }) });
+  assertEquals(await pollSplitParents(np.deps), { closed: [], raised: ["o/r#969"] });
+  // Completed after the reopen counts.
+  assertEquals((await pollSplitParents(settleDeps({ ...base, issueClosure: at(fresh) }).deps)).closed, ["o/r#969"]);
+  // An unfinished prior follow-up still owns the parent.
+  assertEquals(await pollSplitParents(settleDeps({ ...base, issueClosure: at(open) }).deps), { closed: [], raised: [] });
 });
 
 test("a redispatched run (no longer the same merged incarnation) is neither closed nor escalated", async () => {

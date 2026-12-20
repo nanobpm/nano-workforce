@@ -100,7 +100,9 @@ export function defaultIssueClosure(token: string, api: RestApi = githubRestApi(
     if (st === "open") return { state: "open" };
     if (st !== "closed") return null;
     const r = s(res.state_reason).toLowerCase();
-    return { state: "closed", reason: r === "completed" || r === "not_planned" || r === "duplicate" ? r : null };
+    const reason = r === "completed" || r === "not_planned" || r === "duplicate" ? r : null;
+    const closedAt = Date.parse(s(res.closed_at));
+    return Number.isFinite(closedAt) ? { state: "closed", reason, closedAt } : { state: "closed", reason };
   };
 }
 

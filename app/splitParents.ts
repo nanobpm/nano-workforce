@@ -22,7 +22,7 @@ import { orphanWindowKeys } from "./orphanPrSweep.ts";
 import { isoDurationToMs } from "./reviewWait.ts";
 
 /** A follow-up (or parent) issue's GitHub state with its close reason; `null` = unreadable. */
-export type IssueClosure = { state: "open" } | { state: "pull_request" } | { state: "closed"; reason: "completed" | "not_planned" | "duplicate" | null } | null;
+export type IssueClosure = { state: "open" } | { state: "pull_request" } | { state: "closed"; reason: "completed" | "not_planned" | "duplicate" | null; closedAt?: number } | null;
 
 export interface SplitParentRun {
   feature_key: string;
@@ -180,9 +180,14 @@ export async function pollSplitParents(deps: SplitParentDeps): Promise<{ closed:
       const fu = new Map<string, IssueClosure>();
       for (const ref of run.followUps) {
         const p = parseIssue(ref);
-        fu.set(ref, p ? await deps.issueClosure(p.repo, p.number) : null);
+        const c = p ? await deps.issueClosure(p.repo, p.number) : null;
+        // A follow-up closed at/before the parent's latest reopen (or at an unknown time) is evidence
+        // from the previous epoch: it must not settle the reopened parent. Unfinished (open) and
+        // unreadable prior follow-ups are kept — they still own (or fail closed on) the remainder.
+        if (reopened > 0 && c !== null && c.state === "closed" && !(c.closedAt !== undefined && c.closedAt > reopened)) continue;
+        fu.set(ref, c);
       }
-      const d = decideSplitParent(run, parent, fu);
+      const d = decideSplitParent({ ...run, followUps: run.followUps.filter((ref) => fu.has(ref)) }, parent, fu);
       if (d.kind === "none") continue;
       // A live owner (e.g. the remainder dispatched as a new plan/run) owns the parent: never close it
       // or report it unowned. Unreadable ownership fails closed (retry next pass).
