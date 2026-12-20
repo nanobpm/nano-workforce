@@ -38,6 +38,8 @@ export interface GhReview {
    * review that predates the PR's current HEAD — a STALE review whose advisories are about code the
    * head has since moved past (issue #799). Absent on data GitHub did not carry a `commit_id` for. */
   commit_id?: string | null;
+  /** The review's author (GitHub's `user`), used to tell Copilot reviews from human ones. */
+  user?: { login?: string } | null;
 }
 
 export type GithubTransport = "gh" | "token" | "auto";
@@ -1096,7 +1098,7 @@ export const COPILOT_REVIEWER = "copilot-pull-request-reviewer[bot]";
 /** The `requested_reviewers` GET surfaces the pending Copilot reviewer under its *display* login
  * `Copilot`, whereas the POST requires the `[bot]` login above — so a pending check must match
  * either spelling. */
-function isCopilot(login: string | undefined): boolean {
+export function isCopilot(login: string | undefined): boolean {
   return login === "Copilot" || login === COPILOT_REVIEWER;
 }
 

@@ -151,6 +151,7 @@ async function falconEngineStub(jobTypes: string[], opts: StubOptions = {}) {
   const restActivations: string[] = [];
   const subscribes: { conn: number; jobType: string }[] = [];
   const connections: StubSocket[] = [];
+  const refused: Socket[] = [];
   const heldAcks: { frame: Frame; conn: StubSocket }[] = [];
   let upgrades = 0;
 
@@ -190,6 +191,11 @@ async function falconEngineStub(jobTypes: string[], opts: StubOptions = {}) {
     upgrades += 1;
     const wsKey = req.headers["sec-websocket-key"];
     if (opts.refuseUpgrade || typeof wsKey !== "string" || !(req.url ?? "").endsWith("/falcon")) {
+      // A refused upgrade socket is detached from the HTTP server (closeAllConnections can't see it)
+      // and the client may reset it after reading the 503: own its error and its teardown, or the
+      // reset surfaces as an uncaught ECONNRESET after the test ends.
+      socket.on("error", () => {});
+      refused.push(socket);
       socket.end("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
       return;
     }
@@ -245,6 +251,7 @@ async function falconEngineStub(jobTypes: string[], opts: StubOptions = {}) {
     },
     close() {
       for (const c of connections) c.destroy();
+      for (const s of refused) s.destroy();
       server.closeAllConnections();
       server.close();
     },
