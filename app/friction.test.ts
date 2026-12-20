@@ -2407,3 +2407,13 @@ test("issue #1623 review: a priority group larger than the whole budget still re
     assert(!omitted.has("big"), `max=${max}: the oversized priority group must be shown so it can make progress`);
   }
 });
+
+test("issue #1623 review: a lone oversized group ending at EOF (no runs) is shown, alone or after filtering", () => {
+  const big = { id: "big", kind: "tool_error" as const, runKey: "r1", runUrl: null, fingerprint: `fp-${"x".repeat(300)}`, excerpt: "y".repeat(400) };
+  for (const max of [40, 120, 300, 500]) {
+    // single group, no priority set, no run summaries: the excerpt is the last line of the digest
+    assert(!digestOmittedIds({ start: "a", end: "b" }, [big], [], max).has("big"), `max=${max}: single group`);
+    // the final re-render after held groups are filtered out leaves only the priority group
+    assert(!digestOmittedIds({ start: "a", end: "b" }, [big], [], max, new Set(["big"])).has("big"), `max=${max}: priority-only`);
+  }
+});

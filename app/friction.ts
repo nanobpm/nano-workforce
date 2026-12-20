@@ -1021,7 +1021,10 @@ export function buildDigest(
     const firstHeader = digest.indexOf("\n### ");
     const headingEnd = firstHeader < 0 ? -1 : digest.indexOf("\n", firstHeader + 1);
     const excerptEnd = headingEnd < 0 ? -1 : digest.indexOf("\n", headingEnd + 1);
-    const floor = excerptEnd < 0 ? 0 : excerptEnd + 1;
+    // The first group's excerpt line ending at EOF (one oversized group, no run summaries) makes the
+    // whole digest that group: return it uncut rather than cutting INSIDE it (floor 0 would hold it forever).
+    const floor = firstHeader < 0 ? 0 : excerptEnd < 0 ? digest.length : excerptEnd + 1;
+    if (floor >= digest.length) return digest;
     digest = `${digest.slice(0, Math.max(floor, maxChars - 32))}${TRUNCATION_SUFFIX}`;
   }
   return digest;
