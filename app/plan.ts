@@ -1026,7 +1026,7 @@ export async function startPlan(
   const autoResolve =
     typeof opts.autoResolveEscalations === "boolean" && opts.autoResolveEscalationsSource === "default"
       ? { value: opts.autoResolveEscalations, source: "default" as const }
-      : resolveAutoResolveEscalations(opts.autoResolveEscalations);
+      : resolveAutoResolveEscalations(opts.autoResolveEscalations, process.env, parsed.repo);
   const token = existing?.blackboard_token ?? mintBlackboardToken();
   const bbUrl = blackboardUrl(token);
   if (existing) {

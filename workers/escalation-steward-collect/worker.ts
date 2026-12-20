@@ -18,16 +18,22 @@ import { fetchFullVariableValue } from "../../app/deliveryGraphProgress.ts";
 import { fullVariableReader } from "../../app/escalationPasses.ts";
 import {
   claimEscalations,
+  classifyEscalationEligibility,
+  countSubjectResolutions,
   DEFAULT_MIN_AGE_MS,
   ESCALATION_STEWARD_PROCESS_ID,
   type EscalationAutoResolution,
   finalRecordedTaskKeys,
-  isEligibleEscalation,
   liveClaimedTaskKeys,
+  loopGuardTripped,
   optInByProcessKey,
   optInBySubjectKey,
   readPriorAgentResult,
+  recordStewardTick,
+  type StewardTaskDiagnostic,
+  type StewardTaskOutcome,
   stewardRepoScope,
+  tallyStewardOutcomes,
 } from "../../app/escalationSteward.ts";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { assessmentHeadFromQuestion } from "../../app/humanAssessment.ts";
@@ -66,6 +72,15 @@ interface Out extends Record<string, unknown> {
   skippedOverlap: boolean;
 }
 
+/** Diagnostics are best-effort: a failed write never blocks the tick. */
+async function recordTick(data: DataLayer, tick: Parameters<typeof recordStewardTick>[1]): Promise<void> {
+  try {
+    await recordStewardTick(data, tick);
+  } catch {
+    // read-only diagnostics; the tick's real work proceeds
+  }
+}
+
 const handler: AppJobHandler<In, Out> = async (job, app) => {
   const stewardKey = job.processInstanceKey != null ? String(job.processInstanceKey) : `steward-${Date.now()}`;
   const minAgeMs = typeof job.variables.minAgeMs === "number" && job.variables.minAgeMs >= 0 ? job.variables.minAgeMs : DEFAULT_MIN_AGE_MS;
@@ -75,6 +90,7 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   const prior = active.filter((i) => String(i.processInstanceKey) !== stewardKey);
   if (prior.length > 0) {
     app.log.info("escalation-steward collect: prior run still active — no-op tick", { active: prior.length });
+    await recordTick(app.data, { tickKey: stewardKey, at: new Date().toISOString(), skippedOverlap: true, open: 0, totals: tallyStewardOutcomes([]), tasks: [] });
     return { eligibleCount: 0, claimed: [], skippedOverlap: true };
   }
 
@@ -90,7 +106,8 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   // before anything below releases expired claims or re-claims.
   await reconcileReadinessAutoAcks(app.data, app.engine, (m) => app.log.warn(m));
   const claimedKeys = await liveClaimedTaskKeys(app.data);
-  for (const k of await finalRecordedTaskKeys(app.data)) claimedKeys.add(k);
+  const priorDecisionKeys = await finalRecordedTaskKeys(app.data);
+  for (const k of priorDecisionKeys) claimedKeys.add(k);
   const at = Date.now();
 
   // Resolve each task's opt-in from its owning subject. A top-level escalation's `process_key` IS the
@@ -105,6 +122,8 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   // can't cross-match. A task with no tracked subject either way is NOT opted in (fail-closed).
   const eligible: UserTaskRow[] = [];
   const readinessCandidates: UserTaskRow[] = [];
+  // Issue #1703: one diagnostic line per open task (identifiers + outcome; never the question text).
+  const outcomes = new Map<string, StewardTaskOutcome>();
   for (const row of open) {
     const procKey = row.process_key ?? "";
     const directOptIn = procKey !== "" ? optInByProc.get(procKey) : undefined;
@@ -113,10 +132,15 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
         ? directOptIn
         : row.subject_key != null && row.subject_key !== "" &&
           optInBySubject.get(`${row.subject_type}:${row.subject_key}`) === true;
-    if (isEligibleEscalation(row, { optedIn, minAgeMs, claimedUserTaskKeys: claimedKeys, at })) {
+    const reason = classifyEscalationEligibility(row, { optedIn, minAgeMs, claimedUserTaskKeys: claimedKeys, priorDecisionKeys, at });
+    if (reason === "eligible") {
       eligible.push(row);
+      outcomes.set(row.user_task_key, "eligible_not_processed");
     } else if (isReadinessAutoAckCandidate(row) && isReadinessAutoAckEligible(row, { optedIn, minAgeMs, claimedUserTaskKeys: claimedKeys, at })) {
       readinessCandidates.push(row);
+      outcomes.set(row.user_task_key, "readiness_auto_ack");
+    } else {
+      outcomes.set(row.user_task_key, reason);
     }
   }
 
@@ -136,8 +160,21 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   }
 
   const claimed = await claimEscalations(app.data, eligible, stewardKey);
+  for (const r of claimed) {
+    const spent = r.subject_key != null && loopGuardTripped(await countSubjectResolutions(app.data, r.subject_type, r.subject_key));
+    outcomes.set(r.user_task_key, spent ? "budget" : "processed");
+  }
+  const tasks: StewardTaskDiagnostic[] = open.map((row) => ({
+    userTaskKey: row.user_task_key,
+    elementId: row.element_id,
+    subjectType: row.subject_type ?? null,
+    subjectKey: row.subject_key ?? null,
+    outcome: outcomes.get(row.user_task_key) ?? "unsupported",
+  }));
+  const totals = tallyStewardOutcomes(tasks);
+  await recordTick(app.data, { tickKey: stewardKey, at: new Date(at).toISOString(), skippedOverlap: false, open: open.length, totals, tasks });
   const maxRounds = closerLookMaxRounds();
-  app.log.info("escalation-steward collect", { open: open.length, eligible: eligible.length, claimed: claimed.length });
+  app.log.info("escalation-steward collect", { open: open.length, eligible: eligible.length, claimed: claimed.length, totals });
   // Serialise the claimed rows for the agent (the message/job envelope is scalar-only for lists, so
   // carry each as a compact JSON string the agent + record step parse).
   return {

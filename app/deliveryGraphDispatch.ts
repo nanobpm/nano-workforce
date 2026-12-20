@@ -134,7 +134,7 @@ export async function dispatchDeliveryGraphRun(
   // Semantic compile only (#852): this needs the digest / resolved model / side effects / human stops,
   // not the laid-out BPMN — `runDeliveryGraph` below runs the CPU-bound layout exactly once.
   // Escalation-steward opt-in resolved against the project default (issue #1357).
-  const autoResolve = resolveAutoResolveEscalations(options.autoResolveEscalations);
+  const autoResolve = resolveAutoResolveEscalations(options.autoResolveEscalations, process.env, options.repository);
   const compiled = await compileDeliveryGraphSemantic(typedGraph);
   if (!compiled.ok) {
     return { ok: false, errors: compiled.errors };

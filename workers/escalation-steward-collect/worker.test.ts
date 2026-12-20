@@ -754,3 +754,78 @@ test("collect worker: priorAgentResult is null when the agent reported nothing",
     assertEquals(JSON.parse(out.claimed[0]).priorAgentResult, null);
   });
 });
+
+// Issue #1703: per-task eligibility diagnostics + per-tick totals (read-only, no question text).
+test("collect worker: records per-task outcomes and per-tick totals, never the question text (#1703)", async () => {
+  await withApp(async (data, run) => {
+    await seedEscalation(data, { userTaskKey: "UT-OK", processKey: "PI-1", optedIn: true, subjectKey: "o/r#1", question: "SECRET-QUESTION" });
+    await seedEscalation(data, { userTaskKey: "UT-OFF", processKey: "PI-2", optedIn: false, subjectKey: "o/r#2" });
+    await seedEscalation(data, { userTaskKey: "UT-YOUNG", processKey: "PI-3", optedIn: true, subjectKey: "o/r#3", ageMinutes: 0 });
+    await seedEscalation(data, { userTaskKey: "UT-HUMAN", processKey: "PI-4", optedIn: true, subjectKey: "o/r#4", elementId: "merge-approval" });
+    await run();
+    const { listStewardTicks } = await import("../../app/escalationSteward.ts");
+    const [tick] = await listStewardTicks(data);
+    assertEquals(tick.skippedOverlap, false);
+    assertEquals(tick.open, 4);
+    assertEquals(tick.totals.processed, 1);
+    assertEquals(tick.totals.opt_out, 1);
+    assertEquals(tick.totals.too_young, 1);
+    assertEquals(tick.totals.unsupported, 1);
+    const byKey = Object.fromEntries(tick.tasks.map((t) => [t.userTaskKey, t.outcome]));
+    assertEquals(byKey, { "UT-OK": "processed", "UT-OFF": "opt_out", "UT-YOUNG": "too_young", "UT-HUMAN": "unsupported" });
+    const raw = await data.table<{ tick_key: string; tasks: string; totals: string }>("escalation_steward_ticks", "tick_key").all();
+    assertEquals(JSON.stringify(raw).includes("SECRET-QUESTION"), false);
+  });
+});
+
+test("collect worker: a replayed tick reports the prior claim, then a recorded decision, as such (#1703)", async () => {
+  await withApp(async (data, run) => {
+    await seedEscalation(data, { userTaskKey: "UT-1", processKey: "PI-1", optedIn: true });
+    await run();
+    const { listStewardTicks, recordResolution } = await import("../../app/escalationSteward.ts");
+    // Replay of the same collect job (same tick key) while the claim is live: overwrites its own row.
+    await run();
+    let ticks = await listStewardTicks(data);
+    assertEquals(ticks.length, 1);
+    assertEquals(ticks[0].tasks[0].outcome, "claimed");
+    await recordResolution(data, "UT-1", { outcome: "abstained", rationale: "r" });
+    await run();
+    ticks = await listStewardTicks(data);
+    assertEquals(ticks[0].tasks[0].outcome, "prior_decision");
+  });
+});
+
+test("collect worker: a tick with no eligible tasks records explicit zero totals (#1703)", async () => {
+  await withApp(async (data, run) => {
+    await seedEscalation(data, { userTaskKey: "UT-OFF", processKey: "PI-2", optedIn: false });
+    const out = await run();
+    assertEquals(out.eligibleCount, 0);
+    const { listStewardTicks } = await import("../../app/escalationSteward.ts");
+    const [tick] = await listStewardTicks(data);
+    assertEquals(tick.totals.processed, 0);
+    assertEquals(tick.totals.eligible_not_processed, 0);
+    assertEquals(tick.totals.opt_out, 1);
+  });
+});
+
+test("collect worker: an overlap no-op tick is recorded as skipped (#1703)", async () => {
+  await withApp(async (data, run) => {
+    await seedEscalation(data, { userTaskKey: "UT-1", processKey: "PI-1", optedIn: true });
+    await run({}, ["PI-OLDER"]);
+    const { listStewardTicks } = await import("../../app/escalationSteward.ts");
+    const [tick] = await listStewardTicks(data);
+    assertEquals(tick.skippedOverlap, true);
+  });
+});
+
+test("collect worker: a closer-look gate refused by the abstain policy is reported as policy_filter (#1703)", async () => {
+  await withApp(async (data, run) => {
+    const question = assessmentQuestion({ repo: "o/r", prNumber: 1, head: "68de21c0aa", verdict: "a breaking change to the public api" });
+    await seedEscalation(data, { userTaskKey: "UT-CL", processKey: "PI-PR", optedIn: true, question });
+    assertEquals((await run()).claimed.length, 0);
+    const { listStewardTicks } = await import("../../app/escalationSteward.ts");
+    const [tick] = await listStewardTicks(data);
+    assertEquals(tick.tasks[0].outcome, "policy_filter");
+    assertEquals(tick.totals.policy_filter, 1);
+  });
+});
