@@ -436,17 +436,30 @@ describe("single-issue feature intake readiness gate (feature.bpmn, issue #295)"
         open.map((t) => String(t.userTaskKey)).sort(),
         "the poller projects both open escalations onto the inbox",
       );
-      const named = projected.map((r) => {
-        const q = r.question ?? "";
+      // Resolve each task's OWN scoped `escalatedProbe` from the engine independently, and assert the row
+      // keyed by THAT user_task_key names the matching configured position — a swapped association fails.
+      const positionByTarget: Record<string, string> = { "upstream-alpha": "probe #1", "upstream-bravo": "probe #2" };
+      const parks = await app.engine.searchElementInstanceWaitStates({ processInstanceKey, waitStateType: "USER_TASK" });
+      const expected: string[] = [];
+      for (const t of open) {
+        const park = parks.find((p) => p.waitStateType === "USER_TASK" && String(p.userTaskKey ?? "") === String(t.userTaskKey));
+        assert.ok(park?.elementInstanceKey != null, `task ${t.userTaskKey} has a parked element instance`);
+        const vars = await app.engine.searchVariables({ processInstanceKey, scopeKey: String(park.elementInstanceKey), name: "escalatedProbe" });
+        const raw = vars.find((v) => v.name === "escalatedProbe")?.value ?? "";
+        const target = Object.keys(positionByTarget).find((k) => raw.includes(k));
+        assert.ok(target, `task ${t.userTaskKey} carries its own scoped escalatedProbe (value: ${raw})`);
+        const want = positionByTarget[target];
+        const other = want === "probe #1" ? "probe #2" : "probe #1";
+        expected.push(want);
+        const row = projected.find((r) => r.user_task_key === String(t.userTaskKey));
+        const q = row?.question ?? "";
         // Command targets are redacted from the operator question, so each probe is named by its
         // 1-based position in `readinessProbes`.
-        const first = q.includes("(probe #1)");
-        const second = q.includes("(probe #2)");
-        assert.ok(first !== second, `each question names exactly one probe (question: ${q})`);
+        assert.ok(q.includes(`(${want})`), `task ${t.userTaskKey} (${target}) names its own ${want} (question: ${q})`);
+        assert.ok(!q.includes(`(${other})`), `task ${t.userTaskKey} never names its sibling's ${other} (question: ${q})`);
         assert.ok(!q.includes("configured prerequisites"), `the per-task probe resolves, no neutral fallback (question: ${q})`);
-        return first ? "probe #1" : "probe #2";
-      });
-      assert.deepEqual(named.sort(), ["probe #1", "probe #2"], "each sibling question names its OWN probe, never the other's");
+      }
+      assert.deepEqual(expected.sort(), ["probe #1", "probe #2"], "the two escalations belong to distinct probes");
     } finally {
       await app.stop();
       __setProbeExecForTest(previousExec);
