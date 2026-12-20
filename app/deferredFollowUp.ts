@@ -31,10 +31,14 @@ export function deferredFollowUpBody(args: { prUrl: string; head: string; summar
 export function parseDeferredSource(body: string): { prUrl: string; repo: string; number: number; sha7: string } | null {
   // Two authored forms: the canonical `Deferred from <URL> at <sha>` and the closer-look assessor's
   // `Deferred from the review of <URL> (head \`<sha>\`)` — both must feed the release gate.
-  const m =
-    /^Deferred from (https:\/\/github\.com\/\S+) at ([0-9a-f]{7,40})\b/im.exec(body) ??
-    /^Deferred from the review of (https:\/\/github\.com\/\S+?)\s+\(head `?([0-9a-f]{7,40})\b/im.exec(body);
-  if (!m) return null;
+  // The EARLIEST recognised header wins: a later line (e.g. a quoted canonical backlink inside an
+  // assessor follow-up's findings) must never re-attribute the follow-up to another PR.
+  const matches = [
+    /^Deferred from (https:\/\/github\.com\/\S+) at ([0-9a-f]{7,40})\b/im.exec(body),
+    /^Deferred from the review of (https:\/\/github\.com\/\S+?)\s+\(head `?([0-9a-f]{7,40})\b/im.exec(body),
+  ].filter((x): x is RegExpExecArray => x !== null);
+  if (matches.length === 0) return null;
+  const m = matches.reduce((a, b) => (b.index < a.index ? b : a));
   // The PR grammar is parsePr's alone (app/prParse.ts): strip a query/fragment, then any trailing
   // sub-path (`/files`, `/commits/…`) until the canonical PR URL parses.
   let candidate = m[1].split(/[?#]/)[0].replace(/\/+$/, "");

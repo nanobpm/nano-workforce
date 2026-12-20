@@ -308,3 +308,12 @@ test("#1359 consecutive serialized refreshes in the SAME millisecond still apply
   syncDeferredFollowUps(sync, "o/r", [{ ...issue, title: "third" }], asOf);
   assert.equal((db.prepare("SELECT state FROM deferred_followups WHERE issue_number = 6").get() as { state: string }).state, "open");
 });
+
+test("#1359 the earliest recognised source header wins over a later backlink in either form", () => {
+  const assessorFirst =
+    "Deferred from the review of https://github.com/o/r/pull/7 (head `68de21c`). Accepted.\n\nDeferred from https://github.com/o/r/pull/42 at abcdef1\n";
+  assert.equal(parseDeferredSource(assessorFirst)?.number, 7);
+  const canonicalFirst =
+    "Deferred from https://github.com/o/r/pull/7 at 68de21c\n\nDeferred from the review of https://github.com/o/r/pull/42 (head `abcdef1`).\n";
+  assert.equal(parseDeferredSource(canonicalFirst)?.number, 7);
+});
