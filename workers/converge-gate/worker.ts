@@ -320,6 +320,8 @@ export function makeHandler(deps: {
   // back to the retry timer.
   // Set by `inner` when this pass exited an assessment wait (#1593 review): the PR key to advance.
   const exited = new WeakMap<object, string>();
+  /** Thrown when a same-head park was fenced out by an already-completed generation (#1593 review). */
+  const PARK_FENCED_OUT = "the assessment wait was fenced out by an already-completed delivery of this gate job, so no wait was armed — re-check the PR and reply to resume the loop.";
   const inner: AppJobHandler<In, Out> = async (job, app) => {
     const pik = job.processInstanceKey == null ? null : String(job.processInstanceKey);
     // The ONE fenced write path for the closer-look record: every mutation re-checks ownership first.
@@ -370,6 +372,11 @@ export function makeHandler(deps: {
         if (ended !== false && ended !== "recorded" && (await owns(entryKey))) entryStore.write(entryKey, exit);
         if (ended !== false) exited.set(job, entryKey);
       }
+      // A duplicate delivery entering AFTER its sibling already ended the wait finds no 'awaiting'
+      // record, yet its non-park completion must still advance the generation (#1593 review), or a
+      // stalled sibling could park this same job after the completion was accepted. Advancing on EVERY
+      // non-park outcome is safe: it is owner-fenced and only ever moves the stamp forward.
+      if (!exited.has(job)) exited.set(job, entryKey);
     }
 
     let result: ConvergeGateResult;
@@ -564,6 +571,13 @@ export function makeHandler(deps: {
               : true;
             // Superseded run: touch nothing durable — its token lives in a terminated instance.
             if (parked === true) store.write(closerKey, record);
+            // FENCED OUT WHILE STILL OWNING THE RUN (#1593 review): a sibling delivery of this job (or a
+            // newer job) already committed a NON-park outcome and advanced the generation, so no wait was
+            // armed. Returning `assessmentPending` would park the token on a key nothing will ever publish
+            // while the row sits outside the poller's scan — fail CLOSED instead: the engine rejects this
+            // completion when the sibling's won; otherwise the block routes to a human, never a silent wedge.
+            else if (parked === false && (await ownsLive(closerKey)))
+              return { convergeBlocked: true, convergeBlockReason: `Convergence blocked: ${PARK_FENCED_OUT}`, convergeAckOnly: false, reviewStale: false };
             return out;
           }
           if (autoAccepted || accepted) {

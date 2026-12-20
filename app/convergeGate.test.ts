@@ -2582,3 +2582,43 @@ test("converge-gate #1407 review: the replay-authorizing closer-look read waits 
   await run;
   assert(reads >= 1);
 });
+
+test("converge-gate #1593 review: a same-head park FENCED OUT while still owning the run fails closed (never assessmentPending on an unarmed key)", async () => {
+  const mem = memoryCloserLookStore();
+  const { makeHandler } = await import("../workers/converge-gate/worker.ts");
+  const gate = makeHandler({
+    readThreads: async () => [],
+    readReview: async () => ({ body: CLOSER_LOOK, commitId: ASSESS_HEAD }),
+    readHeadSha: async () => ASSESS_HEAD,
+    readComments: async () => [],
+    closerLook: () => mem.store,
+    ownsRun: async () => true,
+    parkForAssessment: async () => false,
+  });
+  await gate({ ...JOB, jobKey: "1" }, {} as any); // escalates the head once
+  const out = await gate({ ...JOB, jobKey: "2" }, {} as any);
+  assertEquals(out.assessmentPending === true, false);
+  assertEquals(out.convergeBlocked, true);
+  assertStringIncludes(out.convergeBlockReason, "fenced out");
+});
+
+test("converge-gate #1593 review: a duplicate delivery entering after its sibling ended the wait still advances the generation on a non-park outcome", async () => {
+  const mem = memoryCloserLookStore();
+  // The sibling already demoted the record: this delivery finds no 'awaiting' phase to exit.
+  mem.rows.set("o/r#1", { phase: "escalated", head: ASSESS_HEAD, jobKey: "1", result: "{}" });
+  const calls: string[] = [];
+  const { makeHandler } = await import("../workers/converge-gate/worker.ts");
+  const gate = makeHandler({
+    readThreads: async () => [],
+    readReview: async () => ({ body: CLOSER_LOOK, commitId: ASSESS_HEAD }),
+    readHeadSha: async () => ASSESS_HEAD,
+    readComments: async () => [{ id: 1, body: "nano-assessment: accept 68de21c", login: "jwulf", association: "MEMBER", createdAt: "" }],
+    closerLook: () => mem.store,
+    advanceGeneration: async (_a, _k, _p, jk) => {
+      calls.push(`advance:${jk}`);
+    },
+  });
+  const out = await gate({ ...JOB, jobKey: "2" }, {} as any);
+  assertEquals(out.assessmentPending === true, false);
+  assertEquals(calls, ["advance:2"]);
+});
