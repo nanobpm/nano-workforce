@@ -30,6 +30,7 @@ import { closerLookAbstainCategory } from "./closerLookSteward.ts";
 import { isUniqueConstraintFence } from "./dbFence.ts";
 import { ESCALATION_FORM, GENERIC_HUMAN_FORM, isDeliveryHumanElement } from "./deliveryHuman.ts";
 import { assessmentHeadFromQuestion, isEscalationContextUnavailable } from "./humanAssessment.ts";
+import { AGENT_TASK_NS, isResolvableRepo } from "./repoEnvelope.ts";
 import { PR_WAIT_ANSWER_ELEMENT, PR_WAIT_MERGE_ANSWER_ELEMENT, type UserTaskRow } from "./userTasks.ts";
 
 /** The minimal shape of a subject row that carries the opt-in flag. The index signature lets the
@@ -547,4 +548,24 @@ export async function optInBySubjectKey(data: DataLayer): Promise<Map<string, bo
   await collect("pull_requests", "pr_key", "pr");
   await collect("delivery_graph_runs", "run_key", "delivery");
   return out;
+}
+
+/** Issue #1660: the read-only gh scope for the steward agent job. The worker harness installs its
+ *  per-job gh broker only when the job carries a GitHub scope (`io.nanobpm.agentTask.task.repos`,
+ *  among others); without one the agent runs the real `gh` and the sandbox refuses it. Derives the
+ *  DISTINCT repos of the claimed escalations' subjects (`owner/repo#N` keys or GitHub subject URLs)
+ *  as `https://github.com/<owner>/<repo>` URLs. Returns `{}` when no repo resolves. No branch, no
+ *  repository clone, no push: the steward only reads. */
+export function stewardRepoScope(
+  rows: ReadonlyArray<{ subject_key?: string | null; subject_url?: string | null }>,
+): Record<string, unknown> {
+  const repos = new Set<string>();
+  for (const row of rows) {
+    const fromKey = /^([A-Za-z0-9-]+\/[A-Za-z0-9._-]+)#\d+$/.exec(row.subject_key?.trim() ?? "")?.[1];
+    const fromUrl = /^https:\/\/github\.com\/([A-Za-z0-9-]+\/[A-Za-z0-9._-]+?)(?:\.git)?(?:[/#?]|$)/.exec(row.subject_url?.trim() ?? "")?.[1];
+    const repo = fromKey ?? fromUrl;
+    if (repo !== undefined && isResolvableRepo(repo)) repos.add(`https://github.com/${repo}`);
+  }
+  if (repos.size === 0) return {};
+  return { [AGENT_TASK_NS]: { task: { repos: [...repos].sort() } } };
 }

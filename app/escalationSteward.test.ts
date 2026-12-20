@@ -34,6 +34,7 @@ import {
   renewClaim,
   reviewResolution,
   STEWARD_NEVER_RESOLVE_ELEMENTS,
+  stewardRepoScope,
 } from "./escalationSteward.ts";
 import type { UserTaskRow } from "./userTasks.ts";
 
@@ -487,4 +488,16 @@ test("read model: projects `delivery_run_key` for a delivery subject (link to it
     assertEquals(rows.map((r) => [r.user_task_key, r.delivery_run_key]), [["UT-D", "run-42"], ["UT-P", null]]);
     assertEquals(rows[1].subject_url, "https://github.com/o/r/pull/1", "PR subjects keep linking via subject_url");
   });
+});
+
+test("stewardRepoScope: distinct repos from subject keys and URLs; empty when none resolve (issue #1660)", () => {
+  assertEquals(
+    stewardRepoScope([
+      { subject_key: "o/r#1" },
+      { subject_key: "o/r#2" },
+      { subject_key: "plan-x", subject_url: "https://github.com/a/b/issues/3" },
+    ]),
+    { "io.nanobpm.agentTask": { task: { repos: ["https://github.com/a/b", "https://github.com/o/r"] } } },
+  );
+  assertEquals(stewardRepoScope([{ subject_key: "nope", subject_url: null }]), {});
 });
