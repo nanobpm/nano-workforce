@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import type { DataLayer } from "@nanobpm/urban";
 import { assert, assertEquals } from "#test-assert";
 import { parseMergeProtocol } from "./mergeProtocol.ts";
-import { authEnv, conflictedPaths, gitignoreDirs, isAuthFailure, mergeTreeClean, mergeTreeVerdict, prHeadsMergeCleanly } from "./mergeTreeCheck.ts";
+import { authEnv, gitignoreDirs, isAuthFailure, mergeTreeClean, mergeTreeVerdict, prHeadsMergeCleanly } from "./mergeTreeCheck.ts";
 import { DEFAULT_OVERLAP_POLICY, globToRegExp, parseOverlapPolicy } from "./overlapPolicy.ts";
 import {
   detectPrOverlaps,
@@ -207,10 +207,7 @@ test("authEnv: the token rides the environment as GitHub Basic auth, never argv 
   );
 });
 
-test("conflictedPaths / gitignoreDirs parse merge-tree output (#1427)", () => {
-  assertEquals(conflictedPaths("abc123\0dist/a.js\0src/b.ts\0dist/a.js\0\0msg\0"), ["dist/a.js", "src/b.ts"]);
-  // Raw NUL-delimited paths: non-ASCII and newline-bearing names are never C-quoted or split.
-  assertEquals(conflictedPaths("abc\0gen/é.js\0a\nb.txt\0\0"), ["gen/é.js", "a\nb.txt"]);
+test("gitignoreDirs lists the .gitignore dirs of conflicted paths (#1427)", () => {
   assertEquals(gitignoreDirs(["a/b/c.txt", "d.txt"]).sort(), ["", "a", "a/b"]);
 });
 
