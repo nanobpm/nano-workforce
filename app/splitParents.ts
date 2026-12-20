@@ -181,10 +181,18 @@ export async function pollSplitParents(deps: SplitParentDeps): Promise<{ closed:
       for (const ref of run.followUps) {
         const p = parseIssue(ref);
         const c = p ? await deps.issueClosure(p.repo, p.number) : null;
-        // A follow-up closed at/before the parent's latest reopen (or at an unknown time) is evidence
-        // from the previous epoch: it must not settle the reopened parent. Unfinished (open) and
-        // unreadable prior follow-ups are kept — they still own (or fail closed on) the remainder.
-        if (reopened > 0 && c !== null && c.state === "closed" && !(c.closedAt !== undefined && c.closedAt > reopened)) continue;
+        // A follow-up confirmed closed at/before the parent's latest reopen is evidence from the previous
+        // epoch: it must not settle the reopened parent. A closure at an UNKNOWN time cannot be placed in
+        // either epoch, so it is kept as undecided (unreadable) evidence that blocks settlement this pass —
+        // never dropped, or a fresh sibling alone could close the parent (#1768 review). Unfinished (open)
+        // and unreadable prior follow-ups are kept — they still own (or fail closed on) the remainder.
+        if (reopened > 0 && c !== null && c.state === "closed") {
+          if (c.closedAt === undefined) {
+            fu.set(ref, null);
+            continue;
+          }
+          if (c.closedAt <= reopened) continue;
+        }
         fu.set(ref, c);
       }
       const d = decideSplitParent({ ...run, followUps: run.followUps.filter((ref) => fu.has(ref)) }, parent, fu);

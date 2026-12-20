@@ -185,14 +185,30 @@ test("reopen epoch: pre-reopen completed follow-ups never settle the parent; unf
   const base = { reopenedAt: async () => 2_000, prMergedAt: async () => 3_000 };
   const stale = settleDeps({ ...base, issueClosure: at(old) });
   assertEquals(await pollSplitParents(stale.deps), { closed: [], raised: ["o/r#969"] });
-  // Unknown close time is treated as pre-reopen (fail closed: never close on it).
+  // Unknown close time is undecided evidence: neither close nor escalate on it (fail closed, retry).
   const unknown = settleDeps({ ...base, issueClosure: at(done) });
-  assertEquals(await pollSplitParents(unknown.deps), { closed: [], raised: ["o/r#969"] });
+  assertEquals(await pollSplitParents(unknown.deps), { closed: [], raised: [] });
   // Not-planned before the reopen is stale too: no remainder-lost task from the previous epoch.
   const np = settleDeps({ ...base, issueClosure: at({ state: "closed", reason: "not_planned", closedAt: 1_500 }) });
   assertEquals(await pollSplitParents(np.deps), { closed: [], raised: ["o/r#969"] });
   // Completed after the reopen counts.
   assertEquals((await pollSplitParents(settleDeps({ ...base, issueClosure: at(fresh) }).deps)).closed, ["o/r#969"]);
+  // Mixed: a fresh completed sibling must not settle the parent while another sibling's close time is
+  // unknown — the unknown closure is retained as undecided evidence (#1768 review).
+  const mixed = settleDeps({
+    ...base,
+    listRuns: async () => [run(["o/r#1441", "o/r#1442"])],
+    issueClosure: async (_r: string, n: number): Promise<IssueClosure> => (n === 969 ? open : n === 1441 ? fresh : done),
+  });
+  assertEquals(await pollSplitParents(mixed.deps), { closed: [], raised: [] });
+  assertEquals(mixed.closed, []);
+  // Mixed with a confirmed pre-reopen sibling: that one is dropped, the fresh one settles.
+  const dropped = settleDeps({
+    ...base,
+    listRuns: async () => [run(["o/r#1441", "o/r#1442"])],
+    issueClosure: async (_r: string, n: number): Promise<IssueClosure> => (n === 969 ? open : n === 1441 ? fresh : old),
+  });
+  assertEquals((await pollSplitParents(dropped.deps)).closed, ["o/r#969"]);
   // An unfinished prior follow-up still owns the parent.
   assertEquals(await pollSplitParents(settleDeps({ ...base, issueClosure: at(open) }).deps), { closed: [], raised: [] });
 });
