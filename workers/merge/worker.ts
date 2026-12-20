@@ -37,7 +37,7 @@ import {
   enqueueViaComment,
   fetchBranchHead,
   fetchDraftHold,
-  fetchIsDraft,
+  fetchIsDraftOrThrow,
   fetchLatestCopilotReview,
   fetchPrHead,
   fetchPrState,
@@ -264,7 +264,7 @@ export function makeHandler(deps: {
     deps.readIsDraft ??
     // Cancellable (issue #1430): the bounded caller's signal reaches the transport, so an abandoned
     // read never keeps running after the dependency lock is released.
-    ((r: string, n: number, signal?: AbortSignal) => fetchIsDraft(r, n, process.env.GITHUB_TOKEN ?? "", undefined, signal));
+    ((r: string, n: number, signal?: AbortSignal) => fetchIsDraftOrThrow(r, n, process.env.GITHUB_TOKEN ?? "", undefined, signal));
   const holdBudgetMs = deps.holdReadBudgetMs ?? HOLD_READ_BUDGET_MS;
   const readThreads = deps.readThreads ?? defaultReadThreads;
   const readComments = deps.readComments ?? defaultReadComments;
