@@ -638,6 +638,33 @@ test("#1593 review: the timeout job's OWN wait key still consumes a fresh review
   assertEquals(waits().length, 0, "K1 is spent");
 });
 
+test("#1593 closer look: a replacement wait armed mid-reconcile stops the stale timeout before requestReview", async () => {
+  const { data, waits } = memData([parkedRow()]);
+  await armReadinessWait(data, PR_KEY, "K1");
+  let requested = 0;
+  const verdict = await reconcileReviewTimeout(
+    data,
+    PR_KEY,
+    {
+      fetchReviews: async () => {
+        await armReadinessWait(data, PR_KEY, "K2"); // a re-park arms a new wait, same owner, still waiting_review
+        return [];
+      },
+      readHead: async () => "SHA",
+      reviewPending: async () => false,
+      requestReview: async () => {
+        requested++;
+        return "requested";
+      },
+    },
+    { waitKey: "K1", canExtend: true },
+  );
+  assertEquals(requested, 0, "the stale timeout never re-requests a review");
+  assertEquals(verdict.reviewFound, false);
+  assertStringIncludes(verdict.detail ?? "", "superseded: a newer readiness wait is armed");
+  assertEquals(waits()[0]?.wait_key, "K2", "K2 stays armed");
+});
+
 /** A real-SQLite DataLayer double whose `tx` is a genuine BEGIN/COMMIT/ROLLBACK, so atomicity is real. */
 function sqliteData() {
   const db = new DatabaseSync(":memory:");

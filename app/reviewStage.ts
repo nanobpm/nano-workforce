@@ -214,6 +214,9 @@ export async function reconcileReviewTimeout(
     if (superseded(cur.process_key)) return none("superseded: row owned by another run");
     if (cur.status === "converging") return { reviewFound: true, reviewPending: false, detail: "review consumed by the poller during reconcile" };
     if (cur.status !== "waiting_review") return none(`PR row is ${cur.status}`);
+    // A re-park may have armed a replacement wait (e.g. an assessment wait) under the same owner during
+    // the reads: this stale timeout must not act (e.g. re-request a review the new wait avoids).
+    if ((await readinessCorrelationKey(data, prKey)) !== sampled.waitKey) return none("superseded: a newer readiness wait is armed");
     return "held";
   };
   try {
