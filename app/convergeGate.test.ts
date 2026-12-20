@@ -645,7 +645,8 @@ test("converge-gate: an unresolved thread blocks convergence", async () => {
   const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
   assertEquals(out.convergeBlocked, true);
   assertStringIncludes(out.convergeBlockReason ?? "", "unresolved review thread");
-  assertEquals(out.convergeAckOnly, false);
+  // Issue #1701: a routine actionable thread routes to bounded remediation, not a human.
+  assertEquals(out.convergeAckOnly, true);
 });
 
 test("converge-gate (#1629): a thread the loop already dispositioned is resolved, not blocking", async () => {
@@ -1079,7 +1080,8 @@ test("converge-gate #811: a THROWING shadow datasource leaves the gate verdict u
   const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, throwingApp as any);
   assertEquals(out.convergeBlocked, true);
   assertStringIncludes(out.convergeBlockReason ?? "", "unresolved review thread");
-  assertEquals(out.convergeAckOnly, false);
+  // Issue #1701: a routine actionable thread routes to bounded remediation, not a human.
+  assertEquals(out.convergeAckOnly, true);
   assertEquals(out.reviewStale, false);
 });
 
@@ -2218,7 +2220,7 @@ test("converge-gate #1156: an unresolved agent-rooted thread is not substantive 
   for (const t of [{ ...agentRoot, rootLogin: "rando", rootAssociation: "NONE", bodies: ["<!-- nano-agent -->"] }]) {
     const handler = await makeUnderTest({ readThreads: async () => [t], readReviewBody: async () => "" });
     const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
-    assertEquals([out.convergeBlocked, out.convergeAckOnly], [true, false]);
+    assertEquals([out.convergeBlocked, out.convergeAckOnly], [true, true]); // substantive, but routine (#1701): still blocks
   }
 });
 
