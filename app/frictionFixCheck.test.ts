@@ -27,6 +27,7 @@ import {
   normaliseMessage,
   observedSignalCounts,
   parseFindings,
+  recordFiled,
   recordIssueSignals,
   replayAndRelease,
   replayFailedFilings,
@@ -1085,5 +1086,24 @@ test("issue #1623 review: a stranded sweep failed by an in-flight filing during 
     assertEquals(t1?.status, "failed");
     assertEquals(data.source().db.all<{ n: number }>("SELECT COUNT(*) AS n FROM friction_signals WHERE sweep_key = 'T1'")[0]?.n, 1, "T1 keeps its signals for the replay recount");
     assertEquals(data.source().db.all<{ n: number }>("SELECT COUNT(*) AS n FROM friction_sweeps WHERE sweep_key = 'S2'")[0]?.n, 0);
+  });
+});
+
+test("issue #1623 review: a late filing outcome from an expired holder never overwrites an adopted (`resumed`) sweep", async () => {
+  await withData(async (data) => {
+    const at = "2026-01-01T06:00:00.000Z";
+    for (const key of ["LATE_FAIL", "LATE_FILED"]) {
+      await data
+        .open()
+        .exec("INSERT INTO friction_sweeps (sweep_key, window_start, window_end, status, runs_swept, signal_count, digest, created_at, updated_at) VALUES (?, ?, ?, 'resumed', 1, 1, 'd', ?, ?)", [key, at, at, at, at]);
+    }
+    await markFailed(data, "LATE_FAIL", "boom", new Date("2026-01-01T07:00:00.000Z"), [
+      { fingerprint: "fp", title: "t", body: "b", occurrences: 3, kind: "error" } as never,
+    ]);
+    await recordFiled(data, "LATE_FILED", { created: ["https://github.com/o/r/issues/1"], updated: [], skipped: 0 }, "2026-01-01T07:00:00.000Z");
+    const rows = new Map(data.source().db.all<{ sweep_key: string; status: string; findings: string | null }>("SELECT sweep_key, status, findings FROM friction_sweeps").map((r) => [r.sweep_key, r]));
+    assertEquals(rows.get("LATE_FAIL")?.status, "resumed");
+    assertEquals(rows.get("LATE_FAIL")?.findings, null, "a stale failure keeps no replayable findings on the adopted sweep");
+    assertEquals(rows.get("LATE_FILED")?.status, "resumed");
   });
 });

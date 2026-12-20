@@ -2336,17 +2336,15 @@ export async function fileFindings(deps: FileDeps, findingsIn: readonly Friction
   return result;
 }
 
-/** Persist the filing outcome onto the sweep row (status → `filed`). Idempotent overwrite. */
+/** Persist the filing outcome onto the sweep row (status → `filed`). Idempotent overwrite (never of a `resumed` sweep). */
 export async function recordFiled(data: DataLayer, sweepKey: string, res: FileResult, at: string): Promise<void> {
-  await frictionSweeps(data).update(sweepKey, {
-    status: "filed",
-    created_issues: res.created.join("\n") || null,
-    updated_issues: res.updated.join("\n") || null,
-    created_count: res.created.length,
-    updated_count: res.updated.length,
-    skipped_count: res.skipped,
-    updated_at: at,
-  });
+  // Guarded atomically like markFailed: a late outcome never overwrites an adopted (`resumed`) sweep.
+  await syncTx(data.source().db, (t) =>
+    t.exec(
+      "UPDATE friction_sweeps SET status = 'filed', created_issues = ?, updated_issues = ?, created_count = ?, updated_count = ?, skipped_count = ?, updated_at = ? WHERE sweep_key = ? AND status <> 'resumed'",
+      [res.created.join("\n") || null, res.updated.join("\n") || null, res.created.length, res.updated.length, res.skipped, at, sweepKey],
+    ),
+  );
   // One row per issue link so the Friction page can render each as a clickable grid link (detail
   // fields are plain text). Idempotent: a redelivered record writes the same keys.
   const db = data.source().db;
@@ -2510,7 +2508,9 @@ export async function markFailed(data: DataLayer, sweepKey: string, error: strin
       ? serialiseRedacted(findings.map((f) => ({ ...f, filedFingerprintSha: f.filedFingerprintSha ?? fingerprintSha(f.fingerprint) })))
       : null;
   await syncTx(data.source().db, (t) =>
-    t.exec("UPDATE friction_sweeps SET status = 'failed', error = ?, findings = COALESCE(?, findings), updated_at = ? WHERE sweep_key = ?", [
+    // Never overwrite an adopted (`resumed`) sweep (issue #1623 review): an expired holder's
+    // in-flight filing can settle after a successor moved its signals away.
+    t.exec("UPDATE friction_sweeps SET status = 'failed', error = ?, findings = COALESCE(?, findings), updated_at = ? WHERE sweep_key = ? AND status <> 'resumed'", [
       err,
       kept,
       now.toISOString(),
