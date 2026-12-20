@@ -744,3 +744,30 @@ test("reconcileIssueClaims: prunes backoff entries for claims no longer owned (#
   await reconcileIssueClaims({ claims: async () => [], ledger, io: fakeIo([]), liveness: async () => "ended" as RunLiveness, issueState: async () => null, backoff });
   assert.equal(backoff.size, 0);
 });
+
+test("reconcileIssueClaims: the wall-clock budget stops GitHub calls and the cursor resumes the cut rows (#1696)", async () => {
+  const ledger = memLedger();
+  for (let n = 1; n <= 4; n++) await ledger.mark(`r${n}`, "o/r", n, "held");
+  const claims = async () =>
+    [...ledger.rows].filter(([, s]) => s === "held").map(([key, state]) => {
+      const [run_key, repo, n] = key.split("|");
+      return { run_key, repo, issue_number: Number(n), state };
+    });
+  let t = 0;
+  const seen: number[] = [];
+  const cursor = { nextKey: null };
+  const limits = { maxRows: 99, outageAfter: 99, baseBackoffMs: 0, maxBackoffMs: 0, budgetMs: 100 };
+  // Each GitHub read costs 60ms of fake wall clock, so the 100ms budget is exhausted after two reads.
+  const issueState = async (_r: string, n: number) => {
+    seen.push(n);
+    t += 60;
+    return null;
+  };
+  const pass = () => reconcileIssueClaims({ claims, ledger, io: fakeIo([]), liveness: async () => "ended" as RunLiveness, issueState, limits, cursor, backoff: new Map(), now: () => t });
+  const r1 = await pass();
+  assert.deepEqual(seen, [1, 2]);
+  assert.equal(r1.deferred, 2);
+  const r2 = await pass();
+  assert.deepEqual(seen, [1, 2, 3, 4]);
+  assert.equal(r2.deferred, 2);
+});
