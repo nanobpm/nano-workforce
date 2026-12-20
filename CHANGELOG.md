@@ -1,3 +1,14 @@
+## [0.305.0](https://github.com/nanobpm/nano-workforce/compare/v0.304.0...v0.305.0) (2026-12-20)
+
+### Features
+
+* **intent:** validate and normalize explicit issue dependencies ([#1676](https://github.com/nanobpm/nano-workforce/issues/1676)) ([9f75d06](https://github.com/nanobpm/nano-workforce/commit/9f75d060c2a4f75a8cf83308a49585c53abda0f0)), closes [#1578](https://github.com/nanobpm/nano-workforce/issues/1578) [#1576](https://github.com/nanobpm/nano-workforce/issues/1576)
+
+### Code Refactoring
+
+* **graph:** extract the shared issue-to-merge lifecycle from sequenceIssues ([#1664](https://github.com/nanobpm/nano-workforce/issues/1664)) ([b893864](https://github.com/nanobpm/nano-workforce/commit/b893864abbc328f5e2a87112fd277bab862448b6)), closes [#1577](https://github.com/nanobpm/nano-workforce/issues/1577) [#1576](https://github.com/nanobpm/nano-workforce/issues/1576)
+* share one merge-tree conflict-path parser ([#1683](https://github.com/nanobpm/nano-workforce/issues/1683)) ([f4c9172](https://github.com/nanobpm/nano-workforce/commit/f4c91729b78730daa6a816ecb09f5f06129facb7)), closes [#1542](https://github.com/nanobpm/nano-workforce/issues/1542)
+
 ## [0.304.0](https://github.com/nanobpm/nano-workforce/compare/v0.303.0...v0.304.0) (2026-12-20)
 
 ### Features
