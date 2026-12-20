@@ -532,7 +532,7 @@ async function submitPrCritical(
   const autoResolve =
     isAutoResolveContinuation && priorAutoResolve !== null
       ? { value: priorAutoResolve.flag === 1, source: priorAutoResolve.source }
-      : inheritExplicitAutoResolveEscalations(resolveAutoResolveEscalations(autoResolveEscalationsArg), priorAutoResolve);
+      : inheritExplicitAutoResolveEscalations(resolveAutoResolveEscalations(autoResolveEscalationsArg, process.env, parsed.repo), priorAutoResolve);
   const autoResolveEscalations = autoResolve.value;
   // Resolve a `persisted` budget under the lock, from the row as it is NOW (issue #1088 review).
   const maxRounds = maxRoundsArg === PERSISTED_MAX_ROUNDS ? persistedMaxRounds(existing) : maxRoundsArg;

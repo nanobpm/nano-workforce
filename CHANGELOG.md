@@ -1,3 +1,41 @@
+## [0.314.0](https://github.com/nanobpm/nano-workforce/compare/v0.313.1...v0.314.0) (2026-12-20)
+
+### Features
+
+* **steward:** support repository-scoped PR enrolment and explain per-task eligibility ([#1708](https://github.com/nanobpm/nano-workforce/issues/1708)) ([54b321c](https://github.com/nanobpm/nano-workforce/commit/54b321c733eb2bc39fc7ca4e501a369172729bf6)), closes [#1703](https://github.com/nanobpm/nano-workforce/issues/1703)
+
+### Bug Fixes
+
+* **merge-loop:** keep the merge worker's blocked question on escalation ([#1737](https://github.com/nanobpm/nano-workforce/issues/1737)) ([44d454d](https://github.com/nanobpm/nano-workforce/commit/44d454d0be6fef6de61f6b0d51a3b7020f372d40)), closes [#898](https://github.com/nanobpm/nano-workforce/issues/898)
+
+## [0.313.1](https://github.com/nanobpm/nano-workforce/compare/v0.313.0...v0.313.1) (2026-12-20)
+
+### Bug Fixes
+
+* **workers:** bound worker read retry by the job lock and count lock overruns ([#1728](https://github.com/nanobpm/nano-workforce/issues/1728)) ([4c2b49e](https://github.com/nanobpm/nano-workforce/commit/4c2b49e2a8ed191b5158f12fb1e2a761a2d75070)), closes [#1724](https://github.com/nanobpm/nano-workforce/issues/1724)
+
+## [0.313.0](https://github.com/nanobpm/nano-workforce/compare/v0.312.0...v0.313.0) (2026-12-20)
+
+### Features
+
+* **compute:** distinguish wrapped test invocations from mixed shell workloads ([#1730](https://github.com/nanobpm/nano-workforce/issues/1730)) ([64cbd57](https://github.com/nanobpm/nano-workforce/commit/64cbd57c5d8c5c66b73b6e5a01f64d902136d92e)), closes [#1706](https://github.com/nanobpm/nano-workforce/issues/1706)
+* **convergence:** make assessment acceptance one idempotent operation across merge and convergence ([#1714](https://github.com/nanobpm/nano-workforce/issues/1714)) ([88ea509](https://github.com/nanobpm/nano-workforce/commit/88ea50933e10ec89bf0c51b5092f5b2975a490ce)), closes [#1699](https://github.com/nanobpm/nano-workforce/issues/1699)
+* **feature-run:** park a follow-up behind its unmerged parent PR and resume it on merge ([#1392](https://github.com/nanobpm/nano-workforce/issues/1392)) ([6a74ac5](https://github.com/nanobpm/nano-workforce/commit/6a74ac52db83ffd0a4b73a72ff39a8a0db366fb6)), closes [#1384](https://github.com/nanobpm/nano-workforce/issues/1384) [#1384](https://github.com/nanobpm/nano-workforce/issues/1384) [#1468](https://github.com/nanobpm/nano-workforce/issues/1468) [#1633](https://github.com/nanobpm/nano-workforce/issues/1633)
+* **graph:** teach agents to plan and stage one DAG; add an offline authoring eval ([#1712](https://github.com/nanobpm/nano-workforce/issues/1712)) ([bba96ed](https://github.com/nanobpm/nano-workforce/commit/bba96ed24448fc463d27ee1a4efbab384888482c)), closes [#1583](https://github.com/nanobpm/nano-workforce/issues/1583) [#1576](https://github.com/nanobpm/nano-workforce/issues/1576)
+* **ui:** show the running nwf version linked to its release in the top bar ([#1720](https://github.com/nanobpm/nano-workforce/issues/1720)) ([696217e](https://github.com/nanobpm/nano-workforce/commit/696217ef374ac985c90aede0ee537e260819fa26)), closes [#1719](https://github.com/nanobpm/nano-workforce/issues/1719)
+
+### Bug Fixes
+
+* **convergence:** correlate readiness-ready per wait, not per PR ([#1593](https://github.com/nanobpm/nano-workforce/issues/1593)) ([488ab26](https://github.com/nanobpm/nano-workforce/commit/488ab26579b8707d927154b87bcab5e1761f2773)), closes [#1407](https://github.com/nanobpm/nano-workforce/issues/1407)
+* **mark-merged:** retry an unreadable GitHub merge read instead of raising a no-retry incident ([#1715](https://github.com/nanobpm/nano-workforce/issues/1715)) ([63dda03](https://github.com/nanobpm/nano-workforce/commit/63dda0342fce6d8a989847287efc680ccb6ce61d)), closes [#1713](https://github.com/nanobpm/nano-workforce/issues/1713)
+* **merge:** classify rebase failures and stop retrying unchanged unrecoverable failures ([#1710](https://github.com/nanobpm/nano-workforce/issues/1710)) ([1809827](https://github.com/nanobpm/nano-workforce/commit/1809827f9a7dae0c5e86a5510dbda5077f0c025b)), closes [#1700](https://github.com/nanobpm/nano-workforce/issues/1700)
+* **merge:** read merge-group failure evidence from check-run annotations ([#1718](https://github.com/nanobpm/nano-workforce/issues/1718)) ([db7d88e](https://github.com/nanobpm/nano-workforce/commit/db7d88ede6e8df846424860b179372cb83bcc316))
+* **pipeline:** sample capacity and pipeline independently of slow reconciliation ([#1721](https://github.com/nanobpm/nano-workforce/issues/1721)) ([7518fe4](https://github.com/nanobpm/nano-workforce/commit/7518fe41e1e0f38060631e0f0b165ffcee78572c)), closes [#1717](https://github.com/nanobpm/nano-workforce/issues/1717)
+
+### Performance Improvements
+
+* **feature:** read the issue once outside the repo lock and log per-phase start timings ([#1732](https://github.com/nanobpm/nano-workforce/issues/1732)) ([d417b76](https://github.com/nanobpm/nano-workforce/commit/d417b76709bdcf7278096a797e5110612416e582)), closes [#1723](https://github.com/nanobpm/nano-workforce/issues/1723)
+
 ## [0.312.0](https://github.com/nanobpm/nano-workforce/compare/v0.311.1...v0.312.0) (2026-12-20)
 
 ### Features

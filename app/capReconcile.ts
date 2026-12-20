@@ -33,8 +33,11 @@ export function isCapEscalationQuestion(question: string | null | undefined): bo
 export interface CapEscalationSnapshot {
   /** ISO time the escalation was raised (`escalations.asked_at`). */
   askedAt: string;
-  /** The last GitHub review id the loop reacted to (`pull_requests.last_review_id`). */
-  lastReviewId: number | null;
+  /** The head the OWNING loop instance last ran a round on (`pull_requests.last_round_head` while the
+   *  row's `process_key` is the task's instance), `null` when unknown. The head-currency baseline when
+   *  no submitted review carries a `commit_id`. Deliberately NOT the PR-wide `last_review_id` cursor:
+   *  another loop on the same PR can advance that, which must never veto a newer review (r4993543977). */
+  baselineHead: string | null;
   /** Round summaries, oldest → newest (`rounds.summary`), used to show what repeated. */
   roundSummaries: readonly (string | null)[];
   maxRounds: number | null;
@@ -53,6 +56,7 @@ export interface CapLiveState {
 }
 
 export type CapDecision =
+  | { action: "unknown"; reason: string }
   | { action: "gone"; reason: string }
   | { action: "superseded"; reason: string; requestReview: boolean }
   | { action: "exhausted"; context: CapExhaustionContext };
@@ -95,18 +99,24 @@ export function reconcileCapEscalation(
   }
   const review = live.latestReview;
   const askedAt = Date.parse(snap.askedAt);
-  // Only a SUBMITTED review counts as an arrival (a pending review has no `submitted_at`), matching the
-  // freshness selector in reviewStage.ts — an unsubmitted one never fabricates a supersession.
+  if (Number.isNaN(askedAt)) {
+    return { action: "unknown", reason: `the cap escalation's raise time is unreadable (${JSON.stringify(snap.askedAt)}) — cannot tell what arrived after it` };
+  }
+  // Only a SUBMITTED review counts as an arrival (a pending one has no `submitted_at`). Arrival is
+  // judged by submission time against the OWNING escalation's raise time — never by the PR-wide review
+  // id cursor, which another loop can advance and which tracks creation, not submission (r4993543977).
   const submittedAt = review?.submittedAt != null ? Date.parse(review.submittedAt) : Number.NaN;
-  const newReview =
-    review != null &&
-    !Number.isNaN(submittedAt) &&
-    (snap.lastReviewId == null || review.id > snap.lastReviewId) &&
-    (Number.isNaN(askedAt) || submittedAt >= askedAt);
-  // Head currency applies to EVERY supersession: a new review can itself target a stale head.
+  const newReview = review != null && !Number.isNaN(submittedAt) && submittedAt >= askedAt;
+  // Head currency applies to EVERY supersession: a new review can itself target a stale head. The
+  // baseline is the latest review's commit, else the task-owned round head; with neither, head currency
+  // cannot be established, so defer rather than publish an "unchanged head" claim (r4993543929).
   const liveHead = live.headSha;
   const reviewedHead = review?.commitId ?? null;
-  const headMoved = liveHead != null && reviewedHead != null && reviewedHead !== liveHead;
+  const baseline = reviewedHead ?? snap.baselineHead;
+  if (liveHead == null || baseline == null) {
+    return { action: "unknown", reason: "head currency cannot be established (no reviewed commit and no task-owned round head)" };
+  }
+  const headMoved = baseline !== liveHead;
   const requestReview = headMoved && opts.allowReviewRequest && !live.reviewPending;
   const pendingTail = live.reviewPending
     ? "a review is already pending on it"
@@ -117,7 +127,7 @@ export function reconcileCapEscalation(
     return {
       action: "superseded",
       reason: `review ${review.id} arrived after the cap escalation was raised — the exhausted verdict is no longer the latest${
-        headMoved ? `; it targets ${reviewedHead.slice(0, 12)}, not the current head ${liveHead.slice(0, 12)}; ${pendingTail}` : ""
+        headMoved ? `; it targets ${baseline.slice(0, 12)}, not the current head ${liveHead.slice(0, 12)}; ${pendingTail}` : ""
       }`,
       requestReview,
     };
@@ -125,12 +135,12 @@ export function reconcileCapEscalation(
   if (headMoved) {
     return {
       action: "superseded",
-      reason: `head moved to ${liveHead.slice(0, 12)} past the last reviewed commit ${reviewedHead.slice(0, 12)}; ${pendingTail}`,
+      reason: `head moved to ${liveHead.slice(0, 12)} past ${reviewedHead != null ? "the last reviewed commit" : "the last round head"} ${baseline.slice(0, 12)}; ${pendingTail}`,
       requestReview,
     };
   }
   const n = snap.maxRounds != null ? `${snap.maxRounds}` : "the maximum";
-  const head = live.headSha != null ? live.headSha.slice(0, 12) : "unknown";
+  const head = liveHead.slice(0, 12);
   return {
     action: "exhausted",
     context: {
@@ -154,6 +164,12 @@ export interface CapReconcileDeps<R extends CapTaskRow = CapTaskRow> {
   readSnapshot: (prKey: string, userTaskKey: string, processKey: string | null) => Promise<CapEscalationSnapshot | null>;
   /** Live state for the PR + task. Any unknown part MUST throw (treated as "unknown": left as-is). */
   readLive: (prKey: string, userTaskKey: string, processKey: string | null) => Promise<CapLiveState>;
+  /** Re-check, at the publish/claim boundary, whether the engine still holds the task open. Throwing
+   *  is "unknown" (the claim is released, so the next tick retries). */
+  isTaskOpen: (userTaskKey: string, processKey: string | null) => Promise<boolean>;
+  /** Drop this steward's claim on a task that closed between reconcile and publish. Idempotent: a
+   *  task already finalised/released by a concurrent completion is a no-op. */
+  releaseClaim: (row: CapTaskRow, reason: string) => Promise<void>;
   /** Request a fresh review: `"requested"`, `"unavailable"` (Copilot cannot review this PR), or
    *  `null` on a transient failure (the task stays retryable — nothing is recorded). */
   requestReview: (prKey: string) => Promise<"requested" | "unavailable" | null>;
@@ -177,7 +193,7 @@ export interface CapReconcileResult<R extends CapTaskRow> {
   /** Exhaustion context per published cap task key. */
   exhausted: Map<string, CapExhaustionContext>;
   /** Per-task outcome, for logging/tests. */
-  outcomes: { userTaskKey: string; action: CapDecision["action"] | "unknown"; reason: string }[];
+  outcomes: { userTaskKey: string; action: CapDecision["action"]; reason: string }[];
 }
 
 /** Reconcile every cap task in `rows` with live progress before it is published to the steward.
@@ -216,6 +232,11 @@ export async function reconcileCapTasks<R extends CapTaskRow>(
       outcomes.push({ userTaskKey: row.user_task_key, action: "unknown", reason });
       continue;
     }
+    if (decision.action === "unknown") {
+      deps.log?.(`cap reconcile ${row.user_task_key}: ${decision.reason}`);
+      outcomes.push({ userTaskKey: row.user_task_key, action: "unknown", reason: decision.reason });
+      continue;
+    }
     if (decision.action === "exhausted") {
       publish.push(row);
       exhausted.set(row.user_task_key, decision.context);
@@ -249,4 +270,37 @@ export async function reconcileCapTasks<R extends CapTaskRow>(
     outcomes.push({ userTaskKey: row.user_task_key, action: decision.action, reason: decision.reason });
   }
   return { publish, exhausted, outcomes };
+}
+
+/** Re-check openness of every CLAIMED cap task right at the publish boundary (r4993543958): reconcile
+ *  awaits GitHub, so a cap task can complete after its first openness check. A closed — or unknown —
+ *  one has its claim released and is not published; a lost race on the release itself is idempotent.
+ *  Non-cap rows pass through. */
+export async function confirmCapPublish<R extends CapTaskRow>(deps: Pick<CapReconcileDeps, "isTaskOpen" | "releaseClaim" | "log">, claimed: readonly R[]): Promise<R[]> {
+  const keep: R[] = [];
+  for (const row of claimed) {
+    if (!isCapEscalationQuestion(row.question)) {
+      keep.push(row);
+      continue;
+    }
+    let open: boolean | null;
+    try {
+      open = await deps.isTaskOpen(row.user_task_key, row.process_key);
+    } catch (err) {
+      deps.log?.(`cap publish ${row.user_task_key}: openness unreadable: ${err instanceof Error ? err.message : String(err)}`);
+      open = null;
+    }
+    if (open === true) {
+      keep.push(row);
+      continue;
+    }
+    const reason = open === false ? "completed concurrently before publish" : "openness unknown at publish — retrying next tick";
+    try {
+      await deps.releaseClaim(row, reason);
+    } catch (err) {
+      deps.log?.(`cap publish ${row.user_task_key}: claim release failed (left to the claim TTL): ${String(err)}`);
+    }
+    deps.log?.(`cap publish ${row.user_task_key}: not published — ${reason}`);
+  }
+  return keep;
 }

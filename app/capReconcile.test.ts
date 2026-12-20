@@ -7,6 +7,7 @@ import {
   type CapTaskRow,
   isCapEscalationQuestion,
   reconcileCapEscalation,
+  confirmCapPublish,
   reconcileCapTasks,
   repeatedSummaries,
 } from "./capReconcile.ts";
@@ -14,7 +15,7 @@ import {
 const Q = "Not converged after 5 rounds. A human must decide how to proceed.";
 const snap = (o: Partial<CapEscalationSnapshot> = {}): CapEscalationSnapshot => ({
   askedAt: "2026-12-20T07:00:00Z",
-  lastReviewId: 10,
+  baselineHead: null,
   roundSummaries: ["fixed lint", "fixed lint", "addressed nit"],
   maxRounds: 5,
   ...o,
@@ -81,6 +82,34 @@ describe("reconcileCapEscalation", () => {
     assert.equal(d.action, "exhausted");
   });
 
+  it("a review submitted after the escalation supersedes even when its id is below the PR-wide cursor (r4993543977)", () => {
+    // Another loop advanced the shared last_review_id past 11; the arrival is judged by submission time.
+    const d = reconcileCapEscalation(snap(), live({ latestReview: { id: 9, submittedAt: "2026-12-20T08:00:00Z", commitId: "aaaaaaaaaaaaaaaa" } }), { allowReviewRequest: true });
+    assert.equal(d.action, "superseded");
+  });
+
+  it("a review submitted before the escalation is not an arrival", () => {
+    assert.equal(reconcileCapEscalation(snap(), live(), { allowReviewRequest: true }).action, "exhausted");
+  });
+
+  it("with no reviewed commit, a head moved past the task-owned round head supersedes (r4993543929)", () => {
+    const d = reconcileCapEscalation(snap({ baselineHead: "aaaaaaaaaaaaaaaa" }), live({ headSha: "bbbbbbbbbbbbbbbb", latestReview: null }), { allowReviewRequest: true });
+    assert.equal(d.action, "superseded");
+    assert.match(d.action === "superseded" ? d.reason : "", /last round head/);
+    const e = reconcileCapEscalation(snap({ baselineHead: "aaaaaaaaaaaaaaaa" }), live({ latestReview: { id: 3, submittedAt: "2026-12-20T06:00:00Z", commitId: null } }), { allowReviewRequest: true });
+    assert.equal(e.action, "exhausted");
+  });
+
+  it("defers when head currency cannot be established (no review commit, no baseline)", () => {
+    for (const latestReview of [null, { id: 3, submittedAt: "2026-12-20T06:00:00Z", commitId: null }]) {
+      assert.equal(reconcileCapEscalation(snap(), live({ headSha: "bbbbbbbbbbbbbbbb", latestReview }), { allowReviewRequest: true }).action, "unknown");
+    }
+  });
+
+  it("defers when the escalation raise time is unreadable", () => {
+    assert.equal(reconcileCapEscalation(snap({ askedAt: "nope" }), live(), { allowReviewRequest: true }).action, "unknown");
+  });
+
   it("repeatedSummaries ignores blanks and normalises", () => {
     assert.deepEqual(repeatedSummaries([null, "", "A  b", "a b", "c"]), ["A  b (×2)"]);
   });
@@ -91,6 +120,8 @@ describe("reconcileCapTasks", () => {
   const deps = (l: CapLiveState, calls: string[]): CapReconcileDeps => ({
     readSnapshot: async () => snap(),
     readLive: async () => l,
+    isTaskOpen: async () => true,
+    releaseClaim: async (r) => void calls.push(`release:${r.user_task_key}`),
     requestReview: async () => {
       calls.push("request");
       return "requested" as const;
@@ -155,5 +186,30 @@ describe("reconcileCapTasks", () => {
     assert.deepEqual(res.publish, []);
     assert.equal(res.outcomes[0].action, "unknown");
     assert.deepEqual(calls, []);
+  });
+});
+
+describe("confirmCapPublish (r4993543958)", () => {
+  const row = (key: string, question: string): CapTaskRow => ({ user_task_key: key, subject_type: "pr", subject_key: "o/r#1", process_key: "p", question, element_id: "wait-answer" });
+  const mk = (open: (k: string) => Promise<boolean>, calls: string[], releaseFails = false) => ({
+    isTaskOpen: open,
+    releaseClaim: async (r: CapTaskRow) => {
+      calls.push(`release:${r.user_task_key}`);
+      if (releaseFails) throw new Error("race");
+    },
+  });
+
+  it("a cap task completed during collection is released, not published; others pass", async () => {
+    const calls: string[] = [];
+    const out = await confirmCapPublish(mk(async (k) => k !== "2", calls), [row("1", "other?"), row("2", Q), row("3", Q)]);
+    assert.deepEqual(out.map((r) => r.user_task_key), ["1", "3"]);
+    assert.deepEqual(calls, ["release:2"]);
+  });
+
+  it("unknown openness releases (retry next tick); a lost release race is idempotent", async () => {
+    const calls: string[] = [];
+    const out = await confirmCapPublish(mk(async () => { throw new Error("x"); }, calls, true), [row("2", Q)]);
+    assert.deepEqual(out, []);
+    assert.deepEqual(calls, ["release:2"]);
   });
 });

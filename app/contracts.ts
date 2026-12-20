@@ -511,6 +511,14 @@ export const ENV_CONTRACTS = {
       "Project-level default for the escalation-steward opt-in `autoResolveEscalations` (issue #1357, steward #889): `true` makes every dispatch (feature, plan, converge, delivery graph) that does NOT pass `autoResolveEscalations` explicitly opt in; an explicit `false` still opts out. Any value other than true/1/yes/on is false. Resolved ONLY by `resolveAutoResolveEscalations`, which also yields the `source` (`explicit` | `default`) echoed as `EffectiveSettings.autoResolveEscalationsSource`.",
     default: "false",
   },
+  NANO_AUTO_RESOLVE_ESCALATIONS_REPOS: {
+    category: "env",
+    name: "NANO_AUTO_RESOLVE_ESCALATIONS_REPOS",
+    owner: "app/autoResolveEscalations.ts",
+    semantics:
+      "Repository-scoped defaults for `autoResolveEscalations` (issue #1703): comma/space separated `owner/repo` (on) or `owner/repo=false` entries, case-insensitive. Applies to a dispatch for that repository that does NOT pass `autoResolveEscalations` explicitly, overriding the project default `NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT`; an explicit run choice (including `false`) always wins. Source stays `default`. Unset ⇒ no repository default.",
+    default: "",
+  },
   NANO_ESCALATION_SLA_TIMEOUT: {
     category: "env",
     name: "NANO_ESCALATION_SLA_TIMEOUT",
