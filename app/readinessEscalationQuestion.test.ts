@@ -79,7 +79,7 @@ test("readinessEscalationQuestion: the quiet window never promises less than a l
 });
 
 test("readinessEscalationQuestion: the feature preflight states the quiet window applies to current runs only", () => {
-  assert.match(readinessEscalationQuestion(null), /runs started before this change re-escalate every probeTimeout/);
+  assert.match(readinessEscalationQuestion(null), /runs started on an older definition keep that definition.s timing/);
 });
 
 test("displaySafeCapabilityToken: only issue refs and npm package names are displayed (no credential-bearing URLs)", () => {
