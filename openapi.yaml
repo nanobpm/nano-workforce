@@ -5618,6 +5618,165 @@ components:
             64. The compiler's node ceiling is enforced SEPARATELY by a node-budget guard (interleaved
             gates each add nodes, so a fully-gated 64-issue sequence can exceed the ceiling and is
             rejected there) — `maxItems: 64` bounds the entry count, not the generated node count.
+    DeliveryIssueIntent:
+      description: >-
+        An issue-dependency delivery INTENT (epic nano-workforce#1576) — an explicit DAG of issues in ONE
+        repository. Each `issues[]` entry is a bare positive issue number or `{ issue, id?, after? }`:
+        `id` is an optional unique symbolic alias (starting with a letter); `after` lists the issues
+        (by NUMBER) or aliases (by STRING) whose implementation PRs must ALL have merged before this
+        issue starts. Array order implies no dependency; an entry without `after` is an independent
+        root. Unknown fields, duplicates, unknown/ambiguous references, self-edges and cycles are
+        rejected with stable codes.
+      type: object
+      additionalProperties: false
+      example:
+        name: Diamond
+        repository: nanobpm/nano-workforce
+        baseBranch: main
+        issues:
+          - 1
+          - issue: 2
+            id: api
+            after: [1]
+          - issue: 3
+            after: [1]
+          - issue: 4
+            after: [api, 3]
+      required:
+        - name
+        - repository
+        - baseBranch
+        - issues
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 200
+          description: A human-readable name for the delivery graph (also its staged-proposal logical key).
+        repository:
+          type: string
+          minLength: 3
+          maxLength: 255
+          description: The ONE `owner/repo` every issue in the intent belongs to.
+        baseBranch:
+          type: string
+          minLength: 1
+          maxLength: 255
+          description: The branch every issue's PR lands on.
+        issues:
+          type: array
+          minItems: 1
+          maxItems: 64
+          description: The issues to deliver — at least one; at most 64.
+          items:
+            oneOf:
+              - type: integer
+                minimum: 1
+                description: A bare issue number — an independent root.
+              - type: object
+                additionalProperties: false
+                required: [issue]
+                properties:
+                  issue:
+                    type: integer
+                    minimum: 1
+                    description: The issue number (the canonical identity).
+                  id:
+                    type: string
+                    minLength: 1
+                    maxLength: 64
+                    description: OPTIONAL unique symbolic alias, starting with a letter.
+                  after:
+                    type: array
+                    maxItems: 32
+                    description: Predecessors — issue NUMBERS or alias STRINGS; ALL their implementation PRs must have merged first.
+                    items:
+                      oneOf:
+                        - type: integer
+                          minimum: 1
+                        - type: string
+                          minLength: 1
+                          maxLength: 64
+    DeliveryIntentPlan:
+      description: >-
+        The compact, agent-readable plan of a valid intent (issue #1580) — name, counts, roots, leaves,
+        per-issue predecessors, logical depth groups, the longest dependency chain, approval-relevant
+        side effects and the content `digest` staging would use. Every list is bounded
+        (`{ items, total, truncated }`). No XML and no expanded graph.
+      type: object
+      additionalProperties: true
+      required: [ok, name, repository, baseBranch, digest, counts]
+      properties:
+        ok:
+          type: boolean
+          description: Always `true` for a plan.
+        name:
+          type: string
+          description: The intent name.
+        repository:
+          type: string
+          description: The intent repository.
+        baseBranch:
+          type: string
+          description: The intent base branch.
+        digest:
+          type: string
+          description: The compiled graph's content digest (the staged-proposal identity).
+        counts:
+          type: object
+          additionalProperties: true
+          description: Issue, dependency, root, leaf, depth-group, chain, node and side-effect counts.
+    DeliveryIntentRejected:
+      description: >-
+        A rejected issue-dependency intent. `errors` is a bounded list (`{ items, total, truncated }`)
+        of diagnostics, each carrying a stable `code`, the intent input `path`, the `issue` when known, a
+        `message` and a correction `hint` (plus the underlying generated-graph `graphPath`/`graphCode`
+        for a compiler rejection). Nothing was persisted.
+      type: object
+      additionalProperties: false
+      required: [error, errors]
+      properties:
+        error:
+          type: string
+          description: A human-readable summary of why the intent was rejected.
+        errors:
+          type: object
+          additionalProperties: true
+          description: The bounded diagnostics `{ items, total, truncated }`.
+    DeliveryIntentStaged:
+      description: >-
+        A successfully STAGED issue-dependency intent — the shared compile-and-stage result (`status`,
+        `message`, `digest`, `preview`, navigational `reviewUrl`, `superseded`, `siblingsStaged`) plus
+        the compact `plan`. Nothing in it can trigger a run: dispatch is an operator cockpit action.
+      type: object
+      additionalProperties: false
+      required: [status, message, digest, preview, reviewUrl, plan]
+      properties:
+        status:
+          type: string
+          enum: [ready]
+          description: "`ready` — the graph compiled and is staged for operator review."
+        message:
+          type: string
+          description: The instruction that the agent's role ends here; an operator approves and dispatches.
+        digest:
+          type: string
+          description: The staged proposal's content digest.
+        preview:
+          $ref: "#/components/schemas/DeliveryProposalPreview"
+        reviewUrl:
+          type: string
+          description: A navigational cockpit deep-link to the staged proposal — a pointer, not a dispatch handle.
+        superseded:
+          type: array
+          items:
+            type: string
+          description: Digests of prior same-name proposals this stage superseded.
+        siblingsStaged:
+          type: integer
+          description: How many OTHER live staged proposals remain.
+        plan:
+          $ref: "#/components/schemas/DeliveryIntentPlan"
     SequenceIssuesRejected:
       description: >-
         A rejected `sequenceIssues` intent — the input failed validation (empty/oversized `issues`, an
@@ -8906,6 +9065,242 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/SequenceIssuesRejected"
+  /actions/graph-intent/plan:
+    post:
+      operationId: planDeliveryIntent
+      x-cli:
+        command: [graph, plan]
+      summary: "PURE preview of an issue-dependency intent — validate, lower through the delivery-graph compiler and return a compact plan (never persists). (epic #1576 / #1581)"
+      description: >-
+        The PURE planning door for an issue-dependency INTENT (epic nano-workforce#1576, issue #1581).
+        It takes the explicit-DAG intent `{ name, repository, baseBranch, issues[] }`, validates and
+        normalizes it, lowers each issue to the canonical issue-to-merge lifecycle (the same one
+        `sequenceIssues` emits), wires every `after` predecessor's MERGED exit into its consumer, and
+        compiles the result with the SAME compiler and authoring gate the raw graph doors use. It returns
+        a compact, agent-readable plan — counts, roots, leaves, per-issue predecessors, logical depth
+        groups, the longest dependency chain, the approval-relevant side effects and the content
+        `digest` staging would use — and omits the XML and expanded graph.
+
+
+        INPUT — the intent OBJECT (see the request schema). SIDE EFFECTS — none: nothing is persisted,
+        deployed or dispatched. IDEMPOTENCY — total (a pure function of the input). VALIDATION — an
+        invalid intent is a `400` carrying stable-coded diagnostics mapped to the intent input path and
+        issue, each with a correction hint. NEXT — send the SAME intent to `stageDeliveryIntent` to
+        stage it for operator review.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              # BEGIN generated:mcp-body source=#/components/schemas/DeliveryIssueIntent (scripts/inline-mcp-bodies.ts — do not hand-edit)
+              description: 'An issue-dependency delivery INTENT (epic nano-workforce#1576) — an explicit DAG of issues in ONE repository. Each `issues[]` entry is a bare positive issue number or `{ issue, id?, after? }`: `id` is an optional unique symbolic alias (starting with a letter); `after` lists the issues (by NUMBER) or aliases (by STRING) whose implementation PRs must ALL have merged before this issue starts. Array order implies no dependency; an entry without `after` is an independent root. Unknown fields, duplicates, unknown/ambiguous references, self-edges and cycles are rejected with stable codes.'
+              type: object
+              additionalProperties: false
+              example:
+                name: Diamond
+                repository: nanobpm/nano-workforce
+                baseBranch: main
+                issues:
+                  - 1
+                  - issue: 2
+                    id: api
+                    after:
+                      - 1
+                  - issue: 3
+                    after:
+                      - 1
+                  - issue: 4
+                    after:
+                      - api
+                      - 3
+              required:
+                - name
+                - repository
+                - baseBranch
+                - issues
+              properties:
+                name:
+                  type: string
+                  minLength: 1
+                  maxLength: 200
+                  description: A human-readable name for the delivery graph (also its staged-proposal logical key).
+                repository:
+                  type: string
+                  minLength: 3
+                  maxLength: 255
+                  description: The ONE `owner/repo` every issue in the intent belongs to.
+                baseBranch:
+                  type: string
+                  minLength: 1
+                  maxLength: 255
+                  description: The branch every issue's PR lands on.
+                issues:
+                  type: array
+                  minItems: 1
+                  maxItems: 64
+                  description: The issues to deliver — at least one; at most 64.
+                  items:
+                    oneOf:
+                      - type: integer
+                        minimum: 1
+                        description: A bare issue number — an independent root.
+                      - type: object
+                        additionalProperties: false
+                        required:
+                          - issue
+                        properties:
+                          issue:
+                            type: integer
+                            minimum: 1
+                            description: The issue number (the canonical identity).
+                          id:
+                            type: string
+                            minLength: 1
+                            maxLength: 64
+                            description: OPTIONAL unique symbolic alias, starting with a letter.
+                          after:
+                            type: array
+                            maxItems: 32
+                            description: Predecessors — issue NUMBERS or alias STRINGS; ALL their implementation PRs must have merged first.
+                            items:
+                              oneOf:
+                                - type: integer
+                                  minimum: 1
+                                - type: string
+                                  minLength: 1
+                                  maxLength: 64
+              # END generated:mcp-body
+      responses:
+        "200":
+          description: The intent is valid and compiles — the compact plan is returned; nothing is persisted.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeliveryIntentPlan"
+        "400":
+          description: The intent is invalid — stable-coded, path-qualified diagnostics with hints; nothing is persisted.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeliveryIntentRejected"
+  /actions/graph-intent/stage:
+    post:
+      operationId: stageDeliveryIntent
+      x-cli:
+        command: [graph, stage-intent]
+      summary: "Validate + lower an issue-dependency intent and STAGE the compiled graph for operator review (never deploys or dispatches). (epic #1576 / #1581)"
+      description: >-
+        The STAGING door for an issue-dependency INTENT (epic nano-workforce#1576, issue #1581). It runs
+        exactly the same validation and lowering as `planDeliveryIntent`, then hands the lowered graph
+        to the shared compile-and-stage flow (`compileAndStageDeliveryGraph`) the raw
+        `compileDeliveryGraph` and `sequenceIssues` doors use — one compiler, one staging path, one
+        digest. It persists a `staged` proposal ONLY; it returns the `digest`, a navigational cockpit
+        `reviewUrl` and the compact plan, and NOTHING that can trigger a run. Dispatch stays an
+        operator-only cockpit action (ADR 0005 Decision 7 / issue #460).
+
+
+        INPUT — the intent OBJECT (same as `planDeliveryIntent`). SIDE EFFECTS — impure: a valid intent
+        is STAGED as a proposal; nothing is deployed or dispatched. IDEMPOTENCY — content-addressed by
+        the compiled `digest` (an identical intent re-stages the same digest, never a duplicate).
+        VALIDATION — an invalid intent is a `400` with the same diagnostics as `planDeliveryIntent`;
+        nothing is staged. NEXT — hand the `reviewUrl` and `digest` to the operator to approve and
+        dispatch in the cockpit.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              # BEGIN generated:mcp-body source=#/components/schemas/DeliveryIssueIntent (scripts/inline-mcp-bodies.ts — do not hand-edit)
+              description: 'An issue-dependency delivery INTENT (epic nano-workforce#1576) — an explicit DAG of issues in ONE repository. Each `issues[]` entry is a bare positive issue number or `{ issue, id?, after? }`: `id` is an optional unique symbolic alias (starting with a letter); `after` lists the issues (by NUMBER) or aliases (by STRING) whose implementation PRs must ALL have merged before this issue starts. Array order implies no dependency; an entry without `after` is an independent root. Unknown fields, duplicates, unknown/ambiguous references, self-edges and cycles are rejected with stable codes.'
+              type: object
+              additionalProperties: false
+              example:
+                name: Diamond
+                repository: nanobpm/nano-workforce
+                baseBranch: main
+                issues:
+                  - 1
+                  - issue: 2
+                    id: api
+                    after:
+                      - 1
+                  - issue: 3
+                    after:
+                      - 1
+                  - issue: 4
+                    after:
+                      - api
+                      - 3
+              required:
+                - name
+                - repository
+                - baseBranch
+                - issues
+              properties:
+                name:
+                  type: string
+                  minLength: 1
+                  maxLength: 200
+                  description: A human-readable name for the delivery graph (also its staged-proposal logical key).
+                repository:
+                  type: string
+                  minLength: 3
+                  maxLength: 255
+                  description: The ONE `owner/repo` every issue in the intent belongs to.
+                baseBranch:
+                  type: string
+                  minLength: 1
+                  maxLength: 255
+                  description: The branch every issue's PR lands on.
+                issues:
+                  type: array
+                  minItems: 1
+                  maxItems: 64
+                  description: The issues to deliver — at least one; at most 64.
+                  items:
+                    oneOf:
+                      - type: integer
+                        minimum: 1
+                        description: A bare issue number — an independent root.
+                      - type: object
+                        additionalProperties: false
+                        required:
+                          - issue
+                        properties:
+                          issue:
+                            type: integer
+                            minimum: 1
+                            description: The issue number (the canonical identity).
+                          id:
+                            type: string
+                            minLength: 1
+                            maxLength: 64
+                            description: OPTIONAL unique symbolic alias, starting with a letter.
+                          after:
+                            type: array
+                            maxItems: 32
+                            description: Predecessors — issue NUMBERS or alias STRINGS; ALL their implementation PRs must have merged first.
+                            items:
+                              oneOf:
+                                - type: integer
+                                  minimum: 1
+                                - type: string
+                                  minLength: 1
+                                  maxLength: 64
+              # END generated:mcp-body
+      responses:
+        "200":
+          description: The intent compiled and is STAGED for operator review — digest, reviewUrl and plan (no dispatch handle).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeliveryIntentStaged"
+        "400":
+          description: The intent is invalid — stable-coded, path-qualified diagnostics with hints; nothing is staged.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeliveryIntentRejected"
   /actions/compile-delivery-graph:
     post:
       operationId: compileDeliveryGraph
