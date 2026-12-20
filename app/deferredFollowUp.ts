@@ -330,22 +330,39 @@ export function deferredIssueKey(repo: string, number: number): string {
  *  auto-accept retry) keeps the stored state, so it can't resurrect an issue GitHub has closed. With
  *  `asOf` (the {@link deferredRevision} taken before the source snapshot was READ), a stored row written after it is left untouched,
  *  so a stale snapshot can never reopen or overwrite a row a newer sync already wrote. */
+/** The ONE canonical `filed_at` form (issue #1408): a UTC millisecond ISO string, so the SQL
+ *  `filed_at` comparison orders by instant whatever precision/offset the source clock used (GitHub's
+ *  `createdAt` has no milliseconds, the local clock does). An unparseable stamp yields `null`. */
+export function canonicalTimestamp(at: string | undefined | null): string | null {
+  if (!at) return null;
+  const ms = Date.parse(at);
+  return Number.isNaN(ms) ? null : new Date(ms).toISOString();
+}
+
 export function recordDeferredFollowUp(
   db: SyncDb,
   row: { repo: string; number: number; url: string; title: string; sourcePrUrl: string | null; sourceSha7: string | null; filedAt?: string },
   opts: { authoritative?: boolean; asOf?: number } = {},
 ): void {
   const now = new Date().toISOString();
+  const filedAt = canonicalTimestamp(row.filedAt);
+  const authoritativeStamp = Boolean(opts.authoritative && filedAt);
   const src = (col: string) => (opts.authoritative ? `excluded.${col}` : `COALESCE(excluded.${col}, deferred_followups.${col})`);
   db.run(
-    "INSERT INTO deferred_followups (issue_key, repo, issue_number, issue_url, title, source_pr_url, source_sha7, state, filed_at, updated_at, rev) " +
-      `VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ${NEXT_REV}) ON CONFLICT(issue_key) DO UPDATE SET title = excluded.title, ` +
+    "INSERT INTO deferred_followups (issue_key, repo, issue_number, issue_url, title, source_pr_url, source_sha7, state, filed_at, filed_at_authoritative, updated_at, rev) " +
+      `VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ${authoritativeStamp ? "1" : "NULL"}, ?, ${NEXT_REV}) ON CONFLICT(issue_key) DO UPDATE SET title = excluded.title, ` +
       `source_pr_url = ${src("source_pr_url")}, ` +
       `source_sha7 = ${src("source_sha7")}, state = ${opts.authoritative ? "'open'" : "deferred_followups.state"}, ` +
-      "filed_at = CASE WHEN excluded.filed_at < deferred_followups.filed_at THEN excluded.filed_at ELSE deferred_followups.filed_at END, " +
+      // One clock source (issue #1408): GitHub's own createdAt (an authoritative refresh) wins outright
+      // and is marked authoritative; a non-authoritative write never replaces an authoritative stamp
+      // (a host clock behind GitHub can't age it backwards); among provisional stamps the earliest wins.
+      (authoritativeStamp
+        ? "filed_at = excluded.filed_at, filed_at_authoritative = 1, "
+        : "filed_at = CASE WHEN deferred_followups.filed_at_authoritative IS NULL AND excluded.filed_at < deferred_followups.filed_at " +
+          "THEN excluded.filed_at ELSE deferred_followups.filed_at END, ") +
       `updated_at = excluded.updated_at, rev = excluded.rev${opts.asOf !== undefined ? " WHERE deferred_followups.rev <= ?" : ""}`,
     [
-      deferredIssueKey(row.repo, row.number), row.repo, row.number, row.url, row.title, row.sourcePrUrl, row.sourceSha7, row.filedAt || now, now,
+      deferredIssueKey(row.repo, row.number), row.repo, row.number, row.url, row.title, row.sourcePrUrl, row.sourceSha7, filedAt ?? now, now,
       ...(opts.asOf !== undefined ? [opts.asOf] : []),
     ],
   );

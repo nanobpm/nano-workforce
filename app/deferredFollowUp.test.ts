@@ -28,6 +28,12 @@ import { classifyGithubError, GithubReadError } from "./githubTransient.ts";
 
 const HEAD = "68de21cabcdef0123456789abcdef0123456789a";
 
+function migrate(db: DatabaseSync) {
+  for (const f of ["265_deferred_followups.sql", "267_deferred_followups_filed_at_provenance.sql"]) {
+    db.exec(readFileSync(new URL(`../db/migrations/${f}`, import.meta.url), "utf8"));
+  }
+}
+
 function all(db: DatabaseSync) {
   return { all: <T>(sql: string, params: unknown[] = []) => db.prepare(sql).all(...(params as never[])) as T[] };
 }
@@ -186,20 +192,85 @@ test("#1359 token transport goes through githubFetch with site deferred-followup
 
 test("#1359 upsert corrects filed_at to an older GitHub createdAt, never to a newer one", () => {
   const db = new DatabaseSync(":memory:");
-  db.exec(readFileSync(new URL("../db/migrations/265_deferred_followups.sql", import.meta.url), "utf8"));
+  migrate(db);
   const sync = { run: (sql: string, params: unknown[] = []) => db.prepare(sql).run(...(params as never[])) };
   const row = { repo: "o/r", number: 5, url: "u", title: "t", sourcePrUrl: null, sourceSha7: null };
   recordDeferredFollowUp(sync, { ...row, filedAt: "2026-12-10T00:00:00Z" });
   recordDeferredFollowUp(sync, { ...row, filedAt: "2026-01-01T00:00:00Z" });
   const read = () => (db.prepare("SELECT filed_at FROM deferred_followups").get() as { filed_at: string }).filed_at;
-  assert.equal(read(), "2026-01-01T00:00:00Z");
+  assert.equal(read(), "2026-01-01T00:00:00.000Z");
   recordDeferredFollowUp(sync, { ...row, filedAt: "2026-12-15T00:00:00Z" });
-  assert.equal(read(), "2026-01-01T00:00:00Z");
+  assert.equal(read(), "2026-01-01T00:00:00.000Z");
+});
+
+test("#1408 filed_at is normalised to one canonical ISO form, so mixed-precision stamps compare by instant", () => {
+  const db = new DatabaseSync(":memory:");
+  migrate(db);
+  const sync = { run: (sql: string, params: unknown[] = []) => db.prepare(sql).run(...(params as never[])) };
+  const row = { repo: "o/r", number: 5, url: "u", title: "t", sourcePrUrl: null, sourceSha7: null };
+  const read = () => (db.prepare("SELECT filed_at FROM deferred_followups").get() as { filed_at: string }).filed_at;
+  // A local-clock stamp (millisecond precision) then GitHub's createdAt for an EARLIER instant in the
+  // same second-prefix: a raw string compare ('Z' > '.') would keep the later local stamp.
+  recordDeferredFollowUp(sync, { ...row, filedAt: "2026-12-10T00:00:00.500Z" });
+  recordDeferredFollowUp(sync, { ...row, filedAt: "2026-12-10T00:00:00Z" });
+  assert.equal(read(), "2026-12-10T00:00:00.000Z");
+  // A non-UTC offset is normalised to UTC too.
+  recordDeferredFollowUp(sync, { ...row, filedAt: "2026-12-09T20:00:00-05:00" });
+  assert.equal(read(), "2026-12-10T00:00:00.000Z");
+});
+
+test("#1408 an authoritative GitHub createdAt is the one clock: it replaces a locally-stamped filed_at", () => {
+  const db = new DatabaseSync(":memory:");
+  migrate(db);
+  const sync = { run: (sql: string, params: unknown[] = []) => db.prepare(sql).run(...(params as never[])) };
+  const row = { repo: "o/r", number: 5, url: "u", title: "t", sourcePrUrl: null, sourceSha7: null };
+  const read = () => (db.prepare("SELECT filed_at FROM deferred_followups").get() as { filed_at: string }).filed_at;
+  recordDeferredFollowUp(sync, { ...row, filedAt: "2025-01-01T00:00:00Z" }); // a skewed local stamp
+  syncDeferredFollowUps(sync, "o/r", [{ number: 5, url: "u", title: "t", body: "", createdAt: "2026-03-01T00:00:00Z" }]);
+  assert.equal(read(), "2026-03-01T00:00:00.000Z");
+  // A non-authoritative re-record never moves it later; an invalid stamp never lands.
+  recordDeferredFollowUp(sync, { ...row, filedAt: "not a date" });
+  assert.equal(read(), "2026-03-01T00:00:00.000Z");
+});
+
+test("#1408 a non-authoritative retry never replaces an authoritative GitHub filed_at, even with an earlier local clock", () => {
+  const db = new DatabaseSync(":memory:");
+  migrate(db);
+  const sync = { run: (sql: string, params: unknown[] = []) => db.prepare(sql).run(...(params as never[])) };
+  const row = { repo: "o/r", number: 5, url: "u", title: "t", sourcePrUrl: null, sourceSha7: null };
+  const read = () => db.prepare("SELECT filed_at, filed_at_authoritative AS a FROM deferred_followups").get() as { filed_at: string; a: number | null };
+  // Provisional stamps: the earliest wins.
+  recordDeferredFollowUp(sync, { ...row, filedAt: "2026-03-01T00:00:05Z" });
+  recordDeferredFollowUp(sync, { ...row, filedAt: "2026-03-01T00:00:02Z" });
+  assert.deepEqual({ ...read() }, { filed_at: "2026-03-01T00:00:02.000Z", a: null });
+  syncDeferredFollowUps(sync, "o/r", [{ number: 5, url: "u", title: "t", body: "", createdAt: "2026-03-01T00:00:03Z" }]);
+  assert.deepEqual({ ...read() }, { filed_at: "2026-03-01T00:00:03.000Z", a: 1 });
+  // A retry from a host whose clock is behind GitHub (explicit or fallback stamp) keeps GitHub's time.
+  recordDeferredFollowUp(sync, { ...row, filedAt: "2026-02-01T00:00:00Z" });
+  recordDeferredFollowUp(sync, row);
+  assert.deepEqual({ ...read() }, { filed_at: "2026-03-01T00:00:03.000Z", a: 1 });
+});
+
+test("#1408 migration 267 canonicalises legacy filed_at values so they compare and order by instant", () => {
+  const db = new DatabaseSync(":memory:");
+  db.exec(readFileSync(new URL("../db/migrations/265_deferred_followups.sql", import.meta.url), "utf8"));
+  const ins = db.prepare("INSERT INTO deferred_followups (issue_key, repo, issue_number, issue_url, filed_at, updated_at) VALUES (?, 'o/r', ?, 'u', ?, 'x')");
+  ins.run("o/r#5", 5, "2026-12-10T00:00:00Z");
+  ins.run("o/r#6", 6, "2026-12-09T19:00:01-05:00");
+  ins.run("o/r#7", 7, "2026-12-10T00:00:00.250Z");
+  ins.run("o/r#8", 8, "garbage");
+  db.exec(readFileSync(new URL("../db/migrations/267_deferred_followups_filed_at_provenance.sql", import.meta.url), "utf8"));
+  const rows = db.prepare("SELECT issue_number AS n, filed_at FROM deferred_followups ORDER BY n").all() as { n: number; filed_at: string }[];
+  assert.deepEqual(rows.map((r) => r.filed_at), ["2026-12-10T00:00:00.000Z", "2026-12-10T00:00:01.000Z", "2026-12-10T00:00:00.250Z", "garbage"]);
+  const sync = { run: (sql: string, params: unknown[] = []) => db.prepare(sql).run(...(params as never[])) };
+  // The legacy row now compares by instant against an incoming later-in-the-same-second stamp.
+  recordDeferredFollowUp(sync, { repo: "o/r", number: 5, url: "u", title: "t", sourcePrUrl: null, sourceSha7: null, filedAt: "2026-12-10T00:00:00.500Z" });
+  assert.equal((db.prepare("SELECT filed_at FROM deferred_followups WHERE issue_number = 5").get() as { filed_at: string }).filed_at, "2026-12-10T00:00:00.000Z");
 });
 
 test("#1359 an authoritative sync clears a removed backlink; a plain filer never erases attribution", () => {
   const db = new DatabaseSync(":memory:");
-  db.exec(readFileSync(new URL("../db/migrations/265_deferred_followups.sql", import.meta.url), "utf8"));
+  migrate(db);
   const sync = { run: (sql: string, params: unknown[] = []) => db.prepare(sql).run(...(params as never[])) };
   const read = () => db.prepare("SELECT source_pr_url, source_sha7 FROM deferred_followups").get() as { source_pr_url: string | null; source_sha7: string | null };
   const row = { repo: "o/r", number: 5, url: "u", title: "t", sourcePrUrl: "https://github.com/o/r/pull/7", sourceSha7: "68de21c" };
@@ -231,7 +302,7 @@ test("#1359 token transport bounds every request with an abort deadline", async 
 
 test("#1359 issue_key is case-canonical: one open row per issue regardless of repo casing", () => {
   const db = new DatabaseSync(":memory:");
-  db.exec(readFileSync(new URL("../db/migrations/265_deferred_followups.sql", import.meta.url), "utf8"));
+  migrate(db);
   const sync = { run: (sql: string, params: unknown[] = []) => db.prepare(sql).run(...(params as never[])) };
   const row = { number: 5, url: "u", title: "t", sourcePrUrl: null, sourceSha7: null };
   recordDeferredFollowUp(sync, { ...row, repo: "O/R" });
@@ -244,7 +315,7 @@ test("#1359 issue_key is case-canonical: one open row per issue regardless of re
 
 test("#1359 a non-authoritative re-record never reopens a row GitHub sync closed; an authoritative sync does", () => {
   const db = new DatabaseSync(":memory:");
-  db.exec(readFileSync(new URL("../db/migrations/265_deferred_followups.sql", import.meta.url), "utf8"));
+  migrate(db);
   const sync = { run: (sql: string, params: unknown[] = []) => db.prepare(sql).run(...(params as never[])) };
   const state = () => (db.prepare("SELECT state FROM deferred_followups").get() as { state: string }).state;
   const row = { repo: "o/r", number: 5, url: "u", title: "t", sourcePrUrl: null, sourceSha7: null };
@@ -260,7 +331,7 @@ test("#1359 a non-authoritative re-record never reopens a row GitHub sync closed
 
 test("#1359 sync never closes a follow-up recorded AFTER the GitHub list was taken (record-vs-collect race)", () => {
   const db = new DatabaseSync(":memory:");
-  db.exec(readFileSync(new URL("../db/migrations/265_deferred_followups.sql", import.meta.url), "utf8"));
+  migrate(db);
   const sync = { run: (sql: string, params: unknown[] = []) => db.prepare(sql).run(...(params as never[])) };
   const state = (n: number) => (db.prepare("SELECT state FROM deferred_followups WHERE issue_number = ?").get(n) as { state: string }).state;
   const row = { repo: "o/r", url: "u", title: "t", sourcePrUrl: null, sourceSha7: null };
@@ -274,7 +345,7 @@ test("#1359 sync never closes a follow-up recorded AFTER the GitHub list was tak
 
 test("#1359 a stale sync (list read before a newer sync closed the row) never reopens it", () => {
   const db = new DatabaseSync(":memory:");
-  db.exec(readFileSync(new URL("../db/migrations/265_deferred_followups.sql", import.meta.url), "utf8"));
+  migrate(db);
   const sync = { run: (sql: string, params: unknown[] = []) => db.prepare(sql).run(...(params as never[])) };
   const state = () => (db.prepare("SELECT state FROM deferred_followups").get() as { state: string }).state;
   recordDeferredFollowUp(sync, { repo: "o/r", number: 5, url: "u", title: "t", sourcePrUrl: null, sourceSha7: null });
@@ -290,7 +361,7 @@ test("#1359 a stale sync (list read before a newer sync closed the row) never re
 test("#1359 consecutive serialized refreshes in the SAME millisecond still apply the newer snapshot (frozen clock)", (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-20T00:00:00.000Z") });
   const db = new DatabaseSync(":memory:");
-  db.exec(readFileSync(new URL("../db/migrations/265_deferred_followups.sql", import.meta.url), "utf8"));
+  migrate(db);
   const sync = { run: (sql: string, params: unknown[] = []) => db.prepare(sql).run(...(params as never[])) };
   const get = () => db.prepare("SELECT state, title, source_pr_url AS pr FROM deferred_followups").get() as { state: string; title: string; pr: string | null };
   const issue = { number: 5, url: "u", title: "first", body: "", createdAt: "2026-12-10T00:00:00Z" };
@@ -330,7 +401,7 @@ test("#1359 parseDeferredSource still recognises the legacy round-cap follow-up 
 
 test("#1359 MAX(rev) (run on every write) is served by an index, not a full-table scan", () => {
   const db = new DatabaseSync(":memory:");
-  db.exec(readFileSync(new URL("../db/migrations/265_deferred_followups.sql", import.meta.url), "utf8"));
+  migrate(db);
   const plan = db
     .prepare("EXPLAIN QUERY PLAN SELECT COALESCE(MAX(rev), 0) FROM deferred_followups")
     .all()
