@@ -420,3 +420,23 @@ test("releaseIssueClaim: a redelivered release after a durable `released` never 
   assert.deepEqual(io.calls, []);
   assert.deepEqual(io.list, ["nwf"]);
 });
+
+test("claimIssue: a replaced launch's delayed job is fenced while the replacement's key is unbound (PR #1669 review)", async () => {
+  // The replacement row is re-seeded (`process_key` NULL, new launch generation) before its instance exists.
+  const ledger = Object.assign(memLedger(), { currentInstance: async () => null, currentLaunch: async () => "L2" });
+  const io = fakeIo([]);
+  const stale = await claimIssue(io, "o/r", 1, { ref: { ledger, runKey: "f1", instance: "old", launch: "L1" } });
+  assert.deepEqual(stale, { outcome: "unknown", holders: [], claimedByUs: false });
+  // A job without any launch token cannot prove it is current either.
+  assert.equal((await claimIssue(io, "o/r", 1, { ref: { ledger, runKey: "f1", instance: "old" } })).outcome, "unknown");
+  assert.deepEqual(io.calls, []);
+  assert.equal(ledger.owners.get("f1|o/r|1"), undefined);
+  // The replacement (current launch) claims; the old instance's release then leaves it alone.
+  assert.equal((await claimIssue(io, "o/r", 1, { ref: { ledger, runKey: "f1", instance: "new", launch: "L2" } })).outcome, "claimed");
+  assert.equal(ledger.owners.get("f1|o/r|1"), "new");
+  assert.equal(await releaseIssueClaim(io, "o/r", 1, true, { ledger, runKey: "f1", instance: "old" }), true);
+  assert.deepEqual(io.list, ["nwf"]);
+  // Even once bound, an old launch's token is refused.
+  const bound = Object.assign(memLedger(), { currentInstance: async () => "new", currentLaunch: async () => "L2" });
+  assert.equal((await claimIssue(fakeIo([]), "o/r", 2, { ref: { ledger: bound, runKey: "f1", instance: "new", launch: "L1" } })).outcome, "unknown");
+});

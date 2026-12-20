@@ -70,6 +70,10 @@ export function dbClaimLedger(data: DataLayer): ClaimLedger {
       const rows = await data.open().query<{ process_key: string | null }>(`SELECT "process_key" FROM "feature_runs" WHERE "feature_key" = ?`, [runKey]);
       return rows[0]?.process_key ?? null;
     },
+    async currentLaunch(runKey) {
+      const rows = await data.open().query<{ launched_at: string | null }>(`SELECT "launched_at" FROM "feature_runs" WHERE "feature_key" = ?`, [runKey]);
+      return rows[0]?.launched_at ?? null;
+    },
   };
 }
 

@@ -16,6 +16,8 @@ interface In {
   issueClaimedByUs?: unknown;
   /** The run key the durable claim ledger records ownership under. */
   featureKey?: unknown;
+  /** The run's launch generation (seeded by `startFeature`), fencing a replaced launch's delayed job. */
+  launchedAt?: unknown;
 }
 
 export interface ClaimOut extends Record<string, unknown> {
@@ -34,7 +36,8 @@ export async function runClaim(io: ClaimIo, vars: In, ledger?: ClaimLedger, inst
     return { claimOutcome: "unknown", claimHolders: "", issueClaimedByUs: prior, claimTakeover: false };
   }
   const runKey = typeof vars.featureKey === "string" ? vars.featureKey.trim() : "";
-  const ref = ledger && runKey ? { ledger, runKey, instance } : undefined;
+  const launch = typeof vars.launchedAt === "string" && vars.launchedAt.trim() ? vars.launchedAt.trim() : undefined;
+  const ref = ledger && runKey ? { ledger, runKey, instance, launch } : undefined;
   const r = await claimIssue(io, repo, issueNumber, { takeover: vars.claimTakeover === true, claimedByUs: prior, ref });
   // The take-over flag is one-shot: reset it so a later re-check never silently re-takes the issue.
   return { claimOutcome: r.outcome, claimHolders: formatHolders(r.holders), issueClaimedByUs: r.claimedByUs, claimTakeover: false };

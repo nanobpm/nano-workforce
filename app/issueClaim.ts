@@ -171,6 +171,9 @@ export interface ClaimLedger {
   /** The run's CURRENT process instance (`null` when unknown). An acquiring job from any other instance
    *  is stale (a cancelled run's delayed job) and must never take or re-own the claim. */
   currentInstance?(runKey: string): Promise<string | null>;
+  /** The run's CURRENT launch generation (`null` when unknown), persisted BEFORE its instance is created
+   *  and seeded into it. It fences the pre-binding window, where `currentInstance` is still `null`. */
+  currentLaunch?(runKey: string): Promise<string | null>;
 }
 
 /** Where a claim lives in the ledger: both or neither are given. */
@@ -179,6 +182,8 @@ export interface ClaimRef {
   runKey: string;
   /** The acting job's process instance key; recorded on acquisition, checked on release. */
   instance?: string;
+  /** The acting job's launch generation (the run's seeded `launchedAt`); checked on acquisition. */
+  launch?: string;
 }
 
 /** The result of one claim evaluation. */
@@ -228,6 +233,19 @@ export async function claimIssue(
   return await withClaimLock(repo, issueNumber, () => claimIssueUnlocked(io, repo, issueNumber, opts));
 }
 
+/** Whether `ref`'s job belongs to a cancelled/replaced launch. The launch generation is persisted before
+ *  the replacement instance exists, so it also fences the window where the run's `process_key` is still
+ *  unbound (PR #1669 review): there, a job without the current launch token is never trusted. */
+async function isStaleAcquirer(ref: ClaimRef): Promise<boolean> {
+  const launch = ref.ledger.currentLaunch ? await ref.ledger.currentLaunch(ref.runKey) : null;
+  if (launch !== null && ref.launch !== undefined && ref.launch !== launch) return true;
+  if (!ref.instance || !ref.ledger.currentInstance) return false;
+  const current = await ref.ledger.currentInstance(ref.runKey);
+  if (current !== null) return current !== ref.instance;
+  // Pre-binding: only a job proven to carry the current launch generation may acquire.
+  return launch !== null && ref.launch !== launch;
+}
+
 async function claimIssueUnlocked(
   io: ClaimIo,
   repo: string,
@@ -238,10 +256,7 @@ async function claimIssueUnlocked(
   // A delayed job from a cancelled/replaced instance must never assign or re-own the row (PR #1669
   // review): validated under the claim lock, before any read or write. A replacement whose instance IS
   // the current one takes ownership normally.
-  if (ref?.instance && ref.ledger.currentInstance) {
-    const current = await ref.ledger.currentInstance(ref.runKey);
-    if (current !== null && current !== ref.instance) return { outcome: "unknown", holders: [], claimedByUs: false };
-  }
+  if (ref && (await isStaleAcquirer(ref))) return { outcome: "unknown", holders: [], claimedByUs: false };
   const ledgerState = ref ? await ref.ledger.state(ref.runKey, repo, issueNumber) : null;
   // With a ledger row, the ledger is authoritative (PR #1669 review): a durable `released`/`retained` row
   // must never be re-owned through the process's sticky `claimedByUs` — a later assignment of our login

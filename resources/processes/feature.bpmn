@@ -106,6 +106,7 @@
           <nano:extend name="claimTakeover" type="boolean" optional="true" />
           <nano:extend name="issueClaimedByUs" type="boolean" optional="true" />
           <nano:extend name="featureKey" type="string" optional="true" />
+          <nano:extend name="launchedAt" type="string" optional="true" />
         </nano:shape>
         <nano:shape id="IssueClaimOut" name="Issue claim — output">
           <nano:extend name="claimOutcome" type="string" />

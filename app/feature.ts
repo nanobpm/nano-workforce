@@ -1168,6 +1168,9 @@ async function startFeatureSerialized(
     // (plan-fanout) deliberately DO NOT set this — their `issue` is the shared parent epic, which
     // must never be claimed per-slice.
     claimIssue: true,
+    // The launch generation persisted on the row (`launched_at`) BEFORE this instance exists: the claim
+    // worker fences a replaced launch's delayed job with it while `process_key` is unbound (PR #1669).
+    launchedAt: ts,
     // Seed the agent-result variables so the escalation loop + record worker can reference them
     // before the first `senior:feature` job completes (the harness merges the real values in).
     answer: null,
