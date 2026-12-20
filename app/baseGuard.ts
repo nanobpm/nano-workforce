@@ -101,6 +101,9 @@ export interface DeadEndDeps {
   retarget: (repo: string, number: number, base: string) => Promise<"updated" | null>;
   /** GitHub's ancestry verdict for `compare/<base>...<head>` (with its merge base); `null` when unknown. */
   compare: (repo: string, base: string, head: string) => Promise<{ status: string; mergeBase?: string } | null>;
+  /** The PR's LIVE base, re-read under the dependency lock right before recovery advances; `null`
+   * when unreadable (fails closed). Optional for injected test deps (then the guard read is used). */
+  readBase?: (repo: string, number: number) => Promise<string | null>;
 }
 
 /** How many replay dispatches an unconfirmed replay gets before it escalates. */

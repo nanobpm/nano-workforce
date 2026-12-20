@@ -57,6 +57,7 @@ import {
   fetchDraftHold,
   fetchIsDraft,
   fetchLatestCopilotReview,
+  fetchPrBase,
   fetchPrHead,
   fetchPrState,
   fetchReviewThreads,
@@ -856,11 +857,28 @@ export function makeHandler(deps: {
       const deadEndDeps: DeadEndDeps = deps.deadEnd ?? {
         retarget: (r, n, b) => updatePrBase(r, n, b, token, lockIoMs),
         compare: (r, b, h) => boundedRead((signal) => compareCommits(r, b, h, token, { signal }), lockIoMs),
+        readBase: (r, n) => boundedRead(() => fetchPrBase(r, n, token), lockIoMs),
       };
+      // Re-read the LIVE base inside the lock: an operator may have re-stacked the PR onto another
+      // parent while this job waited for the lock / the hold check. Fail closed on an unreadable base.
+      const liveBase = deadEndDeps.readBase ? await deadEndDeps.readBase(repo, prNumber).catch(() => null) : base;
+      if (!liveBase) return { mergeStatus: "retry" };
       const next = await advanceDeadEnd(
-        { repo, prNumber, oldBase: open.oldBase, cutoff: open.cutoff, defaultBranch, prBase: base, head: verifiedHead ?? null, dispatches: open.dispatches },
+        { repo, prNumber, oldBase: open.oldBase, cutoff: open.cutoff, defaultBranch, prBase: liveBase, head: verifiedHead ?? null, dispatches: open.dispatches },
         deadEndDeps,
       );
+      // advanceDeadEnd awaited GitHub (retarget, ancestry): a hold placed meanwhile must still stop
+      // the force-pushing replay handoff / re-arm.
+      const holdAfter = await lateHold();
+      if (holdAfter !== null) {
+        await audit.insert({ pr_key: prKey, outcome: "blocked", method: "operator-hold", detail: holdAfter, at: now });
+        return {
+          mergeStatus: "blocked",
+          status: "blocked",
+          mergeBlockMethod: "operator-hold",
+          question: `Merge refused: ${holdAfter}. Dead-end recovery of base '${open.oldBase}' was stopped before any replay. Release the hold and reply to retry, or cancel the run.`,
+        };
+      }
       if (next.kind === "failed") {
         return await blockedDeadEnd(`dead-end base '${open.oldBase}' could not be fixed automatically`, next.question);
       }
