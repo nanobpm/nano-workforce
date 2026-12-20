@@ -1781,6 +1781,27 @@ components:
         comparisons: { type: array, items: { $ref: "#/components/schemas/ComputeGuidanceComparison" } }
         caveat: { type: string }
         collection: { $ref: "#/components/schemas/ComputeCollection" }
+    ComputeEvaluation:
+      type: object
+      description: Guidance cohort evaluation (issue 1563). Arms are baseline (guidance disabled), control and advisory, grouped by assignment. Unknown is null, never zero; comparisons with baseline are observational (causal is always false).
+      required: [version, since, window, minSample, population, arms, comparisons, segments, model, caveat, collection]
+      properties:
+        version: { type: integer }
+        since: { type: string }
+        window:
+          type: object
+          required: [from, to]
+          properties:
+            from: { type: string }
+            to: { type: string }
+        minSample: { type: integer }
+        population: { type: object, additionalProperties: true }
+        arms: { type: array, items: { type: object, additionalProperties: true } }
+        comparisons: { type: array, items: { type: object, additionalProperties: true } }
+        segments: { type: array, items: { type: object, additionalProperties: true } }
+        model: { type: object, additionalProperties: true }
+        caveat: { type: string }
+        collection: { $ref: "#/components/schemas/ComputeCollection" }
     GithubAgentCallBatch:
       type: object
       description: A batch of agent GitHub-call records from the supervisor's gh broker (issue 1345, wire contract githubUsage.agentCalls in app/contracts.ts). Records are validated one by one — a bad record is rejected without breaking the batch, so `records` items are loosely typed here.
@@ -7935,6 +7956,54 @@ paths:
                 $ref: "#/components/schemas/ComputeGuidance"
         "400":
           description: Missing or malformed repo.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "401":
+          description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+  /compute/evaluation:
+    get:
+      operationId: getComputeEvaluation
+      x-cli:
+        command: [compute, evaluation]
+        audience: operator
+      # x-mcp exclusion (issue 1563): an operator report (d8ctl); agents do not evaluate their own guidance.
+      x-mcp:
+        exclude: true
+      summary: Guidance cohort evaluation (issue 1563) — baseline, control and advisory delivery-graph runs launched in an explicit window, grouped by assignment with actual exposure and guidance version, segmented by repo, stage and model where sampled. Reports CPU per successful delivery over all attempts, outcomes (failed and unfinished visible), elapsed time, AI credits when recorded, verification failures, remediation rounds, escalation and merge rates, with sample sizes, coverage and insufficient-data flags. Baseline comparisons are observational and make no causal claim. Read-only.
+      security:
+        - hookSecret: []
+        - {}
+      parameters:
+        - name: since
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: ["24h", "7d", "30d", "90d"]
+          description: "The launch window (default 30d)."
+        - name: minSample
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 10000
+          description: "Minimum runs per arm or segment before a figure is compared (default 10)."
+      responses:
+        "200":
+          description: The cohort evaluation report.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ComputeEvaluation"
+        "400":
+          description: Unknown window or invalid minSample.
           content:
             application/json:
               schema:

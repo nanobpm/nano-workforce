@@ -126,6 +126,8 @@ export function decideActivationGuidance(input: { runKey: string; repo: string |
 export interface GuidanceExposure extends ActivationGuidanceDecision {
   nodeId: string;
   repo: string | null;
+  /** The compiled BPMN element (`n0`) whose job type is `<type>@<element>_task`; absent when unknown. */
+  element?: string;
 }
 
 /** Record the launched instance's exposures — one row per (process instance, agent node). A same-key
@@ -135,13 +137,26 @@ export function recordGuidanceExposures(db: SqliteDb, runKey: string, processIns
   const at = new Date(nowMs).toISOString();
   for (const e of exposures) {
     db.run(
-      `INSERT INTO compute_guidance_exposures (run_key, process_instance_key, node_id, repo, cohort, guidance_version, seeded, reason, recorded_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT (process_instance_key, node_id) DO UPDATE SET repo = excluded.repo, cohort = excluded.cohort,
+      `INSERT INTO compute_guidance_exposures (run_key, process_instance_key, node_id, element_id, repo, cohort, guidance_version, seeded, reason, recorded_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (process_instance_key, node_id) DO UPDATE SET element_id = excluded.element_id, repo = excluded.repo, cohort = excluded.cohort,
          guidance_version = excluded.guidance_version, seeded = excluded.seeded, reason = excluded.reason, recorded_at = excluded.recorded_at`,
-      [runKey, processInstanceKey, e.nodeId, e.repo, e.cohort, e.version, e.seeded ? 1 : 0, e.reason, at],
+      [runKey, processInstanceKey, e.nodeId, e.element ?? null, e.repo, e.cohort, e.version, e.seeded ? 1 : 0, e.reason, at],
     );
   }
+}
+
+/** Record a run's guidance ASSIGNMENT evidence (PR #1685 review), written before launch and
+ * independently of launch success and exposure recording. `guidanceEnabled = false` is the only
+ * evidence that lets a run with no exposure rows count as baseline in the evaluation report. A
+ * same-key relaunch whose flag DIFFERS from the recorded one marks the run mixed (`guidance_enabled = 2`)
+ * permanently, so attempts spanning enabled and disabled dispatches are never classified as one arm. */
+export function recordGuidanceAssignment(db: SqliteDb, runKey: string, guidanceEnabled: boolean, nowMs: number): void {
+  db.run(
+    `INSERT INTO compute_guidance_assignments (run_key, guidance_enabled, recorded_at) VALUES (?, ?, ?)
+     ON CONFLICT (run_key) DO UPDATE SET guidance_enabled = CASE WHEN compute_guidance_assignments.guidance_enabled = excluded.guidance_enabled THEN excluded.guidance_enabled ELSE 2 END, recorded_at = excluded.recorded_at`,
+    [runKey, guidanceEnabled ? 1 : 0, new Date(nowMs).toISOString()],
+  );
 }
 
 /** The dispatcher's per-node guidance source: null when disabled (activation unchanged, nothing

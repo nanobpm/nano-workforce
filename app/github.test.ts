@@ -3,7 +3,8 @@
 // the merge-exclusion graph. Force the token transport and stub `globalThis.fetch`.
 import { test } from "node:test";
 import { assert, assertEquals, assertRejects, assertStringIncludes } from "#test-assert";
-import { BaseBranchMustExistError, cancelPendingAutoMerge, nativeMergeArmed, fetchDraftHold, fetchIsDraft, outstandingRequiredChecks, checkConclusions, fetchDefaultBranch, HARD_FAILURE_CONCLUSIONS, resetDefaultBranchCache, checkGateConclusions, hasCopilotWorkStarted, classifyBlockedCause, copilotWorkStartedSince, classifyMergeability, classifyPrLiveness, coalesceTitle, compareCommits, createPullRequest, ensureBaseBranch, ensurePromotionPr, failingCheckNames, fetchBranchHead, fetchIssueLabels, fetchIssueTitle, fetchPrFiles, fetchPrHead, fetchPrReviews, readGithubJson, isNotAPullRequestError, listOpenIssues, logExcerpt, annotationExcerpt, fetchMergeGroupFailures, fetchTrialMergeAlone, isMergeGroupFailureConclusion, restMergeView, listPrsForHead, markPullRequestReady, THREAD_PROBE_FAILED, updateBranchRef, type GhReview, type Mergeability, type PrState } from "./github.ts";
+import { BaseBranchMustExistError, cancelPendingAutoMerge, nativeMergeArmed, fetchDraftHold, fetchIsDraft, outstandingRequiredChecks, checkConclusions, fetchDefaultBranch, HARD_FAILURE_CONCLUSIONS, resetDefaultBranchCache, checkGateConclusions, hasCopilotWorkStarted, classifyBlockedCause, copilotWorkStartedSince, classifyMergeability, classifyPrLiveness, coalesceTitle, compareCommits, createPullRequest, ensureBaseBranch, ensurePromotionPr, failingCheckNames, fetchBranchHead, fetchIssueLabels, fetchIssueTitle, fetchPrFiles, fetchPrHead, fetchPrReviews, readGithubJson, isNotAPullRequestError, listOpenIssues, logExcerpt, annotationExcerpt, fetchMergeGroupFailures, fetchTrialMergeAlone, isMergeGroupFailureConclusion, restMergeView, listPrsForHead, markPullRequestReady, resolveReviewThread, THREAD_PROBE_FAILED, updateBranchRef, type GhReview, type Mergeability, type PrState } from "./github.ts";
+import { classifyGithubError } from "./githubTransient.ts";
 import { DEFAULT_MERGE_PROTOCOL, type MergeProtocol, type RequiredCheck } from "./mergeProtocol.ts";
 
 // A fake `fetch` that serves `pages` of file batches; each page N (1-based) returns `pages[N-1]`
@@ -2458,4 +2459,35 @@ test("fetchMergeGroupFailures keeps every fetched failure annotation for attribu
   }) as typeof fetch;
   const got = await withTokenFetch(impl, () => fetchMergeGroupFailures("o/r", 5, "2026-01-01T00:00:00Z", "t"));
   assertStringIncludes(got?.failures[0]?.excerpt ?? "", "app/mine.ts:3");
+});
+
+// ── resolveReviewThread: transient vs definitive failures (issue #1661, PR #1709 review) ─────────
+
+test("resolveReviewThread: an HTTP-200 GraphQL RATE_LIMITED payload rethrows as transient (caller re-polls)", async () => {
+  let calls = 0;
+  const rateLimited = (() => {
+    calls++;
+    return Promise.resolve(
+      new Response(JSON.stringify({ errors: [{ type: "RATE_LIMITED", message: "API rate limit exceeded" }] }), { status: 200 }),
+    );
+  }) as typeof fetch;
+  const err = await assertRejects(() => withTokenFetch(rateLimited, () => resolveReviewThread("o/r", 7, "T_1", "tok")));
+  assert(classifyGithubError(err).transient, "RATE_LIMITED must classify as transient");
+  assertEquals(calls, 1, "no in-process mutation retry: the caller re-validates before any retry");
+});
+
+test("resolveReviewThread: a 5xx is rethrown after ONE attempt (no mutation retry that skips the guards)", async () => {
+  let calls = 0;
+  const failing = (() => {
+    calls++;
+    return Promise.resolve(new Response("boom", { status: 502 }));
+  }) as typeof fetch;
+  await assertRejects(() => withTokenFetch(failing, () => resolveReviewThread("o/r", 7, "T_1", "tok")));
+  assertEquals(calls, 1);
+});
+
+test("resolveReviewThread: a non-rate-limit GraphQL error is a definitive false", async () => {
+  const errored = (() =>
+    Promise.resolve(new Response(JSON.stringify({ errors: [{ type: "FORBIDDEN", message: "nope" }] }), { status: 200 }))) as typeof fetch;
+  assertEquals(await withTokenFetch(errored, () => resolveReviewThread("o/r", 7, "T_1", "tok")), false);
 });
