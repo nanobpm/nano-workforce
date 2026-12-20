@@ -1555,6 +1555,40 @@ test("pr.merge #1239: a transient post failure is retried and enqueues with exac
   });
 });
 
+test("pr.merge #1743: draft re-reads exhausted during an enqueue retry block as a read failure, not retry", async () => {
+  let posted = 0;
+  const routes = (url: string, init: RequestInit | undefined) => {
+    if (/\/issues\/\d+\/comments$/.test(url) && (init?.method ?? "GET").toUpperCase() === "POST") {
+      posted++;
+      return new Response("upstream", { status: 502, statusText: "Bad Gateway" });
+    }
+    return mergifyRoutes(url);
+  };
+  await withGithub(routes, async (calls) => {
+    const { app } = fakeApp();
+    const h = makeHandler({
+      readReview: async () => ({ body: "lgtm", commitId: "abcdef1234567" }),
+      readHeadSha: async () => "abcdef1234567",
+      readComments: async () => [],
+      readDraftHold: async () => false,
+      readIsDraft: async () => {
+        if (posted > 0) throw new Error("HTTP 502 draft read");
+        return false;
+      },
+      draftReadRetry: { sleep: async () => {}, maxAttempts: 2 },
+      enqueueConfirm: { timeoutMs: 30, pollMs: 5 },
+      enqueueRetry: { sleep: async () => {} },
+    });
+    const out = (await h(job7(), app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "blocked", JSON.stringify(out));
+    const q = String(out.question);
+    assertEquals(q.includes("read failure"), true, q);
+    assertEquals(q.includes("HTTP 502 draft read"), true, q);
+    assertEquals(q.includes("operator hold:"), false, q);
+    assertEquals(calls.filter(isPost).length, 1);
+  });
+});
+
 test("pr.merge #1239: a permanent post failure blocks with the reason in the detail and escalation", async () => {
   const routes = (url: string, init: RequestInit | undefined) => {
     if (/\/issues\/\d+\/comments$/.test(url) && (init?.method ?? "GET").toUpperCase() === "POST") {
@@ -1667,7 +1701,7 @@ function holdHandler(draftHold: boolean | null) {
 function holdRoutes(draft: boolean) {
   return (url: string): Response | null => {
     if (/\/pulls\/\d+\/merge$/.test(url)) return new Response(JSON.stringify({ merged: true }));
-    if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, draft: false, state: "open", draft, mergeable_state: "clean" }));
+    if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, state: "open", draft, mergeable_state: "clean" }));
     return null;
   };
 }

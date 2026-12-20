@@ -1100,8 +1100,15 @@ export function makeHandler(deps: {
                   detail: `not retried: ${postOutcome.reason} ${reviewHeadToken(verifiedHead ?? "")}`,
                 })
                 .catch(() => undefined);
-              outcome = "retry";
-              detail = `${postOutcome.reason}; re-verifying before enqueue`;
+              if (postOutcome.reason.startsWith(READ_FAILURE_PREFIX)) {
+                // An exhausted draft re-read (issue #1743) is a GitHub read failure the bounded retry
+                // already gave up on: escalate it with its cause instead of looping as retryable.
+                outcome = "blocked";
+                detail = holdDetail(postOutcome.reason);
+              } else {
+                outcome = "retry";
+                detail = `${postOutcome.reason}; re-verifying before enqueue`;
+              }
             } else if (!ok) {
               const failReason = postOutcome.ok ? "unknown" : postOutcome.reason;
               // Correct the write-ahead row: the command was never posted, so it must neither audit as
