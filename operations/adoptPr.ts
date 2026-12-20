@@ -7,7 +7,8 @@
 // the Unmanaged PRs page's Adopt row action posts here, and the page runtime cannot attach the header.
 
 import { withProcessInstanceKey } from "../app/apiShape.ts";
-import { adoptUnmanagedPr, parsePr } from "../app/service.ts";
+import { parsePr } from "../app/prParse.ts";
+import { adoptUnmanagedPr } from "../app/unmanagedPrPass.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
 
 export default defineOperation("adoptPr", async ({ body }, app) => {

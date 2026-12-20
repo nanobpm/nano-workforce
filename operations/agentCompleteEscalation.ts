@@ -11,7 +11,7 @@
 // required); this delegate narrows the validated shape and applies the shared-secret guard.
 
 import { completeEscalationAsAgent } from "../app/agentCompletion.ts";
-import { unprojectedEscalationInstance } from "../app/service.ts";
+import { unprojectedEscalationInstance } from "../app/escalationPasses.ts";
 import { envVar } from "../app/version.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
 

@@ -5,7 +5,7 @@
 
 import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
-import { orderReviewWaits } from "./service.ts";
+import { orderReviewWaits } from "./reviewStage.ts";
 import { type GithubQuota, reviewPassAllowed } from "./githubTransient.ts";
 
 test("#1390 poller: the review pass visits the oldest park (nearest its timeout) first", () => {

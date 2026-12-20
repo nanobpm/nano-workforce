@@ -12,7 +12,7 @@
 
 import { redactProbeTargetForDisplay } from "./deliveryGraphCompiler.ts";
 import { handleOfIssueStateCommand } from "./featureReadiness.ts";
-import type { AdoptionReport, AdoptionSnapshot } from "./service.ts";
+import type { AdoptionReport, AdoptionSnapshot } from "./prSubmit.ts";
 
 /** The effective settings of a started run, as seeded on its engine instance. */
 export interface EffectiveSettings {

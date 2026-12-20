@@ -20,7 +20,10 @@ import {
 } from "../../app/deliveryConnector.ts";
 import { deliveryGraphRuns } from "../../app/deliveryGraphRun.ts";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
-import { isPrSettled, MAX_ROUNDS, type ParsedPr, parsePr, submitPr } from "../../app/service.ts";
+import { type ParsedPr, parsePr } from "../../app/prParse.ts";
+import { isPrSettled } from "../../app/prProjection.ts";
+import { submitPr } from "../../app/prSubmit.ts";
+import { MAX_ROUNDS } from "../../app/serviceConfig.ts";
 
 // Typed off the compiled `connector` subProcess ioMapping (a RUNTIME-generated definition, so there is
 // no static data-envelope to derive from): `target`/`dedupeKey`/`payload` are seeded from the node's

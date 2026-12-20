@@ -6,7 +6,8 @@
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import { withTrackingViews } from "../test/trackingViews.ts";
-import { engineStagePlan, pollIncidentsImpl } from "./service.ts";
+import { pollIncidentsImpl } from "./activationPasses.ts";
+import { engineStagePlan } from "./deliveryPasses.ts";
 
 const REPO = "owner/repo";
 const NUMBER = 226;

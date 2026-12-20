@@ -5,8 +5,8 @@
 // dependency still pending keeps the human escalation (`escalate`).
 import type { AppJobHandler } from "@nanobpm/urban";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
+import { fireDepsTimeout, restoreDepsWaitAfterTimeout } from "../../app/overlapOrdering.ts";
 import { requireVariables } from "../../app/requiredVariables.ts";
-import { fireDepsTimeout, restoreDepsWaitAfterTimeout } from "../../app/service.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
 // Input typed off the model data envelope (`DepsTimeoutIn` in merge-loop.bpmn) — ADR 0040.
