@@ -6,7 +6,7 @@ import type { AgentHistoryRecord, SqliteDb } from "@nanobpm/urban";
 import { assertEquals } from "#test-assert";
 import { applyMigrationSet, readMigrationSetFromDisk } from "../test/migrations.ts";
 import { canonicalProducedAt, writeRunRecords } from "./computeCollect.ts";
-import { computeAuthorized, computeBreakdown, computeCollection, computeRows, computeSummary, metricsOf, parseComputeDimension, parseComputeFilters, parseComputeRange, percentile } from "./computeUsage.ts";
+import { computeAuthorized, computeBreakdown, computeCollection, computeRows, computeSummary, median, metricsOf, parseComputeDimension, parseComputeFilters, parseComputeRange, percentile } from "./computeUsage.ts";
 
 function freshDb(): SqliteDb {
   const raw = new DatabaseSync(":memory:");
@@ -370,4 +370,10 @@ test("attribution: a job seen leased by a different worker charges none of its c
   insert(db, { key: "b", at: iso(3000), jobKey: "J1", activation: "L2" });
   const s = computeBreakdown(db, { since: "24h", nowMs: NOW, by: "worker" });
   assertEquals(s.groups.map((g) => [g.key, g.commands]), [["unknown", 2]]);
+});
+
+test("median is the midpoint for even samples (not the lower middle), null when empty", () => {
+  assertEquals(median([1, 1, 1, 119, 119, 119]), 60);
+  assertEquals(median([3, 1, 2]), 2);
+  assertEquals(median([]), null);
 });
