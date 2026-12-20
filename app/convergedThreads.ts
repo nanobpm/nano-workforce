@@ -97,9 +97,11 @@ const HARD_BREAK = /(?: {2,}|\\)$/;
 
 /** A first-person report of a completed remediation ("I fixed", "we've addressed", "it was fixed").
  * A negated / non-remediation object ("I fixed neither issue", "I changed my mind", "fixed nothing")
- * reports no fix, so it is rejected (issue #1749). */
+ * reports no fix, so it is rejected (issue #1749). A passive report needs a completed-remediation
+ * tense and verb ("it was fixed", "it has been addressed"): present passives and behaviour verbs
+ * ("it is updated by the caller", "it was updated on every request") describe existing behaviour. */
 const COMPLETED_FIX_PATTERN =
-  /^(?:(?:i|we)(?:'ve| have)?|(?:it|this|that) (?:was|has been|is now|is))\s+(?:now\s+|already\s+)?(?:fixed|addressed|corrected|changed|updated|patched|resolved)\b(?![-\w])(?!\s+(?:neither|nothing|none|no|not|never|(?:my|our) (?:mind|minds|view|position))\b)/i;
+  /^(?:(?:i|we)(?:'ve| have)?\s+(?:now\s+|already\s+)?(?:fixed|addressed|corrected|changed|updated|patched|resolved)|(?:it|this|that) (?:was|has been|is now)\s+(?:now\s+|already\s+)?(?:fixed|addressed|corrected|patched|resolved)|(?:it|this|that) is (?:fixed|addressed|corrected|patched|resolved) now)\b(?![-\w])(?!\s+(?:neither|nothing|none|no|not|never|(?:my|our) (?:mind|minds|view|position))\b)/i;
 
 /** True when `t` is an unresolved thread whose finding the loop already dispositioned (see above). Pure. */
 export function hasRecordedDisposition(t: ReviewThread): boolean {

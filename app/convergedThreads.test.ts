@@ -321,3 +321,18 @@ test("#1749 round 14: list/heading-formatted refusals and refusals followed by a
     assert.equal(hasRecordedDisposition(t("T", ["finding", close(reply)])), true, reply);
   }
 });
+
+test("#1749 round 16: a because-clause describing existing behaviour is a refusal and never auto-resolves", () => {
+  const close = (r: string) => `${r}\n\n<!-- nano-disposition: closed -->\n<!-- nano-agent -->`;
+  for (const reply of [
+    "Not changing this because it is updated by the caller on every request.",
+    "Not changing this because it is fixed by design.",
+    "Working as intended because it was updated on every request.",
+    "Working as intended because this is changed by the caller.",
+  ]) {
+    assert.equal(hasRecordedDisposition(t("T", ["finding", close(reply)])), false, reply);
+  }
+  for (const reply of ["Not changing this because it was already fixed upstream.", "Working as intended because it has been addressed in abc123."]) {
+    assert.equal(hasRecordedDisposition(t("T", ["finding", close(reply)])), true, reply);
+  }
+});
