@@ -224,6 +224,8 @@ const WRAPPERS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
   ["time", new Set(["-f", "--format", "-o", "--output"])],
   ["nice", new Set(["-n", "--adjustment"])],
   ["nohup", new Set<string>()],
+  ["ionice", new Set(["-c", "--class", "-n", "--classdata"])],
+  ["taskset", new Set<string>()],
   ["command", new Set<string>()],
   ["exec", new Set(["-a"])],
   ["stdbuf", new Set(["-i", "--input", "-o", "--output", "-e", "--error"])],
@@ -266,11 +268,35 @@ const TRIVIAL = new Set([
   "pwd",
   "ls",
   "mkdir",
+  // Exit-status plumbing and shell state: no workload of their own (`npm test; exit $?`,
+  // `exit ${PIPESTATUS[0]}`, `ulimit -n 4096 && cargo test`, `[[ -d x ]] && npm test`).
+  "exit",
+  "return",
+  "ulimit",
+  "unset",
+  "wait",
+  "[[",
+  "shopt",
+  // Passive output filters: they reformat a stream, never run a workload.
+  "nl",
+  "ts",
+  "fold",
+  "strip-ansi",
+  "ansi2txt",
 ]);
 
 function basename(word: string): string {
   const i = word.lastIndexOf("/");
   return i >= 0 ? word.slice(i + 1) : word;
+}
+
+/** True when a wrapper's OWN option prefix (never the wrapped command's argv) selects pid mode. */
+function pidMode(args: string[], valueOpts: ReadonlySet<string>): boolean {
+  for (let i = 0; i < args.length && args[i].startsWith("-") && args[i] !== "--"; i++) {
+    if (["-p", "--pid", "-P", "--pgid", "-u", "--uid", "-a", "--all-tasks"].includes(args[i]) || /^-[a-z]*p/.test(args[i])) return true;
+    if (valueOpts.has(args[i])) i++;
+  }
+  return false;
 }
 
 /** Strip env-assignment prefixes, redirections and wrappers; returns remaining argv. */
@@ -284,6 +310,8 @@ function normalize(seg: string[]): string[] {
     const head = basename(argv[0]);
     const valueOpts = WRAPPERS.get(head);
     if (valueOpts === undefined) break;
+    // `ionice -p PID` / `taskset -p MASK PID` act on an existing process: there is no wrapped command.
+    if ((head === "ionice" || head === "taskset") && pidMode(argv.slice(1), valueOpts)) break;
     let j = 1;
     // skip this wrapper's own options (and a timeout duration)
     while (j < argv.length && (argv[j].startsWith("-") || ENV_ASSIGN.test(argv[j]))) {
@@ -295,6 +323,7 @@ function normalize(seg: string[]): string[] {
       j++;
     }
     if (head === "timeout" && j < argv.length && /^\d/.test(argv[j])) j++;
+    if (head === "taskset" && j < argv.length) j++; // the CPU mask/list operand
     argv = argv.slice(j);
   }
   return argv;
