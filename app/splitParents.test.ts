@@ -2,7 +2,7 @@
 // no follow-ups, surface a remainder lost to a not-planned follow-up.
 import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
-import { decideSplitParent, type IssueClosure, isSplitRunCurrent, listMergedSplitRuns, pollSplitParents, SPLIT_PARENT_RECHECK_MS, type SplitParentRun } from "./splitParents.ts";
+import { decideSplitParent, type IssueClosure, isSplitRunCurrent, listMergedSplitRuns, pollSplitParents, SPLIT_PARENT_MAX_PER_PASS, SPLIT_PARENT_RECHECK_MS, type SplitParentRun } from "./splitParents.ts";
 import { defaultPrMergedAt } from "./followUpGithub.ts";
 
 const run = (followUps: string[]): SplitParentRun => ({ feature_key: "o/r#969", repo: "o/r", issue_number: 969, pr_key: "o/r#1442", followUps });
@@ -55,6 +55,7 @@ test("pollSplitParents closes, raises once (durable dedupe), and throttles", asy
     listRuns: async () => runs,
     issueClosure: async (_r: string, n: number) => states[n] ?? null,
     reopenedAt: async () => 0,
+    liveOwner: async () => false,
     prMergedAt: async () => 1,
     stillCurrent: () => true,
     closeIssue: async (_r: string, n: number) => {
@@ -114,6 +115,7 @@ test("pollSplitParents re-arms an escalation whose SLA expired unanswered, but n
     listRuns: async () => runs,
     issueClosure: async () => open,
     reopenedAt: async () => 0,
+    liveOwner: async () => false,
     prMergedAt: async () => 1,
     stillCurrent: () => true,
     closeIssue: async () => {},
@@ -148,6 +150,7 @@ const settleDeps = (over: Record<string, unknown>) => {
       listRuns: async () => [run(["o/r#1441"])],
       issueClosure: async (_r: string, n: number): Promise<IssueClosure> => (n === 969 ? open : done),
       reopenedAt: async (): Promise<number | null> => 0,
+      liveOwner: async (): Promise<boolean | null> => false,
       prMergedAt: async (): Promise<number | null> => 1_000,
       stillCurrent: () => true,
       closeIssue: async (_r: string, n: number) => void closed.push(n),
@@ -242,6 +245,7 @@ test("pollSplitParents waits while an unharvested prior PR is merged, proceeds w
       listRuns: async () => [{ feature_key: "o/r#1", repo: "o/r", issue_number: 1, pr_key: "o/r#20", followUps: ["o/r#11"], pendingPriorPrs: ["o/r#10"] }],
       issueClosure: async (_repo, n) => (n === 1 ? { state: "open" } : { state: "closed", reason: "completed" }),
       reopenedAt: async () => 0,
+      liveOwner: async () => false,
       prMergedAt: async (k) => (k === "o/r#10" ? priorMerged : 5),
       stillCurrent: () => true,
       closeIssue: async () => {
@@ -286,6 +290,7 @@ test("#1765 review: an unreadable prior PR blocks settlement (never read as unme
     listRuns: async () => [{ feature_key: "o/r#1", repo: "o/r", issue_number: 1, pr_key: "o/r#20", followUps: ["o/r#11"], pendingPriorPrs: ["o/r#10"] }],
     issueClosure: async (_repo, n) => (n === 1 ? { state: "open" } : { state: "closed", reason: "completed" }),
     reopenedAt: async () => 0,
+    liveOwner: async () => false,
     prMergedAt: async (k) => {
       if (k === "o/r#10") throw new Error("unreadable");
       return 5;
@@ -321,4 +326,56 @@ test("#1765 review: case-variant incarnations of one issue never settle (list + 
   raw.exec("INSERT INTO feature_runs VALUES ('O/R#1','O/R',1,NULL,'running');");
   assertEquals(listMergedSplitRuns(db), []);
   assert(!isSplitRunCurrent(db, r));
+});
+
+test("a live or unreadable parent owner blocks settlement — neither close nor escalate (#1765 review)", async () => {
+  for (const owner of [true, null]) {
+    const a = settleDeps({ liveOwner: async () => owner });
+    assertEquals(await pollSplitParents(a.deps), { closed: [], raised: [] });
+    const b = settleDeps({ liveOwner: async () => owner, listRuns: async () => [run([])] });
+    assertEquals(await pollSplitParents(b.deps), { closed: [], raised: [] });
+    assertEquals(b.raised, []);
+  }
+  assertEquals((await pollSplitParents(settleDeps({}).deps)).closed, ["o/r#969"]);
+});
+
+test("pollSplitParents selects due runs and caps them BEFORE histories load; listMergedSplitRuns honours select", async () => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const raw = new DatabaseSync(":memory:");
+  raw.exec(
+    "CREATE TABLE feature_runs (feature_key TEXT, repo TEXT, issue_number INTEGER, pr_key TEXT, status TEXT);" +
+      "CREATE TABLE followup_harvests (pr_key TEXT, followup_count INTEGER, skipped INTEGER);" +
+      "CREATE TABLE followups (pr_key TEXT, issue_ref TEXT, reason TEXT, parent_ref TEXT);" +
+      "CREATE TABLE followup_prior_runs (feature_key TEXT, pr_key TEXT);",
+  );
+  for (let i = 1; i <= 25; i++) {
+    raw.prepare("INSERT INTO feature_runs VALUES (?, 'o/r', ?, ?, 'merged')").run(`o/r#${i}`, i, `o/r#${100 + i}`);
+    raw.prepare("INSERT INTO followup_harvests VALUES (?, 1, NULL)").run(`o/r#${100 + i}`);
+  }
+  let historyQueries = 0;
+  const db = {
+    all<T>(sql: string, params: unknown[] = []): T[] {
+      if (!sql.includes("JOIN followup_harvests")) historyQueries++;
+      return raw.prepare(sql).all(...(params as never[])) as T[];
+    },
+  };
+  assertEquals(listMergedSplitRuns(db, () => []), []);
+  assertEquals(historyQueries, 0);
+  const checked = new Map<string, number>([["o/r#1", 0]]);
+  let seen = 0;
+  await pollSplitParents({
+    ...settleDeps({}).deps,
+    issueClosure: async () => ({ state: "closed", reason: "completed" }),
+    listRuns: async (select) => {
+      const rows = listMergedSplitRuns(db, select);
+      seen = rows.length;
+      return rows;
+    },
+    checked,
+    now: () => 1,
+  });
+  // o/r#1 is throttled; the other 24 are due but capped to SPLIT_PARENT_MAX_PER_PASS.
+  assertEquals(seen, SPLIT_PARENT_MAX_PER_PASS);
+  assert(historyQueries <= SPLIT_PARENT_MAX_PER_PASS * 3);
+  assertEquals(checked.get("o/r#1"), 0);
 });

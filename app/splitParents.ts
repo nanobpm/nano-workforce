@@ -95,8 +95,14 @@ export const SPLIT_PARENT_MAX_PER_PASS = 10;
 const lastChecked = new Map<string, number>();
 
 export interface SplitParentDeps {
-  /** Merged feature runs whose PR's follow-up harvest completed, with their collected follow-ups. */
-  listRuns: () => Promise<SplitParentRun[]>;
+  /** Merged feature runs whose PR's follow-up harvest completed, with their collected follow-ups.
+   *  `select` filters/orders/caps the candidate feature keys BEFORE any per-run history is loaded, so a
+   *  pass where nothing is due costs one indexed candidate query, not a history load per run. */
+  listRuns: (select: (featureKeys: string[]) => string[]) => Promise<SplitParentRun[]>;
+  /** Does a LIVE delivery unit own the parent (`parentLiveOwner`: a run/plan on it or a sub-issue)?
+   *  `null` = unreadable. Settlement acts only on a confirmed `false`: a remainder dispatched as a new
+   *  plan/run owns the parent, so it must be neither closed nor reported unowned. */
+  liveOwner: (repo: string, n: number) => Promise<boolean | null>;
   issueClosure: (repo: string, n: number) => Promise<IssueClosure>;
   /** The parent's latest reopen (ms, `0` = never); `null` = unreadable (decide nothing). */
   reopenedAt: (repo: string, n: number) => Promise<number | null>;
@@ -129,10 +135,22 @@ export async function pollSplitParents(deps: SplitParentDeps): Promise<{ closed:
   const log = deps.log ?? ((m: string) => console.warn(m));
   const out: { closed: string[]; raised: string[] } = { closed: [], raised: [] };
   let budget = SPLIT_PARENT_MAX_PER_PASS;
-  const rows = [...(await deps.listRuns())].sort((a, b) => (checked.get(a.feature_key) ?? -Infinity) - (checked.get(b.feature_key) ?? -Infinity));
+  const due = (k: string) => {
+    const at = checked.get(k);
+    return at === undefined || now - at >= SPLIT_PARENT_RECHECK_MS;
+  };
+  const select = (keys: string[]) =>
+    keys
+      .filter(due)
+      .sort((a, b) => (checked.get(a) ?? -Infinity) - (checked.get(b) ?? -Infinity))
+      .slice(0, SPLIT_PARENT_MAX_PER_PASS);
+  // Re-apply the selection to the returned rows: a reader that ignores `select` still gets throttled.
+  const rows = await deps.listRuns(select);
+  const keep = new Set(select(rows.map((r) => r.feature_key)));
+  rows.sort((a, b) => (checked.get(a.feature_key) ?? -Infinity) - (checked.get(b.feature_key) ?? -Infinity));
   for (const run of rows) {
     if (budget <= 0) break;
-    if (!run.repo || !run.issue_number) continue;
+    if (!keep.has(run.feature_key) || !run.repo || !run.issue_number) continue;
     const at = checked.get(run.feature_key);
     if (at !== undefined && now - at < SPLIT_PARENT_RECHECK_MS) continue;
     budget--;
@@ -155,7 +173,11 @@ export async function pollSplitParents(deps: SplitParentDeps): Promise<{ closed:
         fu.set(ref, p ? await deps.issueClosure(p.repo, p.number) : null);
       }
       const d = decideSplitParent(run, parent, fu);
-      if (d.kind !== "none" && !deps.stillCurrent(run)) continue;
+      if (d.kind === "none") continue;
+      // A live owner (e.g. the remainder dispatched as a new plan/run) owns the parent: never close it
+      // or report it unowned. Unreadable ownership fails closed (retry next pass).
+      if ((await deps.liveOwner(run.repo, run.issue_number)) !== false) continue;
+      if (!deps.stillCurrent(run)) continue;
       if (d.kind === "close") {
         // Close FIRST: a failed close never leaves a stray comment; a failed comment after a close is
         // not retried (the parent then reads closed) — the close itself is the settlement.
@@ -204,11 +226,17 @@ export function splitParentStore(table: { findOne(where: Record<string, unknown>
  *  parent (a prior PR harvested before its restart is never recorded in `followup_prior_runs`). A run
  *  with a prior incarnation whose harvest was SKIPPED (merged but unparsed) is excluded: its follow-ups
  *  are unknowable, so it must never settle. */
-export function listMergedSplitRuns(db: { all<T>(sql: string, params?: unknown[]): T[] }): SplitParentRun[] {
-  const runs = db.all<{ feature_key: string; repo: string; issue_number: number; pr_key: string }>(
+export function listMergedSplitRuns(
+  db: { all<T>(sql: string, params?: unknown[]): T[] },
+  select: (featureKeys: string[]) => string[] = (k) => k,
+): SplitParentRun[] {
+  const candidates = db.all<{ feature_key: string; repo: string; issue_number: number; pr_key: string }>(
     "SELECT f.feature_key, f.repo, f.issue_number, f.pr_key FROM feature_runs f JOIN followup_harvests h ON lower(h.pr_key) = lower(f.pr_key) AND h.skipped IS NULL " +
       "WHERE f.status = 'merged' AND f.pr_key IS NOT NULL AND f.pr_key <> '' AND f.issue_number IS NOT NULL",
   );
+  // Filter/cap BEFORE loading any per-run history (the per-run queries below are the expensive part).
+  const chosen = new Set(select(candidates.map((r) => r.feature_key)));
+  const runs = candidates.filter((r) => chosen.has(r.feature_key));
   const out: SplitParentRun[] = [];
   for (const r of runs) {
     const parent = `${r.repo}#${r.issue_number}`.toLowerCase();

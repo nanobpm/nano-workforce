@@ -48,6 +48,26 @@ import { currentTriageGithub, pollTriageReplies } from "./triage.ts";
 import { ADOPT_HEAD_TIMEOUT_MS, pollUnmanagedPrs } from "./unmanagedPrPass.ts";
 
 
+/** The ONE "does a live delivery unit own issue repo#n" reader (#1243/#1254/#1765): a live epic plan
+ *  for the issue itself, or a live run/plan on any open sub-issue, read through the TRACKING views (a
+ *  cancelled instance is `abandoned`) — and a converging run is live only while its PR is. */
+function issueLiveOwner(data: DataLayer, token: string): (repo: string, n: number) => Promise<boolean | null> {
+  return async (repo, n) => {
+    const readers: DeliveryOwnerReaders = {
+      plan: async (k) => {
+        const p = await plansTracking(data).get(k);
+        return p ? { ...p, delivery: await derivePlanDelivery(data, p) } : p;
+      },
+      run: (k) => featureRunsTracking(data).get(k),
+      pr: (k) => prsTracking(data).get(k),
+      planActive: PLAN_ACTIVE_STATUSES,
+      runActive: FEATURE_ACTIVE_STATUSES,
+      prActive: PR_ACTIVE_STATUSES,
+    };
+    return parentLiveOwner(`${repo}#${n}`, readers, () => fetchSubIssueKeys(githubRest("service.fetch-sub-issue-keys", token), repo, n));
+  };
+}
+
 /** The GitHub-consuming follow-up stages of {@link pollOnce} (quota-paced with the others). */
 async function pollGithubFollowUps(data: DataLayer, engine: EngineClient, token: string): Promise<void> {
   // Issue #1133: dispatch auto-accept follow-ups whose PR has merged (never before — the fix needs
@@ -102,10 +122,11 @@ async function pollGithubFollowUps(data: DataLayer, engine: EngineClient, token:
   try {
     const followUpGithub = defaultFollowUpGithub(token, async () => false);
     const settled = await pollSplitParents({
-      listRuns: async () => listMergedSplitRuns(data.source().db),
+      listRuns: async (select) => listMergedSplitRuns(data.source().db, select),
       issueClosure: defaultIssueClosure(token),
       reopenedAt: defaultIssueReopenedAt(token),
       prMergedAt: defaultPrMergedAt(token),
+      liveOwner: issueLiveOwner(data, token),
       stillCurrent: (run) => isSplitRunCurrent(data.source().db, run),
       closeIssue: defaultCloseCompleted(token),
       commentIssue: (repo, n, body) => followUpGithub.commentIssue(repo, n, body),
@@ -263,25 +284,7 @@ async function pollOncePass(
       const flagged = await pollUnownedSkippedFeatures({
         listSkipped: () => featureRuns(data).find({ status: "skipped" }),
         issueState: (repo, n) => fetchIssueState(repo, n, token),
-        liveOwner: async (repo, n) => {
-          // A live epic plan for the issue itself, or a live run/plan on any open sub-issue (#1254),
-          // read through the TRACKING views (a cancelled instance is `abandoned`) — and a converging
-          // run is live only while its PR is (isLiveDeliveryOwner).
-          const readers: DeliveryOwnerReaders = {
-            plan: async (k) => {
-              const p = await plansTracking(data).get(k);
-              return p ? { ...p, delivery: await derivePlanDelivery(data, p) } : p;
-            },
-            run: (k) => featureRunsTracking(data).get(k),
-            pr: (k) => prsTracking(data).get(k),
-            planActive: PLAN_ACTIVE_STATUSES,
-            runActive: FEATURE_ACTIVE_STATUSES,
-            prActive: PR_ACTIVE_STATUSES,
-          };
-          return parentLiveOwner(`${repo}#${n}`, readers, () =>
-            fetchSubIssueKeys(githubRest("service.fetch-sub-issue-keys", token), repo, n),
-          );
-        },
+        liveOwner: issueLiveOwner(data, token),
         setLabel: async (run, label) => {
           // Guard against a redispatch during the GitHub read: only the observed incarnation, still skipped.
           const cur = await featureRuns(data).get(run.feature_key);
