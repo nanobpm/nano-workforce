@@ -94,3 +94,31 @@ test("retryTransientGithub: inherits the ambient job-lock deadline for nested re
   assertEquals(seen?.deadline, 2000);
   assertEquals(seen?.attempts, 1);
 });
+
+test("retryTransientGithub: an oversleeping backoff never starts an attempt past the lock deadline (#1724)", async () => {
+  let t = 0;
+  let n = 0;
+  const e = new Error("i/o timeout");
+  let thrown: unknown = null;
+  try {
+    await retryTransientGithub(
+      async () => {
+        n++;
+        throw e;
+      },
+      {
+        deadline: 5000,
+        now: () => t,
+        baseDelayMs: 1000,
+        sleep: async () => {
+          t = 9000;
+        },
+      },
+    );
+  } catch (err) {
+    thrown = err;
+  }
+  assertEquals(thrown, e);
+  // The 1000ms backoff fit the budget, but the stalled sleep overslept to 9000 > 5000.
+  assertEquals(n, 1);
+});

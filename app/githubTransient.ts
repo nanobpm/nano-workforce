@@ -850,6 +850,8 @@ export async function retryTransientGithub<T>(fn: () => Promise<T>, opts: Transi
       if (deadline !== undefined && now() + delayMs >= deadline) throw err;
       opts.onRetry?.(f, attempt, delayMs);
       await sleep(delayMs);
+      // A stalled event loop can oversleep the backoff past the lock: never start an attempt then.
+      if (deadline !== undefined && now() >= deadline) throw err;
     }
   }
 }
