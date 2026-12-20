@@ -9,6 +9,7 @@
 import type { AppJobHandler } from "@nanobpm/urban";
 import { AGENT_SLA_TIMEOUT } from "../../app/agentSla.ts";
 import { collectFriction, frictionAppBaseUrl, frictionConfig, frictionGithub } from "../../app/friction.ts";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 
 interface Out extends Record<string, unknown> {
   collectStatus: string;
@@ -72,4 +73,4 @@ const handler: AppJobHandler<Record<string, unknown>, Out> = async (job, app) =>
   };
 };
 
-export default handler;
+export default retryingGithubWorker(handler);

@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { assert, assertEquals, assertRejects } from "#test-assert";
 import type { CommandResult, HttpResponse, ProbeExec, ReadinessProbe } from "../../app/readiness.ts";
 import { ProbeUnobservableError, parseProbe, probeOnce } from "../../app/readiness.ts";
-import handler, { __setProbeExecForTest, assertWellFormedTarget, probeSingleShot, READINESS_READY_MESSAGE, probeResultVars, readGateKey, readGateVars, safeBind, skippedTargetDetail, withDependencyStates, withLineage } from "./worker.ts";
+import handler, { __setProbeExecForTest, assertWellFormedTarget, proofProbeExec, probeSingleShot, READINESS_READY_MESSAGE, probeResultVars, readGateKey, readGateVars, safeBind, skippedTargetDetail, withDependencyStates, withLineage } from "./worker.ts";
 import { DependencyStateBatcher } from "../../app/dependencyStates.ts";
 
 function execReturning(seq: Array<HttpResponse>, counts: { http: number } = { http: 0 }): ProbeExec {
@@ -544,4 +544,14 @@ test("#1495 review: an unresolved/blank target on a non-skipped `pr` wait raises
   const out = await handler(skippedJob as any, app as any);
   assertEquals(out.ready, true);
   assertEquals(published, [READINESS_READY_MESSAGE]);
+});
+
+test("proofProbeExec: a proof-of-readiness attempt never consults the shared dependency cache (review r4991061591)", async () => {
+  const base: ProbeExec = { httpGet: () => Promise.reject(new Error("unused")), run: () => Promise.reject(new Error("unused")) };
+  const exec = proofProbeExec(undefined, () => base);
+  assertEquals(exec.readDependencyState, undefined);
+  // A batcher holding a stale `closed` (never expires) must not be wired in.
+  const stale = new DependencyStateBatcher(() => Promise.resolve({}));
+  assert(withDependencyStates(base, stale).readDependencyState !== undefined);
+  assertEquals(proofProbeExec(undefined, () => base), base);
 });

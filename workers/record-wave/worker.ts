@@ -15,6 +15,7 @@
 import type { AppJobHandler } from "@nanobpm/urban";
 import { appendEntry } from "../../app/blackboard.ts";
 import { fetchPrFiles, fetchPrHead } from "../../app/github.ts";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { deriveExclusions, recordExclusions } from "../../app/mergeExclusion.ts";
 import { loadMergeProtocol } from "../../app/mergeProtocol.ts";
 import { DEFAULT_OVERLAP_POLICY } from "../../app/overlapPolicy.ts";
@@ -337,4 +338,4 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   };
 };
 
-export default handler;
+export default retryingGithubWorker(handler);

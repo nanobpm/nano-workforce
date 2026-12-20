@@ -14,7 +14,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import type { EnqueuePostAttempt } from "./enqueueComment.ts";
-import { GithubReadError, githubCancelSignal, githubDeadlineMs, githubFetch, githubHttpErrorFrom, recordGithubQuota, recordGithubQuotaFromRateLimit, retryAtFromHeaders, retryTransientGithub, type TransientRetryOpts, throwOnGraphqlErrors } from "./githubTransient.ts";
+import { GithubReadError, githubCancelSignal, githubDeadlineMs, githubFetch, githubHttpErrorFrom, isReadOnlyGhCommand, recordGithubQuota, recordGithubQuotaFromRateLimit, retryAtFromHeaders, retryTransientGithub, scopedReadRetry, type TransientRetryOpts, throwOnGraphqlErrors } from "./githubTransient.ts";
 import { attributedSite, ghCommandClass, ghCommandPool, graphqlCostOfText, isRateLimited, recordGithubCall, requireSite, withRateLimitCost } from "./githubUsage.ts";
 import { isAmbiguousMergeSignal, isConfirmedMerged, isMergedOnGitHub } from "./mergedTruth.ts";
 
@@ -53,6 +53,12 @@ export function githubTransport(): GithubTransport {
  * non-zero exit with stderr as the message. Exported so sibling host-glue modules (e.g.
  * app/issuePrLink.ts) ride the ONE gh transport instead of re-deriving it. */
 export async function runGh(args: string[], opts: GhCallOpts): Promise<string> {
+  // A read-only gh verb is retried on a transient failure inside a worker's read-retry scope (#1633).
+  // An explicit `timeoutMs` bounds the whole invocation (all attempts + backoff), not each attempt.
+  return await scopedReadRetry(isReadOnlyGhCommand(args), (left) => runGhOnce(args, left === undefined ? opts : { ...opts, timeoutMs: left }), undefined, opts?.signal, opts?.timeoutMs);
+}
+
+async function runGhOnce(args: string[], opts: GhCallOpts): Promise<string> {
   const site = requireSite(opts?.site);
   const { execFile } = await import("node:child_process");
   const started = Date.now();
@@ -120,12 +126,22 @@ function fetchSignal(timeoutMs: number, signal?: AbortSignal): { signal?: AbortS
 
 /** Run gh keeping BOTH streams on failure (an `api -i` call prints the response headers to stdout). */
 async function runGhIncluding(args: string[], opts: GhCallOpts): Promise<{ ok: boolean; stdout: string; stderr: string; timedOut: boolean }> {
+  return await scopedReadRetry(
+    isReadOnlyGhCommand(args),
+    (left) => runGhIncludingOnce(args, left === undefined ? opts : { ...opts, timeoutMs: left }),
+    (r) => (r.ok ? null : new GithubReadError(r.stderr, { timedOut: r.timedOut })),
+    opts?.signal,
+    opts?.timeoutMs,
+  );
+}
+
+async function runGhIncludingOnce(args: string[], opts: GhCallOpts): Promise<{ ok: boolean; stdout: string; stderr: string; timedOut: boolean }> {
   const site = requireSite(opts?.site);
   const timeoutMs = githubDeadlineMs(opts.timeoutMs);
   const { execFile } = await import("node:child_process");
   const started = Date.now();
   return await new Promise((resolve) => {
-    execFile("gh", args, { maxBuffer: 16 * 1024 * 1024, timeout: timeoutMs, signal: githubCancelSignal() }, (err, stdout, stderr) => {
+    execFile("gh", args, { maxBuffer: 16 * 1024 * 1024, timeout: timeoutMs, signal: githubCancelSignal(opts.signal) }, (err, stdout, stderr) => {
       recordGhCall(site, args, err ? 1 : 0, String(stdout ?? ""), String(stderr ?? ""), started);
       // Carry the kill signal (a deadline hit) so ghIncludeError classifies it as a transient timeout.
       const timedOut = err !== null && "killed" in err && err.killed === true;
@@ -4555,6 +4571,83 @@ export async function addIssueLabels(repo: string, issue: number, labels: string
   if (labels.length === 0) return;
   const res = await githubJson("github.add-issue-labels", "POST", `repos/${repo}/issues/${issue}/labels`, token, { labels });
   if (res === null) throw new Error("no GitHub transport available (gh absent and no GITHUB_TOKEN)");
+}
+
+/** Open an issue in `repo` (issue #1498: the conflict hot-spot split issue). Returns its number and
+ *  URL. Throws on failure or when no transport is usable — a write must never silently no-op. */
+export async function createIssue(
+  repo: string,
+  title: string,
+  body: string,
+  token: string,
+): Promise<{ number: number; url: string }> {
+  if (!isRepoSlug(repo)) throw new Error(`invalid repo slug: ${repo}`);
+  const res = await githubJson("github.create-issue", "POST", `repos/${repo}/issues`, token, { title, body }, GITHUB_REST_TIMEOUT_MS);
+  if (res === null) throw new Error("no GitHub transport available (gh absent and no GITHUB_TOKEN)");
+  const rec = typeof res === "object" && res !== null ? new Map(Object.entries(res)) : new Map<string, unknown>();
+  const number = rec.get("number");
+  const url = rec.get("html_url");
+  if (typeof number !== "number" || typeof url !== "string") throw new Error("issue create returned no number/url");
+  return { number, url };
+}
+
+/** Find EVERY issue (open or closed) in `repo` whose body contains the exact `marker` (issue #1498: the
+ * hot-spot filer reconciles a stale claim against GitHub before it may create again), each with its
+ * author login so the caller can reject a marker-bearing issue it did not file (the marker is a
+ * deterministic hash anyone can compute — PR #1506 review). `[]` when the search answers with no match;
+ * THROWS when the search could not run or was truncated, so the caller never mistakes an unknown for
+ * "never filed". */
+export async function findIssuesByMarker(
+  repo: string,
+  marker: string,
+  token: string,
+): Promise<Array<{ number: number; url: string; author: string | null }>> {
+  if (!isRepoSlug(repo)) throw new Error(`invalid repo slug: ${repo}`);
+  const q = encodeURIComponent(`repo:${repo} is:issue in:body "${marker.replace(/"/g, "")}"`);
+  const res = await githubJson("github.search-issues", "GET", `search/issues?q=${q}&per_page=100`, token, undefined, GITHUB_REST_TIMEOUT_MS);
+  if (res === null || !isRecord(res) || !Array.isArray(res.items)) throw new Error("issue search returned no result");
+  // An incomplete or truncated search cannot prove absence: treat it as unknown (throw) so the caller
+  // never deletes a claim and files a duplicate on a partial read.
+  const total = typeof res.total_count === "number" ? res.total_count : Number.NaN;
+  if (res.incomplete_results === true || !Number.isFinite(total) || total > res.items.length) {
+    throw new Error("issue search incomplete; marker absence unknown");
+  }
+  const out: Array<{ number: number; url: string; author: string | null }> = [];
+  for (const raw of res.items) {
+    if (!isRecord(raw) || typeof raw.number !== "number" || typeof raw.html_url !== "string") continue;
+    if (typeof raw.body !== "string" || !raw.body.includes(marker)) continue;
+    const login = isRecord(raw.user) && typeof raw.user.login === "string" ? raw.user.login : null;
+    out.push({ number: raw.number, url: raw.html_url, author: login });
+  }
+  return out;
+}
+
+/** The login of the account this app files issues as. THROWS when it cannot be read. GraphQL `viewer`
+ * first: unlike REST `GET /user`, it answers for a GitHub App installation token too (PR #1506 review),
+ * returning the App's bot login (without the REST `[bot]` suffix — compare via {@link sameGithubLogin}).
+ * `GET /user` remains the fallback for user tokens when GraphQL is unavailable. */
+export async function fetchViewerLogin(token: string): Promise<string> {
+  try {
+    const call = await strictGraphql(token, GITHUB_REST_TIMEOUT_MS);
+    if (call !== null) {
+      const res = await call("query{viewer{login}}", {});
+      const data = isRecord(res) && isRecord(res.data) ? res.data : null;
+      const viewer = data !== null && isRecord(data.viewer) ? data.viewer : null;
+      if (viewer !== null && typeof viewer.login === "string" && viewer.login !== "") return viewer.login;
+    }
+  } catch {
+    // fall through to REST
+  }
+  const res = await githubJson("github.viewer", "GET", "user", token, undefined, GITHUB_REST_TIMEOUT_MS);
+  if (res === null || !isRecord(res) || typeof res.login !== "string" || res.login === "") throw new Error("viewer login unavailable");
+  return res.login;
+}
+
+/** Whether two GitHub logins name the same account: case-insensitive, and tolerant of the `[bot]`
+ * suffix REST adds to an App's bot login that GraphQL `viewer` omits. */
+export function sameGithubLogin(a: string, b: string): boolean {
+  const norm = (s: string): string => s.toLowerCase().replace(/\[bot\]$/, "");
+  return norm(a) === norm(b);
 }
 
 /** Best-effort read of an issue's lifecycle state (issue #1243: the skipped-run ownership guard and
