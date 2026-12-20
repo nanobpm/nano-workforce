@@ -1745,6 +1745,7 @@ test("pr.merge #1140: a hold placed after the entry check is re-checked before t
       const out = (await handler({ variables: { prKey: "acme/widgets#9", repo: "acme/widgets", prNumber: 9 } } as any, app)) as Record<string, unknown>;
       assertEquals(out.mergeStatus, "blocked", late);
       assertEquals(String(out.question).includes("operator hold"), true, late);
+      assertEquals(out.mergeBlockMethod, "operator-hold", `issue #898: a late hold is not a GitHub refusal (${late})`);
       assertEquals(calls.some((c) => /\/merge$/.test(c.url) && c.method === "PUT"), false, late);
     });
   }
@@ -2033,6 +2034,7 @@ test("#901: a manual-UI protocol block is never a CI refusal, even with a red ch
       const out = (await refusalHandler(async () => (reads++, redState("reviewedhead")))(job901, app)) as Record<string, unknown>;
       assertEquals(out.mergeStatus, "blocked");
       assertEquals(out.blockedByChecks, false);
+      assertEquals(out.mergeBlockMethod, "manual-ui", "issue #898: a UI-protocol block is not a GitHub refusal");
       assertEquals(reads, 0);
     },
   );

@@ -395,6 +395,7 @@
         </zeebe:properties>
         <zeebe:ioMapping>
           <zeebe:input source="=false" target="blockedByChecks" />
+          <zeebe:input source="=null" target="mergeBlockMethod" />
           <zeebe:output source="=if mergeStatus = &#34;retry&#34; and mergeCooldown != true then mergeRetryRound + 1 else mergeRetryRound" target="mergeRetryRound" />
           <zeebe:output source="=if mergeStatus = &#34;review-pending&#34; then reviewRequestRound else 0" target="reviewRequestRound" />
           <zeebe:output source="=mergeStatus" target="mergeStatus" />

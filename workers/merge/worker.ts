@@ -820,6 +820,10 @@ export function makeHandler(deps: {
     // holds, the manual-UI protocol, Mergify enqueue failures and audit/head races are NOT — those
     // keep escalating even when an unrelated (optional) check is red.
     let checksRefusal = false;
+    // Issue #898: the cause of a `blocked` outcome, assigned at the branch that actually blocks — an
+    // operator hold, the manual-UI protocol, a Mergify enqueue failure, or a refusal GitHub returned to
+    // an issued merge call — so engine variables and the steward never mislabel a policy decision.
+    let blockMethod = "mergify-enqueue";
 
     if (method === "mergify-queue") {
       // Land via the repo's on-demand queue: post the enqueue comment; the poller's queued→landed
@@ -1003,6 +1007,7 @@ export function makeHandler(deps: {
               .update(Number(enqueueRowId), { outcome: "enqueue-abandoned", detail: `not posted: ${holdBeforePost}` })
               .catch(() => undefined);
             outcome = "blocked";
+            blockMethod = "operator-hold";
             detail = `operator hold: ${holdBeforePost}`;
           } else if (headBeforePost === null || headBeforePost.trim() !== verifiedHead) {
             await app.data
@@ -1136,6 +1141,7 @@ export function makeHandler(deps: {
       // The repo requires a human to click Merge (`land.method=ui`); the app can't. This is the
       // only decision-required land method — escalate rather than pretend.
       outcome = "blocked";
+      blockMethod = "manual-ui";
       detail = "repo merge protocol requires a manual UI merge (land.method=ui)";
       auditMethod = "ui";
     } else {
@@ -1206,6 +1212,7 @@ export function makeHandler(deps: {
       // reservation is kept: never route it to a branch-modifying fix-ci (PR #1396 review).
       // A refusal with a KNOWN non-CI cause (merge conflict, draft) is never a checks refusal either:
       // fix-ci cannot clear a conflict, even while an optional check is red (PR #1396 review).
+      blockMethod = !res ? "no-transport" : attempted ? "github-refusal" : "operator-hold";
       checksRefusal = attempted && res?.outcome === "blocked" && res.uncertain !== true && res.nonCiRefusal !== true;
       detail = res?.detail ?? "no GitHub transport available (configure gh or GITHUB_TOKEN)";
       auditMethod = outcome === "queued" ? "queue" : MERGE_METHOD;
@@ -1237,7 +1244,7 @@ export function makeHandler(deps: {
       blocked: async (o) => ({
         mergeStatus: "blocked",
         status: "blocked",
-        mergeBlockMethod: "github-refusal",
+        mergeBlockMethod: blockMethod,
         ...landTimeFailingChecks(
           checksRefusal
             ? await boundedRead((signal) => withGithubCancel(signal, () => readPrState(repo, prNumber)), holdBudgetMs)

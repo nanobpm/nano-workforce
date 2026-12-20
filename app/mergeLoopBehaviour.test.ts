@@ -1099,6 +1099,17 @@ for (const [source, out, expected] of [
   });
 }
 
+test("a blocked attempt that names no cause never inherits a prior attempt's mergeBlockMethod (#898)", async () => {
+  // A previous attempt's cause is already in process scope; this attempt blocks without naming one.
+  const engine = await boot({
+    responses: { "pr.merge": { mergeStatus: "blocked", status: "blocked", question: "Merge held." } },
+    vars: { mergeBlockMethod: "base-guard" },
+  });
+  await driveToAttempt(engine);
+  await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
+  assertThatInstance(engine, byProcessId("merge-loop")).hasVariable("mergeBlockMethod", null);
+});
+
 for (const [label, question] of [["absent", undefined], ["blank", ""]] as const) {
   test(`the generic refusal text appears only when the worker's question is ${label} (#898)`, async () => {
     const engine = await boot({
