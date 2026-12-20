@@ -82,6 +82,7 @@ import {
   fetchReviewThreadById,
   fetchReviewThreads,
   isAckThread,
+  isSummaryThreadBacked,
   parseAckedAdvisories,
   parseSuppressedAdvisories,
   type ReviewThread,
@@ -661,6 +662,10 @@ export function makeHandler(deps: {
           openFindings = [];
         }
       }
+      // Issue #1701: a summary whose every finding links to a known live thread adds nothing beyond
+      // those threads — let the thread routing below decide (routine → bounded remediation); the
+      // open threads still block. Summary-only / unknown findings keep the human block.
+      if (openFindings.length > 0 && isSummaryThreadBacked(review.body, reviewerThreads)) openFindings = [];
       if (openFindings.length > 0) {
         const verdict = reviewVerdictExcerpt(review.body);
         return {

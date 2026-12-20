@@ -2731,3 +2731,31 @@ test("converge-gate #1593 review: an escalation whose finalisation is REJECTED n
   assertEquals(out.assessmentPending, true);
   assertEquals(mem.rows.get("o/r#1")?.phase, "awaiting");
 });
+
+test("converge-gate #1701: a nonempty summary fully backed by open routine threads → bounded remediation, not wait-answer", async () => {
+  const handler = await makeUnderTest({
+    readThreads: async () => [thread(false, [11]), { ...thread(false, [22]), bodies: ["y"] }],
+    readReviewBody: async () => V2_OPEN_TWO,
+  });
+  const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
+  assertEquals([out.convergeBlocked, out.convergeAckOnly], [true, true]);
+  assertStringIncludes(out.convergeBlockReason, "routed to bounded remediation");
+});
+
+test("converge-gate #1701: a summary with a finding NOT backed by a known thread still escalates", async () => {
+  const handler = await makeUnderTest({
+    readThreads: async () => [thread(false, [11])],
+    readReviewBody: async () => V2_OPEN_TWO,
+  });
+  const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
+  assertEquals([out.convergeBlocked, out.convergeAckOnly], [true, false]);
+});
+
+test("isSummaryThreadBacked #1701: known open threads back it; unknown link / closer look / unlinked item do not", async () => {
+  const { isSummaryThreadBacked } = await import("./github.ts");
+  assertEquals(isSummaryThreadBacked(V2_OPEN_TWO, [thread(false, [11]), thread(true, [22])]), true);
+  assertEquals(isSummaryThreadBacked(V2_OPEN_TWO, [thread(false, [11])]), false);
+  assertEquals(isSummaryThreadBacked(V2_OPEN_TWO.replace("(https://github.com/o/r/pull/1#discussion_r22)", ""), [thread(false, [11]), thread(false, [22])]), false);
+  assertEquals(isSummaryThreadBacked(`🔵 Needs a closer look\n${V2_OPEN_TWO}`, [thread(false, [11]), thread(false, [22])]), false);
+  assertEquals(isSummaryThreadBacked("### 🟡 Changes recommended", []), false);
+});
