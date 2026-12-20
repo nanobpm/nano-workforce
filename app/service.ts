@@ -118,6 +118,7 @@ import {
   nativeMergeArmed,
   type PrState,
   prefetchPrSnapshots,
+  prSnapshots,
   removeCopilotReviewer,
   requestCopilotReview,
   runGh,
@@ -147,7 +148,7 @@ export function nativeArmProbeFor(prKey: string, token: string): NativeArmProbe 
   };
 }
 
-import { classifyPrHead, ForkUnservableError, forkRefusal, pollForkCiApprovals, workspaceRepoFor } from "./forkPr.ts";
+import { classifyPrHead, ForkUnservableError, forkCiApprovedKeys, forkRefusal, holdForForkCiApproval, pollForkCiApprovals, workspaceRepoFor } from "./forkPr.ts";
 import { checksPendingTimeout, mergeableRepollInterval, mergeableWaitTimeout } from "./mergeableWait.ts";
 import { healFalseMerges, isAmbiguousMergeSignal, isConfirmedMerged, landedRevision, retractFalseMerge } from "./mergedTruth.ts";
 import { mergeLanes, readExclusions } from "./mergeExclusion.ts";
@@ -4306,6 +4307,13 @@ export function togglePendingMarker(head: string, transitionsBefore: number, con
   return `${converted ? TOGGLE_CONVERTED_PREFIX : TOGGLE_PENDING_PREFIX}${head}@${transitionsBefore}`;
 }
 
+/** Pure: whether the draft path should hand a pending restore marker to `maybeEnsureFreshHeadRun`.
+ * Deliberately head-agnostic (issue #1594): after h0→h1 the app's own convert must still be restored;
+ * ownership is proven by the transition-count snapshot there, not by the marker's head. */
+export function hasPendingToggle(protocol: unknown, marker: string | null | undefined): boolean {
+  return protocol !== null && protocol !== undefined && parseTogglePending(marker) !== null;
+}
+
 /** Pure: parse a restore marker. A marker without a valid snapshot (`before: null`) can never prove the
  * current draft is the app's own convert, so its restore fails CLOSED into the hold-aware path. */
 export function parseTogglePending(value: string | null | undefined): { head: string; before: number | null; converted: boolean } | null {
@@ -4388,10 +4396,13 @@ export async function maybeEnsureFreshHeadRun(
       // happened AND the timeline must hold exactly one more transition than before it. An intent-only
       // marker (interrupted before/around the convert — a person may have made this draft), a later
       // human convert, or an unreadable count → the hold-aware path, never override it.
+      // HEAD CHANGE (issue #1594): the transition count does not depend on the head, so a CONFIRMED convert
+      // for an older head still proves ownership when the count is exactly before+1 (a push landed between
+      // our convert and mark-ready). Restore it and record the OLD head: the caller re-polls and the next
+      // pass re-evaluates the fresh-head-run step for the new head (its head ≠ the recorded one).
       const ownConvert =
         pending.converted &&
         pending.before !== null &&
-        pendingHead === st.headRefOid &&
         (await readTransitionCount(repo, number).catch(() => null)) === pending.before + 1;
       if (ownConvert) {
         const restored = (await ensure(repo, number, "ready").catch(() => false)) === true;
@@ -5717,7 +5728,13 @@ export async function reconcileStrandedDepsWaiters(
   return woken;
 }
 
-export async function pollMerges(data: DataLayer, engine: EngineClient, token: string, engineRest?: EngineRest) {
+export async function pollMerges(
+  data: DataLayer,
+  engine: EngineClient,
+  token: string,
+  engineRest?: EngineRest,
+  opts: { forkCiApproved?: ReadonlySet<string> } = {},
+) {
   const rest = engineRest
     ? {
         base: engineRest.restAddress.replace(/\/+$/, ""),
@@ -5922,10 +5939,11 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
         const promotion = await promoteDraftUnlessHeld(repo, Number(number), st, protocol ?? undefined, {
           readDraftHold,
           markReady: (r, n) => markPullRequestReady(r, n, token),
-          // Only a SAME-head app-owned pending toggle bypasses the hold; any other draft keeps the guard.
+          // Any app-owned pending toggle (even one recorded on an OLDER head, issue #1594) may bypass
+          // the hold; `maybeEnsureFreshHeadRun` validates ownership via the transition-count snapshot.
           reconcilePendingToggle: async () =>
+            hasPendingToggle(protocol, pr.fresh_head_run_head) &&
             protocol !== null &&
-            parseTogglePending(pr.fresh_head_run_head)?.head === st.headRefOid &&
             (await maybeEnsureFreshHeadRun(data, repo, Number(number), prKey, protocol, verdict, st, pr, ensureFreshHeadRun, readDraftHold, (r, n) => fetchDraftTransitionCount(r, n, token))),
         });
         if (promotion === "held") {
@@ -6021,6 +6039,13 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
           pr,
           `blocked by ${st.unresolvedThreads} unresolved review thread(s)`,
         );
+        continue;
+      }
+      if (holdForForkCiApproval(verdict, prKey, opts.forkCiApproved)) {
+        // Issue #1606: this pass just approved the fork's parked workflow runs, so a `blocked` verdict
+        // may be the stale pre-approval ACTION_REQUIRED rollup — treat those checks as pending, not
+        // failed, and re-route on the next pass's fresh read instead of dispatching fix-ci now.
+        console.log(`[poller] fork CI approved this pass -> treat as pending, no fix-ci -> ${prKey}`);
         continue;
       }
       if (verdict === "blocked" && (await maybeUpdateBehindBranch(repo, number, token, st, protocol))) {
@@ -10418,18 +10443,20 @@ async function pollOncePass(
     // Runs FIRST — before the snapshot prefetch and before `pollMerges` — so an `ACTION_REQUIRED`
     // fork check is approved before any merge decision, and this pass's snapshot already reflects
     // the post-approval (queued/pending) check state instead of routing the PR to fix-ci/escalation.
-    await withGithubStage("fork-ci", () =>
+    const forkApproved = await withGithubStage("fork-ci", () =>
       pollForkCiApprovals(trackedPrRefs(data), {
         readHead: (repo, number) => fetchPrHead(repo, number, token, { timeoutMs: ADOPT_HEAD_TIMEOUT_MS }),
         listActionRequired: (repo, sha) => listActionRequiredRuns(repo, sha, token, { timeoutMs: ADOPT_HEAD_TIMEOUT_MS }),
         approve: (repo, id) => approveWorkflowRun(repo, id, token, { timeoutMs: ADOPT_HEAD_TIMEOUT_MS }),
+        // Issue #1606: never let a later stage reuse the pre-approval ACTION_REQUIRED snapshot.
+        invalidate: (repo, number) => prSnapshots.invalidate(repo, number),
       }),
     );
     // Issue #1344: build this pass's PR snapshot set ONCE (batched fingerprint + changed-only full
     // reads); every stage's `fetchPrState` then reads it instead of re-querying GitHub per stage.
     await prefetchPrSnapshots(trackedPrRefs(data), token);
     await withGithubStage("reviews", () => pollReviews(data, engine, token));
-    await withGithubStage("merges", () => pollMerges(data, engine, token, engineRest));
+    await withGithubStage("merges", () => pollMerges(data, engine, token, engineRest, { forkCiApproved: forkCiApprovedKeys(forkApproved) }));
     await withGithubStage("merge-protocol-diagnostics", () =>
       refreshMergeProtocolDiagnostics(
         trackedPrRefs(data).map((r) => r.repo),
