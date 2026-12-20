@@ -60,7 +60,7 @@ test("resolveConvergedThreads re-validates each thread before its mutation", asy
   const snap = [t("A", ["f", AGENT]), t("B", ["f", AGENT])];
   // B gained a human reply after the snapshot: it must stay open.
   const fresh = [t("A", ["f", AGENT]), t("B", ["f", AGENT, "I still object"], { lastLogin: "human", lastAssociation: "MEMBER" })];
-  const out = await resolveConvergedThreads(snap, async (id) => (calls.push(id), true), { reread: async () => fresh });
+  const out = await resolveConvergedThreads(snap, async (id) => (calls.push(id), true), { rereadThread: async (id) => fresh.find((x) => x.id === id) ?? null });
   assert.deepEqual(calls, ["A"]);
   assert.equal(out.resolved, 1);
 });
@@ -80,7 +80,7 @@ test("resolveConvergedThreads stops mutating once ownership is lost or the re-re
   );
   assert.deepEqual(calls, ["A"]);
   assert.equal(out.resolved, 1);
-  const out2 = await resolveConvergedThreads(snap, async () => true, { reread: async () => null });
+  const out2 = await resolveConvergedThreads(snap, async () => true, { rereadThread: async () => null });
   assert.equal(out2.resolved, 0);
 });
 
@@ -126,26 +126,54 @@ test("resolveConvergedThreads re-checks ownership after the re-read, right befor
   const snap = [t("A", ["f", AGENT])];
   const out = await resolveConvergedThreads(snap, async (id) => (calls.push(id), true), {
     guard: async () => owned,
-    reread: async () => {
+    rereadThread: async () => {
       owned = false; // cancelled while the re-read was in flight
-      return snap;
+      return snap[0] ?? null;
     },
   });
   assert.deepEqual(calls, []);
   assert.equal(out.resolved, 0);
 });
 
-test("resolveConvergedThreads preserves new threads seen on a re-read and fails closed without a final read", async () => {
+test("resolveConvergedThreads keeps new threads from the final read and fails closed without it", async () => {
   const snap = [t("A", ["f", AGENT])];
   const withB = [t("A", ["f", AGENT]), t("B", ["new finding"])];
-  const out = await resolveConvergedThreads(snap, async () => true, { reread: async () => withB });
+  const out = await resolveConvergedThreads(snap, async () => true, { rereadThread: async () => snap[0] ?? null, rereadAll: async () => withB });
   assert.deepEqual(
     out.threads.filter((x) => !x.isResolved).map((x) => x.id),
     ["A", "B"],
     "final read is authoritative (stub never flips A) and B is kept",
   );
-  let n = 0;
-  const out2 = await resolveConvergedThreads(snap, async () => true, { reread: async () => (n++ === 0 ? withB : null) });
+  const out2 = await resolveConvergedThreads(snap, async () => true, { rereadThread: async () => snap[0] ?? null, rereadAll: async () => null });
   assert.equal(out2.resolved, 0);
-  assert.ok(out2.threads.some((x) => x.id === "B" && !x.isResolved));
+  assert.ok(out2.threads.every((x) => !x.isResolved), "unverified resolution is not reported");
+});
+
+test("resolveConvergedThreads propagates transient read errors (per-thread and final)", async () => {
+  const snap = [t("A", ["f", AGENT])];
+  const boom = () => Promise.reject(new Error("HTTP 502"));
+  await assert.rejects(resolveConvergedThreads(snap, async () => true, { rereadThread: boom }), /502/);
+  await assert.rejects(resolveConvergedThreads(snap, async () => true, { rereadThread: async () => snap[0] ?? null, rereadAll: boom }), /502/);
+});
+
+test("resolveConvergedThreads reads each thread individually and the full set only once", async () => {
+  const snap = Array.from({ length: 5 }, (_, i) => t(`T${i}`, ["f", AGENT]));
+  const single: string[] = [];
+  let full = 0;
+  const out = await resolveConvergedThreads(snap, async () => true, {
+    rereadThread: async (id) => (single.push(id), snap.find((x) => x.id === id) ?? null),
+    rereadAll: async () => (full++, snap.map((x) => ({ ...x, isResolved: true }))),
+  });
+  assert.deepEqual(single, ["T0", "T1", "T2", "T3", "T4"]);
+  assert.equal(full, 1);
+  assert.equal(out.resolved, 5);
+});
+
+test("parseReviewThreadNode parses a node(id:) payload and rejects a missing node", async () => {
+  const { parseReviewThreadNode } = await import("./github.ts");
+  const th = parseReviewThreadNode({ data: { node: { id: "PRRT_9", isResolved: false, path: "a.ts", comments: { nodes: [{ body: "x" }, { body: "y", author: { login: "op" }, authorAssociation: "OWNER" }] } } } });
+  assert.equal(th?.id, "PRRT_9");
+  assert.equal(th?.lastLogin, "op");
+  assert.equal(parseReviewThreadNode({ data: { node: null } }), null);
+  assert.equal(parseReviewThreadNode({ data: { node: { id: "X" } } }), null);
 });

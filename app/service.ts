@@ -5992,7 +5992,16 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
         // before handing back. If no unresolved thread remains (resolved by us OR by anyone since the
         // mergeability probe), re-poll next pass instead of re-entering convergence; threads with no
         // recorded disposition still hand off below.
-        const healed = await resolveConvergedPrThreads(repo, number, token).catch(() => null);
+        // Every mutation is fenced on the CAPTURED owner: a pass superseded mid-loop (cancelled,
+        // resubmitted, merge intent withdrawn) must not resolve conversations with app credentials.
+        const capturedOwner = pr.process_key;
+        const stillOwns = async (): Promise<boolean> => {
+          const row = await prs(data).get(prKey);
+          if (row?.status !== "waiting_merge" || row.merge_requested === 0 || row.process_key !== capturedOwner) return false;
+          const tracked = await prsTracking(data).get(prKey);
+          return !(tracked && TERMINAL_STATUSES.includes(tracked.derived_status));
+        };
+        const healed = await resolveConvergedPrThreads(repo, number, token, stillOwns).catch(() => null);
         if (healed !== null && healed.remaining === 0) continue;
         // BLOCKED by unresolved review threads with every check green (issue #921): the threads are
         // findings from the reviewer this loop converges with, so route them back into convergence

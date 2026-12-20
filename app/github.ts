@@ -995,6 +995,46 @@ export async function fetchReviewThreads(
   return null;
 }
 
+/** Fetch ONE review thread by its GraphQL node id (issue #1629 review: the per-mutation revalidation
+ * reads just the thread it is about to resolve, not the whole PR). `null` when no transport is usable
+ * or the node is missing/not a review thread (fail closed); THROWS on a transport failure so a
+ * transient error reaches the caller's retry handling instead of being mistaken for state. */
+export async function fetchReviewThreadById(threadId: string, token: string): Promise<ReviewThread | null> {
+  const query = withRateLimitCost(
+    "query($id:ID!){node(id:$id){... on PullRequestReviewThread{id isResolved path comments(first:100){pageInfo{hasNextPage}nodes{fullDatabaseId databaseId body authorAssociation author{login}}}}}}",
+  );
+  const mode = githubTransport();
+  const useGh = mode === "gh" || (mode === "auto" && (await isGhAvailable()));
+  if (!useGh && !token) return null;
+  let payload: unknown;
+  if (useGh) {
+    payload = JSON.parse(await runGh(["api", "graphql", "-f", `query=${query}`, "-f", `id=${threadId}`], { site: "github.fetch-review-thread" }));
+    throwOnGraphqlErrors(payload);
+  } else {
+    const r = await githubFetch("https://api.github.com/graphql", { site: "github.fetch-review-thread",
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ query, variables: { id: threadId } }),
+    });
+    if (!r.ok) throw await githubHttpErrorFrom(r);
+    payload = await r.json();
+    throwOnGraphqlErrors(payload, r.headers);
+  }
+  return parseReviewThreadNode(payload);
+}
+
+/** Parse a `node(id:)` review-thread payload into a {@link ReviewThread}; `null` when absent. Pure. */
+export function parseReviewThreadNode(payload: unknown): ReviewThread | null {
+  if (!isRecord(payload) || !isRecord(payload.data) || !isRecord(payload.data.node)) return null;
+  const node = payload.data.node;
+  if (typeof node.id !== "string" || node.id === "" || typeof node.isResolved !== "boolean") return null;
+  const parsed = parseReviewThreadsPage({
+    // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
+    data: { repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage: false }, nodes: [node as never] } } } },
+  });
+  return parsed?.threads[0] ?? null;
+}
+
 // ── Copilot re-request (review-wait liveness) ───────────────────────────────
 // A PR parked in `waiting_review` blocks on a *fresh* Copilot review. Copilot won't
 // spontaneously re-review a round with no new commit, and routinely dismisses a re-request, so

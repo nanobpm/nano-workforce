@@ -79,6 +79,7 @@ import {
   fetchPrMeta,
   fetchPrReviews,
   fetchPrState,
+  fetchReviewThreadById,
   fetchReviewThreads,
   isAckThread,
   parseAckedAdvisories,
@@ -220,6 +221,9 @@ export function makeHandler(deps: {
   /** Issue #1629: resolve a thread the loop already dispositioned (agent reply, nothing since).
    * Omitted ⇒ no auto-resolve (unit fixtures); the bound default handler wires the real mutation. */
   resolveThread?: (threadId: string, repo: string, number: number) => Promise<boolean | null>;
+  /** Issue #1629: read ONE thread by node id for the per-mutation revalidation (omitted ⇒ falls back
+   * to filtering a full `readThreads`). Throws on a transient failure. */
+  readThread?: (threadId: string) => Promise<ReviewThread | null>;
   /** Omitted ⇒ no operator-feedback read (unit fixtures); the bound default handler wires the real one. */
   readOperatorFeedback?: OperatorFeedbackReader;
   /** PR conversation comments (issue #1037: the `nano-assessment: accept <sha>` marker). */
@@ -336,7 +340,9 @@ export function makeHandler(deps: {
                 // Re-read each thread and re-check ownership right before EVERY mutation: a superseded
                 // job must not touch the live run's threads, and a reply that landed mid-loop re-opens it.
                 guard: () => ownsLive(typeof prKey === "string" && prKey !== "" ? prKey : `${ghRepo}#${ghNumber}`),
-                reread: () => deps.readThreads(ghRepo, ghNumber),
+                rereadThread: (id) =>
+                  deps.readThread ? deps.readThread(id) : deps.readThreads(ghRepo, ghNumber).then((all) => all?.find((t) => t.id === id) ?? null),
+                rereadAll: () => deps.readThreads(ghRepo, ghNumber),
               })
             ).threads
           : rawThreads;
@@ -972,6 +978,7 @@ const handler = makeHandler({
   },
   readThreads: defaultReadThreads,
   resolveThread: (id, repo, number) => resolveReviewThread(repo, number, id, process.env.GITHUB_TOKEN ?? ""),
+  readThread: (id) => fetchReviewThreadById(id, process.env.GITHUB_TOKEN ?? ""),
   readReview: defaultReadReview,
   readHeadSha: defaultReadHead,
   readOperatorFeedback: defaultReadOperatorFeedback,

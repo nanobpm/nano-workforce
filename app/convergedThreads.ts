@@ -17,10 +17,10 @@
 //   • an agent-rooted thread (e.g. a `nano-ack:` ack thread — owned by the ack protocol),
 //   • a truncated comment read (we cannot see the last comment — fail closed),
 //   • a thread without a node id (cannot be resolved).
-// Each resolution re-reads the thread and re-checks ownership immediately before the mutation, so a
+// Each resolution re-reads that ONE thread and re-checks ownership immediately before the mutation, so a
 // reply that landed mid-loop, or a superseded job, never closes a live objection.
 
-import { fetchReviewThreads, type ReviewThread, resolveReviewThread } from "./github.ts";
+import { fetchReviewThreadById, fetchReviewThreads, type ReviewThread, resolveReviewThread } from "./github.ts";
 import { hasAgentAttributionLine, isTrustedAuthor, markdownProseLines } from "./operatorFeedback.ts";
 
 /** The explicit closing-disposition marker (a line of its own in the agent's final reply). */
@@ -52,9 +52,13 @@ export type ThreadResolver = (threadId: string) => Promise<boolean | null>;
 export interface ResolveGuards {
   /** Re-checked before EVERY mutation; `false` (or a throw) stops resolving (superseded job). */
   guard?: () => Promise<boolean>;
-  /** Fresh thread read before EVERY mutation; the thread is resolved only if it still qualifies with
-   * the same comment count as the snapshot. A `null`/throwing read stops resolving (fail closed). */
-  reread?: () => Promise<ReviewThread[] | null>;
+  /** Fresh read of ONE thread (by node id) before its mutation; it is resolved only if it still
+   * qualifies with the same comment count as the snapshot. `null` (thread gone / unreadable) stops
+   * resolving (fail closed); a THROW propagates (a transient error reaches the caller's retry path). */
+  rereadThread?: (threadId: string) => Promise<ReviewThread | null>;
+  /** ONE full read after the mutations — the authoritative post-mutation state (new/reopened threads
+   * included). `null` fails closed (unverified resolutions dropped); a THROW propagates. */
+  rereadAll?: () => Promise<ReviewThread[] | null>;
 }
 
 /** Resolve every dispositioned thread in `threads` and return the threads with the successfully
@@ -65,26 +69,23 @@ export async function resolveConvergedThreads(
   guards: ResolveGuards = {},
 ): Promise<{ threads: ReviewThread[]; resolved: number }> {
   const done = new Set<string>();
-  // The freshest observed thread set: re-reads REPLACE the snapshot so a new or reopened thread seen
-  // mid-loop is never dropped from the result.
   let current = threads;
   for (const id of convergedThreadIds(threads)) {
-    if (guards.reread) {
-      const fresh = await guards.reread().catch(() => null);
-      if (fresh === null) break;
+    if (guards.rereadThread) {
+      const now = await guards.rereadThread(id);
+      if (now === null) break;
       const before = threads.find((t) => t.id === id);
-      current = fresh;
-      const now = fresh.find((t) => t.id === id);
-      if (!now || !before || !hasRecordedDisposition(now) || now.bodies.length !== before.bodies.length) continue;
+      current = current.map((t) => (t.id === id ? now : t));
+      if (!before || now.id !== id || !hasRecordedDisposition(now) || now.bodies.length !== before.bodies.length) continue;
     }
     // Ownership is re-checked AFTER the (awaited) re-read, immediately before the mutation.
     if (guards.guard && !(await guards.guard().catch(() => false))) break;
     if ((await resolve(id).catch(() => false)) === true) done.add(id);
   }
-  if (guards.reread && done.size > 0) {
-    // Final verification read: the authoritative post-mutation state. Unavailable → fail closed:
-    // report the last observed state WITHOUT the unverified resolutions.
-    const final = await guards.reread().catch(() => null);
+  if (guards.rereadAll && done.size > 0) {
+    // Final verification read. Unavailable → fail closed: report the last observed state WITHOUT the
+    // unverified resolutions.
+    const final = await guards.rereadAll();
     if (final === null) return { threads: current, resolved: 0 };
     return { threads: final, resolved: done.size };
   }
@@ -100,10 +101,15 @@ export async function resolveConvergedPrThreads(
   repo: string,
   number: number | string,
   token: string,
+  guard?: () => Promise<boolean>,
 ): Promise<{ resolved: number; remaining: number } | null> {
   const read = () => fetchReviewThreads(repo, number, token);
-  const threads = await read().catch(() => null);
+  const threads = await read();
   if (threads === null) return null;
-  const out = await resolveConvergedThreads(threads, (id) => resolveReviewThread(repo, number, id, token), { reread: read });
+  const out = await resolveConvergedThreads(threads, (id) => resolveReviewThread(repo, number, id, token), {
+    rereadThread: (id) => fetchReviewThreadById(id, token),
+    rereadAll: read,
+    ...(guard ? { guard } : {}),
+  });
   return { resolved: out.resolved, remaining: out.threads.filter((t) => !t.isResolved).length };
 }
