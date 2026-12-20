@@ -21,7 +21,7 @@ function deps(over: Partial<RebaseFailureDeps> = {}): RebaseFailureDeps {
 const ENVELOPE = { "io.nanobpm.agentTask": { repository: { url: "https://github.com/o/r.git" } } };
 
 async function run(variables: Record<string, unknown>, d: RebaseFailureDeps = deps()) {
-  const job: Job = { variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1, rebaseRound: 1, ...variables }, processInstanceKey: "9" } as unknown as Job;
+  const job: Job = { variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1, rebaseRound: 1, rebaseOutcome: "escalate-attempt", ...variables }, processInstanceKey: "9" } as unknown as Job;
   return (await makeHandler(d)(job, {} as unknown as App)) as Record<string, unknown>;
 }
 
@@ -29,6 +29,28 @@ test("hasRepoEnvelope sees the whole object or the dotted url key", () => {
   assert.equal(hasRepoEnvelope({}), false);
   assert.equal(hasRepoEnvelope(ENVELOPE), true);
   assert.equal(hasRepoEnvelope({ "io.nanobpm.agentTask.repository.url": "https://github.com/o/r.git" }), true);
+});
+
+test("hasRepoEnvelope accepts a JSON-string envelope, like the canonical collector", () => {
+  assert.equal(hasRepoEnvelope({ "io.nanobpm.agentTask": JSON.stringify({ repository: { url: "https://github.com/o/r.git" } }) }), true);
+  assert.equal(hasRepoEnvelope({ "io.nanobpm.agentTask": "not json" }), false);
+});
+
+test("a JSON-string envelope does not misclassify a content conflict as missing-workspace", async () => {
+  const out = await run({
+    "io.nanobpm.agentTask": JSON.stringify({ repository: { url: "https://github.com/o/r.git" } }),
+    rebaseLastStatus: "blocked",
+    rebaseLastSummary: "CONFLICT (content): Merge conflict in a.ts",
+  });
+  assert.equal(out.rebaseFailureCategory, "content-conflict");
+});
+
+test("an exhausted budget with no new attempt does not classify the stale (successful) last outcome", async () => {
+  const out = await run({ ...ENVELOPE, rebaseOutcome: null, rebaseRound: 2, rebaseMax: 2, rebaseLastStatus: "rebased", rebaseLastSummary: "Rebased onto main" });
+  assert.equal(out.rebaseFailureAction, "escalate");
+  assert.equal(out.rebaseFailureCategory, null);
+  assert.match(String(out.rebaseFailureQuestion), /^Rebase budget exhausted: o\/r#1 .*\(2 of 2 used\)/);
+  assert.doesNotMatch(String(out.rebaseFailureQuestion), /Rebase failed/);
 });
 
 test("a never-activated SLA escalates naming the missing worker, not a conflict", async () => {
@@ -70,7 +92,7 @@ test("an unreadable head still classifies and escalates (unknown head/base in th
 });
 
 test("a budget exhausted before any attempt keeps the generic escalation", async () => {
-  const out = await run({ rebaseRound: 0 });
+  const out = await run({ rebaseRound: 0, rebaseOutcome: null });
   assert.equal(out.rebaseFailureAction, "escalate");
   assert.equal(out.rebaseFailureQuestion, null);
 });

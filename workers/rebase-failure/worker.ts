@@ -30,7 +30,7 @@ import {
   rebaseFailureKey,
   rebaseFailureQuestion,
 } from "../../app/rebaseFailure.ts";
-import { AGENT_TASK_NS } from "../../app/repoEnvelope.ts";
+import { collectAgentTaskEnvelope } from "../../app/repoEnvelope.ts";
 
 const REBASE_JOB_TYPE = "senior:rebase";
 
@@ -52,14 +52,19 @@ function str(v: unknown): string | null {
   return typeof v === "string" && v.trim() !== "" ? v.trim() : null;
 }
 
-/** Does the instance carry a repository envelope (the whole object or its dotted URL key)? */
+/** Does the instance carry a repository envelope? Read through the canonical collector so the
+ * whole-object, JSON-string and dotted-key representations are all recognised. */
 export function hasRepoEnvelope(vars: Vars): boolean {
-  const whole = vars[AGENT_TASK_NS];
-  if (whole !== null && typeof whole === "object") {
-    const rec: Record<string, unknown> = { ...whole };
-    if (rec.repository !== null && typeof rec.repository === "object") return true;
-  }
-  return str(vars[`${AGENT_TASK_NS}.repository.url`]) !== null;
+  const env = collectAgentTaskEnvelope(vars);
+  const repo = env.repository;
+  return repo !== null && typeof repo === "object";
+}
+
+/** The question for a rebase budget that ran out before a new attempt: there is no fresh failure to
+ * classify, and the previous attempt's outcome (possibly a success) is not evidence of one. */
+export function budgetExhaustedQuestion(prKey: string, rebaseRound: number | null, rebaseMax: number | null): string {
+  const used = rebaseRound === null || rebaseMax === null ? "" : ` (${rebaseRound} of ${rebaseMax} used)`;
+  return `Rebase budget exhausted: ${prKey} needs another rebase onto its base, but its automatic rebase attempts are used up${used}, so no new attempt was made. Bring the branch up to date with its base (or reply with resolution instructions for the rebase agent), then reply to retry.`;
 }
 
 export function makeHandler(deps: RebaseFailureDeps): AppJobHandler<Vars> {
@@ -73,10 +78,19 @@ export function makeHandler(deps: RebaseFailureDeps): AppJobHandler<Vars> {
     const status = slaElapsed ? null : str(v.rebaseLastStatus);
     const summary = slaElapsed ? null : str(v.rebaseLastSummary);
     const question = slaElapsed ? null : str(v.rebaseLastQuestion);
-    // The rebase budget can run out before any attempt (a zero budget): there is no rebase failure to
-    // classify, so keep the generic escalation question.
-    if (!slaElapsed && v.rebaseRound === 0) {
-      return { rebaseFailureAction: "escalate", rebaseFailureCategory: null, rebaseFailureQuestion: null, agentSlaJobType: null };
+    // Only a just-finished attempt (agent verdict or SLA) is a failure to classify. Reaching here on the
+    // budget-exhausted edge means no new attempt ran: the last attempt's fields are stale (it may even
+    // have succeeded before the base moved again), so report the exhausted budget instead.
+    const attempted = slaElapsed || v.rebaseOutcome === "escalate-attempt" || v.rebaseOutcome === "escalate-conflict";
+    if (!attempted) {
+      const round = typeof v.rebaseRound === "number" ? v.rebaseRound : null;
+      const max = typeof v.rebaseMax === "number" ? v.rebaseMax : null;
+      return {
+        rebaseFailureAction: "escalate",
+        rebaseFailureCategory: null,
+        rebaseFailureQuestion: round === 0 ? null : budgetExhaustedQuestion(prKey, round, max),
+        agentSlaJobType: null,
+      };
     }
 
     let head: PrHead = null;

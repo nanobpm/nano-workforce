@@ -2333,3 +2333,59 @@ test("a legacy merge loop with no repository envelope rebuilds it once, then esc
   assertEquals(env?.repository?.ref, "feat/x");
   assertStringIncludes(String(escalation(engine).question ?? ""), "Rebase failed: missing-workspace");
 });
+
+test("an operator-directed rebase resets the budget once: a persistent transient failure runs at most rebaseMax times (#1700)", async () => {
+  let runs = 0;
+  const engine = await boot({
+    vars: { ...ENVELOPE_VARS, rebaseRound: 2, rebaseMax: 2 },
+    responses: {
+      "senior:rebase": () => {
+        runs++;
+        return { status: "blocked", summary: "git fetch failed: 502 Bad Gateway" };
+      },
+      "pr.rebase-failure": rebaseFailureWorker(),
+    },
+  });
+  await driveToRebase(engine);
+  await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
+  assertEquals(runs, 0, "precondition: the exhausted budget escalated without an attempt");
+  await engine.completeUserTask(await mergeAnswerTaskKey(engine), { answer: "keep main's API" });
+  assertEquals(runs, 2, "the instructed round plus automatic retries must stay within rebaseMax");
+  assertThatInstance(engine, byProcessId("merge-loop")).hasVariable("rebaseRound", 2);
+});
+
+test("an automatic retry that returns no verdict does not inherit the previous blocked status (#1700)", async () => {
+  let runs = 0;
+  const engine = await boot({
+    vars: ENVELOPE_VARS,
+    responses: {
+      "senior:rebase": () => {
+        runs++;
+        return runs === 1 ? { status: "blocked", summary: "git fetch failed: 502 Bad Gateway", question: "network?" } : {};
+      },
+      "pr.rebase-failure": rebaseFailureWorker(),
+    },
+  });
+  await driveToRebase(engine);
+  assertEquals(runs, 2);
+  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("gw-merge-wait").hasCompletedElements("arm-merge");
+  const vars = instanceVars(engine);
+  assertEquals(vars.rebaseLastStatus ?? null, null, "the verdict-less retry must not carry the stale status");
+  assertEquals(vars.rebaseLastQuestion ?? null, null, "the verdict-less retry must not carry the stale question");
+});
+
+test("budget exhaustion after a successful rebase reports the budget, not a stale failure (#1700)", async () => {
+  const engine = await boot({
+    vars: { ...ENVELOPE_VARS, rebaseMax: 1 },
+    responses: {
+      "senior:rebase": { status: "rebased", summary: "Rebased onto main cleanly" },
+      "pr.rebase-failure": rebaseFailureWorker(),
+    },
+  });
+  await driveToRebase(engine);
+  await engine.publishMessage({ name: "merge-ready", correlationKey: "pr-1", variables: { mergeState: "conflict" } });
+  await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
+  const q = String(escalation(engine).question ?? "");
+  assertStringIncludes(q, "Rebase budget exhausted");
+  assert(!q.includes("Rebase failed"), `stale success classified as a failure: ${q}`);
+});

@@ -179,6 +179,7 @@
           <nano:extend name="rebaseLastSummary" type="string" optional="true" />
           <nano:extend name="rebaseLastQuestion" type="string" optional="true" />
           <nano:extend name="rebaseFailureLedger" type="string" optional="true" />
+          <nano:extend name="rebaseOutcome" type="string" optional="true" />
           <nano:extend name="agentSlaJobType" type="string" optional="true" />
           <nano:extend name="conflictStrategy" type="string" optional="true" />
         </nano:shape>
@@ -639,6 +640,7 @@
           <zeebe:input source="=&#34;merge&#34;" target="answerContext" />
           <zeebe:output source="=if answer = null or mergeState = &#34;conflict&#34; then null else (if starts with(lower case(trim(answer)), &#34;fix&#34;) and (string length(trim(answer)) = 3 or not(matches(substring(lower case(trim(answer)), 4, 1), &#34;[a-z0-9_]&#34;))) then trim(answer) else null)" target="mergeFixInstructions" />
           <zeebe:output source="=if answer = null or mergeState != &#34;conflict&#34; then null else (if trim(answer) = &#34;&#34; or matches(lower case(trim(answer)), &#34;^(retry|accept)[.!]?$&#34;) then null else trim(answer))" target="mergeRebaseInstructions" />
+          <zeebe:output source="=if answer = null or mergeState != &#34;conflict&#34; or trim(answer) = &#34;&#34; or matches(lower case(trim(answer)), &#34;^(retry|accept)[.!]?$&#34;) then rebaseRound else 0" target="rebaseRound" />
           <zeebe:output source="=null" target="status" />
           <zeebe:output source="=null" target="ciBlockedReconciled" />
           <zeebe:output source="=0" target="mergeStallRounds" />
@@ -917,7 +919,10 @@
             <zeebe:input source="=if (is defined(conflictStrategy)) then conflictStrategy else null" target="guardConflictStrategy" />
             <zeebe:input source="=if (is defined(conflictStrategyBrief)) then conflictStrategyBrief else null" target="guardConflictStrategyBrief" />
             <zeebe:input source="=ciFixMax" target="guardCiFixMax" />
-            <zeebe:input source="=if (is defined(mergeRebaseInstructions) and mergeRebaseInstructions != null) then 0 else rebaseRound" target="guardRebaseRound" />
+            <zeebe:input source="=null" target="status" />
+            <zeebe:input source="=null" target="summary" />
+            <zeebe:input source="=null" target="question" />
+            <zeebe:input source="=rebaseRound" target="guardRebaseRound" />
             <zeebe:input source="=rebaseMax" target="guardRebaseMax" />
             <zeebe:input source="=mergeRetryRound" target="guardMergeRetryRound" />
             <zeebe:input source="=mergeRetryMax" target="guardMergeRetryMax" />
