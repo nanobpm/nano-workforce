@@ -5,13 +5,12 @@
 
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { maybeUpdateBehindBranch } from "./behindBaseRemedy.ts";
+import { fileHotspotIssues, recordConflictObservation } from "./conflictHotspots.ts";
 import { resolveConvergedPrThreads } from "./convergedThreads.ts";
 import { TERMINAL_STATUSES } from "./delivery.ts";
 import { type EngineRest, engineHeaderSource } from "./engineAuth.ts";
 import { holdForForkCiApproval } from "./forkPr.ts";
 import { messageSubscriptionOpen } from "./gatePasses.ts";
-import { fileHotspotIssues, recordConflictObservation } from "./conflictHotspots.ts";
-import { conflictingFilesAgainstBase } from "./mergeTreeCheck.ts";
 import { cancelPendingAutoMerge, classifyMergeability, classifyPrLiveness, createIssue, dequeuePr, enqueueViaComment, ensureFreshHeadRun, type FreshHeadRunResult, fetchDraftHold, fetchDraftTransitionCount, fetchMergeGroupFailures, fetchPrFiles, fetchPrMeta, fetchPrState, fetchTrialMergeAlone, fetchViewerLogin, findIssuesByMarker, markPullRequestReady, nativeMergeArmed, type PrState } from "./github.ts";
 import { listIssueComments } from "./issuePrLink.ts";
 import { DEQUEUED_OUTCOME, hasOutstandingQueueEntry, outstandingQueueEntry, queueObservationGeneration, recordDequeued } from "./mergeAudit.ts";
@@ -19,6 +18,7 @@ import { mergeLanes, readExclusions } from "./mergeExclusion.ts";
 import { pendingSkewRoute, recordMergeGroupEviction, routedRow, skewRouteOverride } from "./mergeGroupSkew.ts";
 import { draftPromotionReady, type FreshHeadRunAction, freshHeadRunAction, headRunPresenceCount, loadMergeProtocol, loadMergeProtocolChecked, type MergeProtocol, withGithubRequiredChecks } from "./mergeProtocol.ts";
 import { type PrLaneDecision, planPrLane, taskDependencyDepths } from "./mergeTrain.ts";
+import { conflictingFilesAgainstBase } from "./mergeTreeCheck.ts";
 import { firstPendingDependency, newOverlapPassCache, reconcileOverlapLeaders, reconcileStrandedDepsWaiters, reevaluateOverlapOrdering, withDependencyLock } from "./overlapOrdering.ts";
 import { planTaskDeps, planTasks } from "./plan.ts";
 import { nativeArmProbeFor } from "./prProjection.ts";

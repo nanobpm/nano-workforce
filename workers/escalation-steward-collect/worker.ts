@@ -15,6 +15,7 @@
 import type { AppJobHandler, DataLayer } from "@nanobpm/urban";
 import { closerLookMaxRounds, countCloserLookRounds } from "../../app/closerLookSteward.ts";
 import { fetchFullVariableValue } from "../../app/deliveryGraphProgress.ts";
+import { fullVariableReader } from "../../app/escalationPasses.ts";
 import {
   claimEscalations,
   DEFAULT_MIN_AGE_MS,
@@ -30,7 +31,6 @@ import {
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { assessmentHeadFromQuestion } from "../../app/humanAssessment.ts";
 import { autoAcknowledgeClearedReadiness, isReadinessAutoAckCandidate, isReadinessAutoAckEligible, type ReadinessAutoAckDeps, readEscalatedProbe, reconcileReadinessAutoAcks } from "../../app/readinessAutoAck.ts";
-import { fullVariableReader } from "../../app/service.ts";
 import { type UserTaskRow, userTasks } from "../../app/userTasks.ts";
 import { probeRawOnce } from "../readiness-probe/worker.ts";
 
