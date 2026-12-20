@@ -966,7 +966,7 @@ The engine-debug tools come from the urban framework and front `__ENGINE__` (§5
 framework provides them; otherwise use the §5 curl searches or read `resources/processes/` from
 the checkout. **Never use `urban_debug_cancel_instance`**: use `cancelInstance` (§7).
 
-## Fork-PR conflict resolution (issue #1670)
+## 11. Fork-PR conflict resolution (issue #1670)
 
 A fork PR's workspace has `origin` = the contributor's fork, so a conflict-resolution round fetches the
 base through the `nano-base` remote, passes `--repo <base repo>` to every `gh` call, and under `merge`
