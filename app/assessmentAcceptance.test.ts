@@ -165,6 +165,31 @@ describe("acceptAssessment (issue #1699)", () => {
     assert.equal(w.completions.length, 1);
   });
 
+  it("the poller completing the task between the ledger read and openTask replays, not 404", async () => {
+    const w = world("wait-answer");
+    const r = await acceptAssessment(
+      {
+        ...io(w),
+        openTask: async () => {
+          w.completions.push({ completionId: 8, acceptor: "jwulf", elementId: "wait-answer", variables: { answer: "accept", assessmentHead: HEAD, assessmentPrKey: PR } });
+          w.task = null;
+          return null;
+        },
+      },
+      input,
+    );
+    assert.ok(r.ok);
+    assert.equal(r.outcome, "already-accepted");
+    assert.equal(r.completionId, 8);
+    assert.equal(w.posts.length, 0);
+  });
+
+  it("no task and no recorded acceptance is a 404", async () => {
+    const r = await acceptAssessment(io(world("wait-answer", { task: null })), input);
+    assert.equal(r.ok, false);
+    if (!r.ok) assert.equal(r.status, 404);
+  });
+
   it("the poller's marker resume winning the race is reported, not duplicated", async () => {
     const w = world("wait-merge-answer");
     const r = await acceptAssessment(

@@ -161,7 +161,13 @@ export async function acceptAssessment(io: AcceptAssessmentIo, input: AcceptAsse
   const recorded = await io.priorAcceptance(userTaskKey);
   if (recorded !== null) return replay(recorded, prKey, expected, false);
   const task = await io.openTask(userTaskKey);
-  if (task === null) return fail(404, "no open assessment task with that key");
+  if (task === null) {
+    // The poller may have completed the task (and deleted its projection) between the read above and
+    // openTask: re-read the ledger before reporting 404, so a recorded acceptance is still replayed.
+    const raced = await io.priorAcceptance(userTaskKey);
+    if (raced !== null) return replay(raced, prKey, expected, false);
+    return fail(404, "no open assessment task with that key");
+  }
 
   // 2. Validate the park, the head and the verdict.
   const workflow = assessmentWorkflow(task.elementId);
