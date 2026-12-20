@@ -294,8 +294,95 @@ function mountBulkSelect(doc) {
   run();
 }
 
+// ── Running version in the top bar (issue #1719) ─────────────────────────────────────────────────
+// The pinned @nanobpm/urban nav renders only table-count badges, not a text value, so the version
+// is layered on here (pages/app.js runs on EVERY page) next to the nav title. Its ONE source is
+// GET /app/api/version (operations/getVersion.ts → app/version.ts `buildVersionInfo`, the same data
+// `nwf version` reads) — nothing here derives a version on its own. Fetched once per page load; a
+// failed/guarded fetch simply shows nothing. No GitHub call is made.
+
+export const VERSION_PATH = "app/api/version";
+export const RELEASES_URL = "https://github.com/nanobpm/nano-workforce/releases";
+
+/** The release tag of a /version payload: the baked `gitTag`, else `v<version>`; null if unknown. */
+export function versionTag(info) {
+  if (!info || typeof info !== "object") return null;
+  if (typeof info.gitTag === "string" && info.gitTag.trim()) return info.gitTag.trim();
+  if (typeof info.version === "string" && info.version.trim()) {
+    const v = info.version.trim();
+    return v.startsWith("v") ? v : `v${v}`;
+  }
+  return null;
+}
+
+/** The GitHub release page for the running version (null when the version is unknown). */
+export function releaseUrl(info) {
+  const tag = versionTag(info);
+  return tag ? `${RELEASES_URL}/tag/${encodeURIComponent(tag)}` : null;
+}
+
+/** Tooltip detail: short git SHA, build time and process start time (whichever are known). */
+export function versionTooltip(info) {
+  const parts = [];
+  const tag = versionTag(info);
+  if (tag) parts.push(`nano-workforce ${tag}`);
+  if (typeof info?.gitSha === "string" && info.gitSha) parts.push(`commit ${info.gitSha.slice(0, 7)}`);
+  if (typeof info?.builtAt === "string" && info.builtAt) parts.push(`built ${info.builtAt}`);
+  if (typeof info?.startedAt === "string" && info.startedAt) parts.push(`started ${info.startedAt}`);
+  return parts.join("\n");
+}
+
+/** Render (idempotently) the version link into the document; returns the element or null. */
+export function renderVersion(doc, info) {
+  const tag = versionTag(info);
+  if (!tag) return null;
+  let a = doc.getElementById("nwf-version");
+  if (!a) {
+    a = doc.createElement("a");
+    a.id = "nwf-version";
+    a.className = "nwf-version";
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    const title = doc.querySelector(".pc-nav-title");
+    if (title) title.after(a);
+    else {
+      a.classList.add("nwf-version-floating");
+      doc.body.appendChild(a);
+    }
+  }
+  a.textContent = tag;
+  a.href = releaseUrl(info);
+  a.title = versionTooltip(info);
+  return a;
+}
+
+async function mountVersion(doc) {
+  try {
+    const r = await fetch(new URL(VERSION_PATH, new URL(".", import.meta.url)));
+    if (!r.ok) return;
+    const info = await r.json();
+    const place = () => renderVersion(doc, info);
+    // The nav may render after this script; wait for its title briefly, then fall back to floating.
+    if (doc.querySelector(".pc-nav-title")) return void place();
+    const obs = new MutationObserver(() => {
+      if (doc.querySelector(".pc-nav-title")) {
+        obs.disconnect();
+        place();
+      }
+    });
+    obs.observe(doc.body, { childList: true, subtree: true });
+    setTimeout(() => {
+      obs.disconnect();
+      place();
+    }, 3000);
+  } catch {
+    /* version is best-effort: never break the page */
+  }
+}
+
 if (typeof document !== "undefined") {
   applyTheme(document, readStored());
   mountPicker(document);
   mountBulkSelect(document);
+  mountVersion(document);
 }
