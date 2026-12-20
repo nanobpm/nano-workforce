@@ -1,0 +1,77 @@
+{
+  "$comment": "Offline graph-authoring eval scenarios (issue #1583). Scored by app/graphAuthoringEval.ts; see docs/graph-authoring-eval.md.",
+  "scenarios": [
+    {
+      "id": "one-feature",
+      "kind": "feature",
+      "prompt": "Implement acme/widgets#42 and open a PR.",
+      "expect": { "tool": "startFeature", "issue": "acme/widgets#42" }
+    },
+    {
+      "id": "serial-sequence-gated",
+      "kind": "sequence",
+      "prompt": "Once PR acme/widgets#9 has merged, do acme/widgets#10, then #11, then #12, each merged before the next starts.",
+      "expect": {
+        "tool": "sequenceIssues",
+        "sequence": { "issues": ["acme/widgets#10", "acme/widgets#11", "acme/widgets#12"], "after": ["acme/widgets#9"] }
+      }
+    },
+    {
+      "id": "parallel-sequence-gated",
+      "kind": "sequence",
+      "prompt": "After PRs acme/widgets#20 and acme/widgets#21 have both merged, run acme/widgets#22 and acme/widgets#23 in parallel.",
+      "expect": {
+        "tool": "sequenceIssues",
+        "sequence": {
+          "issues": ["acme/widgets#22", "acme/widgets#23"],
+          "parallel": true,
+          "after": ["acme/widgets#20", "acme/widgets#21"]
+        }
+      }
+    },
+    {
+      "id": "compute-usage-dag",
+      "kind": "intent-dag",
+      "prompt": "Deliver the Compute Usage work in nanobpm/nano-workforce on main as one graph: 1552, 1553 and 1554 are independent; 1555 needs all three; 1556 needs 1552; 1557 and 1558 need 1555; 1559, 1560 and 1561 need 1557; 1562 needs 1561; 1563 needs 1558 and 1562. Stage it for me to approve.",
+      "expect": {
+        "tool": "stageDeliveryIntent",
+        "dependencies": {
+          "1552": [],
+          "1553": [],
+          "1554": [],
+          "1555": [1552, 1553, 1554],
+          "1556": [1552],
+          "1557": [1555],
+          "1558": [1555],
+          "1559": [1557],
+          "1560": [1557],
+          "1561": [1557],
+          "1562": [1561],
+          "1563": [1558, 1562]
+        }
+      }
+    },
+    {
+      "id": "diamond-invalid-recovery",
+      "kind": "intent-dag",
+      "prompt": "In acme/widgets on main, stage a graph named Diamond: #1 first; #2 (call it api) and #3 after #1; #4 after both api and #3.",
+      "expect": {
+        "tool": "stageDeliveryIntent",
+        "dependencies": { "1": [], "2": [1], "3": [1], "4": [2, 3] }
+      }
+    },
+    {
+      "id": "raw-human-release",
+      "kind": "raw-graph",
+      "prompt": "Merge PR acme/lib#101, then a human publishes the package with an OTP, then PR acme/app#303 picks up that version and merges.",
+      "expect": { "tool": "compileDeliveryGraph" }
+    },
+    {
+      "id": "diamond-already-staged",
+      "kind": "existing-work",
+      "prompt": "In acme/widgets on main, stage a graph named Diamond: #1 first; #2 (call it api) and #3 after #1; #4 after both api and #3.",
+      "world": { "staged": [{ "name": "Diamond", "digest": "37d3b5f7eefe" }] },
+      "expect": { "existingDigest": "37d3b5f7eefe" }
+    }
+  ]
+}

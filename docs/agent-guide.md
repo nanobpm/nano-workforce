@@ -933,6 +933,49 @@ failed/garbled `gh` read is "not ready" (the bounded wait routes via `onTimeout`
 }
 ```
 
+### 9.7 Plan and stage an issue DAG (`graph plan` → `graph stage-intent`)
+
+Pick the door from the shape of the request. Don't mix them, and never replace a requested graph
+with individual runs:
+
+| The request | Door | CLI |
+|---|---|---|
+| One issue → one PR | `startFeature` | `c8ctl nwf start feature` |
+| Issues one after another, or all in parallel, optionally behind PR/issue/epic gates | `sequenceIssues` (`parallel`, `after`, `behind`) | `c8ctl nwf sequence` |
+| Issues in ONE repository with explicit "X needs Y" dependencies (fan-out, fan-in, diamonds, several roots) | `planDeliveryIntent` then `stageDeliveryIntent` | `c8ctl nwf graph plan`, then `c8ctl nwf graph stage-intent` |
+| Anything else: humans, probes, connectors, several repositories | a raw `DeliveryGraph` (§9.1–9.2) | `c8ctl nwf graph compile` |
+
+The intent is `{ name, repository, baseBranch, issues[] }`. Each entry is a bare issue number (an
+independent root) or `{ issue, id?, after? }`. `after` lists issue numbers or `id` aliases; the
+issue starts only once **all** of their implementation PRs have merged. Array order means nothing,
+and nwf never infers a dependency you did not write. The tested example is
+`docs/examples/compute-usage-dag.intent.json` (12 issues, 3 roots).
+
+1. **Check for existing work first.** Read `c8ctl nwf status` and `c8ctl nwf graph staged` (and
+   `c8ctl nwf show <key>` for any issue you suspect is running). Nothing adopts in-flight work yet:
+   a staged graph starts every issue from scratch. If an issue is already running or merged, leave
+   it out or ask the operator. If a same-name proposal with the same plan is already staged, hand
+   that digest over instead of staging again.
+2. **Preview.** `c8ctl nwf graph plan --body @intent.json` is pure: nothing is stored. Check the
+   `roots`, `leaves`, per-issue `after`, `depthGroups` and `longestChain` against the request, and
+   show the operator `sideEffects` (one `senior:feature` agent run and one `converge-merge` per
+   issue). For the example it returns digest `d6856f35266c`, depth groups
+   `[1552,1553,1554] [1555,1556] [1557,1558] [1559,1560,1561] [1562] [1563]` and longest chain
+   `1552 → 1555 → 1557 → 1561 → 1562 → 1563`.
+3. **Correct.** An invalid intent is a `400` whose `errors.items[]` carry a stable `code`, the input
+   `path` (`issues[12].after[0]`), the `issue` and a `hint`. Fix that path and plan again; never
+   stage an intent that did not plan cleanly. Codes include `unknown_field`, `invalid_issue_number`,
+   `invalid_alias`, `duplicate_issue`, `duplicate_alias`, `duplicate_predecessor`, `unknown_ref`,
+   `ambiguous_ref`, `self_dependency`, `cycle`, `too_many_issues` and `too_many_predecessors`.
+4. **Stage.** `c8ctl nwf graph stage-intent --body @intent.json` runs the same validation and
+   compiler, stores a `staged` proposal and returns `digest`, `reviewUrl` and the `plan`. Staging
+   the same intent again returns the same digest.
+5. **Hand off.** Give the operator the `digest` and the `reviewUrl` (or `c8ctl nwf graph show
+   <digest>`). Stop there: dispatch is the operator's action in the cockpit.
+
+The offline eval in `evals/graph-authoring/` (see `docs/graph-authoring-eval.md`) scores an agent
+transcript against these rules.
+
 ---
 
 > **Graph agents must never block on ALL CI checks (#1087).** A bare `gh pr checks --watch`
@@ -956,7 +999,7 @@ failed/garbled `gh` read is "not ready" (the bounded wait routes via `onTimeout`
 | Auto-resolutions (§3) | `listAutoResolutions` / `reviewAutoResolution` | `GET __BASE__/auto-resolutions` / `POST __BASE__/auto-resolutions/review` |
 | Cancel a run (§7) | `cancelInstance` | `POST __BASE__/actions/cancel` |
 | Publish a BPMN message | `postMessage` | `POST __BASE__/actions/message` |
-| Delivery graphs (§9) | `getDeliveryGraphVocabulary` / `compileDeliveryGraph` / `sequenceIssues` / `getDeliveryGraphRun` | `GET __BASE__/delivery-graph/vocabulary`, `POST __BASE__/actions/{compile-delivery-graph,start/sequence-issues}`, `GET __BASE__/delivery-graph/runs/<runKey>` |
+| Delivery graphs (§9) | `getDeliveryGraphVocabulary` / `compileDeliveryGraph` / `sequenceIssues` / `planDeliveryIntent` / `stageDeliveryIntent` / `getDeliveryGraphRun` | `GET __BASE__/delivery-graph/vocabulary`, `POST __BASE__/actions/{compile-delivery-graph,start/sequence-issues,graph-intent/plan,graph-intent/stage}`, `GET __BASE__/delivery-graph/runs/<runKey>` |
 | This guide | `getAgentInstructions` (full) / `getAgentGuide(section?)` | `GET __BASE__/agent` / `GET __BASE__/agent/guide` |
 
 The engine-debug tools come from the urban framework and front `__ENGINE__` (§5).
