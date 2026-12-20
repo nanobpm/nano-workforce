@@ -961,3 +961,39 @@ test("issue #1526 review: a release after a successful collection verifies a cle
     assertEquals(fixes[0]?.verified, [9]);
   });
 });
+
+test("issue #1623: a sweep left `collected` by an analyst timeout is resumed by the next sweep's analysis", async () => {
+  await withData(async (data) => {
+    const empty = {
+      searchAgentInstancesPage: async () => ({ items: [], page: {} }),
+      searchAgentInstanceHistoryPage: async () => ({ items: [], page: {} }),
+      searchJobs: async () => [],
+      searchIncidents: async () => [],
+    } as never;
+    // Sweep T1 collected a post-deploy signal; its analyst SLA elapsed, so it stays `collected`.
+    await data
+      .open()
+      .exec("INSERT INTO friction_sweeps (sweep_key, window_start, window_end, status, runs_swept, signal_count, digest, created_at, updated_at) VALUES ('T1', ?, ?, 'collected', 1, 1, 'd', ?, ?)", [
+        "2026-01-01T00:00:00.000Z",
+        "2026-01-01T12:00:00.000Z",
+        "2026-01-01T12:00:00.000Z",
+        "2026-01-01T12:00:00.000Z",
+      ]);
+    await insertSignal(data, "stranded", "fp-stranded", "2026-01-01T06:00:00.000Z", "T1");
+    // T1's release step (reached via the analyst-SLA boundary) marks it `unanalysed`.
+    const t1Now = new Date("2026-01-01T12:30:00.000Z");
+    assertEquals((await acquireLease(data, empty, "T1", t1Now, CONFIG.leaseMs)).acquired, true);
+    const { github } = githubStub();
+    assert(await replayAndRelease(data, "T1", { github, config: CONFIG }, () => t1Now));
+    assertEquals(data.source().db.all<{ status: string }>("SELECT status FROM friction_sweeps WHERE sweep_key = 'T1'")[0]?.status, "unanalysed");
+    // The next sweep finds nothing new, yet must re-run analysis over T1's stranded signals.
+    const res = await collectFriction({ data, engine: empty, sweepKey: "S2", now: new Date("2026-01-02T00:00:00.000Z"), config: CONFIG, baseUrl: "http://h" });
+    assertEquals(res.status, "collected");
+    assertEquals(res.signalCount, 1);
+    assert(res.digest.includes("fp-stranded"), res.digest);
+    const sweeps = new Map(data.source().db.all<{ sweep_key: string; status: string }>("SELECT sweep_key, status FROM friction_sweeps").map((r) => [r.sweep_key, r.status]));
+    assertEquals(sweeps.get("T1"), "resumed");
+    assertEquals(sweeps.get("S2"), "collected");
+    assertEquals(observedSignalCounts(data, "S2", ["fp-stranded"]).occurrences, 1, "the filer recounts the adopted signals under the resuming sweep");
+  });
+});
