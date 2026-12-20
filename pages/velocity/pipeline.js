@@ -104,6 +104,9 @@ export function mountPipeline(host, opts = {}) {
         signal: request.signal,
         headers: opts.hookSecret ? { "x-hook-secret": opts.hookSecret } : {},
       });
+      // A superseded (aborted) request's late answer must never touch shared state — not even the
+      // authorization stop flag, or a stale 401 would silently end the current request's polling.
+      if (request.signal.aborted) return;
       if (res.status === 401 || res.status === 403) stopped = true;
       if (!res.ok) throw new Error("pipeline unavailable");
       const json = await res.json();

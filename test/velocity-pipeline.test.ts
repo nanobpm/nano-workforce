@@ -137,3 +137,36 @@ test("mountPipeline: a failure retries on the poll interval, but an authorizatio
   }
   mock.timers.reset();
 });
+
+test("mountPipeline: a superseded request's late authorization failure never stops polling", async () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  const { document, host } = mountHost();
+  const calls: Array<{ since: string | null; resolve: (status: number) => void }> = [];
+  const fetchFn = (url: URL) =>
+    new Promise((resolve) => {
+      const since = url.searchParams.get("since");
+      calls.push({ since, resolve: (status) => resolve({ ok: status === 200, status, json: async () => body(since ?? "") }) });
+    });
+  const stop = mountPipeline(host, { fetch: fetchFn, dataUrl: "http://x/app/api/pipeline" });
+  try {
+    const select = host.querySelector("select");
+    if (select) Object.defineProperty(select, "value", { value: "7d" });
+    select?.dispatchEvent(new document.defaultView.Event("change"));
+    calls[1]?.resolve(200);
+    await settle();
+    calls[0]?.resolve(401);
+    await settle();
+    assert(!host.querySelector("[role=status]")?.textContent?.includes("Access denied"), "no access-denied from a superseded request");
+    mock.timers.tick(30_000);
+    await settle();
+    assertEquals(calls.length, 3, "the current request keeps polling");
+    calls[2]?.resolve(200);
+    await settle();
+    mock.timers.tick(30_000);
+    await settle();
+    assertEquals(calls.length, 4, "polling survives past the next successful cycle");
+  } finally {
+    stop();
+    mock.timers.reset();
+  }
+});
