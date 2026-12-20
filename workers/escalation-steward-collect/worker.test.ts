@@ -16,6 +16,10 @@ import handler from "./worker.ts";
 
 const APP_ROOT = resolve(import.meta.dirname, "..", "..");
 
+/** A user task's EFFECTIVE variable rows (one per name, nearest scope wins), keyed by user task key and
+ *  served by the stub's `searchVariables({ userTaskKey })` like the engine's effective-variables search. */
+const engineVars: Record<string, { name: string; value: string; scopeKey: string }[]> = {};
+
 async function withApp(
   fn: (data: DataLayer, run: (vars?: Record<string, unknown>, activeSteward?: string[]) => Promise<{ eligibleCount: number; claimed: string[]; skippedOverlap: boolean }>) => Promise<void>,
 ): Promise<void> {
@@ -31,6 +35,10 @@ async function withApp(
             : [];
           return Promise.resolve(list);
         },
+        // Only the effective (per-user-task) search is served: a process-wide read would see retained
+        // task-local and sibling scopes, so the reader must never fall back to it (#1638 review).
+        searchVariables: (filter: { userTaskKey?: string; name: string }) =>
+          Promise.resolve(filter.userTaskKey ? (engineVars[filter.userTaskKey] ?? []).filter((r) => r.name === filter.name) : []),
       };
       const job = { jobKey: "J-1", processInstanceKey: "PI-THIS", variables: vars };
       return (await handler(job as never, { data: app.db, engine: engine as never, log: { info: () => {}, warn: () => {}, error: () => {} } } as never)) as {
@@ -579,36 +587,53 @@ test("collect worker: a revert during the open-task read is not undone by a fres
   );
 });
 
+/** Wrap `data` so every SQL `DELETE FROM "task_completions"` (the guarded rollback in
+ *  `completeUserTaskAttributed`, issued through `open().exec`) fails; `faults()` counts the injections
+ *  so a test can assert the failure path was really exercised (review r4991262106). */
+function failTaskCompletionDeletes<D extends { open: () => unknown }>(data: D): { data: D; faults: () => number } {
+  let faults = 0;
+  const wrapped = new Proxy(data, {
+    get(target, prop, recv) {
+      const v: unknown = Reflect.get(target, prop, recv);
+      if (prop !== "open" || typeof v !== "function") return typeof v === "function" ? v.bind(target) : v;
+      return (...args: unknown[]) => {
+        const db: unknown = Reflect.apply(v, target, args);
+        if (typeof db !== "object" || db === null) return db;
+        return new Proxy(db, {
+          get(dt, p, r) {
+            const f: unknown = Reflect.get(dt, p, r);
+            if (typeof f !== "function") return f;
+            if (p !== "exec") return f.bind(dt);
+            return (sql: string, ...rest: unknown[]) => {
+              if (/^\s*DELETE FROM "task_completions"/.test(sql)) {
+                faults++;
+                return Promise.reject(new Error("db locked"));
+              }
+              return Reflect.apply(f, dt, [sql, ...rest]);
+            };
+          },
+        });
+      };
+    },
+  });
+  return { data: wrapped, faults: () => faults };
+}
+
 test("autoAcknowledgeClearedReadiness: a failed rollback delete never leaves two attribution rows (review r4991147770)", async () => {
   const { autoAcknowledgeClearedReadiness } = await import("../../app/readinessAutoAck.ts");
   const { taskCompletions } = await import("../../app/agentCompletion.ts");
   await withReadinessApp(false, async (data) => {
     const [row] = await data.open().query<UserTaskRowForTest>(`SELECT * FROM "user_tasks" WHERE "user_task_key" = 'UT-RD'`);
     // The rollback DELETE fails, so the attribution row written before the engine call survives.
-    const failingDelete = new Proxy(data, {
-      get(target, prop, recv) {
-        if (prop !== "table") {
-          const v: unknown = Reflect.get(target, prop, recv);
-          return typeof v === "function" ? v.bind(target) : v;
-        }
-        return (name: string, pk: string) => {
-          const t = target.table(name, pk);
-          if (name !== "task_completions") return t;
-          return new Proxy(t, { get: (tt, p, r) => {
-            if (p === "delete") return () => Promise.reject(new Error("db locked"));
-            const v: unknown = Reflect.get(tt, p, r);
-            return typeof v === "function" ? v.bind(tt) : v;
-          } });
-        };
-      },
-    });
+    const failingDelete = failTaskCompletionDeletes(data);
     const engine = { completeUserTask: () => Promise.reject(new Error("socket hang up")) };
     const out = await autoAcknowledgeClearedReadiness(
-      { data: failingDelete, engine: engine as never, readProbe: () => Promise.resolve({ kind: "issue" }), runProbe: () => Promise.resolve({ ready: true, detail: "closed" }) },
+      { data: failingDelete.data, engine: engine as never, readProbe: () => Promise.resolve({ kind: "issue" }), runProbe: () => Promise.resolve({ ready: true, detail: "closed" }) },
       [row as never],
       "NEW",
     );
     assertEquals(out[0].outcome, "fenced");
+    assertEquals(failingDelete.faults() > 0, true, "the rollback DELETE fault must actually fire");
     const ledger = await taskCompletions(data).find({ user_task_key: "UT-RD" });
     assertEquals(ledger.map((r) => r.actor_id), ["escalation-steward:NEW"]);
   });
@@ -620,23 +645,7 @@ test("autoAcknowledgeClearedReadiness: a reverted row surviving a failed rollbac
   await withReadinessApp(false, async (data) => {
     const [row] = await data.open().query<UserTaskRowForTest>(`SELECT * FROM "user_tasks" WHERE "user_task_key" = 'UT-RD'`);
     // The rollback DELETE fails, so the attribution row written before the engine call survives.
-    const failingDelete = new Proxy(data, {
-      get(target, prop, recv) {
-        if (prop !== "table") {
-          const v: unknown = Reflect.get(target, prop, recv);
-          return typeof v === "function" ? v.bind(target) : v;
-        }
-        return (name: string, pk: string) => {
-          const t = target.table(name, pk);
-          if (name !== "task_completions") return t;
-          return new Proxy(t, { get: (tt, p, r) => {
-            if (p === "delete") return () => Promise.reject(new Error("db locked"));
-            const v: unknown = Reflect.get(tt, p, r);
-            return typeof v === "function" ? v.bind(tt) : v;
-          } });
-        };
-      },
-    });
+    const failingDelete = failTaskCompletionDeletes(data);
     const engine = {
       completeUserTask: async () => {
         await data.open().exec(`UPDATE "task_completions" SET "reverted" = 1, "reverted_by" = 'alice' WHERE "user_task_key" = 'UT-RD'`);
@@ -644,11 +653,34 @@ test("autoAcknowledgeClearedReadiness: a reverted row surviving a failed rollbac
       },
     };
     const out = await autoAcknowledgeClearedReadiness(
-      { data: failingDelete, engine: engine as never, readProbe: () => Promise.resolve({ kind: "issue" }), runProbe: () => Promise.resolve({ ready: true, detail: "closed" }) },
+      { data: failingDelete.data, engine: engine as never, readProbe: () => Promise.resolve({ kind: "issue" }), runProbe: () => Promise.resolve({ ready: true, detail: "closed" }) },
       [row as never],
       "NEW",
     );
     assertEquals(out[0].outcome, "fenced");
+    assertEquals(failingDelete.faults() > 0, true, "the rollback DELETE fault must actually fire");
+    const ledger = await taskCompletions(data).find({ user_task_key: "UT-RD" });
+    assertEquals(ledger.map((r) => [r.actor_id, r.reverted]), [["escalation-steward:NEW", 1]]);
+  });
+});
+
+test("autoAcknowledgeClearedReadiness: an operator revert during a SUCCESSFUL engine call is never recorded (review r4991262091)", async () => {
+  const { autoAcknowledgeClearedReadiness } = await import("../../app/readinessAutoAck.ts");
+  const { taskCompletions } = await import("../../app/agentCompletion.ts");
+  await withReadinessApp(false, async (data) => {
+    const [row] = await data.open().query<UserTaskRowForTest>(`SELECT * FROM "user_tasks" WHERE "user_task_key" = 'UT-RD'`);
+    const engine = {
+      completeUserTask: async () => {
+        await data.open().exec(`UPDATE "task_completions" SET "reverted" = 1, "reverted_by" = 'alice' WHERE "user_task_key" = 'UT-RD'`);
+      },
+    };
+    const out = await autoAcknowledgeClearedReadiness(
+      { data, engine: engine as never, readProbe: () => Promise.resolve({ kind: "issue" }), runProbe: () => Promise.resolve({ ready: true, detail: "closed" }) },
+      [row as never],
+      "NEW",
+    );
+    assertEquals(out[0].outcome, "fenced");
+    assertEquals((await escalationAutoResolutions(data).find({ user_task_key: "UT-RD" })).length, 0);
     const ledger = await taskCompletions(data).find({ user_task_key: "UT-RD" });
     assertEquals(ledger.map((r) => [r.actor_id, r.reverted]), [["escalation-steward:NEW", 1]]);
   });
@@ -673,5 +705,34 @@ test("autoAcknowledgeClearedReadiness: a successful rollback keeps an operator-r
     assertEquals(out[0].outcome, "fenced");
     const ledger = await taskCompletions(data).find({ user_task_key: "UT-RD" });
     assertEquals(ledger.map((r) => [r.actor_id, r.reverted]), [["escalation-steward:NEW", 1]]);
+  });
+});
+
+for (const elementId of ["wait-merge-answer", "wait-answer", "escalation"]) {
+  test(`collect worker: attaches priorAgentResult for a ${elementId} task (issue #1635)`, async () => {
+    await withApp(async (data, run) => {
+      const pk = `PI-PRIOR-${elementId}`;
+      engineVars[`UT-${elementId}`] = [
+        { name: "status", value: JSON.stringify("escalated"), scopeKey: pk },
+        { name: "summary", value: JSON.stringify("x".repeat(5000) + " duplicates o/r#1608 which already merged"), scopeKey: "EI-1" },
+        { name: "question", value: JSON.stringify("could not resolve conflicts"), scopeKey: pk },
+      ];
+      await seedEscalation(data, { userTaskKey: `UT-${elementId}`, processKey: pk, optedIn: true, elementId, formKey: elementId === "escalation" ? "escalation" : "pr-escalation" });
+      const out = await run();
+      assertEquals(out.claimed.length, 1);
+      const prior = JSON.parse(out.claimed[0]).priorAgentResult;
+      assertEquals(prior.status, "escalated");
+      assertEquals(prior.question, "could not resolve conflicts");
+      assertEquals(prior.summary.endsWith("which already merged"), true);
+      assertEquals(Buffer.byteLength(prior.summary.slice(1), "utf8") <= 4096, true);
+    });
+  });
+}
+
+test("collect worker: priorAgentResult is null when the agent reported nothing", async () => {
+  await withApp(async (data, run) => {
+    await seedEscalation(data, { userTaskKey: "UT-NONE", processKey: "PI-NONE", optedIn: true });
+    const out = await run();
+    assertEquals(JSON.parse(out.claimed[0]).priorAgentResult, null);
   });
 });

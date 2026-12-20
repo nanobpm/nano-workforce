@@ -12,7 +12,7 @@ import { dispatchDeliveryGraphRun, relaunchBranchScope } from "./deliveryGraphDi
 import { isStaleLaunchClaim } from "./deliveryGraphRun.ts";
 import { noopLog } from "../test/log.ts";
 
-function makeApp(opts: { failIdentityWrite?: boolean; reconcileReadThrows?: { on: boolean }; liveOriginal?: { processInstanceKey: string; runKey: string | null; processDefinitionId?: string }; instanceStates?: Map<string, string>; onInstanceRead?: () => void } = {}) {
+function makeApp(opts: { failIdentityWrite?: boolean; reconcileReadThrows?: { on: boolean }; liveOriginal?: { processInstanceKey: string; runKey: string | null; processDefinitionId?: string }; instanceStates?: Map<string, string>; onInstanceRead?: () => void; activeElements?: Map<string, string[]> } = {}) {
   const tables = new Map<string, Record<string, unknown>[]>();
   const started: { processDefinitionId: string; variables?: Record<string, unknown> }[] = [];
   const cancelled: string[] = [];
@@ -68,6 +68,15 @@ function makeApp(opts: { failIdentityWrite?: boolean; reconcileReadThrows?: { on
           Promise.resolve().then(() => {
             // The ended-run settle CAS (settleEndedRunningRun, issue #1111): guarded on the observed
             // (`status='running'`, `process_key`) snapshot.
+            // The terminal-row reopen CAS (reopenMisclassifiedTerminalRun, issue #1494): guarded on the
+            // observed (`status`, `process_key`) snapshot.
+            if (sql.includes('"engine_mismatch" = ?') && sql.includes('AND "status" = ? AND "process_key" = ?')) {
+              const [status, phase, engineMismatch, updatedAt, key, observed, processKey] = params;
+              const row = (tables.get("delivery_graph_runs") ?? []).find((r) => r["run_key"] === key);
+              if (!row || row["status"] !== observed || row["process_key"] !== processKey) return { changed: 0 };
+              Object.assign(row, { status, phase, phase_node_id: null, engine_mismatch: engineMismatch, updated_at: updatedAt });
+              return { changed: 1 };
+            }
             if (sql.includes('AND "status" = \'running\' AND "process_key" = ?')) {
               const [status, phase, updatedAt, key, processKey] = params;
               const row = (tables.get("delivery_graph_runs") ?? []).find((r) => r["run_key"] === key);
@@ -151,6 +160,16 @@ function makeApp(opts: { failIdentityWrite?: boolean; reconcileReadThrows?: { on
       // instance (a dispatch that died after createInstance but before stamping the key) so the test can
       // assert the relaunch cancels it. `liveOriginal.runKey === null` models an instance whose runKey
       // variable is absent/unreadable — it must NOT be cancelled (unproven ownership).
+      // Issue #1494: element instances still ACTIVE under an instance the engine reports ended.
+      searchElementInstances: (filter?: { processInstanceKey?: string; state?: string }) =>
+        Promise.resolve(
+          (opts.activeElements?.get(filter?.processInstanceKey ?? "") ?? []).map((elementId, i) => ({
+            elementInstanceKey: `EI-${i}`,
+            processInstanceKey: filter?.processInstanceKey,
+            elementId,
+            state: "ACTIVE",
+          })),
+        ),
       searchProcessInstances: (filter?: { processDefinitionId?: string; state?: string; processInstanceKeys?: string[] }) =>
         filter?.processInstanceKeys !== undefined
           ? Promise.resolve(opts.onInstanceRead?.()).then(() =>
@@ -519,6 +538,29 @@ test("#1111 dispatchDeliveryGraphRun: a run whose instance COMPLETED (poller not
   assertEquals(again.processInstanceKey, "PI-2");
   assertEquals(started.length, 2);
   assertEquals(runs()[0].process_key, "PI-2");
+});
+
+test("#1494 dispatchDeliveryGraphRun: a `done` row whose instance still has ACTIVE elements is reopened running and short-circuits — no replacement launch", async () => {
+  const instanceStates = new Map<string, string>();
+  const activeElements = new Map<string, string[]>();
+  const { app, started, runs } = makeApp({ instanceStates, activeElements });
+  const first = await dispatchDeliveryGraphRun(app, SIDE_EFFECTING, { repoless: true });
+  assert(first.ok);
+  // The row was (mis)settled `done` while the engine still lists live gate elements.
+  instanceStates.set("PI-1", "COMPLETED");
+  activeElements.set("PI-1", ["n3-probe"]);
+  Object.assign(runs()[0], { status: "done", phase: "Completed" });
+  const again = await dispatchDeliveryGraphRun(app, SIDE_EFFECTING, { repoless: true });
+  assert(again.ok && again.alreadyRunning, "a run with live elements must short-circuit, never relaunch");
+  assertEquals(started.length, 1);
+  assertEquals(runs()[0].status, "running");
+  assertEquals(runs()[0].engine_mismatch, "COMPLETED: n3-probe");
+  // Once the elements are gone the row is a genuine terminal: a re-dispatch relaunches as before.
+  activeElements.delete("PI-1");
+  Object.assign(runs()[0], { status: "done", engine_mismatch: null });
+  const relaunch = await dispatchDeliveryGraphRun(app, SIDE_EFFECTING, { repoless: true });
+  assert(relaunch.ok && !relaunch.alreadyRunning);
+  assertEquals(started.length, 2);
 });
 
 test("#1111 dispatchDeliveryGraphRun: a run whose instance TERMINATED out of band is closed and relaunched; an UNKNOWN instance state is never treated as ended", async () => {

@@ -349,6 +349,15 @@ test("cmpVersion: numeric dotted compare (0.9 < 0.54 < 0.60), matching nano-ide 
   assertEquals(cmpVersion("1.2", "1.2.0"), 0);
 });
 
+test("cmpVersion/cmpSemver: core components above 2^53 compare exactly (#1617)", () => {
+  // Number() collapses both to 9007199254740992 — a lossy compare would call them equal.
+  assert(cmpVersion("9007199254740992.0.0", "9007199254740993.0.0") < 0);
+  assert(cmpVersion("1.9007199254740993.0", "1.9007199254740992.0") > 0);
+  assert(cmpVersion("1.0.9007199254740993", "1.0.9007199254740992") > 0);
+  assertEquals(cmpVersion("9007199254740993.0", "9007199254740993"), 0);
+  assert(cmpSemver("9007199254740993.0.0-beta.1", "9007199254740992.0.0") > 0);
+});
+
 test("newestPublishedVersion: picks the highest version of the named package only", () => {
   const releases = [rel("@nanobpm/urban@0.9.0", []), rel("@nanobpm/urban@0.54.0", []), rel("@nanobpm/other@9.9.9", [])];
   assertEquals(newestPublishedVersion("@nanobpm/urban", releases), "0.54.0");

@@ -42,7 +42,7 @@
 import { and, caseWhen, col, countWhere, defineReadModel, defineRollup, type Expr, eq, fromTable, gt, isNotNull, lit, not, or, type ReadModel, type Rollup, rcol, when } from "@nanobpm/urban";
 import { DELIVERY_GRAPH_TERMINAL_STATUSES } from "./deliveryGraphRun.ts";
 import { TERMINAL_STATUSES } from "./deliveryStatuses.ts";
-import { deriveAckOpenExpr, deriveListBucketExpr } from "./listBucket.ts";
+import { deriveAckOpenFromTerminal, deriveListBucketFromTerminal } from "./listBucket.ts";
 import { PR_TRACKING_RELATION } from "./planRollups.ts";
 import { cancellationProvenance, cancelledStatusExpr, RUN_TERMINAL_STATUS, runCancellationByKey, runCancellationLookup } from "./runTerminal.ts";
 
@@ -106,7 +106,21 @@ export const CANCELLATION_LOOKUP = "cx";
  * `derived_status`. Single source of truth for the name so the derivation can't drift from it. */
 export const EFFECTIVE_STATUS_COLUMN = "derived_status";
 
-const ds = col(EFFECTIVE_STATUS_COLUMN);
+/** The engine state/element mismatch flag column (issue #1494) on the base row. */
+export const ENGINE_MISMATCH_COLUMN = "engine_mismatch";
+
+/** The effective status the derivation classifies on: the tracking VIEW's `derived_status`, except a
+ * run whose base row is still `running` with an engine state/element mismatch flagged (the engine says
+ * COMPLETED/TERMINATED yet elements are still ACTIVE) stays `running` — the urban terminal edge must not
+ * render it Done while its gates poll. The SQL twin of `effectiveDeliveryRunStatus`
+ * (app/deliveryGraphRun.ts). */
+const ds: Expr = caseWhen(
+  [when(and(eq(col("status"), lit("running")), isNotNull(col(ENGINE_MISMATCH_COLUMN))), lit("running"))],
+  col(EFFECTIVE_STATUS_COLUMN),
+);
+
+/** `ds IN (…terminal)` over the mismatch-aware effective status. */
+const terminal: Expr = or(...DELIVERY_GRAPH_TERMINAL_STATUSES.map((s) => eq(ds, lit(s))));
 
 /** Whether a member PR of the run is still in flight — `prs_in_flight > 0` on the rollup lookup (0 on a
  * LEFT-JOIN miss, so a run with no attached PRs reads not-in-flight). Tempers a `running` run to
@@ -162,12 +176,12 @@ export type DeliveryGraphReadModelDerivedColumn = (typeof DELIVERY_GRAPH_READ_MO
  * oracle (app/listBucket.ts, issue #641) parameterised by {@link DELIVERY_GRAPH_TERMINAL_STATUSES}, so
  * this grid's activeness predicate is byte-for-byte the same rule Features/Epics/PRs use — retiring the
  * `status IN ('awaiting-approval','running')` allowlist the pages filtered before. */
-const listBucket: Expr = deriveListBucketExpr(EFFECTIVE_STATUS_COLUMN, DELIVERY_GRAPH_TERMINAL_STATUSES);
+const listBucket: Expr = deriveListBucketFromTerminal(terminal);
 
 /** The operator "Dismiss" affordance flag — `1` IFF the run is terminal AND not yet acknowledged (so
  * the page's `showWhenField` Dismiss button renders only for a terminal-but-unacknowledged run), else
  * `0`. */
-const ackOpen: Expr = deriveAckOpenExpr(EFFECTIVE_STATUS_COLUMN, DELIVERY_GRAPH_TERMINAL_STATUSES);
+const ackOpen: Expr = deriveAckOpenFromTerminal(terminal);
 
 /**
  * The declare-once `delivery_graph_read_model` derived columns. `selectBaseColumns: false` because the

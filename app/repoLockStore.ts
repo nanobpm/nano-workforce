@@ -8,6 +8,7 @@
 // release racing in this process can never both read the same snapshot and over-grant.
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
+import { effectiveDeliveryRunStatus } from "./deliveryGraphRun.ts";
 import { activeStatusesFor, trackingTargetFor } from "./instanceTracking.ts";
 import { parsePr } from "./prParse.ts";
 import { type LockEntry, type LockMode, planGrants } from "./repoLock.ts";
@@ -86,14 +87,44 @@ export const normaliseRepo = (repo: string): string => repo.trim().toLowerCase()
 const repoChains = new Map<string, Promise<void>>();
 const repoHeld = new AsyncLocalStorage<ReadonlySet<string>>();
 
-/** Run `fn` holding the per-repo lock of `repo` (re-entrant within the same async context). */
-export function withRepoLock<T>(repo: string, fn: () => Promise<T>): Promise<T> {
+/** Lock-wait observability (issue #1666): a caller that waits longer than this for the per-repo lock
+ *  is logged with the repo, its own label, the wait, and the label of the holder it queued behind. */
+export const REPO_LOCK_WAIT_WARN_MS = 2_000;
+export type RepoLockWaitWarning = { repo: string; label: string; waitMs: number; holder: string };
+let lockWaitWarnMs = REPO_LOCK_WAIT_WARN_MS;
+let lockWaitSink: (w: RepoLockWaitWarning) => void = (w) =>
+  console.warn(`[repo-lock] slow lock wait: repo=${w.repo} caller=${w.label} waited=${w.waitMs}ms holder=${w.holder}`);
+/** Test seam: override the slow-wait threshold and sink; call with no argument to restore defaults. */
+export function configureRepoLockWaitWarning(opts?: { thresholdMs?: number; sink?: (w: RepoLockWaitWarning) => void }): void {
+  lockWaitWarnMs = opts?.thresholdMs ?? REPO_LOCK_WAIT_WARN_MS;
+  lockWaitSink =
+    opts?.sink ??
+    ((w) => console.warn(`[repo-lock] slow lock wait: repo=${w.repo} caller=${w.label} waited=${w.waitMs}ms holder=${w.holder}`));
+}
+/** The label of the current holder per repo key (for the slow-wait warning). */
+const repoHolders = new Map<string, string>();
+
+/** Run `fn` holding the per-repo lock of `repo` (re-entrant within the same async context). `label`
+ *  names the caller in the slow-wait warning. */
+export function withRepoLock<T>(repo: string, fn: () => Promise<T>, label = "unlabelled"): Promise<T> {
   const key = normaliseRepo(repo);
   const held = repoHeld.getStore();
   if (held?.has(key)) return fn();
   const next = new Set(held ?? []);
   next.add(key);
-  const body = () => repoHeld.run(next, fn);
+  const queuedAt = Date.now();
+  const body = () => {
+    const waitMs = Date.now() - queuedAt;
+    if (waitMs > lockWaitWarnMs) {
+      try {
+        lockWaitSink({ repo: key, label, waitMs, holder: repoHolders.get(key) ?? "none" });
+      } catch {
+        // observability must never break the lock
+      }
+    }
+    repoHolders.set(key, label);
+    return repoHeld.run(next, fn);
+  };
   const prev = repoChains.get(key) ?? Promise.resolve();
   const run = prev.then(body, body);
   const tail = run.then(
@@ -102,7 +133,10 @@ export function withRepoLock<T>(repo: string, fn: () => Promise<T>): Promise<T> 
   );
   repoChains.set(key, tail);
   tail.then(() => {
-    if (repoChains.get(key) === tail) repoChains.delete(key);
+    if (repoChains.get(key) === tail) {
+      repoChains.delete(key);
+      repoHolders.delete(key);
+    }
   });
   return run;
 }
@@ -117,10 +151,10 @@ function outsideRepoLocks<T>(fn: () => T): T {
 /** Run `fn` under the per-repo lock ONLY if it is free now (or held by this async context); otherwise
  *  resolve `undefined`. The reconciler uses it so a busy repo is retried next pass instead of stalling
  *  the poller behind an admission's unbounded I/O. */
-export function tryRepoLock<T>(repo: string, fn: () => Promise<T>): Promise<T | undefined> {
+export function tryRepoLock<T>(repo: string, fn: () => Promise<T>, label = "unlabelled"): Promise<T | undefined> {
   const key = normaliseRepo(repo);
   if (!repoHeld.getStore()?.has(key) && repoChains.has(key)) return Promise.resolve(undefined);
-  return withRepoLock(repo, fn);
+  return withRepoLock(repo, fn, label);
 }
 
 async function rowsFor(data: DataLayer, repo: string): Promise<RepoLockRow[]> {
@@ -290,7 +324,7 @@ export function regrantRepoLocks(data: DataLayer, engine: EngineClient | null, r
   // can turn a lockless PR active after the memo was taken; a stale snapshot would omit that implicit
   // shared holder and grant an exclusive lock alongside it.
   return scanTrackedRunsFresh(data, r).then((tracked) =>
-    withRepoLock(r, async () => (await regrant(data, engine, r, now ?? new Date().toISOString(), tracked)).grants),
+    withRepoLock(r, async () => (await regrant(data, engine, r, now ?? new Date().toISOString(), tracked)).grants, "regrant"),
   );
 }
 
@@ -444,11 +478,13 @@ async function isLiveGraphIncarnation(data: DataLayer, runKey: string, processKe
   // projection, not the base `status`, so the base column still says `running` after a cancel.
   const gv = trackingTargetFor("delivery_graph_runs");
   const active = new Set(activeStatusesFor("delivery_graph_runs"));
-  const bound = await db.query<{ run_key: string; status: string }>(
-    `SELECT "run_key", "${gv.statusColumn}" AS "status" FROM "${gv.view}" WHERE "process_key" = ?`,
+  // Mismatch-aware (issue #1494 review): a flagged `running` row whose instance reads terminal while its
+  // elements are still ACTIVE is live, so its steps can still acquire.
+  const bound = await db.query<{ run_key: string; status: string; derived_status: string; engine_mismatch: string | null }>(
+    `SELECT "run_key", "status", "${gv.statusColumn}" AS "derived_status", "engine_mismatch" FROM "${gv.view}" WHERE "process_key" = ?`,
     [processKey],
   );
-  if (bound.some((r) => runKey.startsWith(`${r.run_key}:`))) return bound.some((r) => runKey.startsWith(`${r.run_key}:`) && active.has(r.status));
+  if (bound.some((r) => runKey.startsWith(`${r.run_key}:`))) return bound.some((r) => runKey.startsWith(`${r.run_key}:`) && active.has(effectiveDeliveryRunStatus(r)));
   const ownerKey = graphRunKeyOfLock(runKey);
   if (ownerKey === null) return true;
   const owners = await db.query<{ run_key: string }>(`SELECT "run_key" FROM "delivery_graph_runs" WHERE "run_key" = ?`, [ownerKey]);
@@ -468,7 +504,7 @@ export async function admitRepoLock(data: DataLayer, input: { repo: string; runK
         `INSERT INTO "repo_locks" ("repo","run_key","mode","state","requested_at","granted_at","process_key") VALUES (?,?,'shared','${ADMITTED}',?,NULL,NULL) ON CONFLICT("repo","run_key") DO NOTHING`,
         [repo, input.runKey, ts],
       );
-  });
+  }, "admit");
 }
 
 export interface AcquireResult {
@@ -549,7 +585,7 @@ export async function acquireRepoLock(
       );
     }
     return { granted, mode: lockModeOf(mine?.mode ?? input.mode) };
-  });
+  }, "acquire");
 }
 
 /** The current owning incarnation of a tracked run, used to FENCE an operator-override tombstone
@@ -642,7 +678,7 @@ export async function releaseRepoLock(
     }
     const { grants: granted } = await regrant(data, engine, input.repo, ts, tracked);
     return { released: res.changed + parents + tombstoned > 0, granted };
-  });
+  }, "release");
 }
 
 /**
@@ -695,7 +731,7 @@ export async function releaseRepoLocksForProcess(data: DataLayer, engine: LockEn
       const parents = await releaseRetainingParents(data, r, prKey, true);
       await regrant(data, engine, r, new Date().toISOString(), tracked);
       return own.changed + parents;
-    });
+    }, "release-for-process");
     released += n;
   }
   return released;
@@ -1211,7 +1247,7 @@ export async function grantCoveredPrRun(
     // A still-queued exclusive own request under a weaker (shared) cover is not protected: keep the run
     // waiting rather than reporting a grant it lacks.
     return (await grantRowRedundantUnderCover(data, repo, input.prKey, input.processKey, input.mode ?? null)) ? "granted" : "fenced";
-  });
+  }, "grant-covered-pr");
 }
 
 /**
@@ -1230,7 +1266,7 @@ export async function rebindRepoLock(data: DataLayer, input: { repo: string; run
         repo,
         input.runKey,
       ]);
-  });
+  }, "rebind");
 }
 
 /** Release PR run `prKey`'s lock on its terminal edge (merged / abandoned — issue #1316). Incarnation-
@@ -1317,7 +1353,7 @@ export async function parkPrRunSharedHold(
       await regrant(data, engine, repo, now ?? new Date().toISOString(), tracked);
     }
     return res.changed > 0 ? "parked" : "kept";
-  });
+  }, "park");
   return home;
 }
 
@@ -1353,7 +1389,7 @@ export async function reacquireParkedPrRunLock(
       if (!cur || cur.status !== expect.status || ownerOf(cur.process_key) !== ownerOf(expect.processKey)) return false;
     }
     return reacquireUnderMutex(data, engine, repo, prKey, ts, tracked);
-  });
+  }, "reacquire-parked");
 }
 
 /** Claim the repo lock for merge-loop remediation work (`pr.merge-stall-probe` — issue #1316 review):
@@ -1385,7 +1421,7 @@ export async function claimMergeWorkLock(
     if (owner !== null && (!cur || (cur.process_key == null ? "" : String(cur.process_key)) !== owner)) return false;
     if (cur && HOLD_PARKING_STAGES.has(cur.status)) return false;
     return reacquireUnderMutex(data, engine, repo, prKey, ts, tracked);
-  });
+  }, "claim-merge-work");
 }
 
 /** Commit merge-loop remediation work (`pr.merge-stall-probe` — issue #1364 review) once the probe has
@@ -1430,7 +1466,7 @@ export async function commitMergeWork(
     const res = await db.exec(`UPDATE "pull_requests" SET "status" = 'merging', "updated_at" = ? WHERE "pr_key" = ? AND "status" = 'waiting_merge'`, [ts, prKey]);
     // A zero-row update is only a success when it is this owner's own (verified) idempotent claim.
     return res.changed > 0 || (await fenced());
-  });
+  }, "commit-merge-work");
 }
 
 /** The repository-history scan a reacquire needs, taken ONLY when PR run `prKey`'s own row or a
@@ -1568,9 +1604,12 @@ async function sweepTerminalPrRunLocks(
  *    an empty lock set (the fence and the cleanup do not share a mutex across repos).
  * A row bound to a process key other than its run's current one (a superseded instance) is released too;
  * an unbound row of a still-active run, and a key no graph run claims, are left alone.
+ * `retain` names graph runs whose owner check was INCONCLUSIVE this pass (an engine read failed before
+ * a mismatch could be flagged): their locks are kept until a successful check confirms they can go
+ * (issue #1494 review — fail closed, never release a lock whose gates may still be ACTIVE).
  * Returns the number of rows released.
  */
-export async function sweepStrandedGraphLocks(data: DataLayer, engine: LockEngine | null): Promise<number> {
+export async function sweepStrandedGraphLocks(data: DataLayer, engine: LockEngine | null, retain: ReadonlySet<string> = new Set()): Promise<number> {
   const db = data.open();
   const rows = await db.query<{ repo: string; run_key: string; process_key: string | null }>(
     `SELECT "repo", "run_key", "process_key" FROM "repo_locks" WHERE "state" != '${RELEASED}' AND "state" != '${ADMITTED}'`,
@@ -1590,16 +1629,17 @@ export async function sweepStrandedGraphLocks(data: DataLayer, engine: LockEngin
   const runs = new Map<string, { process_key: string | null; status: string }>();
   for (let i = 0; i < ownerKeys.length; i += 500) {
     const chunk = ownerKeys.slice(i, i + 500);
-    const found = await db.query<{ run_key: string; process_key: string | null; status: string }>(
-      `SELECT "run_key", "process_key", "${gv.statusColumn}" AS "status" FROM "${gv.view}" WHERE "run_key" IN (${chunk.map(() => "?").join(",")})`,
+    const found = await db.query<{ run_key: string; process_key: string | null; status: string; derived_status: string; engine_mismatch: string | null }>(
+      `SELECT "run_key", "process_key", "status", "${gv.statusColumn}" AS "derived_status", "engine_mismatch" FROM "${gv.view}" WHERE "run_key" IN (${chunk.map(() => "?").join(",")})`,
       chunk,
     );
-    for (const r of found) runs.set(r.run_key, r);
+    // Mismatch-aware (issue #1494 review): see isLiveGraphIncarnation.
+    for (const r of found) runs.set(r.run_key, { process_key: r.process_key, status: effectiveDeliveryRunStatus(r) });
   }
   for (const row of rows) {
     const ownerKey = graphRunKeyOfLock(row.run_key);
     const owner = ownerKey === null ? undefined : runs.get(ownerKey);
-    if (!owner) continue;
+    if (!owner || (ownerKey !== null && retain.has(ownerKey))) continue;
     const live = active.has(owner.status) && (row.process_key === null || row.process_key === owner.process_key);
     if (live) continue;
     if ((await releaseRepoLock(data, engine, { repo: row.repo, runKey: row.run_key, processKey: row.process_key })).released) released++;

@@ -273,13 +273,14 @@ export async function autoAcknowledgeClearedReadiness(
         WHERE "id" = ? AND "outcome" = 'claimed'`,
       [JSON.stringify(variables), READINESS_AUTO_ACK_RESOLUTION, AUTO_ACK_RATIONALE, result.detail, AUTO_ACK_WORKER, claimed[0].id],
     );
+    let completionId: number;
     try {
-      await completeUserTaskAttributed(
+      ({ completionId } = await completeUserTaskAttributed(
         deps.data,
         deps.engine,
         { userTaskKey: key, processInstanceKey: row.process_key, elementId: row.element_id, variables },
         { kind: "agent", id: `${STEWARD_AGENT_ID_PREFIX}${stewardInstanceKey}` },
-      );
+      ));
     } catch (err) {
       // The failure is AMBIGUOUS: the engine may have applied the completion and only the response was
       // lost (review r4991017893). `completeUserTaskAttributed` rolled its attribution row back, so
@@ -306,6 +307,15 @@ export async function autoAcknowledgeClearedReadiness(
       }
       deps.log?.(`readiness auto-ack ${key}: completion failed (outcome ambiguous, reconciled next tick): ${err}`);
       out.push({ userTaskKey: key, outcome: "fenced", detail: `completion failed: ${err}` });
+      continue;
+    }
+    // An operator revert (or a competing completion) landing while the engine call was in flight wins
+    // even when the call succeeded: never record a disowned acknowledgement — release the claim, as
+    // reconcile does (review r4991262091).
+    if (!(await stillLive(deps.data, key, completionId))) {
+      await deps.data.open().exec(`DELETE FROM "escalation_auto_resolutions" WHERE "id" = ? AND "outcome" = 'claimed'`, [claimed[0].id]);
+      deps.log?.(`readiness auto-ack ${key}: the steward completion was reverted or contested in flight — not recorded`);
+      out.push({ userTaskKey: key, outcome: "fenced", detail: "the steward completion was reverted or contested in flight" });
       continue;
     }
     await recordResolution(

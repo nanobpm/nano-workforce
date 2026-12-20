@@ -644,11 +644,21 @@ function versionOf(target: string): string | undefined {
  * nano-ide `scripts/publish.mjs` `cmpVersion` so the resolver and the publisher agree on ordering.
  * Missing trailing segments count as 0; returns <0, 0, or >0. */
 export function cmpVersion(a: string, b: string): number {
-  const pa = a.split(".").map(Number);
-  const pb = b.split(".").map(Number);
+  // Compare each component EXACTLY (BigInt) so components above Number.MAX_SAFE_INTEGER never lose
+  // precision and mis-order newest-release selection (issue #1617). A non-digit segment keeps the
+  // legacy Number() coercion semantics (blank → 0, otherwise NaN → treated as equal).
+  const pa = a.split(".");
+  const pb = b.split(".");
   for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
-    const d = (pa[i] ?? 0) - (pb[i] ?? 0);
-    if (d !== 0) return d;
+    const x = (pa[i] ?? "0").trim();
+    const y = (pb[i] ?? "0").trim();
+    if (/^\d+$/.test(x) && /^\d+$/.test(y)) {
+      const d = BigInt(x) - BigInt(y);
+      if (d !== 0n) return d < 0n ? -1 : 1;
+      continue;
+    }
+    const d = Number(x) - Number(y);
+    if (d !== 0 && !Number.isNaN(d)) return d < 0 ? -1 : 1;
   }
   return 0;
 }

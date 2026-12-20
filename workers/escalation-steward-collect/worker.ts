@@ -14,6 +14,7 @@
 // two steward runs never double-answer.
 import type { AppJobHandler, DataLayer } from "@nanobpm/urban";
 import { closerLookMaxRounds, countCloserLookRounds } from "../../app/closerLookSteward.ts";
+import { fetchFullVariableValue } from "../../app/deliveryGraphProgress.ts";
 import {
   claimEscalations,
   DEFAULT_MIN_AGE_MS,
@@ -24,6 +25,7 @@ import {
   liveClaimedTaskKeys,
   optInByProcessKey,
   optInBySubjectKey,
+  readPriorAgentResult,
 } from "../../app/escalationSteward.ts";
 import { assessmentHeadFromQuestion } from "../../app/humanAssessment.ts";
 import { autoAcknowledgeClearedReadiness, isReadinessAutoAckCandidate, isReadinessAutoAckEligible, type ReadinessAutoAckDeps, readEscalatedProbe, reconcileReadinessAutoAcks } from "../../app/readinessAutoAck.ts";
@@ -138,7 +140,14 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   // carry each as a compact JSON string the agent + record step parse).
   return {
     eligibleCount: claimed.length,
-    claimed: await Promise.all(claimed.map(async (r) => JSON.stringify(await withCloserLook(app.data, r, maxRounds)))),
+    // Issue #1635: attach the prior agent's result (status/summary/question) so the steward sees WHY
+    // the work escalated, not just the question.
+    claimed: await Promise.all(
+      claimed.map(async (r) => {
+        const priorAgentResult = await readPriorAgentResult(app.engine, r.user_task_key, (k) => fetchFullVariableValue(k));
+        return JSON.stringify({ ...(await withCloserLook(app.data, r, maxRounds)), priorAgentResult });
+      }),
+    ),
     skippedOverlap: false,
   };
 };
