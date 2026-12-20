@@ -11,13 +11,12 @@
 //
 // Run with `npm run e2e`.
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { type TestApp } from "@nanobpm/urban-testkit";
-import { bootPreMigrated } from "#test-boot";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
 
 // The analyst's SLA boundary reads `agentSlaTimeout`, resolved from env when the app modules load —
 // widen it BEFORE importing them so the overlap below (an analyst still running when the next 12h
@@ -29,7 +28,7 @@ const { userTasks } = await import("../app/userTasks.ts");
 
 const APP_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const INTERVAL_MS = 12 * 60 * 60 * 1000;
-const DB_DIR = mkdtempSync(join(tmpdir(), "nwf-friction-e2e-"));
+const DB_DIR = testTmpDir("nwf-friction-e2e-");
 
 const ENV_OVERRIDES: Record<string, string> = {
   NANO_PR_GITHUB_TRANSPORT: "token",

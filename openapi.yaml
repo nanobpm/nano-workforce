@@ -6603,8 +6603,8 @@ components:
           description: The cancelled instance key, echoed back.
         state:
           type: string
-          enum: [ACTIVE, COMPLETED, TERMINATED, gone]
-          description: The instance state after the cancel attempt. For a tracked key, this is read back from the engine — `ACTIVE`/`COMPLETED`/`TERMINATED` reflect that post-cancel engine read. NOTE — this readback can LAG — a committed cancel is acknowledged asynchronously, so the engine may still report `ACTIVE` for a short window even though the cancel has been accepted. Therefore `ok:true` can coincide with `state:ACTIVE` (see the "accepted cancel whose read model lags at ACTIVE is still trusted → 200 ok" case); do NOT treat `ok:true` + `state:ACTIVE` as contradictory — `ok`/`reconciled` are the authoritative signal that the cancel took, not `state`. `gone` ⇒ EITHER the engine has no record of the key (already cleaned up / never existed) OR no tracked record owns the key (the 404 no-op, in which case the engine is never contacted, so `gone` is not an engine read).
+          enum: [ACTIVE, COMPLETED, TERMINATED, SUSPENDED, gone]
+          description: The instance state after the cancel attempt. For a tracked key, this is read back from the engine — `ACTIVE`/`COMPLETED`/`TERMINATED`/`SUSPENDED` reflect that post-cancel engine read. NOTE — this readback can LAG — a committed cancel is acknowledged asynchronously, so the engine may still report `ACTIVE` for a short window even though the cancel has been accepted. Therefore `ok:true` can coincide with `state:ACTIVE` (see the "accepted cancel whose read model lags at ACTIVE is still trusted → 200 ok" case); do NOT treat `ok:true` + `state:ACTIVE` as contradictory — `ok`/`reconciled` are the authoritative signal that the cancel took, not `state`. `gone` ⇒ EITHER the engine has no record of the key (already cleaned up / never existed) OR no tracked record owns the key (the 404 no-op, in which case the engine is never contacted, so `gone` is not an engine read).
         reconciled:
           type: integer
           description: 1 when the tracked record's derived status has left its active set (become terminal → the tracked PR/plan/feature-run row derives as `abandoned`; for a PR that additionally means it drops out of `listActivePrs`, which lists PRs only — plans and feature runs are not surfaced there), else 0. NOTE — with no readable default source there is no derived record to re-read, so this carries the primitive's own reconciliation count rather than a record-derived terminal edge.
@@ -6747,6 +6747,8 @@ paths:
       operationId: listActivePrs
       x-cli:
         command: [status]
+        table:
+          columns: [prKey, runKey, subjectKey, kind, status, round, merge.effective, openEscalation.kind, updatedAt]
       summary: List every tracked PR currently in flight (not converged/abandoned), newest-updated first. Optional filters (issue 1060) combine with AND; page.totalItems is the filtered count.
       security:
         - hookSecret: []
@@ -6942,6 +6944,8 @@ paths:
       x-cli:
         command: [lock, status]
         positional: [repo]
+        table:
+          columns: [repo, draining, exclusivePending, summary]
       summary: "The per-repo lock state (issue #1320): per repo, the holders, the FIFO queue (position, since, the runs each waiter drains behind) and any pending exclusive request."
       security:
         - hookSecret: []
@@ -7081,6 +7085,8 @@ paths:
       operationId: listAutoResolutions
       x-cli:
         command: [auto-resolutions, list]
+        table:
+          columns: [id, kind, subjectKey, outcome, selectedOption, reviewState, createdAt]
       summary: List the escalation steward's auto-resolution records (reviewable), newest first.
       description: >-
         The durable, reviewable record of every escalation the opt-in steward (issue #889) resolved
@@ -7131,6 +7137,8 @@ paths:
       operationId: listStewardEligibility
       x-cli:
         command: [auto-resolutions, eligibility]
+        table:
+          columns: [tickKey, at, open, skippedOverlap]
       summary: Explain the escalation steward's per-task eligibility on recent ticks (read-only).
       description: >-
         The newest escalation-steward collect ticks (issue #1703), each with per-outcome totals and the
@@ -7239,6 +7247,8 @@ paths:
       operationId: listIncidents
       x-cli:
         command: [incidents, list]
+        table:
+          columns: [kind, subjectKey, type, message, since]
       summary: List every tracked run parked on an ACTIVE engine incident, oldest first.
       description: >-
         Sibling of `/escalations` for technical liveness faults (issue #931). Read-only projection
@@ -7266,6 +7276,8 @@ paths:
       operationId: listEscalations
       x-cli:
         command: [escalations, list]
+        table:
+          columns: [kind, subjectKey, userTaskKey, question]
       summary: List every OPEN escalation awaiting a human/agent decision, with the completable userTaskKey.
       description: >-
         Discovery for the escalation-answer path (epic #664, issue #666): across every surfaced
@@ -7333,6 +7345,8 @@ paths:
       operationId: getLineage
       x-cli:
         command: [lineage]
+        table:
+          columns: [rootRequestKey, kind, title, stageLabel, prCount, active]
       summary: "Intent to progress lineage projection (issue #245): every request stitched into one arc (request, implementation, PRs, convergence, merge, outcome), active frontier first. Pass root to fetch a single origin's thread."
       security:
         - hookSecret: []
@@ -7556,6 +7570,8 @@ paths:
       operationId: listWorkers
       x-cli:
         command: [workers, list]
+        table:
+          columns: [jobType, liveWorkers, queueDepth, inProgress, oldestWaitingAgeMs, starved]
       summary: "List, per job type nwf issues, the connected workers, queue depth and starvation (issue 989)."
       description: >-
         Answers "are workers picking up my nwf work?" in one call. For every external job type nwf
@@ -8524,6 +8540,8 @@ paths:
       operationId: listAgenticTranscripts
       x-cli:
         command: [agentic, transcripts, list]
+        table:
+          columns: [stream, status, elementId, processInstanceKey, createdAt, completedAt]
       summary: List captured agent sessions (H3/#146) — the durable transcripts an ephemeral agent flushed
         on job completion, readable AFTER it exited. Optional filters by jobKey / process instance / plan /
         time. Also serves the proxy-safe single-stream READ form `?stream=` (#744). Advisory read-only;
@@ -8696,6 +8714,8 @@ paths:
       operationId: listAgentInstances
       x-cli:
         command: [agentic, instances, list]
+        table:
+          columns: [agentInstanceKey, status, elementId, processInstanceKey, creationDate, lastUpdatedDate]
       summary: >-
         List engine-native AgentInstances (issue #745/#747, umbrella #746) — the durable agent-task
         runs the worker harness minted against the `<zeebe:agentDefinition agentType="external"/>` marker,
@@ -8760,6 +8780,8 @@ paths:
       x-cli:
         command: [agentic, instances, history]
         positional: [agentInstanceKey]
+        table:
+          columns: [loopIteration, role, commitStatus, producedAt]
       summary: >-
         Fetch one AgentInstance's durable conversation history (turns + per-turn metrics) from
         engine `searchAgentInstanceHistory` (issue #745/#747), in conversational order, with the owning
@@ -8860,6 +8882,8 @@ paths:
       operationId: listUnmanagedPrs
       x-cli:
         command: [unmanaged-prs]
+        table:
+          columns: [prKey, classification, title, author, ciState, ageDays]
       summary: Open PRs in watched repos with no convergence loop here — orphaned, bot or external (issue 1223).
       description: >-
         Served from the poller's hourly orphan scan (one GitHub list call per watched repo).
@@ -8931,6 +8955,8 @@ paths:
       operationId: listIntermittentTests
       x-cli:
         command: [intermittent-tests]
+        table:
+          columns: [repo, count, stale, fetchedAt]
       summary: Open intermittent-test issues per watched repo (NANO_WORKFORCE_WATCHED_REPOS) for the operator's hourly sweep (issue 1182).
       description: >-
         Served from a 10-minute cache the poller refreshes. A repo whose lookup failed reports `error`
@@ -10719,6 +10745,8 @@ paths:
       operationId: listStagedProposals
       x-cli:
         command: [graph, staged]
+        table:
+          columns: [digest, title, nodeCount, sideEffecting, createdAt, expiresAt]
       summary: "List the LIVE staged delivery-graph proposals awaiting dispatch (issue #511), newest first."
       description: >-
         The read behind the staged-proposals App-View AND the MCP `listStagedProposals` tool: every
@@ -11237,6 +11265,8 @@ paths:
       operationId: listLibrary
       x-cli:
         command: [graph, library, list]
+        table:
+          columns: [id, name, source, updatedAt]
       summary: "List the saved reusable delivery-graph library entries (issue #522, #519 S3), newest first."
       description: >-
         The read behind the Library App-View (S4/#523): every saved library entry, newest first, with

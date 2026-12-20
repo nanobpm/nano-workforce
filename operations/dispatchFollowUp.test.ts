@@ -6,7 +6,7 @@ import { join, resolve } from "node:path";
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { type TestApp } from "@nanobpm/urban-testkit";
-import { bootPreMigrated } from "#test-boot";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
 
 const APP_ROOT = resolve(import.meta.dirname, "..");
 const dirs: string[] = [];
@@ -17,7 +17,7 @@ after(async () => {
 });
 
 async function boot(status: string): Promise<TestApp> {
-  const d = mkdtempSync(join(tmpdir(), "nwf-fu-dispatch-"));
+  const d = testTmpDir("nwf-fu-dispatch-");
   dirs.push(d);
   const app = await bootPreMigrated(APP_ROOT, { env: { NANO_PR_GITHUB_TRANSPORT: "token", GITHUB_TOKEN: "", NANO_APP_DB_URL: `file:${join(d, "app.db")}` } });
   apps.push(app);

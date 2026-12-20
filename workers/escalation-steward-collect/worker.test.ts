@@ -9,7 +9,7 @@ import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
-import { bootPreMigrated } from "#test-boot";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
 import { escalationAutoResolutions } from "../../app/escalationSteward.ts";
 import { assessmentQuestion } from "../../app/humanAssessment.ts";
 import handler, { __setCapReconcileDepsForTest, hasSubmittedReviewOf, latestSubmittedReview } from "./worker.ts";
@@ -23,7 +23,7 @@ const engineVars: Record<string, { name: string; value: string; scopeKey: string
 async function withApp(
   fn: (data: DataLayer, run: (vars?: Record<string, unknown>, activeSteward?: string[]) => Promise<{ eligibleCount: number; claimed: string[]; skippedOverlap: boolean }>) => Promise<void>,
 ): Promise<void> {
-  const dir = mkdtempSync(join(tmpdir(), "nwf-steward-col-"));
+  const dir = testTmpDir("nwf-steward-col-");
   const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
   try {
     const run = async (vars: Record<string, unknown> = {}, activeSteward: string[] = []) => {
@@ -240,7 +240,7 @@ async function withReadinessApp(
   } = {},
 ): Promise<void> {
   const { __setReadinessAutoAckDepsForTest } = await import("./worker.ts");
-  const dir = mkdtempSync(join(tmpdir(), "nwf-steward-rd-"));
+  const dir = testTmpDir("nwf-steward-rd-");
   const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
   const completed: { key: string; vars: Record<string, unknown> }[] = [];
   __setReadinessAutoAckDepsForTest({

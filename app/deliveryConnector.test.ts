@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { DataLayer } from "@nanobpm/urban";
 import { type TestApp } from "@nanobpm/urban-testkit";
-import { bootPreMigrated } from "#test-boot";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
 import {
   skippedConvergeSources,
   CONVERGE_MERGE_TARGET,
@@ -70,7 +70,7 @@ function racingLedgerData(
 
 /** Boot an app purely for its provisioned data layer (migration 055 applied), run `fn`, tear down. */
 async function withApp(fn: (app: TestApp) => Promise<void>): Promise<void> {
-  const dir = mkdtempSync(join(tmpdir(), "nwf-connector-"));
+  const dir = testTmpDir("nwf-connector-");
   const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
   try {
     await fn(app);

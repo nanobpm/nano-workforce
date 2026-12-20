@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { collectOperations, parseSpec } from "@nanobpm/urban/toolkit";
 import { assert } from "#test-assert";
+import { NAMED_LIST_OPS } from "../test/namedListOps.ts";
 
 const SPEC_PATH = join(dirname(dirname(fileURLToPath(import.meta.url))), "openapi.yaml");
 const ops = () => collectOperations(parseSpec(readFileSync(SPEC_PATH, "utf8")));
@@ -80,7 +81,6 @@ type IdemOp = {
 	parameters?: Array<{ name?: string; in?: string }>;
 	requestBody?: { content?: Record<string, { schema?: Schema }> };
 };
-type Schema = { $ref?: string; oneOf?: Schema[]; allOf?: Schema[]; properties?: Record<string, Schema> };
 type IdemSpec = { paths?: Record<string, Record<string, IdemOp>>; components?: { schemas?: Record<string, Schema> } };
 
 /** Expand a request schema into its concrete body variants (`$ref` followed, `oneOf` split, `allOf`
@@ -171,6 +171,91 @@ test("every start door declares x-idempotency-key resolving to a real lookup ope
 		if (!(lookup.parameters ?? []).some((p) => p.name === ext.lookupParam)) {
 			problems.push(`${id}: lookupParam ${String(ext.lookupParam)} is not a parameter of ${String(ext.lookup)}`);
 		}
+	}
+	assert(problems.length === 0, problems.join("; "));
+});
+
+// Issue #1062 (d8ctl#44): every list operation carries `x-cli.table.columns` (dotted paths into the
+// list item) so `d8ctl nwf … --output table` renders sensible default columns. Each column must
+// resolve against the item schema of the 200 response's `items[]`, so a renamed field can't leave a
+// dangling column.
+type Schema = {
+	$ref?: string;
+	type?: unknown;
+	properties?: Record<string, Schema>;
+	items?: Schema;
+	oneOf?: Schema[];
+	anyOf?: Schema[];
+	allOf?: Schema[];
+	required?: string[];
+	nullable?: boolean;
+};
+type ListSpec = {
+	paths?: Record<string, Record<string, { operationId?: string; responses?: Record<string, { content?: Record<string, { schema?: Schema }> }> }>>;
+	components?: { schemas?: Record<string, Schema> };
+};
+
+function pathResolves(spec: ListSpec, schema: Schema | undefined, parts: string[]): boolean {
+	if (schema === undefined) return false;
+	if (schema.$ref !== undefined) return pathResolves(spec, spec.components?.schemas?.[schema.$ref.split("/").pop() ?? ""], parts);
+	const alts = [...(schema.oneOf ?? []), ...(schema.anyOf ?? []), ...(schema.allOf ?? [])];
+	if (alts.length > 0) return alts.some((s) => pathResolves(spec, s, parts));
+	if (parts.length === 0) return true;
+	const [head, ...rest] = parts;
+	return pathResolves(spec, schema.properties?.[head ?? ""], rest);
+}
+
+test("every list operation declares x-cli table columns that resolve against its items (issue #1062)", () => {
+	const spec: ListSpec = parseSpec(readFileSync(SPEC_PATH, "utf8"));
+	// The generic `list*` detection PLUS the named list-operation set apiConventions classifies
+	// (getLineage, getAgentInstanceHistory, readBlackboard … are lists without a `list` prefix).
+	const named = new Set(NAMED_LIST_OPS);
+	const lists = ops().filter(
+		(op) => (/^list[A-Z]/.test(op.operationId) || named.has(op.operationId)) && op.cli?.exclude !== true,
+	);
+	for (const id of named) assert(ops().some((op) => op.operationId === id), `named list op ${id} missing from spec`);
+	assert(lists.length >= 10, `expected the list operations, found ${lists.length}`);
+	const problems: string[] = [];
+	for (const op of lists) {
+		const columns = op.cli?.table?.columns ?? [];
+		if (columns.length === 0) {
+			problems.push(`${op.operationId}: no x-cli.table.columns`);
+			continue;
+		}
+		const raw = spec.paths?.[op.path]?.[op.method.toLowerCase()];
+		const body = raw?.responses?.["200"]?.content?.["application/json"]?.schema;
+		const itemsOf = (s: Schema | undefined): Schema[] => {
+			if (s === undefined) return [];
+			if (s.$ref !== undefined) return itemsOf(spec.components?.schemas?.[s.$ref.split("/").pop() ?? ""]);
+			const alts = s.oneOf ?? s.anyOf;
+			if (alts !== undefined) return alts.flatMap(itemsOf);
+			const items = s.properties?.items?.items;
+			return items === undefined ? [] : [items];
+		};
+		const item = { oneOf: itemsOf(body) };
+		for (const c of columns) {
+			if (!pathResolves(spec, item, c.path.split("."))) problems.push(`${op.operationId}: column "${c.path}" not in item schema`);
+		}
+	}
+	assert(problems.length === 0, problems.join("; "));
+});
+
+test("listActivePrs table columns identify every row kind (pr, delivery, parked)", () => {
+	const spec: ListSpec = parseSpec(readFileSync(SPEC_PATH, "utf8"));
+	const op = ops().find((o) => o.operationId === "listActivePrs");
+	const columns = new Set((op?.cli?.table?.columns ?? []).map((c) => c.path));
+	const IDENTIFIERS = ["prKey", "runKey", "subjectKey", "processInstanceKey"];
+	const variants = spec.components?.schemas?.ActivePrList?.properties?.items?.items?.oneOf ?? [];
+	assert(variants.length === 3, `expected 3 item variants, found ${variants.length}`);
+	const problems: string[] = [];
+	for (const v of variants) {
+		const name = v.$ref?.split("/").pop() ?? "";
+		const s = spec.components?.schemas?.[name];
+		const required = new Set(s?.required ?? []);
+		const ok = IDENTIFIERS.some(
+			(id) => columns.has(id) && required.has(id) && s?.properties?.[id] !== undefined && s.properties[id]?.nullable !== true,
+		);
+		if (!ok) problems.push(`${name}: no non-nullable identifier among the table columns`);
 	}
 	assert(problems.length === 0, problems.join("; "));
 });

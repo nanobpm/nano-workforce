@@ -24,9 +24,9 @@
 // Only a `file:` DB URL whose file does not exist yet is seeded — a test that pre-populates its DB,
 // uses `:memory:`, or boots without a data URL gets exactly the testkit behaviour.
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, renameSync, rmSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -115,10 +115,46 @@ export function fileDbPath(url: string | undefined): string | undefined {
   return raw.startsWith("//") ? fileURLToPath(url.split("?")[0] ?? url) : raw;
 }
 
+/** The repository root — the app root every test boots (`APP_ROOT`). */
+export const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+
+/** Where per-test scratch dirs live. Inside the project root because `@nanobpm/urban` >= 0.108
+ *  confines a sqlite datasource url to a path relative to the project root (absolute and `..`
+ *  urls are rejected), so a test DB under the OS temp dir can no longer be opened. Gitignored. */
+export const TEST_TMP_ROOT = join(REPO_ROOT, ".test-tmp");
+
+/** A fresh scratch dir under the project root — the replacement for `mkdtempSync(join(tmpdir(), prefix))`
+ *  in any test whose dir holds a booted app's DB. */
+export function testTmpDir(prefix: string): string {
+  mkdirSync(TEST_TMP_ROOT, { recursive: true });
+  return mkdtempSync(join(TEST_TMP_ROOT, prefix));
+}
+
+/** Rewrite an absolute `file:` DB url that lies under `root` into the root-relative form the
+ *  runtime's datasource confinement accepts. Any other url is returned unchanged; an absolute path
+ *  outside `root` fails loudly with a pointer to `testTmpDir`. */
+export function relativeDbUrl(url: string | undefined, root: string): string | undefined {
+  const path = fileDbPath(url);
+  if (!url || !path) return url;
+  // A relative path is resolved against the app root (where the runtime opens it), so a
+  // `file:../x.db` escape is caught exactly like an absolute path outside the root.
+  const rel = relative(resolve(root), resolve(root, path));
+  if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) {
+    throw new Error(
+      `test DB "${path}" lies outside the app root "${root}"; urban confines datasource urls to the project root — create it with testTmpDir() from #test-boot`,
+    );
+  }
+  const query = url.includes("?") ? url.slice(url.indexOf("?")) : "";
+  return `file:./${rel.split(sep).join("/")}${query}`;
+}
+
 /** Seed `env.NANO_APP_DB_URL`'s file with the migrated template when it does not exist yet. */
-export function seedMigratedDb(env: Record<string, string | undefined> | undefined): void {
-  const path = fileDbPath(env?.NANO_APP_DB_URL);
-  if (!path || existsSync(path)) return;
+export function seedMigratedDb(env: Record<string, string | undefined> | undefined, root = process.cwd()): void {
+  const raw = fileDbPath(env?.NANO_APP_DB_URL);
+  if (!raw) return;
+  // Resolve a relative url against the app root — where the runtime opens it — not the cwd.
+  const path = resolve(root, raw);
+  if (existsSync(path)) return;
   mkdirSync(dirname(path), { recursive: true });
   try {
     copyFileSync(migratedTemplate(), path);
@@ -131,7 +167,11 @@ export function seedMigratedDb(env: Record<string, string | undefined> | undefin
 
 /** Boot the app like `bootTestApp`, with the DB pre-migrated from the cached template. */
 export async function bootPreMigrated(root: string, opts: BootOptions = {}): Promise<TestApp> {
-  seedMigratedDb(opts.env);
+  // Validate confinement BEFORE seeding, so a rejected url never writes outside the root.
+  const dbUrl = opts.env?.NANO_APP_DB_URL;
+  const confined = dbUrl ? (relativeDbUrl(dbUrl, root) ?? dbUrl) : undefined;
+  seedMigratedDb(opts.env, root);
+  if (confined) opts = { ...opts, env: { ...opts.env, NANO_APP_DB_URL: confined } };
   installBootDrainDeferral();
   const mine = new Set<object>();
   try {
