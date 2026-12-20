@@ -346,3 +346,27 @@ test("#1433 e2e: a deterministic culprit with no log evidence reaches the fix-ci
   assertEquals(pendingSkewRoute(ledger.get("culprit") ?? [], HEAD) !== null, true);
   assertEquals(pendingSkewRoute(ledger.get("mate") ?? [], HEAD), null, "the batch-mate is not routed");
 });
+
+test("recordMergeGroupEviction: an incomplete group's innocence is provisional — a later sibling culprit failure still counts (issue #1433 review)", async () => {
+  const rows: { id: number; outcome: string; detail: string }[] = [];
+  let snapshot: { failures: (typeof mig)[]; complete: boolean } = { failures: [mig], complete: false };
+  const ports = {
+    lockKey: "t-incomplete",
+    readRows: async () => rows,
+    fetchFailures: async () => ({ failures: snapshot.failures, group: "gh-readonly-queue/main/pr-1-same", complete: snapshot.complete }),
+    prFiles: async () => ["app/mine.ts"],
+    otherPrFiles: async () => [["db/migrations/175_foo.sql"]],
+    insert: async (r: { outcome: string; method: string; detail: string }) => {
+      rows.push({ id: rows.length + 1, outcome: r.outcome, detail: r.detail });
+    },
+  };
+  const st = { headRefOid: HEAD, failingCheckNames: [] };
+  // Sibling still running, first failure names only a batchmate: nothing is finalized.
+  assertEquals(await recordMergeGroupEviction(ports, st, null), null);
+  assertEquals(rows.length, 0);
+  // The sibling later fails in THIS PR's file: the finished group is attributed to it.
+  snapshot = { failures: [mig, { name: "test", excerpt: "app/mine.ts:3: boom" }], complete: true };
+  const got = await recordMergeGroupEviction(ports, st, null);
+  assertEquals(rows.length, 1);
+  assertEquals(got?.record.attribution === "innocent", false);
+});

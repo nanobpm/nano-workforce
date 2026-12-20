@@ -5246,7 +5246,7 @@ export async function fetchMergeGroupFailures(
   prNumber: number | string,
   since: string | null,
   token: string,
-): Promise<{ failures: { name: string; excerpt: string; workflowId?: string }[]; group: string } | null> {
+): Promise<{ failures: { name: string; excerpt: string; workflowId?: string }[]; group: string; complete: boolean } | null> {
   const get = async (path: string, raw = false): Promise<string | null> => {
     if (await useGh()) return await runGh(["api", path], { site: "github.fetch-merge-group-failures", timeoutMs: 30_000 });
     if (!token) return null;
@@ -5287,32 +5287,43 @@ export async function fetchMergeGroupFailures(
   const group = chosen[0].head_branch ?? "";
   // Every failed workflow run of that ONE merge-group commit (several workflows may run per group).
   const failures: { name: string; excerpt: string; workflowId?: string }[] = [];
+  // `complete` is false while ANY run (or job) of the group is still active: a sibling may yet fail
+  // in this PR's own files, so the consumer must not finalize an innocence decision on it.
+  let complete = true;
   for (const run of chosen.filter((r) => r.head_branch === group)) {
+    if (run.status !== "completed") complete = false;
     const jobsText = await get(`repos/${repo}/actions/runs/${run.id}/jobs?per_page=100`);
-    if (jobsText === null) continue;
+    if (jobsText === null) {
+      complete = false;
+      continue;
+    }
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
     const jobs = (JSON.parse(jobsText) as { jobs?: { id?: number; name?: string; conclusion?: string | null }[] }).jobs ?? [];
     for (const job of jobs) {
+      if (job.conclusion === null || job.conclusion === undefined) complete = false;
       if (!isMergeGroupFailureConclusion(job.conclusion) || !job.name) continue;
       // Evidence (issue #1433): the job's check-run annotations (readable as soon as THAT job
       // completes — a job id is its check-run id) plus its own log. An empty result is "evidence
       // unavailable", never "names nobody": attribution then stays `unattributed` (counted).
       const parts: string[] = [];
-      try {
-        const all: unknown[] = [];
-        for (let page = 1; page <= MERGE_GROUP_ANNOTATION_MAX_PAGES; page++) {
+      // Per-page best-effort: a later page that fails or is malformed stops pagination but keeps
+      // the evidence already read from earlier pages.
+      const all: unknown[] = [];
+      for (let page = 1; page <= MERGE_GROUP_ANNOTATION_MAX_PAGES; page++) {
+        let batch: unknown;
+        try {
           const text = await get(`repos/${repo}/check-runs/${job.id}/annotations?per_page=100&page=${page}`);
           if (text === null) break;
-          const batch: unknown = JSON.parse(text);
-          if (!Array.isArray(batch)) break;
-          all.push(...batch);
-          if (batch.length < 100) break;
+          batch = JSON.parse(text);
+        } catch {
+          break;
         }
-        const ann = annotationExcerpt(JSON.stringify(all));
-        if (ann !== "") parts.push(ann);
-      } catch {
-        // best-effort
+        if (!Array.isArray(batch)) break;
+        all.push(...batch);
+        if (batch.length < 100) break;
       }
+      const ann = annotationExcerpt(JSON.stringify(all));
+      if (ann !== "") parts.push(ann);
       try {
         const log = logExcerpt((await get(`repos/${repo}/actions/jobs/${job.id}/logs`, true)) ?? "");
         if (log !== "") parts.push(log);
@@ -5326,7 +5337,7 @@ export async function fetchMergeGroupFailures(
   }
   // Only active runs and none with a completed failing job yet: no failure evidence of OUR group.
   if (failures.length === 0 && !chosen.some((r) => r.head_branch === group && isMergeGroupFailureConclusion(r.conclusion))) return null;
-  return { failures, group };
+  return { failures, group, complete };
 }
 
 /** Issue #1474: the live trial-merge runner behind `EvictionPorts.trialMergeAlone` — reads this PR's

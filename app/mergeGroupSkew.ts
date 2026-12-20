@@ -310,7 +310,8 @@ export interface EvictionPorts {
   /** The PR's `merges` audit rows. */
   readRows(): Promise<AuditRow[]>;
   /** The failing merge-group checks since `since` (null: unreadable / none found). */
-  fetchFailures(since: string | null): Promise<{ failures: MergeGroupFailure[]; group: string } | null>;
+  /** `complete: false` = some run/job of the group is still active (absent = complete). */
+  fetchFailures(since: string | null): Promise<{ failures: MergeGroupFailure[]; group: string; complete?: boolean } | null>;
   /** This PR's changed files (null: unreadable). */
   prFiles(): Promise<string[] | null>;
   /** Changed files of the other in-flight PRs of the repo (possible batch-mates). */
@@ -374,6 +375,10 @@ async function recordMergeGroupEvictionLocked(
     ).catch(() => null);
     attribution = disambiguateByTrialMerge(attribution, trial);
   }
+  // Incomplete group (issue #1433 review): a still-running sibling may yet fail in this PR's files.
+  // Only a `culprit` attribution is final now; anything else stays provisional — record nothing, so
+  // a later pass re-reads the finished group (the ledger is keyed per group, so no double count).
+  if (got.complete === false && attribution !== "culprit") return null;
   const headGreen = st.failingCheckNames.length === 0;
   const decision = decideEviction(rows, { head, headGreen, failures: got.failures, attribution });
   const record = evictionRecord(head, got.failures, attribution, decision, got.group);
