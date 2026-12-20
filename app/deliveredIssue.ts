@@ -426,12 +426,22 @@ export async function issueSettleSubjects(data: DataLayer): Promise<Map<string, 
   return new Map(rows.filter((r) => !isSettleClaim(r.settle_key) && r.settle_key !== "pre-1511").map((r) => [r.settle_key, r.feature_key]));
 }
 
+/** Sibling run statuses that can no longer act on an issue's scope (a merged sibling settles itself). */
+const SETTLE_DEAD_SIBLING_STATUSES = ["merged", "failed", "cancelled", "abandoned", "completed", "closed"] as const;
+
 /** Does the run incarnation `runProcessKey` still own `featureKey` (its current, merged incarnation)? A
  *  re-dispatched successor run owns the remaining scope, so a delayed classifier verdict must not close it. */
 export async function settleRunStillOwns(data: DataLayer, featureKey: string, runProcessKey: string, settleInstanceKey = "", settleClaim = ""): Promise<boolean> {
   const db = data.open();
   const [row] = await db.query<{ process_key: string | null; status: string }>(`SELECT process_key, status FROM feature_runs WHERE feature_key = ?`, [featureKey]);
   if (!row || row.process_key !== runProcessKey || row.status !== "merged") return false;
+  // A case-variant sibling incarnation (`Owner/Repo#7` vs `owner/repo#7`) of the same issue that is live — or
+  // whose liveness is unknown (fail closed) — owns the remaining scope: suppress automated settlement.
+  const [live] = await db.query<{ n: number }>(
+    `SELECT COUNT(*) AS n FROM feature_runs WHERE feature_key = ? COLLATE NOCASE AND feature_key <> ? AND status NOT IN (${SETTLE_DEAD_SIBLING_STATUSES.map(() => "?").join(", ")})`,
+    [featureKey, featureKey, ...SETTLE_DEAD_SIBLING_STATUSES],
+  );
+  if ((live?.n ?? 0) > 0) return false;
   if (!settleInstanceKey) return true;
   // The settle ledger row must still name THIS settle instance: a false-merge retraction releases the row,
   // and a genuine merge later re-claims it for a NEW instance — the superseded one then bows out instead
