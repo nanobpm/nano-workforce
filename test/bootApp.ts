@@ -130,11 +130,24 @@ export function seedMigratedDb(env: Record<string, string | undefined> | undefin
   }
 }
 
+/** Register the app-owned read models `main.ts` registers before boot, so EVERY test boot (pre-migrated
+ *  or migrating) sees the same schema as production: the merge-aware `pull_requests__tracking` VIEW
+ *  (with its `owner_terminated` column, read by the repo lock) replaces the framework's default
+ *  (issue #1366). One place, so a boot path can never silently miss a read model. */
+function registerAppReadModels(): void {
+  registerPullRequestTrackingReadModel();
+}
+
+/** A REAL migrating boot (no template DB), for the rare test that asserts on the migration ledger
+ *  itself. Registers the same app read models as {@link bootPreMigrated} / `main.ts`. */
+export async function bootMigrating(root: string, opts: BootOptions = {}): Promise<TestApp> {
+  registerAppReadModels();
+  return bootTestApp(root, opts);
+}
+
 /** Boot the app like `bootTestApp`, with the DB pre-migrated from the cached template. */
 export async function bootPreMigrated(root: string, opts: BootOptions = {}): Promise<TestApp> {
-  // Boot like `main.ts` does: the app-owned merge-aware `pull_requests__tracking` VIEW (with its
-  // `owner_terminated` column, read by the repo lock) replaces the framework's default (issue #1366).
-  registerPullRequestTrackingReadModel();
+  registerAppReadModels();
   seedMigratedDb(opts.env);
   installBootDrainDeferral();
   const mine = new Set<object>();

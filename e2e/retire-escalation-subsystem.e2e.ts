@@ -24,7 +24,8 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { assertThatResponse, bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
+import { assertThatResponse, type TestApp } from "@nanobpm/urban-testkit";
+import { bootMigrating } from "#test-boot";
 import { pollUserTasks } from "../app/service.ts";
 
 const APP_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -86,7 +87,7 @@ describe("retire escalation subsystem (U7 — destructive contract phase)", () =
     }
     // A real migrating boot: this test asserts migration 027 is in the applied ledger,
     // which a pre-migrated boot (no migrations applied) can never satisfy.
-    app = await bootTestApp(APP_ROOT, { env: HARNESS_ENV });
+    app = await bootMigrating(APP_ROOT, { env: HARNESS_ENV });
     await app.engine.registerWorker("senior:pr-review", (job) => {
       reviewCalls += 1;
       if (reviewCalls === 1) {
