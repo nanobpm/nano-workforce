@@ -269,7 +269,12 @@ export const MCP_TOOL_COUNT_BUDGET = 78;
  * `stageDeliveryIntent` (see MCP_TOOL_COUNT_BUDGET). Measured 113,696 bytes serialized. Deliberate,
  * documented growth.
  *
- * RAISE PROVENANCE — 114_200 → 114_800 (issue 1703): the read-only `listStewardEligibility` door
+ * RAISE PROVENANCE — 114_200 → 114_600 (issue 1359): the release gate's `release-approval`
+ * escalation-answer variant and the `release` subject kind on the escalation doors (the
+ * `startReleaseGate` door itself is MCP-excluded). Measured 114,374 bytes serialized. Deliberate,
+ * documented growth.
+ *
+ * RAISE PROVENANCE — 114_600 → 114_800 (issue 1703): the read-only `listStewardEligibility` door
  * (see MCP_TOOL_COUNT_BUDGET). Measured 114,208 bytes serialized. Deliberate, documented growth.
  */
 export const MCP_SURFACE_BYTES_BUDGET = 114_800;

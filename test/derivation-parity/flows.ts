@@ -327,4 +327,8 @@ export const PORTS: readonly PortEntry[] = [
       "follow-up harvest feature; not yet ported to a @nanobpm/workflow `defineFlow` with " +
       "whole-model parity (its user-task form binding and ioMappings need a faithful port).",
   },
+  {
+    model: "release-gate",
+    blockedReason: `${MULTI_START_END_BLOCK} (release-gate: 1 start, 2 ends)`,
+  },
 ];

@@ -10,6 +10,7 @@ import type { DataLayer } from "@nanobpm/urban";
 import { bootPreMigrated } from "#test-boot";
 import { readCloserLook } from "./closerLook.ts";
 import { loadStewardGrants } from "./closerLookSteward.ts";
+import { DEFERRED_LABEL } from "./deferredFollowUp.ts";
 import { parseReviewHead } from "./reviewWait.ts";
 import {
   type AssessorGithub,
@@ -18,11 +19,11 @@ import {
   assessorGateStep,
   CLOSER_LOOK_SEND_BACK_CAP,
   countSendBacks,
-  DEFERRED_FROM_REVIEW_LABEL,
   decideOutcome,
   listAssessments,
   normaliseAssessment,
   readAssessment,
+  recordAssessment,
 } from "./closerLookAssessor.ts";
 import { assessmentAcceptor, assessmentHeadFromQuestion } from "./humanAssessment.ts";
 import { closerLookAssessorEnabled, parseMergeProtocol } from "./mergeProtocol.ts";
@@ -49,7 +50,15 @@ async function withData(fn: (data: DataLayer) => Promise<void>): Promise<void> {
 function fakeGithub(opts: { unreadable?: boolean } = {}) {
   const issues: Array<{ repo: string; title: string; body: string; labels: string[] }> = [];
   const comments: Array<{ repo: string; number: number; body: string }> = [];
+  const labels: string[] = [];
+  const labelled: number[] = [];
   const gh: AssessorGithub = {
+    ensureLabel: async (_repo, label) => {
+      labels.push(label.name);
+    },
+    labelFollowUp: async (_repo, number) => {
+      labelled.push(number);
+    },
     createIssue: async (repo, issue) => {
       issues.push({ repo, ...issue });
       return { number: 100 + issues.length, url: `https://github.com/${repo}/issues/${100 + issues.length}` };
@@ -67,7 +76,7 @@ function fakeGithub(opts: { unreadable?: boolean } = {}) {
       return comments.some((c) => c.repo === repo && c.number === number && c.body.includes(marker));
     },
   };
-  return { gh, issues, comments };
+  return { gh, issues, comments, labels, labelled };
 }
 
 const ctx = (head: string, raw: Parameters<typeof normaliseAssessment>[0]) => ({ prKey: PR, repo: "o/r", prNumber: 7, head, verdict: VERDICT, raw });
@@ -83,7 +92,7 @@ test("accept: files a deferred-from-review follow-up and posts a gate-readable a
     assertEquals(out.convergeBlocked, false);
     assertEquals(out.assessorDecision, "accept");
     assertEquals(issues.length, 1);
-    assertEquals(issues[0].labels, [DEFERRED_FROM_REVIEW_LABEL]);
+    assertEquals(issues[0].labels, [DEFERRED_LABEL]);
     assertEquals(issues[0].title, "perf: cache lookup");
     assertEquals(comments.length, 1);
     const body = comments[0].body;
@@ -102,6 +111,27 @@ test("accept: files a deferred-from-review follow-up and posts a gate-readable a
     await applyAssessment(data, gh, ctx(HEAD, { decision: "accept", category: "performance", reason: "Bounded cost; an optimisation." }));
     assertEquals(issues.length, 1);
     assertEquals(comments.length, 1);
+  });
+});
+
+test("accept: records the filed follow-up in the deferred_followups read model (Deferred page/badge)", async () => {
+  await withData(async (data) => {
+    const { gh, labels } = fakeGithub();
+    const raw = { decision: "accept", category: "performance", reason: "Bounded cost.", followUpTitle: "perf: cache lookup" } as const;
+    await applyAssessment(data, gh, ctx(HEAD, raw));
+    // A redelivery reuses the issue and must not add a second row.
+    await applyAssessment(data, gh, ctx(HEAD, raw));
+    assertEquals(labels, [DEFERRED_LABEL]);
+    const rows = data.source().db.all<Record<string, unknown>>("SELECT repo, issue_number, issue_url, title, source_pr_url, source_sha7 FROM deferred_followups_open", []);
+    assertEquals(rows.length, 1);
+    assertEquals({ ...rows[0] }, {
+      repo: "o/r",
+      issue_number: 101,
+      issue_url: "https://github.com/o/r/issues/101",
+      title: "perf: cache lookup",
+      source_pr_url: "https://github.com/o/r/pull/7",
+      source_sha7: HEAD.slice(0, 7),
+    });
   });
 });
 
@@ -212,7 +242,7 @@ test("gate step and the per-repo switch: off restores the human path; an assesse
 
 test("accept: a lost write response is reconciled from the remote markers, never repeated", async () => {
   await withData(async (data) => {
-    const { gh, issues, comments } = fakeGithub();
+    const { gh, issues, comments, labelled } = fakeGithub();
     const raw = { decision: "accept", category: "performance", reason: "Bounded cost." };
     // Both writes land on GitHub but their responses are lost (the job fails after each).
     const lossy: AssessorGithub = {
@@ -235,6 +265,9 @@ test("accept: a lost write response is reconciled from the remote markers, never
     assertEquals(comments.length, 1);
     // Redelivery adopts the filed issue and the posted comment; nothing is written twice.
     const out = await applyAssessment(data, gh, ctx(HEAD, raw));
+    // The adopted issue is (re)labelled so the release gate's label-filtered list can see it; the
+    // pending redelivery re-applies the (idempotent) label on its stored-URL reuse path.
+    assertEquals(labelled, [101, 101]);
     assertEquals(out.followUpUrl, "https://github.com/o/r/issues/101");
     assertEquals(issues.length, 1);
     assertEquals(comments.length, 1);
@@ -283,6 +316,10 @@ test("apply: an accept whose reason names a security surface escalates and files
   await withData(async (data) => {
     let writes = 0;
     const gh: AssessorGithub = {
+      ensureLabel: async () => {},
+      labelFollowUp: async () => {
+        writes++;
+      },
       createIssue: async () => {
         writes++;
         return { number: 1, url: "https://example.com/i/1" };
@@ -328,6 +365,18 @@ test("sandbox escape / host command execution is a security concern for accept a
     const sb = normaliseAssessment({ decision: "send-back", category: "correctness", instruction: `fix: ${v}` });
     assertEquals(decideOutcome(sb, 0), { action: "escalate", why: "security" }, v);
   }
+});
+
+test("accept: a pending pre-upgrade acceptance with a stored follow-up URL is labelled and surfaced on redelivery", async () => {
+  await withData(async (data) => {
+    const { gh, issues, labelled } = fakeGithub();
+    recordAssessment(data, { prKey: PR, head: HEAD, decision: "accept", category: "performance", reason: "Bounded cost.", instruction: null, followUpUrl: "https://github.com/o/r/issues/55", commentPosted: false });
+    await applyAssessment(data, gh, ctx(HEAD, { decision: "accept", category: "performance", reason: "Bounded cost.", followUpTitle: "perf: cache lookup" }));
+    assertEquals(issues.length, 0);
+    assertEquals(labelled, [55]);
+    const rows = data.source().db.all<{ issue_number: number; issue_url: string }>("SELECT issue_number, issue_url FROM deferred_followups_open", []);
+    assertEquals(rows.map((r) => [r.issue_number, r.issue_url]), [[55, "https://github.com/o/r/issues/55"]]);
+  });
 });
 
 test("accept: an unfinished accept row (follow-up or comment not yet done) is never honoured as a grant (#1524)", async () => {

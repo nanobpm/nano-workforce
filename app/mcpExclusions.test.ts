@@ -74,6 +74,8 @@ const EXPECTED_EXCLUDED = [
   "getComputeTestEconomics",
   // #364: the Velocity chart's browser read, bucketed by the browser's timezone header — a page door, not an agent tool.
   "getMergesPerDay",
+  // #1359: the release gate is a human release decision — operator-only, kept off MCP (tool budget).
+  "startReleaseGate",
   // Velocity pipeline-pressure panel's browser read — a page door, not an agent tool.
   "getPipelineSummary",
 ];

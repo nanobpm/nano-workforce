@@ -140,9 +140,32 @@
         }
       },
       "pollMs": 5000
+    },
+    {
+      "table": "release_gates",
+      "keyField": "process_key",
+      "statusField": "status",
+      "activeStatuses": [
+        "collecting",
+        "awaiting_approval"
+      ],
+      "onTerminated": {
+        "set": {
+          "status": "abandoned"
+        }
+      },
+      "pollMs": 5000
     }
   ],
   "workers": [
+    {
+      "taskType": "release.deferred-collect",
+      "handler": "workers/release-deferred-collect/worker.ts"
+    },
+    {
+      "taskType": "release.deferred-record",
+      "handler": "workers/release-deferred-record/worker.ts"
+    },
     {
       "taskType": "pr.ensure-base-branch",
       "handler": "workers/ensure-base-branch/worker.ts"

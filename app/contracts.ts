@@ -225,6 +225,13 @@ export const ENV_CONTRACTS = {
     semantics:
       "Compute-usage collection switch (issue #1555): collection of foreground Bash resource usage from Agent Instance History into the `compute_command_usage` projection runs BY DEFAULT every minute, independent of the friction sweep. Set to `off` (or `false`/`0`) to disable it.",
   },
+  NANO_RELEASE_GATE_MODES: {
+    category: "env",
+    name: "NANO_RELEASE_GATE_MODES",
+    owner: "app/deferredFollowUp.ts",
+    semantics:
+      "Per-repo release-gate mode for open `deferred-from-review` follow-ups (issue #1359): a comma-separated `owner/repo=mode` list, mode `approval` (block the release on a release-approval human task listing them) or `notes` (list them under 'Known limitations' in the release notes). Unlisted repos default to `approval`. Read by `releaseGateMode` when the release-gate process starts.",
+  },
   NANO_COMPUTE_GUIDANCE: {
     category: "env",
     name: "NANO_COMPUTE_GUIDANCE",
@@ -898,6 +905,14 @@ export const WIRE_CONTRACTS = {
 } as const satisfies Record<string, WireContract>;
 
 export const TYPE_CONTRACTS = {
+  ReleaseGateMode: {
+    category: "type",
+    name: "ReleaseGateMode",
+    owner: "app/deferredFollowUp.ts",
+    semantics:
+      "The per-repo release-gate policy for open deferred follow-ups (issue #1359): `approval` (the default: block the release on a release-approval human task) | `notes` (list them under Known limitations in the release notes). Resolved ONLY by `releaseGateMode` (app/deferredFollowUp.ts) from NANO_RELEASE_GATE_MODES; unlisted repos and unknown values fall back to `approval`, repo match case-insensitive. Consumed by app/releaseGate.ts. Every release path must reuse this resolver; do not add a second resolver or a synonym vocabulary.",
+    module: "app/deferredFollowUp.ts",
+  },
   ConflictStrategy: {
     category: "type",
     name: "ConflictStrategy",
