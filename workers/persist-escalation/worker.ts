@@ -17,7 +17,7 @@
 // the `wait-answer` catch, so a non-escalation (e.g. a blank `convergeBlockReason`) can never wedge
 // a token on a durable wait that has no escalation for a human to answer.
 
-import type { AppJobHandler } from "@nanobpm/urban";
+import type { AppJobHandler, DataLayer } from "@nanobpm/urban";
 import { abandonTokenFromUrl } from "../../app/abandon.ts";
 import { lastActivatedWorker } from "../../app/agentActivationLedger.ts";
 import { agentSlaEscalationQuestion } from "../../app/agentSlaEscalation.ts";
@@ -74,6 +74,30 @@ export function escalationRejection(row: PrFenceRow | undefined, processInstance
   if (owner !== null && processInstanceKey !== null && String(owner) !== processInstanceKey) return "superseded";
   if (typeof row.status === "string" && RESOLVED_PR_STATUSES.has(row.status)) return `resolved:${row.status}`;
   return null;
+}
+
+/** Round statuses that read as a human hold (a blocked / needs-input round awaiting an escalation). */
+const HUMAN_HOLD_ROUND_STATUSES: ReadonlySet<string> = new Set(["blocked", "needs_input"]);
+/** Terminal round status for a hold whose escalation was rejected because its run was superseded. */
+export const SUPERSEDED_ROUND_STATUS = "superseded";
+
+type RoundRow = { id: number; pr_key: string; round_no: number; process_instance_key: string | null; status: string | null; ended_at: string | null };
+
+/**
+ * Issue #1564: when ownership of a PR row changes between pr.persist-round recording a blocked /
+ * needs_input round and this worker rejecting the escalation as superseded, that round row would stay a
+ * human hold with no escalation. Retire THIS instance's hold rows (matched on pr_key, round_no and
+ * process_instance_key — never the replacement run's rows) to the terminal `superseded` status.
+ */
+export async function markSupersededHolds(data: DataLayer, prKey: string, round: number, pik: string): Promise<number> {
+  const rows = await data.table<RoundRow>("rounds", "id").find({ pr_key: prKey, round_no: round, process_instance_key: pik });
+  let marked = 0;
+  for (const r of rows) {
+    if (typeof r.status !== "string" || !HUMAN_HOLD_ROUND_STATUSES.has(r.status)) continue;
+    await data.table<RoundRow>("rounds", "id").update(r.id, { status: SUPERSEDED_ROUND_STATUS, ended_at: new Date().toISOString() });
+    marked++;
+  }
+  return marked;
 }
 
 const handler: AppJobHandler<In> = async (job, app) => {
@@ -146,6 +170,7 @@ const handler: AppJobHandler<In> = async (job, app) => {
   // the job instead (retried / incident), so the stale instance can never proceed past this step.
   const reject = async (reason: string) => {
     console.log(`[persist-escalation]: ${prKey} ${reason} (instance ${pik}) — no escalation opened; terminating the stale instance`);
+    if (reason === "superseded" && pik !== null) await markSupersededHolds(app.data, prKey, round, pik);
     if (pik !== null && app.engine) await terminatePrLoop(app.data, app.engine, prKey, pik, `stale escalation rejected (${reason})`, true);
     return NOT_ESCALATED;
   };

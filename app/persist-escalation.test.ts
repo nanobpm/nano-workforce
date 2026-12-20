@@ -435,3 +435,55 @@ test("superseded delivery on the non-escalation path: a failed cancel fails the 
   const job = { processInstanceKey: 111, elementId: "persist-escalation", variables: { prKey: "o/r#1", round: 3, status: "needs_input", question: "" } };
   await assertRejects(() => handler(job as any, app as any));
 });
+
+// Issue #1564: a takeover between pr.persist-round (which recorded this instance's blocked /
+// needs_input round) and pr.persist-escalation leaves that round a human hold with no escalation.
+// The rejection must retire ONLY this instance's hold row to `superseded`.
+function seedRound(rows: Record<string, Map<string, unknown>>, id: number, row: Record<string, unknown>) {
+  (rows.rounds ??= new Map()).set(String(id), { id, ...row });
+}
+
+test("superseded rejection marks this instance's human-hold round superseded (takeover interleaved after persist-round)", async () => {
+  const { app, updates, rows } = fakeApp();
+  const cancelled = withEngine(app);
+  (rows.pull_requests ??= new Map()).set("o/r#1", { pr_key: "o/r#1", process_key: "111", status: "reviewing" });
+  // persist-round (instance 111) records the blocked round …
+  seedRound(rows, 7, { pr_key: "o/r#1", round_no: 3, status: "blocked", process_instance_key: "111" });
+  // … the replacement run's own row and an unrelated earlier round must stay untouched.
+  seedRound(rows, 8, { pr_key: "o/r#1", round_no: 3, status: "blocked", process_instance_key: "999" });
+  seedRound(rows, 6, { pr_key: "o/r#1", round_no: 2, status: "needs_input", process_instance_key: "111" });
+  // … then a replacement run takes the PR row over before persist-escalation runs.
+  (rows.pull_requests as Map<string, unknown>).set("o/r#1", { pr_key: "o/r#1", process_key: "999", status: "reviewing" });
+  const job = { processInstanceKey: 111, elementId: "persist-escalation", variables: { prKey: "o/r#1", round: 3, status: "blocked", question: "stuck", recordRound: false } };
+  const out = (await handler(job as any, app as any)) as any;
+  assertEquals(out.escalated, false);
+  assertEquals(cancelled, ["111"]);
+  const roundUpdates = (updates.rounds ?? []) as Array<{ key: unknown; patch: any }>;
+  assertEquals(roundUpdates.map((u) => u.key), [7]);
+  assertEquals(roundUpdates[0].patch.status, "superseded");
+  assertEquals(updates.pull_requests.length, 0);
+});
+
+test("takeover inside the escalation transaction also marks the hold round superseded", async () => {
+  const { app, updates, rows } = fakeApp();
+  withEngine(app);
+  seedRound(rows, 7, { pr_key: "o/r#1", round_no: 3, status: "needs_input", process_instance_key: "111" });
+  const prRows = (rows.pull_requests ??= new Map());
+  let reads = 0;
+  const realGet = prRows.get.bind(prRows);
+  prRows.get = (k: string) => (++reads === 1 ? { pr_key: k, process_key: "111", status: "reviewing" } : { pr_key: k, process_key: "999", status: "reviewing" }) ?? realGet(k);
+  const job = { processInstanceKey: 111, elementId: "persist-escalation", variables: { prKey: "o/r#1", round: 3, status: "needs_input", question: "which?", recordRound: false } };
+  const out = (await handler(job as any, app as any)) as any;
+  assertEquals(out.escalated, false);
+  assertEquals(((updates.rounds ?? []) as any[]).map((u) => [u.key, u.patch.status]), [[7, "superseded"]]);
+});
+
+test("a resolved-row rejection does not relabel the owning run's rounds", async () => {
+  const { app, updates, rows } = fakeApp();
+  withEngine(app);
+  (rows.pull_requests ??= new Map()).set("o/r#1", { pr_key: "o/r#1", process_key: "111", status: "merged" });
+  seedRound(rows, 7, { pr_key: "o/r#1", round_no: 3, status: "blocked", process_instance_key: "111" });
+  const job = { processInstanceKey: 111, elementId: "persist-escalation", variables: { prKey: "o/r#1", round: 3, status: "blocked", question: "x", recordRound: false } };
+  await handler(job as any, app as any);
+  assertEquals((updates.rounds ?? []).length, 0);
+});
