@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { setTimeout as sleepTimer } from "node:timers/promises";
 // The ONE classifier for GitHub read failures (issue #1183).
 //
 // A converge gate that read GitHub during a rate-limit spike used to escalate EVERY loop to a human
@@ -612,12 +613,36 @@ export async function githubFetch(url: string, opts: GithubFetchInit, fetchImpl:
   // Inside a worker's read-retry scope an idempotent read is retried on a transient failure — a
   // thrown network/timeout error or a 5xx response (issue #1633). Writes always go through once.
   const method = (opts?.method ?? "GET").toUpperCase();
+  const idempotent = isIdempotentGithubRequest(url, method, opts?.body);
+  const scoped = idempotent && githubReadRetryOpts() !== null;
   return await scopedReadRetry(
-    isIdempotentGithubRequest(url, method, opts?.body),
-    () => githubFetchOnce(url, opts, fetchImpl),
+    idempotent,
+    // In scope, the body is consumed INSIDE the retry boundary, so a reset mid-stream is retried too.
+    async (left) => {
+      const r = await githubFetchOnce(url, left === undefined ? opts : { ...opts, deadlineMs: left }, fetchImpl);
+      return scoped ? await bufferedResponse(r, method) : r;
+    },
     (r) => (r.status >= 500 && r.status <= 599 ? githubHttpError(r) : null),
     opts?.signal,
+    // An explicit `deadlineMs` bounds the whole invocation (every attempt + backoff).
+    opts?.deadlineMs,
   );
+}
+
+/** Read `r`'s body fully and rebuild an equivalent Response (status, statusText, headers kept). A
+ * bodyless response (HEAD, 204/205/304, no stream) is returned as-is. A body-read failure is a
+ * transport failure ({@link GithubReadError}), so the scoped retry classifies it as transient. */
+async function bufferedResponse(r: Response, method: string): Promise<Response> {
+  if (method === "HEAD" || r.body === null || r.status === 204 || r.status === 205 || r.status === 304) return r;
+  let body: ArrayBuffer;
+  try {
+    body = await r.arrayBuffer();
+  } catch (err) {
+    throw new GithubReadError(`github body read failed: ${errorText(err)}`, {
+      timedOut: err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError"),
+    });
+  }
+  return new Response(body, { status: r.status, statusText: r.statusText, headers: r.headers });
 }
 
 async function githubFetchOnce(url: string, opts: GithubFetchInit, fetchImpl: FetchFn): Promise<Response> {
@@ -841,13 +866,22 @@ export function retryingGithubWorker<J, A, R>(
   return (job, app) => withGithubReadRetry(async (): Promise<Awaited<R>> => await Promise.resolve(handler(job, app)), opts);
 }
 
-/** True for a fetch that is an idempotent read: GET/HEAD, or a GraphQL POST whose query is not a mutation. */
+/** True only when a GraphQL document provably performs no write: after stripping `#` comments it
+ * contains no `mutation`/`subscription` keyword ANYWHERE (fail closed — a mixed document whose
+ * `operationName` selects a later mutation, or a comment-prefixed mutation, is never a read). A
+ * string literal that merely mentions the word also fails closed, which only forgoes a retry. */
+export function isReadOnlyGraphqlDocument(doc: string): boolean {
+  const code = doc.replace(/#[^\n\r]*/g, " ");
+  return code.trim() !== "" && !/\b(mutation|subscription)\b/.test(code);
+}
+
+/** True for a fetch that is an idempotent read: GET/HEAD, or a GraphQL POST whose document is read-only. */
 export function isIdempotentGithubRequest(url: string, method: string, body: unknown): boolean {
   if (method === "GET" || method === "HEAD") return true;
   if (method !== "POST" || !/\/graphql$/.test(url) || typeof body !== "string") return false;
   try {
     const q = Reflect.get(JSON.parse(body), "query");
-    return typeof q === "string" && !/^\s*mutation\b/.test(q);
+    return typeof q === "string" && isReadOnlyGraphqlDocument(q);
   } catch {
     return false;
   }
@@ -855,62 +889,123 @@ export function isIdempotentGithubRequest(url: string, method: string, body: unk
 
 const GH_READ_VERBS: ReadonlySet<string> = new Set(["view", "list", "checks", "diff", "status"]);
 
+/** The value of a `gh api` field argument at `rest[i]` (`-f k=v`, `-fk=v`, `--field k=v`,
+ * `--raw-field=k=v`, …) plus how many args it spans, or null when `rest[i]` is not a field flag. */
+function ghFieldAt(rest: readonly string[], i: number): { value: string; span: number } | null {
+  const a = rest[i] ?? "";
+  if (/^(-f|-F|--field|--raw-field)$/.test(a)) return { value: rest[i + 1] ?? "", span: 2 };
+  const long = /^--(?:field|raw-field)=(.*)$/s.exec(a);
+  if (long) return { value: long[1] ?? "", span: 1 };
+  const short = /^-[fF](.+)$/s.exec(a);
+  if (short) return { value: short[1] ?? "", span: 1 };
+  return null;
+}
+
 /** True for a `gh` invocation that only reads: a read porcelain verb, a REST `api` call that is a GET
- * (no method override, no fields/input — gh POSTs when given fields), or an `api graphql` query. */
+ * (no method override, no fields/input — gh POSTs when given fields), or an `api graphql` query whose
+ * inline document is provably read-only (fail closed: a `query=@file` or missing document is a write). */
 export function isReadOnlyGhCommand(args: readonly string[]): boolean {
   const first = args[0] ?? "";
   if (first !== "api") return GH_READ_VERBS.has(args[1] ?? "");
   const rest = args.slice(1);
   if (rest.includes("graphql")) {
-    const q = rest.find((a) => a.startsWith("query="));
-    return q !== undefined && !/^query=\s*mutation\b/.test(q);
+    if (rest.some((a) => a === "--input" || a.startsWith("--input="))) return false;
+    let doc: string | null = null;
+    for (let i = 0; i < rest.length; i++) {
+      const f = ghFieldAt(rest, i);
+      if (!f) continue;
+      if (f.value.startsWith("query=")) {
+        if (doc !== null) return false;
+        doc = f.value.slice("query=".length);
+      }
+      i += f.span - 1;
+    }
+    return doc !== null && !doc.startsWith("@") && isReadOnlyGraphqlDocument(doc);
   }
+  const pinnedGet = rest.some((x, j) => ((x === "-X" || x === "--method") && (rest[j + 1] ?? "").toUpperCase() === "GET") || /^(--method=|-X)GET$/i.test(x));
   for (let i = 0; i < rest.length; i++) {
     const a = rest[i] ?? "";
     if (a === "-X" || a === "--method") {
       if ((rest[i + 1] ?? "").toUpperCase() !== "GET") return false;
+      i++;
     } else if (/^--method=/.test(a)) {
       if (a.slice("--method=".length).toUpperCase() !== "GET") return false;
     } else if (/^-X./.test(a)) {
       if (a.slice(2).toUpperCase() !== "GET") return false;
-    } else if (a === "--input" || /^(-f|-F|--field|--raw-field)$/.test(a) || /^--(field|raw-field|input)=/.test(a)) {
+    } else if (a === "--input" || /^--input=/.test(a) || ghFieldAt(rest, i) !== null) {
       // gh switches to POST when fields are given unless the method is pinned to GET.
-      if (!rest.some((x, j) => (x === "-X" || x === "--method") && (rest[j + 1] ?? "").toUpperCase() === "GET")) return false;
+      if (!pinnedGet) return false;
+      if (ghFieldAt(rest, i)?.span === 2 || a === "--input") i++;
     }
   }
   return true;
 }
 
+/** Sleep `ms`, rejecting early with the signal's reason when any of `signals` aborts. */
+function abortableSleep(sleep: (ms: number) => Promise<void>, ms: number, signals: (AbortSignal | null | undefined)[]): Promise<void> {
+  const live = signals.filter((x): x is AbortSignal => x !== null && x !== undefined);
+  if (live.length === 0) return sleep(ms);
+  const sig = live.length === 1 ? live[0] : AbortSignal.any(live);
+  if (sig === undefined) return sleep(ms);
+  if (sig.aborted) return Promise.reject(sig.reason);
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => reject(sig.reason);
+    sig.addEventListener("abort", onAbort, { once: true });
+    sleep(ms).then(
+      () => {
+        sig.removeEventListener("abort", onAbort);
+        resolve();
+      },
+      (e: unknown) => {
+        sig.removeEventListener("abort", onAbort);
+        reject(e);
+      },
+    );
+  });
+}
+
 /** Run one idempotent read with the scoped transient retry (no-op outside a scope or for a write).
- * `retryable` additionally retries a NON-throwing outcome (e.g. a 5xx `Response`) except on the last attempt. */
+ * `retryable` additionally retries a NON-throwing outcome (e.g. a 5xx `Response`) except on the last attempt.
+ * `budgetMs` (a caller's explicit timeout) bounds the WHOLE invocation — every attempt plus backoff —
+ * and `fn` receives the remaining budget for its attempt. Cancellation (the caller's `signal` or the
+ * ambient {@link withGithubCancel} scope) stops further attempts and interrupts the backoff. */
 export async function scopedReadRetry<T>(
   idempotent: boolean,
-  fn: () => Promise<T>,
+  fn: (remainingMs?: number) => Promise<T>,
   retryable: (v: T) => Error | null = () => null,
   signal?: AbortSignal | null,
+  budgetMs?: number,
 ): Promise<T> {
   const opts = readRetryScope.getStore();
-  if (!opts || !idempotent) return await fn();
+  if (!opts || !idempotent) return await fn(budgetMs);
+  const deadline = budgetMs !== undefined && budgetMs > 0 ? Date.now() + budgetMs : null;
+  const remaining = () => (deadline === null ? undefined : Math.max(1, deadline - Date.now()));
+  const cancelled = () => signal?.aborted === true || githubCancelSignal()?.aborted === true;
   const attempts = Math.max(1, opts.attempts ?? 4);
   const base = opts.baseDelayMs ?? 1000;
-  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  // The default backoff timer is cleared on cancellation, so an abort never leaves a pending timer.
+  const sleep = opts.sleep ?? ((ms: number) => sleepTimer(ms, undefined, { signal: githubCancelSignal(signal) }));
   for (let attempt = 1; ; attempt++) {
-    const last = attempt >= attempts;
+    const delayMs = base * 2 ** (attempt - 1);
+    // No further attempt when this is the last one, the caller cancelled, or the budget cannot fund
+    // the backoff plus another attempt.
+    const canRetry = () => attempt < attempts && !cancelled() && (deadline === null || Date.now() + delayMs < deadline);
     let failure: GithubFailure;
     try {
-      const v = await fn();
-      const err = last ? null : retryable(v);
+      const v = await fn(remaining());
+      if (!canRetry()) return v;
+      const err = retryable(v);
       if (err === null) return v;
       failure = classifyGithubError(err);
       if (!failure.transient || !IN_JOB_RETRYABLE.has(failure.cause)) return v;
     } catch (err) {
       // A caller-owned deadline/abort that fired is the caller's decision, not a blip to retry.
-      if (last || signal?.aborted || githubCancelSignal()?.aborted) throw err;
+      if (!canRetry()) throw err;
       failure = classifyGithubError(err);
       if (!failure.transient || !IN_JOB_RETRYABLE.has(failure.cause)) throw err;
     }
-    const delayMs = base * 2 ** (attempt - 1);
     opts.onRetry?.(failure, attempt, delayMs);
-    await sleep(delayMs);
+    await abortableSleep(sleep, delayMs, [signal, githubCancelSignal()]);
+    if (cancelled()) throw signal?.aborted ? signal.reason : githubCancelSignal()?.reason;
   }
 }
