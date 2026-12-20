@@ -328,8 +328,19 @@ export async function pollOrphanPrSweep(
   for (const repo of repos) {
     try {
       const open = await listOpen(repo, token);
-      if (open === null) incomplete = true;
-      else orphans.push(...classifyOrphans(repo, open, rows, linked, released, open.some((p) => (p.assignees ?? []).length > 0) ? await viewer() : null));
+      if (open === null) {
+        incomplete = true;
+        continue;
+      }
+      const assigned = open.some((p) => (p.assignees ?? []).length > 0);
+      const me = assigned ? await viewer() : null;
+      // Fail closed (PR #1778 review): without the viewer login the "assigned only to others" skip
+      // cannot be applied, so a foreign-assigned PR would be escalated as an orphan. Retry next pass.
+      if (assigned && !me) {
+        incomplete = true;
+        continue;
+      }
+      orphans.push(...classifyOrphans(repo, open, rows, linked, released, me));
     } catch (err) {
       incomplete = true;
       console.error(`[poller] orphan-PR sweep ${repo}: ${err instanceof Error ? err.message : String(err)}`);

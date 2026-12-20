@@ -198,6 +198,9 @@ export interface ClaimResult {
   holders: string[];
   /** Whether WE added our assignment during this run (sticky across re-checks). */
   claimedByUs: boolean;
+  /** For a PR-target hold caused by a closing issue (issue #1667): that issue (`owner/repo#N`), so the
+   *  lock warning names the actual claim instead of implying the PR itself is assigned. */
+  blocker?: string;
 }
 
 /** Evaluate (and, when free or on take-over, take) the claim on `repo#issueNumber`. `claimedByUs` is the
@@ -475,7 +478,7 @@ export async function claimPr(
       for (const c of closing) {
         const assignees = await io.assignees(c.repo, c.number);
         if (assignees !== null && decideClaim(assignees, self) === "held") {
-          return { outcome: "held", holders: assignees, claimedByUs: opts.claimedByUs === true };
+          return { outcome: "held", holders: assignees, claimedByUs: opts.claimedByUs === true, blocker: `${c.repo}#${c.number}` };
         }
       }
     }

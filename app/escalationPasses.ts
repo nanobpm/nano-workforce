@@ -806,7 +806,7 @@ async function reconcileEscalationInboxPass(
         question = lockDrainEscalationQuestion(subj?.key?.match(/^([^/#\s]+\/[^/#\s]+)#/)?.[1] ?? null);
         break;
       case ISSUE_CLAIM_ESCALATION_ELEMENT:
-        question = issueClaimEscalationQuestion(subj?.key ?? null, await readInstanceString(engine, processInstanceKey, "claimHolders"), processInstanceKey);
+        question = issueClaimEscalationQuestion(subj?.key ?? null, await readInstanceString(engine, processInstanceKey, "claimHolders"), processInstanceKey, await readInstanceString(engine, processInstanceKey, "claimBlocker"));
         break;
       case ISSUE_LABELLING_REVIEW_ELEMENT:
         // The low-confidence proposals this triage instance parked, read from the decision ledger.

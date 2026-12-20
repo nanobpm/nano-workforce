@@ -351,3 +351,23 @@ test("#1667 pollOrphanPrSweep resolves the viewer only when an open PR is assign
   assert.deepEqual(found, []);
   assert.equal(viewerCalls, 1);
 });
+
+test("#1667 an unresolved viewer with an assigned open PR fails closed: no escalation, retried next pass", async () => {
+  resetOrphanSweepState();
+  let created = 0;
+  const store = featureEscalationsOrphanStore(memTable());
+  // biome-ignore lint/suspicious/noExplicitAny: minimal engine double
+  const engine: any = {
+    createInstance: async () => {
+      created += 1;
+      return { processInstanceKey: "1" };
+    },
+  };
+  const rows = [{ pr_key: "o/r#9", derived_status: "merged", repo: "o/r" }];
+  const found = await pollOrphanPrSweep(async () => rows, engine, store, "", "PT24H", {
+    listOpen: async () => [pr(9, { assignees: ["other"] })],
+    viewerLogin: async () => null,
+  });
+  assert.equal(found, null);
+  assert.equal(created, 0);
+});

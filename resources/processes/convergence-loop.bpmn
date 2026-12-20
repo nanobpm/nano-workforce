@@ -340,6 +340,7 @@
           <nano:extend name="claimHolders" type="string" />
           <nano:extend name="issueClaimedByUs" type="boolean" />
           <nano:extend name="claimTakeover" type="boolean" />
+          <nano:extend name="claimBlocker" type="string" optional="true" />
         </nano:shape>
       </nano:shapes>
     </bpmn:extensionElements>

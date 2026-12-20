@@ -30,6 +30,8 @@ export interface ClaimOut extends Record<string, unknown> {
   claimHolders: string;
   issueClaimedByUs: boolean;
   claimTakeover: boolean;
+  /** PR-target only (issue #1667): the closing issue whose assignment holds the PR, else blank. */
+  claimBlocker?: string;
 }
 
 /** Pure-ish: the claim step's result variables for one job's inputs. */
@@ -59,7 +61,8 @@ async function runPrClaim(io: ClaimIo, repo: string, vars: In, ledger?: ClaimLed
   const runKey = typeof vars.prKey === "string" ? vars.prKey.trim() : "";
   const ref = ledger && runKey ? { ledger, runKey, instance } : undefined;
   const r = await claimPr(io, repo, prNumber, { takeover: vars.claimTakeover === true, claimedByUs: prior, ref });
-  return { claimOutcome: r.outcome, claimHolders: formatHolders(r.holders), issueClaimedByUs: r.claimedByUs, claimTakeover: false };
+  // Always set (blank when the PR itself is the claim) so a stale blocker never survives a re-check.
+  return { claimOutcome: r.outcome, claimHolders: formatHolders(r.holders), issueClaimedByUs: r.claimedByUs, claimTakeover: false, claimBlocker: r.blocker ?? "" };
 }
 
 export function makeHandler(io: () => ClaimIo): AppJobHandler<In, ClaimOut> {

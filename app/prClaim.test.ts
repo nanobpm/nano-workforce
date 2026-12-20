@@ -36,7 +36,7 @@ function prIo(lists: Record<number, string[]>, closing: { repo: string; number: 
 test("#1667 an unassigned PR is assigned to the nwf login (the PR number, never the closing issue)", async () => {
   const io = prIo({ 7: [], 3: [] }, [{ repo: "o/r", number: 3 }]);
   const out = await runClaim(io, { repo: "o/r", claimTarget: "pr", prNumber: 7, prKey: "o/r#7" });
-  assert.deepEqual(out, { claimOutcome: "claimed", claimHolders: "", issueClaimedByUs: true, claimTakeover: false });
+  assert.deepEqual(out, { claimOutcome: "claimed", claimHolders: "", issueClaimedByUs: true, claimTakeover: false, claimBlocker: "" });
   assert.deepEqual(io.writes, ["add:7:nwf"]);
 });
 
@@ -136,4 +136,138 @@ test("#1667 record-pr-abandoned: the claim-cancel edge records its own outcome",
   const { abandonOutcome, PR_CLAIM_CANCELLED_OUTCOME, PR_LOCK_ABANDONED_OUTCOME } = await import("../workers/record-pr-abandoned/worker.ts");
   assert.equal(abandonOutcome("claim"), PR_CLAIM_CANCELLED_OUTCOME);
   assert.equal(abandonOutcome(undefined), PR_LOCK_ABANDONED_OUTCOME);
+});
+
+test("#1667 a hold caused by a closing issue names that issue as the blocker; a PR-level hold carries none", async () => {
+  const viaIssue = await runClaim(prIo({ 7: [], 3: ["bob"] }, [{ repo: "o/r", number: 3 }]), { repo: "o/r", claimTarget: "pr", prNumber: 7, prKey: "o/r#7" });
+  assert.equal(viaIssue.claimBlocker, "o/r#3");
+  const { issueClaimEscalationQuestion } = await import("./userTasks.ts");
+  const q = issueClaimEscalationQuestion("o/r#7", viaIssue.claimHolders, "1", viaIssue.claimBlocker);
+  assert.match(q, /o\/r#7 closes o\/r#3, which is assigned to @bob/);
+  const direct = await runClaim(prIo({ 7: ["alice"] }), { repo: "o/r", claimTarget: "pr", prNumber: 7, prKey: "o/r#7" });
+  assert.equal(direct.claimBlocker, "");
+  assert.match(issueClaimEscalationQuestion("o/r#7", direct.claimHolders, "1", direct.claimBlocker), /o\/r#7 is assigned to @alice/);
+});
+
+test("#1667 a stale convergence job (replaced instance) never assigns the PR: the ledger fences on pull_requests.process_key", async () => {
+  const { dbClaimLedger } = await import("./issueClaimStore.ts");
+  const rows: Record<string, { process_key: string | null } | undefined> = { "o/r#7": { process_key: "200" } };
+  // biome-ignore lint/suspicious/noExplicitAny: minimal DataLayer double — routes the two run lookups
+  const data: any = {
+    open: () => ({
+      query: async (sql: string, params: unknown[]) => {
+        if (sql.includes("feature_runs")) return [];
+        if (sql.includes("pull_requests")) {
+          const r = rows[String(params[0])];
+          return r ? [r] : [];
+        }
+        return [];
+      },
+      exec: async () => undefined,
+      run: async () => undefined,
+    }),
+  };
+  const ledger = dbClaimLedger(data);
+  assert.deepEqual(await ledger.currentRun?.("o/r#7"), { launch: null, instance: "200" });
+  assert.equal(await ledger.currentInstance?.("o/r#7"), "200");
+  const io = prIo({ 7: [] });
+  const stale = await runClaim(io, { repo: "o/r", claimTarget: "pr", prNumber: 7, prKey: "o/r#7" }, ledger, "100");
+  assert.equal(stale.claimOutcome, "unknown");
+  assert.deepEqual(io.writes, [], "a stale job never assigns the PR");
+});
+
+/** Boot the real convergence-loop on the WASM engine with a scripted claim step; park it on the
+ *  lock warning (the first claim answers `held`), and return handles to drive the escalation. */
+async function bootHeldLoop(claimAnswers: string[], extraVars: Record<string, unknown> = {}) {
+  const { readFileSync } = await import("node:fs");
+  const { createWasmEngineClient } = await import("@nanobpm/urban-testkit");
+  const engine = await createWasmEngineClient();
+  await engine.deployResources([{ name: "convergence-loop.bpmn", content: readFileSync("resources/processes/convergence-loop.bpmn", "utf8"), contentType: "text/xml" }]);
+  const calls: Record<string, number> = { "pr.issue-claim": 0, "lock.acquire": 0, "pr.record-pr-abandoned": 0 };
+  const claimVars: Record<string, unknown>[] = [];
+  const abandonVars: Record<string, unknown>[] = [];
+  await engine.registerWorker("pr.issue-claim", (job) => {
+    claimVars.push((job as { variables: Record<string, unknown> }).variables);
+    const outcome = claimAnswers[calls["pr.issue-claim"]++] ?? "held";
+    return { claimOutcome: outcome, claimHolders: outcome === "held" ? "@alice" : "", issueClaimedByUs: outcome === "claimed", claimTakeover: false };
+  });
+  await engine.registerWorker("lock.acquire", () => (calls["lock.acquire"]++, { lockGranted: true }));
+  await engine.registerWorker("pr.record-pr-abandoned", (job) => {
+    calls["pr.record-pr-abandoned"]++;
+    abandonVars.push((job as { variables: Record<string, unknown> }).variables);
+    return {};
+  });
+  await engine.createInstance({
+    processDefinitionId: "convergence-loop",
+    awaitCompletion: false,
+    variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1, prUrl: "u", round: 1, maxRounds: 20, reviewWaitTimeout: "PT30M", ...extraVars },
+  });
+  const active = (id: string) => ((engine.snapshot() as { elementStats?: { elementId: string; active: number }[] }).elementStats ?? []).find((s) => s.elementId === id)?.active ?? 0;
+  const answer = async (resolution: string) => {
+    const [task] = await engine.openUserTasks({ elementId: "issue-claim-escalation" });
+    assert.ok(task, "the lock warning is open");
+    await engine.completeUserTask(String(task.userTaskKey), { resolution });
+  };
+  return { engine, calls, claimVars, abandonVars, active, answer };
+}
+
+test("#1667 engine: take over re-runs the claim with the one-shot take-over flag and proceeds to the repo lock", async () => {
+  const h = await bootHeldLoop(["held", "claimed"]);
+  try {
+    await h.answer("takeover");
+    assert.equal(h.calls["pr.issue-claim"], 2);
+    assert.equal(h.claimVars[1]?.claimTakeover, true, "the take-over answer reaches the claim step");
+    assert.equal(h.calls["lock.acquire"], 1, "the run proceeds to the repo lock");
+    assert.equal(h.active("issue-claim-escalation"), 0);
+  } finally {
+    await h.engine.close();
+  }
+});
+
+test("#1667 engine: wait re-checks on the timer and resumes once the PR is released", async () => {
+  const h = await bootHeldLoop(["held", "held", "claimed"]);
+  try {
+    await h.answer("wait");
+    assert.equal(h.active("pr-claim-wait"), 1);
+    await h.engine.advanceTime(5 * 60_000 + 1);
+    assert.equal(h.calls["pr.issue-claim"], 2, "first re-check: still held");
+    assert.equal(h.calls["lock.acquire"], 0);
+    await h.engine.advanceTime(5 * 60_000 + 1);
+    assert.equal(h.calls["pr.issue-claim"], 3);
+    assert.equal(h.calls["lock.acquire"], 1, "released: the run proceeds to the repo lock");
+    assert.equal(h.active("pr-claim-wait"), 0);
+  } finally {
+    await h.engine.close();
+  }
+});
+
+test("#1667 engine: a wait that outlives its bound re-escalates and leaves no re-check running", async () => {
+  const h = await bootHeldLoop([], { claimWaitTimeout: "PT12M" });
+  try {
+    await h.answer("wait");
+    for (let i = 0; i < 3; i++) await h.engine.advanceTime(5 * 60_000 + 1);
+    assert.equal(h.active("pr-claim-wait"), 0, "the bounded wait is withdrawn");
+    assert.equal(h.active("pr-claim-recheck-timer"), 0);
+    assert.equal(h.active("issue-claim-escalation"), 1, "the lock warning is raised again");
+    const before = h.calls["pr.issue-claim"];
+    await h.engine.advanceTime(30 * 60_000);
+    assert.equal(h.calls["pr.issue-claim"], before, "no orphaned re-check keeps polling");
+    assert.equal(h.calls["lock.acquire"], 0);
+  } finally {
+    await h.engine.close();
+  }
+});
+
+test("#1667 engine: cancel records the claim abandonment and ends without the repo lock", async () => {
+  const h = await bootHeldLoop(["held"]);
+  try {
+    await h.answer("cancel");
+    assert.equal(h.calls["pr.record-pr-abandoned"], 1);
+    assert.equal(h.abandonVars[0]?.abandonReason, "claim");
+    assert.equal(h.abandonVars[0]?.prKey, "o/r#1");
+    assert.equal(h.calls["lock.acquire"], 0);
+    assert.equal(h.active("issue-claim-escalation"), 0);
+  } finally {
+    await h.engine.close();
+  }
 });
