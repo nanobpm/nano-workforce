@@ -4,9 +4,12 @@
 // the run-level bound is what the preflight's `=probeTimeout` boundary timer actually reads.
 import { readFileSync } from "node:fs";
 import { after, test } from "node:test";
+import { isDeepStrictEqual } from "node:util";
 import { createWasmEngineClient, type WasmEngineClient } from "@nanobpm/urban-testkit";
 import { assert, assertEquals } from "#test-assert";
 import { parseFeatureReadiness } from "./featureReadiness.ts";
+import { readinessWaitLabel } from "./feature.ts";
+import { readinessPreflightLabel } from "./service.ts";
 
 const MODEL = readFileSync(new URL("../resources/processes/feature.bpmn", import.meta.url), "utf8");
 const HOUR = 3_600_000;
@@ -87,6 +90,37 @@ test("#1375: mixed bounds — each preflight child escalates on its OWN effectiv
   assertEquals(await escalations(engine), 1, "the blockedOn child has not reached its P3D bound yet");
   await engine.advanceTime(2 * HOUR);
   assertEquals(await escalations(engine), 2, "the blockedOn child escalates at P3D");
+
+  // Issue #1522: before acknowledging either task, each open task's SCOPED `escalatedProbe` lookup (the
+  // poller's production path, `readinessPreflightLabel`) must return ONLY its own blocker. Removing or
+  // mis-scoping the `=probe → escalatedProbe` input mapping on `readiness-escalation-pf` fails here.
+  const open = (await engine.openUserTasks()).filter((t) => t.elementId === "readiness-escalation-pf");
+  const waits = await engine.searchElementInstanceWaitStates({ waitStateType: "USER_TASK" });
+  // The engine round-trips each probe through JSON: compare against plain-JSON copies of the config.
+  const plain = (p: unknown): unknown => JSON.parse(JSON.stringify(p));
+  const seen: unknown[] = [];
+  for (const task of open) {
+    const pik = String(task.processInstanceKey ?? "");
+    assert(pik !== "", "the task names its owning instance");
+    const park = waits.find((w) => String(w.userTaskKey ?? "") === task.userTaskKey);
+    const scopeKey = park?.elementInstanceKey == null ? "" : String(park.elementInstanceKey);
+    assert(scopeKey !== "", "the task resolves to its element instance");
+    const rows = await engine.searchVariables({ processInstanceKey: pik, scopeKey, name: "escalatedProbe" });
+    assertEquals(rows.length, 1, "exactly one escalatedProbe in the task's own scope");
+    const own = JSON.parse(rows[0]?.value ?? "null");
+    seen.push(own);
+    const label = await readinessPreflightLabel(engine, pik, task.userTaskKey, async () => undefined);
+    const expected = readinessWaitLabel([own], "blocker", readiness.probes.findIndex((p) => isDeepStrictEqual(plain(p), own)) + 1);
+    assertEquals(label, expected, "the poller's label names only this task's blocker");
+  }
+  assertEquals(seen.length, 2, "both sibling escalations are open");
+  for (const probe of readiness.probes) {
+    assertEquals(
+      seen.filter((s) => isDeepStrictEqual(s, plain(probe))).length,
+      1,
+      "each configured probe is the escalatedProbe of exactly ONE task — no task sees its sibling's blocker",
+    );
+  }
 });
 
 for (const timeoutMs of [500, 1500]) {

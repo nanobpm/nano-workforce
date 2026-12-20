@@ -31,6 +31,7 @@ import {
   isStaleLaunchClaim,
   reconcileOriginalInstanceBeforeRelaunch,
   releaseLostLaunchClaim,
+  reopenMisclassifiedTerminalRun,
   settleEndedRunningRun,
 } from "./deliveryGraphRun.ts";
 import type { DeliveryRunTimeouts } from "./deliveryRunner.ts";
@@ -218,6 +219,24 @@ export async function dispatchDeliveryGraphRun(
 
   // Idempotency short-circuit — a re-dispatch onto a still-running run does NOT double-launch.
   let existing = await runs.get(runKey);
+  // Never TRUST a terminal row either (issue #1494): a `done`/`abandoned` row whose instance still has
+  // ACTIVE elements (gates still polling) is reopened to `running` first, so the short-circuit below
+  // fires instead of launching a replacement next to the live original. A read failure fails CLOSED —
+  // refuse the relaunch rather than risk a duplicate.
+  if (existing && (existing.status === "done" || existing.status === "abandoned") && existing.process_key) {
+    try {
+      if (await reopenMisclassifiedTerminalRun(app.data, app.engine, existing)) {
+        app.log.info("dispatch-delivery-graph reopened a terminal row whose instance still has active elements", { runKey, processInstanceKey: existing.process_key });
+      }
+      existing = await runs.get(runKey);
+    } catch (err) {
+      app.log.warn("dispatch-delivery-graph could not check the terminal row against the engine", { runKey, error: String(err) });
+      return {
+        ok: false,
+        errors: [{ path: "runKey", message: "could not confirm the previous run's instance has no active elements; retry the dispatch" }],
+      };
+    }
+  }
   // Never TRUST a `running` row (issue #1111): if its launched instance has already ended in the engine
   // (the poller's COMPLETED→done pass lagging or wedged), close it through the poller's own projection —
   // `done`/`abandoned`, process key kept — so this dispatch relaunches instead of short-circuiting
