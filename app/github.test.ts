@@ -2171,6 +2171,34 @@ test("fetchIsDraftOrThrow (token): an HTTP error or non-object throws with the c
   assertStringIncludes(r.error, "HTTP 503");
 });
 
+// PR #1744 review: a 200 REST response with a missing / non-boolean `draft` is UNREADABLE, never "not draft".
+test("fetchIsDraftOrThrow (token): a flag-less or non-boolean draft field throws instead of reading as not-draft", async () => {
+  const run = (body: unknown) =>
+    withTokenFetch((() => Promise.resolve(new Response(JSON.stringify(body), { status: 200 }))) as typeof fetch, () => fetchIsDraftOrThrow("o/r", 1, "t"));
+  assertEquals(await run({ draft: false }), false);
+  for (const body of [{}, { draft: null }, { draft: "false" }, { draft: 0 }]) await assertRejects(() => run(body), Error, "no draft flag");
+});
+
+// PR #1744 review: an enclosing deadline bounds the draft retry loop — no read starts after it, and an
+// in-flight read is aborted at it.
+test("readDraftStateWithRetry: an enclosing deadlineAt stops further attempts and aborts the active read", async () => {
+  const { readDraftStateWithRetry } = await import("../workers/merge/worker.ts");
+  let calls = 0;
+  const expired = await readDraftStateWithRetry(async () => { calls++; return true; }, 60_000, { deadlineAt: Date.now() - 1 });
+  assertEquals(expired.value, null);
+  assertEquals(calls, 0);
+  assertStringIncludes(expired.error, "enclosing time budget");
+  let aborted = false;
+  const r = await readDraftStateWithRetry(
+    (signal) => new Promise<boolean | null>((resolve) => signal.addEventListener("abort", () => { aborted = true; resolve(null); })),
+    60_000,
+    { maxAttempts: 5, baseDelayMs: 0, totalBudgetMs: 60_000, deadlineAt: Date.now() + 30, sleep: async () => {} },
+  );
+  assertEquals(r.value, null);
+  assertEquals(aborted, true);
+  assertEquals(r.attempts < 5, true);
+});
+
 test("logExcerpt keeps the error-bearing tail of a job log without timestamps (issue #1391)", () => {
   const log = "2026-12-17T08:56:01.1234567Z ##[group]Run x\n2026-12-17T08:56:02.1Z ok line\n2026-12-17T08:56:03.1Z error: duplicate migration prefix 175\n";
   assertEquals(logExcerpt(log, 25, 0), "error: duplicate migration prefix 175");

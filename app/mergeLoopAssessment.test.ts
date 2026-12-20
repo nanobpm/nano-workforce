@@ -138,7 +138,7 @@ async function withGithub(run: (calls: { url: string; method: string }[]) => Pro
     const url = String(input);
     calls.push({ url, method: (init?.method ?? "GET").toUpperCase() });
     if (/\/pulls\/\d+\/merge$/.test(url)) return new Response(JSON.stringify({ merged: true }), { status: 200 });
-    if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, mergeable_state: "clean", head: { sha: HEAD } }));
+    if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, draft: false, mergeable_state: "clean", head: { sha: HEAD } }));
     return new Response("not found", { status: 404 });
   }) as typeof fetch;
   try {

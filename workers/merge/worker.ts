@@ -465,13 +465,19 @@ export function makeHandler(deps: {
   // Issue #1743: an UNREADABLE draft state is a transient fault, not a human hold. Retry the bounded
   // read with backoff (inside a total budget, so the dependency lock is never held unboundedly); only
   // after the retries are exhausted does it fail closed — worded as a READ FAILURE with the cause.
-  const remoteHold = async (): Promise<string | null> => {
-    const draftRead = await readDraftStateWithRetry((signal) => readIsDraft(repo, prNumber, signal), holdBudgetMs, deps.draftReadRetry);
+  // `deadlineAt` (PR #1744 review): when called inside a bounded enclosing phase (the enqueue retry's
+  // precondition re-check), the draft retry loop never outlives that phase.
+  const remoteHold = async (deadlineAt?: number, clock: () => number = Date.now): Promise<string | null> => {
+    const draftRead = await readDraftStateWithRetry((signal) => readIsDraft(repo, prNumber, signal), holdBudgetMs, {
+      ...deps.draftReadRetry,
+      ...(deadlineAt === undefined ? {} : { deadlineAt, now: clock }),
+    });
     if (draftRead.value === null) {
       return `${READ_FAILURE_PREFIX} draft state could not be re-read before landing after ${draftRead.attempts} attempt(s) (${draftRead.error}) — this is a GitHub read failure, not an operator hold`;
     }
     const draft = draftRead.value;
-    if (draft && (await boundedRead((signal) => readDraftHold(repo, prNumber, signal), holdBudgetMs)) !== false) return "the PR was put on a draft hold before landing";
+    const holdReadMs = deadlineAt === undefined ? holdBudgetMs : Math.min(holdBudgetMs, deadlineAt - clock());
+    if (draft && (holdReadMs <= 0 || (await boundedRead((signal) => readDraftHold(repo, prNumber, signal), holdReadMs)) !== false)) return "the PR was put on a draft hold before landing";
     return null;
   };
   const intentHold = async (): Promise<string | null> => {
@@ -1043,7 +1049,7 @@ export function makeHandler(deps: {
               // A retry can come minutes later: re-check the head before each one so a push during the
               // backoff never gets a queue command for an unreviewed head.
               beforeRetry: async () => {
-                const hold = await remoteHold();
+                const hold = await remoteHold(postPhaseDeadline, clock);
                 if (hold !== null) return hold;
                 const h = await boundedRead((signal) => readHeadSha(repo, prNumber, undefined, { signal, throwOnError: true }), phaseCappedTimeoutMs(lockIoMs, postPhaseDeadline - clock()));
                 if (h === null) return "head could not be re-read before retrying the enqueue command";
@@ -1308,25 +1314,33 @@ export function holdDetail(reason: string): string {
 export async function readDraftStateWithRetry(
   read: (signal: AbortSignal) => Promise<boolean | null>,
   perReadBudgetMs: number,
-  opts: { maxAttempts?: number; baseDelayMs?: number; maxDelayMs?: number; totalBudgetMs?: number; sleep?: (ms: number) => Promise<void> } = {},
+  opts: { maxAttempts?: number; baseDelayMs?: number; maxDelayMs?: number; totalBudgetMs?: number; deadlineAt?: number; now?: () => number; sleep?: (ms: number) => Promise<void> } = {},
 ): Promise<{ value: boolean | null; attempts: number; error: string }> {
   const maxAttempts = Math.max(1, opts.maxAttempts ?? 3);
   const base = opts.baseDelayMs ?? 1_000;
   const cap = opts.maxDelayMs ?? 4_000;
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
-  const deadline = Date.now() + (opts.totalBudgetMs ?? perReadBudgetMs * 2);
+  const now = opts.now ?? Date.now;
+  // PR #1744 review: an ENCLOSING deadline (e.g. the enqueue post phase) bounds the whole loop too, so
+  // no draft read is started — or left running — after the enclosing operation has given up.
+  const ownDeadline = now() + (opts.totalBudgetMs ?? perReadBudgetMs * 2);
+  const deadline = opts.deadlineAt === undefined ? ownDeadline : Math.min(ownDeadline, opts.deadlineAt);
   let error = "unknown error";
   let attempts = 0;
   while (attempts < maxAttempts) {
-    const budget = Math.min(perReadBudgetMs, deadline - Date.now());
-    if (attempts > 0 && budget <= 0) break;
+    const budget = Math.min(perReadBudgetMs, deadline - now());
+    // Without an enclosing deadline the first read always runs (its own budget may be 0 in tests).
+    if (budget <= 0 && (attempts > 0 || opts.deadlineAt !== undefined)) {
+      if (attempts === 0) error = "the enclosing time budget was exhausted before the read";
+      break;
+    }
     attempts++;
     const r = await boundedReadDetailed(read, Math.max(0, budget));
     if (r.ok && r.value !== null) return { value: r.value, attempts, error: "" };
     error = r.ok ? "the read returned no value" : r.error;
     if (attempts < maxAttempts) {
       const delay = Math.min(cap, base * 2 ** (attempts - 1));
-      if (Date.now() + delay >= deadline) break;
+      if (now() + delay >= deadline) break;
       await sleep(delay);
     }
   }

@@ -5072,8 +5072,10 @@ export async function fetchIsDraftOrThrow(
   if (!res.ok) throw new Error(`draft read failed: HTTP ${res.status}`);
   const j: unknown = await res.json();
   if (j === null || typeof j !== "object") throw new Error("draft read returned a non-object response");
-  // Same reading as fetchPrStateToken (`!!j.draft`): REST always sends the flag; absent = not draft.
-  return Reflect.get(j, "draft") === true;
+  // Fail closed like the GraphQL branch (PR #1744 review): a missing/non-boolean flag is unreadable.
+  const draft = Reflect.get(j, "draft");
+  if (typeof draft !== "boolean") throw new Error("draft read response carried no draft flag");
+  return draft;
 }
 
 /** Pure: the draft-transition count from a `fetchDraftTransitionCount` GraphQL response, `null` when
