@@ -180,6 +180,10 @@ export interface ProbeResult {
    * surfaces the candidate releases the matcher saw and whether each referenced the ref, letting a
    * human/agent tell a genuine "not published yet" from a transient false-negative. */
   readonly observed?: string;
+  /** Set when `ready` is a FAIL-OPEN fallback (the dependency could not be read at all), not an observed
+   * pass. The probe loop proceeds on it; a caller that must PROVE the blocker cleared (the steward's
+   * readiness auto-acknowledge, issue #1637) must treat it as not ready. */
+  readonly failOpen?: true;
 }
 
 /** A single published GitHub Release, reduced to the two fields the capability resolver reads: the
@@ -1415,14 +1419,14 @@ async function dependencyStateViaToken(
     // default deployment authenticates gh from its own login with no GITHUB_TOKEN, so failing open
     // here would release the gate before the upstream merges. Only a genuinely absent gh is impossible.
     if (!ghAbsent) return { ready: false, detail: `dependency ${handle}: gh read failed (not ready)` };
-    return { ready: true, detail: `dependency ${handle}: unreadable (gh failed, no GITHUB_TOKEN) — proceeding without dependency ordering (fail open)` };
+    return { ready: true, failOpen: true, detail: `dependency ${handle}: unreadable (gh failed, no GITHUB_TOKEN) — proceeding without dependency ordering (fail open)` };
   }
   const resp = await exec.httpGet(`https://api.github.com/repos/${dep.repo}/issues/${dep.number}`, {
     accept: "application/vnd.github+json",
     authorization: `Bearer ${token}`,
   });
   if (PERMANENT_READ_FAILURES.has(resp.status)) {
-    return { ready: true, detail: `dependency ${handle}: unreadable (HTTP ${resp.status}) — proceeding without dependency ordering (fail open)` };
+    return { ready: true, failOpen: true, detail: `dependency ${handle}: unreadable (HTTP ${resp.status}) — proceeding without dependency ordering (fail open)` };
   }
   if (resp.status < 200 || resp.status >= 300) return { ready: false, detail: `dependency ${handle}: read HTTP ${resp.status} (not ready)` };
   const j = parseJson(resp.body);

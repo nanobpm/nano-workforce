@@ -203,7 +203,7 @@ test("collect worker: a closer-look gate on NON-opted-in work stays human-only (
 // ── Issue #1637: readiness auto-acknowledge ──────────────────────────────────────────────────────
 
 async function withReadinessApp(
-  probeReady: boolean,
+  probeReady: boolean | "fail-open",
   fn: (data: DataLayer, completed: { key: string; vars: Record<string, unknown> }[], out: { eligibleCount: number }) => Promise<void>,
   opts: { optedIn?: boolean } = {},
 ): Promise<void> {
@@ -213,7 +213,12 @@ async function withReadinessApp(
   const completed: { key: string; vars: Record<string, unknown> }[] = [];
   __setReadinessAutoAckDepsForTest({
     readProbe: () => Promise.resolve({ kind: "issue", target: "o/up#7" }),
-    runProbe: () => Promise.resolve({ ready: probeReady, detail: probeReady ? "o/up#7 closed" : "o/up#7 open (not ready)" }),
+    runProbe: () =>
+      Promise.resolve(
+        probeReady === "fail-open"
+          ? { ready: true, failOpen: true, detail: "dependency o/up#7: unreadable (HTTP 404) (fail open)" }
+          : { ready: probeReady, detail: probeReady ? "o/up#7 closed" : "o/up#7 open (not ready)" },
+      ),
   });
   try {
     await seedEscalation(app.db, {
@@ -250,6 +255,15 @@ test("collect worker: a readiness escalation whose probe now passes is acknowled
     assertEquals(rows.length, 1);
     assertEquals(rows[0].outcome, "resolved");
     assertEquals(rows[0].selected_option, "acknowledge");
+    // The claim-time options snapshot survives finalisation (review r4990850311).
+    assertEquals(rows[0].options != null && rows[0].options.includes("acknowledge"), true);
+  });
+});
+
+test("collect worker: an unreadable dependency (fail-open probe) is never auto-acknowledged (fail closed)", async () => {
+  await withReadinessApp("fail-open", async (data, completed) => {
+    assertEquals(completed.length, 0);
+    assertEquals((await escalationAutoResolutions(data).find({ user_task_key: "UT-RD" })).length, 0);
   });
 });
 
@@ -265,4 +279,32 @@ test("collect worker: a readiness escalation on non-opted-in work is never auto-
   await withReadinessApp(true, async (_data, completed) => {
     assertEquals(completed.length, 0);
   }, { optedIn: false });
+});
+
+test("reconcileReadinessAutoAcks: a completed-but-unfinalised auto-ack is finalised; an open one is released", async () => {
+  const { reconcileReadinessAutoAcks } = await import("../../app/readinessAutoAck.ts");
+  const { taskCompletions } = await import("../../app/agentCompletion.ts");
+  await withReadinessApp(false, async (data) => {
+    const claim = (key: string) => ({
+      user_task_key: key, escalation_kind: null, element_id: "readiness-escalation-pf", subject_type: null, subject_key: null,
+      subject_url: null, process_instance_key: "PI-F", question: null, options: JSON.stringify(["acknowledge", "abandon"]),
+      outcome: "claimed" as const, submitted_variables: JSON.stringify({ resolution: "acknowledge" }), selected_option: "acknowledge",
+      rationale: "r", evidence: "o/up#7 closed", steward_instance_key: "OLD", agent_job_key: null, worker: "escalation-steward-collect",
+      model: null, created_at: "2026-12-20T00:00:00Z", review_state: "pending" as const, reviewed_by: null, reviewed_at: null,
+      review_note: null, claimed_by: "OLD", claimed_until: "2099-01-01T00:00:00Z",
+    });
+    await escalationAutoResolutions(data).insert(claim("UT-GONE"));
+    await escalationAutoResolutions(data).insert(claim("UT-STILL"));
+    await taskCompletions(data).insert({
+      user_task_key: "UT-GONE", process_instance_key: "PI-F", element_id: "readiness-escalation-pf", actor_kind: "agent",
+      actor_id: "escalation-steward:OLD", variables_json: "{}", reversible: 1, auto_applied: 0, source_adjudication_id: null, reverted: 0,
+      reverted_by: null, reverted_note: null, reverted_at: null, created_at: "2026-12-20T00:00:00Z",
+    });
+    assertEquals(await reconcileReadinessAutoAcks(data, new Set(["UT-STILL"])), 1);
+    const gone = await escalationAutoResolutions(data).find({ user_task_key: "UT-GONE" });
+    assertEquals(gone.length, 1);
+    assertEquals(gone[0].outcome, "resolved");
+    assertEquals(gone[0].options, JSON.stringify(["acknowledge", "abandon"]));
+    assertEquals((await escalationAutoResolutions(data).find({ user_task_key: "UT-STILL" })).length, 0);
+  });
 });

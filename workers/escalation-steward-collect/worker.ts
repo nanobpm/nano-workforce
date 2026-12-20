@@ -26,7 +26,7 @@ import {
   optInBySubjectKey,
 } from "../../app/escalationSteward.ts";
 import { assessmentHeadFromQuestion } from "../../app/humanAssessment.ts";
-import { autoAcknowledgeClearedReadiness, isReadinessAutoAckCandidate, isReadinessAutoAckEligible, type ReadinessAutoAckDeps, readEscalatedProbe } from "../../app/readinessAutoAck.ts";
+import { autoAcknowledgeClearedReadiness, isReadinessAutoAckCandidate, isReadinessAutoAckEligible, type ReadinessAutoAckDeps, readEscalatedProbe, reconcileReadinessAutoAcks } from "../../app/readinessAutoAck.ts";
 import { fullVariableReader } from "../../app/service.ts";
 import { type UserTaskRow, userTasks } from "../../app/userTasks.ts";
 import { probeRawOnce } from "../readiness-probe/worker.ts";
@@ -82,6 +82,9 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   // task, the same `user_task_key` would be re-claimed every tick (issue #889 review). Union the
   // already-final keys into the exclusion set so a task the steward already answered/abstained is
   // never re-claimed (a genuinely NEW escalation gets a NEW engine key, so this never blocks one).
+  // Issue #1637 review: finalise (or release) readiness auto-ack claims a previous tick left behind,
+  // before anything below releases expired claims or re-claims.
+  await reconcileReadinessAutoAcks(app.data, new Set(open.map((r) => r.user_task_key)));
   const claimedKeys = await liveClaimedTaskKeys(app.data);
   for (const k of await finalRecordedTaskKeys(app.data)) claimedKeys.add(k);
   const at = Date.now();

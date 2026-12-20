@@ -17,8 +17,8 @@
 // `STEWARD_NEVER_RESOLVE_ELEMENTS`, so the steward AGENT can never answer it at all.
 
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
-import { completeUserTaskAttributed, validateEscalationVariables } from "./agentCompletion.ts";
-import { claimEscalations, recordResolution } from "./escalationSteward.ts";
+import { completeUserTaskAttributed, taskCompletions, validateEscalationVariables } from "./agentCompletion.ts";
+import { claimEscalations, escalationAutoResolutions, recordResolution } from "./escalationSteward.ts";
 import { STEWARD_AGENT_ID_PREFIX } from "./humanAssessment.ts";
 import type { ProbeResult } from "./readiness.ts";
 import { READINESS_ESCALATION_PF_ELEMENT, type UserTaskRow } from "./userTasks.ts";
@@ -59,6 +59,65 @@ export interface ReadinessAutoAckOutcome {
   detail: string;
 }
 
+const AUTO_ACK_RATIONALE =
+  "The readiness probe this task escalated on now passes, so the blocker has cleared; acknowledged to resume the run.";
+const AUTO_ACK_WORKER = "escalation-steward-collect";
+
+function parseOptions(raw: string | null): unknown[] | null {
+  if (raw == null) return null;
+  try {
+    const v: unknown = JSON.parse(raw);
+    return Array.isArray(v) ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Reconcile readiness auto-ack claims a previous tick left `claimed` (the finalise write failed or the
+ *  steward crashed after persisting its intent). Run BEFORE any new claim (which releases expired
+ *  claims). The collect overlap guard means no other steward run is live, so every such claim is stale:
+ *  - task still open → release the claim (a later tick re-probes it);
+ *  - task gone and a steward-attributed, unreverted completion exists → finalise `resolved` from the
+ *    persisted intent (options snapshot included);
+ *  - otherwise (someone else answered it) → release the claim. */
+export async function reconcileReadinessAutoAcks(data: DataLayer, openUserTaskKeys: ReadonlySet<string>): Promise<number> {
+  const rows = await escalationAutoResolutions(data).find({ outcome: "claimed", element_id: READINESS_ESCALATION_PF_ELEMENT });
+  let finalised = 0;
+  for (const r of rows) {
+    if (r.submitted_variables == null) continue;
+    const key = r.user_task_key;
+    if (!openUserTaskKeys.has(key)) {
+      const completions = await taskCompletions(data).find({ user_task_key: key });
+      const ours = completions.some((c) => c.actor_kind === "agent" && c.actor_id.startsWith(STEWARD_AGENT_ID_PREFIX) && c.reverted !== 1);
+      if (ours) {
+        let submitted: Record<string, unknown> | null = null;
+        try {
+          const v: unknown = JSON.parse(r.submitted_variables);
+          if (v !== null && typeof v === "object" && !Array.isArray(v)) submitted = Object.fromEntries(Object.entries(v));
+        } catch {
+          submitted = { resolution: READINESS_AUTO_ACK_RESOLUTION };
+        }
+        if (
+          await recordResolution(data, key, {
+            outcome: "resolved",
+            submittedVariables: submitted,
+            selectedOption: r.selected_option,
+            rationale: r.rationale,
+            evidence: r.evidence,
+            options: parseOptions(r.options),
+            worker: r.worker,
+          })
+        ) {
+          finalised++;
+        }
+        continue;
+      }
+    }
+    await data.open().exec(`DELETE FROM "escalation_auto_resolutions" WHERE "id" = ? AND "outcome" = 'claimed'`, [r.id]);
+  }
+  return finalised;
+}
+
 /** Re-probe each candidate and acknowledge the ones whose probe now passes. The caller passes only
  *  rows that are already eligible on opt-in, age and claim grounds. */
 export async function autoAcknowledgeClearedReadiness(
@@ -87,7 +146,9 @@ export async function autoAcknowledgeClearedReadiness(
     } catch (err) {
       result = { ready: false, detail: `probe failed: ${err instanceof Error ? err.message : String(err)}` };
     }
-    if (result.ready !== true) {
+    // A fail-open "ready" (the dependency could not be read at all) proves nothing about the blocker:
+    // never acknowledge on it (fail closed).
+    if (result.ready !== true || result.failOpen === true) {
       out.push({ userTaskKey: key, outcome: "still-blocked", detail: result.detail });
       continue;
     }
@@ -99,6 +160,14 @@ export async function autoAcknowledgeClearedReadiness(
       out.push({ userTaskKey: key, outcome: "fenced", detail: "already claimed" });
       continue;
     }
+    const options = parseOptions(claimed[0].options);
+    // Persist the intended resolution on the claim row BEFORE completing, so a finalise that fails
+    // after the completion landed can be reconciled by a later tick (see reconcileReadinessAutoAcks).
+    await deps.data.open().exec(
+      `UPDATE "escalation_auto_resolutions" SET "submitted_variables" = ?, "selected_option" = ?, "rationale" = ?, "evidence" = ?, "worker" = ?
+        WHERE "id" = ? AND "outcome" = 'claimed'`,
+      [JSON.stringify(variables), READINESS_AUTO_ACK_RESOLUTION, AUTO_ACK_RATIONALE, result.detail, AUTO_ACK_WORKER, claimed[0].id],
+    );
     try {
       await completeUserTaskAttributed(
         deps.data,
@@ -120,9 +189,10 @@ export async function autoAcknowledgeClearedReadiness(
         outcome: "resolved",
         submittedVariables: variables,
         selectedOption: READINESS_AUTO_ACK_RESOLUTION,
-        rationale: "The readiness probe this task escalated on now passes, so the blocker has cleared; acknowledged to resume the run.",
+        rationale: AUTO_ACK_RATIONALE,
         evidence: result.detail,
-        worker: "escalation-steward-collect",
+        options,
+        worker: AUTO_ACK_WORKER,
       },
       stewardInstanceKey,
     );
