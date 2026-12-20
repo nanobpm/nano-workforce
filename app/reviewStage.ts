@@ -597,7 +597,13 @@ export async function retireTerminalReviewWait(
   // human close. Never cancel/abandon the run on it: keep it parked (the review-wait timeout / incident
   // escalates a human) so the evidence is recovered, not discarded. Read the row FRESH, not the scan snapshot.
   if (liveness === "closed") {
-    const fresh = await prs(data).get(pr.pr_key).catch(() => undefined);
+    // A failed fresh read must NOT fall back to the (possibly markerless) scan snapshot: retry next pass.
+    let fresh: PullRequest | undefined;
+    try {
+      fresh = await prs(data).get(pr.pr_key);
+    } catch {
+      return null;
+    }
     if (effectiveReopenMarker(fresh ?? pr) !== null) {
       console.log(`[poller] ${pr.pr_key}: closed with outstanding nwf close evidence — not retiring the ${parkedOn}`);
       return false;

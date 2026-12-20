@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { strictEqual as assertEquals } from "node:assert";
 import { retireTerminalReviewWait } from "./reviewStage.ts";
 
-async function run(row: Record<string, unknown>): Promise<{ out: boolean | null; cancels: number }> {
+async function run(row: Record<string, unknown>, failGet = false): Promise<{ out: boolean | null; cancels: number }> {
   const oldTransport = process.env["NANO_PR_GITHUB_TRANSPORT"];
   const oldFetch = globalThis.fetch;
   process.env["NANO_PR_GITHUB_TRANSPORT"] = "token";
@@ -13,7 +13,7 @@ async function run(row: Record<string, unknown>): Promise<{ out: boolean | null;
     /\/pulls\/\d+$/.test(String(input)) ? new Response(JSON.stringify({ merged: false, state: "closed" })) : new Response("nf", { status: 404 })) as typeof fetch;
   let cancels = 0;
   const data = {
-    table: () => ({ get: async () => row, update: async () => row, find: async () => [row] }),
+    table: () => ({ get: async () => { if (failGet) throw new Error("db"); return row; }, update: async () => row, find: async () => [row] }),
     open: () => ({ exec: async () => ({ changed: 0 }), query: async () => [] }),
   };
   const engine = new Proxy({}, { get: () => async () => { cancels++; return []; } });
@@ -37,3 +37,9 @@ for (const [slot, row] of [
     assertEquals(cancels, 0);
   });
 }
+
+test("retireTerminalReviewWait: a failed fresh evidence read retries instead of abandoning on the snapshot (PR #1770 review)", async () => {
+  const { out, cancels } = await run({ pr_key: "o/r#1", repo: "o/r", number: 1, status: "waiting_review", process_key: "c2", fresh_head_run_head: null, close_recovery_marker: null }, true);
+  assertEquals(out, null);
+  assertEquals(cancels, 0);
+});
