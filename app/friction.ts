@@ -2087,6 +2087,11 @@ async function checkFixesNow(deps: FixCheckDeps): Promise<FixCheckResult> {
   // re-marks the issue mid-check (new version/deploy, status reset to pending) must not have the stale
   // verdict consume the new check. The revision (issue #1604) catches a re-mark that repeats the same
   // version and deploy time, which the other columns cannot distinguish.
+  // Residual window (issue #1692): a re-mark landing while the GitHub close/reopen request itself is
+  // in flight cannot be fenced by a local compare-and-set. It is bounded: the stale verdict's status
+  // write then misses (revision changed), so it records nothing further, and the next pass re-judges
+  // the new revision — closing only an open issue, reopening only one closed as completed — which
+  // reconciles the issue state (covered by the #1692 tests in frictionFixCheck.test.ts).
   const current = (fix: FrictionFix): boolean => {
     const cur = fixFor(data, repo, fix.issue_number);
     return !!cur && cur.revision === fix.revision && cur.version === fix.version && cur.deployed_at === fix.deployed_at && cur.status === fix.status;
