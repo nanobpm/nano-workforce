@@ -198,3 +198,10 @@ test("a parenthetical stays in its sentence: negation governs it, and adding par
   assertEquals(scopeMaterialFingerprint(notDeferred) === scopeMaterialFingerprint(deferred), false);
   assertEquals(scopeMaterialFingerprint(deferred), scopeMaterialFingerprint(plain));
 });
+
+test("an appended scope-ruling marker in remainder or evidence never changes the material key", () => {
+  const base = { issue: 12, repo: "o/r", remainder: "CLI flag", evidence: ["docs page"] };
+  const m = "<!-- nwf:scope-ruling v=2 issue=12 material=aaaaaaaa -->";
+  assertEquals(scopeMaterialFingerprint({ ...base, remainder: `CLI flag ${m}` }), scopeMaterialFingerprint(base));
+  assertEquals(scopeMaterialFingerprint({ ...base, evidence: [`docs page ${m}`] }), scopeMaterialFingerprint(base));
+});

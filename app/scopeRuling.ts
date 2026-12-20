@@ -124,8 +124,10 @@ function clauses(text: string): string[] {
  *  it — but a changed, added, removed, or negation-swapped deliverable does. */
 export function materialItems(req: ScopeRulingRequest): string[] {
   const items = new Set<string>();
-  for (const e of req.evidence) for (const c of clauses(e.replace(/^\s*[-*•]\s+/u, ""))) items.add(`e:${c}`);
-  for (const c of clauses(req.remainder)) items.add(`r:${c}`);
+  // Untrusted markers are stripped first (as the rendered question does), so an appended marker never
+  // changes the material identity of an otherwise identical remainder/evidence.
+  for (const e of req.evidence) for (const c of clauses(stripScopeRulingMarkers(e).replace(/^\s*[-*•]\s+/u, ""))) items.add(`e:${c}`);
+  for (const c of clauses(stripScopeRulingMarkers(req.remainder))) items.add(`r:${c}`);
   return [...items].sort();
 }
 
