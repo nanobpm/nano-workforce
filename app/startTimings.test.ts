@@ -20,3 +20,15 @@ test("timePhase records the phase even when fn throws, and is a no-op without ti
   assertEquals(t.phases.admission, 4);
   assertEquals(await timePhase(undefined, "admission", async () => 42), 42);
 });
+
+test("timePhase: an outer phase excludes nested phase time (PR #1732 review)", async () => {
+  let now = 0;
+  const clock = () => now;
+  const timings = newStartTimings(clock);
+  await timePhase(timings, "admission", async () => {
+    now += 10;
+    await timePhase(timings, "engineCreate", async () => { now += 60; }, clock);
+    await timePhase(timings, "githubReads", async () => { now += 5; }, clock);
+  }, clock);
+  assertEquals(timings.phases, { engineCreate: 60, githubReads: 5, admission: 10 });
+});

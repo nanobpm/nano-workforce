@@ -12,7 +12,9 @@ export function newStartTimings(clock: () => number = Date.now): StartTimings {
   return { startedAt: clock(), phases: {} };
 }
 
-/** Time `fn` into `phase` (accumulating, so a phase entered twice sums). A missing `timings` is a no-op. */
+/** Time `fn` into `phase` (accumulating, so a phase entered twice sums). A missing `timings` is a no-op.
+ *  Phases report EXCLUSIVE (self) time: any phase timed while `fn` runs (a nested `timePhase`, or a
+ *  direct write) is subtracted from this phase, so an outer phase never double-counts an inner one. */
 export async function timePhase<T>(
   timings: StartTimings | undefined,
   phase: StartPhase,
@@ -21,10 +23,15 @@ export async function timePhase<T>(
 ): Promise<T> {
   if (!timings) return fn();
   const t0 = clock();
+  const otherBefore = sumOtherPhases(timings, phase);
+  const selfBefore = timings.phases[phase] ?? 0;
   try {
     return await fn();
   } finally {
-    timings.phases[phase] = (timings.phases[phase] ?? 0) + (clock() - t0);
+    const elapsed = clock() - t0;
+    const nestedOther = sumOtherPhases(timings, phase) - otherBefore;
+    const nestedSelf = (timings.phases[phase] ?? 0) - selfBefore;
+    timings.phases[phase] = selfBefore + nestedSelf + Math.max(0, elapsed - nestedOther - nestedSelf);
   }
 }
 
@@ -34,4 +41,10 @@ export function startTimingFields(timings: StartTimings, clock: () => number = D
   for (const [phase, ms] of Object.entries(timings.phases)) fields[`${phase}Ms`] = ms;
   fields.totalMs = clock() - timings.startedAt;
   return fields;
+}
+
+function sumOtherPhases(timings: StartTimings, phase: StartPhase): number {
+  let sum = 0;
+  for (const [p, ms] of Object.entries(timings.phases)) if (p !== phase) sum += ms ?? 0;
+  return sum;
 }
