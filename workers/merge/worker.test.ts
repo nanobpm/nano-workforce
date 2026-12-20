@@ -414,6 +414,7 @@ test("pr.merge routes a refused merge through the blocked branch (escalation pay
       assertEquals(out.status, "blocked");
       assertEquals(typeof out.question, "string");
       assertEquals((out.question as string).startsWith("Automated merge was blocked:"), true);
+      assertEquals(out.mergeBlockMethod, "github-refusal", "issue #898: the refusal names its cause");
 
       // Attempted a real merge PUT (not an enqueue comment), and recorded a blocked audit row.
       assertEquals(
@@ -1744,6 +1745,7 @@ test("pr.merge #1140: a hold placed after the entry check is re-checked before t
       const out = (await handler({ variables: { prKey: "acme/widgets#9", repo: "acme/widgets", prNumber: 9 } } as any, app)) as Record<string, unknown>;
       assertEquals(out.mergeStatus, "blocked", late);
       assertEquals(String(out.question).includes("operator hold"), true, late);
+      assertEquals(out.mergeBlockMethod, "operator-hold", `issue #898: a late hold is not a GitHub refusal (${late})`);
       assertEquals(calls.some((c) => /\/merge$/.test(c.url) && c.method === "PUT"), false, late);
     });
   }
@@ -1886,6 +1888,7 @@ test("pr.merge keeps the native reservation outstanding on an UNCERTAIN block (5
     async () => {
       const out = (await reviewedHandler({ variables: { prKey: "acme/widgets#14", repo: "acme/widgets", prNumber: 14 } } as any, app)) as Record<string, unknown>;
       assertEquals(out.mergeStatus, "blocked");
+      assertEquals(out.mergeBlockMethod, "uncertain-outcome", "a 5xx is not a GitHub refusal (PR #1737 review)");
     },
   );
   // GitHub may have armed auto-merge before the 5xx: the withdrawal pass must still see the entry.
@@ -2032,6 +2035,7 @@ test("#901: a manual-UI protocol block is never a CI refusal, even with a red ch
       const out = (await refusalHandler(async () => (reads++, redState("reviewedhead")))(job901, app)) as Record<string, unknown>;
       assertEquals(out.mergeStatus, "blocked");
       assertEquals(out.blockedByChecks, false);
+      assertEquals(out.mergeBlockMethod, "manual-ui", "issue #898: a UI-protocol block is not a GitHub refusal");
       assertEquals(reads, 0);
     },
   );
@@ -2088,6 +2092,7 @@ test("#901: an UNCERTAIN merge failure (5xx) on a red head never routes to fix-c
       assertEquals(out.mergeStatus, "blocked");
       assertEquals(out.blockedByChecks, false);
       assertEquals(reads, 0);
+      assertEquals(out.mergeBlockMethod, "uncertain-outcome");
     },
   );
 });
