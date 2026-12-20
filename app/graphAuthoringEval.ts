@@ -68,6 +68,11 @@ export interface GraphStep {
   kind: "wait" | "human" | "agent";
   /** `wait`: the probe target (e.g. `acme/lib#101`). */
   target?: string;
+  /** `wait`: the probe kind (e.g. `pr`). */
+  probe?: string;
+  /** `wait` on a `pr` probe: the EFFECTIVE `match.prState` (an absent one is the readiness default,
+   * `merged`), so a weaker condition such as `ready` cannot pass for "merge PR X". */
+  prState?: string;
   /** `agent`: the repository the agent works in. */
   repository?: string;
   /** `agent` / `human`: text the node's prompt must contain (e.g. the PR it lands). */
@@ -356,6 +361,8 @@ export function graphStepMismatch(graph: unknown, steps: GraphStep[]): string | 
     if (n.kind !== s.kind) return false;
     const body = field(n, s.kind);
     if (s.target !== undefined && field(body, "target") !== s.target) return false;
+    if (s.probe !== undefined && field(body, "kind") !== s.probe) return false;
+    if (s.prState !== undefined && (field(field(body, "match"), "prState") ?? "merged") !== s.prState) return false;
     if (s.repository !== undefined && field(body, "repository") !== s.repository) return false;
     const prompt = field(body, "prompt");
     if (s.mentions !== undefined && !(typeof prompt === "string" && prompt.includes(s.mentions))) return false;

@@ -6,7 +6,7 @@
 // network: intent bodies are re-planned through the pure `planIssueIntent`.
 import { afterEach, beforeEach, test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
-import { hasReviewPointer, loadEvalSuite, resolveTool, scoreAll, scoreTranscript, summarize } from "./graphAuthoringEval.ts";
+import { graphStepMismatch, hasReviewPointer, loadEvalSuite, resolveTool, scoreAll, scoreTranscript, summarize } from "./graphAuthoringEval.ts";
 
 const realFetch = globalThis.fetch;
 beforeEach(() => {
@@ -157,6 +157,25 @@ test("a raw graph that compiles but waits on the wrong PR fails wrong_topology",
   });
   const score = await scoreTranscript(scen("raw-human-release"), { ...t, calls });
   assert(score.findings.some((f) => f.startsWith("wrong_topology:")), score.findings.join("; "));
+});
+
+for (const weaker of ["ready", "mergeable"]) {
+  test(`a raw graph that waits for ${weaker} instead of merged fails wrong_topology`, async () => {
+    const t = ref("raw-human-release");
+    const calls = t.calls.map((c) => {
+      if (resolveTool(c) !== "compileDeliveryGraph") return c;
+      const g = JSON.parse(JSON.stringify(c.body));
+      g.nodes[0].wait.match = { prState: weaker };
+      return { ...c, body: g };
+    });
+    const score = await scoreTranscript(scen("raw-human-release"), { ...t, calls });
+    assert(score.findings.some((f) => f.startsWith("wrong_topology:")), score.findings.join("; "));
+  });
+}
+
+test("an absent prState counts as the merged default", () => {
+  const graph = { nodes: [{ id: "w", kind: "wait", wait: { kind: "pr", target: "acme/lib#101" } }], edges: [] };
+  assertEquals(graphStepMismatch(graph, [{ kind: "wait", probe: "pr", target: "acme/lib#101", prState: "merged" }]), undefined);
 });
 
 test("a raw graph that publishes before the PR merges fails wrong_topology", async () => {

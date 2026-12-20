@@ -69,7 +69,7 @@
       "expect": {
         "tool": "compileDeliveryGraph",
         "steps": [
-          { "kind": "wait", "target": "acme/lib#101" },
+          { "kind": "wait", "probe": "pr", "target": "acme/lib#101", "prState": "merged" },
           { "kind": "human" },
           { "kind": "agent", "repository": "acme/app", "mentions": "acme/app#303" }
         ]
