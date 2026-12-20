@@ -38,8 +38,9 @@ import {
   tallyStewardOutcomes,
 } from "../../app/escalationSteward.ts";
 import { fetchPrReviews, hasPendingCopilotReviewer, isCopilotReviewInFlight, requestCopilotReview } from "../../app/github.ts";
-import { retryingGithubWorker } from "../../app/githubTransient.ts";
+import { classifyGithubError, retryingGithubWorker } from "../../app/githubTransient.ts";
 import { assessmentHeadFromQuestion } from "../../app/humanAssessment.ts";
+import { parsePr } from "../../app/prParse.ts";
 import { autoAcknowledgeClearedReadiness, isReadinessAutoAckCandidate, isReadinessAutoAckEligible, type ReadinessAutoAckDeps, readEscalatedProbe, reconcileReadinessAutoAcks } from "../../app/readinessAutoAck.ts";
 import { readCurrentHead } from "../../app/reviewStage.ts";
 import { type UserTaskRow, userTasks } from "../../app/userTasks.ts";
@@ -83,8 +84,7 @@ export function latestSubmittedReview<R extends { id: number; submitted_at?: str
 }
 
 function splitPrKey(prKey: string): { repo: string; number: number } | null {
-  const m = /^(.+\/.+)#(\d+)$/.exec(prKey);
-  return m ? { repo: m[1], number: Number(m[2]) } : null;
+  return parsePr(prKey);
 }
 
 /** The production cap-reconcile I/O (issue #1702): the recorded escalation + round history from the
@@ -134,13 +134,22 @@ export function defaultCapReconcileDeps(data: DataLayer, engine: Parameters<AppJ
       if (!taskOpen) return { taskOpen, headSha: null, latestReview: null, reviewPending: false };
       // Every read must be KNOWN: an unreadable part throws, deferring the task to the next tick.
       // The head is the canonical branch-ref-preferring reader the convergence gate uses.
-      const headSha = await readCurrentHead(ref.repo, ref.number, token);
+      // A thrown GitHub read is classified (#1252) so the deferral reason names its cause.
+      const read = async <T>(what: string, f: () => Promise<T>): Promise<T> => {
+        try {
+          return await f();
+        } catch (err) {
+          const c = classifyGithubError(err);
+          throw new Error(`${what} unreadable (${c.transient ? "transient" : "permanent"}: ${c.cause})`);
+        }
+      };
+      const headSha = await read("current head", () => readCurrentHead(ref.repo, ref.number, token));
       if (headSha == null) throw new Error("current head unreadable");
-      const reviews = await fetchPrReviews(ref.repo, ref.number, token);
+      const reviews = await read("reviews", () => fetchPrReviews(ref.repo, ref.number, token));
       if (reviews == null) throw new Error("reviews unreadable");
       const latest = latestSubmittedReview(reviews);
-      const requested = await hasPendingCopilotReviewer(ref.repo, ref.number, token);
-      const inFlight = requested === true ? false : await isCopilotReviewInFlight(ref.repo, ref.number, token);
+      const requested = await read("review requests", () => hasPendingCopilotReviewer(ref.repo, ref.number, token));
+      const inFlight = requested === true ? false : await read("review status", () => isCopilotReviewInFlight(ref.repo, ref.number, token));
       if (requested == null || inFlight == null) throw new Error("review-pending status unreadable");
       return {
         taskOpen,
