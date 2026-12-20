@@ -1014,9 +1014,12 @@ export function buildDigest(
   };
   let digest = redact(render(3));
   if (digest.length > maxChars) digest = redact(render(1));
-  if (digest.length > maxChars) digest = `${digest.slice(0, Math.max(0, maxChars - 32))}\n…[digest truncated]`;
+  if (digest.length > maxChars) digest = `${digest.slice(0, Math.max(0, maxChars - 32))}${TRUNCATION_SUFFIX}`;
   return digest;
 }
+
+/** The marker {@link buildDigest} appends when it cuts the digest. */
+const TRUNCATION_SUFFIX = "\n…[digest truncated]";
 
 /** Whether {@link buildDigest} would truncate (omit signal groups/runs) for these inputs. */
 export function digestTruncates(
@@ -1025,7 +1028,7 @@ export function digestTruncates(
   runs: readonly RunSummary[],
   maxChars: number,
 ): boolean {
-  return buildDigest(window, signals, runs, maxChars).endsWith("…[digest truncated]");
+  return buildDigest(window, signals, runs, maxChars).endsWith(TRUNCATION_SUFFIX);
 }
 
 /** The header {@link buildDigest} renders for a signal's group. */
@@ -1044,12 +1047,20 @@ export function digestOmittedIds(
   maxChars: number,
   priority?: ReadonlySet<string>,
 ): Set<string> {
-  const digest = buildDigest(window, signals, runs, maxChars, priority);
+  const rendered = buildDigest(window, signals, runs, maxChars, priority);
+  // Only the text BEFORE the appended truncation suffix was rendered: the suffix's own leading newline
+  // must never count as terminating a cut group (issue #1623 review).
+  const cut = rendered.endsWith(TRUNCATION_SUFFIX);
+  const digest = cut ? rendered.slice(0, -TRUNCATION_SUFFIX.length) : rendered;
   const shown = (s: FrictionSignal): boolean => {
     const header = redact(groupHeader(s));
     const at = digest.indexOf(`${header} · `);
-    // A header cut mid-line by the truncation marker does not count as shown.
-    return at >= 0 && digest.indexOf("\n", at) >= 0;
+    if (at < 0) return false;
+    if (!cut) return true;
+    // A group is shown only when it is COMPLETE in the rendered text: its heading line AND its first
+    // excerpt line both end with a newline before the cut (a group ends at the blank line before the next).
+    const headingEnd = digest.indexOf("\n", at);
+    return headingEnd >= 0 && digest.indexOf("\n", headingEnd + 1) >= 0;
   };
   return new Set(signals.filter((s) => !shown(s)).map((s) => s.id));
 }
@@ -1606,7 +1617,17 @@ async function collectFrictionOnce(deps: CollectDeps): Promise<CollectResult> {
     for (const r of stranded) {
       t.exec(`UPDATE friction_signals SET sweep_key = ? WHERE sweep_key = ?${notHeld}`, [sweepKey, r.sweep_key, ...heldIds]);
       // A sweep with signals the digest could not show is only partially drained: it stays stranded.
-      if (t.query<{ n: number }>("SELECT COUNT(*) AS n FROM friction_signals WHERE sweep_key = ?", [r.sweep_key])[0]?.n) continue;
+      if (t.query<{ n: number }>("SELECT COUNT(*) AS n FROM friction_signals WHERE sweep_key = ?", [r.sweep_key])[0]?.n) {
+        // Durable ownership (issue #1623 review): this collect now owns the sweep's recovery. Release it
+        // `unanalysed` with the partial-adoption marker so a late outcome from its expired holder can
+        // never finalize it (`filed`/`failed`) and hide its unseen signals from recovery and the fix check.
+        t.exec("UPDATE friction_sweeps SET status = 'unanalysed', error = ?, updated_at = ? WHERE sweep_key = ? AND status IN ('unanalysed', 'collected')", [
+          `${PARTIALLY_ADOPTED} ${sweepKey}`,
+          at,
+          r.sweep_key,
+        ]);
+        continue;
+      }
       t.exec("UPDATE friction_sweeps SET status = 'resumed', error = ?, updated_at = ? WHERE sweep_key = ? AND status IN ('unanalysed', 'collected')", [
         `analysis resumed by sweep ${sweepKey}`,
         at,
@@ -2414,12 +2435,18 @@ export async function fileFindings(deps: FileDeps, findingsIn: readonly Friction
   return result;
 }
 
+/** Error prefix marking a sweep only partially drained by stranded-work adoption (issue #1623 review). */
+const PARTIALLY_ADOPTED = "partially adopted by sweep";
+/** The ONE guard for a holder's late terminal write (filed/failed): never over an adopted (`resumed`)
+ *  sweep, nor over a partially adopted one whose remaining signals a later collect owns. */
+const LATE_OUTCOME_WRITABLE = `status <> 'resumed' AND NOT (status = 'unanalysed' AND COALESCE(error, '') LIKE '${PARTIALLY_ADOPTED}%')`;
+
 /** Persist the filing outcome onto the sweep row (status → `filed`). Idempotent overwrite (never of a `resumed` sweep). */
 export async function recordFiled(data: DataLayer, sweepKey: string, res: FileResult, at: string): Promise<void> {
   // Guarded atomically like markFailed: a late outcome never overwrites an adopted (`resumed`) sweep.
   await syncTx(data.source().db, (t) =>
     t.exec(
-      "UPDATE friction_sweeps SET status = 'filed', created_issues = ?, updated_issues = ?, created_count = ?, updated_count = ?, skipped_count = ?, updated_at = ? WHERE sweep_key = ? AND status <> 'resumed'",
+      `UPDATE friction_sweeps SET status = 'filed', created_issues = ?, updated_issues = ?, created_count = ?, updated_count = ?, skipped_count = ?, updated_at = ? WHERE sweep_key = ? AND ${LATE_OUTCOME_WRITABLE}`,
       [res.created.join("\n") || null, res.updated.join("\n") || null, res.created.length, res.updated.length, res.skipped, at, sweepKey],
     ),
   );
@@ -2588,7 +2615,7 @@ export async function markFailed(data: DataLayer, sweepKey: string, error: strin
   await syncTx(data.source().db, (t) =>
     // Never overwrite an adopted (`resumed`) sweep (issue #1623 review): an expired holder's
     // in-flight filing can settle after a successor moved its signals away.
-    t.exec("UPDATE friction_sweeps SET status = 'failed', error = ?, findings = COALESCE(?, findings), updated_at = ? WHERE sweep_key = ? AND status <> 'resumed'", [
+    t.exec(`UPDATE friction_sweeps SET status = 'failed', error = ?, findings = COALESCE(?, findings), updated_at = ? WHERE sweep_key = ? AND ${LATE_OUTCOME_WRITABLE}`, [
       err,
       kept,
       now.toISOString(),

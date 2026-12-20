@@ -1262,3 +1262,33 @@ test("issue #1623 review: a late filing outcome from an expired holder never ove
     assertEquals(rows.get("LATE_FILED")?.status, "resumed");
   });
 });
+
+test("issue #1623 review: a late filed/failed outcome never finalizes a partially adopted sweep (its unseen signals stay recoverable)", async () => {
+  await withData(async (data) => {
+    const empty = {
+      searchAgentInstancesPage: async () => ({ items: [], page: {} }),
+      searchAgentInstanceHistoryPage: async () => ({ items: [], page: {} }),
+      searchJobs: async () => [],
+      searchIncidents: async () => [],
+    } as never;
+    const end = "2026-01-01T01:00:00.000Z";
+    await data
+      .open()
+      .exec("INSERT INTO friction_sweeps (sweep_key, window_start, window_end, status, runs_swept, signal_count, digest, created_at, updated_at) VALUES ('P', '2026-01-01T00:00:00.000Z', ?, 'unanalysed', 1, 1, 'd', ?, ?)", [end, end, end]);
+    for (let i = 0; i < 40; i++) await insertSignal(data, `p${i}`, `fp-p${i}`, "2026-01-01T00:30:00.000Z", "P");
+    const now = new Date("2026-01-01T12:00:00.000Z");
+    await collectFriction({ data, engine: empty, sweepKey: "S", now, config: { ...CONFIG, digestMaxChars: 1500 }, baseUrl: "http://h" });
+    const left = () => data.source().db.all<{ n: number }>("SELECT COUNT(*) AS n FROM friction_signals WHERE sweep_key = 'P'")[0]?.n ?? 0;
+    const remaining = left();
+    assert(remaining > 0 && remaining < 40, `expected a partial drain, ${remaining} left`);
+    // The expired holder's in-flight create succeeds (or fails) late.
+    await recordFiled(data, "P", { created: ["https://github.com/o/r/issues/1"], updated: [], skipped: 0 }, "2026-01-01T12:01:00.000Z");
+    await markFailed(data, "P", "boom", new Date("2026-01-01T12:02:00.000Z"), [{ fingerprint: "fp", title: "t", body: "b", occurrences: 3, kind: "error" } as never]);
+    const row = data.source().db.all<{ status: string; findings: string | null }>("SELECT status, findings FROM friction_sweeps WHERE sweep_key = 'P'")[0];
+    assertEquals(row?.status, "unanalysed", "a partially adopted sweep stays stranded for recovery");
+    assertEquals(row?.findings, null);
+    // The next collect still adopts the unseen remainder.
+    await collectFriction({ data, engine: empty, sweepKey: "S2", now: new Date("2026-01-01T13:00:00.000Z"), config: { ...CONFIG, digestMaxChars: 1500 }, baseUrl: "http://h" });
+    assert(left() < remaining, "the remainder is adopted by a later collect");
+  });
+});

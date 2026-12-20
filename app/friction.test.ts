@@ -22,6 +22,7 @@ import {
   listWindowAgentInstances,
   acquireLease,
   buildDigest,
+  digestOmittedIds,
   captureFrictionFromJob,
   collectFriction,
   excerptAround,
@@ -2362,4 +2363,21 @@ test("a home path outside a worktree collapses like any other absolute path (#13
   const tilde = normaliseMessage("ENOENT: no such file ~/repo/src/x.ts");
   assertEquals(home, srv);
   assertEquals(tilde, srv);
+});
+
+test("issue #1623 review: a group whose heading is cut right after its line (counts/excerpt missing) is NOT shown", () => {
+  const sig = (i: number) => ({ id: `s${i}`, kind: "tool_error" as const, runKey: `r${i}`, runUrl: null, fingerprint: `fp-${i}`, excerpt: `excerpt ${i}` });
+  const signals = [sig(1), sig(2), sig(3)];
+  const full = buildDigest({ start: "a", end: "b" }, signals, [], 1_000_000);
+  // Sweep every cut boundary: a group counts as shown ONLY if its heading and first excerpt both
+  // render complete before the truncation suffix.
+  for (let max = 40; max < full.length; max++) {
+    const digest = buildDigest({ start: "a", end: "b" }, signals, [], max);
+    const omitted = digestOmittedIds({ start: "a", end: "b" }, signals, [], max);
+    const body = digest.endsWith("\n…[digest truncated]") ? digest.slice(0, -"\n…[digest truncated]".length) : digest;
+    for (const s of signals) {
+      const complete = body.includes(`: ${s.excerpt}\n`) || (!digest.endsWith("[digest truncated]") && body.includes(`: ${s.excerpt}`));
+      if (!complete) assert(omitted.has(s.id), `max=${max}: ${s.id} has no complete excerpt but was reported shown`);
+    }
+  }
 });
