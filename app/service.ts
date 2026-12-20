@@ -18,7 +18,7 @@ import { pollEscalationSteward, pollFrictionSweep, pollUserTasks } from "./escal
 import { featureEscalations, featureRuns, featureRunsTracking } from "./feature.ts";
 import { issueDependencyReadiness } from "./featureReadiness.ts";
 import { defaultCloseCompleted, defaultFollowUpGithub, defaultIssueClosure, defaultIssueReopenedAt, defaultPrMergedAt } from "./followUpGithub.ts";
-import { pollFollowUps } from "./followUps.ts";
+import { pollFollowUps, resolveKeyNocase } from "./followUps.ts";
 import { forkCiApprovedKeys, pollForkCiApprovals } from "./forkPr.ts";
 import { pollCapabilityGatesImpl, pollPromotion, pollWaitGate, pollWaveGatesImpl } from "./gatePasses.ts";
 import { approveWorkflowRun, fetchIssueState, fetchPrHead, fetchPrState, githubRest, listActionRequiredRuns, prefetchPrSnapshots, prSnapshots, runInPollPass } from "./github.ts";
@@ -55,16 +55,22 @@ function issueLiveOwner(data: DataLayer, token: string): (repo: string, n: numbe
   return async (repo, n) => {
     const readers: DeliveryOwnerReaders = {
       plan: async (k) => {
-        const p = await plansTracking(data).get(k);
+        // Case-insensitive key resolution (#1768 review): a differently cased stored key must
+        // not hide a live owner. An ambiguous match throws → unknown (fail closed) below.
+        const key = resolveKeyNocase(data, "plans", "plan_key", k);
+        const p = key ? await plansTracking(data).get(key) : undefined;
         return p ? { ...p, delivery: await derivePlanDelivery(data, p) } : p;
       },
-      run: (k) => featureRunsTracking(data).get(k),
+      run: async (k) => {
+        const key = resolveKeyNocase(data, "feature_runs", "feature_key", k);
+        return key ? featureRunsTracking(data).get(key) : undefined;
+      },
       pr: (k) => prsTracking(data).get(k),
       planActive: PLAN_ACTIVE_STATUSES,
       runActive: FEATURE_ACTIVE_STATUSES,
       prActive: PR_ACTIVE_STATUSES,
     };
-    return parentLiveOwner(`${repo}#${n}`, readers, () => fetchSubIssueKeys(githubRest("service.fetch-sub-issue-keys", token), repo, n));
+    return parentLiveOwner(`${repo}#${n}`, readers, () => fetchSubIssueKeys(githubRest("service.fetch-sub-issue-keys", token), repo, n)).catch(() => null);
   };
 }
 

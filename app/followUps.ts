@@ -273,17 +273,26 @@ export type PlanDeliveryReader = (plan: TrackedPlan) => Promise<string | null>;
  *  (`isLiveDeliveryOwner`, app/issueOwnership.ts) over the TRACKING views: a live epic plan (incl. a
  *  done plan whose slice PRs still converge), a dispatched live feature run, or a converging run whose
  *  PR is still in review. An unknown answer fails closed (live). */
+/** Resolve a stored key case-insensitively (GitHub `owner/repo` is case-insensitive; Urban's `get`
+ *  is a plain `=`). `undefined` when absent; THROWS on an ambiguous match (fail closed — the caller
+ *  must treat the answer as unknown, never guess which row owns the issue). */
+export function resolveKeyNocase(data: DataLayer, table: "plans" | "feature_runs", column: "plan_key" | "feature_key", key: string): string | undefined {
+  const rows = data.source().db.all<Record<string, string>>(`SELECT ${column} AS k FROM ${table} WHERE ${column} = ? COLLATE NOCASE LIMIT 2`, [key]);
+  if (rows.length > 1) throw new Error(`ambiguous ${table} key ${key}: several rows match case-insensitively`);
+  return rows[0]?.k;
+}
+
 export async function hasLiveRun(data: DataLayer, issueRef: string, planDelivery?: PlanDeliveryReader): Promise<boolean> {
   const owner = await isLiveDeliveryOwner(issueRef, {
     plan: async (k) => {
-      const p = data.source().db.all<{ plan_key: string }>("SELECT plan_key FROM plans WHERE plan_key = ? COLLATE NOCASE", [k])[0];
-      const tracked = p ? await plansTracking(data).get(p.plan_key) : undefined;
+      const p = resolveKeyNocase(data, "plans", "plan_key", k);
+      const tracked = p ? await plansTracking(data).get(p) : undefined;
       if (!tracked) return null;
       return { ...tracked, delivery: planDelivery ? await planDelivery(tracked) : null };
     },
     run: async (k) => {
-      const r = data.source().db.all<{ feature_key: string }>("SELECT feature_key FROM feature_runs WHERE feature_key = ? COLLATE NOCASE", [k])[0];
-      return r ? ((await featureRunsTracking(data).get(r.feature_key)) ?? null) : null;
+      const r = resolveKeyNocase(data, "feature_runs", "feature_key", k);
+      return r ? ((await featureRunsTracking(data).get(r)) ?? null) : null;
     },
     pr: (k) => derivedTrackingTable<{ derived_status: string; process_key?: string | null }>(data, "pull_requests", "pr_key").get(k),
     planActive: activeStatusesFor("plans"),
