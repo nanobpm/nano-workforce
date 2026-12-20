@@ -89,11 +89,13 @@ export function freshness(c) {
     const what = [c.lastError && `Collection error: ${c.lastError}.`, errored && `${errored} collection run(s) failed.`].filter(Boolean).join(" ");
     return { state: "error", text: `${what}${asOf}${lag}` };
   }
-  if (!isNum(c.lagMs) || c.lagMs > STALE_LAG_MS) return { state: "stale", text: `Data is stale.${asOf}${lag}` };
-  if (!c.complete || c.partial || c.truncated || c.budgetExhausted) {
-    const why = [c.partial && "partial reads", c.truncated && "truncated reads", c.budgetExhausted && "read budget exhausted", c.runsPending ? `${c.runsPending} run(s) pending` : ""].filter(Boolean).join(", ");
-    return { state: "partial", text: `Data is incomplete${why ? ` (${why})` : ""}.${asOf}${lag}` };
-  }
+  // Incompleteness is reported in BOTH the stale and partial states: a first pass that exhausts its
+  // discovery budget leaves lagMs null (stale), and hiding why would make missing runs look merely old.
+  const incomplete = !c.complete || c.partial || c.truncated || c.budgetExhausted;
+  const why = [c.partial && "partial reads", c.truncated && "truncated reads", c.budgetExhausted && "read budget exhausted", c.runsPending ? `${c.runsPending} run(s) pending` : ""].filter(Boolean).join(", ");
+  const incompleteText = incomplete ? ` Data is incomplete${why ? ` (${why})` : ""}.` : "";
+  if (!isNum(c.lagMs) || c.lagMs > STALE_LAG_MS) return { state: "stale", text: `Data is stale.${incompleteText}${asOf}${lag}` };
+  if (incomplete) return { state: "partial", text: `${incompleteText.trim()}${asOf}${lag}` };
   return { state: "fresh", text: `Data is current.${asOf}${lag}` };
 }
 

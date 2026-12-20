@@ -142,6 +142,12 @@ test("API-shaped empty hours (cpuSeconds: 0, measured: 0) render the no-measured
 test("stale / partial / error / never-run collection health is explicit and distinct from coverage", () => {
   assertEquals(freshness(health({ lagMs: 2 * 3_600_000 })).state, "stale");
   assertEquals(freshness(health({ lagMs: null })).state, "stale");
+  {
+    // A first pass that exhausts its discovery budget leaves lagMs null: stale must still explain why.
+    const f = freshness(health({ lagMs: null, complete: false, budgetExhausted: true, runsPending: 3 }));
+    assertEquals(f.state, "stale");
+    assert(f.text.includes("read budget exhausted") && f.text.includes("3 run(s) pending"), f.text);
+  }
   assertEquals(freshness(health({ complete: false, truncated: true })).state, "partial");
   assert(freshness(health({ complete: false, truncated: true })).text.includes("truncated"));
   assertEquals(freshness(health({ lastError: "boom" })).state, "error");
