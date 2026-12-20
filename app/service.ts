@@ -59,7 +59,7 @@ import { deriveDelivery, EPIC_LIVE_STATUSES, TERMINAL_STATUSES } from "./deliver
 import { DELIVERY_GRAPH_PROCESS_ID, isDeliveryHostDelegateJobType } from "./deliveryGraphCompiler.ts";
 import { fetchFullVariableValue } from "./deliveryGraphProgress.ts";
 import { sweepExpiredProposals } from "./deliveryGraphProposals.ts";
-import { activeElementIdsOf, DELIVERY_GRAPH_TERMINAL_STATUSES, deliveryGraphRuns, deliveryGraphRunsTracking, deriveDeliveryPhase, effectiveDeliveryRunStatus, parseHumanLabels, reconcileOriginalInstanceBeforeRelaunch, reconcileStaleLaunchClaim, reopenMisclassifiedTerminalRun, type TrackedDeliveryGraphRun } from "./deliveryGraphRun.ts";
+import { activeElementIdsOf, DELIVERY_GRAPH_TERMINAL_STATUSES, type DeliveryGraphRun, deliveryGraphRuns, deliveryGraphRunsTracking, deriveDeliveryPhase, effectiveDeliveryRunStatus, parseHumanLabels, reconcileOriginalInstanceBeforeRelaunch, reconcileStaleLaunchClaim, reopenMisclassifiedTerminalRun, type TrackedDeliveryGraphRun } from "./deliveryGraphRun.ts";
 import { decodeLivePrompt, deliveryHumanContextQuestion, deliveryHumanContextUrl, isDeliveryHumanElement, needsLiveDeliveryPrompt } from "./deliveryHuman.ts";
 import { fetchSubIssueKeys } from "./deliveryPrecheck.ts";
 import { fleetSupportsDurableResume } from "./durableResume.ts";
@@ -8902,17 +8902,20 @@ export async function pollDeliveryGraphPhase(
   // — misclassified before the mismatch guard existed — is reopened to `running` so the pass above follows
   // it from the next poll. Scoped to UNACKNOWLEDGED terminal rows (an operator-dismissed run is filed
   // history), so the scan stays bounded by the Active grid rather than all of history.
-  for (const status of ["done", "abandoned"] as const) {
-    for (const run of await deliveryGraphRuns(data).find({ status })) {
-      if (run.acknowledged_at || !run.process_key) continue;
-      try {
-        if (await reopenMisclassifiedTerminalRun(data, engine, run)) {
-          console.error(`[poller] delivery graph ${run.run_key}: reopened a ${status} run whose instance ${run.process_key} still has ACTIVE elements`);
-        }
-      } catch (err) {
-        inconclusive.add(run.run_key);
-        console.error(`[poller] delivery graph ${run.run_key}: ${err}`);
+  // Filtered IN the database (PR #1500 review) so a poll never materialises dismissed history.
+  const unacknowledgedTerminal = await data
+    .open()
+    .query<DeliveryGraphRun>(
+      `SELECT * FROM "delivery_graph_runs" WHERE "status" IN ('done', 'abandoned') AND "acknowledged_at" IS NULL AND "process_key" IS NOT NULL`,
+    );
+  for (const run of unacknowledgedTerminal) {
+    try {
+      if (await reopenMisclassifiedTerminalRun(data, engine, run)) {
+        console.error(`[poller] delivery graph ${run.run_key}: reopened a ${run.status} run whose instance ${run.process_key} still has ACTIVE elements`);
       }
+    } catch (err) {
+      inconclusive.add(run.run_key);
+      console.error(`[poller] delivery graph ${run.run_key}: ${err}`);
     }
   }
   // Lock-row sweep (PR #1363 review): reclaims graph-step locks of runs that left `running` without this

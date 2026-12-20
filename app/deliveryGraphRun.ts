@@ -699,8 +699,21 @@ export async function settleEndedRunningRun(
   const snapshots = await engine.searchProcessInstances({ processInstanceKeys: [processKey] });
   const state = snapshots.find((s) => String(s.processInstanceKey) === processKey)?.state ?? null;
   if (state !== "COMPLETED" && state !== "TERMINATED") return null;
-  // Issue #1494: never settle a run whose instance still has active elements.
-  if ((await activeElementIdsOf(engine, processKey, state)).length > 0) return null;
+  // Issue #1494: never settle a run whose instance still has active elements — and PERSIST the mismatch
+  // projection (PR #1500 review) so a row with a cached terminal `derived_status` reads `running` to
+  // lock readers and the cockpit at once, not only after the poller catches up. CAS on the observed
+  // (`running`, process key) snapshot so a re-claimed row is never clobbered.
+  const active = await activeElementIdsOf(engine, processKey, state);
+  if (active.length > 0) {
+    const mismatch = deriveDeliveryPhase(state, [], {}, active);
+    await data
+      .open()
+      .exec(
+        `UPDATE "delivery_graph_runs" SET "status" = ?, "phase" = ?, "phase_node_id" = NULL, "engine_mismatch" = ?, "updated_at" = ? WHERE "run_key" = ? AND "status" = ? AND "process_key" = ?`,
+        [mismatch.status, mismatch.phase, mismatch.engine_mismatch, now(), run.run_key, "running", processKey],
+      );
+    return null;
+  }
   // Release the ended run's repo locks BEFORE settling (PR #1363 review) — the same confirmed release the
   // poller's terminal reconciliation does. Once settled the row leaves the running-only scan, so a lock
   // still held then (a hold-to-end step) would be stranded. Unconfirmed → leave the row running.

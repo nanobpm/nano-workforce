@@ -844,5 +844,7 @@ test("#1494 settleEndedRunningRun: does not settle a COMPLETED instance that sti
     };
     assertEquals(await settleEndedRunningRun(data, engine as never, { run_key: "rk", status: "running", process_key: "PI-9" }), null);
     assertEquals((await runs.get("rk"))?.status, "running");
+    // PR #1500 review: the mismatch is persisted at dispatch time, not left for the poller.
+    assertEquals((await runs.get("rk"))?.engine_mismatch, "COMPLETED: n3-probe");
   });
 });
