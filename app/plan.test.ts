@@ -225,6 +225,33 @@ test("a failed createInstance leaves the plan re-admittable, and a retry starts 
   assertEquals(stores.plans.rows[0].process_key, "RETRY-PI");
 });
 
+test("PR #1739: a rejected probeTimeout fails before any plan-state mutation, so a corrected retry starts", async () => {
+  const PLAN_KEY = "owner/repo#12";
+  const stores: Record<string, { rows: any[]; key: string }> = {
+    plans: { rows: [{ plan_key: PLAN_KEY, status: "abandoned", task_count: 0, process_key: "OLD-PI" }], key: "plan_key" },
+    plan_tasks: { rows: [{ id: "t-old", plan_key: PLAN_KEY }], key: "id" },
+    plan_reviews: { rows: [], key: "plan_key" },
+    plan_task_deps: { rows: [], key: "plan_key" },
+  };
+  let created = 0;
+  const engine = { createInstance: () => ((created += 1), Promise.resolve({ processInstanceKey: "FIXED-PI" })) } as any;
+  const issue = { repo: "owner/repo", number: 12, url: "https://github.com/owner/repo/issues/12", planKey: PLAN_KEY };
+  const probes = [{ kind: "x" }] as any;
+  await assertRejects(() =>
+    startPlan(memData(stores), engine, issue, "epic/x", { readinessProbes: probes, probeTimeout: "P0D", probePollEvery: "PT1M" }),
+  );
+  assertEquals(created, 0);
+  assertEquals(stores.plans.rows[0].status, "abandoned");
+  assertEquals(stores.plans.rows[0].process_key, "OLD-PI");
+  assertEquals(stores.plan_tasks.rows.length, 1);
+  const res = await startPlan(memData(stores), engine, issue, "epic/x", {
+    readinessProbes: probes,
+    probeTimeout: "P1M5D",
+    probePollEvery: "PT1M",
+  });
+  assertEquals(res.processKey, "FIXED-PI");
+});
+
 test("dispatch-failure recovery preserves a concurrently bound plan", async () => {
   const PLAN_KEY = "owner/repo#12";
   const stores: Record<string, { rows: any[]; key: string }> = {
