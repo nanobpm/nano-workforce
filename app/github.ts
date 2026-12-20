@@ -3777,8 +3777,13 @@ export function classifyLastCloser(events: unknown, viewer: string, closedSinceM
     // operator, so the latest close must be the one nwf just made — not older, and not a re-close after a reopen.
     const at = Date.parse(typeof e.created_at === "string" ? e.created_at : "");
     if (!Number.isFinite(at)) return { kind: "unknown" };
-    const cycled = flat.some((x) => isRecord(x) && x.event === "reopened" && typeof x.created_at === "string" && Date.parse(x.created_at) >= closedSinceMs);
-    return at >= closedSinceMs && !cycled ? { kind: "self" } : { kind: "other", login: `${actor} (not nwf's recorded close)`, viewer };
+    if (at < closedSinceMs) return { kind: "other", login: `${actor} (not nwf's recorded close)`, viewer };
+    // PR #1780 review: identify nwf's close in the ORDERED events — the first same-account close inside the
+    // evidence window — and refuse only a reopen AFTER it. A reopen before nwf's close (even within the
+    // skew allowance) is not a reopen/re-close cycle.
+    const own = flat.findIndex((x) => isRecord(x) && x.event === "closed" && isRecord(x.actor) && typeof x.actor.login === "string" && sameGithubLogin(x.actor.login, viewer) && typeof x.created_at === "string" && Date.parse(x.created_at) >= closedSinceMs);
+    const cycled = own < 0 || flat.slice(own + 1).some((x) => isRecord(x) && x.event === "reopened");
+    return !cycled ? { kind: "self" } : { kind: "other", login: `${actor} (not nwf's recorded close)`, viewer };
   }
   return { kind: "unknown" };
 }
@@ -3856,7 +3861,7 @@ export async function ensureFreshHeadRun(
   verifyConverted?: () => Promise<boolean | null>,
   onClosing?: () => Promise<void>,
   reopenOpts?: ReopenRetryOpts,
-  onClosed?: () => Promise<void>,
+  onClosed?: (closedSinceMs: number) => Promise<void>,
 ): Promise<FreshHeadRunResult> {
   return await withPrWrite(repo, number, () => ensureFreshHeadRunUnfenced(repo, number, action, onConverted, verifyConverted, onClosing, reopenOpts, onClosed));
 }
@@ -3876,7 +3881,7 @@ async function ensureFreshHeadRunUnfenced(
   reopenOpts?: ReopenRetryOpts,
   // Reopen only: records that the close LANDED (vs. intent only), so an OPEN PR carrying the intent
   // marker is re-nudged rather than treated as a completed close+reopen.
-  onClosed?: () => Promise<void>,
+  onClosed?: (closedSinceMs: number) => Promise<void>,
 ): Promise<FreshHeadRunResult> {
   if (!(await useGh())) return false;
   const n = String(number);
@@ -3968,8 +3973,9 @@ async function ensureFreshHeadRunUnfenced(
         if (landed === null) return "unconfirmed";
         if (!landed) return false;
       }
-      if (onClosed) await onClosed().catch(() => undefined);
-      return (await reopenPullRequestWithRetryUnfenced(repo, n, { gh, ...reopenOpts, closedSinceMs: closeStarted - CLOSE_EVIDENCE_SKEW_MS })) ? true : "closed";
+      const closedSinceMs = closeStarted - CLOSE_EVIDENCE_SKEW_MS;
+      if (onClosed) await onClosed(closedSinceMs).catch(() => undefined);
+      return (await reopenPullRequestWithRetryUnfenced(repo, n, { gh, ...reopenOpts, closedSinceMs })) ? true : "closed";
     }
     return true;
   } catch {

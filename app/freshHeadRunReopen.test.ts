@@ -8,7 +8,7 @@ import { classifyLastCloser, isAmbiguousCloseFailure, type PrState, reopenPullRe
 import { withCloser } from "../test/reopenCloserGh.ts";
 import { execReopenMarkerSql } from "../test/reopenMarkerSql.ts";
 import { parseMergeProtocol } from "./mergeProtocol.ts";
-import { isReopenCloseConfirmed, maybeEnsureFreshHeadRun, parseReopenPending, reopenClosedMarker, reopenPendingMarker } from "./mergeStage.ts";
+import { isReopenCloseConfirmed, maybeEnsureFreshHeadRun, parseReopenClosedSince, parseReopenPending, reopenClosedMarker, reopenPendingMarker } from "./mergeStage.ts";
 import type { PullRequest } from "./prSubmit.ts";
 
 const REOPEN = parseMergeProtocol({ freshHeadRun: "reopen", land: { method: "gh-merge" } });
@@ -132,14 +132,15 @@ test("reopenPullRequestWithRetry: a reopen that always fails reports false after
 
 test("maybeEnsureFreshHeadRun: a close whose reopen failed keeps the reopen-pending marker", async () => {
   const { data, row } = memData(prRow());
-  const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", REOPEN, "waiting", state(), prRow(), async (_r, _n, act, _c, _v, onClosing) => {
+  const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", REOPEN, "waiting", state(), prRow(), async (_r, _n, act, _c, _v, onClosing, _o, onClosed) => {
     assertEquals(act, "reopen");
     await onClosing?.();
+    await onClosed?.(1000);
     return "closed";
   });
   assertEquals(ret, false);
   // "closed" is only reported after a confirmed close, so the marker is the confirmed-close one.
-  assertEquals(row().fresh_head_run_head, reopenClosedMarker("h1"));
+  assertEquals(row().fresh_head_run_head, reopenClosedMarker("h1", 1000));
   assertEquals(parseReopenPending(row().fresh_head_run_head), "h1");
 });
 
@@ -154,7 +155,7 @@ test("maybeEnsureFreshHeadRun: a successful close+reopen records the head, repla
 });
 
 test("maybeEnsureFreshHeadRun: an nwf-closed PR is reopened on the next pass, never re-nudged", async () => {
-  const seed = prRow({ fresh_head_run_head: reopenClosedMarker("h1") });
+  const seed = prRow({ fresh_head_run_head: reopenClosedMarker("h1", 1000) });
   const { data, row } = memData(seed);
   const nudges: string[] = [];
   const ret = await maybeEnsureFreshHeadRun(
@@ -173,14 +174,14 @@ test("maybeEnsureFreshHeadRun: an nwf-closed PR is reopened on the next pass, ne
 });
 
 test("maybeEnsureFreshHeadRun: an nwf-closed PR that still won't reopen keeps its marker", async () => {
-  const seed = prRow({ fresh_head_run_head: reopenClosedMarker("h1") });
+  const seed = prRow({ fresh_head_run_head: reopenClosedMarker("h1", 1000) });
   const { data, row } = memData(seed);
   const ret = await maybeEnsureFreshHeadRun(
     data, "o/r", 1, "o/r#1", REOPEN, "waiting", state({ state: "closed" }), seed,
     async () => true, async () => false, async () => 0, async () => false,
   );
   assertEquals(ret, false);
-  assertEquals(row().fresh_head_run_head, reopenClosedMarker("h1"));
+  assertEquals(row().fresh_head_run_head, reopenClosedMarker("h1", 1000));
 });
 
 test("maybeEnsureFreshHeadRun: a CLOSED PR on the intent-only marker is never reopened (close never landed) — PR #1673 review", async () => {
@@ -208,7 +209,7 @@ test("maybeEnsureFreshHeadRun: an OPEN PR on the intent-only marker (close never
 });
 
 test("maybeEnsureFreshHeadRun: an OPEN PR on the confirmed-close marker records the head", async () => {
-  const seed = prRow({ fresh_head_run_head: reopenClosedMarker("h1") });
+  const seed = prRow({ fresh_head_run_head: reopenClosedMarker("h1", 1000) });
   const { data, row } = memData(seed);
   await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", REOPEN, "waiting", state(), seed, async () => true, async () => false, async () => 0, async () => true);
   assertEquals(row().fresh_head_run_head, "h1");
@@ -218,10 +219,10 @@ test("maybeEnsureFreshHeadRun: a landed close upgrades the marker to the confirm
   const { data, row } = memData(prRow());
   await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", REOPEN, "waiting", state(), prRow(), async (_r, _n, _a, _c, _v, onClosing, _o, onClosed) => {
     await onClosing?.();
-    await onClosed?.();
+    await onClosed?.(1000);
     return "closed";
   });
-  assertEquals(row().fresh_head_run_head, reopenClosedMarker("h1"));
+  assertEquals(row().fresh_head_run_head, reopenClosedMarker("h1", 1000));
   assertEquals(isReopenCloseConfirmed(row().fresh_head_run_head), true);
 });
 
@@ -234,8 +235,11 @@ test("maybeEnsureFreshHeadRun: a confirmed close whose marker write failed is re
     return "closed";
   });
   assertEquals(ret, false);
+  // No close evidence reached the caller: the marker is confirmed but evidence-less, so recovery fails
+  // closed (escalates) instead of reopening unbound — PR #1780 review.
   assertEquals(row().fresh_head_run_head, reopenClosedMarker("h1"));
   assertEquals(isReopenCloseConfirmed(row().fresh_head_run_head), true);
+  assertEquals(parseReopenClosedSince(row().fresh_head_run_head), null);
 });
 
 test("maybeEnsureFreshHeadRun: a run replaced during an in-flight close never overwrites the replacement's marker — PR #1673 review", async () => {
@@ -244,7 +248,7 @@ test("maybeEnsureFreshHeadRun: a run replaced during an in-flight close never ov
   const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", REOPEN, "waiting", state(), seed, async (_r, _n, _a, _c, _v, onClosing, _o, onClosed) => {
     await onClosing?.();
     Object.assign(row(), { process_key: "new", fresh_head_run_head: reopenPendingMarker("h2") });
-    await onClosed?.();
+    await onClosed?.(1000);
     return "closed";
   });
   assertEquals(ret, false);
@@ -258,7 +262,7 @@ for (const theirs of ["toggle-pending:h2", "toggle-converted:h2", "reopen-closed
     await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", REOPEN, "waiting", state(), seed, async (_r, _n, _a, _c, _v, onClosing, _o, onClosed) => {
       await onClosing?.();
       Object.assign(row(), { process_key: "new", fresh_head_run_head: theirs });
-      await onClosed?.();
+      await onClosed?.(1000);
       return "closed";
     });
     assertEquals(row().fresh_head_run_head, theirs);
@@ -271,11 +275,11 @@ test("maybeEnsureFreshHeadRun: a replacement holding an ordinary completed head 
   const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", REOPEN, "waiting", state(), seed, async (_r, _n, _a, _c, _v, onClosing, _o, onClosed) => {
     await onClosing?.();
     Object.assign(row(), { process_key: "new", fresh_head_run_head: "h2" });
-    await onClosed?.();
+    await onClosed?.(1000);
     return "closed";
   });
   assertEquals(ret, false);
-  assertEquals([row().process_key, row().fresh_head_run_head], ["new", reopenClosedMarker("h1")]);
+  assertEquals([row().process_key, row().fresh_head_run_head], ["new", reopenClosedMarker("h1", 1000)]);
 });
 
 test("maybeEnsureFreshHeadRun: a zero-row confirmed-close write is not persisted; the markerless replacement gets the close evidence — PR #1673 review", async () => {
@@ -285,11 +289,11 @@ test("maybeEnsureFreshHeadRun: a zero-row confirmed-close write is not persisted
     await onClosing?.();
     // A resubmission replaces the owner (and clears the marker) while `gh pr close` is awaited.
     Object.assign(row(), { process_key: "new", fresh_head_run_head: null });
-    await onClosed?.();
+    await onClosed?.(1000);
     return "closed";
   });
   assertEquals(ret, false);
-  assertEquals([row().process_key, row().fresh_head_run_head], ["new", reopenClosedMarker("h1")]);
+  assertEquals([row().process_key, row().fresh_head_run_head], ["new", reopenClosedMarker("h1", 1000)]);
 });
 
 for (const replaced of [null, "h2"]) {
@@ -298,13 +302,13 @@ for (const replaced of [null, "h2"]) {
     const { data, row } = memData(seed);
     const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", REOPEN, "waiting", state(), seed, async (_r, _n, _a, _c, _v, onClosing, _o, onClosed) => {
       await onClosing?.();
-      await onClosed?.();
+      await onClosed?.(1000);
       // During the reopen backoff a resubmission replaces the owner and clears the marker.
       Object.assign(row(), { process_key: "new", fresh_head_run_head: replaced });
       return "closed";
     });
     assertEquals(ret, false);
-    assertEquals([row().process_key, row().fresh_head_run_head], ["new", reopenClosedMarker("h1")]);
+    assertEquals([row().process_key, row().fresh_head_run_head], ["new", reopenClosedMarker("h1", 1000)]);
   });
 }
 
@@ -416,6 +420,46 @@ test("classifyLastCloser (PR #1780 review): with nwf's close time, a same-accoun
   const older = [[{ event: "closed", actor: self, created_at: "2025-12-31T23:00:00Z" }]];
   assertEquals(classifyLastCloser(older, "nwf-operator", since).kind, "other");
   assertEquals(classifyLastCloser([[{ event: "closed", actor: self }]], "nwf-operator", since), { kind: "unknown" });
+});
+
+test("classifyLastCloser (PR #1780 review): a reopen BEFORE nwf's close (inside the skew window) is not a cycle", () => {
+  const since = Date.parse("2026-01-01T00:00:05Z");
+  const self = { login: "nwf-operator" };
+  const ev = [[{ event: "reopened", actor: self, created_at: "2026-01-01T00:00:07Z" }, { event: "closed", actor: self, created_at: "2026-01-01T00:00:10Z" }]];
+  assertEquals(classifyLastCloser(ev, "nwf-operator", since), { kind: "self" });
+  // ...but a reopen AFTER nwf's close (then a same-account re-close) inside the same window still is.
+  const cycled = [[{ event: "closed", actor: self, created_at: "2026-01-01T00:00:06Z" }, { event: "reopened", actor: self, created_at: "2026-01-01T00:00:07Z" }, { event: "closed", actor: self, created_at: "2026-01-01T00:00:10Z" }]];
+  assertEquals(classifyLastCloser(cycled, "nwf-operator", since).kind, "other");
+});
+
+test("reopenClosedMarker (PR #1780 review): the close evidence round-trips and never leaks into the head", () => {
+  const m = reopenClosedMarker("abc123", 1700000000000);
+  assertEquals(parseReopenPending(m), "abc123");
+  assertEquals(parseReopenClosedSince(m), 1700000000000);
+  assertEquals(parseReopenClosedSince(reopenClosedMarker("abc123")), null);
+  assertEquals(parseReopenClosedSince(reopenPendingMarker("abc123")), null);
+});
+
+test("maybeEnsureFreshHeadRun (PR #1780 review): recovery reopen is bound to the persisted close evidence", async () => {
+  const seed = prRow({ fresh_head_run_head: reopenClosedMarker("h1", 4242) });
+  const { data } = memData(seed);
+  const seen: number[] = [];
+  await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", REOPEN, "waiting", state({ state: "closed" }), seed, async () => true, async () => false, async () => 0, async (_r, _n, since) => {
+    seen.push(since);
+    return false; // refused (a manual re-close): the marker stays, and the NEXT pass is bound again
+  });
+  assertEquals(seen, [4242]);
+});
+
+test("maybeEnsureFreshHeadRun (PR #1780 review): an evidence-less confirmed marker never reopens (fails closed)", async () => {
+  const seed = prRow({ fresh_head_run_head: reopenClosedMarker("h1") });
+  const { data, row } = memData(seed);
+  let reopened = false;
+  const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", REOPEN, "waiting", state({ state: "closed" }), seed, async () => true, async () => false, async () => 0, async () => {
+    reopened = true;
+    return true;
+  });
+  assertEquals([ret, reopened, row().fresh_head_run_head], [false, false, reopenClosedMarker("h1")]);
 });
 
 test("reopenPullRequestWithRetry (PR #1780 review): an installation token (REST /user rejected) resolves the viewer via GraphQL", async () => {
