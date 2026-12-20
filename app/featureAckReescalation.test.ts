@@ -150,3 +150,41 @@ test("#1376: acknowledging after an escalation recheck keeps the confirmed close
   await engine.advanceTime(5 * MINUTE);
   assertEquals((await open(engine)).length, 0, "a skipped recheck read must not overwrite the confirmed closed state");
 });
+
+// Review on #1750: the closure flags must be LOCAL to each preflight MI child. With two prerequisites,
+// an open sibling's poll must never clear another child's acknowledged-closure baseline.
+test("#1376: two prerequisites — an open sibling never clears another child's acknowledged closure", async () => {
+  const engine = await createWasmEngineClient();
+  engines.push(engine);
+  await engine.deployResources([{ name: "feature.bpmn", content: MODEL, contentType: "text/xml" }]);
+  const upstream: Record<string, "open" | "closed"> = { "octo/up": "closed", "octo/other": "open" };
+  await engine.registerWorker("pr.readiness-probe", (job) => {
+    const probe = job.variables.probe;
+    const target = typeof probe === "object" && probe !== null && "target" in probe ? String(probe.target) : "";
+    const repo = target.replace("github-releases:", "");
+    return { ready: false, upstreamState: upstream[repo] ?? "" };
+  });
+  const probe = (repo: string) => ({ kind: "capability", target: `github-releases:${repo}`, onTimeout: "escalate", poll: { timeoutMs: 10 * MINUTE } });
+  await engine.createInstance({
+    processDefinitionId: "feature",
+    awaitCompletion: false,
+    variables: {
+      featureKey: "octo/cat#1",
+      readinessProbes: [probe("octo/up"), probe("octo/other")],
+      probeTimeout: "P3D",
+      probePollEvery: "PT1M",
+      gateKey: "feature-readiness:octo/cat#1",
+      resolvedArtifacts: null,
+      escalationAssignee: null,
+    },
+  });
+  await engine.advanceTime(11 * MINUTE);
+  const tasks = await open(engine);
+  assertEquals(tasks.length, 2, "both prerequisites escalate");
+  for (const key of tasks) await engine.completeUserTask(key, { resolution: "acknowledge" });
+  await advance(engine, 30 * MINUTE);
+  assertEquals((await open(engine)).length, 0, "the acknowledged closed upstream stays quiet despite the open sibling");
+  upstream["octo/other"] = "closed";
+  await advance(engine, 3 * MINUTE);
+  assertEquals((await open(engine)).length, 1, "the sibling's own new closure re-escalates only that child");
+});
