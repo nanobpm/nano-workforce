@@ -573,6 +573,11 @@ test("readPriorAgentResult: a clipped (isTruncated) value is replaced by its ful
   assertEquals(noFetch, { status: "escalated", summary: null }, "without a full fetch a preview is never decoded");
 });
 
+test("#1359 release approval is human-only: the steward never resolves it", () => {
+  assertEquals(STEWARD_NEVER_RESOLVE_ELEMENTS.has("release-approval"), true);
+  assertEquals(isStewardAnswerableElement("release-approval"), false);
+});
+
 test("stewardRepoScope: a dot-segment keyed repo falls back to the subject URL (issue #1660)", () => {
   for (const key of ["acme/.#1", "acme/..#1", "./widgets#1"]) {
     assertEquals(

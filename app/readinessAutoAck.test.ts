@@ -1,7 +1,7 @@
 // Issue #1637: the readiness auto-acknowledge never submits anything but `acknowledge`, and only on a passing probe.
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
-import { isReadinessAutoAckEligible, READINESS_AUTO_ACK_RESOLUTION, readEscalatedProbe } from "./readinessAutoAck.ts";
+import { hasSelfRecheckLoop, isReadinessAutoAckEligible, READINESS_ESCALATION_WAIT_ELEMENT, READINESS_AUTO_ACK_RESOLUTION, readEscalatedProbe } from "./readinessAutoAck.ts";
 import { isDestructiveOption, isStewardAnswerableElement } from "./escalationSteward.ts";
 
 test("readiness auto-ack: the only resolution is acknowledge, never abandon; the agent still cannot answer it", () => {
@@ -34,4 +34,18 @@ test("readEscalatedProbe: prefers escalatedProbe, falls back to probe, reads cli
   vars.escalatedProbe = { value: '{"kind":"pr"}', isTruncated: false };
   assertEquals(await readEscalatedProbe(engine as never, row, () => Promise.resolve(undefined)), { kind: "pr" });
   assertEquals(await readEscalatedProbe(engine as never, { ...row, process_key: null }, () => Promise.resolve(undefined)), undefined);
+});
+
+test("hasSelfRecheckLoop: true only when the run has an ACTIVE readiness-escalation-wait (issue #1431)", async () => {
+  const calls: unknown[] = [];
+  const engine = (hits: number) => ({
+    searchElementInstances: (q: unknown) => {
+      calls.push(q);
+      return Promise.resolve(Array.from({ length: hits }, () => ({})));
+    },
+  });
+  assertEquals(await hasSelfRecheckLoop(engine(1) as never, { process_key: "PI" }), true);
+  assertEquals(calls[0], { processInstanceKey: "PI", elementId: READINESS_ESCALATION_WAIT_ELEMENT, state: "ACTIVE" });
+  assertEquals(await hasSelfRecheckLoop(engine(0) as never, { process_key: "PI" }), false, "an older pinned definition");
+  assertEquals(await hasSelfRecheckLoop(engine(1) as never, { process_key: " " }), false, "no run key");
 });

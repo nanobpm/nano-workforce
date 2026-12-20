@@ -41,7 +41,7 @@ import { fetchPrReviews, hasPendingCopilotReviewer, isCopilotReviewInFlight, req
 import { classifyGithubError, retryingGithubWorker } from "../../app/githubTransient.ts";
 import { assessmentHeadFromQuestion } from "../../app/humanAssessment.ts";
 import { parsePr } from "../../app/prParse.ts";
-import { autoAcknowledgeClearedReadiness, isReadinessAutoAckCandidate, isReadinessAutoAckEligible, type ReadinessAutoAckDeps, readEscalatedProbe, reconcileReadinessAutoAcks } from "../../app/readinessAutoAck.ts";
+import { autoAcknowledgeClearedReadiness, hasSelfRecheckLoop, isReadinessAutoAckCandidate, isReadinessAutoAckEligible, type ReadinessAutoAckDeps, readEscalatedProbe, reconcileReadinessAutoAcks } from "../../app/readinessAutoAck.ts";
 import { readCurrentHead, reviewRequestRegistered } from "../../app/reviewStage.ts";
 import { type UserTaskRow, userTasks } from "../../app/userTasks.ts";
 import { probeRawOnce } from "../readiness-probe/worker.ts";
@@ -220,8 +220,8 @@ async function budgetSpent(data: DataLayer, r: EscalationAutoResolution, maxRoun
 }
 
 /** Test seam (issue #1637): a fake probe reader/runner for the readiness auto-acknowledge. */
-let readinessAutoAckDeps: Pick<ReadinessAutoAckDeps, "readProbe" | "runProbe"> | undefined;
-export function __setReadinessAutoAckDepsForTest(deps: Pick<ReadinessAutoAckDeps, "readProbe" | "runProbe"> | undefined): void {
+let readinessAutoAckDeps: Pick<ReadinessAutoAckDeps, "readProbe" | "runProbe" | "selfRechecks"> | undefined;
+export function __setReadinessAutoAckDepsForTest(deps: Pick<ReadinessAutoAckDeps, "readProbe" | "runProbe" | "selfRechecks"> | undefined): void {
   readinessAutoAckDeps = deps;
 }
 
@@ -318,6 +318,8 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
     const deps = readinessAutoAckDeps ?? {
       readProbe: (row: UserTaskRow) => readEscalatedProbe(app.engine, row, fullVariableReader()),
       runProbe: (raw: unknown) => probeRawOnce(raw, app.data),
+      // Issue #1431: a run on a definition that re-checks its own probe needs no steward re-probe.
+      selfRechecks: (row: UserTaskRow) => hasSelfRecheckLoop(app.engine, row),
     };
     const acks = await autoAcknowledgeClearedReadiness(
       { data: app.data, engine: app.engine, ...deps, log: (m) => app.log.info(m) },

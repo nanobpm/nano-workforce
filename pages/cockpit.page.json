@@ -122,6 +122,23 @@
             "page": "velocity"
           },
           {
+            "label": "Deferred",
+            "page": "deferred",
+            "badge": {
+              "source": "app",
+              "table": "deferred_followups",
+              "filter": [
+                {
+                  "field": "state",
+                  "eq": "open"
+                }
+              ],
+              "tone": "warn",
+              "refreshMs": 30000,
+              "hideWhenZero": true
+            }
+          },
+          {
             "label": "Friction",
             "page": "friction"
           },

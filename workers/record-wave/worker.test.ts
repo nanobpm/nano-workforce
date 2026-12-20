@@ -44,6 +44,14 @@ function fakeApp(rows: Row[]) {
                   )
                 ),
               ),
+            findOne: (q: any) =>
+              Promise.resolve(
+                store.find((r) =>
+                  Object.entries(q).every(([f, v]) =>
+                    ((r as unknown) as Record<string, unknown>)[f] === v
+                  )
+                ),
+              ),
             insert: (row: any) => {
               store.push(row);
               return Promise.resolve(store.length);
@@ -135,6 +143,7 @@ test("record-wave retries the same wave when a task is still pending", async () 
 
   assertEquals(out, {
     currentWave: 1,
+    waveCount: 2,
     hasMoreWaves: true,
     waveOpenHeads: [],
     runTrialMerge: false,
@@ -571,4 +580,94 @@ test("record-wave records no merge exclusion for siblings touching only overlap-
     { areas: { core: ["src/**"] }, overlap: { ignore: ["src/generated/**"] } },
   );
   assertEquals(n, 0);
+});
+
+// Issue #1419: a slice whose prerequisite PR is owned by a same-wave sibling goes back to replanning —
+// it gains a `dependsOn` edge on the sibling and is re-levelled (with its dependents) into a later wave,
+// instead of being recorded blocked/escalated.
+test("record-wave serializes a replanned slice after its same-wave sibling", async () => {
+  const rows: Row[] = [
+    { id: 1, plan_key: "o/r#1419", task_id: "a", status: "pending", wave: 0 },
+    { id: 2, plan_key: "o/r#1419", task_id: "b", status: "pending", wave: 0 },
+    { id: 3, plan_key: "o/r#1419", task_id: "c", status: "pending", wave: 1 },
+  ];
+  const { app } = fakeApp(rows);
+  const deps = app.data.table("plan_task_deps", "plan_key");
+  await deps.insert({ plan_key: "o/r#1419", task_id: "c", depends_on_task_id: "b" });
+  const run = () => handler({
+    variables: {
+      planKey: "o/r#1419",
+      currentWave: 0,
+      waveCount: 2,
+      waveTasks: [{ id: "a" }, { id: "b" }],
+      waveResults: [
+        { status: "blocked", summary: "a failed" },
+        { status: "replan", summary: "needs a", replanAfterTask: "a" },
+      ],
+    },
+  } as any, app) as Promise<Record<string, unknown>>;
+  const out = await run();
+  const byId = Object.fromEntries(rows.map((r) => [r.task_id, r]));
+  assertEquals(byId.b.status, "pending", "the replanned slice stays pending (not blocked, not escalated)");
+  assertEquals(byId.b.wave, 1, "it runs in the wave after its sibling");
+  assertEquals(byId.c.wave, 2, "its dependents shift after it");
+  assertEquals(byId.a.status, "blocked");
+  assertEquals((await deps.find({ plan_key: "o/r#1419" })).map((d: any) => `${d.task_id}->${d.depends_on_task_id}`).sort(), ["b->a", "c->b"]);
+  assertEquals(out.waveCount, 3);
+  assertEquals(out.currentWave, 1);
+  assertEquals(out.hasMoreWaves, true);
+  // A retried job is idempotent: no duplicate edge, no further shift.
+  await run();
+  assertEquals((await deps.find({ plan_key: "o/r#1419" })).length, 2);
+  assertEquals(byId.b.wave, 1);
+});
+
+test("record-wave does not serialize a replan that would close a cycle", async () => {
+  const rows: Row[] = [
+    { id: 1, plan_key: "o/r#1419c", task_id: "a", status: "pending", wave: 0 },
+    { id: 2, plan_key: "o/r#1419c", task_id: "b", status: "pending", wave: 0 },
+  ];
+  const { app } = fakeApp(rows);
+  await handler({
+    variables: {
+      planKey: "o/r#1419c",
+      currentWave: 0,
+      waveCount: 1,
+      waveTasks: [{ id: "a" }, { id: "b" }],
+      waveResults: [
+        { status: "replan", replanAfterTask: "b" },
+        { status: "replan", replanAfterTask: "a" },
+      ],
+    },
+  } as any, app);
+  // `a` serializes after `b`; `b` -> `a` would close a cycle, so `b` is recorded (blocked) instead.
+  assertEquals(rows.map((r) => [r.task_id, r.status, r.wave]), [["a", "pending", 1], ["b", "blocked", 0]]);
+});
+
+test("record-wave retains a replanned slice's draft PR and delta without handing it off (review #1753)", async () => {
+  const rows: Row[] = [
+    { id: 1, plan_key: "o/r#1419d", task_id: "a", status: "pending", wave: 0 },
+    { id: 2, plan_key: "o/r#1419d", task_id: "b", status: "pending", wave: 0 },
+  ];
+  const { app } = fakeApp(rows);
+  const out = await handler({
+    variables: {
+      planKey: "o/r#1419d",
+      currentWave: 0,
+      waveCount: 1,
+      waveTasks: [{ id: "a" }, { id: "b" }],
+      waveResults: [
+        { status: "blocked", summary: "a failed" },
+        { status: "replan", replanAfterTask: "a", pr: "o/r#55", delta: { newlyTouches: ["x.ts"] } },
+      ],
+    },
+  } as any, app) as Record<string, unknown>;
+  const b = rows[1] as Row & { draft_pr_key?: string; pr_key?: string };
+  assertEquals(b.status, "pending");
+  assertEquals(b.wave, 1);
+  assertEquals(b.draft_pr_key, "o/r#55");
+  assertEquals(b.pr_key, undefined);
+  assertEquals(out.openedPrs, []);
+  const deltas = await app.data.table("plan_task_deltas", "id").find({ plan_key: "o/r#1419d" });
+  assertEquals(deltas.length, 1);
 });

@@ -65,6 +65,7 @@ const ALL_JOB_TYPES = [
   "pr.answer-escalation",
   "pr.record-dependency",
   "pr.deps-timeout",
+  "pr.deps-check",
   "pr.request-review",
   "pr.reconverge",
   "pr.rebase-failure",
@@ -75,6 +76,8 @@ const DEFAULT_RESPONSES: Record<string, Responder> = {
   "pr.mark-merged": {},
   "pr.record-dependency": {},
   "pr.deps-timeout": { depsTimeoutVerdict: "escalate" },
+  // Most tests drive the dependency wait explicitly (`deps-cleared`), so default to a pending dependency.
+  "pr.deps-check": { depsPending: true, depsBlockedOn: "acme/app#99" },
   "pr.answer-escalation": {},
   "pr.persist-escalation": { escalated: true },
   "pr.landed-probe": { landedVerdict: "waiting" },
@@ -2430,4 +2433,42 @@ test("budget exhaustion after a successful rebase reports the budget, not a stal
   const q = String(escalation(engine).question ?? "");
   assertStringIncludes(q, "Rebase budget exhausted");
   assert(!q.includes("Rebase failed"), `stale success classified as a failure: ${q}`);
+});
+
+// ---------------------------------------------------------------------------
+// Dependency pre-check (issue #1367): no dependencies → never park at gw-deps-wait
+// ---------------------------------------------------------------------------
+
+test("with no pending dependency the merge loop skips gw-deps-wait and reaches the mergeability wait (#1367)", async () => {
+  const engine = await boot({ responses: { "pr.deps-check": { depsPending: false, depsBlockedOn: null } } });
+  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasNoIncident().hasActiveElement("gw-merge-wait").hasCompletedElements("deps-check", "arm-merge");
+  assert(!completedElementIds(engine).has("gw-deps-wait"), "gw-deps-wait must not be entered without a pending dependency");
+});
+
+test("a pending dependency parks at gw-deps-wait and names the blocker on the instance (#1367)", async () => {
+  const engine = await boot();
+  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("gw-deps-wait");
+  assertEquals(instanceVars(engine).depsBlockedOn, "acme/app#99");
+});
+
+test("a PR closed and reopened during the merge loop still merges without any deps-cleared message (#1367)", async () => {
+  // Routing-level test: no dependency → no deps-cleared is needed; the mergeability wait's timer+probe
+  // keeps re-polling while the probe reports `waiting`, and merges once it reports `ready`. (What the
+  // real probe/merge worker do with a human-CLOSED PR — abandon it — is pre-existing merge-stage policy
+  // this change does not alter; it is covered by those workers' own tests.)
+  const engine = await boot({
+    responses: {
+      "pr.deps-check": { depsPending: false, depsBlockedOn: null },
+      "pr.merge-stall-probe": [
+        { mergeState: "waiting", failingChecks: 0, failingChecksList: "" },
+        { mergeState: "ready", failingChecks: 0, failingChecksList: "" },
+      ],
+      "pr.merge": { mergeStatus: "merged" },
+    },
+  });
+  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("gw-merge-wait");
+  for (let i = 0; i < 6 && completedElementIds(engine).has("mark-merged") === false; i++) {
+    await engine.advanceTime(MERGEABLE_WAIT_MS + 1);
+  }
+  assertThatInstance(engine, byProcessId("merge-loop")).hasCompleted().hasNoIncident().hasCompletedElements("attempt-merge", "mark-merged");
 });
