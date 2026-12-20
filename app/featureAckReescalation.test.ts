@@ -1,0 +1,96 @@
+// Issue #1376: after an operator ACKNOWLEDGES a stalled feature-preflight probe, (1) the last-attempt
+// empirical verification (capability `verifyCommand`) keeps running on the probe's OWN bound rather than
+// waiting out the up-to-a-day re-escalation window, and (2) the preflight re-escalates AT ONCE when the
+// upstream issue/PR closes without a matching release. Process tests on the WASM engine's fake clock.
+import { readFileSync } from "node:fs";
+import { after, test } from "node:test";
+import { createWasmEngineClient, type WasmEngineClient } from "@nanobpm/urban-testkit";
+import { assertEquals } from "#test-assert";
+
+const MODEL = readFileSync(new URL("../resources/processes/feature.bpmn", import.meta.url), "utf8");
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+
+const engines: WasmEngineClient[] = [];
+after(async () => {
+  await Promise.all(engines.map((e) => e.close()));
+});
+
+interface Probe {
+  lastAttempts: number;
+  upstreamClosed: boolean;
+}
+
+async function open(engine: WasmEngineClient): Promise<string[]> {
+  return (await engine.openUserTasks()).filter((t) => t.elementId === "readiness-escalation-pf").map((t) => t.userTaskKey);
+}
+
+async function startStalled(state: Probe): Promise<WasmEngineClient> {
+  const engine = await createWasmEngineClient();
+  engines.push(engine);
+  await engine.deployResources([{ name: "feature.bpmn", content: MODEL, contentType: "text/xml" }]);
+  await engine.registerWorker("pr.readiness-probe", (job) => {
+    if (job.variables.lastAttempt === true) state.lastAttempts += 1;
+    return { ready: false, upstreamClosed: state.upstreamClosed };
+  });
+  await engine.createInstance({
+    processDefinitionId: "feature",
+    awaitCompletion: false,
+    variables: {
+      featureKey: "octo/cat#1",
+      readinessProbes: [{ kind: "capability", target: "github-releases:octo/up", onTimeout: "escalate", poll: { timeoutMs: 10 * MINUTE } }],
+      probeTimeout: "P3D",
+      probePollEvery: "PT1M",
+      gateKey: "feature-readiness:octo/cat#1",
+      resolvedArtifacts: null,
+      escalationAssignee: null,
+    },
+  });
+  return engine;
+}
+
+/** Advance the fake clock minute by minute so timers re-armed inside the window fire too. */
+async function advance(engine: WasmEngineClient, ms: number): Promise<void> {
+  for (let left = ms; left > 0; left -= MINUTE) await engine.advanceTime(Math.min(MINUTE, left));
+}
+
+/** Escalate on the probe's 10-minute bound, then acknowledge. */
+async function escalateAndAck(engine: WasmEngineClient): Promise<void> {
+  await engine.advanceTime(11 * MINUTE);
+  const first = await open(engine);
+  assertEquals(first.length, 1, "the stalled probe escalates on its own bound");
+  await engine.completeUserTask(first[0] ?? "", { resolution: "acknowledge" });
+}
+
+test("#1376: acknowledged — verification keeps the probe's own cadence, re-escalation stays at P1D", async () => {
+  const state: Probe = { lastAttempts: 0, upstreamClosed: false };
+  const engine = await startStalled(state);
+  await escalateAndAck(engine);
+  const before = state.lastAttempts;
+  await advance(engine, HOUR);
+  assertEquals((await open(engine)).length, 0, "verification never re-escalates inside the window");
+  assertEquals(state.lastAttempts - before >= 5, true, `verifyCommand runs every probe bound (ran ${state.lastAttempts - before}x in an hour)`);
+  await engine.advanceTime(23 * HOUR + 2 * MINUTE);
+  assertEquals((await open(engine)).length, 1, "the separate re-escalation timer still fires after P1D");
+});
+
+test("#1376: acknowledged — an upstream closing without a matching release re-escalates at once", async () => {
+  const state: Probe = { lastAttempts: 0, upstreamClosed: false };
+  const engine = await startStalled(state);
+  await escalateAndAck(engine);
+  await engine.advanceTime(5 * MINUTE);
+  assertEquals((await open(engine)).length, 0, "still parked while the upstream is open");
+  state.upstreamClosed = true;
+  await engine.advanceTime(2 * MINUTE);
+  assertEquals((await open(engine)).length, 1, "the upstream closure re-escalates within a poll");
+});
+
+test("#1376: an upstream ALREADY closed when acknowledged does not re-escalate immediately", async () => {
+  const state: Probe = { lastAttempts: 0, upstreamClosed: true };
+  const engine = await startStalled(state);
+  await escalateAndAck(engine);
+  await engine.advanceTime(HOUR);
+  assertEquals((await open(engine)).length, 0, "the operator acknowledged the closed upstream; wait for the window");
+  await engine.advanceTime(23 * HOUR + 2 * MINUTE);
+  assertEquals((await open(engine)).length, 1, "the re-escalation window still bounds it");
+});

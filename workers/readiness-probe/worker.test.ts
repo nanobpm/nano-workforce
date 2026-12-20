@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import { assert, assertEquals, assertRejects } from "#test-assert";
 import type { CommandResult, HttpResponse, ProbeExec, ReadinessProbe } from "../../app/readiness.ts";
-import { ProbeUnobservableError, parseProbe, probeOnce } from "../../app/readiness.ts";
+import { capabilityUpstream, capabilityUpstreamClosed, ProbeUnobservableError, parseProbe, probeOnce } from "../../app/readiness.ts";
 import handler, { __setProbeExecForTest, assertWellFormedTarget, proofProbeExec, probeSingleShot, READINESS_READY_MESSAGE, probeResultVars, readGateKey, readGateVars, safeBind, skippedTargetDetail, withDependencyStates, withLineage } from "./worker.ts";
 import { DependencyStateBatcher } from "../../app/dependencyStates.ts";
 
@@ -554,4 +554,38 @@ test("proofProbeExec: a proof-of-readiness attempt never consults the shared dep
   const stale = new DependencyStateBatcher(() => Promise.resolve({}));
   assert(withDependencyStates(base, stale).readDependencyState !== undefined);
   assertEquals(proofProbeExec(undefined, () => base), base);
+});
+
+// Issue #1376: the acknowledged preflight's upstream-closure signal.
+
+const capability = (capabilityRef: string): ReadinessProbe =>
+  parseProbe({ kind: "capability", target: "github-releases:octo/up", match: { package: "@octo/pkg", capabilityRef } });
+
+function stateExec(stdout: string, code = 0, seen: string[] = []): ProbeExec {
+  return {
+    httpGet: () => Promise.reject(new Error("no http")),
+    run: (command) => {
+      seen.push(command);
+      return Promise.resolve({ code, stdout, stderr: "" });
+    },
+  };
+}
+
+test("#1376 capabilityUpstream: a full ref names its repo; a bare ref lives in the provenance repo", () => {
+  assertEquals(capabilityUpstream(capability("other/repo#12")), { repo: "other/repo", number: 12 });
+  assertEquals(capabilityUpstream(capability("#7")), { repo: "octo/up", number: 7 });
+  assertEquals(capabilityUpstream(parseProbe({ kind: "command", target: "true" })), null);
+});
+
+test("#1376 capabilityUpstreamClosed: closed only on a readable `closed` state", async () => {
+  const seen: string[] = [];
+  assertEquals(await capabilityUpstreamClosed(capability("#7"), stateExec("closed\n", 0, seen), {}), true);
+  assertEquals(seen[0], "gh api 'repos/octo/up/issues/7' --jq .state");
+  assertEquals(await capabilityUpstreamClosed(capability("#7"), stateExec("open"), {}), false);
+  assertEquals(await capabilityUpstreamClosed(capability("#7"), stateExec("closed", 1), {}), false, "a failed read never re-escalates");
+});
+
+test("#1376 probeResultVars: upstreamClosed is always emitted (false unless set)", () => {
+  assertEquals(probeResultVars({ ready: false, detail: "d" }).upstreamClosed, false);
+  assertEquals(probeResultVars({ ready: false, detail: "d", upstreamClosed: true }).upstreamClosed, true);
 });

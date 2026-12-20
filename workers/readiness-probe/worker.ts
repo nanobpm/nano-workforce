@@ -15,6 +15,7 @@ import { type DependencyStateBatcher, sharedDependencyStates } from "../../app/d
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { getLineage } from "../../app/lineage.ts";
 import {
+  capabilityUpstreamClosed,
   defaultProbeExec,
   makeCapabilityFallback,
   type ProbeExec,
@@ -314,7 +315,11 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
     log: (msg) => app.log.info(msg),
     warn: (msg) => app.log.warn(msg),
   });
-  return probeResultVars(result);
+  // Issue #1376: only an ACKNOWLEDGED preflight watches its upstream for a closure without a matching
+  // release (one extra read per poll, never paid before an operator chose to keep waiting).
+  const upstreamClosed =
+    !result.ready && job.variables.readinessResolution === "acknowledge" ? await capabilityUpstreamClosed(probe, exec, process.env) : false;
+  return probeResultVars({ ...result, upstreamClosed });
 };
 
 /**
@@ -328,11 +333,13 @@ export function probeResultVars(result: {
   detail: string;
   observed?: string;
   bind?: Record<string, string>;
-}): { ready: boolean; detail: string; observed: string } & Record<string, string | boolean> {
+  upstreamClosed?: boolean;
+}): { ready: boolean; detail: string; observed: string; upstreamClosed: boolean } & Record<string, string | boolean> {
   return {
     ready: result.ready,
     detail: result.detail,
     observed: result.observed ?? "",
+    upstreamClosed: result.upstreamClosed === true,
     ...safeBind(result.bind),
   };
 }

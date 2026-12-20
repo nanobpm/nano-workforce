@@ -1642,6 +1642,35 @@ export function makeCapabilityFallback(
   };
 }
 
+/** The upstream issue/PR a `capability` probe waits to see published (issue #1376): a full
+ * `owner/repo#N` capabilityRef names it directly; a bare `#N` / `repo#N` ref lives in the probe's
+ * provenance (releases) repo. Null for any other kind or an unparseable ref. */
+export function capabilityUpstream(probe: ReadinessProbe): { repo: string; number: number } | null {
+  if (probe.kind !== "capability") return null;
+  const ref = probe.match?.capabilityRef?.trim() ?? "";
+  const num = capabilityNumber(ref);
+  if (!num) return null;
+  const full = ref.match(/^([^/\s#]+\/[^/\s#]+)#\d+$/);
+  const repo = full ? full[1] : parseReleasesTarget(probe.target);
+  if (!GITHUB_SLUG.test(repo)) return null;
+  return { repo, number: Number(num) };
+}
+
+/** Is a `capability` probe's upstream issue/PR CLOSED (an issue closed for any reason, or a PR merged
+ * or closed)? Issue #1376: once an acknowledged preflight sees its upstream close while no matching
+ * release is published, it re-escalates at once instead of waiting out the re-escalation window. Any
+ * read failure answers false — the bounded re-escalation timer still catches the stall. */
+export async function capabilityUpstreamClosed(
+  probe: ReadinessProbe,
+  exec: ProbeExec,
+  env: Record<string, string | undefined>,
+): Promise<boolean> {
+  const up = capabilityUpstream(probe);
+  if (up === null) return false;
+  const out = await exec.run(`gh api ${shellQuote(`repos/${up.repo}/issues/${up.number}`)} --jq .state`, env).catch(() => null);
+  return out !== null && out.code === 0 && out.stdout.trim() === "closed";
+}
+
 /** Resolve the credential a probe declares, from the typed env-contract only. Returns undefined
  * when no `credentialEnv` is declared or the key is unset — never a value from the descriptor. */
 function credentialFor(probe: ReadinessProbe, env: Record<string, string | undefined>): string | undefined {
