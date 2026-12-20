@@ -124,6 +124,9 @@ const START_DOOR_EXEMPT: Record<string, string> = {
 	// Operator-only release gate (#1359): each start deliberately opens a fresh gate run over the
 	// current follow-ups, so there is no request key to dedupe on.
 	startReleaseGate: "operator-only; each start opens a fresh release-gate run (no request key)",
+	// Issue #1731: each entry goes through startFeature, which is idempotent per issue — a blind
+	// retry of the batch re-reports `already-active` per entry; there is no single batch key.
+	startFeatureBatch: "per-entry idempotent via startFeature; no single batch key",
 };
 const START_DOORS = (path: string, id: string) =>
 	path.startsWith("/actions/start/") || id === "dispatchDeliveryGraph" || id === "compileAndDispatchDeliveryGraph";

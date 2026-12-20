@@ -6364,6 +6364,25 @@ components:
         autoResolveEscalations:
           type: boolean
           description: "Opt this run's escalations into the escalation steward (issue #889). See `FeatureStartByIssue.autoResolveEscalations`."
+    FeatureBatchStartResult:
+      type: object
+      description: The outcome of a batch feature start (issue 1731) — one `results` entry per requested start.
+      required: [ok, message, results]
+      properties:
+        ok: { type: boolean, description: "true when every entry was accepted" }
+        message: { type: string }
+        error: { type: string, description: "present when some entry was not accepted" }
+        results:
+          type: array
+          items:
+            type: object
+            required: [index, issue, status, ok, body]
+            properties:
+              index: { type: integer, description: "position in the request's starts array" }
+              issue: { type: string, nullable: true, description: "canonical owner/repo#N, or null when unparseable" }
+              status: { type: integer, description: "the entry's startFeature HTTP status (503 = not attempted before the batch deadline)" }
+              ok: { type: boolean, description: "status is 2xx" }
+              body: { description: "the entry's startFeature response body" }
     MessageResult:
       type: object
       description: The result of publishing a message / answering an escalation. Shape varies by message
@@ -11529,6 +11548,68 @@ paths:
                 $ref: "#/components/schemas/ErrorBody"
         "404":
           description: No triage run for that issue.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+  /actions/start/feature-batch:
+    post:
+      operationId: startFeatureBatch
+      x-cli:
+        command: [start, features]
+        audience: operator
+      # x-mcp exclusion: an operator bulk door (issue #1731); agents start one feature at a time.
+      x-mcp:
+        exclude: true
+      summary: "Start many single-issue feature runs in one request (issue #1731). Each entry is a
+        `startFeature` body and is dispatched through the SAME startFeature operation (validation,
+        admission, idempotency), sequentially; an invalid entry is a per-entry 400 and never blocks
+        its siblings. Returns 200 when every entry was accepted (2xx), else 207 with a per-entry
+        `results` breakdown. A batch-wide deadline stops dispatching new entries; any entry not
+        attempted is reported with status 503 so the caller can retry exactly those. Retry semantics:
+        an entry whose run is still live re-reports `already-active`, but an entry whose run has
+        already FINISHED starts a new run on retry — retry only the entries that were not accepted.
+        Operator-only: when the shared hook secret is configured, `x-hook-secret` must match (else 401)."
+      security:
+        - hookSecret: []
+        - {}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [starts]
+              properties:
+                starts:
+                  type: array
+                  # items deliberately unconstrained (like GithubAgentCallBatch.records): a malformed entry
+                  # must reach per-entry FeatureStart validation, not reject the whole batch.
+                  items:
+                    description: A startFeature request body (FeatureStart); validated per entry against FeatureStart.
+                  description: One startFeature request body per issue (1 to 50 entries; checked by the operation).
+      responses:
+        "200":
+          description: Every entry was accepted.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FeatureBatchStartResult"
+        "207":
+          description: Some entries were not accepted (or not attempted); `results` carries the per-entry outcome.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FeatureBatchStartResult"
+        "400":
+          description: The envelope was malformed, or starts was empty or longer than 50. Nothing was dispatched.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "401":
+          description: The shared hook secret is configured and `x-hook-secret` was missing or wrong. Nothing was dispatched.
           content:
             application/json:
               schema:
