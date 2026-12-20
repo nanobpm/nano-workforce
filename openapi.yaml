@@ -6974,6 +6974,7 @@ paths:
       operationId: getPipelineSummary
       x-cli:
         command: [pipeline]
+        audience: operator
       x-mcp:
         exclude: true
       summary: Fleet queue, slots and tracked PR stage counts sampled once per observed minute. No inference of causal bottlenecks.
