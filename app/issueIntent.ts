@@ -152,8 +152,10 @@ export function parseIssueIntent(input: unknown): IssueIntentResult {
         fail({ code, path, message: "an entry must be a positive safe integer issue number or `{ issue, id?, after? }`." });
         return;
       }
+      const knownIssue = isIssueNumber(raw.issue) ? { issue: raw.issue } : {};
       for (const key of Object.keys(raw)) {
-        if (!ENTRY_FIELDS.has(key)) fail({ code: "unknown_field", path: `${path}.${key}`, message: `unknown field \`${key}\`.` });
+        if (!ENTRY_FIELDS.has(key))
+          fail({ code: "unknown_field", path: `${path}.${key}`, ...knownIssue, message: `unknown field \`${key}\`.` });
       }
       if (!isIssueNumber(raw.issue)) {
         fail({ code: "invalid_issue_number", path: `${path}.issue`, message: "`issue` must be a positive safe integer." });

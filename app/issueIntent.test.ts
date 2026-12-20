@@ -46,6 +46,12 @@ test("rejects non-object, unknown fields and malformed repo/branch/name", () => 
   assert.deepEqual(codes([1]), ["not_object"]);
   assert.deepEqual(codes({ ...diamond, extra: 1 }), ["unknown_field"]);
   assert.deepEqual(codes({ ...base, issues: [{ issue: 1, needs: [] }] }), ["unknown_field"]);
+  const known = parseIssueIntent({ ...base, issues: [{ issue: 1, needs: [] }] });
+  assert.equal(known.ok, false);
+  assert.equal(known.errors[0]?.issue, 1);
+  const unknown = parseIssueIntent({ ...base, issues: [{ issue: 0, needs: [] }] });
+  assert.equal(unknown.ok, false);
+  assert.equal(unknown.errors.find((e) => e.code === "unknown_field")?.issue, undefined);
   assert.deepEqual(codes({ ...diamond, repository: "nanobpm" }), ["invalid_repository"]);
   assert.deepEqual(codes({ ...diamond, repository: "a/b.git" }), ["invalid_repository"]);
   assert.deepEqual(codes({ ...diamond, baseBranch: "-x" }), ["invalid_base_branch"]);
