@@ -148,7 +148,9 @@ export function reconcileCapEscalation(
     return {
       action: "superseded",
       reason: `review ${review.id} arrived after the cap escalation was raised — the exhausted verdict is no longer the latest${
-        headMoved && baseline !== liveHead ? `; it targets ${baseline.slice(0, 12)}, not the current head ${liveHead.slice(0, 12)}; ${pendingTail}` : ""
+        headMoved && baseline !== liveHead
+          ? `; the ${reviewedHead != null ? "last Copilot-reviewed commit" : "last round head"} ${baseline.slice(0, 12)} is not the current head ${liveHead.slice(0, 12)}; ${pendingTail}`
+          : ""
       }`,
       requestReview,
     };
@@ -391,5 +393,31 @@ export async function confirmCapPublish<R extends CapTaskRow>(
     }
     deps.log?.(`cap publish ${row.user_task_key}: not published — ${reason}`);
   }
-  return keep;
+  // Later rows' reads awaited GitHub: an earlier-kept task may have completed meanwhile, so re-check
+  // openness of the whole retained batch right before handoff (r4995116236).
+  const final: R[] = [];
+  for (const row of keep) {
+    if (!isCapEscalationQuestion(row.question) || row.subject_type !== "pr" || !row.subject_key) {
+      final.push(row);
+      continue;
+    }
+    let reason: string;
+    try {
+      if (await deps.isTaskOpen(row.user_task_key, row.process_key)) {
+        final.push(row);
+        continue;
+      }
+      reason = "completed concurrently before handoff";
+    } catch (err) {
+      reason = `task state unreadable before handoff (${why(err)}) — retrying next tick`;
+    }
+    exhausted.delete(row.user_task_key);
+    try {
+      await deps.releaseClaim(row, reason);
+    } catch (err) {
+      deps.log?.(`cap publish ${row.user_task_key}: claim release failed (left to the claim TTL): ${why(err)}`);
+    }
+    deps.log?.(`cap publish ${row.user_task_key}: not published — ${reason}`);
+  }
+  return final;
 }

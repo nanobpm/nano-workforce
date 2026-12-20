@@ -129,6 +129,8 @@ describe("reconcileCapEscalation", () => {
     const d = reconcileCapEscalation(snap(), l, { allowReviewRequest: true });
     assert.equal(d.action === "superseded" && d.requestReview, true);
     assert.match(d.action === "superseded" ? d.reason : "", /not the current head/);
+    assert.doesNotMatch(d.action === "superseded" ? d.reason : "", /it targets/);
+    assert.match(d.action === "superseded" ? d.reason : "", /review 11 arrived.*last (Copilot-reviewed commit|round head) /);
     const p = reconcileCapEscalation(snap(), { ...l, reviewPending: true }, { allowReviewRequest: true });
     assert.equal(p.action === "superseded" && p.requestReview, false);
   });
@@ -297,6 +299,15 @@ describe("confirmCapPublish (r4993543958)", () => {
       assert.deepEqual(calls, ["release:2"]);
       assert.equal(exhausted.has("2"), false);
     }
+  });
+
+  it("r4995116236: a first task completing during a second task's reads is released before handoff", async () => {
+    const calls: string[] = [];
+    let done1 = false;
+    const d = { ...mk(async (k) => !(k === "1" && done1), calls), readLive: async (_p: string, k: string) => { if (k === "3") done1 = true; return live(); } };
+    const out = await confirmCapPublish(d, [row("1", Q), row("3", Q)], new Map());
+    assert.deepEqual(out.map((r) => r.user_task_key), ["3"]);
+    assert.deepEqual(calls, ["release:1"]);
   });
 
   it("a still-exhausted task is published with FRESH context", async () => {
