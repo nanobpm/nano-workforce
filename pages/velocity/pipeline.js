@@ -20,6 +20,16 @@ export function pipelineHtml(data, width) {
   const times = [];
   for (let t = Math.floor(start / step) * step; t <= end; t += step) times.push(t);
   const labels = times.map((t) => new Date(t * 60000).toISOString().slice(step === 1440 ? 5 : 11, step === 1440 ? 10 : 16));
+  const table = (label, lines) =>
+    `<details><summary>${esc(label)} data table</summary><table><caption>${esc(label)}</caption><thead><tr><th scope="col">Time (UTC)</th>${
+      lines.map(([name]) => `<th scope="col">${esc(name)}</th>`).join("")
+    }<th scope="col">Samples</th></tr></thead><tbody>${
+      times.map((t) => {
+        const row = byTime.get(t);
+        const cells = lines.map(([, key]) => `<td>${row ? esc(row[key]) : "—"}</td>`).join("");
+        return `<tr><th scope="row">${esc(new Date(t * 60000).toISOString())}</th>${cells}<td>${row ? esc(row.samples) : "0 (gap)"}</td></tr>`;
+      }).join("")
+    }</tbody></table></details>`;
   const chart = (label, lines) =>
     renderLineChartSvg(
       labels,
@@ -30,7 +40,7 @@ export function pipelineHtml(data, width) {
         title: (i, v) => `${new Date(times[i] * 60000).toISOString()} · ${name}: ${v} · ${byTime.get(times[i]).samples} samples`,
       })),
       { width, height: 210, label },
-    );
+    ) + table(label, lines);
   return `<p class="${stale ? "err" : "signal"}"><strong>${stale ? "Stale sample — live state unknown" : signal(p)}</strong> · ${
     esc(new Date(p.observed).toLocaleString())
   }</p>

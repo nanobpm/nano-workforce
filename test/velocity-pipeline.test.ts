@@ -33,3 +33,11 @@ test("empty and stale samples never claim a live constraint; charts break over g
   assertEquals(html.includes("2 / 31"), true);
   assertEquals(html.match(/data-series="Review"/g)?.length, 2);
 });
+
+test("history charts carry an accessible data table with gaps and sample counts", () => {
+  const p = { busy: 1, idle: 0, ready: 0, observed: 0, convergence: 0, review: 0, dependencies: 0, merge_wait: 0, merging: 0, attention: 0, other: 0 };
+  const html = pipelineHtml({ latest: p, now: 0, step: 1, start: 0, end: 1, series: [{ bucket: 0, samples: 1, ready: 2, busy: 1, idle: 0, review: 0, dependencies: 0, merge_wait: 0, attention: 0, spare: 0, contended: 1, unclaimed: 0 }] }, 600);
+  assertEquals(html.includes("<table><caption>Agent work and slots</caption>"), true);
+  assertEquals(html.includes("<caption>PR waits</caption>"), true);
+  assertEquals(html.includes("0 (gap)"), true);
+});
