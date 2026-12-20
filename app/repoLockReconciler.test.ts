@@ -698,6 +698,59 @@ test("startMerge cancels the new merge instance when the lock rebind handoff fai
   assert.equal(db.prepare(`SELECT process_key FROM pull_requests WHERE pr_key='o/r#81'`).get()?.process_key, "p1");
 });
 
+test("startMerge with an UNCONFIRMED rollback tracks the successor durably and refuses a second instance", async () => {
+  const { startMerge, MergeRollbackUnconfirmedError } = await import("./prSubmit.ts");
+  const { data, db } = fresh();
+  seedPr(db, "o/r#83", "converged", "p1");
+  seedLock(db, "o/r", "p1", "exclusive", "held", "1");
+  let failRebind = true;
+  const failing = new Proxy(data, {
+    get(target, prop, recv) {
+      if (prop === "open") {
+        return () => {
+          const h = target.open();
+          return new Proxy(h, {
+            get(t, p, r) {
+              if (p === "tx") {
+                return (fn: (q: { exec: (sql: string, params: unknown[]) => unknown }) => unknown) =>
+                  t.tx((q) =>
+                    fn({
+                      ...q,
+                      exec: (sql: string, params: unknown[]) => {
+                        if (failRebind && /repo_locks/.test(sql)) throw new Error("rebind boom");
+                        return q.exec(sql, params);
+                      },
+                    }),
+                  );
+              }
+              return Reflect.get(t, p, r);
+            },
+          });
+        };
+      }
+      return Reflect.get(target, prop, recv);
+    },
+  });
+  let created = 0;
+  const engine = {
+    createInstance: async () => ({ processInstanceKey: `m${++created}` }),
+    cancelInstance: async () => {
+      throw new Error("cancel boom");
+    },
+  } as unknown as EngineClient;
+  const pr = { repo: "o/r", number: 83, url: "https://github.com/o/r/pull/83", prKey: "o/r#83", round: 1 };
+  await withHermeticGithub(async () => {
+    await assert.rejects(startMerge(failing, engine, pr), (e: unknown) => e instanceof MergeRollbackUnconfirmedError && e.successorKey === "m1");
+    const row = db.prepare(`SELECT process_key, retire_pending_key FROM pull_requests WHERE pr_key='o/r#83'`).get();
+    assert.equal(row?.process_key, "p1");
+    assert.equal(row?.retire_pending_key, "m1", "the possibly-live successor is tracked for the retirement pass");
+    // A retry (even one whose handoff would now succeed) must not create another instance.
+    failRebind = false;
+    await assert.rejects(startMerge(failing, engine, pr), MergeRollbackUnconfirmedError);
+  });
+  assert.equal(created, 1, "no second merge loop while the first is unconfirmed");
+});
+
 // Per-repo ADMISSION mutex (PR #1331 review): every admission path holds the repo's admission mutex
 // across its check-and-insert, and the reconciler decides each repo under the same mutex — so a pass
 // can never grant an exclusive between a lockless run being admitted and being recorded.

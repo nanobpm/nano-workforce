@@ -6,7 +6,7 @@ import { abandonTokenFromUrl } from "../../app/abandon.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { withMergePolicyLock } from "../../app/mergePolicyLock.ts";
-import { ensurePr, type MergeStartPrep, prepareMergeStart, startMerge } from "../../app/prSubmit.ts";
+import { ensurePr, MergeRollbackUnconfirmedError, type MergeStartPrep, prepareMergeStart, startMerge } from "../../app/prSubmit.ts";
 import { RepoLockSetWidenedError, withRepoLocksOf } from "../../app/repoLockStore.ts";
 import { maybeStartRetro } from "../../app/retro.ts";
 import { readRunCancellation, withCancelKeyLock } from "../../app/runTerminal.ts";
@@ -174,6 +174,9 @@ const handler: AppJobHandler<In> = async (job, app) => {
     } catch (err) {
       // A widened lock set is retried by the outermost lock set (PR #1613 review), never swallowed.
       if (err instanceof RepoLockSetWidenedError) throw err;
+      // An unconfirmed rollback may leave the successor running (PR #1613 review): fail the job — no
+      // terminal bookkeeping, no lock release — and retry once the poller has retired it.
+      if (err instanceof MergeRollbackUnconfirmedError) throw err;
       app.log.error(`finalize: could not start merge-loop for ${prKey}; leaving PR converged`, {
         err: String(err),
       });

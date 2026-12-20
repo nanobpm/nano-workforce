@@ -1494,6 +1494,20 @@ export function nonRetryableUnlessRolledBack(err: unknown, rolledBack: boolean, 
   return new Error(`${prKey}: lock set widened but the new instance's rollback-cancel failed; not retrying (${err.message})`, { cause: err });
 }
 
+/** A merge handoff failed AND the new merge-loop instance's rollback-cancel did not land (PR #1613
+ *  review), or an earlier such instance is still awaiting its durable cancel. The successor may still be
+ *  running, so callers must NOT treat the PR as terminal (no `converged` bookkeeping, no lock release)
+ *  and must not start another instance: they fail and retry once the poller's retirement pass
+ *  (`retryPendingRetirements`, keyed on the durable `retire_pending_key`) confirms the cleanup. */
+export class MergeRollbackUnconfirmedError extends Error {
+  readonly successorKey: string;
+  constructor(prKey: string, successorKey: string, detail: string, options?: { cause?: unknown }) {
+    super(`${prKey}: merge-loop instance ${successorKey} ${detail}`, options);
+    this.name = "MergeRollbackUnconfirmedError";
+    this.successorKey = successorKey;
+  }
+}
+
 /** Create the merge-loop instance and hand the PR's ownership (and lock binding) to it. The repo mutex
  *  is held across the instance creation, the ownership transaction AND the rollback (issue #1366): the
  *  lock reconciler can never release the old owner's exclusive hold and grant a waiter while the
@@ -1507,6 +1521,13 @@ async function commitMergeStart(data: DataLayer, engine: EngineClient, prep: Mer
     return [pr.prKey, row?.process_key != null ? String(row.process_key) : null];
   };
   return withRepoLocksOf(data, pr.repo, affectedKeys, async () => {
+  // An earlier attempt's successor whose rollback-cancel failed is durably pending retirement (PR #1613
+  // review): never create ANOTHER instance until the poller confirms that one is gone.
+  const pendingRow = await prs(data).get(pr.prKey);
+  const pending = pendingRow?.retire_pending_key;
+  if (pending != null && pending !== "" && String(pending) !== String(pendingRow?.process_key ?? "")) {
+    throw new MergeRollbackUnconfirmedError(pr.prKey, String(pending), "is still pending retirement; not starting another merge loop");
+  }
   const { processInstanceKey } = await prep.create();
   if (processInstanceKey != null) {
     // A repo lock keyed by the convergence loop's process key would become unresolvable once the key
@@ -1545,7 +1566,17 @@ async function commitMergeStart(data: DataLayer, engine: EngineClient, prep: Mer
         rolledBack = false;
         console.warn(`[merge] ${pr.prKey} rollback-cancel of ${processInstanceKey} failed: ${cancelErr}`);
       }
-      throw nonRetryableUnlessRolledBack(err, rolledBack, pr.prKey);
+      if (!rolledBack) {
+        // Track the possibly-live successor DURABLY so the poller keeps retiring it and no retry creates
+        // a second one; surface a distinct error so the caller never ends the PR as terminal.
+        try {
+          await prs(data).update(pr.prKey, { retire_pending_key: String(processInstanceKey), updated_at: now() });
+        } catch (persistErr) {
+          console.error(`[merge] ${pr.prKey} persist retire-pending ${processInstanceKey} failed: ${persistErr}`);
+        }
+        throw new MergeRollbackUnconfirmedError(pr.prKey, String(processInstanceKey), "could not be rolled back after a failed handoff", { cause: err });
+      }
+      throw err;
     }
   }
   return { prKey: pr.prKey, mergeProcessKey: processInstanceKey };
