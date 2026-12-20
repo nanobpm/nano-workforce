@@ -31,6 +31,12 @@ export interface AdmitGithubState {
   /** Issue comments keyed by issue number (issue #907): the record-feature "PR opened" link lists
    *  existing comments (marker dedupe) and POSTs new ones here. Seeded empty. */
   issueComments: Map<number, { body: string }[]>;
+  /** The login nwf authenticates as (issue #1349: `GET /user`, the issue-claim "us"). Unset by default →
+   *  `/user` 404s, the claim is UNKNOWN and the run continues, so suites that don't opt in are unaffected. */
+  viewerLogin?: string;
+  /** Issue assignees keyed by issue number (issue #1349: the cross-instance claim). Read via
+   *  `GET /repos/{repo}/issues/{n}`, mutated by `POST`/`DELETE …/assignees`. */
+  assignees: Map<number, string[]>;
 }
 
 /** Build a fresh admit-github state with the default branch pre-seeded with a HEAD sha so an
@@ -49,6 +55,7 @@ export function admitGithubState(
     createdPrs: [],
     comparisons: new Map(),
     issueComments: new Map(),
+    assignees: new Map(),
   };
 }
 
@@ -169,6 +176,27 @@ function admitFetch(state: AdmitGithubState) {
         state.issueComments.set(issueNumber, list);
         return Promise.resolve(json({ id: list.length }, 201));
       }
+    }
+    // GET /user → the viewer login (issue #1349).
+    if (method === "GET" && path === "/user") {
+      if (state.viewerLogin === undefined) return Promise.resolve(new Response("Not Found", { status: 404 }));
+      return Promise.resolve(json({ login: state.viewerLogin }));
+    }
+    // GET /repos/{repo}/issues/{n} → the issue's assignees; POST/DELETE …/assignees mutate them (#1349).
+    const issueMatch = path.match(/^\/repos\/([^/]+\/[^/]+)\/issues\/(\d+)$/);
+    if (method === "GET" && issueMatch) {
+      const n = Number(issueMatch[2]);
+      return Promise.resolve(json({ number: n, assignees: (state.assignees.get(n) ?? []).map((login) => ({ login })) }));
+    }
+    const assigneesMatch = path.match(/^\/repos\/([^/]+\/[^/]+)\/issues\/(\d+)\/assignees$/);
+    if (assigneesMatch && (method === "POST" || method === "DELETE")) {
+      const n = Number(assigneesMatch[2]);
+      // biome-ignore lint/plugin: runtime contract boundary for parsed JSON
+      const body = JSON.parse(String(init?.body ?? "{}")) as { assignees?: string[] };
+      const names = body.assignees ?? [];
+      const cur = state.assignees.get(n) ?? [];
+      state.assignees.set(n, method === "POST" ? [...cur, ...names.filter((x) => !cur.includes(x))] : cur.filter((x) => !names.includes(x)));
+      return Promise.resolve(json({ number: n }, method === "POST" ? 201 : 200));
     }
     // Any other endpoint is a best-effort read the sealed transport used to skip → 404 (null).
     return Promise.resolve(new Response("Not Found", { status: 404 }));

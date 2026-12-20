@@ -1,0 +1,178 @@
+// Issue assignment as the cross-instance claim (issue #1349).
+//
+// Several nwf instances — and people working by hand — act on the same repositories. The per-repo lock
+// (`app/repoLock.ts`, issue #1290) only coordinates runs inside ONE instance, so GitHub issue assignment
+// is the distributed lock: it is visible to every instance and every person. "Us" is the login nwf
+// authenticates as, resolved once via the API (never configured).
+//
+// This module is the ONE canonical implementation: the pure decision ({@link decideClaim}), the release
+// rule ({@link shouldRelease}), and the GitHub I/O ({@link githubClaimIo}). The `pr.issue-claim` worker
+// is the single step every entry path drives — never a check copied into each operation.
+
+import { ISSUE_BODY_TIMEOUT_MS, runGh, useGh } from "./github.ts";
+import { githubFetch } from "./githubTransient.ts";
+
+/** Default bound on one "wait" answer to the issue-claim lock warning (feature.bpmn `claim-wait`
+ *  boundary). Seeded as `claimWaitTimeout`; the BPMN FEEL fallback mirrors it. */
+export const CLAIM_WAIT_TIMEOUT = "PT6H";
+
+/** What the claim step decided for one issue. */
+export type ClaimOutcome =
+  /** The issue was unassigned (or a take-over was asked for) and we added ourselves. */
+  | "claimed"
+  /** We are already an assignee (a retry or re-dispatch) — idempotent continue. */
+  | "ours"
+  /** Assigned only to other logins — the run must escalate with the lock warning. */
+  | "held"
+  /** The claim could not be evaluated (no issue, no credentials, a GitHub read failed). The run
+   *  continues: the claim is a cross-instance courtesy lock, and a GitHub blip must never wedge a run
+   *  that the in-instance repo lock already protects. */
+  | "unknown";
+
+/** Pure: the claim decision for an issue's current assignees. `takeover` (the lock-warning
+ *  escalation's "take over" answer) claims even when other logins hold it — adding us, never removing
+ *  them. Logins compare case-insensitively (GitHub logins are case-insensitive). */
+export function decideClaim(assignees: readonly string[], self: string, takeover = false): "claim" | "ours" | "held" {
+  const me = self.toLowerCase();
+  if (assignees.some((a) => a.toLowerCase() === me)) return "ours";
+  if (assignees.length === 0 || takeover) return "claim";
+  return "held";
+}
+
+/** Pure: release only an assignment WE added (`claimedByUs`), and only while we still hold it. Another
+ *  user's assignment is never touched — the remove call names only our login. */
+export function shouldRelease(assignees: readonly string[] | null, self: string | null, claimedByUs: boolean): boolean {
+  if (!claimedByUs || !self || assignees === null) return false;
+  const me = self.toLowerCase();
+  return assignees.some((a) => a.toLowerCase() === me);
+}
+
+/** Pure: the human-readable holder list carried to the lock-warning escalation (a scalar — it crosses
+ *  the process as a plain string). */
+export function formatHolders(assignees: readonly string[]): string {
+  return assignees.map((a) => `@${a}`).join(", ");
+}
+
+/** The GitHub I/O the claim step needs. Every read returns `null` on any failure (unknown); a write
+ *  returns whether it succeeded. Injected so the worker is unit-testable without a network. */
+export interface ClaimIo {
+  viewerLogin(): Promise<string | null>;
+  assignees(repo: string, issueNumber: number): Promise<string[] | null>;
+  addAssignee(repo: string, issueNumber: number, login: string): Promise<boolean>;
+  removeAssignee(repo: string, issueNumber: number, login: string): Promise<boolean>;
+}
+
+const loginsOf = (j: unknown): string[] | null => {
+  if (j === null || typeof j !== "object" || !("assignees" in j) || !Array.isArray(j.assignees)) return null;
+  return j.assignees.flatMap((a: unknown) => (a !== null && typeof a === "object" && "login" in a && typeof a.login === "string" ? [a.login] : []));
+};
+
+let cachedViewer: string | null = null;
+
+/** Test seam: forget the resolved viewer login. */
+export function resetViewerLoginCache(): void {
+  cachedViewer = null;
+}
+
+/** The production {@link ClaimIo} over the ONE GitHub transport (`gh` or token `fetch`, chosen by
+ *  `NANO_PR_GITHUB_TRANSPORT`). Every call carries a `github.issue-claim-*` site for quota attribution
+ *  (issue #1345). */
+export function githubClaimIo(token: string = process.env.GITHUB_TOKEN ?? "", timeoutMs: number = ISSUE_BODY_TIMEOUT_MS): ClaimIo {
+  const headers = { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" };
+  return {
+    async viewerLogin() {
+      if (cachedViewer) return cachedViewer;
+      try {
+        let login: unknown = null;
+        if (await useGh()) {
+          login = (await runGh(["api", "user", "--jq", ".login"], { site: "github.issue-claim-viewer", timeoutMs })).trim();
+        } else {
+          if (!token) return null;
+          const r = await githubFetch("https://api.github.com/user", { site: "github.issue-claim-viewer", headers, signal: AbortSignal.timeout(timeoutMs) });
+          if (!r.ok) return null;
+          const j: unknown = await r.json();
+          login = j !== null && typeof j === "object" && "login" in j ? j.login : null;
+        }
+        if (typeof login !== "string" || login.trim() === "") return null;
+        cachedViewer = login.trim();
+        return cachedViewer;
+      } catch {
+        return null;
+      }
+    },
+    async assignees(repo, issueNumber) {
+      try {
+        if (await useGh()) {
+          return loginsOf(JSON.parse(await runGh(["api", `repos/${repo}/issues/${issueNumber}`], { site: "github.issue-claim-read", timeoutMs })));
+        }
+        if (!token) return null;
+        const r = await githubFetch(`https://api.github.com/repos/${repo}/issues/${issueNumber}`, { site: "github.issue-claim-read", headers, signal: AbortSignal.timeout(timeoutMs) });
+        if (!r.ok) return null;
+        return loginsOf(await r.json());
+      } catch {
+        return null;
+      }
+    },
+    async addAssignee(repo, issueNumber, login) {
+      return await writeAssignee("POST", repo, issueNumber, login);
+    },
+    async removeAssignee(repo, issueNumber, login) {
+      return await writeAssignee("DELETE", repo, issueNumber, login);
+    },
+  };
+
+  async function writeAssignee(method: "POST" | "DELETE", repo: string, issueNumber: number, login: string): Promise<boolean> {
+    const site = method === "POST" ? "github.issue-claim-assign" : "github.issue-claim-release";
+    try {
+      if (await useGh()) {
+        await runGh(["api", "-X", method, `repos/${repo}/issues/${issueNumber}/assignees`, "-f", `assignees[]=${login}`], { site, timeoutMs });
+        return true;
+      }
+      if (!token) return false;
+      const r = await githubFetch(`https://api.github.com/repos/${repo}/issues/${issueNumber}/assignees`, {
+        site,
+        method,
+        headers: { ...headers, "content-type": "application/json" },
+        body: JSON.stringify({ assignees: [login] }),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      return r.ok;
+    } catch {
+      return false;
+    }
+  }
+}
+
+/** The result of one claim evaluation. */
+export interface ClaimResult {
+  outcome: ClaimOutcome;
+  /** The other logins holding the issue (for the lock warning); empty unless `held`. */
+  holders: string[];
+  /** Whether WE added our assignment during this run (sticky across re-checks). */
+  claimedByUs: boolean;
+}
+
+/** Evaluate (and, when free or on take-over, take) the claim on `repo#issueNumber`. `claimedByUs` is the
+ *  run's prior record, kept sticky so a later `ours` re-check never forgets that we added it. */
+export async function claimIssue(io: ClaimIo, repo: string, issueNumber: number, opts: { takeover?: boolean; claimedByUs?: boolean } = {}): Promise<ClaimResult> {
+  const prior = opts.claimedByUs === true;
+  const self = await io.viewerLogin();
+  if (!self) return { outcome: "unknown", holders: [], claimedByUs: prior };
+  const assignees = await io.assignees(repo, issueNumber);
+  if (assignees === null) return { outcome: "unknown", holders: [], claimedByUs: prior };
+  const decision = decideClaim(assignees, self, opts.takeover === true);
+  if (decision === "ours") return { outcome: "ours", holders: [], claimedByUs: prior };
+  if (decision === "held") return { outcome: "held", holders: assignees, claimedByUs: prior };
+  const added = await io.addAssignee(repo, issueNumber, self);
+  return added ? { outcome: "claimed", holders: [], claimedByUs: true } : { outcome: "unknown", holders: [], claimedByUs: prior };
+}
+
+/** Remove OUR assignment from `repo#issueNumber` iff we added it and still hold it. Returns whether a
+ *  removal was made. Never removes another login. */
+export async function releaseIssueClaim(io: ClaimIo, repo: string, issueNumber: number, claimedByUs: boolean): Promise<boolean> {
+  if (!claimedByUs) return false;
+  const self = await io.viewerLogin();
+  const assignees = self ? await io.assignees(repo, issueNumber) : null;
+  if (!shouldRelease(assignees, self, claimedByUs) || !self) return false;
+  return await io.removeAssignee(repo, issueNumber, self);
+}

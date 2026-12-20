@@ -262,6 +262,8 @@ import { deleteUnmanagedRows, identityOf, scanUnmanagedPrs, type TrackedIndex } 
 import {
   buildUserTaskRow,
   HUMAN_ESCALATION_ELEMENT,
+  ISSUE_CLAIM_ESCALATION_ELEMENT,
+  issueClaimEscalationQuestion,
   LOCK_DRAIN_ESCALATION_ELEMENT,
   latestFeatureEscalationQuestion,
   latestOpenEscalationQuestion,
@@ -3040,6 +3042,22 @@ export const MAX_PROBED_LEGACY_INSTANCES = 4;
 
 /** Rotating start offset into the legacy probe queue (see {@link readMergePolicyVars}). */
 let legacyProbeCursor = 0;
+
+/** Best-effort read of one root-scope string variable of a live instance (`null` when absent, blank or
+ *  unreadable). Used for display-only context, e.g. the issue-claim holders (issue #1349). */
+async function readInstanceString(engine: Partial<Pick<EngineClient, "searchVariables">> | undefined, processKey: string | null | undefined, name: string): Promise<string | null> {
+  if (!engine || typeof engine.searchVariables !== "function" || !processKey) return null;
+  try {
+    for (const row of await engine.searchVariables({ processInstanceKey: processKey, scopeKey: processKey, name })) {
+      if (row.name !== name || String(row.scopeKey) !== processKey) continue;
+      const v: unknown = JSON.parse(row.value);
+      if (typeof v === "string" && v.trim() !== "") return v.trim();
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
 
 /** The `maxRounds` a legacy (pre-`max_rounds`) loop instance was seeded with; `null` when the instance
  *  has no such variable (the default budget applies); `{ error }` when the read FAILED — a failed read
@@ -9280,6 +9298,7 @@ async function reconcileEscalationInboxPass(
     [READINESS_ESCALATION_PF_ELEMENT]: "feature",
     [READINESS_ESCALATION_ELEMENT]: "plan",
     [LOCK_DRAIN_ESCALATION_ELEMENT]: "feature",
+    [ISSUE_CLAIM_ESCALATION_ELEMENT]: "feature",
     [PR_WAIT_ANSWER_ELEMENT]: "pr",
     [PR_WAIT_MERGE_ANSWER_ELEMENT]: "pr",
     [PR_MERGE_APPROVAL_ELEMENT]: "pr",
@@ -9444,6 +9463,9 @@ async function reconcileEscalationInboxPass(
         break;
       case LOCK_DRAIN_ESCALATION_ELEMENT:
         question = lockDrainEscalationQuestion(subj?.key?.match(/^([^/#\s]+\/[^/#\s]+)#/)?.[1] ?? null);
+        break;
+      case ISSUE_CLAIM_ESCALATION_ELEMENT:
+        question = issueClaimEscalationQuestion(subj?.key ?? null, await readInstanceString(engine, processInstanceKey, "claimHolders"), processInstanceKey);
         break;
       case ISSUE_LABELLING_REVIEW_ELEMENT:
         // The low-confidence proposals this triage instance parked, read from the decision ledger.
