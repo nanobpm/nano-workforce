@@ -15,6 +15,7 @@
 import type { AppJobHandler, DataLayer } from "@nanobpm/urban";
 import { closerLookMaxRounds, countCloserLookRounds } from "../../app/closerLookSteward.ts";
 import { fetchFullVariableValue } from "../../app/deliveryGraphProgress.ts";
+import { fullVariableReader } from "../../app/escalationPasses.ts";
 import {
   claimEscalations,
   DEFAULT_MIN_AGE_MS,
@@ -29,7 +30,9 @@ import {
 } from "../../app/escalationSteward.ts";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { assessmentHeadFromQuestion } from "../../app/humanAssessment.ts";
+import { autoAcknowledgeClearedReadiness, isReadinessAutoAckCandidate, isReadinessAutoAckEligible, type ReadinessAutoAckDeps, readEscalatedProbe, reconcileReadinessAutoAcks } from "../../app/readinessAutoAck.ts";
 import { type UserTaskRow, userTasks } from "../../app/userTasks.ts";
+import { probeRawOnce } from "../readiness-probe/worker.ts";
 
 /** Issue #1358: annotate a claimed "Needs a closer look" gate with its round context, so the agent
  *  knows the head, which round this is, and whether the cap's default accept applies. */
@@ -42,6 +45,12 @@ export async function withCloserLook(
   if (head === null || row.subject_type !== "pr" || !row.subject_key) return row;
   const prior = await countCloserLookRounds(data, row.subject_key);
   return { ...row, closerLook: { head, round: prior + 1, maxRounds, capReached: prior >= maxRounds } };
+}
+
+/** Test seam (issue #1637): a fake probe reader/runner for the readiness auto-acknowledge. */
+let readinessAutoAckDeps: Pick<ReadinessAutoAckDeps, "readProbe" | "runProbe"> | undefined;
+export function __setReadinessAutoAckDepsForTest(deps: Pick<ReadinessAutoAckDeps, "readProbe" | "runProbe"> | undefined): void {
+  readinessAutoAckDeps = deps;
 }
 
 interface In extends Record<string, unknown> {
@@ -76,6 +85,9 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   // task, the same `user_task_key` would be re-claimed every tick (issue #889 review). Union the
   // already-final keys into the exclusion set so a task the steward already answered/abstained is
   // never re-claimed (a genuinely NEW escalation gets a NEW engine key, so this never blocks one).
+  // Issue #1637 review: finalise (or release) readiness auto-ack claims a previous tick left behind,
+  // before anything below releases expired claims or re-claims.
+  await reconcileReadinessAutoAcks(app.data, app.engine, (m) => app.log.warn(m));
   const claimedKeys = await liveClaimedTaskKeys(app.data);
   for (const k of await finalRecordedTaskKeys(app.data)) claimedKeys.add(k);
   const at = Date.now();
@@ -91,6 +103,7 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   // is COMPOUND-keyed by `subject_type` so a `plan_key`/`pr_key`/`run_key` colliding across tables
   // can't cross-match. A task with no tracked subject either way is NOT opted in (fail-closed).
   const eligible: UserTaskRow[] = [];
+  const readinessCandidates: UserTaskRow[] = [];
   for (const row of open) {
     const procKey = row.process_key ?? "";
     const directOptIn = procKey !== "" ? optInByProc.get(procKey) : undefined;
@@ -101,7 +114,24 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
           optInBySubject.get(`${row.subject_type}:${row.subject_key}`) === true;
     if (isEligibleEscalation(row, { optedIn, minAgeMs, claimedUserTaskKeys: claimedKeys, at })) {
       eligible.push(row);
+    } else if (isReadinessAutoAckCandidate(row) && isReadinessAutoAckEligible(row, { optedIn, minAgeMs, claimedUserTaskKeys: claimedKeys, at })) {
+      readinessCandidates.push(row);
     }
+  }
+
+  // Issue #1637: a readiness escalation whose probe now passes is acknowledged in code (never by the
+  // agent, never `abandon`); one still failing is left open for the next tick.
+  if (readinessCandidates.length > 0) {
+    const deps = readinessAutoAckDeps ?? {
+      readProbe: (row: UserTaskRow) => readEscalatedProbe(app.engine, row, fullVariableReader()),
+      runProbe: (raw: unknown) => probeRawOnce(raw, app.data),
+    };
+    const acks = await autoAcknowledgeClearedReadiness(
+      { data: app.data, engine: app.engine, ...deps, log: (m) => app.log.info(m) },
+      readinessCandidates,
+      stewardKey,
+    );
+    app.log.info("escalation-steward readiness auto-ack", { checked: acks.length, acknowledged: acks.filter((a) => a.outcome === "acknowledged").length });
   }
 
   const claimed = await claimEscalations(app.data, eligible, stewardKey);

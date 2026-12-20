@@ -16,7 +16,9 @@ import { assert, assertEquals } from "#test-assert";
 import { memHeldQuery } from "../test/memHeldQuery.ts";
 import { memStatusCas } from "../test/memStatusCas.ts";
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
-import { advanceIfTerminalOutOfBand, classifyWaveTarget, pollMerges, reopenClosedMarker, withDependencyLock } from "./service.ts";
+import { advanceIfTerminalOutOfBand, pollMerges, reopenClosedMarker } from "./mergeStage.ts";
+import { withDependencyLock } from "./overlapOrdering.ts";
+import { classifyWaveTarget } from "./prTermination.ts";
 import { execReopenMarkerSql } from "../test/reopenMarkerSql.ts";
 
 // In-memory record gateway (get/find/insert/update/delete), matching app/promotionPoll.test.ts.

@@ -14,7 +14,8 @@ import type { DataLayer } from "@nanobpm/urban";
 import type { PrState } from "./github.ts";
 import { execReopenMarkerSql } from "../test/reopenMarkerSql.ts";
 import { parseMergeProtocol } from "./mergeProtocol.ts";
-import { hasPendingToggle, maybeEnsureFreshHeadRun, type PullRequest, runWaitingRemedies, togglePendingMarker } from "./service.ts";
+import { hasPendingToggle, maybeEnsureFreshHeadRun, runWaitingRemedies, togglePendingMarker } from "./mergeStage.ts";
+import { type PullRequest } from "./prSubmit.ts";
 
 const READY = parseMergeProtocol({ freshHeadRun: "ready", land: { method: "gh-merge" } });
 

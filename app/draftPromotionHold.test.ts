@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import type { PrState } from "./github.ts";
-import { promoteDraftUnlessHeld } from "./service.ts";
+import { promoteDraftUnlessHeld } from "./mergeStage.ts";
 
 function greenDraft(overrides: Partial<PrState> = {}): PrState {
   return {

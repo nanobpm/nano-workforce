@@ -142,6 +142,15 @@ function memData(
       }
       return { changed };
     }
+    // The guarded rollback delete (review r4991208087): a reverted row is the operator's veto and survives.
+    const del = /^DELETE FROM "task_completions" WHERE "id" = \? AND "reverted" = 0$/.exec(sql);
+    if (del) {
+      const store = stores.task_completions;
+      if (!store) return { changed: 0 };
+      const before = store.rows.length;
+      store.rows = store.rows.filter((r) => !(r[store.key] === params[0] && (r.reverted === 0 || r.reverted == null)));
+      return { changed: before - store.rows.length };
+    }
     throw new Error(`unexpected exec sql: ${sql}`);
   };
   const exec = async (sql: string, params: unknown[] = []) => {

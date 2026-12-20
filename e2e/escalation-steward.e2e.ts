@@ -32,7 +32,7 @@ import { assertThatResponse, type TestApp } from "@nanobpm/urban-testkit";
 import { bootPreMigrated } from "#test-boot";
 import { AGENT_SLA_TIMEOUT } from "../app/agentSla.ts";
 import { ESCALATION_STEWARD_PROCESS_ID } from "../app/escalationSteward.ts";
-import { pollUserTasks } from "../app/service.ts";
+import { pollUserTasks } from "../app/escalationPasses.ts";
 import { settleFully } from "./support/time.ts";
 
 const APP_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");

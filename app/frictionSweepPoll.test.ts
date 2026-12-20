@@ -37,7 +37,7 @@ function stubData(rows: Record<string, string> = {}): DataLayer {
 }
 
 async function freshPoller(): Promise<(data: DataLayer, engine: EngineClient) => Promise<void>> {
-  const mod = await import(`./service.ts?iso=${Date.now()}-${Math.random()}`);
+  const mod = await import(`./escalationPasses.ts?iso=${Date.now()}-${Math.random()}`);
   return mod.pollFrictionSweep;
 }
 

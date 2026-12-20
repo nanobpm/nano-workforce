@@ -22,6 +22,7 @@ import {
   listWindowAgentInstances,
   acquireLease,
   buildDigest,
+  digestOmittedIds,
   captureFrictionFromJob,
   collectFriction,
   excerptAround,
@@ -2363,3 +2364,107 @@ test("a home path outside a worktree collapses like any other absolute path (#13
   assertEquals(home, srv);
   assertEquals(tilde, srv);
 });
+
+test("issue #1623 review: a group whose heading is cut right after its line (counts/excerpt missing) is NOT shown", () => {
+  const sig = (i: number) => ({ id: `s${i}`, kind: "tool_error" as const, runKey: `r${i}`, runUrl: null, fingerprint: `fp-${i}`, excerpt: `excerpt ${i}` });
+  const signals = [sig(1), sig(2), sig(3)];
+  const full = buildDigest({ start: "a", end: "b" }, signals, [], 1_000_000);
+  // Sweep every cut boundary: a group counts as shown ONLY if its heading and first excerpt both
+  // render complete before the truncation suffix.
+  for (let max = 40; max < full.length; max++) {
+    const digest = buildDigest({ start: "a", end: "b" }, signals, [], max);
+    const omitted = digestOmittedIds({ start: "a", end: "b" }, signals, [], max);
+    const body = digest.endsWith("\n…[digest truncated]") ? digest.slice(0, -"\n…[digest truncated]".length) : digest;
+    for (const s of signals) {
+      const complete = body.includes(`: ${s.excerpt}\n`) || (!digest.endsWith("[digest truncated]") && body.includes(`: ${s.excerpt}`));
+      if (!complete) assert(omitted.has(s.id), `max=${max}: ${s.id} has no complete excerpt but was reported shown`);
+    }
+  }
+});
+
+test("issue #1623 review: a multiline excerpt cut mid-way is NOT reported shown (excerpts render single-line)", () => {
+  const sig = (i: number, excerpt: string) => ({ id: `s${i}`, kind: "tool_error" as const, runKey: `r${i}`, runUrl: null, fingerprint: `fp-${i}`, excerpt });
+  const signals = [sig(1, "line one\nline two\nline three is the real context"), sig(2, "plain"), sig(3, "multi\r\nline\tcontext")];
+  const full = buildDigest({ start: "a", end: "b" }, signals, [], 1_000_000);
+  for (const s of signals) assert(full.includes(`: ${s.excerpt.replace(/\s+/g, " ")}`), `${s.id} rendered single-line`);
+  for (let max = 40; max < full.length; max++) {
+    const digest = buildDigest({ start: "a", end: "b" }, signals, [], max);
+    const omitted = digestOmittedIds({ start: "a", end: "b" }, signals, [], max);
+    const body = digest.endsWith("\n…[digest truncated]") ? digest.slice(0, -"\n…[digest truncated]".length) : digest;
+    for (const s of signals) {
+      const flat = s.excerpt.replace(/\s+/g, " ");
+      const complete = body.includes(`: ${flat}\n`) || (!digest.endsWith("[digest truncated]") && body.includes(`: ${flat}`));
+      if (!complete) assert(omitted.has(s.id), `max=${max}: ${s.id} cut mid-excerpt but was reported shown`);
+    }
+  }
+});
+
+test("issue #1623 review: a priority group larger than the whole budget still renders complete (progress guarantee)", () => {
+  const big = { id: "big", kind: "tool_error" as const, runKey: "r1", runUrl: null, fingerprint: `fp-${"x".repeat(300)}`, excerpt: "y".repeat(400) };
+  const small = { id: "small", kind: "tool_error" as const, runKey: "r2", runUrl: null, fingerprint: "fp-small", excerpt: "z" };
+  for (const max of [40, 120, 300, 500]) {
+    const omitted = digestOmittedIds({ start: "a", end: "b" }, [big, small], [], max, new Set(["big"]));
+    assert(!omitted.has("big"), `max=${max}: the oversized priority group must be shown so it can make progress`);
+  }
+});
+
+test("issue #1623 review: a lone oversized group ending at EOF (no runs) is shown, alone or after filtering", () => {
+  const big = { id: "big", kind: "tool_error" as const, runKey: "r1", runUrl: null, fingerprint: `fp-${"x".repeat(300)}`, excerpt: "y".repeat(400) };
+  for (const max of [40, 120, 300, 500]) {
+    // single group, no priority set, no run summaries: the excerpt is the last line of the digest
+    assert(!digestOmittedIds({ start: "a", end: "b" }, [big], [], max).has("big"), `max=${max}: single group`);
+    // the final re-render after held groups are filtered out leaves only the priority group
+    assert(!digestOmittedIds({ start: "a", end: "b" }, [big], [], max, new Set(["big"])).has("big"), `max=${max}: priority-only`);
+  }
+});
+
+test("issue #1623 review: an excerpt quoting a later group's heading never makes that omitted group count as shown", () => {
+  const sig = (i: number, excerpt: string) => ({ id: `s${i}`, kind: "tool_error" as const, runKey: `r${i}`, runUrl: null, fingerprint: `fp-${i}`, excerpt });
+  const quoting = sig(1, "see ### tool_error · `fp-2` · 1 occurrence(s) earlier");
+  const signals = [quoting, sig(2, "z".repeat(400))];
+  const full = buildDigest({ start: "a", end: "b" }, signals, [], 1_000_000);
+  for (let max = 40; max < full.length; max++) {
+    const digest = buildDigest({ start: "a", end: "b" }, signals, [], max);
+    if (digest.split("\n").some((l) => l.startsWith("### tool_error · `fp-2` · "))) continue;
+    assert(digestOmittedIds({ start: "a", end: "b" }, signals, [], max).has("s2"), `max=${max}: s2 heading absent but reported shown`);
+  }
+});
+
+// Issue #1607: an outage or fix recorded while a GitHub lookup is in flight must gate the next write.
+function racingRecurrence(closed: boolean) {
+  const sweepKey = "race-1607";
+  const open = [{ number: 9, url: "https://github.com/acme/friction/issues/9", title: "t", body: fingerprintMarker("redirect-blocked"), ...(closed ? { state: "closed" as const, stateReason: "completed" } : {}) }];
+  const stub = githubStub(open);
+  const state = { outage: false, fixed: false };
+  const observed = () => (state.outage ? { occurrences: 0, runs: 0 } : { occurrences: 1e9, runs: 1e9 });
+  const deps = { github: stub.github, config: CONFIG, window: WINDOW, observed, leaseHeld: HELD, evidenceLinks: NOLINKS, hasFix: () => state.fixed, sweepKey };
+  return { ...stub, state, deps };
+}
+
+for (const kind of ["outage", "fixed"] as const) {
+  test(`#1607: ${kind} recorded during the comment lookup → no recurrence comment, no reopen`, async () => {
+    const r = racingRecurrence(true);
+    const list = r.github.listComments;
+    r.github.listComments = async (repo, n) => {
+      const out = await list(repo, n);
+      r.state[kind] = true;
+      return out;
+    };
+    const res = await fileFindings(r.deps, parseFindings([finding({ occurrences: 1, runs: 1 })]).findings);
+    assertEquals(r.calls, ["list", "comments:9"]);
+    assertEquals(res.updated, []);
+    assertEquals(res.skipped, 1);
+  });
+
+  test(`#1607: ${kind} recorded during the recurrence comment write → no reopen`, async () => {
+    const r = racingRecurrence(true);
+    const post = r.github.comment;
+    r.github.comment = async (repo, n, body) => {
+      const out = await post(repo, n, body);
+      r.state[kind] = true;
+      return out;
+    };
+    await fileFindings(r.deps, parseFindings([finding({ occurrences: 1, runs: 1 })]).findings);
+    assertEquals(r.calls, ["list", "comments:9", "comment:9"]);
+  });
+}

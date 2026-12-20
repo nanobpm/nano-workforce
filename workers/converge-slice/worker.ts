@@ -3,7 +3,8 @@
 // canonical, unit-tested `app/sliceConverge.ts`; this handler is the thin engine seam over `submitPr`.
 import type { AppJobHandler } from "@nanobpm/urban";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
-import { MAX_ROUNDS, submitPr } from "../../app/service.ts";
+import { submitPr } from "../../app/prSubmit.ts";
+import { MAX_ROUNDS } from "../../app/serviceConfig.ts";
 import { convergeSlice, submitPrAsSliceSubmit } from "../../app/sliceConverge.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 

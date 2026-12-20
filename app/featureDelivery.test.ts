@@ -8,7 +8,7 @@ import { assertEquals } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
 import { withTrackingViews } from "../test/trackingViews.ts";
 import { deriveFeatureCompletion, deriveFeatureDelivery, foldCompletedFeatureRun } from "./feature.ts";
-import { pollFeatureDelivery } from "./service.ts";
+import { pollFeatureDelivery } from "./deliveryPasses.ts";
 
 // Pin the GitHub transport to `token` with an EMPTY token so the edge (1) re-enroll tests — which now
 // reach the real `submitPr` for a converging run whose PR row is missing (PR #809 review) — never shell

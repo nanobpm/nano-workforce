@@ -7,7 +7,8 @@ import { assertEquals } from "#test-assert";
 import { isAmbiguousCloseFailure, type PrState, reopenPullRequestWithRetry } from "./github.ts";
 import { execReopenMarkerSql } from "../test/reopenMarkerSql.ts";
 import { parseMergeProtocol } from "./mergeProtocol.ts";
-import { isReopenCloseConfirmed, maybeEnsureFreshHeadRun, parseReopenPending, type PullRequest, reopenClosedMarker, reopenPendingMarker } from "./service.ts";
+import { isReopenCloseConfirmed, maybeEnsureFreshHeadRun, parseReopenPending, reopenClosedMarker, reopenPendingMarker } from "./mergeStage.ts";
+import type { PullRequest } from "./prSubmit.ts";
 
 const REOPEN = parseMergeProtocol({ freshHeadRun: "reopen", land: { method: "gh-merge" } });
 

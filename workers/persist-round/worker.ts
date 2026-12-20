@@ -12,9 +12,11 @@ import type { AppJobHandler } from "@nanobpm/urban";
 import { abandonTokenFromUrl } from "../../app/abandon.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
+import { parsePr } from "../../app/prParse.ts";
+import { ensurePr } from "../../app/prSubmit.ts";
+import { terminatePrLoop } from "../../app/prTermination.ts";
 import { requireVariables } from "../../app/requiredVariables.ts";
 import { serialSync } from "../../app/serialTx.ts";
-import { ensurePr, parsePr, terminatePrLoop } from "../../app/service.ts";
 import { type Effect, isCommitSha, isEffectKind, recordWorldCheckpoint, WorldStore } from "../../app/world/index.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 

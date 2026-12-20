@@ -9,7 +9,7 @@
 
 import { listEnvelope, withProcessInstanceKey } from "../app/apiShape.ts";
 import { applyStatusFilter, parseStatusFilter, type StatusFilter } from "../app/listFilters.ts";
-import { activeDeliveries, activePrs } from "../app/service.ts";
+import { activeDeliveries, activePrs } from "../app/prProjection.ts";
 import { buildVersionInfo, envVar } from "../app/version.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
 
