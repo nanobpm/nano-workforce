@@ -1,0 +1,167 @@
+// Issue #1563: comparing baseline, control and advisory guidance cohorts on cost per successful
+// delivery and quality. Synthetic rows over the real migration set prove grouping by assignment,
+// all-attempt accounting, zero successes, retries, missing credits, incomplete cohorts and the
+// exclusion of other experiments.
+import { test } from "node:test";
+import type { SqliteDb } from "@nanobpm/urban";
+import { assert, assertEquals } from "#test-assert";
+import { computeDb } from "../test/computeDb.ts";
+import { ACTIVATION_GUIDANCE_VERSION } from "./computeActivationGuidance.ts";
+import { assignArm, computeEvaluationReport, EVALUATION_ARMS } from "./computeEvaluation.ts";
+
+const NOW = Date.parse("2026-12-20T12:00:00.000Z");
+let seq = 0;
+
+function run(db: SqliteDb, key: string, status: string, opts: { created?: string; updated?: string } = {}): void {
+  const created = opts.created ?? "2026-12-19T10:00:00.000Z";
+  db.run(
+    `INSERT INTO delivery_graph_runs (run_key, process_key, digest, status, title, created_at, updated_at) VALUES (?, ?, 'd', ?, ?, ?, ?)`,
+    [key, `PI-${key}`, status, key, created, opts.updated ?? "2026-12-19T12:00:00.000Z"],
+  );
+  db.run("UPDATE delivery_units SET repo = 'o/r' WHERE unit_id = ?", [`delivery-graph:${key}`]);
+}
+
+function exposure(db: SqliteDb, key: string, cohort: string, opts: { seeded?: boolean; activated?: boolean; version?: string; node?: string } = {}): void {
+  const node = opts.node ?? "n1";
+  db.run(
+    `INSERT INTO compute_guidance_exposures (run_key, process_instance_key, node_id, repo, cohort, guidance_version, seeded, reason, recorded_at)
+     VALUES (?, ?, ?, 'o/r', ?, ?, ?, NULL, '2026-12-19T10:00:00.000Z')`,
+    [key, `PI-${key}`, node, cohort, opts.version ?? ACTIVATION_GUIDANCE_VERSION, opts.seeded ? 1 : 0],
+  );
+  if (opts.activated)
+    db.run(
+      `INSERT INTO agent_job_activations (id, process_instance_key, job_type, first_seen_at, activated_at, worker, updated_at)
+       VALUES (?, ?, ?, 'x', '2026-12-19T10:01:00.000Z', 'w', 'x')`,
+      [`PI-${key}:senior:feature@${node}_task`, `PI-${key}`, `senior:feature@${node}_task`],
+    );
+}
+
+function exec(db: SqliteDb, pi: string, cpu: number | null, opts: { element?: string; status?: string; activation?: string } = {}): void {
+  seq += 1;
+  const measured = cpu !== null;
+  db.run(
+    `INSERT INTO compute_command_usage (agent_instance_key, history_item_key, activation_key, tool_call_id, job_key, element_instance_key,
+       process_instance_key, root_process_instance_key, process_definition_id, element_id, produced_at, commit_status, command_family,
+       command_kind, command_scope, measurement_state, wall_us, user_us, system_us, cpu_us, max_rss_bytes, collected_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, NULL, ?, ?, 'implement-cell', ?, '2026-12-19T11:00:00.000Z', ?, 'npm', 'test', 'workspace', ?, ?, ?, 0, ?, NULL, 'x', 'x')`,
+    [`A${seq}`, `H${seq}`, opts.activation ?? `L${seq}`, `c${seq}`, `J${seq}`, pi, pi, opts.element ?? "implement", opts.status ?? "COMMITTED", measured ? "measured" : "absent", measured ? 1 : null, cpu, cpu],
+  );
+}
+
+const arm = (r: ReturnType<typeof computeEvaluationReport>, a: string) => {
+  const x = r.arms.find((y) => y.arm === a);
+  assert(x, `arm ${a}`);
+  return x;
+};
+
+test("assignArm groups by assignment and excludes other experiments and mixed rows", () => {
+  assertEquals(assignArm([]), "baseline");
+  assertEquals(assignArm([{ cohort: "control", guidance_version: ACTIVATION_GUIDANCE_VERSION }]), "control");
+  assertEquals(assignArm([{ cohort: "treatment", guidance_version: ACTIVATION_GUIDANCE_VERSION }]), "advisory");
+  assertEquals(assignArm([{ cohort: "treatment", guidance_version: "compiler.v1" }]), "other-experiment");
+  assertEquals(
+    assignArm([
+      { cohort: "control", guidance_version: ACTIVATION_GUIDANCE_VERSION },
+      { cohort: "treatment", guidance_version: ACTIVATION_GUIDANCE_VERSION },
+    ]),
+    "mixed-assignment",
+  );
+});
+
+test("all three arms are reported, with failures, unfinished runs, exposure and cost per success", () => {
+  const db = computeDb();
+  run(db, "b1", "done");
+  run(db, "b2", "failed");
+  run(db, "c1", "done");
+  exposure(db, "c1", "control");
+  run(db, "t1", "done");
+  exposure(db, "t1", "treatment", { seeded: true, activated: true });
+  run(db, "t2", "running");
+  exposure(db, "t2", "treatment", { seeded: true, activated: false });
+  exec(db, "PI-b1", 100);
+  exec(db, "PI-b2", 300); // a failed run's CPU still counts against the arm
+  exec(db, "PI-c1", 50);
+  exec(db, "PI-t1", 40);
+  exec(db, "PI-t1", 20, { status: "DISCARDED" }); // a superseded retry still counts
+  exec(db, "PI-t2", 60);
+  const r = computeEvaluationReport(db, { since: "7d", nowMs: NOW, minSample: 1 });
+  assertEquals(r.arms.map((a) => a.arm), [...EVALUATION_ARMS]);
+  const b = arm(r, "baseline");
+  assertEquals(b.outcomes, { succeeded: 1, failed: 1, unfinished: 0 });
+  assertEquals(b.cpuUs, 400);
+  assertEquals(b.cpuUsPerSuccess, 400);
+  const t = arm(r, "advisory");
+  assertEquals(t.outcomes, { succeeded: 1, failed: 0, unfinished: 1 });
+  assertEquals(t.cpuUs, 120);
+  assertEquals(t.cpuUsPerSuccess, 120);
+  assertEquals(t.exposure, { recordedNodes: 2, seededNodes: 2, exposedNodes: 1, seededRuns: 2, exposedRuns: 1 });
+  assertEquals(t.guidanceVersions, [ACTIVATION_GUIDANCE_VERSION]);
+  assert(t.flags.includes("unfinished-runs"));
+  assertEquals(t.aiCredits, { value: null, reason: "not-recorded" });
+  assertEquals(arm(r, "control").exposure.exposedRuns, 0);
+  const rand = r.comparisons.find((c) => c.a === "control" && c.b === "advisory");
+  assertEquals(rand?.design, "randomized");
+  assertEquals(rand?.cpuPerSuccessDelta, (120 - 50) / 50);
+  for (const c of r.comparisons) assertEquals(c.causal, false);
+  assertEquals(r.comparisons.filter((c) => c.design === "observational").length, 2);
+});
+
+test("zero successes yield null cost per success and a withheld comparison", () => {
+  const db = computeDb();
+  run(db, "c1", "failed");
+  exposure(db, "c1", "control");
+  run(db, "t1", "done");
+  exposure(db, "t1", "treatment");
+  exec(db, "PI-c1", 10);
+  exec(db, "PI-t1", 10);
+  const r = computeEvaluationReport(db, { since: "7d", nowMs: NOW, minSample: 1 });
+  const c = arm(r, "control");
+  assertEquals(c.cpuUs, 10);
+  assertEquals(c.cpuUsPerSuccess, null);
+  assert(c.flags.includes("zero-successes"));
+  assertEquals(r.comparisons[0].withheld, "zero-successes");
+  assertEquals(r.comparisons[0].cpuPerSuccessDelta, null);
+});
+
+test("incomplete cohorts are flagged insufficient and comparisons are withheld; unmeasured is not zero", () => {
+  const db = computeDb();
+  run(db, "c1", "done");
+  exposure(db, "c1", "control");
+  exec(db, "PI-c1", null);
+  const r = computeEvaluationReport(db, { since: "7d", nowMs: NOW });
+  const c = arm(r, "control");
+  assertEquals(c.cpuUs, null);
+  assert(c.flags.includes("insufficient-sample"));
+  assert(c.flags.includes("no-measurement"));
+  assertEquals(arm(r, "advisory").runs, 0);
+  for (const cmp of r.comparisons) assertEquals(cmp.withheld, "insufficient-sample");
+  const repo = r.segments.find((s) => s.dimension === "repo");
+  assertEquals(repo?.arms.control.insufficient, true);
+  assertEquals(repo?.arms.control.cpuUs, null);
+  assertEquals(r.model, { value: null, reason: "not-recorded" });
+});
+
+test("other experiments are excluded, runs outside the window are ignored, member PRs count", () => {
+  const db = computeDb();
+  run(db, "x1", "done");
+  exposure(db, "x1", "treatment", { version: "caching.v1" });
+  run(db, "old", "done", { created: "2026-11-01T00:00:00.000Z" });
+  run(db, "b1", "done");
+  db.run(
+    `INSERT INTO pull_requests (pr_key, repo, number, url, status, process_key, created_at, updated_at, merged_at, root_request_key)
+     VALUES ('o/r#1', 'o/r', 1, 'https://example.com/1', 'merged', 'PR-PI', 'x', 'x', '2026-12-19T11:30:00.000Z', 'b1')`,
+  );
+  db.run("INSERT INTO rounds (pr_key, round_no, status, started_at, ended_at) VALUES ('o/r#1', 1, 'addressed', 'x', 'x'), ('o/r#1', 2, 'converged', 'x', 'x')");
+  db.run("INSERT INTO escalations (pr_key, round_no, kind, question, status, asked_at) VALUES ('o/r#1', 1, 'question', 'q', 'answered', 'x')");
+  exec(db, "PR-PI", 70, { element: "fix-ci" });
+  const r = computeEvaluationReport(db, { since: "7d", nowMs: NOW, minSample: 1 });
+  assertEquals(r.population, { runs: 1, excluded: { otherExperiment: 1, mixedAssignment: 0 } });
+  const b = arm(r, "baseline");
+  assertEquals(b.runs, 1);
+  assertEquals(b.cpuUs, 70);
+  assertEquals(b.verificationFailures, 1);
+  assertEquals(b.remediationRounds, 1);
+  assertEquals(b.escalations, { count: 1, runs: 1, rate: 1 });
+  assertEquals(b.memberPrs, { total: 1, merged: 1, mergeRate: 1 });
+  assert(r.segments.some((s) => s.dimension === "stage" && s.key === "fix-ci"));
+});

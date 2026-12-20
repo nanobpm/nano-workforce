@@ -202,3 +202,27 @@ enable it (`app/computeActivationGuidance.ts`).
   `stale`, `unavailable`, `sparse`, …). Seeded is the dispatch-time decision, not exposure: a node
   that never activates (an unselected branch, a cancel while queued) never sees its prompt, so count
   exposure as seeded nodes whose job activated.
+
+## Evaluating guidance cohorts (issue #1563)
+
+`GET /app/api/compute/evaluation?since=30d&minSample=10` (`d8ctl … compute evaluation`) compares
+delivery-graph runs launched in the window (`app/computeEvaluation.ts`). It is a read-only report:
+it enables no guidance and changes no verification gate.
+
+- **Arms, by assignment.** `baseline` = runs with no exposure rows (guidance disabled at dispatch),
+  `control` and `advisory` (the experiment's `treatment`) from `compute_guidance_exposures`. Runs are
+  never regrouped by exposure; actual exposure (seeded nodes whose job activated) and the guidance
+  versions are reported per arm. Runs carrying another experiment's version (compiler, caching …) or
+  more than one arm are excluded and counted under `population.excluded`.
+- **Every attempt counts.** CPU covers the run's own instances and its member PRs
+  (`pull_requests.root_request_key`), including superseded and in-flight attempts and failed and
+  unfinished runs. `cpuUsPerSuccess` divides that by successful runs (`merged`/`done`/`converged`);
+  with zero successes it is `null`.
+- **Quality.** Outcomes (succeeded / failed / unfinished), median elapsed time of successful runs,
+  verification failures (distinct fix-ci activations), remediation rounds (member-PR rounds that
+  addressed findings), escalation rate and member-PR merge rate.
+- **Unknown is not zero.** AI credits and the model are not recorded, so they are `null` with reason
+  `not-recorded`. Coverage is reported beside CPU.
+- **Sample sizes.** An arm or segment (repo, stage, model) below `minSample` runs is flagged
+  `insufficient-sample` and its comparison is withheld. Control vs advisory is a randomized
+  comparison; anything against baseline is observational. No comparison is labelled causal.
