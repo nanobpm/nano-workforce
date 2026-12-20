@@ -588,6 +588,22 @@ for (const slot of ["side", "primary"] as const) {
   });
 }
 
+// PR #1770 review: an initial OPEN read settles side-slot close evidence before any guard can return
+// blocked, so a later intentional human close is never reopened on that stale proof.
+test("pr.merge: OPEN pre-read settles side-slot close evidence even when the merge then blocks (PR #1770 review)", async () => {
+  await withGithub(
+    (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, state: "open", mergeable_state: "dirty" })) : null),
+    async () => {
+      const { app, stores } = fakeApp();
+      stores.pull_requests.push({ pr_key: "acme/widgets#13", repo: "acme/widgets", number: 13, status: "merging", fresh_head_run_head: "toggle-pending:h2@3", close_recovery_marker: "reopen-closed:h1" });
+      const h = makeHandler({ readReview: async () => null, readHeadSha: async () => null, readPrState: async () => ({ merged: false, state: "open" }) as any });
+      await h({ variables: { prKey: "acme/widgets#13", repo: "acme/widgets", prNumber: 13 } } as any, app).catch(() => undefined);
+      assertEquals(stores.pull_requests[0]?.close_recovery_marker ?? null, null);
+      assertEquals(stores.pull_requests[0]?.fresh_head_run_head, "toggle-pending:h2@3");
+    },
+  );
+});
+
 test("pr.merge: a successful reopen never clobbers a resubmission's marker installed mid-flight (PR #1673 review)", async () => {
   await withGithub(
     (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, state: "closed", mergeable_state: "clean" })) : null),

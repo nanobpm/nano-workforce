@@ -308,8 +308,18 @@ export function makeHandler(deps: {
   // FK parent, and BEFORE the base-guard/protocol logic. Best-effort: a transport hiccup falls through
   // to the normal path rather than blocking a genuine merge.
   // Right before a merge: a FRESH read through the snapshot fragment, never a cached one (#1344).
+  // PR #1770 review: capture side-slot close evidence BEFORE the state read, and settle it when the read
+  // reports OPEN — otherwise an OPEN pre-read followed by a blocked outcome leaves stale confirmed evidence
+  // that could authorise reopening a later intentional human close. Captured first so evidence a
+  // recovery writes AFTER the OPEN read is never cleared (the settle is conditional on this value).
+  const sideBefore = await app.data
+    .table<{ pr_key: string; close_recovery_marker?: string | null }>("pull_requests", "pr_key")
+    .find({ pr_key: prKey })
+    .then((r) => r[0]?.close_recovery_marker ?? null)
+    .catch(() => null);
   const pre = await fetchPrState(repo, prNumber, token, { fresh: true }).catch(() => null);
   const liveness = classifyPrLiveness(pre);
+  if (liveness === "open") await settleSideEvidenceOnOpen(app.data, prKey, sideBefore);
   // Verify-before-terminal (issue #1221, PR #1224 review): `fetchPrState`'s `merged` is a weaker OR
   // predicate, and a `merged` audit row alone makes the read model report terminal success. Only
   // short-circuit when GitHub canonically confirms the merge (state MERGED + mergedAt); otherwise

@@ -1295,7 +1295,12 @@ async function submitPrCritical(
             // a transferred marker that was settled (cleared from the side slot) is never resurrected.
             await serialTx(data.open(), async () => {
               const cur = await table.get(parsed.prKey);
-              let restoredPrimary: string | null = clearedPrimary ?? prior.fresh_head_run_head ?? null;
+              // PR #1770 review: when the reset cleared NO reopen marker (a recovery settled it while
+              // `createInstance` was awaited), never resurrect the snapshot's stale reopen marker — keep the
+              // CURRENT primary value instead; only non-reopen snapshot state is restored.
+              const priorPrimary = prior.fresh_head_run_head ?? null;
+              let restoredPrimary: string | null =
+                clearedPrimary ?? (priorPrimary !== null && parseReopenPending(String(priorPrimary)) !== null ? recoveryCell(cur, "fresh_head_run_head") : priorPrimary);
               const restore: Record<string, unknown> = {};
               if (transferredSide !== null) {
                 const side = recoveryCell(cur, "close_recovery_marker");

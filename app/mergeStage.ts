@@ -390,14 +390,36 @@ export async function settleActedReopenEvidence(
 ): Promise<void> {
   if (parseReopenPending(marker) === null) return;
   const next = isReopenCloseConfirmed(marker) ? head : null;
-  const owned = await releaseReopenMarker(data, prKey, owner, [marker], next).catch(() => 0);
-  if (owned === 0) {
-    await data
-      .open()
-      .exec(`UPDATE "pull_requests" SET "fresh_head_run_head" = ?, "updated_at" = ? WHERE "pr_key" = ? AND "fresh_head_run_head" = ?`, [null, now(), prKey, marker])
-      .catch(() => undefined);
-  }
-  await releaseCloseRecoveryMarker(data, prKey, marker).catch(() => 0);
+  await settleEvidenceBothSlots(data, prKey, [marker], [marker], { owner: owner ?? null, next }).catch(() => 0);
+}
+
+/** Issue #1711 (PR #1770 review): settle close evidence in BOTH recovery slots in ONE atomic UPDATE, so a
+ * concurrent owner reset / rollback moving a marker between slots can never slip between two separate
+ * writes and leave confirmed evidence behind. The primary slot is settled only while it holds one of
+ * `primary`, the side slot only while it holds one of `side` (unrelated evidence is kept). With `owned`,
+ * a primary match on a row still owned by `owned.owner` becomes `owned.next` (the completed head), else NULL. */
+export async function settleEvidenceBothSlots(
+  data: Pick<DataLayer, "open">,
+  prKey: string,
+  primary: readonly string[],
+  side: readonly string[],
+  owned?: { owner: string | number | null; next: string | null },
+): Promise<number> {
+  if (primary.length === 0 && side.length === 0) return 0;
+  // An empty IN-list is invalid SQL; a sentinel no marker can equal keeps the statement uniform.
+  const p = primary.length > 0 ? primary : ["\u0000"];
+  const q = side.length > 0 ? side : ["\u0000"];
+  const pin = p.map(() => "?").join(", ");
+  const qin = q.map(() => "?").join(", ");
+  const primaryNext = owned ? `CASE WHEN "process_key" IS ? THEN ? ELSE NULL END` : "NULL";
+  const primaryArgs = owned ? [owned.owner, owned.next] : [];
+  const res = await data
+    .open()
+    .exec(
+      `UPDATE "pull_requests" SET "fresh_head_run_head" = CASE WHEN "fresh_head_run_head" IN (${pin}) THEN ${primaryNext} ELSE "fresh_head_run_head" END, "close_recovery_marker" = CASE WHEN "close_recovery_marker" IN (${qin}) THEN NULL ELSE "close_recovery_marker" END, "updated_at" = ? WHERE "pr_key" = ? AND ("fresh_head_run_head" IN (${pin}) OR "close_recovery_marker" IN (${qin}))`,
+      [...p, ...primaryArgs, ...q, now(), prKey, ...p, ...q],
+    );
+  return res?.changed ?? 0;
 }
 
 /** Issue #1711: clear the side-slot close evidence, conditional on it still being `expected`. */
@@ -679,14 +701,10 @@ export async function maybeEnsureFreshHeadRun(
   // it can never authorise reopening a later human close.
   const preservedPrimary = new Set<string>();
   const settleOperationEvidence = async (head: string, markers: string[]): Promise<void> => {
-    for (const m of markers) await releaseCloseRecoveryMarker(data, prKey, m).catch(() => 0);
-    for (const m of preservedPrimary) {
-      if (parseReopenPending(m) !== head) continue;
-      await data
-        .open()
-        .exec(`UPDATE "pull_requests" SET "fresh_head_run_head" = ?, "updated_at" = ? WHERE "pr_key" = ? AND "fresh_head_run_head" = ?`, [null, now(), prKey, m])
-        .catch(() => undefined);
-    }
+    // ONE atomic write over both slots (PR #1770 review): side-slot matches for `markers`, plus primary
+    // evidence this operation preserved for THIS head.
+    const primary = [...preservedPrimary].filter((m) => parseReopenPending(m) === head);
+    await settleEvidenceBothSlots(data, prKey, primary, markers).catch(() => 0);
   };
   const runReopen = async (): Promise<FreshHeadRunResult> => await ensure(repo, number, "reopen", undefined, undefined, onClosing, undefined, onClosed).catch((): FreshHeadRunResult => false);
   let result: FreshHeadRunResult = first;

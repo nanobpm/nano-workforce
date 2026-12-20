@@ -4,6 +4,24 @@
 type Row = { pr_key: string; process_key?: unknown; derived_status?: string; status?: string; fresh_head_run_head?: string | null; close_recovery_marker?: string | null; updated_at?: string };
 
 export function execReopenMarkerSql(rows: Row[], sql: string, params: unknown[]): { changed: number } | null {
+  // PR #1770 review: the ONE atomic both-slot settlement (`settleEvidenceBothSlots`).
+  if (/^UPDATE "pull_requests" SET "fresh_head_run_head" = CASE WHEN/.test(sql)) {
+    const ins = [...sql.matchAll(/IN \(([?, ]+)\)/g)].map((m) => (m[1]?.match(/\?/g) ?? []).length);
+    const np = ins[0] ?? 0;
+    const owned = /"process_key" IS \?/.test(sql);
+    let i = 0;
+    const primary = params.slice(i, (i += np));
+    const [owner, next] = owned ? params.slice(i, (i += 2)) : [undefined, null];
+    const nq = ins[1] ?? 0;
+    const side = params.slice(i, (i += nq));
+    const [ts, key] = params.slice(i, i + 2);
+    const r = rows.find((x) => x.pr_key === key && (primary.includes(x.fresh_head_run_head ?? null) || side.includes(x.close_recovery_marker ?? null)));
+    if (!r) return { changed: 0 };
+    if (primary.includes(r.fresh_head_run_head ?? null)) r.fresh_head_run_head = owned && (r.process_key ?? null) === owner && typeof next === "string" ? next : null;
+    if (side.includes(r.close_recovery_marker ?? null)) r.close_recovery_marker = null;
+    r.updated_at = String(ts);
+    return { changed: 1 };
+  }
   // PR #1770 review: the same-head side-evidence upgrade/reuse (`close_recovery_marker IN (?, ?)`).
   if (/^UPDATE "pull_requests" SET "close_recovery_marker" = \?.* AND "close_recovery_marker" IN \(\?, \?\)$/.test(sql)) {
     const [marker, ts, key, a, b] = params;

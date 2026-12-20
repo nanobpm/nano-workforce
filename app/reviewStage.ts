@@ -12,6 +12,7 @@ import { classifyPrLiveness, fetchBranchHead, fetchPrHead, fetchPrReviews, fetch
 import { githubCancelSignal, withGithubCancel } from "./githubTransient.ts";
 import { isAssessmentAccepted, type StewardGrants } from "./humanAssessment.ts";
 import { type IssueComment, listIssueComments } from "./issuePrLink.ts";
+import { effectiveReopenMarker } from "./mergeStage.ts";
 import { parsePr } from "./prParse.ts";
 import { type PullRequest, prs } from "./prSubmit.ts";
 import { abandonClosedPr, headReviewState, recordTerminationProvenance, releasePrRunLockBestEffort, terminatePrLoop } from "./prTermination.ts";
@@ -591,6 +592,17 @@ export async function retireTerminalReviewWait(
   const st = await fetchPrState(pr.repo, pr.number, token).catch(() => null);
   const liveness = classifyPrLiveness(st);
   if (liveness !== "merged" && liveness !== "closed") return false;
+  // Issue #1711 (PR #1770 review): a CLOSED PR whose row carries nwf's own close evidence (a reopen marker
+  // in EITHER recovery slot — e.g. transferred to a replacement run) may be nwf's close+reopen nudge, not a
+  // human close. Never cancel/abandon the run on it: keep it parked (the review-wait timeout / incident
+  // escalates a human) so the evidence is recovered, not discarded. Read the row FRESH, not the scan snapshot.
+  if (liveness === "closed") {
+    const fresh = await prs(data).get(pr.pr_key).catch(() => undefined);
+    if (effectiveReopenMarker(fresh ?? pr) !== null) {
+      console.log(`[poller] ${pr.pr_key}: closed with outstanding nwf close evidence — not retiring the ${parkedOn}`);
+      return false;
+    }
+  }
   if (pr.process_key != null) {
     const key = String(pr.process_key);
     const reason = `${parkedOn === "incident" ? "incident" : "review wait"}${RETIRE_REASON_MARK}${liveness} out-of-band`;
