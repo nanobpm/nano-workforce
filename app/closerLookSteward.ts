@@ -117,6 +117,9 @@ export function decideCloserLook(input: {
   /** Every other free-text field of the decision (evidence, rationale) — scanned for abstain
    *  categories too, so a finding reported anywhere in the decision reaches the policy. */
   decisionTexts?: readonly (string | null | undefined)[];
+  /** Reviewer-authored prose (e.g. the full head Copilot review, issue #1523): scanned for abstain
+   *  categories ONLY — never for the agent's own uncertainty, since a reviewer may voice doubt. */
+  reviewTexts?: readonly (string | null | undefined)[];
 }): CloserLookDecision {
   const { assessment, priorRounds, maxRounds } = input;
   if (priorRounds > maxRounds) {
@@ -125,7 +128,7 @@ export function decideCloserLook(input: {
       reason: `abstained: loop guard — the steward already assessed this PR's closer-look gate ${priorRounds}× (cap ${maxRounds}, incl. the default accept) and it escalated again; a human must decide`,
     };
   }
-  const category = closerLookAbstainCategory([input.question, assessment?.findings, assessment?.reason, assessment?.instructions, ...(input.decisionTexts ?? [])]);
+  const category = closerLookAbstainCategory([input.question, assessment?.findings, assessment?.reason, assessment?.instructions, ...(input.decisionTexts ?? []), ...(input.reviewTexts ?? [])]);
   if (category !== null) {
     return { kind: "abstain", reason: `abstained: the closer-look finding touches ${category} — human-only` };
   }
