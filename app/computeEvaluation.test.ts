@@ -12,6 +12,14 @@ import { assignArm, computeEvaluationReport, EVALUATION_ARMS } from "./computeEv
 const NOW = Date.parse("2026-12-20T12:00:00.000Z");
 let seq = 0;
 
+function collected(db: SqliteDb): void {
+  db.run("INSERT INTO compute_collect_state (id, watermark, last_pass_at, last_complete_at, lag_ms, partial, budget_exhausted, runs_pending) VALUES (1, ?, ?, ?, 0, 0, 0, 0)", [
+    new Date(NOW).toISOString(),
+    new Date(NOW).toISOString(),
+    new Date(NOW).toISOString(),
+  ]);
+}
+
 function run(db: SqliteDb, key: string, status: string, opts: { created?: string; updated?: string } = {}): void {
   const created = opts.created ?? "2026-12-19T10:00:00.000Z";
   db.run(
@@ -125,6 +133,7 @@ test("all three arms are reported, with failures, unfinished runs, exposure and 
   exec(db, "PI-t1", 40);
   exec(db, "PI-t1", 20, { status: "DISCARDED" }); // a superseded retry still counts
   exec(db, "PI-t2", 60);
+  collected(db);
   const r = computeEvaluationReport(db, { since: "7d", nowMs: NOW, minSample: 1 });
   assertEquals(r.arms.map((a) => a.arm), [...EVALUATION_ARMS]);
   const b = arm(r, "baseline");
@@ -205,4 +214,51 @@ test("other experiments are excluded, runs outside the window are ignored, membe
   assertEquals(b.escalations, { count: 1, runs: 1, rate: 1 });
   assertEquals(b.memberPrs, { total: 1, merged: 1, mergeRate: 1 });
   assert(r.segments.some((s) => s.dimension === "stage" && s.key === "fix-ci"));
+});
+
+test("an incomplete collection withholds every comparison and reports the canonical health", () => {
+  const db = computeDb();
+  run(db, "c1", "done");
+  exposure(db, "c1", "control");
+  run(db, "t1", "done");
+  exposure(db, "t1", "treatment");
+  exec(db, "PI-c1", 50);
+  exec(db, "PI-t1", 60);
+  // Never ran: not complete.
+  let r = computeEvaluationReport(db, { since: "7d", nowMs: NOW, minSample: 1 });
+  assertEquals(r.collection.complete, false);
+  assertEquals(r.comparisons[0].withheld, "incomplete-collection");
+  assertEquals(r.comparisons[0].cpuPerSuccessDelta, null);
+  collected(db);
+  r = computeEvaluationReport(db, { since: "7d", nowMs: NOW, minSample: 1 });
+  assertEquals(r.collection.complete, true);
+  assertEquals(r.comparisons[0].withheld, null);
+  // A truncated history read (partial) makes collection incomplete again.
+  db.run("UPDATE compute_collect_state SET partial = 1");
+  r = computeEvaluationReport(db, { since: "7d", nowMs: NOW, minSample: 1 });
+  assertEquals(r.collection.truncated, true);
+  assertEquals(r.comparisons[0].withheld, "incomplete-collection");
+});
+
+test("a run held running over an engine mismatch is unfinished, not failed", () => {
+  const db = computeDb();
+  run(db, "c1", "running");
+  exposure(db, "c1", "control");
+  db.run("UPDATE delivery_graph_runs SET engine_mismatch = 'TERMINATED: n1' WHERE run_key = 'c1'");
+  db.run("UPDATE delivery_units SET status = 'running', delivery_status = NULL WHERE unit_id = 'delivery-graph:c1'");
+  db.run(
+    "CREATE TABLE IF NOT EXISTS _urban_instance_state (process_instance_key TEXT PRIMARY KEY, state TEXT, updated_at TEXT)",
+  );
+  db.run("INSERT INTO _urban_instance_state (process_instance_key, state, updated_at) VALUES ('PI-c1', 'TERMINATED', '2026-12-19T11:00:00.000Z')");
+  const c = arm(computeEvaluationReport(db, { since: "7d", nowMs: NOW, minSample: 1 }), "control");
+  assertEquals(c.outcomes, { succeeded: 0, failed: 0, unfinished: 1 });
+});
+
+test("a run without member PRs is segmented by its exposure repository", () => {
+  const db = computeDb();
+  run(db, "c1", "failed");
+  exposure(db, "c1", "control");
+  db.run("UPDATE delivery_units SET repo = NULL WHERE unit_id = 'delivery-graph:c1'");
+  const r = computeEvaluationReport(db, { since: "7d", nowMs: NOW, minSample: 1 });
+  assertEquals(r.segments.filter((s) => s.dimension === "repo").map((s) => s.key), ["o/r"]);
 });

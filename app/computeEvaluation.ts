@@ -25,6 +25,7 @@
 import type { SqliteDb } from "@nanobpm/urban";
 import { ACTIVATION_GUIDANCE_VERSION } from "./computeActivationGuidance.ts";
 import { Acc, AttributionIndex, type ComputeCoverage, type ComputeRange, computeStage, loadGroups, RANGE_MS } from "./computeAttribution.ts";
+import { type ComputeCollection, computeCollection } from "./computeUsage.ts";
 
 export const EVALUATION_VERSION = 1;
 /** The default minimum runs per arm (and per segment) before a figure is compared. */
@@ -95,15 +96,21 @@ export type ComputeEvaluationReport = {
   comparisons: EvaluationComparison[];
   segments: EvaluationSegment[];
   model: { value: null; reason: "not-recorded" };
+  /** The canonical collection health. While it is not `complete` (truncated, pending, errored, never
+   *  ran) stored CPU may be a prefix, so every comparison is withheld as `incomplete-collection`. */
+  collection: ComputeCollection;
   caveat: string;
 };
 
 interface RunRow {
   run_key: string;
   created_at: string;
+  status: string;
+  engine_mismatch: string | null;
 }
 interface ExposureRow {
   run_key: string;
+  repo: string | null;
   cohort: string;
   guidance_version: string;
   seeded: number;
@@ -145,10 +152,10 @@ export function computeEvaluationReport(db: SqliteDb, opts: { since: ComputeRang
   const toIso = new Date(opts.nowMs).toISOString();
   const index = new AttributionIndex(db);
 
-  const runs = db.all<RunRow>("SELECT run_key, created_at FROM delivery_graph_runs WHERE created_at >= ? AND created_at <= ?", [fromIso, toIso]);
+  const runs = db.all<RunRow>("SELECT run_key, created_at, status, engine_mismatch FROM delivery_graph_runs WHERE created_at >= ? AND created_at <= ?", [fromIso, toIso]);
   const exposures = new Map<string, ExposureRow[]>();
   for (const e of db.all<ExposureRow>(
-    `SELECT e.run_key, e.cohort, e.guidance_version, e.seeded,
+    `SELECT e.run_key, e.repo, e.cohort, e.guidance_version, e.seeded,
        CASE WHEN e.element_id IS NULL THEN NULL ELSE EXISTS (SELECT 1 FROM agent_job_activations a
          WHERE a.process_instance_key = e.process_instance_key AND a.activated_at IS NOT NULL
            AND substr(a.job_type, -length('@' || e.element_id || '_task')) = '@' || e.element_id || '_task') END AS activated
@@ -220,11 +227,16 @@ export function computeEvaluationReport(db: SqliteDb, opts: { since: ComputeRang
     const unit = index.units.get(`delivery-graph:${row.run_key}`);
     const prs = memberPrs.get(row.run_key) ?? [];
     const status = unit ? (unit.delivery_status ?? unit.status) : null;
-    const completed = unit ? index.unitCompleted(unit) : false;
+    // A run held `running` over an engine state/element mismatch (#1494) is still live, whatever the
+    // instance state says: the canonical run status overrides the TERMINATED/COMPLETED instance.
+    const liveOverride = row.status === "running" && !!row.engine_mismatch;
+    const completed = unit && !liveOverride ? index.unitCompleted(unit) : false;
     const outcome = !completed ? "unfinished" : status && SUCCESS.has(status) ? "succeeded" : "failed";
     const doneAt = unit && outcome === "succeeded" ? index.unitCompletedAt(unit) : null;
     const elapsed = doneAt ? Date.parse(doneAt) - Date.parse(row.created_at) : Number.NaN;
-    const repos = new Set(prs.map((p) => index.prs.get(p.pr_key)?.repo).filter((r): r is string => !!r));
+    // Graph units carry no repo: derive it from member PRs AND the run's exposure rows, so a run that
+    // opened no PR still lands in its repository's segment.
+    const repos = new Set([...prs.map((p) => index.prs.get(p.pr_key)?.repo), ...exp.map((e) => e.repo)].filter((r): r is string => !!r));
     const repo = unit?.repo ?? (repos.size === 1 ? [...repos][0] : repos.size > 1 ? "multiple" : "unknown");
     facts.push({
       runKey: row.run_key,
@@ -322,6 +334,7 @@ export function computeEvaluationReport(db: SqliteDb, opts: { since: ComputeRang
   });
   const byArm = new Map(arms.map((a) => [a.arm, a]));
 
+  const collection = computeCollection(db, opts.nowMs);
   const compare = (a: EvaluationArm, b: EvaluationArm, design: EvaluationComparison["design"]): EvaluationComparison => {
     const x = byArm.get(a);
     const y = byArm.get(b);
@@ -329,6 +342,7 @@ export function computeEvaluationReport(db: SqliteDb, opts: { since: ComputeRang
     if (!x || !y || x.runs < minSample || y.runs < minSample) withheld = "insufficient-sample";
     else if (x.cpuUsPerSuccess === null || y.cpuUsPerSuccess === null) withheld = x.outcomes.succeeded === 0 || y.outcomes.succeeded === 0 ? "zero-successes" : "no-measurement";
     else if (x.cpuUsPerSuccess === 0) withheld = "zero-baseline-cost";
+    else if (!collection.complete) withheld = "incomplete-collection";
     const delta = withheld || !x?.cpuUsPerSuccess || y?.cpuUsPerSuccess == null ? null : (y.cpuUsPerSuccess - x.cpuUsPerSuccess) / x.cpuUsPerSuccess;
     return { a, b, design, causal: false, cpuPerSuccessDelta: delta, withheld };
   };
@@ -361,6 +375,7 @@ export function computeEvaluationReport(db: SqliteDb, opts: { since: ComputeRang
     comparisons: [compare("control", "advisory", "randomized"), compare("baseline", "control", "observational"), compare("baseline", "advisory", "observational")],
     segments,
     model: { value: null, reason: "not-recorded" },
+    collection,
     caveat: EVALUATION_CAVEAT,
   };
 }
