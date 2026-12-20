@@ -552,24 +552,31 @@ export async function optInBySubjectKey(data: DataLayer): Promise<Map<string, bo
   return out;
 }
 
-/** Issue #1660: the read-only gh scope for the steward agent job. The worker harness installs its
+/** Issue #1660: the gh repo scope for the steward agent job. The worker harness installs its
  *  per-job gh broker only when the job carries a GitHub scope (`io.nanobpm.agentTask.task.repos`,
  *  among others); without one the agent runs the real `gh` and the sandbox refuses it. Derives the
  *  DISTINCT repos of the claimed escalations' subjects (`owner/repo#N` keys or GitHub PR/issue URLs)
  *  as `https://github.com/<owner>/<repo>` URLs. Returns `{}` when no repo resolves. No branch, no
- *  repository clone, no push: the steward only reads. */
+ *  repository clone, no push. The scope is NOT read-only: the broker runs with the worker's
+ *  credentials, and the steward deliberately files follow-up issues (`gh issue create`) for an
+ *  accepted closer-look before the record step validates the decision. */
 export function stewardRepoScope(
-  rows: ReadonlyArray<{ subject_key?: string | null; subject_url?: string | null }>,
+  rows: ReadonlyArray<{ subject_type?: string | null; subject_key?: string | null; subject_url?: string | null }>,
 ): Record<string, unknown> {
   const repos = new Set<string>();
+  const valid = (repo: string | undefined): string | undefined =>
+    repo !== undefined && isResolvableRepo(repo) ? repo : undefined;
   for (const row of rows) {
     // The ONE canonical grammars (`parsePr` / `parseIssue`): anchored, exact-host (`www.`, any case),
     // so an org/project link never yields a bogus repo and a valid PR/issue URL is never missed.
+    // A delivery subject key is a run id, never a GitHub ref, so only its URL counts; any keyed repo
+    // that fails validation falls back to the URL rather than shadowing it.
+    const keyed = row.subject_type === "delivery" ? undefined : valid(parsePr(row.subject_key)?.repo);
     const repo =
-      parsePr(row.subject_key)?.repo ??
-      parsePr(row.subject_url)?.repo ??
-      (typeof row.subject_url === "string" ? parseIssue(row.subject_url)?.repo : undefined);
-    if (repo !== undefined && isResolvableRepo(repo)) repos.add(`https://github.com/${repo}`);
+      keyed ??
+      valid(parsePr(row.subject_url)?.repo) ??
+      valid(typeof row.subject_url === "string" ? parseIssue(row.subject_url)?.repo : undefined);
+    if (repo !== undefined) repos.add(`https://github.com/${repo}`);
   }
   if (repos.size === 0) return {};
   return { [AGENT_TASK_NS]: { task: { repos: [...repos].sort() } } };

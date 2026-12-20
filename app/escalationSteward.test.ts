@@ -511,3 +511,19 @@ test("stewardRepoScope: distinct repos from subject keys and URLs; empty when no
   // A non-PR/issue GitHub link (an org project) never becomes a bogus repo.
   assertEquals(stewardRepoScope([{ subject_key: "run-3", subject_url: "https://github.com/orgs/example/projects/1" }]), {});
 });
+
+test("stewardRepoScope: delivery keys are run ids, never repo refs; invalid keyed repo falls back to the URL (issue #1665 review)", () => {
+  // A delivery run id that LOOKS like `owner/repo#N` must not put that repo in the envelope.
+  assertEquals(
+    stewardRepoScope([
+      { subject_type: "delivery", subject_key: "x/y#7", subject_url: "https://github.com/a/b/pull/1" },
+    ]),
+    { "io.nanobpm.agentTask": { task: { repos: ["https://github.com/a/b"] } } },
+  );
+  assertEquals(stewardRepoScope([{ subject_type: "delivery", subject_key: "x/y#7", subject_url: null }]), {});
+  // A key that parses but fails repo validation does not block a valid subject URL.
+  assertEquals(
+    stewardRepoScope([{ subject_type: "pr", subject_key: "../r#1", subject_url: "https://github.com/c/d/pull/2" }]),
+    { "io.nanobpm.agentTask": { task: { repos: ["https://github.com/c/d"] } } },
+  );
+});

@@ -200,7 +200,7 @@ test("collect worker: a closer-look gate on NON-opted-in work stays human-only (
   });
 });
 
-test("collect worker: emits the read-only gh repo scope for every claimed subject (issue #1660)", async () => {
+test("collect worker: emits the gh repo scope for every claimed subject (issue #1660)", async () => {
   await withApp(async (data, run) => {
     await seedEscalation(data, { userTaskKey: "UT-A", processKey: "PI-A", optedIn: true, subjectKey: "o/r#1" });
     await seedEscalation(data, { userTaskKey: "UT-B", processKey: "PI-B", optedIn: true, subjectKey: "o/s#2" });

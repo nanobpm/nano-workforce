@@ -111,7 +111,7 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
     eligibleCount: claimed.length,
     claimed: await Promise.all(claimed.map(async (r) => JSON.stringify(await withCloserLook(app.data, r, maxRounds)))),
     skippedOverlap: false,
-    // Issue #1660: the read-only gh scope (`io.nanobpm.agentTask.task.repos`) for the steward agent
+    // Issue #1660: the gh repo scope (`io.nanobpm.agentTask.task.repos`; not read-only — the steward files follow-up issues) for the steward agent
     // job, so the worker harness installs its gh broker instead of the sandbox refusing `gh`.
     ...stewardRepoScope(claimed),
   };
