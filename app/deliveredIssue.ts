@@ -454,3 +454,17 @@ export function settleEscalationQuestion(rows: readonly { id?: number | null; jo
   own.sort((a, b) => (a.id ?? 0) - (b.id ?? 0));
   return own.at(-1)?.question ?? null;
 }
+
+/** The flat dotted variable the agent harness reads as extra gh-broker scope (`task.repos`). */
+export const SETTLE_SCOPE_REPOS_VAR = "io.nanobpm.agentTask.task.repos";
+
+/** Issue #1511: the repos the scope classifier must read — the issue's repo plus the delivered PR's repo
+ *  (a cross-repo delivery, e.g. issue `o/r#7` delivered by `o/code#101`). Deduplicated case-insensitively. */
+export function settleScopeRepos(repo: string, prKey: string | null | undefined): string[] {
+  const out: string[] = [];
+  for (const r of [repo, (prKey ?? "").split("#")[0] ?? ""]) {
+    const t = r.trim();
+    if (t && !out.some((x) => x.toLowerCase() === t.toLowerCase())) out.push(t);
+  }
+  return out;
+}

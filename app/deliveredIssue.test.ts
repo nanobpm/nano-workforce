@@ -25,6 +25,8 @@ import {
   type MergedRunRow,
   pollDeliveredIssueSettle,
   readinessTargetNote,
+  SETTLE_SCOPE_REPOS_VAR,
+  settleScopeRepos,
   splitDeliveredPrs,
   withReadinessTargetNotes,
 } from "./deliveredIssue.ts";
@@ -365,4 +367,11 @@ test("a settle instance records its own key over its claim, so a failed install 
   assert.deepEqual([...(await issueSettleSubjects(data))], [["700", "o/r#1"]], "idempotent: a re-run never overwrites");
   await recordIssueSettleInstance(data, "o/r#1", "p1", "", "702");
   assert.deepEqual([...(await issueSettleSubjects(data))], [["700", "o/r#1"]], "no claim token: no-op");
+});
+
+test("settleScopeRepos scopes the classifier to the issue repo AND a cross-repo delivered PR (#1511)", () => {
+  assert.deepEqual(settleScopeRepos("owner/repo", "owner/code#101"), ["owner/repo", "owner/code"]);
+  assert.deepEqual(settleScopeRepos("owner/repo", "Owner/Repo#9"), ["owner/repo"]);
+  assert.deepEqual(settleScopeRepos("owner/repo", null), ["owner/repo"]);
+  assert.equal(SETTLE_SCOPE_REPOS_VAR, "io.nanobpm.agentTask.task.repos");
 });

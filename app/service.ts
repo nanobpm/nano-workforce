@@ -59,7 +59,7 @@ import { envContract, readEnv, readEnvOr } from "./contracts.ts";
 import { resolveConvergedPrThreads } from "./convergedThreads.ts";
 import { makeDefaultReadHead } from "./currentHead.ts";
 import { isUniqueConstraintFence } from "./dbFence.ts";
-import { claimIssueSettle, deliveredIssueEscalationRef, gateTargetsFromProbeTargetVar, gateTargetsFromProbeVar, ISSUE_DELIVERY_SETTLE_PROCESS_ID, ISSUE_OPEN_AFTER_DELIVERY_ELEMENT, installIssueSettle, issueOpenAfterDeliveryQuestion, issueSettleSubjects, listUnsettledMergedRuns, pollDeliveredIssueSettle, readinessTargetNote, settleEscalationQuestion, withReadinessTargetNotes } from "./deliveredIssue.ts";
+import { claimIssueSettle, deliveredIssueEscalationRef, gateTargetsFromProbeTargetVar, gateTargetsFromProbeVar, ISSUE_DELIVERY_SETTLE_PROCESS_ID, ISSUE_OPEN_AFTER_DELIVERY_ELEMENT, installIssueSettle, issueOpenAfterDeliveryQuestion, issueSettleSubjects, listUnsettledMergedRuns, pollDeliveredIssueSettle, readinessTargetNote, SETTLE_SCOPE_REPOS_VAR, settleEscalationQuestion, settleScopeRepos, withReadinessTargetNotes } from "./deliveredIssue.ts";
 import { deriveDelivery, EPIC_LIVE_STATUSES, TERMINAL_STATUSES } from "./delivery.ts";
 import { DELIVERY_GRAPH_PROCESS_ID, isDeliveryHostDelegateJobType } from "./deliveryGraphCompiler.ts";
 import { fetchFullVariableValue } from "./deliveryGraphProgress.ts";
@@ -8118,6 +8118,18 @@ export async function writeFeatureDeliveryGuarded(
   return res.changed > 0;
 }
 
+/** Wrap {@link deliveryOwnerReaders} so the plan/run lookups match their stored key case-insensitively
+ *  (GitHub owner/repo names are case-insensitive, issue #1511): the probe handle is resolved to the
+ *  stored `plan_key`/`feature_key` variant first, falling back to the handle as given. */
+export function caseInsensitiveOwnerReaders(data: DataLayer, base: DeliveryOwnerReaders): DeliveryOwnerReaders {
+  const db = data.source().db;
+  const stored = (table: "plans" | "feature_runs", col: "plan_key" | "feature_key", k: string): string => {
+    const rows = db.all<Record<string, string>>(`SELECT ${col} FROM ${table} WHERE ${col} = ? COLLATE NOCASE ORDER BY ${col} = ? DESC LIMIT 1`, [k, k]);
+    return rows[0]?.[col] ?? k;
+  };
+  return { ...base, plan: (k) => base.plan(stored("plans", "plan_key", k)), run: (k) => base.run(stored("feature_runs", "feature_key", k)) };
+}
+
 /** The ONE set of tracking-view readers {@link isLiveDeliveryOwner} consults (issues #1254, #1511). */
 function deliveryOwnerReaders(data: DataLayer): DeliveryOwnerReaders {
   return {
@@ -9423,23 +9435,26 @@ async function reconcileEscalationInboxPass(
   // tracking views (the same owner predicate the unowned-skip pass uses); an UNKNOWN liveness reads as
   // live, so a gate is never called unsatisfiable on a guess.
   const openDeliveredIssueTasks = new Map<string, string>();
-  for (const t of await userTasks(data).find({ element_id: ISSUE_OPEN_AFTER_DELIVERY_ELEMENT })) openDeliveredIssueTasks.set(t.subject_key, t.user_task_key);
-  const ownerReaders = deliveryOwnerReaders(data);
+  // GitHub owner/repo names are case-insensitive: key by the lowercased handle so a probe on
+  // `owner/repo#7` finds an escalation or run stored as `Owner/Repo#7`.
+  for (const t of await userTasks(data).find({ element_id: ISSUE_OPEN_AFTER_DELIVERY_ELEMENT })) openDeliveredIssueTasks.set(t.subject_key.toLowerCase(), t.user_task_key);
+  const ownerReaders = caseInsensitiveOwnerReaders(data, deliveryOwnerReaders(data));
   const targetNoteCache = new Map<string, string | null>();
   const withGateTargetNotes = async (base: string, handles: readonly string[]): Promise<string> => {
     const notes: (string | null)[] = [];
     for (const handle of handles) {
-      if (!targetNoteCache.has(handle)) {
-        const escKey = openDeliveredIssueTasks.get(handle);
+      const id = handle.toLowerCase();
+      if (!targetNoteCache.has(id)) {
+        const escKey = openDeliveredIssueTasks.get(id);
         let liveRun = true;
         try {
           liveRun = (await isLiveDeliveryOwner(handle, ownerReaders)) !== false;
         } catch (err) {
           console.error(`[poller] gate target ${handle}: ${err}`);
         }
-        targetNoteCache.set(handle, readinessTargetNote({ handle, liveRun, openEscalation: escKey ? deliveredIssueEscalationRef(escKey, publicBaseUrl()) : null }));
+        targetNoteCache.set(id, readinessTargetNote({ handle, liveRun, openEscalation: escKey ? deliveredIssueEscalationRef(escKey, publicBaseUrl()) : null }));
       }
-      notes.push(targetNoteCache.get(handle) ?? null);
+      notes.push(targetNoteCache.get(handle.toLowerCase()) ?? null);
     }
     return withReadinessTargetNotes(base, notes);
   };
@@ -10561,7 +10576,7 @@ async function pollOncePass(
       start: async (v) => {
         const { processInstanceKey } = await engine.createInstance({
           processDefinitionId: ISSUE_DELIVERY_SETTLE_PROCESS_ID,
-          variables: { featureKey: v.featureKey, repo: v.repo, issue: v.issue, issueNumber: v.issueNumber, prKey: v.prKey, agentSlaTimeout: v.agentSlaTimeout, runProcessKey: v.runProcessKey, settleClaim: v.settleClaim },
+          variables: { featureKey: v.featureKey, repo: v.repo, issue: v.issue, issueNumber: v.issueNumber, prKey: v.prKey, agentSlaTimeout: v.agentSlaTimeout, runProcessKey: v.runProcessKey, settleClaim: v.settleClaim, [SETTLE_SCOPE_REPOS_VAR]: settleScopeRepos(v.repo, v.prKey) },
         });
         return String(processInstanceKey);
       },
