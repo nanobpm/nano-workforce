@@ -10,7 +10,7 @@ import { memDataFor } from "../test/worldDb.ts";
 import { baseStatusFieldFor, engineBackedBindings, trackingTargetFor } from "./instanceTracking.ts";
 import { pullRequestTrackingReadModel } from "./prTrackingReadModel.ts";
 import { startFeature } from "./feature.ts";
-import { submitPr } from "./service.ts";
+import { submitPr } from "./prSubmit.ts";
 import { coalesceLockRows, implicitHolders, releaseRepoLocksForProcess } from "./repoLockStore.ts";
 import {
   isLockFenced,
@@ -653,7 +653,7 @@ test("a reopen fenced (and even finished) while the pass awaits liveness blocks 
 });
 
 test("startMerge cancels the new merge instance when the lock rebind handoff fails", async () => {
-  const { startMerge } = await import("./service.ts");
+  const { startMerge } = await import("./prSubmit.ts");
   const { data, db } = fresh();
   seedPr(db, "o/r#81", "converged", "p1");
   seedLock(db, "o/r", "p1", "exclusive", "held", "1");
@@ -995,7 +995,7 @@ test("PR #1331 review: a successor rebind onto a target-only live hold moves its
 // ONE transaction under the repo mutex, so a reconciliation pass run between the two writes can never
 // observe the successor-bound hold paired with the old (terminated) owner.
 test("startMerge: a reconcile pass between the rebind and the owner update sees neither half", async () => {
-  const { startMerge } = await import("./service.ts");
+  const { startMerge } = await import("./prSubmit.ts");
   const { data, db } = fresh();
   const outside = AsyncLocalStorage.snapshot();
   seedPr(db, "o/r#82", "merging", "p1");

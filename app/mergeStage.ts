@@ -1,0 +1,1459 @@
+// nano-workforce — The merge stage of the poller (pollMerges, merge-lane decisions, queue eviction).
+//
+// Extracted from app/service.ts (issue #1473): one canonical home per poller pass/area, so
+// unrelated changes no longer overlap on a single file. `app/service.ts` keeps only `pollOnce`.
+
+import type { DataLayer, EngineClient } from "@nanobpm/urban";
+import { maybeUpdateBehindBranch } from "./behindBaseRemedy.ts";
+import { TERMINAL_STATUSES } from "./delivery.ts";
+import { type EngineRest, engineHeaderSource } from "./engineAuth.ts";
+import { messageSubscriptionOpen } from "./gatePasses.ts";
+import { cancelPendingAutoMerge, classifyMergeability, classifyPrLiveness, dequeuePr, enqueueViaComment, ensureFreshHeadRun, type FreshHeadRunResult, fetchDraftHold, fetchDraftTransitionCount, fetchMergeGroupFailures, fetchPrFiles, fetchPrMeta, fetchPrState, fetchTrialMergeAlone, markPullRequestReady, nativeMergeArmed, type PrState } from "./github.ts";
+import { listIssueComments } from "./issuePrLink.ts";
+import { DEQUEUED_OUTCOME, hasOutstandingQueueEntry, outstandingQueueEntry, queueObservationGeneration, recordDequeued } from "./mergeAudit.ts";
+import { mergeLanes, readExclusions } from "./mergeExclusion.ts";
+import { pendingSkewRoute, recordMergeGroupEviction, routedRow, skewRouteOverride } from "./mergeGroupSkew.ts";
+import { draftPromotionReady, type FreshHeadRunAction, freshHeadRunAction, headRunPresenceCount, loadMergeProtocol, loadMergeProtocolChecked, type MergeProtocol, withGithubRequiredChecks } from "./mergeProtocol.ts";
+import { type PrLaneDecision, planPrLane, taskDependencyDepths } from "./mergeTrain.ts";
+import { firstPendingDependency, newOverlapPassCache, reconcileOverlapLeaders, reconcileStrandedDepsWaiters, reevaluateOverlapOrdering, withDependencyLock } from "./overlapOrdering.ts";
+import { planTaskDeps, planTasks } from "./plan.ts";
+import { nativeArmProbeFor } from "./prProjection.ts";
+import { type PullRequest, prs, prsTracking, submitPr } from "./prSubmit.ts";
+import { retryPendingRetirements, terminatePrLoop } from "./prTermination.ts";
+import { evictFromLandingQueue } from "./queueEviction.ts";
+import { parkPrRunSharedHold, reacquireParkedPrRunLock } from "./repoLockStore.ts";
+import { ensureHeadReviewRequested } from "./reviewStage.ts";
+import { now, PERSISTED_MAX_ROUNDS } from "./serviceConfig.ts";
+
+
+/** Flip a PR into the transient `merging` status and publish the correlating message, reverting
+ * to `prevStatus` if the publish fails. `merging` is deliberately a status no poll branch scans
+ * (so a slow pass can't double-signal), which means a publish failure *after* the flip would
+ * otherwise wedge the PR there forever — the next pass would never pick it back up. Reverting on
+ * failure keeps the PR on a pollable status so the next pass retries. Single source of truth for
+ * the flip-then-publish handoff shared by all merge-stage waits below. */
+export async function flipToMergingThenPublish(
+  data: DataLayer,
+  engine: EngineClient,
+  prKey: string,
+  prevStatus: string,
+  message: Parameters<EngineClient["publishMessage"]>[0],
+): Promise<boolean> {
+  // Compare-and-set (#935 review): the flip only wins if the row is STILL on the status this pass
+  // read. A pass that read `queued`, then stalled on GitHub while the process's own timeout path
+  // completed `mark-merged`, must not clobber the terminal `merged` with `merging` (no pass scans
+  // `merging`, and the completed loop has no worker left to restore it) nor publish a message whose
+  // subscription is gone. A lost race skips the publish entirely.
+  const db = data.open();
+  const flipped = await db.exec(
+    "UPDATE pull_requests SET status = ?, updated_at = ? WHERE pr_key = ? AND status = ?",
+    ["merging", now(), prKey, prevStatus],
+  );
+  if (flipped.changed === 0) {
+    console.log(`[poller] ${prKey} left ${prevStatus} concurrently — skipping ${message.name}`);
+    return false;
+  }
+  try {
+    await engine.publishMessage(message);
+  } catch (err) {
+    try {
+      // Conditional revert too: only undo OUR `merging`, never a status another actor wrote since.
+      await db.exec("UPDATE pull_requests SET status = ?, updated_at = ? WHERE pr_key = ? AND status = ?", [
+        prevStatus,
+        now(),
+        prKey,
+        "merging",
+      ]);
+    } catch (revertErr) {
+      console.error(`[poller] revert ${prKey} -> ${prevStatus} failed: ${revertErr}`);
+    }
+    throw err;
+  }
+  return true;
+}
+
+/** `rejoining` (issue #1246) yields the PROSPECTIVE lane order: a member mid-(re)enrollment is
+ * counted live even while its row still derives `abandoned`, so cycle checks and pair suppression
+ * see the order that will hold once its atomic reopen lands — not the current one. */
+export async function mergeLaneDecisionForPr(
+  data: DataLayer,
+  prKey: string,
+  rejoining: (prKey: string) => boolean = () => false,
+): Promise<PrLaneDecision | null> {
+  const taskRows = await planTasks(data).find({ pr_key: prKey });
+  const task = taskRows[0];
+  if (!task) return null;
+  const planKey = task.plan_key;
+  const allTasks = await planTasks(data).find({ plan_key: planKey });
+  const taskToPr = new Map<string, string>();
+  const laneTasks: string[] = [];
+  for (const t of allTasks) {
+    laneTasks.push(t.task_id);
+    if (t.pr_key) taskToPr.set(t.task_id, t.pr_key);
+  }
+  const edges = await readExclusions(data, planKey);
+  if (edges.length === 0) return null;
+  const lanes = mergeLanes(edges, laneTasks);
+  const lanePrKeys = new Set([...taskToPr.values()]);
+  const completedPrKeys = new Set<string>();
+  for (const lanePrKey of lanePrKeys) {
+    const lanePr = await prsTracking(data).get(lanePrKey);
+    // ADR-0065: a lane member is complete when it MERGED (worker-owned terminal, base `status`) OR was
+    // cancelled/terminated (derive-only terminal → `derived_status === "abandoned"`; the base row is
+    // still frozen at its transient). Reading only base `status` here missed a cancelled member and
+    // stalled/misrouted the lane.
+    // #959: an audit-only landing (merge recorded, `pr.mark-merged` never ran) derives `merged` while
+    // the base row is still `merging` — it is just as complete as a base `merged` row.
+    if (
+      lanePr &&
+      !(lanePr.status !== "merged" && lanePr.derived_status !== "merged" && rejoining(lanePr.pr_key)) &&
+      (lanePr.status === "merged" || lanePr.derived_status === "merged" || lanePr.derived_status === "abandoned")
+    ) {
+      completedPrKeys.add(lanePr.pr_key);
+    }
+  }
+  const depths = taskDependencyDepths(await planTaskDeps(data).find({ plan_key: planKey }));
+  return planPrLane(lanes, taskToPr, completedPrKeys, prKey, depths);
+}
+
+async function mirrorTaskStatusForPr(data: DataLayer, prKey: string, status: "opened" | "waiting-for-lane") {
+  const ts = now();
+  for (const t of await planTasks(data).find({ pr_key: prKey })) {
+    await planTasks(data).update(t.id, { status, updated_at: ts });
+  }
+}
+
+/** The escape message a merge-stage durable wait must publish when its PR has gone terminal
+ * (merged/closed) OUT-OF-BAND — i.e. someone landed or closed it on GitHub while the process was
+ * parked, so the wait's own declared trigger (deps clearing, a mergeable verdict, a lane release, a
+ * queue landing) may never fire. Each wait subscribes to a DIFFERENT message, so the escape MUST be
+ * the one its parked catch actually correlates to (publishing any other name is dropped by the
+ * engine and re-wedges the PR in the transient `merging` status). All roads lead to the same proven
+ * terminal path — `attempt-merge`'s idempotent already-merged / closed short-circuits (#368):
+ *   • waiting_deps  → parked at `wait-deps`, subscribes ONLY `deps-cleared`. Deps are moot once the
+ *     PR itself landed, so clear them regardless of liveness; `deps-cleared` → `arm-merge` →
+ *     `wait-mergeable`, where block 2 (below) reads the terminal state and drives merged→mark-merged
+ *     / closed→abandon. This is the gap the incident hit — `wait-deps` had NO self-merged escape.
+ *   • waiting_merge / waiting_lane → both parked at `wait-mergeable` (waiting_lane is an app-internal
+ *     hold that leaves the process on `wait-mergeable`), which subscribes `merge-ready`. Route a
+ *     `ready` verdict through `gw-mergeable → attempt-merge`, whose short-circuits complete/abandon.
+ *   • queued → parked at `wait-landed`, subscribes `merge-landed` (→ mark-merged) and `merge-evicted`
+ *     (→ arm-merge). A merged queue PR lands (`merge-landed`); a closed-unmerged one can NEVER land,
+ *     so publishing `merge-landed` would falsely mark it merged — re-arm via `merge-evicted` instead
+ *     and let block 2 abandon it on the next pass. */
+function outOfBandEscapeMessage(
+  status: string,
+  liveness: "merged" | "closed",
+  prKey: string,
+): Parameters<EngineClient["publishMessage"]>[0] {
+  switch (status) {
+    case "waiting_deps":
+      return { name: "deps-cleared", correlationKey: prKey, variables: {} };
+    case "waiting_merge":
+    case "waiting_lane":
+      return {
+        name: "merge-ready",
+        correlationKey: prKey,
+        variables: { mergeState: "ready", failingChecks: 0, failingChecksList: "" },
+      };
+    case "queued":
+      return liveness === "merged"
+        ? { name: "merge-landed", correlationKey: prKey, variables: {} }
+        : { name: "merge-evicted", correlationKey: prKey, variables: {} };
+    default:
+      // Unreachable: only the four merge-stage durable waits call this. Fail loud rather than
+      // mis-route a message the parked catch can't correlate (which would silently re-wedge the PR).
+      throw new Error(`outOfBandEscapeMessage: unexpected merge-stage status ${JSON.stringify(status)}`);
+  }
+}
+
+/** ONE shared out-of-band terminal pre-check for EVERY merge-stage durable wait (#368). A PR parked
+ * at any durable GitHub wait can be merged or closed out-of-band; without a per-branch check on the
+ * PR's OWN state, a wait that keys only off its declared trigger (e.g. `waiting_deps`' declared
+ * deps) strands its instance forever — ACTIVE, no incident, no timer boundary. `waiting_merge`
+ * already guarded this; centralising the check here closes the whole class so no merge stage can
+ * silently wedge on an out-of-band terminal transition.
+ *
+ * Reads the PR's live state (reusing an already-fetched `st` when the caller has one, e.g. block 2)
+ * and, if terminal, publishes the escape message its parked catch subscribes to via
+ * {@link flipToMergingThenPublish} — flipping to the transient `merging` so a slow pass can't
+ * double-signal, reverting on a failed publish. Returns `true` when it advanced the PR (the caller
+ * must `continue`), `false` when the PR is still live / unreadable and the caller should run its
+ * normal per-status logic. Conservative: an unreadable (`null`) or ambiguous (`unknown`/open) state
+ * never resolves terminal, so a false negative only costs a retry while dropping a live PR is
+ * impossible. */
+async function advanceIfTerminalOutOfBand(
+  data: DataLayer,
+  engine: EngineClient,
+  pr: { repo: string; number: number | string; pr_key: string; status: string },
+  token: string,
+  st?: PrState | null,
+): Promise<boolean> {
+  const state = st !== undefined ? st : await fetchPrState(pr.repo, pr.number, token);
+  const liveness = classifyPrLiveness(state);
+  if (liveness !== "merged" && liveness !== "closed") return false;
+  const fromStatus = pr.status; // capture before flip: flipToMergingThenPublish mutates it to `merging`
+  await flipToMergingThenPublish(
+    data,
+    engine,
+    pr.pr_key,
+    fromStatus,
+    outOfBandEscapeMessage(fromStatus, liveness, pr.pr_key),
+  );
+  console.log(`[poller] out-of-band ${liveness} (${fromStatus}) -> ${pr.pr_key}`);
+  return true;
+}
+
+/** Reads a PR's human draft hold: `true` held, `false` not held, `null` unreadable (callers fail closed). */
+export type DraftHoldReader = (repo: string, number: number) => Promise<boolean | null>;
+
+/** The ONE draft-promotion decision of the merge poller's `"draft"` arm (issue #1140, PR #1314 review).
+ * The hold is consulted FIRST and fails closed (`null` = held), so no path reaches `markReady` for a
+ * PR a person converted back to draft. Returns `"held"` (publish nothing; the human's ready-for-review
+ * releases it), `"promoted"` (re-poll), or `"unpromoted"` (not validated, or the mark-ready was refused).
+ * Deps are injectable for tests. */
+export async function promoteDraftUnlessHeld(
+  repo: string,
+  number: number,
+  st: PrState,
+  protocol: MergeProtocol | undefined,
+  deps: {
+    readDraftHold: DraftHoldReader;
+    markReady: (repo: string, number: number) => Promise<boolean>;
+    /** PR #1480 review: an app-owned, same-head pending draft toggle is reconciled BEFORE the hold
+     * guard — the app's own ConvertToDraftEvent must never read as a human hold that strands the PR in
+     * draft. Returns `true` when the restore was applied. Absent/`false` → the normal hold-aware path. */
+    reconcilePendingToggle?: () => Promise<boolean>;
+  },
+): Promise<"held" | "promoted" | "unpromoted"> {
+  if (deps.reconcilePendingToggle && (await deps.reconcilePendingToggle())) return "promoted";
+  if ((await deps.readDraftHold(repo, number)) !== false) return "held";
+  if (!draftPromotionReady(st, protocol)) return "unpromoted";
+  return (await deps.markReady(repo, number).catch(() => false)) ? "promoted" : "unpromoted";
+}
+
+/** Frugal-CI fresh-head-run self-heal, shared by the `"waiting"` and `"draft"` merge verdicts
+ * (issue #454). Both verdicts feed the same {@link freshHeadRunAction} decision — when the repo's
+ * merge protocol wants a fresh head run and this head has not been nudged yet, produce one
+ * (mark-ready / reopen) and record the head so we fire at most once per landing attempt. Returns
+ * `true` only when the self-heal was **actually applied** (the caller should re-poll); returns
+ * `false` when no self-heal applies **or** the action was selected but failed (`ok === false`, e.g.
+ * missing permission / repo policy) — so a caller that gates escalation on this (the `"draft"`
+ * branch) falls through to the actionable escalation instead of `continue`-looping forever on a
+ * self-heal that can never succeed. One implementation so the two verdicts can never drift (attempt
+ * de-dupe, persistence, logging). `ensure` is injectable for tests; production uses the real
+ * {@link ensureFreshHeadRun}. */
+/** Prefix of the `fresh_head_run_head` value recording an app-owned draft toggle INTENT for a head,
+ * persisted BEFORE converting (PR #1480 review). It proves nothing about who converted the PR. */
+export const TOGGLE_PENDING_PREFIX = "toggle-pending:";
+/** Prefix recording that the app's convert-to-draft for a head actually HAPPENED (persisted right after
+ * the convert succeeds, before the mark-ready). Only this phase may bypass the human-hold read. */
+export const TOGGLE_CONVERTED_PREFIX = "toggle-converted:";
+
+/** Reads a PR's total draft-state transition count, `null` when unreadable (PR #1480 review). */
+export type DraftTransitionCounter = (repo: string, number: number) => Promise<number | null>;
+
+/** The persisted restore marker: `toggle-pending:<head>@<before>` (intent) or
+ * `toggle-converted:<head>@<before>` (the app's convert is confirmed). */
+export function togglePendingMarker(head: string, transitionsBefore: number, converted = false): string {
+  return `${converted ? TOGGLE_CONVERTED_PREFIX : TOGGLE_PENDING_PREFIX}${head}@${transitionsBefore}`;
+}
+
+/** Pure: parse a restore marker. A marker without a valid snapshot (`before: null`) can never prove the
+ * current draft is the app's own convert, so its restore fails CLOSED into the hold-aware path. */
+export function parseTogglePending(value: string | null | undefined): { head: string; before: number | null; converted: boolean } | null {
+  const converted = value?.startsWith(TOGGLE_CONVERTED_PREFIX) === true;
+  if (!converted && !value?.startsWith(TOGGLE_PENDING_PREFIX)) return null;
+  const rest = (value ?? "").slice((converted ? TOGGLE_CONVERTED_PREFIX : TOGGLE_PENDING_PREFIX).length);
+  const at = rest.lastIndexOf("@");
+  if (at < 0) return { head: rest, before: null, converted };
+  const n = Number(rest.slice(at + 1));
+  return { head: rest.slice(0, at), before: rest.slice(at + 1) !== "" && Number.isInteger(n) && n >= 0 ? n : null, converted };
+}
+
+/**
+ * The `waiting` verdict's two remedies, in their load-bearing order (issue #1478): the CI self-heal
+ * runs FIRST and the head-current review ask is isolated, so a failing review request can never
+ * starve the head run the required checks are waiting on (nor vice versa).
+ */
+export async function runWaitingRemedies(
+  prKey: string,
+  deps: { nudgeCi: (() => Promise<unknown>) | null; askReview: () => Promise<string> },
+): Promise<void> {
+  if (deps.nudgeCi) {
+    try {
+      await deps.nudgeCi();
+    } catch (err) {
+      console.warn(`[poller] fresh-head-run self-heal failed -> ${prKey}: ${err}`);
+    }
+  }
+  try {
+    const asked = await deps.askReview();
+    if (asked !== "none" && asked !== "skipped") {
+      console.log(`[poller] no head-current review while waiting -> review ${asked} -> ${prKey}`);
+    }
+  } catch (err) {
+    console.warn(`[poller] head-current review ask failed -> ${prKey}: ${err}`);
+  }
+}
+
+export async function maybeEnsureFreshHeadRun(
+  data: DataLayer,
+  repo: string,
+  number: number,
+  prKey: string,
+  protocol: MergeProtocol,
+  verdict: "ready" | "waiting" | "conflict" | "blocked" | "draft",
+  st: PrState,
+  pr: PullRequest,
+  ensure: typeof ensureFreshHeadRun = ensureFreshHeadRun,
+  readDraftHold: DraftHoldReader = (r, n) => fetchDraftHold(r, n, process.env.GITHUB_TOKEN ?? ""),
+  readTransitionCount: DraftTransitionCounter = (r, n) => fetchDraftTransitionCount(r, n, process.env.GITHUB_TOKEN ?? ""),
+): Promise<boolean> {
+  // APP-OWNED RESTORE INTENT (PR #1480 review): a draft toggle persists `toggle-pending:<head>` BEFORE
+  // converting, so a convert whose mark-ready failed is reconciled on a later pass / after a restart —
+  // and our own ConvertToDraftEvent is never misread as a human hold that wedges the PR in draft.
+  let lastAction = pr.fresh_head_run_head;
+  const pending = parseTogglePending(lastAction);
+  if (pending) {
+    const pendingHead = pending.head;
+    if (!st.isDraft) {
+      if (!pending.converted) {
+        // Intent only: the poller may have stopped BEFORE converting, so the nudge may never have
+        // happened. Settle only on proof the toggle ran (transitions moved); an untouched count means
+        // the toggle never happened → drop the intent and retry the nudge below; unreadable → retry later.
+        const count = pending.before === null ? null : await readTransitionCount(repo, number).catch(() => null);
+        if (count === null) return false;
+        if (count === pending.before) {
+          await prs(data).update(prKey, { fresh_head_run_head: null, updated_at: now() });
+          lastAction = null;
+        } else {
+          await prs(data).update(prKey, { fresh_head_run_head: pendingHead, updated_at: now() });
+          return false;
+        }
+      } else {
+        // The app's convert happened and the PR is ready again (by us or a human): the nudge fired.
+        await prs(data).update(prKey, { fresh_head_run_head: pendingHead, updated_at: now() });
+        return false;
+      }
+    } else {
+      // Bind the bypass to the app's OWN, CONFIRMED convert: the marker must record that our convert
+      // happened AND the timeline must hold exactly one more transition than before it. An intent-only
+      // marker (interrupted before/around the convert — a person may have made this draft), a later
+      // human convert, or an unreadable count → the hold-aware path, never override it.
+      const ownConvert =
+        pending.converted &&
+        pending.before !== null &&
+        pendingHead === st.headRefOid &&
+        (await readTransitionCount(repo, number).catch(() => null)) === pending.before + 1;
+      if (ownConvert) {
+        const restored = (await ensure(repo, number, "ready").catch(() => false)) === true;
+        if (restored) await prs(data).update(prKey, { fresh_head_run_head: pendingHead, updated_at: now() });
+        console.log(`[poller] ${verdict} -> pending draft toggle restore ${restored ? "applied" : "failed"} -> ${prKey}`);
+        return restored;
+      }
+    }
+  }
+  const action = freshHeadRunAction(protocol, verdict, headRunPresenceCount(protocol, st), st.isDraft, {
+    headRefOid: st.headRefOid,
+    lastActionHeadRefOid: lastAction,
+  });
+  if (!action) return false;
+  // HUMAN DRAFT HOLD (issue #1140, PR #1314 review): a `"ready"` self-heal UN-DRAFTS the PR, so it is a
+  // promotion like any other and must honour the hold on EVERY caller, not only the ones that checked
+  // first. Fails closed: an unreadable timeline (`null`) counts as held.
+  if (action === "ready" && st.isDraft && (await readDraftHold(repo, number)) !== false) {
+    console.log(`[poller] ${verdict} -> fresh head run (ready) refused: draft is on a human hold -> ${prKey}`);
+    return false;
+  }
+  let toggleUnprovable = false;
+  let onConverted: (() => Promise<void>) | undefined;
+  let verifyConverted: (() => Promise<boolean | null>) | undefined;
+  if (action === "toggle" && st.headRefOid) {
+    // Snapshot the transition count BEFORE converting; unreadable → don't toggle (the restore could not
+    // be proven app-owned later), fall back below like a refused toggle.
+    const before = await readTransitionCount(repo, number).catch(() => null);
+    if (before === null) {
+      toggleUnprovable = true;
+      console.log(`[poller] ${verdict} -> fresh head run (toggle) skipped: draft transitions unreadable -> ${prKey}`);
+    } else {
+      const head = st.headRefOid;
+      await prs(data).update(prKey, { fresh_head_run_head: togglePendingMarker(head, before), updated_at: now() });
+      onConverted = async () => {
+        await prs(data).update(prKey, { fresh_head_run_head: togglePendingMarker(head, before, true), updated_at: now() });
+      };
+      // The convert is ours only if it added exactly one transition to the pre-convert snapshot.
+      // Unreadable → `null` (unknown, not disproven) so the convert evidence is still persisted.
+      verifyConverted = async () => {
+        const count = await readTransitionCount(repo, number).catch(() => null);
+        return count === null ? null : count === before + 1;
+      };
+    }
+  }
+  const first = toggleUnprovable ? false : await ensure(repo, number, action, onConverted, verifyConverted).catch((): FreshHeadRunResult => false);
+  if (first === "held") {
+    // The PR was already draft (or the convert could not be proven ours): a person may be holding it.
+    // Never un-draft or reopen it. Closer-look fix: "held" also covers an unreadable/ambiguous gh failure
+    // where the draft state is UNKNOWN (possibly the app's own convert), so KEEP the toggle-pending marker:
+    // its fail-closed restore (intent-only → hold-aware path) is the recovery intent; never record success.
+    console.log(`[poller] ${verdict} -> fresh head run (toggle) left a draft alone: not provably the app's own convert -> ${prKey}`);
+    return false;
+  }
+  if (first === "stranded") {
+    console.log(`[poller] ${verdict} -> fresh head run (toggle) stranded the PR in draft; restore pending -> ${prKey}`);
+    return false;
+  }
+  let ok = first;
+  let applied: FreshHeadRunAction = action;
+  // Issue #1478: a refused draft toggle falls back to close+reopen where the protocol allows it.
+  if (!ok && action === "toggle" && protocol.freshHeadRun === "ready-or-reopen") {
+    applied = "reopen";
+    ok = (await ensure(repo, number, "reopen").catch(() => false)) === true;
+  }
+  if (st.headRefOid && (ok || action === "toggle")) {
+    // Success records the head; a refused toggle (nothing converted) clears the pending intent.
+    await prs(data).update(prKey, { fresh_head_run_head: ok ? st.headRefOid : (lastAction ?? null), updated_at: now() });
+  }
+  console.log(`[poller] ${verdict} -> fresh head run (${applied}) ${ok ? "requested" : "skipped"} -> ${prKey}`);
+  return ok;
+}
+
+/** How long a TERMINAL (`converged`/`abandoned`) held row stays eligible for the held-queue withdrawal
+ * pass after its last update. Live rows are always eligible. */
+export const HELD_WITHDRAWAL_TERMINAL_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+
+/** The held (`merge_requested = 0`) rows whose landing-queue entry may still be outstanding (issue #1140,
+ * PR #1314 review). Bounded so the per-pass cost tracks the LIVE workload, not the ever-growing history
+ * of review-only loops: (1) one SQL read selects held, unmerged rows that ever recorded a queue attempt
+ * (`EXISTS` on the indexed `merges.pr_key`) and are either non-terminal or updated within
+ * {@link HELD_WITHDRAWAL_TERMINAL_WINDOW_MS}; (2) ONE batched ledger read for those keys (no N+1); (3)
+ * only rows with an {@link outstandingQueueEntry} are returned. Exported for tests. */
+export async function heldQueueWithdrawalCandidates(data: DataLayer, nowMs: number = Date.now()): Promise<PullRequest[]> {
+  const cutoff = new Date(nowMs - HELD_WITHDRAWAL_TERMINAL_WINDOW_MS).toISOString();
+  const db = data.open();
+  const rows = await db.query<PullRequest>(
+    `SELECT p.* FROM "pull_requests" p WHERE p."merge_requested" = 0 AND p."status" <> 'merged'
+       AND (p."status" NOT IN ('converged', 'abandoned') OR p."updated_at" >= ?)
+       AND EXISTS (SELECT 1 FROM "merges" m WHERE m."pr_key" = p."pr_key" AND m."outcome" IN ('queued', 'enqueue-posted'))
+     ORDER BY p."pr_key"`,
+    [cutoff],
+  );
+  if (rows.length === 0) return [];
+  const keys = rows.map((r) => r.pr_key);
+  const ledger = await db.query<{ id: number; pr_key: string; outcome: string; at: string; detail: string | null }>(
+    `SELECT "id", "pr_key", "outcome", "at", "detail" FROM "merges" WHERE "pr_key" IN (${keys.map(() => "?").join(", ")})`,
+    keys,
+  );
+  const byKey = new Map<string, typeof ledger>();
+  for (const m of ledger) {
+    const list = byKey.get(m.pr_key) ?? [];
+    list.push(m);
+    byKey.set(m.pr_key, list);
+  }
+  // Expired reservations are NOT reclaimed here (issue #1140): this is a superset pre-filter; the
+  // locked per-PR {@link hasOutstandingQueueEntry} asks GitHub before reclaiming one.
+  return rows.filter((r) => outstandingQueueEntry(byKey.get(r.pr_key) ?? [], nowMs, { reclaimExpired: false }) !== null);
+}
+
+/** Merge-stage poll pass (SPEC §11). Four durable waits, each keyed off the PR's `status`, are
+ * advanced by correlating a message — mirroring the review-ready pattern so the process owns
+ * the wait and this glue only signals when a GitHub condition is met:
+ *   • waiting_deps  → every declared dependency has merged        → `deps-cleared`
+ *   • waiting_merge → GitHub settled the PR as mergeable/blocked  → `merge-ready` {mergeState}
+ *   • waiting_lane  → predecessor in same exclusion lane merged    → re-arm `waiting_merge`
+ *   • queued        → the queued PR landed → `merge-landed`; or it conflicts (DIRTY) → `merge-evicted`
+ * On publish we flip status to the transient `merging` (which no branch scans) so a slow pass
+ * can't double-signal, exactly as `pollReviews` flips to `converging`; `flipToMergingThenPublish`
+ * reverts the flip if the publish fails so a failed handoff can't wedge the PR.
+ *
+ * EVERY branch first runs {@link advanceIfTerminalOutOfBand} — one shared "is this PR already
+ * terminal (merged/closed) out-of-band?" pre-check — so no merge stage can silently strand when a PR
+ * is landed/closed outside the loop (the `waiting_deps` self-merged wedge, #368). */
+/** Durably hand a `waiting_merge` PR back into the canonical convergence loop (issue #921, PR #922
+ * review): flip the row to `waiting_review` FIRST (so a review landing in the start window is still
+ * collected by `pollReviews` — it scans on `waiting_review`, not on instance liveness), RETIRE the
+ * live merge instance (while the row's `process_key` names a non-terminal merge instance, `submitPr`'s
+ * idempotency gate classifies the PR `alreadyRunning` and starts NOTHING — the cancel flips the derived
+ * tracking status terminal so the gate falls through), then `submitPr` re-opens the PR into a fresh
+ * convergence instance (round 1). The review-round agent's backlog IS the open threads: it fixes or
+ * pushes back, replies, and resolves them; on `converged` the converge-gate re-verifies zero
+ * unresolved threads and `pr.finalize` re-enters the merge stage — merging resumes automatically.
+ *
+ * The escalation-steward opt-in is carried through the resubmission (PR #922 review): `submitPr`
+ * defaults `autoResolveEscalations` to false and overwrites the row's flag on reopen, so an opted-in PR
+ * would silently lose automated escalation resolution merely because late review threads appeared.
+ *
+ * RETRYABLE on failure, with creation and retirement recovered SEPARATELY (PR #944 review): if no
+ * successor is created, the row is restored to `waiting_merge` naming the still-LIVE merge owner, so
+ * the next pass simply retries. Once a successor is published the row is never demoted; retiring the
+ * captured merge key is retried by {@link retireHandedOffMergeLoop}. Exported for tests. */
+export async function handoffWaitingMergeToConvergence(
+  data: DataLayer,
+  engine: EngineClient,
+  pr: PullRequest,
+  logContext: string,
+) {
+  const prKey = pr.pr_key;
+  const mergeKey = pr.process_key != null ? String(pr.process_key) : null;
+  try {
+    // `waiting_since` stamps the review-wait start (the review freshness itself is `last_review_id` +
+    // the stale-head guard, issue #920 — an unconsumed review on the CURRENT head is a valid verdict).
+    // FENCE the staging write on the captured owner (PR #944 review): if a cancel/resubmit replaced the
+    // owner while this pass awaited GitHub, the replacement owns the row (possibly parked on a stage such
+    // as `waiting_deps`) — re-staging it to `waiting_review` would strand it outside its stage's scan.
+    // The STAGE side of the fence is an allowlist (PR #944 round-6 review), not "unchanged since this
+    // pass read the row": a restart mid-handoff can strand the row at a handoff-transient stage
+    // (`waiting_review`, or keyless at `converging` after a phantom null-key publish) outside the
+    // `waiting_merge` recovery scan, and an unchanged-stage fence would skip it forever. The fence
+    // admits (a) the LIVE merge stages the merge poller scans (`waiting_merge`, `waiting_lane`) and
+    // (b) a KEYLESS row at a handoff-transient stage — there is no live owner to protect, and the
+    // rollback below restores the live merge stage so the next pass re-drives the handoff. A
+    // successor-owned row (`converging` naming the fresh convergence instance) still fails the OWNER
+    // check and is never demoted; a predecessor-owned `waiting_review` row is mid-handoff and is left
+    // for `retryPendingRetirements`, not re-staged.
+    const fresh = await prs(data).get(prKey);
+    const freshOwner = fresh?.process_key != null ? String(fresh.process_key) : null;
+    const HANDOFFABLE_STAGES = new Set(["waiting_merge", "waiting_lane"]);
+    const HANDOFF_TRANSIENT_STAGES = new Set(["waiting_review", "converging"]);
+    const stageOk =
+      HANDOFFABLE_STAGES.has(String(fresh?.status)) ||
+      (freshOwner == null && HANDOFF_TRANSIENT_STAGES.has(String(fresh?.status)));
+    if (!fresh || freshOwner !== mergeKey || !stageOk) {
+      console.log(`[poller] ${logContext} handoff ${prKey}: owner/stage changed (${freshOwner}/${fresh?.status}); skipping`);
+      return;
+    }
+    // ONE pending predecessor retirement at a time (PR #944 review): while an earlier predecessor's
+    // retirement is unconfirmed, never start another handoff — a second key would overwrite the first
+    // and leave that live loop untracked. `retryPendingRetirements` clears it first. A KEYLESS owner
+    // row is exempt (PR #944 round-6 review): there is no live owner to protect — the pending key names
+    // the predecessor the ORIGINAL handoff stranded, and this recovery handoff re-stages against THAT
+    // SAME key, so nothing is overwritten.
+    const pendingKey = fresh.retire_pending_key != null ? String(fresh.retire_pending_key) : "";
+    if (pendingKey !== "" && mergeKey != null && pendingKey !== mergeKey) {
+      console.log(`[poller] ${logContext} handoff ${prKey}: predecessor ${pendingKey} retirement pending; deferring`);
+      return;
+    }
+    const handoffTs = now();
+    // Persist the retirement INTENT in the same write that stages the handoff (PR #944 review), so a
+    // restart after successor publication can never lose the predecessor's key. The retry pass only
+    // acts once the row's owner is no longer this key (i.e. the successor is published); a rollback
+    // clears it.
+    await prs(data).update(prKey, {
+      status: "waiting_review",
+      waiting_since: handoffTs,
+      updated_at: handoffTs,
+      ...(mergeKey != null ? { retire_pending_key: mergeKey } : {}),
+    });
+    // SUCCESSOR FIRST, then retire (issue #943). The old order — cancel the merge instance, THEN
+    // `submitPr` — orphaned nanobpm/nano-bpm#1452: the derived tracking status folds the cancel in
+    // asynchronously, so `submitPr` still read the row's `process_key` as a LIVE owner, returned
+    // `alreadyRunning`, and started NOTHING — the merge loop was gone, no convergence loop took over,
+    // no human was told. Now the live merge instance hands back as the exact owner (`handoffFrom`, the
+    // #939 channel), so the successor exists before the predecessor is retired.
+    const res = await submitPr(
+      data,
+      engine,
+      { repo: pr.repo, number: pr.number, url: pr.url, prKey },
+      [],
+      // The run's persisted round budget (issue #1088), resolved under the submit lock.
+      PERSISTED_MAX_ROUNDS,
+      false,
+      null,
+      false,
+      pr.auto_resolve_escalations === 1,
+      undefined,
+      mergeKey,
+      // Operator steering (issue #956 review): re-supply the run's durable instruction text so the
+      // merge→convergence handoff never starts an unsteered replacement loop.
+      null,
+      typeof pr.custom_instructions_text === "string" ? pr.custom_instructions_text : null,
+    );
+    const successor = "processKey" in res ? res.processKey : null;
+    if (successor == null) {
+      // Deduped against a REPLACEMENT owner (a cancel/resubmit landed while this pass awaited GitHub):
+      // the live replacement owns the row now — never overwrite its key with the stale merge key.
+      const current = await prs(data).get(prKey);
+      if (current?.process_key != null && String(current.process_key) !== mergeKey) {
+        console.log(`[poller] ${logContext} handoff ${prKey}: replaced by ${current.process_key}; leaving it as owner`);
+        return;
+      }
+      // No successor was started — never retire the merge loop into nothing.
+      throw new Error("convergence hand-off started no successor instance");
+    }
+    // The successor is PUBLISHED: from here on the row is convergence-owned and must never be demoted
+    // back to `waiting_merge` (PR #944 review) — a retirement failure is recovered separately, against
+    // the CAPTURED merge key, without touching the successor's row.
+    if (mergeKey != null) await retireHandedOffMergeLoop(data, engine, prKey, mergeKey, successor, logContext);
+    console.log(`[poller] ${logContext} -> handed back into convergence (${successor}) -> ${prKey}`);
+  } catch (err) {
+    // CREATION failed (submitPr threw or started nothing): roll back to the prior owner. The merge
+    // instance was NOT retired, so it stays LIVE and keeps owning the PR — restore BOTH the stage and
+    // its `process_key` (a null-successor reopen may already have overwritten the key with NULL), so
+    // the next pass re-attempts the handoff against the right instance. A row that had no owner key
+    // (an earlier unfinished handoff) stays keyless: the NULL key is the durable "unfinished handoff"
+    // marker the dead-owner guard in `pollMerges` keys on. Best-effort: a failed restore is only logged.
+    console.error(`[poller] ${logContext} handoff ${prKey}: ${err}`);
+    try {
+      // FENCE the rollback on the captured owner (PR #944 review): if a replacement took the row while
+      // we awaited, it owns the PR — restoring the stale merge key would point tracking at a retired loop.
+      const current = await prs(data).get(prKey);
+      if (current?.process_key != null && String(current.process_key) !== mergeKey) {
+        console.log(`[poller] ${logContext} handoff ${prKey}: owner changed to ${current.process_key}; no rollback`);
+        return;
+      }
+      await prs(data).update(prKey, {
+        status: "waiting_merge",
+        ...(mergeKey != null ? { process_key: mergeKey, retire_pending_key: null } : {}),
+        updated_at: now(),
+      });
+    } catch (restoreErr) {
+      console.error(`[poller] ${logContext} handoff ${prKey}: restore waiting_merge: ${restoreErr}`);
+    }
+  }
+}
+
+/** Retire the predecessor merge loop after its convergence successor is published (issue #943, PR #944
+ * review). Bounded retry against the CAPTURED merge key; a persistent failure is logged loudly but never
+ * rolls the successor-owned row back. Exported for tests. */
+export async function retireHandedOffMergeLoop(
+  data: DataLayer,
+  engine: Pick<EngineClient, "cancelInstance">,
+  prKey: string,
+  mergeKey: string,
+  successor: string,
+  logContext: string,
+  attempts = 2,
+): Promise<boolean> {
+  const reason = `merge loop handed back to convergence (${logContext}) -> successor ${successor}`;
+  for (let i = 1; i <= attempts; i++) {
+    try {
+      await terminatePrLoop(data, engine, prKey, mergeKey, reason, true);
+      await setRetirePending(data, prKey, mergeKey, false);
+      return true;
+    } catch (err) {
+      console.error(`[poller] ${logContext} handoff ${prKey}: retire merge ${mergeKey} attempt ${i}/${attempts}: ${err}`);
+    }
+  }
+  // Persist the pending retirement so later passes keep retrying it (never drop the predecessor key —
+  // a live merge loop could fire its timeout and overwrite the successor-owned row).
+  await setRetirePending(data, prKey, mergeKey, true);
+  return false;
+}
+
+/** Durably mark/clear a pending predecessor retirement. Clearing is fenced on the key so a newer
+ * pending retirement is never wiped by an older one's success. Best-effort (logged). */
+async function setRetirePending(data: DataLayer, prKey: string, mergeKey: string, pending: boolean): Promise<void> {
+  try {
+    const row = await prs(data).get(prKey);
+    if (!row) return;
+    if (pending) await prs(data).update(prKey, { retire_pending_key: mergeKey, updated_at: now() });
+    else if (row.retire_pending_key != null && String(row.retire_pending_key) === mergeKey)
+      await prs(data).update(prKey, { retire_pending_key: null, updated_at: now() });
+  } catch (err) {
+    console.error(`[poller] ${prKey}: persist retire-pending ${mergeKey}: ${err}`);
+  }
+}
+
+export async function pollMerges(data: DataLayer, engine: EngineClient, token: string, engineRest?: EngineRest) {
+  const rest = engineRest
+    ? {
+        base: engineRest.restAddress.replace(/\/+$/, ""),
+        headers: engineHeaderSource({ "content-type": "application/json" }, engineRest.auth),
+      }
+    : null;
+  // 0) Pending predecessor retirements from earlier hand-offs (PR #944 review).
+  try {
+    await retryPendingRetirements(data, engine);
+  } catch (err) {
+    console.error(`[poller] retire-retry: ${err}`);
+  }
+  // 0b) Overlap ordering is soft (issue #1397): re-evaluate it by readiness BEFORE the dependency
+  // check, so a ready follower behind a not-ready leader is released (the edge reversed) this pass.
+  try {
+    await reevaluateOverlapOrdering(data, token);
+  } catch (err) {
+    console.error(`[poller] overlap re-evaluate: ${err}`);
+  }
+  // One overlap cache for the whole pass (issue #1416): policy + projection read once, not per PR.
+  const overlapPass = newOverlapPassCache();
+  // 1) Dependencies merged?
+  const depsVisited = new Set<string>();
+  for (const pr of await prs(data).find({ status: "waiting_deps" })) {
+    const prKey = pr.pr_key;
+    // Marked visited only once block 1 has DECIDED (no throw): a waiter whose own GitHub read fails
+    // stays eligible for the engine-side reconcile below in this same pass (issue #1489 review).
+    depsVisited.add(prKey);
+    try {
+      // Out-of-band terminal FIRST: a PR merged/closed outside the loop while parked at `wait-deps`
+      // must converge even if its declared deps never clear (the #368 wedge). `wait-deps` subscribes
+      // only `deps-cleared`, so the shared pre-check publishes exactly that.
+      // Publish only into an OPEN `wait-deps` subscription (PR #1137 review) — on BOTH `deps-cleared`
+      // paths, the out-of-band-terminal one included. `pr.merge` writes `waiting_deps` BEFORE its job
+      // completes and the token reaches `wait-deps`; publishing in that window drops `deps-cleared`
+      // and flips the row to `merging`, which no pass scans, so the PR would sit until the 24h
+      // dependency timeout. Unknown (transport) → retry next pass. The terminal path still bypasses
+      // the dependency check below (a landed/closed PR's deps are moot).
+      const depsWaitOpen = async (): Promise<boolean> => {
+        if (!rest) return true;
+        const owner = pr.process_key != null ? String(pr.process_key) : "";
+        if (owner === "") return false;
+        return (await messageSubscriptionOpen(rest.base, rest.headers, owner, "deps-cleared", prKey)) === true;
+      };
+      // A failed owner/subscription check (null or stale `process_key`, e.g. a row rebuilt by
+      // `ensurePr`) is NOT a decision: leave the row to the engine-derived reconcile below, which
+      // keys on the live subscription instead of the read model (PR #1492 review).
+      if (!(await depsWaitOpen())) {
+        depsVisited.delete(prKey);
+        continue;
+      }
+      if (await advanceIfTerminalOutOfBand(data, engine, pr, token)) continue;
+      // Readiness-first leaders + head-of-line cap (issue #1279): re-evaluate this PR's automatic
+      // overlap edges now that it is ready, before the dependency check below reads them.
+      await reconcileOverlapLeaders(data, prKey, token, { pass: overlapPass }).catch((err) => console.warn(`[overlap] ${prKey}: ${err}`));
+      // Read + publish under the PR's dependency lock so a concurrent adoption's prerequisite
+      // additions land wholly before or wholly after this decision (issue #1007 review, round 6).
+      // Re-check the subscription INSIDE the lock (PR #1400 review): a dependency-wait timeout that
+      // fired after the outer check closed `wait-deps`; publishing now would drop `deps-cleared` and
+      // strand the row at `merging`. The timeout's restoration holds this same lock, so it and this
+      // publish are serialised — whichever runs second sees the other's effect.
+      const cleared = await withDependencyLock(prKey, async () => {
+        if (!(await depsWaitOpen())) {
+          depsVisited.delete(prKey);
+          return false;
+        }
+        if ((await firstPendingDependency(data, prKey, token)) !== null) {
+          // Waiting on another PR must not keep a SHARED repo-lock hold (issue #1316 review): A holding
+          // while it waits on B, with an exclusive run X queued behind A and B queued behind X, is a
+          // cycle no re-check breaks. Park it; it is taken back below once the deps clear.
+          await parkPrRunSharedHold(data, engine, prKey, { status: "waiting_deps", processKey: pr.process_key });
+          return false;
+        }
+        // Leave `waiting_deps` only once the hold is back; otherwise stay parked (the request keeps its place).
+        if (!(await reacquireParkedPrRunLock(data, engine, prKey, undefined, { status: "waiting_deps", processKey: pr.process_key }))) return false;
+        await flipToMergingThenPublish(data, engine, prKey, "waiting_deps", {
+          name: "deps-cleared",
+          correlationKey: prKey,
+          variables: {},
+        });
+        return true;
+      });
+      if (!cleared) continue;
+      console.log(`[poller] deps cleared -> ${prKey}`);
+    } catch (err) {
+      depsVisited.delete(prKey);
+      console.error(`[poller] deps ${prKey}: ${err}`);
+    }
+  }
+
+  // 1b) Engine-side reconcile (issue #1489): wake every merge loop parked at `wait-deps` whose
+  // dependencies are all satisfied, even when its read-model row is not `waiting_deps` (so block 1
+  // never visits it). Derived from the ENGINE's open `deps-cleared` subscriptions, not the read model.
+  if (rest) {
+    try {
+      await reconcileStrandedDepsWaiters(data, engine, token, rest.base, rest.headers, depsVisited);
+    } catch (err) {
+      console.error(`[poller] deps reconcile: ${err}`);
+    }
+  }
+
+  // 2) Mergeable / blocked?
+  for (const pr of await prs(data).find({ status: "waiting_merge" })) {
+    const { repo, number, pr_key: prKey } = pr;
+    try {
+      // Opt into the review-threads probe so a `BLOCKED` merge state is classified by its real
+      // cause (issue #921): unresolved review threads (branch protection
+      // `required_conversation_resolution`) surface as the `review-threads` verdict below instead
+      // of polling as "waiting" until the mergeable-wait timer escalates the misleading
+      // "mergeability never settled". One extra GraphQL read per pass per waiting PR.
+      const st = await fetchPrState(repo, number, token, { withReviewThreads: true });
+      if (st === null) continue; // no transport → skip this PR (others may still advance)
+      // Out-of-band terminal (merged/closed) → the shared pre-check publishes `merge-ready {ready}`,
+      // routing through `gw-mergeable → attempt-merge` whose idempotent already-merged check completes
+      // the loop (`mark-merged`) and whose closed short-circuit abandons a PR closed without merging
+      // (#342/#350). Reuse the `st` we just read so we don't double-fetch. This is the proven terminal
+      // path the whole class (#368) now shares.
+      if (await advanceIfTerminalOutOfBand(data, engine, pr, token, st)) continue;
+      // DEAD-OWNER guard (PR #922 review, round 5): a `waiting_merge` row with `process_key === null`
+      // has NO live owner — the unfinished-handoff shape {@link handoffWaitingMergeToConvergence}
+      // leaves when its `submitPr` failed after the merge instance was retired (the restore nulls the
+      // key to mark exactly this). The verdict switch below must NOT run against it: every arm ends in
+      // `flipToMergingThenPublish`, which would publish `merge-ready`/`merge-evicted`/remediation
+      // correlated to a merge instance that no longer exists — the message is dropped and the row wedges
+      // at the transient `merging` with no live owner (a fresh `ready`/`conflict`/`blocked` verdict after
+      // the threads cleared is exactly the case the retry-restore leaves behind). Persist the handoff
+      // INDEPENDENTLY of the current GitHub verdict: re-establish a live convergence owner FIRST,
+      // publishing nothing. Keying on the NULL key — not on the terminal `derived_status` — is what
+      // keeps a HUMAN cancel of a parked merge wait (which leaves `process_key` naming the terminated
+      // instance) OUT of this path: a cancelled run must stay cancelled, never auto-resurrected. A
+      // normal merge wait always carries a live `process_key`, so this fires only on the
+      // ownerless-handoff shape. Placed after the out-of-band terminal pre-check so a merged/closed PR
+      // still takes the proven terminal path first.
+      if (pr.process_key == null) {
+        await handoffWaitingMergeToConvergence(data, engine, pr, "dead merge owner (unfinished handoff)");
+        continue;
+      }
+      // HUMAN-CANCEL guard (PR #922 review, round 5): a `waiting_merge` row whose `process_key` names a
+      // TERMINAL merge instance (`derived_status` folded to `abandoned`) was cancelled out-of-band. The
+      // verdict switch must NOT run against it either — publishing `merge-ready`/`merge-evicted`/
+      // remediation to the dead instance is dropped and wedges the row at `merging` (the reviewer's "a
+      // new conflict or check failure likewise sends remediation to the dead owner"). Unlike the
+      // unfinished-handoff shape above, a cancelled run must NOT be resurrected into convergence — the
+      // abandon protocol exists to stop exactly that orphaned side effect — so it is simply SKIPPED
+      // (left cancelled) with nothing published. A LIVE parked merge wait reads a non-terminal
+      // `derived_status` (`waiting_merge` ∈ activeStatuses), so this fires only on the cancelled shape.
+      const trackedMerge = await prsTracking(data).get(prKey);
+      if (trackedMerge && TERMINAL_STATUSES.includes(trackedMerge.derived_status)) {
+        console.log(`[poller] merge owner terminal (cancelled) — leaving ${prKey} abandoned, no merge message published`);
+        continue;
+      }
+      // MERGE-INTENT HOLD (issue #1140): an operator who re-ran `converge --autoMerge=false` against a
+      // loop already in its merge stage withdrew merge intent (`submitPrCritical` stamps
+      // `merge_requested = 0` on the adopted merge-loop row). Publish nothing that could advance it to
+      // `attempt-merge`; the land-time worker refuses it too (workers/merge), so the stall-probe path
+      // cannot land it either. The row stays scanned, so a later `--autoMerge=true` resubmit resumes it.
+      if (pr.merge_requested === 0) {
+        console.log(`[poller] merge intent withdrawn (autoMerge=false) -> holding, not merging -> ${prKey}`);
+        continue;
+      }
+      // LOCK GATE (issue #1316 review): a PR whose shared hold was parked in `waiting_deps` can reach this
+      // wait WITHOUT the deps-cleared reacquire — a human answer after `wait-deps-timeout` routes straight
+      // to `arm-merge`. Every merge verdict below dispatches work (merge, fix-ci, rebase), so none is
+      // published until the hold is back; the request keeps its place and is retried next pass.
+      if (!(await reacquireParkedPrRunLock(data, engine, prKey, undefined, { status: "waiting_merge", processKey: pr.process_key }))) {
+        console.log(`[poller] ${prKey} waiting to take back its repo lock before any merge work`);
+        continue;
+      }
+      // Load the repo's merge protocol ONCE per PR iteration and pass it into the classifier so the
+      // protocol-aware backstop (#392) can gate a red DECLARED-required check even when GitHub reports
+      // the PR as UNSTABLE. The same handle is reused by the frugal-CI fresh-head-run branch below.
+      const protocol = await withGithubRequiredChecks(await loadMergeProtocol(repo, token).catch(() => null), repo, token);
+      const verdict = classifyMergeability(st, protocol ?? undefined);
+      if (verdict === "draft") {
+        // A draft PR is never landable — GitHub refuses the merge outright (issue #454). Three
+        // remedies, in order: (1) PROMOTE-AFTER-VALIDATION — a draft that has already passed every
+        // validation the merge contract applies to a non-draft (green checks, no conflict, zero
+        // unresolved threads) is a `ready` PR still flagged draft, so mark it ready ourselves and
+        // re-poll (issue #967, PR #968 review). This is what lets a *recovered* PR — opened as a
+        // draft because the agent never vouched for it, but since converged and green — land
+        // without a human on a repo whose protocol has no mark-ready self-heal (the default
+        // `freshHeadRun: "none"`) or once a head run already exists (`ready-or-reopen` skips
+        // promotion there). `draftPromotionReady` is conservative: it never promotes a draft whose
+        // validation is unknown (token-mode checks, an unprobed/failed thread read) or failing.
+        // (2) self-heal — when the repo's merge protocol has a mark-ready capability
+        // (`freshHeadRun: "ready"`/`"ready-or-reopen"`), mark the PR ready ourselves (the frugal-CI
+        // path), which both un-drafts it and produces the required run, then re-poll; a `"reopen"`-only
+        // protocol has NO mark-ready capability, so `freshHeadRunAction` returns null for a draft (a
+        // reopen can't un-draft) and this falls straight through to (3). (3) otherwise — the draft is
+        // NOT yet validated (red/pending checks, open threads, a conflict, or an unreadable state) —
+        // escalate with an ACTIONABLE "mark it ready" message, instead of `continue`-looping forever
+        // or surfacing GitHub's opaque "blocked" refusal.
+        // HUMAN DRAFT HOLD (issue #1140): a PR a person converted back to draft is a merge hold, never
+        // a recovered draft awaiting promotion. Neither remedy (1) nor (2) may un-draft it, and nothing
+        // is published: the row stays `waiting_merge` (still scanned every pass), so marking it ready
+        // again — the human's release of the hold — resumes the normal merge arm. An unreadable
+        // timeline fails CLOSED (treated as held): auto-promoting a draft we cannot prove is ours is
+        // exactly how camunda-schema-bundler#67 was merged out from under its operator.
+        // One timeline read per pass, shared by the promotion and the fresh-head-run self-heal.
+        let holdRead: Promise<boolean | null> | null = null;
+        const readDraftHold: DraftHoldReader = (r, n) => (holdRead ??= fetchDraftHold(r, n, token));
+        const promotion = await promoteDraftUnlessHeld(repo, Number(number), st, protocol ?? undefined, {
+          readDraftHold,
+          markReady: (r, n) => markPullRequestReady(r, n, token),
+          // Only a SAME-head app-owned pending toggle bypasses the hold; any other draft keeps the guard.
+          reconcilePendingToggle: async () =>
+            protocol !== null &&
+            parseTogglePending(pr.fresh_head_run_head)?.head === st.headRefOid &&
+            (await maybeEnsureFreshHeadRun(data, repo, Number(number), prKey, protocol, verdict, st, pr, ensureFreshHeadRun, readDraftHold, (r, n) => fetchDraftTransitionCount(r, n, token))),
+        });
+        if (promotion === "held") {
+          console.log(`[poller] draft is on a human hold (converted to draft) -> not promoting, not merging -> ${prKey}`);
+          continue;
+        }
+        // Promote WITHOUT touching `fresh_head_run_head` (PR #968 review): that column is
+        // `maybeEnsureFreshHeadRun`'s one-shot de-dupe for the close/reopen CI-start, NOT a
+        // promotion marker. Recording the head here would make the NEXT `waiting` pass's
+        // `freshHeadRunAction` see "this head already nudged" and suppress the close/reopen a
+        // `freshHeadRun: "reopen"` repo needs to start CI on `opened`/`reopened`-only workflows —
+        // leaving branch-protection checks missing until escalation. No separate de-dupe is
+        // needed: a successful mark-ready flips `isDraft` false, so the next pass re-classifies
+        // the PR `waiting`/`ready` (never `draft`) and this branch is not re-entered; a REFUSED
+        // promotion falls through to the escalation below rather than looping.
+        if (promotion === "promoted") {
+          console.log(`[poller] draft validated (green, no conflict, no open threads) -> promoted to ready -> ${prKey}`);
+          continue; // re-poll: the now-ready PR re-classifies and lands through the normal merge arm
+        }
+        // Not validated, or promotion refused (missing permission / repo policy) — fall through to the
+        // actionable escalation rather than looping forever.
+        if (protocol) {
+          if (await maybeEnsureFreshHeadRun(data, repo, number, prKey, protocol, verdict, st, pr, ensureFreshHeadRun, readDraftHold, (r, n) => fetchDraftTransitionCount(r, n, token))) {
+            continue; // re-poll: the mark-ready both un-drafts the PR and produces the required run
+          }
+        }
+        // No applicable (or successful) promotion/self-heal → escalate so a human marks it ready.
+        await flipToMergingThenPublish(data, engine, prKey, "waiting_merge", {
+          name: "merge-ready",
+          correlationKey: prKey,
+          variables: {
+            mergeState: verdict, // "draft" → gw-mergeable default → merge-esc-conflict (draft-aware FEEL)
+            failingChecks: st.failingChecks,
+            failingChecksList: st.failingCheckNames.join("\n"),
+          },
+        });
+        console.log(`[poller] draft (not validated / no self-heal) -> escalate mark-ready -> ${prKey}`);
+        continue;
+      }
+      if (verdict === "waiting") {
+        // Frugal-CI remedy (#43): when the repo publishes a merge protocol that wants a fresh
+        // head run and the PR has NO required head run yet, review has converged but the last push
+        // produced no CI run — so branch protection's required checks read as "expected" forever
+        // and this PR would wait indefinitely. Judge "no run yet" by the protocol's *required*
+        // checks (headRunPresenceCount), not the raw rollup length, so an incidental always-on
+        // check (e.g. Mergify's "Merge Queue") doesn't mask a missing run. Produce a fresh
+        // `pull_request` run once per head (mark ready / close+reopen); rebases change
+        // `headRefOid`, so downstream merge-train PRs get a new nudge after every post-rebase
+        // landing attempt.
+        // Issue #1043: a head that moved AFTER the last review (an out-of-band force-push following
+        // approval) leaves no head-current Copilot review, and nothing in this stage asked for one.
+        // Ask (or adopt an in-flight ask) once per head — review-only: no `merge-ready`, no status
+        // flip, so every landing gate still runs on the next normal verdict.
+        // The CI self-heal runs FIRST and the review ask is isolated (issue #1478): a failing review
+        // request must never starve the head run that the required checks are waiting on.
+        await runWaitingRemedies(prKey, {
+          nudgeCi: protocol
+            ? () => maybeEnsureFreshHeadRun(data, repo, number, prKey, protocol, verdict, st, pr, ensureFreshHeadRun, (r, n) => fetchDraftHold(r, n, token), (r, n) => fetchDraftTransitionCount(r, n, token))
+            : null,
+          askReview: () => ensureHeadReviewRequested(data, prKey, repo, number, token),
+        });
+        continue; // GitHub still computing / checks pending
+      }
+      if (verdict === "review-threads") {
+        // BLOCKED by unresolved review threads with every check green (issue #921): the threads are
+        // findings from the reviewer this loop converges with, so route them back into convergence
+        // rather than escalating to a human. Requesting another Copilot review alone does NOT
+        // remediate them: `pollReviews` only scans `waiting_review` rows, so a review landing while
+        // the PR sits in `waiting_merge` is never picked up and no review-fix agent ever activates
+        // (PR #922 review). The handoff is a DURABLE re-entry into the canonical convergence loop
+        // (see {@link handoffWaitingMergeToConvergence}). Once the fresh convergence instance exists,
+        // `pr.progress-check` parks the row back in `waiting_merge` after the round, where this
+        // block's verdict has by then flipped off `review-threads` (the gate guarantees it) — so this
+        // fires at most once per thread-blocked episode.
+        await handoffWaitingMergeToConvergence(
+          data,
+          engine,
+          pr,
+          `blocked by ${st.unresolvedThreads} unresolved review thread(s)`,
+        );
+        continue;
+      }
+      if (verdict === "blocked" && (await maybeUpdateBehindBranch(repo, number, token, st, protocol))) {
+        // Issue #951: the checks failed on a head BEHIND its base (e.g. a CI-infra fix since landed on
+        // base) — update the branch (and reopen on a reopen-CI repo) and re-poll the fresh head
+        // instead of dispatching fix-ci / escalating "failing required checks". Once per head.
+        continue;
+      }
+      // Issue #1391: a CLEAN head whose merge group failed deterministically (skew vs base) or hit the
+      // eviction cycle cap must not be re-enqueued again — route it to the `blocked` → fix-ci arm
+      // (merge base + fix), which escalates with the same evidence once fix rounds are exhausted.
+      if (verdict === "ready") {
+        const auditRows = await data.table("merges", "id").find({ pr_key: prKey });
+        const brief = pendingSkewRoute(auditRows, st.headRefOid) === null
+          ? null
+          : skewRouteOverride(auditRows, st.headRefOid, (await fetchPrMeta(repo, number, token).catch(() => null))?.baseRef ?? "main");
+        if (brief !== null) {
+          const { route } = brief;
+          const handedOff = await flipToMergingThenPublish(data, engine, prKey, "waiting_merge", {
+            name: "merge-ready",
+            correlationKey: prKey,
+            variables: {
+              mergeState: "blocked",
+              failingChecks: brief.failingChecks,
+              failingChecksList: brief.failingChecksList,
+              reviewThreads: st.unresolvedThreads,
+              pendingChecks: st.pendingCheckNames.length,
+            },
+          });
+          // Consume the decision only after a CONFIRMED handoff: a failed publish (status restored)
+          // or a lost CAS leaves it pending, so the next pass retries the fix route, not a re-enqueue.
+          if (!handedOff) continue;
+          await data.table("merges", "id").insert({ pr_key: prKey, ...routedRow(st.headRefOid, route), at: now() });
+          console.log(`[poller] merge group ${route.decision} (${route.checks.join(", ")}) -> fix round -> ${prKey}`);
+          continue;
+        }
+      }
+      if (verdict === "ready") {
+        const lane = await mergeLaneDecisionForPr(data, prKey);
+        if (lane?.isHeld) {
+          // A lane wait is ordered separately from the repo lock, so holding a SHARED hold across it can
+          // deadlock (A waits on lane predecessor B, B's acquire queues behind exclusive X, X waits on A —
+          // issue #1316 review). Park it like `waiting_deps`; the lock gate above takes it back before
+          // any merge work resumes.
+          // Fenced on the stage + owner this pass read: a successor owner or a stage change since is left alone.
+          // The stage write happens in the park's own critical section (`moveTo`), so a merge-work claim
+          // can't re-take the hold between the two (issue #1364 review).
+          if ((await parkPrRunSharedHold(data, engine, prKey, { status: "waiting_merge", processKey: pr.process_key, moveTo: "waiting_lane" })) === "stale") continue;
+          await mirrorTaskStatusForPr(data, prKey, "waiting-for-lane");
+          console.log(`[poller] merge lane held by ${lane.laneHeadOf ?? "unknown"} -> ${prKey}`);
+          continue;
+        }
+      }
+      await flipToMergingThenPublish(data, engine, prKey, "waiting_merge", {
+        name: "merge-ready",
+        correlationKey: prKey,
+        variables: {
+          mergeState: verdict,
+          // Carried for the senior:fix-ci branch (verdict "blocked" = a failed required check).
+          // Joined to a scalar so it rides the message payload without a list projection; the
+          // fix-ci task appends it to the agent prompt so the agent knows which gates to green.
+          failingChecks: st.failingChecks,
+          failingChecksList: st.failingCheckNames.join("\n"),
+          // The probed unresolved-thread count (issue #921) — carried so a later stall-budget
+          // escalation can name the real BLOCKED cause (and so the `review-threads` arm's question
+          // can quote it). `-1` when the probe was unreadable.
+          reviewThreads: st.unresolvedThreads,
+          // The pending-check count (PR #922 review): zero failing checks does not mean checks are
+          // green — a queued/running check leaves the BLOCKED cause undetermined, so the
+          // stall-escalation question gates its "required review approval" wording on this being 0
+          // too. 0 in token mode (checks unenumerable — the conservative `waiting` verdict already
+          // keeps the approval wording from firing there).
+          pendingChecks: st.pendingCheckNames.length,
+        },
+      });
+      console.log(`[poller] mergeable=${verdict} (${st.mergeStateStatus}) -> ${prKey}`);
+    } catch (err) {
+      console.error(`[poller] merge ${prKey}: ${err}`);
+    }
+  }
+
+  // 3) Lane-held PR released?
+  for (const pr of await prs(data).find({ status: "waiting_lane" })) {
+    const prKey = pr.pr_key;
+    try {
+      // Out-of-band terminal FIRST: a lane-held PR merged/closed outside the loop must converge even
+      // if its lane predecessor never releases the hold. waiting_lane leaves the process parked at
+      // `wait-mergeable`, so the shared pre-check publishes `merge-ready {ready}` (→ attempt-merge).
+      if (await advanceIfTerminalOutOfBand(data, engine, pr, token)) continue;
+      const lane = await mergeLaneDecisionForPr(data, prKey);
+      if (lane?.isHeld) {
+        // Idempotent: also covers a row that entered `waiting_lane` before holds were parked here.
+        await parkPrRunSharedHold(data, engine, prKey, { status: "waiting_lane", processKey: pr.process_key });
+        continue;
+      }
+      // Leave the lane wait only once the parked hold is back (the request keeps its place otherwise);
+      // the `waiting_merge` lock gate re-checks it before any merge verdict is published.
+      if (!(await reacquireParkedPrRunLock(data, engine, prKey, undefined, { status: "waiting_lane", processKey: pr.process_key }))) continue;
+      await prs(data).update(prKey, { status: "waiting_merge", updated_at: now() });
+      await mirrorTaskStatusForPr(data, prKey, "opened");
+      console.log(`[poller] merge lane released -> ${prKey}`);
+    } catch (err) {
+      console.error(`[poller] lane ${prKey}: ${err}`);
+    }
+  }
+
+  // 4) Queued PR landed — or fell out of the merge queue?
+  //
+  // A PR enqueued by `attempt-merge` (mergeStatus="queued") parks the process at `wait-landed`.
+  // Two things can end that wait: the queue lands the PR (→ `merge-landed`), or the PR is EVICTED
+  // from the queue. An eviction has two observable flavours: a merge CONFLICT after its base moved
+  // (`DIRTY` — how #727/instance 729 wedged), OR — the #702 wedge — required checks FAILED on the
+  // speculative `merge_group` commit (the ALLGREEN-batch invalidation), which leaves the
+  // conflict-free head NOT `DIRTY` (it reverts to BLOCKED/UNSTABLE/CLEAN). The latter is invisible to
+  // `mergeStateStatus` alone, so we read GROUND-TRUTH native-queue membership (`withMergeQueue: true`
+  // → GraphQL `mergeQueueEntry`) and let `queuedVerdict` evict on a definitive drop. Without an
+  // eviction path an evicted PR waits out the full `landedWaitTimeout` (default PT1H) then escalates
+  // to a human instead of auto-re-driving `fix-ci`/`rebase`. We must NOT treat a merely "not yet
+  // landed" PR as evicted: while it is legitimately queuing GitHub reports it BLOCKED/UNSTABLE and
+  // `mergeQueueEntry` stays `true`, so `queuedVerdict` keeps waiting. Eviction re-arms the merge
+  // poller (`merge-evicted` → `arm-merge`), re-running the mergeable gate so the existing
+  // auto-rebase / fix-ci / re-enqueue machinery resolves whatever dropped it.
+  // HELD rows OUTSIDE `queued` (PR #1314 review): an enqueue whose acknowledgement timed out can leave
+  // the run `escalated` (or any non-queued status) while the `merges` ledger still holds its
+  // outstanding `enqueue-posted` entry — Mergify can still land it. Withdraw that queue entry for
+  // every held row regardless of workflow status; only the ENGINE wake-up (the `queued` loop below)
+  // is gated on an open subscription, never the withdrawal itself.
+  const heldWithdrawalPending = new Set<string>(); // attempted above, not yet removed: no 2nd try this pass
+  // BOUNDED (PR #1314 review): never scan the whole review-only history. One indexed query selects only
+  // held rows that ever recorded a queue attempt and are live or recently updated; one batched ledger
+  // read then keeps only those with an OUTSTANDING entry — no per-PR lookup before the lock.
+  const heldCandidates = await heldQueueWithdrawalCandidates(data).catch((err) => {
+    console.warn(`[poller] held-PR queue withdrawal scan failed (retried next pass): ${err}`);
+    return [];
+  });
+  for (const pr of heldCandidates) {
+    // `queued` rows are INCLUDED (PR #1314 review): the queued pass below gates its withdrawal on a
+    // successful `fetchPrState`, so a failing/null state read there must not leave an outstanding
+    // landing request un-cancelled. This pass needs no PR-state read; the queued pass then only
+    // advances the workflow once removal is recorded.
+    if (pr.status === "merged") continue;
+    const { repo, number, pr_key: prKey } = pr;
+    try {
+      // Under the merge worker's per-PR dependency lock (PR #1314 review): the worker holds it across
+      // its native `mergePr`, so an in-flight arm can't land between this read and the dequeue audit.
+      await withDependencyLock(prKey, async () => {
+      const outstanding = await hasOutstandingQueueEntry(data, prKey, nativeArmProbeFor(prKey, token));
+      if (outstanding === null) return;
+      const eviction = await evictFromLandingQueue({
+        loadProtocol: () => loadMergeProtocolChecked(repo, token),
+        dequeueNative: () => dequeuePr(repo, number, token),
+        cancelAutoMerge: () => cancelPendingAutoMerge(repo, number, token),
+        nativeMembership: () => nativeMergeArmed(repo, number, token),
+        readComments: () => listIssueComments(repo, Number(number), token),
+        postComment: async (body) => (await enqueueViaComment(repo, number, token, body)).ok,
+        since: outstanding.since,
+      });
+      if (eviction.kind !== "removed") {
+        console.log(`[poller] held ${pr.status} PR awaits dequeue (merge intent withdrawn; ${eviction.detail}) -> ${prKey}`);
+        heldWithdrawalPending.add(prKey);
+        return;
+      }
+      await recordDequeued(data, prKey, `withdrawn: merge intent withdrawn (autoMerge=false) (${eviction.detail})`, now(), outstanding.generation);
+      console.log(`[poller] held ${pr.status} PR's outstanding queue entry withdrawn -> ${prKey}`);
+      });
+    } catch (err) {
+      console.warn(`[poller] held-PR queue withdrawal ${prKey}: ${err}`);
+    }
+  }
+  for (const pr of await prs(data).find({ status: "queued" })) {
+    const { repo, number, pr_key: prKey } = pr;
+    try {
+      // The enqueue GENERATION this pass observes (issue #1246), read BEFORE any queue observation:
+      // a withdrawal recorded below is scoped to it, so a re-enqueue racing a slow observation (a
+      // landing/mergeability timer re-arming meanwhile) is never cleared by this stale withdrawal.
+      // No outstanding entry → an explicit empty-generation sentinel, never legacy unscoped semantics.
+      const observedGeneration = queueObservationGeneration(await data.table("merges", "id").find({ pr_key: prKey }));
+      const st = await fetchPrState(repo, number, token, { withMergeQueue: true });
+      if (st === null) continue; // no transport → skip this PR (others may still advance)
+      // Out-of-band terminal FIRST (reusing `st`): a queued PR merged out-of-band lands
+      // (`merge-landed` → mark-merged); one CLOSED out-of-band without merging can never land, so the
+      // pre-check re-arms it (`merge-evicted` → arm-merge) and block 2 abandons it — a closed queued
+      // PR would otherwise wedge, since `queuedVerdict` calls a non-DIRTY closed PR merely "waiting"
+      // (#368). The eviction check below still handles a live queue drop (conflict or CI-on-merge_group).
+      if (await advanceIfTerminalOutOfBand(data, engine, pr, token, st)) continue;
+      // MERGE-INTENT HOLD on an already-QUEUED run (issue #1140, PR #1314 review): withdrawing intent
+      // must also withdraw the outstanding landing-queue entry, or the queue merges it while `/status`
+      // says merge is disabled. Evict via the repo's landing protocol and keep reconciling this row
+      // (it stays `queued`, scanned every pass) until removal is confirmed; then re-arm, where the
+      // land-time worker refuses the held run and escalates.
+      if (pr.merge_requested === 0) {
+        // Below the terminal pre-check (PR #1314 review): only duplicate withdrawal work is skipped,
+        // never a merged/closed reconciliation.
+        if (heldWithdrawalPending.has(prKey)) continue; // withdrawal already attempted this pass; retry next
+        // Withdraw from the external queue FIRST (PR #1314 review): only the workflow advancement
+        // below depends on an open `merge-evicted` subscription — an unavailable engine or a token
+        // outside the wait must never leave the held PR in the queue to land. Skip it once removal is
+        // already recorded (no outstanding entry), so a closed subscription gate below doesn't re-evict
+        // and re-audit every pass.
+        // A `queued` row with NO clearing ledger row (legacy / unaudited) still fails closed: evict.
+        const withdrawn = await withDependencyLock(prKey, async (): Promise<boolean> => {
+        const heldOutstanding = await hasOutstandingQueueEntry(data, prKey, nativeArmProbeFor(prKey, token));
+        const heldGeneration = heldOutstanding?.generation ?? queueObservationGeneration(await data.table("merges", "id").find({ pr_key: prKey }));
+        const removalRecorded =
+          heldOutstanding === null &&
+          (await data.table("merges", "id").find({ pr_key: prKey })).some((r) => r.outcome === DEQUEUED_OUTCOME);
+        if (!removalRecorded) {
+        const eviction = await evictFromLandingQueue({
+          loadProtocol: () => loadMergeProtocolChecked(repo, token),
+          dequeueNative: () => dequeuePr(repo, number, token),
+          cancelAutoMerge: () => cancelPendingAutoMerge(repo, number, token),
+          nativeMembership: () => nativeMergeArmed(repo, number, token),
+          readComments: () => listIssueComments(repo, Number(number), token),
+          postComment: async (body) => (await enqueueViaComment(repo, number, token, body)).ok,
+          since: heldOutstanding?.since,
+        });
+        if (eviction.kind !== "removed") {
+          console.log(`[poller] held queued PR awaits dequeue (merge intent withdrawn; ${eviction.detail}) -> ${prKey}`);
+          return false;
+        }
+        await recordDequeued(data, prKey, `withdrawn: merge intent withdrawn (autoMerge=false) (${eviction.detail})`, now(), heldGeneration);
+        }
+        return true;
+        });
+        if (!withdrawn) continue;
+        if (rest) {
+          const owner = pr.process_key != null ? String(pr.process_key) : "";
+          if (owner === "") continue;
+          if ((await messageSubscriptionOpen(rest.base, rest.headers, owner, "merge-evicted", prKey)) !== true) continue;
+        }
+        await flipToMergingThenPublish(data, engine, prKey, "queued", { name: "merge-evicted", correlationKey: prKey, variables: {} });
+        console.log(`[poller] held queued PR dequeued (merge intent withdrawn) -> ${prKey}`);
+        continue;
+      }
+      // A queued PR must not land ahead of a still-open dependency (#1137 review): an automatic
+      // overlap edge can be (re)planned onto it AFTER it was enqueued. Re-check under the dependency
+      // lock; if one is pending, pull it from the merge queue and re-arm (`merge-evicted` →
+      // arm-merge), where `pr.merge`'s land-time dependency check parks it at `wait-deps`.
+      const pendingDep = await withDependencyLock(prKey, () => firstPendingDependency(data, prKey, token));
+      if (pendingDep !== null) {
+        // Only act into an OPEN `merge-evicted` subscription (PR #1137 review): `pr.merge` writes
+        // `queued` BEFORE its job completes and the token reaches `wait-landed`. Dequeuing+flipping in
+        // that window drops `merge-evicted` and strands the row at unscanned `merging`. Mirrors the
+        // `deps-cleared` path's observed-open guard; unknown (transport) → retry next pass.
+        if (rest) {
+          const owner = pr.process_key != null ? String(pr.process_key) : "";
+          if (owner === "") continue;
+          if ((await messageSubscriptionOpen(rest.base, rest.headers, owner, "merge-evicted", prKey)) !== true) continue;
+        }
+        // Withdraw via the repo's landing protocol; publish only on confirmed removal / authoritative
+        // absence. A refused or unconfirmed dequeue stays `queued` and retries next pass.
+        const eviction = await evictFromLandingQueue({
+          loadProtocol: () => loadMergeProtocolChecked(repo, token),
+          dequeueNative: () => dequeuePr(repo, number, token),
+          cancelAutoMerge: () => cancelPendingAutoMerge(repo, number, token),
+          nativeMembership: () => nativeMergeArmed(repo, number, token),
+          readComments: () => listIssueComments(repo, Number(number), token),
+          postComment: async (body) => (await enqueueViaComment(repo, number, token, body)).ok,
+          since: (await hasOutstandingQueueEntry(data, prKey, nativeArmProbeFor(prKey, token)))?.since,
+        });
+        if (eviction.kind !== "removed") {
+          console.log(`[poller] queued PR awaits dequeue (dependency ${pendingDep} open; ${eviction.detail}) -> ${prKey}`);
+          continue;
+        }
+        // Persist the withdrawal BEFORE publishing the wake-up (PR #1137 review): the re-armed worker
+        // may re-enqueue first, and a `dequeued` row landing after its new `queued` row would falsely
+        // clear the NEW entry. The entry is confirmed gone either way, so record it unconditionally.
+        await recordDequeued(data, prKey, `withdrawn: dependency ${pendingDep} open (${eviction.detail})`, now(), observedGeneration);
+        await flipToMergingThenPublish(data, engine, prKey, "queued", {
+          name: "merge-evicted",
+          correlationKey: prKey,
+          variables: {},
+        });
+        console.log(`[poller] queued PR dequeued (dependency ${pendingDep} still open) -> ${prKey}`);
+        continue;
+      }
+      // Terminal states (merged/closed) are handled by the shared pre-check above; here the PR is
+      // still open, so the only remaining reason to leave `wait-landed` is a live queue DROP — a merge
+      // CONFLICT (`DIRTY`) or a ground-truth `mergeQueueEntry === false`. `queuedVerdict` is the
+      // canonical classifier for both.
+      let verdict = queuedVerdict(st);
+      let overdueNoEntry = false;
+      if (verdict === "waiting") {
+        // Issue #1474: never `queued` without a confirmed queue entry beyond a bounded window. The
+        // window runs from the FIRST unconfirmed observation of this enqueue generation (cleared on
+        // any confirmed membership), so one transient null probe never satisfies it.
+        const rows = await data.table("merges", "id").find({ pr_key: prKey });
+        const since = outstandingQueueEntry(rows)?.since ?? null;
+        const unconfirmedFrom = trackUnconfirmedEntry(UNCONFIRMED_ENTRY_SINCE, prKey, since, st.mergeQueueEntry, Date.now());
+        // Bounded recovery: after MAX re-arms for a missing entry, stop re-enqueueing so the landed-wait
+        // timeout backstop (not reset by a re-arm) escalates instead of looping forever.
+        if (!noEntryEvictionsExhausted(rows) && queuedWithoutEntryOverdue(st, unconfirmedFrom, "gh-merge", Date.now())) {
+          const protocol = await loadMergeProtocolChecked(repo, token).catch(() => null);
+          if (queuedWithoutEntryOverdue(st, unconfirmedFrom, protocol?.land.method ?? null, Date.now())) {
+            verdict = "evicted";
+            overdueNoEntry = true;
+          }
+        }
+      }
+      if (verdict === "evicted") {
+        // Publish only into an OPEN `merge-evicted` subscription (#1137 review): a publish before the
+        // token reaches `wait-landed` is dropped and would strand the row at unscanned `merging`.
+        // Unknown/closed → stay `queued` and retry next pass.
+        if (rest) {
+          const owner = pr.process_key != null ? String(pr.process_key) : "";
+          if (owner === "") continue;
+          if ((await messageSubscriptionOpen(rest.base, rest.headers, owner, "merge-evicted", prKey)) !== true) continue;
+        }
+        let reason = st.mergeStateStatus === "DIRTY" ? "conflict" : overdueNoEntry ? "no merge-queue entry past the bounded window" : "dropped from queue";
+        // Issue #1391: a non-conflicting drop may be a merge-GROUP failure. Classify it (innocent
+        // batch-mate / transient / deterministic skew / cycle cap) into the audit ledger BEFORE the
+        // re-arm, so the waiting_merge pass routes a skew to a fix round instead of re-enqueueing.
+        let unexplained = false;
+        if (st.mergeStateStatus !== "DIRTY") {
+          const skew = await classifyMergeGroupEviction(data, pr, st, token).catch((err) => {
+            console.warn(`[poller] merge-group eviction classification ${prKey} (re-enqueues as before): ${err}`);
+            return null;
+          });
+          if (skew !== null) reason = `merge group failed: ${skew.record.checks.join(", ")} — ${skew.decision}`;
+          // Issue #1474 review: a confirmed absence with no merge-group failure behind it shares the
+          // missing-entry recovery budget, so it can never re-arm (and reset the landing timer) forever.
+          unexplained = !overdueNoEntry && unexplainedQueueAbsence(st, skew);
+          if (unexplained && noEntryEvictionsExhausted(await data.table("merges", "id").find({ pr_key: prKey }))) {
+            console.log(`[poller] queued PR absent from the queue, recovery budget exhausted — leaving it to the landing timeout -> ${prKey}`);
+            continue;
+          }
+        }
+        // Persist the withdrawal BEFORE publishing the wake-up (PR #1137 review), but ONLY when the
+        // queue authoritatively reports the entry absent: a `DIRTY` verdict alone is not confirmation
+        // of withdrawal, so the ledger entry stays outstanding and overlap barriers keep holding until
+        // a liveness check reports it gone.
+        // Queue membership `false` is NOT a withdrawal while GitHub AUTO-MERGE is still armed to enrol
+        // the PR later (PR #1314 review): clearing the ledger then would hide the armed request from a
+        // later `autoMerge=false` hold, which would skip cancellation and let the PR land. Record the
+        // dequeue only once auto-merge is confirmed disarmed; otherwise the entry stays outstanding.
+        if (st.mergeQueueEntry === false && (await cancelPendingAutoMerge(repo, number, token)) === true) {
+          await recordDequeued(data, prKey, `evicted: ${reason}`, now(), observedGeneration);
+        }
+        const handedOff = await flipToMergingThenPublish(data, engine, prKey, "queued", {
+          name: "merge-evicted",
+          correlationKey: prKey,
+          variables: {},
+        });
+        if (overdueNoEntry || unexplained) await settleNoEntryRecovery(data, prKey, reason, handedOff);
+        console.log(`[poller] queued PR evicted (${reason}) -> ${prKey}`);
+      }
+      // otherwise: still legitimately in the queue — keep waiting.
+    } catch (err) {
+      console.error(`[poller] queued ${prKey}: ${err}`);
+    }
+  }
+}
+
+/** Issue #1474: account a missing-entry recovery ONLY once its re-arm handoff succeeded. A failed
+ *  publish or a lost compare-and-set re-armed nothing, so it neither charges the bounded recovery
+ *  budget nor clears the unconfirmed-entry window (the next pass retries the same recovery). */
+export async function settleNoEntryRecovery(data: DataLayer, prKey: string, reason: string, handedOff: boolean): Promise<boolean> {
+  if (!handedOff) return false;
+  await data.table("merges", "id").insert({ pr_key: prKey, outcome: NO_ENTRY_EVICTED_OUTCOME, method: "queue", detail: reason, at: now() });
+  UNCONFIRMED_ENTRY_SINCE.delete(prKey);
+  return true;
+}
+
+/** Issue #1391: read the failed merge group behind a queue drop and record the classified eviction
+ * (see `app/mergeGroupSkew.ts`). Null when no merge-group failure is readable. */
+/** Exported so the landed probe records a timer-won eviction through the SAME canonical path
+ *  (deduplicated per merge group) before re-arming (issue #1391). */
+export async function classifyMergeGroupEviction(data: DataLayer, pr: { repo: string; number: number | string; pr_key: string }, st: PrState, token: string) {
+  const { repo, number, pr_key: prKey } = pr;
+  const merges = data.table("merges", "id");
+  const rows = await merges.find({ pr_key: prKey });
+  const since = outstandingQueueEntry(rows)?.since ?? null;
+  return await recordMergeGroupEviction(
+    {
+      lockKey: prKey,
+      // Re-read inside the per-PR lock: the pre-lock snapshot may predate a concurrent insert.
+      readRows: () => merges.find({ pr_key: prKey }),
+      fetchFailures: (s) => fetchMergeGroupFailures(repo, number, s, token),
+      prFiles: () => fetchPrFiles(repo, number, token, 30_000),
+      // Issue #1474: the live trial-merge runner — this PR's head merged with the current base alone.
+      trialMergeAlone: (checks, head) => fetchTrialMergeAlone(repo, number, checks, head, token),
+      otherPrFiles: async () => {
+        const out: string[][] = [];
+        for (const status of ["queued", "merging", "waiting_merge"]) {
+          for (const o of await prs(data).find({ status, repo })) {
+            if (o.pr_key === prKey || out.length >= 8) continue;
+            const files = await fetchPrFiles(o.repo, o.number, token, 30_000).catch(() => null);
+            if (files) out.push(files);
+          }
+        }
+        return out;
+      },
+      insert: async (row) => {
+        await merges.insert({ pr_key: prKey, ...row, at: now() });
+      },
+    },
+    st,
+    since,
+  );
+}
+
+/** Decide what to do with a PR the process enqueued (parked at `wait-landed`), from its current
+ *  GitHub merge state:
+ *   • `landed`  — the queue merged it → publish `merge-landed` (advance to mark-merged).
+ *   • `evicted` — it fell out of the queue → publish `merge-evicted` so the process re-arms the
+ *     merge poller and the mergeable gate re-runs (auto-rebase for a conflict, `fix-ci` for a red
+ *     required check, re-enqueue otherwise). Two independent signals mean "evicted": a live merge
+ *     CONFLICT (`DIRTY`) — observable even in token mode — OR ground-truth `mergeQueueEntry === false`,
+ *     i.e. the base branch has a native GitHub merge queue but the PR is no longer enrolled in it.
+ *     The latter is what catches the #702 wedge: a PR evicted because required checks FAILED on the
+ *     speculative `merge_group` commit is NOT `DIRTY` (its head reverts to BLOCKED/UNSTABLE/CLEAN),
+ *     so inferring from `mergeStateStatus` alone kept it waiting out the full `landedWaitTimeout`
+ *     then pulled in a human, instead of auto-re-driving `fix-ci`.
+ *   • `waiting` — still legitimately in the queue. A queuing PR is frequently reported
+ *     BLOCKED/UNSTABLE (a pending queue check) — that is NOT eviction. `mergeQueueEntry` is only
+ *     `false` when the queue definitively dropped it; `null` (unprobed / token GraphQL error / a
+ *     Mergify/plain repo with no native queue) leaves the #556 `landedWaitTimeout` backstop to
+ *     handle a genuinely-never-lands wedge, so we never falsely evict there. */
+/** Issue #1474: how long a `queued` PR may go without a CONFIRMED native merge-queue entry
+ *  (`mergeQueueEntry !== true`) on a repo that does not land through Mergify before the queued pass
+ *  treats it as evicted and re-arms it. Bounds the "queued but not actually in any queue" status. */
+export const QUEUED_WITHOUT_ENTRY_WINDOW_MS = 20 * 60_000;
+
+/** Pure (issue #1474): a `queued` PR that is still "waiting" by {@link queuedVerdict} but has had no
+ *  confirmed merge-queue entry for longer than {@link QUEUED_WITHOUT_ENTRY_WINDOW_MS} since its last
+ *  enqueue attempt (`since`). A Mergify-landed repo has no native queue (its entry is never probed),
+ *  so it is exempt — its own `landedWaitTimeout` backstop applies. */
+export function queuedWithoutEntryOverdue(
+  st: Pick<PrState, "merged" | "mergeQueueEntry">,
+  since: string | null | undefined,
+  landMethod: string | null,
+  nowMs: number,
+  windowMs: number = QUEUED_WITHOUT_ENTRY_WINDOW_MS,
+): boolean {
+  if (st.merged || st.mergeQueueEntry === true) return false;
+  if (landMethod === null || landMethod === "mergify-queue") return false;
+  const sinceMs = Date.parse(since ?? "");
+  return Number.isFinite(sinceMs) && nowMs - sinceMs > windowMs;
+}
+
+/** Issue #1474: audit outcome recorded each time a `queued` PR is re-armed for a missing queue entry. */
+export const NO_ENTRY_EVICTED_OUTCOME = "no-entry-evicted";
+/** Issue #1474: how many missing-entry re-arms a PR gets (since its last `merged` row) before the
+ *  poller stops re-enqueueing and leaves the landed-wait timeout to escalate. */
+export const MAX_NO_ENTRY_EVICTIONS = 3;
+
+/** Pure (issue #1474): true once a PR has used up its {@link MAX_NO_ENTRY_EVICTIONS} missing-entry re-arms. */
+export function noEntryEvictionsExhausted(rows: readonly { id?: unknown; outcome?: unknown }[], max: number = MAX_NO_ENTRY_EVICTIONS): boolean {
+  let lastMerged = Number.NEGATIVE_INFINITY;
+  for (const r of rows) if (r.outcome === "merged") lastMerged = Math.max(lastMerged, Number(r.id));
+  return rows.filter((r) => r.outcome === NO_ENTRY_EVICTED_OUTCOME && Number(r.id) > lastMerged).length >= max;
+}
+
+/** Pure (issue #1474 review): a non-conflict, confirmed queue absence (`mergeQueueEntry === false`)
+ *  with no classified merge-group failure behind it. Such re-arms charge the SAME bounded
+ *  {@link MAX_NO_ENTRY_EVICTIONS} budget as an overdue missing entry, in the poller and the landed probe. */
+export function unexplainedQueueAbsence(st: Pick<PrState, "mergeQueueEntry" | "mergeStateStatus">, classification: unknown): boolean {
+  return st.mergeQueueEntry === false && st.mergeStateStatus !== "DIRTY" && classification == null;
+}
+
+/** Per-PR first unconfirmed-membership observation, keyed to its enqueue generation (`since`). */
+const UNCONFIRMED_ENTRY_SINCE = new Map<string, { since: string | null; firstAt: string }>();
+
+/** Issue #1474: record/clear the first time this enqueue generation was seen WITHOUT a confirmed
+ *  queue entry; returns that instant (ISO), or null while membership is confirmed. A new generation
+ *  (`since` changed) restarts the window. Process restarts restart it too (conservative: later eviction). */
+export function trackUnconfirmedEntry(
+  map: Map<string, { since: string | null; firstAt: string }>,
+  prKey: string,
+  since: string | null,
+  entry: boolean | null | undefined,
+  nowMs: number,
+): string | null {
+  if (entry === true || since === null) {
+    map.delete(prKey);
+    return null;
+  }
+  const cur = map.get(prKey);
+  if (cur && cur.since === since) return cur.firstAt;
+  const firstAt = new Date(nowMs).toISOString();
+  map.set(prKey, { since, firstAt });
+  return firstAt;
+}
+
+export function queuedVerdict(st: PrState): "landed" | "evicted" | "waiting" {
+  if (st.merged) return "landed";
+  // A live conflict is an eviction (works in token mode, where `mergeQueueEntry` is unprobed).
+  if (st.mergeStateStatus === "DIRTY") return "evicted";
+  // Ground-truth: enrolled in a native merge queue and now gone → evicted for ANY reason (a red
+  // `merge_group` build, base moved, manual dequeue), not just a conflict (#702).
+  if (st.mergeQueueEntry === false) return "evicted";
+  return "waiting";
+}
+
+/** The subset of a Camunda-8 `/v2/jobs/search` result item this app reads. `worker` is the
+ * leasing worker's name (empty/absent until an agent activates the job); `deadline` is the
+ * activation lock's expiry (ISO ts). */
+export interface JobSearchItem {
+  worker?: string;
+  deadline?: string | null;
+  state?: string;
+  /** The job's `zeebe:taskDefinition` type — read to defensively re-filter the wire `$in` type
+   * filter so a non-agent job can never masquerade as a leasing convergence agent. */
+  type?: string;
+  /** The owning process instance — keyed into the activation ledger (issue #879). */
+  processInstanceKey?: string;
+  /** The engine job key — the unique id of THIS job attempt. The activation ledger uses it to tell one
+   * attempt of a retrying agent task from the next (issue #879 review). */
+  jobKey?: string;
+  /** The job's BPMN element — keys a delivery-graph node's ledger row (issue #1016). */
+  elementId?: string;
+  /** The owning process definition — identifies a compiled delivery-graph job (issue #1016). */
+  processDefinitionId?: string;
+}

@@ -3,7 +3,8 @@
 // the loop to wait out the review-wait timeout for a review that was never requested.
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
-import { maybeRerequestReview, type PullRequest, type ReviewNudgeOps } from "./service.ts";
+import { type PullRequest } from "./prSubmit.ts";
+import { maybeRerequestReview, type ReviewNudgeOps } from "./reviewStage.ts";
 
 function memData() {
   const updates: Record<string, unknown>[] = [];

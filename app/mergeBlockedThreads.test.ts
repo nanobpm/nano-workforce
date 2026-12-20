@@ -20,7 +20,7 @@ import { assert, assertEquals } from "#test-assert";
 import { memHeldQuery } from "../test/memHeldQuery.ts";
 import { memStatusCas } from "../test/memStatusCas.ts";
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
-import { pollMerges } from "./service.ts";
+import { pollMerges } from "./mergeStage.ts";
 
 /** A single-page GraphQL review-threads payload with `n` unresolved threads, for the gh stub. */
 function graphqlThreads(n: number): string {

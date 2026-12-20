@@ -29,6 +29,8 @@ import {
   updateBranchRef,
 } from "../../app/github.ts";
 import { processInstanceActive } from "../../app/instanceLiveness.ts";
+import { parsePr } from "../../app/prParse.ts";
+import { abandonClosedPr } from "../../app/prTermination.ts";
 import { CHURN_WINDOW, type ChurnRound, detectChurn } from "../../app/roundChurn.ts";
 import {
   agentInstanceRan,
@@ -38,7 +40,6 @@ import {
   isAddressedStatus,
   redCiRoute,
 } from "../../app/roundProgress.ts";
-import { abandonClosedPr, parsePr } from "../../app/service.ts";
 import { WorldStore } from "../../app/world/index.ts";
 import { attemptNoAdvanceSelfHeal, type SelfHealResult } from "../../app/world/selfHeal.ts";
 import type { WorkerInputs, WorkerOutputs } from "../../nano-generated/worker-io.d.ts";

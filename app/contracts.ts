@@ -139,35 +139,35 @@ export const ENV_CONTRACTS = {
   NANO_PR_MAX_ROUNDS: {
     category: "env",
     name: "NANO_PR_MAX_ROUNDS",
-    owner: "app/service.ts",
+    owner: "app/serviceConfig.ts",
     semantics: "Maximum review rounds before a PR escalates.",
     default: "20",
   },
   NANO_PR_MAX_CI_FIX_ROUNDS: {
     category: "env",
     name: "NANO_PR_MAX_CI_FIX_ROUNDS",
-    owner: "app/service.ts",
+    owner: "app/serviceConfig.ts",
     semantics: "Maximum CI-fix attempts per PR.",
     default: "3",
   },
   NANO_PR_MAX_REBASE_ROUNDS: {
     category: "env",
     name: "NANO_PR_MAX_REBASE_ROUNDS",
-    owner: "app/service.ts",
+    owner: "app/serviceConfig.ts",
     semantics: "Maximum rebase attempts per PR.",
     default: "3",
   },
   NANO_PR_MAX_MERGE_RETRIES: {
     category: "env",
     name: "NANO_PR_MAX_MERGE_RETRIES",
-    owner: "app/service.ts",
+    owner: "app/serviceConfig.ts",
     semantics: "Maximum transient base/head-moved merge-race retries per PR before escalating.",
     default: "5",
   },
   NANO_PR_MAX_ACK_RETRIES: {
     category: "env",
     name: "NANO_PR_MAX_ACK_RETRIES",
-    owner: "app/service.ts",
+    owner: "app/serviceConfig.ts",
     semantics:
       "Maximum bounded review-round re-dispatches the convergence loop makes to auto-ack unacked suppressed advisories before escalating to a human (#796); 0 escalates on the first ack-only block.",
     default: "2",
@@ -175,7 +175,7 @@ export const ENV_CONTRACTS = {
   NANO_PR_MAX_ADVERSARIAL_PASSES: {
     category: "env",
     name: "NANO_PR_MAX_ADVERSARIAL_PASSES",
-    owner: "app/service.ts",
+    owner: "app/serviceConfig.ts",
     semantics:
       "Maximum local adversarial-review agent passes per convergence round before the round parks for a Copilot review (#844); non-blank findings re-dispatch review-round. 0 disables the stage.",
     default: "1",
@@ -183,7 +183,7 @@ export const ENV_CONTRACTS = {
   NANO_PR_ADVERSARIAL_ROUNDS: {
     category: "env",
     name: "NANO_PR_ADVERSARIAL_ROUNDS",
-    owner: "app/service.ts",
+    owner: "app/serviceConfig.ts",
     semantics:
       "Per-PR adversarial-review budget (#1361): the stage runs only in convergence rounds 1..N, in addition to the per-round NANO_PR_MAX_ADVERSARIAL_PASSES cap. 0 disables the stage.",
     default: "2",
@@ -191,7 +191,7 @@ export const ENV_CONTRACTS = {
   NANO_PR_MAX_MERGE_STALL_ROUNDS: {
     category: "env",
     name: "NANO_PR_MAX_MERGE_STALL_ROUNDS",
-    owner: "app/service.ts",
+    owner: "app/serviceConfig.ts",
     semantics:
       "Maximum mergeable-wait-timeout stall-probe re-derivations (dead-poller backstop, #636) AND `waiting`-verdict re-poll probes (#774) before escalating; 0 escalates on the first stall.",
     default: "3",
@@ -199,7 +199,7 @@ export const ENV_CONTRACTS = {
   NANO_PR_REVIEW_WAIT_TIMEOUT: {
     category: "env",
     name: "NANO_PR_REVIEW_WAIT_TIMEOUT",
-    owner: "app/service.ts",
+    owner: "app/serviceConfig.ts",
     semantics: "How long to wait for a review before nudging/escalating (FEEL/ISO-8601 duration).",
     default: "PT30M",
   },
@@ -361,41 +361,41 @@ export const ENV_CONTRACTS = {
   NANO_PR_REVIEW_NUDGE_MINUTES: {
     category: "env",
     name: "NANO_PR_REVIEW_NUDGE_MINUTES",
-    owner: "app/service.ts",
+    owner: "app/serviceConfig.ts",
     semantics: "Minutes between review nudges.",
   },
   NANO_PR_MERGE_LANDED_WAIT_TIMEOUT: {
     category: "env",
     name: "NANO_PR_MERGE_LANDED_WAIT_TIMEOUT",
-    owner: "app/service.ts",
+    owner: "app/serviceConfig.ts",
     semantics:
       "How long the merge loop waits for a queued PR to actually land before escalating (FEEL/ISO-8601 duration).",
   },
   NANO_PR_MERGEABLE_WAIT_TIMEOUT: {
     category: "env",
     name: "NANO_PR_MERGEABLE_WAIT_TIMEOUT",
-    owner: "app/service.ts",
+    owner: "app/serviceConfig.ts",
     semantics:
       "How long the merge loop waits for the poller's `merge-ready` before the stall-probe timer arm fires (dead-poller backstop, #636; FEEL/ISO-8601 duration).",
   },
   NANO_PR_DEPS_WAIT_TIMEOUT: {
     category: "env",
     name: "NANO_PR_DEPS_WAIT_TIMEOUT",
-    owner: "app/service.ts",
+    owner: "app/serviceConfig.ts",
     semantics:
       "How long the merge loop waits at `wait-deps` for recorded dependencies to merge before escalating to a human (#1134; ISO-8601 duration, default PT24H).",
   },
   NANO_PR_MERGEABLE_REPOLL_INTERVAL: {
     category: "env",
     name: "NANO_PR_MERGEABLE_REPOLL_INTERVAL",
-    owner: "app/service.ts",
+    owner: "app/serviceConfig.ts",
     semantics:
       "How long the merge loop waits before re-deriving mergeability when `gw-mergeable` sees an async-`UNKNOWN` `\"waiting\"` verdict, instead of escalating to a human (#774; bounded by `NANO_PR_MAX_MERGE_STALL_ROUNDS`; FEEL/ISO-8601 duration).",
   },
   NANO_PR_CHECKS_PENDING_TIMEOUT: {
     category: "env",
     name: "NANO_PR_CHECKS_PENDING_TIMEOUT",
-    owner: "app/service.ts",
+    owner: "app/serviceConfig.ts",
     semantics:
       "How long the merge loop lets a PR's checks stay pending on one head (measured from the first probe that saw them pending; reset when the head moves) before escalating with the pending check names. Pending-check re-polls are NOT charged to `NANO_PR_MAX_MERGE_STALL_ROUNDS` (#1215; FEEL/ISO-8601 duration).",
     default: "PT90M",
@@ -403,21 +403,21 @@ export const ENV_CONTRACTS = {
   NANO_PR_AUTO_MERGE: {
     category: "env",
     name: "NANO_PR_AUTO_MERGE",
-    owner: "app/service.ts",
+    owner: "app/serviceConfig.ts",
     semantics: "Whether the app auto-merges a converged PR (1/0).",
     default: "1",
   },
   NANO_PR_MERGE_METHOD: {
     category: "env",
     name: "NANO_PR_MERGE_METHOD",
-    owner: "app/service.ts",
+    owner: "app/serviceConfig.ts",
     semantics: "Merge method for auto-merge (squash|merge|rebase).",
     default: "squash",
   },
   NANO_PR_MERGE_ADMIN: {
     category: "env",
     name: "NANO_PR_MERGE_ADMIN",
-    owner: "app/service.ts",
+    owner: "app/serviceConfig.ts",
     semantics: "Whether to merge with admin override (1/0).",
     default: "0",
   },
@@ -952,7 +952,7 @@ export const TYPE_CONTRACTS = {
     name: "DurableResumeRegistry",
     owner: "app/durableResume.ts",
     semantics:
-      "The `durable-resume` ENROLMENT GATE (issue #325, ADR 0062 Slice 5/5, the INTEGRATION slice). `durable-resume` is a worker attribute declared at enrolment (ADR 0056 §7 — capability gates enrolment, NEVER the routing token `network.role#seat`), recorded per worker instance in `worker_durable_resume` (migration 052). The enrol door (`operations/enrolAgenticWorker.ts`) records it via `recordEnrolment`; `app/service.ts` consults `fleetSupportsDurableResume` before emitting the world-restore `commitSha` (the `io.nanobpm.agentTask.repository` envelope) so a re-leased `senior:pr-review` round RESUMES only on a participating fleet and gracefully DEGRADES (redriven from scratch) otherwise. Consume this ONE module for the durable-resume gate — do not re-declare a synonym or read the flag off a second store.",
+      "The `durable-resume` ENROLMENT GATE (issue #325, ADR 0062 Slice 5/5, the INTEGRATION slice). `durable-resume` is a worker attribute declared at enrolment (ADR 0056 §7 — capability gates enrolment, NEVER the routing token `network.role#seat`), recorded per worker instance in `worker_durable_resume` (migration 052). The enrol door (`operations/enrolAgenticWorker.ts`) records it via `recordEnrolment`; `app/prProjection.ts` consults `fleetSupportsDurableResume` before emitting the world-restore `commitSha` (the `io.nanobpm.agentTask.repository` envelope) so a re-leased `senior:pr-review` round RESUMES only on a participating fleet and gracefully DEGRADES (redriven from scratch) otherwise. Consume this ONE module for the durable-resume gate — do not re-declare a synonym or read the flag off a second store.",
     module: "app/durableResume.ts",
   },
   HarnessProtocolRegistry: {

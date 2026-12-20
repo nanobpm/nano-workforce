@@ -15,8 +15,8 @@
 import type { AppJobHandler } from "@nanobpm/urban";
 import { fetchPrState } from "../../app/github.ts";
 import { type IssueComment, listIssueComments } from "../../app/issuePrLink.ts";
+import { classifyMergeGroupEviction, NO_ENTRY_EVICTED_OUTCOME, noEntryEvictionsExhausted, queuedVerdict, unexplainedQueueAbsence } from "../../app/mergeStage.ts";
 import { mergifyQueueState } from "../../app/mergifyEnqueue.ts";
-import { classifyMergeGroupEviction, NO_ENTRY_EVICTED_OUTCOME, noEntryEvictionsExhausted, queuedVerdict, unexplainedQueueAbsence } from "../../app/service.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
 type In = WorkerInputs["pr.landed-probe"];

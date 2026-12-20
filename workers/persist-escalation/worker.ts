@@ -24,9 +24,12 @@ import { agentSlaEscalationQuestion } from "../../app/agentSlaEscalation.ts";
 import { supervisorPush } from "../../app/authFaultEscalation.ts";
 import { classifyEscalation } from "../../app/escalationTaxonomy.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
+import { parsePr } from "../../app/prParse.ts";
+import { ORPHANED_PR_STATUS } from "../../app/prProjection.ts";
+import { ensurePr } from "../../app/prSubmit.ts";
+import { terminatePrLoop } from "../../app/prTermination.ts";
 import { getRunAgentSla } from "../../app/runAgentSla.ts";
 import { serialTx } from "../../app/serialTx.ts";
-import { ensurePr, ORPHANED_PR_STATUS, parsePr, terminatePrLoop } from "../../app/service.ts";
 import { WORKSPACE_FAULT_KIND } from "../../app/workspaceFault.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 

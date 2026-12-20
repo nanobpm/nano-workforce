@@ -20,8 +20,12 @@ import { explicitAutoResolveEscalations } from "../app/autoResolveEscalations.ts
 import { type AdoptionRequest, adoptedEffectiveSettings, customInstructionsWarnings, maxRoundsClampWarnings, reconcileAdoption } from "../app/effectiveSettings.ts";
 import { clearFollowUpPolicy, parseFollowUpPolicy, setFollowUpPolicy } from "../app/followUps.ts";
 import { fetchIssueLabels } from "../app/github.ts";
+import { parsePr } from "../app/prParse.ts";
+import { submitPr } from "../app/prSubmit.ts";
+import { clampRounds } from "../app/rounds.ts";
 import { getRunAgentSla } from "../app/runAgentSla.ts";
-import { assertAdoptableHead, clampRounds, defaultAdoptHeadReader, MAX_ROUNDS, parsePr, submitPr } from "../app/service.ts";
+import { MAX_ROUNDS } from "../app/serviceConfig.ts";
+import { assertAdoptableHead, defaultAdoptHeadReader } from "../app/unmanagedPrPass.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
 
 export default defineOperation("startConvergenceLoop", async ({ body }, app) => {

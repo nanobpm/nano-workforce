@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { assertEquals, assertStringIncludes } from "#test-assert";
 import { deliveryNodeActivationJobType, getAgentJobActivation, recordAgentJobObservation } from "./agentActivationLedger.ts";
 import { deliveryNodeSlaCheck } from "./agentSlaEscalation.ts";
-import { pollAgentActivationsImpl } from "./service.ts";
+import { pollAgentActivationsImpl } from "./activationPasses.ts";
 import { currentWatchedJobKey, watchedTaskElement } from "../workers/agent-sla-check/worker.ts";
 import { AGENT_SLA_CHECK_MAX_INTERVAL } from "./deliveryGraphCompiler.ts";
 import { agentSlaCheckEvery } from "./deliveryRunner.ts";

@@ -10,7 +10,7 @@ import { bootPreMigrated } from "#test-boot";
 import type { DeliveryGraph } from "../nano-generated/api-io.d.ts";
 import { compileDeliveryGraphSemantic, DELIVERY_LOCK_GRANTED_MESSAGE_ID, LOCK_ACQUIRE_JOB_TYPE, LOCK_RELEASE_JOB_TYPE } from "./deliveryGraphCompiler.ts";
 import { buildDeliveryGraphRunRow, DELIVERY_PHASE, deliveryGraphRuns, LAUNCH_CLAIM_TTL_MS, settleEndedRunningRun } from "./deliveryGraphRun.ts";
-import { pollDeliveryGraphPhase } from "./service.ts";
+import { pollDeliveryGraphPhase } from "./deliveryPasses.ts";
 import { agentStepLockRunKey, agentsFeedingConvergeConnector, holdToEndDeadlocks, prepareDeliveryGraph, runDeliveryGraph } from "./deliveryRunner.ts";
 import { acquireRepoLock, LOCK_GRANTED_MESSAGE, releaseGraphRunLocksConfirmed, releaseRepoLock, releaseRepoLocksConfirmed } from "./repoLockStore.ts";
 

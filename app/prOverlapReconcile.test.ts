@@ -20,7 +20,7 @@ import {
   renderOverlapSection,
   significantFiles,
 } from "./prOverlap.ts";
-import { reconcileOverlapLeaders, retireOverlapPairEdges } from "./service.ts";
+import { reconcileOverlapLeaders, retireOverlapPairEdges } from "./overlapOrdering.ts";
 
 const policy = DEFAULT_OVERLAP_POLICY;
 const NOW = Date.parse("2026-12-16T05:00:00Z");
@@ -700,7 +700,7 @@ test("detectPrOverlaps aborts the merge-tree check's signal when its budget expi
 // Issue #1416: the policy descriptor and the whole-table overlap projection are read ONCE per poll
 // pass, not once per waiting_deps PR.
 test("a shared pass cache reads the policy and the overlap projection once across PRs", async () => {
-  const { newOverlapPassCache } = await import("./service.ts");
+  const { newOverlapPassCache } = await import("./overlapOrdering.ts");
   const { data, db, edge } = realDb([
     ["o/r#1", "waiting_review", 1],
     ["o/r#2", "waiting_deps", 1],
@@ -731,7 +731,7 @@ test("a shared pass cache reads the policy and the overlap projection once acros
 });
 
 test("a release invalidates the pass's projection so later PRs never render stale overlaps", async () => {
-  const { newOverlapPassCache } = await import("./service.ts");
+  const { newOverlapPassCache } = await import("./overlapOrdering.ts");
   const { data, db, edge } = realDb([
     ["o/r#1", "waiting_review", 9],
     ["o/r#2", "waiting_deps", 1],

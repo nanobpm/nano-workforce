@@ -10,8 +10,8 @@
 //   • Copilot still reviewing    → `reviewExtend` (bounded) → re-arm the wait;
 //   • otherwise                  → escalate as before.
 import type { AppJobHandler } from "@nanobpm/urban";
+import { defaultReviewTimeoutReads, type ReviewTimeoutReads, reconcileReviewTimeout } from "../../app/reviewStage.ts";
 import { REVIEW_WAIT_MAX_EXTENSIONS, reviewTimeoutExtension } from "../../app/reviewWait.ts";
-import { defaultReviewTimeoutReads, type ReviewTimeoutReads, reconcileReviewTimeout } from "../../app/service.ts";
 import type { WorkerInputs, WorkerOutputs } from "../../nano-generated/worker-io.d.ts";
 
 type In = WorkerInputs["pr.review-timeout-reconcile"];

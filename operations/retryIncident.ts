@@ -37,10 +37,10 @@
 // the projected MCP tool surface (`x-mcp`, see app/mcpExclusions.test.ts).
 
 import type { DataLayer } from "@nanobpm/urban";
+import { fetchActiveIncident, type IncidentSearchItem } from "../app/activationPasses.ts";
 import { engineHeaders } from "../app/engineAuth.ts";
 import { resolveEngineAddress } from "../app/enginePreflight.ts";
 import { resolveTrackedInstance } from "../app/instanceTracking.ts";
-import { fetchActiveIncident, type IncidentSearchItem } from "../app/service.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
 
 // The engine REST base + auth the remedy calls run against, resolved ONCE at module load exactly as

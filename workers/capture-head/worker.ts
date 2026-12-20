@@ -38,8 +38,8 @@ import { classifyPrHead, forkRefusal, workspaceRepoFor } from "../../app/forkPr.
 import { captureFrictionFromJob } from "../../app/friction.ts";
 import { fetchBranchHead, fetchPrHead } from "../../app/github.ts";
 import { classifyGithubError, describeGithubFailure, isoSeconds, transientRetryDelaySeconds } from "../../app/githubTransient.ts";
+import { parsePr } from "../../app/prParse.ts";
 import { AGENT_TASK_NS, flattenAgentTaskEnvelope, repoEnvelopeVars } from "../../app/repoEnvelope.ts";
-import { parsePr } from "../../app/service.ts";
 import type { WorkerInputs, WorkerOutputs } from "../../nano-generated/worker-io.d.ts";
 import { type HeadReader, makeDefaultReadHead } from "../progress-check/worker.ts";
 

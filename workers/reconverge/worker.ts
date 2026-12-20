@@ -17,8 +17,10 @@ import type { AppJobHandler } from "@nanobpm/urban";
 import { classifyPrLiveness, fetchPrHead, fetchPrState } from "../../app/github.ts";
 import { recordMergedOnce } from "../../app/mergeAudit.ts";
 import { parsePr } from "../../app/prParse.ts";
+import { submitPr } from "../../app/prSubmit.ts";
+import { abandonClosedPr, releasePrRunLockBestEffort } from "../../app/prTermination.ts";
 import { maybeStartRetro } from "../../app/retro.ts";
-import { abandonClosedPr, PERSISTED_MAX_ROUNDS, releasePrRunLockBestEffort, submitPr } from "../../app/service.ts";
+import { PERSISTED_MAX_ROUNDS } from "../../app/serviceConfig.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
 // Input typed off the model data envelope (`ReconvergeIn` in merge-loop.bpmn) — ADR 0040.

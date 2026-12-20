@@ -7,7 +7,8 @@ import { fileURLToPath } from "node:url";
 import type { DataLayer } from "@nanobpm/urban";
 import { assertEquals } from "#test-assert";
 import { isMergeReady, overlapHold, overlapHoldReason, overlapStatusReason, readOverlapsByPr } from "./prOverlap.ts";
-import { addOverlapDependency, releaseOverlapEdgesOnDepsTimeout, reevaluateOverlapOrdering, restoreDepsWaitAfterTimeout, unionDependencies } from "./service.ts";
+import { addOverlapDependency, releaseOverlapEdgesOnDepsTimeout, reevaluateOverlapOrdering, restoreDepsWaitAfterTimeout } from "./overlapOrdering.ts";
+import { unionDependencies } from "./prSubmit.ts";
 
 const noBodies = { fetchBody: async () => null, updateBody: async () => {} };
 const noRefresh = { refreshBodies: async () => {} };
