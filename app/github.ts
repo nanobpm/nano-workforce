@@ -5460,6 +5460,15 @@ export function annotationExcerpt(json: string, max = 25): string {
   return lines.slice(0, max).join("\n");
 }
 
+/** A test/report row that records SUCCESS (issue #1433 review): the unit runner's per-file `ok`
+ * row and its "slowest" timing report (`scripts/run-unit-tests.ts`), a TAP `ok N` assertion, and a
+ * TAP `# pass`/`# fail 0` summary. Such rows name files that PASSED, so they are never failure
+ * evidence — neither as a trigger (a filename containing "fail") nor as trailing context. */
+function isSuccessRow(line: string): boolean {
+  const l = line.trim();
+  return /^ok\s+[\d.]+s\s+\S/.test(l) || /^[\d.]+s\s+\S+$/.test(l) || /^ok\s+\d+\b/.test(l) || /^#\s*(pass|fail\s+0$|todo|skipped|cancelled\s+0$)/i.test(l);
+}
+
 /** Pure: the error-bearing tail of a job log (timestamps stripped), at most `max` lines. Each
  * error-bearing line keeps `context` following lines, so a multiline diagnostic (e.g.
  * check-migrations' header line followed by `prefix … is used by …: <files>`) keeps its evidence. */
@@ -5467,7 +5476,7 @@ export function logExcerpt(log: string, max = 25, context = 3): string {
   const lines = log
     .split(/\r?\n/)
     .map((l) => l.replace(/^\d{4}-\d{2}-\d{2}T[\d:.]+Z\s?/, ""))
-    .filter((l) => l.trim() !== "" && !l.startsWith("##[group]") && !l.startsWith("##[endgroup]"));
+    .filter((l) => l.trim() !== "" && !l.startsWith("##[group]") && !l.startsWith("##[endgroup]") && !isSuccessRow(l));
   const keep = new Set<number>();
   lines.forEach((l, i) => {
     if (!/error|fail|duplicate|✖|not ok/i.test(l)) return;

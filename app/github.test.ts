@@ -2491,3 +2491,23 @@ test("resolveReviewThread: a non-rate-limit GraphQL error is a definitive false"
     Promise.resolve(new Response(JSON.stringify({ errors: [{ type: "FORBIDDEN", message: "nope" }] }), { status: 200 }))) as typeof fetch;
   assertEquals(await withTokenFetch(errored, () => resolveReviewThread("o/r", 7, "T_1", "tok")), false);
 });
+
+test("logExcerpt excludes passing runner rows from failure evidence (issue #1433 review)", () => {
+  const log = [
+    "ok         1.2s  app/failover.test.ts",
+    "FAIL       2.0s  app/merge.test.ts",
+    "ok         0.4s  app/other.test.ts",
+    "ok         0.3s  app/third.test.ts",
+    "ok 1 - failsafe holds",
+    "# pass 3",
+    "1 files in 9s (concurrency 4); slowest:",
+    "     2.0s  app/failsafe.test.ts",
+    "1 file(s) failed or timed out: app/merge.test.ts",
+  ].join("\n");
+  const got = logExcerpt(log, Number.POSITIVE_INFINITY);
+  assertEquals(got.includes("failover"), false);
+  assertEquals(got.includes("other.test"), false);
+  assertEquals(got.includes("third.test"), false);
+  assertEquals(got.includes("failsafe"), false);
+  assertEquals(got.includes("app/merge.test.ts"), true);
+});
