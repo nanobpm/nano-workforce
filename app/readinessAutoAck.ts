@@ -152,7 +152,8 @@ export async function reconcileReadinessAutoAcks(
       }
       const competing = fresh.some((c) => c.id !== ours.id && c.reverted !== 1 && !(c.actor_kind === "agent" && c.actor_id === actorId));
       if (competing) {
-        await taskCompletions(data).delete(ours.id);
+        // Guarded: an operator revert landing after the re-read is a veto the delete must keep (review r4991208087).
+        await data.open().exec(`DELETE FROM "task_completions" WHERE "id" = ? AND "reverted" = 0`, [ours.id]);
         await release(r.id);
         log?.(`readiness auto-ack reconcile ${key}: another actor completed the task — steward attempt discarded`);
         continue;
