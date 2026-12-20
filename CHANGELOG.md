@@ -1,3 +1,21 @@
+## [0.310.0](https://github.com/nanobpm/nano-workforce/compare/v0.309.0...v0.310.0) (2026-12-20)
+
+### Features
+
+* **graph:** expose graph plan and intent staging via OpenAPI and CLI ([#1697](https://github.com/nanobpm/nano-workforce/issues/1697)) ([f6878bd](https://github.com/nanobpm/nano-workforce/commit/f6878bd248e9eda4c6394e678a733dc5fab9e6e2)), closes [#1576](https://github.com/nanobpm/nano-workforce/issues/1576)
+
+## [0.309.0](https://github.com/nanobpm/nano-workforce/compare/v0.308.0...v0.309.0) (2026-12-20)
+
+### Features
+
+* **claim:** issue assignment as a cross-instance claim for feature runs ([#1669](https://github.com/nanobpm/nano-workforce/issues/1669)) ([380c44d](https://github.com/nanobpm/nano-workforce/commit/380c44db70419914692424187226fae651991195)), closes [#1349](https://github.com/nanobpm/nano-workforce/issues/1349) [#1667](https://github.com/nanobpm/nano-workforce/issues/1667) [#1668](https://github.com/nanobpm/nano-workforce/issues/1668) [#1520](https://github.com/nanobpm/nano-workforce/issues/1520)
+
+## [0.308.0](https://github.com/nanobpm/nano-workforce/compare/v0.307.0...v0.308.0) (2026-12-20)
+
+### Features
+
+* **intent:** project compact agent-readable plans and source diagnostics ([#1694](https://github.com/nanobpm/nano-workforce/issues/1694)) ([31ebf4b](https://github.com/nanobpm/nano-workforce/commit/31ebf4ba86b2137275720df2621d7a90e1e64997)), closes [#1576](https://github.com/nanobpm/nano-workforce/issues/1576)
+
 ## [0.307.0](https://github.com/nanobpm/nano-workforce/compare/v0.306.0...v0.307.0) (2026-12-20)
 
 ### Features

@@ -11,7 +11,7 @@ import { ensureFreshHeadRun, fetchDraftTransitionCount, parseDraftTransitionCoun
 async function withFakeGh(
   isDraft: boolean,
   run: (log: () => string[]) => Promise<void>,
-  fail: { view?: boolean; undo?: boolean; draftAfterUndo?: boolean; undoNoop?: boolean; undoMsg?: string; readyFail?: boolean } = {},
+  fail: { view?: boolean; undo?: boolean; draftAfterUndo?: boolean; undoNoop?: boolean; undoMsg?: string; readyFail?: boolean; closeScript?: string } = {},
 ): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "fake-gh-"));
   const logFile = join(dir, "calls.log");
@@ -20,6 +20,7 @@ async function withFakeGh(
     "#!/bin/sh",
     'if [ "$1" = "--version" ]; then echo "gh version 2.60.0 (2026-01-01)"; exit 0; fi',
     `echo "$*" >> '${logFile}'`,
+    ...(fail.closeScript ? [fail.closeScript] : []),
     ...(fail.view ? ['if [ "$1" = "pr" ] && [ "$2" = "view" ]; then echo boom >&2; exit 1; fi'] : []),
     `if [ "$1" = "pr" ] && [ "$2" = "view" ]; then if grep -q -- '--undo' '${logFile}'; then echo '{"isDraft":${fail.draftAfterUndo ?? isDraft}}'; else echo '{"isDraft":${isDraft}}'; fi; exit 0; fi`,
     ...(fail.undo ? ['case "$*" in *--undo*) echo boom >&2; exit 1 ;; esac'] : []),
@@ -207,4 +208,82 @@ test("ensureFreshHeadRun toggle: ownership is re-proven after persistence, befor
       assertEquals(log().filter((l) => l === "pr ready 7 --repo acme/widgets").length, 0);
     });
   }
+});
+
+test("ensureFreshHeadRun reopen (issue #1257): marks closing before the close, and a reopen that never lands reports 'closed'", async () => {
+  await withFakeGh(false, async (log) => {
+    const order: string[] = [];
+    const res = await ensureFreshHeadRun(
+      "acme/widgets",
+      7,
+      "reopen",
+      undefined,
+      undefined,
+      async () => {
+        order.push(`marker-before-close:${log().filter((l) => l.startsWith("pr close")).length}`);
+      },
+      {
+        attempts: 2,
+        sleep: async () => {},
+        gh: async (args) => {
+          if (args[1] === "reopen") throw new Error("HTTP 502");
+          return JSON.stringify({ state: "CLOSED" });
+        },
+      },
+    );
+    assertEquals(res, "closed");
+    assertEquals(order, ["marker-before-close:0"]);
+    assertEquals(log().filter((l) => l.startsWith("pr close")), ["pr close 7 --repo acme/widgets"]);
+  });
+});
+
+for (const [name, closeScript] of [
+  ["an already-closed no-op close (a person closed it first)", `case "$*" in "pr close"*) echo '! Pull request acme/widgets#7 (t) is already closed' >&2; exit 0 ;; esac`],
+  ["a definite (non-timeout) close refusal on a PR a person closed", `case "$*" in "pr close"*) echo 'HTTP 403' >&2; exit 1 ;; esac`],
+] as const) {
+  test(`ensureFreshHeadRun reopen: ${name} never confirms the close or reopens — PR #1673 review`, async () => {
+    await withFakeGh(
+      false,
+      async () => {
+        let confirmed = false;
+        let reopened = false;
+        const res = await ensureFreshHeadRun("acme/widgets", 7, "reopen", undefined, undefined, async () => {}, {
+          attempts: 1,
+          sleep: async () => {},
+          gh: async () => {
+            reopened = true;
+            return "";
+          },
+        }, async () => {
+          confirmed = true;
+        });
+        assertEquals([res, confirmed, reopened], [false, false, false]);
+      },
+      { closeScript },
+    );
+  });
+}
+
+test("ensureFreshHeadRun reopen: a gh-reported (non-killed) failure after GitHub applied the close is reconciled, confirmed and reopened — PR #1673 review", async () => {
+  await withFakeGh(
+    false,
+    async () => {
+      let confirmed = false;
+      let reopened = false;
+      const res = await ensureFreshHeadRun("acme/widgets", 7, "reopen", undefined, undefined, async () => {}, {
+        attempts: 1,
+        sleep: async () => {},
+        gh: async () => {
+          reopened = true;
+          return "";
+        },
+      }, async () => {
+        confirmed = true;
+      });
+      assertEquals([res, confirmed, reopened], [true, true, true]);
+    },
+    {
+      closeScript: `case "$*" in "pr close"*) echo 'read: connection reset by peer' >&2; exit 1 ;; "pr view 7 --repo acme/widgets --json state,closedAt") echo "{\\"state\\":\\"CLOSED\\",\\"closedAt\\":\\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\\"}"; exit 0 ;; esac`,
+    },
+  );
 });

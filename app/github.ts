@@ -14,7 +14,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import type { EnqueuePostAttempt } from "./enqueueComment.ts";
-import { GithubReadError, githubCancelSignal, githubDeadlineMs, githubFetch, githubHttpErrorFrom, isReadOnlyGhCommand, recordGithubQuota, recordGithubQuotaFromRateLimit, retryAtFromHeaders, retryTransientGithub, scopedReadRetry, type TransientRetryOpts, throwOnGraphqlErrors } from "./githubTransient.ts";
+import { classifyGithubError, GithubReadError, githubCancelSignal, githubDeadlineMs, githubFetch, githubHttpErrorFrom, isReadOnlyGhCommand, recordGithubQuota, recordGithubQuotaFromRateLimit, retryAtFromHeaders, retryTransientGithub, scopedReadRetry, type TransientRetryOpts, throwOnGraphqlErrors } from "./githubTransient.ts";
 import { attributedSite, ghCommandClass, ghCommandPool, graphqlCostOfText, isRateLimited, recordGithubCall, requireSite, withRateLimitCost } from "./githubUsage.ts";
 import { isAmbiguousMergeSignal, isConfirmedMerged, isMergedOnGitHub } from "./mergedTruth.ts";
 
@@ -3601,7 +3601,52 @@ export function isNotFoundMessage(msg: string): boolean {
  * transport), `"stranded"` a draft toggle converted the PR to draft but could not mark it ready again,
  * `"held"` a draft toggle found the PR already draft (or could not prove its convert was its own), so it
  * left the draft alone — never mark ready / reopen a draft the app did not demonstrably create. */
-export type FreshHeadRunResult = boolean | "stranded" | "held";
+/** `"unconfirmed"` (reopen only, PR #1673 review): an ambiguous close failure whose outcome could not be
+ * read back — the close MAY have landed. The caller keeps its intent marker for reconciliation/escalation. */
+export type FreshHeadRunResult = boolean | "stranded" | "held" | "closed" | "unconfirmed";
+
+/** Bounds for {@link reopenPullRequestWithRetry} (issue #1257). */
+export interface ReopenRetryOpts {
+  /** Total reopen attempts (default 4). */
+  attempts?: number;
+  /** First backoff delay; doubles per attempt (default 2 s). */
+  baseDelayMs?: number;
+  sleep?: (ms: number) => Promise<void>;
+  /** The `gh` runner; tests inject it. Defaults to {@link runGh} with the fresh-head-run deadline. */
+  gh?: (args: string[]) => Promise<string>;
+}
+
+/** Reopen a PR that nwf itself closed, retrying with exponential backoff (issue #1257). A failed
+ * `gh pr reopen` may still have landed (lost response), so after each failure the PR's state is
+ * re-read: OPEN counts as success. Returns `false` only when every attempt failed and the PR is not
+ * confirmed open — the caller must then escalate, never treat the PR as abandoned. Never throws. */
+export async function reopenPullRequestWithRetry(repo: string, number: number | string, opts: ReopenRetryOpts = {}): Promise<boolean> {
+  // Fenced like every PR mutation: a cached CLOSED snapshot must not outlive a successful reopen.
+  return await withPrWrite(repo, number, () => reopenPullRequestWithRetryUnfenced(repo, number, opts));
+}
+
+async function reopenPullRequestWithRetryUnfenced(repo: string, number: number | string, opts: ReopenRetryOpts): Promise<boolean> {
+  const n = String(number);
+  const gh = opts.gh ?? ((args: string[]) => runGh(args, { site: "github.ensure-fresh-head-run", timeoutMs: FRESH_HEAD_RUN_TIMEOUT_MS }));
+  const attempts = Math.max(1, opts.attempts ?? 4);
+  const base = opts.baseDelayMs ?? 2_000;
+  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  for (let i = 0; i < attempts; i++) {
+    if (i > 0) await sleep(base * 2 ** (i - 1));
+    try {
+      await gh(["pr", "reopen", n, "--repo", repo]);
+      return true;
+    } catch {
+      try {
+        const v: unknown = JSON.parse(await gh(["pr", "view", n, "--repo", repo, "--json", "state"]));
+        if (v !== null && typeof v === "object" && Reflect.get(v, "state") === "OPEN") return true;
+      } catch {
+        // unreadable — retry the reopen
+      }
+    }
+  }
+  return false;
+}
 
 /** Deadline for every `gh` write in {@link ensureFreshHeadRun} (PR #1480 review): the poll loop awaits
  * these, so an unbounded hung `gh` would block reconciliation for every PR. */
@@ -3612,14 +3657,51 @@ export const FRESH_HEAD_RUN_TIMEOUT_MS = 30_000;
  * fresh run). gh transport only — headless token mode can't reliably drive these, so it no-ops
  * (the poller then simply keeps waiting, i.e. today's behaviour). Best-effort: resolves even on
  * failure so a transient error never wedges the merge-loop. */
+/** Clock-skew allowance when matching a PR's `closedAt` against the local close-request time. */
+const CLOSE_EVIDENCE_SKEW_MS = 5_000;
+
+/** `gh pr close` on an already-closed PR exits 0 with this diagnostic (PR #1673 review): a no-op close. */
+export function isAlreadyClosedNoop(stderr: string, stdout = ""): boolean {
+  return /^\s*!?\s*Pull request\b.*\bis already closed\s*$/im.test(`${stderr}\n${stdout}`);
+}
+
+/** Whether the PR is CLOSED with a `closedAt` at or after `sinceMs`; `null` when the state is UNREADABLE
+ * (unknown outcome — never conflated with a disproven close, PR #1673 review). */
+async function closedSince(n: string, repo: string, sinceMs: number): Promise<boolean | null> {
+  let v: unknown;
+  try {
+    v = JSON.parse(await runGh(["pr", "view", n, "--repo", repo, "--json", "state,closedAt"], { site: "github.ensure-fresh-head-run", timeoutMs: FRESH_HEAD_RUN_TIMEOUT_MS }));
+  } catch {
+    return null;
+  }
+  if (v === null || typeof v !== "object") return null;
+  const state = Reflect.get(v, "state");
+  if (state !== "CLOSED" && state !== "MERGED" && state !== "OPEN") return null;
+  const at = Date.parse(String(Reflect.get(v, "closedAt") ?? ""));
+  return state === "CLOSED" && Number.isFinite(at) && at >= sinceMs;
+}
+
+/** Pure (PR #1673 review): whether a failed `gh pr close` is AMBIGUOUS (timeout, network, 5xx —
+ * GitHub may have applied it) rather than a definite refusal (auth/permission/not-found), via the shared
+ * GitHub failure classifier. Rate-limit refusals are definite (never applied). Only an ambiguous failure may be reconciled against the PR's state. */
+export function isAmbiguousCloseFailure(stderr: string, timedOut: boolean): boolean {
+  const f = classifyGithubError(new GithubReadError(stderr.trim() || "gh pr close failed", { timedOut }));
+  // A rate-limit refusal is transient but DEFINITE: GitHub rejected the request, so the close never
+  // landed and a recent human close must not be adopted as app-owned (PR #1673 review).
+  return f.transient && f.cause !== "rate-limit" && f.cause !== "secondary-rate-limit";
+}
+
 export async function ensureFreshHeadRun(
   repo: string,
   number: number | string,
   action: FreshHeadRunAction,
   onConverted?: () => Promise<void>,
   verifyConverted?: () => Promise<boolean | null>,
+  onClosing?: () => Promise<void>,
+  reopenOpts?: ReopenRetryOpts,
+  onClosed?: () => Promise<void>,
 ): Promise<FreshHeadRunResult> {
-  return await withPrWrite(repo, number, () => ensureFreshHeadRunUnfenced(repo, number, action, onConverted, verifyConverted));
+  return await withPrWrite(repo, number, () => ensureFreshHeadRunUnfenced(repo, number, action, onConverted, verifyConverted, onClosing, reopenOpts, onClosed));
 }
 
 async function ensureFreshHeadRunUnfenced(
@@ -3631,6 +3713,13 @@ async function ensureFreshHeadRunUnfenced(
   // convert (`gh pr ready --undo` exits 0 on an already-draft PR). `false` → leave the draft alone.
   // `null` = the proof is UNREADABLE right now (not disproven).
   verifyConverted?: () => Promise<boolean | null>,
+  // Reopen only (issue #1257): persists the app's "I am closing this PR" marker BEFORE the close, so a
+  // crash or a failed reopen leaves durable evidence the merge path reopens from. Throws → no close.
+  onClosing?: () => Promise<void>,
+  reopenOpts?: ReopenRetryOpts,
+  // Reopen only: records that the close LANDED (vs. intent only), so an OPEN PR carrying the intent
+  // marker is re-nudged rather than treated as a completed close+reopen.
+  onClosed?: () => Promise<void>,
 ): Promise<FreshHeadRunResult> {
   if (!(await useGh())) return false;
   const n = String(number);
@@ -3700,8 +3789,30 @@ async function ensureFreshHeadRunUnfenced(
         }
       }
     } else {
-      await gh(["pr", "close", n, "--repo", repo]);
-      await gh(["pr", "reopen", n, "--repo", repo]);
+      // Issue #1257: once the close landed the PR MUST come back open — a swallowed reopen failure
+      // silently abandoned finished work. Retry with backoff; if it still fails report "closed" so
+      // the caller keeps its reopen-pending marker and the merge path reopens or escalates.
+      if (onClosing) await onClosing();
+      // PR #1673 review: only a close THIS call performed may authorize recovery. `gh pr close` exits 0
+      // on an already-closed PR (a person closed it after the caller's OPEN snapshot) with an
+      // `is already closed` diagnostic, and a definite refusal (non-timeout failure) closed nothing —
+      // neither is ours, so neither records the confirmed-close marker or reopens.
+      const closeStarted = Date.now();
+      const close = await runGhIncluding(["pr", "close", n, "--repo", repo], { site: "github.ensure-fresh-head-run", timeoutMs: FRESH_HEAD_RUN_TIMEOUT_MS });
+      if (close.ok && isAlreadyClosedNoop(close.stderr, close.stdout)) return false;
+      if (!close.ok) {
+        // PR #1673 review: a DEFINITE refusal (auth/permission/not-found) closed nothing — a CLOSED state read
+        // afterwards is someone else's close, so never reconcile it as ours. Only an AMBIGUOUS failure
+        // (timeout/network/5xx — GitHub may have applied it) is reconciled with evidence of THIS close:
+        // CLOSED with a `closedAt` no earlier than the request (minus clock skew). An unreadable outcome is
+        // "unconfirmed" (not disproven): the caller keeps its intent marker for escalation.
+        if (!isAmbiguousCloseFailure(close.stderr, close.timedOut)) return false;
+        const landed = await closedSince(n, repo, closeStarted - CLOSE_EVIDENCE_SKEW_MS);
+        if (landed === null) return "unconfirmed";
+        if (!landed) return false;
+      }
+      if (onClosed) await onClosed().catch(() => undefined);
+      return (await reopenPullRequestWithRetryUnfenced(repo, n, reopenOpts ?? { gh })) ? true : "closed";
     }
     return true;
   } catch {
