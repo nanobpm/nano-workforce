@@ -181,7 +181,7 @@ test("capacitySummary: 24h tiles from raw samples, 7d from the hourly rollup", (
 });
 
 test("sampleCapacity (poller pass) records the sweep's jobs and is change-only across passes", async () => {
-  const { sampleCapacity } = await import("./service.ts");
+  const { sampleCapacity } = await import("./activationPasses.ts");
   const db = memDb();
   const data = { source: () => ({ db }) } as never;
   const jobs = [{ type: "senior:feature", worker: null, firstSeenAt: iso(T0) }];

@@ -9,7 +9,7 @@ import { assertEquals } from "#test-assert";
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { ESCALATION_CONTEXT_UNAVAILABLE_QUESTION } from "./humanAssessment.ts";
 import { issueStateCommand } from "./readiness.ts";
-import { pollUserTasks } from "./service.ts";
+import { pollUserTasks } from "./escalationPasses.ts";
 import { readinessEscalationQuestion } from "./userTasks.ts";
 
 // biome-ignore lint/suspicious/noExplicitAny: in-memory table double, mirrors featureEscalation.test.ts
@@ -1998,7 +1998,7 @@ test("pollUserTasks: sibling readiness escalations without an elementInstanceKey
 });
 
 test("readinessPreflightLabel: same-origin http escalations name each probe's configured position (#1350)", async () => {
-  const { readinessPreflightLabel } = await import("./service.ts");
+  const { readinessPreflightLabel } = await import("./escalationPasses.ts");
   const probes = [
     { kind: "http", target: "https://example.com/a/secret1", match: { status: 200 } },
     { kind: "http", target: "https://example.com/b/secret2", match: { status: 200 } },
@@ -2019,7 +2019,7 @@ test("readinessPreflightLabel: same-origin http escalations name each probe's co
 });
 
 test("readinessPreflightLabel: a hung probe-position lookup still names the known blocker, without a number", async (t) => {
-  const { readinessPreflightLabel } = await import("./service.ts");
+  const { readinessPreflightLabel } = await import("./escalationPasses.ts");
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const probe = { kind: "http", target: "https://example.com/x", match: { status: 200 } };
   const engine = {
@@ -2036,7 +2036,7 @@ test("readinessPreflightLabel: a hung probe-position lookup still names the know
 });
 
 test("readinessPreflightLabel: a blank owning instance key does no lookup (never another run's probes)", async () => {
-  const { readinessPreflightLabel } = await import("./service.ts");
+  const { readinessPreflightLabel } = await import("./escalationPasses.ts");
   let calls = 0;
   const engine = {
     searchVariables: async () => { calls++; return [{ name: "readinessProbes", value: "[]" }]; },
@@ -2047,7 +2047,7 @@ test("readinessPreflightLabel: a blank owning instance key does no lookup (never
 });
 
 test("readinessPreflightLabel: sibling tasks share ONE configured-prerequisites lookup per instance", async () => {
-  const { readinessPreflightLabel } = await import("./service.ts");
+  const { readinessPreflightLabel } = await import("./escalationPasses.ts");
   let probeReads = 0;
   const probes = JSON.stringify([{ kind: "github-check", target: "o/r@main", match: { checkName: "build" } }]);
   const engine = {
@@ -2065,7 +2065,7 @@ test("readinessPreflightLabel: sibling tasks share ONE configured-prerequisites 
 });
 
 test("readinessPreflightLabel: a pre-#1350 task (no escalatedProbe) reads its own iteration's `probe`, not the root list", async () => {
-  const { readinessPreflightLabel } = await import("./service.ts");
+  const { readinessPreflightLabel } = await import("./escalationPasses.ts");
   const own = (n: number) => ({ kind: "github-check", target: "o/r@main", match: { checkName: `check-${n}` } });
   const engine = {
     searchVariables: async (q: { name: string; userTaskKey?: string }) => {
@@ -2107,7 +2107,7 @@ test("pollUserTasks: without a REST context a clipped probe is never re-read fro
 });
 
 test("readinessPreflightLabel: redacted command escalations name each probe's configured position (#1350)", async () => {
-  const { readinessPreflightLabel } = await import("./service.ts");
+  const { readinessPreflightLabel } = await import("./escalationPasses.ts");
   const probes = [
     { kind: "command", target: "curl -H 'Authorization: tok1' x" },
     { kind: "command", target: "curl -H 'Authorization: tok2' y" },
@@ -2132,7 +2132,7 @@ test("readinessPreflightLabel: redacted command escalations name each probe's co
 });
 
 test("pollUserTasks: preflight blocker lookups share one per-pass time budget, then fall back (#1520)", async () => {
-  const { readinessPreflightPassBudget } = await import("./service.ts");
+  const { readinessPreflightPassBudget } = await import("./escalationPasses.ts");
   const saved = readinessPreflightPassBudget.ms;
   readinessPreflightPassBudget.ms = 50;
   try {
@@ -2176,7 +2176,7 @@ test("pollUserTasks: preflight blocker lookups share one per-pass time budget, t
 });
 
 test("pollUserTasks: the preflight budget starts at the first lookup, not before slow discovery (#1520)", async () => {
-  const { readinessPreflightPassBudget } = await import("./service.ts");
+  const { readinessPreflightPassBudget } = await import("./escalationPasses.ts");
   const saved = readinessPreflightPassBudget.ms;
   readinessPreflightPassBudget.ms = 50;
   try {

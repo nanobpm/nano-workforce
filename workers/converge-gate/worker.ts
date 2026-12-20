@@ -119,11 +119,12 @@ import {
   runStartOnIssue,
   toFeedbackReview,
 } from "../../app/operatorFeedback.ts";
+import { parsePr } from "../../app/prParse.ts";
+import { prsTracking } from "../../app/prSubmit.ts";
 import { advanceGeneration, endAssessmentWaitRow, readinessWaitKeyFor, transitionWithReadinessWait } from "../../app/readinessWait.ts";
 import { ORPHANED_STATUS } from "../../app/reconcile.ts";
 import { isReviewMissingOrStale } from "../../app/reviewWait.ts";
 import { serialSection } from "../../app/serialTx.ts";
-import { parsePr, prsTracking } from "../../app/service.ts";
 import type { WorkerInputs, WorkerOutputs } from "../../nano-generated/worker-io.d.ts";
 import { type HeadReader, makeDefaultReadHead } from "../progress-check/worker.ts";
 

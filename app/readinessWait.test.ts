@@ -15,7 +15,7 @@ import { applyWaitTransition } from "../test/waitTransition.ts";
 import { withTrackingViews } from "../test/trackingViews.ts";
 import { READINESS_READY_MESSAGE } from "./readiness.ts";
 import { advanceGeneration, armReadinessWait, clearReadinessWait, endAssessmentWaitRow, readinessCorrelationKey, readinessWaitKeyFor, newerGeneration, STAMP_FENCE_SQL, transitionWithReadinessWait, WAIT_KEY_HELD_SQL } from "./readinessWait.ts";
-import { pollReviews, reconcileReviewTimeout } from "./service.ts";
+import { pollReviews, reconcileReviewTimeout } from "./reviewStage.ts";
 
 // biome-ignore lint/suspicious/noExplicitAny: minimal in-memory table double.
 type Row = Record<string, any>;
@@ -348,7 +348,7 @@ test("#1593 review: a strict owner+stage fence refuses a handoff staged after a 
 
 test("#1593 review: a review release queued behind an in-flight park transaction never releases the replaced key", async () => {
   const { serialTx } = await import("./serialTx.ts");
-  const { consumeReview } = await import("./service.ts");
+  const { consumeReview } = await import("./reviewStage.ts");
   const rows: Row[] = [{ pr_key: PR_KEY, process_key: "run", status: "waiting_review", last_review_id: 0 }];
   const { data } = memData(rows);
   await armReadinessWait(data, PR_KEY, "K1");

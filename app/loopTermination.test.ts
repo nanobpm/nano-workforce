@@ -14,16 +14,9 @@ import { join, relative } from "node:path";
 import { assert, assertEquals } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
 import { applyWaitTransition } from "../test/waitTransition.ts";
-import {
-  activePrs,
-  handoffWaitingMergeToConvergence,
-  isOrphanedPr,
-  ORPHANED_PR_STATUS,
-  recordOperatorCancelProvenance,
-  retireHandedOffMergeLoop,
-  retryPendingRetirements,
-  terminatePrLoop,
-} from "./service.ts";
+import { handoffWaitingMergeToConvergence, retireHandedOffMergeLoop } from "./mergeStage.ts";
+import { activePrs, isOrphanedPr, ORPHANED_PR_STATUS } from "./prProjection.ts";
+import { recordOperatorCancelProvenance, retryPendingRetirements, terminatePrLoop } from "./prTermination.ts";
 
 const ROOT = join(import.meta.dirname, "..");
 
@@ -37,7 +30,8 @@ const SANCTIONED_CANCEL_SITES: Record<string, { count: number; outcome: string }
   //     owner; the prior row (owner key + status) is restored, so the prior owner remains the outcome.
   // (c) `startMerge` failed handoff — cancels the merge instance THIS call just created when the lock
   //     rebind / owner write fails, so the convergence owner (unchanged row) remains the outcome.
-  "app/service.ts": { count: 3, outcome: "terminatePrLoop door + submitPr/startMerge rollbacks (prior owner kept)" },
+  "app/prTermination.ts": { count: 1, outcome: "terminatePrLoop door (successor named / terminal GitHub state)" },
+  "app/prSubmit.ts": { count: 2, outcome: "submitPr/startMerge rollbacks (prior owner kept)" },
   // Delivery-graph reconcile-before-relaunch: not a PR loop; cancels a duplicate original under the
   // stale-claim CAS lease so the run is relaunched (the successor) at-most-once.
   "app/deliveryGraphRun.ts": { count: 1, outcome: "duplicate original retired; relaunch is the successor" },

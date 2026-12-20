@@ -21,7 +21,7 @@ import { assertThatResponse, type TestApp } from "@nanobpm/urban-testkit";
 import { bootPreMigrated } from "#test-boot";
 import { deliveryGraphProposals } from "../app/deliveryGraphProposals.ts";
 import { deliveryGraphRuns } from "../app/deliveryGraphRun.ts";
-import { pollDeliveryGraphPhase } from "../app/service.ts";
+import { pollDeliveryGraphPhase } from "../app/deliveryPasses.ts";
 import { isDeliveryEscalationTwin } from "../app/deliveryHuman.ts";
 import type { DeliveryGraph } from "../nano-generated/api-io.d.ts";
 

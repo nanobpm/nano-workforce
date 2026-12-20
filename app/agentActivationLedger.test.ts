@@ -10,7 +10,7 @@ import {
   recordAgentJobObservation,
 } from "./agentActivationLedger.ts";
 import { DELIVERY_GRAPH_PROCESS_ID } from "./deliveryGraphCompiler.ts";
-import { agentActivationLedgerKey } from "./service.ts";
+import { agentActivationLedgerKey } from "./activationPasses.ts";
 import { memDataFor } from "../test/worldDb.ts";
 
 function ledger() {

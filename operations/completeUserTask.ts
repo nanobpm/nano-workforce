@@ -27,7 +27,7 @@
 // delegate narrows the validated shape and applies the shared human-completion contract.
 
 import { completeEscalationAsHuman } from "../app/agentCompletion.ts";
-import { unprojectedEscalationInstance } from "../app/service.ts";
+import { unprojectedEscalationInstance } from "../app/escalationPasses.ts";
 import { userTasks } from "../app/userTasks.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
 

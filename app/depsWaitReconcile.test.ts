@@ -6,7 +6,8 @@ import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import { memStatusCas } from "../test/memStatusCas.ts";
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
-import { openDepsWaitSubscriptions, pollMerges } from "./service.ts";
+import { pollMerges } from "./mergeStage.ts";
+import { openDepsWaitSubscriptions } from "./overlapOrdering.ts";
 
 function memData(): { data: DataLayer; stores: Record<string, any[]> } {
   const stores: Record<string, any[]> = {};

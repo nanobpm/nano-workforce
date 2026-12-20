@@ -30,6 +30,8 @@ import {
 } from "../../app/github.ts";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { processInstanceActive } from "../../app/instanceLiveness.ts";
+import { parsePr } from "../../app/prParse.ts";
+import { abandonClosedPr } from "../../app/prTermination.ts";
 import { readinessWaitKeyFor, transitionWithReadinessWait } from "../../app/readinessWait.ts";
 import { CHURN_WINDOW, type ChurnRound, detectChurn } from "../../app/roundChurn.ts";
 import {
@@ -41,7 +43,6 @@ import {
   redCiRoute,
 } from "../../app/roundProgress.ts";
 import { serialSection } from "../../app/serialTx.ts";
-import { abandonClosedPr, parsePr } from "../../app/service.ts";
 import { WorldStore } from "../../app/world/index.ts";
 import { attemptNoAdvanceSelfHeal, type SelfHealResult } from "../../app/world/selfHeal.ts";
 import type { WorkerInputs, WorkerOutputs } from "../../nano-generated/worker-io.d.ts";

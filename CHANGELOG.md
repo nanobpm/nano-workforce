@@ -1,3 +1,36 @@
+## [0.305.1](https://github.com/nanobpm/nano-workforce/compare/v0.305.0...v0.305.1) (2026-12-20)
+
+### Bug Fixes
+
+* **friction:** re-check fix records before each recurrence write ([#1684](https://github.com/nanobpm/nano-workforce/issues/1684)) ([6b9c768](https://github.com/nanobpm/nano-workforce/commit/6b9c768e78eb62cce1545df7ff307761de7133b6)), closes [#1607](https://github.com/nanobpm/nano-workforce/issues/1607)
+* **steward:** screen the full head review before authorizing a closer-look action ([#1570](https://github.com/nanobpm/nano-workforce/issues/1570)) ([eb87c99](https://github.com/nanobpm/nano-workforce/commit/eb87c992074cd00a0a1c3789c3caf53ab113f10f)), closes [#1523](https://github.com/nanobpm/nano-workforce/issues/1523)
+
+## [0.305.0](https://github.com/nanobpm/nano-workforce/compare/v0.304.0...v0.305.0) (2026-12-20)
+
+### Features
+
+* **intent:** validate and normalize explicit issue dependencies ([#1676](https://github.com/nanobpm/nano-workforce/issues/1676)) ([9f75d06](https://github.com/nanobpm/nano-workforce/commit/9f75d060c2a4f75a8cf83308a49585c53abda0f0)), closes [#1578](https://github.com/nanobpm/nano-workforce/issues/1578) [#1576](https://github.com/nanobpm/nano-workforce/issues/1576)
+
+### Code Refactoring
+
+* **graph:** extract the shared issue-to-merge lifecycle from sequenceIssues ([#1664](https://github.com/nanobpm/nano-workforce/issues/1664)) ([b893864](https://github.com/nanobpm/nano-workforce/commit/b893864abbc328f5e2a87112fd277bab862448b6)), closes [#1577](https://github.com/nanobpm/nano-workforce/issues/1577) [#1576](https://github.com/nanobpm/nano-workforce/issues/1576)
+* share one merge-tree conflict-path parser ([#1683](https://github.com/nanobpm/nano-workforce/issues/1683)) ([f4c9172](https://github.com/nanobpm/nano-workforce/commit/f4c91729b78730daa6a816ecb09f5f06129facb7)), closes [#1542](https://github.com/nanobpm/nano-workforce/issues/1542)
+
+## [0.304.0](https://github.com/nanobpm/nano-workforce/compare/v0.303.0...v0.304.0) (2026-12-20)
+
+### Features
+
+* **insights:** track conflict hot-spot files and file split issues for them ([#1506](https://github.com/nanobpm/nano-workforce/issues/1506)) ([04de6c5](https://github.com/nanobpm/nano-workforce/commit/04de6c55e71ade89d6c95dac7ab2d6f79e987e85)), closes [#1498](https://github.com/nanobpm/nano-workforce/issues/1498)
+* **steward:** auto-acknowledge readiness escalations whose blockers have cleared ([#1642](https://github.com/nanobpm/nano-workforce/issues/1642)) ([231da9b](https://github.com/nanobpm/nano-workforce/commit/231da9b7fd5466c9b960e08dc6f76431f42f1fe6)), closes [#1637](https://github.com/nanobpm/nano-workforce/issues/1637)
+
+### Bug Fixes
+
+* **friction:** resume analysis of sweeps left collected by an analyst timeout ([#1647](https://github.com/nanobpm/nano-workforce/issues/1647)) ([74361e5](https://github.com/nanobpm/nano-workforce/commit/74361e5f96b3441e1f7eceef15b1b0edbe4ed963)), closes [#1623](https://github.com/nanobpm/nano-workforce/issues/1623)
+
+### Documentation
+
+* **contracts:** register the ConflictStrategy policy type ([#1656](https://github.com/nanobpm/nano-workforce/issues/1656)) ([25d3e84](https://github.com/nanobpm/nano-workforce/commit/25d3e84c94f0e6c47c962ab7ac1c6d8a2b02a498)), closes [#1626](https://github.com/nanobpm/nano-workforce/issues/1626) [#1626](https://github.com/nanobpm/nano-workforce/issues/1626)
+
 ## [0.303.0](https://github.com/nanobpm/nano-workforce/compare/v0.302.0...v0.303.0) (2026-12-20)
 
 ### Features

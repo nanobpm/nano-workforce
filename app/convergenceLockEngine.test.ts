@@ -16,7 +16,7 @@ import acquire from "../workers/lock-acquire/worker.ts";
 import release from "../workers/lock-release/worker.ts";
 import { makeHandler as makeMarkMerged } from "../workers/mark-merged/worker.ts";
 import { rebindRepoLock, releaseRepoLocksConfirmed, wakeLockWaiter } from "./repoLockStore.ts";
-import { abandonClosedPr } from "./service.ts";
+import { abandonClosedPr } from "./prTermination.ts";
 
 const CONVERGE = readFileSync("resources/processes/convergence-loop.bpmn", "utf8");
 const MERGE = readFileSync("resources/processes/merge-loop.bpmn", "utf8");
