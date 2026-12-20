@@ -33,7 +33,7 @@ import { PR_TERMINAL_STATUSES } from "./pullRequestReadModel.ts";
 /** The cohort windows of the per-merged-PR / per-completed-feature report. */
 export const COMPUTE_RANGES = ["24h", "7d", "30d", "90d"] as const;
 export type ComputeRange = (typeof COMPUTE_RANGES)[number];
-const RANGE_MS: Record<ComputeRange, number> = { "24h": 86_400_000, "7d": 7 * 86_400_000, "30d": 30 * 86_400_000, "90d": 90 * 86_400_000 };
+export const RANGE_MS: Record<ComputeRange, number> = { "24h": 86_400_000, "7d": 7 * 86_400_000, "30d": 30 * 86_400_000, "90d": 90 * 86_400_000 };
 
 export function parseComputeRange(raw: string | null | undefined): ComputeRange | null {
   const v = (raw ?? "7d").trim();
@@ -167,7 +167,7 @@ export type ComputeDeliveriesReport = {
 
 // ── Loading & attribution ────────────────────────────────────────────────────────────────────
 
-interface UsageGroup {
+export interface UsageGroup {
   agent_instance_key: string;
   activation_key: string | null;
   job_key: string | null;
@@ -193,7 +193,7 @@ interface UsageGroup {
 const GROUP_COLS =
   "agent_instance_key, activation_key, job_key, process_instance_key, root_process_instance_key, process_definition_id, element_id, commit_status, command_family, command_kind, command_scope, measurement_state, produced_at";
 
-function loadGroups(db: SqliteDb, where = "", params: unknown[] = []): UsageGroup[] {
+export function loadGroups(db: SqliteDb, where = "", params: unknown[] = []): UsageGroup[] {
   return db.all<UsageGroup>(
     `SELECT ${GROUP_COLS}, COUNT(*) AS n,
        SUM(CASE WHEN measurement_state = 'measured' THEN 1 ELSE 0 END) AS measured,
@@ -445,7 +445,7 @@ export class AttributionIndex {
 
 // ── Aggregation ──────────────────────────────────────────────────────────────────────────────
 
-class Acc {
+export class Acc {
   executions = 0;
   measured = 0;
   cpu = 0;

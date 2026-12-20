@@ -32,6 +32,7 @@ import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { processInstanceActive } from "../../app/instanceLiveness.ts";
 import { parsePr } from "../../app/prParse.ts";
 import { abandonClosedPr } from "../../app/prTermination.ts";
+import { readinessWaitKeyFor, transitionWithReadinessWait } from "../../app/readinessWait.ts";
 import { CHURN_WINDOW, type ChurnRound, detectChurn } from "../../app/roundChurn.ts";
 import {
   agentInstanceRan,
@@ -41,6 +42,7 @@ import {
   isAddressedStatus,
   redCiRoute,
 } from "../../app/roundProgress.ts";
+import { serialSection } from "../../app/serialTx.ts";
 import { WorldStore } from "../../app/world/index.ts";
 import { attemptNoAdvanceSelfHeal, type SelfHealResult } from "../../app/world/selfHeal.ts";
 import type { WorkerInputs, WorkerOutputs } from "../../nano-generated/worker-io.d.ts";
@@ -346,7 +348,11 @@ export function makeHandler(deps: {
       last_progress_agent_watermark: string | null;
       churn_escalated_round: number | null;
     }>("pull_requests", "pr_key");
-    const row = await prs.get(prKey);
+    // Read through the process-wide write queue (#1593 review): a plain read on the shared connection
+    // could observe another handler's UNCOMMITTED park (its idempotency stamp) and replay a wait key
+    // that a rollback then never arms. Inside `serialSection` no `serialTx` is open, so this sees
+    // only committed state.
+    const row = await serialSection(() => prs.get(prKey));
 
     // REDELIVERY REPLAY GUARD (Copilot #789 / engine at-least-once delivery). A job whose
     // side-effects landed but whose completion-ack was lost is redelivered with the SAME job key.
@@ -409,7 +415,11 @@ export function makeHandler(deps: {
     ): Promise<Out> => {
       // Always emit the #988 route flags so a prior round's `ciRed`/`prGone` can never linger in
       // process scope and mis-route this round at `gw-progress`/`gw-husk`.
-      const out: Out = { ciRed: false, convergedHead: false, prGone: "", ...rawOut };
+      // Issue #1407: a park arms a per-wait `readiness-ready` correlation key, deterministic in this
+      // job so a redelivery (or a replay of this recorded result) re-arms the same one. The wait's
+      // release clears it again (`consumeReview` / the assessment release, and the catch events).
+      const waitKey = opts.status === "waiting_review" && jobKey ? readinessWaitKeyFor(prKey, jobKey) : "";
+      const out: Out = { ciRed: false, convergedHead: false, prGone: "", ...rawOut, ...(waitKey !== "" ? { readinessWaitKey: waitKey } : {}) };
       const ts = new Date().toISOString();
       // Re-check ownership immediately before the write and drop it when this job no longer owns the
       // row — acking without persisting is correct (the straggler's token is in a terminated instance).
@@ -437,7 +447,13 @@ export function makeHandler(deps: {
       if (superseded) {
         return out;
       }
-      await prs.update(prKey, {
+      // Park the row AND arm its wait in ONE owner-fenced transaction (#1593 review): a cancel/resubmit
+      // that replaced the owner after the check above must never have its armed key overwritten by
+      // this stale job — the fence re-checks ownership atomically with both writes.
+      const parked = await transitionWithReadinessWait(app.data, prKey, {
+        owner: job.processInstanceKey != null ? String(job.processInstanceKey) : null,
+        ...(jobKey ? { stamp: { jobKey: String(jobKey) } } : {}),
+      }, waitKey !== "" ? waitKey : undefined, {
         // Only overwrite the baseline when we actually read a head, so a null (unreadable) head
         // never clobbers a good `last_round_head`.
         ...(opts.head ? { last_round_head: opts.head } : {}),
@@ -458,6 +474,19 @@ export function makeHandler(deps: {
         ...(jobKey ? { last_progress_job_key: jobKey, last_progress_result: JSON.stringify(out) } : {}),
         updated_at: ts,
       });
+      if (!parked) {
+        // A concurrent delivery of the SAME job may have committed a different outcome first, and the
+        // generation fence then rejected this one (#1593 review). Returning our own un-persisted
+        // outcome could hand the engine a `readinessWaitKey` that was never armed while the row rests
+        // elsewhere — so replay the committed result of this job when there is one.
+        const committed = jobKey ? await serialSection(() => prs.get(prKey)) : null;
+        if (jobKey && committed?.last_progress_job_key === jobKey && typeof committed.last_progress_result === "string") {
+          app.log.info("progress-check decision replayed after a concurrent delivery won the park", { prKey, jobKey });
+          // biome-ignore lint/plugin: replay a worker outcome persisted as JSON in the idempotency stamp.
+          return JSON.parse(committed.last_progress_result) as Out;
+        }
+        return out;
+      }
       // Issue #846: the park is the point where the first-push adversarial pass is done (clean or out
       // of passes) and the poller starts soliciting Copilot — un-draft the implement agent's
       // first-push draft now. Best-effort: a failure never blocks the park.

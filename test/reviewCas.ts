@@ -2,7 +2,16 @@
 // advanced only while it is still the sampled wait (waiting_review, same cursor, same owning run) —
 // succeeding (changed: 1) when every expected value matches and failing (changed: 0) otherwise.
 export function reviewCasOpen(rows: Record<string, unknown>[]): () => { exec: (sql: string, p: unknown[]) => Promise<{ changed: number }> } {
-  const exec = (_sql: string, p: unknown[]) => {
+  const exec = (sql: string, p: unknown[]) => {
+    // The poller's assessment release (issue #1407): `SET status = 'converging'` fenced on the parked
+    // status + owning run (the wait-key predicate is not mirrored: these doubles have no readiness_waits).
+    if (!sql.includes("last_review_id = ?")) {
+      const [at, key, owner] = p;
+      const r = rows.find((x) => x.pr_key === key);
+      const ok = r !== undefined && r.status === "waiting_review" && (owner === null ? r.process_key == null : r.process_key != null && String(r.process_key) === owner);
+      if (ok) Object.assign(r, { status: "converging", updated_at: at });
+      return Promise.resolve({ changed: ok ? 1 : 0 });
+    }
     const [id, at, key, lastId, owner] = p;
     const r = rows.find((x) => x.pr_key === key);
     const ok =

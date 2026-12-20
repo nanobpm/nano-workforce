@@ -66,21 +66,24 @@ let launchStampSleep: (ms: number) => Promise<void> = (ms) => new Promise((r) =>
 export function setLaunchStampSleep(sleep?: (ms: number) => Promise<void>): void {
   launchStampSleep = sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
 }
-async function resolveAutoResolveEscalations(data: DataLayer, processInstanceKey: string | null): Promise<boolean> {
-  if (!processInstanceKey) return false;
+/** The delivery-graph run that owns this connector job's process instance (keyed by `process_key`), or
+ * `null` when none does. The ONE lookup both the escalation-steward opt-in and the enrolled PR's lineage
+ * root (`root_request_key = run_key`, the run-to-PR contract every read model joins on) derive from. */
+async function resolveEnrollingRun(data: DataLayer, processInstanceKey: string | null): Promise<{ runKey: string; autoResolve: boolean } | null> {
+  if (!processInstanceKey) return null;
   const runs = deliveryGraphRuns(data);
   for (let attempt = 0; attempt < LAUNCH_STAMP_POLLS; attempt++) {
     const rows = await runs.all();
     const run = rows.find((r) => r.process_key != null && String(r.process_key) === String(processInstanceKey));
-    if (run != null) return run.auto_resolve_escalations === 1;
+    if (run != null) return { runKey: String(run.run_key), autoResolve: run.auto_resolve_escalations === 1 };
     // No row carries this process_key yet. If a launch-in-flight row (NULL process_key) is still
     // waiting for its stamp, re-poll; otherwise there is genuinely no run for this instance — fail
     // closed without burning the remaining budget.
     const launchInFlight = rows.some((r) => r.process_key == null && r.status === "running");
-    if (!launchInFlight) return false;
+    if (!launchInFlight) return null;
     if (attempt < LAUNCH_STAMP_POLLS - 1) await launchStampSleep(LAUNCH_STAMP_POLL_MS);
   }
-  return false;
+  return null;
 }
 
 /** Validate + normalise the untyped job variables into the shape the connector surface accepts. Job
@@ -236,8 +239,13 @@ const handler: AppJobHandler<In, ConnectorDispatchResult> = async (job, app) => 
           // instance), NOT the inherited `autoResolveEscalations` process variable — an upstream agent
           // completion can clobber that variable, so the durable row is the only trustworthy source
           // (issue #889 review). Fails closed (false) when no run row matches.
-          const autoResolve = await resolveAutoResolveEscalations(app.data, job.processInstanceKey != null ? String(job.processInstanceKey) : null);
-          await submitPr(app.data, app.engine, converge.parsed, converge.dependsOn, MAX_ROUNDS, converge.convergeOnly, dedupeKey, false, autoResolve, !converge.convergeOnly);
+          const run = await resolveEnrollingRun(app.data, job.processInstanceKey != null ? String(job.processInstanceKey) : null);
+          const autoResolve = run?.autoResolve ?? false;
+          // Lineage root: the owning run's key (the canonical run-to-PR mapping, `root_request_key =
+          // run_key`, which the run read model, lineage and compute evaluation join on), so the PR is
+          // attributed to its run whatever the connector's dedupe key looks like. Falls back to the
+          // stable dedupe key only when no run owns this instance (a hand-started connector).
+          await submitPr(app.data, app.engine, converge.parsed, converge.dependsOn, MAX_ROUNDS, converge.convergeOnly, run?.runKey ?? dedupeKey, false, autoResolve, !converge.convergeOnly);
           app.log.info("delivery-connector: enrolled PR into convergence loop", {
             target,
             dedupeKey,

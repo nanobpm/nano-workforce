@@ -25,7 +25,12 @@ test("the review wait catches the canonical readiness-ready message, not a bespo
   // The one canonical wait-gate signal (#258), re-used here — no separate `review-ready` message.
   const msg = flat.match(/<bpmn:message\b[^>]*\bname="readiness-ready"[\s\S]*?<\/bpmn:message>/);
   assert(msg, "convergence-loop must declare the canonical readiness-ready message");
-  assertStringIncludes(msg![0], 'correlationKey="=prKey"', "correlation shape is preserved (=prKey)");
+  // Issue #1407: correlated PER WAIT (the armed `readinessWaitKey`), falling back to `prKey` only when unarmed.
+  assertStringIncludes(
+    msg![0],
+    'correlationKey="=if readinessWaitKey = null or readinessWaitKey = &#34;&#34; then prKey else readinessWaitKey"',
+    "correlation is per wait, with the legacy prKey fallback",
+  );
 
   // The bespoke review-ready message/shape must be fully retired (one mechanism, no drift).
   assert(!/name="review-ready"/.test(flat), "the bespoke review-ready message must be gone");

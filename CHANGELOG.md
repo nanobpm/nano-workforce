@@ -1,3 +1,31 @@
+## [0.312.0](https://github.com/nanobpm/nano-workforce/compare/v0.311.1...v0.312.0) (2026-12-20)
+
+### Features
+
+* **compute:** resolve repository ownership for PR convergence and delivery commands in usage reports ([#1716](https://github.com/nanobpm/nano-workforce/issues/1716)) ([c130205](https://github.com/nanobpm/nano-workforce/commit/c130205f3e6895aa618bf940f823d1bdd12e8e53)), closes [#1705](https://github.com/nanobpm/nano-workforce/issues/1705)
+
+## [0.311.1](https://github.com/nanobpm/nano-workforce/compare/v0.311.0...v0.311.1) (2026-12-20)
+
+### Bug Fixes
+
+* **merge:** retry transient failures when resolving dispositioned review threads ([#1709](https://github.com/nanobpm/nano-workforce/issues/1709)) ([87265e5](https://github.com/nanobpm/nano-workforce/commit/87265e56fafea42bfc36cb7114957673a6f922b6)), closes [#1661](https://github.com/nanobpm/nano-workforce/issues/1661)
+
+## [0.311.0](https://github.com/nanobpm/nano-workforce/compare/v0.310.0...v0.311.0) (2026-12-20)
+
+### Features
+
+* **compute:** compare guidance cohorts on cost per successful delivery and quality ([#1685](https://github.com/nanobpm/nano-workforce/issues/1685)) ([31705d8](https://github.com/nanobpm/nano-workforce/commit/31705d815f4980a34c73f599b9d03ac5ab4a5fb5)), closes [#1563](https://github.com/nanobpm/nano-workforce/issues/1563)
+
+### Bug Fixes
+
+* **merge:** never leave a PR closed after a failed fresh-head-run reopen ([#1673](https://github.com/nanobpm/nano-workforce/issues/1673)) ([5edb7f0](https://github.com/nanobpm/nano-workforce/commit/5edb7f06d86771bd07a5984a96b96c4fc9d6fb57)), closes [#1257](https://github.com/nanobpm/nano-workforce/issues/1257)
+
+## [0.310.0](https://github.com/nanobpm/nano-workforce/compare/v0.309.0...v0.310.0) (2026-12-20)
+
+### Features
+
+* **graph:** expose graph plan and intent staging via OpenAPI and CLI ([#1697](https://github.com/nanobpm/nano-workforce/issues/1697)) ([f6878bd](https://github.com/nanobpm/nano-workforce/commit/f6878bd248e9eda4c6394e678a733dc5fab9e6e2)), closes [#1576](https://github.com/nanobpm/nano-workforce/issues/1576)
+
 ## [0.309.0](https://github.com/nanobpm/nano-workforce/compare/v0.308.0...v0.309.0) (2026-12-20)
 
 ### Features

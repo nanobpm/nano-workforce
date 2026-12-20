@@ -154,6 +154,10 @@
       "handler": "workers/workspace-fault/worker.ts"
     },
     {
+      "taskType": "pr.rebase-failure",
+      "handler": "workers/rebase-failure/worker.ts"
+    },
+    {
       "taskType": "pr.persist-escalation",
       "handler": "workers/persist-escalation/worker.ts"
     },
@@ -184,7 +188,8 @@
     },
     {
       "taskType": "pr.mark-merged",
-      "handler": "workers/mark-merged/worker.ts"
+      "handler": "workers/mark-merged/worker.ts",
+      "timeoutMs": 300000
     },
     {
       "taskType": "pr.landed-probe",

@@ -20,9 +20,12 @@ type Out = WorkerOutputs["pr.review-timeout-reconcile"];
 
 export function makeHandler(deps: { reads: () => ReviewTimeoutReads }): AppJobHandler<In, Out> {
   return async (job, app) => {
-    const { prKey, reviewWaitExtensions } = job.variables;
+    const { prKey, reviewWaitExtensions, readinessWaitKey } = job.variables;
     const verdict = await reconcileReviewTimeout(app.data, prKey, deps.reads(), {
       processInstanceKey: job.processInstanceKey ?? null,
+      // The wait THIS timer arm belongs to (#1593 review): a delayed duplicate of an older timeout job
+      // must never bind to — and consume/clear — a newer wait the same instance armed since.
+      ...(typeof readinessWaitKey === "string" && readinessWaitKey !== "" ? { waitKey: readinessWaitKey } : {}),
       // Only re-request a missing review when the wait can still be re-armed (issue #1470 review).
       canExtend: (typeof reviewWaitExtensions === "number" && reviewWaitExtensions > 0 ? reviewWaitExtensions : 0) < REVIEW_WAIT_MAX_EXTENSIONS,
     });
