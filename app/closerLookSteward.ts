@@ -292,13 +292,14 @@ export async function loadStewardGrants(data: DataLayer, prKey: string): Promise
   } catch {
     return new Map();
   }
-  // Host-recorded closer-look ASSESSOR acceptances (app/closerLookAssessor.ts writes the row before it
-  // posts its agent-attributed accept comment): the row, not the public comment text, is the grant. A
+  // Host-recorded closer-look ASSESSOR acceptances: the row, not the public comment text, is the grant.
+  // app/closerLookAssessor.ts writes a pending accept row BEFORE it files the follow-up and posts the
+  // acceptance comment, so only a FINISHED row (follow-up recorded + comment finalized) grants (#1524). A
   // read failure here grants no assessor acceptance but keeps the steward grants (fail closed per source).
   try {
     const accepted = data
       .source()
-      .db.all<{ head_sha: string }>("SELECT head_sha FROM closer_look_assessments WHERE pr_key = ? AND decision = 'accept'", [prKey]);
+      .db.all<{ head_sha: string }>("SELECT head_sha FROM closer_look_assessments WHERE pr_key = ? AND decision = 'accept' AND followup_url IS NOT NULL AND followup_url <> '' AND comment_posted = 1", [prKey]);
     for (const a of accepted) grants.set(assessorGrantKey(prKey, a.head_sha), a.head_sha);
   } catch {
     // no assessor grants
