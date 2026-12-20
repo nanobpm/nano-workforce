@@ -974,6 +974,7 @@ export function buildDigest(
   signals: readonly FrictionSignal[],
   runs: readonly RunSummary[],
   maxChars: number,
+  priority?: ReadonlySet<string>,
 ): string {
   const render = (excerptsPerGroup: number): string => {
     const counts = countByKind(signals);
@@ -992,7 +993,10 @@ export function buildDigest(
       g.push(s);
       groups.set(key, g);
     }
-    const ordered = [...groups.values()].sort((a, b) => b.length - a.length);
+    // Priority groups (adopted stranded work, issue #1623 review) render FIRST, so truncation drops
+    // fresh groups — which stay recorded in this sweep — before the stranded work it adopts.
+    const isPriority = (g: FrictionSignal[]): number => (priority && g.some((s) => priority.has(s.id)) ? 1 : 0);
+    const ordered = [...groups.values()].sort((a, b) => isPriority(b) - isPriority(a) || b.length - a.length);
     for (const g of ordered) {
       const head = g[0];
       if (!head) continue;
@@ -1022,6 +1026,32 @@ export function digestTruncates(
   maxChars: number,
 ): boolean {
   return buildDigest(window, signals, runs, maxChars).endsWith("…[digest truncated]");
+}
+
+/** The header {@link buildDigest} renders for a signal's group. */
+function groupHeader(s: FrictionSignal): string {
+  return `### ${s.kind} · \`${s.fingerprint}\``;
+}
+
+/**
+ * Ids of `signals` whose group {@link buildDigest} (with the same `priority`) does NOT fully render —
+ * i.e. the analyst would never see them (issue #1623 review: adopted stranded work must not be hidden).
+ */
+export function digestOmittedIds(
+  window: { start: string; end: string },
+  signals: readonly FrictionSignal[],
+  runs: readonly RunSummary[],
+  maxChars: number,
+  priority?: ReadonlySet<string>,
+): Set<string> {
+  const digest = buildDigest(window, signals, runs, maxChars, priority);
+  const shown = (s: FrictionSignal): boolean => {
+    const header = redact(groupHeader(s));
+    const at = digest.indexOf(`${header} · `);
+    // A header cut mid-line by the truncation marker does not count as shown.
+    return at >= 0 && digest.indexOf("\n", at) >= 0;
+  };
+  return new Set(signals.filter((s) => !shown(s)).map((s) => s.id));
 }
 
 /** Render the open friction issues as the analyst's dedupe context (`#N [fingerprint] title`). */
@@ -1466,6 +1496,7 @@ async function collectFrictionOnce(deps: CollectDeps): Promise<CollectResult> {
   // a smaller later sweep can still fit, and it stays stranded for the next collect — which in turn
   // always adopts the then-oldest, so every stranded sweep is adopted within a bounded number of collects.
   const stranded: FrictionSweepRow[] = [];
+  const strandedIds = new Set<string>();
   for (const candidate of strandedSweeps(data, sweepKey, deps.now.toISOString())) {
     const more = strandedSignals(data, [candidate.sweep_key]);
     const trial = [...signals, ...more];
@@ -1474,12 +1505,28 @@ async function collectFrictionOnce(deps: CollectDeps): Promise<CollectResult> {
     if (stranded.length > 0 && digestTruncates({ start, end: windowEnd }, trialEligible, runs, config.digestMaxChars)) continue;
     stranded.push(candidate);
     signals.push(...more);
+    for (const s of more) strandedIds.add(s.id);
+  }
+  // Reserve the digest for adopted stranded work (issue #1623 review): its groups render first, and any
+  // stranded signal the digest STILL cannot show (the oldest sweep alone overflowing the budget) is NOT
+  // moved — it stays on its stranded sweep, which is then left `unanalysed` (partially drained) for a
+  // later collect instead of being marked `resumed` with work the analyst never saw.
+  let held = new Set<string>();
+  if (strandedIds.size > 0) {
+    const preview = signals.filter((s) => !inOutage(s.occurredAt, outages));
+    const start = stranded.reduce((min, r) => (r.window_start < min ? r.window_start : min), windowStart);
+    held = new Set([...digestOmittedIds({ start, end: windowEnd }, preview, runs, config.digestMaxChars, strandedIds)].filter((id) => strandedIds.has(id)));
+    if (held.size > 0) {
+      const kept = signals.filter((s) => !held.has(s.id));
+      signals.length = 0;
+      signals.push(...kept);
+    }
   }
   const eligible = signals.filter((s) => !inOutage(s.occurredAt, outages));
   // The ANALYSIS window spans the adopted sweeps too (persisted + returned, so filing labels it
   // honestly and a second timeout keeps the original start); `windowStart` stays the read/watermark bound.
   const analysisStart = stranded.reduce((min, r) => (r.window_start < min ? r.window_start : min), windowStart);
-  const digest = eligible.length > 0 ? buildDigest({ start: analysisStart, end: windowEnd }, eligible, runs, config.digestMaxChars) : "";
+  const digest = eligible.length > 0 ? buildDigest({ start: analysisStart, end: windowEnd }, eligible, runs, config.digestMaxChars, strandedIds) : "";
   let openFindings: string[] = [];
   if (signals.length > 0 && deps.github) {
     try {
@@ -1554,8 +1601,12 @@ async function collectFrictionOnce(deps: CollectDeps): Promise<CollectResult> {
     // Prune ledger rows the next sweep's read window can no longer reach.
     const horizon = new Date(Date.parse(windowEnd) - SWEEP_OVERLAP_MS).toISOString();
     t.exec("DELETE FROM friction_swept_runs WHERE run_instant <= ?", [horizon]);
+    const heldIds = [...held];
+    const notHeld = heldIds.length > 0 ? ` AND id NOT IN (${heldIds.map(() => "?").join(", ")})` : "";
     for (const r of stranded) {
-      t.exec("UPDATE friction_signals SET sweep_key = ? WHERE sweep_key = ?", [sweepKey, r.sweep_key]);
+      t.exec(`UPDATE friction_signals SET sweep_key = ? WHERE sweep_key = ?${notHeld}`, [sweepKey, r.sweep_key, ...heldIds]);
+      // A sweep with signals the digest could not show is only partially drained: it stays stranded.
+      if (t.query<{ n: number }>("SELECT COUNT(*) AS n FROM friction_signals WHERE sweep_key = ?", [r.sweep_key])[0]?.n) continue;
       t.exec("UPDATE friction_sweeps SET status = 'resumed', error = ?, updated_at = ? WHERE sweep_key = ? AND status IN ('unanalysed', 'collected')", [
         `analysis resumed by sweep ${sweepKey}`,
         at,

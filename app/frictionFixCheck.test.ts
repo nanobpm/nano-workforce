@@ -1159,12 +1159,23 @@ test("issue #1623 review: fresh signals filling the budget never starve the olde
     // Consecutive collects, each with FRESH signals that alone overflow a small budget.
     let now = new Date("2026-01-01T12:00:00.000Z");
     const statusOf = () => new Map(data.source().db.all<{ sweep_key: string; status: string }>("SELECT sweep_key, status FROM friction_sweeps").map((r) => [r.sweep_key, r.status]));
-    for (let pass = 0; pass < 3; pass++) {
+    // Letters, not digits: `normaliseMessage` folds digits to `<n>`, so numeric-only suffixes would
+    // collapse into ONE group and never exhaust the budget.
+    const word = (n: number): string => n.toString(26).replace(/[0-9a-p]/g, (c) => String.fromCharCode(97 + Number.parseInt(c, 26)));
+    const seen = new Set<string>();
+    for (let pass = 0; pass < 12 && statusOf().get("C") !== "resumed"; pass++) {
       for (let i = 0; i < 30; i++)
-        await captureFrictionFromJob(data, { processInstanceKey: `P${pass}-${i}`, jobKey: `J${pass}-${i}`, variables: { friction: [{ what: `fresh ${pass} ${i} ${"y".repeat(200)}`, surface: "AGENTS.md" }] } }, new Date(now.getTime() - 60_000));
-      await collectFriction({ data, engine: empty, sweepKey: `S${pass}`, now, config: { ...CONFIG, digestMaxChars: 2000 }, baseUrl: "http://h" });
+        await captureFrictionFromJob(data, { processInstanceKey: `P${pass}-${i}`, jobKey: `J${pass}-${i}`, variables: { friction: [{ what: `fresh ${word(pass * 100 + i)} ${"y".repeat(200)}`, surface: "AGENTS.md" }] } }, new Date(now.getTime() - 60_000));
+      const res = await collectFriction({ data, engine: empty, sweepKey: `S${pass}`, now, config: { ...CONFIG, digestMaxChars: 2000 }, baseUrl: "http://h" });
+      assert(res.digest.includes("[digest truncated]"), "fresh groups alone overflow the budget");
+      // Every stranded signal this sweep adopted is SHOWN to the analyst.
+      for (const r of data.source().db.all<{ fingerprint: string }>("SELECT fingerprint FROM friction_signals WHERE sweep_key = ? AND fingerprint LIKE 'fp-%'", [`S${pass}`])) {
+        assert(res.digest.includes(`\`${r.fingerprint}\` · `), `adopted ${r.fingerprint} must be in the digest`);
+        seen.add(r.fingerprint);
+      }
       now = new Date(now.getTime() + 3_600_000);
     }
+    assertEquals(seen.size, 42, "every stranded signal is eventually shown");
     const rows = statusOf();
     assertEquals(rows.get("A"), "resumed", "the oldest stranded sweep is adopted despite a full budget");
     assertEquals(rows.get("B"), "resumed", "then the next-oldest becomes the oldest and is adopted");
