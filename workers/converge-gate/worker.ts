@@ -586,7 +586,9 @@ export function makeHandler(deps: {
             // armed. Returning `assessmentPending` would park the token on a key nothing will ever publish
             // while the row sits outside the poller's scan — fail CLOSED instead: the engine rejects this
             // completion when the sibling's won; otherwise the block routes to a human, never a silent wedge.
-            else if (parked === false && (await ownsLive(closerKey)))
+            // EVERY rejected park fails closed (#1593 review): an ownership probe that errors must not turn a
+            // rejected park back into `assessmentPending` on an unarmed key.
+            else if (parked === false)
               return { convergeBlocked: true, convergeBlockReason: `Convergence blocked: ${PARK_FENCED_OUT}`, convergeAckOnly: false, reviewStale: false };
             return out;
           }

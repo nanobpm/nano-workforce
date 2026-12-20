@@ -2603,6 +2603,39 @@ test("converge-gate #1593 review: a same-head park FENCED OUT while still owning
   assertStringIncludes(out.convergeBlockReason, "fenced out");
 });
 
+for (const [label, probe] of [
+  ["throws", async () => { throw new Error("db unavailable"); }],
+  ["reports not-owned", async () => false],
+] as const) {
+  test(`converge-gate #1593 review: a rejected park fails closed even when the ownership probe ${label}`, async () => {
+    const mem = memoryCloserLookStore();
+    const { makeHandler } = await import("../workers/converge-gate/worker.ts");
+    const gate = makeHandler({
+      readThreads: async () => [],
+      readReview: async () => ({ body: CLOSER_LOOK, commitId: ASSESS_HEAD }),
+      readHeadSha: async () => ASSESS_HEAD,
+      readComments: async () => [],
+      closerLook: () => mem.store,
+      ownsRun: async () => true,
+      parkForAssessment: async () => false,
+    });
+    await gate({ ...JOB, jobKey: "1" }, {} as any);
+    const fenced = makeHandler({
+      readThreads: async () => [],
+      readReview: async () => ({ body: CLOSER_LOOK, commitId: ASSESS_HEAD }),
+      readHeadSha: async () => ASSESS_HEAD,
+      readComments: async () => [],
+      closerLook: () => mem.store,
+      ownsRun: async () => true,
+      ownsRunLive: probe,
+      parkForAssessment: async () => false,
+    });
+    const out = await fenced({ ...JOB, jobKey: "2" }, {} as any);
+    assertEquals(out.assessmentPending === true, false);
+    assertEquals(out.convergeBlocked, true);
+  });
+}
+
 test("converge-gate #1593 review: a duplicate delivery entering after its sibling ended the wait still advances the generation on a non-park outcome", async () => {
   const mem = memoryCloserLookStore();
   // The sibling already demoted the record: this delivery finds no 'awaiting' phase to exit.
