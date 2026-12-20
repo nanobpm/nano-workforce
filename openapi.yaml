@@ -5705,7 +5705,7 @@ components:
         (`{ items, total, truncated }`). No XML and no expanded graph.
       type: object
       additionalProperties: true
-      required: [ok, name, repository, baseBranch, digest, counts]
+      required: [ok, name, repository, baseBranch, digest, counts, roots, leaves, issues, depthGroups, longestChain, sideEffects]
       properties:
         ok:
           type: boolean
@@ -5724,8 +5724,184 @@ components:
           description: The compiled graph's content digest (the staged-proposal identity).
         counts:
           type: object
-          additionalProperties: true
-          description: Issue, dependency, root, leaf, depth-group, chain, node and side-effect counts.
+          additionalProperties: false
+          required: [issues, dependencies, roots, leaves, depthGroups, longestChain, nodes, sideEffects, humanNodes]
+          description: Issue, dependency, root, leaf, depth-group, chain, node, side-effect and human-node counts.
+          properties:
+            issues:
+              type: integer
+            dependencies:
+              type: integer
+            roots:
+              type: integer
+            leaves:
+              type: integer
+            depthGroups:
+              type: integer
+            longestChain:
+              type: integer
+            nodes:
+              type: integer
+            sideEffects:
+              type: integer
+            humanNodes:
+              type: integer
+        roots:
+          $ref: "#/components/schemas/DeliveryIntentBoundedIssueNumbers"
+        leaves:
+          $ref: "#/components/schemas/DeliveryIntentBoundedIssueNumbers"
+        issues:
+          description: Per-issue entries (bounded).
+          type: object
+          additionalProperties: false
+          required: [items, total, truncated]
+          properties:
+            items:
+              type: array
+              items:
+                $ref: "#/components/schemas/DeliveryIntentPlanIssue"
+            total:
+              type: integer
+            truncated:
+              type: boolean
+        depthGroups:
+          description: Issues grouped by logical depth (group i = depth i), each a bounded list (bounded).
+          type: object
+          additionalProperties: false
+          required: [items, total, truncated]
+          properties:
+            items:
+              type: array
+              items:
+                $ref: "#/components/schemas/DeliveryIntentBoundedIssueNumbers"
+            total:
+              type: integer
+            truncated:
+              type: boolean
+        longestChain:
+          $ref: "#/components/schemas/DeliveryIntentBoundedIssueNumbers"
+        sideEffects:
+          type: object
+          additionalProperties: false
+          required: [total, byKind, summary, effects]
+          description: The approval-relevant side effects of the generated graph.
+          properties:
+            total:
+              type: integer
+            byKind:
+              type: object
+              additionalProperties: false
+              required: [agent, connector]
+              properties:
+                agent:
+                  type: integer
+                connector:
+                  type: integer
+            summary:
+              type: object
+              additionalProperties: false
+              required: [items, total, truncated]
+              properties:
+                items:
+                  type: array
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required: [kind, description, count]
+                    properties:
+                      kind:
+                        type: string
+                      description:
+                        type: string
+                      count:
+                        type: integer
+                total:
+                  type: integer
+                truncated:
+                  type: boolean
+            effects:
+              type: object
+              additionalProperties: false
+              required: [items, total, truncated]
+              properties:
+                items:
+                  type: array
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required: [issue, nodeId, kind, description]
+                    properties:
+                      issue:
+                        type: [integer, "null"]
+                      nodeId:
+                        type: string
+                      kind:
+                        type: string
+                      description:
+                        type: string
+                total:
+                  type: integer
+                truncated:
+                  type: boolean
+    DeliveryIntentBoundedIssueNumbers:
+      description: A bounded list of issue numbers (`{ items, total, truncated }`).
+      type: object
+      additionalProperties: false
+      required: [items, total, truncated]
+      properties:
+        items:
+          type: array
+          items:
+            type: integer
+        total:
+          type: integer
+        truncated:
+          type: boolean
+    DeliveryIntentPlanIssue:
+      description: One issue in the compact plan.
+      type: object
+      additionalProperties: false
+      required: [issue, ref, alias, path, after, depth]
+      properties:
+        issue:
+          type: integer
+        ref:
+          type: string
+        alias:
+          type: [string, "null"]
+        path:
+          type: string
+          description: The intent input path of this issue entry.
+        after:
+          $ref: "#/components/schemas/DeliveryIntentBoundedIssueNumbers"
+        depth:
+          type: integer
+    DeliveryIntentDiagnostic:
+      description: One stable-coded intent diagnostic.
+      type: object
+      additionalProperties: false
+      required: [code, path, message, hint]
+      properties:
+        code:
+          type: string
+          description: Stable diagnostic code.
+        path:
+          type: string
+          description: The intent input path the diagnostic refers to.
+        issue:
+          type: integer
+          description: The issue number, when known.
+        message:
+          type: string
+        hint:
+          type: string
+          description: What to change in the input to fix it.
+        graphPath:
+          type: string
+          description: For a compiler rejection, the generated-graph path.
+        graphCode:
+          type: string
+          description: For a compiler rejection, the underlying generated-graph code.
     DeliveryIntentRejected:
       description: >-
         A rejected issue-dependency intent. `errors` is a bounded list (`{ items, total, truncated }`)
@@ -5740,9 +5916,19 @@ components:
           type: string
           description: A human-readable summary of why the intent was rejected.
         errors:
-          type: object
-          additionalProperties: true
           description: The bounded diagnostics `{ items, total, truncated }`.
+          type: object
+          additionalProperties: false
+          required: [items, total, truncated]
+          properties:
+            items:
+              type: array
+              items:
+                $ref: "#/components/schemas/DeliveryIntentDiagnostic"
+            total:
+              type: integer
+            truncated:
+              type: boolean
     DeliveryIntentStaged:
       description: >-
         A successfully STAGED issue-dependency intent — the shared compile-and-stage result (`status`,
@@ -9068,6 +9254,10 @@ paths:
   /actions/graph-intent/plan:
     post:
       operationId: planDeliveryIntent
+      # x-urban-eject: the canonical intent parser (app/issueIntentGraph.ts) owns validation, so a
+      # schema-invalid body still gets the coded `errors.items` diagnostics + hints, not Urban's generic
+      # `{ error, issues }` pre-delegate 400.
+      x-urban-eject: true
       x-cli:
         command: [graph, plan]
       summary: "PURE preview of an issue-dependency intent — validate, lower through the delivery-graph compiler and return a compact plan (never persists). (epic #1576 / #1581)"
@@ -9186,6 +9376,10 @@ paths:
   /actions/graph-intent/stage:
     post:
       operationId: stageDeliveryIntent
+      # x-urban-eject: the canonical intent parser (app/issueIntentGraph.ts) owns validation, so a
+      # schema-invalid body still gets the coded `errors.items` diagnostics + hints, not Urban's generic
+      # `{ error, issues }` pre-delegate 400.
+      x-urban-eject: true
       x-cli:
         command: [graph, stage-intent]
       summary: "Validate + lower an issue-dependency intent and STAGE the compiled graph for operator review (never deploys or dispatches). (epic #1576 / #1581)"

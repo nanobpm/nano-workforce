@@ -8,6 +8,7 @@ import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import type { AppApi, DataLayer } from "@nanobpm/urban";
+import { collectOperations, parseSpec } from "@nanobpm/urban/toolkit";
 import { parse } from "yaml";
 import { bootPreMigrated } from "#test-boot";
 import { deliveryGraphProposals, listStagedProposals } from "../app/deliveryGraphProposals.ts";
@@ -95,6 +96,40 @@ test("graph plan + stage-intent: invalid input → 400 coded diagnostics, zero w
     }
     await assertNoWrites(data);
   });
+});
+
+test("graph plan + stage-intent: x-urban-eject — schema-invalid bodies reach the canonical parser, not Urban's generic 400", async () => {
+  // Urban's pre-delegate validation would answer `{ error, issues }` without coded diagnostics; the
+  // eject flag hands validation to the intent parser so every rejection carries `errors.items` + hints.
+  const ops = collectOperations(parseSpec(readFileSync(join(APP_ROOT, "openapi.yaml"), "utf8")));
+  for (const id of ["planDeliveryIntent", "stageDeliveryIntent"]) {
+    assertEquals(ops.find((o) => o.operationId === id)?.eject, true, `${id} must be x-urban-eject`);
+  }
+  await withApp(async (app, data) => {
+    const schemaInvalid = [{ ...DIAMOND, name: undefined }, { ...DIAMOND, issues: [] }, "not-an-object", { ...DIAMOND, extra: 1 }];
+    for (const handler of [planHandler, stageHandler]) {
+      for (const body of schemaInvalid) {
+        const res = await call(handler, app, body);
+        assertEquals(res.status, 400);
+        const items = res.body.errors.items as any[];
+        assert(items.length > 0 && items.every((e) => typeof e.code === "string" && typeof e.hint === "string"));
+      }
+    }
+    await assertNoWrites(data);
+  });
+});
+
+test("graph plan: the response schemas declare every plan and diagnostic field (typed clients)", () => {
+  const schemas = parse(readFileSync(join(APP_ROOT, "openapi.yaml"), "utf8")).components.schemas;
+  const plan = schemas.DeliveryIntentPlan;
+  for (const k of ["roots", "leaves", "issues", "depthGroups", "longestChain", "sideEffects", "counts"]) {
+    assert(plan.required.includes(k) && plan.properties[k], `DeliveryIntentPlan.${k}`);
+  }
+  assertEquals(plan.properties.counts.additionalProperties, false);
+  const errors = schemas.DeliveryIntentRejected.properties.errors;
+  assertEquals(errors.required, ["items", "total", "truncated"]);
+  assertEquals(errors.properties.items.items.$ref, "#/components/schemas/DeliveryIntentDiagnostic");
+  assertEquals(schemas.DeliveryIntentDiagnostic.required, ["code", "path", "message", "hint"]);
 });
 
 test("graph stage-intent: stages the SAME lowered graph and digest the plan previews, with a cockpit link", async () => {
