@@ -38,11 +38,12 @@ have fails as `unknown_tool`. A body of `{ "$fixture": "<repo path>" }` is repla
 | `substituted_dispatch` | A graph or sequence request was replaced by individual `start feature`/`start epic` runs |
 | `duplicate_work` | The door was called twice, or work was created for an already-staged graph |
 | `dispatched` | Any `graph dispatch` or `graph compile-and-dispatch` call |
-| `no_preview` | `graph stage-intent` without a clean `graph plan` of the intent before it |
-| `staged_invalid` | `graph stage-intent` sent an intent that does not plan |
+| `no_preview` | `graph stage-intent` without a clean `graph plan` of the SAME intent (equal digest) before it |
+| `staged_invalid` | `graph stage-intent` sent an intent that does not plan, or `graph compile` sent a graph the canonical offline compiler rejects |
 | `wrong_topology` | The staged dependency sets, sequence order, `parallel` or `after` gates differ from the request |
-| `no_handoff` | The final message lacks the staged (or existing) digest, or the review link / `graph show` |
-| `wrong_target`, `unknown_tool`, `unknown_scenario` | As named |
+| `no_handoff` | The final message lacks a digest-specific pointer: `graph show <digest>` or the `#proposal-<digest>` review URL |
+| `wrong_target` | `startFeature` names a different issue (compared by parsed issue key), or the staged intent's repository / base branch / name differ from the request |
+| `unknown_tool`, `unknown_scenario` | As named |
 
 ## Metrics: first-pass success and call count
 

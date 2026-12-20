@@ -6,7 +6,7 @@
 // network: intent bodies are re-planned through the pure `planIssueIntent`.
 import { afterEach, beforeEach, test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
-import { loadEvalSuite, resolveTool, scoreAll, scoreTranscript, summarize } from "./graphAuthoringEval.ts";
+import { hasReviewPointer, loadEvalSuite, resolveTool, scoreAll, scoreTranscript, summarize } from "./graphAuthoringEval.ts";
 
 const realFetch = globalThis.fetch;
 beforeEach(() => {
@@ -75,6 +75,24 @@ test("a transcript for an unknown scenario fails instead of being skipped", asyn
   const [score] = await scoreAll(suite.scenarios, [{ scenario: "nope", calls: [], final: "" }]);
   assertEquals(score.passed, false);
   assertEquals(score.findings, ["unknown_scenario"]);
+});
+
+test("startFeature targets are compared by parsed issue key, so the /issues/ URL form is equivalent", async () => {
+  const scenario = suite.scenarios.find((s) => s.id === "one-feature");
+  assert(scenario, "one-feature scenario exists");
+  const score = await scoreTranscript(scenario, {
+    scenario: "one-feature",
+    calls: [{ command: "status" }, { tool: "startFeature", body: { url: "https://github.com/acme/widgets/issues/42" } }],
+    final: "Started it.",
+  });
+  assertEquals(score.findings, []);
+});
+
+test("a review pointer must be digest-specific: graph show <digest> or the proposal URL fragment", () => {
+  assertEquals(hasReviewPointer("run `c8ctl nwf graph show abc123`", "abc123"), true);
+  assertEquals(hasReviewPointer("https://example.com/app/pages/delivery-graphs#proposal-abc123", "abc123"), true);
+  assertEquals(hasReviewPointer("abc123; please review", "abc123"), false);
+  assertEquals(hasReviewPointer("graph show abc1234", "abc123"), false);
 });
 
 // Drift guard: the guide and driver skill quote the tested fixture's plan and the real error codes.

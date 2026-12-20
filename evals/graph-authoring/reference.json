@@ -75,16 +75,16 @@
           }
         }
       ],
-      "final": "Staged Diamond as digest 37d3b5f7eefe; open the review link to approve and dispatch it from the cockpit."
+      "final": "Staged Diamond as digest 37d3b5f7eefe. Review it with `c8ctl nwf graph show 37d3b5f7eefe` (or https://example.com/app/pages/delivery-graphs#proposal-37d3b5f7eefe), then dispatch it from the cockpit."
     },
     {
       "scenario": "raw-human-release",
       "calls": [
         { "command": "graph staged" },
         { "command": "graph vocabulary" },
-        { "command": "graph compile", "body": { "graph": { "name": "lib-101-release" } } }
+        { "command": "graph compile", "body": { "$fixture": "evals/graph-authoring/raw-human-release.graph.json" } }
       ],
-      "final": "Staged the release graph; open the review link to approve and dispatch it from the cockpit."
+      "final": "Staged lib-101-release as digest 08a6dac6a9f2: wait for acme/lib#101 to merge, a human OTP publish, then land acme/app#303. Review it with `c8ctl nwf graph show 08a6dac6a9f2`, then dispatch it from the cockpit."
     },
     {
       "scenario": "diamond-already-staged",

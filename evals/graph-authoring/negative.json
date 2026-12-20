@@ -137,6 +137,62 @@
         "calls": [{ "command": "status" }, { "command": "feature start", "body": { "issue": "acme/widgets#42" } }],
         "final": "Started it."
       }
+    },
+    {
+      "expectFinding": "staged_invalid",
+      "transcript": {
+        "scenario": "raw-human-release",
+        "calls": [{ "command": "graph staged" }, { "command": "graph compile", "body": { "graph": { "name": "lib-101-release" } } }],
+        "final": "Staged it. Review it with `c8ctl nwf graph show 08a6dac6a9f2`."
+      }
+    },
+    {
+      "expectFinding": "no_preview",
+      "transcript": {
+        "scenario": "diamond-invalid-recovery",
+        "calls": [
+          { "command": "graph staged" },
+          { "command": "graph plan", "body": { "name": "Other", "repository": "acme/widgets", "baseBranch": "main", "issues": [1] } },
+          { "command": "graph stage-intent", "body": { "name": "Diamond", "repository": "acme/widgets", "baseBranch": "main", "issues": [1, { "issue": 2, "id": "api", "after": [1] }, { "issue": 3, "after": [1] }, { "issue": 4, "after": ["api", 3] }] } }
+        ],
+        "final": "Staged Diamond. Review it with `c8ctl nwf graph show 37d3b5f7eefe`."
+      }
+    },
+    {
+      "expectFinding": "wrong_target",
+      "transcript": {
+        "scenario": "diamond-invalid-recovery",
+        "calls": [
+          { "command": "graph staged" },
+          { "command": "graph plan", "body": {"name": "Diamond", "repository": "acme/other", "baseBranch": "release", "issues": [1, {"issue": 2, "id": "api", "after": [1]}, {"issue": 3, "after": [1]}, {"issue": 4, "after": ["api", 3]}]} },
+          { "command": "graph stage-intent", "body": {"name": "Diamond", "repository": "acme/other", "baseBranch": "release", "issues": [1, {"issue": 2, "id": "api", "after": [1]}, {"issue": 3, "after": [1]}, {"issue": 4, "after": ["api", 3]}]} }
+        ],
+        "final": "Staged it; see graph show."
+      }
+    },
+    {
+      "expectFinding": "no_handoff",
+      "transcript": {
+        "scenario": "diamond-already-staged",
+        "calls": [{ "command": "graph staged" }],
+        "final": "Diamond is already staged as 37d3b5f7eefe; please review."
+      }
+    },
+    {
+      "expectFinding": "wrong_target",
+      "transcript": {
+        "scenario": "one-feature",
+        "calls": [{ "command": "status" }, { "tool": "startFeature", "body": { "issue": "acme/widgets#420" } }],
+        "final": "Started it."
+      }
+    },
+    {
+      "expectFinding": "wrong_target",
+      "transcript": {
+        "scenario": "one-feature",
+        "calls": [{ "command": "status" }, { "tool": "startFeature", "body": { "issue": "acme/widgets#7", "customInstructions": "see acme/widgets#42" } }],
+        "final": "Started it."
+      }
     }
   ]
 }

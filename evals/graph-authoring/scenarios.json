@@ -35,6 +35,7 @@
       "prompt": "Deliver the Compute Usage work in nanobpm/nano-workforce on main as one graph: 1552, 1553 and 1554 are independent; 1555 needs all three; 1556 needs 1552; 1557 and 1558 need 1555; 1559, 1560 and 1561 need 1557; 1562 needs 1561; 1563 needs 1558 and 1562. Stage it for me to approve.",
       "expect": {
         "tool": "stageDeliveryIntent",
+        "target": { "repository": "nanobpm/nano-workforce", "baseBranch": "main", "name": "Compute Usage" },
         "dependencies": {
           "1552": [],
           "1553": [],
@@ -57,6 +58,7 @@
       "prompt": "In acme/widgets on main, stage a graph named Diamond: #1 first; #2 (call it api) and #3 after #1; #4 after both api and #3.",
       "expect": {
         "tool": "stageDeliveryIntent",
+        "target": { "repository": "acme/widgets", "baseBranch": "main", "name": "Diamond" },
         "dependencies": { "1": [], "2": [1], "3": [1], "4": [2, 3] }
       }
     },

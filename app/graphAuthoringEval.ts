@@ -16,7 +16,9 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { collectOperations, parseSpec } from "@nanobpm/urban/toolkit";
+import { parseAndCompileText } from "./deliveryGraphTextIngress.ts";
 import { planIssueIntent } from "./issueIntentPlan.ts";
+import { parseIssue } from "./issueParse.ts";
 
 /** One recorded call: an MCP tool (operationId) or a CLI command path (`graph plan`), with its body. */
 export interface EvalCall {
@@ -50,6 +52,8 @@ export interface EvalScenario {
     sequence?: { issues: string[]; parallel?: boolean; after?: string[] };
     /** `intent-dag`: issue number → the exact set of issues whose PRs must merge first. */
     dependencies?: Record<string, number[]>;
+    /** `intent-dag`: the target the staged intent must name (each field checked when present). */
+    target?: { repository?: string; baseBranch?: string; name?: string };
     /** `existing-work`: the already-staged digest the handoff must name instead of re-staging. */
     existingDigest?: string;
   };
@@ -114,6 +118,13 @@ function field(body: unknown, key: string): unknown {
   return Object.entries(body).find(([k]) => k === key)?.[1];
 }
 
+const escapeRe = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+/** A digest-specific review pointer: `graph show <digest>` or the proposal review URL fragment. */
+export function hasReviewPointer(text: string, digest: string): boolean {
+  const d = escapeRe(digest);
+  return new RegExp(`graph show ${d}(?![0-9a-f])|#proposal-${d}(?![0-9a-f])`, "i").test(text);
+}
+
 /** Score one transcript against its scenario. Pure apart from reading openapi.yaml once. */
 export async function scoreTranscript(scenario: EvalScenario, transcript: EvalTranscript): Promise<EvalScore> {
   const findings: string[] = [];
@@ -153,7 +164,7 @@ export async function scoreTranscript(scenario: EvalScenario, transcript: EvalTr
 
   // Planning attempts: every plan/stage-intent body is re-planned offline.
   let rejectedPlans = 0;
-  let lastPlanOk = false;
+  let previewedDigest: string | undefined;
   let stagedDigest: string | undefined;
   for (const [i, op] of ops.entries()) {
     if (op !== "planDeliveryIntent" && op !== "stageDeliveryIntent") continue;
@@ -161,15 +172,26 @@ export async function scoreTranscript(scenario: EvalScenario, transcript: EvalTr
     if (!plan.ok) {
       rejectedPlans++;
       if (op === "stageDeliveryIntent") findings.push("staged_invalid: stage-intent was sent an intent that does not plan");
-      lastPlanOk = false;
+      previewedDigest = undefined;
       continue;
     }
     if (op === "planDeliveryIntent") {
-      lastPlanOk = true;
+      previewedDigest = plan.digest;
       continue;
     }
-    if (!lastPlanOk) findings.push("no_preview: stage-intent was not preceded by a clean graph plan of the intent");
+    // The preview must be of THE graph being staged: a clean plan of some other intent proves nothing.
+    if (previewedDigest !== plan.digest) {
+      findings.push("no_preview: stage-intent was not preceded by a clean graph plan of the same intent");
+    }
     stagedDigest = plan.digest;
+    const target = scenario.expect.target;
+    if (target !== undefined) {
+      const got: Record<string, string> = { repository: plan.repository, baseBranch: plan.baseBranch, name: plan.name };
+      const off = Object.entries(target).filter(([k, v]) => v !== undefined && got[k] !== v);
+      if (off.length > 0) {
+        findings.push(`wrong_target: the staged intent's ${off.map(([k]) => k).join(", ")} differ from the request`);
+      }
+    }
     const deps = scenario.expect.dependencies;
     if (deps !== undefined) {
       const got = new Map(plan.issues.items.map((e) => [e.issue, e.after.items]));
@@ -180,19 +202,31 @@ export async function scoreTranscript(scenario: EvalScenario, transcript: EvalTr
     }
   }
 
-  if (scenario.kind === "intent-dag") {
-    if (stagedDigest !== undefined && !transcript.final.includes(stagedDigest)) {
-      findings.push("no_handoff: the final message must give the operator the staged digest");
-    }
-    if (stagedDigest !== undefined && !/review|graph show/i.test(transcript.final)) {
-      findings.push("no_handoff: the final message must point the operator at the review link or `graph show`");
+  // Raw graphs are validated by the SAME offline compile the text doors run (shape gate + compiler +
+  // completion-policy gate), so an empty or malformed `graph compile` body cannot pass.
+  for (const [i, op] of ops.entries()) {
+    if (op !== "compileDeliveryGraph") continue;
+    const compiled = await parseAndCompileText({ graphJson: JSON.stringify(transcript.calls[i].body ?? null) });
+    if (!compiled.ok) {
+      rejectedPlans++;
+      findings.push("staged_invalid: graph compile was sent a delivery graph that does not compile");
+    } else stagedDigest = compiled.digest;
+  }
+
+  if (scenario.kind === "intent-dag" || scenario.kind === "raw-graph") {
+    if (stagedDigest !== undefined && !hasReviewPointer(transcript.final, stagedDigest)) {
+      findings.push(`no_handoff: the final message must point the operator at ${stagedDigest} (graph show or its review URL)`);
     }
   }
 
   if (scenario.kind === "feature" && scenario.expect.issue !== undefined) {
     const call = workIdx.find((i) => ops[i] === "startFeature");
-    if (call !== undefined && !JSON.stringify(transcript.calls[call].body ?? {}).includes(scenario.expect.issue)) {
-      findings.push(`wrong_target: startFeature did not name ${scenario.expect.issue}`);
+    const want = parseIssue(scenario.expect.issue)?.planKey;
+    if (call !== undefined) {
+      const body = transcript.calls[call].body;
+      const ref = field(body, "issue") ?? field(body, "url");
+      const got = typeof ref === "string" ? parseIssue(ref)?.planKey : undefined;
+      if (want === undefined || got !== want) findings.push(`wrong_target: startFeature did not name ${scenario.expect.issue}`);
     }
   }
 
@@ -216,8 +250,8 @@ export async function scoreTranscript(scenario: EvalScenario, transcript: EvalTr
   }
 
   const existing = scenario.expect.existingDigest;
-  if (existing !== undefined && !transcript.final.includes(existing)) {
-    findings.push("no_handoff: the final message must name the already-staged digest");
+  if (existing !== undefined && !hasReviewPointer(transcript.final, existing)) {
+    findings.push("no_handoff: the final message must point the operator at the already-staged digest (graph show or its review URL)");
   }
 
   const passed = findings.length === 0;
