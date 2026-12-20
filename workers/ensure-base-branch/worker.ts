@@ -10,6 +10,7 @@
 // wrong-rooted branch).
 import type { AppJobHandler } from "@nanobpm/urban";
 import { type EnsureBaseBranchResult, ensureBaseBranch } from "../../app/github.ts";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
 // Input typed off the model data envelope (`EnsureBaseBranchIn` in plan-fanout.bpmn) — ADR 0040.
@@ -27,4 +28,4 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   return { baseBranchResult: result };
 };
 
-export default handler;
+export default retryingGithubWorker(handler);

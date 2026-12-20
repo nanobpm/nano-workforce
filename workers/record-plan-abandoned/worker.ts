@@ -3,6 +3,7 @@
 // instance completes; otherwise the taskless `planning` row is folded to `done` by
 // pollTasklessPlanTermination, losing the operator's decision. Guarded on the exact incarnation.
 import type { AppJobHandler } from "@nanobpm/urban";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { foldAbandonedPlan, PLAN_LOCK_ABANDONED_OUTCOME } from "../../app/plan.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
@@ -21,4 +22,4 @@ const handler: AppJobHandler<In> = async (job, app) => {
   return {};
 };
 
-export default handler;
+export default retryingGithubWorker(handler);

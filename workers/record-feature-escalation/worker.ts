@@ -26,6 +26,7 @@ import type { AppJobHandler } from "@nanobpm/urban";
 import { agentSlaEscalationQuestion } from "../../app/agentSlaEscalation.ts";
 import { classifyEscalation } from "../../app/escalationTaxonomy.ts";
 import { featureRuns, recordFeatureEscalation } from "../../app/feature.ts";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { implementEscalationQuestion, NO_RESULT_QUESTION } from "../../app/implementEscalationReason.ts";
 import { getRunAgentSla } from "../../app/runAgentSla.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
@@ -121,5 +122,5 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   return { question };
 };
 
-export default handler;
+export default retryingGithubWorker(handler);
 export { NO_RESULT_QUESTION };
