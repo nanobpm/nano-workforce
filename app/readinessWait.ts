@@ -96,21 +96,21 @@ export interface WaitTransitionFence {
    * whatever stamp a (possibly delayed) delivery happened to read first. The write holds only while
    * the row's `last_progress_job_key` is unset or strictly OLDER than this job ({@link STAMP_FENCE_SQL}):
    * an older delivery resuming after a newer job parked is fenced out. A duplicate delivery of the
-   * SAME job is a replay: it holds only while that job's park is still in force (row `waiting_review`
-   * with this very wait key armed) and is otherwise a no-op, so it can never re-arm a wait the poller
-   * already released. */
+   * SAME job never writes: the caller replays that job's committed outcome instead, so it can neither
+   * overwrite the committed park nor re-arm a wait the poller already released. */
   stamp?: { jobKey: string };
 }
 
-/** SQL fence (binds five params: `jobKey` ×4, then the wait key being armed or `null`) holding while
- * `jobKey` is a strictly NEWER generation than the row's stamp, or is the stamp itself AND its park is
- * still in force. Job keys are decimal strings, so "newer" is compared by length, then lexically —
- * numeric order without overflowing SQLite's INTEGER for any key width. */
+/** SQL fence (binds three params: `jobKey` ×3) holding only while `jobKey` is a strictly NEWER
+ * generation than the row's stamp. An EQUAL generation (a duplicate delivery of the job that already
+ * wrote) is always rejected (#1593 review): admitting it while its park was in force let a delayed
+ * duplicate overwrite the committed park's head, review cutoff and saved outcome under the SAME armed
+ * key. The rejected duplicate instead replays the committed outcome (both parking workers do so). Job
+ * keys are decimal strings, so "newer" is compared by length, then lexically — numeric order without
+ * overflowing SQLite's INTEGER for any key width. */
 export const STAMP_FENCE_SQL = ` AND ("last_progress_job_key" IS NULL
     OR length("last_progress_job_key") < length(?)
-    OR (length("last_progress_job_key") = length(?) AND "last_progress_job_key" < ?)
-    OR ("last_progress_job_key" = ? AND "status" = 'waiting_review'
-      AND EXISTS (SELECT 1 FROM "readiness_waits" w WHERE w."pr_key" = "pull_requests"."pr_key" AND w."wait_key" = ?)))`;
+    OR (length("last_progress_job_key") = length(?) AND "last_progress_job_key" < ?))`;
 
 /** JS mirror of {@link STAMP_FENCE_SQL}'s generation order: is `jobKey` strictly newer than `stamp`? */
 export function newerGeneration(jobKey: string, stamp: string | null): boolean {
@@ -147,7 +147,7 @@ export async function transitionWithReadinessWait(
   if (fence.status !== undefined) params.push(fence.status);
   if (fence.stamp !== undefined) {
     const jk = fence.stamp.jobKey;
-    params.push(jk, jk, jk, jk, wait !== undefined && wait !== "" ? wait : null);
+    params.push(jk, jk, jk);
   }
   const armed_at = new Date().toISOString();
   return serialTx(data.open(), async (q) => {
@@ -211,7 +211,7 @@ export async function endAssessmentWaitRow(
 /** Advance the shared generation to `jobKey` once a gate job has COMPLETED through a non-park outcome
  * (#1593 review), owner-fenced and only when strictly NEWER than the row's stamp. A concurrent duplicate
  * delivery of the same job that later tries to park then meets its own stamp with no park in force, so
- * the {@link STAMP_FENCE_SQL} replay arm fences it out. Run AFTER the outcome is known — never at the
+ * the {@link STAMP_FENCE_SQL} equal-generation rejection fences it out. Run AFTER the outcome is known — never at the
  * entry exit, where the same handler may still legitimately re-park. Returns whether it stamped. */
 export async function advanceGeneration(
   data: DataLayer,

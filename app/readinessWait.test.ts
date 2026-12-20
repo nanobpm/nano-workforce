@@ -427,8 +427,8 @@ test("#1593 review: an older delivery whose FIRST read happens after a newer par
   assertEquals(await park(data, "101", "K1"), false, "the older job is fenced out by the newer generation");
   assertEquals(await readinessCorrelationKey(data, PR_KEY), "K2");
   assertEquals(rows[0]!.last_progress_job_key, "102");
-  // A crash-redelivery of 102 while its wait is still armed re-arms its same key (idempotent).
-  assert(await park(data, "102", "K2"));
+  // A crash-redelivery of 102 never re-writes (it replays the committed outcome); its key stays armed.
+  assertEquals(await park(data, "102", "K2"), false);
   assertEquals(await readinessCorrelationKey(data, PR_KEY), "K2");
 });
 
@@ -465,22 +465,22 @@ test("#1593 review: a duplicate delivery of an already-applied, already-RELEASED
   assertEquals(await readinessCorrelationKey(data, PR_KEY), PR_KEY, "no wait re-armed");
 });
 
-test("#1593 review: STAMP_FENCE_SQL itself (real SQLite) admits only newer generations or a still-in-force replay", () => {
+test("#1593 review: STAMP_FENCE_SQL itself (real SQLite) admits only strictly newer generations", () => {
   const db = new DatabaseSync(":memory:");
   db.exec(`CREATE TABLE pull_requests (pr_key TEXT PRIMARY KEY, status TEXT, last_progress_job_key TEXT);
     CREATE TABLE readiness_waits (pr_key TEXT PRIMARY KEY, wait_key TEXT, armed_at TEXT);`);
-  const can = (stamp: string | null, status: string, armed: string | null, jobKey: string, wait: string | null) => {
+  const can = (stamp: string | null, status: string, armed: string | null, jobKey: string, _wait: string | null) => {
     db.exec("DELETE FROM pull_requests; DELETE FROM readiness_waits;");
     db.prepare("INSERT INTO pull_requests VALUES (?, ?, ?)").run(PR_KEY, status, stamp);
     if (armed !== null) db.prepare("INSERT INTO readiness_waits VALUES (?, ?, 'now')").run(PR_KEY, armed);
-    const r = db.prepare(`UPDATE "pull_requests" SET "status" = "status" WHERE "pr_key" = ?${STAMP_FENCE_SQL}`).run(PR_KEY, jobKey, jobKey, jobKey, jobKey, wait);
+    const r = db.prepare(`UPDATE "pull_requests" SET "status" = "status" WHERE "pr_key" = ?${STAMP_FENCE_SQL}`).run(PR_KEY, jobKey, jobKey, jobKey);
     return Number(r.changes) === 1;
   };
   assert(can(null, "converging", null, "5", "K"));
   assert(can("99", "converging", null, "100", "K"));
   assertEquals(can("100", "converging", null, "99", "K"), false);
   assertEquals(can("101", "converging", null, "100", "K"), false);
-  assert(can("100", "waiting_review", "K", "100", "K"), "replay while its park is in force");
+  assertEquals(can("100", "waiting_review", "K", "100", "K"), false, "an equal-generation duplicate never overwrites an in-force park");
   assertEquals(can("100", "converging", null, "100", "K"), false, "replay after release");
   assertEquals(can("100", "waiting_review", "K2", "100", "K"), false, "replay against a different armed wait");
   assertEquals(can("100", "waiting_review", "K", "100", null), false, "non-park replay");
@@ -563,6 +563,40 @@ test("#1593 review: a concurrent delivery of the same job whose park is fenced o
   assertEquals(out.readinessWaitKey, undefined, "never hands the engine a wait key the fence refused to arm");
   assertEquals(out, committed, "replays the committed outcome of this job");
   assertEquals(waits().length, 0, "no wait was armed");
+});
+
+test("#1593 review: a concurrent same-job delivery with a DIFFERENT observation never overwrites the committed park", async () => {
+  const { makeHandler } = await import("../workers/progress-check/worker.ts");
+  const rows: Row[] = [{ pr_key: "o/r#1", last_round_head: "sha-1", process_key: "pik" }];
+  const waitKey = readinessWaitKeyFor("o/r#1", "J9");
+  const committed = { progressed: true, huskRetries: 0, ciRed: false, convergedHead: false, prGone: "", readinessWaitKey: waitKey };
+  const { data, waits } = memData(rows);
+  const handler = makeHandler({
+    // The sibling delivery of the SAME job commits its PARK (head sha-X, wait armed) while this one is
+    // mid-flight; this delivery then observes a different head (sha-2) and tries to park too.
+    readHead: async () => {
+      Object.assign(rows[0]!, { status: "waiting_review", waiting_since: "t0", last_round_head: "sha-X", last_progress_job_key: "J9", last_progress_result: JSON.stringify(committed) });
+      await armReadinessWait(data, "o/r#1", waitKey);
+      return "sha-2";
+    },
+    readAgentWork: async () => true,
+    readRounds: async () => [],
+    readPrState: async () => null,
+    promoteDraft: async () => "not-applicable",
+  });
+  const app = {
+    engine: { searchAgentInstances: async () => [], searchProcessInstances: async () => [] },
+    log: { info() {}, warn() {}, error() {}, debug() {} },
+    data,
+  };
+  const job = { jobKey: "J9", processInstanceKey: "pik", variables: { prKey: "o/r#1", status: "waiting", repo: "o/r", prNumber: 1 } };
+  // biome-ignore lint/suspicious/noExplicitAny: worker test double.
+  const out = await handler(job as any, app as any);
+  assertEquals(out, committed, "replays the committed park outcome");
+  assertEquals(rows[0]!.last_round_head, "sha-X", "the committed park's head is not overwritten");
+  assertEquals(rows[0]!.waiting_since, "t0", "the committed review cutoff is not overwritten");
+  assertEquals(rows[0]!.last_progress_result, JSON.stringify(committed), "the saved outcome is not overwritten");
+  assertEquals(waits()[0]?.wait_key, waitKey);
 });
 
 test("#1593 review: a delayed duplicate of the K1 timeout job never consumes or clears a newer wait K2", async () => {
