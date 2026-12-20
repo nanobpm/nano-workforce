@@ -1,8 +1,8 @@
 -- Re-create the `pull_requests_read_model` VIEW so it re-exports the new base column
--- `rollback_pending_key` (268, issue #1366) — the VIEW must pass through EVERY base `pull_requests`
+-- `rollback_pending_key` (270, issue #1366) — the VIEW must pass through EVERY base `pull_requests`
 -- column (app/pullRequestReadModel.test.ts DRIFT GUARD). A mechanical re-emission of 184's
 -- pull_requests_read_model; the derived columns are unchanged.
--- No BEGIN/COMMIT (the runner wraps each file). Numbered after 268.
+-- No BEGIN/COMMIT (the runner wraps each file). Numbered after 270.
 
 DROP VIEW IF EXISTS pull_requests_read_model;
 
