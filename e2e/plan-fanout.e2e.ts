@@ -14,14 +14,13 @@
 // Run with `npm run e2e`.
 
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { EngineJob } from "@nanobpm/urban/runtime";
 import { assertThatDb, assertThatResponse, type TestApp } from "@nanobpm/urban-testkit";
-import { bootPreMigrated } from "#test-boot";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
 import { recoverBranchCreate } from "../app/repoEnvelope.ts";
 import { admitGithubState, installAdmitGithub } from "./support/github-admit.ts";
 import { advancePastTimer, settleFully } from "./support/time.ts";
@@ -86,7 +85,7 @@ describe("plan-fanout escalations (U2 — task + plan-review + trial-merge → u
     stubs: Record<string, Stub>,
     body: (ctx: { app: TestApp; planKey: string; processKey: string }) => Promise<void>,
   ): Promise<void> {
-    const dbDir = mkdtempSync(join(tmpdir(), "nwf-u2-"));
+    const dbDir = testTmpDir("nwf-u2-");
     const app = await bootPreMigrated(APP_ROOT, {
       env: { NANO_APP_DB_URL: `file:${join(dbDir, "app.db")}` },
     });

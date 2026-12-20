@@ -18,9 +18,9 @@
 //
 // Run with `npm run e2e`.
 
+import { testTmpDir } from "#test-boot";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -28,7 +28,7 @@ import { assertThatResponse, bootTestApp, type TestApp } from "@nanobpm/urban-te
 import { pollUserTasks } from "../app/escalationPasses.ts";
 
 const APP_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const DB_DIR = mkdtempSync(join(tmpdir(), "nwf-u7-"));
+const DB_DIR = testTmpDir("nwf-u7-");
 
 const GITHUB_ENV_OVERRIDES: Record<string, string> = {
   NANO_PR_GITHUB_TRANSPORT: "token",
