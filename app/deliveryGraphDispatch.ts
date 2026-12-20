@@ -498,8 +498,8 @@ export async function dispatchDeliveryGraphRun(
       autoResolveEscalationsSource: autoResolve.source,
       ...(source
         ? {
-            activationGuidance: (nodeId: string, repo: string | null) => {
-              const e = source(nodeId, repo);
+            activationGuidance: (nodeId: string, repo: string | null, element: string) => {
+              const e = { ...source(nodeId, repo), element };
               guidanceExposures.push(e);
               return e;
             },

@@ -21,18 +21,19 @@ function run(db: SqliteDb, key: string, status: string, opts: { created?: string
   db.run("UPDATE delivery_units SET repo = 'o/r' WHERE unit_id = ?", [`delivery-graph:${key}`]);
 }
 
-function exposure(db: SqliteDb, key: string, cohort: string, opts: { seeded?: boolean; activated?: boolean; version?: string; node?: string } = {}): void {
-  const node = opts.node ?? "n1";
+function exposure(db: SqliteDb, key: string, cohort: string, opts: { seeded?: boolean; activated?: boolean; version?: string; node?: string; element?: string | null } = {}): void {
+  const node = opts.node ?? "implement";
+  const element = opts.element === undefined ? "n0" : opts.element;
   db.run(
-    `INSERT INTO compute_guidance_exposures (run_key, process_instance_key, node_id, repo, cohort, guidance_version, seeded, reason, recorded_at)
-     VALUES (?, ?, ?, 'o/r', ?, ?, ?, NULL, '2026-12-19T10:00:00.000Z')`,
-    [key, `PI-${key}`, node, cohort, opts.version ?? ACTIVATION_GUIDANCE_VERSION, opts.seeded ? 1 : 0],
+    `INSERT INTO compute_guidance_exposures (run_key, process_instance_key, node_id, element_id, repo, cohort, guidance_version, seeded, reason, recorded_at)
+     VALUES (?, ?, ?, ?, 'o/r', ?, ?, ?, NULL, '2026-12-19T10:00:00.000Z')`,
+    [key, `PI-${key}`, node, element, cohort, opts.version ?? ACTIVATION_GUIDANCE_VERSION, opts.seeded ? 1 : 0],
   );
   if (opts.activated)
     db.run(
       `INSERT INTO agent_job_activations (id, process_instance_key, job_type, first_seen_at, activated_at, worker, updated_at)
        VALUES (?, ?, ?, 'x', '2026-12-19T10:01:00.000Z', 'w', 'x')`,
-      [`PI-${key}:senior:feature@${node}_task`, `PI-${key}`, `senior:feature@${node}_task`],
+      [`PI-${key}:senior:feature@${element}_task`, `PI-${key}`, `senior:feature@${element}_task`],
     );
 }
 
@@ -66,6 +67,46 @@ test("assignArm groups by assignment and excludes other experiments and mixed ro
     ]),
     "mixed-assignment",
   );
+  // One arm but two guidance versions (a relaunch after a template/profile update) is mixed too.
+  assertEquals(
+    assignArm([
+      { cohort: "treatment", guidance_version: "activation.v1+profile.v1" },
+      { cohort: "treatment", guidance_version: "activation.v1+profile.v2" },
+    ]),
+    "mixed-assignment",
+  );
+});
+
+test("exposure joins activations by the compiled element, literally, and legacy rows are unknown", () => {
+  const db = computeDb();
+  // Authored id `implement` compiles to element `n0`: the activation is typed `@n0_task`.
+  run(db, "t1", "done");
+  exposure(db, "t1", "treatment", { seeded: true, activated: true, node: "implement", element: "n0" });
+  // `_` must not act as a LIKE wildcard: an activation of `n1x` must not match element `n1_`.
+  run(db, "t2", "done");
+  exposure(db, "t2", "treatment", { seeded: true, node: "a", element: "n1_" });
+  db.run(
+    `INSERT INTO agent_job_activations (id, process_instance_key, job_type, first_seen_at, activated_at, worker, updated_at)
+     VALUES ('x', 'PI-t2', 'senior:feature@n1x_task', 'x', '2026-12-19T10:01:00.000Z', 'w', 'x')`,
+  );
+  // A row recorded before the element was stored: activation unknown, not "not exposed".
+  run(db, "t3", "done");
+  exposure(db, "t3", "treatment", { seeded: true, activated: true, element: null });
+  const t = arm(computeEvaluationReport(db, { since: "7d", nowMs: NOW, minSample: 1 }), "advisory");
+  assertEquals(t.exposure, { recordedNodes: 3, seededNodes: 3, exposedNodes: 1, unknownActivationNodes: 1, seededRuns: 3, exposedRuns: 1 });
+});
+
+test("remediation rounds are counted per convergence instance, not collapsed by round number", () => {
+  const db = computeDb();
+  run(db, "b1", "done");
+  db.run(
+    `INSERT INTO pull_requests (pr_key, repo, number, url, status, process_key, created_at, updated_at, merged_at, root_request_key)
+     VALUES ('o/r#1', 'o/r', 1, 'https://example.com/1', 'merged', 'PR-PI', 'x', 'x', NULL, 'b1')`,
+  );
+  db.run(
+    "INSERT INTO rounds (pr_key, process_instance_key, round_no, status, started_at, ended_at) VALUES ('o/r#1', 'P1', 1, 'addressed', 'x', 'x'), ('o/r#1', 'P2', 1, 'addressed', 'x', 'x')",
+  );
+  assertEquals(arm(computeEvaluationReport(db, { since: "7d", nowMs: NOW, minSample: 1 }), "baseline").remediationRounds, 2);
 });
 
 test("all three arms are reported, with failures, unfinished runs, exposure and cost per success", () => {
@@ -94,7 +135,7 @@ test("all three arms are reported, with failures, unfinished runs, exposure and 
   assertEquals(t.outcomes, { succeeded: 1, failed: 0, unfinished: 1 });
   assertEquals(t.cpuUs, 120);
   assertEquals(t.cpuUsPerSuccess, 120);
-  assertEquals(t.exposure, { recordedNodes: 2, seededNodes: 2, exposedNodes: 1, seededRuns: 2, exposedRuns: 1 });
+  assertEquals(t.exposure, { recordedNodes: 2, seededNodes: 2, exposedNodes: 1, unknownActivationNodes: 0, seededRuns: 2, exposedRuns: 1 });
   assertEquals(t.guidanceVersions, [ACTIVATION_GUIDANCE_VERSION]);
   assert(t.flags.includes("unfinished-runs"));
   assertEquals(t.aiCredits, { value: null, reason: "not-recorded" });

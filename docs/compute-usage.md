@@ -212,17 +212,24 @@ it enables no guidance and changes no verification gate.
 - **Arms, by assignment.** `baseline` = runs with no exposure rows (guidance disabled at dispatch),
   `control` and `advisory` (the experiment's `treatment`) from `compute_guidance_exposures`. Runs are
   never regrouped by exposure; actual exposure (seeded nodes whose job activated) and the guidance
-  versions are reported per arm. Runs carrying another experiment's version (compiler, caching …) or
-  more than one arm are excluded and counted under `population.excluded`.
+  versions are reported per arm. An exposure is joined to its activation by the compiled element
+  (`compute_guidance_exposures.element_id`, matching the job type `…@<element>_task` literally); rows
+  recorded before that column existed count under `unknownActivationNodes`, never as unexposed. Runs
+  carrying another experiment's version (compiler, caching …), more than one arm, or more than one
+  guidance version are excluded and counted under `population.excluded`.
 - **Every attempt counts.** CPU covers the run's own instances and its member PRs
   (`pull_requests.root_request_key`), including superseded and in-flight attempts and failed and
   unfinished runs. `cpuUsPerSuccess` divides that by successful runs (`merged`/`done`/`converged`);
   with zero successes it is `null`.
 - **Quality.** Outcomes (succeeded / failed / unfinished), median elapsed time of successful runs,
   verification failures (distinct fix-ci activations), remediation rounds (member-PR rounds that
-  addressed findings), escalation rate and member-PR merge rate.
+  addressed findings, distinct per convergence instance and round), escalation rate and member-PR merge rate.
 - **Unknown is not zero.** AI credits and the model are not recorded, so they are `null` with reason
   `not-recorded`. Coverage is reported beside CPU.
+- **Known gaps.** Activation evidence comes from the latest-attempt activation ledger (pruned after
+  30 days), graph CPU resolves through the run's current process key, verification failures count
+  fix-ci activations that produced a measured command, and escalations are member-PR escalations
+  only. Read these figures as lower bounds until the evidence is retained per launch.
 - **Sample sizes.** An arm or segment (repo, stage, model) below `minSample` runs is flagged
   `insufficient-sample` and its comparison is withheld. Control vs advisory is a randomized
   comparison; anything against baseline is observational. No comparison is labelled causal.

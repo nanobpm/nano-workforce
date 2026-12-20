@@ -69,7 +69,7 @@ export type EvaluationArmReport = EvaluationMetrics & {
   arm: EvaluationArm;
   guidanceVersions: string[];
   /** Assigned vs actually exposed (seeded AND activated) nodes and runs. Zero for baseline/control. */
-  exposure: { recordedNodes: number; seededNodes: number; exposedNodes: number; seededRuns: number; exposedRuns: number };
+  exposure: { recordedNodes: number; seededNodes: number; exposedNodes: number; unknownActivationNodes: number; seededRuns: number; exposedRuns: number };
 };
 
 export type EvaluationSegment = { dimension: "repo" | "stage" | "model"; key: string; arms: Record<EvaluationArm, EvaluationSegmentArm> };
@@ -107,7 +107,8 @@ interface ExposureRow {
   cohort: string;
   guidance_version: string;
   seeded: number;
-  activated: number;
+  /** 1/0 when the node's activation is known; null when the row has no compiled element (pre-#1563). */
+  activated: number | null;
 }
 
 class RunAcc {
@@ -130,7 +131,7 @@ export function assignArm(rows: readonly Pick<ExposureRow, "cohort" | "guidance_
   if (!rows.length) return "baseline";
   if (rows.some((r) => !r.guidance_version.startsWith(`${ACTIVATION_PREFIX}.`))) return "other-experiment";
   const cohorts = new Set(rows.map((r) => r.cohort));
-  if (cohorts.size !== 1) return "mixed-assignment";
+  if (cohorts.size !== 1 || new Set(rows.map((r) => r.guidance_version)).size !== 1) return "mixed-assignment";
   const [c] = cohorts;
   if (c === "control") return "control";
   if (c === "treatment") return "advisory";
@@ -148,8 +149,9 @@ export function computeEvaluationReport(db: SqliteDb, opts: { since: ComputeRang
   const exposures = new Map<string, ExposureRow[]>();
   for (const e of db.all<ExposureRow>(
     `SELECT e.run_key, e.cohort, e.guidance_version, e.seeded,
-       EXISTS (SELECT 1 FROM agent_job_activations a WHERE a.process_instance_key = e.process_instance_key
-         AND a.job_type LIKE '%@' || e.node_id || '_task' AND a.activated_at IS NOT NULL) AS activated
+       CASE WHEN e.element_id IS NULL THEN NULL ELSE EXISTS (SELECT 1 FROM agent_job_activations a
+         WHERE a.process_instance_key = e.process_instance_key AND a.activated_at IS NOT NULL
+           AND substr(a.job_type, -length('@' || e.element_id || '_task')) = '@' || e.element_id || '_task') END AS activated
      FROM compute_guidance_exposures e`,
   )) {
     const list = exposures.get(e.run_key) ?? [];
@@ -169,7 +171,7 @@ export function computeEvaluationReport(db: SqliteDb, opts: { since: ComputeRang
     runByPr.set(p.pr_key, p.root_request_key);
   }
   const roundsByPr = new Map<string, number>();
-  for (const r of db.all<{ pr_key: string; n: number }>("SELECT pr_key, COUNT(DISTINCT round_no) AS n FROM rounds WHERE status = 'addressed' GROUP BY pr_key"))
+  for (const r of db.all<{ pr_key: string; n: number }>("SELECT pr_key, COUNT(*) AS n FROM (SELECT DISTINCT pr_key, COALESCE(process_instance_key, ''), round_no FROM rounds WHERE status = 'addressed') GROUP BY pr_key"))
     roundsByPr.set(r.pr_key, r.n);
   const escByPr = new Map<string, number>();
   for (const r of db.all<{ pr_key: string; n: number }>("SELECT pr_key, COUNT(*) AS n FROM escalations GROUP BY pr_key")) escByPr.set(r.pr_key, r.n);
@@ -299,7 +301,7 @@ export function computeEvaluationReport(db: SqliteDb, opts: { since: ComputeRang
 
   const arms: EvaluationArmReport[] = EVALUATION_ARMS.map((arm) => {
     const members = facts.filter((f) => f.arm === arm);
-    const exposure = { recordedNodes: 0, seededNodes: 0, exposedNodes: 0, seededRuns: 0, exposedRuns: 0 };
+    const exposure = { recordedNodes: 0, seededNodes: 0, exposedNodes: 0, unknownActivationNodes: 0, seededRuns: 0, exposedRuns: 0 };
     const versions = new Set<string>();
     for (const f of members) {
       let seeded = 0;
@@ -308,6 +310,7 @@ export function computeEvaluationReport(db: SqliteDb, opts: { since: ComputeRang
         versions.add(e.guidance_version);
         exposure.recordedNodes += 1;
         if (e.seeded) seeded += 1;
+        if (e.seeded && e.activated === null) exposure.unknownActivationNodes += 1;
         if (e.seeded && e.activated) exposed += 1;
       }
       exposure.seededNodes += seeded;
