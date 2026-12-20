@@ -216,3 +216,29 @@ test("threadHealRoute re-polls on a transient error and on a fully healed PR, ha
   assert.equal(await threadHealRoute(() => Promise.reject(new Error("HTTP 502 Bad Gateway"))), "repoll");
   assert.equal(await threadHealRoute(() => Promise.reject(new Error("HTTP 404 Not Found"))), "handoff");
 });
+
+test("a DISPUTED finding is never auto-resolved — it stays open for human escalation (#1701)", async () => {
+  const declined = t("T9", ["finding", "Declined, false positive — validated upstream.\n\n<!-- nano-disposition: closed -->\n<!-- nano-agent -->"]);
+  assert.equal(hasRecordedDisposition(declined), false);
+  const resolved: string[] = [];
+  const out = await resolveConvergedThreads([declined], async (id) => {
+    resolved.push(id);
+    return true;
+  });
+  assert.deepEqual(resolved, []);
+  assert.equal(out.threads[0]?.isResolved, false);
+});
+
+test("a reviewer/human reply anywhere after the root blocks auto-resolution, even under a later closing reply (#1701)", () => {
+  assert.equal(hasRecordedDisposition(t("T", ["finding", "I disagree; the issue is still present.", AGENT])), false);
+  assert.equal(hasRecordedDisposition(t("T", ["finding", AGENT, "still broken", AGENT])), false);
+});
+
+test("the review-round prompt never tells the agent to resolve or close a disputed thread (#1701)", async () => {
+  const { readFileSync } = await import("node:fs");
+  const md = readFileSync(new URL("../resources/prompts/review-round.md", import.meta.url), "utf8");
+  const step5 = md.slice(md.indexOf("5. **Resolve the thread**"), md.indexOf("5a."));
+  assert.doesNotMatch(step5, /every \*push back\* you consider closed/);
+  assert.match(step5, /Do \*\*not\*\* resolve a \*push back\*/);
+  assert.doesNotMatch(md, /finding you \*\*fixed or declined\*\*/);
+});

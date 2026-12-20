@@ -82,6 +82,7 @@ import {
   fetchReviewThreadById,
   fetchReviewThreads,
   isAckThread,
+  isSummaryThreadBacked,
   parseAckedAdvisories,
   parseSuppressedAdvisories,
   type ReviewThread,
@@ -125,6 +126,7 @@ import { advanceGeneration, endAssessmentWaitRow, readinessWaitKeyFor, transitio
 import { ORPHANED_STATUS } from "../../app/reconcile.ts";
 import { isReviewMissingOrStale } from "../../app/reviewWait.ts";
 import { serialSection } from "../../app/serialTx.ts";
+import { routeThreads, routineThreads, threadEscalations } from "../../app/threadRouting.ts";
 import type { WorkerInputs, WorkerOutputs } from "../../nano-generated/worker-io.d.ts";
 import { type HeadReader, makeDefaultReadHead } from "../progress-check/worker.ts";
 
@@ -660,6 +662,10 @@ export function makeHandler(deps: {
           openFindings = [];
         }
       }
+      // Issue #1701: a summary whose every finding links to a known live thread adds nothing beyond
+      // those threads — let the thread routing below decide (routine → bounded remediation); the
+      // open threads still block. Summary-only / unknown findings keep the human block.
+      if (openFindings.length > 0 && isSummaryThreadBacked(review.body, reviewerThreads)) openFindings = [];
       if (openFindings.length > 0) {
         const verdict = reviewVerdictExcerpt(review.body);
         return {
@@ -707,7 +713,11 @@ export function makeHandler(deps: {
       // back to convergence without clearing it. The bounded round agent resolves its own thread.
       // (Disjoint; ack roots excluded. An agent-rooted thread with ANY non-run reply stays substantive.)
       const unresolvedAgentThreadCount = unresolved.filter((t) => isAgentAttributedThread(t)).length;
-      const unresolvedThreadCount = unresolved.filter((t) => !isAckThread(t) && !isOperatorThread(t) && !isAgentAttributedThread(t)).length;
+      const substantive = unresolved.filter((t) => !isAckThread(t) && !isOperatorThread(t) && !isAgentAttributedThread(t));
+      const unresolvedThreadCount = substantive.length;
+      // Issue #1701: route routine actionable threads to the bounded round agent; only a true human
+      // decision (disputed / sensitive / design / repeated failure) escalates, with links + history.
+      const routedThreads = routeThreads(substantive, ghRepo, ghNumber);
       const advisories = parseSuppressedAdvisories(review.body);
       const gateInput = {
         unresolvedThreadCount,
@@ -716,6 +726,8 @@ export function makeHandler(deps: {
         suppressedAdvisories: advisories.map((a) => ({ key: a.key, label: a.label })),
         acknowledgedKeys: parseAckedAdvisories(threadsRead),
         operatorFeedback: feedback.map((f) => ({ label: f.label })),
+        threadEscalations: threadEscalations(routedThreads),
+        routineThreads: routineThreads(routedThreads),
       };
       result = evaluateConvergeGate(gateInput);
       // NON-GATING shadow pass (#811): record the gate's verdict (ground truth) and, when a committed
