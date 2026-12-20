@@ -47,6 +47,7 @@ import {
   parseReviewOpenFindings,
   type ReviewThread,
   reconcileReviewOpenFindings,
+  reopenPullRequestWithRetry,
   reviewVerdictExcerpt,
 } from "../../app/github.ts";
 import { retryingGithubWorker, withGithubCancel } from "../../app/githubTransient.ts";
@@ -74,6 +75,7 @@ function parseCommentId(detail: string | null): number | null {
   return m ? Number(m[1]) : null;
 }
 
+import { isReopenCloseConfirmed, parseReopenPending, releaseReopenMarker } from "../../app/mergeStage.ts";
 import { firstPendingDependency, withDependencyLock } from "../../app/overlapOrdering.ts";
 import { ensurePr } from "../../app/prSubmit.ts";
 import { abandonClosedPr } from "../../app/prTermination.ts";
@@ -243,6 +245,8 @@ export function makeHandler(deps: {
    * Resolves `null` when the policy is UNREADABLE so the land fails closed instead of defaulting. */
   loadProtocol?: (repo: string, token: string, signal?: AbortSignal) => Promise<MergeProtocol | null>;
   /** Bounds for the Mergify enqueue-confirmation poll (issue #1165); tests shrink them. */
+  /** Reopens a PR nwf closed for a fresh head run (issue #1257); tests inject it. */
+  reopen?: (repo: string, prNumber: number) => Promise<boolean>;
   /** Live PR-state reader for the post-refusal check re-read (issue #901); tests inject it. */
   readPrState?: (repo: string, prNumber: number) => Promise<PrState | null>;
   enqueueConfirm?: {
@@ -263,6 +267,7 @@ export function makeHandler(deps: {
   const readThreads = deps.readThreads ?? defaultReadThreads;
   const readComments = deps.readComments ?? defaultReadComments;
   const confirmMerged = deps.confirmMerged ?? confirmMergedOnGitHub;
+  const reopen = deps.reopen ?? ((r: string, n: number) => reopenPullRequestWithRetry(r, n));
   const carry = deps.carry ?? { reader: () => null, post: async () => {} };
   const readPrState =
     deps.readPrState ?? ((r: string, n: number) => fetchPrState(r, n, process.env.GITHUB_TOKEN ?? ""));
@@ -324,6 +329,99 @@ export function makeHandler(deps: {
   // user task: a closed PR is terminal state, not a human decision. Symmetric with the merged
   // short-circuit above and runs on the same live-state read, so one `fetchPrState` classifies both.
   if (liveness === "closed") {
+    // NWF-CLOSED PR (issue #1257): the fresh-head-run close+reopen nudge closed this PR itself and could
+    // not confirm the reopen. That is not a human close: reopen it, and if it still won't reopen,
+    // escalate actionably — never abandon finished work silently.
+    // A failed lookup PROPAGATES (job retries): only a successful read with no marker may abandon.
+    const rows = await app.data
+      .table<{ pr_key: string; status: string | null; process_key: string | null; fresh_head_run_head: string | null }>("pull_requests", "pr_key")
+      .find({ pr_key: prKey });
+    const baseRow = rows[0];
+    // ONE fresh snapshot (PR #1673 review): owner, marker and liveness are all read from the SAME
+    // tracking-view row (falling back to the base row only when the view row is absent), so a
+    // resubmission or a poller release landing between two reads can never pair a stale owner/marker
+    // with fresh liveness. An ordinary cancellation leaves the BASE status unchanged and derives
+    // `abandoned` only in the view, so liveness must come from the view's `derived_status`.
+    const tracked =
+      baseRow == null
+        ? undefined
+        : (
+            await app.data
+              .table<{ pr_key: string; derived_status: string | null; process_key: string | null; fresh_head_run_head: string | null }>(
+                "pull_requests__tracking",
+                "pr_key",
+              )
+              .find({ pr_key: prKey })
+          )[0];
+    const row = baseRow == null ? undefined : tracked == null ? baseRow : {
+            ...baseRow,
+            process_key: tracked.process_key !== undefined ? tracked.process_key : baseRow.process_key,
+            fresh_head_run_head: tracked.fresh_head_run_head !== undefined ? tracked.fresh_head_run_head : baseRow.fresh_head_run_head,
+          };
+    // OWNERSHIP (PR #1673 review): a merge job whose run was replaced (`process_key` advanced by a
+    // resubmit) is a stale straggler — it must neither reopen the PR nor abandon the replacement run.
+    const ownerKey = row?.process_key == null ? "" : String(row.process_key).trim();
+    const jobKey = job.processInstanceKey == null ? "" : String(job.processInstanceKey);
+    if (ownerKey !== "" && jobKey !== "" && ownerKey !== jobKey) {
+      app.log.info("merge: stale merge job on a closed PR exits without mutating the replacement run", { prKey });
+      return { mergeStatus: "abandoned" };
+    }
+    // Only a LIVE owner holding a CONFIRMED-close marker may reopen: an intent-only marker (the close
+    // never provably landed) or a terminal/cancelled run never authorises reopening a closed PR.
+    // `converged` is not excluded: the merge stage legitimately runs on a converged row.
+    const liveStatus = tracked?.derived_status ?? row?.status ?? null;
+    const ownerLive = row != null && liveStatus !== "abandoned" && liveStatus !== "merged";
+    const nwfClosedHead = ownerLive && isReopenCloseConfirmed(row?.fresh_head_run_head) ? parseReopenPending(row?.fresh_head_run_head ?? null) : null;
+    if (nwfClosedHead === null && ownerLive && parseReopenPending(row?.fresh_head_run_head ?? null) !== null) {
+      // An intent-only marker survives only an UNKNOWN close outcome (a disproven close releases it): the
+      // close may have been nwf's own, so neither reopen (no proof) nor abandon (it may be finished work).
+      // Skip escalation only on a POSITIVE OPEN/MERGED re-check: an unreadable state escalates.
+      const again = classifyPrLiveness(await readPrState(repo, prNumber).catch(() => null));
+      if (again === "open" || again === "merged") return { mergeStatus: "retry", mergeCooldown: true };
+      return {
+        mergeStatus: "blocked",
+        status: "blocked",
+        question:
+          "nwf started closing this PR (close+reopen to trigger a fresh CI run on its head) but could not confirm whether its close landed, and the PR is now closed. " +
+          "If nwf closed it, reopen it on GitHub and reply to retry; if a person closed it intentionally, cancel this run.",
+      };
+    }
+    if (nwfClosedHead === null) {
+      // The poller may have reopened the PR (and replaced its marker) between `pre` and this read:
+      // re-check liveness before abandoning, and retry if it is no longer closed.
+      const again = classifyPrLiveness(await readPrState(repo, prNumber).catch(() => null));
+      if (again !== "closed") return { mergeStatus: "retry", mergeCooldown: true };
+    }
+    if (nwfClosedHead !== null) {
+      // Capture the owner + marker this operation acts on BEFORE the awaited reopen.
+      const actedOwner = row?.process_key ?? null;
+      const actedMarker = row?.fresh_head_run_head ?? "";
+      if (await reopen(repo, prNumber).catch(() => false)) {
+        // Owner- and marker-conditional (PR #1673 review): a resubmission's marker is never clobbered.
+        await releaseReopenMarker(app.data, prKey, actedOwner, [actedMarker], nwfClosedHead).catch(() => 0);
+        // Superseded while the reopen was awaited (PR #1673 review): exit instead of retrying into
+        // pr.arm-merge, which would re-stage the replacement run's PR.
+        const nowOwner = (await app.data.table("pull_requests", "pr_key").find({ pr_key: prKey }).catch(() => []))[0]?.process_key;
+        if (actedOwner != null && nowOwner != null && String(nowOwner) !== String(actedOwner)) {
+          app.log.info("merge: superseded during reopen; stale merge job exits", { prKey });
+          return { mergeStatus: "abandoned" };
+        }
+        app.log.info("merge: reopened a PR nwf closed for a fresh head run", { prKey });
+        return { mergeStatus: "retry", mergeCooldown: true };
+      }
+      // Another actor may have reopened and merged it during the retry window: re-check before
+      // escalating so a merged PR takes the merged short-circuit on the retry instead.
+      const after = classifyPrLiveness(await readPrState(repo, prNumber).catch(() => null));
+      // Only a POSITIVE OPEN/MERGED re-check skips escalation; `unknown` must not cycle silently.
+      if (after === "open" || after === "merged") return { mergeStatus: "retry", mergeCooldown: true };
+      return {
+        mergeStatus: "blocked",
+        status: "blocked",
+        question:
+          "nwf closed this PR itself (close+reopen to trigger a fresh CI run on its head) and could not reopen it after retrying. " +
+          "The PR was NOT closed by a person and its work is not abandoned. Reopen it on GitHub, then reply to retry.",
+      };
+    }
     // One canonical abandon writer (`abandonClosedPr`, app/service.ts) records the terminal `merges`
     // audit row and flips the `pull_requests` row — and every `plan_tasks` row keyed to this PR — to
     // `abandoned`. Flipping the task row (not just the PR row) drops a dead wave member out of the
