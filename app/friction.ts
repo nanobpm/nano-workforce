@@ -1458,19 +1458,20 @@ async function collectFrictionOnce(deps: CollectDeps): Promise<CollectResult> {
   // Outage signals are stored (below) but never shown to the analyst: its findings' evidence can then
   // only cite the same eligible (non-outage) records the filing recount uses (issue #1382 review).
   const outages = listOutages(data);
-  // Adopt stranded sweeps oldest-first ONLY while the digest (fresh + adopted) still renders every
-  // group untruncated (issue #1623 review): an adopted sweep is marked `resumed`, so a signal group
-  // the analyst never saw would be lost for good. A sweep that would overflow stays stranded for a
-  // later sweep. The first one is always adopted when there are no fresh eligible signals, so an
-  // oversized stranded sweep still makes forward progress instead of starving forever.
+  // Adopt stranded sweeps oldest-first (issue #1623 review). The OLDEST stranded sweep is ALWAYS
+  // adopted, even when fresh signals already fill the digest budget: otherwise a steady stream of
+  // fresh signals starves it forever and its fixes stay pending. Each LATER stranded sweep is adopted
+  // only while the digest still renders every group untruncated (an adopted sweep is marked `resumed`,
+  // so an unseen group would be lost); one that would overflow is skipped (`continue`, not `break`) so
+  // a smaller later sweep can still fit, and it stays stranded for the next collect — which in turn
+  // always adopts the then-oldest, so every stranded sweep is adopted within a bounded number of collects.
   const stranded: FrictionSweepRow[] = [];
   for (const candidate of strandedSweeps(data, sweepKey, deps.now.toISOString())) {
     const more = strandedSignals(data, [candidate.sweep_key]);
     const trial = [...signals, ...more];
     const trialEligible = trial.filter((s) => !inOutage(s.occurredAt, outages));
-    const hasFresh = signals.some((s) => !inOutage(s.occurredAt, outages));
     const start = [...stranded, candidate].reduce((min, r) => (r.window_start < min ? r.window_start : min), windowStart);
-    if ((hasFresh || stranded.length > 0) && digestTruncates({ start, end: windowEnd }, trialEligible, runs, config.digestMaxChars)) break;
+    if (stranded.length > 0 && digestTruncates({ start, end: windowEnd }, trialEligible, runs, config.digestMaxChars)) continue;
     stranded.push(candidate);
     signals.push(...more);
   }
