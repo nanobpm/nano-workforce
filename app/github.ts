@@ -14,7 +14,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import type { EnqueuePostAttempt } from "./enqueueComment.ts";
-import { GithubReadError, githubCancelSignal, githubDeadlineMs, githubFetch, githubHttpErrorFrom, recordGithubQuota, recordGithubQuotaFromRateLimit, retryAtFromHeaders, throwOnGraphqlErrors } from "./githubTransient.ts";
+import { GithubReadError, githubCancelSignal, githubDeadlineMs, githubFetch, githubHttpErrorFrom, recordGithubQuota, recordGithubQuotaFromRateLimit, retryAtFromHeaders, retryTransientGithub, type TransientRetryOpts, throwOnGraphqlErrors } from "./githubTransient.ts";
 import { attributedSite, ghCommandClass, ghCommandPool, graphqlCostOfText, isRateLimited, recordGithubCall, requireSite, withRateLimitCost } from "./githubUsage.ts";
 import { isAmbiguousMergeSignal, isConfirmedMerged, isMergedOnGitHub } from "./mergedTruth.ts";
 
@@ -4014,23 +4014,28 @@ export async function ensureBaseBranch(
   repo: string,
   branch: string,
   token: string,
+  retry: TransientRetryOpts = {},
 ): Promise<EnsureBaseBranchResult> {
-  const existing = await branchHeadSha(repo, branch, token);
+  // Every GitHub call here is idempotent, so a transient network blip (dial / i/o timeout, reset,
+  // 5xx) is retried with backoff in-process instead of failing the durable job outright (#1628).
+  const r = <T>(fn: () => Promise<T>): Promise<T> => retryTransientGithub(fn, retry);
+  const existing = await r(() => branchHeadSha(repo, branch, token));
   if (existing !== null) return "exists"; // never reset an existing ref
 
   if (!isEpicBranch(branch)) throw new BaseBranchMustExistError(branch);
 
-  const defaultBranch = await fetchDefaultBranch(repo, token);
+  const defaultBranch = await r(() => fetchDefaultBranch(repo, token));
   if (!defaultBranch) {
     throw new Error(`cannot resolve the default branch of ${repo} to create ${branch}`);
   }
-  const defaultSha = await branchHeadSha(repo, defaultBranch, token);
+  const defaultSha = await r(() => branchHeadSha(repo, defaultBranch, token));
   if (!defaultSha) {
     throw new Error(`cannot resolve HEAD of default branch ${defaultBranch} on ${repo} to create ${branch}`);
   }
   // A concurrent create / re-plan may have raced us to the ref (GitHub 422); in that case it
   // already exists and we did not create it, so report "exists" rather than misleading "created".
-  const created = await createBranchRef(repo, branch, defaultSha, token);
+  // A retried POST whose first attempt actually landed then sees 422 → "exists", still correct.
+  const created = await r(() => createBranchRef(repo, branch, defaultSha, token));
   return created ? "created" : "exists";
 }
 
@@ -5226,4 +5231,66 @@ export async function approveWorkflowRun(repo: string, runId: number, token: str
   });
   if (!r.ok) throw await githubHttpErrorFrom(r);
   return true;
+}
+
+/** Does the base branch require a linear history (issue #1537)? Reads the branch's ACTIVE rules
+ * (`GET /repos/{repo}/rules/branches/{branch}` — rulesets, readable without admin) and, failing a hit
+ * there, the classic branch protection (`required_linear_history.enabled`, which needs admin and so
+ * may 403/404). `true` as soon as either source shows the rule (a hit is kept even if a later rules
+ * page fails); `false` only when BOTH sources were read and neither has it; `null` otherwise (no
+ * transport, or a read failed with no hit — incomplete negative evidence is unknown, not merge) — the caller then falls back to its default. Never throws. */
+export async function fetchBaseRequiresLinearHistory(
+  repo: string,
+  branch: string,
+  token: string,
+  opts: { timeoutMs?: number } = {},
+): Promise<boolean | null> {
+  const timeoutMs = opts.timeoutMs ?? 15_000;
+  const branchPath = encodeURIComponent(branch);
+  const read = async (apiPath: string, site: string): Promise<unknown | undefined> => {
+    try {
+      if (await useGh()) return JSON.parse(await runGh(["api", apiPath], { site, timeoutMs }));
+      if (!token) return undefined;
+      const r = await githubFetch(`https://api.github.com/${apiPath}`, {
+        site,
+        headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
+        ...fetchSignal(timeoutMs),
+      });
+      if (!r.ok) return undefined;
+      return await r.json();
+    } catch {
+      return undefined;
+    }
+  };
+  // The rules endpoint is PAGINATED (30/page by default): read EVERY page, so a
+  // `required_linear_history` rule past page 1 is never missed. An unreadable page → undefined.
+  const isLinearRule = (x: unknown): boolean =>
+    typeof x === "object" && x !== null && "type" in x && x.type === "required_linear_history";
+  const readAllRules = async (): Promise<unknown[] | undefined> => {
+    const path = `repos/${repo}/rules/branches/${branchPath}?per_page=100`;
+    // Page one request at a time on BOTH transports: a gh `--paginate --slurp` rejects whole on any
+    // failing page, discarding a hit already seen on an earlier page.
+    const all: unknown[] = [];
+    for (let page = 1; page <= 20; page++) {
+      const batch = await read(`${path}&page=${page}`, "github.fetch-branch-rules");
+      if (!Array.isArray(batch)) return all.some(isLinearRule) ? all : undefined; // keep an observed hit
+      all.push(...batch);
+      if (batch.some(isLinearRule)) return all; // a positive rule is conclusive: stop paging
+      if (batch.length < 100) return all;
+    }
+    return undefined; // over the page cap: unverifiable, not "no rule"
+  };
+  const rules = await readAllRules();
+  if (Array.isArray(rules) && rules.some(isLinearRule)) {
+    return true;
+  }
+  const protection = await read(`repos/${repo}/branches/${branchPath}/protection`, "github.fetch-branch-protection");
+  if (typeof protection === "object" && protection !== null && "required_linear_history" in protection) {
+    const rlh = protection.required_linear_history;
+    if (typeof rlh === "object" && rlh !== null && "enabled" in rlh && rlh.enabled === true) return true;
+  }
+  // A negative answer needs COMPLETE evidence: both the rules AND classic protection read. Either
+  // one unreadable leaves "no rule" unproven, so answer null (unknown) rather than false (merge).
+  if (Array.isArray(rules) && typeof protection === "object" && protection !== null) return false;
+  return null;
 }

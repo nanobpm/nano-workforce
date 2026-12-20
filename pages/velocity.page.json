@@ -210,6 +210,23 @@
     },
     {
       "type": "text",
+      "id": "compute-usage-subtitle",
+      "props": {
+        "text": "Compute usage \u2014 CPU hours, P95 per-command peak memory (RSS; one command's own peak, not host memory use), how many commands carried a measurement, how fresh the data is, and CPU spent per hour, with a sortable breakdown. Unmeasured commands are unknown, not zero.",
+        "variant": "sub"
+      }
+    },
+    {
+      "type": "appView",
+      "id": "compute-usage",
+      "props": {
+        "title": "Compute usage",
+        "embed": "./velocity/compute-usage.html",
+        "height": "content"
+      }
+    },
+    {
+      "type": "text",
       "id": "adversarial-subtitle",
       "props": {
         "text": "Adversarial review — per-day hit rate of the local adversarial-review stage (passes whose blocking findings re-dispatched the review round), its finding counts and mean pass duration, next to the mean rounds-to-merge of the PRs merged that day.",

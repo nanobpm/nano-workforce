@@ -28,7 +28,7 @@ function st(over: Partial<PrState> = {}): PrState {
 
 const REOPEN: MergeProtocol = { ...DEFAULT_MERGE_PROTOCOL, freshHeadRun: "ready-or-reopen" };
 
-function deps(behindBy: number, calls: string[], updateOk = true, clock = { t: 0 }): BehindBaseDeps {
+function deps(behindBy: number, calls: string[], updateOk = true, clock = { t: 0 }, strategy: "merge" | "rebase" | null = "merge"): BehindBaseDeps {
   return {
     readBase: () => Promise.resolve("main"),
     compare: () => Promise.resolve({ status: behindBy > 0 ? "diverged" : "ahead", aheadBy: 1, behindBy }),
@@ -37,6 +37,7 @@ function deps(behindBy: number, calls: string[], updateOk = true, clock = { t: 0
       return Promise.resolve(updateOk);
     },
     now: () => clock.t,
+    strategy: () => Promise.resolve(strategy),
   };
 }
 
@@ -112,4 +113,18 @@ test("isBehindBaseUpdatePending holds the old head only within the bounded windo
   assertEquals(isBehindBaseUpdatePending("o/r", 1, "head1", () => clock.t + BEHIND_BASE_PENDING_MS), false);
   // A PR with no accepted update is never pending.
   assertEquals(isBehindBaseUpdatePending("o/r", 999, "head1", () => clock.t), false);
+});
+
+test("rebase-only repo: never takes the merge-mode update-branch remedy (#1537)", async () => {
+  _resetBehindBaseLatch();
+  const calls: string[] = [];
+  assertEquals(await maybeUpdateBehindBranch("o/r", 1, "t", st(), REOPEN, deps(3, calls, true, { t: 0 }, "rebase")), false);
+  assertEquals(calls, []);
+});
+
+test("an UNKNOWN conflict strategy (detection read failed) fails closed — no merge-mode update (#1537)", async () => {
+  _resetBehindBaseLatch();
+  const calls: string[] = [];
+  assertEquals(await maybeUpdateBehindBranch("o/r", 1, "t", st(), REOPEN, deps(3, calls, true, { t: 0 }, null)), false);
+  assertEquals(calls, []);
 });

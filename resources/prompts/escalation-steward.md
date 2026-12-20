@@ -16,6 +16,14 @@ recorded as a human decision.
 |----------------|-------------------------------------------------------------------------|
 | `claimedTasks` | an array of JSON strings, one per claimed escalation. Parse each.        |
 
+**Read `priorAgentResult` FIRST.** Each claimed entry carries `priorAgentResult`
+(`{ status, summary, question? }`, or `null` when unknown): the result the previous agent
+reported for the job that led to this escalation (the summary is capped to its last 4 KB).
+The cause of a repeat escalation is usually there — e.g. the PR duplicates one that already
+merged, collides with a rewrite, or the run had no provisioned workspace. An answer derived
+only from the question ("retry") just repeats the failure: if the prior result shows that
+retrying cannot succeed, pick the option that addresses that cause, or abstain.
+
 Each parsed entry carries:
 
 | field                 | meaning                                                        |
