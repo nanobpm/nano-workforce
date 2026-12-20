@@ -88,6 +88,7 @@ test("listMergedSplitRuns reads harvested merged runs and their follow-ups (PR r
       "CREATE TABLE followup_harvests (pr_key TEXT, skipped INTEGER);" +
       "CREATE TABLE followups (pr_key TEXT, issue_ref TEXT, reason TEXT, parent_ref TEXT);" +
       "CREATE TABLE followup_prior_runs (pr_key TEXT, feature_key TEXT);" +
+      "CREATE TABLE split_parent_unverified (feature_key TEXT);" +
       "INSERT INTO feature_runs (feature_key, repo, issue_number, pr_key, status) VALUES ('o/r#1','o/r',1,'o/r#10','merged'),('o/r#2','o/r',2,'o/r#20','merged'),('o/r#3','o/r',3,'o/r#30','converging'),('o/r#4','o/r',4,'o/r#40','merged');" +
       // o/r#40's harvest was SKIPPED (out of the no-backfill window): never read as "zero follow-ups".
       "INSERT INTO followup_harvests VALUES ('o/r#10',NULL),('o/r#30',NULL),('o/r#40',1);" +
@@ -237,6 +238,7 @@ test("listMergedSplitRuns unions follow-ups across prior PR incarnations; isSpli
       "CREATE TABLE followup_harvests (pr_key TEXT, skipped INTEGER);" +
       "CREATE TABLE followups (pr_key TEXT, issue_ref TEXT, reason TEXT, parent_ref TEXT);" +
       "CREATE TABLE followup_prior_runs (pr_key TEXT, feature_key TEXT);" +
+      "CREATE TABLE split_parent_unverified (feature_key TEXT);" +
       "INSERT INTO feature_runs (feature_key, repo, issue_number, pr_key, status) VALUES ('o/r#1','o/r',1,'o/r#20','merged');" +
       "INSERT INTO followup_harvests VALUES ('o/r#20',NULL);" +
       "INSERT INTO followup_prior_runs VALUES ('o/r#10','o/r#1');" +
@@ -258,6 +260,7 @@ test("listMergedSplitRuns: case-insensitive keys, parent_ref history, skipped/un
       "CREATE TABLE followup_harvests (pr_key TEXT, skipped INTEGER);" +
       "CREATE TABLE followups (pr_key TEXT, issue_ref TEXT, reason TEXT, parent_ref TEXT);" +
       "CREATE TABLE followup_prior_runs (pr_key TEXT, feature_key TEXT);" +
+      "CREATE TABLE split_parent_unverified (feature_key TEXT);" +
       "INSERT INTO feature_runs (feature_key, repo, issue_number, pr_key, status) VALUES ('o/r#1','o/r',1,'O/R#20','merged'),('o/r#2','o/r',2,'o/r#40','merged');" +
       // Mixed-case harvest key still joins; a prior PR stored as O/R#10 still contributes; an
       // already-harvested prior PR (o/r#5, never in followup_prior_runs) contributes via parent_ref.
@@ -352,6 +355,7 @@ test("#1765 review: case-variant incarnations of one issue never settle (list + 
       "CREATE TABLE followup_harvests (pr_key TEXT, skipped INTEGER);" +
       "CREATE TABLE followups (pr_key TEXT, issue_ref TEXT, reason TEXT, parent_ref TEXT);" +
       "CREATE TABLE followup_prior_runs (pr_key TEXT, feature_key TEXT);" +
+      "CREATE TABLE split_parent_unverified (feature_key TEXT);" +
       "INSERT INTO feature_runs (feature_key, repo, issue_number, pr_key, status) VALUES ('o/r#1','o/r',1,'o/r#20','merged');" +
       "INSERT INTO followup_harvests VALUES ('o/r#20',NULL);" +
       "INSERT INTO followups VALUES ('o/r#20','o/r#11',NULL,NULL);",
@@ -382,7 +386,8 @@ test("pollSplitParents selects due runs and caps them BEFORE histories load; lis
     "CREATE TABLE feature_runs (feature_key TEXT, repo TEXT, issue_number INTEGER, pr_key TEXT, status TEXT, base_branch TEXT DEFAULT NULL);" +
       "CREATE TABLE followup_harvests (pr_key TEXT, followup_count INTEGER, skipped INTEGER);" +
       "CREATE TABLE followups (pr_key TEXT, issue_ref TEXT, reason TEXT, parent_ref TEXT);" +
-      "CREATE TABLE followup_prior_runs (feature_key TEXT, pr_key TEXT);",
+      "CREATE TABLE followup_prior_runs (feature_key TEXT, pr_key TEXT);" +
+      "CREATE TABLE split_parent_unverified (feature_key TEXT);",
   );
   for (let i = 1; i <= 25; i++) {
     raw.prepare("INSERT INTO feature_runs (feature_key, repo, issue_number, pr_key, status) VALUES (?, 'o/r', ?, ?, 'merged')").run(`o/r#${i}`, i, `o/r#${100 + i}`);
@@ -412,7 +417,7 @@ test("pollSplitParents selects due runs and caps them BEFORE histories load; lis
   });
   // o/r#1 is throttled; the other 24 are due but capped to SPLIT_PARENT_MAX_PER_PASS.
   assertEquals(seen, SPLIT_PARENT_MAX_PER_PASS);
-  assert(historyQueries <= SPLIT_PARENT_MAX_PER_PASS * 3);
+  assert(historyQueries <= SPLIT_PARENT_MAX_PER_PASS * 4);
   assertEquals(checked.get("o/r#1"), 0);
 });
 
@@ -423,7 +428,8 @@ test("#1765 review: candidates excluded after selection are throttled, so later 
     "CREATE TABLE feature_runs (feature_key TEXT, repo TEXT, issue_number INTEGER, pr_key TEXT, status TEXT, base_branch TEXT DEFAULT NULL);" +
       "CREATE TABLE followup_harvests (pr_key TEXT, followup_count INTEGER, skipped INTEGER);" +
       "CREATE TABLE followups (pr_key TEXT, issue_ref TEXT, reason TEXT, parent_ref TEXT);" +
-      "CREATE TABLE followup_prior_runs (feature_key TEXT, pr_key TEXT);",
+      "CREATE TABLE followup_prior_runs (feature_key TEXT, pr_key TEXT);" +
+      "CREATE TABLE split_parent_unverified (feature_key TEXT);",
   );
   const total = SPLIT_PARENT_MAX_PER_PASS + 1;
   for (let i = 1; i <= total; i++) {
@@ -492,4 +498,22 @@ test("#1768 review: a live sibling follow-up does not suppress a remainder-lost 
     liveOwner: async () => true,
   });
   assertEquals(await pollSplitParents(owned.deps), { closed: [], raised: [] });
+});
+
+test("listMergedSplitRuns never settles a parent restarted before the #1765 upgrade (unverifiable history)", async () => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const raw = new DatabaseSync(":memory:");
+  raw.exec(
+    "CREATE TABLE feature_runs (feature_key TEXT, repo TEXT, issue_number INTEGER, pr_key TEXT, status TEXT, base_branch TEXT DEFAULT NULL);" +
+      "CREATE TABLE followup_harvests (pr_key TEXT, skipped INTEGER);" +
+      "CREATE TABLE followups (pr_key TEXT, issue_ref TEXT, reason TEXT, parent_ref TEXT);" +
+      "CREATE TABLE followup_prior_runs (pr_key TEXT, feature_key TEXT);" +
+      "CREATE TABLE split_parent_unverified (feature_key TEXT);" +
+      "INSERT INTO feature_runs (feature_key, repo, issue_number, pr_key, status) VALUES ('o/r#1','o/r',1,'o/r#20','merged'),('o/r#2','o/r',2,'o/r#40','merged');" +
+      "INSERT INTO followup_harvests VALUES ('o/r#20',NULL),('o/r#40',NULL);" +
+      "INSERT INTO split_parent_unverified VALUES ('O/R#1');" +
+      "INSERT INTO followups VALUES ('o/r#20','o/r#11',NULL,NULL),('o/r#40','o/r#41',NULL,NULL);",
+  );
+  const db = { all: <T>(sql: string, params: unknown[] = []): T[] => raw.prepare(sql).all(...params.map(String)) as T[] };
+  assertEquals(listMergedSplitRuns(db).map((r) => r.feature_key), ["o/r#2"]);
 });

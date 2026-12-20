@@ -280,6 +280,9 @@ export function listMergedSplitRuns(
       [r.feature_key, r.pr_key],
     );
     if (priors.some((p) => p.skipped)) continue;
+    // A parent restarted before the #1765 upgrade has unverifiable prior history (an empty legacy
+    // harvest may never have been associated with it): never settle it (fail closed).
+    if (db.all("SELECT 1 FROM split_parent_unverified WHERE lower(feature_key) = lower(?) LIMIT 1", [r.feature_key]).length > 0) continue;
     const refs = db
       .all<{ issue_ref: string; reason: string | null }>(
         "SELECT issue_ref, reason FROM followups WHERE lower(pr_key) = lower(?) " +
