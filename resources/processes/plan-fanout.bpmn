@@ -210,6 +210,7 @@
       <bpmn:extensionElements>
         <zeebe:ioMapping>
           <zeebe:input source="=null" target="readinessResolution" />
+          <zeebe:input source="=if probeTimeout = null then null else if matches(trim(probeTimeout), &#34;^P[0-9]+W[0-9]+D(T.*)?$&#34;) then &#34;P&#34; + string(number(substring before(substring after(trim(probeTimeout), &#34;P&#34;), &#34;W&#34;)) * 7 + number(substring before(substring after(trim(probeTimeout), &#34;W&#34;), &#34;D&#34;))) + &#34;D&#34; + substring after(trim(probeTimeout), &#34;D&#34;) else if matches(trim(probeTimeout), &#34;^P[0-9]+W(T.*)?$&#34;) then &#34;P&#34; + string(number(substring before(substring after(trim(probeTimeout), &#34;P&#34;), &#34;W&#34;)) * 7) + &#34;D&#34; + substring after(trim(probeTimeout), &#34;W&#34;) else if matches(trim(probeTimeout), &#34;^P[0-9]+M$&#34;) then &#34;P&#34; + string(number(substring before(substring after(trim(probeTimeout), &#34;P&#34;), &#34;M&#34;)) * 30) + &#34;D&#34; else if matches(trim(probeTimeout), &#34;^P[0-9]+Y$&#34;) then &#34;P&#34; + string(number(substring before(substring after(trim(probeTimeout), &#34;P&#34;), &#34;Y&#34;)) * 365) + &#34;D&#34; else trim(probeTimeout)" target="probeTimeout" />
         </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>f_readiness_gate</bpmn:incoming>
@@ -333,7 +334,7 @@
       </bpmn:sequenceFlow>
       <bpmn:sequenceFlow id="pf_repark" name="still not ready: keep parked" sourceRef="pf_gw" targetRef="preflight-probe-loop" />
       <bpmn:sequenceFlow id="pf_escalate" name="still not ready, onTimeout = escalate" sourceRef="pf_gw" targetRef="readiness-escalation-pf">
-        <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=ready != true and probe != null and probe.onTimeout = "escalate"</bpmn:conditionExpression>
+        <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=ready != true and probe != null and (probe.onTimeout = null or trim(string(probe.onTimeout)) = "" or trim(string(probe.onTimeout)) = "escalate")</bpmn:conditionExpression>
       </bpmn:sequenceFlow>
       <bpmn:sequenceFlow id="pf_toResolution" sourceRef="readiness-escalation-pf" targetRef="pf_gw_res" />
       <bpmn:sequenceFlow id="pf_escalationAcked" name="acknowledge: keep parked" sourceRef="pf_gw_res" targetRef="preflight-probe-loop" />

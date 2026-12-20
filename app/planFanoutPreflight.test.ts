@@ -70,7 +70,10 @@ test("issue #1303: a stalled probe with onTimeout = escalate raises readiness-es
   const esc = flat.match(/<bpmn:sequenceFlow\b[^>]*\bid="pf_escalate"[\s\S]*?<\/bpmn:sequenceFlow>/);
   assert(esc, "pf_escalate must exist");
   assert(hasFlow("pf_gw", "readiness-escalation-pf"), "the escalate arm opens the escalation task");
-  assertStringIncludes(esc![0], 'probe.onTimeout = "escalate"', "only an escalate-on-timeout probe escalates");
+  assertStringIncludes(esc![0], 'trim(string(probe.onTimeout)) = "escalate"', "only an escalate-on-timeout probe escalates");
+  // PR #1739 review: parseProbe() defaults an omitted/blank onTimeout to "escalate", so the gate must too.
+  assertStringIncludes(esc![0], "probe.onTimeout = null", "an omitted onTimeout takes the default escalate policy");
+  assertStringIncludes(esc![0], 'trim(string(probe.onTimeout)) = ""', "a blank onTimeout takes the default escalate policy");
   assertStringIncludes(esc![0], "ready != true", "a ready probe never escalates");
   assert(hasFlow("readiness-escalation-pf", "pf_gw_res"), "the human resolution is routed");
   assert(hasFlow("pf_gw_res", "preflight-probe-loop"), "acknowledge re-parks (never dispatches)");
@@ -81,6 +84,13 @@ test("issue #1303: a stalled probe with onTimeout = escalate raises readiness-es
   const be = flat.match(/<bpmn:boundaryEvent\b[^>]*\bid="be_readiness_abandoned"[^>]*>/);
   assertStringIncludes(be![0], 'attachedToRef="readiness-preflight"', "caught on the preflight subprocess");
   assert(!hasFlow("pf_gw_res", "pf_end"), "no resolution arm settles the gate");
+});
+
+test("PR #1739 review: the preflight normalises a week-based probeTimeout at entry (FEEL duration() rejects weeks)", () => {
+  const sub = flat.match(/<bpmn:subProcess\b[^>]*\bid="readiness-preflight"[\s\S]*?<\/bpmn:extensionElements>/);
+  assert(sub, "readiness-preflight must carry an ioMapping");
+  assertStringIncludes(sub![0], 'target="probeTimeout"', "probeTimeout is re-mapped at subprocess entry");
+  assertStringIncludes(sub![0], "^P[0-9]+W", "week forms are folded into days");
 });
 
 test("the bound resolvedArtifacts version rides the implement cell's appendPrompt", () => {

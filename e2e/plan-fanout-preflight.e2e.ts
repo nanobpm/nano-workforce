@@ -183,14 +183,19 @@ describe("plan-fanout inter-epic capability preflight (plan-fanout.bpmn, issue #
   // Issue #1303: a stalled `onTimeout: "escalate"` capability probe raises ONE human escalation;
   // acknowledging re-parks QUIETLY for at least P1D (the window the shared readiness-escalation
   // decision text promises), and abandoning ends the plan without ever reaching the fan-out head.
-  async function stalledPlan(app: TestApp, n: number): Promise<string> {
+  async function stalledPlan(
+    app: TestApp,
+    n: number,
+    probe: Record<string, unknown> = { kind: "command", target: "producer-ready", onTimeout: "escalate" },
+    probeTimeout = "PT1M",
+  ): Promise<string> {
     const { processInstanceKey } = await app.engine.createInstance({
       processDefinitionId: "plan-fanout",
       variables: planVars({
         planKey: `owner/repo#${n}`,
         issue: `owner/repo#${n}`,
-        readinessProbes: [{ kind: "command", target: "producer-ready", onTimeout: "escalate" }],
-        probeTimeout: "PT1M",
+        readinessProbes: [probe],
+        probeTimeout,
         probePollEvery: "PT15S",
         gateKey: `preflight:owner/repo#${n}`,
       }),
@@ -267,4 +272,41 @@ describe("plan-fanout inter-epic capability preflight (plan-fanout.bpmn, issue #
       rmSync(dbDir, { recursive: true, force: true });
     }
   });
+
+  // PR #1739 review: an omitted onTimeout defaults to "escalate" (parseProbe), so the gate must escalate.
+  test("DEFAULT onTimeout (PR #1739): a stalled probe with no onTimeout escalates (the parseProbe default)", async () => {
+    const restore = withStalledProbe();
+    const { app, dbDir } = await boot();
+    try {
+      const pik = await stalledPlan(app, 5, { kind: "command", target: "producer-ready" });
+      const open = (await app.engine.searchUserTasks({ processInstanceKey: pik })).filter((t) => t.elementId === "readiness-escalation-pf");
+      assert.equal(open.length, 1, `the default policy escalates (flows: ${takenFlows(app).join(", ")})`);
+    } finally {
+      await app.stop();
+      restore();
+      rmSync(dbDir, { recursive: true, force: true });
+    }
+  });
+
+  // PR #1739 review: FEEL duration() rejects week components, so a P1W bound must be normalised at
+  // preflight entry or the timeout never arms and a stalled producer is never escalated.
+  for (const [n, timeout, days] of [[6, "P1W", 7], [7, " P1W2DT6H ", 9.25]] as const) {
+    test(`WEEK timeout (PR #1739): probeTimeout '${timeout}' arms and escalates after ${days} days`, async () => {
+      const restore = withStalledProbe();
+      const { app, dbDir } = await boot();
+      try {
+        const pik = await stalledPlan(app, n, { kind: "command", target: "producer-ready", onTimeout: "escalate" }, timeout);
+        const escalations = async () =>
+          (await app.engine.searchUserTasks({ processInstanceKey: pik })).filter((t) => t.elementId === "readiness-escalation-pf");
+        assert.equal((await escalations()).length, 0, "no escalation before the bound elapses");
+        await advancePastTimer(app, days * 24 * 60 * 60_000);
+        await app.settle();
+        assert.equal((await escalations()).length, 1, `the week-based bound fires (flows: ${takenFlows(app).join(", ")})`);
+      } finally {
+        await app.stop();
+        restore();
+        rmSync(dbDir, { recursive: true, force: true });
+      }
+    });
+  }
 });
