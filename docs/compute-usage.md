@@ -119,7 +119,7 @@ engine or transcripts, and never returns raw commands, output or environment.
   and never falls back to the root, so no arbitrary sibling repo is charged. No evidence at all is
   `unlinked`. Both stay repo `unknown`. Repos compare case-insensitively and are reported in lower
   case, so the summary filter, the breakdown and `computeGuidance` agree. Lookups touch only the
-  window's distinct process keys, through indexes (migration 256). They read existing retained rows
+  window's distinct process keys, through indexes (migration 260). They read existing retained rows
   at read time: no transcript rescans, no external calls. Limitations: a process with no linkage
   row (for example maintenance or triage runs, or one whose run row was deleted) stays `unlinked`.
   `app/computeRepo.test.ts` compares coverage against the old feature/plan-only lookup on a fixed

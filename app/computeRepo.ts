@@ -22,7 +22,7 @@
 // summary filter, the breakdown groups and every consumer (e.g. computeGuidance) agree.
 //
 // The read is bounded: only the distinct process keys of the rows in the window are looked up, in
-// chunked `IN (…)` queries over indexed columns (migration 256 adds the two missing indexes). No
+// chunked `IN (…)` queries over indexed columns (migration 260 adds the two missing indexes). No
 // transcript rescans, no external calls.
 import type { SqliteDb } from "@nanobpm/urban";
 
