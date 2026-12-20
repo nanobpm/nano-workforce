@@ -402,7 +402,7 @@ async function serializeReplans(
       const patch: Partial<PlanTask> = { wave, updated_at: ts };
       if (id === taskId) {
         patch.status = "pending";
-        patch.summary = `Serialized after same-wave sibling ${after} (its PR is this slice's prerequisite): re-runs in wave ${wave + 1}.`;
+        patch.summary = `Serialized after same-wave sibling ${after} (its PR is this slice's prerequisite): re-runs in a later wave once that sibling lands.`;
       }
       await planTasks(app.data).update(row.id, patch);
       row.wave = wave;
