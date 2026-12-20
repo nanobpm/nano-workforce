@@ -37,7 +37,7 @@ export interface IssueIntentPlanIssue {
   ref: string;
   alias: string | null;
   path: string;
-  after: number[];
+  after: Bounded<number>;
   depth: number;
 }
 
@@ -53,8 +53,8 @@ export interface IssueIntentPlanSideEffects {
   total: number;
   byKind: { agent: number; connector: number };
   /** Distinct effect descriptions with how many nodes perform each (sorted by description). */
-  summary: { kind: string; description: string; count: number }[];
-  /** Per-effect detail, mapped back to its issue. */
+  summary: Bounded<{ kind: string; description: string; count: number }>;
+  /** Per-effect detail, mapped back to its issue, ordered by issue number (null last) then node id. */
   effects: Bounded<{ issue: number | null; nodeId: string; kind: string; description: string }>;
 }
 
@@ -227,7 +227,7 @@ export function projectIssueIntentPlan(preview: IssueIntentPreview, options: Iss
     roots: bound(roots, limit),
     leaves: bound(leaves, limit),
     issues: bound(
-      sorted.map((e) => ({ issue: e.issue, ref: e.ref, alias: e.alias, path: e.path, after: [...e.after], depth: depth.get(e.issue) ?? 0 })),
+      sorted.map((e) => ({ issue: e.issue, ref: e.ref, alias: e.alias, path: e.path, after: bound([...e.after].sort(asc), limit), depth: depth.get(e.issue) ?? 0 })),
       limit,
     ),
     depthGroups: bound(
@@ -241,11 +241,19 @@ export function projectIssueIntentPlan(preview: IssueIntentPreview, options: Iss
         agent: effects.filter((s) => s.kind === "agent").length,
         connector: effects.filter((s) => s.kind === "connector").length,
       },
-      summary: [...summary.values()].sort((a, b) =>
-        a.kind === b.kind ? (a.description < b.description ? -1 : a.description > b.description ? 1 : 0) : a.kind < b.kind ? -1 : 1,
+      summary: bound(
+        [...summary.values()].sort((a, b) =>
+          a.kind === b.kind ? (a.description < b.description ? -1 : a.description > b.description ? 1 : 0) : a.kind < b.kind ? -1 : 1,
+        ),
+        limit,
       ),
       effects: bound(
-        effects.map((s) => ({ issue: lowered.sources[s.nodeId]?.issue ?? null, nodeId: s.nodeId, kind: s.kind, description: s.description })),
+        effects
+          .map((s) => ({ issue: lowered.sources[s.nodeId]?.issue ?? null, nodeId: s.nodeId, kind: s.kind, description: s.description }))
+          .sort((a, b) => {
+            if (a.issue !== b.issue) return a.issue === null ? 1 : b.issue === null ? -1 : a.issue - b.issue;
+            return a.nodeId < b.nodeId ? -1 : a.nodeId > b.nodeId ? 1 : 0;
+          }),
         limit,
       ),
     },

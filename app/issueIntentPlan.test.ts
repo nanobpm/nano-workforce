@@ -22,7 +22,7 @@ test("diamond: name, counts, roots, leaves, predecessors, depth groups and chain
   assertEquals(p.roots.items, [1]);
   assertEquals(p.leaves.items, [4]);
   assertEquals(
-    p.issues.items.map((i) => [i.issue, i.after, i.depth]),
+    p.issues.items.map((i) => [i.issue, i.after.items, i.depth]),
     [
       [1, [], 0],
       [2, [1], 1],
@@ -47,7 +47,7 @@ test("approval-relevant side effects are visible and mapped to issues", async ()
   assertEquals(p.sideEffects.total, p.counts.sideEffects);
   assertEquals(p.sideEffects.byKind.agent, 4);
   assert(p.sideEffects.byKind.connector >= 4, JSON.stringify(p.sideEffects.byKind));
-  assert(p.sideEffects.summary.some((s) => s.kind === "agent" && s.count === 4 && s.description.includes("senior:feature")));
+  assert(p.sideEffects.summary.items.some((s) => s.kind === "agent" && s.count === 4 && s.description.includes("senior:feature")));
   const issues = new Set(p.sideEffects.effects.items.map((e) => e.issue));
   assertEquals([...issues].sort(), [1, 2, 3, 4]);
 });
@@ -66,7 +66,7 @@ test("fan-in: a consumer of many roots lists every predecessor and sits at depth
   const p = okPlan(await planIssueIntent(intentOf([5, 3, 9, { issue: 7, after: [9, 3, 5] }])));
   assertEquals(p.roots.items, [3, 5, 9]);
   assertEquals(p.leaves.items, [7]);
-  assertEquals(p.issues.items.find((i) => i.issue === 7)?.after, [3, 5, 9]);
+  assertEquals(p.issues.items.find((i) => i.issue === 7)?.after.items, [3, 5, 9]);
   assertEquals(
     p.depthGroups.items.map((g) => g.items),
     [[3, 5, 9], [7]],
@@ -167,4 +167,27 @@ test("a real generated-graph rejection (edge ceiling) is hinted with its graph c
   assertEquals([e.code, e.graphCode], ["graph_invalid", "too-many-edges"]);
   assert(e.hint.includes("edge limit"));
   assert(r.errors.items.length <= 20);
+});
+
+test("per-issue after lists and the effect summary honour the list limit (review #1694)", async () => {
+  const p = okPlan(await planIssueIntent(intentOf([{ issue: 1, after: [2, 3, 4, 5, 6, 7] }, 2, 3, 4, 5, 6, 7]), { limit: 5 }));
+  const one = p.issues.items.find((i) => i.issue === 1);
+  assertEquals(one?.after.items, [2, 3, 4, 5, 6]);
+  assertEquals(one?.after.total, 6);
+  assert(one?.after.truncated);
+  assertEquals(p.counts.dependencies, 6);
+  const q = okPlan(await planIssueIntent(intentOf([1, 2]), { limit: 1 }));
+  assertEquals(q.sideEffects.summary.items.length, 1);
+  assert(q.sideEffects.summary.total >= 2);
+  assert(q.sideEffects.summary.truncated);
+});
+
+test("capped side effects are ordered by numeric issue, not lexicographic node id (review #1694)", async () => {
+  const p = okPlan(await planIssueIntent(intentOf([2, 10]), { limit: 2 }));
+  assertEquals(
+    p.sideEffects.effects.items.map((e) => e.issue),
+    [2, 2],
+  );
+  const all = okPlan(await planIssueIntent(intentOf([2, 10]), { limit: 50 })).sideEffects.effects.items.map((e) => e.issue);
+  assertEquals(all, [...all].sort((a, b) => (a ?? Infinity) - (b ?? Infinity)));
 });
