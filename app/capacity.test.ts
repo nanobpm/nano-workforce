@@ -6,6 +6,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { SqliteDb } from "@nanobpm/agentic/presence";
 import { assert, assertEquals } from "#test-assert";
+import { trackingTargetFor } from "./instanceTracking.ts";
 import {
   capacitySummary,
   pruneCapacity,
@@ -183,9 +184,27 @@ test("capacitySummary: 24h tiles from raw samples, 7d from the hourly rollup", (
 test("sampleCapacity (poller pass) records the sweep's jobs and is change-only across passes", async () => {
   const { sampleCapacity } = await import("./service.ts");
   const db = memDb();
+  // The pass also records the pipeline sample (migration 240 + the PR tracking view) and prunes the
+  // activation ledger (migration 119); without them
+  // the swallowed "no such table" error would let this test pass without exercising it.
+  db.exec(readFileSync(fileURLToPath(new URL("../db/migrations/119_agent_job_activations.sql", import.meta.url)), "utf8"));
+  db.exec(readFileSync(fileURLToPath(new URL("../db/migrations/240_pipeline_samples.sql", import.meta.url)), "utf8"));
+  db.exec(
+    `CREATE VIEW "${trackingTargetFor("pull_requests").view}" AS SELECT 'converging' AS derived_status, NULL AS incident_key`,
+  );
   const data = { source: () => ({ db }) } as never;
   const jobs = [{ type: "senior:feature", worker: null, firstSeenAt: iso(T0) }];
-  sampleCapacity(data, jobs, T0 + 60_000);
+  const errors: unknown[] = [];
+  const origError = console.error;
+  console.error = (...a: unknown[]) => errors.push(a);
+  try {
+    sampleCapacity(data, jobs, T0 + 60_000);
+  } finally {
+    console.error = origError;
+  }
+  assertEquals(errors, [], "the capacity + pipeline pass logs no swallowed error");
+  const pipe = db.all<{ ready: number; convergence: number }>("SELECT ready, convergence FROM pipeline_samples");
+  assertEquals(pipe.map((r) => [r.ready, r.convergence]), [[1, 1]]);
   const n = count(db, "capacity_samples");
   assert(n >= 1);
   sampleCapacity(data, jobs, T0 + 65_000);
