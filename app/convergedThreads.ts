@@ -51,9 +51,9 @@ export function isDisputeReply(body: string): boolean {
   // still starts its own candidate, preserving line-start detection.
   return prose.some((p, i) => {
     if (p.text.trim() === "") return false;
-    const parts = [p.text.trim()];
-    for (let k = i + 1; k < prose.length && prose[k].index === prose[k - 1].index + 1 && prose[k].text.trim() !== ""; k++) {
-      parts.push(prose[k].text.trim());
+    const parts = [p.text.trim().replace(/\\$/, "")];
+    for (let k = i + 1; k < prose.length && prose[k].index === prose[k - 1].index + 1 && prose[k].text.trim() !== "" && !HARD_BREAK.test(prose[k - 1].text); k++) {
+      parts.push(prose[k].text.trim().replace(/\\$/, ""));
     }
     const l = parts.join(" ");
     const m = DISPUTE_LINE_PATTERN.exec(l);
@@ -65,11 +65,15 @@ export function isDisputeReply(body: string): boolean {
   });
 }
 
+/** A Markdown hard break (two+ trailing spaces, or a trailing backslash) ends the rendered line, so
+ * the next source line is NOT a soft-wrap continuation (issue #1749). */
+const HARD_BREAK = /(?: {2,}|\\)$/;
+
 /** A first-person report of a completed remediation ("I fixed", "we've addressed", "it was fixed").
  * A negated / non-remediation object ("I fixed neither issue", "I changed my mind", "fixed nothing")
  * reports no fix, so it is rejected (issue #1749). */
 const COMPLETED_FIX_PATTERN =
-  /^(?:(?:i|we)(?:'ve| have)?|(?:it|this|that) (?:was|has been|is now|is))\s+(?:now\s+|already\s+)?(?:fixed|addressed|corrected|changed|updated|patched|resolved)\b(?!\s+(?:neither|nothing|none|no|not|never|(?:my|our) (?:mind|minds|view|position))\b)/i;
+  /^(?:(?:i|we)(?:'ve| have)?|(?:it|this|that) (?:was|has been|is now|is))\s+(?:now\s+|already\s+)?(?:fixed|addressed|corrected|changed|updated|patched|resolved)\b(?![-\w])(?!\s+(?:neither|nothing|none|no|not|never|(?:my|our) (?:mind|minds|view|position))\b)/i;
 
 /** True when `t` is an unresolved thread whose finding the loop already dispositioned (see above). Pure. */
 export function hasRecordedDisposition(t: ReviewThread): boolean {

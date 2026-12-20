@@ -270,3 +270,16 @@ test("#1749 round 9: soft-wrapped refusals and negated remediation reports never
     assert.equal(hasRecordedDisposition(t("T", ["finding", close(reply)])), true, reply);
   }
 });
+
+test("#1749 round 10: hard breaks end a paragraph join; hyphenated adjectives are not a completed fix", () => {
+  const close = (r: string) => `${r}\n\n<!-- nano-disposition: closed -->\n<!-- nano-agent -->`;
+  for (const reply of [
+    "Not changing this  \nFixed a documentation typo elsewhere.",
+    "Not changing this\\\nFixed a documentation typo elsewhere.",
+    "Not changing this because it is fixed-width by design.",
+    "Not changing this because it was updated_by the caller.",
+  ]) {
+    assert.equal(hasRecordedDisposition(t("T", ["finding", close(reply)])), false, reply);
+  }
+  assert.equal(hasRecordedDisposition(t("T", ["finding", close("Not changing this because it is fixed now.")])), true);
+});
