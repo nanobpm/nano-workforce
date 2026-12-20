@@ -7,17 +7,28 @@
 // canonical place that turns a recorded disposition into a resolved thread, used by both the
 // converge gate and the merge stage.
 //
-// A thread has a RECORDED DISPOSITION when its LAST comment is an agent-attributed reply
-// (`<!-- nano-agent -->` on its own line) that follows a non-agent root — i.e. the loop answered the
-// finding and nobody has said anything since. Everything else is left for review:
-//   • no agent reply at all (no disposition),
-//   • a later reviewer/human comment after the agent's reply (the conversation re-opened),
+// A thread has a RECORDED DISPOSITION when its LAST comment is a reply that (a) carries the explicit
+// closing marker `<!-- nano-disposition: closed -->` on its own line — written by the review-round
+// agent ONLY on a thread it fixed or declined, never on one awaiting human input (agent attribution
+// alone is NOT enough: every agent reply carries it), (b) is attributed to the agent, (c) is authored
+// by a TRUSTED login (the marker is editable public text; an external author must not be able to
+// close a maintainer's finding with it), and (d) follows a non-agent root. Everything else is left:
+//   • no closing reply at all, or a later comment after it (the conversation re-opened),
 //   • an agent-rooted thread (e.g. a `nano-ack:` ack thread — owned by the ack protocol),
 //   • a truncated comment read (we cannot see the last comment — fail closed),
 //   • a thread without a node id (cannot be resolved).
+// Each resolution re-reads the thread and re-checks ownership immediately before the mutation, so a
+// reply that landed mid-loop, or a superseded job, never closes a live objection.
 
 import { fetchReviewThreads, type ReviewThread, resolveReviewThread } from "./github.ts";
-import { hasAgentAttributionLine } from "./operatorFeedback.ts";
+import { hasAgentAttributionLine, isTrustedAuthor } from "./operatorFeedback.ts";
+
+/** The explicit closing-disposition marker (a line of its own in the agent's final reply). */
+export const NANO_DISPOSITION_CLOSED_MARKER = "<!-- nano-disposition: closed -->";
+
+function hasClosedDispositionLine(body: string): boolean {
+  return body.split(/\r?\n/).some((l) => l.trim() === NANO_DISPOSITION_CLOSED_MARKER);
+}
 
 /** True when `t` is an unresolved thread whose finding the loop already dispositioned (see above). Pure. */
 export function hasRecordedDisposition(t: ReviewThread): boolean {
@@ -26,7 +37,8 @@ export function hasRecordedDisposition(t: ReviewThread): boolean {
   const last = t.bodies[t.bodies.length - 1];
   if (root === undefined || last === undefined || t.bodies.length < 2) return false;
   if (hasAgentAttributionLine(root)) return false;
-  return hasAgentAttributionLine(last);
+  if (!isTrustedAuthor(t.lastAssociation, t.lastLogin)) return false;
+  return hasAgentAttributionLine(last) && hasClosedDispositionLine(last);
 }
 
 /** The node ids of the threads to resolve. Pure. */
@@ -36,11 +48,31 @@ export function convergedThreadIds(threads: readonly ReviewThread[]): string[] {
 
 export type ThreadResolver = (threadId: string) => Promise<boolean | null>;
 
+export interface ResolveGuards {
+  /** Re-checked before EVERY mutation; `false` (or a throw) stops resolving (superseded job). */
+  guard?: () => Promise<boolean>;
+  /** Fresh thread read before EVERY mutation; the thread is resolved only if it still qualifies with
+   * the same comment count as the snapshot. A `null`/throwing read stops resolving (fail closed). */
+  reread?: () => Promise<ReviewThread[] | null>;
+}
+
 /** Resolve every dispositioned thread in `threads` and return the threads with the successfully
- * resolved ones marked `isResolved: true` (a failed resolve leaves the thread open — fail closed). */
-export async function resolveConvergedThreads(threads: ReviewThread[], resolve: ThreadResolver): Promise<{ threads: ReviewThread[]; resolved: number }> {
+ * resolved ones marked `isResolved: true` (a failed or skipped resolve leaves the thread open). */
+export async function resolveConvergedThreads(
+  threads: ReviewThread[],
+  resolve: ThreadResolver,
+  guards: ResolveGuards = {},
+): Promise<{ threads: ReviewThread[]; resolved: number }> {
   const done = new Set<string>();
   for (const id of convergedThreadIds(threads)) {
+    if (guards.guard && !(await guards.guard().catch(() => false))) break;
+    if (guards.reread) {
+      const fresh = await guards.reread().catch(() => null);
+      if (fresh === null) break;
+      const before = threads.find((t) => t.id === id);
+      const now = fresh.find((t) => t.id === id);
+      if (!now || !before || !hasRecordedDisposition(now) || now.bodies.length !== before.bodies.length) continue;
+    }
     if ((await resolve(id).catch(() => false)) === true) done.add(id);
   }
   return {
@@ -49,15 +81,16 @@ export async function resolveConvergedThreads(threads: ReviewThread[], resolve: 
   };
 }
 
-/** Live: read a PR's threads, resolve the dispositioned ones, and report how many unresolved threads
- * remain. `null` when the threads are unreadable. */
+/** Live: read a PR's threads, resolve the dispositioned ones (each re-validated against a fresh read
+ * right before its mutation), and report how many unresolved threads remain. `null` when unreadable. */
 export async function resolveConvergedPrThreads(
   repo: string,
   number: number | string,
   token: string,
 ): Promise<{ resolved: number; remaining: number } | null> {
-  const threads = await fetchReviewThreads(repo, number, token).catch(() => null);
+  const read = () => fetchReviewThreads(repo, number, token);
+  const threads = await read().catch(() => null);
   if (threads === null) return null;
-  const out = await resolveConvergedThreads(threads, (id) => resolveReviewThread(id, token));
+  const out = await resolveConvergedThreads(threads, (id) => resolveReviewThread(repo, number, id, token), { reread: read });
   return { resolved: out.resolved, remaining: out.threads.filter((t) => !t.isResolved).length };
 }

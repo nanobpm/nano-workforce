@@ -652,7 +652,14 @@ test("converge-gate (#1629): a thread the loop already dispositioned is resolved
   const resolved: string[] = [];
   const handler = await makeUnderTest({
     readThreads: async () => [
-      { id: "T1", isResolved: false, path: "a.ts", bodies: ["please fix", "Fixed.\n\n<!-- nano-agent -->"] },
+      {
+        id: "T1",
+        isResolved: false,
+        path: "a.ts",
+        bodies: ["please fix", "Fixed.\n\n<!-- nano-disposition: closed -->\n<!-- nano-agent -->"],
+        lastLogin: "op",
+        lastAssociation: "OWNER",
+      },
     ],
     readReviewBody: async () => "",
     resolveThread: async (id) => {

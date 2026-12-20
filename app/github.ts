@@ -346,6 +346,11 @@ export interface ReviewThread {
    * on reads/fixtures that don't carry it, which classifies the thread as non-operator (unchanged). */
   rootLogin?: string | null;
   rootAssociation?: string | null;
+  /** The LAST comment's author login / `authorAssociation` (issue #1629: the app only auto-resolves a
+   * thread whose closing reply came from a trusted author — the attribution marker alone is editable,
+   * spoofable comment text). Optional — absent ⇒ untrusted (fail closed). */
+  lastLogin?: string | null;
+  lastAssociation?: string | null;
   /** Every comment's REST `databaseId` (issue #1018: links a review-summary finding's
    * `#discussion_r<id>` anchor to its live thread). Decimal STRINGS sourced from GraphQL
    * `fullDatabaseId` (a BigInt scalar) so ids above 2^31-1 — which the deprecated `Int` `databaseId`
@@ -902,6 +907,7 @@ export function parseReviewThreadsPage(payload: ReviewThreadsResponse): ReviewTh
     threads: nodes.map((t) => {
       const comments = t.comments?.nodes ?? [];
       const root = comments[0];
+      const last = comments[comments.length - 1];
       return {
         ...(typeof t.id === "string" && t.id !== "" ? { id: t.id } : {}),
         isResolved: !!t.isResolved,
@@ -916,6 +922,8 @@ export function parseReviewThreadsPage(payload: ReviewThreadsResponse): ReviewTh
         })(),
         ...(root?.author?.login ? { rootLogin: root.author.login } : {}),
         ...(root?.authorAssociation ? { rootAssociation: root.authorAssociation } : {}),
+        ...(last?.author?.login ? { lastLogin: last.author.login } : {}),
+        ...(last?.authorAssociation ? { lastAssociation: last.authorAssociation } : {}),
         ...(t.comments?.pageInfo?.hasNextPage === true ? { commentsTruncated: true } : {}),
       };
     }),
@@ -1917,8 +1925,19 @@ export async function cancelPendingAutoMerge(
 
 /** Resolve ONE review thread by its GraphQL node id (`resolveReviewThread`, issue #1629). `true` when
  * GitHub confirms the thread resolved, `false` on a refused/errored mutation, `null` with no usable
- * transport. Never throws. */
-export async function resolveReviewThread(threadId: string, token: string, timeoutMs = 15_000): Promise<boolean | null> {
+ * transport. Never throws. Runs under the PR write fence (`withPrWrite`) so a snapshot cached before
+ * the resolution is dropped and no merge poll reuses the stale unresolved-thread count. */
+export async function resolveReviewThread(
+  repo: string,
+  number: number | string,
+  threadId: string,
+  token: string,
+  timeoutMs = 15_000,
+): Promise<boolean | null> {
+  return await withPrWrite(repo, number, () => resolveReviewThreadUnfenced(threadId, token, timeoutMs));
+}
+
+async function resolveReviewThreadUnfenced(threadId: string, token: string, timeoutMs: number): Promise<boolean | null> {
   const call = await strictGraphql(token, timeoutMs);
   if (call === null) return null;
   try {
