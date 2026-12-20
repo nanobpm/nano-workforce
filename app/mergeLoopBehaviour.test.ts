@@ -2452,9 +2452,10 @@ test("a pending dependency parks at gw-deps-wait and names the blocker on the in
 });
 
 test("a PR closed and reopened during the merge loop still merges without any deps-cleared message (#1367)", async () => {
-  // No dependency → no deps-cleared is needed. While the PR is closed the poller publishes no
-  // merge-ready; the mergeability timer probes it (closed reads as waiting → re-poll), and once it is
-  // reopened and green the probe re-derives `ready` and the loop merges.
+  // Routing-level test: no dependency → no deps-cleared is needed; the mergeability wait's timer+probe
+  // keeps re-polling while the probe reports `waiting`, and merges once it reports `ready`. (What the
+  // real probe/merge worker do with a human-CLOSED PR — abandon it — is pre-existing merge-stage policy
+  // this change does not alter; it is covered by those workers' own tests.)
   const engine = await boot({
     responses: {
       "pr.deps-check": { depsPending: false, depsBlockedOn: null },

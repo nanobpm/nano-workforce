@@ -34,3 +34,14 @@ test("fails closed: absent row, foreign owner, or a parked hold not yet back →
   assertEquals((await checkDependencies(fakeData([ROW]), "o/r#1", "43", "", deps(null))).depsPending, true);
   assertEquals((await checkDependencies(fakeData([ROW]), "o/r#1", "42", "", deps(null, false))).depsPending, true);
 });
+
+test("fails closed when the dependency read rejects (#1745 review)", async () => {
+  const rejecting: DepsCheckDeps = { firstPending: () => Promise.reject(new Error("GitHub 502")), reacquire: () => Promise.resolve(true) };
+  assertEquals(await checkDependencies(fakeData([ROW]), "o/r#1", "42", "", rejecting), { depsPending: true, depsBlockedOn: null });
+});
+
+test("fails closed until finalize's waiting_deps handoff write lands (#1745 review)", async () => {
+  for (const status of ["converged", "converging", "waiting_merge"]) {
+    assertEquals((await checkDependencies(fakeData([{ ...ROW, status }]), "o/r#1", "42", "", deps(null))).depsPending, true, status);
+  }
+});

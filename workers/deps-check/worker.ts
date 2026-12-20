@@ -5,7 +5,7 @@
 // dependency IS pending, `depsBlockedOn` names it on the instance, so the wait is visible.
 //
 // Fail closed: an absent row, a row owned by another run, a failed GitHub read (reported as pending by
-// `firstPendingDependency`), or a parked repo-lock hold that cannot be taken back all route to the
+// `firstPendingDependency`, or thrown), a row not yet in `waiting_deps` (finalize's handoff write), or a parked repo-lock hold that cannot be taken back all route to the
 // wait, where the poller's canonical dependency pass (and its periodic engine-side reconcile) decide.
 import type { AppJobHandler, DataLayer } from "@nanobpm/urban";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
@@ -39,7 +39,18 @@ export async function checkDependencies(
     if (!row) return { depsPending: true, depsBlockedOn: null };
     const rowOwner = row.process_key == null ? "" : String(row.process_key).trim();
     if (rowOwner !== "" && owner !== "" && rowOwner !== owner) return { depsPending: true, depsBlockedOn: null };
-    const pending = await deps.firstPending(data, prKey, token);
+    // Handoff fence (#1745 review): finalize starts this loop and only THEN writes `waiting_deps`. If we
+    // armed the merge before that write landed, finalize's unconditional write would overwrite the
+    // advanced `waiting_merge` stage. Bypass only once the row is in the dependency stage; any other
+    // status waits, where the poller's dependency pass releases it.
+    if (String(row.status ?? "") !== "waiting_deps") return { depsPending: true, depsBlockedOn: null };
+    let pending: string | null;
+    try {
+      pending = await deps.firstPending(data, prKey, token);
+    } catch {
+      // A failed GitHub read must not strand the job before the wait's subscription/timer exist.
+      return { depsPending: true, depsBlockedOn: null };
+    }
     if (pending !== null) return { depsPending: true, depsBlockedOn: pending };
     if (!(await deps.reacquire(data, prKey, { status: String(row.status ?? ""), processKey: row.process_key == null ? null : String(row.process_key) }))) {
       return { depsPending: true, depsBlockedOn: null };
