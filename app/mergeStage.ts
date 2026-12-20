@@ -580,7 +580,11 @@ export async function maybeEnsureFreshHeadRun(
     // still holds only the intent marker, which recovery treats as a possible human close (and drops).
     // Retry the confirmed-close persistence so the app's own close is never mistaken for a human one.
     for (let i = 0; onClosed && !closedPersisted && i < 3; i++) await onClosed().catch(() => undefined);
-    if (onClosed && !closedPersisted && reopenHeadNow) {
+    // PR #1673 review: `closedPersisted` is only an in-memory flag — a resubmission can replace the owner
+    // and clear the marker during the reopen backoff AFTER the confirmed-close write landed. Revalidate the
+    // DURABLE evidence instead: the conditional write below is a no-op whenever any recovery marker
+    // (ours or a replacement's) is still present, so it always runs.
+    if (onClosed && reopenHeadNow) {
       // PR #1673 review: a replacement took the row while our confirmed close was in flight. Grant the
       // stale run no authority over the replacement's own marker, but never leave the app-closed PR
       // markerless (recovery would abandon it as a human closure): record the operation-scoped

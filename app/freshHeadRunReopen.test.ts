@@ -291,6 +291,22 @@ test("maybeEnsureFreshHeadRun: a zero-row confirmed-close write is not persisted
   assertEquals([row().process_key, row().fresh_head_run_head], ["new", reopenClosedMarker("h1")]);
 });
 
+for (const replaced of [null, "h2"]) {
+  test(`maybeEnsureFreshHeadRun: a replacement that clears the marker AFTER a persisted confirmed close (${replaced}) still gets the close evidence — PR #1673 review`, async () => {
+    const seed = prRow({ process_key: "old" });
+    const { data, row } = memData(seed);
+    const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", REOPEN, "waiting", state(), seed, async (_r, _n, _a, _c, _v, onClosing, _o, onClosed) => {
+      await onClosing?.();
+      await onClosed?.();
+      // During the reopen backoff a resubmission replaces the owner and clears the marker.
+      Object.assign(row(), { process_key: "new", fresh_head_run_head: replaced });
+      return "closed";
+    });
+    assertEquals(ret, false);
+    assertEquals([row().process_key, row().fresh_head_run_head], ["new", reopenClosedMarker("h1")]);
+  });
+}
+
 test("maybeEnsureFreshHeadRun: a run replaced BEFORE onClosing vetoes the close (no markerless close) — PR #1673 review", async () => {
   const seed = prRow({ process_key: "old" });
   const { data, row } = memData(seed);
