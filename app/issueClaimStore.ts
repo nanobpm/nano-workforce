@@ -7,11 +7,12 @@
 // whose GitHub call failed, until removal is confirmed. A completed run whose issue closed keeps its
 // assignment as the record (`retained`).
 import type { DataLayer } from "@nanobpm/urban";
-import { type ClaimIo, type ClaimLedger, type ClaimLedgerState, releaseIssueClaim } from "./issueClaim.ts";
+import { type ClaimIo, type ClaimLedger, type ClaimLedgerState, releaseIssueClaim, withClaimLock } from "./issueClaim.ts";
 import type { RunLiveness } from "./repoLockReconciler.ts";
 
 /** States in which a run still owns (or may own) an assignment it added. */
 const OWNING: readonly ClaimLedgerState[] = ["claiming", "held", "release_pending"];
+const CLAIM_STATES: readonly ClaimLedgerState[] = [...OWNING, "released", "retained"];
 
 export interface IssueClaimRow {
   repo: string;
@@ -32,6 +33,17 @@ export function dbClaimLedger(data: DataLayer): ClaimLedger {
           runKey,
         ]);
       return rows.some((r) => OWNING.some((s) => s === r.state));
+    },
+    async state(runKey, repo, issueNumber) {
+      const rows = await data
+        .open()
+        .query<{ state: string }>(`SELECT "state" FROM "issue_claims" WHERE "repo" = ? COLLATE NOCASE AND "issue_number" = ? AND "run_key" = ?`, [
+          repo,
+          issueNumber,
+          runKey,
+        ]);
+      const st = rows[0]?.state;
+      return CLAIM_STATES.find((s) => s === st) ?? null;
     },
     async mark(runKey, repo, issueNumber, state) {
       await data
@@ -79,14 +91,28 @@ export async function reconcileIssueClaims(deps: IssueClaimReconcileDeps): Promi
       const st = await deps.issueState(id.repo, id.issueNumber);
       if (st === null) continue;
       if (st === "closed") {
-        await deps.ledger.mark(id.runKey, id.repo, id.issueNumber, "retained");
-        out.retained.push(id);
+        const kept = await withClaimLock(id.repo, id.issueNumber, async () => {
+          if ((await deps.ledger.state(id.runKey, id.repo, id.issueNumber)) !== row.state) return false;
+          if ((await deps.liveness(row.run_key)) !== "ended") return false;
+          await deps.ledger.mark(id.runKey, id.repo, id.issueNumber, "retained");
+          return true;
+        });
+        if (kept) out.retained.push(id);
         continue;
       }
     }
     const ref = { ledger: deps.ledger, runKey: id.runKey };
-    if (await releaseIssueClaim(deps.io, id.repo, id.issueNumber, true, ref)) out.released.push(id);
-    else out.pending.push(id);
+    // Re-validate under the claim lock (PR #1669 review): while this pass awaited GitHub, the same run key
+    // may have been restarted and re-acquired the row. Release only if the row is still in the snapshotted
+    // state and (for a non-pending row) its run is still ended.
+    let stale = false;
+    const guard = async () => {
+      const now = await deps.ledger.state(id.runKey, id.repo, id.issueNumber);
+      stale = now !== row.state || (row.state !== "release_pending" && (await deps.liveness(row.run_key)) !== "ended");
+      return !stale;
+    };
+    if (await releaseIssueClaim(deps.io, id.repo, id.issueNumber, true, ref, guard)) out.released.push(id);
+    else if (!stale) out.pending.push(id);
   }
   return out;
 }

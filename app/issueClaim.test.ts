@@ -141,6 +141,9 @@ function memLedger(): ClaimLedger & { rows: Map<string, ClaimLedgerState> } {
       const s = rows.get(k(run, repo, n));
       return s === "claiming" || s === "held" || s === "release_pending";
     },
+    async state(run, repo, n) {
+      return rows.get(k(run, repo, n)) ?? null;
+    },
     async mark(run, repo, n, state) {
       rows.set(k(run, repo, n), state);
     },
@@ -224,4 +227,55 @@ test("reconcileIssueClaims: ended runs release open issues (cancel/supersede), r
   const r2 = await reconcileIssueClaims({ claims, ledger, io, liveness, issueState: async () => null });
   assert.equal(r2.released.length, 0);
   assert.equal(ledger.rows.get("cancelled2|o/r|6"), "held");
+});
+
+test("claimIssue: an unverified `claiming` replay with another login present yields, never `ours` (PR #1669 review)", async () => {
+  const ledger = memLedger();
+  await ledger.mark("f1", "o/r", 1, "claiming"); // POST landed, completion lost before verification
+  const io = fakeIo(["nwf", "other"]);
+  const r = await claimIssue(io, "o/r", 1, { ref: { ledger, runKey: "f1" } });
+  assert.deepEqual(r, { outcome: "held", holders: ["other"], claimedByUs: false });
+  assert.deepEqual(io.list, ["other"]);
+  assert.equal(ledger.rows.get("f1|o/r|1"), "released");
+  // A take-over replay keeps the claim beside the holders it took over from.
+  await ledger.mark("f2", "o/r", 2, "claiming");
+  assert.equal((await claimIssue(fakeIo(["nwf", "alice"]), "o/r", 2, { takeover: true, ref: { ledger, runKey: "f2" } })).outcome, "ours");
+});
+
+test("claimIssue: a `release_pending` recheck retries the withdrawal instead of promoting to held (PR #1669 review)", async () => {
+  const ledger = memLedger();
+  await ledger.mark("f1", "o/r", 1, "release_pending");
+  const io = fakeIo(["nwf", "other"]);
+  io.removeAssignee = async () => false;
+  assert.deepEqual(await claimIssue(io, "o/r", 1, { ref: { ledger, runKey: "f1" } }), { outcome: "held", holders: ["other"], claimedByUs: true });
+  assert.equal(ledger.rows.get("f1|o/r|1"), "release_pending");
+  // Withdrawal lands and the contender has left: evaluate afresh and claim cleanly.
+  const free = fakeIo(["nwf"]);
+  assert.deepEqual(await claimIssue(free, "o/r", 1, { ref: { ledger, runKey: "f1" } }), { outcome: "claimed", holders: [], claimedByUs: true });
+  assert.deepEqual(free.calls, ["remove:nwf", "add:nwf"]);
+  assert.equal(ledger.rows.get("f1|o/r|1"), "held");
+});
+
+test("reconcileIssueClaims: a stale snapshot never releases a replacement run's live assignment (PR #1669 review)", async () => {
+  const ledger = memLedger();
+  await ledger.mark("f1", "o/r", 1, "held");
+  await ledger.mark("f2", "o/r", 2, "release_pending");
+  const io = fakeIo(["nwf"]);
+  const snapshot = [
+    { run_key: "f1", repo: "o/r", issue_number: 1, state: "held" },
+    { run_key: "f2", repo: "o/r", issue_number: 2, state: "release_pending" },
+  ];
+  let restarted = false;
+  const liveness = async () => (restarted ? "live" : "ended") as RunLiveness;
+  // While the pass awaits GitHub, both run keys restart and re-acquire.
+  const issueState = async () => {
+    restarted = true;
+    await ledger.mark("f2", "o/r", 2, "held");
+    return "open" as const;
+  };
+  const r = await reconcileIssueClaims({ claims: async () => snapshot, ledger, io, liveness, issueState });
+  assert.deepEqual(r, { released: [], retained: [], pending: [] });
+  assert.deepEqual(io.calls, []);
+  assert.equal(ledger.rows.get("f1|o/r|1"), "held");
+  assert.equal(ledger.rows.get("f2|o/r|2"), "held");
 });

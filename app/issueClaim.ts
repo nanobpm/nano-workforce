@@ -150,6 +150,8 @@ export type ClaimLedgerState = "claiming" | "held" | "release_pending" | "releas
 export interface ClaimLedger {
   /** Whether `runKey` recorded adding the assignment and has not released it. */
   owns(runKey: string, repo: string, issueNumber: number): Promise<boolean>;
+  /** The run's ledger state for the issue (`null` when it has no row). */
+  state(runKey: string, repo: string, issueNumber: number): Promise<ClaimLedgerState | null>;
   mark(runKey: string, repo: string, issueNumber: number, state: ClaimLedgerState): Promise<void>;
 }
 
@@ -176,19 +178,64 @@ export interface ClaimResult {
  *  ownership: two instances can both read an empty list and both assign. After assigning we RE-READ and
  *  yield whenever another login appeared that was not there before our write — whichever instance's
  *  re-read sees the other backs out, so at most one proceeds (both yielding is safe: each escalates). */
+const claimLocks = new Map<string, Promise<unknown>>();
+
+/** Serialise every claim acquisition and release on one issue inside this instance (PR #1669 review):
+ *  a release that awaited GitHub reads must never interleave with a replacement run's acquisition on
+ *  the shared ledger row. Cross-instance exclusion is GitHub's job; this closes the in-process race. */
+export async function withClaimLock<T>(repo: string, issueNumber: number, fn: () => Promise<T>): Promise<T> {
+  const key = `${repo.toLowerCase()}#${issueNumber}`;
+  const prev = claimLocks.get(key) ?? Promise.resolve();
+  const run = prev.then(fn, fn);
+  const tail = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  claimLocks.set(key, tail);
+  try {
+    return await run;
+  } finally {
+    if (claimLocks.get(key) === tail) claimLocks.delete(key);
+  }
+}
+
 export async function claimIssue(
   io: ClaimIo,
   repo: string,
   issueNumber: number,
   opts: { takeover?: boolean; claimedByUs?: boolean; ref?: ClaimRef } = {},
 ): Promise<ClaimResult> {
+  return await withClaimLock(repo, issueNumber, () => claimIssueUnlocked(io, repo, issueNumber, opts));
+}
+
+async function claimIssueUnlocked(
+  io: ClaimIo,
+  repo: string,
+  issueNumber: number,
+  opts: { takeover?: boolean; claimedByUs?: boolean; ref?: ClaimRef },
+): Promise<ClaimResult> {
   const ref = opts.ref;
-  const prior = opts.claimedByUs === true || (ref ? await ref.ledger.owns(ref.runKey, repo, issueNumber) : false);
+  const ledgerState = ref ? await ref.ledger.state(ref.runKey, repo, issueNumber) : null;
+  const prior = opts.claimedByUs === true || ledgerState === "claiming" || ledgerState === "held" || ledgerState === "release_pending";
   const self = await io.viewerLogin();
   if (!self) return { outcome: "unknown", holders: [], claimedByUs: prior };
   const assignees = await io.assignees(repo, issueNumber);
   if (assignees === null) return { outcome: "unknown", holders: [], claimedByUs: prior };
+  const me = self.toLowerCase();
+  const others = assignees.filter((a) => a.toLowerCase() !== me);
   const decision = decideClaim(assignees, self, opts.takeover === true);
+  if (decision === "ours" && ref && (ledgerState === "release_pending" || (ledgerState === "claiming" && others.length > 0 && opts.takeover !== true))) {
+    // Never promote an unfinished state straight to `held` (PR #1669 review). `release_pending`: our
+    // earlier withdrawal failed — retry it. `claiming` with other logins present: the write was never
+    // verified, and (without a take-over) the issue was free before our write, so every other login is
+    // a contender we must yield to.
+    const removed = await io.removeAssignee(repo, issueNumber, self);
+    await ref.ledger.mark(ref.runKey, repo, issueNumber, removed ? "released" : "release_pending");
+    if (!removed) return { outcome: "held", holders: others, claimedByUs: true };
+    if (others.length > 0) return { outcome: "held", holders: others, claimedByUs: false };
+    // The contention is gone and our withdrawal landed: evaluate afresh.
+    return await claimIssueUnlocked(io, repo, issueNumber, { ...opts, claimedByUs: false });
+  }
   if (decision === "ours") {
     if (prior && ref) await ref.ledger.mark(ref.runKey, repo, issueNumber, "held");
     return { outcome: "ours", holders: [], claimedByUs: prior };
@@ -199,7 +246,6 @@ export async function claimIssue(
   if (ref) await ref.ledger.mark(ref.runKey, repo, issueNumber, "claiming");
   if (!(await io.addAssignee(repo, issueNumber, self))) return { outcome: "unknown", holders: [], claimedByUs: prior || !!ref };
   const before = new Set(assignees.map((a) => a.toLowerCase()));
-  const me = self.toLowerCase();
   const after = await io.assignees(repo, issueNumber);
   const contenders = (after ?? []).filter((a) => a.toLowerCase() !== me && !before.has(a.toLowerCase()));
   if (contenders.length > 0) {
@@ -215,7 +261,23 @@ export async function claimIssue(
  *  claim is settled (removed, or nothing of ours left to remove). Never removes another login. With a
  *  `ref`, ownership is also read from the ledger, and an unsettled release is recorded
  *  `release_pending` so the poller retries it until removal is confirmed. */
-export async function releaseIssueClaim(io: ClaimIo, repo: string, issueNumber: number, claimedByUs: boolean, ref?: ClaimRef): Promise<boolean> {
+export async function releaseIssueClaim(
+  io: ClaimIo,
+  repo: string,
+  issueNumber: number,
+  claimedByUs: boolean,
+  ref?: ClaimRef,
+  /** Re-validated INSIDE the claim lock before any read or write; `false` skips the release untouched
+   *  (a stale poller snapshot whose row a replacement run has since taken over). */
+  guard?: () => Promise<boolean>,
+): Promise<boolean> {
+  return await withClaimLock(repo, issueNumber, async () => {
+    if (guard && !(await guard())) return false;
+    return await releaseUnlocked(io, repo, issueNumber, claimedByUs, ref);
+  });
+}
+
+async function releaseUnlocked(io: ClaimIo, repo: string, issueNumber: number, claimedByUs: boolean, ref?: ClaimRef): Promise<boolean> {
   const owned = claimedByUs || (ref ? await ref.ledger.owns(ref.runKey, repo, issueNumber) : false);
   if (!owned) return false;
   const self = await io.viewerLogin();
