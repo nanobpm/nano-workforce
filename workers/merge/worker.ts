@@ -329,6 +329,8 @@ export function makeHandler(deps: {
     number: prNumber,
     round,
     abandonToken: abandonTokenFromUrl(abandonUrl),
+    // Bind the recovering job's instance as owner (issue #1366 review): insert-only, an existing owner is kept.
+    processKey: job.processInstanceKey != null ? String(job.processInstanceKey) : null,
   });
 
   // Idempotent already-merged short-circuit. When the poller routes an out-of-band-merged PR back

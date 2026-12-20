@@ -196,9 +196,8 @@ test("boot-time registrations defer activation to ONE final drain; later registr
   }
 });
 
-// Tests that assert on the migration ledger itself need a real migrating boot.
-const MIGRATING_BOOT_ALLOWED = new Set(["e2e/retire-escalation-subsystem.e2e.ts"]);
-
+// Tests that assert on the migration ledger itself use `bootMigrating` from #test-boot (which registers
+// the app read models like main.ts) — never a raw `bootTestApp`, which boots a schema production never has.
 // Matches a direct `bootTestApp` import from the testkit, single- or multi-line.
 function importsBootTestApp(source: string): boolean {
   return /import\s*(?:type\s*)?\{[^}]*\bbootTestApp\b[^}]*\}\s*from\s*["']@nanobpm\/urban-testkit["']/.test(source);
@@ -218,7 +217,7 @@ test("tests boot through bootPreMigrated, never bootTestApp directly (#1468)", (
   });
   const offenders = res.stdout
     .split("\n")
-    .filter((f) => f !== "" && !f.startsWith("test/bootApp") && !MIGRATING_BOOT_ALLOWED.has(f))
+    .filter((f) => f !== "" && !f.startsWith("test/bootApp"))
     .filter((f) => importsBootTestApp(readFileSync(join(APP_ROOT, f), "utf8")));
   assertEquals(offenders, [], "boot via `bootPreMigrated` from #test-boot so boots stay cheap");
 });

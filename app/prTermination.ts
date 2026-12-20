@@ -13,9 +13,9 @@ import { classifyPrLiveness, fetchLatestCopilotReview, fetchPrState, fetchReview
 import { parseReopenPending, retireHandedOffMergeLoop } from "./mergeStage.ts";
 import { planTasks } from "./plan.ts";
 import { parsePr } from "./prParse.ts";
-import { ensurePr, type PullRequest, prs, prsTracking } from "./prSubmit.ts";
+import { clearRollbackPending, ensurePr, type PullRequest, prs, prsTracking, ROLLBACK_PENDING_CREATING } from "./prSubmit.ts";
 import { type RebaseReviewDecision, rebaseReviewDecision, reviewVerdictClean } from "./rebaseReviewCarry.ts";
-import { releasePrRunLock } from "./repoLockStore.ts";
+import { releasePrRunLock, withRepoLocksOf } from "./repoLockStore.ts";
 import { FINALIZED_BASE_STATUSES, RETIRE_REASON_MARK, readCurrentHead, retireTerminalReviewWait } from "./reviewStage.ts";
 import { isReviewMissingOrStale } from "./reviewWait.ts";
 import { now } from "./serviceConfig.ts";
@@ -202,6 +202,58 @@ export async function retryPendingRetirements(data: DataLayer, engine: Pick<Engi
       continue;
     }
     await retireHandedOffMergeLoop(data, engine, pr.pr_key, String(key), String(pr.process_key), "retire-retry", 1);
+  }
+}
+
+/** Poll pass (PR #1613 review): cancel every merge-loop instance `commitMergeStart` created but could not
+ * confirm as published or rolled back (`rollback_pending_key`). Unlike a handed-off predecessor such an
+ * instance NEVER owned the row, so it is retired whatever the owner is — including a legacy KEYLESS row,
+ * which `retryPendingRetirements` must skip. The `creating` sentinel names no instance and cannot be
+ * cancelled: it stays (blocking further merge starts, fail closed) and is logged for an operator.
+ * Exported for tests. */
+export async function retryPendingRollbacks(data: DataLayer, engine: Pick<EngineClient, "cancelInstance">) {
+  const pending = await data
+    .open()
+    .query<{ pr_key: string; process_key: unknown; rollback_pending_key: unknown }>(
+      `SELECT "pr_key","process_key","rollback_pending_key" FROM "pull_requests" WHERE "rollback_pending_key" IS NOT NULL AND "rollback_pending_key" <> ''`,
+      [],
+    );
+  for (const snap of pending) {
+    const key = String(snap.rollback_pending_key);
+    if (key === ROLLBACK_PENDING_CREATING) {
+      console.error(`[poller] rollback-retry ${snap.pr_key}: a merge-loop creation was never confirmed; merge starts stay blocked until an operator clears rollback_pending_key`);
+      continue;
+    }
+    // The snapshot may catch an in-progress `commitMergeStart` handoff (PR #1613 review): take the same
+    // repo lock set the handoff holds, then RE-READ the marker and owner under it, and keep the locks
+    // across the cancel + clear — a successor published meanwhile is never cancelled.
+    const row0 = await prs(data).get(snap.pr_key);
+    if (!row0) continue;
+    const affectedKeys = async () => {
+      const r = await prs(data).get(snap.pr_key);
+      return [snap.pr_key, r?.process_key != null ? String(r.process_key) : null, key];
+    };
+    try {
+      await withRepoLocksOf(
+        data,
+        row0.repo,
+        affectedKeys,
+        async () => {
+          const row = await prs(data).get(snap.pr_key);
+          if (row?.rollback_pending_key == null || String(row.rollback_pending_key) !== key) return; // resolved meanwhile
+          // A key that became the owner was published, so there is nothing to roll back.
+          if (row.process_key != null && String(row.process_key) === key) {
+            await clearRollbackPending(data, snap.pr_key, key);
+            return;
+          }
+          await terminatePrLoop(data, engine, snap.pr_key, key, "merge-loop rollback after a failed handoff (rollback-retry)", true);
+          await clearRollbackPending(data, snap.pr_key, key);
+        },
+        "rollback-retry",
+      );
+    } catch (err) {
+      console.error(`[poller] rollback-retry ${snap.pr_key}: cancel ${key} failed: ${err}`);
+    }
   }
 }
 

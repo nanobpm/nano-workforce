@@ -856,22 +856,36 @@ export function startFeature(
   // flight or being handed off) creates nothing, so it need not queue behind every other holder of the
   // per-repo lock. Only refusals short-circuit here; anything that might create an instance still goes
   // through the locks, where `startFeatureSerialized` re-runs the same checks race-safely.
+  // The GitHub reads (issue title, size labels) are unbounded I/O, so they run BEFORE the repo mutex
+  // (issue #1366): held across them, a slow read would stall every other admission of the repo (e.g.
+  // the poller's `submitPr` enrollment) behind this start. A caller that already prefetched them
+  // (issue #1723) is reused as-is.
   return precheckFeatureRefusal(data, parsed, autoResolveEscalations).then((refused) => {
     if (refused) return refused;
-    // Started AFTER the async precheck so its DB latency is not reported as lock contention.
-    const lockQueuedAt = Date.now();
-    return withFeatureLaunchLock(parsed.planKey.toLowerCase(), () =>
-      withRepoLock(
+    return withFeatureLaunchLock(parsed.planKey.toLowerCase(), async () => {
+      const token = process.env.GITHUB_TOKEN ?? "";
+      const prefetched =
+        opts.prefetched ??
+        (await timePhase(opts.timings, "githubReads", async () => {
+          const [title, labels] = await Promise.all([
+            fetchIssueTitle(parsed.repo, parsed.number, token),
+            agentSlaOverride ? Promise.resolve<string[]>([]) : fetchIssueLabels(parsed.repo, parsed.number, token),
+          ]);
+          return { title, labels };
+        }));
+      // Started AFTER the async precheck and reads so their latency is not reported as lock contention.
+      const lockQueuedAt = Date.now();
+      return withRepoLock(
         parsed.repo,
         () => {
           if (opts.timings) opts.timings.phases.lockWait = (opts.timings.phases.lockWait ?? 0) + (Date.now() - lockQueuedAt);
           return timePhase(opts.timings, "admission", () =>
-            startFeatureSerialized(data, engine, parsed, baseBranch, converge, autoMerge, customInstructions, readiness, humanApproval, autoResolveEscalations, agentSlaOverride, exclusive, opts),
+            startFeatureSerialized(data, engine, parsed, baseBranch, converge, autoMerge, customInstructions, readiness, humanApproval, autoResolveEscalations, agentSlaOverride, exclusive, { ...opts, prefetched }),
           );
         },
         "start-feature",
-      ),
-    );
+      );
+    });
   });
 }
 

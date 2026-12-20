@@ -6,7 +6,7 @@ import { AGENT_SLA_TIMEOUT } from "./agentSla.ts";
 import { withMergePolicyLock } from "./mergePolicyLock.ts";
 import { parsePr } from "./prParse.ts";
 import { persistedMaxRounds } from "./prProjection.ts";
-import { startMerge, submitPr } from "./prSubmit.ts";
+import { prepareMergeStart, startMerge, submitPr } from "./prSubmit.ts";
 import { repoEnvelopeVars } from "./repoEnvelope.ts";
 import { MAX_ACK_RETRIES, MAX_ADVERSARIAL_PASSES, MAX_ROUNDS, PERSISTED_MAX_ROUNDS } from "./serviceConfig.ts";
 import { assert, assertEquals, assertRejects } from "#test-assert";
@@ -326,6 +326,8 @@ test("re-submit rolls back (cancels) the new instance when the adjudication rese
     // The reset DELETE throws (a transient DB failure), leaving the new instance live but the memory
     // uncleared — the exact half-committed state the rollback guards against.
     const failingOpen = () => ({
+      // The up-front lock-set discovery (issue #1366 review) reads `repo_locks`: this PR holds none.
+      query: async () => [],
       exec: async (sql: string) => {
         if (/DELETE FROM "pr_adjudications" WHERE "pr_key" = \?/.test(sql)) throw new Error("boom: reset DELETE failed");
         throw new Error(`unexpected exec sql: ${sql}`);
@@ -455,6 +457,8 @@ test("submitPr still short-circuits a genuinely-live non-terminal row (process_k
     };
     const data = {
       table: withTrackingViews((name: string, key: string) => memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)),
+      // The up-front lock-set discovery (issue #1366 review) reads `repo_locks`: this PR holds none.
+      open: () => ({ query: async () => [] }),
     } as any;
     let created = 0;
     const engine = {
@@ -1219,6 +1223,38 @@ test("startMerge reads root_request_key off the PR row onto the merge instance",
       round: 2,
     });
     assertEquals(get(), "owner/repo#1");
+  });
+});
+
+test("startMerge reads the CURRENT root at create time, not the one captured during preparation (issue #1366 review)", async () => {
+  await withGithubOff(async () => {
+    const { data, engine, get } = captureRoot();
+    const pr = { repo: "owner/repo", number: 8, url: "https://github.com/owner/repo/pull/8", prKey: "owner/repo#8" };
+    await submitPr(data, engine, pr, [], 20, false, "owner/repo#1");
+    const prep = await prepareMergeStart(data, engine, { ...pr, round: 2 });
+    // An epic adoption re-roots the owner while preparation's GitHub read was in flight.
+    await data.table("pull_requests", "pr_key").update(pr.prKey, { root_request_key: "owner/repo#99" });
+    await startMerge(data, engine, { ...pr, round: 2 }, prep);
+    assertEquals(get(), "owner/repo#99");
+  });
+});
+
+test("prepareMergeStart is side-effect-free: a tokenless row's abandon token is persisted only at create, and a replacement's token wins (issue #1366 review)", async () => {
+  await withGithubOff(async () => {
+    const { data, engine, vars } = captureRoot();
+    const pr = { repo: "owner/repo", number: 8, url: "https://github.com/owner/repo/pull/8", prKey: "owner/repo#8" };
+    await submitPr(data, engine, pr, [], 20, false, "owner/repo#1");
+    const table = data.table("pull_requests", "pr_key");
+    await table.update(pr.prKey, { abandon_token: null });
+    const prep = await prepareMergeStart(data, engine, { ...pr, round: 2 });
+    // biome-ignore lint/plugin: test read of the data-layer row shape
+    const tokenOf = async () => ((await table.get(pr.prKey)) as { abandon_token?: string | null } | undefined)?.abandon_token ?? null;
+    assertEquals(await tokenOf(), null);
+    // A replacement run seeds its own token while the stale preparation was in flight.
+    await table.update(pr.prKey, { abandon_token: "replacement-token" });
+    await startMerge(data, engine, { ...pr, round: 2 }, prep);
+    assertEquals(await tokenOf(), "replacement-token");
+    assertEquals(String(vars()?.abandonUrl ?? "").includes("replacement-token"), true);
   });
 });
 
@@ -2357,4 +2393,20 @@ test("startConvergenceLoop repeat submit adopts the live loop with an accurate r
     assertEquals(onlyBad.body.reconciled.unchanged, []);
     assertEquals(onlyBad.body.reconciled.ignored.map((i: any) => i.field), ["dependsOn"]);
   });
+});
+
+test("a lock-set widening whose instance rollback FAILED is not retried (PR #1613 review)", async () => {
+  const { nonRetryableUnlessRolledBack } = await import("./prSubmit.ts");
+  const { RepoLockSetWidenedError } = await import("./repoLockStore.ts");
+  const widened = new RepoLockSetWidenedError(["a/b", "c/d"]);
+  // Confirmed rollback: the widening stays retryable by the outermost lock set.
+  assertEquals(nonRetryableUnlessRolledBack(widened, true, "a/b#1"), widened);
+  // Unconfirmed rollback: a retry would create a second instance alongside a possibly-live first one.
+  const out = nonRetryableUnlessRolledBack(widened, false, "a/b#1");
+  assertEquals(out instanceof RepoLockSetWidenedError, false);
+  assert(out instanceof Error);
+  assertEquals(out.cause, widened);
+  // Any other error passes through unchanged either way.
+  const other = new Error("boom");
+  assertEquals(nonRetryableUnlessRolledBack(other, false, "a/b#1"), other);
 });
