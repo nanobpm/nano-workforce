@@ -4,7 +4,8 @@
 import { test } from "node:test";
 import type { DataLayer } from "@nanobpm/urban";
 import { assertEquals } from "#test-assert";
-import { type PrState, reopenPullRequestWithRetry } from "./github.ts";
+import { isAmbiguousCloseFailure, type PrState, reopenPullRequestWithRetry } from "./github.ts";
+import { execReopenMarkerSql } from "../test/reopenMarkerSql.ts";
 import { parseMergeProtocol } from "./mergeProtocol.ts";
 import { isReopenCloseConfirmed, maybeEnsureFreshHeadRun, parseReopenPending, type PullRequest, reopenClosedMarker, reopenPendingMarker } from "./service.ts";
 
@@ -22,13 +23,9 @@ function memData(seed: PullRequest): { data: DataLayer; row: () => PullRequest }
   // `UPDATE "pull_requests" SET fresh_head_run_head = ?, updated_at = ? WHERE pr_key = ? AND process_key IS ?`.
   const open = () => ({
     async exec(sql: string, params: unknown[]) {
-      if (!/^UPDATE "pull_requests" SET "fresh_head_run_head"/.test(sql)) throw new Error(`unexpected sql ${sql}`);
-      const [marker, ts, key, owner] = params;
-      const r = /"fresh_head_run_head" IS NULL$/.test(sql)
-        ? rows.find((x) => x.pr_key === key && (x.fresh_head_run_head ?? null) === null)
-        : rows.find((x) => x.pr_key === key && (x.process_key ?? null) === owner);
-      if (r) Object.assign(r, { fresh_head_run_head: marker, updated_at: ts });
-      return { changed: r ? 1 : 0 };
+      const res = execReopenMarkerSql(rows, sql, params);
+      if (!res) throw new Error(`unexpected sql ${sql}`);
+      return res;
     },
   });
   // biome-ignore lint/plugin: minimal DataLayer test double
@@ -197,7 +194,8 @@ test("maybeEnsureFreshHeadRun: a CLOSED PR on the intent-only marker is never re
     },
   );
   assertEquals([ret, reopened], [false, 0]);
-  assertEquals(row().fresh_head_run_head, null);
+  // An intent marker surviving on a closed PR is an UNKNOWN close outcome: kept for the merge path's escalation.
+  assertEquals(row().fresh_head_run_head, reopenPendingMarker("h1"));
 });
 
 test("maybeEnsureFreshHeadRun: an OPEN PR on the intent-only marker (close never landed) is re-nudged, not recorded", async () => {
@@ -278,4 +276,45 @@ test("maybeEnsureFreshHeadRun: a run replaced BEFORE onClosing vetoes the close 
   assertEquals(closed, false);
   assertEquals(ret, false);
   assertEquals([row().process_key, row().fresh_head_run_head], ["new", null]);
+});
+
+// PR #1673 review: cleanup is conditional on the captured owner AND this operation's marker.
+test("maybeEnsureFreshHeadRun: success cleanup never overwrites a resubmission's marker installed mid-flight", async () => {
+  const seed = prRow({ process_key: "run-1" });
+  const { data, row } = memData(seed);
+  const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", REOPEN, "waiting", state(), seed, async (_r, _n, _a, _c, _v, onClosing) => {
+    await onClosing?.();
+    Object.assign(row(), { process_key: "run-2", fresh_head_run_head: reopenPendingMarker("h2") });
+    return true;
+  });
+  assertEquals(ret, true);
+  assertEquals(row().fresh_head_run_head, reopenPendingMarker("h2"));
+});
+
+test("maybeEnsureFreshHeadRun: an unconfirmed close outcome keeps the intent marker for reconciliation", async () => {
+  const { data, row } = memData(prRow());
+  const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", REOPEN, "waiting", state(), prRow(), async (_r, _n, _a, _c, _v, onClosing) => {
+    await onClosing?.();
+    return "unconfirmed";
+  });
+  assertEquals(ret, false);
+  assertEquals(row().fresh_head_run_head, reopenPendingMarker("h1"));
+});
+
+test("maybeEnsureFreshHeadRun: a disproven close (refused/no-op) releases this operation's intent marker", async () => {
+  const { data, row } = memData(prRow());
+  const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", REOPEN, "waiting", state(), prRow(), async (_r, _n, _a, _c, _v, onClosing) => {
+    await onClosing?.();
+    return false;
+  });
+  assertEquals(ret, false);
+  assertEquals(row().fresh_head_run_head, null);
+});
+
+test("isAmbiguousCloseFailure: definite refusals are never reconciled; timeouts/network/5xx are", () => {
+  for (const msg of ["HTTP 403: Resource not accessible by integration", "GraphQL: Could not resolve to a PullRequest (HTTP 404)", "HTTP 401: Bad credentials"]) {
+    assertEquals(isAmbiguousCloseFailure(msg, false), false, msg);
+  }
+  for (const msg of ["HTTP 502: Bad Gateway", "connection reset by peer", "i/o timeout"]) assertEquals(isAmbiguousCloseFailure(msg, false), true, msg);
+  assertEquals(isAmbiguousCloseFailure("", true), true);
 });

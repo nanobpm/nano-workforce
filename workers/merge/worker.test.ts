@@ -4,6 +4,7 @@
 // already-merged state and complete the loop directly — NOT re-run the land protocol, which would post a
 // spurious `@mergifyio queue` comment (mergify-queue repos) or a redundant merge call. Forces the
 // token transport and stubs `globalThis.fetch` so the single-PR GET reports `merged: true`.
+import { execReopenMarkerSql } from "../../test/reopenMarkerSql.ts";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
@@ -23,7 +24,10 @@ function fakeApp() {
     app: {
       data: {
         // Raw SQL surface: the closed-PR abandon releases the PR run's repo lock (issue #1316); no lock rows here.
-        open: () => ({ exec: async () => ({ changed: 0 }), query: async () => [] }),
+        open: () => ({
+          exec: async (sql: string, params: unknown[]) => execReopenMarkerSql(stores.pull_requests as any, sql, params) ?? { changed: 0 },
+          query: async () => [],
+        }),
         table(name: string, key: string) {
           const store = (stores[name] ??= []);
           return {
@@ -493,9 +497,54 @@ for (const reopened of [true, false]) {
   });
 }
 
-for (const [label, extra, jobKey] of [
-  ["an intent-only marker (close never landed)", { fresh_head_run_head: "reopen-pending:h1" }, undefined],
-  ["a cancelled (abandoned) owner", { fresh_head_run_head: "reopen-closed:h1", status: "abandoned" }, undefined],
+test("pr.merge: an intent-only marker (close outcome unknown) on a closed PR escalates — never reopens, never abandons (PR #1673 review)", async () => {
+  await withGithub(
+    (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, state: "closed", mergeable_state: "clean" })) : null),
+    async () => {
+      const { app, stores } = fakeApp();
+      stores.pull_requests.push({ pr_key: "acme/widgets#13", repo: "acme/widgets", number: 13, status: "merging", fresh_head_run_head: "reopen-pending:h1" });
+      let asked = 0;
+      const h = makeHandler({
+        readReview: async () => null,
+        readHeadSha: async () => null,
+        readPrState: async () => ({ merged: false, state: "closed" }) as any,
+        reopen: async () => {
+          asked++;
+          return true;
+        },
+      });
+      const out = (await h({ variables: { prKey: "acme/widgets#13", repo: "acme/widgets", prNumber: 13 } } as any, app)) as Record<string, unknown>;
+      assertEquals([asked, out.mergeStatus], [0, "blocked"]);
+      assertEquals(stores.merges.filter((r) => r.outcome === "abandoned").length, 0);
+      assertEquals(stores.pull_requests[0]?.fresh_head_run_head, "reopen-pending:h1");
+    },
+  );
+});
+
+test("pr.merge: a successful reopen never clobbers a resubmission's marker installed mid-flight (PR #1673 review)", async () => {
+  await withGithub(
+    (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, state: "closed", mergeable_state: "clean" })) : null),
+    async () => {
+      const { app, stores } = fakeApp();
+      stores.pull_requests.push({ pr_key: "acme/widgets#13", repo: "acme/widgets", number: 13, status: "merging", process_key: "run-1", fresh_head_run_head: "reopen-closed:h1" });
+      const h = makeHandler({
+        readReview: async () => null,
+        readHeadSha: async () => null,
+        readPrState: async () => ({ merged: false, state: "closed" }) as any,
+        reopen: async () => {
+          Object.assign(stores.pull_requests[0] as object, { process_key: "run-2", fresh_head_run_head: "reopen-pending:h2" });
+          return true;
+        },
+      });
+      await h({ processInstanceKey: "run-1", variables: { prKey: "acme/widgets#13", repo: "acme/widgets", prNumber: 13 } } as any, app);
+      assertEquals(stores.pull_requests[0]?.fresh_head_run_head, "reopen-pending:h2");
+    },
+  );
+});
+
+for (const [label, extra, jobKey, tracking] of [
+  ["a cancelled (abandoned) owner", { fresh_head_run_head: "reopen-closed:h1", status: "abandoned" }, undefined, undefined],
+  ["a cancellation derived only in the tracking view (base merging)", { fresh_head_run_head: "reopen-closed:h1" }, undefined, "abandoned"],
 ] as const) {
   test(`pr.merge: ${label} never reopens a closed PR — PR #1673 review`, async () => {
     await withGithub(
@@ -503,6 +552,7 @@ for (const [label, extra, jobKey] of [
       async () => {
         const { app, stores } = fakeApp();
         stores.pull_requests.push({ pr_key: "acme/widgets#13", repo: "acme/widgets", number: 13, status: "merging", ...extra });
+        if (tracking) (stores.pull_requests__tracking ??= []).push({ pr_key: "acme/widgets#13", derived_status: tracking });
         let asked = 0;
         const h = makeHandler({
           readReview: async () => null,

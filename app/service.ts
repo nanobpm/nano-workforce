@@ -4262,7 +4262,8 @@ export async function advanceIfTerminalOutOfBand(
   // that never landed, so a later human close must not be reopened on its authority (PR #1673 review).
   const nwfClosedHead = ownerLive && isReopenCloseConfirmed(owner.fresh_head_run_head) ? parseReopenPending(owner.fresh_head_run_head) : null;
   if (nwfClosedHead !== null && ownerLive && (await reopen(pr.repo, pr.number).catch(() => false))) {
-    await prs(data).update(pr.pr_key, { fresh_head_run_head: nwfClosedHead, updated_at: now() });
+    // Conditional on the owner AND the marker we acted on: a replacement's marker is never overwritten.
+    await releaseReopenMarker(data, pr.pr_key, owner.process_key, [owner.fresh_head_run_head ?? ""], nwfClosedHead);
     console.log(`[poller] reopened nwf-closed PR -> ${pr.pr_key}`);
     return true;
   }
@@ -4349,6 +4350,27 @@ export function parseReopenPending(value: string | null | undefined): string | n
   return null;
 }
 
+/** The ONE owner- and marker-conditional reopen-marker release (PR #1673 review): replaces the row's reopen
+ * marker with `next` only while `owner` still owns the row AND the row still carries `expected` (this
+ * operation's own marker). A resubmission that replaced the owner or installed its own recovery marker
+ * mid-flight is never clobbered. Returns the number of rows changed (0 = vetoed). */
+export async function releaseReopenMarker(
+  data: Pick<DataLayer, "open">,
+  prKey: string,
+  owner: string | number | null | undefined,
+  expected: readonly string[],
+  next: string | null,
+): Promise<number> {
+  if (expected.length === 0) return 0;
+  const res = await data
+    .open()
+    .exec(
+      `UPDATE "pull_requests" SET "fresh_head_run_head" = ?, "updated_at" = ? WHERE "pr_key" = ? AND "process_key" IS ? AND "fresh_head_run_head" IN (${expected.map(() => "?").join(", ")})`,
+      [next, now(), prKey, owner ?? null, ...expected],
+    );
+  return res?.changed ?? 0;
+}
+
 /** Pure: true only when the marker records a CONFIRMED close (not merely the intent to close). */
 export function isReopenCloseConfirmed(value: string | null | undefined): boolean {
   return value?.startsWith(REOPEN_CLOSED_PREFIX) === true;
@@ -4426,18 +4448,19 @@ export async function maybeEnsureFreshHeadRun(
     if (st.state === "open") {
       // Confirmed close → the PR is back open, so the nudge ran: record its head. Intent only (the close
       // failed or crashed before landing) → CI was never triggered: clear the marker so it re-nudges.
-      await prs(data).update(prKey, { fresh_head_run_head: isReopenCloseConfirmed(lastAction) ? reopenHead : null, updated_at: now() });
+      // Owner- and marker-conditional (PR #1673 review): never clobber a replacement's marker.
+      await releaseReopenMarker(data, prKey, pr.process_key, [lastAction ?? ""], isReopenCloseConfirmed(lastAction) ? reopenHead : null);
       return false;
     }
     if (st.state !== "closed") return false;
     if (!isReopenCloseConfirmed(lastAction)) {
-      // Intent only: the app's close never provably landed, so this closed PR may be a person's close.
-      // Drop the marker and let the normal out-of-band/merge path treat it as closed (PR #1673 review).
-      await prs(data).update(prKey, { fresh_head_run_head: null, updated_at: now() });
+      // Intent only: a DISPROVEN close already released its marker, so a surviving intent marker on a closed
+      // PR is an UNKNOWN outcome (the close may have landed). Never reopen on its authority, and never drop
+      // it: the marker is the durable reconciliation state the merge path escalates on (PR #1673 review).
       return false;
     }
     const reopened = await reopen(repo, number).catch(() => false);
-    if (reopened) await prs(data).update(prKey, { fresh_head_run_head: reopenHead, updated_at: now() });
+    if (reopened) await releaseReopenMarker(data, prKey, pr.process_key, [lastAction ?? ""], reopenHead);
     console.log(`[poller] ${verdict} -> reopen of nwf-closed PR ${reopened ? "applied" : "FAILED (merge path escalates)"} -> ${prKey}`);
     return reopened;
   }
@@ -4568,6 +4591,17 @@ export async function maybeEnsureFreshHeadRun(
     applied = "reopen";
     result = await runReopen();
   }
+  if (result === "unconfirmed") {
+    // PR #1673 review: an ambiguous close whose outcome is unreadable MAY have landed. Keep the intent
+    // marker: the merge path escalates a closed PR carrying it rather than abandoning it as a human close.
+    console.warn(`[poller] ${verdict} -> fresh head run (reopen) close outcome unknown; reconciliation pending -> ${prKey}`);
+    return false;
+  }
+  if (result === false && applied === "reopen" && closingStarted && reopenHeadNow) {
+    // The close was DISPROVEN (refused, no-op, or provably not landed): drop this operation's intent
+    // marker (owner- and marker-conditional) so a later human close is not mistaken for ours.
+    await releaseReopenMarker(data, prKey, owner, [reopenPendingMarker(reopenHeadNow)], lastAction ?? null).catch(() => 0);
+  }
   if (result === "closed") {
     // PR #1673 review: "closed" means the close was CONFIRMED. If the confirmed-close write failed, the row
     // still holds only the intent marker, which recovery treats as a possible human close (and drops).
@@ -4590,7 +4624,11 @@ export async function maybeEnsureFreshHeadRun(
   }
   const ok = result === true;
   // A failed close+reopen keeps its reopen-pending marker (the close may have landed on a timeout).
-  if (st.headRefOid && (ok || (action === "toggle" && !closingStarted))) {
+  if (st.headRefOid && ok && applied === "reopen" && closingStarted && reopenHeadNow) {
+    // PR #1673 review: success cleanup is conditional on the captured owner AND this operation's marker —
+    // a resubmission that installed its own recovery marker mid-flight keeps it.
+    await releaseReopenMarker(data, prKey, owner, [reopenPendingMarker(reopenHeadNow), reopenClosedMarker(reopenHeadNow)], st.headRefOid);
+  } else if (st.headRefOid && (ok || (action === "toggle" && !closingStarted))) {
     // Success records the head; a refused toggle (nothing converted) clears the pending intent.
     await prs(data).update(prKey, { fresh_head_run_head: ok ? st.headRefOid : (lastAction ?? null), updated_at: now() });
   }

@@ -12,6 +12,7 @@ import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
 import type { PrState } from "./github.ts";
+import { execReopenMarkerSql } from "../test/reopenMarkerSql.ts";
 import { parseMergeProtocol } from "./mergeProtocol.ts";
 import { maybeEnsureFreshHeadRun, type PullRequest, runWaitingRemedies, togglePendingMarker } from "./service.ts";
 
@@ -25,7 +26,8 @@ function memData(seed: PullRequest): { data: DataLayer; row: () => PullRequest }
       if (r) Object.assign(r, patch);
     },
   };
-  const data = { table: () => table } as unknown as DataLayer;
+  const open = () => ({ exec: async (sql: string, params: unknown[]) => execReopenMarkerSql(rows, sql, params) ?? { changed: 0 } });
+  const data = { table: () => table, open } as unknown as DataLayer;
   return { data, row: () => rows[0] };
 }
 

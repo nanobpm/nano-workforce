@@ -17,6 +17,7 @@ import { memHeldQuery } from "../test/memHeldQuery.ts";
 import { memStatusCas } from "../test/memStatusCas.ts";
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { advanceIfTerminalOutOfBand, classifyWaveTarget, pollMerges, reopenClosedMarker, withDependencyLock } from "./service.ts";
+import { execReopenMarkerSql } from "../test/reopenMarkerSql.ts";
 
 // In-memory record gateway (get/find/insert/update/delete), matching app/promotionPoll.test.ts.
 function memData(): { data: DataLayer; stores: Record<string, any[]> } {
@@ -581,7 +582,9 @@ test("waiting_deps: a subscription closed by a deps timeout after the outer chec
 // wave gate must not abandon a closed PR a live owner is still waiting to reopen.
 function trackedData(row: Record<string, unknown> | undefined) {
   const tbl = { get: async () => row, update: async () => {} };
-  return { table: () => tbl } as any as DataLayer;
+  const rows = row ? [row as { pr_key: string }] : [];
+  const open = () => ({ exec: async (sql: string, params: unknown[]) => execReopenMarkerSql(rows, sql, params) ?? { changed: 0 } });
+  return { table: () => tbl, open } as any as DataLayer;
 }
 const nwfClosedRow = (marker: string | null, derived = "waiting_merge") => ({
   pr_key: "o/r#7",

@@ -90,6 +90,7 @@ import {
   MERGE_ADMIN,
   MERGE_METHOD,
   parseReopenPending,
+  releaseReopenMarker,
   withDependencyLock,
 } from "../../app/service.ts";
 import { PR_WAIT_MERGE_ANSWER_ELEMENT } from "../../app/userTasks.ts";
@@ -353,8 +354,26 @@ export function makeHandler(deps: {
     // Only a LIVE owner holding a CONFIRMED-close marker may reopen: an intent-only marker (the close
     // never provably landed) or a terminal/cancelled run never authorises reopening a closed PR.
     // `converged` is not excluded: the merge stage legitimately runs on a converged row.
-    const ownerLive = row != null && row.status !== "abandoned" && row.status !== "merged";
+    // PR #1673 review: an ordinary cancellation leaves the BASE status unchanged and derives `abandoned`
+    // only in the tracking VIEW, so liveness reads the view's `derived_status` (falling back to the base
+    // status only when the view row is absent).
+    const tracked = row == null ? undefined : (await app.data.table<{ pr_key: string; derived_status: string | null }>("pull_requests__tracking", "pr_key").find({ pr_key: prKey }))[0];
+    const liveStatus = tracked?.derived_status ?? row?.status ?? null;
+    const ownerLive = row != null && liveStatus !== "abandoned" && liveStatus !== "merged";
     const nwfClosedHead = ownerLive && isReopenCloseConfirmed(row?.fresh_head_run_head) ? parseReopenPending(row?.fresh_head_run_head ?? null) : null;
+    if (nwfClosedHead === null && ownerLive && parseReopenPending(row?.fresh_head_run_head ?? null) !== null) {
+      // An intent-only marker survives only an UNKNOWN close outcome (a disproven close releases it): the
+      // close may have been nwf's own, so neither reopen (no proof) nor abandon (it may be finished work).
+      const again = classifyPrLiveness(await readPrState(repo, prNumber).catch(() => null));
+      if (again !== "closed") return { mergeStatus: "retry", mergeCooldown: true };
+      return {
+        mergeStatus: "blocked",
+        status: "blocked",
+        question:
+          "nwf started closing this PR (close+reopen to trigger a fresh CI run on its head) but could not confirm whether its close landed, and the PR is now closed. " +
+          "If nwf closed it, reopen it on GitHub and reply to retry; if a person closed it intentionally, cancel this run.",
+      };
+    }
     if (nwfClosedHead === null) {
       // The poller may have reopened the PR (and replaced its marker) between `pre` and this read:
       // re-check liveness before abandoning, and retry if it is no longer closed.
@@ -362,8 +381,12 @@ export function makeHandler(deps: {
       if (again !== "closed") return { mergeStatus: "retry", mergeCooldown: true };
     }
     if (nwfClosedHead !== null) {
+      // Capture the owner + marker this operation acts on BEFORE the awaited reopen.
+      const actedOwner = row?.process_key ?? null;
+      const actedMarker = row?.fresh_head_run_head ?? "";
       if (await reopen(repo, prNumber).catch(() => false)) {
-        await app.data.table("pull_requests", "pr_key").update(prKey, { fresh_head_run_head: nwfClosedHead, updated_at: now }).catch(() => undefined);
+        // Owner- and marker-conditional (PR #1673 review): a resubmission's marker is never clobbered.
+        await releaseReopenMarker(app.data, prKey, actedOwner, [actedMarker], nwfClosedHead).catch(() => 0);
         app.log.info("merge: reopened a PR nwf closed for a fresh head run", { prKey });
         return { mergeStatus: "retry", mergeCooldown: true };
       }
