@@ -1,3 +1,9 @@
+## [0.310.0](https://github.com/nanobpm/nano-workforce/compare/v0.309.0...v0.310.0) (2026-12-20)
+
+### Features
+
+* **graph:** expose graph plan and intent staging via OpenAPI and CLI ([#1697](https://github.com/nanobpm/nano-workforce/issues/1697)) ([f6878bd](https://github.com/nanobpm/nano-workforce/commit/f6878bd248e9eda4c6394e678a733dc5fab9e6e2)), closes [#1576](https://github.com/nanobpm/nano-workforce/issues/1576)
+
 ## [0.309.0](https://github.com/nanobpm/nano-workforce/compare/v0.308.0...v0.309.0) (2026-12-20)
 
 ### Features
