@@ -9,9 +9,9 @@ import { registerCanonicalProjections } from "@nanobpm/urban";
 import { memDataFor } from "../test/worldDb.ts";
 import { baseStatusFieldFor, engineBackedBindings, trackingTargetFor } from "./instanceTracking.ts";
 import { pullRequestTrackingReadModel } from "./prTrackingReadModel.ts";
-import { startFeature } from "./feature.ts";
+import { FeatureStartRefusedError, startFeature } from "./feature.ts";
 import { submitPr } from "./service.ts";
-import { coalesceLockRows, implicitHolders, releaseRepoLocksForProcess } from "./repoLockStore.ts";
+import { configureRepoLockWaitWarning, coalesceLockRows, implicitHolders, type RepoLockWaitWarning, releaseRepoLocksForProcess } from "./repoLockStore.ts";
 import {
   isLockFenced,
   isRepoLockFenced,
@@ -1053,4 +1053,76 @@ test("startMerge: a reconcile pass between the rebind and the owner update sees 
     { run_key: "o/r#82", state: "held" },
     { run_key: "o/r#9", state: "queued" },
   ]);
+});
+
+// ── Issue #1666: refusals don't queue behind the per-repo lock; slow lock waits are logged ──────────
+function holdRepoLock(repo: string, label: string): { release: () => void; held: Promise<void> } {
+  let release = () => {};
+  const gate = new Promise<void>((r) => {
+    release = r;
+  });
+  const held = withRepoLock(repo, () => gate, label);
+  return { release, held };
+}
+
+test("a refused start returns while the repo lock is held by a long-running holder (lock-free pre-check)", async () => {
+  const { data, db } = fresh();
+  seedRun(db, "o/r#4", "converging");
+  seedPr(db, "o/r#88", "waiting_merge", "p9");
+  db.prepare(`UPDATE feature_runs SET process_key='9301', pr_key='o/r#88' WHERE feature_key='o/r#4'`).run();
+  const holder = holdRepoLock("o/r", "fake-long-holder");
+  try {
+    const timeout = new Promise<"timeout">((r) => setTimeout(() => r("timeout"), 2_000).unref());
+    const outcome = await Promise.race([
+      startFeature(data, restartEngine("9302"), RESTART_ISSUE, "main", false, false).then(
+        () => "started",
+        (e: unknown) => e,
+      ),
+      timeout,
+    ]);
+    assert.ok(outcome instanceof FeatureStartRefusedError, `expected a refusal, got ${String(outcome)}`);
+    assert.match(outcome.message, /still in flight/);
+  } finally {
+    holder.release();
+    await holder.held;
+  }
+});
+
+test("the under-lock re-check still refuses when a concurrent change wins the race after the pre-check", async () => {
+  const { data, db } = fresh();
+  seedRun(db, "o/r#4", "converging");
+  // The PR run is settled at pre-check time, so the start passes the lock-free pre-check and queues.
+  seedPr(db, "o/r#88", "abandoned", "p9");
+  db.prepare(`UPDATE feature_runs SET status='failed', process_key='9401', pr_key='o/r#88' WHERE feature_key='o/r#4'`).run();
+  const holder = holdRepoLock("o/r", "fake-racing-holder");
+  const pending = withHermeticGithub(() => startFeature(data, restartEngine("9402"), RESTART_ISSUE, "main", false, false).then(() => {}));
+  await new Promise((r) => setTimeout(r, 20));
+  // A concurrent re-enrollment wins the race while the start waits for the lock.
+  db.prepare(`UPDATE pull_requests SET status='waiting_merge' WHERE pr_key='o/r#88'`).run();
+  holder.release();
+  await holder.held;
+  await assert.rejects(pending, (e: unknown) => e instanceof FeatureStartRefusedError && /still in flight/.test(e.message));
+});
+
+test("a slow per-repo lock wait is reported with repo, caller, wait and holder", async () => {
+  const warnings: RepoLockWaitWarning[] = [];
+  configureRepoLockWaitWarning({ thresholdMs: 20, sink: (w) => warnings.push(w) });
+  try {
+    const holder = holdRepoLock("O/Slow", "holder-label");
+    const waiter = withRepoLock("o/slow", async () => "ok", "waiter-label");
+    await new Promise((r) => setTimeout(r, 60));
+    holder.release();
+    assert.equal(await waiter, "ok");
+    await holder.held;
+    assert.equal(warnings.length, 1);
+    assert.equal(warnings[0]?.repo, "o/slow");
+    assert.equal(warnings[0]?.label, "waiter-label");
+    assert.equal(warnings[0]?.holder, "holder-label");
+    assert.ok((warnings[0]?.waitMs ?? 0) >= 20);
+    // A fast acquisition is not reported.
+    await withRepoLock("o/slow", async () => {}, "fast");
+    assert.equal(warnings.length, 1);
+  } finally {
+    configureRepoLockWaitWarning();
+  }
 });

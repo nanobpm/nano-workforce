@@ -21,7 +21,7 @@ import {
   ALREADY_RUNNING_WARNING,
   customInstructionsWarnings,
 } from "../app/effectiveSettings.ts";
-import { startFeature } from "../app/feature.ts";
+import { FeatureStartRefusedError, type StartFeatureResult, startFeature } from "../app/feature.ts";
 import { ContradictoryFeatureFlagsError, type FeatureFlags, resolveFeatureFlags } from "../app/featureFlags.ts";
 import { blockedOnWithIssueDependencies, type FeatureReadiness, InvalidProbeTimeoutError, parseFeatureReadiness } from "../app/featureReadiness.ts";
 import { clearFollowUpPolicy, parseFollowUpPolicy, setFollowUpPolicy } from "../app/followUps.ts";
@@ -286,7 +286,11 @@ export default defineOperation("startFeature", async ({ body }, app) => {
   // omitted-field request's post-admission clear must not erase another request's explicit opt-out.
   // ONE policy resolver for every entry point (issue #1139): crash-safe init, cleared for a new run,
   // kept for an adopted live run.
-  const result = await withKeyLock(autoAcceptPolicyLockKey(parsed.planKey), async () => {
+  // A refused start (its PR run still in flight / being handed off) created nothing: 409 Conflict, not a
+  // 500 server failure (issue #1666).
+  let result: StartFeatureResult;
+  try {
+  result = await withKeyLock(autoAcceptPolicyLockKey(parsed.planKey), async () => {
   const { result: r } = await admitWithAutoAcceptPolicyHeld(
     app.data,
     parsed.planKey,
@@ -314,6 +318,13 @@ export default defineOperation("startFeature", async ({ body }, app) => {
   if (followUps === undefined && r.outcome === "started") await clearFollowUpPolicy(app.data, parsed.planKey);
   return r;
   });
+  } catch (err) {
+    if (err instanceof FeatureStartRefusedError) {
+      app.log.warn("start-feature refused", { featureKey: parsed.planKey, message: err.message });
+      return { status: 409, body: { error: err.message } };
+    }
+    throw err;
+  }
   app.log.info("feature run intake", {
     featureKey: parsed.planKey,
     requestedBaseBranch: normalizedBase,
