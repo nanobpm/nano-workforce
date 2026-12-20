@@ -4385,10 +4385,13 @@ export async function maybeEnsureFreshHeadRun(
       // happened AND the timeline must hold exactly one more transition than before it. An intent-only
       // marker (interrupted before/around the convert — a person may have made this draft), a later
       // human convert, or an unreadable count → the hold-aware path, never override it.
+      // HEAD CHANGE (issue #1594): the transition count does not depend on the head, so a CONFIRMED convert
+      // for an older head still proves ownership when the count is exactly before+1 (a push landed between
+      // our convert and mark-ready). Restore it and record the OLD head: the caller re-polls and the next
+      // pass re-evaluates the fresh-head-run step for the new head (its head ≠ the recorded one).
       const ownConvert =
         pending.converted &&
         pending.before !== null &&
-        pendingHead === st.headRefOid &&
         (await readTransitionCount(repo, number).catch(() => null)) === pending.before + 1;
       if (ownConvert) {
         const restored = (await ensure(repo, number, "ready").catch(() => false)) === true;
