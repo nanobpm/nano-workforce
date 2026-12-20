@@ -30,3 +30,32 @@ test("caseInsensitiveOwnerReaders resolves plan/run keys to their stored case va
   await r.run("owner/repo#7");
   assert.deepEqual(seen, ["plan:owner/repo#7", "run:Owner/Repo#7"]);
 });
+
+// Issue #1511 review: an ended exact-case incarnation must not hide a live other-case one.
+test("caseInsensitiveOwnerReaders prefers a live variant over an ended exact match", async () => {
+  const stored: Record<string, string[]> = { plans: ["owner/repo#7", "Owner/Repo#7"], feature_runs: ["owner/repo#7", "Owner/Repo#7"] };
+  const db = {
+    all: (sql: string, params: unknown[]) => {
+      const table = sql.includes("FROM plans") ? "plans" : "feature_runs";
+      const col = table === "plans" ? "plan_key" : "feature_key";
+      const k = String(params[0]);
+      return stored[table]
+        .filter((v) => v.toLowerCase() === k.toLowerCase())
+        .sort((a, b) => Number(b === k) - Number(a === k))
+        .map((v) => ({ [col]: v }));
+    },
+  };
+  const data = { source: () => ({ db }) } as unknown as DataLayer;
+  const live = (k: string): boolean => k === "Owner/Repo#7";
+  const base: DeliveryOwnerReaders = {
+    plan: async (k) => ({ derived_status: live(k) ? "running" : "completed", process_key: "1" }),
+    run: async (k) => ({ derived_status: live(k) ? "running" : "completed", process_key: "1" }),
+    pr: async () => undefined,
+    planActive: ["running"],
+    runActive: ["running"],
+    prActive: [],
+  };
+  const r = caseInsensitiveOwnerReaders(data, base);
+  assert.equal((await r.plan("owner/repo#7"))?.derived_status, "running");
+  assert.equal((await r.run("owner/repo#7"))?.derived_status, "running");
+});

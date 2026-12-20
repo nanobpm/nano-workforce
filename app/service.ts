@@ -8119,15 +8119,44 @@ export async function writeFeatureDeliveryGuarded(
 }
 
 /** Wrap {@link deliveryOwnerReaders} so the plan/run lookups match their stored key case-insensitively
- *  (GitHub owner/repo names are case-insensitive, issue #1511): the probe handle is resolved to the
- *  stored `plan_key`/`feature_key` variant first, falling back to the handle as given. */
+ *  (GitHub owner/repo names are case-insensitive, issue #1511). `plans`/`feature_runs` keys are
+ *  BINARY, so several case variants can coexist (an ended `Owner/Repo#7` beside a live
+ *  `owner/repo#7`): EVERY variant is read and the most-live one wins, so an ended incarnation can
+ *  never hide a live owner. With no stored variant the handle is read as given. */
 export function caseInsensitiveOwnerReaders(data: DataLayer, base: DeliveryOwnerReaders): DeliveryOwnerReaders {
   const db = data.source().db;
-  const stored = (table: "plans" | "feature_runs", col: "plan_key" | "feature_key", k: string): string => {
-    const rows = db.all<Record<string, string>>(`SELECT ${col} FROM ${table} WHERE ${col} = ? COLLATE NOCASE ORDER BY ${col} = ? DESC LIMIT 1`, [k, k]);
-    return rows[0]?.[col] ?? k;
+  const variants = (table: "plans" | "feature_runs", col: "plan_key" | "feature_key", k: string): string[] => {
+    const rows = db.all<Record<string, string>>(`SELECT ${col} FROM ${table} WHERE ${col} = ? COLLATE NOCASE ORDER BY ${col} = ? DESC`, [k, k]);
+    const keys = rows.map((r) => r[col]).filter((v): v is string => typeof v === "string");
+    return keys.length > 0 ? keys : [k];
   };
-  return { ...base, plan: (k) => base.plan(stored("plans", "plan_key", k)), run: (k) => base.run(stored("feature_runs", "feature_key", k)) };
+  const keyed = (row: { process_key?: string | null }): boolean => typeof row.process_key === "string" && row.process_key !== "";
+  /** Read every variant; return the highest-ranked row (ties keep the exact-match-first order). */
+  const best = async <T>(keys: string[], read: (k: string) => Promise<T | null | undefined>, rank: (row: T) => number): Promise<T | null | undefined> => {
+    let pick: T | null | undefined;
+    let pickRank = -1;
+    for (const k of keys) {
+      const row = await read(k);
+      if (!row) continue;
+      const r = rank(row);
+      if (r > pickRank) {
+        pick = row;
+        pickRank = r;
+      }
+    }
+    return pick;
+  };
+  return {
+    ...base,
+    plan: (k) =>
+      best(variants("plans", "plan_key", k), base.plan, (p) =>
+        p.delivery === "converging" || (base.planActive.includes(p.derived_status) && keyed(p)) ? 1 : 0,
+      ),
+    run: (k) =>
+      best(variants("feature_runs", "feature_key", k), base.run, (r) =>
+        base.runActive.includes(r.derived_status) && keyed(r) ? 2 : r.derived_status === "converging" ? 1 : 0,
+      ),
+  };
 }
 
 /** The ONE set of tracking-view readers {@link isLiveDeliveryOwner} consults (issues #1254, #1511). */
