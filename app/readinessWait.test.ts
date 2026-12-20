@@ -897,3 +897,25 @@ test("#1593 review: a new-head release demotion keeps the parking job's replay f
   const r = db.prepare(`SELECT phase, job_key AS k, result, process_key AS o FROM closer_look_rounds`).get() as Row;
   assertEquals([r.phase, r.k, r.result, r.o], ["escalated", "400", '{"a":1}', "run"]);
 });
+
+test("#1593 review: the pending escalation record commits ATOMICALLY with the generation advance (rollback drops both; rejection writes nothing)", async () => {
+  const { writeCloserLookIn } = await import("./closerLook.ts");
+  const { db, data, record } = sqliteData();
+  db.prepare(`INSERT INTO pull_requests VALUES (?, 'waiting_review', 'run', '100', NULL, NULL)`).run(PR_KEY);
+  const esc = { phase: "escalated" as const, head: "abc", jobKey: "200", result: "{}" };
+  // A failure inside the finalisation tx rolls back the generation too — never advanced-without-record.
+  await assertRejects(() =>
+    advanceGeneration(data, PR_KEY, "run", "200", false, async (q) => {
+      await writeCloserLookIn(q, PR_KEY, esc);
+      throw new Error("boom");
+    }),
+  );
+  assertEquals((db.prepare(`SELECT last_progress_job_key AS k FROM pull_requests`).get() as Row).k, "100");
+  assertEquals(record(), undefined);
+  // Owner-fenced / generation-rejected finalisation writes no record.
+  assertEquals(await advanceGeneration(data, PR_KEY, "other", "200", false, (q) => writeCloserLookIn(q, PR_KEY, esc)), false);
+  assertEquals(record(), undefined);
+  // A successful finalisation commits both together.
+  assertEquals(await advanceGeneration(data, PR_KEY, "run", "200", false, (q) => writeCloserLookIn(q, PR_KEY, esc)), true);
+  assertEquals(record(), { phase: "escalated", job_key: "200" });
+});

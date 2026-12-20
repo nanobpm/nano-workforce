@@ -297,7 +297,7 @@ export function makeHandler(deps: {
   /** Advance the shared generation to this job after a pass that EXITED an assessment wait completes
    * WITHOUT re-parking (#1593 review), so a concurrent duplicate delivery can't park afterwards. Called
    * once the outcome is known — never at the entry exit, which a same-head re-park follows. Omitted ⇒ no-op. */
-  advanceGeneration?: (app: Parameters<AppJobHandler<In, Out>>[1], prKey: string, processInstanceKey: string | null, jobKey: string, clearCloserLook?: boolean) => Promise<boolean>;
+  advanceGeneration?: (app: Parameters<AppJobHandler<In, Out>>[1], prKey: string, processInstanceKey: string | null, jobKey: string, clearCloserLook?: boolean, record?: CloserLookState) => Promise<boolean>;
   /** The closer-look ASSESSOR agent (issue #1398): when on for the repo, an unaccepted, not-yet-assessed
    * thread-less closer-look head routes to the `senior:closer-look-assess` agent instead of a human.
    * Omitted ⇒ off (unit fixtures); the bound handler reads the repo's merge-protocol switch. */
@@ -323,7 +323,7 @@ export function makeHandler(deps: {
   // Set by `inner` when a clean pass deferred its closer-look clear to the finalisation tx (#1593 review).
   const deferredClear = new WeakSet<object>();
   // Set by `inner` when an escalation record must wait for a successful generation finalisation (#1593 review).
-  const pendingRecord = new WeakMap<object, { key: string; write: () => void }>();
+  const pendingRecord = new WeakMap<object, CloserLookState>();
   /** Thrown when a same-head park was fenced out by an already-completed generation (#1593 review). */
   const PARK_FENCED_OUT = "the assessment wait was fenced out by an already-completed delivery of this gate job, so no wait was armed — re-check the PR and reply to resume the loop.";
   const inner: AppJobHandler<In, Out> = async (job, app) => {
@@ -645,7 +645,7 @@ export function makeHandler(deps: {
               // With a generation fence, commit the escalation record only once finalisation succeeds
               // (#1593 review): writing it first could overwrite a concurrent sibling's committed park,
               // which the rejected-finalisation replay below must still find.
-              if (deps.advanceGeneration && job.jobKey && exited.get(job) === closerKey) pendingRecord.set(job, { key: closerKey, write: () => store.write(closerKey, record) });
+              if (deps.advanceGeneration && job.jobKey && exited.get(job) === closerKey) pendingRecord.set(job, record);
               else store.write(closerKey, record);
             }
             return out;
@@ -794,13 +794,12 @@ export function makeHandler(deps: {
     const exitKey = exited.get(job);
     if (exitKey !== undefined && deps.advanceGeneration && job.jobKey && !(out && Reflect.get(out, "assessmentPending") === true)) {
       const pik = job.processInstanceKey == null ? null : String(job.processInstanceKey);
-      const advanced = await deps.advanceGeneration(app, exitKey, pik, String(job.jobKey), deferredClear.has(job));
+      // The pending escalation record commits INSIDE the fenced finalisation transaction (#1593 review).
+      const advanced = await deps.advanceGeneration(app, exitKey, pik, String(job.jobKey), deferredClear.has(job), pendingRecord.get(job));
       // Rejected finalisation (#1593 review): a duplicate delivery of THIS job may already have parked
       // its assessment wait (its record carries this job key). Returning our conflicting non-park
       // result would complete the job off the wait while the row stays armed, so replay the committed
       // park instead — every delivery of one job then completes with the same outcome.
-      const pending = pendingRecord.get(job);
-      if (advanced !== false && pending && (await (deps.ownsRun ? deps.ownsRun(app, pending.key, pik).catch(() => false) : true))) pending.write();
       if (advanced === false && deps.closerLook) {
         const store = deps.closerLook(app);
         const state = await serialSection(async () => store.read(exitKey));
@@ -1087,7 +1086,8 @@ const handler = makeHandler({
     const held = await endAssessmentWaitRow(app.data, prKey, processInstanceKey, waitKey, stamp, record ? (q) => demoteAssessmentWaitIn(q, prKey, record.parkedJobKey, record.state) : undefined);
     return held && record ? "recorded" : held;
   },
-  advanceGeneration: (app, prKey, processInstanceKey, jobKey, clearCloserLook) => advanceGeneration(app.data, prKey, processInstanceKey, jobKey, clearCloserLook),
+  advanceGeneration: (app, prKey, processInstanceKey, jobKey, clearCloserLook, record) =>
+    advanceGeneration(app.data, prKey, processInstanceKey, jobKey, clearCloserLook, record ? (q) => writeCloserLookIn(q, prKey, record) : undefined),
   readThreads: defaultReadThreads,
   resolveThread: (id, repo, number) => resolveReviewThread(repo, number, id, process.env.GITHUB_TOKEN ?? ""),
   readThread: (id) => fetchReviewThreadById(id, process.env.GITHUB_TOKEN ?? ""),

@@ -213,7 +213,14 @@ export async function endAssessmentWaitRow(
  * delivery of the same job that later tries to park then meets its own stamp with no park in force, so
  * the {@link STAMP_FENCE_SQL} replay arm fences it out. Run AFTER the outcome is known — never at the
  * entry exit, where the same handler may still legitimately re-park. Returns whether it stamped. */
-export async function advanceGeneration(data: DataLayer, prKey: string, owner: string | null, jobKey: string, clearCloserLook = false): Promise<boolean> {
+export async function advanceGeneration(
+  data: DataLayer,
+  prKey: string,
+  owner: string | null,
+  jobKey: string,
+  clearCloserLook = false,
+  also?: (q: TxExec) => Promise<void>,
+): Promise<boolean> {
   return serialTx(data.open(), async (q) => {
     const res = await q.exec(
       `UPDATE "pull_requests" SET "last_progress_job_key" = ?, "updated_at" = ?
@@ -225,6 +232,10 @@ export async function advanceGeneration(data: DataLayer, prKey: string, owner: s
     // A clean pass's closer-look clear commits WITH the successful finalisation (#1593 review): a
     // rejected one leaves a sibling delivery's committed park record intact for replay.
     if (res.changed > 0 && clearCloserLook) await q.exec("DELETE FROM closer_look_rounds WHERE pr_key = ?", [prKey]);
+    // A pending escalation record commits in the SAME owner/generation-fenced transaction (#1593
+    // review): an autocommitted write after this tx could join — and roll back with — another
+    // handler's serialTx, leaving the generation advanced but the record lost.
+    if (res.changed > 0 && also) await also(q);
     return res.changed > 0;
   });
 }
