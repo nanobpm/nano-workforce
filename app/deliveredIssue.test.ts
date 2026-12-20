@@ -27,6 +27,7 @@ import {
   issueOpenAfterDeliveryQuestion,
   type MergedRunRow,
   pollDeliveredIssueSettle,
+  gateTargetSettlePending,
   readinessTargetNote,
   SETTLE_SCOPE_REPOS_VAR,
   settleScopeRepos,
@@ -163,6 +164,12 @@ test("escalation question names the issue and the PRs", () => {
     "Issue o/r#7 is still open after its run delivered PRs https://github.com/o/r/pull/9, https://github.com/o/r/pull/10; close it or name the remaining scope.",
   );
   assert.deepEqual(splitDeliveredPrs("a\n\n b \n"), ["a", "b"]);
+});
+
+test("#1527 review: a pending post-merge settle counts as a live owner of the gate target (case-insensitive)", () => {
+  assert.equal(gateTargetSettlePending("O/R#7", ["o/r#7"]), true);
+  assert.equal(gateTargetSettlePending("o/r#7", ["o/r#8"]), false);
+  assert.equal(gateTargetSettlePending("o/r#7", []), false);
 });
 
 test("gate wording: a target with no live run is unsatisfiable until someone acts", () => {
@@ -367,7 +374,7 @@ test("store: merged incarnations are listed once, claimed once, installed, relea
   assert.equal(await settleRunStillOwns(data, "o/r#1", "p1"), true, "a legacy caller without an instance key keeps the run fence only");
   // Review (#1527): a case-variant sibling run of the same issue that is live (or of unknown liveness) owns
   // the remaining scope, so the stale incarnation's delayed classifier must not settle; dead siblings don't block.
-  for (const [status, owns] of [["running", false], ["waiting_review", false], ["mystery", false], ["failed", true], ["cancelled", true], ["abandoned", true], ["merged", true], ["blocked", true], ["skipped", true]] as const) {
+  for (const [status, owns] of [["running", false], ["waiting_review", false], ["mystery", false], ["failed", true], ["cancelled", true], ["abandoned", true], ["merged", true], ["converged", true], ["blocked", true], ["skipped", true]] as const) {
     db.prepare(`INSERT INTO feature_runs (feature_key, repo, issue_number, issue_url, base_branch, status, process_key, created_at, updated_at) VALUES ('O/R#1', 'O/R', 1, 'u', 'main', ?, 'p9', 't', 't')`).run(status);
     assert.equal(await settleRunStillOwns(data, "o/r#1", "p1"), owns, `sibling ${status}`);
     db.prepare(`DELETE FROM feature_runs WHERE feature_key = 'O/R#1'`).run();

@@ -231,6 +231,16 @@ export function readinessTargetNote(t: GateTargetState): string | null {
   return `Target ${t.handle} has no live run of its own, so unless a run on one of its sub-issues closes it this gate is unsatisfiable until someone acts: close ${t.handle}, start a run for it, or abandon this gate.`;
 }
 
+/** Is the gate target `handle` still being settled automatically? A merged run's `issue-delivery-settle`
+ *  instance (its classifier may still close the issue) counts as a live owner for the gate-target note,
+ *  so a gate is not called unsatisfiable before that instance has decided (#1527 review). Case-insensitive:
+ *  GitHub owner/repo names are. `pendingSettleFeatureKeys` = the feature keys of {@link issueSettleSubjects}. */
+export function gateTargetSettlePending(handle: string, pendingSettleFeatureKeys: Iterable<string>): boolean {
+  const id = handle.toLowerCase();
+  for (const k of pendingSettleFeatureKeys) if (k.toLowerCase() === id) return true;
+  return false;
+}
+
 /** Compose the readiness question with the per-target notes (the base text is kept first). */
 export function withReadinessTargetNotes(base: string, notes: readonly (string | null)[]): string {
   const extra = notes.filter((n): n is string => typeof n === "string" && n !== "");
@@ -445,8 +455,9 @@ export async function markIssueSettleDone(data: DataLayer, settleInstanceKey: st
   await data.open().exec(`UPDATE feature_issue_settles SET settled_at = ? WHERE settle_key = ? AND settled_at IS NULL`, [now, settleInstanceKey]);
 }
 
-/** Sibling run statuses that can no longer act on an issue's scope (a merged sibling settles itself). */
-const SETTLE_DEAD_SIBLING_STATUSES = ["merged", "failed", "cancelled", "abandoned", "completed", "closed", "blocked", "skipped"] as const;
+/** Sibling run statuses that can no longer act on an issue's scope (a merged sibling settles itself; a `converged`
+ *  sibling finished in review-only mode and will not merge). `opened`/`converging` stay live: their PR still is. */
+const SETTLE_DEAD_SIBLING_STATUSES = ["merged", "converged", "failed", "cancelled", "abandoned", "completed", "closed", "blocked", "skipped"] as const;
 
 /** Plan statuses that can no longer act on an issue (mirrors `PLAN_TERMINAL_STATUSES`, app/plan.ts). */
 const SETTLE_DEAD_PLAN_STATUSES = ["done", "failed", "abandoned"] as const;
