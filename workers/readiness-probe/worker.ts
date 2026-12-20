@@ -120,7 +120,7 @@ export async function probeSingleShot(deps: {
   lastAttempt?: boolean;
   /** An acknowledged gate's periodic verify-at-bound run (feature.bpmn `preflight-probe-last-attempt`):
    * still a boundary attempt (fallback runs), but nothing escalates, so a not-ready result logs at info. */
-  verifyAtBound?: boolean;
+  verifyAtBound?: boolean | (() => Promise<boolean>);
   fallback?: () => Promise<ProbeResult | null>;
   log?: (msg: string) => void;
   warn?: (msg: string) => void;
@@ -160,9 +160,12 @@ export async function probeSingleShot(deps: {
   // logs — not just a contextless "escalated". `observed` is diagnostic-only and secret-free.
   const failingDetail = settled ? `${res.detail} (fallback: ${settled.detail})` : res.detail;
   const observed = settled?.observed ?? res.observed;
-  const report = deps.verifyAtBound === true ? deps.log : deps.warn;
+  // Resolved only HERE, at the boundary (issue #1754): the caller may need a fresh upstream read to
+  // know whether this boundary re-escalates, and that read is paid only on a not-ready last attempt.
+  const verifyAtBound = typeof deps.verifyAtBound === "function" ? await deps.verifyAtBound() : deps.verifyAtBound === true;
+  const report = verifyAtBound ? deps.log : deps.warn;
   report?.(
-    deps.verifyAtBound === true
+    verifyAtBound
       ? `readiness gate verify-at-bound ${label}: still not ready (acknowledged, not escalating) — ${failingDetail}` +
           (observed ? `; observed: ${observed}` : "")
       : `readiness gate escalating ${label}: not ready at boundary — ${failingDetail}` +
@@ -307,12 +310,20 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   const probe = parseProbe(job.variables.probe);
   const { gateKey } = readGateVars(job.variables);
   const exec = withLineage(resolveProbeExec(), app.data);
+  // ONE memoised upstream read per activation (issue #1754): the boundary log level and the emitted
+  // `upstreamState` derive from the same FRESH observation, never the acknowledged snapshot alone.
+  let upstreamRead: Promise<UpstreamState> | null = null;
+  const readUpstream = (): Promise<UpstreamState> => {
+    upstreamRead ??= capabilityUpstreamState(probe, exec, process.env);
+    return upstreamRead;
+  };
   const result = await probeSingleShot({
     probe,
     exec,
     env: process.env,
     lastAttempt: job.variables.lastAttempt === true,
-    verifyAtBound: acknowledgedVerify(job.variables),
+    verifyAtBound: async () =>
+      acknowledgedVerify(job.variables, watchesUpstream(false, job.variables) ? await readUpstream() : ""),
     fallback: makeCapabilityFallback(probe, exec, process.env),
     publish: async (detail, bind) => {
       await app.engine.publishMessage({
@@ -325,7 +336,7 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
     warn: (msg) => app.log.warn(msg),
   });
   const upstreamState = watchesUpstream(result.ready, job.variables)
-    ? await capabilityUpstreamState(probe, exec, process.env)
+    ? await readUpstream()
     : "";
   return probeResultVars({ ...result, upstreamState });
 };
@@ -340,8 +351,15 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
  * the same task also runs at the initial, unacknowledged timeout, where a real escalation follows.
  * Fail closed — a stray marker without `readinessResolution = "acknowledge"` still WARNs.
  */
-export function acknowledgedVerify(vars: { verifyAtBound?: unknown; readinessResolution?: unknown }): boolean {
-  return vars.verifyAtBound === true && vars.readinessResolution === "acknowledge";
+export function acknowledgedVerify(
+  vars: { verifyAtBound?: unknown; readinessResolution?: unknown; upstreamClosedAtAck?: unknown },
+  freshUpstreamState: UpstreamState = "",
+): boolean {
+  if (vars.verifyAtBound !== true || vars.readinessResolution !== "acknowledge") return false;
+  // Issue #1754: the marker was computed from the acknowledged snapshot. A FRESH read showing the
+  // upstream closed when it was open at the ack is exactly the feature.bpmn re-escalation condition
+  // (`upstreamClosed = true and upstreamClosedAtAck = false`), so this boundary escalates → WARN.
+  return !(freshUpstreamState === "closed" && vars.upstreamClosedAtAck === false);
 }
 
 export function watchesUpstream(ready: boolean, vars: { readinessResolution?: unknown; lastAttempt?: unknown }): boolean {
