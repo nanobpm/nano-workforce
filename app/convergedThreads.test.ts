@@ -177,3 +177,21 @@ test("parseReviewThreadNode parses a node(id:) payload and rejects a missing nod
   assert.equal(parseReviewThreadNode({ data: { node: null } }), null);
   assert.equal(parseReviewThreadNode({ data: { node: { id: "X" } } }), null);
 });
+
+test("resolveConvergedThreads reconciles when a re-read changed the snapshot even with no mutation", async () => {
+  const snap = [t("A", ["f", AGENT])];
+  const resolvedA = { ...t("A", ["f", AGENT]), isResolved: true };
+  const withB = [resolvedA, t("B", ["new finding"])];
+  const out = await resolveConvergedThreads(snap, async () => true, { rereadThread: async () => resolvedA, rereadAll: async () => withB });
+  assert.deepEqual(
+    out.threads.filter((x) => !x.isResolved).map((x) => x.id),
+    ["B"],
+    "B (appeared while A was resolved elsewhere) is seen by the gate",
+  );
+  const out2 = await resolveConvergedThreads(snap, async () => true, { rereadThread: async () => resolvedA, rereadAll: async () => null });
+  assert.deepEqual(
+    out2.threads.filter((x) => !x.isResolved).map((x) => x.id),
+    ["A"],
+    "verification unavailable: the original blocking state is retained",
+  );
+});

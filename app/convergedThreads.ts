@@ -70,11 +70,16 @@ export async function resolveConvergedThreads(
 ): Promise<{ threads: ReviewThread[]; resolved: number }> {
   const done = new Set<string>();
   let current = threads;
+  // Any per-thread re-read that replaced the snapshot means the PR moved under us (e.g. a thread was
+  // resolved elsewhere while a new one appeared), so the full reconciliation must run even with no
+  // mutation of our own.
+  let snapshotChanged = false;
   for (const id of convergedThreadIds(threads)) {
     if (guards.rereadThread) {
       const now = await guards.rereadThread(id);
       if (now === null) break;
       const before = threads.find((t) => t.id === id);
+      if (!before || JSON.stringify(before) !== JSON.stringify(now)) snapshotChanged = true;
       current = current.map((t) => (t.id === id ? now : t));
       if (!before || now.id !== id || !hasRecordedDisposition(now) || now.bodies.length !== before.bodies.length) continue;
     }
@@ -82,11 +87,11 @@ export async function resolveConvergedThreads(
     if (guards.guard && !(await guards.guard().catch(() => false))) break;
     if ((await resolve(id).catch(() => false)) === true) done.add(id);
   }
-  if (guards.rereadAll && done.size > 0) {
-    // Final verification read. Unavailable → fail closed: report the last observed state WITHOUT the
-    // unverified resolutions.
+  if (guards.rereadAll && (done.size > 0 || snapshotChanged)) {
+    // Final verification read. Unavailable → fail closed: retain the ORIGINAL blocking state (a
+    // partially re-read snapshot may hide threads that appeared since), without unverified resolutions.
     const final = await guards.rereadAll();
-    if (final === null) return { threads: current, resolved: 0 };
+    if (final === null) return { threads, resolved: 0 };
     return { threads: final, resolved: done.size };
   }
   return {
