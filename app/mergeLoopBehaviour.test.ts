@@ -30,6 +30,7 @@
 import { after, test } from "node:test";
 import type { PrState } from "./github.ts";
 import { makeHandler as makeStallProbe } from "../workers/merge-stall-probe/worker.ts";
+import { makeHandler as makeRebaseFailure } from "../workers/rebase-failure/worker.ts";
 import { assert, assertEquals, assertStringIncludes } from "#test-assert";
 import { readFileSync } from "node:fs";
 import { inboxContext, prefilledKeys } from "../test/inboxContext.ts";
@@ -66,6 +67,7 @@ const ALL_JOB_TYPES = [
   "pr.deps-timeout",
   "pr.request-review",
   "pr.reconverge",
+  "pr.rebase-failure",
 ] as const;
 
 const DEFAULT_RESPONSES: Record<string, Responder> = {
@@ -78,6 +80,9 @@ const DEFAULT_RESPONSES: Record<string, Responder> = {
   "pr.landed-probe": { landedVerdict: "waiting" },
   "pr.request-review": { reviewRequest: "requested" },
   "pr.reconverge": {},
+  // Issue #1700: by default the classifier escalates with no question of its own, so the merge
+  // escalation keeps its generic wording; the #1700 tests below drive the real handler.
+  "pr.rebase-failure": { rebaseFailureAction: "escalate", rebaseFailureQuestion: null },
 };
 
 // Every FEEL expression in the model references these; start them defined (null,
@@ -2239,3 +2244,179 @@ for (const [jobType, mergeState, failingChecks, failingChecksList, status] of [
       .hasVariable("conflictStrategyBrief", STRATEGY_BRIEF);
   });
 }
+
+// ---------------------------------------------------------------------------
+// #1700 — classify a failed rebase and stop retrying an unchanged unrecoverable failure
+// ---------------------------------------------------------------------------
+// The real `pr.rebase-failure` handler runs against stubbed GitHub/ledger reads, so these drive the
+// committed model and the classifier together.
+
+function rebaseFailureWorker(opts: { baseShas?: string[]; headSha?: string } = {}) {
+  const bases = [...(opts.baseShas ?? ["base-1"])];
+  const handler = makeRebaseFailure({
+    fetchHead: async () => ({ headRef: "feat/x", headSha: opts.headSha ?? "head-1", baseRef: "main", headRepo: "acme/app", headDefaultBranch: "main", maintainerCanModify: true }),
+    fetchBaseSha: async () => (bases.length > 1 ? bases.shift() ?? null : bases[0] ?? null),
+    activation: async () => ({ activated: true, activatedAt: null }),
+    lastWorker: async () => "worker-a",
+    now: () => 0,
+  });
+  return (job: { variables: Record<string, unknown> }): Output =>
+    // The testkit awaits a promised result.
+    handler(
+      { variables: job.variables, processInstanceKey: "1" } as unknown as Parameters<typeof handler>[0],
+      {} as unknown as Parameters<typeof handler>[1],
+    ) as unknown as Output;
+}
+
+/** A current merge loop carries its repository envelope from the seed (startMerge). */
+const ENVELOPE_VARS = { "io.nanobpm.agentTask": { repository: { provider: "github", url: "https://github.com/acme/app.git", ref: "feat/x" } } };
+
+const CONFLICT_SUMMARY = "Could not resolve.\nCONFLICT (content): Merge conflict in app/x.ts";
+
+async function conflictAgain(engine: WasmEngineClient): Promise<void> {
+  await engine.completeUserTask(await mergeAnswerTaskKey(engine), { answer: "retry" });
+  await engine.publishMessage({ name: "merge-ready", correlationKey: "pr-1", variables: { mergeState: "conflict" } });
+}
+
+test("an unchanged content conflict escalates with its paths and says a retry will repeat it (#1700)", async () => {
+  const engine = await boot({
+    responses: {
+      "senior:rebase": { status: "blocked", summary: CONFLICT_SUMMARY },
+      "pr.rebase-failure": rebaseFailureWorker(),
+    },
+    vars: ENVELOPE_VARS,
+  });
+  await driveToRebase(engine);
+  await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
+  let q = String(escalation(engine).question ?? "");
+  assertStringIncludes(q, "Rebase failed: content-conflict");
+  assertStringIncludes(q, "Conflicting paths: app/x.ts");
+  assertStringIncludes(q, "worker outcome: reported blocked on worker worker-a");
+  assertStringIncludes(q, "first attempt with this head, base and evidence");
+  await conflictAgain(engine);
+  await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
+  q = String(escalation(engine).question ?? "");
+  assertStringIncludes(q, "unchanged across 2 attempts");
+  assertEquals((await engine.searchIncidents()).length, 0);
+});
+
+test("a changed base resets the unchanged-failure count (#1700)", async () => {
+  const engine = await boot({
+    responses: {
+      "senior:rebase": { status: "blocked", summary: CONFLICT_SUMMARY },
+      "pr.rebase-failure": rebaseFailureWorker({ baseShas: ["base-1", "base-2"] }),
+    },
+    vars: ENVELOPE_VARS,
+  });
+  await driveToRebase(engine);
+  await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
+  await conflictAgain(engine);
+  await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
+  const q = String(escalation(engine).question ?? "");
+  assertStringIncludes(q, "first attempt with this head, base and evidence");
+  assertStringIncludes(q, "at base-2");
+});
+
+test("a transient failure is retried automatically and recovers without a human (#1700)", async () => {
+  const engine = await boot({
+    responses: {
+      "senior:rebase": [{ status: "blocked", summary: "git fetch failed: 502 Bad Gateway" }, { status: "rebased" }],
+      "pr.rebase-failure": rebaseFailureWorker(),
+    },
+    vars: ENVELOPE_VARS,
+  });
+  await driveToRebase(engine);
+  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("gw-merge-wait").hasVariable("rebaseRound", 2);
+  assert(!completedElementIds(engine).has("merge-esc-attempt"), "a transient failure must retry, not escalate");
+});
+
+test("a persistent transient failure stops after the bounded retries and escalates (#1700)", async () => {
+  const engine = await boot({
+    responses: {
+      "senior:rebase": { status: "blocked", summary: "git fetch failed: 502 Bad Gateway" },
+      "pr.rebase-failure": rebaseFailureWorker(),
+    },
+    vars: ENVELOPE_VARS,
+  });
+  await driveToRebase(engine);
+  await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
+  assertThatInstance(engine, byProcessId("merge-loop")).hasVariable("rebaseRound", 3);
+  assertStringIncludes(String(escalation(engine).question ?? ""), "Rebase failed: transient");
+});
+
+test("a legacy merge loop with no repository envelope rebuilds it once, then escalates (#1700)", async () => {
+  const seen: Record<string, unknown>[] = [];
+  const engine = await boot({
+    responses: {
+      "senior:rebase": (job) => {
+        seen.push(job.variables);
+        return { status: "blocked", summary: "no provisioned workspace: AGENT_WORKSPACE unset" };
+      },
+      "pr.rebase-failure": rebaseFailureWorker(),
+    },
+  });
+  await driveToRebase(engine);
+  await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
+  assertEquals(seen.length, 2, "one retry after rebuilding the settings, then stop");
+  assertEquals(seen[0]?.["io.nanobpm.agentTask"], undefined);
+  const env = seen[1]?.["io.nanobpm.agentTask"] as { repository?: { url?: string; ref?: string } } | undefined;
+  assertEquals(env?.repository?.url, "https://github.com/acme/app.git");
+  assertEquals(env?.repository?.ref, "feat/x");
+  assertStringIncludes(String(escalation(engine).question ?? ""), "Rebase failed: missing-workspace");
+});
+
+test("an operator-directed rebase resets the budget once: a persistent transient failure runs at most rebaseMax times (#1700)", async () => {
+  let runs = 0;
+  const engine = await boot({
+    vars: { ...ENVELOPE_VARS, rebaseRound: 2, rebaseMax: 2 },
+    responses: {
+      "senior:rebase": () => {
+        runs++;
+        return { status: "blocked", summary: "git fetch failed: 502 Bad Gateway" };
+      },
+      "pr.rebase-failure": rebaseFailureWorker(),
+    },
+  });
+  await driveToRebase(engine);
+  await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
+  assertEquals(runs, 0, "precondition: the exhausted budget escalated without an attempt");
+  await engine.completeUserTask(await mergeAnswerTaskKey(engine), { answer: "keep main's API" });
+  assertEquals(runs, 2, "the instructed round plus automatic retries must stay within rebaseMax");
+  assertThatInstance(engine, byProcessId("merge-loop")).hasVariable("rebaseRound", 2);
+});
+
+test("an automatic retry that returns no verdict does not inherit the previous blocked status (#1700)", async () => {
+  let runs = 0;
+  const engine = await boot({
+    vars: ENVELOPE_VARS,
+    responses: {
+      "senior:rebase": () => {
+        runs++;
+        return runs === 1 ? { status: "blocked", summary: "git fetch failed: 502 Bad Gateway", question: "network?" } : {};
+      },
+      "pr.rebase-failure": rebaseFailureWorker(),
+    },
+  });
+  await driveToRebase(engine);
+  assertEquals(runs, 2);
+  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("gw-merge-wait").hasCompletedElements("arm-merge");
+  const vars = instanceVars(engine);
+  assertEquals(vars.rebaseLastStatus ?? null, null, "the verdict-less retry must not carry the stale status");
+  assertEquals(vars.rebaseLastQuestion ?? null, null, "the verdict-less retry must not carry the stale question");
+});
+
+test("budget exhaustion after a successful rebase reports the budget, not a stale failure (#1700)", async () => {
+  const engine = await boot({
+    vars: { ...ENVELOPE_VARS, rebaseMax: 1 },
+    responses: {
+      "senior:rebase": { status: "rebased", summary: "Rebased onto main cleanly" },
+      "pr.rebase-failure": rebaseFailureWorker(),
+    },
+  });
+  await driveToRebase(engine);
+  await engine.publishMessage({ name: "merge-ready", correlationKey: "pr-1", variables: { mergeState: "conflict" } });
+  await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
+  const q = String(escalation(engine).question ?? "");
+  assertStringIncludes(q, "Rebase budget exhausted");
+  assert(!q.includes("Rebase failed"), `stale success classified as a failure: ${q}`);
+});
