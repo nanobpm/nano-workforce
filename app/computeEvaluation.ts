@@ -185,10 +185,10 @@ export function computeEvaluationReport(db: SqliteDb, opts: { since: ComputeRang
   }
 
   // Member PRs per run (the graph's downstream PRs) and the reverse lookup for CPU attribution.
-  const memberPrs = new Map<string, { pr_key: string; merged_at: string | null }[]>();
+  const memberPrs = new Map<string, { pr_key: string; status: string; merged_at: string | null }[]>();
   const runByPr = new Map<string, string>();
-  for (const p of db.all<{ pr_key: string; merged_at: string | null; root_request_key: string }>(
-    "SELECT pr_key, merged_at, root_request_key FROM pull_requests WHERE root_request_key IS NOT NULL",
+  for (const p of db.all<{ pr_key: string; status: string; merged_at: string | null; root_request_key: string }>(
+    "SELECT pr_key, status, merged_at, root_request_key FROM pull_requests WHERE root_request_key IS NOT NULL",
   )) {
     const list = memberPrs.get(p.root_request_key) ?? [];
     list.push(p);
@@ -234,7 +234,7 @@ export function computeEvaluationReport(db: SqliteDb, opts: { since: ComputeRang
     elapsedMs: number | null;
     run: RunAcc;
     exposure: ExposureRow[];
-    prs: { pr_key: string; merged_at: string | null }[];
+    prs: { pr_key: string; status: string; merged_at: string | null }[];
   };
   const facts: RunFacts[] = [];
   const excluded = { otherExperiment: 0, mixedAssignment: 0 };
@@ -306,7 +306,7 @@ export function computeEvaluationReport(db: SqliteDb, opts: { since: ComputeRang
         remediationRounds += roundsByPr.get(p.pr_key) ?? 0;
         esc += escByPr.get(p.pr_key) ?? 0;
         prTotal += 1;
-        if (p.merged_at) prMerged += 1;
+        if (p.status === "merged" || p.merged_at) prMerged += 1;
       }
       escCount += esc;
       if (esc > 0) escRuns += 1;

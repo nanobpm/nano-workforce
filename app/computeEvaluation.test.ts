@@ -104,6 +104,17 @@ test("exposure joins activations by the compiled element, literally, and legacy 
   assertEquals(t.exposure, { recordedNodes: 3, seededNodes: 3, exposedNodes: 1, unknownActivationNodes: 1, seededRuns: 3, exposedRuns: 1 });
 });
 
+test("a member PR with status merged but no merged_at counts as merged", () => {
+  const db = computeDb();
+  run(db, "b1", "done");
+  db.run(
+    `INSERT INTO pull_requests (pr_key, repo, number, url, status, process_key, created_at, updated_at, merged_at, root_request_key)
+     VALUES ('o/r#1', 'o/r', 1, 'https://example.com/1', 'merged', 'PR-PI', 'x', 'x', NULL, 'b1')`,
+  );
+  const b = arm(computeEvaluationReport(db, { since: "7d", nowMs: NOW, minSample: 1 }), "baseline");
+  assertEquals(b.memberPrs, { total: 1, merged: 1, mergeRate: 1 });
+});
+
 test("remediation rounds are counted per convergence instance, not collapsed by round number", () => {
   const db = computeDb();
   run(db, "b1", "done");
