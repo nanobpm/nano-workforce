@@ -8,6 +8,7 @@
 // FIRST, the intentional release next, the PR row LAST (its `abandoned` status is the completion marker).
 import type { AppJobHandler } from "@nanobpm/urban";
 import { ABANDONED_STATUS } from "../../app/abandon.ts";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { sqlPrReleaseStore } from "../../app/orphanPrSweep.ts";
 import { PR_TERMINAL_STATUSES } from "../../app/pullRequestReadModel.ts";
 import { serialTx } from "../../app/serialTx.ts";
@@ -60,4 +61,4 @@ const handler: AppJobHandler<In> = async (job, app) => {
   return {};
 };
 
-export default handler;
+export default retryingGithubWorker(handler);

@@ -25,6 +25,7 @@
 
 import type { AppJobHandler } from "@nanobpm/urban";
 import { captureFrictionFromJob } from "../../app/friction.ts";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import {
   MAX_PLAN_REVIEW_ROUNDS,
   type PlanReview,
@@ -164,4 +165,4 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   };
 };
 
-export default handler;
+export default retryingGithubWorker(handler);

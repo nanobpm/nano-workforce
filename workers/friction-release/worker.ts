@@ -12,6 +12,7 @@
 // verify-and-close a fix the replay then shows regressed.
 import type { AppJobHandler } from "@nanobpm/urban";
 import { frictionConfig, frictionGithub, replayAndRelease } from "../../app/friction.ts";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 
 const handler: AppJobHandler<Record<string, unknown>, Record<string, never>> = async (job, app) => {
   const holder = String(job.processInstanceKey ?? "");
@@ -27,4 +28,4 @@ const handler: AppJobHandler<Record<string, unknown>, Record<string, never>> = a
   return {};
 };
 
-export default handler;
+export default retryingGithubWorker(handler);

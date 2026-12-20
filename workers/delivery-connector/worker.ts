@@ -19,6 +19,7 @@ import {
   skippedConvergeSources,
 } from "../../app/deliveryConnector.ts";
 import { deliveryGraphRuns } from "../../app/deliveryGraphRun.ts";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { isPrSettled, MAX_ROUNDS, type ParsedPr, parsePr, submitPr } from "../../app/service.ts";
 
 // Typed off the compiled `connector` subProcess ioMapping (a RUNTIME-generated definition, so there is
@@ -249,4 +250,4 @@ const handler: AppJobHandler<In, ConnectorDispatchResult> = async (job, app) => 
   return result;
 };
 
-export default handler;
+export default retryingGithubWorker(handler);

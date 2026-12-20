@@ -3,6 +3,7 @@
 // stage (after dependencies clear) and after a human answers a merge escalation (re-check).
 import type { AppJobHandler } from "@nanobpm/urban";
 import { captureFrictionFromJob } from "../../app/friction.ts";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { requireVariables } from "../../app/requiredVariables.ts";
 import { endOpenMergeAuditWait } from "../../app/reviewWaitAudit.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
@@ -28,4 +29,4 @@ const handler: AppJobHandler<In> = async (job, app) => {
   return {};
 };
 
-export default handler;
+export default retryingGithubWorker(handler);

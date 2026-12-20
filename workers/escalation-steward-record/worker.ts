@@ -44,7 +44,11 @@ import {
 } from "../../app/escalationSteward.ts";
 import { captureFrictionFromJob, frictionGithub } from "../../app/friction.ts";
 import { fetchLatestCopilotReview } from "../../app/github.ts";
-import { classifyGithubError, describeGithubFailure } from "../../app/githubTransient.ts";
+import {
+	classifyGithubError,
+	describeGithubFailure,
+	retryingGithubWorker,
+} from "../../app/githubTransient.ts";
 import { assessmentHeadFromQuestion } from "../../app/humanAssessment.ts";
 import { parsePr } from "../../app/prParse.ts";
 import { PR_WAIT_ANSWER_ELEMENT } from "../../app/userTasks.ts";
@@ -668,4 +672,4 @@ export function createRecordHandler(deps: StewardRecordDeps = defaultStewardReco
   };
 }
 
-export default createRecordHandler();
+export default retryingGithubWorker(createRecordHandler());

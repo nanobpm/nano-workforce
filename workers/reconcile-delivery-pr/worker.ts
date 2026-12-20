@@ -7,7 +7,7 @@ import type { AppJobHandler } from "@nanobpm/urban";
 import { supervisorPush } from "../../app/authFaultEscalation.ts";
 import { changedReconcileFields, type DeliveryPrReconcileResult, reconcileDeliveryPr } from "../../app/deliveryPrReconcile.ts";
 import { compareCommits, createPullRequest, fetchBranchHead, fetchDefaultBranch, listPrsForHead } from "../../app/github.ts";
-import { classifyGithubError, describeGithubFailure } from "../../app/githubTransient.ts";
+import { classifyGithubError, describeGithubFailure, retryingGithubWorker } from "../../app/githubTransient.ts";
 
 // Only node-LOCAL agent result vars (AGENT_RESULT_LOCAL_VARS) that the reconcile actually CHANGED are
 // returned (`changedReconcileFields`): the compiled task maps no outputs, and an unchanged write would
@@ -46,4 +46,4 @@ const handler: AppJobHandler<Record<string, unknown>, Out> = async (job, app) =>
   return changedReconcileFields({ pr: v.pr, status: v.status, question: v.question }, res);
 };
 
-export default handler;
+export default retryingGithubWorker(handler);

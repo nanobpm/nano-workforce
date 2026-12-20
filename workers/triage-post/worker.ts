@@ -1,5 +1,6 @@
 // pr.triage-post — posts the reviewer-approved before-video to the issue (issue #1157). Idempotent.
 import type { AppJobHandler } from "@nanobpm/urban";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { currentTriageGithub, postVideo, triageJobOwner } from "../../app/triage.ts";
 
 const handler: AppJobHandler<Record<string, unknown>, Record<string, never>> = async (job, app) => {
@@ -10,4 +11,4 @@ const handler: AppJobHandler<Record<string, unknown>, Record<string, never>> = a
   return {};
 };
 
-export default handler;
+export default retryingGithubWorker(handler);

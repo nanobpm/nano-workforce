@@ -281,6 +281,33 @@ test("#764 newestPublishedVersion: a stray `v` tag in a monorepo is ignored for 
   assertEquals(newestPublishedVersion("@nanobpm/urban", releases), "0.9.0");
 });
 
+// ── #1586: monorepo detection is prerelease-opt-in-INDEPENDENT ─────────────────────────────────
+// A repo whose only package-scoped tags are prereleases (`pkg@1.2.0-beta.1`) still follows the
+// package-scoped convention, so it is a monorepo and its `v` tags are ignored — whatever the probe's
+// includePrereleases policy. The tag's SHAPE reveals the repo's convention; the opt-in only decides
+// which versions are eligible. This fails closed (the gate waits/escalates rather than resolving a
+// `v` tag that may belong to another package).
+
+test("#1586 prerelease-only package-scoped tags mark the repo a monorepo: v-tags ignored with the opt-in OFF", () => {
+  const releases = [rel("@nanobpm/other@1.2.0-beta.1", [274]), rel("v2.0.0", [274])];
+  const res = matchCapability({ capabilityRef: "nano-ide#274", package: "c8ctl-plugin-nano" }, releases);
+  assert(!res.ready, "the v2.0.0 tag must not be attributed to c8ctl-plugin-nano in a monorepo");
+  assertEquals(newestPublishedVersion("c8ctl-plugin-nano", releases), undefined);
+  assertEquals(newestPublishedVersion("@nanobpm/other", releases), undefined, "prerelease not eligible without opt-in");
+});
+
+test("#1586 prerelease-only package-scoped tags mark the repo a monorepo: v-tags ignored with the opt-in ON too", () => {
+  const releases = [rel("@nanobpm/other@1.2.0-beta.1", [274]), rel("v2.0.0", [274])];
+  const res = matchCapability({ capabilityRef: "nano-ide#274", package: "c8ctl-plugin-nano", includePrereleases: true }, releases);
+  assert(!res.ready, "detection does not depend on includePrereleases");
+  assertEquals(newestPublishedVersion("c8ctl-plugin-nano", releases, true), undefined);
+  assertEquals(newestPublishedVersion("@nanobpm/other", releases, true), "1.2.0-beta.1");
+});
+
+test("#1586 control: v-tags alone (no package-scoped tag of any kind) stay single-package", () => {
+  assertEquals(newestPublishedVersion("c8ctl-plugin-nano", [rel("v2.0.0", []), rel("v2.1.0-beta.1", [])]), "2.0.0");
+});
+
 // ── #514 Defect A: the capability gate is self-diagnosing on escalation ──────────────────────────
 
 test("#514 Defect A summariseCapabilityCandidates: lists candidate releases (newest first) and whether each references the ref", () => {

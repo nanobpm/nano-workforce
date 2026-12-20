@@ -299,3 +299,10 @@ test("parseProbeTimeoutOverride: blank/absent ⇒ undefined; valid ⇒ normalise
     if (caught instanceof InvalidProbeTimeoutError) assertEquals(caught.field, "probeTimeout");
   }
 });
+
+test("parseFeatureReadiness keeps the AUTHORED aggregate probeTimeout (P1W stays P1W; PR #1663)", async () => {
+  const { parseFeatureReadiness } = await import("./featureReadiness.ts");
+  const r = parseFeatureReadiness({ blockedOn: ["acme/up#1"], consumerPackage: "@acme/x", probeTimeout: "P1W" }, {});
+  assertEquals(r.probeTimeout, "P1W");
+  assertEquals(r.probes[0]?.poll?.timeoutMs, 7 * 86_400_000);
+});

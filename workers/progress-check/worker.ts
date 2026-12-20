@@ -28,6 +28,7 @@ import {
   promoteFirstPushDraft,
   updateBranchRef,
 } from "../../app/github.ts";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { processInstanceActive } from "../../app/instanceLiveness.ts";
 import { CHURN_WINDOW, type ChurnRound, detectChurn } from "../../app/roundChurn.ts";
 import {
@@ -757,4 +758,4 @@ export function makeHandler(deps: {
 }
 
 const handler = makeHandler({ readHead: defaultReadHead });
-export default handler;
+export default retryingGithubWorker(handler);
