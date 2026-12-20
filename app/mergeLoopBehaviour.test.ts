@@ -2472,3 +2472,87 @@ test("a PR closed and reopened during the merge loop still merges without any de
   }
   assertThatInstance(engine, byProcessId("merge-loop")).hasCompleted().hasNoIncident().hasCompletedElements("attempt-merge", "mark-merged");
 });
+
+// ---------------------------------------------------------------------------
+// Dead-end base auto-retarget (issue #899)
+// ---------------------------------------------------------------------------
+
+test("#899: a dead-end base landed by merge commit is retargeted and re-armed — no human, no replay", async () => {
+  let rebases = 0;
+  const engine = await boot({
+    responses: {
+      "pr.merge": [{ mergeStatus: "dead-end-base", deadEndRebase: false, deadEndBase: "feat/x", deadEndRebaseBrief: null }, { mergeStatus: "merged" }],
+      "senior:rebase": () => {
+        rebases++;
+        return { status: "rebased" };
+      },
+    },
+  });
+  await driveToAttempt(engine);
+  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("gw-merge-wait");
+  assertEquals(rebases, 0, "a merge-commit-landed base needs no replay");
+  assertEquals((await engine.searchUserTasks({})).filter((t) => t.elementId === "wait-merge-answer").length, 0);
+  await engine.publishMessage({ name: "merge-ready", correlationKey: "pr-1", variables: { mergeState: "ready" } });
+  assertThatInstance(engine, byProcessId("merge-loop")).hasCompleted().hasCompletedElements("mark-merged");
+});
+
+test("#899: a squash-merged dead-end base replays only the PR's own commits, then re-arms", async () => {
+  const prompts: string[] = [];
+  const brief = "## Dead-end base: replay only this PR's own commits\n\ngit rebase --onto origin/main origin/feat/x";
+  const engine = await boot({
+    responses: {
+      "pr.merge": { mergeStatus: "dead-end-base", deadEndRebase: true, deadEndBase: "feat/x", deadEndRebaseBrief: brief },
+      "senior:rebase": (job) => {
+        prompts.push(String(job.variables.appendPrompt ?? ""));
+        return { status: "rebased" };
+      },
+    },
+  });
+  await driveToAttempt(engine);
+  assertEquals(prompts.length, 1, "the dead end must dispatch exactly one replay");
+  assertStringIncludes(prompts[0], "git rebase --onto origin/main origin/feat/x");
+  assertThatInstance(engine, byProcessId("merge-loop"))
+    .isActive()
+    .hasActiveElement("gw-merge-wait")
+    .hasVariable("deadEndRebaseBrief", null);
+  assertEquals((await engine.searchUserTasks({})).filter((t) => t.elementId === "wait-merge-answer").length, 0);
+});
+
+test("#899: a dead-end replay honours the rebase budget — exhausted, it classifies with the dead-end context and dispatches no agent", async () => {
+  let dispatched = 0;
+  let classifiedBase: unknown = null;
+  const engine = await boot({
+    vars: { rebaseMax: 0 },
+    responses: {
+      "pr.merge": { mergeStatus: "dead-end-base", deadEndRebase: true, deadEndBase: "feat/x", deadEndRebaseBrief: "replay" },
+      "senior:rebase": () => {
+        dispatched += 1;
+        return { status: "rebased" };
+      },
+      "pr.rebase-failure": (job) => {
+        classifiedBase = job.variables.deadEndBase;
+        return { rebaseFailureAction: "escalate", rebaseFailureQuestion: "Dead-end base: budget exhausted." };
+      },
+    },
+  });
+  await driveToAttempt(engine);
+  assertEquals(dispatched, 0);
+  assertEquals(classifiedBase, "feat/x");
+  await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
+});
+
+test("#899: a failed dead-end replay escalates with the dead-end question", async () => {
+  const engine = await boot({
+    responses: {
+      "pr.merge": { mergeStatus: "dead-end-base", deadEndRebase: true, deadEndBase: "feat/x", deadEndRebaseBrief: "replay" },
+      "senior:rebase": { status: "blocked" },
+      "pr.rebase-failure": (job) => ({
+        rebaseFailureAction: "escalate",
+        rebaseFailureQuestion: `Dead-end base: '${String(job.variables.deadEndBase)}' replay failed.`,
+      }),
+    },
+  });
+  await driveToAttempt(engine);
+  await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
+  assertStringIncludes(String(escalation(engine).question ?? ""), "Dead-end base: 'feat/x' replay failed.");
+});

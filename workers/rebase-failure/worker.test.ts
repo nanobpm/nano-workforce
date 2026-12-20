@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { collectAgentTaskEnvelope } from "../../app/repoEnvelope.ts";
-import { hasRepoEnvelope, makeHandler, type RebaseFailureDeps, republishEnvelope } from "./worker.ts";
+import { hasRepoEnvelope, makeHandler, type RebaseFailureDeps, republishEnvelope, withDeadEndContext } from "./worker.ts";
 
 type Handler = ReturnType<typeof makeHandler>;
 type Job = Parameters<Handler>[0];
@@ -141,4 +141,22 @@ test("a rebuilt envelope overrides stale dotted settings the harness would merge
   assert.equal(seen.repository.url, "https://github.com/o/r.git");
   assert.equal(seen.repository.cloneTimeoutMs, "600000");
   assert.equal(seen.repository.obsolete, "");
+});
+
+test("#899: a failed dead-end replay escalates with the dead-end context; other failures are unchanged", () => {
+  const q = withDeadEndContext({ deadEndBase: "feat/x" }, "Rebase failed.");
+  assert.match(q, /^Dead-end base: this PR's base 'feat\/x' had already merged/);
+  assert.match(q, /Rebase failed\.$/);
+  assert.equal(withDeadEndContext({ deadEndBase: null }, "Rebase failed."), "Rebase failed.");
+});
+
+test("#899: a dead-end replay on the budget-exhausted edge keeps the old-base recovery context, saying no replay ran", async () => {
+  for (const [round, max] of [[0, 0], [2, 2]]) {
+    const out = await run({ rebaseRound: round, rebaseMax: max, rebaseOutcome: null, deadEndBase: "feat/x" });
+    assert.equal(out.rebaseFailureAction, "escalate");
+    const q = String(out.rebaseFailureQuestion);
+    assert.match(q, /Dead-end base: this PR's base 'feat\/x'/);
+    assert.match(q, /no new replay ran/);
+    assert.doesNotMatch(q, /replay failed/);
+  }
 });
