@@ -829,3 +829,50 @@ test("collect worker: a closer-look gate refused by the abstain policy is report
     assertEquals(tick.totals.policy_filter, 1);
   });
 });
+
+// Review r4992539488: a readiness task's own skip reason is reported, not `unsupported`.
+test("readinessSkipReason: reports the readiness path's own skip reason (#1703)", async () => {
+  const { readinessSkipReason } = await import("./worker.ts");
+  const at = Date.parse("2026-12-20T01:00:00Z");
+  const row = { user_task_key: "UT-R", created_at: "2026-12-20T00:59:00Z" };
+  const base = { optedIn: true, minAgeMs: 5 * 60_000, claimedUserTaskKeys: new Set<string>(), at };
+  assertEquals(readinessSkipReason(row, { ...base, optedIn: false }), "opt_out");
+  assertEquals(readinessSkipReason(row, base), "too_young");
+  assertEquals(readinessSkipReason(row, { ...base, claimedUserTaskKeys: new Set(["UT-R"]) }), "claimed");
+  assertEquals(readinessSkipReason(row, { ...base, priorDecisionKeys: new Set(["UT-R"]), claimedUserTaskKeys: new Set(["UT-R"]) }), "prior_decision");
+  assertEquals(readinessSkipReason({ ...row, created_at: "garbage" }, base), "stale");
+});
+
+function resolvedRow(key: string, subjectKey: string, question: string) {
+  return {
+    user_task_key: key, escalation_kind: null, element_id: "wait-answer", subject_type: "pr", subject_key: subjectKey,
+    subject_url: null, process_instance_key: "PI-X", question, options: null, outcome: "resolved" as const,
+    submitted_variables: null, selected_option: null, rationale: "r", evidence: null, steward_instance_key: "OLD",
+    agent_job_key: null, worker: "escalation-steward-collect", model: null, created_at: "2026-12-20T00:00:00Z",
+    review_state: "pending" as const, reviewed_by: null, reviewed_at: null, review_note: null, claimed_by: null, claimed_until: null,
+  };
+}
+
+// Review r4992539517: a closer-look task uses its own round cap, not the generic loop guard.
+test("collect worker: a closer-look task under its round cap is processed, not budget (#1703)", async () => {
+  await withApp(async (data, run) => {
+    const question = assessmentQuestion({ repo: "o/r", prNumber: 1, head: "68de21c0aa", verdict: "naming nit" });
+    for (const k of ["UT-P1", "UT-P2"]) await escalationAutoResolutions(data).insert(resolvedRow(k, "o/r#1", question));
+    await seedEscalation(data, { userTaskKey: "UT-CL", processKey: "PI-1", optedIn: true, question });
+    await run();
+    const { listStewardTicks } = await import("../../app/escalationSteward.ts");
+    const [tick] = await listStewardTicks(data);
+    assertEquals(tick.tasks.find((t) => t.userTaskKey === "UT-CL")?.outcome, "processed");
+  });
+});
+
+test("collect worker: a generic task past the loop guard is reported as budget (#1703)", async () => {
+  await withApp(async (data, run) => {
+    for (const k of ["UT-P1", "UT-P2"]) await escalationAutoResolutions(data).insert(resolvedRow(k, "o/r#1", "q"));
+    await seedEscalation(data, { userTaskKey: "UT-G", processKey: "PI-1", optedIn: true });
+    await run();
+    const { listStewardTicks } = await import("../../app/escalationSteward.ts");
+    const [tick] = await listStewardTicks(data);
+    assertEquals(tick.tasks.find((t) => t.userTaskKey === "UT-G")?.outcome, "budget");
+  });
+});
