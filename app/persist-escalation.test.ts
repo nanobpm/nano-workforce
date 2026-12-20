@@ -9,6 +9,7 @@
 // agent-raised arm with no prior round row omits the flag and must still record the round.
 import { test } from "node:test";
 import { assertEquals, assertRejects } from "#test-assert";
+import { serialTx } from "./serialTx.ts";
 import handler from "../workers/persist-escalation/worker.ts";
 
 // `failOn` forces the named table's `update` to throw, so a test can assert the escalation-insert +
@@ -486,4 +487,25 @@ test("a resolved-row rejection does not relabel the owning run's rounds", async 
   const job = { processInstanceKey: 111, elementId: "persist-escalation", variables: { prKey: "o/r#1", round: 3, status: "blocked", question: "x", recordRound: false } };
   await handler(job as any, app as any);
   assertEquals((updates.rounds ?? []).length, 0);
+});
+
+test("an overlapping failing transaction cannot roll back the superseded hold mark (PR #1659 review)", async () => {
+  const { app, updates, rows } = fakeApp();
+  withEngine(app);
+  (rows.pull_requests ??= new Map()).set("o/r#1", { pr_key: "o/r#1", process_key: "999", status: "reviewing" });
+  seedRound(rows, 7, { pr_key: "o/r#1", round_no: 3, status: "blocked", process_instance_key: "111" });
+  let release!: () => void;
+  const gate = new Promise<void>((r) => {
+    release = r;
+  });
+  const failing = serialTx(app.data.open() as any, async () => {
+    await gate;
+    throw new Error("boom");
+  });
+  const job = { processInstanceKey: 111, elementId: "persist-escalation", variables: { prKey: "o/r#1", round: 3, status: "blocked", question: "x", recordRound: false } };
+  const done = handler(job as any, app as any);
+  release();
+  await assertRejects(() => failing);
+  await done;
+  assertEquals(((updates.rounds ?? []) as any[]).map((u) => [u.key, u.patch.status]), [[7, "superseded"]]);
 });

@@ -81,7 +81,6 @@ const HUMAN_HOLD_ROUND_STATUSES: ReadonlySet<string> = new Set(["blocked", "need
 /** Terminal round status for a hold whose escalation was rejected because its run was superseded. */
 export const SUPERSEDED_ROUND_STATUS = "superseded";
 
-type RoundRow = { id: number; pr_key: string; round_no: number; process_instance_key: string | null; status: string | null; ended_at: string | null };
 
 /**
  * Issue #1564: when ownership of a PR row changes between pr.persist-round recording a blocked /
@@ -90,15 +89,24 @@ type RoundRow = { id: number; pr_key: string; round_no: number; process_instance
  * process_instance_key — never the replacement run's rows) to the terminal `superseded` status.
  */
 export async function markSupersededHolds(data: DataLayer, prKey: string, round: number, pik: string): Promise<number> {
-  const rows = await data.table<RoundRow>("rounds", "id").find({ pr_key: prKey, round_no: round, process_instance_key: pik });
-  let marked = 0;
-  for (const r of rows) {
-    if (typeof r.status !== "string" || !HUMAN_HOLD_ROUND_STATUSES.has(r.status)) continue;
-    await data.table<RoundRow>("rounds", "id").update(r.id, { status: SUPERSEDED_ROUND_STATUS, ended_at: new Date().toISOString() });
-    marked++;
-  }
-  return marked;
+  // One serialTx: the lookup and the update commit atomically and never join (and get rolled back
+  // with) another handler's suspended transaction on the shared connection (app/serialTx.ts) — a
+  // rollback after the stale instance is cancelled would otherwise re-strand the hold with no delivery
+  // left to repair it (PR #1659 review).
+  return serialTx(data.open(), async (t) => {
+    const rounds = t.table<RoundRow>("rounds", "id");
+    const rows = await rounds.find({ pr_key: prKey, round_no: round, process_instance_key: pik });
+    let marked = 0;
+    for (const r of rows) {
+      if (typeof r.status !== "string" || !HUMAN_HOLD_ROUND_STATUSES.has(r.status)) continue;
+      await rounds.update(r.id, { status: SUPERSEDED_ROUND_STATUS, ended_at: new Date().toISOString() });
+      marked++;
+    }
+    return marked;
+  });
 }
+
+type RoundRow = { id: number; pr_key: string; round_no: number; process_instance_key: string | null; status: string | null; ended_at: string | null };
 
 const handler: AppJobHandler<In> = async (job, app) => {
   // Issue #1101: capture the preceding agent's self-reported `friction` result notes (idempotent, best-effort).
