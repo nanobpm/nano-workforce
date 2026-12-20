@@ -100,12 +100,30 @@ function cycles(graph: ReadonlyMap<string, ReadonlySet<string>>): string[][] {
   return res;
 }
 
-/** Is `n` a function invoked on the spot (an IIFE — `(() => x)()`, `new (function () {})()`)? */
+/** May `n` run while the module is evaluated? True for an IIFE (`(() => x)()`,
+ *  `new (function () {})()`) AND for a function passed as an argument to a call/construction —
+ *  `[1].map(() => B)`, `new Promise((r) => r(B))`, `arr.forEach(...)` invoke their callback
+ *  synchronously. We cannot tell a synchronous callee from a deferring one statically, so this
+ *  fails closed: any callback argument evaluated at module level counts as eagerly invoked. */
 function immediatelyInvoked(n: ts.Node): boolean {
   let cur: ts.Node = n;
   while (ts.isParenthesizedExpression(cur.parent)) cur = cur.parent;
   const p = cur.parent;
-  return (ts.isCallExpression(p) || ts.isNewExpression(p)) && p.expression === cur;
+  if (!(ts.isCallExpression(p) || ts.isNewExpression(p))) return false;
+  return p.expression === cur || (p.arguments ?? []).some((a) => a === cur);
+}
+
+/** The member name of a deferred declaration, when it has one (computed names run eagerly). */
+function memberName(n: ts.Node): ts.Node | undefined {
+  if (
+    ts.isMethodDeclaration(n) ||
+    ts.isGetAccessorDeclaration(n) ||
+    ts.isSetAccessorDeclaration(n) ||
+    ts.isPropertyDeclaration(n)
+  ) {
+    return n.name;
+  }
+  return undefined;
 }
 
 /** Is `id` a reference that resolves to one of the import declarations in `importDecls`? */
@@ -161,8 +179,8 @@ function topLevelReads(file: string, src: string, names: ReadonlySet<string>): s
     if (deferred(n)) {
       // The body is deferred, but a computed member name (`[B]() {}`, `[B] = 0`) is evaluated
       // when the class/object literal is defined.
-      const name = "name" in n ? n.name : undefined;
-      if (name !== undefined && ts.isComputedPropertyName(name as ts.Node)) walk(name as ts.Node);
+      const name = memberName(n);
+      if (name !== undefined && ts.isComputedPropertyName(name)) walk(name);
       return;
     }
     if (ts.isIdentifier(n) && names.has(n.text) && readsImport(checker, n, importDecls)) {
@@ -262,7 +280,12 @@ test("the cycle guard follows value re-exports as dependency edges", () => {
 test("the cycle guard sees reads inside immediately invoked functions", () => {
   assertEquals(reads(`import { B } from "./b.ts";\nexport const A = (() => B)();\n`).length, 1);
   assertEquals(reads(`import { B } from "./b.ts";\nexport const A = (function () { return B; })();\n`).length, 1);
-  assertEquals(reads(`import { B } from "./b.ts";\nexport const A = [1].map(() => B);\n`), []);
+  // A callback argument may be invoked synchronously (`map`, `forEach`, `new Promise`): fail closed.
+  assertEquals(reads(`import { B } from "./b.ts";\nexport const A = [1].map(() => B);\n`).length, 1);
+  assertEquals(reads(`import { B } from "./b.ts";\n[1].forEach(function () { return B; });\n`).length, 1);
+  assertEquals(reads(`import { B } from "./b.ts";\nexport const p = new Promise((r) => r(B));\n`).length, 1);
+  // A function that is only stored (not passed to a call) stays deferred.
+  assertEquals(reads(`import { B } from "./b.ts";\nexport const A = 1;\nexport const h = { run: () => B };\n`), []);
 });
 
 test("the cycle guard sees reads in computed member names", () => {
