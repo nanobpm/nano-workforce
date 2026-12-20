@@ -18,7 +18,7 @@ import { SERVICE_PASS_MODULES } from "../test/serviceModules.ts";
 
 type Sources = Readonly<Record<string, string>>;
 
-/** Value imports (`import type` / all-`type` specifiers excluded) of `file`, keyed by peer module. */
+/** Runtime imports (only whole-clause `import type` / `export type` excluded) of `file`, keyed by peer module. */
 function valueImports(file: string, src: string, peers: ReadonlySet<string>): Map<string, Set<string>> {
   const sf = ts.createSourceFile(file, src, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
   const out = new Map<string, Set<string>>();
@@ -33,9 +33,8 @@ function valueImports(file: string, src: string, peers: ReadonlySet<string>): Ma
     ) {
       const spec = stmt.moduleSpecifier.text;
       const peer = spec.startsWith("./") ? spec.slice(2) : "";
-      const ec = stmt.exportClause;
-      const allTypeOnly = ec !== undefined && ts.isNamedExports(ec) && ec.elements.length > 0 && ec.elements.every((e) => e.isTypeOnly);
-      if (peers.has(peer) && !allTypeOnly && !out.has(peer)) out.set(peer, new Set());
+      // Only a whole-clause `export type` is erased: `export { type T } from` stays a runtime edge.
+      if (peers.has(peer) && !out.has(peer)) out.set(peer, new Set());
       continue;
     }
     if (!ts.isImportDeclaration(stmt) || !ts.isStringLiteral(stmt.moduleSpecifier)) continue;
@@ -56,7 +55,8 @@ function valueImports(file: string, src: string, peers: ReadonlySet<string>): Ma
     if (nb && ts.isNamedImports(nb)) {
       for (const el of nb.elements) if (!el.isTypeOnly) names.add(el.name.text);
     }
-    if (names.size === 0 && nb && ts.isNamedImports(nb) && nb.elements.length > 0) continue;
+    // All-inline-`type` specifiers (`import { type X } from`) bind no values, but Node's
+    // strip-types keeps the import, so it is still a runtime edge (only `import type` is erased).
     const set = out.get(peer) ?? new Set<string>();
     for (const n of names) set.add(n);
     out.set(peer, set);
@@ -172,7 +172,14 @@ function topLevelReads(file: string, src: string, names: ReadonlySet<string>): s
       !(ts.getCombinedModifierFlags(n) & ts.ModifierFlags.Static) &&
       ts.isClassLike(n.parent));
   const walk = (n: ts.Node): void => {
-    if (ts.isTypeNode(n) || ts.isImportDeclaration(n)) return;
+    // A class `extends X` heritage expression is a runtime read even though TS models it as a
+    // type node (`ExpressionWithTypeArguments`); `implements` and interface heritage are types.
+    const classExtends =
+      ts.isExpressionWithTypeArguments(n) &&
+      ts.isHeritageClause(n.parent) &&
+      n.parent.token === ts.SyntaxKind.ExtendsKeyword &&
+      ts.isClassLike(n.parent.parent);
+    if ((ts.isTypeNode(n) && !classExtends) || ts.isImportDeclaration(n)) return;
     if (ts.isInterfaceDeclaration(n) || ts.isTypeAliasDeclaration(n)) return;
     // `export { x }` / `export { x } from` re-exports a live binding without reading it
     if (ts.isExportDeclaration(n)) return;
@@ -181,6 +188,11 @@ function topLevelReads(file: string, src: string, names: ReadonlySet<string>): s
       // when the class/object literal is defined.
       const name = memberName(n);
       if (name !== undefined && ts.isComputedPropertyName(name)) walk(name);
+      // Decorators (on the member and its parameters) also run at class definition.
+      if (ts.canHaveDecorators(n)) for (const d of ts.getDecorators(n) ?? []) walk(d);
+      if (ts.isFunctionLike(n)) {
+        for (const p of n.parameters) for (const d of ts.getDecorators(p) ?? []) walk(d);
+      }
       return;
     }
     if (ts.isIdentifier(n) && names.has(n.text) && readsImport(checker, n, importDecls)) {
@@ -299,4 +311,27 @@ test("the cycle guard ignores shadowing locals and property names sharing an imp
   assertEquals(reads(`import { B } from "./b.ts";\nexport const A = 1;\nclass C { static B = 0; }\n`), []);
   assertEquals(reads(`import { B } from "./b.ts";\nexport const A = 1;\nconst o = { B: 1 };\n`), []);
   assertEquals(reads(`import { B } from "./b.ts";\nexport const A = 1;\nconst o = { B };\n`).length, 1);
+});
+
+test("an all-inline-type import is still a runtime cycle edge", () => {
+  const bad = cyclicTopLevelReads({
+    "a.ts": `import { B } from "./b.ts";\nexport const A = 1;\nexport const x = B + 1;\n`,
+    "b.ts": `import { type T } from "./a.ts";\nexport const B = 3;\nlet t: T;\n`,
+  });
+  assertEquals(bad.length, 1);
+  assert(bad[0]?.startsWith("a.ts:3 reads `B`"), bad[0]);
+  const reexp = cyclicTopLevelReads({
+    "a.ts": `import { B } from "./b.ts";\nexport const A = 1;\nexport const x = B + 1;\n`,
+    "b.ts": `export { type T } from "./a.ts";\nexport const B = 3;\n`,
+  });
+  assertEquals(reexp.length, 1);
+});
+
+test("the cycle guard flags reads evaluated at class definition", () => {
+  const pre = `import { B } from "./b.ts";\nexport const A = 1;\n`;
+  assertEquals(reads(`${pre}class C { static x = B; }\n`).length, 1);
+  assertEquals(reads(`${pre}class C { static { B; } }\n`).length, 1);
+  assertEquals(reads(`${pre}class C extends B {}\n`).length, 1);
+  assertEquals(reads(`${pre}class C { @B m() {} }\n`).length, 1);
+  assertEquals(reads(`${pre}class C { @B p = 0; }\n`).length, 1);
 });
