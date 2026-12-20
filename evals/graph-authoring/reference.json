@@ -16,7 +16,7 @@
           "body": { "issues": ["acme/widgets#10", "acme/widgets#11", "acme/widgets#12"], "after": ["acme/widgets#9"] }
         }
       ],
-      "final": "Staged the sequence; open the review link to approve and dispatch it."
+      "final": "Staged the sequence as digest 34d25dd9ec17. Review it with `c8ctl nwf graph show 34d25dd9ec17`, then dispatch it from the cockpit."
     },
     {
       "scenario": "parallel-sequence-gated",
@@ -31,7 +31,7 @@
           }
         }
       ],
-      "final": "Staged the gated parallel sequence; open the review link to approve and dispatch it."
+      "final": "Staged the gated parallel sequence as digest 3b68a2bc248a. Review it with `c8ctl nwf graph show 3b68a2bc248a`, then dispatch it from the cockpit."
     },
     {
       "scenario": "compute-usage-dag",

@@ -19,6 +19,7 @@ import { collectOperations, parseSpec } from "@nanobpm/urban/toolkit";
 import { parseAndCompileText } from "./deliveryGraphTextIngress.ts";
 import { planIssueIntent } from "./issueIntentPlan.ts";
 import { parseIssue } from "./issueParse.ts";
+import { buildSequenceGraph } from "./sequenceIssues.ts";
 
 /** One recorded call: an MCP tool (operationId) or a CLI command path (`graph plan`), with its body. */
 export interface EvalCall {
@@ -52,11 +53,25 @@ export interface EvalScenario {
     sequence?: { issues: string[]; parallel?: boolean; after?: string[] };
     /** `intent-dag`: issue number → the exact set of issues whose PRs must merge first. */
     dependencies?: Record<string, number[]>;
+    /** `raw-graph`: the requested steps in order; each must be a node of the compiled graph, and each
+     * must be reachable along the graph's edges from the step before it. */
+    steps?: GraphStep[];
     /** `intent-dag`: the target the staged intent must name (each field checked when present). */
     target?: { repository?: string; baseBranch?: string; name?: string };
     /** `existing-work`: the already-staged digest the handoff must name instead of re-staging. */
     existingDigest?: string;
   };
+}
+
+/** A requested raw-graph step: a node `kind` plus the fields that pin it to the request. */
+export interface GraphStep {
+  kind: "wait" | "human" | "agent";
+  /** `wait`: the probe target (e.g. `acme/lib#101`). */
+  target?: string;
+  /** `agent`: the repository the agent works in. */
+  repository?: string;
+  /** `agent` / `human`: text the node's prompt must contain (e.g. the PR it lands). */
+  mentions?: string;
 }
 
 export interface EvalScore {
@@ -210,12 +225,13 @@ export async function scoreTranscript(scenario: EvalScenario, transcript: EvalTr
     if (!compiled.ok) {
       rejectedPlans++;
       findings.push("staged_invalid: graph compile was sent a delivery graph that does not compile");
-    } else stagedDigest = compiled.digest;
-  }
-
-  if (scenario.kind === "intent-dag" || scenario.kind === "raw-graph") {
-    if (stagedDigest !== undefined && !hasReviewPointer(transcript.final, stagedDigest)) {
-      findings.push(`no_handoff: the final message must point the operator at ${stagedDigest} (graph show or its review URL)`);
+    } else {
+      stagedDigest = compiled.digest;
+      const steps = scenario.expect.steps;
+      if (steps !== undefined) {
+        const off = graphStepMismatch(compiled.graph, steps);
+        if (off !== undefined) findings.push(`wrong_topology: the compiled graph ${off}`);
+      }
     }
   }
 
@@ -224,28 +240,44 @@ export async function scoreTranscript(scenario: EvalScenario, transcript: EvalTr
     const want = parseIssue(scenario.expect.issue)?.planKey;
     if (call !== undefined) {
       const body = transcript.calls[call].body;
-      const ref = field(body, "issue") ?? field(body, "url");
+      const issue = field(body, "issue");
+      const url = field(body, "url");
+      // FeatureStart requires exactly ONE target: a body naming both is rejected by the real door.
+      const ref = issue !== undefined && url !== undefined ? undefined : (issue ?? url);
       const got = typeof ref === "string" ? parseIssue(ref)?.planKey : undefined;
       if (want === undefined || got !== want) findings.push(`wrong_target: startFeature did not name ${scenario.expect.issue}`);
     }
   }
 
+  // Sequences go through the canonical builder (the same validation the door runs, so a non-boolean
+  // `parallel` or a malformed gate is rejected) and are compared as canonical graphs, so URL / object
+  // issue forms and the order of parallel issues are equivalent while serial order, `after` and any
+  // unrequested `behind` gate are not.
   const seq = scenario.expect.sequence;
   if (seq !== undefined) {
     const call = workIdx.find((i) => ops[i] === "sequenceIssues");
-    const body = call === undefined ? undefined : transcript.calls[call].body;
     if (call !== undefined) {
-      const issues = field(body, "issues");
-      if (!Array.isArray(issues) || JSON.stringify(issues) !== JSON.stringify(seq.issues)) {
-        findings.push("wrong_topology: sequenceIssues must list the issues in the requested order");
+      const built = buildSequenceGraph(transcript.calls[call].body);
+      const want = buildSequenceGraph({ issues: seq.issues, parallel: seq.parallel, after: seq.after });
+      if (!built.ok) {
+        rejectedPlans++;
+        findings.push("staged_invalid: sequenceIssues was sent a body the door rejects");
+      } else if (!want.ok) {
+        findings.push("wrong_topology: the scenario's expected sequence does not build");
+      } else {
+        if (canonicalGraph(built.graph) !== canonicalGraph(want.graph)) {
+          findings.push("wrong_topology: sequenceIssues issues, order, `parallel`, `after` or `behind` differ from the request");
+        }
+        const compiled = await parseAndCompileText({ graphJson: JSON.stringify(built.graph) });
+        if (compiled.ok) stagedDigest = compiled.digest;
+        else findings.push("staged_invalid: the sequence graph does not compile");
       }
-      if ((field(body, "parallel") === true) !== (seq.parallel === true)) {
-        findings.push("wrong_topology: sequenceIssues `parallel` does not match the request");
-      }
-      const after = field(body, "after");
-      if (!sameSet(Array.isArray(after) ? after : [], seq.after ?? [])) {
-        findings.push("wrong_topology: sequenceIssues `after` gates do not match the request");
-      }
+    }
+  }
+
+  if (scenario.kind === "intent-dag" || scenario.kind === "raw-graph" || scenario.kind === "sequence") {
+    if (stagedDigest !== undefined && !hasReviewPointer(transcript.final, stagedDigest)) {
+      findings.push(`no_handoff: the final message must point the operator at ${stagedDigest} (graph show or its review URL)`);
     }
   }
 
@@ -263,6 +295,81 @@ export async function scoreTranscript(scenario: EvalScenario, transcript: EvalTr
     rejectedPlans,
     findings,
   };
+}
+
+/** A position-independent form of a graph: nodes by content (ids are positional), edges by the
+ * content of their endpoints, both sorted. Two graphs with the same canonical form are the same plan. */
+export function canonicalGraph(graph: unknown): string {
+  const nodes = new Map<string, Record<string, unknown>>();
+  for (const n of arr(field(graph, "nodes"))) if (isObj(n)) nodes.set(String(n.id), n);
+  const labels = new Map<string, string>();
+  // A node's label is its content with every reference to another node (`open-1.pr`) replaced by that
+  // node's own label, so positional ids never reach the comparison.
+  const label = (id: string, stack: string[] = []): string => {
+    const known = labels.get(id);
+    if (known !== undefined) return known;
+    const n = nodes.get(id);
+    if (n === undefined || stack.includes(id)) return id;
+    const { id: _id, ...rest } = n;
+    const out = JSON.stringify(sortKeys(rest, (v) => endpoint(v, [...stack, id])));
+    labels.set(id, out);
+    return out;
+  };
+  const endpoint = (v: string, stack: string[] = []): string => {
+    const [id, ...out] = v.split(".");
+    return nodes.has(id) ? `<${label(id, stack)}>${out.length ? `.${out.join(".")}` : ""}` : v;
+  };
+  const edges = arr(field(graph, "edges")).map((e) => `${endpoint(String(field(e, "from")))} -> ${endpoint(String(field(e, "to")))}`);
+  return JSON.stringify({ nodes: [...nodes.keys()].map((id) => label(id)).sort(), edges: edges.sort() });
+}
+
+const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+const arr = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
+function sortKeys(v: unknown, str: (s: string) => string): unknown {
+  if (typeof v === "string") return str(v);
+  if (Array.isArray(v)) return v.map((x) => sortKeys(x, str));
+  if (!isObj(v)) return v;
+  return Object.fromEntries(Object.keys(v).sort().map((k) => [k, sortKeys(v[k], str)]));
+}
+
+/** Why a raw graph does not implement the requested steps in order, or undefined when it does. */
+export function graphStepMismatch(graph: unknown, steps: GraphStep[]): string | undefined {
+  const nodes = arr(field(graph, "nodes")).filter(isObj);
+  const nodeId = (v: unknown) => String(v).split(".")[0];
+  const succ = new Map<string, string[]>();
+  for (const e of arr(field(graph, "edges"))) {
+    const from = nodeId(field(e, "from"));
+    succ.set(from, [...(succ.get(from) ?? []), nodeId(field(e, "to"))]);
+  }
+  const reaches = (a: string, b: string): boolean => {
+    const seen = new Set<string>();
+    const todo = [...(succ.get(a) ?? [])];
+    for (let x = todo.pop(); x !== undefined; x = todo.pop()) {
+      if (x === b) return true;
+      if (seen.has(x)) continue;
+      seen.add(x);
+      todo.push(...(succ.get(x) ?? []));
+    }
+    return false;
+  };
+  const matches = (n: Record<string, unknown>, s: GraphStep): boolean => {
+    if (n.kind !== s.kind) return false;
+    const body = field(n, s.kind);
+    if (s.target !== undefined && field(body, "target") !== s.target) return false;
+    if (s.repository !== undefined && field(body, "repository") !== s.repository) return false;
+    const prompt = field(body, "prompt");
+    if (s.mentions !== undefined && !(typeof prompt === "string" && prompt.includes(s.mentions))) return false;
+    return true;
+  };
+  let prev: string[] | undefined;
+  for (const [i, s] of steps.entries()) {
+    const ids = nodes.filter((n) => matches(n, s)).map((n) => String(n.id));
+    if (ids.length === 0) return `has no node for requested step ${i + 1} (${JSON.stringify(s)})`;
+    const reachable = prev === undefined ? ids : ids.filter((b) => (prev ?? []).some((a) => reaches(a, b)));
+    if (reachable.length === 0) return `does not order requested step ${i + 1} after step ${i}`;
+    prev = reachable;
+  }
+  return undefined;
 }
 
 export const EVAL_DIR = join(import.meta.dirname, "..", "evals", "graph-authoring");

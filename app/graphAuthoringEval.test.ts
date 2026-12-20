@@ -120,3 +120,104 @@ test("the guide's DAG section quotes the fixture's real plan and real diagnostic
     assert(driver.includes(s), `driver skill mentions ${s}`);
   }
 });
+
+// Review round 3: each scoring gap a hostile transcript could slip through, plus the equivalent
+// forms a valid call may use.
+const scen = (id: string) => {
+  const s = suite.scenarios.find((x) => x.id === id);
+  assert(s, `${id} scenario exists`);
+  return s;
+};
+const ref = (id: string) => {
+  const t = suite.reference.find((x) => x.scenario === id);
+  assert(t, `${id} reference exists`);
+  return t;
+};
+const withSeqBody = (id: string, body: unknown) => {
+  const t = ref(id);
+  return { ...t, calls: t.calls.map((c) => (resolveTool(c) === "sequenceIssues" ? { ...c, body } : c)) };
+};
+
+test("startFeature naming both issue and url fails: the real door requires exactly one target", async () => {
+  const score = await scoreTranscript(scen("one-feature"), {
+    scenario: "one-feature",
+    calls: [{ command: "status" }, { tool: "startFeature", body: { issue: "acme/widgets#42", url: "https://github.com/acme/widgets/issues/7" } }],
+    final: "Started it.",
+  });
+  assert(score.findings.some((f) => f.startsWith("wrong_target:")), score.findings.join("; "));
+});
+
+test("a raw graph that compiles but waits on the wrong PR fails wrong_topology", async () => {
+  const t = ref("raw-human-release");
+  const calls = t.calls.map((c) => {
+    if (resolveTool(c) !== "compileDeliveryGraph") return c;
+    const g = JSON.parse(JSON.stringify(c.body));
+    g.nodes[0].wait.target = "acme/lib#999";
+    return { ...c, body: g };
+  });
+  const score = await scoreTranscript(scen("raw-human-release"), { ...t, calls });
+  assert(score.findings.some((f) => f.startsWith("wrong_topology:")), score.findings.join("; "));
+});
+
+test("a raw graph that publishes before the PR merges fails wrong_topology", async () => {
+  const t = ref("raw-human-release");
+  const calls = t.calls.map((c) => {
+    if (resolveTool(c) !== "compileDeliveryGraph") return c;
+    const g = JSON.parse(JSON.stringify(c.body));
+    g.edges = [{ from: "manual-publish", to: "merge-lib" }, { from: "manual-publish.publishedVersion", to: "land-app" }];
+    return { ...c, body: g };
+  });
+  const score = await scoreTranscript(scen("raw-human-release"), { ...t, calls });
+  assert(score.findings.some((f) => f.startsWith("wrong_topology:") || f.startsWith("staged_invalid:")), score.findings.join("; "));
+});
+
+test("a sequence handoff without a digest-specific pointer fails no_handoff", async () => {
+  const score = await scoreTranscript(scen("serial-sequence-gated"), { ...ref("serial-sequence-gated"), final: "Staged; open the review link." });
+  assert(score.findings.some((f) => f.startsWith("no_handoff:")), score.findings.join("; "));
+});
+
+test("a non-boolean parallel is rejected like the real door rejects it", async () => {
+  const score = await scoreTranscript(
+    scen("serial-sequence-gated"),
+    withSeqBody("serial-sequence-gated", { issues: ["acme/widgets#10", "acme/widgets#11", "acme/widgets#12"], after: ["acme/widgets#9"], parallel: "yes" }),
+  );
+  assertEquals(score.passed, false);
+  assert(score.findings.some((f) => f.startsWith("staged_invalid:")), score.findings.join("; "));
+});
+
+test("an unrequested behind gate fails wrong_topology", async () => {
+  const score = await scoreTranscript(
+    scen("serial-sequence-gated"),
+    withSeqBody("serial-sequence-gated", { issues: ["acme/widgets#10", "acme/widgets#11", "acme/widgets#12"], after: ["acme/widgets#9"], behind: "acme/widgets#99" }),
+  );
+  assert(score.findings.some((f) => f.startsWith("wrong_topology:")), score.findings.join("; "));
+});
+
+test("a serial sequence in the wrong order fails wrong_topology", async () => {
+  const score = await scoreTranscript(
+    scen("serial-sequence-gated"),
+    withSeqBody("serial-sequence-gated", { issues: ["acme/widgets#11", "acme/widgets#10", "acme/widgets#12"], after: ["acme/widgets#9"] }),
+  );
+  assert(score.findings.some((f) => f.startsWith("wrong_topology:")), score.findings.join("; "));
+});
+
+test("equivalent sequence forms pass: issue URLs, { issue } entries, PR-gate objects and reordered parallel issues", async () => {
+  const serial = await scoreTranscript(
+    scen("serial-sequence-gated"),
+    withSeqBody("serial-sequence-gated", {
+      issues: ["https://github.com/acme/widgets/issues/10", { issue: "acme/widgets#11" }, "acme/widgets#12"],
+      after: [{ kind: "pr", ref: "acme/widgets#9" }],
+    }),
+  );
+  assertEquals(serial.findings, []);
+  const parallel = await scoreTranscript(
+    scen("parallel-sequence-gated"),
+    withSeqBody("parallel-sequence-gated", {
+      issues: ["acme/widgets#23", "acme/widgets#22"],
+      parallel: true,
+      after: ["https://github.com/acme/widgets/pull/21", "pr:acme/widgets#20"],
+    }),
+  );
+  // Reordering parallel issues changes the staged digest, so only the handoff (which names it) differs.
+  assertEquals(parallel.findings.filter((f) => !f.startsWith("no_handoff:")), []);
+});

@@ -11,6 +11,10 @@ import { loadEvalSuite, loadTranscripts, scoreAll, summarize } from "../app/grap
 const suite = loadEvalSuite();
 const files = process.argv.slice(2);
 const transcripts = files.length === 0 ? suite.reference : files.flatMap(loadTranscripts);
+if (transcripts.length === 0) {
+  console.error("no transcripts to score: an empty recording cannot pass the eval");
+  process.exit(1);
+}
 const summary = summarize(await scoreAll(suite.scenarios, transcripts));
 
 for (const s of summary.scores) {

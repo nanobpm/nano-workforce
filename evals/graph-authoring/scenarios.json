@@ -66,7 +66,14 @@
       "id": "raw-human-release",
       "kind": "raw-graph",
       "prompt": "Merge PR acme/lib#101, then a human publishes the package with an OTP, then PR acme/app#303 picks up that version and merges.",
-      "expect": { "tool": "compileDeliveryGraph" }
+      "expect": {
+        "tool": "compileDeliveryGraph",
+        "steps": [
+          { "kind": "wait", "target": "acme/lib#101" },
+          { "kind": "human" },
+          { "kind": "agent", "repository": "acme/app", "mentions": "acme/app#303" }
+        ]
+      }
     },
     {
       "id": "diamond-already-staged",
