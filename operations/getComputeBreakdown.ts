@@ -1,5 +1,5 @@
 // GET /app/api/compute/breakdown → operationId `getComputeBreakdown` (issue #1557). Compute usage
-// grouped by command, kind, scope, repo, model, agent, worker, stage or status, from the canonical
+// grouped by command, kind, scope, repo, model, agent, worker, stage, status or repoSource, from the canonical
 // `computeBreakdown` (app/computeUsage.ts); `d8ctl … compute breakdown`. Read-only.
 import { COMPUTE_DIMENSIONS, computeAuthorized, computeBreakdown, parseComputeDimension, parseComputeFilters, parseComputeRange } from "../app/computeUsage.ts";
 import { defineOperation } from "../nano-generated/operations.ts";

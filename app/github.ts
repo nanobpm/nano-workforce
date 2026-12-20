@@ -14,7 +14,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import type { EnqueuePostAttempt } from "./enqueueComment.ts";
-import { GithubReadError, githubCancelSignal, githubDeadlineMs, githubFetch, githubHttpErrorFrom, isReadOnlyGhCommand, recordGithubQuota, recordGithubQuotaFromRateLimit, retryAtFromHeaders, retryTransientGithub, scopedReadRetry, type TransientRetryOpts, throwOnGraphqlErrors } from "./githubTransient.ts";
+import { classifyGithubError, GithubReadError, githubCancelSignal, githubDeadlineMs, githubFetch, githubHttpErrorFrom, isReadOnlyGhCommand, recordGithubQuota, recordGithubQuotaFromRateLimit, retryAtFromHeaders, retryTransientGithub, scopedReadRetry, type TransientRetryOpts, throwOnGraphqlErrors } from "./githubTransient.ts";
 import { attributedSite, ghCommandClass, ghCommandPool, graphqlCostOfText, isRateLimited, recordGithubCall, requireSite, withRateLimitCost } from "./githubUsage.ts";
 import { isAmbiguousMergeSignal, isConfirmedMerged, isMergedOnGitHub } from "./mergedTruth.ts";
 
@@ -1988,7 +1988,9 @@ export async function cancelPendingAutoMerge(
 
 /** Resolve ONE review thread by its GraphQL node id (`resolveReviewThread`, issue #1629). `true` when
  * GitHub confirms the thread resolved, `false` on a refused/errored mutation, `null` with no usable
- * transport. Never throws. Runs under the PR write fence (`withPrWrite`) so a snapshot cached before
+ * transport. A TRANSIENT failure (network, timeout, 5xx, rate limit — incl. an HTTP-200 GraphQL
+ * `RATE_LIMITED`) is rethrown so the caller re-polls and re-validates the thread before retrying,
+ * instead of treating it as a definitive refusal (issue #1661). Runs under the PR write fence (`withPrWrite`) so a snapshot cached before
  * the resolution is dropped and no merge poll reuses the stale unresolved-thread count. */
 export async function resolveReviewThread(
   repo: string,
@@ -2004,13 +2006,17 @@ async function resolveReviewThreadUnfenced(threadId: string, token: string, time
   const call = await strictGraphql(token, timeoutMs);
   if (call === null) return null;
   try {
+    // ONE attempt, no in-process retry: a retry here would skip the caller's fresh-thread read and
+    // ownership guard. A transient failure is rethrown so the caller re-polls, and the next pass re-runs
+    // the WHOLE guarded operation (re-read + disposition + ownership) before mutating again.
     const res = await call("mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{isResolved}}}", { id: threadId });
     const thread =
       isRecord(res) && isRecord(res.data) && isRecord(res.data.resolveReviewThread) && isRecord(res.data.resolveReviewThread.thread)
         ? res.data.resolveReviewThread.thread
         : null;
     return thread !== null && thread.isResolved === true;
-  } catch {
+  } catch (err) {
+    if (classifyGithubError(err).transient) throw err;
     return false;
   }
 }
@@ -2043,6 +2049,11 @@ async function strictGraphql(token: string, timeoutMs: number): Promise<StrictGr
   };
   return async (query, vars) => {
     const res = await rawCall(query, vars);
+    // An HTTP-200 GraphQL RATE_LIMITED payload is a TRANSIENT failure: surface it as the classified
+    // rate-limit error (not the generic one below) so callers re-poll rather than fail definitively.
+    if (isRecord(res) && Array.isArray(res.errors) && res.errors.some((e) => isRecord(e) && e.type === "RATE_LIMITED")) {
+      throwOnGraphqlErrors(res);
+    }
     if (!isRecord(res) || ("errors" in res && res.errors != null && !(Array.isArray(res.errors) && res.errors.length === 0))) {
       throw new Error("GraphQL response carried errors");
     }
@@ -3601,7 +3612,52 @@ export function isNotFoundMessage(msg: string): boolean {
  * transport), `"stranded"` a draft toggle converted the PR to draft but could not mark it ready again,
  * `"held"` a draft toggle found the PR already draft (or could not prove its convert was its own), so it
  * left the draft alone — never mark ready / reopen a draft the app did not demonstrably create. */
-export type FreshHeadRunResult = boolean | "stranded" | "held";
+/** `"unconfirmed"` (reopen only, PR #1673 review): an ambiguous close failure whose outcome could not be
+ * read back — the close MAY have landed. The caller keeps its intent marker for reconciliation/escalation. */
+export type FreshHeadRunResult = boolean | "stranded" | "held" | "closed" | "unconfirmed";
+
+/** Bounds for {@link reopenPullRequestWithRetry} (issue #1257). */
+export interface ReopenRetryOpts {
+  /** Total reopen attempts (default 4). */
+  attempts?: number;
+  /** First backoff delay; doubles per attempt (default 2 s). */
+  baseDelayMs?: number;
+  sleep?: (ms: number) => Promise<void>;
+  /** The `gh` runner; tests inject it. Defaults to {@link runGh} with the fresh-head-run deadline. */
+  gh?: (args: string[]) => Promise<string>;
+}
+
+/** Reopen a PR that nwf itself closed, retrying with exponential backoff (issue #1257). A failed
+ * `gh pr reopen` may still have landed (lost response), so after each failure the PR's state is
+ * re-read: OPEN counts as success. Returns `false` only when every attempt failed and the PR is not
+ * confirmed open — the caller must then escalate, never treat the PR as abandoned. Never throws. */
+export async function reopenPullRequestWithRetry(repo: string, number: number | string, opts: ReopenRetryOpts = {}): Promise<boolean> {
+  // Fenced like every PR mutation: a cached CLOSED snapshot must not outlive a successful reopen.
+  return await withPrWrite(repo, number, () => reopenPullRequestWithRetryUnfenced(repo, number, opts));
+}
+
+async function reopenPullRequestWithRetryUnfenced(repo: string, number: number | string, opts: ReopenRetryOpts): Promise<boolean> {
+  const n = String(number);
+  const gh = opts.gh ?? ((args: string[]) => runGh(args, { site: "github.ensure-fresh-head-run", timeoutMs: FRESH_HEAD_RUN_TIMEOUT_MS }));
+  const attempts = Math.max(1, opts.attempts ?? 4);
+  const base = opts.baseDelayMs ?? 2_000;
+  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  for (let i = 0; i < attempts; i++) {
+    if (i > 0) await sleep(base * 2 ** (i - 1));
+    try {
+      await gh(["pr", "reopen", n, "--repo", repo]);
+      return true;
+    } catch {
+      try {
+        const v: unknown = JSON.parse(await gh(["pr", "view", n, "--repo", repo, "--json", "state"]));
+        if (v !== null && typeof v === "object" && Reflect.get(v, "state") === "OPEN") return true;
+      } catch {
+        // unreadable — retry the reopen
+      }
+    }
+  }
+  return false;
+}
 
 /** Deadline for every `gh` write in {@link ensureFreshHeadRun} (PR #1480 review): the poll loop awaits
  * these, so an unbounded hung `gh` would block reconciliation for every PR. */
@@ -3612,14 +3668,51 @@ export const FRESH_HEAD_RUN_TIMEOUT_MS = 30_000;
  * fresh run). gh transport only — headless token mode can't reliably drive these, so it no-ops
  * (the poller then simply keeps waiting, i.e. today's behaviour). Best-effort: resolves even on
  * failure so a transient error never wedges the merge-loop. */
+/** Clock-skew allowance when matching a PR's `closedAt` against the local close-request time. */
+const CLOSE_EVIDENCE_SKEW_MS = 5_000;
+
+/** `gh pr close` on an already-closed PR exits 0 with this diagnostic (PR #1673 review): a no-op close. */
+export function isAlreadyClosedNoop(stderr: string, stdout = ""): boolean {
+  return /^\s*!?\s*Pull request\b.*\bis already closed\s*$/im.test(`${stderr}\n${stdout}`);
+}
+
+/** Whether the PR is CLOSED with a `closedAt` at or after `sinceMs`; `null` when the state is UNREADABLE
+ * (unknown outcome — never conflated with a disproven close, PR #1673 review). */
+async function closedSince(n: string, repo: string, sinceMs: number): Promise<boolean | null> {
+  let v: unknown;
+  try {
+    v = JSON.parse(await runGh(["pr", "view", n, "--repo", repo, "--json", "state,closedAt"], { site: "github.ensure-fresh-head-run", timeoutMs: FRESH_HEAD_RUN_TIMEOUT_MS }));
+  } catch {
+    return null;
+  }
+  if (v === null || typeof v !== "object") return null;
+  const state = Reflect.get(v, "state");
+  if (state !== "CLOSED" && state !== "MERGED" && state !== "OPEN") return null;
+  const at = Date.parse(String(Reflect.get(v, "closedAt") ?? ""));
+  return state === "CLOSED" && Number.isFinite(at) && at >= sinceMs;
+}
+
+/** Pure (PR #1673 review): whether a failed `gh pr close` is AMBIGUOUS (timeout, network, 5xx —
+ * GitHub may have applied it) rather than a definite refusal (auth/permission/not-found), via the shared
+ * GitHub failure classifier. Rate-limit refusals are definite (never applied). Only an ambiguous failure may be reconciled against the PR's state. */
+export function isAmbiguousCloseFailure(stderr: string, timedOut: boolean): boolean {
+  const f = classifyGithubError(new GithubReadError(stderr.trim() || "gh pr close failed", { timedOut }));
+  // A rate-limit refusal is transient but DEFINITE: GitHub rejected the request, so the close never
+  // landed and a recent human close must not be adopted as app-owned (PR #1673 review).
+  return f.transient && f.cause !== "rate-limit" && f.cause !== "secondary-rate-limit";
+}
+
 export async function ensureFreshHeadRun(
   repo: string,
   number: number | string,
   action: FreshHeadRunAction,
   onConverted?: () => Promise<void>,
   verifyConverted?: () => Promise<boolean | null>,
+  onClosing?: () => Promise<void>,
+  reopenOpts?: ReopenRetryOpts,
+  onClosed?: () => Promise<void>,
 ): Promise<FreshHeadRunResult> {
-  return await withPrWrite(repo, number, () => ensureFreshHeadRunUnfenced(repo, number, action, onConverted, verifyConverted));
+  return await withPrWrite(repo, number, () => ensureFreshHeadRunUnfenced(repo, number, action, onConverted, verifyConverted, onClosing, reopenOpts, onClosed));
 }
 
 async function ensureFreshHeadRunUnfenced(
@@ -3631,6 +3724,13 @@ async function ensureFreshHeadRunUnfenced(
   // convert (`gh pr ready --undo` exits 0 on an already-draft PR). `false` → leave the draft alone.
   // `null` = the proof is UNREADABLE right now (not disproven).
   verifyConverted?: () => Promise<boolean | null>,
+  // Reopen only (issue #1257): persists the app's "I am closing this PR" marker BEFORE the close, so a
+  // crash or a failed reopen leaves durable evidence the merge path reopens from. Throws → no close.
+  onClosing?: () => Promise<void>,
+  reopenOpts?: ReopenRetryOpts,
+  // Reopen only: records that the close LANDED (vs. intent only), so an OPEN PR carrying the intent
+  // marker is re-nudged rather than treated as a completed close+reopen.
+  onClosed?: () => Promise<void>,
 ): Promise<FreshHeadRunResult> {
   if (!(await useGh())) return false;
   const n = String(number);
@@ -3700,8 +3800,30 @@ async function ensureFreshHeadRunUnfenced(
         }
       }
     } else {
-      await gh(["pr", "close", n, "--repo", repo]);
-      await gh(["pr", "reopen", n, "--repo", repo]);
+      // Issue #1257: once the close landed the PR MUST come back open — a swallowed reopen failure
+      // silently abandoned finished work. Retry with backoff; if it still fails report "closed" so
+      // the caller keeps its reopen-pending marker and the merge path reopens or escalates.
+      if (onClosing) await onClosing();
+      // PR #1673 review: only a close THIS call performed may authorize recovery. `gh pr close` exits 0
+      // on an already-closed PR (a person closed it after the caller's OPEN snapshot) with an
+      // `is already closed` diagnostic, and a definite refusal (non-timeout failure) closed nothing —
+      // neither is ours, so neither records the confirmed-close marker or reopens.
+      const closeStarted = Date.now();
+      const close = await runGhIncluding(["pr", "close", n, "--repo", repo], { site: "github.ensure-fresh-head-run", timeoutMs: FRESH_HEAD_RUN_TIMEOUT_MS });
+      if (close.ok && isAlreadyClosedNoop(close.stderr, close.stdout)) return false;
+      if (!close.ok) {
+        // PR #1673 review: a DEFINITE refusal (auth/permission/not-found) closed nothing — a CLOSED state read
+        // afterwards is someone else's close, so never reconcile it as ours. Only an AMBIGUOUS failure
+        // (timeout/network/5xx — GitHub may have applied it) is reconciled with evidence of THIS close:
+        // CLOSED with a `closedAt` no earlier than the request (minus clock skew). An unreadable outcome is
+        // "unconfirmed" (not disproven): the caller keeps its intent marker for escalation.
+        if (!isAmbiguousCloseFailure(close.stderr, close.timedOut)) return false;
+        const landed = await closedSince(n, repo, closeStarted - CLOSE_EVIDENCE_SKEW_MS);
+        if (landed === null) return "unconfirmed";
+        if (!landed) return false;
+      }
+      if (onClosed) await onClosed().catch(() => undefined);
+      return (await reopenPullRequestWithRetryUnfenced(repo, n, reopenOpts ?? { gh })) ? true : "closed";
     }
     return true;
   } catch {
@@ -5116,6 +5238,9 @@ export async function fetchGithubRequiredChecks(repo: string, token: string): Pr
 
 /** Max pages (100 runs each) of merge-group runs scanned since an enqueue. */
 const MERGE_GROUP_RUN_MAX_PAGES = 10;
+/** Bounded page budget for a failing job's check-run annotations (100 per page): a failure annotation
+ * past the first page (behind warnings/notices) is still evidence (issue #1433 review). */
+const MERGE_GROUP_ANNOTATION_MAX_PAGES = 5;
 
 /** Pure: a run/job conclusion that evicts a merge group — `failure` or `timed_out` (issue #1391). */
 export function isMergeGroupFailureConclusion(conclusion: string | null | undefined): boolean {
@@ -5132,7 +5257,7 @@ export async function fetchMergeGroupFailures(
   prNumber: number | string,
   since: string | null,
   token: string,
-): Promise<{ failures: { name: string; excerpt: string; workflowId?: string }[]; group: string } | null> {
+): Promise<{ failures: { name: string; excerpt: string; workflowId?: string }[]; group: string; complete: boolean } | null> {
   const get = async (path: string, raw = false): Promise<string | null> => {
     if (await useGh()) return await runGh(["api", path], { site: "github.fetch-merge-group-failures", timeoutMs: 30_000 });
     if (!token) return null;
@@ -5143,17 +5268,19 @@ export async function fetchMergeGroupFailures(
     if (!r.ok) throw await githubHttpErrorFrom(r);
     return await r.text();
   };
-  // Page through EVERY completed merge-group run since the enqueue (a fixed repository-wide page
-  // could hide this PR's group behind newer unrelated failures), keeping the failed ones — `failure`
-  // AND `timed_out`: a group whose required check keeps timing out is an eviction too.
+  // Page through EVERY merge-group run since the enqueue (a fixed repository-wide page could hide
+  // this PR's group behind newer unrelated failures), keeping the failed ones — `failure` AND
+  // `timed_out`: a group whose required check keeps timing out is an eviction too — AND the still
+  // active ones (issue #1433): a run whose failing job already completed while a sibling job still
+  // runs carries that job's evidence now; its failing jobs are picked per job below.
   const sinceMs = since === null ? Number.NEGATIVE_INFINITY : Date.parse(since);
   const createdQ = since !== null && Number.isFinite(sinceMs) ? `&created=${encodeURIComponent(`>=${new Date(sinceMs).toISOString()}`)}` : "";
-  const runs: { id?: number; workflow_id?: number; head_branch?: string; created_at?: string; conclusion?: string | null }[] = [];
+  const runs: { id?: number; workflow_id?: number; head_branch?: string; created_at?: string; status?: string | null; conclusion?: string | null }[] = [];
   for (let page = 1; page <= MERGE_GROUP_RUN_MAX_PAGES; page++) {
-    const runsText = await get(`repos/${repo}/actions/runs?event=merge_group&status=completed&per_page=100&page=${page}${createdQ}`);
+    const runsText = await get(`repos/${repo}/actions/runs?event=merge_group&per_page=100&page=${page}${createdQ}`);
     if (runsText === null) return null;
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
-    const batch = (JSON.parse(runsText) as { workflow_runs?: { id?: number; workflow_id?: number; head_branch?: string; created_at?: string; conclusion?: string | null }[] }).workflow_runs ?? [];
+    const batch = (JSON.parse(runsText) as { workflow_runs?: { id?: number; workflow_id?: number; head_branch?: string; created_at?: string; status?: string | null; conclusion?: string | null }[] }).workflow_runs ?? [];
     runs.push(...batch);
     if (batch.length < 100) break;
   }
@@ -5161,7 +5288,7 @@ export async function fetchMergeGroupFailures(
     (r) =>
       typeof r.id === "number" &&
       (r.head_branch ?? "").startsWith("gh-readonly-queue/") &&
-      isMergeGroupFailureConclusion(r.conclusion) &&
+      (isMergeGroupFailureConclusion(r.conclusion) || (r.status !== "completed" && r.status !== undefined && r.status !== null)) &&
       !(Date.parse(r.created_at ?? "") < sinceMs),
   );
   if (recent.length === 0) return null;
@@ -5171,24 +5298,59 @@ export async function fetchMergeGroupFailures(
   const group = chosen[0].head_branch ?? "";
   // Every failed workflow run of that ONE merge-group commit (several workflows may run per group).
   const failures: { name: string; excerpt: string; workflowId?: string }[] = [];
+  // `complete` is false while ANY run (or job) of the group is still active: a sibling may yet fail
+  // in this PR's own files, so the consumer must not finalize an innocence decision on it.
+  let complete = true;
   for (const run of chosen.filter((r) => r.head_branch === group)) {
+    if (run.status !== "completed") complete = false;
     const jobsText = await get(`repos/${repo}/actions/runs/${run.id}/jobs?per_page=100`);
-    if (jobsText === null) continue;
+    if (jobsText === null) {
+      complete = false;
+      continue;
+    }
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
     const jobs = (JSON.parse(jobsText) as { jobs?: { id?: number; name?: string; conclusion?: string | null }[] }).jobs ?? [];
     for (const job of jobs) {
+      if (job.conclusion === null || job.conclusion === undefined) complete = false;
       if (!isMergeGroupFailureConclusion(job.conclusion) || !job.name) continue;
-      let excerpt = "";
+      // Evidence (issue #1433): the job's check-run annotations (readable as soon as THAT job
+      // completes — a job id is its check-run id) plus its own log. An empty result is "evidence
+      // unavailable", never "names nobody": attribution then stays `unattributed` (counted).
+      const parts: string[] = [];
+      // Per-page best-effort: a later page that fails or is malformed stops pagination but keeps
+      // the evidence already read from earlier pages.
+      const all: unknown[] = [];
+      for (let page = 1; page <= MERGE_GROUP_ANNOTATION_MAX_PAGES; page++) {
+        let batch: unknown;
+        try {
+          const text = await get(`repos/${repo}/check-runs/${job.id}/annotations?per_page=100&page=${page}`);
+          if (text === null) break;
+          batch = JSON.parse(text);
+        } catch {
+          break;
+        }
+        if (!Array.isArray(batch)) break;
+        all.push(...batch);
+        if (batch.length < 100) break;
+      }
+      // Attribution reads EVERY fetched failure annotation (no line cap): a culprit line past the
+      // display limit must not be dropped (display clipping happens at the audit/prompt layer).
+      const ann = annotationExcerpt(JSON.stringify(all), Number.POSITIVE_INFINITY);
+      if (ann !== "") parts.push(ann);
       try {
-        const log = (await get(`repos/${repo}/actions/jobs/${job.id}/logs`, true)) ?? "";
-        excerpt = logExcerpt(log);
+        const log = logExcerpt((await get(`repos/${repo}/actions/jobs/${job.id}/logs`, true)) ?? "", Number.POSITIVE_INFINITY);
+        if (log !== "") parts.push(log);
       } catch {
         // best-effort: the check name alone still drives the decision
       }
+      const excerpt = parts.join("\n");
+      if (excerpt === "") console.warn(`[merge-group] ${repo} ${group} job ${job.name}: failure evidence unavailable (no annotations, empty log)`);
       failures.push(typeof run.workflow_id === "number" ? { name: job.name, excerpt, workflowId: String(run.workflow_id) } : { name: job.name, excerpt });
     }
   }
-  return { failures, group };
+  // Only active runs and none with a completed failing job yet: no failure evidence of OUR group.
+  if (failures.length === 0 && !chosen.some((r) => r.head_branch === group && isMergeGroupFailureConclusion(r.conclusion))) return null;
+  return { failures, group, complete };
 }
 
 /** Issue #1474: the live trial-merge runner behind `EvictionPorts.trialMergeAlone` — reads this PR's
@@ -5268,14 +5430,74 @@ export async function fetchTrialMergeAlone(
   return trialMergeFromPrRuns({ checks, mergeable, baseTipAt, jobs, incompleteRuns });
 }
 
+/** Pure (issue #1433): check-run annotations JSON → `path:line: message` lines, FAILURE level only
+ * (a warning/notice establishes nothing about who broke the group, so it never feeds attribution).
+ * A multiline message keeps its continuation lines (e.g. a migration-check header followed by the
+ * colliding filenames), within the `max`-line budget. */
+export function annotationExcerpt(json: string, max = 25): string {
+  if (json.trim() === "") return "";
+  let arr: unknown;
+  try {
+    arr = JSON.parse(json);
+  } catch {
+    return "";
+  }
+  if (!Array.isArray(arr)) return "";
+  const lines: string[] = [];
+  for (const a of arr) {
+    if (typeof a !== "object" || a === null) continue;
+    const o = new Map(Object.entries(a));
+    const level = o.get("annotation_level");
+    if (level !== "failure") continue;
+    const path = o.get("path");
+    const line = o.get("start_line");
+    const msg = o.get("message");
+    const where = typeof path === "string" && path !== "" && path !== ".github" ? `${path}${typeof line === "number" ? `:${line}` : ""}: ` : "";
+    const msgLines = (typeof msg === "string" ? msg.split(/\r?\n/) : []).filter((l) => l.trim() !== "");
+    const text = `${where}${msgLines[0] ?? ""}`.trim();
+    if (text !== "") lines.push(text, ...msgLines.slice(1).map((l) => l.trimEnd()));
+  }
+  return lines.slice(0, max).join("\n");
+}
+
+/** A test/report row that records SUCCESS (issue #1433 review): the unit runner's per-file `ok`
+ * row and its "slowest" timing report (`scripts/run-unit-tests.ts`), a TAP `ok N` assertion, and a
+ * TAP `# pass`/`# fail 0` summary. Such rows name files that PASSED, so they are never failure
+ * evidence — neither as a trigger (a filename containing "fail") nor as trailing context. */
+function isSuccessRow(line: string): boolean {
+  const l = line.trim();
+  return /^ok\s+[\d.]+s\s+\S/.test(l) || /^[\d.]+s\s+\S+$/.test(l) || /^ok\s+\d+\b/.test(l) || /^#\s*(pass|fail\s+0$|todo|skipped|cancelled\s+0$)/i.test(l);
+}
+
+/** A TAP `# Subtest: <name>` heading only names a file; whether it failed is decided by its result
+ * row (`ok N - <name>` / `not ok N - <name>`). Drop a heading whose matching result is `ok`, so a
+ * passing file named e.g. `failover.test.ts` is never failure evidence (issue #1433 review). A
+ * heading with no result row (truncated log) is kept: absence of a pass is not a pass. */
+function dropPassingSubtestHeadings(lines: string[]): string[] {
+  const drop = new Set<number>();
+  lines.forEach((l, i) => {
+    const m = /^(\s*)# Subtest: (.+?)\s*$/.exec(l);
+    if (m === null) return;
+    const [, indent, name] = m;
+    for (let j = i + 1; j < lines.length; j++) {
+      const r = /^(\s*)(not )?ok \d+ - (.+?)\s*(#.*)?$/.exec(lines[j]);
+      if (r === null || r[1] !== indent || r[3] !== name) continue;
+      if (r[2] === undefined) drop.add(i);
+      return;
+    }
+  });
+  return lines.filter((_, i) => !drop.has(i));
+}
+
 /** Pure: the error-bearing tail of a job log (timestamps stripped), at most `max` lines. Each
  * error-bearing line keeps `context` following lines, so a multiline diagnostic (e.g.
  * check-migrations' header line followed by `prefix … is used by …: <files>`) keeps its evidence. */
 export function logExcerpt(log: string, max = 25, context = 3): string {
-  const lines = log
+  const raw = log
     .split(/\r?\n/)
     .map((l) => l.replace(/^\d{4}-\d{2}-\d{2}T[\d:.]+Z\s?/, ""))
     .filter((l) => l.trim() !== "" && !l.startsWith("##[group]") && !l.startsWith("##[endgroup]"));
+  const lines = dropPassingSubtestHeadings(raw).filter((l) => !isSuccessRow(l));
   const keep = new Set<number>();
   lines.forEach((l, i) => {
     if (!/error|fail|duplicate|✖|not ok/i.test(l)) return;
@@ -5401,4 +5623,48 @@ export async function fetchBaseRequiresLinearHistory(
   // one unreadable leaves "no rule" unproven, so answer null (unknown) rather than false (merge).
   if (Array.isArray(rules) && typeof protection === "object" && protection !== null) return false;
   return null;
+}
+
+/** One issue's start-time metadata — title, body and label names — read in ONE GitHub call (issue
+ * #1723). A feature start used to read the same issue three times (body for declared dependencies,
+ * labels for the SLA, title for the grid), two of them while holding the per-repo lock. Best-effort and
+ * bounded like {@link fetchIssueBody}: null on any failure, so a caller falls back to its defaults. */
+export interface IssueMeta {
+  title: string | null;
+  body: string | null;
+  labels: string[];
+}
+
+export function parseIssueMeta(j: unknown): IssueMeta | null {
+  if (j === null || typeof j !== "object") return null;
+  const title = "title" in j && typeof j.title === "string" ? j.title : null;
+  const body = "body" in j && typeof j.body === "string" ? j.body : null;
+  const raw: unknown = "labels" in j ? j.labels : [];
+  const labels = Array.isArray(raw)
+    ? raw.flatMap((l: unknown) => (l !== null && typeof l === "object" && "name" in l && typeof l.name === "string" ? [l.name] : []))
+    : [];
+  return { title, body, labels };
+}
+
+export async function fetchIssueMeta(
+  repo: string,
+  number: number | string,
+  token: string,
+  timeoutMs: number = ISSUE_BODY_TIMEOUT_MS,
+): Promise<IssueMeta | null> {
+  try {
+    if (await useGh()) {
+      const out = await runGh(["issue", "view", String(number), "--repo", repo, "--json", "title,body,labels"], { site: "github.fetch-issue-meta", timeoutMs });
+      return parseIssueMeta(JSON.parse(out));
+    }
+    if (!token) return null;
+    const r = await githubFetch(`https://api.github.com/repos/${repo}/issues/${number}`, { site: "github.fetch-issue-meta",
+      headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!r.ok) return null;
+    return parseIssueMeta(await r.json());
+  } catch {
+    return null;
+  }
 }

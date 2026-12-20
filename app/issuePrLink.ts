@@ -169,7 +169,7 @@ async function listIssueCommentBodies(
 
 /** Post one comment on an issue. Returns whether GitHub accepted it; `false` when no transport is
  *  usable or EITHER transport rejected or threw (a connection failure is normalised, never thrown). */
-async function postIssueComment(
+export async function postIssueComment(
   repo: string,
   issueNumber: number,
   body: string,

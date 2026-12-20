@@ -337,6 +337,10 @@ test("handler: the escalation-steward opt-in is resolved from the DURABLE delive
     );
     assertEquals(created.length, 1, "the PR was enrolled");
     assertEquals(created[0]?.variables?.autoResolveEscalations, true, "the durable run row's opt-in wins over the clobbered process variable");
+    // The enrolled PR roots on the owning RUN's key (root_request_key = run_key), not the connector's
+    // dedupe key, so run read models / compute evaluation attribute it to its run.
+    assertEquals(created[0]?.variables?.rootRequestKey, "run-1");
+    assertEquals(stores.pull_requests.rows[0]?.root_request_key, "run-1");
   });
 });
 
@@ -351,6 +355,7 @@ test("handler: the escalation-steward opt-in FAILS CLOSED when no delivery_graph
     );
     assertEquals(created.length, 1, "the PR was still enrolled");
     assertEquals(created[0]?.variables?.autoResolveEscalations, false, "no durable run row ⇒ fail closed to opted-out, never trust the process variable");
+    assertEquals(created[0]?.variables?.rootRequestKey, "PI-graph:n2", "no owning run ⇒ lineage falls back to the stable dedupe key");
   });
 });
 

@@ -302,6 +302,12 @@ export const PORTS: readonly PortEntry[] = [
       "arbitrary-graph / explicit-join builder upstream in @nanobpm/workflow (nano-ide).",
   },
   {
+    model: "prerequisite-wait",
+    blockedReason:
+      `${MULTI_START_END_BLOCK} (prerequisite-wait: 2 starts, 3 ends counting its embedded poll ` +
+      "subProcess; also an interrupting timer boundary event on that subProcess, which defineFlow cannot express)",
+  },
+  {
     model: "issue-labelling",
     blockedReason:
       "blocked (timer start + agent-task marker + gateway merge, issue #896): its start event is a " +

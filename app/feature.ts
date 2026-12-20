@@ -30,6 +30,7 @@ import { blockedOnOf, deriveEffectiveSettings, type EffectiveSettings } from "./
 import { freezeFollowUpPolicyOntoPr, recordPriorRunPr } from "./followUpPolicy.ts";
 import { coalesceTitle, fetchIssueLabels, fetchIssueTitle } from "./github.ts";
 import { activeStatusesFor, derivedTrackingTable } from "./instanceTracking.ts";
+import { CLAIM_WAIT_TIMEOUT } from "./issueClaim.ts";
 import { parseIssue } from "./issueParse.ts";
 import { issueReadCommand } from "./operatorFeedback.ts";
 import { ESCALATION_SLA_TIMEOUT, normalizeBaseBranch, type ParsedIssue, renderBaseBranchBrief } from "./plan.ts";
@@ -38,6 +39,7 @@ import { requireRepoEnvelopeVars, sliceBranchCreate } from "./repoEnvelope.ts";
 import { LOCK_DRAIN_TIMEOUT } from "./repoLock.ts";
 import { admitRepoLock, releaseRepoLocksOf, releaseSettledChildPrCover, wakeLockWaiter, withRepoLock } from "./repoLockStore.ts";
 import { recordRunAgentSla } from "./runAgentSla.ts";
+import { type StartTimings, timePhase } from "./startTimings.ts";
 
 /** Optional intake-time readiness gate for a feature run (issue #295): the `capability`/`command`/…
  * probes the run must ALL satisfy before its implementation agent is dispatched (parked, durably, at
@@ -825,6 +827,14 @@ export function withFeatureLaunchLock<T>(key: string, fn: () => Promise<T>): Pro
   return run;
 }
 
+/** Optional start inputs (issue #1723). `prefetched` carries the issue title/labels the caller already
+ *  read OUTSIDE the per-repo lock, so the lock is held only for the critical section; `timings`
+ *  collects per-phase latencies for the one per-start timing log line. */
+export interface StartFeatureOptions {
+  prefetched?: { title: string | null; labels: string[] };
+  timings?: StartTimings;
+}
+
 export function startFeature(
   data: DataLayer,
   engine: EngineClient,
@@ -838,6 +848,7 @@ export function startFeature(
   autoResolveEscalations: boolean | undefined = undefined,
   agentSlaOverride: string | null = null,
   exclusive = false,
+  opts: StartFeatureOptions = {},
 ): Promise<StartFeatureResult> {
   // Per-repo admission mutex (PR #1331), inside the per-feature launch lock: the liveness check,
   // restart/re-seed and instance creation are one admission the lock reconciler never interleaves a grant into.
@@ -845,17 +856,23 @@ export function startFeature(
   // flight or being handed off) creates nothing, so it need not queue behind every other holder of the
   // per-repo lock. Only refusals short-circuit here; anything that might create an instance still goes
   // through the locks, where `startFeatureSerialized` re-runs the same checks race-safely.
-  return precheckFeatureRefusal(data, parsed, autoResolveEscalations).then((refused) =>
-    refused ??
-    withFeatureLaunchLock(parsed.planKey.toLowerCase(), () =>
+  return precheckFeatureRefusal(data, parsed, autoResolveEscalations).then((refused) => {
+    if (refused) return refused;
+    // Started AFTER the async precheck so its DB latency is not reported as lock contention.
+    const lockQueuedAt = Date.now();
+    return withFeatureLaunchLock(parsed.planKey.toLowerCase(), () =>
       withRepoLock(
         parsed.repo,
-        () =>
-          startFeatureSerialized(data, engine, parsed, baseBranch, converge, autoMerge, customInstructions, readiness, humanApproval, autoResolveEscalations, agentSlaOverride, exclusive),
+        () => {
+          if (opts.timings) opts.timings.phases.lockWait = (opts.timings.phases.lockWait ?? 0) + (Date.now() - lockQueuedAt);
+          return timePhase(opts.timings, "admission", () =>
+            startFeatureSerialized(data, engine, parsed, baseBranch, converge, autoMerge, customInstructions, readiness, humanApproval, autoResolveEscalations, agentSlaOverride, exclusive, opts),
+          );
+        },
         "start-feature",
       ),
-    ),
-  );
+    );
+  });
 }
 
 /** A start refused because the feature (or its PR run) is still in flight — nothing was created. The
@@ -940,6 +957,7 @@ async function startFeatureSerialized(
   autoResolveEscalationsArg: boolean | undefined = undefined,
   agentSlaOverride: string | null = null,
   exclusive = false,
+  opts: StartFeatureOptions = {},
 ): Promise<StartFeatureResult> {
   // Intake-time readiness gate (issue #295): the probes the run must satisfy before it implements,
   // and the bound its preflight escalation timers fire off. Both are load-bearing together —
@@ -1079,7 +1097,11 @@ async function startFeatureSerialized(
   // row. The label read is best-effort (no labels ⇒ the default), like the title fetch below.
   const agentSla = resolveAgentSla({
     explicit: agentSlaOverride,
-    labels: agentSlaOverride ? [] : await fetchIssueLabels(parsed.repo, parsed.number, process.env.GITHUB_TOKEN ?? ""),
+    labels: agentSlaOverride
+      ? []
+      : opts.prefetched
+        ? opts.prefetched.labels
+        : await timePhase(opts.timings, "githubReads", () => fetchIssueLabels(parsed.repo, parsed.number, process.env.GITHUB_TOKEN ?? "")),
   });
   const implementSla = agentSlaForJobType(agentSla, "senior:feature");
   const ts = now();
@@ -1088,7 +1110,9 @@ async function startFeatureSerialized(
   // interface note); a blank/whitespace fetch counts as missing. A fetch failure never blocks the
   // start (`fetchIssueTitle` returns null on any error).
   const title = coalesceTitle(
-    await fetchIssueTitle(parsed.repo, parsed.number, process.env.GITHUB_TOKEN ?? ""),
+    opts.prefetched
+      ? opts.prefetched.title
+      : await timePhase(opts.timings, "githubReads", () => fetchIssueTitle(parsed.repo, parsed.number, process.env.GITHUB_TOKEN ?? "")),
     parsed.planKey,
   );
   if (trackedExisting) {
@@ -1221,6 +1245,9 @@ async function startFeatureSerialized(
     // (plan-fanout) deliberately DO NOT set this — their `issue` is the shared parent epic, which
     // must never be claimed per-slice.
     claimIssue: true,
+    // The launch generation persisted on the row (`launched_at`) BEFORE this instance exists: the claim
+    // worker fences a replaced launch's delayed job with it while `process_key` is unbound (PR #1669).
+    launchedAt: ts,
     // Seed the agent-result variables so the escalation loop + record worker can reference them
     // before the first `senior:feature` job completes (the harness merges the real values in).
     answer: null,
@@ -1233,6 +1260,9 @@ async function startFeatureSerialized(
     escalationSlaTimeout: ESCALATION_SLA_TIMEOUT,
     // Bound on the repo-lock wait (issue #1318): the `lock-wait` subprocess's drain-timeout boundary.
     lockDrainTimeout: LOCK_DRAIN_TIMEOUT,
+    // Bound on one "wait" answer to the issue-claim lock warning (issue #1349): the `claim-wait`
+    // subprocess's timer boundary re-escalates once it runs out.
+    claimWaitTimeout: CLAIM_WAIT_TIMEOUT,
     escalationAssignee: null,
     // Agent-task liveness SLA (issue #849): bounds the implement-cell's external agent task
     // (`implement-task`) — its interrupting timer boundary evaluates `=agentSlaTimeout` at timer
@@ -1289,7 +1319,9 @@ async function startFeatureSerialized(
     ...requireRepoEnvelopeVars(parsed.repo, base, null, null, prePrBranch),
   };
   await recordRunAgentSla(data, parsed.planKey, agentSla, implementSla);
-  const { processInstanceKey } = await engine.createInstance({ processDefinitionId: FEATURE_PROCESS_ID, variables: seeded });
+  const { processInstanceKey } = await timePhase(opts.timings, "engineCreate", () =>
+    engine.createInstance({ processDefinitionId: FEATURE_PROCESS_ID, variables: seeded }),
+  );
   const processKey = processInstanceKey == null ? null : String(processInstanceKey);
   if (processKey != null) {
     await table.update(parsed.planKey, { process_key: processKey, updated_at: now() });

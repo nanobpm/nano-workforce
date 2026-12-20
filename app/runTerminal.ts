@@ -42,7 +42,7 @@ export const RUN_TRACKED_TABLES = ["pull_requests", "plans", "feature_runs", "de
 
 /** The `instanceTracking` tables that are bookkeeping over a run, not a run themselves: their
  * terminated edge settles a sub-record (`reviewed` / `settled`), not a run outcome. */
-export const BOOKKEEPING_TRACKED_TABLES = ["plan_conformance", "delivery_units"] as const;
+export const BOOKKEEPING_TRACKED_TABLES = ["plan_conformance", "delivery_units", "feature_prerequisites"] as const;
 
 /** The table holding operator-cancel provenance, keyed by engine process-instance key. */
 export const RUN_CANCELLATIONS_TABLE = "run_cancellations";

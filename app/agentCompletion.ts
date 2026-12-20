@@ -34,7 +34,7 @@ import { RELEASE_APPROVAL_ELEMENT, releaseApprovalRejection } from "./releaseGat
 import { mayAutoReplayAdjudication } from "./scopeDecision.ts";
 import { serialTx } from "./serialTx.ts";
 import { TRIAGE_REVIEW_ELEMENT, TRIAGE_REVIEW_FORM } from "./triage.ts";
-import { ACP_PERMISSION_ELEMENT, EMPTY_PLAN_ELEMENT, LOCK_DRAIN_ESCALATION_ELEMENT, PR_MERGE_APPROVAL_ELEMENT, PR_WAIT_ANSWER_ELEMENT, PR_WAIT_MERGE_ANSWER_ELEMENT, READINESS_ESCALATION_ELEMENT, READINESS_ESCALATION_PF_ELEMENT, userTasks } from "./userTasks.ts";
+import { ACP_PERMISSION_ELEMENT, EMPTY_PLAN_ELEMENT, ISSUE_CLAIM_ESCALATION_ELEMENT, LOCK_DRAIN_ESCALATION_ELEMENT, PR_MERGE_APPROVAL_ELEMENT, PR_WAIT_ANSWER_ELEMENT, PR_WAIT_MERGE_ANSWER_ELEMENT, READINESS_ESCALATION_ELEMENT, READINESS_ESCALATION_PF_ELEMENT, userTasks } from "./userTasks.ts";
 
 const now = () => new Date().toISOString();
 
@@ -146,6 +146,8 @@ export const HUMAN_COMPLETABLE_ELEMENTS: ReadonlySet<string> = new Set([
   READINESS_ESCALATION_TASK_ELEMENT,
   // Human-only (issue #1318): abandoning a run whose repo-lock wait timed out is irreversible.
   LOCK_DRAIN_ESCALATION_ELEMENT,
+  // Human-only (issue #1349): taking over an issue another login claimed is a human call.
+  ISSUE_CLAIM_ESCALATION_ELEMENT,
   ACP_PERMISSION_ELEMENT,
   // Human-only (issue #826): never agent-answerable, so it stays OUT of ESCALATION_TASK_ELEMENTS and the
   // fleet can never auto-approve a merge.
@@ -180,6 +182,7 @@ const ESCALATION_FORM_BY_ELEMENT: Readonly<Record<string, string>> = {
   [READINESS_ESCALATION_PF_TASK_ELEMENT]: "readiness-escalation",
   [READINESS_ESCALATION_TASK_ELEMENT]: "readiness-escalation",
   [LOCK_DRAIN_ESCALATION_ELEMENT]: "lock-drain-escalation",
+  [ISSUE_CLAIM_ESCALATION_ELEMENT]: "issue-claim-escalation",
   [PR_MERGE_APPROVAL_ELEMENT]: "merge-approval",
   [FRICTION_SUMMARY_ELEMENT]: FRICTION_SUMMARY_FORM,
   [TRIAGE_REVIEW_ELEMENT]: TRIAGE_REVIEW_FORM,

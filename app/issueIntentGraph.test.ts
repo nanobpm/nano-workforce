@@ -6,6 +6,7 @@ import { validateDeliveryGraph } from "./deliveryGraph.ts";
 import { compileDeliveryGraphSemantic } from "./deliveryGraphCompiler.ts";
 import { parseIssueIntent } from "./issueIntent.ts";
 import { issueIntentNodeIds, lowerIssueIntent, previewIssueIntent } from "./issueIntentGraph.ts";
+import { controlPredecessors } from "../test/bpmnControlFlow.ts";
 
 const REPO = "nanobpm/nano-workforce";
 const intentOf = (issues: unknown[], name = "t") => ({ name, repository: REPO, baseBranch: "main", issues });
@@ -15,33 +16,6 @@ async function preview(input: unknown) {
   const r = await previewIssueIntent(input);
   assert(r.ok, JSON.stringify(r));
   return r;
-}
-
-/** Top-level control flow: for each generated node, the set of generated nodes that DIRECTLY precede
- * it through gateways only (Start is reported as "Start"). Element `n<i>` is the i-th node id in
- * code-unit order (the compiler's deterministic element scheme). */
-function controlPredecessors(bpmn: string, nodeIds: string[]): Map<string, Set<string>> {
-  const sorted = [...nodeIds].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-  const byElement = new Map(sorted.map((id, i) => [`n${i}`, id]));
-  const top = /^(Start|n\d+|gw[a-z]+[A-Za-z0-9_]*)$/;
-  const incoming = new Map<string, string[]>();
-  for (const m of bpmn.matchAll(/<bpmn:sequenceFlow id="[^"]+"(?: name="[^"]*")? sourceRef="([^"]+)" targetRef="([^"]+)"/g)) {
-    const [, s, t] = m;
-    if (!top.test(s) || !top.test(t)) continue;
-    incoming.set(t, [...(incoming.get(t) ?? []), s]);
-  }
-  const resolve = (el: string, seen = new Set<string>()): string[] => {
-    if (seen.has(el)) return [];
-    seen.add(el);
-    return (incoming.get(el) ?? []).flatMap((s) => {
-      if (s === "Start") return ["Start"];
-      const node = byElement.get(s);
-      return node !== undefined ? [node] : resolve(s, seen);
-    });
-  };
-  const out = new Map<string, Set<string>>();
-  for (const [el, id] of byElement) out.set(id, new Set(resolve(el)));
-  return out;
 }
 
 const open = (n: number) => issueIntentNodeIds(n).open;
@@ -136,6 +110,7 @@ test("unsupported shape (beyond the compiler's edge ceiling) is an error mapped 
   for (const e of r.errors) {
     assertEquals(e.code, "graph_invalid");
     assert(typeof e.graphPath === "string");
+    assertEquals(e.graphCode, "too-many-edges");
     assert(e.path === "issues" || e.path.startsWith("issues["));
   }
 });

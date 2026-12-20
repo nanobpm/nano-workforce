@@ -16,6 +16,20 @@
   },
   "instanceTracking": [
     {
+      "table": "feature_prerequisites",
+      "keyField": "process_key",
+      "statusField": "state",
+      "activeStatuses": [
+        "parked"
+      ],
+      "onTerminated": {
+        "set": {
+          "state": "cancelled"
+        }
+      },
+      "pollMs": 5000
+    },
+    {
       "table": "pull_requests",
       "keyField": "process_key",
       "statusField": "status",
@@ -177,6 +191,10 @@
       "handler": "workers/workspace-fault/worker.ts"
     },
     {
+      "taskType": "pr.rebase-failure",
+      "handler": "workers/rebase-failure/worker.ts"
+    },
+    {
       "taskType": "pr.persist-escalation",
       "handler": "workers/persist-escalation/worker.ts"
     },
@@ -207,7 +225,16 @@
     },
     {
       "taskType": "pr.mark-merged",
-      "handler": "workers/mark-merged/worker.ts"
+      "handler": "workers/mark-merged/worker.ts",
+      "timeoutMs": 300000
+    },
+    {
+      "taskType": "pr.detect-prerequisite",
+      "handler": "workers/detect-prerequisite/worker.ts"
+    },
+    {
+      "taskType": "pr.prerequisite-probe",
+      "handler": "workers/prerequisite-probe/worker.ts"
     },
     {
       "taskType": "pr.landed-probe",
@@ -236,6 +263,14 @@
     {
       "taskType": "pr.select-wave",
       "handler": "workers/select-wave/worker.ts"
+    },
+    {
+      "taskType": "pr.issue-claim",
+      "handler": "workers/issue-claim/worker.ts"
+    },
+    {
+      "taskType": "pr.issue-claim-release",
+      "handler": "workers/issue-claim-release/worker.ts"
     },
     {
       "taskType": "pr.slice-branch",

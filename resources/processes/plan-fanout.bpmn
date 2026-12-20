@@ -637,6 +637,7 @@
           <zeebe:calledElement processId="implement-cell" />
           <zeebe:ioMapping>
             <zeebe:input source="=task" target="task" />
+            <zeebe:input source="=true" target="noPark" />
             <zeebe:input source="=planKey" target="subjectKey" />
             <zeebe:input source="=if (is defined(repo)) then repo else null" target="repo" />
             <zeebe:input source="=if (is defined(issue)) then issue else null" target="issue" />

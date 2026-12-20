@@ -596,3 +596,41 @@ test("an incremental tail that fills the budget every pass cannot starve PENDING
   assertEquals(rows(db).find((r) => r.history_item_key === "10")?.commit_status, "COMMITTED");
   assert(raw.prepare("SELECT 1 FROM compute_collect_runs").get() !== undefined);
 });
+
+test("issue #1706: wrapped test invocations reach the breakdown as tests; real mixes stay compound, charged once", async () => {
+  const { computeBreakdown } = await import("./computeUsage.ts");
+  const raw = new DatabaseSync(":memory:");
+  applyMigrationSet(raw, readMigrationSetFromDisk());
+  type P = (string | number | null)[];
+  const db = {
+    exec: (sql: string) => raw.exec(sql),
+    run: (sql: string, p: unknown[] = []) => raw.prepare(sql).run(...(p as P)),
+    all: (sql: string, p: unknown[] = []) => raw.prepare(sql).all(...(p as P)),
+    close: () => raw.close(),
+  } as unknown as SqliteDb;
+  const history = new Map([
+    [
+      "A1",
+      [
+        call("A1", "10", "c1", "TZ=UTC /usr/bin/time -v npm test 2>&1 | ts | tail -50; exit ${PIPESTATUS[0]}"),
+        result("A1", "11", "c1", 300),
+        call("A1", "12", "c2", "ionice -c 3 cargo test -p engine-core || exit 1"),
+        result("A1", "13", "c2", 200),
+        call("A1", "14", "c3", "npm test && cargo test; exit $?"),
+        result("A1", "15", "c3", 100),
+        call("A1", "16", "c4", "npm test; exit $(cat rc)"),
+        result("A1", "17", "c4", 50),
+      ],
+    ],
+  ]);
+  const { engine } = fakeEngine({ instances: [instance("A1", "2026-12-20T00:30:00.000Z")], history });
+  await collectComputeUsage({ db, engine, now: NOW });
+  const by = (dim: "command" | "kind" | "scope") =>
+    Object.fromEntries(computeBreakdown(db, { since: "24h", nowMs: NOW.getTime(), by: dim }).groups.map((g) => [g.key, g.cpuSeconds]));
+  // Each measured command is charged exactly once, to one category: no split, no double count.
+  assertEquals(by("command"), { npm: 0.0003, cargo: 0.0002, compound: 0.0001, unknown: 0.00005 });
+  assertEquals(by("kind"), { test: 0.0005, compound: 0.0001, unknown: 0.00005 });
+  assertEquals(by("scope"), { workspace: 0.0003, package: 0.0002, unknown: 0.00015 });
+  const dump = JSON.stringify(raw.prepare("SELECT * FROM compute_command_usage").all()) + JSON.stringify(raw.prepare("SELECT * FROM compute_tool_calls").all());
+  assert(!dump.includes("PIPESTATUS") && !dump.includes("engine-core") && !dump.includes("ionice"), dump);
+});

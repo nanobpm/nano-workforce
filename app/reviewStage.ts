@@ -5,7 +5,7 @@
 
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { postAssessmentCarriedStrict } from "./assessmentCarry.ts";
-import { afterAssessmentRelease, type CloserLookState, isSameAssessmentWait, NEW_HEAD_TRIGGER, ownedAssessmentWait, readCloserLook, retireAssessmentWait, sameHead, writeCloserLook } from "./closerLook.ts";
+import { afterAssessmentRelease, type CloserLookState, demoteAssessmentWaitIn, isSameAssessmentWait, NEW_HEAD_TRIGGER, ownedAssessmentWait, readCloserLook, retireAssessmentWait, sameHead } from "./closerLook.ts";
 import { loadStewardGrants } from "./closerLookSteward.ts";
 import { makeDefaultReadHead } from "./currentHead.ts";
 import { classifyPrLiveness, fetchBranchHead, fetchPrHead, fetchPrReviews, fetchPrState, hasCopilotWorkStarted, hasPendingCopilotReviewer, isCopilotReviewInFlight, isNotAPullRequestError, removeCopilotReviewer, requestCopilotReview } from "./github.ts";
@@ -16,10 +16,12 @@ import { parsePr } from "./prParse.ts";
 import { type PullRequest, prs } from "./prSubmit.ts";
 import { abandonClosedPr, headReviewState, recordTerminationProvenance, releasePrRunLockBestEffort, terminatePrLoop } from "./prTermination.ts";
 import { READINESS_READY_MESSAGE } from "./readiness.ts";
+import { clearReadinessWait, readinessCorrelationKey, WAIT_KEY_HELD_SQL } from "./readinessWait.ts";
 import { recordRebaseDecision } from "./rebaseReviewCarry.ts";
 import { ENGINE_TERMINAL_STATES } from "./reconcile.ts";
 import { maybeStartRetro } from "./retro.ts";
 import { isReviewStale, isReviewWaitOpen, REVIEW_WAIT_ENDED_OUTCOME, reviewHeadToken } from "./reviewWait.ts";
+import { serialSection, serialTx } from "./serialTx.ts";
 import { now, REVIEW_NUDGE_MS } from "./serviceConfig.ts";
 
 
@@ -135,13 +137,21 @@ export const REVIEW_TIMEOUT_RECONCILE_DEADLINE_MS = 30_000;
 export async function consumeReview(
   data: DataLayer,
   prKey: string,
-  sampled: { lastReviewId: number; processKey: string | number | null | undefined },
+  sampled: { lastReviewId: number; processKey: string | number | null | undefined; waitKey?: string },
   reviewId: number,
 ): Promise<boolean> {
   const owner = sampled.processKey == null ? null : String(sampled.processKey);
-  const r = await data.open().exec(
-    "UPDATE pull_requests SET last_review_id = ?, status = 'converging', updated_at = ? WHERE pr_key = ? AND status = 'waiting_review' AND COALESCE(last_review_id, 0) = ? AND ((? IS NULL AND process_key IS NULL) OR CAST(process_key AS TEXT) = ?)",
-    [reviewId, now(), prKey, sampled.lastReviewId, owner, owner],
+  // Issue #1407 / #1593 review: when the caller sampled the wait's key, the consume only lands while that
+  // SAME wait is still armed — a review selected for K1 can never release a replacement wait K2.
+  const keyGuard = sampled.waitKey === undefined ? "" : ` AND ${WAIT_KEY_HELD_SQL}`;
+  // Serialized on the process-wide write queue (#1593 review): Urban runs a held transaction's awaited
+  // callback on the SAME connection, so an unqueued release could land between a park's row write and
+  // its key write and release the OLD key's wait. No GitHub I/O happens inside the section.
+  const r = await serialSection(() =>
+    data.open().exec(
+      `UPDATE pull_requests SET last_review_id = ?, status = 'converging', updated_at = ? WHERE pr_key = ? AND status = 'waiting_review' AND COALESCE(last_review_id, 0) = ? AND ((? IS NULL AND process_key IS NULL) OR CAST(process_key AS TEXT) = ?)${keyGuard}`,
+      [reviewId, now(), prKey, sampled.lastReviewId, owner, owner, ...(sampled.waitKey === undefined ? [] : [sampled.waitKey, sampled.waitKey])],
+    ),
   );
   return r.changed > 0;
 }
@@ -150,7 +160,16 @@ export async function reconcileReviewTimeout(
   data: DataLayer,
   prKey: string,
   reads: ReviewTimeoutReads,
-  opts: { processInstanceKey?: string | number | null; deadlineMs?: number; canExtend?: boolean; nowMs?: () => number } = {},
+  opts: {
+    processInstanceKey?: string | number | null;
+    deadlineMs?: number;
+    canExtend?: boolean;
+    nowMs?: () => number;
+    /** The job's own `readinessWaitKey` (#1593 review). When set, the reconcile acts ONLY on that wait:
+     * a delayed duplicate of an older timeout job finding a newer wait armed is superseded, and the
+     * consume/cleanup are guarded on this identity, never on whatever key is armed at read time. */
+    waitKey?: string;
+  } = {},
 ): Promise<ReviewTimeoutVerdict> {
   const none = (detail: string, reviewPending = false): ReviewTimeoutVerdict => ({ reviewFound: false, reviewPending, detail });
   const jobOwner = opts.processInstanceKey ?? null;
@@ -164,7 +183,17 @@ export async function reconcileReviewTimeout(
   if (pr.status !== "waiting_review") return none(`PR row is ${pr.status}`);
   const { repo, number } = pr;
   // Snapshot the sampled wait identity now: the CAS below must compare against what THIS pass read.
-  const sampled = { lastReviewId: pr.last_review_id ?? 0, processKey: pr.process_key };
+  const armedKey = await readinessCorrelationKey(data, prKey);
+  if (opts.waitKey !== undefined && opts.waitKey !== armedKey) {
+    // The key moved between the status read and the key read (#1593 review): the poller may have
+    // consumed THIS wait's review (status → converging, key cleared) — recognise that consumption
+    // instead of reporting superseded and escalating a review that was already acted on.
+    const cur = await prs(data).get(prKey);
+    if (cur && !superseded(cur.process_key) && cur.status === "converging" && (await readinessCorrelationKey(data, prKey)) === prKey)
+      return { reviewFound: true, reviewPending: false, detail: "review consumed by the poller during reconcile" };
+    return none("superseded: a newer readiness wait is armed");
+  }
+  const sampled = { lastReviewId: pr.last_review_id ?? 0, processKey: pr.process_key, waitKey: opts.waitKey ?? armedKey };
   const deadlineMs = opts.deadlineMs ?? REVIEW_TIMEOUT_RECONCILE_DEADLINE_MS;
   const clock = opts.nowMs ?? Date.now;
   const startedAt = clock();
@@ -185,6 +214,9 @@ export async function reconcileReviewTimeout(
     if (superseded(cur.process_key)) return none("superseded: row owned by another run");
     if (cur.status === "converging") return { reviewFound: true, reviewPending: false, detail: "review consumed by the poller during reconcile" };
     if (cur.status !== "waiting_review") return none(`PR row is ${cur.status}`);
+    // A re-park may have armed a replacement wait (e.g. an assessment wait) under the same owner during
+    // the reads: this stale timeout must not act (e.g. re-request a review the new wait avoids).
+    if ((await readinessCorrelationKey(data, prKey)) !== sampled.waitKey) return none("superseded: a newer readiness wait is armed");
     return "held";
   };
   try {
@@ -213,6 +245,8 @@ export async function reconcileReviewTimeout(
           const after = await recheck();
           return after === "held" ? none("review consumption lost a concurrent race") : after;
         }
+        // The wait is released through the timer arm (issue #1407): its key is spent.
+        await clearReadinessWait(data, prKey, sampled.waitKey);
         return { reviewFound: true, reviewPending: false, detail: `review ${fresh.id} (${fresh.state ?? "?"})` };
       }
     }
@@ -338,6 +372,10 @@ async function pollReviewWait(data: DataLayer, engine: EngineClient, pr: PullReq
   const { repo, number, pr_key: prKey } = pr;
   const lastId = pr.last_review_id ?? 0;
   try {
+    // Issue #1407 / #1593 review: sample the armed wait's key WITH the wait snapshot (`pr`), before any
+    // async GitHub read — every release below is guarded atomically against this key, so a re-park that
+    // arms a replacement wait meanwhile can never be released (or cleared) by this attempt.
+    const waitKey = await readinessCorrelationKey(data, prKey);
     // #927: a PR that already landed/closed must never resume or re-solicit a review — whatever
     // the review freshness (no review, stale review, OR a head-current one landing after the
     // merge). Check terminal state FIRST — before even fetching reviews, so a failing
@@ -367,10 +405,29 @@ async function pollReviewWait(data: DataLayer, engine: EngineClient, pr: PullReq
         return "ok";
       }
       if (trigger !== null) {
+        // ONE conditional write: release only while the row is still parked by the sampled owner on the
+        // sampled wait key. Losing it means a re-park replaced the wait -> publish nothing.
+        const owner = pr.process_key == null ? null : String(pr.process_key);
+        // Queued like every park transaction (#1593 review) so it can never interleave inside one.
+        // The fenced release AND the conditional demotion commit in ONE transaction (#1593 review): the
+        // demotion only rewrites the record still parked by the sampled job, so a concurrent re-park's
+        // newer 'awaiting' record can never be overwritten by this (older) release.
         const demoted = afterAssessmentRelease(assessment, trigger);
-        if (demoted !== null) writeCloserLook(data, prKey, demoted);
-        await prs(data).update(prKey, { status: "converging", updated_at: now() });
-        await engine.publishMessage({ name: READINESS_READY_MESSAGE, correlationKey: prKey, variables: { ready: true, detail: trigger } });
+        const released = await serialTx(data.open(), async (q) => {
+          const r = await q.exec(
+            `UPDATE pull_requests SET status = 'converging', updated_at = ? WHERE pr_key = ? AND status = 'waiting_review' AND ((? IS NULL AND process_key IS NULL) OR CAST(process_key AS TEXT) = ?) AND ${WAIT_KEY_HELD_SQL}`,
+            [now(), prKey, owner, owner, waitKey, waitKey],
+          );
+          if (r.changed > 0 && demoted !== null) await demoteAssessmentWaitIn(q, prKey, assessment.jobKey, demoted);
+          return r;
+        });
+        if (released.changed === 0) {
+          console.log(`[poller] assessment ${trigger} for ${prKey} lost its wait to a re-park -> not released`);
+          return "ok";
+        }
+        // Correlate on the armed per-wait key (issue #1407), sampled before the release write.
+        await engine.publishMessage({ name: READINESS_READY_MESSAGE, correlationKey: waitKey, variables: { ready: true, detail: trigger } });
+        await clearReadinessWait(data, prKey, waitKey);
         console.log(`[poller] assessment ${trigger} -> ${prKey}`);
         return "ok";
       }
@@ -432,18 +489,21 @@ async function pollReviewWait(data: DataLayer, engine: EngineClient, pr: PullReq
       return "ok";
     }
     if (attemptCancelled()) return "ok";
-    if (!(await consumeReview(data, prKey, { lastReviewId: lastId, processKey: pr.process_key }, fresh.id))) {
+    // The consume is guarded on the wait key sampled with `pr` (issue #1407): a review selected against
+    // this wait's cutoff can never release a replacement wait armed after the sample.
+    if (!(await consumeReview(data, prKey, { lastReviewId: lastId, processKey: pr.process_key, waitKey }, fresh.id))) {
       console.log(`[poller] review ${fresh.id} for ${prKey} consumed concurrently -> not republished`);
       return "ok";
     }
     await engine.publishMessage({
       name: READINESS_READY_MESSAGE,
-      correlationKey: prKey,
+      correlationKey: waitKey,
       // The canonical readiness-signal payload (`ReadinessReady` shape): the gate only needs to
       // know the probe went green. The fresh review's id/state is bookkept above on the PR row,
       // not carried on the message — the convergence-loop consumes only the round increment.
       variables: { ready: true, detail: `review ${fresh.id} (${fresh.state})` },
     });
+    await clearReadinessWait(data, prKey, waitKey);
     console.log(`[poller] review ${fresh.id} (${fresh.state}) -> ${prKey}`);
   } catch (err) {
     console.error(`[poller] ${prKey}: ${err}`);

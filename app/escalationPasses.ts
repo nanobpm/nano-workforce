@@ -21,7 +21,7 @@ import { ESCALATION_STEWARD_PROCESS_ID } from "./escalationSteward.ts";
 import { blockedFeatureQuestion, FEATURE_BLOCKED_ELEMENT, FEATURE_ESCALATION_ELEMENT, featureEscalations, featureRuns, readinessWaitLabel } from "./feature.ts";
 import { FOLLOWUP_REVIEW_ELEMENT, followUpReviewSubjects, openFollowUpReviewKeys } from "./followUps.ts";
 import { FRICTION_PROCESS_ID, FRICTION_SUMMARY_ELEMENT, frictionAppBaseUrl, frictionIntervalMs, frictionRepo, frictionSummaryMayBeOpen, frictionSweepSummary, frictionSweeps } from "./friction.ts";
-import { assessmentAcceptor, assessmentHeadFromQuestion, ESCALATION_CONTEXT_UNAVAILABLE_QUESTION, STEWARD_ACCEPTOR } from "./humanAssessment.ts";
+import { assessmentAcceptor, assessmentAcceptVariables, assessmentHeadFromQuestion, ESCALATION_CONTEXT_UNAVAILABLE_QUESTION, STEWARD_ACCEPTOR } from "./humanAssessment.ts";
 import { escalatedForInstance, ISSUE_LABELLING_REVIEW_ELEMENT, issueLabellingDecisions, labellingReviewQuestion } from "./issueLabelling.ts";
 import { type IssueComment, listIssueComments } from "./issuePrLink.ts";
 import { planReviews, plans } from "./plan.ts";
@@ -32,7 +32,7 @@ import { serialTx } from "./serialTx.ts";
 import { FEATURE_ESCALATION_HEAL_GRACE_MS, now, PR_ESCALATION_HEAL_GRACE_MS } from "./serviceConfig.ts";
 import { TRIAGE_REVIEW_ELEMENT, triageReviewQuestion, triageRuns } from "./triage.ts";
 import { trialMergeAudits } from "./trialMerge.ts";
-import { buildUserTaskRow, HUMAN_ESCALATION_ELEMENT, LOCK_DRAIN_ESCALATION_ELEMENT, latestFeatureEscalationQuestion, latestOpenEscalationQuestion, latestPlanReviewFindings, latestTrialMergeQuestion, lockDrainEscalationQuestion, PLAN_REVIEW_ELEMENT, PR_ESCALATION_PRODUCER_ELEMENTS, PR_MERGE_APPROVAL_ELEMENT, PR_RECORD_ANSWER_ELEMENT, PR_RECORD_MERGE_ANSWER_ELEMENT, PR_WAIT_ANSWER_ELEMENT, PR_WAIT_MERGE_ANSWER_ELEMENT, prEscalations, READINESS_ESCALATION_ELEMENT, READINESS_ESCALATION_PF_ELEMENT, readinessEscalationQuestion, reconcileUserTasks, TRIAL_MERGE_ELEMENT, type UserTaskContext, type UserTaskRow, userTaskKindLabel, userTasks } from "./userTasks.ts";
+import { buildUserTaskRow, HUMAN_ESCALATION_ELEMENT, ISSUE_CLAIM_ESCALATION_ELEMENT, issueClaimEscalationQuestion, LOCK_DRAIN_ESCALATION_ELEMENT, latestFeatureEscalationQuestion, latestOpenEscalationQuestion, latestPlanReviewFindings, latestTrialMergeQuestion, lockDrainEscalationQuestion, PLAN_REVIEW_ELEMENT, PR_ESCALATION_PRODUCER_ELEMENTS, PR_MERGE_APPROVAL_ELEMENT, PR_RECORD_ANSWER_ELEMENT, PR_RECORD_MERGE_ANSWER_ELEMENT, PR_WAIT_ANSWER_ELEMENT, PR_WAIT_MERGE_ANSWER_ELEMENT, prEscalations, READINESS_ESCALATION_ELEMENT, READINESS_ESCALATION_PF_ELEMENT, readinessEscalationQuestion, reconcileUserTasks, TRIAL_MERGE_ELEMENT, type UserTaskContext, type UserTaskRow, userTaskKindLabel, userTasks } from "./userTasks.ts";
 
 
 /** Engine-first sweep (issue #358): read EVERY open (`CREATED`) native user task from the engine over
@@ -619,6 +619,7 @@ async function reconcileEscalationInboxPass(
     [READINESS_ESCALATION_PF_ELEMENT]: "feature",
     [READINESS_ESCALATION_ELEMENT]: "plan",
     [LOCK_DRAIN_ESCALATION_ELEMENT]: "feature",
+    [ISSUE_CLAIM_ESCALATION_ELEMENT]: "feature",
     [PR_WAIT_ANSWER_ELEMENT]: "pr",
     [PR_WAIT_MERGE_ANSWER_ELEMENT]: "pr",
     [PR_MERGE_APPROVAL_ELEMENT]: "pr",
@@ -688,6 +689,7 @@ async function reconcileEscalationInboxPass(
   // Issue #1520: ONE time budget shared by every preflight blocker lookup in this pass. It starts at the
   // FIRST lookup (not pass start), so slow discovery/enrichment never pre-spends it.
   let preflightDeadline: number | null = null;
+  let preflightBudgetSpent = false;
   const contextFor = async (elementId: string, userTaskKey: string, processInstanceKey: string, rootProcessInstanceKey: string, formKey: string, elementInstanceKey = ""): Promise<UserTaskContext | null> => {
     if (userTaskKindLabel(elementId) === undefined) return null;
     const root = rootProcessInstanceKey.trim();
@@ -774,11 +776,16 @@ async function reconcileEscalationInboxPass(
           let pfLabel: string | null = null;
           preflightDeadline ??= Date.now() + readinessPreflightPassBudget.ms;
           const remaining = preflightDeadline - Date.now();
-          if (remaining > 0) {
+          // A timer may fire a hair before Date.now() reaches the deadline, so a fired budget marks the
+          // pass's budget spent explicitly rather than trusting the clock arithmetic alone (#1520).
+          if (remaining > 0 && !preflightBudgetSpent) {
             try {
               let budgetTimer: ReturnType<typeof setTimeout> | undefined;
               const budget = new Promise<null>((resolve) => {
-                budgetTimer = setTimeout(() => resolve(null), remaining);
+                budgetTimer = setTimeout(() => {
+                  preflightBudgetSpent = true;
+                  resolve(null);
+                }, remaining);
               });
               pfLabel = await Promise.race([budget, readinessPreflightLabel(engine, processInstanceKey, userTaskKey, fetchFullVariable ?? (engineRest ? fullVariableReader(engineRest) : async () => undefined), {
                 elementInstanceKey,
@@ -797,6 +804,9 @@ async function reconcileEscalationInboxPass(
         break;
       case LOCK_DRAIN_ESCALATION_ELEMENT:
         question = lockDrainEscalationQuestion(subj?.key?.match(/^([^/#\s]+\/[^/#\s]+)#/)?.[1] ?? null);
+        break;
+      case ISSUE_CLAIM_ESCALATION_ELEMENT:
+        question = issueClaimEscalationQuestion(subj?.key ?? null, await readInstanceString(engine, processInstanceKey, "claimHolders"), processInstanceKey);
         break;
       case ISSUE_LABELLING_REVIEW_ELEMENT:
         // The low-confidence proposals this triage instance parked, read from the decision ledger.
@@ -1077,7 +1087,7 @@ async function resumeAssessedEscalations(
         userTaskKey: c.userTaskKey,
         operatorId: acceptor,
         processInstanceKey: c.processInstanceKey,
-        variables: c.elementId === PR_WAIT_ANSWER_ELEMENT ? { answer: "accept", assessmentResume: true } : { answer: "accept" },
+        variables: assessmentAcceptVariables(c.elementId, { head: c.head, prKey: `${c.repo}#${c.prNumber}` }),
       });
       if (!done.ok) continue;
       resumed.add(c.userTaskKey);
@@ -1395,4 +1405,20 @@ export async function pollFrictionSweep(_data: DataLayer, engine: EngineClient) 
   if (lastFrictionTick !== 0 && nowMs - lastFrictionTick < frictionIntervalMs()) return;
   await engine.createInstance({ processDefinitionId: FRICTION_PROCESS_ID, variables: {} });
   lastFrictionTick = nowMs;
+}
+
+/** Best-effort read of one root-scope string variable of a live instance (`null` when absent, blank or
+ *  unreadable). Used for display-only context, e.g. the issue-claim holders (issue #1349). */
+async function readInstanceString(engine: Partial<Pick<EngineClient, "searchVariables">> | undefined, processKey: string | null | undefined, name: string): Promise<string | null> {
+  if (!engine || typeof engine.searchVariables !== "function" || !processKey) return null;
+  try {
+    for (const row of await engine.searchVariables({ processInstanceKey: processKey, scopeKey: processKey, name })) {
+      if (row.name !== name || String(row.scopeKey) !== processKey) continue;
+      const v: unknown = JSON.parse(row.value);
+      if (typeof v === "string" && v.trim() !== "") return v.trim();
+    }
+  } catch {
+    return null;
+  }
+  return null;
 }

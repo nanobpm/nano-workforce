@@ -12,11 +12,12 @@ import { retireAssessmentWait } from "./closerLook.ts";
 import { type ConflictStrategy, type ConflictStrategyDeps, renderConflictStrategyBrief, resolveConflictStrategy } from "./conflictStrategy.ts";
 import { TERMINAL_STATUSES } from "./delivery.ts";
 import { deriveEffectiveSettings } from "./effectiveSettings.ts";
-import { classifyPrHead, ForkUnservableError, forkRefusal, workspaceRepoFor } from "./forkPr.ts";
+import { mergeAgentCloneRepo } from "./forkPr.ts";
 import { coalesceTitle, fetchBaseRequiresLinearHistory, fetchPrHead, fetchPrMeta } from "./github.ts";
 import { derivedTrackingTable, trackingTargetFor } from "./instanceTracking.ts";
 import { landedRevision, retractFalseMerge } from "./mergedTruth.ts";
 import { withMergePolicyLock } from "./mergePolicyLock.ts";
+import { parseReopenPending } from "./mergeStage.ts";
 import { lookupMissingPr } from "./missingPr.ts";
 import { clearPrRelease, shouldClearReleaseOnSubmit } from "./orphanPrSweep.ts";
 import { detectOverlapsOnSubmit, enrollingByRepo, laneSerialisedPairs, NeedDependencyLocks, withOverlapLock, withPrSubmitLock, withRewriteLocks } from "./overlapOrdering.ts";
@@ -1070,6 +1071,9 @@ async function submitPrCritical(
         status: existing.status,
         current_round: existing.current_round,
         process_key: existing.process_key,
+        // The reopen marker is run-scoped and cleared with ownership in the reset (PR #1673 review), so a
+        // rollback must restore it alongside `process_key` or the app-owned close evidence is lost.
+        fresh_head_run_head: existing.fresh_head_run_head ?? null,
         // Restore the merge-policy projection WITH ownership (PR #950 review): a rollback that put the
         // old `process_key` back but kept the failed run's policy would serve a mismatched policy as
         // authoritative (`stale: false`) in `/status`.
@@ -1187,6 +1191,10 @@ async function submitPrCritical(
             // Publish the fresh run's identity in the SAME write as the status flip (may be null if the
             // instance could not be created — a phantom row a retry re-enrolls, as on first submit).
             process_key: processKey,
+            // Reopen ownership is run-scoped (PR #1673 review): a replaced run's close+reopen marker must
+            // never authorise the fresh run to reopen a PR a person closes later. Other nudge markers
+            // (head/toggle) carry over unchanged. A rollback restores `prior` wholesale, marker included.
+            ...(parseReopenPending(existing.fresh_head_run_head) !== null ? { fresh_head_run_head: null } : {}),
             updated_at: ts,
           };
           // Issue #1319 (PR #1331 review): the reopen write and the lock rebind commit in ONE transaction.
@@ -1347,24 +1355,14 @@ export async function startMerge(
   // out on it (same host-git provisioning path as review-round). Best-effort: an unresolved head
   // means the envelope is omitted and the agent falls back to the worker's launch dir.
   const token = process.env.GITHUB_TOKEN ?? "";
-  let headRef: string | null = null;
-  let baseRef: string | null = null;
-  // Issue #1441: a fork PR's fix-ci/rebase agents clone (and push to) the fork's head branch.
-  let cloneRepo: string | null = null;
+  let head: Awaited<ReturnType<typeof fetchPrHead>> = null;
   try {
-    const head = await fetchPrHead(pr.repo, pr.number, token);
-    headRef = head?.headRef ?? null;
-    baseRef = head?.baseRef ?? null;
-    const cls = classifyPrHead(pr.repo, head);
-    // Fail closed (#1441 review): a fork the loop can no longer push to (maintainer edits revoked,
-    // fork deleted, head named like base) must never fall back to a same-named BASE-repo branch.
-    const refusal = forkRefusal(pr.repo, pr.number, cls, "merged");
-    if (refusal !== null) throw new ForkUnservableError(refusal);
-    cloneRepo = workspaceRepoFor(pr.repo, cls);
+    head = await fetchPrHead(pr.repo, pr.number, token);
   } catch (err) {
-    if (err instanceof ForkUnservableError) throw err;
     console.warn(`[startMerge] ${pr.prKey} head branch fetch: ${err}`);
   }
+  const headRef = head?.headRef ?? null;
+  const baseRef = head?.baseRef ?? null;
   if (!headRef) {
     console.warn(`[startMerge] ${pr.prKey} head branch unresolved — merge-agent workspace won't be provisioned`);
   }
@@ -1373,6 +1371,9 @@ export async function startMerge(
   // (issue #325, Slice 5/5) on the fleet advertising `durable-resume` — otherwise null, so the merge
   // agents redrive from scratch (graceful degradation).
   const worldSha = await worldRestoreSha(data, pr.prKey);
+  // Issue #1441: a fork PR's fix-ci/rebase agents clone (and push to) the fork's head branch; fails
+  // closed for a fork the loop can no longer push to.
+  const cloneRepo = mergeAgentCloneRepo(pr.repo, pr.number, head);
   const conflict = await conflictStrategyVars(pr.repo, baseRef);
   const { processInstanceKey } = await engine.createInstance({
     processDefinitionId: MERGE_PROCESS_ID,
