@@ -5,6 +5,7 @@ import { assertEquals } from "#test-assert";
 import type { AppApi } from "@nanobpm/urban";
 import { deriveCapacityState } from "../app/capacity.ts";
 import { pipelineSummary, recordPipeline } from "../app/pipeline.ts";
+import { type CollectorTimers, createActivationCollector, setCurrentActivationCollector } from "../app/activationCollector.ts";
 import handler from "./getPipelineSummary.ts";
 
 function fixture() {
@@ -71,4 +72,39 @@ test("read-only pipeline handler: empty history and invalid range", async () => 
   const res = await read("30d") as { status: number; body: { latest: unknown; series: unknown[]; ageMs: unknown; collector: unknown } };
   assertEquals([res.status, res.body.latest, res.body.series, res.body.ageMs, res.body.collector], [200, null, [], null, null]);
   assertEquals((await read("junk") as { status: number }).status, 400);
+});
+
+test("pipeline handler projects a non-null sample age and the full collector health (issue #1729)", async () => {
+  const db = fixture();
+  const observed = Date.now() - 5_000;
+  recordPipeline(db, deriveCapacityState([], [{ instance: "one", busy: false, live: true }], { now: observed, baseTypes: ["senior:feature"] }), observed);
+  let now = 1_000;
+  const timers: CollectorTimers = { now: () => now, setTimeout: () => () => {} };
+  const c = createActivationCollector({ timers, intervalMs: 60_000, scan: () => Promise.resolve("complete") });
+  setCurrentActivationCollector(c);
+  try {
+    c.start();
+    await new Promise((r) => setImmediate(r));
+    now = 2_000;
+    const app = { data: { source: () => ({ db }) } } as unknown as AppApi;
+    const res = await handler({ req: { headers: new Headers() }, query: { since: "24h" } } as never, app) as {
+      status: number;
+      body: { ageMs: number | null; collector: Record<string, unknown> | null };
+    };
+    assertEquals(res.status, 200);
+    assertEquals(typeof res.body.ageMs === "number" && res.body.ageMs >= 0, true, "non-null sample age");
+    assertEquals(res.body.collector, {
+      phase: "healthy",
+      intervalMs: 60_000,
+      startedAt: 1_000,
+      lastAttemptAt: 1_000,
+      lastSuccessAt: 1_000,
+      lastDurationMs: 0,
+      consecutiveFailures: 0,
+      skippedTicks: 0,
+    }, "exactly the allow-listed health fields");
+    await c.stop();
+  } finally {
+    setCurrentActivationCollector(null);
+  }
 });

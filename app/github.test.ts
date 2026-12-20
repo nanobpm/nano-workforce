@@ -3,7 +3,7 @@
 // the merge-exclusion graph. Force the token transport and stub `globalThis.fetch`.
 import { test } from "node:test";
 import { assert, assertEquals, assertRejects, assertStringIncludes } from "#test-assert";
-import { BaseBranchMustExistError, cancelPendingAutoMerge, nativeMergeArmed, fetchDraftHold, fetchIsDraft, outstandingRequiredChecks, checkConclusions, fetchDefaultBranch, HARD_FAILURE_CONCLUSIONS, resetDefaultBranchCache, checkGateConclusions, hasCopilotWorkStarted, classifyBlockedCause, copilotWorkStartedSince, classifyMergeability, classifyPrLiveness, coalesceTitle, compareCommits, createPullRequest, ensureBaseBranch, ensurePromotionPr, failingCheckNames, fetchBranchHead, fetchIssueLabels, fetchIssueTitle, fetchPrFiles, fetchPrHead, fetchPrReviews, readGithubJson, isNotAPullRequestError, listOpenIssues, logExcerpt, annotationExcerpt, fetchMergeGroupFailures, fetchTrialMergeAlone, isMergeGroupFailureConclusion, restMergeView, listPrsForHead, markPullRequestReady, resolveReviewThread, THREAD_PROBE_FAILED, updateBranchRef, type GhReview, type Mergeability, type PrState } from "./github.ts";
+import { BaseBranchMustExistError, cancelPendingAutoMerge, nativeMergeArmed, fetchDraftHold, fetchIsDraft, fetchIsDraftOrThrow, outstandingRequiredChecks, checkConclusions, fetchDefaultBranch, HARD_FAILURE_CONCLUSIONS, resetDefaultBranchCache, checkGateConclusions, hasCopilotWorkStarted, classifyBlockedCause, copilotWorkStartedSince, classifyMergeability, classifyPrLiveness, coalesceTitle, compareCommits, createPullRequest, ensureBaseBranch, ensurePromotionPr, failingCheckNames, fetchBranchHead, fetchIssueLabels, fetchIssueTitle, fetchPrFiles, fetchPrHead, fetchPrReviews, readGithubJson, isNotAPullRequestError, listOpenIssues, logExcerpt, annotationExcerpt, fetchMergeGroupFailures, fetchTrialMergeAlone, isMergeGroupFailureConclusion, restMergeView, listPrsForHead, markPullRequestReady, resolveReviewThread, THREAD_PROBE_FAILED, updateBranchRef, type GhReview, type Mergeability, type PrState } from "./github.ts";
 import { classifyGithubError } from "./githubTransient.ts";
 import { DEFAULT_MERGE_PROTOCOL, type MergeProtocol, type RequiredCheck } from "./mergeProtocol.ts";
 
@@ -2147,6 +2147,56 @@ test("fetchIsDraft (token): reads the REST draft flag; a non-object or HTTP erro
   assertEquals(await run({ draft: false }), false);
   assertEquals(await run(null), null);
   assertEquals(await run({ draft: false }, 500), null);
+});
+
+// Issue #1743 / PR #1744 review: the merge worker's production draft reader must preserve the CAUSE of
+// an unreadable flag, so retry exhaustion reports it instead of "the read returned no value".
+test("fetchIsDraftOrThrow (token): an HTTP error or non-object throws with the cause; retry exhaustion reports it", async () => {
+  const run = (body: unknown, status = 200) =>
+    withTokenFetch((() => Promise.resolve(new Response(JSON.stringify(body), { status }))) as typeof fetch, () => fetchIsDraftOrThrow("o/r", 1, "t"));
+  assertEquals(await run({ draft: true }), true);
+  await assertRejects(() => run({ draft: false }, 502), Error, "HTTP 502");
+  await assertRejects(() => run(null), Error, "non-object");
+  await assertRejects(
+    () => withTokenFetch((() => Promise.reject(new Error("ECONNRESET"))) as typeof fetch, () => fetchIsDraftOrThrow("o/r", 1, "t")),
+    Error,
+    "ECONNRESET",
+  );
+  const { readDraftStateWithRetry } = await import("../workers/merge/worker.ts");
+  const r = await withTokenFetch((() => Promise.resolve(new Response("{}", { status: 503 }))) as typeof fetch, () =>
+    readDraftStateWithRetry((signal) => fetchIsDraftOrThrow("o/r", 1, "t", 60_000, signal), 60_000, { maxAttempts: 2, baseDelayMs: 0, totalBudgetMs: 60_000, sleep: async () => {} }),
+  );
+  assertEquals(r.value, null);
+  assertEquals(r.attempts, 2);
+  assertStringIncludes(r.error, "HTTP 503");
+});
+
+// PR #1744 review: a 200 REST response with a missing / non-boolean `draft` is UNREADABLE, never "not draft".
+test("fetchIsDraftOrThrow (token): a flag-less or non-boolean draft field throws instead of reading as not-draft", async () => {
+  const run = (body: unknown) =>
+    withTokenFetch((() => Promise.resolve(new Response(JSON.stringify(body), { status: 200 }))) as typeof fetch, () => fetchIsDraftOrThrow("o/r", 1, "t"));
+  assertEquals(await run({ draft: false }), false);
+  for (const body of [{}, { draft: null }, { draft: "false" }, { draft: 0 }]) await assertRejects(() => run(body), Error, "no draft flag");
+});
+
+// PR #1744 review: an enclosing deadline bounds the draft retry loop — no read starts after it, and an
+// in-flight read is aborted at it.
+test("readDraftStateWithRetry: an enclosing deadlineAt stops further attempts and aborts the active read", async () => {
+  const { readDraftStateWithRetry } = await import("../workers/merge/worker.ts");
+  let calls = 0;
+  const expired = await readDraftStateWithRetry(async () => { calls++; return true; }, 60_000, { deadlineAt: Date.now() - 1 });
+  assertEquals(expired.value, null);
+  assertEquals(calls, 0);
+  assertStringIncludes(expired.error, "enclosing time budget");
+  let aborted = false;
+  const r = await readDraftStateWithRetry(
+    (signal) => new Promise<boolean | null>((resolve) => signal.addEventListener("abort", () => { aborted = true; resolve(null); })),
+    60_000,
+    { maxAttempts: 5, baseDelayMs: 0, totalBudgetMs: 60_000, deadlineAt: Date.now() + 30, sleep: async () => {} },
+  );
+  assertEquals(r.value, null);
+  assertEquals(aborted, true);
+  assertEquals(r.attempts < 5, true);
 });
 
 test("logExcerpt keeps the error-bearing tail of a job log without timestamps (issue #1391)", () => {

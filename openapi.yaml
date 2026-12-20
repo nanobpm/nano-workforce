@@ -12383,8 +12383,10 @@ paths:
                   description: The PR (owner/repo#N) the task is parked on.
                 expectedHead:
                   type: string
-                  minLength: 7
-                  description: The head sha the operator assessed.
+                  minLength: 40
+                  maxLength: 64
+                  pattern: "^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$"
+                  description: The full head commit sha the operator assessed (40 hex chars for SHA-1, 64 for SHA-256, case-insensitive). Abbreviated shas are rejected with 400.
                 rationale:
                   type: string
                   minLength: 1

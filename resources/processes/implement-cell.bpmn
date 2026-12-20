@@ -220,6 +220,7 @@
       <bpmn:outgoing>ic_noPrereq</bpmn:outgoing>
       <bpmn:outgoing>ic_park</bpmn:outgoing>
       <bpmn:outgoing>ic_parkInCaller</bpmn:outgoing>
+      <bpmn:outgoing>ic_replan</bpmn:outgoing>
     </bpmn:exclusiveGateway>
     <bpmn:callActivity id="prerequisite-wait" name="Parked: wait for parent PR">
       <bpmn:extensionElements>
@@ -337,6 +338,7 @@
           <zeebe:output source="=null" target="blockedOnPr" />
           <zeebe:output source="=null" target="prerequisitePr" />
           <zeebe:output source="=null" target="prerequisiteState" />
+          <zeebe:output source="=null" target="replanAfterTask" />
         </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>ic_answerLoop</bpmn:incoming>
@@ -348,6 +350,7 @@
       <bpmn:incoming>ic_done</bpmn:incoming>
       <bpmn:incoming>ic_reconciled</bpmn:incoming>
       <bpmn:incoming>ic_abandon</bpmn:incoming>
+      <bpmn:incoming>ic_replan</bpmn:incoming>
     </bpmn:endEvent>
     <bpmn:sequenceFlow id="ic_toSliceBranch" sourceRef="Start" targetRef="slice-branch" />
     <bpmn:sequenceFlow id="ic_toImplement" sourceRef="slice-branch" targetRef="ic_entry_gw" />
@@ -370,6 +373,9 @@
     </bpmn:sequenceFlow>
     <bpmn:sequenceFlow id="ic_parkInCaller" name="blocked on unmerged PR: the caller parks (it holds a lock)" sourceRef="ic_prereq_gw" targetRef="ic_parked_end">
       <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=prerequisitePr != null and is defined(parkInCaller) and parkInCaller = true and (is defined(noPark) = false or noPark != true)</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="ic_replan" name="parent owned by a same-wave sibling: replan" sourceRef="ic_prereq_gw" targetRef="ic_end">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=prerequisitePr != null and is defined(replanAfterTask) and replanAfterTask != null</bpmn:conditionExpression>
     </bpmn:sequenceFlow>
     <bpmn:sequenceFlow id="ic_toPrereqOutGw" sourceRef="prerequisite-wait" targetRef="ic_prereq_out_gw" />
     <bpmn:sequenceFlow id="ic_prereqMerged" name="parent merged: resume" sourceRef="ic_prereq_out_gw" targetRef="record-implementing">
@@ -598,7 +604,7 @@
         <di:waypoint x="1477" y="280" />
         <di:waypoint x="1634" y="280" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="1387" y="211" width="85" height="84" />
+          <dc:Bounds x="1387" y="231" width="85" height="84" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_ic_prereqMerged" bpmnElement="ic_prereqMerged">
@@ -623,7 +629,7 @@
         <di:waypoint x="2377" y="280" />
         <di:waypoint x="2502" y="280" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="2382" y="206" width="49" height="14" />
+          <dc:Bounds x="2382" y="226" width="49" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_ic_prereqSeeded" bpmnElement="ic_prereqSeeded">
@@ -635,11 +641,20 @@
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_ic_done" bpmnElement="ic_done">
         <di:waypoint x="1127" y="145" />
-        <di:waypoint x="1127" y="200" />
+        <di:waypoint x="1127" y="220" />
+        <di:waypoint x="2552" y="220" />
+        <di:waypoint x="2552" y="138" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1824" y="228" width="32" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_ic_replan" bpmnElement="ic_replan">
+        <di:waypoint x="1477" y="145" />
+        <di:waypoint x="1477" y="200" />
         <di:waypoint x="2552" y="200" />
         <di:waypoint x="2552" y="138" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="1824" y="208" width="32" height="14" />
+          <dc:Bounds x="1971" y="-15" width="88" height="70" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_ic_toPrereqOutGw" bpmnElement="ic_toPrereqOutGw">

@@ -47,15 +47,16 @@ export function dbClaimLedger(data: DataLayer): ClaimLedger {
       const st = rows[0]?.state;
       return CLAIM_STATES.find((s) => s === st) ?? null;
     },
-    async mark(runKey, repo, issueNumber, state, instance, priorHolders) {
+    async mark(runKey, repo, issueNumber, state, instance, priorHolders, login) {
       await data
         .open()
         .exec(
-          `INSERT INTO "issue_claims" ("repo","issue_number","run_key","state","updated_at","instance_key","prior_holders") VALUES (?,?,?,?,?,?,?)
+          `INSERT INTO "issue_claims" ("repo","issue_number","run_key","state","updated_at","instance_key","prior_holders","claim_login") VALUES (?,?,?,?,?,?,?,?)
              ON CONFLICT ("repo","issue_number","run_key") DO UPDATE SET "state" = excluded."state", "updated_at" = excluded."updated_at",
                "instance_key" = COALESCE(excluded."instance_key", "issue_claims"."instance_key"),
-               "prior_holders" = COALESCE(excluded."prior_holders", "issue_claims"."prior_holders")`,
-          [repo, issueNumber, runKey, state, new Date().toISOString(), instance ?? null, priorHolders ? JSON.stringify(priorHolders) : null],
+               "prior_holders" = COALESCE(excluded."prior_holders", "issue_claims"."prior_holders"),
+               "claim_login" = COALESCE(excluded."claim_login", "issue_claims"."claim_login")`,
+          [repo, issueNumber, runKey, state, new Date().toISOString(), instance ?? null, priorHolders ? JSON.stringify(priorHolders) : null, login ?? null],
         );
     },
     async priorHolders(runKey, repo, issueNumber) {
@@ -73,6 +74,16 @@ export function dbClaimLedger(data: DataLayer): ClaimLedger {
       } catch {
         return null;
       }
+    },
+    async claimLogin(runKey, repo, issueNumber) {
+      const rows = await data
+        .open()
+        .query<{ claim_login: string | null }>(`SELECT "claim_login" FROM "issue_claims" WHERE "repo" = ? COLLATE NOCASE AND "issue_number" = ? AND "run_key" = ?`, [
+          repo,
+          issueNumber,
+          runKey,
+        ]);
+      return rows[0]?.claim_login ?? null;
     },
     async instance(runKey, repo, issueNumber) {
       const rows = await data

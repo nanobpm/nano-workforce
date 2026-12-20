@@ -462,7 +462,7 @@ export function latestTrialMergeQuestion(audits: readonly TrialMergeAuditRow[]):
  *  Always returns a non-empty string — the static fallback guarantees a question is never blank. */
 /** The minimum quiet re-check window an ACKNOWLEDGED feature readiness gate waits before it re-escalates
  *  (issue #1350). A probe whose own timeout is longer keeps that longer bound (issue #1393), so an
- *  acknowledgement never makes a run re-escalate sooner than it would have unacknowledged — mirrors the `be_pf_probe_timeout` FEEL in `resources/processes/feature.bpmn`. */
+ *  acknowledgement never makes a run re-escalate sooner than it would have unacknowledged — mirrors the `be_pf_reescalate` FEEL in `resources/processes/feature.bpmn`. */
 export const READINESS_ACK_RECHECK_CAP = "P1D";
 
 export function readinessEscalationQuestion(label?: string | null, gate: "feature-preflight" | "readiness-gate" = "feature-preflight"): string {
@@ -495,7 +495,7 @@ export const READINESS_GATE_ESCALATION_CHOICES =
  *  Runs started on a pre-#1350 `feature` definition stay pinned to it and still re-escalate every
  *  `probeTimeout`, so the quiet window is stated as applying to current runs only. */
 export const READINESS_ESCALATION_CHOICES =
-  `Acknowledge = keep waiting on THIS prerequisite only: its check keeps running and re-escalates only if it is still not ready after ${READINESS_ACK_RECHECK_CAP} or its own configured timeout, whichever is longer (this applies to runs on the current feature definition; runs started on an older definition keep that definition's timing, e.g. re-escalating every probeTimeout or after one day). Other prerequisites keep their own checks and may still escalate, and the run proceeds only once ALL prerequisites are ready. On runs started on the current feature definition, while this task is open the prerequisite is re-checked every 10 minutes: if it goes green, this task closes by itself and the run continues to wait for any other prerequisites (runs on an older definition never re-check, so answer them). Abandon = end the run.`;
+  `Acknowledge = keep waiting on THIS prerequisite only: its check keeps running and re-escalates only if it is still not ready after ${READINESS_ACK_RECHECK_CAP} or its own configured timeout, whichever is longer, or at once if its upstream issue/PR closes without a matching release, while its last-attempt verification keeps running on its own configured timeout (this applies to runs on the current feature definition; runs started on an older definition keep that definition's timing, e.g. re-escalating every probeTimeout or after one day). Other prerequisites keep their own checks and may still escalate, and the run proceeds only once ALL prerequisites are ready. On runs started on the current feature definition, while this task is open the prerequisite is re-checked every 10 minutes: if it goes green, this task closes by itself and the run continues to wait for any other prerequisites (runs on an older definition never re-check, so answer them). Abandon = end the run.`;
 
 export interface PrEscalationRow {
   id: number;

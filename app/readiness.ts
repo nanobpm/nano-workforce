@@ -1642,6 +1642,40 @@ export function makeCapabilityFallback(
   };
 }
 
+/** The upstream issue/PR a `capability` probe waits to see published (issue #1376): a full
+ * `owner/repo#N` capabilityRef names it directly; a bare `#N` / `repo#N` ref lives in the probe's
+ * provenance (releases) repo. Null for any other kind or an unparseable ref. */
+export function capabilityUpstream(probe: ReadinessProbe): { repo: string; number: number } | null {
+  if (probe.kind !== "capability") return null;
+  const ref = probe.match?.capabilityRef?.trim() ?? "";
+  const num = capabilityNumber(ref);
+  if (!num) return null;
+  const full = ref.match(/^([^/\s#]+\/[^/\s#]+)#\d+$/);
+  const repo = full ? full[1] : parseReleasesTarget(probe.target);
+  if (!GITHUB_SLUG.test(repo)) return null;
+  return { repo, number: Number(num) };
+}
+
+/** A `capability` probe's upstream issue/PR state (issue #1376): `"closed"` (an issue closed for any
+ * reason, or a PR merged or closed), `"open"`, or `""` when it is UNKNOWN (no upstream, a failed read,
+ * an unrecognised answer). Unknown is never an observation: the process keeps its last CONFIRMED state
+ * and acknowledged baseline, so a transient read failure neither reads as a reopening (re-arming a
+ * re-escalation for an already-acknowledged closure) nor as a closure. */
+export type UpstreamState = "open" | "closed" | "";
+
+export async function capabilityUpstreamState(
+  probe: ReadinessProbe,
+  exec: ProbeExec,
+  env: Record<string, string | undefined>,
+): Promise<UpstreamState> {
+  const up = capabilityUpstream(probe);
+  if (up === null) return "";
+  const out = await exec.run(`gh api ${shellQuote(`repos/${up.repo}/issues/${up.number}`)} --jq .state`, env).catch(() => null);
+  if (out === null || out.code !== 0) return "";
+  const state = out.stdout.trim();
+  return state === "closed" || state === "open" ? state : "";
+}
+
 /** Resolve the credential a probe declares, from the typed env-contract only. Returns undefined
  * when no `credentialEnv` is declared or the key is unset — never a value from the descriptor. */
 function credentialFor(probe: ReadinessProbe, env: Record<string, string | undefined>): string | undefined {

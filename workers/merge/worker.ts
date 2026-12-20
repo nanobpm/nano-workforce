@@ -37,7 +37,7 @@ import {
   enqueueViaComment,
   fetchBranchHead,
   fetchDraftHold,
-  fetchIsDraft,
+  fetchIsDraftOrThrow,
   fetchLatestCopilotReview,
   fetchPrHead,
   fetchPrState,
@@ -225,6 +225,8 @@ export function makeHandler(deps: {
   readIsDraft?: (repo: string, number: number, signal?: AbortSignal) => Promise<boolean | null>;
   /** Budget for each operator-hold GitHub read (default {@link HOLD_READ_BUDGET_MS}); a timeout holds. */
   holdReadBudgetMs?: number;
+  /** Retry bounds for the late draft-state re-read (issue #1743); tests shrink them. */
+  draftReadRetry?: { maxAttempts?: number; baseDelayMs?: number; maxDelayMs?: number; totalBudgetMs?: number; sleep?: (ms: number) => Promise<void> };
   /** Canonical merged confirmation (state MERGED + mergedAt, issue #1221); tests stub it. */
   confirmMerged?: (repo: string, number: number, token: string) => Promise<boolean | null>;
   /** Issue #1052: carry an acceptance across merge-only heads. Omitted ⇒ exact-head only (unit fixtures). */
@@ -265,7 +267,7 @@ export function makeHandler(deps: {
     deps.readIsDraft ??
     // Cancellable (issue #1430): the bounded caller's signal reaches the transport, so an abandoned
     // read never keeps running after the dependency lock is released.
-    ((r: string, n: number, signal?: AbortSignal) => fetchIsDraft(r, n, process.env.GITHUB_TOKEN ?? "", undefined, signal));
+    ((r: string, n: number, signal?: AbortSignal) => fetchIsDraftOrThrow(r, n, process.env.GITHUB_TOKEN ?? "", undefined, signal));
   const holdBudgetMs = deps.holdReadBudgetMs ?? HOLD_READ_BUDGET_MS;
   const readThreads = deps.readThreads ?? defaultReadThreads;
   const readComments = deps.readComments ?? defaultReadComments;
@@ -463,10 +465,22 @@ export function makeHandler(deps: {
   // the cheap LOCAL intent read runs immediately before the side effect.
   // Each remote read is BOUNDED (PR #1314 review): the worker holds the dependency lock, so a stalled
   // GitHub read must not wedge it (and the withdrawal pass waiting on that lock). Timeout = unknown = hold.
-  const remoteHold = async (): Promise<string | null> => {
-    const draft = await boundedRead((signal) => readIsDraft(repo, prNumber, signal), holdBudgetMs);
-    if (draft === null) return "draft state could not be re-read before landing";
-    if (draft && (await boundedRead((signal) => readDraftHold(repo, prNumber, signal), holdBudgetMs)) !== false) return "the PR was put on a draft hold before landing";
+  // Issue #1743: an UNREADABLE draft state is a transient fault, not a human hold. Retry the bounded
+  // read with backoff (inside a total budget, so the dependency lock is never held unboundedly); only
+  // after the retries are exhausted does it fail closed — worded as a READ FAILURE with the cause.
+  // `deadlineAt` (PR #1744 review): when called inside a bounded enclosing phase (the enqueue retry's
+  // precondition re-check), the draft retry loop never outlives that phase.
+  const remoteHold = async (deadlineAt?: number, clock: () => number = Date.now): Promise<string | null> => {
+    const draftRead = await readDraftStateWithRetry((signal) => readIsDraft(repo, prNumber, signal), holdBudgetMs, {
+      ...deps.draftReadRetry,
+      ...(deadlineAt === undefined ? {} : { deadlineAt, now: clock }),
+    });
+    if (draftRead.value === null) {
+      return `${READ_FAILURE_PREFIX} draft state could not be re-read before landing after ${draftRead.attempts} attempt(s) (${draftRead.error}) — this is a GitHub read failure, not an operator hold`;
+    }
+    const draft = draftRead.value;
+    const holdReadMs = deadlineAt === undefined ? holdBudgetMs : Math.min(holdBudgetMs, deadlineAt - clock());
+    if (draft && (holdReadMs <= 0 || (await boundedRead((signal) => readDraftHold(repo, prNumber, signal), holdReadMs)) !== false)) return "the PR was put on a draft hold before landing";
     return null;
   };
   const intentHold = async (): Promise<string | null> => {
@@ -1008,7 +1022,7 @@ export function makeHandler(deps: {
               .catch(() => undefined);
             outcome = "blocked";
             blockMethod = "operator-hold";
-            detail = `operator hold: ${holdBeforePost}`;
+            detail = holdDetail(holdBeforePost);
           } else if (headBeforePost === null || headBeforePost.trim() !== verifiedHead) {
             await app.data
               .table("merges", "id")
@@ -1044,7 +1058,7 @@ export function makeHandler(deps: {
               // A retry can come minutes later: re-check the head before each one so a push during the
               // backoff never gets a queue command for an unreviewed head.
               beforeRetry: async () => {
-                const hold = await remoteHold();
+                const hold = await remoteHold(postPhaseDeadline, clock);
                 if (hold !== null) return hold;
                 const h = await boundedRead((signal) => readHeadSha(repo, prNumber, undefined, { signal, throwOnError: true }), phaseCappedTimeoutMs(lockIoMs, postPhaseDeadline - clock()));
                 if (h === null) return "head could not be re-read before retrying the enqueue command";
@@ -1095,8 +1109,19 @@ export function makeHandler(deps: {
                   detail: `not retried: ${postOutcome.reason} ${reviewHeadToken(verifiedHead ?? "")}`,
                 })
                 .catch(() => undefined);
-              outcome = "retry";
-              detail = `${postOutcome.reason}; re-verifying before enqueue`;
+              // remoteHold's draft retry is bounded by postPhaseDeadline (its timer is armed after, and
+              // never longer than, the enclosing one), so a stalled draft read surfaces as its own
+              // READ_FAILURE veto rather than as the enclosing phase's timeout.
+              const abortReason = postOutcome.reason;
+              if (abortReason.startsWith(READ_FAILURE_PREFIX)) {
+                // An exhausted draft re-read (issue #1743) is a GitHub read failure the bounded retry
+                // already gave up on: escalate it with its cause instead of looping as retryable.
+                outcome = "blocked";
+                detail = holdDetail(abortReason);
+              } else {
+                outcome = "retry";
+                detail = `${postOutcome.reason}; re-verifying before enqueue`;
+              }
             } else if (!ok) {
               const failReason = postOutcome.ok ? "unknown" : postOutcome.reason;
               // Correct the write-ahead row: the command was never posted, so it must neither audit as
@@ -1173,7 +1198,7 @@ export function makeHandler(deps: {
       try {
         const holdAfterReserve = holdBeforeMerge ?? (await intentHold());
         if (holdAfterReserve !== null) {
-          res = { outcome: "blocked" as const, detail: `operator hold: ${holdAfterReserve}`, uncertain: false };
+          res = { outcome: "blocked" as const, detail: holdDetail(holdAfterReserve), uncertain: false };
         } else {
           attempted = true;
           // Cancellable deadline (issue #1246) — the transport is killed/aborted at `lockIoMs`; the race
@@ -1246,7 +1271,9 @@ export function makeHandler(deps: {
       blocked: async (o) => ({
         mergeStatus: "blocked",
         status: "blocked",
-        mergeBlockMethod: blockMethod,
+        // PR #1744 review: ONE derivation for every path — an exhausted draft read (native, enqueue
+        // pre-post or enqueue retry) is a read failure, never an operator hold or a Mergify block.
+        mergeBlockMethod: o.detail.startsWith(READ_FAILURE_PREFIX) ? "read-failure" : blockMethod,
         ...landTimeFailingChecks(
           checksRefusal
             ? await boundedRead((signal) => withGithubCancel(signal, () => readPrState(repo, prNumber)), holdBudgetMs)
@@ -1296,6 +1323,72 @@ async function withinDeadline<T>(
     }, Math.max(0, budgetMs));
   });
   return await Promise.race([run(ctl.signal).then((value) => ({ done: true as const, value })), expired]).finally(() => clearTimeout(timer));
+}
+
+/** Marks a late-hold reason that is an unreadable input, not a human hold (issue #1743). */
+export const READ_FAILURE_PREFIX = "read failure:";
+
+/** The audit/escalation detail for a late-hold reason: a read failure is NOT labelled an operator hold. */
+export function holdDetail(reason: string): string {
+  return reason.startsWith(READ_FAILURE_PREFIX) ? reason : `operator hold: ${reason}`;
+}
+
+/**
+ * Issue #1743: re-read the live draft flag, retrying a failed/timed-out read with capped exponential
+ * backoff inside `totalBudgetMs` (default 2× the per-read budget). Resolves the first definite value,
+ * or `null` with the last error once the attempts or the budget are exhausted (fail closed).
+ */
+export async function readDraftStateWithRetry(
+  read: (signal: AbortSignal) => Promise<boolean | null>,
+  perReadBudgetMs: number,
+  opts: { maxAttempts?: number; baseDelayMs?: number; maxDelayMs?: number; totalBudgetMs?: number; deadlineAt?: number; now?: () => number; sleep?: (ms: number) => Promise<void> } = {},
+): Promise<{ value: boolean | null; attempts: number; error: string }> {
+  const maxAttempts = Math.max(1, opts.maxAttempts ?? 3);
+  const base = opts.baseDelayMs ?? 1_000;
+  const cap = opts.maxDelayMs ?? 4_000;
+  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const now = opts.now ?? Date.now;
+  // PR #1744 review: an ENCLOSING deadline (e.g. the enqueue post phase) bounds the whole loop too, so
+  // no draft read is started — or left running — after the enclosing operation has given up.
+  const ownDeadline = now() + (opts.totalBudgetMs ?? perReadBudgetMs * 2);
+  const deadline = opts.deadlineAt === undefined ? ownDeadline : Math.min(ownDeadline, opts.deadlineAt);
+  let error = "unknown error";
+  let attempts = 0;
+  while (attempts < maxAttempts) {
+    const budget = Math.min(perReadBudgetMs, deadline - now());
+    // Without an enclosing deadline the first read always runs (its own budget may be 0 in tests).
+    if (budget <= 0 && (attempts > 0 || opts.deadlineAt !== undefined)) {
+      if (attempts === 0) error = "the enclosing time budget was exhausted before the read";
+      break;
+    }
+    attempts++;
+    const r = await boundedReadDetailed(read, Math.max(0, budget));
+    if (r.ok && r.value !== null) return { value: r.value, attempts, error: "" };
+    error = r.ok ? "the read returned no value" : r.error;
+    if (attempts < maxAttempts) {
+      const delay = Math.min(cap, base * 2 ** (attempts - 1));
+      if (now() + delay >= deadline) break;
+      await sleep(delay);
+    }
+  }
+  return { value: null, attempts, error };
+}
+
+/** Like {@link boundedRead}, but reports WHY a read produced no value (error or timeout). */
+async function boundedReadDetailed<T>(read: (signal: AbortSignal) => Promise<T>, budgetMs: number): Promise<{ ok: true; value: T } | { ok: false; error: string }> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const ctl = new AbortController();
+  const expired = new Promise<{ ok: false; error: string }>((r) => {
+    timer = setTimeout(() => {
+      ctl.abort();
+      r({ ok: false, error: `timed out after ${budgetMs} ms` });
+    }, Math.max(0, budgetMs));
+  });
+  const run = read(ctl.signal).then(
+    (value): { ok: true; value: T } => ({ ok: true, value }),
+    (e: unknown): { ok: false; error: string } => ({ ok: false, error: e instanceof Error ? e.message : String(e) }),
+  );
+  return await Promise.race([run, expired]).finally(() => clearTimeout(timer));
 }
 
 /** Race a read against a real-time budget; a read that errors or overruns resolves to `null`. */

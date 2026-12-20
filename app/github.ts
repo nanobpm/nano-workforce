@@ -5054,36 +5054,58 @@ export async function fetchIsDraft(
   timeoutMs = 15_000,
   signal?: AbortSignal,
 ): Promise<boolean | null> {
-  if (signal?.aborted) return null;
-  const [owner, name] = repo.split("/");
-  const query = withRateLimitCost("query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){isDraft}}}");
-  const parse = (raw: unknown): boolean | null => {
-    if (raw === null || typeof raw !== "object") return null;
-    const errors = Reflect.get(raw, "errors");
-    if (Array.isArray(errors) && errors.length > 0) return null;
-    const pull = Reflect.get(Reflect.get(Reflect.get(raw, "data") ?? {}, "repository") ?? {}, "pullRequest") ?? {};
-    const isDraft = Reflect.get(pull, "isDraft");
-    return typeof isDraft === "boolean" ? isDraft : null;
-  };
   try {
-    if (await useGh()) {
-      const out = await runGh(["api", "graphql", "-f", `query=${query}`, "-f", `o=${owner}`, "-f", `r=${name}`, "-F", `n=${Number(number)}`], { timeoutMs, site: "github.fetch-is-draft", ...(signal ? { signal } : {}) });
-      return parse(JSON.parse(out));
-    }
-    if (!token) return null;
-    // Token transport: the single-PR REST GET (its `draft` flag), cancellable via the caller's signal.
-    const res = await githubFetch(`https://api.github.com/repos/${repo}/pulls/${Number(number)}`, { site: "github.fetch-is-draft",
-      headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
-      ...fetchSignal(timeoutMs, signal),
-    });
-    if (!res.ok) return null;
-    const j: unknown = await res.json();
-    if (j === null || typeof j !== "object") return null;
-    // Same reading as fetchPrStateToken (`!!j.draft`): REST always sends the flag; absent = not draft.
-    return Reflect.get(j, "draft") === true;
+    return await fetchIsDraftOrThrow(repo, number, token, timeoutMs, signal);
   } catch {
     return null;
   }
+}
+
+/**
+ * {@link fetchIsDraft}, but an unreadable draft flag THROWS an Error naming the cause (HTTP status,
+ * GraphQL error, transport failure, abort, missing token) instead of collapsing to `null` (issue #1743):
+ * a caller that retries and escalates on exhaustion must report WHY the read failed.
+ */
+export async function fetchIsDraftOrThrow(
+  repo: string,
+  number: number | string,
+  token: string,
+  timeoutMs = 15_000,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  if (signal?.aborted) throw new Error("draft read aborted");
+  const [owner, name] = repo.split("/");
+  const query = withRateLimitCost("query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){isDraft}}}");
+  const parse = (raw: unknown): boolean => {
+    if (raw === null || typeof raw !== "object") throw new Error("draft read returned a non-object response");
+    const errors = Reflect.get(raw, "errors");
+    if (Array.isArray(errors) && errors.length > 0) {
+      const first: unknown = errors[0];
+      const msg = first !== null && typeof first === "object" ? Reflect.get(first, "message") : undefined;
+      throw new Error(`draft read GraphQL error: ${typeof msg === "string" ? msg : "unknown"}`);
+    }
+    const pull = Reflect.get(Reflect.get(Reflect.get(raw, "data") ?? {}, "repository") ?? {}, "pullRequest") ?? {};
+    const isDraft = Reflect.get(pull, "isDraft");
+    if (typeof isDraft !== "boolean") throw new Error("draft read response carried no isDraft flag");
+    return isDraft;
+  };
+  if (await useGh()) {
+    const out = await runGh(["api", "graphql", "-f", `query=${query}`, "-f", `o=${owner}`, "-f", `r=${name}`, "-F", `n=${Number(number)}`], { timeoutMs, site: "github.fetch-is-draft", ...(signal ? { signal } : {}) });
+    return parse(JSON.parse(out));
+  }
+  if (!token) throw new Error("draft read has no GitHub token");
+  // Token transport: the single-PR REST GET (its `draft` flag), cancellable via the caller's signal.
+  const res = await githubFetch(`https://api.github.com/repos/${repo}/pulls/${Number(number)}`, { site: "github.fetch-is-draft",
+    headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
+    ...fetchSignal(timeoutMs, signal),
+  });
+  if (!res.ok) throw new Error(`draft read failed: HTTP ${res.status}`);
+  const j: unknown = await res.json();
+  if (j === null || typeof j !== "object") throw new Error("draft read returned a non-object response");
+  // Fail closed like the GraphQL branch (PR #1744 review): a missing/non-boolean flag is unreadable.
+  const draft = Reflect.get(j, "draft");
+  if (typeof draft !== "boolean") throw new Error("draft read response carried no draft flag");
+  return draft;
 }
 
 /** Pure: the draft-transition count from a `fetchDraftTransitionCount` GraphQL response, `null` when

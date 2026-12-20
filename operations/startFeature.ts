@@ -74,19 +74,21 @@ export default defineOperation("startFeature", async ({ body }, app) => {
   // the default-branch lookup and ONE issue read (title + body + labels) that replaces the three
   // separate reads (body for declared dependencies, labels + title under the per-repo lock).
   const timings = newStartTimings();
-  const [resolvedDefault, issueMeta] = await timePhase(timings, "githubReads", () =>
-    Promise.all([
-      omittedBase
-        ? fetchDefaultBranch(parsed.repo, token).catch((err: unknown) => {
-            app.log.warn("start-feature: default branch lookup failed — treating as unresolvable", {
-              repo: parsed.repo,
-              message: err instanceof Error ? err.message : String(err),
-            });
-            return null;
-          })
-        : Promise.resolve(null),
-      fetchIssueMeta(parsed.repo, parsed.number, token),
-    ]),
+  // Issue #1736: the issue read starts NOW (in parallel with the default-branch lookup and the
+  // admission check) but is only AWAITED once admission succeeds, so an invalid base branch fails
+  // fast instead of waiting up to the issue read's timeout. `fetchIssueMeta` never rejects (any
+  // failure → null), so leaving it un-awaited on the error path cannot raise an unhandled rejection.
+  const issueMetaRead = fetchIssueMeta(parsed.repo, parsed.number, token);
+  const resolvedDefault = await timePhase(timings, "githubReads", () =>
+    omittedBase
+      ? fetchDefaultBranch(parsed.repo, token).catch((err: unknown) => {
+          app.log.warn("start-feature: default branch lookup failed — treating as unresolvable", {
+            repo: parsed.repo,
+            message: err instanceof Error ? err.message : String(err),
+          });
+          return null;
+        })
+      : Promise.resolve(null),
   );
   const rawBase = omittedBase ? resolvedDefault : explicitBase;
   const confirmDefaultBase = omittedBase || ("confirmDefaultBase" in body && body.confirmDefaultBase === true);
@@ -158,6 +160,7 @@ export default defineOperation("startFeature", async ({ body }, app) => {
     }
     throw err;
   }
+  const issueMeta = await timePhase(timings, "githubReads", () => issueMetaRead);
   // A PRESENT-but-non-boolean flag (e.g. the string "true") is a 400 (issue #916): it used to read
   // as silently false (`=== true`), so a mistyped merge request ran review-only with no signal.
   // An explicitly present `null`/`undefined` is rejected too (the request schema is non-nullable).
