@@ -5,6 +5,7 @@ import {
   claimIssueSettle,
   settleRunStillOwns,
   installIssueSettle,
+  recordIssueSettleInstance,
   issueSettleSubjects,
   listUnsettledMergedRuns,
   DeliveredIssueUnreadableError,
@@ -341,4 +342,25 @@ test("store: merged incarnations are listed once, claimed once, installed, relea
     (await listUnsettledMergedRuns(data)).map((r) => r.process_key),
     ["p1b"],
   );
+});
+
+test("a settle instance records its own key over its claim, so a failed install cannot leave a completed instance unrecoverable (#1527 review)", async () => {
+  const { readdirSync } = await import("node:fs");
+  const { memDataFor } = await import("../test/worldDb.ts");
+  const files = readdirSync(new URL("../db/migrations/", import.meta.url))
+    .filter((f) => f.endsWith(".sql"))
+    .sort();
+  const { data, db } = memDataFor(files);
+  db.prepare(`INSERT INTO feature_runs (feature_key, repo, issue_number, issue_url, base_branch, status, process_key, pr_key, created_at, updated_at) VALUES ('o/r#1', 'o/r', 1, 'u', 'main', 'merged', 'p1', 'o/r#9', 't', 't')`).run();
+  const [run] = await listUnsettledMergedRuns(data);
+  assert.equal(await claimIssueSettle(data, run, "t1"), true);
+  // start succeeded, install failed: the instance's first step records it before it can complete.
+  await recordIssueSettleInstance(data, "o/r#1", "p1", "t1", "700");
+  assert.deepEqual([...(await issueSettleSubjects(data))], [["700", "o/r#1"]]);
+  const later = Date.now() + ISSUE_SETTLE_STALE_MS + 60_000;
+  assert.deepEqual(await listUnsettledMergedRuns(data, later), [], "the recorded instance is never re-settled");
+  await recordIssueSettleInstance(data, "o/r#1", "p1", "t1", "701");
+  assert.deepEqual([...(await issueSettleSubjects(data))], [["700", "o/r#1"]], "idempotent: a re-run never overwrites");
+  await recordIssueSettleInstance(data, "o/r#1", "p1", "", "702");
+  assert.deepEqual([...(await issueSettleSubjects(data))], [["700", "o/r#1"]], "no claim token: no-op");
 });

@@ -5,7 +5,7 @@
 // open), it reports `issueOpenAfterDelivery` so the scope classifier judges whether to close the issue,
 // and the run escalates otherwise — instead of leaving every readiness gate on that issue wedged.
 import type { AppJobHandler } from "@nanobpm/urban";
-import { checkDeliveredIssue, DeliveredIssueUnreadableError } from "../../app/deliveredIssue.ts";
+import { checkDeliveredIssue, DeliveredIssueUnreadableError, recordIssueSettleInstance } from "../../app/deliveredIssue.ts";
 import type { Rest } from "../../app/deliveryPrecheck.ts";
 import { githubRest } from "../../app/github.ts";
 import { classifyGithubError } from "../../app/githubTransient.ts";
@@ -55,6 +55,9 @@ export async function settleReadFailure(rest: Rest, v: { repo?: string | null; p
 }
 
 const handler: AppJobHandler<In, Out> = async (job, app) => {
+  // Durably record this settle instance over its claim BEFORE it can end (a DB failure throws → retry).
+  const instanceKey = job.processInstanceKey != null ? String(job.processInstanceKey) : "";
+  await recordIssueSettleInstance(app.data, job.variables.featureKey ?? "", job.variables.runProcessKey ?? "", job.variables.settleClaim ?? "", instanceKey);
   const rest = githubRest("delivered-issue-check.rest", process.env.GITHUB_TOKEN ?? "");
   let out: Out;
   try {

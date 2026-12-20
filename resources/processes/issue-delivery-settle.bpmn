@@ -19,6 +19,8 @@
           <nano:extend name="repo" type="string" />
           <nano:extend name="issueNumber" type="integer" />
           <nano:extend name="prKey" type="string" />
+          <nano:extend name="runProcessKey" type="string" optional="true" />
+          <nano:extend name="settleClaim" type="string" optional="true" />
         </nano:shape>
         <nano:shape id="DeliveredIssueCheckOut" name="Delivered-issue check — output">
           <nano:extend name="issueOpenAfterDelivery" type="boolean" />

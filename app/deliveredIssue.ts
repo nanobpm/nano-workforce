@@ -402,6 +402,17 @@ export async function installIssueSettle(data: DataLayer, run: MergedRunRow, tok
 }
 
 
+/** The settle instance itself installs its key over its claim, from its FIRST step (pr.delivered-issue-check)
+ *  and before it can complete. A completed instance's variables are folded away, so the poller's token
+ *  lookup ({@link DeliveredIssuePassDeps.adopt}) cannot find one that finished after `start` succeeded but
+ *  `install` failed; recording here means no instance ever ends with its incarnation still on a claim — a
+ *  stale-claim recovery can then never re-create (duplicate) a settlement. CAS on the claim: a no-op once
+ *  installed, or when a recovery already re-claimed the row (that instance is still live, so it adopts). */
+export async function recordIssueSettleInstance(data: DataLayer, featureKey: string, runProcessKey: string, settleClaim: string, instanceKey: string): Promise<void> {
+  if (!featureKey || !runProcessKey || !settleClaim || !instanceKey) return;
+  await installIssueSettle(data, { feature_key: featureKey, repo: "", issue_number: 0, pr_key: null, process_key: runProcessKey }, settleClaim, instanceKey);
+}
+
 /** Settle instance key → feature key, for the Tasks-inbox subject link (claims and sentinels excluded). */
 export async function issueSettleSubjects(data: DataLayer): Promise<Map<string, string>> {
   const rows = await data.table<{ feature_key: string; settle_key: string }>("feature_issue_settles", "settle_key").find({});
