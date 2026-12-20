@@ -162,10 +162,12 @@ export function pendingDeadEnd(
     .map((r, idx) => ({ r, ord: typeof r.id === "number" ? r.id : idx }))
     .filter(({ r }) => r.method === "base-guard")
     .sort((a, b) => a.ord - b.ord);
-  let pending: { oldBase: string; cutoff: string | null; handoffs: Set<string> } | null = null;
+  type Intent = { oldBase: string; cutoff: string | null; handoffs: Set<string> };
+  const retained = (x: { prior: Intent } | null): Intent | null => x?.prior ?? null;
+  let pending: Intent | null = null;
   // The last resolution, bound to the head it verified. A head that moved since (e.g. a force-push
   // restored the unreplayed commits) reopens the fix for revalidation.
-  let resolved: { prior: { oldBase: string; cutoff: string | null; handoffs: Set<string> }; head: string } | null = null;
+  let resolved: { prior: Intent; head: string } | null = null;
   for (const { r, ord } of own) {
     if (r.outcome === DEAD_END_INTENT && typeof r.detail === "string" && r.detail) {
       const j = parseDetail(r.detail);
@@ -179,12 +181,18 @@ export function pendingDeadEnd(
       resolved = null;
     } else if (r.outcome === DEAD_END_RESOLVED) {
       const head = parseDetail(r.detail)?.head;
-      resolved = pending && typeof head === "string" && SHA_RE.test(head) ? { prior: pending, head } : null;
+      // A later resolution re-binds the SAME retained intent (and its handoff count) to the newly
+      // verified head — it must not discard it, or a subsequent head change could bypass recovery.
+      const intent: Intent | null = pending ?? retained(resolved);
+      resolved = intent && typeof head === "string" && SHA_RE.test(head) ? { prior: intent, head } : null;
       pending = null;
-    }
-    else if (r.outcome === DEAD_END_REPLAY && pending) {
+    } else if (r.outcome === DEAD_END_REPLAY) {
+      // A replay handoff recorded after a resolution (the head moved, recovery re-dispatched) still
+      // charges the retained intent, so the replay limit and redelivery recognition keep working.
+      const intent: Intent | null = pending ?? retained(resolved);
+      if (!intent) continue;
       const jobKey = parseDetail(r.detail)?.jobKey;
-      pending.handoffs.add(typeof jobKey === "string" && jobKey ? `job:${jobKey}` : `row:${ord}`);
+      intent.handoffs.add(typeof jobKey === "string" && jobKey ? `job:${jobKey}` : `row:${ord}`);
     }
   }
   if (!pending && resolved && currentHead !== null && currentHead !== resolved.head) pending = resolved.prior;

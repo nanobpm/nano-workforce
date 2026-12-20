@@ -193,3 +193,22 @@ test("#899: a resolution is bound to its verified head — a moved head reopens 
   // A newer resolution against the new head closes it again.
   assertEquals(pendingDeadEnd([...rows, row(4, DEAD_END_RESOLVED, encodeDeadEndResolved("feat/x", "main", H2))], "", H2), null);
 });
+
+test("#899: successive resolutions and post-resolution replays keep the retained intent", () => {
+  const H1 = "1".repeat(40);
+  const H2 = "2".repeat(40);
+  const H3 = "3".repeat(40);
+  const row = (id: number, outcome: string, detail: string) => ({ id, method: "base-guard", outcome, detail });
+  const base = [row(1, DEAD_END_INTENT, encodeDeadEndIntent("feat/x", CUT)), row(2, DEAD_END_REPLAY, encodeDeadEndReplay("feat/x", "j1")), row(3, DEAD_END_RESOLVED, encodeDeadEndResolved("feat/x", "main", H1))];
+  // A second resolution (head H2) must not discard the intent: a later force-push to H3 reopens it.
+  const twice = [...base, row(4, DEAD_END_RESOLVED, encodeDeadEndResolved("feat/x", "main", H2))];
+  assertEquals(pendingDeadEnd(twice, "", H2), null);
+  assertEquals(pendingDeadEnd(twice, "", H3), { oldBase: "feat/x", cutoff: CUT, dispatches: 1, dispatchedByCurrentJob: false });
+  // A replay dispatched after the head moved still counts toward the limit and is recognised on redelivery.
+  const replayed = [...base, row(4, DEAD_END_REPLAY, encodeDeadEndReplay("feat/x", "j2"))];
+  assertEquals(pendingDeadEnd(replayed, "", H2), { oldBase: "feat/x", cutoff: CUT, dispatches: 2, dispatchedByCurrentJob: false });
+  assertEquals(pendingDeadEnd(replayed, "j2", H2), { oldBase: "feat/x", cutoff: CUT, dispatches: 1, dispatchedByCurrentJob: true });
+  // And a resolution after that replay keeps both handoffs.
+  const again = [...replayed, row(5, DEAD_END_RESOLVED, encodeDeadEndResolved("feat/x", "main", H2))];
+  assertEquals(pendingDeadEnd(again, "", H3), { oldBase: "feat/x", cutoff: CUT, dispatches: 2, dispatchedByCurrentJob: false });
+});
