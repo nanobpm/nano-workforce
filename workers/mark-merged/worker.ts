@@ -83,7 +83,21 @@ export class MergeStateUnreadableError extends Error {
   }
 }
 
-export function makeHandler(confirm: ConfirmMerged = confirmMergedOnGitHub, retry: ConfirmRetryOpts = {}): AppJobHandler<In> {
+/** Whole-read bound for each default confirmation read (all transport retries + backoff included), so
+ * `MAX_CONFIRM_READS * CONFIRM_READ_TIMEOUT_MS + worstCaseSleepMs()` fits inside the job lease. Without
+ * it a stalled read could spend minutes in transport retries and outlive the lease (issue #1713 review). */
+export const CONFIRM_READ_TIMEOUT_MS = 30_000;
+
+/** Most reads `confirmWithRetry` can issue under `opts`: one false-recheck read plus every null attempt. */
+export function maxConfirmReads(opts: ConfirmRetryOpts = {}): number {
+  return 1 + Math.max(1, opts.nullAttempts ?? 3);
+}
+
+/** The default confirmer: GitHub's merge state with an explicit whole-read timeout. */
+export const boundedConfirmMerged: ConfirmMerged = (repo, number, token) =>
+  confirmMergedOnGitHub(repo, number, token, { timeoutMs: CONFIRM_READ_TIMEOUT_MS });
+
+export function makeHandler(confirm: ConfirmMerged = boundedConfirmMerged, retry: ConfirmRetryOpts = {}): AppJobHandler<In> {
   return async (job, app) => {
     const prKey = job.variables.prKey;
     const pr = parsePr(prKey);

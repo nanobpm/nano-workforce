@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import { strict as assert } from "node:assert";
 import { readFileSync } from "node:fs";
-import { makeHandler, worstCaseSleepMs } from "./worker.ts";
+import { CONFIRM_READ_TIMEOUT_MS, makeHandler, maxConfirmReads, worstCaseSleepMs } from "./worker.ts";
 
 function fakeApp() {
   const updates: unknown[] = [];
@@ -197,7 +197,17 @@ test("pr.mark-merged declares a job timeout that bounds the worst-case confirm b
   const entry = manifest.workers.find((w) => w.taskType === "pr.mark-merged");
   const timeoutMs = entry?.timeoutMs;
   assert.ok(typeof timeoutMs === "number", "pr.mark-merged must declare timeoutMs (SDK default is 60s)");
-  // Leave room for the reads themselves (each up to ~30s) on top of the sleeps.
-  assert.ok(timeoutMs >= worstCaseSleepMs() + 4 * 30_000, `timeoutMs ${timeoutMs} too small for ${worstCaseSleepMs()}ms backoff`);
+  // Each default read is bounded by CONFIRM_READ_TIMEOUT_MS (whole read, transport retries included).
+  assert.equal(maxConfirmReads(), 4);
+  assert.ok(timeoutMs > worstCaseSleepMs() + maxConfirmReads() * CONFIRM_READ_TIMEOUT_MS, `timeoutMs ${timeoutMs} too small for ${worstCaseSleepMs()}ms backoff`);
   assert.equal(worstCaseSleepMs(), 70_000);
+});
+
+test("pr.mark-merged's default confirmer bounds each whole read (issue #1713 review)", async () => {
+  const { boundedConfirmMerged } = await import("./worker.ts");
+  const src = readFileSync(new URL("./worker.ts", import.meta.url), "utf8");
+  assert.match(src, /makeHandler\(confirm: ConfirmMerged = boundedConfirmMerged/);
+  assert.match(src, /confirmMergedOnGitHub\(repo, number, token, \{ timeoutMs: CONFIRM_READ_TIMEOUT_MS \}\)/);
+  assert.equal(typeof boundedConfirmMerged, "function");
+  assert.equal(CONFIRM_READ_TIMEOUT_MS, 30_000);
 });
