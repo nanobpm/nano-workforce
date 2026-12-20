@@ -56,7 +56,7 @@ const handler: AppJobHandler<Record<string, unknown>, Out> = async (job, app) =>
         evidenceLinks: (fps) => signalRunUrls(app.data, sweepKey, fps),
         occurredRange: (fps) => signalTimeRange(app.data, sweepKey, fps),
         issuesForSignals: (fps) => issuesCoveringSignals(app.data, config.repo, fps),
-        recordIssueSignals: (n, fps) => recordIssueSignals(app.data, config.repo, n, fps, () => new Date(), sweepKey),
+        recordIssueSignals: (n, fps, created) => recordIssueSignals(app.data, config.repo, n, fps, () => new Date(), created ? undefined : sweepKey),
         hasFix: (n) => fixFor(app.data, config.repo, n) !== null,
         sweepKey,
       },

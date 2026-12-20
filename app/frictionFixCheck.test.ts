@@ -245,6 +245,53 @@ test("recordIssueSignals with a holder writes coverage only while that holder's 
   });
 });
 
+test("a create that outlives lease loss still records its coverage, so a reworded successor finding recurs instead of duplicating", async () => {
+  await withData(async (data) => {
+    await insertSignal(data, "a", "fp1", "2026-12-17T03:42:00.000Z");
+    await insertSignal(data, "b", "fp1", "2026-12-17T03:48:00.000Z");
+    const t0 = new Date("2026-01-02T00:00:00.000Z");
+    await data
+      .open()
+      .exec("INSERT INTO friction_sweep_lock (id, holder, expires_at, acquired_at, updated_at) VALUES ('sweep', 'S1', ?, ?, ?)", [
+        "2026-01-02T01:00:00.000Z",
+        t0.toISOString(),
+        t0.toISOString(),
+      ]);
+    // S1 checks the lease, then its createIssue commits on GitHub while a successor S2 takes over.
+    const { github } = githubStub();
+    const slow: FrictionGithub = {
+      ...github,
+      createIssue: async (r, i) => {
+        const made = await github.createIssue(r, i);
+        await data.open().exec("UPDATE friction_sweep_lock SET holder = 'S2' WHERE id = 'sweep'");
+        return made;
+      },
+    };
+    const base = {
+      config: CONFIG,
+      window: { start: "W0", end: "W1" },
+      observed: (f: readonly string[]) => observedSignalCounts(data, "S1", f),
+      evidenceLinks: () => [],
+      issuesForSignals: (f: readonly string[]) => issuesCoveringSignals(data, CONFIG.repo, f),
+    };
+    const first = parseFindings([{ fingerprint: "slug-a", title: "T", occurrences: 2, runs: 2, fixSurface: "prompt", targetRepo: "o/r", signalFingerprints: ["fp1"] }]).findings;
+    await fileFindings(
+      { ...base, github: slow, leaseHeld: HELD, recordIssueSignals: (n, f, created) => recordIssueSignals(data, CONFIG.repo, n, f, t0, created ? undefined : "S1") },
+      first,
+    );
+    assertEquals(issuesCoveringSignals(data, CONFIG.repo, ["fp1"]), [50], "the committed issue keeps its coverage after lease loss");
+    // The successor files the same signals under a reworded slug: it must recur on #50, not create.
+    const open = [{ number: 50, url: "https://github.com/acme/friction/issues/50", title: "T", body: fingerprintMarker("slug-a"), state: "open" }];
+    const two = githubStub(open);
+    const res = await fileFindings(
+      { ...base, github: two.github, leaseHeld: HELD, recordIssueSignals: (n, f, created) => recordIssueSignals(data, CONFIG.repo, n, f, t0, created ? undefined : "S2") },
+      parseFindings([{ fingerprint: "slug-b", title: "T2", occurrences: 2, runs: 2, fixSurface: "prompt", targetRepo: "o/r", signalFingerprints: ["fp1"] }]).findings,
+    );
+    assertEquals(two.calls, ["comment:50"]);
+    assertEquals(res.created.length, 0);
+  });
+});
+
 test("recordIssueSignals reads its clock inside the queued transaction, not before the queue wait", async () => {
   await withData(async (data) => {
     const now = new Date("2026-01-02T00:00:00.000Z");

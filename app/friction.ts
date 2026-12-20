@@ -1676,8 +1676,11 @@ export interface FileDeps {
   occurredRange?: (signalFingerprints: readonly string[]) => { first: string; last: string } | null;
   /** Issue #1382: issues already covering any of these signal fingerprints (recurrence by overlap). */
   issuesForSignals?: (signalFingerprints: readonly string[]) => number[];
-  /** Issue #1382: persist the signal fingerprints an issue covers. */
-  recordIssueSignals?: (issueNumber: number, signalFingerprints: readonly string[]) => Promise<void>;
+  /** Issue #1382: persist the signal fingerprints an issue covers. `created` marks coverage of an
+   *  issue THIS filing just created on GitHub: that is a committed fact, not a lease-scoped decision,
+   *  so it is recorded unfenced — otherwise a create that outlives lease loss strands the issue with
+   *  no coverage and a successor's reworded finding would file a duplicate (issue #1623 review). */
+  recordIssueSignals?: (issueNumber: number, signalFingerprints: readonly string[], created?: boolean) => Promise<void>;
   /** Issue #1382: whether the issue is marked fixed — its recurrences are then judged by {@link checkFixes}. */
   hasFix?: (issueNumber: number) => boolean;
   /** The sweep's stable key (its process instance key). When set, every write carries
@@ -2328,7 +2331,7 @@ export async function fileFindings(deps: FileDeps, findingsIn: readonly Friction
     const title = redact(f.title).slice(0, 200);
     const body = issueBody(f, deps.window, deps.evidenceLinks(fps), marker, formatOccurred(deps.occurredRange?.(fps)));
     const made = await deps.github.createIssue(deps.config.repo, { title, body, labels: [FRICTION_LABEL] });
-    await deps.recordIssueSignals?.(made.number, fps);
+    await deps.recordIssueSignals?.(made.number, fps, true);
     // Keep the index current so a later finding/replay dedupes against this new issue (by marker or signal overlap).
     indexIssue(index, { number: made.number, url: made.url, title, body, state: "open", stateReason: null });
     result.created.push(made.url || `https://github.com/${deps.config.repo}/issues/${made.number}`);
@@ -2629,7 +2632,7 @@ export async function replayFailedFilings(data: DataLayer, deps: ReplayDeps, now
           occurredRange: (fps) => signalTimeRange(data, key, fps),
           issuesForSignals: (fps) => issuesCoveringSignals(data, deps.config.repo, fps),
           // Fence coverage writes with the REPLAYING holder, not the failed sweep's key.
-          recordIssueSignals: (n, fps) => recordIssueSignals(data, deps.config.repo, n, fps, clock, holder),
+          recordIssueSignals: (n, fps, created) => recordIssueSignals(data, deps.config.repo, n, fps, clock, created ? undefined : holder),
           hasFix: (n) => fixFor(data, deps.config.repo, n) !== null,
           sweepKey: key,
           issueIndex,
