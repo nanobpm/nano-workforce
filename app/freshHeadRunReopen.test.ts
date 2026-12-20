@@ -405,3 +405,31 @@ test("classifyLastCloser (issue #1346): reads the LAST closed event across slurp
   assertEquals(classifyLastCloser([[{ event: "labeled" }]], "nwf-operator"), { kind: "unknown" });
   assertEquals(classifyLastCloser(null, "nwf-operator"), { kind: "unknown" });
 });
+
+test("classifyLastCloser (PR #1780 review): with nwf's close time, a same-account re-close after a reopen is refused", () => {
+  const since = Date.parse("2026-01-01T00:00:00Z");
+  const self = { login: "nwf-operator" };
+  const ours = [[{ event: "closed", actor: self, created_at: "2026-01-01T00:00:01Z" }]];
+  assertEquals(classifyLastCloser(ours, "nwf-operator", since), { kind: "self" });
+  const cycled = [[{ event: "closed", actor: self, created_at: "2026-01-01T00:00:01Z" }, { event: "reopened", actor: self, created_at: "2026-01-01T00:05:00Z" }, { event: "closed", actor: self, created_at: "2026-01-01T00:06:00Z" }]];
+  assertEquals(classifyLastCloser(cycled, "nwf-operator", since).kind, "other");
+  const older = [[{ event: "closed", actor: self, created_at: "2025-12-31T23:00:00Z" }]];
+  assertEquals(classifyLastCloser(older, "nwf-operator", since).kind, "other");
+  assertEquals(classifyLastCloser([[{ event: "closed", actor: self }]], "nwf-operator", since), { kind: "unknown" });
+});
+
+test("reopenPullRequestWithRetry (PR #1780 review): an installation token (REST /user rejected) resolves the viewer via GraphQL", async () => {
+  const calls: string[] = [];
+  const ok = await reopenPullRequestWithRetry("o/r", 1, {
+    sleep: async () => {},
+    gh: async (args) => {
+      calls.push(args.slice(0, 2).join(" "));
+      if (args[0] === "api" && args[1] === "graphql") return "nwf-app";
+      if (args[0] === "api" && args[1] === "user") throw new Error("HTTP 403: Resource not accessible by integration");
+      if (args[0] === "api") return JSON.stringify([[{ event: "closed", actor: { login: "nwf-app[bot]" } }]]);
+      return "";
+    },
+  });
+  assertEquals(ok, true);
+  assertEquals(calls.includes("pr reopen"), true);
+});
