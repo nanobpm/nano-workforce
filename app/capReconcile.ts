@@ -121,18 +121,24 @@ export function reconcileCapEscalation(
   if (liveHead == null || baseline == null) {
     return { action: "unknown", reason: "head currency cannot be established (no reviewed commit and no task-owned round head)" };
   }
-  const headMoved = baseline !== liveHead;
-  const requestReview = headMoved && opts.allowReviewRequest && !live.reviewPending;
+  // Movement from the task-owned baseline is detected INDEPENDENTLY of review currency: a branch reset
+  // to an older, already-reviewed head is still movement past the head the cap was raised on
+  // (r4994504691). Current-head evidence only suppresses a redundant review request.
+  const movedFromBaseline = snap.baselineHead != null && snap.baselineHead !== liveHead;
+  const headMoved = baseline !== liveHead || movedFromBaseline;
+  const requestReview = headMoved && !live.currentHeadReviewed && opts.allowReviewRequest && !live.reviewPending;
   const pendingTail = live.reviewPending
     ? "a review is already pending on it"
-    : requestReview
-      ? "a fresh review will be requested"
-      : "no review is pending and policy does not permit requesting one";
+    : live.currentHeadReviewed
+      ? "the current head already has a review, so none is requested"
+      : requestReview
+        ? "a fresh review will be requested"
+        : "no review is pending and policy does not permit requesting one";
   if (newReview) {
     return {
       action: "superseded",
       reason: `review ${review.id} arrived after the cap escalation was raised — the exhausted verdict is no longer the latest${
-        headMoved ? `; it targets ${baseline.slice(0, 12)}, not the current head ${liveHead.slice(0, 12)}; ${pendingTail}` : ""
+        headMoved && baseline !== liveHead ? `; it targets ${baseline.slice(0, 12)}, not the current head ${liveHead.slice(0, 12)}; ${pendingTail}` : ""
       }`,
       requestReview,
     };
@@ -140,7 +146,11 @@ export function reconcileCapEscalation(
   if (headMoved) {
     return {
       action: "superseded",
-      reason: `head moved to ${liveHead.slice(0, 12)} past ${reviewedHead != null ? "the last reviewed commit" : "the last round head"} ${baseline.slice(0, 12)}; ${pendingTail}`,
+      reason: `head moved to ${liveHead.slice(0, 12)} past ${
+        movedFromBaseline && snap.baselineHead != null
+          ? `the last round head ${snap.baselineHead.slice(0, 12)}`
+          : `${reviewedHead != null ? "the last reviewed commit" : "the last round head"} ${baseline.slice(0, 12)}`
+      }; ${pendingTail}`,
       requestReview,
     };
   }

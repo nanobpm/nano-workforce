@@ -42,6 +42,21 @@ describe("current-head review evidence (r4994377783)", () => {
   });
 });
 
+describe("baseline movement independent of review currency (r4994504691)", () => {
+  it("a reset to a previously reviewed head is still movement from the task-owned baseline", () => {
+    const l = live({ headSha: "bbbbbbbbbbbbbbbb", currentHeadReviewed: true, latestReview: { id: 11, submittedAt: "2026-12-20T06:30:00Z", commitId: "bbbbbbbbbbbbbbbb" } });
+    const d = reconcileCapEscalation(snap({ baselineHead: "aaaaaaaaaaaaaaaa" }), l, { allowReviewRequest: true });
+    assert.equal(d.action, "superseded");
+    assert.equal(d.action === "superseded" && d.requestReview, false, "current-head evidence suppresses a redundant review request");
+  });
+  it("baseline movement without current-head evidence requests a review", () => {
+    const l = live({ headSha: "bbbbbbbbbbbbbbbb", latestReview: { id: 11, submittedAt: "2026-12-20T06:30:00Z", commitId: "bbbbbbbbbbbbbbbb" } });
+    const d = reconcileCapEscalation(snap({ baselineHead: "aaaaaaaaaaaaaaaa" }), l, { allowReviewRequest: true });
+    assert.equal(d.action, "superseded");
+    assert.equal(d.action === "superseded" && d.requestReview, true);
+  });
+});
+
 describe("isCapEscalationQuestion", () => {
   it("matches only the max-round question", () => {
     assert.equal(isCapEscalationQuestion(Q), true);
