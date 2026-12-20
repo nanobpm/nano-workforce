@@ -162,3 +162,33 @@ test("a failed metadata read is NOT retried under the repo lock — defaults app
     assertEquals(calls.filter((c) => c.includes("/issues/")).length, 1);
   });
 });
+
+// Issue #1736: an invalid base branch must fail fast — the 400 must not wait for a slow issue read.
+test("an invalid base branch returns 400 without waiting for a slow issue read", async () => {
+  await withGithub(REPO, async () => {
+    const ok = globalThis.fetch;
+    let release: () => void = () => {};
+    const gate = new Promise<void>((r) => { release = r; });
+    globalThis.fetch = ((url: string | URL | Request, init?: RequestInit) => {
+      if (new URL(String(url)).pathname.includes("/issues/")) {
+        return gate.then(() => new Response(JSON.stringify({ title: "t", body: "", labels: [] }), { status: 200 }));
+      }
+      return ok(url, init);
+    }) as typeof fetch;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const { app, started } = makeApp();
+      const outcome = await Promise.race([
+        startFeature(input({ issue: `${REPO}#1723`, baseBranch: "no-such-branch" }), app),
+        new Promise((r) => {
+          timer = setTimeout(() => r("timed-out"), 2000);
+        }),
+      ]);
+      assertEquals((outcome as any)?.status, 400);
+      assertEquals(started.length, 0);
+    } finally {
+      clearTimeout(timer);
+      release();
+    }
+  });
+});
