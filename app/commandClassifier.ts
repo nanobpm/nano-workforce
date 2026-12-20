@@ -92,26 +92,40 @@ function tokenize(input: string): string[][] | "malformed" | "too-many" {
   let needCmd = false;
   // Inside a `[[ … ]]` conditional, `&&`/`||` are operands of the expression, not list operators.
   let inCond = false;
-  const endTok = (): boolean => {
+  // Inside `[[ … ]]`: an operand is still owed (right after `[[`, `&&` or `||`), so `]]` or a
+  // second logical operator there is a Bash syntax error.
+  let condNeedOperand = false;
+  // The current word contained a quote or escape: `"]]"` / `\[[` are literal operands, never the
+  // conditional's delimiters.
+  let tokQuoted = false;
+  const endTok = (): boolean | "malformed-cond" => {
     if (inTok) {
       needCmd = false;
       if (dropNext) {
         dropNext = false;
         tok = "";
         inTok = false;
+        tokQuoted = false;
         return true;
       }
-      if (!inCond && cur.length === 0 && tok === "[[") inCond = true;
-      else if (inCond && tok === "]]") inCond = false;
+      if (!inCond && cur.length === 0 && tok === "[[" && !tokQuoted) {
+        inCond = true;
+        condNeedOperand = true;
+      } else if (inCond && tok === "]]" && !tokQuoted) {
+        if (condNeedOperand) return "malformed-cond";
+        inCond = false;
+      } else if (inCond) condNeedOperand = false;
       cur.push(tok);
       tok = "";
       inTok = false;
+      tokQuoted = false;
       if (cur.length > MAX_TOKENS) return false;
     }
     return true;
   };
-  const endSeg = (): boolean => {
-    if (!endTok()) return false;
+  const endSeg = (): boolean | "malformed-cond" => {
+    const ended = endTok();
+    if (ended !== true) return ended;
     if (cur.length > 0) {
       segments.push(cur);
       cur = [];
@@ -141,6 +155,7 @@ function tokenize(input: string): string[][] | "malformed" | "too-many" {
     if (c === "'" || c === '"') {
       quote = c;
       inTok = true;
+      tokQuoted = true;
       continue;
     }
     if (c === "\\") {
@@ -149,6 +164,7 @@ function tokenize(input: string): string[][] | "malformed" | "too-many" {
         if (n !== "\n") {
           tok += n;
           inTok = true;
+          tokQuoted = true;
         }
       }
       continue;
@@ -171,7 +187,7 @@ function tokenize(input: string): string[][] | "malformed" | "too-many" {
       if (inTok && /^\d+$/.test(tok)) {
         tok = "";
         inTok = false;
-      } else if (!endTok()) return "too-many";
+      } else { const e = endTok(); if (e !== true) return e === false ? "too-many" : "malformed"; }
       if (dropNext) return "malformed"; // `> > f`: an operator where an operand is required
       if (c === "&") i++;
       while (i + 1 < input.length && (input[i + 1] === ">" || input[i + 1] === "<" || input[i + 1] === "|")) i++;
@@ -185,11 +201,14 @@ function tokenize(input: string): string[][] | "malformed" | "too-many" {
       continue;
     }
     if (c === "|" || c === ";" || c === "&" || c === "\n") {
-      if (!endTok()) return "too-many";
+      { const e = endTok(); if (e !== true) return e === false ? "too-many" : "malformed"; }
+      if (inCond && c === "\n") continue; // a newline inside `[[ … ]]` is plain whitespace
       if (inCond) {
         // Only `&&`/`||` may appear inside `[[ … ]]`; they stay part of the conditional's argv.
         const op = input[i + 1] === c ? c + c : "";
         if (op !== "&&" && op !== "||") return "malformed";
+        if (condNeedOperand) return "malformed"; // `[[ && …`, `a && || b`: operand missing
+        condNeedOperand = true;
         cur.push(op);
         i++;
         continue;
@@ -201,13 +220,13 @@ function tokenize(input: string): string[][] | "malformed" | "too-many" {
         if (needCmd) return "malformed";
         if ((c === "|" || doubled) && cur.length === 0) return "malformed";
       }
-      if (!endSeg()) return "too-many";
+      { const e = endSeg(); if (e !== true) return e === false ? "too-many" : "malformed"; }
       if (doubled || (c === "|" && input[i + 1] === "&")) i++; // `||`, `&&`, `|&`
       if (c === "|" || doubled) needCmd = true;
       continue;
     }
     if (c === " " || c === "\t" || c === "\r") {
-      if (!endTok()) return "too-many";
+      { const e = endTok(); if (e !== true) return e === false ? "too-many" : "malformed"; }
       continue;
     }
     if (c === "#" && !inTok) {
@@ -219,10 +238,10 @@ function tokenize(input: string): string[][] | "malformed" | "too-many" {
     inTok = true;
   }
   if (quote !== null) return "malformed";
-  if (!endTok()) return "too-many";
+  { const e = endTok(); if (e !== true) return e === false ? "too-many" : "malformed"; }
   if (inCond) return "malformed"; // `[[` without its closing `]]`
   if (dropNext || needCmd) return "malformed"; // trailing `>` / `&&` / `||` / `|`
-  if (!endSeg()) return "too-many";
+  { const e = endSeg(); if (e !== true) return e === false ? "too-many" : "malformed"; }
   return segments;
 }
 

@@ -242,6 +242,19 @@ const FIXTURES: Array<[string, string]> = [
   ["npm test; exit 'rc", "unknown/unknown/unknown/malformed"],
   ["[[ -d node_modules && npm test", "unknown/unknown/unknown/malformed"],
   ["[[ -d a | npm test ]]", "unknown/unknown/unknown/malformed"],
+  // A quoted `]]` is an operand, never the closing delimiter.
+  ['[[ "$x" == "]]" && -d node_modules ]] && npm test', "npm/test/workspace/ok"],
+  ['[[ a == \\]] && -d b ]] && npm test', "npm/test/workspace/ok"],
+  ['[[ a == "]]" && npm test', "unknown/unknown/unknown/malformed"],
+  // A newline inside the conditional is whitespace.
+  ["[[ -d node_modules\n && -f package.json ]] && npm test", "npm/test/workspace/ok"],
+  ["[[ -d node_modules\n]] && npm test", "npm/test/workspace/ok"],
+  // Dangling / consecutive logical operators and empty conditionals are Bash syntax errors.
+  ["[[ -d node_modules && ]] && npm test", "unknown/unknown/unknown/malformed"],
+  ["[[ -d a || ]] && npm test", "unknown/unknown/unknown/malformed"],
+  ["[[ && -d a ]] && npm test", "unknown/unknown/unknown/malformed"],
+  ["[[ -d a && || -d b ]] && npm test", "unknown/unknown/unknown/malformed"],
+  ["[[ ]] && npm test", "unknown/unknown/unknown/malformed"],
 ];
 
 for (const [cmd, want] of FIXTURES) {
