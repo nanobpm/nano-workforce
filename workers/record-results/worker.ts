@@ -13,6 +13,7 @@
 
 import type { AppJobHandler } from "@nanobpm/urban";
 import { BpmnError } from "@nanobpm/urban";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { plans, planTasks } from "../../app/plan.ts";
 import { lockRunKeyOf, releaseRepoLock } from "../../app/repoLockStore.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
@@ -93,4 +94,4 @@ const handler: AppJobHandler<In> = async (job, app) => {
   return {};
 };
 
-export default handler;
+export default retryingGithubWorker(handler);

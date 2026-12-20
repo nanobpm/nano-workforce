@@ -224,6 +224,8 @@ export function parseFeatureReadiness(
   // `be_pf_probe_timeout`). The run-level `probeTimeout` is the LONGEST effective bound — the aggregate
   // reported in effective settings and the timer's fallback for an unstamped probe. Kept as the authored
   // ISO string (e.g. `P3D`), not the ms stamp.
+  // Every emitted probe is stamped, so the timers never read this aggregate; feature.bpmn's fallback
+  // (direct starts with unstamped probes) normalises week/calendar forms itself — one policy, there.
   const probeTimeout = bounds.reduce((a, b) =>
     isoDurationToMs(b, DEFAULT_READINESS_TIMEOUT) > isoDurationToMs(a, DEFAULT_READINESS_TIMEOUT) ? b : a,
   );

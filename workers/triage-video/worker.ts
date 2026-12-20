@@ -1,6 +1,7 @@
 // pr.triage-video — records the video agent's before-video on the triage row and parks it on the
 // human review (issue #1157).
 import type { AppJobHandler } from "@nanobpm/urban";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { recordVideo, triageJobOwner } from "../../app/triage.ts";
 
 const handler: AppJobHandler<Record<string, unknown>, Record<string, never>> = async (job, app) => {
@@ -12,4 +13,4 @@ const handler: AppJobHandler<Record<string, unknown>, Record<string, never>> = a
   return {};
 };
 
-export default handler;
+export default retryingGithubWorker(handler);

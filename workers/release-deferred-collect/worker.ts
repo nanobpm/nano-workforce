@@ -2,6 +2,7 @@
 // since the last release, refresh the Deferred read model, and hand the gate its decision inputs
 // (issue #1359). Domain logic: `collectReleaseGate` in app/releaseGate.ts.
 import type { AppJobHandler } from "@nanobpm/urban";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { collectReleaseGate, currentReleaseGateGithub } from "../../app/releaseGate.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
@@ -16,4 +17,4 @@ const handler: AppJobHandler<In> = async (job, app) => {
   return { deferredCount: out.deferredCount, deferredListing: out.deferredListing, knownLimitations: out.knownLimitations, releaseMode: mode };
 };
 
-export default handler;
+export default retryingGithubWorker(handler);

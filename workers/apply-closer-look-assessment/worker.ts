@@ -11,6 +11,7 @@ import { MARKER_SCAN_PAGE_CAP } from "../../app/autoAccept.ts";
 import { type AssessorGithub, applyAssessment } from "../../app/closerLookAssessor.ts";
 import { DEFERRED_LABEL, DEFERRED_LABEL_COLOR, DEFERRED_LABEL_DESCRIPTION, defaultDeferredGithub } from "../../app/deferredFollowUp.ts";
 import { frictionGithub } from "../../app/friction.ts";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { listIssueComments } from "../../app/issuePrLink.ts";
 import { isTrustedAuthor } from "../../app/operatorFeedback.ts";
 import type { WorkerInputs, WorkerOutputs } from "../../nano-generated/worker-io.d.ts";
@@ -115,4 +116,4 @@ export function makeHandler(github: () => AssessorGithub, ownsRun: OwnsRun = dbO
   };
 }
 
-export default makeHandler(() => defaultAssessorGithub(process.env.GITHUB_TOKEN ?? ""));
+export default retryingGithubWorker(makeHandler(() => defaultAssessorGithub(process.env.GITHUB_TOKEN ?? "")));

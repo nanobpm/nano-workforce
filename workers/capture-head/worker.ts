@@ -37,7 +37,7 @@ import type { AppJobHandler } from "@nanobpm/urban";
 import { classifyPrHead, forkRefusal, workspaceRepoFor } from "../../app/forkPr.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
 import { fetchBranchHead, fetchPrHead } from "../../app/github.ts";
-import { classifyGithubError, describeGithubFailure, isoSeconds, transientRetryDelaySeconds } from "../../app/githubTransient.ts";
+import { classifyGithubError, describeGithubFailure, isoSeconds, retryingGithubWorker, transientRetryDelaySeconds } from "../../app/githubTransient.ts";
 import { AGENT_TASK_NS, flattenAgentTaskEnvelope, repoEnvelopeVars } from "../../app/repoEnvelope.ts";
 import { parsePr } from "../../app/service.ts";
 import type { WorkerInputs, WorkerOutputs } from "../../nano-generated/worker-io.d.ts";
@@ -224,4 +224,4 @@ export function makeHandler(deps: { readHead: HeadReader; readRefs?: PrRefsReade
 }
 
 const handler = makeHandler({ readHead: defaultReadHead, readRefs: defaultReadRefs });
-export default handler;
+export default retryingGithubWorker(handler);

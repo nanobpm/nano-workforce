@@ -1554,7 +1554,7 @@ export async function submitPr(
     } finally {
       enrollingByRepo.get(parsed.repo)?.delete(parsed.prKey);
     }
-  }));
+  }, "submit-pr"));
 }
 
 async function submitPrCritical(
@@ -2540,6 +2540,7 @@ export async function startMerge(
         updated_at: now(),
       });
         }),
+        "merge-handoff",
       );
     } catch (err) {
       try {

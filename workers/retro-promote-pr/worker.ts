@@ -13,7 +13,7 @@ import {
   fetchDefaultBranch,
   listPrsForHead,
 } from "../../app/github.ts";
-import { classifyGithubError, describeGithubFailure } from "../../app/githubTransient.ts";
+import { classifyGithubError, describeGithubFailure, retryingGithubWorker } from "../../app/githubTransient.ts";
 import { type RetroPromotionResult, reconcileRetroPromotion, reportedRetroBranch } from "../../app/retroPromotion.ts";
 
 interface In extends Record<string, unknown> {
@@ -66,4 +66,4 @@ const handler: AppJobHandler<In, RetroPromotionResult> = async (job, app) => {
   return res;
 };
 
-export default handler;
+export default retryingGithubWorker(handler);

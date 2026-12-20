@@ -1,6 +1,7 @@
 // release.deferred-record — record the operator's release-approval decision and triage on the
 // `release_gates` row (issue #1359). Domain logic: `recordReleaseGateDecision` in app/releaseGate.ts.
 import type { AppJobHandler } from "@nanobpm/urban";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { recordReleaseGateDecision } from "../../app/releaseGate.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
@@ -14,4 +15,4 @@ const handler: AppJobHandler<In> = async (job, app) => {
   return { releaseGateStatus: status };
 };
 
-export default handler;
+export default retryingGithubWorker(handler);

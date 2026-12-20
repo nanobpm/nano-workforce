@@ -232,6 +232,13 @@ export const ENV_CONTRACTS = {
     semantics:
       "Per-repo release-gate mode for open `deferred-from-review` follow-ups (issue #1359): a comma-separated `owner/repo=mode` list, mode `approval` (block the release on a release-approval human task listing them) or `notes` (list them under 'Known limitations' in the release notes). Unlisted repos default to `approval`. Read by `releaseGateMode` when the release-gate process starts.",
   },
+  NANO_COMPUTE_GUIDANCE: {
+    category: "env",
+    name: "NANO_COMPUTE_GUIDANCE",
+    owner: "app/computeActivationGuidance.ts",
+    semantics:
+      "Opt-in activation-guidance experiment (issue #1562): OFF by default. `on` (or `true`/`1`) appends a bounded, measured-cost advisory to treatment-cohort delivery agent prompts (cohort is stable per run key) and records exposures in `compute_guidance_exposures`. Never changes required checks, tools or command limits; fails open when unavailable or stale.",
+  },
   NANO_FRICTION_REPO: {
     category: "env",
     name: "NANO_FRICTION_REPO",
