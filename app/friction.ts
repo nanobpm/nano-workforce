@@ -2439,9 +2439,11 @@ export async function fileFindings(deps: FileDeps, findingsIn: readonly Friction
         result.skipped++;
         continue;
       }
-      // Re-derive eligibility after every await: an outage declared while GitHub is answering can
-      // exclude every cited signal, and a stale recount must never comment on or reopen the issue.
+      // Re-derive eligibility after every await, right before each GitHub write: an outage declared
+      // or a fix recorded while GitHub is answering (issue #1607) can exclude every cited signal or hand
+      // the issue to checkFixes, and a stale view must never comment on or reopen the issue.
       const stillEligible = (): boolean => {
+        if (deps.hasFix?.(match.number)) return false;
         const now = deps.observed(fps);
         f.occurrences = Math.min(f.occurrences, now.occurrences);
         f.runs = Math.min(f.runs, now.runs);
