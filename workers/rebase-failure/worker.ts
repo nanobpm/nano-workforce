@@ -76,7 +76,7 @@ export function makeHandler(deps: RebaseFailureDeps): AppJobHandler<Vars> {
     // The rebase budget can run out before any attempt (a zero budget): there is no rebase failure to
     // classify, so keep the generic escalation question.
     if (!slaElapsed && v.rebaseRound === 0) {
-      return { rebaseFailureAction: "escalate", rebaseFailureCategory: null, rebaseFailureQuestion: null };
+      return { rebaseFailureAction: "escalate", rebaseFailureCategory: null, rebaseFailureQuestion: null, agentSlaJobType: null };
     }
 
     let head: PrHead = null;
@@ -104,14 +104,18 @@ export function makeHandler(deps: RebaseFailureDeps): AppJobHandler<Vars> {
     // Rebuild the repository settings only where it is safe: the head branch resolves and the PR is not
     // a fork the loop can't push to. Otherwise the escalation names the recovery.
     let rebuilt: Record<string, unknown> = {};
+    let rebuildRefusal: string | null = null;
     if (category === "missing-workspace" && head?.headRef) {
       try {
         rebuilt = mergeAgentEnvelopeVars(repo, prNumber, head);
       } catch (err) {
         if (!(err instanceof ForkUnservableError)) throw err;
         rebuilt = {};
+        rebuildRefusal = err.message;
       }
     }
+    const rebaseRound = typeof v.rebaseRound === "number" ? v.rebaseRound : null;
+    const rebaseMax = typeof v.rebaseMax === "number" ? v.rebaseMax : null;
     const key = rebaseFailureKey({
       prKey,
       headSha: head?.headSha ?? null,
@@ -127,6 +131,8 @@ export function makeHandler(deps: RebaseFailureDeps): AppJobHandler<Vars> {
       category,
       previous: parseLedger(v.rebaseFailureLedger),
       canRebuildEnvelope: Object.keys(rebuilt).length > 0,
+      // A retry re-enters SP_rebase directly (not via gw-rebase), so the round budget is enforced here.
+      budgetLeft: rebaseRound === null || rebaseMax === null ? true : rebaseRound < rebaseMax,
     });
     const ledger = JSON.stringify(decision.ledger);
     if (decision.action === "retry") {
@@ -146,6 +152,9 @@ export function makeHandler(deps: RebaseFailureDeps): AppJobHandler<Vars> {
       rebaseFailureAction: "escalate",
       rebaseFailureCategory: category,
       rebaseFailureLedger: ledger,
+      // Clear the SLA marker so the escalation sink keeps this classified question instead of
+      // replacing it with its generic SLA one.
+      agentSlaJobType: null,
       rebaseFailureQuestion: rebaseFailureQuestion({
         prKey,
         category,
@@ -156,6 +165,13 @@ export function makeHandler(deps: RebaseFailureDeps): AppJobHandler<Vars> {
         paths,
         status,
         summary,
+        question,
+        rebuild:
+          rebuildRefusal !== null
+            ? { performed: false, refusal: rebuildRefusal }
+            : decision.ledger.rebuiltEnvelope
+              ? { performed: true }
+              : null,
         slaElapsed,
         activated: act.activated,
         worker,

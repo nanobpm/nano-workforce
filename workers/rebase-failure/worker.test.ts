@@ -74,3 +74,33 @@ test("a budget exhausted before any attempt keeps the generic escalation", async
   assert.equal(out.rebaseFailureAction, "escalate");
   assert.equal(out.rebaseFailureQuestion, null);
 });
+
+test("a retry-worthy failure escalates with a report once the rebase-round budget is spent", async () => {
+  const out = await run({ ...ENVELOPE, rebaseRound: 1, rebaseMax: 1, rebaseLastStatus: "blocked", rebaseLastSummary: "503 service unavailable" });
+  assert.equal(out.rebaseFailureCategory, "transient");
+  assert.equal(out.rebaseFailureAction, "escalate");
+  assert.match(String(out.rebaseFailureQuestion), /rebase-round budget is spent/);
+  const within = await run({ ...ENVELOPE, rebaseRound: 1, rebaseMax: 2, rebaseLastStatus: "blocked", rebaseLastSummary: "503 service unavailable" });
+  assert.equal(within.rebaseFailureAction, "retry");
+});
+
+test("the agent's decision question reaches the escalation", async () => {
+  const out = await run({ ...ENVELOPE, rebaseLastStatus: "blocked", rebaseLastSummary: "CONFLICT (content): Merge conflict in a.ts", rebaseLastQuestion: "Keep ours or theirs in a.ts?" });
+  assert.match(String(out.rebaseFailureQuestion), /Agent question \(the decision needed\): Keep ours or theirs in a\.ts\?/);
+});
+
+test("a refused fork rebuild carries its reason into the escalation", async () => {
+  const out = await run(
+    { rebaseLastStatus: "blocked", rebaseLastSummary: "no provisioned workspace" },
+    deps({ fetchHead: async () => ({ headRef: "feat/x", headSha: "h1", baseRef: "main", headRepo: "contrib/r", headDefaultBranch: "main", maintainerCanModify: false }) }),
+  );
+  assert.equal(out.rebaseFailureAction, "escalate");
+  assert.match(String(out.rebaseFailureQuestion), /could NOT be rebuilt: .+/);
+});
+
+test("an SLA escalation clears the SLA marker so the classified question survives the sink", async () => {
+  const out = await run({ ...ENVELOPE, agentSlaJobType: "senior:rebase" }, deps({ activation: async () => ({ activated: false, activatedAt: null }) }));
+  assert.equal(out.rebaseFailureAction, "escalate");
+  assert.ok("agentSlaJobType" in out);
+  assert.equal(out.agentSlaJobType, null);
+});

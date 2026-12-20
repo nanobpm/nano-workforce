@@ -146,6 +146,8 @@ export interface RebaseFailureDecision {
   attempts: number;
   /** True when the fingerprint matches the previous attempt's (nothing material changed). */
   unchanged: boolean;
+  /** True when a retry would have helped but the rebase-round budget is spent. */
+  budgetExhausted: boolean;
   ledger: RebaseFailureLedger;
 }
 
@@ -157,6 +159,9 @@ export function decideRebaseFailure(input: {
   category: RebaseFailureCategory;
   previous: RebaseFailureLedger | null;
   canRebuildEnvelope: boolean;
+  /** False when the merge loop's rebase-round budget (`rebaseRound < rebaseMax`) is spent: a retry
+   * re-enters the rebase directly, bypassing the budget gateway, so it is enforced here. */
+  budgetLeft?: boolean;
 }): RebaseFailureDecision {
   const unchanged = input.previous !== null && input.previous.key === input.key;
   const attempts = unchanged && input.previous ? input.previous.attempts + 1 : 1;
@@ -168,9 +173,15 @@ export function decideRebaseFailure(input: {
     action = "retry";
     rebuildEnvelope = true;
   }
+  const budgetExhausted = action === "retry" && input.budgetLeft === false;
+  if (budgetExhausted) {
+    action = "escalate";
+    rebuildEnvelope = false;
+  }
   return {
     action,
     rebuildEnvelope,
+    budgetExhausted,
     attempts,
     unchanged,
     ledger: { key: input.key, attempts, rebuiltEnvelope: rebuiltBefore || rebuildEnvelope },
@@ -205,6 +216,10 @@ export interface RebaseFailureReport {
   paths: readonly string[];
   status: string | null;
   summary: string | null;
+  /** The agent's reported decision question (the choices an operator must pick between). */
+  question?: string | null;
+  /** Whether the repository settings were rebuilt for this failure, or why the rebuild was refused. */
+  rebuild?: { performed: true } | { performed: false; refusal: string } | null;
   slaElapsed: boolean;
   activated: boolean | null;
   worker: string | null;
@@ -234,9 +249,18 @@ export function rebaseFailureQuestion(r: RebaseFailureReport): string {
     r.decision.unchanged
       ? `This failure is unchanged across ${r.decision.attempts} attempts (same head, base, cause and evidence): a plain retry will repeat it.`
       : "This is the first attempt with this head, base and evidence.",
+    r.decision.budgetExhausted
+      ? "An automatic retry could help, but the merge loop's rebase-round budget is spent, so it was not attempted."
+      : null,
+    r.rebuild?.performed === true ? "The repository settings were rebuilt from the PR head for an earlier attempt." : null,
+    r.rebuild && r.rebuild.performed === false
+      ? `The repository settings could NOT be rebuilt: ${r.rebuild.refusal} Fix that first — re-checking the clone or restarting the merge stage will not help.`
+      : null,
     `Recovery: ${recoveryFor(r.category, r.conflictStrategy)}`,
-  ];
+  ].filter((l): l is string => l !== null);
   const summary = typeof r.summary === "string" ? r.summary.trim() : "";
   if (summary !== "") lines.push(`Agent summary: ${summary.slice(0, 1500)}`);
+  const question = typeof r.question === "string" ? r.question.trim() : "";
+  if (question !== "" && question !== summary) lines.push(`Agent question (the decision needed): ${question.slice(0, 1500)}`);
   return lines.join("\n\n");
 }
