@@ -205,7 +205,7 @@ test("collect worker: a closer-look gate on NON-opted-in work stays human-only (
 async function withReadinessApp(
   probeReady: boolean | "fail-open",
   fn: (data: DataLayer, completed: { key: string; vars: Record<string, unknown> }[], out: { eligibleCount: number }) => Promise<void>,
-  opts: { optedIn?: boolean } = {},
+  opts: { optedIn?: boolean; beforeTick?: (data: DataLayer) => Promise<void> } = {},
 ): Promise<void> {
   const { __setReadinessAutoAckDepsForTest } = await import("./worker.ts");
   const dir = mkdtempSync(join(tmpdir(), "nwf-steward-rd-"));
@@ -232,6 +232,7 @@ async function withReadinessApp(
         return Promise.resolve();
       },
     };
+    await opts.beforeTick?.(app.db);
     const job = { jobKey: "J-1", processInstanceKey: "PI-THIS", variables: {} };
     const out = (await handler(job as never, { data: app.db, engine: engine as never, log: { info: () => {}, warn: () => {}, error: () => {} } } as never)) as {
       eligibleCount: number;
@@ -332,4 +333,37 @@ test("reconcileReadinessAutoAcks: finalises only on positive engine completion +
     assertEquals(await reconcileReadinessAutoAcks(data, broken as never), 0);
     assertEquals(await outcome("UT-STALE"), ["claimed"]);
   });
+});
+
+test("collect worker: an EXPIRED inconclusive readiness claim keeps its intent and is not re-eligible (review r4990935211)", async () => {
+  const { taskCompletions } = await import("../../app/agentCompletion.ts");
+  await withReadinessApp(
+    true,
+    async (data, completed, out) => {
+      // The engine cannot confirm completion (the mock has no searchUserTasks) → inconclusive: the
+      // expired claim must survive the tick's expiry cleanup and block a re-acknowledge.
+      assertEquals(completed.length, 0);
+      assertEquals(out.eligibleCount, 0);
+      const rows = await escalationAutoResolutions(data).find({ user_task_key: "UT-RD" });
+      assertEquals(rows.map((r) => r.outcome), ["claimed"]);
+      assertEquals(rows[0].submitted_variables, JSON.stringify({ resolution: "acknowledge" }));
+    },
+    {
+      beforeTick: async (data) => {
+        await escalationAutoResolutions(data).insert({
+          user_task_key: "UT-RD", escalation_kind: null, element_id: "readiness-escalation-pf", subject_type: null, subject_key: null,
+          subject_url: null, process_instance_key: "PI-F", question: null, options: null, outcome: "claimed",
+          submitted_variables: JSON.stringify({ resolution: "acknowledge" }), selected_option: "acknowledge", rationale: "r",
+          evidence: "o/up#7 closed", steward_instance_key: "OLD", agent_job_key: null, worker: "escalation-steward-collect", model: null,
+          created_at: "2026-12-20T00:00:00Z", review_state: "pending", reviewed_by: null, reviewed_at: null, review_note: null,
+          claimed_by: "OLD", claimed_until: "2000-01-01T00:00:00Z",
+        });
+        await taskCompletions(data).insert({
+          user_task_key: "UT-RD", process_instance_key: "PI-F", element_id: "readiness-escalation-pf", actor_kind: "agent",
+          actor_id: "escalation-steward:OLD", variables_json: "{}", reversible: 1, auto_applied: 0, source_adjudication_id: null,
+          reverted: 0, reverted_by: null, reverted_note: null, reverted_at: null, created_at: "2026-12-20T00:00:00Z",
+        });
+      },
+    },
+  );
 });
