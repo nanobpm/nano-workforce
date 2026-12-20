@@ -464,7 +464,7 @@ async function harvestPr(data: DataLayer, deps: FollowUpPassDeps, pr: { pr_key: 
     if (!Number.isFinite(mergedMs)) throw new Error("PR merge time unreadable");
     const started = db.all("SELECT 1 FROM followups WHERE pr_key = ? LIMIT 1", [pr.pr_key]).length > 0;
     if (!started && now.getTime() - mergedMs > HARVEST_WINDOW_MS) {
-      db.run("INSERT OR IGNORE INTO followup_harvests (pr_key, harvested_at, followup_count) VALUES (?, ?, 0)", [pr.pr_key, at]);
+      db.run("INSERT OR IGNORE INTO followup_harvests (pr_key, harvested_at, followup_count, skipped) VALUES (?, ?, 0, 1)", [pr.pr_key, at]);
       return false;
     }
   }

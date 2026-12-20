@@ -18,6 +18,8 @@
 
 import type { EngineClient } from "@nanobpm/urban";
 import { parseIssue } from "./issueParse.ts";
+import { orphanWindowKeys } from "./orphanPrSweep.ts";
+import { isoDurationToMs } from "./reviewWait.ts";
 
 /** A follow-up (or parent) issue's GitHub state with its close reason; `null` = unreadable. */
 export type IssueClosure = { state: "open" } | { state: "closed"; reason: "completed" | "not_planned" | "duplicate" | null } | null;
@@ -67,7 +69,9 @@ export function decideSplitParent(run: SplitParentRun, parent: IssueClosure, fol
         `remainder again, or close ${key} if it is no longer wanted, then acknowledge this task.`,
     };
   }
-  if (states.every((s) => s.c?.state === "closed")) {
+  // Close only when EVERY follow-up is positively closed as completed: an unknown close reason (null)
+  // fails closed — never claim scope delivered on a guess.
+  if (states.every((s) => s.c?.state === "closed" && s.c.reason === "completed")) {
     const list = states.map((s) => `- ${s.ref}`).join("\n");
     return {
       kind: "close",
@@ -134,12 +138,15 @@ export async function pollSplitParents(deps: SplitParentDeps): Promise<{ closed:
         await deps.commentIssue(run.repo, run.issue_number, d.comment).catch((e) => log(`split parents: comment on ${run.feature_key} failed: ${String(e)}`));
         out.closed.push(run.feature_key);
       } else if (d.kind === "escalate") {
-        if (await deps.store.has(d.fingerprint)) continue;
+        // Window-keyed dedupe (the orphan-PR sweep's pattern): a live task (raised this or the previous
+        // SLA window) is not duplicated, but one whose SLA expired unanswered is re-armed.
+        const keys = orphanWindowKeys(d.fingerprint, now, isoDurationToMs(deps.slaTimeout, "PT24H"));
+        if ((await deps.store.has(keys.current)) || (await deps.store.has(keys.previous))) continue;
         const created = await deps.engine.createInstance({
           processDefinitionId: SPLIT_PARENT_PROCESS_ID,
           variables: { question: d.question, escalationAssignee: null, escalationSlaTimeout: deps.slaTimeout, resolution: null, answer: null },
         });
-        await deps.store.record(d.fingerprint, String(created.processInstanceKey), d.question);
+        await deps.store.record(keys.current, String(created.processInstanceKey), d.question);
         out.raised.push(run.feature_key);
       }
     } catch (err) {
@@ -169,7 +176,7 @@ export function splitParentStore(table: { findOne(where: Record<string, unknown>
 /** Read the candidate runs: terminal `merged` single-issue runs whose PR's harvest completed. */
 export function listMergedSplitRuns(db: { all<T>(sql: string, params?: unknown[]): T[] }): SplitParentRun[] {
   const runs = db.all<{ feature_key: string; repo: string; issue_number: number; pr_key: string }>(
-    "SELECT f.feature_key, f.repo, f.issue_number, f.pr_key FROM feature_runs f JOIN followup_harvests h ON h.pr_key = f.pr_key " +
+    "SELECT f.feature_key, f.repo, f.issue_number, f.pr_key FROM feature_runs f JOIN followup_harvests h ON h.pr_key = f.pr_key AND h.skipped IS NULL " +
       "WHERE f.status = 'merged' AND f.pr_key IS NOT NULL AND f.pr_key <> '' AND f.issue_number IS NOT NULL",
   );
   return runs.map((r) => {

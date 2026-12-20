@@ -80,12 +80,49 @@ test("listMergedSplitRuns reads harvested merged runs and their follow-ups (PR r
   const raw = new DatabaseSync(":memory:");
   raw.exec(
     "CREATE TABLE feature_runs (feature_key TEXT, repo TEXT, issue_number INTEGER, pr_key TEXT, status TEXT);" +
-      "CREATE TABLE followup_harvests (pr_key TEXT);" +
+      "CREATE TABLE followup_harvests (pr_key TEXT, skipped INTEGER);" +
       "CREATE TABLE followups (pr_key TEXT, issue_ref TEXT, reason TEXT);" +
-      "INSERT INTO feature_runs VALUES ('o/r#1','o/r',1,'o/r#10','merged'),('o/r#2','o/r',2,'o/r#20','merged'),('o/r#3','o/r',3,'o/r#30','converging');" +
-      "INSERT INTO followup_harvests VALUES ('o/r#10'),('o/r#30');" +
+      "INSERT INTO feature_runs VALUES ('o/r#1','o/r',1,'o/r#10','merged'),('o/r#2','o/r',2,'o/r#20','merged'),('o/r#3','o/r',3,'o/r#30','converging'),('o/r#4','o/r',4,'o/r#40','merged');" +
+      // o/r#40's harvest was SKIPPED (out of the no-backfill window): never read as "zero follow-ups".
+      "INSERT INTO followup_harvests VALUES ('o/r#10',NULL),('o/r#30',NULL),('o/r#40',1);" +
       "INSERT INTO followups VALUES ('o/r#10','o/r#11',NULL),('o/r#10','o/r#12','reference is a pull request, not an issue'),('o/r#10','o/r#1',NULL);",
   );
   const db = { all: <T>(sql: string, params: unknown[] = []): T[] => raw.prepare(sql).all(...params.map(String)) as T[] };
   assertEquals(listMergedSplitRuns(db), [{ feature_key: "o/r#1", repo: "o/r", issue_number: 1, pr_key: "o/r#10", followUps: ["o/r#11"] }]);
+});
+
+test("a follow-up closed with an unknown reason never closes the parent (fails closed)", () => {
+  const unknown: IssueClosure = { state: "closed", reason: null };
+  assertEquals(decideSplitParent(run(["o/r#1441"]), open, new Map([["o/r#1441", unknown]])).kind, "none");
+  assertEquals(decideSplitParent(run(["o/r#1441", "o/r#2"]), open, new Map([["o/r#1441", done], ["o/r#2", unknown]])).kind, "none");
+});
+
+test("pollSplitParents re-arms an escalation whose SLA expired unanswered, but not a live one", async () => {
+  const runs: SplitParentRun[] = [{ feature_key: "o/r#2", repo: "o/r", issue_number: 2, pr_key: "o/r#20", followUps: [] }];
+  const ledger = new Set<string>();
+  let created = 0;
+  let t = 0;
+  const checked = new Map<string, number>();
+  // biome-ignore lint/suspicious/noExplicitAny: test double for the engine seam
+  const engine: any = { createInstance: async () => ({ processInstanceKey: String(++created) }) };
+  const deps = {
+    listRuns: async () => runs,
+    issueClosure: async () => open,
+    closeIssue: async () => {},
+    commentIssue: async () => {},
+    engine,
+    store: { has: async (fp: string) => ledger.has(fp), record: async (fp: string) => void ledger.add(fp) },
+    slaTimeout: "PT2H",
+    now: () => t,
+    checked,
+    log: () => {},
+  };
+  await pollSplitParents(deps);
+  assertEquals(created, 1);
+  t += 2 * 60 * 60 * 1000; // next SLA window: the task may still be live → no duplicate
+  await pollSplitParents(deps);
+  assertEquals(created, 1);
+  t += 2 * 60 * 60 * 1000; // two windows on: the SLA expired unanswered → re-armed
+  await pollSplitParents(deps);
+  assertEquals(created, 2);
 });
