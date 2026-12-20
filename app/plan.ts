@@ -1015,6 +1015,11 @@ export async function startPlan(
         "readinessPollEvery (see planLowering) before starting a gated dependent.",
     );
   }
+  // Validate + canonicalise the bound BEFORE any DB mutation: a rejected timeout (e.g. `P0D`) thrown
+  // after the plan row is inserted/reset would strand a `planning` row with no process key that blocks
+  // a corrected retry (`alreadyRunning`) and that the taskless-plan poller skips.
+  const seededProbeTimeout =
+    (opts.probeTimeout ?? "").trim() === "" ? null : canonicalProbeTimeout(opts.probeTimeout ?? "");
   const table = plans(data);
   const existing = await table.get(parsed.planKey);
   // ADR-0065: classify "already running" on the DERIVED terminal edge, not the base transient. An epic
@@ -1180,7 +1185,7 @@ export async function startPlan(
     // bound version. Seeded `null` here so a ROOT (which never runs the preflight) still resolves
     // the variable in that FEEL expression instead of raising an incident.
     readinessProbes: probes,
-    probeTimeout: (opts.probeTimeout ?? "").trim() === "" ? null : canonicalProbeTimeout(opts.probeTimeout ?? ""),
+    probeTimeout: seededProbeTimeout,
     probePollEvery: opts.probePollEvery ?? null,
     // The preflight probe worker (`pr.readiness-probe`) requires a non-blank `gateKey` correlation
     // key (it publishes `readiness-ready` on it). The typed `ReadinessProbeIn` envelope projects it
