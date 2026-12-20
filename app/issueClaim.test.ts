@@ -215,6 +215,19 @@ test("claimIssue: a POST GitHub confirms did not apply clears ownership (PR #166
   assert.deepEqual(io.list, ["nwf"]);
 });
 
+test("claimIssue: a rejected POST whose confirming read shows another login reports held (PR #1669 review)", async () => {
+  const io = fakeIo([]);
+  io.addAssignee = async () => {
+    io.list.push("other"); // a competing claimant lands while our write is rejected
+    return false;
+  };
+  const ledger = memLedger();
+  const r = await claimIssue(io, "o/r", 1, { ref: { ledger, runKey: "f1" } });
+  assert.deepEqual(r, { outcome: "held", holders: ["other"], claimedByUs: false });
+  assert.deepEqual(io.list, ["other"]);
+  assert.equal(ledger.rows.get("f1|o/r|1"), "released");
+});
+
 test("claimIssue: a POST whose ack is lost still runs the contender check and withdraws (PR #1669 review)", async () => {
   const io = fakeIo([]);
   const add = io.addAssignee.bind(io);
@@ -419,10 +432,10 @@ test("claimIssue: a verification read without our login never certifies the clai
   const r = await claimIssue(io, "o/r", 1, { ref: { ledger, runKey: "f1" } });
   assert.deepEqual(r, { outcome: "unknown", holders: [], claimedByUs: false });
   assert.equal(ledger.rows.get("f1|o/r|1"), "released");
-  // Take-over: only the original holders remain after the write.
+  // Take-over: only the original holders remain after the write — the issue is confirmed held by them.
   const t = fakeIo(["alice"]);
   t.addAssignee = async () => true;
-  assert.equal((await claimIssue(t, "o/r", 2, { takeover: true })).outcome, "unknown");
+  assert.deepEqual(await claimIssue(t, "o/r", 2, { takeover: true }), { outcome: "held", holders: ["alice"], claimedByUs: false });
 });
 
 test("claimIssue: a stale job from a replaced instance never assigns nor re-owns the row (PR #1669 review)", async () => {

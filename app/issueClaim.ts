@@ -310,8 +310,11 @@ async function claimIssueUnlocked(
   // A write that GitHub CONFIRMS did not apply (a readable list without our login) owns nothing (PR #1669
   // review): clear ownership so teardown never removes an assignment a person makes later. Only an
   // ambiguous failure (the confirming read is unreadable) keeps `claiming` for recovery.
-  const notApplied = async (): Promise<ClaimResult> => {
+  // When that confirmed list names any other login, the issue is HELD by them (PR #1669 review) — never
+  // `unknown`, which would let implementation proceed under confirmed contention.
+  const notApplied = async (confirmed: readonly string[]): Promise<ClaimResult> => {
     if (ref) await ref.ledger.mark(ref.runKey, repo, issueNumber, "released");
+    if (confirmed.length > 0) return { outcome: "held", holders: [...confirmed], claimedByUs: false };
     return { outcome: "unknown", holders: [], claimedByUs: false };
   };
   const posted = await io.addAssignee(repo, issueNumber, self);
@@ -321,7 +324,7 @@ async function claimIssueUnlocked(
   // `claiming` so a replay re-verifies, and report `unknown` (fail-open: ambiguous ownership kept).
   if (after === null) return { outcome: "unknown", holders: [], claimedByUs: posted ? true : prior || !!ref };
   // A readable list without our login confirms the write did not apply — whatever the POST reported.
-  if (!after.some((a) => a.toLowerCase() === me)) return await notApplied();
+  if (!after.some((a) => a.toLowerCase() === me)) return await notApplied(after);
   // Every readable confirming list showing our login runs the contender check — including one after a
   // POST whose acknowledgement was lost (PR #1669 review): the write landed, so a new competing
   // assignee must still make us withdraw rather than proceed alongside it.
