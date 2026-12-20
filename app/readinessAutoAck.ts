@@ -17,7 +17,7 @@
 // `STEWARD_NEVER_RESOLVE_ELEMENTS`, so the steward AGENT can never answer it at all.
 
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
-import { completeUserTaskAttributed, isEscalationTaskCanceled, isEscalationTaskCompleted, taskCompletions, validateEscalationVariables } from "./agentCompletion.ts";
+import { completeUserTaskAttributed, isEscalationTaskCanceled, isEscalationTaskCompleted, recompleteFromLedger, taskCompletions, validateEscalationVariables } from "./agentCompletion.ts";
 import { claimEscalations, escalationAutoResolutions, recordResolution } from "./escalationSteward.ts";
 import { STEWARD_AGENT_ID_PREFIX } from "./humanAssessment.ts";
 import type { ProbeResult } from "./readiness.ts";
@@ -83,7 +83,11 @@ function parseOptions(raw: string | null): unknown[] | null {
  *  - that ledger row exists and the engine positively reports the task COMPLETED → finalise `resolved`
  *    from the persisted intent (options snapshot included);
  *  - the engine positively reports it CANCELED → release the claim (the run was torn down);
- *  - anything else (neither terminal state yet, or an engine read error) → INCONCLUSIVE: keep the
+ *  - the engine positively lists the task OPEN (a crash between the ledger insert and the engine
+ *    completion, review r4990971356) → re-drive the completion FROM that ledger row
+ *    (`recompleteFromLedger`, as the record worker does) and finalise once it succeeds; a failed
+ *    re-drive is inconclusive (it may already have landed) and keeps the claim for a later tick;
+ *  - anything else (no state visible yet, or an engine read error) → INCONCLUSIVE: keep the
  *    claim and its intent for a later tick. */
 export async function reconcileReadinessAutoAcks(
   data: DataLayer,
@@ -99,7 +103,7 @@ export async function reconcileReadinessAutoAcks(
     const claimant = r.claimed_by ?? r.steward_instance_key;
     const actorId = claimant ? `${STEWARD_AGENT_ID_PREFIX}${claimant}` : null;
     const completions = await taskCompletions(data).find({ user_task_key: key });
-    const ours = actorId != null && completions.some((c) => c.actor_kind === "agent" && c.actor_id === actorId && c.reverted !== 1);
+    const ours = actorId != null ? completions.find((c) => c.actor_kind === "agent" && c.actor_id === actorId && c.reverted !== 1) : undefined;
     if (!ours) {
       await release(r.id);
       continue;
@@ -117,7 +121,27 @@ export async function reconcileReadinessAutoAcks(
       await release(r.id);
       continue;
     }
-    if (!completed) continue; // inconclusive — keep the claim and its intent
+    if (!completed) {
+      // Positively OPEN: our ledger row was written but the engine completion never landed (a crash in
+      // between). Re-drive it from the row; any read/command failure stays inconclusive.
+      let open = false;
+      try {
+        const pik = r.process_instance_key?.trim();
+        const tasks = await engine.openUserTasks(pik ? { processInstanceKey: pik } : undefined);
+        open = tasks.some((t) => t.userTaskKey === key && t.elementId === READINESS_ESCALATION_PF_ELEMENT);
+      } catch (err) {
+        log?.(`readiness auto-ack reconcile ${key}: open-task read failed, keeping claim: ${err}`);
+        continue;
+      }
+      if (!open) continue; // inconclusive — keep the claim and its intent
+      try {
+        await recompleteFromLedger(engine, ours);
+      } catch (err) {
+        log?.(`readiness auto-ack reconcile ${key}: re-driving the completion failed, keeping claim: ${err}`);
+        continue;
+      }
+      log?.(`readiness auto-ack reconcile ${key}: re-drove the interrupted completion from ledger row ${ours.id}`);
+    }
     let submitted: Record<string, unknown> | null = null;
     try {
       const v: unknown = JSON.parse(r.submitted_variables);

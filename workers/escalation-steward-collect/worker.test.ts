@@ -335,6 +335,52 @@ test("reconcileReadinessAutoAcks: finalises only on positive engine completion +
   });
 });
 
+test("reconcileReadinessAutoAcks: a crash between the ledger insert and the engine completion re-drives it from the ledger (review r4990971356)", async () => {
+  const { reconcileReadinessAutoAcks } = await import("../../app/readinessAutoAck.ts");
+  const { taskCompletions } = await import("../../app/agentCompletion.ts");
+  await withReadinessApp(false, async (data) => {
+    for (const key of ["UT-OPEN", "UT-REDRIVE-FAILS"]) {
+      await escalationAutoResolutions(data).insert({
+        user_task_key: key, escalation_kind: null, element_id: "readiness-escalation-pf", subject_type: null, subject_key: null,
+        subject_url: null, process_instance_key: "PI-F", question: null, options: null, outcome: "claimed",
+        submitted_variables: JSON.stringify({ resolution: "acknowledge" }), selected_option: "acknowledge", rationale: "r",
+        evidence: "o/up#7 closed", steward_instance_key: "OLD", agent_job_key: null, worker: "escalation-steward-collect", model: null,
+        created_at: "2026-12-20T00:00:00Z", review_state: "pending", reviewed_by: null, reviewed_at: null, review_note: null,
+        claimed_by: "OLD", claimed_until: "2099-01-01T00:00:00Z",
+      });
+      await taskCompletions(data).insert({
+        user_task_key: key, process_instance_key: "PI-F", element_id: "readiness-escalation-pf", actor_kind: "agent",
+        actor_id: "escalation-steward:OLD", variables_json: JSON.stringify({ resolution: "acknowledge" }), reversible: 1, auto_applied: 0,
+        source_adjudication_id: null, reverted: 0, reverted_by: null, reverted_note: null, reverted_at: null, created_at: "2026-12-20T00:00:00Z",
+      });
+    }
+    const redriven: { key: string; vars: Record<string, unknown> }[] = [];
+    const engine = {
+      searchUserTasks: () => Promise.resolve([]),
+      openUserTasks: () =>
+        Promise.resolve([
+          { userTaskKey: "UT-OPEN", elementId: "readiness-escalation-pf", processInstanceKey: "PI-F" },
+          { userTaskKey: "UT-REDRIVE-FAILS", elementId: "readiness-escalation-pf", processInstanceKey: "PI-F" },
+        ]),
+      completeUserTask: (key: string, vars: Record<string, unknown>) => {
+        if (key === "UT-REDRIVE-FAILS") return Promise.reject(new Error("engine busy"));
+        redriven.push({ key, vars });
+        return Promise.resolve();
+      },
+    };
+    assertEquals(await reconcileReadinessAutoAcks(data, engine as never), 1);
+    assertEquals(redriven.map((c) => [c.key, c.vars.resolution]), [["UT-OPEN", "acknowledge"]]);
+    const outcome = async (k: string) => (await escalationAutoResolutions(data).find({ user_task_key: k })).map((r) => r.outcome);
+    assertEquals(await outcome("UT-OPEN"), ["resolved"]);
+    // A failed re-drive is inconclusive: the claim and its intent survive for a later tick.
+    assertEquals(await outcome("UT-REDRIVE-FAILS"), ["claimed"]);
+    // An open-task read failure is inconclusive too.
+    const broken = { searchUserTasks: () => Promise.resolve([]), openUserTasks: () => Promise.reject(new Error("down")) };
+    assertEquals(await reconcileReadinessAutoAcks(data, broken as never), 0);
+    assertEquals(await outcome("UT-REDRIVE-FAILS"), ["claimed"]);
+  });
+});
+
 test("collect worker: an EXPIRED inconclusive readiness claim keeps its intent and is not re-eligible (review r4990935211)", async () => {
   const { taskCompletions } = await import("../../app/agentCompletion.ts");
   await withReadinessApp(
