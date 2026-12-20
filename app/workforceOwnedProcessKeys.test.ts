@@ -5,7 +5,7 @@ import { test } from "node:test";
 import type { DataLayer } from "@nanobpm/urban";
 import { assertEquals } from "#test-assert";
 import { applyMigrationSet, readMigrationSetFromDisk } from "#test-migrations";
-import { workforceOwnedProcessKeys } from "./service.ts";
+import { workforceOwnedProcessKeys } from "./prProjection.ts";
 
 const NOW = "2026-01-01T00:00:00Z";
 

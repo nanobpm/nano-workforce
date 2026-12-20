@@ -7,7 +7,7 @@
 // adoption with merge intent is the POST `adoptPr` / the poller's own pass).
 
 import { watchedRepos } from "../app/intermittentTests.ts";
-import { pollUnmanagedPrs } from "../app/service.ts";
+import { pollUnmanagedPrs } from "../app/unmanagedPrPass.ts";
 import { listUnmanagedRows, scanStatuses, untrackedClass } from "../app/unmanagedPrs.ts";
 import { envVar } from "../app/version.ts";
 import { defineOperation } from "../nano-generated/operations.ts";

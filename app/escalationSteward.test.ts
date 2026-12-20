@@ -34,6 +34,8 @@ import {
   renewClaim,
   reviewResolution,
   STEWARD_NEVER_RESOLVE_ELEMENTS,
+  parseRepoHomepage,
+  stewardRepoScope,
 } from "./escalationSteward.ts";
 import type { UserTaskRow } from "./userTasks.ts";
 
@@ -489,6 +491,44 @@ test("read model: projects `delivery_run_key` for a delivery subject (link to it
   });
 });
 
+test("stewardRepoScope: distinct repos from subject keys and URLs; empty when none resolve (issue #1660)", () => {
+  assertEquals(
+    stewardRepoScope([
+      { subject_key: "o/r#1" },
+      { subject_key: "o/r#2" },
+      { subject_key: "plan-x", subject_url: "https://github.com/a/b/issues/3" },
+    ]),
+    { "io.nanobpm.agentTask": { task: { repos: ["https://github.com/a/b", "https://github.com/o/r"] } } },
+  );
+  assertEquals(stewardRepoScope([{ subject_key: "nope", subject_url: null }]), {});
+  // Mixed-case host + `www.` PR/issue URLs resolve via the canonical grammars.
+  assertEquals(
+    stewardRepoScope([
+      { subject_key: "run-1", subject_url: "https://WWW.GitHub.com/c/d/pull/4" },
+      { subject_key: "run-2", subject_url: "https://www.github.com/e/f/issues/5" },
+    ]),
+    { "io.nanobpm.agentTask": { task: { repos: ["https://github.com/c/d", "https://github.com/e/f"] } } },
+  );
+  // A non-PR/issue GitHub link (an org project) never becomes a bogus repo.
+  assertEquals(stewardRepoScope([{ subject_key: "run-3", subject_url: "https://github.com/orgs/example/projects/1" }]), {});
+});
+
+test("stewardRepoScope: delivery keys are run ids, never repo refs; invalid keyed repo falls back to the URL (issue #1665 review)", () => {
+  // A delivery run id that LOOKS like `owner/repo#N` must not put that repo in the envelope.
+  assertEquals(
+    stewardRepoScope([
+      { subject_type: "delivery", subject_key: "x/y#7", subject_url: "https://github.com/a/b/pull/1" },
+    ]),
+    { "io.nanobpm.agentTask": { task: { repos: ["https://github.com/a/b"] } } },
+  );
+  assertEquals(stewardRepoScope([{ subject_type: "delivery", subject_key: "x/y#7", subject_url: null }]), {});
+  // A key that parses but fails repo validation does not block a valid subject URL.
+  assertEquals(
+    stewardRepoScope([{ subject_type: "pr", subject_key: "../r#1", subject_url: "https://github.com/c/d/pull/2" }]),
+    { "io.nanobpm.agentTask": { task: { repos: ["https://github.com/c/d"] } } },
+  );
+});
+
 test("readPriorAgentResult: reads the TASK's effective scope chain, never a process-wide search (#1638 review)", async () => {
   const { readPriorAgentResult } = await import("./escalationSteward.ts");
   const filters: Record<string, unknown>[] = [];
@@ -533,4 +573,39 @@ test("readPriorAgentResult: a clipped (isTruncated) value is replaced by its ful
 test("#1359 release approval is human-only: the steward never resolves it", () => {
   assertEquals(STEWARD_NEVER_RESOLVE_ELEMENTS.has("release-approval"), true);
   assertEquals(isStewardAnswerableElement("release-approval"), false);
+});
+
+test("stewardRepoScope: a dot-segment keyed repo falls back to the subject URL (issue #1660)", () => {
+  for (const key of ["acme/.#1", "acme/..#1", "./widgets#1"]) {
+    assertEquals(
+      stewardRepoScope([{ subject_type: "pr", subject_key: key, subject_url: "https://github.com/acme/widgets/pull/1" }]),
+      { "io.nanobpm.agentTask": { task: { repos: ["https://github.com/acme/widgets"] } } },
+      key,
+    );
+  }
+});
+
+test("stewardRepoScope: a repository homepage subject URL supplies the scope; non-repo pages do not (issue #1665 review)", () => {
+  assertEquals(stewardRepoScope([{ subject_type: "delivery", subject_key: "run-1", subject_url: "https://github.com/acme/widgets" }]), {
+    "io.nanobpm.agentTask": { task: { repos: ["https://github.com/acme/widgets"] } },
+  });
+  assertEquals(parseRepoHomepage("https://WWW.GitHub.com/acme/widgets/"), "acme/widgets");
+  assertEquals(parseRepoHomepage("https://github.com/acme/widgets.git"), "acme/widgets");
+  for (const bad of [
+    "https://github.com/orgs/acme",
+    "https://github.com/settings/profile",
+    "https://github.com/readme/guides",
+    "https://github.com/events/universe",
+    "https://github.com/resources/articles",
+    "https://github.com/solutions/ci-cd",
+    "https://github.com/acme/widgets/tree/main",
+    "https://github.com/acme/widgets?tab=readme",
+    "https://github.com/acme/..",
+    "https://gitlab.com/acme/widgets",
+    "http://github.com/acme/widgets",
+    null,
+  ]) {
+    assertEquals(parseRepoHomepage(bad), undefined, String(bad));
+  }
+  assertEquals(stewardRepoScope([{ subject_type: "delivery", subject_key: "run-1", subject_url: "https://github.com/readme/guides" }]), {});
 });

@@ -10,7 +10,8 @@ import { memHeldQuery } from "../test/memHeldQuery.ts";
 import { memStatusCas } from "../test/memStatusCas.ts";
 import { copilotReviewInFlight } from "./github.ts";
 import { reviewWaitReason } from "./reviewWait.ts";
-import { ensureHeadReviewRequested, POLLER_REVIEW_START_WINDOW_MS, pollMerges } from "./service.ts";
+import { pollMerges } from "./mergeStage.ts";
+import { ensureHeadReviewRequested, POLLER_REVIEW_START_WINDOW_MS } from "./reviewStage.ts";
 
 function memData(): { data: DataLayer; stores: Record<string, any[]> } {
   const stores: Record<string, any[]> = {};

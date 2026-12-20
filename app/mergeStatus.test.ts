@@ -19,7 +19,7 @@
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import { withTrackingViews } from "../test/trackingViews.ts";
-import { activePrs } from "./service.ts";
+import { activePrs } from "./prProjection.ts";
 
 function memTable(rows: any[], key: string) {
   return {
@@ -91,25 +91,16 @@ function prRow(over: Record<string, unknown>) {
 }
 
 async function mergeOf(vars: Record<string, unknown>, rowOver: Record<string, unknown> = {}) {
-  return mergeOfWith({ activePrs }, vars, rowOver);
-}
-
-/** `mergeOf` against an explicitly-loaded service module — for the env-switched tests that import
- *  a fresh copy of app/service.ts (e.g. `NANO_PR_AUTO_MERGE=0`). */
-async function mergeOfWith(
-  mod: Pick<typeof import("./service.ts"), "activePrs">,
-  vars: Record<string, unknown>,
-  rowOver: Record<string, unknown> = {},
-) {
   const stores: Stores = {
     pull_requests: { rows: [prRow(rowOver)], key: "pr_key" },
     user_tasks: { rows: [], key: "id" },
   };
-  const [pr] = await mod.activePrs(memData(stores), fakeEngine({ "PI-1": vars }));
+  const [pr] = await activePrs(memData(stores), fakeEngine({ "PI-1": vars }));
   return pr.merge;
 }
 
-// AUTO_MERGE is computed once at app/service.ts import time; the test env leaves NANO_PR_AUTO_MERGE
+// AUTO_MERGE is computed once at app/serviceConfig.ts import time (the switched-off cases live in
+// app/autoMergeOff.test.ts); the test env leaves NANO_PR_AUTO_MERGE
 // unset, so the global switch is ON here (the default).
 
 test("merge policy: a loop seeded autoMerge=true reads requested+effective (the #916 phantom)", async () => {
@@ -156,24 +147,6 @@ test("merge policy: no readable instance key (or neither variable) defaults to t
   assertEquals(noKey.merge, { requested: true, enabled: true, effective: true, blockedBy: null, stale: true });
   const bare = await mergeOf({});
   assertEquals(bare, { requested: true, enabled: true, effective: true, blockedBy: null, stale: true });
-});
-
-test("merge policy: NANO_PR_AUTO_MERGE=0 blocks a requested merge as env, never a review-only one", async () => {
-  // `AUTO_MERGE` is read once at app/service.ts import time, so load a fresh copy of the module
-  // under the env (the same pattern app/service.test.ts uses) — every other test here runs with
-  // the switch ON (the default) and none exercised `blockedBy: "env"` before this one.
-  const prev = process.env["NANO_PR_AUTO_MERGE"];
-  process.env["NANO_PR_AUTO_MERGE"] = "0";
-  try {
-    const mod: typeof import("./service.ts") = await import(`./service.ts?mergeStatusAutoMergeOff=${Date.now()}`);
-    const requested = await mergeOfWith(mod, { autoMerge: true, humanApproval: true });
-    assertEquals(requested, { requested: true, enabled: false, effective: false, blockedBy: "env", stale: false });
-    const reviewOnly = await mergeOfWith(mod, { autoMerge: false });
-    assertEquals(reviewOnly, { requested: false, enabled: false, effective: false, blockedBy: null, stale: false });
-  } finally {
-    if (prev === undefined) delete process.env["NANO_PR_AUTO_MERGE"];
-    else process.env["NANO_PR_AUTO_MERGE"] = prev;
-  }
 });
 
 function activeStores() {

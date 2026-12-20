@@ -40,9 +40,9 @@
 import type { AppApi } from "@nanobpm/urban";
 import { cancelInstanceReconciling } from "@nanobpm/urban";
 import { engineBackedBindings, resolveTrackedInstance } from "../app/instanceTracking.ts";
+import { closeCancelledRunEscalations, recordOperatorCancelProvenance } from "../app/prTermination.ts";
 import { releaseRepoLocksConfirmed } from "../app/repoLockStore.ts";
 import { commitRunCancellation, recordRunCancellation, removeRunCancellation } from "../app/runTerminal.ts";
-import { closeCancelledRunEscalations, recordOperatorCancelProvenance } from "../app/service.ts";
 import { envVar } from "../app/version.ts";
 import type { CancelInstanceResponse } from "../nano-generated/api-io.d.ts";
 import { defineOperation } from "../nano-generated/operations.ts";

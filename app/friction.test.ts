@@ -2429,3 +2429,42 @@ test("issue #1623 review: an excerpt quoting a later group's heading never makes
     assert(digestOmittedIds({ start: "a", end: "b" }, signals, [], max).has("s2"), `max=${max}: s2 heading absent but reported shown`);
   }
 });
+
+// Issue #1607: an outage or fix recorded while a GitHub lookup is in flight must gate the next write.
+function racingRecurrence(closed: boolean) {
+  const sweepKey = "race-1607";
+  const open = [{ number: 9, url: "https://github.com/acme/friction/issues/9", title: "t", body: fingerprintMarker("redirect-blocked"), ...(closed ? { state: "closed" as const, stateReason: "completed" } : {}) }];
+  const stub = githubStub(open);
+  const state = { outage: false, fixed: false };
+  const observed = () => (state.outage ? { occurrences: 0, runs: 0 } : { occurrences: 1e9, runs: 1e9 });
+  const deps = { github: stub.github, config: CONFIG, window: WINDOW, observed, leaseHeld: HELD, evidenceLinks: NOLINKS, hasFix: () => state.fixed, sweepKey };
+  return { ...stub, state, deps };
+}
+
+for (const kind of ["outage", "fixed"] as const) {
+  test(`#1607: ${kind} recorded during the comment lookup → no recurrence comment, no reopen`, async () => {
+    const r = racingRecurrence(true);
+    const list = r.github.listComments;
+    r.github.listComments = async (repo, n) => {
+      const out = await list(repo, n);
+      r.state[kind] = true;
+      return out;
+    };
+    const res = await fileFindings(r.deps, parseFindings([finding({ occurrences: 1, runs: 1 })]).findings);
+    assertEquals(r.calls, ["list", "comments:9"]);
+    assertEquals(res.updated, []);
+    assertEquals(res.skipped, 1);
+  });
+
+  test(`#1607: ${kind} recorded during the recurrence comment write → no reopen`, async () => {
+    const r = racingRecurrence(true);
+    const post = r.github.comment;
+    r.github.comment = async (repo, n, body) => {
+      const out = await post(repo, n, body);
+      r.state[kind] = true;
+      return out;
+    };
+    await fileFindings(r.deps, parseFindings([finding({ occurrences: 1, runs: 1 })]).findings);
+    assertEquals(r.calls, ["list", "comments:9", "comment:9"]);
+  });
+}

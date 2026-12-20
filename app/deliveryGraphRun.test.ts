@@ -33,7 +33,7 @@ import {
   reopenMisclassifiedTerminalRun,
   settleEndedRunningRun,
 } from "./deliveryGraphRun.ts";
-import { pollDeliveryGraphPhase } from "./service.ts";
+import { pollDeliveryGraphPhase } from "./deliveryPasses.ts";
 
 const APP_ROOT = resolve(import.meta.dirname, "..");
 

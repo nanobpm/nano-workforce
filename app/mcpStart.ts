@@ -30,7 +30,10 @@ import { blockedOnWithIssueDependencies, type FeatureReadiness, parseFeatureRead
 import { clearFollowUpPolicy } from "./followUps.ts";
 import { fetchIssueLabels } from "./github.ts";
 import { admitPlan, parseIssue, startPlan } from "./plan.ts";
-import { clampRounds, MAX_ROUNDS, parsePr, submitPr } from "./service.ts";
+import { parsePr } from "./prParse.ts";
+import { submitPr } from "./prSubmit.ts";
+import { clampRounds } from "./rounds.ts";
+import { MAX_ROUNDS } from "./serviceConfig.ts";
 
 /** Read a required non-blank string field, throwing (→ incident) when absent/mistyped. */
 function requireString(vars: Record<string, unknown>, field: string, tool: string): string {

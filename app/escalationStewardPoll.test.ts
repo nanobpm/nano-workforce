@@ -32,9 +32,9 @@ function stubEngine(opts: { active?: string[]; failStart?: boolean } = {}) {
   return { engine: engine as unknown as EngineClient, created };
 }
 
-/** Import a FRESH `service.ts` (isolated `lastStewardTick`) and return its poller. */
+/** Import a FRESH `escalationPasses.ts` (isolated `lastStewardTick`) and return its poller. */
 async function freshPoller(): Promise<(engine: EngineClient) => Promise<void>> {
-  const mod = await import(`./service.ts?iso=${Date.now()}-${Math.random()}`);
+  const mod = await import(`./escalationPasses.ts?iso=${Date.now()}-${Math.random()}`);
   return mod.pollEscalationSteward;
 }
 
