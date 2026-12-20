@@ -22,6 +22,7 @@ import {
   listAssessments,
   normaliseAssessment,
   readAssessment,
+  recordAssessment,
 } from "./closerLookAssessor.ts";
 import { assessmentAcceptor, assessmentHeadFromQuestion } from "./humanAssessment.ts";
 import { closerLookAssessorEnabled, parseMergeProtocol } from "./mergeProtocol.ts";
@@ -263,8 +264,9 @@ test("accept: a lost write response is reconciled from the remote markers, never
     assertEquals(comments.length, 1);
     // Redelivery adopts the filed issue and the posted comment; nothing is written twice.
     const out = await applyAssessment(data, gh, ctx(HEAD, raw));
-    // The adopted issue is (re)labelled so the release gate's label-filtered list can see it.
-    assertEquals(labelled, [101]);
+    // The adopted issue is (re)labelled so the release gate's label-filtered list can see it; the
+    // pending redelivery re-applies the (idempotent) label on its stored-URL reuse path.
+    assertEquals(labelled, [101, 101]);
     assertEquals(out.followUpUrl, "https://github.com/o/r/issues/101");
     assertEquals(issues.length, 1);
     assertEquals(comments.length, 1);
@@ -362,4 +364,16 @@ test("sandbox escape / host command execution is a security concern for accept a
     const sb = normaliseAssessment({ decision: "send-back", category: "correctness", instruction: `fix: ${v}` });
     assertEquals(decideOutcome(sb, 0), { action: "escalate", why: "security" }, v);
   }
+});
+
+test("accept: a pending pre-upgrade acceptance with a stored follow-up URL is labelled and surfaced on redelivery", async () => {
+  await withData(async (data) => {
+    const { gh, issues, labelled } = fakeGithub();
+    recordAssessment(data, { prKey: PR, head: HEAD, decision: "accept", category: "performance", reason: "Bounded cost.", instruction: null, followUpUrl: "https://github.com/o/r/issues/55", commentPosted: false });
+    await applyAssessment(data, gh, ctx(HEAD, { decision: "accept", category: "performance", reason: "Bounded cost.", followUpTitle: "perf: cache lookup" }));
+    assertEquals(issues.length, 0);
+    assertEquals(labelled, [55]);
+    const rows = data.source().db.all<{ issue_number: number; issue_url: string }>("SELECT issue_number, issue_url FROM deferred_followups_open", []);
+    assertEquals(rows.map((r) => [r.issue_number, r.issue_url]), [[55, "https://github.com/o/r/issues/55"]]);
+  });
 });

@@ -1,8 +1,12 @@
 # Deferred-from-review follow-ups and the release gate (issue #1359)
 
-Accepting a PR with residual review findings — manually, by the escalation steward, or by the
-closer-look round cap (`autoAcceptAfterRounds`) — files a **follow-up issue**. Those follow-ups are
-tracked so a release never ships with them unknowingly.
+Accepting a PR with residual review findings through an **automated** path — the closer-look round
+cap (`autoAcceptAfterRounds`) or the closer-look assessor — files a **follow-up issue**. Those
+follow-ups are tracked so a release never ships with them unknowingly.
+
+**Manual acceptance and escalation-steward acceptance do not file a follow-up.** When you accept
+residual findings that way, file the follow-up issue yourself with the `deferred-from-review` label
+and the backlink below — otherwise the release gate has nothing to collect.
 
 ## Label and backlink
 

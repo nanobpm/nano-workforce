@@ -421,6 +421,23 @@ async function applyAssessmentExclusive(
       filedAt: new Date().toISOString(),
     });
     accepted(followUpUrl, false);
+  } else if (!prior?.commentPosted) {
+    // A PENDING pre-upgrade acceptance already carries its follow-up URL: reconcile its label and
+    // read-model row too (as autoAccept's pending-reuse path does), or it stays invisible to the
+    // Deferred page and the release gate.
+    const n = Number(/\/issues\/(\d+)$/.exec(followUpUrl)?.[1] ?? Number.NaN);
+    if (Number.isInteger(n) && n > 0) {
+      const issue = assessorFollowUpIssue({ prKey: ctx.prKey, prUrl: `https://github.com/${ctx.repo}/pull/${ctx.prNumber}`, head: ctx.head, verdict: ctx.verdict, a });
+      await gh.labelFollowUp(ctx.repo, n);
+      recordDeferredFollowUp(data.source().db, {
+        repo: ctx.repo,
+        number: n,
+        url: followUpUrl,
+        title: issue.title,
+        sourcePrUrl: `https://github.com/${ctx.repo}/pull/${ctx.prNumber}`,
+        sourceSha7: ctx.head.slice(0, 7),
+      });
+    }
   }
   if (!(prior?.decision === "accept" && prior.commentPosted)) {
     if (!(await gh.hasCommentWithMarker(ctx.repo, ctx.prNumber, assessorCommentMarker(ctx.prKey, ctx.head)))) {

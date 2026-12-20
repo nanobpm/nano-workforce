@@ -10,6 +10,7 @@ import type { TestApp } from "@nanobpm/urban-testkit";
 import { bootPreMigrated } from "#test-boot";
 import { DEFERRED_LABEL, type DeferredIssue, deferredFollowUpBody, type ReleaseGateGithub } from "./deferredFollowUp.ts";
 import {
+  collectReleaseGate,
   RELEASE_APPROVAL_ELEMENT,
   ReleaseGateInputError,
   isValidReleaseGateRepo,
@@ -156,4 +157,36 @@ test("#1359 a terminated gate is tracked: derived status folds to abandoned and 
 test("#1359 release-gate repo validation rejects dot segments", () => {
   for (const bad of ["./..", "../x", "x/..", "./x", "x/.", "a/b/c", "x"]) assert(!isValidReleaseGateRepo(bad), bad);
   for (const ok of ["o/r", "o/.github", "o.x/r..y"]) assert(isValidReleaseGateRepo(ok), ok);
+});
+
+test("#1359 overlapping refreshes of one repo are serialized: an older snapshot never lands after a newer one", async () => {
+  const app = await boot([]);
+  let calls = 0;
+  let releaseFirst: () => void = () => {};
+  const gate = new Promise<void>((r) => {
+    releaseFirst = r;
+  });
+  const github: ReleaseGateGithub = {
+    ...stub([]),
+    // The first (older) list sees #10 open but resolves late; the second (newer) list sees it closed.
+    listOpenDeferred: async () => {
+      calls += 1;
+      if (calls === 1) {
+        await gate;
+        return [issue(10, 1)];
+      }
+      return [];
+    },
+  };
+  const g = { gateKey: "k", repo: REPO, mode: "notes" as const };
+  const older = collectReleaseGate({ data: app.db, github }, g);
+  await new Promise((r) => setTimeout(r, 10));
+  const newer = collectReleaseGate({ data: app.db, github }, g);
+  await new Promise((r) => setTimeout(r, 10));
+  // The newer refresh must not even list while the older one is in flight.
+  assertEquals(calls, 1);
+  releaseFirst();
+  await Promise.all([older, newer]);
+  const rows = app.db.source().db.all<{ issue_key: string }>("SELECT issue_key FROM deferred_followups_open");
+  assertEquals(rows.length, 0);
 });

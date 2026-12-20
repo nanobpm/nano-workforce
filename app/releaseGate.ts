@@ -10,6 +10,7 @@
 //   4. `release.deferred-record` records the outcome on the `release_gates` row.
 import { randomUUID } from "node:crypto";
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
+import { withKeyLock } from "./autoAccept.ts";
 import {
   defaultDeferredGithub,
   knownLimitationsSection,
@@ -109,10 +110,15 @@ export async function collectReleaseGate(
   deps: { data: DataLayer; github: ReleaseGateGithub },
   gate: { gateKey: string; repo: string; mode: ReleaseGateMode },
 ): Promise<{ deferredCount: number; deferredListing: string; knownLimitations: string; lastReleaseTag: string | null }> {
-  // Snapshot time BEFORE the read: a follow-up recorded while the list is in flight stays open.
-  const listedAt = new Date().toISOString();
-  const open = await deps.github.listOpenDeferred(gate.repo);
-  syncDeferredFollowUps(deps.data.source().db, gate.repo, open, listedAt);
+  // Serialize each repo's whole list-and-sync (review on #1380): two overlapping refreshes could
+  // otherwise apply an older snapshot after a newer one started, leaving stale open rows. Snapshot
+  // time is taken BEFORE the read: a follow-up recorded while the list is in flight stays open.
+  const open = await withKeyLock(`deferred-sync:${gate.repo.trim().toLowerCase()}`, async () => {
+    const listedAt = new Date().toISOString();
+    const listed = await deps.github.listOpenDeferred(gate.repo);
+    syncDeferredFollowUps(deps.data.source().db, gate.repo, listed, listedAt);
+    return listed;
+  });
   const release = await deps.github.latestRelease(gate.repo);
   const merged = new Map<string, SourceMerge | null>();
   for (const issue of open) {
