@@ -1,4 +1,4 @@
--- 256_escalation_steward_ticks.sql — issue #1703: read-only steward eligibility diagnostics.
+-- 258_escalation_steward_ticks.sql — issue #1703: read-only steward eligibility diagnostics.
 --
 -- One row per escalation-steward collect tick: per-outcome totals and per-task lines (identifiers and
 -- the outcome only — never the question text). Bounded retention is enforced by the writer
