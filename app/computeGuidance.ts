@@ -1,3 +1,4 @@
+import { isResolvableRepo } from "./repoEnvelope.ts";
 // Repository command cost profiles (issue #1561, part of #1551): bounded, versioned profiles derived
 // from the ONE canonical compute read (app/computeUsage.ts `computeRows`/`computeCollection`), exposed
 // by `getComputeGuidance` / `d8ctl … compute guidance --repo owner/name`.
@@ -53,12 +54,13 @@ export type ProfileGroup = ComputeGuidanceGroup;
 export type ProfileComparison = ComputeGuidanceComparison;
 export type { ComputeGuidance };
 
-const REPO_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}\/[A-Za-z0-9_.][A-Za-z0-9_.-]{0,99}$/;
-
-/** The repository parameter (`owner/name`); null when absent or not a plain repository slug. */
+/** The repository parameter (`owner/name`); null when absent or not a plain repository slug. Derived
+ * from the ONE canonical allowlist (`isResolvableRepo`) so a repo the run accepts is never a 400 here;
+ * only whole `.`/`..` path segments are additionally rejected (consecutive dots inside a name are valid). */
 export function parseGuidanceRepo(raw: string | null | undefined): string | null {
   const v = (raw ?? "").trim();
-  return REPO_RE.test(v) && !v.includes("..") ? v : null;
+  if (v.length > 201 || !isResolvableRepo(v)) return null;
+  return v.split("/").some((seg) => seg === "." || seg === "..") ? null : v;
 }
 
 /** Repository identities are case-insensitive on GitHub: `Acme/App` and `acme/app` are one repo. */

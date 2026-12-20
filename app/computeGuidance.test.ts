@@ -126,7 +126,8 @@ test("malicious stored labels never reach the output", () => {
 
 test("repo parameter accepts only owner/name slugs", () => {
   assertEquals(parseGuidanceRepo(" o/r "), "o/r");
-  for (const bad of [undefined, "", "o", "o/r/x", "../x", "o/..", "o/r\nx", "o /r"]) assertEquals(parseGuidanceRepo(bad), null);
+  for (const ok of ["acme/api..client", "-acme/app", "acme/.github"]) assertEquals(parseGuidanceRepo(ok), ok);
+  for (const bad of [undefined, "", "o", "o/r/x", "../x", "o/..", "o/.", "../..", "o/r\nx", "o /r"]) assertEquals(parseGuidanceRepo(bad), null);
 });
 
 test("computeGuidance reads the canonical projection: an empty install is suppressed", () => {
