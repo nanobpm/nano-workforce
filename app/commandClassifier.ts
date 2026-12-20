@@ -94,7 +94,8 @@ function validCondTerm(words: CondWord[]): boolean {
   const op = (x: CondWord, set: ReadonlySet<string>): boolean => !x.q && set.has(x.w);
   if (t.length === 1) return !op(t[0], COND_UNARY); // `[[ -d ]]`: unary operator, no operand
   if (t.length === 2) return op(t[0], COND_UNARY);
-  if (t.length === 3) return op(t[1], COND_BINARY);
+  // `[[ -d == x ]]`: Bash parses a leading unquoted unary operator as the operator, not an operand.
+  if (t.length === 3) return !op(t[0], COND_UNARY) && op(t[1], COND_BINARY);
   return false;
 }
 
@@ -209,6 +210,16 @@ function tokenize(input: string): string[][] | "malformed" | "too-many" {
     if (c === "<" && input[i + 1] === "<" && input[i + 2] !== "<") {
       // Heredoc: its body is data, not commands — unsupported by this line-based classifier.
       return "malformed";
+    }
+    if (inCond && (c === "<" || c === ">")) {
+      // Inside `[[ … ]]`, `<`/`>` are string-comparison operators, not redirections: keep them as
+      // words of the term so the grammar check sees them (`[[ a < b == c ]]` is malformed).
+      { const e = endTok(); if (e !== true) return e === false ? "too-many" : "malformed"; }
+      if (input[i + 1] === "<" || input[i + 1] === ">" || input[i + 1] === "&" || input[i + 1] === "|") return "malformed";
+      if (condNeedOperand) return "malformed";
+      condTerm.push({ w: c, q: false });
+      cur.push(c);
+      continue;
     }
     if (c === ">" || c === "<" || (c === "&" && input[i + 1] === ">")) {
       // Unquoted redirection: drop the operator, any fd-number prefix and its operand so neither

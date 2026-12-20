@@ -271,6 +271,16 @@ const FIXTURES: Array<[string, string]> = [
   ["[[ $x -eq 1 && \"$y\" != b ]] && npm test", "npm/test/workspace/ok"],
   ["[[ \"-d\" ]] && npm test", "npm/test/workspace/ok"],
   ["[[ a =~ ^x ]] && npm test", "npm/test/workspace/ok"],
+  // a leading unary operator is not a left operand; `<`/`>` are comparisons, not redirections
+  ["[[ -d == x ]] && npm test", "unknown/unknown/unknown/malformed"],
+  ["[[ -z != x ]] && npm test", "unknown/unknown/unknown/malformed"],
+  ["[[ a < b == c ]] && npm test", "unknown/unknown/unknown/malformed"],
+  ["[[ a > b c ]] && npm test", "unknown/unknown/unknown/malformed"],
+  ["[[ a < ]] && npm test", "unknown/unknown/unknown/malformed"],
+  ["[[ < a ]] && npm test", "unknown/unknown/unknown/malformed"],
+  ["[[ a > b ]] && npm test", "npm/test/workspace/ok"],
+  ["[[ a<b ]] && npm test", "npm/test/workspace/ok"],
+  ["[[ \"-d\" == x ]] && npm test", "npm/test/workspace/ok"],
 ];
 
 for (const [cmd, want] of FIXTURES) {
