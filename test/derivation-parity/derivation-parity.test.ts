@@ -60,6 +60,7 @@ test("every corpus model is either ported or has a documented blocker", () => {
     "wait-gate",
     "human-escalation",
     "escalation-steward",
+    "prerequisite-wait",
     "issue-labelling",
     "followup-review",
   ];
@@ -96,6 +97,8 @@ test("class-1 blocked goldens genuinely have multiple top-level start/end events
     "issue-triage",
     // Since issue #976 (the MCP tool message start + terminate end alongside the API's none start).
     "convergence-loop",
+    // Issue #1384: an embedded poll subProcess (its own start/end) under a timer boundary.
+    "prerequisite-wait",
   ]);
   for (const model of multiStartEndBlocked) {
     const xml = readFileSync(goldenPath(model), "utf8");

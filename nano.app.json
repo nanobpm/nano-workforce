@@ -16,6 +16,20 @@
   },
   "instanceTracking": [
     {
+      "table": "feature_prerequisites",
+      "keyField": "process_key",
+      "statusField": "state",
+      "activeStatuses": [
+        "parked"
+      ],
+      "onTerminated": {
+        "set": {
+          "state": "cancelled"
+        }
+      },
+      "pollMs": 5000
+    },
+    {
       "table": "pull_requests",
       "keyField": "process_key",
       "statusField": "status",
@@ -190,6 +204,14 @@
       "taskType": "pr.mark-merged",
       "handler": "workers/mark-merged/worker.ts",
       "timeoutMs": 300000
+    },
+    {
+      "taskType": "pr.detect-prerequisite",
+      "handler": "workers/detect-prerequisite/worker.ts"
+    },
+    {
+      "taskType": "pr.prerequisite-probe",
+      "handler": "workers/prerequisite-probe/worker.ts"
     },
     {
       "taskType": "pr.landed-probe",
