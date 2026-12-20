@@ -1199,6 +1199,13 @@ async function submitPrCritical(
             // never authorise the fresh run to reopen a PR a person closes later. Other nudge markers
             // (head/toggle) carry over unchanged. A rollback restores `prior` wholesale, marker included.
             ...(parseReopenPending(existing.fresh_head_run_head) !== null ? { fresh_head_run_head: null } : {}),
+            // Issue #1711 (PR #1770 review): but the close it records may be in flight or landed. Move that
+            // outstanding evidence to the side slot IN THE SAME WRITE (never overwriting side evidence), so
+            // the replacement's merge job never sees an app-closed PR with no evidence. An OPEN observation
+            // settles it (settleSideEvidenceOnOpen), so it cannot authorise reopening a later human close.
+            ...(parseReopenPending(existing.fresh_head_run_head) !== null && parseReopenPending(existing.close_recovery_marker) === null
+              ? { close_recovery_marker: existing.fresh_head_run_head }
+              : {}),
             updated_at: ts,
           };
           // Issue #1319 (PR #1331 review): the reopen write and the lock rebind commit in ONE transaction.

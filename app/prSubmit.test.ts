@@ -1155,7 +1155,7 @@ test("submitPr self-roots root_request_key on the pr_key for a human/webhook sub
   });
 });
 
-for (const [marker, kept] of [["reopen-closed:h1", null], ["reopen-pending:h1", null], ["h1", "h1"]] as const) {
+for (const [marker, kept, side] of [["reopen-closed:h1", null, "reopen-closed:h1"], ["reopen-pending:h1", null, "reopen-pending:h1"], ["h1", "h1", undefined]] as const) {
   test(`submitPr resubmit clears a replaced run's reopen ownership (${marker}) — PR #1673 review`, async () => {
     await withGithubOff(async () => {
       const { data, engine, stores } = captureRoot();
@@ -1171,6 +1171,9 @@ for (const [marker, kept] of [["reopen-closed:h1", null], ["reopen-pending:h1", 
       await submitPr(data, engine, { repo: "owner/repo", number: 8, url: "https://github.com/owner/repo/pull/8", prKey: "owner/repo#8" });
       const pr = stores.pull_requests.rows[0] as Record<string, unknown>;
       assertEquals(pr.fresh_head_run_head, kept);
+      // PR #1770 review: the outstanding close evidence moves to the side slot in the SAME write, so the
+      // replacement never sees an app-closed PR with no evidence (issue #1711).
+      assertEquals(pr.close_recovery_marker, side);
     });
   });
 }

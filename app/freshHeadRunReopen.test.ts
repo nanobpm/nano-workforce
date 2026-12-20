@@ -425,3 +425,22 @@ test("maybeEnsureFreshHeadRun: an OPEN PR settles stale side-slot close evidence
   await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", REOPEN, "waiting", state(), seed, async () => false);
   assertEquals(row().close_recovery_marker, null);
 });
+
+// PR #1770 review: ownership changes mid-close → `onClosed` writes zero owned rows. Replacement-safe
+// confirmed evidence must be persisted BEFORE the reopen retries run, so a closed-PR consumer observing
+// the row while reopening is still pending never sees only a toggle marker.
+for (const theirs of [null, "toggle-pending:h2@3"]) {
+  test(`maybeEnsureFreshHeadRun: onClosed persists confirmed evidence immediately after owner replacement (${theirs}) — issue #1711`, async () => {
+    const seed = prRow({ process_key: "old" });
+    const { data, row } = memData(seed);
+    let seen: unknown[] = [];
+    await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", REOPEN, "waiting", state(), seed, async (_r, _n, _a, _c, _v, onClosing, _o, onClosed) => {
+      await onClosing?.();
+      Object.assign(row(), { process_key: "new", fresh_head_run_head: theirs });
+      await onClosed?.();
+      seen = [row().fresh_head_run_head, row().close_recovery_marker ?? null]; // reopen still pending here
+      return "closed";
+    });
+    assertEquals(seen, theirs === null ? [reopenClosedMarker("h1"), null] : [theirs, reopenClosedMarker("h1")]);
+  });
+}

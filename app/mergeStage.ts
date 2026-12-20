@@ -198,6 +198,10 @@ export async function advanceIfTerminalOutOfBand(
 ): Promise<boolean> {
   const state = st !== undefined ? st : await fetchPrState(pr.repo, pr.number, token);
   const liveness = classifyPrLiveness(state);
+  // Issue #1711 (PR #1770 review): a POSITIVE open observation settles side-slot close evidence on every
+  // status, not only via the CI remedy, so stale confirmed-close evidence can never later authorise
+  // reopening a PR a person closed. Conditional on the scanned value: a concurrent new write survives.
+  if (liveness === "open") await settleSideEvidenceOnOpen(data, pr.pr_key, pr.close_recovery_marker);
   if (liveness !== "merged" && liveness !== "closed") return false;
   // Issue #1257: a PR nwf closed itself (close+reopen nudge, reopen unconfirmed) is not a terminal
   // out-of-band close. Reopen it and keep polling; if it won't reopen, the merge path escalates.
@@ -363,6 +367,14 @@ export async function writeCloseRecoveryEvidence(data: Pick<DataLayer, "open">, 
   return res?.changed ?? 0;
 }
 
+/** Issue #1711 (PR #1770 review): the ONE "PR observed OPEN" settlement of side-slot close evidence,
+ * shared by the poller's terminal pre-check, the CI remedy and pr.merge. A no-op unless `observed` is a
+ * reopen marker; conditional on it still being that value, so a concurrent recovery write is kept. */
+export async function settleSideEvidenceOnOpen(data: Pick<DataLayer, "open">, prKey: string, observed: string | null | undefined): Promise<void> {
+  if (observed == null || parseReopenPending(observed) === null) return;
+  await releaseCloseRecoveryMarker(data, prKey, observed).catch(() => 0);
+}
+
 /** Issue #1711: clear the side-slot close evidence, conditional on it still being `expected`. */
 export async function releaseCloseRecoveryMarker(data: Pick<DataLayer, "open">, prKey: string, expected: string): Promise<number> {
   const res = await data
@@ -452,7 +464,7 @@ export async function maybeEnsureFreshHeadRun(
   const sideMarker = parseReopenPending(lastAction) === null ? (pr.close_recovery_marker ?? null) : null;
   if (sideMarker !== null && parseReopenPending(sideMarker) !== null) {
     if (st.state === "open") {
-      await releaseCloseRecoveryMarker(data, prKey, sideMarker).catch(() => 0);
+      await settleSideEvidenceOnOpen(data, prKey, sideMarker);
     } else {
       if (st.state !== "closed" || !isReopenCloseConfirmed(sideMarker)) return false;
       const reopened = await reopen(repo, number).catch(() => false);
@@ -610,6 +622,10 @@ export async function maybeEnsureFreshHeadRun(
     ? async () => {
         // PR #1673 review: a zero-row write (the run lost ownership mid-close) is NOT persisted.
         if ((await writeOwnedMarker(reopenClosedMarker(reopenHeadNow))) > 0) closedPersisted = true;
+        // Issue #1711 (PR #1770 review): ownership changed mid-close. Persist replacement-safe confirmed
+        // evidence NOW, before the reopen retries, so a replacement's merge job never observes CLOSED
+        // with only a toggle marker and abandons the PR.
+        else if (await preserveCloseEvidence(reopenClosedMarker(reopenHeadNow), reopenPendingMarker(reopenHeadNow))) closedPersisted = true;
       }
     : undefined;
   // Issue #1711: owner-agnostic evidence write for a close whose run lost the row mid-flight: the primary

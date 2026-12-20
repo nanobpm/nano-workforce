@@ -75,7 +75,7 @@ function parseCommentId(detail: string | null): number | null {
   return m ? Number(m[1]) : null;
 }
 
-import { effectiveReopenMarker, isReopenCloseConfirmed, releaseCloseRecoveryMarker, releaseReopenMarker } from "../../app/mergeStage.ts";
+import { effectiveReopenMarker, isReopenCloseConfirmed, releaseCloseRecoveryMarker, releaseReopenMarker, settleSideEvidenceOnOpen } from "../../app/mergeStage.ts";
 import { firstPendingDependency, withDependencyLock } from "../../app/overlapOrdering.ts";
 import { ensurePr } from "../../app/prSubmit.ts";
 import { abandonClosedPr } from "../../app/prTermination.ts";
@@ -384,6 +384,7 @@ export function makeHandler(deps: {
       // close may have been nwf's own, so neither reopen (no proof) nor abandon (it may be finished work).
       // Skip escalation only on a POSITIVE OPEN/MERGED re-check: an unreadable state escalates.
       const again = classifyPrLiveness(await readPrState(repo, prNumber).catch(() => null));
+      if (again === "open") await settleSideEvidenceOnOpen(app.data, prKey, row?.close_recovery_marker);
       if (again === "open" || again === "merged") return { mergeStatus: "retry", mergeCooldown: true };
       return {
         mergeStatus: "blocked",
@@ -397,6 +398,7 @@ export function makeHandler(deps: {
       // The poller may have reopened the PR (and replaced its marker) between `pre` and this read:
       // re-check liveness before abandoning, and retry if it is no longer closed.
       const again = classifyPrLiveness(await readPrState(repo, prNumber).catch(() => null));
+      if (again === "open") await settleSideEvidenceOnOpen(app.data, prKey, row?.close_recovery_marker);
       if (again !== "closed") return { mergeStatus: "retry", mergeCooldown: true };
     }
     if (nwfClosedHead !== null) {

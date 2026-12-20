@@ -665,3 +665,12 @@ test("advanceIfTerminalOutOfBand: side-slot confirmed-close evidence reopens the
   assertEquals([advanced, reopened], [true, 1]);
   assertEquals([row.fresh_head_run_head, row.close_recovery_marker], ["toggle-converted:h2@3", null]);
 });
+
+// PR #1770 review: a positive OPEN observation on ANY status settles stale side-slot close evidence, so it
+// can never later authorise reopening a PR a person closed deliberately.
+test("advanceIfTerminalOutOfBand: an OPEN PR settles stale side-slot close evidence (issue #1711)", async () => {
+  const { engine } = recordingEngine();
+  const row = { ...toggleWithSideClose(), status: "waiting_deps" };
+  const advanced = await advanceIfTerminalOutOfBand(trackedData(row), engine, row, "t", { merged: false, state: "open" } as any);
+  assertEquals([advanced, row.fresh_head_run_head, row.close_recovery_marker], [false, "toggle-converted:h2@3", null]);
+});
