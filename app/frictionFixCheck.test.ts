@@ -1376,3 +1376,56 @@ test("an identical re-mark during a regression's issue GET fences the reopen (#1
     assertEquals(calls, ["comment:9"]);
   });
 });
+
+// Issue #1692: the revision CAS cannot fence a re-mark that lands while the GitHub close/reopen
+// request itself is in flight (check-then-act against an external API). The bound is that the stale
+// verdict makes no further write, and the next pass reconciles the issue state against the new revision.
+test("a re-mark during the in-flight close leaves the new revision pending; the next pass reopens on its regression (#1692)", async () => {
+  await withData(async (data) => {
+    await recordIssueSignals(data, CONFIG.repo, 9, ["fp"]);
+    await markFixed(data, { repo: CONFIG.repo, issue: 9, version: "v1", deployedAt: "2026-12-17T06:00:00Z" });
+    await insertRuns(data, "r", "2026-12-17T07:00:00.000Z", 3);
+    const { github, calls, states } = githubStub();
+    const close = github.close;
+    github.close = async (...a) => {
+      await markFixed(data, { repo: CONFIG.repo, issue: 9, version: "v2", deployedAt: "2026-12-17T08:30:00Z" });
+      return close(...a);
+    };
+    const res = await checkFixes({ data, github, repo: CONFIG.repo, verifyRuns: 3, leaseHeld: HELD, now: new Date("2026-12-17T08:00:00Z") });
+    assertEquals(res.verified, [], "the stale verdict records nothing");
+    assertEquals(calls, ["comment:9", "close:9"]);
+    const row = data.source().db.all<{ status: string; revision: number; version: string }>("SELECT status, revision, version FROM friction_fixes WHERE issue_number = 9")[0];
+    assertEquals({ status: row?.status, revision: row?.revision, version: row?.version }, { status: "pending", revision: 2, version: "v2" });
+    // The new revision regresses: the next pass reopens the issue the stale close left closed.
+    await insertSignal(data, "s2", "fp", "2026-12-17T09:00:00.000Z");
+    const next = await checkFixes({ data, github, repo: CONFIG.repo, verifyRuns: 3, leaseHeld: HELD, now: new Date("2026-12-17T09:05:00Z") });
+    assertEquals(next.regressed, [9]);
+    assertEquals(calls, ["comment:9", "close:9", "comment:9", "reopen:9"]);
+    assertEquals(states.get(9)?.state, "open");
+  });
+});
+
+test("a re-mark during the in-flight reopen leaves the new revision pending; the next pass closes once it verifies (#1692)", async () => {
+  await withData(async (data) => {
+    await recordIssueSignals(data, CONFIG.repo, 9, ["fp"]);
+    await markFixed(data, { repo: CONFIG.repo, issue: 9, version: "v1", deployedAt: "2026-12-17T06:00:00Z" });
+    await insertSignal(data, "s1", "fp", "2026-12-17T07:00:00.000Z");
+    const { github, calls, states } = githubStub();
+    states.set(9, { state: "closed", stateReason: "completed" });
+    const reopen = github.reopen;
+    github.reopen = async (...a) => {
+      await markFixed(data, { repo: CONFIG.repo, issue: 9, version: "v2", deployedAt: "2026-12-17T07:30:00Z" });
+      return reopen(...a);
+    };
+    const res = await checkFixes({ data, github, repo: CONFIG.repo, verifyRuns: 3, leaseHeld: HELD, now: new Date("2026-12-17T08:00:00Z") });
+    assertEquals(res.regressed, [], "the stale verdict records nothing");
+    assertEquals(calls, ["comment:9", "reopen:9"]);
+    assertEquals(data.source().db.all<{ status: string }>("SELECT status FROM friction_fixes WHERE issue_number = 9")[0]?.status, "pending");
+    // The new revision verifies cleanly: the next pass closes the issue the stale reopen left open.
+    await insertRuns(data, "r", "2026-12-17T08:00:00.000Z", 3);
+    const next = await checkFixes({ data, github, repo: CONFIG.repo, verifyRuns: 3, leaseHeld: HELD, now: new Date("2026-12-17T09:00:00Z") });
+    assertEquals(next.verified, [9]);
+    assertEquals(calls, ["comment:9", "reopen:9", "comment:9", "close:9"]);
+    assertEquals(states.get(9)?.state, "closed");
+  });
+});
