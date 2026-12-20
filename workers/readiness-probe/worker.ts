@@ -217,6 +217,17 @@ function resolveProbeExec(): ProbeExec {
   return probeExecOverride ?? withDependencyStates(defaultProbeExec(), sharedDependencyStates());
 }
 
+/** Run ONE attempt of a raw (job-variable shaped) probe exactly as this worker would, for a caller
+ *  outside the probe loop — the steward's readiness auto-acknowledge (issue #1637). A skipped producer
+ *  counts as ready; an unresolved target as not ready. */
+export async function probeRawOnce(rawProbe: unknown, data: Parameters<typeof getLineage>[0]): Promise<ProbeResult> {
+  const skipped = skippedTargetDetail(rawProbe);
+  if (skipped !== null) return { ready: true, detail: skipped };
+  const unresolved = unresolvedTargetDetail(rawProbe);
+  if (unresolved !== null) return { ready: false, detail: unresolved };
+  return probeOnce(parseProbe(rawProbe), withLineage(resolveProbeExec(), data), process.env);
+}
+
 /** Give the executor the batched `blockedOn` dependency read (issue #1509). An executor that already
  * supplies one (a test seam) keeps it. */
 export function withDependencyStates(exec: ProbeExec, batcher: DependencyStateBatcher): ProbeExec {

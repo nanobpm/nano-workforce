@@ -80,6 +80,8 @@ export const STEWARD_NEVER_RESOLVE_ELEMENTS: ReadonlySet<string> = new Set([
   // ACP permission prompt (issue #559) — a credential/permission grant; always a human decision.
   "acp-permission",
   // Readiness/preflight gates (issue #674) — an agent must never auto-answer "is upstream ready?".
+  // A cleared `readiness-escalation-pf` is acknowledged in CODE instead, only after its own probe
+  // passes again, and never with `abandon` (issue #1637, app/readinessAutoAck.ts).
   "readiness-escalation",
   "readiness-escalation-pf",
   // Repo-lock drain timeout (issue #1318) — its abandon arm ends the run; a human decides.

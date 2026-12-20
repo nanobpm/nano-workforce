@@ -199,3 +199,70 @@ test("collect worker: a closer-look gate on NON-opted-in work stays human-only (
     assertEquals((await run()).claimed.length, 0);
   });
 });
+
+// ── Issue #1637: readiness auto-acknowledge ──────────────────────────────────────────────────────
+
+async function withReadinessApp(
+  probeReady: boolean,
+  fn: (data: DataLayer, completed: { key: string; vars: Record<string, unknown> }[], out: { eligibleCount: number }) => Promise<void>,
+  opts: { optedIn?: boolean } = {},
+): Promise<void> {
+  const { __setReadinessAutoAckDepsForTest } = await import("./worker.ts");
+  const dir = mkdtempSync(join(tmpdir(), "nwf-steward-rd-"));
+  const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
+  const completed: { key: string; vars: Record<string, unknown> }[] = [];
+  __setReadinessAutoAckDepsForTest({
+    readProbe: () => Promise.resolve({ kind: "issue", target: "o/up#7" }),
+    runProbe: () => Promise.resolve({ ready: probeReady, detail: probeReady ? "o/up#7 closed" : "o/up#7 open (not ready)" }),
+  });
+  try {
+    await seedEscalation(app.db, {
+      userTaskKey: "UT-RD", processKey: "PI-F", optedIn: opts.optedIn ?? true,
+      elementId: "readiness-escalation-pf", formKey: "readiness-escalation",
+    });
+    const engine = {
+      searchProcessInstances: () => Promise.resolve([]),
+      completeUserTask: (key: string, vars: Record<string, unknown>) => {
+        completed.push({ key, vars });
+        return Promise.resolve();
+      },
+    };
+    const job = { jobKey: "J-1", processInstanceKey: "PI-THIS", variables: {} };
+    const out = (await handler(job as never, { data: app.db, engine: engine as never, log: { info: () => {}, warn: () => {}, error: () => {} } } as never)) as {
+      eligibleCount: number;
+    };
+    await fn(app.db, completed, out);
+  } finally {
+    __setReadinessAutoAckDepsForTest(undefined);
+    await app.stop?.();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("collect worker: a readiness escalation whose probe now passes is acknowledged and recorded in one tick", async () => {
+  await withReadinessApp(true, async (data, completed, out) => {
+    assertEquals(completed.length, 1);
+    assertEquals(completed[0].key, "UT-RD");
+    assertEquals(completed[0].vars.resolution, "acknowledge");
+    // Never handed to the agent.
+    assertEquals(out.eligibleCount, 0);
+    const rows = await escalationAutoResolutions(data).find({ user_task_key: "UT-RD" });
+    assertEquals(rows.length, 1);
+    assertEquals(rows[0].outcome, "resolved");
+    assertEquals(rows[0].selected_option, "acknowledge");
+  });
+});
+
+test("collect worker: a readiness escalation whose probe still fails is left untouched", async () => {
+  await withReadinessApp(false, async (data, completed, out) => {
+    assertEquals(completed.length, 0);
+    assertEquals(out.eligibleCount, 0);
+    assertEquals((await escalationAutoResolutions(data).find({ user_task_key: "UT-RD" })).length, 0);
+  });
+});
+
+test("collect worker: a readiness escalation on non-opted-in work is never auto-acknowledged", async () => {
+  await withReadinessApp(true, async (_data, completed) => {
+    assertEquals(completed.length, 0);
+  }, { optedIn: false });
+});
