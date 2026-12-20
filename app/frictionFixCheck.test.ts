@@ -980,11 +980,23 @@ test("issue #1623: a sweep left `collected` by an analyst timeout is resumed by 
         "2026-01-01T12:00:00.000Z",
       ]);
     await insertSignal(data, "stranded", "fp-stranded", "2026-01-01T06:00:00.000Z", "T1");
+    // A pending fix for a DIFFERENT fingerprint, with enough clean post-deploy runs to verify: it must
+    // stay pending (never closed) while T1's analysis is unfinished (`unanalysed` fails closed).
+    await recordIssueSignals(data, CONFIG.repo, 9, ["fp-other"]);
+    await markFixed(data, { repo: CONFIG.repo, issue: 9, version: "v1.2.0", deployedAt: "2025-12-31T00:00:00Z" });
+    await insertRuns(data, "after", "2025-12-31T00:05:00.000Z", 5);
     // T1's release step (reached via the analyst-SLA boundary) marks it `unanalysed`.
     const t1Now = new Date("2026-01-01T12:30:00.000Z");
     assertEquals((await acquireLease(data, empty, "T1", t1Now, CONFIG.leaseMs)).acquired, true);
-    const { github } = githubStub();
-    assert(await replayAndRelease(data, "T1", { github, config: CONFIG }, () => t1Now));
+    const { github, calls } = githubStub();
+    const fixes: unknown[] = [];
+    assert(await replayAndRelease(data, "T1", { github, config: CONFIG }, () => t1Now, () => {}, (r) => fixes.push(r)));
+    assertEquals(fixes, [], "no fix is verified (or regressed) while T1 is unanalysed");
+    assert(!calls.includes("close:9"), calls.join(","));
+    const again = await checkFixes({ data, github, repo: CONFIG.repo, verifyRuns: 3, leaseHeld: HELD, now: new Date("2026-01-01T13:00:00Z") });
+    assertEquals(again.verified, []);
+    assertEquals(again.pending, [9]);
+    assert(!calls.includes("close:9"), calls.join(","));
     assertEquals(data.source().db.all<{ status: string }>("SELECT status FROM friction_sweeps WHERE sweep_key = 'T1'")[0]?.status, "unanalysed");
     // The next sweep finds nothing new, yet must re-run analysis over T1's stranded signals.
     const res = await collectFriction({ data, engine: empty, sweepKey: "S2", now: new Date("2026-01-02T00:00:00.000Z"), config: CONFIG, baseUrl: "http://h" });
@@ -1040,5 +1052,38 @@ test("issue #1623 review: inactive `collected` sweeps (released pre-upgrade or l
     const after = new Map(data.source().db.all<{ sweep_key: string; status: string }>("SELECT sweep_key, status FROM friction_sweeps").map((r) => [r.sweep_key, r.status]));
     assertEquals(after.get("S2"), "resumed");
     assertEquals(after.get("LIVE"), "collected");
+  });
+});
+
+test("issue #1623 review: a stranded sweep failed by an in-flight filing during collect is not adopted (signals stay for replay)", async () => {
+  await withData(async (data) => {
+    const empty = {
+      searchAgentInstancesPage: async () => ({ items: [], page: {} }),
+      searchAgentInstanceHistoryPage: async () => ({ items: [], page: {} }),
+      searchJobs: async () => [],
+      searchIncidents: async () => [],
+    } as never;
+    await data
+      .open()
+      .exec("INSERT INTO friction_sweeps (sweep_key, window_start, window_end, status, runs_swept, signal_count, digest, created_at, updated_at) VALUES ('T1', ?, ?, 'unanalysed', 1, 1, 'd', ?, ?)", [
+        "2026-01-01T00:00:00.000Z",
+        "2026-01-01T12:00:00.000Z",
+        "2026-01-01T12:00:00.000Z",
+        "2026-01-01T12:00:00.000Z",
+      ]);
+    await insertSignal(data, "stranded", "fp-stranded", "2026-01-01T06:00:00.000Z", "T1");
+    const { github } = githubStub();
+    const kept = parseFindings([{ fingerprint: "slug", title: "T", occurrences: 1, runs: 1, fixSurface: "prompt", targetRepo: "o/r", signalFingerprints: ["fp-stranded"] }]).findings;
+    // The expired holder's filing fails T1 while the collect awaits the open-findings listing.
+    github.listOpenIssues = async () => {
+      await markFailed(data, "T1", "boom", new Date("2026-01-01T23:00:00Z"), kept);
+      return [];
+    };
+    const res = await collectFriction({ data, engine: empty, sweepKey: "S2", now: new Date("2026-01-02T00:00:00.000Z"), config: CONFIG, baseUrl: "http://h", github });
+    assertEquals(res.status, "superseded");
+    const t1 = data.source().db.all<{ status: string }>("SELECT status FROM friction_sweeps WHERE sweep_key = 'T1'")[0];
+    assertEquals(t1?.status, "failed");
+    assertEquals(data.source().db.all<{ n: number }>("SELECT COUNT(*) AS n FROM friction_signals WHERE sweep_key = 'T1'")[0]?.n, 1, "T1 keeps its signals for the replay recount");
+    assertEquals(data.source().db.all<{ n: number }>("SELECT COUNT(*) AS n FROM friction_sweeps WHERE sweep_key = 'S2'")[0]?.n, 0);
   });
 });

@@ -1171,9 +1171,13 @@ export function collectFriction(deps: CollectDeps): Promise<CollectResult> {
  *  its release step ran). A `collected` sweep still holding the lease is a live analyst: never adopted,
  *  and with no lease row at all (no sweep ever leased) liveness is unknown, so nothing `collected` is. */
 export function strandedSweeps(data: DataLayer, sweepKey: string, nowIso: string): FrictionSweepRow[] {
-  return data
-    .source()
-    .db.all<FrictionSweepRow>(
+  const db = data.source().db;
+  return strandedRows((sql, params) => db.all<FrictionSweepRow>(sql, params), sweepKey, nowIso);
+}
+
+/** The ONE stranded-sweep query, shared by the read and the in-commit revalidation. */
+function strandedRows(query: (sql: string, params: unknown[]) => FrictionSweepRow[], sweepKey: string, nowIso: string): FrictionSweepRow[] {
+  return query(
       `SELECT * FROM friction_sweeps WHERE sweep_key <> ? AND (status = 'unanalysed' OR (status = 'collected'
          AND EXISTS (SELECT 1 FROM friction_sweep_lock l WHERE l.id = ? AND (l.holder IS NULL OR l.holder <> friction_sweeps.sweep_key OR l.expires_at <= ?))))
        ORDER BY created_at, sweep_key`,
@@ -1475,6 +1479,14 @@ async function collectFrictionOnce(deps: CollectDeps): Promise<CollectResult> {
   // check and every guarded write are one uninterruptible critical section.
   const superseded = await syncTx(data.source().db, (t) => {
     if (deps.fence !== undefined && !leaseFenceHolds(t, deps.fence, (deps.clock ?? (() => new Date()))().toISOString())) return true; // lease lost — persist nothing
+    // Revalidate the adopted sweeps INSIDE the commit (issue #1623 review): an expired holder's
+    // in-flight filing can `markFailed` one while this collect awaited GitHub. Moving its signals then
+    // would strip a `failed` sweep's replay recount. The digest and counts were built from `stranded`,
+    // so any drift persists nothing (a later sweep re-collects from the unchanged watermark).
+    if (stranded.length > 0) {
+      const still = new Set(strandedRows((sql, params) => t.query<FrictionSweepRow>(sql, params), sweepKey, deps.now.toISOString()).map((r) => r.sweep_key));
+      if (stranded.some((r) => !still.has(r.sweep_key))) return true;
+    }
     const cas =
       priorWatermark === null
         ? t.exec("INSERT OR IGNORE INTO friction_watermark (id, watermark, updated_at) VALUES (?, ?, ?)", [WATERMARK_ID, windowEnd, at])
