@@ -2166,8 +2166,9 @@ test("pollUserTasks: preflight blocker lookups share one per-pass time budget, t
     // The first task spends the budget; the second skips its lookup entirely.
     assertEquals(fetched.length, 1);
     for (const k of ["ut-a", "ut-b"]) {
-      const q = String((stores.user_tasks ?? []).find((r) => r.user_task_key === k)?.question);
-      assertEquals(q.length > 0 && q !== "undefined", true);
+      const q = (stores.user_tasks ?? []).find((r) => r.user_task_key === k)?.question;
+      // The raw stored question must be the timeout fallback — a null/absent one is a regression.
+      assertEquals(q, readinessEscalationQuestion(null, "feature-preflight"));
     }
   } finally {
     readinessPreflightPassBudget.ms = saved;
