@@ -979,6 +979,30 @@ export const TYPE_CONTRACTS = {
       "One typed process HYPOTHESIS the `senior:retro` agent feeds forward to the ProcessOS domain-signal plane (issue #85, PR #1447): `{ observation, role, classHint, scope, evidence[], candidateAction, confidence, origin }`. `role` is the closed `PROCESS_ROLES` vocabulary (`knowledge`|`claim`|`constraint`|`defect`|`handoff`|`decision`|`note`; unknown maps to `note` via `mapRole`), `scope` a flat generic `Record<string, string|number|boolean>` (never an app `kind`), and `origin` is always `RETRO_OBSERVATION_ORIGIN` (`agent-retro`) so the plane treats it as an unmeasured prior, never measured evidence. Parsed (absent-safe, capped at `MAX_OBSERVATIONS`) from the retro result's optional `processObservations[]` and persisted to `plan_retro_observations` by app/retroObservations.ts. Any other producer or consumer of process observations must import this ONE shape and its role vocabulary — do not re-declare a synonym observation type or a second role enum.",
     module: "app/retroObservations.ts",
   },
+  IssueLifecycleIds: {
+    category: "type",
+    name: "IssueLifecycleIds",
+    owner: "app/sequenceIssues.ts",
+    semantics:
+      "The explicit node ids of ONE issue's issue-to-merge lifecycle built by `buildIssueLifecycle` (issue #1577): `{ open, land, merged }` — the PR-opening agent, the converge-merge connector, and the merged wait. Caller-supplied so each graph author picks a collision-free scheme. Dependency-aware graph authoring and `sequenceIssues` both import this ONE shape — never re-derive lifecycle node ids by string convention.",
+    module: "app/sequenceIssues.ts",
+  },
+  IssueLifecycleInput: {
+    category: "type",
+    name: "IssueLifecycleInput",
+    owner: "app/sequenceIssues.ts",
+    semantics:
+      "The input to the ONE canonical lifecycle builder `buildIssueLifecycle` (issue #1577): `{ ids, issue: { planKey, repo }, predecessors, baseBranch? }` — predecessors are node ids AND-joined before the agent (a dependency passes its predecessor's `mergedExit`, never its PR-open entry). Sequential (`sequenceIssues`) and dependency-graph authors both pass this shape — do not add a parallel lifecycle builder or synonym input type.",
+    module: "app/sequenceIssues.ts",
+  },
+  IssueLifecycle: {
+    category: "type",
+    name: "IssueLifecycle",
+    owner: "app/sequenceIssues.ts",
+    semantics:
+      "The output of `buildIssueLifecycle` (issue #1577): `{ nodes, edges, entry, mergedExit, prRef }` — successors wire from `mergedExit`, predecessors target `entry`, so a caller can chain (sequence) or fan in/out (diamond dependencies) lifecycles with identical gate semantics. The ONE issue-to-merge lifecycle shape — extend it here, never re-declare it.",
+    module: "app/sequenceIssues.ts",
+  },
 } as const satisfies Record<string, TypeContract>;
 
 export const CAPABILITY_URL_CONTRACTS = {
