@@ -22,7 +22,7 @@
 
 import { fetchReviewThreadById, fetchReviewThreads, type ReviewThread, resolveReviewThread } from "./github.ts";
 import { classifyGithubError } from "./githubTransient.ts";
-import { hasAgentAttributionLine, isTrustedAuthor, markdownProseLines } from "./operatorFeedback.ts";
+import { hasAgentAttributionLine, isTrustedAuthor, markdownProseLines, markdownProseLinesAt } from "./operatorFeedback.ts";
 
 /** The explicit closing-disposition marker (a line of its own in the agent's final reply). */
 export const NANO_DISPOSITION_CLOSED_MARKER = "<!-- nano-disposition: closed -->";
@@ -44,21 +44,32 @@ const DISPUTE_LINE_PATTERN =
 /** True iff the reply affirmatively disputes the finding. Only prose lines count: quotes, HTML
  * quotations, fenced/indented code and HTML comments are examples, never a dispute. */
 export function isDisputeReply(body: string): boolean {
-  return markdownProseLines(body)
-    .map((l) => l.replace(/<!--[\s\S]*?-->/g, ""))
-    .some((l) => {
-      const m = DISPUTE_LINE_PATTERN.exec(l);
-      if (m === null) return false;
-      // A "because/since …" continuation that reports a COMPLETED fix ("Working as intended because I
-      // fixed the cache key") explains a remediation, not a refusal (issue #1749). The completion
-      // report must OPEN the reason: one buried in a hypothetical ("because if I fixed it, …") is a refusal.
-      return !(/(?:because|since|as|given (?:that|the))$/i.test(m[0]) && COMPLETED_FIX_PATTERN.test(l.slice(m[0].length).trimStart()));
-    });
+  const prose = markdownProseLinesAt(body).map((p) => ({ index: p.index, text: p.text.replace(/<!--[\s\S]*?-->/g, "") }));
+  // Soft-wrapped prose (issue #1749): each line is evaluated TOGETHER with its continuation lines up
+  // to the paragraph boundary (a blank line, or a non-prose line breaking source adjacency), so a
+  // refusal or a completion report wrapped across lines reads as the rendered sentence. Every line
+  // still starts its own candidate, preserving line-start detection.
+  return prose.some((p, i) => {
+    if (p.text.trim() === "") return false;
+    const parts = [p.text.trim()];
+    for (let k = i + 1; k < prose.length && prose[k].index === prose[k - 1].index + 1 && prose[k].text.trim() !== ""; k++) {
+      parts.push(prose[k].text.trim());
+    }
+    const l = parts.join(" ");
+    const m = DISPUTE_LINE_PATTERN.exec(l);
+    if (m === null) return false;
+    // A "because/since …" continuation that reports a COMPLETED fix ("Working as intended because I
+    // fixed the cache key") explains a remediation, not a refusal (issue #1749). The completion
+    // report must OPEN the reason: one buried in a hypothetical ("because if I fixed it, …") is a refusal.
+    return !(/(?:because|since|as|given (?:that|the))$/i.test(m[0]) && COMPLETED_FIX_PATTERN.test(l.slice(m[0].length).trimStart()));
+  });
 }
 
-/** A first-person report of a completed remediation ("I fixed", "we've addressed", "it was fixed"). */
+/** A first-person report of a completed remediation ("I fixed", "we've addressed", "it was fixed").
+ * A negated / non-remediation object ("I fixed neither issue", "I changed my mind", "fixed nothing")
+ * reports no fix, so it is rejected (issue #1749). */
 const COMPLETED_FIX_PATTERN =
-  /^(?:(?:i|we)(?:'ve| have)?|(?:it|this|that) (?:was|has been|is now|is))\s+(?:now\s+|already\s+)?(?:fixed|addressed|corrected|changed|updated|patched|resolved)\b/i;
+  /^(?:(?:i|we)(?:'ve| have)?|(?:it|this|that) (?:was|has been|is now|is))\s+(?:now\s+|already\s+)?(?:fixed|addressed|corrected|changed|updated|patched|resolved)\b(?!\s+(?:neither|nothing|none|no|not|never|(?:my|our) (?:mind|minds|view|position))\b)/i;
 
 /** True when `t` is an unresolved thread whose finding the loop already dispositioned (see above). Pure. */
 export function hasRecordedDisposition(t: ReviewThread): boolean {

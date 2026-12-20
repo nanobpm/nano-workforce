@@ -254,3 +254,19 @@ test("#1749 round 7: a refusal with a hypothetical completion clause never auto-
   const fixed = "Not changing this because it was already fixed upstream.\n\n<!-- nano-disposition: closed -->\n<!-- nano-agent -->";
   assert.equal(hasRecordedDisposition(t("T", ["finding", fixed])), true);
 });
+
+test("#1749 round 9: soft-wrapped refusals and negated remediation reports never auto-resolve", () => {
+  const close = (r: string) => `${r}\n\n<!-- nano-disposition: closed -->\n<!-- nano-agent -->`;
+  for (const reply of [
+    "Working as\nintended — the cache is per request.",
+    "Not changing\nthis because the caller validates.",
+    "Not changing this because I changed my mind; the existing behaviour is intentional.",
+    "Not changing this because I fixed neither issue; both are false positives.",
+    "Working as intended because we fixed nothing here.",
+  ]) {
+    assert.equal(hasRecordedDisposition(t("T", ["finding", close(reply)])), false, reply);
+  }
+  for (const reply of ["Working as intended because\nI fixed the cache key in abc123.", "Working as\n\nintended reading aside, fixed in abc123."]) {
+    assert.equal(hasRecordedDisposition(t("T", ["finding", close(reply)])), true, reply);
+  }
+});
