@@ -34,6 +34,9 @@ CREATE TABLE IF NOT EXISTS conflict_hotspot_issues (
   issue_number INTEGER,
   issue_url    TEXT,
   conflicts    INTEGER NOT NULL,
+  -- The login of the account that claimed (and creates) the issue: stale-claim reconcile adopts only
+  -- an issue authored by THIS account, so a restart under another filing account never duplicates.
+  filer        TEXT,
   filed_at     TEXT    NOT NULL,
   PRIMARY KEY (repo, file)
 );

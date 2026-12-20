@@ -421,3 +421,21 @@ test("a conflict the probe routes straight to rebase is recorded for the hot-spo
   )(job, app);
   assertEquals(calls[1], ["o/r", 1, "h2"]);
 });
+
+test("a DIRTY head is recorded even when the repo-lock reacquire fails (PR #1506 review)", async () => {
+  const calls: unknown[][] = [];
+  const probe = makeHandler({
+    readState: () => Promise.resolve(state({ mergeStateStatus: "DIRTY", headRefOid: "h9" })),
+    readProtocol: () => Promise.resolve(null),
+    isUpdatePending: () => false,
+    recordConflict: (_d, repo, n, sha) => {
+      calls.push([repo, n, sha]);
+    },
+    now: () => 0,
+    reacquireLock: async () => false,
+  });
+  // biome-ignore lint/suspicious/noExplicitAny: minimal job/app doubles for the handler
+  const out = (await probe({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, { log: noopLog(), data: {}, engine: null } as any)) as Record<string, unknown>;
+  assertEquals(out.mergeState, "waiting");
+  assertEquals(calls, [["o/r", 1, "h9"]]);
+});

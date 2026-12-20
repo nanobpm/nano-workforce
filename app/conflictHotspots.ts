@@ -220,7 +220,16 @@ export async function fileHotspotIssues(
   const threshold = opts.threshold ?? hotspotThreshold();
   if (threshold <= 0) return [];
   const filed: string[] = [];
-  await reconcileStaleClaims(data, findIssue, opts.filerLogin, opts.nowMs);
+  await reconcileStaleClaims(data, findIssue, opts.nowMs);
+  // The claim records WHO files (PR #1506 review), so a later reconcile — possibly under another filing
+  // account — adopts only this account's issue. An unknown identity files nothing this pass.
+  let filer: string;
+  try {
+    filer = await opts.filerLogin();
+  } catch (err) {
+    console.warn(`[hotspots] filing deferred (filer login unknown): ${err}`);
+    return [];
+  }
   // Rank through the same process-wide queue as `recordConflictObservation`'s transaction, so the read
   // never sees a concurrent recording's uncommitted (possibly rolled-back) file rows.
   const ranked = await serialSync(() => rankHotspots(data, { nowMs: opts.nowMs }));
@@ -231,8 +240,8 @@ export async function fileHotspotIssues(
     try {
       const claim = await ledgerWrite(
         data,
-        "INSERT OR IGNORE INTO conflict_hotspot_issues (repo, file, issue_number, issue_url, conflicts, filed_at) VALUES (?, ?, NULL, NULL, ?, ?)",
-        [h.repo, h.file, h.conflicts, at],
+        "INSERT OR IGNORE INTO conflict_hotspot_issues (repo, file, issue_number, issue_url, conflicts, filer, filed_at) VALUES (?, ?, NULL, NULL, ?, ?, ?)",
+        [h.repo, h.file, h.conflicts, filer, at],
       );
       if (claim.changed !== 1) continue; // already filed (or being filed / awaiting reconciliation)
       const { title, body } = splitIssueText(h, threshold);
@@ -269,31 +278,30 @@ function ledgerWrite(data: HotspotStore, sql: string, params: unknown[]): Promis
 /** How long a URL-less claim must age before it is reconciled (lets the search index catch up). */
 export const STALE_CLAIM_MS = 60 * 60 * 1000;
 
-async function reconcileStaleClaims(data: HotspotStore, findIssue: IssueFinder, filerLogin: FilerLogin, nowMs: number): Promise<void> {
-  let stale: Array<{ repo: string; file: string }>;
+async function reconcileStaleClaims(data: HotspotStore, findIssue: IssueFinder, nowMs: number): Promise<void> {
+  let stale: Array<{ repo: string; file: string; filer: string | null }>;
   try {
     stale = data
       .source()
-      .db.all<{ repo: string; file: string }>("SELECT repo, file FROM conflict_hotspot_issues WHERE issue_url IS NULL AND filed_at < ?", [
-        new Date(nowMs - STALE_CLAIM_MS).toISOString(),
-      ]);
+      .db.all<{ repo: string; file: string; filer: string | null }>(
+        "SELECT repo, file, filer FROM conflict_hotspot_issues WHERE issue_url IS NULL AND filed_at < ?",
+        [new Date(nowMs - STALE_CLAIM_MS).toISOString()],
+      );
   } catch (err) {
     console.warn(`[hotspots] stale-claim scan failed: ${err}`);
     return;
   }
-  if (stale.length === 0) return;
   // Provenance (PR #1506 review): the marker is a deterministic hash anyone who can open an issue can
-  // compute, so only an issue authored by the filer's OWN account is adopted. A foreign marker-bearing
-  // issue is ignored (treated as absent), so it can neither suppress nor impersonate the real filing.
-  // An unknown filer identity is an unknown: keep every claim and retry next pass.
-  let me: string;
-  try {
-    me = await filerLogin();
-  } catch (err) {
-    console.warn(`[hotspots] stale-claim reconcile deferred (filer login unknown): ${err}`);
-    return;
-  }
+  // compute, so only an issue authored by the account that made THE CLAIM (recorded with it) is adopted —
+  // not whoever files now, so a restart under another account can't reject the real issue and duplicate
+  // it. A foreign marker-bearing issue is ignored (treated as absent). A claim with no recorded filer is
+  // an unknown: it is kept, never released.
   for (const c of stale) {
+    if (c.filer === null || c.filer === "") {
+      console.warn(`[hotspots] reconcile ${c.repo}:${c.file} skipped: claim has no recorded filer (kept)`);
+      continue;
+    }
+    const me = c.filer;
     try {
       const candidates = await findIssue(c.repo, hotspotIssueMarker(c.repo, c.file));
       const found = candidates.find((i) => i.author !== null && sameGithubLogin(i.author, me)) ?? null;

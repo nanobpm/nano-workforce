@@ -5896,6 +5896,16 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
         console.log(`[poller] merge intent withdrawn (autoMerge=false) -> holding, not merging -> ${prKey}`);
         continue;
       }
+      // Gate on GitHub's DIRTY state, not the routing verdict: a DIRTY head with a red required check
+      // classifies as `blocked`, yet it is still a conflict episode (PR #1506 review).
+      // Recorded BEFORE the lock gate (PR #1506 review): a failed reacquire must not drop an episode
+      // GitHub already reported — the head may move before the lock is back.
+      if (st.mergeStateStatus === "DIRTY" && st.headRefOid) {
+        // Issue #1498: record the conflict episode with its files (once per head) and file a split
+        // issue for any file that crossed the hot-spot threshold. Fire-and-forget — it never delays
+        // or changes the merge routing below.
+        void trackConflictHotspot(data, repo, Number(number), st.headRefOid, token);
+      }
       // LOCK GATE (issue #1316 review): a PR whose shared hold was parked in `waiting_deps` can reach this
       // wait WITHOUT the deps-cleared reacquire — a human answer after `wait-deps-timeout` routes straight
       // to `arm-merge`. Every merge verdict below dispatches work (merge, fix-ci, rebase), so none is
@@ -5909,14 +5919,6 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
       // the PR as UNSTABLE. The same handle is reused by the frugal-CI fresh-head-run branch below.
       const protocol = await withGithubRequiredChecks(await loadMergeProtocol(repo, token).catch(() => null), repo, token);
       const verdict = classifyMergeability(st, protocol ?? undefined);
-      // Gate on GitHub's DIRTY state, not the routing verdict: a DIRTY head with a red required check
-      // classifies as `blocked`, yet it is still a conflict episode (PR #1506 review).
-      if (st.mergeStateStatus === "DIRTY" && st.headRefOid) {
-        // Issue #1498: record the conflict episode with its files (once per head) and file a split
-        // issue for any file that crossed the hot-spot threshold. Fire-and-forget — it never delays
-        // or changes the merge routing below.
-        void trackConflictHotspot(data, repo, Number(number), st.headRefOid, token);
-      }
       if (verdict === "draft") {
         // A draft PR is never landable — GitHub refuses the merge outright (issue #454). Three
         // remedies, in order: (1) PROMOTE-AFTER-VALIDATION — a draft that has already passed every

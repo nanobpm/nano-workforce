@@ -448,3 +448,39 @@ test("a stale claim adopts the App bot's own issue: GraphQL viewer login matches
   assertEquals(calls, 1);
   assertEquals(rankHotspots(data, { nowMs: later })[0].splitIssueUrl, "https://github.com/o/r/issues/5");
 });
+
+test("a stale claim is reconciled against the ORIGINAL filer, not the account running now (no duplicate on restart)", async () => {
+  const { data } = store();
+  for (const pr of [1, 2]) {
+    await recordConflictObservation(data, { repo: "o/r", prNumber: pr, headSha: `h${pr}`, baseRef: "main" }, async () => ["hot.ts"], iso(1));
+  }
+  let calls = 0;
+  const flaky = async () => {
+    calls++;
+    if (calls === 1) throw new Error("response lost");
+    return { number: 9, url: "https://github.com/o/r/issues/9" };
+  };
+  const landed = async () => [{ number: 5, url: "https://github.com/o/r/issues/5", author: "nwf-bot" }];
+  assertEquals(await fileHotspotIssues(data, flaky, landed, { nowMs: NOW, threshold: 2, ...ME }), []);
+  const later = NOW + STALE_CLAIM_MS + 1;
+  const other = { filerLogin: async () => "someone-else" };
+  assertEquals(await fileHotspotIssues(data, flaky, landed, { nowMs: later, threshold: 2, ...other }), []);
+  assertEquals(calls, 1);
+  assertEquals(rankHotspots(data, { nowMs: later })[0].splitIssueUrl, "https://github.com/o/r/issues/5");
+});
+
+test("a stale claim with no recorded filer is kept, never released (unknown identity)", async () => {
+  const { db, data } = store();
+  for (const pr of [1, 2]) {
+    await recordConflictObservation(data, { repo: "o/r", prNumber: pr, headSha: `h${pr}`, baseRef: "main" }, async () => ["hot.ts"], iso(1));
+  }
+  db.prepare("INSERT INTO conflict_hotspot_issues (repo, file, issue_number, issue_url, conflicts, filer, filed_at) VALUES ('o/r', 'hot.ts', NULL, NULL, 2, NULL, ?)").run(iso(1));
+  let calls = 0;
+  const create = async () => {
+    calls++;
+    return { number: 9, url: "https://github.com/o/r/issues/9" };
+  };
+  assertEquals(await fileHotspotIssues(data, create, none, { nowMs: NOW + STALE_CLAIM_MS + 1, threshold: 2, ...ME }), []);
+  assertEquals(calls, 0);
+  assertEquals((db.prepare("SELECT COUNT(*) AS n FROM conflict_hotspot_issues").get() as { n: number }).n, 1);
+});

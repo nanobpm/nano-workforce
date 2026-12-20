@@ -250,6 +250,18 @@ export function makeHandler(deps: StallProbeDeps): AppJobHandler<In, Out> {
     // from an earlier round must not survive into `gw-merge-stall`'s bypass-cap condition.
     return { mergeState: "ready", updatePending: false, failingChecks: 0, failingChecksList: "", reviewThreads: 0, pendingChecks: 0, ...account(st.headRefOid || null, "ready", []) };
   }
+  // Key on GitHub's DIRTY state, not the routing verdict: a DIRTY head with a red required check
+  // classifies as `blocked`, yet it is still a conflict episode (PR #1506 review).
+  // Recorded BEFORE the lock gate (PR #1506 review): a failed reacquire must not drop an episode GitHub
+  // already reported — the head may move before the lock is back. Recording never routes merge work.
+  if (st.mergeStateStatus === "DIRTY" && st.headRefOid) {
+    try {
+      deps.recordConflict(app.data, repo, prNumber, st.headRefOid, token);
+    } catch {
+      // Advisory tracking must never change the merge routing.
+    }
+  }
+
   // LOCK GATE (issue #1316 review), mirroring the poller's: a PR resumed after a dependency-wait
   // timeout may still have its shared repo-lock hold parked. Until it is taken back, every remediation
   // arm (merge, fix-ci, rebase) is off limits, so surface `waiting`. `updatePending: true` keeps
@@ -303,16 +315,6 @@ export function makeHandler(deps: StallProbeDeps): AppJobHandler<In, Out> {
       });
       mergeState = "waiting";
       toggleDeferred = true;
-    }
-  }
-
-  // Key on GitHub's DIRTY state, not the routing verdict: a DIRTY head with a red required check
-  // classifies as `blocked`, yet it is still a conflict episode (PR #1506 review).
-  if (st.mergeStateStatus === "DIRTY" && st.headRefOid) {
-    try {
-      deps.recordConflict(app.data, repo, prNumber, st.headRefOid, token);
-    } catch {
-      // Advisory tracking must never change the merge routing.
     }
   }
 
