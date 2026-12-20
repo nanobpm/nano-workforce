@@ -75,6 +75,29 @@ function result(
 
 const UNKNOWN = (reason: ClassifyReason): CommandClassification => result("unknown", "unknown", "unknown", reason);
 
+/** A word inside `[[ … ]]`; `q` marks a quoted/escaped word (never an operator). */
+interface CondWord {
+  w: string;
+  q: boolean;
+}
+const COND_UNARY = new Set(["-a", "-b", "-c", "-d", "-e", "-f", "-g", "-h", "-k", "-p", "-r", "-s", "-t", "-u", "-w", "-x", "-G", "-L", "-N", "-O", "-S", "-o", "-v", "-R", "-z", "-n"]);
+const COND_BINARY = new Set(["==", "=", "!=", "=~", "<", ">", "-eq", "-ne", "-lt", "-le", "-gt", "-ge", "-ef", "-nt", "-ot"]);
+/**
+ * One `[[ … ]]` term (issue #1735): optional unquoted `!` negations, then exactly one of
+ * `operand`, `unary-op operand` or `operand binary-op operand`. Anything else (a unary test with
+ * no operand, extra words that spell a command) is a Bash syntax error → malformed.
+ */
+function validCondTerm(words: CondWord[]): boolean {
+  let i = 0;
+  while (i < words.length && !words[i].q && words[i].w === "!") i++;
+  const t = words.slice(i);
+  const op = (x: CondWord, set: ReadonlySet<string>): boolean => !x.q && set.has(x.w);
+  if (t.length === 1) return !op(t[0], COND_UNARY); // `[[ -d ]]`: unary operator, no operand
+  if (t.length === 2) return op(t[0], COND_UNARY);
+  if (t.length === 3) return op(t[1], COND_BINARY);
+  return false;
+}
+
 /**
  * Split a command line into simple commands (tokens arrays), honouring single/double quotes and
  * backslash escapes. Returns null when malformed (unterminated quote, subshell/substitution) or
@@ -98,6 +121,8 @@ function tokenize(input: string): string[][] | "malformed" | "too-many" {
   // The current word contained a quote or escape: `"]]"` / `\[[` are literal operands, never the
   // conditional's delimiters.
   let tokQuoted = false;
+  // Words of the current `[[ … ]]` term (between `[[`/`&&`/`||` and the next `&&`/`||`/`]]`).
+  let condTerm: CondWord[] = [];
   const endTok = (): boolean | "malformed-cond" => {
     if (inTok) {
       needCmd = false;
@@ -111,10 +136,14 @@ function tokenize(input: string): string[][] | "malformed" | "too-many" {
       if (!inCond && cur.length === 0 && tok === "[[" && !tokQuoted) {
         inCond = true;
         condNeedOperand = true;
+        condTerm = [];
       } else if (inCond && tok === "]]" && !tokQuoted) {
-        if (condNeedOperand) return "malformed-cond";
+        if (condNeedOperand || !validCondTerm(condTerm)) return "malformed-cond";
         inCond = false;
-      } else if (inCond) condNeedOperand = false;
+      } else if (inCond) {
+        condNeedOperand = false;
+        condTerm.push({ w: tok, q: tokQuoted });
+      }
       cur.push(tok);
       tok = "";
       inTok = false;
@@ -208,7 +237,9 @@ function tokenize(input: string): string[][] | "malformed" | "too-many" {
         const op = input[i + 1] === c ? c + c : "";
         if (op !== "&&" && op !== "||") return "malformed";
         if (condNeedOperand) return "malformed"; // `[[ && …`, `a && || b`: operand missing
+        if (!validCondTerm(condTerm)) return "malformed";
         condNeedOperand = true;
+        condTerm = [];
         cur.push(op);
         i++;
         continue;

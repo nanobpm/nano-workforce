@@ -255,6 +255,22 @@ const FIXTURES: Array<[string, string]> = [
   ["[[ && -d a ]] && npm test", "unknown/unknown/unknown/malformed"],
   ["[[ -d a && || -d b ]] && npm test", "unknown/unknown/unknown/malformed"],
   ["[[ ]] && npm test", "unknown/unknown/unknown/malformed"],
+  // issue #1735: each term must be a well-formed unary/binary/string test.
+  ["[[ -d ]] && npm test", "unknown/unknown/unknown/malformed"],
+  ["[[ -d a && -f ]] && npm test", "unknown/unknown/unknown/malformed"],
+  ["[[ ! ]] && npm test", "unknown/unknown/unknown/malformed"],
+  ["[[ a == ]] && npm test", "unknown/unknown/unknown/malformed"],
+  ["[[ -d x \"npm test\" ]] && npm test", "unknown/unknown/unknown/malformed"],
+  ["[[ -d x \\npm test ]] && npm test", "unknown/unknown/unknown/malformed"],
+  ["[[ npm test ]] && npm test", "unknown/unknown/unknown/malformed"],
+  ["[[ a b c d ]] && npm test", "unknown/unknown/unknown/malformed"],
+  ["[[ a -zz b ]] && npm test", "unknown/unknown/unknown/malformed"],
+  // well-formed shapes still pass through to the workload
+  ["[[ ! -d a ]] && npm test", "npm/test/workspace/ok"],
+  ["[[ \"$CI\" ]] && npm test", "npm/test/workspace/ok"],
+  ["[[ $x -eq 1 && \"$y\" != b ]] && npm test", "npm/test/workspace/ok"],
+  ["[[ \"-d\" ]] && npm test", "npm/test/workspace/ok"],
+  ["[[ a =~ ^x ]] && npm test", "npm/test/workspace/ok"],
 ];
 
 for (const [cmd, want] of FIXTURES) {
