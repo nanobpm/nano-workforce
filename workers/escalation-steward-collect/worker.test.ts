@@ -921,7 +921,8 @@ test("collect worker: a generic task past the loop guard is reported as budget (
 });
 
 test("hasSubmittedReviewOf finds a current-head review even when a later stale-head review is the latest (r4994377783)", () => {
-  const reviews = [{ id: 1, commit_id: "B", submitted_at: "2026-12-20T06:00:00Z" }, { id: 2, commit_id: "A", submitted_at: "2026-12-20T06:30:00Z" }, { id: 3, commit_id: "C" }];
+  const cp = { login: "copilot-pull-request-reviewer[bot]" };
+  const reviews = [{ id: 1, commit_id: "B", submitted_at: "2026-12-20T06:00:00Z", user: cp }, { id: 2, commit_id: "A", submitted_at: "2026-12-20T06:30:00Z", user: cp }, { id: 3, commit_id: "C", user: cp }];
   assertEquals(hasSubmittedReviewOf(reviews, "B"), true);
   assertEquals(hasSubmittedReviewOf(reviews, "C"), false);
   assertEquals(hasSubmittedReviewOf(reviews, "D"), false);
@@ -1046,4 +1047,11 @@ test("collect worker: a cap task completed after claiming has its claim released
   } finally {
     __setCapReconcileDepsForTest(undefined);
   }
+});
+
+test("hasSubmittedReviewOf ignores a human review of the head — only Copilot evidence suppresses the request (r4995043751)", () => {
+  const reviews = [{ id: 1, commit_id: "B", submitted_at: "2026-12-20T06:00:00Z", user: { login: "octocat" } }, { id: 2, commit_id: "C", submitted_at: "2026-12-20T06:00:00Z", user: null }];
+  assertEquals(hasSubmittedReviewOf(reviews, "B"), false);
+  assertEquals(hasSubmittedReviewOf(reviews, "C"), false);
+  assertEquals(hasSubmittedReviewOf([{ commit_id: "B", submitted_at: "2026-12-20T06:00:00Z", user: { login: "Copilot" } }], "B"), true);
 });

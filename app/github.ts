@@ -1096,7 +1096,7 @@ export const COPILOT_REVIEWER = "copilot-pull-request-reviewer[bot]";
 /** The `requested_reviewers` GET surfaces the pending Copilot reviewer under its *display* login
  * `Copilot`, whereas the POST requires the `[bot]` login above — so a pending check must match
  * either spelling. */
-function isCopilot(login: string | undefined): boolean {
+export function isCopilot(login: string | undefined): boolean {
   return login === "Copilot" || login === COPILOT_REVIEWER;
 }
 

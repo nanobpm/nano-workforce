@@ -37,7 +37,7 @@ import {
   stewardRepoScope,
   tallyStewardOutcomes,
 } from "../../app/escalationSteward.ts";
-import { fetchPrReviews, hasPendingCopilotReviewer, isCopilotReviewInFlight, requestCopilotReview } from "../../app/github.ts";
+import { fetchPrReviews, hasPendingCopilotReviewer, isCopilot, isCopilotReviewInFlight, requestCopilotReview } from "../../app/github.ts";
 import { classifyGithubError, retryingGithubWorker } from "../../app/githubTransient.ts";
 import { assessmentHeadFromQuestion } from "../../app/humanAssessment.ts";
 import { parsePr } from "../../app/prParse.ts";
@@ -68,10 +68,15 @@ export function __setCapReconcileDepsForTest(deps: Partial<CapReconcileDeps<User
 /** The latest SUBMITTED review by SUBMISSION time (a pending one has no `submitted_at` and is never an
  *  arrival). Review ids track creation, not submission, so a lower-id review submitted later must win
  *  (r4993543977); the id only breaks an exact submission-time tie. Unparseable times are skipped. */
-/** Pure: does any SUBMITTED review target `head`? Independent of arrival order, so a delayed stale-head
- *  review never masks current-head evidence (r4994377783). */
-export function hasSubmittedReviewOf(reviews: readonly { commit_id?: string | null; submitted_at?: string | null }[], head: string): boolean {
-  return reviews.some((r) => r.commit_id === head && r.submitted_at != null);
+/** Pure: does any SUBMITTED **Copilot** review target `head`? Independent of arrival order, so a delayed
+ *  stale-head review never masks current-head evidence (r4994377783). Copilot-only via the canonical
+ *  author filter: a human review of the head must not suppress the Copilot request the convergence
+ *  gate still needs (r4995043751). */
+export function hasSubmittedReviewOf(
+  reviews: readonly { commit_id?: string | null; submitted_at?: string | null; user?: { login?: string } | null }[],
+  head: string,
+): boolean {
+  return reviews.some((r) => r.commit_id === head && r.submitted_at != null && isCopilot(r.user?.login));
 }
 
 export function latestSubmittedReview<R extends { id: number; submitted_at?: string | null }>(reviews: readonly R[]): R | null {
