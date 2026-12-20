@@ -36,7 +36,8 @@ export interface AcceptAssessmentInput {
   userTaskKey: string;
   /** `owner/repo#N` — must be the parked task's subject. */
   prKey: string;
-  /** The head the operator assessed (≥ 7 hex chars). */
+  /** The head the operator assessed — a FULL 40-char (SHA-1) or 64-char (SHA-256) hex sha, compared
+   *  exactly (issue #1725): an abbreviated sha is refused so a prefix can never match a different head. */
   expectedHead: string;
   /** Why the head is accepted. Retained on the completion ledger, never posted in the marker comment. */
   rationale: string;
@@ -58,6 +59,8 @@ export interface AcceptAssessmentIo {
   openTask: (userTaskKey: string) => Promise<AssessmentTask | null>;
   /** A non-reverted `accept` completion already recorded for this task, or null. */
   priorAcceptance: (userTaskKey: string) => Promise<PriorAcceptance | null>;
+  /** The PR's live head sha. MUST be an UNCACHED read (never the poller's snapshot cache): it is read
+   *  twice — once to validate, once after the marker write to catch a push in between (issue #1725). */
   prHead: (repo: string, n: number) => Promise<string | null>;
   latestReview: (repo: string, n: number) => Promise<{ body: string; commitId: string | null } | null>;
   threads: (repo: string, n: number) => Promise<readonly { isResolved: boolean }[] | null>;
@@ -105,12 +108,20 @@ export function assessmentWorkflow(elementId: string): AssessmentWorkflow | null
   return WORKFLOW_BY_ELEMENT[elementId] ?? null;
 }
 
-const SHA_RE = /^[0-9a-f]{7,64}$/;
+/** A full commit sha: 40 hex (SHA-1) or 64 hex (SHA-256). Abbreviations are refused (issue #1725). */
+const FULL_SHA_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
-function sameSha(a: string, b: string): boolean {
+/** Pure: exact equality of two FULL shas (case-insensitive) — never a prefix match. */
+export function sameFullSha(a: string, b: string): boolean {
   const x = a.trim().toLowerCase();
   const y = b.trim().toLowerCase();
-  return SHA_RE.test(x) && SHA_RE.test(y) && (x.startsWith(y) || y.startsWith(x));
+  return FULL_SHA_RE.test(x) && x === y;
+}
+
+/** Pure: does the parked question's (process-authored, possibly abbreviated) head name the full sha? */
+function parkedOn(parked: string, full: string): boolean {
+  const p = parked.trim().toLowerCase();
+  return /^[0-9a-f]{7,64}$/.test(p) && FULL_SHA_RE.test(full) && full.startsWith(p);
 }
 
 
@@ -129,7 +140,7 @@ function replay(prior: PriorAcceptance, prKey: string, expected: string, markerP
   const head = typeof prior.variables.assessmentHead === "string" ? prior.variables.assessmentHead : "";
   const recordedPr = typeof prior.variables.assessmentPrKey === "string" ? prior.variables.assessmentPrKey : "";
   if (workflow === null || !head || recordedPr !== prKey) return fail(409, "the task's recorded acceptance is not an assessment acceptance of this PR", markerPosted);
-  if (!sameSha(head, expected)) return fail(409, `the task's acceptance was recorded for ${head.slice(0, 7)}, not ${expected.slice(0, 7)}`, markerPosted);
+  if (!sameFullSha(head, expected)) return fail(409, `the task's acceptance was recorded for ${head.slice(0, 7)}, not ${expected.slice(0, 7)}`, markerPosted);
   return { ok: true, outcome: "already-accepted", workflow, head, acceptor: prior.acceptor, markerPosted, completionId: prior.completionId, gateAdvanced: true };
 }
 
@@ -149,7 +160,7 @@ export async function acceptAssessment(io: AcceptAssessmentIo, input: AcceptAsse
   const actor = input.actor.trim();
   if (!userTaskKey) return fail(400, "userTaskKey is required");
   if (!pr) return fail(400, "prKey must be owner/repo#N");
-  if (!SHA_RE.test(expected)) return fail(400, "expectedHead must be a 7–64 char hex sha");
+  if (!FULL_SHA_RE.test(expected)) return fail(400, "expectedHead must be a full 40- or 64-char hex sha");
   if (!rationale) return fail(400, "rationale is required");
   if (!actor) return fail(400, "actor is required");
   if (isNonHumanActor(actor)) return fail(403, `actor ${actor} may not accept a human assessment`);
@@ -175,13 +186,13 @@ export async function acceptAssessment(io: AcceptAssessmentIo, input: AcceptAsse
   if (task.subjectKey !== prKey) return fail(409, `task ${userTaskKey} belongs to ${task.subjectKey}, not ${pr.repo}#${pr.number}`);
   const parkedHead = assessmentHeadFromQuestion(task.question);
   if (parkedHead === null) return fail(409, `task ${userTaskKey} is not parked on a human assessment`);
-  if (!sameSha(parkedHead, expected)) return fail(409, `task ${userTaskKey} is parked on ${parkedHead.slice(0, 7)}, not ${expected.slice(0, 7)}`);
+  if (!parkedOn(parkedHead, expected)) return fail(409, `task ${userTaskKey} is parked on ${parkedHead.slice(0, 7)}, not ${expected.slice(0, 7)}`);
   const head = await io.prHead(pr.repo, pr.number);
   if (head === null) return fail(502, "could not read the PR head");
-  if (!sameSha(head, expected)) return fail(409, `head changed: ${pr.repo}#${pr.number} is at ${head.slice(0, 7)}, not ${expected.slice(0, 7)}`);
+  if (!sameFullSha(head, expected)) return fail(409, `head changed: ${pr.repo}#${pr.number} is at ${head.slice(0, 7)}, not ${expected.slice(0, 7)}`);
   const review = await io.latestReview(pr.repo, pr.number);
   if (review === null) return fail(502, "could not read the latest Copilot review");
-  if (review.commitId === null || !sameSha(review.commitId, head)) return fail(409, "the latest Copilot review is not head-current");
+  if (review.commitId === null || !sameFullSha(review.commitId, head)) return fail(409, "the latest Copilot review is not head-current");
   const threads = await io.threads(pr.repo, pr.number);
   if (threads === null) return fail(502, "could not read the review threads");
   if (!isAssessmentOnly(parseReviewOpenFindings(review.body), threads)) {
@@ -207,7 +218,7 @@ export async function acceptAssessment(io: AcceptAssessmentIo, input: AcceptAsse
   // A push between the marker write and the resume: the marker names the OLD head only, so it is inert;
   // refuse to resume the park (the gate re-escalates for the new head).
   const still = await io.prHead(pr.repo, pr.number);
-  if (still === null || !sameSha(still, expected)) return fail(409, "head changed while accepting; the acceptance does not carry", markerPosted);
+  if (still === null || !sameFullSha(still, expected)) return fail(409, "head changed while accepting; the acceptance does not carry", markerPosted);
 
   // 5. Resume.
   const variables = { ...assessmentAcceptVariables(task.elementId, { head, prKey }), assessmentRationale: rationale, assessmentRequestedBy: actor };
