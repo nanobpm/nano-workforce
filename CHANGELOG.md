@@ -1,3 +1,9 @@
+## [0.315.0](https://github.com/nanobpm/nano-workforce/compare/v0.314.0...v0.315.0) (2026-12-20)
+
+### Features
+
+* **velocity:** test economics by repository, suite and verification scope ([#1738](https://github.com/nanobpm/nano-workforce/issues/1738)) ([96e010a](https://github.com/nanobpm/nano-workforce/commit/96e010a41783b108aa9360d5e46008ecee3027b7)), closes [#1707](https://github.com/nanobpm/nano-workforce/issues/1707)
+
 ## [0.314.0](https://github.com/nanobpm/nano-workforce/compare/v0.313.1...v0.314.0) (2026-12-20)
 
 ### Features
