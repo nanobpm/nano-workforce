@@ -672,6 +672,7 @@ async function reconcileEscalationInboxPass(
   // Issue #1520: ONE time budget shared by every preflight blocker lookup in this pass. It starts at the
   // FIRST lookup (not pass start), so slow discovery/enrichment never pre-spends it.
   let preflightDeadline: number | null = null;
+  let preflightBudgetSpent = false;
   const contextFor = async (elementId: string, userTaskKey: string, processInstanceKey: string, rootProcessInstanceKey: string, formKey: string, elementInstanceKey = ""): Promise<UserTaskContext | null> => {
     if (userTaskKindLabel(elementId) === undefined) return null;
     const root = rootProcessInstanceKey.trim();
@@ -755,11 +756,16 @@ async function reconcileEscalationInboxPass(
           let pfLabel: string | null = null;
           preflightDeadline ??= Date.now() + readinessPreflightPassBudget.ms;
           const remaining = preflightDeadline - Date.now();
-          if (remaining > 0) {
+          // A timer may fire a hair before Date.now() reaches the deadline, so a fired budget marks the
+          // pass's budget spent explicitly rather than trusting the clock arithmetic alone (#1520).
+          if (remaining > 0 && !preflightBudgetSpent) {
             try {
               let budgetTimer: ReturnType<typeof setTimeout> | undefined;
               const budget = new Promise<null>((resolve) => {
-                budgetTimer = setTimeout(() => resolve(null), remaining);
+                budgetTimer = setTimeout(() => {
+                  preflightBudgetSpent = true;
+                  resolve(null);
+                }, remaining);
               });
               pfLabel = await Promise.race([budget, readinessPreflightLabel(engine, processInstanceKey, userTaskKey, fetchFullVariable ?? (engineRest ? fullVariableReader(engineRest) : async () => undefined), {
                 elementInstanceKey,
