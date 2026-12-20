@@ -10,7 +10,7 @@ import { retireAssessmentWait } from "./closerLook.ts";
 import { isUniqueConstraintFence } from "./dbFence.ts";
 import { TERMINAL_STATUSES } from "./delivery.ts";
 import { classifyPrLiveness, fetchLatestCopilotReview, fetchPrState, fetchReviewThreads, isNotAPullRequestError } from "./github.ts";
-import { parseReopenPending, retireHandedOffMergeLoop } from "./mergeStage.ts";
+import { effectiveReopenMarker, retireHandedOffMergeLoop } from "./mergeStage.ts";
 import { planTasks } from "./plan.ts";
 import { parsePr } from "./prParse.ts";
 import { ensurePr, type PullRequest, prs, prsTracking } from "./prSubmit.ts";
@@ -177,7 +177,7 @@ export async function classifyWaveTarget(
   // nudge awaiting reopen — keep it blocking; the merge path reopens it or escalates.
   if (liveness === "closed") {
     const ownerLive = tracked != null && !TERMINAL_STATUSES.includes(tracked.derived_status);
-    return ownerLive && parseReopenPending(tracked.fresh_head_run_head) !== null ? "pending" : "closed";
+    return ownerLive && effectiveReopenMarker(tracked) !== null ? "pending" : "closed";
   }
   return "pending"; // read OK but open or ambiguous (`unknown`) live state → stay conservative and keep blocking
 }

@@ -1,9 +1,24 @@
 // In-memory emulation of the reopen-marker UPDATEs in app/service.ts (PR #1673 review), shared by the
 // test doubles that exercise them: the owner-conditional write, the owner- AND marker-conditional
 // release (`releaseReopenMarker`), and the no-recovery-marker fallback. Returns `null` for other SQL.
-type Row = { pr_key: string; process_key?: unknown; derived_status?: string; status?: string; fresh_head_run_head?: string | null; updated_at?: string };
+type Row = { pr_key: string; process_key?: unknown; derived_status?: string; status?: string; fresh_head_run_head?: string | null; close_recovery_marker?: string | null; updated_at?: string };
 
 export function execReopenMarkerSql(rows: Row[], sql: string, params: unknown[]): { changed: number } | null {
+  // Issue #1711: the side-slot (`close_recovery_marker`) evidence write and its conditional release.
+  if (/^UPDATE "pull_requests" SET "close_recovery_marker" = \?/.test(sql)) {
+    const [marker, ts, key, expected, ...likes] = params;
+    const prefixes = likes.map((p) => String(p).replace(/%$/, ""));
+    const r = rows.find((x) => {
+      if (x.pr_key !== key) return false;
+      const side = x.close_recovery_marker ?? null;
+      if (likes.length === 0) return side === expected; // release: WHERE close_recovery_marker = ?
+      if (side !== null && side !== expected) return false;
+      const v = x.fresh_head_run_head ?? null;
+      return v === null || !prefixes.some((p) => v.startsWith(p));
+    });
+    if (r) Object.assign(r, { close_recovery_marker: marker, updated_at: ts });
+    return { changed: r ? 1 : 0 };
+  }
   if (!/^UPDATE "pull_requests" SET "fresh_head_run_head" = \?, "updated_at" = \? WHERE "pr_key" = \?/.test(sql)) return null;
   const [marker, ts, key, owner, ...rest] = params;
   // The liveness-gated closing write: `AND NOT EXISTS (… tracking … derived_status IN (…))` binds the

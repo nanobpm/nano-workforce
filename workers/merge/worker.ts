@@ -75,7 +75,7 @@ function parseCommentId(detail: string | null): number | null {
   return m ? Number(m[1]) : null;
 }
 
-import { isReopenCloseConfirmed, parseReopenPending, releaseReopenMarker } from "../../app/mergeStage.ts";
+import { effectiveReopenMarker, isReopenCloseConfirmed, releaseCloseRecoveryMarker, releaseReopenMarker } from "../../app/mergeStage.ts";
 import { firstPendingDependency, withDependencyLock } from "../../app/overlapOrdering.ts";
 import { ensurePr } from "../../app/prSubmit.ts";
 import { abandonClosedPr } from "../../app/prTermination.ts";
@@ -337,7 +337,7 @@ export function makeHandler(deps: {
     // escalate actionably — never abandon finished work silently.
     // A failed lookup PROPAGATES (job retries): only a successful read with no marker may abandon.
     const rows = await app.data
-      .table<{ pr_key: string; status: string | null; process_key: string | null; fresh_head_run_head: string | null }>("pull_requests", "pr_key")
+      .table<{ pr_key: string; status: string | null; process_key: string | null; fresh_head_run_head: string | null; close_recovery_marker?: string | null }>("pull_requests", "pr_key")
       .find({ pr_key: prKey });
     const baseRow = rows[0];
     // ONE fresh snapshot (PR #1673 review): owner, marker and liveness are all read from the SAME
@@ -350,7 +350,7 @@ export function makeHandler(deps: {
         ? undefined
         : (
             await app.data
-              .table<{ pr_key: string; derived_status: string | null; process_key: string | null; fresh_head_run_head: string | null }>(
+              .table<{ pr_key: string; derived_status: string | null; process_key: string | null; fresh_head_run_head: string | null; close_recovery_marker?: string | null }>(
                 "pull_requests__tracking",
                 "pr_key",
               )
@@ -360,6 +360,7 @@ export function makeHandler(deps: {
             ...baseRow,
             process_key: tracked.process_key !== undefined ? tracked.process_key : baseRow.process_key,
             fresh_head_run_head: tracked.fresh_head_run_head !== undefined ? tracked.fresh_head_run_head : baseRow.fresh_head_run_head,
+            close_recovery_marker: tracked.close_recovery_marker !== undefined ? tracked.close_recovery_marker : baseRow.close_recovery_marker,
           };
     // OWNERSHIP (PR #1673 review): a merge job whose run was replaced (`process_key` advanced by a
     // resubmit) is a stale straggler — it must neither reopen the PR nor abandon the replacement run.
@@ -374,8 +375,11 @@ export function makeHandler(deps: {
     // `converged` is not excluded: the merge stage legitimately runs on a converged row.
     const liveStatus = tracked?.derived_status ?? row?.status ?? null;
     const ownerLive = row != null && liveStatus !== "abandoned" && liveStatus !== "merged";
-    const nwfClosedHead = ownerLive && isReopenCloseConfirmed(row?.fresh_head_run_head) ? parseReopenPending(row?.fresh_head_run_head ?? null) : null;
-    if (nwfClosedHead === null && ownerLive && parseReopenPending(row?.fresh_head_run_head ?? null) !== null) {
+    // Issue #1711: the close evidence may sit in either recovery slot — the primary `fresh_head_run_head`
+    // or the side `close_recovery_marker` (a replacement's draft-toggle marker held the primary slot).
+    const evidence = ownerLive ? effectiveReopenMarker(row) : null;
+    const nwfClosedHead = evidence !== null && isReopenCloseConfirmed(evidence.marker) ? evidence.head : null;
+    if (nwfClosedHead === null && evidence !== null) {
       // An intent-only marker survives only an UNKNOWN close outcome (a disproven close releases it): the
       // close may have been nwf's own, so neither reopen (no proof) nor abandon (it may be finished work).
       // Skip escalation only on a POSITIVE OPEN/MERGED re-check: an unreadable state escalates.
@@ -398,10 +402,11 @@ export function makeHandler(deps: {
     if (nwfClosedHead !== null) {
       // Capture the owner + marker this operation acts on BEFORE the awaited reopen.
       const actedOwner = row?.process_key ?? null;
-      const actedMarker = row?.fresh_head_run_head ?? "";
+      const actedMarker = evidence?.marker ?? "";
       if (await reopen(repo, prNumber).catch(() => false)) {
         // Owner- and marker-conditional (PR #1673 review): a resubmission's marker is never clobbered.
-        await releaseReopenMarker(app.data, prKey, actedOwner, [actedMarker], nwfClosedHead).catch(() => 0);
+        if (evidence?.slot === "side") await releaseCloseRecoveryMarker(app.data, prKey, actedMarker).catch(() => 0);
+        else await releaseReopenMarker(app.data, prKey, actedOwner, [actedMarker], nwfClosedHead).catch(() => 0);
         // Superseded while the reopen was awaited (PR #1673 review): exit instead of retrying into
         // pr.arm-merge, which would re-stage the replacement run's PR.
         const nowOwner = (await app.data.table("pull_requests", "pr_key").find({ pr_key: prKey }).catch(() => []))[0]?.process_key;

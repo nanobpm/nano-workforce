@@ -89,6 +89,10 @@ export interface PullRequest {
   // Merge-protocol liveness (012_merge_protocol_attempt.sql): head commit last nudged by the
   // frugal-CI fresh-head-run remedy. A rebase changes the head and therefore permits a new nudge.
   fresh_head_run_head: string | null;
+  // Issue #1711 (268_pull_requests_close_recovery_marker.sql): side-slot close evidence (a reopen marker)
+  // recorded when `fresh_head_run_head` already holds another recovery marker or its owner was replaced
+  // mid-close. Optional: absent on rows read before the migration and in test fixtures.
+  close_recovery_marker?: string | null;
   // Cooperative abandon check (015_pr_abandon_token.sql, issue #76): the per-PR capability token a
   // running agent curls (GET /app/api/hooks/abandon?token=…) to learn whether this run was cancelled before
   // it performs a side effect. Minted at submit, reused across the convergence + merge instances.

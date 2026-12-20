@@ -368,3 +368,60 @@ test("isAmbiguousCloseFailure: a primary/secondary rate-limit refusal is definit
     assertEquals(isAmbiguousCloseFailure(msg, false), false, msg);
   }
 });
+
+// Issue #1711 race 1: a resubmission replaces the owner (clearing our intent marker) while `gh pr close` is
+// in flight, and the close outcome is UNKNOWN. The unknown-close evidence must survive — never upgraded to
+// a confirmed close, never overwriting the replacement's recovery marker (side slot when one is present).
+for (const [replaced, primary, side] of [
+  [null, reopenPendingMarker("h1"), null],
+  ["h2", reopenPendingMarker("h1"), null],
+  ["toggle-pending:h2@3", "toggle-pending:h2@3", reopenPendingMarker("h1")],
+  [reopenClosedMarker("h2"), reopenClosedMarker("h2"), null],
+] as const) {
+  test(`maybeEnsureFreshHeadRun: an unknown close survives owner replacement (replacement holds ${replaced}) — issue #1711`, async () => {
+    const seed = prRow({ process_key: "old" });
+    const { data, row } = memData(seed);
+    const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", REOPEN, "waiting", state(), seed, async (_r, _n, _a, _c, _v, onClosing) => {
+      await onClosing?.();
+      Object.assign(row(), { process_key: "new", fresh_head_run_head: replaced });
+      return "unconfirmed";
+    });
+    assertEquals(ret, false);
+    assertEquals([row().fresh_head_run_head, row().close_recovery_marker ?? null], [primary, side]);
+  });
+}
+
+// Issue #1711 race 2: the replacement holds a draft-toggle marker when our close is CONFIRMED and the reopen
+// fails. Both recovery states survive: the toggle marker in the primary slot, the confirmed close in the side.
+for (const theirs of ["toggle-pending:h2@3", "toggle-converted:h2@3"]) {
+  test(`maybeEnsureFreshHeadRun: a confirmed close beside a replacement's ${theirs} keeps both recovery states — issue #1711`, async () => {
+    const seed = prRow({ process_key: "old" });
+    const { data, row } = memData(seed);
+    await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", REOPEN, "waiting", state(), seed, async (_r, _n, _a, _c, _v, onClosing, _o, onClosed) => {
+      await onClosing?.();
+      Object.assign(row(), { process_key: "new", fresh_head_run_head: theirs });
+      await onClosed?.();
+      return "closed";
+    });
+    assertEquals([row().fresh_head_run_head, row().close_recovery_marker], [theirs, reopenClosedMarker("h1")]);
+  });
+}
+
+test("maybeEnsureFreshHeadRun: a closed PR with side-slot confirmed-close evidence is reopened, toggle marker kept — issue #1711", async () => {
+  const seed = prRow({ fresh_head_run_head: "toggle-converted:h2@3", close_recovery_marker: reopenClosedMarker("h1") });
+  const { data, row } = memData(seed);
+  let reopened = 0;
+  const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", REOPEN, "waiting", state({ state: "closed" }), seed, async () => true, undefined, undefined, async () => {
+    reopened++;
+    return true;
+  });
+  assertEquals([ret, reopened], [true, 1]);
+  assertEquals([row().fresh_head_run_head, row().close_recovery_marker], ["toggle-converted:h2@3", null]);
+});
+
+test("maybeEnsureFreshHeadRun: an OPEN PR settles stale side-slot close evidence — issue #1711", async () => {
+  const seed = prRow({ fresh_head_run_head: "h1", close_recovery_marker: reopenPendingMarker("h0") });
+  const { data, row } = memData(seed);
+  await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", REOPEN, "waiting", state(), seed, async () => false);
+  assertEquals(row().close_recovery_marker, null);
+});

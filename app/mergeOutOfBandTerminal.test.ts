@@ -644,3 +644,24 @@ test("classifyWaveTarget: a closed PR with no marker (or a terminal owner) is cl
   );
   assert(plain === "closed" && terminal === "closed");
 });
+
+// Issue #1711: confirmed-close evidence in the SIDE slot (a replacement's draft-toggle marker holds the
+// primary `fresh_head_run_head`) still keeps a closed PR pending and gets it reopened — never abandoned.
+const toggleWithSideClose = () => ({ ...nwfClosedRow("toggle-converted:h2@3"), close_recovery_marker: reopenClosedMarker("h1") });
+
+test("classifyWaveTarget: side-slot close evidence keeps a closed PR pending (issue #1711)", async () => {
+  const state = await withGithub(new Map([[7, "closed"]]), () => classifyWaveTarget(trackedData(toggleWithSideClose()), "o/r#7", "t"));
+  assertEquals(state, "pending");
+});
+
+test("advanceIfTerminalOutOfBand: side-slot confirmed-close evidence reopens the PR and keeps the toggle marker (issue #1711)", async () => {
+  const { engine } = recordingEngine();
+  let reopened = 0;
+  const row = toggleWithSideClose();
+  const advanced = await advanceIfTerminalOutOfBand(trackedData(row), engine, row, "t", { merged: false, state: "closed" } as any, async () => {
+    reopened++;
+    return true;
+  });
+  assertEquals([advanced, reopened], [true, 1]);
+  assertEquals([row.fresh_head_run_head, row.close_recovery_marker], ["toggle-converted:h2@3", null]);
+});

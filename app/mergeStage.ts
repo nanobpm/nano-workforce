@@ -191,7 +191,7 @@ function outOfBandEscapeMessage(
 export async function advanceIfTerminalOutOfBand(
   data: DataLayer,
   engine: EngineClient,
-  pr: { repo: string; number: number | string; pr_key: string; status: string; fresh_head_run_head?: string | null },
+  pr: { repo: string; number: number | string; pr_key: string; status: string; fresh_head_run_head?: string | null; close_recovery_marker?: string | null },
   token: string,
   st?: PrState | null,
   reopen: (repo: string, number: number | string) => Promise<boolean> = reopenPullRequestWithRetry,
@@ -204,15 +204,18 @@ export async function advanceIfTerminalOutOfBand(
   // The scan row's marker only gates the extra read; the FRESH tracking row's marker authorises the
   // reopen, so a marker released (pr.merge reopened + cleared it) while this pass awaited GitHub can
   // never reopen a PR a person closed afterwards.
-  const owner = liveness === "closed" && parseReopenPending(pr.fresh_head_run_head) !== null ? await prsTracking(data).get(pr.pr_key) : null;
+  const owner = liveness === "closed" && effectiveReopenMarker(pr) !== null ? await prsTracking(data).get(pr.pr_key) : null;
   // Never resurrect a cancelled/terminal run's PR: only a live owner gets its PR reopened.
   const ownerLive = owner != null && !TERMINAL_STATUSES.includes(owner.derived_status);
   // Only a CONFIRMED close (`reopen-closed:`) proves nwf closed it: an intent-only marker survives a close
   // that never landed, so a later human close must not be reopened on its authority (PR #1673 review).
-  const nwfClosedHead = ownerLive && isReopenCloseConfirmed(owner.fresh_head_run_head) ? parseReopenPending(owner.fresh_head_run_head) : null;
-  if (nwfClosedHead !== null && ownerLive && (await reopen(pr.repo, pr.number).catch(() => false))) {
+  // Issue #1711: the evidence may sit in either recovery slot (primary or the side slot).
+  const evidence = ownerLive ? effectiveReopenMarker(owner) : null;
+  const nwfClosedHead = evidence !== null && isReopenCloseConfirmed(evidence.marker) ? evidence.head : null;
+  if (evidence !== null && nwfClosedHead !== null && ownerLive && (await reopen(pr.repo, pr.number).catch(() => false))) {
     // Conditional on the owner AND the marker we acted on: a replacement's marker is never overwritten.
-    await releaseReopenMarker(data, pr.pr_key, owner.process_key, [owner.fresh_head_run_head ?? ""], nwfClosedHead);
+    if (evidence.slot === "primary") await releaseReopenMarker(data, pr.pr_key, owner.process_key, [evidence.marker], nwfClosedHead);
+    else await releaseCloseRecoveryMarker(data, pr.pr_key, evidence.marker);
     console.log(`[poller] reopened nwf-closed PR -> ${pr.pr_key}`);
     return true;
   }
@@ -331,6 +334,43 @@ export function isReopenCloseConfirmed(value: string | null | undefined): boolea
   return value?.startsWith(REOPEN_CLOSED_PREFIX) === true;
 }
 
+/** Issue #1711: the reopen marker that governs a closed PR, read from BOTH recovery slots. The primary
+ * `fresh_head_run_head` wins when it holds a reopen marker; otherwise the side slot
+ * (`close_recovery_marker`) carries close evidence that could not live in the primary slot (another
+ * recovery marker was there, or the owner was replaced mid-close). `null` when neither slot has one. */
+export function effectiveReopenMarker(
+  row: { fresh_head_run_head?: string | null; close_recovery_marker?: string | null } | null | undefined,
+): { marker: string; head: string; slot: "primary" | "side" } | null {
+  const primary = row?.fresh_head_run_head ?? null;
+  const ph = parseReopenPending(primary);
+  if (primary !== null && ph !== null) return { marker: primary, head: ph, slot: "primary" };
+  const side = row?.close_recovery_marker ?? null;
+  const sh = parseReopenPending(side);
+  if (side !== null && sh !== null) return { marker: side, head: sh, slot: "side" };
+  return null;
+}
+
+/** Issue #1711: record close evidence in the side slot. Never overwrites other side evidence, except that
+ * a CONFIRMED close may upgrade this head's own intent-only marker (`upgradeFrom`). Lands only while the
+ * primary slot holds no reopen marker (that one already governs recovery). Returns rows changed. */
+export async function writeCloseRecoveryEvidence(data: Pick<DataLayer, "open">, prKey: string, marker: string, upgradeFrom: string | null = null): Promise<number> {
+  const res = await data
+    .open()
+    .exec(
+      `UPDATE "pull_requests" SET "close_recovery_marker" = ?, "updated_at" = ? WHERE "pr_key" = ? AND ("close_recovery_marker" IS NULL OR "close_recovery_marker" = ?) AND ("fresh_head_run_head" IS NULL OR ("fresh_head_run_head" NOT LIKE ? AND "fresh_head_run_head" NOT LIKE ?))`,
+      [marker, now(), prKey, upgradeFrom ?? marker, `${REOPEN_PENDING_PREFIX}%`, `${REOPEN_CLOSED_PREFIX}%`],
+    );
+  return res?.changed ?? 0;
+}
+
+/** Issue #1711: clear the side-slot close evidence, conditional on it still being `expected`. */
+export async function releaseCloseRecoveryMarker(data: Pick<DataLayer, "open">, prKey: string, expected: string): Promise<number> {
+  const res = await data
+    .open()
+    .exec(`UPDATE "pull_requests" SET "close_recovery_marker" = ?, "updated_at" = ? WHERE "pr_key" = ? AND "close_recovery_marker" = ?`, [null, now(), prKey, expected]);
+  return res?.changed ?? 0;
+}
+
 /** Reads a PR's total draft-state transition count, `null` when unreadable (PR #1480 review). */
 export type DraftTransitionCounter = (repo: string, number: number) => Promise<number | null>;
 
@@ -405,6 +445,22 @@ export async function maybeEnsureFreshHeadRun(
   let lastAction = pr.fresh_head_run_head;
   // NWF-CLOSED PR (issue #1257): a previous close+reopen nudge closed this PR and could not confirm the
   // reopen. Reopen it now; never re-nudge or read it as terminal while the marker stands.
+  // Issue #1711: side-slot close evidence (recorded when the primary slot held another recovery marker,
+  // e.g. a replacement's draft toggle, or the owner was replaced mid-close). An OPEN PR settles it (the
+  // close evidence is moot) and falls through to the primary slot's own reconciliation; a CLOSED PR with
+  // CONFIRMED side evidence is reopened; an intent-only one is left for the merge path to escalate.
+  const sideMarker = parseReopenPending(lastAction) === null ? (pr.close_recovery_marker ?? null) : null;
+  if (sideMarker !== null && parseReopenPending(sideMarker) !== null) {
+    if (st.state === "open") {
+      await releaseCloseRecoveryMarker(data, prKey, sideMarker).catch(() => 0);
+    } else {
+      if (st.state !== "closed" || !isReopenCloseConfirmed(sideMarker)) return false;
+      const reopened = await reopen(repo, number).catch(() => false);
+      if (reopened) await releaseCloseRecoveryMarker(data, prKey, sideMarker).catch(() => 0);
+      console.log(`[poller] ${verdict} -> reopen of nwf-closed PR (side evidence) ${reopened ? "applied" : "FAILED (merge path escalates)"} -> ${prKey}`);
+      return reopened;
+    }
+  }
   const reopenHead = parseReopenPending(lastAction);
   if (reopenHead !== null) {
     if (st.state === "open") {
@@ -556,6 +612,16 @@ export async function maybeEnsureFreshHeadRun(
         if ((await writeOwnedMarker(reopenClosedMarker(reopenHeadNow))) > 0) closedPersisted = true;
       }
     : undefined;
+  // Issue #1711: owner-agnostic evidence write for a close whose run lost the row mid-flight: the primary
+  // slot when it holds no recovery marker, else the side slot (never overwriting other side evidence).
+  const preserveCloseEvidence = async (marker: string, upgradeFrom: string | null): Promise<boolean> => {
+    const res = await data
+      .open()
+      .exec(`UPDATE "pull_requests" SET "fresh_head_run_head" = ?, "updated_at" = ? WHERE "pr_key" = ? AND ${NO_RECOVERY_MARKER_SQL}`, [marker, now(), prKey, ...RECOVERY_MARKER_PREFIXES.map((p) => `${p}%`)])
+      .catch(() => undefined);
+    if ((res?.changed ?? 0) > 0) return true;
+    return (await writeCloseRecoveryEvidence(data, prKey, marker, upgradeFrom).catch(() => 0)) > 0;
+  };
   const runReopen = async (): Promise<FreshHeadRunResult> => await ensure(repo, number, "reopen", undefined, undefined, onClosing, undefined, onClosed).catch((): FreshHeadRunResult => false);
   let result: FreshHeadRunResult = first;
   let applied: FreshHeadRunAction = action;
@@ -568,6 +634,10 @@ export async function maybeEnsureFreshHeadRun(
   if (result === "unconfirmed") {
     // PR #1673 review: an ambiguous close whose outcome is unreadable MAY have landed. Keep the intent
     // marker: the merge path escalates a closed PR carrying it rather than abandoning it as a human close.
+    // Issue #1711: a resubmission may have replaced the owner mid-close and cleared our intent marker.
+    // Preserve the UNKNOWN-close evidence (intent phase only — never upgraded to a confirmed close) without
+    // overwriting any other recovery marker: the primary slot when it holds none, else the side slot.
+    if (reopenHeadNow && closingStarted) await preserveCloseEvidence(reopenPendingMarker(reopenHeadNow), null);
     console.warn(`[poller] ${verdict} -> fresh head run (reopen) close outcome unknown; reconciliation pending -> ${prKey}`);
     return false;
   }
@@ -592,11 +662,9 @@ export async function maybeEnsureFreshHeadRun(
       // confirmed-close evidence unless the replacement holds recovery evidence of its own (a reopen or
       // toggle marker). An ordinary completed-head value is NOT recovery evidence: leaving it would let
       // pr.merge abandon the app-closed PR, so it is replaced (the head is re-recorded once reopened).
-      const res = await data
-        .open()
-        .exec(`UPDATE "pull_requests" SET "fresh_head_run_head" = ?, "updated_at" = ? WHERE "pr_key" = ? AND ${NO_RECOVERY_MARKER_SQL}`, [reopenClosedMarker(reopenHeadNow), now(), prKey, ...RECOVERY_MARKER_PREFIXES.map((p) => `${p}%`)])
-        .catch(() => undefined);
-      if ((res?.changed ?? 0) > 0) closedPersisted = true;
+      // Issue #1711: when the replacement holds a draft-toggle marker, keep it AND record our confirmed close
+      // in the side slot (upgrading only this head's own intent evidence), so neither recovery state is lost.
+      if (await preserveCloseEvidence(reopenClosedMarker(reopenHeadNow), reopenPendingMarker(reopenHeadNow))) closedPersisted = true;
     }
     if (onClosed && !closedPersisted) console.error(`[poller] ${verdict} -> nwf closed the PR but could not persist the confirmed-close marker -> ${prKey}`);
     console.warn(`[poller] ${verdict} -> fresh head run (reopen) closed the PR but could not reopen it; reopen pending -> ${prKey}`);
