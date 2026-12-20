@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { assertEquals, assertStringIncludes } from "#test-assert";
 import { evaluateConvergeGate } from "./convergeGate.ts";
 import type { ReviewThread } from "./github.ts";
-import { classifyThread, findingKey, isDisputeReply, isRemediationAttempt, routeThreads, routineThreads, threadEscalations } from "./threadRouting.ts";
+import { classifyThread, findingKey, requestsHandoff, isDisputeReply, isRemediationAttempt, routeThreads, routineThreads, threadEscalations } from "./threadRouting.ts";
 
 const AGENT = "\n<!-- nano-agent -->";
 const t = (o: Partial<ReviewThread>): ReviewThread => ({ isResolved: false, path: "app/a.ts", bodies: ["Null check missing here."], ...o });
@@ -168,4 +168,27 @@ test("findingKey keeps distinct defects that share a path and a long common pref
   const b = t({ commentIds: ["2"], bodies: [`${prefix}It swallows the parse error.`] });
   assertEquals(findingKey(a) === findingKey(b), false);
   assertEquals(routeThreads([a, b], "o/r", 7).length, 2);
+});
+
+test("handoff: bare 'please escalate' escalates; fenced/inline-code/comment examples do not (#1749)", () => {
+  for (const root of ["Please escalate.", "Please escalate before making changes."]) assertEquals(classifyThread(t({ bodies: [root] })).route, "escalate", root);
+  const fenced = "Change the validation message:\n\n```\nDo not auto-fix\n```\n";
+  const inline = "Change the message to `Do not auto-fix` for clarity.";
+  const comment = "Rename the variable.\n<!-- do not auto-fix -->";
+  for (const root of [fenced, inline, comment]) {
+    assertEquals(requestsHandoff(root), false, root);
+    assertEquals(classifyThread(t({ bodies: [root] })).route, "remediate", root);
+  }
+});
+
+test("dispute: fix confirmations and conditional explanations are not disputes (#1749)", () => {
+  for (const body of [
+    `Working as intended after fixing the cache key in abc123.${AGENT}`,
+    `Not fixing this would leave the race unfixed, so I updated the lock in abc123.${AGENT}`,
+    `Out of scope concerns aside, fixed in abc123.${AGENT}`,
+    `Working as intended now that the guard runs first.${AGENT}`,
+  ]) {
+    assertEquals(isDisputeReply(body), false, body);
+    assertEquals(classifyThread(t({ bodies: ["x", body] })).route, "remediate", body);
+  }
 });

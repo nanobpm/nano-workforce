@@ -14,7 +14,7 @@
 
 import { hasClosedDispositionLine, isDisputeReply } from "./convergedThreads.ts";
 import type { ReviewThread } from "./github.ts";
-import { hasAgentAttributionLine } from "./operatorFeedback.ts";
+import { hasAgentAttributionLine, markdownProseLines } from "./operatorFeedback.ts";
 
 /** Paths whose change is sensitive enough that a reviewer finding on them is a human decision. */
 const SENSITIVE_PATH_PATTERNS: readonly RegExp[] = [
@@ -34,7 +34,15 @@ const DESIGN_CHOICE_PATTERN =
 /** Root-comment prose that explicitly hands the finding to a human (issue #1749), phrased without
  * the design-choice vocabulary above, e.g. "please escalate", "a maintainer should decide". */
 const HANDOFF_PATTERN =
-  /\b(escalat(e|ing) (this|it|to)|please (ask|check with|confirm with|consult|loop in|ping) (a |the )?(human|maintainer|owner|operator|team)|(human|maintainer|owner|operator) (review|judgement|judgment|input|sign-?off|approval|decision) (is )?(needed|required|necessary)|requires? (a )?(human|maintainer|owner|operator)|(needs?|requires?) (an? )?(human|maintainer|owner|operator) to (decide|confirm|review|weigh in)|(a |the )?(human|maintainer|owner|operator|team) should (decide|confirm|weigh in)|defer (this )?to (a |the )?(human|maintainer|owner|operator|team)|do not (auto-?)?fix|don'?t (auto-?)?fix|leave (this|it) for (a |the )?(human|maintainer|owner|operator))\b/i;
+  /\b(please escalate\b|escalat(e|ing) (this|it|to)|please (ask|check with|confirm with|consult|loop in|ping) (a |the )?(human|maintainer|owner|operator|team)|(human|maintainer|owner|operator) (review|judgement|judgment|input|sign-?off|approval|decision) (is )?(needed|required|necessary)|requires? (a )?(human|maintainer|owner|operator)|(needs?|requires?) (an? )?(human|maintainer|owner|operator) to (decide|confirm|review|weigh in)|(a |the )?(human|maintainer|owner|operator|team) should (decide|confirm|weigh in)|defer (this )?to (a |the )?(human|maintainer|owner|operator|team)|do not (auto-?)?fix|don'?t (auto-?)?fix|leave (this|it) for (a |the )?(human|maintainer|owner|operator))\b/i;
+
+/** True iff the root's PROSE asks for a human handoff. Fenced/indented/quoted examples, HTML comments
+ * and inline code spans are examples (e.g. a suggested `Do not auto-fix` message), never a request. */
+export function requestsHandoff(root: string): boolean {
+  return markdownProseLines(root)
+    .map((l) => l.replace(/<!--[\s\S]*?-->/g, "").replace(/`[^`]*`/g, ""))
+    .some((l) => HANDOFF_PATTERN.test(l));
+}
 
 export { isDisputeReply };
 
@@ -98,7 +106,7 @@ export function classifyThread(thread: ReviewThread): ThreadRoute {
   if (DESIGN_CHOICE_PATTERN.test(thread.bodies[0] ?? "")) {
     return { route: "escalate", reason: "design choice" };
   }
-  if (HANDOFF_PATTERN.test(thread.bodies[0] ?? "")) {
+  if (requestsHandoff(thread.bodies[0] ?? "")) {
     return { route: "escalate", reason: "explicit human handoff requested" };
   }
   return { route: "remediate" };
