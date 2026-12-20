@@ -220,3 +220,29 @@ test("#1359 overlapping refreshes of one repo are serialized: an older snapshot 
   const rows = app.db.source().db.all<{ issue_key: string }>("SELECT issue_key FROM deferred_followups_open");
   assertEquals(rows.length, 0);
 });
+
+test("#1359 the completeUserTask operation rejects incomplete release triage with 400 and leaves the task open", async () => {
+  const { default: completeUserTask } = await import("../operations/completeUserTask.ts");
+  const { noopLog } = await import("../test/log.ts");
+  const app = await boot([issue(10, 1)]);
+  await start(app);
+  await app.settle();
+  const openTask = async () => (await app.engine.searchUserTasks({ state: "CREATED" })).find((t) => t.elementId === RELEASE_APPROVAL_ELEMENT)?.userTaskKey;
+  const userTaskKey = await openTask();
+  assert(userTaskKey, "the release-approval task is open");
+  // biome-ignore lint/suspicious/noExplicitAny: operation harness cast, mirrors operations/*.test.ts
+  const api = { data: app.db, engine: app.engine, log: noopLog() } as any;
+  // biome-ignore lint/suspicious/noExplicitAny: operation harness cast, mirrors operations/*.test.ts
+  const call = async (variables: Record<string, unknown>): Promise<any> => completeUserTask({ req: {}, params: {}, query: {}, body: { userTaskKey, variables } } as any, api);
+
+  for (const bad of [{ releaseDecision: "approve", releaseTriage: "" }, { releaseDecision: "approve", releaseTriage: "#10 waived" }, { releaseTriage: "#10 fixed" }]) {
+    const res = await call(bad);
+    assertEquals(res.status, 400, `rejected: ${JSON.stringify(bad)}`);
+    await app.settle();
+    assertEquals(await openTask(), userTaskKey, "the task is still open after a rejected completion");
+  }
+  const ok = await call({ releaseDecision: "approve", releaseTriage: "#10 fixed" });
+  assertEquals(ok.status, 200);
+  await app.settle();
+  assertEquals(await openTask(), undefined, "valid triage completes the task");
+});
