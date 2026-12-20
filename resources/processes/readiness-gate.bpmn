@@ -51,7 +51,10 @@
           <nano:extend name="probeTimeout" type="string" />
           <nano:extend name="probePollEvery" type="string" />
           <nano:extend name="lastAttempt" type="boolean" optional="true" />
+          <nano:extend name="verifyAtBound" type="boolean" optional="true" />
           <nano:extend name="onTimeout" type="string" optional="true" />
+          <nano:extend name="readinessResolution" type="string" optional="true" />
+          <nano:extend name="upstreamClosedAtAck" type="boolean" optional="true" />
           <nano:reference name="probe" ref="ReadinessProbe" />
         </nano:shape>
         <nano:shape id="ReadinessProbeOut" name="Readiness probe — result">
@@ -62,6 +65,7 @@
           <nano:extend name="closingPr" type="string" optional="true" />
           <nano:extend name="observed" type="string" optional="true" />
           <nano:extend name="waitSkipped" type="boolean" optional="true" />
+          <nano:extend name="upstreamState" type="string" optional="true" />
         </nano:shape>
         <nano:shape id="ReadinessReady" name="readiness-ready message payload">
           <nano:extend name="ready" type="boolean" />

@@ -15,15 +15,16 @@
 // plan-fanout e2es, so the whole flow runs offline.
 // We assert on the cumulative taken sequence flows (the WASM engine folds completed variables away).
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { type TestApp } from "@nanobpm/urban-testkit";
-import { bootPreMigrated } from "#test-boot";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
 import { admitGithubState, installAdmitGithub } from "./support/github-admit.ts";
 import { deterministicProbeSeam } from "./support/probe-exec.ts";
+import { advancePastTimer } from "./support/time.ts";
+import { __setProbeExecForTest } from "../workers/readiness-probe/worker.ts";
 
 const APP_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -75,7 +76,7 @@ function planVars(overrides: Record<string, unknown>): Record<string, unknown> {
 }
 
 async function boot(): Promise<{ app: TestApp; dbDir: string }> {
-  const dbDir = mkdtempSync(join(tmpdir(), "nwf-preflight-"));
+  const dbDir = testTmpDir("nwf-preflight-");
   const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dbDir, "app.db")}` } });
   return { app, dbDir };
 }
@@ -177,4 +178,134 @@ describe("plan-fanout inter-epic capability preflight (plan-fanout.bpmn, issue #
       rmSync(dbDir, { recursive: true, force: true });
     }
   });
+
+  // Issue #1303: a stalled `onTimeout: "escalate"` capability probe raises ONE human escalation;
+  // acknowledging re-parks QUIETLY for at least P1D (the window the shared readiness-escalation
+  // decision text promises), and abandoning ends the plan without ever reaching the fan-out head.
+  async function stalledPlan(
+    app: TestApp,
+    n: number,
+    probe: Record<string, unknown> = { kind: "command", target: "producer-ready", onTimeout: "escalate" },
+    probeTimeout = "PT1M",
+  ): Promise<string> {
+    const { processInstanceKey } = await app.engine.createInstance({
+      processDefinitionId: "plan-fanout",
+      variables: planVars({
+        planKey: `owner/repo#${n}`,
+        issue: `owner/repo#${n}`,
+        readinessProbes: [probe],
+        probeTimeout,
+        probePollEvery: "PT15S",
+        gateKey: `preflight:owner/repo#${n}`,
+      }),
+    });
+    await app.settle();
+    for (let i = 0; i < 20; i++) await app.advanceTime(16_000);
+    await app.settle();
+    return String(processInstanceKey);
+  }
+
+  function withStalledProbe(): () => void {
+    const previous = __setProbeExecForTest({
+      run: () => Promise.resolve({ code: 1, stdout: "", stderr: "" }),
+      httpGet: () => Promise.reject(new Error("plan-fanout-preflight e2e: unexpected HTTP probe")),
+    });
+    return () => {
+      __setProbeExecForTest(previous);
+    };
+  }
+
+  test("ESCALATE + ACK (issue #1303): a stalled escalate probe opens one escalation; acknowledging re-parks quietly for P1D without dispatch", async () => {
+    const restore = withStalledProbe();
+    const { app, dbDir } = await boot();
+    try {
+      const pik = await stalledPlan(app, 3);
+      const escalations = async () =>
+        (await app.engine.searchUserTasks({ processInstanceKey: pik })).filter(
+          (t) => t.elementId === "readiness-escalation-pf",
+        );
+      let flows = takenFlows(app);
+      assert.ok(flows.includes("pf_gw->readiness-escalation-pf"), `a stalled probe escalates (flows: ${flows.join(", ")})`);
+      const open = await escalations();
+      assert.equal(open.length, 1, "exactly one escalation is open");
+      // searchUserTasks also lists completed tasks, so count escalations ever raised.
+      assert.ok(!flows.includes("readiness-preflight->gw-lock-join"), "an escalated, unmet gate never reaches the fan-out head");
+
+      await app.engine.completeUserTask(open[0].userTaskKey, { resolution: "acknowledge" });
+      await app.settle();
+      for (let i = 0; i < 40; i++) await app.advanceTime(16_000);
+      await app.settle();
+      flows = takenFlows(app);
+      assert.ok(flows.includes("pf_gw_res->preflight-probe-loop"), "acknowledging re-parks the probe loop");
+      assert.equal((await escalations()).length, 1, "an acknowledged gate must not re-escalate after one probeTimeout");
+      assert.ok(!flows.includes("readiness-preflight->gw-lock-join"), "acknowledging never dispatches an unmet gate");
+
+      // Past the P1D acknowledged window the still-stalled probe escalates again.
+      await advancePastTimer(app, 24 * 60 * 60_000);
+      await app.settle();
+      assert.equal((await escalations()).length, 2, "the gate re-escalates once the acknowledged P1D window elapses");
+    } finally {
+      await app.stop();
+      restore();
+      rmSync(dbDir, { recursive: true, force: true });
+    }
+  });
+
+  test("ABANDON (issue #1303): abandoning a stalled escalation records the readiness outcome and ends without dispatch", async () => {
+    const restore = withStalledProbe();
+    const { app, dbDir } = await boot();
+    try {
+      const pik = await stalledPlan(app, 4);
+      const open = (await app.engine.searchUserTasks({ processInstanceKey: pik })).filter((t) => t.elementId === "readiness-escalation-pf");
+      assert.equal(open.length, 1, "the stalled probe escalated");
+      await app.engine.completeUserTask(open[0].userTaskKey, { resolution: "abandon" });
+      await app.settle();
+      const flows = takenFlows(app);
+      assert.ok(flows.includes("pf_gw_res->pf_abandoned"), `abandon takes the abandon arm (flows: ${flows.join(", ")})`);
+      assert.ok(flows.includes("be_readiness_abandoned->record-plan-readiness-abandoned"), "the abandon is caught and persisted");
+      assert.ok(flows.includes("record-plan-readiness-abandoned->EndReadinessAbandoned"), "and the plan ends");
+      assert.ok(!flows.includes("readiness-preflight->gw-lock-join"), "an abandoned gate never reaches the fan-out head");
+    } finally {
+      await app.stop();
+      restore();
+      rmSync(dbDir, { recursive: true, force: true });
+    }
+  });
+
+  // PR #1739 review: an omitted onTimeout defaults to "escalate" (parseProbe), so the gate must escalate.
+  test("DEFAULT onTimeout (PR #1739): a stalled probe with no onTimeout escalates (the parseProbe default)", async () => {
+    const restore = withStalledProbe();
+    const { app, dbDir } = await boot();
+    try {
+      const pik = await stalledPlan(app, 5, { kind: "command", target: "producer-ready" });
+      const open = (await app.engine.searchUserTasks({ processInstanceKey: pik })).filter((t) => t.elementId === "readiness-escalation-pf");
+      assert.equal(open.length, 1, `the default policy escalates (flows: ${takenFlows(app).join(", ")})`);
+    } finally {
+      await app.stop();
+      restore();
+      rmSync(dbDir, { recursive: true, force: true });
+    }
+  });
+
+  // PR #1739 review: FEEL duration() rejects week components, so a P1W bound must be normalised at
+  // preflight entry or the timeout never arms and a stalled producer is never escalated.
+  for (const [n, timeout, days] of [[6, "P1W", 7], [7, " P1W2DT6H ", 9.25]] as const) {
+    test(`WEEK timeout (PR #1739): probeTimeout '${timeout}' arms and escalates after ${days} days`, async () => {
+      const restore = withStalledProbe();
+      const { app, dbDir } = await boot();
+      try {
+        const pik = await stalledPlan(app, n, { kind: "command", target: "producer-ready", onTimeout: "escalate" }, timeout);
+        const escalations = async () =>
+          (await app.engine.searchUserTasks({ processInstanceKey: pik })).filter((t) => t.elementId === "readiness-escalation-pf");
+        assert.equal((await escalations()).length, 0, "no escalation before the bound elapses");
+        await advancePastTimer(app, days * 24 * 60 * 60_000);
+        await app.settle();
+        assert.equal((await escalations()).length, 1, `the week-based bound fires (flows: ${takenFlows(app).join(", ")})`);
+      } finally {
+        await app.stop();
+        restore();
+        rmSync(dbDir, { recursive: true, force: true });
+      }
+    });
+  }
 });

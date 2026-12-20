@@ -13,7 +13,7 @@ import { join, resolve } from "node:path";
 import { after, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { type TestApp } from "@nanobpm/urban-testkit";
-import { bootPreMigrated } from "#test-boot";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
 import { redactFreeText } from "../app/deliveryGraphCompiler.ts";
 import { deliveryGraphProposals } from "../app/deliveryGraphProposals.ts";
 import { deliveryGraphRuns, LAUNCH_CLAIM_TTL_MS } from "../app/deliveryGraphRun.ts";
@@ -111,7 +111,7 @@ describe("dispatchDeliveryGraph — operator dispatch by staged-proposal digest"
     for (const d of dirs) rmSync(d, { recursive: true, force: true });
   });
   const boot = async (): Promise<TestApp> => {
-    const d = mkdtempSync(join(tmpdir(), "nwf-dispatch-"));
+    const d = testTmpDir("nwf-dispatch-");
     dirs.push(d);
     const app = await bootPreMigrated(APP_ROOT, { env: { ...GITHUB_ENV, NANO_APP_DB_URL: `file:${join(d, "app.db")}` } });
     apps.push(app);

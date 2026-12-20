@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
-import { classifyParent, detectPrerequisite, prerequisiteQuestion, prRefsIn } from "./featurePrerequisite.ts";
+import { classifyParent, detectPrerequisite, serializeAfter, prerequisiteQuestion, prRefsIn } from "./featurePrerequisite.ts";
 
 test("structured waiting + blockedOnPr is the prerequisite", () => {
   assertEquals(detectPrerequisite({ status: "waiting", blockedOnPr: "o/r#7" }), "o/r#7");
@@ -102,4 +102,11 @@ test("review #1392: a differently-cased spelling of the attempt's own PR is stil
     detectPrerequisite({ status: "escalated", question: "Wait for O/R#3 to merge? (https://github.com/o/r/pull/3)" }),
     "O/R#3",
   );
+});
+
+test("serializeAfter repairs dependents of an already-moved task on retry (review #1753)", () => {
+  // b already persisted at wave 1 but its dependent c's update was lost (still wave 1).
+  const waves = new Map([["a", 0], ["b", 1], ["c", 1]]);
+  const deps = [{ task_id: "b", depends_on_task_id: "a" }, { task_id: "c", depends_on_task_id: "b" }];
+  assertEquals([...(serializeAfter(waves, deps, "b", "a") ?? [])], [["c", 2]]);
 });

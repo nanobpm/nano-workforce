@@ -208,6 +208,25 @@ test("issue #1375: a parked feature shows its readiness bound and a wait label",
   assertEquals(released.body.settings.readinessTimeout, "P3D");
 });
 
+test("issue #1386: a parked feature's wait label counts down to the probe loop's due time", async () => {
+  const vars = [
+    {
+      name: "readinessProbes",
+      processInstanceKey: "proc-f",
+      scopeKey: "proc-f",
+      value: JSON.stringify([{ kind: "command", target: issueStateCommand("camunda/c8ctl", 1397), match: { stdoutIncludes: "closed" } }]),
+    },
+    { name: "probeTimeout", processInstanceKey: "proc-f", scopeKey: "proc-f", value: JSON.stringify("P3D") },
+    { name: "probeDueAt", processInstanceKey: "proc-f", scopeKey: "loop-1", value: JSON.stringify(new Date(Date.now() + 2 * 86_400_000 + 23 * 3_600_000 + 30_000).toISOString()) },
+  ];
+  const app = memApp({ feature_runs: [feature()] }, PKS, vars, [
+    { processInstanceKey: "proc-f", elementId: "readiness-preflight", state: "ACTIVE", elementInstanceKey: "e1" },
+    { processInstanceKey: "proc-f", elementId: "preflight-probe-loop", state: "ACTIVE", elementInstanceKey: "loop-1" },
+  ]);
+  const res = (await handler(input("o/r#5"), app)) as Row;
+  assertEquals(res.body.waitLabel, "waiting on camunda/c8ctl#1397 · times out in 2d 23h");
+});
+
 test("issue #1375: the wait label's bound comes from the unmet probes, not a finished longer probe", async () => {
   const slow = { kind: "command", target: issueStateCommand("o/a", 1), match: { stdoutIncludes: "closed" } };
   const fast = { kind: "http", target: "https://host.example/health", poll: { timeoutMs: 60000 } };

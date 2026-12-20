@@ -18,13 +18,12 @@
 // assert on the cumulative taken sequence flows (the WASM engine folds completed variables away).
 import { advancePastTimer } from "./support/time.ts";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { type TestApp } from "@nanobpm/urban-testkit";
-import { bootPreMigrated } from "#test-boot";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
 import { admitGithubState, installAdmitGithub } from "./support/github-admit.ts";
 import { deterministicProbeSeam } from "./support/probe-exec.ts";
 import { __setProbeExecForTest } from "../workers/readiness-probe/worker.ts";
@@ -90,7 +89,7 @@ function featureVars(overrides: Record<string, unknown>): Record<string, unknown
 }
 
 async function boot(): Promise<{ app: TestApp; dbDir: string }> {
-  const dbDir = mkdtempSync(join(tmpdir(), "nwf-feature-preflight-"));
+  const dbDir = testTmpDir("nwf-feature-preflight-");
   const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dbDir, "app.db")}` } });
   return { app, dbDir };
 }
@@ -278,7 +277,7 @@ describe("single-issue feature intake readiness gate (feature.bpmn, issue #295)"
       await app.advanceTime(16_000);
       await app.settle();
       flows = takenFlows(app);
-      assert.ok(flows.includes("pf_gw_res->preflight-probe-loop"), "acknowledging re-parks the probe loop");
+      assert.ok(flows.includes("pf_gw_res->preflight-await"), "acknowledging re-parks the probe loop");
       assert.ok(!flows.includes("readiness-preflight->issue-claim"), "acknowledging never dispatches an unmet gate");
 
       // The dependency lands → green → dispatch.

@@ -305,8 +305,8 @@ resolved/abstained), `claimed` (a live steward run holds it), `too_young` (under
 will abstain), `readiness_auto_ack` (handled by the readiness auto-acknowledge),
 `eligible_not_processed` (eligible but not claimed this tick) or `processed`, plus per-tick totals.
 An overlap no-op tick is recorded with `skippedOverlap: true`. Read them with `listStewardEligibility`
-(`GET __BASE__/auto-resolutions/eligibility?subject=owner/repo%23123` or `?userTaskKey=…`); identifiers
-only, never the question text.
+(`GET __BASE__/auto-resolutions/eligibility?subject=owner%2Frepo%23123` or `?userTaskKey=…`); URL-encode the subject — an unencoded `#` starts
+a URL fragment, so the issue number never reaches the server filter. Identifiers only, never the question text.
 
 **Opting in a live run.** Re-submitting with an explicit `autoResolveEscalations: true` switches it on
 for work already in flight: `nwf converge` adopts it onto a live PR loop, and `start feature` adopts it
@@ -561,7 +561,7 @@ with the same `incident`/`orphaned` overlays as `/status`), `stage` (feature pip
 phase, PR status, delivery phase), effective `settings` (`converge`, `autoMerge`,
 `humanApproval`, `blockedOn`, `readinessTimeout`, `maxRounds`, `autoResolveEscalations`,
 `hasCustomInstructions`; null where the kind doesn't carry it), `waitingOn` plus a one-line
-`waitLabel` (e.g. `waiting on owner/repo#40 · times out after 3d`) while a feature is parked on
+`waitLabel` (e.g. `waiting on owner/repo#40 · times out in 2d 23h` — the time left; it restarts on an acknowledge re-park) while a feature is parked on
 its readiness gate, `processInstanceKey` plus
 `processInstanceKeys` (own + children), `activeWorker`/`leaseUntil`, `prUrl`, `openEscalation`,
 `incident`, `acknowledgedAt`, `updatedAt`, and `children` (feature → its convergence-loop PR;

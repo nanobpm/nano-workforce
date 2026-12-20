@@ -8,7 +8,7 @@ import { runRelease } from "../workers/issue-claim-release/worker.ts";
 import { ESCALATION_TASK_ELEMENTS, HUMAN_COMPLETABLE_ELEMENTS } from "./agentCompletion.ts";
 import { STEWARD_NEVER_RESOLVE_ELEMENTS } from "./escalationSteward.ts";
 import { assigneeWriteLanded, type ClaimIo, type ClaimLedger, type ClaimLedgerState, claimIssue, decideClaim, formatHolders, releaseIssueClaim, shouldRelease } from "./issueClaim.ts";
-import { reconcileIssueClaims } from "./issueClaimStore.ts";
+import { type ClaimBackoff, reconcileIssueClaims } from "./issueClaimStore.ts";
 import type { RunLiveness } from "./repoLockReconciler.ts";
 import { ISSUE_CLAIM_ESCALATION_ELEMENT, issueClaimEscalationQuestion, userTaskKindLabel } from "./userTasks.ts";
 
@@ -136,6 +136,7 @@ function memLedger(): ClaimLedger & { rows: Map<string, ClaimLedgerState>; owner
   const rows = new Map<string, ClaimLedgerState>();
   const owners = new Map<string, string>();
   const prior = new Map<string, string[]>();
+  const logins = new Map<string, string>();
   const k = (run: string, repo: string, n: number) => `${run}|${repo}|${n}`;
   return {
     rows,
@@ -147,10 +148,14 @@ function memLedger(): ClaimLedger & { rows: Map<string, ClaimLedgerState>; owner
     async state(run, repo, n) {
       return rows.get(k(run, repo, n)) ?? null;
     },
-    async mark(run, repo, n, state, instance, priorHolders) {
+    async mark(run, repo, n, state, instance, priorHolders, login) {
       rows.set(k(run, repo, n), state);
       if (instance) owners.set(k(run, repo, n), instance);
       if (priorHolders) prior.set(k(run, repo, n), [...priorHolders]);
+      if (login) logins.set(k(run, repo, n), login);
+    },
+    async claimLogin(run, repo, n) {
+      return logins.get(k(run, repo, n)) ?? null;
     },
     async priorHolders(run, repo, n) {
       return prior.get(k(run, repo, n)) ?? null;
@@ -368,7 +373,7 @@ test("reconcileIssueClaims: a stale snapshot never releases a replacement run's 
     return "open" as const;
   };
   const r = await reconcileIssueClaims({ claims: async () => snapshot, ledger, io, liveness, issueState });
-  assert.deepEqual(r, { released: [], retained: [], pending: [] });
+  assert.deepEqual(r, { released: [], retained: [], pending: [], deferred: 0 });
   assert.deepEqual(io.calls, []);
   assert.equal(ledger.rows.get("f1|o/r|1"), "held");
   assert.equal(ledger.rows.get("f2|o/r|2"), "held");
@@ -390,7 +395,7 @@ test("reconcileIssueClaims: a replacement instance that re-acquired the run key 
     return (n === 1 ? "open" : "closed") as "open" | "closed";
   };
   const r = await reconcileIssueClaims({ claims: async () => snapshot, ledger, io, liveness: async () => "ended" as RunLiveness, issueState });
-  assert.deepEqual(r, { released: [], retained: [], pending: [] });
+  assert.deepEqual(r, { released: [], retained: [], pending: [], deferred: 0 });
   assert.deepEqual(io.calls, []);
   assert.equal(ledger.rows.get("f1|o/r|1"), "held");
   assert.equal(ledger.rows.get("f2|o/r|2"), "held");
@@ -606,4 +611,250 @@ test("claimIssue: an already-owned claim whose assignee read straddles a reseed 
   assert.deepEqual(r, { outcome: "unknown", holders: [], claimedByUs: false });
   assert.deepEqual(io.list, []);
   assert.equal(ledger.rows.get("f1|o/r|1"), "released");
+});
+
+test("claimIssue: a recheck that finds our held assignment gone marks the row released (issue #1687)", async () => {
+  const io = fakeIo([]);
+  const ledger = memLedger();
+  const ref = { ledger, runKey: "f1" };
+  assert.equal((await claimIssue(io, "o/r", 1, { ref })).outcome, "claimed");
+  io.list = ["alice"]; // someone removed our assignment
+  const r = await claimIssue(io, "o/r", 1, { ref, claimedByUs: true });
+  assert.deepEqual(r, { outcome: "held", holders: ["alice"], claimedByUs: false });
+  assert.equal(ledger.rows.get("f1|o/r|1"), "released");
+  // A later manual assignment of our login is never treated as run-owned on release.
+  io.list = ["alice", "nwf"];
+  assert.equal(await releaseIssueClaim(io, "o/r", 1, true, ref), true);
+  assert.deepEqual(io.list, ["alice", "nwf"]);
+});
+
+test("claimIssue: a lost `release_pending` assignment settles as released (issue #1687)", async () => {
+  const io = fakeIo(["alice"]);
+  const ledger = memLedger();
+  const ref = { ledger, runKey: "f1" };
+  await ledger.mark("f1", "o/r", 1, "release_pending", undefined, [], "nwf");
+  const r = await claimIssue(io, "o/r", 1, { ref, claimedByUs: true });
+  assert.deepEqual(r, { outcome: "held", holders: ["alice"], claimedByUs: false });
+  assert.equal(ledger.rows.get("f1|o/r|1"), "released");
+  // A later manual assignment of our login is preserved on release.
+  io.list = ["alice", "nwf"];
+  assert.equal(await releaseIssueClaim(io, "o/r", 1, r.claimedByUs, ref), true);
+  assert.deepEqual(io.list, ["alice", "nwf"]);
+});
+
+test("claimIssue: a take-over replay with our login absent keeps the persisted pre-write holders (issue #1687)", async () => {
+  const io = fakeIo(["alice"]);
+  io.addAssignee = async () => false;
+  let reads = 0;
+  io.assignees = async () => (reads++ === 0 ? [...io.list] : null); // first attempt: ambiguous
+  const ledger = memLedger();
+  const ref = { ledger, runKey: "f1" };
+  assert.equal((await claimIssue(io, "o/r", 1, { ref, takeover: true })).outcome, "unknown");
+  assert.equal(ledger.rows.get("f1|o/r|1"), "claiming");
+  io.list.push("bob"); // a contender arrives after the original attempt
+  io.assignees = async () => [...io.list];
+  io.addAssignee = async (_r, _n, login) => {
+    io.list.push(login);
+    return true;
+  };
+  const r = await claimIssue(io, "o/r", 1, { ref, takeover: true });
+  assert.deepEqual(r, { outcome: "held", holders: ["bob"], claimedByUs: false });
+  assert.deepEqual(io.list, ["alice", "bob"]);
+  assert.deepEqual(await ledger.priorHolders("f1", "o/r", 1), ["alice"]);
+});
+
+test("claim ledger: the claiming login is persisted and only that login is released (issue #1687)", async () => {
+  const ledger = memLedger();
+  const ref = { ledger, runKey: "f1" };
+  const io = fakeIo([]);
+  await claimIssue(io, "o/r", 1, { ref });
+  assert.equal(await ledger.claimLogin("f1", "o/r", 1), "nwf");
+  // Restart under a different login: release never deletes the new viewer's (unowned) assignment.
+  const io2 = fakeIo(["nwf", "nwf2"], "nwf2");
+  assert.equal(await releaseIssueClaim(io2, "o/r", 1, true, ref), true);
+  assert.deepEqual(io2.calls, ["remove:nwf"]);
+  assert.deepEqual(io2.list, ["nwf2"]);
+  // A recheck under the new login refuses to treat the old login's row as its own.
+  await ledger.mark("f2", "o/r", 2, "held", undefined, [], "nwf");
+  const io3 = fakeIo(["nwf", "nwf2"], "nwf2");
+  const r = await claimIssue(io3, "o/r", 2, { ref: { ledger, runKey: "f2" }, claimedByUs: true });
+  assert.equal(r.outcome, "unknown");
+  assert.deepEqual(io3.calls, []);
+  assert.equal(ledger.rows.get("f2|o/r|2"), "held");
+});
+
+test("reconcileIssueClaims: bounds per-pass work, backs off unreadable rows, stops early on an outage (#1696)", async () => {
+  const ledger = memLedger();
+  for (let n = 1; n <= 6; n++) await ledger.mark(`r${n}`, "o/r", n, "held");
+  const claims = async () =>
+    [...ledger.rows].filter(([, s]) => s === "held").map(([key, state]) => {
+      const [run_key, repo, n] = key.split("|");
+      return { run_key, repo, issue_number: Number(n), state };
+    });
+  const liveness = async () => "ended" as RunLiveness;
+  let reads = 0;
+  let t = 0;
+  const now = () => t;
+  const backoff = new Map();
+  const limits = { maxRows: 4, outageAfter: 2, baseBackoffMs: 1000, maxBackoffMs: 4000, budgetMs: 1e9 };
+  // Outage: two consecutive unreadable states stop the pass early; the rest are deferred.
+  const down = async () => {
+    reads++;
+    return null;
+  };
+  const r1 = await reconcileIssueClaims({ claims, ledger, io: fakeIo([]), liveness, issueState: down, limits, backoff, now });
+  assert.equal(reads, 2);
+  assert.equal(r1.deferred, 4);
+  // Backed-off rows are skipped; the row cap bounds the rest.
+  reads = 0;
+  const r2 = await reconcileIssueClaims({ claims, ledger, io: fakeIo([]), liveness, issueState: async () => (reads++, "closed"), limits, backoff, now });
+  assert.equal(reads, 4);
+  assert.equal(r2.retained.length, 4);
+  assert.equal(r2.deferred, 2);
+  // After the backoff elapses the failed rows are retried.
+  t = 1000;
+  const r3 = await reconcileIssueClaims({ claims, ledger, io: fakeIo([]), liveness, issueState: async () => "closed", limits, backoff, now });
+  assert.equal(r3.retained.length, 2);
+  assert.equal(backoff.size, 0);
+});
+
+test("reconcileIssueClaims: rotates the scan so a budget-consuming prefix cannot starve later rows (#1696)", async () => {
+  const ledger = memLedger();
+  for (let n = 1; n <= 3; n++) await ledger.mark(`r${n}`, "o/r", n, "held");
+  const claims = async () =>
+    [...ledger.rows].filter(([, s]) => s === "held").map(([key, state]) => {
+      const [run_key, repo, n] = key.split("|");
+      return { run_key, repo, issue_number: Number(n), state };
+    });
+  const seen: number[] = [];
+  const cursor = { nextKey: null };
+  const limits = { maxRows: 1, outageAfter: 99, baseBackoffMs: 0, maxBackoffMs: 0, budgetMs: 1e9 };
+  // Unreadable state (no backoff delay) keeps every row "held", so without rotation row 1 would win every pass.
+  const issueState = async (_r: string, n: number) => {
+    seen.push(n);
+    return null;
+  };
+  for (let i = 0; i < 3; i++) await reconcileIssueClaims({ claims, ledger, io: fakeIo([]), liveness: async () => "ended" as RunLiveness, issueState, limits, cursor, backoff: new Map(), now: () => 0 });
+  assert.deepEqual(seen, [1, 2, 3]);
+});
+
+test("reconcileIssueClaims: prunes backoff entries for claims no longer owned (#1696)", async () => {
+  const ledger = memLedger();
+  const backoff = new Map([["gone|o/r|9", { failures: 3, until: 1e12 }]]);
+  await reconcileIssueClaims({ claims: async () => [], ledger, io: fakeIo([]), liveness: async () => "ended" as RunLiveness, issueState: async () => null, backoff });
+  assert.equal(backoff.size, 0);
+});
+
+test("reconcileIssueClaims: the wall-clock budget stops GitHub calls and the cursor resumes the cut rows (#1696)", async () => {
+  const ledger = memLedger();
+  for (let n = 1; n <= 4; n++) await ledger.mark(`r${n}`, "o/r", n, "held");
+  const claims = async () =>
+    [...ledger.rows].filter(([, s]) => s === "held").map(([key, state]) => {
+      const [run_key, repo, n] = key.split("|");
+      return { run_key, repo, issue_number: Number(n), state };
+    });
+  let t = 0;
+  const seen: number[] = [];
+  const cursor = { nextKey: null };
+  const limits = { maxRows: 99, outageAfter: 99, baseBackoffMs: 0, maxBackoffMs: 0, budgetMs: 100 };
+  // Each GitHub read costs 60ms of fake wall clock, so the 100ms budget is exhausted after two reads.
+  const issueState = async (_r: string, n: number) => {
+    seen.push(n);
+    t += 60;
+    return null;
+  };
+  const pass = () => reconcileIssueClaims({ claims, ledger, io: fakeIo([]), liveness: async () => "ended" as RunLiveness, issueState, limits, cursor, backoff: new Map(), now: () => t });
+  const r1 = await pass();
+  assert.deepEqual(seen, [1, 2]);
+  assert.equal(r1.deferred, 2);
+  const r2 = await pass();
+  assert.deepEqual(seen, [1, 2, 3, 4]);
+  assert.equal(r2.deferred, 2);
+});
+
+function heldClaims(ledger: ReturnType<typeof memLedger>) {
+  return async () =>
+    [...ledger.rows].filter(([, s]) => s === "held" || s === "release_pending").map(([key, state]) => {
+      const [run_key, repo, n] = key.split("|");
+      return { run_key, repo, issue_number: Number(n), state };
+    });
+}
+
+test("reconcileIssueClaims: backoff doubles per failure, caps at maxBackoffMs, and resets on success (#1696)", async () => {
+  const ledger = memLedger();
+  await ledger.mark("r1", "o/r", 1, "held");
+  const key = "r1|o/r|1";
+  let t = 0;
+  const backoff: ClaimBackoff = new Map();
+  const limits = { baseBackoffMs: 1000, maxBackoffMs: 4000, outageAfter: 99, maxRows: 99, budgetMs: 1e9 };
+  let state: "open" | "closed" | null = null;
+  const pass = () =>
+    reconcileIssueClaims({ claims: heldClaims(ledger), ledger, io: fakeIo([]), liveness: async () => "ended" as RunLiveness, issueState: async () => state, limits, backoff, now: () => t });
+  const delays: number[] = [];
+  for (let i = 0; i < 4; i++) {
+    t = backoff.get(key)?.until ?? t;
+    await pass();
+    const e = backoff.get(key);
+    assert.ok(e);
+    assert.equal(e.failures, i + 1);
+    delays.push(e.until - t);
+  }
+  assert.deepEqual(delays, [1000, 2000, 4000, 4000]);
+  // Deferred before the backoff elapses: no read happens and the entry is unchanged.
+  const before = backoff.get(key);
+  t += 1;
+  const r = await pass();
+  assert.equal(r.deferred, 1);
+  assert.deepEqual(backoff.get(key), before);
+  // A successful read (closed issue -> retained) deletes the entry.
+  t = before?.until ?? t;
+  state = "closed";
+  await pass();
+  assert.equal(backoff.has(key), false);
+  // A later failure on the same key starts again at baseBackoffMs.
+  await ledger.mark("r1", "o/r", 1, "held");
+  state = null;
+  await pass();
+  assert.deepEqual(backoff.get(key), { failures: 1, until: t + 1000 });
+});
+
+test("reconcileIssueClaims: an unconfirmed release is pending, backs off, is deferred, and resets on success (#1696)", async () => {
+  const ledger = memLedger();
+  await ledger.mark("r1", "o/r", 1, "release_pending", undefined, [], "nwf");
+  const key = "r1|o/r|1";
+  let t = 0;
+  const backoff: ClaimBackoff = new Map();
+  const limits = { baseBackoffMs: 1000, maxBackoffMs: 4000, outageAfter: 99, maxRows: 99, budgetMs: 1e9 };
+  const io = fakeIo(["nwf"]);
+  let removeOk = false;
+  io.removeAssignee = async () => removeOk;
+  const pass = () =>
+    reconcileIssueClaims({ claims: heldClaims(ledger), ledger, io, liveness: async () => "ended" as RunLiveness, issueState: async () => "open", limits, backoff, now: () => t });
+  const r1 = await pass();
+  assert.deepEqual(r1.pending, [{ repo: "o/r", issueNumber: 1, runKey: "r1" }]);
+  assert.deepEqual(backoff.get(key), { failures: 1, until: 1000 });
+  t = 999;
+  const r2 = await pass();
+  assert.equal(r2.deferred, 1);
+  assert.equal(r2.pending.length, 0);
+  assert.deepEqual(backoff.get(key), { failures: 1, until: 1000 });
+  t = 1000;
+  await pass();
+  assert.deepEqual(backoff.get(key), { failures: 2, until: 3000 });
+  // A confirmed release deletes the entry.
+  t = 3000;
+  removeOk = true;
+  io.removeAssignee = async (_r, _n, login) => {
+    io.list = io.list.filter((a) => a !== login);
+    return true;
+  };
+  const r4 = await pass();
+  assert.equal(r4.released.length, 1);
+  assert.equal(backoff.has(key), false);
+  // The next failure on a fresh claim for the same key starts again at baseBackoffMs.
+  await ledger.mark("r1", "o/r", 1, "release_pending", undefined, [], "nwf");
+  io.list = ["nwf"];
+  io.removeAssignee = async () => false;
+  await pass();
+  assert.deepEqual(backoff.get(key), { failures: 1, until: 4000 });
 });

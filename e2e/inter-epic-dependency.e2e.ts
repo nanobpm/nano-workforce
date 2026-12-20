@@ -16,13 +16,12 @@
 // We assert on the cumulative taken sequence flows (the WASM engine folds completed variables away),
 // exactly like the sibling plan-fanout e2es.
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { type TestApp } from "@nanobpm/urban-testkit";
-import { bootPreMigrated } from "#test-boot";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
 import { admitGithubState, installAdmitGithub } from "./support/github-admit.ts";
 import { deterministicProbeSeam } from "./support/probe-exec.ts";
 import { __setProbeExecForTest } from "../workers/readiness-probe/worker.ts";
@@ -79,13 +78,15 @@ function planVars(overrides: Record<string, unknown>): Record<string, unknown> {
 // A never-green probe: `false` is never ready. The worker's local poll budget is the seeded
 // `probeTimeout` (in real time), so a SHORT `probeTimeout` (PT2S below) makes the worker exhaust its
 // budget quickly and settle NOT-ready — the gateway's default `pf_repark` arm then re-enters the probe
-// loop, keeping the gate parked (issue #1147) until the probe goes green.
+// loop, keeping the gate parked (issue #1147) until the probe goes green. An omitted `onTimeout`
+// defaults to "escalate" (parseProbe / PR #1739), so these park-without-escalating scenarios pin a
+// non-escalating policy explicitly.
 function redProbe(): Record<string, unknown> {
-  return { kind: "command", target: "false", poll: { everyMs: 5, backoff: "fixed" } };
+  return { kind: "command", target: "false", onTimeout: "fail", poll: { everyMs: 5, backoff: "fixed" } };
 }
 
 async function boot(): Promise<{ app: TestApp; dbDir: string }> {
-  const dbDir = mkdtempSync(join(tmpdir(), "nwf-s5-interepic-"));
+  const dbDir = testTmpDir("nwf-s5-interepic-");
   const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dbDir, "app.db")}` } });
   return { app, dbDir };
 }
@@ -173,7 +174,7 @@ describe("inter-epic capability gate — adversarial (plan-fanout.bpmn, issue #2
       const { processInstanceKey } = await app.engine.createInstance({
         processDefinitionId: "plan-fanout",
         variables: planVars({
-          readinessProbes: [{ kind: "command", target: "producer-published", poll: { everyMs: 5, backoff: "fixed" } }],
+          readinessProbes: [{ kind: "command", target: "producer-published", onTimeout: "fail", poll: { everyMs: 5, backoff: "fixed" } }],
           probeTimeout: "PT2S",
           probePollEvery: "PT1S",
           gateKey: "preflight:owner/repo#2",

@@ -26,13 +26,12 @@
 // import-time `AGENT_SLA_TIMEOUT` const, so the suite is isolated from ambient config (see module).
 import { PAST_AGENT_SLA_MS, PINNED_AGENT_SLA_MS, PINNED_FEATURE_AGENT_SLA_MS, UNDER_AGENT_SLA_MS } from "./support/pin-agent-sla.ts";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { TestApp } from "@nanobpm/urban-testkit";
-import { bootPreMigrated } from "#test-boot";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
 import { recordAgentJobObservation } from "../app/agentActivationLedger.ts";
 import { AGENT_SLA_TIMEOUT } from "../app/agentSla.ts";
 import { featureEscalations } from "../app/feature.ts";
@@ -145,7 +144,7 @@ describe("agent-task SLA boundary — runtime escalation (#849)", () => {
     body: (ctx: { app: TestApp; processKey: string }) => Promise<void>,
     start: (app: TestApp) => Promise<string>,
   ): Promise<void> {
-    const dbDir = mkdtempSync(join(tmpdir(), "nwf-849sla-"));
+    const dbDir = testTmpDir("nwf-849sla-");
     const app = await bootPreMigrated(APP_ROOT, {
       env: { NANO_APP_DB_URL: `file:${join(dbDir, "app.db")}` },
     });
@@ -356,7 +355,7 @@ describe("agent-task SLA boundary — rerouted recorder→escalation arms (#849 
   });
 
   async function bootApp(): Promise<{ app: TestApp; dbDir: string }> {
-    const dbDir = mkdtempSync(join(tmpdir(), "nwf-849sla2-"));
+    const dbDir = testTmpDir("nwf-849sla2-");
     const app = await bootPreMigrated(APP_ROOT, {
       env: { NANO_APP_DB_URL: `file:${join(dbDir, "app.db")}` },
     });

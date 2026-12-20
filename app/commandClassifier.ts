@@ -75,6 +75,32 @@ function result(
 
 const UNKNOWN = (reason: ClassifyReason): CommandClassification => result("unknown", "unknown", "unknown", reason);
 
+/** A word inside `[[ … ]]`; `q` marks a quoted/escaped word (never an operator). */
+interface CondWord {
+  w: string;
+  q: boolean;
+}
+const COND_UNARY = new Set(["-a", "-b", "-c", "-d", "-e", "-f", "-g", "-h", "-k", "-p", "-r", "-s", "-t", "-u", "-w", "-x", "-G", "-L", "-N", "-O", "-S", "-o", "-v", "-R", "-z", "-n"]);
+const COND_BINARY = new Set(["==", "=", "!=", "=~", "<", ">", "-eq", "-ne", "-lt", "-le", "-gt", "-ge", "-ef", "-nt", "-ot"]);
+/**
+ * One `[[ … ]]` term (issue #1735): optional unquoted `!` negations, then exactly one of
+ * `operand`, `unary-op operand` or `operand binary-op operand`. Anything else (a unary test with
+ * no operand, extra words that spell a command) is a Bash syntax error → malformed.
+ */
+function validCondTerm(words: CondWord[]): boolean {
+  let i = 0;
+  while (i < words.length && !words[i].q && words[i].w === "!") i++;
+  const t = words.slice(i);
+  const op = (x: CondWord, set: ReadonlySet<string>): boolean => !x.q && set.has(x.w);
+  // An unquoted `<`/`>` is always a comparison operator, never an operand (`[[ a == > ]]`).
+  const operand = (x: CondWord): boolean => x.q || (x.w !== "<" && x.w !== ">");
+  if (t.length === 1) return operand(t[0]) && !op(t[0], COND_UNARY); // `[[ -d ]]`: no operand
+  if (t.length === 2) return op(t[0], COND_UNARY) && operand(t[1]);
+  // `[[ -d == x ]]`: Bash parses a leading unquoted unary operator as the operator, not an operand.
+  if (t.length === 3) return operand(t[0]) && !op(t[0], COND_UNARY) && op(t[1], COND_BINARY) && operand(t[2]);
+  return false;
+}
+
 /**
  * Split a command line into simple commands (tokens arrays), honouring single/double quotes and
  * backslash escapes. Returns null when malformed (unterminated quote, subshell/substitution) or
@@ -98,6 +124,8 @@ function tokenize(input: string): string[][] | "malformed" | "too-many" {
   // The current word contained a quote or escape: `"]]"` / `\[[` are literal operands, never the
   // conditional's delimiters.
   let tokQuoted = false;
+  // Words of the current `[[ … ]]` term (between `[[`/`&&`/`||` and the next `&&`/`||`/`]]`).
+  let condTerm: CondWord[] = [];
   const endTok = (): boolean | "malformed-cond" => {
     if (inTok) {
       needCmd = false;
@@ -111,10 +139,14 @@ function tokenize(input: string): string[][] | "malformed" | "too-many" {
       if (!inCond && cur.length === 0 && tok === "[[" && !tokQuoted) {
         inCond = true;
         condNeedOperand = true;
+        condTerm = [];
       } else if (inCond && tok === "]]" && !tokQuoted) {
-        if (condNeedOperand) return "malformed-cond";
+        if (condNeedOperand || !validCondTerm(condTerm)) return "malformed-cond";
         inCond = false;
-      } else if (inCond) condNeedOperand = false;
+      } else if (inCond) {
+        condNeedOperand = false;
+        condTerm.push({ w: tok, q: tokQuoted });
+      }
       cur.push(tok);
       tok = "";
       inTok = false;
@@ -181,6 +213,20 @@ function tokenize(input: string): string[][] | "malformed" | "too-many" {
       // Heredoc: its body is data, not commands — unsupported by this line-based classifier.
       return "malformed";
     }
+    if (inCond && (c === "<" || c === ">")) {
+      // Inside `[[ … ]]`, `<`/`>` are string-comparison operators, not redirections: keep them as
+      // words of the term so the grammar check sees them (`[[ a < b == c ]]` is malformed).
+      // Flush first: the pending word may be the closing `]]` (`[[ -d x ]]> f`), after which this
+      // character is a real redirection again, so recheck `inCond` before treating it as a word.
+      { const e = endTok(); if (e !== true) return e === false ? "too-many" : "malformed"; }
+      if (inCond) {
+        if (input[i + 1] === "<" || input[i + 1] === ">" || input[i + 1] === "&" || input[i + 1] === "|") return "malformed";
+        if (condNeedOperand) return "malformed";
+        condTerm.push({ w: c, q: false });
+        cur.push(c);
+        continue;
+      }
+    }
     if (c === ">" || c === "<" || (c === "&" && input[i + 1] === ">")) {
       // Unquoted redirection: drop the operator, any fd-number prefix and its operand so neither
       // reaches argv (`cargo test>out.log`, `2> err.log`, `&> all.log`, `2>&1`).
@@ -208,7 +254,9 @@ function tokenize(input: string): string[][] | "malformed" | "too-many" {
         const op = input[i + 1] === c ? c + c : "";
         if (op !== "&&" && op !== "||") return "malformed";
         if (condNeedOperand) return "malformed"; // `[[ && …`, `a && || b`: operand missing
+        if (!validCondTerm(condTerm)) return "malformed";
         condNeedOperand = true;
+        condTerm = [];
         cur.push(op);
         i++;
         continue;

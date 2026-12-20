@@ -11,7 +11,7 @@ import { join, resolve } from "node:path";
 import { after, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { type TestApp } from "@nanobpm/urban-testkit";
-import { bootPreMigrated } from "#test-boot";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
 import { deliveryGraphRuns } from "../app/deliveryGraphRun.ts";
 import { setPreviewLayoutOptionsForTest } from "./previewProposalBpmn.ts";
 
@@ -35,7 +35,7 @@ describe("previewProposalBpmn — read-only DI preview of a staged proposal", ()
     for (const d of dirs) rmSync(d, { recursive: true, force: true });
   });
   const boot = async (): Promise<TestApp> => {
-    const d = mkdtempSync(join(tmpdir(), "nwf-preview-bpmn-"));
+    const d = testTmpDir("nwf-preview-bpmn-");
     dirs.push(d);
     const app = await bootPreMigrated(APP_ROOT, { env: { ...GITHUB_ENV, NANO_APP_DB_URL: `file:${join(d, "app.db")}` } });
     apps.push(app);

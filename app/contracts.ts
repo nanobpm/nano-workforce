@@ -921,6 +921,22 @@ export const TYPE_CONTRACTS = {
       "The per-repo policy for bringing a PR up to date with its base (issue #1537, #1626): `merge` (merge the base in, normal push, never a force-push) | `rebase` (rebase in place, force-push with lease). Resolved ONLY by `resolveConflictStrategy` / `resolveKnownConflictStrategy` (precedence NANO_CONFLICT_STRATEGY setting > DEFAULT_CONFLICT_STRATEGIES seed > base requires linear history > `merge`). On an unknown or failed detection `resolveConflictStrategy` falls back to `merge`, whereas `resolveKnownConflictStrategy` fails closed and returns `null` (so `behindBaseRemedy.ts` skips update-branch rather than risk a forbidden merge commit), seeded per run as the `conflictStrategy` + `conflictStrategyBrief` process variables (`conflictStrategyVars`, service.ts) and rendered for agents by the ONE `renderConflictStrategyBrief` — which, for fork PRs, fetches the base through the base-repository `nano-base` remote and passes `--repo` to `gh`. Agents never choose the strategy and a job result cannot override it. Do not add a second resolver, a parallel brief, or a synonym vocabulary.",
     module: "app/conflictStrategy.ts",
   },
+  NormalizedIssueIntent: {
+    category: "type",
+    name: "NormalizedIssueIntent",
+    owner: "app/issueIntent.ts",
+    semantics:
+      "The ONE dependency-aware delivery intent shape (issue #1578, epic #1576): input `{ name, repository, baseBranch, issues: (number | { issue, id?, after? })[] }`, normalized by `parseIssueIntent` into `{ name, repository, baseBranch, issues: NormalizedIntentIssue[] }` where each entry carries its canonical `issue` number, `owner/repo#N` `ref`, optional `alias`, original input `path`, and resolved ascending de-duplicated `after` predecessor issue numbers (ALL must have merged). A number reference addresses an issue number, a string reference an alias; array order implies no dependency. Pure parse, no graph, no I/O. Every consumer (lowering, CLI, API) must import this shape and `parseIssueIntent` from app/issueIntent.ts; do not define a competing intent shape or a second parser.",
+    module: "app/issueIntent.ts",
+  },
+  IssueIntentErrorCode: {
+    category: "type",
+    name: "IssueIntentErrorCode",
+    owner: "app/issueIntent.ts",
+    semantics:
+      "The stable diagnostic-code vocabulary for an invalid issue-dependency intent (issue #1578, epic #1576), carried in `IssueIntentError { code, path, issue?, message }` by `IssueIntentResult` when `ok` is false. Codes: not_object | unknown_field | invalid_name | invalid_repository | invalid_base_branch | empty_issues | too_many_issues | invalid_entry | invalid_issue_number | invalid_alias | duplicate_issue | duplicate_alias | invalid_after | too_many_predecessors | invalid_ref | ambiguous_ref | unknown_ref | duplicate_predecessor | self_dependency | cycle. `path` is a JSON-path-like input location (e.g. `issues[3].after[1]`). Consumers branch on `code`, never on message text; extend this union rather than adding a synonym vocabulary.",
+    module: "app/issueIntent.ts",
+  },
   ToolResourceParse: {
     category: "type",
     name: "ToolResourceParse",

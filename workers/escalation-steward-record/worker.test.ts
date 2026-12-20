@@ -12,7 +12,7 @@ import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
-import { bootPreMigrated } from "#test-boot";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
 import { revertAgentCompletion, taskCompletions } from "../../app/agentCompletion.ts";
 import { assessmentTrigger } from "../../app/reviewStage.ts";
 import { recordAgentJobObservation } from "../../app/agentActivationLedger.ts";
@@ -53,7 +53,7 @@ async function run(
   closed: readonly string[] = [],
   opts: { openFails?: boolean; expectError?: RegExp; canceled?: readonly string[]; lagging?: readonly string[]; completeFails?: boolean } = {},
 ): Promise<void> {
-  const dir = mkdtempSync(join(tmpdir(), "nwf-steward-rec-"));
+  const dir = testTmpDir("nwf-steward-rec-");
   const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
   const completed: { userTaskKey: string; variables: Record<string, unknown> }[] = [];
   try {
@@ -715,7 +715,7 @@ test("record worker: a service-job RETRY after the engine completion landed reco
   // the submitted variables and falsely auditing an applied automatic decision as a human hand-off
   // (issue #889 review). The retry must detect the prior agent-attributed completion and finalise the
   // ORIGINAL decision idempotently.
-  const dir = mkdtempSync(join(tmpdir(), "nwf-steward-rec-retry-"));
+  const dir = testTmpDir("nwf-steward-rec-retry-");
   const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
   try {
     // Claim UT-1 for THIS steward run.

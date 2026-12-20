@@ -23,13 +23,12 @@
 // Run with `npm run e2e` (a dedicated node:test invocation, kept out of the fast unit `npm test`).
 
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { assertThatResponse, type TestApp } from "@nanobpm/urban-testkit";
-import { bootPreMigrated } from "#test-boot";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
 
 // The app root is this repo's root (one level up from `e2e/`) — where nano.app.json + the
 // resources/processes + resources/forms it deploys live.
@@ -37,7 +36,7 @@ const APP_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
 // Provision the app's SQLite in a throwaway temp dir so the test never touches (or leaks into) the
 // repo's real ./app.db, and every run starts from a freshly-migrated, empty schema.
-const DB_DIR = mkdtempSync(join(tmpdir(), "nwf-u0-"));
+const DB_DIR = testTmpDir("nwf-u0-");
 
 // Force the app fully offline (github.ts reads process.env directly, not the harness env overlay):
 // `token` mode with no GITHUB_TOKEN means every best-effort GitHub read short-circuits to null.

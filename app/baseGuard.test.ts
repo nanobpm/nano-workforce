@@ -1,7 +1,25 @@
 // Unit tests for the dead-end-base guard decision (#60).
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
-import { type BaseTarget, classifyBaseGuard, isDeadEndBase } from "./baseGuard.ts";
+import {
+  advanceDeadEnd,
+  type BaseTarget,
+  classifyBaseGuard,
+  DEAD_END_INTENT,
+  DEAD_END_REPLAY,
+  DEAD_END_REPLAY_MAX,
+  DEAD_END_RESOLVED,
+  deadEndQuestion,
+  encodeDeadEndIntent,
+  encodeDeadEndReplay,
+  resolvedRearmForJob,
+  shq,
+  isDeadEndBase,
+  landedElsewhereQuestion,
+  oldBaseIsAncestor,
+  encodeDeadEndResolved,
+  pendingDeadEnd,
+} from "./baseGuard.ts";
 
 const t = (base: string, defaultBranch: string, landed: BaseTarget["landed"]): BaseTarget => ({
   base,
@@ -41,4 +59,178 @@ test("unknown-safe: blank base or blank default is never a dead-end", () => {
 test("classifyBaseGuard: a confirmed dead end is decision-required, else none", () => {
   assertEquals(classifyBaseGuard({ deadEnd: true }), "decision-required");
   assertEquals(classifyBaseGuard({ deadEnd: false }), "none");
+});
+
+// Issue #899: a dead end is fixed one idempotent step at a time, re-derived from GitHub.
+
+const CUT = "c".repeat(40);
+const ARGS = { repo: "o/r", prNumber: 1, oldBase: "feat/x", cutoff: CUT as string | null, defaultBranch: "main", prBase: "feat/x", head: "h1", dispatches: 0 };
+/** `def` = compare(main...feat/x) verdict; `head` = compare(<cutoff>...h1) verdict. */
+const deps = (def: string | null, head: string | null = "ahead", retarget: () => Promise<"updated" | null> = async () => "updated") => {
+  const calls: string[] = [];
+  return {
+    calls,
+    retarget: async () => {
+      calls.push("retarget");
+      return retarget();
+    },
+    compare: async (_r: string, base: string) => {
+      calls.push(`compare:${base}`);
+      const s = base === "main" ? def : head;
+      return s === null ? null : { status: s };
+    },
+  };
+};
+
+test("#899: a base landed via merge commit (ancestor of default) is retargeted and re-armed without a replay", async () => {
+  assertEquals(await advanceDeadEnd(ARGS, deps("behind")), { kind: "rearm" });
+  assertEquals(oldBaseIsAncestor({ status: "identical" }), true);
+});
+
+test("#899: a squash-merged base (diverged) or an unknown verdict replays via the base repo's nano-base remote", async () => {
+  for (const s of ["diverged", "ahead", null]) {
+    const r = await advanceDeadEnd(ARGS, deps(s));
+    assertEquals(r.kind, "replay");
+    const brief = r.kind === "replay" ? r.brief : "";
+    assertEquals(brief.includes(`git rebase --onto 'refs/remotes/nano-base/main' '${CUT}'`), true);
+    assertEquals(brief.includes("git fetch nano-base 'refs/heads/main:refs/remotes/nano-base/main'"), true);
+    assertEquals(/https:\/\/github\.com\/o\/r\.git/.test(brief), true);
+    assertEquals(/origin\/(main|feat)/.test(brief), false);
+  }
+});
+
+test("#899: a resumed fix (PR already on the default branch) still replays until the head drops the old base", async () => {
+  const d = deps("diverged", "ahead");
+  assertEquals((await advanceDeadEnd({ ...ARGS, prBase: "main" }, d)).kind, "replay");
+  assertEquals(d.calls.includes("retarget"), false); // no second retarget
+  assertEquals(d.calls.includes(`compare:${CUT}`), true); // replay is verified against the pinned cutoff, not the old base's tip
+  assertEquals(d.calls.includes("compare:feat/x"), false);
+  assertEquals((await advanceDeadEnd({ ...ARGS, prBase: "main", head: null }, deps("diverged", "diverged"))).kind, "replay"); // unknown head fails closed
+  assertEquals(await advanceDeadEnd({ ...ARGS, prBase: "main" }, deps("diverged", "diverged")), { kind: "done" });
+});
+
+test("#899: an unconfirmed replay is bounded — it escalates after DEAD_END_REPLAY_MAX dispatches", async () => {
+  const r = await advanceDeadEnd({ ...ARGS, prBase: "main", dispatches: DEAD_END_REPLAY_MAX }, deps("diverged", "ahead"));
+  assertEquals(r.kind === "failed" && /replay attempt/.test(r.question), true);
+});
+
+test("#899: a failed or transport-less retarget yields the dead-end question", async () => {
+  const thrown = await advanceDeadEnd(ARGS, deps("diverged", "ahead", async () => { throw new Error("boom"); }));
+  assertEquals(thrown.kind === "failed" && thrown.question.startsWith("Dead-end base:"), true);
+  const none = await advanceDeadEnd(ARGS, deps("diverged", "ahead", async () => null));
+  assertEquals(none.kind === "failed" && /no GitHub transport/.test(none.question), true);
+});
+
+test("#899: pendingDeadEnd tracks the intent until it is resolved, counting replay dispatches", () => {
+  const row = (id: number, outcome: string, detail = "feat/x") => ({ id, method: "base-guard", outcome, detail });
+  assertEquals(pendingDeadEnd([]), null);
+  const legacy = { oldBase: "feat/x", cutoff: null, dispatchedByCurrentJob: false };
+  assertEquals(pendingDeadEnd([row(1, DEAD_END_INTENT)]), { ...legacy, dispatches: 0 });
+  assertEquals(pendingDeadEnd([row(1, DEAD_END_INTENT), row(2, DEAD_END_REPLAY), row(3, "blocked"), row(4, DEAD_END_REPLAY)]), { ...legacy, dispatches: 2 });
+  assertEquals(pendingDeadEnd([row(1, DEAD_END_INTENT, encodeDeadEndIntent("feat/x", CUT))])?.cutoff, CUT);
+  assertEquals(pendingDeadEnd([row(1, DEAD_END_INTENT, encodeDeadEndIntent("feat/x", "not-a-sha"))])?.cutoff, null);
+  assertEquals(pendingDeadEnd([row(1, DEAD_END_INTENT), row(2, DEAD_END_RESOLVED)]), null);
+  assertEquals(pendingDeadEnd([{ id: 1, method: "queue", outcome: DEAD_END_INTENT, detail: "x" }]), null);
+});
+
+test("#899: a redelivered job's replay handoff is charged once (keyed by job key)", () => {
+  const row = (id: number, outcome: string, detail: string) => ({ id, method: "base-guard", outcome, detail });
+  const rows = [row(1, DEAD_END_INTENT, encodeDeadEndIntent("feat/x", CUT)), row(2, DEAD_END_REPLAY, encodeDeadEndReplay("feat/x", "j1")), row(3, DEAD_END_REPLAY, encodeDeadEndReplay("feat/x", "j1"))];
+  assertEquals(pendingDeadEnd(rows)?.dispatches, 1);
+  assertEquals(pendingDeadEnd(rows, "j1"), { oldBase: "feat/x", cutoff: CUT, dispatches: 0, dispatchedByCurrentJob: true });
+  assertEquals(pendingDeadEnd(rows, "j2")?.dispatches, 1);
+});
+
+test("#899: an unknown replay cutoff fails closed — never inferred from the old base's live tip", async () => {
+  // The old base advanced after the child branched: compare(feat/x...head) would read `diverged`
+  // even though no replay happened. Without a pinned cutoff the step escalates instead of landing.
+  const d = deps("diverged", "diverged");
+  const r = await advanceDeadEnd({ ...ARGS, prBase: "main", cutoff: null }, d);
+  assertEquals(r.kind === "failed" && /replay boundary/.test(r.question), true);
+  assertEquals(d.calls.includes("compare:feat/x"), false);
+});
+
+test("#899: every interpolated ref in the brief and the questions is shell-quoted", async () => {
+  assertEquals(shq("feat/$USER"), "'feat/$USER'");
+  assertEquals(shq("a'b"), "'a'\\''b'");
+  const r = await advanceDeadEnd({ ...ARGS, defaultBranch: "ma$(id)in", prBase: "ma$(id)in" }, deps("diverged"));
+  const brief = r.kind === "replay" ? r.brief : "";
+  const bare = brief.split("$(id)").length - 1;
+  assertEquals(bare > 0, true);
+  assertEquals(brief.replace(/'[^'\s]*\$\(id\)[^'\s]*'/g, "").includes("$(id)"), false); // every occurrence sits inside a quoted token
+  const q = deadEndQuestion("o/r", 1, "feat/$X", "main", "boom", CUT);
+  assertEquals(q.includes(`'${CUT}'`), true);
+  assertEquals(q.includes("--base 'main'"), true);
+});
+
+test("#899: a base merged into a non-default branch is a dead end, but never auto-retargeted", () => {
+  assertEquals(isDeadEndBase(t("feat/b", "main", "landed-elsewhere")), true);
+  assertEquals(/not into 'main'/.test(landedElsewhereQuestion("o/r", 1, "feat/b", "main")), true);
+});
+
+test("#899: ancestry is checked on the pinned cutoff, not the old base's mutable tip", async () => {
+  const seen: string[] = [];
+  const d = {
+    retarget: async () => "updated" as const,
+    compare: async (_r: string, base: string, head: string) => {
+      seen.push(`${base}...${head}`);
+      // The old base's tip advanced after landing via merge commit (diverged), but the cutoff landed.
+      if (base === "main") return { status: head === CUT ? "behind" : "diverged" };
+      return { status: "ahead" };
+    },
+  };
+  assertEquals(await advanceDeadEnd({ ...ARGS, prBase: "main" }, d), { kind: "done" });
+  assertEquals(seen, [`main...${CUT}`]);
+});
+
+test("#899: a resolution is bound to its verified head — a moved head reopens the fix for revalidation", () => {
+  const H1 = "1".repeat(40);
+  const H2 = "2".repeat(40);
+  const row = (id: number, outcome: string, detail: string) => ({ id, method: "base-guard", outcome, detail });
+  const rows = [row(1, DEAD_END_INTENT, encodeDeadEndIntent("feat/x", CUT)), row(2, DEAD_END_REPLAY, JSON.stringify({ jobKey: "j1" })), row(3, DEAD_END_RESOLVED, encodeDeadEndResolved("feat/x", "main", H1))];
+  assertEquals(pendingDeadEnd(rows, "", H1), null);
+  assertEquals(pendingDeadEnd(rows, "", null), null);
+  assertEquals(pendingDeadEnd(rows, "", H2), { oldBase: "feat/x", cutoff: CUT, dispatches: 1, dispatchedByCurrentJob: false });
+  // A newer resolution against the new head closes it again.
+  assertEquals(pendingDeadEnd([...rows, row(4, DEAD_END_RESOLVED, encodeDeadEndResolved("feat/x", "main", H2))], "", H2), null);
+});
+
+test("#899: successive resolutions and post-resolution replays keep the retained intent", () => {
+  const H1 = "1".repeat(40);
+  const H2 = "2".repeat(40);
+  const H3 = "3".repeat(40);
+  const row = (id: number, outcome: string, detail: string) => ({ id, method: "base-guard", outcome, detail });
+  const base = [row(1, DEAD_END_INTENT, encodeDeadEndIntent("feat/x", CUT)), row(2, DEAD_END_REPLAY, encodeDeadEndReplay("feat/x", "j1")), row(3, DEAD_END_RESOLVED, encodeDeadEndResolved("feat/x", "main", H1))];
+  // A second resolution (head H2) must not discard the intent: a later force-push to H3 reopens it.
+  const twice = [...base, row(4, DEAD_END_RESOLVED, encodeDeadEndResolved("feat/x", "main", H2))];
+  assertEquals(pendingDeadEnd(twice, "", H2), null);
+  assertEquals(pendingDeadEnd(twice, "", H3), { oldBase: "feat/x", cutoff: CUT, dispatches: 1, dispatchedByCurrentJob: false });
+  // A replay dispatched after the head moved still counts toward the limit and is recognised on redelivery.
+  const replayed = [...base, row(4, DEAD_END_REPLAY, encodeDeadEndReplay("feat/x", "j2"))];
+  assertEquals(pendingDeadEnd(replayed, "", H2), { oldBase: "feat/x", cutoff: CUT, dispatches: 2, dispatchedByCurrentJob: false });
+  assertEquals(pendingDeadEnd(replayed, "j2", H2), { oldBase: "feat/x", cutoff: CUT, dispatches: 1, dispatchedByCurrentJob: true });
+  // And a resolution after that replay keeps both handoffs.
+  const again = [...replayed, row(5, DEAD_END_RESOLVED, encodeDeadEndResolved("feat/x", "main", H2))];
+  assertEquals(pendingDeadEnd(again, "", H3), { oldBase: "feat/x", cutoff: CUT, dispatches: 2, dispatchedByCurrentJob: false });
+});
+
+test("advanceDeadEnd: a base retargeted elsewhere by an operator pauses without retargeting", async () => {
+  const calls: string[] = [];
+  const d = { retarget: async (_r: string, _n: number, b: string) => (calls.push(b), "updated" as const), compare: async () => ({ status: "behind" }) };
+  const r = await advanceDeadEnd({ ...ARGS, prBase: "feat/y" }, d);
+  assertEquals(r.kind, "failed");
+  assertEquals(calls, []);
+});
+
+test("resolvedRearmForJob: only the resolving job's own re-arm on the same head is replayed", () => {
+  const rows = [
+    { id: 1, method: "base-guard", outcome: "dead-end-intent", detail: JSON.stringify({ oldBase: "feat/x", cutoff: CUT }) },
+    { id: 2, method: "base-guard", outcome: "dead-end-resolved", detail: encodeDeadEndResolved("feat/x", "main", "a".repeat(40), { rearm: true, jobKey: "j1" }) },
+  ];
+  assertEquals(resolvedRearmForJob(rows, "j1", "a".repeat(40)), "feat/x");
+  assertEquals(resolvedRearmForJob(rows, "j2", "a".repeat(40)), null);
+  assertEquals(resolvedRearmForJob(rows, "j1", "b".repeat(40)), null);
+  assertEquals(resolvedRearmForJob(rows, "", "a".repeat(40)), null);
+  const noRearm = [rows[0], { ...rows[1], detail: encodeDeadEndResolved("feat/x", "main", "a".repeat(40), { rearm: false, jobKey: "j1" }) }];
+  assertEquals(resolvedRearmForJob(noRearm, "j1", "a".repeat(40)), null);
 });

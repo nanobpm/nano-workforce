@@ -13,7 +13,13 @@ import {
   bootPreMigrated,
   fileDbPath,
   installBootDrainDeferral,
-  isDrainDeferred, migratedTemplate, migrationSetHash, seedMigratedDb } from "./bootApp.ts";
+  isDrainDeferred,
+  migratedTemplate,
+  migrationSetHash,
+  relativeDbUrl,
+  seedMigratedDb,
+  testTmpDir,
+} from "./bootApp.ts";
 import { readMigrationSetFromDisk } from "./migrations.ts";
 
 const APP_ROOT = resolve(import.meta.dirname, "..");
@@ -22,7 +28,7 @@ after(() => {
   for (const d of dirs) rmSync(d, { recursive: true, force: true });
 });
 function scratch(): string {
-  const d = mkdtempSync(join(tmpdir(), "nwf-bootapp-"));
+  const d = testTmpDir("nwf-bootapp-");
   dirs.push(d);
   return d;
 }
@@ -110,7 +116,7 @@ test("seedMigratedDb copies the template into a missing DB and never overwrites 
 test("the template schema is identical to what the runtime's own migration runner builds", async () => {
   const dir = scratch();
   const path = join(dir, "runtime.db");
-  const app = await bootTestApp(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${path}` } });
+  const app = await bootTestApp(APP_ROOT, { env: { NANO_APP_DB_URL: relativeDbUrl(`file:${path}`, APP_ROOT) } });
   await app.stop();
   // The runtime also provisions its own `_urban_*` sidecars on every boot; compare app schema only.
   const template = schema(migratedTemplate(), { appOnly: true });
@@ -201,7 +207,7 @@ test("importsBootTestApp catches single- and multi-line imports", () => {
   assertEquals(importsBootTestApp('import { bootTestApp } from "@nanobpm/urban-testkit";'), true);
   assertEquals(importsBootTestApp('import {\n  WasmEngineClient,\n  bootTestApp,\n} from "@nanobpm/urban-testkit";'), true);
   assertEquals(importsBootTestApp("import { bootTestApp } from '@nanobpm/urban-testkit';"), true);
-  assertEquals(importsBootTestApp('import { bootPreMigrated } from "#test-boot";'), false);
+  assertEquals(importsBootTestApp('import { bootPreMigrated, testTmpDir } from "#test-boot";'), false);
 });
 
 test("tests boot through bootPreMigrated, never bootTestApp directly (#1468)", () => {
@@ -214,4 +220,51 @@ test("tests boot through bootPreMigrated, never bootTestApp directly (#1468)", (
     .filter((f) => f !== "" && !f.startsWith("test/bootApp"))
     .filter((f) => importsBootTestApp(readFileSync(join(APP_ROOT, f), "utf8")));
   assertEquals(offenders, [], "boot via `bootPreMigrated` from #test-boot so boots stay cheap");
+});
+
+test("relativeDbUrl: a DB under the app root becomes root-relative; one outside it fails loudly (urban >= 0.108 confinement)", () => {
+  const root = "/srv/app";
+  assertEquals(relativeDbUrl("file:/srv/app/.test-tmp/x/app.db", root), "file:./.test-tmp/x/app.db");
+  assertEquals(relativeDbUrl("file:/srv/app/a.db?mode=rwc", root), "file:./a.db?mode=rwc");
+  assertEquals(relativeDbUrl("file:./app.db", root), "file:./app.db");
+  assertEquals(relativeDbUrl("file::memory:", root), "file::memory:");
+  assertEquals(relativeDbUrl(undefined, root), undefined);
+  let threw = false;
+  try {
+    relativeDbUrl("file:/tmp/elsewhere/app.db", root);
+  } catch (err) {
+    threw = String(err).includes("testTmpDir");
+  }
+  assert(threw, "an absolute DB path outside the root must throw, pointing at testTmpDir");
+});
+
+test("relativeDbUrl: a RELATIVE url escaping the root fails loudly too, and bootPreMigrated seeds nothing for it", async () => {
+  const root = "/srv/app";
+  for (const url of ["file:../outside/app.db", "file:./x/../../outside/app.db", "file:a/../../b.db"]) {
+    let threw = false;
+    try {
+      relativeDbUrl(url, root);
+    } catch (err) {
+      threw = String(err).includes("testTmpDir");
+    }
+    assert(threw, `${url} escapes the root and must throw`);
+  }
+  assertEquals(relativeDbUrl("file:sub/../app.db", root), "file:./app.db");
+  const name = `nwf-escape-${process.pid}-${Date.now()}`;
+  const outside = join(APP_ROOT, "..", name);
+  let rejected = false;
+  try {
+    await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:../${name}/app.db` } });
+  } catch {
+    rejected = true;
+  }
+  assert(rejected, "bootPreMigrated must reject a url escaping the root");
+  assertEquals(existsSync(outside), false, "a rejected url must not create anything outside the root");
+});
+
+test("testTmpDir creates scratch dirs inside the project root", () => {
+  const d = testTmpDir("nwf-boot-tmp-");
+  dirs.push(d);
+  assert(d.startsWith(`${APP_ROOT}/`), `${d} should be under ${APP_ROOT}`);
+  assert(existsSync(d), "the dir exists");
 });

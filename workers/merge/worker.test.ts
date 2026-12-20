@@ -198,7 +198,7 @@ const MERGIFY_PROTOCOL =
   "# repo\n\n```merge-protocol\n{ \"land\": { \"method\": \"mergify-queue\", \"comment\": \"@mergifyio queue\" } }\n```\n";
 function mergifyRoutes(url: string): Response | null {
   if (/\/contents\/AGENTS\.md$/.test(url)) return new Response(MERGIFY_PROTOCOL);
-  if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, mergeable_state: "clean" }));
+  if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, draft: false, mergeable_state: "clean" }));
   if (/\/issues\/\d+\/comments$/.test(url)) return new Response(JSON.stringify({ id: 1 }), { status: 201 });
   return null;
 }
@@ -363,7 +363,7 @@ test("pr.merge routes a mergify-queue repo through the queued branch (enqueue co
   await withGithub(
     (url) => {
       if (/\/contents\/AGENTS\.md$/.test(url)) return new Response(protocol);
-      if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, mergeable_state: "clean" }));
+      if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, draft: false, mergeable_state: "clean" }));
       if (/\/issues\/\d+\/comments$/.test(url)) return new Response(JSON.stringify({ id: 1 }), { status: 201 });
       return null;
     },
@@ -399,7 +399,7 @@ test("pr.merge routes a refused merge through the blocked branch (escalation pay
     (url) => {
       if (/\/pulls\/\d+\/merge$/.test(url))
         return new Response("Pull Request is not mergeable", { status: 405, statusText: "Method Not Allowed" });
-      if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, mergeable_state: "dirty" }));
+      if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, draft: false, mergeable_state: "dirty" }));
       return null; // no AGENTS.md / merge-protocol.json → DEFAULT gh-merge protocol
     },
     async (calls) => {
@@ -439,7 +439,7 @@ test("pr.merge routes a transient base-moved race through the retry branch (no e
           status: 405,
           statusText: "Method Not Allowed",
         });
-      if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, mergeable_state: "clean" }));
+      if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, draft: false, mergeable_state: "clean" }));
       return null; // no AGENTS.md / merge-protocol.json → DEFAULT gh-merge protocol
     },
     async (calls) => {
@@ -467,7 +467,7 @@ test("pr.merge routes a transient base-moved race through the retry branch (no e
 for (const reopened of [true, false]) {
   test(`pr.merge: a PR nwf closed itself is ${reopened ? "reopened" : "escalated"}, never abandoned (issue #1257)`, async () => {
     await withGithub(
-      (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, state: "closed", mergeable_state: "clean" })) : null),
+      (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, draft: false, state: "closed", mergeable_state: "clean" })) : null),
       async () => {
         const { app, stores } = fakeApp();
         stores.pull_requests.push({ pr_key: "acme/widgets#13", repo: "acme/widgets", number: 13, status: "merging", fresh_head_run_head: "reopen-closed:h1" });
@@ -500,7 +500,7 @@ for (const reopened of [true, false]) {
 
 test("pr.merge: an intent-only marker (close outcome unknown) on a closed PR escalates — never reopens, never abandons (PR #1673 review)", async () => {
   await withGithub(
-    (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, state: "closed", mergeable_state: "clean" })) : null),
+    (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, draft: false, state: "closed", mergeable_state: "clean" })) : null),
     async () => {
       const { app, stores } = fakeApp();
       stores.pull_requests.push({ pr_key: "acme/widgets#13", repo: "acme/widgets", number: 13, status: "merging", fresh_head_run_head: "reopen-pending:h1" });
@@ -524,7 +524,7 @@ test("pr.merge: an intent-only marker (close outcome unknown) on a closed PR esc
 
 test("pr.merge: a successful reopen never clobbers a resubmission's marker installed mid-flight (PR #1673 review)", async () => {
   await withGithub(
-    (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, state: "closed", mergeable_state: "clean" })) : null),
+    (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, draft: false, state: "closed", mergeable_state: "clean" })) : null),
     async () => {
       const { app, stores } = fakeApp();
       stores.pull_requests.push({ pr_key: "acme/widgets#13", repo: "acme/widgets", number: 13, status: "merging", process_key: "run-1", fresh_head_run_head: "reopen-closed:h1" });
@@ -551,7 +551,7 @@ for (const [label, extra, jobKey, tracking] of [
 ] as const) {
   test(`pr.merge: ${label} never reopens a closed PR — PR #1673 review`, async () => {
     await withGithub(
-      (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, state: "closed", mergeable_state: "clean" })) : null),
+      (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, draft: false, state: "closed", mergeable_state: "clean" })) : null),
       async () => {
         const { app, stores } = fakeApp();
         stores.pull_requests.push({ pr_key: "acme/widgets#13", repo: "acme/widgets", number: 13, status: "merging", ...extra });
@@ -576,7 +576,7 @@ for (const [label, extra, jobKey, tracking] of [
 
 test("pr.merge: owner + marker come from the SAME fresh tracking row as liveness — a replaced owner in the view never reopens (PR #1673 review)", async () => {
   await withGithub(
-    (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, state: "closed", mergeable_state: "clean" })) : null),
+    (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, draft: false, state: "closed", mergeable_state: "clean" })) : null),
     async () => {
       const { app, stores } = fakeApp();
       stores.pull_requests.push({ pr_key: "acme/widgets#13", repo: "acme/widgets", number: 13, status: "merging", process_key: "run-1", fresh_head_run_head: "reopen-closed:h1" });
@@ -601,7 +601,7 @@ test("pr.merge: owner + marker come from the SAME fresh tracking row as liveness
 for (const marker of ["reopen-closed:h1", "reopen-pending:h1"]) {
   test(`pr.merge: an UNREADABLE re-check escalates instead of cycling silently (${marker}) — PR #1673 review`, async () => {
     await withGithub(
-      (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, state: "closed", mergeable_state: "clean" })) : null),
+      (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, draft: false, state: "closed", mergeable_state: "clean" })) : null),
       async () => {
         const { app, stores } = fakeApp();
         stores.pull_requests.push({ pr_key: "acme/widgets#13", repo: "acme/widgets", number: 13, status: "merging", fresh_head_run_head: marker });
@@ -622,7 +622,7 @@ for (const marker of ["reopen-closed:h1", "reopen-pending:h1"]) {
 
 test("pr.merge: a stale merge job (replaced owner) neither reopens nor abandons the replacement run — PR #1673 review", async () => {
   await withGithub(
-    (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, state: "closed", mergeable_state: "clean" })) : null),
+    (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, draft: false, state: "closed", mergeable_state: "clean" })) : null),
     async () => {
       const { app, stores } = fakeApp();
       stores.pull_requests.push({ pr_key: "acme/widgets#13", repo: "acme/widgets", number: 13, status: "converging", process_key: "new-run", fresh_head_run_head: "reopen-closed:h1" });
@@ -649,7 +649,7 @@ test("pr.merge: a failed reopen of an nwf-closed PR that merged meanwhile retrie
   const { app, stores } = fakeApp();
   stores.pull_requests.push({ pr_key: "acme/widgets#13", repo: "acme/widgets", number: 13, status: "merging", fresh_head_run_head: "reopen-closed:h1" });
   await withGithub(
-    (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, state: "closed", mergeable_state: "clean" })) : null),
+    (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, draft: false, state: "closed", mergeable_state: "clean" })) : null),
     async () => {
       const h = makeHandler({
         readReview: async () => null,
@@ -667,7 +667,7 @@ test("pr.merge: a closed PR the poller reopened between reads is retried, not ab
   const { app, stores } = fakeApp();
   stores.pull_requests.push({ pr_key: "acme/widgets#13", repo: "acme/widgets", number: 13, status: "merging", fresh_head_run_head: "h1" });
   await withGithub(
-    (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, state: "closed", mergeable_state: "clean" })) : null),
+    (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, draft: false, state: "closed", mergeable_state: "clean" })) : null),
     async () => {
       const h = makeHandler({ readReview: async () => null, readHeadSha: async () => null, readPrState: async () => ({ merged: false, state: "open" }) as any });
       const out = (await h({ variables: { prKey: "acme/widgets#13", repo: "acme/widgets", prNumber: 13 } } as any, app)) as Record<string, unknown>;
@@ -685,7 +685,7 @@ test("pr.merge: a failed marker lookup propagates instead of abandoning (issue #
     return name === "pull_requests" ? { ...t, find: async () => { throw new Error("db down"); } } : t;
   };
   await withGithub(
-    (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, state: "closed", mergeable_state: "clean" })) : null),
+    (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, draft: false, state: "closed", mergeable_state: "clean" })) : null),
     async () => {
       const h = makeHandler({ readReview: async () => null, readHeadSha: async () => null });
       let threw = false;
@@ -710,7 +710,7 @@ test("pr.merge abandons a closed-not-merged PR without escalating (terminal aban
     (url) => {
       // Single-PR GET → PR is closed (state="closed") and NOT merged.
       if (/\/pulls\/\d+$/.test(url))
-        return new Response(JSON.stringify({ merged: false, state: "closed", mergeable_state: "dirty" }));
+        return new Response(JSON.stringify({ merged: false, draft: false, state: "closed", mergeable_state: "dirty" }));
       return null; // no AGENTS.md / merge-protocol.json → DEFAULT gh-merge protocol
     },
     async (calls) => {
@@ -753,7 +753,7 @@ test("pr.merge abandons a closed-not-merged PR without escalating (terminal aban
 
 function backstopRoutes(url: string): Response | null {
   if (/\/pulls\/\d+$/.test(url)) {
-    return new Response(JSON.stringify({ merged: false, mergeable_state: "clean" }));
+    return new Response(JSON.stringify({ merged: false, draft: false, mergeable_state: "clean" }));
   }
   return null; // no AGENTS.md / merge-protocol.json → DEFAULT gh-merge protocol
 }
@@ -1278,8 +1278,8 @@ test("pr.merge #1358: a cached STEWARD acceptance is re-validated on retry — w
 test("pr.merge #1134: a recorded dependency that has not merged re-parks the PR (no land)", async () => {
   await withGithub(
     (url) => {
-      if (/\/pulls\/8$/.test(url)) return new Response(JSON.stringify({ merged: false, state: "open" }));
-      if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, mergeable_state: "clean" }));
+      if (/\/pulls\/8$/.test(url)) return new Response(JSON.stringify({ merged: false, draft: false, state: "open" }));
+      if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, draft: false, mergeable_state: "clean" }));
       return null;
     },
     async (calls) => {
@@ -1311,7 +1311,7 @@ test("pr.merge #1134: merge race — an edge written while the land is in flight
         events.push("merge-put");
         return new Response(JSON.stringify({ merged: true, sha: "abc" }));
       }
-      if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, mergeable_state: "clean" }));
+      if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, draft: false, mergeable_state: "clean" }));
       return null;
     },
     async () => {
@@ -1556,6 +1556,74 @@ test("pr.merge #1239: a transient post failure is retried and enqueues with exac
   });
 });
 
+test("pr.merge #1743: draft re-reads exhausted during an enqueue retry block as a read failure, not retry", async () => {
+  let posted = 0;
+  const routes = (url: string, init: RequestInit | undefined) => {
+    if (/\/issues\/\d+\/comments$/.test(url) && (init?.method ?? "GET").toUpperCase() === "POST") {
+      posted++;
+      return new Response("upstream", { status: 502, statusText: "Bad Gateway" });
+    }
+    return mergifyRoutes(url);
+  };
+  await withGithub(routes, async (calls) => {
+    const { app } = fakeApp();
+    const h = makeHandler({
+      readReview: async () => ({ body: "lgtm", commitId: "abcdef1234567" }),
+      readHeadSha: async () => "abcdef1234567",
+      readComments: async () => [],
+      readDraftHold: async () => false,
+      readIsDraft: async () => {
+        if (posted > 0) throw new Error("HTTP 502 draft read");
+        return false;
+      },
+      draftReadRetry: { sleep: async () => {}, maxAttempts: 2 },
+      enqueueConfirm: { timeoutMs: 30, pollMs: 5 },
+      enqueueRetry: { sleep: async () => {} },
+    });
+    const out = (await h(job7(), app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "blocked", JSON.stringify(out));
+    const q = String(out.question);
+    assertEquals(q.includes("read failure"), true, q);
+    assertEquals(q.includes("HTTP 502 draft read"), true, q);
+    assertEquals(q.includes("operator hold:"), false, q);
+    assertEquals(out.mergeBlockMethod, "read-failure", "PR #1744 review: not a Mergify/operator block");
+    assertEquals(calls.filter(isPost).length, 1);
+  });
+});
+
+test("pr.merge #1743: a draft re-read stalled past the enqueue post-phase deadline still blocks as a read failure", async () => {
+  let posted = 0;
+  const routes = (url: string, init: RequestInit | undefined) => {
+    if (/\/issues\/\d+\/comments$/.test(url) && (init?.method ?? "GET").toUpperCase() === "POST") {
+      posted++;
+      return new Response("upstream", { status: 502, statusText: "Bad Gateway" });
+    }
+    return mergifyRoutes(url);
+  };
+  await withGithub(routes, async (calls) => {
+    const { app } = fakeApp();
+    const h = makeHandler({
+      readReview: async () => ({ body: "lgtm", commitId: "abcdef1234567" }),
+      readHeadSha: async () => "abcdef1234567",
+      readComments: async () => [],
+      readDraftHold: async () => false,
+      // After the first post, the draft read never settles: the enclosing deadline must win.
+      readIsDraft: async () => (posted > 0 ? new Promise<boolean>(() => {}) : false),
+      draftReadRetry: { sleep: async () => {}, maxAttempts: 1, totalBudgetMs: 60_000 },
+      holdReadBudgetMs: 60_000,
+      enqueueConfirm: { timeoutMs: 30, pollMs: 5 },
+      enqueueRetry: { sleep: async () => {} },
+    });
+    const out = (await h(job7(), app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "blocked", JSON.stringify(out));
+    const q = String(out.question);
+    assertEquals(q.includes("read failure"), true, q);
+    assertEquals(q.includes("operator hold:"), false, q);
+    assertEquals(out.mergeBlockMethod, "read-failure");
+    assertEquals(calls.filter(isPost).length, 1);
+  });
+});
+
 test("pr.merge #1239: a permanent post failure blocks with the reason in the detail and escalation", async () => {
   const routes = (url: string, init: RequestInit | undefined) => {
     if (/\/issues\/\d+\/comments$/.test(url) && (init?.method ?? "GET").toUpperCase() === "POST") {
@@ -1763,9 +1831,84 @@ test("pr.merge #1140: a stalled late draft read times out as a hold and never me
       readDraftHold: async () => false,
       readIsDraft: () => new Promise<boolean | null>(() => {}),
       holdReadBudgetMs: 10,
+      draftReadRetry: { sleep: async () => {}, baseDelayMs: 0, maxDelayMs: 0, totalBudgetMs: 100 },
     });
     const out = (await handler({ variables: { prKey: "acme/widgets#9", repo: "acme/widgets", prNumber: 9 } } as any, app)) as Record<string, unknown>;
     assertEquals(out.mergeStatus, "blocked");
+    assertEquals(calls.some((c) => /\/merge$/.test(c.url) && c.method === "PUT"), false);
+  });
+});
+
+// Issue #1743: an unreadable draft state is transient — retry before escalating, and never call it a hold.
+test("pr.merge #1743: a transient draft re-read failure followed by success lands without escalation", async () => {
+  await withGithub(holdRoutes(false), async (calls) => {
+    const { app, stores } = fakeApp();
+    stores.pull_requests.push({ pr_key: "acme/widgets#9", repo: "acme/widgets", number: 9, merge_requested: 1 });
+    let reads = 0;
+    const handler = makeHandler({
+      readReview: async () => ({ body: "lgtm", commitId: "reviewedhead" }),
+      readHeadSha: async () => "reviewedhead",
+      readDraftHold: async () => false,
+      readIsDraft: async () => {
+        reads++;
+        if (reads === 1) throw new Error("socket hang up");
+        return false;
+      },
+      draftReadRetry: { sleep: async () => {} },
+    });
+    const out = (await handler({ variables: { prKey: "acme/widgets#9", repo: "acme/widgets", prNumber: 9 } } as any, app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus === "blocked", false, JSON.stringify(out));
+    assertEquals(reads >= 2, true);
+    assertEquals(calls.some((c) => /\/merge$/.test(c.url) && c.method === "PUT"), true);
+  });
+});
+
+test("pr.merge #1743: a persistent draft re-read failure escalates once as a read failure with the cause", async () => {
+  await withGithub(holdRoutes(false), async (calls) => {
+    const { app, stores } = fakeApp();
+    stores.pull_requests.push({ pr_key: "acme/widgets#9", repo: "acme/widgets", number: 9, merge_requested: 1 });
+    let reads = 0;
+    const handler = makeHandler({
+      readReview: async () => ({ body: "lgtm", commitId: "reviewedhead" }),
+      readHeadSha: async () => "reviewedhead",
+      readDraftHold: async () => false,
+      readIsDraft: async () => {
+        reads++;
+        throw new Error("HTTP 502 bad gateway");
+      },
+      draftReadRetry: { sleep: async () => {}, maxAttempts: 3 },
+    });
+    const out = (await handler({ variables: { prKey: "acme/widgets#9", repo: "acme/widgets", prNumber: 9 } } as any, app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "blocked");
+    assertEquals(reads, 3);
+    assertEquals(out.mergeBlockMethod, "read-failure", "PR #1744 review");
+    const q = String(out.question);
+    assertEquals(q.includes("read failure"), true, q);
+    assertEquals(q.includes("HTTP 502 bad gateway"), true, q);
+    assertEquals(q.includes("operator hold:"), false, q);
+    assertEquals(calls.some((c) => /\/merge$/.test(c.url) && c.method === "PUT"), false);
+  });
+});
+
+test("pr.merge #1743: a real draft hold still escalates immediately without retrying", async () => {
+  await withGithub(holdRoutes(false), async (calls) => {
+    const { app, stores } = fakeApp();
+    stores.pull_requests.push({ pr_key: "acme/widgets#9", repo: "acme/widgets", number: 9, merge_requested: 1 });
+    let reads = 0;
+    const handler = makeHandler({
+      readReview: async () => ({ body: "lgtm", commitId: "reviewedhead" }),
+      readHeadSha: async () => "reviewedhead",
+      readDraftHold: async () => true,
+      readIsDraft: async () => {
+        reads++;
+        return true;
+      },
+      draftReadRetry: { sleep: async () => {} },
+    });
+    const out = (await handler({ variables: { prKey: "acme/widgets#9", repo: "acme/widgets", prNumber: 9 } } as any, app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "blocked");
+    assertEquals(reads, 1);
+    assertEquals(String(out.question).includes("operator hold"), true);
     assertEquals(calls.some((c) => /\/merge$/.test(c.url) && c.method === "PUT"), false);
   });
 });
@@ -1819,7 +1962,7 @@ test("pr.merge reserves an outstanding ledger entry BEFORE the native merge call
         outstandingDuringPut = outstandingQueueEntry(stores.merges);
         return new Response("Pull Request is not mergeable", { status: 405, statusText: "Method Not Allowed" });
       }
-      if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, mergeable_state: "dirty" }));
+      if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, draft: false, mergeable_state: "dirty" }));
       return null;
     },
     async () => {
@@ -1840,7 +1983,7 @@ test("pr.merge releases the native reservation on merged even when a merged row 
   await withGithub(
     (url) => {
       if (/\/pulls\/\d+\/merge$/.test(url)) return new Response(JSON.stringify({ merged: true, sha: "abc" }));
-      if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, mergeable_state: "clean" }));
+      if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, draft: false, mergeable_state: "clean" }));
       return null;
     },
     async () => {
@@ -1882,7 +2025,7 @@ test("pr.merge keeps the native reservation outstanding on an UNCERTAIN block (5
   await withGithub(
     (url) => {
       if (/\/pulls\/\d+\/merge$/.test(url)) return new Response("upstream timeout", { status: 502, statusText: "Bad Gateway" });
-      if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, mergeable_state: "clean" }));
+      if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, draft: false, mergeable_state: "clean" }));
       return null;
     },
     async () => {
@@ -1904,7 +2047,7 @@ test("pr.merge keeps the native reservation outstanding when the merge call THRO
   await withGithub(
     (url) => {
       if (/\/pulls\/\d+\/merge$/.test(url)) throw new Error("ECONNRESET after accept");
-      if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, mergeable_state: "clean" }));
+      if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, draft: false, mergeable_state: "clean" }));
       return null;
     },
     async () => {
@@ -1954,7 +2097,7 @@ test("pr.merge #1140: a refusal after the write-ahead reservation releases the r
 // Issue #901 (PR #1396 review): the CI-refusal classification for a land-time `blocked`.
 const refusingRoutes = (url: string): Response | null => {
   if (/\/pulls\/\d+\/merge$/.test(url)) return new Response("Required status check failing", { status: 405 });
-  if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, mergeable_state: "blocked" }));
+  if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, draft: false, mergeable_state: "blocked" }));
   return null;
 };
 const redState = (head: string) =>
@@ -2026,7 +2169,7 @@ test("#901: a manual-UI protocol block is never a CI refusal, even with a red ch
     (url) => {
       if (/\/contents\/AGENTS\.md$/.test(url))
         return new Response('# r\n\n```merge-protocol\n{ "land": { "method": "ui" } }\n```\n');
-      if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, mergeable_state: "clean" }));
+      if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, draft: false, mergeable_state: "clean" }));
       return null;
     },
     async () => {
@@ -2047,7 +2190,7 @@ test("#901: a manual-UI protocol block is never a CI refusal, even with a red ch
 test("pr.merge #1246: a hung native merge PUT is aborted at the lock-section deadline and its reservation kept", async () => {
   let aborted = false;
   await withGithub(
-    (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, mergeable_state: "clean" })) : null),
+    (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, draft: false, mergeable_state: "clean" })) : null),
     async () => {
       const routed = globalThis.fetch;
       globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
@@ -2082,7 +2225,7 @@ test("#901: an UNCERTAIN merge failure (5xx) on a red head never routes to fix-c
   await withGithub(
     (url) => {
       if (/\/pulls\/\d+\/merge$/.test(url)) return new Response("upstream error", { status: 502 });
-      if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, mergeable_state: "blocked" }));
+      if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, draft: false, mergeable_state: "blocked" }));
       return null;
     },
     async () => {
@@ -2100,7 +2243,7 @@ test("#901: a known non-CI refusal (merge conflict) on a red head never routes t
   await withGithub(
     (url) => {
       if (/\/pulls\/\d+\/merge$/.test(url)) return new Response("Pull Request is not mergeable: merge conflict", { status: 405 });
-      if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, mergeable_state: "dirty" }));
+      if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, draft: false, mergeable_state: "dirty" }));
       return null;
     },
     async () => {
@@ -2115,7 +2258,7 @@ test("#901: a known non-CI refusal (merge conflict) on a red head never routes t
 });
 test("pr.merge #1246: a hung merge-protocol read inside the lock retries instead of holding the lock", async () => {
   await withGithub(
-    (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, mergeable_state: "clean" })) : null),
+    (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, draft: false, mergeable_state: "clean" })) : null),
     async (calls) => {
       let seen: AbortSignal | undefined;
       const h = makeHandler({
@@ -2142,7 +2285,7 @@ test("pr.merge #1246: an UNREADABLE merge protocol (failed transport, cold cache
   await withGithub(
     (url) => {
       if (/\/contents\//.test(url)) return new Response("boom", { status: 500 });
-      return /\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, mergeable_state: "clean" })) : null;
+      return /\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, draft: false, mergeable_state: "clean" })) : null;
     },
     async (calls) => {
       const h = makeHandler({
@@ -2196,7 +2339,7 @@ test("pr.merge #1430: a hung Mergify comment lookup is cancelled and the lock re
 
 test("pr.merge #1430: a hung live draft re-check before landing is cancelled and holds the merge", async () => {
   await withGithub(
-    (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, mergeable_state: "clean" })) : null),
+    (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, draft: false, mergeable_state: "clean" })) : null),
     async (calls) => {
       let seen: AbortSignal | undefined;
       const h = makeHandler({
@@ -2245,7 +2388,7 @@ test("pr.merge #1497: a CLEAN rebase carries the converged review and lands with
   await withGithub(
     (url) => {
       if (/\/pulls\/\d+\/merge$/.test(url)) return new Response(JSON.stringify({ merged: true }), { status: 200 });
-      if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, mergeable_state: "clean", head: { sha: NEW_HEAD } }));
+      if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, draft: false, mergeable_state: "clean", head: { sha: NEW_HEAD } }));
       if (/\/graphql$/.test(url)) return new Response(JSON.stringify(NO_OPEN_THREADS));
       return backstopRoutes(url);
     },
@@ -2395,7 +2538,7 @@ test("pr.merge #1502 review: a CLEAN carry whose timeline post fails does NOT la
   await withGithub(
     (url) => {
       if (/\/pulls\/\d+\/merge$/.test(url)) return new Response(JSON.stringify({ merged: true }), { status: 200 });
-      if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, mergeable_state: "clean", head: { sha: NEW_HEAD } }));
+      if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, draft: false, mergeable_state: "clean", head: { sha: NEW_HEAD } }));
       if (/\/graphql$/.test(url)) return new Response(JSON.stringify(NO_OPEN_THREADS));
       return backstopRoutes(url);
     },
@@ -2544,4 +2687,281 @@ test("pr.merge #1505: a backstop read that fails once then recovers does NOT esc
       assertEquals(stores.merges.some((m) => m.method === "review-backstop" && m.outcome === "blocked"), false);
     },
   );
+});
+
+// Issue #899: a dead-end base is retargeted onto the default branch instead of escalating.
+const DEAD_END_CUT = "c".repeat(40);
+const DEAD_END_INTENT_DETAIL = JSON.stringify({ oldBase: "feat/x", cutoff: DEAD_END_CUT });
+type Landed = "landed" | "landed-elsewhere" | "open" | "unknown";
+function deadEndHandler(
+  opts: { landed: Landed; compare: string | null; headCompare?: string | null; retargetFails?: boolean; base?: string },
+  retargets: string[],
+) {
+  const base = opts.base ?? "feat/x";
+  return makeHandler({
+    readReview: async () => ({ body: "lgtm", commitId: "abcdef1234567" }),
+    readHeadSha: async () => "abcdef1234567",
+    checkBase: async () => ({ deadEnd: base !== "main" && (opts.landed === "landed" || opts.landed === "landed-elsewhere"), base, defaultBranch: "main", landed: base === "main" ? "unknown" : opts.landed }),
+    deadEnd: {
+      retarget: async (_r, _n, b) => {
+        if (opts.retargetFails) throw new Error("HTTP 422");
+        retargets.push(b);
+        return "updated";
+      },
+      compare: async (_r, b) => {
+        const s = b === "main" ? opts.compare : opts.headCompare === undefined ? "ahead" : opts.headCompare;
+        return s === null ? null : { status: s, mergeBase: DEAD_END_CUT };
+      },
+    },
+  });
+}
+const DEAD_END_JOB = { variables: { prKey: "acme/widgets#7", repo: "acme/widgets", prNumber: 7 } } as any;
+
+test("pr.merge #899: a base landed via merge commit is retargeted and re-armed without a replay", async () => {
+  await withGithub(mergifyRoutes, async () => {
+    const { app, stores } = fakeApp();
+    const retargets: string[] = [];
+    const out = (await deadEndHandler({ landed: "landed", compare: "behind" }, retargets)(DEAD_END_JOB, app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "dead-end-base");
+    assertEquals(out.deadEndRebase, false);
+    assertEquals(retargets, ["main"]);
+    assertEquals(stores.merges.map((r) => r.outcome), ["dead-end-intent", "dead-end-resolved"]);
+  });
+});
+
+test("pr.merge #899: a squash-merged base is retargeted and replays only the PR's own commits", async () => {
+  await withGithub(mergifyRoutes, async () => {
+    const { app, stores } = fakeApp();
+    const retargets: string[] = [];
+    const out = (await deadEndHandler({ landed: "landed", compare: "diverged" }, retargets)(DEAD_END_JOB, app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "dead-end-base");
+    assertEquals(out.deadEndRebase, true);
+    assertEquals(out.deadEndBase, "feat/x");
+    assertEquals(String(out.deadEndRebaseBrief).includes(`git rebase --onto 'refs/remotes/nano-base/main' '${DEAD_END_CUT}'`), true);
+    assertEquals(stores.merges[0].detail, DEAD_END_INTENT_DETAIL); // the immutable cutoff is pinned with the intent
+    assertEquals(retargets, ["main"]);
+    assertEquals(stores.merges.map((r) => r.outcome), ["dead-end-intent", "replay-dispatched"]);
+  });
+});
+
+test("pr.merge #899: the intent survives a redelivery / unconfirmed replay — a PR already on main still replays, then escalates", async () => {
+  await withGithub(mergifyRoutes, async () => {
+    const { app, stores } = fakeApp();
+    stores.merges.push({ id: 1, pr_key: "acme/widgets#7", method: "base-guard", outcome: "dead-end-intent", detail: DEAD_END_INTENT_DETAIL });
+    const retargets: string[] = [];
+    const h = deadEndHandler({ landed: "unknown", compare: "diverged", base: "main" }, retargets);
+    const first = (await h(DEAD_END_JOB, app)) as Record<string, unknown>;
+    assertEquals(first.mergeStatus, "dead-end-base");
+    assertEquals(first.deadEndRebase, true);
+    assertEquals(retargets, []);
+    await h(DEAD_END_JOB, app);
+    const third = (await h(DEAD_END_JOB, app)) as Record<string, unknown>;
+    assertEquals(third.mergeStatus, "blocked");
+    assertEquals(third.mergeBlockMethod, "base-guard");
+  });
+});
+
+test("pr.merge #899: an interrupted retarget resumes on redelivery without a second intent row", async () => {
+  await withGithub(mergifyRoutes, async () => {
+    const { app, stores } = fakeApp();
+    stores.merges.push({ id: 1, pr_key: "acme/widgets#7", method: "base-guard", outcome: "dead-end-intent", detail: DEAD_END_INTENT_DETAIL });
+    const retargets: string[] = [];
+    const out = (await deadEndHandler({ landed: "landed", compare: "diverged" }, retargets)(DEAD_END_JOB, app)) as Record<string, unknown>;
+    assertEquals(out.deadEndRebase, true);
+    assertEquals(retargets, ["main"]);
+    assertEquals(stores.merges.filter((r) => r.outcome === "dead-end-intent").length, 1);
+  });
+});
+
+test("pr.merge #899: a base merged into a non-default branch escalates and is never retargeted", async () => {
+  await withGithub(mergifyRoutes, async () => {
+    const { app } = fakeApp();
+    const retargets: string[] = [];
+    const out = (await deadEndHandler({ landed: "landed-elsewhere", compare: "diverged" }, retargets)(DEAD_END_JOB, app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "blocked");
+    assertEquals(/not into 'main'/.test(String(out.question)), true);
+    assertEquals(retargets, []);
+  });
+});
+
+test("pr.merge #899: a failed retarget escalates with the dead-end-base question", async () => {
+  await withGithub(mergifyRoutes, async () => {
+    const { app } = fakeApp();
+    const out = (await deadEndHandler({ landed: "landed", compare: "diverged", retargetFails: true }, [])(DEAD_END_JOB, app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "blocked");
+    assertEquals(out.mergeBlockMethod, "base-guard");
+    assertEquals(/^Dead-end base: .*retargeting it to 'main' failed \(HTTP 422\)/.test(String(out.question)), true);
+  });
+});
+
+test("pr.merge #899: a redelivered replay handoff (same job key) is charged once", async () => {
+  await withGithub(mergifyRoutes, async () => {
+    const { app, stores } = fakeApp();
+    const h = deadEndHandler({ landed: "landed", compare: "diverged" }, []);
+    const job = { ...DEAD_END_JOB, jobKey: "42" };
+    for (let i = 0; i < 3; i++) assertEquals(((await h(job, app)) as Record<string, unknown>).deadEndRebase, true);
+    assertEquals(stores.merges.filter((r) => r.outcome === "replay-dispatched").length, 1);
+  });
+});
+
+test("pr.merge #899: an unresolvable replay cutoff fails closed without recording intent or retargeting", async () => {
+  await withGithub(mergifyRoutes, async () => {
+    const { app, stores } = fakeApp();
+    const retargets: string[] = [];
+    const h = makeHandler({
+      readReview: async () => ({ body: "lgtm", commitId: "abcdef1234567" }),
+      readHeadSha: async () => "abcdef1234567",
+      checkBase: async () => ({ deadEnd: true, base: "feat/x", defaultBranch: "main", landed: "landed" }),
+      deadEnd: { retarget: async (_r, _n, b) => (retargets.push(b), "updated"), compare: async () => ({ status: "diverged" }) },
+    });
+    const out = (await h(DEAD_END_JOB, app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "retry");
+    assertEquals(retargets, []);
+    assertEquals(stores.merges.some((r) => r.outcome === "dead-end-intent"), false);
+  });
+});
+
+test("pr.merge #899: a hold placed before the retarget refuses it without touching GitHub", async () => {
+  await withGithub(mergifyRoutes, async () => {
+    const { app, stores } = fakeApp();
+    stores.pull_requests.push({ pr_key: "acme/widgets#7", repo: "acme/widgets", number: 7, merge_requested: 1 });
+    const retargets: string[] = [];
+    const h = makeHandler({
+      readReview: async () => ({ body: "lgtm", commitId: "abcdef1234567" }),
+      readHeadSha: async () => "abcdef1234567",
+      readIsDraft: async () => {
+        stores.pull_requests[0].merge_requested = 0; // intent withdrawn during the reads
+        return false;
+      },
+      checkBase: async () => ({ deadEnd: true, base: "feat/x", defaultBranch: "main", landed: "landed" }),
+      deadEnd: { retarget: async (_r, _n, b) => (retargets.push(b), "updated"), compare: async () => ({ status: "diverged", mergeBase: DEAD_END_CUT }) },
+    } as any);
+    const out = (await h(DEAD_END_JOB, app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "blocked");
+    assertEquals(out.mergeBlockMethod, "operator-hold");
+    assertEquals(retargets, []);
+  });
+});
+
+test("pr.merge #899: a PR re-stacked onto another parent under the lock is not retargeted (live base re-read)", async () => {
+  await withGithub(mergifyRoutes, async () => {
+    const { app, stores } = fakeApp();
+    stores.pull_requests.push({ pr_key: "acme/widgets#7", repo: "acme/widgets", number: 7, merge_requested: 1 });
+    const retargets: string[] = [];
+    const h = makeHandler({
+      readReview: async () => ({ body: "lgtm", commitId: "abcdef1234567" }),
+      readHeadSha: async () => "abcdef1234567",
+      checkBase: async () => ({ deadEnd: true, base: "feat/x", defaultBranch: "main", landed: "landed" }),
+      deadEnd: {
+        retarget: async (_r: string, _n: number, b: string) => (retargets.push(b), "updated"),
+        compare: async () => ({ status: "diverged", mergeBase: DEAD_END_CUT }),
+        readBase: async () => "feat/other", // operator re-stacked during the lock wait
+      },
+    } as any);
+    const out = (await h(DEAD_END_JOB, app)) as Record<string, unknown>;
+    assertEquals(retargets, []);
+    assertEquals(out.deadEndRebase === true, false);
+  });
+});
+
+test("pr.merge #899: an unreadable live base fails closed (retry, no retarget)", async () => {
+  await withGithub(mergifyRoutes, async () => {
+    const { app, stores } = fakeApp();
+    stores.pull_requests.push({ pr_key: "acme/widgets#7", repo: "acme/widgets", number: 7, merge_requested: 1 });
+    const retargets: string[] = [];
+    const h = makeHandler({
+      readReview: async () => ({ body: "lgtm", commitId: "abcdef1234567" }),
+      readHeadSha: async () => "abcdef1234567",
+      checkBase: async () => ({ deadEnd: true, base: "feat/x", defaultBranch: "main", landed: "landed" }),
+      deadEnd: {
+        retarget: async (_r: string, _n: number, b: string) => (retargets.push(b), "updated"),
+        compare: async () => ({ status: "diverged", mergeBase: DEAD_END_CUT }),
+        readBase: async () => null,
+      },
+    } as any);
+    const out = (await h(DEAD_END_JOB, app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "retry");
+    assertEquals(retargets, []);
+  });
+});
+
+test("pr.merge #899: a hold placed during the retarget stops the replay handoff", async () => {
+  await withGithub(mergifyRoutes, async () => {
+    const { app, stores } = fakeApp();
+    stores.pull_requests.push({ pr_key: "acme/widgets#7", repo: "acme/widgets", number: 7, merge_requested: 1 });
+    const retargets: string[] = [];
+    const h = makeHandler({
+      readReview: async () => ({ body: "lgtm", commitId: "abcdef1234567" }),
+      readHeadSha: async () => "abcdef1234567",
+      checkBase: async () => ({ deadEnd: true, base: "feat/x", defaultBranch: "main", landed: "landed" }),
+      deadEnd: {
+        retarget: async (_r: string, _n: number, b: string) => {
+          retargets.push(b);
+          stores.pull_requests[0].merge_requested = 0; // intent withdrawn while GitHub retargets
+          return "updated";
+        },
+        compare: async () => ({ status: "diverged", mergeBase: DEAD_END_CUT }),
+      },
+    } as any);
+    const out = (await h(DEAD_END_JOB, app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "blocked");
+    assertEquals(out.mergeBlockMethod, "operator-hold");
+    assertEquals(stores.merges.some((r) => r.outcome === "replay-dispatched"), false);
+  });
+});
+
+test("pr.merge #899: a still-open base is left untouched", async () => {
+  await withGithub(mergifyRoutes, async () => {
+    const { app } = fakeApp();
+    const retargets: string[] = [];
+    const out = (await deadEndHandler({ landed: "open", compare: "diverged" }, retargets)(DEAD_END_JOB, app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus === "dead-end-base", false);
+    assertEquals(retargets, []);
+  });
+});
+
+test("pr.merge #899: a redelivery after the resolution insert replays the re-arm instead of landing", async () => {
+  await withGithub(mergifyRoutes, async () => {
+    const { app, stores } = fakeApp();
+    const retargets: string[] = [];
+    const job = { ...DEAD_END_JOB, jobKey: "job-1" };
+    const first = (await deadEndHandler({ landed: "landed", compare: "behind" }, retargets)(job, app)) as Record<string, unknown>;
+    assertEquals(first.deadEndRebase, false);
+    // Completion failed; the job is redelivered and now sees the default base and no pending recovery.
+    const again = (await deadEndHandler({ landed: "unknown", compare: "behind", base: "main" }, retargets)(job, app)) as Record<string, unknown>;
+    assertEquals(again.mergeStatus, "dead-end-base");
+    assertEquals(again.deadEndRebase, false);
+    assertEquals(again.deadEndBase, "feat/x");
+    assertEquals(retargets, ["main"]);
+    // A DIFFERENT job (the post-re-arm attempt) is not re-armed again.
+    const next = (await deadEndHandler({ landed: "unknown", compare: "behind", base: "main" }, retargets)({ ...DEAD_END_JOB, jobKey: "job-2" }, app)) as Record<string, unknown>;
+    assertEquals(next.mergeStatus === "dead-end-base", false);
+    assertEquals(stores.merges.filter((r) => r.outcome === "dead-end-resolved").length, 1);
+  });
+});
+
+test("pr.merge #899: a pending recovery never overwrites an operator-retargeted open parent", async () => {
+  await withGithub(mergifyRoutes, async () => {
+    const { app, stores } = fakeApp();
+    stores.merges.push({ id: 1, pr_key: "acme/widgets#7", method: "base-guard", outcome: "dead-end-intent", detail: DEAD_END_INTENT_DETAIL });
+    const retargets: string[] = [];
+    const out = (await deadEndHandler({ landed: "open", compare: "diverged", base: "feat/y" }, retargets)(DEAD_END_JOB, app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "blocked");
+    assertEquals(String(out.question).includes("now targets 'feat/y'"), true);
+    assertEquals(retargets, []);
+  });
+});
+
+test("pr.merge #899: a redelivery after the retarget but before the resolution insert still re-arms", async () => {
+  await withGithub(mergifyRoutes, async () => {
+    const { app, stores } = fakeApp();
+    // Interrupted run: intent recorded and GitHub accepted the retarget, but no resolution row.
+    stores.merges.push({ id: 1, pr_key: "acme/widgets#7", method: "base-guard", outcome: "dead-end-intent", detail: DEAD_END_INTENT_DETAIL });
+    const retargets: string[] = [];
+    const out = (await deadEndHandler({ landed: "unknown", compare: "behind", base: "main" }, retargets)(DEAD_END_JOB, app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "dead-end-base");
+    assertEquals(out.deadEndRebase, false);
+    assertEquals(retargets, []);
+    assertEquals(stores.merges.map((r) => r.outcome), ["dead-end-intent", "dead-end-resolved"]);
+  });
 });

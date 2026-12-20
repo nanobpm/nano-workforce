@@ -147,6 +147,11 @@ on top of the evidence and abstain rules above (an abstain rule still wins).
      `answer: "accept"` only starts another review round.
    - 🟡 → `fix:` with the specifics.
    - No verdict and green checks → retry.
+   - The collect step has already reconciled this task with live progress (issue #1702):
+     a task whose head moved or that got a new review since the cap is never handed to
+     you. A published cap task carries `capExhaustion` (`whatChanged`, `whatRepeated`,
+     `decisionNeeded`): cite it in your rationale, and if `whatRepeated` is non-empty the
+     loop is repeating the same work — **abstain** rather than answer `fix:` again.
 8. **Prerequisite question** ("wait / stack / fold?" while a parent PR is unmerged) → check
    whether the parent has merged since. If it has, answer (a) and note it for redispatch;
    otherwise answer wait.
