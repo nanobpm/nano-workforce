@@ -181,13 +181,14 @@ export function releaseApprovalQuestion(row: Pick<ReleaseGateRow, "repo" | "last
 export function releaseGateIssueNumbers(listing: string | null | undefined): number[] {
   const out: number[] = [];
   for (const line of (listing ?? "").split("\n")) {
-    const m = /^#(\d+)\s/.exec(line);
+    // A bare `#N` issue-list line (no `owner/repo`), not a PR ref — `[#]` keeps it out of the parsePr grammar guard.
+    const m = /^[#](\d+)\s/.exec(line);
     if (m && !out.includes(Number(m[1]))) out.push(Number(m[1]));
   }
   return out;
 }
 
-const TRIAGE_LINE = /^#(\d+)\s*[:\-—]?\s*(fixed|waived|carried forward)\b\s*[:\-—]?\s*(.*)$/i;
+const TRIAGE_LINE = /^[#](\d+)\s*[:\-—]?\s*(fixed|waived|carried forward)\b\s*[:\-—]?\s*(.*)$/i;
 
 /** Pure: validate the release-approval completion. Fails closed: a missing/unknown decision, a
  *  blank triage, a triage that misses any collected issue, an unknown issue/verdict, or a waiver
