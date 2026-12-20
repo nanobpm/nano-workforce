@@ -26,8 +26,9 @@ import {
 } from "./deferredFollowUp.ts";
 import { derivedTrackingTable } from "./instanceTracking.ts";
 
-export const RELEASE_GATE_PROCESS_ID = "release-gate";
-export const RELEASE_APPROVAL_ELEMENT = "release-approval";
+import { RELEASE_APPROVAL_ELEMENT, RELEASE_GATE_PROCESS_ID } from "./releaseGateIds.ts";
+
+export { RELEASE_APPROVAL_ELEMENT, RELEASE_GATE_PROCESS_ID };
 
 export interface ReleaseGateRow {
   gate_key: string;

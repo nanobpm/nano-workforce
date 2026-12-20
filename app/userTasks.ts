@@ -26,7 +26,7 @@ import { FRICTION_SUMMARY_ELEMENT } from "./friction.ts";
 import { ISSUE_LABELLING_REVIEW_ELEMENT } from "./issueLabelling.ts";
 import type { PlanReview } from "./plan.ts";
 import { parsePr } from "./prParse.ts";
-import { RELEASE_APPROVAL_ELEMENT } from "./releaseGate.ts";
+import { RELEASE_APPROVAL_ELEMENT } from "./releaseGateIds.ts";
 import type { UserTaskSubjectType } from "./subjectTypes.ts";
 import { TRIAGE_REVIEW_ELEMENT } from "./triage.ts";
 import type { TrialMergeAuditRow } from "./trialMerge.ts";
