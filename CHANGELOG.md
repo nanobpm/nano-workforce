@@ -1,3 +1,10 @@
+## [0.305.1](https://github.com/nanobpm/nano-workforce/compare/v0.305.0...v0.305.1) (2026-12-20)
+
+### Bug Fixes
+
+* **friction:** re-check fix records before each recurrence write ([#1684](https://github.com/nanobpm/nano-workforce/issues/1684)) ([6b9c768](https://github.com/nanobpm/nano-workforce/commit/6b9c768e78eb62cce1545df7ff307761de7133b6)), closes [#1607](https://github.com/nanobpm/nano-workforce/issues/1607)
+* **steward:** screen the full head review before authorizing a closer-look action ([#1570](https://github.com/nanobpm/nano-workforce/issues/1570)) ([eb87c99](https://github.com/nanobpm/nano-workforce/commit/eb87c992074cd00a0a1c3789c3caf53ab113f10f)), closes [#1523](https://github.com/nanobpm/nano-workforce/issues/1523)
+
 ## [0.305.0](https://github.com/nanobpm/nano-workforce/compare/v0.304.0...v0.305.0) (2026-12-20)
 
 ### Features
