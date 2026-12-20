@@ -434,3 +434,55 @@ test("test economics: a failed tests read never hides the usage figures", async 
     stop();
   }
 });
+
+test("test economics: a stalled tests read never blocks the usage panel or the poll", async () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  const { document } = parseHTML("<!doctype html><html><body><div id='h'></div></body></html>");
+  const host = document.getElementById("h");
+  if (!host) throw new Error("no host");
+  let usageReads = 0;
+  const fetchFn = (url: string) => {
+    if (url.includes("/tests")) return new Promise(() => {});
+    usageReads++;
+    return Promise.resolve({ ok: true, status: 200, json: async () => (url.includes("breakdown") ? breakdown() : summary()) });
+  };
+  const settle = () => new Promise((r) => setImmediate(r));
+  const stop = mountComputeUsage(host, { fetch: fetchFn, pollMs: 1000, dataUrl: "http://x/app/api/compute" });
+  try {
+    await settle();
+    await settle();
+    assert(host.querySelector("details[data-chart]"), "usage rendered while the tests read is pending");
+    mock.timers.tick(1000);
+    await settle();
+    await settle();
+    assertEquals(usageReads, 4);
+  } finally {
+    stop();
+    mock.timers.reset();
+  }
+});
+
+test("test economics: the trend disclosure keeps its open state across a refresh", async () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  const { document } = parseHTML("<!doctype html><html><body><div id='h'></div></body></html>");
+  const host = document.getElementById("h");
+  if (!host) throw new Error("no host");
+  const fetchFn = async (url: string) => ({ ok: true, status: 200, json: async () => (url.includes("/tests") ? econ() : url.includes("breakdown") ? breakdown() : summary()) });
+  const settle = () => new Promise((r) => setImmediate(r));
+  const stop = mountComputeUsage(host, { fetch: fetchFn, pollMs: 1000, dataUrl: "http://x/app/api/compute" });
+  try {
+    await settle();
+    await settle();
+    const d = host.querySelector('details[data-part="test-trend"]');
+    assert(d, "trend disclosure mounted");
+    d?.setAttribute("open", "");
+    Object.assign(d ?? {}, { open: true });
+    mock.timers.tick(1000);
+    await settle();
+    await settle();
+    assert(host.querySelector('details[data-part="test-trend"]')?.hasAttribute("open"), "still open after redraw");
+  } finally {
+    stop();
+    mock.timers.reset();
+  }
+});

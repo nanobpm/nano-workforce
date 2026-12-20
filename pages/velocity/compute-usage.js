@@ -200,7 +200,7 @@ export function renderComputeUsage(s, b, opts = {}) {
       { label: "CPU seconds per hour", width: opts.width, height: 220, points: axis.times.length <= 48 },
     )}${renderChartDisclosure(CHART_ID, CHART_TITLE, opts.tableOpen ? renderChartTable(CHART_TITLE, axis.times, [{ name: "CPU s", values }]) : "", Boolean(opts.tableOpen))}</section>`;
   }
-  const testsHtml = opts.tests === undefined ? "" : renderTestEconomics(opts.tests, { since, repo: opts.repo ?? "" });
+  const testsHtml = opts.tests === undefined ? "" : renderTestEconomics(opts.tests, { since, repo: opts.repo ?? "", trendOpen: Boolean(opts.trendOpen) });
   return `<div class="velocity capacity compute">${filters}${health}${tileHtml}${coverage}${chart}${breakdownTable(b, sort)}${testsHtml}</div>`;
 }
 
@@ -212,7 +212,7 @@ const TREND_TEXT = { measured: "", unmeasured: "unmeasured", "no-data": "no data
  * The Test economics section (issue #1707) from the getComputeTestEconomics body. Pure. Renders API
  * values as given (never recomputed); an error body or a read for another range renders a notice.
  * @param {any} t the getComputeTestEconomics body, or `{ error }`
- * @param {{ since: string, repo?: string }} sel
+ * @param {{ since: string, repo?: string, trendOpen?: boolean }} sel
  */
 export function renderTestEconomics(t, sel) {
   const head = `<h3>Test economics</h3>`;
@@ -258,7 +258,7 @@ export function renderTestEconomics(t, sel) {
   const trendRows = points
     .map((p) => `<tr><th scope="row">${esc(d.trend?.bucket === "hour" ? `${p.t.slice(11, 13)}:00` : p.t.slice(0, 10))}</th><td>${esc(p.commands)}</td><td>${esc(p.state === "measured" ? cpuHours(p.cpuSeconds) : TREND_TEXT[p.state] ?? p.state)}</td></tr>`)
     .join("");
-  const trendHtml = `<details data-part="test-trend"><summary>Test CPU trend (${esc(points.length)} ${esc(d.trend?.bucket ?? "")} intervals; no data and not-yet-collected intervals are marked, never zero)</summary><div class="quota-table"><table><thead><tr><th scope="col">interval</th><th scope="col">runs</th><th scope="col">test CPU</th></tr></thead><tbody>${trendRows}</tbody></table></div></details>`;
+  const trendHtml = `<details data-part="test-trend"${sel.trendOpen ? " open" : ""}><summary>Test CPU trend (${esc(points.length)} ${esc(d.trend?.bucket ?? "")} intervals; no data and not-yet-collected intervals are marked, never zero)</summary><div class="quota-table"><table><thead><tr><th scope="col">interval</th><th scope="col">runs</th><th scope="col">test CPU</th></tr></thead><tbody>${trendRows}</tbody></table></div></details>`;
   const th = t.thresholds ?? {};
   const cands = repos.flatMap((r) => r.candidates ?? []);
   const candHtml = `<h4>Advisory candidates</h4><p class="muted">${esc(
@@ -266,6 +266,9 @@ export function renderTestEconomics(t, sel) {
   )}</p>${cands.length ? `<ul class="candidates">${cands.map((x) => `<li><strong>${esc(x.kind)}</strong> ${esc(`${x.repo} (${x.runner}): ${x.text}`)}</li>`).join("")}</ul>` : `<p class="muted">No candidates in this range.</p>`}`;
   return wrap(`${picker}${cov}${board}<h4>${esc(`Drill-down — ${d.repo || "all repositories"}`)}</h4>${facts}${group("By runner and scope", d.byRunner)}${group("By workflow stage", d.byStage)}${trendHtml}${candHtml}`);
 }
+
+/** A disclosure's live open state (the property, else the attribute where the DOM lacks it). */
+const isOpen = (d) => Boolean(d.open ?? d.hasAttribute?.("open"));
 
 /** Mount the polling Compute Usage section into `host` (same lifecycle as ./github-quota.js). */
 export function mountComputeUsage(host, opts = {}) {
@@ -281,6 +284,7 @@ export function mountComputeUsage(host, opts = {}) {
   let seq = 0;
   let lastBody = null;
   let tableOpen = false;
+  let trendOpen = false;
   // The in-flight refresh's controller: a newer refresh (filter change / poll) or dispose aborts it,
   // so a superseded request never keeps running and never lands after teardown.
   let inflight = null;
@@ -297,7 +301,7 @@ export function mountComputeUsage(host, opts = {}) {
     if (disposed || html === last) return;
     last = html;
     const active = host.ownerDocument?.activeElement;
-    const focused = active && host.contains?.(active) ? (active.dataset?.filter ? `[data-filter="${active.dataset.filter}"]` : active.dataset?.sort ? `[data-sort="${active.dataset.sort}"]` : active.tagName === "SUMMARY" ? `details[data-chart="${CHART_ID}"] > summary` : undefined) : undefined;
+    const focused = active && host.contains?.(active) ? (active.dataset?.filter ? `[data-filter="${active.dataset.filter}"]` : active.dataset?.sort ? `[data-sort="${active.dataset.sort}"]` : active.tagName === "SUMMARY" ? (active.parentElement?.dataset?.part === "test-trend" ? `details[data-part="test-trend"] > summary` : `details[data-chart="${CHART_ID}"] > summary`) : undefined) : undefined;
     body.innerHTML = html;
     if (focused) (host.querySelector?.(focused) ?? body).focus?.();
   }
@@ -306,10 +310,12 @@ export function mountComputeUsage(host, opts = {}) {
     // The browser flips `details.open` before its queued `toggle` event runs: read the live state
     // so a refresh landing in between never reverses the user's open/close (as ./capacity.js).
     const mounted = host.querySelector?.(`details[data-chart="${CHART_ID}"]`);
-    if (mounted) tableOpen = Boolean(mounted.open);
+    if (mounted) tableOpen = isOpen(mounted);
+    const trend = host.querySelector?.(`details[data-part="test-trend"]`);
+    if (trend) trendOpen = isOpen(trend);
     const stale = (lastBody.summary?.since && lastBody.summary.since !== sel.since) || (lastBody.breakdown?.by && lastBody.breakdown.by !== sel.by);
     announce(stale ? `Loading compute usage for ${sel.since}…` : freshness(lastBody.summary?.collection).text);
-    render(renderComputeUsage(lastBody.summary, lastBody.breakdown, { width, since: sel.since, by: sel.by, sort, tableOpen, tests: lastBody.tests, repo: sel.repo }));
+    render(renderComputeUsage(lastBody.summary, lastBody.breakdown, { width, since: sel.since, by: sel.by, sort, tableOpen, trendOpen, tests: lastBody.tests, repo: sel.repo }));
   };
   async function getJson(url, signal) {
     const res = await fetchFn(url, { ...init, signal });
@@ -324,17 +330,20 @@ export function mountComputeUsage(host, opts = {}) {
     inflight = ctl;
     try {
       const urls = computeUrls(base, sel);
-      // The test-economics read degrades on its own: its failure never hides the usage figures.
-      const [summary, breakdown, tests] = await Promise.all([
-        getJson(urls.summary, ctl?.signal),
-        getJson(urls.breakdown, ctl?.signal),
-        getJson(urls.tests, ctl?.signal).catch((e) => ({ error: String(e?.message ?? e) })),
-      ]);
+      // The test-economics read is independent: usage renders as soon as its own two reads land, and a
+      // stalled or failed economics read never holds the usage panel (or the poll) back.
+      const testsP = getJson(urls.tests, ctl?.signal).catch((e) => ({ error: String(e?.message ?? e) }));
+      const [summary, breakdown] = await Promise.all([getJson(urls.summary, ctl?.signal), getJson(urls.breakdown, ctl?.signal)]);
       if (disposed) return;
       if (mine === seq) {
-        lastBody = { summary, breakdown, tests };
+        lastBody = { summary, breakdown, tests: lastBody?.tests };
         draw();
       }
+      testsP.then((tests) => {
+        if (disposed || mine !== seq || ctl?.signal.aborted || !lastBody) return;
+        lastBody = { ...lastBody, tests };
+        draw();
+      });
     } catch (e) {
       // A superseded or disposed request is not a load failure.
       const superseded = disposed || mine !== seq || ctl?.signal.aborted;
@@ -370,6 +379,10 @@ export function mountComputeUsage(host, opts = {}) {
   // `toggle` does not bubble: capture it so opening the data-table disclosure fills its rows and the
   // open state survives every redraw.
   const onToggle = (ev) => {
+    if (ev?.target?.dataset?.part === "test-trend") {
+      trendOpen = Boolean(ev.target.open);
+      return;
+    }
     if (ev?.target?.dataset?.chart !== CHART_ID || ev.target.open === tableOpen) return;
     tableOpen = ev.target.open;
     draw();

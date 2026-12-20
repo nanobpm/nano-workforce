@@ -242,7 +242,7 @@ const byCpu = (a: TestStats & { key?: string; repo?: string }, b: TestStats & { 
 
 /** The advisory flags for one repository, evaluated per runner so only one runner's own scopes are
  *  ever set side by side. Never a saving: the flag names a pattern, the evidence carries the counts. */
-export function candidatesFor(repo: string, rows: readonly ComputeRow[]): TestCandidate[] {
+export function candidatesFor(repo: string, rows: readonly ComputeRow[], opts: { scopeFiltered?: boolean } = {}): TestCandidate[] {
   const t = TEST_ECONOMICS_THRESHOLDS;
   const out: TestCandidate[] = [];
   if (repo === UNKNOWN) return out;
@@ -254,9 +254,11 @@ export function candidatesFor(repo: string, rows: readonly ComputeRow[]): TestCa
     const known = ws.commands + light;
     const share = ratio(ws.commands, known);
     const evidence = { workspaceMeasured: ws.measured, lightCommands: light, targetedMeasured: targeted.measured, fullSuiteShare: share, targetedMedianCpuSeconds: targeted.medianCpuSeconds };
-    if (ws.sufficient && light === 0)
+    // A scope filter removed the other scopes' evidence: absence/share flags would be fabricated.
+    const absence = !opts.scopeFiltered;
+    if (absence && ws.sufficient && light === 0)
       out.push({ kind: "missing-light-path", repo, runner, evidence, text: `${ws.measured} measured ${runner} full-suite test runs and no targeted or package run observed in this window — check whether a light test path exists and is documented.` });
-    else if (ws.sufficient && share !== null && share >= t.fullSuiteShare)
+    else if (absence && ws.sufficient && share !== null && share >= t.fullSuiteShare)
       out.push({ kind: "targeted-guidance", repo, runner, evidence, text: `${ws.commands} of ${known} scoped ${runner} test runs were full-suite although a light path is used — guidance towards targeted runs may apply. Costs of different test populations are not comparable.` });
     if (targeted.sufficient && (targeted.medianCpuSeconds ?? 0) >= t.expensiveTargetedCpuSeconds)
       out.push({ kind: "expensive-targeted", repo, runner, evidence, text: `Targeted ${runner} test runs have a median of ${targeted.medianCpuSeconds} CPU s over ${targeted.measured} measured runs — the targeted path itself is expensive.` });
@@ -264,7 +266,7 @@ export function candidatesFor(repo: string, rows: readonly ComputeRow[]): TestCa
   return out;
 }
 
-function repoEntry(repo: string, tests: readonly ComputeRow[], residual: readonly ComputeRow[]): RepoTestEconomics {
+function repoEntry(repo: string, tests: readonly ComputeRow[], residual: readonly ComputeRow[], scopeFiltered: boolean): RepoTestEconomics {
   const repoSources: Record<string, number> = Object.fromEntries(REPO_SOURCES.map((s) => [s, 0]));
   for (const r of tests) repoSources[r.repoSource] = (repoSources[r.repoSource] ?? 0) + 1;
   const scoped = groupBy(tests, (r) => scopeOf(r.scope));
@@ -278,7 +280,7 @@ function repoEntry(repo: string, tests: readonly ComputeRow[], residual: readonl
     fullSuiteShare: ratio(scoped.get("workspace")?.length ?? 0, tests.length),
     repeats: runRepeats(tests),
     residual: { commands: res.commands, measured: res.measured, cpuSeconds: res.cpuSeconds },
-    candidates: candidatesFor(repo, tests),
+    candidates: candidatesFor(repo, tests, { scopeFiltered }),
   };
 }
 
@@ -291,7 +293,10 @@ function drill(rows: readonly ComputeRow[], key: (r: ComputeRow) => string, scop
 function trend(rows: readonly ComputeRow[], fromMs: number, toMs: number, bucketMs: number, collection: ComputeCollection): TrendPoint[] {
   const buckets = groupBy(rows, (r) => String(Math.floor(Date.parse(r.producedAt) / bucketMs) * bucketMs));
   // Intervals past the collector's read position are not "nothing ran": they are not collected yet.
-  const collectedTo = collection.lagMs === null ? (collection.neverRan ? fromMs : toMs) : toMs - collection.lagMs;
+  // The discovery watermark advances BEFORE history reads, so it proves collection only when the last
+  // pass was complete (no partial/budget-exhausted/errored/pending reads). Otherwise nothing in the
+  // window can be shown as "no data": empty intervals stay not-collected (fail closed).
+  const collectedTo = collection.complete && collection.lagMs !== null ? toMs - collection.lagMs : fromMs;
   const out: TrendPoint[] = [];
   for (let b = Math.floor(fromMs / bucketMs) * bucketMs; b < toMs; b += bucketMs) {
     const g = buckets.get(String(b)) ?? [];
@@ -304,6 +309,16 @@ function trend(rows: readonly ComputeRow[], fromMs: number, toMs: number, bucket
 
 const HOUR_MS = 3_600_000;
 
+/** Cap the ranked leaderboard, reserving the last slot for the `unknown` row when present so
+ *  unattributed tests never vanish from the board while counting in coverage. CPU order is kept. */
+export function capRepos(all: readonly RepoTestEconomics[], max: number = MAX_REPOS): RepoTestEconomics[] {
+  if (all.length <= max) return [...all];
+  const top = all.slice(0, max);
+  if (top.some((r) => r.repo === UNKNOWN)) return top;
+  const unknown = all.find((r) => r.repo === UNKNOWN);
+  return unknown ? [...all.slice(0, max - 1), unknown] : top;
+}
+
 /** The ONE test-economics read. `filters` are the Compute Usage filters (kind is forced to `test`). */
 export function computeTestEconomics(db: SqliteDb, opts: { since: ComputeRange; nowMs: number; filters?: ComputeFilters }): TestEconomics {
   const { fromMs, toMs } = windowOf(opts.since, opts.nowMs);
@@ -315,20 +330,28 @@ export function computeTestEconomics(db: SqliteDb, opts: { since: ComputeRange; 
   const residual = rows.filter((r) => r.kind === "compound" || r.kind === UNKNOWN);
   const testsByRepo = groupBy(tests, (r) => r.repo);
   const residualByRepo = groupBy(residual, (r) => r.repo);
-  const all = [...testsByRepo.keys()].map((repo) => repoEntry(repo, testsByRepo.get(repo) ?? [], residualByRepo.get(repo) ?? [])).sort(byCpu);
+  // The union: a repository with only residual (compound/unknown) commands keeps its row — it is
+  // exactly where the classifier may have missed every test.
+  const scopeFiltered = Boolean(filters.scope);
+  const all = [...new Set([...testsByRepo.keys(), ...residualByRepo.keys()])]
+    .map((repo) => repoEntry(repo, testsByRepo.get(repo) ?? [], residualByRepo.get(repo) ?? [], scopeFiltered))
+    .sort(byCpu);
   const collection = computeCollection(db, opts.nowMs);
 
   // Tests per merged PR: the delivery linkage of app/computeAttribution.ts, PRs merged in the window
   // (restricted to the repo filter). The denominator is EVERY such PR, with or without tests.
-  const index = new AttributionIndex(db);
+  // Bounded first: the window's merged PRs come from one range read; the lineage index (a full read of
+  // the delivery tables) is built ONLY when there is something to link — never for an empty window.
   const repoFilter = filters.repo ? (normalizeRepo(filters.repo) ?? UNKNOWN) : null;
   const merged = new Set<string>();
-  for (const p of index.prs.values())
-    if (p.merged_at && p.merged_at >= from && p.merged_at <= to && (repoFilter === null || (p.repo ?? "").toLowerCase() === repoFilter)) merged.add(p.pr_key);
+  for (const p of db.all<{ pr_key: string; repo: string | null }>("SELECT pr_key, repo FROM pull_requests WHERE merged_at IS NOT NULL AND merged_at >= ? AND merged_at <= ?", [from, to]))
+    if (repoFilter === null || (p.repo ?? "").toLowerCase() === repoFilter) merged.add(p.pr_key);
   const prTests: ComputeRow[] = [];
   const withTests = new Set<string>();
-  for (const r of tests) {
-    const d = index.resolve({ process_instance_key: r.processKey, root_process_instance_key: r.rootKey });
+  const linkable = tests.filter((r) => r.processKey !== null || r.rootKey !== null);
+  const index = merged.size > 0 && linkable.length > 0 ? new AttributionIndex(db) : null;
+  for (const r of index ? linkable : []) {
+    const d = index?.resolve({ process_instance_key: r.processKey, root_process_instance_key: r.rootKey });
     if (d?.prKey && merged.has(d.prKey)) {
       prTests.push(r);
       withTests.add(d.prKey);
@@ -356,7 +379,7 @@ export function computeTestEconomics(db: SqliteDb, opts: { since: ComputeRange; 
       residualCommands: res.commands,
       residualCpuSeconds: res.cpuSeconds,
     },
-    repos: all.slice(0, MAX_REPOS),
+    repos: capRepos(all),
     truncated: all.length > MAX_REPOS,
     drilldown: {
       repo: repoFilter,

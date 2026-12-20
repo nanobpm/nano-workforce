@@ -5,7 +5,7 @@ import { test } from "node:test";
 import type { SqliteDb } from "@nanobpm/urban";
 import { assertEquals } from "#test-assert";
 import { applyMigrationSet, readMigrationSetFromDisk } from "../test/migrations.ts";
-import { computeTestEconomics, TEST_ECONOMICS_THRESHOLDS } from "./computeTestEconomics.ts";
+import { capRepos, computeTestEconomics, type RepoTestEconomics, TEST_ECONOMICS_THRESHOLDS } from "./computeTestEconomics.ts";
 
 type P = (string | number | null)[];
 function freshDb(): SqliteDb {
@@ -213,4 +213,50 @@ test("deterministic: the same rows yield the same report", () => {
   pr(db, "o/a#1", "o/a", "pa");
   for (let i = 0; i < 20; i++) cmd(db, { pi: i % 2 ? "pa" : null, scope: ["workspace", "targeted", "package"][i % 3], cpuS: i });
   assertEquals(JSON.stringify(computeTestEconomics(db, { since: "30d", nowMs: NOW })), JSON.stringify(computeTestEconomics(db, { since: "30d", nowMs: NOW })));
+});
+
+test("trend: an incomplete or failed collection never reports no-data (watermark alone is not proof)", () => {
+  for (const state of [
+    "INSERT INTO compute_collect_state (id, watermark, last_pass_at, budget_exhausted) VALUES (1, ?, ?, 1)",
+    "INSERT INTO compute_collect_state (id, watermark, last_pass_at, last_error) VALUES (1, ?, ?, 'boom')",
+    "INSERT INTO compute_collect_state (id, watermark, last_pass_at) VALUES (1, NULL, ?)",
+  ]) {
+    const db = freshDb();
+    const at = new Date(NOW).toISOString();
+    db.run(state, state.includes("NULL, ?") ? [at] : [at, at]);
+    const states = computeTestEconomics(db, { since: "24h", nowMs: NOW }).drilldown.trend.points.map((p) => p.state);
+    assertEquals(states.includes("no-data"), false);
+  }
+});
+
+test("leaderboard includes repositories with only residual (compound/unknown) commands", () => {
+  const db = freshDb();
+  healthy(db);
+  pr(db, "o/r#1", "o/r", "pr", null);
+  cmd(db, { pi: "pr", kind: "compound", family: "compound" });
+  const r = computeTestEconomics(db, { since: "24h", nowMs: NOW });
+  const row = r.repos.find((x) => x.repo === "o/r");
+  assertEquals(row?.commands, 0);
+  assertEquals(row?.residual.commands, 1);
+});
+
+test("a scope filter suppresses absence/share candidates but keeps the targeted-cost flag", () => {
+  const db = freshDb();
+  healthy(db);
+  pr(db, "o/a#1", "o/a", "pa", null);
+  const min = TEST_ECONOMICS_THRESHOLDS.minSamples;
+  for (let i = 0; i < min; i++) cmd(db, { pi: "pa" });
+  for (let i = 0; i < min; i++) cmd(db, { pi: "pa", scope: "targeted", cpuS: 120 });
+  const ws = computeTestEconomics(db, { since: "24h", nowMs: NOW, filters: { scope: "workspace" } });
+  assertEquals(ws.repos.flatMap((x) => x.candidates), []);
+  const tg = computeTestEconomics(db, { since: "24h", nowMs: NOW, filters: { scope: "targeted" } });
+  assertEquals(tg.repos.flatMap((x) => x.candidates.map((c) => c.kind)), ["expensive-targeted"]);
+});
+
+test("capRepos reserves a slot for the unknown row and keeps CPU order", () => {
+  const mk = (repo: string): RepoTestEconomics => ({ repo }) as unknown as RepoTestEconomics;
+  const all = ["a", "b", "c", "unknown"].map(mk);
+  assertEquals(capRepos(all, 3).map((r) => r.repo), ["a", "b", "unknown"]);
+  assertEquals(capRepos(["a", "unknown", "b", "c"].map(mk), 3).map((r) => r.repo), ["a", "unknown", "b"]);
+  assertEquals(capRepos(["a", "b", "c", "d"].map(mk), 3).map((r) => r.repo), ["a", "b", "c"]);
 });
