@@ -500,4 +500,14 @@ test("stewardRepoScope: distinct repos from subject keys and URLs; empty when no
     { "io.nanobpm.agentTask": { task: { repos: ["https://github.com/a/b", "https://github.com/o/r"] } } },
   );
   assertEquals(stewardRepoScope([{ subject_key: "nope", subject_url: null }]), {});
+  // Mixed-case host + `www.` PR/issue URLs resolve via the canonical grammars.
+  assertEquals(
+    stewardRepoScope([
+      { subject_key: "run-1", subject_url: "https://WWW.GitHub.com/c/d/pull/4" },
+      { subject_key: "run-2", subject_url: "https://www.github.com/e/f/issues/5" },
+    ]),
+    { "io.nanobpm.agentTask": { task: { repos: ["https://github.com/c/d", "https://github.com/e/f"] } } },
+  );
+  // A non-PR/issue GitHub link (an org project) never becomes a bogus repo.
+  assertEquals(stewardRepoScope([{ subject_key: "run-3", subject_url: "https://github.com/orgs/example/projects/1" }]), {});
 });

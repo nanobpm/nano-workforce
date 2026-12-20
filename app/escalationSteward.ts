@@ -30,6 +30,8 @@ import { closerLookAbstainCategory } from "./closerLookSteward.ts";
 import { isUniqueConstraintFence } from "./dbFence.ts";
 import { ESCALATION_FORM, GENERIC_HUMAN_FORM, isDeliveryHumanElement } from "./deliveryHuman.ts";
 import { assessmentHeadFromQuestion, isEscalationContextUnavailable } from "./humanAssessment.ts";
+import { parseIssue } from "./issueParse.ts";
+import { parsePr } from "./prParse.ts";
 import { AGENT_TASK_NS, isResolvableRepo } from "./repoEnvelope.ts";
 import { PR_WAIT_ANSWER_ELEMENT, PR_WAIT_MERGE_ANSWER_ELEMENT, type UserTaskRow } from "./userTasks.ts";
 
@@ -553,7 +555,7 @@ export async function optInBySubjectKey(data: DataLayer): Promise<Map<string, bo
 /** Issue #1660: the read-only gh scope for the steward agent job. The worker harness installs its
  *  per-job gh broker only when the job carries a GitHub scope (`io.nanobpm.agentTask.task.repos`,
  *  among others); without one the agent runs the real `gh` and the sandbox refuses it. Derives the
- *  DISTINCT repos of the claimed escalations' subjects (`owner/repo#N` keys or GitHub subject URLs)
+ *  DISTINCT repos of the claimed escalations' subjects (`owner/repo#N` keys or GitHub PR/issue URLs)
  *  as `https://github.com/<owner>/<repo>` URLs. Returns `{}` when no repo resolves. No branch, no
  *  repository clone, no push: the steward only reads. */
 export function stewardRepoScope(
@@ -561,9 +563,12 @@ export function stewardRepoScope(
 ): Record<string, unknown> {
   const repos = new Set<string>();
   for (const row of rows) {
-    const fromKey = /^([A-Za-z0-9-]+\/[A-Za-z0-9._-]+)#\d+$/.exec(row.subject_key?.trim() ?? "")?.[1];
-    const fromUrl = /^https:\/\/github\.com\/([A-Za-z0-9-]+\/[A-Za-z0-9._-]+?)(?:\.git)?(?:[/#?]|$)/.exec(row.subject_url?.trim() ?? "")?.[1];
-    const repo = fromKey ?? fromUrl;
+    // The ONE canonical grammars (`parsePr` / `parseIssue`): anchored, exact-host (`www.`, any case),
+    // so an org/project link never yields a bogus repo and a valid PR/issue URL is never missed.
+    const repo =
+      parsePr(row.subject_key)?.repo ??
+      parsePr(row.subject_url)?.repo ??
+      (typeof row.subject_url === "string" ? parseIssue(row.subject_url)?.repo : undefined);
     if (repo !== undefined && isResolvableRepo(repo)) repos.add(`https://github.com/${repo}`);
   }
   if (repos.size === 0) return {};
