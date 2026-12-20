@@ -126,7 +126,7 @@ export interface PullRequest {
   // dropping the key after a bounded in-memory retry. NULL when nothing is pending.
   retire_pending_key?: string | null;
   // A merge-loop instance `commitMergeStart` is creating (sentinel `creating`) or created without a
-  // confirmed publish/rollback (264_pull_requests_rollback_pending_key.sql, PR #1613 review). It never
+  // confirmed publish/rollback (268_pull_requests_rollback_pending_key.sql, PR #1613 review). It never
   // owned the row, so {@link retryPendingRollbacks} cancels it whatever the owner is. NULL when idle.
   rollback_pending_key?: string | null;
   // Operator Dismiss stamp (app/acknowledge.ts). Run-scoped: cleared on reopen so a dismissal of a
