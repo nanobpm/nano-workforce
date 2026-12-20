@@ -1001,9 +1001,9 @@ export function buildDigest(
       const head = g[0];
       if (!head) continue;
       const distinct = new Set(g.map((s) => s.runKey)).size;
-      lines.push("", `### ${head.kind} · \`${head.fingerprint}\` · ${g.length}× · ${distinct} run(s)`);
+      lines.push("", `${groupHeader(head)} · ${g.length}× · ${distinct} run(s)`);
       for (const s of g.slice(0, excerptsPerGroup)) {
-        lines.push(`- run ${s.runKey}${s.runUrl ? ` (${s.runUrl})` : ""}: ${s.excerpt}`);
+        lines.push(oneLine(`- run ${s.runKey}${s.runUrl ? ` (${s.runUrl})` : ""}: ${s.excerpt}`));
       }
     }
     if (runs.length > 0) {
@@ -1014,8 +1014,23 @@ export function buildDigest(
   };
   let digest = redact(render(3));
   if (digest.length > maxChars) digest = redact(render(1));
-  if (digest.length > maxChars) digest = `${digest.slice(0, Math.max(0, maxChars - 32))}${TRUNCATION_SUFFIX}`;
+  if (digest.length > maxChars) {
+    // Progress guarantee (issue #1623 review): the cut never lands inside the FIRST group (the
+    // priority/stranded one), even when that group alone exceeds the budget — otherwise an oversized
+    // stranded group is held on every collect and its source never leaves `unanalysed`.
+    const firstHeader = digest.indexOf("\n### ");
+    const headingEnd = firstHeader < 0 ? -1 : digest.indexOf("\n", firstHeader + 1);
+    const excerptEnd = headingEnd < 0 ? -1 : digest.indexOf("\n", headingEnd + 1);
+    const floor = excerptEnd < 0 ? 0 : excerptEnd + 1;
+    digest = `${digest.slice(0, Math.max(floor, maxChars - 32))}${TRUNCATION_SUFFIX}`;
+  }
   return digest;
+}
+
+/** Collapse every whitespace run (embedded newlines included) to one space, so a rendered digest line
+ *  can never span lines and fool the line-based completeness check in {@link digestOmittedIds}. */
+function oneLine(text: string): string {
+  return text.replace(/\s+/g, " ");
 }
 
 /** The marker {@link buildDigest} appends when it cuts the digest. */
@@ -1033,7 +1048,7 @@ export function digestTruncates(
 
 /** The header {@link buildDigest} renders for a signal's group. */
 function groupHeader(s: FrictionSignal): string {
-  return `### ${s.kind} · \`${s.fingerprint}\``;
+  return oneLine(`### ${s.kind} · \`${s.fingerprint}\``);
 }
 
 /**

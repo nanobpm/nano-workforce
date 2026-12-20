@@ -2381,3 +2381,29 @@ test("issue #1623 review: a group whose heading is cut right after its line (cou
     }
   }
 });
+
+test("issue #1623 review: a multiline excerpt cut mid-way is NOT reported shown (excerpts render single-line)", () => {
+  const sig = (i: number, excerpt: string) => ({ id: `s${i}`, kind: "tool_error" as const, runKey: `r${i}`, runUrl: null, fingerprint: `fp-${i}`, excerpt });
+  const signals = [sig(1, "line one\nline two\nline three is the real context"), sig(2, "plain"), sig(3, "multi\r\nline\tcontext")];
+  const full = buildDigest({ start: "a", end: "b" }, signals, [], 1_000_000);
+  for (const s of signals) assert(full.includes(`: ${s.excerpt.replace(/\s+/g, " ")}`), `${s.id} rendered single-line`);
+  for (let max = 40; max < full.length; max++) {
+    const digest = buildDigest({ start: "a", end: "b" }, signals, [], max);
+    const omitted = digestOmittedIds({ start: "a", end: "b" }, signals, [], max);
+    const body = digest.endsWith("\n…[digest truncated]") ? digest.slice(0, -"\n…[digest truncated]".length) : digest;
+    for (const s of signals) {
+      const flat = s.excerpt.replace(/\s+/g, " ");
+      const complete = body.includes(`: ${flat}\n`) || (!digest.endsWith("[digest truncated]") && body.includes(`: ${flat}`));
+      if (!complete) assert(omitted.has(s.id), `max=${max}: ${s.id} cut mid-excerpt but was reported shown`);
+    }
+  }
+});
+
+test("issue #1623 review: a priority group larger than the whole budget still renders complete (progress guarantee)", () => {
+  const big = { id: "big", kind: "tool_error" as const, runKey: "r1", runUrl: null, fingerprint: `fp-${"x".repeat(300)}`, excerpt: "y".repeat(400) };
+  const small = { id: "small", kind: "tool_error" as const, runKey: "r2", runUrl: null, fingerprint: "fp-small", excerpt: "z" };
+  for (const max of [40, 120, 300, 500]) {
+    const omitted = digestOmittedIds({ start: "a", end: "b" }, [big, small], [], max, new Set(["big"]));
+    assert(!omitted.has("big"), `max=${max}: the oversized priority group must be shown so it can make progress`);
+  }
+});
