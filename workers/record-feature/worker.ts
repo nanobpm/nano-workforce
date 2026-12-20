@@ -34,12 +34,13 @@ import { ALREADY_DELIVERED_LABEL, settleIssueWithEvidence, verifyDeliveredClaim 
 import { blockedFeatureQuestion, type FeatureRunStatus, featureRuns, featureRunsTracking, recordFeatureEscalation } from "../../app/feature.ts";
 import { reconcileBlockedFeature, shouldReconcileBlockedFeature } from "../../app/featureReconcile.ts";
 import { compareCommits, createPullRequest, type FirstPushDraftPromotion, fetchBranchHead, fetchIssueState, githubRest, listPrsForHead, promoteFirstPushDraft } from "../../app/github.ts";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { processInstanceActive } from "../../app/instanceLiveness.ts";
 import { resolveSkippedFeature } from "../../app/issueOwnership.ts";
 import { requestIssuePrLink } from "../../app/issuePrLink.ts";
 import { KEYLESS_OPENED_SUMMARY } from "../../app/plan.ts";
+import { parsePr } from "../../app/prParse.ts";
 import { MissingRequiredVariableError } from "../../app/requiredVariables.ts";
-import { parsePr } from "../../app/service.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
 // Input typed off the model data envelope (`RecordFeatureIn` in feature.bpmn) — ADR 0040.
@@ -273,4 +274,4 @@ const handle = async (
 
 const handler: AppJobHandler<In, Out> = makeHandler();
 
-export default handler;
+export default retryingGithubWorker(handler);

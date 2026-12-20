@@ -9,7 +9,7 @@ import { createWasmEngineClient, type WasmEngineClient } from "@nanobpm/urban-te
 import { assert, assertEquals } from "#test-assert";
 import { parseFeatureReadiness } from "./featureReadiness.ts";
 import { readinessWaitLabel } from "./feature.ts";
-import { readinessPreflightLabel } from "./service.ts";
+import { readinessPreflightLabel } from "./escalationPasses.ts";
 
 const MODEL = readFileSync(new URL("../resources/processes/feature.bpmn", import.meta.url), "utf8");
 const HOUR = 3_600_000;

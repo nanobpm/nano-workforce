@@ -179,3 +179,26 @@ Advisory guidance stays a separate, default-off experiment.
   less, and cost says nothing about cache state or correctness.
 - Output is only allowlisted classifier labels, numbers and fixed templates. A stored label outside
   the allowlist is counted in `untrusted` and dropped.
+
+## Activation guidance experiment (issue #1562)
+
+Off by default. Leave it off while collecting the baseline. Set `NANO_COMPUTE_GUIDANCE=on` to
+enable it (`app/computeActivationGuidance.ts`).
+
+- **Cohort.** Each delivery run is put in `control` or `treatment` by a hash of its run key. Retries,
+  re-dispatches and relaunches of the same run always get the same arm.
+- **What is appended.** Treatment agent nodes get one fixed template at the end of the seeded
+  `appendPrompt`. It holds up to three of the repository's profile comparisons, with measured median
+  CPU and sample counts. Labels are checked against the classifier allowlists and numbers must be
+  finite. A stored string, raw command or transcript text is never used. The template suggests
+  targeted checks during development only. It says that every required acceptance check must still
+  run, and that it sets no command limit and changes no tool.
+- **Fail open.** If the experiment is disabled, the profile is unavailable, stale or suppressed,
+  there is no repository, or nothing is comparable, the prompt is unchanged. The profile is read once
+  per repository at dispatch from the local projection. There is no network call and no per-command
+  work.
+- **Exposure log.** While enabled, `compute_guidance_exposures` gets one row per agent node:
+  `cohort`, `guidance_version`, `seeded` (guidance was written into the node's prompt), and a `reason` when it was not (`control`,
+  `stale`, `unavailable`, `sparse`, …). Seeded is the dispatch-time decision, not exposure: a node
+  that never activates (an unselected branch, a cancel while queued) never sees its prompt, so count
+  exposure as seeded nodes whose job activated.

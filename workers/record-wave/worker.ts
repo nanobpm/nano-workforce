@@ -15,6 +15,7 @@
 import type { AppJobHandler } from "@nanobpm/urban";
 import { appendEntry } from "../../app/blackboard.ts";
 import { fetchPrFiles, fetchPrHead } from "../../app/github.ts";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { deriveExclusions, recordExclusions } from "../../app/mergeExclusion.ts";
 import { loadMergeProtocol } from "../../app/mergeProtocol.ts";
 import { DEFAULT_OVERLAP_POLICY } from "../../app/overlapPolicy.ts";
@@ -25,7 +26,7 @@ import {
   planTasks,
 } from "../../app/plan.ts";
 import { significantFiles } from "../../app/prOverlap.ts";
-import { parsePr } from "../../app/service.ts";
+import { parsePr } from "../../app/prParse.ts";
 import { parseTaskDelta, readTaskDeltas, recordTaskDelta } from "../../app/taskDelta.ts";
 import { shouldRunTrialMerge, type TrialMergeHead } from "../../app/trialMerge.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
@@ -337,4 +338,4 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   };
 };
 
-export default handler;
+export default retryingGithubWorker(handler);

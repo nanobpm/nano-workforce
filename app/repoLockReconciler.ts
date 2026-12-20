@@ -24,11 +24,13 @@ export {
   withRepoLock,
 } from "./repoLockStore.ts";
 
+import { FEATURE_ACTIVE_STATUSES, PR_ACTIVE_STATUSES } from "./deliveryPasses.ts";
 import { featureRunsTracking, type TrackedFeatureRun } from "./feature.ts";
 import { isFeatureDismissableTerminal } from "./featureReadModel.ts";
 import { activeStatusesFor, resolveTrackedInstance } from "./instanceTracking.ts";
 import { hasOutstandingQueueEntry } from "./mergeAudit.ts";
 import { plansTracking } from "./plan.ts";
+import { prsTracking, type TrackedPullRequest } from "./prSubmit.ts";
 import { OWNER_TERMINATED_COLUMN } from "./prTrackingReadModel.ts";
 import { ORPHANED_STATUS } from "./reconcile.ts";
 import {
@@ -45,7 +47,6 @@ import {
   repoFencedSince,
   tryRepoLock,
 } from "./repoLockStore.ts";
-import { FEATURE_ACTIVE_STATUSES, PR_ACTIVE_STATUSES, prsTracking, type TrackedPullRequest } from "./service.ts";
 
 export { LOCK_GRANTED_MESSAGE };
 export type LockRow = ObservedLockRow;
@@ -71,7 +72,7 @@ export interface ReconcileDeps {
   repoFencedSince?: (repo: string, since: number) => boolean;
   /** Run one repo's decision under its per-repo lock, or skip it (`undefined`) when busy
    *  (default: the non-blocking {@link tryRepoLock}). */
-  admission?: <T>(repo: string, fn: () => Promise<T>) => Promise<T | undefined>;
+  admission?: <T>(repo: string, fn: () => Promise<T>, label?: string) => Promise<T | undefined>;
 }
 
 export interface ReconcileResult {
@@ -105,7 +106,7 @@ export async function reconcileRepoLocks(deps: ReconcileDeps): Promise<Reconcile
       }
       if (stale || !queued || repoMoved(repoKey)) return;
       for (const runKey of await deps.regrant(repoKey)) result.granted.push({ repo: repoKey, runKey });
-    });
+    }, "reconcile");
   }
   return result;
 }

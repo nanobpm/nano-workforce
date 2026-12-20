@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import { getAgentJobActivation } from "./agentActivationLedger.ts";
-import { pollAgentActivationsImpl } from "./service.ts";
+import { pollAgentActivationsImpl } from "./activationPasses.ts";
 import { memDataFor } from "../test/worldDb.ts";
 
 // biome-ignore lint/suspicious/noExplicitAny: test stub over the engine job-search wire shape.

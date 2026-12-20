@@ -974,6 +974,7 @@ export function buildDigest(
   signals: readonly FrictionSignal[],
   runs: readonly RunSummary[],
   maxChars: number,
+  priority?: ReadonlySet<string>,
 ): string {
   const render = (excerptsPerGroup: number): string => {
     const counts = countByKind(signals);
@@ -992,14 +993,17 @@ export function buildDigest(
       g.push(s);
       groups.set(key, g);
     }
-    const ordered = [...groups.values()].sort((a, b) => b.length - a.length);
+    // Priority groups (adopted stranded work, issue #1623 review) render FIRST, so truncation drops
+    // fresh groups — which stay recorded in this sweep — before the stranded work it adopts.
+    const isPriority = (g: FrictionSignal[]): number => (priority && g.some((s) => priority.has(s.id)) ? 1 : 0);
+    const ordered = [...groups.values()].sort((a, b) => isPriority(b) - isPriority(a) || b.length - a.length);
     for (const g of ordered) {
       const head = g[0];
       if (!head) continue;
       const distinct = new Set(g.map((s) => s.runKey)).size;
-      lines.push("", `### ${head.kind} · \`${head.fingerprint}\` · ${g.length}× · ${distinct} run(s)`);
+      lines.push("", `${groupHeader(head)} · ${g.length}× · ${distinct} run(s)`);
       for (const s of g.slice(0, excerptsPerGroup)) {
-        lines.push(`- run ${s.runKey}${s.runUrl ? ` (${s.runUrl})` : ""}: ${s.excerpt}`);
+        lines.push(oneLine(`- run ${s.runKey}${s.runUrl ? ` (${s.runUrl})` : ""}: ${s.excerpt}`));
       }
     }
     if (runs.length > 0) {
@@ -1010,8 +1014,79 @@ export function buildDigest(
   };
   let digest = redact(render(3));
   if (digest.length > maxChars) digest = redact(render(1));
-  if (digest.length > maxChars) digest = `${digest.slice(0, Math.max(0, maxChars - 32))}\n…[digest truncated]`;
+  if (digest.length > maxChars) {
+    // Progress guarantee (issue #1623 review): the cut never lands inside the FIRST group (the
+    // priority/stranded one), even when that group alone exceeds the budget — otherwise an oversized
+    // stranded group is held on every collect and its source never leaves `unanalysed`.
+    const firstHeader = digest.indexOf("\n### ");
+    const headingEnd = firstHeader < 0 ? -1 : digest.indexOf("\n", firstHeader + 1);
+    const excerptEnd = headingEnd < 0 ? -1 : digest.indexOf("\n", headingEnd + 1);
+    // The first group's excerpt line ending at EOF (one oversized group, no run summaries) makes the
+    // whole digest that group: return it uncut rather than cutting INSIDE it (floor 0 would hold it forever).
+    const floor = firstHeader < 0 ? 0 : excerptEnd < 0 ? digest.length : excerptEnd + 1;
+    if (floor >= digest.length) return digest;
+    digest = `${digest.slice(0, Math.max(floor, maxChars - 32))}${TRUNCATION_SUFFIX}`;
+  }
   return digest;
+}
+
+/** Collapse every whitespace run (embedded newlines included) to one space, so a rendered digest line
+ *  can never span lines and fool the line-based completeness check in {@link digestOmittedIds}. */
+function oneLine(text: string): string {
+  return text.replace(/\s+/g, " ");
+}
+
+/** The marker {@link buildDigest} appends when it cuts the digest. */
+const TRUNCATION_SUFFIX = "\n…[digest truncated]";
+
+/** Whether {@link buildDigest} would truncate (omit signal groups/runs) for these inputs. */
+export function digestTruncates(
+  window: { start: string; end: string },
+  signals: readonly FrictionSignal[],
+  runs: readonly RunSummary[],
+  maxChars: number,
+): boolean {
+  return buildDigest(window, signals, runs, maxChars).endsWith(TRUNCATION_SUFFIX);
+}
+
+/** The header {@link buildDigest} renders for a signal's group. */
+function groupHeader(s: FrictionSignal): string {
+  return oneLine(`### ${s.kind} · \`${s.fingerprint}\``);
+}
+
+/**
+ * Ids of `signals` whose group {@link buildDigest} (with the same `priority`) does NOT fully render —
+ * i.e. the analyst would never see them (issue #1623 review: adopted stranded work must not be hidden).
+ */
+export function digestOmittedIds(
+  window: { start: string; end: string },
+  signals: readonly FrictionSignal[],
+  runs: readonly RunSummary[],
+  maxChars: number,
+  priority?: ReadonlySet<string>,
+): Set<string> {
+  const rendered = buildDigest(window, signals, runs, maxChars, priority);
+  // Only the text BEFORE the appended truncation suffix was rendered: the suffix's own leading newline
+  // must never count as terminating a cut group (issue #1623 review).
+  const cut = rendered.endsWith(TRUNCATION_SUFFIX);
+  const digest = cut ? rendered.slice(0, -TRUNCATION_SUFFIX.length) : rendered;
+  const shown = (s: FrictionSignal): boolean => {
+    const header = redact(groupHeader(s));
+    // Match the heading only at the START of a line (issue #1623 review): an earlier group's excerpt
+    // that merely CONTAINS this heading's text must never make an omitted group count as shown.
+    const prefix = `${header} · `;
+    const at = digest.startsWith(prefix) ? 0 : (() => {
+      const i = digest.indexOf(`\n${prefix}`);
+      return i < 0 ? -1 : i + 1;
+    })();
+    if (at < 0) return false;
+    if (!cut) return true;
+    // A group is shown only when it is COMPLETE in the rendered text: its heading line AND its first
+    // excerpt line both end with a newline before the cut (a group ends at the blank line before the next).
+    const headingEnd = digest.indexOf("\n", at);
+    return headingEnd >= 0 && digest.indexOf("\n", headingEnd + 1) >= 0;
+  };
+  return new Set(signals.filter((s) => !shown(s)).map((s) => s.id));
 }
 
 /** Render the open friction issues as the analyst's dedupe context (`#N [fingerprint] title`). */
@@ -1163,6 +1238,36 @@ export function collectFriction(deps: CollectDeps): Promise<CollectResult> {
   });
   inFlightCollects.set(deps.sweepKey, attempt);
   return attempt;
+}
+
+/** Sweeps whose analysis never finished (issue #1623), excluding `sweepKey` itself: released
+ *  `unanalysed` (the analyst SLA elapsed), or still `collected` but INACTIVE — no unexpired lease held
+ *  by it at `nowIso` (released before the `unanalysed` marker existed, or its lease expired before
+ *  its release step ran). A `collected` sweep still holding the lease is a live analyst: never adopted,
+ *  and with no lease row at all (no sweep ever leased) liveness is unknown, so nothing `collected` is. */
+export function strandedSweeps(data: DataLayer, sweepKey: string, nowIso: string): FrictionSweepRow[] {
+  const db = data.source().db;
+  return strandedRows((sql, params) => db.all<FrictionSweepRow>(sql, params), sweepKey, nowIso);
+}
+
+/** The ONE stranded-sweep query, shared by the read and the in-commit revalidation. */
+function strandedRows(query: (sql: string, params: unknown[]) => FrictionSweepRow[], sweepKey: string, nowIso: string): FrictionSweepRow[] {
+  return query(
+      `SELECT * FROM friction_sweeps WHERE sweep_key <> ? AND (status = 'unanalysed' OR (status = 'collected'
+         AND EXISTS (SELECT 1 FROM friction_sweep_lock l WHERE l.id = ? AND (l.holder IS NULL OR l.holder <> friction_sweeps.sweep_key OR l.expires_at <= ?))))
+       ORDER BY created_at, sweep_key`,
+      [sweepKey, LEASE_ID, nowIso],
+    );
+}
+
+function strandedSignals(data: DataLayer, sweepKeys: readonly string[]): FrictionSignal[] {
+  const rows = data
+    .source()
+    .db.all<{ id: string; kind: SignalKind; run_key: string; run_url: string | null; fingerprint: string; excerpt: string; occurred_at: string | null }>(
+      `SELECT id, kind, run_key, run_url, fingerprint, excerpt, occurred_at FROM friction_signals WHERE sweep_key IN (${sweepKeys.map(() => "?").join(",")}) ORDER BY id`,
+      [...sweepKeys],
+    );
+  return rows.map((r) => ({ id: r.id, kind: r.kind, runKey: r.run_key, runUrl: r.run_url, fingerprint: r.fingerprint, excerpt: r.excerpt, occurredAt: r.occurred_at }));
 }
 
 async function collectFrictionOnce(deps: CollectDeps): Promise<CollectResult> {
@@ -1409,14 +1514,62 @@ async function collectFrictionOnce(deps: CollectDeps): Promise<CollectResult> {
     signals.push(...fresh);
     for (const r of runs) r.signals = fresh.filter((s) => r.signalIds?.has(s.id)).length;
   }
+  // Issue #1623: resume analysis of sweeps an analyst SLA released `unanalysed` (no findings): adopt their
+  // signals into this sweep (re-keyed at commit) so this sweep's analyst sees them and their
+  // post-deploy recurrences stop holding fix verification pending until the next deploy.
   // A run re-read only through the overlap that yielded nothing new was already swept: drop it.
   for (let i = runs.length - 1; i >= 0; i--) if (runs[i]?.overlapOnly && runs[i]?.signals === 0) runs.splice(i, 1);
 
   // Outage signals are stored (below) but never shown to the analyst: its findings' evidence can then
   // only cite the same eligible (non-outage) records the filing recount uses (issue #1382 review).
   const outages = listOutages(data);
+  // Adopt stranded sweeps oldest-first (issue #1623 review). The OLDEST stranded sweep is ALWAYS
+  // adopted, even when fresh signals already fill the digest budget: otherwise a steady stream of
+  // fresh signals starves it forever and its fixes stay pending. Each LATER stranded sweep is adopted
+  // only while the digest still renders every group untruncated (an adopted sweep is marked `resumed`,
+  // so an unseen group would be lost); one that would overflow is skipped (`continue`, not `break`) so
+  // a smaller later sweep can still fit, and it stays stranded for the next collect — which in turn
+  // always adopts the then-oldest, so every stranded sweep is adopted within a bounded number of collects.
+  const stranded: FrictionSweepRow[] = [];
+  const strandedIds = new Set<string>();
+  for (const candidate of strandedSweeps(data, sweepKey, deps.now.toISOString())) {
+    const more = strandedSignals(data, [candidate.sweep_key]);
+    const trial = [...signals, ...more];
+    const trialEligible = trial.filter((s) => !inOutage(s.occurredAt, outages));
+    const start = [...stranded, candidate].reduce((min, r) => (r.window_start < min ? r.window_start : min), windowStart);
+    if (stranded.length > 0 && digestTruncates({ start, end: windowEnd }, trialEligible, runs, config.digestMaxChars)) continue;
+    stranded.push(candidate);
+    signals.push(...more);
+    for (const s of more) strandedIds.add(s.id);
+  }
+  // Reserve the digest for adopted stranded work (issue #1623 review): its groups render first, and any
+  // stranded signal the digest STILL cannot show (the oldest sweep alone overflowing the budget) is NOT
+  // moved — it stays on its stranded sweep, which is then left `unanalysed` (partially drained) for a
+  // later collect instead of being marked `resumed` with work the analyst never saw.
+  let held = new Set<string>();
+  let carried: FrictionSignal[] = [];
+  if (strandedIds.size > 0) {
+    const preview = signals.filter((s) => !inOutage(s.occurredAt, outages));
+    const start = stranded.reduce((min, r) => (r.window_start < min ? r.window_start : min), windowStart);
+    const omitted = digestOmittedIds({ start, end: windowEnd }, preview, runs, config.digestMaxChars, strandedIds);
+    held = new Set([...omitted].filter((id) => strandedIds.has(id)));
+    // Fresh groups pushed out of the digest by the stranded priority (issue #1623 review) must stay
+    // durably eligible for analysis too: they are carried on their own `unanalysed` sweep (below) —
+    // never stored on this sweep, whose filing outcome would otherwise hide them from recovery and
+    // the fail-closed fix check.
+    carried = signals.filter((s) => omitted.has(s.id) && !strandedIds.has(s.id));
+    if (held.size > 0 || carried.length > 0) {
+      const carriedIds = new Set(carried.map((s) => s.id));
+      const kept = signals.filter((s) => !held.has(s.id) && !carriedIds.has(s.id));
+      signals.length = 0;
+      signals.push(...kept);
+    }
+  }
   const eligible = signals.filter((s) => !inOutage(s.occurredAt, outages));
-  const digest = eligible.length > 0 ? buildDigest({ start: windowStart, end: windowEnd }, eligible, runs, config.digestMaxChars) : "";
+  // The ANALYSIS window spans the adopted sweeps too (persisted + returned, so filing labels it
+  // honestly and a second timeout keeps the original start); `windowStart` stays the read/watermark bound.
+  const analysisStart = stranded.reduce((min, r) => (r.window_start < min ? r.window_start : min), windowStart);
+  const digest = eligible.length > 0 ? buildDigest({ start: analysisStart, end: windowEnd }, eligible, runs, config.digestMaxChars, strandedIds) : "";
   let openFindings: string[] = [];
   if (signals.length > 0 && deps.github) {
     try {
@@ -1440,6 +1593,14 @@ async function collectFrictionOnce(deps: CollectDeps): Promise<CollectResult> {
   // check and every guarded write are one uninterruptible critical section.
   const superseded = await syncTx(data.source().db, (t) => {
     if (deps.fence !== undefined && !leaseFenceHolds(t, deps.fence, (deps.clock ?? (() => new Date()))().toISOString())) return true; // lease lost — persist nothing
+    // Revalidate the adopted sweeps INSIDE the commit (issue #1623 review): an expired holder's
+    // in-flight filing can `markFailed` one while this collect awaited GitHub. Moving its signals then
+    // would strip a `failed` sweep's replay recount. The digest and counts were built from `stranded`,
+    // so any drift persists nothing (a later sweep re-collects from the unchanged watermark).
+    if (stranded.length > 0) {
+      const still = new Set(strandedRows((sql, params) => t.query<FrictionSweepRow>(sql, params), sweepKey, deps.now.toISOString()).map((r) => r.sweep_key));
+      if (stranded.some((r) => !still.has(r.sweep_key))) return true;
+    }
     const cas =
       priorWatermark === null
         ? t.exec("INSERT OR IGNORE INTO friction_watermark (id, watermark, updated_at) VALUES (?, ?, ?)", [WATERMARK_ID, windowEnd, at])
@@ -1483,6 +1644,44 @@ async function collectFrictionOnce(deps: CollectDeps): Promise<CollectResult> {
     // Prune ledger rows the next sweep's read window can no longer reach.
     const horizon = new Date(Date.parse(windowEnd) - SWEEP_OVERLAP_MS).toISOString();
     t.exec("DELETE FROM friction_swept_runs WHERE run_instant <= ?", [horizon]);
+    const heldIds = [...held];
+    const notHeld = heldIds.length > 0 ? ` AND id NOT IN (${heldIds.map(() => "?").join(", ")})` : "";
+    for (const r of stranded) {
+      t.exec(`UPDATE friction_signals SET sweep_key = ? WHERE sweep_key = ?${notHeld}`, [sweepKey, r.sweep_key, ...heldIds]);
+      // A sweep with signals the digest could not show is only partially drained: it stays stranded.
+      if (t.query<{ n: number }>("SELECT COUNT(*) AS n FROM friction_signals WHERE sweep_key = ?", [r.sweep_key])[0]?.n) {
+        // Durable ownership (issue #1623 review): this collect now owns the sweep's recovery. Release it
+        // `unanalysed` with the partial-adoption marker so a late outcome from its expired holder can
+        // never finalize it (`filed`/`failed`) and hide its unseen signals from recovery and the fix check.
+        t.exec("UPDATE friction_sweeps SET status = 'unanalysed', error = ?, updated_at = ? WHERE sweep_key = ? AND status IN ('unanalysed', 'collected')", [
+          `${PARTIALLY_ADOPTED} ${sweepKey}`,
+          at,
+          r.sweep_key,
+        ]);
+        continue;
+      }
+      t.exec("UPDATE friction_sweeps SET status = 'resumed', error = ?, updated_at = ? WHERE sweep_key = ? AND status IN ('unanalysed', 'collected')", [
+        `analysis resumed by sweep ${sweepKey}`,
+        at,
+        r.sweep_key,
+      ]);
+    }
+    if (carried.length > 0) {
+      // The carry sweep is `unanalysed` from birth with the partial-adoption marker: the next collect
+      // adopts it (oldest-first) and no holder outcome can ever finalize it.
+      const carryKey = `${sweepKey}#carry`;
+      t.exec(
+        `INSERT OR IGNORE INTO friction_sweeps (sweep_key, window_start, window_end, status, runs_swept, signal_count, error, created_at, updated_at)
+         VALUES (?, ?, ?, 'unanalysed', 0, ?, ?, ?, ?)`,
+        [carryKey, analysisStart, windowEnd, carried.length, `${PARTIALLY_ADOPTED} ${sweepKey}`, at, at],
+      );
+      for (const s of carried) {
+        t.exec(
+          "INSERT OR IGNORE INTO friction_signals (id, sweep_key, kind, run_key, run_url, fingerprint, excerpt, created_at, occurred_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          [s.id, carryKey, s.kind, s.runKey, s.runUrl, s.fingerprint, s.excerpt, at, s.occurredAt ?? null],
+        );
+      }
+    }
     for (const s of signals) {
       t.exec(
         "INSERT OR IGNORE INTO friction_signals (id, sweep_key, kind, run_key, run_url, fingerprint, excerpt, created_at, occurred_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -1496,7 +1695,7 @@ async function collectFrictionOnce(deps: CollectDeps): Promise<CollectResult> {
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         sweepKey,
-        windowStart,
+        analysisStart,
         windowEnd,
         status,
         runs.length,
@@ -1523,7 +1722,7 @@ async function collectFrictionOnce(deps: CollectDeps): Promise<CollectResult> {
     return false;
   });
   if (superseded) return { status: "superseded", windowStart, windowEnd, runsSwept: 0, signalCount: 0, digest: "", openFindings: [] };
-  return { status, windowStart, windowEnd, runsSwept: runs.length, signalCount: signals.length, digest, openFindings };
+  return { status, windowStart: analysisStart, windowEnd, runsSwept: runs.length, signalCount: signals.length, digest, openFindings };
 }
 
 // ── File ─────────────────────────────────────────────────────────────────────────────────────────
@@ -1621,8 +1820,11 @@ export interface FileDeps {
   occurredRange?: (signalFingerprints: readonly string[]) => { first: string; last: string } | null;
   /** Issue #1382: issues already covering any of these signal fingerprints (recurrence by overlap). */
   issuesForSignals?: (signalFingerprints: readonly string[]) => number[];
-  /** Issue #1382: persist the signal fingerprints an issue covers. */
-  recordIssueSignals?: (issueNumber: number, signalFingerprints: readonly string[]) => Promise<void>;
+  /** Issue #1382: persist the signal fingerprints an issue covers. `created` marks coverage of an
+   *  issue THIS filing just created on GitHub: that is a committed fact, not a lease-scoped decision,
+   *  so it is recorded unfenced — otherwise a create that outlives lease loss strands the issue with
+   *  no coverage and a successor's reworded finding would file a duplicate (issue #1623 review). */
+  recordIssueSignals?: (issueNumber: number, signalFingerprints: readonly string[], created?: boolean) => Promise<void>;
   /** Issue #1382: whether the issue is marked fixed — its recurrences are then judged by {@link checkFixes}. */
   hasFix?: (issueNumber: number) => boolean;
   /** The sweep's stable key (its process instance key). When set, every write carries
@@ -1784,6 +1986,8 @@ export interface FrictionFix {
   status: string;
   checked_at: string | null;
   created_at: string;
+  /** Bumped on every (re-)mark (issue #1604): checkFixes compare-and-sets on it around each write. */
+  revision: number;
 }
 
 /** Mark an issue "fixed in <version>, deployed at T" (issue #1382). Re-marking resets the check. */
@@ -1810,7 +2014,7 @@ export async function markFixed(
   await syncTx(data.source().db, (t) =>
     t.exec(
     `INSERT INTO friction_fixes (repo, issue_number, version, deployed_at, status, checked_at, created_at) VALUES (?, ?, ?, ?, 'pending', NULL, ?)
-     ON CONFLICT(repo, issue_number) DO UPDATE SET version = excluded.version, deployed_at = excluded.deployed_at, status = 'pending', checked_at = NULL`,
+     ON CONFLICT(repo, issue_number) DO UPDATE SET version = excluded.version, deployed_at = excluded.deployed_at, status = 'pending', checked_at = NULL, revision = friction_fixes.revision + 1`,
     [input.repo, issue, version, deployedAt, at],
     ),
   );
@@ -1879,15 +2083,16 @@ async function checkFixesNow(deps: FixCheckDeps): Promise<FixCheckResult> {
   const at = deps.now.toISOString();
   // Fence every GitHub action and status write by the fix revision this check read: an operator who
   // re-marks the issue mid-check (new version/deploy, status reset to pending) must not have the stale
-  // verdict consume the new check.
+  // verdict consume the new check. The revision (issue #1604) catches a re-mark that repeats the same
+  // version and deploy time, which the other columns cannot distinguish.
   const current = (fix: FrictionFix): boolean => {
     const cur = fixFor(data, repo, fix.issue_number);
-    return !!cur && cur.version === fix.version && cur.deployed_at === fix.deployed_at && cur.status === fix.status;
+    return !!cur && cur.revision === fix.revision && cur.version === fix.version && cur.deployed_at === fix.deployed_at && cur.status === fix.status;
   };
   const write = async (fix: FrictionFix, status: string): Promise<boolean> => {
     // Queued via syncTx (see addOutage) so the status write commits on its own.
     const r = await syncTx(db, (t) =>
-      t.exec("UPDATE friction_fixes SET status = ?, checked_at = ? WHERE repo = ? AND issue_number = ? AND version = ? AND deployed_at = ? AND status = ?", [
+      t.exec("UPDATE friction_fixes SET status = ?, checked_at = ? WHERE repo = ? AND issue_number = ? AND version = ? AND deployed_at = ? AND status = ? AND revision = ?", [
         status,
         at,
         repo,
@@ -1895,6 +2100,7 @@ async function checkFixesNow(deps: FixCheckDeps): Promise<FixCheckResult> {
         fix.version,
         fix.deployed_at,
         fix.status,
+        fix.revision,
       ]),
     );
     return r.changed === 1;
@@ -1907,7 +2113,7 @@ async function checkFixesNow(deps: FixCheckDeps): Promise<FixCheckResult> {
   // that may be a fix's regression under a new fingerprint, so either withholds verification.
   const unresolvedFailedFilingSince = (deployedAt: string): boolean =>
     db.all<{ n: number }>(
-      `SELECT COUNT(*) AS n FROM friction_signals WHERE sweep_key IN (SELECT sweep_key FROM friction_sweeps WHERE (status = 'failed' AND findings IS NOT NULL AND findings <> '') OR status = 'collected') AND occurred_at IS NOT NULL AND occurred_at > ? AND ${OUTSIDE_OUTAGE}`,
+      `SELECT COUNT(*) AS n FROM friction_signals WHERE sweep_key IN (SELECT sweep_key FROM friction_sweeps WHERE (status = 'failed' AND findings IS NOT NULL AND findings <> '') OR status IN ('collected', 'unanalysed')) AND occurred_at IS NOT NULL AND occurred_at > ? AND ${OUTSIDE_OUTAGE}`,
       [deployedAt],
     )[0]?.n > 0;
   type Verdict = { kind: "pending" } | { kind: "regressed"; hits: { occurred_at: string; run_url: string | null; run_key: string }[] } | { kind: "verified"; swept: number };
@@ -2237,9 +2443,11 @@ export async function fileFindings(deps: FileDeps, findingsIn: readonly Friction
         result.skipped++;
         continue;
       }
-      // Re-derive eligibility after every await: an outage declared while GitHub is answering can
-      // exclude every cited signal, and a stale recount must never comment on or reopen the issue.
+      // Re-derive eligibility after every await, right before each GitHub write: an outage declared
+      // or a fix recorded while GitHub is answering (issue #1607) can exclude every cited signal or hand
+      // the issue to checkFixes, and a stale view must never comment on or reopen the issue.
       const stillEligible = (): boolean => {
+        if (deps.hasFix?.(match.number)) return false;
         const now = deps.observed(fps);
         f.occurrences = Math.min(f.occurrences, now.occurrences);
         f.runs = Math.min(f.runs, now.runs);
@@ -2273,7 +2481,7 @@ export async function fileFindings(deps: FileDeps, findingsIn: readonly Friction
     const title = redact(f.title).slice(0, 200);
     const body = issueBody(f, deps.window, deps.evidenceLinks(fps), marker, formatOccurred(deps.occurredRange?.(fps)));
     const made = await deps.github.createIssue(deps.config.repo, { title, body, labels: [FRICTION_LABEL] });
-    await deps.recordIssueSignals?.(made.number, fps);
+    await deps.recordIssueSignals?.(made.number, fps, true);
     // Keep the index current so a later finding/replay dedupes against this new issue (by marker or signal overlap).
     indexIssue(index, { number: made.number, url: made.url, title, body, state: "open", stateReason: null });
     result.created.push(made.url || `https://github.com/${deps.config.repo}/issues/${made.number}`);
@@ -2281,17 +2489,21 @@ export async function fileFindings(deps: FileDeps, findingsIn: readonly Friction
   return result;
 }
 
-/** Persist the filing outcome onto the sweep row (status → `filed`). Idempotent overwrite. */
+/** Error prefix marking a sweep only partially drained by stranded-work adoption (issue #1623 review). */
+const PARTIALLY_ADOPTED = "partially adopted by sweep";
+/** The ONE guard for a holder's late terminal write (filed/failed): never over an adopted (`resumed`)
+ *  sweep, nor over a partially adopted one whose remaining signals a later collect owns. */
+const LATE_OUTCOME_WRITABLE = `status <> 'resumed' AND NOT (status = 'unanalysed' AND COALESCE(error, '') LIKE '${PARTIALLY_ADOPTED}%')`;
+
+/** Persist the filing outcome onto the sweep row (status → `filed`). Idempotent overwrite (never of a `resumed` sweep). */
 export async function recordFiled(data: DataLayer, sweepKey: string, res: FileResult, at: string): Promise<void> {
-  await frictionSweeps(data).update(sweepKey, {
-    status: "filed",
-    created_issues: res.created.join("\n") || null,
-    updated_issues: res.updated.join("\n") || null,
-    created_count: res.created.length,
-    updated_count: res.updated.length,
-    skipped_count: res.skipped,
-    updated_at: at,
-  });
+  // Guarded atomically like markFailed: a late outcome never overwrites an adopted (`resumed`) sweep.
+  await syncTx(data.source().db, (t) =>
+    t.exec(
+      `UPDATE friction_sweeps SET status = 'filed', created_issues = ?, updated_issues = ?, created_count = ?, updated_count = ?, skipped_count = ?, updated_at = ? WHERE sweep_key = ? AND ${LATE_OUTCOME_WRITABLE}`,
+      [res.created.join("\n") || null, res.updated.join("\n") || null, res.created.length, res.updated.length, res.skipped, at, sweepKey],
+    ),
+  );
   // One row per issue link so the Friction page can render each as a clickable grid link (detail
   // fields are plain text). Idempotent: a redelivered record writes the same keys.
   const db = data.source().db;
@@ -2455,7 +2667,9 @@ export async function markFailed(data: DataLayer, sweepKey: string, error: strin
       ? serialiseRedacted(findings.map((f) => ({ ...f, filedFingerprintSha: f.filedFingerprintSha ?? fingerprintSha(f.fingerprint) })))
       : null;
   await syncTx(data.source().db, (t) =>
-    t.exec("UPDATE friction_sweeps SET status = 'failed', error = ?, findings = COALESCE(?, findings), updated_at = ? WHERE sweep_key = ?", [
+    // Never overwrite an adopted (`resumed`) sweep (issue #1623 review): an expired holder's
+    // in-flight filing can settle after a successor moved its signals away.
+    t.exec(`UPDATE friction_sweeps SET status = 'failed', error = ?, findings = COALESCE(?, findings), updated_at = ? WHERE sweep_key = ? AND ${LATE_OUTCOME_WRITABLE}`, [
       err,
       kept,
       now.toISOString(),
@@ -2518,6 +2732,14 @@ export async function replayAndRelease(
     }
   }
   if (leaseHeld()) {
+    // Issue #1623: a sweep still `collected` at release never got findings (the analyst SLA elapsed):
+    // mark it `unanalysed` so the next sweep's collect adopts its signals and re-runs the analysis.
+    await syncTx(data.source().db, (t) => {
+      if (!leaseHeld()) return;
+      t.exec("UPDATE friction_sweeps SET status = 'unanalysed', updated_at = ? WHERE sweep_key = ? AND status = 'collected'", [now().toISOString(), holder]);
+    });
+  }
+  if (leaseHeld()) {
     try {
       // Verification needs THIS sweep's successful collection: a failed read commits no sweep row and
       // leaves stale run-log entries, so a new recurrence may be unread (regressions are still judged).
@@ -2566,7 +2788,7 @@ export async function replayFailedFilings(data: DataLayer, deps: ReplayDeps, now
           occurredRange: (fps) => signalTimeRange(data, key, fps),
           issuesForSignals: (fps) => issuesCoveringSignals(data, deps.config.repo, fps),
           // Fence coverage writes with the REPLAYING holder, not the failed sweep's key.
-          recordIssueSignals: (n, fps) => recordIssueSignals(data, deps.config.repo, n, fps, clock, holder),
+          recordIssueSignals: (n, fps, created) => recordIssueSignals(data, deps.config.repo, n, fps, clock, created ? undefined : holder),
           hasFix: (n) => fixFor(data, deps.config.repo, n) !== null,
           sweepKey: key,
           issueIndex,

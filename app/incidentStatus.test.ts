@@ -18,7 +18,7 @@
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import { withTrackingViews } from "../test/trackingViews.ts";
-import { activeDeliveries, activePrs } from "./service.ts";
+import { activeDeliveries, activePrs } from "./prProjection.ts";
 
 function memTable(rows: any[], key: string) {
   return {

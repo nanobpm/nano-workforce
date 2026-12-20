@@ -5,12 +5,12 @@
 // closes the issue with an evidence comment linking the PRs. Anything else records the escalation
 // question on the run and reports `issueSettled = false`, parking the run on the human task.
 import type { AppJobHandler } from "@nanobpm/urban";
-import { closeDeliveredIssue, DeliveredIssueUnreadableError, decideSettle, issueOpenAfterDeliveryQuestion, noteRemainingScope, resolveSettleTarget, settleEscalationJobKey, settleRunStillOwns, splitDeliveredPrs } from "../../app/deliveredIssue.ts";
+import { closeDeliveredIssue, DeliveredIssueUnreadableError, decideSettle, isRetiredSettle, issueOpenAfterDeliveryQuestion, noteRemainingScope, resolveSettleTarget, settleEscalationJobKey, settleRunStillOwns, splitDeliveredPrs } from "../../app/deliveredIssue.ts";
 import type { Rest } from "../../app/deliveryPrecheck.ts";
 import { recordFeatureEscalation, withFeatureLaunchLock } from "../../app/feature.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
 import { githubRest } from "../../app/github.ts";
-import { classifyGithubError } from "../../app/githubTransient.ts";
+import { classifyGithubError, retryingGithubWorker } from "../../app/githubTransient.ts";
 import type { WorkerInputs, WorkerOutputs } from "../../nano-generated/worker-io.d.ts";
 
 type In = WorkerInputs["pr.delivered-issue-settle"];
@@ -90,7 +90,15 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   // instance — never from job variables, which the scope classifier's completion in this same instance could
   // overwrite (including the guard* snapshots) to redirect the close or bypass the ownership fence.
   const target = await resolveSettleTarget(app.data, settleInstanceKey, job.variables.settleClaim ?? "");
-  if (!target) throw new Error(`delivered-issue-settle: no settle ledger row names instance ${settleInstanceKey}; refusing to act on job variables`);
+  if (!target) {
+    // A false-merge retraction released (and maybe re-claimed) this instance's row: it is superseded, so
+    // end quietly — no GitHub writes — instead of failing permanently beside the replacement settlement.
+    if (await isRetiredSettle(app.data, settleInstanceKey, job.variables.settleClaim ?? "")) {
+      app.log.info("delivered-issue-settle: retired instance, ending without settlement", { settleInstanceKey });
+      return { issueSettled: true };
+    }
+    throw new Error(`delivered-issue-settle: no settle ledger row names instance ${settleInstanceKey}; refusing to act on job variables`);
+  }
   const recordQuestion = (question: string) => recordFeatureEscalation(app.data, { featureKey: target.featureKey, question, jobKey: settleEscalationJobKey(settleInstanceKey, String(job.jobKey)) });
   const stillOwns = () => settleRunStillOwns(app.data, target.featureKey, target.runProcessKey, settleInstanceKey, job.variables.settleClaim ?? "");
   const out = await runDeliveredIssueSettle(
@@ -101,4 +109,4 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   return out;
 };
 
-export default handler;
+export default retryingGithubWorker(handler);

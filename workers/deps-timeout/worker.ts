@@ -4,8 +4,9 @@
 // dependency wait when only overlap edges held it (`rewait`). A HARD (declared / agent-discovered)
 // dependency still pending keeps the human escalation (`escalate`).
 import type { AppJobHandler } from "@nanobpm/urban";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
+import { fireDepsTimeout, restoreDepsWaitAfterTimeout } from "../../app/overlapOrdering.ts";
 import { requireVariables } from "../../app/requiredVariables.ts";
-import { fireDepsTimeout, restoreDepsWaitAfterTimeout } from "../../app/service.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
 // Input typed off the model data envelope (`DepsTimeoutIn` in merge-loop.bpmn) — ADR 0040.
@@ -28,4 +29,4 @@ const handler: AppJobHandler<In> = async (job, app) => {
   return { depsTimeoutVerdict };
 };
 
-export default handler;
+export default retryingGithubWorker(handler);

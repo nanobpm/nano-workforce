@@ -4,6 +4,7 @@
 // ONE shared dispatch loop.
 import type { AppJobHandler } from "@nanobpm/urban";
 import { recordReviewDecisions } from "../../app/followUps.ts";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 
 interface Out extends Record<string, unknown> {
   approvedCount: number;
@@ -22,4 +23,4 @@ const handler: AppJobHandler<Record<string, unknown>, Out> = async (job, app) =>
   return { approvedCount: counts.approved ?? 0, heldCount: counts.held ?? 0, closeCount: counts.close ?? 0 };
 };
 
-export default handler;
+export default retryingGithubWorker(handler);

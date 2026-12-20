@@ -4,6 +4,7 @@ import {
   checkDeliveredIssue,
   claimIssueSettle,
   resolveSettleTarget,
+  isRetiredSettle,
   settleRunStillOwns,
   installIssueSettle,
   recordIssueSettleInstance,
@@ -417,4 +418,42 @@ test("resolveSettleTarget: the target comes from the ledger row naming THIS inst
   assert.equal(await resolveSettleTarget(data, "777"), null, "an instance no ledger row names resolves to nothing (fail closed)");
   assert.equal(await resolveSettleTarget(data, "", ""), null);
   assert.equal(await resolveSettleTarget(data, "777", "t-forged"), null, "a forged claim token matches nothing");
+});
+
+test("#1527 review: a superseded settle resolves its ORIGINAL delivered PR from the claim snapshot, not the successor's pr_key", async () => {
+  const { readdirSync } = await import("node:fs");
+  const { memDataFor } = await import("../test/worldDb.ts");
+  const { data, db } = memDataFor(readdirSync(new URL("../db/migrations/", import.meta.url)).filter((f) => f.endsWith(".sql")).sort());
+  db.prepare(`INSERT INTO feature_runs (feature_key, repo, issue_number, issue_url, base_branch, status, process_key, pr_key, created_at, updated_at) VALUES ('o/r#1', 'o/r', 1, 'u', 'main', 'merged', 'p1', 'o/r#9', 't', 't')`).run();
+  const [run] = await listUnsettledMergedRuns(data);
+  assert.equal(await claimIssueSettle(data, run, "t1"), true);
+  await installIssueSettle(data, run, "t1", "900");
+  // startFeature redispatches the issue: the run row now names the successor's open PR.
+  db.prepare(`UPDATE feature_runs SET status = 'running', process_key = 'p2', pr_key = 'o/r#55' WHERE feature_key = 'o/r#1'`).run();
+  assert.equal((await resolveSettleTarget(data, "900"))?.deliveredPrs, "https://github.com/o/r/pull/9");
+});
+
+test("#1527 review: a terminated case-variant sibling (base status running, derived abandoned) does not suppress settlement", async () => {
+  const { readdirSync } = await import("node:fs");
+  const { memDataFor } = await import("../test/worldDb.ts");
+  const { data, db } = memDataFor(readdirSync(new URL("../db/migrations/", import.meta.url)).filter((f) => f.endsWith(".sql")).sort());
+  db.prepare(`INSERT INTO feature_runs (feature_key, repo, issue_number, issue_url, base_branch, status, process_key, pr_key, created_at, updated_at) VALUES ('o/r#1', 'o/r', 1, 'u', 'main', 'merged', 'p1', 'o/r#9', 't', 't')`).run();
+  db.prepare(`INSERT INTO feature_runs (feature_key, repo, issue_number, issue_url, base_branch, status, process_key, pr_key, created_at, updated_at) VALUES ('O/R#1', 'O/R', 1, 'u', 'main', 'running', 'p0', NULL, 't', 't')`).run();
+  db.exec(`DROP VIEW IF EXISTS feature_runs__tracking`);
+  db.exec(`CREATE VIEW feature_runs__tracking AS SELECT *, CASE WHEN process_key = 'p0' THEN 'abandoned' ELSE status END AS derived_status FROM feature_runs`);
+  assert.equal(await settleRunStillOwns(data, "o/r#1", "p1"), true, "the terminated sibling is dead by its tracking status");
+  db.exec(`DROP VIEW feature_runs__tracking`);
+  db.exec(`CREATE VIEW feature_runs__tracking AS SELECT *, status AS derived_status FROM feature_runs`);
+  assert.equal(await settleRunStillOwns(data, "o/r#1", "p1"), false, "a genuinely live sibling still owns the scope");
+});
+
+test("#1527 review: a settle instance retired by a false-merge retraction is recognised (its delayed job ends quietly)", async () => {
+  const { readdirSync } = await import("node:fs");
+  const { memDataFor } = await import("../test/worldDb.ts");
+  const { data, db } = memDataFor(readdirSync(new URL("../db/migrations/", import.meta.url)).filter((f) => f.endsWith(".sql")).sort());
+  db.prepare(`INSERT INTO feature_issue_settle_retirements (settle_key, feature_key, retired_at) VALUES ('900', 'o/r#1', 't'), ('starting:t1', 'o/r#1', 't')`).run();
+  assert.equal(await isRetiredSettle(data, "900"), true);
+  assert.equal(await isRetiredSettle(data, "901", "t1"), true, "a retired claim");
+  assert.equal(await isRetiredSettle(data, "777"), false, "unexpected missing state is NOT retired (still fails loudly)");
+  assert.equal(await isRetiredSettle(data, ""), false);
 });

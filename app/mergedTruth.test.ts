@@ -292,4 +292,7 @@ test("#1511 review: retracting a false landing restores the run's issue-settle e
   assertEquals(await retractFalseMerge(data, "o/r#1511", "heal", "abandoned"), true);
   assertEquals(row(raw, "SELECT COUNT(*) AS n FROM feature_issue_settles WHERE feature_key = ?", "o/r#1511-feature").n, 0);
   assertEquals(row(raw, "SELECT COUNT(*) AS n FROM feature_issue_settles WHERE settle_key = 'pre-1511'").n, 1);
+  // Review (#1527): the released instance is recorded as retired, so its delayed job ends quietly.
+  assertEquals(row(raw, "SELECT COUNT(*) AS n FROM feature_issue_settle_retirements WHERE settle_key = 'k-settle'").n, 1);
+  assertEquals(row(raw, "SELECT COUNT(*) AS n FROM feature_issue_settle_retirements WHERE settle_key = 'pre-1511'").n, 0);
 });

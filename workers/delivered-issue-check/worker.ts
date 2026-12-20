@@ -8,7 +8,7 @@ import type { AppJobHandler } from "@nanobpm/urban";
 import { checkDeliveredIssue, DeliveredIssueUnreadableError, recordIssueSettleInstance } from "../../app/deliveredIssue.ts";
 import type { Rest } from "../../app/deliveryPrecheck.ts";
 import { githubRest } from "../../app/github.ts";
-import { classifyGithubError } from "../../app/githubTransient.ts";
+import { classifyGithubError, retryingGithubWorker } from "../../app/githubTransient.ts";
 import type { WorkerInputs, WorkerOutputs } from "../../nano-generated/worker-io.d.ts";
 
 type In = WorkerInputs["pr.delivered-issue-check"];
@@ -75,4 +75,4 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   return out;
 };
 
-export default handler;
+export default retryingGithubWorker(handler);

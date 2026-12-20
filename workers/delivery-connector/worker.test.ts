@@ -5,7 +5,7 @@
 import { test } from "node:test";
 import { assert, assertEquals, assertThrows } from "#test-assert";
 import { memOpenWithDepsTx } from "#test-open-tx";
-import { PROCESS_ID } from "../../app/service.ts";
+import { PROCESS_ID } from "../../app/serviceConfig.ts";
 import { withTrackingViews } from "../../test/trackingViews.ts";
 import handler, { readConnectorInput, readConvergeInput, safeStringify, setLaunchStampSleep } from "./worker.ts";
 

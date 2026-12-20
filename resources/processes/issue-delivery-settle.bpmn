@@ -13,6 +13,7 @@
           <nano:extend name="agentSlaTimeout" type="string" />
           <nano:extend name="runProcessKey" type="string" />
           <nano:extend name="settleClaim" type="string" />
+          <nano:extend name="io.nanobpm.agentTask.task.repos" type="string" list="true" />
         </nano:shape>
         <nano:shape id="DeliveredIssueCheckIn" name="Delivered-issue check — input">
           <nano:extend name="featureKey" type="string" />

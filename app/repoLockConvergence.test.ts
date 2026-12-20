@@ -21,7 +21,7 @@ import {
   releaseRepoLocksForProcess,
 } from "./repoLockStore.ts";
 import { withKeyLock } from "./autoAccept.ts";
-import { abandonClosedPr } from "./service.ts";
+import { abandonClosedPr } from "./prTermination.ts";
 
 
 // biome-ignore lint/suspicious/noExplicitAny: job double
@@ -588,7 +588,7 @@ test("review #5: retireTerminalReviewWait's merged branch frees the PR run's loc
   const { raw, app, data, engine } = world();
   pr(raw, "o/r#50", "waiting_review", "c1");
   await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#50", mode: "shared", processKey: "c1" });
-  const { releasePrRunLockBestEffort } = await import("./service.ts");
+  const { releasePrRunLockBestEffort } = await import("./prTermination.ts");
   raw.exec(`UPDATE pull_requests SET status = 'merged' WHERE pr_key = 'o/r#50'`);
   await releasePrRunLockBestEffort(app.data, engine, "o/r#50", "test");
   assertEquals(lockRow(raw, "o/r#50")?.state, "released");
@@ -946,7 +946,7 @@ test("review #6: abandonClosedPr's release spares a resubmitted live successor's
   const { data, raw, engine } = world();
   pr(raw, "o/r#50", "converging", "c2");
   await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#50", mode: "shared", processKey: "c2" });
-  const { releasePrRunLockBestEffort } = await import("./service.ts");
+  const { releasePrRunLockBestEffort } = await import("./prTermination.ts");
   await releasePrRunLockBestEffort(data, engine, "o/r#50", "abandonClosedPr", { onlyIfPrSettled: true });
   assertEquals(lockRow(raw, "o/r#50")?.state, "held");
   raw.exec(`UPDATE pull_requests SET status = 'abandoned' WHERE pr_key = 'o/r#50'`);
@@ -983,7 +983,7 @@ test("review #8: releasePrRunLock is settledness-fenced by default (merged write
   pr(raw, "o/r#50", "converging", "c2");
   await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#50", mode: "shared", processKey: "c2" });
   assertEquals(await releasePrRunLock(data, engine, "o/r#50"), false);
-  const { releasePrRunLockBestEffort } = await import("./service.ts");
+  const { releasePrRunLockBestEffort } = await import("./prTermination.ts");
   await releasePrRunLockBestEffort(data, engine, "o/r#50", "mark-merged");
   assertEquals(lockRow(raw, "o/r#50")?.state, "held");
   raw.exec(`UPDATE pull_requests SET status = 'merged' WHERE pr_key = 'o/r#50'`);

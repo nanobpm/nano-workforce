@@ -10,7 +10,7 @@
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import type { PrState } from "./github.ts";
-import { MAX_NO_ENTRY_EVICTIONS, NO_ENTRY_EVICTED_OUTCOME, noEntryEvictionsExhausted, QUEUED_WITHOUT_ENTRY_WINDOW_MS, queuedVerdict, queuedWithoutEntryOverdue, settleNoEntryRecovery, trackUnconfirmedEntry, unexplainedQueueAbsence } from "./service.ts";
+import { MAX_NO_ENTRY_EVICTIONS, NO_ENTRY_EVICTED_OUTCOME, noEntryEvictionsExhausted, QUEUED_WITHOUT_ENTRY_WINDOW_MS, queuedVerdict, queuedWithoutEntryOverdue, settleNoEntryRecovery, trackUnconfirmedEntry, unexplainedQueueAbsence } from "./mergeStage.ts";
 import type { DataLayer } from "@nanobpm/urban";
 import { withTrackingViews } from "../test/trackingViews.ts";
 

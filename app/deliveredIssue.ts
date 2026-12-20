@@ -17,6 +17,7 @@
 import type { DataLayer } from "@nanobpm/urban";
 import type { Rest } from "./deliveryPrecheck.ts";
 import { restMergeView } from "./github.ts";
+import { trackingTargetFor } from "./instanceTracking.ts";
 import { parseIssue } from "./issueParse.ts";
 import { isConfirmedMerged } from "./mergedTruth.ts";
 import { parsePr } from "./prParse.ts";
@@ -372,7 +373,7 @@ export function gateTargetsFromProbeTargetVar(row: { value: string; isTruncated?
   return h ? [h] : [];
 }
 
-// ── `feature_issue_settles` store (db/migrations/223) ────────────────────────────────────────────
+// ── `feature_issue_settles` store (db/migrations/254) ────────────────────────────────────────────
 
 /** Merged run incarnations with no settle row yet (an indexed anti-join, so the pass stays cheap), plus
  *  incarnations whose claim went stale (an interrupted start), marked by `stale_claim`. */
@@ -396,10 +397,10 @@ export async function claimIssueSettle(data: DataLayer, run: MergedRunRow, token
   const claim = `${ISSUE_SETTLE_CLAIM}:${token}`;
   const db = data.open();
   if (run.stale_claim) {
-    const res = await db.exec(`UPDATE feature_issue_settles SET settle_key = ?, created_at = ? WHERE feature_key = ? AND run_process_key = ? AND settle_key = ?`, [claim, now, run.feature_key, run.process_key, run.stale_claim]);
+    const res = await db.exec(`UPDATE feature_issue_settles SET settle_key = ?, created_at = ?, repo = ?, issue_number = ?, pr_key = ? WHERE feature_key = ? AND run_process_key = ? AND settle_key = ?`, [claim, now, run.repo, run.issue_number, run.pr_key, run.feature_key, run.process_key, run.stale_claim]);
     return res.changed > 0;
   }
-  const res = await db.exec(`INSERT OR IGNORE INTO feature_issue_settles (feature_key, run_process_key, settle_key, created_at) VALUES (?, ?, ?, ?)`, [run.feature_key, run.process_key, claim, now]);
+  const res = await db.exec(`INSERT OR IGNORE INTO feature_issue_settles (feature_key, run_process_key, settle_key, created_at, repo, issue_number, pr_key) VALUES (?, ?, ?, ?, ?, ?, ?)`, [run.feature_key, run.process_key, claim, now, run.repo, run.issue_number, run.pr_key]);
   return res.changed > 0;
 }
 
@@ -473,10 +474,20 @@ export async function settleRunStillOwns(data: DataLayer, featureKey: string, ru
   if (!row || row.process_key !== runProcessKey || row.status !== "merged") return false;
   // A case-variant sibling incarnation (`Owner/Repo#7` vs `owner/repo#7`) of the same issue that is live — or
   // whose liveness is unknown (fail closed) — owns the remaining scope: suppress automated settlement.
-  const [live] = await db.query<{ n: number }>(
-    `SELECT COUNT(*) AS n FROM feature_runs WHERE feature_key = ? COLLATE NOCASE AND feature_key <> ? AND status NOT IN (${SETTLE_DEAD_SIBLING_STATUSES.map(() => "?").join(", ")})`,
-    [featureKey, featureKey, ...SETTLE_DEAD_SIBLING_STATUSES],
-  );
+  // Read the sibling's TRACKING status (`feature_runs__tracking.derived_status`): a terminated instance
+  // keeps a live-looking base `status` (e.g. `running`) while its derived status is `abandoned`, so the
+  // base column would suppress settlement forever. Falls back to the base row only where the managed
+  // VIEW is not provisioned.
+  const dead = SETTLE_DEAD_SIBLING_STATUSES.map(() => "?").join(", ");
+  const { view, statusColumn } = trackingTargetFor("feature_runs");
+  const siblings = (table: string, col: string) =>
+    db.query<{ n: number }>(`SELECT COUNT(*) AS n FROM ${table} WHERE feature_key = ? COLLATE NOCASE AND feature_key <> ? AND COALESCE(${col}, '') NOT IN (${dead})`, [featureKey, featureKey, ...SETTLE_DEAD_SIBLING_STATUSES]);
+  let live: { n: number } | undefined;
+  try {
+    [live] = await siblings(view, statusColumn);
+  } catch {
+    [live] = await siblings("feature_runs", "status");
+  }
   if ((live?.n ?? 0) > 0) return false;
   // An epic (plan) admitted for the same issue — any case variant — that is not terminal owns the remaining
   // scope too: `startPlan` never touches the merged feature row, so the feature fence alone misses it. Plan
@@ -536,8 +547,9 @@ export async function resolveSettleTarget(data: DataLayer, settleInstanceKey: st
   if (keys.length === 0) return null;
   const rows = await data
     .open()
-    .query<{ feature_key: string; run_process_key: string; repo: string; issue_number: number; pr_key: string | null }>(
-      `SELECT s.feature_key, s.run_process_key, fr.repo, fr.issue_number, fr.pr_key FROM feature_issue_settles s JOIN feature_runs fr ON fr.feature_key = s.feature_key WHERE s.settle_key IN (${keys.map(() => "?").join(", ")})`,
+    .query<{ feature_key: string; run_process_key: string; repo: string | null; issue_number: number | null; pr_key: string | null }>(
+      // The claim-time snapshot — never the run row, whose `pr_key` a redispatch replaces with the successor's.
+      `SELECT s.feature_key, s.run_process_key, s.repo, s.issue_number, s.pr_key FROM feature_issue_settles s WHERE s.settle_key IN (${keys.map(() => "?").join(", ")})`,
       keys,
     );
   const row = rows[0];
@@ -545,4 +557,13 @@ export async function resolveSettleTarget(data: DataLayer, settleInstanceKey: st
   const [prRepo, prNum] = (row.pr_key ?? "").split("#");
   const deliveredPrs = prRepo && prNum ? `https://github.com/${prRepo}/pull/${prNum}` : "";
   return { featureKey: row.feature_key, runProcessKey: row.run_process_key, repo: row.repo, issueNumber: Number(row.issue_number), deliveredPrs };
+}
+
+/** Was this settle instance (or its claim) retired by a false-merge retraction? Its delayed job then ends
+ *  without GitHub writes rather than failing on the released/replaced ledger row. */
+export async function isRetiredSettle(data: DataLayer, settleInstanceKey: string, settleClaim = ""): Promise<boolean> {
+  const keys = [settleInstanceKey, settleClaim ? `${ISSUE_SETTLE_CLAIM}:${settleClaim}` : ""].filter((k) => k !== "");
+  if (keys.length === 0) return false;
+  const rows = await data.open().query<{ n: number }>(`SELECT COUNT(*) AS n FROM feature_issue_settle_retirements WHERE settle_key IN (${keys.map(() => "?").join(", ")})`, keys);
+  return (rows[0]?.n ?? 0) > 0;
 }

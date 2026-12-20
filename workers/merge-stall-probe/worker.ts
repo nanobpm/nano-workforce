@@ -19,12 +19,13 @@
 import type { AppJobHandler, DataLayer, EngineClient } from "@nanobpm/urban";
 import { isBehindBaseUpdatePending } from "../../app/behindBaseRemedy.ts";
 import { classifyMergeability, classifyPrLiveness, fetchPrState, type GithubRequiredCheck, outstandingRequiredChecks, type PrState } from "../../app/github.ts";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { DEFAULT_CHECKS_PENDING_TIMEOUT } from "../../app/mergeableWait.ts";
 import { replayableSkewRoute, routedRow } from "../../app/mergeGroupSkew.ts";
 import { loadMergeProtocolChecked, type MergeProtocol, withGithubRequiredChecks } from "../../app/mergeProtocol.ts";
+import { mergeLaneDecisionForPr, parseTogglePending, trackConflictHotspot } from "../../app/mergeStage.ts";
 import { claimMergeWorkLock, commitMergeWork } from "../../app/repoLockStore.ts";
 import { isoDurationToMs } from "../../app/reviewWait.ts";
-import { mergeLaneDecisionForPr, parseTogglePending } from "../../app/service.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
 // Input typed off the model data envelope (`MergeStallProbeIn` in merge-loop.bpmn) — ADR 0040.
@@ -79,6 +80,10 @@ export interface StallProbeDeps {
    *  the repo mutex and records the claim (`waiting_merge` → `merging`). False → keep waiting. Optional
    *  so GitHub-only tests need not stub it. */
   commitWork?: (data: DataLayer, engine: EngineClient | null, prKey: string, mergeState: string, processKey?: string | null) => Promise<boolean>;
+  /** Issue #1498 (PR #1506 review): record a conflict episode for the hot-spot tracker. The probe can
+   * route a conflict straight to rebase without another poller `waiting_merge` scan, so it must feed the
+   * SAME idempotent recorder the poller uses. Fire-and-forget; never affects routing. */
+  recordConflict: (data: Parameters<typeof trackConflictHotspot>[0], repo: string, prNumber: number, headSha: string, token: string) => void;
 }
 
 /** Verdicts whose `gw-mergeable` arm runs merge work under the repo lock (merge, CI-fix, rebase). */
@@ -180,6 +185,7 @@ const realDeps: StallProbeDeps = {
       undefined,
       processKey,
     ),
+  recordConflict: (data, repo, prNumber, headSha, token) => void trackConflictHotspot(data, repo, prNumber, headSha, token),
 };
 
 export function makeHandler(deps: StallProbeDeps): AppJobHandler<In, Out> {
@@ -245,6 +251,18 @@ export function makeHandler(deps: StallProbeDeps): AppJobHandler<In, Out> {
     // from an earlier round must not survive into `gw-merge-stall`'s bypass-cap condition.
     return { mergeState: "ready", updatePending: false, failingChecks: 0, failingChecksList: "", reviewThreads: 0, pendingChecks: 0, ...account(st.headRefOid || null, "ready", []) };
   }
+  // Key on GitHub's DIRTY state, not the routing verdict: a DIRTY head with a red required check
+  // classifies as `blocked`, yet it is still a conflict episode (PR #1506 review).
+  // Recorded BEFORE the lock gate (PR #1506 review): a failed reacquire must not drop an episode GitHub
+  // already reported — the head may move before the lock is back. Recording never routes merge work.
+  if (st.mergeStateStatus === "DIRTY" && st.headRefOid) {
+    try {
+      deps.recordConflict(app.data, repo, prNumber, st.headRefOid, token);
+    } catch {
+      // Advisory tracking must never change the merge routing.
+    }
+  }
+
   // LOCK GATE (issue #1316 review), mirroring the poller's: a PR resumed after a dependency-wait
   // timeout may still have its shared repo-lock hold parked. Until it is taken back, every remediation
   // arm (merge, fix-ci, rebase) is off limits, so surface `waiting`. `updatePending: true` keeps
@@ -357,4 +375,4 @@ export function makeHandler(deps: StallProbeDeps): AppJobHandler<In, Out> {
 
 const handler: AppJobHandler<In, Out> = makeHandler(realDeps);
 
-export default handler;
+export default retryingGithubWorker(handler);

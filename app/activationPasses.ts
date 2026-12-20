@@ -1,0 +1,641 @@
+// nano-workforce — Job-activation, incident and capacity/usage sampling passes.
+//
+// Extracted from app/service.ts (issue #1473): one canonical home per poller pass/area, so
+// unrelated changes no longer overlap on a single file. `app/service.ts` keeps only `pollOnce`.
+
+import type { DataLayer, EngineClient } from "@nanobpm/urban";
+import { AGENT_SLA_JOB_TYPES, agentJobAttempts, deliveryNodeActivationJobType, pruneAgentActivationLedger, recordAgentJobAttempt, recordAgentJobObservation } from "./agentActivationLedger.ts";
+import { currentClaimRegistry } from "./agentic/claim-registry.ts";
+import { currentPresenceRegistry } from "./agentic/families/presence.family.ts";
+import { type CapacityJob, deriveCapacityState, isAgentJobType, recordCapacitySamples, rollupCapacity } from "./capacity.ts";
+import { TERMINAL_STATUSES } from "./delivery.ts";
+import { DELIVERY_GRAPH_PROCESS_ID, isDeliveryHostDelegateJobType } from "./deliveryGraphCompiler.ts";
+import { DELIVERY_GRAPH_TERMINAL_STATUSES, deliveryGraphRuns, deliveryGraphRunsTracking, effectiveDeliveryRunStatus } from "./deliveryGraphRun.ts";
+import { type EngineHeaderSource, type EngineRest, engineHeaderSource, resolveEngineHeaders } from "./engineAuth.ts";
+import { searchDescendantInstanceKeys } from "./escalationPasses.ts";
+import { featureRunsTracking, projectFeatureLease } from "./feature.ts";
+import { flushGithubCalls, recordRateLimitSamples, rollupGithubUsage } from "./githubUsage.ts";
+import type { JobSearchItem } from "./mergeStage.ts";
+import { prs, prsTracking } from "./prSubmit.ts";
+import { hasPendingTerminalFinalization, retryPendingTerminalFinalization } from "./prTermination.ts";
+import { retireTerminalReviewWait } from "./reviewStage.ts";
+import { AGENT_JOB_TYPES_BY_STATUS, now } from "./serviceConfig.ts";
+
+
+/** One agent-activation ledger poll pass (issue #879). Unlike {@link pollJobActivationImpl} (which
+ * tracks only the review-round for the pages grid), this records — for EVERY bounded agent job type —
+ * whether a worker ever picked the job up, into the durable `agent_job_activations` ledger. When an
+ * agent-task SLA boundary later cancels a job, the job's engine state is gone, so the escalation
+ * recorder cannot ask the engine whether it was ever activated; this ledger, captured WHILE the job is
+ * live, is what lets the escalation distinguish a NEVER-ACTIVATED (queue-starved) job from an
+ * ACTIVATED-but-hung one.
+ *
+ * It reads the same activation signal as the review-round pass: the Camunda-8 `/v2/jobs/search` wire
+ * API collapses Activated -> CREATED (no ACTIVATED enum), so a leased job is recognised by its
+ * `worker`/`deadline` fields. One paged search across all bounded agent types per pass upserts the
+ * ledger by (processInstanceKey, type), keyed to the current attempt by `jobKey`. Best-effort: a
+ * transport failure leaves the ledger untouched and the next pass retries. */
+export async function pollAgentActivations(
+  data: DataLayer,
+  engineRest: EngineRest,
+) {
+  const base = engineRest.restAddress.replace(/\/+$/, "");
+  const headers = engineHeaderSource({ "content-type": "application/json" }, engineRest.auth);
+  await pollAgentActivationsImpl(data, base, headers);
+}
+
+/** Testable core of {@link pollAgentActivations}: query the engine for every CREATED bounded-agent job
+ * and upsert the activation ledger. Split out so tests can drive it with a stubbed `fetch`. */
+export async function pollAgentActivationsImpl(
+  data: DataLayer,
+  base: string,
+  headers: EngineHeaderSource,
+) {
+  // Page through EVERY matching open job: a single first-page read would, under fleet saturation, let
+  // long-lived jobs occupy the page on every pass while later jobs time out with their activation never
+  // recorded — exactly when the never-started/hung distinction matters most. Mirror the paging contract
+  // the other engine sweeps use (`page: { from, limit }`, stop on a short page). (#881 review)
+  const limit = 200;
+  let from = 0;
+  // Issue #1262: the open agent jobs this sweep sees also feed the capacity sampler (no extra call).
+  const seen: CapacityJob[] = [];
+  const liveJobKeys: string[] = [];
+  let complete = false;
+  let observationFailed = false;
+  for (let guard = 0; guard < 1000; guard++) {
+    let items: JobSearchItem[] = [];
+    try {
+      const res = await fetch(`${base}/jobs/search`, {
+        method: "POST",
+        headers: await resolveEngineHeaders(headers),
+        // ONE canonical sweep (no type filter): fixed-type agent jobs AND delivery-graph agent leaves
+        // (arbitrary types) are classified per item below, so no job is fetched or recorded twice.
+        // A queued and a leased job both project to CREATED (no ACTIVATED enum); the `worker` field
+        // discriminates them at upsert time.
+        body: JSON.stringify({
+          filter: { state: "CREATED" },
+          page: { from, limit },
+        }),
+      });
+      if (!res.ok) return; // engine unhappy → keep the ledger as-is, retry next pass
+      // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
+      const body = (await res.json()) as { items?: JobSearchItem[] };
+      items = body.items ?? [];
+    } catch (err) {
+      console.error(`[poller] agent-activation search: ${err}`);
+      return;
+    }
+    for (const j of items) {
+      const key = agentActivationLedgerKey(j);
+      const pik = j.processInstanceKey ?? "";
+      // Capacity (issue #1262) covers EVERY agent job, not only SLA-ledgered ones: a non-SLA agent
+      // job (e.g. `senior:plan`) skips the SLA ledger but still records its attempt and is sampled.
+      if (pik.length === 0 || (key == null && !isAgentJobType(j.type ?? ""))) continue;
+      const worker = typeof j.worker === "string" && j.worker.length > 0 ? j.worker : null;
+      const jobKey = typeof j.jobKey === "string" && j.jobKey.length > 0 ? j.jobKey : null;
+      if (jobKey) liveJobKeys.push(jobKey);
+      try {
+        const stamp = now(); // per-observation, never a pass-start stamp
+        if (key != null) {
+          await recordAgentJobObservation(data, { processInstanceKey: pik, jobType: key, worker, jobKey, now: stamp });
+        } else if (jobKey) {
+          await recordAgentJobAttempt(data, { processInstanceKey: pik, jobType: j.type ?? "", worker, jobKey, now: stamp });
+        }
+        const attempt = jobKey ? await agentJobAttempts(data).get(jobKey) : undefined;
+        seen.push({ type: j.type ?? "", worker, firstSeenAt: attempt?.first_seen_at ?? null, agent: true });
+      } catch (err) {
+        console.error(`[poller] agent-activation upsert ${pik}:${key}: ${err}`);
+        observationFailed = true; // this job is missing from `seen`: the sweep is no longer a full picture
+      }
+    }
+    if (items.length < limit) {
+      complete = true;
+      break; // last page
+    }
+    from += items.length;
+  }
+  // Only a COMPLETE sweep is a true picture of the queue; a partial one would record a false drop.
+  // An observation failure drops a fetched job from `seen`, which would also read as a false drop.
+  if (complete && !observationFailed) sampleCapacity(data, seen, Date.now(), liveJobKeys);
+}
+
+let lastGithubUsageRollupHour = -1;
+
+/** One poller tick of GitHub quota observability (issue #1345): store the `GET /rate_limit` body's pool
+ * samples change-only, persist the buffered nwf call records, and fold complete hours into the hourly
+ * rollup (at most once per hour, retried next pass on a deferral). Advisory and best-effort — a failure
+ * is logged, never thrown into the poll loop. */
+export function sampleGithubUsage(data: DataLayer, rateLimitBody: unknown, nowMs: number): void {
+  const db = typeof data.source === "function" ? data.source()?.db : undefined;
+  if (!db) return;
+  try {
+    if (rateLimitBody !== null && rateLimitBody !== undefined) recordRateLimitSamples(db, rateLimitBody, new Date(nowMs).toISOString());
+    flushGithubCalls(db);
+    const hour = Math.floor(nowMs / 3_600_000);
+    if (hour !== lastGithubUsageRollupHour && !rollupGithubUsage(db, nowMs).deferred) lastGithubUsageRollupHour = hour;
+  } catch (err) {
+    console.error(`[poller] github usage sample: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+let lastCapacityRollupHour = -1;
+
+/** Issue #1262: write the change-only capacity sample for this pass and, once per hour, fold complete
+ * hours into `capacity_hourly` and prune the raw samples and the activation ledger. Best-effort. */
+export function sampleCapacity(
+  data: DataLayer,
+  jobs: readonly CapacityJob[],
+  nowMs: number,
+  liveJobKeys: readonly string[] = [],
+): void {
+  const db = typeof data.source === "function" ? data.source()?.db : undefined;
+  if (!db) return;
+  try {
+    const registry = currentPresenceRegistry();
+    const claims = currentClaimRegistry();
+    const workers = registry
+      ? registry.snapshot(claims ? { jobKeysFor: (i) => claims.jobKeysFor(i) } : {}).workers.map((w) => ({
+          instance: w.instance,
+          host: w.host,
+          live: w.live,
+          busy: w.jobKeys.length > 0,
+        }))
+      : [];
+    const state = deriveCapacityState(jobs, workers, { now: nowMs, baseTypes: AGENT_SLA_JOB_TYPES });
+    recordCapacitySamples(db, state, new Date(nowMs).toISOString());
+    const hour = Math.floor(nowMs / 3_600_000);
+    // Advance the hour marker only after the rollup actually ran: a deferral (another transaction
+    // open on the shared connection) or a throw retries on the next pass, not next hour.
+    if (hour !== lastCapacityRollupHour && !rollupCapacity(db, nowMs).deferred) {
+      pruneAgentActivationLedger(db, nowMs, liveJobKeys);
+      lastCapacityRollupHour = hour;
+    }
+  } catch (err) {
+    console.error(`[poller] capacity sample: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+/** The activation-ledger key for one open job, or `null` when the job is not SLA-bounded. A
+ * delivery-graph agent leaf (`<el>_task` in a `delivery-graph-<digest>` definition, issue #1016) is
+ * keyed node-qualified via {@link deliveryNodeActivationJobType} — EXCLUSIVELY, even when its type is
+ * also a fixed {@link AGENT_SLA_JOB_TYPES} type — so parallel same-type nodes stay distinct and no job
+ * is recorded under two keys. Any other job is keyed by its type iff that type is a bounded agent type. */
+export function agentActivationLedgerKey(j: JobSearchItem): string | null {
+  const jobType = j.type ?? "";
+  if (jobType.length === 0) return null;
+  const el = j.elementId ?? "";
+  const def = j.processDefinitionId ?? "";
+  if (def.startsWith(`${DELIVERY_GRAPH_PROCESS_ID}-`) && el.endsWith("_task")) {
+    // Issue #1262: only AGENT leaves — a `wait` node's `pr.readiness-probe` never "activates".
+    // Classified by the compiler's node-kind delegate table, not job-type spelling: an agent node's
+    // type need not be `<rank>:<task>`.
+    return isDeliveryHostDelegateJobType(jobType) ? null : deliveryNodeActivationJobType(jobType, el);
+  }
+  return AGENT_SLA_JOB_TYPES.includes(jobType) ? jobType : null;
+}
+
+/** One job-activation poll pass. The `converging` status means the process is parked at a
+ * convergence-agent service task (`review-round`'s `senior:pr-review`, or `adversarial-review`'s
+ * `senior:adversarial-review` — issue #844) with a job outstanding — but it does not say whether an
+ * external agent has *activated* (leased) that job yet. This pass reads that off the engine's
+ * Camunda-8 `/v2/jobs/search`: an activated job carries a leasing `worker` + a lock `deadline`; a
+ * merely-created (queued) one carries neither. (The wire `state` can't tell them apart — Camunda's
+ * JobStateEnum has no ACTIVATED value, so the engine projects Activated -> CREATED; the
+ * `worker`/`deadline` fields are the compatible activation signal.)
+ *
+ * It writes `active_worker` + `lease_until` onto the PR row so the pages surface can show
+ * "agent working" vs "queued (awaiting an agent)", updating (and bumping `updated_at`) only on
+ * an actual change so a steady state doesn't churn the grid. Best-effort: any transport failure
+ * leaves the last-known values untouched and the next pass retries. */
+export async function pollJobActivation(
+  data: DataLayer,
+  engineRest: EngineRest,
+) {
+  const base = engineRest.restAddress.replace(/\/+$/, "");
+  const headers = engineHeaderSource({ "content-type": "application/json" }, engineRest.auth);
+  await pollJobActivationImpl(data, base, headers);
+  await pollFeatureJobActivationImpl(data, base, headers);
+}
+
+/** Testable core of {@link pollJobActivation}: given the normalised `base` URL and prepared auth
+ * `headers`, reconcile every `converging` PR row against the engine's open convergence-agent jobs.
+ * Split out so tests can exercise the reconciliation with a stubbed `fetch` without re-deriving
+ * transport wiring. */
+export async function pollJobActivationImpl(
+  data: DataLayer,
+  base: string,
+  headers: EngineHeaderSource,
+) {
+  const all = await prsTracking(data).all();
+  for (const pr of all) {
+    // Only a `converging` PR has a live convergence-agent job. Any other status with a stale worker
+    // set (e.g. it just moved to `waiting_review`) gets cleared so the grid can't show a
+    // phantom "agent working". ADR-0065: classify on the DERIVED status, not the base transient —
+    // a PR whose instance was terminated out-of-band keeps its base `status` frozen at `converging`
+    // but reads `abandoned` on `derived_status`, so a base read would leave `active_worker`/
+    // `lease_until` set on a dead run (a phantom "agent working"). Writes stay on the base `prs`.
+    const agentJobTypes = AGENT_JOB_TYPES_BY_STATUS[pr.derived_status ?? ""];
+    if (!agentJobTypes) {
+      if (pr.active_worker || pr.lease_until) {
+        await prs(data).update(pr.pr_key, {
+          active_worker: null,
+          lease_until: null,
+          updated_at: now(),
+        });
+      }
+      continue;
+    }
+    // A `converging` PR without a `process_key` has no engine instance to query (creation
+    // failed or is mid-transition), so clear any stale activation lease before skipping —
+    // otherwise the grid could show a phantom "agent working".
+    if (!pr.process_key) {
+      if (pr.active_worker || pr.lease_until) {
+        await prs(data).update(pr.pr_key, {
+          active_worker: null,
+          lease_until: null,
+          updated_at: now(),
+        });
+      }
+      continue;
+    }
+
+    let worker: string | null = null;
+    let leaseUntil: string | null = null;
+    try {
+      const res = await fetch(`${base}/jobs/search`, {
+        method: "POST",
+        headers: await resolveEngineHeaders(headers),
+        body: JSON.stringify({
+          filter: {
+            // ANY convergence-agent job type: the loop moves between `review-round`
+            // (`senior:pr-review`) and `adversarial-review` (`senior:adversarial-review`) without
+            // leaving `converging`, so filtering on only one would clear the lease mid-handoff and
+            // report "queued" while the other agent is actively working (issue #845 review).
+            type: { $in: [...agentJobTypes] },
+            processInstanceKey: pr.process_key,
+            state: "CREATED",
+          },
+          page: { limit: 20 },
+        }),
+      });
+      if (!res.ok) continue; // engine unhappy → keep last-known, retry next pass
+      // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
+      const body = (await res.json()) as { items?: JobSearchItem[] };
+      // An open job with a leasing worker means an agent has activated it. Prefer the one with
+      // the latest deadline if several are open (there is normally at most one). Re-filter on the
+      // job type defensively in case the wire `$in` filter is ignored, so a non-agent job (e.g. an
+      // internal `pr.*` worker) can never masquerade as a leasing convergence agent.
+      const activated = latestLeasedJob(body.items ?? [], agentJobTypes);
+      if (activated) {
+        worker = activated.worker ?? null;
+        leaseUntil = activated.deadline ?? null;
+      }
+    } catch (err) {
+      console.error(`[poller] job-activation ${pr.pr_key}: ${err}`);
+      continue;
+    }
+
+    if (worker !== (pr.active_worker ?? null) || leaseUntil !== (pr.lease_until ?? null)) {
+      await prs(data).update(pr.pr_key, {
+        active_worker: worker,
+        lease_until: leaseUntil,
+        updated_at: now(),
+      });
+    }
+  }
+}
+
+/** Lease precedence — the ONE rule both job-activation passes share (issue #1071 review): among open
+ * jobs of an allowed type that carry a leasing `worker`, the one with the LATEST lock `deadline` wins,
+ * compared as instants (`Date.parse`), not strings, so differing ISO precisions/offsets order
+ * correctly. A leased job with an unparseable/absent deadline ranks below any dated one; ties keep the
+ * first-seen job, so the result is independent of nothing but the engine's order on exact ties.
+ * Unleased (queued) jobs and other types never win. */
+export function latestLeasedJob(items: readonly JobSearchItem[], types: readonly string[]): JobSearchItem | undefined {
+  let best: JobSearchItem | undefined;
+  let bestAt = Number.NEGATIVE_INFINITY;
+  for (const j of items) {
+    if (typeof j.worker !== "string" || j.worker.length === 0 || !types.includes(j.type ?? "")) continue;
+    const parsed = j.deadline ? Date.parse(j.deadline) : Number.NaN;
+    const at = Number.isNaN(parsed) ? Number.NEGATIVE_INFINITY : parsed;
+    if (!best || at > bestAt) {
+      best = j;
+      bestAt = at;
+    }
+  }
+  return best;
+}
+
+/** The implement-cell agent job type a feature run's lease is read from (issue #1071). */
+const FEATURE_AGENT_JOB_TYPE = "senior:feature";
+
+/** Job-activation pass for FEATURE runs (issue #1071): before a feature opens its PR there is no
+ * tracked PR row, so the implementation agent's lease is invisible to the run lookup. For every
+ * `running` feature this resolves the open `senior:feature` job across the feature instance and its
+ * callActivity descendants (the `implement-cell` child) and projects the leasing `worker` + lock
+ * `deadline` onto `feature_runs.active_worker`/`lease_until` — writing only on change. A non-running
+ * run with a stale lease is cleared. Best-effort: a transport failure keeps the last-known values. */
+export async function pollFeatureJobActivationImpl(
+  data: DataLayer,
+  base: string,
+  headers: EngineHeaderSource,
+) {
+  for (const run of await featureRunsTracking(data).all()) {
+    const clear = async () => {
+      if (run.active_worker || run.lease_until) {
+        await projectFeatureLease(data, run.feature_key, run.process_key ?? null, run.status, null, null);
+      }
+    };
+    if (run.derived_status !== "running" || !run.process_key) {
+      await clear();
+      continue;
+    }
+    const walk = await searchDescendantInstanceKeys(base, headers, run.process_key);
+    const instances = [run.process_key, ...walk.keys];
+    const items: JobSearchItem[] = [];
+    let failed = false;
+    for (const key of instances) {
+      try {
+        const res = await fetch(`${base}/jobs/search`, {
+          method: "POST",
+          headers: await resolveEngineHeaders(headers),
+          body: JSON.stringify({
+            filter: { type: FEATURE_AGENT_JOB_TYPE, processInstanceKey: key, state: "CREATED" },
+            page: { limit: 20 },
+          }),
+        });
+        if (!res.ok) {
+          failed = true;
+          break;
+        }
+        // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
+        const body = (await res.json()) as { items?: JobSearchItem[] };
+        items.push(...(body.items ?? []));
+      } catch (err) {
+        console.error(`[poller] feature job-activation ${run.feature_key}: ${err}`);
+        failed = true;
+        break;
+      }
+    }
+    // An incomplete view can't prove absence — keep last-known and retry next pass.
+    if (failed) continue;
+    const activated = latestLeasedJob(items, [FEATURE_AGENT_JOB_TYPE]);
+    // A queued (unleased) job in a partial walk doesn't prove no lease exists in the unvisited
+    // hierarchy — only a positively-found lease may overwrite last-known on an incomplete walk.
+    if (!walk.complete && !activated) continue;
+    const worker = activated?.worker ?? null;
+    const leaseUntil = activated?.deadline ?? null;
+    if (worker !== (run.active_worker ?? null) || leaseUntil !== (run.lease_until ?? null)) {
+      await projectFeatureLease(data, run.feature_key, run.process_key, run.status, worker, leaseUntil);
+    }
+  }
+}
+
+/** The subset of a Camunda-8 `/v2/incidents/search` result item this app reads. `incidentKey` is
+ * the unique incident id; `errorType` the machine fault class (e.g. `JOB_NO_RETRIES`);
+ * `errorMessage` is the human-readable fault; `state` is the incident lifecycle (`ACTIVE` while it
+ * parks the token, `RESOLVED` once cleared); `creationTime` orders concurrent incidents and is
+ * surfaced as the incident's `since`. */
+export interface IncidentSearchItem {
+  incidentKey?: string;
+  errorType?: string | null;
+  errorMessage?: string | null;
+  state?: string;
+  creationTime?: string | null;
+  /** The job the incident sits on (a `JOB_NO_RETRIES` incident parks until that job carries
+   * retries again) — the handle the `retryIncident` action bumps. */
+  jobKey?: string;
+}
+
+/** The four mirrored incident columns every incident-watched aggregate carries (PRs since #94/#931,
+ * delivery-graph runs since #931). All-or-nothing: a row with no ACTIVE incident reads NULL on all
+ * four. */
+interface IncidentMirror {
+  incident_key: string | null;
+  incident_type: string | null;
+  incident_message: string | null;
+  incident_since: string | null;
+}
+
+/** Pick the ACTIVE incident to mirror for one instance: the OLDEST active one (the first thing that
+ * broke — a stable choice if the instance somehow parks more than one). Re-filters on state
+ * defensively in case the wire filter is ignored. An incident with no `creationTime` sorts *last*,
+ * so a missing timestamp can never masquerade as the oldest. Returns null when none is active. */
+export function oldestActiveIncident(items: IncidentSearchItem[] | undefined): IncidentSearchItem | null {
+  return (
+    (items ?? [])
+      .filter((i) => (i.state ?? "ACTIVE") === "ACTIVE")
+      .sort((a, b) => (a.creationTime ?? "\uffff").localeCompare(b.creationTime ?? "\uffff"))[0] ?? null
+  );
+}
+
+/** Query the engine for the OLDEST ACTIVE incident on one process instance. Returns the incident,
+ * `null` when the instance has no active incident, or `undefined` when the transport failed (the
+ * caller keeps the last-known mirror and retries next pass — a failed query must never clear a real
+ * incident nor invent one). */
+export async function fetchActiveIncident(
+  base: string,
+  headers: EngineHeaderSource,
+  processInstanceKey: string,
+): Promise<IncidentSearchItem | null | undefined> {
+  try {
+    const res = await fetch(`${base}/incidents/search`, {
+      method: "POST",
+      headers: await resolveEngineHeaders(headers),
+      body: JSON.stringify({
+        filter: { processInstanceKey, state: "ACTIVE" },
+        page: { limit: 20 },
+      }),
+    });
+    if (!res.ok) return undefined; // engine unhappy → unknown, retry next pass
+    // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
+    const body = (await res.json()) as { items?: IncidentSearchItem[] };
+    return oldestActiveIncident(body.items);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Incident-surfacing poll pass (issue #94; enriched and extended to delivery-graph runs in issue
+ * #931). A convergence, merge, or delivery-graph process instance can hit a *technical* incident —
+ * an unhandled engine error that parks the token — and nothing on the record row reflected it: the
+ * grid kept showing the last workflow status (`converging`, `merging`, `running`, …) while the run
+ * was actually dead in the water (a PR sat "converging" all day on an incident; on the engine host two loops
+ * sat dead for 1.3h/5h before anyone found them via a hand-run engine query).
+ *
+ * This pass reads the engine's Camunda-8 `/v2/incidents/search` for each tracked record that still
+ * has a live instance (has a `process_key`, non-terminal derived status) and mirrors an ACTIVE
+ * incident onto four orthogonal columns — `incident_key`, `incident_type`, `incident_message`,
+ * `incident_since` — leaving `status` untouched. An incident is a cross-cutting liveness fault, not
+ * a workflow stage, so it must not overload the status machine (`/status` derives the `incident`
+ * overlay at READ time — see `activePrs`/`activeDeliveries`). Clearing is idempotent: when the
+ * instance has no active incident (resolved, or never had one) the columns are nulled, so an
+ * incident raised or resolved out-of-band converges to the truth on the next pass. Best-effort
+ * transport: a failed query leaves the last-known values untouched and the next pass retries.
+ * Updates (and bumps `updated_at`) only on an actual change so a steady state doesn't churn the
+ * grid. */
+export async function pollIncidents(
+  data: DataLayer,
+  engineRest: EngineRest,
+  finish?: IncidentPrFinisher,
+) {
+  const base = engineRest.restAddress.replace(/\/+$/, "");
+  const headers = engineHeaderSource({ "content-type": "application/json" }, engineRest.auth);
+  await pollIncidentsImpl(data, base, headers, finish);
+}
+
+/** Testable core of {@link pollIncidents}: given the normalised `base` URL and prepared auth
+ * `headers`, reconcile every incident-watched record row (PRs and delivery-graph runs) against the
+ * engine's active incidents. Split out so tests can exercise the reconciliation with a stubbed
+ * `fetch` without re-deriving transport wiring. */
+export async function pollIncidentsImpl(
+  data: DataLayer,
+  base: string,
+  headers: EngineHeaderSource,
+  finish?: IncidentPrFinisher,
+) {
+  await reconcilePrIncidents(data, base, headers, finish);
+  await reconcileDeliveryIncidents(data, base, headers);
+}
+
+/** The PR half of {@link pollIncidentsImpl}: mirror the oldest ACTIVE incident of each live PR
+ * instance onto the PR row's four incident columns. */
+async function reconcilePrIncidents(
+  data: DataLayer,
+  base: string,
+  headers: EngineHeaderSource,
+  finish?: IncidentPrFinisher,
+) {
+  const all = await prsTracking(data).all();
+  for (const pr of all) {
+    // No live instance to inspect (never created, mid-transition, or terminal — the run has
+    // finished or was given up, so its instance is gone) → make sure no stale incident lingers on
+    // the row, then move on. ADR-0065: classify on the DERIVED terminal edge, not the base transient
+    // — a PR terminated out-of-band keeps its base `status` frozen at `converging` but reads
+    // `abandoned` on `derived_status`, so a base read would keep reconciling incidents against a dead
+    // instance. Reuses the canonical `TERMINAL_STATUSES` so incident logic can't drift from the rest
+    // of the status machine. Writes stay on the base `prs`.
+    if (!pr.process_key || TERMINAL_STATUSES.includes(pr.derived_status)) {
+      if (finish && hasPendingTerminalFinalization(pr)) {
+        await retryPendingTerminalFinalization(data, finish.engine, pr, finish.token).catch((err) => {
+          console.error(`[poller] incidents ${pr.pr_key}: finish pending retirement failed: ${err}`);
+        });
+      }
+      await clearIncidentMirror(pr, (patch) => prs(data).update(pr.pr_key, patch));
+      continue;
+    }
+
+    let active: IncidentSearchItem | null | undefined;
+    try {
+      active = await fetchActiveIncident(base, headers, pr.process_key);
+    } catch (err) {
+      console.error(`[poller] incidents ${pr.pr_key}: ${err}`);
+      continue;
+    }
+    if (active === undefined) continue; // transport unhappy → keep last-known, retry next pass
+
+    // Issue #1023: an incident on a loop whose PR is already merged/closed is not a fault to surface
+    // but a FINISHED PR — typically an agent job that could not provision because the merged PR's
+    // head branch was deleted. End the loop as merged/closed instead of leaving a dead-end incident.
+    // Reuses the ONE terminal-PR retirement (cancel via terminatePrLoop, then merged/abandoned row).
+    if (active && finish) {
+      const retired = await retireTerminalReviewWait(data, finish.engine, pr, finish.token, "incident").catch((err) => {
+        console.error(`[poller] incidents ${pr.pr_key}: retire finished PR failed: ${err}`);
+        return null;
+      });
+      if (retired === true) {
+        await clearIncidentMirror(pr, (patch) => prs(data).update(pr.pr_key, patch));
+        continue;
+      }
+    }
+
+    await writeIncidentMirror(pr, active, (patch) => prs(data).update(pr.pr_key, patch));
+  }
+}
+
+/** What {@link pollIncidentsImpl} needs to retire an incidented loop whose PR is finished (#1023):
+ * the engine and GitHub token the canonical {@link retireTerminalReviewWait} retirement uses. */
+export interface IncidentPrFinisher {
+  engine: EngineClient;
+  token: string;
+}
+
+/** The delivery-graph half of {@link pollIncidentsImpl} (issue #931): a delivery RUN's instance
+ * parks on an incident exactly as a convergence loop does, and was just as invisible — `/status`
+ * kept reporting `running`. Mirror onto the run row's four incident columns. */
+async function reconcileDeliveryIncidents(
+  data: DataLayer,
+  base: string,
+  headers: EngineHeaderSource,
+) {
+  const terminal: readonly string[] = DELIVERY_GRAPH_TERMINAL_STATUSES;
+  const all = await deliveryGraphRunsTracking(data).all();
+  for (const run of all) {
+    if (!run.process_key || terminal.includes(effectiveDeliveryRunStatus(run))) {
+      await clearIncidentMirror(run, (patch) => deliveryGraphRuns(data).update(run.run_key, patch));
+      continue;
+    }
+
+    let active: IncidentSearchItem | null | undefined;
+    try {
+      active = await fetchActiveIncident(base, headers, run.process_key);
+    } catch (err) {
+      console.error(`[poller] incidents ${run.run_key}: ${err}`);
+      continue;
+    }
+    if (active === undefined) continue;
+
+    await writeIncidentMirror(run, active, (patch) => deliveryGraphRuns(data).update(run.run_key, patch));
+  }
+}
+
+/** Null all four incident columns when any is set (a terminal / instance-less record must not keep
+ * a stale mirror). Shared by both reconcile halves so the clearing shape can never drift. */
+async function clearIncidentMirror(
+  row: IncidentMirror,
+  update: (patch: IncidentMirror & { updated_at: string }) => Promise<unknown>,
+) {
+  if (row.incident_key || row.incident_type || row.incident_message || row.incident_since) {
+    await update({ incident_key: null, incident_type: null, incident_message: null, incident_since: null, updated_at: now() });
+  }
+}
+
+/** Write the mirrored incident onto the row — or clear it when `active` is null — updating (and
+ * bumping `updated_at`) only on an actual change so a steady state doesn't churn the grid. */
+async function writeIncidentMirror(
+  row: IncidentMirror,
+  active: IncidentSearchItem | null,
+  update: (patch: IncidentMirror & { updated_at: string }) => Promise<unknown>,
+) {
+  const next: IncidentMirror = {
+    incident_key: active?.incidentKey ?? null,
+    incident_type: active?.errorType ?? null,
+    incident_message: active?.errorMessage ?? null,
+    incident_since: active?.creationTime ?? null,
+  };
+  if (
+    next.incident_key !== (row.incident_key ?? null) ||
+    next.incident_type !== (row.incident_type ?? null) ||
+    next.incident_message !== (row.incident_message ?? null) ||
+    next.incident_since !== (row.incident_since ?? null)
+  ) {
+    await update({ ...next, updated_at: now() });
+  }
+}
+
+/** The `wave-merged` message name (`resources/processes/plan-fanout.bpmn`): the `wait-wave-merged`
+ * catch event opens a subscription for it (correlated on `=planKey`) once the token arrives, and
+ * the poller publishes it to release the next wave. Single source of truth for the string shared by
+ * the publish and the subscription probe. */
+export const WAVE_MERGED_MESSAGE = "wave-merged";
+
+/** The subset of a Camunda-8 `/v2/message-subscriptions/search` result item this app reads to tell
+ * whether the plan-fanout instance is *currently parked* at `wait-wave-merged`. `messageName` is the
+ * awaited message; `correlationKey` is the plan key the catch event binds; `messageSubscriptionState`
+ * is `CREATED` while the subscription is open (waiting) and `CORRELATED`/`DELETED` once consumed. */
+export interface MessageSubscriptionSearchItem {
+  processInstanceKey?: string | number | null;
+  messageName?: string;
+  correlationKey?: string | null;
+  messageSubscriptionState?: string;
+}

@@ -94,9 +94,8 @@ import {
   classifyGithubError,
   describeGithubFailure,
   type GithubFailure,
-  isoSeconds,
-  transientRetryDelaySeconds,
-} from "../../app/githubTransient.ts";
+  isoSeconds,retryingGithubWorker, 
+  transientRetryDelaySeconds } from "../../app/githubTransient.ts";
 import {
   type AssessmentAcceptance,
   type AssessmentCarryReader,
@@ -120,9 +119,10 @@ import {
   runStartOnIssue,
   toFeedbackReview,
 } from "../../app/operatorFeedback.ts";
+import { parsePr } from "../../app/prParse.ts";
+import { prsTracking } from "../../app/prSubmit.ts";
 import { ORPHANED_STATUS } from "../../app/reconcile.ts";
 import { isReviewMissingOrStale } from "../../app/reviewWait.ts";
-import { parsePr, prsTracking } from "../../app/service.ts";
 import type { WorkerInputs, WorkerOutputs } from "../../nano-generated/worker-io.d.ts";
 import { type HeadReader, makeDefaultReadHead } from "../progress-check/worker.ts";
 
@@ -989,4 +989,4 @@ const handler = makeHandler({
   },
   transportProblem: describeGhTransportProblem,
 });
-export default handler;
+export default retryingGithubWorker(handler);

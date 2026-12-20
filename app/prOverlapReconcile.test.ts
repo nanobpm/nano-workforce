@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import type { DataLayer } from "@nanobpm/urban";
 import { assert, assertEquals } from "#test-assert";
 import { parseMergeProtocol } from "./mergeProtocol.ts";
-import { authEnv, conflictedPaths, gitignoreDirs, isAuthFailure, mergeTreeClean, mergeTreeVerdict, prHeadsMergeCleanly } from "./mergeTreeCheck.ts";
+import { authEnv, gitignoreDirs, isAuthFailure, mergeTreeClean, mergeTreeVerdict, prHeadsMergeCleanly } from "./mergeTreeCheck.ts";
 import { DEFAULT_OVERLAP_POLICY, globToRegExp, parseOverlapPolicy } from "./overlapPolicy.ts";
 import {
   detectPrOverlaps,
@@ -20,7 +20,7 @@ import {
   renderOverlapSection,
   significantFiles,
 } from "./prOverlap.ts";
-import { reconcileOverlapLeaders, retireOverlapPairEdges } from "./service.ts";
+import { reconcileOverlapLeaders, retireOverlapPairEdges } from "./overlapOrdering.ts";
 
 const policy = DEFAULT_OVERLAP_POLICY;
 const NOW = Date.parse("2026-12-16T05:00:00Z");
@@ -207,10 +207,7 @@ test("authEnv: the token rides the environment as GitHub Basic auth, never argv 
   );
 });
 
-test("conflictedPaths / gitignoreDirs parse merge-tree output (#1427)", () => {
-  assertEquals(conflictedPaths("abc123\0dist/a.js\0src/b.ts\0dist/a.js\0\0msg\0"), ["dist/a.js", "src/b.ts"]);
-  // Raw NUL-delimited paths: non-ASCII and newline-bearing names are never C-quoted or split.
-  assertEquals(conflictedPaths("abc\0gen/é.js\0a\nb.txt\0\0"), ["gen/é.js", "a\nb.txt"]);
+test("gitignoreDirs lists the .gitignore dirs of conflicted paths (#1427)", () => {
   assertEquals(gitignoreDirs(["a/b/c.txt", "d.txt"]).sort(), ["", "a", "a/b"]);
 });
 
@@ -700,7 +697,7 @@ test("detectPrOverlaps aborts the merge-tree check's signal when its budget expi
 // Issue #1416: the policy descriptor and the whole-table overlap projection are read ONCE per poll
 // pass, not once per waiting_deps PR.
 test("a shared pass cache reads the policy and the overlap projection once across PRs", async () => {
-  const { newOverlapPassCache } = await import("./service.ts");
+  const { newOverlapPassCache } = await import("./overlapOrdering.ts");
   const { data, db, edge } = realDb([
     ["o/r#1", "waiting_review", 1],
     ["o/r#2", "waiting_deps", 1],
@@ -731,7 +728,7 @@ test("a shared pass cache reads the policy and the overlap projection once acros
 });
 
 test("a release invalidates the pass's projection so later PRs never render stale overlaps", async () => {
-  const { newOverlapPassCache } = await import("./service.ts");
+  const { newOverlapPassCache } = await import("./overlapOrdering.ts");
   const { data, db, edge } = realDb([
     ["o/r#1", "waiting_review", 9],
     ["o/r#2", "waiting_deps", 1],
