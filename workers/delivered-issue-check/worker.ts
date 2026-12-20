@@ -5,7 +5,7 @@
 // open), it reports `issueOpenAfterDelivery` so the scope classifier judges whether to close the issue,
 // and the run escalates otherwise — instead of leaving every readiness gate on that issue wedged.
 import type { AppJobHandler } from "@nanobpm/urban";
-import { checkDeliveredIssue, DeliveredIssueUnreadableError, recordIssueSettleInstance } from "../../app/deliveredIssue.ts";
+import { checkDeliveredIssue, DeliveredIssueUnreadableError, markIssueSettleDone, recordIssueSettleInstance } from "../../app/deliveredIssue.ts";
 import type { Rest } from "../../app/deliveryPrecheck.ts";
 import { githubRest } from "../../app/github.ts";
 import { classifyGithubError, retryingGithubWorker } from "../../app/githubTransient.ts";
@@ -71,6 +71,8 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
     app.log.warn("delivered-issue-check: permanent GitHub read failure — nothing to settle", { featureKey: job.variables.featureKey, detail: failure.detail });
     out = { issueOpenAfterDelivery: false, deliveredPrs: "" };
   }
+  // Nothing to settle: the instance ends here, so retire it from the per-poll user-task scan.
+  if (!out.issueOpenAfterDelivery) await markIssueSettleDone(app.data, instanceKey);
   app.log.info("delivered-issue-check", { featureKey: job.variables.featureKey, ...out });
   return out;
 };

@@ -134,8 +134,15 @@ export function deliveredIssueCloseBody(prUrls: readonly string[], reason: strin
   ].join("\n");
 }
 
-/** Post the evidence comment (idempotent per delivery: keyed on the complete body) and close the issue. */
+/** Post the evidence comment (idempotent per delivery: keyed on the complete body) and close the issue.
+ *  The issue is re-read immediately before writing: the open check ran before the (possibly hours-long)
+ *  classifier/operator step, so an issue someone closed meanwhile (e.g. as not planned) is left untouched —
+ *  never re-closed as `completed` nor given misleading completion evidence. */
 export async function closeDeliveredIssue(rest: Rest, repo: string, n: number, prUrls: readonly string[], reason: string | null, by: "classifier" | "operator"): Promise<void> {
+  const issue = rec(await rest("GET", `repos/${repo}/issues/${n}`));
+  const state = str(issue?.state);
+  if (state === "closed") return;
+  if (state !== "open") throw new DeliveredIssueUnreadableError(`${repo}#${n}`);
   const body = deliveredIssueCloseBody(prUrls, reason, by);
   await postOnce(rest, repo, n, body, body);
   const closed = await rest("PATCH", `repos/${repo}/issues/${n}`, { state: "closed", state_reason: "completed" });
@@ -423,10 +430,19 @@ export async function recordIssueSettleInstance(data: DataLayer, featureKey: str
   await installIssueSettle(data, { feature_key: featureKey, repo: "", issue_number: 0, pr_key: null, process_key: runProcessKey }, settleClaim, instanceKey);
 }
 
-/** Settle instance key → feature key, for the Tasks-inbox subject link (claims and sentinels excluded). */
+/** Settle instance key → feature key, for the Tasks-inbox subject link (claims, sentinels and FINISHED
+ *  instances excluded — a settled instance holds no open human task, so scanning it every poll would add
+ *  engine requests per historical delivery). The row itself stays: it is the once-only ledger. */
 export async function issueSettleSubjects(data: DataLayer): Promise<Map<string, string>> {
-  const rows = await data.table<{ feature_key: string; settle_key: string }>("feature_issue_settles", "settle_key").find({});
-  return new Map(rows.filter((r) => !isSettleClaim(r.settle_key) && r.settle_key !== "pre-1511").map((r) => [r.settle_key, r.feature_key]));
+  const rows = await data.table<{ feature_key: string; settle_key: string; settled_at?: string | null }>("feature_issue_settles", "settle_key").find({});
+  return new Map(rows.filter((r) => !r.settled_at && !isSettleClaim(r.settle_key) && r.settle_key !== "pre-1511").map((r) => [r.settle_key, r.feature_key]));
+}
+
+/** Mark the settle instance `settleInstanceKey` finished (it is about to end: nothing to settle, or
+ *  settled). Idempotent; a no-op for an unknown key. */
+export async function markIssueSettleDone(data: DataLayer, settleInstanceKey: string, now = new Date().toISOString()): Promise<void> {
+  if (!settleInstanceKey) return;
+  await data.open().exec(`UPDATE feature_issue_settles SET settled_at = ? WHERE settle_key = ? AND settled_at IS NULL`, [now, settleInstanceKey]);
 }
 
 /** Sibling run statuses that can no longer act on an issue's scope (a merged sibling settles itself). */

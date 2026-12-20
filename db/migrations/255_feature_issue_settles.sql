@@ -13,6 +13,9 @@ CREATE TABLE IF NOT EXISTS feature_issue_settles (
   repo TEXT,
   issue_number INTEGER,
   pr_key TEXT,
+  -- Set once the settle instance reaches its end (nothing to settle, or settled): it can hold no open
+  -- human task any more, so the reduced-capability user-task sweep stops scanning it every poll.
+  settled_at TEXT,
   PRIMARY KEY (feature_key, run_process_key)
 );
 CREATE INDEX IF NOT EXISTS feature_issue_settles_settle_key ON feature_issue_settles(settle_key);

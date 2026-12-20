@@ -5,7 +5,7 @@
 // closes the issue with an evidence comment linking the PRs. Anything else records the escalation
 // question on the run and reports `issueSettled = false`, parking the run on the human task.
 import type { AppJobHandler } from "@nanobpm/urban";
-import { closeDeliveredIssue, DeliveredIssueUnreadableError, decideSettle, isRetiredSettle, issueOpenAfterDeliveryQuestion, noteRemainingScope, resolveSettleTarget, settleEscalationJobKey, settleRunStillOwns, splitDeliveredPrs } from "../../app/deliveredIssue.ts";
+import { closeDeliveredIssue, DeliveredIssueUnreadableError, decideSettle, isRetiredSettle, issueOpenAfterDeliveryQuestion, markIssueSettleDone, noteRemainingScope, resolveSettleTarget, settleEscalationJobKey, settleRunStillOwns, splitDeliveredPrs } from "../../app/deliveredIssue.ts";
 import type { Rest } from "../../app/deliveryPrecheck.ts";
 import { recordFeatureEscalation, withFeatureLaunchLock } from "../../app/feature.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
@@ -105,6 +105,8 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
     { rest, recordQuestion, stillOwns, serialize: (fn) => withFeatureLaunchLock(target.featureKey.toLowerCase(), fn) },
     { ...job.variables, repo: target.repo, issueNumber: target.issueNumber, deliveredPrs: target.deliveredPrs },
   );
+  // Settled: the instance ends, so retire it from the per-poll user-task scan (the ledger row stays).
+  if (out.issueSettled) await markIssueSettleDone(app.data, settleInstanceKey);
   app.log.info("delivered-issue-settle", { featureKey: target.featureKey, settled: out.issueSettled });
   return out;
 };

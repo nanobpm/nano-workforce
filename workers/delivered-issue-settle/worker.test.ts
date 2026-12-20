@@ -7,7 +7,8 @@ function fakeRest(): { rest: Rest; calls: string[] } {
   const calls: string[] = [];
   const rest: Rest = async (method, path, body) => {
     calls.push(`${method} ${path.split("?")[0]}${body ? ` ${JSON.stringify(body)}` : ""}`);
-    return method === "GET" ? [] : {};
+    if (method === "GET") return path === "repos/o/r/issues/7" ? { state: "open" } : [];
+    return {};
   };
   return { rest, calls };
 }
@@ -128,8 +129,8 @@ test("#1511 a permanent settle failure records the fallback question INSIDE the 
       inside = false;
     }
   };
-  const forbidden: Rest = async (method) => {
-    if (method === "GET") return [];
+  const forbidden: Rest = async (method, path) => {
+    if (method === "GET") return path === "repos/o/r/issues/7" ? { state: "open" } : [];
     throw new Error("403 forbidden");
   };
   const out = await runDeliveredIssueSettle(

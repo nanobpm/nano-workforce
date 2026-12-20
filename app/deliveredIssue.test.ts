@@ -9,6 +9,7 @@ import {
   installIssueSettle,
   recordIssueSettleInstance,
   issueSettleSubjects,
+  markIssueSettleDone,
   listUnsettledMergedRuns,
   DeliveredIssueUnreadableError,
   settleEscalationJobKey,
@@ -76,23 +77,37 @@ test("check: a GitHub read error propagates (the job retries, never silently ski
 });
 
 test("close: posts the evidence comment linking the PRs, then closes as completed", async () => {
-  const { rest, calls } = fakeRest({ "GET repos/o/r/issues/7/comments": [], "POST repos/o/r/issues/7/comments": { id: 1 }, "PATCH repos/o/r/issues/7": { state: "closed" } });
+  const { rest, calls } = fakeRest({ "GET repos/o/r/issues/7": { state: "open" }, "GET repos/o/r/issues/7/comments": [], "POST repos/o/r/issues/7/comments": { id: 1 }, "PATCH repos/o/r/issues/7": { state: "closed" } });
   await closeDeliveredIssue(rest, "o/r", 7, ["https://github.com/o/r/pull/9"], "all criteria shipped", "classifier");
-  assert.equal(calls.length, 3);
-  assert.match(calls[1], /POST repos\/o\/r\/issues\/7\/comments .*pull\/9.*all criteria shipped/);
-  assert.equal(calls[2], 'PATCH repos/o/r/issues/7 {"state":"closed","state_reason":"completed"}');
+  assert.equal(calls.length, 4);
+  assert.match(calls[2], /POST repos\/o\/r\/issues\/7\/comments .*pull\/9.*all criteria shipped/);
+  assert.equal(calls[3], 'PATCH repos/o/r/issues/7 {"state":"closed","state_reason":"completed"}');
 });
 
 test("close: a retried job never posts the evidence comment twice", async () => {
   const body = deliveredIssueCloseBody(["https://github.com/o/r/pull/9"], null, "operator");
-  const { rest, calls } = fakeRest({ "GET repos/o/r/issues/7/comments": [{ body }], "PATCH repos/o/r/issues/7": {} });
+  const { rest, calls } = fakeRest({ "GET repos/o/r/issues/7": { state: "open" }, "GET repos/o/r/issues/7/comments": [{ body }], "PATCH repos/o/r/issues/7": {} });
   await closeDeliveredIssue(rest, "o/r", 7, ["https://github.com/o/r/pull/9"], null, "operator");
   assert.ok(!calls.some((c) => c.startsWith("POST")));
 });
 
+test("close: an issue closed meanwhile (e.g. as not planned) is left untouched — no comment, no re-close", async () => {
+  for (const by of ["classifier", "operator"] as const) {
+    const { rest, calls } = fakeRest({ "GET repos/o/r/issues/7": { state: "closed", state_reason: "not_planned" }, "GET repos/o/r/issues/7/comments": [], "POST repos/o/r/issues/7/comments": { id: 1 }, "PATCH repos/o/r/issues/7": {} });
+    await closeDeliveredIssue(rest, "o/r", 7, ["https://github.com/o/r/pull/9"], null, by);
+    assert.ok(!calls.some((c) => c.startsWith("POST") || c.startsWith("PATCH")), by);
+  }
+});
+
+test("close: an unreadable issue re-read retries instead of closing", async () => {
+  const { rest, calls } = fakeRest({ "GET repos/o/r/issues/7": null, "GET repos/o/r/issues/7/comments": [], "PATCH repos/o/r/issues/7": {} });
+  await assert.rejects(closeDeliveredIssue(rest, "o/r", 7, ["u"], null, "classifier"), DeliveredIssueUnreadableError);
+  assert.ok(!calls.some((c) => c.startsWith("POST") || c.startsWith("PATCH")));
+});
+
 test("close: a LATER delivery (issue reopened, new PR) still records its own evidence", async () => {
   const old = deliveredIssueCloseBody(["https://github.com/o/r/pull/9"], null, "classifier");
-  const { rest, calls } = fakeRest({ "GET repos/o/r/issues/7/comments": [{ body: old }], "POST repos/o/r/issues/7/comments": { id: 2 }, "PATCH repos/o/r/issues/7": {} });
+  const { rest, calls } = fakeRest({ "GET repos/o/r/issues/7": { state: "open" }, "GET repos/o/r/issues/7/comments": [{ body: old }], "POST repos/o/r/issues/7/comments": { id: 2 }, "PATCH repos/o/r/issues/7": {} });
   await closeDeliveredIssue(rest, "o/r", 7, ["https://github.com/o/r/pull/12"], null, "classifier");
   assert.ok(calls.some((c) => c.startsWith("POST") && c.includes("pull/12")));
   assert.ok(old.includes(DELIVERED_ISSUE_CLOSE_MARKER));
@@ -117,7 +132,7 @@ test("check: a contradictory merge read (merged:false + merged_at, merged:true w
 });
 
 test("close/remaining: an unreadable comments page throws instead of posting a possible duplicate", async () => {
-  const { rest, calls } = fakeRest({ "GET repos/o/r/issues/7/comments": null });
+  const { rest, calls } = fakeRest({ "GET repos/o/r/issues/7": { state: "open" }, "GET repos/o/r/issues/7/comments": null });
   await assert.rejects(closeDeliveredIssue(rest, "o/r", 7, ["u"], null, "classifier"), /unreadable/);
   await assert.rejects(noteRemainingScope(rest, "o/r", 7, ["u"], "docs"), /unreadable/);
   assert.ok(!calls.some((c) => c.startsWith("POST")));
@@ -205,6 +220,7 @@ test("close: the settlement marker is found past the first 100 comments (paginat
   const rest: Rest = async (method, path) => {
     calls.push(`${method} ${path}`);
     if (method !== "GET") return {};
+    if (path === "repos/o/r/issues/7") return { state: "open" };
     const page = Number(new URL(`https://x/${path}`).searchParams.get("page"));
     if (page === 1) return Array.from({ length: 100 }, () => ({ body: "noise" }));
     return [{ body: deliveredIssueCloseBody(["u"], null, "classifier") }];
@@ -331,6 +347,12 @@ test("store: merged incarnations are listed once, claimed once, installed, relea
   await installIssueSettle(data, run, "t3", "900");
   assert.deepEqual([...(await issueSettleSubjects(data))], [["900", "o/r#1"]]);
   assert.deepEqual(await listUnsettledMergedRuns(data, later), [], "an installed key is never stale");
+  // Review (#1527): a FINISHED settle instance is no longer a subject (no per-poll scan), but its row stays
+  // as the once-only ledger — the incarnation is never re-listed.
+  await markIssueSettleDone(data, "900");
+  assert.deepEqual([...(await issueSettleSubjects(data))], [], "a finished settle instance is not scanned");
+  assert.deepEqual(await listUnsettledMergedRuns(data, later), [], "a finished settle is never re-claimed");
+  db.prepare(`UPDATE feature_issue_settles SET settled_at = NULL WHERE settle_key = '900'`).run();
   // Ownership is fenced on the ledger row naming THIS settle instance (review: a retraction releases the
   // row and a later genuine merge re-claims it for a new instance — the superseded one must bow out).
   assert.equal(await settleRunStillOwns(data, "o/r#1", "p1", "900"), true);
