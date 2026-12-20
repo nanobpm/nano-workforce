@@ -14,7 +14,7 @@ import { bootPreMigrated } from "#test-boot";
 import { deliveryGraphProposals, listStagedProposals } from "../app/deliveryGraphProposals.ts";
 import { deliveryGraphRuns } from "../app/deliveryGraphRun.ts";
 import { issueIntentNodeIds, previewIssueIntent } from "../app/issueIntentGraph.ts";
-import { controlPredecessors } from "../test/bpmnControlFlow.ts";
+import { controlPredecessors, directJoinKinds } from "../test/bpmnControlFlow.ts";
 import { noopLog } from "../test/log.ts";
 import planHandler from "./planDeliveryIntent.ts";
 import stageHandler from "./stageDeliveryIntent.ts";
@@ -94,6 +94,13 @@ async function compiledGating(input: unknown): Promise<Record<number, number[]>>
     // Canonical merge gating: an issue's agent is preceded ONLY by Start (root) or predecessor MERGED
     // exits — never another issue's PR-open or land node (no false barrier on PR creation).
     for (const p of ps) assert(p === "Start" || /^issue-\d+-merged$/.test(p), `issue ${n} gated on ${p}`);
+    // Start activates ONLY roots: a Start path into a non-root issue is an unintended activation.
+    if (EXPECTED[n].length > 0) assert(!ps.includes("Start"), `non-root issue ${n} reachable from Start`);
+    // A multi-predecessor entry waits for ALL merges: its sole direct feed is a parallel AND-join.
+    if (ps.length > 1) {
+      const nodeIds = r.lowered.graph.nodes.map((x) => x.id);
+      assertEquals(directJoinKinds(r.compiled.semanticBpmn, nodeIds, issueIntentNodeIds(n).open), ["parallelGateway"], `issue ${n} join`);
+    }
     out[n] = ps
       .filter((p) => p !== "Start")
       .map((p) => Number(/^issue-(\d+)-merged$/.exec(p)?.[1]))

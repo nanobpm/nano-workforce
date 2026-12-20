@@ -27,3 +27,18 @@ export function controlPredecessors(bpmn: string, nodeIds: string[]): Map<string
   for (const [el, id] of byElement) out.set(id, new Set(resolve(el)));
   return out;
 }
+
+/** The BPMN element kind of each top-level element that DIRECTLY feeds node `id` (e.g.
+ * `parallelGateway`, `exclusiveGateway`, `startEvent`, `serviceTask`). Lets a test assert a
+ * multi-predecessor entry is reached through a parallel AND-join, not an exclusive merge. */
+export function directJoinKinds(bpmn: string, nodeIds: string[], id: string): string[] {
+  const sorted = [...nodeIds].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const el = `n${sorted.indexOf(id)}`;
+  const kinds = new Map<string, string>();
+  for (const m of bpmn.matchAll(/<bpmn:([A-Za-z]+) id="([^"]+)"/g)) kinds.set(m[2], m[1]);
+  const out: string[] = [];
+  for (const m of bpmn.matchAll(/<bpmn:sequenceFlow id="[^"]+"(?: name="[^"]*")? sourceRef="([^"]+)" targetRef="([^"]+)"/g)) {
+    if (m[2] === el) out.push(kinds.get(m[1]) ?? "unknown");
+  }
+  return out;
+}
