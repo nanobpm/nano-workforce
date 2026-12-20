@@ -1072,7 +1072,13 @@ export function digestOmittedIds(
   const digest = cut ? rendered.slice(0, -TRUNCATION_SUFFIX.length) : rendered;
   const shown = (s: FrictionSignal): boolean => {
     const header = redact(groupHeader(s));
-    const at = digest.indexOf(`${header} · `);
+    // Match the heading only at the START of a line (issue #1623 review): an earlier group's excerpt
+    // that merely CONTAINS this heading's text must never make an omitted group count as shown.
+    const prefix = `${header} · `;
+    const at = digest.startsWith(prefix) ? 0 : (() => {
+      const i = digest.indexOf(`\n${prefix}`);
+      return i < 0 ? -1 : i + 1;
+    })();
     if (at < 0) return false;
     if (!cut) return true;
     // A group is shown only when it is COMPLETE in the rendered text: its heading line AND its first
@@ -1541,12 +1547,20 @@ async function collectFrictionOnce(deps: CollectDeps): Promise<CollectResult> {
   // moved — it stays on its stranded sweep, which is then left `unanalysed` (partially drained) for a
   // later collect instead of being marked `resumed` with work the analyst never saw.
   let held = new Set<string>();
+  let carried: FrictionSignal[] = [];
   if (strandedIds.size > 0) {
     const preview = signals.filter((s) => !inOutage(s.occurredAt, outages));
     const start = stranded.reduce((min, r) => (r.window_start < min ? r.window_start : min), windowStart);
-    held = new Set([...digestOmittedIds({ start, end: windowEnd }, preview, runs, config.digestMaxChars, strandedIds)].filter((id) => strandedIds.has(id)));
-    if (held.size > 0) {
-      const kept = signals.filter((s) => !held.has(s.id));
+    const omitted = digestOmittedIds({ start, end: windowEnd }, preview, runs, config.digestMaxChars, strandedIds);
+    held = new Set([...omitted].filter((id) => strandedIds.has(id)));
+    // Fresh groups pushed out of the digest by the stranded priority (issue #1623 review) must stay
+    // durably eligible for analysis too: they are carried on their own `unanalysed` sweep (below) —
+    // never stored on this sweep, whose filing outcome would otherwise hide them from recovery and
+    // the fail-closed fix check.
+    carried = signals.filter((s) => omitted.has(s.id) && !strandedIds.has(s.id));
+    if (held.size > 0 || carried.length > 0) {
+      const carriedIds = new Set(carried.map((s) => s.id));
+      const kept = signals.filter((s) => !held.has(s.id) && !carriedIds.has(s.id));
       signals.length = 0;
       signals.push(...kept);
     }
@@ -1651,6 +1665,22 @@ async function collectFrictionOnce(deps: CollectDeps): Promise<CollectResult> {
         at,
         r.sweep_key,
       ]);
+    }
+    if (carried.length > 0) {
+      // The carry sweep is `unanalysed` from birth with the partial-adoption marker: the next collect
+      // adopts it (oldest-first) and no holder outcome can ever finalize it.
+      const carryKey = `${sweepKey}#carry`;
+      t.exec(
+        `INSERT OR IGNORE INTO friction_sweeps (sweep_key, window_start, window_end, status, runs_swept, signal_count, error, created_at, updated_at)
+         VALUES (?, ?, ?, 'unanalysed', 0, ?, ?, ?, ?)`,
+        [carryKey, analysisStart, windowEnd, carried.length, `${PARTIALLY_ADOPTED} ${sweepKey}`, at, at],
+      );
+      for (const s of carried) {
+        t.exec(
+          "INSERT OR IGNORE INTO friction_signals (id, sweep_key, kind, run_key, run_url, fingerprint, excerpt, created_at, occurred_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          [s.id, carryKey, s.kind, s.runKey, s.runUrl, s.fingerprint, s.excerpt, at, s.occurredAt ?? null],
+        );
+      }
     }
     for (const s of signals) {
       t.exec(

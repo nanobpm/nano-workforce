@@ -2417,3 +2417,15 @@ test("issue #1623 review: a lone oversized group ending at EOF (no runs) is show
     assert(!digestOmittedIds({ start: "a", end: "b" }, [big], [], max, new Set(["big"])).has("big"), `max=${max}: priority-only`);
   }
 });
+
+test("issue #1623 review: an excerpt quoting a later group's heading never makes that omitted group count as shown", () => {
+  const sig = (i: number, excerpt: string) => ({ id: `s${i}`, kind: "tool_error" as const, runKey: `r${i}`, runUrl: null, fingerprint: `fp-${i}`, excerpt });
+  const quoting = sig(1, "see ### tool_error · `fp-2` · 1 occurrence(s) earlier");
+  const signals = [quoting, sig(2, "z".repeat(400))];
+  const full = buildDigest({ start: "a", end: "b" }, signals, [], 1_000_000);
+  for (let max = 40; max < full.length; max++) {
+    const digest = buildDigest({ start: "a", end: "b" }, signals, [], max);
+    if (digest.split("\n").some((l) => l.startsWith("### tool_error · `fp-2` · "))) continue;
+    assert(digestOmittedIds({ start: "a", end: "b" }, signals, [], max).has("s2"), `max=${max}: s2 heading absent but reported shown`);
+  }
+});

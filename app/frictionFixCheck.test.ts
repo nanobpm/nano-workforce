@@ -1167,7 +1167,8 @@ test("issue #1623 review: fresh signals filling the budget never starve the olde
       for (let i = 0; i < 30; i++)
         await captureFrictionFromJob(data, { processInstanceKey: `P${pass}-${i}`, jobKey: `J${pass}-${i}`, variables: { friction: [{ what: `fresh ${word(pass * 100 + i)} ${"y".repeat(200)}`, surface: "AGENTS.md" }] } }, new Date(now.getTime() - 60_000));
       const res = await collectFriction({ data, engine: empty, sweepKey: `S${pass}`, now, config: { ...CONFIG, digestMaxChars: 2000 }, baseUrl: "http://h" });
-      assert(res.digest.includes("[digest truncated]"), "fresh groups alone overflow the budget");
+      // Fresh groups that would not fit are carried to an `unanalysed` sweep, so S's own digest shows all it stores.
+      assert(data.source().db.all("SELECT 1 FROM friction_signals WHERE sweep_key = ?", [`S${pass}#carry`]).length > 0, "fresh groups alone overflow the budget");
       // Every stranded signal this sweep adopted is SHOWN to the analyst.
       for (const r of data.source().db.all<{ fingerprint: string }>("SELECT fingerprint FROM friction_signals WHERE sweep_key = ? AND fingerprint LIKE 'fp-%'", [`S${pass}`])) {
         assert(res.digest.includes(`\`${r.fingerprint}\` · `), `adopted ${r.fingerprint} must be in the digest`);
@@ -1290,5 +1291,44 @@ test("issue #1623 review: a late filed/failed outcome never finalizes a partiall
     // The next collect still adopts the unseen remainder.
     await collectFriction({ data, engine: empty, sweepKey: "S2", now: new Date("2026-01-01T13:00:00.000Z"), config: { ...CONFIG, digestMaxChars: 1500 }, baseUrl: "http://h" });
     assert(left() < remaining, "the remainder is adopted by a later collect");
+  });
+});
+
+test("issue #1623 review: fresh groups pushed out by adopted stranded work stay eligible after this sweep is filed", async () => {
+  await withData(async (data) => {
+    const empty = {
+      searchAgentInstancesPage: async () => ({ items: [], page: {} }),
+      searchAgentInstanceHistoryPage: async () => ({ items: [], page: {} }),
+      searchJobs: async () => [],
+      searchIncidents: async () => [],
+    } as never;
+    await data
+      .open()
+      .exec("INSERT INTO friction_sweeps (sweep_key, window_start, window_end, status, runs_swept, signal_count, digest, created_at, updated_at) VALUES ('A', ?, ?, 'unanalysed', 1, 1, 'd', ?, ?)", [
+        "2026-01-01T00:00:00.000Z",
+        "2026-01-01T01:00:00.000Z",
+        "2026-01-01T01:00:00.000Z",
+        "2026-01-01T01:00:00.000Z",
+      ]);
+    await insertSignal(data, "a", `fp-a-${"q".repeat(600)}`, "2026-01-01T00:30:00.000Z", "A");
+    const now = new Date("2026-01-01T12:00:00.000Z");
+    const word = (n: number): string => n.toString(26).replace(/[0-9a-p]/g, (c) => String.fromCharCode(97 + Number.parseInt(c, 26)));
+    for (let i = 0; i < 20; i++)
+      await captureFrictionFromJob(data, { processInstanceKey: `P${i}`, jobKey: `J${i}`, variables: { friction: [{ what: `fresh ${word(i)} ${"y".repeat(200)}`, surface: "AGENTS.md" }] } }, new Date(now.getTime() - 60_000));
+    const res = await collectFriction({ data, engine: empty, sweepKey: "S", now, config: { ...CONFIG, digestMaxChars: 2000 }, baseUrl: "http://h" });
+    assert(!res.digest.includes("[digest truncated]"), "omitted fresh groups are carried, not cut from S's digest");
+    const db = data.source().db;
+    // Every signal stored on S was shown; the rest are carried on an `unanalysed` sweep.
+    for (const r of db.all<{ fingerprint: string }>("SELECT fingerprint FROM friction_signals WHERE sweep_key = 'S'"))
+      assert(res.digest.includes(`\`${r.fingerprint}\` · `), `${r.fingerprint} stored on S must be in its digest`);
+    const carried = db.all<{ id: string }>("SELECT id FROM friction_signals WHERE sweep_key = 'S#carry'");
+    assert(carried.length > 0, "omitted fresh signals are carried");
+    assertEquals(db.all<{ status: string }>("SELECT status FROM friction_sweeps WHERE sweep_key = 'S#carry'")[0]?.status, "unanalysed");
+    // S files successfully; an empty collect then adopts the carried signals.
+    await db.exec("UPDATE friction_sweeps SET status = 'filed' WHERE sweep_key = 'S'");
+    const next = await collectFriction({ data, engine: empty, sweepKey: "S2", now: new Date(now.getTime() + 3_600_000), config: { ...CONFIG, digestMaxChars: 100_000 }, baseUrl: "http://h" });
+    assertEquals(next.status, "collected");
+    assertEquals(db.all<{ n: number }>("SELECT COUNT(*) AS n FROM friction_signals WHERE sweep_key = 'S2'")[0]?.n, carried.length, "every carried signal is re-analysed");
+    assertEquals(db.all<{ status: string }>("SELECT status FROM friction_sweeps WHERE sweep_key = 'S#carry'")[0]?.status, "resumed");
   });
 });
