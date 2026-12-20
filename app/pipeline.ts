@@ -3,6 +3,7 @@ import type { SqliteDb } from "@nanobpm/agentic/presence";
 import type { CapacityRange, CapacityState } from "./capacity.ts";
 import { MERGE_STAGE_STATUSES, TERMINAL_STATUSES } from "./deliveryStatuses.ts";
 import { trackingTargetFor } from "./instanceTracking.ts";
+import { isOrphanedPr } from "./service.ts";
 
 const MINUTE = 60_000;
 const DAYS = { "24h": 1, "7d": 7, "30d": 30, "90d": 90 };
@@ -70,6 +71,16 @@ export function recordPipeline(db: SqliteDb, state: CapacityState, now: number) 
         else counts.other += n;
     }
   }
+  // An orphaned PR (engine loop gone, base row still in flight, no own termination reason) derives a
+  // terminal status but still needs a human, exactly as the Convergence tab surfaces it: count it
+  // under attention through the ONE canonical predicate.
+  const terminal = db.all<Parameters<typeof isOrphanedPr>[0]>(
+    `SELECT status,derived_status,process_key,termination_reason,termination_process_key,merged_at,acknowledged_at FROM "${tracking}" WHERE derived_status IN (${
+      TERMINAL_STATUSES.map(() => "?").join(",")
+    }) AND status <> derived_status`,
+    [...TERMINAL_STATUSES],
+  );
+  counts.attention += terminal.filter(isOrphanedPr).length;
   db.run(
     `INSERT OR IGNORE INTO pipeline_samples (minute,observed,${stages.join(",")}) VALUES (?,?,${
       stages.map(() => "?").join(",")

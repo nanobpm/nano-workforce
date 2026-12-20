@@ -10,8 +10,15 @@ import handler from "./getPipelineSummary.ts";
 function fixture() {
   const raw = new DatabaseSync(":memory:");
   raw.exec(readFileSync(new URL("../db/migrations/253_pipeline_samples.sql", import.meta.url), "utf8"));
-  raw.exec(`CREATE TABLE pull_requests__tracking(derived_status TEXT,incident_key TEXT);
- INSERT INTO pull_requests__tracking VALUES ('merged',NULL),('abandoned',NULL),('waiting_review',NULL),('waiting_review','parked'),('waiting_deps',NULL),('waiting_merge',NULL),('queued',NULL),('merging',NULL)`);
+  raw.exec(`CREATE TABLE pull_requests__tracking(status TEXT,derived_status TEXT,incident_key TEXT,process_key TEXT,
+ termination_reason TEXT,termination_process_key TEXT,merged_at TEXT,acknowledged_at TEXT);
+ INSERT INTO pull_requests__tracking(status,derived_status,incident_key) VALUES ('merged','merged',NULL),('abandoned','abandoned',NULL),
+ ('waiting_review','waiting_review',NULL),('waiting_review','waiting_review','parked'),('waiting_deps','waiting_deps',NULL),
+ ('waiting_merge','waiting_merge',NULL),('queued','queued',NULL),('merging','merging',NULL);
+ -- An unresolved orphan needs attention; a dismissed orphan and an own-reason termination are settled.
+ INSERT INTO pull_requests__tracking(status,derived_status,process_key,termination_reason,termination_process_key,acknowledged_at) VALUES
+ ('waiting_review','abandoned','k1',NULL,NULL,NULL),('waiting_review','abandoned','k2',NULL,NULL,'t'),
+ ('waiting_review','abandoned','k3','handed back','k3',NULL)`);
   return {
     exec: (sql: string) => raw.exec(sql),
     run: (sql: string, p: unknown[] = []) => raw.prepare(sql).run(...(p as string[])),
@@ -45,7 +52,7 @@ test("sample PR stages separately from ready jobs; count slots once; missing min
     dependencies: 1,
     merge_wait: 2,
     merging: 1,
-    attention: 1,
+    attention: 2,
     other: 0,
   });
   sample(now + 60000, false, true);

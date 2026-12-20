@@ -100,7 +100,7 @@ export function mountPipeline(host, opts = {}) {
     const url = new URL(opts.dataUrl ?? "../app/api/pipeline", import.meta.url);
     url.searchParams.set("since", range.value);
     try {
-      const res = await fetch(url, {
+      const res = await (opts.fetch ?? fetch)(url, {
         signal: request.signal,
         headers: opts.hookSecret ? { "x-hook-secret": opts.hookSecret } : {},
       });
@@ -118,7 +118,7 @@ export function mountPipeline(host, opts = {}) {
       article.innerHTML = "";
       error.textContent = stopped ? "Access denied. Reload after signing in." : "Pipeline unavailable. Retrying in 30 seconds.";
     } finally {
-      if (!stopped && !request.signal.aborted) timer = setTimeout(refresh, 30000);
+      if (!stopped && !request.signal.aborted) timer = setTimeout(refresh, opts.pollMs ?? 30000);
     }
   }
   range.onchange = () => {
