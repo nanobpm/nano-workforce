@@ -20,6 +20,7 @@ import {
   skewFixBrief,
   type EvictionDecision,
   type MergeGroupFailure,
+  isMergeGroupPending,
 } from "./mergeGroupSkew.ts";
 
 const HEAD = "a".repeat(40);
@@ -362,11 +363,11 @@ test("recordMergeGroupEviction: an incomplete group's innocence is provisional â
   };
   const st = { headRefOid: HEAD, failingCheckNames: [] };
   // Sibling still running, first failure names only a batchmate: nothing is finalized.
-  assertEquals(await recordMergeGroupEviction(ports, st, null), null);
+  assertEquals(isMergeGroupPending(await recordMergeGroupEviction(ports, st, null)), true, "pending, distinct from null");
   assertEquals(rows.length, 0);
   // The sibling later fails in THIS PR's file: the finished group is attributed to it.
   snapshot = { failures: [mig, { name: "test", excerpt: "app/mine.ts:3: boom" }], complete: true };
   const got = await recordMergeGroupEviction(ports, st, null);
   assertEquals(rows.length, 1);
-  assertEquals(got?.record.attribution === "innocent", false);
+  assertEquals(got !== null && !isMergeGroupPending(got) && got.record.attribution === "innocent", false);
 });

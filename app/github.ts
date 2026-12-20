@@ -5322,10 +5322,12 @@ export async function fetchMergeGroupFailures(
         all.push(...batch);
         if (batch.length < 100) break;
       }
-      const ann = annotationExcerpt(JSON.stringify(all));
+      // Attribution reads EVERY fetched failure annotation (no line cap): a culprit line past the
+      // display limit must not be dropped (display clipping happens at the audit/prompt layer).
+      const ann = annotationExcerpt(JSON.stringify(all), Number.POSITIVE_INFINITY);
       if (ann !== "") parts.push(ann);
       try {
-        const log = logExcerpt((await get(`repos/${repo}/actions/jobs/${job.id}/logs`, true)) ?? "");
+        const log = logExcerpt((await get(`repos/${repo}/actions/jobs/${job.id}/logs`, true)) ?? "", Number.POSITIVE_INFINITY);
         if (log !== "") parts.push(log);
       } catch {
         // best-effort: the check name alone still drives the decision

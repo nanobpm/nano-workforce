@@ -2444,3 +2444,18 @@ test("fetchMergeGroupFailures marks a group with a still-running job incomplete 
   }) as typeof fetch;
   assertEquals((await withTokenFetch(impl, () => fetchMergeGroupFailures("o/r", 5, "2026-01-01T00:00:00Z", "t")))?.complete, false);
 });
+
+test("fetchMergeGroupFailures keeps every fetched failure annotation for attribution, past the display cap (issue #1433 review)", async () => {
+  const ours = { id: 7, workflow_id: 42, head_branch: "gh-readonly-queue/main/pr-5-abc", created_at: "2026-01-02T00:00:00Z", conclusion: "failure" };
+  const mates = Array.from({ length: 30 }, (_, i) => ({ path: "db/mate.ts", start_line: i, annotation_level: "failure", message: "mate" }));
+  const impl = (async (input: string | URL | Request) => {
+    const url = String(input);
+    const json = (b: unknown) => new Response(JSON.stringify(b), { status: 200 });
+    if (url.includes("/actions/runs?")) return json({ workflow_runs: [ours] });
+    if (url.includes("/runs/7/jobs")) return json({ jobs: [{ id: 70, name: "test", conclusion: "failure" }] });
+    if (url.includes("/check-runs/70/annotations")) return json([...mates, { path: "app/mine.ts", start_line: 3, annotation_level: "failure", message: "boom" }]);
+    return new Response("", { status: 200 });
+  }) as typeof fetch;
+  const got = await withTokenFetch(impl, () => fetchMergeGroupFailures("o/r", 5, "2026-01-01T00:00:00Z", "t"));
+  assertStringIncludes(got?.failures[0]?.excerpt ?? "", "app/mine.ts:3");
+});

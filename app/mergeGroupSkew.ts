@@ -332,8 +332,17 @@ export function recordMergeGroupEviction(
   ports: EvictionPorts,
   st: { headRefOid: string | null; failingCheckNames: readonly string[] },
   since: string | null,
-): Promise<{ decision: EvictionDecision; record: EvictionRecord } | null> {
+): Promise<EvictionOutcome> {
   return withEvictionLock(ports.lockKey, () => recordMergeGroupEvictionLocked(ports, st, since));
+}
+
+/** Issue #1433 review: the group behind this drop is still running and its attribution is not final.
+ *  Callers defer the re-arm (the PR stays put) so the next pass re-reads the SAME, finished group. */
+export const MERGE_GROUP_PENDING: { readonly pending: true } = Object.freeze({ pending: true });
+export type EvictionOutcome = { decision: EvictionDecision; record: EvictionRecord } | typeof MERGE_GROUP_PENDING | null;
+/** Type guard: the classification is the deferred-pending sentinel. */
+export function isMergeGroupPending(o: unknown): o is typeof MERGE_GROUP_PENDING {
+  return o === MERGE_GROUP_PENDING;
 }
 
 const evictionChains = new Map<string, Promise<unknown>>();
@@ -356,7 +365,7 @@ async function recordMergeGroupEvictionLocked(
   ports: EvictionPorts,
   st: { headRefOid: string | null; failingCheckNames: readonly string[] },
   since: string | null,
-): Promise<{ decision: EvictionDecision; record: EvictionRecord } | null> {
+): Promise<EvictionOutcome> {
   const head = st.headRefOid;
   if (head === null || head === "") return null;
   const got = await ports.fetchFailures(since);
@@ -378,7 +387,9 @@ async function recordMergeGroupEvictionLocked(
   // Incomplete group (issue #1433 review): a still-running sibling may yet fail in this PR's files.
   // Only a `culprit` attribution is final now; anything else stays provisional — record nothing, so
   // a later pass re-reads the finished group (the ledger is keyed per group, so no double count).
-  if (got.complete === false && attribution !== "culprit") return null;
+  // Return the distinct PENDING sentinel (not null): callers must DEFER the re-arm, since a re-enqueue
+  // moves the enqueue timestamp past this group and its eventual failure would go uncounted.
+  if (got.complete === false && attribution !== "culprit") return MERGE_GROUP_PENDING;
   const headGreen = st.failingCheckNames.length === 0;
   const decision = decideEviction(rows, { head, headGreen, failures: got.failures, attribution });
   const record = evictionRecord(head, got.failures, attribution, decision, got.group);
