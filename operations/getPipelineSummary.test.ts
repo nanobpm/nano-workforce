@@ -9,7 +9,7 @@ import handler from "./getPipelineSummary.ts";
 
 function fixture() {
   const raw = new DatabaseSync(":memory:");
-  raw.exec(readFileSync(new URL("../db/migrations/252_pipeline_samples.sql", import.meta.url), "utf8"));
+  raw.exec(readFileSync(new URL("../db/migrations/253_pipeline_samples.sql", import.meta.url), "utf8"));
   raw.exec(`CREATE TABLE pull_requests__tracking(derived_status TEXT,incident_key TEXT);
  INSERT INTO pull_requests__tracking VALUES ('merged',NULL),('abandoned',NULL),('waiting_review',NULL),('waiting_review','parked'),('waiting_deps',NULL),('waiting_merge',NULL),('queued',NULL),('merging',NULL)`);
   return {

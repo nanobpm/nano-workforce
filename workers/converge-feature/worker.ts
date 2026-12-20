@@ -12,6 +12,7 @@
 // instanceTracking reconciler does not mark it `abandoned` when feature.bpmn completes.
 import type { AppJobHandler } from "@nanobpm/urban";
 import { featureRuns } from "../../app/feature.ts";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { MAX_ROUNDS, parsePr, submitPr } from "../../app/service.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
@@ -73,4 +74,4 @@ const handler: AppJobHandler<In, Record<string, never>> = async (job, app) => {
   return {};
 };
 
-export default handler;
+export default retryingGithubWorker(handler);

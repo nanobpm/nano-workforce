@@ -117,6 +117,9 @@ export interface DeliveryRunOptions extends DeliveryRunTimeouts {
    * is not set, every `agent` node must resolve a repository (its own or the run-level fallback) and an
    * unresolved node is a hard launch failure, not a silent no-envelope fallback. */
   repoless?: boolean;
+  /** Opt-in activation guidance (issue #1562): per agent node, the advisory text to append to its
+   * seeded `appendPrompt` ("" for none). Absent (the default) leaves every prompt unchanged. */
+  activationGuidance?: (nodeId: string, repo: string | null) => { text: string };
 }
 
 const DEFAULTS: Required<Omit<DeliveryRunTimeouts, "escalationAssignee" | "autoResolveEscalations" | "autoResolveEscalationsSource">> = {
@@ -332,6 +335,12 @@ export async function prepareDeliveryGraph(
       lockHoldToEnd: holdToEnd.has(node.id),
       guardFacts: producerGuardFacts(node.id, compiled.resolved.edges, nodeFacts),
     });
+    const seededInput = nodeInputs[element];
+    if (node.kind === "agent" && options.activationGuidance && seededInput && "appendPrompt" in seededInput) {
+      // Seeded once per delivery into the BASELINE `nodeInputs.<el>.appendPrompt`, so every retry of the
+      // node re-derives the same prompt (stable exposure). Appended last: it never edits a contract.
+      seededInput.appendPrompt += options.activationGuidance(node.id, lockRepoByNodeId.get(node.id) ?? null).text;
+    }
   }
   return {
     ok: true,

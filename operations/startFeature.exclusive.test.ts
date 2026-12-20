@@ -92,7 +92,7 @@ function makeApp() {
     },
     log: noopLog(),
   } as any as AppApi;
-  return { app, started };
+  return { app, started, tables };
 }
 
 function input(body: unknown) {
@@ -133,6 +133,19 @@ test("start feature exclusive=\"yes\" → 400, nothing started", async () => {
     const res = (await startFeature(input({ issue: `${REPO}#577`, ...GATED_BASE, exclusive: "yes" }), app)) as any;
     assertEquals(res.status, 400);
     assertEquals(res.body.error, "exclusive must be a boolean");
+    assertEquals(started.length, 0);
+  });
+});
+
+// Issue #1666: a refused start (its PR run still in flight) created nothing — 409 Conflict, not a 500.
+test("start feature whose PR run is still in flight → 409 Conflict, nothing started", async () => {
+  await withGithub(REPO, async () => {
+    const { app, started, tables } = makeApp();
+    tables.set("feature_runs", [{ feature_key: `${REPO}#577`, status: "converging", process_key: "PI-OLD", pr_key: `${REPO}#900`, base_branch: "main" }]);
+    tables.set("pull_requests", [{ pr_key: `${REPO}#900`, status: "waiting_merge", process_key: "PI-PR" }]);
+    const res = (await startFeature(input({ issue: `${REPO}#577`, ...GATED_BASE }), app)) as any;
+    assertEquals(res.status, 409);
+    assertEquals(/still in flight/.test(res.body.error), true);
     assertEquals(started.length, 0);
   });
 });
