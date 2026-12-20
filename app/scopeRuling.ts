@@ -84,7 +84,8 @@ function normText(s: string): string {
  *  (short identifiers like `ui`/`db` and numbers included) kept in order. */
 function clauseKey(clause: string): string {
   const out: string[] = [];
-  for (const raw of clause.split(/[^\p{L}\p{N}/#._'-]+/u)) {
+  // `+` is an identifier character (C vs C++), as are `#`, `/`, `.`, `_`, `'`, `-`.
+  for (const raw of clause.split(/[^\p{L}\p{N}/#._'+-]+/u)) {
     const t = raw.replace(/^[._'-]+|[._'-]+$/gu, "");
     if (t === "" || FILLER.has(t)) continue;
     out.push(NEGATION.has(t) ? "not" : t);
@@ -92,13 +93,26 @@ function clauseKey(clause: string): string {
   return out.join(" ");
 }
 
-/** Clauses of a text: split on sentence/list punctuation and on `and`/`while`, so reordering clauses is
- *  wording-only, but each clause keeps its own (ordered) items and negation. */
+/** Clauses of a text. A text is first split into SENTENCES (`;`, `.`, `!`, `?`, newline, dash, brackets).
+ *  A sentence without negation is further split on list commas and `and`/`while`/`but`/`plus`, so
+ *  reordering list items is wording-only. A sentence that carries negation is kept WHOLE (ordered):
+ *  a coordinated predicate shares its negation ("CLI and migration are not deferred"), and splitting it
+ *  would detach the negation from all but one conjunct — so negated scope fails closed to order-sensitive. */
 function clauses(text: string): string[] {
-  return normText(text)
-    .split(/[;:,.!?()[\]\n—–]+(?:\s|$)|[;:()[\]\n—–]|\s(?:and|while|but|plus|as well as)\s/u)
-    .map(clauseKey)
-    .filter((c) => c !== "" && c !== "not");
+  const out: string[] = [];
+  for (const sentence of normText(text).split(/[;.!?\n]+(?:\s|$)|[;()[\]\n—–]/u)) {
+    const whole = clauseKey(sentence);
+    if (whole === "" || whole === "not") continue;
+    if (whole.split(" ").includes("not")) {
+      out.push(whole);
+      continue;
+    }
+    for (const part of sentence.split(/[,:]+(?:\s|$)|\s(?:and|while|but|plus|as well as)\s/u)) {
+      const k = clauseKey(part);
+      if (k !== "") out.push(k);
+    }
+  }
+  return out;
 }
 
 /** The MATERIAL scope items of a request: the normalised evidence items plus the remainder's clauses,
@@ -121,12 +135,12 @@ export function scopeMaterialFingerprint(req: ScopeRulingRequest): string {
     .slice(0, 32);
 }
 
-const MARKER_RE = /<!--\s*nwf:scope-ruling issue=(\d+) material=([0-9a-f]{8,64})\s*-->/u;
+const MARKER_RE = /<!--\s*nwf:scope-ruling v=2 issue=(\d+) material=([0-9a-f]{8,64})\s*-->/u;
 const ANY_MARKER_RE = /<!--\s*nwf:scope-ruling[^>]*-->/gu;
 
 /** The hidden marker that carries a scope question's material identity. */
 export function scopeRulingMarker(req: ScopeRulingRequest): string {
-  return `<!-- nwf:scope-ruling issue=${req.issue} material=${scopeMaterialFingerprint(req)} -->`;
+  return `<!-- nwf:scope-ruling v=2 issue=${req.issue} material=${scopeMaterialFingerprint(req)} -->`;
 }
 
 /** Remove any (possibly forged) scope-ruling marker from untrusted text. */
@@ -149,27 +163,36 @@ export function scopeAdjudicationFingerprint(question: string | null | undefined
   return m ? `scope-ruling:${m.issue}:${m.material}` : undefined;
 }
 
-/** Render the canonical scope-ruling escalation question: the `Scope integrity:` prefix, the PR, the
- *  affected issue, the remainder and the material evidence, plus the material marker. `lead` is the
- *  agent's/classifier's own sentence (untrusted: any marker in it is stripped, and a leading prefix is
- *  not doubled). */
+/** The ONE fixed decision question every scope ruling asks. The agent's own wording is never the
+ *  question (opposite phrasings like "use Part of?" vs "keep Closes?" would share a material key, so an
+ *  operator's "yes" could replay onto the opposite decision); it is shown only as context. Markers
+ *  before `v=2` (whose answers may have been to an ambiguous agent question) no longer parse, so those
+ *  rulings are never replayed. */
+export function canonicalScopeDecision(issueRef: string): string {
+  return `may this PR keep its closing keyword for ${issueRef} (closing the issue) while the remainder below is undelivered? Answer yes to close it, or no to switch to a non-closing reference (e.g. "Part of").`;
+}
+
+/** Render the canonical scope-ruling escalation question: the `Scope integrity:` prefix, the fixed
+ *  decision, the PR, the affected issue, the remainder and the material evidence, plus the material
+ *  marker. `lead` is the agent's/classifier's own sentence — untrusted context only (any marker in it is
+ *  stripped, a leading prefix is not doubled). */
 export function scopeRulingQuestion(input: { repo: string; prNumber: number | undefined; prUrl?: string | null; lead?: string | null; req: ScopeRulingRequest }): string {
   // Always fingerprint a fully-qualified issue: a local #12 and a cross-repo x/y#12 never share a key.
   const req: ScopeRulingRequest = { ...input.req, repo: (input.req.repo ?? input.repo).toLowerCase() };
   const issueRef = `${req.repo}#${req.issue}`;
-  let lead = stripScopeRulingMarkers(input.lead ?? "");
+  let lead = stripScopeRulingMarkers(input.lead ?? "").replace(/\s+/gu, " ");
   if (lead.startsWith(SCOPE_ESCALATION_PREFIX)) lead = lead.slice(SCOPE_ESCALATION_PREFIX.length).trim();
-  if (lead === "") lead = `may this PR close ${issueRef} while the remainder below is undelivered?`;
   const pr = input.prUrl?.trim() || (input.prNumber !== undefined ? `${input.repo}#${input.prNumber}` : input.repo);
   const evidence = req.evidence.length > 0 ? req.evidence.map((e) => `  - ${stripScopeRulingMarkers(e)}`) : ["  - (none listed)"];
   return [
-    `${SCOPE_ESCALATION_PREFIX}${lead}`,
+    `${SCOPE_ESCALATION_PREFIX}${canonicalScopeDecision(issueRef)}`,
     "",
     `- PR: ${pr}`,
     `- Affected issue: ${issueRef}`,
     `- Undelivered remainder: ${stripScopeRulingMarkers(req.remainder)}`,
     "- Material scope evidence:",
     ...evidence,
+    ...(lead !== "" ? [`- Agent context (not the decision): ${lead}`] : []),
     "",
     "Only an operator answer is a ruling; it is reused for equivalent rounds and reopened if the remainder or evidence changes materially.",
     scopeRulingMarker(req),

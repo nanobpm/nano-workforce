@@ -21,7 +21,8 @@ test("typed request parses; incomplete requests are ignored", () => {
 
 test("canonical question carries PR, issue, remainder, evidence and the material marker", () => {
   const text = q();
-  assertEquals(text.startsWith("Scope integrity: may this close #12?"), true);
+  assertEquals(text.startsWith("Scope integrity: may this PR keep its closing keyword for o/r#12"), true);
+  assertEquals(text.includes("Agent context (not the decision): may this close #12?"), true);
   for (const s of ["https://github.com/o/r/pull/5", "Affected issue: o/r#12", "nwf scope", "Docs page for scope"]) assertEquals(text.includes(s), true, s);
   assertEquals(parseScopeRulingMarker(text), { issue: 12, material: scopeMaterialFingerprint({ ...base, repo: "o/r" }) });
 });
@@ -157,4 +158,27 @@ test("grammatical and synonymous deferral rewording keeps one key", () => {
   assertEquals(k("CLI command has been deferred"), k("CLI command deferred"));
   assertEquals(k("CLI command postponed"), k("CLI command deferred"));
   assertEquals(k("Database migration deferred") === k("CLI command deferred"), false);
+});
+
+test("C and C++ deliverables never share a material key", () => {
+  const c = { issue: 3, remainder: "C bindings deferred", evidence: ["C bindings"] };
+  const cpp = { issue: 3, remainder: "C++ bindings deferred", evidence: ["C++ bindings"] };
+  assertEquals(scopeMaterialFingerprint(c) === scopeMaterialFingerprint(cpp), false);
+});
+
+test("shared negation over coordinated predicates is preserved", () => {
+  const a = { issue: 3, remainder: "CLI and database migration are not deferred; API is deferred", evidence: [] };
+  const b = { issue: 3, remainder: "CLI is deferred; database migration is not deferred; API is deferred", evidence: [] };
+  const c = { issue: 3, remainder: "CLI, database migration are not deferred; API is deferred", evidence: [] };
+  assertEquals(scopeMaterialFingerprint(a) === scopeMaterialFingerprint(b), false);
+  assertEquals(scopeMaterialFingerprint(c) === scopeMaterialFingerprint(b), false);
+});
+
+test("opposite agent phrasings get ONE fixed decision question; legacy markers never replay", () => {
+  const x = q(base, "Should this use Part of #12?");
+  const y = q(base, "May this keep Closes #12?");
+  assertEquals(x.split("\n")[0], y.split("\n")[0]);
+  assertEquals(x.split("\n")[0].includes("Part of #12"), false);
+  const legacy = `Scope integrity: ok?\n<!-- nwf:scope-ruling issue=12 material=${scopeMaterialFingerprint(base)} -->`;
+  assertEquals(scopeAdjudicationFingerprint(legacy), undefined);
 });
