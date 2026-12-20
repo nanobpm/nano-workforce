@@ -328,6 +328,7 @@ test("re-submit rolls back (cancels) the new instance when the adjudication rese
     const failingOpen = () => ({
       exec: async (sql: string) => {
         if (/DELETE FROM "pr_adjudications" WHERE "pr_key" = \?/.test(sql)) throw new Error("boom: reset DELETE failed");
+        if (/"repo_locks"/.test(sql)) return { changed: 1 }; // the pre-create lock admission (PR #1778 review)
         throw new Error(`unexpected exec sql: ${sql}`);
       },
       // The tx channel is unused here — the submit fails at the adjudication reset, after the

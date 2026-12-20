@@ -41,8 +41,10 @@ function memData(): { data: DataLayer; stores: Record<string, any[]> } {
       async delete() {},
     };
   }
-  // The guarded feature CAS (foldCompletedFeatureRun) is the only raw SQL this reconciler issues.
+  // The guarded feature CAS (foldCompletedFeatureRun) is the only raw SQL this reconciler issues (plus
+  // an in-flight submitPr's lock admission).
   const exec = async (sql: string, args: any[]) => {
+    if (/^INSERT INTO "repo_locks"/.test(sql)) return { changed: 1 }; // submitPr's pre-create lock admission (PR #1778 review)
     if (!/^UPDATE "feature_runs"/.test(sql)) throw new Error(`unexpected sql: ${sql}`);
     if (/"process_key" IS NULL/.test(sql)) {
       const [st, lb, ts, fk, prKey, exp, seenAt] = args;

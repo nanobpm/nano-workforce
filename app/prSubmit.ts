@@ -28,7 +28,7 @@ import { healPrTitle } from "./prTitleHeal.ts";
 import { ENGINE_TERMINAL_STATES, ORPHANED_STATUS } from "./reconcile.ts";
 import { repoEnvelopeVars } from "./repoEnvelope.ts";
 import { LOCK_DRAIN_TIMEOUT } from "./repoLock.ts";
-import { rebindRepoLocks, rebindRepoLocksIn, wakeLockWaiter, withLockFence, withRepoLock } from "./repoLockStore.ts";
+import { admitRepoLock, rebindRepoLocks, rebindRepoLocksIn, wakeLockWaiter, withLockFence, withRepoLock } from "./repoLockStore.ts";
 import { isMissing, MissingRequiredVariableError } from "./requiredVariables.ts";
 import { clampRounds } from "./rounds.ts";
 import { getRunAgentSla, recordRunAgentSla } from "./runAgentSla.ts";
@@ -1049,6 +1049,10 @@ async function submitPrCritical(
     conflictStrategyBrief: conflict.conflictStrategyBrief,
     ...repoEnvelopeVars(parsed.repo, headRef, baseRef, worldSha, headRef),
   };
+  // Mark the PR run lock-aware before its instance starts (PR #1778 review): a run parked on its PR-claim
+  // warning (before `lock-acquire`) must never count as an implicit legacy holder of the repo lock and
+  // block exclusive runs. Inert: an admitted row grants nothing (mirrors `startFeature`).
+  await admitRepoLock(data, { repo: parsed.repo, runKey: parsed.prKey });
   const { processInstanceKey } = await engine.createInstance({ processDefinitionId: PROCESS_ID, variables: seeded });
   const processKey = processInstanceKey == null ? null : String(processInstanceKey);
   // The reopen row-reset, the `process_key` advance, and the adjudication reset below are the writes

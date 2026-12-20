@@ -171,9 +171,17 @@ test("#1667 a stale convergence job (replaced instance) never assigns the PR: th
   assert.deepEqual(await ledger.currentRun?.("o/r#7"), { launch: null, instance: "200" });
   assert.equal(await ledger.currentInstance?.("o/r#7"), "200");
   const io = prIo({ 7: [] });
-  const stale = await runClaim(io, { repo: "o/r", claimTarget: "pr", prNumber: 7, prKey: "o/r#7" }, ledger, "100");
-  assert.equal(stale.claimOutcome, "unknown");
+  const fast = { attempts: 2, delayMs: 1 };
+  await assert.rejects(runClaim(io, { repo: "o/r", claimTarget: "pr", prNumber: 7, prKey: "o/r#7" }, ledger, "100", fast), /bound to instance 200/);
   assert.deepEqual(io.writes, [], "a stale job never assigns the PR");
+  // Launch/publication handshake (PR #1778 review): a replacement instance (300) that reaches its claim
+  // before submitPr publishes its process_key waits for the binding, then claims instead of `unknown`.
+  setTimeout(() => {
+    rows["o/r#7"] = { process_key: "300" };
+  }, 5);
+  const replacement = await runClaim(io, { repo: "o/r", claimTarget: "pr", prNumber: 7, prKey: "o/r#7" }, ledger, "300", { attempts: 50, delayMs: 2 });
+  assert.equal(replacement.claimOutcome, "claimed");
+  assert.deepEqual(io.writes, ["add:7:nwf"]);
 });
 
 /** Boot the real convergence-loop on the WASM engine with a scripted claim step; park it on the

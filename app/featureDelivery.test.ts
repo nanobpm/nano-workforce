@@ -71,6 +71,7 @@ function memData(): { data: DataLayer; stores: Record<string, any[]> } {
   // CAS predicate (same feature_key + process_key + status = the observed transient, now a bound param).
   (data as any).open = () => ({
     async exec(sql: string, params: any[]) {
+      if (/^INSERT INTO "repo_locks"/.test(sql)) return { changed: 1 }; // submitPr's lock admission (PR #1778 review)
       // The re-enrol edge (1) heals a partially-enrolled PR via `submitPr`, which — on an existing row —
       // atomically wipes that PR's durable adjudication memory (`resetAdjudications` →
       // `DELETE FROM "pr_adjudications" WHERE "pr_key" = ?`, issue #806). Model it against the in-memory
