@@ -139,6 +139,11 @@ export function reconcileCapEscalation(
       requestReview,
     };
   }
+  if (live.reviewPending) {
+    // Same head, but a fresh review is already running: its verdict may change the picture, so defer
+    // until it lands rather than publish it as a genuine exhaustion (r4993854419).
+    return { action: "unknown", reason: "a review is pending on the unchanged head — deferring until it lands" };
+  }
   const n = snap.maxRounds != null ? `${snap.maxRounds}` : "the maximum";
   const head = liveHead.slice(0, 12);
   return {
@@ -208,6 +213,19 @@ export async function reconcileCapTasks<R extends CapTaskRow>(
   const publish: R[] = [];
   const exhausted = new Map<string, CapExhaustionContext>();
   const outcomes: CapReconcileResult<R>["outcomes"] = [];
+  // Successful review requests this pass, keyed by PR + sampled head: a second cap task on the same
+  // PR reuses the outcome instead of racing GitHub's read-after-write (r4993854462).
+  const requested = new Map<string, "requested" | "unavailable">();
+  /** Re-check openness right before a side effect (r4993854487): closed → gone, unreadable → unknown. */
+  const stillOpen = async (row: R): Promise<{ action: "gone" | "unknown"; reason: string } | null> => {
+    try {
+      return (await deps.isTaskOpen(row.user_task_key, row.process_key))
+        ? null
+        : { action: "gone", reason: "the cap task was completed concurrently during reconciliation — nothing to act on" };
+    } catch (err) {
+      return { action: "unknown", reason: `task openness unreadable: ${err instanceof Error ? err.message : String(err)}` };
+    }
+  };
   for (const row of rows) {
     if (!isCapEscalationQuestion(row.question) || row.subject_type !== "pr" || !row.subject_key) {
       publish.push(row);
@@ -215,13 +233,16 @@ export async function reconcileCapTasks<R extends CapTaskRow>(
     }
     const prKey = row.subject_key;
     let decision: CapDecision;
+    let liveHead: string | null = null;
     try {
       const snap = await deps.readSnapshot(prKey, row.user_task_key, row.process_key);
       if (snap == null) {
         // No recorded open cap escalation: the PR row already moved on (answered / resubmitted).
         decision = { action: "gone", reason: "no open cap escalation is recorded for this PR any more" };
       } else {
-        decision = reconcileCapEscalation(snap, await deps.readLive(prKey, row.user_task_key, row.process_key), {
+        const live = await deps.readLive(prKey, row.user_task_key, row.process_key);
+        liveHead = live.headSha;
+        decision = reconcileCapEscalation(snap, live, {
           allowReviewRequest: opts.allowReviewRequest(row),
         });
       }
@@ -245,11 +266,21 @@ export async function reconcileCapTasks<R extends CapTaskRow>(
     }
     if (decision.action === "superseded") {
       let reason = decision.reason;
+      const closed = await stillOpen(row);
+      if (closed) {
+        deps.log?.(`cap reconcile ${row.user_task_key}: ${closed.action} — ${closed.reason}`);
+        outcomes.push({ userTaskKey: row.user_task_key, action: closed.action, reason: closed.reason });
+        continue;
+      }
       if (decision.requestReview) {
-        const outcome = await deps.requestReview(prKey).catch((err: unknown) => {
-          deps.log?.(`cap reconcile ${row.user_task_key}: review request failed: ${err}`);
-          return null;
-        });
+        const dedupeKey = `${prKey}@${liveHead ?? ""}`;
+        const outcome =
+          requested.get(dedupeKey) ??
+          (await deps.requestReview(prKey).catch((err: unknown) => {
+            deps.log?.(`cap reconcile ${row.user_task_key}: review request failed: ${err}`);
+            return null;
+          }));
+        if (outcome != null) requested.set(dedupeKey, outcome);
         if (outcome == null) {
           // Transient: record nothing, so the next tick retries the request (a recorded abstention
           // would exclude this task for good).
@@ -262,6 +293,13 @@ export async function reconcileCapTasks<R extends CapTaskRow>(
           "a fresh review will be requested",
           outcome === "requested" ? "a fresh review was requested" : "a fresh review could not be requested (Copilot review unavailable for this PR)",
         );
+      }
+      // The request awaited GitHub: re-check before recording an abstention on a possibly-closed task.
+      const closedAfter = await stillOpen(row);
+      if (closedAfter) {
+        deps.log?.(`cap reconcile ${row.user_task_key}: ${closedAfter.action} — ${closedAfter.reason}`);
+        outcomes.push({ userTaskKey: row.user_task_key, action: closedAfter.action, reason: closedAfter.reason });
+        continue;
       }
       await deps.recordSuperseded(row, reason);
       decision = { ...decision, reason };

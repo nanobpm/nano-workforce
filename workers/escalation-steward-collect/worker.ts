@@ -42,7 +42,7 @@ import { classifyGithubError, retryingGithubWorker } from "../../app/githubTrans
 import { assessmentHeadFromQuestion } from "../../app/humanAssessment.ts";
 import { parsePr } from "../../app/prParse.ts";
 import { autoAcknowledgeClearedReadiness, isReadinessAutoAckCandidate, isReadinessAutoAckEligible, type ReadinessAutoAckDeps, readEscalatedProbe, reconcileReadinessAutoAcks } from "../../app/readinessAutoAck.ts";
-import { readCurrentHead } from "../../app/reviewStage.ts";
+import { readCurrentHead, reviewRequestRegistered } from "../../app/reviewStage.ts";
 import { type UserTaskRow, userTasks } from "../../app/userTasks.ts";
 import { probeRawOnce } from "../readiness-probe/worker.ts";
 
@@ -119,11 +119,13 @@ export function defaultCapReconcileDeps(data: DataLayer, engine: Parameters<AppJ
         `SELECT "summary" FROM "rounds" WHERE "pr_key" = ? AND "process_instance_key" = ? ORDER BY "id"`,
         [prKey, processKey],
       );
+      // The round head and budget are task-owned only while the PR row still tracks THIS loop
+      // instance — a replacement run's values must never describe an older parked cap (r4993854533).
+      const owned = pr[0] != null && String(pr[0].process_key ?? "") === processKey ? pr[0] : null;
       return {
         askedAt: esc[0].asked_at,
-        // The round head is task-owned only while the PR row still tracks THIS loop instance.
-        baselineHead: pr[0] != null && String(pr[0].process_key ?? "") === processKey ? (pr[0].last_round_head ?? null) : null,
-        maxRounds: pr[0]?.max_rounds ?? null,
+        baselineHead: owned?.last_round_head ?? null,
+        maxRounds: owned?.max_rounds ?? null,
         roundSummaries: rounds.map((r) => r.summary),
       };
     },
@@ -168,7 +170,16 @@ export function defaultCapReconcileDeps(data: DataLayer, engine: Parameters<AppJ
     },
     requestReview: async (prKey) => {
       const ref = splitPrKey(prKey);
-      return ref ? requestCopilotReview(ref.repo, ref.number, token) : null;
+      if (!ref) return null;
+      const res = await requestCopilotReview(ref.repo, ref.number, token);
+      if (res !== "requested") return res;
+      // A "requested" that never registered must stay retryable, never finalise an abstention
+      // (r4993854552) — the same registration check the review nudge uses.
+      const ops = {
+        hasPending: (repo: string, n: number) => hasPendingCopilotReviewer(repo, n, token),
+        inFlight: (repo: string, n: number) => isCopilotReviewInFlight(repo, n, token),
+      };
+      return (await reviewRequestRegistered(ops, ref.repo, ref.number)) ? "requested" : null;
     },
     recordSuperseded: async (row: UserTaskRow, reason: string) => {
       const [claim] = await claimEscalations(data, [row], stewardKey);

@@ -213,3 +213,51 @@ describe("confirmCapPublish (r4993543958)", () => {
     assert.deepEqual(calls, ["release:2"]);
   });
 });
+
+describe("cap reconcile review round 6 (r4993854419 / r4993854462 / r4993854487)", () => {
+  const row = (key: string): CapTaskRow => ({ user_task_key: key, subject_type: "pr", subject_key: "o/r#1", process_key: "p", question: Q, element_id: "wait-answer" });
+  const moved = live({ headSha: "cccccccccccccccc" });
+  const base = (calls: string[], open: () => Promise<boolean> = async () => true): CapReconcileDeps => ({
+    readSnapshot: async () => snap(),
+    readLive: async () => moved,
+    isTaskOpen: open,
+    releaseClaim: async () => {},
+    requestReview: async () => (calls.push("request"), "requested" as const),
+    recordSuperseded: async (r) => void calls.push(`superseded:${r.user_task_key}`),
+  });
+
+  it("a pending review on an unchanged head defers instead of publishing exhaustion", () => {
+    for (const latestReview of [null, { id: 10, submittedAt: "2026-12-20T06:00:00Z", commitId: "aaaaaaaaaaaaaaaa" }]) {
+      const d = reconcileCapEscalation(snap({ baselineHead: "aaaaaaaaaaaaaaaa" }), live({ reviewPending: true, latestReview }), { allowReviewRequest: true });
+      assert.equal(d.action, "unknown");
+    }
+  });
+
+  it("two cap tasks on one PR + head issue a single review request per pass", async () => {
+    const calls: string[] = [];
+    await reconcileCapTasks(base(calls), [row("1"), row("2")], { allowReviewRequest: () => true });
+    assert.deepEqual(calls, ["request", "superseded:1", "superseded:2"]);
+  });
+
+  it("a task closed before the request is dropped without requesting or recording", async () => {
+    const calls: string[] = [];
+    const res = await reconcileCapTasks(base(calls, async () => false), [row("1")], { allowReviewRequest: () => true });
+    assert.deepEqual(calls, []);
+    assert.equal(res.outcomes[0].action, "gone");
+  });
+
+  it("a task closed during the request records no supersession", async () => {
+    const calls: string[] = [];
+    let n = 0;
+    const res = await reconcileCapTasks(base(calls, async () => ++n === 1), [row("1")], { allowReviewRequest: () => true });
+    assert.deepEqual(calls, ["request"]);
+    assert.equal(res.outcomes[0].action, "gone");
+  });
+
+  it("unreadable openness defers without side effects", async () => {
+    const calls: string[] = [];
+    const res = await reconcileCapTasks(base(calls, async () => { throw new Error("x"); }), [row("1")], { allowReviewRequest: () => true });
+    assert.deepEqual(calls, []);
+    assert.equal(res.outcomes[0].action, "unknown");
+  });
+});
