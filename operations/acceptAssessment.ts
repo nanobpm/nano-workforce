@@ -10,13 +10,23 @@ import { type AcceptAssessmentIo, acceptAssessment } from "../app/assessmentAcce
 import { fetchLatestCopilotReview, fetchPrHead, fetchReviewThreads } from "../app/github.ts";
 import { listIssueComments, postIssueComment } from "../app/issuePrLink.ts";
 import { userTasks } from "../app/userTasks.ts";
+import { envVar } from "../app/version.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
 
 const str = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
 
 const POST_TIMEOUT_MS = 15_000;
 
-export default defineOperation("acceptAssessment", async ({ body }, app) => {
+// The same optional shared-secret guard as the other write hooks (x-hook-secret), enforced when
+// NANO_PR_WEBHOOK_SECRET is set — checked before any I/O: the server's GitHub account is the acceptor,
+// so an unauthenticated HTTP caller must never be able to drive it.
+const WEBHOOK_SECRET = envVar("NANO_PR_WEBHOOK_SECRET") ?? "";
+
+export default defineOperation("acceptAssessment", async ({ req, body }, app) => {
+  if (WEBHOOK_SECRET && req.headers.get("x-hook-secret") !== WEBHOOK_SECRET) {
+    app.log.warn("accept-assessment rejected: missing/invalid shared secret");
+    return { status: 401, body: { ok: false, error: "unauthorized" } };
+  }
   if (!body || typeof body !== "object") return { status: 400, body: { ok: false, error: "request body is required" } };
   const token = process.env.GITHUB_TOKEN ?? "";
   const io: AcceptAssessmentIo = {
@@ -29,7 +39,9 @@ export default defineOperation("acceptAssessment", async ({ body }, app) => {
         if (Number(r.reverted) !== 0) continue;
         try {
           const v: unknown = JSON.parse(r.variables_json);
-          if (v !== null && typeof v === "object" && "answer" in v && v.answer === "accept") return { completionId: r.id, acceptor: r.actor_id };
+          if (v !== null && typeof v === "object" && !Array.isArray(v) && "answer" in v && v.answer === "accept") {
+            return { completionId: r.id, acceptor: r.actor_id, elementId: r.element_id ?? null, variables: { ...v } };
+          }
         } catch {
           // an unreadable ledger row proves nothing
         }

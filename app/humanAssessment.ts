@@ -143,8 +143,11 @@ export function assessmentAcceptMarker(head: string): string {
  * on the convergence loop's `wait-answer` the completion carries `assessmentResume`, routing the token
  * straight back to the converge-gate (acceptance alone never dispatches a fix round whose push would
  * invalidate the accepted head); on the merge loop's `wait-merge-answer` it is the plain `accept`. */
-export function assessmentAcceptVariables(elementId: string): Record<string, unknown> {
-  return elementId === PR_WAIT_ANSWER_ELEMENT ? { answer: "accept", assessmentResume: true } : { answer: "accept" };
+export function assessmentAcceptVariables(elementId: string, subject: { head: string; prKey: string }): Record<string, unknown> {
+  // `assessmentHead` / `assessmentPrKey` bind the recorded completion to the exact PR + head it accepted,
+  // so a replay of the acceptance can verify it answers the SAME assessment (issue #1699 review).
+  const bound = { answer: "accept", assessmentHead: subject.head, assessmentPrKey: subject.prKey };
+  return elementId === PR_WAIT_ANSWER_ELEMENT ? { ...bound, assessmentResume: true } : bound;
 }
 
 /** The open-issue / open-finding COUNT labels `parseReviewOpenFindings` emits from a review's summary

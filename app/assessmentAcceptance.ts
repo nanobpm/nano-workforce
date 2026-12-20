@@ -57,7 +57,7 @@ export interface AssessmentTask {
 export interface AcceptAssessmentIo {
   openTask: (userTaskKey: string) => Promise<AssessmentTask | null>;
   /** A non-reverted `accept` completion already recorded for this task, or null. */
-  priorAcceptance: (userTaskKey: string) => Promise<{ completionId: number; acceptor: string } | null>;
+  priorAcceptance: (userTaskKey: string) => Promise<PriorAcceptance | null>;
   prHead: (repo: string, n: number) => Promise<string | null>;
   latestReview: (repo: string, n: number) => Promise<{ body: string; commitId: string | null } | null>;
   threads: (repo: string, n: number) => Promise<readonly { isResolved: boolean }[] | null>;
@@ -69,6 +69,14 @@ export interface AcceptAssessmentIo {
     variables: Record<string, unknown>,
     acceptor: string,
   ) => Promise<{ ok: true; completionId: number } | { ok: false; reason: string }>;
+}
+
+/** A recorded acceptance: the ledger row plus the element + variables it was completed with. */
+export interface PriorAcceptance {
+  completionId: number;
+  acceptor: string;
+  elementId: string | null;
+  variables: Record<string, unknown>;
 }
 
 export type AssessmentWorkflow = "convergence" | "merge";
@@ -114,10 +122,22 @@ const fail = (status: 400 | 403 | 404 | 409 | 502, error: string, markerPosted?:
   ...(markerPosted === undefined ? {} : { markerPosted }),
 });
 
+/** Pure: replay a recorded acceptance only when it answered THIS assessment — an assessment park, for
+ *  this PR, on the requested head. An unbound or mismatched completion is never reported as success. */
+function replay(prior: PriorAcceptance, prKey: string, expected: string, markerPosted: boolean): AcceptAssessmentResult {
+  const workflow = prior.elementId === null ? null : assessmentWorkflow(prior.elementId);
+  const head = typeof prior.variables.assessmentHead === "string" ? prior.variables.assessmentHead : "";
+  const recordedPr = typeof prior.variables.assessmentPrKey === "string" ? prior.variables.assessmentPrKey : "";
+  if (workflow === null || !head || recordedPr !== prKey) return fail(409, "the task's recorded acceptance is not an assessment acceptance of this PR", markerPosted);
+  if (!sameSha(head, expected)) return fail(409, `the task's acceptance was recorded for ${head.slice(0, 7)}, not ${expected.slice(0, 7)}`, markerPosted);
+  return { ok: true, outcome: "already-accepted", workflow, head, acceptor: prior.acceptor, markerPosted, completionId: prior.completionId, gateAdvanced: true };
+}
+
 /** The ONE assessment-acceptance action (issue #1699). See the module header for the contract. */
 export async function acceptAssessment(io: AcceptAssessmentIo, input: AcceptAssessmentInput): Promise<AcceptAssessmentResult> {
   const userTaskKey = input.userTaskKey.trim();
   const pr = parsePr(input.prKey);
+  const prKey = pr ? `${pr.repo}#${pr.number}` : "";
   const expected = input.expectedHead.trim().toLowerCase();
   const rationale = input.rationale.trim();
   const actor = input.actor.trim();
@@ -133,13 +153,13 @@ export async function acceptAssessment(io: AcceptAssessmentIo, input: AcceptAsse
   if (task === null) {
     const prior = await io.priorAcceptance(userTaskKey);
     if (prior === null) return fail(404, "no open assessment task with that key");
-    return { ok: true, outcome: "already-accepted", workflow: null, head: expected, acceptor: prior.acceptor, markerPosted: false, completionId: prior.completionId, gateAdvanced: true };
+    return replay(prior, prKey, expected, false);
   }
 
   // 2. Validate the park, the head and the verdict.
   const workflow = assessmentWorkflow(task.elementId);
   if (workflow === null) return fail(409, `task ${userTaskKey} (${task.elementId}) is not an assessment park`);
-  if (task.subjectKey !== `${pr.repo}#${pr.number}`) return fail(409, `task ${userTaskKey} belongs to ${task.subjectKey}, not ${pr.repo}#${pr.number}`);
+  if (task.subjectKey !== prKey) return fail(409, `task ${userTaskKey} belongs to ${task.subjectKey}, not ${pr.repo}#${pr.number}`);
   const parkedHead = assessmentHeadFromQuestion(task.question);
   if (parkedHead === null) return fail(409, `task ${userTaskKey} is not parked on a human assessment`);
   if (!sameSha(parkedHead, expected)) return fail(409, `task ${userTaskKey} is parked on ${parkedHead.slice(0, 7)}, not ${expected.slice(0, 7)}`);
@@ -177,12 +197,22 @@ export async function acceptAssessment(io: AcceptAssessmentIo, input: AcceptAsse
   if (still === null || !sameSha(still, expected)) return fail(409, "head changed while accepting; the acceptance does not carry", markerPosted);
 
   // 5. Resume.
-  const variables = { ...assessmentAcceptVariables(task.elementId), assessmentRationale: rationale, assessmentRequestedBy: actor };
-  const done = await io.complete(userTaskKey, task, variables, acceptor);
+  const variables = { ...assessmentAcceptVariables(task.elementId, { head, prKey }), assessmentRationale: rationale, assessmentRequestedBy: actor };
+  let done: Awaited<ReturnType<AcceptAssessmentIo["complete"]>>;
+  try {
+    done = await io.complete(userTaskKey, task, variables, acceptor);
+  } catch (err) {
+    // A THROWN completion (the production completer rethrows engine failures) may equally be the loser
+    // of a race with the poller's marker resume: reconcile it the same way, rethrow only when no
+    // acceptance was recorded.
+    const prior = await io.priorAcceptance(userTaskKey);
+    if (prior !== null) return replay(prior, prKey, expected, markerPosted);
+    throw err;
+  }
   if (!done.ok) {
     // The poller's marker resume may have won the race: report its completion, never a second one.
     const prior = await io.priorAcceptance(userTaskKey);
-    if (prior !== null) return { ok: true, outcome: "already-accepted", workflow, head, acceptor: prior.acceptor, markerPosted, completionId: prior.completionId, gateAdvanced: true };
+    if (prior !== null) return replay(prior, prKey, expected, markerPosted);
     return fail(409, `could not resume the task: ${done.reason}`, markerPosted);
   }
   return { ok: true, outcome: "accepted", workflow, head, acceptor, markerPosted, completionId: done.completionId, gateAdvanced: true };

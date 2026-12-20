@@ -11973,6 +11973,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/MessageResult"
+        "401":
+          description: Missing or invalid x-hook-secret (enforced when NANO_PR_WEBHOOK_SECRET is set).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResult"
         "403":
           description: The actor or the marker's author lacks authority.
           content:

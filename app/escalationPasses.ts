@@ -1066,7 +1066,7 @@ async function resumeAssessedEscalations(
         userTaskKey: c.userTaskKey,
         operatorId: acceptor,
         processInstanceKey: c.processInstanceKey,
-        variables: assessmentAcceptVariables(c.elementId),
+        variables: assessmentAcceptVariables(c.elementId, { head: c.head, prKey: `${c.repo}#${c.prNumber}` }),
       });
       if (!done.ok) continue;
       resumed.add(c.userTaskKey);

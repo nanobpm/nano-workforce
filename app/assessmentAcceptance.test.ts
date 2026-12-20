@@ -19,10 +19,12 @@ interface World {
   threads: { isResolved: boolean }[];
   comments: IssueComment[];
   posterAssociation: string;
-  completions: { completionId: number; acceptor: string; variables: Record<string, unknown> }[];
+  completions: { completionId: number; acceptor: string; elementId: string | null; variables: Record<string, unknown> }[];
   posts: string[];
   /** Fail the next completion (e.g. a transient engine error). */
   completeFails?: boolean;
+  /** Throw from the next completion, after a racing poller resume recorded its own acceptance. */
+  completeThrowsAfterRace?: boolean;
 }
 
 function world(elementId: string, over: Partial<World> = {}): World {
@@ -58,12 +60,18 @@ function io(w: World): AcceptAssessmentIo {
       if (w.headAfterPost) w.head = w.headAfterPost;
       return true;
     },
-    complete: async (_k, _t, variables, acceptor) => {
+    complete: async (_k, t, variables, acceptor) => {
+      if (w.completeThrowsAfterRace) {
+        w.completeThrowsAfterRace = false;
+        w.completions.push({ completionId: 77, acceptor, elementId: t.elementId, variables: { answer: "accept", assessmentHead: w.head, assessmentPrKey: PR } });
+        w.task = null;
+        throw new Error("user task already completed");
+      }
       if (w.completeFails) {
         w.completeFails = false;
         return { ok: false, reason: "engine unavailable" };
       }
-      const c = { completionId: w.completions.length + 1, acceptor, variables };
+      const c = { completionId: w.completions.length + 1, acceptor, elementId: t.elementId, variables };
       w.completions.push(c);
       w.task = null;
       return { ok: true, completionId: c.completionId };
@@ -148,7 +156,7 @@ describe("acceptAssessment (issue #1699)", () => {
       {
         ...io(w),
         complete: async () => {
-          w.completions.push({ completionId: 5, acceptor: "jwulf", variables: { answer: "accept" } });
+          w.completions.push({ completionId: 5, acceptor: "jwulf", elementId: "wait-merge-answer", variables: { answer: "accept", assessmentHead: HEAD, assessmentPrKey: PR } });
           w.task = null;
           return { ok: false, reason: "no open completable task" };
         },
@@ -207,5 +215,37 @@ describe("acceptAssessment (issue #1699)", () => {
     const r2 = await acceptAssessment(io(world("wait-answer")), { ...input, prKey: "o/r#8" });
     assert.ok(!r2.ok);
     assert.equal(r2.status, 409);
+  });
+
+  it("a thrown completion that lost the race to the poller is reconciled, not a failure", async () => {
+    const w = world("wait-answer", { completeThrowsAfterRace: true });
+    const r = await acceptAssessment(io(w), input);
+    assert.ok(r.ok);
+    assert.equal(r.outcome, "already-accepted");
+    assert.equal(r.completionId, 77);
+  });
+
+  it("a thrown completion with no recorded acceptance is rethrown", async () => {
+    const w = world("wait-answer");
+    await assert.rejects(acceptAssessment({ ...io(w), complete: async () => { throw new Error("engine down"); } }, input), /engine down/);
+  });
+
+  it("replay validates the recorded PR, head and workflow, and returns the RECORDED head", async () => {
+    const bound = { answer: "accept", assessmentHead: HEAD, assessmentPrKey: PR };
+    const prior = (elementId: string | null, variables: Record<string, unknown>) => world("wait-answer", { task: null, completions: [{ completionId: 3, acceptor: "jwulf", elementId, variables }] });
+    const ok = await acceptAssessment(io(prior("wait-answer", bound)), input);
+    assert.ok(ok.ok);
+    assert.equal(ok.head, HEAD, "the recorded full head, not the caller's prefix");
+    assert.equal(ok.workflow, "convergence");
+    for (const [label, w] of [
+      ["other head", prior("wait-answer", { ...bound, assessmentHead: OTHER })],
+      ["other PR", prior("wait-answer", { ...bound, assessmentPrKey: "o/r#8" })],
+      ["unbound accept", prior("wait-answer", { answer: "accept" })],
+      ["not an assessment park", prior("some-other-task", bound)],
+    ] as const) {
+      const r = await acceptAssessment(io(w), input);
+      assert.ok(!r.ok, label);
+      assert.equal(r.status, 409, label);
+    }
   });
 });
