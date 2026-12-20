@@ -193,8 +193,10 @@ export async function writeCloserLookIn(q: TxExec, prKey: string, state: CloserL
 export async function demoteAssessmentWaitIn(q: TxExec, prKey: string, parkedJobKey: string | undefined, state: CloserLookState): Promise<void> {
   const jk = parkedJobKey ?? null;
   await q.exec(
-    "UPDATE closer_look_rounds SET phase = ?, head_sha = ?, job_key = NULL, result = NULL, process_key = NULL, updated_at = ? WHERE pr_key = ? AND phase = 'awaiting' AND ((? IS NULL AND job_key IS NULL) OR job_key = ?)",
-    [state.phase, state.head, new Date().toISOString(), prKey, jk, jk],
+    "UPDATE closer_look_rounds SET phase = ?, head_sha = ?, job_key = ?, result = ?, process_key = ?, updated_at = ? WHERE pr_key = ? AND phase = 'awaiting' AND ((? IS NULL AND job_key IS NULL) OR job_key = ?)",
+    // Persist the replay fields `state` carries (a new-head release keeps the parking job's key,
+    // result and owner for lost-ack replay); an exit that supplies none clears them (#1593 review).
+    [state.phase, state.head, state.jobKey ?? null, state.result ?? null, state.owner ?? null, new Date().toISOString(), prKey, jk, jk],
   );
 }
 

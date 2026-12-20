@@ -213,7 +213,7 @@ export async function endAssessmentWaitRow(
  * delivery of the same job that later tries to park then meets its own stamp with no park in force, so
  * the {@link STAMP_FENCE_SQL} replay arm fences it out. Run AFTER the outcome is known — never at the
  * entry exit, where the same handler may still legitimately re-park. Returns whether it stamped. */
-export async function advanceGeneration(data: DataLayer, prKey: string, owner: string | null, jobKey: string): Promise<boolean> {
+export async function advanceGeneration(data: DataLayer, prKey: string, owner: string | null, jobKey: string, clearCloserLook = false): Promise<boolean> {
   return serialTx(data.open(), async (q) => {
     const res = await q.exec(
       `UPDATE "pull_requests" SET "last_progress_job_key" = ?, "updated_at" = ?
@@ -222,6 +222,9 @@ export async function advanceGeneration(data: DataLayer, prKey: string, owner: s
            OR (length("last_progress_job_key") = length(?) AND "last_progress_job_key" < ?))`,
       [jobKey, new Date().toISOString(), prKey, owner, owner, jobKey, jobKey, jobKey],
     );
+    // A clean pass's closer-look clear commits WITH the successful finalisation (#1593 review): a
+    // rejected one leaves a sibling delivery's committed park record intact for replay.
+    if (res.changed > 0 && clearCloserLook) await q.exec("DELETE FROM closer_look_rounds WHERE pr_key = ?", [prKey]);
     return res.changed > 0;
   });
 }

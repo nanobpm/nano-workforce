@@ -874,3 +874,26 @@ test("engine #1593: an unarmed assessment wait (empty readinessWaitKey) correlat
   assertEquals(completedAt(engine, "wait-assessment"), 1, "prKey releases the unarmed wait");
   assertEquals(calls["pr.converge-gate"], 2);
 });
+
+test("#1593 review: a clean pass's closer-look clear commits only with a SUCCESSFUL finalisation", async () => {
+  const { db, data, record } = sqliteData();
+  db.prepare(`INSERT INTO pull_requests VALUES (?, 'waiting_review', 'run', '200', NULL, NULL)`).run(PR_KEY);
+  // A sibling delivery of job 200 parked (stamp 200) first: the clean path's finalisation is rejected
+  // and must leave the committed park record for replay.
+  db.prepare(`INSERT INTO closer_look_rounds VALUES (?, 'awaiting', 'abc', '200', '{}', 'run', 'x')`).run(PR_KEY);
+  assertEquals(await advanceGeneration(data, PR_KEY, "run", "200", true), false);
+  assertEquals(record(), { phase: "awaiting", job_key: "200" });
+  // A successful finalisation clears it in the same transaction.
+  assertEquals(await advanceGeneration(data, PR_KEY, "run", "300", true), true);
+  assertEquals(record(), undefined);
+});
+
+test("#1593 review: a new-head release demotion keeps the parking job's replay fields", async () => {
+  const { demoteAssessmentWaitIn } = await import("./closerLook.ts");
+  const { db, data } = sqliteData();
+  db.prepare(`INSERT INTO closer_look_rounds VALUES (?, 'awaiting', 'abc', '400', '{"a":1}', 'run', 'x')`).run(PR_KEY);
+  const { serialTx } = await import("./serialTx.ts");
+  await serialTx(data.open(), (q) => demoteAssessmentWaitIn(q, PR_KEY, "400", { phase: "escalated", head: "abc", jobKey: "400", result: '{"a":1}', owner: "run" }));
+  const r = db.prepare(`SELECT phase, job_key AS k, result, process_key AS o FROM closer_look_rounds`).get() as Row;
+  assertEquals([r.phase, r.k, r.result, r.o], ["escalated", "400", '{"a":1}', "run"]);
+});
