@@ -2146,6 +2146,9 @@ async function submitPrCritical(
         status: existing.status,
         current_round: existing.current_round,
         process_key: existing.process_key,
+        // The reopen marker is run-scoped and cleared with ownership in the reset (PR #1673 review), so a
+        // rollback must restore it alongside `process_key` or the app-owned close evidence is lost.
+        fresh_head_run_head: existing.fresh_head_run_head ?? null,
         // Restore the merge-policy projection WITH ownership (PR #950 review): a rollback that put the
         // old `process_key` back but kept the failed run's policy would serve a mismatched policy as
         // authoritative (`stale: false`) in `/status`.
@@ -4531,15 +4534,26 @@ export async function maybeEnsureFreshHeadRun(
   // keeps it, so the next pass / the merge path reopens (or escalates) instead of abandoning the PR.
   const reopenHeadNow = st.headRefOid;
   let closingStarted = false;
+  let closedPersisted = false;
+  // PR #1673 review: reopen markers are owner-scoped. A resubmission can replace `process_key` (and clear
+  // the marker) while `gh pr close` is in flight, so each marker write is ONE conditional UPDATE that
+  // lands only while the run that started the nudge still owns the row — never on a replacement.
+  const owner = pr.process_key ?? null;
+  const writeOwnedMarker = async (marker: string): Promise<void> => {
+    await data
+      .open()
+      .exec(`UPDATE "pull_requests" SET "fresh_head_run_head" = ?, "updated_at" = ? WHERE "pr_key" = ? AND "process_key" IS ?`, [marker, now(), prKey, owner]);
+  };
   const onClosing = reopenHeadNow
     ? async () => {
         closingStarted = true;
-        await prs(data).update(prKey, { fresh_head_run_head: reopenPendingMarker(reopenHeadNow), updated_at: now() });
+        await writeOwnedMarker(reopenPendingMarker(reopenHeadNow));
       }
     : undefined;
   const onClosed = reopenHeadNow
     ? async () => {
-        await prs(data).update(prKey, { fresh_head_run_head: reopenClosedMarker(reopenHeadNow), updated_at: now() });
+        await writeOwnedMarker(reopenClosedMarker(reopenHeadNow));
+        closedPersisted = true;
       }
     : undefined;
   const runReopen = async (): Promise<FreshHeadRunResult> => await ensure(repo, number, "reopen", undefined, undefined, onClosing, undefined, onClosed).catch((): FreshHeadRunResult => false);
@@ -4552,6 +4566,11 @@ export async function maybeEnsureFreshHeadRun(
     result = await runReopen();
   }
   if (result === "closed") {
+    // PR #1673 review: "closed" means the close was CONFIRMED. If the confirmed-close write failed, the row
+    // still holds only the intent marker, which recovery treats as a possible human close (and drops).
+    // Retry the confirmed-close persistence so the app's own close is never mistaken for a human one.
+    for (let i = 0; onClosed && !closedPersisted && i < 3; i++) await onClosed().catch(() => undefined);
+    if (onClosed && !closedPersisted) console.error(`[poller] ${verdict} -> nwf closed the PR but could not persist the confirmed-close marker -> ${prKey}`);
     console.warn(`[poller] ${verdict} -> fresh head run (reopen) closed the PR but could not reopen it; reopen pending -> ${prKey}`);
     return false;
   }
