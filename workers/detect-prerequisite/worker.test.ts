@@ -34,7 +34,7 @@ const rows = [
 ];
 const siblingDetect = makeHandler(
   async () => ({ merged: false, state: "OPEN" }),
-  async (_r, n) => (n === 7 ? "feat/a" : n === 8 ? "feat/c" : "x"),
+  async (_r, n) => ({ headRef: n === 7 || n === 9 ? "feat/a" : n === 8 ? "feat/c" : "x", headRepo: n === 9 ? "fork/r" : "o/r" }),
   async () => rows,
 );
 
@@ -55,4 +55,13 @@ test("noPark: a parent PR owned by a task of ANOTHER wave still escalates", asyn
 test("a parkable (non-epic) cell never consults siblings", async () => {
   const out = await siblingDetect(job({ status: "waiting", blockedOnPr: "o/r#7", subjectKey: "o/r#1", task: { id: "b" } }), app);
   assertEquals(out, { prerequisitePr: "o/r#7" });
+});
+
+test("noPark: a same-named slice branch in another repository or a fork is NOT a sibling (review #1753)", async () => {
+  const otherRepo = await siblingDetect(job({ status: "waiting", blockedOnPr: "x/y#7", noPark: true, subjectKey: "o/r#1", task: { id: "b" } }), app);
+  assertEquals(otherRepo.status, "escalated");
+  assertEquals(otherRepo.replanAfterTask, undefined);
+  const fork = await siblingDetect(job({ status: "waiting", blockedOnPr: "o/r#9", noPark: true, subjectKey: "o/r#1", task: { id: "b" } }), app);
+  assertEquals(fork.status, "escalated");
+  assertEquals(fork.replanAfterTask, undefined);
 });

@@ -44,6 +44,14 @@ function fakeApp(rows: Row[]) {
                   )
                 ),
               ),
+            findOne: (q: any) =>
+              Promise.resolve(
+                store.find((r) =>
+                  Object.entries(q).every(([f, v]) =>
+                    ((r as unknown) as Record<string, unknown>)[f] === v
+                  )
+                ),
+              ),
             insert: (row: any) => {
               store.push(row);
               return Promise.resolve(store.length);
@@ -634,4 +642,32 @@ test("record-wave does not serialize a replan that would close a cycle", async (
   } as any, app);
   // `a` serializes after `b`; `b` -> `a` would close a cycle, so `b` is recorded (blocked) instead.
   assertEquals(rows.map((r) => [r.task_id, r.status, r.wave]), [["a", "pending", 1], ["b", "blocked", 0]]);
+});
+
+test("record-wave retains a replanned slice's draft PR and delta without handing it off (review #1753)", async () => {
+  const rows: Row[] = [
+    { id: 1, plan_key: "o/r#1419d", task_id: "a", status: "pending", wave: 0 },
+    { id: 2, plan_key: "o/r#1419d", task_id: "b", status: "pending", wave: 0 },
+  ];
+  const { app } = fakeApp(rows);
+  const out = await handler({
+    variables: {
+      planKey: "o/r#1419d",
+      currentWave: 0,
+      waveCount: 1,
+      waveTasks: [{ id: "a" }, { id: "b" }],
+      waveResults: [
+        { status: "blocked", summary: "a failed" },
+        { status: "replan", replanAfterTask: "a", pr: "o/r#55", delta: { newlyTouches: ["x.ts"] } },
+      ],
+    },
+  } as any, app) as Record<string, unknown>;
+  const b = rows[1] as Row & { draft_pr_key?: string; pr_key?: string };
+  assertEquals(b.status, "pending");
+  assertEquals(b.wave, 1);
+  assertEquals(b.draft_pr_key, "o/r#55");
+  assertEquals(b.pr_key, undefined);
+  assertEquals(out.openedPrs, []);
+  const deltas = await app.data.table("plan_task_deltas", "id").find({ plan_key: "o/r#1419d" });
+  assertEquals(deltas.length, 1);
 });

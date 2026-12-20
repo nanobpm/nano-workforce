@@ -41,7 +41,7 @@ export function prerequisiteQuestion(prerequisitePr: string, summary: unknown): 
 }
 
 type PrReader = (repo: string, n: number) => Promise<{ merged: boolean; state: string } | null>;
-type HeadReader = (repo: string, n: number) => Promise<string | null>;
+type HeadReader = (repo: string, n: number) => Promise<{ headRef: string | null; headRepo: string | null } | null>;
 type PlanTaskLoader = (planKey: string) => Promise<SiblingCandidate[]>;
 
 /** Issue #1419 — the plan-fanout replan summary recorded on a slice serialized behind its sibling. */
@@ -100,9 +100,17 @@ async function sameWaveSibling(
   if (rows.length === 0) return null;
   const byKey = findSameWaveSibling(rows, ownId, p.prKey, null, sliceBranchCreate);
   if (byKey !== null) return byKey;
+  // The head-branch fallback only identifies a sibling when the prerequisite PR lives in the slice's
+  // repository AND its head branch does too — a `feat/<id>` branch in an unrelated repo or a fork is
+  // not this plan's slice branch (review #1753).
+  const sliceRepo = typeof v.repo === "string" && v.repo.trim() !== "" ? v.repo.trim() : (parsePr(planKey)?.repo ?? "");
+  if (sliceRepo === "" || !sameRepo(p.repo, sliceRepo)) return null;
   const head = await readHead(p.repo, p.number).catch((err: unknown) => unreadable(err, { warn: log.warn }));
-  return findSameWaveSibling(rows, ownId, p.prKey, head, sliceBranchCreate);
+  if (!head?.headRepo || !sameRepo(head.headRepo, sliceRepo)) return null;
+  return findSameWaveSibling(rows, ownId, p.prKey, head.headRef, sliceBranchCreate);
 }
+
+const sameRepo = (a: string, b: string): boolean => a.toLowerCase() === b.toLowerCase();
 
 /** A failed parent read is classified through the ONE GitHub failure classifier (#1252) and logged;
  *  either way it reads as "unknown" (null) — the caller does not park on it (detect) or keeps waiting
@@ -115,5 +123,8 @@ function unreadable(err: unknown, log: { warn: (m: string, d?: Record<string, un
 
 export default retryingGithubWorker(makeHandler(
   (repo, n) => fetchPrState(repo, n, process.env.GITHUB_TOKEN ?? ""),
-  async (repo, n) => (await fetchPrHead(repo, n, process.env.GITHUB_TOKEN ?? ""))?.headRef ?? null,
+  async (repo, n) => {
+    const h = await fetchPrHead(repo, n, process.env.GITHUB_TOKEN ?? "");
+    return h ? { headRef: h.headRef ?? null, headRepo: h.headRepo ?? null } : null;
+  },
 ));

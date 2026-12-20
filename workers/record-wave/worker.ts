@@ -120,7 +120,10 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   for (let i = 0; i < waveTasks.length; i++) {
     const taskId = str(waveTasks[i]?.id);
     if (!taskId) continue;
-    if (replanned.includes(taskId)) continue;
+    // A replanned slice stays pending (serializeReplans already set its status/summary/wave), but any
+    // draft `pr`/`delta` it carried still goes through the common draft-retention, delta-recording and
+    // conflict-scan paths below — it is just never handed off (review #1753).
+    const isReplanned = replanned.includes(taskId);
     const res = results[i] ?? {};
     const rawStatus = str(res.status);
     const status: WaveResultStatus = rawStatus && isWaveResultStatus(rawStatus)
@@ -129,7 +132,7 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
     const summary = str(res.summary);
     const prRef = str(res.pr);
     // Only trust a PR ref as HANDOFF-ready when the agent reports it actually opened one.
-    const parsed = status === "opened" && prRef ? parsePr(prRef) : null;
+    const parsed = !isReplanned && status === "opened" && prRef ? parsePr(prRef) : null;
     // A keyless "opened" is effectively blocked: downstream waves gate on `opened` meaning
     // "this dependency has an opened PR", so an "opened" with no usable PR key must NOT satisfy
     // a dependant (it would let dependents run with a phantom, un-mergeable dependency).
@@ -160,8 +163,11 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
 
     const row = byTaskId.get(taskId);
     if (row) {
-      const patch: Partial<PlanTask> = { status: effectiveStatus, updated_at: ts };
-      if (effectiveSummary !== undefined) patch.summary = effectiveSummary;
+      const patch: Partial<PlanTask> = { updated_at: ts };
+      if (!isReplanned) {
+        patch.status = effectiveStatus;
+        if (effectiveSummary !== undefined) patch.summary = effectiveSummary;
+      }
       if (parsed?.prKey) {
         // Handed-off/opened PR — the delivery-bearing key `pollDelivery`/promotion join on.
         patch.pr_key = parsed.prKey;

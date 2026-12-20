@@ -315,11 +315,21 @@ export function serializeAfter(
   }
   const next = new Map(waves);
   const changed = new Map<string, number>();
+  // Traverse dependents even when a task already sits at/after its minimum: a retry after a partially
+  // persisted re-level (the moved task saved, a dependent's update lost) must still repair the
+  // dependents, propagating each task's ACTUAL wave. `visited` keeps it linear (the cycle guard above
+  // already rules out cycles through the new edge).
+  const visited = new Map<string, number>();
   const bump = (id: string, minWave: number) => {
-    if ((next.get(id) ?? 0) >= minWave) return;
-    next.set(id, minWave);
-    changed.set(id, minWave);
-    for (const n of dependents.get(id) ?? []) bump(n, minWave + 1);
+    const cur = next.get(id) ?? 0;
+    const wave = Math.max(cur, minWave);
+    if ((visited.get(id) ?? -1) >= wave) return;
+    visited.set(id, wave);
+    if (wave > cur) {
+      next.set(id, wave);
+      changed.set(id, wave);
+    }
+    for (const n of dependents.get(id) ?? []) bump(n, wave + 1);
   };
   bump(taskId, (next.get(afterTaskId) ?? 0) + 1);
   return changed;
