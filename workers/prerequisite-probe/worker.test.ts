@@ -63,7 +63,7 @@ test("a closed parent escalates with a question; the last attempt on an open par
     const closed = await makeProbe(async () => ({ merged: false, state: "closed" }))(job({ prerequisitePr: "o/r#7", subjectKey: "s" }), app);
     assertEquals([closed.prerequisiteState, closed.status], ["closed", "escalated"]);
     assert(String(closed.question).includes("CLOSED"));
-    const late = await makeProbe(async () => ({ merged: false, state: "open" }))(job({ prerequisitePr: "o/r#7", subjectKey: "s", lastAttempt: true }), app);
+    const late = await makeProbe(async () => ({ merged: false, state: "open" }))(job({ prerequisitePr: "o/r#7", subjectKey: "s", lastAttempt: true }, "PI-2"), app);
     assertEquals([late.prerequisiteState, late.status], ["timed_out", "escalated"]);
   });
 });
@@ -163,6 +163,26 @@ test("review #1392: a settled edge is terminal — a late stale probe never re-p
       [edge.subjectKey, edge.dependsOnKey, edge.processKey],
     );
     assertEquals(rows.map((r) => ({ state: r.state, reason: r.reason })), [{ state: "timed_out", reason: "final" }]);
+    assertEquals(readParkedPrerequisites(data).length, 0);
+  });
+});
+
+test("review #1392: a redelivered probe replays the persisted terminal verdict instead of the latest read", async () => {
+  await withApp(async (data) => {
+    const app = { data, log } as never;
+    const v = { prerequisitePr: "o/r#7", subjectKey: "o/r#1" };
+    // closed → completion lost → parent reopened → redelivery must still escalate as closed.
+    const first = await makeProbe(async () => ({ merged: false, state: "closed" }))(job(v, "PI-r"), app);
+    const again = await makeProbe(async () => ({ merged: false, state: "open" }))(job(v, "PI-r"), app);
+    assertEquals(again, first);
+    // merged → lost ack → redelivery under an unreadable parent still resumes with the nudge.
+    const m1 = await makeProbe(async () => ({ merged: true, state: "closed" }))(job(v, "PI-m"), app);
+    const m2 = await makeProbe(async () => null)(job(v, "PI-m"), app);
+    assertEquals(m2, m1);
+    // timed_out → lost ack → redelivery (not last attempt) still escalates as timed_out.
+    const t1 = await makeProbe(async () => ({ merged: false, state: "open" }))(job({ ...v, lastAttempt: true }, "PI-t"), app);
+    const t2 = await makeProbe(async () => ({ merged: false, state: "open" }))(job(v, "PI-t"), app);
+    assertEquals(t2, t1);
     assertEquals(readParkedPrerequisites(data).length, 0);
   });
 });

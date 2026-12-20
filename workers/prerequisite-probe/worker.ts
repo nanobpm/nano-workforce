@@ -28,18 +28,23 @@ export function makeHandler(read: PrReader): AppJobHandler<In, Record<string, un
     const subjectKey = typeof job.variables.subjectKey === "string" && job.variables.subjectKey ? job.variables.subjectKey : parent.prKey;
     const lastAttempt = job.variables.lastAttempt === true;
     const st = await read(parent.repo, parent.number, lastAttempt).catch((err: unknown) => unreadable(err, app.log));
-    const verdict: ProbeVerdict = classifyParent(st, lastAttempt);
-    app.log.info("prerequisite-probe", { subjectKey, prerequisitePr: parent.prKey, verdict });
+    const observed: ProbeVerdict = classifyParent(st, lastAttempt);
     // The edge is owned by the `prerequisite-wait` instance this probe runs in — the ONE place a run
     // parks (implement-cell for epic slices, feature.bpmn after releasing its repo lock). Upserting it
     // here keeps `/status` keyed on the instance that is actually waiting, whichever caller parked.
     const processKey = job.processInstanceKey != null ? String(job.processInstanceKey) : null;
     const runKey = await resolveRunKey(app.engine, processKey, app.log);
-    recordPrerequisite(app.data, { subjectKey, dependsOnKey: parent.prKey, processKey, runKey });
+    const stored = recordPrerequisite(app.data, { subjectKey, dependsOnKey: parent.prKey, processKey, runKey });
+    // A settled edge is terminal: a redelivered probe (its first completion was lost) REPLAYS the
+    // persisted verdict and its outputs instead of routing on the latest read — e.g. a parent that
+    // was closed and has since reopened must still escalate as `closed`, not resume polling unseen.
+    const replayed = stored !== "parked";
+    const verdict: ProbeVerdict = replayed ? stored : observed;
+    app.log.info("prerequisite-probe", { subjectKey, prerequisitePr: parent.prKey, verdict, replayed });
     if (verdict === "open") return { prerequisiteState: verdict };
-    settlePrerequisite(app.data, { subjectKey, dependsOnKey: parent.prKey, processKey, state: verdict });
+    if (!replayed) settlePrerequisite(app.data, { subjectKey, dependsOnKey: parent.prKey, processKey, state: verdict });
     if (verdict === "merged") return { prerequisiteState: verdict, retryNudge: resumeNudge(parent.prKey) };
-    return { prerequisiteState: verdict, status: "escalated", question: prerequisiteQuestion(verdict, parent.prKey, subjectKey, st === null) };
+    return { prerequisiteState: verdict, status: "escalated", question: prerequisiteQuestion(verdict, parent.prKey, subjectKey, !replayed && st === null) };
   };
 }
 

@@ -130,7 +130,7 @@ const table = (data: DataLayer) => data.source().db;
 export function recordPrerequisite(
   data: DataLayer,
   e: { subjectKey: string; dependsOnKey: string; processKey: string | null; runKey?: string | null },
-): void {
+): PrerequisiteState {
   const ts = new Date().toISOString();
   // A settled edge is terminal: a late, boundary-interrupted probe never re-parks it.
   // A probe that could not resolve the root this time never erases a root an earlier probe recorded.
@@ -143,6 +143,14 @@ export function recordPrerequisite(
      WHERE feature_prerequisites.state = 'parked'`,
     [e.subjectKey, e.dependsOnKey, PREREQUISITE_SOURCE, e.processKey ?? "", e.runKey ?? null, ts, ts],
   );
+  // The edge's stored state AFTER the upsert: `parked`, or the terminal verdict an earlier probe
+  // persisted (which the caller must replay — a redelivered probe never re-decides a settled edge).
+  const row = table(data).all<{ state: string }>(
+    "SELECT state FROM feature_prerequisites WHERE subject_key = ? AND depends_on_key = ? AND process_key = ?",
+    [e.subjectKey, e.dependsOnKey, e.processKey ?? ""],
+  )[0];
+  const st = row?.state;
+  return st === "merged" || st === "closed" || st === "timed_out" ? st : "parked";
 }
 
 /** Settle a parked edge once the probe has a verdict — only the edge owned by THIS cell instance.
