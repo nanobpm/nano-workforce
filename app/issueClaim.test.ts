@@ -629,12 +629,17 @@ test("claimIssue: a recheck that finds our held assignment gone marks the row re
 });
 
 test("claimIssue: a lost `release_pending` assignment settles as released (issue #1687)", async () => {
-  const io = fakeIo([]);
+  const io = fakeIo(["alice"]);
   const ledger = memLedger();
+  const ref = { ledger, runKey: "f1" };
   await ledger.mark("f1", "o/r", 1, "release_pending", undefined, [], "nwf");
-  const r = await claimIssue(io, "o/r", 1, { ref: { ledger, runKey: "f1" } });
-  assert.equal(ledger.rows.get("f1|o/r|1") === "held" || ledger.rows.get("f1|o/r|1") === "released", true);
-  assert.equal(r.outcome, "claimed"); // a fresh acquisition, not a promotion of the stale row
+  const r = await claimIssue(io, "o/r", 1, { ref, claimedByUs: true });
+  assert.deepEqual(r, { outcome: "held", holders: ["alice"], claimedByUs: false });
+  assert.equal(ledger.rows.get("f1|o/r|1"), "released");
+  // A later manual assignment of our login is preserved on release.
+  io.list = ["alice", "nwf"];
+  assert.equal(await releaseIssueClaim(io, "o/r", 1, r.claimedByUs, ref), true);
+  assert.deepEqual(io.list, ["alice", "nwf"]);
 });
 
 test("claimIssue: a take-over replay with our login absent keeps the persisted pre-write holders (issue #1687)", async () => {
