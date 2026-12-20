@@ -1,3 +1,9 @@
+## [0.320.1](https://github.com/nanobpm/nano-workforce/compare/v0.320.0...v0.320.1) (2026-12-20)
+
+### Bug Fixes
+
+* **repo-lock:** harden the repo lock reconciler (follow-ups from PR 1331) ([#1613](https://github.com/nanobpm/nano-workforce/issues/1613)) ([06f0585](https://github.com/nanobpm/nano-workforce/commit/06f0585001735aef7883c3ac9ce8cdfb69094830)), closes [#1366](https://github.com/nanobpm/nano-workforce/issues/1366) [#1349](https://github.com/nanobpm/nano-workforce/issues/1349) [#1366](https://github.com/nanobpm/nano-workforce/issues/1366)
+
 ## [0.320.0](https://github.com/nanobpm/nano-workforce/compare/v0.319.0...v0.320.0) (2026-12-20)
 
 ### Features
