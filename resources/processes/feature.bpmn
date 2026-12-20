@@ -298,7 +298,7 @@
             </zeebe:properties>
             <zeebe:ioMapping>
               <zeebe:input source="=true" target="lastAttempt" />
-              <zeebe:input source="=true" target="verifyAtBound" />
+              <zeebe:input source="=if (is defined(readinessResolution)) and readinessResolution = &#34;acknowledge&#34; then true else false" target="verifyAtBound" />
               <zeebe:output source="=ready" target="ready" />
               <zeebe:output source="=if (is defined(detail)) then detail else null" target="detail" />
               <zeebe:output source="=if (is defined(resolvedArtifact)) then resolvedArtifact else null" target="resolvedArtifact" />

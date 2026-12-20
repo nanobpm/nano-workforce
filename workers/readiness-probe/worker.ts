@@ -300,7 +300,7 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
     // escalation trigger) and log intermediate activations at info — the same boundary-only policy
     // probeSingleShot applies to a not-ready probe.
     const msg = `readiness gate not ready: ${unresolved}`;
-    if (job.variables.lastAttempt === true && job.variables.verifyAtBound !== true) app.log.warn(msg);
+    if (job.variables.lastAttempt === true && !acknowledgedVerify(job.variables)) app.log.warn(msg);
     else app.log.info(msg);
     return { ready: false, detail: unresolved };
   }
@@ -312,7 +312,7 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
     exec,
     env: process.env,
     lastAttempt: job.variables.lastAttempt === true,
-    verifyAtBound: job.variables.verifyAtBound === true,
+    verifyAtBound: acknowledgedVerify(job.variables),
     fallback: makeCapabilityFallback(probe, exec, process.env),
     publish: async (detail, bind) => {
       await app.engine.publishMessage({
@@ -335,6 +335,15 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
  * that escalates) also reads it, so the escalation task captures a FRESH baseline the acknowledgement
  * compares against — never a stale `false` from a poll that skipped the read. Otherwise the extra read
  * is never paid. */
+/**
+ * The verify-at-bound marker only silences the escalation WARN when the gate is ACTUALLY acknowledged:
+ * the same task also runs at the initial, unacknowledged timeout, where a real escalation follows.
+ * Fail closed — a stray marker without `readinessResolution = "acknowledge"` still WARNs.
+ */
+export function acknowledgedVerify(vars: { verifyAtBound?: unknown; readinessResolution?: unknown }): boolean {
+  return vars.verifyAtBound === true && vars.readinessResolution === "acknowledge";
+}
+
 export function watchesUpstream(ready: boolean, vars: { readinessResolution?: unknown; lastAttempt?: unknown }): boolean {
   return !ready && (vars.readinessResolution === "acknowledge" || vars.lastAttempt === true);
 }

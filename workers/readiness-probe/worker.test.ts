@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { assert, assertEquals, assertRejects } from "#test-assert";
 import type { CommandResult, HttpResponse, ProbeExec, ReadinessProbe } from "../../app/readiness.ts";
 import { capabilityUpstream, capabilityUpstreamState, ProbeUnobservableError, parseProbe, probeOnce } from "../../app/readiness.ts";
-import handler, { __setProbeExecForTest, assertWellFormedTarget, proofProbeExec, probeSingleShot, READINESS_READY_MESSAGE, probeResultVars, readGateKey, readGateVars, safeBind, skippedTargetDetail, withDependencyStates, watchesUpstream, withLineage } from "./worker.ts";
+import handler, { __setProbeExecForTest, assertWellFormedTarget, proofProbeExec, probeSingleShot, READINESS_READY_MESSAGE, probeResultVars, readGateKey, readGateVars, safeBind, skippedTargetDetail, withDependencyStates, watchesUpstream, acknowledgedVerify, withLineage } from "./worker.ts";
 import { DependencyStateBatcher } from "../../app/dependencyStates.ts";
 
 function execReturning(seq: Array<HttpResponse>, counts: { http: number } = { http: 0 }): ProbeExec {
@@ -643,4 +643,19 @@ test("#1376 closer-look: an acknowledged verify-at-bound run logs at info and ne
   // biome-ignore lint/suspicious/noExplicitAny: minimal job/app stub over the real handler.
   await handler(job as any, app as any);
   assertEquals(warnings.length, 0, "an acknowledged verify-at-bound unresolved park does not WARN");
+  // The initial, UNACKNOWLEDGED timeout runs the same task: a marker without the acknowledgement still WARNs.
+  for (const readinessResolution of [undefined, "", "escalate"]) {
+    warnings.length = 0;
+    const unacked = { variables: { ...job.variables, readinessResolution } };
+    // biome-ignore lint/suspicious/noExplicitAny: minimal job/app stub over the real handler.
+    await handler(unacked as any, app as any);
+    assertEquals(warnings.length, 1, `unacknowledged (${String(readinessResolution)}) boundary still WARNs`);
+  }
+});
+
+test("#1376 acknowledgedVerify fails closed without an acknowledgement", () => {
+  assertEquals(acknowledgedVerify({ verifyAtBound: true, readinessResolution: "acknowledge" }), true);
+  assertEquals(acknowledgedVerify({ verifyAtBound: true }), false);
+  assertEquals(acknowledgedVerify({ verifyAtBound: true, readinessResolution: "escalate" }), false);
+  assertEquals(acknowledgedVerify({ verifyAtBound: false, readinessResolution: "acknowledge" }), false);
 });
