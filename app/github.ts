@@ -4502,6 +4502,14 @@ export interface OpenPrSummary {
   headRef: string;
   body: string;
   createdAt: string;
+  /** The PR's assignee logins (issue #1667): the orphan sweep skips a PR assigned only to other logins. */
+  assignees: string[];
+}
+
+/** Pure: assignee logins from a gh (`{login}`) or REST (`{login}`) assignee array. */
+function assigneeLogins(v: unknown): string[] {
+  if (!Array.isArray(v)) return [];
+  return v.flatMap((a: unknown) => (a !== null && typeof a === "object" && "login" in a && typeof a.login === "string" ? [a.login] : []));
 }
 
 /** List EVERY OPEN pull request of a repo (head ref + body, for nwf-marker detection) — issue #1221's
@@ -4528,7 +4536,7 @@ export async function listOpenPrs(
       "--state",
       "open",
       "--json",
-        "number,url,headRefName,body,createdAt",
+        "number,url,headRefName,body,createdAt,assignees",
         "--limit",
         // gh paginates internally up to this; effectively "all open PRs".
         "100000",
@@ -4536,13 +4544,14 @@ export async function listOpenPrs(
       { site: "github.list-open-prs", timeoutMs },
     );
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
-    const arr = JSON.parse(out) as { number?: number; url?: string; headRefName?: string; body?: string | null; createdAt?: string }[];
+    const arr = JSON.parse(out) as { number?: number; url?: string; headRefName?: string; body?: string | null; createdAt?: string; assignees?: unknown }[];
     return arr.map((p) => ({
       number: Number(p.number),
       url: p.url ?? "",
       headRef: p.headRefName ?? "",
       body: p.body ?? "",
       createdAt: p.createdAt ?? "",
+      assignees: assigneeLogins(p.assignees),
     }));
   }
   if (!token) return null;
@@ -4556,7 +4565,7 @@ export async function listOpenPrs(
     );
     if (!r.ok) throw await githubHttpErrorFrom(r);
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
-    const arr = (await r.json()) as { number?: number; html_url?: string; head?: { ref?: string }; body?: string | null; created_at?: string }[];
+    const arr = (await r.json()) as { number?: number; html_url?: string; head?: { ref?: string }; body?: string | null; created_at?: string; assignees?: unknown }[];
     for (const p of arr) {
       out.push({
         number: Number(p.number),
@@ -4564,6 +4573,7 @@ export async function listOpenPrs(
         headRef: p.head?.ref ?? "",
         body: p.body ?? "",
         createdAt: p.created_at ?? "",
+        assignees: assigneeLogins(p.assignees),
       });
     }
     if (arr.length < 100) break;
@@ -4793,6 +4803,87 @@ export async function fetchViewerLogin(token: string): Promise<string> {
   const res = await githubJson("github.viewer", "GET", "user", token, undefined, GITHUB_REST_TIMEOUT_MS);
   if (res === null || !isRecord(res) || typeof res.login !== "string" || res.login === "") throw new Error("viewer login unavailable");
   return res.login;
+}
+
+/** The issues a PR closes on merge (`closingIssuesReferences`, issue #1667) as `{repo, number}`, for the
+ * convergence entry's claim check. `null` on ANY failure (the claim then evaluates as unknown for them).
+ * Attributed to the `github.issue-claim-closing` quota site (issue #1345). */
+export async function fetchClosingIssues(
+  repo: string,
+  prNumber: number,
+  token: string,
+  timeoutMs: number = ISSUE_BODY_TIMEOUT_MS,
+): Promise<{ repo: string; number: number }[] | null> {
+  const [owner, name] = repo.split("/");
+  if (!owner || !name) return null;
+  const query = withRateLimitCost(
+    "query($o:String!,$n:String!,$num:Int!){repository(owner:$o,name:$n){pullRequest(number:$num){closingIssuesReferences(first:50){nodes{number repository{nameWithOwner}}}}}}",
+  );
+  const site = "github.issue-claim-closing";
+  try {
+    let res: unknown;
+    if (await useGh()) {
+      res = JSON.parse(await runGh(["api", "graphql", "-f", `query=${query}`, "-f", `o=${owner}`, "-f", `n=${name}`, "-F", `num=${prNumber}`], { site, timeoutMs }));
+    } else {
+      if (!token) return null;
+      const r = await githubFetch("https://api.github.com/graphql", {
+        site,
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: JSON.stringify({ query, variables: { o: owner, n: name, num: prNumber } }),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (!r.ok) return null;
+      res = await r.json();
+    }
+    return parseClosingIssues(res);
+  } catch {
+    return null;
+  }
+}
+
+/** Pure: the closing-issue refs from a `closingIssuesReferences` GraphQL response; `null` when malformed. */
+export function parseClosingIssues(res: unknown): { repo: string; number: number }[] | null {
+  const data = isRecord(res) && isRecord(res.data) ? res.data : null;
+  const repository = data !== null && isRecord(data.repository) ? data.repository : null;
+  const pr = repository !== null && isRecord(repository.pullRequest) ? repository.pullRequest : null;
+  const refs = pr !== null && isRecord(pr.closingIssuesReferences) ? pr.closingIssuesReferences : null;
+  if (refs === null || !Array.isArray(refs.nodes)) return null;
+  return refs.nodes.flatMap((n: unknown) =>
+    isRecord(n) && typeof n.number === "number" && isRecord(n.repository) && typeof n.repository.nameWithOwner === "string"
+      ? [{ repo: n.repository.nameWithOwner, number: n.number }]
+      : [],
+  );
+}
+
+/** Pure (issue #1667): a claim target's settled state from the REST issues payload, which covers PRs too.
+ * A PR counts as `closed` (keep the assignment as the delivery record) only once MERGED; a PR closed
+ * unmerged is `open` (released), so cancel/abandon of an unmerged PR drops only nwf's own assignment. */
+export function claimTargetState(j: unknown): "open" | "closed" | null {
+  if (!isRecord(j) || typeof j.state !== "string") return null;
+  const s = j.state.toLowerCase();
+  if (s !== "open" && s !== "closed") return null;
+  if (isRecord(j.pull_request)) return typeof j.pull_request.merged_at === "string" && j.pull_request.merged_at !== "" ? "closed" : "open";
+  return s;
+}
+
+/** The issue-claim reconcile's target-state read (issue #1667): {@link claimTargetState} over
+ * `GET /repos/{repo}/issues/{n}`, which answers for issues AND PRs. `null` on any failure. */
+export async function fetchClaimTargetState(repo: string, number: number, token: string, timeoutMs: number = ISSUE_BODY_TIMEOUT_MS): Promise<"open" | "closed" | null> {
+  const site = "github.issue-claim-target-state";
+  try {
+    if (await useGh()) return claimTargetState(JSON.parse(await runGh(["api", `repos/${repo}/issues/${number}`], { site, timeoutMs })));
+    if (!token) return null;
+    const r = await githubFetch(`https://api.github.com/repos/${repo}/issues/${number}`, {
+      site,
+      headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!r.ok) return null;
+    return claimTargetState(await r.json());
+  } catch {
+    return null;
+  }
 }
 
 /** Whether two GitHub logins name the same account: case-insensitive, and tolerant of the `[bot]`

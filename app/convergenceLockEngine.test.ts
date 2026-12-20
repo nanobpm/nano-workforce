@@ -30,6 +30,7 @@ const C = "o/r#3";
 
 const STUBS: Record<string, Output> = {
   "senior:adversarial-review": { adversarialFindings: "", adversarialSummary: "" },
+  "pr.issue-claim": { claimOutcome: "ours", claimHolders: "", issueClaimedByUs: false, claimTakeover: false },
   "pr.capture-head": { roundEntryHead: "sha" },
   // Issue #1367: the merge handoff below drives the dependency wait explicitly with `deps-cleared`.
   "pr.deps-check": { depsPending: true, depsBlockedOn: null },

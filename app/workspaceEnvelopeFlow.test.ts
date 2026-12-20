@@ -48,6 +48,7 @@ async function boot(responses: Record<string, Responder>) {
   const defaults: Record<string, Responder> = {
     // The real capture-head returns the dotted keys (task-local under its output mappings) AND the mapped
     // `roundAgentTask` JSON; the real liveness-check re-publishes the latter via agentTaskVarsFromJson.
+    "pr.issue-claim": () => ({ claimOutcome: "ours", claimHolders: "", issueClaimedByUs: false, claimTakeover: false }),
     "pr.capture-head": () => ({ roundEntryHead: "sha-entry", ...FRESH, roundAgentTask: JSON.stringify(FRESH_ENVELOPE) }),
     "pr.liveness-check": (job) => ({ prGone: "", ...agentTaskVarsFromJson(job.variables.roundAgentTask) }),
     "pr.persist-round": () => ({}),

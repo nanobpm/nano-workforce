@@ -7,7 +7,7 @@
 // assignment, so a release removes only an assignment nwf added.
 import type { AppJobHandler } from "@nanobpm/urban";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
-import { type ClaimIo, type ClaimLedger, claimIssue, formatHolders, githubClaimIo } from "../../app/issueClaim.ts";
+import { type ClaimIo, type ClaimLedger, claimIssue, claimPr, formatHolders, githubClaimIo } from "../../app/issueClaim.ts";
 import { dbClaimLedger } from "../../app/issueClaimStore.ts";
 
 interface In {
@@ -19,6 +19,10 @@ interface In {
   featureKey?: unknown;
   /** The run's launch generation (seeded by `startFeature`), fencing a replaced launch's delayed job. */
   launchedAt?: unknown;
+  /** `"pr"` (issue #1667): claim the PR `prNumber` (and check its closing issues) under run key `prKey`. */
+  claimTarget?: unknown;
+  prNumber?: unknown;
+  prKey?: unknown;
 }
 
 export interface ClaimOut extends Record<string, unknown> {
@@ -33,6 +37,7 @@ export async function runClaim(io: ClaimIo, vars: In, ledger?: ClaimLedger, inst
   const repo = typeof vars.repo === "string" ? vars.repo.trim() : "";
   const issueNumber = typeof vars.issueNumber === "number" ? vars.issueNumber : Number(vars.issueNumber);
   const prior = vars.issueClaimedByUs === true;
+  if (vars.claimTarget === "pr") return await runPrClaim(io, repo, vars, ledger, instance);
   if (!repo || !Number.isInteger(issueNumber) || issueNumber <= 0) {
     return { claimOutcome: "unknown", claimHolders: "", issueClaimedByUs: prior, claimTakeover: false };
   }
@@ -41,6 +46,19 @@ export async function runClaim(io: ClaimIo, vars: In, ledger?: ClaimLedger, inst
   const ref = ledger && runKey ? { ledger, runKey, instance, launch } : undefined;
   const r = await claimIssue(io, repo, issueNumber, { takeover: vars.claimTakeover === true, claimedByUs: prior, ref });
   // The take-over flag is one-shot: reset it so a later re-check never silently re-takes the issue.
+  return { claimOutcome: r.outcome, claimHolders: formatHolders(r.holders), issueClaimedByUs: r.claimedByUs, claimTakeover: false };
+}
+
+/** The convergence entry's PR claim (issue #1667): same outputs, same lock-warning routing. */
+async function runPrClaim(io: ClaimIo, repo: string, vars: In, ledger?: ClaimLedger, instance?: string): Promise<ClaimOut> {
+  const prior = vars.issueClaimedByUs === true;
+  const prNumber = typeof vars.prNumber === "number" ? vars.prNumber : Number(vars.prNumber);
+  if (!repo || !Number.isInteger(prNumber) || prNumber <= 0) {
+    return { claimOutcome: "unknown", claimHolders: "", issueClaimedByUs: prior, claimTakeover: false };
+  }
+  const runKey = typeof vars.prKey === "string" ? vars.prKey.trim() : "";
+  const ref = ledger && runKey ? { ledger, runKey, instance } : undefined;
+  const r = await claimPr(io, repo, prNumber, { takeover: vars.claimTakeover === true, claimedByUs: prior, ref });
   return { claimOutcome: r.outcome, claimHolders: formatHolders(r.holders), issueClaimedByUs: r.claimedByUs, claimTakeover: false };
 }
 

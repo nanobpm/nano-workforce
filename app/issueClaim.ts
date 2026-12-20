@@ -9,7 +9,7 @@
 // rule ({@link shouldRelease}), and the GitHub I/O ({@link githubClaimIo}). The `pr.issue-claim` worker
 // is the single step every entry path drives — never a check copied into each operation.
 
-import { fetchViewerLogin, ISSUE_BODY_TIMEOUT_MS, runGh, sameGithubLogin, useGh } from "./github.ts";
+import { fetchClosingIssues, fetchViewerLogin, ISSUE_BODY_TIMEOUT_MS, runGh, sameGithubLogin, useGh } from "./github.ts";
 import { githubFetch } from "./githubTransient.ts";
 
 /** Default bound on one "wait" answer to the issue-claim lock warning (feature.bpmn `claim-wait`
@@ -58,6 +58,8 @@ export interface ClaimIo {
   assignees(repo: string, issueNumber: number): Promise<string[] | null>;
   addAssignee(repo: string, issueNumber: number, login: string): Promise<boolean>;
   removeAssignee(repo: string, issueNumber: number, login: string): Promise<boolean>;
+  /** The issues a PR closes on merge (issue #1667: the PR-target claim checks them too); `null` on failure. */
+  closingIssues?(repo: string, prNumber: number): Promise<{ repo: string; number: number }[] | null>;
 }
 
 const loginsOf = (j: unknown): string[] | null => {
@@ -109,6 +111,9 @@ export function githubClaimIo(token: string = process.env.GITHUB_TOKEN ?? "", ti
     },
     async removeAssignee(repo, issueNumber, login) {
       return await writeAssignee("DELETE", repo, issueNumber, login);
+    },
+    async closingIssues(repo, prNumber) {
+      return await fetchClosingIssues(repo, prNumber, token, timeoutMs);
     },
   };
 
@@ -449,4 +454,31 @@ async function releaseUnlocked(io: ClaimIo, repo: string, issueNumber: number, c
   else settled = await io.removeAssignee(repo, issueNumber, self);
   if (ref) await ref.ledger.mark(ref.runKey, repo, issueNumber, settled ? "released" : "release_pending");
   return settled;
+}
+
+/** The PR-target claim (issue #1667): the convergence entry claims the PR itself — GitHub's issue
+ *  assignee API covers PRs, so the SAME {@link claimIssue} acquisition and ledger apply, keyed by the PR
+ *  number under the loop's `prKey` — after checking the issues the PR closes. A closing issue assigned
+ *  only to other logins makes the PR `held` (the same lock warning) before we assign anything; a
+ *  take-over claims the PR regardless (the closing issues are never written — they belong to whichever
+ *  run claimed them). An unreadable closing-issue list is not a hold: the PR claim still decides. */
+export async function claimPr(
+  io: ClaimIo,
+  repo: string,
+  prNumber: number,
+  opts: { takeover?: boolean; claimedByUs?: boolean; ref?: ClaimRef } = {},
+): Promise<ClaimResult> {
+  if (opts.takeover !== true && io.closingIssues) {
+    const closing = await io.closingIssues(repo, prNumber);
+    const self = closing && closing.length > 0 ? await io.viewerLogin() : null;
+    if (closing && self) {
+      for (const c of closing) {
+        const assignees = await io.assignees(c.repo, c.number);
+        if (assignees !== null && decideClaim(assignees, self) === "held") {
+          return { outcome: "held", holders: assignees, claimedByUs: opts.claimedByUs === true };
+        }
+      }
+    }
+  }
+  return await claimIssue(io, repo, prNumber, opts);
 }
