@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { setTimeout as sleepTimer } from "node:timers/promises";
+
 // The ONE classifier for GitHub read failures (issue #1183).
 //
 // A converge gate that read GitHub during a rate-limit spike used to escalate EVERY loop to a human
@@ -17,6 +18,7 @@ import { setTimeout as sleepTimer } from "node:timers/promises";
 // quota so ~20+ loops on one token stop outrunning 5,000 requests/hour.
 
 import { attributedSite, graphqlCostOfText, isRateLimited, recordGithubCall, requireSite, urlPool, usedDelta } from "./githubUsage.ts";
+import { classifyJobRun, jobLockTimeoutMs, jobRetryDeadline, recordJobLockOverrun } from "./jobLock.ts";
 
 export type GithubFailureCause =
   | "rate-limit"
@@ -810,6 +812,11 @@ export interface TransientRetryOpts {
   /** Base backoff in ms, doubled per retry (default 1000). */
   baseDelayMs?: number;
   sleep?: (ms: number) => Promise<void>;
+  /** Wall-clock instant (epoch ms) past which no further retry starts — the job's lock deadline
+   *  (issue #1724), so backoff never carries a handler past its job lock into a 404 completion. */
+  deadline?: number;
+  /** Clock for {@link deadline} (tests). */
+  now?: () => number;
   onRetry?: (failure: GithubFailure, attempt: number, delayMs: number) => void;
 }
 
@@ -866,7 +873,39 @@ export function retryingGithubWorker<J, A, R>(
   handler: (job: J, app: A) => R,
   opts: TransientRetryOpts = {},
 ): (job: J, app: A) => Promise<Awaited<R>> {
-  return (job, app) => withGithubReadRetry(async (): Promise<Awaited<R>> => await Promise.resolve(handler(job, app)), opts);
+  return async (job, app): Promise<Awaited<R>> => {
+    const now = opts.now ?? Date.now;
+    const jobType = jobTypeOf(job);
+    const startedAt = now();
+    try {
+      return await withGithubReadRetry(async (): Promise<Awaited<R>> => await Promise.resolve(handler(job, app)), {
+        ...opts,
+        deadline: opts.deadline ?? jobRetryDeadline(jobType, startedAt),
+      });
+    } finally {
+      // Issue #1724: a run past its job lock has lost the job — the engine re-activated it and this
+      // completion will 404. Classify and count it so the rate is visible, not just an upstream log line.
+      const elapsedMs = now() - startedAt;
+      if (jobType !== null && classifyJobRun(jobType, elapsedMs) === "lock-expired") {
+        const total = recordJobLockOverrun(jobType);
+        logJobLockOverrun(app, { jobType, elapsedMs, lockTimeoutMs: jobLockTimeoutMs(jobType), overrunsForType: total });
+      }
+    }
+  };
+}
+
+function jobTypeOf(job: unknown): string | null {
+  if (job === null || typeof job !== "object") return null;
+  const t = Reflect.get(job, "jobType");
+  return typeof t === "string" && t !== "" ? t : null;
+}
+
+function logJobLockOverrun(app: unknown, fields: Record<string, unknown>): void {
+  const log = app !== null && typeof app === "object" ? Reflect.get(app, "log") : undefined;
+  const warn = log !== null && typeof log === "object" ? Reflect.get(log, "warn") : undefined;
+  const msg = "job handler overran its job lock; the engine re-activated the job and its completion will 404";
+  if (typeof warn === "function") Reflect.apply(warn, log, [msg, fields]);
+  else console.warn(msg, fields);
 }
 
 /** True only when a GraphQL document provably performs no write: the UNMODIFIED document contains no
@@ -992,7 +1031,8 @@ export async function scopedReadRetry<T>(
     const delayMs = base * 2 ** (attempt - 1);
     // No further attempt when this is the last one, the caller cancelled, or the budget cannot fund
     // the backoff plus another attempt.
-    const canRetry = () => attempt < attempts && !cancelled() && (deadline === null || Date.now() + delayMs < deadline);
+    const lockOk = () => opts.deadline === undefined || (opts.now ?? Date.now)() + delayMs < opts.deadline;
+    const canRetry = () => attempt < attempts && !cancelled() && lockOk() && (deadline === null || Date.now() + delayMs < deadline);
     let failure: GithubFailure;
     try {
       const v = await fn(remaining());
