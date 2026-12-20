@@ -108,6 +108,14 @@ export function parseGuidanceRepo(raw: string | null | undefined): string | null
   return /^[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9_.-]+$/.test(v) && !v.includes("..") ? v : null;
 }
 
+/** True median: averages the two middle values for an even-sized sample. */
+export function medianOf(values: readonly number[]): number | null {
+  if (values.length === 0) return null;
+  const s = [...values].sort((a, b) => a - b);
+  const m = Math.floor(s.length / 2);
+  return s.length % 2 === 1 ? s[m] : (s[m - 1] + s[m]) / 2;
+}
+
 function profileOf(family: string, kind: string, scope: string, rows: readonly ComputeRow[]): GuidanceProfile {
   const cpu: number[] = [];
   const rss: number[] = [];
@@ -118,7 +126,7 @@ function profileOf(family: string, kind: string, scope: string, rows: readonly C
   }
   const measured = cpu.length;
   const coverage = rows.length === 0 ? null : r6(measured / rows.length);
-  const median = percentile(cpu, 50);
+  const median = medianOf(cpu);
   const t = GUIDANCE_THRESHOLDS;
   const insufficient = measured < t.minMeasuredPerGroup ? "sparse" : (coverage ?? 0) < t.minCoverage ? "low-coverage" : null;
   return {

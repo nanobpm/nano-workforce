@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import type { ComputeCollection, ComputeRow } from "./computeUsage.ts";
-import { deriveGuidance, GUIDANCE_CAVEAT, GUIDANCE_THRESHOLDS, GUIDANCE_VERSION, parseGuidanceRepo } from "./computeGuidance.ts";
+import { deriveGuidance, GUIDANCE_CAVEAT, GUIDANCE_THRESHOLDS, GUIDANCE_VERSION, medianOf, parseGuidanceRepo } from "./computeGuidance.ts";
 
 const OK: ComputeCollection = {
   neverRan: false, lastPassAt: "x", lastCompleteAt: "x", lagMs: 60_000, partial: false, budgetExhausted: false,
@@ -90,4 +90,11 @@ test("malicious projection values are never echoed and malicious repos are rejec
   assertEquals(g.unclassified, 50);
   for (const bad of ["", "o", "o/r/x", "../etc", "o/r; rm", "o/r\nx", `o/${"a".repeat(300)}`, "-o/r"]) assertEquals(parseGuidanceRepo(bad), null);
   assertEquals(parseGuidanceRepo(" nanobpm/nano-workforce "), "nanobpm/nano-workforce");
+});
+
+test("medianOf averages the two middle values for even-sized samples (review r4990951331)", () => {
+  const vals = [...Array(10).fill(1), ...Array(10).fill(19)];
+  assertEquals(medianOf(vals), 10);
+  assertEquals(medianOf([3, 1, 2]), 2);
+  assertEquals(medianOf([]), null);
 });
