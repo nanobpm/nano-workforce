@@ -281,7 +281,7 @@ test("collect worker: a readiness escalation on non-opted-in work is never auto-
   }, { optedIn: false });
 });
 
-test("reconcileReadinessAutoAcks: a completed-but-unfinalised auto-ack is finalised; an open one is released", async () => {
+test("reconcileReadinessAutoAcks: finalises only on positive engine completion + matching steward attribution; keeps inconclusive claims", async () => {
   const { reconcileReadinessAutoAcks } = await import("../../app/readinessAutoAck.ts");
   const { taskCompletions } = await import("../../app/agentCompletion.ts");
   await withReadinessApp(false, async (data) => {
@@ -293,18 +293,43 @@ test("reconcileReadinessAutoAcks: a completed-but-unfinalised auto-ack is finali
       model: null, created_at: "2026-12-20T00:00:00Z", review_state: "pending" as const, reviewed_by: null, reviewed_at: null,
       review_note: null, claimed_by: "OLD", claimed_until: "2099-01-01T00:00:00Z",
     });
-    await escalationAutoResolutions(data).insert(claim("UT-GONE"));
-    await escalationAutoResolutions(data).insert(claim("UT-STILL"));
-    await taskCompletions(data).insert({
-      user_task_key: "UT-GONE", process_instance_key: "PI-F", element_id: "readiness-escalation-pf", actor_kind: "agent",
-      actor_id: "escalation-steward:OLD", variables_json: "{}", reversible: 1, auto_applied: 0, source_adjudication_id: null, reverted: 0,
-      reverted_by: null, reverted_note: null, reverted_at: null, created_at: "2026-12-20T00:00:00Z",
-    });
-    assertEquals(await reconcileReadinessAutoAcks(data, new Set(["UT-STILL"])), 1);
-    const gone = await escalationAutoResolutions(data).find({ user_task_key: "UT-GONE" });
-    assertEquals(gone.length, 1);
-    assertEquals(gone[0].outcome, "resolved");
-    assertEquals(gone[0].options, JSON.stringify(["acknowledge", "abandon"]));
-    assertEquals((await escalationAutoResolutions(data).find({ user_task_key: "UT-STILL" })).length, 0);
+    const ledger = (key: string, actorId = "escalation-steward:OLD") =>
+      taskCompletions(data).insert({
+        user_task_key: key, process_instance_key: "PI-F", element_id: "readiness-escalation-pf", actor_kind: "agent",
+        actor_id: actorId, variables_json: "{}", reversible: 1, auto_applied: 0, source_adjudication_id: null, reverted: 0,
+        reverted_by: null, reverted_note: null, reverted_at: null, created_at: "2026-12-20T00:00:00Z",
+      });
+    // DONE: completed in the engine (even though a stale inbox might still list it) → finalised.
+    // STALE: ledger row but engine reports neither terminal state yet → claim + intent kept.
+    // CANCELED: ledger row written, then the run was canceled → released, never `resolved`.
+    // NOLEDGER: completion never attempted → released.
+    // OTHER: completed by a DIFFERENT steward run → not ours → released.
+    for (const k of ["UT-DONE", "UT-STALE", "UT-CANCELED", "UT-NOLEDGER", "UT-OTHER"]) await escalationAutoResolutions(data).insert(claim(k));
+    await ledger("UT-DONE");
+    await ledger("UT-STALE");
+    await ledger("UT-CANCELED");
+    await ledger("UT-OTHER", "escalation-steward:SOMEONE-ELSE");
+    const engine = {
+      searchUserTasks: (q: { state: string }) =>
+        Promise.resolve(
+          q.state === "COMPLETED" ? [{ userTaskKey: "UT-DONE" }, { userTaskKey: "UT-OTHER" }] : q.state === "CANCELED" ? [{ userTaskKey: "UT-CANCELED" }] : [],
+        ),
+    };
+    assertEquals(await reconcileReadinessAutoAcks(data, engine as never), 1);
+    const outcome = async (k: string) => (await escalationAutoResolutions(data).find({ user_task_key: k })).map((r) => r.outcome);
+    assertEquals(await outcome("UT-DONE"), ["resolved"]);
+    const done = await escalationAutoResolutions(data).find({ user_task_key: "UT-DONE" });
+    assertEquals(done[0].options, JSON.stringify(["acknowledge", "abandon"]));
+    assertEquals(await outcome("UT-STALE"), ["claimed"]);
+    const stale = await escalationAutoResolutions(data).find({ user_task_key: "UT-STALE" });
+    assertEquals(stale[0].submitted_variables, JSON.stringify({ resolution: "acknowledge" }));
+    assertEquals(await outcome("UT-CANCELED"), []);
+    assertEquals(await outcome("UT-NOLEDGER"), []);
+    assertEquals(await outcome("UT-OTHER"), []);
+
+    // An engine read failure is inconclusive: the claim is kept, nothing finalised.
+    const broken = { searchUserTasks: () => Promise.reject(new Error("engine down")) };
+    assertEquals(await reconcileReadinessAutoAcks(data, broken as never), 0);
+    assertEquals(await outcome("UT-STALE"), ["claimed"]);
   });
 });

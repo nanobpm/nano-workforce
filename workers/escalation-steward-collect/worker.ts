@@ -84,7 +84,7 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   // never re-claimed (a genuinely NEW escalation gets a NEW engine key, so this never blocks one).
   // Issue #1637 review: finalise (or release) readiness auto-ack claims a previous tick left behind,
   // before anything below releases expired claims or re-claims.
-  await reconcileReadinessAutoAcks(app.data, new Set(open.map((r) => r.user_task_key)));
+  await reconcileReadinessAutoAcks(app.data, app.engine, (m) => app.log.warn(m));
   const claimedKeys = await liveClaimedTaskKeys(app.data);
   for (const k of await finalRecordedTaskKeys(app.data)) claimedKeys.add(k);
   const at = Date.now();

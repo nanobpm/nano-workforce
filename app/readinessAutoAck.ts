@@ -17,7 +17,7 @@
 // `STEWARD_NEVER_RESOLVE_ELEMENTS`, so the steward AGENT can never answer it at all.
 
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
-import { completeUserTaskAttributed, taskCompletions, validateEscalationVariables } from "./agentCompletion.ts";
+import { completeUserTaskAttributed, isEscalationTaskCanceled, isEscalationTaskCompleted, taskCompletions, validateEscalationVariables } from "./agentCompletion.ts";
 import { claimEscalations, escalationAutoResolutions, recordResolution } from "./escalationSteward.ts";
 import { STEWARD_AGENT_ID_PREFIX } from "./humanAssessment.ts";
 import type { ProbeResult } from "./readiness.ts";
@@ -74,46 +74,70 @@ function parseOptions(raw: string | null): unknown[] | null {
 }
 
 /** Reconcile readiness auto-ack claims a previous tick left `claimed` (the finalise write failed or the
- *  steward crashed after persisting its intent). Run BEFORE any new claim (which releases expired
- *  claims). The collect overlap guard means no other steward run is live, so every such claim is stale:
- *  - task still open → release the claim (a later tick re-probes it);
- *  - task gone and a steward-attributed, unreverted completion exists → finalise `resolved` from the
- *    persisted intent (options snapshot included);
- *  - otherwise (someone else answered it) → release the claim. */
-export async function reconcileReadinessAutoAcks(data: DataLayer, openUserTaskKeys: ReadonlySet<string>): Promise<number> {
+ *  steward crashed after persisting its intent). Run BEFORE any new claim. The collect overlap guard
+ *  means no other steward run is live. The inbox projection is NOT evidence either way (it can be stale
+ *  in both directions), and a ledger row alone is not evidence of completion (the ledger is written
+ *  BEFORE `engine.completeUserTask`). So, per claim (review r4990894317):
+ *  - no unreverted ledger row attributed to the CLAIMING steward run → our completion never happened:
+ *    release the claim (a later tick re-probes it, or someone else answered it);
+ *  - that ledger row exists and the engine positively reports the task COMPLETED → finalise `resolved`
+ *    from the persisted intent (options snapshot included);
+ *  - the engine positively reports it CANCELED → release the claim (the run was torn down);
+ *  - anything else (neither terminal state yet, or an engine read error) → INCONCLUSIVE: keep the
+ *    claim and its intent for a later tick. */
+export async function reconcileReadinessAutoAcks(
+  data: DataLayer,
+  engine: EngineClient,
+  log?: (msg: string) => void,
+): Promise<number> {
   const rows = await escalationAutoResolutions(data).find({ outcome: "claimed", element_id: READINESS_ESCALATION_PF_ELEMENT });
   let finalised = 0;
+  const release = (id: number) => data.open().exec(`DELETE FROM "escalation_auto_resolutions" WHERE "id" = ? AND "outcome" = 'claimed'`, [id]);
   for (const r of rows) {
     if (r.submitted_variables == null) continue;
     const key = r.user_task_key;
-    if (!openUserTaskKeys.has(key)) {
-      const completions = await taskCompletions(data).find({ user_task_key: key });
-      const ours = completions.some((c) => c.actor_kind === "agent" && c.actor_id.startsWith(STEWARD_AGENT_ID_PREFIX) && c.reverted !== 1);
-      if (ours) {
-        let submitted: Record<string, unknown> | null = null;
-        try {
-          const v: unknown = JSON.parse(r.submitted_variables);
-          if (v !== null && typeof v === "object" && !Array.isArray(v)) submitted = Object.fromEntries(Object.entries(v));
-        } catch {
-          submitted = { resolution: READINESS_AUTO_ACK_RESOLUTION };
-        }
-        if (
-          await recordResolution(data, key, {
-            outcome: "resolved",
-            submittedVariables: submitted,
-            selectedOption: r.selected_option,
-            rationale: r.rationale,
-            evidence: r.evidence,
-            options: parseOptions(r.options),
-            worker: r.worker,
-          })
-        ) {
-          finalised++;
-        }
-        continue;
-      }
+    const claimant = r.claimed_by ?? r.steward_instance_key;
+    const actorId = claimant ? `${STEWARD_AGENT_ID_PREFIX}${claimant}` : null;
+    const completions = await taskCompletions(data).find({ user_task_key: key });
+    const ours = actorId != null && completions.some((c) => c.actor_kind === "agent" && c.actor_id === actorId && c.reverted !== 1);
+    if (!ours) {
+      await release(r.id);
+      continue;
     }
-    await data.open().exec(`DELETE FROM "escalation_auto_resolutions" WHERE "id" = ? AND "outcome" = 'claimed'`, [r.id]);
+    let completed: boolean;
+    let canceled: boolean;
+    try {
+      completed = await isEscalationTaskCompleted(engine, key, r.process_instance_key);
+      canceled = !completed && (await isEscalationTaskCanceled(engine, key, r.process_instance_key));
+    } catch (err) {
+      log?.(`readiness auto-ack reconcile ${key}: engine read failed, keeping claim: ${err}`);
+      continue;
+    }
+    if (canceled) {
+      await release(r.id);
+      continue;
+    }
+    if (!completed) continue; // inconclusive — keep the claim and its intent
+    let submitted: Record<string, unknown> | null = null;
+    try {
+      const v: unknown = JSON.parse(r.submitted_variables);
+      if (v !== null && typeof v === "object" && !Array.isArray(v)) submitted = Object.fromEntries(Object.entries(v));
+    } catch {
+      submitted = { resolution: READINESS_AUTO_ACK_RESOLUTION };
+    }
+    if (
+      await recordResolution(data, key, {
+        outcome: "resolved",
+        submittedVariables: submitted,
+        selectedOption: r.selected_option,
+        rationale: r.rationale,
+        evidence: r.evidence,
+        options: parseOptions(r.options),
+        worker: r.worker,
+      })
+    ) {
+      finalised++;
+    }
   }
   return finalised;
 }
