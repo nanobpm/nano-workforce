@@ -283,6 +283,16 @@ export function resolveKeyNocase(data: DataLayer, table: "plans" | "feature_runs
 }
 
 export async function hasLiveRun(data: DataLayer, issueRef: string, planDelivery?: PlanDeliveryReader): Promise<boolean> {
+  // An ownership-read failure (e.g. an ambiguous case-variant key) is UNKNOWN ⇒ live (fail closed),
+  // never a rejection: a throw here would abort a whole harvest and starve later siblings (#1768).
+  try {
+    return await liveOwnerOrUnknown(data, issueRef, planDelivery);
+  } catch {
+    return true;
+  }
+}
+
+async function liveOwnerOrUnknown(data: DataLayer, issueRef: string, planDelivery?: PlanDeliveryReader): Promise<boolean> {
   const owner = await isLiveDeliveryOwner(issueRef, {
     plan: async (k) => {
       const p = resolveKeyNocase(data, "plans", "plan_key", k);

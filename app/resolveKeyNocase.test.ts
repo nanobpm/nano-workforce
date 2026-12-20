@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import type { DataLayer } from "@nanobpm/urban";
 import { assert } from "#test-assert";
-import { resolveKeyNocase } from "./followUps.ts";
+import { hasLiveRun, resolveKeyNocase } from "./followUps.ts";
 
 function fake(stored: string[]): { data: DataLayer; sql: string[] } {
   const sql: string[] = [];
@@ -39,4 +39,9 @@ test("ambiguous case-insensitive match throws (fail closed)", () => {
     threw = true;
   }
   assert(threw);
+});
+
+test("hasLiveRun treats an ambiguous owner key as unknown (live) instead of rejecting", async () => {
+  const live = await hasLiveRun(fake(["O/R#1", "o/r#1"]).data, "o/R#1");
+  assert(live === true);
 });
