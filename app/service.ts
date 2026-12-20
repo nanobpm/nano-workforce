@@ -235,6 +235,7 @@ import {
   wakeLockWaiter,
   withLockFence,
   withRepoLock,
+  withRepoLocksOf,
   withTrackedRunsScanMemo,
 } from "./repoLockStore.ts";
 import { isMissing, MissingRequiredVariableError } from "./requiredVariables.ts";
@@ -1535,7 +1536,18 @@ export async function submitPr(
 ) {
   // Per-repo admission mutex (PR #1331): held across the check-and-insert/reopen so the lock
   // reconciler can never grant between this admission being decided and being recorded.
-  return withPrSubmitLock(parsed.prKey, () => withRepoLock(parsed.repo, async () => {
+  // Every repo holding a lock row of this PR (its stable key or the current owner's process key) is
+  // locked up front in SORTED order (issue #1366 review): the reopen's rebind and a failed handoff's
+  // rollback ({@link restoreLockRows}) touch those rows, and taking an earlier-sorting repo's mutex
+  // later — while holding this PR's — would deadlock against a concurrent in-order rebind.
+  const lockKeys = async () => {
+    const row = await prs(data).get(parsed.prKey);
+    // Only a reopen of a row carrying an owner key rebinds (and may roll back) lock rows — exactly the
+    // `priorKey` path below — so any other submission needs only its own repo.
+    const priorKey = row?.process_key ? String(row.process_key) : null;
+    return priorKey ? [parsed.prKey, priorKey] : [];
+  };
+  return withPrSubmitLock(parsed.prKey, () => withRepoLocksOf(data, parsed.repo, lockKeys, async () => {
     try {
       const result = await submitPrCritical(data, engine, parsed, dependsOn, maxRoundsArg, convergeOnly, rootRequestKey, humanApproval, autoResolveEscalations, autoMerge, handoffFrom, headShaOverride, customInstructions, agentSla, releaseHold);
       // Issue #1379: converging a PR re-enters it into nwf, clearing any deliberate `released` mark.

@@ -640,6 +640,8 @@ test("re-submit rolls back (cancels) the new instance when the adjudication rese
     // The reset DELETE throws (a transient DB failure), leaving the new instance live but the memory
     // uncleared — the exact half-committed state the rollback guards against.
     const failingOpen = () => ({
+      // The up-front lock-set discovery (issue #1366 review) reads `repo_locks`: this PR holds none.
+      query: async () => [],
       exec: async (sql: string) => {
         if (/DELETE FROM "pr_adjudications" WHERE "pr_key" = \?/.test(sql)) throw new Error("boom: reset DELETE failed");
         throw new Error(`unexpected exec sql: ${sql}`);
@@ -1261,6 +1263,8 @@ test("submitPr still short-circuits a genuinely-live non-terminal row (process_k
     };
     const data = {
       table: withTrackingViews((name: string, key: string) => memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)),
+      // The up-front lock-set discovery (issue #1366 review) reads `repo_locks`: this PR holds none.
+      open: () => ({ query: async () => [] }),
     } as any;
     let created = 0;
     const engine = {

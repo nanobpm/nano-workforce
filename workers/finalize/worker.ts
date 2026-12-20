@@ -7,6 +7,7 @@ import { captureFrictionFromJob } from "../../app/friction.ts";
 import { withMergePolicyLock } from "../../app/mergePolicyLock.ts";
 import { withRepoLock } from "../../app/repoLockStore.ts";
 import { maybeStartRetro } from "../../app/retro.ts";
+import { readRunCancellation } from "../../app/runTerminal.ts";
 import { AUTO_MERGE, ensurePr, type MergeStartPrep, prepareMergeStart, startMerge } from "../../app/service.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
@@ -107,6 +108,11 @@ const handler: AppJobHandler<In> = async (job, app) => {
   const handoff = async (): Promise<string> => {
     const prRow = await readPolicyRow();
     if ((prRow?.process_key != null ? String(prRow.process_key) : null) !== ownerKey) return STALE;
+    // A CANCELLED owner (issue #1366 review): cancellation keeps `process_key`, so ownership alone cannot
+    // see it. The cancel door records its provenance row BEFORE terminating the instance and releases
+    // the run's lock under this same repo mutex afterwards, so a row present here (committed or still
+    // provisional) means the run is being torn down — fail closed: no merge, no bookkeeping.
+    if (ownerKey != null && (await readRunCancellation(app.data, ownerKey)) !== undefined) return STALE;
     const status = await decide(prRow);
     if (status === NEEDS_PREP) return status;
     // Bookkeeping stays INSIDE the repo mutex (issue #1366 review): released first, a queued
@@ -165,7 +171,7 @@ const handler: AppJobHandler<In> = async (job, app) => {
   // Unreachable after a preparation attempt (`prep` set or `prepFailed`), kept fail-safe.
   if (status === NEEDS_PREP) status = "converged";
   if (status === STALE) {
-    app.log.warn(`finalize: ${prKey} was re-owned while finalizing; skipping the stale handoff and bookkeeping`);
+    app.log.warn(`finalize: ${prKey} was re-owned or cancelled while finalizing; skipping the stale handoff and bookkeeping`);
     // Terminal for THIS (superseded) run; its lock release is owner-fenced (lock.release `fencePrOwner`).
     return { finalizeStatus: "converged" };
   }

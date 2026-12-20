@@ -282,7 +282,7 @@ export function withRepoLock<T>(repo: string, userFn: () => Promise<T>): Promise
     const q = next.deferred;
     q.active--;
     if (q.active > 0) return;
-    void repoHeld.exit(() => runDeferred(q.jobs));
+    void outsideRepoLocks(() => runDeferred(q.jobs));
   };
   return run.then(
     (v) => {
@@ -373,10 +373,14 @@ async function currentTracked(data: DataLayer, snap: TrackedSnapshot): Promise<T
 /** Test seams (issue #1366 review). */
 export const currentTrackedForTest = currentTracked;
 export const deferUntilUnlockedForTest = deferUntilUnlocked;
+export const withRepoLockBookkeepingForTest = withRepoLockBookkeeping;
+export const inBookkeepingForTest = (): boolean => bookkeeping.getStore() === true;
 
-/** Run `fn` OUTSIDE every held per-repo lock context. */
+/** Run `fn` OUTSIDE every held per-repo lock context — the held-repo context AND the bookkeeping mark
+ *  (issue #1366 review): work leaving a lock (e.g. a deferred engine publish that admits a run) must
+ *  not inherit a bookkeeping section's exemption from the admission-generation bump. */
 function outsideRepoLocks<T>(fn: () => T): T {
-  return repoHeld.exit(fn);
+  return repoHeld.exit(() => bookkeeping.exit(fn));
 }
 
 /** Run `fn` under the per-repo lock ONLY if it is free now (or held by this async context); otherwise
@@ -1263,6 +1267,47 @@ export async function rebindRepoLocks(
     const widened = await run(0);
     if (widened === null) return;
     repos = widened;
+  }
+}
+
+/** Run `fn` holding the repo mutex of `baseRepo` AND of every repo a lock row keyed by any of
+ *  `keys()` lives in, all taken in SORTED order (issue #1366 review). A critical section that may
+ *  move (rebind) or later restore those rows across repos must hold every affected mutex from its
+ *  entry — acquiring an earlier-sorting repo's mutex while already holding a later one (e.g. a
+ *  submission's rollback) deadlocks against a concurrent rebind taking them in order. The key set
+ *  and repo set are re-read under the locks; if they widened, the locks are released and the whole
+ *  set is re-taken (in order) before `fn` runs, so `fn` runs at most once. */
+export async function withRepoLocksOf<T>(
+  data: DataLayer,
+  baseRepo: string,
+  keys: () => Promise<readonly (string | null | undefined)[]>,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const reposOf = async (): Promise<string[]> => {
+    const ks = [...new Set((await keys()).filter((k): k is string => !!k))];
+    const rows =
+      ks.length === 0
+        ? []
+        : await data.open().query(`SELECT DISTINCT "repo" FROM "repo_locks" WHERE "run_key" IN (${ks.map(() => "?").join(",")})`, ks);
+    return [...new Set([normaliseRepo(baseRepo), ...rows.map((r) => normaliseRepo(String(r.repo)))])].sort();
+  };
+  const WIDENED = Symbol("widened");
+  let repos = await reposOf();
+  for (;;) {
+    const locked = repos;
+    const run = (i: number): Promise<T | typeof WIDENED> =>
+      i < locked.length
+        ? withRepoLock(locked[i] ?? "", () => run(i + 1))
+        : (async () => {
+            const now = await reposOf();
+            if (now.some((r) => !locked.includes(r))) {
+              repos = [...new Set([...locked, ...now])].sort();
+              return WIDENED;
+            }
+            return fn();
+          })();
+    const out = await run(0);
+    if (out !== WIDENED) return out;
   }
 }
 

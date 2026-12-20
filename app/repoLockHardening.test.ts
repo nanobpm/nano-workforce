@@ -8,6 +8,8 @@ import {
   acquireRepoLock,
   currentTrackedForTest,
   deferUntilUnlockedForTest,
+  inBookkeepingForTest,
+  withRepoLockBookkeepingForTest,
   implicitHolders,
   implicitHoldersFrom,
   rebindRepoLocks,
@@ -17,6 +19,7 @@ import {
   snapshotLockRowsIn,
   snapshotTrackedRuns,
   withRepoLock,
+  withRepoLocksOf,
   withTrackedRunsScanMemo,
 } from "./repoLockStore.ts";
 import { featureRunLiveness, queuedPrKeys } from "./runLockLiveness.ts";
@@ -146,6 +149,15 @@ test("#1366 review: a nested lock outliving its parent flushes the deferred publ
   await inner;
   await new Promise((r) => setTimeout(r, 5));
   assertEquals(published, ["wake"]);
+});
+
+test("#1366 review: deferred publishes flushed by a bookkeeping section run outside the bookkeeping mark", async () => {
+  const seen: boolean[] = [];
+  await withRepoLockBookkeepingForTest("o/bk", async () => {
+    await deferUntilUnlockedForTest(async () => void seen.push(inBookkeepingForTest()));
+  });
+  await new Promise((r) => setTimeout(r, 5));
+  assertEquals(seen, [false]);
 });
 
 test("#1366 review: a parent finishing before an un-awaited nested lock does not publish while it is held", async () => {
@@ -534,4 +546,24 @@ test("#1366 review: an admission starting during the grant decision's row read r
   });
   assertEquals(granted, []);
   assertEquals(lockRows(raw).find((r) => r.run_key === "o/r#9")?.state, "queued");
+});
+
+test("#1366 review: withRepoLocksOf holds every repo a key's lock rows live in, taken in sorted order (no rollback deadlock)", async () => {
+  const { data, engine } = world();
+  await acquireRepoLock(data, engine, { repo: "o/a", runKey: "o/z#1", mode: "shared", processKey: "p1" });
+  const order: string[] = [];
+  let releaseFn: () => void = () => {};
+  const section = withRepoLocksOf(data, "o/z", async () => ["o/z#1"], async () => {
+    order.push("fn");
+    await new Promise<void>((r) => (releaseFn = r));
+  });
+  for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+  // A concurrent in-order section on o/a must wait: the submission already holds it.
+  const competitor = withRepoLock("o/a", async () => void order.push("competitor"));
+  for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+  assertEquals(order, ["fn"]);
+  releaseFn();
+  await section;
+  await competitor;
+  assertEquals(order, ["fn", "competitor"]);
 });

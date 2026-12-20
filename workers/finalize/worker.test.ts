@@ -255,6 +255,25 @@ test("a DELAYED finalize arriving after a resubmit re-owned the PR is fenced on 
   });
 });
 
+test("a finalize whose own run was CANCELLED while preparing (no resubmit) starts no merge (#1366 review)", async () => {
+  await withRetroOff(async () => {
+    const { app, stores, createdProcesses } = fakeApp();
+    stores.pull_requests.push({ pr_key: BASE_VARS.prKey, merge_requested: 1, process_key: "LOOP-1", status: "converging" });
+    // The cancel door records its provenance row BEFORE terminating the engine instance; the PR row keeps
+    // `process_key` (no resubmit), so ownership alone cannot see the cancel.
+    stores.run_cancellations = [{ process_key: "LOOP-1", committed: 0 }];
+    const out = await handler(
+      // biome-ignore lint/plugin: constructing the framework's job envelope for the handler under test
+      { processInstanceKey: "LOOP-1", variables: { ...BASE_VARS, autoMerge: true } } as never,
+      // biome-ignore lint/plugin: test double
+      app as never,
+    );
+    assertEquals(createdProcesses.includes(MERGE_PROCESS_ID), false);
+    assertEquals(stores.pull_requests[0].status, "converging");
+    assertEquals(out, { finalizeStatus: "converged" });
+  });
+});
+
 test("the converged bookkeeping is written inside the repo mutex, before a queued re-owner runs (#1366 review)", async () => {
   await withRetroOff(async () => {
     const { app, stores } = fakeApp();
