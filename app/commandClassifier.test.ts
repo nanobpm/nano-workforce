@@ -228,10 +228,20 @@ const FIXTURES: Array<[string, string]> = [
   ["taskset -p 0x3 1234", "other/other/unknown/ok"],
   ["ionice -p 1234 && npm test", "compound/compound/unknown/compound"],
   ["exit $?", "other/other/unknown/ok"],
+  ["[[ -d node_modules && -f package.json ]] && npm test", "npm/test/workspace/ok"],
+  ["[[ -d a || -d b ]] && cargo test", "cargo/test/workspace/ok"],
+  ["ionice --pid=1234 && npm test", "compound/compound/unknown/compound"],
+  ["ionice --pgid=1234 && npm test", "compound/compound/unknown/compound"],
+  ["ionice --uid=1000 && npm test", "compound/compound/unknown/compound"],
+  ["ionice -P1234 && npm test", "compound/compound/unknown/compound"],
+  ["ionice -u1000 && npm test", "compound/compound/unknown/compound"],
+  ["taskset -ap 0x3 1234 && npm test", "compound/compound/unknown/compound"],
   // malformed stays unknown
   ["npm test; exit $(cat rc)", "unknown/unknown/unknown/malformed"],
   ["npm test | ts |", "unknown/unknown/unknown/malformed"],
   ["npm test; exit 'rc", "unknown/unknown/unknown/malformed"],
+  ["[[ -d node_modules && npm test", "unknown/unknown/unknown/malformed"],
+  ["[[ -d a | npm test ]]", "unknown/unknown/unknown/malformed"],
 ];
 
 for (const [cmd, want] of FIXTURES) {

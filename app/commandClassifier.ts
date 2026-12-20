@@ -90,6 +90,8 @@ function tokenize(input: string): string[][] | "malformed" | "too-many" {
   let dropNext = false;
   // After `|`, `&&` or `||` Bash requires another command before the list ends.
   let needCmd = false;
+  // Inside a `[[ … ]]` conditional, `&&`/`||` are operands of the expression, not list operators.
+  let inCond = false;
   const endTok = (): boolean => {
     if (inTok) {
       needCmd = false;
@@ -99,6 +101,8 @@ function tokenize(input: string): string[][] | "malformed" | "too-many" {
         inTok = false;
         return true;
       }
+      if (!inCond && cur.length === 0 && tok === "[[") inCond = true;
+      else if (inCond && tok === "]]") inCond = false;
       cur.push(tok);
       tok = "";
       inTok = false;
@@ -182,6 +186,14 @@ function tokenize(input: string): string[][] | "malformed" | "too-many" {
     }
     if (c === "|" || c === ";" || c === "&" || c === "\n") {
       if (!endTok()) return "too-many";
+      if (inCond) {
+        // Only `&&`/`||` may appear inside `[[ … ]]`; they stay part of the conditional's argv.
+        const op = input[i + 1] === c ? c + c : "";
+        if (op !== "&&" && op !== "||") return "malformed";
+        cur.push(op);
+        i++;
+        continue;
+      }
       if (dropNext) return "malformed"; // redirection with no operand (`cargo test > |`)
       const doubled = (c === "|" || c === "&") && input[i + 1] === c;
       if (c !== "\n") {
@@ -208,6 +220,7 @@ function tokenize(input: string): string[][] | "malformed" | "too-many" {
   }
   if (quote !== null) return "malformed";
   if (!endTok()) return "too-many";
+  if (inCond) return "malformed"; // `[[` without its closing `]]`
   if (dropNext || needCmd) return "malformed"; // trailing `>` / `&&` / `||` / `|`
   if (!endSeg()) return "too-many";
   return segments;
@@ -293,7 +306,9 @@ function basename(word: string): string {
 /** True when a wrapper's OWN option prefix (never the wrapped command's argv) selects pid mode. */
 function pidMode(args: string[], valueOpts: ReadonlySet<string>): boolean {
   for (let i = 0; i < args.length && args[i].startsWith("-") && args[i] !== "--"; i++) {
-    if (["-p", "--pid", "-P", "--pgid", "-u", "--uid", "-a", "--all-tasks"].includes(args[i]) || /^-[a-z]*p/.test(args[i])) return true;
+    const a = args[i];
+    // Separate (`-p 1`), attached (`-p1`, `-P1`, `-u1000`) and `--opt=value` forms all select pid mode.
+    if (/^--(pid|pgid|uid|all-tasks)(=|$)/.test(a) || /^-[A-Za-z]*[pPua]/.test(a)) return true;
     if (valueOpts.has(args[i])) i++;
   }
   return false;
