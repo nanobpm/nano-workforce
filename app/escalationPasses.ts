@@ -10,7 +10,7 @@ import { AGENT_SLA_TIMEOUT } from "./agentSla.ts";
 import { publicBaseUrl } from "./blackboard.ts";
 import { activeConformanceReviews, CONFORMANCE_ESCALATION_ELEMENT, conformanceEscalationQuestion } from "./conformance.ts";
 import { readEnvOr } from "./contracts.ts";
-import { deliveredIssueEscalationRef, gateTargetSettlePending, gateTargetsFromProbeTargetVar, gateTargetsFromProbeVar, ISSUE_OPEN_AFTER_DELIVERY_ELEMENT, issueOpenAfterDeliveryQuestion, issueSettleSubjects, readinessTargetNote, settleEscalationQuestion, withReadinessTargetNotes } from "./deliveredIssue.ts";
+import { deliveredIssueEscalationRef, gateTargetLive, gateTargetsFromProbeTargetVar, gateTargetsFromProbeVar, ISSUE_OPEN_AFTER_DELIVERY_ELEMENT, issueOpenAfterDeliveryQuestion, issueSettleSubjects, readinessTargetNote, settleEscalationQuestion, withReadinessTargetNotes } from "./deliveredIssue.ts";
 import { fetchFullVariableValue } from "./deliveryGraphProgress.ts";
 import { deliveryGraphRuns, parseHumanLabels } from "./deliveryGraphRun.ts";
 import { DELIVERY_WAIT_ESCALATION_TWIN_SUFFIX, decodeLivePrompt, deliveryHumanContextQuestion, deliveryHumanContextUrl, isDeliveryHumanElement, needsLiveDeliveryPrompt } from "./deliveryHuman.ts";
@@ -696,13 +696,11 @@ async function reconcileEscalationInboxPass(
       const id = handle.toLowerCase();
       if (!targetNoteCache.has(id)) {
         const escKey = openDeliveredIssueTasks.get(id);
-        // A merged run whose post-merge settle instance is still deciding (it may close the issue) is live.
-        let liveRun = gateTargetSettlePending(handle, settleKeysByFeature.keys());
-        try {
-          if (!liveRun) liveRun = (await isLiveDeliveryOwner(handle, ownerReaders)) !== false;
-        } catch (err) {
-          console.error(`[poller] gate target ${handle}: ${err}`);
-        }
+        // A merged run whose post-merge settle instance is still deciding (it may close the issue) is live;
+        // an unknown or failed ownership lookup also reads as live (never a guessed "unsatisfiable").
+        const liveRun = await gateTargetLive(handle, settleKeysByFeature.keys(), (h) => isLiveDeliveryOwner(h, ownerReaders), (err) =>
+          console.error(`[poller] gate target ${handle}: ${err}`),
+        );
         targetNoteCache.set(id, readinessTargetNote({ handle, liveRun, openEscalation: escKey ? deliveredIssueEscalationRef(escKey, publicBaseUrl()) : null }));
       }
       notes.push(targetNoteCache.get(handle.toLowerCase()) ?? null);

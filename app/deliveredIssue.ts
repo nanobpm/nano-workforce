@@ -241,6 +241,24 @@ export function gateTargetSettlePending(handle: string, pendingSettleFeatureKeys
   return false;
 }
 
+/** Is the gate target `handle` live for the target note? A pending settle counts as live; otherwise the
+ *  ownership probe decides, and an UNKNOWN answer (`null`) or a FAILED probe (it throws) reads as live, so
+ *  a lookup error never yields a confirmed "no live run / unsatisfiable" note (#1527 review). */
+export async function gateTargetLive(
+  handle: string,
+  pendingSettleFeatureKeys: Iterable<string>,
+  probe: (handle: string) => Promise<boolean | null>,
+  onError: (err: unknown) => void = () => {},
+): Promise<boolean> {
+  if (gateTargetSettlePending(handle, pendingSettleFeatureKeys)) return true;
+  try {
+    return (await probe(handle)) !== false;
+  } catch (err) {
+    onError(err);
+    return true;
+  }
+}
+
 /** Compose the readiness question with the per-target notes (the base text is kept first). */
 export function withReadinessTargetNotes(base: string, notes: readonly (string | null)[]): string {
   const extra = notes.filter((n): n is string => typeof n === "string" && n !== "");

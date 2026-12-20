@@ -27,6 +27,7 @@ import {
   issueOpenAfterDeliveryQuestion,
   type MergedRunRow,
   pollDeliveredIssueSettle,
+  gateTargetLive,
   gateTargetSettlePending,
   readinessTargetNote,
   SETTLE_SCOPE_REPOS_VAR,
@@ -485,4 +486,14 @@ test("#1527 review: a settle instance retired by a false-merge retraction is rec
   assert.equal(await isRetiredSettle(data, "901", "t1"), true, "a retired claim");
   assert.equal(await isRetiredSettle(data, "777"), false, "unexpected missing state is NOT retired (still fails loudly)");
   assert.equal(await isRetiredSettle(data, ""), false);
+});
+
+test("gateTargetLive: a failed or unknown ownership lookup reads as live, never a confirmed-dead verdict", async () => {
+  const errs: unknown[] = [];
+  assert.equal(await gateTargetLive("o/r#7", [], async () => { throw new Error("boom"); }, (e) => errs.push(e)), true);
+  assert.equal(errs.length, 1);
+  assert.equal(await gateTargetLive("o/r#7", [], async () => null), true);
+  assert.equal(await gateTargetLive("o/r#7", [], async () => true), true);
+  assert.equal(await gateTargetLive("o/r#7", [], async () => false), false);
+  assert.equal(await gateTargetLive("O/R#7", ["o/r#7"], async () => { throw new Error("unreached"); }), true);
 });
