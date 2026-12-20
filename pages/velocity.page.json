@@ -141,6 +141,15 @@
       }
     },
     {
+      "type": "appView",
+      "id": "pipeline",
+      "props": {
+        "title": "Delivery pipeline",
+        "embed": "./velocity/pipeline.html",
+        "height": "content"
+      }
+    },
+    {
       "type": "text",
       "id": "subtitle",
       "props": {

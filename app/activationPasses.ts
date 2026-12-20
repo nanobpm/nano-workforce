@@ -16,6 +16,7 @@ import { searchDescendantInstanceKeys } from "./escalationPasses.ts";
 import { featureRunsTracking, projectFeatureLease } from "./feature.ts";
 import { flushGithubCalls, recordRateLimitSamples, rollupGithubUsage } from "./githubUsage.ts";
 import type { JobSearchItem } from "./mergeStage.ts";
+import { recordPipeline } from "./pipeline.ts";
 import { prs, prsTracking } from "./prSubmit.ts";
 import { hasPendingTerminalFinalization, retryPendingTerminalFinalization } from "./prTermination.ts";
 import { retireTerminalReviewWait } from "./reviewStage.ts";
@@ -163,6 +164,11 @@ export function sampleCapacity(
       : [];
     const state = deriveCapacityState(jobs, workers, { now: nowMs, baseTypes: AGENT_SLA_JOB_TYPES });
     recordCapacitySamples(db, state, new Date(nowMs).toISOString());
+    try {
+      recordPipeline(db, state, nowMs);
+    } catch (err) {
+      console.error(`[poller] pipeline sample: ${err instanceof Error ? err.message : String(err)}`);
+    }
     const hour = Math.floor(nowMs / 3_600_000);
     // Advance the hour marker only after the rollup actually ran: a deferral (another transaction
     // open on the shared connection) or a throw retries on the next pass, not next hour.
