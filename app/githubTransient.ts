@@ -1021,7 +1021,15 @@ export async function scopedReadRetry<T>(
   const opts = readRetryScope.getStore();
   if (!opts || !idempotent) return await fn(budgetMs);
   const deadline = budgetMs !== undefined && budgetMs > 0 ? Date.now() + budgetMs : null;
-  const remaining = () => (deadline === null ? undefined : Math.max(1, deadline - Date.now()));
+  const lockNow = opts.now ?? Date.now;
+  // Each attempt is bounded by the tighter of the caller's budget and the job-lock deadline, so a
+  // read started before the lock expires cannot run past it.
+  const remaining = () => {
+    const budgets: number[] = [];
+    if (deadline !== null) budgets.push(deadline - Date.now());
+    if (opts.deadline !== undefined) budgets.push(opts.deadline - lockNow());
+    return budgets.length === 0 ? undefined : Math.max(1, Math.min(...budgets));
+  };
   const cancelled = () => signal?.aborted === true || githubCancelSignal()?.aborted === true;
   const attempts = Math.max(1, opts.attempts ?? 4);
   const base = opts.baseDelayMs ?? 1000;
@@ -1031,24 +1039,28 @@ export async function scopedReadRetry<T>(
     const delayMs = base * 2 ** (attempt - 1);
     // No further attempt when this is the last one, the caller cancelled, or the budget cannot fund
     // the backoff plus another attempt.
-    const lockOk = () => opts.deadline === undefined || (opts.now ?? Date.now)() + delayMs < opts.deadline;
+    const lockOk = () => opts.deadline === undefined || lockNow() + delayMs < opts.deadline;
     const canRetry = () => attempt < attempts && !cancelled() && lockOk() && (deadline === null || Date.now() + delayMs < deadline);
     let failure: GithubFailure;
+    let lastErr: unknown;
     try {
       const v = await fn(remaining());
       if (!canRetry()) return v;
       const err = retryable(v);
       if (err === null) return v;
+      lastErr = err;
       failure = classifyGithubError(err);
       if (!failure.transient || !IN_JOB_RETRYABLE.has(failure.cause)) return v;
     } catch (err) {
       // A caller-owned deadline/abort that fired is the caller's decision, not a blip to retry.
       if (!canRetry()) throw err;
+      lastErr = err;
       failure = classifyGithubError(err);
       if (!failure.transient || !IN_JOB_RETRYABLE.has(failure.cause)) throw err;
     }
     opts.onRetry?.(failure, attempt, delayMs);
     await abortableSleep(sleep, delayMs, [signal, githubCancelSignal()]);
     if (cancelled()) throw signal?.aborted ? signal.reason : githubCancelSignal()?.reason;
+    if (opts.deadline !== undefined && lockNow() >= opts.deadline) throw lastErr;
   }
 }

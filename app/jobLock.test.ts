@@ -78,3 +78,40 @@ test("a handler that still overruns its lock is classified and counted", async (
   assertEquals(Reflect.get(fields, "lockTimeoutMs"), 60_000);
   assertEquals(Reflect.get(fields, "overrunsForType"), 2);
 });
+
+test("each read attempt receives the remaining job-lock budget, so default backoff cannot outrun the lock", async () => {
+  resetJobLockOverrunCounts();
+  const clock = virtualClock();
+  const budgets: (number | undefined)[] = [];
+  const handler = retryingGithubWorker(
+    async () =>
+      scopedReadRetry(true, async (remainingMs) => {
+        budgets.push(remainingMs);
+        // A transport that honours its budget: a 25 s timeout, cut short at the remaining budget.
+        await clock.sleep(Math.min(25_000, remainingMs ?? 25_000));
+        throw new Error("dial tcp: i/o timeout");
+      }),
+    { sleep: clock.sleep, now: clock.now },
+  );
+  const app = { log: { warn: () => {} } };
+  await assertRejects(() => handler({ jobType: "pr.finalize" }, app));
+  assert(budgets.every((b) => b !== undefined), "every attempt must be lock-bounded");
+  assert(clock.now() < SDK_DEFAULT_JOB_TIMEOUT_MS, `handler ran ${clock.now()}ms, past its lock`);
+  assertEquals(jobLockOverrunCounts()["pr.finalize"], undefined);
+});
+
+test("a read retry rechecks the job-lock deadline after its backoff", async () => {
+  let t = 0;
+  let calls = 0;
+  const handler = retryingGithubWorker(
+    async () =>
+      scopedReadRetry(true, async () => {
+        calls++;
+        throw new Error("dial tcp: i/o timeout");
+      }),
+    // A sleep that oversleeps (e.g. an event-loop stall) carries the clock past the deadline.
+    { attempts: 10, baseDelayMs: 1_000, sleep: async () => void (t += 70_000), now: () => t },
+  );
+  await assertRejects(() => handler({ jobType: "pr.finalize" }, { log: { warn: () => {} } }));
+  assertEquals(calls, 1);
+});
