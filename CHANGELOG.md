@@ -1,3 +1,9 @@
+## [0.307.0](https://github.com/nanobpm/nano-workforce/compare/v0.306.0...v0.307.0) (2026-12-20)
+
+### Features
+
+* **velocity:** show live pipeline pressure and 90-day stage history ([#1654](https://github.com/nanobpm/nano-workforce/issues/1654)) ([5265ae0](https://github.com/nanobpm/nano-workforce/commit/5265ae0e98c016bb2ff4e153ce1732848eea9057))
+
 ## [0.306.0](https://github.com/nanobpm/nano-workforce/compare/v0.305.1...v0.306.0) (2026-12-20)
 
 ### Features
