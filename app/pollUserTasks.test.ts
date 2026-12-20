@@ -2174,3 +2174,31 @@ test("pollUserTasks: preflight blocker lookups share one per-pass time budget, t
     readinessPreflightPassBudget.ms = saved;
   }
 });
+
+test("pollUserTasks: the preflight budget starts at the first lookup, not before slow discovery (#1520)", async () => {
+  const { readinessPreflightPassBudget } = await import("./service.ts");
+  const saved = readinessPreflightPassBudget.ms;
+  readinessPreflightPassBudget.ms = 50;
+  try {
+    const { data, stores } = memData({
+      feature_runs: [{ feature_key: "o/r#1521", status: "running", process_key: "fp-1521", issue_url: "https://github.com/o/r/issues/1521", title: "t", delivery_label: null }],
+    });
+    const base = fakeEngine({ "fp-1521": [{ userTaskKey: "ut-s", elementId: "readiness-escalation-pf", formKey: "26" }] });
+    const slow = <T>(v: Promise<T>) => new Promise<T>((r) => setTimeout(() => r(v), 120));
+    const { searchUserTasks, openUserTasks } = base;
+    const engine = Object.assign(base, {
+      // Discovery outlasts the whole budget; the (instant) lookup must still run.
+      searchUserTasks: (f?: { processInstanceKey?: string }) => slow(Promise.resolve(searchUserTasks(f))),
+      openUserTasks: (f?: { processInstanceKey?: string }) => slow(Promise.resolve(openUserTasks(f))),
+      searchElementInstanceWaitStates: async () => [{ elementInstanceKey: "ei-s", waitStateType: "USER_TASK", userTaskKey: "ut-s" }],
+      searchVariables: async (q: { name?: string }) =>
+        q.name === "escalatedProbe" ? [{ name: "escalatedProbe", value: JSON.stringify({ kind: "check", target: "o/r@main", check: "c1" }) }] : [],
+    });
+    await pollUserTasks(data, engine);
+    const q = (stores.user_tasks ?? []).find((r) => r.user_task_key === "ut-s")?.question;
+    assertEquals(q === readinessEscalationQuestion(null, "feature-preflight"), false);
+    assertEquals(String(q).includes("(waiting on <redacted>)"), true);
+  } finally {
+    readinessPreflightPassBudget.ms = saved;
+  }
+});

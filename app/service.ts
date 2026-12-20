@@ -9352,8 +9352,9 @@ async function reconcileEscalationInboxPass(
   const waitStatesByInstance = new Map<string, Promise<readonly { waitStateType?: string; userTaskKey?: string | number | null; elementInstanceKey?: string | number | null }[]>>();
   const configuredLabelsByInstance = new Map<string, Promise<string | null>>();
   const configuredProbesByInstance = new Map<string, Promise<{ list: unknown[]; index: Map<string, number[]> } | null>>();
-  // Issue #1520: ONE time budget shared by every preflight blocker lookup in this pass.
-  const preflightDeadline = Date.now() + readinessPreflightPassBudget.ms;
+  // Issue #1520: ONE time budget shared by every preflight blocker lookup in this pass. It starts at the
+  // FIRST lookup (not pass start), so slow discovery/enrichment never pre-spends it.
+  let preflightDeadline: number | null = null;
   const contextFor = async (elementId: string, userTaskKey: string, processInstanceKey: string, rootProcessInstanceKey: string, formKey: string, elementInstanceKey = ""): Promise<UserTaskContext | null> => {
     if (userTaskKindLabel(elementId) === undefined) return null;
     const root = rootProcessInstanceKey.trim();
@@ -9435,6 +9436,7 @@ async function reconcileEscalationInboxPass(
           // element instance); fall back to the root `readinessProbes` list, labelled as configured
           // prerequisites (not current blockers). Fail-open to the subject's label.
           let pfLabel: string | null = null;
+          preflightDeadline ??= Date.now() + readinessPreflightPassBudget.ms;
           const remaining = preflightDeadline - Date.now();
           if (remaining > 0) {
             try {
