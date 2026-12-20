@@ -24,8 +24,22 @@ const live = (o: Partial<CapLiveState> = {}): CapLiveState => ({
   taskOpen: true,
   headSha: "aaaaaaaaaaaaaaaa",
   latestReview: { id: 10, submittedAt: "2026-12-20T06:00:00Z", commitId: "aaaaaaaaaaaaaaaa" },
+  currentHeadReviewed: false,
   reviewPending: false,
   ...o,
+});
+
+describe("current-head review evidence (r4994377783)", () => {
+  it("a later stale-head review does not mask an earlier current-head review", () => {
+    const l = live({ headSha: "bbbbbbbbbbbbbbbb", currentHeadReviewed: true, latestReview: { id: 11, submittedAt: "2026-12-20T06:30:00Z", commitId: "aaaaaaaaaaaaaaaa" } });
+    const d = reconcileCapEscalation(snap({ baselineHead: "bbbbbbbbbbbbbbbb" }), l, { allowReviewRequest: true });
+    assert.equal(d.action, "exhausted");
+  });
+  it("without current-head evidence the stale latest review still signals a moved head", () => {
+    const l = live({ headSha: "bbbbbbbbbbbbbbbb", latestReview: { id: 11, submittedAt: "2026-12-20T06:30:00Z", commitId: "aaaaaaaaaaaaaaaa" } });
+    const d = reconcileCapEscalation(snap({ baselineHead: "bbbbbbbbbbbbbbbb" }), l, { allowReviewRequest: true });
+    assert.equal(d.action, "superseded");
+  });
 });
 
 describe("isCapEscalationQuestion", () => {

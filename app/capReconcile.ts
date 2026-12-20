@@ -51,6 +51,9 @@ export interface CapLiveState {
   headSha: string | null;
   /** The newest review on the PR, `null` when there is none / unreadable. */
   latestReview: { id: number; submittedAt: string | null; commitId: string | null } | null;
+  /** Some SUBMITTED review (not necessarily the latest arrival) targets `headSha`. A delayed review of
+   *  an older head can land after the current head was reviewed; it must not mask that evidence. */
+  currentHeadReviewed: boolean;
   /** A review is already requested or running (so a fresh request would be a duplicate). */
   reviewPending: boolean;
 }
@@ -111,7 +114,9 @@ export function reconcileCapEscalation(
   // baseline is the latest review's commit, else the task-owned round head; with neither, head currency
   // cannot be established, so defer rather than publish an "unchanged head" claim (r4993543929).
   const liveHead = live.headSha;
-  const reviewedHead = review?.commitId ?? null;
+  // Current-head review evidence wins over the latest arrival: a stale review submitted later must not
+  // turn an already-reviewed, unchanged head into a false "head moved" (r4994377783).
+  const reviewedHead = live.currentHeadReviewed ? liveHead : (review?.commitId ?? null);
   const baseline = reviewedHead ?? snap.baselineHead;
   if (liveHead == null || baseline == null) {
     return { action: "unknown", reason: "head currency cannot be established (no reviewed commit and no task-owned round head)" };

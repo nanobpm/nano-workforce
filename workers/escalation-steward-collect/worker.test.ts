@@ -12,7 +12,7 @@ import type { DataLayer } from "@nanobpm/urban";
 import { bootPreMigrated } from "#test-boot";
 import { escalationAutoResolutions } from "../../app/escalationSteward.ts";
 import { assessmentQuestion } from "../../app/humanAssessment.ts";
-import handler, { latestSubmittedReview } from "./worker.ts";
+import handler, { hasSubmittedReviewOf, latestSubmittedReview } from "./worker.ts";
 
 const APP_ROOT = resolve(import.meta.dirname, "..", "..");
 
@@ -883,4 +883,11 @@ test("collect worker: a generic task past the loop guard is reported as budget (
     const [tick] = await listStewardTicks(data);
     assertEquals(tick.tasks.find((t) => t.userTaskKey === "UT-G")?.outcome, "budget");
   });
+});
+
+test("hasSubmittedReviewOf finds a current-head review even when a later stale-head review is the latest (r4994377783)", () => {
+  const reviews = [{ id: 1, commit_id: "B", submitted_at: "2026-12-20T06:00:00Z" }, { id: 2, commit_id: "A", submitted_at: "2026-12-20T06:30:00Z" }, { id: 3, commit_id: "C" }];
+  assertEquals(hasSubmittedReviewOf(reviews, "B"), true);
+  assertEquals(hasSubmittedReviewOf(reviews, "C"), false);
+  assertEquals(hasSubmittedReviewOf(reviews, "D"), false);
 });

@@ -68,6 +68,12 @@ export function __setCapReconcileDepsForTest(deps: Partial<CapReconcileDeps<User
 /** The latest SUBMITTED review by SUBMISSION time (a pending one has no `submitted_at` and is never an
  *  arrival). Review ids track creation, not submission, so a lower-id review submitted later must win
  *  (r4993543977); the id only breaks an exact submission-time tie. Unparseable times are skipped. */
+/** Pure: does any SUBMITTED review target `head`? Independent of arrival order, so a delayed stale-head
+ *  review never masks current-head evidence (r4994377783). */
+export function hasSubmittedReviewOf(reviews: readonly { commit_id?: string | null; submitted_at?: string | null }[], head: string): boolean {
+  return reviews.some((r) => r.commit_id === head && r.submitted_at != null);
+}
+
 export function latestSubmittedReview<R extends { id: number; submitted_at?: string | null }>(reviews: readonly R[]): R | null {
   let best: R | null = null;
   let bestAt = Number.NEGATIVE_INFINITY;
@@ -133,7 +139,7 @@ export function defaultCapReconcileDeps(data: DataLayer, engine: Parameters<AppJ
       const ref = splitPrKey(prKey);
       if (!ref) throw new Error(`unparseable PR key ${prKey}`);
       const taskOpen = await isTaskOpen(userTaskKey, processKey);
-      if (!taskOpen) return { taskOpen, headSha: null, latestReview: null, reviewPending: false };
+      if (!taskOpen) return { taskOpen, headSha: null, latestReview: null, currentHeadReviewed: false, reviewPending: false };
       // Every read must be KNOWN: an unreadable part throws, deferring the task to the next tick.
       // The head is the canonical branch-ref-preferring reader the convergence gate uses.
       // A thrown GitHub read is classified (#1252) so the deferral reason names its cause.
@@ -157,6 +163,7 @@ export function defaultCapReconcileDeps(data: DataLayer, engine: Parameters<AppJ
         taskOpen,
         headSha,
         latestReview: latest ? { id: latest.id, submittedAt: latest.submitted_at ?? null, commitId: latest.commit_id ?? null } : null,
+        currentHeadReviewed: hasSubmittedReviewOf(reviews, headSha),
         reviewPending: requested || inFlight,
       };
     },
