@@ -26,7 +26,7 @@
 // findings, the clean-rebase carry policy) is left to the gates themselves — this action only answers
 // the assessment park.
 import { parseReviewOpenFindings } from "./github.ts";
-import { assessmentAcceptMarker, assessmentAcceptor, assessmentAcceptVariables, assessmentHeadFromQuestion, isAssessmentOnly, STEWARD_ACCEPTOR } from "./humanAssessment.ts";
+import { assessmentAcceptMarker, assessmentAcceptor, assessmentAcceptVariables, assessmentHeadFromQuestion, isAssessmentOnly, isStewardAgentId, STEWARD_ACCEPTOR } from "./humanAssessment.ts";
 import type { IssueComment } from "./issuePrLink.ts";
 import { isBotLogin } from "./operatorFeedback.ts";
 import { parsePr } from "./prParse.ts";
@@ -133,6 +133,12 @@ function replay(prior: PriorAcceptance, prKey: string, expected: string, markerP
   return { ok: true, outcome: "already-accepted", workflow, head, acceptor: prior.acceptor, markerPosted, completionId: prior.completionId, gateAdvanced: true };
 }
 
+/** Pure: a bot login, the bare steward label, or a real steward agent id (`escalation-steward:<pik>`) —
+ *  none may act as (or be credited as) a human acceptor. */
+function isNonHumanActor(id: string): boolean {
+  return isBotLogin(id) || id.toLowerCase() === STEWARD_ACCEPTOR || isStewardAgentId(id);
+}
+
 /** The ONE assessment-acceptance action (issue #1699). See the module header for the contract. */
 export async function acceptAssessment(io: AcceptAssessmentIo, input: AcceptAssessmentInput): Promise<AcceptAssessmentResult> {
   const userTaskKey = input.userTaskKey.trim();
@@ -146,15 +152,16 @@ export async function acceptAssessment(io: AcceptAssessmentIo, input: AcceptAsse
   if (!SHA_RE.test(expected)) return fail(400, "expectedHead must be a 7–64 char hex sha");
   if (!rationale) return fail(400, "rationale is required");
   if (!actor) return fail(400, "actor is required");
-  if (isBotLogin(actor) || actor.toLowerCase() === STEWARD_ACCEPTOR) return fail(403, `actor ${actor} may not accept a human assessment`);
+  if (isNonHumanActor(actor)) return fail(403, `actor ${actor} may not accept a human assessment`);
 
-  // 1. Replay a completed acceptance (same-head repeat, redelivery after completion).
+  // 1. Replay a completed acceptance (same-head repeat, redelivery after completion). The ledger is
+  //    authoritative, not the open-task projection: a completed task's projection can survive (its
+  //    deletion is best-effort), so a recorded acceptance is replayed BEFORE consulting the projection —
+  //    otherwise a retry would re-validate GitHub and fail (502/409) despite a completed acceptance.
+  const recorded = await io.priorAcceptance(userTaskKey);
+  if (recorded !== null) return replay(recorded, prKey, expected, false);
   const task = await io.openTask(userTaskKey);
-  if (task === null) {
-    const prior = await io.priorAcceptance(userTaskKey);
-    if (prior === null) return fail(404, "no open assessment task with that key");
-    return replay(prior, prKey, expected, false);
-  }
+  if (task === null) return fail(404, "no open assessment task with that key");
 
   // 2. Validate the park, the head and the verdict.
   const workflow = assessmentWorkflow(task.elementId);
@@ -189,7 +196,7 @@ export async function acceptAssessment(io: AcceptAssessmentIo, input: AcceptAsse
     acceptor = assessmentAcceptor(after, head);
     if (acceptor === null) return fail(403, "the posting account is not a trusted author; the marker does not count", markerPosted);
   }
-  if (acceptor === STEWARD_ACCEPTOR) return fail(403, "a steward acceptance is completed by the steward, not this action", markerPosted);
+  if (isNonHumanActor(acceptor)) return fail(403, "a steward acceptance is completed by the steward, not this action", markerPosted);
 
   // A push between the marker write and the resume: the marker names the OLD head only, so it is inert;
   // refuse to resume the park (the gate re-escalates for the new head).

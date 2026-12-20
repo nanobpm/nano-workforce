@@ -150,6 +150,21 @@ describe("acceptAssessment (issue #1699)", () => {
     assert.equal(w.completions.length, 1);
   });
 
+  it("stale projection after a completed acceptance: replays the ledger record without re-validating GitHub", async () => {
+    const w = world("wait-answer");
+    const first = await acceptAssessment(io(w), input);
+    assert.ok(first.ok);
+    // The projection's best-effort delete failed: the task still looks open, and GitHub is down / moved on.
+    w.task = world("wait-answer").task;
+    w.head = OTHER;
+    const again = await acceptAssessment({ ...io(w), prHead: async () => null, latestReview: async () => null }, input);
+    assert.ok(again.ok);
+    assert.equal(again.outcome, "already-accepted");
+    assert.equal(again.completionId, first.completionId);
+    assert.equal(w.posts.length, 1);
+    assert.equal(w.completions.length, 1);
+  });
+
   it("the poller's marker resume winning the race is reported, not duplicated", async () => {
     const w = world("wait-merge-answer");
     const r = await acceptAssessment(
@@ -198,7 +213,7 @@ describe("acceptAssessment (issue #1699)", () => {
 
   it("refuses a bot or steward actor and a missing rationale", async () => {
     const w = world("wait-answer");
-    for (const actor of ["dependabot[bot]", "escalation-steward"]) {
+    for (const actor of ["dependabot[bot]", "escalation-steward", "escalation-steward:5460103"]) {
       const r = await acceptAssessment(io(w), { ...input, actor });
       assert.ok(!r.ok);
       assert.equal(r.status, 403);
