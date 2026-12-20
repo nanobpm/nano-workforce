@@ -341,6 +341,52 @@ components:
               type: string
               nullable: true
               description: The incident's creationTime (ISO).
+    ParkedFollowUp:
+      type: object
+      additionalProperties: false
+      description: >-
+        A follow-up parked behind an unmerged parent PR (issue 1384), oldest first. It resumes
+        automatically when its parent merges, and escalates once if the parent closes unmerged.
+      required: [kind, subjectKey, waitsOnPr, processInstanceKey, runKey, since, repo, status, updatedAt, openEscalation]
+      properties:
+        kind:
+          type: string
+          enum: [parked]
+        subjectKey:
+          type: string
+          description: The parked feature run or epic slice subject (owner/repo#N or a plan key).
+        waitsOnPr:
+          type: string
+          description: The unmerged parent PR (owner/repo#N) it waits on.
+        processInstanceKey:
+          type: string
+          nullable: true
+          description: >-
+            The prerequisite-wait helper instance parked on the parent (lifecycle tracking only;
+            cancelling it does not release the owning run).
+        runKey:
+          type: string
+          nullable: true
+          description: >-
+            The owning run's root process-instance key — cancel THIS to cancel the parked run.
+            Null when the engine did not report the helper's root.
+        since:
+          type: string
+          description: When it parked (ISO-8601).
+        repo:
+          type: string
+          nullable: true
+          description: The subject's repository (owner/repo); null when it cannot be derived from subjectKey.
+        status:
+          type: string
+          enum: [parked]
+        updatedAt:
+          type: string
+          description: Same as `since`.
+        openEscalation:
+          type: object
+          nullable: true
+          description: Always null for a parked follow-up.
     ActivePrList:
       type: object
       required:
@@ -350,12 +396,13 @@ components:
       properties:
         items:
           type: array
-          description: "The list items — the Camunda list shape (#972): ONE list over both kinds, discriminated by `kind`."
+          description: "The list items — the Camunda list shape (#972): ONE list over every kind, discriminated by `kind`."
           items:
             oneOf:
               - $ref: "#/components/schemas/ActivePr"
               - $ref: "#/components/schemas/ActiveDelivery"
-            description: "One row per in-flight PR (`kind: pr`) then per in-flight delivery-graph run (`kind: delivery`)."
+              - $ref: "#/components/schemas/ParkedFollowUp"
+            description: "One row per in-flight PR (`kind: pr`), then per in-flight delivery-graph run (`kind: delivery`), then per follow-up parked behind an unmerged parent PR (`kind: parked`)."
         page:
           $ref: "#/components/schemas/ListPage"
         version:
@@ -667,7 +714,7 @@ components:
           description: The PR key when this escalation belongs to a PR (review/merge loop); null for feature / plan / delivery / agent subjects.
         subjectType:
           type: string
-          description: The domain subject kind — feature | plan | pr | delivery | agent | friction | triage.
+          description: The domain subject kind — feature | plan | pr | delivery | agent | friction | triage | release.
         subjectKey:
           type: string
           description: The subject aggregate key (feature_key / plan_key / pr_key).
@@ -946,6 +993,20 @@ components:
         answer:
           type: string
           description: "Notes for the operator"
+    EscalationAnswerReleaseApproval:
+      title: release-approval
+      type: object
+      additionalProperties: true
+      description: "Answer variables for an escalation whose form is `release-approval` (see Escalation.formKey / expectedFields)."
+      required: [releaseTriage, releaseDecision]
+      properties:
+        releaseTriage:
+          type: string
+          description: "Triage (one line per follow-up)"
+        releaseDecision:
+          type: string
+          enum: [approve, block]
+          description: "Decision"
     EscalationAnswerTriageReview:
       title: triage-review
       type: object
@@ -1128,6 +1189,49 @@ components:
         reviewNote:
           type: string
           nullable: true
+    StewardEligibility:
+      type: object
+      additionalProperties: false
+      required: [items, page]
+      properties:
+        page:
+          $ref: "#/components/schemas/ListPage"
+        items:
+          type: array
+          description: "The recent ticks, newest first — the Camunda list shape (#972)."
+          items:
+            type: object
+            required: [tickKey, at, skippedOverlap, open, totals, tasks]
+            properties:
+              tickKey:
+                type: string
+              at:
+                type: string
+              skippedOverlap:
+                type: boolean
+                description: The tick was a no-op because a previous steward run was still active.
+              open:
+                type: integer
+              totals:
+                type: object
+                additionalProperties:
+                  type: integer
+              tasks:
+                type: array
+                items:
+                  type: object
+                  required: [userTaskKey, elementId, outcome]
+                  properties:
+                    userTaskKey:
+                      type: string
+                    elementId:
+                      type: string
+                    subjectType:
+                      type: [string, "null"]
+                    subjectKey:
+                      type: [string, "null"]
+                    outcome:
+                      type: string
     AutoResolutionList:
       type: object
       additionalProperties: false
@@ -1739,6 +1843,23 @@ components:
         filters: { type: object, additionalProperties: { type: string } }
         by: { type: string, enum: [command, kind, scope, repo, model, agent, worker, stage, status, repoSource] }
         groups: { type: array, items: { $ref: "#/components/schemas/ComputeGroup" } }
+        collection: { $ref: "#/components/schemas/ComputeCollection" }
+    ComputeTestEconomics:
+      type: object
+      description: Test economics (issue 1707, app/computeTestEconomics.ts). CPU/wall/RSS aggregate measured test commands only (unmeasured is unknown, not zero); unattributed tests stay in the `unknown` repo; `unavailable` names dimensions the projection does not record. Candidates are advisory and never claim savings across different test populations.
+      required: [since, from, to, filters, thresholds, coverage, repos, truncated, drilldown, unavailable, collection]
+      additionalProperties: true
+      properties:
+        since: { type: string, enum: ["24h", "7d", "30d", "90d"] }
+        from: { type: string }
+        to: { type: string }
+        filters: { type: object, additionalProperties: { type: string } }
+        thresholds: { type: object, additionalProperties: true }
+        coverage: { type: object, additionalProperties: true }
+        repos: { type: array, items: { type: object, additionalProperties: true } }
+        truncated: { type: boolean }
+        drilldown: { type: object, additionalProperties: true }
+        unavailable: { type: array, items: { type: object, additionalProperties: true } }
         collection: { $ref: "#/components/schemas/ComputeCollection" }
     ComputeGuidanceGroup:
       type: object
@@ -4652,6 +4773,7 @@ components:
             - $ref: "#/components/schemas/EscalationAnswerPlanReviewDecision"
             - $ref: "#/components/schemas/EscalationAnswerPrEscalation"
             - $ref: "#/components/schemas/EscalationAnswerReadinessEscalation"
+            - $ref: "#/components/schemas/EscalationAnswerReleaseApproval"
             - $ref: "#/components/schemas/EscalationAnswerTriageReview"
             - $ref: "#/components/schemas/EscalationAnswerTrialMergeDecision"
         operator:
@@ -6637,7 +6759,7 @@ paths:
             type: array
             items:
               type: string
-              enum: [pr, delivery]
+              enum: [pr, delivery, parked]
           description: "Only rows of this kind (repeatable; OR within, AND with other filters)."
         - name: repo
           in: query
@@ -6656,7 +6778,7 @@ paths:
             type: array
             items:
               type: string
-          description: "Only the row with this key — a PR's prKey (owner/repo#N) or a delivery run's runKey (repeatable)."
+          description: "Only the row with this key — a PR's prKey (owner/repo#N), a delivery run's runKey, or a parked follow-up's subjectKey (repeatable)."
         - name: status
           in: query
           required: false
@@ -6664,7 +6786,7 @@ paths:
             type: array
             items:
               type: string
-              enum: [converging, waiting_review, escalated, waiting_deps, waiting_merge, merging, waiting_lane, queued, converged, merged, abandoned, incident, orphaned, awaiting-approval, running, done, failed]
+              enum: [converging, waiting_review, escalated, waiting_deps, waiting_merge, merging, waiting_lane, queued, converged, merged, abandoned, incident, orphaned, awaiting-approval, running, done, failed, parked]
           description: "Only rows in this status (repeatable)."
         - name: hasEscalation
           in: query
@@ -7004,6 +7126,55 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorBody"
+  /auto-resolutions/eligibility:
+    get:
+      operationId: listStewardEligibility
+      x-cli:
+        command: [auto-resolutions, eligibility]
+      summary: Explain the escalation steward's per-task eligibility on recent ticks (read-only).
+      description: >-
+        The newest escalation-steward collect ticks (issue #1703), each with per-outcome totals and the
+        outcome for every open escalation task: `opt_out`, `unsupported`, `policy_filter`,
+        `prior_decision`, `claimed`, `too_young`, `stale`, `budget`, `readiness_auto_ack`,
+        `eligible_not_processed` or `processed`. Identifiers only — never the question text.
+      security:
+        - hookSecret: []
+        - {}
+      parameters:
+        - name: limit
+          in: query
+          example: "10"
+          required: false
+          schema:
+            type: string
+          description: How many recent ticks to return (default 10, max 50).
+        - name: userTaskKey
+          in: query
+          example: "2251799813685249"
+          required: false
+          schema:
+            type: string
+          description: Only report this escalation task's line on each tick.
+        - name: subject
+          in: query
+          example: "owner/repo#123"
+          required: false
+          schema:
+            type: string
+          description: Only report tasks of this subject key.
+      responses:
+        "200":
+          description: The recent ticks.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StewardEligibility"
+        "401":
+          description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
   /auto-resolutions/review:
     post:
       operationId: reviewAutoResolution
@@ -7118,7 +7289,7 @@ paths:
             type: array
             items:
               type: string
-              enum: [epic, feature, plan, pr, delivery, agent, friction, triage]
+              enum: [epic, feature, plan, pr, delivery, agent, friction, triage, release]
           description: "Only escalations whose subjectType is this kind (repeatable; `epic` is an alias of `plan`)."
         - name: repo
           in: query
@@ -7872,6 +8043,101 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ComputeCollection"
+        "401":
+          description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+  /compute/tests:
+    get:
+      operationId: getComputeTestEconomics
+      x-cli:
+        command: [compute, tests]
+        audience: operator
+      # x-mcp exclusion (issue 1707): an operator/dashboard read (d8ctl + Velocity Compute Usage panel).
+      # Keeps the MCP surface within its #715 budget.
+      x-mcp:
+        exclude: true
+      summary: Test economics (issue 1707) — measured test CPU by repository ranked highest first (unattributed kept as `unknown`), workspace/package/targeted/unknown scopes side by side with counts, full-suite frequency, median/P95 wall and CPU, P95 command RSS, measurement and attribution coverage and residual compound/unknown CPU; a drill-down by runner and scope, workflow stage, repeats within a run, tests per merged PR (explicit denominator) and a trend with missing intervals distinguished; advisory candidate flags with their sample thresholds. Same range, filters (kind is fixed to test) and guard as getComputeSummary. Never raw commands.
+      security:
+        - hookSecret: []
+        - {}
+      parameters:
+        - name: since
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: ["24h", "7d", "30d", "90d"]
+          description: "The range (default 24h)."
+        - name: command
+          in: query
+          required: false
+          schema: { type: string }
+          example: "npm"
+          description: "Only commands whose command is this value (`unknown` selects unattributed ones)."
+        - name: scope
+          in: query
+          required: false
+          schema: { type: string }
+          example: "workspace"
+          description: "Only commands whose scope is this value (`unknown` selects unattributed ones)."
+        - name: repo
+          in: query
+          required: false
+          schema: { type: string }
+          example: "owner/repo"
+          description: "Only commands whose repo is this value (`unknown` selects unattributed ones)."
+        - name: model
+          in: query
+          required: false
+          schema: { type: string }
+          example: "unknown"
+          description: "Only commands whose model is this value (`unknown` selects unattributed ones)."
+        - name: agent
+          in: query
+          required: false
+          schema: { type: string }
+          example: "senior:feature"
+          description: "Only commands whose agent is this value (`unknown` selects unattributed ones)."
+        - name: worker
+          in: query
+          required: false
+          schema: { type: string }
+          example: "worker-1"
+          description: "Only commands whose worker is this value (`unknown` selects unattributed ones)."
+        - name: stage
+          in: query
+          required: false
+          schema: { type: string }
+          example: "implement"
+          description: "Only commands whose stage is this value (`unknown` selects unattributed ones)."
+        - name: status
+          in: query
+          required: false
+          schema: { type: string }
+          example: "COMMITTED"
+          description: "Only commands whose status is this value (`unknown` selects unattributed ones)."
+        - name: repoSource
+          in: query
+          required: false
+          schema: { type: string, enum: [process, root, ambiguous, unlinked] }
+          example: "root"
+          description: "Only commands whose repo was resolved this way (issue 1705): `process` (exact process evidence), `root` (root fallback), `ambiguous` or `unlinked` (both reported as repo `unknown`)."
+      responses:
+        "200":
+          description: The test-economics read.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ComputeTestEconomics"
+        "400":
+          description: Unknown range.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
         "401":
           description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
           content:
@@ -11068,6 +11334,61 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorBody"
+  /actions/start/release-gate:
+    post:
+      operationId: startReleaseGate
+      x-cli:
+        command: [release, gate]
+        positional: [repo]
+        audience: operator
+      # x-mcp exclusion (ADR 0067 §2): operator-only release door — the release decision is a human
+      # approval, so agents never start a release gate; keeps the MCP tool count within budget.
+      x-mcp:
+        exclude: true
+      summary: Start the release gate over open deferred-from-review follow-ups (issue 1359).
+      description: >-
+        Starts `release-gate` for a repo before releasing it: lists the open `deferred-from-review`
+        follow-up issues whose source PR merged since the last release. In `approval` mode (the
+        default, per repo via NANO_RELEASE_GATE_MODES) a release-approval human task lists them for
+        triage (fixed / waived with a reason / carried forward) and approve-or-block; in `notes` mode the
+        run records a "Known limitations" section for the release notes instead.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [repo]
+              properties:
+                repo:
+                  type: string
+                  description: "owner/repo"
+                mode:
+                  type: string
+                  enum: [approval, notes]
+                  description: "Override the repo's configured mode for this run."
+      security:
+        - hookSecret: []
+        - {}
+      responses:
+        "200":
+          description: The release gate was started.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [gateKey, processInstanceKey, mode]
+                properties:
+                  gateKey: { type: string }
+                  processInstanceKey: { type: string }
+                  mode: { type: string }
+        "400":
+          description: Invalid repo or mode.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
   /actions/start/triage:
     post:
       operationId: startTriage
@@ -11856,6 +12177,19 @@ paths:
                             - abandon
                         answer:
                           type: string
+                    - title: release-approval
+                      type: object
+                      required:
+                        - releaseTriage
+                        - releaseDecision
+                      properties:
+                        releaseTriage:
+                          type: string
+                        releaseDecision:
+                          type: string
+                          enum:
+                            - approve
+                            - block
                     - title: triage-review
                       type: object
                       required:
@@ -12012,6 +12346,92 @@ paths:
                 $ref: "#/components/schemas/MessageResult"
         "409":
           description: The epic is not yet resolved (still planning/dispatched, or converging), so it cannot be dismissed yet.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResult"
+  /actions/accept-assessment:
+    post:
+      operationId: acceptAssessment
+      x-cli:
+        command: [accept, assessment]
+        audience: operator
+      x-mcp:
+        exclude: true
+      summary: "Accept a human assessment of a 'Needs a closer look' verdict (issue #1699). One idempotent
+        action for both the convergence (`wait-answer`) and merge (`wait-merge-answer`) parks: validates
+        the task, the expected head (refuses a concurrent push) and an assessment-only head-current
+        verdict; posts ONLY the `nano-assessment: accept <sha>` marker when no trusted acceptance of the
+        head exists; retains the rationale on the completion ledger; resumes the parked task; and reports
+        whether the gate advanced. A retry reuses an existing marker and an existing completion."
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [userTaskKey, prKey, expectedHead, rationale]
+              properties:
+                userTaskKey:
+                  type: string
+                  minLength: 1
+                  description: The parked assessment user task.
+                prKey:
+                  type: string
+                  minLength: 1
+                  description: The PR (owner/repo#N) the task is parked on.
+                expectedHead:
+                  type: string
+                  minLength: 7
+                  description: The head sha the operator assessed.
+                rationale:
+                  type: string
+                  minLength: 1
+                  description: Why the head is accepted (kept on the ledger, not in the PR comment).
+                operator:
+                  type: string
+                  description: The requesting operator, for the audit record.
+      responses:
+        "200":
+          description: The assessment is accepted (or was already) and the gate advanced.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          description: A required field is missing or malformed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResult"
+        "401":
+          description: Missing or invalid x-hook-secret (enforced when NANO_PR_WEBHOOK_SECRET is set).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResult"
+        "403":
+          description: The actor or the marker's author lacks authority.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResult"
+        "404":
+          description: No open or completed assessment task has that key.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResult"
+        "409":
+          description: The task, head or verdict is no longer current for an acceptance.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResult"
+        "502":
+          description: GitHub could not be read or written; retry is safe.
           content:
             application/json:
               schema:

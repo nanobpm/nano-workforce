@@ -1,3 +1,5 @@
+import { DEFERRED_LABEL } from "./deferredFollowUp.ts";
+import { RELEASE_APPROVAL_ELEMENT, releaseApprovalQuestion, releaseGatesTracking } from "./releaseGate.ts";
 // nano-workforce — User tasks, escalations, steward and friction-sweep passes.
 //
 // Extracted from app/service.ts (issue #1473): one canonical home per poller pass/area, so
@@ -19,7 +21,7 @@ import { ESCALATION_STEWARD_PROCESS_ID } from "./escalationSteward.ts";
 import { blockedFeatureQuestion, FEATURE_BLOCKED_ELEMENT, FEATURE_ESCALATION_ELEMENT, featureEscalations, featureRuns, readinessWaitLabel } from "./feature.ts";
 import { FOLLOWUP_REVIEW_ELEMENT, followUpReviewSubjects, openFollowUpReviewKeys } from "./followUps.ts";
 import { FRICTION_PROCESS_ID, FRICTION_SUMMARY_ELEMENT, frictionAppBaseUrl, frictionIntervalMs, frictionRepo, frictionSummaryMayBeOpen, frictionSweepSummary, frictionSweeps } from "./friction.ts";
-import { assessmentAcceptor, assessmentHeadFromQuestion, ESCALATION_CONTEXT_UNAVAILABLE_QUESTION, STEWARD_ACCEPTOR } from "./humanAssessment.ts";
+import { assessmentAcceptor, assessmentAcceptVariables, assessmentHeadFromQuestion, ESCALATION_CONTEXT_UNAVAILABLE_QUESTION, STEWARD_ACCEPTOR } from "./humanAssessment.ts";
 import { escalatedForInstance, ISSUE_LABELLING_REVIEW_ELEMENT, issueLabellingDecisions, labellingReviewQuestion } from "./issueLabelling.ts";
 import { type IssueComment, listIssueComments } from "./issuePrLink.ts";
 import { planReviews, plans } from "./plan.ts";
@@ -516,7 +518,7 @@ async function reconcileEscalationInboxPass(
   // summary for the `conformance-escalation` ack (its instance is tracked on `plan_conformance`, not a
   // delivery aggregate).
   interface Subject {
-    type: "feature" | "plan" | "pr" | "delivery" | "friction" | "triage";
+    type: "feature" | "plan" | "pr" | "delivery" | "friction" | "triage" | "release";
     key: string;
     title?: string | null;
     url?: string | null;
@@ -536,6 +538,8 @@ async function reconcileEscalationInboxPass(
     triageReview?: string | null;
     /** A merged PR's follow-up review question (issue #1259). */
     followUpQuestion?: string | null;
+    /** A release gate\'s deferred follow-up listing (issue #1359). */
+    releaseApproval?: string | null;
   }
   const subjectByInstance = new Map<string, Subject>();
   for (const run of await featureRuns(data).all()) {
@@ -580,6 +584,18 @@ async function reconcileEscalationInboxPass(
       subjectByInstance.set(run.process_key, { type: "triage", key: run.triage_key, title: run.title, url: run.issue_url, triageReview: triageReviewQuestion(run) });
     }
   }
+  // A release gate's approval task (issue #1359) parks on the gate's own instance.
+  for (const gate of await releaseGatesTracking(data).find({ derived_status: "awaiting_approval" })) {
+    if (gate.process_key) {
+      subjectByInstance.set(gate.process_key, {
+        type: "release",
+        key: gate.gate_key,
+        title: `Release of ${gate.repo}`,
+        url: `https://github.com/${gate.repo}/issues?q=is%3Aopen+label%3A${DEFERRED_LABEL}`,
+        releaseApproval: releaseApprovalQuestion(gate),
+      });
+    }
+  }
 
   // A merged PR's follow-up review (issue #1259) parks on its own `followup-review` instance; its subject
   // is the merged PR and its "Decision context" lists the deferred follow-ups.
@@ -590,7 +606,8 @@ async function reconcileEscalationInboxPass(
 
   // Per-element subject type for an ORPHANED task (no subject row) — the kind implies its aggregate even
   // when tracking is lost, so the fallback row still buckets correctly on the page.
-  const DEFAULT_SUBJECT_TYPE: Readonly<Record<string, "feature" | "plan" | "pr" | "friction" | "triage">> = {
+  const DEFAULT_SUBJECT_TYPE: Readonly<Record<string, "feature" | "plan" | "pr" | "friction" | "triage" | "release">> = {
+    [RELEASE_APPROVAL_ELEMENT]: "release",
     [FRICTION_SUMMARY_ELEMENT]: "friction",
     [TRIAGE_REVIEW_ELEMENT]: "triage",
     [FEATURE_ESCALATION_ELEMENT]: "feature",
@@ -738,6 +755,9 @@ async function reconcileEscalationInboxPass(
         break;
       case FOLLOWUP_REVIEW_ELEMENT:
         question = subj?.followUpQuestion ?? null;
+        break;
+      case RELEASE_APPROVAL_ELEMENT:
+        question = subj?.releaseApproval ?? null;
         break;
       case CONFORMANCE_ESCALATION_ELEMENT:
         question = conformanceEscalationQuestion(subj ? { summary: subj.conformanceSummary } : undefined);
@@ -1018,6 +1038,7 @@ async function reconcileEscalationInboxPass(
     // auto-closes after 24h, so only a recently filed sweep can still hold one — bound the scan to those.
     // A triage run's `triage-review` task parks on the run's own instance (issue #1157).
     for (const run of await triageRuns(data).find({ status: "awaiting_review" })) await scanInstance(run.process_key);
+    for (const gate of await releaseGatesTracking(data).find({ derived_status: "awaiting_approval" })) await scanInstance(gate.process_key);
     for (const sweep of await frictionSweeps(data).find({ status: "filed" })) {
       if (frictionSummaryMayBeOpen(sweep, at)) await scanInstance(sweep.sweep_key);
     }
@@ -1066,7 +1087,7 @@ async function resumeAssessedEscalations(
         userTaskKey: c.userTaskKey,
         operatorId: acceptor,
         processInstanceKey: c.processInstanceKey,
-        variables: c.elementId === PR_WAIT_ANSWER_ELEMENT ? { answer: "accept", assessmentResume: true } : { answer: "accept" },
+        variables: assessmentAcceptVariables(c.elementId, { head: c.head, prKey: `${c.repo}#${c.prNumber}` }),
       });
       if (!done.ok) continue;
       resumed.add(c.userTaskKey);

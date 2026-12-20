@@ -302,6 +302,12 @@ export const PORTS: readonly PortEntry[] = [
       "arbitrary-graph / explicit-join builder upstream in @nanobpm/workflow (nano-ide).",
   },
   {
+    model: "prerequisite-wait",
+    blockedReason:
+      `${MULTI_START_END_BLOCK} (prerequisite-wait: 2 starts, 3 ends counting its embedded poll ` +
+      "subProcess; also an interrupting timer boundary event on that subProcess, which defineFlow cannot express)",
+  },
+  {
     model: "issue-labelling",
     blockedReason:
       "blocked (timer start + agent-task marker + gateway merge, issue #896): its start event is a " +
@@ -320,5 +326,9 @@ export const PORTS: readonly PortEntry[] = [
       "`followup-review-task` user task → `apply` service task → done) added by the " +
       "follow-up harvest feature; not yet ported to a @nanobpm/workflow `defineFlow` with " +
       "whole-model parity (its user-task form binding and ioMappings need a faithful port).",
+  },
+  {
+    model: "release-gate",
+    blockedReason: `${MULTI_START_END_BLOCK} (release-gate: 1 start, 2 ends)`,
   },
 ];

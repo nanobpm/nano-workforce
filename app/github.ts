@@ -628,6 +628,36 @@ export function reconcileReviewOpenFindings(
   return [];
 }
 
+/** True iff a head-current review's open-finding summary is FULLY accounted for by known live
+ * threads (issue #1701): no "needs a closer look", at least one count section, every section lists
+ * exactly N items, and every item links only to threads that exist (resolved OR not). Such a summary
+ * adds nothing beyond its threads, so the threads' own routing (routine remediation vs escalation)
+ * decides — the open threads still block. A summary-only / unknown / mismatched finding → false
+ * (fail closed, keeps the #923 safeguard). Pure; unit-tested. */
+export function isSummaryThreadBacked(reviewBody: string | null | undefined, threads: readonly ReviewThread[]): boolean {
+  const findings = parseReviewOpenFindings(reviewBody);
+  if (findings.length === 0 || findings.includes("needs a closer look")) return false;
+  const body = reviewBody ?? "";
+  const knownIds = new Set<string>();
+  for (const t of threads) for (const id of t.commentIds ?? []) knownIds.add(id);
+  const sectionRe =
+    /<summary>(?:<strong>)?\s*(?:(\d+)\s+open\s+issues?|Open\s*\((\d+)\))\s*(?:<\/strong>)?\s*<\/summary>([\s\S]*?)(?:<\/details>|$)/gi;
+  let sections = 0;
+  for (const m of body.matchAll(sectionRe)) {
+    const n = Number(m[1] ?? m[2]);
+    if (!(n > 0)) continue;
+    sections++;
+    if (/<details\b|<summary\b/i.test(m[3])) return false;
+    const items = m[3].split(/\r?\n/).filter((l) => /^\s*[-*]\s+\S/.test(l));
+    if (items.length !== n) return false;
+    for (const l of items) {
+      const ids = discussionLinkIds(l);
+      if (ids.length === 0 || !ids.every((id) => knownIds.has(id))) return false;
+    }
+  }
+  return sections > 0;
+}
+
 /** Thread comment ids linked from ONE summary item — taken ONLY from real markdown link
  * DESTINATIONS (`](…#discussion_r<id>)`), never from literal prose or code spans: a summary-only item
  * that merely MENTIONS `#discussion_r11` must not borrow thread 11's resolution (fail closed). Code

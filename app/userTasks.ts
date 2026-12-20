@@ -26,6 +26,7 @@ import { FRICTION_SUMMARY_ELEMENT } from "./friction.ts";
 import { ISSUE_LABELLING_REVIEW_ELEMENT } from "./issueLabelling.ts";
 import type { PlanReview } from "./plan.ts";
 import { parsePr } from "./prParse.ts";
+import { RELEASE_APPROVAL_ELEMENT } from "./releaseGateIds.ts";
 import type { UserTaskSubjectType } from "./subjectTypes.ts";
 import { TRIAGE_REVIEW_ELEMENT } from "./triage.ts";
 import type { TrialMergeAuditRow } from "./trialMerge.ts";
@@ -295,6 +296,8 @@ export const USER_TASK_KIND_LABELS: Readonly<Record<string, string>> = {
   [ISSUE_LABELLING_REVIEW_ELEMENT]: "Issue label review",
   // One review per merged PR that deferred follow-up issues (issue #1259): Dispatch / Hold / Close each.
   [FOLLOWUP_REVIEW_ELEMENT]: "Follow-up review",
+  // Human release approval over open deferred-from-review follow-ups (issue #1359).
+  [RELEASE_APPROVAL_ELEMENT]: "Release approval",
 };
 
 /** The Tasks-inbox label for an open user-task `elementId`, or `undefined` when the element is not a
@@ -492,7 +495,7 @@ export const READINESS_GATE_ESCALATION_CHOICES =
  *  Runs started on a pre-#1350 `feature` definition stay pinned to it and still re-escalate every
  *  `probeTimeout`, so the quiet window is stated as applying to current runs only. */
 export const READINESS_ESCALATION_CHOICES =
-  `Acknowledge = keep waiting on THIS prerequisite only: its check keeps running and re-escalates only if it is still not ready after ${READINESS_ACK_RECHECK_CAP} or its own configured timeout, whichever is longer (this applies to runs on the current feature definition; runs started on an older definition keep that definition's timing, e.g. re-escalating every probeTimeout or after one day). Other prerequisites keep their own checks and may still escalate, and the run proceeds only once ALL prerequisites are ready. Abandon = end the run.`;
+  `Acknowledge = keep waiting on THIS prerequisite only: its check keeps running and re-escalates only if it is still not ready after ${READINESS_ACK_RECHECK_CAP} or its own configured timeout, whichever is longer (this applies to runs on the current feature definition; runs started on an older definition keep that definition's timing, e.g. re-escalating every probeTimeout or after one day). Other prerequisites keep their own checks and may still escalate, and the run proceeds only once ALL prerequisites are ready. On runs started on the current feature definition, while this task is open the prerequisite is re-checked every 10 minutes: if it goes green, this task closes by itself and the run continues to wait for any other prerequisites (runs on an older definition never re-check, so answer them). Abandon = end the run.`;
 
 export interface PrEscalationRow {
   id: number;

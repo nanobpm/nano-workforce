@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
-import { GithubReadError, retryTransientGithub } from "./githubTransient.ts";
+import { GithubReadError, githubReadRetryOpts, retryTransientGithub, withGithubReadRetry } from "./githubTransient.ts";
 
 const noSleep = () => Promise.resolve();
 
@@ -60,4 +60,65 @@ test("retryTransientGithub: gives up after the attempt budget and rethrows the t
   }
   assertEquals(thrown, e);
   assertEquals(n, 3);
+});
+
+test("retryTransientGithub: inherits the ambient job-lock deadline for nested reads and its own backoff (#1724)", async () => {
+  let t = 0;
+  const now = () => t;
+  let n = 0;
+  let seen: ReturnType<typeof githubReadRetryOpts> = null;
+  const e = new Error("i/o timeout");
+  let thrown: unknown = null;
+  await withGithubReadRetry(
+    async () => {
+      try {
+        await retryTransientGithub(
+          async () => {
+            n++;
+            seen = githubReadRetryOpts();
+            t += 1500;
+            throw e;
+          },
+          { sleep: noSleep, baseDelayMs: 1000 },
+        );
+      } catch (err) {
+        thrown = err;
+      }
+    },
+    { deadline: 2000, now },
+  );
+  assertEquals(thrown, e);
+  // 1500 + 1000 backoff >= 2000 lock deadline: no second attempt.
+  assertEquals(n, 1);
+  // Nested reads keep the lock deadline but do not retry on their own.
+  assertEquals(seen?.deadline, 2000);
+  assertEquals(seen?.attempts, 1);
+});
+
+test("retryTransientGithub: an oversleeping backoff never starts an attempt past the lock deadline (#1724)", async () => {
+  let t = 0;
+  let n = 0;
+  const e = new Error("i/o timeout");
+  let thrown: unknown = null;
+  try {
+    await retryTransientGithub(
+      async () => {
+        n++;
+        throw e;
+      },
+      {
+        deadline: 5000,
+        now: () => t,
+        baseDelayMs: 1000,
+        sleep: async () => {
+          t = 9000;
+        },
+      },
+    );
+  } catch (err) {
+    thrown = err;
+  }
+  assertEquals(thrown, e);
+  // The 1000ms backoff fit the budget, but the stalled sleep overslept to 9000 > 5000.
+  assertEquals(n, 1);
 });

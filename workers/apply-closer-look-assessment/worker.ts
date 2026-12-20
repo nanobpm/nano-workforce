@@ -9,6 +9,7 @@
 import type { AppJobHandler } from "@nanobpm/urban";
 import { MARKER_SCAN_PAGE_CAP } from "../../app/autoAccept.ts";
 import { type AssessorGithub, applyAssessment } from "../../app/closerLookAssessor.ts";
+import { DEFERRED_LABEL, DEFERRED_LABEL_COLOR, DEFERRED_LABEL_DESCRIPTION, defaultDeferredGithub } from "../../app/deferredFollowUp.ts";
 import { frictionGithub } from "../../app/friction.ts";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { listIssueComments } from "../../app/issuePrLink.ts";
@@ -21,7 +22,13 @@ type Out = WorkerOutputs["pr.apply-closer-look-assessment"];
 /** The real GitHub side effects (operator credentials, like the auto-accept follow-up). */
 export function defaultAssessorGithub(token: string): AssessorGithub {
   const gh = frictionGithub(token);
+  const deferred = defaultDeferredGithub(token);
   return {
+    ensureLabel: (repo, label) => deferred.ensureLabel(repo, label),
+    labelFollowUp: async (repo, number) => {
+      await deferred.ensureLabel(repo, { name: DEFERRED_LABEL, color: DEFERRED_LABEL_COLOR, description: DEFERRED_LABEL_DESCRIPTION });
+      await deferred.addLabels(repo, number, [DEFERRED_LABEL]);
+    },
     createIssue: (repo, issue) => gh.createIssue(repo, issue),
     comment: async (repo, number, body) => {
       await gh.comment(repo, number, body);

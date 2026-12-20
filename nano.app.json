@@ -16,6 +16,20 @@
   },
   "instanceTracking": [
     {
+      "table": "feature_prerequisites",
+      "keyField": "process_key",
+      "statusField": "state",
+      "activeStatuses": [
+        "parked"
+      ],
+      "onTerminated": {
+        "set": {
+          "state": "cancelled"
+        }
+      },
+      "pollMs": 5000
+    },
+    {
       "table": "pull_requests",
       "keyField": "process_key",
       "statusField": "status",
@@ -126,9 +140,32 @@
         }
       },
       "pollMs": 5000
+    },
+    {
+      "table": "release_gates",
+      "keyField": "process_key",
+      "statusField": "status",
+      "activeStatuses": [
+        "collecting",
+        "awaiting_approval"
+      ],
+      "onTerminated": {
+        "set": {
+          "status": "abandoned"
+        }
+      },
+      "pollMs": 5000
     }
   ],
   "workers": [
+    {
+      "taskType": "release.deferred-collect",
+      "handler": "workers/release-deferred-collect/worker.ts"
+    },
+    {
+      "taskType": "release.deferred-record",
+      "handler": "workers/release-deferred-record/worker.ts"
+    },
     {
       "taskType": "pr.ensure-base-branch",
       "handler": "workers/ensure-base-branch/worker.ts"
@@ -190,6 +227,14 @@
       "taskType": "pr.mark-merged",
       "handler": "workers/mark-merged/worker.ts",
       "timeoutMs": 300000
+    },
+    {
+      "taskType": "pr.detect-prerequisite",
+      "handler": "workers/detect-prerequisite/worker.ts"
+    },
+    {
+      "taskType": "pr.prerequisite-probe",
+      "handler": "workers/prerequisite-probe/worker.ts"
     },
     {
       "taskType": "pr.landed-probe",
@@ -434,6 +479,10 @@
     {
       "taskType": "pr.apply-closer-look-assessment",
       "handler": "workers/apply-closer-look-assessment/worker.ts"
+    },
+    {
+      "taskType": "pr.deps-check",
+      "handler": "workers/deps-check/worker.ts"
     }
   ],
   "externalTaskTypes": [
