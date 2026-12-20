@@ -37,8 +37,15 @@ export async function runDeliveredIssueSettle(
   // released first, a queued `startFeature` could re-seed the feature and this stale settlement would
   // then raise a human task it no longer owns.
   return serialize(async () => {
+    const action = decideSettle({ complete: v.issueDeliveryComplete, resolution: v.issueOpenResolution, note: v.issueOpenNote });
+    // The ownership check runs OUTSIDE the failure fallback (a database error propagates and retries the
+    // job, never becomes a human task), but inside the lock. Only an AUTOMATED settlement is fenced: an
+    // operator's answer is a human decision on the issue itself. A superseded incarnation does nothing.
+    if (action.kind === "escalate" || (action.kind === "close" && action.by === "classifier")) {
+      if (!(await deps.stillOwns())) return { issueSettled: true };
+    }
     try {
-      return await settleUnderLock(deps, v);
+      return await settleUnderLock(deps, v, action);
     } catch (err) {
       // Transient: throw so the job retries. Permanent (e.g. no permission to close): hand the operator
       // the same decision, with the failure, instead of parking on an incident.
@@ -51,14 +58,8 @@ export async function runDeliveredIssueSettle(
   });
 }
 
-async function settleUnderLock(deps: SettleDeps, v: Parameters<typeof runDeliveredIssueSettle>[1]): Promise<Out> {
+async function settleUnderLock(deps: SettleDeps, v: Parameters<typeof runDeliveredIssueSettle>[1], action: ReturnType<typeof decideSettle>): Promise<Out> {
   const prUrls = splitDeliveredPrs(v.deliveredPrs);
-  const action = decideSettle({ complete: v.issueDeliveryComplete, resolution: v.issueOpenResolution, note: v.issueOpenNote });
-  // Only an AUTOMATED settlement is fenced on ownership: an operator's answer is a human decision on the
-  // issue itself. A superseded incarnation does nothing — its successor run settles the issue.
-  if (action.kind === "escalate" || (action.kind === "close" && action.by === "classifier")) {
-    if (!(await deps.stillOwns())) return { issueSettled: true };
-  }
   switch (action.kind) {
     case "close":
       await closeDeliveredIssue(deps.rest, v.repo, v.issueNumber, prUrls, action.by === "classifier" ? (v.issueDeliveryReason ?? null) : (v.issueOpenNote ?? null), action.by);

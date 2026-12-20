@@ -183,6 +183,8 @@ test("gate targets: the task's OWN scoped probe — legacy issue-state command a
   assert.deepEqual(gateTargetsFromProbeVar({ value: "{}", isTruncated: true }), []);
   assert.deepEqual(gateTargetsFromProbeVar(undefined), []);
   assert.equal(gateTargetHandle({ kind: "issue", target: "https://github.com/o/r/pull/7" }), null, "a PR URL is not an issue target");
+  assert.equal(gateTargetHandle({ kind: "issue", target: "tok:s3cr3t@x/r#5" }), null, "a credential-bearing ref fails closed");
+  assert.deepEqual(gateTargetsFromProbeVar({ value: JSON.stringify({ kind: "issue", target: "tok:s3cr3t@x/r#5" }) }), []);
 });
 
 test("gate targets: a delivery-graph wait's structured probeTarget, not its prompt prose", () => {

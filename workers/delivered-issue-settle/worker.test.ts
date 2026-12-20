@@ -148,3 +148,16 @@ test("#1511 the classifier's friction result reaches the settle worker, which ca
   const worker = await readFile(new URL("./worker.ts", import.meta.url), "utf8");
   assert.match(worker, /await captureFrictionFromJob\(app\.data, job\)/);
 });
+
+test("settle: an ownership-read failure propagates (retry) — never a human task", async () => {
+  const questions: string[] = [];
+  const rest: Rest = async () => ({});
+  const base = { repo: "o/r", issueNumber: 5, deliveredPrs: "https://github.com/o/r/pull/9" };
+  for (const v of [{ issueDeliveryComplete: true }, { issueDeliveryComplete: false }]) {
+    await assert.rejects(
+      runDeliveredIssueSettle({ rest, recordQuestion: async (q) => void questions.push(q), stillOwns: async () => { throw new Error("database is locked"); } }, { ...base, ...v }),
+      /database is locked/,
+    );
+  }
+  assert.deepEqual(questions, []);
+});

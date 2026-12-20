@@ -9330,7 +9330,9 @@ async function reconcileEscalationInboxPass(
   // that are already satisfied.
   const taskScopedTargets = async (userTaskKey: string, name: string, parse: (row: { value: string; isTruncated?: boolean } | undefined) => string[]): Promise<string[]> => {
     try {
-      const rows = await engine.searchVariables({ userTaskKey, name });
+      // Optional enrichment: bound it well below the whole enrichment deadline so a stalled read drops
+      // only the target notes, never the gate's already-derived question and subject.
+      const rows = await withTimeout(engine.searchVariables({ userTaskKey, name }), Math.floor(escalationEnrichmentTimeout.ms / 3), "gate target variables");
       return parse(rows.find((r) => r.name === name));
     } catch (err) {
       console.error(`[poller] gate targets (${userTaskKey}/${name}): ${err}`);

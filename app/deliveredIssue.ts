@@ -175,7 +175,14 @@ export function decideSettle(input: { complete?: unknown; resolution?: unknown; 
 export function issueHandleOfTarget(target: unknown): string | null {
   const t = str(target).trim();
   if (!t) return null;
-  return handleOfIssueStateCommand(t) ?? parseIssue(t)?.planKey ?? null;
+  return safeIssueHandle(handleOfIssueStateCommand(t) ?? parseIssue(t)?.planKey ?? null);
+}
+
+/** The parsers check structure, not owner/repo characters: re-validate the handle against the display
+ *  allowlist so a malformed (e.g. credential-bearing) target never reaches a persisted question. */
+const SAFE_ISSUE_HANDLE = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9._-]{1,100}#\d{1,10}$/;
+export function safeIssueHandle(handle: string | null): string | null {
+  return handle !== null && SAFE_ISSUE_HANDLE.test(handle) ? handle : null;
 }
 
 /** The `owner/repo#N` issue handle a readiness probe waits on to close, or null for any other probe:
@@ -184,7 +191,7 @@ export function gateTargetHandle(probe: unknown): string | null {
   const p = rec(probe);
   if (p?.kind === "issue") return issueHandleOfTarget(p.target);
   if (p?.kind !== "command") return null;
-  return handleOfIssueStateCommand(str(p.target));
+  return safeIssueHandle(handleOfIssueStateCommand(str(p.target)));
 }
 
 /** What the app knows about a gate's target issue. */
