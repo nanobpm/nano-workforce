@@ -2511,3 +2511,12 @@ test("logExcerpt excludes passing runner rows from failure evidence (issue #1433
   assertEquals(got.includes("failsafe"), false);
   assertEquals(got.includes("app/merge.test.ts"), true);
 });
+
+test("logExcerpt drops a TAP Subtest heading whose result is ok, keeps a failing one (issue #1433 review)", () => {
+  const log = ["# Subtest: app/failover.test.ts", "ok 1 - app/failover.test.ts", "# Subtest: app/x.test.ts", "not ok 2 - app/x.test.ts"].join("\n");
+  const out = logExcerpt(log, 25, 0);
+  assert(!out.includes("failover"), out);
+  assertStringIncludes(out, "not ok 2 - app/x.test.ts");
+  // A heading with no result row (truncated log) is not proven passing — kept.
+  assertStringIncludes(logExcerpt("# Subtest: app/failover.test.ts", 25, 0), "failover");
+});

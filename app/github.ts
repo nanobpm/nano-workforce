@@ -5469,14 +5469,35 @@ function isSuccessRow(line: string): boolean {
   return /^ok\s+[\d.]+s\s+\S/.test(l) || /^[\d.]+s\s+\S+$/.test(l) || /^ok\s+\d+\b/.test(l) || /^#\s*(pass|fail\s+0$|todo|skipped|cancelled\s+0$)/i.test(l);
 }
 
+/** A TAP `# Subtest: <name>` heading only names a file; whether it failed is decided by its result
+ * row (`ok N - <name>` / `not ok N - <name>`). Drop a heading whose matching result is `ok`, so a
+ * passing file named e.g. `failover.test.ts` is never failure evidence (issue #1433 review). A
+ * heading with no result row (truncated log) is kept: absence of a pass is not a pass. */
+function dropPassingSubtestHeadings(lines: string[]): string[] {
+  const drop = new Set<number>();
+  lines.forEach((l, i) => {
+    const m = /^(\s*)# Subtest: (.+?)\s*$/.exec(l);
+    if (m === null) return;
+    const [, indent, name] = m;
+    for (let j = i + 1; j < lines.length; j++) {
+      const r = /^(\s*)(not )?ok \d+ - (.+?)\s*(#.*)?$/.exec(lines[j]);
+      if (r === null || r[1] !== indent || r[3] !== name) continue;
+      if (r[2] === undefined) drop.add(i);
+      return;
+    }
+  });
+  return lines.filter((_, i) => !drop.has(i));
+}
+
 /** Pure: the error-bearing tail of a job log (timestamps stripped), at most `max` lines. Each
  * error-bearing line keeps `context` following lines, so a multiline diagnostic (e.g.
  * check-migrations' header line followed by `prefix … is used by …: <files>`) keeps its evidence. */
 export function logExcerpt(log: string, max = 25, context = 3): string {
-  const lines = log
+  const raw = log
     .split(/\r?\n/)
     .map((l) => l.replace(/^\d{4}-\d{2}-\d{2}T[\d:.]+Z\s?/, ""))
-    .filter((l) => l.trim() !== "" && !l.startsWith("##[group]") && !l.startsWith("##[endgroup]") && !isSuccessRow(l));
+    .filter((l) => l.trim() !== "" && !l.startsWith("##[group]") && !l.startsWith("##[endgroup]"));
+  const lines = dropPassingSubtestHeadings(raw).filter((l) => !isSuccessRow(l));
   const keep = new Set<number>();
   lines.forEach((l, i) => {
     if (!/error|fail|duplicate|✖|not ok/i.test(l)) return;
