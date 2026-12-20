@@ -18,12 +18,13 @@ after(async () => {
   await Promise.all(engines.map((e) => e.close()));
 });
 
-async function parked(probeTimeout: string): Promise<{ engine: WasmEngineClient; pik: string }> {
-  const readiness = parseFeatureReadiness({ blockedOn: ["octo/cat#7"], probeTimeout }, {});
+async function parked(probeTimeout: string, input: Record<string, unknown> = {}): Promise<{ engine: WasmEngineClient; pik: string; startedAt: number }> {
+  const readiness = parseFeatureReadiness({ blockedOn: ["octo/cat#7"], probeTimeout, ...input }, {});
   const engine = await createWasmEngineClient();
   engines.push(engine);
   await engine.deployResources([{ name: "feature.bpmn", content: MODEL, contentType: "text/xml" }]);
   await engine.registerWorker("pr.readiness-probe", () => ({ ready: false }));
+  const startedAt = engine.now;
   const created = await engine.createInstance({
     processDefinitionId: "feature",
     awaitCompletion: false,
@@ -37,18 +38,58 @@ async function parked(probeTimeout: string): Promise<{ engine: WasmEngineClient;
       escalationAssignee: null,
     },
   });
-  return { engine, pik: String(created.processInstanceKey) };
+  return { engine, pik: String(created.processInstanceKey), startedAt };
 }
 
-test("#1386: a run parked 1h into a P3D bound reads `times out in 2d 23h`", async () => {
-  const { engine, pik } = await parked("P3D");
+test("#1386: a run parked 1h into a P3D bound reads `times out in 2d 23h` on the engine clock", async () => {
+  const { engine, pik, startedAt } = await parked("P3D");
   const due = await readinessDueAt(engine, pik);
   assert(due !== null, "the probe loop stamps its due time");
-  const dueMs = Date.parse(due);
-  // The loop was entered at dueMs - 3d; one hour later the countdown reads 2d 23h.
-  assertEquals(readinessWaitLabel(["octo/cat#7"], "P3D", due, dueMs - 3 * DAY + HOUR), "waiting on octo/cat#7 · times out in 2d 23h");
+  // Checked against the engine's OWN clock, not derived from the stamp: the stamp must equal the
+  // P3D timer bound from when the loop was entered.
+  assertEquals(Date.parse(due), startedAt + 3 * DAY, "the stamp is the P3D bound from loop entry");
   await engine.advanceTime(HOUR);
   assertEquals(await readinessDueAt(engine, pik), due, "the due time is fixed while the loop runs");
+  assertEquals(readinessWaitLabel(["octo/cat#7"], "P3D", due, engine.now), "waiting on octo/cat#7 · times out in 2d 23h");
+});
+
+test("#1386: mixed bounds — the countdown is to the EARLIEST pending timeout", async () => {
+  const { engine, pik, startedAt } = await parked("P3D", {
+    readiness: [{ kind: "http", target: "https://example.com/health", poll: { timeoutMs: 60_000 } }],
+  });
+  const due = await readinessDueAt(engine, pik);
+  assert(due !== null, "both probe loops stamp a due time");
+  assertEquals(Date.parse(due), startedAt + 60_000, "the 60s http probe escalates first");
+});
+
+test("#1386: an incomplete observation falls back to null (the configured-bound label)", async () => {
+  const loop = (k: string) => ({ elementId: "preflight-probe-loop", elementInstanceKey: k });
+  const stamped = (k: string, value: string) => [{ name: "probeDueAt", scopeKey: k, value }];
+  const fake = (rows: unknown[], vars: (k: string) => unknown) =>
+    ({
+      searchElementInstances: async () => rows,
+      searchVariables: async ({ scopeKey }: { scopeKey: string }) => vars(scopeKey),
+    }) as unknown as Parameters<typeof readinessDueAt>[0];
+  const ok = JSON.stringify("2026-01-01T00:00:00.000Z");
+  assertEquals(await readinessDueAt(fake([loop("1")], (k) => stamped(k, ok)), "9"), "2026-01-01T00:00:00.000Z");
+  // one loop unstamped
+  assertEquals(await readinessDueAt(fake([loop("1"), loop("2")], (k) => (k === "1" ? stamped(k, ok) : [])), "9"), null);
+  // one loop's stamp unparseable
+  assertEquals(await readinessDueAt(fake([loop("1"), loop("2")], (k) => stamped(k, k === "1" ? ok : '"nope"')), "9"), null);
+  // one variable read fails
+  assertEquals(
+    await readinessDueAt(
+      fake([loop("1"), loop("2")], (k) => {
+        if (k === "2") throw new Error("boom");
+        return stamped(k, ok);
+      }),
+      "9",
+    ),
+    null,
+  );
+  // a full (possibly truncated) element page
+  const page = Array.from({ length: 100 }, (_, i) => loop(String(i)));
+  assertEquals(await readinessDueAt(fake(page, (k) => stamped(k, ok)), "9"), null);
 });
 
 test("#1386: after an acknowledge re-park the countdown restarts", async () => {

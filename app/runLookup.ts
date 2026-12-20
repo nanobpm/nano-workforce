@@ -121,7 +121,7 @@ async function readRootVar(engine: Engine | undefined, processKey: string | null
 
 /** The ONE wait-label rule for a feature parked on its readiness gate (issues #1375, #1386): the unmet
  *  targets plus the time left before the bound fires, e.g. `waiting on o/r#1 · times out in 2d 23h`.
- *  `dueAt` is when the latest-firing active probe-loop timer is due (stamped by feature.bpmn's
+ *  `dueAt` is when the earliest-firing active probe-loop timer is due (stamped by feature.bpmn's
  *  `probeDueAt`, re-stamped on every acknowledge re-park, so the countdown restarts). Without a due
  *  time (an instance started before the stamp existed) it falls back to the configured bound. Null
  *  when not parked. */
@@ -143,31 +143,45 @@ export function readinessWaitLabel(
 const FEATURE_PROBE_LOOP_ELEMENT = "preflight-probe-loop";
 const PROBE_DUE_AT_VAR = "probeDueAt";
 
-/** When the readiness wait times out: the LATEST `probeDueAt` over the active probe loops (the wait
- *  escalates only once every unmet probe's bound has fired). Null when unknown (best-effort). */
+/** When the readiness wait next times out: the EARLIEST `probeDueAt` over the active probe loops (each
+ *  preflight child's bound fires and escalates independently, so the next escalation is the earliest
+ *  one). Fails closed to null — and so to the configured-bound fallback label — on any incomplete
+ *  observation: a possibly-truncated element page, a failed variable read, or a missing/unparseable
+ *  stamp (mirrors `unmetPreflightProbes`). Null when unknown (best-effort). */
 export async function readinessDueAt(engine: Engine | undefined, processKey: string | null): Promise<string | null> {
   if (!engine?.searchElementInstances || !processKey) return null;
   try {
     const rows = await engine.searchElementInstances({ processInstanceKey: processKey, elementId: FEATURE_PROBE_LOOP_ELEMENT, state: "ACTIVE" });
+    if (rows.length >= ENGINE_SEARCH_PAGE) return null;
     const scopes = [...new Set(rows.filter((r) => r.elementId === FEATURE_PROBE_LOOP_ELEMENT).map((r) => String(r.elementInstanceKey)))];
-    let latest: { at: number; iso: string } | null = null;
+    let earliest: { at: number; iso: string } | null = null;
     for (const scopeKey of scopes) {
-      const vars = await engine.searchVariables({ processInstanceKey: processKey, scopeKey, name: PROBE_DUE_AT_VAR }).catch(() => []);
+      const vars = await engine.searchVariables({ processInstanceKey: processKey, scopeKey, name: PROBE_DUE_AT_VAR }).catch(() => null);
+      if (vars === null) return null;
       const row = vars.find((v) => v.name === PROBE_DUE_AT_VAR && String(v.scopeKey) === scopeKey);
-      if (!row) continue;
-      let iso: unknown = row.value;
-      try {
-        iso = JSON.parse(row.value);
-      } catch {
-        // a raw (unquoted) string value
-      }
-      const at = typeof iso === "string" ? Date.parse(iso) : Number.NaN;
-      if (typeof iso === "string" && Number.isFinite(at) && (!latest || at > latest.at)) latest = { at, iso };
+      if (!row) return null;
+      const iso = parseDueAt(row.value);
+      if (iso === null) return null;
+      const at = Date.parse(iso);
+      if (!earliest || at < earliest.at) earliest = { at, iso };
     }
-    return latest?.iso ?? null;
+    return earliest?.iso ?? null;
   } catch {
     return null;
   }
+}
+
+/** A stamped `probeDueAt` value (JSON-quoted or raw) as a parseable ISO string, else null. */
+export function parseDueAt(value: unknown): string | null {
+  let iso: unknown = value;
+  if (typeof value === "string") {
+    try {
+      iso = JSON.parse(value);
+    } catch {
+      // a raw (unquoted) string value
+    }
+  }
+  return typeof iso === "string" && Number.isFinite(Date.parse(iso)) ? iso : null;
 }
 
 /** The time-out bound for the wait label: the longest of the UNMET probes' own stamped
