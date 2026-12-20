@@ -28,6 +28,7 @@ import { bootPreMigrated } from "#test-boot";
 import { admitGithubState, installAdmitGithub } from "./support/github-admit.ts";
 import { deterministicProbeSeam } from "./support/probe-exec.ts";
 import { __setProbeExecForTest } from "../workers/readiness-probe/worker.ts";
+import { pollUserTasks } from "../app/service.ts";
 
 const APP_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -382,6 +383,70 @@ describe("single-issue feature intake readiness gate (feature.bpmn, issue #295)"
       assert.deepEqual(rootRes, [], "an acknowledgement must not leak to the process root where a sibling probe's timer reads it");
       const stillOpen = (await open()).filter((t) => t.userTaskKey !== first[0].userTaskKey);
       assert.equal(stillOpen.length, 1, "the sibling's escalation stays open");
+    } finally {
+      await app.stop();
+      __setProbeExecForTest(previousExec);
+      rmSync(dbDir, { recursive: true, force: true });
+    }
+  });
+
+  test("SIBLING LABELS (issue #1510): each open readiness escalation's inbox question names only its own probe", async () => {
+    // Two probes time out on ONE feature run, so two `readiness-escalation-pf` tasks are open on the
+    // same process instance. The poller projects each onto `user_tasks`; each question must name its
+    // own blocker and never the sibling's (per-task escalatedProbe scope, issue #1365) — against the
+    // real engine, not the unit-test doubles in app/pollUserTasks.test.ts.
+    const previousExec = __setProbeExecForTest({
+      run: () => Promise.resolve({ code: 1, stdout: "", stderr: "" }),
+      httpGet: () => Promise.reject(new Error("feature-preflight SIBLING LABELS e2e: unexpected HTTP probe")),
+    });
+    const { app, dbDir } = await boot();
+    try {
+      const { processInstanceKey } = await app.engine.createInstance({
+        processDefinitionId: "feature",
+        variables: featureVars({
+          featureKey: "owner/repo#15",
+          issue: "owner/repo#15",
+          readinessProbes: [
+            { kind: "command", target: "upstream-alpha", onTimeout: "escalate" },
+            { kind: "command", target: "upstream-bravo", onTimeout: "escalate" },
+          ],
+          probeTimeout: "PT1M",
+          probePollEvery: "PT15S",
+          gateKey: "feature-readiness:owner/repo#15",
+        }),
+      });
+      // The registered run's row, as `startFeature` writes it — the feature scan `pollUserTasks` walks.
+      const now = new Date().toISOString();
+      await app.db
+        .table<{ feature_key: string }>("feature_runs", "feature_key")
+        .insert({ feature_key: "owner/repo#15", repo: "owner/repo", issue_number: 15, issue_url: "https://github.com/owner/repo/issues/15", base_branch: "main", status: "running", process_key: String(processInstanceKey), created_at: now, updated_at: now } as never);
+      await app.settle();
+      for (let i = 0; i < 20; i++) await app.advanceTime(16_000);
+      await app.settle();
+      const open = (await app.engine.searchUserTasks({ processInstanceKey })).filter((t) => t.elementId === "readiness-escalation-pf");
+      assert.equal(open.length, 2, "both stalled probes escalate");
+
+      await pollUserTasks(app.db, app.engine);
+      const rows = await app.db
+        .table<{ user_task_key: string; element_id: string; question: string | null }>("user_tasks", "user_task_key")
+        .find({});
+      const projected = rows.filter((r) => r.element_id === "readiness-escalation-pf");
+      assert.deepEqual(
+        projected.map((r) => r.user_task_key).sort(),
+        open.map((t) => String(t.userTaskKey)).sort(),
+        "the poller projects both open escalations onto the inbox",
+      );
+      const named = projected.map((r) => {
+        const q = r.question ?? "";
+        // Command targets are redacted from the operator question, so each probe is named by its
+        // 1-based position in `readinessProbes`.
+        const first = q.includes("(probe #1)");
+        const second = q.includes("(probe #2)");
+        assert.ok(first !== second, `each question names exactly one probe (question: ${q})`);
+        assert.ok(!q.includes("configured prerequisites"), `the per-task probe resolves, no neutral fallback (question: ${q})`);
+        return first ? "probe #1" : "probe #2";
+      });
+      assert.deepEqual(named.sort(), ["probe #1", "probe #2"], "each sibling question names its OWN probe, never the other's");
     } finally {
       await app.stop();
       __setProbeExecForTest(previousExec);
