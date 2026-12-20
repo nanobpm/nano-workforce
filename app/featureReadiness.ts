@@ -90,20 +90,6 @@ export function parseProbeTimeoutOverride(raw: unknown): string | undefined {
   return trimmed;
 }
 
-/** Rewrite an ISO-8601 duration carrying calendar/week components (`Y`/`M`/`W` before `T`) into an
- * equivalent days-time form (`P1W` → `P7D`), using {@link isoDurationToMs}'s fixed lengths. The engine
- * accepts weeks in a timer string but FEEL `duration()` does not, and a years-months duration cannot be
- * compared with a days-time one — and feature.bpmn's preflight timers evaluate `duration(probeTimeout)`.
- * A value already in days-time form is returned unchanged (so `P3D` stays `P3D`). */
-export function toDayTimeDuration(iso: string): string {
-  const datePart = iso.split("T")[0] ?? "";
-  if (!/[YMW]/.test(datePart)) return iso;
-  const ms = isoDurationToMs(iso, DEFAULT_READINESS_TIMEOUT);
-  const days = Math.floor(ms / 86_400_000);
-  const secs = Math.round((ms % 86_400_000) / 1000);
-  return `P${days > 0 ? `${days}D` : ""}${secs > 0 || days === 0 ? `T${secs}S` : ""}`;
-}
-
 /** The default bound for one intake probe when neither the probe nor the request sets one (issue #1375). */
 export function featureProbeDefaultTimeout(
   probe: ReadinessProbe,
@@ -238,10 +224,10 @@ export function parseFeatureReadiness(
   // `be_pf_probe_timeout`). The run-level `probeTimeout` is the LONGEST effective bound — the aggregate
   // reported in effective settings and the timer's fallback for an unstamped probe. Kept as the authored
   // ISO string (e.g. `P3D`), not the ms stamp.
-  const probeTimeout = toDayTimeDuration(
-    bounds.reduce((a, b) =>
-      isoDurationToMs(b, DEFAULT_READINESS_TIMEOUT) > isoDurationToMs(a, DEFAULT_READINESS_TIMEOUT) ? b : a,
-    ),
+  // Every emitted probe is stamped, so the timers never read this aggregate; feature.bpmn's fallback
+  // (direct starts with unstamped probes) normalises week/calendar forms itself — one policy, there.
+  const probeTimeout = bounds.reduce((a, b) =>
+    isoDurationToMs(b, DEFAULT_READINESS_TIMEOUT) > isoDurationToMs(a, DEFAULT_READINESS_TIMEOUT) ? b : a,
   );
   const probePollEvery = probes
     .map((p) => readinessPollEvery(p, env))

@@ -300,13 +300,9 @@ test("parseProbeTimeoutOverride: blank/absent ⇒ undefined; valid ⇒ normalise
   }
 });
 
-test("toDayTimeDuration: week/calendar probeTimeout normalises to a FEEL days-time duration (PR #1663)", async () => {
-  const { toDayTimeDuration, parseFeatureReadiness } = await import("./featureReadiness.ts");
-  assertEquals(toDayTimeDuration("P1W"), "P7D");
-  assertEquals(toDayTimeDuration("P1WT12H"), "P7DT43200S");
-  assertEquals(toDayTimeDuration("P1M"), "P30D");
-  assertEquals(toDayTimeDuration("P3D"), "P3D");
-  assertEquals(toDayTimeDuration("PT30M"), "PT30M");
+test("parseFeatureReadiness keeps the AUTHORED aggregate probeTimeout (P1W stays P1W; PR #1663)", async () => {
+  const { parseFeatureReadiness } = await import("./featureReadiness.ts");
   const r = parseFeatureReadiness({ blockedOn: ["acme/up#1"], consumerPackage: "@acme/x", probeTimeout: "P1W" }, {});
-  assertEquals(r.probeTimeout, "P7D");
+  assertEquals(r.probeTimeout, "P1W");
+  assertEquals(r.probes[0]?.poll?.timeoutMs, 7 * 86_400_000);
 });
