@@ -65,7 +65,7 @@ test("cohort is a stable function of the delivery run key (retries and relaunche
 
 test("treatment gets the bounded template with measured cost and sample counts, retaining required checks", () => {
   const d = decideActivationGuidance({ runKey: TREAT, repo: "o/r", profile: () => profile() });
-  assertEquals(d.exposed, true);
+  assertEquals(d.seeded, true);
   assertEquals(d.reason, null);
   assertEquals(d.version, ACTIVATION_GUIDANCE_VERSION);
   assert(d.text.includes("workspace scope median 10.0 CPU s/command (n=30) vs targeted scope 2.00 CPU s (n=21)"), d.text);
@@ -84,19 +84,19 @@ test("control never reads the profile and is unchanged", () => {
       return profile();
     },
   });
-  assertEquals({ ...d, reads }, { cohort: "control", version: ACTIVATION_GUIDANCE_VERSION, exposed: false, reason: "control", text: "", reads: 0 });
+  assertEquals({ ...d, reads }, { cohort: "control", version: ACTIVATION_GUIDANCE_VERSION, seeded: false, reason: "control", text: "", reads: 0 });
 });
 
 test("fails open with a recorded reason when stale, suppressed, unavailable, repo-less or empty", () => {
   const r = (p: () => ComputeGuidance, repo: string | null = "o/r") => decideActivationGuidance({ runKey: TREAT, repo, profile: p });
   for (const s of ["stale", "collection-incomplete", "sparse"] as const) {
     const d = r(() => profile({ suppressed: s }));
-    assertEquals([d.exposed, d.reason, d.text], [false, s, ""]);
+    assertEquals([d.seeded, d.reason, d.text], [false, s, ""]);
   }
   const boom = r(() => {
     throw new Error("db gone");
   });
-  assertEquals([boom.exposed, boom.reason, boom.text], [false, "unavailable", ""]);
+  assertEquals([boom.seeded, boom.reason, boom.text], [false, "unavailable", ""]);
   assertEquals(r(() => profile(), null).reason, "no-repository");
   assertEquals(r(() => profile({ comparisons: [] })).reason, "no-comparisons");
 });
@@ -147,9 +147,38 @@ test("exposures are recorded per node and upserted on relaunch", () => {
   assert(src, "enabled");
   const e = src("impl", "o/r");
   // Empty projection: collection never ran → fail open with that reason.
-  assertEquals([e.cohort, e.exposed, e.reason], ["treatment", false, "collection-never-ran"]);
+  assertEquals([e.cohort, e.seeded, e.reason], ["treatment", false, "collection-never-ran"]);
   recordGuidanceExposures(db, TREAT, [e], 1);
   recordGuidanceExposures(db, TREAT, [{ ...e, reason: "stale" }], 2);
-  const rows = db.all<{ cohort: string; exposed: number; reason: string; guidance_version: string }>("SELECT cohort, exposed, reason, guidance_version FROM compute_guidance_exposures");
-  assertEquals(rows.map((r) => ({ ...r })), [{ cohort: "treatment", exposed: 0, reason: "stale", guidance_version: ACTIVATION_GUIDANCE_VERSION }]);
+  const rows = db.all<{ cohort: string; seeded: number; reason: string; guidance_version: string }>("SELECT cohort, seeded, reason, guidance_version FROM compute_guidance_exposures");
+  assertEquals(rows.map((r) => ({ ...r })), [{ cohort: "treatment", seeded: 0, reason: "stale", guidance_version: ACTIVATION_GUIDANCE_VERSION }]);
+});
+
+test("a failed profile read is cached: later nodes of the same repository reuse `unavailable` without re-querying", () => {
+  let reads = 0;
+  const failing = {
+    exec: () => {},
+    run: () => {
+      reads++;
+      throw new Error("projection unavailable");
+    },
+    all: () => {
+      reads++;
+      throw new Error("projection unavailable");
+    },
+    get: () => {
+      reads++;
+      throw new Error("projection unavailable");
+    },
+  };
+  const db = failing as unknown as SqliteDb;
+  const src = activationGuidanceSource(db, TREAT, 0, { NANO_COMPUTE_GUIDANCE: "on" });
+  assert(src, "enabled");
+  const a = src("a", "o/r");
+  const after = reads;
+  assert(after > 0, "first node read the projection");
+  const b = src("b", "O/R");
+  const c = src("c", "o/r");
+  assertEquals([a.reason, b.reason, c.reason], ["unavailable", "unavailable", "unavailable"]);
+  assertEquals(reads, after);
 });

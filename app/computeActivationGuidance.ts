@@ -46,9 +46,9 @@ export type GuidanceReason =
 export interface ActivationGuidanceDecision {
   cohort: GuidanceCohort;
   version: string;
-  exposed: boolean;
+  seeded: boolean;
   reason: GuidanceReason | null;
-  /** The text to append ("" unless exposed). */
+  /** The text to append ("" unless seeded). */
   text: string;
 }
 
@@ -107,7 +107,7 @@ export function renderActivationGuidance(profile: ComputeGuidance): string | nul
  * control arm never reads the projection, and any read failure fails open as `unavailable`. */
 export function decideActivationGuidance(input: { runKey: string; repo: string | null; profile: (repo: string) => ComputeGuidance }): ActivationGuidanceDecision {
   const cohort = guidanceCohort(input.runKey);
-  const none = (reason: GuidanceReason): ActivationGuidanceDecision => ({ cohort, version: ACTIVATION_GUIDANCE_VERSION, exposed: false, reason, text: "" });
+  const none = (reason: GuidanceReason): ActivationGuidanceDecision => ({ cohort, version: ACTIVATION_GUIDANCE_VERSION, seeded: false, reason, text: "" });
   if (cohort === "control") return none("control");
   if (!input.repo) return none("no-repository");
   let profile: ComputeGuidance;
@@ -120,7 +120,7 @@ export function decideActivationGuidance(input: { runKey: string; repo: string |
   const text = renderActivationGuidance(profile);
   if (text === null) return none("no-comparisons");
   if (text.length > MAX_GUIDANCE_CHARS) return none("over-bound");
-  return { cohort, version: ACTIVATION_GUIDANCE_VERSION, exposed: true, reason: null, text };
+  return { cohort, version: ACTIVATION_GUIDANCE_VERSION, seeded: true, reason: null, text };
 }
 
 export interface GuidanceExposure extends ActivationGuidanceDecision {
@@ -134,11 +134,11 @@ export function recordGuidanceExposures(db: SqliteDb, runKey: string, exposures:
   const at = new Date(nowMs).toISOString();
   for (const e of exposures) {
     db.run(
-      `INSERT INTO compute_guidance_exposures (run_key, node_id, repo, cohort, guidance_version, exposed, reason, recorded_at)
+      `INSERT INTO compute_guidance_exposures (run_key, node_id, repo, cohort, guidance_version, seeded, reason, recorded_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (run_key, node_id) DO UPDATE SET repo = excluded.repo, cohort = excluded.cohort,
-         guidance_version = excluded.guidance_version, exposed = excluded.exposed, reason = excluded.reason, recorded_at = excluded.recorded_at`,
-      [runKey, e.nodeId, e.repo, e.cohort, e.version, e.exposed ? 1 : 0, e.reason, at],
+         guidance_version = excluded.guidance_version, seeded = excluded.seeded, reason = excluded.reason, recorded_at = excluded.recorded_at`,
+      [runKey, e.nodeId, e.repo, e.cohort, e.version, e.seeded ? 1 : 0, e.reason, at],
     );
   }
 }
@@ -147,14 +147,22 @@ export function recordGuidanceExposures(db: SqliteDb, runKey: string, exposures:
  * recorded). Profiles are read at most once per repository per delivery. */
 export function activationGuidanceSource(db: SqliteDb, runKey: string, nowMs: number, env: Record<string, string | undefined> = process.env): ((nodeId: string, repo: string | null) => GuidanceExposure) | null {
   if (!activationGuidanceEnabled(env)) return null;
-  const cache = new Map<string, ComputeGuidance>();
-  const profile = (repo: string) => {
+  // Cache failures too: a projection that throws once is not re-queried for every later node of the
+  // same repository, so the once-per-repository bound holds when the profile is unavailable.
+  const cache = new Map<string, { ok: true; value: ComputeGuidance } | { ok: false; error: unknown }>();
+  const profile = (repo: string): ComputeGuidance => {
     const key = repo.toLowerCase();
-    const hit = cache.get(key);
-    if (hit) return hit;
-    const p = computeGuidance(db, { repo, nowMs });
-    cache.set(key, p);
-    return p;
+    let hit = cache.get(key);
+    if (!hit) {
+      try {
+        hit = { ok: true, value: computeGuidance(db, { repo, nowMs }) };
+      } catch (error) {
+        hit = { ok: false, error };
+      }
+      cache.set(key, hit);
+    }
+    if (!hit.ok) throw hit.error;
+    return hit.value;
   };
   return (nodeId, repo) => ({ nodeId, repo, ...decideActivationGuidance({ runKey, repo, profile }) });
 }

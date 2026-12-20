@@ -198,5 +198,7 @@ enable it (`app/computeActivationGuidance.ts`).
   per repository at dispatch from the local projection. There is no network call and no per-command
   work.
 - **Exposure log.** While enabled, `compute_guidance_exposures` gets one row per agent node:
-  `cohort`, `guidance_version`, `exposed`, and a `reason` when guidance was not shown (`control`,
-  `stale`, `unavailable`, `sparse`, …).
+  `cohort`, `guidance_version`, `seeded` (guidance was written into the node's prompt), and a `reason` when it was not (`control`,
+  `stale`, `unavailable`, `sparse`, …). Seeded is the dispatch-time decision, not exposure: a node
+  that never activates (an unselected branch, a cancel while queued) never sees its prompt, so count
+  exposure as seeded nodes whose job activated.
