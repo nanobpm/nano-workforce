@@ -173,6 +173,8 @@ async function bootFeature(
   });
   for (const t of ["pr.slice-branch", "pr.capture-friction", "pr.ensure-base-branch", "pr.record-feature-implementing"]) await engine.registerWorker(t, () => ({}));
   await engine.registerWorker("pr.delivery-precheck", () => ({ deliveryVerdict: "none" }));
+  await engine.registerWorker("pr.issue-claim", () => ({ claimOutcome: "unknown", claimHolders: "", issueClaimedByUs: false, claimTakeover: false }));
+  await engine.registerWorker("pr.issue-claim-release", () => ({ issueClaimedByUs: false }));
   const recorded: Record<string, unknown>[] = [];
   await engine.registerWorker("pr.record-feature", (job) => (recorded.push(vars(job)), { featureStatus: vars(job).status === "opened" ? "opened" : "blocked", prKey: null }));
   await engine.registerWorker("pr.detect-prerequisite", (job) => ({ prerequisitePr: vars(job).blockedOnPr ?? null }));

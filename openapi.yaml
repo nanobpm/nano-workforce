@@ -913,6 +913,20 @@ components:
         answer:
           type: string
           description: "Notes for the operator"
+    EscalationAnswerIssueClaimEscalation:
+      title: issue-claim-escalation
+      type: object
+      additionalProperties: true
+      description: "Answer variables for an escalation whose form is `issue-claim-escalation` (see Escalation.formKey / expectedFields). Human-only: agents and the escalation steward cannot answer it."
+      required: [resolution]
+      properties:
+        resolution:
+          type: string
+          enum: [takeover, wait, cancel]
+          description: "Resolution"
+        answer:
+          type: string
+          description: "Notes for the operator"
     EscalationAnswerIssueLabellingReview:
       title: issue-labelling-review
       type: object
@@ -4639,6 +4653,7 @@ components:
             - $ref: "#/components/schemas/EscalationAnswerFeatureEscalation"
             - $ref: "#/components/schemas/EscalationAnswerFollowupReview"
             - $ref: "#/components/schemas/EscalationAnswerFrictionSummary"
+            - $ref: "#/components/schemas/EscalationAnswerIssueClaimEscalation"
             - $ref: "#/components/schemas/EscalationAnswerIssueLabellingReview"
             - $ref: "#/components/schemas/EscalationAnswerLockDrainEscalation"
             - $ref: "#/components/schemas/EscalationAnswerMergeApproval"
@@ -11120,6 +11135,19 @@ paths:
                     - title: friction-summary
                       type: object
                       properties: {}
+                    - title: issue-claim-escalation
+                      type: object
+                      required:
+                        - resolution
+                      properties:
+                        resolution:
+                          type: string
+                          enum:
+                            - takeover
+                            - wait
+                            - cancel
+                        answer:
+                          type: string
                     - title: issue-labelling-review
                       type: object
                       required:
