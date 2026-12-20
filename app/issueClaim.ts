@@ -232,8 +232,9 @@ async function claimIssueUnlocked(
     const removed = await io.removeAssignee(repo, issueNumber, self);
     await ref.ledger.mark(ref.runKey, repo, issueNumber, removed ? "released" : "release_pending");
     if (!removed) return { outcome: "held", holders: others, claimedByUs: true };
-    if (others.length > 0) return { outcome: "held", holders: others, claimedByUs: false };
-    // The contention is gone and our withdrawal landed: evaluate afresh.
+    // An authorised take-over continues into a fresh acquisition (PR #1669 review); otherwise yield.
+    if (others.length > 0 && opts.takeover !== true) return { outcome: "held", holders: others, claimedByUs: false };
+    // The contention is gone (or a take-over was authorised) and our withdrawal landed: evaluate afresh.
     return await claimIssueUnlocked(io, repo, issueNumber, { ...opts, claimedByUs: false });
   }
   if (decision === "ours") {
@@ -247,7 +248,10 @@ async function claimIssueUnlocked(
   if (!(await io.addAssignee(repo, issueNumber, self))) return { outcome: "unknown", holders: [], claimedByUs: prior || !!ref };
   const before = new Set(assignees.map((a) => a.toLowerCase()));
   const after = await io.assignees(repo, issueNumber);
-  const contenders = (after ?? []).filter((a) => a.toLowerCase() !== me && !before.has(a.toLowerCase()));
+  // An unreadable verification must never certify the claim (PR #1669 review): leave the ledger
+  // `claiming` so a replay re-verifies, and report `unknown`.
+  if (after === null) return { outcome: "unknown", holders: [], claimedByUs: true };
+  const contenders = after.filter((a) => a.toLowerCase() !== me && !before.has(a.toLowerCase()));
   if (contenders.length > 0) {
     const removed = await io.removeAssignee(repo, issueNumber, self);
     if (ref) await ref.ledger.mark(ref.runKey, repo, issueNumber, removed ? "released" : "release_pending");

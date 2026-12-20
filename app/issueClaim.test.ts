@@ -279,3 +279,22 @@ test("reconcileIssueClaims: a stale snapshot never releases a replacement run's 
   assert.equal(ledger.rows.get("f1|o/r|1"), "held");
   assert.equal(ledger.rows.get("f2|o/r|2"), "held");
 });
+
+test("claimIssue: an unreadable post-write verification stays `claiming` and reports unknown (PR #1669 review)", async () => {
+  const ledger = memLedger();
+  const io = fakeIo([]);
+  let reads = 0;
+  io.assignees = async () => (reads++ === 0 ? [...io.list] : null);
+  assert.deepEqual(await claimIssue(io, "o/r", 1, { ref: { ledger, runKey: "f1" } }), { outcome: "unknown", holders: [], claimedByUs: true });
+  assert.equal(ledger.rows.get("f1|o/r|1"), "claiming");
+});
+
+test("claimIssue: an authorised take-over after a failed withdrawal proceeds to a fresh acquisition (PR #1669 review)", async () => {
+  const ledger = memLedger();
+  await ledger.mark("f1", "o/r", 1, "release_pending");
+  const io = fakeIo(["nwf", "other"]);
+  const res = await claimIssue(io, "o/r", 1, { takeover: true, ref: { ledger, runKey: "f1" } });
+  assert.equal(res.outcome, "claimed");
+  assert.deepEqual(io.calls, ["remove:nwf", "add:nwf"]);
+  assert.equal(ledger.rows.get("f1|o/r|1"), "held");
+});
