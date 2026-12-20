@@ -1072,6 +1072,9 @@ export function makeHandler(deps: {
               },
               ...deps.enqueueRetry,
             });
+            // PR #1744 review: sample the in-flight flag BEFORE any further await — a later ledger write
+            // lets the draft read's own deadline fire and clear it, misreporting the abort as a retry.
+            const draftReadWasInFlight = draftReadInFlight;
             const posted = postOutcome.ok ? { id: postOutcome.id, at: postOutcome.postedAt } : null;
             const ok = posted !== null;
             if (!postOutcome.ok) {
@@ -1114,7 +1117,7 @@ export function makeHandler(deps: {
                   detail: `not retried: ${postOutcome.reason} ${reviewHeadToken(verifiedHead ?? "")}`,
                 })
                 .catch(() => undefined);
-              const abortReason = draftReadInFlight
+              const abortReason = draftReadWasInFlight
                 ? `${READ_FAILURE_PREFIX} draft state could not be re-read before retrying the enqueue command (${postOutcome.reason}) — this is a GitHub read failure, not an operator hold`
                 : postOutcome.reason;
               if (abortReason.startsWith(READ_FAILURE_PREFIX)) {
