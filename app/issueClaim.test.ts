@@ -569,6 +569,22 @@ test("claimIssue: a reseed landing during the reads or the write never leaves th
   assert.equal(ledger2.rows.get("f1|o/r|1"), "released");
 });
 
+test("claimIssue: a reseed landing during the post-write verification read withdraws instead of committing held (PR #1669 review)", async () => {
+  let run = { launch: "L1", instance: "old" as string | null };
+  const ledger = Object.assign(memLedger(), { currentRun: async () => run });
+  const io = fakeIo([]);
+  const read = io.assignees.bind(io);
+  let reads = 0;
+  io.assignees = async (repo, n) => {
+    if (reads++ === 1) run = { launch: "L2", instance: null }; // the confirming read straddles the reseed
+    return await read(repo, n);
+  };
+  const r = await claimIssue(io, "o/r", 1, { ref: { ledger, runKey: "f1", instance: "old", launch: "L1" } });
+  assert.deepEqual(r, { outcome: "unknown", holders: [], claimedByUs: false });
+  assert.deepEqual(io.list, []);
+  assert.equal(ledger.rows.get("f1|o/r|1"), "released");
+});
+
 test("decideClaim/shouldRelease: an App bot login matches its REST `[bot]` assignee form (PR #1669 review)", async () => {
   assert.equal(decideClaim(["nwf-app[bot]"], "nwf-app"), "ours");
   assert.equal(shouldRelease(["NWF-App[bot]"], "nwf-app", true), true);

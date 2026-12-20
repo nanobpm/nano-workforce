@@ -326,14 +326,8 @@ async function claimIssueUnlocked(
   const posted = await io.addAssignee(repo, issueNumber, self);
   // A reseed that landed DURING the write: withdraw what we just added rather than hold it for a
   // cancelled launch while the replacement waits on it.
-  if (ref && (await isStaleAcquirer(ref))) {
-    const removed = await io.removeAssignee(repo, issueNumber, self);
-    // Settle the row only while it is still OURS (the replacement may have re-owned it since).
-    if ((await ref.ledger.instance(ref.runKey, repo, issueNumber)) === (ref.instance ?? null)) {
-      await ref.ledger.mark(ref.runKey, repo, issueNumber, removed ? "released" : "release_pending");
-    }
-    return { outcome: "unknown", holders: [], claimedByUs: !removed };
-  }
+  const stale = await withdrawIfStale(io, repo, issueNumber, self, ref);
+  if (stale) return stale;
   const before = new Set(assignees.map((a) => a.toLowerCase()));
   const after = await io.assignees(repo, issueNumber);
   // An unreadable verification must never certify the claim (PR #1669 review): leave the ledger
@@ -350,8 +344,31 @@ async function claimIssueUnlocked(
     if (ref) await ref.ledger.mark(ref.runKey, repo, issueNumber, removed ? "released" : "release_pending");
     return { outcome: "held", holders: contenders, claimedByUs: !removed };
   }
+  // Revalidate after the verification read (PR #1669 review): a reseed landing while it awaited GitHub
+  // must not let this stale job commit `held` for a cancelled launch. Re-fenced immediately before the
+  // commit so no await separates the check from the ownership write.
+  const staleAfterVerify = await withdrawIfStale(io, repo, issueNumber, self, ref);
+  if (staleAfterVerify) return staleAfterVerify;
   if (ref) await ref.ledger.mark(ref.runKey, repo, issueNumber, "held", ref.instance);
   return { outcome: "claimed", holders: [], claimedByUs: true };
+}
+
+/** A reseeded (stale) acquirer withdraws the assignment it may have added and never commits ownership.
+ *  Returns the stale result, or `null` when the job still owns the current launch. */
+async function withdrawIfStale(
+  io: ClaimIo,
+  repo: string,
+  issueNumber: number,
+  self: string,
+  ref: ClaimRef | undefined,
+): Promise<ClaimResult | null> {
+  if (!ref || !(await isStaleAcquirer(ref))) return null;
+  const removed = await io.removeAssignee(repo, issueNumber, self);
+  // Settle the row only while it is still OURS (the replacement may have re-owned it since).
+  if ((await ref.ledger.instance(ref.runKey, repo, issueNumber)) === (ref.instance ?? null)) {
+    await ref.ledger.mark(ref.runKey, repo, issueNumber, removed ? "released" : "release_pending");
+  }
+  return { outcome: "unknown", holders: [], claimedByUs: !removed };
 }
 
 /** Remove OUR assignment from `repo#issueNumber` iff we added it and still hold it. Returns whether the
