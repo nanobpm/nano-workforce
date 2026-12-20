@@ -3,6 +3,7 @@
 import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import { decideSplitParent, type IssueClosure, isSplitRunCurrent, listMergedSplitRuns, pollSplitParents, SPLIT_PARENT_RECHECK_MS, type SplitParentRun } from "./splitParents.ts";
+import { defaultPrMergedAt } from "./followUpGithub.ts";
 
 const run = (followUps: string[]): SplitParentRun => ({ feature_key: "o/r#969", repo: "o/r", issue_number: 969, pr_key: "o/r#1442", followUps });
 const open: IssueClosure = { state: "open" };
@@ -255,4 +256,69 @@ test("pollSplitParents waits while an unharvested prior PR is merged, proceeds w
     assertEquals(r.closed.length > 0, expectClosed);
     assertEquals(closed > 0, expectClosed);
   }
+});
+
+test("#1765 review: defaultPrMergedAt returns null only for a confirmed unmerged PR, throws when unreadable", async () => {
+  const at = (res: unknown, fail = false) =>
+    defaultPrMergedAt("t", async () => {
+      if (fail) throw new Error("boom");
+      return res;
+    });
+  assertEquals(await at({ merged: false })("o/r#1"), null);
+  assertEquals(await at({ merged: true, merged_at: "2026-01-01T00:00:00Z" })("o/r#1"), Date.parse("2026-01-01T00:00:00Z"));
+  for (const [fn, key] of [
+    [at(null, true), "o/r#1"],
+    [at({}), "o/r#1"],
+    [at({ merged: true, merged_at: "nope" }), "o/r#1"],
+    [at({ merged: false }), "not-a-key"],
+  ] as const) {
+    let threw = false;
+    await fn(key).catch(() => {
+      threw = true;
+    });
+    assert(threw, `expected throw for ${key}`);
+  }
+});
+
+test("#1765 review: an unreadable prior PR blocks settlement (never read as unmerged)", async () => {
+  let closed = 0;
+  await pollSplitParents({
+    listRuns: async () => [{ feature_key: "o/r#1", repo: "o/r", issue_number: 1, pr_key: "o/r#20", followUps: ["o/r#11"], pendingPriorPrs: ["o/r#10"] }],
+    issueClosure: async (_repo, n) => (n === 1 ? { state: "open" } : { state: "closed", reason: "completed" }),
+    reopenedAt: async () => 0,
+    prMergedAt: async (k) => {
+      if (k === "o/r#10") throw new Error("unreadable");
+      return 5;
+    },
+    stillCurrent: () => true,
+    closeIssue: async () => {
+      closed++;
+    },
+    commentIssue: async () => {},
+    engine: { createInstance: async () => ({ processInstanceKey: "1" }) } as never,
+    store: { has: async () => false, record: async () => {} },
+    slaTimeout: "PT24H",
+    checked: new Map(),
+  });
+  assertEquals(closed, 0);
+});
+
+test("#1765 review: case-variant incarnations of one issue never settle (list + stillCurrent)", async () => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const raw = new DatabaseSync(":memory:");
+  raw.exec(
+    "CREATE TABLE feature_runs (feature_key TEXT, repo TEXT, issue_number INTEGER, pr_key TEXT, status TEXT);" +
+      "CREATE TABLE followup_harvests (pr_key TEXT, skipped INTEGER);" +
+      "CREATE TABLE followups (pr_key TEXT, issue_ref TEXT, reason TEXT, parent_ref TEXT);" +
+      "CREATE TABLE followup_prior_runs (pr_key TEXT, feature_key TEXT);" +
+      "INSERT INTO feature_runs VALUES ('o/r#1','o/r',1,'o/r#20','merged');" +
+      "INSERT INTO followup_harvests VALUES ('o/r#20',NULL);" +
+      "INSERT INTO followups VALUES ('o/r#20','o/r#11',NULL,NULL);",
+  );
+  const db = { all: <T>(sql: string, params: unknown[] = []): T[] => raw.prepare(sql).all(...params.map(String)) as T[] };
+  const [r] = listMergedSplitRuns(db);
+  assert(r !== undefined && isSplitRunCurrent(db, r));
+  raw.exec("INSERT INTO feature_runs VALUES ('O/R#1','O/R',1,NULL,'running');");
+  assertEquals(listMergedSplitRuns(db), []);
+  assert(!isSplitRunCurrent(db, r));
 });

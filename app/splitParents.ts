@@ -100,7 +100,7 @@ export interface SplitParentDeps {
   issueClosure: (repo: string, n: number) => Promise<IssueClosure>;
   /** The parent's latest reopen (ms, `0` = never); `null` = unreadable (decide nothing). */
   reopenedAt: (repo: string, n: number) => Promise<number | null>;
-  /** The run's PR confirmed merge time (ms); `null` = unreadable / not merged (decide nothing). */
+  /** Confirmed merge time; `null` ONLY when confirmed unmerged. Must THROW when unreadable (the pass skips). */
   prMergedAt: (prKey: string) => Promise<number | null>;
   /** Re-read (synchronously, from the store) that the SAME incarnation — this feature still `merged`
    *  on this PR — is current, immediately before acting: a redispatch during the awaited GitHub reads
@@ -212,6 +212,9 @@ export function listMergedSplitRuns(db: { all<T>(sql: string, params?: unknown[]
   const out: SplitParentRun[] = [];
   for (const r of runs) {
     const parent = `${r.repo}#${r.issue_number}`.toLowerCase();
+    // More than one case-insensitive incarnation of this issue (e.g. `o/r#1` merged + `O/R#1` running)
+    // is ambiguous ownership: never settle from either row (#1765 review).
+    if (db.all("SELECT 1 FROM feature_runs WHERE lower(feature_key) = lower(?) LIMIT 2", [r.feature_key]).length !== 1) continue;
     const priors = db.all<{ pr_key: string; harvested: number | null; skipped: number | null }>(
       "SELECT p.pr_key, (SELECT 1 FROM followup_harvests h WHERE lower(h.pr_key) = lower(p.pr_key) LIMIT 1) AS harvested, " +
         "(SELECT 1 FROM followup_harvests h WHERE lower(h.pr_key) = lower(p.pr_key) AND h.skipped IS NOT NULL LIMIT 1) AS skipped " +
@@ -239,6 +242,6 @@ export function listMergedSplitRuns(db: { all<T>(sql: string, params?: unknown[]
 export function isSplitRunCurrent(db: { all<T>(sql: string, params?: unknown[]): T[] }, run: SplitParentRun): boolean {
   return (
     db.all("SELECT 1 FROM feature_runs WHERE feature_key = ? AND status = 'merged' AND pr_key = ? COLLATE NOCASE LIMIT 1", [run.feature_key, run.pr_key])
-      .length > 0
+      .length > 0 && db.all("SELECT 1 FROM feature_runs WHERE lower(feature_key) = lower(?) LIMIT 2", [run.feature_key]).length === 1
   );
 }

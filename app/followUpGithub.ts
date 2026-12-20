@@ -122,18 +122,18 @@ export function defaultIssueReopenedAt(token: string, api: RestApi = githubRestA
   };
 }
 
-/** A PR's confirmed merge time (ms); `null` when unreadable or not merged (#1765). */
+/** A PR's confirmed merge time (ms); `null` ONLY for a confirmed `merged: false`. An unreadable PR
+ *  (bad key, failed GET, malformed response or merge timestamp) THROWS, so a caller can never mistake
+ *  "unknown" for "not merged" and settle on it (#1765 review). */
 export function defaultPrMergedAt(token: string, api: RestApi = githubRestApi(token)): (prKey: string) => Promise<number | null> {
   return async (prKey) => {
     const m = /^([^/\s]+\/[^#\s]+)#(\d+)$/.exec(prKey);
-    if (!m) return null;
-    try {
-      const res = await api("GET", `repos/${m[1]}/pulls/${m[2]}`);
-      if (!isRecord(res) || res.merged !== true) return null;
-      const t = Date.parse(s(res.merged_at));
-      return Number.isFinite(t) ? t : null;
-    } catch {
-      return null;
-    }
+    if (!m) throw new Error(`unreadable PR key ${prKey}`);
+    const res = await api("GET", `repos/${m[1]}/pulls/${m[2]}`);
+    if (!isRecord(res) || typeof res.merged !== "boolean") throw new Error(`unreadable PR ${prKey}`);
+    if (res.merged === false) return null;
+    const t = Date.parse(s(res.merged_at));
+    if (!Number.isFinite(t)) throw new Error(`unreadable merge time for ${prKey}`);
+    return t;
   };
 }
