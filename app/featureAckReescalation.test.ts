@@ -22,6 +22,10 @@ interface Probe {
   upstream: "open" | "closed" | "";
   /** Whether the stub reads upstream only when the real worker would (acknowledged or last attempt). */
   realGating?: boolean;
+  /** The last-attempt (verifyCommand) fallback succeeds. */
+  fallbackReady?: boolean;
+  /** verifyAtBound marker seen on each last attempt. */
+  verifyMarkers?: unknown[];
 }
 
 async function open(engine: WasmEngineClient): Promise<string[]> {
@@ -33,7 +37,11 @@ async function startStalled(state: Probe): Promise<WasmEngineClient> {
   engines.push(engine);
   await engine.deployResources([{ name: "feature.bpmn", content: MODEL, contentType: "text/xml" }]);
   await engine.registerWorker("pr.readiness-probe", (job) => {
-    if (job.variables.lastAttempt === true) state.lastAttempts += 1;
+    if (job.variables.lastAttempt === true) {
+      state.lastAttempts += 1;
+      state.verifyMarkers?.push(job.variables.verifyAtBound);
+      if (state.fallbackReady === true) return { ready: true, upstreamState: state.upstream };
+    }
     const reads = state.realGating !== true || job.variables.lastAttempt === true || job.variables.readinessResolution === "acknowledge";
     return { ready: false, upstreamState: reads ? state.upstream : "" };
   });
@@ -87,6 +95,22 @@ test("#1376: acknowledged — an upstream closing without a matching release re-
   state.upstream = "closed";
   await engine.advanceTime(2 * MINUTE);
   assertEquals((await open(engine)).length, 1, "the upstream closure re-escalates within a poll");
+});
+
+test("#1376: an upstream closure runs the final verifyCommand attempt before re-escalating; a passing fallback settles", async () => {
+  const state: Probe = { lastAttempts: 0, upstream: "open", verifyMarkers: [] };
+  const engine = await startStalled(state);
+  await escalateAndAck(engine);
+  await engine.advanceTime(5 * MINUTE);
+  const before = state.lastAttempts;
+  state.upstream = "closed";
+  state.fallbackReady = true;
+  await engine.advanceTime(2 * MINUTE);
+  assertEquals(state.lastAttempts - before, 1, "the closure routes through the last-attempt probe");
+  assertEquals(state.verifyMarkers?.at(-1), false, "a closure-driven last attempt is a real escalation check, not a silent verify");
+  assertEquals((await open(engine)).length, 0, "a passing verifyCommand fallback never re-escalates");
+  await advance(engine, 30 * MINUTE);
+  assertEquals((await open(engine)).length, 0, "the preflight settled; nothing re-escalates later");
 });
 
 test("#1376: an upstream ALREADY closed when acknowledged does not re-escalate immediately", async () => {

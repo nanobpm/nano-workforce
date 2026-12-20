@@ -298,7 +298,7 @@
             </zeebe:properties>
             <zeebe:ioMapping>
               <zeebe:input source="=true" target="lastAttempt" />
-              <zeebe:input source="=if (is defined(readinessResolution)) and readinessResolution = &#34;acknowledge&#34; then true else false" target="verifyAtBound" />
+              <zeebe:input source="=if (is defined(readinessResolution)) and readinessResolution = &#34;acknowledge&#34; and not(upstreamClosed = true and upstreamClosedAtAck = false) then true else false" target="verifyAtBound" />
               <zeebe:output source="=ready" target="ready" />
               <zeebe:output source="=if (is defined(detail)) then detail else null" target="detail" />
               <zeebe:output source="=if (is defined(resolvedArtifact)) then resolvedArtifact else null" target="resolvedArtifact" />
@@ -308,6 +308,7 @@
             </zeebe:ioMapping>
           </bpmn:extensionElements>
           <bpmn:incoming>pf_probeTimedOut</bpmn:incoming>
+          <bpmn:incoming>pfa_closedVerify</bpmn:incoming>
           <bpmn:outgoing>pfa_verified</bpmn:outgoing>
         </bpmn:serviceTask>
         <bpmn:exclusiveGateway id="pfa_gw_verify" name="verified ready?" default="pfa_settle">
@@ -315,17 +316,26 @@
           <bpmn:outgoing>pfa_settle</bpmn:outgoing>
           <bpmn:outgoing>pfa_verifyAgain</bpmn:outgoing>
         </bpmn:exclusiveGateway>
-        <bpmn:endEvent id="pfa_end" name="Await settled">
+        <bpmn:exclusiveGateway id="pfa_gw_looped" name="loop ended ready?" default="pfa_loopReady">
           <bpmn:incoming>pfa_looped</bpmn:incoming>
+          <bpmn:outgoing>pfa_loopReady</bpmn:outgoing>
+          <bpmn:outgoing>pfa_closedVerify</bpmn:outgoing>
+        </bpmn:exclusiveGateway>
+        <bpmn:endEvent id="pfa_end" name="Await settled">
+          <bpmn:incoming>pfa_loopReady</bpmn:incoming>
           <bpmn:incoming>pfa_settle</bpmn:incoming>
         </bpmn:endEvent>
         <bpmn:sequenceFlow id="pfa_toLoop" sourceRef="pfa_start" targetRef="preflight-probe-loop" />
-        <bpmn:sequenceFlow id="pfa_looped" sourceRef="preflight-probe-loop" targetRef="pfa_end" />
+        <bpmn:sequenceFlow id="pfa_looped" sourceRef="preflight-probe-loop" targetRef="pfa_gw_looped" />
+        <bpmn:sequenceFlow id="pfa_loopReady" name="ready" sourceRef="pfa_gw_looped" targetRef="pfa_end" />
+        <bpmn:sequenceFlow id="pfa_closedVerify" name="upstream closed: verify before escalating" sourceRef="pfa_gw_looped" targetRef="preflight-probe-last-attempt">
+          <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=ready != true</bpmn:conditionExpression>
+        </bpmn:sequenceFlow>
         <bpmn:sequenceFlow id="pf_probeTimedOut" name="verification due" sourceRef="be_pf_probe_timeout" targetRef="preflight-probe-last-attempt" />
         <bpmn:sequenceFlow id="pfa_verified" sourceRef="preflight-probe-last-attempt" targetRef="pfa_gw_verify" />
         <bpmn:sequenceFlow id="pfa_settle" sourceRef="pfa_gw_verify" targetRef="pfa_end" />
         <bpmn:sequenceFlow id="pfa_verifyAgain" name="acknowledged, still not ready: keep verifying" sourceRef="pfa_gw_verify" targetRef="preflight-probe-loop">
-          <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=ready != true and readinessResolution = "acknowledge"</bpmn:conditionExpression>
+          <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=ready != true and readinessResolution = "acknowledge" and not(upstreamClosed = true and upstreamClosedAtAck = false)</bpmn:conditionExpression>
         </bpmn:sequenceFlow>
       </bpmn:subProcess>
       <bpmn:boundaryEvent id="be_pf_reescalate" name="Acknowledged re-escalation due" attachedToRef="preflight-await">
@@ -1612,18 +1622,24 @@
         <dc:Bounds x="216" y="80" width="100" height="80" />
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_preflight-probe-last-attempt" bpmnElement="preflight-probe-last-attempt">
-        <dc:Bounds x="416" y="240" width="100" height="80" />
+        <dc:Bounds x="566" y="240" width="100" height="80" />
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_pfa_gw_verify" bpmnElement="pfa_gw_verify" isMarkerVisible="true">
-        <dc:Bounds x="616" y="255" width="50" height="50" />
+        <dc:Bounds x="766" y="255" width="50" height="50" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="611" y="310" width="60" height="28" />
+          <dc:Bounds x="761" y="310" width="60" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_pfa_gw_looped" bpmnElement="pfa_gw_looped" isMarkerVisible="true">
+        <dc:Bounds x="416" y="95" width="50" height="50" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="446" y="150" width="71" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_pfa_end" bpmnElement="pfa_end">
-        <dc:Bounds x="766" y="102" width="36" height="36" />
+        <dc:Bounds x="916" y="102" width="36" height="36" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="758" y="69" width="53" height="28" />
+          <dc:Bounds x="908" y="69" width="53" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_be_pf_probe_timeout" bpmnElement="be_pf_probe_timeout">
@@ -1638,32 +1654,47 @@
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_pfa_looped" bpmnElement="pfa_looped">
         <di:waypoint x="316" y="120" />
-        <di:waypoint x="766" y="120" />
+        <di:waypoint x="416" y="120" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_pfa_loopReady" bpmnElement="pfa_loopReady">
+        <di:waypoint x="466" y="120" />
+        <di:waypoint x="916" y="120" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="672" y="98" width="39" height="14" />
+        </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_pfa_settle" bpmnElement="pfa_settle">
-        <di:waypoint x="666" y="280" />
-        <di:waypoint x="784" y="280" />
-        <di:waypoint x="784" y="138" />
+        <di:waypoint x="816" y="280" />
+        <di:waypoint x="934" y="280" />
+        <di:waypoint x="934" y="138" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_pfa_closedVerify" bpmnElement="pfa_closedVerify">
+        <di:waypoint x="441" y="145" />
+        <di:waypoint x="441" y="280" />
+        <di:waypoint x="566" y="280" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="362" y="178" width="74" height="70" />
+        </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_pfa_verified" bpmnElement="pfa_verified">
-        <di:waypoint x="516" y="280" />
-        <di:waypoint x="616" y="280" />
+        <di:waypoint x="666" y="280" />
+        <di:waypoint x="766" y="280" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_pf_probeTimedOut" bpmnElement="pf_probeTimedOut">
         <di:waypoint x="266" y="178" />
         <di:waypoint x="266" y="280" />
-        <di:waypoint x="416" y="280" />
+        <di:waypoint x="566" y="280" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="271" y="215" width="88" height="28" />
+          <dc:Bounds x="173" y="235" width="88" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_pfa_verifyAgain" bpmnElement="pfa_verifyAgain">
-        <di:waypoint x="641" y="255" />
-        <di:waypoint x="641" y="60" />
+        <di:waypoint x="791" y="255" />
+        <di:waypoint x="791" y="60" />
         <di:waypoint x="266" y="60" />
         <di:waypoint x="266" y="80" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="412" y="-1" width="84" height="56" />
+          <dc:Bounds x="487" y="-1" width="84" height="56" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
     </bpmndi:BPMNPlane>
