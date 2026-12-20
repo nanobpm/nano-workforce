@@ -118,6 +118,9 @@ export async function probeSingleShot(deps: {
   env: Record<string, string | undefined>;
   publish: (detail: string, bind?: Record<string, string>) => Promise<void>;
   lastAttempt?: boolean;
+  /** An acknowledged gate's periodic verify-at-bound run (feature.bpmn `preflight-probe-last-attempt`):
+   * still a boundary attempt (fallback runs), but nothing escalates, so a not-ready result logs at info. */
+  verifyAtBound?: boolean;
   fallback?: () => Promise<ProbeResult | null>;
   log?: (msg: string) => void;
   warn?: (msg: string) => void;
@@ -157,8 +160,12 @@ export async function probeSingleShot(deps: {
   // logs — not just a contextless "escalated". `observed` is diagnostic-only and secret-free.
   const failingDetail = settled ? `${res.detail} (fallback: ${settled.detail})` : res.detail;
   const observed = settled?.observed ?? res.observed;
-  deps.warn?.(
-    `readiness gate escalating ${label}: not ready at boundary — ${failingDetail}` +
+  const report = deps.verifyAtBound === true ? deps.log : deps.warn;
+  report?.(
+    deps.verifyAtBound === true
+      ? `readiness gate verify-at-bound ${label}: still not ready (acknowledged, not escalating) — ${failingDetail}` +
+          (observed ? `; observed: ${observed}` : "")
+      : `readiness gate escalating ${label}: not ready at boundary — ${failingDetail}` +
       (observed ? `; observed: ${observed}` : ""),
   );
   // Return the actual failing probe detail (not a generic "gate boundary reached" string): downstream
@@ -293,7 +300,7 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
     // escalation trigger) and log intermediate activations at info — the same boundary-only policy
     // probeSingleShot applies to a not-ready probe.
     const msg = `readiness gate not ready: ${unresolved}`;
-    if (job.variables.lastAttempt === true) app.log.warn(msg);
+    if (job.variables.lastAttempt === true && job.variables.verifyAtBound !== true) app.log.warn(msg);
     else app.log.info(msg);
     return { ready: false, detail: unresolved };
   }
@@ -305,6 +312,7 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
     exec,
     env: process.env,
     lastAttempt: job.variables.lastAttempt === true,
+    verifyAtBound: job.variables.verifyAtBound === true,
     fallback: makeCapabilityFallback(probe, exec, process.env),
     publish: async (detail, bind) => {
       await app.engine.publishMessage({

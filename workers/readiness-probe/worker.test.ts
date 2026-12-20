@@ -598,3 +598,49 @@ test("#1376 watchesUpstream: reads upstream state when acknowledged OR on the es
   assertEquals(watchesUpstream(false, {}), false, "an ordinary pre-ack poll pays no extra read");
   assertEquals(watchesUpstream(true, { readinessResolution: "acknowledge", lastAttempt: true }), false);
 });
+
+test("#1376 closer-look: an acknowledged verify-at-bound run logs at info and never claims to escalate", async () => {
+  const exec: ProbeExec = {
+    async httpGet(): Promise<HttpResponse> {
+      throw new Error("unused");
+    },
+    async run(): Promise<CommandResult> {
+      return { code: 1, stdout: "", stderr: "" };
+    },
+  };
+  for (const verifyAtBound of [true, false]) {
+    const warns: string[] = [];
+    const infos: string[] = [];
+    const res = await probeSingleShot({
+      probe: httpProbe(),
+      exec,
+      env: {},
+      lastAttempt: true,
+      verifyAtBound,
+      publish: async () => {
+        throw new Error("must never publish");
+      },
+      log: (m) => infos.push(m),
+      warn: (m) => warns.push(m),
+    });
+    assertEquals(res.ready, false);
+    if (verifyAtBound) {
+      assertEquals(warns.length, 0, "the acknowledged verify run must not WARN an escalation");
+      assert(!infos.some((m) => m.includes("gate escalating")), "no info line claims an escalation either");
+      assert(infos.some((m) => m.includes("verify-at-bound")), "the verify run is logged at info");
+    } else {
+      assertEquals(warns.length, 1, "the real (unacknowledged / re-escalation) boundary still WARNs");
+      assert(warns[0].includes("escalating"));
+    }
+  }
+  // The handler's unresolved-target park honours the same marker.
+  const warnings: string[] = [];
+  const app = {
+    log: { info() {}, warn(m: string) { warnings.push(m); } },
+    engine: { async publishMessage() { throw new Error("must never publish"); } },
+  };
+  const job = { variables: { probe: { kind: "command", target: null }, gateKey: "g1", probeTimeout: "PT30M", lastAttempt: true, verifyAtBound: true, readinessResolution: "acknowledge" } };
+  // biome-ignore lint/suspicious/noExplicitAny: minimal job/app stub over the real handler.
+  await handler(job as any, app as any);
+  assertEquals(warnings.length, 0, "an acknowledged verify-at-bound unresolved park does not WARN");
+});

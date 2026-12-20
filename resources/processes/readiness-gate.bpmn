@@ -51,6 +51,7 @@
           <nano:extend name="probeTimeout" type="string" />
           <nano:extend name="probePollEvery" type="string" />
           <nano:extend name="lastAttempt" type="boolean" optional="true" />
+          <nano:extend name="verifyAtBound" type="boolean" optional="true" />
           <nano:extend name="onTimeout" type="string" optional="true" />
           <nano:extend name="readinessResolution" type="string" optional="true" />
           <nano:reference name="probe" ref="ReadinessProbe" />
