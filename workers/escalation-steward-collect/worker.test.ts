@@ -205,7 +205,7 @@ test("collect worker: a closer-look gate on NON-opted-in work stays human-only (
 async function withReadinessApp(
   probeReady: boolean | "fail-open",
   fn: (data: DataLayer, completed: { key: string; vars: Record<string, unknown> }[], out: { eligibleCount: number }) => Promise<void>,
-  opts: { optedIn?: boolean; beforeTick?: (data: DataLayer) => Promise<void> } = {},
+  opts: { optedIn?: boolean; beforeTick?: (data: DataLayer) => Promise<void>; engineExtra?: (data: DataLayer) => Record<string, unknown> } = {},
 ): Promise<void> {
   const { __setReadinessAutoAckDepsForTest } = await import("./worker.ts");
   const dir = mkdtempSync(join(tmpdir(), "nwf-steward-rd-"));
@@ -231,6 +231,7 @@ async function withReadinessApp(
         completed.push({ key, vars });
         return Promise.resolve();
       },
+      ...opts.engineExtra?.(app.db),
     };
     await opts.beforeTick?.(app.db);
     const job = { jobKey: "J-1", processInstanceKey: "PI-THIS", variables: {} };
@@ -325,6 +326,8 @@ test("reconcileReadinessAutoAcks: finalises only on positive engine completion +
     const stale = await escalationAutoResolutions(data).find({ user_task_key: "UT-STALE" });
     assertEquals(stale[0].submitted_variables, JSON.stringify({ resolution: "acknowledge" }));
     assertEquals(await outcome("UT-CANCELED"), []);
+    // The canceled task's unapplied steward ledger row is dropped too (review r4991147741).
+    assertEquals((await taskCompletions(data).find({ user_task_key: "UT-CANCELED" })).length, 0);
     assertEquals(await outcome("UT-NOLEDGER"), []);
     assertEquals(await outcome("UT-OTHER"), []);
 
@@ -536,5 +539,77 @@ test("reconcileReadinessAutoAcks: an operator revert landing DURING the open-tas
     assertEquals(await reconcileReadinessAutoAcks(data, engine as never), 0);
     assertEquals(replayed, []);
     assertEquals((await escalationAutoResolutions(data).find({ user_task_key: "UT-REVERTED" })).length, 0);
+  });
+});
+
+test("collect worker: a revert during the open-task read is not undone by a fresh acknowledge in the same tick (review r4991147755)", async () => {
+  const { taskCompletions } = await import("../../app/agentCompletion.ts");
+  await withReadinessApp(
+    true,
+    async (data, completed) => {
+      assertEquals(completed.length, 0);
+      assertEquals((await escalationAutoResolutions(data).find({ user_task_key: "UT-RD" })).length, 0);
+      const ledger = await taskCompletions(data).find({ user_task_key: "UT-RD" });
+      assertEquals(ledger.map((r) => r.reverted), [1]);
+    },
+    {
+      beforeTick: async (data) => {
+        await escalationAutoResolutions(data).insert({
+          user_task_key: "UT-RD", escalation_kind: null, element_id: "readiness-escalation-pf", subject_type: null, subject_key: null,
+          subject_url: null, process_instance_key: "PI-F", question: null, options: null, outcome: "claimed",
+          submitted_variables: JSON.stringify({ resolution: "acknowledge" }), selected_option: "acknowledge", rationale: "r",
+          evidence: "o/up#7 closed", steward_instance_key: "OLD", agent_job_key: null, worker: "escalation-steward-collect", model: null,
+          created_at: "2026-12-20T00:00:00Z", review_state: "pending", reviewed_by: null, reviewed_at: null, review_note: null,
+          claimed_by: "OLD", claimed_until: "2099-01-01T00:00:00Z",
+        });
+        await taskCompletions(data).insert({
+          user_task_key: "UT-RD", process_instance_key: "PI-F", element_id: "readiness-escalation-pf", actor_kind: "agent",
+          actor_id: "escalation-steward:OLD", variables_json: JSON.stringify({ resolution: "acknowledge" }), reversible: 1, auto_applied: 0,
+          source_adjudication_id: null, reverted: 0, reverted_by: null, reverted_note: null, reverted_at: null, created_at: "2026-12-20T00:00:00Z",
+        });
+      },
+      engineExtra: (data) => ({
+        searchUserTasks: () => Promise.resolve([]),
+        openUserTasks: async () => {
+          await data.open().exec(`UPDATE "task_completions" SET "reverted" = 1, "reverted_by" = 'alice' WHERE "user_task_key" = 'UT-RD'`);
+          return [{ userTaskKey: "UT-RD", elementId: "readiness-escalation-pf", processInstanceKey: "PI-F" }];
+        },
+      }),
+    },
+  );
+});
+
+test("autoAcknowledgeClearedReadiness: a failed rollback delete never leaves two attribution rows (review r4991147770)", async () => {
+  const { autoAcknowledgeClearedReadiness } = await import("../../app/readinessAutoAck.ts");
+  const { taskCompletions } = await import("../../app/agentCompletion.ts");
+  await withReadinessApp(false, async (data) => {
+    const [row] = await data.open().query<UserTaskRowForTest>(`SELECT * FROM "user_tasks" WHERE "user_task_key" = 'UT-RD'`);
+    // The rollback DELETE fails, so the attribution row written before the engine call survives.
+    const failingDelete = new Proxy(data, {
+      get(target, prop, recv) {
+        if (prop !== "table") {
+          const v: unknown = Reflect.get(target, prop, recv);
+          return typeof v === "function" ? v.bind(target) : v;
+        }
+        return (name: string, pk: string) => {
+          const t = target.table(name, pk);
+          if (name !== "task_completions") return t;
+          return new Proxy(t, { get: (tt, p, r) => {
+            if (p === "delete") return () => Promise.reject(new Error("db locked"));
+            const v: unknown = Reflect.get(tt, p, r);
+            return typeof v === "function" ? v.bind(tt) : v;
+          } });
+        };
+      },
+    });
+    const engine = { completeUserTask: () => Promise.reject(new Error("socket hang up")) };
+    const out = await autoAcknowledgeClearedReadiness(
+      { data: failingDelete, engine: engine as never, readProbe: () => Promise.resolve({ kind: "issue" }), runProbe: () => Promise.resolve({ ready: true, detail: "closed" }) },
+      [row as never],
+      "NEW",
+    );
+    assertEquals(out[0].outcome, "fenced");
+    const ledger = await taskCompletions(data).find({ user_task_key: "UT-RD" });
+    assertEquals(ledger.map((r) => r.actor_id), ["escalation-steward:NEW"]);
   });
 });

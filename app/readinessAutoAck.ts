@@ -79,6 +79,12 @@ async function stillLive(data: DataLayer, key: string, id: number): Promise<bool
   return rows.some((c) => c.id === id && c.reverted !== 1) && !rows.some((c) => c.id !== id && c.reverted !== 1);
 }
 
+/** Has an operator reverted a steward completion of this task? */
+async function hasRevertedStewardCompletion(data: DataLayer, key: string): Promise<boolean> {
+  const rows = await taskCompletions(data).find({ user_task_key: key });
+  return rows.some((c) => c.reverted === 1 && c.actor_kind === "agent" && c.actor_id.startsWith(STEWARD_AGENT_ID_PREFIX));
+}
+
 /** Reconcile readiness auto-ack claims a previous tick left `claimed` (the finalise write failed or the
  *  steward crashed after persisting its intent). Run BEFORE any new claim. The collect overlap guard
  *  means no other steward run is live. The inbox projection is NOT evidence either way (it can be stale
@@ -124,6 +130,10 @@ export async function reconcileReadinessAutoAcks(
       continue;
     }
     if (canceled) {
+      // A positive CANCEL proves our pending acknowledgement never completed: drop its unapplied ledger
+      // row (as the record worker does on cancellation) so no false authoritative completion survives the
+      // claim release (review r4991147741). An already-reverted row is left as the operator's audit trail.
+      await data.open().exec(`DELETE FROM "task_completions" WHERE "id" = ? AND "reverted" != 1`, [ours.id]);
       await release(r.id);
       continue;
     }
@@ -239,6 +249,13 @@ export async function autoAcknowledgeClearedReadiness(
       out.push({ userTaskKey: key, outcome: "still-blocked", detail: result.detail });
       continue;
     }
+    // An operator who reverted a steward acknowledgement of this task has disowned the auto-answer:
+    // never re-acknowledge it, even when the same tick's reconcile just released that claim and the
+    // probe passes again (review r4991147755). Read the ledger as late as possible, right before claiming.
+    if (await hasRevertedStewardCompletion(deps.data, key)) {
+      out.push({ userTaskKey: key, outcome: "fenced", detail: "a steward acknowledgement was reverted by an operator" });
+      continue;
+    }
     const variables = { resolution: READINESS_AUTO_ACK_RESOLUTION };
     const invalid = validateEscalationVariables(row.element_id, variables);
     if (invalid) throw new Error(`readiness auto-ack: ${invalid}`);
@@ -268,8 +285,14 @@ export async function autoAcknowledgeClearedReadiness(
       // restore it and KEEP the claim + persisted intent: the next tick's reconcile reads the engine and
       // finalises (COMPLETED, no competing actor), re-drives (still OPEN) or releases (CANCELED).
       // Should restoring the row fail, reconcile finds no ledger row and releases the claim.
+      // Reuse a row that survived a failed best-effort rollback, so an attempt never carries two
+      // attribution rows (review r4991147770).
+      const actorId = `${STEWARD_AGENT_ID_PREFIX}${stewardInstanceKey}`;
       try {
-        await taskCompletions(deps.data).insert({
+        const surviving = (await taskCompletions(deps.data).find({ user_task_key: key })).some(
+          (c) => c.actor_kind === "agent" && c.actor_id === actorId && c.reverted !== 1,
+        );
+        if (!surviving) await taskCompletions(deps.data).insert({
           user_task_key: key, process_instance_key: row.process_key ?? null, element_id: row.element_id, actor_kind: "agent",
           actor_id: `${STEWARD_AGENT_ID_PREFIX}${stewardInstanceKey}`, variables_json: JSON.stringify(variables), reversible: 1,
           auto_applied: 0, source_adjudication_id: null, reverted: 0, reverted_by: null, reverted_note: null, reverted_at: null,
