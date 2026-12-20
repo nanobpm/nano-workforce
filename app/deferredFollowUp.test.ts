@@ -181,7 +181,7 @@ test("#1359 token transport goes through githubFetch with site deferred-followup
 
 test("#1359 upsert corrects filed_at to an older GitHub createdAt, never to a newer one", () => {
   const db = new DatabaseSync(":memory:");
-  db.exec(readFileSync(new URL("../db/migrations/238_deferred_followups.sql", import.meta.url), "utf8"));
+  db.exec(readFileSync(new URL("../db/migrations/251_deferred_followups.sql", import.meta.url), "utf8"));
   const sync = { run: (sql: string, params: unknown[] = []) => db.prepare(sql).run(...(params as never[])) };
   const row = { repo: "o/r", number: 5, url: "u", title: "t", sourcePrUrl: null, sourceSha7: null };
   recordDeferredFollowUp(sync, { ...row, filedAt: "2026-12-10T00:00:00Z" });
@@ -194,7 +194,7 @@ test("#1359 upsert corrects filed_at to an older GitHub createdAt, never to a ne
 
 test("#1359 an authoritative sync clears a removed backlink; a plain filer never erases attribution", () => {
   const db = new DatabaseSync(":memory:");
-  db.exec(readFileSync(new URL("../db/migrations/238_deferred_followups.sql", import.meta.url), "utf8"));
+  db.exec(readFileSync(new URL("../db/migrations/251_deferred_followups.sql", import.meta.url), "utf8"));
   const sync = { run: (sql: string, params: unknown[] = []) => db.prepare(sql).run(...(params as never[])) };
   const read = () => db.prepare("SELECT source_pr_url, source_sha7 FROM deferred_followups").get() as { source_pr_url: string | null; source_sha7: string | null };
   const row = { repo: "o/r", number: 5, url: "u", title: "t", sourcePrUrl: "https://github.com/o/r/pull/7", sourceSha7: "68de21c" };
@@ -226,7 +226,7 @@ test("#1359 token transport bounds every request with an abort deadline", async 
 
 test("#1359 issue_key is case-canonical: one open row per issue regardless of repo casing", () => {
   const db = new DatabaseSync(":memory:");
-  db.exec(readFileSync(new URL("../db/migrations/238_deferred_followups.sql", import.meta.url), "utf8"));
+  db.exec(readFileSync(new URL("../db/migrations/251_deferred_followups.sql", import.meta.url), "utf8"));
   const sync = { run: (sql: string, params: unknown[] = []) => db.prepare(sql).run(...(params as never[])) };
   const row = { number: 5, url: "u", title: "t", sourcePrUrl: null, sourceSha7: null };
   recordDeferredFollowUp(sync, { ...row, repo: "O/R" });
@@ -239,7 +239,7 @@ test("#1359 issue_key is case-canonical: one open row per issue regardless of re
 
 test("#1359 a non-authoritative re-record never reopens a row GitHub sync closed; an authoritative sync does", () => {
   const db = new DatabaseSync(":memory:");
-  db.exec(readFileSync(new URL("../db/migrations/238_deferred_followups.sql", import.meta.url), "utf8"));
+  db.exec(readFileSync(new URL("../db/migrations/251_deferred_followups.sql", import.meta.url), "utf8"));
   const sync = { run: (sql: string, params: unknown[] = []) => db.prepare(sql).run(...(params as never[])) };
   const state = () => (db.prepare("SELECT state FROM deferred_followups").get() as { state: string }).state;
   const row = { repo: "o/r", number: 5, url: "u", title: "t", sourcePrUrl: null, sourceSha7: null };
@@ -255,7 +255,7 @@ test("#1359 a non-authoritative re-record never reopens a row GitHub sync closed
 
 test("#1359 sync never closes a follow-up recorded AFTER the GitHub list was taken (record-vs-collect race)", () => {
   const db = new DatabaseSync(":memory:");
-  db.exec(readFileSync(new URL("../db/migrations/238_deferred_followups.sql", import.meta.url), "utf8"));
+  db.exec(readFileSync(new URL("../db/migrations/251_deferred_followups.sql", import.meta.url), "utf8"));
   const sync = { run: (sql: string, params: unknown[] = []) => db.prepare(sql).run(...(params as never[])) };
   const state = (n: number) => (db.prepare("SELECT state FROM deferred_followups WHERE issue_number = ?").get(n) as { state: string }).state;
   const row = { repo: "o/r", url: "u", title: "t", sourcePrUrl: null, sourceSha7: null };
@@ -270,7 +270,7 @@ test("#1359 sync never closes a follow-up recorded AFTER the GitHub list was tak
 
 test("#1359 a stale sync (list read before a newer sync closed the row) never reopens it", () => {
   const db = new DatabaseSync(":memory:");
-  db.exec(readFileSync(new URL("../db/migrations/238_deferred_followups.sql", import.meta.url), "utf8"));
+  db.exec(readFileSync(new URL("../db/migrations/251_deferred_followups.sql", import.meta.url), "utf8"));
   const sync = { run: (sql: string, params: unknown[] = []) => db.prepare(sql).run(...(params as never[])) };
   const state = () => (db.prepare("SELECT state FROM deferred_followups").get() as { state: string }).state;
   recordDeferredFollowUp(sync, { repo: "o/r", number: 5, url: "u", title: "t", sourcePrUrl: null, sourceSha7: null });
