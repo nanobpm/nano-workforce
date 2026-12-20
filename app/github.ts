@@ -14,7 +14,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import type { EnqueuePostAttempt } from "./enqueueComment.ts";
-import { GithubReadError, githubCancelSignal, githubDeadlineMs, githubFetch, githubHttpErrorFrom, recordGithubQuota, recordGithubQuotaFromRateLimit, retryAtFromHeaders, throwOnGraphqlErrors } from "./githubTransient.ts";
+import { GithubReadError, githubCancelSignal, githubDeadlineMs, githubFetch, githubHttpErrorFrom, recordGithubQuota, recordGithubQuotaFromRateLimit, retryAtFromHeaders, retryTransientGithub, type TransientRetryOpts, throwOnGraphqlErrors } from "./githubTransient.ts";
 import { attributedSite, ghCommandClass, ghCommandPool, graphqlCostOfText, isRateLimited, recordGithubCall, requireSite, withRateLimitCost } from "./githubUsage.ts";
 import { isAmbiguousMergeSignal, isConfirmedMerged, isMergedOnGitHub } from "./mergedTruth.ts";
 
@@ -4014,23 +4014,28 @@ export async function ensureBaseBranch(
   repo: string,
   branch: string,
   token: string,
+  retry: TransientRetryOpts = {},
 ): Promise<EnsureBaseBranchResult> {
-  const existing = await branchHeadSha(repo, branch, token);
+  // Every GitHub call here is idempotent, so a transient network blip (dial / i/o timeout, reset,
+  // 5xx) is retried with backoff in-process instead of failing the durable job outright (#1628).
+  const r = <T>(fn: () => Promise<T>): Promise<T> => retryTransientGithub(fn, retry);
+  const existing = await r(() => branchHeadSha(repo, branch, token));
   if (existing !== null) return "exists"; // never reset an existing ref
 
   if (!isEpicBranch(branch)) throw new BaseBranchMustExistError(branch);
 
-  const defaultBranch = await fetchDefaultBranch(repo, token);
+  const defaultBranch = await r(() => fetchDefaultBranch(repo, token));
   if (!defaultBranch) {
     throw new Error(`cannot resolve the default branch of ${repo} to create ${branch}`);
   }
-  const defaultSha = await branchHeadSha(repo, defaultBranch, token);
+  const defaultSha = await r(() => branchHeadSha(repo, defaultBranch, token));
   if (!defaultSha) {
     throw new Error(`cannot resolve HEAD of default branch ${defaultBranch} on ${repo} to create ${branch}`);
   }
   // A concurrent create / re-plan may have raced us to the ref (GitHub 422); in that case it
   // already exists and we did not create it, so report "exists" rather than misleading "created".
-  const created = await createBranchRef(repo, branch, defaultSha, token);
+  // A retried POST whose first attempt actually landed then sees 422 → "exists", still correct.
+  const created = await r(() => createBranchRef(repo, branch, defaultSha, token));
   return created ? "created" : "exists";
 }
 

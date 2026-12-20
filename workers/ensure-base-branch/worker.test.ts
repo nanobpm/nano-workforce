@@ -102,3 +102,33 @@ test("ensure-base-branch worker: no-ops when the branch already exists (idempote
   // The existing ref must be left untouched.
   assertEquals(state.branches.get("epic/already"), "existingsha");
 });
+
+// Issue #1628: a transient network blip (dial tcp … i/o timeout) must be retried in-process, not
+// fail the job outright into a JOB_NO_RETRIES incident.
+function failingFirst(state: FakeRepo, failures: number, err: () => unknown) {
+  const inner = githubFetch(state);
+  let left = failures;
+  const calls = { n: 0 };
+  const f = (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    calls.n++;
+    if (left > 0) {
+      left--;
+      return Promise.reject(err());
+    }
+    return inner(url, init);
+  };
+  return { f, calls };
+}
+
+test("ensure-base-branch worker: retries a simulated GitHub i/o timeout (#1628)", async () => {
+  const state: FakeRepo = { repo: "o/w-blip", defaultBranch: "main", branches: new Map([["epic/x", "sha1"]]), creates: [] };
+  const { f, calls } = failingFirst(state, 1, () =>
+    new TypeError("fetch failed", { cause: new Error("dial tcp 192.0.2.1:443: i/o timeout") }),
+  );
+  const out = await withGithub(state, async () => {
+    globalThis.fetch = f as typeof fetch;
+    return handler({ variables: { repo: state.repo, baseBranch: "epic/x" } } as any, fakeApp);
+  });
+  assertEquals((out as { baseBranchResult: string }).baseBranchResult, "exists");
+  assertEquals(calls.n, 2);
+});
