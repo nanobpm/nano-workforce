@@ -31,6 +31,11 @@ const SENSITIVE_PATH_PATTERNS: readonly RegExp[] = [
 const DESIGN_CHOICE_PATTERN =
   /\b(design (choice|decision)|architectur(e|al) (choice|decision|concern)|trade-?off|should (we|this|the team) (instead|consider|decide)|product decision|needs? (a )?(human|maintainer|team) decision)\b/i;
 
+/** Root-comment prose that explicitly hands the finding to a human (issue #1749), phrased without
+ * the design-choice vocabulary above, e.g. "please escalate", "a maintainer should decide". */
+const HANDOFF_PATTERN =
+  /\b(escalat(e|ing) (this|it|to)|please (ask|check with|confirm with|consult|loop in|ping) (a |the )?(human|maintainer|owner|operator|team)|(human|maintainer|owner|operator) (review|judgement|judgment|input|sign-?off|approval|decision) (is )?(needed|required|necessary)|requires? (a )?(human|maintainer|owner|operator)|(needs?|requires?) (an? )?(human|maintainer|owner|operator) to (decide|confirm|review|weigh in)|(a |the )?(human|maintainer|owner|operator|team) should (decide|confirm|weigh in)|defer (this )?to (a |the )?(human|maintainer|owner|operator|team)|do not (auto-?)?fix|don'?t (auto-?)?fix|leave (this|it) for (a |the )?(human|maintainer|owner|operator))\b/i;
+
 export { isDisputeReply };
 
 /** True iff the reply evidences a completed remediation attempt (not a mere progress update): a
@@ -45,7 +50,7 @@ export const MAX_THREAD_ATTEMPTS = 2;
 export type ThreadRoute = { route: "remediate" } | { route: "escalate"; reason: string };
 
 export interface RoutedThread {
-  /** Stable dedupe key: `<path>::<normalised root finding>` — one material finding counts once. */
+  /** Stable dedupe key: `<path>::<full normalised root finding>` — one material finding counts once. */
   key: string;
   /** Discussion links of EVERY constituent thread of this (deduplicated) finding. */
   links: string[];
@@ -55,10 +60,12 @@ export interface RoutedThread {
   route: ThreadRoute;
 }
 
-/** Normalise a finding's prose so the same material finding re-posted on a later head dedupes. */
+/** Normalise a finding's prose so the same material finding re-posted on a later head dedupes. The
+ * WHOLE normalised root is the key (issue #1749): a truncated prefix merged distinct defects that
+ * share a path and an opening boilerplate. */
 export function findingKey(thread: Pick<ReviewThread, "path" | "bodies">): string {
   const root = (thread.bodies[0] ?? "").toLowerCase().replace(/<!--[\s\S]*?-->/g, "").replace(/\s+/g, " ").trim();
-  return `${thread.path ?? ""}::${root.slice(0, 200)}`;
+  return `${thread.path ?? ""}::${root}`;
 }
 
 function firstLine(body: string): string {
@@ -90,6 +97,9 @@ export function classifyThread(thread: ReviewThread): ThreadRoute {
   }
   if (DESIGN_CHOICE_PATTERN.test(thread.bodies[0] ?? "")) {
     return { route: "escalate", reason: "design choice" };
+  }
+  if (HANDOFF_PATTERN.test(thread.bodies[0] ?? "")) {
+    return { route: "escalate", reason: "explicit human handoff requested" };
   }
   return { route: "remediate" };
 }

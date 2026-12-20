@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { assertEquals, assertStringIncludes } from "#test-assert";
 import { evaluateConvergeGate } from "./convergeGate.ts";
 import type { ReviewThread } from "./github.ts";
-import { classifyThread, isDisputeReply, isRemediationAttempt, routeThreads, routineThreads, threadEscalations } from "./threadRouting.ts";
+import { classifyThread, findingKey, isDisputeReply, isRemediationAttempt, routeThreads, routineThreads, threadEscalations } from "./threadRouting.ts";
 
 const AGENT = "\n<!-- nano-agent -->";
 const t = (o: Partial<ReviewThread>): ReviewThread => ({ isResolved: false, path: "app/a.ts", bodies: ["Null check missing here."], ...o });
@@ -137,4 +137,35 @@ test("closing markers in quoted/fenced examples or inline mentions are not remed
   const inline = `Investigating; will add \`<!-- nano-disposition: closed -->\` when done.${AGENT}`;
   for (const body of [quoted, fenced, inline]) assertEquals(isRemediationAttempt(body), false, body);
   assertEquals(classifyThread(t({ bodies: ["x", quoted, fenced] })).route, "remediate");
+});
+
+test("explicit human-handoff phrasing in the root escalates even without design-choice vocabulary (#1749)", () => {
+  for (const root of [
+    "Please escalate this to a maintainer before changing it.",
+    "Please check with the owner whether this API is public.",
+    "Maintainer sign-off is required for this change.",
+    "This needs a human to decide which behaviour is correct.",
+    "Defer this to the team; do not auto-fix.",
+  ]) {
+    const c = classifyThread(t({ bodies: [root] }));
+    assertEquals(c.route, "escalate", root);
+    if (c.route === "escalate") assertStringIncludes(c.reason, "handoff", root);
+  }
+  assertEquals(classifyThread(t({ bodies: ["Escalation path drops the error; add a null check."] })).route, "remediate");
+});
+
+test("widened dispute detection: reasoned won't-change replies are disputes (#1749)", () => {
+  for (const body of [`Working as intended — the cache is per request.${AGENT}`, `Not applicable here: the input is validated.${AGENT}`, `No change needed; covered by the caller.${AGENT}`, `Leaving this as-is, the order matters.${AGENT}`, `Out of scope for this PR.${AGENT}`, `Not changing this; it mirrors upstream.${AGENT}`]) {
+    assertEquals(isDisputeReply(body), true, body);
+    assertEquals(classifyThread(t({ bodies: ["x", body] })).route, "escalate", body);
+  }
+  assertEquals(isDisputeReply(`Changed as suggested in abc.${AGENT}`), false);
+});
+
+test("findingKey keeps distinct defects that share a path and a long common prefix apart (#1749)", () => {
+  const prefix = "This function has a problem that should be addressed before merge. ".repeat(4);
+  const a = t({ commentIds: ["1"], bodies: [`${prefix}It leaks a file handle.`] });
+  const b = t({ commentIds: ["2"], bodies: [`${prefix}It swallows the parse error.`] });
+  assertEquals(findingKey(a) === findingKey(b), false);
+  assertEquals(routeThreads([a, b], "o/r", 7).length, 2);
 });

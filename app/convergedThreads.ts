@@ -36,7 +36,7 @@ export function hasClosedDispositionLine(body: string): boolean {
 /** An AFFIRMATIVE statement disputing a finding (a reasoned won't-fix), anchored at the start of a
  * prose line, so a negated explanation ("This was not intentional; fixed") never matches. */
 const DISPUTE_LINE_PATTERN =
-  /^\s*(?:[*_]{1,2})?(?:declined|won'?t fix|will not fix|push(?:ing)? back|(?:i |we )?(?:strongly |respectfully )?disagree|false positive|(?:this |that |it )?(?:is not|isn'?t|'s not) (?:a|an) (?:bug|issue|problem)|not (?:a|an) (?:bug|issue)|(?:this is |it is |it's )?(?:intentional|by design))\b/i;
+  /^\s*(?:[*_]{1,2})?(?:declined|won'?t fix|will not fix|push(?:ing)? back|(?:i |we )?(?:strongly |respectfully )?disagree|false positive|(?:this |that |it )?(?:is not|isn'?t|'s not) (?:a|an) (?:bug|issue|problem)|not (?:a|an) (?:bug|issue)|(?:this is |it is |it's )?(?:intentional|by design)|(?:this is |it is |it's )?(?:working as (?:intended|designed)|expected behaviou?r)|not applicable|no (?:change|fix|action) (?:is )?(?:needed|required|necessary)|(?:leaving|keeping|keep|leave) (?:it|this|that) (?:as[- ]is|unchanged)|(?:this is |it is |it's )?out of scope|won'?t change|will not change|not (?:changing|going to change|fixing|going to fix))\b/i;
 
 /** True iff the reply affirmatively disputes the finding. Only prose lines count: quotes, HTML
  * quotations, fenced/indented code and HTML comments are examples, never a dispute. */
