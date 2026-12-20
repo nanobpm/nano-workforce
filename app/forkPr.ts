@@ -106,7 +106,23 @@ export async function approveForkCiRuns(repo: string, headSha: string, deps: For
 
 export type ForkCiPassDeps = ForkCiDeps & {
   readHead: (repo: string, number: number) => Promise<(PrHeadRefs & { headSha: string | null }) | null>;
+  /** Drop the PR's cached snapshot after an approval (issue #1606), so no later stage in the pass
+   * reuses the pre-approval `ACTION_REQUIRED` rollup if this pass's refresh fails. */
+  invalidate?: (repo: string, number: number) => void;
 };
+
+/** The PR identities whose fork workflow runs this pass approved (issue #1606). */
+export function forkCiApprovedKeys(results: { prKey: string }[]): Set<string> {
+  return new Set(results.map((r) => identityOf(r.prKey)));
+}
+
+/** Issue #1606: a PR whose fork runs were approved in THIS pass reads its just-approved checks as
+ * pending, not failed — a `blocked` verdict on it may be the stale pre-approval `ACTION_REQUIRED`
+ * state (e.g. the post-approval snapshot refresh failed), so it must not be routed to fix-ci. The
+ * next pass re-reads the PR and routes on the real (post-approval) check state. */
+export function holdForForkCiApproval(verdict: string, prKey: string, approved: ReadonlySet<string> | undefined): boolean {
+  return verdict === "blocked" && approved !== undefined && approved.has(identityOf(prKey));
+}
 
 /** Head-repository classification never changes for a PR, so a same-repo verdict is cached to keep
  * the pass from re-reading every tracked PR's head on every poll (one read per PR per process). */
@@ -143,6 +159,7 @@ export async function pollForkCiApprovals(refs: { repo: string; number: number }
       if (approved.length > 0) {
         console.log(`[fork-ci] ${repo}#${number}: approved ${approved.length} workflow run(s) awaiting fork approval`);
         out.push({ prKey: `${repo}#${number}`, approved });
+        deps.invalidate?.(repo, number);
       }
     } catch (err) {
       console.warn(`[fork-ci] ${repo}#${number} list runs: ${err}`);

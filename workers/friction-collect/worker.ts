@@ -8,7 +8,7 @@
 // variables, so the analyst's SLA boundary (`=agentSlaTimeout`) reads the value this step returns.
 import type { AppJobHandler } from "@nanobpm/urban";
 import { AGENT_SLA_TIMEOUT } from "../../app/agentSla.ts";
-import { checkFixes, collectFriction, frictionAppBaseUrl, frictionConfig, frictionGithub, leaseHeldBy } from "../../app/friction.ts";
+import { collectFriction, frictionAppBaseUrl, frictionConfig, frictionGithub } from "../../app/friction.ts";
 
 interface Out extends Record<string, unknown> {
   collectStatus: string;
@@ -52,26 +52,6 @@ const handler: AppJobHandler<Record<string, unknown>, Out> = async (job, app) =>
       openFindings: [],
       agentSlaTimeout: AGENT_SLA_TIMEOUT,
     };
-  }
-  // Issue #1382: a clean (noop) sweep skips the analyst/file path, yet it is exactly the evidence a fix
-  // verification needs — judge fixes here. A `collected` sweep defers the check to pr.friction-file,
-  // AFTER filing persists this sweep's issue coverage, so a post-deploy recurrence the analyst matches
-  // to a fixed issue is seen as a regression instead of the issue being closed as verified.
-  if (res.status === "noop") {
-    try {
-      const fixes = await checkFixes({
-        data: app.data,
-        github,
-        repo: config.repo,
-        verifyRuns: config.verifyRuns,
-        leaseHeld: () => leaseHeldBy(app.data, sweepKey, new Date()),
-        now: new Date(),
-      });
-      if (fixes.regressed.length + fixes.verified.length > 0) app.log.info("friction fix check", { sweepKey, ...fixes });
-    } catch (err) {
-      // The collection is already committed; a failed fix check is retried by the next sweep.
-      app.log.warn("friction fix check failed", { sweepKey, error: String(err) });
-    }
   }
   app.log.info("friction collect", {
     sweepKey,

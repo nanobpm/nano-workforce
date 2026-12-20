@@ -5,6 +5,7 @@ import { assert, assertEquals } from "#test-assert";
 import { readFileSync } from "node:fs";
 import { chartWidthFor, DEFAULT_CHART_WIDTH, MIN_CHART_WIDTH, renderLineChartSvg } from "../pages/velocity/chart.js";
 import { mountCapacity, renderCapacity } from "../pages/velocity/capacity.js";
+import { mountComputeUsage } from "../pages/velocity/compute-usage.js";
 import { mountGithubQuota, renderGithubQuota } from "../pages/velocity/github-quota.js";
 import { mountVelocity, renderChartSvg } from "../pages/velocity/mount.js";
 
@@ -26,7 +27,7 @@ test("full-screen workspaces (board, cockpit) take the full width and keep fill"
 
 test("every Velocity panel is content-sized (no inner scrollbar / clipping)", () => {
   const views = appViews("velocity");
-  assertEquals(views.length, 3);
+  assertEquals(views.length, 5);
   for (const v of views) {
     assertEquals(v.props.height, "content", v.id);
     assert(!("fill" in v.props), `${v.id} must not combine fill with height:content`);
@@ -71,6 +72,7 @@ for (const [name, mount, body] of [
   ["velocity", mountVelocity, { rows: [{ day: "2026-01-01", merged: 1 }] }],
   ["capacity", mountCapacity, { series: [] }],
   ["github-quota", mountGithubQuota, { pool: "graphql", series: [] }],
+  ["compute-usage", mountComputeUsage, { since: "24h", series: [], totals: {}, groups: [], collection: { lagMs: 0, complete: true } }],
 ] as const) {
   test(`${name}: a resize after a failed refresh keeps the error`, async () => {
     const observers: Array<() => void> = [];

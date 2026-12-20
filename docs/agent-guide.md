@@ -167,14 +167,30 @@ ahead; an exclusive request is granted when it is first in the queue and nothing
   covered by a parent hold (below). A PR run already in flight when an exclusive request arrives
   keeps its shared hold and finishes. Runs started before the lock shipped count as
   implicit shared holders until they end.
-- **Covering holds vs. PR-owned rows.** A feature/cell run's hold is retained while its child PR
-  run is live, so an exclusive feature keeps exclusive protection through convergence and merge. A
-  child PR **covered** by such a parent hold creates **no** row of its own (`grantCoveredPrRun`): it
-  runs under the parent's row, so `nwf lock status` shows only the parent's run key, and that is the
-  key to release. Only a PR run with no covering parent acquires its own row under its `pr_key`; that
-  row follows the PR across its convergence/merge instances and is fenced by `process_key`, so a
-  superseded instance's late release never frees its successor's lock. Locks are released on the
-  owning process's terminal and cancel paths (merged, abandoned, cancelled, failed) and by `nwf cancel`.
+- **Covering holds vs. PR-owned rows.** A child PR run is **covered** by its parent's hold when that
+  hold is `held`: the owning feature run (`feature_runs.pr_key`) or the owning plan-fanout run
+  (`plan:<planKey>`, via `plan_tasks.pr_key`/`draft_pr_key`) — see `grantCoveredPrRun`. A queued parent
+  covers nothing yet (the child keeps waiting), and an `exclusive` request is never satisfied by a
+  merely `shared` cover.
+  - *Feature parent.* A child with no PR-owned row stays row-less and runs under the feature's row,
+    so `nwf lock status` shows only the feature's run key, and that is the key to release. If the PR
+    already acquired its own row before the feature association was recorded, that row is kept (and a
+    queued one is granted in place under the cover — `grantRowRedundantUnderCover`), so **both** keys
+    are holders and both must be released. The feature's
+    own `lock-release` passes `retainWhileChildPrLive`, so its hold (and its mode) is **retained** while
+    the child PR run is live — an exclusive feature keeps exclusive protection through convergence and
+    merge — and is freed when the PR run's terminal release finds the PR settled.
+  - *Plan parent.* The plan hold is never retained for, or parked by, one slice. A row-less slice
+    granted under it gets its **own** row under its `pr_key` (its requested mode, `held` — or `queued`
+    if it asked for `exclusive` under the plan's `shared` hold), so it keeps protection after the plan's
+    hold ends. The plan's `plan:` prefix keeps its row and `lock-granted` correlation distinct from a
+    feature run of the same issue key (`lockRunKeyOf`).
+  - *No cover.* The PR run acquires its own row under its `pr_key`.
+
+  A PR-owned row follows the PR across its convergence/merge instances (`rebindRepoLock`) and is fenced
+  by `process_key` (`fencePrOwner` on cancel, plus the incarnation guard on release), so a superseded
+  instance's late release never frees its successor's lock. Locks are released on the owning process's
+  terminal and cancel paths (merged, abandoned, cancelled, failed) and by `nwf cancel`.
 - **Bounded wait (`drainTimeout`).** Each `lock-wait` carries an interrupting timer boundary
   (`lockDrainTimeout`, default `PT6H`). When it fires, a `lock-drain-escalation` asks a human, naming
   the repo: `{ "resolution": "wait" }` waits another round, `{ "resolution": "abandon" }` ends the run
@@ -435,6 +451,26 @@ The merge-stage statuses only ever appear when the run's merge policy is effecti
 `merge` block in `/status` (§0) to distinguish "merge requested but disabled by env"
 (`blockedBy: "env"`) and "waiting for human approval" (`blockedBy: "human-approval"`) from
 "converge-only" (`requested: false`).
+
+### Conflict strategy: merge or rebase (per repo)
+
+When a PR conflicts with or lags its base, the agent that updates the branch — the merge loop's
+`senior:rebase`, and `senior:fix-ci` / the review round when they bring the branch up to date —
+follows ONE per-repo **conflict strategy** (`app/conflictStrategy.ts`). The app resolves it when
+the convergence / merge loop starts, seeds it as `conflictStrategy`, and appends a
+"Conflict strategy (authoritative)" section to the agent's prompt; the agent never chooses it.
+
+- **`merge`** (default): with no conflict, GitHub's update-branch (`PUT /pulls/{n}/update-branch`,
+  pinned to `expected_head_sha`); with a conflict, `git merge origin/<base>` on the work branch,
+  resolve once, run the affected tests, push normally. **Never force-pushes**, so review threads and
+  head-bound markers on earlier commits stay valid.
+- **`rebase`**: rebase in place on the work branch (never a scratch branch or detached HEAD) and
+  push with `--force-with-lease` — for repos that forbid merge commits in PR history.
+
+Resolution order: the operator setting `NANO_CONFLICT_STRATEGY` (`owner/repo=merge;owner/other=rebase`)
+→ the built-in seed (`camunda/camunda` = `rebase`: it forbids merge commits but has no detectable
+rule) → **detection**: `rebase` when the base branch's rules (rulesets) or classic protection include
+`required_linear_history` → otherwise `merge`. A failed detection read falls back to `merge`.
 
 ### Overlap units: areas and edit-anywhere files
 

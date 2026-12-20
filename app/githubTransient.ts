@@ -758,3 +758,39 @@ export function admitFullPass(qs: GithubQuota[], now: Date = new Date()): boolea
   fullPassDeferredSince = null;
   return true;
 }
+
+/** Causes a worker may retry in-process: short blips (a dial / i/o timeout, a connection reset, a
+ * 5xx). Rate limits are excluded — their window outlasts any in-job backoff, so they fall through to
+ * the modelled retry / incident-revival path (issue #1252). */
+const IN_JOB_RETRYABLE: ReadonlySet<GithubFailureCause> = new Set(["network", "timeout", "server"]);
+
+export interface TransientRetryOpts {
+  /** Total attempts including the first (default 4). */
+  attempts?: number;
+  /** Base backoff in ms, doubled per retry (default 1000). */
+  baseDelayMs?: number;
+  sleep?: (ms: number) => Promise<void>;
+  onRetry?: (failure: GithubFailure, attempt: number, delayMs: number) => void;
+}
+
+/** Run a GitHub-calling `fn`, retrying it with exponential backoff while it fails with a TRANSIENT
+ * network/timeout/5xx error (classified by the ONE classifier, {@link classifyGithubError}). A
+ * permanent error (4xx other than 429, a domain error) is rethrown at once; a transient error that
+ * outlasts the budget is rethrown as-is (issue #1628). `fn` must be idempotent. */
+export async function retryTransientGithub<T>(fn: () => Promise<T>, opts: TransientRetryOpts = {}): Promise<T> {
+  const attempts = Math.max(1, opts.attempts ?? 4);
+  const base = opts.baseDelayMs ?? 1000;
+  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      if (attempt >= attempts) throw err;
+      const f = classifyGithubError(err);
+      if (!f.transient || !IN_JOB_RETRYABLE.has(f.cause)) throw err;
+      const delayMs = base * 2 ** (attempt - 1);
+      opts.onRetry?.(f, attempt, delayMs);
+      await sleep(delayMs);
+    }
+  }
+}
