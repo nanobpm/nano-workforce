@@ -47,6 +47,7 @@ import {
 import { type CapacityJob, deriveCapacityState, isAgentJobType, recordCapacitySamples, rollupCapacity } from "./capacity.ts";
 import { afterAssessmentRelease, type CloserLookState, isSameAssessmentWait, NEW_HEAD_TRIGGER, ownedAssessmentWait, readCloserLook, retireAssessmentWait, sameHead, writeCloserLook } from "./closerLook.ts";
 import { loadStewardGrants } from "./closerLookSteward.ts";
+import { fileHotspotIssues, recordConflictObservation } from "./conflictHotspots.ts";
 import { type ConflictStrategy, type ConflictStrategyDeps, renderConflictStrategyBrief, resolveConflictStrategy } from "./conflictStrategy.ts";
 import {
   activeConformanceReviews,
@@ -86,6 +87,7 @@ import {
   classifyMergeability,
   classifyPrLiveness,
   coalesceTitle,
+  createIssue,
   dequeuePr,
   enqueueViaComment,
   ensureFreshHeadRun,
@@ -106,6 +108,8 @@ import {
   fetchPrState,
   fetchReviewThreads,
   fetchTrialMergeAlone,
+  fetchViewerLogin,
+  findIssuesByMarker,
   githubRest,
   hasCopilotWorkStarted,
   hasPendingCopilotReviewer,
@@ -136,6 +140,7 @@ import { type IssueComment, listIssueComments, retryOutstandingIssuePrLinks } fr
 import { pollLineage } from "./lineage.ts";
 import { DEQUEUED_OUTCOME, hasOutstandingQueueEntry, type NativeArmProbe, outstandingQueueEntry, queueObservationGeneration, recordDequeued } from "./mergeAudit.ts";
 import { mergeGroupWaitReason, pendingSkewRoute, recordMergeGroupEviction, routedRow, skewRouteOverride } from "./mergeGroupSkew.ts";
+import { conflictingFilesAgainstBase } from "./mergeTreeCheck.ts";
 import { type RebaseReviewDecision, rebaseReviewDecision, recordRebaseDecision, reviewVerdictClean } from "./rebaseReviewCarry.ts";
 
 /** The GitHub-backed {@link NativeArmProbe} for `prKey` (issue #1140): asked before an expired native
@@ -1552,7 +1557,7 @@ export async function submitPr(
     } finally {
       enrollingByRepo.get(parsed.repo)?.delete(parsed.prKey);
     }
-  }));
+  }, "submit-pr"));
 }
 
 async function submitPrCritical(
@@ -2538,6 +2543,7 @@ export async function startMerge(
         updated_at: now(),
       });
         }),
+        "merge-handoff",
       );
     } catch (err) {
       try {
@@ -5726,6 +5732,45 @@ export async function reconcileStrandedDepsWaiters(
   return woken;
 }
 
+/** Record a merge-loop conflict episode and file split issues for hot files (issue #1498). Never throws. */
+export async function trackConflictHotspot(data: DataLayer, repo: string, number: number, headSha: string, token: string): Promise<void> {
+  try {
+    // The base ref is resolved lazily inside the recorder's first-observation guard (PR #1506 review), so a
+    // repeat observation of an already-recorded DIRTY head makes no metadata request.
+    const baseRef = async () => (await fetchPrMeta(repo, number, token).catch(() => null))?.baseRef ?? null;
+    const recorded = await recordConflictObservation(
+      data,
+      { repo, prNumber: number, headSha, baseRef },
+      (r, n, base, sha) => conflictingFilesAgainstBase(r, n, base, sha, token),
+    );
+    // Filing is NOT gated on a new episode: it runs as its own poller pass (fileConflictHotspotIssues).
+    // Not awaited (PR #1506 review): advisory filing must never delay the poller's merge work.
+    if (recorded) void fileConflictHotspotIssues(data, token);
+  } catch (err) {
+    console.warn(`[hotspots] ${repo}#${number}: ${err}`);
+  }
+}
+
+/** The independent, idempotent split-issue filing pass (issue #1498): every poll, so a failed or
+ * interrupted filing is retried even when no new conflict episode is recorded. Never throws. */
+let filingInFlight = false;
+export async function fileConflictHotspotIssues(data: DataLayer, token: string): Promise<void> {
+  if (filingInFlight) return;
+  filingInFlight = true;
+  try {
+    await fileHotspotIssues(
+      data,
+      (r, title, body) => createIssue(r, title, body, token),
+      (r, marker) => findIssuesByMarker(r, marker, token),
+      { nowMs: Date.now(), filerLogin: () => fetchViewerLogin(token) },
+    );
+  } catch (err) {
+    console.warn(`[hotspots] filing pass: ${err}`);
+  } finally {
+    filingInFlight = false;
+  }
+}
+
 export async function pollMerges(
   data: DataLayer,
   engine: EngineClient,
@@ -5745,6 +5790,11 @@ export async function pollMerges(
   } catch (err) {
     console.error(`[poller] retire-retry: ${err}`);
   }
+  // 0a) Conflict hot-spot split issues (issue #1498): its own idempotent pass, independent of episodes.
+  // Started, NOT awaited (PR #1506 review): the advisory GitHub writes/searches are unbounded in
+  // count, so awaiting them could starve merge/dependency reconciliation. The in-flight guard keeps
+  // at most one pass running; it never throws.
+  void fileConflictHotspotIssues(data, token);
   // 0b) Overlap ordering is soft (issue #1397): re-evaluate it by readiness BEFORE the dependency
   // check, so a ready follower behind a not-ready leader is released (the edge reversed) this pass.
   try {
@@ -5892,6 +5942,16 @@ export async function pollMerges(
       if (pr.merge_requested === 0) {
         console.log(`[poller] merge intent withdrawn (autoMerge=false) -> holding, not merging -> ${prKey}`);
         continue;
+      }
+      // Gate on GitHub's DIRTY state, not the routing verdict: a DIRTY head with a red required check
+      // classifies as `blocked`, yet it is still a conflict episode (PR #1506 review).
+      // Recorded BEFORE the lock gate (PR #1506 review): a failed reacquire must not drop an episode
+      // GitHub already reported — the head may move before the lock is back.
+      if (st.mergeStateStatus === "DIRTY" && st.headRefOid) {
+        // Issue #1498: record the conflict episode with its files (once per head) and file a split
+        // issue for any file that crossed the hot-spot threshold. Fire-and-forget — it never delays
+        // or changes the merge routing below.
+        void trackConflictHotspot(data, repo, Number(number), st.headRefOid, token);
       }
       // LOCK GATE (issue #1316 review): a PR whose shared hold was parked in `waiting_deps` can reach this
       // wait WITHOUT the deps-cleared reacquire — a human answer after `wait-deps-timeout` routes straight

@@ -4,6 +4,7 @@
 import type { AppJobHandler } from "@nanobpm/urban";
 import { abandonTokenFromUrl } from "../../app/abandon.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { withMergePolicyLock } from "../../app/mergePolicyLock.ts";
 import { maybeStartRetro } from "../../app/retro.ts";
 import { AUTO_MERGE, ensurePr, startMerge } from "../../app/service.ts";
@@ -132,4 +133,4 @@ const handler: AppJobHandler<In> = async (job, app) => {
   return { finalizeStatus: status };
 };
 
-export default handler;
+export default retryingGithubWorker(handler);

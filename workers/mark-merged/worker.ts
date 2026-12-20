@@ -9,6 +9,7 @@
 // written only on explicit GitHub confirmation. The incident is retryable, so a blip only delays.
 import type { AppJobHandler } from "@nanobpm/urban";
 import { confirmMergedOnGitHub } from "../../app/github.ts";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { recordMergeVerified } from "../../app/mergedTruth.ts";
 import { parsePr } from "../../app/prParse.ts";
 import { releasePrRunLock } from "../../app/repoLockStore.ts";
@@ -54,4 +55,4 @@ export function makeHandler(confirm: ConfirmMerged = confirmMergedOnGitHub): App
 }
 
 const handler = makeHandler();
-export default handler;
+export default retryingGithubWorker(handler);

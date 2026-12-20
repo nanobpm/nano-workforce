@@ -8,6 +8,7 @@ import { assert, assertEquals, assertRejects } from "#test-assert";
 import type { AgentHistoryRecord, DataLayer, EngineClient } from "@nanobpm/urban";
 import { bootPreMigrated } from "#test-boot";
 import {
+  buildDigest,
   acquireLease,
   addOutage,
   captureFrictionFromJob,
@@ -27,6 +28,7 @@ import {
   normaliseMessage,
   observedSignalCounts,
   parseFindings,
+  recordFiled,
   recordIssueSignals,
   replayAndRelease,
   replayFailedFilings,
@@ -241,6 +243,53 @@ test("recordIssueSignals with a holder writes coverage only while that holder's 
     assertEquals(issuesCoveringSignals(data, CONFIG.repo, ["fp"]), [], "a superseded or expired holder writes nothing");
     await recordIssueSignals(data, CONFIG.repo, 9, ["fp"], now, "S1");
     assertEquals(issuesCoveringSignals(data, CONFIG.repo, ["fp"]), [9]);
+  });
+});
+
+test("a create that outlives lease loss still records its coverage, so a reworded successor finding recurs instead of duplicating", async () => {
+  await withData(async (data) => {
+    await insertSignal(data, "a", "fp1", "2026-12-17T03:42:00.000Z");
+    await insertSignal(data, "b", "fp1", "2026-12-17T03:48:00.000Z");
+    const t0 = new Date("2026-01-02T00:00:00.000Z");
+    await data
+      .open()
+      .exec("INSERT INTO friction_sweep_lock (id, holder, expires_at, acquired_at, updated_at) VALUES ('sweep', 'S1', ?, ?, ?)", [
+        "2026-01-02T01:00:00.000Z",
+        t0.toISOString(),
+        t0.toISOString(),
+      ]);
+    // S1 checks the lease, then its createIssue commits on GitHub while a successor S2 takes over.
+    const { github } = githubStub();
+    const slow: FrictionGithub = {
+      ...github,
+      createIssue: async (r, i) => {
+        const made = await github.createIssue(r, i);
+        await data.open().exec("UPDATE friction_sweep_lock SET holder = 'S2' WHERE id = 'sweep'");
+        return made;
+      },
+    };
+    const base = {
+      config: CONFIG,
+      window: { start: "W0", end: "W1" },
+      observed: (f: readonly string[]) => observedSignalCounts(data, "S1", f),
+      evidenceLinks: () => [],
+      issuesForSignals: (f: readonly string[]) => issuesCoveringSignals(data, CONFIG.repo, f),
+    };
+    const first = parseFindings([{ fingerprint: "slug-a", title: "T", occurrences: 2, runs: 2, fixSurface: "prompt", targetRepo: "o/r", signalFingerprints: ["fp1"] }]).findings;
+    await fileFindings(
+      { ...base, github: slow, leaseHeld: HELD, recordIssueSignals: (n, f, created) => recordIssueSignals(data, CONFIG.repo, n, f, t0, created ? undefined : "S1") },
+      first,
+    );
+    assertEquals(issuesCoveringSignals(data, CONFIG.repo, ["fp1"]), [50], "the committed issue keeps its coverage after lease loss");
+    // The successor files the same signals under a reworded slug: it must recur on #50, not create.
+    const open = [{ number: 50, url: "https://github.com/acme/friction/issues/50", title: "T", body: fingerprintMarker("slug-a"), state: "open" }];
+    const two = githubStub(open);
+    const res = await fileFindings(
+      { ...base, github: two.github, leaseHeld: HELD, recordIssueSignals: (n, f, created) => recordIssueSignals(data, CONFIG.repo, n, f, t0, created ? undefined : "S2") },
+      parseFindings([{ fingerprint: "slug-b", title: "T2", occurrences: 2, runs: 2, fixSurface: "prompt", targetRepo: "o/r", signalFingerprints: ["fp1"] }]).findings,
+    );
+    assertEquals(two.calls, ["comment:50"]);
+    assertEquals(res.created.length, 0);
   });
 });
 
@@ -959,5 +1008,327 @@ test("issue #1526 review: a release after a successful collection verifies a cle
     const fixes: { verified?: number[] }[] = [];
     assert(await replayAndRelease(data, "C2", { github, config: CONFIG }, () => now, () => {}, (r) => fixes.push(r as { verified?: number[] })));
     assertEquals(fixes[0]?.verified, [9]);
+  });
+});
+
+test("issue #1623: a sweep left `collected` by an analyst timeout is resumed by the next sweep's analysis", async () => {
+  await withData(async (data) => {
+    const empty = {
+      searchAgentInstancesPage: async () => ({ items: [], page: {} }),
+      searchAgentInstanceHistoryPage: async () => ({ items: [], page: {} }),
+      searchJobs: async () => [],
+      searchIncidents: async () => [],
+    } as never;
+    // Sweep T1 collected a post-deploy signal; its analyst SLA elapsed, so it stays `collected`.
+    await data
+      .open()
+      .exec("INSERT INTO friction_sweeps (sweep_key, window_start, window_end, status, runs_swept, signal_count, digest, created_at, updated_at) VALUES ('T1', ?, ?, 'collected', 1, 1, 'd', ?, ?)", [
+        "2026-01-01T00:00:00.000Z",
+        "2026-01-01T12:00:00.000Z",
+        "2026-01-01T12:00:00.000Z",
+        "2026-01-01T12:00:00.000Z",
+      ]);
+    await insertSignal(data, "stranded", "fp-stranded", "2026-01-01T06:00:00.000Z", "T1");
+    // A pending fix for a DIFFERENT fingerprint, with enough clean post-deploy runs to verify: it must
+    // stay pending (never closed) while T1's analysis is unfinished (`unanalysed` fails closed).
+    await recordIssueSignals(data, CONFIG.repo, 9, ["fp-other"]);
+    await markFixed(data, { repo: CONFIG.repo, issue: 9, version: "v1.2.0", deployedAt: "2025-12-31T00:00:00Z" });
+    await insertRuns(data, "after", "2025-12-31T00:05:00.000Z", 5);
+    // T1's release step (reached via the analyst-SLA boundary) marks it `unanalysed`.
+    const t1Now = new Date("2026-01-01T12:30:00.000Z");
+    assertEquals((await acquireLease(data, empty, "T1", t1Now, CONFIG.leaseMs)).acquired, true);
+    const { github, calls } = githubStub();
+    const fixes: unknown[] = [];
+    assert(await replayAndRelease(data, "T1", { github, config: CONFIG }, () => t1Now, () => {}, (r) => fixes.push(r)));
+    assertEquals(fixes, [], "no fix is verified (or regressed) while T1 is unanalysed");
+    assert(!calls.includes("close:9"), calls.join(","));
+    const again = await checkFixes({ data, github, repo: CONFIG.repo, verifyRuns: 3, leaseHeld: HELD, now: new Date("2026-01-01T13:00:00Z") });
+    assertEquals(again.verified, []);
+    assertEquals(again.pending, [9]);
+    assert(!calls.includes("close:9"), calls.join(","));
+    assertEquals(data.source().db.all<{ status: string }>("SELECT status FROM friction_sweeps WHERE sweep_key = 'T1'")[0]?.status, "unanalysed");
+    // The next sweep finds nothing new, yet must re-run analysis over T1's stranded signals.
+    const res = await collectFriction({ data, engine: empty, sweepKey: "S2", now: new Date("2026-01-02T00:00:00.000Z"), config: CONFIG, baseUrl: "http://h" });
+    assertEquals(res.status, "collected");
+    assertEquals(res.signalCount, 1);
+    assert(res.digest.includes("fp-stranded"), res.digest);
+    const sweeps = new Map(data.source().db.all<{ sweep_key: string; status: string }>("SELECT sweep_key, status FROM friction_sweeps").map((r) => [r.sweep_key, r.status]));
+    assertEquals(sweeps.get("T1"), "resumed");
+    assertEquals(sweeps.get("S2"), "collected");
+    assertEquals(observedSignalCounts(data, "S2", ["fp-stranded"]).occurrences, 1, "the filer recounts the adopted signals under the resuming sweep");
+  });
+});
+
+test("issue #1623 review: inactive `collected` sweeps (released pre-upgrade or lease expired) are adopted; a live analyst's is not", async () => {
+  await withData(async (data) => {
+    const empty = {
+      searchAgentInstancesPage: async () => ({ items: [], page: {} }),
+      searchAgentInstanceHistoryPage: async () => ({ items: [], page: {} }),
+      searchJobs: async () => [],
+      searchIncidents: async () => [],
+    } as never;
+    const insertSweep = (key: string, start: string, end: string) =>
+      data
+        .open()
+        .exec("INSERT INTO friction_sweeps (sweep_key, window_start, window_end, status, runs_swept, signal_count, digest, created_at, updated_at) VALUES (?, ?, ?, 'collected', 1, 1, 'd', ?, ?)", [key, start, end, end, end]);
+    // OLD: released before the `unanalysed` marker existed (no lease at all).
+    await insertSweep("OLD", "2025-12-01T00:00:00.000Z", "2026-01-01T06:00:00.000Z");
+    await insertSignal(data, "old", "fp-old", "2026-01-01T03:00:00.000Z", "OLD");
+    // EXP: its lease expired before its release step ran.
+    await insertSweep("EXP", "2026-01-01T06:00:00.000Z", "2026-01-01T12:00:00.000Z");
+    await insertSignal(data, "exp", "fp-exp", "2026-01-01T09:00:00.000Z", "EXP");
+    assertEquals((await acquireLease(data, empty, "EXP", new Date("2026-01-01T12:00:00.000Z"), CONFIG.leaseMs)).acquired, true);
+    const s2Now = new Date("2026-01-01T12:00:00.000Z").getTime() + CONFIG.leaseMs + 60_000;
+    const res = await collectFriction({ data, engine: empty, sweepKey: "S2", now: new Date(s2Now), config: CONFIG, baseUrl: "http://h" });
+    assertEquals(res.status, "collected");
+    assertEquals(res.signalCount, 2);
+    assertEquals(res.windowStart, "2025-12-01T00:00:00.000Z", "the returned window spans the adopted sweeps");
+    const rows = new Map(data.source().db.all<{ sweep_key: string; status: string; window_start: string }>("SELECT sweep_key, status, window_start FROM friction_sweeps").map((r) => [r.sweep_key, r]));
+    assertEquals(rows.get("OLD")?.status, "resumed");
+    assertEquals(rows.get("EXP")?.status, "resumed");
+    assertEquals(rows.get("S2")?.window_start, "2025-12-01T00:00:00.000Z", "the persisted window spans the adopted sweeps");
+
+    // S2 times out too (left `collected`, lease expired): S3 adopts it and keeps the ORIGINAL start.
+    // Meanwhile LIVE holds an unexpired lease while still `collected`: it must not be adopted.
+    const liveAt = new Date(s2Now + CONFIG.leaseMs + 60_000);
+    await insertSweep("LIVE", "2026-01-02T00:00:00.000Z", "2026-01-02T01:00:00.000Z");
+    await insertSignal(data, "live", "fp-live", "2026-01-02T00:30:00.000Z", "LIVE");
+    assertEquals((await acquireLease(data, empty, "LIVE", liveAt, CONFIG.leaseMs)).acquired, true);
+    const res3 = await collectFriction({ data, engine: empty, sweepKey: "S3", now: liveAt, config: CONFIG, baseUrl: "http://h" });
+    assertEquals(res3.windowStart, "2025-12-01T00:00:00.000Z", "a second timeout keeps the original analysis start");
+    assertEquals(res3.signalCount, 2);
+    assert(!res3.digest.includes("fp-live"), res3.digest);
+    const after = new Map(data.source().db.all<{ sweep_key: string; status: string }>("SELECT sweep_key, status FROM friction_sweeps").map((r) => [r.sweep_key, r.status]));
+    assertEquals(after.get("S2"), "resumed");
+    assertEquals(after.get("LIVE"), "collected");
+  });
+});
+
+test("issue #1623 review: stranded sweeps are adopted only while the digest stays untruncated; the rest stay stranded", async () => {
+  await withData(async (data) => {
+    const empty = {
+      searchAgentInstancesPage: async () => ({ items: [], page: {} }),
+      searchAgentInstanceHistoryPage: async () => ({ items: [], page: {} }),
+      searchJobs: async () => [],
+      searchIncidents: async () => [],
+    } as never;
+    const insertUnanalysed = (key: string, start: string, end: string) =>
+      data
+        .open()
+        .exec("INSERT INTO friction_sweeps (sweep_key, window_start, window_end, status, runs_swept, signal_count, digest, created_at, updated_at) VALUES (?, ?, ?, 'unanalysed', 1, 1, 'd', ?, ?)", [key, start, end, end, end]);
+    await insertUnanalysed("A", "2026-01-01T00:00:00.000Z", "2026-01-01T06:00:00.000Z");
+    await insertSignal(data, "a", "fp-a", "2026-01-01T03:00:00.000Z", "A");
+    await insertUnanalysed("B", "2026-01-01T06:00:00.000Z", "2026-01-01T12:00:00.000Z");
+    await insertSignal(data, "b", "fp-b", "2026-01-01T09:00:00.000Z", "B");
+    // A budget that fits A's group alone (one excerpt) but not A + B: adopting B would omit a group.
+    const now = new Date("2026-01-01T12:00:00.000Z");
+    const aOnly = buildDigest(
+      { start: "2026-01-01T00:00:00.000Z", end: now.toISOString() },
+      [{ id: "a", kind: "tool_error", runKey: "pi:a", runUrl: "https://example.com/run/a", fingerprint: "fp-a", excerpt: "x", occurredAt: "2026-01-01T03:00:00.000Z" }],
+      [],
+      1_000_000,
+    );
+    const res = await collectFriction({ data, engine: empty, sweepKey: "S", now, config: { ...CONFIG, digestMaxChars: aOnly.length + 80 }, baseUrl: "http://h" });
+    assert(res.digest.includes("fp-a") && !res.digest.includes("[digest truncated]"), res.digest);
+    assert(!res.digest.includes("fp-b"), res.digest);
+    const rows = new Map(data.source().db.all<{ sweep_key: string; status: string }>("SELECT sweep_key, status FROM friction_sweeps").map((r) => [r.sweep_key, r.status]));
+    assertEquals(rows.get("A"), "resumed");
+    assertEquals(rows.get("B"), "unanalysed", "the overflowing sweep stays stranded for a later sweep");
+    assertEquals(data.source().db.all<{ sweep_key: string }>("SELECT sweep_key FROM friction_signals WHERE id = ?", ["b"])[0]?.sweep_key, "B");
+  });
+});
+
+test("issue #1623 review: fresh signals filling the budget never starve the oldest stranded sweep; an overflowing later one is skipped, not a barrier", async () => {
+  await withData(async (data) => {
+    const empty = {
+      searchAgentInstancesPage: async () => ({ items: [], page: {} }),
+      searchAgentInstanceHistoryPage: async () => ({ items: [], page: {} }),
+      searchJobs: async () => [],
+      searchIncidents: async () => [],
+    } as never;
+    const insertUnanalysed = (key: string, start: string, end: string) =>
+      data
+        .open()
+        .exec("INSERT INTO friction_sweeps (sweep_key, window_start, window_end, status, runs_swept, signal_count, digest, created_at, updated_at) VALUES (?, ?, ?, 'unanalysed', 1, 1, 'd', ?, ?)", [key, start, end, end, end]);
+    await insertUnanalysed("A", "2026-01-01T00:00:00.000Z", "2026-01-01T01:00:00.000Z");
+    await insertSignal(data, "a", "fp-a", "2026-01-01T00:30:00.000Z", "A");
+    await insertUnanalysed("B", "2026-01-01T01:00:00.000Z", "2026-01-01T02:00:00.000Z");
+    for (let i = 0; i < 40; i++) await insertSignal(data, `b${i}`, `fp-b${i}`, "2026-01-01T01:30:00.000Z", "B");
+    await insertUnanalysed("C", "2026-01-01T02:00:00.000Z", "2026-01-01T03:00:00.000Z");
+    await insertSignal(data, "c", "fp-c", "2026-01-01T02:30:00.000Z", "C");
+    // Consecutive collects, each with FRESH signals that alone overflow a small budget.
+    let now = new Date("2026-01-01T12:00:00.000Z");
+    const statusOf = () => new Map(data.source().db.all<{ sweep_key: string; status: string }>("SELECT sweep_key, status FROM friction_sweeps").map((r) => [r.sweep_key, r.status]));
+    // Letters, not digits: `normaliseMessage` folds digits to `<n>`, so numeric-only suffixes would
+    // collapse into ONE group and never exhaust the budget.
+    const word = (n: number): string => n.toString(26).replace(/[0-9a-p]/g, (c) => String.fromCharCode(97 + Number.parseInt(c, 26)));
+    const seen = new Set<string>();
+    for (let pass = 0; pass < 12 && statusOf().get("C") !== "resumed"; pass++) {
+      for (let i = 0; i < 30; i++)
+        await captureFrictionFromJob(data, { processInstanceKey: `P${pass}-${i}`, jobKey: `J${pass}-${i}`, variables: { friction: [{ what: `fresh ${word(pass * 100 + i)} ${"y".repeat(200)}`, surface: "AGENTS.md" }] } }, new Date(now.getTime() - 60_000));
+      const res = await collectFriction({ data, engine: empty, sweepKey: `S${pass}`, now, config: { ...CONFIG, digestMaxChars: 2000 }, baseUrl: "http://h" });
+      // Fresh groups that would not fit are carried to an `unanalysed` sweep, so S's own digest shows all it stores.
+      assert(data.source().db.all("SELECT 1 FROM friction_signals WHERE sweep_key = ?", [`S${pass}#carry`]).length > 0, "fresh groups alone overflow the budget");
+      // Every stranded signal this sweep adopted is SHOWN to the analyst.
+      for (const r of data.source().db.all<{ fingerprint: string }>("SELECT fingerprint FROM friction_signals WHERE sweep_key = ? AND fingerprint LIKE 'fp-%'", [`S${pass}`])) {
+        assert(res.digest.includes(`\`${r.fingerprint}\` · `), `adopted ${r.fingerprint} must be in the digest`);
+        seen.add(r.fingerprint);
+      }
+      now = new Date(now.getTime() + 3_600_000);
+    }
+    assertEquals(seen.size, 42, "every stranded signal is eventually shown");
+    const rows = statusOf();
+    assertEquals(rows.get("A"), "resumed", "the oldest stranded sweep is adopted despite a full budget");
+    assertEquals(rows.get("B"), "resumed", "then the next-oldest becomes the oldest and is adopted");
+    assertEquals(rows.get("C"), "resumed");
+  });
+});
+
+test("issue #1623 review: an overflowing stranded sweep does not block a later one that fits", async () => {
+  await withData(async (data) => {
+    const empty = {
+      searchAgentInstancesPage: async () => ({ items: [], page: {} }),
+      searchAgentInstanceHistoryPage: async () => ({ items: [], page: {} }),
+      searchJobs: async () => [],
+      searchIncidents: async () => [],
+    } as never;
+    const insertUnanalysed = (key: string, start: string, end: string) =>
+      data
+        .open()
+        .exec("INSERT INTO friction_sweeps (sweep_key, window_start, window_end, status, runs_swept, signal_count, digest, created_at, updated_at) VALUES (?, ?, ?, 'unanalysed', 1, 1, 'd', ?, ?)", [key, start, end, end, end]);
+    await insertUnanalysed("A", "2026-01-01T00:00:00.000Z", "2026-01-01T01:00:00.000Z");
+    await insertSignal(data, "a", "fp-a", "2026-01-01T00:30:00.000Z", "A");
+    await insertUnanalysed("B", "2026-01-01T01:00:00.000Z", "2026-01-01T02:00:00.000Z");
+    for (let i = 0; i < 40; i++) await insertSignal(data, `b${i}`, `fp-b${i}`, "2026-01-01T01:30:00.000Z", "B");
+    await insertUnanalysed("C", "2026-01-01T02:00:00.000Z", "2026-01-01T03:00:00.000Z");
+    await insertSignal(data, "c", "fp-c", "2026-01-01T02:30:00.000Z", "C");
+    const now = new Date("2026-01-01T12:00:00.000Z");
+    const res = await collectFriction({ data, engine: empty, sweepKey: "S", now, config: { ...CONFIG, digestMaxChars: 1500 }, baseUrl: "http://h" });
+    assert(res.digest.includes("fp-a") && res.digest.includes("fp-c") && !res.digest.includes("[digest truncated]"), res.digest);
+    const rows = new Map(data.source().db.all<{ sweep_key: string; status: string }>("SELECT sweep_key, status FROM friction_sweeps").map((r) => [r.sweep_key, r.status]));
+    assertEquals(rows.get("A"), "resumed");
+    assertEquals(rows.get("B"), "unanalysed");
+    assertEquals(rows.get("C"), "resumed");
+  });
+});
+
+test("issue #1623 review: a stranded sweep failed by an in-flight filing during collect is not adopted (signals stay for replay)", async () => {
+  await withData(async (data) => {
+    const empty = {
+      searchAgentInstancesPage: async () => ({ items: [], page: {} }),
+      searchAgentInstanceHistoryPage: async () => ({ items: [], page: {} }),
+      searchJobs: async () => [],
+      searchIncidents: async () => [],
+    } as never;
+    await data
+      .open()
+      .exec("INSERT INTO friction_sweeps (sweep_key, window_start, window_end, status, runs_swept, signal_count, digest, created_at, updated_at) VALUES ('T1', ?, ?, 'unanalysed', 1, 1, 'd', ?, ?)", [
+        "2026-01-01T00:00:00.000Z",
+        "2026-01-01T12:00:00.000Z",
+        "2026-01-01T12:00:00.000Z",
+        "2026-01-01T12:00:00.000Z",
+      ]);
+    await insertSignal(data, "stranded", "fp-stranded", "2026-01-01T06:00:00.000Z", "T1");
+    const { github } = githubStub();
+    const kept = parseFindings([{ fingerprint: "slug", title: "T", occurrences: 1, runs: 1, fixSurface: "prompt", targetRepo: "o/r", signalFingerprints: ["fp-stranded"] }]).findings;
+    // The expired holder's filing fails T1 while the collect awaits the open-findings listing.
+    github.listOpenIssues = async () => {
+      await markFailed(data, "T1", "boom", new Date("2026-01-01T23:00:00Z"), kept);
+      return [];
+    };
+    const res = await collectFriction({ data, engine: empty, sweepKey: "S2", now: new Date("2026-01-02T00:00:00.000Z"), config: CONFIG, baseUrl: "http://h", github });
+    assertEquals(res.status, "superseded");
+    const t1 = data.source().db.all<{ status: string }>("SELECT status FROM friction_sweeps WHERE sweep_key = 'T1'")[0];
+    assertEquals(t1?.status, "failed");
+    assertEquals(data.source().db.all<{ n: number }>("SELECT COUNT(*) AS n FROM friction_signals WHERE sweep_key = 'T1'")[0]?.n, 1, "T1 keeps its signals for the replay recount");
+    assertEquals(data.source().db.all<{ n: number }>("SELECT COUNT(*) AS n FROM friction_sweeps WHERE sweep_key = 'S2'")[0]?.n, 0);
+  });
+});
+
+test("issue #1623 review: a late filing outcome from an expired holder never overwrites an adopted (`resumed`) sweep", async () => {
+  await withData(async (data) => {
+    const at = "2026-01-01T06:00:00.000Z";
+    for (const key of ["LATE_FAIL", "LATE_FILED"]) {
+      await data
+        .open()
+        .exec("INSERT INTO friction_sweeps (sweep_key, window_start, window_end, status, runs_swept, signal_count, digest, created_at, updated_at) VALUES (?, ?, ?, 'resumed', 1, 1, 'd', ?, ?)", [key, at, at, at, at]);
+    }
+    await markFailed(data, "LATE_FAIL", "boom", new Date("2026-01-01T07:00:00.000Z"), [
+      { fingerprint: "fp", title: "t", body: "b", occurrences: 3, kind: "error" } as never,
+    ]);
+    await recordFiled(data, "LATE_FILED", { created: ["https://github.com/o/r/issues/1"], updated: [], skipped: 0 }, "2026-01-01T07:00:00.000Z");
+    const rows = new Map(data.source().db.all<{ sweep_key: string; status: string; findings: string | null }>("SELECT sweep_key, status, findings FROM friction_sweeps").map((r) => [r.sweep_key, r]));
+    assertEquals(rows.get("LATE_FAIL")?.status, "resumed");
+    assertEquals(rows.get("LATE_FAIL")?.findings, null, "a stale failure keeps no replayable findings on the adopted sweep");
+    assertEquals(rows.get("LATE_FILED")?.status, "resumed");
+  });
+});
+
+test("issue #1623 review: a late filed/failed outcome never finalizes a partially adopted sweep (its unseen signals stay recoverable)", async () => {
+  await withData(async (data) => {
+    const empty = {
+      searchAgentInstancesPage: async () => ({ items: [], page: {} }),
+      searchAgentInstanceHistoryPage: async () => ({ items: [], page: {} }),
+      searchJobs: async () => [],
+      searchIncidents: async () => [],
+    } as never;
+    const end = "2026-01-01T01:00:00.000Z";
+    await data
+      .open()
+      .exec("INSERT INTO friction_sweeps (sweep_key, window_start, window_end, status, runs_swept, signal_count, digest, created_at, updated_at) VALUES ('P', '2026-01-01T00:00:00.000Z', ?, 'unanalysed', 1, 1, 'd', ?, ?)", [end, end, end]);
+    for (let i = 0; i < 40; i++) await insertSignal(data, `p${i}`, `fp-p${i}`, "2026-01-01T00:30:00.000Z", "P");
+    const now = new Date("2026-01-01T12:00:00.000Z");
+    await collectFriction({ data, engine: empty, sweepKey: "S", now, config: { ...CONFIG, digestMaxChars: 1500 }, baseUrl: "http://h" });
+    const left = () => data.source().db.all<{ n: number }>("SELECT COUNT(*) AS n FROM friction_signals WHERE sweep_key = 'P'")[0]?.n ?? 0;
+    const remaining = left();
+    assert(remaining > 0 && remaining < 40, `expected a partial drain, ${remaining} left`);
+    // The expired holder's in-flight create succeeds (or fails) late.
+    await recordFiled(data, "P", { created: ["https://github.com/o/r/issues/1"], updated: [], skipped: 0 }, "2026-01-01T12:01:00.000Z");
+    await markFailed(data, "P", "boom", new Date("2026-01-01T12:02:00.000Z"), [{ fingerprint: "fp", title: "t", body: "b", occurrences: 3, kind: "error" } as never]);
+    const row = data.source().db.all<{ status: string; findings: string | null }>("SELECT status, findings FROM friction_sweeps WHERE sweep_key = 'P'")[0];
+    assertEquals(row?.status, "unanalysed", "a partially adopted sweep stays stranded for recovery");
+    assertEquals(row?.findings, null);
+    // The next collect still adopts the unseen remainder.
+    await collectFriction({ data, engine: empty, sweepKey: "S2", now: new Date("2026-01-01T13:00:00.000Z"), config: { ...CONFIG, digestMaxChars: 1500 }, baseUrl: "http://h" });
+    assert(left() < remaining, "the remainder is adopted by a later collect");
+  });
+});
+
+test("issue #1623 review: fresh groups pushed out by adopted stranded work stay eligible after this sweep is filed", async () => {
+  await withData(async (data) => {
+    const empty = {
+      searchAgentInstancesPage: async () => ({ items: [], page: {} }),
+      searchAgentInstanceHistoryPage: async () => ({ items: [], page: {} }),
+      searchJobs: async () => [],
+      searchIncidents: async () => [],
+    } as never;
+    await data
+      .open()
+      .exec("INSERT INTO friction_sweeps (sweep_key, window_start, window_end, status, runs_swept, signal_count, digest, created_at, updated_at) VALUES ('A', ?, ?, 'unanalysed', 1, 1, 'd', ?, ?)", [
+        "2026-01-01T00:00:00.000Z",
+        "2026-01-01T01:00:00.000Z",
+        "2026-01-01T01:00:00.000Z",
+        "2026-01-01T01:00:00.000Z",
+      ]);
+    await insertSignal(data, "a", `fp-a-${"q".repeat(600)}`, "2026-01-01T00:30:00.000Z", "A");
+    const now = new Date("2026-01-01T12:00:00.000Z");
+    const word = (n: number): string => n.toString(26).replace(/[0-9a-p]/g, (c) => String.fromCharCode(97 + Number.parseInt(c, 26)));
+    for (let i = 0; i < 20; i++)
+      await captureFrictionFromJob(data, { processInstanceKey: `P${i}`, jobKey: `J${i}`, variables: { friction: [{ what: `fresh ${word(i)} ${"y".repeat(200)}`, surface: "AGENTS.md" }] } }, new Date(now.getTime() - 60_000));
+    const res = await collectFriction({ data, engine: empty, sweepKey: "S", now, config: { ...CONFIG, digestMaxChars: 2000 }, baseUrl: "http://h" });
+    assert(!res.digest.includes("[digest truncated]"), "omitted fresh groups are carried, not cut from S's digest");
+    const db = data.source().db;
+    // Every signal stored on S was shown; the rest are carried on an `unanalysed` sweep.
+    for (const r of db.all<{ fingerprint: string }>("SELECT fingerprint FROM friction_signals WHERE sweep_key = 'S'"))
+      assert(res.digest.includes(`\`${r.fingerprint}\` · `), `${r.fingerprint} stored on S must be in its digest`);
+    const carried = db.all<{ id: string }>("SELECT id FROM friction_signals WHERE sweep_key = 'S#carry'");
+    assert(carried.length > 0, "omitted fresh signals are carried");
+    assertEquals(db.all<{ status: string }>("SELECT status FROM friction_sweeps WHERE sweep_key = 'S#carry'")[0]?.status, "unanalysed");
+    // S files successfully; an empty collect then adopts the carried signals.
+    await db.exec("UPDATE friction_sweeps SET status = 'filed' WHERE sweep_key = 'S'");
+    const next = await collectFriction({ data, engine: empty, sweepKey: "S2", now: new Date(now.getTime() + 3_600_000), config: { ...CONFIG, digestMaxChars: 100_000 }, baseUrl: "http://h" });
+    assertEquals(next.status, "collected");
+    assertEquals(db.all<{ n: number }>("SELECT COUNT(*) AS n FROM friction_signals WHERE sweep_key = 'S2'")[0]?.n, carried.length, "every carried signal is re-analysed");
+    assertEquals(db.all<{ status: string }>("SELECT status FROM friction_sweeps WHERE sweep_key = 'S#carry'")[0]?.status, "resumed");
   });
 });
