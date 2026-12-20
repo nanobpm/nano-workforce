@@ -141,7 +141,7 @@ test("maybeEnsureFreshHeadRun: a successful close+reopen records the head, repla
 });
 
 test("maybeEnsureFreshHeadRun: an nwf-closed PR is reopened on the next pass, never re-nudged", async () => {
-  const seed = prRow({ fresh_head_run_head: reopenPendingMarker("h1") });
+  const seed = prRow({ fresh_head_run_head: reopenClosedMarker("h1") });
   const { data, row } = memData(seed);
   const nudges: string[] = [];
   const ret = await maybeEnsureFreshHeadRun(
@@ -160,14 +160,30 @@ test("maybeEnsureFreshHeadRun: an nwf-closed PR is reopened on the next pass, ne
 });
 
 test("maybeEnsureFreshHeadRun: an nwf-closed PR that still won't reopen keeps its marker", async () => {
-  const seed = prRow({ fresh_head_run_head: reopenPendingMarker("h1") });
+  const seed = prRow({ fresh_head_run_head: reopenClosedMarker("h1") });
   const { data, row } = memData(seed);
   const ret = await maybeEnsureFreshHeadRun(
     data, "o/r", 1, "o/r#1", REOPEN, "waiting", state({ state: "closed" }), seed,
     async () => true, async () => false, async () => 0, async () => false,
   );
   assertEquals(ret, false);
-  assertEquals(row().fresh_head_run_head, reopenPendingMarker("h1"));
+  assertEquals(row().fresh_head_run_head, reopenClosedMarker("h1"));
+});
+
+test("maybeEnsureFreshHeadRun: a CLOSED PR on the intent-only marker is never reopened (close never landed) — PR #1673 review", async () => {
+  const seed = prRow({ fresh_head_run_head: reopenPendingMarker("h1") });
+  const { data, row } = memData(seed);
+  let reopened = 0;
+  const ret = await maybeEnsureFreshHeadRun(
+    data, "o/r", 1, "o/r#1", REOPEN, "waiting", state({ state: "closed" }), seed,
+    async () => true, async () => false, async () => 0,
+    async () => {
+      reopened++;
+      return true;
+    },
+  );
+  assertEquals([ret, reopened], [false, 0]);
+  assertEquals(row().fresh_head_run_head, null);
 });
 
 test("maybeEnsureFreshHeadRun: an OPEN PR on the intent-only marker (close never landed) is re-nudged, not recorded", async () => {

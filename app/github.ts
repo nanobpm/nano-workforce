@@ -3651,7 +3651,14 @@ async function ensureFreshHeadRunUnfenced(
       // silently abandoned finished work. Retry with backoff; if it still fails report "closed" so
       // the caller keeps its reopen-pending marker and the merge path reopens or escalates.
       if (onClosing) await onClosing();
-      await gh(["pr", "close", n, "--repo", repo]);
+      try {
+        await gh(["pr", "close", n, "--repo", repo]);
+      } catch (err) {
+        // Ambiguous close (e.g. a timeout after GitHub applied it): confirm it landed by re-reading the
+        // state; only a verified CLOSED state records the confirmed-close marker (PR #1673 review).
+        const state = (await gh(["pr", "view", n, "--repo", repo, "--json", "state", "--jq", ".state"]).catch(() => "")).trim();
+        if (state !== "CLOSED") throw err;
+      }
       if (onClosed) await onClosed().catch(() => undefined);
       return (await reopenPullRequestWithRetryUnfenced(repo, n, reopenOpts ?? { gh })) ? true : "closed";
     }

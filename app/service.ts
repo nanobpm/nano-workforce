@@ -2263,6 +2263,10 @@ async function submitPrCritical(
             // Publish the fresh run's identity in the SAME write as the status flip (may be null if the
             // instance could not be created — a phantom row a retry re-enrolls, as on first submit).
             process_key: processKey,
+            // Reopen ownership is run-scoped (PR #1673 review): a replaced run's close+reopen marker must
+            // never authorise the fresh run to reopen a PR a person closes later. Other nudge markers
+            // (head/toggle) carry over unchanged. A rollback restores `prior` wholesale, marker included.
+            ...(parseReopenPending(existing.fresh_head_run_head) !== null ? { fresh_head_run_head: null } : {}),
             updated_at: ts,
           };
           // Issue #1319 (PR #1331 review): the reopen write and the lock rebind commit in ONE transaction.
@@ -4251,7 +4255,9 @@ export async function advanceIfTerminalOutOfBand(
   const owner = liveness === "closed" && parseReopenPending(pr.fresh_head_run_head) !== null ? await prsTracking(data).get(pr.pr_key) : null;
   // Never resurrect a cancelled/terminal run's PR: only a live owner gets its PR reopened.
   const ownerLive = owner != null && !TERMINAL_STATUSES.includes(owner.derived_status);
-  const nwfClosedHead = ownerLive ? parseReopenPending(owner.fresh_head_run_head) : null;
+  // Only a CONFIRMED close (`reopen-closed:`) proves nwf closed it: an intent-only marker survives a close
+  // that never landed, so a later human close must not be reopened on its authority (PR #1673 review).
+  const nwfClosedHead = ownerLive && isReopenCloseConfirmed(owner.fresh_head_run_head) ? parseReopenPending(owner.fresh_head_run_head) : null;
   if (nwfClosedHead !== null && ownerLive && (await reopen(pr.repo, pr.number).catch(() => false))) {
     await prs(data).update(pr.pr_key, { fresh_head_run_head: nwfClosedHead, updated_at: now() });
     console.log(`[poller] reopened nwf-closed PR -> ${pr.pr_key}`);
@@ -4421,6 +4427,12 @@ export async function maybeEnsureFreshHeadRun(
       return false;
     }
     if (st.state !== "closed") return false;
+    if (!isReopenCloseConfirmed(lastAction)) {
+      // Intent only: the app's close never provably landed, so this closed PR may be a person's close.
+      // Drop the marker and let the normal out-of-band/merge path treat it as closed (PR #1673 review).
+      await prs(data).update(prKey, { fresh_head_run_head: null, updated_at: now() });
+      return false;
+    }
     const reopened = await reopen(repo, number).catch(() => false);
     if (reopened) await prs(data).update(prKey, { fresh_head_run_head: reopenHead, updated_at: now() });
     console.log(`[poller] ${verdict} -> reopen of nwf-closed PR ${reopened ? "applied" : "FAILED (merge path escalates)"} -> ${prKey}`);

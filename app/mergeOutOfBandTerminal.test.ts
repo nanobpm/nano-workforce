@@ -603,6 +603,17 @@ test("advanceIfTerminalOutOfBand: a stale scan marker released since the scan ne
   assertEquals(reopened, 0);
 });
 
+test("advanceIfTerminalOutOfBand: an intent-only marker never reopens a closed PR — PR #1673 review", async () => {
+  const { engine } = recordingEngine();
+  let reopened = 0;
+  const row = nwfClosedRow("reopen-pending:h1");
+  await advanceIfTerminalOutOfBand(trackedData(row), engine, row, "t", { merged: false, state: "closed" } as any, async () => {
+    reopened++;
+    return true;
+  }).catch(() => {});
+  assertEquals(reopened, 0);
+});
+
 test("advanceIfTerminalOutOfBand: a fresh live marker reopens the PR", async () => {
   const { engine } = recordingEngine();
   let reopened = 0;

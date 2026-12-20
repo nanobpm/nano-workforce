@@ -86,6 +86,7 @@ import {
   abandonClosedPr,
   ensurePr,
   firstPendingDependency,
+  isReopenCloseConfirmed,
   MERGE_ADMIN,
   MERGE_METHOD,
   parseReopenPending,
@@ -337,8 +338,23 @@ export function makeHandler(deps: {
     // not confirm the reopen. That is not a human close: reopen it, and if it still won't reopen,
     // escalate actionably — never abandon finished work silently.
     // A failed lookup PROPAGATES (job retries): only a successful read with no marker may abandon.
-    const rows = await app.data.table<{ pr_key: string; fresh_head_run_head: string | null }>("pull_requests", "pr_key").find({ pr_key: prKey });
-    const nwfClosedHead = parseReopenPending(rows[0]?.fresh_head_run_head ?? null);
+    const rows = await app.data
+      .table<{ pr_key: string; status: string | null; process_key: string | null; fresh_head_run_head: string | null }>("pull_requests", "pr_key")
+      .find({ pr_key: prKey });
+    const row = rows[0];
+    // OWNERSHIP (PR #1673 review): a merge job whose run was replaced (`process_key` advanced by a
+    // resubmit) is a stale straggler — it must neither reopen the PR nor abandon the replacement run.
+    const ownerKey = row?.process_key == null ? "" : String(row.process_key).trim();
+    const jobKey = job.processInstanceKey == null ? "" : String(job.processInstanceKey);
+    if (ownerKey !== "" && jobKey !== "" && ownerKey !== jobKey) {
+      app.log.info("merge: stale merge job on a closed PR exits without mutating the replacement run", { prKey });
+      return { mergeStatus: "abandoned" };
+    }
+    // Only a LIVE owner holding a CONFIRMED-close marker may reopen: an intent-only marker (the close
+    // never provably landed) or a terminal/cancelled run never authorises reopening a closed PR.
+    // `converged` is not excluded: the merge stage legitimately runs on a converged row.
+    const ownerLive = row != null && row.status !== "abandoned" && row.status !== "merged";
+    const nwfClosedHead = ownerLive && isReopenCloseConfirmed(row?.fresh_head_run_head) ? parseReopenPending(row?.fresh_head_run_head ?? null) : null;
     if (nwfClosedHead === null) {
       // The poller may have reopened the PR (and replaced its marker) between `pre` and this read:
       // re-check liveness before abandoning, and retry if it is no longer closed.

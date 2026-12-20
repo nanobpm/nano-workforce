@@ -465,7 +465,7 @@ for (const reopened of [true, false]) {
       (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, state: "closed", mergeable_state: "clean" })) : null),
       async () => {
         const { app, stores } = fakeApp();
-        stores.pull_requests.push({ pr_key: "acme/widgets#13", repo: "acme/widgets", number: 13, status: "merging", fresh_head_run_head: "reopen-pending:h1" });
+        stores.pull_requests.push({ pr_key: "acme/widgets#13", repo: "acme/widgets", number: 13, status: "merging", fresh_head_run_head: "reopen-closed:h1" });
         let asked = 0;
         const h = makeHandler({
           readReview: async () => null,
@@ -486,16 +486,69 @@ for (const reopened of [true, false]) {
         } else {
           assertEquals(out.mergeStatus, "blocked");
           assert(String(out.question).includes("could not reopen"));
-          assertEquals(row?.fresh_head_run_head, "reopen-pending:h1");
+          assertEquals(row?.fresh_head_run_head, "reopen-closed:h1");
         }
       },
     );
   });
 }
 
+for (const [label, extra, jobKey] of [
+  ["an intent-only marker (close never landed)", { fresh_head_run_head: "reopen-pending:h1" }, undefined],
+  ["a cancelled (abandoned) owner", { fresh_head_run_head: "reopen-closed:h1", status: "abandoned" }, undefined],
+] as const) {
+  test(`pr.merge: ${label} never reopens a closed PR — PR #1673 review`, async () => {
+    await withGithub(
+      (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, state: "closed", mergeable_state: "clean" })) : null),
+      async () => {
+        const { app, stores } = fakeApp();
+        stores.pull_requests.push({ pr_key: "acme/widgets#13", repo: "acme/widgets", number: 13, status: "merging", ...extra });
+        let asked = 0;
+        const h = makeHandler({
+          readReview: async () => null,
+          readHeadSha: async () => null,
+          readPrState: async () => ({ merged: false, state: "closed" }) as any,
+          reopen: async () => {
+            asked++;
+            return true;
+          },
+        });
+        const out = (await h({ processInstanceKey: jobKey, variables: { prKey: "acme/widgets#13", repo: "acme/widgets", prNumber: 13 } } as any, app)) as Record<string, unknown>;
+        assertEquals(asked, 0);
+        assertEquals(out, { mergeStatus: "abandoned" });
+      },
+    );
+  });
+}
+
+test("pr.merge: a stale merge job (replaced owner) neither reopens nor abandons the replacement run — PR #1673 review", async () => {
+  await withGithub(
+    (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, state: "closed", mergeable_state: "clean" })) : null),
+    async () => {
+      const { app, stores } = fakeApp();
+      stores.pull_requests.push({ pr_key: "acme/widgets#13", repo: "acme/widgets", number: 13, status: "converging", process_key: "new-run", fresh_head_run_head: "reopen-closed:h1" });
+      let asked = 0;
+      const h = makeHandler({
+        readReview: async () => null,
+        readHeadSha: async () => null,
+        reopen: async () => {
+          asked++;
+          return true;
+        },
+      });
+      const out = (await h({ processInstanceKey: "old-run", variables: { prKey: "acme/widgets#13", repo: "acme/widgets", prNumber: 13 } } as any, app)) as Record<string, unknown>;
+      assertEquals(asked, 0);
+      assertEquals(out, { mergeStatus: "abandoned" });
+      const row = stores.pull_requests.find((r) => r.pr_key === "acme/widgets#13");
+      assertEquals([row?.status, row?.fresh_head_run_head], ["converging", "reopen-closed:h1"]);
+      assertEquals(stores.merges.filter((r) => r.outcome === "abandoned").length, 0);
+    },
+  );
+});
+
 test("pr.merge: a failed reopen of an nwf-closed PR that merged meanwhile retries instead of escalating (issue #1257)", async () => {
   const { app, stores } = fakeApp();
-  stores.pull_requests.push({ pr_key: "acme/widgets#13", repo: "acme/widgets", number: 13, status: "merging", fresh_head_run_head: "reopen-pending:h1" });
+  stores.pull_requests.push({ pr_key: "acme/widgets#13", repo: "acme/widgets", number: 13, status: "merging", fresh_head_run_head: "reopen-closed:h1" });
   await withGithub(
     (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, state: "closed", mergeable_state: "clean" })) : null),
     async () => {
