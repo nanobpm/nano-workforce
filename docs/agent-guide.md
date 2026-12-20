@@ -305,8 +305,8 @@ resolved/abstained), `claimed` (a live steward run holds it), `too_young` (under
 will abstain), `readiness_auto_ack` (handled by the readiness auto-acknowledge),
 `eligible_not_processed` (eligible but not claimed this tick) or `processed`, plus per-tick totals.
 An overlap no-op tick is recorded with `skippedOverlap: true`. Read them with `listStewardEligibility`
-(`GET __BASE__/auto-resolutions/eligibility?subject=owner/repo%23123` or `?userTaskKey=…`); identifiers
-only, never the question text.
+(`GET __BASE__/auto-resolutions/eligibility?subject=owner%2Frepo%23123` or `?userTaskKey=…`); URL-encode the subject — an unencoded `#` starts
+a URL fragment, so the issue number never reaches the server filter. Identifiers only, never the question text.
 
 **Opting in a live run.** Re-submitting with an explicit `autoResolveEscalations: true` switches it on
 for work already in flight: `nwf converge` adopts it onto a live PR loop, and `start feature` adopts it
