@@ -228,7 +228,6 @@ export function renderTestEconomics(t, sel) {
   const cov = `<p class="muted coverage">${esc(
     `${c.testCommands ?? 0} test invocation(s); ${c.measured ?? 0} measured (${pct(c.measurementCoverage)}); ${c.attributed ?? 0} attributed to a repository (${pct(c.attributionCoverage)}). Residual compound/unknown commands: ${c.residualCommands ?? 0} (${cpuHours(c.residualCpuSeconds)} CPU) — they may contain tests the classifier could not prove and are never charged to tests.`,
   )}</p>`;
-  if (!repos.length) return wrap(`${picker}${cov}<p class="muted">No test invocations in this range.</p>`);
   const scopeHead = SCOPES.map((s) => `<th scope="col">${esc(s)}</th>`).join("");
   const scopeCell = (x) => (x && x.commands > 0 ? `${x.commands} · ${pct(x.coverage)} · ${cpuHours(x.cpuSeconds)} · p50 ${sec(x.medianCpuSeconds)}` : "—");
   const rows = repos
@@ -237,7 +236,7 @@ export function renderTestEconomics(t, sel) {
       return `<tr><th scope="row">${esc(r.attributed ? r.repo : "unknown (unattributed)")}</th><td>${esc(cpuHours(r.cpuSeconds))}</td><td>${esc(r.commands)}</td><td>${esc(pct(r.coverage))}</td><td>${esc(pct(r.fullSuiteShare))}</td><td>${esc(`${sec(r.medianWallSeconds)} / ${sec(r.p95WallSeconds)}`)}</td><td>${esc(`${sec(r.medianCpuSeconds)} / ${sec(r.p95CpuSeconds)}`)}</td><td>${esc(bytes(r.p95RssBytes))}</td><td>${esc(cpuHours(r.residual?.cpuSeconds))}</td>${SCOPES.map((s) => `<td>${esc(scopeCell(by[s]))}</td>`).join("")}</tr>`;
     })
     .join("");
-  const board = `<div class="quota-table"><table><caption>Repositories ranked by measured test CPU (scope cells: runs · coverage · CPU · median CPU)</caption><thead><tr><th scope="col">repository</th><th scope="col">test CPU</th><th scope="col">runs</th><th scope="col">coverage</th><th scope="col">full-suite share</th><th scope="col">wall p50 / p95</th><th scope="col">CPU p50 / p95</th><th scope="col">P95 command RSS</th><th scope="col">residual CPU</th>${scopeHead}</tr></thead><tbody>${rows}</tbody></table></div>`;
+  const board = !repos.length ? `<p class="muted">No test invocations in this range.</p>` : `<div class="quota-table"><table><caption>Repositories ranked by measured test CPU (scope cells: runs · coverage · CPU · median CPU)</caption><thead><tr><th scope="col">repository</th><th scope="col">test CPU</th><th scope="col">runs</th><th scope="col">coverage</th><th scope="col">full-suite share</th><th scope="col">wall p50 / p95</th><th scope="col">CPU p50 / p95</th><th scope="col">P95 command RSS</th><th scope="col">residual CPU</th>${scopeHead}</tr></thead><tbody>${rows}</tbody></table></div>`;
   const d = t.drilldown ?? {};
   const group = (caption, gs) =>
     gs?.length
@@ -353,9 +352,9 @@ export function mountComputeUsage(host, opts = {}) {
       if (mine === seq) lastBody = null;
       if (mine === seq) announce(`Could not load compute usage: ${e?.message ?? e}`);
       if (mine === seq) render(`<div class="velocity capacity compute"><p class="err">Could not load compute usage: ${esc(e?.message ?? e)}</p></div>`);
-    } finally {
-      if (inflight === ctl) inflight = null;
     }
+    // `inflight` stays set after usage lands: the economics read may still be pending, and the next
+    // refresh or dispose must still be able to abort it (aborting a settled controller is a no-op).
   }
   async function loop() {
     await refresh();

@@ -486,3 +486,30 @@ test("test economics: the trend disclosure keeps its open state across a refresh
     mock.timers.reset();
   }
 });
+
+test("test economics: an empty leaderboard still renders drill-down facts and the trend", () => {
+  const html = renderTestEconomics(econ({ repos: [] }), { since: "24h", repo: "" });
+  assert(html.includes("No test invocations"), "empty notice kept");
+  assert(html.includes("of 2 PR(s) merged"), "merged-PR denominator still shown");
+  assert(html.includes("Unavailable: suite"), "unavailable dimensions still shown");
+  assert(html.includes("not collected yet"), "trend still distinguishes uncollected intervals");
+});
+
+test("a pending economics read stays abortable after usage lands (dispose aborts it)", async () => {
+  const { document } = parseHTML("<!doctype html><html><body><div id='h'></div></body></html>");
+  const host = document.getElementById("h");
+  if (!host) throw new Error("no host");
+  let testsSignal: AbortSignal | undefined;
+  const fetchFn = (url: string, init: { signal?: AbortSignal }) => {
+    if (url.includes("/tests")) {
+      testsSignal = init.signal;
+      return new Promise(() => {});
+    }
+    return Promise.resolve({ ok: true, status: 200, json: async () => (url.includes("breakdown") ? breakdown() : summary()) });
+  };
+  const stop = mountComputeUsage(host, { fetch: fetchFn, pollMs: 60_000, dataUrl: "http://x/app/api/compute" });
+  for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+  assert(testsSignal && !testsSignal.aborted, "economics read pending");
+  stop();
+  assert(testsSignal?.aborted, "dispose aborts the still-pending economics read");
+});

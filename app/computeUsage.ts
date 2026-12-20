@@ -84,6 +84,14 @@ export function percentile(values: readonly number[], p: number): number | null 
   return sorted[Math.min(rank, sorted.length) - 1] ?? null;
 }
 
+/** Midpoint median: the mean of the two middle values for an even-sized sample. */
+export function median(values: readonly number[]): number | null {
+  if (values.length === 0) return null;
+  const s = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(s.length / 2);
+  return s.length % 2 === 1 ? (s[mid] ?? null) : ((s[mid - 1] ?? 0) + (s[mid] ?? 0)) / 2;
+}
+
 export function metricsOf(rows: readonly ComputeRow[]): ComputeMetrics {
   let measured = 0;
   let cpuUs = 0;

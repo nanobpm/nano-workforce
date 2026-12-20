@@ -18,7 +18,7 @@ import type { SqliteDb } from "@nanobpm/urban";
 import { AttributionIndex } from "./computeAttribution.ts";
 import { normalizeRepo, REPO_SOURCES } from "./computeRepo.ts";
 import type { ComputeCollection } from "./computeUsage.ts";
-import { applyFilters, type ComputeFilters, type ComputeRange, type ComputeRow, computeCollection, computeRows, percentile, UNKNOWN, windowOf } from "./computeUsage.ts";
+import { applyFilters, type ComputeFilters, type ComputeRange, type ComputeRow, computeCollection, computeRows, median, percentile, UNKNOWN, windowOf } from "./computeUsage.ts";
 
 export const TEST_SCOPES = ["workspace", "package", "targeted", "unknown"] as const;
 export type TestScope = (typeof TEST_SCOPES)[number];
@@ -169,9 +169,9 @@ export function testStats(rows: readonly ComputeRow[]): TestStats {
     measured,
     coverage: ratio(measured, rows.length),
     cpuSeconds: measured === 0 ? (rows.length === 0 ? 0 : null) : r6(cpu.reduce((a, b) => a + b, 0)),
-    medianCpuSeconds: round(percentile(cpu, 50)),
+    medianCpuSeconds: round(median(cpu)),
     p95CpuSeconds: round(percentile(cpu, 95)),
-    medianWallSeconds: round(percentile(wall, 50)),
+    medianWallSeconds: round(median(wall)),
     p95WallSeconds: round(percentile(wall, 95)),
     p95RssBytes: percentile(rss, 95),
   };
@@ -220,7 +220,7 @@ export function runRepeats(rows: readonly ComputeRow[]): RunRepeats {
     fullSuiteRuns,
     fullSuitePerRun: ratio(ws, per.size),
     runsWithRepeats: counts.filter((n) => n > 1).length,
-    medianPerRun: percentile(counts, 50),
+    medianPerRun: median(counts),
     maxPerRun,
     unlinked,
   };
