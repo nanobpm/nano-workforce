@@ -5254,17 +5254,19 @@ export async function fetchMergeGroupFailures(
     if (!r.ok) throw await githubHttpErrorFrom(r);
     return await r.text();
   };
-  // Page through EVERY completed merge-group run since the enqueue (a fixed repository-wide page
-  // could hide this PR's group behind newer unrelated failures), keeping the failed ones — `failure`
-  // AND `timed_out`: a group whose required check keeps timing out is an eviction too.
+  // Page through EVERY merge-group run since the enqueue (a fixed repository-wide page could hide
+  // this PR's group behind newer unrelated failures), keeping the failed ones — `failure` AND
+  // `timed_out`: a group whose required check keeps timing out is an eviction too — AND the still
+  // active ones (issue #1433): a run whose failing job already completed while a sibling job still
+  // runs carries that job's evidence now; its failing jobs are picked per job below.
   const sinceMs = since === null ? Number.NEGATIVE_INFINITY : Date.parse(since);
   const createdQ = since !== null && Number.isFinite(sinceMs) ? `&created=${encodeURIComponent(`>=${new Date(sinceMs).toISOString()}`)}` : "";
-  const runs: { id?: number; workflow_id?: number; head_branch?: string; created_at?: string; conclusion?: string | null }[] = [];
+  const runs: { id?: number; workflow_id?: number; head_branch?: string; created_at?: string; status?: string | null; conclusion?: string | null }[] = [];
   for (let page = 1; page <= MERGE_GROUP_RUN_MAX_PAGES; page++) {
-    const runsText = await get(`repos/${repo}/actions/runs?event=merge_group&status=completed&per_page=100&page=${page}${createdQ}`);
+    const runsText = await get(`repos/${repo}/actions/runs?event=merge_group&per_page=100&page=${page}${createdQ}`);
     if (runsText === null) return null;
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
-    const batch = (JSON.parse(runsText) as { workflow_runs?: { id?: number; workflow_id?: number; head_branch?: string; created_at?: string; conclusion?: string | null }[] }).workflow_runs ?? [];
+    const batch = (JSON.parse(runsText) as { workflow_runs?: { id?: number; workflow_id?: number; head_branch?: string; created_at?: string; status?: string | null; conclusion?: string | null }[] }).workflow_runs ?? [];
     runs.push(...batch);
     if (batch.length < 100) break;
   }
@@ -5272,7 +5274,7 @@ export async function fetchMergeGroupFailures(
     (r) =>
       typeof r.id === "number" &&
       (r.head_branch ?? "").startsWith("gh-readonly-queue/") &&
-      isMergeGroupFailureConclusion(r.conclusion) &&
+      (isMergeGroupFailureConclusion(r.conclusion) || (r.status !== "completed" && r.status !== undefined && r.status !== null)) &&
       !(Date.parse(r.created_at ?? "") < sinceMs),
   );
   if (recent.length === 0) return null;
@@ -5310,6 +5312,8 @@ export async function fetchMergeGroupFailures(
       failures.push(typeof run.workflow_id === "number" ? { name: job.name, excerpt, workflowId: String(run.workflow_id) } : { name: job.name, excerpt });
     }
   }
+  // Only active runs and none with a completed failing job yet: no failure evidence of OUR group.
+  if (failures.length === 0 && !chosen.some((r) => r.head_branch === group && isMergeGroupFailureConclusion(r.conclusion))) return null;
   return { failures, group };
 }
 
@@ -5390,10 +5394,10 @@ export async function fetchTrialMergeAlone(
   return trialMergeFromPrRuns({ checks, mergeable, baseTipAt, jobs, incompleteRuns });
 }
 
-/** Pure: the error-bearing tail of a job log (timestamps stripped), at most `max` lines. Each
- * error-bearing line keeps `context` following lines, so a multiline diagnostic (e.g.
- * check-migrations' header line followed by `prefix … is used by …: <files>`) keeps its evidence. */
-/** Pure (issue #1433): check-run annotations JSON → `path:line: message` lines (failure/warning only). */
+/** Pure (issue #1433): check-run annotations JSON → `path:line: message` lines, FAILURE level only
+ * (a warning/notice establishes nothing about who broke the group, so it never feeds attribution).
+ * A multiline message keeps its continuation lines (e.g. a migration-check header followed by the
+ * colliding filenames), within the `max`-line budget. */
 export function annotationExcerpt(json: string, max = 25): string {
   if (json.trim() === "") return "";
   let arr: unknown;
@@ -5408,17 +5412,21 @@ export function annotationExcerpt(json: string, max = 25): string {
     if (typeof a !== "object" || a === null) continue;
     const o = new Map(Object.entries(a));
     const level = o.get("annotation_level");
-    if (level === "notice") continue;
+    if (level !== "failure") continue;
     const path = o.get("path");
     const line = o.get("start_line");
     const msg = o.get("message");
     const where = typeof path === "string" && path !== "" && path !== ".github" ? `${path}${typeof line === "number" ? `:${line}` : ""}: ` : "";
-    const text = `${where}${typeof msg === "string" ? msg.split(/\r?\n/)[0] : ""}`.trim();
-    if (text !== "") lines.push(text);
+    const msgLines = (typeof msg === "string" ? msg.split(/\r?\n/) : []).filter((l) => l.trim() !== "");
+    const text = `${where}${msgLines[0] ?? ""}`.trim();
+    if (text !== "") lines.push(text, ...msgLines.slice(1).map((l) => l.trimEnd()));
   }
   return lines.slice(0, max).join("\n");
 }
 
+/** Pure: the error-bearing tail of a job log (timestamps stripped), at most `max` lines. Each
+ * error-bearing line keeps `context` following lines, so a multiline diagnostic (e.g.
+ * check-migrations' header line followed by `prefix … is used by …: <files>`) keeps its evidence. */
 export function logExcerpt(log: string, max = 25, context = 3): string {
   const lines = log
     .split(/\r?\n/)

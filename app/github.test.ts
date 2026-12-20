@@ -3,7 +3,7 @@
 // the merge-exclusion graph. Force the token transport and stub `globalThis.fetch`.
 import { test } from "node:test";
 import { assert, assertEquals, assertRejects, assertStringIncludes } from "#test-assert";
-import { BaseBranchMustExistError, cancelPendingAutoMerge, nativeMergeArmed, fetchDraftHold, fetchIsDraft, outstandingRequiredChecks, checkConclusions, fetchDefaultBranch, HARD_FAILURE_CONCLUSIONS, resetDefaultBranchCache, checkGateConclusions, hasCopilotWorkStarted, classifyBlockedCause, copilotWorkStartedSince, classifyMergeability, classifyPrLiveness, coalesceTitle, compareCommits, createPullRequest, ensureBaseBranch, ensurePromotionPr, failingCheckNames, fetchBranchHead, fetchIssueLabels, fetchIssueTitle, fetchPrFiles, fetchPrHead, fetchPrReviews, readGithubJson, isNotAPullRequestError, listOpenIssues, logExcerpt, fetchMergeGroupFailures, fetchTrialMergeAlone, isMergeGroupFailureConclusion, restMergeView, listPrsForHead, markPullRequestReady, THREAD_PROBE_FAILED, updateBranchRef, type GhReview, type Mergeability, type PrState } from "./github.ts";
+import { BaseBranchMustExistError, cancelPendingAutoMerge, nativeMergeArmed, fetchDraftHold, fetchIsDraft, outstandingRequiredChecks, checkConclusions, fetchDefaultBranch, HARD_FAILURE_CONCLUSIONS, resetDefaultBranchCache, checkGateConclusions, hasCopilotWorkStarted, classifyBlockedCause, copilotWorkStartedSince, classifyMergeability, classifyPrLiveness, coalesceTitle, compareCommits, createPullRequest, ensureBaseBranch, ensurePromotionPr, failingCheckNames, fetchBranchHead, fetchIssueLabels, fetchIssueTitle, fetchPrFiles, fetchPrHead, fetchPrReviews, readGithubJson, isNotAPullRequestError, listOpenIssues, logExcerpt, annotationExcerpt, fetchMergeGroupFailures, fetchTrialMergeAlone, isMergeGroupFailureConclusion, restMergeView, listPrsForHead, markPullRequestReady, THREAD_PROBE_FAILED, updateBranchRef, type GhReview, type Mergeability, type PrState } from "./github.ts";
 import { DEFAULT_MERGE_PROTOCOL, type MergeProtocol, type RequiredCheck } from "./mergeProtocol.ts";
 
 // A fake `fetch` that serves `pages` of file batches; each page N (1-based) returns `pages[N-1]`
@@ -2348,4 +2348,51 @@ test("fetchMergeGroupFailures reads the failing job's check-run annotations as e
   }) as typeof fetch;
   const got = await withTokenFetch(impl, () => fetchMergeGroupFailures("o/r", 5, "2026-01-01T00:00:00Z", "t"));
   assertStringIncludes(got?.failures[0]?.excerpt ?? "", "app/openapiParamExamples.test.ts:12");
+});
+
+test("fetchMergeGroupFailures reads a completed failing job while a sibling job of the run is still running (issue #1433 review)", async () => {
+  const urls: string[] = [];
+  const ours = { id: 7, workflow_id: 42, head_branch: "gh-readonly-queue/main/pr-5-abc", created_at: "2026-01-02T00:00:00Z", status: "in_progress", conclusion: null };
+  const impl = (async (input: string | URL | Request) => {
+    const url = String(input);
+    urls.push(url);
+    const json = (b: unknown) => new Response(JSON.stringify(b), { status: 200 });
+    if (url.includes("/actions/runs?")) return json({ workflow_runs: [ours] });
+    if (url.includes("/runs/7/jobs")) return json({ jobs: [{ id: 70, name: "test", conclusion: "failure" }, { id: 71, name: "e2e", conclusion: null }] });
+    if (url.includes("/check-runs/70/annotations")) return json([{ path: "app/a.ts", start_line: 3, annotation_level: "failure", message: "boom" }]);
+    return new Response("", { status: 200 });
+  }) as typeof fetch;
+  const got = await withTokenFetch(impl, () => fetchMergeGroupFailures("o/r", 5, "2026-01-01T00:00:00Z", "t"));
+  assertEquals(got?.failures.map((f) => f.name), ["test"]);
+  assertStringIncludes(got?.failures[0]?.excerpt ?? "", "app/a.ts:3: boom");
+  assertEquals(urls[0].includes("status=completed"), false, "active runs are discovered too");
+});
+
+test("fetchMergeGroupFailures: an active run with no failed job yet is no evidence (null) (issue #1433 review)", async () => {
+  const ours = { id: 7, head_branch: "gh-readonly-queue/main/pr-5-abc", created_at: "2026-01-02T00:00:00Z", status: "in_progress", conclusion: null };
+  const impl = (async (input: string | URL | Request) => {
+    const url = String(input);
+    const json = (b: unknown) => new Response(JSON.stringify(b), { status: 200 });
+    if (url.includes("/actions/runs?")) return json({ workflow_runs: [ours] });
+    if (url.includes("/runs/7/jobs")) return json({ jobs: [{ id: 71, name: "e2e", conclusion: null }] });
+    return new Response("", { status: 200 });
+  }) as typeof fetch;
+  assertEquals(await withTokenFetch(impl, () => fetchMergeGroupFailures("o/r", 5, "2026-01-01T00:00:00Z", "t")), null);
+});
+
+test("annotationExcerpt keeps only failure-level annotations (issue #1433 review)", () => {
+  const got = annotationExcerpt(JSON.stringify([
+    { path: "app/other.ts", start_line: 1, annotation_level: "warning", message: "unused var" },
+    { path: "app/n.ts", start_line: 2, annotation_level: "notice", message: "fyi" },
+    { path: "app/x.ts", start_line: 9, annotation_level: "failure", message: "assert failed" },
+  ]));
+  assertEquals(got, "app/x.ts:9: assert failed");
+});
+
+test("annotationExcerpt preserves a multiline failure message's continuation lines (issue #1433 review)", () => {
+  const got = annotationExcerpt(JSON.stringify([
+    { path: ".github", annotation_level: "failure", message: "check:migrations failed\nprefix 175 is used by: 175_a.sql, 175_b.sql" },
+  ]));
+  assertStringIncludes(got, "check:migrations failed");
+  assertStringIncludes(got, "175_a.sql, 175_b.sql");
 });
