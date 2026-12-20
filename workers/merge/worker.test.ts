@@ -1888,6 +1888,7 @@ test("pr.merge keeps the native reservation outstanding on an UNCERTAIN block (5
     async () => {
       const out = (await reviewedHandler({ variables: { prKey: "acme/widgets#14", repo: "acme/widgets", prNumber: 14 } } as any, app)) as Record<string, unknown>;
       assertEquals(out.mergeStatus, "blocked");
+      assertEquals(out.mergeBlockMethod, "uncertain-outcome", "a 5xx is not a GitHub refusal (PR #1737 review)");
     },
   );
   // GitHub may have armed auto-merge before the 5xx: the withdrawal pass must still see the entry.
@@ -2091,6 +2092,7 @@ test("#901: an UNCERTAIN merge failure (5xx) on a red head never routes to fix-c
       assertEquals(out.mergeStatus, "blocked");
       assertEquals(out.blockedByChecks, false);
       assertEquals(reads, 0);
+      assertEquals(out.mergeBlockMethod, "uncertain-outcome");
     },
   );
 });

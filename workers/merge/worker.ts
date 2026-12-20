@@ -111,7 +111,7 @@ interface Out extends Record<string, unknown> {
   /** Issue #901: the failing-check count/names read at land time, for the fix-ci route. */
   attemptFailingChecks?: number;
   attemptFailingChecksList?: string;
-  /** Issue #898: on `blocked`, which guard refused the merge (`base-guard`, `github-refusal`), so the
+  /** Issue #898: on `blocked`, which guard refused the merge (`base-guard`, `github-refusal`, `uncertain-outcome`, …), so the
    * escalation and engine variables name the cause directly. */
   mergeBlockMethod?: string;
 }
@@ -1212,7 +1212,9 @@ export function makeHandler(deps: {
       // reservation is kept: never route it to a branch-modifying fix-ci (PR #1396 review).
       // A refusal with a KNOWN non-CI cause (merge conflict, draft) is never a checks refusal either:
       // fix-ci cannot clear a conflict, even while an optional check is red (PR #1396 review).
-      blockMethod = !res ? "no-transport" : attempted ? "github-refusal" : "operator-hold";
+      // A timeout / 5xx (`uncertain`) is NOT a refusal: GitHub may already have armed the merge, so name
+      // it `uncertain-outcome` rather than a false `github-refusal` cause (PR #1737 review).
+      blockMethod = !res ? "no-transport" : !attempted ? "operator-hold" : res.uncertain === true ? "uncertain-outcome" : "github-refusal";
       checksRefusal = attempted && res?.outcome === "blocked" && res.uncertain !== true && res.nonCiRefusal !== true;
       detail = res?.detail ?? "no GitHub transport available (configure gh or GITHUB_TOKEN)";
       auditMethod = outcome === "queued" ? "queue" : MERGE_METHOD;
