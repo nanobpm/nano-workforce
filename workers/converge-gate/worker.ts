@@ -322,6 +322,8 @@ export function makeHandler(deps: {
   const exited = new WeakMap<object, string>();
   // Set by `inner` when a clean pass deferred its closer-look clear to the finalisation tx (#1593 review).
   const deferredClear = new WeakSet<object>();
+  // Set by `inner` when an escalation record must wait for a successful generation finalisation (#1593 review).
+  const pendingRecord = new WeakMap<object, { key: string; write: () => void }>();
   /** Thrown when a same-head park was fenced out by an already-completed generation (#1593 review). */
   const PARK_FENCED_OUT = "the assessment wait was fenced out by an already-completed delivery of this gate job, so no wait was armed — re-check the PR and reply to resume the loop.";
   const inner: AppJobHandler<In, Out> = async (job, app) => {
@@ -357,7 +359,12 @@ export function makeHandler(deps: {
       // record replays its stored result BEFORE any GitHub read or early-return guard — otherwise a
       // push between delivery and redelivery returns `reviewStale` and leaves the record 'awaiting'.
       const replayed = replayCloserLook(entryState, job.jobKey, pik);
-      if (replayed) return replayed;
+      if (replayed) {
+        // A non-park replay must still finalise the generation (#1593 review), or a stalled duplicate
+        // could park this job after its recorded block completed. A park replay is skipped by the wrapper.
+        exited.set(job, entryKey);
+        return replayed;
+      }
       const exit = endAssessmentWait(entryState, job.jobKey);
       if (exit !== null && (await owns(entryKey))) {
         // Row cleanup FIRST (idempotent), then demote the record (issue #1176 review): if the cleanup
@@ -633,7 +640,14 @@ export function makeHandler(deps: {
               convergeAckOnly: false,
               reviewStale: false,
             };
-            if (store && (await owns(closerKey))) store.write(closerKey, { phase: "escalated", head: headSha, jobKey: job.jobKey, result: JSON.stringify(out) });
+            if (store && (await owns(closerKey))) {
+              const record = { phase: "escalated" as const, head: headSha, jobKey: job.jobKey, result: JSON.stringify(out) };
+              // With a generation fence, commit the escalation record only once finalisation succeeds
+              // (#1593 review): writing it first could overwrite a concurrent sibling's committed park,
+              // which the rejected-finalisation replay below must still find.
+              if (deps.advanceGeneration && job.jobKey && exited.get(job) === closerKey) pendingRecord.set(job, { key: closerKey, write: () => store.write(closerKey, record) });
+              else store.write(closerKey, record);
+            }
             return out;
           }
         } else {
@@ -785,6 +799,8 @@ export function makeHandler(deps: {
       // its assessment wait (its record carries this job key). Returning our conflicting non-park
       // result would complete the job off the wait while the row stays armed, so replay the committed
       // park instead — every delivery of one job then completes with the same outcome.
+      const pending = pendingRecord.get(job);
+      if (advanced !== false && pending && (await (deps.ownsRun ? deps.ownsRun(app, pending.key, pik).catch(() => false) : true))) pending.write();
       if (advanced === false && deps.closerLook) {
         const store = deps.closerLook(app);
         const state = await serialSection(async () => store.read(exitKey));

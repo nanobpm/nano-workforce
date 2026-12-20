@@ -2646,3 +2646,53 @@ test("converge-gate #1593 review: a non-park finalisation REJECTED because a dup
   assertEquals(out.assessmentPending, true);
   assertEquals(out.readinessWaitKey, "o/r#1@2");
 });
+
+test("converge-gate #1593 review: a NON-park redelivery replay still advances the generation", async () => {
+  const mem = memoryCloserLookStore();
+  const blocked = JSON.stringify({ convergeBlocked: true, convergeBlockReason: "Convergence blocked: x", convergeAckOnly: false, reviewStale: false });
+  mem.rows.set("o/r#1", { phase: "escalated", head: ASSESS_HEAD, jobKey: "2", result: blocked });
+  const calls: string[] = [];
+  const { makeHandler } = await import("../workers/converge-gate/worker.ts");
+  const gate = makeHandler({
+    readThreads: async () => [],
+    readReview: async () => ({ body: CLOSER_LOOK, commitId: ASSESS_HEAD }),
+    readHeadSha: async () => ASSESS_HEAD,
+    readComments: async () => [],
+    closerLook: () => mem.store,
+    advanceGeneration: async (_a, _k, _p, jk) => {
+      calls.push(`advance:${jk}`);
+      return true;
+    },
+  });
+  const out = await gate({ ...JOB, jobKey: "2" }, {} as any);
+  assertEquals(out.convergeBlocked, true);
+  assertEquals(calls, ["advance:2"]);
+});
+
+test("converge-gate #1593 review: an escalation whose finalisation is REJECTED never overwrites a sibling's committed park", async () => {
+  const mem = memoryCloserLookStore();
+  mem.rows.set("o/r#1", { phase: "awaiting", head: "0000000", jobKey: "1", result: "{}" });
+  const parked = JSON.stringify({ convergeBlocked: true, assessmentPending: true, readinessWaitKey: "o/r#1@2" });
+  let reads = 0;
+  const { makeHandler } = await import("../workers/converge-gate/worker.ts");
+  const gate = makeHandler({
+    readThreads: async () => [],
+    readReview: async () => ({ body: CLOSER_LOOK, commitId: ASSESS_HEAD }),
+    readHeadSha: async () => ASSESS_HEAD,
+    readComments: async () => [],
+    // The sibling delivery of job 2 parks (and stamps) right after this one's closer-look read.
+    closerLook: () => ({
+      ...mem.store,
+      read: (k: string) => {
+        const r = mem.store.read(k);
+        if (++reads === 2) mem.rows.set("o/r#1", { phase: "awaiting", head: ASSESS_HEAD, jobKey: "2", result: parked });
+        return r;
+      },
+    }),
+    endAssessmentRow: async () => {},
+    advanceGeneration: async () => false,
+  });
+  const out = await gate({ ...JOB, jobKey: "2" }, {} as any);
+  assertEquals(out.assessmentPending, true);
+  assertEquals(mem.rows.get("o/r#1")?.phase, "awaiting");
+});
