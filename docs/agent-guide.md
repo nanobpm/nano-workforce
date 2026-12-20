@@ -561,7 +561,7 @@ with the same `incident`/`orphaned` overlays as `/status`), `stage` (feature pip
 phase, PR status, delivery phase), effective `settings` (`converge`, `autoMerge`,
 `humanApproval`, `blockedOn`, `readinessTimeout`, `maxRounds`, `autoResolveEscalations`,
 `hasCustomInstructions`; null where the kind doesn't carry it), `waitingOn` plus a one-line
-`waitLabel` (e.g. `waiting on owner/repo#40 · times out after 3d`) while a feature is parked on
+`waitLabel` (e.g. `waiting on owner/repo#40 · times out in 2d 23h` — the time left; it restarts on an acknowledge re-park) while a feature is parked on
 its readiness gate, `processInstanceKey` plus
 `processInstanceKeys` (own + children), `activeWorker`/`leaseUntil`, `prUrl`, `openEscalation`,
 `incident`, `acknowledgedAt`, `updatedAt`, and `children` (feature → its convergence-loop PR;

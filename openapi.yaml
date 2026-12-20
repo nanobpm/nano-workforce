@@ -501,7 +501,7 @@ components:
         waitLabel:
           type: string
           nullable: true
-          description: "A one-line human label for the wait (issue 1375), e.g. `waiting on camunda/c8ctl#1397 · times out after 3d` for a feature parked in its readiness preflight. Null when the run is not parked on a readiness gate."
+          description: "A one-line human label for the wait (issue 1375), e.g. `waiting on camunda/c8ctl#1397 · times out in 2d 23h` for a feature parked in its readiness preflight (issue 1386: the time left before the bound fires; `times out after <bound>` when the due time is unknown). Null when the run is not parked on a readiness gate."
         processInstanceKey:
           type: string
           nullable: true

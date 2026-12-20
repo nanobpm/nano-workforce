@@ -220,6 +220,7 @@
         <bpmn:subProcess id="preflight-probe-loop" name="Probe readiness loop">
           <bpmn:extensionElements>
             <zeebe:ioMapping>
+              <zeebe:input source="=string(now() + (if probe.poll.timeoutMs != null then duration(&#34;PT&#34; + string(ceiling(probe.poll.timeoutMs / 1000)) + &#34;S&#34;) else duration(probeTimeout)))" target="probeDueAt" />
               <zeebe:output source="=ready" target="ready" />
               <zeebe:output source="=if (is defined(detail)) then detail else null" target="detail" />
               <zeebe:output source="=if (is defined(resolvedArtifact)) then resolvedArtifact else null" target="resolvedArtifact" />

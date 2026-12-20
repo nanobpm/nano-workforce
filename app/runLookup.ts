@@ -66,7 +66,7 @@ export interface RunView {
    *  lists the handles/targets its unmet gate waits on (display-redacted, as `settings.blockedOn`); an
    *  epic parked on its inter-epic wait gate lists the gate label. Null when the run is not parked. */
   waitingOn: string[] | null;
-  /** A one-line label for a readiness wait (issue #1375): `waiting on X · times out after 3d`; null when not parked on one. */
+  /** A one-line label for a readiness wait (issue #1375): `waiting on X · times out in 2d 23h`; null when not parked on one. */
   waitLabel: string | null;
   processInstanceKey: string | null;
   /** Every engine instance this run spans (its own, then its children's). */
@@ -119,13 +119,55 @@ async function readRootVar(engine: Engine | undefined, processKey: string | null
   }
 }
 
-/** The ONE wait-label rule for a feature parked on its readiness gate (issue #1375): the unmet targets
- *  plus the configured bound, e.g. `waiting on o/r#1 · times out after 3d`. Null when not parked. */
-export function readinessWaitLabel(waitingOn: readonly string[] | null, timeout: string | null): string | null {
+/** The ONE wait-label rule for a feature parked on its readiness gate (issues #1375, #1386): the unmet
+ *  targets plus the time left before the bound fires, e.g. `waiting on o/r#1 · times out in 2d 23h`.
+ *  `dueAt` is when the latest-firing active probe-loop timer is due (stamped by feature.bpmn's
+ *  `probeDueAt`, re-stamped on every acknowledge re-park, so the countdown restarts). Without a due
+ *  time (an instance started before the stamp existed) it falls back to the configured bound. Null
+ *  when not parked. */
+export function readinessWaitLabel(
+  waitingOn: readonly string[] | null,
+  timeout: string | null,
+  dueAt: string | null = null,
+  now: number = Date.now(),
+): string | null {
   if (!waitingOn || waitingOn.length === 0) return null;
   const base = `waiting on ${waitingOn.join(", ")}`;
+  const due = dueAt === null ? Number.NaN : Date.parse(dueAt);
+  if (Number.isFinite(due)) return due - now <= 0 ? `${base} · timing out now` : `${base} · times out in ${humanizeMs(due - now)}`;
   if (!timeout) return base;
   return `${base} · times out after ${humanizeMs(isoDurationToMs(timeout, timeout))}`;
+}
+
+/** The feature's readiness probe loop (feature.bpmn) whose local `probeDueAt` is its boundary timer's due time. */
+const FEATURE_PROBE_LOOP_ELEMENT = "preflight-probe-loop";
+const PROBE_DUE_AT_VAR = "probeDueAt";
+
+/** When the readiness wait times out: the LATEST `probeDueAt` over the active probe loops (the wait
+ *  escalates only once every unmet probe's bound has fired). Null when unknown (best-effort). */
+export async function readinessDueAt(engine: Engine | undefined, processKey: string | null): Promise<string | null> {
+  if (!engine?.searchElementInstances || !processKey) return null;
+  try {
+    const rows = await engine.searchElementInstances({ processInstanceKey: processKey, elementId: FEATURE_PROBE_LOOP_ELEMENT, state: "ACTIVE" });
+    const scopes = [...new Set(rows.filter((r) => r.elementId === FEATURE_PROBE_LOOP_ELEMENT).map((r) => String(r.elementInstanceKey)))];
+    let latest: { at: number; iso: string } | null = null;
+    for (const scopeKey of scopes) {
+      const vars = await engine.searchVariables({ processInstanceKey: processKey, scopeKey, name: PROBE_DUE_AT_VAR }).catch(() => []);
+      const row = vars.find((v) => v.name === PROBE_DUE_AT_VAR && String(v.scopeKey) === scopeKey);
+      if (!row) continue;
+      let iso: unknown = row.value;
+      try {
+        iso = JSON.parse(row.value);
+      } catch {
+        // a raw (unquoted) string value
+      }
+      const at = typeof iso === "string" ? Date.parse(iso) : Number.NaN;
+      if (typeof iso === "string" && Number.isFinite(at) && (!latest || at > latest.at)) latest = { at, iso };
+    }
+    return latest?.iso ?? null;
+  } catch {
+    return null;
+  }
 }
 
 /** The time-out bound for the wait label: the longest of the UNMET probes' own stamped
@@ -413,6 +455,7 @@ export async function lookupRun(data: DataLayer, engine: Engine | undefined, key
     const waitingOn = unmet ? blockedOnOf(unmet) : null;
     const rawTimeout = blockedOn && blockedOn.length > 0 ? await readRootVar(engine, feature.process_key, "probeTimeout") : undefined;
     const readinessTimeout = typeof rawTimeout === "string" && rawTimeout.trim() !== "" ? rawTimeout : null;
+    const dueAt = waitingOn && waitingOn.length > 0 ? await readinessDueAt(engine, feature.process_key) : null;
     const { children, child, delegating, terminalBasis, rolledStatus, terminal } = await featureRollup(data, engine, feature);
     const topStatus = rolledStatus ?? status;
     // Stage derives from the SAME rolled-up basis as `terminal` (a lagging feature row must not read
@@ -446,7 +489,7 @@ export async function lookupRun(data: DataLayer, engine: Engine | undefined, key
         hasCustomInstructions: typeof feature.custom_instructions === "string" && feature.custom_instructions !== "",
       },
       waitingOn,
-      waitLabel: readinessWaitLabel(waitingOn, unmetWaitTimeout(unmet, readinessTimeout)),
+      waitLabel: readinessWaitLabel(waitingOn, unmetWaitTimeout(unmet, readinessTimeout), dueAt),
       processInstanceKey: feature.process_key ?? null,
       processInstanceKeys: feature.process_key ? [feature.process_key] : [],
       // While implementing, the lease lives on the agent job, not a tracked row; once the PR is in
