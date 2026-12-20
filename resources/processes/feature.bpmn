@@ -288,8 +288,21 @@
         <bpmn:incoming>pf_escalate</bpmn:incoming>
         <bpmn:outgoing>pf_toResolution</bpmn:outgoing>
         <bpmn:startEvent id="pf_esc_start" name="Escalated">
-          <bpmn:outgoing>pf_esc_toTask</bpmn:outgoing>
+          <bpmn:outgoing>pf_esc_toFork</bpmn:outgoing>
         </bpmn:startEvent>
+        <bpmn:parallelGateway id="pf_esc_fork" name="Await answer and re-check">
+          <bpmn:incoming>pf_esc_toFork</bpmn:incoming>
+          <bpmn:outgoing>pf_esc_toTask</bpmn:outgoing>
+          <bpmn:outgoing>pf_esc_toTick</bpmn:outgoing>
+        </bpmn:parallelGateway>
+        <bpmn:intermediateCatchEvent id="pf_esc_tick" name="Wait 10 minutes (issue #1431)">
+          <bpmn:incoming>pf_esc_toTick</bpmn:incoming>
+          <bpmn:incoming>pf_esc_stillBlocked</bpmn:incoming>
+          <bpmn:outgoing>pf_esc_toRecheck</bpmn:outgoing>
+          <bpmn:timerEventDefinition id="ted_pf_esc_tick">
+            <bpmn:timeDuration xsi:type="bpmn:tFormalExpression">PT10M</bpmn:timeDuration>
+          </bpmn:timerEventDefinition>
+        </bpmn:intermediateCatchEvent>
         <bpmn:userTask id="readiness-escalation-pf" name="Upstream readiness stalled (human)">
           <bpmn:extensionElements>
             <zeebe:formDefinition formId="readiness-escalation" />
@@ -305,12 +318,6 @@
           <bpmn:incoming>pf_esc_toTask</bpmn:incoming>
           <bpmn:outgoing>pf_esc_answered</bpmn:outgoing>
         </bpmn:userTask>
-        <bpmn:boundaryEvent id="be_pf_esc_recheck" name="Re-check readiness (issue #1431)" cancelActivity="false" attachedToRef="readiness-escalation-pf">
-          <bpmn:outgoing>pf_esc_toRecheck</bpmn:outgoing>
-          <bpmn:timerEventDefinition id="ted_pf_esc_recheck">
-            <bpmn:timeCycle xsi:type="bpmn:tFormalExpression">R/PT10M</bpmn:timeCycle>
-          </bpmn:timerEventDefinition>
-        </bpmn:boundaryEvent>
         <bpmn:serviceTask id="preflight-escalation-recheck" name="Re-probe readiness while escalated">
           <bpmn:extensionElements>
             <zeebe:taskDefinition type="pr.readiness-probe" />
@@ -331,20 +338,20 @@
           <bpmn:incoming>pf_esc_cleared</bpmn:incoming>
           <bpmn:errorEventDefinition id="eed_pf_esc_cleared" errorRef="Error_readinessCleared" />
         </bpmn:endEvent>
-        <bpmn:endEvent id="pf_esc_still_end" name="Still blocked: keep waiting">
-          <bpmn:incoming>pf_esc_stillBlocked</bpmn:incoming>
-        </bpmn:endEvent>
         <bpmn:endEvent id="pf_esc_end" name="Answered">
           <bpmn:incoming>pf_esc_answered</bpmn:incoming>
+          <bpmn:terminateEventDefinition id="ted_pf_esc_answered" />
         </bpmn:endEvent>
-        <bpmn:sequenceFlow id="pf_esc_toTask" sourceRef="pf_esc_start" targetRef="readiness-escalation-pf" />
+        <bpmn:sequenceFlow id="pf_esc_toFork" sourceRef="pf_esc_start" targetRef="pf_esc_fork" />
+        <bpmn:sequenceFlow id="pf_esc_toTask" sourceRef="pf_esc_fork" targetRef="readiness-escalation-pf" />
+        <bpmn:sequenceFlow id="pf_esc_toTick" sourceRef="pf_esc_fork" targetRef="pf_esc_tick" />
         <bpmn:sequenceFlow id="pf_esc_answered" sourceRef="readiness-escalation-pf" targetRef="pf_esc_end" />
-        <bpmn:sequenceFlow id="pf_esc_toRecheck" sourceRef="be_pf_esc_recheck" targetRef="preflight-escalation-recheck" />
+        <bpmn:sequenceFlow id="pf_esc_toRecheck" sourceRef="pf_esc_tick" targetRef="preflight-escalation-recheck" />
         <bpmn:sequenceFlow id="pf_esc_rechecked" sourceRef="preflight-escalation-recheck" targetRef="pf_esc_gw" />
         <bpmn:sequenceFlow id="pf_esc_cleared" name="ready" sourceRef="pf_esc_gw" targetRef="pf_esc_cleared_end">
           <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=ready = true</bpmn:conditionExpression>
         </bpmn:sequenceFlow>
-        <bpmn:sequenceFlow id="pf_esc_stillBlocked" name="not ready" sourceRef="pf_esc_gw" targetRef="pf_esc_still_end" />
+        <bpmn:sequenceFlow id="pf_esc_stillBlocked" name="not ready" sourceRef="pf_esc_gw" targetRef="pf_esc_tick" />
       </bpmn:subProcess>
       <bpmn:boundaryEvent id="be_pf_esc_cleared" name="Readiness cleared (auto-resolved)" attachedToRef="readiness-escalation-wait">
         <bpmn:outgoing>pf_escClearedReady</bpmn:outgoing>
@@ -1576,73 +1583,82 @@
           <dc:Bounds x="64" y="143" width="69" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_pf_esc_fork" bpmnElement="pf_esc_fork" isMarkerVisible="true">
+        <dc:Bounds x="216" y="95" width="50" height="50" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="204" y="48" width="74" height="42" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_pf_esc_tick" bpmnElement="pf_esc_tick">
+        <dc:Bounds x="398" y="262" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="388" y="303" width="56" height="56" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_readiness-escalation-pf" bpmnElement="readiness-escalation-pf">
-        <dc:Bounds x="216" y="80" width="100" height="80" />
+        <dc:Bounds x="366" y="80" width="100" height="80" />
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_preflight-escalation-recheck" bpmnElement="preflight-escalation-recheck">
-        <dc:Bounds x="416" y="240" width="100" height="80" />
+        <dc:Bounds x="566" y="240" width="100" height="80" />
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_pf_esc_gw" bpmnElement="pf_esc_gw" isMarkerVisible="true">
-        <dc:Bounds x="616" y="255" width="50" height="50" />
+        <dc:Bounds x="766" y="255" width="50" height="50" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="604" y="236" width="74" height="14" />
+          <dc:Bounds x="754" y="310" width="74" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_pf_esc_cleared_end" bpmnElement="pf_esc_cleared_end">
-        <dc:Bounds x="766" y="422" width="36" height="36" />
+        <dc:Bounds x="916" y="262" width="36" height="36" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="750" y="463" width="69" height="28" />
-        </bpmndi:BPMNLabel>
-      </bpmndi:BPMNShape>
-      <bpmndi:BPMNShape id="BPMNShape_pf_esc_still_end" bpmnElement="pf_esc_still_end">
-        <dc:Bounds x="766" y="262" width="36" height="36" />
-        <bpmndi:BPMNLabel>
-          <dc:Bounds x="740" y="215" width="88" height="42" />
+          <dc:Bounds x="900" y="303" width="69" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_pf_esc_end" bpmnElement="pf_esc_end">
-        <dc:Bounds x="448" y="102" width="36" height="36" />
+        <dc:Bounds x="598" y="102" width="36" height="36" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="434" y="143" width="65" height="14" />
+          <dc:Bounds x="584" y="143" width="65" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
-      <bpmndi:BPMNShape id="BPMNShape_be_pf_esc_recheck" bpmnElement="be_pf_esc_recheck">
-        <dc:Bounds x="248" y="142" width="36" height="36" />
-        <bpmndi:BPMNLabel>
-          <dc:Bounds x="193" y="183" width="67" height="56" />
-        </bpmndi:BPMNLabel>
-      </bpmndi:BPMNShape>
-      <bpmndi:BPMNEdge id="BPMNEdge_pf_esc_toTask" bpmnElement="pf_esc_toTask">
+      <bpmndi:BPMNEdge id="BPMNEdge_pf_esc_toFork" bpmnElement="pf_esc_toFork">
         <di:waypoint x="116" y="120" />
         <di:waypoint x="216" y="120" />
       </bpmndi:BPMNEdge>
-      <bpmndi:BPMNEdge id="BPMNEdge_pf_esc_answered" bpmnElement="pf_esc_answered">
-        <di:waypoint x="316" y="120" />
-        <di:waypoint x="448" y="120" />
+      <bpmndi:BPMNEdge id="BPMNEdge_pf_esc_toTask" bpmnElement="pf_esc_toTask">
+        <di:waypoint x="266" y="120" />
+        <di:waypoint x="366" y="120" />
       </bpmndi:BPMNEdge>
-      <bpmndi:BPMNEdge id="BPMNEdge_pf_esc_stillBlocked" bpmnElement="pf_esc_stillBlocked">
-        <di:waypoint x="666" y="280" />
-        <di:waypoint x="766" y="280" />
-        <bpmndi:BPMNLabel>
-          <dc:Bounds x="684" y="288" width="64" height="14" />
-        </bpmndi:BPMNLabel>
+      <bpmndi:BPMNEdge id="BPMNEdge_pf_esc_answered" bpmnElement="pf_esc_answered">
+        <di:waypoint x="466" y="120" />
+        <di:waypoint x="598" y="120" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_pf_esc_cleared" bpmnElement="pf_esc_cleared">
-        <di:waypoint x="641" y="305" />
-        <di:waypoint x="641" y="440" />
-        <di:waypoint x="766" y="440" />
+        <di:waypoint x="816" y="280" />
+        <di:waypoint x="916" y="280" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="646" y="366" width="39" height="14" />
+          <dc:Bounds x="847" y="258" width="39" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
-      <bpmndi:BPMNEdge id="BPMNEdge_pf_esc_rechecked" bpmnElement="pf_esc_rechecked">
-        <di:waypoint x="516" y="280" />
-        <di:waypoint x="616" y="280" />
+      <bpmndi:BPMNEdge id="BPMNEdge_pf_esc_toTick" bpmnElement="pf_esc_toTick">
+        <di:waypoint x="241" y="145" />
+        <di:waypoint x="241" y="280" />
+        <di:waypoint x="398" y="280" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_pf_esc_toRecheck" bpmnElement="pf_esc_toRecheck">
-        <di:waypoint x="266" y="178" />
-        <di:waypoint x="266" y="280" />
-        <di:waypoint x="416" y="280" />
+        <di:waypoint x="434" y="280" />
+        <di:waypoint x="566" y="280" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_pf_esc_rechecked" bpmnElement="pf_esc_rechecked">
+        <di:waypoint x="666" y="280" />
+        <di:waypoint x="766" y="280" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_pf_esc_stillBlocked" bpmnElement="pf_esc_stillBlocked">
+        <di:waypoint x="791" y="255" />
+        <di:waypoint x="791" y="220" />
+        <di:waypoint x="416" y="220" />
+        <di:waypoint x="416" y="262" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="572" y="198" width="64" height="14" />
+        </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
     </bpmndi:BPMNPlane>
   </bpmndi:BPMNDiagram>

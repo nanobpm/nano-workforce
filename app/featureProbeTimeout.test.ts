@@ -154,7 +154,7 @@ for (const timeoutMs of [500, 1500]) {
 }
 
 // Issue #1431: while a `readiness-escalation-pf` task is open, the preflight keeps re-checking the SAME
-// probe on a bounded cadence (`be_pf_esc_recheck`, R/PT10M). A probe that goes green cancels the task
+// probe on a bounded cadence (`pf_esc_tick`, a serial PT10M timer → probe loop). A probe that goes green cancels the task
 // and the run proceeds without a human; a probe that stays red leaves the task open; a human abandon
 // still wins.
 async function escalatedRun(): Promise<{ engine: WasmEngineClient; state: { upstreamClosed: boolean; probes: number; claimed: number; abandoned: number } }> {
@@ -206,12 +206,12 @@ test("#1431: the gate goes green while escalated — the task closes and the run
 test("#1431: the probe stays red — the escalation stays open and the re-check cadence is bounded", async () => {
   const { engine, state } = await escalatedRun();
   const before = state.probes;
-  await engine.advanceTime(2 * HOUR);
-  assertEquals(await escalations(engine), 1, "the escalation stays open while the probe fails");
+  for (let step = 1; step <= 12; step++) {
+    await engine.advanceTime(10 * 60_000 + 1_000);
+    assertEquals(state.probes - before, step, `re-check ${step} fires on the 10-minute cadence (the loop repeats)`);
+    assertEquals(await escalations(engine), 1, "the escalation stays open while the probe fails");
+  }
   assertEquals(state.claimed, 0);
-  const rechecks = state.probes - before;
-  assert(rechecks >= 1, `the probe is re-checked while escalated (got ${rechecks})`);
-  assert(rechecks <= 12, `at most one re-check per 10 minutes (got ${rechecks} in 2h)`);
 });
 
 test("#1431: a human abandon while the probe is pending still abandons the gate", async () => {
@@ -220,7 +220,9 @@ test("#1431: a human abandon while the probe is pending still abandons the gate"
   assert(task !== undefined, "the escalation is open");
   await engine.completeUserTask(task.userTaskKey, { resolution: "abandon" });
   assertEquals(state.abandoned, 1, "the abandon path ran");
+  const afterAnswer = state.probes;
   state.upstreamClosed = true;
   await engine.advanceTime(HOUR);
   assertEquals(state.claimed, 0, "a later green probe does not resurrect an abandoned run");
+  assertEquals(state.probes, afterAnswer, "the answer terminated the re-check loop");
 });
