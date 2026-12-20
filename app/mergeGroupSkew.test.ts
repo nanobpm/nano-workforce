@@ -296,3 +296,53 @@ test("liveness: INNOCENT_CYCLE_CAP innocent evictions of one unchanged head beco
   // A counted (non-innocent) eviction of another head in between resets it too.
   assertEquals(decideEviction([...innocents, row(61, [mig], "transient", other)], cur), "innocent");
 });
+
+// Issue #1433: on 2026-12-17 PR 1268 (the culprit) and its batch-mate 1270 were BOTH recorded
+// innocent with an empty excerpt, so nobody was counted and the queue stayed poisoned.
+test("#1433: a batch of 2 with an empty log excerpt — neither PR is innocent", () => {
+  const failures: MergeGroupFailure[] = [{ name: "test", excerpt: "" }];
+  const a = ["app/openapiParamExamples.test.ts"];
+  const b = ["app/other.ts"];
+  assertEquals(attributeFailure({ failures, prFiles: a, otherPrFiles: [b] }), "unattributed");
+  assertEquals(attributeFailure({ failures, prFiles: b, otherPrFiles: [a] }), "unattributed");
+});
+
+test("#1433: the culprit's own new test file named by the failure evidence → culprit; its batch-mate innocent", () => {
+  const failures: MergeGroupFailure[] = [{ name: "test", excerpt: "app/openapiParamExamples.test.ts:12: GET /capacity jobType has no example" }];
+  assertEquals(attributeFailure({ failures, prFiles: ["app/openapiParamExamples.test.ts"], otherPrFiles: [["app/other.ts"]] }), "culprit");
+  assertEquals(attributeFailure({ failures, prFiles: ["app/other.ts"], otherPrFiles: [["app/openapiParamExamples.test.ts"]] }), "innocent");
+});
+
+test("#1433 e2e: a deterministic culprit with no log evidence reaches the fix-ci arm within EVICTION_CYCLE_CAP evictions while its batch-mate lands", async () => {
+  const culpritFiles = ["app/openapiParamExamples.test.ts"];
+  const mateFiles = ["app/other.ts"];
+  const ledger = new Map<string, { id: number; outcome: string; detail: string }[]>([["culprit", []], ["mate", []]]);
+  let id = 0;
+  let group = 0;
+  const portsFor = (pr: "culprit" | "mate", batch: string[][]) => ({
+    lockKey: `e2e-${pr}`,
+    readRows: async () => ledger.get(pr) ?? [],
+    // The failing job's log names nobody (empty excerpt): evidence unavailable.
+    fetchFailures: async () => ({ failures: [{ name: "test", excerpt: "" }], group: `gh-readonly-queue/main/pr-${pr}-g${group}` }),
+    prFiles: async () => (pr === "culprit" ? culpritFiles : mateFiles),
+    otherPrFiles: async () => batch,
+    insert: async (r: { outcome: string; method: string; detail: string }) => {
+      ledger.get(pr)?.push({ id: ++id, outcome: r.outcome, detail: r.detail });
+    },
+  });
+  const st = { headRefOid: HEAD, failingCheckNames: [] };
+  // Cycle 1: both batched, the group fails; neither is innocent — both counted (transient).
+  group++;
+  assertEquals((await recordMergeGroupEviction(portsFor("culprit", [mateFiles]), st, null))?.decision, "transient");
+  assertEquals((await recordMergeGroupEviction(portsFor("mate", [culpritFiles]), st, null))?.decision, "transient");
+  // The batch-mate lands in its next group (no culprit); the culprit fails again in ITS own groups.
+  let routed: string | null = null;
+  for (let i = 1; i < EVICTION_CYCLE_CAP && routed === null; i++) {
+    group++;
+    const got = await recordMergeGroupEviction(portsFor("culprit", []), st, null);
+    if (got?.decision === "skew" || got?.decision === "cap") routed = got.decision;
+  }
+  assertEquals(routed !== null, true, "the culprit reaches the fix-ci arm");
+  assertEquals(pendingSkewRoute(ledger.get("culprit") ?? [], HEAD) !== null, true);
+  assertEquals(pendingSkewRoute(ledger.get("mate") ?? [], HEAD), null, "the batch-mate is not routed");
+});

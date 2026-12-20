@@ -2333,3 +2333,19 @@ test("issue #1423: every settled non-passing conclusion is a hard failure in bot
     assertEquals(checkConclusions(rollup), { build: conclusion }, `${conclusion} wins over a green sibling gate`);
   }
 });
+
+test("fetchMergeGroupFailures reads the failing job's check-run annotations as evidence when its log is empty (issue #1433)", async () => {
+  const ours = { id: 7, workflow_id: 42, head_branch: "gh-readonly-queue/main/pr-5-abc", created_at: "2026-01-02T00:00:00Z", conclusion: "failure" };
+  const impl = (async (input: string | URL | Request) => {
+    const url = String(input);
+    const json = (b: unknown) => new Response(JSON.stringify(b), { status: 200 });
+    if (url.includes("/actions/runs?")) return json({ workflow_runs: [ours] });
+    if (url.includes("/runs/7/jobs")) return json({ jobs: [{ id: 70, name: "test", conclusion: "failure" }] });
+    if (url.includes("/check-runs/70/annotations")) {
+      return json([{ path: "app/openapiParamExamples.test.ts", start_line: 12, annotation_level: "failure", message: "GET /capacity jobType has no example" }]);
+    }
+    return new Response("", { status: 200 }); // the job log is (still) empty
+  }) as typeof fetch;
+  const got = await withTokenFetch(impl, () => fetchMergeGroupFailures("o/r", 5, "2026-01-01T00:00:00Z", "t"));
+  assertStringIncludes(got?.failures[0]?.excerpt ?? "", "app/openapiParamExamples.test.ts:12");
+});

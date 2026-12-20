@@ -5289,13 +5289,24 @@ export async function fetchMergeGroupFailures(
     const jobs = (JSON.parse(jobsText) as { jobs?: { id?: number; name?: string; conclusion?: string | null }[] }).jobs ?? [];
     for (const job of jobs) {
       if (!isMergeGroupFailureConclusion(job.conclusion) || !job.name) continue;
-      let excerpt = "";
+      // Evidence (issue #1433): the job's check-run annotations (readable as soon as THAT job
+      // completes — a job id is its check-run id) plus its own log. An empty result is "evidence
+      // unavailable", never "names nobody": attribution then stays `unattributed` (counted).
+      const parts: string[] = [];
       try {
-        const log = (await get(`repos/${repo}/actions/jobs/${job.id}/logs`, true)) ?? "";
-        excerpt = logExcerpt(log);
+        const ann = annotationExcerpt((await get(`repos/${repo}/check-runs/${job.id}/annotations?per_page=50`)) ?? "");
+        if (ann !== "") parts.push(ann);
+      } catch {
+        // best-effort
+      }
+      try {
+        const log = logExcerpt((await get(`repos/${repo}/actions/jobs/${job.id}/logs`, true)) ?? "");
+        if (log !== "") parts.push(log);
       } catch {
         // best-effort: the check name alone still drives the decision
       }
+      const excerpt = parts.join("\n");
+      if (excerpt === "") console.warn(`[merge-group] ${repo} ${group} job ${job.name}: failure evidence unavailable (no annotations, empty log)`);
       failures.push(typeof run.workflow_id === "number" ? { name: job.name, excerpt, workflowId: String(run.workflow_id) } : { name: job.name, excerpt });
     }
   }
@@ -5382,6 +5393,32 @@ export async function fetchTrialMergeAlone(
 /** Pure: the error-bearing tail of a job log (timestamps stripped), at most `max` lines. Each
  * error-bearing line keeps `context` following lines, so a multiline diagnostic (e.g.
  * check-migrations' header line followed by `prefix … is used by …: <files>`) keeps its evidence. */
+/** Pure (issue #1433): check-run annotations JSON → `path:line: message` lines (failure/warning only). */
+export function annotationExcerpt(json: string, max = 25): string {
+  if (json.trim() === "") return "";
+  let arr: unknown;
+  try {
+    arr = JSON.parse(json);
+  } catch {
+    return "";
+  }
+  if (!Array.isArray(arr)) return "";
+  const lines: string[] = [];
+  for (const a of arr) {
+    if (typeof a !== "object" || a === null) continue;
+    const o = new Map(Object.entries(a));
+    const level = o.get("annotation_level");
+    if (level === "notice") continue;
+    const path = o.get("path");
+    const line = o.get("start_line");
+    const msg = o.get("message");
+    const where = typeof path === "string" && path !== "" && path !== ".github" ? `${path}${typeof line === "number" ? `:${line}` : ""}: ` : "";
+    const text = `${where}${typeof msg === "string" ? msg.split(/\r?\n/)[0] : ""}`.trim();
+    if (text !== "") lines.push(text);
+  }
+  return lines.slice(0, max).join("\n");
+}
+
 export function logExcerpt(log: string, max = 25, context = 3): string {
   const lines = log
     .split(/\r?\n/)
