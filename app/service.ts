@@ -45,7 +45,7 @@ import {
   UnresolvableCapabilityRefError,
 } from "./capabilityNeed.ts";
 import { type CapacityJob, deriveCapacityState, isAgentJobType, recordCapacitySamples, rollupCapacity } from "./capacity.ts";
-import { afterAssessmentRelease, type CloserLookState, isSameAssessmentWait, NEW_HEAD_TRIGGER, ownedAssessmentWait, readCloserLook, retireAssessmentWait, sameHead, writeCloserLook } from "./closerLook.ts";
+import { afterAssessmentRelease, type CloserLookState, demoteAssessmentWaitIn, isSameAssessmentWait, NEW_HEAD_TRIGGER, ownedAssessmentWait, readCloserLook, retireAssessmentWait, sameHead } from "./closerLook.ts";
 import { loadStewardGrants } from "./closerLookSteward.ts";
 import { fileHotspotIssues, recordConflictObservation } from "./conflictHotspots.ts";
 import { type ConflictStrategy, type ConflictStrategyDeps, renderConflictStrategyBrief, resolveConflictStrategy } from "./conflictStrategy.ts";
@@ -3638,20 +3638,22 @@ async function pollReviewWait(data: DataLayer, engine: EngineClient, pr: PullReq
         // sampled wait key. Losing it means a re-park replaced the wait -> publish nothing.
         const owner = pr.process_key == null ? null : String(pr.process_key);
         // Queued like every park transaction (#1593 review) so it can never interleave inside one.
-        const released = await serialSection(() =>
-          data
-          .open()
-          .exec(
+        // The fenced release AND the conditional demotion commit in ONE transaction (#1593 review): the
+        // demotion only rewrites the record still parked by the sampled job, so a concurrent re-park's
+        // newer 'awaiting' record can never be overwritten by this (older) release.
+        const demoted = afterAssessmentRelease(assessment, trigger);
+        const released = await serialTx(data.open(), async (q) => {
+          const r = await q.exec(
             `UPDATE pull_requests SET status = 'converging', updated_at = ? WHERE pr_key = ? AND status = 'waiting_review' AND ((? IS NULL AND process_key IS NULL) OR CAST(process_key AS TEXT) = ?) AND ${WAIT_KEY_HELD_SQL}`,
             [now(), prKey, owner, owner, waitKey, waitKey],
-          ),
-        );
+          );
+          if (r.changed > 0 && demoted !== null) await demoteAssessmentWaitIn(q, prKey, assessment.jobKey, demoted);
+          return r;
+        });
         if (released.changed === 0) {
           console.log(`[poller] assessment ${trigger} for ${prKey} lost its wait to a re-park -> not released`);
           return "ok";
         }
-        const demoted = afterAssessmentRelease(assessment, trigger);
-        if (demoted !== null) writeCloserLook(data, prKey, demoted);
         // Correlate on the armed per-wait key (issue #1407), sampled before the release write.
         await engine.publishMessage({ name: READINESS_READY_MESSAGE, correlationKey: waitKey, variables: { ready: true, detail: trigger } });
         await clearReadinessWait(data, prKey, waitKey);

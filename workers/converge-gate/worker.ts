@@ -297,7 +297,7 @@ export function makeHandler(deps: {
   /** Advance the shared generation to this job after a pass that EXITED an assessment wait completes
    * WITHOUT re-parking (#1593 review), so a concurrent duplicate delivery can't park afterwards. Called
    * once the outcome is known — never at the entry exit, which a same-head re-park follows. Omitted ⇒ no-op. */
-  advanceGeneration?: (app: Parameters<AppJobHandler<In, Out>>[1], prKey: string, processInstanceKey: string | null, jobKey: string) => Promise<unknown>;
+  advanceGeneration?: (app: Parameters<AppJobHandler<In, Out>>[1], prKey: string, processInstanceKey: string | null, jobKey: string) => Promise<boolean>;
   /** The closer-look ASSESSOR agent (issue #1398): when on for the repo, an unaccepted, not-yet-assessed
    * thread-less closer-look head routes to the `senior:closer-look-assess` agent instead of a human.
    * Omitted ⇒ off (unit fixtures); the bound handler reads the repo's merge-protocol switch. */
@@ -775,7 +775,17 @@ export function makeHandler(deps: {
     const exitKey = exited.get(job);
     if (exitKey !== undefined && deps.advanceGeneration && job.jobKey && !(out && Reflect.get(out, "assessmentPending") === true)) {
       const pik = job.processInstanceKey == null ? null : String(job.processInstanceKey);
-      await deps.advanceGeneration(app, exitKey, pik, String(job.jobKey));
+      const advanced = await deps.advanceGeneration(app, exitKey, pik, String(job.jobKey));
+      // Rejected finalisation (#1593 review): a duplicate delivery of THIS job may already have parked
+      // its assessment wait (its record carries this job key). Returning our conflicting non-park
+      // result would complete the job off the wait while the row stays armed, so replay the committed
+      // park instead — every delivery of one job then completes with the same outcome.
+      if (advanced === false && deps.closerLook) {
+        const store = deps.closerLook(app);
+        const state = await serialSection(async () => store.read(exitKey));
+        const replayed = replayCloserLook(state, job.jobKey, pik);
+        if (replayed) return clearTransientUnlessSet(replayed);
+      }
     }
     return clearTransientUnlessSet(out);
   };

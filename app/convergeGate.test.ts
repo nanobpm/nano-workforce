@@ -2542,6 +2542,7 @@ test("converge-gate #1593 review: a recheck exit followed by a same-head re-park
     },
     advanceGeneration: async (_a, _k, _p, jk) => {
       calls.push(`advance:${jk}`);
+      return true;
     },
   });
   // Timer recheck on the same unaccepted head: exit then re-park, no advance (it would fence the park out).
@@ -2616,9 +2617,32 @@ test("converge-gate #1593 review: a duplicate delivery entering after its siblin
     closerLook: () => mem.store,
     advanceGeneration: async (_a, _k, _p, jk) => {
       calls.push(`advance:${jk}`);
+      return true;
     },
   });
   const out = await gate({ ...JOB, jobKey: "2" }, {} as any);
   assertEquals(out.assessmentPending === true, false);
   assertEquals(calls, ["advance:2"]);
+});
+
+test("converge-gate #1593 review: a non-park finalisation REJECTED because a duplicate delivery of the same job parked first replays that park", async () => {
+  const mem = memoryCloserLookStore();
+  mem.rows.set("o/r#1", { phase: "escalated", head: ASSESS_HEAD, jobKey: "1", result: "{}" });
+  const parked = JSON.stringify({ convergeBlocked: true, assessmentPending: true, readinessWaitKey: "o/r#1@2" });
+  const { makeHandler } = await import("../workers/converge-gate/worker.ts");
+  const gate = makeHandler({
+    readThreads: async () => [],
+    readReview: async () => ({ body: CLOSER_LOOK, commitId: ASSESS_HEAD }),
+    readHeadSha: async () => ASSESS_HEAD,
+    readComments: async () => [{ id: 1, body: "nano-assessment: accept 68de21c", login: "jwulf", association: "MEMBER", createdAt: "" }],
+    closerLook: () => mem.store,
+    // The sibling delivery of job 2 parked (and stamped) while this one computed its non-park outcome.
+    advanceGeneration: async () => {
+      mem.rows.set("o/r#1", { phase: "awaiting", head: ASSESS_HEAD, jobKey: "2", result: parked });
+      return false;
+    },
+  });
+  const out = await gate({ ...JOB, jobKey: "2" }, {} as any);
+  assertEquals(out.assessmentPending, true);
+  assertEquals(out.readinessWaitKey, "o/r#1@2");
 });
