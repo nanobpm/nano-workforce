@@ -1142,7 +1142,9 @@ export const AGENT_INSTANCE_PAGE_SIZE = 100;
  *  runs than this is read oldest-first up to the ceiling and the watermark is clamped to the last
  *  listed run, so the rest is swept next time — a collect can never walk the engine's whole history. */
 export const AGENT_INSTANCE_MAX_PAGES = 20;
-/** Hard ceiling on agent-instance summary bytes one collect may read (issue #1491). */
+/** Hard ceiling on agent-instance summary bytes one collect may read (issue #1491). It is a
+ *  stop-after-threshold bound charged per whole response envelope (items + cursor/metadata): the
+ *  page that crosses it is read in full, so a listing may overshoot it by at most one page (#1585). */
 export const AGENT_INSTANCE_BYTE_CAP = 32 * 1024 * 1024;
 /** Page ceiling for the late-visible overlap listing behind the watermark (budgeted apart from the
  *  new region so already-swept overlap rows can never starve forward progress — #1499 review). */

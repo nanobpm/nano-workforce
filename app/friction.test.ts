@@ -2327,6 +2327,32 @@ test("listing byte accounting charges the whole response envelope, not just the 
   assertEquals(listed.bytes, Buffer.byteLength(JSON.stringify(p1), "utf8") + Buffer.byteLength(JSON.stringify(p2), "utf8"));
 });
 
+test("envelope metadata alone trips the listing byte ceiling; one page may overshoot it (#1585)", async () => {
+  const p1 = { items: [{ agentInstanceKey: "R1", status: "COMPLETED", completionDate: "2026-01-01T12:00:00.000Z" }], page: { totalItems: 2, endCursor: "c".repeat(500), hasMoreTotalItems: true } };
+  const p2 = { items: [{ agentInstanceKey: "R2", status: "COMPLETED", completionDate: "2026-01-01T13:00:00.000Z" }], page: { totalItems: 2, hasMoreTotalItems: false } };
+  const itemBytes = Buffer.byteLength(JSON.stringify(p1.items), "utf8") + Buffer.byteLength(JSON.stringify(p2.items), "utf8");
+  const p1Bytes = Buffer.byteLength(JSON.stringify(p1), "utf8");
+  // Every item body of BOTH pages fits under the ceiling; only page 1's cursor/metadata crosses it.
+  const maxBytes = itemBytes + 10;
+  assert(maxBytes < p1Bytes, "the ceiling must sit between the item bodies and the first envelope");
+  let fetched = 0;
+  const engine = {
+    searchAgentInstancesPage: async (q: { page?: { after?: string } }) => {
+      fetched += 1;
+      return q.page?.after ? p2 : p1;
+    },
+  } as any;
+  const listed = await listWindowAgentInstances(engine, { readStart: "2026-01-01T00:00:00.000Z", windowEnd: "2026-01-02T00:00:00.000Z" }, { maxBytes });
+  assertEquals(listed.truncated, true, "metadata bytes count toward the ceiling");
+  assertEquals(fetched, 1, "the ceiling stops further page fetches");
+  assertEquals(listed.pages, 1);
+  assertEquals(listed.runs.map((r) => r.agentInstanceKey), ["R1"]);
+  // The ceiling is a stop-after-threshold bound: the page that crosses it is still read in full.
+  assertEquals(listed.bytes, p1Bytes);
+  assert(listed.bytes > maxBytes, "one page may overshoot the ceiling");
+  assertEquals(listed.resumeAfter, "c".repeat(500));
+});
+
 test("in-progress claims are scoped per data layer — another database's sweep never replays (#1536)", async () => {
   await withData(async (dataA) => {
     await withData(async (dataB) => {

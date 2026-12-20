@@ -70,6 +70,8 @@ const EXPECTED_EXCLUDED = [
   "getMergesPerDay",
   // #1359: the release gate is a human release decision — operator-only, kept off MCP (tool budget).
   "startReleaseGate",
+  // Velocity pipeline-pressure panel's browser read — a page door, not an agent tool.
+  "getPipelineSummary",
 ];
 
 // A representative set of agent-facing operations that MUST stay exposed as tools — the drive doors
