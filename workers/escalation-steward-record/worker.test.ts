@@ -14,7 +14,7 @@ import { assert, assertEquals } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
 import { bootPreMigrated } from "#test-boot";
 import { revertAgentCompletion, taskCompletions } from "../../app/agentCompletion.ts";
-import { assessmentTrigger } from "../../app/service.ts";
+import { assessmentTrigger } from "../../app/reviewStage.ts";
 import { recordAgentJobObservation } from "../../app/agentActivationLedger.ts";
 import { claimEscalations, escalationAutoResolutions, LOOP_GUARD_MAX_RESOLUTIONS, recordResolution } from "../../app/escalationSteward.ts";
 import { type UserTaskRow, userTasks } from "../../app/userTasks.ts";
