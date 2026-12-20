@@ -26,6 +26,7 @@ import { ContradictoryFeatureFlagsError, type FeatureFlags, resolveFeatureFlags 
 import { blockedOnWithIssueDependencies, type FeatureReadiness, InvalidProbeTimeoutError, parseFeatureReadiness } from "../app/featureReadiness.ts";
 import { clearFollowUpPolicy, parseFollowUpPolicy, setFollowUpPolicy } from "../app/followUps.ts";
 import { BaseBranchMustExistError, fetchDefaultBranch, fetchIssueMeta } from "../app/github.ts";
+import { coalesceInFlight, requestFingerprint } from "../app/inFlightCoalesce.ts";
 import {
   admitPlan,
   DefaultBaseNotConfirmedError,
@@ -37,7 +38,28 @@ import {
 import { newStartTimings, startTimingFields, timePhase } from "../app/startTimings.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
 
-export default defineOperation("startFeature", async ({ body }, app) => {
+type StartFeatureHandler = Parameters<typeof defineOperation<"startFeature">>[1];
+type StartFeatureInput = Parameters<StartFeatureHandler>[0];
+type StartFeatureApp = Parameters<StartFeatureHandler>[1];
+type StartFeatureOutcome = Awaited<ReturnType<StartFeatureHandler>>;
+
+/** In-flight identical start requests (issue #1731), keyed by the canonical body fingerprint. */
+const inFlightStarts = new Map<string, Promise<StartFeatureOutcome>>();
+
+// Issue #1731: one `d8ctl nwf start feature` was seen logging SIX intake lines — a client/proxy
+// replaying the same request while the first was still running. A byte-identical body that arrives
+// while an earlier one is still in flight JOINS it (same response, ONE intake line, ONE start) instead
+// of re-running admission. This is the server-side guard; it holds for every client (CLI, MCP, page,
+// batch). A replay that arrives after the first finished is already idempotent (`already-active`).
+export default defineOperation("startFeature", async (input, app) => {
+  const { value, joined } = await coalesceInFlight(inFlightStarts, requestFingerprint(input.body), () =>
+    startFeatureOnce(input, app),
+  );
+  if (joined) app.log.info("feature run intake replay coalesced", { issue: startTarget(input.body) });
+  return value;
+});
+
+async function startFeatureOnce({ body }: StartFeatureInput, app: StartFeatureApp): Promise<StartFeatureOutcome> {
   // The runtime validates a well-formed body against openapi.yaml, but a directly-invoked delegate
   // (or a missing body) leaves `body` undefined — guard so that becomes a 400, not a 500 from `in`.
   if (!body || typeof body !== "object") {
@@ -406,7 +428,7 @@ export default defineOperation("startFeature", async ({ body }, app) => {
     status: 202,
     body: { ...withProcessInstanceKey(result), converge, autoMerge, humanApproval, warnings: featureWarnings(body, flags, omittedBase, normalizedBase) },
   };
-});
+}
 
 /** What the feature door adjusted or ignored from the request (issue #1059). */
 function featureWarnings(body: object, flags: FeatureFlags, omittedBase: boolean, base: string): string[] {
@@ -426,4 +448,11 @@ export function parseExclusive(body: object): boolean | null {
   const raw: unknown = body.exclusive;
   if (raw === undefined || raw === null) return false;
   return typeof raw === "boolean" ? raw : null;
+}
+
+/** The `issue`/`url` a start body names (for logs and batch outcomes); null when absent. */
+export function startTarget(body: unknown): string | null {
+  if (!body || typeof body !== "object") return null;
+  const t: unknown = Reflect.get(body, "issue") ?? Reflect.get(body, "url");
+  return typeof t === "string" ? t : null;
 }

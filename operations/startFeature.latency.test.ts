@@ -8,6 +8,7 @@ import { createLogger } from "@nanobpm/urban/runtime";
 import { policySqlite } from "../test/policySqlite.ts";
 import { withTrackingViews } from "../test/trackingViews.ts";
 import startFeature from "./startFeature.ts";
+import startFeatureBatch from "./startFeatureBatch.ts";
 
 // ── in-memory github model (default branch = main, so `confirmDefaultBase` is required) ───────────
 const calls: string[] = [];
@@ -190,5 +191,40 @@ test("an invalid base branch returns 400 without waiting for a slow issue read",
       clearTimeout(timer);
       release();
     }
+  });
+});
+
+// Issue #1731: a client/proxy replay of the SAME request while the first is in flight joins it —
+// ONE start, ONE intake line, identical responses.
+test("identical concurrent start requests coalesce into ONE start and ONE intake line", async () => {
+  await withGithub(REPO, async () => {
+    const { app, started, logs } = makeApp();
+    const body = { issue: `${REPO}#1723`, baseBranch: "main", confirmDefaultBase: true };
+    const res = (await Promise.all(
+      Array.from({ length: 6 }, (_, i) => startFeature(input(i % 2 ? { confirmDefaultBase: true, baseBranch: "main", issue: body.issue } : body), app)),
+    )) as any[];
+    assertEquals(res.map((r) => r.status), [202, 202, 202, 202, 202, 202]);
+    assertEquals(started.length, 1);
+    assertEquals(logs.filter((l) => l.msg === "feature run intake").length, 1);
+    assertEquals(logs.filter((l) => l.msg === "feature run intake replay coalesced").length, 5);
+  });
+});
+
+test("batch start dispatches each entry through startFeature with a per-entry outcome", async () => {
+  await withGithub(REPO, async () => {
+    const { app, started, logs } = makeApp();
+    const res = (await startFeatureBatch(
+      input({ starts: [{ issue: `${REPO}#1723`, baseBranch: "main", confirmDefaultBase: true }, { issue: "not an issue" }] }),
+      app,
+    )) as any;
+    assertEquals(res.status, 207);
+    assertEquals(res.body.results.map((r: any) => [r.index, r.issue, r.status, r.ok]), [
+      [0, `${REPO}#1723`, 202, true],
+      [1, "not an issue", 400, false],
+    ]);
+    assertEquals(started.length, 1);
+    assertEquals(logs.filter((l) => l.msg === "feature run intake").length, 1);
+    const empty = (await startFeatureBatch(input({ starts: [] }), app)) as any;
+    assertEquals(empty.status, 400);
   });
 });

@@ -11503,6 +11503,54 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorBody"
+  /actions/start/feature-batch:
+    post:
+      operationId: startFeatureBatch
+      x-cli:
+        command: [start, features]
+        audience: operator
+      # x-mcp exclusion: an operator bulk door (issue #1731); agents start one feature at a time.
+      x-mcp:
+        exclude: true
+      summary: "Start many single-issue feature runs in one request (issue #1731). Each entry is a
+        `startFeature` body and is dispatched through the SAME startFeature operation (validation,
+        admission, idempotency), sequentially. Returns 200 when every entry was accepted (2xx), else
+        207 with a per-entry `results` breakdown (index, issue, status, body)."
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [starts]
+              properties:
+                starts:
+                  type: array
+                  minItems: 1
+                  maxItems: 50
+                  items:
+                    $ref: "#/components/schemas/FeatureStart"
+                  description: One startFeature request body per issue.
+      responses:
+        "200":
+          description: Every entry was accepted.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResult"
+        "207":
+          description: Some entries were not accepted; `results` carries the per-entry outcome.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResult"
+        "400":
+          description: starts was missing, empty or too long.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResult"
   /actions/start/feature:
     post:
       operationId: startFeature
