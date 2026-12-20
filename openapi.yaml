@@ -11917,6 +11917,86 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/MessageResult"
+  /actions/accept-assessment:
+    post:
+      operationId: acceptAssessment
+      x-cli:
+        command: [accept, assessment]
+        audience: operator
+      x-mcp:
+        exclude: true
+      summary: "Accept a human assessment of a 'Needs a closer look' verdict (issue #1699). One idempotent
+        action for both the convergence (`wait-answer`) and merge (`wait-merge-answer`) parks: validates
+        the task, the expected head (refuses a concurrent push) and an assessment-only head-current
+        verdict; posts ONLY the `nano-assessment: accept <sha>` marker when no trusted acceptance of the
+        head exists; retains the rationale on the completion ledger; resumes the parked task; and reports
+        whether the gate advanced. A retry reuses an existing marker and an existing completion."
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [userTaskKey, prKey, expectedHead, rationale]
+              properties:
+                userTaskKey:
+                  type: string
+                  minLength: 1
+                  description: The parked assessment user task.
+                prKey:
+                  type: string
+                  minLength: 1
+                  description: The PR (owner/repo#N) the task is parked on.
+                expectedHead:
+                  type: string
+                  minLength: 7
+                  description: The head sha the operator assessed.
+                rationale:
+                  type: string
+                  minLength: 1
+                  description: Why the head is accepted (kept on the ledger, not in the PR comment).
+                operator:
+                  type: string
+                  description: The requesting operator, for the audit record.
+      responses:
+        "200":
+          description: The assessment is accepted (or was already) and the gate advanced.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          description: A required field is missing or malformed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResult"
+        "403":
+          description: The actor or the marker's author lacks authority.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResult"
+        "404":
+          description: No open or completed assessment task has that key.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResult"
+        "409":
+          description: The task, head or verdict is no longer current for an acceptance.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResult"
+        "502":
+          description: GitHub could not be read or written; retry is safe.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResult"
   /actions/acknowledge-pr:
     post:
       operationId: acknowledgePr

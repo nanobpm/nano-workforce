@@ -53,6 +53,8 @@ const EXPECTED_EXCLUDED = [
   "acknowledgeEpic",
   "acknowledgePr",
   "acknowledgeDeliveryGraph",
+  // #1699: the assessment-acceptance door posts a PR marker under the operator's account — operator-only.
+  "acceptAssessment",
   // #1151: the Overview "Dismiss selected" bulk door — operator-only, like the per-row doors.
   "acknowledgeBulk",
   // #1259: the Follow-ups page Dispatch row action — operator-only, like the per-row doors.
