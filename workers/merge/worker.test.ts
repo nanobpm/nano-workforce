@@ -1586,6 +1586,40 @@ test("pr.merge #1743: draft re-reads exhausted during an enqueue retry block as 
     assertEquals(q.includes("read failure"), true, q);
     assertEquals(q.includes("HTTP 502 draft read"), true, q);
     assertEquals(q.includes("operator hold:"), false, q);
+    assertEquals(out.mergeBlockMethod, "read-failure", "PR #1744 review: not a Mergify/operator block");
+    assertEquals(calls.filter(isPost).length, 1);
+  });
+});
+
+test("pr.merge #1743: a draft re-read stalled past the enqueue post-phase deadline still blocks as a read failure", async () => {
+  let posted = 0;
+  const routes = (url: string, init: RequestInit | undefined) => {
+    if (/\/issues\/\d+\/comments$/.test(url) && (init?.method ?? "GET").toUpperCase() === "POST") {
+      posted++;
+      return new Response("upstream", { status: 502, statusText: "Bad Gateway" });
+    }
+    return mergifyRoutes(url);
+  };
+  await withGithub(routes, async (calls) => {
+    const { app } = fakeApp();
+    const h = makeHandler({
+      readReview: async () => ({ body: "lgtm", commitId: "abcdef1234567" }),
+      readHeadSha: async () => "abcdef1234567",
+      readComments: async () => [],
+      readDraftHold: async () => false,
+      // After the first post, the draft read never settles: the enclosing deadline must win.
+      readIsDraft: async () => (posted > 0 ? new Promise<boolean>(() => {}) : false),
+      draftReadRetry: { sleep: async () => {}, maxAttempts: 1, totalBudgetMs: 60_000 },
+      holdReadBudgetMs: 60_000,
+      enqueueConfirm: { timeoutMs: 30, pollMs: 5 },
+      enqueueRetry: { sleep: async () => {} },
+    });
+    const out = (await h(job7(), app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "blocked", JSON.stringify(out));
+    const q = String(out.question);
+    assertEquals(q.includes("read failure"), true, q);
+    assertEquals(q.includes("operator hold:"), false, q);
+    assertEquals(out.mergeBlockMethod, "read-failure");
     assertEquals(calls.filter(isPost).length, 1);
   });
 });
@@ -1847,6 +1881,7 @@ test("pr.merge #1743: a persistent draft re-read failure escalates once as a rea
     const out = (await handler({ variables: { prKey: "acme/widgets#9", repo: "acme/widgets", prNumber: 9 } } as any, app)) as Record<string, unknown>;
     assertEquals(out.mergeStatus, "blocked");
     assertEquals(reads, 3);
+    assertEquals(out.mergeBlockMethod, "read-failure", "PR #1744 review");
     const q = String(out.question);
     assertEquals(q.includes("read failure"), true, q);
     assertEquals(q.includes("HTTP 502 bad gateway"), true, q);
