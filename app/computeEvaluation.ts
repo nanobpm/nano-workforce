@@ -25,6 +25,7 @@
 import type { SqliteDb } from "@nanobpm/urban";
 import { ACTIVATION_GUIDANCE_VERSION } from "./computeActivationGuidance.ts";
 import { Acc, AttributionIndex, type ComputeCoverage, type ComputeRange, computeStage, loadGroups, RANGE_MS, type UsageGroup } from "./computeAttribution.ts";
+import { MAX_LAG_MS } from "./computeGuidance.ts";
 import { type ComputeCollection, computeCollection } from "./computeUsage.ts";
 
 export const EVALUATION_VERSION = 1;
@@ -91,13 +92,15 @@ export type ComputeEvaluationReport = {
   since: ComputeRange;
   window: { from: string; to: string };
   minSample: number;
-  population: { runs: number; excluded: { otherExperiment: number; mixedAssignment: number } };
+  population: { runs: number; excluded: { otherExperiment: number; mixedAssignment: number; unassigned: number } };
   arms: EvaluationArmReport[];
   comparisons: EvaluationComparison[];
   segments: EvaluationSegment[];
   model: { value: null; reason: "not-recorded" };
   /** The canonical collection health. While it is not `complete` (truncated, pending, errored, never
-   *  ran) stored CPU may be a prefix, so every comparison is withheld as `incomplete-collection`. */
+   *  ran) stored CPU may be a prefix, so every comparison is withheld as `incomplete-collection`; while
+   *  its `lagMs` is unknown or exceeds `MAX_LAG_MS` (24 h, as in `computeGuidance`) stored CPU is stale,
+   *  so every comparison is withheld as `stale-collection`. */
   collection: ComputeCollection;
   caveat: string;
 };
@@ -151,9 +154,16 @@ export function loadSelectedGroups(db: SqliteDb, keys: readonly string[]): Usage
   return out;
 }
 
-/** Assign a run from its exposure rows: `baseline` (none), an arm, or an exclusion reason. */
-export function assignArm(rows: readonly Pick<ExposureRow, "cohort" | "guidance_version">[]): EvaluationArm | "other-experiment" | "mixed-assignment" {
-  if (!rows.length) return "baseline";
+/** Assign a run from its exposure rows and its run-level assignment evidence
+ *  (`compute_guidance_assignments.guidance_enabled`, `null` when no row exists). A run with no exposure
+ *  rows is `baseline` ONLY when its dispatch durably recorded guidance as disabled; with guidance enabled
+ *  (a failed launch or exposure write) or no evidence at all it is `unassigned` and excluded — missing
+ *  exposure rows never prove a run was guidance-disabled. */
+export function assignArm(
+  rows: readonly Pick<ExposureRow, "cohort" | "guidance_version">[],
+  guidanceEnabled: boolean | null,
+): EvaluationArm | "other-experiment" | "mixed-assignment" | "unassigned" {
+  if (!rows.length) return guidanceEnabled === false ? "baseline" : "unassigned";
   if (rows.some((r) => !r.guidance_version.startsWith(`${ACTIVATION_PREFIX}.`))) return "other-experiment";
   const cohorts = new Set(rows.map((r) => r.cohort));
   if (cohorts.size !== 1 || new Set(rows.map((r) => r.guidance_version)).size !== 1) return "mixed-assignment";
@@ -171,6 +181,9 @@ export function computeEvaluationReport(db: SqliteDb, opts: { since: ComputeRang
   const index = new AttributionIndex(db);
 
   const runs = db.all<RunRow>("SELECT run_key, created_at, status, engine_mismatch FROM delivery_graph_runs WHERE created_at >= ? AND created_at <= ?", [fromIso, toIso]);
+  const assignments = new Map<string, boolean>();
+  for (const a of db.all<{ run_key: string; guidance_enabled: number }>("SELECT run_key, guidance_enabled FROM compute_guidance_assignments"))
+    assignments.set(a.run_key, a.guidance_enabled !== 0);
   const exposures = new Map<string, ExposureRow[]>();
   for (const e of db.all<ExposureRow>(
     `SELECT e.run_key, e.repo, e.cohort, e.guidance_version, e.seeded,
@@ -237,10 +250,14 @@ export function computeEvaluationReport(db: SqliteDb, opts: { since: ComputeRang
     prs: { pr_key: string; status: string; merged_at: string | null }[];
   };
   const facts: RunFacts[] = [];
-  const excluded = { otherExperiment: 0, mixedAssignment: 0 };
+  const excluded = { otherExperiment: 0, mixedAssignment: 0, unassigned: 0 };
   for (const row of runs) {
     const exp = exposures.get(row.run_key) ?? [];
-    const arm = assignArm(exp);
+    const arm = assignArm(exp, assignments.get(row.run_key) ?? null);
+    if (arm === "unassigned") {
+      excluded.unassigned += 1;
+      continue;
+    }
     if (arm === "other-experiment") {
       excluded.otherExperiment += 1;
       continue;
@@ -368,6 +385,7 @@ export function computeEvaluationReport(db: SqliteDb, opts: { since: ComputeRang
     else if (x.cpuUsPerSuccess === null || y.cpuUsPerSuccess === null) withheld = x.outcomes.succeeded === 0 || y.outcomes.succeeded === 0 ? "zero-successes" : "no-measurement";
     else if (x.cpuUsPerSuccess === 0) withheld = "zero-baseline-cost";
     else if (!collection.complete) withheld = "incomplete-collection";
+    else if (collection.lagMs === null || collection.lagMs > MAX_LAG_MS) withheld = "stale-collection";
     const delta = withheld || !x?.cpuUsPerSuccess || y?.cpuUsPerSuccess == null ? null : (y.cpuUsPerSuccess - x.cpuUsPerSuccess) / x.cpuUsPerSuccess;
     return { a, b, design, causal: false, cpuPerSuccessDelta: delta, withheld };
   };

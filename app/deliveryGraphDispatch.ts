@@ -15,7 +15,7 @@ import { createHash } from "node:crypto";
 import type { AppApi } from "@nanobpm/urban";
 import type { DeliveryGraph } from "../nano-generated/api-io.d.ts";
 import { resolveAutoResolveEscalations } from "./autoResolveEscalations.ts";
-import { activationGuidanceSource, type GuidanceExposure, recordGuidanceExposures } from "./computeActivationGuidance.ts";
+import { activationGuidanceEnabled, activationGuidanceSource, type GuidanceExposure, recordGuidanceAssignment, recordGuidanceExposures } from "./computeActivationGuidance.ts";
 import { canonicalJson, validateDeliveryGraph } from "./deliveryGraph.ts";
 import { compileDeliveryGraphSemantic, DELIVERY_GRAPH_PROCESS_ID, digestInvisibleRawValues, graphCarriesRedactedSecrets } from "./deliveryGraphCompiler.ts";
 import {
@@ -467,6 +467,13 @@ export async function dispatchDeliveryGraphRun(
   // which leaves every prompt unchanged and records nothing. Any failure fails open.
   const guidanceExposures: GuidanceExposure[] = [];
   let guidanceSource: ReturnType<typeof activationGuidanceSource> = null;
+  // Assignment evidence first, independent of launch success and exposure recording: the evaluation
+  // report counts a run without exposure rows as baseline only when this recorded guidance as disabled.
+  try {
+    recordGuidanceAssignment(app.data.source().db, runKey, activationGuidanceEnabled(process.env), Date.now());
+  } catch {
+    app.log.warn("compute guidance assignment record failed", { runKey });
+  }
   try {
     guidanceSource = activationGuidanceSource(app.data.source().db, runKey, Date.now());
   } catch {

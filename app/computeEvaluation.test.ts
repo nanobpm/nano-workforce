@@ -6,8 +6,9 @@ import { test } from "node:test";
 import type { SqliteDb } from "@nanobpm/urban";
 import { assert, assertEquals } from "#test-assert";
 import { computeDb } from "../test/computeDb.ts";
-import { ACTIVATION_GUIDANCE_VERSION } from "./computeActivationGuidance.ts";
+import { ACTIVATION_GUIDANCE_VERSION, recordGuidanceAssignment } from "./computeActivationGuidance.ts";
 import { assignArm, computeEvaluationReport, EVALUATION_ARMS } from "./computeEvaluation.ts";
+import { MAX_LAG_MS } from "./computeGuidance.ts";
 
 const NOW = Date.parse("2026-12-20T12:00:00.000Z");
 let seq = 0;
@@ -27,11 +28,14 @@ function run(db: SqliteDb, key: string, status: string, opts: { created?: string
     [key, `PI-${key}`, status, key, created, opts.updated ?? "2026-12-19T12:00:00.000Z"],
   );
   db.run("UPDATE delivery_units SET repo = 'o/r' WHERE unit_id = ?", [`delivery-graph:${key}`]);
+  // Dispatch records assignment evidence before launch: guidance disabled unless an exposure says otherwise.
+  recordGuidanceAssignment(db, key, false, NOW);
 }
 
 function exposure(db: SqliteDb, key: string, cohort: string, opts: { seeded?: boolean; activated?: boolean; version?: string; node?: string; element?: string | null } = {}): void {
   const node = opts.node ?? "implement";
   const element = opts.element === undefined ? "n0" : opts.element;
+  recordGuidanceAssignment(db, key, true, NOW);
   db.run(
     `INSERT INTO compute_guidance_exposures (run_key, process_instance_key, node_id, element_id, repo, cohort, guidance_version, seeded, reason, recorded_at)
      VALUES (?, ?, ?, ?, 'o/r', ?, ?, ?, NULL, '2026-12-19T10:00:00.000Z')`,
@@ -64,15 +68,17 @@ const arm = (r: ReturnType<typeof computeEvaluationReport>, a: string) => {
 };
 
 test("assignArm groups by assignment and excludes other experiments and mixed rows", () => {
-  assertEquals(assignArm([]), "baseline");
-  assertEquals(assignArm([{ cohort: "control", guidance_version: ACTIVATION_GUIDANCE_VERSION }]), "control");
-  assertEquals(assignArm([{ cohort: "treatment", guidance_version: ACTIVATION_GUIDANCE_VERSION }]), "advisory");
-  assertEquals(assignArm([{ cohort: "treatment", guidance_version: "compiler.v1" }]), "other-experiment");
+  assertEquals(assignArm([], false), "baseline");
+  assertEquals(assignArm([], true), "unassigned");
+  assertEquals(assignArm([], null), "unassigned");
+  assertEquals(assignArm([{ cohort: "control", guidance_version: ACTIVATION_GUIDANCE_VERSION }], true), "control");
+  assertEquals(assignArm([{ cohort: "treatment", guidance_version: ACTIVATION_GUIDANCE_VERSION }], true), "advisory");
+  assertEquals(assignArm([{ cohort: "treatment", guidance_version: "compiler.v1" }], true), "other-experiment");
   assertEquals(
     assignArm([
       { cohort: "control", guidance_version: ACTIVATION_GUIDANCE_VERSION },
       { cohort: "treatment", guidance_version: ACTIVATION_GUIDANCE_VERSION },
-    ]),
+    ], true),
     "mixed-assignment",
   );
   // One arm but two guidance versions (a relaunch after a template/profile update) is mixed too.
@@ -80,7 +86,7 @@ test("assignArm groups by assignment and excludes other experiments and mixed ro
     assignArm([
       { cohort: "treatment", guidance_version: "activation.v1+profile.v1" },
       { cohort: "treatment", guidance_version: "activation.v1+profile.v2" },
-    ]),
+    ], true),
     "mixed-assignment",
   );
 });
@@ -216,7 +222,7 @@ test("other experiments are excluded, runs outside the window are ignored, membe
   db.run("INSERT INTO escalations (pr_key, round_no, kind, question, status, asked_at) VALUES ('o/r#1', 1, 'question', 'q', 'answered', 'x')");
   exec(db, "PR-PI", 70, { element: "fix-ci" });
   const r = computeEvaluationReport(db, { since: "7d", nowMs: NOW, minSample: 1 });
-  assertEquals(r.population, { runs: 1, excluded: { otherExperiment: 1, mixedAssignment: 0 } });
+  assertEquals(r.population, { runs: 1, excluded: { otherExperiment: 1, mixedAssignment: 0, unassigned: 0 } });
   const b = arm(r, "baseline");
   assertEquals(b.runs, 1);
   assertEquals(b.cpuUs, 70);
@@ -249,6 +255,44 @@ test("an incomplete collection withholds every comparison and reports the canoni
   r = computeEvaluationReport(db, { since: "7d", nowMs: NOW, minSample: 1 });
   assertEquals(r.collection.truncated, true);
   assertEquals(r.comparisons[0].withheld, "incomplete-collection");
+});
+
+test("a guidance-enabled run whose exposure write failed, or with no assignment evidence, is excluded, never baseline", () => {
+  const db = computeDb();
+  collected(db);
+  run(db, "b1", "done");
+  // Dispatched with guidance enabled, but the launch or exposure write failed: no exposure rows.
+  run(db, "lost", "done");
+  recordGuidanceAssignment(db, "lost", true, NOW);
+  // No assignment row at all (pre-dating the evidence table, or its write failed).
+  run(db, "legacy", "done");
+  db.run("DELETE FROM compute_guidance_assignments WHERE run_key = 'legacy'");
+  exec(db, "PI-lost", 999);
+  exec(db, "PI-legacy", 999);
+  const r = computeEvaluationReport(db, { since: "7d", nowMs: NOW, minSample: 1 });
+  assertEquals(r.population, { runs: 1, excluded: { otherExperiment: 0, mixedAssignment: 0, unassigned: 2 } });
+  assertEquals(arm(r, "baseline").runs, 1);
+});
+
+test("a stalled collector (lag unknown or over MAX_LAG_MS) withholds every comparison", () => {
+  const db = computeDb();
+  run(db, "c1", "done");
+  exposure(db, "c1", "control");
+  run(db, "t1", "done");
+  exposure(db, "t1", "treatment");
+  exec(db, "PI-c1", 50);
+  exec(db, "PI-t1", 60);
+  collected(db);
+  const stale = new Date(NOW - MAX_LAG_MS - 3_600_000).toISOString();
+  db.run("UPDATE compute_collect_state SET watermark = ?", [stale]);
+  let r = computeEvaluationReport(db, { since: "7d", nowMs: NOW, minSample: 1 });
+  assert(r.collection.lagMs === null || r.collection.lagMs > MAX_LAG_MS);
+  assertEquals(r.comparisons[0].withheld, "stale-collection");
+  assertEquals(r.comparisons[0].cpuPerSuccessDelta, null);
+  db.run("UPDATE compute_collect_state SET watermark = NULL");
+  r = computeEvaluationReport(db, { since: "7d", nowMs: NOW, minSample: 1 });
+  assertEquals(r.collection.complete, true);
+  assertEquals(r.comparisons[0].withheld, "stale-collection");
 });
 
 test("a run held running over an engine mismatch is unfinished, not failed", () => {

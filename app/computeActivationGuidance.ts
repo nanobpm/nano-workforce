@@ -146,6 +146,18 @@ export function recordGuidanceExposures(db: SqliteDb, runKey: string, processIns
   }
 }
 
+/** Record a run's guidance ASSIGNMENT evidence (PR #1685 review), written before launch and
+ * independently of launch success and exposure recording. `guidanceEnabled = false` is the only
+ * evidence that lets a run with no exposure rows count as baseline in the evaluation report. A
+ * relaunch overwrites it with the latest dispatch's flag. */
+export function recordGuidanceAssignment(db: SqliteDb, runKey: string, guidanceEnabled: boolean, nowMs: number): void {
+  db.run(
+    `INSERT INTO compute_guidance_assignments (run_key, guidance_enabled, recorded_at) VALUES (?, ?, ?)
+     ON CONFLICT (run_key) DO UPDATE SET guidance_enabled = excluded.guidance_enabled, recorded_at = excluded.recorded_at`,
+    [runKey, guidanceEnabled ? 1 : 0, new Date(nowMs).toISOString()],
+  );
+}
+
 /** The dispatcher's per-node guidance source: null when disabled (activation unchanged, nothing
  * recorded). Profiles are read at most once per repository per delivery. */
 export function activationGuidanceSource(db: SqliteDb, runKey: string, nowMs: number, env: Record<string, string | undefined> = process.env): ((nodeId: string, repo: string | null) => GuidanceExposure) | null {
