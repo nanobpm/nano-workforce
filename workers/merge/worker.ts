@@ -75,7 +75,7 @@ function parseCommentId(detail: string | null): number | null {
   return m ? Number(m[1]) : null;
 }
 
-import { effectiveReopenMarker, isReopenCloseConfirmed, releaseCloseRecoveryMarker, releaseReopenMarker, settleSideEvidenceOnOpen } from "../../app/mergeStage.ts";
+import { effectiveReopenMarker, isReopenCloseConfirmed, settleActedReopenEvidence, settleSideEvidenceOnOpen } from "../../app/mergeStage.ts";
 import { firstPendingDependency, withDependencyLock } from "../../app/overlapOrdering.ts";
 import { ensurePr } from "../../app/prSubmit.ts";
 import { abandonClosedPr } from "../../app/prTermination.ts";
@@ -407,8 +407,8 @@ export function makeHandler(deps: {
       const actedMarker = evidence?.marker ?? "";
       if (await reopen(repo, prNumber).catch(() => false)) {
         // Owner- and marker-conditional (PR #1673 review): a resubmission's marker is never clobbered.
-        if (evidence?.slot === "side") await releaseCloseRecoveryMarker(app.data, prKey, actedMarker).catch(() => 0);
-        else await releaseReopenMarker(app.data, prKey, actedOwner, [actedMarker], nwfClosedHead).catch(() => 0);
+        // PR #1770 review: settled across BOTH slots — a resubmission may have moved it mid-reopen.
+        await settleActedReopenEvidence(app.data, prKey, actedOwner, actedMarker, nwfClosedHead);
         // Superseded while the reopen was awaited (PR #1673 review): exit instead of retrying into
         // pr.arm-merge, which would re-stage the replacement run's PR.
         const nowOwner = (await app.data.table("pull_requests", "pr_key").find({ pr_key: prKey }).catch(() => []))[0]?.process_key;
@@ -425,10 +425,7 @@ export function makeHandler(deps: {
       // Only a POSITIVE OPEN/MERGED re-check skips escalation; `unknown` must not cycle silently.
       // PR #1770 review: a positive OPEN re-check settles the acted-on evidence (either slot) too, so a
       // later human close is never reopened on this stale marker.
-      if (after === "open") {
-        if (evidence?.slot === "side") await settleSideEvidenceOnOpen(app.data, prKey, actedMarker);
-        else await releaseReopenMarker(app.data, prKey, actedOwner, [actedMarker], nwfClosedHead).catch(() => 0);
-      }
+      if (after === "open") await settleActedReopenEvidence(app.data, prKey, actedOwner, actedMarker, nwfClosedHead);
       if (after === "open" || after === "merged") return { mergeStatus: "retry", mergeCooldown: true };
       return {
         mergeStatus: "blocked",

@@ -674,3 +674,17 @@ test("advanceIfTerminalOutOfBand: an OPEN PR settles stale side-slot close evide
   const advanced = await advanceIfTerminalOutOfBand(trackedData(row), engine, row, "t", { merged: false, state: "open" } as any);
   assertEquals([advanced, row.fresh_head_run_head, row.close_recovery_marker], [false, "toggle-converted:h2@3", null]);
 });
+
+// PR #1770 review: a resubmission that transfers the captured primary marker to the side slot (and
+// replaces the owner) while the reopen is awaited must not leave confirmed evidence behind.
+test("advanceIfTerminalOutOfBand: a marker relocated to the side slot mid-reopen is still settled (PR #1770 review)", async () => {
+  const { engine } = recordingEngine();
+  const row: any = nwfClosedRow(reopenClosedMarker("h1"));
+  const advanced = await advanceIfTerminalOutOfBand(trackedData(row), engine, row, "t", { merged: false, state: "closed" } as any, async () => {
+    row.close_recovery_marker = row.fresh_head_run_head;
+    row.fresh_head_run_head = "toggle-converted:h2@3";
+    row.process_key = "replacement";
+    return true;
+  });
+  assertEquals([advanced, row.fresh_head_run_head, row.close_recovery_marker], [true, "toggle-converted:h2@3", null]);
+});

@@ -218,8 +218,8 @@ export async function advanceIfTerminalOutOfBand(
   const nwfClosedHead = evidence !== null && isReopenCloseConfirmed(evidence.marker) ? evidence.head : null;
   if (evidence !== null && nwfClosedHead !== null && ownerLive && (await reopen(pr.repo, pr.number).catch(() => false))) {
     // Conditional on the owner AND the marker we acted on: a replacement's marker is never overwritten.
-    if (evidence.slot === "primary") await releaseReopenMarker(data, pr.pr_key, owner.process_key, [evidence.marker], nwfClosedHead);
-    else await releaseCloseRecoveryMarker(data, pr.pr_key, evidence.marker);
+    // PR #1770 review: settled across BOTH slots — a resubmission may have moved it mid-reopen.
+    await settleActedReopenEvidence(data, pr.pr_key, owner.process_key, evidence.marker, nwfClosedHead);
     console.log(`[poller] reopened nwf-closed PR -> ${pr.pr_key}`);
     return true;
   }
@@ -375,6 +375,31 @@ export async function settleSideEvidenceOnOpen(data: Pick<DataLayer, "open">, pr
   await releaseCloseRecoveryMarker(data, prKey, observed).catch(() => 0);
 }
 
+/** Issue #1711 (PR #1770 review): the ONE settlement of close evidence a recovery ACTED ON once the PR is
+ * provably open again (reopen succeeded, or a positive OPEN re-check). A resubmission may transfer the
+ * captured marker between slots while the reopen is awaited, so it is settled in BOTH slots, each
+ * conditional on still holding exactly `marker` (unrelated evidence is never cleared): the primary slot
+ * records the completed head while `owner` still owns the row, else drops the stale marker; the side slot
+ * is cleared. Errors are swallowed (best-effort; the marker-conditional writes are idempotent). */
+export async function settleActedReopenEvidence(
+  data: Pick<DataLayer, "open">,
+  prKey: string,
+  owner: string | number | null | undefined,
+  marker: string,
+  head: string,
+): Promise<void> {
+  if (parseReopenPending(marker) === null) return;
+  const next = isReopenCloseConfirmed(marker) ? head : null;
+  const owned = await releaseReopenMarker(data, prKey, owner, [marker], next).catch(() => 0);
+  if (owned === 0) {
+    await data
+      .open()
+      .exec(`UPDATE "pull_requests" SET "fresh_head_run_head" = ?, "updated_at" = ? WHERE "pr_key" = ? AND "fresh_head_run_head" = ?`, [null, now(), prKey, marker])
+      .catch(() => undefined);
+  }
+  await releaseCloseRecoveryMarker(data, prKey, marker).catch(() => 0);
+}
+
 /** Issue #1711: clear the side-slot close evidence, conditional on it still being `expected`. */
 export async function releaseCloseRecoveryMarker(data: Pick<DataLayer, "open">, prKey: string, expected: string): Promise<number> {
   const res = await data
@@ -468,7 +493,7 @@ export async function maybeEnsureFreshHeadRun(
     } else {
       if (st.state !== "closed" || !isReopenCloseConfirmed(sideMarker)) return false;
       const reopened = await reopen(repo, number).catch(() => false);
-      if (reopened) await releaseCloseRecoveryMarker(data, prKey, sideMarker).catch(() => 0);
+      if (reopened) await settleActedReopenEvidence(data, prKey, pr.process_key, sideMarker, parseReopenPending(sideMarker) ?? "");
       console.log(`[poller] ${verdict} -> reopen of nwf-closed PR (side evidence) ${reopened ? "applied" : "FAILED (merge path escalates)"} -> ${prKey}`);
       return reopened;
     }
@@ -490,7 +515,7 @@ export async function maybeEnsureFreshHeadRun(
       return false;
     }
     const reopened = await reopen(repo, number).catch(() => false);
-    if (reopened) await releaseReopenMarker(data, prKey, pr.process_key, [lastAction ?? ""], reopenHead);
+    if (reopened) await settleActedReopenEvidence(data, prKey, pr.process_key, lastAction ?? "", reopenHead);
     console.log(`[poller] ${verdict} -> reopen of nwf-closed PR ${reopened ? "applied" : "FAILED (merge path escalates)"} -> ${prKey}`);
     return reopened;
   }
