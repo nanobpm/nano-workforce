@@ -7,7 +7,9 @@ import { runClaim } from "../workers/issue-claim/worker.ts";
 import { runRelease } from "../workers/issue-claim-release/worker.ts";
 import { ESCALATION_TASK_ELEMENTS, HUMAN_COMPLETABLE_ELEMENTS } from "./agentCompletion.ts";
 import { STEWARD_NEVER_RESOLVE_ELEMENTS } from "./escalationSteward.ts";
-import { type ClaimIo, claimIssue, decideClaim, formatHolders, releaseIssueClaim, shouldRelease } from "./issueClaim.ts";
+import { type ClaimIo, type ClaimLedger, type ClaimLedgerState, claimIssue, decideClaim, formatHolders, releaseIssueClaim, shouldRelease } from "./issueClaim.ts";
+import { reconcileIssueClaims } from "./issueClaimStore.ts";
+import type { RunLiveness } from "./repoLockReconciler.ts";
 import { ISSUE_CLAIM_ESCALATION_ELEMENT, issueClaimEscalationQuestion, userTaskKindLabel } from "./userTasks.ts";
 
 function fakeIo(initial: string[], self: string | null = "nwf"): ClaimIo & { list: string[]; calls: string[] } {
@@ -128,4 +130,98 @@ test("feature.bpmn: the claim precedes the repo lock and every escalation answer
     assert.ok(flows.includes(f), `missing flow ${f}`);
   }
   assert.ok(!flows.includes("gw-readiness->gw-lock-join"), "the repo lock is never taken before the claim");
+});
+
+function memLedger(): ClaimLedger & { rows: Map<string, ClaimLedgerState> } {
+  const rows = new Map<string, ClaimLedgerState>();
+  const k = (run: string, repo: string, n: number) => `${run}|${repo}|${n}`;
+  return {
+    rows,
+    async owns(run, repo, n) {
+      const s = rows.get(k(run, repo, n));
+      return s === "claiming" || s === "held" || s === "release_pending";
+    },
+    async mark(run, repo, n, state) {
+      rows.set(k(run, repo, n), state);
+    },
+  };
+}
+
+test("claimIssue: a concurrent claim by another login is detected after the write and we yield", async () => {
+  // Both instances read an empty list; the other login's POST lands alongside ours.
+  const io = fakeIo([]);
+  const add = io.addAssignee.bind(io);
+  io.addAssignee = async (r, n, login) => {
+    io.list.push("other");
+    return await add(r, n, login);
+  };
+  const ledger = memLedger();
+  const r = await claimIssue(io, "o/r", 1, { ref: { ledger, runKey: "f1" } });
+  assert.deepEqual(r, { outcome: "held", holders: ["other"], claimedByUs: false });
+  assert.deepEqual(io.list, ["other"]);
+  assert.equal(ledger.rows.get("f1|o/r|1"), "released");
+});
+
+test("claimIssue: take-over yields only to a NEW contender, never to the holders it took over from", async () => {
+  const io = fakeIo(["alice"]);
+  assert.equal((await claimIssue(io, "o/r", 1, { takeover: true })).outcome, "claimed");
+});
+
+test("claimIssue: a replay after a lost completion recovers ownership from the ledger", async () => {
+  const io = fakeIo([]);
+  const ledger = memLedger();
+  const ref = { ledger, runKey: "f1" };
+  await claimIssue(io, "o/r", 1, { ref }); // assignment landed; the job's completion is lost
+  const replay = await claimIssue(io, "o/r", 1, { ref, claimedByUs: false });
+  assert.deepEqual(replay, { outcome: "ours", holders: [], claimedByUs: true });
+  // A pre-existing assignment (no ledger row for this run) is never run-owned.
+  assert.equal((await claimIssue(fakeIo(["nwf"]), "o/r", 2, { ref })).claimedByUs, false);
+});
+
+test("claimIssue: intent is recorded before the write, so a POST that fails ambiguously stays releasable", async () => {
+  const io = fakeIo([]);
+  io.addAssignee = async () => false;
+  const ledger = memLedger();
+  await claimIssue(io, "o/r", 1, { ref: { ledger, runKey: "f1" } });
+  assert.equal(ledger.rows.get("f1|o/r|1"), "claiming");
+});
+
+test("pr.issue-claim-release: ledger ownership releases without the variable; a failed release is pending", async () => {
+  const ledger = memLedger();
+  await ledger.mark("f1", "o/r", 1, "held");
+  const io = fakeIo(["nwf"]);
+  io.removeAssignee = async () => false;
+  assert.deepEqual(await runRelease(io, { repo: "o/r", issueNumber: 1, featureKey: "f1" }, ledger), { issueClaimedByUs: true });
+  assert.equal(ledger.rows.get("f1|o/r|1"), "release_pending");
+  const ok = fakeIo(["nwf", "alice"]);
+  assert.deepEqual(await runRelease(ok, { repo: "o/r", issueNumber: 1, featureKey: "f1" }, ledger), { issueClaimedByUs: false });
+  assert.deepEqual(ok.list, ["alice"]);
+  assert.equal(ledger.rows.get("f1|o/r|1"), "released");
+});
+
+test("reconcileIssueClaims: ended runs release open issues (cancel/supersede), retain closed ones, retry pending", async () => {
+  const ledger = memLedger();
+  await ledger.mark("cancelled", "o/r", 1, "held");
+  await ledger.mark("merged", "o/r", 2, "held");
+  await ledger.mark("live", "o/r", 3, "held");
+  await ledger.mark("pending", "o/r", 4, "release_pending");
+  await ledger.mark("unknown", "o/r", 5, "claiming");
+  const io = fakeIo(["nwf"]);
+  const claims = async () =>
+    [...ledger.rows].filter(([, s]) => s === "claiming" || s === "held" || s === "release_pending").map(([key, state]) => {
+      const [run_key, repo, n] = key.split("|");
+      return { run_key, repo, issue_number: Number(n), state };
+    });
+  const liveness = async (k: string) => (k === "live" ? "live" : k === "unknown" ? "unknown" : "ended") as RunLiveness;
+  const issueState = async (_r: string, n: number) => (n === 2 ? "closed" : "open") as "open" | "closed";
+  const r = await reconcileIssueClaims({ claims, ledger, io, liveness, issueState });
+  assert.deepEqual(r.released.map((x) => x.runKey).sort(), ["cancelled", "pending"]);
+  assert.deepEqual(r.retained.map((x) => x.runKey), ["merged"]);
+  assert.equal(ledger.rows.get("live|o/r|3"), "held");
+  assert.equal(ledger.rows.get("unknown|o/r|5"), "claiming");
+  // An unreadable issue state is never a guessed release.
+  await ledger.mark("cancelled2", "o/r", 6, "held");
+  const r2 = await reconcileIssueClaims({ claims, ledger, io, liveness, issueState: async () => null });
+  assert.equal(r2.released.length, 0);
+  assert.equal(ledger.rows.get("cancelled2|o/r|6"), "held");
 });

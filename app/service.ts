@@ -146,6 +146,8 @@ export function nativeArmProbeFor(prKey: string, token: string): NativeArmProbe 
 }
 
 import { classifyPrHead, ForkUnservableError, forkRefusal, pollForkCiApprovals, workspaceRepoFor } from "./forkPr.ts";
+import { githubClaimIo } from "./issueClaim.ts";
+import { pollIssueClaims } from "./issueClaimStore.ts";
 import { checksPendingTimeout, mergeableRepollInterval, mergeableWaitTimeout } from "./mergeableWait.ts";
 import { healFalseMerges, isAmbiguousMergeSignal, isConfirmedMerged, landedRevision, retractFalseMerge } from "./mergedTruth.ts";
 import { mergeLanes, readExclusions } from "./mergeExclusion.ts";
@@ -223,7 +225,7 @@ import { ENGINE_TERMINAL_STATES, ORPHANED_STATUS } from "./reconcile.ts";
 // "./service.ts"` call sites (and its tests) keep resolving.
 import { repoEnvelopeVars } from "./repoEnvelope.ts";
 import { LOCK_DRAIN_TIMEOUT } from "./repoLock.ts";
-import { pollRepoLocks } from "./repoLockReconciler.ts";
+import { pollRepoLocks, repoLockDeps } from "./repoLockReconciler.ts";
 import {
   invalidateTrackedRunsScan,
   parkPrRunSharedHold,
@@ -10426,6 +10428,17 @@ async function pollOncePass(
   await withGithubStage("feature-delivery", () => pollFeatureDelivery(data, engine, { github }));
   // Issue #1319: release stale repo locks of ended runs; re-evaluate grants (legacy holders included).
   await pollRepoLocks(data, engine, engineRest);
+  // Issue #1349: release the issue claims of ended runs (any door: cancel, supersede, abandon) and retry
+  // failed releases until GitHub confirms them.
+  if (github) {
+    await withGithubStage("issue-claims", () =>
+      pollIssueClaims(data, {
+        io: githubClaimIo(token),
+        liveness: repoLockDeps(data, engine, engineRest).liveness,
+        issueState: (repo, n) => fetchIssueState(repo, n, token),
+      }),
+    );
+  }
   // Issue #1243: flag terminal `skipped` runs whose issue is still OPEN (unowned) — throttled, capped.
   if (github) {
     try {

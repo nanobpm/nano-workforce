@@ -143,6 +143,22 @@ export function githubClaimIo(token: string = process.env.GITHUB_TOKEN ?? "", ti
   }
 }
 
+/** The durable record of which run added which assignment (`issue_claims`, migration 240). Ownership is
+ *  written BEFORE the GitHub assignment, so it survives a lost job completion (a replay recovers it) and
+ *  a pre-existing assignment — with no row for this run — is never treated as run-owned. */
+export type ClaimLedgerState = "claiming" | "held" | "release_pending" | "released" | "retained";
+export interface ClaimLedger {
+  /** Whether `runKey` recorded adding the assignment and has not released it. */
+  owns(runKey: string, repo: string, issueNumber: number): Promise<boolean>;
+  mark(runKey: string, repo: string, issueNumber: number, state: ClaimLedgerState): Promise<void>;
+}
+
+/** Where a claim lives in the ledger: both or neither are given. */
+export interface ClaimRef {
+  ledger: ClaimLedger;
+  runKey: string;
+}
+
 /** The result of one claim evaluation. */
 export interface ClaimResult {
   outcome: ClaimOutcome;
@@ -153,26 +169,61 @@ export interface ClaimResult {
 }
 
 /** Evaluate (and, when free or on take-over, take) the claim on `repo#issueNumber`. `claimedByUs` is the
- *  run's prior record, kept sticky so a later `ours` re-check never forgets that we added it. */
-export async function claimIssue(io: ClaimIo, repo: string, issueNumber: number, opts: { takeover?: boolean; claimedByUs?: boolean } = {}): Promise<ClaimResult> {
-  const prior = opts.claimedByUs === true;
+ *  run's prior record, kept sticky so a later `ours` re-check never forgets that we added it; with a
+ *  `ref`, the durable ledger is consulted too (a replayed job whose completion was lost).
+ *
+ *  Assignment is not an atomic compare-and-set, so a successful POST alone cannot establish exclusive
+ *  ownership: two instances can both read an empty list and both assign. After assigning we RE-READ and
+ *  yield whenever another login appeared that was not there before our write — whichever instance's
+ *  re-read sees the other backs out, so at most one proceeds (both yielding is safe: each escalates). */
+export async function claimIssue(
+  io: ClaimIo,
+  repo: string,
+  issueNumber: number,
+  opts: { takeover?: boolean; claimedByUs?: boolean; ref?: ClaimRef } = {},
+): Promise<ClaimResult> {
+  const ref = opts.ref;
+  const prior = opts.claimedByUs === true || (ref ? await ref.ledger.owns(ref.runKey, repo, issueNumber) : false);
   const self = await io.viewerLogin();
   if (!self) return { outcome: "unknown", holders: [], claimedByUs: prior };
   const assignees = await io.assignees(repo, issueNumber);
   if (assignees === null) return { outcome: "unknown", holders: [], claimedByUs: prior };
   const decision = decideClaim(assignees, self, opts.takeover === true);
-  if (decision === "ours") return { outcome: "ours", holders: [], claimedByUs: prior };
+  if (decision === "ours") {
+    if (prior && ref) await ref.ledger.mark(ref.runKey, repo, issueNumber, "held");
+    return { outcome: "ours", holders: [], claimedByUs: prior };
+  }
   if (decision === "held") return { outcome: "held", holders: assignees, claimedByUs: prior };
-  const added = await io.addAssignee(repo, issueNumber, self);
-  return added ? { outcome: "claimed", holders: [], claimedByUs: true } : { outcome: "unknown", holders: [], claimedByUs: prior };
+  // Record the intent BEFORE the write: if the POST lands but this job's completion is lost, the replay
+  // (and the poller's release of an ended run) still knows this run added the assignment.
+  if (ref) await ref.ledger.mark(ref.runKey, repo, issueNumber, "claiming");
+  if (!(await io.addAssignee(repo, issueNumber, self))) return { outcome: "unknown", holders: [], claimedByUs: prior || !!ref };
+  const before = new Set(assignees.map((a) => a.toLowerCase()));
+  const me = self.toLowerCase();
+  const after = await io.assignees(repo, issueNumber);
+  const contenders = (after ?? []).filter((a) => a.toLowerCase() !== me && !before.has(a.toLowerCase()));
+  if (contenders.length > 0) {
+    const removed = await io.removeAssignee(repo, issueNumber, self);
+    if (ref) await ref.ledger.mark(ref.runKey, repo, issueNumber, removed ? "released" : "release_pending");
+    return { outcome: "held", holders: contenders, claimedByUs: !removed };
+  }
+  if (ref) await ref.ledger.mark(ref.runKey, repo, issueNumber, "held");
+  return { outcome: "claimed", holders: [], claimedByUs: true };
 }
 
-/** Remove OUR assignment from `repo#issueNumber` iff we added it and still hold it. Returns whether a
- *  removal was made. Never removes another login. */
-export async function releaseIssueClaim(io: ClaimIo, repo: string, issueNumber: number, claimedByUs: boolean): Promise<boolean> {
-  if (!claimedByUs) return false;
+/** Remove OUR assignment from `repo#issueNumber` iff we added it and still hold it. Returns whether the
+ *  claim is settled (removed, or nothing of ours left to remove). Never removes another login. With a
+ *  `ref`, ownership is also read from the ledger, and an unsettled release is recorded
+ *  `release_pending` so the poller retries it until removal is confirmed. */
+export async function releaseIssueClaim(io: ClaimIo, repo: string, issueNumber: number, claimedByUs: boolean, ref?: ClaimRef): Promise<boolean> {
+  const owned = claimedByUs || (ref ? await ref.ledger.owns(ref.runKey, repo, issueNumber) : false);
+  if (!owned) return false;
   const self = await io.viewerLogin();
   const assignees = self ? await io.assignees(repo, issueNumber) : null;
-  if (!shouldRelease(assignees, self, claimedByUs) || !self) return false;
-  return await io.removeAssignee(repo, issueNumber, self);
+  let settled: boolean;
+  if (!self || assignees === null) settled = false;
+  else if (!shouldRelease(assignees, self, true)) settled = true;
+  else settled = await io.removeAssignee(repo, issueNumber, self);
+  if (ref) await ref.ledger.mark(ref.runKey, repo, issueNumber, settled ? "released" : "release_pending");
+  return settled;
 }

@@ -105,6 +105,7 @@
           <nano:extend name="issueNumber" type="integer" optional="true" />
           <nano:extend name="claimTakeover" type="boolean" optional="true" />
           <nano:extend name="issueClaimedByUs" type="boolean" optional="true" />
+          <nano:extend name="featureKey" type="string" optional="true" />
         </nano:shape>
         <nano:shape id="IssueClaimOut" name="Issue claim — output">
           <nano:extend name="claimOutcome" type="string" />
@@ -116,6 +117,7 @@
           <nano:extend name="repo" type="string" />
           <nano:extend name="issueNumber" type="integer" optional="true" />
           <nano:extend name="issueClaimedByUs" type="boolean" optional="true" />
+          <nano:extend name="featureKey" type="string" optional="true" />
         </nano:shape>
         <nano:shape id="IssueClaimReleaseOut" name="Issue claim release — output">
           <nano:extend name="issueClaimedByUs" type="boolean" />

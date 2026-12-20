@@ -1,0 +1,103 @@
+// nano-workforce — durable side of the cross-instance issue claim (issue #1349, PR #1669 review).
+//
+// `issue_claims` (migration 240) records, per run, the assignment THIS run added — written before the
+// GitHub write, so ownership survives a lost job completion. The poller pass {@link pollIssueClaims} is
+// the ONE terminal reconciliation for claims: it releases the claim of every run that ended without
+// closing its issue (cancelled through any door, superseded, abandoned, failed) and retries a release
+// whose GitHub call failed, until removal is confirmed. A completed run whose issue closed keeps its
+// assignment as the record (`retained`).
+import type { DataLayer } from "@nanobpm/urban";
+import { type ClaimIo, type ClaimLedger, type ClaimLedgerState, releaseIssueClaim } from "./issueClaim.ts";
+import type { RunLiveness } from "./repoLockReconciler.ts";
+
+/** States in which a run still owns (or may own) an assignment it added. */
+const OWNING: readonly ClaimLedgerState[] = ["claiming", "held", "release_pending"];
+
+export interface IssueClaimRow {
+  repo: string;
+  issue_number: number;
+  run_key: string;
+  state: string;
+}
+
+/** The production {@link ClaimLedger} over the app DB. */
+export function dbClaimLedger(data: DataLayer): ClaimLedger {
+  return {
+    async owns(runKey, repo, issueNumber) {
+      const rows = await data
+        .open()
+        .query<{ state: string }>(`SELECT "state" FROM "issue_claims" WHERE "repo" = ? COLLATE NOCASE AND "issue_number" = ? AND "run_key" = ?`, [
+          repo,
+          issueNumber,
+          runKey,
+        ]);
+      return rows.some((r) => OWNING.some((s) => s === r.state));
+    },
+    async mark(runKey, repo, issueNumber, state) {
+      await data
+        .open()
+        .exec(
+          `INSERT INTO "issue_claims" ("repo","issue_number","run_key","state","updated_at") VALUES (?,?,?,?,?)
+             ON CONFLICT ("repo","issue_number","run_key") DO UPDATE SET "state" = excluded."state", "updated_at" = excluded."updated_at"`,
+          [repo, issueNumber, runKey, state, new Date().toISOString()],
+        );
+    },
+  };
+}
+
+/** The claims a pass must look at: every row still owning an assignment. */
+export async function owningIssueClaims(data: DataLayer): Promise<IssueClaimRow[]> {
+  return await data
+    .open()
+    .query<IssueClaimRow>(`SELECT "repo","issue_number","run_key","state" FROM "issue_claims" WHERE "state" IN ('claiming','held','release_pending')`);
+}
+
+export interface IssueClaimReconcileDeps {
+  claims(): Promise<IssueClaimRow[]>;
+  ledger: ClaimLedger;
+  io: ClaimIo;
+  liveness(runKey: string): Promise<RunLiveness>;
+  issueState(repo: string, issueNumber: number): Promise<"open" | "closed" | null>;
+}
+
+export interface IssueClaimReconcileResult {
+  released: { repo: string; issueNumber: number; runKey: string }[];
+  retained: { repo: string; issueNumber: number; runKey: string }[];
+  pending: { repo: string; issueNumber: number; runKey: string }[];
+}
+
+/** One idempotent pass. A `release_pending` row is retried whatever its run's state (its release already
+ *  ran); a `claiming`/`held` row is settled only once its run has ENDED (unknown is never ended): a closed
+ *  issue retains the assignment, an open one is released. An unreadable issue state is left for the next
+ *  pass — never a guessed release. */
+export async function reconcileIssueClaims(deps: IssueClaimReconcileDeps): Promise<IssueClaimReconcileResult> {
+  const out: IssueClaimReconcileResult = { released: [], retained: [], pending: [] };
+  for (const row of await deps.claims()) {
+    const id = { repo: row.repo, issueNumber: Number(row.issue_number), runKey: row.run_key };
+    if (row.state !== "release_pending") {
+      if ((await deps.liveness(row.run_key)) !== "ended") continue;
+      const st = await deps.issueState(id.repo, id.issueNumber);
+      if (st === null) continue;
+      if (st === "closed") {
+        await deps.ledger.mark(id.runKey, id.repo, id.issueNumber, "retained");
+        out.retained.push(id);
+        continue;
+      }
+    }
+    const ref = { ledger: deps.ledger, runKey: id.runKey };
+    if (await releaseIssueClaim(deps.io, id.repo, id.issueNumber, true, ref)) out.released.push(id);
+    else out.pending.push(id);
+  }
+  return out;
+}
+
+/** The poller pass: best-effort, logs and never throws. */
+export async function pollIssueClaims(data: DataLayer, deps: Pick<IssueClaimReconcileDeps, "io" | "liveness" | "issueState">): Promise<void> {
+  try {
+    const r = await reconcileIssueClaims({ claims: () => owningIssueClaims(data), ledger: dbClaimLedger(data), ...deps });
+    for (const x of r.released) console.log(`[poller] issue-claim ${x.repo}#${x.issueNumber} ${x.runKey}: run ended -> claim released (#1349)`);
+    for (const x of r.pending) console.warn(`[poller] issue-claim ${x.repo}#${x.issueNumber} ${x.runKey}: release not confirmed, will retry (#1349)`);
+  } catch (err) {
+    console.error(`[poller] issue-claim reconcile: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
