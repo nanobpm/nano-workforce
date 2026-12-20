@@ -22,7 +22,7 @@
 
 import { fetchReviewThreadById, fetchReviewThreads, type ReviewThread, resolveReviewThread } from "./github.ts";
 import { classifyGithubError } from "./githubTransient.ts";
-import { hasAgentAttributionLine, isTrustedAuthor, markdownProseLines, markdownProseLinesAt } from "./operatorFeedback.ts";
+import { hasAgentAttributionLine, isTrustedAuthor, markdownProseLines, markdownProseLinesAt, startsMarkdownBlock } from "./operatorFeedback.ts";
 
 /** The explicit closing-disposition marker (a line of its own in the agent's final reply). */
 export const NANO_DISPOSITION_CLOSED_MARKER = "<!-- nano-disposition: closed -->";
@@ -51,8 +51,17 @@ export function isDisputeReply(body: string): boolean {
   // still starts its own candidate, preserving line-start detection.
   return prose.some((p, i) => {
     if (p.text.trim() === "") return false;
-    const parts = [p.text.trim().replace(/\\$/, "")];
-    for (let k = i + 1; k < prose.length && prose[k].index === prose[k - 1].index + 1 && prose[k].text.trim() !== "" && !HARD_BREAK.test(prose[k - 1].text); k++) {
+    // An ATX heading's text is prose too: strip its marker so "# Not changing this" still reads as a refusal.
+    const parts = [p.text.replace(/^ {0,3}#{1,6}\s+/, "").trim().replace(/\\$/, "")];
+    // A heading is a single-line block: nothing continues it. A block start (heading, list item,
+    // rule, quote, fence) on the next line opens a new block, so it is never a continuation.
+    const joinable = (k: number) =>
+      prose[k].index === prose[k - 1].index + 1 &&
+      prose[k].text.trim() !== "" &&
+      !HARD_BREAK.test(prose[k - 1].text) &&
+      !/^ {0,3}#{1,6}(?:\s|$)/.test(prose[k - 1].text) &&
+      !startsMarkdownBlock(prose[k].text);
+    for (let k = i + 1; k < prose.length && joinable(k); k++) {
       parts.push(prose[k].text.trim().replace(/\\$/, ""));
     }
     const l = parts.join(" ");

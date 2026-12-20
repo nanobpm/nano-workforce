@@ -283,3 +283,21 @@ test("#1749 round 10: hard breaks end a paragraph join; hyphenated adjectives ar
   }
   assert.equal(hasRecordedDisposition(t("T", ["finding", close("Not changing this because it is fixed now.")])), true);
 });
+
+test("#1749 round 13: soft-wrap joins stop at Markdown block starts (heading, list, quote, rule, fence)", () => {
+  const close = (r: string) => `${r}\n\n<!-- nano-disposition: closed -->\n<!-- nano-agent -->`;
+  for (const reply of [
+    "Not changing this\n# Validation\nThe caller already validates the input.",
+    "Not changing this\n1. The caller already validates the input.",
+    "Not changing this\n2) The caller already validates the input.",
+    "Not changing this\n- The caller already validates the input.",
+    "Not changing this\n+ The caller already validates the input.",
+    "Not changing this\n---\nThe caller already validates the input.",
+    "Not changing this\n***\nThe caller already validates the input.",
+    "Not changing this\n```\ncode\n```",
+    "Not changing this\n~~~\ncode\n~~~",
+    "# Not changing this\nThe caller already validates the input.",
+  ]) {
+    assert.equal(hasRecordedDisposition(t("T", ["finding", close(reply)])), false, reply);
+  }
+});

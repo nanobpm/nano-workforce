@@ -139,6 +139,13 @@ const PARAGRAPH_INTERRUPT = new RegExp(
   "i",
 );
 
+/** True when `line` opens a Markdown block (heading, thematic break, any list item, blockquote, code
+ *  fence, HTML block) — a paragraph boundary, so it is never a soft-wrap continuation of the line
+ *  before it. Extends {@link PARAGRAPH_INTERRUPT} with every list ordinal and quotes/fences (issue #1749). */
+export function startsMarkdownBlock(line: string): boolean {
+  return PARAGRAPH_INTERRUPT.test(line) || /^ {0,3}(?:\d{1,9}[.)](?:\s|$)|[-+*](?:\s|$)|>|```|~~~|=+\s*$|-+\s*$)/.test(line);
+}
+
 const QUOTING_TAG = /<(blockquote|pre|textarea|script|style|code|q)(?=[\s>]|$)/i;
 
 /** Pure: the tag-significant text of one line — complete HTML comments removed and quoted attribute
