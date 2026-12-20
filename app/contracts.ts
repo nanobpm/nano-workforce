@@ -754,6 +754,14 @@ export const WIRE_CONTRACTS = {
     shape:
       'io.nanobpm.agentTask: { repository: { provider: "github", url: string, ref?: string, singleBranch: true, filter: "blob:none", cloneTimeoutMs: number, baseRef?: string, sha?: string }, branch?: { create: string }, task: { allowPr: true } }  — `branch` is a TOP-LEVEL sibling of `repository` (issue #882): the harness `normalizeTaskEnvelope` reads it from the envelope root (`isPlainObject(raw.branch)`), NOT from `repository.branch`, so the flattened header is `io.nanobpm.agentTask.branch.create` (never `…repository.branch.create`).',
   },
+  "io.nanobpm.agentTask.task.repos": {
+    category: "wire",
+    name: "io.nanobpm.agentTask.task.repos",
+    owner: "app/escalationSteward.ts (stewardRepoScope)",
+    semantics:
+      "Broker-only agent-task envelope (issue #1660): a job variable carrying ONLY `task.repos` (GitHub repo URLs) and no `repository` slice. The c8ctl worker harness installs its per-job `gh` broker for those repos WITHOUT provisioning a clone, cutting a branch, or pushing. Because no clone is requested, `task.allowPr` is NOT set — that flag (see `io.nanobpm.agentTask.repository`) gates the clone credential only and stays required for every repo-backed envelope. The broker runs with the worker's credentials, so the scope is not read-only (the escalation steward files follow-up issues).",
+    shape: 'io.nanobpm.agentTask: { task: { repos: string[] } }  — repos are sorted, distinct `https://github.com/<owner>/<repo>` URLs; the key is omitted entirely when none resolve',
+  },
   "epicSet.submit": {
     category: "wire",
     name: "epicSet.submit",
@@ -1015,8 +1023,16 @@ export const TYPE_CONTRACTS = {
     name: "IssueIntentPreviewError",
     owner: "app/issueIntentGraph.ts",
     semantics:
-      "One `previewIssueIntent` rejection (issue #1579): `{ code, path, issue?, message, graphPath? }` — a parser code (`parseIssueIntent`) or a compiler/policy rejection (`graph_invalid` / the policy code) mapped back to the intent input path and issue, with the generated-graph path kept in `graphPath`.",
+      "One `previewIssueIntent` rejection (issue #1579): `{ code, path, issue?, message, graphPath? }` — a parser code (`parseIssueIntent`) or a compiler/policy rejection (`graph_invalid` / the policy code) mapped back to the intent input path and issue, with the generated-graph path kept in `graphPath` and its stable graph code in `graphCode`.",
     module: "app/issueIntentGraph.ts",
+  },
+  IssueIntentPlan: {
+    category: "type",
+    name: "IssueIntentPlan",
+    owner: "app/issueIntentPlan.ts",
+    semantics:
+      "The compact agent-readable plan of an issue-dependency intent (issue #1580): name, counts, roots, leaves, per-issue predecessors and logical depth, depth groups, the deterministic longest dependency chain (ties to the smallest issue number) and the approval-relevant side effects, all as bounded lists (`{ items, total, truncated }`). Compiled XML and the expanded graph are omitted unless requested. On failure `planIssueIntent` returns bounded `IssueIntentPreviewError`s plus a correction `hint`. Doors that show an intent plan import this ONE projection.",
+    module: "app/issueIntentPlan.ts",
   },
   IssueLifecycleIds: {
     category: "type",
