@@ -193,6 +193,23 @@
     },
     {
       "type": "text",
+      "id": "compute-usage-subtitle",
+      "props": {
+        "text": "Compute Usage \u2014 measured CPU hours, P95 per-command RSS and hourly expenditure of foreground agent commands, with measurement coverage and collection freshness. Unmeasured commands are unknown, not zero; RSS is a per-command OS maximum, not host or fleet memory.",
+        "variant": "sub"
+      }
+    },
+    {
+      "type": "appView",
+      "id": "compute-usage",
+      "props": {
+        "title": "Compute usage",
+        "embed": "./velocity/compute-usage.html",
+        "height": "content"
+      }
+    },
+    {
+      "type": "text",
       "id": "compute-subtitle",
       "props": {
         "text": "Compute \u2014 measured CPU of foreground agent commands, attributed once per delivery: CPU per merged PR and per completed feature with their denominators, and a delivery panel by stage, command purpose, attempt status, round and host. Unmeasured is unknown, not zero.",
