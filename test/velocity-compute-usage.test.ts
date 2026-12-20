@@ -183,3 +183,38 @@ test("mount: polls the three doors, sorts on header click, shows an error on fai
     stop();
   }
 });
+
+test("mount: restores focus to the Hourly expenditure summary, falling back to the range selector", async () => {
+  let empty = false;
+  const fetchFn = async (url: string) => {
+    const s = summary();
+    const body = url.includes("/breakdown") ? breakdown() : url.includes("/deliveries") ? {} : empty ? { ...s, series: [] } : s;
+    return { ok: true, status: 200, json: async () => body };
+  };
+  const focused: string[] = [];
+  const summaryEl = { tagName: "SUMMARY", dataset: {} };
+  const doc = { activeElement: summaryEl as unknown };
+  const host = {
+    innerHTML: "",
+    clientWidth: 900,
+    addEventListener() {},
+    removeEventListener() {},
+    contains: (el: unknown) => el === summaryEl,
+    ownerDocument: doc,
+    querySelector: (sel: string) => {
+      if (sel === ".velocity-table > summary") return host.innerHTML.includes("<summary>Hourly expenditure") ? { focus: () => focused.push("summary") } : null;
+      if (sel === '[data-filter="range"]') return { focus: () => focused.push("range") };
+      return null;
+    },
+  };
+  const stop = mountComputeUsage(host, { fetch: fetchFn, pollMs: 5, dataUrl: "http://localhost/app/api/compute" });
+  try {
+    await new Promise((r) => setTimeout(r, 3));
+    assert(focused.includes("summary"), `summary focus not restored: ${focused}`);
+    empty = true;
+    await new Promise((r) => setTimeout(r, 20));
+    assert(focused.at(-1) === "range", `expected range fallback: ${focused}`);
+  } finally {
+    stop();
+  }
+});

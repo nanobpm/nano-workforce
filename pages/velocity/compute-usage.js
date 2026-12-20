@@ -219,6 +219,8 @@ export function mountComputeUsage(host, opts = {}) {
     const inside = active && host.contains?.(active);
     const filter = inside ? active.dataset?.filter : undefined;
     const sortKey = inside ? active.dataset?.sort : undefined;
+    // The disclosure's <summary> has no data-* hook, so recognise it structurally.
+    const summaryFocused = !!inside && String(active.tagName ?? "").toUpperCase() === "SUMMARY";
     const wasOpen = !!host.querySelector?.(".velocity-table")?.open;
     host.innerHTML = html;
     if (wasOpen) {
@@ -227,6 +229,12 @@ export function mountComputeUsage(host, opts = {}) {
     }
     if (filter) host.querySelector?.(`[data-filter="${filter}"]`)?.focus?.();
     if (sortKey) host.querySelector?.(`[data-sort="${sortKey}"]`)?.focus?.();
+    if (summaryFocused) {
+      // Keep the keyboard position; if the disclosure is gone (e.g. an empty range), fall back
+      // to the range selector rather than dropping focus to <body>.
+      const target = host.querySelector?.(".velocity-table > summary") ?? host.querySelector?.('[data-filter="range"]');
+      target?.focus?.();
+    }
   }
   async function getJson(url) {
     const res = await fetchFn(url, init);
