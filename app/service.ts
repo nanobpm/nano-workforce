@@ -17,7 +17,7 @@ import { type EngineRest, engineHeaderSource } from "./engineAuth.ts";
 import { pollEscalationSteward, pollFrictionSweep, pollUserTasks } from "./escalationPasses.ts";
 import { featureEscalations, featureRuns, featureRunsTracking } from "./feature.ts";
 import { issueDependencyReadiness } from "./featureReadiness.ts";
-import { defaultFollowUpGithub } from "./followUpGithub.ts";
+import { defaultCloseCompleted, defaultFollowUpGithub, defaultIssueClosure } from "./followUpGithub.ts";
 import { pollFollowUps } from "./followUps.ts";
 import { forkCiApprovedKeys, pollForkCiApprovals } from "./forkPr.ts";
 import { pollCapabilityGatesImpl, pollPromotion, pollWaitGate, pollWaveGatesImpl } from "./gatePasses.ts";
@@ -43,6 +43,7 @@ import { prsTracking } from "./prSubmit.ts";
 import { pollRepoLocks, repoLockDeps } from "./repoLockReconciler.ts";
 import { withTrackedRunsScanMemo } from "./repoLockStore.ts";
 import { pollReviews } from "./reviewStage.ts";
+import { listMergedSplitRuns, pollSplitParents, splitParentStore } from "./splitParents.ts";
 import { currentTriageGithub, pollTriageReplies } from "./triage.ts";
 import { ADOPT_HEAD_TIMEOUT_MS, pollUnmanagedPrs } from "./unmanagedPrPass.ts";
 
@@ -95,6 +96,24 @@ async function pollGithubFollowUps(data: DataLayer, engine: EngineClient, token:
     });
   } catch (err) {
     console.error(`[poller] follow-ups: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  // Issue #1765: settle merged split parents (close when every follow-up completed; escalate a partial
+  // merge with no follow-ups, or a remainder lost to a not-planned follow-up) — the #1243 invariant.
+  try {
+    const followUpGithub = defaultFollowUpGithub(token, async () => false);
+    const settled = await pollSplitParents({
+      listRuns: async () => listMergedSplitRuns(data.source().db),
+      issueClosure: defaultIssueClosure(token),
+      closeIssue: defaultCloseCompleted(token),
+      commentIssue: (repo, n, body) => followUpGithub.commentIssue(repo, n, body),
+      engine,
+      store: splitParentStore(featureEscalations(data)),
+      slaTimeout: ESCALATION_SLA_TIMEOUT,
+    });
+    for (const key of settled.closed) console.warn(`[poller] ${key}: closed split parent — every follow-up completed (#1765)`);
+    for (const key of settled.raised) console.warn(`[poller] ${key}: split parent left unowned — operator task raised (#1765)`);
+  } catch (err) {
+    console.error(`[poller] split parents: ${err instanceof Error ? err.message : String(err)}`);
   }
   // Issue #907: retry every owed-but-unconfirmed "PR opened" issue link (best-effort, never throws).
   await retryOutstandingIssuePrLinks(data, token);

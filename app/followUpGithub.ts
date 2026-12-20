@@ -5,6 +5,7 @@
 import type { FollowUpGithub } from "./followUps.ts";
 import { githubRestApi } from "./friction.ts";
 import { isTrustedAuthor } from "./operatorFeedback.ts";
+import type { IssueClosure } from "./splitParents.ts";
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
@@ -79,5 +80,30 @@ export function defaultFollowUpGithub(token: string, isMerged: (prKey: string) =
       await api("POST", `repos/${repo}/issues/${number}/comments`, { body });
     },
     isMerged,
+  };
+}
+
+/** Issue #1765: an issue's state WITH its close reason (split-parent settlement); `null` = unreadable or a PR. */
+export function defaultIssueClosure(token: string, api: RestApi = githubRestApi(token)): (repo: string, number: number) => Promise<IssueClosure> {
+  return async (repo, number) => {
+    let res: unknown;
+    try {
+      res = await api("GET", `repos/${repo}/issues/${number}`);
+    } catch {
+      return null;
+    }
+    if (!isRecord(res) || res.pull_request != null) return null;
+    const st = s(res.state).toLowerCase();
+    if (st === "open") return { state: "open" };
+    if (st !== "closed") return null;
+    const r = s(res.state_reason).toLowerCase();
+    return { state: "closed", reason: r === "completed" || r === "not_planned" || r === "duplicate" ? r : null };
+  };
+}
+
+/** Close an issue as completed (split-parent settlement, #1765). */
+export function defaultCloseCompleted(token: string, api: RestApi = githubRestApi(token)): (repo: string, number: number) => Promise<void> {
+  return async (repo, number) => {
+    await api("PATCH", `repos/${repo}/issues/${number}`, { state: "closed", state_reason: "completed" });
   };
 }
