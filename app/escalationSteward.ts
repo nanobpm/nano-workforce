@@ -575,6 +575,9 @@ const NON_REPO_OWNERS = new Set([
   "orgs", "users", "settings", "marketplace", "sponsors", "topics", "collections", "explore",
   "features", "enterprise", "apps", "login", "logout", "notifications", "search", "pulls", "issues",
   "codespaces", "organizations", "account", "about", "pricing", "security", "site", "trending", "new",
+  "readme", "events", "customer-stories", "resources", "solutions", "team", "contact", "dashboard",
+  "stars", "watching", "discussions", "copilot", "github-copilot", "education", "readme-guides",
+  "join", "signup", "sessions", "advisories", "community", "blog", "mobile", "status", "premium-support",
 ]);
 
 /** A repository HOMEPAGE (`https://github.com/<owner>/<repo>`, optional trailing slash, `www.`/any

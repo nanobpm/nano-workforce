@@ -589,6 +589,10 @@ test("stewardRepoScope: a repository homepage subject URL supplies the scope; no
   for (const bad of [
     "https://github.com/orgs/acme",
     "https://github.com/settings/profile",
+    "https://github.com/readme/guides",
+    "https://github.com/events/universe",
+    "https://github.com/resources/articles",
+    "https://github.com/solutions/ci-cd",
     "https://github.com/acme/widgets/tree/main",
     "https://github.com/acme/widgets?tab=readme",
     "https://github.com/acme/..",
@@ -598,4 +602,5 @@ test("stewardRepoScope: a repository homepage subject URL supplies the scope; no
   ]) {
     assertEquals(parseRepoHomepage(bad), undefined, String(bad));
   }
+  assertEquals(stewardRepoScope([{ subject_type: "delivery", subject_key: "run-1", subject_url: "https://github.com/readme/guides" }]), {});
 });
