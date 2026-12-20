@@ -27,7 +27,7 @@ import { healPrTitle } from "./prTitleHeal.ts";
 import { ENGINE_TERMINAL_STATES, ORPHANED_STATUS } from "./reconcile.ts";
 import { repoEnvelopeVars } from "./repoEnvelope.ts";
 import { LOCK_DRAIN_TIMEOUT } from "./repoLock.ts";
-import { rebindRepoLocksIn, restoreLockRows, snapshotLockRowsIn, wakeLockWaiter, withLockFence, withRepoLocksOf } from "./repoLockStore.ts";
+import { assertRepoLocksHeldIn, rebindRepoLocksIn, restoreLockRows, snapshotLockRowsIn, wakeLockWaiter, withLockFence, withRepoLocksOf } from "./repoLockStore.ts";
 import { isMissing, MissingRequiredVariableError } from "./requiredVariables.ts";
 import { clampRounds } from "./rounds.ts";
 import { getRunAgentSla, recordRunAgentSla } from "./runAgentSla.ts";
@@ -1504,6 +1504,10 @@ async function commitMergeStart(data: DataLayer, engine: EngineClient, prep: Mer
       await serialTx(data.open(), async (q) => {
       const priorRow = await prs(data).get(pr.prKey);
       const prior = priorRow?.process_key;
+      // A lock row may have appeared in another repo while `prep.create()` awaited the engine (PR #1613
+      // review): never rebind a row whose repo mutex is not held — fail (rolling the instance back) so
+      // the outermost lock set re-takes the widened set and retries.
+      await assertRepoLocksHeldIn(q, [pr.prKey, prior != null ? String(prior) : null, String(processInstanceKey)]);
       if (prior) await rebindRepoLocksIn(q, String(prior), pr.prKey, String(processInstanceKey));
       await prs(data).update(pr.prKey, {
         process_key: String(processInstanceKey),

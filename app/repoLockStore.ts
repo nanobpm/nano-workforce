@@ -1320,15 +1320,24 @@ export async function withRepoLocksOf<T>(
 ): Promise<T> {
   const reposOf = async (): Promise<string[]> => {
     const ks = [...new Set((await keys()).filter((k): k is string => !!k))];
-    const rows =
-      ks.length === 0
-        ? []
-        : await data.open().query(`SELECT DISTINCT "repo" FROM "repo_locks" WHERE "run_key" IN (${ks.map(() => "?").join(",")})`, ks);
-    return [...new Set([normaliseRepo(baseRepo), ...rows.map((r) => normaliseRepo(String(r.repo)))])].sort();
+    return [...new Set([normaliseRepo(baseRepo), ...(await lockRowReposOf(data.open(), ks))])].sort();
   };
   const WIDENED = Symbol("widened");
+  // Nested inside an outer lock set (PR #1613 review): acquiring a repo that sorts BEFORE one already
+  // held breaks the global ascending order and can deadlock against a sorted rebind. Such a nested call
+  // never acquires it — it fails with {@link RepoLockSetWidenedError}, so the OUTERMOST lock set
+  // releases everything and re-takes the widened set in order.
+  const nested = heldContext() !== undefined;
+  const checkNestedOrder = (needed: readonly string[]) => {
+    if (!nested) return;
+    const held = needed.filter((r) => holds(r));
+    const maxHeld = heldMax();
+    const unsafe = needed.filter((r) => !held.includes(r) && maxHeld !== null && r < maxHeld);
+    if (unsafe.length > 0) throw new RepoLockSetWidenedError(needed);
+  };
   let repos = await reposOf();
   for (;;) {
+    checkNestedOrder(repos);
     const locked = repos;
     const run = (i: number): Promise<T | typeof WIDENED> =>
       i < locked.length
@@ -1341,9 +1350,59 @@ export async function withRepoLocksOf<T>(
             }
             return fn();
           })();
-    const out = await run(0);
+    let out: T | typeof WIDENED;
+    try {
+      out = await run(0);
+    } catch (err) {
+      // Only the outermost lock set may re-take a widened set (a nested one must not acquire out of order).
+      if (nested || !(err instanceof RepoLockSetWidenedError)) throw err;
+      const before = repos;
+      repos = [...new Set([...repos, ...err.repos.map(normaliseRepo)])].sort();
+      // A widening that adds nothing new can never be satisfied by retrying: fail instead of spinning.
+      if (repos.length === before.length) throw err;
+      continue;
+    }
     if (out !== WIDENED) return out;
   }
+}
+
+/** Thrown when a critical section discovers lock rows in a repo whose mutex it does not hold and cannot
+ *  safely acquire (PR #1613 review). `fn` must leave no side effect behind when it throws this: the
+ *  outermost {@link withRepoLocksOf} releases every mutex and re-runs `fn` under the widened set. */
+export class RepoLockSetWidenedError extends Error {
+  readonly repos: readonly string[];
+  constructor(repos: readonly string[]) {
+    super(`repo lock set widened to [${repos.join(", ")}]; retry holding every affected repo mutex`);
+    this.name = "RepoLockSetWidenedError";
+    this.repos = repos;
+  }
+}
+
+/** The greatest repo key the current async context holds, or null. */
+function heldMax(): string | null {
+  let max: string | null = null;
+  for (let c = heldContext(); c; c = c.parent) if (!c.done && (max === null || c.key > max)) max = c.key;
+  return max;
+}
+
+async function lockRowReposOf(q: Pick<LockTx, "query">, keys: readonly string[]): Promise<string[]> {
+  if (keys.length === 0) return [];
+  const rows = await q.query(`SELECT DISTINCT "repo" FROM "repo_locks" WHERE "run_key" IN (${keys.map(() => "?").join(",")})`, [...keys]);
+  return [...new Set(rows.map((r) => normaliseRepo(String(r.repo))))].sort();
+}
+
+/** Assert, inside the caller's transaction, that every repo a lock row keyed by `keys` lives in is a
+ *  repo whose mutex the current context holds (PR #1613 review): a row that appeared in another repo
+ *  while the critical section awaited I/O must never be mutated unlocked. Throws
+ *  {@link RepoLockSetWidenedError} (with the held + missing set) so the outermost lock set retries. */
+export async function assertRepoLocksHeldIn(q: Pick<LockTx, "query">, keys: readonly (string | null | undefined)[]): Promise<void> {
+  const ks = [...new Set(keys.filter((k): k is string => !!k))];
+  const repos = await lockRowReposOf(q, ks);
+  const missing = repos.filter((r) => !holds(r));
+  if (missing.length === 0) return;
+  const held: string[] = [];
+  for (let c = heldContext(); c; c = c.parent) if (!c.done) held.push(c.key);
+  throw new RepoLockSetWidenedError([...new Set([...held, ...repos])].sort());
 }
 
 /** {@link rebindRepoLocks} inside a caller's transaction (atomic with the write that replaces the key).

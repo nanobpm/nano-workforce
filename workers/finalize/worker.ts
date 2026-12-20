@@ -7,7 +7,7 @@ import { captureFrictionFromJob } from "../../app/friction.ts";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { withMergePolicyLock } from "../../app/mergePolicyLock.ts";
 import { ensurePr, type MergeStartPrep, prepareMergeStart, startMerge } from "../../app/prSubmit.ts";
-import { withRepoLocksOf } from "../../app/repoLockStore.ts";
+import { RepoLockSetWidenedError, withRepoLocksOf } from "../../app/repoLockStore.ts";
 import { maybeStartRetro } from "../../app/retro.ts";
 import { readRunCancellation, withCancelKeyLock } from "../../app/runTerminal.ts";
 import { AUTO_MERGE } from "../../app/serviceConfig.ts";
@@ -148,6 +148,8 @@ const handler: AppJobHandler<In> = async (job, app) => {
       if (mergeProcessKey != null) return "waiting_deps";
       app.log.error(`finalize: merge-loop start returned no process key for ${prKey}; leaving PR converged`);
     } catch (err) {
+      // A widened lock set is retried by the outermost lock set (PR #1613 review), never swallowed.
+      if (err instanceof RepoLockSetWidenedError) throw err;
       app.log.error(`finalize: could not start merge-loop for ${prKey}; leaving PR converged`, {
         err: String(err),
       });

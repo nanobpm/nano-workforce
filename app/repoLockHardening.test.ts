@@ -18,6 +18,8 @@ import {
   restoreLockRows,
   snapshotLockRowsIn,
   snapshotTrackedRuns,
+  assertRepoLocksHeldIn,
+  RepoLockSetWidenedError,
   withRepoLock,
   withRepoLocksOf,
   withTrackedRunsScanMemo,
@@ -566,4 +568,48 @@ test("#1366 review: withRepoLocksOf holds every repo a key's lock rows live in, 
   await section;
   await competitor;
   assertEquals(order, ["fn", "competitor"]);
+});
+
+test("PR #1613 review: a NESTED lock set that widens to an earlier-sorting repo never acquires it out of order — the outermost set re-takes everything sorted", async () => {
+  const { data, engine } = world();
+  const trace: string[] = [];
+  let runs = 0;
+  await withRepoLocksOf(data, "o/z", async () => ["o/z#1"], async () => {
+    runs++;
+    // A row appears in an EARLIER-sorting repo after the outer set was taken.
+    if (runs === 1) await acquireRepoLock(data, engine, { repo: "o/a", runKey: "o/z#1", mode: "shared", processKey: "p1" }).catch(() => {});
+    await withRepoLocksOf(data, "o/z", async () => ["o/z#1"], async () => void trace.push(`inner:${runs}`));
+  });
+  // The nested call refused the out-of-order acquisition; the outer set retried holding o/a AND o/z.
+  assertEquals(trace, ["inner:2"]);
+  assertEquals(runs, 2);
+});
+
+test("PR #1613 review: a nested widening to a LATER-sorting repo is acquired in order (no needless retry)", async () => {
+  const { data, engine } = world();
+  await acquireRepoLock(data, engine, { repo: "o/z", runKey: "o/a#1", mode: "shared", processKey: "p1" });
+  let runs = 0;
+  let inner = 0;
+  await withRepoLocksOf(data, "o/a", async () => [], async () => {
+    runs++;
+    await withRepoLocksOf(data, "o/a", async () => ["o/a#1"], async () => void inner++);
+  });
+  assertEquals([runs, inner], [1, 1]);
+});
+
+test("PR #1613 review: assertRepoLocksHeldIn fails closed on a lock row in a repo whose mutex is not held", async () => {
+  const { data, engine } = world();
+  await acquireRepoLock(data, engine, { repo: "o/b", runKey: "k#1", mode: "shared", processKey: "p1" });
+  await withRepoLock("o/b", () => serialTx(data.open(), (q) => assertRepoLocksHeldIn(q, ["k#1"])));
+  await acquireRepoLock(data, engine, { repo: "o/a", runKey: "k#1", mode: "shared", processKey: "p1" }).catch(() => {});
+  let caught: unknown = null;
+  await withRepoLock("o/b", () => serialTx(data.open(), (q) => assertRepoLocksHeldIn(q, ["k#1"]))).catch((e) => (caught = e));
+  assertEquals(caught instanceof RepoLockSetWidenedError, true);
+  // The outermost set retries holding the widened set and the assertion then passes.
+  let ok = 0;
+  await withRepoLocksOf(data, "o/b", async () => [], () => serialTx(data.open(), async (q) => {
+    await assertRepoLocksHeldIn(q, ["k#1"]);
+    ok++;
+  }));
+  assertEquals(ok, 1);
 });
