@@ -260,6 +260,18 @@ describe("confirmCapPublish (r4993543958)", () => {
     }
   });
 
+  it("r4994926056: a task completed (or unreadable) during the final live read is released, not published", async () => {
+    for (const second of [async () => false, async () => { throw new Error("x"); }]) {
+      const calls: string[] = [];
+      let n = 0;
+      const exhausted = new Map([["2", { whatChanged: "stale", whatRepeated: [], decisionNeeded: "stale" }]]);
+      const out = await confirmCapPublish(mk(async () => (n++ === 0 ? true : second()), calls), [row("2", Q)], exhausted);
+      assert.deepEqual(out, []);
+      assert.deepEqual(calls, ["release:2"]);
+      assert.equal(exhausted.has("2"), false);
+    }
+  });
+
   it("a still-exhausted task is published with FRESH context", async () => {
     const exhausted = new Map([["2", { whatChanged: "stale", whatRepeated: [], decisionNeeded: "stale" }]]);
     const out = await confirmCapPublish(mk(async () => true, []), [row("2", Q)], exhausted);

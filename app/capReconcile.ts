@@ -358,12 +358,16 @@ export async function confirmCapPublish<R extends CapTaskRow>(
         } else {
           const live = await deps.readLive(prKey, row.user_task_key, row.process_key);
           const decision = reconcileCapEscalation(snap, live, { allowReviewRequest: false });
-          if (decision.action === "exhausted") {
+          // readLive awaited GitHub: a human may have completed the task meanwhile (r4994926056).
+          if (decision.action === "exhausted" && !(await deps.isTaskOpen(row.user_task_key, row.process_key))) {
+            reason = "completed concurrently during the publish-time live read";
+          } else if (decision.action === "exhausted") {
             exhausted.set(row.user_task_key, decision.context);
             keep.push(row);
             continue;
+          } else {
+            reason = `state changed before publish (${decision.action}): ${decision.reason} — retrying next tick`;
           }
-          reason = `state changed before publish (${decision.action}): ${decision.reason} — retrying next tick`;
         }
       }
     } catch (err) {
