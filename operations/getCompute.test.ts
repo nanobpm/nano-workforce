@@ -7,6 +7,7 @@ import { assertEquals } from "#test-assert";
 import { applyMigrationSet, readMigrationSetFromDisk } from "../test/migrations.ts";
 import { noopLog } from "../test/log.ts";
 import breakdown from "./getComputeBreakdown.ts";
+import guidance from "./getComputeGuidance.ts";
 import status from "./getComputeStatus.ts";
 import summary from "./getComputeSummary.ts";
 
@@ -42,11 +43,22 @@ test("compute doors require the shared secret when one is set", async () => {
   const a = app();
   process.env.NANO_PR_WEBHOOK_SECRET = "s3";
   try {
-    for (const h of [summary, breakdown, status]) {
-      assertEquals(((await h(input({}) as never, a)) as Res).status, 401);
-      assertEquals(((await h(input({}, { "x-hook-secret": "s3" }) as never, a)) as Res).status, 200);
+    for (const h of [summary, breakdown, status, guidance]) {
+      assertEquals(((await h(input({ repo: "o/r" }) as never, a)) as Res).status, 401);
+      assertEquals(((await h(input({ repo: "o/r" }, { "x-hook-secret": "s3" }) as never, a)) as Res).status, 200);
     }
   } finally {
     delete process.env.NANO_PR_WEBHOOK_SECRET;
   }
+});
+
+test("getComputeGuidance requires an owner/name repo and returns a versioned profile", async () => {
+  const a = app();
+  assertEquals(((await guidance(input({}) as never, a)) as Res).status, 400);
+  assertEquals(((await guidance(input({ repo: "../etc" }) as never, a)) as Res).status, 400);
+  const g = (await guidance(input({ repo: "o/r" }) as never, a)) as Res;
+  assertEquals(g.status, 200);
+  assertEquals(g.body.repo, "o/r");
+  assertEquals(g.body.version, 1);
+  assertEquals(g.body.comparisons, []);
 });
