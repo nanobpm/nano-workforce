@@ -223,6 +223,15 @@ test("review r3: the NOCASE repo lookup is index-backed (no full scan of lock hi
   assertEquals(plan.some((p) => /USING INDEX ix_repo_locks_repo_nocase_state/.test(p.detail)), true);
 });
 
+test("issue #1595: the coveringLockFor lookups on feature_runs/plan_tasks are index-backed", () => {
+  const { raw } = world();
+  const uses = (sql: string, idx: string) =>
+    (raw.prepare(`EXPLAIN QUERY PLAN ${sql}`).all("k", "k") as { detail: string }[]).some((p) => p.detail.includes(`INDEX ${idx}`));
+  assertEquals(uses(`SELECT feature_key FROM feature_runs WHERE pr_key = ? OR pr_key = ?`, "idx_feature_runs_pr_key"), true);
+  assertEquals(uses(`SELECT plan_key FROM plan_tasks WHERE pr_key = ? OR draft_pr_key = ?`, "idx_plan_tasks_pr_key"), true);
+  assertEquals(uses(`SELECT plan_key FROM plan_tasks WHERE pr_key = ? OR draft_pr_key = ?`, "idx_plan_tasks_draft_pr_key"), true);
+});
+
 test("PR #1330: releaseRepoLocksConfirmed confirms no live lock remains, and fails closed when the release cannot land", async () => {
   const { data, raw, engine } = world();
   feature(raw, "o/r#1", "running", "p1");
