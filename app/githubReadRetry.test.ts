@@ -89,7 +89,12 @@ test("GraphQL read classification fails closed on any mutation/subscription (rev
   assert.equal(gql("# comment\nmutation { a }"), false);
   assert.equal(gql("query A { a } mutation B { b }"), false);
   assert.equal(gql("subscription { a }"), false);
-  assert.equal(gql("# mutation in a comment only\nquery { a }"), true);
+  // A keyword in a comment also fails closed (forgoes a retry; never hides a write).
+  assert.equal(gql("# mutation in a comment only\nquery { a }"), false);
+  assert.equal(gql("query { a }"), true);
+  // A `#` inside a quoted string is not a comment: it must not hide a later mutation.
+  assert.equal(gql('query A { a(x: "#") } mutation B { b }'), false);
+  assert.equal(isReadOnlyGhCommand(["api", "graphql", "-f", 'query=query A { a(x: "#") } mutation B { b }', "-f", "operationName=B"]), false);
   assert.equal(isReadOnlyGhCommand(["api", "graphql", "-f", "query=# c\nmutation { a }"]), false);
   assert.equal(isReadOnlyGhCommand(["api", "graphql", "-f", "query=query A { a } mutation B { b }", "-f", "operationName=B"]), false);
   assert.equal(isReadOnlyGhCommand(["api", "graphql", "-fquery=mutation { a }"]), false);
@@ -118,6 +123,20 @@ test("a mid-stream body failure is retried inside the scope (review #1662)", asy
   assert.equal(n, 2);
   const head = await withGithubReadRetry(() => githubFetch("https://api.github.com/h", { site: "test.read", method: "HEAD" }, async () => new Response(null, { status: 204 })), instant);
   assert.equal(head.status, 204);
+});
+
+test("a 4xx response is returned unbuffered: a body reset keeps its status and is not retried (review #1662)", async () => {
+  for (const status of [401, 403, 404, 429]) {
+    let n = 0;
+    const impl = async (): Promise<Response> => {
+      n++;
+      const stream = new ReadableStream({ pull: (c) => c.error(Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" })) });
+      return new Response(stream, { status });
+    };
+    const r = await withGithubReadRetry(() => githubFetch("https://api.github.com/f", { site: "test.read" }, impl), instant);
+    assert.equal(r.status, status);
+    assert.equal(n, 1);
+  }
 });
 
 test("a caller deadline bounds the whole retried invocation, not each attempt (review #1662)", async () => {

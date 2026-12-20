@@ -620,7 +620,10 @@ export async function githubFetch(url: string, opts: GithubFetchInit, fetchImpl:
     // In scope, the body is consumed INSIDE the retry boundary, so a reset mid-stream is retried too.
     async (left) => {
       const r = await githubFetchOnce(url, left === undefined ? opts : { ...opts, deadlineMs: left }, fetchImpl);
-      return scoped ? await bufferedResponse(r, method) : r;
+      // A 4xx is returned unbuffered: it is never retried, and buffering it could turn a body reset
+      // into a status-less transport error that the retry would then repeat (bypassing the
+      // permanent-error / rate-limit exclusions callers classify by HTTP status).
+      return scoped && !(r.status >= 400 && r.status <= 499) ? await bufferedResponse(r, method) : r;
     },
     (r) => (r.status >= 500 && r.status <= 599 ? githubHttpError(r) : null),
     opts?.signal,
@@ -866,13 +869,13 @@ export function retryingGithubWorker<J, A, R>(
   return (job, app) => withGithubReadRetry(async (): Promise<Awaited<R>> => await Promise.resolve(handler(job, app)), opts);
 }
 
-/** True only when a GraphQL document provably performs no write: after stripping `#` comments it
- * contains no `mutation`/`subscription` keyword ANYWHERE (fail closed — a mixed document whose
- * `operationName` selects a later mutation, or a comment-prefixed mutation, is never a read). A
- * string literal that merely mentions the word also fails closed, which only forgoes a retry. */
+/** True only when a GraphQL document provably performs no write: the UNMODIFIED document contains no
+ * `mutation`/`subscription` keyword ANYWHERE (fail closed — a mixed document whose `operationName`
+ * selects a later mutation is never a read). Comments are deliberately NOT stripped: a `#` inside a
+ * quoted string is not a comment, so stripping could hide a real mutation. A keyword in a comment or
+ * string literal also fails closed, which only forgoes a retry. */
 export function isReadOnlyGraphqlDocument(doc: string): boolean {
-  const code = doc.replace(/#[^\n\r]*/g, " ");
-  return code.trim() !== "" && !/\b(mutation|subscription)\b/.test(code);
+  return doc.trim() !== "" && !/\b(mutation|subscription)\b/.test(doc);
 }
 
 /** True for a fetch that is an idempotent read: GET/HEAD, or a GraphQL POST whose document is read-only. */
