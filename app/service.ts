@@ -8132,13 +8132,13 @@ export function caseInsensitiveOwnerReaders(data: DataLayer, base: DeliveryOwner
   };
   const keyed = (row: { process_key?: string | null }): boolean => typeof row.process_key === "string" && row.process_key !== "";
   /** Read every variant; return the highest-ranked row (ties keep the exact-match-first order). */
-  const best = async <T>(keys: string[], read: (k: string) => Promise<T | null | undefined>, rank: (row: T) => number): Promise<T | null | undefined> => {
+  const best = async <T>(keys: string[], read: (k: string) => Promise<T | null | undefined>, rank: (row: T) => number | Promise<number>): Promise<T | null | undefined> => {
     let pick: T | null | undefined;
     let pickRank = -1;
     for (const k of keys) {
       const row = await read(k);
       if (!row) continue;
-      const r = rank(row);
+      const r = await rank(row);
       if (r > pickRank) {
         pick = row;
         pickRank = r;
@@ -8153,9 +8153,13 @@ export function caseInsensitiveOwnerReaders(data: DataLayer, base: DeliveryOwner
         p.delivery === "converging" || (base.planActive.includes(p.derived_status) && keyed(p)) ? 1 : 0,
       ),
     run: (k) =>
-      best(variants("feature_runs", "feature_key", k), base.run, (r) =>
-        base.runActive.includes(r.derived_status) && keyed(r) ? 2 : r.derived_status === "converging" ? 1 : 0,
-      ),
+      best(variants("feature_runs", "feature_key", k), base.run, async (r) => {
+        if (base.runActive.includes(r.derived_status) && keyed(r)) return 3;
+        if (r.derived_status !== "converging") return 0;
+        // A converging run is only as live as its PR: prefer the variant whose PR is active + keyed.
+        const pr = r.pr_key ? await base.pr(r.pr_key) : null;
+        return pr && base.prActive.includes(pr.derived_status) && keyed(pr) ? 2 : 1;
+      }),
   };
 }
 
