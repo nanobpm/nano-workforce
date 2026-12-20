@@ -301,3 +301,23 @@ test("#1749 round 13: soft-wrap joins stop at Markdown block starts (heading, li
     assert.equal(hasRecordedDisposition(t("T", ["finding", close(reply)])), false, reply);
   }
 });
+
+test("#1749 round 14: list/heading-formatted refusals and refusals followed by an explanation never auto-resolve", () => {
+  const close = (r: string) => `${r}\n\n<!-- nano-disposition: closed -->\n<!-- nano-agent -->`;
+  for (const reply of [
+    "- Not changing this",
+    "* Not changing this",
+    "+ Not changing this",
+    "1. Not changing this",
+    "2) Not changing this",
+    "# Not changing this #",
+    "## Not changing this ##",
+    "Not changing this\nThe caller already validates the input.",
+    "Working as intended\nThe cache is per request.",
+  ]) {
+    assert.equal(hasRecordedDisposition(t("T", ["finding", close(reply)])), false, reply);
+  }
+  for (const reply of ["- Fixed in abc123.", "1. Fixed the cache key in abc123.", "Working as intended because\nI fixed the cache key in abc123."]) {
+    assert.equal(hasRecordedDisposition(t("T", ["finding", close(reply)])), true, reply);
+  }
+});

@@ -52,7 +52,9 @@ export function isDisputeReply(body: string): boolean {
   return prose.some((p, i) => {
     if (p.text.trim() === "") return false;
     // An ATX heading's text is prose too: strip its marker so "# Not changing this" still reads as a refusal.
-    const parts = [p.text.replace(/^ {0,3}#{1,6}\s+/, "").trim().replace(/\\$/, "")];
+    // A list item's text is prose too: strip its marker ("- Not changing this", "1. Not changing this"),
+    // and a heading's optional closing sequence ("# Not changing this #").
+    const parts = [stripBlockMarker(p.text).replace(/\\$/, "")];
     // A heading is a single-line block: nothing continues it. A block start (heading, list item,
     // rule, quote, fence) on the next line opens a new block, so it is never a continuation.
     const joinable = (k: number) =>
@@ -64,6 +66,13 @@ export function isDisputeReply(body: string): boolean {
     for (let k = i + 1; k < prose.length && joinable(k); k++) {
       parts.push(prose[k].text.trim().replace(/\\$/, ""));
     }
+    // A complete refusal on its own line followed by a NEW sentence ("Not changing this\nThe caller
+    // already validates.") stays a refusal: the explanation never erases it (issue #1749). A line
+    // ending on a reason connector ("… because\nI fixed X") is a wrapped clause, judged joined below.
+    if (parts.length > 1 && /^[A-Z]/.test(parts[1])) {
+      const own = DISPUTE_LINE_PATTERN.exec(parts[0]);
+      if (own !== null && !/(?:because|since|as|given (?:that|the))$/i.test(own[0])) return true;
+    }
     const l = parts.join(" ");
     const m = DISPUTE_LINE_PATTERN.exec(l);
     if (m === null) return false;
@@ -72,6 +81,14 @@ export function isDisputeReply(body: string): boolean {
     // report must OPEN the reason: one buried in a hypothetical ("because if I fixed it, …") is a refusal.
     return !(/(?:because|since|as|given (?:that|the))$/i.test(m[0]) && COMPLETED_FIX_PATTERN.test(l.slice(m[0].length).trimStart()));
   });
+}
+
+/** The line's prose with any list-item marker, heading opener and closing ATX sequence removed. */
+function stripBlockMarker(text: string): string {
+  const heading = /^ {0,3}#{1,6}(?:\s+|$)/.test(text);
+  let out = text.replace(/^ {0,3}#{1,6}(?:\s+|$)/, "").replace(/^\s*(?:[-+*]|\d{1,9}[.)])\s+/, "");
+  if (heading) out = out.replace(/(?:^|\s+)#+\s*$/, "");
+  return out.trim();
 }
 
 /** A Markdown hard break (two+ trailing spaces, or a trailing backslash) ends the rendered line, so
