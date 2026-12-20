@@ -239,6 +239,30 @@ test("relativeDbUrl: a DB under the app root becomes root-relative; one outside 
   assert(threw, "an absolute DB path outside the root must throw, pointing at testTmpDir");
 });
 
+test("relativeDbUrl: a RELATIVE url escaping the root fails loudly too, and bootPreMigrated seeds nothing for it", async () => {
+  const root = "/srv/app";
+  for (const url of ["file:../outside/app.db", "file:./x/../../outside/app.db", "file:a/../../b.db"]) {
+    let threw = false;
+    try {
+      relativeDbUrl(url, root);
+    } catch (err) {
+      threw = String(err).includes("testTmpDir");
+    }
+    assert(threw, `${url} escapes the root and must throw`);
+  }
+  assertEquals(relativeDbUrl("file:sub/../app.db", root), "file:./app.db");
+  const name = `nwf-escape-${process.pid}-${Date.now()}`;
+  const outside = join(APP_ROOT, "..", name);
+  let rejected = false;
+  try {
+    await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:../${name}/app.db` } });
+  } catch {
+    rejected = true;
+  }
+  assert(rejected, "bootPreMigrated must reject a url escaping the root");
+  assertEquals(existsSync(outside), false, "a rejected url must not create anything outside the root");
+});
+
 test("testTmpDir creates scratch dirs inside the project root", () => {
   const d = testTmpDir("nwf-boot-tmp-");
   dirs.push(d);

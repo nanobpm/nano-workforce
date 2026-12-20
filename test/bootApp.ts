@@ -135,8 +135,10 @@ export function testTmpDir(prefix: string): string {
  *  outside `root` fails loudly with a pointer to `testTmpDir`. */
 export function relativeDbUrl(url: string | undefined, root: string): string | undefined {
   const path = fileDbPath(url);
-  if (!url || !path || !isAbsolute(path)) return url;
-  const rel = relative(resolve(root), path);
+  if (!url || !path) return url;
+  // A relative path is resolved against the app root (where the runtime opens it), so a
+  // `file:../x.db` escape is caught exactly like an absolute path outside the root.
+  const rel = relative(resolve(root), resolve(root, path));
   if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) {
     throw new Error(
       `test DB "${path}" lies outside the app root "${root}"; urban confines datasource urls to the project root — create it with testTmpDir() from #test-boot`,
@@ -147,9 +149,12 @@ export function relativeDbUrl(url: string | undefined, root: string): string | u
 }
 
 /** Seed `env.NANO_APP_DB_URL`'s file with the migrated template when it does not exist yet. */
-export function seedMigratedDb(env: Record<string, string | undefined> | undefined): void {
-  const path = fileDbPath(env?.NANO_APP_DB_URL);
-  if (!path || existsSync(path)) return;
+export function seedMigratedDb(env: Record<string, string | undefined> | undefined, root = process.cwd()): void {
+  const raw = fileDbPath(env?.NANO_APP_DB_URL);
+  if (!raw) return;
+  // Resolve a relative url against the app root — where the runtime opens it — not the cwd.
+  const path = resolve(root, raw);
+  if (existsSync(path)) return;
   mkdirSync(dirname(path), { recursive: true });
   try {
     copyFileSync(migratedTemplate(), path);
@@ -165,7 +170,7 @@ export async function bootPreMigrated(root: string, opts: BootOptions = {}): Pro
   // Validate confinement BEFORE seeding, so a rejected url never writes outside the root.
   const dbUrl = opts.env?.NANO_APP_DB_URL;
   const confined = dbUrl ? (relativeDbUrl(dbUrl, root) ?? dbUrl) : undefined;
-  seedMigratedDb(opts.env);
+  seedMigratedDb(opts.env, root);
   if (confined) opts = { ...opts, env: { ...opts.env, NANO_APP_DB_URL: confined } };
   installBootDrainDeferral();
   const mine = new Set<object>();
