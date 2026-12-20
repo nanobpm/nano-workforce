@@ -524,3 +524,21 @@ test("pollLineage: a feature whose instance was terminated by an operator cancel
   assertEquals(f2?.stage, "abandoned");
   assertEquals(f2?.active, 0);
 });
+
+test("delivery: an abandoned run whose member PR is still converging stays active (#1632)", () => {
+  const t = deriveLineage(
+    { kind: "delivery", key: "dg-x", title: "W", status: "abandoned", phase: "Running", processKey: "d1" },
+    [pr({ prKey: "o/r#1", status: "converging" })],
+  );
+  assertEquals(t.stage, "converging");
+  assertEquals(t.active, true);
+});
+
+test("delivery: a terminal run with no live PR labels by status, not its stale phase (#1632)", () => {
+  for (const [status, stage, label] of [["cancelled", "cancelled", "Cancelled"], ["abandoned", "abandoned", "Abandoned"], ["failed", "abandoned", "Failed"]]) {
+    const t = deriveLineage({ kind: "delivery", key: "dg-x", title: "W", status, phase: "Running", processKey: "d1" }, []);
+    assertEquals(t.stage, stage);
+    assertEquals(t.stageLabel, label);
+    assertEquals(t.active, false);
+  }
+});

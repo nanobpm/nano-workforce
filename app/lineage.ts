@@ -294,7 +294,10 @@ export function deriveLineage(origin: LineageOrigin, prsIn: readonly LineagePr[]
     // machine `stage` is derived from the run status (tempered to `converging` while a member PR is
     // still in flight); the human `stageLabel` prefers the run's stamped phase, else a status label.
     stage = deliveryOriginStage(origin.status, prs);
-    stageLabel = origin.phase ?? deliveryStageLabel(stage, origin.status);
+    // A terminal (cancelled/abandoned/failed) run's stamped phase is stale — the status label wins.
+    stageLabel = stage === "cancelled" || stage === "abandoned"
+      ? deliveryStageLabel(stage, origin.status)
+      : (origin.phase ?? deliveryStageLabel(stage, origin.status));
     // Active-frontier instance: an in-flight member PR's process, else the run's own.
     const activePr = prs.find((p) => !TERMINAL_STATUSES.includes(p.status));
     processKey = activePr?.processKey ?? origin.processKey ?? rep?.processKey ?? null;
@@ -366,7 +369,7 @@ function deliveryOriginStage(status: string, prs: readonly LineagePr[]): Lineage
       return "resolved";
     case "failed":
     case "abandoned":
-      return "abandoned";
+      return prs.some((p) => !TERMINAL_STATUSES.includes(p.status)) ? "converging" : "abandoned";
     case "cancelled":
       return prs.some((p) => !TERMINAL_STATUSES.includes(p.status)) ? "converging" : "cancelled";
     default:
