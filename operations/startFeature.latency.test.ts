@@ -175,15 +175,19 @@ test("an invalid base branch returns 400 without waiting for a slow issue read",
       }
       return ok(url, init);
     }) as typeof fetch;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const { app, started } = makeApp();
       const outcome = await Promise.race([
         startFeature(input({ issue: `${REPO}#1723`, baseBranch: "no-such-branch" }), app),
-        new Promise((r) => setTimeout(() => r("timed-out"), 2000)),
+        new Promise((r) => {
+          timer = setTimeout(() => r("timed-out"), 2000);
+        }),
       ]);
       assertEquals((outcome as any)?.status, 400);
       assertEquals(started.length, 0);
     } finally {
+      clearTimeout(timer);
       release();
     }
   });
