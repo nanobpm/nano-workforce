@@ -35,7 +35,8 @@ function run(db: SqliteDb, key: string, status: string, opts: { created?: string
 function exposure(db: SqliteDb, key: string, cohort: string, opts: { seeded?: boolean; activated?: boolean; version?: string; node?: string; element?: string | null } = {}): void {
   const node = opts.node ?? "implement";
   const element = opts.element === undefined ? "n0" : opts.element;
-  recordGuidanceAssignment(db, key, true, NOW);
+  // The run's single dispatch had guidance enabled (overrides the fixture's default disabled row).
+  db.run("UPDATE compute_guidance_assignments SET guidance_enabled = 1 WHERE run_key = ?", [key]);
   db.run(
     `INSERT INTO compute_guidance_exposures (run_key, process_instance_key, node_id, element_id, repo, cohort, guidance_version, seeded, reason, recorded_at)
      VALUES (?, ?, ?, ?, 'o/r', ?, ?, ?, NULL, '2026-12-19T10:00:00.000Z')`,
@@ -71,6 +72,8 @@ test("assignArm groups by assignment and excludes other experiments and mixed ro
   assertEquals(assignArm([], false), "baseline");
   assertEquals(assignArm([], true), "unassigned");
   assertEquals(assignArm([], null), "unassigned");
+  assertEquals(assignArm([], "mixed"), "mixed-assignment");
+  assertEquals(assignArm([{ cohort: "treatment", guidance_version: ACTIVATION_GUIDANCE_VERSION }], "mixed"), "mixed-assignment");
   assertEquals(assignArm([{ cohort: "control", guidance_version: ACTIVATION_GUIDANCE_VERSION }], true), "control");
   assertEquals(assignArm([{ cohort: "treatment", guidance_version: ACTIVATION_GUIDANCE_VERSION }], true), "advisory");
   assertEquals(assignArm([{ cohort: "treatment", guidance_version: "compiler.v1" }], true), "other-experiment");
@@ -263,7 +266,7 @@ test("a guidance-enabled run whose exposure write failed, or with no assignment 
   run(db, "b1", "done");
   // Dispatched with guidance enabled, but the launch or exposure write failed: no exposure rows.
   run(db, "lost", "done");
-  recordGuidanceAssignment(db, "lost", true, NOW);
+  db.run("UPDATE compute_guidance_assignments SET guidance_enabled = 1 WHERE run_key = 'lost'");
   // No assignment row at all (pre-dating the evidence table, or its write failed).
   run(db, "legacy", "done");
   db.run("DELETE FROM compute_guidance_assignments WHERE run_key = 'legacy'");
@@ -330,4 +333,23 @@ test("reads command history only for the selected runs, and not at all with no r
   computeEvaluationReport(db, { since: "24h", nowMs: Date.now() });
   const usageReads = queries.filter((q) => /FROM compute_command_usage/.test(q) && /GROUP BY/.test(q) && !/HAVING/.test(q));
   assertEquals(usageReads.length, 0);
+});
+
+test("a same-key relaunch that flips the guidance flag marks the run mixed, never baseline", () => {
+  const db = computeDb();
+  run(db, "flip", "done");
+  recordGuidanceAssignment(db, "flip", true, NOW);
+  recordGuidanceAssignment(db, "flip", false, NOW);
+  const row = db.all<{ guidance_enabled: number }>("SELECT guidance_enabled FROM compute_guidance_assignments WHERE run_key = 'flip'")[0];
+  assertEquals(row.guidance_enabled, 2);
+  const report = computeEvaluationReport(db, { since: "30d", nowMs: NOW });
+  assertEquals(report.population.excluded.mixedAssignment, 1);
+});
+
+test("a repeated identical dispatch flag stays a single arm", () => {
+  const db = computeDb();
+  run(db, "same", "done");
+  recordGuidanceAssignment(db, "same", false, NOW);
+  const row = db.all<{ guidance_enabled: number }>("SELECT guidance_enabled FROM compute_guidance_assignments WHERE run_key = 'same'")[0];
+  assertEquals(row.guidance_enabled, 0);
 });

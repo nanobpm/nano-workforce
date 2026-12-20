@@ -154,6 +154,9 @@ export function loadSelectedGroups(db: SqliteDb, keys: readonly string[]): Usage
   return out;
 }
 
+/** Run-level assignment evidence: the dispatch flag, or `mixed` when relaunches disagreed. */
+export type GuidanceAssignment = boolean | "mixed";
+
 /** Assign a run from its exposure rows and its run-level assignment evidence
  *  (`compute_guidance_assignments.guidance_enabled`, `null` when no row exists). A run with no exposure
  *  rows is `baseline` ONLY when its dispatch durably recorded guidance as disabled; with guidance enabled
@@ -161,8 +164,9 @@ export function loadSelectedGroups(db: SqliteDb, keys: readonly string[]): Usage
  *  exposure rows never prove a run was guidance-disabled. */
 export function assignArm(
   rows: readonly Pick<ExposureRow, "cohort" | "guidance_version">[],
-  guidanceEnabled: boolean | null,
+  guidanceEnabled: GuidanceAssignment | null,
 ): EvaluationArm | "other-experiment" | "mixed-assignment" | "unassigned" {
+  if (guidanceEnabled === "mixed") return "mixed-assignment";
   if (!rows.length) return guidanceEnabled === false ? "baseline" : "unassigned";
   if (rows.some((r) => !r.guidance_version.startsWith(`${ACTIVATION_PREFIX}.`))) return "other-experiment";
   const cohorts = new Set(rows.map((r) => r.cohort));
@@ -181,16 +185,23 @@ export function computeEvaluationReport(db: SqliteDb, opts: { since: ComputeRang
   const index = new AttributionIndex(db);
 
   const runs = db.all<RunRow>("SELECT run_key, created_at, status, engine_mismatch FROM delivery_graph_runs WHERE created_at >= ? AND created_at <= ?", [fromIso, toIso]);
-  const assignments = new Map<string, boolean>();
-  for (const a of db.all<{ run_key: string; guidance_enabled: number }>("SELECT run_key, guidance_enabled FROM compute_guidance_assignments"))
-    assignments.set(a.run_key, a.guidance_enabled !== 0);
+  // Assignment and exposure evidence is read only for runs launched inside the window (never the
+  // whole retained history), so unrelated historical runs add no report latency.
+  const windowRuns = "SELECT run_key FROM delivery_graph_runs WHERE created_at >= ? AND created_at <= ?";
+  const assignments = new Map<string, GuidanceAssignment>();
+  for (const a of db.all<{ run_key: string; guidance_enabled: number }>(
+    `SELECT run_key, guidance_enabled FROM compute_guidance_assignments WHERE run_key IN (${windowRuns})`,
+    [fromIso, toIso],
+  ))
+    assignments.set(a.run_key, a.guidance_enabled === 0 ? false : a.guidance_enabled === 1 ? true : "mixed");
   const exposures = new Map<string, ExposureRow[]>();
   for (const e of db.all<ExposureRow>(
     `SELECT e.run_key, e.repo, e.cohort, e.guidance_version, e.seeded,
        CASE WHEN e.element_id IS NULL THEN NULL ELSE EXISTS (SELECT 1 FROM agent_job_activations a
          WHERE a.process_instance_key = e.process_instance_key AND a.activated_at IS NOT NULL
            AND substr(a.job_type, -length('@' || e.element_id || '_task')) = '@' || e.element_id || '_task') END AS activated
-     FROM compute_guidance_exposures e`,
+     FROM compute_guidance_exposures e WHERE e.run_key IN (${windowRuns})`,
+    [fromIso, toIso],
   )) {
     const list = exposures.get(e.run_key) ?? [];
     list.push(e);

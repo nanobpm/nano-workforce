@@ -149,11 +149,12 @@ export function recordGuidanceExposures(db: SqliteDb, runKey: string, processIns
 /** Record a run's guidance ASSIGNMENT evidence (PR #1685 review), written before launch and
  * independently of launch success and exposure recording. `guidanceEnabled = false` is the only
  * evidence that lets a run with no exposure rows count as baseline in the evaluation report. A
- * relaunch overwrites it with the latest dispatch's flag. */
+ * same-key relaunch whose flag DIFFERS from the recorded one marks the run mixed (`guidance_enabled = 2`)
+ * permanently, so attempts spanning enabled and disabled dispatches are never classified as one arm. */
 export function recordGuidanceAssignment(db: SqliteDb, runKey: string, guidanceEnabled: boolean, nowMs: number): void {
   db.run(
     `INSERT INTO compute_guidance_assignments (run_key, guidance_enabled, recorded_at) VALUES (?, ?, ?)
-     ON CONFLICT (run_key) DO UPDATE SET guidance_enabled = excluded.guidance_enabled, recorded_at = excluded.recorded_at`,
+     ON CONFLICT (run_key) DO UPDATE SET guidance_enabled = CASE WHEN compute_guidance_assignments.guidance_enabled = excluded.guidance_enabled THEN excluded.guidance_enabled ELSE 2 END, recorded_at = excluded.recorded_at`,
     [runKey, guidanceEnabled ? 1 : 0, new Date(nowMs).toISOString()],
   );
 }
