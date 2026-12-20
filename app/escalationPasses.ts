@@ -10,7 +10,7 @@ import { AGENT_SLA_TIMEOUT } from "./agentSla.ts";
 import { publicBaseUrl } from "./blackboard.ts";
 import { activeConformanceReviews, CONFORMANCE_ESCALATION_ELEMENT, conformanceEscalationQuestion } from "./conformance.ts";
 import { readEnvOr } from "./contracts.ts";
-import { deliveredIssueEscalationRef, gateTargetLive, gateTargetsFromProbeTargetVar, gateTargetsFromProbeVar, ISSUE_OPEN_AFTER_DELIVERY_ELEMENT, issueOpenAfterDeliveryQuestion, issueSettleSubjects, readinessTargetNote, settleEscalationQuestion, withReadinessTargetNotes } from "./deliveredIssue.ts";
+import { deliveredIssueEscalationRef, type GateTarget, gateTargetLive, gateTargetOwner, gateTargetsFromProbeTargetVar, gateTargetsFromProbeVar, ISSUE_OPEN_AFTER_DELIVERY_ELEMENT, issueOpenAfterDeliveryQuestion, issueSettleSubjects, readinessTargetNote, settleEscalationQuestion, withReadinessTargetNotes } from "./deliveredIssue.ts";
 import { fetchFullVariableValue } from "./deliveryGraphProgress.ts";
 import { deliveryGraphRuns, parseHumanLabels } from "./deliveryGraphRun.ts";
 import { DELIVERY_WAIT_ESCALATION_TWIN_SUFFIX, decodeLivePrompt, deliveryHumanContextQuestion, deliveryHumanContextUrl, isDeliveryHumanElement, needsLiveDeliveryPrompt } from "./deliveryHuman.ts";
@@ -24,7 +24,6 @@ import { FOLLOWUP_REVIEW_ELEMENT, followUpReviewSubjects, openFollowUpReviewKeys
 import { FRICTION_PROCESS_ID, FRICTION_SUMMARY_ELEMENT, frictionAppBaseUrl, frictionIntervalMs, frictionRepo, frictionSummaryMayBeOpen, frictionSweepSummary, frictionSweeps } from "./friction.ts";
 import { assessmentAcceptor, assessmentHeadFromQuestion, ESCALATION_CONTEXT_UNAVAILABLE_QUESTION, STEWARD_ACCEPTOR } from "./humanAssessment.ts";
 import { escalatedForInstance, ISSUE_LABELLING_REVIEW_ELEMENT, issueLabellingDecisions, labellingReviewQuestion } from "./issueLabelling.ts";
-import { isLiveDeliveryOwner } from "./issueOwnership.ts";
 import { type IssueComment, listIssueComments } from "./issuePrLink.ts";
 import { planReviews, plans } from "./plan.ts";
 import { parsePr } from "./prParse.ts";
@@ -690,27 +689,28 @@ async function reconcileEscalationInboxPass(
   for (const t of await userTasks(data).find({ element_id: ISSUE_OPEN_AFTER_DELIVERY_ELEMENT })) openDeliveredIssueTasks.set(t.subject_key.toLowerCase(), t.user_task_key);
   const ownerReaders = caseInsensitiveOwnerReaders(data, deliveryOwnerReaders(data));
   const targetNoteCache = new Map<string, string | null>();
-  const withGateTargetNotes = async (base: string, handles: readonly string[]): Promise<string> => {
+  const withGateTargetNotes = async (base: string, targets: readonly GateTarget[]): Promise<string> => {
     const notes: (string | null)[] = [];
-    for (const handle of handles) {
-      const id = handle.toLowerCase();
+    for (const target of targets) {
+      const { handle } = target;
+      const id = `${target.confirmedIssue ? "issue" : "ref"}:${handle.toLowerCase()}`;
       if (!targetNoteCache.has(id)) {
-        const escKey = openDeliveredIssueTasks.get(id);
+        const escKey = openDeliveredIssueTasks.get(handle.toLowerCase());
         // A merged run whose post-merge settle instance is still deciding (it may close the issue) is live;
         // an unknown or failed ownership lookup also reads as live (never a guessed "unsatisfiable").
-        const liveRun = await gateTargetLive(handle, settleKeysByFeature.keys(), (h) => isLiveDeliveryOwner(h, ownerReaders), (err) =>
+        const liveRun = await gateTargetLive(handle, settleKeysByFeature.keys(), () => gateTargetOwner(target, ownerReaders), (err) =>
           console.error(`[poller] gate target ${handle}: ${err}`),
         );
         targetNoteCache.set(id, readinessTargetNote({ handle, liveRun, openEscalation: escKey ? deliveredIssueEscalationRef(escKey, publicBaseUrl()) : null }));
       }
-      notes.push(targetNoteCache.get(handle.toLowerCase()) ?? null);
+      notes.push(targetNoteCache.get(id) ?? null);
     }
     return withReadinessTargetNotes(base, notes);
   };
   // The parked task's OWN scoped variable (its effective-variable chain: the MI child's `probe`, or a
   // standalone gate's root `probe`) — never the run's whole probe list, which would also name siblings
   // that are already satisfied.
-  const taskScopedTargets = async (userTaskKey: string, name: string, parse: (row: { value: string; isTruncated?: boolean } | undefined) => string[]): Promise<string[]> => {
+  const taskScopedTargets = async (userTaskKey: string, name: string, parse: (row: { value: string; isTruncated?: boolean } | undefined) => GateTarget[]): Promise<GateTarget[]> => {
     try {
       // Optional enrichment: bound it well below the whole enrichment deadline so a stalled read drops
       // only the target notes, never the gate's already-derived question and subject.

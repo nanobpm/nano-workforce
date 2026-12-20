@@ -18,6 +18,7 @@ import type { DataLayer } from "@nanobpm/urban";
 import type { Rest } from "./deliveryPrecheck.ts";
 import { restMergeView } from "./github.ts";
 import { trackingTargetFor } from "./instanceTracking.ts";
+import { type DeliveryOwnerReaders, isLiveDeliveryOwner } from "./issueOwnership.ts";
 import { parseIssue } from "./issueParse.ts";
 import { isConfirmedMerged } from "./mergedTruth.ts";
 import { parsePr } from "./prParse.ts";
@@ -193,6 +194,28 @@ export function safeIssueHandle(handle: string | null): string | null {
   return handle !== null && SAFE_ISSUE_HANDLE.test(handle) ? handle : null;
 }
 
+/** A gate's target handle plus whether it is CONFIRMED to be an issue. An `owner/repo#N` shorthand or a
+ *  desugared `blockedOn` issue-state command names an issue OR a PR (the command reads `/issues/<n>`,
+ *  which serves both), so such a target is ambiguous: only a native `issue`/`epic` probe or an explicit
+ *  `/issues/<n>` URL confirms an issue (#1527 review). */
+export interface GateTarget {
+  readonly handle: string;
+  readonly confirmedIssue: boolean;
+}
+
+/** Is the target's `owner/repo#N` handle written as an explicit GitHub issue URL? */
+function isIssueUrl(target: unknown): boolean {
+  return /^https:\/\/github\.com\/[^/]+\/[^/]+\/issues\/\d+\/?$/i.test(str(target).trim());
+}
+
+/** The typed {@link GateTarget} a readiness probe waits on, or null for any other probe. */
+export function gateTargetOf(probe: unknown): GateTarget | null {
+  const handle = gateTargetHandle(probe);
+  if (handle === null) return null;
+  const p = rec(probe);
+  return { handle, confirmedIssue: p?.kind === "issue" || p?.kind === "epic" };
+}
+
 /** The `owner/repo#N` issue handle a readiness probe waits on to close, or null for any other probe:
  *  the native `{ kind: "issue" }` probe, or the legacy issue-state `command` probe. */
 export function gateTargetHandle(probe: unknown): string | null {
@@ -257,6 +280,18 @@ export async function gateTargetLive(
     onError(err);
     return true;
   }
+}
+
+/** The ownership probe for {@link gateTargetLive}: an ambiguous target (it may be a PR) is only judged
+ *  by its issue-ownership when the app tracks it as an issue (a plan or run row). A target tracked as a
+ *  PR, or not tracked at all, answers UNKNOWN (`null`), so a PR the gate can still see merge is never
+ *  called unsatisfiable with issue-only advice (#1527 review). */
+export async function gateTargetOwner(target: GateTarget, readers: DeliveryOwnerReaders): Promise<boolean | null> {
+  if (!target.confirmedIssue) {
+    if (await readers.pr(target.handle)) return null;
+    if (!(await readers.plan(target.handle)) && !(await readers.run(target.handle))) return null;
+  }
+  return isLiveDeliveryOwner(target.handle, readers);
 }
 
 /** Compose the readiness question with the per-target notes (the base text is kept first). */
@@ -383,7 +418,7 @@ export async function pollDeliveredIssueSettle(deps: DeliveredIssuePassDeps): Pr
 /** Issue handles a parked readiness escalation waits on, from its OWN scoped `probe` variable (the raw JSON
  *  value the task's effective-variable search returns — the MI child's `probe`, or a standalone gate's).
  *  Unreadable/truncated → []. A list value is tolerated (each element is a probe). */
-export function gateTargetsFromProbeVar(row: { value: string; isTruncated?: boolean } | undefined): string[] {
+export function gateTargetsFromProbeVar(row: { value: string; isTruncated?: boolean } | undefined): GateTarget[] {
   if (!row || row.isTruncated) return [];
   let v: unknown;
   try {
@@ -392,11 +427,17 @@ export function gateTargetsFromProbeVar(row: { value: string; isTruncated?: bool
     return [];
   }
   const probes = Array.isArray(v) ? v : [v];
-  return [...new Set(probes.map(gateTargetHandle).filter((h): h is string => h !== null))];
+  const out = new Map<string, GateTarget>();
+  for (const t of probes.map(gateTargetOf)) {
+    if (t === null) continue;
+    const prev = out.get(t.handle);
+    out.set(t.handle, { handle: t.handle, confirmedIssue: t.confirmedIssue || prev?.confirmedIssue === true });
+  }
+  return [...out.values()];
 }
 
 /** Issue handle of a delivery-graph wait escalation's structured `probeTarget` variable (raw JSON value). */
-export function gateTargetsFromProbeTargetVar(row: { value: string; isTruncated?: boolean } | undefined): string[] {
+export function gateTargetsFromProbeTargetVar(row: { value: string; isTruncated?: boolean } | undefined): GateTarget[] {
   if (!row || row.isTruncated) return [];
   let v: unknown;
   try {
@@ -405,7 +446,7 @@ export function gateTargetsFromProbeTargetVar(row: { value: string; isTruncated?
     return [];
   }
   const h = issueHandleOfTarget(v);
-  return h ? [h] : [];
+  return h ? [{ handle: h, confirmedIssue: isIssueUrl(v) }] : [];
 }
 
 // ── `feature_issue_settles` store (db/migrations/254) ────────────────────────────────────────────

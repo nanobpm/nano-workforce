@@ -28,6 +28,7 @@ import {
   type MergedRunRow,
   pollDeliveredIssueSettle,
   gateTargetLive,
+  gateTargetOwner,
   gateTargetSettlePending,
   readinessTargetNote,
   SETTLE_SCOPE_REPOS_VAR,
@@ -187,7 +188,7 @@ test("gate wording: links the target run's open issue-open-after-delivery escala
 });
 
 test("gate wording: a readiness-gate escalation links the target's open issue-open-after-delivery task URL", () => {
-  const [handle] = gateTargetsFromProbeVar({ value: JSON.stringify({ kind: "issue", target: "o/r#7" }) });
+  const [handle] = gateTargetsFromProbeVar({ value: JSON.stringify({ kind: "issue", target: "o/r#7" }) }).map((t) => t.handle);
   const ref = deliveredIssueEscalationRef("555", "https://example.com/");
   assert.equal(ref.url, "https://example.com/app/pages/tasks");
   const q = withReadinessTargetNotes("Readiness gate timed out.", [readinessTargetNote({ handle: handle ?? "", liveRun: true, openEscalation: ref })]);
@@ -195,16 +196,16 @@ test("gate wording: a readiness-gate escalation links the target's open issue-op
 });
 
 test("gate wording: a delivery-graph wait escalation links the target's open issue-open-after-delivery task URL", () => {
-  const [handle] = gateTargetsFromProbeTargetVar({ value: JSON.stringify("https://github.com/o/r/issues/7") });
+  const [handle] = gateTargetsFromProbeTargetVar({ value: JSON.stringify("https://github.com/o/r/issues/7") }).map((t) => t.handle);
   const ref = deliveredIssueEscalationRef("777", "https://example.com");
   const q = withReadinessTargetNotes("Delivery wait timed out.", [readinessTargetNote({ handle: handle ?? "", liveRun: false, openEscalation: ref })]);
   assert.ok(q.includes("Target o/r#7 is still open") && q.includes("task 777 (https://example.com/app/pages/tasks)"), q);
 });
 
 test("gate targets: the task's OWN scoped probe — legacy issue-state command and native issue probes", () => {
-  assert.deepEqual(gateTargetsFromProbeVar({ value: JSON.stringify({ kind: "command", target: issueStateCommand("o/r", 7) }) }), ["o/r#7"]);
-  assert.deepEqual(gateTargetsFromProbeVar({ value: JSON.stringify({ kind: "issue", target: "o/r#7" }) }), ["o/r#7"]);
-  assert.deepEqual(gateTargetsFromProbeVar({ value: JSON.stringify({ kind: "issue", target: "https://github.com/o/r/issues/7" }) }), ["o/r#7"]);
+  assert.deepEqual(gateTargetsFromProbeVar({ value: JSON.stringify({ kind: "command", target: issueStateCommand("o/r", 7) }) }), [{ handle: "o/r#7", confirmedIssue: false }]);
+  assert.deepEqual(gateTargetsFromProbeVar({ value: JSON.stringify({ kind: "issue", target: "o/r#7" }) }), [{ handle: "o/r#7", confirmedIssue: true }]);
+  assert.deepEqual(gateTargetsFromProbeVar({ value: JSON.stringify({ kind: "issue", target: "https://github.com/o/r/issues/7" }) }), [{ handle: "o/r#7", confirmedIssue: true }]);
   assert.deepEqual(gateTargetsFromProbeVar({ value: JSON.stringify({ kind: "http", target: "https://example.com" }) }), []);
   assert.deepEqual(gateTargetsFromProbeVar({ value: "nope" }), []);
   assert.deepEqual(gateTargetsFromProbeVar({ value: "{}", isTruncated: true }), []);
@@ -216,9 +217,9 @@ test("gate targets: the task's OWN scoped probe — legacy issue-state command a
 });
 
 test("gate targets: a delivery-graph wait's structured probeTarget, not its prompt prose", () => {
-  assert.deepEqual(gateTargetsFromProbeTargetVar({ value: JSON.stringify("o/r#7") }), ["o/r#7"]);
-  assert.deepEqual(gateTargetsFromProbeTargetVar({ value: JSON.stringify("https://github.com/o/r/issues/7") }), ["o/r#7"]);
-  assert.deepEqual(gateTargetsFromProbeTargetVar({ value: JSON.stringify(issueStateCommand("o/r", 7)) }), ["o/r#7"]);
+  assert.deepEqual(gateTargetsFromProbeTargetVar({ value: JSON.stringify("o/r#7") }), [{ handle: "o/r#7", confirmedIssue: false }]);
+  assert.deepEqual(gateTargetsFromProbeTargetVar({ value: JSON.stringify("https://github.com/o/r/issues/7") }), [{ handle: "o/r#7", confirmedIssue: true }]);
+  assert.deepEqual(gateTargetsFromProbeTargetVar({ value: JSON.stringify(issueStateCommand("o/r", 7)) }), [{ handle: "o/r#7", confirmedIssue: false }]);
   assert.deepEqual(gateTargetsFromProbeTargetVar({ value: JSON.stringify("https://example.com/x") }), []);
   assert.deepEqual(gateTargetsFromProbeTargetVar({ value: "null" }), []);
 });
@@ -496,4 +497,32 @@ test("gateTargetLive: a failed or unknown ownership lookup reads as live, never 
   assert.equal(await gateTargetLive("o/r#7", [], async () => true), true);
   assert.equal(await gateTargetLive("o/r#7", [], async () => false), false);
   assert.equal(await gateTargetLive("O/R#7", ["o/r#7"], async () => { throw new Error("unreached"); }), true);
+});
+
+test("gateTargetOwner: an ambiguous (maybe-PR) target is never judged by issue ownership unless tracked as an issue", async () => {
+  const readers = (rows: { pr?: boolean; run?: { derived_status: string; process_key?: string | null } }) => ({
+    plan: async () => null,
+    run: async () => rows.run ?? null,
+    pr: async () => (rows.pr ? { derived_status: "converging", process_key: "1" } : null),
+    planActive: ["running"],
+    runActive: ["running"],
+    prActive: ["converging"],
+  });
+  const ambiguous = { handle: "o/r#7", confirmedIssue: false };
+  // A command probe / shorthand naming a tracked PR: unknown, so no "unsatisfiable" issue advice.
+  assert.equal(await gateTargetOwner(ambiguous, readers({ pr: true })), null);
+  // Not tracked at all (e.g. an external PR): unknown.
+  assert.equal(await gateTargetOwner(ambiguous, readers({})), null);
+  // Tracked as an issue run that ended: confirmed not live.
+  assert.equal(await gateTargetOwner(ambiguous, readers({ run: { derived_status: "abandoned", process_key: "1" } })), false);
+  // A native issue probe is an issue: no run means no live owner.
+  assert.equal(await gateTargetOwner({ handle: "o/r#7", confirmedIssue: true }, readers({})), false);
+  // End to end: an ambiguous PR target yields no unsatisfiable note.
+  const live = await gateTargetLive("o/r#7", [], () => gateTargetOwner(ambiguous, readers({ pr: true })));
+  assert.equal(readinessTargetNote({ handle: "o/r#7", liveRun: live }), null);
+});
+
+test("gate targets: a repeated handle keeps its strongest (confirmed-issue) classification", () => {
+  const v = JSON.stringify([{ kind: "command", target: issueStateCommand("o/r", 7) }, { kind: "issue", target: "o/r#7" }]);
+  assert.deepEqual(gateTargetsFromProbeVar({ value: v }), [{ handle: "o/r#7", confirmedIssue: true }]);
 });
