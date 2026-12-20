@@ -8,6 +8,7 @@ import { assert, assertEquals, assertRejects } from "#test-assert";
 import type { AgentHistoryRecord, DataLayer, EngineClient } from "@nanobpm/urban";
 import { bootPreMigrated } from "#test-boot";
 import {
+  buildDigest,
   acquireLease,
   addOutage,
   captureFrictionFromJob,
@@ -1100,6 +1101,40 @@ test("issue #1623 review: inactive `collected` sweeps (released pre-upgrade or l
     const after = new Map(data.source().db.all<{ sweep_key: string; status: string }>("SELECT sweep_key, status FROM friction_sweeps").map((r) => [r.sweep_key, r.status]));
     assertEquals(after.get("S2"), "resumed");
     assertEquals(after.get("LIVE"), "collected");
+  });
+});
+
+test("issue #1623 review: stranded sweeps are adopted only while the digest stays untruncated; the rest stay stranded", async () => {
+  await withData(async (data) => {
+    const empty = {
+      searchAgentInstancesPage: async () => ({ items: [], page: {} }),
+      searchAgentInstanceHistoryPage: async () => ({ items: [], page: {} }),
+      searchJobs: async () => [],
+      searchIncidents: async () => [],
+    } as never;
+    const insertUnanalysed = (key: string, start: string, end: string) =>
+      data
+        .open()
+        .exec("INSERT INTO friction_sweeps (sweep_key, window_start, window_end, status, runs_swept, signal_count, digest, created_at, updated_at) VALUES (?, ?, ?, 'unanalysed', 1, 1, 'd', ?, ?)", [key, start, end, end, end]);
+    await insertUnanalysed("A", "2026-01-01T00:00:00.000Z", "2026-01-01T06:00:00.000Z");
+    await insertSignal(data, "a", "fp-a", "2026-01-01T03:00:00.000Z", "A");
+    await insertUnanalysed("B", "2026-01-01T06:00:00.000Z", "2026-01-01T12:00:00.000Z");
+    await insertSignal(data, "b", "fp-b", "2026-01-01T09:00:00.000Z", "B");
+    // A budget that fits A's group alone (one excerpt) but not A + B: adopting B would omit a group.
+    const now = new Date("2026-01-01T12:00:00.000Z");
+    const aOnly = buildDigest(
+      { start: "2026-01-01T00:00:00.000Z", end: now.toISOString() },
+      [{ id: "a", kind: "tool_error", runKey: "pi:a", runUrl: "https://example.com/run/a", fingerprint: "fp-a", excerpt: "x", occurredAt: "2026-01-01T03:00:00.000Z" }],
+      [],
+      1_000_000,
+    );
+    const res = await collectFriction({ data, engine: empty, sweepKey: "S", now, config: { ...CONFIG, digestMaxChars: aOnly.length + 80 }, baseUrl: "http://h" });
+    assert(res.digest.includes("fp-a") && !res.digest.includes("[digest truncated]"), res.digest);
+    assert(!res.digest.includes("fp-b"), res.digest);
+    const rows = new Map(data.source().db.all<{ sweep_key: string; status: string }>("SELECT sweep_key, status FROM friction_sweeps").map((r) => [r.sweep_key, r.status]));
+    assertEquals(rows.get("A"), "resumed");
+    assertEquals(rows.get("B"), "unanalysed", "the overflowing sweep stays stranded for a later sweep");
+    assertEquals(data.source().db.all<{ sweep_key: string }>("SELECT sweep_key FROM friction_signals WHERE id = ?", ["b"])[0]?.sweep_key, "B");
   });
 });
 

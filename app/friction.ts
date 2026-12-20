@@ -1014,6 +1014,16 @@ export function buildDigest(
   return digest;
 }
 
+/** Whether {@link buildDigest} would truncate (omit signal groups/runs) for these inputs. */
+export function digestTruncates(
+  window: { start: string; end: string },
+  signals: readonly FrictionSignal[],
+  runs: readonly RunSummary[],
+  maxChars: number,
+): boolean {
+  return buildDigest(window, signals, runs, maxChars).endsWith("…[digest truncated]");
+}
+
 /** Render the open friction issues as the analyst's dedupe context (`#N [fingerprint] title`). */
 function openFindingLines(issues: readonly FrictionIssue[]): string[] {
   return issues.map((i) => `#${i.number} [${parseFingerprintMarker(i.body) ?? "no-fingerprint"}] ${i.title}`);
@@ -1442,15 +1452,28 @@ async function collectFrictionOnce(deps: CollectDeps): Promise<CollectResult> {
   // Issue #1623: resume analysis of sweeps an analyst SLA released `unanalysed` (no findings): adopt their
   // signals into this sweep (re-keyed at commit) so this sweep's analyst sees them and their
   // post-deploy recurrences stop holding fix verification pending until the next deploy.
-  const stranded = strandedSweeps(data, sweepKey, deps.now.toISOString());
-  const adopted = stranded.length > 0 ? strandedSignals(data, stranded.map((r) => r.sweep_key)) : [];
-  signals.push(...adopted);
   // A run re-read only through the overlap that yielded nothing new was already swept: drop it.
   for (let i = runs.length - 1; i >= 0; i--) if (runs[i]?.overlapOnly && runs[i]?.signals === 0) runs.splice(i, 1);
 
   // Outage signals are stored (below) but never shown to the analyst: its findings' evidence can then
   // only cite the same eligible (non-outage) records the filing recount uses (issue #1382 review).
   const outages = listOutages(data);
+  // Adopt stranded sweeps oldest-first ONLY while the digest (fresh + adopted) still renders every
+  // group untruncated (issue #1623 review): an adopted sweep is marked `resumed`, so a signal group
+  // the analyst never saw would be lost for good. A sweep that would overflow stays stranded for a
+  // later sweep. The first one is always adopted when there are no fresh eligible signals, so an
+  // oversized stranded sweep still makes forward progress instead of starving forever.
+  const stranded: FrictionSweepRow[] = [];
+  for (const candidate of strandedSweeps(data, sweepKey, deps.now.toISOString())) {
+    const more = strandedSignals(data, [candidate.sweep_key]);
+    const trial = [...signals, ...more];
+    const trialEligible = trial.filter((s) => !inOutage(s.occurredAt, outages));
+    const hasFresh = signals.some((s) => !inOutage(s.occurredAt, outages));
+    const start = [...stranded, candidate].reduce((min, r) => (r.window_start < min ? r.window_start : min), windowStart);
+    if ((hasFresh || stranded.length > 0) && digestTruncates({ start, end: windowEnd }, trialEligible, runs, config.digestMaxChars)) break;
+    stranded.push(candidate);
+    signals.push(...more);
+  }
   const eligible = signals.filter((s) => !inOutage(s.occurredAt, outages));
   // The ANALYSIS window spans the adopted sweeps too (persisted + returned, so filing labels it
   // honestly and a second timeout keeps the original start); `windowStart` stays the read/watermark bound.
