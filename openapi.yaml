@@ -341,6 +341,52 @@ components:
               type: string
               nullable: true
               description: The incident's creationTime (ISO).
+    ParkedFollowUp:
+      type: object
+      additionalProperties: false
+      description: >-
+        A follow-up parked behind an unmerged parent PR (issue 1384), oldest first. It resumes
+        automatically when its parent merges, and escalates once if the parent closes unmerged.
+      required: [kind, subjectKey, waitsOnPr, processInstanceKey, runKey, since, repo, status, updatedAt, openEscalation]
+      properties:
+        kind:
+          type: string
+          enum: [parked]
+        subjectKey:
+          type: string
+          description: The parked feature run or epic slice subject (owner/repo#N or a plan key).
+        waitsOnPr:
+          type: string
+          description: The unmerged parent PR (owner/repo#N) it waits on.
+        processInstanceKey:
+          type: string
+          nullable: true
+          description: >-
+            The prerequisite-wait helper instance parked on the parent (lifecycle tracking only;
+            cancelling it does not release the owning run).
+        runKey:
+          type: string
+          nullable: true
+          description: >-
+            The owning run's root process-instance key — cancel THIS to cancel the parked run.
+            Null when the engine did not report the helper's root.
+        since:
+          type: string
+          description: When it parked (ISO-8601).
+        repo:
+          type: string
+          nullable: true
+          description: The subject's repository (owner/repo); null when it cannot be derived from subjectKey.
+        status:
+          type: string
+          enum: [parked]
+        updatedAt:
+          type: string
+          description: Same as `since`.
+        openEscalation:
+          type: object
+          nullable: true
+          description: Always null for a parked follow-up.
     ActivePrList:
       type: object
       required:
@@ -350,12 +396,13 @@ components:
       properties:
         items:
           type: array
-          description: "The list items — the Camunda list shape (#972): ONE list over both kinds, discriminated by `kind`."
+          description: "The list items — the Camunda list shape (#972): ONE list over every kind, discriminated by `kind`."
           items:
             oneOf:
               - $ref: "#/components/schemas/ActivePr"
               - $ref: "#/components/schemas/ActiveDelivery"
-            description: "One row per in-flight PR (`kind: pr`) then per in-flight delivery-graph run (`kind: delivery`)."
+              - $ref: "#/components/schemas/ParkedFollowUp"
+            description: "One row per in-flight PR (`kind: pr`), then per in-flight delivery-graph run (`kind: delivery`), then per follow-up parked behind an unmerged parent PR (`kind: parked`)."
         page:
           $ref: "#/components/schemas/ListPage"
         version:
@@ -1551,6 +1598,24 @@ components:
             merging: {type: integer}
             attention: {type: integer}
             other: {type: integer}
+        ageMs:
+          type: integer
+          nullable: true
+          description: Age of the latest sample (now minus its observation time); null when there is none.
+        collector:
+          type: object
+          nullable: true
+          description: Health of the independent activation collector that writes samples (no error details); null when none runs.
+          required: [phase, intervalMs, startedAt, lastAttemptAt, lastSuccessAt, lastDurationMs, consecutiveFailures, skippedTicks]
+          properties:
+            phase: {type: string, enum: [starting, healthy, slow, failed, recovered, stopped]}
+            intervalMs: {type: integer}
+            startedAt: {type: integer, nullable: true}
+            lastAttemptAt: {type: integer, nullable: true}
+            lastSuccessAt: {type: integer, nullable: true}
+            lastDurationMs: {type: integer, nullable: true}
+            consecutiveFailures: {type: integer}
+            skippedTicks: {type: integer}
         series:
           type: array
           description: Means per observed minute; spare, contended and unclaimed count sampled minutes, not jobs.
@@ -1762,7 +1827,7 @@ components:
         from: { type: string }
         to: { type: string }
         filters: { type: object, additionalProperties: { type: string } }
-        by: { type: string, enum: [command, kind, scope, repo, model, agent, worker, stage, status] }
+        by: { type: string, enum: [command, kind, scope, repo, model, agent, worker, stage, status, repoSource] }
         groups: { type: array, items: { $ref: "#/components/schemas/ComputeGroup" } }
         collection: { $ref: "#/components/schemas/ComputeCollection" }
     ComputeGuidanceGroup:
@@ -6662,7 +6727,7 @@ paths:
             type: array
             items:
               type: string
-              enum: [pr, delivery]
+              enum: [pr, delivery, parked]
           description: "Only rows of this kind (repeatable; OR within, AND with other filters)."
         - name: repo
           in: query
@@ -6681,7 +6746,7 @@ paths:
             type: array
             items:
               type: string
-          description: "Only the row with this key — a PR's prKey (owner/repo#N) or a delivery run's runKey (repeatable)."
+          description: "Only the row with this key — a PR's prKey (owner/repo#N), a delivery run's runKey, or a parked follow-up's subjectKey (repeatable)."
         - name: status
           in: query
           required: false
@@ -6689,7 +6754,7 @@ paths:
             type: array
             items:
               type: string
-              enum: [converging, waiting_review, escalated, waiting_deps, waiting_merge, merging, waiting_lane, queued, converged, merged, abandoned, incident, orphaned, awaiting-approval, running, done, failed]
+              enum: [converging, waiting_review, escalated, waiting_deps, waiting_merge, merging, waiting_lane, queued, converged, merged, abandoned, incident, orphaned, awaiting-approval, running, done, failed, parked]
           description: "Only rows in this status (repeatable)."
         - name: hasEscalation
           in: query
@@ -7736,7 +7801,7 @@ paths:
       operationId: getComputeSummary
       x-cli:
         command: [compute, summary]
-      summary: Foreground Bash compute usage over a range (issue 1557) — totals and an hourly series of commands, CPU and wall seconds, per-command cost, max/P95 command RSS bytes, status and measurement-state counters, measurement coverage, and collection health (lag, truncation, errors, completeness). Reads the derived projection only. Filters by command, kind, scope, repo, model, agent, worker, stage, status.
+      summary: Foreground Bash compute usage over a range (issue 1557) — totals and an hourly series of commands, CPU and wall seconds, per-command cost, max/P95 command RSS bytes, status and measurement-state counters, measurement coverage, and collection health (lag, truncation, errors, completeness). Reads the derived projection only. Filters by command, kind, scope, repo, model, agent, worker, stage, status, repoSource (how repo was resolved — process, root, ambiguous, unlinked).
       security:
         - hookSecret: []
         - {}
@@ -7802,6 +7867,12 @@ paths:
           schema: { type: string }
           example: "COMMITTED"
           description: "Only commands whose status is this value (`unknown` selects unattributed ones)."
+        - name: repoSource
+          in: query
+          required: false
+          schema: { type: string, enum: [process, root, ambiguous, unlinked] }
+          example: "root"
+          description: "Only commands whose repo was resolved this way (issue 1705): `process` (exact process evidence), `root` (root fallback), `ambiguous` or `unlinked` (both reported as repo `unknown`)."
       responses:
         "200":
           description: The compute summary.
@@ -7826,7 +7897,7 @@ paths:
       operationId: getComputeBreakdown
       x-cli:
         command: [compute, breakdown]
-      summary: Foreground Bash compute usage grouped by one dimension (issue 1557) — command, kind, scope, repo, model, agent, worker, stage, status — highest CPU first; unattributed rows stay as the `unknown` group. Same metrics and filters as getComputeSummary.
+      summary: Foreground Bash compute usage grouped by one dimension (issue 1557) — command, kind, scope, repo, model, agent, worker, stage, status, repoSource — highest CPU first; unattributed rows stay as the `unknown` group. Same metrics and filters as getComputeSummary.
       security:
         - hookSecret: []
         - {}
@@ -7843,7 +7914,7 @@ paths:
           required: false
           schema:
             type: string
-            enum: [command, kind, scope, repo, model, agent, worker, stage, status]
+            enum: [command, kind, scope, repo, model, agent, worker, stage, status, repoSource]
           description: "The dimension to group by (default command)."
         - name: command
           in: query
@@ -7899,6 +7970,12 @@ paths:
           schema: { type: string }
           example: "COMMITTED"
           description: "Only commands whose status is this value (`unknown` selects unattributed ones)."
+        - name: repoSource
+          in: query
+          required: false
+          schema: { type: string, enum: [process, root, ambiguous, unlinked] }
+          example: "root"
+          description: "Only commands whose repo was resolved this way (issue 1705): `process` (exact process evidence), `root` (root fallback), `ambiguous` or `unlinked` (both reported as repo `unknown`)."
       responses:
         "200":
           description: The compute breakdown.
@@ -12074,6 +12151,92 @@ paths:
                 $ref: "#/components/schemas/MessageResult"
         "409":
           description: The epic is not yet resolved (still planning/dispatched, or converging), so it cannot be dismissed yet.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResult"
+  /actions/accept-assessment:
+    post:
+      operationId: acceptAssessment
+      x-cli:
+        command: [accept, assessment]
+        audience: operator
+      x-mcp:
+        exclude: true
+      summary: "Accept a human assessment of a 'Needs a closer look' verdict (issue #1699). One idempotent
+        action for both the convergence (`wait-answer`) and merge (`wait-merge-answer`) parks: validates
+        the task, the expected head (refuses a concurrent push) and an assessment-only head-current
+        verdict; posts ONLY the `nano-assessment: accept <sha>` marker when no trusted acceptance of the
+        head exists; retains the rationale on the completion ledger; resumes the parked task; and reports
+        whether the gate advanced. A retry reuses an existing marker and an existing completion."
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [userTaskKey, prKey, expectedHead, rationale]
+              properties:
+                userTaskKey:
+                  type: string
+                  minLength: 1
+                  description: The parked assessment user task.
+                prKey:
+                  type: string
+                  minLength: 1
+                  description: The PR (owner/repo#N) the task is parked on.
+                expectedHead:
+                  type: string
+                  minLength: 7
+                  description: The head sha the operator assessed.
+                rationale:
+                  type: string
+                  minLength: 1
+                  description: Why the head is accepted (kept on the ledger, not in the PR comment).
+                operator:
+                  type: string
+                  description: The requesting operator, for the audit record.
+      responses:
+        "200":
+          description: The assessment is accepted (or was already) and the gate advanced.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          description: A required field is missing or malformed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResult"
+        "401":
+          description: Missing or invalid x-hook-secret (enforced when NANO_PR_WEBHOOK_SECRET is set).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResult"
+        "403":
+          description: The actor or the marker's author lacks authority.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResult"
+        "404":
+          description: No open or completed assessment task has that key.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResult"
+        "409":
+          description: The task, head or verdict is no longer current for an acceptance.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResult"
+        "502":
+          description: GitHub could not be read or written; retry is safe.
           content:
             application/json:
               schema:

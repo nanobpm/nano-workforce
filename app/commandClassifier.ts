@@ -90,24 +90,42 @@ function tokenize(input: string): string[][] | "malformed" | "too-many" {
   let dropNext = false;
   // After `|`, `&&` or `||` Bash requires another command before the list ends.
   let needCmd = false;
-  const endTok = (): boolean => {
+  // Inside a `[[ … ]]` conditional, `&&`/`||` are operands of the expression, not list operators.
+  let inCond = false;
+  // Inside `[[ … ]]`: an operand is still owed (right after `[[`, `&&` or `||`), so `]]` or a
+  // second logical operator there is a Bash syntax error.
+  let condNeedOperand = false;
+  // The current word contained a quote or escape: `"]]"` / `\[[` are literal operands, never the
+  // conditional's delimiters.
+  let tokQuoted = false;
+  const endTok = (): boolean | "malformed-cond" => {
     if (inTok) {
       needCmd = false;
       if (dropNext) {
         dropNext = false;
         tok = "";
         inTok = false;
+        tokQuoted = false;
         return true;
       }
+      if (!inCond && cur.length === 0 && tok === "[[" && !tokQuoted) {
+        inCond = true;
+        condNeedOperand = true;
+      } else if (inCond && tok === "]]" && !tokQuoted) {
+        if (condNeedOperand) return "malformed-cond";
+        inCond = false;
+      } else if (inCond) condNeedOperand = false;
       cur.push(tok);
       tok = "";
       inTok = false;
+      tokQuoted = false;
       if (cur.length > MAX_TOKENS) return false;
     }
     return true;
   };
-  const endSeg = (): boolean => {
-    if (!endTok()) return false;
+  const endSeg = (): boolean | "malformed-cond" => {
+    const ended = endTok();
+    if (ended !== true) return ended;
     if (cur.length > 0) {
       segments.push(cur);
       cur = [];
@@ -137,6 +155,7 @@ function tokenize(input: string): string[][] | "malformed" | "too-many" {
     if (c === "'" || c === '"') {
       quote = c;
       inTok = true;
+      tokQuoted = true;
       continue;
     }
     if (c === "\\") {
@@ -145,6 +164,7 @@ function tokenize(input: string): string[][] | "malformed" | "too-many" {
         if (n !== "\n") {
           tok += n;
           inTok = true;
+          tokQuoted = true;
         }
       }
       continue;
@@ -167,7 +187,7 @@ function tokenize(input: string): string[][] | "malformed" | "too-many" {
       if (inTok && /^\d+$/.test(tok)) {
         tok = "";
         inTok = false;
-      } else if (!endTok()) return "too-many";
+      } else { const e = endTok(); if (e !== true) return e === false ? "too-many" : "malformed"; }
       if (dropNext) return "malformed"; // `> > f`: an operator where an operand is required
       if (c === "&") i++;
       while (i + 1 < input.length && (input[i + 1] === ">" || input[i + 1] === "<" || input[i + 1] === "|")) i++;
@@ -181,7 +201,18 @@ function tokenize(input: string): string[][] | "malformed" | "too-many" {
       continue;
     }
     if (c === "|" || c === ";" || c === "&" || c === "\n") {
-      if (!endTok()) return "too-many";
+      { const e = endTok(); if (e !== true) return e === false ? "too-many" : "malformed"; }
+      if (inCond && c === "\n") continue; // a newline inside `[[ … ]]` is plain whitespace
+      if (inCond) {
+        // Only `&&`/`||` may appear inside `[[ … ]]`; they stay part of the conditional's argv.
+        const op = input[i + 1] === c ? c + c : "";
+        if (op !== "&&" && op !== "||") return "malformed";
+        if (condNeedOperand) return "malformed"; // `[[ && …`, `a && || b`: operand missing
+        condNeedOperand = true;
+        cur.push(op);
+        i++;
+        continue;
+      }
       if (dropNext) return "malformed"; // redirection with no operand (`cargo test > |`)
       const doubled = (c === "|" || c === "&") && input[i + 1] === c;
       if (c !== "\n") {
@@ -189,13 +220,13 @@ function tokenize(input: string): string[][] | "malformed" | "too-many" {
         if (needCmd) return "malformed";
         if ((c === "|" || doubled) && cur.length === 0) return "malformed";
       }
-      if (!endSeg()) return "too-many";
+      { const e = endSeg(); if (e !== true) return e === false ? "too-many" : "malformed"; }
       if (doubled || (c === "|" && input[i + 1] === "&")) i++; // `||`, `&&`, `|&`
       if (c === "|" || doubled) needCmd = true;
       continue;
     }
     if (c === " " || c === "\t" || c === "\r") {
-      if (!endTok()) return "too-many";
+      { const e = endTok(); if (e !== true) return e === false ? "too-many" : "malformed"; }
       continue;
     }
     if (c === "#" && !inTok) {
@@ -207,9 +238,10 @@ function tokenize(input: string): string[][] | "malformed" | "too-many" {
     inTok = true;
   }
   if (quote !== null) return "malformed";
-  if (!endTok()) return "too-many";
+  { const e = endTok(); if (e !== true) return e === false ? "too-many" : "malformed"; }
+  if (inCond) return "malformed"; // `[[` without its closing `]]`
   if (dropNext || needCmd) return "malformed"; // trailing `>` / `&&` / `||` / `|`
-  if (!endSeg()) return "too-many";
+  { const e = endSeg(); if (e !== true) return e === false ? "too-many" : "malformed"; }
   return segments;
 }
 
@@ -224,6 +256,8 @@ const WRAPPERS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
   ["time", new Set(["-f", "--format", "-o", "--output"])],
   ["nice", new Set(["-n", "--adjustment"])],
   ["nohup", new Set<string>()],
+  ["ionice", new Set(["-c", "--class", "-n", "--classdata"])],
+  ["taskset", new Set<string>()],
   ["command", new Set<string>()],
   ["exec", new Set(["-a"])],
   ["stdbuf", new Set(["-i", "--input", "-o", "--output", "-e", "--error"])],
@@ -266,11 +300,37 @@ const TRIVIAL = new Set([
   "pwd",
   "ls",
   "mkdir",
+  // Exit-status plumbing and shell state: no workload of their own (`npm test; exit $?`,
+  // `exit ${PIPESTATUS[0]}`, `ulimit -n 4096 && cargo test`, `[[ -d x ]] && npm test`).
+  "exit",
+  "return",
+  "ulimit",
+  "unset",
+  "wait",
+  "[[",
+  "shopt",
+  // Passive output filters: they reformat a stream, never run a workload.
+  "nl",
+  "ts",
+  "fold",
+  "strip-ansi",
+  "ansi2txt",
 ]);
 
 function basename(word: string): string {
   const i = word.lastIndexOf("/");
   return i >= 0 ? word.slice(i + 1) : word;
+}
+
+/** True when a wrapper's OWN option prefix (never the wrapped command's argv) selects pid mode. */
+function pidMode(args: string[], valueOpts: ReadonlySet<string>): boolean {
+  for (let i = 0; i < args.length && args[i].startsWith("-") && args[i] !== "--"; i++) {
+    const a = args[i];
+    // Separate (`-p 1`), attached (`-p1`, `-P1`, `-u1000`) and `--opt=value` forms all select pid mode.
+    if (/^--(pid|pgid|uid|all-tasks)(=|$)/.test(a) || /^-[A-Za-z]*[pPua]/.test(a)) return true;
+    if (valueOpts.has(args[i])) i++;
+  }
+  return false;
 }
 
 /** Strip env-assignment prefixes, redirections and wrappers; returns remaining argv. */
@@ -284,6 +344,8 @@ function normalize(seg: string[]): string[] {
     const head = basename(argv[0]);
     const valueOpts = WRAPPERS.get(head);
     if (valueOpts === undefined) break;
+    // `ionice -p PID` / `taskset -p MASK PID` act on an existing process: there is no wrapped command.
+    if ((head === "ionice" || head === "taskset") && pidMode(argv.slice(1), valueOpts)) break;
     let j = 1;
     // skip this wrapper's own options (and a timeout duration)
     while (j < argv.length && (argv[j].startsWith("-") || ENV_ASSIGN.test(argv[j]))) {
@@ -295,6 +357,7 @@ function normalize(seg: string[]): string[] {
       j++;
     }
     if (head === "timeout" && j < argv.length && /^\d/.test(argv[j])) j++;
+    if (head === "taskset" && j < argv.length) j++; // the CPU mask/list operand
     argv = argv.slice(j);
   }
   return argv;

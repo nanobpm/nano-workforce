@@ -7,7 +7,8 @@ description: Bootstrap an agent to drive a running Nano Workforce instance from 
 
 Nano Workforce (nwf) drives pull requests to review convergence and merges them, takes
 issues through plan → implement → converge across a fleet of coding agents, and runs
-delivery graphs. You drive it through a CLI that `c8ctl` generates from **this instance's
+delivery graphs, including dependency-aware issue graphs you plan and stage for an operator to
+dispatch (`c8ctl nwf graph plan`, `c8ctl nwf graph stage-intent`). You drive it through a CLI that `c8ctl` generates from **this instance's
 OpenAPI spec**, so the commands always match the running version.
 
 This skill was served by the instance at:

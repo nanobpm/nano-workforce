@@ -98,7 +98,8 @@ engine or transcripts, and never returns raw commands, output or environment.
 - `since` is `24h`, `7d`, `30d` or `90d`; the window is `[now - since, now)`. The summary carries an
   hourly series over the whole window (empty hours are zero points).
 - Breakdown and filter dimensions: `command` (family), `kind`, `scope`, `repo`, `model`, `agent`
-  (job type), `worker`, `stage` (BPMN element) and `status` (commit status). A row that cannot be
+  (job type), `worker`, `stage` (BPMN element), `status` (commit status) and `repoSource` (how
+  `repo` was resolved, see below). A row that cannot be
   attributed keeps the key `unknown`; filter on `unknown` to select those rows. `model` has no
   source yet, so it is always `unknown`.
 - Metrics: commands, measured commands, coverage (`measured / commands`), CPU and wall seconds,
@@ -108,6 +109,21 @@ engine or transcripts, and never returns raw commands, output or environment.
 - `collection` (and `getComputeStatus`) reports collector health separately from coverage: last
   pass, lag, `partial`/`budgetExhausted`/`truncated` reads, errors, pending and finalized runs, and
   `complete`.
+- Repository ownership (issue #1705, `app/computeRepo.ts`) is **workflow ownership**: the repo of
+  the run whose process instance issued the command, not the checkout it ran in. An agent that
+  clones a sibling repo is still charged to the run that asked for it, because the projection
+  records no checkout. Evidence comes from existing linkage only: `feature_runs`, `plans`,
+  `delivery_units` (a plan-task's own child process) and `pull_requests` by `process_key`, and
+  `rounds` by `process_instance_key` (PR convergence). The command's own process wins (`repoSource`
+  `process`); otherwise its root (`root`). Evidence that names more than one repo is `ambiguous`
+  and never falls back to the root, so no arbitrary sibling repo is charged. No evidence at all is
+  `unlinked`. Both stay repo `unknown`. Repos compare case-insensitively and are reported in lower
+  case, so the summary filter, the breakdown and `computeGuidance` agree. Lookups touch only the
+  window's distinct process keys, through indexes (migration 260). They read existing retained rows
+  at read time: no transcript rescans, no external calls. Limitations: a process with no linkage
+  row (for example maintenance or triage runs, or one whose run row was deleted) stays `unlinked`.
+  `app/computeRepo.test.ts` compares coverage against the old feature/plan-only lookup on a fixed
+  fixture.
 - Access control matches the other Velocity reads: when `NANO_PR_WEBHOOK_SECRET` is set, callers
   must send it in `x-hook-secret`.
 
@@ -233,3 +249,29 @@ it enables no guidance and changes no verification gate.
 - **Sample sizes.** An arm or segment (repo, stage, model) below `minSample` runs is flagged
   `insufficient-sample` and its comparison is withheld. Control vs advisory is a randomized
   comparison; anything against baseline is observational. No comparison is labelled causal.
+
+## Wrapped versus mixed commands (issue #1706)
+
+`app/commandClassifier.ts` ignores segments that carry no workload of their own, so a single test
+run keeps its family, kind and scope when it is wrapped:
+
+- environment assignments and timing/scheduling wrappers: `env`, `time`, `nice`, `ionice`,
+  `taskset`, `timeout`, `stdbuf`, `nohup`, `sudo` (`ionice -p` / `taskset -p` act on an existing
+  process and are not unwrapped);
+- redirections (`> out.log 2>&1`, `&>`), dropped by the tokenizer;
+- exit-status plumbing and shell state: `exit`, `return`, `wait`, `ulimit`, `unset`, `set`,
+  `shopt`, `[[ … ]]`, `test`, and bare `rc=$?` assignments;
+- passive output filters: `tee`, `tail`, `head`, `grep`, `ts`, `nl`, `fold`, `strip-ansi`,
+  `ansi2txt` and similar.
+
+Anything else stays conservative. Two or more substantive commands (`npm test && cargo test`,
+`npm run build && npm test`) are `compound` and their CPU is never split or charged to tests.
+`source`, `xargs` and other dynamic commands count as substantive. Command substitution,
+subshells, heredocs and unterminated quotes are `malformed`. Quoted operators are data.
+
+Classification happens when a row is collected. Rows already stored keep the label they were
+given; they are not reclassified and no transcript is replayed. So a share of `compound` CPU in a
+window that starts before this change is historical, and it falls only as new rows arrive. To
+measure what is still unattributed, compare `GET /app/api/compute/breakdown?by=kind` (or
+`by=command`) over a window that starts after the upgrade: the `compound` and `unknown` groups'
+`cpuSeconds` are the residual.

@@ -19,7 +19,7 @@ import { ESCALATION_STEWARD_PROCESS_ID } from "./escalationSteward.ts";
 import { blockedFeatureQuestion, FEATURE_BLOCKED_ELEMENT, FEATURE_ESCALATION_ELEMENT, featureEscalations, featureRuns, readinessWaitLabel } from "./feature.ts";
 import { FOLLOWUP_REVIEW_ELEMENT, followUpReviewSubjects, openFollowUpReviewKeys } from "./followUps.ts";
 import { FRICTION_PROCESS_ID, FRICTION_SUMMARY_ELEMENT, frictionAppBaseUrl, frictionIntervalMs, frictionRepo, frictionSummaryMayBeOpen, frictionSweepSummary, frictionSweeps } from "./friction.ts";
-import { assessmentAcceptor, assessmentHeadFromQuestion, ESCALATION_CONTEXT_UNAVAILABLE_QUESTION, STEWARD_ACCEPTOR } from "./humanAssessment.ts";
+import { assessmentAcceptor, assessmentAcceptVariables, assessmentHeadFromQuestion, ESCALATION_CONTEXT_UNAVAILABLE_QUESTION, STEWARD_ACCEPTOR } from "./humanAssessment.ts";
 import { escalatedForInstance, ISSUE_LABELLING_REVIEW_ELEMENT, issueLabellingDecisions, labellingReviewQuestion } from "./issueLabelling.ts";
 import { type IssueComment, listIssueComments } from "./issuePrLink.ts";
 import { planReviews, plans } from "./plan.ts";
@@ -1066,7 +1066,7 @@ async function resumeAssessedEscalations(
         userTaskKey: c.userTaskKey,
         operatorId: acceptor,
         processInstanceKey: c.processInstanceKey,
-        variables: c.elementId === PR_WAIT_ANSWER_ELEMENT ? { answer: "accept", assessmentResume: true } : { answer: "accept" },
+        variables: assessmentAcceptVariables(c.elementId, { head: c.head, prKey: `${c.repo}#${c.prNumber}` }),
       });
       if (!done.ok) continue;
       resumed.add(c.userTaskKey);

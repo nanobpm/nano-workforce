@@ -16,6 +16,7 @@ import type { AppJobHandler } from "@nanobpm/urban";
 import { fetchPrState } from "../../app/github.ts";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { type IssueComment, listIssueComments } from "../../app/issuePrLink.ts";
+import { isMergeGroupPending } from "../../app/mergeGroupSkew.ts";
 import { classifyMergeGroupEviction, NO_ENTRY_EVICTED_OUTCOME, noEntryEvictionsExhausted, queuedVerdict, unexplainedQueueAbsence } from "../../app/mergeStage.ts";
 import { mergifyQueueState } from "../../app/mergifyEnqueue.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
@@ -119,6 +120,9 @@ async function verdict(
   // cycle cap (issue #1391). Best-effort: a failure re-arms as before.
   if (v === "evicted" && st.mergeStateStatus !== "DIRTY") {
     const classification = recordEviction !== null ? await recordEviction(st).catch(() => null) : null;
+    // Issue #1433 review: the failed group is still running — defer (keep waiting in the queue
+    // window) rather than re-arm, so its eventual failure is counted against THIS enqueue.
+    if (isMergeGroupPending(classification)) return { landedVerdict: "queued", landedDetail: "merge group still running; attribution pending" };
     // Issue #1474 review: an unexplained confirmed absence shares the poller's bounded recovery
     // budget — once spent, escalate instead of re-arming (and restarting the landing timer) again.
     // A redelivery replays the recovery this same job already charged (never re-checks exhaustion).

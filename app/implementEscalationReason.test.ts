@@ -14,7 +14,7 @@ import {
 } from "./implementEscalationReason.ts";
 
 test("RECOGNIZED_IMPLEMENT_STATUSES is exactly the agent result vocabulary", () => {
-  assertEquals([...RECOGNIZED_IMPLEMENT_STATUSES].sort(), ["blocked", "escalated", "opened", "skipped"]);
+  assertEquals([...RECOGNIZED_IMPLEMENT_STATUSES].sort(), ["blocked", "escalated", "opened", "skipped", "waiting"]);
 });
 
 test("isClaimedCompletion: ONLY an affirmative-completion alias is a claimed completion (#865 review)", () => {

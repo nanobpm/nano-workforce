@@ -6,7 +6,7 @@
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { maybeUpdateBehindBranch } from "./behindBaseRemedy.ts";
 import { fileHotspotIssues, recordConflictObservation } from "./conflictHotspots.ts";
-import { resolveConvergedPrThreads } from "./convergedThreads.ts";
+import { resolveConvergedPrThreads, threadHealRoute } from "./convergedThreads.ts";
 import { TERMINAL_STATUSES } from "./delivery.ts";
 import { type EngineRest, engineHeaderSource } from "./engineAuth.ts";
 import { holdForForkCiApproval } from "./forkPr.ts";
@@ -15,7 +15,7 @@ import { cancelPendingAutoMerge, classifyMergeability, classifyPrLiveness, creat
 import { listIssueComments } from "./issuePrLink.ts";
 import { DEQUEUED_OUTCOME, hasOutstandingQueueEntry, outstandingQueueEntry, queueObservationGeneration, recordDequeued } from "./mergeAudit.ts";
 import { mergeLanes, readExclusions } from "./mergeExclusion.ts";
-import { pendingSkewRoute, recordMergeGroupEviction, routedRow, skewRouteOverride } from "./mergeGroupSkew.ts";
+import { isMergeGroupPending, pendingSkewRoute, recordMergeGroupEviction, routedRow, skewRouteOverride } from "./mergeGroupSkew.ts";
 import { draftPromotionReady, type FreshHeadRunAction, freshHeadRunAction, headRunPresenceCount, loadMergeProtocol, loadMergeProtocolChecked, type MergeProtocol, withGithubRequiredChecks } from "./mergeProtocol.ts";
 import { type PrLaneDecision, planPrLane, taskDependencyDepths } from "./mergeTrain.ts";
 import { conflictingFilesAgainstBase } from "./mergeTreeCheck.ts";
@@ -26,6 +26,7 @@ import { nativeArmProbeFor } from "./prProjection.ts";
 import { type PullRequest, prs, prsTracking, submitPr } from "./prSubmit.ts";
 import { retryPendingRetirements, terminatePrLoop } from "./prTermination.ts";
 import { evictFromLandingQueue } from "./queueEviction.ts";
+import { transitionWithReadinessWait } from "./readinessWait.ts";
 import { parkPrRunSharedHold, reacquireParkedPrRunLock } from "./repoLockStore.ts";
 import { ensureHeadReviewRequested } from "./reviewStage.ts";
 import { now, PERSISTED_MAX_ROUNDS } from "./serviceConfig.ts";
@@ -743,12 +744,25 @@ export async function handoffWaitingMergeToConvergence(
     // restart after successor publication can never lose the predecessor's key. The retry pass only
     // acts once the row's owner is no longer this key (i.e. the successor is published); a rollback
     // clears it.
-    await prs(data).update(prKey, {
-      status: "waiting_review",
-      waiting_since: handoffTs,
-      updated_at: handoffTs,
-      ...(mergeKey != null ? { retire_pending_key: mergeKey } : {}),
-    });
+    // The successor loop arms its own waits (issue #1407): drop the predecessor's key — in ONE
+    // transaction with the staging write, fenced on the owner/stage read above (#1593 review), so a
+    // cancel/resubmit that replaced the owner and armed K2 since that read keeps K2.
+    const staged = await transitionWithReadinessWait(
+      data,
+      prKey,
+      { owner: freshOwner, strict: true, status: String(fresh.status) },
+      "",
+      {
+        status: "waiting_review",
+        waiting_since: handoffTs,
+        updated_at: handoffTs,
+        ...(mergeKey != null ? { retire_pending_key: mergeKey } : {}),
+      },
+    );
+    if (!staged) {
+      console.log(`[poller] ${logContext} handoff ${prKey}: owner/stage changed before staging; skipping`);
+      return;
+    }
     // SUCCESSOR FIRST, then retire (issue #943). The old order — cancel the merge instance, THEN
     // `submitPr` — orphaned nanobpm/nano-bpm#1452: the derived tracking status folds the cancel in
     // asynchronously, so `submitPr` still read the row's `process_key` as a LIVE owner, returned
@@ -1206,8 +1220,8 @@ export async function pollMerges(
           const tracked = await prsTracking(data).get(prKey);
           return !(tracked && TERMINAL_STATUSES.includes(tracked.derived_status));
         };
-        const healed = await resolveConvergedPrThreads(repo, number, token, stillOwns).catch(() => null);
-        if (healed !== null && healed.remaining === 0) continue;
+        // A transient GitHub failure re-polls next pass instead of handing off (issue #1661).
+        if ((await threadHealRoute(() => resolveConvergedPrThreads(repo, number, token, stillOwns))) === "repoll") continue;
         // BLOCKED by unresolved review threads with every check green (issue #921): the threads are
         // findings from the reviewer this loop converges with, so route them back into convergence
         // rather than escalating to a human. Requesting another Copilot review alone does NOT
@@ -1549,6 +1563,12 @@ export async function pollMerges(
             console.warn(`[poller] merge-group eviction classification ${prKey} (re-enqueues as before): ${err}`);
             return null;
           });
+          // Issue #1433 review: the group is still running — defer the re-arm so the next pass
+          // classifies the SAME finished group (a re-enqueue would move `since` past it).
+          if (isMergeGroupPending(skew)) {
+            console.log(`[poller] queued PR dropped by a still-running merge group — deferring re-arm -> ${prKey}`);
+            continue;
+          }
           if (skew !== null) reason = `merge group failed: ${skew.record.checks.join(", ")} — ${skew.decision}`;
           // Issue #1474 review: a confirmed absence with no merge-group failure behind it shares the
           // missing-entry recovery budget, so it can never re-arm (and reset the landing timer) forever.
