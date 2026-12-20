@@ -188,7 +188,7 @@ test("sampleCapacity (poller pass) records the sweep's jobs and is change-only a
   // activation ledger (migration 119); without them
   // the swallowed "no such table" error would let this test pass without exercising it.
   db.exec(readFileSync(fileURLToPath(new URL("../db/migrations/119_agent_job_activations.sql", import.meta.url)), "utf8"));
-  db.exec(readFileSync(fileURLToPath(new URL("../db/migrations/240_pipeline_samples.sql", import.meta.url)), "utf8"));
+  db.exec(readFileSync(fileURLToPath(new URL("../db/migrations/252_pipeline_samples.sql", import.meta.url)), "utf8"));
   db.exec(
     `CREATE VIEW "${trackingTargetFor("pull_requests").view}" AS SELECT 'converging' AS derived_status, NULL AS incident_key`,
   );
