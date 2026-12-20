@@ -64,7 +64,7 @@ test("the acknowledge re-check cap in feature.bpmn matches READINESS_ACK_RECHECK
     bpmn.includes(`=if readinessResolution = "acknowledge" then (if `) &&
       bpmn.includes(`&gt; duration("${READINESS_ACK_RECHECK_CAP}") then `) &&
       bpmn.includes(`else duration("${READINESS_ACK_RECHECK_CAP}")) else `),
-    "be_pf_probe_timeout must use max(the acknowledged re-check cap, the probe's own timeout) (issue #1393)",
+    "be_pf_reescalate must use max(the acknowledged re-check cap, the probe's own timeout) (issue #1393)",
   );
 });
 

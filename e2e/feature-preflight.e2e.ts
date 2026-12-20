@@ -278,7 +278,7 @@ describe("single-issue feature intake readiness gate (feature.bpmn, issue #295)"
       await app.advanceTime(16_000);
       await app.settle();
       flows = takenFlows(app);
-      assert.ok(flows.includes("pf_gw_res->preflight-probe-loop"), "acknowledging re-parks the probe loop");
+      assert.ok(flows.includes("pf_gw_res->preflight-await"), "acknowledging re-parks the probe loop");
       assert.ok(!flows.includes("readiness-preflight->issue-claim"), "acknowledging never dispatches an unmet gate");
 
       // The dependency lands → green → dispatch.

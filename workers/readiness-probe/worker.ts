@@ -15,6 +15,7 @@ import { type DependencyStateBatcher, sharedDependencyStates } from "../../app/d
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { getLineage } from "../../app/lineage.ts";
 import {
+  capabilityUpstreamState,
   defaultProbeExec,
   makeCapabilityFallback,
   type ProbeExec,
@@ -25,6 +26,7 @@ import {
   READINESS_READY_MESSAGE,
   type ReadinessProbe,
   redactTarget,
+  type UpstreamState,
   WAIT_SKIPPED_DETAIL_PREFIX,
 } from "../../app/readiness.ts";
 import type { WorkerInputs, WorkerOutputs } from "../../nano-generated/worker-io.d.ts";
@@ -116,6 +118,9 @@ export async function probeSingleShot(deps: {
   env: Record<string, string | undefined>;
   publish: (detail: string, bind?: Record<string, string>) => Promise<void>;
   lastAttempt?: boolean;
+  /** An acknowledged gate's periodic verify-at-bound run (feature.bpmn `preflight-probe-last-attempt`):
+   * still a boundary attempt (fallback runs), but nothing escalates, so a not-ready result logs at info. */
+  verifyAtBound?: boolean;
   fallback?: () => Promise<ProbeResult | null>;
   log?: (msg: string) => void;
   warn?: (msg: string) => void;
@@ -155,8 +160,12 @@ export async function probeSingleShot(deps: {
   // logs — not just a contextless "escalated". `observed` is diagnostic-only and secret-free.
   const failingDetail = settled ? `${res.detail} (fallback: ${settled.detail})` : res.detail;
   const observed = settled?.observed ?? res.observed;
-  deps.warn?.(
-    `readiness gate escalating ${label}: not ready at boundary — ${failingDetail}` +
+  const report = deps.verifyAtBound === true ? deps.log : deps.warn;
+  report?.(
+    deps.verifyAtBound === true
+      ? `readiness gate verify-at-bound ${label}: still not ready (acknowledged, not escalating) — ${failingDetail}` +
+          (observed ? `; observed: ${observed}` : "")
+      : `readiness gate escalating ${label}: not ready at boundary — ${failingDetail}` +
       (observed ? `; observed: ${observed}` : ""),
   );
   // Return the actual failing probe detail (not a generic "gate boundary reached" string): downstream
@@ -291,7 +300,7 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
     // escalation trigger) and log intermediate activations at info — the same boundary-only policy
     // probeSingleShot applies to a not-ready probe.
     const msg = `readiness gate not ready: ${unresolved}`;
-    if (job.variables.lastAttempt === true) app.log.warn(msg);
+    if (job.variables.lastAttempt === true && !acknowledgedVerify(job.variables)) app.log.warn(msg);
     else app.log.info(msg);
     return { ready: false, detail: unresolved };
   }
@@ -303,6 +312,7 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
     exec,
     env: process.env,
     lastAttempt: job.variables.lastAttempt === true,
+    verifyAtBound: acknowledgedVerify(job.variables),
     fallback: makeCapabilityFallback(probe, exec, process.env),
     publish: async (detail, bind) => {
       await app.engine.publishMessage({
@@ -314,8 +324,29 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
     log: (msg) => app.log.info(msg),
     warn: (msg) => app.log.warn(msg),
   });
-  return probeResultVars(result);
+  const upstreamState = watchesUpstream(result.ready, job.variables)
+    ? await capabilityUpstreamState(probe, exec, process.env)
+    : "";
+  return probeResultVars({ ...result, upstreamState });
 };
+
+/** Issue #1376: does this not-ready probe read its upstream issue/PR state? An ACKNOWLEDGED preflight
+ * watches every poll for a closure without a matching release; the LAST attempt at the bound (the probe
+ * that escalates) also reads it, so the escalation task captures a FRESH baseline the acknowledgement
+ * compares against — never a stale `false` from a poll that skipped the read. Otherwise the extra read
+ * is never paid. */
+/**
+ * The verify-at-bound marker only silences the escalation WARN when the gate is ACTUALLY acknowledged:
+ * the same task also runs at the initial, unacknowledged timeout, where a real escalation follows.
+ * Fail closed — a stray marker without `readinessResolution = "acknowledge"` still WARNs.
+ */
+export function acknowledgedVerify(vars: { verifyAtBound?: unknown; readinessResolution?: unknown }): boolean {
+  return vars.verifyAtBound === true && vars.readinessResolution === "acknowledge";
+}
+
+export function watchesUpstream(ready: boolean, vars: { readinessResolution?: unknown; lastAttempt?: unknown }): boolean {
+  return !ready && (vars.readinessResolution === "acknowledge" || vars.lastAttempt === true);
+}
 
 /**
  * The job-completion variables for one probe poll. `observed` is ALWAYS emitted
@@ -328,11 +359,13 @@ export function probeResultVars(result: {
   detail: string;
   observed?: string;
   bind?: Record<string, string>;
-}): { ready: boolean; detail: string; observed: string } & Record<string, string | boolean> {
+  upstreamState?: UpstreamState;
+}): { ready: boolean; detail: string; observed: string; upstreamState: UpstreamState } & Record<string, string | boolean> {
   return {
     ready: result.ready,
     detail: result.detail,
     observed: result.observed ?? "",
+    upstreamState: result.upstreamState ?? "",
     ...safeBind(result.bind),
   };
 }
