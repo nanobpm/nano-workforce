@@ -64,6 +64,10 @@ export function dbClaimLedger(data: DataLayer): ClaimLedger {
         );
       return rows[0]?.instance_key ?? null;
     },
+    async currentInstance(runKey) {
+      const rows = await data.open().query<{ process_key: string | null }>(`SELECT "process_key" FROM "feature_runs" WHERE "feature_key" = ?`, [runKey]);
+      return rows[0]?.process_key ?? null;
+    },
   };
 }
 

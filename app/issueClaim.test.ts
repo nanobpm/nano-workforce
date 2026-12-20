@@ -7,7 +7,7 @@ import { runClaim } from "../workers/issue-claim/worker.ts";
 import { runRelease } from "../workers/issue-claim-release/worker.ts";
 import { ESCALATION_TASK_ELEMENTS, HUMAN_COMPLETABLE_ELEMENTS } from "./agentCompletion.ts";
 import { STEWARD_NEVER_RESOLVE_ELEMENTS } from "./escalationSteward.ts";
-import { type ClaimIo, type ClaimLedger, type ClaimLedgerState, claimIssue, decideClaim, formatHolders, releaseIssueClaim, shouldRelease } from "./issueClaim.ts";
+import { assigneeWriteLanded, type ClaimIo, type ClaimLedger, type ClaimLedgerState, claimIssue, decideClaim, formatHolders, releaseIssueClaim, shouldRelease } from "./issueClaim.ts";
 import { reconcileIssueClaims } from "./issueClaimStore.ts";
 import type { RunLiveness } from "./repoLockReconciler.ts";
 import { ISSUE_CLAIM_ESCALATION_ELEMENT, issueClaimEscalationQuestion, userTaskKindLabel } from "./userTasks.ts";
@@ -321,4 +321,42 @@ test("claimIssue: an authorised take-over after a failed withdrawal proceeds to 
   assert.equal(res.outcome, "claimed");
   assert.deepEqual(io.calls, ["remove:nwf", "add:nwf"]);
   assert.equal(ledger.rows.get("f1|o/r|1"), "held");
+});
+
+test("assigneeWriteLanded: a 2xx write counts only when the returned issue reflects it (PR #1669 review)", () => {
+  const issue = (...l: string[]) => ({ assignees: l.map((login) => ({ login })) });
+  assert.equal(assigneeWriteLanded("POST", issue("NWF"), "nwf"), true);
+  assert.equal(assigneeWriteLanded("POST", issue(), "nwf"), false); // silently ignored add
+  assert.equal(assigneeWriteLanded("DELETE", issue(), "nwf"), true);
+  assert.equal(assigneeWriteLanded("DELETE", issue("nwf"), "nwf"), false); // silently ignored removal
+  assert.equal(assigneeWriteLanded("POST", null, "nwf"), false);
+  assert.equal(assigneeWriteLanded("DELETE", {}, "nwf"), false);
+});
+
+test("claimIssue: a verification read without our login never certifies the claim (PR #1669 review)", async () => {
+  const io = fakeIo([]);
+  io.addAssignee = async () => true; // reported success, but nothing was added
+  const ledger = memLedger();
+  const r = await claimIssue(io, "o/r", 1, { ref: { ledger, runKey: "f1" } });
+  assert.equal(r.outcome, "unknown");
+  assert.equal(ledger.rows.get("f1|o/r|1"), "claiming");
+  // Take-over: only the original holders remain after the write.
+  const t = fakeIo(["alice"]);
+  t.addAssignee = async () => true;
+  assert.equal((await claimIssue(t, "o/r", 2, { takeover: true })).outcome, "unknown");
+});
+
+test("claimIssue: a stale job from a replaced instance never assigns nor re-owns the row (PR #1669 review)", async () => {
+  const ledger = Object.assign(memLedger(), { currentInstance: async () => "new" });
+  const io = fakeIo([]);
+  await claimIssue(io, "o/r", 1, { ref: { ledger, runKey: "f1", instance: "new" } });
+  assert.equal(ledger.owners.get("f1|o/r|1"), "new");
+  io.calls.length = 0;
+  const stale = await claimIssue(io, "o/r", 1, { ref: { ledger, runKey: "f1", instance: "old" } });
+  assert.deepEqual(stale, { outcome: "unknown", holders: [], claimedByUs: false });
+  assert.deepEqual(io.calls, []);
+  assert.equal(ledger.owners.get("f1|o/r|1"), "new");
+  // The stale instance's release then leaves the replacement's assignment alone.
+  assert.equal(await releaseIssueClaim(io, "o/r", 1, true, { ledger, runKey: "f1", instance: "old" }), true);
+  assert.deepEqual(io.list, ["nwf"]);
 });

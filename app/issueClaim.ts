@@ -125,8 +125,8 @@ export function githubClaimIo(token: string = process.env.GITHUB_TOKEN ?? "", ti
     const site = method === "POST" ? "github.issue-claim-assign" : "github.issue-claim-release";
     try {
       if (await useGh()) {
-        await runGh(["api", "-X", method, `repos/${repo}/issues/${issueNumber}/assignees`, "-f", `assignees[]=${login}`], { site, timeoutMs });
-        return true;
+        const out = await runGh(["api", "-X", method, `repos/${repo}/issues/${issueNumber}/assignees`, "-f", `assignees[]=${login}`], { site, timeoutMs });
+        return assigneeWriteLanded(method, JSON.parse(out), login);
       }
       if (!token) return false;
       const r = await githubFetch(`https://api.github.com/repos/${repo}/issues/${issueNumber}/assignees`, {
@@ -136,11 +136,22 @@ export function githubClaimIo(token: string = process.env.GITHUB_TOKEN ?? "", ti
         body: JSON.stringify({ assignees: [login] }),
         signal: AbortSignal.timeout(timeoutMs),
       });
-      return r.ok;
+      if (!r.ok) return false;
+      return assigneeWriteLanded(method, await r.json(), login);
     } catch {
       return false;
     }
   }
+}
+
+/** GitHub silently ignores an assignee change it is not allowed to make and still answers 2xx (PR #1669
+ *  review), so a write only counts when the RETURNED issue shows it: our login present after a POST,
+ *  absent after a DELETE. An unreadable response is never a success. */
+export function assigneeWriteLanded(method: "POST" | "DELETE", response: unknown, login: string): boolean {
+  const logins = loginsOf(response);
+  if (logins === null) return false;
+  const present = logins.some((a) => a.toLowerCase() === login.toLowerCase());
+  return method === "POST" ? present : !present;
 }
 
 /** The durable record of which run added which assignment (`issue_claims`, migration 240). Ownership is
@@ -157,6 +168,9 @@ export interface ClaimLedger {
   /** The process instance that last acquired the row (`null` when unrecorded). A run key (`featureKey`)
    *  is reused by a replacement run, so this — not the run key — tells a stale job from the owner. */
   instance(runKey: string, repo: string, issueNumber: number): Promise<string | null>;
+  /** The run's CURRENT process instance (`null` when unknown). An acquiring job from any other instance
+   *  is stale (a cancelled run's delayed job) and must never take or re-own the claim. */
+  currentInstance?(runKey: string): Promise<string | null>;
 }
 
 /** Where a claim lives in the ledger: both or neither are given. */
@@ -221,6 +235,13 @@ async function claimIssueUnlocked(
   opts: { takeover?: boolean; claimedByUs?: boolean; ref?: ClaimRef },
 ): Promise<ClaimResult> {
   const ref = opts.ref;
+  // A delayed job from a cancelled/replaced instance must never assign or re-own the row (PR #1669
+  // review): validated under the claim lock, before any read or write. A replacement whose instance IS
+  // the current one takes ownership normally.
+  if (ref?.instance && ref.ledger.currentInstance) {
+    const current = await ref.ledger.currentInstance(ref.runKey);
+    if (current !== null && current !== ref.instance) return { outcome: "unknown", holders: [], claimedByUs: false };
+  }
   const ledgerState = ref ? await ref.ledger.state(ref.runKey, repo, issueNumber) : null;
   const prior = opts.claimedByUs === true || ledgerState === "claiming" || ledgerState === "held" || ledgerState === "release_pending";
   const self = await io.viewerLogin();
@@ -263,6 +284,9 @@ async function claimIssueUnlocked(
     if (ref) await ref.ledger.mark(ref.runKey, repo, issueNumber, removed ? "released" : "release_pending");
     return { outcome: "held", holders: contenders, claimedByUs: !removed };
   }
+  // Never certify an assignment the verification read does not show (PR #1669 review): leave the row
+  // `claiming` so a replay re-verifies.
+  if (!after.some((a) => a.toLowerCase() === me)) return { outcome: "unknown", holders: [], claimedByUs: true };
   if (ref) await ref.ledger.mark(ref.runKey, repo, issueNumber, "held", ref.instance);
   return { outcome: "claimed", holders: [], claimedByUs: true };
 }
