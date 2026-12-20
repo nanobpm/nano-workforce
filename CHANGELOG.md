@@ -1,3 +1,9 @@
+## [0.300.0](https://github.com/nanobpm/nano-workforce/compare/v0.299.0...v0.300.0) (2026-12-20)
+
+### Features
+
+* **merge-loop:** resolve base conflicts by merging, not rebasing, unless the repo requires linear history ([#1538](https://github.com/nanobpm/nano-workforce/issues/1538)) ([72b8f75](https://github.com/nanobpm/nano-workforce/commit/72b8f75303875619f60af9d0cd7566617ff32c3b)), closes [#1537](https://github.com/nanobpm/nano-workforce/issues/1537) [#1537](https://github.com/nanobpm/nano-workforce/issues/1537) [#1537](https://github.com/nanobpm/nano-workforce/issues/1537) [#1537](https://github.com/nanobpm/nano-workforce/issues/1537)
+
 ## [0.299.0](https://github.com/nanobpm/nano-workforce/compare/v0.298.1...v0.299.0) (2026-12-19)
 
 ### Features
