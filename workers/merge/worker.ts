@@ -342,7 +342,28 @@ export function makeHandler(deps: {
     const rows = await app.data
       .table<{ pr_key: string; status: string | null; process_key: string | null; fresh_head_run_head: string | null }>("pull_requests", "pr_key")
       .find({ pr_key: prKey });
-    const row = rows[0];
+    const baseRow = rows[0];
+    // ONE fresh snapshot (PR #1673 review): owner, marker and liveness are all read from the SAME
+    // tracking-view row (falling back to the base row only when the view row is absent), so a
+    // resubmission or a poller release landing between two reads can never pair a stale owner/marker
+    // with fresh liveness. An ordinary cancellation leaves the BASE status unchanged and derives
+    // `abandoned` only in the view, so liveness must come from the view's `derived_status`.
+    const tracked =
+      baseRow == null
+        ? undefined
+        : (
+            await app.data
+              .table<{ pr_key: string; derived_status: string | null; process_key: string | null; fresh_head_run_head: string | null }>(
+                "pull_requests__tracking",
+                "pr_key",
+              )
+              .find({ pr_key: prKey })
+          )[0];
+    const row = baseRow == null ? undefined : tracked == null ? baseRow : {
+            ...baseRow,
+            process_key: tracked.process_key !== undefined ? tracked.process_key : baseRow.process_key,
+            fresh_head_run_head: tracked.fresh_head_run_head !== undefined ? tracked.fresh_head_run_head : baseRow.fresh_head_run_head,
+          };
     // OWNERSHIP (PR #1673 review): a merge job whose run was replaced (`process_key` advanced by a
     // resubmit) is a stale straggler — it must neither reopen the PR nor abandon the replacement run.
     const ownerKey = row?.process_key == null ? "" : String(row.process_key).trim();
@@ -354,18 +375,15 @@ export function makeHandler(deps: {
     // Only a LIVE owner holding a CONFIRMED-close marker may reopen: an intent-only marker (the close
     // never provably landed) or a terminal/cancelled run never authorises reopening a closed PR.
     // `converged` is not excluded: the merge stage legitimately runs on a converged row.
-    // PR #1673 review: an ordinary cancellation leaves the BASE status unchanged and derives `abandoned`
-    // only in the tracking VIEW, so liveness reads the view's `derived_status` (falling back to the base
-    // status only when the view row is absent).
-    const tracked = row == null ? undefined : (await app.data.table<{ pr_key: string; derived_status: string | null }>("pull_requests__tracking", "pr_key").find({ pr_key: prKey }))[0];
     const liveStatus = tracked?.derived_status ?? row?.status ?? null;
     const ownerLive = row != null && liveStatus !== "abandoned" && liveStatus !== "merged";
     const nwfClosedHead = ownerLive && isReopenCloseConfirmed(row?.fresh_head_run_head) ? parseReopenPending(row?.fresh_head_run_head ?? null) : null;
     if (nwfClosedHead === null && ownerLive && parseReopenPending(row?.fresh_head_run_head ?? null) !== null) {
       // An intent-only marker survives only an UNKNOWN close outcome (a disproven close releases it): the
       // close may have been nwf's own, so neither reopen (no proof) nor abandon (it may be finished work).
+      // Skip escalation only on a POSITIVE OPEN/MERGED re-check: an unreadable state escalates.
       const again = classifyPrLiveness(await readPrState(repo, prNumber).catch(() => null));
-      if (again !== "closed") return { mergeStatus: "retry", mergeCooldown: true };
+      if (again === "open" || again === "merged") return { mergeStatus: "retry", mergeCooldown: true };
       return {
         mergeStatus: "blocked",
         status: "blocked",
@@ -393,7 +411,8 @@ export function makeHandler(deps: {
       // Another actor may have reopened and merged it during the retry window: re-check before
       // escalating so a merged PR takes the merged short-circuit on the retry instead.
       const after = classifyPrLiveness(await readPrState(repo, prNumber).catch(() => null));
-      if (after !== "closed") return { mergeStatus: "retry", mergeCooldown: true };
+      // Only a POSITIVE OPEN/MERGED re-check skips escalation; `unknown` must not cycle silently.
+      if (after === "open" || after === "merged") return { mergeStatus: "retry", mergeCooldown: true };
       return {
         mergeStatus: "blocked",
         status: "blocked",

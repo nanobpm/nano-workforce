@@ -571,6 +571,52 @@ for (const [label, extra, jobKey, tracking] of [
   });
 }
 
+test("pr.merge: owner + marker come from the SAME fresh tracking row as liveness — a replaced owner in the view never reopens (PR #1673 review)", async () => {
+  await withGithub(
+    (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, state: "closed", mergeable_state: "clean" })) : null),
+    async () => {
+      const { app, stores } = fakeApp();
+      stores.pull_requests.push({ pr_key: "acme/widgets#13", repo: "acme/widgets", number: 13, status: "merging", process_key: "run-1", fresh_head_run_head: "reopen-closed:h1" });
+      (stores.pull_requests__tracking ??= []).push({ pr_key: "acme/widgets#13", derived_status: "merging", process_key: "run-2", fresh_head_run_head: "h2" });
+      let asked = 0;
+      const h = makeHandler({
+        readReview: async () => null,
+        readHeadSha: async () => null,
+        readPrState: async () => ({ merged: false, state: "closed" }) as any,
+        reopen: async () => {
+          asked++;
+          return true;
+        },
+      });
+      const out = (await h({ processInstanceKey: "run-1", variables: { prKey: "acme/widgets#13", repo: "acme/widgets", prNumber: 13 } } as any, app)) as Record<string, unknown>;
+      assertEquals([asked, out.mergeStatus], [0, "abandoned"]);
+      assertEquals(stores.merges.filter((r) => r.outcome === "abandoned").length, 0);
+    },
+  );
+});
+
+for (const marker of ["reopen-closed:h1", "reopen-pending:h1"]) {
+  test(`pr.merge: an UNREADABLE re-check escalates instead of cycling silently (${marker}) — PR #1673 review`, async () => {
+    await withGithub(
+      (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, state: "closed", mergeable_state: "clean" })) : null),
+      async () => {
+        const { app, stores } = fakeApp();
+        stores.pull_requests.push({ pr_key: "acme/widgets#13", repo: "acme/widgets", number: 13, status: "merging", fresh_head_run_head: marker });
+        const h = makeHandler({
+          readReview: async () => null,
+          readHeadSha: async () => null,
+          readPrState: async () => {
+            throw new Error("unreadable");
+          },
+          reopen: async () => false,
+        });
+        const out = (await h({ variables: { prKey: "acme/widgets#13", repo: "acme/widgets", prNumber: 13 } } as any, app)) as Record<string, unknown>;
+        assertEquals(out.mergeStatus, "blocked");
+      },
+    );
+  });
+}
+
 test("pr.merge: a stale merge job (replaced owner) neither reopens nor abandons the replacement run — PR #1673 review", async () => {
   await withGithub(
     (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, state: "closed", mergeable_state: "clean" })) : null),
