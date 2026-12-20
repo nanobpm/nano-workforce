@@ -1547,6 +1547,10 @@ components:
       type: object
       description: A compute-attribution read (issue 1558, app/computeAttribution.ts). CPU/wall figures are null when nothing in the bucket was measured (unknown, not zero); `coverage` states measured vs unmeasured executions; `model` is always null (not recorded by any existing identifier).
       additionalProperties: true
+    ComputeGuidance:
+      type: object
+      description: Repository command cost profiles (issue 1561, app/computeGuidance.ts) — versioned, over the last 30 days. Per known command family/kind/scope it reports commands, measured, coverage, median CPU seconds and P95 per-command RSS; scope comparisons are suppressed (stale, partial, sparse, low-coverage, incomparable) unless thresholds hold. Labels are classifier enums, statements fixed templates; price never implies equivalent verification, cache state or correctness.
+      additionalProperties: true
     GithubUsageSummary:
       type: object
       description: GitHub quota spend for one pool over a range (issue 1345) — pool burn against its limit, split into nwf by site, agents by command/job type/host, and unattributed; top spenders; exhausted / rate-limited hours.
@@ -7253,6 +7257,47 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ComputeCollection"
+        "401":
+          description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+  /compute/guidance:
+    get:
+      operationId: getComputeGuidance
+      x-cli:
+        command: [compute, guidance]
+        audience: operator
+      # x-mcp exclusion (issue 1561): an operator read. Guidance must not reach agents until the
+      # separate default-off activation experiment (issue 1562) opts in.
+      x-mcp:
+        exclude: true
+      summary: Advisory command cost profiles for one repository (issue 1561) — observation window, count, coverage, median CPU and P95 command RSS by known command category and scope, and threshold-gated scope comparisons. Never injected into prompts.
+      security:
+        - hookSecret: []
+        - {}
+      parameters:
+        - name: repo
+          in: query
+          required: true
+          schema:
+            type: string
+          example: "owner/repo"
+          description: "The repository, owner/repo."
+      responses:
+        "200":
+          description: The repository's guidance profiles.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ComputeGuidance"
+        "400":
+          description: Missing or invalid repo.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
         "401":
           description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
           content:

@@ -50,3 +50,14 @@ test("compute doors require the shared secret when one is set", async () => {
     delete process.env.NANO_PR_WEBHOOK_SECRET;
   }
 });
+
+test("getComputeGuidance validates repo and returns the versioned read", async () => {
+  const { default: guidance } = await import("./getComputeGuidance.ts");
+  const a = app();
+  const ok = (await guidance(input({ repo: "o/r" }) as never, a)) as Res;
+  assertEquals(ok.status, 200);
+  assertEquals(ok.body.version, "compute-guidance.v1");
+  assertEquals(ok.body.suppressed, "stale");
+  assertEquals(((await guidance(input({ repo: "o/r; drop" }) as never, a)) as Res).status, 400);
+  assertEquals(((await guidance(input({}) as never, a)) as Res).status, 400);
+});

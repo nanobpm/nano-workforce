@@ -66,6 +66,7 @@ const EXPECTED_EXCLUDED = [
   "ingestGithubAgentCalls",
   "getComputeAgent",
   "getComputeDeliveries",
+  "getComputeGuidance",
   // #364: the Velocity chart's browser read, bucketed by the browser's timezone header — a page door, not an agent tool.
   "getMergesPerDay",
 ];
