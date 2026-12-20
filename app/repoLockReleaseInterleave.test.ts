@@ -36,8 +36,10 @@ function waiterRun(raw: DatabaseSync) {
 const row = (raw: DatabaseSync, key: string) => raw.prepare(`SELECT state, process_key FROM repo_locks WHERE run_key = ?`).get(key) as { state: string; process_key: string | null };
 
 /** A PR handoff: the successor incarnation takes ownership of the PR run and adopts its hold. */
-async function handoff(w: ReturnType<typeof world>, to: string): Promise<void> {
+async function handoff(w: ReturnType<typeof world>, to: string, observe?: (releasedFirst: boolean) => void): Promise<void> {
   await withRepoLock(REPO, async () => {
+    // Observed inside the repo mutex, independently of the tombstone's binding: did the release land first?
+    observe?.(row(w.raw, PR).state === "released");
     w.raw.prepare(`UPDATE pull_requests SET process_key = ? WHERE pr_key = ?`).run(to, PR);
   });
   await rebindRepoLock(w.data, { repo: REPO, runKey: PR, processKey: to });
@@ -82,15 +84,22 @@ test("issue #1619: release, handoff and a redelivered acquire fired CONCURRENTLY
   for (let i = 0; i < 25; i++) {
     const w = await setup();
     // Interleave start order across iterations; the repo mutex serialises them in some order.
+    let releasedFirst: boolean | undefined;
     const ops = [
       () => releaseRepoLock(w.data, w.engine, { repo: REPO, runKey: PR, releaseImplicit: true }),
-      () => handoff(w, "p-pr2"),
+      () => handoff(w, "p-pr2", (r) => (releasedFirst = r)),
     ];
     if (i % 2) ops.reverse();
     await Promise.all(ops.map((f) => f()));
-    // The redelivered acquire comes from whichever incarnation the tombstone was bound to.
-    const bound = row(w.raw, PR).process_key;
-    assertEquals((await acquireRepoLock(w.data, w.engine, { repo: REPO, runKey: PR, mode: "shared", processKey: bound ?? "p-pr1" })).granted, false);
+    // The release-time owner is established from the observed order, NOT read back from the tombstone,
+    // so an incorrect binding fails here instead of being replayed as if it were correct.
+    assertEquals(typeof releasedFirst, "boolean");
+    const owner = releasedFirst ? "p-pr1" : "p-pr2";
+    assertEquals(row(w.raw, PR).process_key, owner);
+    // Redeliveries from BOTH incarnations (the release-time owner and the other) must be refused.
+    for (const pk of [owner, owner === "p-pr1" ? "p-pr2" : "p-pr1"]) {
+      assertEquals((await acquireRepoLock(w.data, w.engine, { repo: REPO, runKey: PR, mode: "shared", processKey: pk })).granted, false);
+    }
     assertReleaseHolds(w);
   }
 });
