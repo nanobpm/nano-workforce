@@ -8,7 +8,7 @@
 import type { AppJobHandler } from "@nanobpm/urban";
 import { classifyParent, type ProbeVerdict, prerequisiteQuestion, recordPrerequisite, resumeNudge, settlePrerequisite } from "../../app/featurePrerequisite.ts";
 import { fetchPrState } from "../../app/github.ts";
-import { classifyGithubError } from "../../app/githubTransient.ts";
+import { classifyGithubError, retryingGithubWorker } from "../../app/githubTransient.ts";
 import { parsePr } from "../../app/prParse.ts";
 
 interface In {
@@ -73,4 +73,4 @@ function unreadable(err: unknown, log: { warn: (m: string, d?: Record<string, un
   return null;
 }
 
-export default makeHandler((repo, n, fresh) => fetchPrState(repo, n, process.env.GITHUB_TOKEN ?? "", { fresh }));
+export default retryingGithubWorker(makeHandler((repo, n, fresh) => fetchPrState(repo, n, process.env.GITHUB_TOKEN ?? "", { fresh })));
