@@ -427,6 +427,16 @@ marker on its own line:
 Without it, your own reply is mistaken for unacknowledged operator feedback and blocks
 convergence. Never add it to text a human wrote.
 
+On an in-thread reply to a finding you **fixed or declined** (a thread you consider closed), also
+add this line just above the attribution marker, so the app can resolve the thread for you if you
+did not:
+
+```
+<!-- nano-disposition: closed -->
+```
+
+Never add it to a reply on a *needs human input* thread — that thread must stay open.
+
 <!-- push-contract:begin -->
 ## Git and GitHub access — commit, don't push (the supervisor pushes)
 

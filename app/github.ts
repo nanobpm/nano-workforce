@@ -335,6 +335,9 @@ export async function fetchPrReviews(
 
 /** One PR review thread, narrowed to what the convergence gate needs. */
 export interface ReviewThread {
+  /** The thread's GraphQL node id (issue #1629: needed to `resolveReviewThread`). Optional — absent on
+   * fixtures/reads that don't carry it, which makes the thread un-resolvable by the app (left as-is). */
+  id?: string;
   isResolved: boolean;
   path: string | null;
   bodies: string[];
@@ -343,6 +346,11 @@ export interface ReviewThread {
    * on reads/fixtures that don't carry it, which classifies the thread as non-operator (unchanged). */
   rootLogin?: string | null;
   rootAssociation?: string | null;
+  /** The LAST comment's author login / `authorAssociation` (issue #1629: the app only auto-resolves a
+   * thread whose closing reply came from a trusted author — the attribution marker alone is editable,
+   * spoofable comment text). Optional — absent ⇒ untrusted (fail closed). */
+  lastLogin?: string | null;
+  lastAssociation?: string | null;
   /** Every comment's REST `databaseId` (issue #1018: links a review-summary finding's
    * `#discussion_r<id>` anchor to its live thread). Decimal STRINGS sourced from GraphQL
    * `fullDatabaseId` (a BigInt scalar) so ids above 2^31-1 — which the deprecated `Int` `databaseId`
@@ -864,6 +872,7 @@ export interface ReviewThreadsResponse {
         reviewThreads?: {
           pageInfo?: { hasNextPage?: boolean; endCursor?: string | null };
           nodes?: {
+            id?: string | null;
             isResolved?: boolean;
             path?: string | null;
             comments?: { pageInfo?: { hasNextPage?: boolean } | null; nodes?: { databaseId?: number | null; fullDatabaseId?: string | number | null; body?: string; authorAssociation?: string | null; author?: { login?: string | null } | null }[] };
@@ -898,7 +907,9 @@ export function parseReviewThreadsPage(payload: ReviewThreadsResponse): ReviewTh
     threads: nodes.map((t) => {
       const comments = t.comments?.nodes ?? [];
       const root = comments[0];
+      const last = comments[comments.length - 1];
       return {
+        ...(typeof t.id === "string" && t.id !== "" ? { id: t.id } : {}),
         isResolved: !!t.isResolved,
         path: t.path ?? null,
         bodies: comments.map((c) => c.body ?? ""),
@@ -911,6 +922,8 @@ export function parseReviewThreadsPage(payload: ReviewThreadsResponse): ReviewTh
         })(),
         ...(root?.author?.login ? { rootLogin: root.author.login } : {}),
         ...(root?.authorAssociation ? { rootAssociation: root.authorAssociation } : {}),
+        ...(last?.author?.login ? { lastLogin: last.author.login } : {}),
+        ...(last?.authorAssociation ? { lastAssociation: last.authorAssociation } : {}),
         ...(t.comments?.pageInfo?.hasNextPage === true ? { commentsTruncated: true } : {}),
       };
     }),
@@ -935,7 +948,7 @@ export async function fetchReviewThreads(
   const [owner, name] = repo.split("/");
   const query = withRateLimitCost(
     "query($o:String!,$r:String!,$n:Int!,$after:String){repository(owner:$o,name:$r){pullRequest(number:$n){" +
-      "reviewThreads(first:100,after:$after){pageInfo{hasNextPage endCursor}nodes{isResolved path comments(first:100){pageInfo{hasNextPage}nodes{fullDatabaseId databaseId body authorAssociation author{login}}}}}}}}",
+      "reviewThreads(first:100,after:$after){pageInfo{hasNextPage endCursor}nodes{id isResolved path comments(first:100){pageInfo{hasNextPage}nodes{fullDatabaseId databaseId body authorAssociation author{login}}}}}}}}",
   );
   const mode = githubTransport();
   const useGh = mode === "gh" || (mode === "auto" && (await isGhAvailable()));
@@ -980,6 +993,46 @@ export async function fetchReviewThreads(
   }
   // Exceeded the page cap and GitHub still reports more — unverifiable, fail closed.
   return null;
+}
+
+/** Fetch ONE review thread by its GraphQL node id (issue #1629 review: the per-mutation revalidation
+ * reads just the thread it is about to resolve, not the whole PR). `null` when no transport is usable
+ * or the node is missing/not a review thread (fail closed); THROWS on a transport failure so a
+ * transient error reaches the caller's retry handling instead of being mistaken for state. */
+export async function fetchReviewThreadById(threadId: string, token: string): Promise<ReviewThread | null> {
+  const query = withRateLimitCost(
+    "query($id:ID!){node(id:$id){... on PullRequestReviewThread{id isResolved path comments(first:100){pageInfo{hasNextPage}nodes{fullDatabaseId databaseId body authorAssociation author{login}}}}}}",
+  );
+  const mode = githubTransport();
+  const useGh = mode === "gh" || (mode === "auto" && (await isGhAvailable()));
+  if (!useGh && !token) return null;
+  let payload: unknown;
+  if (useGh) {
+    payload = JSON.parse(await runGh(["api", "graphql", "-f", `query=${query}`, "-f", `id=${threadId}`], { site: "github.fetch-review-thread" }));
+    throwOnGraphqlErrors(payload);
+  } else {
+    const r = await githubFetch("https://api.github.com/graphql", { site: "github.fetch-review-thread",
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ query, variables: { id: threadId } }),
+    });
+    if (!r.ok) throw await githubHttpErrorFrom(r);
+    payload = await r.json();
+    throwOnGraphqlErrors(payload, r.headers);
+  }
+  return parseReviewThreadNode(payload);
+}
+
+/** Parse a `node(id:)` review-thread payload into a {@link ReviewThread}; `null` when absent. Pure. */
+export function parseReviewThreadNode(payload: unknown): ReviewThread | null {
+  if (!isRecord(payload) || !isRecord(payload.data) || !isRecord(payload.data.node)) return null;
+  const node = payload.data.node;
+  if (typeof node.id !== "string" || node.id === "" || typeof node.isResolved !== "boolean") return null;
+  const parsed = parseReviewThreadsPage({
+    // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
+    data: { repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage: false }, nodes: [node as never] } } } },
+  });
+  return parsed?.threads[0] ?? null;
 }
 
 // ── Copilot re-request (review-wait liveness) ───────────────────────────────
@@ -1915,6 +1968,35 @@ export async function cancelPendingAutoMerge(
   }
   const after = await readNativeMergeArm(call, repo, number);
   return after !== undefined && !after.armed;
+}
+
+/** Resolve ONE review thread by its GraphQL node id (`resolveReviewThread`, issue #1629). `true` when
+ * GitHub confirms the thread resolved, `false` on a refused/errored mutation, `null` with no usable
+ * transport. Never throws. Runs under the PR write fence (`withPrWrite`) so a snapshot cached before
+ * the resolution is dropped and no merge poll reuses the stale unresolved-thread count. */
+export async function resolveReviewThread(
+  repo: string,
+  number: number | string,
+  threadId: string,
+  token: string,
+  timeoutMs = 15_000,
+): Promise<boolean | null> {
+  return await withPrWrite(repo, number, () => resolveReviewThreadUnfenced(threadId, token, timeoutMs));
+}
+
+async function resolveReviewThreadUnfenced(threadId: string, token: string, timeoutMs: number): Promise<boolean | null> {
+  const call = await strictGraphql(token, timeoutMs);
+  if (call === null) return null;
+  try {
+    const res = await call("mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{isResolved}}}", { id: threadId });
+    const thread =
+      isRecord(res) && isRecord(res.data) && isRecord(res.data.resolveReviewThread) && isRecord(res.data.resolveReviewThread.thread)
+        ? res.data.resolveReviewThread.thread
+        : null;
+    return thread !== null && thread.isResolved === true;
+  } catch {
+    return false;
+  }
 }
 
 type StrictGraphql = (query: string, vars: Record<string, string | number>) => Promise<unknown>;
