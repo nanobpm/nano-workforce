@@ -30,7 +30,7 @@ import { FRICTION_SUMMARY_ELEMENT, FRICTION_SUMMARY_FORM } from "./friction.ts";
 import { assessmentHeadFromQuestion, isEscalationContextUnavailable, isStewardAgentId } from "./humanAssessment.ts";
 import { ISSUE_LABELLING_REVIEW_ELEMENT } from "./issueLabelling.ts";
 import { withMergePolicyLock } from "./mergePolicyLock.ts";
-import { RELEASE_APPROVAL_ELEMENT } from "./releaseGate.ts";
+import { RELEASE_APPROVAL_ELEMENT, releaseApprovalRejection } from "./releaseGate.ts";
 import { mayAutoReplayAdjudication } from "./scopeDecision.ts";
 import { serialTx } from "./serialTx.ts";
 import { TRIAGE_REVIEW_ELEMENT, TRIAGE_REVIEW_FORM } from "./triage.ts";
@@ -892,6 +892,10 @@ export async function completeEscalationAsHuman(
 
   const invalid = validateEscalationVariables(resolved.elementId, input.variables);
   if (invalid) return { ok: false, reason: invalid };
+  if (resolved.elementId === RELEASE_APPROVAL_ELEMENT) {
+    const rejected = await releaseApprovalRejection(data, resolved.processInstanceKey ?? "", input.variables);
+    if (rejected) return { ok: false, reason: rejected };
+  }
 
   const { completionId } = await completeUserTaskAttributed(
     data,

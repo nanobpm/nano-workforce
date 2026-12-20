@@ -18,6 +18,7 @@ import {
   releaseGates,
   releaseGatesTracking,
   setReleaseGateGithubFactory,
+  releaseApprovalRejection,
   releaseGateIssueNumbers,
   validateReleaseDecision,
 } from "./releaseGate.ts";
@@ -92,6 +93,23 @@ test("#1359 approval mode: a deferred follow-up merged since the last release bl
   await app.settle();
   const done = await releaseGates(app.db).get(gateKey);
   assertEquals([done?.status, done?.decision, done?.triage], ["blocked", "block", "#10 carried forward"]);
+});
+
+test("#1359 the release-approval guard rejects incomplete triage BEFORE the human task completes", async () => {
+  const app = await boot([issue(10, 1), issue(11, 2)]);
+  const db = app.db.source().db;
+  db.run(
+    "INSERT INTO deferred_followups (issue_key, repo, issue_number, issue_url, title, state, filed_at, updated_at) VALUES (?, ?, 12, 'u', 't', 'open', ?, ?)",
+    [`${REPO}#12`, REPO, "2026-12-01T00:00:00Z", "2026-12-01T00:00:00Z"],
+  );
+  const { processInstanceKey } = await start(app);
+  await app.settle();
+  const ok = { releaseDecision: "approve", releaseTriage: "#10 fixed" };
+  assertEquals(await releaseApprovalRejection(app.db, processInstanceKey, ok), null);
+  assert((await releaseApprovalRejection(app.db, processInstanceKey, { releaseDecision: "approve", releaseTriage: "#99 fixed" }))?.includes("#99"));
+  assert((await releaseApprovalRejection(app.db, processInstanceKey, { releaseDecision: "approve", releaseTriage: "#10 waived" }))?.includes("reason"));
+  assert((await releaseApprovalRejection(app.db, processInstanceKey, { releaseDecision: "approve", releaseTriage: 42 }))?.includes("required"));
+  assert(await releaseApprovalRejection(app.db, "no-such-instance", ok), "fails closed with no gate row");
 });
 
 test("#1359 notes mode: no human task; the items become a Known limitations section", async () => {

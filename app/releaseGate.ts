@@ -222,6 +222,28 @@ export function validateReleaseDecision(
   return { decision: d, triage: t };
 }
 
+/** Pre-completion guard (issue #1359 review): validate a release-approval form submission against
+ *  the gate's collected issues BEFORE the human task completes, so an incomplete triage is returned
+ *  to the operator as an input error with the task still open — never closed and then wedged on the
+ *  record step's (retained) worker-side validation. Returns the rejection reason, or null when valid.
+ *  Fails closed: no gate row for the instance is itself a rejection. */
+export async function releaseApprovalRejection(
+  data: DataLayer,
+  processInstanceKey: string,
+  variables: Record<string, unknown>,
+): Promise<string | null> {
+  const [row] = await releaseGates(data).find({ process_key: processInstanceKey });
+  if (!row) return `no release gate is recorded for process instance ${processInstanceKey}`;
+  const str = (v: unknown): string | null => (typeof v === "string" ? v : null);
+  try {
+    validateReleaseDecision(str(variables.releaseDecision), str(variables.releaseTriage), releaseGateIssueNumbers(row.listing));
+    return null;
+  } catch (e) {
+    if (e instanceof ReleaseGateInputError) return e.message;
+    throw e;
+  }
+}
+
 /** The record step: stamp the validated human decision and triage on the gate row. */
 export async function recordReleaseGateDecision(
   data: DataLayer,
