@@ -146,6 +146,12 @@ function bound<T>(all: readonly T[], limit: number): Bounded<T> {
   return { items: all.slice(0, limit), total: all.length, truncated: all.length > limit };
 }
 
+/** The ONE cap normalizer: a non-finite cap (NaN/±Infinity) falls back to the default, then floors at 1,
+ * so no caller can silently empty a list (review #1694). */
+function normalizeCap(raw: number | undefined, fallback: number): number {
+  return raw !== undefined && Number.isFinite(raw) ? Math.max(1, Math.floor(raw)) : fallback;
+}
+
 const asc = (a: number, b: number): number => a - b;
 
 /** Logical depth per issue (roots 0; else 1 + max predecessor depth) and the best predecessor on the
@@ -177,7 +183,7 @@ function depths(intent: NormalizedIssueIntent): { depth: Map<number, number>; vi
 /** Project the compact plan from a SUCCESSFUL preview. Pure and deterministic: every list is ordered by
  * issue number, so reordering the input array does not change the projection (except `path`). */
 export function projectIssueIntentPlan(preview: IssueIntentPreview, options: IssueIntentPlanOptions = {}): IssueIntentPlan {
-  const limit = Math.max(1, Math.floor(options.limit ?? DEFAULT_PLAN_LIST_LIMIT));
+  const limit = normalizeCap(options.limit, DEFAULT_PLAN_LIST_LIMIT);
   const { intent, lowered, compiled } = preview;
   const { depth, via } = depths(intent);
   const sorted = [...intent.issues].sort((a, b) => a.issue - b.issue);
@@ -265,7 +271,7 @@ export function projectIssueIntentPlan(preview: IssueIntentPreview, options: Iss
 
 /** Attach correction hints to preview errors, keeping their codes/paths, bounded. */
 export function diagnoseIssueIntentErrors(errors: readonly IssueIntentPreviewError[], errorLimit = DEFAULT_PLAN_ERROR_LIMIT): IssueIntentPlanFailure {
-  return { ok: false, errors: bound(errors.map((e) => ({ ...e, hint: hintFor(e) })), Math.max(1, Math.floor(errorLimit))) };
+  return { ok: false, errors: bound(errors.map((e) => ({ ...e, hint: hintFor(e) })), normalizeCap(errorLimit, DEFAULT_PLAN_ERROR_LIMIT)) };
 }
 
 /** Validate, lower, compile and project an intent into the compact plan — or bounded, hinted diagnostics. */

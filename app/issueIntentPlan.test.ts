@@ -191,3 +191,17 @@ test("capped side effects are ordered by numeric issue, not lexicographic node i
   const all = okPlan(await planIssueIntent(intentOf([2, 10]), { limit: 50 })).sideEffects.effects.items.map((e) => e.issue);
   assertEquals(all, [...all].sort((a, b) => (a ?? Infinity) - (b ?? Infinity)));
 });
+
+test("non-finite limit/errorLimit fall back to the defaults instead of emptying lists (review #1694)", async () => {
+  for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+    const p = okPlan(await planIssueIntent(intentOf([1, 2, 3]), { limit: bad }));
+    assertEquals(p.roots.items, [1, 2, 3]);
+    assert(!p.roots.truncated);
+    const f = diagnoseIssueIntentErrors(
+      [{ code: "x", path: "$", message: "m" } as Parameters<typeof diagnoseIssueIntentErrors>[0][number]],
+      bad,
+    );
+    assertEquals(f.errors.items.length, 1);
+    assert(!f.errors.truncated);
+  }
+});
