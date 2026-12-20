@@ -5238,6 +5238,9 @@ export async function fetchGithubRequiredChecks(repo: string, token: string): Pr
 
 /** Max pages (100 runs each) of merge-group runs scanned since an enqueue. */
 const MERGE_GROUP_RUN_MAX_PAGES = 10;
+/** Bounded page budget for a failing job's check-run annotations (100 per page): a failure annotation
+ * past the first page (behind warnings/notices) is still evidence (issue #1433 review). */
+const MERGE_GROUP_ANNOTATION_MAX_PAGES = 5;
 
 /** Pure: a run/job conclusion that evicts a merge group — `failure` or `timed_out` (issue #1391). */
 export function isMergeGroupFailureConclusion(conclusion: string | null | undefined): boolean {
@@ -5254,7 +5257,7 @@ export async function fetchMergeGroupFailures(
   prNumber: number | string,
   since: string | null,
   token: string,
-): Promise<{ failures: { name: string; excerpt: string; workflowId?: string }[]; group: string } | null> {
+): Promise<{ failures: { name: string; excerpt: string; workflowId?: string }[]; group: string; complete: boolean } | null> {
   const get = async (path: string, raw = false): Promise<string | null> => {
     if (await useGh()) return await runGh(["api", path], { site: "github.fetch-merge-group-failures", timeoutMs: 30_000 });
     if (!token) return null;
@@ -5265,17 +5268,19 @@ export async function fetchMergeGroupFailures(
     if (!r.ok) throw await githubHttpErrorFrom(r);
     return await r.text();
   };
-  // Page through EVERY completed merge-group run since the enqueue (a fixed repository-wide page
-  // could hide this PR's group behind newer unrelated failures), keeping the failed ones — `failure`
-  // AND `timed_out`: a group whose required check keeps timing out is an eviction too.
+  // Page through EVERY merge-group run since the enqueue (a fixed repository-wide page could hide
+  // this PR's group behind newer unrelated failures), keeping the failed ones — `failure` AND
+  // `timed_out`: a group whose required check keeps timing out is an eviction too — AND the still
+  // active ones (issue #1433): a run whose failing job already completed while a sibling job still
+  // runs carries that job's evidence now; its failing jobs are picked per job below.
   const sinceMs = since === null ? Number.NEGATIVE_INFINITY : Date.parse(since);
   const createdQ = since !== null && Number.isFinite(sinceMs) ? `&created=${encodeURIComponent(`>=${new Date(sinceMs).toISOString()}`)}` : "";
-  const runs: { id?: number; workflow_id?: number; head_branch?: string; created_at?: string; conclusion?: string | null }[] = [];
+  const runs: { id?: number; workflow_id?: number; head_branch?: string; created_at?: string; status?: string | null; conclusion?: string | null }[] = [];
   for (let page = 1; page <= MERGE_GROUP_RUN_MAX_PAGES; page++) {
-    const runsText = await get(`repos/${repo}/actions/runs?event=merge_group&status=completed&per_page=100&page=${page}${createdQ}`);
+    const runsText = await get(`repos/${repo}/actions/runs?event=merge_group&per_page=100&page=${page}${createdQ}`);
     if (runsText === null) return null;
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
-    const batch = (JSON.parse(runsText) as { workflow_runs?: { id?: number; workflow_id?: number; head_branch?: string; created_at?: string; conclusion?: string | null }[] }).workflow_runs ?? [];
+    const batch = (JSON.parse(runsText) as { workflow_runs?: { id?: number; workflow_id?: number; head_branch?: string; created_at?: string; status?: string | null; conclusion?: string | null }[] }).workflow_runs ?? [];
     runs.push(...batch);
     if (batch.length < 100) break;
   }
@@ -5283,7 +5288,7 @@ export async function fetchMergeGroupFailures(
     (r) =>
       typeof r.id === "number" &&
       (r.head_branch ?? "").startsWith("gh-readonly-queue/") &&
-      isMergeGroupFailureConclusion(r.conclusion) &&
+      (isMergeGroupFailureConclusion(r.conclusion) || (r.status !== "completed" && r.status !== undefined && r.status !== null)) &&
       !(Date.parse(r.created_at ?? "") < sinceMs),
   );
   if (recent.length === 0) return null;
@@ -5293,24 +5298,59 @@ export async function fetchMergeGroupFailures(
   const group = chosen[0].head_branch ?? "";
   // Every failed workflow run of that ONE merge-group commit (several workflows may run per group).
   const failures: { name: string; excerpt: string; workflowId?: string }[] = [];
+  // `complete` is false while ANY run (or job) of the group is still active: a sibling may yet fail
+  // in this PR's own files, so the consumer must not finalize an innocence decision on it.
+  let complete = true;
   for (const run of chosen.filter((r) => r.head_branch === group)) {
+    if (run.status !== "completed") complete = false;
     const jobsText = await get(`repos/${repo}/actions/runs/${run.id}/jobs?per_page=100`);
-    if (jobsText === null) continue;
+    if (jobsText === null) {
+      complete = false;
+      continue;
+    }
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
     const jobs = (JSON.parse(jobsText) as { jobs?: { id?: number; name?: string; conclusion?: string | null }[] }).jobs ?? [];
     for (const job of jobs) {
+      if (job.conclusion === null || job.conclusion === undefined) complete = false;
       if (!isMergeGroupFailureConclusion(job.conclusion) || !job.name) continue;
-      let excerpt = "";
+      // Evidence (issue #1433): the job's check-run annotations (readable as soon as THAT job
+      // completes — a job id is its check-run id) plus its own log. An empty result is "evidence
+      // unavailable", never "names nobody": attribution then stays `unattributed` (counted).
+      const parts: string[] = [];
+      // Per-page best-effort: a later page that fails or is malformed stops pagination but keeps
+      // the evidence already read from earlier pages.
+      const all: unknown[] = [];
+      for (let page = 1; page <= MERGE_GROUP_ANNOTATION_MAX_PAGES; page++) {
+        let batch: unknown;
+        try {
+          const text = await get(`repos/${repo}/check-runs/${job.id}/annotations?per_page=100&page=${page}`);
+          if (text === null) break;
+          batch = JSON.parse(text);
+        } catch {
+          break;
+        }
+        if (!Array.isArray(batch)) break;
+        all.push(...batch);
+        if (batch.length < 100) break;
+      }
+      // Attribution reads EVERY fetched failure annotation (no line cap): a culprit line past the
+      // display limit must not be dropped (display clipping happens at the audit/prompt layer).
+      const ann = annotationExcerpt(JSON.stringify(all), Number.POSITIVE_INFINITY);
+      if (ann !== "") parts.push(ann);
       try {
-        const log = (await get(`repos/${repo}/actions/jobs/${job.id}/logs`, true)) ?? "";
-        excerpt = logExcerpt(log);
+        const log = logExcerpt((await get(`repos/${repo}/actions/jobs/${job.id}/logs`, true)) ?? "", Number.POSITIVE_INFINITY);
+        if (log !== "") parts.push(log);
       } catch {
         // best-effort: the check name alone still drives the decision
       }
+      const excerpt = parts.join("\n");
+      if (excerpt === "") console.warn(`[merge-group] ${repo} ${group} job ${job.name}: failure evidence unavailable (no annotations, empty log)`);
       failures.push(typeof run.workflow_id === "number" ? { name: job.name, excerpt, workflowId: String(run.workflow_id) } : { name: job.name, excerpt });
     }
   }
-  return { failures, group };
+  // Only active runs and none with a completed failing job yet: no failure evidence of OUR group.
+  if (failures.length === 0 && !chosen.some((r) => r.head_branch === group && isMergeGroupFailureConclusion(r.conclusion))) return null;
+  return { failures, group, complete };
 }
 
 /** Issue #1474: the live trial-merge runner behind `EvictionPorts.trialMergeAlone` — reads this PR's
@@ -5390,14 +5430,74 @@ export async function fetchTrialMergeAlone(
   return trialMergeFromPrRuns({ checks, mergeable, baseTipAt, jobs, incompleteRuns });
 }
 
+/** Pure (issue #1433): check-run annotations JSON → `path:line: message` lines, FAILURE level only
+ * (a warning/notice establishes nothing about who broke the group, so it never feeds attribution).
+ * A multiline message keeps its continuation lines (e.g. a migration-check header followed by the
+ * colliding filenames), within the `max`-line budget. */
+export function annotationExcerpt(json: string, max = 25): string {
+  if (json.trim() === "") return "";
+  let arr: unknown;
+  try {
+    arr = JSON.parse(json);
+  } catch {
+    return "";
+  }
+  if (!Array.isArray(arr)) return "";
+  const lines: string[] = [];
+  for (const a of arr) {
+    if (typeof a !== "object" || a === null) continue;
+    const o = new Map(Object.entries(a));
+    const level = o.get("annotation_level");
+    if (level !== "failure") continue;
+    const path = o.get("path");
+    const line = o.get("start_line");
+    const msg = o.get("message");
+    const where = typeof path === "string" && path !== "" && path !== ".github" ? `${path}${typeof line === "number" ? `:${line}` : ""}: ` : "";
+    const msgLines = (typeof msg === "string" ? msg.split(/\r?\n/) : []).filter((l) => l.trim() !== "");
+    const text = `${where}${msgLines[0] ?? ""}`.trim();
+    if (text !== "") lines.push(text, ...msgLines.slice(1).map((l) => l.trimEnd()));
+  }
+  return lines.slice(0, max).join("\n");
+}
+
+/** A test/report row that records SUCCESS (issue #1433 review): the unit runner's per-file `ok`
+ * row and its "slowest" timing report (`scripts/run-unit-tests.ts`), a TAP `ok N` assertion, and a
+ * TAP `# pass`/`# fail 0` summary. Such rows name files that PASSED, so they are never failure
+ * evidence — neither as a trigger (a filename containing "fail") nor as trailing context. */
+function isSuccessRow(line: string): boolean {
+  const l = line.trim();
+  return /^ok\s+[\d.]+s\s+\S/.test(l) || /^[\d.]+s\s+\S+$/.test(l) || /^ok\s+\d+\b/.test(l) || /^#\s*(pass|fail\s+0$|todo|skipped|cancelled\s+0$)/i.test(l);
+}
+
+/** A TAP `# Subtest: <name>` heading only names a file; whether it failed is decided by its result
+ * row (`ok N - <name>` / `not ok N - <name>`). Drop a heading whose matching result is `ok`, so a
+ * passing file named e.g. `failover.test.ts` is never failure evidence (issue #1433 review). A
+ * heading with no result row (truncated log) is kept: absence of a pass is not a pass. */
+function dropPassingSubtestHeadings(lines: string[]): string[] {
+  const drop = new Set<number>();
+  lines.forEach((l, i) => {
+    const m = /^(\s*)# Subtest: (.+?)\s*$/.exec(l);
+    if (m === null) return;
+    const [, indent, name] = m;
+    for (let j = i + 1; j < lines.length; j++) {
+      const r = /^(\s*)(not )?ok \d+ - (.+?)\s*(#.*)?$/.exec(lines[j]);
+      if (r === null || r[1] !== indent || r[3] !== name) continue;
+      if (r[2] === undefined) drop.add(i);
+      return;
+    }
+  });
+  return lines.filter((_, i) => !drop.has(i));
+}
+
 /** Pure: the error-bearing tail of a job log (timestamps stripped), at most `max` lines. Each
  * error-bearing line keeps `context` following lines, so a multiline diagnostic (e.g.
  * check-migrations' header line followed by `prefix … is used by …: <files>`) keeps its evidence. */
 export function logExcerpt(log: string, max = 25, context = 3): string {
-  const lines = log
+  const raw = log
     .split(/\r?\n/)
     .map((l) => l.replace(/^\d{4}-\d{2}-\d{2}T[\d:.]+Z\s?/, ""))
     .filter((l) => l.trim() !== "" && !l.startsWith("##[group]") && !l.startsWith("##[endgroup]"));
+  const lines = dropPassingSubtestHeadings(raw).filter((l) => !isSuccessRow(l));
   const keep = new Set<number>();
   lines.forEach((l, i) => {
     if (!/error|fail|duplicate|✖|not ok/i.test(l)) return;

@@ -15,7 +15,7 @@ import { cancelPendingAutoMerge, classifyMergeability, classifyPrLiveness, creat
 import { listIssueComments } from "./issuePrLink.ts";
 import { DEQUEUED_OUTCOME, hasOutstandingQueueEntry, outstandingQueueEntry, queueObservationGeneration, recordDequeued } from "./mergeAudit.ts";
 import { mergeLanes, readExclusions } from "./mergeExclusion.ts";
-import { pendingSkewRoute, recordMergeGroupEviction, routedRow, skewRouteOverride } from "./mergeGroupSkew.ts";
+import { isMergeGroupPending, pendingSkewRoute, recordMergeGroupEviction, routedRow, skewRouteOverride } from "./mergeGroupSkew.ts";
 import { draftPromotionReady, type FreshHeadRunAction, freshHeadRunAction, headRunPresenceCount, loadMergeProtocol, loadMergeProtocolChecked, type MergeProtocol, withGithubRequiredChecks } from "./mergeProtocol.ts";
 import { type PrLaneDecision, planPrLane, taskDependencyDepths } from "./mergeTrain.ts";
 import { conflictingFilesAgainstBase } from "./mergeTreeCheck.ts";
@@ -1563,6 +1563,12 @@ export async function pollMerges(
             console.warn(`[poller] merge-group eviction classification ${prKey} (re-enqueues as before): ${err}`);
             return null;
           });
+          // Issue #1433 review: the group is still running — defer the re-arm so the next pass
+          // classifies the SAME finished group (a re-enqueue would move `since` past it).
+          if (isMergeGroupPending(skew)) {
+            console.log(`[poller] queued PR dropped by a still-running merge group — deferring re-arm -> ${prKey}`);
+            continue;
+          }
           if (skew !== null) reason = `merge group failed: ${skew.record.checks.join(", ")} — ${skew.decision}`;
           // Issue #1474 review: a confirmed absence with no merge-group failure behind it shares the
           // missing-entry recovery budget, so it can never re-arm (and reset the landing timer) forever.
