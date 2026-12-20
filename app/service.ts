@@ -9,7 +9,7 @@
 // `Table<T>` surface), not hand-written SQL. Row shapes are declared inline here.
 
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
-import { pollAgentActivations, pollIncidents, pollJobActivation } from "./activationPasses.ts";
+import { pollIncidents, pollJobActivation } from "./activationPasses.ts";
 import { defaultFollowUpStarter, pollAutoAcceptFollowUps } from "./autoAccept.ts";
 import { derivePlanDelivery, engineStagePlan, FEATURE_ACTIVE_STATUSES, PLAN_ACTIVE_STATUSES, PR_ACTIVE_STATUSES, pollDeliveryGraphPhase, pollDeliveryProposals, pollEpicPhase, pollFeatureDelivery, pollTasklessPlanTermination } from "./deliveryPasses.ts";
 import { fetchSubIssueKeys } from "./deliveryPrecheck.ts";
@@ -324,7 +324,6 @@ async function pollOncePass(
     if (plan.waveGates) await pollWaveGatesImpl(data, engine, token, base, headers);
     await pollCapabilityGatesImpl(data, engine, base, headers);
     await pollJobActivation(data, engineRest);
-    await pollAgentActivations(data, engineRest);
     await pollIncidents(data, engineRest, plan.incidentFinisher);
   }
 }

@@ -4,6 +4,7 @@
 // unrelated changes no longer overlap on a single file. `app/service.ts` keeps only `pollOnce`.
 
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
+import type { ScanOutcome } from "./activationCollector.ts";
 import { AGENT_SLA_JOB_TYPES, agentJobAttempts, deliveryNodeActivationJobType, pruneAgentActivationLedger, recordAgentJobAttempt, recordAgentJobObservation } from "./agentActivationLedger.ts";
 import { currentClaimRegistry } from "./agentic/claim-registry.ts";
 import { currentPresenceRegistry } from "./agentic/families/presence.family.ts";
@@ -39,10 +40,11 @@ import { AGENT_JOB_TYPES_BY_STATUS, now } from "./serviceConfig.ts";
 export async function pollAgentActivations(
   data: DataLayer,
   engineRest: EngineRest,
-) {
+  signal?: AbortSignal,
+): Promise<ScanOutcome> {
   const base = engineRest.restAddress.replace(/\/+$/, "");
   const headers = engineHeaderSource({ "content-type": "application/json" }, engineRest.auth);
-  await pollAgentActivationsImpl(data, base, headers);
+  return await pollAgentActivationsImpl(data, base, headers, signal);
 }
 
 /** Testable core of {@link pollAgentActivations}: query the engine for every CREATED bounded-agent job
@@ -51,7 +53,8 @@ export async function pollAgentActivationsImpl(
   data: DataLayer,
   base: string,
   headers: EngineHeaderSource,
-) {
+  signal?: AbortSignal,
+): Promise<ScanOutcome> {
   // Page through EVERY matching open job: a single first-page read would, under fleet saturation, let
   // long-lived jobs occupy the page on every pass while later jobs time out with their activation never
   // recorded — exactly when the never-started/hung distinction matters most. Mirror the paging contract
@@ -66,8 +69,10 @@ export async function pollAgentActivationsImpl(
   for (let guard = 0; guard < 1000; guard++) {
     let items: JobSearchItem[] = [];
     try {
+      if (signal?.aborted) return "incomplete";
       const res = await fetch(`${base}/jobs/search`, {
         method: "POST",
+        ...(signal ? { signal } : {}),
         headers: await resolveEngineHeaders(headers),
         // ONE canonical sweep (no type filter): fixed-type agent jobs AND delivery-graph agent leaves
         // (arbitrary types) are classified per item below, so no job is fetched or recorded twice.
@@ -78,13 +83,14 @@ export async function pollAgentActivationsImpl(
           page: { from, limit },
         }),
       });
-      if (!res.ok) return; // engine unhappy → keep the ledger as-is, retry next pass
+      if (!res.ok) return "incomplete"; // engine unhappy → keep the ledger as-is, retry next pass
       // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
       const body = (await res.json()) as { items?: JobSearchItem[] };
       items = body.items ?? [];
     } catch (err) {
+      if (signal?.aborted) return "incomplete";
       console.error(`[poller] agent-activation search: ${err}`);
-      return;
+      return "incomplete";
     }
     for (const j of items) {
       const key = agentActivationLedgerKey(j);
@@ -117,7 +123,11 @@ export async function pollAgentActivationsImpl(
   }
   // Only a COMPLETE sweep is a true picture of the queue; a partial one would record a false drop.
   // An observation failure drops a fetched job from `seen`, which would also read as a false drop.
-  if (complete && !observationFailed) sampleCapacity(data, seen, Date.now(), liveJobKeys);
+  // Issue #1717: a scan aborted by the collector's timeout is not fresh — it must never write a sample,
+  // and the sample is stamped with the completion time, never an older pass-start time.
+  if (!complete || observationFailed || signal?.aborted) return "incomplete";
+  sampleCapacity(data, seen, Date.now(), liveJobKeys);
+  return "complete";
 }
 
 let lastGithubUsageRollupHour = -1;
