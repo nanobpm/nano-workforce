@@ -1,3 +1,9 @@
+## [0.319.0](https://github.com/nanobpm/nano-workforce/compare/v0.318.0...v0.319.0) (2026-12-20)
+
+### Features
+
+* **readiness:** show the remaining time on a feature's readiness wait ([#1771](https://github.com/nanobpm/nano-workforce/issues/1771)) ([6dd45fb](https://github.com/nanobpm/nano-workforce/commit/6dd45fbafbf8b7e0cd87858d8b727005fa95019a)), closes [#1386](https://github.com/nanobpm/nano-workforce/issues/1386)
+
 ## [0.318.0](https://github.com/nanobpm/nano-workforce/compare/v0.317.1...v0.318.0) (2026-12-20)
 
 ### Features
