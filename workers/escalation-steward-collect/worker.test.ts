@@ -499,3 +499,42 @@ test("collect worker: an ambiguous completion failure keeps the attribution row 
 });
 
 type UserTaskRowForTest = Record<string, unknown>;
+
+test("reconcileReadinessAutoAcks: an operator revert landing DURING the open-task read is honoured — no replay, claim released (review r4991109090)", async () => {
+  const { reconcileReadinessAutoAcks } = await import("../../app/readinessAutoAck.ts");
+  const { taskCompletions } = await import("../../app/agentCompletion.ts");
+  await withReadinessApp(false, async (data) => {
+    await escalationAutoResolutions(data).insert({
+      user_task_key: "UT-REVERTED", escalation_kind: null, element_id: "readiness-escalation-pf", subject_type: null, subject_key: null,
+      subject_url: null, process_instance_key: "PI-F", question: null, options: null, outcome: "claimed",
+      submitted_variables: JSON.stringify({ resolution: "acknowledge" }), selected_option: "acknowledge", rationale: "r",
+      evidence: "o/up#7 closed", steward_instance_key: "OLD", agent_job_key: null, worker: "escalation-steward-collect", model: null,
+      created_at: "2026-12-20T00:00:00Z", review_state: "pending", reviewed_by: null, reviewed_at: null, review_note: null,
+      claimed_by: "OLD", claimed_until: "2099-01-01T00:00:00Z",
+    });
+    await taskCompletions(data).insert({
+      user_task_key: "UT-REVERTED", process_instance_key: "PI-F", element_id: "readiness-escalation-pf", actor_kind: "agent",
+      actor_id: "escalation-steward:OLD", variables_json: JSON.stringify({ resolution: "acknowledge" }), reversible: 1, auto_applied: 0,
+      source_adjudication_id: null, reverted: 0, reverted_by: null, reverted_note: null, reverted_at: null, created_at: "2026-12-20T00:00:00Z",
+    });
+    const replayed: string[] = [];
+    const engine = {
+      searchUserTasks: () => Promise.resolve([]),
+      openUserTasks: async () => {
+        // The operator reverts the steward's pending completion while the engine read is in flight.
+        await data.open().exec(`UPDATE "task_completions" SET "reverted" = 1, "reverted_by" = 'alice', "reverted_at" = ? WHERE "user_task_key" = ?`, [
+          "2026-12-20T00:01:00Z",
+          "UT-REVERTED",
+        ]);
+        return [{ userTaskKey: "UT-REVERTED", elementId: "readiness-escalation-pf", processInstanceKey: "PI-F" }];
+      },
+      completeUserTask: (key: string) => {
+        replayed.push(key);
+        return Promise.resolve();
+      },
+    };
+    assertEquals(await reconcileReadinessAutoAcks(data, engine as never), 0);
+    assertEquals(replayed, []);
+    assertEquals((await escalationAutoResolutions(data).find({ user_task_key: "UT-REVERTED" })).length, 0);
+  });
+});

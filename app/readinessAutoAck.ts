@@ -73,6 +73,12 @@ function parseOptions(raw: string | null): unknown[] | null {
   }
 }
 
+/** Is ledger row `id` still present, unreverted and the only live completion for the task? */
+async function stillLive(data: DataLayer, key: string, id: number): Promise<boolean> {
+  const rows = await taskCompletions(data).find({ user_task_key: key });
+  return rows.some((c) => c.id === id && c.reverted !== 1) && !rows.some((c) => c.id !== id && c.reverted !== 1);
+}
+
 /** Reconcile readiness auto-ack claims a previous tick left `claimed` (the finalise write failed or the
  *  steward crashed after persisting its intent). Run BEFORE any new claim. The collect overlap guard
  *  means no other steward run is live. The inbox projection is NOT evidence either way (it can be stale
@@ -128,6 +134,12 @@ export async function reconcileReadinessAutoAcks(
       // Re-read the ledger AFTER confirming completion: the earlier snapshot predates the engine read, so a
       // human completion landing during it would be missed (review r4991061564).
       const fresh = await taskCompletions(data).find({ user_task_key: key });
+      // An operator revert of our row during the engine read also wins: never record it (review r4991109090).
+      if (!fresh.some((c) => c.id === ours.id && c.reverted !== 1)) {
+        await release(r.id);
+        log?.(`readiness auto-ack reconcile ${key}: the steward completion was reverted — not recorded`);
+        continue;
+      }
       const competing = fresh.some((c) => c.id !== ours.id && c.reverted !== 1 && !(c.actor_kind === "agent" && c.actor_id === actorId));
       if (competing) {
         await taskCompletions(data).delete(ours.id);
@@ -148,6 +160,13 @@ export async function reconcileReadinessAutoAcks(
         continue;
       }
       if (!open) continue; // inconclusive — keep the claim and its intent
+      // `ours` predates the engine reads: an operator may have reverted it (or a human answered) since.
+      // Revalidate the ledger immediately before replaying, so a revert is never overridden (review r4991109090).
+      if (!(await stillLive(data, key, ours.id))) {
+        await release(r.id);
+        log?.(`readiness auto-ack reconcile ${key}: the steward completion was reverted before replay — not re-driven`);
+        continue;
+      }
       try {
         await recompleteFromLedger(engine, ours);
       } catch (err) {
@@ -155,6 +174,12 @@ export async function reconcileReadinessAutoAcks(
         continue;
       }
       log?.(`readiness auto-ack reconcile ${key}: re-drove the interrupted completion from ledger row ${ours.id}`);
+      // A revert racing the replay itself: do not record a resolution the operator has disowned.
+      if (!(await stillLive(data, key, ours.id))) {
+        await release(r.id);
+        log?.(`readiness auto-ack reconcile ${key}: the steward completion was reverted during replay — not recorded`);
+        continue;
+      }
     }
     let submitted: Record<string, unknown> | null = null;
     try {
