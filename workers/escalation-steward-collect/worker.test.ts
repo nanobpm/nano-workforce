@@ -16,6 +16,10 @@ import handler from "./worker.ts";
 
 const APP_ROOT = resolve(import.meta.dirname, "..", "..");
 
+/** A user task's EFFECTIVE variable rows (one per name, nearest scope wins), keyed by user task key and
+ *  served by the stub's `searchVariables({ userTaskKey })` like the engine's effective-variables search. */
+const engineVars: Record<string, { name: string; value: string; scopeKey: string }[]> = {};
+
 async function withApp(
   fn: (data: DataLayer, run: (vars?: Record<string, unknown>, activeSteward?: string[]) => Promise<{ eligibleCount: number; claimed: string[]; skippedOverlap: boolean }>) => Promise<void>,
 ): Promise<void> {
@@ -31,6 +35,10 @@ async function withApp(
             : [];
           return Promise.resolve(list);
         },
+        // Only the effective (per-user-task) search is served: a process-wide read would see retained
+        // task-local and sibling scopes, so the reader must never fall back to it (#1638 review).
+        searchVariables: (filter: { userTaskKey?: string; name: string }) =>
+          Promise.resolve(filter.userTaskKey ? (engineVars[filter.userTaskKey] ?? []).filter((r) => r.name === filter.name) : []),
       };
       const job = { jobKey: "J-1", processInstanceKey: "PI-THIS", variables: vars };
       return (await handler(job as never, { data: app.db, engine: engine as never, log: { info: () => {}, warn: () => {}, error: () => {} } } as never)) as {
@@ -215,5 +223,34 @@ test("collect worker: no gh scope on an empty tick (issue #1660)", async () => {
     const out = (await run()) as Record<string, unknown>;
     assertEquals(out.eligibleCount, 0);
     assertEquals("io.nanobpm.agentTask" in out, false);
+  });
+});
+
+for (const elementId of ["wait-merge-answer", "wait-answer", "escalation"]) {
+  test(`collect worker: attaches priorAgentResult for a ${elementId} task (issue #1635)`, async () => {
+    await withApp(async (data, run) => {
+      const pk = `PI-PRIOR-${elementId}`;
+      engineVars[`UT-${elementId}`] = [
+        { name: "status", value: JSON.stringify("escalated"), scopeKey: pk },
+        { name: "summary", value: JSON.stringify("x".repeat(5000) + " duplicates o/r#1608 which already merged"), scopeKey: "EI-1" },
+        { name: "question", value: JSON.stringify("could not resolve conflicts"), scopeKey: pk },
+      ];
+      await seedEscalation(data, { userTaskKey: `UT-${elementId}`, processKey: pk, optedIn: true, elementId, formKey: elementId === "escalation" ? "escalation" : "pr-escalation" });
+      const out = await run();
+      assertEquals(out.claimed.length, 1);
+      const prior = JSON.parse(out.claimed[0]).priorAgentResult;
+      assertEquals(prior.status, "escalated");
+      assertEquals(prior.question, "could not resolve conflicts");
+      assertEquals(prior.summary.endsWith("which already merged"), true);
+      assertEquals(Buffer.byteLength(prior.summary.slice(1), "utf8") <= 4096, true);
+    });
+  });
+}
+
+test("collect worker: priorAgentResult is null when the agent reported nothing", async () => {
+  await withApp(async (data, run) => {
+    await seedEscalation(data, { userTaskKey: "UT-NONE", processKey: "PI-NONE", optedIn: true });
+    const out = await run();
+    assertEquals(JSON.parse(out.claimed[0]).priorAgentResult, null);
   });
 });
