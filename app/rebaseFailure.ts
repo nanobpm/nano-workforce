@@ -78,10 +78,13 @@ export function conflictPathsOf(...texts: unknown[]): string[] {
   const out = new Set<string>();
   for (const t of texts) {
     if (typeof t !== "string") continue;
-    for (const m of t.matchAll(/CONFLICT \([^)]*\):[^\n]*?(?:Merge conflict in|deleted in [^\n]*? and modified in [^\n]*?\.\s*Version [^\n]*? of)\s+`?([^\s`]+)`?/g)) {
-      if (m[1]) out.add(m[1].replace(/[.,;:]$/, ""));
+    for (const m of t.matchAll(/^\s*CONFLICT \([^)]*\): Merge conflict in `?([^\s`]+?)`?$/gm)) {
+      if (m[1]) out.add(m[1]);
     }
-    for (const m of t.matchAll(/both (?:modified|added|deleted):\s+`?([^\s`]+)`?/g)) {
+    for (const m of t.matchAll(/^\s*CONFLICT \([^)]*\/delete\): `?([^\s`]+?)`? deleted in /gm)) {
+      if (m[1]) out.add(m[1]);
+    }
+    for (const m of t.matchAll(/^\s*both (?:modified|added|deleted):\s+`?([^\s`]+?)`?\s*$/gm)) {
       if (m[1]) out.add(m[1]);
     }
   }
@@ -238,10 +241,11 @@ export function rebaseFailureQuestion(r: RebaseFailureReport): string {
       ? "never activated (no worker leased the job)"
       : "time budget (SLA) elapsed before a result"
     : `reported ${r.status ?? "no status"}`;
-  const ran = [
+  // A never-activated attempt ran nowhere: any worker/duration belongs to an earlier attempt.
+  const ran = (r.activated === false ? [] : [
     r.worker ? `on worker ${r.worker}` : null,
     r.durationSeconds !== null ? `(activated ${r.durationSeconds}s before this check)` : null,
-  ].filter((s) => s !== null);
+  ]).filter((s) => s !== null);
   const lines = [
     `${REBASE_FAILURE_QUESTION_PREFIX} ${r.category}. The automated rebase of ${r.prKey} did not bring the branch up to date with its base.`,
     `Last attempt: head ${short(r.headSha)} onto ${r.baseRef ?? "the base"} at ${short(r.baseSha)}; worker outcome: ${outcome}${ran.length > 0 ? ` ${ran.join(" ")}` : ""}.`,

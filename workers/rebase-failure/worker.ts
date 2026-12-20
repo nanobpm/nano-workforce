@@ -175,8 +175,10 @@ export function makeHandler(deps: RebaseFailureDeps): AppJobHandler<Vars> {
         ...(decision.rebuildEnvelope ? rebuilt : {}),
       };
     }
-    const worker = (await deps.lastWorker(app, pik)) ?? null;
-    const durationSeconds = act.activatedAt !== null ? Math.max(0, Math.round((deps.now() - Date.parse(act.activatedAt)) / 1000)) : null;
+    // A never-activated attempt has no worker of its own: the ledger's last worker belongs to an earlier attempt.
+    const neverActivated = act.activated === false;
+    const worker = neverActivated ? null : ((await deps.lastWorker(app, pik)) ?? null);
+    const durationSeconds = !neverActivated && act.activatedAt !== null ? Math.max(0, Math.round((deps.now() - Date.parse(act.activatedAt)) / 1000)) : null;
     return {
       rebaseFailureAction: "escalate",
       rebaseFailureCategory: category,

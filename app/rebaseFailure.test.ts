@@ -119,3 +119,37 @@ test("the question reports the last attempt, paths, worker outcome and recovery 
   assert.match(q, /it was not closed automatically/);
   assert.match(q, /Agent summary: already merged in #9/);
 });
+
+test("a never-activated report names no worker and no duration from an earlier attempt", () => {
+  const decision = decideRebaseFailure({ key: "k", category: "never-activated", previous: null, canRebuildEnvelope: false });
+  const q = rebaseFailureQuestion({
+    prKey: "o/r#1",
+    category: "never-activated",
+    decision,
+    headSha: "0123456789abcdef",
+    baseRef: "main",
+    baseSha: "fedcba9876543210",
+    paths: [],
+    status: null,
+    summary: null,
+    slaElapsed: true,
+    activated: false,
+    worker: "earlier-worker",
+    durationSeconds: 900,
+    conflictStrategy: "merge",
+  });
+  assert.match(q, /never activated \(no worker leased the job\)\./);
+  assert.doesNotMatch(q, /earlier-worker/);
+  assert.doesNotMatch(q, /activated 900s/);
+});
+
+test("modify/delete and rename conflicts yield exactly the conflicting path", () => {
+  assert.deepEqual(conflictPathsOf("CONFLICT (modify/delete): src/a.ts deleted in HEAD and modified in abc123.  Version abc123 of src/a.ts left in tree."), ["src/a.ts"]);
+  assert.deepEqual(conflictPathsOf("CONFLICT (rename/delete): src/b.ts deleted in HEAD and modified in topic."), ["src/b.ts"]);
+  assert.deepEqual(conflictPathsOf("CONFLICT (rename/rename): Merge conflict in src/c.ts"), ["src/c.ts"]);
+});
+
+test("prose mentioning 'both modified:' or 'Merge conflict in' mid-sentence yields no path", () => {
+  assert.deepEqual(conflictPathsOf("I checked whether files were both modified: none were."), []);
+  assert.deepEqual(conflictPathsOf("There was no Merge conflict in the end, see CONFLICT (content): Merge conflict in x.ts"), []);
+});
