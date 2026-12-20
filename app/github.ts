@@ -2829,6 +2829,34 @@ export async function updatePrTitle(
   throw await githubHttpErrorFrom(r);
 }
 
+/** Retarget a PR onto a new base branch (issue #899: the dead-end-base auto-retarget). `null` when no transport is usable. */
+export async function updatePrBase(
+  repo: string,
+  number: number | string,
+  base: string,
+  token: string,
+  timeoutMs?: number,
+): Promise<"updated" | null> {
+  const path = `repos/${repo}/pulls/${number}`;
+  if (await useGh()) {
+    await runGh(["api", path, "-X", "PATCH", "-f", `base=${base}`], { site: "github.update-pr-base", ...(timeoutMs === undefined ? {} : { timeoutMs }) });
+    return "updated";
+  }
+  if (!token) return null;
+  const r = await githubFetch(`https://api.github.com/${path}`, { site: "github.update-pr-base",
+    method: "PATCH",
+    headers: {
+      authorization: `Bearer ${token}`,
+      accept: "application/vnd.github+json",
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ base }),
+    ...(timeoutMs === undefined ? {} : { signal: AbortSignal.timeout(timeoutMs) }),
+  });
+  if (r.ok) return "updated";
+  throw await githubHttpErrorFrom(r);
+}
+
 /** The PR head ref/sha for D3's trial-merge gate. `null` when no transport is usable. `headRepo` is
  * the head branch's OWNING repository as `owner/repo` — the FORK for a cross-repo PR, else the base
  * repo — so a caller that resolves the head ref (e.g. the no-progress head reader, #786) queries the

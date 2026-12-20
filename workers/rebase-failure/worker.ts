@@ -82,6 +82,18 @@ export function republishEnvelope(current: Record<string, unknown>, rebuilt: Rec
   return out;
 }
 
+/** Issue #899: a replay that followed a dead-end-base retarget escalates with the dead-end context, so
+ * the operator sees WHY the loop rebased and what manual recovery it needs. */
+export function withDeadEndContext(v: Vars, question: string): string {
+  const oldBase = str(v.deadEndBase);
+  if (oldBase === null) return question;
+  return (
+    `Dead-end base: this PR's base '${oldBase}' had already merged, so the merge loop retargeted it to the default branch ` +
+    `and tried to replay only its own commits (git rebase --onto <default> origin/${oldBase}), but that replay failed. ` +
+    `Replay the commits by hand, then reply to retry.\n\n${question}`
+  );
+}
+
 export function makeHandler(deps: RebaseFailureDeps): AppJobHandler<Vars> {
   return async (job, app) => {
     const v: Vars = job.variables;
@@ -186,7 +198,7 @@ export function makeHandler(deps: RebaseFailureDeps): AppJobHandler<Vars> {
       // Clear the SLA marker so the escalation sink keeps this classified question instead of
       // replacing it with its generic SLA one.
       agentSlaJobType: null,
-      rebaseFailureQuestion: rebaseFailureQuestion({
+      rebaseFailureQuestion: withDeadEndContext(v, rebaseFailureQuestion({
         prKey,
         category,
         decision,
@@ -208,7 +220,7 @@ export function makeHandler(deps: RebaseFailureDeps): AppJobHandler<Vars> {
         worker,
         durationSeconds: Number.isFinite(durationSeconds) ? durationSeconds : null,
         conflictStrategy: str(v.conflictStrategy),
-      }),
+      })),
     };
   };
 }

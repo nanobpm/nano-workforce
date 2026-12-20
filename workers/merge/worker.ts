@@ -5,6 +5,9 @@
 //               via the bounded retry gate (no human, no remediation agent)
 //   • blocked — GitHub refused (conflict / failing gate / perms) → escalate to a human, who
 //               resolves it and replies to retry (the process re-arms and re-polls).
+//   • dead-end-base — the PR's base already landed (issue #899); this worker retargeted it onto the
+//               default branch → process replays its own commits (`senior:rebase`, when the old base
+//               was squash/rebase-merged) and re-arms the merge. A failed retarget is `blocked`.
 //   • deps-pending — a recorded dependency has not merged yet (re-checked under the dependency
 //               lock at land time, issue #1134) → process re-parks at `wait-deps`
 // HOW it lands is governed by the target repo's published merge protocol (#43): a `mergify-queue`
@@ -26,13 +29,14 @@ import { matchTags, tag } from "@nanobpm/urban/effect";
 import { abandonTokenFromUrl } from "../../app/abandon.ts";
 import { taskCompletions } from "../../app/agentCompletion.ts";
 import { githubAssessmentCarryReader, postAssessmentCarried, postAssessmentCarriedStrict } from "../../app/assessmentCarry.ts";
-import { checkBaseTarget, classifyBaseGuard } from "../../app/baseGuard.ts";
+import { checkBaseTarget, classifyBaseGuard, type DeadEndDeps, resolveDeadEndBase } from "../../app/baseGuard.ts";
 import { loadStewardGrants } from "../../app/closerLookSteward.ts";
 import { type HeadReader, makeDefaultReadHead } from "../../app/currentHead.ts";
 import { findPostedCommand, parseRetryAt, postEnqueueCommentWithRetry, retryAtToken } from "../../app/enqueueComment.ts";
 import { redact } from "../../app/friction.ts";
 import {
   classifyPrLiveness,
+  compareCommits,
   confirmMergedOnGitHub,
   enqueueViaComment,
   fetchBranchHead,
@@ -49,6 +53,7 @@ import {
   reconcileReviewOpenFindings,
   reopenPullRequestWithRetry,
   reviewVerdictExcerpt,
+  updatePrBase,
 } from "../../app/github.ts";
 import { retryingGithubWorker, withGithubCancel } from "../../app/githubTransient.ts";
 import {
@@ -94,7 +99,12 @@ import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 type In = WorkerInputs["pr.merge"];
 
 interface Out extends Record<string, unknown> {
-  mergeStatus: "merged" | "queued" | "blocked" | "retry" | "abandoned" | "review-pending" | "review-findings" | "deps-pending";
+  mergeStatus: "merged" | "queued" | "blocked" | "retry" | "abandoned" | "review-pending" | "review-findings" | "deps-pending" | "dead-end-base";
+  /** Issue #899: on `dead-end-base`, whether the PR's own commits must be replayed onto the default
+   * branch (the old base was squash/rebase-merged), the old base, and the replay brief. */
+  deadEndRebase?: boolean;
+  deadEndBase?: string;
+  deadEndRebaseBrief?: string | null;
   /** On `retry`: true when the pass only waited out GitHub's advertised retry deadline (no merge
    * attempt was made), so the model does NOT charge it to the merge-attempt budget. */
   mergeCooldown?: boolean;
@@ -252,6 +262,10 @@ export function makeHandler(deps: {
   reopen?: (repo: string, prNumber: number) => Promise<boolean>;
   /** Live PR-state reader for the post-refusal check re-read (issue #901); tests inject it. */
   readPrState?: (repo: string, prNumber: number) => Promise<PrState | null>;
+  /** Dead-end-base retarget + ancestry transport (issue #899); tests inject it. */
+  deadEnd?: DeadEndDeps;
+  /** Dead-end-base guard reader (issue #899); tests inject a confirmed/open base. */
+  checkBase?: typeof checkBaseTarget;
   enqueueConfirm?: {
     timeoutMs?: number;
     pollMs?: number;
@@ -759,24 +773,33 @@ export function makeHandler(deps: {
   // GitHub only auto-retargets a PR when its base is *deleted* on merge; a merged-but-undeleted
   // base (typical in a stacked epic) stays the target and reads CLEAN, so nothing else catches it.
   // Best-effort: a transport hiccup leaves `deadEnd:false`, so this never blocks a valid merge.
-  const guard = await checkBaseTarget(repo, prNumber, token).catch(() => null);
+  const guard = await (deps.checkBase ?? checkBaseTarget)(repo, prNumber, token).catch(() => null);
   if (guard && classifyBaseGuard(guard) === "decision-required") {
+    // Issue #899: fix the dead end mechanically instead of escalating — retarget onto the default
+    // branch here; the model replays the PR's own commits when needed and re-arms the merge.
+    const deadEndDeps: DeadEndDeps = deps.deadEnd ?? {
+      retarget: (r, n, b) => updatePrBase(r, n, b, token),
+      compare: (r, b, h) => compareCommits(r, b, h, token),
+    };
+    const res = await resolveDeadEndBase(repo, prNumber, guard, deadEndDeps);
+    if (res.kind === "failed") {
+      await app.data.table("merges", "id").insert({
+        pr_key: prKey,
+        outcome: "blocked",
+        method: "base-guard",
+        detail: `base '${guard.base}' has already merged into '${guard.defaultBranch}' (dead-end target); retarget failed`,
+        at: now,
+      });
+      return { mergeStatus: "blocked", status: "blocked", mergeBlockMethod: "base-guard", question: res.question };
+    }
     await app.data.table("merges", "id").insert({
       pr_key: prKey,
-      outcome: "blocked",
+      outcome: "retargeted",
       method: "base-guard",
-      detail: `base '${guard.base}' has already merged into '${guard.defaultBranch}' (dead-end target)`,
+      detail: `base '${guard.base}' had already merged into '${guard.defaultBranch}' — retargeted${res.rebase ? "; replaying own commits" : ""}`,
       at: now,
     });
-    return {
-      mergeStatus: "blocked",
-      status: "blocked",
-      mergeBlockMethod: "base-guard",
-      question:
-        `This PR targets '${guard.base}', which has already merged into '${guard.defaultBranch}'. ` +
-        `Merging now would land into a dead-end branch and never reach '${guard.defaultBranch}'. ` +
-        `Retarget it (gh pr edit ${prNumber} --repo ${repo} --base ${guard.defaultBranch}), then reply to retry.`,
-    };
+    return { mergeStatus: "dead-end-base", deadEndRebase: res.rebase, deadEndBase: guard.base, deadEndRebaseBrief: res.brief };
   }
 
   // LAND-TIME DEPENDENCY RE-CHECK (issue #1134): an edge recorded after `deps-cleared` (an overlap

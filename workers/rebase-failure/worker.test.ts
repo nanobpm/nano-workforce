@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { collectAgentTaskEnvelope } from "../../app/repoEnvelope.ts";
-import { hasRepoEnvelope, makeHandler, type RebaseFailureDeps, republishEnvelope } from "./worker.ts";
+import { hasRepoEnvelope, makeHandler, type RebaseFailureDeps, republishEnvelope, withDeadEndContext } from "./worker.ts";
 
 type Handler = ReturnType<typeof makeHandler>;
 type Job = Parameters<Handler>[0];
@@ -141,4 +141,11 @@ test("a rebuilt envelope overrides stale dotted settings the harness would merge
   assert.equal(seen.repository.url, "https://github.com/o/r.git");
   assert.equal(seen.repository.cloneTimeoutMs, "600000");
   assert.equal(seen.repository.obsolete, "");
+});
+
+test("#899: a failed dead-end replay escalates with the dead-end context; other failures are unchanged", () => {
+  const q = withDeadEndContext({ deadEndBase: "feat/x" }, "Rebase failed.");
+  assert.match(q, /^Dead-end base: this PR's base 'feat\/x' had already merged/);
+  assert.match(q, /Rebase failed\.$/);
+  assert.equal(withDeadEndContext({ deadEndBase: null }, "Rebase failed."), "Rebase failed.");
 });

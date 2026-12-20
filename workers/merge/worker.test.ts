@@ -2545,3 +2545,66 @@ test("pr.merge #1505: a backstop read that fails once then recovers does NOT esc
     },
   );
 });
+
+// Issue #899: a dead-end base is retargeted onto the default branch instead of escalating.
+function deadEndHandler(opts: { landed: "landed" | "open"; compare: string | null; retargetFails?: boolean }, retargets: string[]) {
+  return makeHandler({
+    readReview: async () => ({ body: "lgtm", commitId: "abcdef1234567" }),
+    readHeadSha: async () => "abcdef1234567",
+    checkBase: async () => ({ deadEnd: opts.landed === "landed", base: "feat/x", defaultBranch: "main", landed: opts.landed }),
+    deadEnd: {
+      retarget: async (_r, _n, base) => {
+        if (opts.retargetFails) throw new Error("HTTP 422");
+        retargets.push(base);
+        return "updated";
+      },
+      compare: async () => (opts.compare === null ? null : { status: opts.compare }),
+    },
+  });
+}
+const DEAD_END_JOB = { variables: { prKey: "acme/widgets#7", repo: "acme/widgets", prNumber: 7 } } as any;
+
+test("pr.merge #899: a base landed via merge commit is retargeted and re-armed without a replay", async () => {
+  await withGithub(mergifyRoutes, async () => {
+    const { app, stores } = fakeApp();
+    const retargets: string[] = [];
+    const out = (await deadEndHandler({ landed: "landed", compare: "behind" }, retargets)(DEAD_END_JOB, app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "dead-end-base");
+    assertEquals(out.deadEndRebase, false);
+    assertEquals(retargets, ["main"]);
+    assertEquals(stores.merges.map((r) => r.outcome), ["retargeted"]);
+  });
+});
+
+test("pr.merge #899: a squash-merged base is retargeted and replays only the PR's own commits", async () => {
+  await withGithub(mergifyRoutes, async () => {
+    const { app } = fakeApp();
+    const retargets: string[] = [];
+    const out = (await deadEndHandler({ landed: "landed", compare: "diverged" }, retargets)(DEAD_END_JOB, app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "dead-end-base");
+    assertEquals(out.deadEndRebase, true);
+    assertEquals(out.deadEndBase, "feat/x");
+    assertEquals(/git rebase --onto origin\/main origin\/feat\/x/.test(String(out.deadEndRebaseBrief)), true);
+    assertEquals(retargets, ["main"]);
+  });
+});
+
+test("pr.merge #899: a failed retarget escalates with the dead-end-base question", async () => {
+  await withGithub(mergifyRoutes, async () => {
+    const { app } = fakeApp();
+    const out = (await deadEndHandler({ landed: "landed", compare: "diverged", retargetFails: true }, [])(DEAD_END_JOB, app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "blocked");
+    assertEquals(out.mergeBlockMethod, "base-guard");
+    assertEquals(/^Dead-end base: .*retargeting it to 'main' failed \(HTTP 422\)/.test(String(out.question)), true);
+  });
+});
+
+test("pr.merge #899: a still-open base is left untouched", async () => {
+  await withGithub(mergifyRoutes, async () => {
+    const { app } = fakeApp();
+    const retargets: string[] = [];
+    const out = (await deadEndHandler({ landed: "open", compare: "diverged" }, retargets)(DEAD_END_JOB, app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus === "dead-end-base", false);
+    assertEquals(retargets, []);
+  });
+});
