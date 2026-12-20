@@ -344,6 +344,58 @@ describe("single-issue feature intake readiness gate (feature.bpmn, issue #295)"
     }
   });
 
+  test("ACK THEN LAND (issue #1603): an acknowledged gate dispatches once the blocker lands inside the P1D window, without re-escalating", async () => {
+    let upstreamLanded = false;
+    const previousExec = __setProbeExecForTest({
+      run: () => Promise.resolve({ code: upstreamLanded ? 0 : 1, stdout: "", stderr: "" }),
+      httpGet: () => Promise.reject(new Error("feature-preflight ACK THEN LAND e2e: unexpected HTTP probe")),
+    });
+    const { app, dbDir } = await boot();
+    try {
+      const { processInstanceKey } = await app.engine.createInstance({
+        processDefinitionId: "feature",
+        variables: featureVars({
+          featureKey: "owner/repo#16",
+          issue: "owner/repo#16",
+          readinessProbes: [{ kind: "command", target: "upstream-landed", onTimeout: "escalate" }],
+          probeTimeout: "PT1M",
+          probePollEvery: "PT15S",
+          gateKey: "feature-readiness:owner/repo#16",
+        }),
+      });
+      await app.settle();
+      for (let i = 0; i < 20; i++) await app.advanceTime(16_000);
+      await app.settle();
+      const escalations = async () =>
+        (await app.engine.searchUserTasks({ processInstanceKey })).filter((t) => t.elementId === "readiness-escalation-pf");
+      const open = await escalations();
+      assert.equal(open.length, 1, "the stalled probe escalates once");
+      await app.engine.completeUserTask(open[0].userTaskKey, { resolution: "acknowledge" });
+      await app.settle();
+      for (let i = 0; i < 10; i++) await app.advanceTime(16_000);
+      await app.settle();
+      assert.ok(!takenFlows(app).some((f) => f.endsWith("->implement-task")), "still parked before the blocker lands");
+
+      // The blocker lands well inside the P1D quiet window → the next poll goes green and dispatches.
+      upstreamLanded = true;
+      await app.advanceTime(16_000);
+      await app.advanceTime(16_000);
+      await app.settle();
+      const flows = takenFlows(app);
+      assert.ok(flows.includes("pf_gw->pf_end"), `the probe goes green once the blocker lands (flows: ${flows.join(", ")})`);
+      assert.ok(
+        flows.includes("readiness-preflight->gw-lock-join") && flows.includes("slice-branch->implement-sla-arm"),
+        `the run dispatches after the blocker lands (flows: ${flows.join(", ")})`,
+      );
+      const after = (await escalations()).filter((t) => t.userTaskKey !== open[0].userTaskKey);
+      assert.equal(after.length, 0, "landing inside the window never re-escalates");
+    } finally {
+      await app.stop();
+      __setProbeExecForTest(previousExec);
+      rmSync(dbDir, { recursive: true, force: true });
+    }
+  });
+
   test("ACK ISOLATION (issue #1350): acknowledging one probe does not stretch a sibling probe's re-escalation window", async () => {
     const previousExec = __setProbeExecForTest({
       run: () => Promise.resolve({ code: 1, stdout: "", stderr: "" }),
