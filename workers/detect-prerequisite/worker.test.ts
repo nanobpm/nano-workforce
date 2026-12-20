@@ -65,3 +65,43 @@ test("noPark: a same-named slice branch in another repository or a fork is NOT a
   assertEquals(fork.status, "escalated");
   assertEquals(fork.replanAfterTask, undefined);
 });
+
+// Review #1753: a TRANSIENT read failure must be retried (rethrown), never read as "no sibling" /
+// "no prerequisite" — that would escalate a replannable slice to a human.
+test("a transient head-read failure is rethrown, not treated as no sibling", async () => {
+  const flaky = makeHandler(
+    async () => ({ merged: false, state: "OPEN" }),
+    async () => {
+      throw new Error("github 503 Service Unavailable");
+    },
+    async () => rows,
+  );
+  let threw = false;
+  await flaky(job({ status: "waiting", blockedOnPr: "o/r#7", noPark: true, subjectKey: "o/r#1", task: { id: "b" } }), app).catch(() => {
+    threw = true;
+  });
+  assert(threw, "transient head read rethrows for retry");
+});
+
+test("a transient state-read failure on a text-inferred PR is rethrown, not read as no prerequisite", async () => {
+  const flaky = makeHandler(async () => {
+    throw new Error("API rate limit exceeded");
+  });
+  let threw = false;
+  await flaky(job({ status: "waiting", question: "Blocked: o/r#7 is not yet merged" }), app).catch(() => {
+    threw = true;
+  });
+  assert(threw, "transient state read rethrows for retry");
+});
+
+test("a permanent head-read failure still reads as no sibling", async () => {
+  const broken = makeHandler(
+    async () => ({ merged: false, state: "OPEN" }),
+    async () => {
+      throw new Error("github 404 Not Found");
+    },
+    async () => rows,
+  );
+  const out = await broken(job({ status: "waiting", blockedOnPr: "o/r#7", noPark: true, subjectKey: "o/r#1", task: { id: "b" } }), app);
+  assertEquals(out.status, "escalated");
+});

@@ -112,12 +112,14 @@ async function sameWaveSibling(
 
 const sameRepo = (a: string, b: string): boolean => a.toLowerCase() === b.toLowerCase();
 
-/** A failed parent read is classified through the ONE GitHub failure classifier (#1252) and logged;
- *  either way it reads as "unknown" (null) — the caller does not park on it (detect) or keeps waiting
- *  inside the bounded loop (probe), so a quota window never burns into an incident. */
+/** A failed parent read is classified through the ONE GitHub failure classifier (#1252) and logged.
+ *  A TRANSIENT failure (rate limit, 5xx, network) is RETHROWN so `retryingGithubWorker` retries the
+ *  detection — swallowing it would misread "can't tell yet" as "no prerequisite / no sibling" and send
+ *  the slice to a human (review #1753). Only a permanent failure reads as "unknown" (null). */
 function unreadable(err: unknown, log: { warn: (m: string, d?: Record<string, unknown>) => void }): null {
   const f = classifyGithubError(err);
   log.warn("prerequisite: parent PR read failed", { cause: f.cause, transient: f.transient });
+  if (f.transient) throw err;
   return null;
 }
 
