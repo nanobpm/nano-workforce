@@ -177,16 +177,48 @@ export function releaseApprovalQuestion(row: Pick<ReleaseGateRow, "repo" | "last
   );
 }
 
-/** Pure: validate the release-approval completion. Fails closed: a missing/unknown decision or a
- *  blank triage is never inferred as approval (the record step only follows the human task, so
- *  incomplete variables — e.g. a direct engine completion — must raise an incident instead). */
-export function validateReleaseDecision(decision: string | null | undefined, triage: string | null | undefined): { decision: "approve" | "block"; triage: string } {
+/** Pure: the issue numbers a gate listing names (one `#N …` line per item, see releaseGateListing). */
+export function releaseGateIssueNumbers(listing: string | null | undefined): number[] {
+  const out: number[] = [];
+  for (const line of (listing ?? "").split("\n")) {
+    const m = /^#(\d+)\s/.exec(line);
+    if (m && !out.includes(Number(m[1]))) out.push(Number(m[1]));
+  }
+  return out;
+}
+
+const TRIAGE_LINE = /^#(\d+)\s*[:\-—]?\s*(fixed|waived|carried forward)\b\s*[:\-—]?\s*(.*)$/i;
+
+/** Pure: validate the release-approval completion. Fails closed: a missing/unknown decision, a
+ *  blank triage, a triage that misses any collected issue, an unknown issue/verdict, or a waiver
+ *  without a reason is never inferred as approval (the record step only follows the human task, so
+ *  incomplete variables — e.g. a direct engine completion — must raise an incident instead).
+ *  Triage grammar: one line per issue — `#N fixed`, `#N waived <reason>`, `#N carried forward`. */
+export function validateReleaseDecision(
+  decision: string | null | undefined,
+  triage: string | null | undefined,
+  issueNumbers: readonly number[] = [],
+): { decision: "approve" | "block"; triage: string } {
   const d = (decision ?? "").trim();
   if (d !== "approve" && d !== "block") {
     throw new ReleaseGateInputError(`release decision must be approve or block (got ${JSON.stringify(decision ?? null)})`);
   }
   const t = (triage ?? "").trim();
   if (t === "") throw new ReleaseGateInputError("release triage is required: triage each item as fixed, waived (with a reason) or carried forward");
+  const seen = new Set<number>();
+  for (const raw of t.split("\n")) {
+    const line = raw.trim();
+    if (line === "") continue;
+    const m = TRIAGE_LINE.exec(line);
+    if (!m) throw new ReleaseGateInputError(`unrecognised triage line ${JSON.stringify(line)}: use "#N fixed", "#N waived <reason>" or "#N carried forward"`);
+    const n = Number(m[1]);
+    if (!issueNumbers.includes(n)) throw new ReleaseGateInputError(`triage names #${n}, which is not in this release gate`);
+    if (seen.has(n)) throw new ReleaseGateInputError(`#${n} is triaged more than once`);
+    if (m[2].toLowerCase() === "waived" && m[3].trim() === "") throw new ReleaseGateInputError(`#${n} is waived without a reason`);
+    seen.add(n);
+  }
+  const missing = issueNumbers.filter((n) => !seen.has(n));
+  if (missing.length > 0) throw new ReleaseGateInputError(`untriaged item(s): ${missing.map((n) => `#${n}`).join(", ")}`);
   return { decision: d, triage: t };
 }
 
@@ -195,7 +227,8 @@ export async function recordReleaseGateDecision(
   data: DataLayer,
   gate: { gateKey: string; decision: string | null; triage: string | null },
 ): Promise<string> {
-  const { decision, triage } = validateReleaseDecision(gate.decision, gate.triage);
+  const row = await releaseGates(data).get(gate.gateKey);
+  const { decision, triage } = validateReleaseDecision(gate.decision, gate.triage, releaseGateIssueNumbers(row?.listing));
   const status = decision === "block" ? "blocked" : "approved";
   await releaseGates(data).update(gate.gateKey, { status, decision, triage, updated_at: new Date().toISOString() });
   return status;

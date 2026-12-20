@@ -18,6 +18,7 @@ import {
   releaseGates,
   releaseGatesTracking,
   setReleaseGateGithubFactory,
+  releaseGateIssueNumbers,
   validateReleaseDecision,
 } from "./releaseGate.ts";
 import { userTaskKindLabel } from "./userTasks.ts";
@@ -120,8 +121,19 @@ test("#1359 nothing merged since the last release: the gate clears; a closed fol
 });
 
 test("#1359 the record step fails closed on a missing/unknown decision or blank triage", () => {
-  assertEquals(validateReleaseDecision("approve", " #10 fixed "), { decision: "approve", triage: "#10 fixed" });
-  assertEquals(validateReleaseDecision("block", "#10 carried forward").decision, "block");
+  assertEquals(validateReleaseDecision("approve", " #10 fixed ", [10]), { decision: "approve", triage: "#10 fixed" });
+  assertEquals(validateReleaseDecision("block", "#10 carried forward", [10]).decision, "block");
+  assertEquals(validateReleaseDecision("approve", "#10 waived: cosmetic only\n#11 fixed", [10, 11]).decision, "approve");
+  assertEquals(releaseGateIssueNumbers("#10 a — u (from x)\n#11 b — u"), [10, 11]);
+  for (const t of ["#10 waived", "#10 fixed", "#10 fixed\n#11 maybe", "#10 fixed\n#12 fixed\n#11 fixed", "#10 fixed\n#10 fixed\n#11 fixed"]) {
+    let threw = false;
+    try {
+      validateReleaseDecision("approve", t, [10, 11]);
+    } catch (err) {
+      threw = err instanceof ReleaseGateInputError;
+    }
+    assert(threw, `rejects incomplete/unreasoned triage ${JSON.stringify(t)}`);
+  }
   for (const [d, t] of [
     [null, "x"],
     ["", "x"],

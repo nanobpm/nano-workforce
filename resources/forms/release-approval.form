@@ -12,7 +12,7 @@
       "type": "textarea",
       "key": "releaseTriage",
       "label": "Triage (one line per follow-up)",
-      "description": "e.g. `#123 fixed by #130`, `#124 waived: cosmetic only`, `#125 carried forward`.",
+      "description": "One line per listed issue, e.g. `#123 fixed by #130`, `#124 waived: cosmetic only`, `#125 carried forward`. Every listed issue must be triaged and a waiver needs a reason.",
       "validate": { "required": true }
     },
     {
