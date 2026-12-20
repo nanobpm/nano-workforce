@@ -23,9 +23,9 @@ import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { DEFAULT_CHECKS_PENDING_TIMEOUT } from "../../app/mergeableWait.ts";
 import { replayableSkewRoute, routedRow } from "../../app/mergeGroupSkew.ts";
 import { loadMergeProtocolChecked, type MergeProtocol, withGithubRequiredChecks } from "../../app/mergeProtocol.ts";
+import { mergeLaneDecisionForPr, parseTogglePending, trackConflictHotspot } from "../../app/mergeStage.ts";
 import { claimMergeWorkLock, commitMergeWork } from "../../app/repoLockStore.ts";
 import { isoDurationToMs } from "../../app/reviewWait.ts";
-import { mergeLaneDecisionForPr, parseTogglePending, trackConflictHotspot } from "../../app/service.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
 // Input typed off the model data envelope (`MergeStallProbeIn` in merge-loop.bpmn) — ADR 0040.

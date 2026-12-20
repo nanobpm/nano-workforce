@@ -1,5 +1,5 @@
 import { test } from "node:test";
-import { consumeReview } from "../app/service.ts";
+import { consumeReview } from "../app/reviewStage.ts";
 import { assertEquals } from "./assert.ts";
 import { reviewCasOpen } from "./reviewCas.ts";
 

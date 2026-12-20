@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
 import { plans, recordPlanDep } from "./plan.ts";
-import { pollWaitGate } from "./service.ts";
+import { pollWaitGate } from "./gatePasses.ts";
 
 // In-memory record gateway (all/get/find/insert/update/delete), same shape as promotionPoll.test.ts.
 function memData(): { data: DataLayer; stores: Record<string, any[]> } {

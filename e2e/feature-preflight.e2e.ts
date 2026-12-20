@@ -28,7 +28,7 @@ import { bootPreMigrated } from "#test-boot";
 import { admitGithubState, installAdmitGithub } from "./support/github-admit.ts";
 import { deterministicProbeSeam } from "./support/probe-exec.ts";
 import { __setProbeExecForTest } from "../workers/readiness-probe/worker.ts";
-import { pollUserTasks } from "../app/service.ts";
+import { pollUserTasks } from "../app/escalationPasses.ts";
 
 const APP_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 

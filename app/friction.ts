@@ -1986,6 +1986,8 @@ export interface FrictionFix {
   status: string;
   checked_at: string | null;
   created_at: string;
+  /** Bumped on every (re-)mark (issue #1604): checkFixes compare-and-sets on it around each write. */
+  revision: number;
 }
 
 /** Mark an issue "fixed in <version>, deployed at T" (issue #1382). Re-marking resets the check. */
@@ -2012,7 +2014,7 @@ export async function markFixed(
   await syncTx(data.source().db, (t) =>
     t.exec(
     `INSERT INTO friction_fixes (repo, issue_number, version, deployed_at, status, checked_at, created_at) VALUES (?, ?, ?, ?, 'pending', NULL, ?)
-     ON CONFLICT(repo, issue_number) DO UPDATE SET version = excluded.version, deployed_at = excluded.deployed_at, status = 'pending', checked_at = NULL`,
+     ON CONFLICT(repo, issue_number) DO UPDATE SET version = excluded.version, deployed_at = excluded.deployed_at, status = 'pending', checked_at = NULL, revision = friction_fixes.revision + 1`,
     [input.repo, issue, version, deployedAt, at],
     ),
   );
@@ -2081,15 +2083,16 @@ async function checkFixesNow(deps: FixCheckDeps): Promise<FixCheckResult> {
   const at = deps.now.toISOString();
   // Fence every GitHub action and status write by the fix revision this check read: an operator who
   // re-marks the issue mid-check (new version/deploy, status reset to pending) must not have the stale
-  // verdict consume the new check.
+  // verdict consume the new check. The revision (issue #1604) catches a re-mark that repeats the same
+  // version and deploy time, which the other columns cannot distinguish.
   const current = (fix: FrictionFix): boolean => {
     const cur = fixFor(data, repo, fix.issue_number);
-    return !!cur && cur.version === fix.version && cur.deployed_at === fix.deployed_at && cur.status === fix.status;
+    return !!cur && cur.revision === fix.revision && cur.version === fix.version && cur.deployed_at === fix.deployed_at && cur.status === fix.status;
   };
   const write = async (fix: FrictionFix, status: string): Promise<boolean> => {
     // Queued via syncTx (see addOutage) so the status write commits on its own.
     const r = await syncTx(db, (t) =>
-      t.exec("UPDATE friction_fixes SET status = ?, checked_at = ? WHERE repo = ? AND issue_number = ? AND version = ? AND deployed_at = ? AND status = ?", [
+      t.exec("UPDATE friction_fixes SET status = ?, checked_at = ? WHERE repo = ? AND issue_number = ? AND version = ? AND deployed_at = ? AND status = ? AND revision = ?", [
         status,
         at,
         repo,
@@ -2097,6 +2100,7 @@ async function checkFixesNow(deps: FixCheckDeps): Promise<FixCheckResult> {
         fix.version,
         fix.deployed_at,
         fix.status,
+        fix.revision,
       ]),
     );
     return r.changed === 1;
@@ -2439,9 +2443,11 @@ export async function fileFindings(deps: FileDeps, findingsIn: readonly Friction
         result.skipped++;
         continue;
       }
-      // Re-derive eligibility after every await: an outage declared while GitHub is answering can
-      // exclude every cited signal, and a stale recount must never comment on or reopen the issue.
+      // Re-derive eligibility after every await, right before each GitHub write: an outage declared
+      // or a fix recorded while GitHub is answering (issue #1607) can exclude every cited signal or hand
+      // the issue to checkFixes, and a stale view must never comment on or reopen the issue.
       const stillEligible = (): boolean => {
+        if (deps.hasFix?.(match.number)) return false;
         const now = deps.observed(fps);
         f.occurrences = Math.min(f.occurrences, now.occurrences);
         f.runs = Math.min(f.runs, now.runs);

@@ -10,7 +10,7 @@ import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { questionFingerprint } from "./github.ts";
-import { pollUserTasks } from "./service.ts";
+import { pollUserTasks } from "./escalationPasses.ts";
 
 // biome-ignore lint/suspicious/noExplicitAny: in-memory table double, mirrors pollUserTasks.test.ts
 function memData(seed: Record<string, any[]> = {}): { data: DataLayer; stores: Record<string, any[]> } {

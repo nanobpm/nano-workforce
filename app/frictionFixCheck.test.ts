@@ -1332,3 +1332,47 @@ test("issue #1623 review: fresh groups pushed out by adopted stranded work stay 
     assertEquals(db.all<{ status: string }>("SELECT status FROM friction_sweeps WHERE sweep_key = 'S#carry'")[0]?.status, "resumed");
   });
 });
+
+test("an identical re-mark during an in-flight check bumps the fix revision and fences the stale verdict (#1604)", async () => {
+  await withData(async (data) => {
+    await recordIssueSignals(data, CONFIG.repo, 9, ["fp"]);
+    await markFixed(data, { repo: CONFIG.repo, issue: 9, version: "v1", deployedAt: "2026-12-17T06:00:00Z" });
+    await insertRuns(data, "r", "2026-12-17T07:00:00.000Z", 3);
+    const { github, calls } = githubStub();
+    const comment = github.comment;
+    github.comment = async (...a) => {
+      const r = await comment(...a);
+      // Same version, same deploy: only the revision tells the check its snapshot is stale.
+      await markFixed(data, { repo: CONFIG.repo, issue: 9, version: "v1", deployedAt: "2026-12-17T06:00:00Z" });
+      return r;
+    };
+    const res = await checkFixes({ data, github, repo: CONFIG.repo, verifyRuns: 3, leaseHeld: HELD, now: new Date("2026-12-17T08:00:00Z") });
+    assertEquals(res.verified, []);
+    assertEquals(calls, ["comment:9"]);
+    const row = data.source().db.all<{ status: string; revision: number }>("SELECT status, revision FROM friction_fixes WHERE issue_number = 9")[0];
+    assertEquals({ status: row?.status, revision: row?.revision }, { status: "pending", revision: 2 });
+    // The next pass judges the new revision: the comment is not duplicated, and the fix closes.
+    const next = await checkFixes({ data, github, repo: CONFIG.repo, verifyRuns: 3, leaseHeld: HELD, now: new Date("2026-12-17T08:05:00Z") });
+    assertEquals(next.verified, [9]);
+    assertEquals(calls, ["comment:9", "close:9"]);
+  });
+});
+
+test("an identical re-mark during a regression's issue GET fences the reopen (#1604)", async () => {
+  await withData(async (data) => {
+    await recordIssueSignals(data, CONFIG.repo, 9, ["fp"]);
+    await markFixed(data, { repo: CONFIG.repo, issue: 9, version: "v1", deployedAt: "2026-12-17T06:00:00Z" });
+    await insertSignal(data, "s1", "fp", "2026-12-17T07:00:00.000Z");
+    const { github, calls, states } = githubStub();
+    states.set(9, { state: "closed", stateReason: "completed" });
+    const getIssue = github.getIssue;
+    github.getIssue = async (...a) => {
+      const r = await getIssue(...a);
+      await markFixed(data, { repo: CONFIG.repo, issue: 9, version: "v1", deployedAt: "2026-12-17T06:00:00Z" });
+      return r;
+    };
+    const res = await checkFixes({ data, github, repo: CONFIG.repo, verifyRuns: 3, leaseHeld: HELD, now: new Date("2026-12-17T08:00:00Z") });
+    assertEquals(res.regressed, []);
+    assertEquals(calls, ["comment:9"]);
+  });
+});
