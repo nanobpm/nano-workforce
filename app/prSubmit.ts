@@ -12,7 +12,7 @@ import { retireAssessmentWait } from "./closerLook.ts";
 import { type ConflictStrategy, type ConflictStrategyDeps, renderConflictStrategyBrief, resolveConflictStrategy } from "./conflictStrategy.ts";
 import { TERMINAL_STATUSES } from "./delivery.ts";
 import { deriveEffectiveSettings } from "./effectiveSettings.ts";
-import { classifyPrHead, ForkUnservableError, forkRefusal, workspaceRepoFor } from "./forkPr.ts";
+import { mergeAgentCloneRepo } from "./forkPr.ts";
 import { coalesceTitle, fetchBaseRequiresLinearHistory, fetchPrHead, fetchPrMeta } from "./github.ts";
 import { derivedTrackingTable, trackingTargetFor } from "./instanceTracking.ts";
 import { landedRevision, retractFalseMerge } from "./mergedTruth.ts";
@@ -1347,24 +1347,14 @@ export async function startMerge(
   // out on it (same host-git provisioning path as review-round). Best-effort: an unresolved head
   // means the envelope is omitted and the agent falls back to the worker's launch dir.
   const token = process.env.GITHUB_TOKEN ?? "";
-  let headRef: string | null = null;
-  let baseRef: string | null = null;
-  // Issue #1441: a fork PR's fix-ci/rebase agents clone (and push to) the fork's head branch.
-  let cloneRepo: string | null = null;
+  let head: Awaited<ReturnType<typeof fetchPrHead>> = null;
   try {
-    const head = await fetchPrHead(pr.repo, pr.number, token);
-    headRef = head?.headRef ?? null;
-    baseRef = head?.baseRef ?? null;
-    const cls = classifyPrHead(pr.repo, head);
-    // Fail closed (#1441 review): a fork the loop can no longer push to (maintainer edits revoked,
-    // fork deleted, head named like base) must never fall back to a same-named BASE-repo branch.
-    const refusal = forkRefusal(pr.repo, pr.number, cls, "merged");
-    if (refusal !== null) throw new ForkUnservableError(refusal);
-    cloneRepo = workspaceRepoFor(pr.repo, cls);
+    head = await fetchPrHead(pr.repo, pr.number, token);
   } catch (err) {
-    if (err instanceof ForkUnservableError) throw err;
     console.warn(`[startMerge] ${pr.prKey} head branch fetch: ${err}`);
   }
+  const headRef = head?.headRef ?? null;
+  const baseRef = head?.baseRef ?? null;
   if (!headRef) {
     console.warn(`[startMerge] ${pr.prKey} head branch unresolved — merge-agent workspace won't be provisioned`);
   }
@@ -1373,6 +1363,9 @@ export async function startMerge(
   // (issue #325, Slice 5/5) on the fleet advertising `durable-resume` — otherwise null, so the merge
   // agents redrive from scratch (graceful degradation).
   const worldSha = await worldRestoreSha(data, pr.prKey);
+  // Issue #1441: a fork PR's fix-ci/rebase agents clone (and push to) the fork's head branch; fails
+  // closed for a fork the loop can no longer push to.
+  const cloneRepo = mergeAgentCloneRepo(pr.repo, pr.number, head);
   const conflict = await conflictStrategyVars(pr.repo, baseRef);
   const { processInstanceKey } = await engine.createInstance({
     processDefinitionId: MERGE_PROCESS_ID,

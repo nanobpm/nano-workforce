@@ -1,0 +1,183 @@
+// pr.rebase-failure — classify a failed merge-stage rebase and decide whether retrying can help
+// (issue #1700).
+//
+// merge-loop.bpmn routes every failed rebase here before it escalates: an agent that could not resolve
+// the conflict, an agent SLA that elapsed, and an exhausted rebase budget. The worker gathers the
+// evidence (the agent's reported outcome, the activation ledger, the instance's repository envelope,
+// the PR's current head and base), classifies it (app/rebaseFailure.ts), and either:
+//
+//   • retries — `rebaseFailureAction = "retry"`, for a bounded transient failure, or for a legacy
+//     instance with no repository envelope whose settings it rebuilds here ONCE (the rebuilt envelope is
+//     returned as result variables, which reach the next senior:rebase job); or
+//   • escalates — `rebaseFailureAction = "escalate"` with `rebaseFailureQuestion`, which the merge
+//     escalation tasks use as the question: the category, last attempt, conflicting paths, worker
+//     outcome and the recovery it needs.
+//
+// The per-fingerprint attempt ledger rides the `rebaseFailureLedger` process variable, so an unchanged
+// failure is recognised across operator retries and any material change (head, base, cause, evidence)
+// resets it. This task declares no output mappings: its result variables land in process scope.
+
+import type { AppJobHandler } from "@nanobpm/urban";
+import { getAgentJobActivation, lastActivatedWorker } from "../../app/agentActivationLedger.ts";
+import { ForkUnservableError, mergeAgentEnvelopeVars } from "../../app/forkPr.ts";
+import { fetchBranchHead, fetchPrHead } from "../../app/github.ts";
+import { classifyGithubError, describeGithubFailure, retryingGithubWorker } from "../../app/githubTransient.ts";
+import {
+  classifyRebaseFailure,
+  conflictPathsOf,
+  decideRebaseFailure,
+  parseLedger,
+  rebaseFailureKey,
+  rebaseFailureQuestion,
+} from "../../app/rebaseFailure.ts";
+import { AGENT_TASK_NS } from "../../app/repoEnvelope.ts";
+
+const REBASE_JOB_TYPE = "senior:rebase";
+
+type Vars = Record<string, unknown>;
+type PrHead = Awaited<ReturnType<typeof fetchPrHead>>;
+
+export interface RebaseFailureDeps {
+  fetchHead: (repo: string, prNumber: number) => Promise<PrHead>;
+  fetchBaseSha: (repo: string, baseRef: string) => Promise<string | null>;
+  activation: (
+    app: Parameters<AppJobHandler<Vars>>[1],
+    pik: string,
+  ) => Promise<{ activated: boolean | null; activatedAt: string | null }>;
+  lastWorker: (app: Parameters<AppJobHandler<Vars>>[1], pik: string) => Promise<string | undefined>;
+  now: () => number;
+}
+
+function str(v: unknown): string | null {
+  return typeof v === "string" && v.trim() !== "" ? v.trim() : null;
+}
+
+/** Does the instance carry a repository envelope (the whole object or its dotted URL key)? */
+export function hasRepoEnvelope(vars: Vars): boolean {
+  const whole = vars[AGENT_TASK_NS];
+  if (whole !== null && typeof whole === "object") {
+    const rec: Record<string, unknown> = { ...whole };
+    if (rec.repository !== null && typeof rec.repository === "object") return true;
+  }
+  return str(vars[`${AGENT_TASK_NS}.repository.url`]) !== null;
+}
+
+export function makeHandler(deps: RebaseFailureDeps): AppJobHandler<Vars> {
+  return async (job, app) => {
+    const v: Vars = job.variables;
+    const pik = job.processInstanceKey != null ? String(job.processInstanceKey) : "";
+    const prKey = str(v.prKey) ?? "";
+    const repo = str(v.repo) ?? "";
+    const prNumber = typeof v.prNumber === "number" ? v.prNumber : Number(v.prNumber);
+    const slaElapsed = v.agentSlaJobType === REBASE_JOB_TYPE;
+    const status = slaElapsed ? null : str(v.rebaseLastStatus);
+    const summary = slaElapsed ? null : str(v.rebaseLastSummary);
+    const question = slaElapsed ? null : str(v.rebaseLastQuestion);
+    // The rebase budget can run out before any attempt (a zero budget): there is no rebase failure to
+    // classify, so keep the generic escalation question.
+    if (!slaElapsed && v.rebaseRound === 0) {
+      return { rebaseFailureAction: "escalate", rebaseFailureCategory: null, rebaseFailureQuestion: null };
+    }
+
+    let head: PrHead = null;
+    try {
+      head = await deps.fetchHead(repo, prNumber);
+    } catch (err) {
+      // Best-effort: an unreadable head is reported as unknown in the question rather than failing the
+      // classification (the escalation still reaches the operator).
+      console.warn(`[rebase-failure] ${prKey} head fetch: ${describeGithubFailure(classifyGithubError(err))}`);
+    }
+    const baseRef = head?.baseRef ?? null;
+    let baseSha: string | null = null;
+    if (baseRef) {
+      try {
+        baseSha = await deps.fetchBaseSha(repo, baseRef);
+      } catch (err) {
+        console.warn(`[rebase-failure] ${prKey} base fetch: ${describeGithubFailure(classifyGithubError(err))}`);
+      }
+    }
+    const act = await deps.activation(app, pik);
+    const hasEnvelope = hasRepoEnvelope(v);
+    const category = classifyRebaseFailure({ status, summary, question, slaElapsed, activated: act.activated, hasEnvelope });
+    const paths = conflictPathsOf(summary, question);
+
+    // Rebuild the repository settings only where it is safe: the head branch resolves and the PR is not
+    // a fork the loop can't push to. Otherwise the escalation names the recovery.
+    let rebuilt: Record<string, unknown> = {};
+    if (category === "missing-workspace" && head?.headRef) {
+      try {
+        rebuilt = mergeAgentEnvelopeVars(repo, prNumber, head);
+      } catch (err) {
+        if (!(err instanceof ForkUnservableError)) throw err;
+        rebuilt = {};
+      }
+    }
+    const key = rebaseFailureKey({
+      prKey,
+      headSha: head?.headSha ?? null,
+      baseSha,
+      category,
+      paths,
+      // Whether the envelope was present is NOT evidence: rebuilding it must not reset the
+      // count, or a rebuilt-but-still-failing workspace would be rebuilt forever.
+      evidence: [status ?? "", summary ?? "", question ?? "", slaElapsed ? "sla" : ""].join("\n"),
+    });
+    const decision = decideRebaseFailure({
+      key,
+      category,
+      previous: parseLedger(v.rebaseFailureLedger),
+      canRebuildEnvelope: Object.keys(rebuilt).length > 0,
+    });
+    const ledger = JSON.stringify(decision.ledger);
+    if (decision.action === "retry") {
+      return {
+        rebaseFailureAction: "retry",
+        rebaseFailureCategory: category,
+        rebaseFailureLedger: ledger,
+        rebaseFailureQuestion: null,
+        // The retry re-enters the rebase directly: clear the SLA marker so the next outcome is read fresh.
+        agentSlaJobType: null,
+        ...(decision.rebuildEnvelope ? rebuilt : {}),
+      };
+    }
+    const worker = (await deps.lastWorker(app, pik)) ?? null;
+    const durationSeconds = act.activatedAt !== null ? Math.max(0, Math.round((deps.now() - Date.parse(act.activatedAt)) / 1000)) : null;
+    return {
+      rebaseFailureAction: "escalate",
+      rebaseFailureCategory: category,
+      rebaseFailureLedger: ledger,
+      rebaseFailureQuestion: rebaseFailureQuestion({
+        prKey,
+        category,
+        decision,
+        headSha: head?.headSha ?? null,
+        baseRef,
+        baseSha,
+        paths,
+        status,
+        summary,
+        slaElapsed,
+        activated: act.activated,
+        worker,
+        durationSeconds: Number.isFinite(durationSeconds) ? durationSeconds : null,
+        conflictStrategy: str(v.conflictStrategy),
+      }),
+    };
+  };
+}
+
+const token = () => process.env.GITHUB_TOKEN ?? "";
+
+const handler = makeHandler({
+  fetchHead: (repo, n) => fetchPrHead(repo, n, token(), { timeoutMs: 30_000 }),
+  fetchBaseSha: (repo, ref) => fetchBranchHead(repo, ref, token()),
+  activation: async (app, pik) => {
+    if (pik === "") return { activated: null, activatedAt: null };
+    const row = await getAgentJobActivation(app.data, pik, REBASE_JOB_TYPE);
+    if (!row) return { activated: null, activatedAt: null };
+    return { activated: row.activated_at !== null, activatedAt: row.activated_at };
+  },
+  lastWorker: (app, pik) => lastActivatedWorker(app.data, pik, [REBASE_JOB_TYPE]),
+  now: () => Date.now(),
+});
+export default retryingGithubWorker(handler);

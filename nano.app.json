@@ -154,6 +154,10 @@
       "handler": "workers/workspace-fault/worker.ts"
     },
     {
+      "taskType": "pr.rebase-failure",
+      "handler": "workers/rebase-failure/worker.ts"
+    },
+    {
       "taskType": "pr.persist-escalation",
       "handler": "workers/persist-escalation/worker.ts"
     },

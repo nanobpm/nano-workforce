@@ -1,0 +1,76 @@
+// Issue #1700: the pr.rebase-failure handler gathers evidence and decides retry vs escalate.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { hasRepoEnvelope, makeHandler, type RebaseFailureDeps } from "./worker.ts";
+
+type Handler = ReturnType<typeof makeHandler>;
+type Job = Parameters<Handler>[0];
+type App = Parameters<Handler>[1];
+
+function deps(over: Partial<RebaseFailureDeps> = {}): RebaseFailureDeps {
+  return {
+    fetchHead: async () => ({ headRef: "feat/x", headSha: "h1", baseRef: "main", headRepo: "o/r", headDefaultBranch: "main", maintainerCanModify: true }),
+    fetchBaseSha: async () => "b1",
+    activation: async () => ({ activated: true, activatedAt: "2026-01-01T00:00:00.000Z" }),
+    lastWorker: async () => "w1",
+    now: () => Date.parse("2026-01-01T00:00:17.000Z"),
+    ...over,
+  };
+}
+
+const ENVELOPE = { "io.nanobpm.agentTask": { repository: { url: "https://github.com/o/r.git" } } };
+
+async function run(variables: Record<string, unknown>, d: RebaseFailureDeps = deps()) {
+  const job: Job = { variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1, rebaseRound: 1, ...variables }, processInstanceKey: "9" } as unknown as Job;
+  return (await makeHandler(d)(job, {} as unknown as App)) as Record<string, unknown>;
+}
+
+test("hasRepoEnvelope sees the whole object or the dotted url key", () => {
+  assert.equal(hasRepoEnvelope({}), false);
+  assert.equal(hasRepoEnvelope(ENVELOPE), true);
+  assert.equal(hasRepoEnvelope({ "io.nanobpm.agentTask.repository.url": "https://github.com/o/r.git" }), true);
+});
+
+test("a never-activated SLA escalates naming the missing worker, not a conflict", async () => {
+  const out = await run({ ...ENVELOPE, agentSlaJobType: "senior:rebase" }, deps({ activation: async () => ({ activated: false, activatedAt: null }) }));
+  assert.equal(out.rebaseFailureAction, "escalate");
+  assert.equal(out.rebaseFailureCategory, "never-activated");
+  assert.match(String(out.rebaseFailureQuestion), /never activated/);
+  assert.match(String(out.rebaseFailureQuestion), /No worker leased the senior:rebase job/);
+});
+
+test("the escalation reports the worker and how long ago it activated", async () => {
+  const out = await run({ ...ENVELOPE, rebaseLastStatus: "blocked", rebaseLastSummary: "CONFLICT (content): Merge conflict in a.ts" });
+  assert.equal(out.rebaseFailureCategory, "content-conflict");
+  assert.match(String(out.rebaseFailureQuestion), /on worker w1 \(activated 17s before this check\)/);
+});
+
+test("a missing envelope on a legacy instance is rebuilt from the PR head", async () => {
+  const out = await run({ rebaseLastStatus: "blocked", rebaseLastSummary: "no provisioned workspace" });
+  assert.equal(out.rebaseFailureAction, "retry");
+  assert.equal(out.agentSlaJobType, null);
+  const env = out["io.nanobpm.agentTask"] as { repository: { url: string; ref: string } };
+  assert.equal(env.repository.url, "https://github.com/o/r.git");
+  assert.equal(env.repository.ref, "feat/x");
+});
+
+test("a fork the loop cannot push to is not rebuilt: it escalates", async () => {
+  const out = await run(
+    { rebaseLastStatus: "blocked", rebaseLastSummary: "no provisioned workspace" },
+    deps({ fetchHead: async () => ({ headRef: "feat/x", headSha: "h1", baseRef: "main", headRepo: "contrib/r", headDefaultBranch: "main", maintainerCanModify: false }) }),
+  );
+  assert.equal(out.rebaseFailureAction, "escalate");
+  assert.equal(out.rebaseFailureCategory, "missing-workspace");
+});
+
+test("an unreadable head still classifies and escalates (unknown head/base in the question)", async () => {
+  const out = await run({ ...ENVELOPE, rebaseLastStatus: "blocked", rebaseLastSummary: "gave up" }, deps({ fetchHead: async () => { throw new Error("down"); } }));
+  assert.equal(out.rebaseFailureAction, "escalate");
+  assert.match(String(out.rebaseFailureQuestion), /head unknown onto the base at unknown/);
+});
+
+test("a budget exhausted before any attempt keeps the generic escalation", async () => {
+  const out = await run({ rebaseRound: 0 });
+  assert.equal(out.rebaseFailureAction, "escalate");
+  assert.equal(out.rebaseFailureQuestion, null);
+});

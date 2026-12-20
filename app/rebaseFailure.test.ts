@@ -1,0 +1,121 @@
+// Issue #1700: the rebase-failure classifier, fingerprint and bounded retry decision.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import {
+  classifyRebaseFailure,
+  conflictPathsOf,
+  decideRebaseFailure,
+  parseLedger,
+  REBASE_FAILURE_QUESTION_PREFIX,
+  type RebaseFailureEvidence,
+  rebaseFailureKey,
+  rebaseFailureQuestion,
+  TRANSIENT_RETRY_MAX,
+} from "./rebaseFailure.ts";
+
+const base: RebaseFailureEvidence = { status: "blocked", summary: null, question: null, slaElapsed: false, activated: true, hasEnvelope: true };
+
+test("classifies each failure cause from the worker evidence", () => {
+  assert.equal(classifyRebaseFailure({ ...base, slaElapsed: true, activated: false }), "never-activated");
+  assert.equal(classifyRebaseFailure({ ...base, hasEnvelope: false, summary: "Merge conflict in a.ts" }), "missing-workspace");
+  assert.equal(classifyRebaseFailure({ ...base, summary: "no provisioned workspace: AGENT_WORKSPACE unset" }), "missing-workspace");
+  assert.equal(classifyRebaseFailure({ ...base, summary: "git fetch failed: 502 Bad Gateway" }), "transient");
+  assert.equal(classifyRebaseFailure({ ...base, summary: "These changes are already on the base; superseded by #12" }), "superseded");
+  assert.equal(classifyRebaseFailure({ ...base, summary: "CONFLICT (content): Merge conflict in src/a.ts" }), "content-conflict");
+  assert.equal(classifyRebaseFailure({ ...base, summary: "semantic conflict in the API" }), "content-conflict");
+  assert.equal(classifyRebaseFailure({ ...base, summary: "gave up" }), "unknown");
+  // An activated job that hit its SLA is not "never activated".
+  assert.equal(classifyRebaseFailure({ ...base, slaElapsed: true, activated: true }), "unknown");
+});
+
+test("a real conflict that also mentions a timeout is a content conflict, not transient", () => {
+  assert.equal(classifyRebaseFailure({ ...base, summary: "tests timed out\nCONFLICT (content): Merge conflict in a.ts" }), "content-conflict");
+});
+
+test("extracts the conflicting paths git reports, sorted and de-duplicated", () => {
+  const text = "CONFLICT (content): Merge conflict in b/x.ts\nboth modified:   a/y.ts\nCONFLICT (add/add): Merge conflict in b/x.ts";
+  assert.deepEqual(conflictPathsOf(text, null), ["a/y.ts", "b/x.ts"]);
+});
+
+test("the fingerprint ignores run noise but changes on head, base, category or paths", () => {
+  const k = { prKey: "o/r#1", headSha: "h1", baseSha: "b1", category: "content-conflict" as const, paths: ["a.ts"], evidence: "failed at 10:01 on abcdef1234" };
+  assert.equal(rebaseFailureKey(k), rebaseFailureKey({ ...k, evidence: "failed at 11:47 on 9876543fed" }));
+  assert.notEqual(rebaseFailureKey(k), rebaseFailureKey({ ...k, baseSha: "b2" }));
+  assert.notEqual(rebaseFailureKey(k), rebaseFailureKey({ ...k, headSha: "h2" }));
+  assert.notEqual(rebaseFailureKey(k), rebaseFailureKey({ ...k, paths: ["b.ts"] }));
+  assert.notEqual(rebaseFailureKey(k), rebaseFailureKey({ ...k, category: "unknown" }));
+});
+
+test("an unchanged failure accumulates attempts; a material change resets them", () => {
+  const first = decideRebaseFailure({ key: "k1", category: "content-conflict", previous: null, canRebuildEnvelope: false });
+  assert.equal(first.action, "escalate");
+  assert.equal(first.attempts, 1);
+  assert.equal(first.unchanged, false);
+  const again = decideRebaseFailure({ key: "k1", category: "content-conflict", previous: first.ledger, canRebuildEnvelope: false });
+  assert.equal(again.attempts, 2);
+  assert.equal(again.unchanged, true);
+  const changed = decideRebaseFailure({ key: "k2", category: "content-conflict", previous: again.ledger, canRebuildEnvelope: false });
+  assert.equal(changed.attempts, 1);
+  assert.equal(changed.unchanged, false);
+});
+
+test("transient failures retry up to the bound, then escalate", () => {
+  let prev = null;
+  const actions: string[] = [];
+  for (let i = 0; i < TRANSIENT_RETRY_MAX + 1; i++) {
+    const d = decideRebaseFailure({ key: "t", category: "transient", previous: prev, canRebuildEnvelope: false });
+    actions.push(d.action);
+    prev = d.ledger;
+  }
+  assert.deepEqual(actions, [...Array(TRANSIENT_RETRY_MAX).fill("retry"), "escalate"]);
+});
+
+test("a missing workspace is rebuilt once where safe, never twice, and never when unsafe", () => {
+  const once = decideRebaseFailure({ key: "w", category: "missing-workspace", previous: null, canRebuildEnvelope: true });
+  assert.equal(once.action, "retry");
+  assert.equal(once.rebuildEnvelope, true);
+  const twice = decideRebaseFailure({ key: "w", category: "missing-workspace", previous: once.ledger, canRebuildEnvelope: true });
+  assert.equal(twice.action, "escalate");
+  const unsafe = decideRebaseFailure({ key: "w", category: "missing-workspace", previous: null, canRebuildEnvelope: false });
+  assert.equal(unsafe.action, "escalate");
+});
+
+test("never-activated, superseded and content conflicts are never retried automatically", () => {
+  for (const category of ["never-activated", "superseded", "content-conflict", "unknown"] as const) {
+    assert.equal(decideRebaseFailure({ key: "x", category, previous: null, canRebuildEnvelope: true }).action, "escalate", category);
+  }
+});
+
+test("parseLedger tolerates absent or malformed values", () => {
+  assert.equal(parseLedger(undefined), null);
+  assert.equal(parseLedger("not json"), null);
+  assert.equal(parseLedger('{"key":1}'), null);
+  assert.deepEqual(parseLedger('{"key":"k","attempts":2}'), { key: "k", attempts: 2, rebuiltEnvelope: false });
+});
+
+test("the question reports the last attempt, paths, worker outcome and recovery — never an auto-close", () => {
+  const decision = decideRebaseFailure({ key: "k", category: "superseded", previous: { key: "k", attempts: 1, rebuiltEnvelope: false }, canRebuildEnvelope: false });
+  const q = rebaseFailureQuestion({
+    prKey: "o/r#1",
+    category: "superseded",
+    decision,
+    headSha: "0123456789abcdef",
+    baseRef: "main",
+    baseSha: "fedcba9876543210",
+    paths: ["a.ts"],
+    status: "blocked",
+    summary: "already merged in #9",
+    slaElapsed: false,
+    activated: true,
+    worker: "w1",
+    durationSeconds: 17,
+    conflictStrategy: "merge",
+  });
+  assert.ok(q.startsWith(`${REBASE_FAILURE_QUESTION_PREFIX} superseded.`));
+  assert.match(q, /head 0123456789ab onto main at fedcba987654/);
+  assert.match(q, /worker outcome: reported blocked on worker w1 \(activated 17s before this check\)/);
+  assert.match(q, /Conflicting paths: a\.ts/);
+  assert.match(q, /unchanged across 2 attempts/);
+  assert.match(q, /it was not closed automatically/);
+  assert.match(q, /Agent summary: already merged in #9/);
+});

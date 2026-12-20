@@ -1004,6 +1004,19 @@ start ─► wait: deps merged ─► arm merge ─► wait: mergeable ─┬─
   measured from the first probe that saw the head's checks pending), and escalates
   naming the pending checks and how long they've been pending. Both the stall
   rounds and the pending clock reset whenever the PR head moves (#1215).
+- **Rebase failure classification (#1700)** — every failed or SLA-expired
+  `SP_rebase` passes through `pr.rebase-failure` before it escalates. It classifies
+  the failure from worker evidence (`never-activated`, `missing-workspace`,
+  `transient`, `superseded`, `content-conflict`, `unknown`) and keys a ledger
+  (`rebaseFailureLedger`) by PR, head SHA, base SHA, category and a normalised
+  evidence fingerprint (conflict paths, agent text). A transient failure is retried
+  in place (at most `TRANSIENT_RETRY_MAX` times for one key); a missing repository
+  envelope on a legacy merge loop is rebuilt once from the PR head when the loop can
+  push to it; everything else escalates. The escalation question
+  (`rebaseFailureQuestion`) names the category, head/base, conflicting paths, the
+  worker and its outcome, and says when the failure is unchanged across attempts. A
+  new head, base or evidence resets the count. Suspected duplicates are never
+  closed automatically.
 - **Merge** — `pr.merge` attempts the merge (`NANO_PR_MERGE_METHOD`, default
   `squash`). GitHub auto-enqueues on merge-queue-required branches → the process
   waits for `merge-landed` (poller detects the landed PR). Every attempt is
