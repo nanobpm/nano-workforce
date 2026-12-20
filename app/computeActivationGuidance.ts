@@ -128,17 +128,18 @@ export interface GuidanceExposure extends ActivationGuidanceDecision {
   repo: string | null;
 }
 
-/** Record (upsert) the delivery's exposures — one row per agent node; a relaunch overwrites with the
- * exposure it actually seeded. */
-export function recordGuidanceExposures(db: SqliteDb, runKey: string, exposures: readonly GuidanceExposure[], nowMs: number): void {
+/** Record the launched instance's exposures — one row per (process instance, agent node). A same-key
+ * relaunch starts a new instance, so it adds its own rows and never overwrites an earlier launch's
+ * seed decision; re-recording the same instance is idempotent. */
+export function recordGuidanceExposures(db: SqliteDb, runKey: string, processInstanceKey: string, exposures: readonly GuidanceExposure[], nowMs: number): void {
   const at = new Date(nowMs).toISOString();
   for (const e of exposures) {
     db.run(
-      `INSERT INTO compute_guidance_exposures (run_key, node_id, repo, cohort, guidance_version, seeded, reason, recorded_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT (run_key, node_id) DO UPDATE SET repo = excluded.repo, cohort = excluded.cohort,
+      `INSERT INTO compute_guidance_exposures (run_key, process_instance_key, node_id, repo, cohort, guidance_version, seeded, reason, recorded_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (process_instance_key, node_id) DO UPDATE SET repo = excluded.repo, cohort = excluded.cohort,
          guidance_version = excluded.guidance_version, seeded = excluded.seeded, reason = excluded.reason, recorded_at = excluded.recorded_at`,
-      [runKey, e.nodeId, e.repo, e.cohort, e.version, e.seeded ? 1 : 0, e.reason, at],
+      [runKey, processInstanceKey, e.nodeId, e.repo, e.cohort, e.version, e.seeded ? 1 : 0, e.reason, at],
     );
   }
 }

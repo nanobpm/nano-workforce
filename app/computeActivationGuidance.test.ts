@@ -137,7 +137,7 @@ test("delivery seeding: no source leaves prompts unchanged; guidance only append
   assertEquals(plain.prepared.bpmn, guided.prepared.bpmn);
 });
 
-test("exposures are recorded per node and upserted on relaunch", () => {
+test("exposures are recorded per process instance: a same-key relaunch keeps the earlier launch's rows", () => {
   const raw = new DatabaseSync(":memory:");
   applyMigrationSet(raw, readMigrationSetFromDisk());
   type P = (string | number | null)[];
@@ -148,10 +148,20 @@ test("exposures are recorded per node and upserted on relaunch", () => {
   const e = src("impl", "o/r");
   // Empty projection: collection never ran → fail open with that reason.
   assertEquals([e.cohort, e.seeded, e.reason], ["treatment", false, "collection-never-ran"]);
-  recordGuidanceExposures(db, TREAT, [e], 1);
-  recordGuidanceExposures(db, TREAT, [{ ...e, reason: "stale" }], 2);
-  const rows = db.all<{ cohort: string; seeded: number; reason: string; guidance_version: string }>("SELECT cohort, seeded, reason, guidance_version FROM compute_guidance_exposures");
-  assertEquals(rows.map((r) => ({ ...r })), [{ cohort: "treatment", seeded: 0, reason: "stale", guidance_version: ACTIVATION_GUIDANCE_VERSION }]);
+  recordGuidanceExposures(db, TREAT, "100", [{ ...e, seeded: true, reason: null }], 1);
+  recordGuidanceExposures(db, TREAT, "200", [{ ...e, reason: "stale" }], 2);
+  // Re-recording the same instance is idempotent (no duplicate row).
+  recordGuidanceExposures(db, TREAT, "200", [{ ...e, reason: "stale" }], 3);
+  const rows = db.all<{ process_instance_key: string; run_key: string; cohort: string; seeded: number; reason: string | null; guidance_version: string }>(
+    "SELECT process_instance_key, run_key, cohort, seeded, reason, guidance_version FROM compute_guidance_exposures ORDER BY process_instance_key",
+  );
+  assertEquals(
+    rows.map((r) => ({ ...r })),
+    [
+      { process_instance_key: "100", run_key: TREAT, cohort: "treatment", seeded: 1, reason: null, guidance_version: ACTIVATION_GUIDANCE_VERSION },
+      { process_instance_key: "200", run_key: TREAT, cohort: "treatment", seeded: 0, reason: "stale", guidance_version: ACTIVATION_GUIDANCE_VERSION },
+    ],
+  );
 });
 
 test("a failed profile read is cached: later nodes of the same repository reuse `unavailable` without re-querying", () => {

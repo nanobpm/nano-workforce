@@ -520,7 +520,7 @@ export async function dispatchDeliveryGraphRun(
   launchSucceeded = true;
   if (guidanceExposures.length > 0) {
     try {
-      recordGuidanceExposures(app.data.source().db, runKey, guidanceExposures, Date.now());
+      recordGuidanceExposures(app.data.source().db, runKey, String(launched.handle.processInstanceKey), guidanceExposures, Date.now());
     } catch {
       app.log.warn("compute guidance exposure record failed", { runKey });
     }
