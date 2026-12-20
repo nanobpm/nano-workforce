@@ -5624,3 +5624,47 @@ export async function fetchBaseRequiresLinearHistory(
   if (Array.isArray(rules) && typeof protection === "object" && protection !== null) return false;
   return null;
 }
+
+/** One issue's start-time metadata — title, body and label names — read in ONE GitHub call (issue
+ * #1723). A feature start used to read the same issue three times (body for declared dependencies,
+ * labels for the SLA, title for the grid), two of them while holding the per-repo lock. Best-effort and
+ * bounded like {@link fetchIssueBody}: null on any failure, so a caller falls back to its defaults. */
+export interface IssueMeta {
+  title: string | null;
+  body: string | null;
+  labels: string[];
+}
+
+export function parseIssueMeta(j: unknown): IssueMeta | null {
+  if (j === null || typeof j !== "object") return null;
+  const title = "title" in j && typeof j.title === "string" ? j.title : null;
+  const body = "body" in j && typeof j.body === "string" ? j.body : null;
+  const raw: unknown = "labels" in j ? j.labels : [];
+  const labels = Array.isArray(raw)
+    ? raw.flatMap((l: unknown) => (l !== null && typeof l === "object" && "name" in l && typeof l.name === "string" ? [l.name] : []))
+    : [];
+  return { title, body, labels };
+}
+
+export async function fetchIssueMeta(
+  repo: string,
+  number: number | string,
+  token: string,
+  timeoutMs: number = ISSUE_BODY_TIMEOUT_MS,
+): Promise<IssueMeta | null> {
+  try {
+    if (await useGh()) {
+      const out = await runGh(["issue", "view", String(number), "--repo", repo, "--json", "title,body,labels"], { site: "github.fetch-issue-meta", timeoutMs });
+      return parseIssueMeta(JSON.parse(out));
+    }
+    if (!token) return null;
+    const r = await githubFetch(`https://api.github.com/repos/${repo}/issues/${number}`, { site: "github.fetch-issue-meta",
+      headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!r.ok) return null;
+    return parseIssueMeta(await r.json());
+  } catch {
+    return null;
+  }
+}
