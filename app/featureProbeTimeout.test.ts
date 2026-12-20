@@ -152,3 +152,75 @@ for (const timeoutMs of [500, 1500]) {
     assertEquals(await escalations(engine), 1, "escalates once the rounded-up bound elapses");
   });
 }
+
+// Issue #1431: while a `readiness-escalation-pf` task is open, the preflight keeps re-checking the SAME
+// probe on a bounded cadence (`be_pf_esc_recheck`, R/PT10M). A probe that goes green cancels the task
+// and the run proceeds without a human; a probe that stays red leaves the task open; a human abandon
+// still wins.
+async function escalatedRun(): Promise<{ engine: WasmEngineClient; state: { upstreamClosed: boolean; probes: number; claimed: number; abandoned: number } }> {
+  const readiness = parseFeatureReadiness({ blockedOn: ["octo/cat#7"], probeTimeout: "PT1H" }, {});
+  const engine = await createWasmEngineClient();
+  engines.push(engine);
+  await engine.deployResources([{ name: "feature.bpmn", content: MODEL, contentType: "text/xml" }]);
+  const state = { upstreamClosed: false, probes: 0, claimed: 0, abandoned: 0 };
+  await engine.registerWorker("pr.readiness-probe", () => {
+    state.probes++;
+    return { ready: state.upstreamClosed, detail: state.upstreamClosed ? "closed" : "open" };
+  });
+  await engine.registerWorker("pr.issue-claim", () => {
+    state.claimed++;
+    return {};
+  });
+  await engine.registerWorker("pr.record-feature-abandoned", () => {
+    state.abandoned++;
+    return {};
+  });
+  await engine.createInstance({
+    processDefinitionId: "feature",
+    awaitCompletion: false,
+    variables: {
+      featureKey: "octo/cat#1",
+      readinessProbes: readiness.probes,
+      probeTimeout: readiness.probeTimeout,
+      probePollEvery: "PT6H",
+      gateKey: "feature-readiness:octo/cat#1",
+      resolvedArtifacts: null,
+      escalationAssignee: null,
+    },
+  });
+  await engine.advanceTime(HOUR + 60_000);
+  assertEquals(await escalations(engine), 1, "the probe timed out and escalated");
+  return { engine, state };
+}
+
+test("#1431: the gate goes green while escalated — the task closes and the run proceeds without a human", async () => {
+  const { engine, state } = await escalatedRun();
+  assertEquals(state.claimed, 0, "the run is parked on the escalation");
+  state.upstreamClosed = true;
+  await engine.advanceTime(11 * 60_000);
+  assertEquals(await escalations(engine), 0, "the escalation was cancelled by the gate, not answered");
+  assertEquals(state.claimed, 1, "the run moved past the preflight on its own");
+  assertEquals(state.abandoned, 0);
+});
+
+test("#1431: the probe stays red — the escalation stays open and the re-check cadence is bounded", async () => {
+  const { engine, state } = await escalatedRun();
+  const before = state.probes;
+  await engine.advanceTime(2 * HOUR);
+  assertEquals(await escalations(engine), 1, "the escalation stays open while the probe fails");
+  assertEquals(state.claimed, 0);
+  const rechecks = state.probes - before;
+  assert(rechecks >= 1, `the probe is re-checked while escalated (got ${rechecks})`);
+  assert(rechecks <= 12, `at most one re-check per 10 minutes (got ${rechecks} in 2h)`);
+});
+
+test("#1431: a human abandon while the probe is pending still abandons the gate", async () => {
+  const { engine, state } = await escalatedRun();
+  const task = (await engine.openUserTasks()).find((t) => t.elementId === "readiness-escalation-pf");
+  assert(task !== undefined, "the escalation is open");
+  await engine.completeUserTask(task.userTaskKey, { resolution: "abandon" });
+  assertEquals(state.abandoned, 1, "the abandon path ran");
+  state.upstreamClosed = true;
+  await engine.advanceTime(HOUR);
+  assertEquals(state.claimed, 0, "a later green probe does not resurrect an abandoned run");
+});
