@@ -17,7 +17,7 @@ import { coalesceTitle, fetchBaseRequiresLinearHistory, fetchPrHead, fetchPrMeta
 import { derivedTrackingTable, trackingTargetFor } from "./instanceTracking.ts";
 import { landedRevision, retractFalseMerge } from "./mergedTruth.ts";
 import { withMergePolicyLock } from "./mergePolicyLock.ts";
-import { parseReopenPending, releaseCloseRecoveryMarker } from "./mergeStage.ts";
+import { parseReopenPending } from "./mergeStage.ts";
 import { lookupMissingPr } from "./missingPr.ts";
 import { clearPrRelease, shouldClearReleaseOnSubmit } from "./orphanPrSweep.ts";
 import { detectOverlapsOnSubmit, enrollingByRepo, laneSerialisedPairs, NeedDependencyLocks, withOverlapLock, withPrSubmitLock, withRewriteLocks } from "./overlapOrdering.ts";
@@ -1290,19 +1290,24 @@ async function submitPrCritical(
             // Issue #1711 (PR #1770 review): undo the side-slot transfer conditionally — only while the side
             // slot still holds this transfer's evidence (or its confirmed upgrade for the same head) — and put
             // THAT current value back in the primary slot, so no duplicate and no newer evidence is erased.
-            let restoredPrimary = clearedPrimary ?? prior.fresh_head_run_head;
-            if (transferredSide !== null) {
-              try {
-                const side = recoveryCell(await table.get(parsed.prKey), "close_recovery_marker");
-              if (side !== null && parseReopenPending(side) === parseReopenPending(transferredSide)) {
-                await releaseCloseRecoveryMarker(data, parsed.prKey, side);
+            // PR #1770 review: ownership + evidence restore in ONE transaction (no window where a concurrent
+            // scan sees the replacement-less row without evidence), and only OUTSTANDING evidence is restored:
+            // a transferred marker that was settled (cleared from the side slot) is never resurrected.
+            await serialTx(data.open(), async () => {
+              const cur = await table.get(parsed.prKey);
+              let restoredPrimary: string | null = clearedPrimary ?? prior.fresh_head_run_head ?? null;
+              const restore: Record<string, unknown> = {};
+              if (transferredSide !== null) {
+                const side = recoveryCell(cur, "close_recovery_marker");
+                if (side !== null && parseReopenPending(side) === parseReopenPending(transferredSide)) {
                   restoredPrimary = side;
+                  restore.close_recovery_marker = null;
+                } else {
+                  restoredPrimary = null;
                 }
-              } catch (undoErr) {
-                console.warn(`[submit] ${parsed.prKey} rollback side-slot undo failed: ${undoErr}`);
               }
-            }
-            await table.update(parsed.prKey, { ...prior, fresh_head_run_head: restoredPrimary, updated_at: now() });
+              await table.update(parsed.prKey, { ...prior, ...restore, fresh_head_run_head: restoredPrimary, updated_at: now() });
+            });
           } catch (restoreErr) {
             console.warn(`[submit] ${parsed.prKey} rollback-restore failed: ${restoreErr}`);
           }

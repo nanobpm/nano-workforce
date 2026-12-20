@@ -462,6 +462,22 @@ for (const theirs of [null, "toggle-pending:h2@3"]) {
   });
 }
 
+// PR #1770 review: an owner reset TRANSFERRED our intent to the side slot (primary now empty); the confirmed
+// close upgrades that side evidence in place — never duplicated into the primary slot.
+test("maybeEnsureFreshHeadRun: onClosed after a side-slot transfer upgrades it, never duplicates into primary — issue #1711", async () => {
+  const seed = prRow({ process_key: "old" });
+  const { data, row } = memData(seed);
+  let seen: unknown[] = [];
+  await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", REOPEN, "waiting", state(), seed, async (_r, _n, _a, _c, _v, onClosing, _o, onClosed) => {
+    await onClosing?.();
+    Object.assign(row(), { process_key: "new", fresh_head_run_head: null, close_recovery_marker: row().fresh_head_run_head });
+    await onClosed?.();
+    seen = [row().fresh_head_run_head ?? null, row().close_recovery_marker ?? null];
+    return "closed";
+  });
+  assertEquals(seen, [null, reopenClosedMarker("h1")]);
+});
+
 // PR #1770 review: an owner reset moved our intent marker to the side slot, then the close was DISPROVEN
 // (refusal / already-closed no-op): the transferred intent is released so a human close is not ours.
 test("maybeEnsureFreshHeadRun: a disproven close after owner reset releases the transferred side intent — issue #1711", async () => {

@@ -4,6 +4,13 @@
 type Row = { pr_key: string; process_key?: unknown; derived_status?: string; status?: string; fresh_head_run_head?: string | null; close_recovery_marker?: string | null; updated_at?: string };
 
 export function execReopenMarkerSql(rows: Row[], sql: string, params: unknown[]): { changed: number } | null {
+  // PR #1770 review: the same-head side-evidence upgrade/reuse (`close_recovery_marker IN (?, ?)`).
+  if (/^UPDATE "pull_requests" SET "close_recovery_marker" = \?.* AND "close_recovery_marker" IN \(\?, \?\)$/.test(sql)) {
+    const [marker, ts, key, a, b] = params;
+    const r = rows.find((x) => x.pr_key === key && x.close_recovery_marker != null && (x.close_recovery_marker === a || x.close_recovery_marker === b));
+    if (r) Object.assign(r, { close_recovery_marker: marker, updated_at: ts });
+    return { changed: r ? 1 : 0 };
+  }
   // Issue #1711: the side-slot (`close_recovery_marker`) evidence write and its conditional release.
   if (/^UPDATE "pull_requests" SET "close_recovery_marker" = \?/.test(sql)) {
     const [marker, ts, key, expected, ...likes] = params;

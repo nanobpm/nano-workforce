@@ -631,6 +631,14 @@ export async function maybeEnsureFreshHeadRun(
   // Issue #1711: owner-agnostic evidence write for a close whose run lost the row mid-flight: the primary
   // slot when it holds no recovery marker, else the side slot (never overwriting other side evidence).
   const preserveCloseEvidence = async (marker: string, upgradeFrom: string | null): Promise<boolean> => {
+    // PR #1770 review: an owner reset may already have TRANSFERRED this operation's marker to the side
+    // slot. Upgrade/reuse that same-head side evidence first — never duplicate it into the primary slot,
+    // where a later recovery clearing only one slot would leave stale confirmed evidence behind.
+    const sideRes = await data
+      .open()
+      .exec(`UPDATE "pull_requests" SET "close_recovery_marker" = ?, "updated_at" = ? WHERE "pr_key" = ? AND "close_recovery_marker" IN (?, ?)`, [marker, now(), prKey, marker, upgradeFrom ?? marker])
+      .catch(() => undefined);
+    if ((sideRes?.changed ?? 0) > 0) return true;
     const res = await data
       .open()
       .exec(`UPDATE "pull_requests" SET "fresh_head_run_head" = ?, "updated_at" = ? WHERE "pr_key" = ? AND ${NO_RECOVERY_MARKER_SQL}`, [marker, now(), prKey, ...RECOVERY_MARKER_PREFIXES.map((p) => `${p}%`)])

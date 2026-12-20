@@ -555,6 +555,39 @@ for (const [side, reopenOk] of [["reopen-closed:h1", true], ["reopen-closed:h1",
   });
 }
 
+// PR #1770 review: reopen fails but the post-reopen re-check observes OPEN -> the acted-on evidence (either
+// slot) is settled, so a later human close is never reopened on it.
+for (const slot of ["side", "primary"] as const) {
+  test(`pr.merge: failed reopen + OPEN re-check settles ${slot} close evidence (PR #1770 review)`, async () => {
+    await withGithub(
+      (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, state: "closed", mergeable_state: "clean" })) : null),
+      async () => {
+        const { app, stores } = fakeApp();
+        stores.pull_requests.push(
+          slot === "side"
+            ? { pr_key: "acme/widgets#13", repo: "acme/widgets", number: 13, status: "merging", fresh_head_run_head: "toggle-pending:h2@3", close_recovery_marker: "reopen-closed:h1" }
+            : { pr_key: "acme/widgets#13", repo: "acme/widgets", number: 13, status: "merging", fresh_head_run_head: "reopen-closed:h1" },
+        );
+        let reopened = false;
+        const h = makeHandler({
+          readReview: async () => null,
+          readHeadSha: async () => null,
+          readPrState: async () => ({ merged: false, state: reopened ? "open" : "closed" }) as any,
+          reopen: async () => {
+            reopened = true; // the reopen reports failure, but another actor reopened the PR meanwhile
+            return false;
+          },
+        });
+        const out = (await h({ variables: { prKey: "acme/widgets#13", repo: "acme/widgets", prNumber: 13 } } as any, app)) as Record<string, unknown>;
+        const row = stores.pull_requests[0];
+        assertEquals(out.mergeStatus, "retry");
+        if (slot === "side") assertEquals([row?.fresh_head_run_head, row?.close_recovery_marker ?? null], ["toggle-pending:h2@3", null]);
+        else assertEquals(row?.fresh_head_run_head, "h1"); // settled to the completed head, as on a successful reopen
+      },
+    );
+  });
+}
+
 test("pr.merge: a successful reopen never clobbers a resubmission's marker installed mid-flight (PR #1673 review)", async () => {
   await withGithub(
     (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, state: "closed", mergeable_state: "clean" })) : null),

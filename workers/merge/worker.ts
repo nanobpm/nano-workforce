@@ -423,6 +423,12 @@ export function makeHandler(deps: {
       // escalating so a merged PR takes the merged short-circuit on the retry instead.
       const after = classifyPrLiveness(await readPrState(repo, prNumber).catch(() => null));
       // Only a POSITIVE OPEN/MERGED re-check skips escalation; `unknown` must not cycle silently.
+      // PR #1770 review: a positive OPEN re-check settles the acted-on evidence (either slot) too, so a
+      // later human close is never reopened on this stale marker.
+      if (after === "open") {
+        if (evidence?.slot === "side") await settleSideEvidenceOnOpen(app.data, prKey, actedMarker);
+        else await releaseReopenMarker(app.data, prKey, actedOwner, [actedMarker], nwfClosedHead).catch(() => 0);
+      }
       if (after === "open" || after === "merged") return { mergeStatus: "retry", mergeCooldown: true };
       return {
         mergeStatus: "blocked",
