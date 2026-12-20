@@ -191,8 +191,10 @@ describe("reconcileCapTasks", () => {
 
 describe("confirmCapPublish (r4993543958)", () => {
   const row = (key: string, question: string): CapTaskRow => ({ user_task_key: key, subject_type: "pr", subject_key: "o/r#1", process_key: "p", question, element_id: "wait-answer" });
-  const mk = (open: (k: string) => Promise<boolean>, calls: string[], releaseFails = false) => ({
+  const mk = (open: (k: string) => Promise<boolean>, calls: string[], releaseFails = false, liveState: () => CapLiveState = () => live()) => ({
     isTaskOpen: open,
+    readSnapshot: async () => snap(),
+    readLive: async () => liveState(),
     releaseClaim: async (r: CapTaskRow) => {
       calls.push(`release:${r.user_task_key}`);
       if (releaseFails) throw new Error("race");
@@ -201,16 +203,39 @@ describe("confirmCapPublish (r4993543958)", () => {
 
   it("a cap task completed during collection is released, not published; others pass", async () => {
     const calls: string[] = [];
-    const out = await confirmCapPublish(mk(async (k) => k !== "2", calls), [row("1", "other?"), row("2", Q), row("3", Q)]);
+    const out = await confirmCapPublish(mk(async (k) => k !== "2", calls), [row("1", "other?"), row("2", Q), row("3", Q)], new Map());
     assert.deepEqual(out.map((r) => r.user_task_key), ["1", "3"]);
     assert.deepEqual(calls, ["release:2"]);
   });
 
   it("unknown openness releases (retry next tick); a lost release race is idempotent", async () => {
     const calls: string[] = [];
-    const out = await confirmCapPublish(mk(async () => { throw new Error("x"); }, calls, true), [row("2", Q)]);
+    const out = await confirmCapPublish(mk(async () => { throw new Error("x"); }, calls, true), [row("2", Q)], new Map());
     assert.deepEqual(out, []);
     assert.deepEqual(calls, ["release:2"]);
+  });
+
+  it("r4994117789: a review landing, the head moving, or a review going pending during collection is re-classified and withheld", async () => {
+    const variants: Partial<CapLiveState>[] = [
+      { latestReview: { id: 99, submittedAt: "2099-01-01T00:00:00Z", commitId: "aaaaaaaaaaaaaaaa" } },
+      { headSha: "cccccccccccccccc" },
+      { reviewPending: true },
+    ];
+    for (const v of variants) {
+      const calls: string[] = [];
+      const exhausted = new Map([["2", { whatChanged: "stale", whatRepeated: [], decisionNeeded: "stale" }]]);
+      const out = await confirmCapPublish(mk(async () => true, calls, false, () => live(v)), [row("2", Q)], exhausted);
+      assert.deepEqual(out, [], JSON.stringify(v));
+      assert.deepEqual(calls, ["release:2"]);
+      assert.equal(exhausted.has("2"), false);
+    }
+  });
+
+  it("a still-exhausted task is published with FRESH context", async () => {
+    const exhausted = new Map([["2", { whatChanged: "stale", whatRepeated: [], decisionNeeded: "stale" }]]);
+    const out = await confirmCapPublish(mk(async () => true, []), [row("2", Q)], exhausted);
+    assert.deepEqual(out.map((r) => r.user_task_key), ["2"]);
+    assert.notEqual(exhausted.get("2")?.whatChanged, "stale");
   });
 });
 

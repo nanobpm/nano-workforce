@@ -323,13 +323,14 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   // Issue #1702: reconcile max-round cap tasks with live progress BEFORE publishing them — a gone or
   // superseded cap task is never handed to the agent; a genuine exhaustion carries what changed,
   // what repeated and the decision needed.
-  const capDeps = { ...defaultCapReconcileDeps(app.data, app.engine, stewardKey), ...capReconcileDeps };
+  // r4994117815: wire reconciliation logging to app.log so a repeatedly deferred cap task is diagnosable.
+  const capDeps = { log: (m: string) => app.log.info(m), ...defaultCapReconcileDeps(app.data, app.engine, stewardKey), ...capReconcileDeps };
   const cap = await reconcileCapTasks(capDeps, eligible, { allowReviewRequest: () => true });
   // Re-check cap tasks' openness AFTER claiming (r4993543958): reconcile awaited GitHub, so a task can
   // have completed meanwhile; a closed one is released, never handed to the agent.
   const claimedRaw = await claimEscalations(app.data, cap.publish, stewardKey);
   const claimedKeySet = new Set(claimedRaw.map((r) => r.user_task_key));
-  const stillOpen = new Set((await confirmCapPublish(capDeps, cap.publish.filter((r) => claimedKeySet.has(r.user_task_key)))).map((r) => r.user_task_key));
+  const stillOpen = new Set((await confirmCapPublish(capDeps, cap.publish.filter((r) => claimedKeySet.has(r.user_task_key)), cap.exhausted)).map((r) => r.user_task_key));
   const claimed = claimedRaw.filter((r) => stillOpen.has(r.user_task_key));
   const maxRounds = closerLookMaxRounds();
   for (const r of claimed) {

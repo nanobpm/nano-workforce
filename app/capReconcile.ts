@@ -310,33 +310,55 @@ export async function reconcileCapTasks<R extends CapTaskRow>(
   return { publish, exhausted, outcomes };
 }
 
-/** Re-check openness of every CLAIMED cap task right at the publish boundary (r4993543958): reconcile
- *  awaits GitHub, so a cap task can complete after its first openness check. A closed — or unknown —
- *  one has its claim released and is not published; a lost race on the release itself is idempotent.
- *  Non-cap rows pass through. */
-export async function confirmCapPublish<R extends CapTaskRow>(deps: Pick<CapReconcileDeps, "isTaskOpen" | "releaseClaim" | "log">, claimed: readonly R[]): Promise<R[]> {
+/** Re-validate every CLAIMED cap task right at the publish boundary (r4993543958, r4994117789):
+ *  reconcile awaits GitHub for OTHER tasks, so between a task's classification and its publish the
+ *  task can complete, a review can land, or the head can move. Each claimed cap task is therefore
+ *  re-checked for openness AND re-classified against freshly read snapshot + live state; only a task
+ *  that is still a genuine exhaustion is published, with the FRESH context (written into
+ *  `exhausted`). A closed, superseded or unknown one has its claim released and is not published
+ *  (supersession side effects stay with the next tick's {@link reconcileCapTasks}); a lost race on the
+ *  release itself is idempotent. Non-cap rows pass through. */
+export async function confirmCapPublish<R extends CapTaskRow>(
+  deps: Pick<CapReconcileDeps, "isTaskOpen" | "releaseClaim" | "readSnapshot" | "readLive" | "log">,
+  claimed: readonly R[],
+  exhausted: Map<string, CapExhaustionContext>,
+): Promise<R[]> {
   const keep: R[] = [];
+  const why = (err: unknown) => (err instanceof Error ? err.message : String(err));
   for (const row of claimed) {
-    if (!isCapEscalationQuestion(row.question)) {
+    if (!isCapEscalationQuestion(row.question) || row.subject_type !== "pr" || !row.subject_key) {
       keep.push(row);
       continue;
     }
-    let open: boolean | null;
+    const prKey = row.subject_key;
+    let reason: string;
     try {
-      open = await deps.isTaskOpen(row.user_task_key, row.process_key);
+      const open = await deps.isTaskOpen(row.user_task_key, row.process_key);
+      if (!open) {
+        reason = "completed concurrently before publish";
+      } else {
+        const snap = await deps.readSnapshot(prKey, row.user_task_key, row.process_key);
+        if (snap == null) {
+          reason = "no open cap escalation is recorded any more at publish";
+        } else {
+          const live = await deps.readLive(prKey, row.user_task_key, row.process_key);
+          const decision = reconcileCapEscalation(snap, live, { allowReviewRequest: false });
+          if (decision.action === "exhausted") {
+            exhausted.set(row.user_task_key, decision.context);
+            keep.push(row);
+            continue;
+          }
+          reason = `state changed before publish (${decision.action}): ${decision.reason} — retrying next tick`;
+        }
+      }
     } catch (err) {
-      deps.log?.(`cap publish ${row.user_task_key}: openness unreadable: ${err instanceof Error ? err.message : String(err)}`);
-      open = null;
+      reason = `state unreadable at publish (${why(err)}) — retrying next tick`;
     }
-    if (open === true) {
-      keep.push(row);
-      continue;
-    }
-    const reason = open === false ? "completed concurrently before publish" : "openness unknown at publish — retrying next tick";
+    exhausted.delete(row.user_task_key);
     try {
       await deps.releaseClaim(row, reason);
     } catch (err) {
-      deps.log?.(`cap publish ${row.user_task_key}: claim release failed (left to the claim TTL): ${String(err)}`);
+      deps.log?.(`cap publish ${row.user_task_key}: claim release failed (left to the claim TTL): ${why(err)}`);
     }
     deps.log?.(`cap publish ${row.user_task_key}: not published — ${reason}`);
   }
