@@ -6,7 +6,7 @@
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { maybeUpdateBehindBranch } from "./behindBaseRemedy.ts";
 import { fileHotspotIssues, recordConflictObservation } from "./conflictHotspots.ts";
-import { resolveConvergedPrThreads } from "./convergedThreads.ts";
+import { resolveConvergedPrThreads, threadHealRoute } from "./convergedThreads.ts";
 import { TERMINAL_STATUSES } from "./delivery.ts";
 import { type EngineRest, engineHeaderSource } from "./engineAuth.ts";
 import { holdForForkCiApproval } from "./forkPr.ts";
@@ -1206,8 +1206,8 @@ export async function pollMerges(
           const tracked = await prsTracking(data).get(prKey);
           return !(tracked && TERMINAL_STATUSES.includes(tracked.derived_status));
         };
-        const healed = await resolveConvergedPrThreads(repo, number, token, stillOwns).catch(() => null);
-        if (healed !== null && healed.remaining === 0) continue;
+        // A transient GitHub failure re-polls next pass instead of handing off (issue #1661).
+        if ((await threadHealRoute(() => resolveConvergedPrThreads(repo, number, token, stillOwns))) === "repoll") continue;
         // BLOCKED by unresolved review threads with every check green (issue #921): the threads are
         // findings from the reviewer this loop converges with, so route them back into convergence
         // rather than escalating to a human. Requesting another Copilot review alone does NOT

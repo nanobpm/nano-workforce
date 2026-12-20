@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { convergedThreadIds, hasRecordedDisposition, resolveConvergedThreads } from "./convergedThreads.ts";
+import { convergedThreadIds, hasRecordedDisposition, resolveConvergedThreads, threadHealRoute } from "./convergedThreads.ts";
 import { parseReviewThreadsPage, type ReviewThread } from "./github.ts";
 
 const AGENT = "Fixed in abc123.\n\n<!-- nano-disposition: closed -->\n<!-- nano-agent -->";
@@ -194,4 +194,25 @@ test("resolveConvergedThreads reconciles when a re-read changed the snapshot eve
     ["A"],
     "verification unavailable: the original blocking state is retained",
   );
+});
+
+test("resolveConvergedThreads propagates a TRANSIENT resolve/guard failure but keeps a definitive one open (issue #1661)", async () => {
+  const snap = [t("A", ["f", AGENT])];
+  const transient = () => Promise.reject(new Error("HTTP 503 Service Unavailable"));
+  await assert.rejects(resolveConvergedThreads(snap, transient), /503/);
+  await assert.rejects(resolveConvergedThreads(snap, async () => true, { guard: transient }), /503/);
+  // A definitive failure (e.g. permissions) still fails closed in-loop: the thread stays open.
+  const denied = await resolveConvergedThreads(snap, () => Promise.reject(new Error("HTTP 403 Resource not accessible by integration")));
+  assert.equal(denied.resolved, 0);
+  const lost = await resolveConvergedThreads(snap, async () => true, { guard: () => Promise.reject(new Error("row gone")) });
+  assert.equal(lost.resolved, 0);
+});
+
+test("threadHealRoute re-polls on a transient error and on a fully healed PR, hands off otherwise (issue #1661)", async () => {
+  assert.equal(await threadHealRoute(async () => ({ resolved: 1, remaining: 0 })), "repoll");
+  assert.equal(await threadHealRoute(async () => ({ resolved: 0, remaining: 2 })), "handoff");
+  assert.equal(await threadHealRoute(async () => null), "handoff");
+  assert.equal(await threadHealRoute(() => Promise.reject(new Error("connect ETIMEDOUT"))), "repoll");
+  assert.equal(await threadHealRoute(() => Promise.reject(new Error("HTTP 502 Bad Gateway"))), "repoll");
+  assert.equal(await threadHealRoute(() => Promise.reject(new Error("HTTP 404 Not Found"))), "handoff");
 });
