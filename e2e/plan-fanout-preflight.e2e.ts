@@ -24,6 +24,8 @@ import { type TestApp } from "@nanobpm/urban-testkit";
 import { bootPreMigrated } from "#test-boot";
 import { admitGithubState, installAdmitGithub } from "./support/github-admit.ts";
 import { deterministicProbeSeam } from "./support/probe-exec.ts";
+import { advancePastTimer } from "./support/time.ts";
+import { __setProbeExecForTest } from "../workers/readiness-probe/worker.ts";
 
 const APP_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -174,6 +176,94 @@ describe("plan-fanout inter-epic capability preflight (plan-fanout.bpmn, issue #
       assert.ok(!flows.includes("gw-readiness->readiness-preflight"), "a root never enters the preflight");
     } finally {
       await app.stop();
+      rmSync(dbDir, { recursive: true, force: true });
+    }
+  });
+
+  // Issue #1303: a stalled `onTimeout: "escalate"` capability probe raises ONE human escalation;
+  // acknowledging re-parks QUIETLY for at least P1D (the window the shared readiness-escalation
+  // decision text promises), and abandoning ends the plan without ever reaching the fan-out head.
+  async function stalledPlan(app: TestApp, n: number): Promise<string> {
+    const { processInstanceKey } = await app.engine.createInstance({
+      processDefinitionId: "plan-fanout",
+      variables: planVars({
+        planKey: `owner/repo#${n}`,
+        issue: `owner/repo#${n}`,
+        readinessProbes: [{ kind: "command", target: "producer-ready", onTimeout: "escalate" }],
+        probeTimeout: "PT1M",
+        probePollEvery: "PT15S",
+        gateKey: `preflight:owner/repo#${n}`,
+      }),
+    });
+    await app.settle();
+    for (let i = 0; i < 20; i++) await app.advanceTime(16_000);
+    await app.settle();
+    return String(processInstanceKey);
+  }
+
+  function withStalledProbe(): () => void {
+    const previous = __setProbeExecForTest({
+      run: () => Promise.resolve({ code: 1, stdout: "", stderr: "" }),
+      httpGet: () => Promise.reject(new Error("plan-fanout-preflight e2e: unexpected HTTP probe")),
+    });
+    return () => {
+      __setProbeExecForTest(previous);
+    };
+  }
+
+  test("ESCALATE + ACK (issue #1303): a stalled escalate probe opens one escalation; acknowledging re-parks quietly for P1D without dispatch", async () => {
+    const restore = withStalledProbe();
+    const { app, dbDir } = await boot();
+    try {
+      const pik = await stalledPlan(app, 3);
+      const escalations = async () =>
+        (await app.engine.searchUserTasks({ processInstanceKey: pik })).filter(
+          (t) => t.elementId === "readiness-escalation-pf",
+        );
+      let flows = takenFlows(app);
+      assert.ok(flows.includes("pf_gw->readiness-escalation-pf"), `a stalled probe escalates (flows: ${flows.join(", ")})`);
+      const open = await escalations();
+      assert.equal(open.length, 1, "exactly one escalation is open");
+      // searchUserTasks also lists completed tasks, so count escalations ever raised.
+      assert.ok(!flows.includes("readiness-preflight->gw-lock-join"), "an escalated, unmet gate never reaches the fan-out head");
+
+      await app.engine.completeUserTask(open[0].userTaskKey, { resolution: "acknowledge" });
+      await app.settle();
+      for (let i = 0; i < 40; i++) await app.advanceTime(16_000);
+      await app.settle();
+      flows = takenFlows(app);
+      assert.ok(flows.includes("pf_gw_res->preflight-probe-loop"), "acknowledging re-parks the probe loop");
+      assert.equal((await escalations()).length, 1, "an acknowledged gate must not re-escalate after one probeTimeout");
+      assert.ok(!flows.includes("readiness-preflight->gw-lock-join"), "acknowledging never dispatches an unmet gate");
+
+      // Past the P1D acknowledged window the still-stalled probe escalates again.
+      await advancePastTimer(app, 24 * 60 * 60_000);
+      await app.settle();
+      assert.equal((await escalations()).length, 2, "the gate re-escalates once the acknowledged P1D window elapses");
+    } finally {
+      await app.stop();
+      restore();
+      rmSync(dbDir, { recursive: true, force: true });
+    }
+  });
+
+  test("ABANDON (issue #1303): abandoning a stalled escalation records the readiness outcome and ends without dispatch", async () => {
+    const restore = withStalledProbe();
+    const { app, dbDir } = await boot();
+    try {
+      const pik = await stalledPlan(app, 4);
+      const open = (await app.engine.searchUserTasks({ processInstanceKey: pik })).filter((t) => t.elementId === "readiness-escalation-pf");
+      assert.equal(open.length, 1, "the stalled probe escalated");
+      await app.engine.completeUserTask(open[0].userTaskKey, { resolution: "abandon" });
+      await app.settle();
+      const flows = takenFlows(app);
+      assert.ok(flows.includes("pf_gw_res->pf_abandoned"), `abandon takes the abandon arm (flows: ${flows.join(", ")})`);
+      assert.ok(flows.includes("be_readiness_abandoned->record-plan-readiness-abandoned"), "the abandon is caught and persisted");
+      assert.ok(flows.includes("record-plan-readiness-abandoned->EndReadinessAbandoned"), "and the plan ends");
+      assert.ok(!flows.includes("readiness-preflight->gw-lock-join"), "an abandoned gate never reaches the fan-out head");
+    } finally {
+      await app.stop();
+      restore();
       rmSync(dbDir, { recursive: true, force: true });
     }
   });

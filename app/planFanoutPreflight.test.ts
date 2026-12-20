@@ -56,7 +56,7 @@ test("the preflight reuses the pr.readiness-probe worker (no reinvention)", () =
 });
 
 test("issue #1147: a never-green producer PARKS the dependent — never a dispatch past an unmet gate", () => {
-  assertStringIncludes(flat, "=probeTimeout", "the probe loop is bounded by the reused =probeTimeout");
+  assertStringIncludes(flat, "duration(probeTimeout)", "the probe loop is bounded by the reused =probeTimeout");
   assertStringIncludes(flat, "=probePollEvery", "retry cadence is driven by the engine timer");
   assert(hasFlow("be_pf_probe_timeout", "preflight-probe-last-attempt"), "a timed-out loop routes to one last empirical probe");
   assert(hasFlow("preflight-probe-last-attempt", "pf_gw"), "the last attempt can still take the ready path");
