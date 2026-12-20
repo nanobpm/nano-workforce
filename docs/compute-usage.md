@@ -98,7 +98,8 @@ engine or transcripts, and never returns raw commands, output or environment.
 - `since` is `24h`, `7d`, `30d` or `90d`; the window is `[now - since, now)`. The summary carries an
   hourly series over the whole window (empty hours are zero points).
 - Breakdown and filter dimensions: `command` (family), `kind`, `scope`, `repo`, `model`, `agent`
-  (job type), `worker`, `stage` (BPMN element) and `status` (commit status). A row that cannot be
+  (job type), `worker`, `stage` (BPMN element), `status` (commit status) and `repoSource` (how
+  `repo` was resolved, see below). A row that cannot be
   attributed keeps the key `unknown`; filter on `unknown` to select those rows. `model` has no
   source yet, so it is always `unknown`.
 - Metrics: commands, measured commands, coverage (`measured / commands`), CPU and wall seconds,
@@ -108,6 +109,21 @@ engine or transcripts, and never returns raw commands, output or environment.
 - `collection` (and `getComputeStatus`) reports collector health separately from coverage: last
   pass, lag, `partial`/`budgetExhausted`/`truncated` reads, errors, pending and finalized runs, and
   `complete`.
+- Repository ownership (issue #1705, `app/computeRepo.ts`) is **workflow ownership**: the repo of
+  the run whose process instance issued the command, not the checkout it ran in. An agent that
+  clones a sibling repo is still charged to the run that asked for it, because the projection
+  records no checkout. Evidence comes from existing linkage only: `feature_runs`, `plans`,
+  `delivery_units` (a plan-task's own child process) and `pull_requests` by `process_key`, and
+  `rounds` by `process_instance_key` (PR convergence). The command's own process wins (`repoSource`
+  `process`); otherwise its root (`root`). Evidence that names more than one repo is `ambiguous`
+  and never falls back to the root, so no arbitrary sibling repo is charged. No evidence at all is
+  `unlinked`. Both stay repo `unknown`. Repos compare case-insensitively and are reported in lower
+  case, so the summary filter, the breakdown and `computeGuidance` agree. Lookups touch only the
+  window's distinct process keys, through indexes (migration 260). They read existing retained rows
+  at read time: no transcript rescans, no external calls. Limitations: a process with no linkage
+  row (for example maintenance or triage runs, or one whose run row was deleted) stays `unlinked`.
+  `app/computeRepo.test.ts` compares coverage against the old feature/plan-only lookup on a fixed
+  fixture.
 - Access control matches the other Velocity reads: when `NANO_PR_WEBHOOK_SECRET` is set, callers
   must send it in `x-hook-secret`.
 

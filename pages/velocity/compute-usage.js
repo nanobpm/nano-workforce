@@ -22,7 +22,7 @@ const POLL_MS = 60_000;
 const DEFAULT_DATA_URL = new URL("../app/api/compute", import.meta.url).href;
 
 export const RANGES = ["24h", "7d", "30d", "90d"];
-export const DIMENSIONS = ["command", "kind", "scope", "repo", "model", "agent", "worker", "stage", "status"];
+export const DIMENSIONS = ["command", "kind", "scope", "repo", "model", "agent", "worker", "stage", "status", "repoSource"];
 /** Sortable breakdown columns: [key, header]. */
 export const SORT_COLUMNS = [
   ["key", "value"],
