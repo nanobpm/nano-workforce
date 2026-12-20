@@ -12,7 +12,7 @@ import type { DataLayer } from "@nanobpm/urban";
 import { bootPreMigrated } from "#test-boot";
 import { escalationAutoResolutions } from "../../app/escalationSteward.ts";
 import { assessmentQuestion } from "../../app/humanAssessment.ts";
-import handler, { hasSubmittedReviewOf, latestSubmittedReview } from "./worker.ts";
+import handler, { __setCapReconcileDepsForTest, hasSubmittedReviewOf, latestSubmittedReview } from "./worker.ts";
 
 const APP_ROOT = resolve(import.meta.dirname, "..", "..");
 
@@ -925,4 +925,125 @@ test("hasSubmittedReviewOf finds a current-head review even when a later stale-h
   assertEquals(hasSubmittedReviewOf(reviews, "B"), true);
   assertEquals(hasSubmittedReviewOf(reviews, "C"), false);
   assertEquals(hasSubmittedReviewOf(reviews, "D"), false);
+});
+
+// ── Handler-level cap-task coverage (issue #1702, review r4994838393) ─────────────────────────────
+// The PRODUCTION snapshot read (owning `escalationId` lookup + read-model rows) and claim release stay
+// real; only GitHub/engine live state is stubbed through the test seam.
+const CAP_Q = "Not converged after 20 rounds";
+const HEAD = "a".repeat(40);
+
+async function seedCap(data: DataLayer, opts: { escalationId?: number | null } = {}): Promise<void> {
+  await seedEscalation(data, { userTaskKey: "UT-CAP", processKey: "PI-PR", optedIn: true, question: CAP_Q });
+  const db = data.open();
+  await db.exec(`UPDATE "pull_requests" SET "last_round_head" = ?, "max_rounds" = 20 WHERE "pr_key" = 'o/r#1'`, [HEAD]);
+  await db.exec(
+    `INSERT INTO "escalations" ("id","pr_key","round_no","kind","question","status","asked_at") VALUES (7,'o/r#1',20,'question',?,'open',?)`,
+    [CAP_Q, new Date(Date.now() - 60 * 60 * 1000).toISOString()],
+  );
+  for (const s of ["same thing", "same thing"]) {
+    await db.exec(
+      `INSERT INTO "rounds" ("pr_key","round_no","status","summary","started_at","process_instance_key") VALUES ('o/r#1',1,'addressed',?,?, 'PI-PR')`,
+      [s, new Date().toISOString()],
+    );
+  }
+  engineVars["UT-CAP"] = opts.escalationId === null ? [] : [{ name: "escalationId", value: JSON.stringify(opts.escalationId ?? 7), scopeKey: "PI-PR" }];
+}
+
+type Live = Partial<{ taskOpen: boolean; headSha: string | null; latestReview: { id: number; submittedAt: string | null; commitId: string | null } | null; currentHeadReviewed: boolean; reviewPending: boolean }>;
+
+function stubLive(liveSeq: (Live | Error)[], openSeq: boolean[] = [true]): { requests: number } {
+  const counters = { requests: 0, live: 0, open: 0 };
+  __setCapReconcileDepsForTest({
+    readLive: () => {
+      const l = liveSeq[Math.min(counters.live++, liveSeq.length - 1)];
+      if (l instanceof Error) return Promise.reject(l);
+      return Promise.resolve({ taskOpen: true, headSha: HEAD, latestReview: null, currentHeadReviewed: false, reviewPending: false, ...l });
+    },
+    isTaskOpen: () => Promise.resolve(openSeq[Math.min(counters.open++, openSeq.length - 1)]),
+    requestReview: () => {
+      counters.requests++;
+      return Promise.resolve("requested");
+    },
+  });
+  return counters;
+}
+
+test("collect worker: a genuine cap exhaustion is published with its capExhaustion payload (#1702)", async () => {
+  try {
+    await withApp(async (data, run) => {
+      await seedCap(data);
+      stubLive([{}]);
+      const out = await run();
+      assertEquals(out.claimed.length, 1);
+      const payload = JSON.parse(out.claimed[0]) as { capExhaustion?: { whatChanged: string; whatRepeated: string[]; decisionNeeded: string } };
+      assertEquals(payload.capExhaustion?.whatRepeated, ["same thing (×2)"]);
+      assertEquals(payload.capExhaustion?.decisionNeeded.includes("20 rounds"), true);
+      assertEquals((await escalationAutoResolutions(data).find({ user_task_key: "UT-CAP" }))[0]?.outcome, "claimed");
+    });
+  } finally {
+    __setCapReconcileDepsForTest(undefined);
+  }
+});
+
+test("collect worker: a superseded cap task records an abstention and is not dispatched (#1702)", async () => {
+  try {
+    await withApp(async (data, run) => {
+      await seedCap(data);
+      const c = stubLive([{ headSha: "b".repeat(40) }]);
+      const out = await run();
+      assertEquals(out.claimed.length, 0, "a superseded cap task is never handed to the agent");
+      assertEquals(c.requests, 1, "the moved head gets a fresh review request");
+      const rows = await escalationAutoResolutions(data).find({ user_task_key: "UT-CAP" });
+      assertEquals(rows.length, 1);
+      assertEquals(rows[0].outcome, "abstained");
+    });
+  } finally {
+    __setCapReconcileDepsForTest(undefined);
+  }
+});
+
+test("collect worker: a gone or unreadable cap task is withheld without a claim (#1702)", async () => {
+  for (const live of [{ taskOpen: false }, new Error("current head unreadable")]) {
+    try {
+      await withApp(async (data, run) => {
+        await seedCap(data);
+        stubLive([live]);
+        const out = await run();
+        assertEquals(out.claimed.length, 0);
+        assertEquals((await escalationAutoResolutions(data).find({ user_task_key: "UT-CAP" })).length, 0, "no claim row is left");
+      });
+    } finally {
+      __setCapReconcileDepsForTest(undefined);
+    }
+  }
+});
+
+test("collect worker: a cap task with no identifiable owning escalation is deferred (production ownership lookup, #1702)", async () => {
+  try {
+    await withApp(async (data, run) => {
+      await seedCap(data, { escalationId: null });
+      stubLive([{}]);
+      const out = await run();
+      assertEquals(out.claimed.length, 0);
+      assertEquals((await escalationAutoResolutions(data).find({ user_task_key: "UT-CAP" })).length, 0);
+    });
+  } finally {
+    __setCapReconcileDepsForTest(undefined);
+  }
+});
+
+test("collect worker: a cap task completed after claiming has its claim released, not published (#1702)", async () => {
+  try {
+    await withApp(async (data, run) => {
+      await seedCap(data);
+      // Reconcile sees it open; the post-claim publish re-check sees it completed.
+      stubLive([{}], [false]);
+      const out = await run();
+      assertEquals(out.claimed.length, 0);
+      assertEquals((await escalationAutoResolutions(data).find({ user_task_key: "UT-CAP" })).length, 0, "the claim is released");
+    });
+  } finally {
+    __setCapReconcileDepsForTest(undefined);
+  }
 });
