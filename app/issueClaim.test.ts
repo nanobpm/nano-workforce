@@ -591,3 +591,19 @@ test("decideClaim/shouldRelease: an App bot login matches its REST `[bot]` assig
   const io = fakeIo(["nwf-app[bot]", "alice"], "nwf-app");
   assert.equal((await claimIssue(io, "o/r", 1)).outcome, "ours");
 });
+
+test("claimIssue: an already-owned claim whose assignee read straddles a reseed withdraws instead of re-committing held (PR #1669 review)", async () => {
+  let run = { launch: "L1", instance: "old" as string | null };
+  const ledger = Object.assign(memLedger(), { currentRun: async () => run });
+  await ledger.mark("f1", "o/r", 1, "held", "old");
+  const io = fakeIo(["nwf"]);
+  const read = io.assignees.bind(io);
+  io.assignees = async (repo, n) => {
+    run = { launch: "L2", instance: null };
+    return await read(repo, n);
+  };
+  const r = await claimIssue(io, "o/r", 1, { ref: { ledger, runKey: "f1", instance: "old", launch: "L1" } });
+  assert.deepEqual(r, { outcome: "unknown", holders: [], claimedByUs: false });
+  assert.deepEqual(io.list, []);
+  assert.equal(ledger.rows.get("f1|o/r|1"), "released");
+});

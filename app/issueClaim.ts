@@ -302,6 +302,13 @@ async function claimIssueUnlocked(
     }
   }
   if (decision === "ours") {
+    // Revalidate the launch before re-committing ownership (PR #1669 review): the assignee read above
+    // may have straddled a reseed, and a stale job must never re-own the row for a cancelled launch.
+    // Only an assignment we own is withdrawn; one we don't own is left untouched.
+    if (ref && prior) {
+      const stale = await withdrawIfStale(io, repo, issueNumber, self, ref);
+      if (stale) return stale;
+    } else if (ref && (await isStaleAcquirer(ref))) return { outcome: "unknown", holders: [], claimedByUs: false };
     if (prior && ref) await ref.ledger.mark(ref.runKey, repo, issueNumber, "held", ref.instance);
     return { outcome: "ours", holders: [], claimedByUs: prior };
   }
