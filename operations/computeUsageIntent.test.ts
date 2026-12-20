@@ -14,7 +14,7 @@ import { bootPreMigrated } from "#test-boot";
 import { deliveryGraphProposals, listStagedProposals } from "../app/deliveryGraphProposals.ts";
 import { deliveryGraphRuns } from "../app/deliveryGraphRun.ts";
 import { issueIntentNodeIds, previewIssueIntent } from "../app/issueIntentGraph.ts";
-import { controlPredecessors, directJoinKinds } from "../test/bpmnControlFlow.ts";
+import { controlPredecessors, directJoinKinds, topLevelGatewayKinds } from "../test/bpmnControlFlow.ts";
 import { noopLog } from "../test/log.ts";
 import planHandler from "./planDeliveryIntent.ts";
 import stageHandler from "./stageDeliveryIntent.ts";
@@ -88,6 +88,11 @@ async function compiledGating(input: unknown): Promise<Record<number, number[]>>
   const r = await previewIssueIntent(input);
   assert(r.ok, JSON.stringify(r));
   const preds = controlPredecessors(r.compiled.semanticBpmn, r.lowered.graph.nodes.map((n) => n.id));
+  // All-AND fixture: every top-level fan-out AND join must be parallel. An exclusive fan-out (e.g. at
+  // gwf_start) leaves predecessor sets unchanged yet activates only ONE root, so #1555 never joins.
+  const gateways = topLevelGatewayKinds(r.compiled.semanticBpmn);
+  assert(gateways.has("gwf_start"), "Start fans out through gwf_start");
+  for (const [id, kind] of gateways) assertEquals(kind, "parallelGateway", `gateway ${id}`);
   const out: Record<number, number[]> = {};
   for (const n of ISSUES) {
     const ps = [...(preds.get(issueIntentNodeIds(n).open) ?? [])];

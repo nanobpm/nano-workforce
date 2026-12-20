@@ -42,3 +42,12 @@ export function directJoinKinds(bpmn: string, nodeIds: string[], id: string): st
   }
   return out;
 }
+
+/** The BPMN element kind of every TOP-LEVEL control-flow gateway (`gw…` ids — the compiler's fan-out
+ * `gwf*` and join `gwj*` gateways), keyed by id. Lets an all-AND fixture assert both its fan-outs and
+ * its joins are parallel: an exclusive fan-out would activate only one successor. */
+export function topLevelGatewayKinds(bpmn: string): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const m of bpmn.matchAll(/<bpmn:([A-Za-z]*Gateway) id="(gw[a-z]+[A-Za-z0-9_]*)"/g)) out.set(m[2], m[1]);
+  return out;
+}
