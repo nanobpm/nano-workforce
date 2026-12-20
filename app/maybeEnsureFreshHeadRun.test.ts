@@ -13,7 +13,7 @@ import { assert, assertEquals } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
 import type { PrState } from "./github.ts";
 import { parseMergeProtocol } from "./mergeProtocol.ts";
-import { maybeEnsureFreshHeadRun, type PullRequest, runWaitingRemedies, togglePendingMarker } from "./service.ts";
+import { hasPendingToggle, maybeEnsureFreshHeadRun, type PullRequest, runWaitingRemedies, togglePendingMarker } from "./service.ts";
 
 const READY = parseMergeProtocol({ freshHeadRun: "ready", land: { method: "gh-merge" } });
 
@@ -534,4 +534,12 @@ test("runWaitingRemedies: a throwing CI nudge does not skip the review ask", asy
     },
   });
   assertEquals(order, ["nudge", "review"]);
+});
+
+test("hasPendingToggle: the draft path reconciles an app toggle recorded on an older head (#1594)", () => {
+  assertEquals(hasPendingToggle(READY_OR_REOPEN, togglePendingMarker("h0", 2, true)), true);
+  assertEquals(hasPendingToggle(READY_OR_REOPEN, togglePendingMarker("h1", 2)), true);
+  assertEquals(hasPendingToggle(READY_OR_REOPEN, "h1"), false);
+  assertEquals(hasPendingToggle(READY_OR_REOPEN, null), false);
+  assertEquals(hasPendingToggle(null, togglePendingMarker("h0", 2, true)), false);
 });
