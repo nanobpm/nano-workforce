@@ -4628,7 +4628,15 @@ export async function maybeEnsureFreshHeadRun(
     // PR #1673 review: success cleanup is conditional on the captured owner AND this operation's marker —
     // a resubmission that installed its own recovery marker mid-flight keeps it.
     await releaseReopenMarker(data, prKey, owner, [reopenPendingMarker(reopenHeadNow), reopenClosedMarker(reopenHeadNow)], st.headRefOid);
-  } else if (st.headRefOid && (ok || (action === "toggle" && !closingStarted))) {
+  } else if (st.headRefOid && !ok && action === "toggle" && applied === "reopen" && !closingStarted) {
+    // PR #1673 review: the reopen fallback never started closing (refused, or VETOED because a
+    // resubmission took the row). Restore the pre-toggle value only while this run still owns the row —
+    // never overwrite a replacement's recovery marker.
+    await data
+      .open()
+      .exec(`UPDATE "pull_requests" SET "fresh_head_run_head" = ?, "updated_at" = ? WHERE "pr_key" = ? AND "process_key" IS ?`, [lastAction ?? null, now(), prKey, owner])
+      .catch(() => undefined);
+  } else if (st.headRefOid && (ok || (action === "toggle" && applied !== "reopen" && !closingStarted))) {
     // Success records the head; a refused toggle (nothing converted) clears the pending intent.
     await prs(data).update(prKey, { fresh_head_run_head: ok ? st.headRefOid : (lastAction ?? null), updated_at: now() });
   }

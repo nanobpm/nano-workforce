@@ -495,3 +495,18 @@ test("runWaitingRemedies: a throwing CI nudge does not skip the review ask", asy
   });
   assertEquals(order, ["nudge", "review"]);
 });
+
+// PR #1673 review: a refused toggle whose reopen fallback was VETOED (a resubmission replaced the owner
+// before onClosing) must not let the toggle cleanup overwrite the replacement's recovery marker.
+test("maybeEnsureFreshHeadRun: a vetoed reopen fallback never overwrites the replacement's marker", async () => {
+  const seed = prRow({ process_key: "old" });
+  const { data, row } = memData(seed);
+  const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", READY_OR_REOPEN, "waiting", absentOnReadyHead(), seed, async (_r, _n, act, _c, _v, onClosing) => {
+    if (act === "toggle") return false;
+    Object.assign(row(), { process_key: "new", fresh_head_run_head: "theirs" });
+    await onClosing?.();
+    return true;
+  }, async () => false, COUNT);
+  assertEquals(ret, false);
+  assertEquals([row().process_key, row().fresh_head_run_head], ["new", "theirs"]);
+});
