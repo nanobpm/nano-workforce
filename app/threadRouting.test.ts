@@ -260,6 +260,8 @@ const HANDOFF_CASES: [string, string, boolean][] = [
   ["plain negation", "No need to escalate this", false],
   ["emphasised negation", "*No need to* escalate this", false],
   ["wrapped negation", "No need to\nescalate this", false],
+  ["struck-through negation is retracted", "~~No need to~~ escalate this", true],
+  ["struck-through negation wrapped in emphasis", "*~~No need to~~* escalate this", true],
   ["heading does not continue into the next line", "# No need to\nescalate this", true],
   ["list item does not continue a previous item", "- No change needed, no need to\n- escalate this to a maintainer", true],
   ["blank line separates paragraphs", "There is no\n\nplease escalate", true],

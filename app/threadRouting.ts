@@ -82,8 +82,11 @@ export function requestsHandoff(root: string): boolean {
   const global = new RegExp(HANDOFF_PATTERN.source, "gi");
   return proseParagraphs(root).some((p) => {
     for (const m of p.matchAll(global)) {
-      // Emphasis delimiters render invisibly, so "*No need to* escalate this" is still negated (issue #1776).
-      const clause = (p.slice(0, m.index).split(/[.;:!?,—–]|\s-\s/).pop() ?? "").replace(/[*_~]+/g, "");
+      // Emphasis delimiters render invisibly, so "*No need to* escalate this" is still negated; struck-through
+      // text is retracted, so "~~No need to~~ escalate this" is NOT negated (issue #1776).
+      const clause = (p.slice(0, m.index).split(/[.;:!?,—–]|\s-\s/).pop() ?? "")
+        .replace(/~~[\s\S]*?~~/g, " ")
+        .replace(/[*_]+/g, "");
       if (!NEGATION_PATTERN.test(clause)) return true;
     }
     return false;
