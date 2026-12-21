@@ -128,12 +128,28 @@ const TAP_ESCAPED_TODO = [
   "# fail 1",
 ].join("\n");
 
+const SPEC_PASSING_SUITE = stamp([
+  "▶ app/failover.test.ts",
+  "  ✔ failover holds (0.3ms)",
+  "✔ app/failover.test.ts (0.5ms)",
+  "▶ app/failsafe.test.ts",
+  "  ﹣ skipped (0.01ms) # SKIP",
+  "﹣ app/failsafe.test.ts (0.02ms) # SKIP",
+  "▶ app/merge.test.ts",
+  "  ✖ bad merge (0.04ms)",
+  "✖ app/merge.test.ts (0.27ms)",
+]);
+
+const SPEC_TRUNCATED_SUITE = stamp(["▶ app/failover.test.ts", "  ✔ ok (0.1ms)", "✔ app/failover.test.ts (0.2ms)", "▶ app/merge.test.ts", "  ✖ bad merge (0.04ms)"]);
+
 const PASSING = ["app/failover.test.ts", "app/failsafe.test.ts", "app/failure-skip.test.ts", "app/failure-todo.test.ts", "app/failsafe-todo.test.ts"];
 
 const cases: { name: string; log: string; failing: string[] }[] = [
   { name: "spec reporter via the unit runner (pass/skip/todo/slowest rows)", log: SPEC_LOG, failing: ["app/merge.test.ts"] },
   { name: "TAP reporter merged per file (nested subtests, todo YAML, skip, summaries)", log: TAP_LOG, failing: ["app/merge.test.ts"] },
   { name: "escaped \\# TODO in a failing TAP test title is not a directive", log: TAP_ESCAPED_TODO, failing: ["app/parser.test.ts"] },
+  { name: "spec reporter passing/skipped suite headings are not evidence", log: SPEC_PASSING_SUITE, failing: ["app/merge.test.ts"] },
+  { name: "truncated spec log never names the closed passing suite", log: SPEC_TRUNCATED_SUITE, failing: [] },
   { name: "truncated TAP log (no closing result rows)", log: TAP_TRUNCATED, failing: ["app/merge.test.ts"] },
 ];
 

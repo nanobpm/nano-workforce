@@ -5901,20 +5901,32 @@ function dropTodoEntries(lines: string[]): string[] {
   return lines.filter((_, i) => !drop.has(i));
 }
 
-/** A TAP `# Subtest: <name>` heading only names a file; whether it failed is decided by its result
+/** A TAP `# Subtest: <name>` (or spec-reporter `▶ <name>`) heading only names a file; whether it failed is decided by its result
  * row (`ok N - <name>` / `not ok N - <name>`). Drop a heading whose matching result is `ok`, so a
  * passing file named e.g. `failover.test.ts` is never failure evidence (issue #1433 review). A
  * heading with no result row (truncated log) is kept: absence of a pass is not a pass. */
 function dropPassingSubtestHeadings(lines: string[]): string[] {
   const drop = new Set<number>();
   lines.forEach((l, i) => {
-    const m = /^(\s*)# Subtest: (.+?)\s*$/.exec(l);
-    if (m === null) return;
-    const [, indent, name] = m;
+    const tap = /^(\s*)# Subtest: (.+?)\s*$/.exec(l);
+    if (tap !== null) {
+      const [, indent, name] = tap;
+      for (let j = i + 1; j < lines.length; j++) {
+        const r = /^(\s*)(not )?ok \d+ - (.+?)\s*(#.*)?$/.exec(lines[j]);
+        if (r === null || r[1] !== indent || r[3] !== name) continue;
+        if (r[2] === undefined) drop.add(i);
+        return;
+      }
+      return;
+    }
+    // node:test spec reporter suite: `▶ <name>` closes with a same-indent `✔|﹣|✖ <name> (…)` row.
+    const spec = /^(\s*)▶ (.+?)\s*$/.exec(l);
+    if (spec === null) return;
+    const [, indent, name] = spec;
     for (let j = i + 1; j < lines.length; j++) {
-      const r = /^(\s*)(not )?ok \d+ - (.+?)\s*(#.*)?$/.exec(lines[j]);
+      const r = /^(\s*)(✔|﹣|✖) (.+?) \([\d.]+m?s\)(\s+#.*)?$/.exec(lines[j]);
       if (r === null || r[1] !== indent || r[3] !== name) continue;
-      if (r[2] === undefined) drop.add(i);
+      if (r[2] !== "✖") drop.add(i);
       return;
     }
   });
