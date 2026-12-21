@@ -426,16 +426,18 @@ export async function recordNudgedHead(data: Db, prKey: string, head: string): P
   await serialSection(() => recordNudgedHeadUnqueued(data, prKey, head));
 }
 
-/** Supersedes every earlier close attempt for the PR (PR #1791 review). A completed toggle/ready nudge
- * calls this BEFORE recording its head: it never closes the PR, so it has no {@link requestClose}
- * generation of its own, and without this a delayed confirmation of an OLDER close attempt would still read
- * as the latest one and recreate its intent — which an OPEN reconciliation then uses to overwrite the newer
- * head and nudge it again. With it, every completed nudge mode fences late confirmations. */
-export async function supersedeCloseAttempts(data: Db, prKey: string): Promise<void> {
+/** THE completion record of a toggle/ready nudge (PR #1791 review): supersedes every earlier close attempt
+ * AND records `head` in ONE queued section. Split in two, a close attempt's completion could land between
+ * them and its head be overwritten by this one, or a crash between them could leave older attempts
+ * superseded with the head unrecorded. Unlike {@link recordNudgedHead} it replaces a draft-toggle marker:
+ * the toggle it records is the one that marker tracked. */
+export async function recordCompletedToggleNudge(data: Db, prKey: string, head: string): Promise<void> {
   bumpEpoch();
   await serialSection(async () => {
     bumpEpoch();
-    await data.open().exec(`INSERT INTO "${CLOSE_ATTEMPT_TABLE}" ("pr_key", "request_id", "requested_at") VALUES (?, ?, ?)`, [prKey, `${NUDGE_PREFIX}${newCloseRequestId()}`, now()]);
+    const ts = now();
+    await data.open().exec(`INSERT INTO "${CLOSE_ATTEMPT_TABLE}" ("pr_key", "request_id", "requested_at") VALUES (?, ?, ?)`, [prKey, `${NUDGE_PREFIX}${newCloseRequestId()}`, ts]);
+    await data.open().exec(`UPDATE "pull_requests" SET "fresh_head_run_head" = ?, "updated_at" = ? WHERE "pr_key" = ?`, [head, ts, prKey]);
   });
 }
 

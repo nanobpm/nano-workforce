@@ -15,11 +15,11 @@ import {
   confirmClosed,
   observeOpen,
   readCloseIntent,
+  recordCompletedToggleNudge,
   recordNudgedHead,
   reopenNwfClosed,
   requestClose,
   settleCloseIntent,
-  supersedeCloseAttempts,
 } from "./closeIntent.ts";
 
 const KEY = "o/r#1";
@@ -485,8 +485,7 @@ test("closeIntent: a completed non-close nudge supersedes an older attempt's lat
   const { data, intent, pr } = closeIntentDb([{ pr_key: KEY }]);
   assertEquals(await requestClose(data, KEY, "h1", { requestId: "A" }), true);
   assertEquals(await settleCloseIntent(data, KEY, "h1", ["close-requested"], "A"), true, "A expires");
-  await supersedeCloseAttempts(data, KEY);
-  await data.open().exec(`UPDATE pull_requests SET fresh_head_run_head = ? WHERE pr_key = ?`, ["h2", KEY]);
+  await recordCompletedToggleNudge(data, KEY, "h2");
   assertEquals(await confirmClosed(data, KEY, "h1", { closedSinceMs: 1 }, "A"), false, "A's delayed confirm");
   assertEquals([intent(KEY), pr(KEY)?.fresh_head_run_head], [undefined, "h2"]);
 });
@@ -498,8 +497,7 @@ test("closeIntent: an intent recreated before a newer nudge's supersession never
   assertEquals(await requestClose(data, KEY, "h1", { requestId: "A" }), true);
   assertEquals(await settleCloseIntent(data, KEY, "h1", ["close-requested"], "A"), true, "A expires");
   assertEquals(await confirmClosed(data, KEY, "h1", { closedSinceMs: 1 }, "A"), true, "A confirms while B awaits GitHub");
-  await supersedeCloseAttempts(data, KEY);
-  await recordNudgedHead(data, KEY, "h2");
+  await recordCompletedToggleNudge(data, KEY, "h2");
   const obs = await observeOpen(data, KEY, OPEN);
   assertEquals(obs.kind, "nudged");
   assertEquals([intent(KEY), pr(KEY)?.fresh_head_run_head], [undefined, "h2"], "A's evidence settled, B's head kept");

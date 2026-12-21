@@ -13,6 +13,8 @@ export function execReopenMarkerSql(rows: Row[], sql: string, params: unknown[])
   const expected = liveGate ? [] : rest;
   const match = (x: Row): boolean => {
     if (x.pr_key !== key) return false;
+    // The completed toggle nudge's unconditional record (`recordCompletedToggleNudge`).
+    if (/WHERE "pr_key" = \?$/.test(sql)) return true;
     if (/"fresh_head_run_head" IS NULL OR \(/.test(sql)) {
       const v = x.fresh_head_run_head ?? null;
       // Params after pr_key are the `prefix%` LIKE patterns (owner slot onward).

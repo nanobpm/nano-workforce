@@ -16,10 +16,10 @@ import {
   newCloseRequestId,
   observeOpen,
   readCloseIntent,
+  recordCompletedToggleNudge,
   reopenNwfClosed,
   requestClose,
   settleCloseIntent,
-  supersedeCloseAttempts,
 } from "./closeIntent.ts";
 import { fileHotspotIssues, recordConflictObservation } from "./conflictHotspots.ts";
 import { resolveConvergedPrThreads, threadHealRoute } from "./convergedThreads.ts";
@@ -1712,6 +1712,5 @@ export interface JobSearchItem {
  * confirmation of an expired attempt can never recreate an intent whose OPEN reconciliation would then
  * overwrite this head and nudge it again. */
 async function recordRecoveredToggle(data: DataLayer, prKey: string, head: string): Promise<void> {
-  await supersedeCloseAttempts(data, prKey);
-  await prs(data).update(prKey, { fresh_head_run_head: head, updated_at: now() });
+  await recordCompletedToggleNudge(data, prKey, head);
 }

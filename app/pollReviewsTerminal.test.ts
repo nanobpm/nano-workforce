@@ -2,6 +2,7 @@
 // re-requesting Copilot reviews on the MERGED PR for six rounds and finally escalated a review
 // timeout. `pollReviews` must check the PR's live state before re-soliciting: a merged/closed PR
 // retires the parked convergence instance and closes the row out — no reviewer-request POST.
+import { memOpen } from "../test/serviceHarness.ts";
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import { withTrackingViews } from "../test/trackingViews.ts";
@@ -57,6 +58,8 @@ async function run(prState: { merged: boolean; state: string }, opts: Opts = {})
       stores[name] ??= { rows: [], key };
       return memTable(stores[name].rows, stores[name].key, name === "plan_tasks" ? planLookups : []);
     }),
+    // closedPrIsGone's terminal claim (issue #1782) writes its tombstone through the raw channel.
+    open: () => memOpen(stores),
   } as any;
   const cancelled: string[] = [];
   const published: string[] = [];
