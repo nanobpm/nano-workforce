@@ -189,6 +189,10 @@ export interface ClaimRef {
   instance?: string;
   /** The acting job's launch generation (the run's seeded `launchedAt`); checked on acquisition. */
   launch?: string;
+  /** A claim-gate caller (PR #1792 review): a TRACKED row with neither a bound instance nor a launch
+   *  generation is a relaunch window in which a cancelled caller's delayed job is indistinguishable from
+   *  the replacement's, so the canonical fence FAILS such a job (retryable) instead of letting it acquire. */
+  requireBound?: boolean;
 }
 
 /** The result of one claim evaluation. */
@@ -252,6 +256,9 @@ async function isStaleAcquirer(ref: ClaimRef): Promise<boolean> {
     const run = await ref.ledger.currentRun(ref.runKey);
     launch = run?.launch ?? null;
     current = run?.instance ?? null;
+    if (ref.requireBound && run && launch === null && current === null) {
+      throw new Error(`issue.claim: caller run ${ref.runKey} has no bound instance yet; retrying the claim once the relaunched run binds`);
+    }
   } else {
     launch = ref.ledger.currentLaunch ? await ref.ledger.currentLaunch(ref.runKey) : null;
     current = ref.instance && ref.ledger.currentInstance ? await ref.ledger.currentInstance(ref.runKey) : null;

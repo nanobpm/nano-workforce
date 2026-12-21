@@ -867,3 +867,25 @@ test("reconcileIssueClaims: an unconfirmed release is pending, backs off, is def
   await pass();
   assert.deepEqual(backoff.get(key), { failures: 1, until: 4000 });
 });
+
+test("claimIssue: a claim-gate caller is fenced (retryable) when its tracked run goes keyless under the lock (PR #1792 review)", async () => {
+  // Interleaving: the job passed the pre-lock binding wait, then a relaunch cleared process_key.
+  const io = fakeIo([]);
+  const run: { launch: string | null; instance: string | null } = { launch: null, instance: null };
+  const ledger = { ...memLedger(), currentRun: async () => ({ ...run }) };
+  const ref = { ledger, runKey: "plan:p", instance: "7", requireBound: true };
+  await assert.rejects(claimIssue(io, "o/r", 1, { ref }), /no bound instance/);
+  assert.deepEqual(io.list, [], "a keyless-window caller never assigns");
+  // Same window opening mid-acquisition (after the first fence, before the write): still fails, no write.
+  let reads = 0;
+  const flipping = { ...memLedger(), currentRun: async () => (reads++ === 0 ? { launch: null, instance: "7" } : { launch: null, instance: null }) };
+  await assert.rejects(claimIssue(io, "o/r", 1, { ref: { ...ref, ledger: flipping } }), /no bound instance/);
+  assert.deepEqual(io.list, []);
+  // An already-ours issue re-validated in the window: never re-owned.
+  const ours = fakeIo(["nwf"]);
+  await assert.rejects(claimIssue(ours, "o/r", 1, { ref, claimedByUs: true }), /no bound instance/);
+  // Bound to this instance, or an untracked key: acquires normally; non-caller refs keep the old fence.
+  assert.equal((await claimIssue(fakeIo([]), "o/r", 1, { ref: { ...ref, ledger: { ...memLedger(), currentRun: async () => ({ launch: null, instance: "7" }) } } })).outcome, "claimed");
+  assert.equal((await claimIssue(fakeIo([]), "o/r", 1, { ref: { ...ref, ledger: { ...memLedger(), currentRun: async () => null } } })).outcome, "claimed");
+  assert.equal((await claimIssue(fakeIo([]), "o/r", 1, { ref: { ...ref, requireBound: false } })).outcome, "claimed");
+});

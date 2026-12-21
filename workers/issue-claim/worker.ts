@@ -50,8 +50,9 @@ export async function runClaim(io: ClaimIo, vars: In, ledger?: ClaimLedger, inst
   }
   const runKey = typeof vars.featureKey === "string" ? vars.featureKey.trim() : "";
   const launch = typeof vars.launchedAt === "string" && vars.launchedAt.trim() ? vars.launchedAt.trim() : undefined;
-  const ref = ledger && runKey ? { ledger, runKey, instance, launch } : undefined;
-  if (ledger && runKey && instance && vars.claimForCaller === true) await awaitCallerBinding(ledger, runKey, binding ?? DEFAULT_BINDING_WAIT);
+  const forCaller = vars.claimForCaller === true;
+  const ref = ledger && runKey ? { ledger, runKey, instance, launch, requireBound: forCaller && !!instance } : undefined;
+  if (ledger && runKey && instance && forCaller) await awaitCallerBinding(ledger, runKey, binding ?? DEFAULT_BINDING_WAIT);
   const r = await claimIssue(io, repo, issueNumber, { takeover: vars.claimTakeover === true, claimedByUs: prior, ref });
   // The take-over flag is one-shot: reset it so a later re-check never silently re-takes the issue.
   return { claimOutcome: r.outcome, claimHolders: formatHolders(r.holders), issueClaimedByUs: r.claimedByUs, claimTakeover: false };
