@@ -21,11 +21,24 @@ test("an issued key authenticates as its host only; the app stores only its hash
   assert(!stored.includes(a.key) && !stored.includes(b.key));
 });
 
-test("a host's key is trust-on-first-claim until revoked", () => {
+test("issuing refuses an invalid host and an already-keyed host unless rotating", () => {
+  const db = hostMemoryDb(["worker-1"]);
+  assertEquals(issueHostKey(db, "bad host/x", NOW), { ok: false, reason: "invalid-host" });
+  assertEquals(issueHostKey(db, "", NOW), { ok: false, reason: "invalid-host" });
+  const first = issueHostKey(db, "worker-1", NOW);
+  assert(first.ok && !first.rotated);
+  assertEquals(issueHostKey(db, "worker-1", NOW), { ok: false, reason: "already-issued" });
+  assertEquals(authenticateHostKey(db, first.key), "worker-1");
+  const rotated = issueHostKey(db, "worker-1", NOW, { rotate: true });
+  assert(rotated.ok && rotated.rotated && rotated.key !== first.key);
+  assertEquals(authenticateHostKey(db, first.key), null);
+  assertEquals(authenticateHostKey(db, rotated.key), "worker-1");
+});
+
+test("a revoked key no longer authenticates; the host can be re-provisioned", () => {
   const db = hostMemoryDb(["worker-1"]);
   const first = issueHostKey(db, "worker-1", NOW);
   assert(first.ok);
-  assertEquals(issueHostKey(db, "worker-1", NOW), { ok: false, reason: "already-issued" });
   assertEquals(revokeHostKey(db, "worker-1"), true);
   assertEquals(authenticateHostKey(db, first.key), null);
   assertEquals(revokeHostKey(db, "worker-1"), false);

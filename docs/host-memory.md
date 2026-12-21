@@ -21,28 +21,32 @@ x-hook-secret: <the agentic ingest secret>
   credential is needed on workers. This route **fails closed**: when the app has no secret set, every
   batch is refused with `401`.
 - **Identity binding (issue #1833).** The shared secret only proves "a worker of this fleet", so each
-  host also proves *which* host it is. Once, after the worker has enrolled, the supervisor claims a
-  per-host key:
+  host also proves *which* host it is with a per-host key, sent as `x-host-key: <per-host key>` on every
+  ingest. A batch without a valid key is refused with `401`, and every sample whose `host` is not the
+  key's host is rejected by index. The host must also be an enrolled worker host: one that a connected
+  worker declared at enrolment, or that the capacity sampler recorded in the last 7 days.
+- **Key provisioning (operator).** Keys are issued by an operator on the app host, never by the
+  workers: there is no issuing endpoint, because any self-service claim would be authorised by the
+  shared secret alone and let any holder of it take over a host identity.
 
-  ```
-  POST <app>/app/api/agentic/host-key
-  x-hook-secret: <the agentic ingest secret>
+  1. On the app host, issue the key. It is printed once on stdout; the app stores only its hash:
 
-  { "host": "<this host>" }
-  → 200 { "host": "<this host>", "key": "<per-host key>" }
-  ```
+     ```
+     npm run host-key:issue -- <path/to/app.sqlite> <host>
+     ```
 
-  It stores the key locally (it is shown only once; the app keeps only its hash) and sends it as
-  `x-host-key: <per-host key>` on every ingest. A batch without a valid key is refused with `401`, and
-  every sample whose `host` is not the key's host is rejected by index. The host must also be an
-  enrolled worker host: one that a connected worker declared at enrolment, or that the capacity sampler
-  recorded in the last 7 days (`403` from `host-key` otherwise).
-- **Key lifecycle.** Keys are trust-on-first-claim: a host that already holds a key gets `409` from
-  `host-key`, so another worker holding the shared secret cannot take over its identity. If a
-  supervisor loses its key (a rebuilt host), an operator revokes it on the app host with
-  `npm run host-key:revoke -- <path/to/app.sqlite> <host>`; the supervisor then claims a fresh one.
-  On a `401` from ingest the supervisor should try to claim a key and, on `409`, report that an
-  operator must revoke the old one.
+  2. Install the key in that worker host's supervisor config (the supervisor reads it from its config
+     and sends it as `x-host-key`). Keep the config file readable only by the supervisor's user.
+  3. Restart or reload the supervisor so it picks the key up.
+
+  `host-key:issue` refuses a host that already holds a key, so a repeated run cannot silently cut off
+  a live supervisor.
+- **Key rotation and revocation (operator).** To rotate a key (scheduled rotation, a suspected leak, a
+  rebuilt host), run `npm run host-key:issue -- <path/to/app.sqlite> <host> --rotate`, then install the
+  new key in the supervisor config and reload it. The old key stops working at once, so samples sent in
+  between are refused with `401`; the supervisor buffers and resends them. To retire a host, run
+  `npm run host-key:revoke -- <path/to/app.sqlite> <host>`. A supervisor that gets `401` from ingest
+  should report that its key is missing or revoked; it cannot fix this itself.
 - **Response.** `200 { accepted, duplicates, rejected: [{ index, error }] }`. Samples are validated one
   at a time. A bad sample is rejected by index and the rest of the batch is still stored. `400` means
   the body is not a batch or holds more than 1000 samples. `503` means the store was busy and nothing

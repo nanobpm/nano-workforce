@@ -5,7 +5,7 @@
 //
 // Worker-authenticated, never an operator credential: the caller must present the agentic ingest secret
 // (NANO_AGENTIC_SECRET, falling back to NANO_PR_WEBHOOK_SECRET — the secret workers already hold) via
-// x-hook-secret, AND its per-host key (issued by `issueHostKey`) via x-host-key (issue #1833). Every
+// x-hook-secret, AND its operator-provisioned per-host key (`npm run host-key:issue`) via x-host-key (issue #1833). Every
 // sample must be for the key's host. Unlike the read doors this one FAILS CLOSED: with no secret
 // configured, or no valid host key, nothing is stored.
 import { authenticateHostKey, HOST_KEY_HEADER } from "../app/hostIdentity.ts";

@@ -84,7 +84,6 @@ const EXPECTED_EXCLUDED = [
   "ingestHostMemorySamples",
   "getHostMemory",
   // #1833: the supervisor's per-host key claim — a machine enrolment door.
-  "issueHostKey",
 ];
 
 // A representative set of agent-facing operations that MUST stay exposed as tools — the drive doors

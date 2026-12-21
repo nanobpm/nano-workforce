@@ -4,13 +4,13 @@ import { test } from "node:test";
 import type { SqliteDb } from "@nanobpm/agentic/presence";
 import type { AppApi } from "@nanobpm/urban";
 import { assertEquals } from "#test-assert";
+import { issueHostKey } from "../app/hostIdentity.ts";
 import { hostMemoryDb } from "../test/hostMemoryDb.ts";
 import { noopLog } from "../test/log.ts";
 
 // The secret is read at module load, so set it before importing.
 process.env.NANO_AGENTIC_SECRET = "worker-secret";
 const { default: handler } = await import("./ingestHostMemorySamples.ts");
-const { default: issue } = await import("./issueHostKey.ts");
 
 function app(db: SqliteDb): AppApi {
   return { log: noopLog(), data: { source: () => ({ db }) } } as unknown as AppApi;
@@ -44,16 +44,11 @@ const good = () => ({
   pressureSource: "linux-psi",
 });
 
-/** Claim worker-1's per-host key through the real `issueHostKey` door (issue #1833). */
+/** Provision a host's per-host key as an operator would (`npm run host-key:issue`, issue #1833). */
 async function keyFor(db: SqliteDb, host = "worker-1"): Promise<string> {
-  const res = (await issue(issueInput({ host }) as never, app(db))) as { status: number; body: { key?: string } };
-  assertEquals(res.status, 200);
-  return res.body.key ?? "";
-}
-
-function issueInput(body: unknown, secret?: string | null) {
-  const i = secret === undefined ? input(body) : input(body, secret);
-  return { ...i, req: { ...i.req, path: "/app/api/agentic/host-key" } as never };
+  const r = issueHostKey(db, host, Date.now());
+  if (!r.ok) throw new Error(`issueHostKey refused ${host}: ${r.reason}`);
+  return r.key;
 }
 
 function withKey(body: unknown, key: string) {
@@ -107,17 +102,4 @@ test("a spoofed host is rejected: a key only reports for its own host (issue #18
   assertEquals(res.body.accepted, 1);
   assertEquals(res.body.rejected?.map((r) => r.index), [0]);
   assertEquals(db.all<{ host: string }>("SELECT host FROM host_memory_samples").map((r) => r.host), ["worker-1"]);
-});
-
-test("issueHostKey: shared secret, enrolled host, trust on first claim", async () => {
-  const db = hostMemoryDb(["worker-1"]);
-  const status = async (body: unknown, secret?: string | null) => ((await issue(issueInput(body, secret) as never, app(db))) as Res).status;
-  assertEquals(await status({ host: "worker-1" }, null), 401);
-  assertEquals(await status({ host: "worker-1" }, "wrong"), 401);
-  assertEquals(await status({ host: "bad host/x" }), 400);
-  assertEquals(await status({}), 400);
-  assertEquals(await status({ host: "intruder" }), 403);
-  await keyFor(db, "worker-1");
-  // A second worker holding the shared secret cannot claim worker-1's identity.
-  assertEquals(await status({ host: "worker-1" }), 409);
 });

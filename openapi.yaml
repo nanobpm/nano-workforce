@@ -1980,17 +1980,6 @@ components:
           maxItems: 1000
           items:
             description: A hostMemory v1 sample (see HostMemorySample).
-    HostKeyRequest:
-      type: object
-      required: [host]
-      properties:
-        host: { type: string, description: "The worker host claiming its key (a host name token)." }
-    HostKeyIssued:
-      type: object
-      required: [host, key]
-      properties:
-        host: { type: string }
-        key: { type: string, description: "The per-host key. Present it as x-host-key on hostMemory ingest. Shown once." }
     HostMemoryIngestResult:
       type: object
       required: [accepted, duplicates, rejected]
@@ -8551,7 +8540,7 @@ paths:
       # x-mcp exclusion: a machine ingest door for the worker host's supervisor, not an agent tool.
       x-mcp:
         exclude: true
-      summary: Ingest a batch of hostMemory v1 samples from a worker host's supervisor (issue 1824). Worker-authenticated like the other agentic routes — x-hook-secret must match NANO_AGENTIC_SECRET (falling back to NANO_PR_WEBHOOK_SECRET); no operator credential. The caller must also present its per-host key (issued by issueHostKey, issue 1833) via x-host-key, and every sample's host must be that key's host and an enrolled worker host. Duplicates per host/sampledAt are ignored; bad samples are rejected by index without breaking the batch.
+      summary: Ingest a batch of hostMemory v1 samples from a worker host's supervisor (issue 1824). Worker-authenticated like the other agentic routes — x-hook-secret must match NANO_AGENTIC_SECRET (falling back to NANO_PR_WEBHOOK_SECRET); no operator credential. The caller must also present its operator-provisioned per-host key (npm run host-key:issue, issue 1833) via x-host-key, and every sample's host must be that key's host and an enrolled worker host. Duplicates per host/sampledAt are ignored; bad samples are rejected by index without breaking the batch.
       security:
         - hookSecret: []
         - {}
@@ -8561,7 +8550,7 @@ paths:
           required: true
           schema:
             type: string
-          description: "The caller's per-host identity key (issued by issueHostKey). Every sample's host must be this key's host."
+          description: "The caller's operator-provisioned per-host identity key (npm run host-key:issue). Every sample's host must be this key's host."
       requestBody:
         required: true
         content:
@@ -8589,61 +8578,6 @@ paths:
                 $ref: "#/components/schemas/ErrorBody"
         "503":
           description: The store is busy; nothing was stored — retry the batch.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorBody"
-  /agentic/host-key:
-    post:
-      operationId: issueHostKey
-      x-cli:
-        exclude: true
-      # x-mcp exclusion: a machine enrolment door for the worker host's supervisor, not an agent tool.
-      x-mcp:
-        exclude: true
-      summary: Issue a worker host's per-host identity key for hostMemory ingest (issue 1833). Worker-authenticated and fail-closed (x-hook-secret = NANO_AGENTIC_SECRET, falling back to NANO_PR_WEBHOOK_SECRET). The host must be an enrolled worker host. Trust on first claim — a host that already holds a key gets 409 until an operator revokes it. The key is returned once; the app stores only its hash.
-      security:
-        - hookSecret: []
-        - {}
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: "#/components/schemas/HostKeyRequest"
-      responses:
-        "200":
-          description: The key was issued. Store it; it is never shown again.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/HostKeyIssued"
-        "400":
-          description: The host is not a host name token.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorBody"
-        "401":
-          description: Missing/invalid shared secret.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorBody"
-        "403":
-          description: The host is not an enrolled worker host.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorBody"
-        "409":
-          description: The host already holds a key; an operator must revoke it first.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorBody"
-        "503":
-          description: The store is busy; nothing was issued — retry.
           content:
             application/json:
               schema:
