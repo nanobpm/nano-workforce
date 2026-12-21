@@ -1,3 +1,10 @@
+## [0.324.2](https://github.com/nanobpm/nano-workforce/compare/v0.324.1...v0.324.2) (2026-12-21)
+
+### Bug Fixes
+
+* **follow-ups:** reconcile unfinished review-task claims after a crash ([#1834](https://github.com/nanobpm/nano-workforce/issues/1834)) ([4bd82ec](https://github.com/nanobpm/nano-workforce/commit/4bd82ec6d448a726ec50390ca364b3829bf22df7)), closes [#1299](https://github.com/nanobpm/nano-workforce/issues/1299)
+* **merge-loop:** bind dead-end landing evidence to the branch revision ([#1805](https://github.com/nanobpm/nano-workforce/issues/1805)) ([d76c35e](https://github.com/nanobpm/nano-workforce/commit/d76c35ebcc2ccec2e62928d0b7d70e6ffda2e473)), closes [#1777](https://github.com/nanobpm/nano-workforce/issues/1777)
+
 ## [0.324.1](https://github.com/nanobpm/nano-workforce/compare/v0.324.0...v0.324.1) (2026-12-21)
 
 ### Bug Fixes
