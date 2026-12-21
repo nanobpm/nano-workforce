@@ -126,8 +126,15 @@ export interface SplitParentDeps {
   closeIssue: (repo: string, n: number) => Promise<void>;
   commentIssue: (repo: string, n: number, body: string) => Promise<void>;
   engine: Pick<EngineClient, "createInstance">;
-  /** Durable dedupe of raised operator tasks (keyed on the decision fingerprint). */
-  store: { has(fingerprint: string): Promise<boolean>; record(fingerprint: string, processInstanceKey: string, question: string): Promise<void> };
+  /** Durable dedupe of raised operator tasks (keyed on the decision fingerprint). `reserve` is a
+   *  write-ahead claim made BEFORE the engine instance is created, so a crash or failed write after
+   *  creation can never let a later pass raise a duplicate task; `record` then attaches the created
+   *  instance's inbox row. A reservation whose creation failed is re-armed by the next SLA window. */
+  store: {
+    has(fingerprint: string): Promise<boolean>;
+    reserve(fingerprint: string): Promise<void>;
+    record(processInstanceKey: string, question: string): Promise<void>;
+  };
   /** SLA for the raised human task. */
   slaTimeout: string;
   now?: () => number;
@@ -231,12 +238,14 @@ export async function pollSplitParents(deps: SplitParentDeps): Promise<{ closed:
         // SLA window) is not duplicated, but one whose SLA expired unanswered is re-armed.
         const keys = orphanWindowKeys(d.fingerprint, now, isoDurationToMs(deps.slaTimeout, "PT24H"));
         if ((await deps.store.has(keys.current)) || (await deps.store.has(keys.previous))) continue;
+        // Write-ahead: claim the fingerprint durably FIRST (fail closed — a failed claim raises nothing).
+        await deps.store.reserve(keys.current);
         const created = await deps.engine.createInstance({
           processDefinitionId: SPLIT_PARENT_PROCESS_ID,
           variables: { question: d.question, escalationAssignee: null, escalationSlaTimeout: deps.slaTimeout, resolution: null, answer: null },
         });
-        await deps.store.record(keys.current, String(created.processInstanceKey), d.question);
         out.raised.push(run.feature_key);
+        await deps.store.record(String(created.processInstanceKey), d.question).catch((e) => log(`split parents: inbox row for ${run.feature_key} failed: ${String(e)}`));
       }
     } catch (err) {
       log(`split parents: ${run.feature_key}: ${err instanceof Error ? err.message : String(err)}`);
@@ -254,10 +263,11 @@ export const SPLIT_PARENT_LEDGER_KEY = "split-parent-settle";
 export function splitParentStore(table: { findOne(where: Record<string, unknown>): Promise<unknown>; insert(row: Record<string, unknown>): Promise<unknown> }): SplitParentDeps["store"] {
   return {
     has: async (fp) => Boolean(await table.findOne({ feature_key: SPLIT_PARENT_LEDGER_KEY, job_key: fp })),
-    record: async (fp, instanceKey, question) => {
-      const created_at = new Date().toISOString();
-      await table.insert({ feature_key: instanceKey, question, created_at, job_key: null });
-      await table.insert({ feature_key: SPLIT_PARENT_LEDGER_KEY, question: instanceKey, created_at, job_key: fp });
+    reserve: async (fp) => {
+      await table.insert({ feature_key: SPLIT_PARENT_LEDGER_KEY, question: "", created_at: new Date().toISOString(), job_key: fp });
+    },
+    record: async (instanceKey, question) => {
+      await table.insert({ feature_key: instanceKey, question, created_at: new Date().toISOString(), job_key: null });
     },
   };
 }

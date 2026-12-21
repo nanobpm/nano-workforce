@@ -65,7 +65,7 @@ test("pollSplitParents closes, raises once (durable dedupe), and throttles", asy
     },
     commentIssue: async (_r: string, n: number) => void comments.push(n),
     engine,
-    store: { has: async (fp: string) => ledger.has(fp), record: async (fp: string) => void ledger.add(fp) },
+    store: { has: async (fp: string) => ledger.has(fp), reserve: async (fp: string) => void ledger.add(fp), record: async () => {} },
     slaTimeout: "PT24H",
     now: () => t,
     checked,
@@ -124,7 +124,7 @@ test("pollSplitParents re-arms an escalation whose SLA expired unanswered, but n
     closeIssue: async () => {},
     commentIssue: async () => {},
     engine,
-    store: { has: async (fp: string) => ledger.has(fp), record: async (fp: string) => void ledger.add(fp) },
+    store: { has: async (fp: string) => ledger.has(fp), reserve: async (fp: string) => void ledger.add(fp), record: async () => {} },
     slaTimeout: "PT2H",
     now: () => t,
     checked,
@@ -160,7 +160,7 @@ const settleDeps = (over: Record<string, unknown>) => {
       closeIssue: async (_r: string, n: number) => void closed.push(n),
       commentIssue: async () => {},
       engine,
-      store: { has: async () => false, record: async () => {} },
+      store: { has: async () => false, reserve: async () => {}, record: async () => {} },
       slaTimeout: "PT24H",
       checked: new Map<string, number>(),
       log: () => {},
@@ -296,7 +296,7 @@ test("pollSplitParents waits while an unharvested prior PR is merged, proceeds w
       },
       commentIssue: async () => {},
       engine: { createInstance: async () => ({ processInstanceKey: "1" }) } as never,
-      store: { has: async () => false, record: async () => {} },
+      store: { has: async () => false, reserve: async () => {}, record: async () => {} },
       slaTimeout: "PT24H",
       checked: new Map(),
     });
@@ -345,7 +345,7 @@ test("#1765 review: an unreadable prior PR blocks settlement (never read as unme
     },
     commentIssue: async () => {},
     engine: { createInstance: async () => ({ processInstanceKey: "1" }) } as never,
-    store: { has: async () => false, record: async () => {} },
+    store: { has: async () => false, reserve: async () => {}, record: async () => {} },
     slaTimeout: "PT24H",
     checked: new Map(),
   });
@@ -538,4 +538,72 @@ test("#1768 review: the remainder-lost fingerprint is stable as more follow-ups 
   const two = decideSplitParent(r(["o/r#51", "o/r#52"]), open, new Map<string, IssueClosure>([["o/r#51", notPlanned], ["o/r#52", notPlanned]]));
   assert(one.kind === "escalate" && two.kind === "escalate" && one.fingerprint === two.fingerprint);
   assert(two.kind === "escalate" && two.question.includes("o/r#52"));
+});
+
+test("pollSplitParents never duplicates a task when the post-creation write fails (write-ahead reservation)", async () => {
+  const runs: SplitParentRun[] = [{ feature_key: "o/r#2", repo: "o/r", issue_number: 2, pr_key: "o/r#20", followUps: [] }];
+  const ledger = new Set<string>();
+  let created = 0;
+  let t = 1_000;
+  // biome-ignore lint/suspicious/noExplicitAny: test double for the engine seam
+  const engine: any = { createInstance: async () => ({ processInstanceKey: String(++created) }) };
+  const deps = {
+    listRuns: async () => runs,
+    issueClosure: async (): Promise<IssueClosure> => open,
+    reopenedAt: async () => 0,
+    liveOwner: async () => false,
+    openSubIssues: async (): Promise<readonly string[] | null> => [],
+    prMergedAt: async () => 1,
+    stillCurrent: () => true,
+    closeIssue: async () => {},
+    commentIssue: async () => {},
+    engine,
+    store: {
+      has: async (fp: string) => ledger.has(fp),
+      reserve: async (fp: string) => void ledger.add(fp),
+      record: async () => {
+        throw new Error("db write failed");
+      },
+    },
+    slaTimeout: "PT24H",
+    now: () => t,
+    checked: new Map<string, number>(),
+    log: () => {},
+  };
+  await pollSplitParents(deps);
+  t += SPLIT_PARENT_RECHECK_MS;
+  await pollSplitParents(deps);
+  assertEquals(created, 1);
+});
+
+test("pollSplitParents raises nothing when the write-ahead reservation fails", async () => {
+  const runs: SplitParentRun[] = [{ feature_key: "o/r#2", repo: "o/r", issue_number: 2, pr_key: "o/r#20", followUps: [] }];
+  let created = 0;
+  // biome-ignore lint/suspicious/noExplicitAny: test double for the engine seam
+  const engine: any = { createInstance: async () => ({ processInstanceKey: String(++created) }) };
+  const r = await pollSplitParents({
+    listRuns: async () => runs,
+    issueClosure: async (): Promise<IssueClosure> => open,
+    reopenedAt: async () => 0,
+    liveOwner: async () => false,
+    openSubIssues: async (): Promise<readonly string[] | null> => [],
+    prMergedAt: async () => 1,
+    stillCurrent: () => true,
+    closeIssue: async () => {},
+    commentIssue: async () => {},
+    engine,
+    store: {
+      has: async () => false,
+      reserve: async () => {
+        throw new Error("db write failed");
+      },
+      record: async () => {},
+    },
+    slaTimeout: "PT24H",
+    now: () => 1_000,
+    checked: new Map<string, number>(),
+    log: () => {},
+  });
+  assertEquals(created, 0);
+  assertEquals(r.raised, []);
 });
