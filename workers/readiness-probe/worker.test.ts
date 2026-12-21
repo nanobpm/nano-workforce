@@ -707,6 +707,12 @@ test("#1754 handler: the boundary log level derives from the FRESH upstream read
   }
 });
 
+test("#1808 nextPollEvery: a fixed backoff preserves the configured cadence verbatim, even above the cap", () => {
+  assertEquals(nextPollEvery("PT10M", "fixed"), "PT600S", "a seeded 10-minute cadence is never shortened to the cap");
+  assertEquals(nextPollEvery("PT15S", "fixed"), "PT15S");
+  assertEquals(nextPollEvery("PT10M"), `PT${MAX_EVERY_MS / 1000}S`, "the exponential arm still clamps to the cap");
+});
+
 test("#1808 nextPollEvery: doubles the engine poll cadence per not-ready poll, capped at MAX_EVERY_MS", () => {
   assertEquals(nextPollEvery("PT15S"), "PT30S");
   assertEquals(nextPollEvery("PT2M"), "PT240S");
