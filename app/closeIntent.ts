@@ -417,6 +417,14 @@ export async function closedPrIsGone(data: Db, prKey: string, reconfirmClosed: (
         `INSERT OR IGNORE INTO "${CLOSE_ATTEMPT_TABLE}" ("pr_key", "request_id", "requested_at") SELECT ?, ${TERMINAL_CLAIM_ID}, ? FROM "pull_requests" p WHERE p."pr_key" = ?${owner} AND NOT EXISTS (SELECT 1 FROM "${CLOSE_ATTEMPT_TABLE}" x WHERE x."pr_key" = ? AND x."request_id" = ${TERMINAL_CLAIM_ID})`,
         [prKey, now(), prKey, ...ownerParams, prKey],
       );
+    // RENEW an existing same-owner claim (PR #1791 review): reusing an expired tombstone with its old
+    // `requested_at` would let OPEN reconciliation revoke it at once while this retirement is still running.
+    await data
+      .open()
+      .exec(
+        `UPDATE "${CLOSE_ATTEMPT_TABLE}" SET "requested_at" = ? WHERE "pr_key" = ? AND "request_id" = (SELECT ${TERMINAL_CLAIM_ID} FROM "pull_requests" p WHERE p."pr_key" = ?${owner})`,
+        [now(), prKey, prKey, ...ownerParams],
+      );
     if (expectedOwner === undefined) return true;
     // A superseded observation is NOT a terminal decision (PR #1791 review): when resubmission replaced the
     // sampled owner, the owner-conditional claim inserts nothing, and the replacement holds no claim that

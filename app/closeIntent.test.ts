@@ -618,3 +618,15 @@ test("observeOpen: a terminal owner's claim is never revoked", async () => {
   const tomb = await dead.data.open().query(`SELECT 1 FROM "${CLOSE_ATTEMPT_TABLE}" WHERE "request_id" LIKE 'terminal:%'`, []);
   assertEquals(tomb.length, 1);
 });
+
+// PR #1791 review: re-acquiring an existing same-owner claim renews its lease, so OPEN reconciliation cannot
+// revoke it while the new retirement it authorises is still running.
+test("closedPrIsGone: re-acquiring an expired same-owner claim renews its lease", async () => {
+  const { data } = closeIntentDb([{ pr_key: KEY, process_key: "p1" }]);
+  assertEquals(await closedPrIsGone(data, KEY, async () => true, "p1"), true);
+  const old = new Date(Date.now() - CLOSE_REQUEST_LEASE_MS - 60_000).toISOString();
+  await data.open().exec(`UPDATE "${CLOSE_ATTEMPT_TABLE}" SET "requested_at" = ? WHERE "request_id" LIKE 'terminal:%'`, [old]);
+  assertEquals(await closedPrIsGone(data, KEY, async () => true, "p1"), true);
+  await observeOpen(data, KEY, OPEN);
+  assertEquals(await requestClose(data, KEY, "h1"), false, "the renewed claim is still held");
+});

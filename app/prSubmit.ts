@@ -1296,7 +1296,13 @@ async function submitPrCritical(
         // still sees the old terminal row as resubmittable.
         if (reopened && prior) {
           try {
-            await table.update(parsed.prKey, { ...prior, updated_at: now() });
+            // Through the process-wide queue (PR #1791 review): an unqueued restore could re-point
+            // `process_key` between an owner-bound abandon's ownership check and its terminal writes (or
+            // join, and roll back with, that abandon's open transaction on the shared connection).
+            const restoreRow = { ...prior, updated_at: now() };
+            await serialTx(data.open(), async () => {
+              await table.update(parsed.prKey, restoreRow);
+            });
           } catch (restoreErr) {
             console.warn(`[submit] ${parsed.prKey} rollback-restore failed: ${restoreErr}`);
           }
