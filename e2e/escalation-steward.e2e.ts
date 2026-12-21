@@ -168,8 +168,8 @@ describe("escalation-steward orchestration (engine-level)", () => {
     await runStewardTick(app);
     const flows = takenFlows(app);
     assert.ok(flows.includes("gw_any->done"), `the no-eligible tick took the gateway default (flows: ${flows.join(", ")})`);
-    assert.ok(!flows.includes("gw_any->steward-agent"), "the agent was NOT dispatched on the no-eligible branch");
-    assert.ok(!flows.includes("steward-agent->record"), "the record worker was NOT reached on the no-eligible branch");
+    assert.ok(!flows.includes("gw_any->steward-sla-arm"), "the agent was NOT dispatched on the no-eligible branch");
+    assert.ok(!flows.includes("steward-work->record"), "the record worker was NOT reached on the no-eligible branch");
     assert.equal(agentCalls, agentBefore, "the steward agent did not run");
   });
 
@@ -196,8 +196,9 @@ describe("escalation-steward orchestration (engine-level)", () => {
 
     // The gateway routed to the agent + record branch.
     const flows = takenFlows(app);
-    assert.ok(flows.includes("gw_any->steward-agent"), `the eligible tick dispatched the agent (flows: ${flows.join(", ")})`);
-    assert.ok(flows.includes("steward-agent->record") && flows.includes("record->done"), "the agent's resolutions reached the record worker and the tick completed");
+    // Issue #1161: the agent runs inside its activation-anchored work-SLA scope (`steward-work`).
+    assert.ok(flows.includes("gw_any->steward-sla-arm") && flows.includes("steward_w_fork->steward-agent"), `the eligible tick dispatched the agent (flows: ${flows.join(", ")})`);
+    assert.ok(flows.includes("steward-work->record") && flows.includes("record->done"), "the agent's resolutions reached the record worker and the tick completed");
     assert.equal(agentCalls, agentBefore + 1, "the steward agent ran once for the eligible tick");
     // Issue #1660: the gh repo scope reaches the AGENT job's envelope (the job-level handoff).
     assert.deepEqual(
