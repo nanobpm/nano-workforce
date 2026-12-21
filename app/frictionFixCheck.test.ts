@@ -1431,3 +1431,38 @@ test("a re-mark during the in-flight reopen leaves the new revision pending; the
     assertEquals(states.get(9)?.state, "closed");
   });
 });
+
+// Issue #1831 review: an aged-out carried signal keeps its evidence for the fix check.
+async function insertExpired(data: DataLayer, id: string, fp: string, occurredAt: string): Promise<void> {
+  await data
+    .open()
+    .exec(
+      "INSERT INTO friction_expired_signals (id, kind, sweep_key, expired_at, fingerprint, run_key, run_url, occurred_at) VALUES (?, 'tool_error', 'S9', '2026-12-17T11:00:00.000Z', ?, ?, ?, ?)",
+      [id, fp, `pi:${id}`, `https://example.com/run/${id}`, occurredAt],
+    );
+}
+
+test("review: an expired covered signal after the deploy still reopens the issue", async () => {
+  await withData(async (data) => {
+    await recordIssueSignals(data, CONFIG.repo, 9, ["fp"]);
+    await markFixed(data, { repo: CONFIG.repo, issue: 9, version: "v1.2.0", deployedAt: "2026-12-17T06:00:00Z" });
+    await insertExpired(data, "gone", "fp", "2026-12-17T08:15:00.000Z");
+    const { github, calls, states } = githubStub();
+    states.set(9, { state: "closed", stateReason: "completed" });
+    const res = await checkFixes({ data, github, repo: CONFIG.repo, verifyRuns: 0, leaseHeld: HELD, now: new Date("2026-12-17T12:00:00Z") });
+    assertEquals(res.regressed, [9]);
+    assertEquals(calls, ["comment:9", "reopen:9"]);
+  });
+});
+
+test("review: an expired unclassified signal after the deploy withholds verification", async () => {
+  await withData(async (data) => {
+    await recordIssueSignals(data, CONFIG.repo, 9, ["fp"]);
+    await markFixed(data, { repo: CONFIG.repo, issue: 9, version: "v1.2.0", deployedAt: "2026-12-17T06:00:00Z" });
+    await insertExpired(data, "other", "other-fp", "2026-12-17T08:15:00.000Z");
+    const { github, calls } = githubStub();
+    const res = await checkFixes({ data, github, repo: CONFIG.repo, verifyRuns: 0, leaseHeld: HELD, now: new Date("2026-12-17T12:00:00Z") });
+    assertEquals(res.pending, [9]);
+    assertEquals(calls, []);
+  });
+});

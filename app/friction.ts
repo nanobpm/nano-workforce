@@ -1780,7 +1780,10 @@ async function collectFrictionOnce(deps: CollectDeps): Promise<CollectResult> {
     // Aged-out carried signals (#1831) are dropped (recorded, collapsed, on this sweep row below), but
     // their ids stay a durable dedupe fence (a tombstone) so a still-listed job/incident is not re-collected.
     for (const s of expired) {
-      t.exec("INSERT OR IGNORE INTO friction_expired_signals (id, kind, sweep_key, expired_at) VALUES (?, ?, ?, ?)", [s.id, s.kind, sweepKey, at]);
+      t.exec(
+        "INSERT OR IGNORE INTO friction_expired_signals (id, kind, sweep_key, expired_at, fingerprint, run_key, run_url, occurred_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        [s.id, s.kind, sweepKey, at, s.fingerprint, s.runKey, s.runUrl, s.occurredAt ?? null],
+      );
       t.exec("DELETE FROM friction_signals WHERE id = ?", [s.id]);
     }
     const heldIds = [...held];
@@ -2034,6 +2037,12 @@ export class LeaseLostError extends Error {}
 export const OUTSIDE_OUTAGE =
   "NOT EXISTS (SELECT 1 FROM friction_outages o WHERE friction_signals.occurred_at IS NOT NULL AND friction_signals.occurred_at >= o.start_at AND friction_signals.occurred_at <= o.end_at)";
 
+/** Fix-check evidence (issue #1831 review): live signals UNION the aged-out carry tombstones, aliased as
+ *  `friction_signals` so {@link OUTSIDE_OUTAGE} applies. Expiry drops a signal from analysis, never from
+ *  the regression / unclassified-evidence checks; `expired = 1` marks a tombstone (never classified). */
+export const FIX_EVIDENCE =
+  "(SELECT fingerprint, run_key, run_url, occurred_at, sweep_key, 0 AS expired FROM friction_signals UNION ALL SELECT fingerprint, run_key, run_url, occurred_at, sweep_key, 1 AS expired FROM friction_expired_signals) AS friction_signals";
+
 export interface FrictionOutage {
   id: number;
   start_at: string;
@@ -2269,11 +2278,12 @@ async function checkFixesNow(deps: FixCheckDeps): Promise<FixCheckResult> {
     db.all<{ t: number | null }>("SELECT listing_truncated AS t FROM friction_sweeps WHERE status <> 'skipped' ORDER BY window_end DESC, created_at DESC LIMIT 1")[0]?.t === 1;
   // Any sweep whose signals were never classified into issue coverage: a failed filing that kept its
   // findings (awaiting replay), OR a sweep still `collected` because the analyst never answered (the
-  // agent-SLA timeout releases the lease with no findings recorded). Both leave post-deploy signals
+  // agent-SLA timeout releases the lease with no findings recorded), OR a carried signal that aged out
+  // before any analysis (its tombstone, #1831). All leave post-deploy signals
   // that may be a fix's regression under a new fingerprint, so either withholds verification.
   const unresolvedFailedFilingSince = (deployedAt: string): boolean =>
     db.all<{ n: number }>(
-      `SELECT COUNT(*) AS n FROM friction_signals WHERE sweep_key IN (SELECT sweep_key FROM friction_sweeps WHERE (status = 'failed' AND findings IS NOT NULL AND findings <> '') OR status IN ('collected', 'unanalysed')) AND occurred_at IS NOT NULL AND occurred_at > ? AND ${OUTSIDE_OUTAGE}`,
+      `SELECT COUNT(*) AS n FROM ${FIX_EVIDENCE} WHERE (expired = 1 OR sweep_key IN (SELECT sweep_key FROM friction_sweeps WHERE (status = 'failed' AND findings IS NOT NULL AND findings <> '') OR status IN ('collected', 'unanalysed'))) AND occurred_at IS NOT NULL AND occurred_at > ? AND ${OUTSIDE_OUTAGE}`,
       [deployedAt],
     )[0]?.n > 0;
   type Verdict = { kind: "pending" } | { kind: "regressed"; hits: { occurred_at: string; run_url: string | null; run_key: string }[] } | { kind: "verified"; swept: number };
@@ -2286,7 +2296,7 @@ async function checkFixesNow(deps: FixCheckDeps): Promise<FixCheckResult> {
     if (fps.length === 0) return { kind: "pending" };
     const marks = fps.map(() => "?").join(", ");
     const hits = db.all<{ occurred_at: string; run_url: string | null; run_key: string }>(
-      `SELECT occurred_at, run_url, run_key FROM friction_signals WHERE fingerprint IN (${marks}) AND occurred_at IS NOT NULL AND occurred_at > ? AND ${OUTSIDE_OUTAGE} ORDER BY occurred_at`,
+      `SELECT occurred_at, run_url, run_key FROM ${FIX_EVIDENCE} WHERE fingerprint IN (${marks}) AND occurred_at IS NOT NULL AND occurred_at > ? AND ${OUTSIDE_OUTAGE} ORDER BY occurred_at`,
       [...fps, fix.deployed_at],
     );
     if (hits.length > 0) return { kind: "regressed", hits };
