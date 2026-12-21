@@ -2751,7 +2751,8 @@ const DEAD_END_JOB = { variables: { prKey: "acme/widgets#7", repo: "acme/widgets
 // The parked task's question rides the token too: the reply must answer THIS recovery's escalation.
 const UNBOUND_QUESTION =
   "Dead-end base: a recovery for this PR from 'feat/x' was recorded by an older merge loop without proof of its replay boundary, " +
-  "so it will not be resumed automatically. Make sure PR #7 contains only its own commits on top of its current base, then reply to retry.";
+  "so it will not be resumed automatically. Make sure PR #7 contains only its own commits on top of its current base, then reply naming the head SHA you checked " +
+  "(e.g. 'checked <sha>'): a reply that does not name the PR's current head is not taken as an acknowledgment.";
 // The merge loop's `merge-esc-attempt` prefixes the worker's question before parking `wait-merge-answer`
 // (merge-loop.bpmn), so the operator's reply carries the PREFIXED text back (review r4998461622).
 const MERGE_ESC_PREFIX = "This PR cannot be merged and needs a human decision. ";
@@ -3132,10 +3133,10 @@ test("pr.merge #1777: a redelivery of the job that escalated a legacy intent (co
     const unanswered = (await handler({ ...DEAD_END_JOB, jobKey: "43" }, app)) as Record<string, unknown>;
     assertEquals(String(unanswered.question).includes("older merge loop"), true);
     // A completion of another instance, or an auto-applied one, is not the operator's answer either.
-    const foreign = await answered(app, "checked", { pik: "999" });
+    const foreign = await answered(app, "checked abcdef1", { pik: "999" });
     const notMine = (await handler(deadEndReply("43", foreign), app)) as Record<string, unknown>;
     assertEquals(String(notMine.question).includes("older merge loop"), true);
-    const auto = await answered(app, "checked", { autoApplied: 1 });
+    const auto = await answered(app, "checked abcdef1", { autoApplied: 1 });
     const autoReply = (await handler(deadEndReply("43", auto), app)) as Record<string, unknown>;
     assertEquals(String(autoReply.question).includes("older merge loop"), true);
     // A verified reply to a DIFFERENT escalation (e.g. a closer-look question a redelivery raised after the
@@ -3149,13 +3150,13 @@ test("pr.merge #1777: a redelivery of the job that escalated a legacy intent (co
     assertEquals(String(noQuestion.question).includes("older merge loop"), true);
     // The verified completion must be of the EXACT user task the token resumed from (its task key), not
     // another task's completion that happens to share the instance and question.
-    const otherTask = await answered(app, "checked", { taskKey: "2251799813799999" });
+    const otherTask = await answered(app, "checked abcdef1", { taskKey: "2251799813799999" });
     const wrongTask = (await handler(deadEndReply("43", otherTask), app)) as Record<string, unknown>;
     assertEquals(String(wrongTask.question).includes("older merge loop"), true);
-    const noTaskKey = (await handler(deadEndReply("43", await answered(app, "checked"), MERGE_ESC_PREFIX + UNBOUND_QUESTION, ""), app)) as Record<string, unknown>;
+    const noTaskKey = (await handler(deadEndReply("43", await answered(app, "checked abcdef1"), MERGE_ESC_PREFIX + UNBOUND_QUESTION, ""), app)) as Record<string, unknown>;
     assertEquals(String(noTaskKey.question).includes("older merge loop"), true);
     // The operator's verified reply releases it.
-    const reply = (await handler(deadEndReply("43", await answered(app, "checked")), app)) as Record<string, unknown>;
+    const reply = (await handler(deadEndReply("43", await answered(app, "checked abcdef1")), app)) as Record<string, unknown>;
     assertEquals(String(reply.question ?? "").includes("older merge loop"), false);
   });
 });
@@ -3174,7 +3175,7 @@ test("pr.merge #1777: an operator repair (force-push H1 -> H2) then reply is ack
     // An automatic new job at the repaired head (no operator answer) is NOT an acknowledgment.
     const auto = (await handler({ ...DEAD_END_JOB, jobKey: "61" }, app)) as Record<string, unknown>;
     assertEquals(String(auto.question).includes("older merge loop"), true);
-    const answerId = await answered(app, "repaired");
+    const answerId = await answered(app, "repaired 2222222");
     const reply = (await handler(deadEndReply("61", answerId), app)) as Record<string, unknown>;
     assertEquals(String(reply.question ?? "").includes("older merge loop"), false);
     // A redelivery of the reply job at the same head stays released.
@@ -3205,10 +3206,57 @@ test("pr.merge #1777: a legacy intent already resolved by older code (same head)
     assertEquals(again.mergeStatus, "blocked");
     const unanswered = (await handler({ ...DEAD_END_JOB, jobKey: "51" }, app)) as Record<string, unknown>;
     assertEquals(unanswered.mergeStatus, "blocked");
-    const reply = (await handler(deadEndReply("51", await answered(app, "checked")), app)) as Record<string, unknown>;
+    const reply = (await handler(deadEndReply("51", await answered(app, "checked abcdef1")), app)) as Record<string, unknown>;
     assertEquals(String(reply.question ?? "").includes("older merge loop"), false);
   });
 });
+test("pr.merge #1777: a reply that does not name the current head (a push landed after the reply) is not an acknowledgment", async () => {
+  await withGithub(mergifyRoutes, async () => {
+    const { app, stores } = fakeApp();
+    stores.merges.push({ id: 1, pr_key: "acme/widgets#7", method: "base-guard", outcome: "dead-end-intent", detail: LEGACY_INTENT });
+    const retargets: string[] = [];
+    let head = "1".repeat(40);
+    const handler = deadEndHandler({ landed: "unknown", compare: "diverged", base: "main", head: () => head }, retargets);
+    await handler({ ...DEAD_END_JOB, jobKey: "70" }, app);
+    // The operator repairs H1 -> H2 and replies naming H2, but H3 is pushed before the reply job runs.
+    const answerId = await answered(app, "checked 2222222");
+    head = "3".repeat(40);
+    const reply = (await handler(deadEndReply("71", answerId), app)) as Record<string, unknown>;
+    assertEquals(String(reply.question).includes("older merge loop"), true);
+    assertEquals(stores.merges.some((r) => r.outcome === "dead-end-resolved" && JSON.parse(String(r.detail)).acked === true), false);
+    // A bare reply naming no head is not an acknowledgment either.
+    const bare = (await handler(deadEndReply("72", await answered(app, "checked")), app)) as Record<string, unknown>;
+    assertEquals(String(bare.question).includes("older merge loop"), true);
+    // A reply naming the head actually present is.
+    const named = (await handler(deadEndReply("73", await answered(app, "checked 3333333")), app)) as Record<string, unknown>;
+    assertEquals(String(named.question ?? "").includes("older merge loop"), false);
+    assertEquals(retargets, []);
+  });
+});
+
+test("pr.merge #1777: an acknowledgment whose completion is reverted after a retry no longer releases the recovery", async () => {
+  await withGithub(mergifyRoutes, async () => {
+    const { app, stores } = fakeApp();
+    stores.merges.push({ id: 1, pr_key: "acme/widgets#7", method: "base-guard", outcome: "dead-end-intent", detail: LEGACY_INTENT });
+    const retargets: string[] = [];
+    const head = "4".repeat(40);
+    const handler = deadEndHandler({ landed: "unknown", compare: "diverged", base: "main", head: () => head }, retargets);
+    await handler({ ...DEAD_END_JOB, jobKey: "80" }, app);
+    const answerId = await answered(app, "checked 4444444");
+    const ack = (await handler(deadEndReply("81", answerId), app)) as Record<string, unknown>;
+    assertEquals(String(ack.question ?? "").includes("older merge loop"), false);
+    // The completion is reverted after this attempt (e.g. it retried): a later attempt must hold again.
+    await app.data.table("task_completions", "id").update(answerId, { reverted: 1 });
+    const after = (await handler({ ...DEAD_END_JOB, jobKey: "82" }, app)) as Record<string, unknown>;
+    assertEquals(String(after.question).includes("older merge loop"), true, String(ack.question));
+    // An ack row without a completion id (cannot be revalidated) also holds.
+    stores.merges.push({ id: 999, pr_key: "acme/widgets#7", method: "base-guard", outcome: "dead-end-resolved", detail: JSON.stringify({ oldBase: "feat/x", defaultBranch: "main", head, acked: true }) });
+    const legacyAck = (await handler({ ...DEAD_END_JOB, jobKey: "83" }, app)) as Record<string, unknown>;
+    assertEquals(String(legacyAck.question).includes("older merge loop"), true);
+    assertEquals(retargets, []);
+  });
+});
+
 // Issue #1241: retry/reconciliation edge cases.
 test("pr.merge #1241: an uncertain rate-limited post persists GitHub's deadline and a later pass never reposts early", async () => {
   const routes = (url: string, init: RequestInit | undefined) => {

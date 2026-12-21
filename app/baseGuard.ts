@@ -358,6 +358,35 @@ export function escalationAckForJob(
   return j.oldBase;
 }
 
+/** The operator acknowledgment the LAST base-guard resolution rests on: when that resolution is an
+ * `acked` one, its old base and the ledger id of the completion that acknowledged it (`null` for an ack
+ * recorded without one — it cannot be revalidated, so the caller treats it as revoked). Completions
+ * are reversible (a steward answer can be reverted), so the caller re-checks the completion on every
+ * later attempt instead of trusting the cached ack (review r4998809958). Returns `null` when the last
+ * resolution is not an ack. */
+export function lastAckedResolution(
+  rows: readonly { id?: unknown; method?: unknown; outcome?: unknown; detail?: unknown }[],
+): { oldBase: string; completionId: number | null } | null {
+  const last = rows
+    .map((r, idx) => ({ r, ord: typeof r.id === "number" ? r.id : idx }))
+    .filter(({ r }) => r.method === "base-guard" && r.outcome === DEAD_END_RESOLVED)
+    .sort((a, b) => a.ord - b.ord)
+    .at(-1)?.r;
+  if (!last) return null;
+  const j = parseDetail(last.detail);
+  if (j?.acked !== true || typeof j.oldBase !== "string" || !j.oldBase) return null;
+  const id = j.ackCompletionId;
+  return { oldBase: j.oldBase, completionId: typeof id === "number" && Number.isInteger(id) && id > 0 ? id : null };
+}
+
+/** Does an operator's reply name `head`? The reply must carry a hex token of at least 7 characters that
+ * is a prefix of the head SHA, so an acknowledgment binds to the head the operator verified and a push
+ * between the reply and the job that consumes it is never acknowledged (review r4998809875). */
+export function answerNamesHead(answer: string | null, head: string | null): boolean {
+  if (answer === null || head === null || !/^[0-9a-f]{7,40}$/.test(head)) return false;
+  return (answer.toLowerCase().match(/[0-9a-f]{7,40}/g) ?? []).some((t) => head.startsWith(t));
+}
+
 /** A legacy resolution that closed an UNBOUND intent without escalating (written by code that predates
  * landing-evidence binding, issue #1777): the older code may have skipped a needed replay, so the
  * closure cannot be trusted. Returns the old base of that intent when the LAST resolution is such a
@@ -543,7 +572,7 @@ export function encodeDeadEndResolved(
   oldBase: string,
   defaultBranch: string,
   head: string | null,
-  decision: { rearm: boolean; jobKey: string; escalated?: boolean; acked?: boolean } = { rearm: false, jobKey: "" },
+  decision: { rearm: boolean; jobKey: string; escalated?: boolean; acked?: boolean; ackCompletionId?: number } = { rearm: false, jobKey: "" },
 ): string {
-  return JSON.stringify({ oldBase, defaultBranch, head, rearm: decision.rearm, jobKey: decision.jobKey, escalated: decision.escalated === true, acked: decision.acked === true, note: `dead-end base '${oldBase}' resolved onto '${defaultBranch}'` });
+  return JSON.stringify({ oldBase, defaultBranch, head, rearm: decision.rearm, jobKey: decision.jobKey, escalated: decision.escalated === true, acked: decision.acked === true, ...(decision.acked === true && decision.ackCompletionId !== undefined ? { ackCompletionId: decision.ackCompletionId } : {}), note: `dead-end base '${oldBase}' resolved onto '${defaultBranch}'` });
 }

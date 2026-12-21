@@ -31,6 +31,7 @@ import { taskCompletions } from "../../app/agentCompletion.ts";
 import { githubAssessmentCarryReader, postAssessmentCarried, postAssessmentCarriedStrict } from "../../app/assessmentCarry.ts";
 import {
   advanceDeadEnd,
+  answerNamesHead,
   bindLandingEvidence,
   checkBaseTarget,
   classifyBaseGuard,
@@ -44,6 +45,7 @@ import {
   escalatedHoldForJob,
   escalationAckForJob,
   landedElsewhereQuestion,
+  lastAckedResolution,
   legacyResolvedUnbound,
   pendingDeadEnd,
   resolvedRearmForJob,
@@ -868,18 +870,23 @@ export function makeHandler(deps: {
     answeredTaskKey !== "" &&
     String(answerRow?.user_task_key ?? "") === answeredTaskKey &&
     answeredQuestion === unboundIntentQuestion(oldBase, prNumber) &&
-    verifiedAssessmentAnswer(answerRow, {
-      elementId: PR_WAIT_MERGE_ANSWER_ELEMENT,
-      processInstanceKey: job.processInstanceKey != null ? String(job.processInstanceKey) : "",
-      parkedAt: escalatedAt,
-    }) !== null;
+    // The reply must name the head the operator verified (review r4998809875): a push between the reply
+    // and this job leaves a head the operator never saw, which must not be acknowledged.
+    answerNamesHead(
+      verifiedAssessmentAnswer(answerRow, {
+        elementId: PR_WAIT_MERGE_ANSWER_ELEMENT,
+        processInstanceKey: job.processInstanceKey != null ? String(job.processInstanceKey) : "",
+        parkedAt: escalatedAt,
+      }),
+      verifiedHead ?? null,
+    );
   const ackBase = escalationAckForJob(auditRows, jobKey, verifiedHead ?? null, answeredSince);
   if (ackBase !== null) {
     const ackRow = {
       pr_key: prKey,
       outcome: DEAD_END_RESOLVED,
       method: "base-guard",
-      detail: encodeDeadEndResolved(ackBase, guard?.defaultBranch ?? "", verifiedHead ?? null, { rearm: false, jobKey, acked: true }),
+      detail: encodeDeadEndResolved(ackBase, guard?.defaultBranch ?? "", verifiedHead ?? null, { rearm: false, jobKey, acked: true, ackCompletionId: answerCompletionId }),
       at: now,
     };
     // Keep the row's real id: readers order by numeric id, so an id-less in-memory row would sort by
@@ -890,6 +897,16 @@ export function makeHandler(deps: {
     auditRows.push({ ...ackRow, id });
   }
   let pending = pendingDeadEnd(auditRows, jobKey, verifiedHead ?? null);
+  // Completions are reversible (review r4998809958): an ack cached by an earlier attempt is only as good
+  // as the completion behind it. Re-read it; a reverted, missing or unreadable one revokes the ack and
+  // the recovery is escalated again like an unbound intent (fail closed).
+  const priorAck = pending || ackBase !== null ? null : lastAckedResolution(auditRows);
+  if (priorAck !== null) {
+    const ackRow = priorAck.completionId === null ? null : await taskCompletions(app.data).get(priorAck.completionId).catch(() => null);
+    if (!ackRow || Number(ackRow.reverted) !== 0 || Number(ackRow.auto_applied ?? 0) !== 0) {
+      pending = { oldBase: priorAck.oldBase, cutoff: null, dispatches: 0, dispatchedByCurrentJob: false, bound: false };
+    }
+  }
   if (guard && classifyBaseGuard(guard) === "decision-required") {
     if (guard.landed === "landed-elsewhere") {
       return await blockedDeadEnd(
@@ -1756,7 +1773,8 @@ function unboundIntentDetail(oldBase: string): string {
 function unboundIntentQuestion(oldBase: string, prNumber: number): string {
   return (
     `Dead-end base: a recovery for this PR from '${oldBase}' was recorded by an older merge loop without proof of its replay boundary, ` +
-    `so it will not be resumed automatically. Make sure PR #${prNumber} contains only its own commits on top of its current base, then reply to retry.`
+    `so it will not be resumed automatically. Make sure PR #${prNumber} contains only its own commits on top of its current base, then reply naming the head SHA you checked ` +
+    `(e.g. 'checked <sha>'): a reply that does not name the PR's current head is not taken as an acknowledgment.`
   );
 }
 
