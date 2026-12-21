@@ -5873,23 +5873,108 @@ export function annotationExcerpt(json: string, max = 25): string {
  * evidence — neither as a trigger (a filename containing "fail") nor as trailing context. */
 function isSuccessRow(line: string): boolean {
   const l = line.trim();
-  return /^ok\s+[\d.]+s\s+\S/.test(l) || /^[\d.]+s\s+\S+$/.test(l) || /^ok\s+\d+\b/.test(l) || /^#\s*(pass|fail\s+0$|todo|skipped|cancelled\s+0$)/i.test(l);
+  return (
+    /^ok\s+[\d.]+s\s+\S/.test(l) ||
+    /^[\d.]+s\s+\S+$/.test(l) ||
+    /^ok\s+\d+\b/.test(l) ||
+    /^(#|ℹ)\s*(pass\b|fail\s+0$|todo\b|skipped\b|cancelled\s+0$)/i.test(l) ||
+    // node:test spec reporter (issue #1734): a passing `✔` row, a skipped `﹣` row, a todo `⚠` row.
+    /^(✔|﹣)\s/.test(l) ||
+    /^⚠\s.*\s#\s*TODO\b/i.test(l) ||
+    // A TAP todo test that failed is, by spec, not a failure.
+    /^not ok\s+\d+\b.*\s#\s*TODO\b/i.test(l)
+  );
 }
 
-/** A TAP `# Subtest: <name>` heading only names a file; whether it failed is decided by its result
+/** A TAP/spec TODO or SKIP directive (`# TODO`/`# SKIP`, whitespace-preceded so an escaped `\#` in
+ * a test title is text, not a directive). */
+const TODO_SKIP_DIRECTIVE = /\s#\s*(TODO|SKIP)\b/i;
+
+/** Issue #1734: drop the whole SUBTREE of a TODO/SKIP test — at ANY nesting depth. A TODO/SKIP
+ * test failing is, by spec, not a failure, and neither is anything nested inside it: its children
+ * (which may themselves report `not ok`/`✖` with locations naming its file), its YAML diagnostic
+ * block, and its heading. Covers a TAP `# Subtest: x` … `not ok N - x # TODO` subtree (and a
+ * nameless `not ok N # TODO` row + YAML), a spec reporter `▶ x` … `⚠ x (…) # TODO` / `﹣ x # SKIP`
+ * suite, and a spec `test at <loc>` + `⚠ … # TODO` summary block. */
+function dropTodoEntries(lines: string[]): string[] {
+  const drop = new Set<number>();
+  const indentOf = (l: string): number => /^\s*/.exec(l)?.[0].length ?? 0;
+  const dropBlock = (from: number, indent: number): void => {
+    for (let j = from; j < lines.length && indentOf(lines[j]) > indent; j++) drop.add(j);
+  };
+  const dropRange = (from: number, to: number): void => {
+    for (let j = from; j <= to; j++) drop.add(j);
+  };
+  // The still-OPEN heading this result row closes: scan back, but stop at a same-indent result row
+  // (a sibling already closed — any older same-named heading belongs to IT) or an enclosing-scope
+  // boundary (a non-blank line indented less). Never reuse a closed heading: dropRange would then
+  // delete genuine failures in between (PR #1807 review). -1 when there is no open heading.
+  const SAME_INDENT_RESULT = /^(\s*)(?:(?:not )?ok \d+\b|(?:✔|✖|⚠|﹣) .+ \([\d.]+m?s\))/;
+  const openHeadingAbove = (i: number, indent: string, heading: string): number => {
+    for (let k = i - 1; k >= 0; k--) {
+      const l = lines[k];
+      if (l === heading) return k;
+      if (l.trim() === "") continue;
+      if (indentOf(l) < indent.length) return -1;
+      const r = SAME_INDENT_RESULT.exec(l);
+      if (r !== null && r[1] === indent) return -1;
+    }
+    return -1;
+  };
+  lines.forEach((l, i) => {
+    const tap = /^(\s*)(?:not )?ok \d+(?: - (.+?))?(\s+#.*)$/i.exec(l);
+    if (tap !== null && TODO_SKIP_DIRECTIVE.test(tap[3])) {
+      const [, indent, name] = tap;
+      drop.add(i);
+      dropBlock(i + 1, indent.length);
+      if (name === undefined) return;
+      const k = openHeadingAbove(i, indent, `${indent}# Subtest: ${name}`);
+      if (k >= 0) dropRange(k, i);
+      return;
+    }
+    const spec = /^(\s*)(⚠|﹣) (.+?) \([\d.]+m?s\)(\s+#.*)$/.exec(l);
+    if (spec !== null && TODO_SKIP_DIRECTIVE.test(spec[4])) {
+      const [, indent, , name] = spec;
+      const k = openHeadingAbove(i, indent, `${indent}▶ ${name}`);
+      if (k >= 0) dropRange(k, i);
+      return;
+    }
+    const next = lines[i + 1] ?? "";
+    if (/^\s*test at \S/.test(l) && /^\s*(⚠|﹣)\s/.test(next) && TODO_SKIP_DIRECTIVE.test(next)) {
+      drop.add(i);
+      drop.add(i + 1);
+      dropBlock(i + 2, indentOf(next));
+    }
+  });
+  return lines.filter((_, i) => !drop.has(i));
+}
+
+/** A TAP `# Subtest: <name>` (or spec-reporter `▶ <name>`) heading only names a file; whether it failed is decided by its result
  * row (`ok N - <name>` / `not ok N - <name>`). Drop a heading whose matching result is `ok`, so a
  * passing file named e.g. `failover.test.ts` is never failure evidence (issue #1433 review). A
  * heading with no result row (truncated log) is kept: absence of a pass is not a pass. */
 function dropPassingSubtestHeadings(lines: string[]): string[] {
   const drop = new Set<number>();
   lines.forEach((l, i) => {
-    const m = /^(\s*)# Subtest: (.+?)\s*$/.exec(l);
-    if (m === null) return;
-    const [, indent, name] = m;
+    const tap = /^(\s*)# Subtest: (.+?)\s*$/.exec(l);
+    if (tap !== null) {
+      const [, indent, name] = tap;
+      for (let j = i + 1; j < lines.length; j++) {
+        const r = /^(\s*)(not )?ok \d+ - (.+?)\s*(#.*)?$/.exec(lines[j]);
+        if (r === null || r[1] !== indent || r[3] !== name) continue;
+        if (r[2] === undefined) drop.add(i);
+        return;
+      }
+      return;
+    }
+    // node:test spec reporter suite: `▶ <name>` closes with a same-indent `✔|﹣|✖ <name> (…)` row.
+    const spec = /^(\s*)▶ (.+?)\s*$/.exec(l);
+    if (spec === null) return;
+    const [, indent, name] = spec;
     for (let j = i + 1; j < lines.length; j++) {
-      const r = /^(\s*)(not )?ok \d+ - (.+?)\s*(#.*)?$/.exec(lines[j]);
+      const r = /^(\s*)(✔|﹣|✖) (.+?) \([\d.]+m?s\)(\s+#.*)?$/.exec(lines[j]);
       if (r === null || r[1] !== indent || r[3] !== name) continue;
-      if (r[2] === undefined) drop.add(i);
+      if (r[2] !== "✖") drop.add(i);
       return;
     }
   });
@@ -5904,7 +5989,7 @@ export function logExcerpt(log: string, max = 25, context = 3): string {
     .split(/\r?\n/)
     .map((l) => l.replace(/^\d{4}-\d{2}-\d{2}T[\d:.]+Z\s?/, ""))
     .filter((l) => l.trim() !== "" && !l.startsWith("##[group]") && !l.startsWith("##[endgroup]"));
-  const lines = dropPassingSubtestHeadings(raw).filter((l) => !isSuccessRow(l));
+  const lines = dropPassingSubtestHeadings(dropTodoEntries(raw)).filter((l) => !isSuccessRow(l));
   const keep = new Set<number>();
   lines.forEach((l, i) => {
     if (!/error|fail|duplicate|✖|not ok/i.test(l)) return;
