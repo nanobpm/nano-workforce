@@ -66,6 +66,8 @@
     "test": "node --experimental-strip-types scripts/run-unit-tests.ts",
     "pree2e": "urban gen",
     "e2e": "node --experimental-strip-types --test \"e2e/**/*.e2e.ts\"",
+    "pree2e:gateway": "urban gen",
+    "e2e:gateway": "node --experimental-strip-types --test \"e2e/gateway/*.gateway.ts\"",
     "lint": "biome check app operations workers pages components scripts e2e main.ts",
     "lint:fix": "biome check --write app operations workers pages components scripts e2e main.ts",
     "train:decision": "node --experimental-strip-types scripts/train-decision-model.ts"
@@ -73,13 +75,13 @@
   "dependencies": {
     "@camunda8/orchestration-cluster-api": "11.0.0-alpha.68",
     "@nanobpm/agentic": "^0.16.1",
-    "@nanobpm/urban": "^0.110.0",
+    "@nanobpm/urban": "^0.112.0",
     "bpmn-auto-layout": "https://github.com/jwulf/bpmn-auto-layout/releases/download/nano-uncapped-routing-25251a2/bpmn-auto-layout-2.0.0-alpha.2.tgz"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.4.11",
     "@nanobpm/engine-wasm": "0.26.1",
-    "@nanobpm/urban-testkit": "^1.13.1",
+    "@nanobpm/urban-testkit": "^1.14.0",
     "@nanobpm/workflow": "^0.20.0",
     "@semantic-release/changelog": "^7.0.0",
     "@semantic-release/exec": "^7.1.0",

@@ -417,7 +417,12 @@ npm run check:agent-definitions                       # every senior:* agent tas
 npm run check:migrations                              # migration prefixes + immutability (no rename/delete/edit of a merged migration)
 npm run check:contracts                               # contract registry (no synonyms / undeclared env keys)
 npm test                                              # unit tests (node --test)
+NWF_GATEWAY_BIN=/path/to/gateway npm run e2e:gateway  # real released nano gateway → real app (remote /agentic)
 ```
+
+`e2e:gateway` (`e2e/gateway/`) is not hermetic: it runs a released gateway binary that supervises
+this repo as a project. CI pins the release by version and sha256 (`gateway-e2e` job); locally it
+skips unless `NWF_GATEWAY_BIN` points at a binary from the `nanobpmn-v*` releases of the plugin repo.
 
 CI (`.github/workflows/ci.yml`) gates lint, typecheck, `urban check`, `layout:check`,
 the prompt check, the agent-definition check, the migration-prefix check, the
