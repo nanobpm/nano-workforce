@@ -248,6 +248,15 @@ export async function claimIssue(
 /** Whether `ref`'s job belongs to a cancelled/replaced launch. The launch generation is persisted before
  *  the replacement instance exists, so it also fences the window where the run's `process_key` is still
  *  unbound (PR #1669 review): there, a job without the current launch token is never trusted. */
+/** The keyless relaunch-window fence (PR #1792 review): retryable, but a caller that already WROTE must
+ *  withdraw first, so it is a distinct type `withdrawIfStale` can recognise. */
+export class UnboundCallerError extends Error {
+  constructor(runKey: string) {
+    super(`issue.claim: caller run ${runKey} has no bound instance yet; retrying the claim once the relaunched run binds`);
+    this.name = "UnboundCallerError";
+  }
+}
+
 async function isStaleAcquirer(ref: ClaimRef): Promise<boolean> {
   let launch: string | null;
   let current: string | null;
@@ -257,7 +266,7 @@ async function isStaleAcquirer(ref: ClaimRef): Promise<boolean> {
     launch = run?.launch ?? null;
     current = run?.instance ?? null;
     if (ref.requireBound && run && launch === null && current === null) {
-      throw new Error(`issue.claim: caller run ${ref.runKey} has no bound instance yet; retrying the claim once the relaunched run binds`);
+      throw new UnboundCallerError(ref.runKey);
     }
   } else {
     launch = ref.ledger.currentLaunch ? await ref.ledger.currentLaunch(ref.runKey) : null;
@@ -407,12 +416,21 @@ async function withdrawIfStale(
   self: string,
   ref: ClaimRef | undefined,
 ): Promise<ClaimResult | null> {
-  if (!ref || !(await isStaleAcquirer(ref))) return null;
+  if (!ref) return null;
+  // A binding cleared mid-write (PR #1792 review) must not skip cleanup: withdraw and settle, THEN fail.
+  let unbound: UnboundCallerError | null = null;
+  try {
+    if (!(await isStaleAcquirer(ref))) return null;
+  } catch (err) {
+    if (!(err instanceof UnboundCallerError)) throw err;
+    unbound = err;
+  }
   const removed = await io.removeAssignee(repo, issueNumber, self);
   // Settle the row only while it is still OURS (the replacement may have re-owned it since).
   if ((await ref.ledger.instance(ref.runKey, repo, issueNumber)) === (ref.instance ?? null)) {
     await ref.ledger.mark(ref.runKey, repo, issueNumber, removed ? "released" : "release_pending");
   }
+  if (unbound) throw unbound;
   return { outcome: "unknown", holders: [], claimedByUs: !removed };
 }
 

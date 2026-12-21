@@ -889,3 +889,19 @@ test("claimIssue: a claim-gate caller is fenced (retryable) when its tracked run
   assert.equal((await claimIssue(fakeIo([]), "o/r", 1, { ref: { ...ref, ledger: { ...memLedger(), currentRun: async () => null } } })).outcome, "claimed");
   assert.equal((await claimIssue(fakeIo([]), "o/r", 1, { ref: { ...ref, requireBound: false } })).outcome, "claimed");
 });
+
+test("claimIssue: a binding cleared DURING the write withdraws the assignment and settles the row before failing (PR #1792 review)", async () => {
+  const io = fakeIo([]);
+  const run: { launch: string | null; instance: string | null } = { launch: null, instance: "7" };
+  const ledger = { ...memLedger(), currentRun: async () => ({ ...run }) };
+  const add = io.addAssignee.bind(io);
+  io.addAssignee = async (r, n, login) => {
+    const ok = await add(r, n, login);
+    run.instance = null; // relaunch clears process_key mid-POST
+    return ok;
+  };
+  const ref = { ledger, runKey: "plan:p", instance: "7", requireBound: true };
+  await assert.rejects(claimIssue(io, "o/r", 1, { ref }), /no bound instance/);
+  assert.deepEqual(io.list, [], "the mid-write assignment is withdrawn");
+  assert.equal(await ledger.state("plan:p", "o/r", 1), "released", "the row never stays `claiming`");
+});
