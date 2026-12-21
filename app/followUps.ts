@@ -842,13 +842,11 @@ async function dispatchApproved(
         // policy approval (reason NULL, persisted before provenance) cannot bypass the guards.
         if (c.row.reason !== FOLLOWUP_OPERATOR_APPROVED_REASON) {
           if (!(await autoDispatchOn(c.row))) {
-            requeueForReview(data, c.row.pr_key, c.row.issue_ref, "auto-dispatch is off in the repo config — review before dispatching", at);
-            return REQUEUED;
+            return `${REQUEUED}auto-dispatch is off in the repo config — review before dispatching`;
           }
           const issue = parseIssue(c.issueRef);
           if (issue && !(await agentFiledOrOptedIn(github, issue.repo, issue.number))) {
-            requeueForReview(data, c.row.pr_key, c.row.issue_ref, FOLLOWUP_NOT_AGENT_FILED_REASON, at);
-            return REQUEUED;
+            return REQUEUED + FOLLOWUP_NOT_AGENT_FILED_REASON;
           }
         }
         return null;
@@ -861,7 +859,10 @@ async function dispatchApproved(
         db.run(`UPDATE followups SET status = 'dispatched', dispatched_at = ?, updated_at = ? ${where}`, [at, at, c.row.pr_key, c.row.issue_ref]);
       },
       skipped: (c, reason) => {
-        if (reason !== REQUEUED) setStatus(data, c.row.pr_key, c.row.issue_ref, "skipped", reason, at);
+        // The probe stays side-effect-free (a timed-out probe is not cancelled and may finish after a
+        // later pass dispatched the row); the requeue happens here, only for a probe that returned in time.
+        if (reason.startsWith(REQUEUED)) requeueForReview(data, c.row.pr_key, c.row.issue_ref, reason.slice(REQUEUED.length), at);
+        else setStatus(data, c.row.pr_key, c.row.issue_ref, "skipped", reason, at);
       },
       failed: (c, msg) =>
         db.run(

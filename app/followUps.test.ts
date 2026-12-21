@@ -2,7 +2,7 @@
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { after, test } from "node:test";
+import { after, mock, test } from "node:test";
 import { assert, assertEquals, assertStringIncludes } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
 import { createWasmEngineClient, type WasmEngineClient } from "@nanobpm/urban-testkit";
@@ -313,6 +313,36 @@ test("#1308 a legacy approval (reason NULL) is re-checked, and requeueing reopen
     await pollFollowUps(data, d);
     await pollFollowUps(data, d);
     assertEquals(instances.length, 2);
+  });
+});
+
+test("#1308 a skip probe that outlives its deadline never requeues a row dispatched meanwhile", async () => {
+  await withData(async (data) => {
+    await seedMergedPr(data, 7);
+    const fake = fakeGithub({ body: "Follow-up: #12" });
+    let policy = "task";
+    let releaseSlow: ((v: string) => void) | undefined;
+    const { deps: d } = deps(fake, {
+      repoPolicy: async () => (policy === "slow" ? new Promise<string>((r) => { releaseSlow = r; }) : policy),
+    });
+    await pollFollowUps(data, d);
+    recordReviewDecisions(data, "o/r#7", { dispatch: "#12", hold: "", close: "" }, NOW);
+    data.source().db.run("UPDATE followups SET reason = NULL WHERE issue_ref = 'o/r#12'");
+    policy = "slow";
+    mock.timers.enable({ apis: ["setTimeout"] });
+    try {
+      const pass = pollFollowUps(data, d);
+      for (let i = 0; i < 50 && releaseSlow === undefined; i++) await new Promise((r) => setImmediate(r));
+      mock.timers.tick(60_000);
+      await pass;
+    } finally {
+      mock.timers.reset();
+    }
+    // A later pass dispatched the row; the timed-out probe's continuation then resolves "off".
+    data.source().db.run("UPDATE followups SET status = 'dispatched' WHERE issue_ref = 'o/r#12'");
+    releaseSlow?.("off");
+    for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r));
+    assertEquals(followUpsForPr(data, "o/r#7")[0]?.status, "dispatched");
   });
 });
 
