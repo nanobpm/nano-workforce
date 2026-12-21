@@ -229,3 +229,21 @@ test("a descriptive protected-branch mention needs refusal context", () => {
   }
   assert.equal(classifyRebaseFailure({ ...base, summary: "push rejected by branch protection on main" }), "policy-refusal");
 });
+
+test("GitHub's own protected-ref refusal wordings win over accompanying network noise (issue #1826)", () => {
+  for (const summary of [
+    "remote: error: Cannot update this protected ref.\ngit fetch retry failed: HTTP 503",
+    "remote: error: Cannot force-push to this protected branch\nconnection reset by peer",
+    "remote: error: Changes must be made through a pull request.\ngit push failed: HTTP 502",
+    "remote: error: Required status check \"ci\" is expected.\ngit push failed: connection refused",
+    "remote: error: At least 1 approving review is required by reviewers with write access.\nnetwork is unreachable",
+    "protected branch main; git push failed: HTTP 503 after the remote refused the update",
+  ]) {
+    assert.equal(classifyRebaseFailure({ ...base, summary }), "policy-refusal", summary);
+  }
+  // Descriptive mentions with only network failures stay transient.
+  assert.equal(
+    classifyRebaseFailure({ ...base, summary: "Rebased onto protected branch main; push failed: connection refused" }),
+    "transient",
+  );
+});
