@@ -176,3 +176,13 @@ test("#1246 mergePr (REST): a non-2xx body read that fails past the deadline is 
     else process.env["NANO_PR_GITHUB_TRANSPORT"] = prevMode;
   }
 });
+
+test("#1230 mergePr: a PR dequeued during MERGED confirmation (still OPEN) stays queued — never merged, never failed", async () => {
+  const res = await withGhStub('{"state":"OPEN","mergedAt":null,"mergeQueueEntry":null}', () => mergePr("o/r", 1230, "", OPTS));
+  assert.equal(res?.outcome, "queued", "a dequeued PR parks on the bounded landed race, whose probe re-arms it");
+});
+
+test("#1230 mergePr: an unreadable confirmation read (slow/unavailable GitHub) stays queued, not failed", async () => {
+  const res = await withGhStub("", () => mergePr("o/r", 1230, "", OPTS), "exit 1");
+  assert.equal(res?.outcome, "queued");
+});
