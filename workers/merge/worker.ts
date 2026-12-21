@@ -1076,9 +1076,8 @@ export function makeHandler(deps: {
         // Review #1793: a `merged` report is evidence only when a FRESH, cancellable GitHub read
         // confirms the PR merged — the ONE verification every queue-state reconcile goes through, so
         // a stale merged report (1 s timestamp skew) or a cached OPEN snapshot can never decide it.
-        const verifyMergedReport = async (state: MergifyQueueState, since: string | undefined): Promise<MergifyQueueState> => {
+        const verifyMergedReport = async (state: MergifyQueueState): Promise<MergifyQueueState> => {
           if (state.kind !== "merged") return state;
-          if (since === undefined) return { kind: "unknown" };
           const live = classifyPrLiveness(
             await boundedRead(
               (signal) =>
@@ -1092,18 +1091,18 @@ export function makeHandler(deps: {
         };
         const queueStateNow: MergifyQueueState =
           priorEnqueue !== undefined && priorComments !== null && !alreadyQueued && !priorAckPending
-            ? await verifyMergedReport(mergifyQueueState(priorComments, String(priorEnqueue?.at ?? "")), String(priorEnqueue?.at ?? ""))
+            ? await verifyMergedReport(mergifyQueueState(priorComments, String(priorEnqueue?.at ?? "")))
             : unscoped !== null && unscoped.kind === "queued"
             ? unscoped
             : { kind: "unknown" };
         // Issue #1241: Mergify's current queue state for an escalation, scoped to `since` (bounded read;
         // an unreadable lookup is `unknown`, never "not queued").
-        // `since` undefined = no enqueue of ours to scope to: read the newest report unscoped, but a
-        // `merged` report on an open PR is then a stale leftover, never evidence (review #1793).
+        // `since` undefined = no enqueue of ours to scope to: read the newest report unscoped; a
+        // `merged` report counts only when the fresh GitHub read confirms the merge (review #1793).
         const currentQueueState = async (since: string | undefined): Promise<MergifyQueueState> => {
           const cs = await boundedRead((signal) => readComments(repo, prNumber, signal), lockIoMs).catch(() => null);
           if (cs === null) return { kind: "unknown" };
-          return verifyMergedReport(mergifyQueueState(cs, since), since);
+          return verifyMergedReport(mergifyQueueState(cs, since));
         };
         if (priorComments === null) {
           // The comment lookup is unreadable: never post blind — a prior same-head command may be

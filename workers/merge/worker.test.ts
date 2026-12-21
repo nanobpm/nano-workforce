@@ -3184,6 +3184,38 @@ for (const [name, body, want] of [
   });
 }
 
+// Review #1793 (closer look): a failed FIRST post (no prior enqueue row) whose comments carry a merged
+// report must still check the live PR — merged → queued; OPEN → blocked as unknown.
+for (const [live, want] of [
+  ["merged", "queued"],
+  ["open", "blocked"],
+] as const) {
+  test(`pr.merge #1793: failed first post with a merged report and a ${live} PR is ${want}`, async () => {
+    const merged = [mergifyReply('<!-- {"state": "merged"} -->\n### Merged', new Date(Date.now() - 60_000).toISOString())];
+    const routes = (url: string, init: RequestInit | undefined) => {
+      if (/\/issues\/\d+\/comments$/.test(url) && (init?.method ?? "GET").toUpperCase() === "POST") {
+        return new Response(JSON.stringify({ message: "Unable to create comment because issue is locked." }), { status: 422, statusText: "Unprocessable Entity" });
+      }
+      return mergifyRoutes(url);
+    };
+    await withGithub(routes, async () => {
+      const { app } = fakeApp();
+      let reads = 0;
+      const h = makeHandler({
+        readReview: async () => ({ body: "lgtm", commitId: "abcdef1234567" }),
+        readHeadSha: async () => "abcdef1234567",
+        readComments: async () => (reads++ === 0 ? [] : merged),
+        readPrState: async () => ({ merged: live === "merged", state: live }) as any,
+        enqueueConfirm: { timeoutMs: 30, pollMs: 5 },
+        enqueueRetry: { sleep: async () => {} },
+      });
+      const out = (await h(job7(), app)) as Record<string, unknown>;
+      assertEquals(out.mergeStatus, want, JSON.stringify(out));
+      if (want === "blocked") assertEquals(String(out.question).includes("queue state is unknown"), true, String(out.question));
+    });
+  });
+}
+
 // Review #1793 (closer look): the crash-redelivery ack wait times out → re-read the queue state too.
 for (const [name, replies, want, reply] of [
   ["a PR Mergify queued during the wait reports queued", true, "queued", '<!-- {"state": "queued"} -->\n### Waiting for checks'],
