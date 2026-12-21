@@ -798,3 +798,25 @@ test("#1781 review: a failed question publication stays retryable", async () => 
   assert(await store.refresh?.("fp", "B"));
   assertEquals(rows.filter((r) => r.feature_key === "9").map((r) => r.question), ["A", "B"]);
 });
+
+test("#1781 review: the version chain can never lag the published question (A → B → A)", async () => {
+  // Publishing and versioning are one insert: there is no failure window in which the inbox shows B
+  // while the chain still says A (which would suppress a later return to A).
+  const { rows, table } = versionedTable();
+  const store = splitParentStore(table);
+  await store.record("9", "A", "fp");
+  const insert = table.insert;
+  let failVersion = true;
+  table.insert = async (r: Record<string, unknown>) => {
+    if (failVersion && r.feature_key === "9" && r.question === "B") {
+      failVersion = false;
+      throw new Error("insert failed");
+    }
+    return insert(r);
+  };
+  await store.refresh?.("fp", "B").catch(() => undefined);
+  assertEquals(await store.refresh?.("fp", "A"), false);
+  assert(await store.refresh?.("fp", "B"));
+  assert(await store.refresh?.("fp", "A"));
+  assertEquals(rows.filter((r) => r.feature_key === "9").map((r) => r.question), ["A", "B", "A"]);
+});

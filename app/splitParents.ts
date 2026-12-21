@@ -16,7 +16,6 @@
 // Only runs whose PR's follow-up harvest has COMPLETED are considered, so "zero follow-ups" is a fact,
 // never a harvest still in flight.
 
-import { createHash } from "node:crypto";
 import type { EngineClient } from "@nanobpm/urban";
 import { parseIssue } from "./issueParse.ts";
 import { orphanWindowKeys } from "./orphanPrSweep.ts";
@@ -287,15 +286,10 @@ export async function pollSplitParents(deps: SplitParentDeps): Promise<{ closed:
 /** The `feature_escalations.feature_key` under which raised fingerprints are recorded (as `job_key`). */
 export const SPLIT_PARENT_LEDGER_KEY = "split-parent-settle";
 
-/** Ledger keys linking a raised window key to its instance, and marking questions already shown on it. */
+/** Ledger key linking a raised window key to its instance. */
 export const SPLIT_PARENT_LINK_KEY = "split-parent-instance";
-export const SPLIT_PARENT_QUESTION_KEY = "split-parent-question";
 
-function questionHash(question: string): string {
-  return createHash("sha256").update(question).digest("hex").slice(0, 16);
-}
-
-/** Version rows (`<instance>#<n>`, hash in `question`) form a UNIQUE-keyed chain of the questions
+/** The instance's own question rows, keyed `<instance>#<n>`, form a UNIQUE-keyed chain of the questions
  *  published on an instance; the highest version is the CURRENT question. Bounded scan. */
 const QUESTION_VERSION_CAP = 1000;
 function versionKey(instanceKey: string, n: number): string {
@@ -312,12 +306,12 @@ export function splitParentStore(table: { findOne(where: Record<string, unknown>
       await table.insert({ feature_key: SPLIT_PARENT_LEDGER_KEY, question: "", created_at: new Date().toISOString(), job_key: fp });
     },
     record: async (instanceKey, question, fp) => {
-      await table.insert({ feature_key: instanceKey, question, created_at: new Date().toISOString(), job_key: null });
+      // The published row IS version 1 of the instance's question chain (one atomic insert).
+      await table.insert({ feature_key: instanceKey, question, created_at: new Date().toISOString(), job_key: fp === undefined ? null : versionKey(instanceKey, 1) });
       if (fp === undefined) return;
-      // Link the window key to its instance, and mark this question as shown, so a later pass can
-      // coalesce a changed question into the live task (#1781).
+      // Link the window key to its instance so a later pass can coalesce a changed question into the
+      // live task (#1781).
       await table.insert({ feature_key: SPLIT_PARENT_LINK_KEY, question: instanceKey, created_at: new Date().toISOString(), job_key: fp });
-      await table.insert({ feature_key: SPLIT_PARENT_QUESTION_KEY, question: questionHash(question), created_at: new Date().toISOString(), job_key: versionKey(instanceKey, 1) });
     },
     refresh: async (fp, question) => {
       const link = await table.findOne({ feature_key: SPLIT_PARENT_LINK_KEY, job_key: fp });
@@ -328,17 +322,16 @@ export function splitParentStore(table: { findOne(where: Record<string, unknown>
       let n = 0;
       let latest: unknown = null;
       while (n < QUESTION_VERSION_CAP) {
-        const row = await table.findOne({ feature_key: SPLIT_PARENT_QUESTION_KEY, job_key: versionKey(instanceKey, n + 1) });
+        const row = await table.findOne({ feature_key: instanceKey, job_key: versionKey(instanceKey, n + 1) });
         if (!row) break;
         latest = row && typeof row === "object" ? Reflect.get(row, "question") : null;
         n++;
       }
-      if (n >= QUESTION_VERSION_CAP || latest === questionHash(question)) return false;
-      // Publish the question FIRST, then commit its version: a failed publication commits nothing and
-      // the next pass retries. A crash between the two only re-appends the same text (newest row wins);
-      // the UNIQUE version key dedupes a concurrent pass.
-      await table.insert({ feature_key: instanceKey, question, created_at: new Date().toISOString(), job_key: null });
-      await table.insert({ feature_key: SPLIT_PARENT_QUESTION_KEY, question: questionHash(question), created_at: new Date().toISOString(), job_key: versionKey(instanceKey, n + 1) });
+      if (n >= QUESTION_VERSION_CAP || latest === question) return false;
+      // The published question row IS its version (one atomic insert): the chain can never disagree
+      // with what the inbox shows. A failed insert commits nothing and the next pass retries; the
+      // UNIQUE version key dedupes a concurrent pass.
+      await table.insert({ feature_key: instanceKey, question, created_at: new Date().toISOString(), job_key: versionKey(instanceKey, n + 1) });
       return true;
     },
   };
