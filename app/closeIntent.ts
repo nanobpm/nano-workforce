@@ -140,6 +140,9 @@ export async function requestClose(
   // intent is committed before this returns, so a close is never in flight without its recovery evidence.
   bumpEpoch();
   return await serialSection(async () => {
+    // Bumped AGAIN at the write (PR #1791 review): a transition queued before a reader sampled the epoch
+    // must still fence that reader when it executes during the reader's await.
+    bumpEpoch();
     const res = await data
       .open()
       .exec(
@@ -178,6 +181,7 @@ export async function confirmClosed(data: Db, prKey: string, head: string, evide
   // reopen, so it must never ride (and roll back with) another handler's open transaction.
   bumpEpoch();
   return await serialSection(async () => {
+    bumpEpoch();
     const ts = now();
     const up = await data
       .open()
@@ -203,11 +207,12 @@ export async function settleCloseIntent(data: Db, prKey: string, head: string, s
   if (states.length === 0) return false;
   const gen = generationClause(requestId);
   bumpEpoch();
-  const res = await serialSection(() =>
-    data
+  const res = await serialSection(() => {
+    bumpEpoch();
+    return data
       .open()
-      .exec(`DELETE FROM "${CLOSE_INTENT_TABLE}" WHERE "pr_key" = ? AND "head" = ?${gen.sql} AND "state" IN (${states.map(() => "?").join(", ")})`, [prKey, head, ...gen.params, ...states]),
-  );
+      .exec(`DELETE FROM "${CLOSE_INTENT_TABLE}" WHERE "pr_key" = ? AND "head" = ?${gen.sql} AND "state" IN (${states.map(() => "?").join(", ")})`, [prKey, head, ...gen.params, ...states]);
+  });
   return (res?.changed ?? 0) > 0;
 }
 

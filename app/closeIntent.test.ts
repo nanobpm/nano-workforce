@@ -360,6 +360,53 @@ test("closedPrIsGone: a close starting after the final intent read samples empty
   assertEquals(await racing, true);
 });
 
+// PR #1791 review: a transition QUEUED before the epoch sample (its enqueue-time bump is invisible to the
+// gate) that executes while the final intent read is in flight must still fence — every writer bumps the
+// epoch again at the write. One variant per queued writer.
+for (const [name, prep, write] of [
+  ["requestClose", async () => {}, (d: ReturnType<typeof closeIntentDb>["data"]) => requestClose(d, KEY, "h1")],
+  ["confirmClosed", async () => {}, (d: ReturnType<typeof closeIntentDb>["data"]) => confirmClosed(d, KEY, "h1", { closedSinceMs: 1 })],
+  [
+    "settleCloseIntent",
+    async (d: ReturnType<typeof closeIntentDb>["data"]) => {
+      await requestClose(d, KEY, "h1");
+    },
+    (d: ReturnType<typeof closeIntentDb>["data"]) => settleCloseIntent(d, KEY, "h1", ["close-requested"]),
+  ],
+] as const) {
+  test(`closedPrIsGone: a ${name} queued before the epoch sample and run during the final read is not gone`, async () => {
+    const { data } = closeIntentDb([{ pr_key: KEY }]);
+    await prep(data);
+    let release: () => void = () => {};
+    const held = serialSection(() => new Promise<void>((r) => (release = r)));
+    const queued = write(data);
+    let reads = 0;
+    const racy = {
+      ...data,
+      table: <T extends Record<string, unknown>>(n: string, pk: string) => {
+        const t = data.table<T>(n, pk);
+        return {
+          ...t,
+          get: async (k: string) => {
+            reads += 1;
+            // The first read must see no intent (settle variant: hide the pre-existing row).
+            const r = reads === 1 ? undefined : await t.get(k);
+            if (reads === 2) {
+              release();
+              await held;
+              await queued;
+              return undefined;
+            }
+            return r;
+          },
+        };
+      },
+    };
+    // biome-ignore lint/plugin: racy table double
+    assertEquals(await closedPrIsGone(racy as unknown as typeof data, KEY, async () => true), false);
+  });
+}
+
 async function assertRejects(fn: () => Promise<unknown>): Promise<void> {
   let threw = false;
   await fn().catch(() => {
