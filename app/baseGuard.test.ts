@@ -272,3 +272,18 @@ test("#1777: a PARTIAL parent rewrite (M-A-B -> M-A-B', child M-A-B-C; cutoff A 
   const prs = [{ number: 5, base: "main", merged: true, open: false }];
   assertEquals(await bindLandingEvidence({ prs, cutoff: A, defaultBranch: "main" }, async () => [A, B2]), "unproven");
 });
+
+test("#1777: a tip match on an OLDER PR of a reused branch (newer revision rewritten back onto it) is unproven", async () => {
+  const prs = [
+    { number: 6, base: "main", merged: true, open: false }, // older revision whose tip is the cutoff
+    { number: 9, base: "main", merged: true, open: false }, // newer revision, later rewritten
+  ];
+  const commits: Record<number, string[]> = { 6: [CUT], 9: ["9".repeat(40)] };
+  assertEquals(await bindLandingEvidence({ prs, cutoff: CUT, defaultBranch: "main" }, async (n) => commits[n] ?? null), "unproven");
+});
+
+test("#1777: a parent that DROPPED its tail (M-A-B -> M-A, child M-A-B-C) is unproven when its commit evidence is withheld", async () => {
+  // fetchPrCommitShas returns null for a force-pushed PR, so the tail-drop tip match never proves landing.
+  const prs = [{ number: 5, base: "main", merged: true, open: false }];
+  assertEquals(await bindLandingEvidence({ prs, cutoff: "a".repeat(40), defaultBranch: "main" }, async () => null), "unproven");
+});

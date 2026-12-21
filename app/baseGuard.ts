@@ -87,8 +87,11 @@ export async function bindLandingEvidence(
   commitsOf: (prNumber: number) => Promise<readonly string[] | null>,
 ): Promise<BoundLanding> {
   let elsewhere = false;
+  // Only the branch's NEWEST PR can carry the child's parent revision: a tip match on an older PR
+  // of a reused branch name may be a newer revision rewritten back onto it (issue #1777).
+  const newest = args.prs.reduce((m, p) => Math.max(m, p.number || 0), 0);
   for (const pr of args.prs) {
-    if (!pr.merged || !pr.number) continue;
+    if (!pr.merged || !pr.number || pr.number !== newest) continue;
     const shas = await commitsOf(pr.number).catch(() => null);
     if (shas === null) return "unproven"; // unreadable evidence can hide the binding revision
     // The cutoff must be the merged revision's TIP, not merely one of its commits: a partial rewrite

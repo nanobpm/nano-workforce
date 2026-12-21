@@ -3088,7 +3088,8 @@ export async function baseBranchLanded(
 }
 
 /** The commit SHAs of a PR (its own commits, as of its merge for a merged PR), or `null` when no
- * transport is usable or the list may be truncated (GitHub lists at most 250) — the caller must
+ * transport is usable, the list may be truncated (GitHub lists at most 250), or the PR's head was
+ * force-pushed (its final list can hide dropped commits; see {@link prHeadRewritten}) — the caller must
  * then fail closed. Issue #1777: binds dead-end landing evidence to the landed revision. */
 export async function fetchPrCommitShas(repo: string, number: number, token: string): Promise<string[] | null> {
   const path = `repos/${repo}/pulls/${number}/commits?per_page=100`;
@@ -3123,7 +3124,49 @@ export async function fetchPrCommitShas(repo: string, number: number, token: str
     }
   }
   // GitHub caps this listing at 250 commits: a full list may be truncated, so it cannot prove absence.
-  return shas.length >= 250 ? null : shas;
+  if (shas.length >= 250) return null;
+  // A PR whose head was force-pushed may have DROPPED commits a child forked on (M-A-B → M-A while
+  // the child stays M-A-B-C): its final commit list no longer proves the child's parent boundary,
+  // so it is no evidence at all (issue #1777). Unreadable history fails closed the same way.
+  const rewritten = await prHeadRewritten(repo, number, token);
+  return rewritten === false ? shas : null;
+}
+
+/** Whether a PR's head branch was ever force-pushed while the PR existed (a `head_ref_force_pushed`
+ * issue event), or `null` when the event history is unreadable/malformed. Issue #1777. */
+export async function prHeadRewritten(repo: string, number: number, token: string): Promise<boolean | null> {
+  const path = `repos/${repo}/issues/${number}/events?per_page=100`;
+  let pages: unknown;
+  if (await useGh()) {
+    pages = JSON.parse(await runGh(["api", "--paginate", "--slurp", path, "-H", "Accept: application/vnd.github+json"], { site: "github.pr-events" }));
+  } else if (token) {
+    const all: unknown[] = [];
+    for (let page = 1; ; page++) {
+      if (page > 10) return null; // unbounded history: cannot prove absence
+      const r = await githubFetch(`https://api.github.com/${path}&page=${page}`, {
+        site: "github.pr-events",
+        headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
+      });
+      if (!r.ok) throw await githubHttpErrorFrom(r);
+      const j: unknown = await r.json();
+      if (!Array.isArray(j)) return null;
+      all.push(j);
+      if (j.length < 100) break;
+    }
+    pages = all;
+  } else {
+    return null;
+  }
+  if (!Array.isArray(pages)) return null;
+  for (const page of pages) {
+    if (!Array.isArray(page)) return null;
+    for (const e of page) {
+      const ev: unknown = e && typeof e === "object" && "event" in e ? e.event : undefined;
+      if (typeof ev !== "string") return null;
+      if (ev === "head_ref_force_pushed") return true;
+    }
+  }
+  return false;
 }
 
 /** A settled landability verdict, or `waiting` when GitHub hasn't determined it yet (or is

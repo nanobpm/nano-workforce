@@ -3,7 +3,7 @@
 // the merge-exclusion graph. Force the token transport and stub `globalThis.fetch`.
 import { test } from "node:test";
 import { assert, assertEquals, assertRejects, assertStringIncludes } from "#test-assert";
-import { BaseBranchMustExistError, cancelPendingAutoMerge, nativeMergeArmed, fetchDraftHold, fetchIsDraft, fetchIsDraftOrThrow, outstandingRequiredChecks, checkConclusions, fetchDefaultBranch, HARD_FAILURE_CONCLUSIONS, resetDefaultBranchCache, checkGateConclusions, hasCopilotWorkStarted, classifyBlockedCause, copilotWorkStartedSince, classifyMergeability, classifyPrLiveness, coalesceTitle, compareCommits, createPullRequest, ensureBaseBranch, ensurePromotionPr, failingCheckNames, fetchBranchHead, fetchIssueLabels, fetchIssueTitle, fetchPrFiles, fetchPrHead, fetchPrReviews, readGithubJson, isNotAPullRequestError, listOpenIssues, logExcerpt, annotationExcerpt, fetchMergeGroupFailures, fetchTrialMergeAlone, isMergeGroupFailureConclusion, restMergeView, listPrsForHead, markPullRequestReady, resolveReviewThread, THREAD_PROBE_FAILED, updateBranchRef, type GhReview, type Mergeability, type PrState } from "./github.ts";
+import { BaseBranchMustExistError, fetchPrCommitShas, cancelPendingAutoMerge, nativeMergeArmed, fetchDraftHold, fetchIsDraft, fetchIsDraftOrThrow, outstandingRequiredChecks, checkConclusions, fetchDefaultBranch, HARD_FAILURE_CONCLUSIONS, resetDefaultBranchCache, checkGateConclusions, hasCopilotWorkStarted, classifyBlockedCause, copilotWorkStartedSince, classifyMergeability, classifyPrLiveness, coalesceTitle, compareCommits, createPullRequest, ensureBaseBranch, ensurePromotionPr, failingCheckNames, fetchBranchHead, fetchIssueLabels, fetchIssueTitle, fetchPrFiles, fetchPrHead, fetchPrReviews, readGithubJson, isNotAPullRequestError, listOpenIssues, logExcerpt, annotationExcerpt, fetchMergeGroupFailures, fetchTrialMergeAlone, isMergeGroupFailureConclusion, restMergeView, listPrsForHead, markPullRequestReady, resolveReviewThread, THREAD_PROBE_FAILED, updateBranchRef, type GhReview, type Mergeability, type PrState } from "./github.ts";
 import { classifyGithubError } from "./githubTransient.ts";
 import { DEFAULT_MERGE_PROTOCOL, type MergeProtocol, type RequiredCheck } from "./mergeProtocol.ts";
 
@@ -2569,4 +2569,48 @@ test("logExcerpt drops a TAP Subtest heading whose result is ok, keeps a failing
   assertStringIncludes(out, "not ok 2 - app/x.test.ts");
   // A heading with no result row (truncated log) is not proven passing — kept.
   assertStringIncludes(logExcerpt("# Subtest: app/failover.test.ts", 25, 0), "failover");
+});
+
+// Issue #1777: the commit-list transport that binds dead-end landing evidence.
+function commitsFetch(commitPages: unknown[], events: unknown[] | unknown = [], status = 200) {
+  return (url: string | URL | Request): Promise<Response> => {
+    const u = new URL(String(url));
+    if (status !== 200) return Promise.resolve(new Response("{}", { status }));
+    const page = Number(u.searchParams.get("page") ?? "1");
+    if (u.pathname.endsWith("/events")) return Promise.resolve(new Response(JSON.stringify(page === 1 ? events : []), { status: 200 }));
+    return Promise.resolve(new Response(JSON.stringify(commitPages[page - 1] ?? []), { status: 200 }));
+  };
+}
+const shaN = (i: number) => i.toString(16).padStart(40, "0");
+const commitPage = (from: number, n: number) => Array.from({ length: n }, (_, i) => ({ sha: shaN(from + i) }));
+
+test("#1777 fetchPrCommitShas: concatenates multiple pages in order", async () => {
+  const got = await withTokenFetch(commitsFetch([commitPage(0, 100), commitPage(100, 3)]) as typeof fetch, () => fetchPrCommitShas("o/r", 1, "t"));
+  assertEquals(got?.length, 103);
+  assertEquals(got?.[102], shaN(102));
+});
+
+test("#1777 fetchPrCommitShas: 249 commits are accepted, 250 (possibly truncated) fail closed", async () => {
+  const at249 = await withTokenFetch(commitsFetch([commitPage(0, 100), commitPage(100, 100), commitPage(200, 49)]) as typeof fetch, () => fetchPrCommitShas("o/r", 1, "t"));
+  assertEquals(at249?.length, 249);
+  const at250 = await withTokenFetch(commitsFetch([commitPage(0, 100), commitPage(100, 100), commitPage(200, 50)]) as typeof fetch, () => fetchPrCommitShas("o/r", 1, "t"));
+  assertEquals(at250, null);
+});
+
+test("#1777 fetchPrCommitShas: malformed SHAs and non-array pages fail closed", async () => {
+  assertEquals(await withTokenFetch(commitsFetch([[{ sha: "nothex" }]]) as typeof fetch, () => fetchPrCommitShas("o/r", 1, "t")), null);
+  assertEquals(await withTokenFetch(commitsFetch([[{}]]) as typeof fetch, () => fetchPrCommitShas("o/r", 1, "t")), null);
+  assertEquals(await withTokenFetch(commitsFetch([{ message: "x" }]) as typeof fetch, () => fetchPrCommitShas("o/r", 1, "t")), null);
+});
+
+test("#1777 fetchPrCommitShas: an unreadable response throws (the caller fails closed)", async () => {
+  await assertRejects(() => withTokenFetch(commitsFetch([], [], 500) as typeof fetch, () => fetchPrCommitShas("o/r", 1, "t")));
+});
+
+test("#1777 fetchPrCommitShas: a force-pushed PR (or malformed event history) yields no evidence", async () => {
+  const pages = [commitPage(0, 2)];
+  assertEquals(await withTokenFetch(commitsFetch(pages, [{ event: "head_ref_force_pushed" }]) as typeof fetch, () => fetchPrCommitShas("o/r", 1, "t")), null);
+  assertEquals(await withTokenFetch(commitsFetch(pages, [{ nope: 1 }]) as typeof fetch, () => fetchPrCommitShas("o/r", 1, "t")), null);
+  assertEquals(await withTokenFetch(commitsFetch(pages, { message: "x" }) as typeof fetch, () => fetchPrCommitShas("o/r", 1, "t")), null);
+  assertEquals((await withTokenFetch(commitsFetch(pages, [{ event: "merged" }]) as typeof fetch, () => fetchPrCommitShas("o/r", 1, "t")))?.length, 2);
 });
