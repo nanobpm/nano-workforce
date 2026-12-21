@@ -18,6 +18,13 @@ type In = WorkerInputs["pr.record-pr-abandoned"];
 
 /** The `outcome` an abandoned-at-the-lock PR run carries. */
 export const PR_LOCK_ABANDONED_OUTCOME = "repo lock never drained (abandoned)";
+/** The `outcome` of a PR run cancelled at the PR-claim lock warning (issue #1667). */
+export const PR_CLAIM_CANCELLED_OUTCOME = "PR claimed by another login (cancelled)";
+
+/** Pure: the outcome for the edge that recorded the abandon (`abandonReason`, a literal ioMapping). */
+export function abandonOutcome(reason: unknown): string {
+  return reason === "claim" ? PR_CLAIM_CANCELLED_OUTCOME : PR_LOCK_ABANDONED_OUTCOME;
+}
 
 /** The SQL fence: this incarnation's row exists and is not terminal. Params: prKey, processKey. */
 const TERMINALS_SQL = PR_TERMINAL_STATUSES.map((s) => `'${s}'`).join(", ");
@@ -32,6 +39,7 @@ const handler: AppJobHandler<In> = async (job, app) => {
     throw new Error("record-pr-abandoned: job has no processInstanceKey — cannot guard the incarnation");
   }
   const processKey = String(job.processInstanceKey);
+  const outcome = abandonOutcome(job.variables.abandonReason);
   const at = new Date().toISOString();
   // One serialTx: the guarded read and every write commit atomically, and never join (and get rolled
   // back with) another handler's suspended transaction on the shared connection (app/serialTx.ts).
@@ -50,10 +58,10 @@ const handler: AppJobHandler<In> = async (job, app) => {
   ]);
   // The PR stays OPEN on GitHub on purpose: record an intentional release so the orphan-PR sweep does
   // not re-escalate it. A later `nwf converge` clears it through clearPrRelease.
-  await sqlPrReleaseStore(q).release(prKey, `lock-abandon:${processKey}`, "operator", PR_LOCK_ABANDONED_OUTCOME, at);
+  await sqlPrReleaseStore(q).release(prKey, `${job.variables.abandonReason === "claim" ? "claim-cancel" : "lock-abandon"}:${processKey}`, "operator", outcome, at);
   const res = await q.exec(
     `UPDATE pull_requests SET status = ?, outcome = ?, updated_at = ? WHERE pr_key = ? AND CAST(process_key AS TEXT) = ? AND status NOT IN (${TERMINALS_SQL})`,
-    [ABANDONED_STATUS, PR_LOCK_ABANDONED_OUTCOME, at, prKey, processKey],
+    [ABANDONED_STATUS, outcome, at, prKey, processKey],
   );
   return res?.changed ?? 0;
   });

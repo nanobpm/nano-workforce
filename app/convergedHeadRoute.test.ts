@@ -27,6 +27,7 @@ const RESPONSES: Record<string, Output> = {
   "senior:adversarial-review": { adversarialFindings: "", adversarialSummary: "no findings" },
   "lock.acquire": { lockGranted: true },
   "lock.release": {},
+  "pr.issue-claim": { claimOutcome: "ours", claimHolders: "", issueClaimedByUs: false, claimTakeover: false },
   "pr.capture-head": { roundEntryHead: "sha-entry" },
   "pr.liveness-check": { prGone: "" },
   "pr.persist-round": {},

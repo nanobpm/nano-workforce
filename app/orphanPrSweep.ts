@@ -10,7 +10,8 @@
 // ones worth keeping through the normal convergence door.
 
 import type { EngineClient } from "@nanobpm/urban";
-import { listOpenPrs, type OpenPrSummary } from "./github.ts";
+import { listOpenPrs, type OpenPrSummary, sameGithubLogin } from "./github.ts";
+import { githubClaimIo } from "./issueClaim.ts";
 import { parsePr } from "./prParse.ts";
 import { isoDurationToMs } from "./reviewWait.ts";
 import { identityOf } from "./unmanagedPrs.ts";
@@ -62,6 +63,9 @@ export function classifyOrphans(
   rows: readonly TrackedRow[],
   linkedPrKeys: ReadonlySet<string> = new Set(),
   releasedPrKeys: ReadonlySet<string> = new Set(),
+  /** The login nwf runs as (issue #1667). A PR assigned only to OTHER logins is someone else's claim, not
+   *  an orphan; `null` (unresolved viewer) applies no assignee filter. */
+  self: string | null = null,
 ): OrphanPr[] {
   // PR identity is case-insensitive (GitHub owner/repo names are): match releases/cancels on identityOf.
   const cancelled = new Set(rows.filter((r) => r.operator_cancelled === true).map((r) => identityOf(r.pr_key)));
@@ -73,6 +77,8 @@ export function classifyOrphans(
     if (!hasNwfMarker(pr) && !linkedPrKeys.has(prKey)) continue;
     // Issue #1379: a deliberate removal (operator cancel, or a `leave:` answer) is released, not orphaned.
     if (released.has(identityOf(prKey)) || cancelled.has(identityOf(prKey))) continue;
+    // Issue #1667: assignment is the cross-instance claim — a PR held only by other logins is theirs.
+    if (heldByOthers(pr.assignees ?? [], self)) continue;
     const status = byKey.get(prKey);
     if (status !== undefined && NOT_ORPHAN_TERMINALS.has(status)) continue;
     if (status !== undefined && !ORPHAN_TERMINALS.has(status)) continue;
@@ -84,6 +90,12 @@ export function classifyOrphans(
     });
   }
   return out;
+}
+
+/** Pure: whether `assignees` is non-empty and excludes `self` (issue #1667). Unknown `self` → false. */
+export function heldByOthers(assignees: readonly string[], self: string | null): boolean {
+  if (!self || assignees.length === 0) return false;
+  return !assignees.some((a) => sameGithubLogin(a, self));
 }
 
 /** Pure: the single escalation question listing every orphan (full URLs — operators click them). */
@@ -267,6 +279,8 @@ export interface OrphanSweepDeps {
   /** PR keys the issue-link writer recorded (`feature_runs.pr_link_*`): nwf-linked PRs whose marker
    * lives on the issue thread rather than the PR body. */
   readLinkedPrKeys?: () => Promise<string[]>;
+  /** The login nwf runs as (issue #1667); defaults to the claim IO's cached viewer resolver. */
+  viewerLogin?: () => Promise<string | null>;
   now?: () => number;
 }
 
@@ -303,13 +317,30 @@ export async function pollOrphanPrSweep(
       ),
     ),
   ].sort();
+  // Resolved lazily: only a repo with an assigned open PR needs to know who "us" is.
+  let self: string | null | undefined;
+  const viewer = async () => {
+    if (self === undefined) self = await (deps.viewerLogin ?? (() => githubClaimIo(token).viewerLogin()))();
+    return self;
+  };
   const orphans: OrphanPr[] = [];
   let incomplete = false;
   for (const repo of repos) {
     try {
       const open = await listOpen(repo, token);
-      if (open === null) incomplete = true;
-      else orphans.push(...classifyOrphans(repo, open, rows, linked, released));
+      if (open === null) {
+        incomplete = true;
+        continue;
+      }
+      const assigned = open.some((p) => (p.assignees ?? []).length > 0);
+      const me = assigned ? await viewer() : null;
+      // Fail closed (PR #1778 review): without the viewer login the "assigned only to others" skip
+      // cannot be applied, so a foreign-assigned PR would be escalated as an orphan. Retry next pass.
+      if (assigned && !me) {
+        incomplete = true;
+        continue;
+      }
+      orphans.push(...classifyOrphans(repo, open, rows, linked, released, me));
     } catch (err) {
       incomplete = true;
       console.error(`[poller] orphan-PR sweep ${repo}: ${err instanceof Error ? err.message : String(err)}`);

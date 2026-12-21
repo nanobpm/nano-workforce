@@ -44,7 +44,10 @@ export function memOpenWithDepsTx(
     throw new Error(`unexpected tx exec sql: ${sql}`);
   };
   return () => ({
-    exec: exec ?? (() => Promise.reject(new Error("unexpected exec"))),
+    // submitPr's pre-create repo-lock admission (PR #1778 review) is the one out-of-tx write it issues.
+    exec:
+      exec ??
+      ((sql: string) => (/^INSERT INTO "repo_locks"/.test(sql) ? Promise.resolve({ changed: 1 }) : Promise.reject(new Error(`unexpected exec: ${sql}`)))),
     tx: (fn) => fn({ exec: txExec }),
   });
 }

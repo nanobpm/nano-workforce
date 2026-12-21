@@ -29,6 +29,7 @@ const ALL_JOB_TYPES = [
   "lock.acquire",
   "lock.release",
   "pr.adversarial-triage",
+  "pr.issue-claim",
   "pr.capture-head",
   "pr.liveness-check",
   "pr.persist-round",
@@ -57,6 +58,7 @@ const DEFAULT_RESPONSES: Record<string, Responder> = {
     );
     return { adversarialFindings: t.blocking.map((f) => f.text).join("\n"), adversarialMinorCount: t.minor.length };
   },
+  "pr.issue-claim": { claimOutcome: "ours", claimHolders: "", issueClaimedByUs: false, claimTakeover: false },
   "pr.capture-head": { roundEntryHead: "sha-entry" },
   "pr.liveness-check": { prGone: "" },
   "pr.persist-round": {},
