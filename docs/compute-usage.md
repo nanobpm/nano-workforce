@@ -142,7 +142,7 @@ The fixture `test/fixtures/agent-history-memory-sample.json` holds real-shaped h
 every case, and `app/computeMemory.test.ts` runs it through storage, the API and the UI.
 
 - **Parsing** (`app/toolResources.ts` `parseMemorySample`) keeps only the counters. Sample streams,
-  PIDs, paths and arguments are dropped. Each measured command gets a `memory_state` (migration 275):
+  PIDs, paths and arguments are dropped. Each measured command gets a `memory_state` (migration 276):
   `sampled`, `partial`, `none` (no sample: a legacy worker, an unsupported platform or a command
   too short for one interval), `unknown_version` or `malformed`. An invalid sample never invalidates
   the command's CPU, wall or peak RSS. Rows written before #1825 read as `none`.

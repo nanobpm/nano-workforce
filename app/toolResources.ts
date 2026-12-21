@@ -72,6 +72,9 @@ export function parseMemorySample(raw: unknown): MemorySampleParse {
   }
   const [rssMiBMs = 0, coveredMs = 0, sampleCount = 0, intervalMs = 0] = v;
   if (intervalMs <= 0) return { state: "malformed" };
+  // Producer contract (issue #601): a sample without a usable interval is omitted, so a zero-coverage
+  // sample is not a measured zero — it must not count as sampled or raise memory coverage.
+  if (coveredMs <= 0 || sampleCount <= 0) return { state: "malformed" };
   const sample: MemorySample = { rssMiBMs, coveredMs, sampleCount, intervalMs, partial: raw.partial };
   return { state: raw.partial ? "partial" : "sampled", sample };
 }

@@ -56,12 +56,7 @@ export type TestStats = {
   p95RssBytes: number | null;
   /** Sampled memory-seconds (issue #1825; app/computeUsage.ts `memoryOf`): measured samples only,
    *  partial ones reported apart, never extrapolated. Null when nothing was sampled. */
-  gibSeconds: number | null;
-  partialGibSeconds: number | null;
-  memorySampled: number;
-  memoryPartial: number;
-  memoryCoverage: number | null;
-};
+} & ReturnType<typeof memoryOf>;
 
 export type ScopeStats = TestStats & {
   scope: TestScope;
@@ -182,11 +177,7 @@ export function testStats(rows: readonly ComputeRow[]): TestStats {
     medianWallSeconds: round(median(wall)),
     p95WallSeconds: round(percentile(wall, 95)),
     p95RssBytes: percentile(rss, 95),
-    gibSeconds: mem.gibSeconds,
-    partialGibSeconds: mem.partialGibSeconds,
-    memorySampled: mem.memorySampled,
-    memoryPartial: mem.memoryPartial,
-    memoryCoverage: mem.memoryCoverage,
+    ...mem,
   };
 }
 

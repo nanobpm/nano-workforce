@@ -113,6 +113,12 @@ test("test economics carries sampled GiB·s per repository", () => {
   assert(repo !== undefined, "o/r has test rows");
   assertEquals(repo.gibSeconds, 6);
   assertEquals(repo.memorySampled, 1);
+  // Every economics row carries the full memoryOf shape (covered duration + per-state breakdown).
+  for (const row of [...e.repos, ...repo.scopes, ...e.drilldown.byRunner]) {
+    assert("memoryCoveredSeconds" in row && "byMemoryState" in row, "economics row omits memory fields");
+  }
+  assert(repo.memoryCoveredSeconds !== null && repo.memoryCoveredSeconds > 0);
+  assertEquals(Object.values(repo.byMemoryState).reduce((a, b) => a + b, 0), repo.commands);
 });
 
 test("the Velocity render shows GiB·s, partial apart, and unsampled as excluded (not zero)", () => {
