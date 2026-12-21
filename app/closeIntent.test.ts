@@ -242,6 +242,21 @@ test("closeIntent: a same-head retry's intent is isolated from the earlier attem
   assertEquals(intent(KEY), undefined);
 });
 
+// PR #1791 review: A expires, a newer nudge B completes (its row deleted), then A's delayed confirmation
+// arrives. It must not resurrect A's intent; a late confirmation of the LATEST attempt is still recorded.
+test("closeIntent: a superseded attempt's late confirmation never recreates its intent", async () => {
+  const { data, intent } = closeIntentDb([{ pr_key: KEY }]);
+  assertEquals(await requestClose(data, KEY, "h1", { requestId: "A" }), true);
+  assertEquals(await settleCloseIntent(data, KEY, "h1", ["close-requested"], "A"), true, "A expires");
+  assertEquals(await requestClose(data, KEY, "h2", { requestId: "B" }), true);
+  assertEquals(await confirmClosed(data, KEY, "h2", { closedSinceMs: 2 }, "B"), true);
+  assertEquals(await completeNudge(data, KEY, "h2", ["closed-observed"], "B"), true, "B completes");
+  assertEquals(await confirmClosed(data, KEY, "h1", { closedSinceMs: 1 }, "A"), false, "A's delayed confirm");
+  assertEquals(intent(KEY), undefined, "A's intent is not resurrected");
+  assertEquals(await confirmClosed(data, KEY, "h2", { closedSinceMs: 3 }, "B"), true, "the latest attempt's late confirm is kept");
+  assertEquals(intent(KEY)?.request_id, "B");
+});
+
 // PR #1791 review: the completed head is recorded BEFORE the intent is deleted, so a failed record keeps
 // the intent (the next pass settles it) and never deletes it with the head unrecorded.
 test("closeIntent: completeNudge records the head first; a failed record leaves the intent", async () => {

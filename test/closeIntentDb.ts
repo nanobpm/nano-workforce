@@ -5,6 +5,7 @@ import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import type { DataLayer } from "@nanobpm/urban";
 
 const MIGRATION = new URL("../db/migrations/272_pr_close_intents.sql", import.meta.url);
+const ATTEMPTS_MIGRATION = new URL("../db/migrations/273_pr_close_attempts.sql", import.meta.url);
 
 export type PrRowSeed = { pr_key: string; process_key?: string | null; status?: string; fresh_head_run_head?: string | null };
 
@@ -29,6 +30,7 @@ export function closeIntentDb(rows: PrRowSeed[] = [], seedLegacy?: (db: Database
   }
   seedLegacy?.(db);
   db.exec(readFileSync(MIGRATION, "utf8"));
+  db.exec(readFileSync(ATTEMPTS_MIGRATION, "utf8"));
   const source = {
     async query(sql: string, params?: unknown[]) {
       return db.prepare(sql).all(...bind(params));

@@ -22,6 +22,8 @@ import { serialSection } from "./serialTx.ts";
 import { now } from "./serviceConfig.ts";
 
 export const CLOSE_INTENT_TABLE = "pr_close_intents";
+/** The durable close-attempt history (PR #1791 review): one row per request generation, in order. */
+export const CLOSE_ATTEMPT_TABLE = "pr_close_attempts";
 
 export type CloseIntentState = "close-requested" | "closed-observed";
 
@@ -137,13 +139,19 @@ export async function requestClose(
   // and vanish with its rollback, after `onClosing` had already authorised the GitHub close. Queued, the
   // intent is committed before this returns, so a close is never in flight without its recovery evidence.
   bumpEpoch();
-  const res = await serialSection(() => data
-    .open()
-    .exec(
-      `INSERT INTO "${CLOSE_INTENT_TABLE}" ("pr_key", "state", "head", "requested_at", "updated_at", "request_id") SELECT ?, 'close-requested', ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM "${CLOSE_INTENT_TABLE}" WHERE "pr_key" = ?)${ownerSql}${liveSql}`,
-      [prKey, head, ts, ts, requestId, prKey, ...(opts.owner !== undefined ? [prKey, opts.owner] : []), ...(live ? [prKey, ...live.terminalStatuses] : [])],
-    ));
-  return (res?.changed ?? 0) > 0;
+  return await serialSection(async () => {
+    const res = await data
+      .open()
+      .exec(
+        `INSERT INTO "${CLOSE_INTENT_TABLE}" ("pr_key", "state", "head", "requested_at", "updated_at", "request_id") SELECT ?, 'close-requested', ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM "${CLOSE_INTENT_TABLE}" WHERE "pr_key" = ?)${ownerSql}${liveSql}`,
+        [prKey, head, ts, ts, requestId, prKey, ...(opts.owner !== undefined ? [prKey, opts.owner] : []), ...(live ? [prKey, ...live.terminalStatuses] : [])],
+      );
+    if ((res?.changed ?? 0) === 0) return false;
+    // Record the attempt's generation in the durable history, in the same queued section, so a delayed
+    // confirmation of an older attempt can tell it was superseded after this intent is settled.
+    await data.open().exec(`INSERT OR IGNORE INTO "${CLOSE_ATTEMPT_TABLE}" ("pr_key", "request_id", "requested_at") VALUES (?, ?, ?)`, [prKey, requestId, ts]);
+    return true;
+  });
 }
 
 /** close-requested(head) → closed-observed. Written once the close is confirmed, with the close `evidence`
@@ -154,6 +162,18 @@ export async function requestClose(
 export async function confirmClosed(data: Db, prKey: string, head: string, evidence?: CloseEvidence, requestId?: string): Promise<boolean> {
   const ev = cleanEvidence(evidence);
   const gen = generationClause(requestId);
+  // A confirmation of a SUPERSEDED attempt never recreates an intent (PR #1791 review): when the row is
+  // gone and a newer attempt exists in the durable history (A expired, B ran and completed), A's delayed
+  // confirmation must not resurrect A's intent, or an OPEN reconciliation would replace B's completed head
+  // with A's older one. A late confirmation of the LATEST attempt (or of an attempt-less close) is still
+  // recorded: it is genuine evidence that nwf closed the PR.
+  const superseded: { sql: string; params: string[] } =
+    requestId === undefined
+      ? { sql: "", params: [] }
+      : {
+          sql: ` AND NOT EXISTS (SELECT 1 FROM "${CLOSE_ATTEMPT_TABLE}" n WHERE n."pr_key" = ? AND n."seq" > COALESCE((SELECT a."seq" FROM "${CLOSE_ATTEMPT_TABLE}" a WHERE a."request_id" = ? AND a."pr_key" = ?), 0))`,
+          params: [prKey, requestId, prKey],
+        };
   // Queued for the same reason as {@link requestClose}: the confirmed close is the only evidence nwf owes a
   // reopen, so it must never ride (and roll back with) another handler's open transaction.
   bumpEpoch();
@@ -169,8 +189,8 @@ export async function confirmClosed(data: Db, prKey: string, head: string, evide
     await data
       .open()
       .exec(
-        `INSERT INTO "${CLOSE_INTENT_TABLE}" ("pr_key", "state", "head", "requested_at", "updated_at", "closed_since_ms", "closed_event_id", "request_id") SELECT ?, 'closed-observed', ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM "${CLOSE_INTENT_TABLE}" WHERE "pr_key" = ?)`,
-        [prKey, head, ts, ts, ev.since, ev.id, requestId ?? newCloseRequestId(), prKey],
+        `INSERT INTO "${CLOSE_INTENT_TABLE}" ("pr_key", "state", "head", "requested_at", "updated_at", "closed_since_ms", "closed_event_id", "request_id") SELECT ?, 'closed-observed', ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM "${CLOSE_INTENT_TABLE}" WHERE "pr_key" = ?)${superseded.sql}`,
+        [prKey, head, ts, ts, ev.since, ev.id, requestId ?? newCloseRequestId(), prKey, ...superseded.params],
       );
     const cur = await readCloseIntent(data, prKey);
     return cur !== null && cur.state === "closed-observed" && cur.head === head && (requestId === undefined || cur.request_id === requestId);
