@@ -1,3 +1,9 @@
+## [0.329.0](https://github.com/nanobpm/nano-workforce/compare/v0.328.0...v0.329.0) (2026-12-21)
+
+### Features
+
+* **delivery-graph:** compile the agent node's work-SLA loop as a callActivity into agent-work-sla ([#1849](https://github.com/nanobpm/nano-workforce/issues/1849)) ([4be5294](https://github.com/nanobpm/nano-workforce/commit/4be52943b00596c8950ddaee5dae54dc53ca51d8)), closes [#1814](https://github.com/nanobpm/nano-workforce/issues/1814)
+
 ## [0.328.0](https://github.com/nanobpm/nano-workforce/compare/v0.327.0...v0.328.0) (2026-12-21)
 
 ### Features
