@@ -1,11 +1,19 @@
 // A real in-memory SQLite DataLayer double for the close-intent state machine (issue #1782). It applies the
 // actual `pr_close_intents` migration, so the conditional transitions run as real SQL, not an emulation.
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import type { DataLayer } from "@nanobpm/urban";
 
-const MIGRATION = new URL("../db/migrations/275_pr_close_intents.sql", import.meta.url);
-const ATTEMPTS_MIGRATION = new URL("../db/migrations/276_pr_close_attempts.sql", import.meta.url);
+// Resolved by name, not prefix: a merge from main can renumber an unmerged migration, and a hard-coded
+// prefix then breaks every test that uses this double.
+const MIGRATIONS_DIR = new URL("../db/migrations/", import.meta.url);
+function migration(suffix: string): URL {
+  const hits = readdirSync(MIGRATIONS_DIR).filter((f) => /^\d+_/.test(f) && f.replace(/^\d+_/, "") === suffix);
+  if (hits.length !== 1) throw new Error(`expected exactly one migration named *_${suffix}, found ${hits.length}`);
+  return new URL(hits[0], MIGRATIONS_DIR);
+}
+const MIGRATION = migration("pr_close_intents.sql");
+const ATTEMPTS_MIGRATION = migration("pr_close_attempts.sql");
 
 export type PrRowSeed = { pr_key: string; process_key?: string | null; status?: string; fresh_head_run_head?: string | null };
 
