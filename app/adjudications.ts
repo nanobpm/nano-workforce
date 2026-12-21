@@ -451,8 +451,11 @@ export function rebuildScopeRulings(
     const ctx = at < 0 ? "" : scopeAnswer.slice(at + RULING_CONTEXT_SEP.length);
     const nl = ctx.indexOf("\n");
     const decided = nl < 0 ? "" : ctx.slice(nl + 1).trim();
-    // An answer with no decided question cannot be checked against the store: fail closed (drop it).
-    if (decided === "" || !live.has(adjudicationFingerprint(decided))) {
+    const row = decided === "" ? undefined : live.get(adjudicationFingerprint(decided));
+    const cachedAnswer = (at < 0 ? scopeAnswer : scopeAnswer.slice(0, at)).trim();
+    // Fail closed: keep the cached answer only when a live OPERATOR row confirms the same answer for the
+    // decided question (an agent-authored or differing live row must not revive a cached approval).
+    if (row === undefined || row.adjudicated_kind !== "human" || typeof row.answer !== "string" || row.answer.trim() !== cachedAnswer) {
       scopeAnswer = null;
       scopeAnsweredBy = null;
     }

@@ -74,3 +74,14 @@ test("non-scope escalation questions never enter the ledger", () => {
   const view = rebuildScopeRulings([row(other, "throw")], [other], {});
   assertEquals(view.scopeRulings, null);
 });
+
+test("a cached legacy scopeAnswer is dropped when the live row is agent-authored", () => {
+  const view = rebuildScopeRulings([row(q(12), "close it", { adjudicated_kind: "agent" })], [], { scopeAnswer: ctx("close it", q(12)), scopeAnsweredBy: "operator" });
+  assertEquals(view, { scopeRulings: null, scopeAnswer: null, scopeAnsweredBy: null });
+});
+
+test("a cached legacy scopeAnswer is dropped when the live operator row decided a different answer", () => {
+  const view = rebuildScopeRulings([row(q(12), "keep it open")], [], { scopeAnswer: ctx("close it", q(12)), scopeAnsweredBy: "operator" });
+  assertEquals(view.scopeAnswer, null);
+  assertEquals(view.scopeAnsweredBy, null);
+});
