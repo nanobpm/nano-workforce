@@ -195,12 +195,24 @@ test("issue #1348: the compiled agent step wires the canonical lock workers and 
   const bpmn = compiled.semanticBpmn;
   assert(bpmn.includes(`<bpmn:message id="${DELIVERY_LOCK_GRANTED_MESSAGE_ID}" name="${LOCK_GRANTED_MESSAGE}">`), "lock-granted message");
   assert(bpmn.includes(`type="${LOCK_ACQUIRE_JOB_TYPE}"`) && bpmn.includes(`type="${LOCK_RELEASE_JOB_TYPE}"`), "lock workers");
-  assert(/<bpmn:sequenceFlow id="(\w+)_i0" sourceRef="\1_start" targetRef="\1_lock"/.test(bpmn), "entry acquires the lock first");
+  // Issue #1668: the entry runs the issue-claim gate first (skipped when the step closes no issue), then the lock.
+  assert(/<bpmn:sequenceFlow id="(\w+)_i0" sourceRef="\1_start" targetRef="\1_clNeed"/.test(bpmn), "entry checks for an issue to claim first");
+  assert(/<bpmn:sequenceFlow id="(\w+)_clSkip" sourceRef="\1_clNeed" targetRef="\1_lock"/.test(bpmn), "no issue: straight to the lock");
+  assert(/<bpmn:sequenceFlow id="(\w+)_clOk" sourceRef="\1_clGw" targetRef="\1_lock"/.test(bpmn), "claimed: then the lock");
   assert(/<bpmn:sequenceFlow id="(\w+)_lk" sourceRef="\1_lock" targetRef="\1_slaArm"/.test(bpmn), "then arms the work SLA");
   assert(/<bpmn:sequenceFlow id="(\w+)_ulDone" sourceRef="\1_unlock" targetRef="\1_end"/.test(bpmn), "release before end");
-  // Every flow into the node end comes from the release gateway / release task — no path skips it.
+  // Every flow into the node end comes from the release gateway / release task — no path skips it. A
+  // cancelled issue claim (issue #1668) routes through the producer-contract gate (PR #1792 review).
   const intoEnd = [...bpmn.matchAll(/sourceRef="(\w+)" targetRef="n0_end"/g)].map((m) => m[1]);
   assertEquals(intoEnd.sort(), ["n0_unlock", "n0_unlockGw"]);
+  assert(/<bpmn:sequenceFlow id="(\w+)_clNo" name="cancelled" sourceRef="\1_clGw" targetRef="\1_clSkipCt"/.test(bpmn), "a cancelled claim evaluates the skip contract");
+  assert(/<bpmn:sequenceFlow id="(\w+)_clCt" sourceRef="\1_clSkipCt" targetRef="\1_gate"/.test(bpmn), "then takes the contract gate in the caller scope");
+  // PR #1792 review: Retry funnels through `_rtGw` — after a claim cancel it re-enters the claim (and so
+  // the repo lock); otherwise it keeps the held lock and re-arms the SLA. No retry bypasses both.
+  assert(/<bpmn:sequenceFlow id="(\w+)_r1" sourceRef="\1_retry" targetRef="\1_rtGw"/.test(bpmn), "retry goes through the claim-cancel check");
+  assert(/<bpmn:sequenceFlow id="(\w+)_rtCl" name="re-claim" sourceRef="\1_rtGw" targetRef="\1_clNeed"><bpmn:conditionExpression[^>]*>=if \(is defined\(\1_claimCancelled\) and \1_claimCancelled = true\)/.test(bpmn), "a retry after a claim cancel re-claims");
+  assert(/<bpmn:sequenceFlow id="(\w+)_rtSla" sourceRef="\1_rtGw" targetRef="\1_slaArm"/.test(bpmn), "any other retry re-arms the SLA under the held lock");
+  assert(!/sourceRef="n0_retry" targetRef="n0_slaArm"/.test(bpmn), "no retry bypasses the claim-cancel check");
 
   const prep = await prepareDeliveryGraph(oneStep(), { repository: "O/R", baseBranch: "main", runKey: "rk" });
   assert(prep.ok, "prepare");

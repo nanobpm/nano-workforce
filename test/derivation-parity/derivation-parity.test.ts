@@ -64,6 +64,7 @@ test("every corpus model is either ported or has a documented blocker", () => {
     "issue-labelling",
     "followup-review",
     "release-gate",
+    "issue-claim-gate",
   ];
   assertEquals(
     PORTS.map((p) => p.model),

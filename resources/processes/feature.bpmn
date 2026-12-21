@@ -122,6 +122,7 @@
           <nano:extend name="issueNumber" type="integer" optional="true" />
           <nano:extend name="issueClaimedByUs" type="boolean" optional="true" />
           <nano:extend name="featureKey" type="string" optional="true" />
+          <nano:extend name="planKey" type="string" optional="true" />
         </nano:shape>
         <nano:shape id="IssueClaimReleaseOut" name="Issue claim release — output">
           <nano:extend name="issueClaimedByUs" type="boolean" />

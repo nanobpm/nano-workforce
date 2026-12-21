@@ -15,7 +15,7 @@ import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import type { DeliveryGraph } from "../nano-generated/api-io.d.ts";
 import { missingExternalMarkerAgentTaskTypes } from "./agentic/vocab/job-types.ts";
-import { AGENT_TERMINAL_SUCCESS_STATUSES, compileDeliveryGraph, digestInvisibleRawValues, graphCarriesRedactedSecrets, nodeDisplay, redactFreeText, resumeValidVar, skipExemptEmits } from "./deliveryGraphCompiler.ts";
+import { AGENT_TERMINAL_SUCCESS_STATUSES, compileDeliveryGraph, ISSUE_CLAIM_GATE_PROCESS_ID, digestInvisibleRawValues, graphCarriesRedactedSecrets, nodeDisplay, redactFreeText, resumeValidVar, skipExemptEmits } from "./deliveryGraphCompiler.ts";
 import { isDeliveryEscalationTwin } from "./deliveryHuman.ts";
 import { AGENT_RESULT_LOCAL_VARS, validateDeliveryGraph } from "./deliveryGraph.ts";
 
@@ -145,9 +145,13 @@ test("determinism: the same JSON always yields byte-identical bpmn/diagram/resol
 test("trust bound: every node inlines an embedded subProcess delegating to an allowlisted body — no other activity type", async () => {
   const r = await compileOk(RELEASE_RUNBOOK);
   // Each of the 4 nodes compiles to an EMBEDDED subProcess; wait adds one nested retry-loop subProcess and
-  // the agent one nested work-SLA subProcess, #1016, and one nested repo-lock acquire subProcess, #1348 (delegation is an inlined subProcess sharing the parent
-  // scope — no callActivity until the shared cells carry the per-node semantics, tracked from #593).
-  assertEquals((r.bpmn.match(/<bpmn:callActivity/g) ?? []).length, 0);
+  // the agent one nested work-SLA subProcess, #1016, and one nested repo-lock acquire subProcess, #1348 (call activities are a no-op on the pinned WASM
+  // engine, so delegation is an inlined subProcess sharing the parent scope). The ONE allowlisted
+  // callActivity is the app-authored issue-claim gate each agent step calls (issue #1668) — never a
+  // caller-chosen process.
+  const called = [...r.bpmn.matchAll(/<zeebe:calledElement processId="([^"]+)"/g)].map((m) => m[1]);
+  assertEquals((r.bpmn.match(/<bpmn:callActivity/g) ?? []).length, called.length);
+  assert(called.length > 0 && called.every((id) => id === ISSUE_CLAIM_GATE_PROCESS_ID), `only the claim gate is called: ${called.join(", ")}`);
   assertEquals((r.bpmn.match(/<bpmn:subProcess /g) ?? []).length, 7);
   assert(!r.bpmn.includes("<bpmn:scriptTask"), "no script task is ever emitted");
   // Each node's inner body delegates to an allowlisted engine-native body: a `serviceTask` typed to a
@@ -4502,7 +4506,8 @@ test("#1016 an agent node's SLA boundary is non-interrupting and only an elapsed
   assert(/<bpmn:endEvent id="n0_wend">.*<bpmn:terminateEventDefinition/.test(r.bpmn), "agent completion terminates the work scope, cancelling any pending SLA check");
   assert(/<bpmn:boundaryEvent id="n0_slaBe" [^>]*attachedToRef="n0_work"/.test(r.bpmn), "the escalation is reached via the work subProcess's expiry boundary");
   assert(!/<bpmn:boundaryEvent id="n0_slaBe"[^>]*cancelActivity="false"/.test(r.bpmn), "the expiry boundary interrupts the work");
-  assert(r.bpmn.includes('sourceRef="n0_retry" targetRef="n0_slaArm"'), "a retry re-arms the SLA before re-entering the work");
+  // PR #1792 review: Retry passes the claim-cancel check first; a non-cancelled retry re-arms the SLA.
+  assert(r.bpmn.includes('sourceRef="n0_retry" targetRef="n0_rtGw"') && r.bpmn.includes('sourceRef="n0_rtGw" targetRef="n0_slaArm"'), "a retry re-arms the SLA before re-entering the work");
   assert(r.bpmn.includes('<zeebe:output source="=false" target="n0_slaExpired" />'), "arming clears a stale expiry so a Retry cannot re-fire it");
 });
 

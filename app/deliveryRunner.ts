@@ -22,7 +22,7 @@ import { AGENT_SLA_TIMEOUT } from "./agentSla.ts";
 import { isPlausibleBranchName } from "./baseBranch.ts";
 import { isConvergeTarget } from "./convergeTargets.ts";
 import { type BoundFact, resolveConvergePr } from "./deliveryConnector.ts";
-import { analyzeExclusiveTopology, deliveryNodeFacts, exclusiveSplitNodes, redactConnectorValue, resolveDeliveryFrom } from "./deliveryGraph.ts";
+import { analyzeExclusiveTopology, closingIssueOf, deliveryNodeFacts, exclusiveSplitNodes, redactConnectorValue, resolveDeliveryFrom } from "./deliveryGraph.ts";
 import { AGENT_QUEUE_WAIT_DEFAULT, AGENT_REPO_SPEC_HEADER, AGENT_SLA_CHECK_MAX_INTERVAL, AGENT_TERMINAL_SUCCESS_STATUSES, agentEnrollmentTarget, assertNever, compileDeliveryGraph, DELIVERY_GRAPH_PROCESS_ID, DELIVERY_NODE_DEFAULT_TIMEOUT, PR_RECONCILE_FIELDS, PR_RECONCILE_PLACEHOLDER, producerGuardFacts, redactFreeText, redactProbeTargetForDisplay, requiredEmitsByNodeId, skipNullableEmits } from "./deliveryGraphCompiler.ts";
 import { GENERIC_HUMAN_FORM, resolveHumanForm } from "./deliveryHuman.ts";
 import type { DeliveryLayoutInfo, LayoutWithFallbackOptions } from "./deliveryLayout.ts";
@@ -138,7 +138,7 @@ const EMPTY_REQUIRED_EMITS: ReadonlySet<string> = new Set<string>();
  * union mirrored by the compiler's `ioMappingLines` — the two must agree on field names (a drift here
  * silently seeds `null` into a node body), so both derive from the same node kinds. */
 type NodeInput =
-  | { jobType: string; appendPrompt: string; timeout: string; slaCheckEvery: string; queueWait: string; lock: AgentStepLock; enrollment?: { target: string; dedupeKey: string } }
+  | { jobType: string; appendPrompt: string; timeout: string; slaCheckEvery: string; queueWait: string; lock: AgentStepLock; claim?: AgentStepClaim; enrollment?: { target: string; dedupeKey: string } }
   | { gateKey: string; probe: unknown; probeTimeout: string; probePollEvery: string; probePollEveryDefaulted: boolean }
   | { escalationSlaTimeout: string; escalationAssignee: string | null; prompt: string; nodeId: string; emits: DeliveryFact[] }
   | { target: string; dedupeKey: string | null; payload: Record<string, unknown> | null; timeout: string; handoffLocks?: HandoffLock[] };
@@ -163,6 +163,26 @@ export interface AgentStepLock {
    * enrollment is durable (issue #1372 hand-off); the graph's terminal reconciliation
    * (`pollDeliveryGraphPhase`) or the cancel door is the backstop. */
   holdToEnd: boolean;
+}
+
+/** The issue-assignment claim an `agent` step takes before its first job (issue #1668): the issue its
+ * instruction CLOSES (via the ONE closing grammar, {@link closingIssueOf}) — absent when it closes none,
+ * so the compiled `<el>_claim` gate skips. `runKey` is the claim ledger's run key,
+ * the step's node-qualified lock key, so the poller's run-ended release resolves it through its graph run.
+ * The compiled claim scaffold reads it from `nodeInputs.<el>.claim`. */
+export interface AgentStepClaim {
+  repo: string;
+  issueNumber: number;
+  issue: string;
+  runKey: string;
+}
+
+/** The claim seed for an agent step whose instruction is `prompt` (issue #1668). A bare `#N` resolves
+ * against the step's repository. */
+export function agentStepClaim(prompt: string, repo: string | null | undefined, runKey: string, element: string): { claim?: AgentStepClaim } {
+  const target = closingIssueOf(prompt, repo);
+  if (!target) return {};
+  return { claim: { repo: target.repo, issueNumber: target.number, issue: `${target.repo}#${target.number}`, runKey: agentStepLockRunKey(runKey, element) } };
 }
 
 /** Agent node ids that hand their output to a downstream converge connector (PR #1363 review) — the
@@ -431,6 +451,9 @@ export async function prepareDeliveryGraph(
   const lockRepoByNodeId = new Map<string, string | null>(
     resolveAgentNodeRepos(graph, options).map((r) => [r.nodeId, options.repoless !== true && isResolvableRepo(r.repository) ? r.repository : null]),
   );
+  // Issue #1668: the repository a bare `#N` close resolves against — the step's EFFECTIVE repository
+  // even on a `repoless` run (which takes no lock, but still claims the issue it closes).
+  const claimRepoByNodeId = new Map<string, string | null>(resolveAgentNodeRepos(graph, options).map((r) => [r.nodeId, isResolvableRepo(r.repository) ? r.repository : null]));
   const holdToEnd = agentsFeedingConvergeConnector(graph);
   // Issue #1372: a converge connector releases its feeding steps' holds once its enrollment is durable.
   const lockRunKeyOfNode = (id: string) => agentStepLockRunKey(runKey, elementByNodeId.get(id) ?? id);
@@ -457,6 +480,7 @@ export async function prepareDeliveryGraph(
       skipNullable: skipNullableEmits(node, graph.nodes, compiled.resolved.edges, nodeFacts),
       lockRepo: lockRepoByNodeId.get(node.id) ?? null,
       lockHoldToEnd: holdToEnd.has(node.id),
+      claimRepo: claimRepoByNodeId.get(node.id) ?? null,
       handoffLocks: handoffLocks.get(node.id),
       guardFacts: producerGuardFacts(node.id, compiled.resolved.edges, nodeFacts),
     });
@@ -970,7 +994,7 @@ export function renderProducerContract(requiredEmits: readonly DeliveryFact[], s
  * subProcess ioMapping pulls. Total over the closed kind set. */
 function buildNodeInput(
   node: DeliveryNode,
-  ctx: { runKey: string; executionScope: string; element: string; nodeTimeout: string; probeTimeout: string; probePollEvery: string; probePollEveryDefaulted: boolean; escalationSlaTimeout: string; escalationAssignee: string | null; requiredEmits: ReadonlySet<string>; skipNullable?: ReadonlySet<string>; lockRepo?: string | null; lockHoldToEnd?: boolean; handoffLocks?: HandoffLock[]; guardFacts?: ReadonlySet<string> },
+  ctx: { runKey: string; executionScope: string; element: string; nodeTimeout: string; probeTimeout: string; probePollEvery: string; probePollEveryDefaulted: boolean; escalationSlaTimeout: string; escalationAssignee: string | null; requiredEmits: ReadonlySet<string>; skipNullable?: ReadonlySet<string>; lockRepo?: string | null; lockHoldToEnd?: boolean; handoffLocks?: HandoffLock[]; guardFacts?: ReadonlySet<string>; claimRepo?: string | null },
 ): NodeInput {
   switch (node.kind) {
     case "agent": {
@@ -1004,7 +1028,7 @@ function buildNodeInput(
       const enrollmentTarget = agentEnrollmentTarget(node.agent);
       const enrollment = enrollmentTarget !== null ? { enrollment: { target: enrollmentTarget, dedupeKey: `${ctx.executionScope}:${ctx.element}:enrollment` } } : {};
       const agentTimeout = isoDuration(node.agent.timeout, ctx.nodeTimeout);
-      return { jobType: node.agent.jobType, appendPrompt: renderIdempotencyPreamble() + renderCiWaitContract() + basePrompt + renderEmitContract(emits) + renderProducerContract(requiredEmits, requiredEmits.filter((f) => ctx.skipNullable?.has(f.name) === true), emits.filter((f) => ctx.guardFacts?.has(f.name) === true && !ctx.requiredEmits.has(f.name))) + renderPushContract() + renderFrictionNotes() + renderPublicArtefactHygiene(), timeout: agentTimeout, slaCheckEvery: agentSlaCheckEvery(agentTimeout), queueWait: agentQueueWait(agentTimeout), lock: { repo: ctx.lockRepo ?? null, runKey: agentStepLockRunKey(ctx.runKey, ctx.element), holdToEnd: ctx.lockHoldToEnd === true }, ...enrollment };
+      return { jobType: node.agent.jobType, appendPrompt: renderIdempotencyPreamble() + renderCiWaitContract() + basePrompt + renderEmitContract(emits) + renderProducerContract(requiredEmits, requiredEmits.filter((f) => ctx.skipNullable?.has(f.name) === true), emits.filter((f) => ctx.guardFacts?.has(f.name) === true && !ctx.requiredEmits.has(f.name))) + renderPushContract() + renderFrictionNotes() + renderPublicArtefactHygiene(), timeout: agentTimeout, slaCheckEvery: agentSlaCheckEvery(agentTimeout), queueWait: agentQueueWait(agentTimeout), lock: { repo: ctx.lockRepo ?? null, runKey: agentStepLockRunKey(ctx.runKey, ctx.element), holdToEnd: ctx.lockHoldToEnd === true }, ...agentStepClaim(basePrompt, ctx.claimRepo ?? ctx.lockRepo, ctx.runKey, ctx.element), ...enrollment };
     }
     case "wait": {
       const probe = parseProbe(node.wait, { allowLateBoundTarget: true });
