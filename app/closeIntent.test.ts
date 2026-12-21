@@ -277,6 +277,45 @@ test("closeIntent: a parked request confirmed before the takeover settles is res
   assertEquals(intent(KEY), undefined);
 });
 
+// PR #1791 review: A's reopen lands, parked B closes and confirms, then the process restarts before A
+// settles (A's reopen response is lost). The PR's last close is B's, so a recovery bound only to A's
+// evidence is refused forever. Recovery must reopen on B's confirmed parked evidence without A completing.
+test("reopenNwfClosed: a confirmed parked request recovers after a restart lost the takeover's reopen", async () => {
+  const { data, intent, pr } = closeIntentDb([{ pr_key: KEY }]);
+  // A requested first; its request expired and was dropped before B requested.
+  assertEquals(await requestClose(data, KEY, "h1", { requestId: "A" }), true);
+  assertEquals(await settleCloseIntent(data, KEY, "h1", ["close-requested"], "A"), true);
+  assertEquals(await requestClose(data, KEY, "h2", { requestId: "B" }), true);
+  assertEquals(await confirmClosed(data, KEY, "h1", { closedSinceMs: 1 }, "A"), true);
+  assertEquals(await confirmClosed(data, KEY, "h2", { closedSinceMs: 2, closedEventId: 9 }, "B"), true);
+  const calls: number[] = [];
+  // GitHub's last close is B's (event 9): only a reopen bound to B's evidence is accepted.
+  const reopen = async (_r: string, _n: number, since: number, id: number | undefined, stillOwns?: () => Promise<boolean>) => {
+    calls.push(since);
+    return since === 2 && id === 9 && (stillOwns ? await stillOwns() : true);
+  };
+  const a = await readCloseIntent(data, KEY);
+  if (a === null) throw new Error("intent");
+  assertEquals(await reopenNwfClosed(data, a, reopen, "o/r", 1, LIVE), true, "B's parked evidence recovers the PR");
+  assertEquals(calls, [1, 2]);
+  assertEquals(intent(KEY), undefined, "A and B both settled");
+  assertEquals(pr(KEY)?.fresh_head_run_head, "h2", "the newer head is recorded last");
+  // An UNCONFIRMED parked request never authorises a reopen.
+  const u = closeIntentDb([{ pr_key: KEY }]);
+  assertEquals(await requestClose(u.data, KEY, "h2", { requestId: "B" }), true);
+  assertEquals(await confirmClosed(u.data, KEY, "h1", { closedSinceMs: 1 }, "A"), true);
+  const ua = await readCloseIntent(u.data, KEY);
+  if (ua === null) throw new Error("intent");
+  const seen: number[] = [];
+  const refuse = async (_r: string, _n: number, s: number) => {
+    seen.push(s);
+    return false;
+  };
+  assertEquals(await reopenNwfClosed(u.data, ua, refuse, "o/r", 1, LIVE), false);
+  assertEquals(seen, [1]);
+  assertEquals(u.intent(KEY)?.request_id, "A", "nothing settled");
+});
+
 // A re-take-over parks a FRESH (unconfirmed) request: no stale parked confirmation survives it.
 test("closeIntent: a newly parked request carries no earlier parked confirmation", async () => {
   const { data, intent } = closeIntentDb([{ pr_key: KEY }]);

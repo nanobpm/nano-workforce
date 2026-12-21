@@ -57,7 +57,7 @@ type Actor = Close | Toggle;
 async function runSeed(seed: number): Promise<void> {
   const rand = prng(seed);
   const { data, db, pr } = closeIntentDb([{ pr_key: KEY, process_key: "p1" }]);
-  const gh = { closed: false, closedByNwf: false };
+  const gh = { closed: false, closedByNwf: false, closedAt: -1 };
   let clock = 1_000;
   let headSeq = 0;
   /** The issue order of each head: a head issued later is "newer". */
@@ -72,8 +72,9 @@ async function runSeed(seed: number): Promise<void> {
     order.set(h, headSeq);
     return h;
   };
-  const reopen = async (_r: string, _n: number, _since: number, _id?: number, stillOwns?: () => Promise<boolean>): Promise<boolean> => {
-    if (!gh.closed) return false;
+  const reopen = async (_r: string, _n: number, since: number, _id?: number, stillOwns?: () => Promise<boolean>): Promise<boolean> => {
+    // The real reopen re-reads the PR's last close and refuses one this evidence did not make.
+    if (!gh.closed || !gh.closedByNwf || since !== gh.closedAt) return false;
     if (stillOwns && !(await stillOwns())) return false;
     gh.closed = false;
     gh.closedByNwf = false;
@@ -129,6 +130,7 @@ async function runSeed(seed: number): Promise<void> {
       }
       gh.closed = true;
       gh.closedByNwf = true;
+      gh.closedAt = clock;
       a.closedAt = clock;
       a.step = "confirm";
     } else if (a.step === "confirm") {

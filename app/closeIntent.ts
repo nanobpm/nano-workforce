@@ -504,8 +504,45 @@ export async function reopenNwfClosed(data: Db, intent: CloseIntent, reopen: Evi
   const gen = intent.request_id ?? undefined;
   const guard = closeIntentGuard(data, intent.pr_key, intent.head, ["closed-observed"], live, gen);
   const reopened = await reopen(repo, number, intent.closed_since_ms, intent.closed_event_id ?? undefined, guard).catch(() => false);
-  if (reopened) await completeNudge(data, intent.pr_key, intent.head, ["closed-observed"], gen).catch(() => false);
-  return reopened;
+  if (reopened) {
+    await completeNudge(data, intent.pr_key, intent.head, ["closed-observed"], gen).catch(() => false);
+    return true;
+  }
+  return await reopenParkedConfirmed(data, intent, reopen, repo, number, live);
+}
+
+/** Recovery for a CONFIRMED request parked under the takeover row (PR #1791 review). If the takeover's
+ * reopen landed but its completion was lost (a restart), and the parked attempt then closed and confirmed,
+ * the PR's last close is the PARKED attempt's: the takeover's evidence is refused forever. So the reopen is
+ * retried bound to the parked attempt's own evidence, guarded on the row still holding exactly that pair.
+ * On success both settle in order — the takeover (its reopen evidently landed before the parked close),
+ * which restores the parked attempt, then the parked attempt, so the newer head is recorded last. An
+ * unconfirmed or evidence-less parked request never authorises a reopen. */
+async function reopenParkedConfirmed(data: Db, intent: CloseIntent, reopen: EvidenceReopen, repo: string, number: number, live: LiveOwnerCheck): Promise<boolean> {
+  const bound = `"pr_key" = ? AND "head" = ? AND "request_id" IS ? AND "state" = 'closed-observed' AND "pending_confirmed" = 1`;
+  const rows = await data
+    .open()
+    .query<Record<string, unknown>>(`SELECT "pending_head", "pending_request_id", "pending_closed_since_ms", "pending_closed_event_id" FROM "${CLOSE_INTENT_TABLE}" WHERE ${bound}`, [intent.pr_key, intent.head, intent.request_id]);
+  const p = rows[0];
+  if (p === undefined) return false;
+  const since = evidenceNumber(p.pending_closed_since_ms);
+  const pHead = typeof p.pending_head === "string" ? p.pending_head : null;
+  const pId = typeof p.pending_request_id === "string" && p.pending_request_id !== "" ? p.pending_request_id : null;
+  if (since === null || pHead === null || pId === null) return false;
+  const guard = async (): Promise<boolean> => {
+    const still = await data
+      .open()
+      .query(
+        `SELECT 1 FROM "${CLOSE_INTENT_TABLE}" WHERE ${bound} AND "pending_head" = ? AND "pending_request_id" = ? AND NOT EXISTS (SELECT 1 FROM "${live.trackingRelation}" t WHERE t."pr_key" = ? AND t."derived_status" IN (${live.terminalStatuses.map(() => "?").join(", ")}))`,
+        [intent.pr_key, intent.head, intent.request_id, pHead, pId, intent.pr_key, ...live.terminalStatuses],
+      );
+    return still.length > 0;
+  };
+  const reopened = await reopen(repo, number, since, evidenceNumber(p.pending_closed_event_id) ?? undefined, guard).catch(() => false);
+  if (!reopened) return false;
+  await completeNudge(data, intent.pr_key, intent.head, ["closed-observed"], intent.request_id ?? undefined).catch(() => false);
+  await completeNudge(data, intent.pr_key, pHead, ["closed-observed"], pId).catch(() => false);
+  return true;
 }
 
 /** Draft-toggle markers that share `fresh_head_run_head` with the nudged head (they are recovery evidence
