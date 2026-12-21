@@ -340,6 +340,8 @@ export async function maybeEnsureFreshHeadRun(
   readDraftHold: DraftHoldReader = (r, n) => fetchDraftHold(r, n, process.env.GITHUB_TOKEN ?? ""),
   readTransitionCount: DraftTransitionCounter = (r, n) => fetchDraftTransitionCount(r, n, process.env.GITHUB_TOKEN ?? ""),
   reopen: (repo: string, number: number) => Promise<boolean> = (r, n) => reopenPullRequestWithRetry(r, n),
+  /** A FRESH read of whether the PR is open, taken after the close intent is sampled (PR #1791 review). */
+  readOpen: (repo: string, number: number) => Promise<boolean> = async (r, n) => classifyPrLiveness(await fetchPrState(r, n, process.env.GITHUB_TOKEN ?? "")) === "open",
 ): Promise<boolean> {
   // APP-OWNED RESTORE INTENT (PR #1480 review): a draft toggle persists `toggle-pending:<head>` BEFORE
   // converting, so a convert whose mark-ready failed is reconciled on a later pass / after a restart —
@@ -353,7 +355,7 @@ export async function maybeEnsureFreshHeadRun(
       // Confirmed close and open again → the nudge ran: record its head. A request past its lease on an
       // open PR never landed → dropped, so the next pass re-nudges. A request inside its lease may still be
       // in flight (GitHub has not applied the close yet), so it is kept.
-      const obs = await observeOpen(data, prKey);
+      const obs = await observeOpen(data, prKey, () => readOpen(repo, number));
       if (obs.kind === "nudged") await recordNudgedHead(data, prKey, obs.intent.head);
       return false;
     }

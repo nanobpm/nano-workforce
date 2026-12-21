@@ -9,12 +9,13 @@ import { classifyClosedObservation, observeOpen, readCloseIntent, recordNudgedHe
 import { afterAssessmentRelease, type CloserLookState, demoteAssessmentWaitIn, isSameAssessmentWait, NEW_HEAD_TRIGGER, ownedAssessmentWait, readCloserLook, retireAssessmentWait, sameHead } from "./closerLook.ts";
 import { loadStewardGrants } from "./closerLookSteward.ts";
 import { makeDefaultReadHead } from "./currentHead.ts";
+import { TERMINAL_STATUSES } from "./delivery.ts";
 import { classifyPrLiveness, fetchBranchHead, fetchPrHead, fetchPrReviews, fetchPrState, hasCopilotWorkStarted, hasPendingCopilotReviewer, isCopilotReviewInFlight, isNotAPullRequestError, removeCopilotReviewer, reopenPullRequestWithRetry, requestCopilotReview } from "./github.ts";
 import { githubCancelSignal, withGithubCancel } from "./githubTransient.ts";
 import { isAssessmentAccepted, type StewardGrants } from "./humanAssessment.ts";
 import { type IssueComment, listIssueComments } from "./issuePrLink.ts";
 import { parsePr } from "./prParse.ts";
-import { type PullRequest, prs } from "./prSubmit.ts";
+import { type PullRequest, prs, prsTracking } from "./prSubmit.ts";
 import { abandonClosedPr, headReviewState, recordTerminationProvenance, releasePrRunLockBestEffort, terminatePrLoop } from "./prTermination.ts";
 import { READINESS_READY_MESSAGE } from "./readiness.ts";
 import { clearReadinessWait, readinessCorrelationKey, WAIT_KEY_HELD_SQL } from "./readinessWait.ts";
@@ -596,7 +597,7 @@ export async function retireTerminalReviewWait(
   // close+reopen intent is reconciled here too. An OPEN read settles a confirmed close (the nudge ran)
   // or a stale request; a CLOSED read of a PR nwf closed reopens it instead of retiring the run.
   if (liveness === "open") {
-    const obs = await observeOpen(data, pr.pr_key);
+    const obs = await observeOpen(data, pr.pr_key, async () => classifyPrLiveness(await fetchPrState(pr.repo, pr.number, token)) === "open");
     if (obs.kind === "nudged") await recordNudgedHead(data, pr.pr_key, obs.intent.head);
     return false;
   }
@@ -604,7 +605,12 @@ export async function retireTerminalReviewWait(
   if (liveness === "closed") {
     const intent = await readCloseIntent(data, pr.pr_key);
     const kind = classifyClosedObservation(intent);
-    if (intent !== null && kind === "reopen" && (await reopen(pr.repo, pr.number).catch(() => false))) {
+    // Only a LIVE owner gets its PR reopened (PR #1791 review), exactly as `advanceIfTerminalOutOfBand`
+    // checks: a cancelled run can leave the base row at `waiting_review` while the tracking view already
+    // reads it terminal, and reopening its PR would resurrect a PR nobody is driving. Read fresh.
+    const owner = intent !== null && kind === "reopen" ? await prsTracking(data).get(pr.pr_key) : null;
+    const ownerLive = owner != null && !TERMINAL_STATUSES.includes(owner.derived_status);
+    if (intent !== null && kind === "reopen" && ownerLive && (await reopen(pr.repo, pr.number).catch(() => false))) {
       if (await settleCloseIntent(data, pr.pr_key, intent.head, ["closed-observed"])) await recordNudgedHead(data, pr.pr_key, intent.head);
       console.log(`[poller] reopened nwf-closed PR while ${parkedOn === "incident" ? "on an incident" : "waiting for review"} -> ${pr.pr_key}`);
       return false;

@@ -119,8 +119,13 @@ function db(seed: Partial<PullRequest> = {}) {
 function seedIntent(d: { db: { prepare: (s: string) => { run: (...a: string[]) => unknown } } }, state: string, head: string, requestedAt = "2000-01-01T00:00:00.000Z") {
   d.db.prepare(`INSERT INTO pr_close_intents (pr_key, state, head, requested_at, updated_at) VALUES (?, ?, ?, ?, ?)`).run(KEY, state, head, requestedAt, requestedAt);
 }
-const run = (d: ReturnType<typeof db>, st: PrState, ensure: Ensure, reopen: (r: string, n: number) => Promise<boolean> = async () => true) =>
-  maybeEnsureFreshHeadRun(d.data, "o/r", 1, KEY, REOPEN, "waiting", st, d.seed, ensure, async () => false, async () => 0, reopen);
+const run = (
+  d: ReturnType<typeof db>,
+  st: PrState,
+  ensure: Ensure,
+  reopen: (r: string, n: number) => Promise<boolean> = async () => true,
+  readOpen: (r: string, n: number) => Promise<boolean> = async () => true,
+) => maybeEnsureFreshHeadRun(d.data, "o/r", 1, KEY, REOPEN, "waiting", st, d.seed, ensure, async () => false, async () => 0, reopen, readOpen);
 
 test("maybeEnsureFreshHeadRun: a close whose reopen failed leaves a closed-observed intent", async () => {
   const d = db();
@@ -202,6 +207,35 @@ test("maybeEnsureFreshHeadRun: an OPEN PR with a confirmed close settles the int
   const d = db();
   seedIntent(d, "closed-observed", "h1");
   await run(d, state(), async () => true);
+  assertEquals(d.intent(KEY), undefined);
+  assertEquals(d.pr(KEY)?.fresh_head_run_head, "h1");
+});
+
+// PR #1791 review: the scan's OPEN read can predate a concurrent nudge's close; a fresh read that is no
+// longer OPEN must keep the confirmed close (and its owed reopen).
+test("maybeEnsureFreshHeadRun: a stale OPEN read never settles a confirmed close", async () => {
+  const d = db();
+  seedIntent(d, "closed-observed", "h1");
+  await run(d, state(), async () => true, async () => true, async () => false);
+  assertEquals(d.intent(KEY)?.state, "closed-observed");
+  assertEquals(d.pr(KEY)?.fresh_head_run_head, null);
+});
+
+// PR #1791 review: a successful ready-or-reopen fallback supersedes its own toggle-pending marker, so the
+// next OPEN pass does not clear it and nudge the same head again.
+test("maybeEnsureFreshHeadRun: a successful reopen fallback replaces its own toggle-pending marker", async () => {
+  const d = db();
+  const protocol = parseMergeProtocol({ freshHeadRun: "ready-or-reopen", land: { method: "mergify-queue" }, requiredChecks: [{ name: "build", acceptedConclusions: ["success"] }] });
+  const st = state({ isDraft: false, mergeStateStatus: "BLOCKED", totalChecks: 2, presentCheckNames: ["CodeQL", "Mergify Merge Queue"] });
+  const actions: string[] = [];
+  const ret = await maybeEnsureFreshHeadRun(d.data, "o/r", 1, KEY, protocol, "waiting", st, d.seed, async (_r, _n, act, _c, _v, onClosing, _x, onClosed) => {
+    actions.push(act);
+    if (act !== "reopen") return false;
+    await onClosing?.();
+    await onClosed?.();
+    return true;
+  }, async () => false, async () => 2);
+  assertEquals([ret, actions], [true, ["toggle", "reopen"]]);
   assertEquals(d.intent(KEY), undefined);
   assertEquals(d.pr(KEY)?.fresh_head_run_head, "h1");
 });
