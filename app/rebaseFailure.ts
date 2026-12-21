@@ -83,7 +83,14 @@ function protectedBranchRefusal(text: string): boolean {
     .split(/\n|\.\s/)
     // A weak refusal verb ("cannot push", "failed to push") beside a network error is that error's
     // symptom, not a policy refusal: only an explicit refusal (refused/rejected/denied…) counts then.
-    .map((c) => (TRANSIENT_RE.test(c) ? c.replace(WEAK_REFUSAL_RE, "") : c))
+    // Scoped to the `;`/`,`-separated sub-clause carrying the network error, so a separate causal clause
+    // ("Cannot push because of branch protection; a later fetch failed: HTTP 503") keeps its refusal.
+    .map((c) =>
+      c
+        .split(/(?<=[;,])/)
+        .map((p) => (TRANSIENT_RE.test(p) ? p.replace(WEAK_REFUSAL_RE, "") : p))
+        .join(""),
+    )
     .map((c) => c.replace(/\bconnection (?:refused|reset|timed out)\b/gi, ""))
     .some((c) => PROTECTED_BRANCH_RE.test(c) && REFUSAL_RE.test(c));
 }

@@ -238,6 +238,9 @@ test("GitHub's own protected-ref refusal wordings win over accompanying network 
     "remote: error: Required status check \"ci\" is expected.\ngit push failed: connection refused",
     "remote: error: At least 1 approving review is required by reviewers with write access.\nnetwork is unreachable",
     "protected branch main; git push failed: HTTP 503 after the remote refused the update",
+    // A causal policy clause stays a refusal when network noise sits in a separate clause.
+    "Cannot push because of branch protection on main; a subsequent fetch failed: HTTP 503",
+    "Failed to push due to branch protection, then git fetch failed: connection reset",
   ]) {
     assert.equal(classifyRebaseFailure({ ...base, summary }), "policy-refusal", summary);
   }
