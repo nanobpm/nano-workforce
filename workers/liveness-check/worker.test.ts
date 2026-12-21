@@ -123,3 +123,24 @@ test("liveness-check: a CLOSED PR carrying an nwf close intent fails open (prGon
   assert.equal(rows[0].status, "converging");
   assert.equal(updates.length, 0);
 });
+
+// PR #1791 review: only a SUCCESSFUL empty intent read authorises abandonment — a lookup failure propagates.
+test("liveness-check: an intent-lookup failure propagates and abandons nothing", async () => {
+  const rows = [{ pr_key: "o/r#1", process_key: "PI-1", status: "converging" }];
+  const { app, updates } = fakeApp(rows);
+  const failing = { ...app, data: { table: (n: string, k: string) => (n === "pr_close_intents" ? { get: async () => Promise.reject(new Error("db down")) } : app.data.table(n, k)) } };
+  const handler = makeHandler({ readPrState: async () => st({ merged: false, state: "closed" }) });
+  // biome-ignore lint/plugin: test double
+  await assert.rejects(() => handler(job({ prKey: "o/r#1", repo: "o/r", prNumber: 1 }), failing as never));
+  assert.equal(updates.length, 0);
+});
+
+// PR #1791 review: recovery may reopen the PR (and settle its intent) after the first CLOSED read.
+test("liveness-check: a PR reopened after the CLOSED read is not gone", async () => {
+  const rows = [{ pr_key: "o/r#1", process_key: "PI-1", status: "converging" }];
+  const { app, updates } = fakeApp(rows);
+  let reads = 0;
+  const handler = makeHandler({ readPrState: async () => st({ merged: false, state: reads++ === 0 ? "closed" : "open" }) });
+  assert.equal((await handler(job({ prKey: "o/r#1", repo: "o/r", prNumber: 1 }), app)).prGone, "");
+  assert.equal(updates.length, 0);
+});

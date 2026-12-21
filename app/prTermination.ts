@@ -6,7 +6,7 @@
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { ABANDONED_STATUS } from "./abandon.ts";
 import { githubAssessmentCarryReader } from "./assessmentCarry.ts";
-import { classifyClosedObservation, readCloseIntent } from "./closeIntent.ts";
+import { classifyClosedObservation, closedPrIsGone, readCloseIntent } from "./closeIntent.ts";
 import { retireAssessmentWait } from "./closerLook.ts";
 import { isUniqueConstraintFence } from "./dbFence.ts";
 import { TERMINAL_STATUSES } from "./delivery.ts";
@@ -178,7 +178,12 @@ export async function classifyWaveTarget(
   // nwf's own close+reopen nudge awaiting reopen — keep it blocking; the merge path reopens it or escalates.
   if (liveness === "closed") {
     const ownerLive = tracked != null && !TERMINAL_STATUSES.includes(tracked.derived_status);
-    return ownerLive && classifyClosedObservation(await readCloseIntent(data, prKey)) !== "none" ? "pending" : "closed";
+    if (ownerLive && classifyClosedObservation(await readCloseIntent(data, prKey)) !== "none") return "pending";
+    // PR #1791 review: re-confirm CLOSED after the intent read — a recovery reopen may have landed and
+    // settled the intent in between; releasing the wave then would drop a live member. Errors propagate.
+    // A terminal owner's leftover intent is moot (nothing reopens it), so only the re-read decides there.
+    const reconfirm = async () => classifyPrLiveness(await fetchPrState(parsed.repo, parsed.number, token)) === "closed";
+    return (ownerLive ? await closedPrIsGone(data, prKey, reconfirm) : await reconfirm()) ? "closed" : "pending";
   }
   return "pending"; // read OK but open or ambiguous (`unknown`) live state → stay conservative and keep blocking
 }

@@ -637,3 +637,16 @@ test("classifyWaveTarget: a closed PR with no intent (or a terminal owner) is cl
   const terminal = await withGithub(new Map([[7, "closed"]]), () => classifyWaveTarget(intentData("closed-observed", "converged").data, "o/r#7", "t"));
   assert(plain === "closed" && terminal === "closed");
 });
+
+// PR #1791 review: recovery can reopen the PR and settle its intent between the CLOSED read and the intent
+// lookup; the wave must not release a member whose fresh re-read is no longer CLOSED.
+test("classifyWaveTarget: a PR reopened after the CLOSED read stays pending", async () => {
+  let reads = 0;
+  const flipping = new (class extends Map<number, Live> {
+    override get(_n: number): Live {
+      return reads++ === 0 ? "closed" : "open";
+    }
+  })();
+  const r = await withGithub(flipping, () => classifyWaveTarget(intentData(null).data, "o/r#7", "t"));
+  assert(r === "pending", r);
+});

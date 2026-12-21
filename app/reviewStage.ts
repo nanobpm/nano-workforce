@@ -5,7 +5,7 @@
 
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { postAssessmentCarriedStrict } from "./assessmentCarry.ts";
-import { classifyClosedObservation, type EvidenceReopen, LIVE_OWNER, observeOpen, readCloseIntent, reopenNwfClosed } from "./closeIntent.ts";
+import { classifyClosedObservation, closedPrIsGone, type EvidenceReopen, LIVE_OWNER, observeOpen, readCloseIntent, reopenNwfClosed } from "./closeIntent.ts";
 import { afterAssessmentRelease, type CloserLookState, demoteAssessmentWaitIn, isSameAssessmentWait, NEW_HEAD_TRIGGER, ownedAssessmentWait, readCloserLook, retireAssessmentWait, sameHead } from "./closerLook.ts";
 import { loadStewardGrants } from "./closerLookSteward.ts";
 import { makeDefaultReadHead } from "./currentHead.ts";
@@ -622,6 +622,10 @@ export async function retireTerminalReviewWait(
       console.warn(`[poller] closed PR has a pending nwf close intent (${intent?.state}); not retiring -> ${pr.pr_key}`);
       return null;
     }
+    // No intent: re-confirm CLOSED with a fresh read (PR #1791 review) — recovery may have reopened the PR
+    // and settled its intent since the read above. Open/unreadable never authorises retirement.
+    const gone = await closedPrIsGone(data, pr.pr_key, async () => classifyPrLiveness(await fetchPrState(pr.repo, pr.number, token)) === "closed").catch(() => false);
+    if (!gone) return false;
   }
   if (pr.process_key != null) {
     const key = String(pr.process_key);

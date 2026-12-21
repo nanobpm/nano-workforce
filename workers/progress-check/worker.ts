@@ -16,6 +16,7 @@
 // could not read fails OPEN — the round cap and the review-wait timeout stay the safety nets so a
 // transient GitHub hiccup can never fabricate a no-progress escalation.
 import type { AgentInstanceSummary, AppApi, AppJobHandler } from "@nanobpm/urban";
+import { closedPrIsGone } from "../../app/closeIntent.ts";
 import { type HeadReader, makeDefaultReadHead } from "../../app/currentHead.ts";
 import {
   classifyPrLiveness,
@@ -535,7 +536,15 @@ export function makeHandler(deps: {
     const prState = await (deps.readPrState ?? defaultReadPrState)(ghRepo, ghNumber).catch(() => null);
     diag.headRead = currentHead ? "ok" : "failed";
     diag.prStateRead = prState ? "ok" : "failed";
-    const liveness = classifyPrLiveness(prState);
+    const readLiveness = classifyPrLiveness(prState);
+    // PR #1791 review: a CLOSED read is terminal only through the ONE close-intent gate — nwf's own
+    // close+reopen nudge (an intent present), or a PR reopened since the read, must not end the run and
+    // block its recovery. An intent-read failure propagates (job retried), never abandons.
+    const liveness =
+      readLiveness === "closed" &&
+      !(await closedPrIsGone(app.data, prKey, async () => classifyPrLiveness(await (deps.readPrState ?? defaultReadPrState)(ghRepo, ghNumber)) === "closed"))
+        ? "open"
+        : readLiveness;
     if (liveness === "merged" || liveness === "closed") {
       app.log.info(`PR ${liveness} mid-round — ending the convergence loop without escalating (#988)`, {
         prKey,

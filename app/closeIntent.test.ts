@@ -9,6 +9,7 @@ import {
   classifyClosedObservation,
   classifyOpenObservation,
   closeIntentGuard,
+  closedPrIsGone,
   completeNudge,
   confirmClosed,
   observeOpen,
@@ -250,6 +251,42 @@ test("closeIntent: completeNudge records the head first; a failed record leaves 
   open.db.exec(`CREATE TRIGGER fail_record BEFORE UPDATE ON pull_requests BEGIN SELECT RAISE(ABORT, 'boom'); END`);
   await observeOpen(open.data, KEY, OPEN).catch(() => undefined);
   assertEquals(open.intent(KEY)?.state, "closed-observed", "an OPEN reconciliation never deletes before recording");
+});
+
+// PR #1791 review: a delayed completion whose intent was already settled or replaced records NO head — it
+// would otherwise overwrite a newer completed head and let that head be nudged again.
+test("closeIntent: a stale completion records nothing (completeNudge and observeOpen)", async () => {
+  const c = closeIntentDb([{ pr_key: KEY, fresh_head_run_head: "h2" }]);
+  assertEquals(await completeNudge(c.data, KEY, "h1", ["closed-observed"], "A"), false);
+  assertEquals(c.pr(KEY)?.fresh_head_run_head, "h2", "completeNudge without a matching intent");
+  await requestClose(c.data, KEY, "h1", { requestId: "B" });
+  assertEquals(await completeNudge(c.data, KEY, "h1", ["close-requested"], "A"), false);
+  assertEquals(c.pr(KEY)?.fresh_head_run_head, "h2", "completeNudge for another generation");
+
+  const o = closeIntentDb([{ pr_key: KEY, fresh_head_run_head: "h2" }]);
+  await confirmClosed(o.data, KEY, "h1", { closedSinceMs: 1 }, "A");
+  const obs = await observeOpen(o.data, KEY, async () => {
+    // A concurrent same-head retry replaces the sampled generation before the settle.
+    await o.data.open().exec(`UPDATE pr_close_intents SET request_id = 'B' WHERE pr_key = ?`, [KEY]);
+    return true;
+  });
+  assertEquals(obs.kind, "in-flight");
+  assertEquals([o.pr(KEY)?.fresh_head_run_head, o.intent(KEY)?.request_id], ["h2", "B"], "observeOpen records nothing for a changed intent");
+});
+
+// PR #1791 review: the ONE gate for treating a CLOSED read as terminal.
+test("closedPrIsGone: only an empty intent read plus a fresh CLOSED re-read is gone; errors propagate", async () => {
+  const { data } = closeIntentDb([{ pr_key: KEY }]);
+  assertEquals(await closedPrIsGone(data, KEY, async () => true), true);
+  assertEquals(await closedPrIsGone(data, KEY, async () => false), false, "reopened since the first read");
+  await assertRejects(() => closedPrIsGone(data, KEY, async () => Promise.reject(new Error("gh down"))));
+  await requestClose(data, KEY, "h1");
+  let reread = false;
+  assertEquals(await closedPrIsGone(data, KEY, async () => (reread = true)), false, "an intent is never gone");
+  assertEquals(reread, false);
+  const broken = { ...data, table: () => ({ get: async () => Promise.reject(new Error("db down")) }) };
+  // biome-ignore lint/plugin: narrow failing table double
+  await assertRejects(() => closedPrIsGone(broken as unknown as typeof data, KEY, async () => true));
 });
 
 async function assertRejects(fn: () => Promise<unknown>): Promise<void> {

@@ -193,6 +193,12 @@ export async function completeNudge(data: Db, prKey: string, head: string, state
   if (states.length === 0) return false;
   const gen = generationClause(requestId);
   return await serialSection(async () => {
+    // Validate the matching intent FIRST (PR #1791 review): a delayed completion whose intent was already
+    // settled or replaced must record nothing, or it would overwrite a newer completed head.
+    const match = await data
+      .open()
+      .query(`SELECT 1 FROM "${CLOSE_INTENT_TABLE}" WHERE "pr_key" = ? AND "head" = ?${gen.sql} AND "state" IN (${states.map(() => "?").join(", ")})`, [prKey, head, ...gen.params, ...states]);
+    if (match.length === 0) return false;
     await recordNudgedHeadUnqueued(data, prKey, head);
     const res = await data
       .open()
@@ -236,17 +242,15 @@ export async function observeOpen(data: Db, prKey: string, confirmOpen: () => Pr
   const i = obs.intent;
   // A completed nudge records its head BEFORE the intent is deleted, in the same queued section (PR #1791
   // review): a failure between them leaves the intent for the next pass, never an unrecorded head.
+  // Bound to the sampled version (state, head, timestamps AND generation): validated inside the queued
+  // section BEFORE anything is recorded (PR #1791 review), so a changed intent records no head.
+  const where = `"pr_key" = ? AND "head" = ? AND "state" = ? AND "requested_at" = ? AND "updated_at" = ? AND "request_id" IS ?`;
+  const params = [prKey, i.head, i.state, i.requested_at, i.updated_at, i.request_id];
   const res = await serialSection(async () => {
+    const match = await data.open().query(`SELECT 1 FROM "${CLOSE_INTENT_TABLE}" WHERE ${where}`, params);
+    if (match.length === 0) return { changed: 0 };
     if (obs.kind === "nudged") await recordNudgedHeadUnqueued(data, prKey, i.head);
-    return await data
-      .open()
-      .exec(`DELETE FROM "${CLOSE_INTENT_TABLE}" WHERE "pr_key" = ? AND "head" = ? AND "state" = ? AND "requested_at" = ? AND "updated_at" = ?`, [
-        prKey,
-        i.head,
-        i.state,
-        i.requested_at,
-        i.updated_at,
-      ]);
+    return await data.open().exec(`DELETE FROM "${CLOSE_INTENT_TABLE}" WHERE ${where}`, params);
   });
   return (res?.changed ?? 0) > 0 ? obs : { kind: "in-flight", intent: i };
 }
@@ -257,6 +261,16 @@ export async function observeOpen(data: Db, prKey: string, confirmOpen: () => Pr
 export function classifyClosedObservation(intent: CloseIntent | null): "reopen" | "unknown" | "none" {
   if (intent === null) return "none";
   return intent.state === "closed-observed" ? "reopen" : "unknown";
+}
+
+/** THE gate every path that would treat a CLOSED read as terminal (abandon the run, end the loop, release
+ * a wave) must pass (PR #1791 review). The PR is gone only when a SUCCESSFUL intent read finds no intent
+ * AND a fresh GitHub read taken AFTER that read still says CLOSED: recovery can reopen the PR and settle
+ * its intent between the caller's CLOSED read and the intent lookup. A failed intent read or re-read
+ * propagates (never authorises abandonment); an open/ambiguous re-read returns `false`. */
+export async function closedPrIsGone(data: Pick<DataLayer, "table">, prKey: string, reconfirmClosed: () => Promise<boolean>): Promise<boolean> {
+  if ((await readCloseIntent(data, prKey)) !== null) return false;
+  return await reconfirmClosed();
 }
 
 /** The ONE liveness rule for close-intent writes and recovery reopens: the PR's tracked run is not terminal. */
