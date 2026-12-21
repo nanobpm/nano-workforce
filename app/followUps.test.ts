@@ -2,6 +2,7 @@
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { throws } from "node:assert/strict";
 import { after, mock, test } from "node:test";
 import { assert, assertEquals, assertStringIncludes } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
@@ -32,6 +33,7 @@ import {
   pollFollowUps,
   provenanceNames,
   recordReviewDecisions,
+  ReviewClaimUnreconciledError,
   FOLLOWUP_OPERATOR_APPROVED_REASON,
   resolveFollowUpPolicy,
   readFollowUpPolicy,
@@ -142,13 +144,15 @@ function fakeGithub(opts: {
   };
 }
 
-function deps(fake: Fake, over: Partial<FollowUpPassDeps> = {}): { deps: FollowUpPassDeps; started: string[]; instances: Record<string, unknown>[] } {
+function deps(fake: Fake, over: Partial<FollowUpPassDeps> = {}): { deps: FollowUpPassDeps; started: string[]; instances: Record<string, unknown>[]; completed: Set<string> } {
   const started: string[] = [];
+  const completed = new Set<string>();
   const instances: Record<string, unknown>[] = [];
   let k = 100;
   return {
     started,
     instances,
+    completed,
     deps: {
       github: fake.github,
       engine: {
@@ -156,9 +160,12 @@ function deps(fake: Fake, over: Partial<FollowUpPassDeps> = {}): { deps: FollowU
           instances.push({ processDefinitionId: req.processDefinitionId, ...req.variables });
           return { processInstanceKey: String(k++) };
         },
-        async searchVariables(f: { name?: string; value?: string }) {
+        async searchProcessInstances(f: { processInstanceKeys?: string[] }) {
+          return (f.processInstanceKeys ?? []).map((key) => ({ processInstanceKey: key, state: completed.has(key) ? "COMPLETED" : "ACTIVE" }));
+        },
+        async searchVariables(f: { name?: string; value?: string; processInstanceKey?: string }) {
           return instances.flatMap((v, i) =>
-            f.name && f.name in v && JSON.stringify(v[f.name]) === f.value
+            f.name && f.name in v && (f.value === undefined || JSON.stringify(v[f.name]) === f.value) && (f.processInstanceKey === undefined || f.processInstanceKey === String(100 + i))
               ? [{ name: f.name, value: JSON.stringify(v[f.name]), processInstanceKey: String(100 + i), scopeKey: String(100 + i), variableKey: "v", isTruncated: false }]
               : [],
           );
@@ -1639,5 +1646,54 @@ test("#1299 a failed start with NO instance is retried only after the grace conf
     assertEquals(base.instances.length, 1);
     assertEquals(base.instances[0]?.followupReviewClaim, followUpReviewClaimToken("o/r#7", later.toISOString()));
     assertEquals(harvestRow(data)?.review_process_key, "100");
+  });
+});
+
+test("#1299 review: a pre-token (legacy) ACTIVE instance is adopted; a COMPLETED legacy one is not", async () => {
+  await withData(async (data) => {
+    await seedMergedPr(data, 7);
+    const fake = fakeGithub({ body: "Follow-up: #12" });
+    const base = deps(fake, { repoPolicy: async () => "task" });
+    await pollFollowUps(data, base.deps);
+    // Strip the token to model an instance started by the pre-#1299 code, and drop the recorded key.
+    delete base.instances[0]?.followupReviewClaim;
+    data.source().db.run("UPDATE followup_harvests SET review_process_key = NULL WHERE pr_key = 'o/r#7'");
+    const later = new Date(NOW.getTime() + FOLLOWUP_REVIEW_RECONCILE_GRACE_MS + 60_000);
+    await pollFollowUps(data, { ...base.deps, now: later });
+    assertEquals(base.instances.length, 1);
+    assertEquals(harvestRow(data)?.review_process_key, "100");
+    // A completed legacy instance is an earlier review, never adopted: the claim is released and restarted.
+    base.completed.add("100");
+    data.source().db.run("UPDATE followup_harvests SET review_process_key = NULL WHERE pr_key = 'o/r#7'");
+    await pollFollowUps(data, { ...base.deps, now: new Date(later.getTime() + FOLLOWUP_REVIEW_RECONCILE_GRACE_MS + 60_000) });
+    assertEquals(base.instances.length, 2);
+  });
+});
+
+test("#1299 review: a review completed BEFORE reconciliation records its key applies via its claim token", async () => {
+  await withData(async (data) => {
+    await seedMergedPr(data, 7);
+    const fake = fakeGithub({ body: "Follow-up: #12" });
+    const base = deps(fake, { repoPolicy: async () => "task" });
+    await pollFollowUps(data, base.deps);
+    const token = String(base.instances[0]?.followupReviewClaim);
+    data.source().db.run("UPDATE followup_harvests SET review_process_key = NULL WHERE pr_key = 'o/r#7'");
+    // No / wrong token: stays retryable instead of completing with zero counts.
+    throws(() => recordReviewDecisions(data, "o/r#7", { dispatch: "#12", hold: "", close: "" }, NOW, "100"), ReviewClaimUnreconciledError);
+    throws(() => recordReviewDecisions(data, "o/r#7", { dispatch: "#12", hold: "", close: "" }, NOW, "100", "o/r#7@other"), ReviewClaimUnreconciledError);
+    assertEquals(recordReviewDecisions(data, "o/r#7", { dispatch: "#12", hold: "", close: "" }, NOW, "100", token), { approved: 1, held: 0, close: 0 });
+    assertEquals(harvestRow(data)?.review_process_key, "100");
+  });
+});
+
+test("#1299 review: each claim is stamped from a live clock, not the pass-start time", async () => {
+  await withData(async (data) => {
+    await seedMergedPr(data, 7);
+    const fake = fakeGithub({ body: "Follow-up: #12" });
+    const base = deps(fake, { repoPolicy: async () => "task" });
+    const before = Date.now();
+    await pollFollowUps(data, { ...base.deps, now: undefined });
+    const claimed = Date.parse(String(harvestRow(data)?.review_claimed_at));
+    assert(claimed >= before);
   });
 });

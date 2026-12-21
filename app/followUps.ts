@@ -408,7 +408,7 @@ export interface FollowUpGithub {
 
 export interface FollowUpPassDeps {
   github: FollowUpGithub;
-  engine: Pick<EngineClient, "createInstance" | "searchVariables">;
+  engine: Pick<EngineClient, "createInstance" | "searchVariables" | "searchProcessInstances">;
   /** The repo's default policy (merge-protocol `followUps`); null when unset. MUST throw when the
    *  descriptor is unreadable, so the harvest retries instead of persisting a wrong default. */
   repoPolicy(repo: string): Promise<FollowUpPolicy | null>;
@@ -450,7 +450,11 @@ export async function pollFollowUps(data: DataLayer, deps: FollowUpPassDeps): Pr
       log(`follow-ups: harvest of ${pr.pr_key} failed: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
-  const reviews = await openReviewTasks(data, deps, now, log);
+  // Issue #1299 review: claim stamps and grace ages read a LIVE clock, not the pass-start `now`, so slow
+  // harvest work earlier in the pass can never consume a fresh claim's consistency grace.
+  const fixedNow = deps.now;
+  const clock = fixedNow ? () => fixedNow : () => new Date();
+  const reviews = await openReviewTasks(data, deps, clock, log);
   const configured = deps.repoConfigured ?? ((repo: string) => repoKnown(data, repo));
   const autoDispatchOn = async (r: FollowUpRow): Promise<boolean> => {
     const pr = parsePr(r.pr_key);
@@ -669,7 +673,7 @@ export function followUpReviewClaimToken(prKey: string, claimedAt: string): stri
  *  claim's token is ADOPTED (its key recorded); a claim past the grace with NO such instance is released so
  *  this pass starts it afresh; an unreadable engine leaves the claim untouched (retry next pass) — a claim
  *  is never released without confirming that no instance exists, so a lost start never duplicates. */
-async function reconcileReviewClaims(data: DataLayer, deps: FollowUpPassDeps, now: Date, log: (m: string) => void): Promise<void> {
+async function reconcileReviewClaims(data: DataLayer, deps: FollowUpPassDeps, clock: () => Date, log: (m: string) => void): Promise<void> {
   const db = data.source().db;
   const unfinished = db.all<{ pr_key: string; review_claimed_at: string }>(
     "SELECT pr_key, review_claimed_at FROM followup_harvests WHERE review_claimed_at IS NOT NULL AND review_process_key IS NULL AND reviewed_at IS NULL",
@@ -680,6 +684,10 @@ async function reconcileReviewClaims(data: DataLayer, deps: FollowUpPassDeps, no
     try {
       const vars = await deps.engine.searchVariables({ name: FOLLOWUP_REVIEW_CLAIM_VAR, value: JSON.stringify(token) });
       found = vars.find((v) => v.name === FOLLOWUP_REVIEW_CLAIM_VAR && v.value === JSON.stringify(token))?.processInstanceKey;
+      // A claim made before the token existed (an upgrade mid-claim) has a live instance carrying only
+      // `followupPrKey`: adopt an ACTIVE token-less instance of this PR — a completed one is an earlier,
+      // already-applied review and is never adopted.
+      found ??= await findLegacyReviewInstance(deps.engine, pr_key);
     } catch (err) {
       log(`follow-ups: review claim for ${pr_key} unverifiable, retrying next pass: ${err instanceof Error ? err.message : String(err)}`);
       continue;
@@ -692,11 +700,24 @@ async function reconcileReviewClaims(data: DataLayer, deps: FollowUpPassDeps, no
       ]);
       continue;
     }
-    const age = now.getTime() - Date.parse(review_claimed_at);
+    const age = clock().getTime() - Date.parse(review_claimed_at);
     if (!Number.isFinite(age) || age >= FOLLOWUP_REVIEW_RECONCILE_GRACE_MS) {
       db.run("UPDATE followup_harvests SET review_claimed_at = NULL WHERE pr_key = ? AND review_claimed_at = ? AND review_process_key IS NULL", [pr_key, review_claimed_at]);
     }
   }
+}
+
+/** Issue #1299 review: an ACTIVE `followup-review` instance of this PR that predates the claim token. */
+async function findLegacyReviewInstance(engine: FollowUpPassDeps["engine"], prKey: string): Promise<string | undefined> {
+  const vars = await engine.searchVariables({ name: "followupPrKey", value: JSON.stringify(prKey) });
+  const keys = [...new Set(vars.filter((v) => v.name === "followupPrKey" && v.value === JSON.stringify(prKey)).map((v) => String(v.processInstanceKey)))];
+  for (const key of keys) {
+    const claim = await engine.searchVariables({ processInstanceKey: key, name: FOLLOWUP_REVIEW_CLAIM_VAR });
+    if (claim.some((v) => v.name === FOLLOWUP_REVIEW_CLAIM_VAR)) continue;
+    const snap = await engine.searchProcessInstances({ processInstanceKeys: [key] });
+    if (snap.find((p) => String(p.processInstanceKey) === key)?.state === "ACTIVE") return key;
+  }
+  return undefined;
 }
 
 /** The engine variable carrying {@link followUpReviewClaimToken}. */
@@ -706,15 +727,15 @@ export const FOLLOWUP_REVIEW_CLAIM_VAR = "followupReviewClaim";
  *  concurrent/replayed pass never opens a second task; the instance key is persisted after. An unfinished
  *  claim is reconciled against the engine first (issue #1299), and a failed start KEEPS its claim — the
  *  start may have succeeded with its response lost — so only the reconcile (no instance found) releases it. */
-async function openReviewTasks(data: DataLayer, deps: FollowUpPassDeps, now: Date, log: (m: string) => void): Promise<number> {
+async function openReviewTasks(data: DataLayer, deps: FollowUpPassDeps, clock: () => Date, log: (m: string) => void): Promise<number> {
   const db = data.source().db;
-  await reconcileReviewClaims(data, deps, now, log);
+  await reconcileReviewClaims(data, deps, clock, log);
   const pending = db.all<{ pr_key: string }>(
     "SELECT DISTINCT f.pr_key FROM followups f JOIN followup_harvests h ON h.pr_key = f.pr_key WHERE f.status = 'review' AND h.review_claimed_at IS NULL",
   );
   let opened = 0;
-  const claimedAt = now.toISOString();
   for (const { pr_key } of pending) {
+    const claimedAt = clock().toISOString();
     const claim = db.run("UPDATE followup_harvests SET review_claimed_at = ? WHERE pr_key = ? AND review_claimed_at IS NULL", [claimedAt, pr_key]);
     if (claim.changes === 0) continue;
     const rows = followUpsForPr(data, pr_key).filter((r) => r.status === "review");
@@ -778,6 +799,14 @@ export function parseRefList(s: string, repo: string): string[] {
   return out;
 }
 
+/** Issue #1299 review: the review task's claim is not yet reconciled to an instance key — retry the job. */
+export class ReviewClaimUnreconciledError extends Error {
+  constructor(prKey: string) {
+    super(`pr.followups-apply: review claim for ${prKey} not yet reconciled to an instance; retrying`);
+    this.name = "ReviewClaimUnreconciledError";
+  }
+}
+
 /** Record the review task's decisions (the `pr.followups-apply` worker). Idempotent: only `review`
  *  rows move, so a redelivered job is a no-op. When `reviewProcessKey` is given (the worker always passes
  *  its job's instance key) the decisions apply ONLY if that instance is the PR's CURRENT, not-yet-reviewed
@@ -788,12 +817,31 @@ export function recordReviewDecisions(
   lists: { dispatch: string; hold: string; close: string },
   now: Date = new Date(),
   reviewProcessKey?: string,
+  claimToken?: string,
 ): Record<string, number> {
   const pr = parsePr(prKey);
   if (reviewProcessKey !== undefined) {
-    const current = data
-      .source()
-      .db.all<{ review_process_key: string | null; reviewed_at: string | null }>("SELECT review_process_key, reviewed_at FROM followup_harvests WHERE pr_key = ?", [prKey])[0];
+    const db = data.source().db;
+    const current = db.all<{ review_process_key: string | null; review_claimed_at: string | null; reviewed_at: string | null }>(
+      "SELECT review_process_key, review_claimed_at, reviewed_at FROM followup_harvests WHERE pr_key = ?",
+      [prKey],
+    )[0];
+    if (current && !current.reviewed_at && current.review_process_key === null && current.review_claimed_at !== null) {
+      // Issue #1299 review: the review completed before reconciliation recorded its key (a lost start
+      // response). The claim token proves this instance IS the current claim: adopt it and apply. Without
+      // a matching token (a pre-token instance), stay retryable until the reconcile adopts it — never
+      // complete with zero counts and silently drop the operator's decisions.
+      if (claimToken !== undefined && claimToken === followUpReviewClaimToken(prKey, current.review_claimed_at)) {
+        db.run("UPDATE followup_harvests SET review_process_key = ? WHERE pr_key = ? AND review_claimed_at = ? AND review_process_key IS NULL", [
+          reviewProcessKey,
+          prKey,
+          current.review_claimed_at,
+        ]);
+        current.review_process_key = reviewProcessKey;
+      } else {
+        throw new ReviewClaimUnreconciledError(prKey);
+      }
+    }
     if (!current || current.reviewed_at || current.review_process_key === null || String(current.review_process_key) !== reviewProcessKey) {
       return { approved: 0, held: 0, close: 0 };
     }
