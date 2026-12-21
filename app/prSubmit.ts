@@ -1094,9 +1094,9 @@ async function submitPrCritical(
         status: existing.status,
         current_round: existing.current_round,
         process_key: existing.process_key,
-        // Run-scoped nudge state (completed head / draft-toggle marker) is restored with ownership. The
-        // close+reopen intent is not here: it lives in `pr_close_intents`, keyed by PR (issue #1782).
-        fresh_head_run_head: existing.fresh_head_run_head ?? null,
+        // `fresh_head_run_head` (nudge state) is deliberately NOT snapshotted: `reopenRow` never writes
+        // it, so restoring a stale copy would erase a nudge completed while this submit was in flight
+        // (PR #1791 review). The close+reopen intent lives in `pr_close_intents`, keyed by PR (#1782).
         // Restore the merge-policy projection WITH ownership (PR #950 review): a rollback that put the
         // old `process_key` back but kept the failed run's policy would serve a mismatched policy as
         // authoritative (`stale: false`) in `/status`.

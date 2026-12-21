@@ -2078,6 +2078,54 @@ test("submitPr handoffFrom: a stale hand-off against a settled row is fenced, a 
   });
 });
 
+// PR #1791 review: `reopenRow` never writes `fresh_head_run_head`, so a failed resubmission's rollback
+// must not restore a stale snapshot of it — a nudge completed while the submit was in flight would
+// be erased, and the next waiting pass could close/reopen the same SHA again.
+test("submitPr rollback never restores a stale fresh_head_run_head over a concurrently completed nudge (#1782)", async () => {
+  await withGithubOff(async () => {
+    const PR_KEY = "owner/repo#81";
+    const stores: Record<string, { rows: any[]; key: string }> = {
+      pull_requests: {
+        rows: [{ pr_key: PR_KEY, repo: "owner/repo", number: 81, url: "https://github.com/owner/repo/pull/81", title: "t", status: "waiting_merge", current_round: 4, process_key: "PI-MERGE", fresh_head_run_head: "old-head" }],
+        key: "pr_key",
+      },
+      escalations: { rows: [], key: "id" },
+      pr_adjudications: { rows: [], key: "id" },
+      pr_dependencies: { rows: [], key: "pr_key" },
+    };
+    const open = () => {
+      const real = memOpen(stores);
+      return {
+        ...real,
+        exec: async (sql: string, ...rest: unknown[]) => {
+          if (/DELETE FROM "pr_adjudications"/.test(sql)) {
+            // A nudge completes for the new head while the submission is in flight.
+            stores.pull_requests.rows[0].fresh_head_run_head = "new-head";
+            throw new Error("boom: reset failed");
+          }
+          return (real as any).exec(sql, ...rest);
+        },
+      };
+    };
+    const data = { table: withTrackingViews((name: string, key: string) => memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)), open } as any;
+    const engine = {
+      createInstance: async () => ({ processInstanceKey: "PI-CONV-1" }),
+      cancelInstance: async () => {},
+    } as any;
+    const parsed = { repo: "owner/repo", number: 81, url: "https://github.com/owner/repo/pull/81", prKey: PR_KEY };
+    let threw = false;
+    try {
+      await submitPr(data, engine, parsed, [], undefined, false, null, false, false, true, "PI-MERGE");
+    } catch {
+      threw = true;
+    }
+    assertEquals(threw, true);
+    const row = stores.pull_requests.rows[0];
+    assertEquals(row.process_key, "PI-MERGE");
+    assertEquals(row.fresh_head_run_head, "new-head", "the completed nudge survives the rollback");
+  });
+});
+
 // Issue #941 review: if the adjudication reset fails AFTER the atomic reopen advanced `process_key`
 // to the new convergence instance, the rollback cancels that instance — but leaving its key on the
 // row would make the cancelled run the row's "owner". Once tracking derives `abandoned`, the stale
