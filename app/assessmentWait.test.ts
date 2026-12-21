@@ -29,6 +29,7 @@ const RESPONSES: Record<string, Output> = {
   "pr.persist-round": {},
   "pr.progress-check": { progressed: true, huskRetries: 0, huskRetry: false, ciRed: false, prGone: "" },
   "senior:scope-classify": { scopeBlocked: false, scopeBlockReason: "" },
+  "pr.scope-rulings": {},
   "pr.finalize": {},
   "pr.persist-escalation": { escalated: true },
   "pr.answer-escalation": {},

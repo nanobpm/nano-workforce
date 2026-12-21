@@ -19,6 +19,7 @@ const BASE: Record<string, Output> = {
   "pr.progress-check": { progressed: true },
   "pr.converge-gate": { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false },
   "senior:scope-classify": { scopeBlocked: false, scopeBlockReason: "" },
+  "pr.scope-rulings": {},
   "pr.finalize": {},
   "pr.persist-escalation": { escalated: true },
   "pr.answer-escalation": {},

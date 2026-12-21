@@ -32,6 +32,7 @@ const JOB_TYPES = [
   "pr.progress-check",
   "pr.converge-gate",
   "senior:scope-classify",
+  "pr.scope-rulings",
   "pr.finalize",
   "pr.persist-escalation",
   "pr.answer-escalation",
@@ -49,6 +50,7 @@ const DEFAULTS: Record<string, Responder> = {
   "pr.progress-check": { progressed: true },
   "pr.converge-gate": { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false },
   "senior:scope-classify": { scopeBlocked: false, scopeBlockReason: "" },
+  "pr.scope-rulings": {},
   "pr.finalize": {},
   "pr.persist-escalation": { escalated: true },
   "pr.answer-escalation": {},
@@ -352,4 +354,16 @@ test("#1794: sequential operator rulings for two closing issues BOTH reach the c
   assertEquals(rulings.map((r) => r.answer), ["Close #1960, rest is a non-goal", "Close #1961 too"]);
   assert(rulings.every((r) => r.answeredBy === "operator" && r.material !== null), "each keeps its provenance and material fingerprint");
   assertEquals(completions(engine, "persist-converged"), 1);
+});
+
+test("#1794 review: the classifier reads the LIVE view pr.scope-rulings rebuilds, not the cached process vars", async () => {
+  const { engine, seen } = await boot(
+    { "pr.scope-rulings": { scopeRulings: null, scopeAnswer: null, scopeAnsweredBy: null } },
+    { scopeAnswer: "revoked ruling", scopeAnsweredBy: "operator", scopeRulings: '[{"key":"k","issue":1,"material":"m","answer":"close","answeredBy":"operator","question":"q"}]' },
+  );
+  assertThatInstance(engine, byProcessId("convergence-loop")).hasNoIncident();
+  assertEquals(seen["pr.scope-rulings"][0]?.scopeAnswer, "revoked ruling");
+  const cls = seen["senior:scope-classify"][0];
+  assertEquals(cls?.scopeAnswer ?? null, null);
+  assertEquals(cls?.scopeRulings ?? null, null);
 });

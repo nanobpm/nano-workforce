@@ -1251,8 +1251,13 @@ test("gw-converge-gate default arm routes to the scope classifier (not straight 
   assertStringIncludes(gw[0], 'default="f_convergeOk"');
   const ok = flowElement("f_convergeOk");
   assert(ok, "f_convergeOk flow missing");
-  // #1023: via the pre-dispatch PR-liveness gate, whose open/default arm reaches the classifier.
-  assertStringIncludes(ok, 'targetRef="liveness-scope"');
+  // #1794 review: first rebuild the scope rulings from live adjudications, then (#1023) the
+  // pre-dispatch PR-liveness gate, whose open/default arm reaches the classifier.
+  assertStringIncludes(ok, 'targetRef="scope-rulings"');
+  const rebuild = flowElement("f_toLivenessScope");
+  assert(rebuild, "f_toLivenessScope flow missing");
+  assertStringIncludes(rebuild, 'sourceRef="scope-rulings"');
+  assertStringIncludes(rebuild, 'targetRef="liveness-scope"');
   assert(!/conditionExpression/.test(ok), "the default arm must carry no conditionExpression");
   const live = flowElement("f_scopeLive");
   assert(live, "f_scopeLive flow missing");

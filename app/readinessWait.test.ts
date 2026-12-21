@@ -863,6 +863,7 @@ const COMMON: Record<string, (n: number) => JobOut> = {
   "pr.liveness-check": () => ({ prGone: "" }),
   "pr.persist-round": () => ({}),
   "senior:scope-classify": () => ({ scopeBlocked: false, scopeBlockReason: "" }),
+  "pr.scope-rulings": () => ({}),
   "pr.finalize": () => ({}),
   "pr.persist-escalation": () => ({ escalated: true }),
   "pr.answer-escalation": () => ({}),

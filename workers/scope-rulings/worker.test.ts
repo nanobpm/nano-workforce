@@ -1,0 +1,76 @@
+// Issue #1794 review: the scope classifier's ruling view is rebuilt from LIVE `pr_adjudications`
+// before every classifier run, never trusted from the process-scoped caches.
+import { test } from "node:test";
+import { assertEquals } from "#test-assert";
+import { adjudicationFingerprint, type PrAdjudicationRow, rebuildScopeRulings } from "../../app/adjudications.ts";
+import { parseScopeRulings, recordScopeRuling, scopeRulingQuestion } from "../../app/scopeRuling.ts";
+
+const q = (issue: number) => scopeRulingQuestion({ repo: "o/r", prNumber: 1, req: { issue, remainder: "CLI deferred", evidence: [] } });
+const ctx = (answer: string, question: string) => `${answer}\n\n---\nRuling context (the scope question this answer decided; honour it only for the same affected issue and material scope):\n${question}`;
+
+let nextId = 1;
+function row(question: string, answer: string, over: Partial<PrAdjudicationRow> = {}): PrAdjudicationRow {
+  return {
+    id: nextId++,
+    pr_key: "o/r#1",
+    question_fingerprint: adjudicationFingerprint(question),
+    answer,
+    adjudicated_by: "op",
+    adjudicated_kind: "human",
+    adjudicated_at: "2026-01-01T00:00:00Z",
+    invalidated_at: null,
+    source_completion_id: null,
+    ...over,
+  };
+}
+
+test("a reverted (tombstoned) ruling is dropped from the ledger AND the legacy scopeAnswer", () => {
+  const ledger = recordScopeRuling(null, { question: q(12), answer: "close it", answeredBy: "operator" });
+  const view = rebuildScopeRulings([row(q(12), "close it", { invalidated_at: "2026-01-02T00:00:00Z" })], parseScopeRulings(ledger).map((e) => e.question), {
+    scopeAnswer: ctx("close it", q(12)),
+    scopeAnsweredBy: "operator",
+  });
+  assertEquals(view, { scopeRulings: null, scopeAnswer: null, scopeAnsweredBy: null });
+});
+
+test("a ruling with no adjudication row at all is dropped (fails closed)", () => {
+  const ledger = recordScopeRuling(null, { question: q(12), answer: "close it", answeredBy: "operator" });
+  const view = rebuildScopeRulings([], parseScopeRulings(ledger).map((e) => e.question), { scopeAnswer: "close it", scopeAnsweredBy: "operator" });
+  assertEquals(view, { scopeRulings: null, scopeAnswer: null, scopeAnsweredBy: null });
+});
+
+test("a live legacy scopeAnswer is kept verbatim", () => {
+  const view = rebuildScopeRulings([row(q(12), "close it")], [], { scopeAnswer: ctx("close it", q(12)), scopeAnsweredBy: "operator" });
+  assertEquals(view.scopeAnswer, ctx("close it", q(12)));
+  assertEquals(view.scopeAnsweredBy, "operator");
+});
+
+test("the live row's answer wins over an older answer re-folded into the cached ledger (auto-apply overwrite)", () => {
+  // The cache holds the stale auto-applied answer; the store holds the operator's newer correction.
+  const stale = recordScopeRuling(null, { question: q(12), answer: "keep it open", answeredBy: "operator" });
+  const view = rebuildScopeRulings([row(q(12), "close it, rest is a non-goal")], parseScopeRulings(stale).map((e) => e.question), {});
+  const entries = parseScopeRulings(view.scopeRulings);
+  assertEquals(entries.length, 1);
+  assertEquals(entries[0]?.answer, "close it, rest is a non-goal");
+  assertEquals(entries[0]?.answeredBy, "operator");
+});
+
+test("a live operator ruling the cache lost (crash before the result persisted) is restored from the escalation question", () => {
+  const view = rebuildScopeRulings([row(q(12), "close it"), row(q(13), "part of")], [q(12), q(13)], {});
+  const entries = parseScopeRulings(view.scopeRulings);
+  assertEquals(entries.map((e) => [e.issue, e.answer]).sort(), [
+    [12, "close it"],
+    [13, "part of"],
+  ]);
+});
+
+test("an agent-kind adjudication never becomes a ledger ruling", () => {
+  const view = rebuildScopeRulings([row(q(12), "close it", { adjudicated_kind: "agent" })], [q(12)], {});
+  assertEquals(view.scopeRulings, null);
+});
+
+test("non-scope escalation questions never enter the ledger", () => {
+  const other = "Should getUser() throw or return null?";
+  const view = rebuildScopeRulings([row(other, "throw")], [other], {});
+  assertEquals(view.scopeRulings, null);
+});

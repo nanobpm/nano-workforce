@@ -22,7 +22,8 @@
 import type { DataLayer, GatewayDataSource } from "@nanobpm/urban";
 import { isUniqueConstraintFence } from "./dbFence.ts";
 import { questionFingerprint } from "./github.ts";
-import { scopeAdjudicationFingerprint } from "./scopeRuling.ts";
+import { SCOPE_ESCALATION_PREFIX } from "./scopeDecision.ts";
+import { parseScopeRulingMarker, type ScopeRulingEntry, scopeAdjudicationFingerprint, scopeRulingKey } from "./scopeRuling.ts";
 import { isWorkspaceFaultQuestion } from "./workspaceFault.ts";
 
 /** One durable human adjudication of a convergence question, keyed by `(pr_key, question_fingerprint)`
@@ -394,4 +395,67 @@ export async function invalidateAdjudicationByCompletion(data: DataLayer, comple
     `UPDATE "pr_adjudications" SET "invalidated_at" = ? WHERE "source_completion_id" = ? AND "invalidated_at" IS NULL`,
     [new Date().toISOString(), completionId],
   );
+}
+
+/** The scope-ruling view the `pr.scope-rulings` task hands the classifier (issue #1794). */
+export interface ScopeRulingsView {
+  /** The ledger (`ScopeRulingEntry[]` as JSON), or null when no live ruling remains. */
+  scopeRulings: string | null;
+  scopeAnswer: string | null;
+  scopeAnsweredBy: string | null;
+}
+
+const RULING_CONTEXT_SEP = "\n\n---\nRuling context";
+
+/** Whether a durable adjudication row is LIVE: a non-blank answer and no tombstone. */
+function isLiveRow(r: PrAdjudicationRow): boolean {
+  return typeof r.answer === "string" && r.answer.trim() !== "" && (r.invalidated_at == null || r.invalidated_at.trim() === "");
+}
+
+/** Pure: rebuild the classifier's scope-ruling view from the LIVE `pr_adjudications` rows (issue #1794
+ *  review) instead of trusting process-scoped copies. The process variables are only caches: a human can
+ *  revert an auto-applied answer (tombstoning its row), and an auto-apply or a crash-retry of
+ *  `pr.answer-escalation` can re-fold an older answer into the cached ledger. The durable row is the one
+ *  source of truth for "what is currently decided", so:
+ *   • every ledger entry is re-derived from a live, OPERATOR (`human`-kind) row: its `answer` is the row's
+ *     (the newest decision for that fingerprint wins), never the cached one;
+ *   • a tombstoned, agent-kind or missing row drops the entry (a revoked ruling never passes the gate);
+ *   • a live operator scope row the cache lost (e.g. a crash between retiring the escalation and the
+ *     engine persisting the result) is restored, its decided question taken from the escalation it settled;
+ *   • the legacy `scopeAnswer` is dropped when the question in its "Ruling context" no longer has a live row.
+ *  `questions` are known decided question texts (prior ledger entries + the PR's escalation rows). */
+export function rebuildScopeRulings(
+  rows: readonly PrAdjudicationRow[],
+  questions: readonly string[],
+  prior: { scopeAnswer?: string | null; scopeAnsweredBy?: string | null },
+): ScopeRulingsView {
+  const live = new Map<string, PrAdjudicationRow>();
+  for (const r of rows) if (isLiveRow(r)) live.set(r.question_fingerprint, r);
+  const entries = new Map<string, ScopeRulingEntry>();
+  for (const raw of questions) {
+    const question = raw.trim();
+    if (question === "") continue;
+    const isScope = question.startsWith(SCOPE_ESCALATION_PREFIX) || scopeAdjudicationFingerprint(question) !== undefined;
+    if (!isScope) continue;
+    const row = live.get(adjudicationFingerprint(question));
+    if (row === undefined || row.adjudicated_kind !== "human" || typeof row.answer !== "string") continue;
+    const key = scopeRulingKey(question);
+    const marker = parseScopeRulingMarker(question);
+    entries.set(key, { key, issue: marker?.issue ?? null, material: marker?.material ?? null, answer: row.answer.trim(), answeredBy: "operator", question });
+  }
+  const ledger = [...entries.values()];
+  let scopeAnswer = typeof prior.scopeAnswer === "string" && prior.scopeAnswer.trim() !== "" ? prior.scopeAnswer : null;
+  let scopeAnsweredBy = scopeAnswer === null ? null : (prior.scopeAnsweredBy ?? null);
+  if (scopeAnswer !== null) {
+    const at = scopeAnswer.indexOf(RULING_CONTEXT_SEP);
+    const ctx = at < 0 ? "" : scopeAnswer.slice(at + RULING_CONTEXT_SEP.length);
+    const nl = ctx.indexOf("\n");
+    const decided = nl < 0 ? "" : ctx.slice(nl + 1).trim();
+    // An answer with no decided question cannot be checked against the store: fail closed (drop it).
+    if (decided === "" || !live.has(adjudicationFingerprint(decided))) {
+      scopeAnswer = null;
+      scopeAnsweredBy = null;
+    }
+  }
+  return { scopeRulings: ledger.length === 0 ? null : JSON.stringify(ledger), scopeAnswer, scopeAnsweredBy };
 }
