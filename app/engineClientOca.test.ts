@@ -288,3 +288,20 @@ test("gatewayOnlyFetch meters only engine-gateway requests; OAuth token traffic 
   assertEquals(metered.length, 3);
   assertEquals(plain, ["http://auth.example.com/oauth/token", "http://engine.example.com/v2x/elsewhere", "http://engine.example.com/oauth/token"]);
 });
+
+test("gatewayOnlyFetch never meters the configured OAuth token URL, even under the gateway prefix (#1536)", async () => {
+  const metered: string[] = [];
+  const plain: string[] = [];
+  const f = gatewayOnlyFetch(
+    "http://engine.example.com/v2",
+    async (i) => (metered.push(String(i instanceof Request ? i.url : i)), new Response("{}")),
+    async (i) => (plain.push(String(i instanceof Request ? i.url : i)), new Response("{}")),
+    ["http://engine.example.com/v2/oauth/token"],
+  );
+  await f("http://engine.example.com/v2/oauth/token");
+  await f(new Request("http://engine.example.com/v2/oauth/token/"));
+  await f(new URL("http://engine.example.com/v2/oauth/token?grant=x"));
+  await f("http://engine.example.com/v2/process-instances/search");
+  assertEquals(plain.length, 3);
+  assertEquals(metered, ["http://engine.example.com/v2/process-instances/search"]);
+});

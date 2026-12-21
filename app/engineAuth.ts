@@ -151,7 +151,11 @@ type CreateClientSeam = NonNullable<Parameters<typeof createNanoSdkEngineClient>
  *  transport tracking). Throws when the wrapped client no longer satisfies urban's seam. */
 export function meteredEngineClientFactory(opts: Omit<EngineClientOptions, "fetch">, wrap: (client: SdkClient) => unknown = (c) => c): CreateClientSeam {
   return ({ fetch }) => {
-    const built = createAuthenticatedEngineClient(fetch ? { ...opts, fetch: gatewayOnlyFetch(opts.restAddress, fetch) } : opts);
+    const oauthUrl = (opts.env ?? process.env).CAMUNDA_OAUTH_URL;
+    const unmetered = oauthUrl ? [oauthUrl] : [];
+    const built = createAuthenticatedEngineClient(
+      fetch ? { ...opts, fetch: gatewayOnlyFetch(opts.restAddress, fetch, undefined, unmetered) } : opts,
+    );
     const client = wrap(built.client);
     if (!isNanoSdkClient(client)) throw new Error("engine SDK client does not implement the urban NanoSdkClient seam");
     setEngineAuth(built.auth);
@@ -163,11 +167,21 @@ type FetchFn = (input: RequestInfo | URL, init?: RequestInit) => Promise<Respons
 
 /** Route ONLY engine-gateway requests (URLs under `restAddress`) through the measuring fetch; any
  *  other request the SDK sends through the injected fetch — the OAuth token endpoint above all —
- *  goes through the unmetered global fetch, so it never charges the gateway byte budget (#1536). */
-export function gatewayOnlyFetch(restAddress: string, metered: FetchFn, plain: FetchFn = (i, n) => globalThis.fetch(i, n)): FetchFn {
+ *  goes through the unmetered global fetch, so it never charges the gateway byte budget (#1536).
+ *  `unmeteredUrls` (the configured OAuth token URL) are excluded FIRST, so a token endpoint a reverse
+ *  proxy serves under the gateway prefix (e.g. `/v2/oauth/token`) is still never metered. */
+export function gatewayOnlyFetch(
+  restAddress: string,
+  metered: FetchFn,
+  plain: FetchFn = (i, n) => globalThis.fetch(i, n),
+  unmeteredUrls: readonly string[] = [],
+): FetchFn {
   const base = restAddress.replace(/\/+$/, "");
+  const stripQuery = (u: string) => u.replace(/[?#].*$/, "").replace(/\/+$/, "");
+  const excluded = new Set(unmeteredUrls.map(stripQuery).filter((u) => u !== ""));
   return (input, init) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (excluded.has(stripQuery(url))) return plain(input, init);
     const onGateway = url === base || url.startsWith(`${base}/`) || url.startsWith(`${base}?`);
     return onGateway ? metered(input, init) : plain(input, init);
   };
