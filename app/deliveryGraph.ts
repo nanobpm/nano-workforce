@@ -431,7 +431,7 @@ export const AGENT_SLA_CHECK_RESULT_VARS = ["agentSlaExpired", "agentSlaReason"]
 export const AGENT_QUEUE_WAIT_RESULT_VARS = ["agentQueueStarved", "agentQueueReason"] as const;
 
 /** The subProcess **config** variables a `connector` node seeds (see {@link AGENT_CONFIG_VARS}). */
-export const CONNECTOR_CONFIG_VARS = ["target", "dedupeKey", "payload", "nodeTimeout"] as const;
+export const CONNECTOR_CONFIG_VARS = ["target", "dedupeKey", "payload", "handoffLocks", "nodeTimeout"] as const;
 
 /** The subProcess **config** variables a `wait` node seeds. A `wait` emit's source is NOT the fact's own
  * name ({@link factSourceVar} maps it to `mergedSha`/`prCount`/`resolvedArtifact`/`detail`), so these do

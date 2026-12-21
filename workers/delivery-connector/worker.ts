@@ -23,7 +23,7 @@ import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { type ParsedPr, parsePr } from "../../app/prParse.ts";
 import { isPrSettled } from "../../app/prProjection.ts";
 import { submitPr } from "../../app/prSubmit.ts";
-import { releaseRepoLock } from "../../app/repoLockStore.ts";
+import { releaseRepoLock, transferRepoLockToPr } from "../../app/repoLockStore.ts";
 import { MAX_ROUNDS } from "../../app/serviceConfig.ts";
 
 // Typed off the compiled `connector` subProcess ioMapping (a RUNTIME-generated definition, so there is
@@ -55,10 +55,19 @@ export function readHandoffLocks(raw: unknown): { repo: string; runKey: string }
  * (`implicitHolders`), so release the feeding steps' hold-to-end locks. Keeping them until the graph ends
  * deadlocks `A → converge-merge → wait(merged) → B`: a queued exclusive (writer priority) blocks B, while
  * A's hold is only freed when the graph ends. Fenced on this graph instance; idempotent on redelivery. */
-async function handOffLocks(app: Parameters<AppJobHandler<In, ConnectorDispatchResult>>[1], locks: readonly { repo: string; runKey: string }[], processKey: string | null): Promise<void> {
+async function handOffLocks(
+  app: Parameters<AppJobHandler<In, ConnectorDispatchResult>>[1],
+  locks: readonly { repo: string; runKey: string }[],
+  processKey: string | null,
+  prKey: string | null,
+): Promise<void> {
   for (const l of locks) {
-    const { released, granted } = await releaseRepoLock(app.data, app.engine, { repo: l.repo, runKey: l.runKey, processKey });
-    app.log.info("delivery-connector: handed off step lock to the enrolled PR", { runKey: l.runKey, repo: l.repo, released, granted });
+    // Transfer the GRANTED hold to the enrolled PR atomically (PR #1788 review): a bare release would let
+    // an exclusive queued ahead of the PR's own acquire in before the PR settles.
+    const out = prKey
+      ? await transferRepoLockToPr(app.data, app.engine, { repo: l.repo, runKey: l.runKey, processKey, prKey })
+      : { transferred: false, ...(await releaseRepoLock(app.data, app.engine, { repo: l.repo, runKey: l.runKey, processKey })) };
+    app.log.info("delivery-connector: handed off step lock", { runKey: l.runKey, repo: l.repo, prKey, ...out });
   }
 }
 
@@ -208,7 +217,7 @@ const handler: AppJobHandler<In, ConnectorDispatchResult> = async (job, app) => 
     if (skippedFrom) {
       const detail = `skipped — upstream ${skippedFrom.join(", ")} skipped (no PR to enroll)`;
       app.log.info("delivery-connector: skipped", { target, detail });
-      await handOffLocks(app, readHandoffLocks(job.variables.handoffLocks), job.processInstanceKey == null ? null : String(job.processInstanceKey));
+      await handOffLocks(app, readHandoffLocks(job.variables.handoffLocks), job.processInstanceKey == null ? null : String(job.processInstanceKey), null);
       return {
         connectorOutcome: "skipped",
         connectorDedupeKey: connectorDedupeKey({ dedupeKey: job.variables.dedupeKey ?? null, processInstanceKey: job.processInstanceKey ?? null, elementId: job.elementId ?? null }) ?? "",
@@ -286,7 +295,7 @@ const handler: AppJobHandler<In, ConnectorDispatchResult> = async (job, app) => 
       : undefined,
   );
   app.log.info("delivery-connector", { target, dedupeKey, outcome: result.connectorOutcome });
-  if (converge) await handOffLocks(app, readHandoffLocks(job.variables.handoffLocks), job.processInstanceKey == null ? null : String(job.processInstanceKey));
+  if (converge) await handOffLocks(app, readHandoffLocks(job.variables.handoffLocks), job.processInstanceKey == null ? null : String(job.processInstanceKey), converge.parsed.prKey);
   return result;
 };
 

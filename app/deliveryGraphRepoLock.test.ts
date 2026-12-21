@@ -11,7 +11,7 @@ import type { DeliveryGraph } from "../nano-generated/api-io.d.ts";
 import { compileDeliveryGraphSemantic, DELIVERY_LOCK_GRANTED_MESSAGE_ID, LOCK_ACQUIRE_JOB_TYPE, LOCK_RELEASE_JOB_TYPE } from "./deliveryGraphCompiler.ts";
 import { buildDeliveryGraphRunRow, DELIVERY_PHASE, deliveryGraphRuns, LAUNCH_CLAIM_TTL_MS, settleEndedRunningRun } from "./deliveryGraphRun.ts";
 import { pollDeliveryGraphPhase } from "./deliveryPasses.ts";
-import { agentStepLockRunKey, agentsFeedingConvergeConnector, convergeHandoffLocks, prepareDeliveryGraph, runDeliveryGraph } from "./deliveryRunner.ts";
+import { agentStepLockRunKey, agentsFeedingConvergeConnector, convergeHandoffLocks, holdToEndDeadlocks, prepareDeliveryGraph, runDeliveryGraph } from "./deliveryRunner.ts";
 import { acquireRepoLock, LOCK_GRANTED_MESSAGE, releaseGraphRunLocksConfirmed, releaseRepoLock, releaseRepoLocksConfirmed } from "./repoLockStore.ts";
 
 const APP_ROOT = resolve(import.meta.dirname, "..");
@@ -260,12 +260,64 @@ test("issue #1372: hand-off locks resolve dotted ids canonically and skip lockle
     nodes: [
       { id: "open.impl", kind: "agent", emits: [{ name: "pr", type: "pr" }] },
       { id: "x", kind: "agent", emits: [{ name: "pr", type: "pr" }] },
-      { id: "cm", kind: "connector", connector: { target: "converge-merge" } },
+      { id: "cm", kind: "connector", connector: { target: "converge-merge", payload: { pr: "open.impl.pr" } } },
+      { id: "cx", kind: "connector", connector: { target: "converge-merge", payload: { pr: "x.pr" } } },
     ],
-    edges: [{ from: "open.impl.pr", to: "cm" }, { from: "x.pr", to: "cm" }],
+    edges: [{ from: "open.impl.pr", to: "cm" }, { from: "x.pr", to: "cm" }, { from: "x.pr", to: "cx" }],
   } as never;
   const m = convergeHandoffLocks(graph, new Set(["open.impl", "x"]), new Map([["open.impl", "o/r"], ["x", null]]), (id) => `k:${id}`);
   assertEquals(m.get("cm"), [{ repo: "o/r", runKey: "k:open.impl" }]);
+  assertEquals(m.get("cx"), undefined, "a lockless producer hands off nothing");
+});
+
+test("PR #1788 review: a connector hands off ONLY the hold of the producer its effective PR binding selects", () => {
+  const graph = {
+    nodes: [
+      { id: "a", kind: "agent", emits: [{ name: "pr", type: "pr" }] },
+      { id: "b", kind: "agent", emits: [{ name: "pr", type: "pr" }] },
+      { id: "cb", kind: "connector", connector: { target: "converge-merge" } },
+      { id: "ca", kind: "connector", connector: { target: "converge-merge", payload: { pr: "a.pr" } } },
+      { id: "amb", kind: "connector", connector: { target: "converge" } },
+      { id: "lit", kind: "connector", connector: { target: "converge", payload: { pr: "o/r#5" } } },
+    ],
+    edges: [
+      { from: "b.pr", to: "cb" },
+      { from: "b.pr", to: "ca" },
+      { from: "a.pr", to: "ca" },
+      { from: "a.pr", to: "amb" },
+      { from: "b.pr", to: "amb" },
+      { from: "a.pr", to: "lit" },
+    ],
+  } as never;
+  const m = convergeHandoffLocks(graph, new Set(["a", "b"]), new Map([["a", "o/r"], ["b", "o/other"]]), (id) => `k:${id}`);
+  assertEquals(m.get("cb"), [{ repo: "o/other", runKey: "k:b" }], "b's own connector releases b");
+  assertEquals(m.get("ca"), [{ repo: "o/r", runKey: "k:a" }], "a connector selecting a.pr never frees b's hold");
+  assertEquals(m.get("amb"), undefined, "an ambiguous binding frees nobody");
+  assertEquals(m.get("lit"), undefined, "a literal PR frees nobody");
+});
+
+test("PR #1788 review: same-repo fan-in (A.pr → C, A → B, B → C) is rejected at submit; a different repo is not", async () => {
+  const graph: DeliveryGraph = {
+    name: "fan-in",
+    nodes: [
+      { id: "a", kind: "agent", agent: { jobType: "senior:feature", prompt: "open a PR" }, emits: [{ name: "pr", type: "pr" }] },
+      { id: "b", kind: "agent", agent: { jobType: "senior:feature", prompt: "follow up" }, emits: [{ name: "pr", type: "pr" }] },
+      { id: "c", kind: "connector", connector: { target: "converge-merge", payload: { pr: "a.pr" } } },
+      { id: "cb", kind: "connector", connector: { target: "converge-merge", payload: { pr: "b.pr" } } },
+    ],
+    edges: [{ from: "a.pr", to: "c" }, { from: "a", to: "b" }, { from: "b", to: "c" }, { from: "b.pr", to: "cb" }],
+  };
+  const r = await prepareDeliveryGraph(graph, { repository: REPO, baseBranch: "main", runKey: "rk" });
+  assert(!r.ok, "the fan-in deadlock must fail fast");
+  assertEquals(r.errors.map((e) => e.path), ["nodes.b"]);
+  assert(r.errors[0].message.includes("repo-lock deadlock") && r.errors[0].message.includes("#1372"), r.errors[0].message);
+  const mixed = holdToEndDeadlocks(graph, new Set(["a"]), new Map([["a", "o/r"], ["b", " O/R "]]), new Map([["a", ["c"]]]));
+  assertEquals(mixed.map((e) => e.path), ["nodes.b"], "o/r and O/R are the same runtime lock");
+  const distinct = holdToEndDeadlocks(graph, new Set(["a"]), new Map([["a", "o/r"], ["b", "o/other"]]), new Map([["a", ["c"]]]));
+  assertEquals(distinct, [], "a different repository is not a deadlock (control)");
+  // A hold with NO releaser lasts to the graph's end: any same-repo step downstream deadlocks.
+  const unreleased = holdToEndDeadlocks(graph, new Set(["a"]), new Map([["a", "o/r"], ["b", "o/r"]]), new Map([["a", []]]));
+  assertEquals(unreleased.map((e) => e.path), ["nodes.b"]);
 });
 
 test("PR #1363: a hold-to-end step keeps its lock after completing; the terminal poll releases it", async () => {

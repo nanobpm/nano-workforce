@@ -1118,6 +1118,48 @@ export async function releaseRepoLock(
   }, "release");
 }
 
+/** Issue #1372 hand-off: ATOMICALLY move a graph agent step's live hold (`runKey`, fenced on the graph
+ *  instance `processKey`) onto the PR run `prKey` it just enrolled, under the mutex of every repo either
+ *  key holds rows in. A plain release would rely on the PR counting as an implicit holder — but a PR whose
+ *  own acquire is queued behind an exclusive has a lock row and so does NOT count, letting that exclusive
+ *  in before the PR settles. Rebinding keeps the step's GRANTED hold as the PR's own hold (a held row
+ *  outranks a queued one in {@link coalesceLockRows}), so protection never gaps. When the PR is not in this
+ *  repo, or is no longer in flight, there is nothing to protect and the hold is simply released. */
+export async function transferRepoLockToPr(
+  data: DataLayer,
+  engine: LockEngine | null,
+  input: { repo: string; runKey: string; processKey: string | null; prKey: string },
+): Promise<{ transferred: boolean; released: boolean }> {
+  const repo = normaliseRepo(input.repo);
+  const tracked = await snapshotTrackedRunsFresh(data, repo);
+  const moved = await withRepoLocksOf(
+    data,
+    repo,
+    async () => [input.runKey, input.prKey],
+    async () => {
+      if (!prInRepo(input.prKey, repo) || !(await isPrRunLive(data, input.prKey))) return null;
+      const pk = input.processKey;
+      const own = await data
+        .open()
+        .query<{ process_key: string | null }>(`SELECT "process_key" FROM "repo_locks" WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND "state" IN ('held','queued')`, [
+          repo,
+          input.runKey,
+        ]);
+      // Incarnation fence: only this graph instance's (or an unbound) live hold is moved.
+      if (own.length === 0 || own.some((r) => pk !== null && r.process_key != null && String(r.process_key) !== pk)) return false;
+      const prOwner = (await data.open().query<{ process_key: string | null }>(`SELECT "process_key" FROM "pull_requests" WHERE "pr_key" = ?`, [input.prKey]))[0];
+      await serialTx(data.open(), (q) => rebindRepoLocksIn(q, input.runKey, input.prKey, prOwner?.process_key == null ? null : String(prOwner.process_key)));
+      await regrant(data, engine, repo, new Date().toISOString(), tracked);
+      return true;
+    },
+    "handoff",
+  );
+  if (moved === true) return { transferred: true, released: true };
+  if (moved === false) return { transferred: false, released: false };
+  const { released } = await releaseRepoLock(data, engine, { repo, runKey: input.runKey, processKey: input.processKey });
+  return { transferred: false, released };
+}
+
 /**
  * Release every lock held or queued by the run behind `processKey` (a feature run's `feature_key`, or a
  * PR run's `pr_key`) — the `nwf cancel` path, so a terminated instance never leaks its lock.
