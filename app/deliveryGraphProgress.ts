@@ -23,7 +23,7 @@ import type { AppApi } from "@nanobpm/urban";
 import type { DeliveryGraph, DeliveryGraphNodeProgress, DeliveryGraphRunProgress } from "../nano-generated/api-io.d.ts";
 import { isConvergeTarget } from "./convergeTargets.ts";
 import { type BoundFact, resolveConvergePr } from "./deliveryConnector.ts";
-import { AGENT_SKIPPED_STATUS, agentStatusVar, compileDeliveryGraphSemantic, ISSUE_CLAIM_GATE_PROCESS_ID, WAIT_PROBE_PROCESS_ID } from "./deliveryGraphCompiler.ts";
+import { AGENT_SKIPPED_STATUS, AGENT_WORK_SLA_PROCESS_ID, agentStatusVar, compileDeliveryGraphSemantic, ISSUE_CLAIM_GATE_PROCESS_ID, WAIT_PROBE_PROCESS_ID } from "./deliveryGraphCompiler.ts";
 import { deliveryGraphProposals } from "./deliveryGraphProposals.ts";
 import { type DeliveryGraphRun, deliveryGraphRuns } from "./deliveryGraphRun.ts";
 import { type EngineAuth, engineFetch } from "./engineAuth.ts";
@@ -675,6 +675,33 @@ export async function readEngineFacts(
         ]);
         for (const t of page(tasks)) childUserTasks.push({ ...t, elementId: `${el}_claim` });
         for (const i of page(incs)) childIncidents.push({ ...i, elementId: `${el}_claim` });
+      }),
+    );
+  }
+
+  // PR #1849 review (issue #1814): an agent node's work-SLA check runs in a CHILD `agent-work-sla`
+  // instance called from `<el>_slaCell`, so an incident on its `sla-check` is invisible to the reads
+  // above. Read the ACTIVE children (an incident only lives on an active instance), attribute each to its
+  // caller by its root `nodeElement`, and re-key the incident onto `<el>_slaCell` so the node fails.
+  const slaCalling = new Set(
+    page(activeElements)
+      .filter((e) => e.elementId.endsWith("_slaCell"))
+      .map((e) => e.elementId.slice(0, -"_slaCell".length))
+      .filter((el) => agentEls.has(el)),
+  );
+  if (slaCalling.size > 0) {
+    const children = await limited(() =>
+      engine.searchProcessInstances({ parentProcessInstanceKey: pik, processDefinitionId: AGENT_WORK_SLA_PROCESS_ID, state: "ACTIVE" }),
+    );
+    await Promise.all(
+      page(children).map(async (child) => {
+        const ck = String(child.processInstanceKey);
+        const ne = page(await limited(() => engine.searchVariables({ processInstanceKey: ck, scopeKey: ck, name: "nodeElement" })))[0];
+        const el = waitProbeNodeElement(ne?.value, slaCalling);
+        if (el === null) return;
+        for (const i of page(await limited(() => engine.searchIncidents({ processInstanceKey: ck, state: "ACTIVE" })))) {
+          childIncidents.push({ ...i, elementId: `${el}_slaCell` });
+        }
       }),
     );
   }
