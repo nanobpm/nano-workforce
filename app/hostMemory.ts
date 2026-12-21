@@ -115,7 +115,11 @@ export function validateHostMemorySample(raw: unknown, nowMs: number): Validatio
   if (typeof o.source !== "string" || !TOKEN_RE.test(o.source)) return { ok: false, error: "source must be a lowercase token" };
   if (typeof o.sampledAt !== "string" || !ISO_UTC_RE.test(o.sampledAt)) return { ok: false, error: "sampledAt must be a UTC ISO timestamp (…Z)" };
   const t = Date.parse(o.sampledAt);
-  if (!Number.isFinite(t)) return { ok: false, error: "sampledAt is not a valid date" };
+  // Date.parse rolls impossible calendar dates over (2026-02-30 → 2026-03-02); a rolled-over date would
+  // land in the wrong bucket and collide with a real sample in dedupe, so require an exact round trip.
+  if (!Number.isFinite(t) || new Date(t).toISOString().slice(0, 19) !== o.sampledAt.slice(0, 19)) {
+    return { ok: false, error: "sampledAt is not a valid calendar date" };
+  }
   if (t > nowMs + HOST_MEMORY_MAX_SKEW_MS) return { ok: false, error: "sampledAt is in the future" };
   if (t < nowMs - HOST_MEMORY_RETENTION_MS) return { ok: false, error: "sampledAt is older than the retention window" };
   const nums: Record<string, number | null> = {};
@@ -328,6 +332,8 @@ export interface BucketRow {
   pressure_rank: number | null;
   /** Count of samples with partial worker coverage. */
   partial: number;
+  /** Count of samples whose worker coverage is unknown (missingWorkerCount null). */
+  unknown: number;
 }
 
 /** Aggregate a host's samples in [fromIso, toIso) into `bucketMs` buckets inside SQLite. */
@@ -338,7 +344,8 @@ export function bucketRows(db: SqliteDb, host: string, fromIso: string, toIso: s
             COUNT(*) AS n, MAX(worker_tree_rss_bytes) AS rss_max, MIN(available_bytes) AS avail_min, MAX(total_bytes) AS total_max,
             MAX(swap_used_bytes) AS swap_max, MAX(swap_in_bytes_per_sec) AS swap_in_max, MAX(swap_out_bytes_per_sec) AS swap_out_max,
             MAX(${rankCase}) AS pressure_rank,
-            SUM(CASE WHEN COALESCE(missing_worker_count, 0) > 0 OR worker_tree_rss_bytes IS NULL THEN 1 ELSE 0 END) AS partial
+            SUM(CASE WHEN missing_worker_count > 0 OR worker_tree_rss_bytes IS NULL THEN 1 ELSE 0 END) AS partial,
+            SUM(CASE WHEN missing_worker_count IS NULL THEN 1 ELSE 0 END) AS unknown
      FROM host_memory_samples WHERE host = ? AND sampled_at >= ? AND sampled_at < ? GROUP BY bucket_ms ORDER BY bucket_ms`,
     [bucketMs, bucketMs, host, fromIso, toIso],
   );
@@ -369,6 +376,7 @@ export function bucketHostMemory(rows: readonly BucketRow[], fromMs: number, now
       swapOutBytesPerSecMax: null,
       pressure: null,
       partial: false,
+      coverageUnknown: false,
     });
   }
   for (const r of rows) {
@@ -385,6 +393,7 @@ export function bucketHostMemory(rows: readonly BucketRow[], fromMs: number, now
     const level = PRESSURE_LEVELS[r.pressure_rank ?? -1] ?? null;
     if (pressureRank(level) > pressureRank(p.pressure)) p.pressure = level;
     if (r.partial > 0) p.partial = true;
+    if (r.unknown > 0) p.coverageUnknown = true;
   }
   return points;
 }
@@ -412,6 +421,8 @@ export function hostMemorySummary(db: SqliteDb, opts: { since: HostMemoryRange; 
         [host, fromIso, nowIso],
       )[0] ?? null;
     const partialCoverage = series.some((p) => p.partial);
+    // Unknown coverage is reported distinctly — never rendered as complete (PR #1827 review).
+    const unknownCoverage = series.some((p) => p.coverageUnknown);
     const latestAt = latestRow?.sampled_at ?? null;
     return {
       host,
@@ -422,6 +433,7 @@ export function hostMemorySummary(db: SqliteDb, opts: { since: HostMemoryRange; 
       peakWorkerTreeRssBytes: peak?.worker_tree_rss_bytes ?? null,
       peakAt: peak?.sampled_at ?? null,
       partialCoverage,
+      unknownCoverage,
       sampledBuckets: series.filter((p) => p.samples > 0).length,
       missingBuckets: series.filter((p) => p.samples === 0).length,
       series,

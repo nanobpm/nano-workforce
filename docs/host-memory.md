@@ -78,4 +78,6 @@ For each host the read returns:
 Each bucket reports what was sampled inside it: the maximum worker RSS, the minimum available memory,
 the maximum swap figures and the worst pressure. A bucket with no samples is a **gap** with every
 value `null`. Gaps are counted in `missingBuckets`, drawn as breaks in the chart, and never bridged
-from neighbouring buckets. `partial` marks buckets where some worker trees were not measured.
+from neighbouring buckets. `partial` marks buckets where some worker trees were not measured; `coverageUnknown` marks buckets
+where a sample sent `missingWorkerCount: null`, so coverage is unknown (shown distinctly, never as complete).
+`sampledAt` must be a real calendar date (e.g. `2026-02-30` is rejected, not rolled over).

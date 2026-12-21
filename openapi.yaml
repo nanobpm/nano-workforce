@@ -1980,7 +1980,7 @@ components:
     HostMemoryPoint:
       type: object
       description: One history bucket. A bucket with samples = 0 is a GAP (every value null) — never zero and never bridged.
-      required: [t, samples, workerTreeRssBytesMax, availableBytesMin, totalBytes, swapUsedBytesMax, swapInBytesPerSecMax, swapOutBytesPerSecMax, pressure, partial]
+      required: [t, samples, workerTreeRssBytesMax, availableBytesMin, totalBytes, swapUsedBytesMax, swapInBytesPerSecMax, swapOutBytesPerSecMax, pressure, partial, coverageUnknown]
       properties:
         t: { type: string }
         samples: { type: integer }
@@ -1992,9 +1992,10 @@ components:
         swapOutBytesPerSecMax: { type: number, nullable: true }
         pressure: { type: string, nullable: true, description: "The worst normalised pressure sampled in the bucket." }
         partial: { type: boolean, description: "Some worker trees were not measured in this bucket." }
+        coverageUnknown: { type: boolean, description: "Some samples in this bucket did not report missingWorkerCount, so coverage is unknown (never shown as complete)." }
     HostMemoryHost:
       type: object
-      required: [host, status, latestAgeS, latest, currentWorkerTreeRssBytes, peakWorkerTreeRssBytes, peakAt, partialCoverage, sampledBuckets, missingBuckets, series]
+      required: [host, status, latestAgeS, latest, currentWorkerTreeRssBytes, peakWorkerTreeRssBytes, peakAt, partialCoverage, unknownCoverage, sampledBuckets, missingBuckets, series]
       properties:
         host: { type: string }
         status: { type: string, enum: [live, stale, offline] }
@@ -2006,6 +2007,7 @@ components:
         peakWorkerTreeRssBytes: { type: integer, nullable: true }
         peakAt: { type: string, nullable: true }
         partialCoverage: { type: boolean }
+        unknownCoverage: { type: boolean, description: "Some samples in range did not report worker coverage (missingWorkerCount null)." }
         sampledBuckets: { type: integer }
         missingBuckets: { type: integer }
         series: { type: array, items: { $ref: "#/components/schemas/HostMemoryPoint" } }

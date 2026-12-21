@@ -72,6 +72,7 @@ export function renderHostCard(h, since, width) {
     `<span>${esc(workers)}.</span>`,
     "<span>Worker RSS is the sum over the live worker process trees at each sample, an estimate (shared pages count once per process).</span>",
     h.partialCoverage ? `<span class="warn">Partial coverage: some worker trees were not measured in this range.</span>` : "",
+    h.unknownCoverage ? `<span class="warn">Coverage unknown: some samples did not report how many worker trees were measured.</span>` : "",
     h.missingBuckets > 0 ? `<span class="warn">${esc(h.missingBuckets)} of ${esc(h.series.length)} interval(s) have no samples and are shown as gaps.</span>` : "",
     stale ? `<span class="warn">This host is ${esc(h.status)}: its figures are the last sample, not current.</span>` : "",
   ]

@@ -232,3 +232,32 @@ test("history and peak use the exact range cutoff, not the bucket-aligned one", 
   assertEquals(h?.peakWorkerTreeRssBytes, 1_000);
   assertEquals(h?.series.reduce((n, p) => n + p.samples, 0), 1);
 });
+
+test("impossible calendar dates are rejected, never rolled over into another bucket or a dedupe collision", () => {
+  const db = hostMemoryDb(["worker-1"]);
+  const now = Date.parse("2026-03-02T00:05:00.000Z");
+  for (const sampledAt of ["2026-02-30T00:00:00Z", "2026-02-31T00:00:00.000Z", "2026-02-29T00:00:00Z"]) {
+    const v = validateHostMemorySample(sample({ sampledAt }), now);
+    assertEquals(v.ok, false, sampledAt);
+  }
+  // A valid sample at the rolled-over instant is still accepted after the invalid one is rejected.
+  const r = ingestHostMemorySamples(db, [sample({ sampledAt: "2026-02-30T00:00:00Z" }), sample({ sampledAt: "2026-03-02T00:00:00Z" })], now);
+  assertEquals(r.accepted, 1);
+  assertEquals(r.duplicates, 0);
+  assertEquals(r.rejected.length, 1);
+  assertEquals(validateHostMemorySample(sample({ sampledAt: "2026-03-02T00:00:00.5Z" }), now).ok, true);
+});
+
+test("unknown worker coverage is reported distinctly, never as complete", () => {
+  const db = hostMemoryDb(["worker-1", "worker-2"]);
+  ingestHostMemorySamples(
+    db,
+    [sample({ sampledAt: at(5), workerCount: null, missingWorkerCount: null }), sample({ host: "worker-2", sampledAt: at(5) })],
+    NOW,
+  );
+  const [w1, w2] = hostMemorySummary(db, { since: "1h", nowMs: NOW }).hosts;
+  assertEquals(w1?.unknownCoverage, true);
+  assertEquals(w1?.partialCoverage, false);
+  assertEquals(w1?.series.some((p) => p.coverageUnknown), true);
+  assertEquals(w2?.unknownCoverage, false);
+});

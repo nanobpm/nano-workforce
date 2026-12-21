@@ -169,3 +169,12 @@ test("re-rendering keeps opened data tables open and focus on their summary", as
   assertEquals(focused, "worker-1:1");
   stop();
 });
+
+test("unknown worker coverage is labelled distinctly, never shown as complete", () => {
+  const db = hostMemoryDb(["worker-1"]);
+  ingestHostMemorySamples(db, [sample("worker-1", 1, { missingWorkerCount: null })], NOW);
+  const html = renderHostMemory(hostMemorySummary(db, { since: "1h", nowMs: NOW }), { width: 600 });
+  assert(html.includes("Coverage unknown"));
+  assert(!html.includes("Partial coverage"));
+  assert(!renderHostMemory(summary(), { width: 600 }).includes("Coverage unknown"));
+});
