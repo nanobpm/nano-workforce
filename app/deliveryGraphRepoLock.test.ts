@@ -10,6 +10,7 @@ import { bootPreMigrated, testTmpDir } from "#test-boot";
 import type { DeliveryGraph } from "../nano-generated/api-io.d.ts";
 import { compileDeliveryGraphSemantic, DELIVERY_LOCK_GRANTED_MESSAGE_ID, LOCK_ACQUIRE_JOB_TYPE, LOCK_RELEASE_JOB_TYPE } from "./deliveryGraphCompiler.ts";
 import { buildDeliveryGraphRunRow, DELIVERY_PHASE, deliveryGraphRuns, LAUNCH_CLAIM_TTL_MS, settleEndedRunningRun } from "./deliveryGraphRun.ts";
+import { DELIVERY_CONNECTOR_TASK_TYPE } from "./deliveryConnector.ts";
 import { pollDeliveryGraphPhase } from "./deliveryPasses.ts";
 import { agentStepLockRunKey, agentsFeedingConvergeConnector, convergeHandoffLocks, holdToEndDeadlocks, prepareDeliveryGraph, runDeliveryGraph } from "./deliveryRunner.ts";
 import { acquireRepoLock, LOCK_GRANTED_MESSAGE, releaseGraphRunLocksConfirmed, releaseRepoLock, releaseRepoLocksConfirmed } from "./repoLockStore.ts";
@@ -608,4 +609,67 @@ test("PR #1788 review: a converge connector's escalation Continue releases the h
   // PR #1788 review: NOT a bare lock.release — the connector may have enrolled its PR before timing out, so
   // the exit runs the enrollment-aware hand-off (transfer to a live PR, release only when none is live).
   assert(new RegExp(`id="${el}_hoUnlock"[\\s\\S]*?type="pr\\.delivery-connector-handoff"`).test(xml), "it is the canonical connector hand-off worker");
+});
+
+test("issue #1798: a converge connector that times out hands its hold off on Continue and the graph continues", async () => {
+  await withApp(async (app) => {
+    const steps: string[] = [];
+    await app.engine.registerWorker("senior:feature", async (job: { elementId?: string }) => {
+      steps.push(String(job.elementId));
+      return { status: "done", pr: "https://github.com/o/r/pull/1" };
+    });
+    // The connector's enrollment never succeeds (e.g. GitHub persistently unavailable), so its node SLA
+    // elapses and the boundary timer routes the connector into its timeout escalation.
+    let connectorJobs = 0;
+    await app.engine.registerWorker(DELIVERY_CONNECTOR_TASK_TYPE, async () => {
+      connectorJobs++;
+      throw new Error("enrollment unavailable");
+    });
+    const graph: DeliveryGraph = {
+      name: "handoff timeout",
+      nodes: [
+        { id: "a", kind: "agent", agent: { jobType: "senior:feature", prompt: "open a PR" }, emits: [{ name: "pr", type: "pr" }] },
+        { id: "c", kind: "connector", connector: { target: "converge", payload: { pr: "a.pr" }, timeout: "PT1S" } },
+        { id: "b", kind: "agent", agent: { jobType: "senior:feature", prompt: "follow up" } },
+      ],
+      edges: [{ from: "a.pr", to: "c" }, { from: "c", to: "b" }],
+    };
+    const run = await runDeliveryGraph(app.engine, graph, { repository: REPO, baseBranch: "main", runKey: "ho-timeout-run" });
+    assert(run.ok, JSON.stringify(run));
+    const pik = String(run.handle.processInstanceKey);
+    type Task = { userTaskKey: string; elementId: string; state?: string };
+    let esc: Task | undefined;
+    for (let i = 0; i < 50 && esc === undefined; i++) {
+      await app.engine.drain();
+      esc = ((await app.engine.searchUserTasks({ processInstanceKey: pik })) as Task[]).find((t) => t.elementId.endsWith("__esc") && t.state !== "COMPLETED");
+      if (esc === undefined) await app.engine.advanceTime(2000);
+    }
+    assert(esc, "the connector timed out into its escalation");
+    // Compiled element ids: a → n0, b → n1, c → n2.
+    assertEquals(esc.elementId, "delivery-human-task__n2__esc", "it is the connector's escalation");
+    assertEquals(steps, ["n0_task"], "only the producing step has run");
+    assert(connectorJobs > 0, "the connector worker was attempted before the timeout");
+    const aKey = agentStepLockRunKey(run.handle.runKey, "n0");
+    assertEquals(rowOf(app, aKey)?.state, "held", "the feeding step still holds its hold-to-end lock while the connector is escalated");
+    assertEquals(steps.filter((e) => e.startsWith("n1_")).length, 0, "the downstream step has not run yet");
+
+    // Operator Continue: bypasses the connector worker, so the canonical hand-off must run on the way out.
+    await app.engine.completeUserTask(esc.userTaskKey, { decision: "continue" });
+    for (let i = 0; i < 50 && !steps.some((e) => e.startsWith("n1_")); i++) {
+      await app.engine.drain();
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    await app.engine.drain();
+    const flows = (app.engine.snapshot() as { takenSequenceFlows?: { id?: string; from?: string; to?: string }[] }).takenSequenceFlows ?? [];
+    assert(
+      flows.some((f) => f.from === "n2_hoGw" && f.to === "n2_hoUnlock"),
+      `the Continue routed through the hand-off task: ${JSON.stringify(flows.filter((f) => String(f.id ?? f.from).startsWith("n2")))}`,
+    );
+    assertEquals(steps.filter((e) => e.startsWith("n1_")).length, 1, "the graph continued past the connector");
+    // No enrolled PR is live, so the hand-off releases the hold outright (nothing to protect).
+    assertEquals(rowOf(app, aKey)?.state, "released", "the hand-off ended the feeding step's hold");
+    assert(lockRows(app).every((r) => r.state === "released"), JSON.stringify(lockRows(app)));
+    // The repo is free: an exclusive is granted immediately (no leaked holder).
+    assert((await acquireRepoLock(app.db, app.engine, { repo: REPO, runKey: "excl", mode: "exclusive" })).granted, "no leaked hold blocks an exclusive");
+  });
 });
