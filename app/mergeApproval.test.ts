@@ -33,6 +33,7 @@ async function boot(vars: Record<string, unknown>, held: string[] = []) {
     },
     "lock.acquire": () => ({ lockGranted: true }),
     "lock.release": () => ({}),
+    "pr.issue-claim": () => ({ claimOutcome: "ours", claimHolders: "", issueClaimedByUs: false, claimTakeover: false }),
     "pr.capture-head": () => ({ roundEntryHead: "sha" }),
     "pr.liveness-check": () => ({ prGone: "" }),
     "pr.persist-round": () => ({}),

@@ -57,6 +57,8 @@ const EXPECTED_EXCLUDED = [
   "acceptAssessment",
   // #1151: the Overview "Dismiss selected" bulk door — operator-only, like the per-row doors.
   "acknowledgeBulk",
+  // #1731: batch feature start — an operator bulk door over startFeature.
+  "startFeatureBatch",
   // #1259: the Follow-ups page Dispatch row action — operator-only, like the per-row doors.
   "dispatchFollowUp",
   // #1057: the run long-poll holds a call for up to 25 min — not a useful MCP tool (agents read getRun).

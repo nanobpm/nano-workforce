@@ -7,7 +7,7 @@ import { join, resolve } from "node:path";
 import { after, test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import type { TestApp } from "@nanobpm/urban-testkit";
-import { bootPreMigrated } from "#test-boot";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
 import { DEFERRED_LABEL, type DeferredIssue, deferredFollowUpBody, type ReleaseGateGithub } from "./deferredFollowUp.ts";
 import {
   collectReleaseGate,
@@ -56,7 +56,7 @@ after(async () => {
 });
 
 async function boot(open: DeferredIssue[]): Promise<TestApp> {
-  const dir = mkdtempSync(join(tmpdir(), "nwf-release-gate-"));
+  const dir = testTmpDir("nwf-release-gate-");
   dirs.push(dir);
   const app = await bootPreMigrated(APP_ROOT, {
     env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}`, NANO_PR_GITHUB_TRANSPORT: "token", GITHUB_TOKEN: "" },

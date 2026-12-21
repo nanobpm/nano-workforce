@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { assertEquals, assertStringIncludes } from "#test-assert";
 import { evaluateConvergeGate } from "./convergeGate.ts";
 import type { ReviewThread } from "./github.ts";
-import { classifyThread, isDisputeReply, isRemediationAttempt, routeThreads, routineThreads, threadEscalations } from "./threadRouting.ts";
+import { classifyThread, findingKey, requestsHandoff, isDisputeReply, isRemediationAttempt, routeThreads, routineThreads, threadEscalations } from "./threadRouting.ts";
 
 const AGENT = "\n<!-- nano-agent -->";
 const t = (o: Partial<ReviewThread>): ReviewThread => ({ isResolved: false, path: "app/a.ts", bodies: ["Null check missing here."], ...o });
@@ -137,4 +137,112 @@ test("closing markers in quoted/fenced examples or inline mentions are not remed
   const inline = `Investigating; will add \`<!-- nano-disposition: closed -->\` when done.${AGENT}`;
   for (const body of [quoted, fenced, inline]) assertEquals(isRemediationAttempt(body), false, body);
   assertEquals(classifyThread(t({ bodies: ["x", quoted, fenced] })).route, "remediate");
+});
+
+test("explicit human-handoff phrasing in the root escalates even without design-choice vocabulary (#1749)", () => {
+  for (const root of [
+    "Please escalate this to a maintainer before changing it.",
+    "Please check with the owner whether this API is public.",
+    "Maintainer sign-off is required for this change.",
+    "This needs a human to decide which behaviour is correct.",
+    "Defer this to the team; do not auto-fix.",
+  ]) {
+    const c = classifyThread(t({ bodies: [root] }));
+    assertEquals(c.route, "escalate", root);
+    if (c.route === "escalate") assertStringIncludes(c.reason, "handoff", root);
+  }
+  assertEquals(classifyThread(t({ bodies: ["Escalation path drops the error; add a null check."] })).route, "remediate");
+});
+
+test("widened dispute detection: reasoned won't-change replies are disputes (#1749)", () => {
+  for (const body of [`Working as intended — the cache is per request.${AGENT}`, `Not applicable here: the input is validated.${AGENT}`, `No change needed; covered by the caller.${AGENT}`, `Leaving this as-is, the order matters.${AGENT}`, `Out of scope for this PR.${AGENT}`, `Not changing this; it mirrors upstream.${AGENT}`]) {
+    assertEquals(isDisputeReply(body), true, body);
+    assertEquals(classifyThread(t({ bodies: ["x", body] })).route, "escalate", body);
+  }
+  assertEquals(isDisputeReply(`Changed as suggested in abc.${AGENT}`), false);
+});
+
+test("findingKey keeps distinct defects that share a path and a long common prefix apart (#1749)", () => {
+  const prefix = "This function has a problem that should be addressed before merge. ".repeat(4);
+  const a = t({ commentIds: ["1"], bodies: [`${prefix}It leaks a file handle.`] });
+  const b = t({ commentIds: ["2"], bodies: [`${prefix}It swallows the parse error.`] });
+  assertEquals(findingKey(a) === findingKey(b), false);
+  assertEquals(routeThreads([a, b], "o/r", 7).length, 2);
+});
+
+test("handoff: bare 'please escalate' escalates; fenced/inline-code/comment examples do not (#1749)", () => {
+  for (const root of ["Please escalate.", "Please escalate before making changes."]) assertEquals(classifyThread(t({ bodies: [root] })).route, "escalate", root);
+  const fenced = "Change the validation message:\n\n```\nDo not auto-fix\n```\n";
+  const inline = "Change the message to `Do not auto-fix` for clarity.";
+  const comment = "Rename the variable.\n<!-- do not auto-fix -->";
+  for (const root of [fenced, inline, comment]) {
+    assertEquals(requestsHandoff(root), false, root);
+    assertEquals(classifyThread(t({ bodies: [root] })).route, "remediate", root);
+  }
+});
+
+test("dispute: fix confirmations and conditional explanations are not disputes (#1749)", () => {
+  for (const body of [
+    `Working as intended after fixing the cache key in abc123.${AGENT}`,
+    `Not fixing this would leave the race unfixed, so I updated the lock in abc123.${AGENT}`,
+    `Out of scope concerns aside, fixed in abc123.${AGENT}`,
+    `Working as intended now that the guard runs first.${AGENT}`,
+  ]) {
+    assertEquals(isDisputeReply(body), false, body);
+    assertEquals(classifyThread(t({ bodies: ["x", body] })).route, "remediate", body);
+  }
+});
+
+test("dispute: reasoned refusals with an explanatory continuation are disputes (#1749 round 3)", () => {
+  for (const body of [
+    `Not changing this because the caller already validates the input.${AGENT}`,
+    `Not applicable because the caller validates the input.${AGENT}`,
+    `Leaving it as-is since the caller validates.${AGENT}`,
+  ]) {
+    assertEquals(isDisputeReply(body), true, body);
+    assertEquals(classifyThread(t({ bodies: ["x", body] })).route, "escalate", body);
+  }
+});
+
+test("handoff: negated requests do not hand off (#1749 round 3)", () => {
+  for (const root of ["No need to escalate this; just add the missing null check.", "No maintainer approval is required for this rename.", "This does not require a human; add the guard."]) {
+    assertEquals(requestsHandoff(root), false, root);
+    assertEquals(classifyThread(t({ bodies: [root] })).route, "remediate", root);
+  }
+  for (const root of ["Not trivial; please escalate.", "This is risky, a maintainer should decide."]) assertEquals(requestsHandoff(root), true, root);
+});
+
+test("handoff: multiline inline-code and HTML-comment examples do not hand off (#1749 round 3)", () => {
+  for (const root of ["Change the message to `Do not auto-fix\nwithout checking inputs` for clarity.", "Rename the variable. <!-- do not auto-fix\nexample only -->"]) {
+    assertEquals(requestsHandoff(root), false, root);
+    assertEquals(classifyThread(t({ bodies: [root] })).route, "remediate", root);
+  }
+});
+
+test("handoff: a request soft-wrapped across lines of one paragraph hands off (#1749 round 3)", () => {
+  for (const root of ["Maintainer sign-off\nis required before changing this.", "Please\nescalate."]) {
+    assertEquals(requestsHandoff(root), true, root);
+    assertEquals(classifyThread(t({ bodies: [root] })).route, "escalate", root);
+  }
+  assertEquals(requestsHandoff("Fix the guard.\n\n```\nMaintainer sign-off\nis required\n```\n"), false);
+});
+
+test("#1749 round 5: handoff paragraphs group by source line, flush on blank lines, scope negation", () => {
+  for (const root of [
+    'See <span title="context\n">the note.</span>\n\nPlease escalate.',
+    "No public API changes\n\nPlease escalate this to a maintainer.",
+    "This is not safe and requires a human to decide.",
+  ]) {
+    assertEquals(requestsHandoff(root), true, root);
+  }
+  for (const root of ["No need to escalate this.", "No maintainer approval is required.", "This does not require a human."]) {
+    assertEquals(requestsHandoff(root), false, root);
+  }
+});
+
+test("#1749 round 5: a because-clause reporting a completed fix is not a dispute", () => {
+  assertEquals(isDisputeReply("Working as intended because I fixed the cache key in abc123."), false);
+  assertEquals(isDisputeReply("Not changing this because it was already fixed upstream."), false);
+  assertEquals(isDisputeReply("Working as intended because the caller validates."), true);
+  assertEquals(isDisputeReply("Not changing this because if I fixed it as requested, it would break compatibility."), true);
 });

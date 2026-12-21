@@ -24,7 +24,7 @@ import { planTaskDeps, planTasks } from "./plan.ts";
 import { PR_TRACKING_RELATION } from "./planRollups.ts";
 import { nativeArmProbeFor } from "./prProjection.ts";
 import { type PullRequest, prs, prsTracking, submitPr } from "./prSubmit.ts";
-import { retryPendingRetirements, terminatePrLoop } from "./prTermination.ts";
+import { retryPendingRetirements, retryPendingRollbacks, terminatePrLoop } from "./prTermination.ts";
 import { evictFromLandingQueue } from "./queueEviction.ts";
 import { transitionWithReadinessWait } from "./readinessWait.ts";
 import { parkPrRunSharedHold, reacquireParkedPrRunLock } from "./repoLockStore.ts";
@@ -928,6 +928,7 @@ export async function pollMerges(
   // 0) Pending predecessor retirements from earlier hand-offs (PR #944 review).
   try {
     await retryPendingRetirements(data, engine);
+    await retryPendingRollbacks(data, engine);
   } catch (err) {
     console.error(`[poller] retire-retry: ${err}`);
   }

@@ -5,6 +5,9 @@
 //               via the bounded retry gate (no human, no remediation agent)
 //   • blocked — GitHub refused (conflict / failing gate / perms) → escalate to a human, who
 //               resolves it and replies to retry (the process re-arms and re-polls).
+//   • dead-end-base — the PR's base already landed (issue #899); this worker retargeted it onto the
+//               default branch → process replays its own commits (`senior:rebase`, when the old base
+//               was squash/rebase-merged) and re-arms the merge. A failed retarget is `blocked`.
 //   • deps-pending — a recorded dependency has not merged yet (re-checked under the dependency
 //               lock at land time, issue #1134) → process re-parks at `wait-deps`
 // HOW it lands is governed by the target repo's published merge protocol (#43): a `mergify-queue`
@@ -26,19 +29,35 @@ import { matchTags, tag } from "@nanobpm/urban/effect";
 import { abandonTokenFromUrl } from "../../app/abandon.ts";
 import { taskCompletions } from "../../app/agentCompletion.ts";
 import { githubAssessmentCarryReader, postAssessmentCarried, postAssessmentCarriedStrict } from "../../app/assessmentCarry.ts";
-import { checkBaseTarget, classifyBaseGuard } from "../../app/baseGuard.ts";
+import {
+  advanceDeadEnd,
+  checkBaseTarget,
+  classifyBaseGuard,
+  DEAD_END_INTENT,
+  DEAD_END_REPLAY,
+  DEAD_END_RESOLVED,
+  type DeadEndDeps,
+  encodeDeadEndIntent,
+  encodeDeadEndReplay,
+  encodeDeadEndResolved,
+  landedElsewhereQuestion,
+  pendingDeadEnd,
+  resolvedRearmForJob,
+} from "../../app/baseGuard.ts";
 import { loadStewardGrants } from "../../app/closerLookSteward.ts";
 import { type HeadReader, makeDefaultReadHead } from "../../app/currentHead.ts";
 import { findPostedCommand, parseRetryAt, postEnqueueCommentWithRetry, retryAtToken } from "../../app/enqueueComment.ts";
 import { redact } from "../../app/friction.ts";
 import {
   classifyPrLiveness,
+  compareCommits,
   confirmMergedOnGitHub,
   enqueueViaComment,
   fetchBranchHead,
   fetchDraftHold,
   fetchIsDraftOrThrow,
   fetchLatestCopilotReview,
+  fetchPrBase,
   fetchPrHead,
   fetchPrState,
   fetchReviewThreads,
@@ -49,6 +68,7 @@ import {
   reconcileReviewOpenFindings,
   reopenPullRequestWithRetry,
   reviewVerdictExcerpt,
+  updatePrBase,
 } from "../../app/github.ts";
 import { retryingGithubWorker, withGithubCancel } from "../../app/githubTransient.ts";
 import {
@@ -94,7 +114,12 @@ import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 type In = WorkerInputs["pr.merge"];
 
 interface Out extends Record<string, unknown> {
-  mergeStatus: "merged" | "queued" | "blocked" | "retry" | "abandoned" | "review-pending" | "review-findings" | "deps-pending";
+  mergeStatus: "merged" | "queued" | "blocked" | "retry" | "abandoned" | "review-pending" | "review-findings" | "deps-pending" | "dead-end-base";
+  /** Issue #899: on `dead-end-base`, whether the PR's own commits must be replayed onto the default
+   * branch (the old base was squash/rebase-merged), the old base, and the replay brief. */
+  deadEndRebase?: boolean;
+  deadEndBase?: string;
+  deadEndRebaseBrief?: string | null;
   /** On `retry`: true when the pass only waited out GitHub's advertised retry deadline (no merge
    * attempt was made), so the model does NOT charge it to the merge-attempt budget. */
   mergeCooldown?: boolean;
@@ -254,6 +279,10 @@ export function makeHandler(deps: {
   reopen?: (repo: string, prNumber: number) => Promise<boolean>;
   /** Live PR-state reader for the post-refusal check re-read (issue #901); tests inject it. */
   readPrState?: (repo: string, prNumber: number) => Promise<PrState | null>;
+  /** Dead-end-base retarget + ancestry transport (issue #899); tests inject it. */
+  deadEnd?: DeadEndDeps;
+  /** Dead-end-base guard reader (issue #899); tests inject a confirmed/open base. */
+  checkBase?: typeof checkBaseTarget;
   enqueueConfirm?: {
     timeoutMs?: number;
     pollMs?: number;
@@ -300,6 +329,8 @@ export function makeHandler(deps: {
     number: prNumber,
     round,
     abandonToken: abandonTokenFromUrl(abandonUrl),
+    // Bind the recovering job's instance as owner (issue #1366 review): insert-only, an existing owner is kept.
+    processKey: job.processInstanceKey != null ? String(job.processInstanceKey) : null,
   });
 
   // Idempotent already-merged short-circuit. When the poller routes an out-of-band-merged PR back
@@ -773,24 +804,123 @@ export function makeHandler(deps: {
   // GitHub only auto-retargets a PR when its base is *deleted* on merge; a merged-but-undeleted
   // base (typical in a stacked epic) stays the target and reads CLEAN, so nothing else catches it.
   // Best-effort: a transport hiccup leaves `deadEnd:false`, so this never blocks a valid merge.
-  const guard = await checkBaseTarget(repo, prNumber, token).catch(() => null);
+  const guard = await (deps.checkBase ?? checkBaseTarget)(repo, prNumber, token).catch(() => null);
+  // Issue #899: fix a dead end mechanically instead of escalating. The intent (the old base) is
+  // persisted in the audit BEFORE the retarget, so a redelivery after the retarget — or a replay
+  // agent that returned no status — resumes the replay instead of seeing a PR that already targets
+  // the default branch and landing the old base's commits. Each step is re-derived from GitHub.
+  const audit = app.data.table("merges", "id");
+  const blockedDeadEnd = async (detail: string, question: string): Promise<Out> => {
+    await audit.insert({ pr_key: prKey, outcome: "blocked", method: "base-guard", detail, at: now });
+    return { mergeStatus: "blocked", status: "blocked", mergeBlockMethod: "base-guard", question };
+  };
+  const auditRows = await audit.find({ pr_key: prKey }).catch(() => null);
+  // Fail closed: an unreadable audit could hide a pending replay, so never land past it.
+  if (auditRows === null) return { mergeStatus: "retry" };
+  const jobKey = job.jobKey == null ? "" : String(job.jobKey);
+  let pending = pendingDeadEnd(auditRows, jobKey, verifiedHead ?? null);
   if (guard && classifyBaseGuard(guard) === "decision-required") {
-    await app.data.table("merges", "id").insert({
-      pr_key: prKey,
-      outcome: "blocked",
-      method: "base-guard",
-      detail: `base '${guard.base}' has already merged into '${guard.defaultBranch}' (dead-end target)`,
-      at: now,
+    if (guard.landed === "landed-elsewhere") {
+      return await blockedDeadEnd(
+        `base '${guard.base}' merged into a branch other than '${guard.defaultBranch}'; not retargeted`,
+        landedElsewhereQuestion(repo, prNumber, guard.base, guard.defaultBranch),
+      );
+    }
+    if (pending?.oldBase !== guard.base) {
+      // Pin the IMMUTABLE replay cutoff now, while the head still sits on the old base: the merge base
+      // of the old base and the head (the child's fork point). The old base's live tip is NOT a safe
+      // boundary — it can advance after the child branched or after it landed. Fail closed (retry,
+      // never land) when the cutoff cannot be established.
+      const cmp = verifiedHead
+        ? await (deps.deadEnd?.compare ?? ((r: string, b: string, h: string) => compareCommits(r, b, h, token)))(repo, guard.base, verifiedHead).catch(() => null)
+        : null;
+      const cutoff = cmp?.mergeBase && /^[0-9a-f]{40}$/.test(cmp.mergeBase) ? cmp.mergeBase : null;
+      if (cutoff === null) return { mergeStatus: "retry" };
+      await audit.insert({ pr_key: prKey, outcome: DEAD_END_INTENT, method: "base-guard", detail: encodeDeadEndIntent(guard.base, cutoff), at: now });
+      pending = { oldBase: guard.base, cutoff, dispatches: 0, dispatchedByCurrentJob: false };
+    }
+  }
+  // A redelivery of the job that resolved-and-re-armed (its completion failed after the resolution
+  // insert) sees the default base and no pending recovery: replay the recorded re-arm, never land.
+  const replayedRearm = pending ? null : resolvedRearmForJob(auditRows, jobKey, verifiedHead ?? null);
+  if (replayedRearm !== null) {
+    return { mergeStatus: "dead-end-base", deadEndRebase: false, deadEndBase: replayedRearm, deadEndRebaseBrief: null };
+  }
+  if (pending) {
+    const open = pending;
+    if (!guard?.base || !guard.defaultBranch) {
+      // Fail closed: a pending replay must never land on an unresolved base read.
+      return { mergeStatus: "retry" };
+    }
+    const base = guard.base;
+    const defaultBranch = guard.defaultBranch;
+    // The retarget and the replay dispatch are GitHub side effects: run them under the dependency lock,
+    // after a LATE operator-hold re-check, so a hold placed during the review/base/audit reads above
+    // (intent withdrawn, PR re-drafted) refuses them without touching GitHub.
+    const step = await withDependencyLock(prKey, async (): Promise<Out | null> => {
+      const hold = await lateHold();
+      if (hold !== null) {
+        await audit.insert({ pr_key: prKey, outcome: "blocked", method: "operator-hold", detail: hold, at: now });
+        return {
+          mergeStatus: "blocked",
+          status: "blocked",
+          mergeBlockMethod: "operator-hold",
+          question: `Merge refused: ${hold}. The dead-end base '${open.oldBase}' was not retargeted or replayed. Release the hold and reply to retry, or cancel the run.`,
+        };
+      }
+      // Every GitHub call here runs under the dependency lock, so each is bounded by `lockIoMs`
+      // (issue #1246): a timed-out compare reads as unknown (which fails closed in advanceDeadEnd).
+      const deadEndDeps: DeadEndDeps = deps.deadEnd ?? {
+        retarget: (r, n, b) => updatePrBase(r, n, b, token, lockIoMs),
+        compare: (r, b, h) => boundedRead((signal) => compareCommits(r, b, h, token, { signal }), lockIoMs),
+        readBase: (r, n) => boundedRead(() => fetchPrBase(r, n, token), lockIoMs),
+      };
+      // Re-read the LIVE base inside the lock: an operator may have re-stacked the PR onto another
+      // parent while this job waited for the lock / the hold check. Fail closed on an unreadable base.
+      const liveBase = deadEndDeps.readBase ? await deadEndDeps.readBase(repo, prNumber).catch(() => null) : base;
+      if (!liveBase) return { mergeStatus: "retry" };
+      const next = await advanceDeadEnd(
+        { repo, prNumber, oldBase: open.oldBase, cutoff: open.cutoff, defaultBranch, prBase: liveBase, head: verifiedHead ?? null, dispatches: open.dispatches },
+        deadEndDeps,
+      );
+      // advanceDeadEnd awaited GitHub (retarget, ancestry): a hold placed meanwhile must still stop
+      // the force-pushing replay handoff / re-arm.
+      const holdAfter = await lateHold();
+      if (holdAfter !== null) {
+        await audit.insert({ pr_key: prKey, outcome: "blocked", method: "operator-hold", detail: holdAfter, at: now });
+        return {
+          mergeStatus: "blocked",
+          status: "blocked",
+          mergeBlockMethod: "operator-hold",
+          question: `Merge refused: ${holdAfter}. Dead-end recovery of base '${open.oldBase}' was stopped before any replay. Release the hold and reply to retry, or cancel the run.`,
+        };
+      }
+      if (next.kind === "failed") {
+        return await blockedDeadEnd(`dead-end base '${open.oldBase}' could not be fixed automatically`, next.question);
+      }
+      if (next.kind === "replay") {
+        // Charge each handoff ONCE: a redelivery of this job (its completion failed) replays the
+        // recorded decision instead of inserting a second dispatch row.
+        if (!open.dispatchedByCurrentJob) {
+          await audit.insert({ pr_key: prKey, outcome: DEAD_END_REPLAY, method: "base-guard", detail: encodeDeadEndReplay(open.oldBase, jobKey), at: now });
+        }
+        return { mergeStatus: "dead-end-base", deadEndRebase: true, deadEndBase: open.oldBase, deadEndRebaseBrief: next.brief };
+      }
+      // Resolving a pending recovery ALWAYS re-arms, even when this pass did no retarget (`done`):
+      // a run interrupted after GitHub accepted the retarget but before this insert leaves only the
+      // intent, and its redelivery sees the PR already on the default branch. Landing then would skip
+      // the new base's readiness checks, so re-arm conservatively; the re-armed pass finds no pending
+      // recovery and lands normally.
+      await audit.insert({
+        pr_key: prKey,
+        outcome: DEAD_END_RESOLVED,
+        method: "base-guard",
+        detail: encodeDeadEndResolved(open.oldBase, defaultBranch, verifiedHead ?? null, { rearm: true, jobKey }),
+        at: now,
+      });
+      return { mergeStatus: "dead-end-base", deadEndRebase: false, deadEndBase: open.oldBase, deadEndRebaseBrief: null };
     });
-    return {
-      mergeStatus: "blocked",
-      status: "blocked",
-      mergeBlockMethod: "base-guard",
-      question:
-        `This PR targets '${guard.base}', which has already merged into '${guard.defaultBranch}'. ` +
-        `Merging now would land into a dead-end branch and never reach '${guard.defaultBranch}'. ` +
-        `Retarget it (gh pr edit ${prNumber} --repo ${repo} --base ${guard.defaultBranch}), then reply to retry.`,
-    };
+    if (step !== null) return step;
   }
 
   // LAND-TIME DEPENDENCY RE-CHECK (issue #1134): an edge recorded after `deps-cleared` (an overlap

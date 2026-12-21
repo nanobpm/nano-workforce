@@ -9,7 +9,7 @@ import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import type { AppApi, DataLayer } from "@nanobpm/urban";
-import { bootPreMigrated } from "#test-boot";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
 import { deliveryGraphLibrary } from "../app/deliveryGraphLibrary.ts";
 import { noopLog } from "../test/log.ts";
 import stageHandler from "./stageDeliveryGraph.ts";
@@ -18,7 +18,7 @@ import handler from "./saveToLibrary.ts";
 const APP_ROOT = resolve(import.meta.dirname, "..");
 
 async function withApp(fn: (app: AppApi, data: DataLayer) => Promise<void>): Promise<void> {
-  const dir = mkdtempSync(join(tmpdir(), "nwf-dglibsave-"));
+  const dir = testTmpDir("nwf-dglibsave-");
   const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
   try {
     const edge = { data: app.db, log: noopLog() } as unknown as AppApi;

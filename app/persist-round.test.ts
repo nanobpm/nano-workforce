@@ -440,3 +440,10 @@ test("persist-round: a takeover during the pre-write awaits records no round and
   assertEquals(inserts.rounds.length, 0, "no round recorded for the superseded run");
   assertEquals(cancelled, ["old"]);
 });
+
+test("#1366 review: persist-round's heal binds the recovering job's instance as the PR owner", async () => {
+  const { app, inserts } = fakeApp();
+  const job = { processInstanceKey: "proc-REC", variables: { prKey: "o/r#7", round: 3, status: "addressed", repo: "o/r", prNumber: 7 } };
+  await handler(job as any, app as any);
+  assertEquals((inserts.pull_requests![0] as any).process_key, "proc-REC");
+});

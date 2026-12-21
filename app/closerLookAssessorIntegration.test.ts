@@ -10,7 +10,7 @@ import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { assert, assertEquals, assertStringIncludes } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
-import { bootPreMigrated } from "#test-boot";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
 import { type AssessorGithub, applyAssessment, type normaliseAssessment } from "./closerLookAssessor.ts";
 import { loadStewardGrants } from "./closerLookSteward.ts";
 import { DEFERRED_LABEL, type DeferredIssue, knownLimitationsSection, parseDeferredSource, releaseGateItems } from "./deferredFollowUp.ts";
@@ -24,7 +24,7 @@ const MERGE_HEAD = "1234567890abcdef1234567890abcdef12345678";
 const VERDICT = "### 🔵 Needs a closer look\n\nThe retry loop may double-write on redelivery.";
 
 async function withData(fn: (data: DataLayer) => Promise<void>): Promise<void> {
-  const dir = mkdtempSync(join(tmpdir(), "nwf-closer-look-integration-"));
+  const dir = testTmpDir("nwf-closer-look-integration-");
   const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
   try {
     await app.db.table("pull_requests", "pr_key").insert({ pr_key: PR, repo: "o/r", number: 7, url: PR_URL, status: "waiting_merge", merge_requested: 1, created_at: "t", updated_at: "t" });

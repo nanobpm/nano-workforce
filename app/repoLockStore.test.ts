@@ -12,7 +12,7 @@ function world() {
   const { data, raw } = freshData();
   // The urban runtime provisions the ADR-0065 tracking VIEWs; model their pass-through branch.
   raw.exec(`CREATE VIEW IF NOT EXISTS feature_runs__tracking AS SELECT *, status AS derived_status FROM feature_runs`);
-  raw.exec(`CREATE VIEW IF NOT EXISTS pull_requests__tracking AS SELECT *, status AS derived_status FROM pull_requests`);
+  raw.exec(`CREATE VIEW IF NOT EXISTS pull_requests__tracking AS SELECT *, NULL AS owner_terminated, status AS derived_status FROM pull_requests`);
   raw.exec(`CREATE VIEW IF NOT EXISTS plans__tracking AS SELECT *, status AS derived_status FROM plans`);
   raw.exec(`CREATE VIEW IF NOT EXISTS delivery_graph_runs__tracking AS SELECT *, status AS derived_status FROM delivery_graph_runs`);
   const published: { name: string; correlationKey?: string }[] = [];
@@ -103,7 +103,7 @@ test("legacy: in-flight runs without a lock row are implicit shared holders that
   assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#2", mode: "exclusive" })).granted, false);
   await releaseRepoLock(data, engine, { repo: REPO, runKey: "o/r#3" });
   assertEquals(statusOf(raw, "o/r#2"), "waiting_lock");
-  raw.exec(`UPDATE feature_runs SET status = 'opened' WHERE feature_key = 'o/r#legacy'`);
+  raw.exec(`UPDATE feature_runs SET status = 'opened', engine_completed_at = 't' WHERE feature_key = 'o/r#legacy'`);
   raw.exec(`UPDATE pull_requests SET status = 'merged' WHERE pr_key = 'o/r#40'`);
   assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#2", mode: "exclusive" })).granted, true);
 });
@@ -459,7 +459,7 @@ test("lock sweep: PR settledness is read from the canonical tracking view (proje
   const { data, raw, engine } = graphWorld();
   // The tracking VIEW projects a terminated instance as `abandoned` while the base row still reads active.
   raw.exec(`DROP VIEW pull_requests__tracking`);
-  raw.exec(`CREATE VIEW pull_requests__tracking AS SELECT *, CASE WHEN process_key = 'dead' THEN 'abandoned' ELSE status END AS derived_status FROM pull_requests`);
+  raw.exec(`CREATE VIEW pull_requests__tracking AS SELECT *, NULL AS owner_terminated, CASE WHEN process_key = 'dead' THEN 'abandoned' ELSE status END AS derived_status FROM pull_requests`);
   pr(raw, "o/r#1", "waiting_review");
   raw.exec(`UPDATE pull_requests SET process_key = 'dead' WHERE pr_key = 'o/r#1'`);
   pr(raw, "o/r#2", "orphaned");

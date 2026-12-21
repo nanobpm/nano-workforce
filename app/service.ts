@@ -21,7 +21,7 @@ import { defaultCloseCompleted, defaultFollowUpGithub, defaultIssueClosure, defa
 import { pollFollowUps, resolveKeyNocase } from "./followUps.ts";
 import { forkCiApprovedKeys, pollForkCiApprovals } from "./forkPr.ts";
 import { pollCapabilityGatesImpl, pollPromotion, pollWaitGate, pollWaveGatesImpl } from "./gatePasses.ts";
-import { approveWorkflowRun, fetchIssueState, fetchPrHead, fetchPrState, githubRest, listActionRequiredRuns, prefetchPrSnapshots, prSnapshots, runInPollPass } from "./github.ts";
+import { approveWorkflowRun, fetchClaimTargetState, fetchIssueState, fetchPrHead, fetchPrState, githubRest, listActionRequiredRuns, prefetchPrSnapshots, prSnapshots, runInPollPass } from "./github.ts";
 import { pollGithubTransientIncidents } from "./githubIncidentRevival.ts";
 import { withGithubStage } from "./githubUsage.ts";
 import { refreshIntermittentTests } from "./intermittentTests.ts";
@@ -284,7 +284,7 @@ async function pollOncePass(
       pollIssueClaims(data, {
         io: githubClaimIo(token),
         liveness: repoLockDeps(data, engine, engineRest).liveness,
-        issueState: (repo, n) => fetchIssueState(repo, n, token),
+        issueState: (repo, n) => fetchClaimTargetState(repo, n, token),
       }),
     );
   }
