@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  waitProbeNodeElement,
   deriveNodeProgress,
   pollEveryFromSeed,
   ENGINE_MAX_CALLS,
@@ -836,4 +837,57 @@ test("a claim-gate child's open escalation and incident surface on the calling a
   assert.equal(build?.escalation?.userTaskKey, "ut-1");
   assert.equal(build?.escalation?.reason, "human");
   assert.equal(build?.incident?.incidentKey, "inc-1");
+});
+
+// Issue #1812: a wait node's probe loop + last attempt run in a called `wait-probe` CHILD instance; its
+// polls, final attempt and incidents must still project onto the calling wait node.
+test("a wait-probe child's loop, last attempt and incident project onto the calling wait node", async () => {
+  const CHILD = "950";
+  const parent: ElementInstanceFact[] = [
+    { elementId: "n2", elementInstanceKey: "4", state: "ACTIVE" },
+    { elementId: "n2_probeLoop", elementInstanceKey: "5", state: "ACTIVE" },
+  ];
+  const child: ElementInstanceFact[] = [
+    { elementId: "Start", elementInstanceKey: "951", state: "COMPLETED" },
+    { elementId: "probe-loop", elementInstanceKey: "952", state: "ACTIVE" },
+    { elementId: "probe", elementInstanceKey: "953", state: "COMPLETED" },
+    { elementId: "wait-poll", elementInstanceKey: "954", state: "ACTIVE" },
+  ];
+  const childVars: VariableFact[] = [
+    { name: "nodeElement", value: JSON.stringify("n2"), scopeKey: CHILD },
+    { name: "ready", value: "false", scopeKey: "952" },
+    { name: "detail", value: '"still open"', scopeKey: "952" },
+  ];
+  let incidents: { incidentKey: string; elementId: string }[] = [];
+  const base = pagedEngine({ elements: parent, variables: [{ name: "ready", value: "true", scopeKey: PIK }] });
+  const engine = {
+    ...base,
+    searchProcessInstances: async (f: { parentProcessInstanceKey?: string; processDefinitionId?: string } = {}) =>
+      f.parentProcessInstanceKey === PIK ? (f.processDefinitionId === "wait-probe" ? [{ processInstanceKey: CHILD, state: "ACTIVE" }] : []) : [{ state: "ACTIVE" }],
+    searchElementInstances: async (f: { processInstanceKey?: string } = {}) => (f.processInstanceKey === CHILD ? child : base.searchElementInstances(f)),
+    searchVariables: async (f: { processInstanceKey?: string; scopeKey?: string; name?: string } = {}) =>
+      f.processInstanceKey === CHILD ? childVars.filter((v) => (f.scopeKey === undefined || v.scopeKey === f.scopeKey) && (f.name === undefined || v.name === f.name)) : base.searchVariables(f),
+    searchIncidents: async (f: { processInstanceKey?: string } = {}) => (f.processInstanceKey === CHILD ? incidents : []),
+  };
+  const live = deriveNodeProgress({ nodes: NODES, processInstanceKey: PIK, ...(await readEngineFacts(engine, PIK, NODES)) }).find((n) => n.id === "landed");
+  assert.deepEqual(live?.lastProbe, { ready: false, detail: "still open", observed: null });
+  assert.deepEqual(live?.activeElements, ["n2_probeLoop", "n2_waitPoll"]);
+
+  // The bound fires: the loop is cancelled, the last attempt completes and writes the child root.
+  child[1] = { ...child[1], state: "TERMINATED" };
+  child[3] = { ...child[3], state: "TERMINATED" };
+  child.push({ elementId: "probe-last-attempt", elementInstanceKey: "955", state: "COMPLETED" });
+  childVars.push({ name: "ready", value: "false", scopeKey: CHILD }, { name: "detail", value: '"final"', scopeKey: CHILD });
+  incidents = [{ incidentKey: "inc-9", elementId: "probe-last-attempt" }];
+  const done = deriveNodeProgress({ nodes: NODES, processInstanceKey: PIK, ...(await readEngineFacts(engine, PIK, NODES)) }).find((n) => n.id === "landed");
+  assert.deepEqual(done?.lastProbe, { ready: false, detail: "final", observed: null });
+  assert.equal(done?.incident?.incidentKey, "inc-9");
+  assert.equal(done?.incident?.elementId, "n2_lastAttempt");
+});
+
+test("waitProbeNodeElement only attributes a child to one of the graph's own wait elements", () => {
+  const els = new Set(["n2"]);
+  assert.equal(waitProbeNodeElement(JSON.stringify("n2"), els), "n2");
+  assert.equal(waitProbeNodeElement(JSON.stringify("n3"), els), null);
+  assert.equal(waitProbeNodeElement(undefined, els), null);
 });

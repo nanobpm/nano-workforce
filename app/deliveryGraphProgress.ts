@@ -23,7 +23,7 @@ import type { AppApi } from "@nanobpm/urban";
 import type { DeliveryGraph, DeliveryGraphNodeProgress, DeliveryGraphRunProgress } from "../nano-generated/api-io.d.ts";
 import { isConvergeTarget } from "./convergeTargets.ts";
 import { type BoundFact, resolveConvergePr } from "./deliveryConnector.ts";
-import { AGENT_SKIPPED_STATUS, agentStatusVar, compileDeliveryGraphSemantic, ISSUE_CLAIM_GATE_PROCESS_ID } from "./deliveryGraphCompiler.ts";
+import { AGENT_SKIPPED_STATUS, agentStatusVar, compileDeliveryGraphSemantic, ISSUE_CLAIM_GATE_PROCESS_ID, WAIT_PROBE_PROCESS_ID } from "./deliveryGraphCompiler.ts";
 import { deliveryGraphProposals } from "./deliveryGraphProposals.ts";
 import { type DeliveryGraphRun, deliveryGraphRuns } from "./deliveryGraphRun.ts";
 import { type EngineAuth, engineFetch } from "./engineAuth.ts";
@@ -199,7 +199,9 @@ export function deriveNodeProgress(input: {
       // escalation twin is parked (issue #1080).
       const timedOut = own.some((e) => e.elementId === `${node.element}_lastAttempt`) || escalation?.reason === "timeout";
       const scopes: { id: string; scope: Map<string, string> }[] = [];
-      for (const id of finalDone ? [node.element, `${node.element}_probeLoop`] : [`${node.element}_probeLoop`, node.element]) {
+      // Issue #1812: in a called `wait-probe` child the final attempt's result is read from its own
+      // (re-scoped) `<el>_lastAttempt` instance, ahead of the node scope.
+      for (const id of finalDone ? [`${node.element}_lastAttempt`, node.element, `${node.element}_probeLoop`] : [`${node.element}_probeLoop`, node.element]) {
         // A wait has ONE probeLoop instance (polls loop inside it, overwriting its seeded `ready`); if the
         // node was ever re-entered, the newest instance wins — chosen by element-instance key, which the
         // engine allocates monotonically, never by the engine's (unspecified) result order.
@@ -218,7 +220,7 @@ export function deriveNodeProgress(input: {
         const scope = picked.scope;
         // Only the COMPLETED final attempt's node-scope result is post-timeout; anything else read after
         // the timeout is the last pre-timeout poll and must not read as current.
-        const preTimeout = timedOut && !(finalDone && picked.id === node.element);
+        const preTimeout = timedOut && !(finalDone && (picked.id === node.element || picked.id === `${node.element}_lastAttempt`));
         const ready = parseJson(scope.get("ready") ?? "null");
         const detail = parseJson(scope.get("detail") ?? "null");
         waitSkipped = parseJson(scope.get("waitSkipped") ?? "null") === true;
@@ -467,6 +469,29 @@ export const ENGINE_MAX_CALLS = 200;
 const PR_SCOPE_SUFFIXES = ["_work", "_task"] as const;
 
 /** Descending engine-key order (keys are allocated monotonically; compared as BigInt, never as strings). */
+/** Issue #1812: the shared `wait-probe` cell's element ids → the caller node's `<el>` suffix, so a called
+ * child's loop/poll/last-attempt project exactly as the formerly-inlined `<el>_probeLoop`/`_task`/
+ * `_waitPoll`/`_lastAttempt` did. Elements not listed (start/end/boundary/gateway) are not projected. */
+export const WAIT_PROBE_ELEMENT_SUFFIX: Readonly<Record<string, string>> = {
+  "probe-loop": "_probeLoop",
+  probe: "_task",
+  "wait-poll": "_waitPoll",
+  "probe-last-attempt": "_lastAttempt",
+};
+
+/** The wait node a `wait-probe` child belongs to: its root `nodeElement` variable (a JSON string, as the
+ * engine reports it) when it names one of this graph's wait elements; else null (never guessed). */
+export function waitProbeNodeElement(nodeElement: unknown, waitEls: ReadonlySet<string>): string | null {
+  if (typeof nodeElement !== "string") return null;
+  let v: unknown = nodeElement;
+  try {
+    v = JSON.parse(nodeElement);
+  } catch {
+    // a raw (unquoted) value — use it verbatim
+  }
+  return typeof v === "string" && waitEls.has(v) ? v : null;
+}
+
 function byKeyDesc(a: ElementInstanceFact, b: ElementInstanceFact): number {
   const ka = keyOrder(a.elementInstanceKey);
   const kb = keyOrder(b.elementInstanceKey);
@@ -629,6 +654,53 @@ export async function readEngineFacts(
     );
   }
 
+  // Issue #1812: the `wait-probe` children (one per `<el>_probeLoop` call; a re-armed wait calls it again).
+  // Each child names its caller node in its root `nodeElement` variable. Polls loop inside the child's
+  // ONE `probe-loop` subProcess (seeded `ready`/`detail`/`observed`), and the boundary last attempt writes
+  // its result to the child ROOT — re-scoped here onto the re-keyed `<el>_lastAttempt` instance.
+  const waitProbeChildren = (async () => {
+    const waitEls = new Set(nodes.filter((n) => n.kind === "wait").map((n) => n.element));
+    if (waitEls.size === 0) return new Map<string, string[]>();
+    const rows = page(await limited(() => engine.searchProcessInstances({ parentProcessInstanceKey: pik, processDefinitionId: WAIT_PROBE_PROCESS_ID })));
+    const byNode = new Map<string, string[]>();
+    await Promise.all(
+      rows.map(async (child) => {
+        const ck = String(child.processInstanceKey);
+        const ne = page(await limited(() => engine.searchVariables({ processInstanceKey: ck, scopeKey: ck, name: "nodeElement" })))[0];
+        const el = waitProbeNodeElement(ne?.value, waitEls);
+        if (el === null) return;
+        byNode.set(el, [...(byNode.get(el) ?? []), ck]);
+      }),
+    );
+    return byNode;
+  })();
+  const readWaitProbeChildren = async (el: string) => {
+    for (const ck of (await waitProbeChildren).get(el) ?? []) {
+      const [els, incs] = await Promise.all([
+        limited(() => engine.searchElementInstances({ processInstanceKey: ck })),
+        limited(() => engine.searchIncidents({ processInstanceKey: ck, state: "ACTIVE" })),
+      ]);
+      const rekeyed = page(els)
+        .map(normEl)
+        .flatMap((e) => {
+          const suffix = WAIT_PROBE_ELEMENT_SUFFIX[e.elementId];
+          return suffix === undefined ? [] : [{ ...e, elementId: `${el}${suffix}` }];
+        });
+      for (const e of rekeyed) setEl(e);
+      const loop = rekeyed.filter((e) => e.elementId === `${el}_probeLoop`).sort(byKeyDesc)[0];
+      if (loop !== undefined) addVars(page(await limited(() => engine.searchVariables({ processInstanceKey: ck, scopeKey: loop.elementInstanceKey }))));
+      const last = rekeyed.filter((e) => e.elementId === `${el}_lastAttempt`).sort(byKeyDesc)[0];
+      if (last !== undefined) {
+        const rootRows = await limited(() => engine.searchVariables({ processInstanceKey: ck, scopeKey: ck }));
+        addVars(page(rootRows).map((v) => ({ ...v, scopeKey: last.elementInstanceKey })));
+      }
+      for (const i of page(incs)) {
+        const suffix = i.elementId === undefined ? undefined : WAIT_PROBE_ELEMENT_SUFFIX[i.elementId];
+        childIncidents.push({ ...i, elementId: `${el}${suffix ?? "_probeLoop"}` });
+      }
+    }
+  };
+
   // Node-owned scopes are read by SCOPE KEY of the node's own element instances — never by a process-wide
   // name search, which other nodes' same-named variables would overflow past one page.
   await Promise.all(
@@ -636,10 +708,12 @@ export async function readEngineFacts(
       const bodies = await elementSearch(n.element);
       for (const e of bodies) setEl(e);
       if (n.kind === "wait") {
-        // A wait node has ONE `<el>_probeLoop` subProcess instance; polls loop INSIDE it (`_task` →
-        // `_gw` → `_waitPoll` → `_task`), and the compiler seeds `ready`/`detail`/`observed` to null on
-        // that probeLoop, so every poll OVERWRITES the latest result in that single scope. Read it: the
-        // ACTIVE instance while the wait is live, else the newest (completed/terminated) one.
+        // Issue #1812: a wait node's probe loop + last attempt run in a CHILD `wait-probe` instance called
+        // from `<el>_probeLoop`. Read the node's children and re-key their elements onto the node's
+        // `<el>_*` ids, so the derivation attributes them exactly as it did the inline body.
+        // A run compiled before #1812 still INLINES the body: one `<el>_probeLoop` subProcess whose polls
+        // loop inside it (`_task` → `_gw` → `_waitPoll` → `_task`), each overwriting the null-seeded
+        // `ready`/`detail`/`observed` there. Read it: the ACTIVE instance while live, else the newest.
         const active = await elementSearch(`${n.element}_probeLoop`, "ACTIVE");
         const loops = active.length > 0 ? active : await elementSearch(`${n.element}_probeLoop`);
         const loop = [...loops].sort(byKeyDesc)[0];
@@ -649,6 +723,7 @@ export async function readEngineFacts(
         }
         for (const e of await elementSearch(`${n.element}_lastAttempt`)) setEl(e);
         for (const e of bodies) addVars(await scopeVars(e.elementInstanceKey));
+        await readWaitProbeChildren(n.element);
       } else if (n.kind === "agent" || n.kind === "connector") {
         const inner = await Promise.all(PR_SCOPE_SUFFIXES.map((s) => elementSearch(`${n.element}${s}`)));
         for (const e of [...bodies, ...inner.flat()]) {
