@@ -622,6 +622,44 @@ test("pollIncidents mirrors a delivery run's wait-probe CHILD incident onto the 
   assertEquals(running.incident_message, "probe failed");
 });
 
+// Issue #1814: an agent node's work-SLA check runs in a CHILD `agent-work-sla` instance; a check that
+// exhausts its retries parks its incident there — the run's mirror must still surface it.
+test("pollIncidents mirrors a delivery run's agent-work-sla CHILD incident onto the run row", async () => {
+  const running = {
+    run_key: "dg-1",
+    status: "running",
+    process_key: "PI-DG-1",
+    incident_key: null as string | null,
+    incident_type: null as string | null,
+    incident_message: null as string | null,
+    incident_since: null as string | null,
+    updated_at: "t0",
+  };
+  const stores: Record<string, { rows: unknown[]; key: string }> = {
+    delivery_graph_runs: { rows: [running], key: "run_key" },
+  };
+  const data = {
+    table: withTrackingViews((name: string, key: string) => memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)),
+    open: () => memOpen(stores),
+  } as any;
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = incidentFetch(
+    {
+      "PI-DG-1": [],
+      "PI-SLA-1": [{ incidentKey: "INC-SLA", errorType: "JOB_NO_RETRIES", errorMessage: "sla check failed", state: "ACTIVE", creationTime: "2026-11-09T05:00:00.000Z" }],
+    },
+    {},
+    { "PI-DG-1": ["PI-SLA-1"] },
+  ) as typeof fetch;
+  try {
+    await pollIncidentsImpl(data, "http://engine/v2", { "content-type": "application/json" });
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+  assertEquals(running.incident_key, "INC-SLA");
+  assertEquals(running.incident_message, "sla check failed");
+});
+
 // PR #1839 closer-look: the wait-probe child lookup must page past the first 100 ACTIVE children.
 test("pollIncidents mirrors a wait-probe child incident that sits on the SECOND page of children", async () => {
   const running = {

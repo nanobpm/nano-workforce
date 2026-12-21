@@ -260,7 +260,10 @@ test("issue #1016 review: agent completion while an SLA check is still PENDING c
     await engine.drain();
     await engine.advanceTime(60_000);
     await engine.drain();
-    const pending = await engine.searchJobs({ processInstanceKey: key, type: "pr.agent-sla-check", state: "CREATED" });
+    // Issue #1814: the check runs in the node's CHILD `agent-work-sla` instance.
+    const [cell] = await engine.searchProcessInstances({ parentProcessInstanceKey: key, processDefinitionId: "agent-work-sla", state: "ACTIVE" });
+    assert(cell, "precondition: the node called the shared agent-work-sla cell");
+    const pending = await engine.searchJobs({ processInstanceKey: cell.processInstanceKey, type: "pr.agent-sla-check", state: "CREATED" });
     assert(pending.length >= 1, "precondition: an SLA check job is pending");
     // Now the agent completes.
     await engine.registerWorker("senior:feature", async () => ({}));
@@ -268,6 +271,8 @@ test("issue #1016 review: agent completion while an SLA check is still PENDING c
     const [pi] = await engine.searchProcessInstances({ processInstanceKeys: [key] });
     assertEquals(pi?.state, "COMPLETED", "the pending SLA check must not hold the node open after the agent completes");
     assertEquals((await engine.searchUserTasks({ processInstanceKey: key, state: "CREATED" })).length, 0, "finished work is never escalated");
+    const [after] = await engine.searchProcessInstances({ processInstanceKeys: [cell.processInstanceKey] });
+    assert(after?.state !== "ACTIVE", "the agent's completion cancels the pending SLA cell");
   } finally {
     await engine.close();
   }

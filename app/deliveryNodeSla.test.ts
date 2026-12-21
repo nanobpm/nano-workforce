@@ -2,11 +2,11 @@
 // delivery node's job activation under a node-qualified ledger key, and `deliveryNodeSlaCheck` reports the
 // work SLA expired ONLY once it has elapsed since activation, with a reason stating the facts.
 import { test } from "node:test";
-import { assertEquals, assertStringIncludes } from "#test-assert";
+import { assertEquals, assertRejects, assertStringIncludes } from "#test-assert";
 import { deliveryNodeActivationJobType, getAgentJobActivation, recordAgentJobObservation } from "./agentActivationLedger.ts";
 import { deliveryNodeSlaCheck } from "./agentSlaEscalation.ts";
 import { pollAgentActivationsImpl } from "./activationPasses.ts";
-import { currentWatchedJobKey, watchedTaskElement } from "../workers/agent-sla-check/worker.ts";
+import slaCheckHandler, { callerInstanceKey, currentWatchedJobKey, watchedTaskElement } from "../workers/agent-sla-check/worker.ts";
 import { AGENT_SLA_CHECK_MAX_INTERVAL } from "./deliveryGraphCompiler.ts";
 import { agentSlaCheckEvery } from "./deliveryRunner.ts";
 import { memDataFor } from "../test/worldDb.ts";
@@ -186,4 +186,30 @@ test("#1159: implement-cell's work-SLA check cadence is the shared AGENT_SLA_CHE
   const xml = readFileSync(new URL("../resources/processes/implement-cell.bpmn", import.meta.url), "utf8");
   const m = /<bpmn:timerEventDefinition id="iw_check_ted">\s*<bpmn:timeDuration[^>]*>([^<]*)<\/bpmn:timeDuration>/.exec(xml);
   assertEquals(m?.[1], AGENT_SLA_CHECK_MAX_INTERVAL);
+});
+
+// Issue #1814: an agent node's check loop runs in a CHILD `agent-work-sla` instance it CALLS. The check
+// must watch the caller's `<el>_task` in the PARENT instance, under the node-qualified ledger key.
+test("#1814: a check in a called agent-work-sla child watches the caller's <el>_task in the parent instance", async () => {
+  const { data } = memDataFor(MIG);
+  await recordAgentJobObservation(data, { processInstanceKey: "PI", jobType: key, worker: "worker-a-1", jobKey: "J1", now: "2026-11-22T00:00:00Z" });
+  const jobSearches: { processInstanceKey?: string; elementId?: string }[] = [];
+  const engine = {
+    searchProcessInstances: async (f: { processInstanceKeys?: string[] }) =>
+      f.processInstanceKeys?.[0] === "CHILD" ? [{ processInstanceKey: "CHILD", parentProcessInstanceKey: "PI", state: "ACTIVE" }] : [],
+    searchJobs: async (f: { processInstanceKey?: string; elementId?: string; state?: string }) => {
+      jobSearches.push(f);
+      return f.processInstanceKey === "PI" && f.elementId === "n0_task" && f.state === "CREATED"
+        ? [{ jobKey: "J1", elementId: "n0_task", type: "senior:feature", state: "CREATED", processInstanceKey: "PI" }]
+        : [];
+    },
+  };
+  const app = { engine, data, now: () => Date.parse("2026-11-22T02:00:00Z"), log: { info() {}, warn() {}, error() {}, debug() {} } };
+  const job = { processInstanceKey: "CHILD", elementId: "sla-check", variables: { nodeElement: "n0", jobType: "senior:feature", nodeTimeout: "PT1H" } };
+  // biome-ignore lint/plugin: minimal job/app doubles for the handler under test
+  const out = (await slaCheckHandler(job as never, app as never)) as { agentSlaExpired: boolean };
+  assertEquals(out.agentSlaExpired, true);
+  assertEquals(jobSearches.every((f) => f.processInstanceKey === "PI" && f.elementId === "n0_task"), true);
+  // A child whose caller cannot be resolved fails loudly (retry → incident), never watches a guess.
+  await assertRejects(() => callerInstanceKey(engine, "ORPHAN"));
 });

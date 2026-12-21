@@ -10,7 +10,7 @@ import { currentClaimRegistry } from "./agentic/claim-registry.ts";
 import { currentPresenceRegistry } from "./agentic/families/presence.family.ts";
 import { type CapacityJob, deriveCapacityState, isAgentJobType, recordCapacitySamples, rollupCapacity } from "./capacity.ts";
 import { TERMINAL_STATUSES } from "./delivery.ts";
-import { DELIVERY_GRAPH_PROCESS_ID, isDeliveryHostDelegateJobType, WAIT_PROBE_PROCESS_ID } from "./deliveryGraphCompiler.ts";
+import { AGENT_WORK_SLA_PROCESS_ID, DELIVERY_GRAPH_PROCESS_ID, isDeliveryHostDelegateJobType, WAIT_PROBE_PROCESS_ID } from "./deliveryGraphCompiler.ts";
 import { DELIVERY_GRAPH_TERMINAL_STATUSES, deliveryGraphRuns, deliveryGraphRunsTracking, effectiveDeliveryRunStatus } from "./deliveryGraphRun.ts";
 import { type EngineHeaderSource, type EngineRest, engineHeaderSource, resolveEngineHeaders } from "./engineAuth.ts";
 import { searchDescendantInstanceKeys } from "./escalationPasses.ts";
@@ -487,7 +487,8 @@ export async function fetchActiveIncident(
  * incidents carry the CHILD's `processInstanceKey` and a parent-only {@link fetchActiveIncident} misses
  * them. This is the ONE delivery-run incident reader (the poller mirror AND the retry door): the oldest
  * ACTIVE incident across the run instance and its ACTIVE wait-probe children. `undefined` when any read
- * failed (unknown — keep the last-known mirror), `null` when none is active. */
+ * failed (unknown — keep the last-known mirror), `null` when none is active. Issue #1814: an agent node's
+ * work-SLA check runs in a CHILD `agent-work-sla` instance the same way, so its children are read too. */
 export async function fetchActiveDeliveryIncident(
   base: string,
   headers: EngineHeaderSource,
@@ -499,14 +500,15 @@ export async function fetchActiveDeliveryIncident(
   // would miss a child incident beyond it and clear the mirror. Any failed page → unknown.
   const children: string[] = [];
   const limit = 100;
-  for (let from = 0; ; from += limit) {
+  for (const processDefinitionId of [WAIT_PROBE_PROCESS_ID, AGENT_WORK_SLA_PROCESS_ID]) {
+    for (let from = 0; ; from += limit) {
     let page: string[];
     try {
       const res = await fetch(`${base}/process-instances/search`, {
         method: "POST",
         headers: await resolveEngineHeaders(headers),
         body: JSON.stringify({
-          filter: { parentProcessInstanceKey: processInstanceKey, processDefinitionId: WAIT_PROBE_PROCESS_ID, state: "ACTIVE" },
+          filter: { parentProcessInstanceKey: processInstanceKey, processDefinitionId, state: "ACTIVE" },
           page: { from, limit },
         }),
       });
@@ -519,6 +521,7 @@ export async function fetchActiveDeliveryIncident(
       if (items.length < limit) break;
     } catch {
       return undefined;
+    }
     }
   }
   const found: IncidentSearchItem[] = own === null ? [] : [own];

@@ -21,6 +21,10 @@ interface In extends Record<string, unknown> {
    * activation is ledgered under the bare job type (the poller's `AGENT_SLA_JOB_TYPES` key). Absent ⇒
    * the delivery-graph `<el>_slaChk` → `<el>_task` convention with a node-qualified ledger key. */
   watchedElement?: string | null;
+  /** Issue #1814: set by the shared `agent-work-sla` cell a delivery-graph agent node CALLS — the caller
+   * node's element `<el>`. The check then runs in a CHILD instance: the watched job is `<el>_task` in
+   * the PARENT (caller) instance, with the node-qualified ledger key. */
+  nodeElement?: string | null;
   /** Issue #1159: the cell's queue-starvation limit has elapsed (see `deliveryNodeSlaCheck`). */
   starved?: boolean | null;
   /** Issue #1020: QUEUE-WAIT mode. Set (to the elapsed queue-wait threshold) only on a delivery-graph
@@ -89,15 +93,29 @@ export async function currentWatchedJobKey(
   return attempt.status === "found" ? attempt.jobKey : null;
 }
 
+/** Issue #1814: the caller instance of a called `agent-work-sla` child — its immediate parent. Throws
+ * when the engine cannot name it, so the check retries (and incidents once exhausted) instead of
+ * watching the wrong instance and failing open or closed on a guess. */
+export async function callerInstanceKey(engine: Pick<EngineClient, "searchProcessInstances">, childKey: string): Promise<string> {
+  const [child] = childKey.length > 0 ? await engine.searchProcessInstances({ processInstanceKeys: [childKey] }) : [];
+  const parent = child?.parentProcessInstanceKey;
+  if (typeof parent !== "string" || parent.length === 0) {
+    throw new Error(`agent-sla-check: could not resolve the caller instance of agent-work-sla child ${childKey || "<no instance>"}; retrying`);
+  }
+  return parent;
+}
+
 const handler: AppJobHandler<In, Out> = async (job, app) => {
   const jobType = typeof job.variables.jobType === "string" ? job.variables.jobType : "";
   const sla = typeof job.variables.nodeTimeout === "string" ? job.variables.nodeTimeout : "";
-  const pik = job.processInstanceKey != null ? String(job.processInstanceKey) : "";
+  const ownKey = job.processInstanceKey != null ? String(job.processInstanceKey) : "";
   const el = typeof job.elementId === "string" ? job.elementId : "";
+  const nodeElement = typeof job.variables.nodeElement === "string" && job.variables.nodeElement.length > 0 ? job.variables.nodeElement : null;
+  const pik = nodeElement !== null ? await callerInstanceKey(app.engine, ownKey) : ownKey;
   const explicit = typeof job.variables.watchedElement === "string" && job.variables.watchedElement.length > 0
     ? job.variables.watchedElement
     : null;
-  const watched = explicit ?? watchedTaskElement(el);
+  const watched = nodeElement !== null ? `${nodeElement}_task` : (explicit ?? watchedTaskElement(el));
   const attempt = await watchedJobAttempt(app.engine, pik, watched);
   const currentJobKey = attempt.status === "found" ? attempt.jobKey : null;
   const activationJobType = explicit !== null ? jobType : deliveryNodeActivationJobType(jobType, watched);
