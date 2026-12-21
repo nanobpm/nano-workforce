@@ -23,6 +23,10 @@ interface In {
   claimTarget?: unknown;
   prNumber?: unknown;
   prKey?: unknown;
+  /** Set by the callable `issue-claim-gate.bpmn` (issue #1668): the claim runs in a CALLED instance that
+   *  ends right after, so it is owned by its run key alone — never bound to the transient gate instance,
+   *  which the caller's later release (from the caller's own instance) could otherwise never match. */
+  claimUnbound?: unknown;
 }
 
 export interface ClaimOut extends Record<string, unknown> {
@@ -94,7 +98,8 @@ async function runPrClaim(io: ClaimIo, repo: string, vars: In, ledger?: ClaimLed
 
 export function makeHandler(io: () => ClaimIo): AppJobHandler<In, ClaimOut> {
   return async (job, app) => {
-    const out = await runClaim(io(), job.variables, app?.data ? dbClaimLedger(app.data) : undefined, String(job.processInstanceKey));
+    const instance = job.variables.claimUnbound === true ? undefined : String(job.processInstanceKey);
+    const out = await runClaim(io(), job.variables, app?.data ? dbClaimLedger(app.data) : undefined, instance);
     if (out.claimOutcome === "unknown") app?.log?.warn("issue-claim: claim could not be evaluated; continuing", { repo: job.variables.repo, issueNumber: job.variables.issueNumber });
     else app?.log?.info("issue-claim", { repo: job.variables.repo, issueNumber: job.variables.issueNumber, outcome: out.claimOutcome });
     return out;

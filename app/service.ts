@@ -26,7 +26,7 @@ import { pollGithubTransientIncidents } from "./githubIncidentRevival.ts";
 import { withGithubStage } from "./githubUsage.ts";
 import { refreshIntermittentTests } from "./intermittentTests.ts";
 import { githubClaimIo } from "./issueClaim.ts";
-import { pollIssueClaims } from "./issueClaimStore.ts";
+import { pollIssueClaims, withGraphStepClaimLiveness } from "./issueClaimStore.ts";
 import { type DeliveryOwnerReaders, parentLiveOwner, pollUnownedSkippedFeatures, unownedLabelPatch } from "./issueOwnership.ts";
 import { retryOutstandingIssuePrLinks } from "./issuePrLink.ts";
 import { pollLineage } from "./lineage.ts";
@@ -230,7 +230,7 @@ async function pollOncePass(
     await withGithubStage("issue-claims", () =>
       pollIssueClaims(data, {
         io: githubClaimIo(token),
-        liveness: repoLockDeps(data, engine, engineRest).liveness,
+        liveness: withGraphStepClaimLiveness(data, repoLockDeps(data, engine, engineRest).liveness),
         issueState: (repo, n) => fetchClaimTargetState(repo, n, token),
       }),
     );

@@ -7,8 +7,11 @@
 // whose GitHub call failed, until removal is confirmed. A completed run whose issue closed keeps its
 // assignment as the record (`retained`).
 import type { DataLayer } from "@nanobpm/urban";
+import { effectiveDeliveryRunStatus } from "./deliveryGraphRun.ts";
+import { activeStatusesFor, trackingTargetFor } from "./instanceTracking.ts";
 import { type ClaimIo, type ClaimLedger, type ClaimLedgerState, releaseIssueClaim, withClaimLock } from "./issueClaim.ts";
 import type { RunLiveness } from "./repoLockReconciler.ts";
+import { graphRunKeyOfLock } from "./repoLockStore.ts";
 
 /** States in which a run still owns (or may own) an assignment it added. */
 const OWNING: readonly ClaimLedgerState[] = ["claiming", "held", "release_pending"];
@@ -273,6 +276,27 @@ export async function reconcileIssueClaims(deps: IssueClaimReconcileDeps): Promi
   }
   cursor.nextKey = cutAt;
   return out;
+}
+
+/** Issue #1668: a delivery-graph agent step claims under its node-qualified key
+ *  (`<graphRunKey>:<element>:lock`), which no feature/PR/plan row tracks. Resolve it through its graph
+ *  run's DERIVED status — so a cancelled, failed or finished graph releases the step's claim — and defer
+ *  every other key to `base`. */
+export function withGraphStepClaimLiveness(data: DataLayer, base: (runKey: string) => Promise<RunLiveness>): (runKey: string) => Promise<RunLiveness> {
+  return async (runKey) => {
+    const owner = graphRunKeyOfLock(runKey);
+    if (owner === null) return await base(runKey);
+    const gv = trackingTargetFor("delivery_graph_runs");
+    const rows = await data
+      .open()
+      .query<{ status: string; derived_status: string; engine_mismatch: string | null }>(
+        `SELECT "status", "${gv.statusColumn}" AS "derived_status", "engine_mismatch" FROM "${gv.view}" WHERE "run_key" = ?`,
+        [owner],
+      );
+    const row = rows[0];
+    if (!row) return await base(runKey);
+    return activeStatusesFor("delivery_graph_runs").includes(effectiveDeliveryRunStatus(row)) ? "live" : "ended";
+  };
 }
 
 /** Backoff shared by every poller pass in this process (issue #1696). */

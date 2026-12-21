@@ -709,6 +709,21 @@ function issueRefKey(ref: string | undefined): string | null {
   const parsed = parseIssue(cleaned);
   return parsed ? issueKey(parsed.repo, parsed.number) : null;
 }
+/** Issue #1668: the issue an agent step's instruction CLOSES, resolved to `{repo, number}` — the ONE
+ * closing grammar (`closingTargets`), so the claim the compiled step takes can never drift from the
+ * close the validator reasons about. A bare `#N` resolves against `defaultRepo`; returns null when the
+ * prompt closes no numbered issue (or a bare `#N` has no repository to resolve against). With several
+ * closing targets the first wins: one step claims one issue. */
+export function closingIssueOf(prompt: string, defaultRepo: string | null | undefined): { repo: string; number: number } | null {
+  for (const key of closingTargets(prompt).numbered) {
+    const cut = key.lastIndexOf("#");
+    const number = Number(key.slice(cut + 1));
+    const repo = key.slice(0, cut) || (defaultRepo ?? "").trim();
+    if (repo && Number.isInteger(number) && number > 0) return { repo, number };
+  }
+  return null;
+}
+
 function closingTargets(prompt: string): { numbered: string[]; pronoun: boolean } {
   const numbered: string[] = [];
   let pronoun = false;

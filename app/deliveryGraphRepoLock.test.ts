@@ -195,12 +195,16 @@ test("issue #1348: the compiled agent step wires the canonical lock workers and 
   const bpmn = compiled.semanticBpmn;
   assert(bpmn.includes(`<bpmn:message id="${DELIVERY_LOCK_GRANTED_MESSAGE_ID}" name="${LOCK_GRANTED_MESSAGE}">`), "lock-granted message");
   assert(bpmn.includes(`type="${LOCK_ACQUIRE_JOB_TYPE}"`) && bpmn.includes(`type="${LOCK_RELEASE_JOB_TYPE}"`), "lock workers");
-  assert(/<bpmn:sequenceFlow id="(\w+)_i0" sourceRef="\1_start" targetRef="\1_lock"/.test(bpmn), "entry acquires the lock first");
+  // Issue #1668: the entry runs the issue-claim gate first (skipped when the step closes no issue), then the lock.
+  assert(/<bpmn:sequenceFlow id="(\w+)_i0" sourceRef="\1_start" targetRef="\1_clNeed"/.test(bpmn), "entry checks for an issue to claim first");
+  assert(/<bpmn:sequenceFlow id="(\w+)_clSkip" sourceRef="\1_clNeed" targetRef="\1_lock"/.test(bpmn), "no issue: straight to the lock");
+  assert(/<bpmn:sequenceFlow id="(\w+)_clOk" sourceRef="\1_clGw" targetRef="\1_lock"/.test(bpmn), "claimed: then the lock");
   assert(/<bpmn:sequenceFlow id="(\w+)_lk" sourceRef="\1_lock" targetRef="\1_slaArm"/.test(bpmn), "then arms the work SLA");
   assert(/<bpmn:sequenceFlow id="(\w+)_ulDone" sourceRef="\1_unlock" targetRef="\1_end"/.test(bpmn), "release before end");
-  // Every flow into the node end comes from the release gateway / release task — no path skips it.
+  // Every flow into the node end comes from the release gateway / release task — no path skips it —
+  // except a cancelled issue claim (issue #1668), which ends the step before it ever took the lock.
   const intoEnd = [...bpmn.matchAll(/sourceRef="(\w+)" targetRef="n0_end"/g)].map((m) => m[1]);
-  assertEquals(intoEnd.sort(), ["n0_unlock", "n0_unlockGw"]);
+  assertEquals(intoEnd.sort(), ["n0_clGw", "n0_unlock", "n0_unlockGw"]);
 
   const prep = await prepareDeliveryGraph(oneStep(), { repository: "O/R", baseBranch: "main", runKey: "rk" });
   assert(prep.ok, "prepare");

@@ -12,14 +12,14 @@ import { buildIssueLifecycle, buildSequenceGraph, MERGE_POLL, sequenceAgentPromp
 
 /** sha256 of the generated graph JSON + 12-hex compiled semantic digest, captured BEFORE the extraction. */
 const GOLDEN: Record<string, { graph: string; digest: string }> = {
-  "serial single": { graph: "ecbaa3ceeddd0f9a6b4af0b57bd2eb281f15f8dd92e8851a253b6904169a8d9c", digest: "c739e1f7c62f" },
-  "serial four behind epic": { graph: "2dac13ecc17d86211d26b87c7d8580adeb70ffe00c032954c07a57007e7fd9ec", digest: "ac7946f13a53" },
-  "parallel after gates": { graph: "e222632a4a594c84922c723504959525dfe480b711317a94160789e97c9fe4fc", digest: "de033dbaaed7" },
-  "parallel behind": { graph: "b4c8a04a4394fb767f7c03c4f703f2fdcf8191ec897a54c3b4e1960cb2932556", digest: "3531afff0bbc" },
-  "serial after": { graph: "0d6bc5ea0f39d999be715f12c3a41bbd44ace0d42cbf7d6c984abab3cfc361b8", digest: "4c32f64fac41" },
-  "interleaved gates": { graph: "3f7770d55910f3e4b2ebb251067712f92dafadeecb89c747e6a68eb7b3f50167", digest: "62170a880fb6" },
-  "parallel interleaved after": { graph: "aef451da0b18f931fc9ac951cc02f07437deaf88573a20e4ff80a491835acd57", digest: "5225f21a4383" },
-  "mixed repositories": { graph: "b52da2b3abfd2201f2ce65042730af31d559dd8211382056a7b5e8aaf8eafd5b", digest: "d9f4f1f1dc71" },
+  "serial single": { graph: "ecbaa3ceeddd0f9a6b4af0b57bd2eb281f15f8dd92e8851a253b6904169a8d9c", digest: "c0d639d68d21" },
+  "serial four behind epic": { graph: "2dac13ecc17d86211d26b87c7d8580adeb70ffe00c032954c07a57007e7fd9ec", digest: "5f4f01f2e81f" },
+  "parallel after gates": { graph: "e222632a4a594c84922c723504959525dfe480b711317a94160789e97c9fe4fc", digest: "00c970b53b57" },
+  "parallel behind": { graph: "b4c8a04a4394fb767f7c03c4f703f2fdcf8191ec897a54c3b4e1960cb2932556", digest: "da49a28d7b02" },
+  "serial after": { graph: "0d6bc5ea0f39d999be715f12c3a41bbd44ace0d42cbf7d6c984abab3cfc361b8", digest: "60a1bf6c595b" },
+  "interleaved gates": { graph: "3f7770d55910f3e4b2ebb251067712f92dafadeecb89c747e6a68eb7b3f50167", digest: "741728bdf5ae" },
+  "parallel interleaved after": { graph: "aef451da0b18f931fc9ac951cc02f07437deaf88573a20e4ff80a491835acd57", digest: "b19754cadda8" },
+  "mixed repositories": { graph: "b52da2b3abfd2201f2ce65042730af31d559dd8211382056a7b5e8aaf8eafd5b", digest: "f2a2935054c9" },
 };
 
 test("lifecycle parity: every legacy sequence shape keeps its exact graph output and compiled digest", async () => {

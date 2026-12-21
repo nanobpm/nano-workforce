@@ -98,7 +98,7 @@ describe("plan-fanout.bpmn repo lock (issue #1317)", () => {
       const { processInstanceKey } = await app.engine.createInstance({ processDefinitionId: "plan-fanout", variables: planVars({}) });
       await app.settle();
       const flows = takenFlows(app);
-      assert.ok(flows.includes("gw-readiness->gw-lock-join") && flows.includes("lock-wait->ensure-base-branch"), `flows: ${flows.join(", ")}`);
+      assert.ok(flows.includes("gw-readiness->issue-claim-call") && flows.includes("lock-wait->ensure-base-branch"), `flows: ${flows.join(", ")}`);
       const rows = await app.db.open().query<{ run_key: string; state: string; mode: string; process_key: string }>(
         `SELECT run_key, state, mode, process_key FROM repo_locks`,
       );

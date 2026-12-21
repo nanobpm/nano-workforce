@@ -2862,8 +2862,9 @@ function serviceBodyLines(
       ...(hasEnrollment && timeoutResumable ? [] : [timeoutResumable ? `${esc}Vok` : `${esc}Rc`]),
       ...((hasEnrollment && contractResumable) || contractRecheck ? [] : [contractResumable ? `${contractEsc}Vok` : `${contractEsc}Rc`]),
     ]),
+    ...agentClaimLines(el, reservedFlagTargets),
     ...agentLockAcquireLines(el, reservedFlagTargets),
-    flow(`${el}_i0`, `${el}_start`, `${el}_lock`),
+    flow(`${el}_i0`, `${el}_start`, `${el}_clNeed`),
     flow(`${el}_lk`, `${el}_lock`, `${el}_slaArm`),
     flow(`${el}_i1`, `${el}_work`, `${el}_cf`),
     flow(`${el}_wc`, `${el}_cf`, prReconcile ? `${el}_prg` : `${el}_gate`),
@@ -2872,6 +2873,61 @@ function serviceBodyLines(
     flow(`${el}_g2`, contractEsc, `${contractEsc}Rg`),
     ...(hasEnrollment ? [flow(`${el}_e1`, `${el}_enroll`, nodeEnd), flow(`${el}_e2`, `${el}_enrollBe`, esc)] : []),
     flow(`${el}_i3`, esc, `${esc}Rg`),
+  ];
+}
+
+/** The callable process every claiming agent step runs (issue #1668) — the SAME claim + lock-warning
+ * escalation (take over / wait / cancel) plan-fanout runs, so there is one claim implementation. */
+export const ISSUE_CLAIM_GATE_PROCESS_ID = "issue-claim-gate";
+
+/** FEEL: whether agent step `el` claims an issue — its runner-seeded `nodeInputs.<el>.claim.issueNumber`
+ * is set (the step's instruction closes an issue). Root-read like {@link agentLockNeededFeel}. */
+export function agentClaimNeededFeel(el: string): string {
+  const claim = `nodeInputs.${el}.claim`;
+  return `=if (is defined(${claim}) and ${claim} != null and is defined(${claim}.issueNumber) and ${claim}.issueNumber != null) then true else false`;
+}
+
+/** Issue #1668: the issue-assignment claim at an agent step's entry, BEFORE its repo lock and first job.
+ * A step whose instruction closes an issue calls {@link ISSUE_CLAIM_GATE_PROCESS_ID}: an unassigned issue
+ * is assigned to us; one held only by other logins parks on the lock-warning escalation. A `cancel`
+ * answer ends the step as `skipped` (no lock, no agent job); every other outcome continues to the lock.
+ * The claim is released by the poller's run-ended reconcile (its run key is the step's lock key). */
+function agentClaimLines(el: string, reservedTargets: readonly string[]): string[] {
+  const cancelled = nodeControlVar(el, "claimCancelled", reservedTargets);
+  const claim = `nodeInputs.${el}.claim`;
+  const pick = (f: string): string => `=if (is defined(${claim}.${f})) then ${claim}.${f} else null`;
+  return [
+    `      <bpmn:exclusiveGateway id="${el}_clNeed" name="issue to claim?" default="${el}_clSkip">`,
+    `        <bpmn:incoming>${el}_i0</bpmn:incoming>`,
+    `        <bpmn:outgoing>${el}_clGo</bpmn:outgoing>`,
+    `        <bpmn:outgoing>${el}_clSkip</bpmn:outgoing>`,
+    "      </bpmn:exclusiveGateway>",
+    `      <bpmn:callActivity id="${el}_claim" name="Claim the issue (assign us)">`,
+    "        <bpmn:extensionElements>",
+    `          <zeebe:calledElement processId="${ISSUE_CLAIM_GATE_PROCESS_ID}" />`,
+    "          <zeebe:ioMapping>",
+    `            <zeebe:input ${attr("source", pick("repo"))} target="repo" />`,
+    `            <zeebe:input ${attr("source", pick("issueNumber"))} target="issueNumber" />`,
+    `            <zeebe:input ${attr("source", pick("issue"))} target="issue" />`,
+    `            <zeebe:input ${attr("source", pick("runKey"))} target="featureKey" />`,
+    `            <zeebe:input ${attr("source", "=if (is defined(escalationAssignee)) then escalationAssignee else null")} target="escalationAssignee" />`,
+    `            <zeebe:output ${attr("source", "=if (is defined(claimCancelled)) then claimCancelled = true else false")} target="${cancelled}" />`,
+    `            <zeebe:output ${attr("source", `=if (is defined(claimCancelled) and claimCancelled = true) then "${AGENT_SKIPPED_STATUS}" else null`)} target="status" />`,
+    "          </zeebe:ioMapping>",
+    "        </bpmn:extensionElements>",
+    `        <bpmn:incoming>${el}_clGo</bpmn:incoming>`,
+    `        <bpmn:outgoing>${el}_clDone</bpmn:outgoing>`,
+    "      </bpmn:callActivity>",
+    `      <bpmn:exclusiveGateway id="${el}_clGw" name="claim cancelled?" default="${el}_clOk">`,
+    `        <bpmn:incoming>${el}_clDone</bpmn:incoming>`,
+    `        <bpmn:outgoing>${el}_clOk</bpmn:outgoing>`,
+    `        <bpmn:outgoing>${el}_clNo</bpmn:outgoing>`,
+    "      </bpmn:exclusiveGateway>",
+    `      <bpmn:sequenceFlow id="${el}_clGo" name="claim" sourceRef="${el}_clNeed" targetRef="${el}_claim"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${escapeXmlText(agentClaimNeededFeel(el))}</bpmn:conditionExpression></bpmn:sequenceFlow>`,
+    flow(`${el}_clSkip`, `${el}_clNeed`, `${el}_lock`),
+    flow(`${el}_clDone`, `${el}_claim`, `${el}_clGw`),
+    flow(`${el}_clOk`, `${el}_clGw`, `${el}_lock`),
+    `      <bpmn:sequenceFlow id="${el}_clNo" name="cancelled" sourceRef="${el}_clGw" targetRef="${el}_end"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=${cancelled} = true</bpmn:conditionExpression></bpmn:sequenceFlow>`,
   ];
 }
 
@@ -2928,7 +2984,8 @@ function agentLockAcquireLines(el: string, reservedTargets: readonly string[]): 
   const id = (s: string): string => `${el}_lock${s}`;
   return [
     `      <bpmn:subProcess id="${el}_lock" name="Acquire repo lock">`,
-    `        <bpmn:incoming>${el}_i0</bpmn:incoming>`,
+    `        <bpmn:incoming>${el}_clSkip</bpmn:incoming>`,
+    `        <bpmn:incoming>${el}_clOk</bpmn:incoming>`,
     `        <bpmn:outgoing>${el}_lk</bpmn:outgoing>`,
     "        <bpmn:extensionElements>",
     "          <zeebe:ioMapping>",
@@ -3014,7 +3071,7 @@ function agentLockReleaseLines(el: string, incoming: readonly string[]): string[
     `        <bpmn:incoming>${el}_ulGo</bpmn:incoming>`,
     `        <bpmn:outgoing>${el}_ulDone</bpmn:outgoing>`,
     "      </bpmn:serviceTask>",
-    `      <bpmn:endEvent id="${el}_end"><bpmn:incoming>${el}_ulDone</bpmn:incoming><bpmn:incoming>${el}_ulSkip</bpmn:incoming></bpmn:endEvent>`,
+    `      <bpmn:endEvent id="${el}_end"><bpmn:incoming>${el}_ulDone</bpmn:incoming><bpmn:incoming>${el}_ulSkip</bpmn:incoming><bpmn:incoming>${el}_clNo</bpmn:incoming></bpmn:endEvent>`,
     `      <bpmn:sequenceFlow id="${el}_ulGo" name="release" sourceRef="${gw}" targetRef="${el}_unlock"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${escapeXmlText(agentLockReleaseFeel(el))}</bpmn:conditionExpression></bpmn:sequenceFlow>`,
     `      <bpmn:sequenceFlow id="${el}_ulSkip" name="no lock" sourceRef="${gw}" targetRef="${el}_end" />`,
     flow(`${el}_ulDone`, `${el}_unlock`, `${el}_end`),
