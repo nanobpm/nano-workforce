@@ -1307,8 +1307,10 @@ test("record-answer captures a scope answer into scopeAnswer only while scopePen
   // mis-read as a scope override; otherwise scopeAnswer is preserved.
   assertStringIncludes(
     task[0],
-    'source="=(if scopePending = true then answer else scopeAnswer)" target="scopeAnswer"',
+    'source="=(if scopePending = true then answer + (if is defined(question) and question != null then',
   );
+  // The answered ruling keeps the question it decided (affected issue + material), issue #1704.
+  assertStringIncludes(task[0], '+ question else &#34;&#34;) else scopeAnswer)" target="scopeAnswer"');
 });
 
 test("review-round resets the scopePending marker after record-answer has consumed it", () => {
@@ -2758,4 +2760,13 @@ test("isSummaryThreadBacked #1701: known open threads back it; unknown link / cl
   assertEquals(isSummaryThreadBacked(V2_OPEN_TWO.replace("(https://github.com/o/r/pull/1#discussion_r22)", ""), [thread(false, [11]), thread(false, [22])]), false);
   assertEquals(isSummaryThreadBacked(`🔵 Needs a closer look\n${V2_OPEN_TWO}`, [thread(false, [11]), thread(false, [22])]), false);
   assertEquals(isSummaryThreadBacked("### 🟡 Changes recommended", []), false);
+});
+
+test("record-answer hands the review agent the decided scope question with the answer (review r4996016060)", () => {
+  const task = flat.match(/<bpmn:serviceTask\b[^>]*\bid="record-answer"[^>]*>.*?<\/bpmn:serviceTask>/);
+  assert(task, "record-answer task missing");
+  // The next review round consumes raw `answer`: a `yes` to the canonical "keep the closing keyword?"
+  // question must not be read as a `yes` to the agent's own opposite-phrased question.
+  assertStringIncludes(task[0], 'source="=(if scopePending = true and is defined(question) and question != null then answer + &#34;\\n\\n---\\nDecided question');
+  assertStringIncludes(task[0], '+ question else answer)" target="answer"');
 });

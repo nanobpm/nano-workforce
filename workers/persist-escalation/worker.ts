@@ -30,6 +30,7 @@ import { ORPHANED_PR_STATUS } from "../../app/prProjection.ts";
 import { ensurePr } from "../../app/prSubmit.ts";
 import { terminatePrLoop } from "../../app/prTermination.ts";
 import { getRunAgentSla } from "../../app/runAgentSla.ts";
+import { parseScopeRulingRequest, scopeRulingQuestion, stripScopeRulingMarkers } from "../../app/scopeRuling.ts";
 import { serialTx } from "../../app/serialTx.ts";
 import { WORKSPACE_FAULT_KIND } from "../../app/workspaceFault.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
@@ -50,6 +51,34 @@ function nonBlank(v: unknown): string | undefined {
 const AGENT_RESULT_KEY = "io.nanobpm.agentResult";
 /** The convergence-loop element that escalates the review round's OWN verdict (issue #1193 scope). */
 export const AGENT_VERDICT_ELEMENT = "persist-escalation";
+/** The convergence-loop element that escalates the scope-integrity gate's verdict. */
+export const SCOPE_GATE_ELEMENT = "persist-escalation-scope";
+
+/** Clears the typed scope-ruling request on every return, so a later escalation never inherits it. */
+const CLEAR_SCOPE_REQUEST = { scopeRulingIssue: null, scopeRulingRemainder: null, scopeRulingEvidence: null, scopeRulingRepo: null };
+
+/**
+ * Issue #1704: route a TYPED closing-scope ruling request through the canonical scope-integrity gate.
+ * Only the review round's own verdict and the scope gate's escalation may carry one (their agent just
+ * reported it). Returns the canonical question and whether this escalation is a scope escalation
+ * (`scopePending`, so `record-answer` captures `scopeAnsweredBy` from the completion's auth identity).
+ * Any other question is stripped of a forged material marker and left as-is.
+ */
+export function routeScopeQuestion(input: {
+  elementId: string | undefined;
+  vars: object;
+  question: string | undefined;
+  repo: string | undefined;
+  prNumber: number | undefined;
+  prUrl: string | undefined;
+}): { question: string | undefined; scope: boolean } {
+  const req = input.elementId === AGENT_VERDICT_ELEMENT || input.elementId === SCOPE_GATE_ELEMENT ? parseScopeRulingRequest(input.vars) : undefined;
+  if (req && input.repo) {
+    return { question: scopeRulingQuestion({ repo: input.repo, prNumber: input.prNumber, prUrl: input.prUrl, lead: input.question, req }), scope: true };
+  }
+  const q = input.question === undefined ? undefined : stripScopeRulingMarkers(input.question) || undefined;
+  return { question: q, scope: input.elementId === SCOPE_GATE_ELEMENT };
+}
 function transcriptOf(vars: Record<string, unknown>): string | null {
   // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
   const env = vars[AGENT_RESULT_KEY] as { output?: unknown } | undefined;
@@ -150,7 +179,16 @@ const handler: AppJobHandler<In> = async (job, app) => {
   // and report `escalated:false` — never FABRICATE a question and never throw. The `gw-status`
   // gateway already routes blank-question rounds back into the durable review wait, so this is
   // defence-in-depth, not the primary guard.
-  const question = slaQuestion ?? nonBlank(job.variables.question);
+  const parsedKey = parsePr(prKey);
+  const routed = routeScopeQuestion({
+    elementId: job.elementId,
+    vars: job.variables,
+    question: nonBlank(job.variables.question),
+    repo: repo ?? parsedKey?.repo,
+    prNumber: typeof prNumber === "number" ? prNumber : parsedKey?.number,
+    prUrl,
+  });
+  const question = slaQuestion ?? routed.question;
   const disposition = classifyEscalation({
     kind: "review-round",
     status: rawStatus,
@@ -172,7 +210,7 @@ const handler: AppJobHandler<In> = async (job, app) => {
   // suppression, blank question) would otherwise route on to pr.persist-round and overwrite the
   // replacement run's `current_round`.
   const pik = job.processInstanceKey != null ? String(job.processInstanceKey) : null;
-  const NOT_ESCALATED = { escalationId: null, escalated: false, agentSlaJobType: null };
+  const NOT_ESCALATED = { escalationId: null, escalated: false, agentSlaJobType: null, ...CLEAR_SCOPE_REQUEST };
   // A rejected delivery must NOT continue its loop: returning the ordinary `escalated:false` would route a
   // superseded merge loop on to `pr.arm-merge` / a convergence loop on to `pr.persist-round`, mutating the
   // replacement run's row (PR #1457 review). Terminate the stale instance through the canonical loop door
@@ -281,6 +319,10 @@ const handler: AppJobHandler<In> = async (job, app) => {
     escalated: true,
     question,
     agentSlaJobType: null,
+    ...CLEAR_SCOPE_REQUEST,
+    // Issue #1704: a typed scope-ruling request escalates through the canonical scope gate, so its
+    // answer's provenance reaches the classifier (`scopeAnswer` / `scopeAnsweredBy` via record-answer).
+    ...(slaQuestion === undefined && routed.scope ? { scopePending: true } : {}),
     // An infrastructure escalation clears only its marker (pr.workspace-fault already reset the streak);
     // any other escalation is a NON-infrastructure round, so it breaks the consecutive-fault streak
     // exactly as pr.persist-round does — a later fault must not inherit a stale count/host/diagnostic.
