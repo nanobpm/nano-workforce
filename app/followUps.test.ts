@@ -36,6 +36,9 @@ import {
   setFollowUpPolicy,
 } from "./followUps.ts";
 import { recordPriorRunPr } from "./followUpPolicy.ts";
+import { derivePlanDelivery } from "./deliveryPasses.ts";
+import { snapshotPriorEpicMembership } from "./feature.ts";
+import { plans } from "./plan.ts";
 import { FOLLOW_UP_TRACKER_KEYWORDS } from "./operatorFeedback.ts";
 import { USER_TASK_KIND_LABELS } from "./userTasks.ts";
 import { parseMergeProtocol } from "./mergeProtocol.ts";
@@ -1498,5 +1501,53 @@ test("#1409 review: followUpParent resolves epic membership from the producing i
     // A cleanly-harvested prior PR (no followup_prior_runs row) still resolves through its snapshot.
     db.run("INSERT INTO epic_member_prior_runs (pr_key, feature_key, epic_key, recorded_at) VALUES ('o/r#4','o/r#1','o/r#70','t')");
     assertEquals(followUpParent(data, "o/r#4", null, "main").epicKey, "o/r#70");
+  });
+});
+
+test("#1409 review: a joined follow-up keeps its epic's delivery (and promotion) from reading landed", async () => {
+  await withData(async (data) => {
+    const db = data.source().db;
+    db.run("INSERT INTO plans (plan_key, repo, issue_number, issue_url, status, auto_merge, created_at, updated_at) VALUES ('o/r#50','o/r',50,'u','done',1,'t','t')");
+    db.run("INSERT INTO plan_tasks (plan_key, task_index, task_id, title, status, pr_key, created_at, updated_at) VALUES ('o/r#50',0,'t1','t','opened','o/r#7','t','t')");
+    await seedMergedPr(data, 7, "2026-12-16T09:00:00Z", 0);
+    const plan = await plans(data).get("o/r#50");
+    assert(plan);
+    assertEquals(await derivePlanDelivery(data, plan), "landed");
+    // A joined follow-up still running WITHOUT a PR holds the epic in `converging`.
+    db.run("INSERT INTO feature_runs (feature_key, repo, issue_number, issue_url, title, base_branch, status, converge, auto_merge, created_at, updated_at) VALUES ('o/r#12','o/r',12,'u','t','main','running',1,0,'t','t')");
+    db.run("INSERT INTO epic_member_runs (feature_key, epic_key, joined_at) VALUES ('o/r#12','o/r#50','t')");
+    assertEquals(await derivePlanDelivery(data, plan), "converging");
+    // Its PR, once open and unmerged, keeps it converging; once merged the epic lands again.
+    db.run("UPDATE feature_runs SET status = 'converging', pr_key = 'o/r#9' WHERE feature_key = 'o/r#12'");
+    assertEquals(await derivePlanDelivery(data, plan), "converging");
+    await seedMergedPr(data, 9, "2026-12-16T10:00:00Z", 0);
+    assertEquals(await derivePlanDelivery(data, plan), "landed");
+    // A terminal joined run that never opened a PR delivered nothing and does not block landing.
+    db.run("UPDATE feature_runs SET status = 'skipped', pr_key = NULL WHERE feature_key = 'o/r#12'");
+    assertEquals(await derivePlanDelivery(data, plan), "landed");
+  });
+});
+
+test("#1409 review: the prior incarnation's epic membership is snapshotted while its PR key is still readable", async () => {
+  await withData(async (data) => {
+    const db = data.source().db;
+    db.run("INSERT INTO epic_member_runs (feature_key, epic_key, joined_at) VALUES ('o/r#1','o/r#50','t')");
+    await snapshotPriorEpicMembership(data, "o/r#1", "o/r#5", "t");
+    await snapshotPriorEpicMembership(data, "o/r#1", "o/r#5", "t2"); // idempotent
+    assertEquals(db.all<Record<string, unknown>>("SELECT pr_key, epic_key, recorded_at FROM epic_member_prior_runs").map((r) => ({ ...r })), [{ pr_key: "o/r#5", epic_key: "o/r#50", recorded_at: "t" }]);
+    await snapshotPriorEpicMembership(data, "o/r#1", null, "t");
+    await snapshotPriorEpicMembership(data, "o/r#2", "o/r#6", "t"); // no membership ⇒ no snapshot
+    assertEquals(db.all("SELECT 1 FROM epic_member_prior_runs").length, 1);
+  });
+});
+
+test("#1409 review: the epic member grid reports an operator-cancelled follow-up as cancelled", async () => {
+  await withData(async (data) => {
+    const db = data.source().db;
+    db.run("INSERT INTO feature_runs (feature_key, repo, issue_number, issue_url, title, base_branch, status, converge, auto_merge, created_at, updated_at) VALUES ('o/r#12','o/r',12,'u','t','main','abandoned',1,0,'t','t')");
+    db.run("UPDATE feature_runs SET process_key = 'pk-1' WHERE feature_key = 'o/r#12'");
+    db.run("INSERT INTO run_cancellations (process_key, run_table, cancelled_by, cancel_reason, cancelled_at, committed) VALUES ('pk-1','feature_runs','op','r','t',1)");
+    db.run("INSERT INTO epic_member_runs (feature_key, epic_key, joined_at) VALUES ('o/r#12','o/r#50','t')");
+    assertEquals(db.all<{ status: string }>("SELECT status FROM epic_member_run_read_model")[0]?.status, "cancelled");
   });
 });

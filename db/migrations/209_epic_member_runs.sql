@@ -19,7 +19,8 @@ CREATE TABLE IF NOT EXISTS epic_member_prior_runs (
   recorded_at TEXT NOT NULL
 );
 
--- The epic pages' read model: each member run with its live (derived) status.
+-- The epic pages' read model: each member run with its live status from the canonical
+-- `feature_read_model` (which promotes an operator-cancelled run to `cancelled`).
 DROP VIEW IF EXISTS epic_member_run_read_model;
 CREATE VIEW epic_member_run_read_model AS
 SELECT
@@ -28,7 +29,8 @@ SELECT
   fr.feature_key AS feature_key,
   fr.title AS title,
   fr.issue_url AS issue_url,
-  fr.derived_status AS status,
+  rm.status AS status,
   fr.pr_key AS pr_key
 FROM epic_member_runs m
-JOIN feature_runs__tracking fr ON fr.feature_key = m.feature_key;
+JOIN feature_runs__tracking fr ON fr.feature_key = m.feature_key
+JOIN feature_read_model rm ON rm.feature_key = m.feature_key;
