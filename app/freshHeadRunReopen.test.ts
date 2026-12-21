@@ -504,6 +504,20 @@ test("findOwnCloseEventId (PR #1780 review): only the viewer's sole in-window cl
   assertEquals(findOwnCloseEventId([[{ event: "closed", actor: self, created_at: "2026-01-01T00:00:10Z" }]], "nwf-operator", since), undefined);
 });
 
+test("findOwnCloseEventId (PR #1780 review): a pre-close boundary excludes an earlier same-account cycle inside the skew window", () => {
+  const since = Date.parse("2026-01-01T00:00:05Z");
+  const self = { login: "nwf-operator" };
+  const ev = [[{ id: 1, event: "closed", actor: self, created_at: "2026-01-01T00:00:06Z" }, { id: 2, event: "reopened", actor: self, created_at: "2026-01-01T00:00:07Z" }], [{ id: 3, event: "closed", actor: self, created_at: "2026-01-01T00:00:10Z" }]];
+  // Two events existed before nwf's close: nwf's close (id 3) is pinned, and recovery reopens it.
+  const id = findOwnCloseEventId(ev, "nwf-operator", since, 2);
+  assertEquals(id, 3);
+  assertEquals(classifyLastCloser(ev, "nwf-operator", since, id).kind, "self");
+  // A reopen/re-close AFTER nwf's close is still never pinned.
+  const cycled = [...ev, [{ id: 4, event: "reopened", actor: self, created_at: "2026-01-01T00:00:11Z" }, { id: 5, event: "closed", actor: self, created_at: "2026-01-01T00:00:12Z" }]];
+  assertEquals(findOwnCloseEventId(cycled, "nwf-operator", since, 2), undefined);
+  assertEquals(classifyLastCloser(cycled, "nwf-operator", since, 3).kind, "other");
+});
+
 test("reopenClosedMarker (PR #1780 review): the close-event id round-trips alongside the close time", () => {
   const m = reopenClosedMarker("abc123", 1700000000000, 42);
   assertEquals(parseReopenPending(m), "abc123");
