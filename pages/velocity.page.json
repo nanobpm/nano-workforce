@@ -201,6 +201,15 @@
       }
     },
     {
+      "type": "appView",
+      "id": "host-memory",
+      "props": {
+        "title": "Host memory, concurrent worker memory and swap",
+        "embed": "./velocity/host-memory.html",
+        "height": "content"
+      }
+    },
+    {
       "type": "text",
       "id": "github-quota-subtitle",
       "props": {

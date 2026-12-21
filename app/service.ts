@@ -24,6 +24,7 @@ import { pollCapabilityGatesImpl, pollPromotion, pollWaitGate, pollWaveGatesImpl
 import { approveWorkflowRun, fetchClaimTargetState, fetchIssueState, fetchPrHead, fetchPrState, githubRest, listActionRequiredRuns, prefetchPrSnapshots, prSnapshots, runInPollPass } from "./github.ts";
 import { pollGithubTransientIncidents } from "./githubIncidentRevival.ts";
 import { withGithubStage } from "./githubUsage.ts";
+import { pruneHostMemoryOwned } from "./hostMemory.ts";
 import { refreshIntermittentTests } from "./intermittentTests.ts";
 import { githubClaimIo } from "./issueClaim.ts";
 import { pollIssueClaims, withGraphStepClaimLiveness } from "./issueClaimStore.ts";
@@ -319,6 +320,12 @@ async function pollOncePass(
   // Issue #1223: the hourly orphan scan of watched repos' open PRs (one GitHub list call per repo).
   if (github) await pollUnmanagedPrs(data, engine);
   await pollLineage(data);
+  // Issue #1824 review: host-memory retention runs every pass, independent of new ingest batches.
+  try {
+    pruneHostMemoryOwned(data.source().db, Date.now());
+  } catch (err) {
+    console.error(`[poller] host-memory retention: ${err instanceof Error ? err.message : String(err)}`);
+  }
   await pollUserTasks(data, engine, engineRest, github ? { githubToken: token } : {});
   // The escalation steward is an OPTIONAL, best-effort pass: a steward-specific failure (a search or
   // instance-start error) must never reject `pollOnce` and starve the unrelated epic / taskless-plan /
