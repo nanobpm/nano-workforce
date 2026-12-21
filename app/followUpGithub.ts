@@ -75,6 +75,21 @@ export function defaultFollowUpGithub(token: string, isMerged: (prKey: string) =
       const st = isRecord(res) ? s(res.state).toLowerCase() : "";
       return st === "open" || st === "closed" ? st : null;
     },
+    async issueOrigin(repo, number) {
+      let res: unknown;
+      try {
+        res = await api("GET", `repos/${repo}/issues/${number}`);
+      } catch {
+        return null;
+      }
+      if (!isRecord(res)) return null;
+      const labels = Array.isArray(res.labels) ? res.labels.map((l) => (isRecord(l) ? s(l.name) : s(l))).filter((l) => l !== "") : [];
+      // Marker possession is not authorisation (same gate as issuesWithProvenance): an untrusted author's
+      // body is dropped so a copied `nwf:followup` marker cannot qualify it; the opt-in label (which only
+      // a triager can apply) still counts on its own.
+      const login = isRecord(res.user) ? s(res.user.login) : "";
+      return { body: isTrustedAuthor(s(res.author_association), login) ? s(res.body) : "", labels };
+    },
     async closeIssue(repo, number) {
       await api("PATCH", `repos/${repo}/issues/${number}`, { state: "closed", state_reason: "not_planned" });
     },

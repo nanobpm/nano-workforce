@@ -328,6 +328,10 @@ export function decideFollowUp(input: {
   /** Another merged PR already dispatched/approved this issue. */
   handled?: boolean;
   repoConfigured: boolean;
+  /** Issue #1308: who filed the target — an agent (body carries the `nwf:followup` provenance marker /
+   *  an auto-accept follow-up) or a human who opted the issue in (the {@link FOLLOWUP_OPT_IN_LABEL}
+   *  label). Anything else is never auto-dispatched (absent = not agent-filed, fail closed). */
+  agentFiledOrOptedIn?: boolean;
   depth: number;
   parentCount: number;
   maxDepth?: number;
@@ -347,9 +351,27 @@ export function decideFollowUp(input: {
     const cap = input.parentCap ?? DEFAULT_FOLLOWUP_PARENT_CAP;
     if (input.depth > maxDepth) return { status: "review", reason: `follow-up depth ${input.depth} exceeds the limit ${maxDepth}` };
     if (input.parentCount >= cap) return { status: "review", reason: `parent already auto-dispatched ${input.parentCount} follow-up(s) (cap ${cap})` };
-    return { status: "approved", reason: null };
+    if (input.agentFiledOrOptedIn !== true) return { status: "review", reason: FOLLOWUP_NOT_AGENT_FILED_REASON };
+    return { status: "approved", reason: FOLLOWUP_AUTO_DISPATCH_REASON };
   }
   return { status: "review", reason: null };
+}
+
+/** Issue #1308: the label a human puts on an issue they filed to opt it in to follow-up auto-dispatch. */
+export const FOLLOWUP_OPT_IN_LABEL = "nwf:auto-dispatch";
+/** Issue #1308: the reason stamped on a row the `dispatch` POLICY (not an operator) approved, so the
+ *  dispatch stage can re-check the repo's config before acting on it. */
+export const FOLLOWUP_AUTO_DISPATCH_REASON = "auto-dispatch (follow-up policy)";
+/** Issue #1308: the reason stamped on a row an OPERATOR approved (review task / list "Dispatch"). Only this
+ *  marker exempts an approved row from the policy re-check: any other approved row — including a legacy
+ *  policy approval persisted before provenance existed (`reason = NULL`) — is re-checked (fail closed). */
+export const FOLLOWUP_OPERATOR_APPROVED_REASON = "approved by the operator";
+export const FOLLOWUP_NOT_AGENT_FILED_REASON = `issue was not filed by an agent and is not opted in (label \`${FOLLOWUP_OPT_IN_LABEL}\`) — review before dispatching`;
+
+/** Pure (issue #1308): an issue is agent-filed when its body carries the follow-up provenance marker,
+ *  or opted in by a human via {@link FOLLOWUP_OPT_IN_LABEL}. */
+export function issueAgentFiledOrOptedIn(issue: { body: string; labels: readonly string[] }): boolean {
+  return parseFollowUpProvenance(issue.body) !== null || issue.labels.some((l) => l.toLowerCase() === FOLLOWUP_OPT_IN_LABEL);
 }
 
 // ── GitHub seam ────────────────────────────────────────────────────────────────────────────────
@@ -365,6 +387,8 @@ export interface FollowUpGithub {
   issuesWithProvenance(repo: string, prKey: string, headRef: string | null): Promise<Array<{ number: number; url: string; body: string; createdAt: string | null }>>;
   /** `pull_request` — the number names a PR (the issues endpoint returns those too): never acted on. */
   issueState(repo: string, number: number): Promise<FollowUpIssueState>;
+  /** Issue #1308: the issue's body and label names (for the agent-filed / opt-in check); null when unreadable. */
+  issueOrigin(repo: string, number: number): Promise<{ body: string; labels: string[] } | null>;
   /** Close the issue as not planned (idempotent). */
   closeIssue(repo: string, number: number): Promise<void>;
   /** Post a comment on the issue. */
@@ -379,6 +403,10 @@ export interface FollowUpPassDeps {
   /** The repo's default policy (merge-protocol `followUps`); null when unset. MUST throw when the
    *  descriptor is unreadable, so the harvest retries instead of persisting a wrong default. */
   repoPolicy(repo: string): Promise<FollowUpPolicy | null>;
+  /** Dispatch-time re-check of the repo default: MUST be an UNCACHED read that returns null only for a
+   *  confirmed-absent policy and throws on any read failure (so a stale cached `dispatch` can never start
+   *  work after auto-dispatch was switched off). Defaults to {@link repoPolicy}. */
+  dispatchRepoPolicy?(repo: string): Promise<FollowUpPolicy | null>;
   /** Is nwf configured for this repo? Default: the app has run anything on it. */
   repoConfigured?(repo: string): boolean;
   dispatch: FollowUpDispatchDeps;
@@ -415,7 +443,12 @@ export async function pollFollowUps(data: DataLayer, deps: FollowUpPassDeps): Pr
   }
   const reviews = await openReviewTasks(data, deps, now, log);
   const configured = deps.repoConfigured ?? ((repo: string) => repoKnown(data, repo));
-  const dispatched = await dispatchApproved(data, deps.dispatch, deps.planDelivery, deps.github, configured, now, log);
+  const autoDispatchOn = async (r: FollowUpRow): Promise<boolean> => {
+    const pr = parsePr(r.pr_key);
+    const runPolicy = readFollowUpPolicy(data, [r.pr_key, r.parent_ref, r.epic_key]);
+    return resolveFollowUpPolicy(runPolicy, runPolicy || !pr ? null : await (deps.dispatchRepoPolicy ?? deps.repoPolicy)(pr.repo)) === "dispatch";
+  };
+  const dispatched = await dispatchApproved(data, deps.dispatch, deps.planDelivery, deps.github, configured, autoDispatchOn, now, log);
   const closed = await closeRequested(data, deps.github, deps.planDelivery, configured, now, log);
   return { harvested, reviews, dispatched, closed };
 }
@@ -569,6 +602,11 @@ async function harvestPr(data: DataLayer, deps: FollowUpPassDeps, pr: { pr_key: 
         liveRun: await hasLiveRun(data, issueRef, deps.planDelivery),
         handled: alreadyHandled(data, issueRef),
         repoConfigured,
+        // Only consulted for an auto-dispatch; a provenance hit was already checked for the marker.
+        agentFiledOrOptedIn:
+          policy === "dispatch" && repoConfigured && issueState === "open"
+            ? f.source === "provenance" || (await agentFiledOrOptedIn(deps.github, parsed.repo, parsed.number))
+            : false,
         depth,
         parentCount: followUpParentCount(data, parent),
       });
@@ -676,9 +714,25 @@ export function parseRefList(s: string, repo: string): string[] {
 }
 
 /** Record the review task's decisions (the `pr.followups-apply` worker). Idempotent: only `review`
- *  rows move, so a redelivered job is a no-op. */
-export function recordReviewDecisions(data: DataLayer, prKey: string, lists: { dispatch: string; hold: string; close: string }, now: Date = new Date()): Record<string, number> {
+ *  rows move, so a redelivered job is a no-op. When `reviewProcessKey` is given (the worker always passes
+ *  its job's instance key) the decisions apply ONLY if that instance is the PR's CURRENT, not-yet-reviewed
+ *  review task: a stale redelivery from a review since reopened by `requeueForReview` is a no-op. */
+export function recordReviewDecisions(
+  data: DataLayer,
+  prKey: string,
+  lists: { dispatch: string; hold: string; close: string },
+  now: Date = new Date(),
+  reviewProcessKey?: string,
+): Record<string, number> {
   const pr = parsePr(prKey);
+  if (reviewProcessKey !== undefined) {
+    const current = data
+      .source()
+      .db.all<{ review_process_key: string | null; reviewed_at: string | null }>("SELECT review_process_key, reviewed_at FROM followup_harvests WHERE pr_key = ?", [prKey])[0];
+    if (!current || current.reviewed_at || current.review_process_key === null || String(current.review_process_key) !== reviewProcessKey) {
+      return { approved: 0, held: 0, close: 0 };
+    }
+  }
   const rows = followUpsForPr(data, prKey).filter((r) => r.status === "review");
   const decisions = applyReviewDecisions(
     rows.map((r) => r.issue_ref),
@@ -687,7 +741,7 @@ export function recordReviewDecisions(data: DataLayer, prKey: string, lists: { d
   );
   const counts: Record<string, number> = { approved: 0, held: 0, close: 0 };
   for (const [ref, status] of decisions) {
-    setStatus(data, prKey, ref, status, status === "held" ? "held by the operator" : null, now.toISOString());
+    setStatus(data, prKey, ref, status, status === "held" ? "held by the operator" : status === "approved" ? FOLLOWUP_OPERATOR_APPROVED_REASON : null, now.toISOString());
     counts[status]++;
   }
   data.source().db.run("UPDATE followup_harvests SET reviewed_at = ? WHERE pr_key = ?", [now.toISOString(), prKey]);
@@ -730,11 +784,37 @@ async function actionIneligibility(data: DataLayer, github: FollowUpGithub, plan
 
 // ── Dispatch (the ONE replay-safe loop, app/followUpDispatch.ts, shared with auto-accept) ──────
 
-async function dispatchApproved(data: DataLayer, deps: FollowUpDispatchDeps, planDelivery: PlanDeliveryReader | undefined, github: FollowUpGithub, configured: (repo: string) => boolean, now: Date, log: (m: string) => void): Promise<number> {
+/** Issue #1308: move an approved row back to `review` AND make sure a human task will show it. A COMPLETED
+ *  review (`reviewed_at` set) is reopened (claim + key cleared) so `openReviewTasks` starts a fresh one; an
+ *  ACTIVE (claimed, not yet reviewed) task is left alone — never a duplicate. */
+function requeueForReview(data: DataLayer, prKey: string, issueRef: string, reason: string, at: string): void {
+  setStatus(data, prKey, issueRef, "review", reason, at);
+  data
+    .source()
+    .db.run("UPDATE followup_harvests SET review_claimed_at = NULL, reviewed_at = NULL, review_process_key = NULL WHERE pr_key = ? AND reviewed_at IS NOT NULL", [prKey]);
+}
+
+async function agentFiledOrOptedIn(github: FollowUpGithub, repo: string, number: number): Promise<boolean> {
+  const origin = await github.issueOrigin(repo, number);
+  return origin !== null && issueAgentFiledOrOptedIn(origin);
+}
+
+async function dispatchApproved(
+  data: DataLayer,
+  deps: FollowUpDispatchDeps,
+  planDelivery: PlanDeliveryReader | undefined,
+  github: FollowUpGithub,
+  configured: (repo: string) => boolean,
+  autoDispatchOn: (r: FollowUpRow) => Promise<boolean>,
+  now: Date,
+  log: (m: string) => void,
+): Promise<number> {
   const db = data.source().db;
   const rows = db.all<FollowUpRow>("SELECT * FROM followups WHERE status = 'approved'");
   const at = now.toISOString();
   const where = "WHERE pr_key = ? AND issue_ref = ?";
+  const startedThisPass = new Set<string>();
+  const REQUEUED = "\u0000requeued-for-review";
   return runFollowUpDispatches(
     rows.map((r) => ({
       row: r,
@@ -751,11 +831,39 @@ async function dispatchApproved(data: DataLayer, deps: FollowUpDispatchDeps, pla
     {
       now,
       async skip(c) {
-        return actionIneligibility(data, github, planDelivery, configured, c.issueRef, c.row.pr_key);
+        // Issue #1308: never start one issue twice in a pass (two merged PRs naming it), whatever the row.
+        if (startedThisPass.has(c.issueRef.toLowerCase())) return "already dispatched in this pass";
+        const why = await actionIneligibility(data, github, planDelivery, configured, c.issueRef, c.row.pr_key);
+        if (why !== null) return why;
+        // A POLICY approval (not an operator's) re-checks the repo config right before acting: auto-dispatch
+        // switched off since the harvest → back to a human review task, never a start. An unreadable
+        // descriptor throws, so the row retries with backoff.
+        // Fail closed: every approval that is not an explicit OPERATOR approval is re-checked, so a legacy
+        // policy approval (reason NULL, persisted before provenance) cannot bypass the guards.
+        if (c.row.reason !== FOLLOWUP_OPERATOR_APPROVED_REASON) {
+          if (!(await autoDispatchOn(c.row))) {
+            return `${REQUEUED}auto-dispatch is off in the repo config — review before dispatching`;
+          }
+          const issue = parseIssue(c.issueRef);
+          if (issue && !(await agentFiledOrOptedIn(github, issue.repo, issue.number))) {
+            return REQUEUED + FOLLOWUP_NOT_AGENT_FILED_REASON;
+          }
+        }
+        return null;
       },
       claim: (c) => db.run(`UPDATE followups SET dispatch_claimed_at = ? ${where}`, [at, c.row.pr_key, c.row.issue_ref]),
-      done: (c) => db.run(`UPDATE followups SET status = 'dispatched', dispatched_at = ?, updated_at = ? ${where}`, [at, at, c.row.pr_key, c.row.issue_ref]),
-      skipped: (c, reason) => setStatus(data, c.row.pr_key, c.row.issue_ref, "skipped", reason, at),
+      // Record the issue as started only AFTER a successful start (or replay recovery): a failed start
+      // must not permanently skip a sibling approval of the same issue that could succeed.
+      done: (c) => {
+        startedThisPass.add(c.issueRef.toLowerCase());
+        db.run(`UPDATE followups SET status = 'dispatched', dispatched_at = ?, updated_at = ? ${where}`, [at, at, c.row.pr_key, c.row.issue_ref]);
+      },
+      skipped: (c, reason) => {
+        // The probe stays side-effect-free (a timed-out probe is not cancelled and may finish after a
+        // later pass dispatched the row); the requeue happens here, only for a probe that returned in time.
+        if (reason.startsWith(REQUEUED)) requeueForReview(data, c.row.pr_key, c.row.issue_ref, reason.slice(REQUEUED.length), at);
+        else setStatus(data, c.row.pr_key, c.row.issue_ref, "skipped", reason, at);
+      },
       failed: (c, msg) =>
         db.run(
           `UPDATE followups SET dispatch_attempts = COALESCE(dispatch_attempts, 0) + 1, dispatch_error = ?, dispatch_last_attempt_at = ?, updated_at = ? ${where}`,
@@ -842,7 +950,8 @@ export function normalizeFollowUpReviewCompletion(variables: Record<string, unkn
 export function approveFollowUp(data: DataLayer, prKey: string, issueRef: string, now: Date = new Date()): boolean {
   const r = data
     .source()
-    .db.run("UPDATE followups SET status = 'approved', reason = NULL, updated_at = ? WHERE pr_key = ? AND issue_ref = ? AND status IN ('review','held','listed','skipped')", [
+    .db.run("UPDATE followups SET status = 'approved', reason = ?, updated_at = ? WHERE pr_key = ? AND issue_ref = ? AND status IN ('review','held','listed','skipped')", [
+      FOLLOWUP_OPERATOR_APPROVED_REASON,
       now.toISOString(),
       prKey,
       issueRef,
