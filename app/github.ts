@@ -3008,27 +3008,16 @@ export function resetDefaultBranchCache(): void {
   defaultBranchCache.clear();
 }
 
-/** Whether a branch has already *landed* — i.e. it is the head of a `MERGED` PR. Returns:
- *   • `landed`           — a merged PR exists from this branch into `into` (when given)
- *   • `landed-elsewhere` — it merged, but only into some other branch (e.g. a still-open parent)
- *   • `open`             — an open PR exists from it (still alive)
- *   • `unknown`          — no PR references it, or no transport (ambiguous → never a dead-end)
- * The guard blocks a merge only on a positive landed signal, so a valid stacked merge is never
- * wrongly held. */
-export async function baseBranchLanded(
-  repo: string,
-  branch: string,
-  token: string,
-  into?: string,
-): Promise<"landed" | "landed-elsewhere" | "open" | "unknown"> {
-  const verdict = (prs: { merged: boolean; open: boolean; base: string }[]) => {
-    // An OPEN PR from the branch is a live base even when an earlier PR from a reused branch name
-    // merged: the open one's commits have not landed, so it is never treated as landed.
-    if (prs.some((p) => p.open)) return "open";
-    const merged = prs.filter((p) => p.merged);
-    if (merged.length > 0) return !into || merged.some((p) => p.base === into) ? "landed" : "landed-elsewhere";
-    return "unknown";
-  };
+/** One PR opened from a branch: its number, target branch and state. */
+export interface BranchPr {
+  number: number;
+  base: string;
+  merged: boolean;
+  open: boolean;
+}
+
+/** Every PR (up to 20) opened from `branch`, or `null` when no transport is usable. */
+export async function listBranchPrs(repo: string, branch: string, token: string): Promise<BranchPr[] | null> {
   if (await useGh()) {
     const out = await runGh([
       "pr",
@@ -3040,19 +3029,20 @@ export async function baseBranchLanded(
       "--state",
       "all",
       "--json",
-      "state,baseRefName",
+      "number,state,baseRefName",
       "--limit",
       "20",
     ], { site: "github.base-branch-landed" });
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
-    const arr = JSON.parse(out) as { state?: string; baseRefName?: string }[];
-    return verdict(arr.map((p) => ({
+    const arr = JSON.parse(out) as { number?: number; state?: string; baseRefName?: string }[];
+    return arr.map((p) => ({
+      number: typeof p.number === "number" ? p.number : 0,
       merged: (p.state ?? "").toUpperCase() === "MERGED",
       open: (p.state ?? "").toUpperCase() === "OPEN",
       base: p.baseRefName ?? "",
-    })));
+    }));
   }
-  if (!token) return "unknown";
+  if (!token) return null;
   const owner = repo.split("/")[0];
   const r = await githubFetch(
     `https://api.github.com/repos/${repo}/pulls?state=all&head=${encodeURIComponent(`${owner}:${branch}`)}&per_page=20`,
@@ -3060,12 +3050,80 @@ export async function baseBranchLanded(
   );
   if (!r.ok) throw await githubHttpErrorFrom(r);
   // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
-  const arr = (await r.json()) as { state?: string; merged_at?: string | null; base?: { ref?: string } }[];
-  return verdict(arr.map((p) => ({
+  const arr = (await r.json()) as { number?: number; state?: string; merged_at?: string | null; base?: { ref?: string } }[];
+  return arr.map((p) => ({
+    number: typeof p.number === "number" ? p.number : 0,
     merged: Boolean(p.merged_at) || (p.state ?? "").toUpperCase() === "MERGED",
     open: (p.state ?? "").toLowerCase() === "open",
     base: p.base?.ref ?? "",
-  })));
+  }));
+}
+
+/** The coarse landing verdict over a branch's PRs (see {@link baseBranchLanded}). Pure. */
+export function landedVerdict(prs: readonly BranchPr[], into?: string): "landed" | "landed-elsewhere" | "open" | "unknown" {
+  // An OPEN PR from the branch is a live base even when an earlier PR from a reused branch name
+  // merged: the open one's commits have not landed, so it is never treated as landed.
+  if (prs.some((p) => p.open)) return "open";
+  const merged = prs.filter((p) => p.merged);
+  if (merged.length > 0) return !into || merged.some((p) => p.base === into) ? "landed" : "landed-elsewhere";
+  return "unknown";
+}
+
+/** Whether a branch has already *landed* — i.e. it is the head of a `MERGED` PR. Returns:
+ *   • `landed`           — a merged PR exists from this branch into `into` (when given)
+ *   • `landed-elsewhere` — it merged, but only into some other branch (e.g. a still-open parent)
+ *   • `open`             — an open PR exists from it (still alive)
+ *   • `unknown`          — no PR references it, or no transport (ambiguous → never a dead-end)
+ * This is branch-NAME evidence only: a reused branch name can report an older revision's merge.
+ * The dead-end recovery therefore re-binds it to the revision that contains the child's fork point
+ * (`bindLandingEvidence` in baseGuard.ts, issue #1777) before acting on it. */
+export async function baseBranchLanded(
+  repo: string,
+  branch: string,
+  token: string,
+  into?: string,
+): Promise<"landed" | "landed-elsewhere" | "open" | "unknown"> {
+  const prs = await listBranchPrs(repo, branch, token);
+  return prs === null ? "unknown" : landedVerdict(prs, into);
+}
+
+/** The commit SHAs of a PR (its own commits, as of its merge for a merged PR), or `null` when no
+ * transport is usable or the list may be truncated (GitHub lists at most 250) — the caller must
+ * then fail closed. Issue #1777: binds dead-end landing evidence to the landed revision. */
+export async function fetchPrCommitShas(repo: string, number: number, token: string): Promise<string[] | null> {
+  const path = `repos/${repo}/pulls/${number}/commits?per_page=100`;
+  let pages: unknown;
+  if (await useGh()) {
+    pages = JSON.parse(await runGh(["api", "--paginate", "--slurp", path, "-H", "Accept: application/vnd.github+json"], { site: "github.pr-commits" }));
+  } else if (token) {
+    const all: unknown[] = [];
+    for (let page = 1; page <= 3; page++) {
+      const r = await githubFetch(`https://api.github.com/${path}&page=${page}`, {
+        site: "github.pr-commits",
+        headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
+      });
+      if (!r.ok) throw await githubHttpErrorFrom(r);
+      const j: unknown = await r.json();
+      if (!Array.isArray(j)) return null;
+      all.push(j);
+      if (j.length < 100) break;
+    }
+    pages = all;
+  } else {
+    return null;
+  }
+  if (!Array.isArray(pages)) return null;
+  const shas: string[] = [];
+  for (const page of pages) {
+    if (!Array.isArray(page)) return null;
+    for (const c of page) {
+      const sha: unknown = c && typeof c === "object" && "sha" in c ? c.sha : undefined;
+      if (typeof sha !== "string" || !/^[0-9a-f]{40}$/.test(sha)) return null;
+      shas.push(sha);
+    }
+  }
+  // GitHub caps this listing at 250 commits: a full list may be truncated, so it cannot prove absence.
+  return shas.length >= 250 ? null : shas;
 }
 
 /** A settled landability verdict, or `waiting` when GitHub hasn't determined it yet (or is

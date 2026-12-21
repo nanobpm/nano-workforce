@@ -3,6 +3,8 @@ import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import {
   advanceDeadEnd,
+  bindLandingEvidence,
+  unprovenLandingQuestion,
   type BaseTarget,
   classifyBaseGuard,
   DEAD_END_INTENT,
@@ -233,4 +235,31 @@ test("resolvedRearmForJob: only the resolving job's own re-arm on the same head 
   assertEquals(resolvedRearmForJob(rows, "", "a".repeat(40)), null);
   const noRearm = [rows[0], { ...rows[1], detail: encodeDeadEndResolved("feat/x", "main", "a".repeat(40), { rearm: false, jobKey: "j1" }) }];
   assertEquals(resolvedRearmForJob(noRearm, "j1", "a".repeat(40)), null);
+});
+
+// Issue #1777: landing evidence is bound to the base REVISION that contains the child's fork point.
+test("#1777: a reused branch name — older revision merged into main, newer only into open parent — is landed-elsewhere", async () => {
+  const OLD = "a".repeat(40);
+  const prs = [
+    { number: 1, base: "main", merged: true, open: false }, // older revision of feat/x
+    { number: 2, base: "feat/a", merged: true, open: false }, // newer revision, into a still-open parent
+  ];
+  const commits: Record<number, string[]> = { 1: [OLD], 2: [CUT] };
+  assertEquals(await bindLandingEvidence({ prs, cutoff: CUT, defaultBranch: "main" }, async (n) => commits[n] ?? null), "landed-elsewhere");
+});
+
+test("#1777: a parent rewritten before its squash-merge (cutoff is not one of its commits) is unproven", async () => {
+  const MAIN_EARLIER = "e".repeat(40);
+  const prs = [{ number: 3, base: "main", merged: true, open: false }];
+  const rewritten = ["1".repeat(40), "2".repeat(40)];
+  assertEquals(await bindLandingEvidence({ prs, cutoff: MAIN_EARLIER, defaultBranch: "main" }, async () => rewritten), "unproven");
+  assertEquals(unprovenLandingQuestion("o/r", 7, "feat/x", "main", MAIN_EARLIER).startsWith("Dead-end base:"), true);
+});
+
+test("#1777: the revision containing the cutoff merged into main is landed; unreadable evidence fails closed", async () => {
+  const prs = [{ number: 4, base: "main", merged: true, open: false }];
+  assertEquals(await bindLandingEvidence({ prs, cutoff: CUT, defaultBranch: "main" }, async () => ["9".repeat(40), CUT]), "landed");
+  assertEquals(await bindLandingEvidence({ prs, cutoff: CUT, defaultBranch: "main" }, async () => null), "unproven");
+  assertEquals(await bindLandingEvidence({ prs, cutoff: CUT, defaultBranch: "main" }, async () => { throw new Error("x"); }), "unproven");
+  assertEquals(await bindLandingEvidence({ prs: [], cutoff: CUT, defaultBranch: "main" }, async () => [CUT]), "unproven");
 });

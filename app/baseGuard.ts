@@ -10,7 +10,7 @@
 // This module detects that case and (issue #899) retargets the PR so the merge loop re-arms instead of landing.
 
 import { classifyEscalation, type EscalationDisposition } from "./escalationTaxonomy.ts";
-import { baseBranchLanded, fetchDefaultBranch, fetchPrBase } from "./github.ts";
+import { type BranchPr, fetchDefaultBranch, fetchPrBase, landedVerdict, listBranchPrs } from "./github.ts";
 
 /** The landing-target facts the dead-end decision is made from. */
 export interface BaseTarget {
@@ -41,6 +41,9 @@ export interface BaseGuardResult {
   base: string;
   defaultBranch: string;
   landed: Landed;
+  /** The PRs opened from the base branch — the per-revision evidence {@link bindLandingEvidence}
+   * re-binds the coarse `landed` verdict to (issue #1777). Absent when the base was never looked up. */
+  prs?: readonly BranchPr[];
 }
 
 /** Resolve a PR's landing target and decide whether it is a dead-end. Cheap for the common case:
@@ -60,9 +63,49 @@ export async function checkBaseTarget(
   if (!base || !defaultBranch || base === defaultBranch) {
     return { deadEnd: false, base: base ?? "", defaultBranch: defaultBranch ?? "", landed: "unknown" };
   }
-  const landed = await baseBranchLanded(repo, base, token, defaultBranch);
+  const prs = await listBranchPrs(repo, base, token);
+  const landed = prs === null ? "unknown" : landedVerdict(prs, defaultBranch);
   const target: BaseTarget = { base, defaultBranch, landed };
-  return { deadEnd: isDeadEndBase(target), base, defaultBranch, landed };
+  return { deadEnd: isDeadEndBase(target), base, defaultBranch, landed, ...(prs === null ? {} : { prs }) };
+}
+
+/** The landing verdict bound to the base REVISION the child forked from (issue #1777):
+ *   • `landed`           — a merged PR from the base whose own commits include `cutoff` merged into the default branch
+ *   • `landed-elsewhere` — such a PR merged only into another branch (e.g. a still-open parent)
+ *   • `unproven`         — no merged PR's commits contain `cutoff`, or a commit list was unreadable
+ * Branch-name evidence alone is unsafe: a reused branch name reports an OLDER revision's merge into
+ * the default branch while the newer revision (the child's parent) merged only into a still-open
+ * parent; and a parent force-pushed/rebased before its squash-merge leaves the child on pre-rewrite
+ * commits, whose merge base with the rewritten base is an earlier default-branch commit that is not
+ * one of the landed PR's commits. Both read `unproven`, and the caller fails closed (escalates)
+ * instead of retargeting or skipping the replay. A child forked from a base with no own commits also
+ * reads `unproven` — indistinguishable from the rewrite case, so it is escalated too. */
+export type BoundLanding = "landed" | "landed-elsewhere" | "unproven";
+
+export async function bindLandingEvidence(
+  args: { prs: readonly BranchPr[]; cutoff: string; defaultBranch: string },
+  commitsOf: (prNumber: number) => Promise<readonly string[] | null>,
+): Promise<BoundLanding> {
+  let elsewhere = false;
+  for (const pr of args.prs) {
+    if (!pr.merged || !pr.number) continue;
+    const shas = await commitsOf(pr.number).catch(() => null);
+    if (shas === null) return "unproven"; // unreadable evidence can hide the binding revision
+    if (!shas.includes(args.cutoff)) continue;
+    if (pr.base === args.defaultBranch) return "landed";
+    elsewhere = true;
+  }
+  return elsewhere ? "landed-elsewhere" : "unproven";
+}
+
+/** The escalation question when the landing evidence cannot be tied to the child's base revision. */
+export function unprovenLandingQuestion(repo: string, prNumber: number, oldBase: string, defaultBranch: string, cutoff: string): string {
+  return (
+    `Dead-end base: this PR targets '${oldBase}', which has a merged PR, but no merged PR from '${oldBase}' contains this PR's ` +
+    `fork point ${cutoff} — the branch name was reused, or '${oldBase}' was force-pushed/rebased before it landed. ` +
+    `The merge loop will not retarget or replay it on unproven evidence. Retarget it (gh pr edit ${prNumber} --repo ${shq(repo)} --base <branch>), ` +
+    `make sure it contains only its own commits on top of '${defaultBranch}' (or the new base), then reply to retry.`
+  );
 }
 
 /** Classify a base-guard result against the canonical escalation taxonomy. A confirmed

@@ -31,6 +31,7 @@ import { taskCompletions } from "../../app/agentCompletion.ts";
 import { githubAssessmentCarryReader, postAssessmentCarried, postAssessmentCarriedStrict } from "../../app/assessmentCarry.ts";
 import {
   advanceDeadEnd,
+  bindLandingEvidence,
   checkBaseTarget,
   classifyBaseGuard,
   DEAD_END_INTENT,
@@ -43,6 +44,7 @@ import {
   landedElsewhereQuestion,
   pendingDeadEnd,
   resolvedRearmForJob,
+  unprovenLandingQuestion,
 } from "../../app/baseGuard.ts";
 import { loadStewardGrants } from "../../app/closerLookSteward.ts";
 import { type HeadReader, makeDefaultReadHead } from "../../app/currentHead.ts";
@@ -58,6 +60,7 @@ import {
   fetchIsDraftOrThrow,
   fetchLatestCopilotReview,
   fetchPrBase,
+  fetchPrCommitShas,
   fetchPrHead,
   fetchPrState,
   fetchReviewThreads,
@@ -283,6 +286,8 @@ export function makeHandler(deps: {
   deadEnd?: DeadEndDeps;
   /** Dead-end-base guard reader (issue #899); tests inject a confirmed/open base. */
   checkBase?: typeof checkBaseTarget;
+  /** A merged base PR's own commit SHAs (issue #1777); tests inject them. */
+  landingCommits?: (repo: string, prNumber: number) => Promise<readonly string[] | null>;
   enqueueConfirm?: {
     timeoutMs?: number;
     pollMs?: number;
@@ -838,6 +843,25 @@ export function makeHandler(deps: {
         : null;
       const cutoff = cmp?.mergeBase && /^[0-9a-f]{40}$/.test(cmp.mergeBase) ? cmp.mergeBase : null;
       if (cutoff === null) return { mergeStatus: "retry" };
+      // Issue #1777: bind the landing evidence to the base REVISION the child forked from — a merged
+      // PR from the base whose own commits contain the cutoff. Branch-name evidence alone misreads a
+      // reused branch name or a parent rewritten before its squash-merge; fail closed on either.
+      const bound = await bindLandingEvidence(
+        { prs: guard.prs ?? [], cutoff, defaultBranch: guard.defaultBranch },
+        (n) => (deps.landingCommits ?? ((r: string, x: number) => fetchPrCommitShas(r, x, token)))(repo, n),
+      );
+      if (bound === "landed-elsewhere") {
+        return await blockedDeadEnd(
+          `base '${guard.base}' revision ${cutoff} merged into a branch other than '${guard.defaultBranch}'; not retargeted`,
+          landedElsewhereQuestion(repo, prNumber, guard.base, guard.defaultBranch),
+        );
+      }
+      if (bound === "unproven") {
+        return await blockedDeadEnd(
+          `base '${guard.base}' landing not provable for revision ${cutoff}; not retargeted`,
+          unprovenLandingQuestion(repo, prNumber, guard.base, guard.defaultBranch, cutoff),
+        );
+      }
       await audit.insert({ pr_key: prKey, outcome: DEAD_END_INTENT, method: "base-guard", detail: encodeDeadEndIntent(guard.base, cutoff), at: now });
       pending = { oldBase: guard.base, cutoff, dispatches: 0, dispatchedByCurrentJob: false };
     }
