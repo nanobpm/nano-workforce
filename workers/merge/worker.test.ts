@@ -3136,3 +3136,37 @@ for (const [name, body, want] of [
     });
   });
 }
+
+// Review #1793 (closer look): the crash-redelivery ack wait times out → re-read the queue state too.
+for (const [name, replies, want] of [
+  ["a PR Mergify queued during the wait reports queued", true, "queued"],
+  ["no status report escalates naming the unknown queue state", false, "blocked"],
+] as const) {
+  test(`pr.merge #1241: crash redelivery ack timeout — ${name}`, async () => {
+    await withGithub(mergifyRoutes, async (calls) => {
+      const { app, stores } = fakeApp();
+      const job = { variables: { prKey: "acme/widgets#7", repo: "acme/widgets", prNumber: 7 } } as any;
+      await mergifyHandler(() => [])(job, app);
+      const posted = stores.merges.find((r) => r.outcome === "enqueue-posted");
+      // Make the first delivery look like a crash: only the write-ahead row is left.
+      stores.merges.splice(0, stores.merges.length, posted);
+      const postedAt = Date.parse(String(posted?.at));
+      let reads = 0;
+      // An ADVANCING clock with ~20ms of the prior confirm window left, so the replayed wait times out.
+      const skew = postedAt + 59_980 - Date.now();
+      const h = makeHandler({
+        readReview: async () => ({ body: "lgtm", commitId: "abcdef1234567" }),
+        readHeadSha: async () => "abcdef1234567",
+        // Nothing during the ack wait; afterwards a Mergify status report (when `replies`).
+        readComments: async () =>
+          replies && ++reads > 3 ? [mergifyReply('<!-- {"state": "queued"} -->\n### Waiting for checks')] : (reads++, []),
+        enqueueConfirm: { timeoutMs: 60_000, pollMs: 5, now: () => Date.now() + skew },
+      });
+      const out = (await h(job, app)) as Record<string, unknown>;
+      assertEquals(out.mergeStatus, want, JSON.stringify(out));
+      if (want === "blocked") assertEquals(String(out.question).includes("queue state is unknown"), true, String(out.question));
+      const posts = calls.filter((c) => /\/issues\/\d+\/comments$/.test(c.url) && c.method === "POST");
+      assertEquals(posts.length, 1, "no repost");
+    });
+  });
+}

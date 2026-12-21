@@ -1121,12 +1121,20 @@ export function makeHandler(deps: {
           if (v.kind === "confirmed") {
             outcome = "queued";
             detail = `already enqueued for this head (Mergify confirmed: ${v.detail}) ${reviewHeadToken(verifiedHead ?? "")}`;
-          } else {
+          } else if (v.kind === "rejected") {
             outcome = "blocked";
-            detail =
-              v.kind === "rejected"
-                ? `Mergify rejected the enqueue command "${comment}": ${v.detail}`
-                : `posted "${comment}" but ${v.detail}, so the PR is not confirmed to be in the merge queue`;
+            detail = `Mergify rejected the enqueue command "${comment}": ${v.detail}`;
+          } else {
+            // Issue #1241 (replay path): mirror the fresh-post path — re-read Mergify's status before
+            // escalating, so a PR Mergify queued during the wait is not falsely escalated.
+            const state = await currentQueueState(String(priorEnqueue?.at ?? ""));
+            if (state.kind === "queued" || state.kind === "merged") {
+              outcome = "queued";
+              detail = `already enqueued for this head (${state.detail}) ${reviewHeadToken(verifiedHead ?? "")}`;
+            } else {
+              outcome = "blocked";
+              detail = `posted "${comment}" but ${v.detail}, so the PR is not confirmed to be in the merge queue; ${describeQueueState(state)}`;
+            }
           }
         } else if (queueStateNow.kind === "queued" || queueStateNow.kind === "merged") {
           // Never post a second `@mergifyio queue` while the PR is already in the queue (issue
