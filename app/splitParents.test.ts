@@ -842,6 +842,26 @@ test("#1784 review: a redispatch during reservation leaves no unlinked claim blo
   assertEquals(st.created, 1);
 });
 
+test("#1784 review: a redispatch during the parent claim write raises no task and leaves no unlinked claim", async () => {
+  const { st, deps, next } = parentFixture();
+  const claim = deps.store.claimParent;
+  if (!claim) throw new Error("fixture must support claims");
+  let current = true;
+  deps.store.claimParent = async (parentKey: string, claimId: string) => {
+    await claim(parentKey, claimId);
+    current = false;
+    deps.store.claimParent = claim;
+  };
+  deps.stillCurrent = () => current;
+  await pollSplitParents(deps);
+  assertEquals(st.created, 0, "no task raised for a run superseded during the claim");
+  assertEquals([...st.claims.values()].some((c) => c.instanceKey === null), false, "no unlinked claim left");
+  deps.stillCurrent = () => true;
+  next("o/r#21");
+  await pollSplitParents(deps);
+  assertEquals(st.created, 1);
+});
+
 test("#1784 review: a pre-claim (legacy) task found only by its reservation is not duplicated", async () => {
   const { st, deps, next } = parentFixture();
   st.ledger.set("o/r#2:no-followups:o/r#19@0", 0); // raised before parent claims existed

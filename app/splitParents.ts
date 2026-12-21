@@ -336,7 +336,15 @@ export async function pollSplitParents(deps: SplitParentDeps): Promise<{ closed:
           continue;
         }
         // Claim only once the run is known current, so a superseded pass never leaves an unlinked claim.
-        if (deps.store.claimParent) await deps.store.claimParent(parentKey, claimId);
+        if (deps.store.claimParent) {
+          await deps.store.claimParent(parentKey, claimId);
+          // Re-check after the (async) claim write too: a redispatch landing during it must not raise a
+          // task for the superseded run; link the claim as superseded so it never blocks the replacement.
+          if (!deps.stillCurrent(run)) {
+            if (deps.store.linkTask) await deps.store.linkTask(parentKey, claimId, SUPERSEDED_CLAIM);
+            continue;
+          }
+        }
         const created = await deps.engine.createInstance({
           processDefinitionId: SPLIT_PARENT_PROCESS_ID,
           variables: { question: d.question, escalationAssignee: null, escalationSlaTimeout: deps.slaTimeout, resolution: null, answer: null },
