@@ -144,3 +144,27 @@ test("retireTerminalReviewWait: a no-intent CLOSED read not re-confirmed waits (
   assertEquals([out, s.cancelled], [null, []]);
 });
 // The no-intent control (a closed PR is retired) is covered by app/pollReviewsTerminal.test.ts.
+
+// PR #1791 review: an OWNERLESS sample passes an explicit `null` ownership expectation, so an owner enrolled
+// during the GitHub re-confirmation invalidates the stale retirement instead of being abandoned by it.
+test("retireTerminalReviewWait: an owner enrolled during an ownerless sample's re-read is left live", async () => {
+  const s = closeIntentDb([{ pr_key: KEY, process_key: null, status: "waiting_review" }]);
+  // biome-ignore lint/plugin: minimal EngineClient test double
+  const engine = { cancelInstance: async () => {}, searchProcessInstances: async () => [] } as never;
+  // biome-ignore lint/plugin: partial PullRequest row
+  const prRow = { pr_key: KEY, repo: "o/r", number: 9, status: "waiting_review", process_key: null } as unknown as PullRequest;
+  let reads = 0;
+  const out = await withPrState("closed", async () => {
+    const prev = globalThis.fetch;
+    globalThis.fetch = (async (url: string | URL | Request) => {
+      if (String(url).endsWith("/pulls/9") && ++reads === 2) s.db.prepare(`UPDATE pull_requests SET process_key = 'p-new' WHERE pr_key = ?`).run(KEY);
+      return prev(url);
+    }) as typeof fetch;
+    try {
+      return await retireTerminalReviewWait(s.data, engine, prRow, "t");
+    } finally {
+      globalThis.fetch = prev;
+    }
+  });
+  assertEquals([out, s.pr(KEY)?.["status"], s.pr(KEY)?.["process_key"]], [null, "waiting_review", "p-new"]);
+});

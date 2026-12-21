@@ -425,6 +425,9 @@ export async function closedPrIsGone(data: Db, prKey: string, reconfirmClosed: (
         `UPDATE "${CLOSE_ATTEMPT_TABLE}" SET "requested_at" = ? WHERE "pr_key" = ? AND "request_id" = (SELECT ${TERMINAL_CLAIM_ID} FROM "pull_requests" p WHERE p."pr_key" = ?${owner})`,
         [now(), prKey, prKey, ...ownerParams],
       );
+    // Re-check after the awaited claim writes (PR #1791 review): a transition that ran during them fences
+    // the claim on EVERY successful return, owner-bound or not.
+    if (closeIntentEpoch !== epoch) return false;
     if (expectedOwner === undefined) return true;
     // A superseded observation is NOT a terminal decision (PR #1791 review): when resubmission replaced the
     // sampled owner, the owner-conditional claim inserts nothing, and the replacement holds no claim that
@@ -436,7 +439,7 @@ export async function closedPrIsGone(data: Db, prKey: string, reconfirmClosed: (
         `SELECT 1 FROM "pull_requests" p WHERE p."pr_key" = ? AND CAST(p."process_key" AS TEXT) IS ? AND EXISTS (SELECT 1 FROM "${CLOSE_ATTEMPT_TABLE}" x WHERE x."pr_key" = p."pr_key" AND x."request_id" = ${TERMINAL_CLAIM_ID})`,
         [prKey, expectedOwner],
       );
-    return held.length > 0;
+    return held.length > 0 && closeIntentEpoch === epoch;
   });
 }
 

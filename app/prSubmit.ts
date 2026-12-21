@@ -4,7 +4,7 @@
 // unrelated changes no longer overlap on a single file. `app/service.ts` keeps only `pollOnce`.
 
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
-import { abandonUrl, mintAbandonToken, renderAbandonBrief } from "./abandon.ts";
+import { ABANDONED_STATUS, abandonUrl, mintAbandonToken, renderAbandonBrief } from "./abandon.ts";
 import { resetAdjudications } from "./adjudications.ts";
 import { AGENT_SLA_TIMEOUT, type ResolvedAgentSla } from "./agentSla.ts";
 import { adoptsAutoResolveEscalations, inheritExplicitAutoResolveEscalations, promotesAutoResolveEscalationsSource, readAutoResolveEscalationsSource, recordAutoResolveEscalationsSource, resolveAutoResolveEscalations } from "./autoResolveEscalations.ts";
@@ -1266,7 +1266,18 @@ async function submitPrCritical(
         } else if (processKey != null) {
           // First submit: the row was INSERTED keyless before `createInstance` (the phantom-row pattern,
           // #704/#497); publish its `process_key` now that the instance exists.
-          await table.update(parsed.prKey, { process_key: processKey });
+          // Through the process-wide queue (PR #1791 review): an unqueued publish could land between an
+          // owner-bound abandon's null-owner check and its terminal writes, so the abandon would retire this
+          // newly enrolled run and its tasks. Serialised, the abandon wins wholly before (→ the row is already
+          // `abandoned`: refuse to enrol onto it, and the catch below cancels the new instance) or wholly after
+          // (→ its null-owner expectation no longer matches and it writes nothing).
+          await serialTx(data.open(), async () => {
+            const row = await table.get(parsed.prKey);
+            if (row?.status === ABANDONED_STATUS) {
+              throw new Error(`submitPr: ${parsed.prKey} was abandoned (closed on GitHub) before its run could enrol`);
+            }
+            await table.update(parsed.prKey, { process_key: processKey });
+          });
         }
         // The fresh instance's `lock-acquire` is fenced on this PR's published `process_key` (issue #1316
         // review), so an acquire that ran before the publish was refused: wake it to re-acquire now instead

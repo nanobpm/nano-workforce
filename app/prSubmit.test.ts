@@ -2464,3 +2464,35 @@ test("a lock-set widening whose instance rollback FAILED is not retried (PR #161
   const other = new Error("boom");
   assertEquals(nonRetryableUnlessRolledBack(other, false, "a/b#1"), other);
 });
+
+// PR #1791 review: first-owner publication is serialised with an owner-bound abandon. When the abandon wins
+// (the keyless row is already `abandoned` once the instance exists), the run never enrols onto the retired
+// row: the publish is refused and the just-created instance is rolled back.
+test("submitPr first-submit refuses to enrol onto a row abandoned during createInstance and rolls back", async () => {
+  await withGithubOff(async () => {
+    const PR_KEY = "owner/repo#78";
+    const stores: Record<string, { rows: any[]; key: string }> = {
+      pull_requests: { rows: [], key: "pr_key" },
+      escalations: { rows: [], key: "id" },
+      pr_dependencies: { rows: [], key: "pr_key" },
+    };
+    const data = {
+      table: withTrackingViews((name: string, key: string) => memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)),
+      open: () => memOpen(stores as any),
+    } as any;
+    const cancelled: string[] = [];
+    const engine = {
+      createInstance: () => {
+        for (const r of stores.pull_requests.rows) if (r.pr_key === PR_KEY) r.status = "abandoned";
+        return Promise.resolve({ processInstanceKey: "PI-78" });
+      },
+      cancelInstance: (input: { processInstanceKey: string }) => {
+        cancelled.push(input.processInstanceKey);
+        return Promise.resolve();
+      },
+    } as any;
+    await assertRejects(() => submitPr(data, engine, { repo: "owner/repo", number: 78, url: "https://github.com/owner/repo/pull/78", prKey: PR_KEY }));
+    assertEquals(cancelled, ["PI-78"]);
+    assertEquals(stores.pull_requests.rows[0]?.process_key ?? null, null, "the abandoned row never gains the new owner");
+  });
+});

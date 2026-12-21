@@ -626,7 +626,7 @@ export async function retireTerminalReviewWait(
     }
     // No intent: re-confirm CLOSED with a fresh read (PR #1791 review) — recovery may have reopened the PR
     // and settled its intent since the read above. Open/unreadable never authorises retirement.
-    const gone = await closedPrIsGone(data, pr.pr_key, async () => classifyPrLiveness(await fetchPrState(pr.repo, pr.number, token, { fresh: true })) === "closed", pr.process_key == null ? undefined : String(pr.process_key)).catch(() => false);
+    const gone = await closedPrIsGone(data, pr.pr_key, async () => classifyPrLiveness(await fetchPrState(pr.repo, pr.number, token, { fresh: true })) === "closed", pr.process_key == null ? null : String(pr.process_key)).catch(() => false);
     // Not gone is NOT open (PR #1791 review): an intent may have appeared or the re-read failed — wait.
     if (!gone) return null;
   }
@@ -678,7 +678,9 @@ export async function retireTerminalReviewWait(
       parkedOn === "incident"
         ? "PR was closed on GitHub while its loop was parked on an incident — retiring the convergence loop"
         : "PR was closed on GitHub while awaiting review — retiring the convergence loop",
-      pr.process_key == null ? {} : { expectedOwner: String(pr.process_key) },
+      // An explicit `null` expectation for an ownerless sample (PR #1791 review): an owner enrolled since
+      // the sample invalidates this stale retirement instead of being abandoned by it.
+      { expectedOwner: pr.process_key == null ? null : String(pr.process_key) },
     );
     if (!abandoned) {
       console.log(`[poller] ${pr.pr_key}: superseded while retiring its closed loop — the replacement run is left live`);

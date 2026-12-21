@@ -643,3 +643,26 @@ test("closedPrIsGone: a null expected owner is fenced by an owner enrolled durin
   const quiet = closeIntentDb([{ pr_key: KEY }]);
   assertEquals(await closedPrIsGone(quiet.data, KEY, async () => true, null), true, "still ownerless → gone");
 });
+
+// PR #1791 review: a confirmation that starts while the terminal claim's writes are awaited bumps the epoch
+// before it queues, so the claim must re-check the epoch at EVERY successful return (owner-bound and not).
+for (const owner of [undefined, "p1"] as const) {
+  test(`closedPrIsGone: a confirmation starting during the claim writes fences the claim (owner ${owner ?? "unbound"})`, async () => {
+    const { data } = closeIntentDb([{ pr_key: KEY, process_key: "p1" }]);
+    const inner = data.open();
+    let pending: Promise<unknown> | null = null;
+    const fenced = {
+      ...data,
+      open: () => ({
+        ...inner,
+        exec: async (sql: string, params?: unknown[]) => {
+          if (pending === null && sql.startsWith("INSERT OR IGNORE")) pending = confirmClosed(data, KEY, "h1");
+          return inner.exec(sql, params as never);
+        },
+        query: (sql: string, params?: unknown[]) => inner.query(sql, params as never),
+      }),
+    } as typeof data;
+    assertEquals(await closedPrIsGone(fenced, KEY, async () => true, owner), false);
+    await pending;
+  });
+}
