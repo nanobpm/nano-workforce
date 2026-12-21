@@ -201,7 +201,9 @@ function topLevelReads(file: string, src: string, names: ReadonlySet<string>): s
   const followed = new Set<ts.Node>();
   const fnParts = (f: ts.SignatureDeclaration & { body?: ts.Node }): ts.Node[] => {
     const parts: ts.Node[] = [];
-    for (const p of f.parameters) if (p.initializer) parts.push(p.initializer);
+    // The whole parameter, not just its top-level initializer: a destructuring pattern's nested
+    // defaults (`{ x = B } = {}`, `[y = B]`) and computed keys (`{ [B]: z }`) run at the call too.
+    parts.push(...f.parameters);
     if (f.body) parts.push(f.body);
     return parts;
   };
@@ -437,6 +439,13 @@ test("the cycle guard sees default parameters of eagerly called functions (#1773
   assertEquals(reads(`${pre}function init(x = B) { return x; }\nexport const A = init();\n`).length, 1);
   assertEquals(reads(`${pre}const init = (x = B) => x;\nexport const A = init();\n`).length, 1);
   assertEquals(reads(`${pre}export const A = ((x = B) => x)();\n`).length, 1);
+  // destructured binding defaults and computed keys run at the call as well
+  assertEquals(reads(`${pre}function init({ x = B } = {}) { return x; }\nexport const A = init();\n`).length, 1);
+  assertEquals(reads(`${pre}const init = ([y = B] = []) => y;\nexport const A = init();\n`).length, 1);
+  assertEquals(reads(`${pre}function init({ [B]: z } = {}) { return z; }\nexport const A = init();\n`).length, 1);
+  assertEquals(reads(`${pre}class K { constructor({ x = B } = {}) {} }\nexport const A = new K();\n`).length, 1);
+  // a destructured property merely named like the import is not a read
+  assertEquals(reads(`${pre}function init({ B: y } = { B: 1 }) { return y; }\nexport const A = init();\n`), []);
   // an uncalled function's default parameter stays deferred
   assertEquals(reads(`${pre}export const A = 1;\nfunction later(x = B) { return x; }\n`), []);
 });
