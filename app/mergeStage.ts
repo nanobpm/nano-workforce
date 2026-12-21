@@ -395,12 +395,12 @@ export async function maybeEnsureFreshHeadRun(
           await prs(data).update(prKey, { fresh_head_run_head: null, updated_at: now() });
           lastAction = null;
         } else {
-          await prs(data).update(prKey, { fresh_head_run_head: pendingHead, updated_at: now() });
+          await recordRecoveredToggle(data, prKey, pendingHead);
           return false;
         }
       } else {
         // The app's convert happened and the PR is ready again (by us or a human): the nudge fired.
-        await prs(data).update(prKey, { fresh_head_run_head: pendingHead, updated_at: now() });
+        await recordRecoveredToggle(data, prKey, pendingHead);
         return false;
       }
     } else {
@@ -418,7 +418,7 @@ export async function maybeEnsureFreshHeadRun(
         (await readTransitionCount(repo, number).catch(() => null)) === pending.before + 1;
       if (ownConvert) {
         const restored = (await ensure(repo, number, "ready").catch(() => false)) === true;
-        if (restored) await prs(data).update(prKey, { fresh_head_run_head: pendingHead, updated_at: now() });
+        if (restored) await recordRecoveredToggle(data, prKey, pendingHead);
         console.log(`[poller] ${verdict} -> pending draft toggle restore ${restored ? "applied" : "failed"} -> ${prKey}`);
         return restored;
       }
@@ -554,8 +554,7 @@ export async function maybeEnsureFreshHeadRun(
   } else if (st.headRefOid && ok) {
     // A completed toggle/ready nudge supersedes any older close attempt (PR #1791 review), so that attempt's
     // delayed confirmation can never resurrect an intent that would overwrite this head.
-    await supersedeCloseAttempts(data, prKey);
-    await prs(data).update(prKey, { fresh_head_run_head: st.headRefOid, updated_at: now() });
+    await recordRecoveredToggle(data, prKey, st.headRefOid);
   } else if (st.headRefOid && action === "toggle" && applied !== "reopen" && !closingStarted) {
     // A refused toggle (nothing converted) clears the pending intent.
     await prs(data).update(prKey, { fresh_head_run_head: lastAction ?? null, updated_at: now() });
@@ -1705,4 +1704,14 @@ export interface JobSearchItem {
   elementId?: string;
   /** The owning process definition — identifies a compiled delivery-graph job (issue #1016). */
   processDefinitionId?: string;
+}
+
+/** Records a COMPLETED toggle/ready nudge's head (PR #1791 review). The ONE path for every completed
+ * non-close nudge — fresh, and each recovered toggle (intent-only proven by the transition count, converted
+ * and ready again, restored own convert): it supersedes older close attempts FIRST, so a delayed
+ * confirmation of an expired attempt can never recreate an intent whose OPEN reconciliation would then
+ * overwrite this head and nudge it again. */
+async function recordRecoveredToggle(data: DataLayer, prKey: string, head: string): Promise<void> {
+  await supersedeCloseAttempts(data, prKey);
+  await prs(data).update(prKey, { fresh_head_run_head: head, updated_at: now() });
 }

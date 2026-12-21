@@ -19,7 +19,8 @@ import { type PullRequest } from "./prSubmit.ts";
 
 const READY = parseMergeProtocol({ freshHeadRun: "ready", land: { method: "gh-merge" } });
 
-function memData(seed: PullRequest): { data: DataLayer; row: () => PullRequest } {
+function memData(seed: PullRequest): { data: DataLayer; row: () => PullRequest; supersessions: () => number } {
+  let supersessions = 0;
   const rows: PullRequest[] = [{ ...seed }];
   const table = {
     async update(id: string, patch: Partial<PullRequest>) {
@@ -27,10 +28,16 @@ function memData(seed: PullRequest): { data: DataLayer; row: () => PullRequest }
       if (r) Object.assign(r, patch);
     },
   };
-  const open = () => ({ exec: async (sql: string, params: unknown[]) => execReopenMarkerSql(rows, sql, params) ?? { changed: 0 } });
+  const open = () => ({
+    exec: async (sql: string, params: unknown[]) => {
+      // A completed nudge's supersession of older close attempts (PR #1791 review).
+      if (sql.startsWith(`INSERT INTO "pr_close_attempts"`)) supersessions++;
+      return execReopenMarkerSql(rows, sql, params) ?? { changed: 0 };
+    },
+  });
   // No close intent (issue #1782): `pr_close_intents` reads find nothing.
   const data = { table: (name: string) => (name === "pr_close_intents" ? { get: async () => null } : table), open } as unknown as DataLayer;
-  return { data, row: () => rows[0] };
+  return { data, row: () => rows[0], supersessions: () => supersessions };
 }
 
 function draftState(overrides: Partial<PrState> = {}): PrState {
@@ -595,3 +602,20 @@ test("maybeEnsureFreshHeadRun: a reopen with no head SHA vetoes the close", asyn
   assertEquals(ret, false);
   assertEquals(closed, false, "the close never ran");
 });
+
+// PR #1791 review: every recovered toggle completion supersedes older close attempts before recording its
+// head, so an expired attempt's delayed confirmation cannot recreate an intent that overwrites this head.
+for (const [name, marker, state, draftOk] of [
+  ["an intent-only marker whose count moved", togglePendingMarker("h1", 1), "ready", false],
+  ["a converted marker on a ready PR", togglePendingMarker("h1", 2, true), "ready", false],
+  ["a restored own convert", togglePendingMarker("h1", 2, true), "draft", true],
+] as const) {
+  test(`maybeEnsureFreshHeadRun: ${name} supersedes older close attempts`, async () => {
+    const pending = { ...prRow(), fresh_head_run_head: marker };
+    const { data, row, supersessions } = memData(pending);
+    const st = state === "ready" ? absentOnReadyHead() : draftState({ isDraft: true });
+    await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", READY_OR_REOPEN, state === "ready" ? "waiting" : "draft", st, pending, async () => true, async () => draftOk, COUNT);
+    assertEquals(row().fresh_head_run_head, "h1");
+    assertEquals(supersessions(), 1);
+  });
+}

@@ -504,3 +504,29 @@ test("closeIntent: an intent recreated before a newer nudge's supersession never
   assertEquals(obs.kind, "nudged");
   assertEquals([intent(KEY), pr(KEY)?.fresh_head_run_head], [undefined, "h2"], "A's evidence settled, B's head kept");
 });
+
+// PR #1791 review: only a COMPLETED nudge supersedes an older attempt. A expires, newer request B is refused
+// or settled as a no-op (never completing a nudge), then A's delayed confirmation lands: it is genuine
+// evidence that nwf closed the PR and must be recorded, or the app-closed PR reads as a person's close.
+test("closeIntent: a newer attempt that never completed does not discard an older attempt's confirmation", async () => {
+  for (const variant of ["refused", "no-op"] as const) {
+    const { data, intent } = closeIntentDb([{ pr_key: KEY }]);
+    assertEquals(await requestClose(data, KEY, "h1", { requestId: "A" }), true);
+    assertEquals(await settleCloseIntent(data, KEY, "h1", ["close-requested"], "A"), true, "A expires");
+    assertEquals(await requestClose(data, KEY, "h2", { requestId: "B" }), true);
+    assertEquals(await settleCloseIntent(data, KEY, "h2", ["close-requested"], "B"), true, `B ${variant}: its intent is removed`);
+    assertEquals(await confirmClosed(data, KEY, "h1", { closedSinceMs: 1 }, "A"), true, `${variant}: A's delayed confirm is kept`);
+    assertEquals([intent(KEY)?.state, intent(KEY)?.request_id], ["closed-observed", "A"]);
+  }
+});
+
+// PR #1791 review: an older completion whose newer attempt never completed still records its head.
+test("closeIntent: an older completion records its head when the newer attempt never completed", async () => {
+  const { data, pr } = closeIntentDb([{ pr_key: KEY }]);
+  assertEquals(await requestClose(data, KEY, "h1", { requestId: "A" }), true);
+  assertEquals(await confirmClosed(data, KEY, "h1", { closedSinceMs: 1 }, "A"), true);
+  // B's request is refused while A's intent exists, so it adds no history; A completes.
+  assertEquals(await requestClose(data, KEY, "h2", { requestId: "B" }), false);
+  assertEquals(await completeNudge(data, KEY, "h1", ["closed-observed"], "A"), true);
+  assertEquals(pr(KEY)?.fresh_head_run_head, "h1");
+});

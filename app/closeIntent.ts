@@ -166,16 +166,17 @@ export async function confirmClosed(data: Db, prKey: string, head: string, evide
   const ev = cleanEvidence(evidence);
   const gen = generationClause(requestId);
   // A confirmation of a SUPERSEDED attempt never recreates an intent (PR #1791 review): when the row is
-  // gone and a newer attempt exists in the durable history (A expired, B ran and completed), A's delayed
+  // gone and a newer COMPLETED nudge exists in the durable history (A expired, B ran and completed), A's delayed
   // confirmation must not resurrect A's intent, or an OPEN reconciliation would replace B's completed head
   // with A's older one. A late confirmation of the LATEST attempt (or of an attempt-less close) is still
-  // recorded: it is genuine evidence that nwf closed the PR.
+  // recorded: it is genuine evidence that nwf closed the PR. So is a late confirmation whose newer
+  // attempts never COMPLETED a nudge (refused, settled as a no-op): only a completed nudge supersedes.
   const superseded: { sql: string; params: string[] } =
     requestId === undefined
       ? { sql: "", params: [] }
       : {
-          sql: ` AND NOT EXISTS (SELECT 1 FROM "${CLOSE_ATTEMPT_TABLE}" n WHERE n."pr_key" = ? AND n."seq" > COALESCE((SELECT a."seq" FROM "${CLOSE_ATTEMPT_TABLE}" a WHERE a."request_id" = ? AND a."pr_key" = ?), 0))`,
-          params: [prKey, requestId, prKey],
+          sql: ` AND NOT EXISTS (SELECT 1 FROM "${CLOSE_ATTEMPT_TABLE}" n WHERE n."pr_key" = ? AND ${COMPLETED_NUDGE_SQL} AND n."seq" > COALESCE((SELECT a."seq" FROM "${CLOSE_ATTEMPT_TABLE}" a WHERE a."request_id" = ? AND a."pr_key" = ?), 0))`,
+          params: [prKey, requestId, requestId, prKey],
         };
   // Queued for the same reason as {@link requestClose}: the confirmed close is the only evidence nwf owes a
   // reopen, so it must never ride (and roll back with) another handler's open transaction.
@@ -215,6 +216,14 @@ export async function settleCloseIntent(data: Db, prKey: string, head: string, s
   });
   return (res?.changed ?? 0) > 0;
 }
+
+/** History rows written by a COMPLETED nudge. Only these supersede an older attempt (PR #1791 review): a
+ * newer request that was refused or settled as a no-op never nudged, so it must not discard an older
+ * attempt's confirmed-close evidence or completed head. */
+const NUDGE_PREFIX = "nudge:";
+
+/** Matches a completed-nudge row `n` other than the bound attempt's own (params: its request id). */
+const COMPLETED_NUDGE_SQL = `n."request_id" LIKE '${NUDGE_PREFIX}%' AND n."request_id" <> '${NUDGE_PREFIX}' || ?`;
 
 /** A fresh, unique close-attempt generation. */
 export function newCloseRequestId(): string {
@@ -426,7 +435,7 @@ export async function supersedeCloseAttempts(data: Db, prKey: string): Promise<v
   bumpEpoch();
   await serialSection(async () => {
     bumpEpoch();
-    await data.open().exec(`INSERT INTO "${CLOSE_ATTEMPT_TABLE}" ("pr_key", "request_id", "requested_at") VALUES (?, ?, ?)`, [prKey, `nudge:${newCloseRequestId()}`, now()]);
+    await data.open().exec(`INSERT INTO "${CLOSE_ATTEMPT_TABLE}" ("pr_key", "request_id", "requested_at") VALUES (?, ?, ?)`, [prKey, `${NUDGE_PREFIX}${newCloseRequestId()}`, now()]);
   });
 }
 
@@ -434,17 +443,19 @@ export async function supersedeCloseAttempts(data: Db, prKey: string): Promise<v
 async function recordNudgedHeadUnqueued(data: Db, prKey: string, head: string, requestId?: string): Promise<void> {
   const own = `toggle-pending:${head}@`;
   // Fenced against NEWER generations (PR #1791 review): when the nudge being recorded belongs to attempt
-  // `requestId` and a later attempt (a newer close, or a completed toggle/ready nudge's supersession) is in
+  // `requestId` and a later COMPLETED nudge (a newer close's completion, or a toggle/ready nudge) is in
   // the durable history, that later nudge's head is the newer one, so this older head is NOT recorded. The
   // caller still settles its intent (the PR is open again, so no reopen evidence is lost).
   if (requestId !== undefined) {
     const newer = await data
       .open()
       .query(
-        `SELECT 1 FROM "${CLOSE_ATTEMPT_TABLE}" n WHERE n."pr_key" = ? AND n."request_id" NOT LIKE 'terminal:%' AND n."seq" > (SELECT a."seq" FROM "${CLOSE_ATTEMPT_TABLE}" a WHERE a."request_id" = ? AND a."pr_key" = ?)`,
-        [prKey, requestId, prKey],
+        `SELECT 1 FROM "${CLOSE_ATTEMPT_TABLE}" n WHERE n."pr_key" = ? AND ${COMPLETED_NUDGE_SQL} AND n."seq" > (SELECT a."seq" FROM "${CLOSE_ATTEMPT_TABLE}" a WHERE a."request_id" = ? AND a."pr_key" = ?)`,
+        [prKey, requestId, requestId, prKey],
       );
     if (newer.length > 0) return;
+    // This attempt's nudge COMPLETED: record it in the history so it supersedes every older attempt.
+    await data.open().exec(`INSERT OR IGNORE INTO "${CLOSE_ATTEMPT_TABLE}" ("pr_key", "request_id", "requested_at") VALUES (?, ?, ?)`, [prKey, `${NUDGE_PREFIX}${requestId}`, now()]);
   }
   await data
     .open()
