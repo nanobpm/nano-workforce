@@ -25,6 +25,7 @@ import { join, resolve } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { request } from "node:http";
 import { PROXIED_HEADER } from "../../app/agentic/mode-endpoint.ts";
+import { appCaseEnv, gatewayEnv } from "./env.ts";
 import { READINESS_QUERY } from "./readiness.ts";
 
 const REPO = resolve(import.meta.dirname, "../..");
@@ -171,18 +172,22 @@ describe("remote /agentic through a released nano gateway (real app)", { skip, t
       join(REPO, "e2e/gateway/upgrade-recorder.ts"),
       "main.ts",
     ];
-    project.env = {
-      PR_REVIEW_PORT: String(uiPort),
-      // Keep the GitHub poller quiet for the test's lifetime.
-      NANO_REVIEW_POLL_MS: "3600000",
-      NWF_E2E_UPGRADE_LOG: upgradeLog(c.name),
-      // Pin the app to state the test owns: its own DB inside the (root-confined) project dir, the
-      // test gateway's engine, and no engine auth — never an operator DB/engine inherited from a shell.
-      NANO_APP_DB_URL: "file:./nwf-gateway-e2e.db",
-      CAMUNDA_REST_ADDRESS: `http://127.0.0.1:${gatewayPort}/v2`,
-      CAMUNDA_AUTH_STRATEGY: "NONE",
-      ...c.env,
-    };
+    // appCaseEnv clears every agentic-mode key before applying the case's own, so a mode override in
+    // the runner's shell can never change which mode a case runs in.
+    project.env = appCaseEnv(
+      {
+        PR_REVIEW_PORT: String(uiPort),
+        // Keep the GitHub poller quiet for the test's lifetime.
+        NANO_REVIEW_POLL_MS: "3600000",
+        NWF_E2E_UPGRADE_LOG: upgradeLog(c.name),
+        // Pin the app to state the test owns: its own DB inside the (root-confined) project dir, the
+        // test gateway's engine, and no engine auth — never an operator DB/engine inherited from a shell.
+        NANO_APP_DB_URL: "file:./nwf-gateway-e2e.db",
+        CAMUNDA_REST_ADDRESS: `http://127.0.0.1:${gatewayPort}/v2`,
+        CAMUNDA_AUTH_STRATEGY: "NONE",
+      },
+      c.env,
+    );
     writeFileSync(join(dir, "nanobpm.project.json"), JSON.stringify(project, null, 2));
   }
 
@@ -254,23 +259,16 @@ describe("remote /agentic through a released nano gateway (real app)", { skip, t
     for (const c of cases) await makeProject(c);
     mkdirSync(join(root, "data"));
     mkdirSync(join(root, "extensions"));
-    const env: NodeJS.ProcessEnv = { ...process.env };
-    // The app must not inherit credentials, an engine address/auth, a database or any other app
-    // config from the runner: drop every config-family key (app/contracts.ts) plus GitHub tokens.
-    for (const k of Object.keys(env)) {
-      if (/^(NANO_|NANOBPMN_|CAMUNDA_|ZEEBE_|PR_REVIEW_)/.test(k) || ["GITHUB_TOKEN", "GH_TOKEN"].includes(k)) {
-        delete env[k];
-      }
-    }
+    // The app must not inherit credentials, an engine address/auth, a database, a mode override or
+    // any other app config from the runner (see gatewayEnv).
     gateway = spawn(GATEWAY_BIN ?? "", [], {
-      env: {
-        ...env,
+      env: gatewayEnv(process.env, {
         PORT: String(gatewayPort),
         NANOBPMN_PROJECTS_DIR: join(root, "projects"),
         NANOBPMN_DATA_DIR: join(root, "data"),
         NANOBPMN_EXTENSIONS_DIR: join(root, "extensions"),
         NANOBPMN_METRICS: "off",
-      },
+      }),
       stdio: ["ignore", "pipe", "pipe"],
     });
     const collect = (b: Buffer) => {
