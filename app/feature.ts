@@ -992,7 +992,7 @@ export async function recoverLostLaunch(
 ): Promise<string | "pending" | null> {
   if (!row || row.process_key != null || row.status !== "running" || !row.launched_at) return null;
   const launches = await engine.searchVariables({ name: "launchedAt", value: JSON.stringify(row.launched_at) });
-  const candidates = [...new Set(launches.filter((v) => v.scopeKey === undefined || v.scopeKey === v.processInstanceKey).map((v) => String(v.processInstanceKey)))];
+  const candidates = [...new Set(launches.filter((v) => v.scopeKey === undefined || String(v.scopeKey) === String(v.processInstanceKey)).map((v) => String(v.processInstanceKey)))];
   for (const key of candidates) {
     const owner = await engine.searchVariables({ processInstanceKey: key, name: "featureKey" });
     if (!owner.some((v) => v.value === JSON.stringify(featureKey))) continue;

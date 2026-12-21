@@ -9,7 +9,7 @@ import { after, test } from "node:test";
 import { assertEquals, assertRejects } from "#test-assert";
 import { AGENT_SLA_TIMEOUT } from "./agentSla.ts";
 import { withTrackingViews } from "../test/trackingViews.ts";
-import { adoptAutoResolveOnLiveFeatureRun, FEATURE_PROCESS_ID, FEATURE_TERMINAL_STATUSES, featureTaskId, foldCompletedFeatureRun, promoteLiveFeatureAutoResolveSource, startFeature } from "./feature.ts";
+import { adoptAutoResolveOnLiveFeatureRun, FEATURE_PROCESS_ID, FEATURE_TERMINAL_STATUSES, featureTaskId, foldCompletedFeatureRun, promoteLiveFeatureAutoResolveSource, recoverLostLaunch, startFeature } from "./feature.ts";
 
 // `startFeature` now fetches the issue title (issue #248) via the GitHub transport. Force the token
 // transport with no token so the fetch is a hermetic no-op (returns null) — no `gh` subprocess, no
@@ -1182,5 +1182,26 @@ test("startFeature: an `opened` run WITHOUT the engine-completion marker is alre
       assertEquals(r.outcome, "started");
       assertEquals(created, 1);
     }
+  }
+});
+
+test("recoverLostLaunch: adopts the ACTIVE launch when the engine reports a numeric scopeKey (#1413 review)", async () => {
+  const launchedAt = "2020-01-01T00:00:00.000Z";
+  const row = { feature_key: "o/r#1", status: "running", process_key: null as string | null, launched_at: launchedAt };
+  const stores = { feature_runs: { rows: [row] as any[], key: "feature_key" } };
+  const data: any = {
+    ...memData(stores),
+    source: () => ({ db: { run: (_sql: string, p: any[]) => { if (row.process_key == null && row.launched_at === p[2]) row.process_key = p[0]; } } }),
+  };
+  for (const [scopeKey, pik] of [[42, "42"], ["42", 42]] as const) {
+    row.process_key = null;
+    const engine = {
+      searchVariables: async (q: any) =>
+        q.name === "launchedAt"
+          ? [{ name: "launchedAt", value: JSON.stringify(launchedAt), scopeKey, processInstanceKey: pik }]
+          : [{ name: "featureKey", value: JSON.stringify("o/r#1"), scopeKey, processInstanceKey: pik }],
+      searchProcessInstances: async () => [{ processInstanceKey: pik, state: "ACTIVE" }],
+    } as any;
+    assertEquals(await recoverLostLaunch(data, engine, "o/r#1", { ...row }), "42", `scopeKey ${typeof scopeKey} vs key ${typeof pik}`);
   }
 });
