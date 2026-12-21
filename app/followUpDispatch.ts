@@ -4,8 +4,9 @@
 // so both callers can depend on it without an import cycle.
 
 export interface FollowUpDispatchDeps {
-  /** Start the follow-up run (admission + `startFeature`). Injectable for tests. */
-  start(issueRef: string, baseBranch: string, autoMerge: boolean, converge?: boolean): Promise<void>;
+  /** Start the follow-up run (admission + `startFeature`). Injectable for tests. `epicKey` is the epic
+   *  the parent run belongs to (issue #1409): the started run joins it and respects its dependency gates. */
+  start(issueRef: string, baseBranch: string, autoMerge: boolean, converge?: boolean, epicKey?: string | null): Promise<void>;
   /** Replay guard: has a follow-up run for `issueRef` been launched at/after `sinceIso` (a start whose
    *  `dispatched_at` stamp was lost)? When true the row is stamped dispatched instead of restarted. */
   launchedSince?(issueRef: string, sinceIso: string): Promise<boolean>;
@@ -59,6 +60,8 @@ export interface DispatchCandidate {
   baseBranch: string;
   autoMerge: boolean;
   converge: boolean;
+  /** The parent run's epic (issue #1409); null/absent when the parent is no epic member. */
+  epicKey?: string | null;
   attempts: number;
   lastAttemptAt: string | null;
   claimedAt: string | null;
@@ -113,7 +116,7 @@ export async function runFollowUpDispatches<T extends DispatchCandidate>(
         continue;
       }
       ops.claim(c);
-      await deps.start(c.issueRef, c.baseBranch, c.autoMerge, c.converge);
+      await deps.start(c.issueRef, c.baseBranch, c.autoMerge, c.converge, c.epicKey ?? null);
       ops.done(c);
       dispatched++;
     } catch (err) {

@@ -1,3 +1,26 @@
+## [0.324.1](https://github.com/nanobpm/nano-workforce/compare/v0.324.0...v0.324.1) (2026-12-21)
+
+### Bug Fixes
+
+* **friction:** derive the sweep tick from durable state so restarts don't bypass the interval ([#1836](https://github.com/nanobpm/nano-workforce/issues/1836)) ([e1b3ae4](https://github.com/nanobpm/nano-workforce/commit/e1b3ae4ba1c1edf833da26e2cca4fec852279696)), closes [#1835](https://github.com/nanobpm/nano-workforce/issues/1835)
+
+## [0.324.0](https://github.com/nanobpm/nano-workforce/compare/v0.323.0...v0.324.0) (2026-12-21)
+
+### Features
+
+* **capacity:** ingest and display host memory pressure, worker RSS and swap history ([#1827](https://github.com/nanobpm/nano-workforce/issues/1827)) ([229584b](https://github.com/nanobpm/nano-workforce/commit/229584bb417e3c14bbc6304d26f006dee403376a)), closes [#1824](https://github.com/nanobpm/nano-workforce/issues/1824)
+* **followups:** dispatched follow-ups join the parent run's epic ([#1828](https://github.com/nanobpm/nano-workforce/issues/1828)) ([a6886f7](https://github.com/nanobpm/nano-workforce/commit/a6886f74ade5fcd5c682469357b36fa3f9b046d5)), closes [#1409](https://github.com/nanobpm/nano-workforce/issues/1409)
+
+## [0.323.0](https://github.com/nanobpm/nano-workforce/compare/v0.322.0...v0.323.0) (2026-12-21)
+
+### Features
+
+* **compute:** report sampled GiB-seconds and coverage by repository, command and test suite ([#1829](https://github.com/nanobpm/nano-workforce/issues/1829)) ([d92c81f](https://github.com/nanobpm/nano-workforce/commit/d92c81fca7975ae26b02ef508264030743901d2d)), closes [#601](https://github.com/nanobpm/nano-workforce/issues/601) [#1825](https://github.com/nanobpm/nano-workforce/issues/1825)
+
+### Bug Fixes
+
+* **sla:** measure every remaining agent SLA from job activation ([#1830](https://github.com/nanobpm/nano-workforce/issues/1830)) ([e79ea6d](https://github.com/nanobpm/nano-workforce/commit/e79ea6d07f7987d8c7fb6c45730dfa9339b214b1)), closes [#1159](https://github.com/nanobpm/nano-workforce/issues/1159) [#1161](https://github.com/nanobpm/nano-workforce/issues/1161)
+
 ## [0.322.0](https://github.com/nanobpm/nano-workforce/compare/v0.321.5...v0.322.0) (2026-12-21)
 
 ### Features

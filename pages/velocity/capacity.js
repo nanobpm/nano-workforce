@@ -70,10 +70,11 @@ function select(name, value, options, allLabel) {
  * @param {string} title
  * @param {string[]} times row headers (the hour timestamps)
  * @param {Array<{ name: string, values: Array<number | null> }>} lines
+ * @param {string} [timeHeader] the time column's header
  */
-export function renderChartTable(title, times, lines) {
+export function renderChartTable(title, times, lines, timeHeader = "Hour") {
   const head = lines.map((l) => `<th scope="col">${esc(l.name)}</th>`).join("");
-  return `<table><caption>${esc(title)}</caption><thead><tr><th scope="col">Hour</th>${head}</tr></thead><tbody>${chartTableRows(times, lines).join("")}</tbody></table>`;
+  return `<table><caption>${esc(title)}</caption><thead><tr><th scope="col">${esc(timeHeader)}</th>${head}</tr></thead><tbody>${chartTableRows(times, lines).join("")}</tbody></table>`;
 }
 
 /** One `<tr>` per hour, keyed by its timestamp, so a poll can patch only the rows that changed. Pure. */

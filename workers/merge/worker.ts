@@ -31,6 +31,8 @@ import { taskCompletions } from "../../app/agentCompletion.ts";
 import { githubAssessmentCarryReader, postAssessmentCarried, postAssessmentCarriedStrict } from "../../app/assessmentCarry.ts";
 import {
   advanceDeadEnd,
+  answerNamesHead,
+  bindLandingEvidence,
   checkBaseTarget,
   classifyBaseGuard,
   DEAD_END_INTENT,
@@ -40,9 +42,14 @@ import {
   encodeDeadEndIntent,
   encodeDeadEndReplay,
   encodeDeadEndResolved,
+  escalatedHoldForJob,
+  escalationAckForJob,
   landedElsewhereQuestion,
+  lastAckedResolution,
+  legacyResolvedUnbound,
   pendingDeadEnd,
   resolvedRearmForJob,
+  unprovenLandingQuestion,
 } from "../../app/baseGuard.ts";
 import { loadStewardGrants } from "../../app/closerLookSteward.ts";
 import { type HeadReader, makeDefaultReadHead } from "../../app/currentHead.ts";
@@ -58,12 +65,14 @@ import {
   fetchIsDraftOrThrow,
   fetchLatestCopilotReview,
   fetchPrBase,
+  fetchPrCommitShas,
   fetchPrHead,
   fetchPrState,
   fetchReviewThreads,
   mergePr,
   type PrState,
   parseReviewOpenFindings,
+  prBaseRewritten,
   type ReviewThread,
   reconcileReviewOpenFindings,
   reopenPullRequestWithRetry,
@@ -292,6 +301,10 @@ export function makeHandler(deps: {
   deadEnd?: DeadEndDeps;
   /** Dead-end-base guard reader (issue #899); tests inject a confirmed/open base. */
   checkBase?: typeof checkBaseTarget;
+  /** A merged base PR's own commit SHAs (issue #1777); tests inject them. */
+  landingCommits?: (repo: string, prNumber: number) => Promise<readonly string[] | null>;
+  /** Whether the child PR's base was force-pushed while it was open (issue #1777); `null` = unreadable. */
+  childBaseRewritten?: (repo: string, prNumber: number) => Promise<boolean | null>;
   enqueueConfirm?: {
     timeoutMs?: number;
     pollMs?: number;
@@ -838,7 +851,70 @@ export function makeHandler(deps: {
   // Fail closed: an unreadable audit could hide a pending replay, so never land past it.
   if (auditRows === null) return { mergeStatus: "retry" };
   const jobKey = job.jobKey == null ? "" : String(job.jobKey);
+  // The operator's reply to an unbound-intent escalation, after repairing the head (H1 -> H2), is an
+  // acknowledgment of the repaired head: re-bind the resolution to it once, so later head changes
+  // still reopen the recovery while the reply itself is not re-escalated.
+  // The ONE "an operator answered this escalation" test: the exact winning completion of this
+  // instance's `wait-merge-answer` (its ledger id rides the token as `completedCompletionId`), made by a
+  // human (or the steward) at/after the escalation. A new job key alone proves nothing (review r4998027594).
+  const answerCompletionId = Number(job.variables.completedCompletionId);
+  const answerRow =
+    Number.isInteger(answerCompletionId) && answerCompletionId > 0
+      ? await taskCompletions(app.data).get(answerCompletionId).catch(() => null)
+      : null;
+  // The answered user task must be THIS recovery's escalation (review r4998222397): the merge loop parks
+  // `wait-merge-answer` on the token's `question`, so a reply to a different escalation raised in between
+  // (e.g. a closer-look question from a redelivery after a failed completion) never releases the hold.
+  // `merge-esc-attempt` (merge-loop.bpmn) prefixes the worker's question before parking, so the reply
+  // carries the prefixed text: strip that one known prefix before comparing (review r4998461622).
+  const rawAnswered = typeof job.variables.question === "string" ? job.variables.question : "";
+  const answeredQuestion = rawAnswered.startsWith(MERGE_ESCALATION_PREFIX) ? rawAnswered.slice(MERGE_ESCALATION_PREFIX.length) : rawAnswered;
+  // Bind the verified completion to the EXACT user task the token resumed from: the engine stamps
+  // `completedUserTaskKey` on the resumed token, and the ledger row records the task it completed. A
+  // completion of any other task (a different escalation's, or an earlier park's) never matches, so the
+  // `question` compared above is provably the one parked on the answered task.
+  const answeredTaskKey = typeof job.variables.completedUserTaskKey === "string" ? job.variables.completedUserTaskKey.trim() : "";
+  const answeredSince = (escalatedAt: string, oldBase: string): boolean =>
+    answeredTaskKey !== "" &&
+    String(answerRow?.user_task_key ?? "") === answeredTaskKey &&
+    answeredQuestion === unboundIntentQuestion(oldBase, prNumber) &&
+    // The reply must name the head the operator verified (review r4998809875): a push between the reply
+    // and this job leaves a head the operator never saw, which must not be acknowledged.
+    answerNamesHead(
+      verifiedAssessmentAnswer(answerRow, {
+        elementId: PR_WAIT_MERGE_ANSWER_ELEMENT,
+        processInstanceKey: job.processInstanceKey != null ? String(job.processInstanceKey) : "",
+        parkedAt: escalatedAt,
+      }),
+      verifiedHead ?? null,
+    );
+  const ackBase = escalationAckForJob(auditRows, jobKey, verifiedHead ?? null, answeredSince);
+  if (ackBase !== null) {
+    const ackRow = {
+      pr_key: prKey,
+      outcome: DEAD_END_RESOLVED,
+      method: "base-guard",
+      detail: encodeDeadEndResolved(ackBase, guard?.defaultBranch ?? "", verifiedHead ?? null, { rearm: false, jobKey, acked: true, ackCompletionId: answerCompletionId }),
+      at: now,
+    };
+    // Keep the row's real id: readers order by numeric id, so an id-less in-memory row would sort by
+    // array index and could fall before existing (higher-id) rows, reopening the acked recovery.
+    const inserted = await audit.insert(ackRow);
+    const maxId = auditRows.reduce<number>((m, r) => (typeof r.id === "number" && r.id > m ? r.id : m), 0);
+    const id = typeof inserted === "number" ? inserted : typeof inserted === "bigint" ? Number(inserted) : maxId + 1;
+    auditRows.push({ ...ackRow, id });
+  }
   let pending = pendingDeadEnd(auditRows, jobKey, verifiedHead ?? null);
+  // Completions are reversible (review r4998809958): an ack cached by an earlier attempt is only as good
+  // as the completion behind it. Re-read it; a reverted, missing or unreadable one revokes the ack and
+  // the recovery is escalated again like an unbound intent (fail closed).
+  const priorAck = pending || ackBase !== null ? null : lastAckedResolution(auditRows);
+  if (priorAck !== null) {
+    const ackRow = priorAck.completionId === null ? null : await taskCompletions(app.data).get(priorAck.completionId).catch(() => null);
+    if (!ackRow || Number(ackRow.reverted) !== 0 || Number(ackRow.auto_applied ?? 0) !== 0) {
+      pending = { oldBase: priorAck.oldBase, cutoff: null, dispatches: 0, dispatchedByCurrentJob: false, bound: false };
+    }
+  }
   if (guard && classifyBaseGuard(guard) === "decision-required") {
     if (guard.landed === "landed-elsewhere") {
       return await blockedDeadEnd(
@@ -846,7 +922,8 @@ export function makeHandler(deps: {
         landedElsewhereQuestion(repo, prNumber, guard.base, guard.defaultBranch),
       );
     }
-    if (pending?.oldBase !== guard.base) {
+    // An unbound (legacy) intent on the same base is re-derived and re-bound here, never trusted.
+    if (pending?.oldBase !== guard.base || !pending.bound) {
       // Pin the IMMUTABLE replay cutoff now, while the head still sits on the old base: the merge base
       // of the old base and the head (the child's fork point). The old base's live tip is NOT a safe
       // boundary — it can advance after the child branched or after it landed. Fail closed (retry,
@@ -856,8 +933,28 @@ export function makeHandler(deps: {
         : null;
       const cutoff = cmp?.mergeBase && /^[0-9a-f]{40}$/.test(cmp.mergeBase) ? cmp.mergeBase : null;
       if (cutoff === null) return { mergeStatus: "retry" };
+      // Issue #1777: bind the landing evidence to the base REVISION the child forked from — a merged
+      // PR from the base whose own commits contain the cutoff. Branch-name evidence alone misreads a
+      // reused branch name or a parent rewritten before its squash-merge; fail closed on either.
+      const bound = await bindLandingEvidence(
+        { prs: guard.prs ?? [], cutoff, defaultBranch: guard.defaultBranch },
+        (n) => (deps.landingCommits ?? ((r: string, x: number) => fetchPrCommitShas(r, x, token)))(repo, n),
+        () => (deps.childBaseRewritten ?? ((r: string, x: number) => prBaseRewritten(r, x, token)))(repo, prNumber),
+      );
+      if (bound === "landed-elsewhere") {
+        return await blockedDeadEnd(
+          `base '${guard.base}' revision ${cutoff} merged into a branch other than '${guard.defaultBranch}'; not retargeted`,
+          landedElsewhereQuestion(repo, prNumber, guard.base, guard.defaultBranch),
+        );
+      }
+      if (bound === "unproven") {
+        return await blockedDeadEnd(
+          `base '${guard.base}' landing not provable for revision ${cutoff}; not retargeted`,
+          unprovenLandingQuestion(repo, prNumber, guard.base, guard.defaultBranch, cutoff),
+        );
+      }
       await audit.insert({ pr_key: prKey, outcome: DEAD_END_INTENT, method: "base-guard", detail: encodeDeadEndIntent(guard.base, cutoff), at: now });
-      pending = { oldBase: guard.base, cutoff, dispatches: 0, dispatchedByCurrentJob: false };
+      pending = { oldBase: guard.base, cutoff, dispatches: 0, dispatchedByCurrentJob: false, bound: true };
     }
   }
   // A redelivery of the job that resolved-and-re-armed (its completion failed after the resolution
@@ -865,6 +962,29 @@ export function makeHandler(deps: {
   const replayedRearm = pending ? null : resolvedRearmForJob(auditRows, jobKey, verifiedHead ?? null);
   if (replayedRearm !== null) {
     return { mergeStatus: "dead-end-base", deadEndRebase: false, deadEndBase: replayedRearm, deadEndRebaseBrief: null };
+  }
+  const unboundHold = pending ? null : escalatedHoldForJob(auditRows, answeredSince);
+  // A legacy resolution of an unbound intent (older code closed it, possibly skipping a needed replay)
+  // is held like an open unbound intent: escalate once, recording an `escalated` resolution.
+  const legacyResolved = pending || unboundHold !== null ? null : legacyResolvedUnbound(auditRows);
+  if (legacyResolved !== null) pending = { oldBase: legacyResolved, cutoff: null, dispatches: 0, dispatchedByCurrentJob: false, bound: false };
+  if (pending && !pending.bound) {
+    // Issue #1777: an intent recorded before landing evidence was bound to the revision (e.g. the PR
+    // was already retargeted by older code) cannot be revalidated: never resume it, escalate. The
+    // intent is closed for THIS head so the operator's reply (after checking the head) can proceed.
+    // The resolution is bound to THIS job (`escalated`): a redelivery after a failed completion replays
+    // the escalation below instead of landing; only a later job (after the operator's reply) proceeds.
+    await audit.insert({
+      pr_key: prKey,
+      outcome: DEAD_END_RESOLVED,
+      method: "base-guard",
+      detail: encodeDeadEndResolved(pending.oldBase, guard?.defaultBranch ?? "", verifiedHead ?? null, { rearm: false, jobKey, escalated: true }),
+      at: now,
+    });
+    return await blockedDeadEnd(unboundIntentDetail(pending.oldBase), unboundIntentQuestion(pending.oldBase, prNumber));
+  }
+  if (unboundHold !== null) {
+    return await blockedDeadEnd(unboundIntentDetail(unboundHold), unboundIntentQuestion(unboundHold, prNumber));
   }
   if (pending) {
     const open = pending;
@@ -1648,6 +1768,22 @@ export function landTimeFailingChecks(
     attemptFailingChecks: st.failingChecks,
     attemptFailingChecksList: st.failingCheckNames.join("\n"),
   };
+}
+
+/** The prefix merge-loop.bpmn's `merge-esc-attempt` puts on a worker-provided blocked question
+ * (pinned to the BPMN by a test in worker.test.ts). */
+export const MERGE_ESCALATION_PREFIX = "This PR cannot be merged and needs a human decision. ";
+
+function unboundIntentDetail(oldBase: string): string {
+  return `dead-end intent for base '${oldBase}' predates landing-evidence binding; not resumed`;
+}
+
+function unboundIntentQuestion(oldBase: string, prNumber: number): string {
+  return (
+    `Dead-end base: a recovery for this PR from '${oldBase}' was recorded by an older merge loop without proof of its replay boundary, ` +
+    `so it will not be resumed automatically. Make sure PR #${prNumber} contains only its own commits on top of its current base, then reply with a line that is exactly ` +
+    `'checked <sha>' naming the head SHA you checked: any other reply, or one that does not name the PR's current head, is not taken as an acknowledgment.`
+  );
 }
 
 /** Issue #1241: the escalation clause naming Mergify's actual queue state (never assumed). */

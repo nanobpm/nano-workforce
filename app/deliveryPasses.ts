@@ -12,7 +12,7 @@ import { activeElementIdsOf, DELIVERY_GRAPH_TERMINAL_STATUSES, type DeliveryGrap
 import { type EngineRest, engineHeaderSource } from "./engineAuth.ts";
 import { deriveEpicPhaseLive, deriveTerminalEpicPhase } from "./epicPhase.ts";
 import { gatherHierarchyElementInstances } from "./escalationPasses.ts";
-import { deriveFeatureCompletion, deriveFeatureDelivery, FEATURE_RUN_STATUSES, type FeatureRunStatus, featureRuns, featureRunsTracking, foldCompletedFeatureRun, stampFeatureEngineCompleted, withFeatureLaunchLock } from "./feature.ts";
+import { deriveFeatureCompletion, deriveFeatureDelivery, FEATURE_RUN_STATUSES, FEATURE_TERMINAL_STATUSES, type FeatureRunStatus, featureRuns, featureRunsTracking, foldCompletedFeatureRun, stampFeatureEngineCompleted, withFeatureLaunchLock } from "./feature.ts";
 import { MISSING_PR_STATUS } from "./gatePasses.ts";
 import { activeStatusesFor } from "./instanceTracking.ts";
 import { missingPrNotFound, missingPrUnverified } from "./missingPr.ts";
@@ -50,7 +50,31 @@ export async function derivePlanDelivery(
     }
     prStatuses.push(status ?? MISSING_PR_STATUS);
   }
+  // Issue #1409 review: follow-up runs that JOINED this epic are part of its delivery too — otherwise
+  // an epic reads `landed` (and promotes) while a joined follow-up is still running. A joined run with a
+  // PR contributes that PR's status; a still-live run without a PR yet counts as in-flight; a terminal
+  // run that never opened a PR delivered nothing and is not counted.
+  for (const m of await epicMemberRunsOf(data, plan.plan_key)) {
+    if (m.pr_key) {
+      let status = statusByPrKey?.get(m.pr_key);
+      if (status === undefined && !statusByPrKey) status = (await prsTracking(data).get(m.pr_key))?.derived_status;
+      prStatuses.push(status ?? MISSING_PR_STATUS);
+    } else if (!FEATURE_TERMINAL_STATUSES.some((t) => t === m.derived_status)) {
+      prStatuses.push(MISSING_PR_STATUS);
+    }
+  }
   return deriveDelivery(plan.status, prStatuses).delivery;
+}
+
+/** The feature runs that joined an epic (issue #1409), with their PR and terminal-folded status. */
+async function epicMemberRunsOf(data: DataLayer, epicKey: string): Promise<{ pr_key: string | null; derived_status: string }[]> {
+  const members = await data.table<{ feature_key: string; epic_key: string }>("epic_member_runs", "feature_key").find({ epic_key: epicKey });
+  const out: { pr_key: string | null; derived_status: string }[] = [];
+  for (const m of members) {
+    const run = await featureRunsTracking(data).get(m.feature_key);
+    if (run) out.push({ pr_key: run.pr_key ?? null, derived_status: run.derived_status });
+  }
+  return out;
 }
 
 /** The ONE PR-snapshot-guarded feature-delivery write (issue #1222 review), shared by edge (1)'s

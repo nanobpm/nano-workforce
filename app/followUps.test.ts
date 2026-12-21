@@ -21,6 +21,8 @@ import {
   type FollowUpPassDeps,
   followUpParent,
   followUpProvenanceMarker,
+  FOLLOWUP_REVIEW_RECONCILE_GRACE_MS,
+  followUpReviewClaimToken,
   followUpReviewSubjects,
   followUpsForPr,
   normalizeFollowUpReviewCompletion,
@@ -36,6 +38,9 @@ import {
   setFollowUpPolicy,
 } from "./followUps.ts";
 import { recordPriorRunPr } from "./followUpPolicy.ts";
+import { derivePlanDelivery } from "./deliveryPasses.ts";
+import { snapshotPriorEpicMembership } from "./feature.ts";
+import { plans } from "./plan.ts";
 import { FOLLOW_UP_TRACKER_KEYWORDS } from "./operatorFeedback.ts";
 import { USER_TASK_KIND_LABELS } from "./userTasks.ts";
 import { parseMergeProtocol } from "./mergeProtocol.ts";
@@ -137,19 +142,31 @@ function fakeGithub(opts: {
   };
 }
 
-function deps(fake: Fake, over: Partial<FollowUpPassDeps> = {}): { deps: FollowUpPassDeps; started: string[]; instances: Record<string, unknown>[] } {
+function deps(fake: Fake, over: Partial<FollowUpPassDeps> = {}): { deps: FollowUpPassDeps; started: string[]; instances: Record<string, unknown>[]; completed: Set<string> } {
   const started: string[] = [];
+  const completed = new Set<string>();
   const instances: Record<string, unknown>[] = [];
   let k = 100;
   return {
     started,
     instances,
+    completed,
     deps: {
       github: fake.github,
       engine: {
         async createInstance(req: { processDefinitionId?: string; variables?: Record<string, unknown> }) {
           instances.push({ processDefinitionId: req.processDefinitionId, ...req.variables });
           return { processInstanceKey: String(k++) };
+        },
+        async searchProcessInstances(f: { processInstanceKeys?: string[] }) {
+          return (f.processInstanceKeys ?? []).map((key) => ({ processInstanceKey: key, state: completed.has(key) ? "COMPLETED" : "ACTIVE" }));
+        },
+        async searchVariables(f: { name?: string; value?: string; processInstanceKey?: string }) {
+          return instances.flatMap((v, i) =>
+            f.name && f.name in v && (f.value === undefined || JSON.stringify(v[f.name]) === f.value) && (f.processInstanceKey === undefined || f.processInstanceKey === String(100 + i))
+              ? [{ name: f.name, value: JSON.stringify(v[f.name]), processInstanceKey: String(100 + i), scopeKey: String(100 + i), variableKey: "v", isTruncated: false }]
+              : [],
+          );
         },
       } as unknown as FollowUpPassDeps["engine"],
       repoPolicy: async () => null,
@@ -1392,5 +1409,342 @@ test("#1389 a missing reference whose state read THROWS is isolated: its two val
     assertEquals(refs.includes("o/r#99999"), false);
     assertEquals(data.source().db.all("SELECT 1 FROM followup_harvests WHERE pr_key = 'o/r#7'").length, 1);
     assertEquals(logs.some((m) => m.includes("o/r#99999")), true);
+  });
+});
+
+// ── Issue #1409: a dispatched follow-up joins its parent run's epic ───────────────────────────────
+
+function seedApprovedFollowUp(data: DataLayer, epicKey: string | null): void {
+  const at = NOW.toISOString();
+  data
+    .source()
+    .db.run(
+      "INSERT INTO followups (pr_key, issue_ref, issue_url, source, parent_ref, epic_key, depth, policy, status, reason, base_branch, converge, auto_merge, created_at, updated_at) VALUES ('o/r#8','o/r#12','u','linked',?,?,1,'task','approved',?,'epic/x',1,0,?,?)",
+      [epicKey ?? "o/r#1", epicKey, FOLLOWUP_OPERATOR_APPROVED_REASON, at, at],
+    );
+}
+
+function seedEpic(data: DataLayer, planKey: string, dependsOn: string | null): void {
+  const db = data.source().db;
+  for (const k of dependsOn ? [planKey, dependsOn] : [planKey]) {
+    const n = Number(k.split("#")[1]);
+    db.run("INSERT INTO plans (plan_key, repo, issue_number, issue_url, status, auto_merge, created_at, updated_at) VALUES (?, 'o/r', ?, 'u', 'dispatched', 1, 't', 't')", [k, n]);
+  }
+  if (dependsOn) {
+    db.run("INSERT INTO plan_deps (plan_key, depends_on_plan_key, package, capability_ref, created_at) VALUES (?, ?, '@o/pkg', ?, 't')", [planKey, dependsOn, dependsOn]);
+  }
+}
+
+for (const epicKey of ["o/r#50", null]) {
+  test(`#1409 dispatch hands the parent's epic to the starter (parent ${epicKey ? "with" : "without"} an epic)`, async () => {
+    await withData(async (data) => {
+      seedApprovedFollowUp(data, epicKey);
+      const seen: Array<string | null | undefined> = [];
+      const { deps: d } = deps(fakeGithub({}), {
+        dispatch: {
+          async start(_ref: string, _base: string, _autoMerge: boolean, _converge?: boolean, epic?: string | null) {
+            seen.push(epic);
+          },
+        },
+      });
+      await pollFollowUps(data, d);
+      assertEquals(seen, [epicKey]);
+    });
+  });
+}
+
+function capturingEngine(): { engine: never; variables: Record<string, unknown>[] } {
+  const variables: Record<string, unknown>[] = [];
+  let k = 700;
+  const engine = {
+    async createInstance(req: { variables?: Record<string, unknown> }) {
+      variables.push(req.variables ?? {});
+      return { processInstanceKey: String(k++) };
+    },
+  };
+  return { engine: engine as never, variables };
+}
+
+test("#1409 a follow-up started into an epic joins it and waits behind the epic's dependency gate", async () => {
+  await withData(async (data) => {
+    seedEpic(data, "o/r#50", "o/r#40");
+    const { engine, variables } = capturingEngine();
+    const starter = defaultFollowUpStarter(data, engine, async (_repo, base) => base, undefined, async () => ({ probes: [], probeTimeout: null, probePollEvery: null }));
+    await starter.start("o/r#12", "epic/x", false, true, "o/r#50");
+    // The epic's pages list the member run (with its live status) off the read model.
+    const listed = data.source().db.all<{ feature_key: string; status: string }>("SELECT feature_key, status FROM epic_member_run_read_model WHERE epic_key = 'o/r#50'");
+    assertEquals(listed.map((r) => r.feature_key), ["o/r#12"]);
+    const probes = JSON.stringify(variables[0]?.readinessProbes ?? null);
+    assertStringIncludes(probes, "github-releases:o/r");
+    assertStringIncludes(probes, "@o/pkg");
+    assert(typeof variables[0]?.probeTimeout === "string" && variables[0].probeTimeout !== "");
+  });
+});
+
+test("#1409 a follow-up whose parent is no epic member joins no epic and carries no epic gate", async () => {
+  await withData(async (data) => {
+    seedEpic(data, "o/r#50", "o/r#40");
+    const { engine, variables } = capturingEngine();
+    const starter = defaultFollowUpStarter(data, engine, async (_repo, base) => base, undefined, async () => ({ probes: [], probeTimeout: null, probePollEvery: null }));
+    await starter.start("o/r#12", "main", false, true, null);
+    assertEquals(data.source().db.all("SELECT 1 FROM epic_member_runs").length, 0);
+    assert(!JSON.stringify(variables[0]?.readinessProbes ?? null).includes("github-releases"));
+  });
+});
+
+test("#1409 review: followUpParent resolves epic membership from the producing incarnation, not historical follow-ups", async () => {
+  await withData(async (data) => {
+    const db = data.source().db;
+    await seedMergedPr(data, 7, "2026-12-16T09:00:00Z", 0);
+    await seedFeature(data, 1, 7);
+    // No harvested follow-up row exists, yet the live run is an epic member ⇒ its epic is inherited.
+    db.run("INSERT INTO epic_member_runs (feature_key, epic_key, joined_at) VALUES ('o/r#1','o/r#50','t')");
+    assertEquals(followUpParent(data, "o/r#7", null, "main").epicKey, "o/r#50");
+    // A stale historical follow-up row naming another epic never overrides (or resurrects) membership.
+    const at = NOW.toISOString();
+    db.run(
+      "INSERT INTO followups (pr_key, issue_ref, issue_url, source, parent_ref, epic_key, depth, policy, status, base_branch, converge, auto_merge, created_at, updated_at) VALUES ('o/r#3','o/r#1','u','linked','o/r#3','o/r#60',1,'task','dispatched','main',1,0,?,?)",
+      [at, at],
+    );
+    db.run("DELETE FROM epic_member_runs");
+    assertEquals(followUpParent(data, "o/r#7", null, "main").epicKey, null);
+    // A re-seeded prior incarnation keeps the epic it was produced in, via its snapshot.
+    db.run("INSERT INTO followup_prior_runs (pr_key, feature_key, base_branch, converge, auto_merge, recorded_at) VALUES ('o/r#5','o/r#1','epic/x',1,0,'t')");
+    db.run("INSERT INTO epic_member_prior_runs (pr_key, feature_key, epic_key, recorded_at) VALUES ('o/r#5','o/r#1','o/r#50','t')");
+    assertEquals(followUpParent(data, "o/r#5", null, "main").epicKey, "o/r#50");
+    // A cleanly-harvested prior PR (no followup_prior_runs row) still resolves through its snapshot.
+    db.run("INSERT INTO epic_member_prior_runs (pr_key, feature_key, epic_key, recorded_at) VALUES ('o/r#4','o/r#1','o/r#70','t')");
+    assertEquals(followUpParent(data, "o/r#4", null, "main").epicKey, "o/r#70");
+  });
+});
+
+test("#1409 review: a joined follow-up keeps its epic's delivery (and promotion) from reading landed", async () => {
+  await withData(async (data) => {
+    const db = data.source().db;
+    db.run("INSERT INTO plans (plan_key, repo, issue_number, issue_url, status, auto_merge, created_at, updated_at) VALUES ('o/r#50','o/r',50,'u','done',1,'t','t')");
+    db.run("INSERT INTO plan_tasks (plan_key, task_index, task_id, title, status, pr_key, created_at, updated_at) VALUES ('o/r#50',0,'t1','t','opened','o/r#7','t','t')");
+    await seedMergedPr(data, 7, "2026-12-16T09:00:00Z", 0);
+    const plan = await plans(data).get("o/r#50");
+    assert(plan);
+    assertEquals(await derivePlanDelivery(data, plan), "landed");
+    // A joined follow-up still running WITHOUT a PR holds the epic in `converging`.
+    db.run("INSERT INTO feature_runs (feature_key, repo, issue_number, issue_url, title, base_branch, status, converge, auto_merge, created_at, updated_at) VALUES ('o/r#12','o/r',12,'u','t','main','running',1,0,'t','t')");
+    db.run("INSERT INTO epic_member_runs (feature_key, epic_key, joined_at) VALUES ('o/r#12','o/r#50','t')");
+    assertEquals(await derivePlanDelivery(data, plan), "converging");
+    // Its PR, once open and unmerged, keeps it converging; once merged the epic lands again.
+    db.run("UPDATE feature_runs SET status = 'converging', pr_key = 'o/r#9' WHERE feature_key = 'o/r#12'");
+    assertEquals(await derivePlanDelivery(data, plan), "converging");
+    await seedMergedPr(data, 9, "2026-12-16T10:00:00Z", 0);
+    assertEquals(await derivePlanDelivery(data, plan), "landed");
+    // A terminal joined run that never opened a PR delivered nothing and does not block landing.
+    db.run("UPDATE feature_runs SET status = 'skipped', pr_key = NULL WHERE feature_key = 'o/r#12'");
+    assertEquals(await derivePlanDelivery(data, plan), "landed");
+  });
+});
+
+test("#1409 review: the prior incarnation's epic membership is snapshotted while its PR key is still readable", async () => {
+  await withData(async (data) => {
+    const db = data.source().db;
+    db.run("INSERT INTO epic_member_runs (feature_key, epic_key, joined_at) VALUES ('o/r#1','o/r#50','t')");
+    await snapshotPriorEpicMembership(data, "o/r#1", "o/r#5", "t");
+    await snapshotPriorEpicMembership(data, "o/r#1", "o/r#5", "t2"); // idempotent
+    assertEquals(db.all<Record<string, unknown>>("SELECT pr_key, epic_key, recorded_at FROM epic_member_prior_runs").map((r) => ({ ...r })), [{ pr_key: "o/r#5", epic_key: "o/r#50", recorded_at: "t" }]);
+    await snapshotPriorEpicMembership(data, "o/r#1", null, "t");
+    await snapshotPriorEpicMembership(data, "o/r#2", "o/r#6", "t"); // no membership ⇒ no snapshot
+    assertEquals(db.all("SELECT 1 FROM epic_member_prior_runs").length, 1);
+  });
+});
+
+test("#1409 review: the epic member grid reports an operator-cancelled follow-up as cancelled", async () => {
+  await withData(async (data) => {
+    const db = data.source().db;
+    db.run("INSERT INTO feature_runs (feature_key, repo, issue_number, issue_url, title, base_branch, status, converge, auto_merge, created_at, updated_at) VALUES ('o/r#12','o/r',12,'u','t','main','abandoned',1,0,'t','t')");
+    db.run("UPDATE feature_runs SET process_key = 'pk-1' WHERE feature_key = 'o/r#12'");
+    db.run("INSERT INTO run_cancellations (process_key, run_table, cancelled_by, cancel_reason, cancelled_at, committed) VALUES ('pk-1','feature_runs','op','r','t',1)");
+    db.run("INSERT INTO epic_member_runs (feature_key, epic_key, joined_at) VALUES ('o/r#12','o/r#50','t')");
+    assertEquals(db.all<{ status: string }>("SELECT status FROM epic_member_run_read_model")[0]?.status, "cancelled");
+  });
+});
+
+// ── Issue #1299: reconcile unfinished review-task claims after a crash / lost start response ─────────
+
+function harvestRow(data: DataLayer): { review_claimed_at: string | null; review_process_key: string | null; review_claim_tokened: number | null } | undefined {
+  return data.source().db.all<{ review_claimed_at: string | null; review_process_key: string | null; review_claim_tokened: number | null }>(
+    "SELECT review_claimed_at, review_process_key, review_claim_tokened FROM followup_harvests WHERE pr_key = 'o/r#7'",
+  )[0];
+}
+
+test("#1299 a restart between the review claim and the key write ADOPTS the existing instance (no duplicate)", async () => {
+  await withData(async (data) => {
+    await seedMergedPr(data, 7);
+    const fake = fakeGithub({ body: "Follow-up: #12" });
+    const { deps: d, instances } = deps(fake, { repoPolicy: async () => "task" });
+    await pollFollowUps(data, d);
+    assertEquals(instances.length, 1);
+    const key = harvestRow(data)?.review_process_key;
+    // Simulate the crash: the instance exists, the key was never recorded.
+    data.source().db.run("UPDATE followup_harvests SET review_process_key = NULL WHERE pr_key = 'o/r#7'");
+    await pollFollowUps(data, { ...d, now: new Date(NOW.getTime() + 60 * 60_000) });
+    assertEquals(instances.length, 1);
+    assertEquals(harvestRow(data)?.review_process_key, key);
+  });
+});
+
+test("#1299 a lost start response keeps the claim and adopts the instance instead of starting a second", async () => {
+  await withData(async (data) => {
+    await seedMergedPr(data, 7);
+    const fake = fakeGithub({ body: "Follow-up: #12" });
+    const base = deps(fake, { repoPolicy: async () => "task" });
+    const engine = base.deps.engine;
+    const lossy = {
+      ...engine,
+      async createInstance(req: Parameters<typeof engine.createInstance>[0]) {
+        await engine.createInstance(req);
+        throw new Error("socket hang up");
+      },
+    } as unknown as FollowUpPassDeps["engine"];
+    await pollFollowUps(data, { ...base.deps, engine: lossy });
+    assertEquals(base.instances.length, 1);
+    assertEquals(harvestRow(data)?.review_process_key, null);
+    assert(harvestRow(data)?.review_claimed_at !== null);
+    await pollFollowUps(data, base.deps);
+    assertEquals(base.instances.length, 1);
+    assertEquals(harvestRow(data)?.review_process_key, "100");
+  });
+});
+
+test("#1299 a failed start with NO instance is retried only after the grace confirms none exists", async () => {
+  await withData(async (data) => {
+    await seedMergedPr(data, 7);
+    const fake = fakeGithub({ body: "Follow-up: #12" });
+    const base = deps(fake, { repoPolicy: async () => "task" });
+    const failing = {
+      ...base.deps.engine,
+      async createInstance() {
+        throw new Error("engine down");
+      },
+    } as unknown as FollowUpPassDeps["engine"];
+    await pollFollowUps(data, { ...base.deps, engine: failing });
+    // Within the grace the read model may lag a created instance: hold the claim, start nothing.
+    await pollFollowUps(data, { ...base.deps, now: new Date(NOW.getTime() + 60_000) });
+    assertEquals(base.instances.length, 0);
+    // An unreadable engine never releases the claim.
+    const blind = {
+      ...base.deps.engine,
+      async searchVariables() {
+        throw new Error("read model down");
+      },
+    } as unknown as FollowUpPassDeps["engine"];
+    await pollFollowUps(data, { ...base.deps, engine: blind, now: new Date(NOW.getTime() + FOLLOWUP_REVIEW_RECONCILE_GRACE_MS + 60_000) });
+    assertEquals(base.instances.length, 0);
+    assertEquals(harvestRow(data)?.review_process_key, null);
+    // Past the grace with a confirmed-empty search: released and started exactly once, carrying its token.
+    const later = new Date(NOW.getTime() + FOLLOWUP_REVIEW_RECONCILE_GRACE_MS + 60_000);
+    await pollFollowUps(data, { ...base.deps, now: later });
+    assertEquals(base.instances.length, 1);
+    assertEquals(base.instances[0]?.followupReviewClaim, followUpReviewClaimToken("o/r#7", later.toISOString()));
+    assertEquals(harvestRow(data)?.review_process_key, "100");
+  });
+});
+
+test("#1299 review: a pre-token (legacy) ACTIVE instance is adopted; a COMPLETED legacy one is not", async () => {
+  await withData(async (data) => {
+    await seedMergedPr(data, 7);
+    const fake = fakeGithub({ body: "Follow-up: #12" });
+    const base = deps(fake, { repoPolicy: async () => "task" });
+    await pollFollowUps(data, base.deps);
+    // Strip the token to model an instance started by the pre-#1299 code, and drop the recorded key.
+    delete base.instances[0]?.followupReviewClaim;
+    data.source().db.run("UPDATE followup_harvests SET review_process_key = NULL, review_claim_tokened = NULL WHERE pr_key = 'o/r#7'");
+    const later = new Date(NOW.getTime() + FOLLOWUP_REVIEW_RECONCILE_GRACE_MS + 60_000);
+    await pollFollowUps(data, { ...base.deps, now: later });
+    assertEquals(base.instances.length, 1);
+    assertEquals(harvestRow(data)?.review_process_key, "100");
+    // A completed legacy instance is an earlier review, never adopted: the claim is released and restarted.
+    base.completed.add("100");
+    data.source().db.run("UPDATE followup_harvests SET review_process_key = NULL WHERE pr_key = 'o/r#7'");
+    await pollFollowUps(data, { ...base.deps, now: new Date(later.getTime() + FOLLOWUP_REVIEW_RECONCILE_GRACE_MS + 60_000) });
+    assertEquals(base.instances.length, 2);
+  });
+});
+
+test("#1299 review: a review completed BEFORE reconciliation records its key applies via its claim token", async () => {
+  await withData(async (data) => {
+    await seedMergedPr(data, 7);
+    const fake = fakeGithub({ body: "Follow-up: #12" });
+    const base = deps(fake, { repoPolicy: async () => "task" });
+    await pollFollowUps(data, base.deps);
+    const token = String(base.instances[0]?.followupReviewClaim);
+    data.source().db.run("UPDATE followup_harvests SET review_process_key = NULL WHERE pr_key = 'o/r#7'");
+    // A token for a different claim is a stale instance: a no-op that never claims the row (and never throws,
+    // which would burn the job's retries into an incident nothing revives).
+    assertEquals(recordReviewDecisions(data, "o/r#7", { dispatch: "#12", hold: "", close: "" }, NOW, "100", "o/r#7@other"), { approved: 0, held: 0, close: 0 });
+    assertEquals(harvestRow(data)?.review_process_key, null);
+    assertEquals(recordReviewDecisions(data, "o/r#7", { dispatch: "#12", hold: "", close: "" }, NOW, "100", token), { approved: 1, held: 0, close: 0 });
+    assertEquals(harvestRow(data)?.review_process_key, "100");
+  });
+});
+
+test("#1299 review: a legacy (pre-token) review completed before reconciliation applies in one attempt", async () => {
+  await withData(async (data) => {
+    await seedMergedPr(data, 7);
+    const fake = fakeGithub({ body: "Follow-up: #12" });
+    const base = deps(fake, { repoPolicy: async () => "task" });
+    await pollFollowUps(data, base.deps);
+    data.source().db.run("UPDATE followup_harvests SET review_process_key = NULL, review_claim_tokened = NULL WHERE pr_key = 'o/r#7'");
+    assertEquals(recordReviewDecisions(data, "o/r#7", { dispatch: "#12", hold: "", close: "" }, NOW, "100"), { approved: 1, held: 0, close: 0 });
+    assertEquals(harvestRow(data)?.review_process_key, "100");
+    assert(data.source().db.all<{ reviewed_at: string | null }>("SELECT reviewed_at FROM followup_harvests WHERE pr_key = 'o/r#7'")[0]?.reviewed_at);
+  });
+});
+
+test("#1299 review: a stale token-less job never adopts a TOKENED (e.g. reopened) claim", async () => {
+  await withData(async (data) => {
+    await seedMergedPr(data, 7);
+    const fake = fakeGithub({ body: "Follow-up: #12" });
+    const base = deps(fake, { repoPolicy: async () => "task" });
+    await pollFollowUps(data, base.deps);
+    // The current claim was started WITH a token, but its key is unrecorded (a lost start response).
+    data.source().db.run("UPDATE followup_harvests SET review_process_key = NULL WHERE pr_key = 'o/r#7'");
+    assertEquals(harvestRow(data)?.review_claim_tokened, 1);
+    // A redelivered pre-token job from an earlier review carries no token: a no-op, never adopted.
+    assertEquals(recordReviewDecisions(data, "o/r#7", { dispatch: "#12", hold: "", close: "" }, NOW, "55"), { approved: 0, held: 0, close: 0 });
+    assertEquals(harvestRow(data)?.review_process_key, null);
+  });
+});
+
+test("#1299 review: reconcile never adopts an ACTIVE token-less instance for a TOKENED claim", async () => {
+  await withData(async (data) => {
+    await seedMergedPr(data, 7);
+    const fake = fakeGithub({ body: "Follow-up: #12" });
+    const base = deps(fake, { repoPolicy: async () => "task" });
+    await pollFollowUps(data, base.deps);
+    // An unrelated token-less instance of the PR (an earlier review) is active; the tokened claim's own
+    // instance is gone, so the claim must be released and restarted, not handed to the stale instance.
+    delete base.instances[0]?.followupReviewClaim;
+    data.source().db.run("UPDATE followup_harvests SET review_process_key = NULL WHERE pr_key = 'o/r#7'");
+    await pollFollowUps(data, { ...base.deps, now: new Date(NOW.getTime() + FOLLOWUP_REVIEW_RECONCILE_GRACE_MS + 60_000) });
+    assertEquals(base.instances.length, 2);
+    assert(harvestRow(data)?.review_process_key !== "100");
+  });
+});
+
+test("#1299 review: each claim is stamped from a live clock, not the pass-start time", async () => {
+  await withData(async (data) => {
+    await seedMergedPr(data, 7);
+    const fake = fakeGithub({ body: "Follow-up: #12" });
+    const base = deps(fake, { repoPolicy: async () => "task" });
+    // Freeze Date at NOW (the fixtures' merge date stays inside the harvest window) while still omitting
+    // deps.now, so the live-clock path runs; tick it so the claim must come from the clock, not pass start.
+    mock.timers.enable({ apis: ["Date"], now: NOW.getTime() });
+    try {
+      const pass = pollFollowUps(data, { ...base.deps, now: undefined });
+      mock.timers.tick(1000);
+      await pass;
+      const claimed = Date.parse(String(harvestRow(data)?.review_claimed_at));
+      assertEquals(claimed, NOW.getTime() + 1000);
+    } finally {
+      mock.timers.reset();
+    }
   });
 });
