@@ -1154,9 +1154,9 @@ export interface WindowAgentInstances {
   runs: AgentInstanceSummary[];
   /** Pages requested from the engine. */
   pages: number;
-  /** Bytes read: the JSON size of each WHOLE response envelope (items + page cursor/metadata), the
-   *  closest measure of gateway payload reachable above the engine SDK (which maps the raw body away).
-   *  Still excludes HTTP headers/compression — the ceiling is a bound, not a traffic meter. */
+  /** Bytes read: the engine's transport-measured `responseBytes` per page (wire size, SDK retries
+   *  included — #1536) when the client measures it, else the JSON size of each WHOLE response
+   *  envelope (items + page cursor/metadata), e.g. for in-memory/testkit clients. */
   bytes: number;
   /** True when the page/byte ceiling stopped the read before the window was exhausted: runs after
    *  `lastInstant` may be unread. */

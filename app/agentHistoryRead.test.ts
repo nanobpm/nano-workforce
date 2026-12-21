@@ -231,6 +231,28 @@ test("page charging counts the whole response envelope, cursor included", async 
   assert(r.bytes > 500, `expected cursor bytes charged, got ${r.bytes}`);
 });
 
+test("page charging prefers the transport-measured responseBytes when the engine reports it (#1536)", async () => {
+  const budget = readBudget({ bytes: 10_000, pages: 10 });
+  const r = await readPaged<Item>({
+    fetchPage: async (after) => ({ items: [it("a")], page: { endCursor: after === undefined ? "1" : null }, responseBytes: 4_000 }),
+    key: (x) => x.id,
+    budget,
+    charge: "page",
+  });
+  assertEquals(r.bytes, 8_000);
+  assertEquals(budget.remainingBytes, 2_000);
+});
+
+test("page charging falls back to the envelope JSON size when responseBytes is absent or invalid", async () => {
+  const r = await readPaged<Item>({
+    fetchPage: async () => ({ items: [it("a")], page: { endCursor: null }, responseBytes: Number.NaN }),
+    key: (x) => x.id,
+    budget: big(),
+    charge: "page",
+  });
+  assert(r.bytes > 0 && Number.isFinite(r.bytes), `expected JSON fallback, got ${r.bytes}`);
+});
+
 test("a non-consecutive cursor cycle (A → B → A) ends the read as complete", async () => {
   let calls = 0;
   const next: Record<string, string> = { A: "B", B: "A" };
