@@ -706,17 +706,28 @@ test("#1768 review: a redispatch during the write-ahead reservation raises no ta
   assertEquals(created, 0);
 });
 
-test("a fingerprint change inside the SLA window updates the open parent task instead of raising another (#1784)", async () => {
-  let run: SplitParentRun = { feature_key: "o/r#2", repo: "o/r", issue_number: 2, pr_key: "o/r#20", followUps: [] };
-  const ledger = new Set<string>();
-  const links = new Map<string, string>();
-  const questions: Array<[string, string]> = [];
-  let created = 0;
-  let t = 0;
-  // biome-ignore lint/suspicious/noExplicitAny: test double for the engine seam
-  const engine: any = { createInstance: async () => ({ processInstanceKey: String(++created) }) };
+function parentFixture() {
+  const st = {
+    run: { feature_key: "o/r#2", repo: "o/r", issue_number: 2, pr_key: "o/r#20", followUps: [] } as SplitParentRun,
+    ledger: new Map<string, number>(),
+    claims: new Map<string, { at: number; instanceKey: string | null }>(),
+    questions: [] as Array<[string, string]>,
+    open: new Set<string>(),
+    created: 0,
+    t: 0,
+    failRecord: false,
+    failLink: false,
+  };
+  const engine = {
+    createInstance: async () => {
+      const k = String(++st.created);
+      st.open.add(k);
+      return { processInstanceKey: k };
+    },
+    openUserTasks: async (f?: { processInstanceKey?: string }) => (st.open.has(f?.processInstanceKey ?? "") ? [{ userTaskKey: "u" }] : []),
+  };
   const deps = {
-    listRuns: async () => [run],
+    listRuns: async () => [st.run],
     issueClosure: async () => open,
     reopenedAt: async () => 0,
     liveOwner: async () => false,
@@ -726,45 +737,115 @@ test("a fingerprint change inside the SLA window updates the open parent task in
     closeIssue: async () => {},
     commentIssue: async () => {},
     hasComment: async () => false,
-    engine,
+    // biome-ignore lint/suspicious/noExplicitAny: test double for the engine seam
+    engine: engine as any,
     store: {
-      has: async (fp: string) => ledger.has(fp),
-      reserve: async (fp: string) => void ledger.add(fp),
-      record: async (k: string, q: string) => void questions.push([k, q]),
-      openTask: async (pk: string) => links.get(pk) ?? null,
-      linkTask: async (pk: string, k: string) => void links.set(pk, k),
+      has: async (fp: string) => st.ledger.has(fp),
+      reserve: async (fp: string) => void st.ledger.set(fp, st.t),
+      record: async (k: string, q: string) => {
+        if (st.failRecord) throw new Error("record failed");
+        st.questions.push([k, q]);
+      },
+      parentClaims: async () => [...st.claims.entries()].map(([claimId, c]) => ({ claimId, ...c })),
+      claimParent: async (_p: string, id: string) => void st.claims.set(id, { at: st.t, instanceKey: null }),
+      linkTask: async (_p: string, id: string, k: string) => {
+        if (st.failLink) throw new Error("link failed");
+        const c = st.claims.get(id);
+        if (c) c.instanceKey = k;
+      },
+      parentReservations: async () => [...st.ledger.values()],
     },
     slaTimeout: "PT2H",
-    now: () => t,
+    now: () => st.t,
     checked: new Map<string, number>(),
     log: () => {},
   };
+  const next = (pr: string, dt = SPLIT_PARENT_RECHECK_MS) => {
+    st.run = { ...st.run, pr_key: pr };
+    st.t += dt;
+  };
+  return { st, deps, next };
+}
+
+test("a fingerprint change while the parent task is open updates it instead of raising another (#1784)", async () => {
+  const { st, deps, next } = parentFixture();
   await pollSplitParents(deps);
-  assertEquals(created, 1);
-  // New PR incarnation → new fingerprint, same parent, still inside the window.
-  run = { ...run, pr_key: "o/r#21" };
-  t += SPLIT_PARENT_RECHECK_MS;
-  const r = await pollSplitParents(deps);
-  assertEquals(r.raised, []);
-  assertEquals(created, 1);
-  assertEquals(questions.length, 2);
-  assertEquals(questions[1]?.[0], "1");
-  assertEquals(questions[1]?.[1].includes("o/r#21"), true);
-  // Two windows on, the old task's SLA expired: a fresh task may be raised.
-  t += 4 * 60 * 60 * 1000;
-  run = { ...run, pr_key: "o/r#22" };
+  assertEquals(st.created, 1);
+  next("o/r#21");
+  assertEquals((await pollSplitParents(deps)).raised, []);
+  assertEquals(st.created, 1);
+  assertEquals(st.questions.length, 2);
+  assertEquals(st.questions[1]?.[0], "1");
+  assertEquals(st.questions[1]?.[1].includes("o/r#21"), true);
+  // Two windows on, the claim ages out: a fresh task may be raised.
+  next("o/r#22", 4 * 60 * 60 * 1000);
   await pollSplitParents(deps);
-  assertEquals(created, 2);
+  assertEquals(st.created, 2);
 });
 
-test("splitParentStore links a raised task to its parent window key", async () => {
+test("#1784 review: an answered/expired linked task is never reused — a fresh task is raised", async () => {
+  const { st, deps, next } = parentFixture();
+  await pollSplitParents(deps);
+  st.open.clear();
+  next("o/r#21");
+  assertEquals((await pollSplitParents(deps)).raised, ["o/r#2"]);
+  assertEquals(st.created, 2);
+  assertEquals(st.questions.filter(([k]) => k === "1").length, 1, "nothing appended to the ended task");
+});
+
+test("#1784 review: a failed question update does not reserve the fingerprint, so the next pass retries", async () => {
+  const { st, deps, next } = parentFixture();
+  await pollSplitParents(deps);
+  next("o/r#21");
+  st.failRecord = true;
+  await pollSplitParents(deps);
+  st.failRecord = false;
+  next("o/r#21");
+  await pollSplitParents(deps);
+  assertEquals(st.created, 1);
+  assertEquals(st.questions.at(-1)?.[1].includes("o/r#21"), true);
+});
+
+test("#1784 review: a claim whose link was lost fails closed — no overlapping task until it ages out", async () => {
+  const { st, deps, next } = parentFixture();
+  st.failLink = true;
+  await pollSplitParents(deps);
+  assertEquals(st.created, 1);
+  next("o/r#21");
+  assertEquals((await pollSplitParents(deps)).raised, []);
+  assertEquals(st.created, 1);
+  next("o/r#22", 4 * 60 * 60 * 1000);
+  await pollSplitParents(deps);
+  assertEquals(st.created, 2);
+});
+
+test("#1784 review: a pre-claim (legacy) task found only by its reservation is not duplicated", async () => {
+  const { st, deps, next } = parentFixture();
+  st.ledger.set("o/r#2:no-followups:o/r#19@0", 0); // raised before parent claims existed
+  next("o/r#21");
+  assertEquals((await pollSplitParents(deps)).raised, []);
+  assertEquals(st.created, 0);
+});
+
+test("splitParentStore: claims, links and legacy reservations round-trip per parent", async () => {
   const rows: Record<string, unknown>[] = [];
+  const match = (w: Record<string, unknown>) => (r: Record<string, unknown>) => Object.entries(w).every(([k, v]) => r[k] === v);
   const table = {
-    findOne: async (w: Record<string, unknown>) => rows.find((r) => Object.entries(w).every(([k, v]) => r[k] === v)) ?? null,
+    findOne: async (w: Record<string, unknown>) => rows.find(match(w)) ?? null,
+    find: async (w: Record<string, unknown>) => rows.filter(match(w)),
     insert: async (r: Record<string, unknown>) => void rows.push(r),
   };
   const store = splitParentStore(table);
-  assertEquals(await store.openTask?.("p@1"), null);
-  await store.linkTask?.("p@1", "42");
-  assertEquals(await store.openTask?.("p@1"), "42");
+  const pk = "o/r#7:task";
+  assertEquals(await store.parentClaims?.(pk), []);
+  await store.claimParent?.(pk, "c1");
+  assertEquals((await store.parentClaims?.(pk))?.[0]?.instanceKey, null);
+  await store.linkTask?.(pk, "c1", "42");
+  await store.claimParent?.("o/r#70:task", "c2");
+  const claims = await store.parentClaims?.(pk);
+  assertEquals(claims?.length, 1);
+  assertEquals(claims?.[0]?.instanceKey, "42");
+  await store.reserve("O/R#7:no-followups:o/r#9@3");
+  await store.reserve("o/r#70:no-followups:o/r#9@3");
+  assertEquals((await store.parentReservations?.(pk))?.length, 1);
 });
