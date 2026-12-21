@@ -21,7 +21,13 @@ CREATE TABLE IF NOT EXISTS pr_close_intents (
   -- The unique generation of the close attempt: a same-head retry gets a new one, so an earlier attempt's
   -- late cleanup can never settle (or reopen on) the retry's intent. Converted legacy rows get one too
   -- (PR #1791 review), so an upgraded install keeps the same isolation as a new intent.
-  request_id TEXT
+  request_id TEXT,
+  -- PR #1791 interleaving test: another attempt's UNCONFIRMED request that a late confirmed close took
+  -- over. That request's close may still be in flight, so settling the taken-over row restores it as a
+  -- `close-requested` intent instead of deleting it (its recovery evidence is never lost).
+  pending_head TEXT,
+  pending_request_id TEXT,
+  pending_requested_at TEXT
 );
 
 -- Forward conversion (expand phase): every live reopen marker becomes a close intent. The markers stay

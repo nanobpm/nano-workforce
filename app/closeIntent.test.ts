@@ -233,14 +233,38 @@ test("closeIntent: a same-head retry's intent is isolated from the earlier attem
   const { data, intent } = closeIntentDb([{ pr_key: KEY }]);
   assertEquals(await requestClose(data, KEY, "h1", { requestId: "B" }), true);
   assertEquals(await settleCloseIntent(data, KEY, "h1", ["close-requested"], "A"), false, "A's disproven-close cleanup");
-  assertEquals(await confirmClosed(data, KEY, "h1", { closedSinceMs: 1 }, "A"), false, "A's late confirm");
-  assertEquals(intent(KEY)?.state, "close-requested");
   assertEquals(await closeIntentGuard(data, KEY, "h1", ["close-requested"], LIVE, "A")(), false, "A's guard");
   assertEquals(await closeIntentGuard(data, KEY, "h1", ["close-requested"], LIVE, () => "B")(), true, "B's guard");
   assertEquals(await completeNudge(data, KEY, "h1", ["close-requested", "closed-observed"], "A"), false, "A's completion");
   assertEquals(intent(KEY)?.request_id, "B");
   assertEquals(await confirmClosed(data, KEY, "h1", { closedSinceMs: 1 }, "B"), true);
   assertEquals(await completeNudge(data, KEY, "h1", ["closed-observed"], "B"), true);
+  assertEquals(intent(KEY), undefined);
+});
+
+// PR #1791 interleaving test: A's request expired and was dropped, B requested, then A's close lands late.
+// The PR is closed by A, so A's confirmation takes over B's unconfirmed request (it is the only recovery
+// evidence); B's later cleanup can no longer settle it, and only A's generation recovers it.
+test("closeIntent: a late confirmed close takes over another attempt's unconfirmed request", async () => {
+  const { data, intent } = closeIntentDb([{ pr_key: KEY }]);
+  assertEquals(await requestClose(data, KEY, "h2", { requestId: "B" }), true);
+  assertEquals(await confirmClosed(data, KEY, "h1", { closedSinceMs: 1 }, "A"), true, "A's late confirm");
+  assertEquals([intent(KEY)?.state, intent(KEY)?.head, intent(KEY)?.request_id, intent(KEY)?.closed_since_ms], ["closed-observed", "h1", "A", 1]);
+  assertEquals(await confirmClosed(data, KEY, "h2", { closedSinceMs: 2 }, "B"), false, "a confirmed close is never taken over");
+  assertEquals(await closeIntentGuard(data, KEY, "h2", ["close-requested", "closed-observed"], LIVE, "B")(), false, "B's guard");
+  assertEquals(await closeIntentGuard(data, KEY, "h1", ["closed-observed"], LIVE, "A")(), true, "A's guard");
+  // A's recovery completes: B's parked request (its close may still land) is restored, not lost.
+  assertEquals(await completeNudge(data, KEY, "h1", ["closed-observed"], "A"), true);
+  assertEquals([intent(KEY)?.state, intent(KEY)?.head, intent(KEY)?.request_id, intent(KEY)?.pending_request_id], ["close-requested", "h2", "B", null]);
+});
+
+test("closeIntent: a parked request settled while taken over is dropped from the slot, then the row deletes", async () => {
+  const { data, intent } = closeIntentDb([{ pr_key: KEY }]);
+  await requestClose(data, KEY, "h2", { requestId: "B" });
+  await confirmClosed(data, KEY, "h1", { closedSinceMs: 1 }, "A");
+  assertEquals(await settleCloseIntent(data, KEY, "h2", ["close-requested"], "B"), true, "B's refused (already closed) close");
+  assertEquals([intent(KEY)?.request_id, intent(KEY)?.pending_request_id], ["A", null]);
+  assertEquals(await completeNudge(data, KEY, "h1", ["closed-observed"], "A"), true);
   assertEquals(intent(KEY), undefined);
 });
 

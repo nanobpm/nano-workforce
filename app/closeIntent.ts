@@ -161,7 +161,8 @@ export async function requestClose(
  * (PR #1780) when it was read. Idempotent: an intent already `closed-observed` for the head returns `true`
  * (and gains the evidence if it had none; recorded evidence is never replaced). A confirmed close with NO intent row (it was
  * dropped while the close was in flight) is recorded too: the PR is closed by nwf and must never read as
- * a person's close. Returns `false` only when another head's intent holds the PR. */
+ * a person's close. A confirmed close takes over another attempt's unconfirmed `close-requested` row (see
+ * the body). Returns `false` only when another attempt's CONFIRMED close holds the PR. */
 export async function confirmClosed(data: Db, prKey: string, head: string, evidence?: CloseEvidence, requestId?: string): Promise<boolean> {
   const ev = cleanEvidence(evidence);
   const gen = generationClause(requestId);
@@ -172,6 +173,14 @@ export async function confirmClosed(data: Db, prKey: string, head: string, evide
   // the newer nudge's head: the row keeps A's generation, and `recordNudgedHeadUnqueued` refuses to record
   // a head whose attempt predates a newer completed nudge, so the recovery reopen settles A without
   // overwriting the newer head.
+  // A confirmed close also TAKES OVER another attempt's unconfirmed `close-requested` row (PR #1791
+  // interleaving test): if attempt A's close lands late, after its request was dropped and attempt B
+  // requested, the PR is closed by A. Refusing A's confirmation there left B's request as the only record,
+  // which B then settles when its own close is refused (already closed), stranding the PR closed with no
+  // recovery evidence. The row takes A's head, generation and evidence, so only A's recovery acts on it;
+  // B's request is parked in the `pending_*` columns, and settling A's row restores it (B's close may
+  // still land after A's reopen). A `closed-observed` row is never taken over: its own confirmed close
+  // already carries the recovery evidence.
   // Queued for the same reason as {@link requestClose}: the confirmed close is the only evidence nwf owes a
   // reopen, so it must never ride (and roll back with) another handler's open transaction.
   bumpEpoch();
@@ -181,8 +190,8 @@ export async function confirmClosed(data: Db, prKey: string, head: string, evide
     const up = await data
       .open()
       .exec(
-        `UPDATE "${CLOSE_INTENT_TABLE}" SET "state" = 'closed-observed', "closed_since_ms" = ?, "closed_event_id" = ?, "updated_at" = ? WHERE "pr_key" = ? AND "head" = ?${gen.sql} AND ("state" = 'close-requested' OR ("state" = 'closed-observed' AND "closed_since_ms" IS NULL AND ? IS NOT NULL))`,
-        [ev.since, ev.id, ts, prKey, head, ...gen.params, ev.since],
+        `UPDATE "${CLOSE_INTENT_TABLE}" SET ${TAKEOVER_SQL}, "state" = 'closed-observed', "head" = ?, "request_id" = COALESCE(?, "request_id"), "closed_since_ms" = ?, "closed_event_id" = ?, "updated_at" = ? WHERE "pr_key" = ? AND ("state" = 'close-requested' OR ("head" = ?${gen.sql} AND "state" = 'closed-observed' AND "closed_since_ms" IS NULL AND ? IS NOT NULL))`,
+        [...takeoverParams(head, requestId), head, requestId ?? null, ev.since, ev.id, ts, prKey, head, ...gen.params, ev.since],
       );
     if ((up?.changed ?? 0) > 0) return true;
     await data
@@ -202,13 +211,42 @@ export async function settleCloseIntent(data: Db, prKey: string, head: string, s
   if (states.length === 0) return false;
   const gen = generationClause(requestId);
   bumpEpoch();
-  const res = await serialSection(() => {
+  return await serialSection(async () => {
     bumpEpoch();
-    return data
+    const where = `"pr_key" = ? AND "head" = ?${gen.sql} AND "state" IN (${states.map(() => "?").join(", ")})`;
+    if (await settleRow(data, where, [prKey, head, ...gen.params, ...states])) return true;
+    if (!states.includes("close-requested")) return false;
+    // A request parked by a takeover (see confirmClosed) is settled by dropping it from the parking slot.
+    const parked = await data
       .open()
-      .exec(`DELETE FROM "${CLOSE_INTENT_TABLE}" WHERE "pr_key" = ? AND "head" = ?${gen.sql} AND "state" IN (${states.map(() => "?").join(", ")})`, [prKey, head, ...gen.params, ...states]);
+      .exec(`UPDATE "${CLOSE_INTENT_TABLE}" SET "pending_head" = NULL, "pending_request_id" = NULL, "pending_requested_at" = NULL WHERE "pr_key" = ? AND "pending_head" = ?${requestId === undefined ? "" : ` AND "pending_request_id" = ?`}`, [prKey, head, ...gen.params]);
+    return (parked?.changed ?? 0) > 0;
   });
-  return (res?.changed ?? 0) > 0;
+}
+
+/** Saves the row's own unconfirmed request into the `pending_*` slot when a DIFFERENT attempt's confirmed
+ * close takes it over (params: {@link takeoverParams}). SQLite evaluates every SET expression against the
+ * pre-update row. */
+const TAKEOVER_SQL = ["head", "request_id", "requested_at"]
+  .map((c) => `"pending_${c}" = CASE WHEN "state" = 'close-requested' AND NOT ("head" = ? AND (? IS NULL OR "request_id" IS ?)) THEN "${c}" ELSE "pending_${c}" END`)
+  .join(", ");
+function takeoverParams(head: string, requestId: string | undefined): (string | null)[] {
+  const r = requestId ?? null;
+  return [head, r, r, head, r, r, head, r, r];
+}
+
+/** Settles the intent row(s) matching `where`: a row holding a request parked by a takeover is turned back
+ * into that request's `close-requested` intent; any other row is deleted. Caller holds the queue. */
+async function settleRow(data: Db, where: string, params: unknown[]): Promise<boolean> {
+  // Delete FIRST: a restored row could itself match `where` (same head, no generation bound) and must survive.
+  const deleted = await data.open().exec(`DELETE FROM "${CLOSE_INTENT_TABLE}" WHERE ${where} AND "pending_request_id" IS NULL`, params);
+  const restored = await data
+    .open()
+    .exec(
+      `UPDATE "${CLOSE_INTENT_TABLE}" SET "state" = 'close-requested', "head" = "pending_head", "request_id" = "pending_request_id", "requested_at" = "pending_requested_at", "updated_at" = ?, "closed_since_ms" = NULL, "closed_event_id" = NULL, "pending_head" = NULL, "pending_request_id" = NULL, "pending_requested_at" = NULL WHERE ${where} AND "pending_request_id" IS NOT NULL`,
+      [now(), ...params],
+    );
+  return (restored?.changed ?? 0) + (deleted?.changed ?? 0) > 0;
 }
 
 /** History rows written by a COMPLETED nudge. Only these supersede an older attempt (PR #1791 review): a
@@ -246,10 +284,7 @@ export async function completeNudge(data: Db, prKey: string, head: string, state
     if (match.length === 0) return false;
     bumpEpoch();
     await recordNudgedHeadUnqueued(data, prKey, head, requestId);
-    const res = await data
-      .open()
-      .exec(`DELETE FROM "${CLOSE_INTENT_TABLE}" WHERE "pr_key" = ? AND "head" = ?${gen.sql} AND "state" IN (${states.map(() => "?").join(", ")})`, [prKey, head, ...gen.params, ...states]);
-    return (res?.changed ?? 0) > 0;
+    return await settleRow(data, `"pr_key" = ? AND "head" = ?${gen.sql} AND "state" IN (${states.map(() => "?").join(", ")})`, [prKey, head, ...gen.params, ...states]);
   });
 }
 
@@ -298,12 +333,12 @@ export async function observeOpen(data: Db, prKey: string, confirmOpen: () => Pr
   const params = [prKey, i.head, i.state, i.requested_at, i.updated_at, i.request_id];
   const res = await serialSection(async () => {
     const match = await data.open().query(`SELECT 1 FROM "${CLOSE_INTENT_TABLE}" WHERE ${where}`, params);
-    if (match.length === 0) return { changed: 0 };
+    if (match.length === 0) return false;
     bumpEpoch();
     if (obs.kind === "nudged") await recordNudgedHeadUnqueued(data, prKey, i.head, i.request_id ?? undefined);
-    return await data.open().exec(`DELETE FROM "${CLOSE_INTENT_TABLE}" WHERE ${where}`, params);
+    return await settleRow(data, where, params);
   });
-  return (res?.changed ?? 0) > 0 ? obs : { kind: "in-flight", intent: i };
+  return res ? obs : { kind: "in-flight", intent: i };
 }
 
 /** Revokes the CURRENT owner's terminal claim when its retirement evidently never finished (PR #1791
