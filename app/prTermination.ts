@@ -182,7 +182,7 @@ export async function classifyWaveTarget(
     // PR #1791 review: re-confirm CLOSED after the intent read — a recovery reopen may have landed and
     // settled the intent in between; releasing the wave then would drop a live member. Errors propagate.
     // A terminal owner's leftover intent is moot (nothing reopens it), so only the re-read decides there.
-    const reconfirm = async () => classifyPrLiveness(await fetchPrState(parsed.repo, parsed.number, token)) === "closed";
+    const reconfirm = async () => classifyPrLiveness(await fetchPrState(parsed.repo, parsed.number, token, { fresh: true })) === "closed";
     return (ownerLive ? await closedPrIsGone(data, prKey, reconfirm) : await reconfirm()) ? "closed" : "pending";
   }
   return "pending"; // read OK but open or ambiguous (`unknown`) live state → stay conservative and keep blocking

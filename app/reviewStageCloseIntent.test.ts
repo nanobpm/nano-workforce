@@ -83,7 +83,8 @@ test("retireTerminalReviewWait: an OPEN read settles a confirmed close intent (s
 
 test("retireTerminalReviewWait: an OPEN read keeps an in-flight close request", async () => {
   const s = setup("close-requested", new Date().toISOString());
-  await withPrState("open", () => retireTerminalReviewWait(s.data, s.engine, s.prRow, "t"));
+  const out = await withPrState("open", () => retireTerminalReviewWait(s.data, s.engine, s.prRow, "t"));
+  assertEquals(out, null, "an unsettled OPEN observation is not a confirmed OPEN: no review is processed");
   assertEquals(s.intent(KEY)?.state, "close-requested");
 });
 // PR #1791 review: a cancelled run (tracking view terminal) must never get its PR reopened.
@@ -110,13 +111,36 @@ test("retireTerminalReviewWait: a stale OPEN read never settles a close confirme
     if (String(url).endsWith("/pulls/9")) return new Response(JSON.stringify({ merged: false, state: states.shift() ?? "closed", merged_at: null, mergeable_state: "clean", head: { sha: "h1" } }));
     return new Response("{}", { status: 404 });
   }) as typeof fetch;
+  let out: boolean | null = false;
   try {
-    await retireTerminalReviewWait(s.data, s.engine, s.prRow, "t");
+    out = await retireTerminalReviewWait(s.data, s.engine, s.prRow, "t");
   } finally {
     globalThis.fetch = prevFetch;
     if (prevMode === undefined) delete process.env["NANO_PR_GITHUB_TRANSPORT"];
     else process.env["NANO_PR_GITHUB_TRANSPORT"] = prevMode;
   }
-  assertEquals(s.intent(KEY)?.state, "closed-observed");
+  assertEquals([out, s.intent(KEY)?.state], [null, "closed-observed"]);
+});
+
+// PR #1791 review: a CLOSED read whose re-confirmation no longer reads CLOSED is not an OPEN read either.
+test("retireTerminalReviewWait: a no-intent CLOSED read not re-confirmed waits (null), never processes reviews", async () => {
+  const s = setup(null);
+  const prevFetch = globalThis.fetch;
+  const prevMode = process.env["NANO_PR_GITHUB_TRANSPORT"];
+  process.env["NANO_PR_GITHUB_TRANSPORT"] = "token";
+  const states = ["closed", "open"];
+  globalThis.fetch = (async (url: string | URL | Request) => {
+    if (String(url).endsWith("/pulls/9")) return new Response(JSON.stringify({ merged: false, state: states.shift() ?? "open", merged_at: null, mergeable_state: "clean", head: { sha: "h1" } }));
+    return new Response("{}", { status: 404 });
+  }) as typeof fetch;
+  let out: boolean | null = false;
+  try {
+    out = await retireTerminalReviewWait(s.data, s.engine, s.prRow, "t");
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevMode === undefined) delete process.env["NANO_PR_GITHUB_TRANSPORT"];
+    else process.env["NANO_PR_GITHUB_TRANSPORT"] = prevMode;
+  }
+  assertEquals([out, s.cancelled], [null, []]);
 });
 // The no-intent control (a closed PR is retired) is covered by app/pollReviewsTerminal.test.ts.

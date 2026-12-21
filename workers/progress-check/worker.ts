@@ -262,6 +262,11 @@ export type PrStateReader = (repo: string, prNumber: number) => Promise<PrState 
 const defaultReadPrState: PrStateReader = (repo, prNumber) =>
   fetchPrState(repo, prNumber, process.env.GITHUB_TOKEN ?? "", { withReviewThreads: true });
 
+/** The CLOSED confirmation re-read bypasses the snapshot cache (PR #1791 review), so it cannot reuse the
+ * initial read's snapshot. An injected reader is used as-is. */
+const confirmReadPrState: PrStateReader = (repo, prNumber) =>
+  fetchPrState(repo, prNumber, process.env.GITHUB_TOKEN ?? "", { withReviewThreads: true, fresh: true });
+
 /** Reads a PR's durable round history (its `rounds` rows) projected to the fields {@link detectChurn}
  * consumes, SCOPED to one convergence run. Injectable so churn tests never touch the datasource; the
  * default binds the app's `rounds` table and filters by the calling job's `processInstanceKey`. */
@@ -542,7 +547,7 @@ export function makeHandler(deps: {
     // block its recovery. An intent-read failure propagates (job retried), never abandons.
     const liveness =
       readLiveness === "closed" &&
-      !(await closedPrIsGone(app.data, prKey, async () => classifyPrLiveness(await (deps.readPrState ?? defaultReadPrState)(ghRepo, ghNumber)) === "closed"))
+      !(await closedPrIsGone(app.data, prKey, async () => classifyPrLiveness(await (deps.readPrState ?? confirmReadPrState)(ghRepo, ghNumber)) === "closed"))
         ? "open"
         : readLiveness;
     if (liveness === "merged" || liveness === "closed") {

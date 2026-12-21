@@ -598,8 +598,10 @@ export async function retireTerminalReviewWait(
   // close+reopen intent is reconciled here too. An OPEN read settles a confirmed close (the nudge ran)
   // or a stale request; a CLOSED read of a PR nwf closed reopens it instead of retiring the run.
   if (liveness === "open") {
-    await observeOpen(data, pr.pr_key, async () => classifyPrLiveness(await fetchPrState(pr.repo, pr.number, token)) === "open");
-    return false;
+    // An unsettled observation (`in-flight`, incl. a recheck that no longer reads OPEN) is not a
+    // confirmed OPEN (PR #1791 review): wait for reconciliation instead of processing reviews.
+    const obs = await observeOpen(data, pr.pr_key, async () => classifyPrLiveness(await fetchPrState(pr.repo, pr.number, token, { fresh: true })) === "open");
+    return obs.kind === "in-flight" ? null : false;
   }
   if (liveness !== "merged" && liveness !== "closed") return false;
   if (liveness === "closed") {
@@ -624,8 +626,9 @@ export async function retireTerminalReviewWait(
     }
     // No intent: re-confirm CLOSED with a fresh read (PR #1791 review) — recovery may have reopened the PR
     // and settled its intent since the read above. Open/unreadable never authorises retirement.
-    const gone = await closedPrIsGone(data, pr.pr_key, async () => classifyPrLiveness(await fetchPrState(pr.repo, pr.number, token)) === "closed").catch(() => false);
-    if (!gone) return false;
+    const gone = await closedPrIsGone(data, pr.pr_key, async () => classifyPrLiveness(await fetchPrState(pr.repo, pr.number, token, { fresh: true })) === "closed").catch(() => false);
+    // Not gone is NOT open (PR #1791 review): an intent may have appeared or the re-read failed — wait.
+    if (!gone) return null;
   }
   if (pr.process_key != null) {
     const key = String(pr.process_key);
