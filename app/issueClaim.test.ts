@@ -283,6 +283,15 @@ test("pr.issue-claim-release: ledger ownership releases without the variable; a 
   assert.equal(ledger.rows.get("f1|o/r|1"), "released");
 });
 
+test("pr.issue-claim-release: a plan-fanout release settles the ledger from the seeded planKey (PR #1792 review)", async () => {
+  // plan-fanout has no `featureKey` in scope; its run key must derive from `planKey` (`plan:<planKey>`).
+  const ledger = memLedger();
+  await ledger.mark("plan:o/r#1", "o/r", 1, "held");
+  const io = fakeIo(["nwf"]);
+  assert.deepEqual(await runRelease(io, { repo: "o/r", issueNumber: 1, planKey: "o/r#1" }, ledger), { issueClaimedByUs: false });
+  assert.equal(ledger.rows.get("plan:o/r#1|o/r|1"), "released");
+});
+
 test("pr.issue-claim-release: a stale job from a replaced instance never releases the replacement's claim", async () => {
   // Instance 100 claimed, was cancelled; replacement 200 reuses the featureKey and acquires the claim.
   const ledger = memLedger();

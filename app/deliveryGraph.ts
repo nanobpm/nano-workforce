@@ -712,10 +712,16 @@ function issueRefKey(ref: string | undefined): string | null {
 /** Issue #1668: the issue an agent step's instruction CLOSES, resolved to `{repo, number}` — the ONE
  * closing grammar (`closingTargets`), so the claim the compiled step takes can never drift from the
  * close the validator reasons about. A bare `#N` resolves against `defaultRepo`; returns null when the
- * prompt closes no numbered issue (or a bare `#N` has no repository to resolve against). With several
+ * prompt closes no numbered issue (a pronoun close resolves to the prompt's sole referenced issue), or a bare `#N`
+ * has no repository to resolve against. With several
  * closing targets the first wins: one step claims one issue. */
 export function closingIssueOf(prompt: string, defaultRepo: string | null | undefined): { repo: string; number: number } | null {
-  for (const key of closingTargets(prompt).numbered) {
+  const { numbered, pronoun } = closingTargets(prompt);
+  // A pronoun close (`… #12 and close it`) names no issue itself: resolve it against the SOLE issue the
+  // prompt references — the same resolution the full-scope validator licenses it under (PR #1792 review).
+  const distinct = [...new Set(issueRefsIn(prompt))];
+  const keys = numbered.length > 0 ? numbered : pronoun && distinct.length === 1 ? distinct : [];
+  for (const key of keys) {
     const cut = key.lastIndexOf("#");
     const number = Number(key.slice(cut + 1));
     const repo = key.slice(0, cut) || (defaultRepo ?? "").trim();

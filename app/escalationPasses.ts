@@ -807,8 +807,9 @@ async function reconcileEscalationInboxPass(
         break;
       case ISSUE_CLAIM_ESCALATION_ELEMENT:
         // A plan-fanout / delivery-graph claim parks in the callable issue-claim-gate instance (issue #1668),
-        // which tracks no subject row: name the issue from the gate's own `issue` input instead.
-        question = issueClaimEscalationQuestion(subj?.key ?? (await readInstanceString(engine, processInstanceKey, "issue")), await readInstanceString(engine, processInstanceKey, "claimHolders"), processInstanceKey, await readInstanceString(engine, processInstanceKey, "claimBlocker"));
+        // whose subject resolves to the graph's RUN key: prefer the gate's own `issue` input, falling back to the
+        // subject key for the feature/PR claim paths that carry no `issue` (PR #1792 review).
+        question = issueClaimEscalationQuestion((await readInstanceString(engine, processInstanceKey, "issue")) ?? subj?.key ?? null, await readInstanceString(engine, processInstanceKey, "claimHolders"), processInstanceKey, await readInstanceString(engine, processInstanceKey, "claimBlocker"));
         break;
       case ISSUE_LABELLING_REVIEW_ELEMENT:
         // The low-confidence proposals this triage instance parked, read from the decision ledger.

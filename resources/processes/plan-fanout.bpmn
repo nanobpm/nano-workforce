@@ -427,9 +427,6 @@
           <zeebe:property name="io.nanobpm.dataEnvelope.in" value="IssueClaimReleaseIn" />
           <zeebe:property name="io.nanobpm.dataEnvelope.out" value="IssueClaimReleaseOut" />
         </zeebe:properties>
-        <zeebe:ioMapping>
-          <zeebe:input source="=&#34;plan:&#34; + planKey" target="featureKey" />
-        </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>f_lockAbandonReleased</bpmn:incoming>
       <bpmn:outgoing>f_claimReleasedAbandoned</bpmn:outgoing>
@@ -441,9 +438,6 @@
           <zeebe:property name="io.nanobpm.dataEnvelope.in" value="IssueClaimReleaseIn" />
           <zeebe:property name="io.nanobpm.dataEnvelope.out" value="IssueClaimReleaseOut" />
         </zeebe:properties>
-        <zeebe:ioMapping>
-          <zeebe:input source="=&#34;plan:&#34; + planKey" target="featureKey" />
-        </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>f_releasedTaskless</bpmn:incoming>
       <bpmn:outgoing>f_claimReleasedTaskless</bpmn:outgoing>
