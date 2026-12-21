@@ -1167,13 +1167,35 @@ async function transferOnce(
       // Incarnation fence: only this graph instance's (or an unbound) live hold is moved.
       if (own.length === 0 || own.some((r) => pk !== null && r.process_key != null && String(r.process_key) !== pk)) return false;
       const prOwner = (await data.open().query<{ process_key: string | null }>(`SELECT "process_key" FROM "pull_requests" WHERE "pr_key" = ?`, [input.prKey]))[0];
-      await serialTx(data.open(), (q) => rebindRepoLocksIn(q, input.runKey, input.prKey, prOwner?.process_key == null ? null : String(prOwner.process_key)));
+      const owner = prOwner?.process_key == null ? null : String(prOwner.process_key);
+      const outcome = await serialTx(data.open(), async (q) => {
+        // PR #1788 review: either key may have gained a row in ANOTHER repo while the awaits above ran —
+        // never rebind a repo whose mutex is not held; withRepoLocksOf retries with the widened set.
+        await assertRepoLocksHeldIn(q, [input.runKey, input.prKey, owner]);
+        // PR #1788 review: a PR lock explicitly released for its CURRENT incarnation (`nwf lock release`)
+        // is final (as in acquireRepoLock) — never revive it by rebinding the step's hold onto it.
+        const target = await q.query(`SELECT "state","process_key" FROM "repo_locks" WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ?`, [repo, input.prKey]);
+        const live = target.some((r) => isLive(String(r.state)));
+        const finalRelease = !live && target.some((r) => String(r.state) === RELEASED && (r.process_key == null ? null : String(r.process_key)) === owner);
+        if (finalRelease) return "released" as const;
+        await rebindRepoLocksIn(q, input.runKey, input.prKey, owner);
+        return "moved" as const;
+      });
+      if (outcome === "released") {
+        // Release the feeding hold under the SAME mutex, without recreating the PR's released hold.
+        await data
+          .open()
+          .exec(`UPDATE "repo_locks" SET "state" = '${RELEASED}' WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND "state" IN ('held','queued')`, [repo, input.runKey]);
+        await regrant(data, engine, repo, new Date().toISOString(), tracked);
+        return "released" as const;
+      }
       await regrant(data, engine, repo, new Date().toISOString(), tracked);
       return true;
     },
     "handoff",
   );
   if (moved === true) return { transferred: true, released: true };
+  if (moved === "released") return { transferred: false, released: true };
   if (moved === false) return { transferred: false, released: false };
   // The PR is out of repo or settled: release, but only if it is STILL not live under the release's own
   // mutex — otherwise a resubmitted PR queued behind an exclusive would let that exclusive in.

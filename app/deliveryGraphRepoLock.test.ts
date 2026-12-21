@@ -571,3 +571,27 @@ test("PR #1788 review: a node behind a mandatory AND-join with a releaser is gat
   } as never;
   assertEquals(holdToEndDeadlocks(merged, new Set(["a"]), new Map([["a", "o/r"], ["b", "o/r"]]), new Map([["a", ["c"]]])).map((e) => e.path), ["nodes.b"]);
 });
+
+test("PR #1788 review: a converge connector's escalation Continue releases the handed-off hold (the worker never ran)", async () => {
+  const graph: DeliveryGraph = {
+    name: "handoff continue",
+    nodes: [
+      { id: "a", kind: "agent", agent: { jobType: "senior:feature", prompt: "open a PR" }, emits: [{ name: "pr", type: "pr" }] },
+      { id: "c", kind: "connector", connector: { target: "converge", payload: { pr: "a.pr" } } },
+      { id: "b", kind: "agent", agent: { jobType: "senior:feature", prompt: "follow up" } },
+    ],
+    edges: [{ from: "a.pr", to: "c" }, { from: "c", to: "b" }],
+  };
+  const semantic = await compileDeliveryGraphSemantic(graph);
+  assert(semantic.ok);
+  const xml = semantic.semanticBpmn;
+  const gw = /<bpmn:exclusiveGateway id="([^"]+)_hoGw"/.exec(xml);
+  assert(gw, "the connector has a hand-off release gateway");
+  const el = gw[1];
+  // Every escalation exit that bypasses the worker (Continue / validated resume) enters the gateway, never the bare end.
+  const continueFlows = [...xml.matchAll(new RegExp(`<bpmn:sequenceFlow id="(delivery-human-task__${el}__esc(?:Vok|Rc))"[^>]*targetRef="([^"]+)"`, "g"))];
+  assert(continueFlows.length > 0, "the connector's escalation Continue flow exists");
+  for (const [, id, target] of continueFlows) assertEquals(target, `${el}_hoGw`, `${id} must route through the hand-off release`);
+  assert(xml.includes(`<bpmn:serviceTask id="${el}_hoUnlock"`), "the release task exists");
+  assert(new RegExp(`id="${el}_hoUnlock"[\\s\\S]*?type="lock\\.release"`).test(xml), "it is the canonical lock.release worker");
+});

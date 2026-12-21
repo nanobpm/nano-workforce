@@ -786,3 +786,16 @@ test("PR #1788 review: the hand-off fallback release re-checks PR liveness under
   assertEquals(await transferRepoLockToPr(data, engine, { repo: REPO, runKey: "rk:a", processKey: "g1", prKey: "o/r#7" }), { transferred: true, released: true });
   assertEquals(stateOf("o/r#2"), "queued");
 });
+
+test("PR #1788 review: the hand-off never revives a PR lock explicitly released for its current incarnation", async () => {
+  const { data, raw, engine } = world();
+  const stateOf = (k: string) => (raw.prepare(`SELECT state FROM repo_locks WHERE run_key = ?`).get(k) as { state: string } | undefined)?.state;
+  pr(raw, "o/r#7", "converging");
+  raw.exec(`UPDATE pull_requests SET process_key = 'pk7' WHERE pr_key = 'o/r#7'`);
+  raw.prepare(`INSERT INTO repo_locks (repo, run_key, mode, state, requested_at, granted_at, process_key) VALUES (?, 'rk:a', 'shared', 'held', 't', 't', 'g1')`).run(REPO);
+  // `nwf lock release` of the PR, after enrollment and before the connector's hand-off.
+  raw.prepare(`INSERT INTO repo_locks (repo, run_key, mode, state, requested_at, granted_at, process_key) VALUES (?, 'o/r#7', 'shared', 'released', 't', NULL, 'pk7')`).run(REPO);
+  assertEquals(await transferRepoLockToPr(data, engine, { repo: REPO, runKey: "rk:a", processKey: "g1", prKey: "o/r#7" }), { transferred: false, released: true });
+  assertEquals(stateOf("o/r#7"), "released", "the operator's release stays final for this incarnation");
+  assertEquals(stateOf("rk:a"), "released", "the feeding hold is released instead of moved");
+});
