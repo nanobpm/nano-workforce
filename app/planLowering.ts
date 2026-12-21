@@ -211,3 +211,21 @@ function isoDurationSeconds(iso: string): number {
   const [, d, h, min, s] = m;
   return Number(d ?? 0) * 86400 + Number(h ?? 0) * 3600 + Number(min ?? 0) * 60 + Number(s ?? 0);
 }
+
+/** Issue #1409: a follow-up dispatched into an epic respects that epic's dependency gates. Merge the
+ * epic's leading gate (the `capability` probes derived from its INBOUND inter-epic edges — the SAME
+ * derivation `deriveEpicSchedule` seeds the epic's own preflight with) into the follow-up's own
+ * declared readiness. The bound is the LONGER of the two timeouts and the poll is the SHORTER, so no
+ * gate is cut short. An epic with no inbound edges (a root epic) leaves the readiness untouched. */
+export function withEpicGate(
+  readiness: { probes: readonly ReadinessProbe[]; probeTimeout: string | null; probePollEvery: string | null },
+  epicKey: string,
+  edges: readonly PlanDep[],
+  env: Record<string, string | undefined> = process.env,
+): { probes: ReadinessProbe[]; probeTimeout: string | null; probePollEvery: string | null } {
+  const gate = deriveEpicSchedule([epicKey], edges, env).dependents[0];
+  if (!gate) return { probes: [...readiness.probes], probeTimeout: readiness.probeTimeout, probePollEvery: readiness.probePollEvery };
+  const probeTimeout = readiness.probeTimeout && isoLonger(readiness.probeTimeout, gate.probeTimeout) ? readiness.probeTimeout : gate.probeTimeout;
+  const probePollEvery = readiness.probePollEvery && !isoLonger(readiness.probePollEvery, gate.probePollEvery) ? readiness.probePollEvery : gate.probePollEvery;
+  return { probes: [...readiness.probes, ...gate.probes], probeTimeout, probePollEvery };
+}

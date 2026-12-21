@@ -1394,3 +1394,83 @@ test("#1389 a missing reference whose state read THROWS is isolated: its two val
     assertEquals(logs.some((m) => m.includes("o/r#99999")), true);
   });
 });
+
+// ── Issue #1409: a dispatched follow-up joins its parent run's epic ───────────────────────────────
+
+function seedApprovedFollowUp(data: DataLayer, epicKey: string | null): void {
+  const at = NOW.toISOString();
+  data
+    .source()
+    .db.run(
+      "INSERT INTO followups (pr_key, issue_ref, issue_url, source, parent_ref, epic_key, depth, policy, status, reason, base_branch, converge, auto_merge, created_at, updated_at) VALUES ('o/r#8','o/r#12','u','linked',?,?,1,'task','approved',?,'epic/x',1,0,?,?)",
+      [epicKey ?? "o/r#1", epicKey, FOLLOWUP_OPERATOR_APPROVED_REASON, at, at],
+    );
+}
+
+function seedEpic(data: DataLayer, planKey: string, dependsOn: string | null): void {
+  const db = data.source().db;
+  for (const k of dependsOn ? [planKey, dependsOn] : [planKey]) {
+    const n = Number(k.split("#")[1]);
+    db.run("INSERT INTO plans (plan_key, repo, issue_number, issue_url, status, auto_merge, created_at, updated_at) VALUES (?, 'o/r', ?, 'u', 'dispatched', 1, 't', 't')", [k, n]);
+  }
+  if (dependsOn) {
+    db.run("INSERT INTO plan_deps (plan_key, depends_on_plan_key, package, capability_ref, created_at) VALUES (?, ?, '@o/pkg', ?, 't')", [planKey, dependsOn, dependsOn]);
+  }
+}
+
+for (const epicKey of ["o/r#50", null]) {
+  test(`#1409 dispatch hands the parent's epic to the starter (parent ${epicKey ? "with" : "without"} an epic)`, async () => {
+    await withData(async (data) => {
+      seedApprovedFollowUp(data, epicKey);
+      const seen: Array<string | null | undefined> = [];
+      const { deps: d } = deps(fakeGithub({}), {
+        dispatch: {
+          async start(_ref: string, _base: string, _autoMerge: boolean, _converge?: boolean, epic?: string | null) {
+            seen.push(epic);
+          },
+        },
+      });
+      await pollFollowUps(data, d);
+      assertEquals(seen, [epicKey]);
+    });
+  });
+}
+
+function capturingEngine(): { engine: never; variables: Record<string, unknown>[] } {
+  const variables: Record<string, unknown>[] = [];
+  let k = 700;
+  const engine = {
+    async createInstance(req: { variables?: Record<string, unknown> }) {
+      variables.push(req.variables ?? {});
+      return { processInstanceKey: String(k++) };
+    },
+  };
+  return { engine: engine as never, variables };
+}
+
+test("#1409 a follow-up started into an epic joins it and waits behind the epic's dependency gate", async () => {
+  await withData(async (data) => {
+    seedEpic(data, "o/r#50", "o/r#40");
+    const { engine, variables } = capturingEngine();
+    const starter = defaultFollowUpStarter(data, engine, async (_repo, base) => base, undefined, async () => ({ probes: [], probeTimeout: null, probePollEvery: null }));
+    await starter.start("o/r#12", "epic/x", false, true, "o/r#50");
+    // The epic's pages list the member run (with its live status) off the read model.
+    const listed = data.source().db.all<{ feature_key: string; status: string }>("SELECT feature_key, status FROM epic_member_run_read_model WHERE epic_key = 'o/r#50'");
+    assertEquals(listed.map((r) => r.feature_key), ["o/r#12"]);
+    const probes = JSON.stringify(variables[0]?.readinessProbes ?? null);
+    assertStringIncludes(probes, "github-releases:o/r");
+    assertStringIncludes(probes, "@o/pkg");
+    assert(typeof variables[0]?.probeTimeout === "string" && variables[0].probeTimeout !== "");
+  });
+});
+
+test("#1409 a follow-up whose parent is no epic member joins no epic and carries no epic gate", async () => {
+  await withData(async (data) => {
+    seedEpic(data, "o/r#50", "o/r#40");
+    const { engine, variables } = capturingEngine();
+    const starter = defaultFollowUpStarter(data, engine, async (_repo, base) => base, undefined, async () => ({ probes: [], probeTimeout: null, probePollEvery: null }));
+    await starter.start("o/r#12", "main", false, true, null);
+    assertEquals(data.source().db.all("SELECT 1 FROM epic_member_runs").length, 0);
+    assert(!JSON.stringify(variables[0]?.readinessProbes ?? null).includes("github-releases"));
+  });
+});

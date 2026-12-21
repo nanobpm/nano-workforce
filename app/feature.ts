@@ -833,6 +833,8 @@ export function withFeatureLaunchLock<T>(key: string, fn: () => Promise<T>): Pro
 export interface StartFeatureOptions {
   prefetched?: { title: string | null; labels: string[] };
   timings?: StartTimings;
+  /** Issue #1409: the epic this run joins (a follow-up dispatched from an epic's run). */
+  epicKey?: string | null;
 }
 
 export function startFeature(
@@ -1206,6 +1208,16 @@ async function startFeatureSerialized(
       launched_at: ts,
       updated_at: ts,
     });
+  }
+  // Issue #1409: record the run's epic membership (a follow-up dispatched from an epic's run). A fresh
+  // incarnation's membership is its own — a re-seed with no epic drops the prior run's.
+  const members = data.table<{ feature_key: string; epic_key: string; joined_at: string }>("epic_member_runs", "feature_key");
+  const membership = await members.get(parsed.planKey);
+  if (opts.epicKey) {
+    if (membership) await members.update(parsed.planKey, { epic_key: opts.epicKey, joined_at: ts });
+    else await members.insert({ feature_key: parsed.planKey, epic_key: opts.epicKey, joined_at: ts });
+  } else if (membership) {
+    await members.delete(parsed.planKey);
   }
   // Persist the opt-in's origin (PR #1371 review) so a later live resubmission that omits the field can't
   // widen an explicit opt-out via the project default.
