@@ -25,6 +25,7 @@ import { join, resolve } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { request } from "node:http";
 import { PROXIED_HEADER } from "../../app/agentic/mode-endpoint.ts";
+import { READINESS_QUERY } from "./readiness.ts";
 
 const REPO = resolve(import.meta.dirname, "../..");
 const GATEWAY_BIN = process.env.NWF_GATEWAY_BIN;
@@ -84,15 +85,15 @@ function remoteUpgrade(gatewayPort: number, app: string, token: string): Promise
       ok({ status: res.statusCode ?? 0 });
     });
     req.on("upgrade", (_res, socket, head) => {
-      let buf = head;
+      let buf: Buffer = head;
       // An accepted identity token keeps the socket open; give the app a moment to reject it.
       const settle = setTimeout(() => {
         socket.destroy();
         ok({ opened: true, closeCode: null, closeReason: "" });
       }, 1_500);
-      socket.on("data", (chunk: Buffer) => {
-        buf = Buffer.concat([buf, chunk]);
-        // Unmasked server frame: FIN+opcode, 7-bit length (close frames are short), payload.
+      // Unmasked server frame: FIN+opcode, 7-bit length (close frames are short), payload. The close
+      // frame may already sit in `head` (no later `data` event), so parse it before AND after reads.
+      const tryClose = (): void => {
         if (buf.length < 2 || (buf[0] & 0x0f) !== 0x8) return;
         const len = buf[1] & 0x7f;
         if (buf.length < 2 + len) return;
@@ -100,8 +101,13 @@ function remoteUpgrade(gatewayPort: number, app: string, token: string): Promise
         socket.destroy();
         const code = len >= 2 ? buf.readUInt16BE(2) : null;
         ok({ opened: true, closeCode: code, closeReason: buf.subarray(4, 2 + len).toString() });
+      };
+      socket.on("data", (chunk: Buffer) => {
+        buf = Buffer.concat([buf, chunk]);
+        tryClose();
       });
       socket.on("error", () => undefined);
+      tryClose();
     });
     req.on("error", fail);
     req.end();
@@ -160,6 +166,11 @@ describe("remote /agentic through a released nano gateway (real app)", { skip, t
       // Keep the GitHub poller quiet for the test's lifetime.
       NANO_REVIEW_POLL_MS: "3600000",
       NWF_E2E_UPGRADE_LOG: upgradeLog(c.name),
+      // Pin the app to state the test owns: its own DB inside the (root-confined) project dir, the
+      // test gateway's engine, and no engine auth — never an operator DB/engine inherited from a shell.
+      NANO_APP_DB_URL: "file:./nwf-gateway-e2e.db",
+      CAMUNDA_REST_ADDRESS: `http://127.0.0.1:${gatewayPort}/v2`,
+      CAMUNDA_AUTH_STRATEGY: "NONE",
       ...c.env,
     };
     writeFileSync(join(dir, "nanobpm.project.json"), JSON.stringify(project, null, 2));
@@ -176,11 +187,15 @@ describe("remote /agentic through a released nano gateway (real app)", { skip, t
   async function runApp(name: string): Promise<void> {
     const res = await api(`/console/api/projects/${name}/run`, { method: "POST" });
     assert.equal(res.status, 200, `run ${name}: ${await res.text()}`);
-    // Ready once the app serves anything on its UI port (the mode endpoint is mounted before listen).
+    // Ready only once the app answers the mode probe with a mode: `/agentic/mode` is mounted after
+    // the HTTP server starts listening, so an early 404/503 is NOT readiness. The readiness query
+    // reaches the real handler even when the recorder hides the endpoint (wf-nomode).
     try {
-      await waitFor(`${name} to serve on its UI port`, async () => {
-        const r = await fetch(`http://127.0.0.1:${uiPorts.get(name)}/agentic/mode`);
-        return r.status > 0 ? true : undefined;
+      await waitFor(`${name} to serve /agentic/mode`, async () => {
+        const r = await fetch(`http://127.0.0.1:${uiPorts.get(name)}/agentic/mode?${READINESS_QUERY}`);
+        if (r.status !== 200) return undefined;
+        const body: unknown = await r.json();
+        return typeof body === "object" && body !== null && "mode" in body ? true : undefined;
       });
     } catch (e) {
       throw new Error(`${e instanceof Error ? e.message : e}\n--- app log ---\n${await appLog(name)}`);
@@ -230,9 +245,12 @@ describe("remote /agentic through a released nano gateway (real app)", { skip, t
     mkdirSync(join(root, "data"));
     mkdirSync(join(root, "extensions"));
     const env: NodeJS.ProcessEnv = { ...process.env };
-    // The app must not inherit credentials or an engine address from the runner.
-    for (const k of ["GITHUB_TOKEN", "GH_TOKEN", "NANO_AGENTIC_SECRET", "NANO_PR_WEBHOOK_SECRET", "NANO_AGENTIC"]) {
-      delete env[k];
+    // The app must not inherit credentials, an engine address/auth, a database or any other app
+    // config from the runner: drop every config-family key (app/contracts.ts) plus GitHub tokens.
+    for (const k of Object.keys(env)) {
+      if (/^(NANO_|NANOBPMN_|CAMUNDA_|ZEEBE_|PR_REVIEW_)/.test(k) || ["GITHUB_TOKEN", "GH_TOKEN"].includes(k)) {
+        delete env[k];
+      }
     }
     gateway = spawn(GATEWAY_BIN ?? "", [], {
       env: {
