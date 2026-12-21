@@ -1165,3 +1165,13 @@ test("#1259 close revalidates the target like dispatch: closed issue / PR / live
     assertEquals(by("o/r#14")?.status, "closed");
   });
 });
+
+test("#1765 review: a restart records a prior PR whose harvest was SKIPPED, but not a cleanly harvested one", async () => {
+  await withData(async (data) => {
+    const db = data.source().db;
+    db.run("INSERT INTO followup_harvests (pr_key, harvested_at, followup_count, skipped) VALUES ('o/r#9', 'x', 0, 1), ('o/r#8', 'x', 0, NULL)");
+    await recordPriorRunPr(data, { feature_key: "o/r#1", pr_key: "o/r#9", base_branch: "main" });
+    await recordPriorRunPr(data, { feature_key: "o/r#2", pr_key: "o/r#8", base_branch: "main" });
+    assertEquals(db.all<{ pr_key: string }>("SELECT pr_key FROM followup_prior_runs ORDER BY pr_key").map((r) => r.pr_key), ["o/r#9"]);
+  });
+});
