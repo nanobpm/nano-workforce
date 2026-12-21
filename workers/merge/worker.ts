@@ -41,6 +41,7 @@ import {
   encodeDeadEndIntent,
   encodeDeadEndReplay,
   encodeDeadEndResolved,
+  escalatedHoldForJob,
   landedElsewhereQuestion,
   pendingDeadEnd,
   resolvedRearmForJob,
@@ -873,16 +874,24 @@ export function makeHandler(deps: {
   if (replayedRearm !== null) {
     return { mergeStatus: "dead-end-base", deadEndRebase: false, deadEndBase: replayedRearm, deadEndRebaseBrief: null };
   }
+  const unboundHold = pending ? null : escalatedHoldForJob(auditRows, jobKey, verifiedHead ?? null);
   if (pending && !pending.bound) {
     // Issue #1777: an intent recorded before landing evidence was bound to the revision (e.g. the PR
     // was already retargeted by older code) cannot be revalidated: never resume it, escalate. The
     // intent is closed for THIS head so the operator's reply (after checking the head) can proceed.
-    await audit.insert({ pr_key: prKey, outcome: DEAD_END_RESOLVED, method: "base-guard", detail: encodeDeadEndResolved(pending.oldBase, guard?.defaultBranch ?? "", verifiedHead ?? null), at: now });
-    return await blockedDeadEnd(
-      `dead-end intent for base '${pending.oldBase}' predates landing-evidence binding; not resumed`,
-      `Dead-end base: a recovery for this PR from '${pending.oldBase}' was recorded by an older merge loop without proof of its replay boundary, ` +
-        `so it will not be resumed automatically. Make sure PR #${prNumber} contains only its own commits on top of its current base, then reply to retry.`,
-    );
+    // The resolution is bound to THIS job (`escalated`): a redelivery after a failed completion replays
+    // the escalation below instead of landing; only a later job (after the operator's reply) proceeds.
+    await audit.insert({
+      pr_key: prKey,
+      outcome: DEAD_END_RESOLVED,
+      method: "base-guard",
+      detail: encodeDeadEndResolved(pending.oldBase, guard?.defaultBranch ?? "", verifiedHead ?? null, { rearm: false, jobKey, escalated: true }),
+      at: now,
+    });
+    return await blockedDeadEnd(unboundIntentDetail(pending.oldBase), unboundIntentQuestion(pending.oldBase, prNumber));
+  }
+  if (unboundHold !== null) {
+    return await blockedDeadEnd(unboundIntentDetail(unboundHold), unboundIntentQuestion(unboundHold, prNumber));
   }
   if (pending) {
     const open = pending;
@@ -1592,4 +1601,15 @@ export function landTimeFailingChecks(
     attemptFailingChecks: st.failingChecks,
     attemptFailingChecksList: st.failingCheckNames.join("\n"),
   };
+}
+
+function unboundIntentDetail(oldBase: string): string {
+  return `dead-end intent for base '${oldBase}' predates landing-evidence binding; not resumed`;
+}
+
+function unboundIntentQuestion(oldBase: string, prNumber: number): string {
+  return (
+    `Dead-end base: a recovery for this PR from '${oldBase}' was recorded by an older merge loop without proof of its replay boundary, ` +
+    `so it will not be resumed automatically. Make sure PR #${prNumber} contains only its own commits on top of its current base, then reply to retry.`
+  );
 }

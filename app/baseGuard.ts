@@ -284,6 +284,30 @@ export function resolvedRearmForJob(
   return j.oldBase;
 }
 
+/** The escalation a resolution recorded for `currentJobKey`: an unbound (legacy) intent is closed
+ * with an `escalated` resolution and the job blocks for an operator reply. A redelivery of that SAME
+ * job (its completion failed after the insert) sees no pending recovery and must not land: it replays
+ * the escalation. Only a later job (after the operator's reply) proceeds past it. Returns the old base
+ * of the held recovery, or `null`. */
+export function escalatedHoldForJob(
+  rows: readonly { id?: unknown; method?: unknown; outcome?: unknown; detail?: unknown }[],
+  currentJobKey: string,
+  currentHead: string | null,
+): string | null {
+  if (!currentJobKey) return null;
+  const last = rows
+    .map((r, idx) => ({ r, ord: typeof r.id === "number" ? r.id : idx }))
+    .filter(({ r }) => r.method === "base-guard" && r.outcome === DEAD_END_RESOLVED)
+    .sort((a, b) => a.ord - b.ord)
+    .at(-1)?.r;
+  if (!last) return null;
+  const j = parseDetail(last.detail);
+  if (j?.escalated !== true || j.jobKey !== currentJobKey) return null;
+  if (typeof j.oldBase !== "string" || !j.oldBase) return null;
+  if (currentHead !== null && j.head !== currentHead) return null;
+  return j.oldBase;
+}
+
 /** Did the old base land as real ancestry of the default branch (a merge commit / fast-forward)?
  * `compare/<default>...<old-base>` reads `behind`/`identical` exactly when every old-base commit is
  * already in the default branch. Anything else (`ahead`/`diverged` — the squash/rebase case — or an
@@ -438,7 +462,7 @@ export function encodeDeadEndResolved(
   oldBase: string,
   defaultBranch: string,
   head: string | null,
-  decision: { rearm: boolean; jobKey: string } = { rearm: false, jobKey: "" },
+  decision: { rearm: boolean; jobKey: string; escalated?: boolean } = { rearm: false, jobKey: "" },
 ): string {
-  return JSON.stringify({ oldBase, defaultBranch, head, rearm: decision.rearm, jobKey: decision.jobKey, note: `dead-end base '${oldBase}' resolved onto '${defaultBranch}'` });
+  return JSON.stringify({ oldBase, defaultBranch, head, rearm: decision.rearm, jobKey: decision.jobKey, escalated: decision.escalated === true, note: `dead-end base '${oldBase}' resolved onto '${defaultBranch}'` });
 }

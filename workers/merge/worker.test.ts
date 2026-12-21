@@ -3062,3 +3062,24 @@ test("pr.merge #1777: a legacy (unbound) intent on an already-retargeted PR esca
     assertEquals(stores.merges.some((r) => r.outcome === "replay-dispatched"), false);
   });
 });
+
+test("pr.merge #1777: a redelivery of the job that escalated a legacy intent (completion failed) re-escalates instead of landing", async () => {
+  await withGithub(mergifyRoutes, async () => {
+    const { app, stores } = fakeApp();
+    stores.merges.push({ id: 1, pr_key: "acme/widgets#7", method: "base-guard", outcome: "dead-end-intent", detail: LEGACY_INTENT });
+    const retargets: string[] = [];
+    const handler = deadEndHandler({ landed: "unknown", compare: "diverged", base: "main" }, retargets);
+    const job = { ...DEAD_END_JOB, jobKey: "42" };
+    const first = (await handler(job, app)) as Record<string, unknown>;
+    assertEquals(first.mergeStatus, "blocked");
+    // Same job redelivered: the hold must survive; only the operator's reply (a new job) clears it.
+    const again = (await handler(job, app)) as Record<string, unknown>;
+    assertEquals(again.mergeStatus, "blocked");
+    assertEquals(again.mergeBlockMethod, "base-guard");
+    assertEquals(String(again.question).includes("older merge loop"), true);
+    assertEquals(retargets, []);
+    // The operator's reply arrives as a NEW job: the escalation no longer holds it.
+    const reply = (await handler({ ...DEAD_END_JOB, jobKey: "43" }, app)) as Record<string, unknown>;
+    assertEquals(String(reply.question ?? "").includes("older merge loop"), false);
+  });
+});
