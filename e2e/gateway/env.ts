@@ -22,12 +22,13 @@ export function appCaseEnv(shared: Record<string, string>, caseEnv: Record<strin
 
 /**
  * The gateway's env: the runner's env minus every config-family key (app/contracts.ts), the test's
- * own `NWF_E2E_*` switches and GitHub tokens, so the supervised apps inherit none of them.
+ * own `NWF_E2E_*` switches, the runtime's `URBAN_*` overrides (e.g. `URBAN_BIND=all`, which makes the
+ * agentic channel refuse startup once `NANO_AGENTIC_ALLOW_WIDE_BIND` is stripped) and GitHub tokens, so the supervised apps inherit none of them.
  */
 export function gatewayEnv(parent: NodeJS.ProcessEnv, own: Record<string, string>): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...parent };
   for (const k of Object.keys(env)) {
-    if (/^(NANO_|NANOBPMN_|CAMUNDA_|ZEEBE_|PR_REVIEW_|NWF_E2E_)/.test(k) || ["GITHUB_TOKEN", "GH_TOKEN"].includes(k)) {
+    if (/^(NANO_|NANOBPMN_|CAMUNDA_|ZEEBE_|PR_REVIEW_|NWF_E2E_|URBAN_)/.test(k) || ["GITHUB_TOKEN", "GH_TOKEN"].includes(k)) {
       delete env[k];
     }
   }

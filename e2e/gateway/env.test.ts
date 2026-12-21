@@ -26,6 +26,8 @@ test("the gateway env drops inherited mode overrides, config keys and tokens", (
       NWF_E2E_HIDE_AGENTIC_MODE: "1",
       CAMUNDA_REST_ADDRESS: "x",
       GH_TOKEN: "t",
+      URBAN_BIND: "all",
+      NANO_AGENTIC_ALLOW_WIDE_BIND: "1",
     },
     { PORT: "9" },
   );
