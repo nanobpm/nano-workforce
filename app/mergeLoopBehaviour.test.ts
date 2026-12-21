@@ -1978,6 +1978,31 @@ test("re-arming after an eviction clears the stale queued/checks markers so late
   assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasCompletedElements("record-merge-answer", "arm-merge");
 });
 
+for (const [label, stale] of [
+  ["mergeState blocked", { mergeState: "blocked" }],
+  ["mergeStatus queued", { mergeStatus: "queued" }],
+  ["blockedByChecks", { blockedByChecks: true }],
+] as const) {
+  test(`guidance to a dependency-timeout escalation ignores a stale ${label} marker — routing follows the escalation kind (#1852)`, async () => {
+    let fixRuns = 0;
+    const engine = await boot({
+      vars: { depsWaitTimeout: "PT1H", ...stale },
+      responses: {
+        "senior:fix-ci": () => {
+          fixRuns++;
+          return { status: "fixed" };
+        },
+      },
+    });
+    await engine.advanceTime(60 * 60 * 1000 + 1);
+    await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
+    assert(completedElementIds(engine).has("merge-esc-deps"));
+    await engine.completeUserTask(await mergeAnswerTaskKey(engine), { answer: "the dependency merged by hand; carry on" });
+    assertEquals(fixRuns, 0, "non-checks guidance must never start a fix-ci agent");
+    assertEquals(instanceVars(engine).mergeFixInstructions ?? null, null);
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Dependency wait is bounded (issue #1134 human review): every wait escalates
 // ---------------------------------------------------------------------------
