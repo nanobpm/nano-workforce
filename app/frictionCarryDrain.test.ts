@@ -10,6 +10,7 @@ import {
   AGENT_INSTANCE_MAX_PAGES,
   BACKLOG_PAGE_MULTIPLIER,
   CARRY_MAX_AGE_MS,
+  FRICTION_EXPIRED_RETENTION_MS,
   captureFrictionFromJob,
   collapseExpired,
   collectFriction,
@@ -239,5 +240,28 @@ test("review: live oversized stranded work propagates through #carry and then dr
     assert(sawCarry, "a nonempty #carry was created");
     const left = db.all<{ n: number }>("SELECT COUNT(*) AS n FROM friction_signals WHERE sweep_key IN (SELECT sweep_key FROM friction_sweeps WHERE status = 'unanalysed')")[0]?.n;
     assertEquals(left, 0, "the carry chain drained once adopted");
+  });
+});
+
+test("issue #1837: tombstones past retention are pruned unless a watched fix's regression window needs them", async () => {
+  await withData(async (data) => {
+    const db = data.source().db;
+    const now = new Date("2026-06-01T00:00:00.000Z");
+    const old = new Date(now.getTime() - FRICTION_EXPIRED_RETENTION_MS - 86_400_000).toISOString();
+    const recent = new Date(now.getTime() - 86_400_000).toISOString();
+    const ins = (id: string, expiredAt: string, occurredAt: string | null) =>
+      data
+        .open()
+        .exec("INSERT INTO friction_expired_signals (id, kind, sweep_key, expired_at, fingerprint, run_key, run_url, occurred_at) VALUES (?, 'incident', 'X', ?, 'fp', 'r', NULL, ?)", [id, expiredAt, occurredAt]);
+    await ins("stale", old, "2026-01-01T00:00:00.000Z");
+    await ins("stale-null", old, null);
+    await ins("watched", old, "2026-03-01T00:00:00.000Z");
+    await ins("fresh", recent, "2026-01-01T00:00:00.000Z");
+    await data
+      .open()
+      .exec("INSERT INTO friction_fixes (repo, issue_number, version, deployed_at, status, created_at) VALUES ('acme/friction', 1, 'v1', '2026-02-01T00:00:00.000Z', 'verified', ?)", [old]);
+    await collectFriction({ data, engine: empty, sweepKey: "S1837", now, config: CONFIG, baseUrl: "http://h" });
+    const ids = db.all<{ id: string }>("SELECT id FROM friction_expired_signals ORDER BY id").map((r) => r.id);
+    assertEquals(ids, ["fresh", "watched"]);
   });
 });

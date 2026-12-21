@@ -2897,25 +2897,39 @@ function serviceBodyLines(
  * escalation (take over / wait / cancel) plan-fanout runs, so there is one claim implementation. */
 export const ISSUE_CLAIM_GATE_PROCESS_ID = "issue-claim-gate";
 
-/** FEEL: whether agent step `el` claims an issue — its runner-seeded `nodeInputs.<el>.claim.issueNumber`
- * is set (the step's instruction closes an issue). Root-read like {@link agentLockNeededFeel}. */
+/** The shared readiness probe cell (`resources/processes/wait-probe.bpmn`) a `wait` node calls for its
+ * poll loop + bounded last attempt (issue #1812). */
+export const WAIT_PROBE_PROCESS_ID = "wait-probe";
+
+/** FEEL: whether agent step `el` claims an issue — its runner-seeded `nodeInputs.<el>.claim.targets` is a
+ * non-empty list (the step's instruction closes at least one issue). Root-read like
+ * {@link agentLockNeededFeel}. */
 export function agentClaimNeededFeel(el: string): string {
   const claim = `nodeInputs.${el}.claim`;
-  return `=if (is defined(${claim}) and ${claim} != null and is defined(${claim}.issueNumber) and ${claim}.issueNumber != null) then true else false`;
+  return `=if (is defined(${claim}) and ${claim} != null and is defined(${claim}.targets) and ${claim}.targets != null and count(${claim}.targets) > 0) then true else false`;
 }
 
-/** Issue #1668: the issue-assignment claim at an agent step's entry, BEFORE its repo lock and first job.
- * A step whose instruction closes an issue calls {@link ISSUE_CLAIM_GATE_PROCESS_ID}: an unassigned issue
- * is assigned to us; one held only by other logins parks on the lock-warning escalation. A `cancel`
- * answer marks the step `skipped` (no lock, no agent job) and routes it through the SAME producer-contract
- * gate a skipped agent result takes (PR #1792 review): `skippedContract` is that gate's condition
- * evaluated under the skip, so a skip that would strand a routing split or null a fact a consumer cannot
- * skip parks on the contract escalation instead of ending the node. Every other outcome continues to the
- * lock. The claim is released by the poller's run-ended reconcile (its run key is the step's lock key). */
+/** Issues #1668, #1795: the issue-assignment claims at an agent step's entry, BEFORE its repo lock and first
+ * job. A step whose instruction closes issues calls {@link ISSUE_CLAIM_GATE_PROCESS_ID} ONCE PER CLOSING
+ * TARGET (a parallel multi-instance call over `nodeInputs.<el>.claim.targets`): an unassigned issue is
+ * assigned to us; one held only by other logins parks on its own lock-warning escalation. A `cancel`
+ * answer on ANY target marks the step `skipped` (no lock, no agent job) and routes it through the SAME
+ * producer-contract gate a skipped agent result takes (PR #1792 review): `skippedContract` is that gate's
+ * condition evaluated under the skip, so a skip that would strand a routing split or null a fact a
+ * consumer cannot skip parks on the contract escalation instead of ending the node. Every other outcome
+ * continues to the lock. Every claim is released by the poller's run-ended reconcile (its run key is the
+ * step's lock key). */
 function agentClaimLines(el: string, reservedTargets: readonly string[], contractMetVar: string, skippedContract: string): string[] {
   const cancelled = nodeControlVar(el, "claimCancelled", reservedTargets);
-  const claim = `nodeInputs.${el}.claim`;
-  const pick = (f: string): string => `=if (is defined(${claim}.${f})) then ${claim}.${f} else null`;
+  const cancels = nodeControlVar(el, "claimCancels", reservedTargets);
+  const item = nodeControlVar(el, "claimItem", reservedTargets);
+  // PR #1844 review: the per-target outcome lands in a collision-free node control var, NEVER the gate's
+  // bare `claimCancelled` — an agent may emit `claimCancelled`, and multi-instance outputs propagate to
+  // the enclosing scope, so a bare name could be overwritten and select a branch without running the agent.
+  const outcome = nodeControlVar(el, "claimOutcome", reservedTargets);
+  const outcomeFeel = `=if (is defined(${outcome})) then ${outcome} = true else false`;
+  const pick = (f: string): string => `=if (is defined(${item}.${f})) then ${item}.${f} else null`;
+  const anyCancelled = `if (is defined(${cancels}) and ${cancels} != null) then list contains(${cancels}, true) else false`;
   return [
     `      <bpmn:exclusiveGateway id="${el}_clNeed" name="issue to claim?" default="${el}_clSkip">`,
     `        <bpmn:incoming>${el}_i0</bpmn:incoming>`,
@@ -2923,22 +2937,49 @@ function agentClaimLines(el: string, reservedTargets: readonly string[], contrac
     `        <bpmn:outgoing>${el}_clGo</bpmn:outgoing>`,
     `        <bpmn:outgoing>${el}_clSkip</bpmn:outgoing>`,
     "      </bpmn:exclusiveGateway>",
-    `      <bpmn:callActivity id="${el}_claim" name="Claim the issue (assign us)">`,
+    `      <bpmn:callActivity id="${el}_claim" name="Claim each closing issue (assign us)">`,
     "        <bpmn:extensionElements>",
-    `          <zeebe:calledElement processId="${ISSUE_CLAIM_GATE_PROCESS_ID}" />`,
+    `          <zeebe:calledElement processId="${ISSUE_CLAIM_GATE_PROCESS_ID}" propagateAllChildVariables="false" />`,
     "          <zeebe:ioMapping>",
     `            <zeebe:input ${attr("source", pick("repo"))} target="repo" />`,
     `            <zeebe:input ${attr("source", pick("issueNumber"))} target="issueNumber" />`,
     `            <zeebe:input ${attr("source", pick("issue"))} target="issue" />`,
-    `            <zeebe:input ${attr("source", pick("runKey"))} target="featureKey" />`,
+    `            <zeebe:input ${attr("source", `=if (is defined(nodeInputs.${el}.claim.runKey)) then nodeInputs.${el}.claim.runKey else null`)} target="featureKey" />`,
     `            <zeebe:input ${attr("source", "=if (is defined(escalationAssignee)) then escalationAssignee else null")} target="escalationAssignee" />`,
-    `            <zeebe:output ${attr("source", "=if (is defined(claimCancelled)) then claimCancelled = true else false")} target="${cancelled}" />`,
-    `            <zeebe:output ${attr("source", `=if (is defined(claimCancelled) and claimCancelled = true) then "${AGENT_SKIPPED_STATUS}" else null`)} target="status" />`,
+    // PR #1844 review: each target starts un-owned — a caller-scope `issueClaimedByUs`/`claimTakeover`
+    // (e.g. an epic's own claim) must not make a pre-existing assignment look acquired by this run, or
+    // run-ended reconcile would remove it. Genuine retry ownership is recovered from the per-issue ledger.
+    '            <zeebe:input source="=false" target="issueClaimedByUs" />',
+    '            <zeebe:input source="=false" target="claimTakeover" />',
+    // An explicit output keeps the called gate's own variables (`answer`, `resolution`, `claimTakeover`, …)
+    // from propagating into the node scope; the per-target outcome is folded by the output collection.
+    `            <zeebe:output ${attr("source", "=if (is defined(claimCancelled)) then claimCancelled = true else false")} target="${outcome}" />`,
     "          </zeebe:ioMapping>",
     "        </bpmn:extensionElements>",
     `        <bpmn:incoming>${el}_clGo</bpmn:incoming>`,
-    `        <bpmn:outgoing>${el}_clDone</bpmn:outgoing>`,
+    `        <bpmn:outgoing>${el}_clAggIn</bpmn:outgoing>`,
+    "        <bpmn:multiInstanceLoopCharacteristics>",
+    "          <bpmn:extensionElements>",
+    `            <zeebe:loopCharacteristics ${attr("inputCollection", `=nodeInputs.${el}.claim.targets`)} inputElement="${item}" outputCollection="${cancels}" ${attr("outputElement", outcomeFeel)} />`,
+    "          </bpmn:extensionElements>",
+    // PR #1844 review: the FIRST cancelled target completes the multi-instance (Zeebe completionCondition,
+    // evaluated per finished child), terminating the sibling gates and their open lock warnings, so a
+    // cancel on one held target is never stalled behind another target's unanswered warning.
+    `          <bpmn:completionCondition xsi:type="bpmn:tFormalExpression">${escapeXmlText(outcomeFeel)}</bpmn:completionCondition>`,
+    "        </bpmn:multiInstanceLoopCharacteristics>",
     "      </bpmn:callActivity>",
+    // Fold the per-target outcomes in the caller scope: ANY cancelled target cancels the step.
+    `      <bpmn:intermediateThrowEvent id="${el}_clAgg" name="Any claim cancelled?">`,
+    "        <bpmn:extensionElements>",
+    "          <zeebe:ioMapping>",
+    `            <zeebe:output ${attr("source", `=${anyCancelled}`)} target="${cancelled}" />`,
+    `            <zeebe:output ${attr("source", `=if (${anyCancelled}) then "${AGENT_SKIPPED_STATUS}" else null`)} target="status" />`,
+    "          </zeebe:ioMapping>",
+    "        </bpmn:extensionElements>",
+    `        <bpmn:incoming>${el}_clAggIn</bpmn:incoming>`,
+    `        <bpmn:outgoing>${el}_clDone</bpmn:outgoing>`,
+    "      </bpmn:intermediateThrowEvent>",
+    flow(`${el}_clAggIn`, `${el}_claim`, `${el}_clAgg`),
     `      <bpmn:exclusiveGateway id="${el}_clGw" name="claim cancelled?" default="${el}_clOk">`,
     `        <bpmn:incoming>${el}_clDone</bpmn:incoming>`,
     `        <bpmn:outgoing>${el}_clOk</bpmn:outgoing>`,
@@ -2946,7 +2987,7 @@ function agentClaimLines(el: string, reservedTargets: readonly string[], contrac
     "      </bpmn:exclusiveGateway>",
     `      <bpmn:sequenceFlow id="${el}_clGo" name="claim" sourceRef="${el}_clNeed" targetRef="${el}_claim"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${escapeXmlText(agentClaimNeededFeel(el))}</bpmn:conditionExpression></bpmn:sequenceFlow>`,
     flow(`${el}_clSkip`, `${el}_clNeed`, `${el}_lock`),
-    flow(`${el}_clDone`, `${el}_claim`, `${el}_clGw`),
+    flow(`${el}_clDone`, `${el}_clAgg`, `${el}_clGw`),
     flow(`${el}_clOk`, `${el}_clGw`, `${el}_lock`),
     // The skip contract is evaluated HERE, in the caller node's scope after the call returns (PR #1792
     // review): an output mapping on the call activity would see the called gate's own variables (e.g. its
@@ -3509,6 +3550,9 @@ function waitBodyLines(el: string, node: Extract<DeliveryNode, { kind: "wait" }>
   // consumer is never released with a null fact. Issue #1028 (PR #1302 review r4958029495): a wait
   // satisfied as SKIPPED publishes null for EVERY emit (and the skip marker), so the typed `waitSkipped`
   // flag bypasses the value-presence checks — otherwise a skipped multi-emit wait polls until escalation.
+  // The cell's in-loop ready exit checks the SAME facts as data (`requiredFacts`): an in-loop
+  // ready-without-facts keeps polling inside the cell; the caller's `_lastGw` re-checks `readyCond`.
+  const requiredFactsFeel = `[${(waitRearm ? [...new Set(emits.map((f) => factSourceVar(node.kind, f)))] : []).map((v) => feelStr(v)).join(", ")}]`;
   const readyCond = escapeXml(
     waitRearm
       ? `=ready = true and (${WAIT_SKIPPED_FEEL} or (${[...new Set(emits.map((f) => factSourceVar(node.kind, f)))].map((v) => `${v} != null`).join(" and ")}))`
@@ -3525,90 +3569,42 @@ function waitBodyLines(el: string, node: Extract<DeliveryNode, { kind: "wait" }>
   ];
   return [
     `      <bpmn:startEvent id="${el}_start"><bpmn:outgoing>${el}_i0</bpmn:outgoing></bpmn:startEvent>`,
-    `      <bpmn:subProcess id="${el}_probeLoop" name="Probe readiness loop: ${name}">`,
+    // Issue #1812 (option b): the probe loop + its `=probeTimeout` bound + the boundary last attempt are a
+    // `callActivity` into the shared `wait-probe` cell; the per-node escalation / validation gate / re-arm
+    // stays HERE in the caller, so `deliveryHuman`'s element-id-derived escalation identity is unchanged.
+    // The per-node FEEL the loop needs (#878 ready-requires-bound-facts) is passed as DATA
+    // (`requiredFacts`), and the cell returns the probe result explicitly (no blanket propagation), so a
+    // parallel sibling's child variables can never leak into this node.
+    `      <bpmn:callActivity id="${el}_probeLoop" name="Probe readiness: ${name}">`,
     "        <bpmn:extensionElements>",
+    `          <zeebe:calledElement processId="${WAIT_PROBE_PROCESS_ID}" propagateAllChildVariables="false" />`,
     "          <zeebe:ioMapping>",
-    // Seed the probe result INTO the probeLoop scope (issue #1055): polls loop inside this ONE scope
-    // (`_task` → `_gw` → `_waitPoll` → `_task`), so each poll's `ready`/`detail`/`observed` overwrites
-    // the latest value HERE instead of escaping to the shared run root — where progress cannot attribute
-    // it to this node. The `ready?` gateway reads `ready` only after `_task` writes it (the job writes
-    // the nearest declaring scope = this one), so the null seed never shadows the gateway.
-    '            <zeebe:input source="=null" target="ready" />',
-    '            <zeebe:input source="=null" target="detail" />',
-    '            <zeebe:input source="=null" target="observed" />',
-    '            <zeebe:input source="=null" target="waitSkipped" />',
-    '            <zeebe:output source="=ready" target="ready" />',
+    `            <zeebe:input ${attr("source", `=${requiredFactsFeel}`)} target="requiredFacts" />`,
+    `            <zeebe:input ${attr("source", `=${feelStr(el)}`)} target="nodeElement" />`,
+    // The node's resolved probe config is passed explicitly (a called instance must not depend on
+    // implicit parent-variable propagation).
+    '            <zeebe:input source="=gateKey" target="gateKey" />',
+    '            <zeebe:input source="=probe" target="probe" />',
+    '            <zeebe:input source="=probeTimeout" target="probeTimeout" />',
+    '            <zeebe:input source="=probePollEvery" target="probePollEvery" />',
+    '            <zeebe:output source="=if (is defined(ready)) then ready else null" target="ready" />',
     '            <zeebe:output source="=if (is defined(detail)) then detail else null" target="detail" />',
     '            <zeebe:output source="=if (is defined(resolvedArtifact)) then resolvedArtifact else null" target="resolvedArtifact" />',
     '            <zeebe:output source="=if (is defined(mergedSha)) then mergedSha else null" target="mergedSha" />',
     '            <zeebe:output source="=if (is defined(prCount)) then prCount else null" target="prCount" />',
     // The `pr` kind's `released` match (#1493) binds the release tag that shipped the merge commit.
-    ...(node.wait.kind.trim() === "pr"
-      ? ['            <zeebe:output source="=if (is defined(releasedTag)) then releasedTag else null" target="releasedTag" />']
-      : []),
-    // The `issue` kind's `closed-by-pr-merged` match (#997) binds the closing PR as a `pr`-typed
-    // fact — lift it out of the gate scope exactly like `mergedSha`/`prCount` so a downstream
-    // `wait[pr]`/agent can consume it (the canonical "hand the PR on" shape). Lifted ONLY for an `issue` wait under a DEDICATED name (`closingPr`, never the bare shared `pr`
-    // that agents/converge connectors and parallel siblings also write), so a non-issue wait cannot
-    // clobber an enclosing `pr` and the emit can only read this probe's own bind.
-    ...(node.wait.kind.trim() === "issue"
-      ? ['            <zeebe:output source="=if (is defined(closingPr)) then closingPr else null" target="closingPr" />']
-      : []),
+    ...(node.wait.kind.trim() === "pr" ? ['            <zeebe:output source="=if (is defined(releasedTag)) then releasedTag else null" target="releasedTag" />'] : []),
+    // The `issue` kind's `closed-by-pr-merged` match (#997) binds the closing PR under the DEDICATED
+    // `closingPr` name (never the bare shared `pr`), lifted ONLY for an `issue` wait.
+    ...(node.wait.kind.trim() === "issue" ? ['            <zeebe:output source="=if (is defined(closingPr)) then closingPr else null" target="closingPr" />'] : []),
     '            <zeebe:output source="=if (is defined(observed)) then observed else null" target="observed" />',
     '            <zeebe:output source="=if (is defined(waitSkipped)) then waitSkipped else null" target="waitSkipped" />',
     "          </zeebe:ioMapping>",
     "        </bpmn:extensionElements>",
     `        <bpmn:incoming>${el}_i0</bpmn:incoming>`,
     ...(waitRearm ? [`        <bpmn:incoming>${el}_i5</bpmn:incoming>`] : []),
-    `        <bpmn:outgoing>${el}_i1</bpmn:outgoing>`,
-    `        <bpmn:startEvent id="${el}_loopStart"><bpmn:outgoing>${el}_li0</bpmn:outgoing></bpmn:startEvent>`,
-    `        <bpmn:serviceTask id="${el}_task" name="Probe readiness: ${name}">`,
-    "          <bpmn:extensionElements>",
-    `            <zeebe:taskDefinition type="${DELEGATE_TASK_TYPE.wait}" />`,
-    "            <zeebe:properties>",
-    '              <zeebe:property name="io.nanobpm.dataEnvelope.in" value="ReadinessProbeIn" />',
-    '              <zeebe:property name="io.nanobpm.dataEnvelope.out" value="ReadinessProbeOut" />',
-    "            </zeebe:properties>",
-    "          </bpmn:extensionElements>",
-    `          <bpmn:incoming>${el}_li0</bpmn:incoming>`,
-    `          <bpmn:incoming>${el}_li4</bpmn:incoming>`,
-    `          <bpmn:outgoing>${el}_li1</bpmn:outgoing>`,
-    "        </bpmn:serviceTask>",
-    `        <bpmn:exclusiveGateway id="${el}_gw" name="ready?" default="${el}_li3">`,
-    `          <bpmn:incoming>${el}_li1</bpmn:incoming>`,
-    `          <bpmn:outgoing>${el}_li2</bpmn:outgoing>`,
-    `          <bpmn:outgoing>${el}_li3</bpmn:outgoing>`,
-    "        </bpmn:exclusiveGateway>",
-    `        <bpmn:intermediateCatchEvent id="${el}_waitPoll" name="Wait poll interval">`,
-    `          <bpmn:incoming>${el}_li3</bpmn:incoming>`,
-    `          <bpmn:outgoing>${el}_li4</bpmn:outgoing>`,
-    `          <bpmn:timerEventDefinition id="${el}_pollTed"><bpmn:timeDuration xsi:type="bpmn:tFormalExpression">=probePollEvery</bpmn:timeDuration></bpmn:timerEventDefinition>`,
-    "        </bpmn:intermediateCatchEvent>",
-    `        <bpmn:endEvent id="${el}_loopEnd"><bpmn:incoming>${el}_li2</bpmn:incoming></bpmn:endEvent>`,
-    flow(`${el}_li0`, `${el}_loopStart`, `${el}_task`),
-    flow(`${el}_li1`, `${el}_task`, `${el}_gw`),
-    `      <bpmn:sequenceFlow id="${el}_li2" name="ready" sourceRef="${el}_gw" targetRef="${el}_loopEnd"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${readyCond}</bpmn:conditionExpression></bpmn:sequenceFlow>`,
-    `        <bpmn:sequenceFlow id="${el}_li3" name="not ready" sourceRef="${el}_gw" targetRef="${el}_waitPoll" />`,
-    flow(`${el}_li4`, `${el}_waitPoll`, `${el}_task`),
-    "      </bpmn:subProcess>",
-    `      <bpmn:boundaryEvent id="${el}_be" name="Gate timed out" attachedToRef="${el}_probeLoop">`,
-    `        <bpmn:outgoing>${el}_i2</bpmn:outgoing>`,
-    `        <bpmn:timerEventDefinition id="${el}_ted"><bpmn:timeDuration xsi:type="bpmn:tFormalExpression">=probeTimeout</bpmn:timeDuration></bpmn:timerEventDefinition>`,
-    "      </bpmn:boundaryEvent>",
-    `      <bpmn:serviceTask id="${el}_lastAttempt" name="Probe readiness at boundary: ${name}">`,
-    "        <bpmn:extensionElements>",
-    `          <zeebe:taskDefinition type="${DELEGATE_TASK_TYPE.wait}" />`,
-    "          <zeebe:properties>",
-    '            <zeebe:property name="io.nanobpm.dataEnvelope.in" value="ReadinessProbeIn" />',
-    '            <zeebe:property name="io.nanobpm.dataEnvelope.out" value="ReadinessProbeOut" />',
-    "          </zeebe:properties>",
-    "          <zeebe:ioMapping>",
-    '            <zeebe:input source="=true" target="lastAttempt" />',
-    "          </zeebe:ioMapping>",
-    "        </bpmn:extensionElements>",
-    `        <bpmn:incoming>${el}_i2</bpmn:incoming>`,
     `        <bpmn:outgoing>${el}_i6</bpmn:outgoing>`,
-    "      </bpmn:serviceTask>",
+    "      </bpmn:callActivity>",
     `      <bpmn:exclusiveGateway id="${el}_lastGw" name="ready after boundary?" default="${el}_i4">`,
     `        <bpmn:incoming>${el}_i6</bpmn:incoming>`,
     `        <bpmn:outgoing>${el}_i7</bpmn:outgoing>`,
@@ -3633,11 +3629,9 @@ function waitBodyLines(el: string, node: Extract<DeliveryNode, { kind: "wait" }>
     // human stop, no `_i5` escalation-return flow); on `escalate` it parks on the escalation task,
     // which returns via `_i5`. A RESUMABLE escalation routes `_i5` to its validation gate (not straight
     // to the end), so a value-less/invalid resume can never bypass the gate (PR #876 review).
-    `      <bpmn:endEvent id="${el}_end"><bpmn:incoming>${el}_i1</bpmn:incoming>${continueOnTimeout ? `<bpmn:incoming>${el}_i4</bpmn:incoming>` : waitResumed ? `<bpmn:incoming>${esc}Vok</bpmn:incoming>` : waitRearm ? "" : `<bpmn:incoming>${el}_i5</bpmn:incoming>`}<bpmn:incoming>${el}_i7</bpmn:incoming></bpmn:endEvent>`,
+    `      <bpmn:endEvent id="${el}_end">${continueOnTimeout ? `<bpmn:incoming>${el}_i4</bpmn:incoming>` : waitResumed ? `<bpmn:incoming>${esc}Vok</bpmn:incoming>` : waitRearm ? "" : `<bpmn:incoming>${el}_i5</bpmn:incoming>`}<bpmn:incoming>${el}_i7</bpmn:incoming></bpmn:endEvent>`,
     flow(`${el}_i0`, `${el}_start`, `${el}_probeLoop`),
-    flow(`${el}_i1`, `${el}_probeLoop`, `${el}_end`),
-    flow(`${el}_i2`, `${el}_be`, `${el}_lastAttempt`),
-    flow(`${el}_i6`, `${el}_lastAttempt`, `${el}_lastGw`),
+    flow(`${el}_i6`, `${el}_probeLoop`, `${el}_lastGw`),
     `      <bpmn:sequenceFlow id="${el}_i7" name="ready" sourceRef="${el}_lastGw" targetRef="${el}_end"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${readyCond}</bpmn:conditionExpression></bpmn:sequenceFlow>`,
     `      <bpmn:sequenceFlow id="${el}_i4" name="not ready" sourceRef="${el}_lastGw" targetRef="${continueOnTimeout ? `${el}_end` : esc}" />`,
     ...(continueOnTimeout ? [] : [flow(`${el}_i5`, esc, waitResumed ? `${esc}Vg` : waitRearm ? `${el}_probeLoop` : `${el}_end`)]),

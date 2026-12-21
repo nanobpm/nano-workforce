@@ -32,6 +32,7 @@ import {
 } from "./agentic/transcript-url.ts";
 import type { DeliveryGraph } from "../nano-generated/api-io.d.ts";
 import { isDeliveryEscalationTwin } from "./deliveryHuman.ts";
+import { deployWaitProbeCell } from "../test/waitProbeCell.ts";
 
 /** A graph exercising the full node-kind matrix: `agent` (a named `senior:*` job), `wait` (the
  *  `pr.readiness-probe` poll gate), `human` (a user task), and `connector` (the delivery-connector
@@ -64,6 +65,8 @@ const MAX_ROUNDS = 16;
  *  compiled agent cell's post-agent capture completes like the production host worker does. */
 async function engineWithFrictionCapture(): Promise<Awaited<ReturnType<typeof createWasmEngineClient>>> {
   const engine = await createWasmEngineClient();
+  // Issue #1812: every compiled wait node calls the shared `wait-probe` cell.
+  await deployWaitProbeCell(engine);
   await engine.registerWorker(CAPTURE_FRICTION_JOB_TYPE, async () => ({}));
   // Issue #1348: a repo-scoped agent step acquires/releases its repo lock; grant it immediately so
   // tests that run against a repository (not repoless) reach the step's work.

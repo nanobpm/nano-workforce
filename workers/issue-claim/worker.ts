@@ -28,6 +28,10 @@ interface In {
    *  gate instance — the caller's later release matches it, and a delayed job from a cancelled caller is
    *  fenced against the run's current instance (PR #1792 review). */
   claimForCaller?: unknown;
+  /** How many instances above the claim job's own the acting run sits (issue #1795): absent means the
+   *  gate's direct caller (1). An implement-cell slice's gate passes 2, so an adopted sub-issue's claim
+   *  binds to the PLAN instance (gate → implement-cell → plan-fanout) its `plan:<planKey>` key names. */
+  claimCallerDepth?: unknown;
 }
 
 export interface ClaimOut extends Record<string, unknown> {
@@ -120,25 +124,45 @@ async function runPrClaim(io: ClaimIo, repo: string, vars: In, ledger?: ClaimLed
 /** Reads an instance's immediate parent (the claim gate's caller); `null` when it cannot be resolved. */
 export type ParentInstanceOf = (processInstanceKey: string) => Promise<string | null>;
 
-/** The instance a claim job acts for: its own, or — for a claim-gate job — its CALLER's. A gate job whose
- *  caller cannot be resolved FAILS (the engine retries it), never acquires unfenced (PR #1792 review). */
+/** The instance a claim job acts for: its own, or — for a claim-gate job — its CALLER's (`claimCallerDepth`
+ *  levels up, default 1). A gate job whose caller cannot be resolved FAILS (the engine retries it), never
+ *  acquires unfenced (PR #1792 review). */
 export async function claimInstanceOf(job: { processInstanceKey?: unknown; variables: In }, parentOf: ParentInstanceOf | undefined): Promise<string> {
   const own = String(job.processInstanceKey);
   if (job.variables.claimForCaller !== true) return own;
-  const parent = parentOf ? await parentOf(own) : null;
-  if (!parent) throw new Error(`pr.issue-claim: cannot resolve the caller of claim-gate instance ${own}; retrying`);
-  return parent;
+  return await ancestorInstanceOf(own, callerDepthOf(job.variables.claimCallerDepth, 1), parentOf, "pr.issue-claim");
+}
+
+/** A positive integer `claimCallerDepth`, else `fallback`. */
+export function callerDepthOf(raw: unknown, fallback: number): number {
+  const n = typeof raw === "number" ? raw : Number(raw);
+  return raw != null && Number.isInteger(n) && n >= 0 && n <= 8 ? n : fallback;
+}
+
+/** The instance `depth` parents above `own` (0 = `own`). Throws when an ancestor cannot be resolved, so
+ *  the engine retries the job rather than acting for the wrong instance. */
+export async function ancestorInstanceOf(own: string, depth: number, parentOf: ParentInstanceOf | undefined, jobType: string): Promise<string> {
+  let at = own;
+  for (let i = 0; i < depth; i++) {
+    const parent = parentOf ? await parentOf(at) : null;
+    if (!parent) throw new Error(`${jobType}: cannot resolve the caller of instance ${at}; retrying`);
+    at = parent;
+  }
+  return at;
+}
+
+/** The engine-backed {@link ParentInstanceOf}, or undefined without an engine. */
+export function engineParentOf(engine: { searchProcessInstances(q: { processInstanceKeys: string[] }): Promise<{ parentProcessInstanceKey?: string | null }[]> } | undefined): ParentInstanceOf | undefined {
+  if (!engine) return undefined;
+  return async (key) => {
+    const [row] = await engine.searchProcessInstances({ processInstanceKeys: [key] });
+    return row?.parentProcessInstanceKey ?? null;
+  };
 }
 
 export function makeHandler(io: () => ClaimIo): AppJobHandler<In, ClaimOut> {
   return async (job, app) => {
-    const parentOf: ParentInstanceOf | undefined = app?.engine
-      ? async (key) => {
-          const [row] = await app.engine.searchProcessInstances({ processInstanceKeys: [key] });
-          return row?.parentProcessInstanceKey ?? null;
-        }
-      : undefined;
-    const instance = await claimInstanceOf(job, parentOf);
+    const instance = await claimInstanceOf(job, engineParentOf(app?.engine));
     const out = await runClaim(io(), job.variables, app?.data ? dbClaimLedger(app.data) : undefined, instance);
     if (out.claimOutcome === "unknown") app?.log?.warn("issue-claim: claim could not be evaluated; continuing", { repo: job.variables.repo, issueNumber: job.variables.issueNumber });
     else app?.log?.info("issue-claim", { repo: job.variables.repo, issueNumber: job.variables.issueNumber, outcome: out.claimOutcome });

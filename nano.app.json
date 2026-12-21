@@ -529,6 +529,9 @@
     "label": "Nano Workforce",
     "icon": "assets/icon.svg"
   },
+  "agentic": {
+    "mode": "secure"
+  },
   "api": {
     "spec": "openapi.yaml",
     "dir": "operations",
