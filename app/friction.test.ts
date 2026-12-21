@@ -1730,11 +1730,12 @@ test("#1499 review: every page — already swept or not — is charged against t
     const tie = Date.parse("2026-01-01T12:00:00.000Z");
     const total = (AGENT_INSTANCE_MAX_PAGES + 2) * AGENT_INSTANCE_PAGE_SIZE;
     const { engine, requests } = bigEngine(total, tie, { stepMs: 0 });
-    await collectFriction({ data, engine, sweepKey: "S1", now: new Date("2026-01-02T00:00:00.000Z"), config: CONFIG, baseUrl: "http://h" });
+    await collectFriction({ data, engine, sweepKey: "S1", now: new Date("2026-01-01T12:30:00.000Z"), config: CONFIG, baseUrl: "http://h" });
     const before = requests.length;
     const warns: { msg: string; meta?: Record<string, unknown> }[] = [];
     const log = { warn: (msg: string, meta?: Record<string, unknown>) => warns.push({ msg, meta }) };
-    const second = await collectFriction({ data, engine, sweepKey: "S2", now: new Date("2026-01-02T01:00:00.000Z"), config: CONFIG, baseUrl: "http://h", log });
+    const second = await collectFriction({ data, engine, sweepKey: "S2", now: new Date("2026-01-01T13:00:00.000Z"), config: CONFIG, baseUrl: "http://h", log });
+    // Clocks stay within BACKLOG_LAG_MS (#1831), so this exercises the normal page budget.
     // The re-listed, already-swept tie pages are NOT free: the whole sweep stays within the ceiling.
     assert(requests.length - before <= AGENT_INSTANCE_MAX_PAGES + AGENT_INSTANCE_OVERLAP_MAX_PAGES, `read ${requests.length - before} pages`);
     assertEquals(second.runsSwept, 0);

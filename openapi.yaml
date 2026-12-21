@@ -405,6 +405,24 @@ components:
             description: "One row per in-flight PR (`kind: pr`), then per in-flight delivery-graph run (`kind: delivery`), then per follow-up parked behind an unmerged parent PR (`kind: parked`)."
         page:
           $ref: "#/components/schemas/ListPage"
+        friction:
+          type: object
+          additionalProperties: false
+          required:
+            - watermark
+            - lagMs
+          description: >-
+            The friction sweep's catch-up state (issue #1831): the watermark (last swept instant) and
+            how far it lags now. While the lag exceeds 6h the sweep reads a larger page budget.
+          properties:
+            watermark:
+              type: string
+              nullable: true
+              description: The last swept instant; null before the first sweep.
+            lagMs:
+              type: integer
+              nullable: true
+              description: now − watermark in milliseconds; null before the first sweep.
         version:
           type: object
           additionalProperties: false
