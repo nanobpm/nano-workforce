@@ -265,7 +265,7 @@ for (const [name, closeScript] of [
   });
 }
 
-test("ensureFreshHeadRun reopen: a gh-reported (non-killed) failure after GitHub applied the close is reconciled, confirmed and reopened — PR #1673 review", async () => {
+test("ensureFreshHeadRun reopen: an ambiguous close failure followed by a CLOSED state (ours or a same-account manual close) is unconfirmed — never confirmed or reopened (PR #1780 review)", async () => {
   await withFakeGh(
     false,
     async () => {
@@ -281,7 +281,7 @@ test("ensureFreshHeadRun reopen: a gh-reported (non-killed) failure after GitHub
       }, async () => {
         confirmed = true;
       });
-      assertEquals([res, confirmed, reopened], [true, true, true]);
+      assertEquals([res, confirmed, reopened], ["unconfirmed", false, false]);
     },
     {
       closeScript: `case "$*" in "pr close"*) echo 'read: connection reset by peer' >&2; exit 1 ;; "pr view 7 --repo acme/widgets --json state,closedAt") echo "{\\"state\\":\\"CLOSED\\",\\"closedAt\\":\\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\\"}"; exit 0 ;; esac`,

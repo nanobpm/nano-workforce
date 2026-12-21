@@ -4031,8 +4031,11 @@ async function ensureFreshHeadRunUnfenced(
         // "unconfirmed" (not disproven): the caller keeps its intent marker for escalation.
         if (!isAmbiguousCloseFailure(close.stderr, close.timedOut)) return false;
         const landed = await closedSince(n, repo, closeStarted - CLOSE_EVIDENCE_SKEW_MS);
-        if (landed === null) return "unconfirmed";
-        if (!landed) return false;
+        if (landed === false) return false;
+        // PR #1780 review: a recent CLOSED state (or a same-account close event) cannot prove the close
+        // was nwf's — a person on the same account may have closed it while the write was in flight. An
+        // ambiguous write never authorizes a reopen: report "unconfirmed" so the caller escalates.
+        return "unconfirmed";
       }
       const closedSinceMs = closeStarted - CLOSE_EVIDENCE_SKEW_MS;
       // PR #1780 review: pin the exact close event nwf just made, so recovery is bound to it (not a window).
