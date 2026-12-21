@@ -106,7 +106,17 @@ function remoteUpgrade(gatewayPort: number, app: string, token: string): Promise
         buf = Buffer.concat([buf, chunk]);
         tryClose();
       });
-      socket.on("error", () => undefined);
+      // A socket error or a disconnect without a close frame is NOT an accepted connection: settle
+      // early with a distinct outcome so the good-token assertion fails instead of the timer
+      // resolving a broken gateway-to-app link as "opened".
+      const terminated = (why: string): void => {
+        clearTimeout(settle);
+        socket.destroy();
+        ok({ opened: true, closeCode: null, closeReason: `terminated before settle: ${why}` });
+      };
+      socket.on("error", (err: Error) => terminated(`error ${err.message}`));
+      socket.on("end", () => terminated("end"));
+      socket.on("close", () => terminated("close"));
       tryClose();
     });
     req.on("error", fail);
