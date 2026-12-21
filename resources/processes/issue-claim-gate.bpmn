@@ -12,6 +12,8 @@
           <nano:extend name="escalationAssignee" type="string" optional="true" />
           <nano:extend name="claimWaitTimeout" type="string" optional="true" />
           <nano:extend name="claimCallerDepth" type="integer" optional="true" />
+          <nano:extend name="issueClaimedByUs" type="boolean" optional="true" />
+          <nano:extend name="claimTakeover" type="boolean" optional="true" />
         </nano:shape>
       </nano:shapes>
     </bpmn:extensionElements>
