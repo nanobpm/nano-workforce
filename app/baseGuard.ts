@@ -120,7 +120,9 @@ export async function bindLandingEvidence(
 export function unprovenLandingQuestion(repo: string, prNumber: number, oldBase: string, defaultBranch: string, cutoff: string): string {
   return (
     `Dead-end base: this PR targets '${oldBase}', which has a merged PR, but no merged PR from '${oldBase}' contains this PR's ` +
-    `fork point ${cutoff} — the branch name was reused, or '${oldBase}' was force-pushed/rebased before it landed. ` +
+    `fork point ${cutoff}, so its landing could not be proven. Possible causes: the branch name may have been reused, '${oldBase}' may ` +
+    `have been force-pushed or rebased before it landed, the PR commit history may be unreadable or truncated, or '${oldBase}' ` +
+    `may have had no commits of its own. ` +
     `The merge loop will not retarget or replay it on unproven evidence. Retarget it (gh pr edit ${prNumber} --repo ${shq(repo)} --base <branch>), ` +
     `make sure it contains only its own commits on top of '${defaultBranch}' (or the new base), then reply to retry.`
   );

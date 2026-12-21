@@ -257,6 +257,13 @@ test("#1777: a parent rewritten before its squash-merge (cutoff is not one of it
   const rewritten = ["1".repeat(40), "2".repeat(40)];
   assertEquals(await bindLandingEvidence({ prs, cutoff: MAIN_EARLIER, defaultBranch: "main" }, async () => rewritten), "unproven");
   assertEquals(unprovenLandingQuestion("o/r", 7, "feat/x", "main", MAIN_EARLIER).startsWith("Dead-end base:"), true);
+  {
+    const q = unprovenLandingQuestion("o/r", 7, "feat/x", "main", MAIN_EARLIER);
+    assertEquals(q.includes("was reused"), false);
+    assertEquals(/unreadable/.test(q), true);
+    assertEquals(q.includes("could not be proven"), true);
+    assertEquals(q.includes("gh pr edit 7"), true);
+  }
 });
 
 test("#1777: the revision containing the cutoff merged into main is landed; unreadable evidence fails closed", async () => {
