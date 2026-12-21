@@ -8,7 +8,7 @@
 //     with path-qualified errors forwarded verbatim from the validator,
 //   • the trust bound — every node inlines an embedded subProcess whose inner body delegates to an
 //     allowlisted engine-native worker (serviceTask `type`) or user task (human); no scriptTask/
-//     callActivity ever appears (call activities are a no-op on the pinned WASM engine, ADR 0005 S4),
+//     callActivity appears yet (the shared cells don't carry per-node delivery semantics — tracked from #593),
 //   • fan-in / fan-out / multi-root / multi-leaf → explicit parallel gateways,
 //   • humanNodes[] and sideEffects[] extraction.
 import { test } from "node:test";
@@ -145,8 +145,8 @@ test("determinism: the same JSON always yields byte-identical bpmn/diagram/resol
 test("trust bound: every node inlines an embedded subProcess delegating to an allowlisted body — no other activity type", async () => {
   const r = await compileOk(RELEASE_RUNBOOK);
   // Each of the 4 nodes compiles to an EMBEDDED subProcess; wait adds one nested retry-loop subProcess and
-  // the agent one nested work-SLA subProcess, #1016, and one nested repo-lock acquire subProcess, #1348 (call activities are a no-op on the pinned WASM
-  // engine, so delegation is an inlined subProcess sharing the parent scope — never a callActivity).
+  // the agent one nested work-SLA subProcess, #1016, and one nested repo-lock acquire subProcess, #1348 (delegation is an inlined subProcess sharing the parent
+  // scope — no callActivity until the shared cells carry the per-node semantics, tracked from #593).
   assertEquals((r.bpmn.match(/<bpmn:callActivity/g) ?? []).length, 0);
   assertEquals((r.bpmn.match(/<bpmn:subProcess /g) ?? []).length, 7);
   assert(!r.bpmn.includes("<bpmn:scriptTask"), "no script task is ever emitted");

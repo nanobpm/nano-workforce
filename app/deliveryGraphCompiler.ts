@@ -286,11 +286,15 @@ export function agentEnrollmentTarget(agent: { converge?: boolean; merge?: boole
 }
 
 /** The engine-native BODY every node kind delegates to (Decision 2 — the graph SCHEDULES, it does not
- * re-implement execution). Each node compiles to an EMBEDDED `bpmn:subProcess` (call activities are a
- * no-op on the pinned WASM engine — the child is never instantiated — so, like the rest of the
- * codebase, `plan-fanout`'s `readiness-preflight` included, delegation is an inlined subProcess that
- * shares the parent variable scope). The inner task delegates to a real, already-registered worker /
- * user-task body:
+ * re-implement execution). Each node compiles to an EMBEDDED `bpmn:subProcess` that shares the parent
+ * variable scope. This is a deliberate per-node choice, NOT an engine constraint: `callActivity`
+ * executes on both the testkit WASM engine and the deployed broker (`feature.bpmn` calls
+ * `implement-cell`/`converge-cell`). The node bodies stay inline because the shared cells (#591) do not
+ * yet carry the per-node semantics a delivery graph compiles in — multi-emit fail-closed re-arm (#878),
+ * `onTimeout: continue` (#462), value-resumable escalation gates (#876), node-local scope isolation and
+ * live per-node progress attribution (#1055), and run-unique ledger-deduped PR enrollment (#962). The
+ * cell generalisation that lets the compiler call them is tracked from #593 (#1812–#1815). The inner task delegates to
+ * a real, already-registered worker / user-task body:
  *   • `agent`     → the `senior:*` job the node names (the implementation-task body).
  *   • `wait`      → the `pr.readiness-probe` service task (the reusable ReadinessProbe poll gate; the
  *                   `pr` kind is S2). Polling its own target is what makes an unrelated upstream event
@@ -1902,9 +1906,9 @@ export function graphCarriesRedactedSecrets(graph: DeliveryGraph): boolean {
 }
 
 /** Render one node as an EMBEDDED `bpmn:subProcess` — the engine-native delegation unit (Decision 2).
- * Call activities are a no-op on the pinned WASM engine (the child is never instantiated), so — like
- * `plan-fanout`'s `readiness-preflight` — every node inlines a subProcess that shares the parent
- * variable scope. A single outer in/out keeps the compiler's fan-out/fan-in topology clean; the
+ * Every node inlines a subProcess that shares the parent variable scope (see {@link DELEGATE_TASK_TYPE}
+ * for why the bodies are not yet `callActivity` calls into the shared cells — a semantic gap, not the
+ * since-lifted WASM `callActivity` constraint). A single outer in/out keeps the compiler's fan-out/fan-in topology clean; the
  * subProcess's own `zeebe:ioMapping` (a) seeds the body its config from `nodeInputs.<element>` (runner-
  * set), (b) threads late-binding `boundFacts` from upstream producers' emitted-fact variables, and (c)
  * publishes this node's declared emits into flat `<element>_<fact>` variables a downstream consumer
