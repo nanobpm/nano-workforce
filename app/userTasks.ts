@@ -160,10 +160,13 @@ export const ISSUE_CLAIM_ESCALATION_ELEMENT = "issue-claim-escalation";
 
 /** Pure: the question line for an {@link ISSUE_CLAIM_ESCALATION_ELEMENT} task, naming the issue, its
  *  current holder(s) and the run. */
-export function issueClaimEscalationQuestion(issue?: string | null, holders?: string | null, run?: string | null): string {
+export function issueClaimEscalationQuestion(issue?: string | null, holders?: string | null, run?: string | null, blocker?: string | null): string {
   const i = typeof issue === "string" && issue.trim() ? issue.trim() : "This run's issue";
   const h = typeof holders === "string" && holders.trim() ? holders.trim() : "other GitHub logins";
   const r = typeof run === "string" && run.trim() ? ` (run ${run.trim()})` : "";
+  // A PR held by one of its closing issues (issue #1667): name that issue as the claim, not the PR.
+  const b = typeof blocker === "string" && blocker.trim() ? blocker.trim() : "";
+  if (b) return `${i} closes ${b}, which is assigned to ${h}, so another instance or person has claimed it${r}. Take over, wait for it to be unassigned, or cancel the run.`;
   return `${i} is assigned to ${h}, so another instance or person has claimed it${r}. Take over, wait for it to be unassigned, or cancel the run.`;
 }
 

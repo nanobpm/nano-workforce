@@ -3,7 +3,8 @@
 // pass, and — when it cannot — escalates instead of abandoning the PR.
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
-import { isAmbiguousCloseFailure, type PrState, reopenPullRequestWithRetry } from "./github.ts";
+import { classifyLastCloser, findOwnCloseEventId, isAmbiguousCloseFailure, type PrState, reopenPullRequestWithRetry } from "./github.ts";
+import { withCloser } from "../test/reopenCloserGh.ts";
 import { closeIntentDb } from "../test/closeIntentDb.ts";
 import { parseMergeProtocol } from "./mergeProtocol.ts";
 import { maybeEnsureFreshHeadRun } from "./mergeStage.ts";
@@ -66,12 +67,12 @@ test("reopenPullRequestWithRetry: a reopen that fails once then succeeds leaves 
     sleep: async (ms) => {
       sleeps.push(ms);
     },
-    gh: async (args) => {
+    gh: withCloser(async (args) => {
       calls.push(args.slice(0, 2).join(" "));
       if (args[1] === "reopen" && reopens++ === 0) throw new Error("HTTP 502");
       if (args[1] === "view") return JSON.stringify({ state: "CLOSED" });
       return "";
-    },
+    }),
   });
   assertEquals(ok, true);
   assertEquals(calls, ["pr reopen", "pr view", "pr reopen"]);
@@ -81,10 +82,10 @@ test("reopenPullRequestWithRetry: a reopen that fails once then succeeds leaves 
 test("reopenPullRequestWithRetry: a failed reopen whose request landed counts as open", async () => {
   const ok = await reopenPullRequestWithRetry("o/r", 1, {
     sleep: async () => {},
-    gh: async (args) => {
+    gh: withCloser(async (args) => {
       if (args[1] === "reopen") throw new Error("timeout");
       return JSON.stringify({ state: "OPEN" });
-    },
+    }),
   });
   assertEquals(ok, true);
 });
@@ -97,10 +98,10 @@ test("reopenPullRequestWithRetry: a reopen that always fails reports false after
     sleep: async (ms) => {
       sleeps.push(ms);
     },
-    gh: async (args) => {
+    gh: withCloser(async (args) => {
       if (args[1] === "reopen") throw new Error("rate limited");
       return JSON.stringify({ state: "CLOSED" });
-    },
+    }),
   });
   assertEquals(ok, false);
   assertEquals(sleeps, [5, 10]);
@@ -116,33 +117,44 @@ function db(seed: Partial<PullRequest> = {}) {
   const d = closeIntentDb([{ pr_key: KEY, process_key: pr.process_key == null ? null : String(pr.process_key), status: pr.status, fresh_head_run_head: pr.fresh_head_run_head }]);
   return { ...d, seed: pr };
 }
-function seedIntent(d: { db: { prepare: (s: string) => { run: (...a: string[]) => unknown } } }, state: string, head: string, requestedAt = "2000-01-01T00:00:00.000Z") {
-  d.db.prepare(`INSERT INTO pr_close_intents (pr_key, state, head, requested_at, updated_at) VALUES (?, ?, ?, ?, ?)`).run(KEY, state, head, requestedAt, requestedAt);
+// A confirmed close is seeded WITH close evidence (PR #1780) unless `evidence` is null.
+function seedIntent(
+  d: { db: { prepare: (s: string) => { run: (...a: (string | number | null)[]) => unknown } } },
+  state: string,
+  head: string,
+  requestedAt = "2000-01-01T00:00:00.000Z",
+  evidence: { since: number; id?: number } | null = state === "closed-observed" ? { since: 1000 } : null,
+) {
+  d.db
+    .prepare(`INSERT INTO pr_close_intents (pr_key, state, head, requested_at, updated_at, closed_since_ms, closed_event_id) VALUES (?, ?, ?, ?, ?, ?, ?)`)
+    .run(KEY, state, head, requestedAt, requestedAt, evidence?.since ?? null, evidence?.id ?? null);
 }
 const run = (
   d: ReturnType<typeof db>,
   st: PrState,
   ensure: Ensure,
-  reopen: (r: string, n: number) => Promise<boolean> = async () => true,
+  reopen: Parameters<typeof maybeEnsureFreshHeadRun>[11] = async () => true,
   readOpen: (r: string, n: number) => Promise<boolean> = async () => true,
 ) => maybeEnsureFreshHeadRun(d.data, "o/r", 1, KEY, REOPEN, "waiting", st, d.seed, ensure, async () => false, async () => 0, reopen, readOpen);
 
 test("maybeEnsureFreshHeadRun: a close whose reopen failed leaves a closed-observed intent", async () => {
   const d = db();
-  const ret = await run(d, state(), async (_r, _n, act, _c, _v, onClosing) => {
+  const ret = await run(d, state(), async (_r, _n, act, _c, _v, onClosing, _o, onClosed) => {
     assertEquals(act, "reopen");
     await onClosing?.();
+    await onClosed?.(1000, 77);
     return "closed";
   });
   assertEquals(ret, false);
-  assertEquals([d.intent(KEY)?.state, d.intent(KEY)?.head], ["closed-observed", "h1"]);
+  // The close evidence (PR #1780) is recorded with the confirmed close.
+  assertEquals([d.intent(KEY)?.state, d.intent(KEY)?.head, d.intent(KEY)?.closed_since_ms, d.intent(KEY)?.closed_event_id], ["closed-observed", "h1", 1000, 77]);
 });
 
 test("maybeEnsureFreshHeadRun: a successful close+reopen settles the intent and records the head", async () => {
   const d = db();
   const ret = await run(d, state(), async (_r, _n, _a, _c, _v, onClosing, _o, onClosed) => {
     await onClosing?.();
-    await onClosed?.();
+    await onClosed?.(1000);
     return true;
   });
   assertEquals(ret, true);
@@ -232,7 +244,7 @@ test("maybeEnsureFreshHeadRun: a successful reopen fallback replaces its own tog
     actions.push(act);
     if (act !== "reopen") return false;
     await onClosing?.();
-    await onClosed?.();
+    await onClosed?.(1000);
     return true;
   }, async () => false, async () => 2);
   assertEquals([ret, actions], [true, ["toggle", "reopen"]]);
@@ -334,4 +346,202 @@ test("isAmbiguousCloseFailure: a primary/secondary rate-limit refusal is definit
   for (const msg of ["HTTP 403: API rate limit exceeded for user", "HTTP 429: Too Many Requests", "You have exceeded a secondary rate limit"]) {
     assertEquals(isAmbiguousCloseFailure(msg, false), false, msg);
   }
+});
+
+test("reopenPullRequestWithRetry (issue #1346): never reopens a PR a person closed", async () => {
+  const calls: string[] = [];
+  const ok = await reopenPullRequestWithRetry("o/r", 1, {
+    sleep: async () => {},
+    gh: withCloser(async (args) => {
+      calls.push(args.slice(0, 2).join(" "));
+      return "";
+    }, "a-human"),
+  });
+  assertEquals(ok, false);
+  assertEquals(calls, []);
+});
+
+test("reopenPullRequestWithRetry (issue #1346): an unreadable closer fails closed after bounded retries", async () => {
+  const calls: string[] = [];
+  const ok = await reopenPullRequestWithRetry("o/r", 1, {
+    attempts: 2,
+    sleep: async () => {},
+    gh: async (args) => {
+      calls.push(args.slice(0, 2).join(" "));
+      if (args[0] === "api") throw new Error("HTTP 502");
+      return "";
+    },
+  });
+  assertEquals(ok, false);
+  assertEquals(calls.includes("pr reopen"), false);
+});
+
+test("classifyLastCloser (issue #1346): reads the LAST closed event across slurped pages", () => {
+  const ev = [[{ event: "closed", actor: { login: "nwf-operator" } }, { event: "reopened", actor: { login: "x" } }], [{ event: "closed", actor: { login: "Human" } }]];
+  assertEquals(classifyLastCloser(ev, "nwf-operator"), { kind: "other", login: "Human", viewer: "nwf-operator" });
+  assertEquals(classifyLastCloser([[{ event: "closed", actor: { login: "NWF-Operator" } }]], "nwf-operator"), { kind: "self" });
+  assertEquals(classifyLastCloser([[{ event: "labeled" }]], "nwf-operator"), { kind: "unknown" });
+  assertEquals(classifyLastCloser(null, "nwf-operator"), { kind: "unknown" });
+});
+
+test("classifyLastCloser (PR #1780 review): with nwf's close time, a same-account re-close after a reopen is refused", () => {
+  const since = Date.parse("2026-01-01T00:00:00Z");
+  const self = { login: "nwf-operator" };
+  const ours = [[{ event: "closed", actor: self, created_at: "2026-01-01T00:00:01Z" }]];
+  assertEquals(classifyLastCloser(ours, "nwf-operator", since), { kind: "self" });
+  const cycled = [[{ event: "closed", actor: self, created_at: "2026-01-01T00:00:01Z" }, { event: "reopened", actor: self, created_at: "2026-01-01T00:05:00Z" }, { event: "closed", actor: self, created_at: "2026-01-01T00:06:00Z" }]];
+  assertEquals(classifyLastCloser(cycled, "nwf-operator", since).kind, "other");
+  const older = [[{ event: "closed", actor: self, created_at: "2025-12-31T23:00:00Z" }]];
+  assertEquals(classifyLastCloser(older, "nwf-operator", since).kind, "other");
+  assertEquals(classifyLastCloser([[{ event: "closed", actor: self }]], "nwf-operator", since), { kind: "unknown" });
+});
+
+test("classifyLastCloser (PR #1780 review): a reopen BEFORE nwf's close (inside the skew window) is not a cycle", () => {
+  const since = Date.parse("2026-01-01T00:00:05Z");
+  const self = { login: "nwf-operator" };
+  const ev = [[{ event: "reopened", actor: self, created_at: "2026-01-01T00:00:07Z" }, { event: "closed", actor: self, created_at: "2026-01-01T00:00:10Z" }]];
+  assertEquals(classifyLastCloser(ev, "nwf-operator", since), { kind: "self" });
+  // ...but a reopen AFTER nwf's close (then a same-account re-close) inside the same window still is.
+  const cycled = [[{ event: "closed", actor: self, created_at: "2026-01-01T00:00:06Z" }, { event: "reopened", actor: self, created_at: "2026-01-01T00:00:07Z" }, { event: "closed", actor: self, created_at: "2026-01-01T00:00:10Z" }]];
+  assertEquals(classifyLastCloser(cycled, "nwf-operator", since).kind, "other");
+});
+
+test("maybeEnsureFreshHeadRun (PR #1780 review): recovery reopen is bound to the recorded close evidence and guard", async () => {
+  const d = db();
+  seedIntent(d, "closed-observed", "h1", undefined, { since: 4242, id: 9 });
+  const seen: unknown[] = [];
+  await run(d, state({ state: "closed" }), async () => true, async (_r, _n, since, id, stillOwns) => {
+    seen.push(since, id, await stillOwns?.());
+    return false; // refused (a manual re-close): the intent stays, and the NEXT pass is bound again
+  });
+  assertEquals(seen, [4242, 9, true]);
+  assertEquals(d.intent(KEY)?.state, "closed-observed");
+});
+
+test("maybeEnsureFreshHeadRun (PR #1780 review): an evidence-less confirmed close never reopens (fails closed)", async () => {
+  const d = db();
+  seedIntent(d, "closed-observed", "h1", undefined, null);
+  let reopened = false;
+  const ret = await run(d, state({ state: "closed" }), async () => true, async () => {
+    reopened = true;
+    return true;
+  });
+  assertEquals([ret, reopened, d.intent(KEY)?.state], [false, false, "closed-observed"]);
+});
+
+test("maybeEnsureFreshHeadRun (PR #1780 review): a confirmed close with no evidence reported is still recorded, evidence-less", async () => {
+  const d = db();
+  const ret = await run(d, state(), async (_r, _n, _a, _c, _v, onClosing) => {
+    await onClosing?.();
+    return "closed";
+  });
+  assertEquals(ret, false);
+  assertEquals([d.intent(KEY)?.state, d.intent(KEY)?.closed_since_ms], ["closed-observed", null]);
+});
+
+test("maybeEnsureFreshHeadRun (PR #1780 review): the nudge's reopen guard fails once the owner is cancelled", async () => {
+  const d = db({ process_key: "run-1" });
+  let guard: boolean | undefined;
+  await run(d, state(), async (_r, _n, _a, _c, _v, onClosing, opts, onClosed) => {
+    await onClosing?.();
+    await onClosed?.(1000);
+    guard = await opts?.stillOwns?.();
+    d.db.prepare(`UPDATE pull_requests SET status = 'abandoned' WHERE pr_key = ?`).run(KEY);
+    assertEquals(await opts?.stillOwns?.(), false);
+    return "closed";
+  });
+  assertEquals(guard, true);
+});
+
+test("reopenPullRequestWithRetry (PR #1780 review): an installation token (REST /user rejected) resolves the viewer via GraphQL", async () => {
+  const calls: string[] = [];
+  const ok = await reopenPullRequestWithRetry("o/r", 1, {
+    sleep: async () => {},
+    gh: async (args) => {
+      calls.push(args.slice(0, 2).join(" "));
+      if (args[0] === "api" && args[1] === "graphql") return JSON.stringify({ data: { rateLimit: { cost: 1 }, viewer: { login: "nwf-app" } } });
+      if (args[0] === "api" && args[1] === "user") throw new Error("HTTP 403: Resource not accessible by integration");
+      if (args[0] === "api") return JSON.stringify([[{ event: "closed", actor: { login: "nwf-app[bot]" } }]]);
+      return "";
+    },
+  });
+  assertEquals(ok, true);
+  assertEquals(calls.includes("pr reopen"), true);
+});
+
+test("classifyLastCloser (PR #1780 review): the persisted close-event id binds the reopen to nwf's exact close", () => {
+  const since = Date.parse("2026-01-01T00:00:05Z");
+  const self = { login: "nwf-operator" };
+  // An earlier same-account close/reopen INSIDE the skew window, then nwf's own close (id 3): restorable.
+  const earlierCycle = [[{ id: 1, event: "closed", actor: self, created_at: "2026-01-01T00:00:06Z" }, { id: 2, event: "reopened", actor: self, created_at: "2026-01-01T00:00:07Z" }, { id: 3, event: "closed", actor: self, created_at: "2026-01-01T00:00:10Z" }]];
+  assertEquals(classifyLastCloser(earlierCycle, "nwf-operator", since, 3), { kind: "self" });
+  // nwf's close (id 1) was reopened and re-closed by the same account: refused.
+  assertEquals(classifyLastCloser(earlierCycle, "nwf-operator", since, 1).kind, "other");
+  // A different actor's last close is refused regardless of the id.
+  assertEquals(classifyLastCloser([[{ id: 3, event: "closed", actor: { login: "Human" }, created_at: "2026-01-01T00:00:10Z" }]], "nwf-operator", since, 3).kind, "other");
+});
+
+test("findOwnCloseEventId (PR #1780 review): only the viewer's sole in-window close is pinned", () => {
+  const since = Date.parse("2026-01-01T00:00:05Z");
+  const self = { login: "nwf-operator" };
+  const ev = [[{ id: 1, event: "closed", actor: self, created_at: "2026-01-01T00:00:06Z" }, { id: 2, event: "reopened", actor: self, created_at: "2026-01-01T00:00:07Z" }], [{ id: 3, event: "closed", actor: self, created_at: "2026-01-01T00:00:10Z" }]];
+  // A reopen/re-close cycle inside the window before the id is read: the manual re-close is never pinned.
+  assertEquals(findOwnCloseEventId(ev, "nwf-operator", since), undefined);
+  assertEquals(findOwnCloseEventId([[{ id: 3, event: "closed", actor: self, created_at: "2026-01-01T00:00:10Z" }]], "nwf-operator", since), 3);
+  // An older (pre-window) cycle does not disqualify nwf's in-window close.
+  assertEquals(findOwnCloseEventId([[{ id: 1, event: "closed", actor: self, created_at: "2026-01-01T00:00:01Z" }, { id: 2, event: "reopened", actor: self, created_at: "2026-01-01T00:00:02Z" }, { id: 3, event: "closed", actor: self, created_at: "2026-01-01T00:00:10Z" }]], "nwf-operator", since), 3);
+  assertEquals(findOwnCloseEventId([[{ id: 3, event: "closed", actor: { login: "Human" }, created_at: "2026-01-01T00:00:10Z" }]], "nwf-operator", since), undefined);
+  assertEquals(findOwnCloseEventId([[{ id: 3, event: "closed", actor: self, created_at: "2026-01-01T00:00:01Z" }]], "nwf-operator", since), undefined);
+  assertEquals(findOwnCloseEventId([[{ event: "closed", actor: self, created_at: "2026-01-01T00:00:10Z" }]], "nwf-operator", since), undefined);
+});
+
+test("findOwnCloseEventId (PR #1780 review): a pre-close boundary excludes an earlier same-account cycle inside the skew window", () => {
+  const since = Date.parse("2026-01-01T00:00:05Z");
+  const self = { login: "nwf-operator" };
+  const ev = [[{ id: 1, event: "closed", actor: self, created_at: "2026-01-01T00:00:06Z" }, { id: 2, event: "reopened", actor: self, created_at: "2026-01-01T00:00:07Z" }], [{ id: 3, event: "closed", actor: self, created_at: "2026-01-01T00:00:10Z" }]];
+  // Two events existed before nwf's close: nwf's close (id 3) is pinned, and recovery reopens it.
+  const id = findOwnCloseEventId(ev, "nwf-operator", since, 2);
+  assertEquals(id, 3);
+  assertEquals(classifyLastCloser(ev, "nwf-operator", since, id).kind, "self");
+  // A reopen/re-close AFTER nwf's close is still never pinned.
+  const cycled = [...ev, [{ id: 4, event: "reopened", actor: self, created_at: "2026-01-01T00:00:11Z" }, { id: 5, event: "closed", actor: self, created_at: "2026-01-01T00:00:12Z" }]];
+  assertEquals(findOwnCloseEventId(cycled, "nwf-operator", since, 2), undefined);
+  assertEquals(classifyLastCloser(cycled, "nwf-operator", since, 3).kind, "other");
+});
+
+test("reopenPullRequestWithRetry: a run cancelled during the closer read never reopens — the guard re-runs after it (PR #1780 review)", async () => {
+  const calls: string[] = [];
+  let cancelled = false;
+  const ok = await reopenPullRequestWithRetry("o/r", 1, {
+    sleep: async () => {},
+    stillOwns: async () => {
+      calls.push("guard");
+      return !cancelled;
+    },
+    gh: async (args) => {
+      // The closer read is pending when the cancel lands.
+      if (args[0] === "api") cancelled = true;
+      return await withCloser(async (a) => {
+        calls.push(a.slice(0, 2).join(" "));
+        return "";
+      })(args);
+    },
+  });
+  assertEquals(ok, false);
+  assertEquals(calls, ["guard"]);
+});
+
+test("reopenPullRequestWithRetry: a throwing ownership guard fails closed (PR #1780 review)", async () => {
+  let reopened = false;
+  const ok = await reopenPullRequestWithRetry("o/r", 1, {
+    sleep: async () => {},
+    stillOwns: async () => {
+      throw new Error("db down");
+    },
+    gh: withCloser(async (args) => {
+      if (args[1] === "reopen") reopened = true;
+      return "";
+    }),
+  });
+  assertEquals([ok, reopened], [false, false]);
 });

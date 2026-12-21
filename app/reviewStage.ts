@@ -5,7 +5,7 @@
 
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { postAssessmentCarriedStrict } from "./assessmentCarry.ts";
-import { classifyClosedObservation, observeOpen, readCloseIntent, recordNudgedHead, settleCloseIntent } from "./closeIntent.ts";
+import { classifyClosedObservation, type EvidenceReopen, LIVE_OWNER, observeOpen, readCloseIntent, recordNudgedHead, reopenNwfClosed } from "./closeIntent.ts";
 import { afterAssessmentRelease, type CloserLookState, demoteAssessmentWaitIn, isSameAssessmentWait, NEW_HEAD_TRIGGER, ownedAssessmentWait, readCloserLook, retireAssessmentWait, sameHead } from "./closerLook.ts";
 import { loadStewardGrants } from "./closerLookSteward.ts";
 import { makeDefaultReadHead } from "./currentHead.ts";
@@ -589,7 +589,8 @@ export async function retireTerminalReviewWait(
   token: string,
   /** Which parked state is being retired — the review wait (#927) or an incident (#1023). */
   parkedOn: "review-wait" | "incident" = "review-wait",
-  reopen: (repo: string, number: number | string) => Promise<boolean> = reopenPullRequestWithRetry,
+  reopen: EvidenceReopen = (r, n, closedSinceMs, closedEventId, stillOwns) =>
+    reopenPullRequestWithRetry(r, n, { closedSinceMs, ...(closedEventId !== undefined ? { closedEventId } : {}), ...(stillOwns ? { stillOwns } : {}) }),
 ): Promise<boolean | null> {
   const st = await fetchPrState(pr.repo, pr.number, token).catch(() => null);
   const liveness = classifyPrLiveness(st);
@@ -610,8 +611,7 @@ export async function retireTerminalReviewWait(
     // reads it terminal, and reopening its PR would resurrect a PR nobody is driving. Read fresh.
     const owner = intent !== null && kind === "reopen" ? await prsTracking(data).get(pr.pr_key) : null;
     const ownerLive = owner != null && !TERMINAL_STATUSES.includes(owner.derived_status);
-    if (intent !== null && kind === "reopen" && ownerLive && (await reopen(pr.repo, pr.number).catch(() => false))) {
-      if (await settleCloseIntent(data, pr.pr_key, intent.head, ["closed-observed"])) await recordNudgedHead(data, pr.pr_key, intent.head);
+    if (intent !== null && kind === "reopen" && ownerLive && (await reopenNwfClosed(data, intent, reopen, pr.repo, Number(pr.number), LIVE_OWNER))) {
       console.log(`[poller] reopened nwf-closed PR while ${parkedOn === "incident" ? "on an incident" : "waiting for review"} -> ${pr.pr_key}`);
       return false;
     }

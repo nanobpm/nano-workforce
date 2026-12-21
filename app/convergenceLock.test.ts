@@ -12,6 +12,7 @@ type Output = Record<string, unknown>;
 const BASE: Record<string, Output> = {
   "senior:pr-review": { status: "converged", summary: "done" },
   "senior:adversarial-review": { adversarialFindings: "", adversarialSummary: "" },
+  "pr.issue-claim": { claimOutcome: "ours", claimHolders: "", issueClaimedByUs: false, claimTakeover: false },
   "pr.capture-head": { roundEntryHead: "sha" },
   "pr.liveness-check": { prGone: "" },
   "pr.persist-round": {},

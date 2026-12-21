@@ -1,3 +1,25 @@
+## [0.321.0](https://github.com/nanobpm/nano-workforce/compare/v0.320.2...v0.321.0) (2026-12-21)
+
+### Features
+
+* **claim:** update PR assignment claim at the convergence entry and orphan-PR sweep ([#1778](https://github.com/nanobpm/nano-workforce/issues/1778)) ([dd7f726](https://github.com/nanobpm/nano-workforce/commit/dd7f726eec4fab1a180a8862af53f4a4bb857fd1)), closes [#1667](https://github.com/nanobpm/nano-workforce/issues/1667)
+
+### Bug Fixes
+
+* **merge:** never reopen a PR that a human closed ([#1780](https://github.com/nanobpm/nano-workforce/issues/1780)) ([e3b0b6b](https://github.com/nanobpm/nano-workforce/commit/e3b0b6bd7ec26dc94ef1b5350aa1b07d758f5dda)), closes [#1346](https://github.com/nanobpm/nano-workforce/issues/1346)
+
+## [0.320.2](https://github.com/nanobpm/nano-workforce/compare/v0.320.1...v0.320.2) (2026-12-21)
+
+### Performance Improvements
+
+* **locks:** index repo_locks so polling and cleanup skip retained tombstones ([#1783](https://github.com/nanobpm/nano-workforce/issues/1783)) ([6e051cd](https://github.com/nanobpm/nano-workforce/commit/6e051cd8744fbd39ab6955930530cd8f40aa0676)), closes [#1394](https://github.com/nanobpm/nano-workforce/issues/1394)
+
+## [0.320.1](https://github.com/nanobpm/nano-workforce/compare/v0.320.0...v0.320.1) (2026-12-20)
+
+### Bug Fixes
+
+* **repo-lock:** harden the repo lock reconciler (follow-ups from PR 1331) ([#1613](https://github.com/nanobpm/nano-workforce/issues/1613)) ([06f0585](https://github.com/nanobpm/nano-workforce/commit/06f0585001735aef7883c3ac9ce8cdfb69094830)), closes [#1366](https://github.com/nanobpm/nano-workforce/issues/1366) [#1349](https://github.com/nanobpm/nano-workforce/issues/1349) [#1366](https://github.com/nanobpm/nano-workforce/issues/1366)
+
 ## [0.320.0](https://github.com/nanobpm/nano-workforce/compare/v0.319.0...v0.320.0) (2026-12-20)
 
 ### Features

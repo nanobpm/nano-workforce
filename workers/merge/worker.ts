@@ -95,7 +95,7 @@ function parseCommentId(detail: string | null): number | null {
   return m ? Number(m[1]) : null;
 }
 
-import { classifyClosedObservation, readCloseIntent, recordNudgedHead, settleCloseIntent } from "../../app/closeIntent.ts";
+import { classifyClosedObservation, MERGE_STAGE_LIVE_OWNER, readCloseIntent, reopenNwfClosed } from "../../app/closeIntent.ts";
 import { firstPendingDependency, withDependencyLock } from "../../app/overlapOrdering.ts";
 import { ensurePr } from "../../app/prSubmit.ts";
 import { abandonClosedPr } from "../../app/prTermination.ts";
@@ -276,7 +276,7 @@ export function makeHandler(deps: {
   loadProtocol?: (repo: string, token: string, signal?: AbortSignal) => Promise<MergeProtocol | null>;
   /** Bounds for the Mergify enqueue-confirmation poll (issue #1165); tests shrink them. */
   /** Reopens a PR nwf closed for a fresh head run (issue #1257); tests inject it. */
-  reopen?: (repo: string, prNumber: number) => Promise<boolean>;
+  reopen?: (repo: string, prNumber: number, closedSinceMs: number, closedEventId?: number, stillOwns?: () => Promise<boolean>) => Promise<boolean>;
   /** Live PR-state reader for the post-refusal check re-read (issue #901); tests inject it. */
   readPrState?: (repo: string, prNumber: number) => Promise<PrState | null>;
   /** Dead-end-base retarget + ancestry transport (issue #899); tests inject it. */
@@ -301,7 +301,7 @@ export function makeHandler(deps: {
   const readThreads = deps.readThreads ?? defaultReadThreads;
   const readComments = deps.readComments ?? defaultReadComments;
   const confirmMerged = deps.confirmMerged ?? confirmMergedOnGitHub;
-  const reopen = deps.reopen ?? ((r: string, n: number) => reopenPullRequestWithRetry(r, n));
+  const reopen = deps.reopen ?? ((r: string, n: number, closedSinceMs: number, closedEventId?: number, stillOwns?: () => Promise<boolean>) => reopenPullRequestWithRetry(r, n, { closedSinceMs, ...(closedEventId !== undefined ? { closedEventId } : {}), ...(stillOwns ? { stillOwns } : {}) }));
   const carry = deps.carry ?? { reader: () => null, post: async () => {} };
   const readPrState =
     deps.readPrState ?? ((r: string, n: number) => fetchPrState(r, n, process.env.GITHUB_TOKEN ?? ""));
@@ -434,9 +434,9 @@ export function makeHandler(deps: {
     if (nwfClosedHead !== null) {
       // Capture the owner this operation acts for BEFORE the awaited reopen.
       const actedOwner = row?.process_key ?? null;
-      if (await reopen(repo, prNumber).catch(() => false)) {
-        // Settle only the confirmed close this reopen answers (idempotent; a newer nudge's intent is kept).
-        if (await settleCloseIntent(app.data, prKey, nwfClosedHead, ["closed-observed"]).catch(() => false)) await recordNudgedHead(app.data, prKey, nwfClosedHead).catch(() => undefined);
+      // Bound to the confirmed close's evidence (PR #1780); none → fail closed (escalate below). Settles only
+      // the confirmed close this reopen answers (a newer nudge's intent is kept).
+      if (intent !== null && (await reopenNwfClosed(app.data, intent, reopen, repo, prNumber, MERGE_STAGE_LIVE_OWNER))) {
         // Superseded while the reopen was awaited (PR #1673 review): exit instead of retrying into
         // pr.arm-merge, which would re-stage the replacement run's PR.
         const nowOwner = (await app.data.table("pull_requests", "pr_key").find({ pr_key: prKey }).catch(() => []))[0]?.process_key;
@@ -456,8 +456,9 @@ export function makeHandler(deps: {
         mergeStatus: "blocked",
         status: "blocked",
         question:
-          "nwf closed this PR itself (close+reopen to trigger a fresh CI run on its head) and could not reopen it after retrying. " +
-          "The PR was NOT closed by a person and its work is not abandoned. Reopen it on GitHub, then reply to retry.",
+          "nwf closed this PR (close+reopen to trigger a fresh CI run on its head) but could not safely confirm or complete the reopen: " +
+          "it may have failed, or the PR may since have been closed again by a person, which nwf never overrides. " +
+          "If that later close was intentional, cancel this run; otherwise confirm reopening is wanted, reopen it on GitHub, then reply to retry.",
       };
     }
     // One canonical abandon writer (`abandonClosedPr`, app/service.ts) records the terminal `merges`

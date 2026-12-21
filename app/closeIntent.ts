@@ -15,6 +15,8 @@
 // Every transition is ONE conditional statement on the expected state and head, so it is idempotent and a
 // racing writer can only lose (0 rows changed), never corrupt the record. This module is the only writer.
 import type { DataLayer } from "@nanobpm/urban";
+import { TERMINAL_STATUSES } from "./deliveryStatuses.ts";
+import { PR_TRACKING_RELATION } from "./planRollups.ts";
 import { serialSection } from "./serialTx.ts";
 import { now } from "./serviceConfig.ts";
 
@@ -29,6 +31,28 @@ export interface CloseIntent {
   head: string;
   requested_at: string;
   updated_at: string;
+  /** Close evidence (PR #1780): the earliest time nwf's own close could have landed. `null` = none recorded,
+   * and an evidence-less confirmed close never authorises a reopen (fail closed: the merge path escalates). */
+  closed_since_ms: number | null;
+  /** The id of nwf's own `closed` timeline event, when it was read. */
+  closed_event_id: number | null;
+}
+
+/** The close evidence a confirmed close carries; every recovery reopen is bound to it, so a later
+ * same-account manual re-close is never reopened on the authority of nwf's earlier close. */
+export interface CloseEvidence {
+  closedSinceMs: number;
+  closedEventId?: number;
+}
+
+/** The evidence-bound reopen (`reopenPullRequestWithRetry`'s shape): it re-reads the PR's last closer and
+ * runs `stillOwns` immediately before `gh pr reopen`. */
+export type EvidenceReopen = (repo: string, number: number, closedSinceMs: number, closedEventId?: number, stillOwns?: () => Promise<boolean>) => Promise<boolean>;
+
+/** Which tracking view and statuses decide that the PR's owner is no longer live. */
+export interface LiveOwnerCheck {
+  trackingRelation: string;
+  terminalStatuses: readonly string[];
 }
 
 /** How long a `close-requested` intent counts as possibly in flight. An OPEN read inside this window may
@@ -47,7 +71,27 @@ function isState(v: unknown): v is CloseIntentState {
 export async function readCloseIntent(data: Pick<DataLayer, "table">, prKey: string): Promise<CloseIntent | null> {
   const r = await data.table<Record<string, unknown>>(CLOSE_INTENT_TABLE, "pr_key").get(prKey);
   if (!r || !isState(r.state)) return null;
-  return { pr_key: String(r.pr_key), state: r.state, head: String(r.head), requested_at: String(r.requested_at), updated_at: String(r.updated_at) };
+  return {
+    pr_key: String(r.pr_key),
+    state: r.state,
+    head: String(r.head),
+    requested_at: String(r.requested_at),
+    updated_at: String(r.updated_at),
+    closed_since_ms: evidenceNumber(r.closed_since_ms),
+    closed_event_id: evidenceNumber(r.closed_event_id),
+  };
+}
+
+function evidenceNumber(v: unknown): number | null {
+  const n = typeof v === "number" ? v : typeof v === "string" && /^\d+$/.test(v) ? Number(v) : Number.NaN;
+  return Number.isSafeInteger(n) && n >= 0 ? n : null;
+}
+
+function cleanEvidence(e: CloseEvidence | undefined): { since: number | null; id: number | null } {
+  if (e === undefined) return { since: null, id: null };
+  const since = Number.isFinite(e.closedSinceMs) && e.closedSinceMs >= 0 ? Math.trunc(e.closedSinceMs) : null;
+  const id = e.closedEventId !== undefined && Number.isSafeInteger(e.closedEventId) && e.closedEventId >= 0 ? e.closedEventId : null;
+  return { since, id: since === null ? null : id };
 }
 
 /** none → close-requested. Written BEFORE the close. `owner` (when given) must still own the PR row, so a
@@ -80,24 +124,29 @@ export async function requestClose(
   return (res?.changed ?? 0) > 0;
 }
 
-/** close-requested(head) → closed-observed. Written once the close is confirmed. Idempotent: an intent
- * already `closed-observed` for the head returns `true`. A confirmed close with NO intent row (it was
+/** close-requested(head) → closed-observed. Written once the close is confirmed, with the close `evidence`
+ * (PR #1780) when it was read. Idempotent: an intent already `closed-observed` for the head returns `true`
+ * (and gains the evidence if it had none; recorded evidence is never replaced). A confirmed close with NO intent row (it was
  * dropped while the close was in flight) is recorded too: the PR is closed by nwf and must never read as
  * a person's close. Returns `false` only when another head's intent holds the PR. */
-export async function confirmClosed(data: Db, prKey: string, head: string): Promise<boolean> {
+export async function confirmClosed(data: Db, prKey: string, head: string, evidence?: CloseEvidence): Promise<boolean> {
+  const ev = cleanEvidence(evidence);
   // Queued for the same reason as {@link requestClose}: the confirmed close is the only evidence nwf owes a
   // reopen, so it must never ride (and roll back with) another handler's open transaction.
   return await serialSection(async () => {
     const ts = now();
     const up = await data
       .open()
-      .exec(`UPDATE "${CLOSE_INTENT_TABLE}" SET "state" = 'closed-observed', "updated_at" = ? WHERE "pr_key" = ? AND "head" = ? AND "state" = 'close-requested'`, [ts, prKey, head]);
+      .exec(
+        `UPDATE "${CLOSE_INTENT_TABLE}" SET "state" = 'closed-observed', "closed_since_ms" = ?, "closed_event_id" = ?, "updated_at" = ? WHERE "pr_key" = ? AND "head" = ? AND ("state" = 'close-requested' OR ("state" = 'closed-observed' AND "closed_since_ms" IS NULL AND ? IS NOT NULL))`,
+        [ev.since, ev.id, ts, prKey, head, ev.since],
+      );
     if ((up?.changed ?? 0) > 0) return true;
     await data
       .open()
       .exec(
-        `INSERT INTO "${CLOSE_INTENT_TABLE}" ("pr_key", "state", "head", "requested_at", "updated_at") SELECT ?, 'closed-observed', ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM "${CLOSE_INTENT_TABLE}" WHERE "pr_key" = ?)`,
-        [prKey, head, ts, ts, prKey],
+        `INSERT INTO "${CLOSE_INTENT_TABLE}" ("pr_key", "state", "head", "requested_at", "updated_at", "closed_since_ms", "closed_event_id") SELECT ?, 'closed-observed', ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM "${CLOSE_INTENT_TABLE}" WHERE "pr_key" = ?)`,
+        [prKey, head, ts, ts, ev.since, ev.id, prKey],
       );
     const cur = await readCloseIntent(data, prKey);
     return cur !== null && cur.state === "closed-observed" && cur.head === head;
@@ -169,6 +218,44 @@ export async function observeOpen(data: Db, prKey: string, confirmOpen: () => Pr
 export function classifyClosedObservation(intent: CloseIntent | null): "reopen" | "unknown" | "none" {
   if (intent === null) return "none";
   return intent.state === "closed-observed" ? "reopen" : "unknown";
+}
+
+/** The ONE liveness rule for close-intent writes and recovery reopens: the PR's tracked run is not terminal. */
+export const LIVE_OWNER: LiveOwnerCheck = { trackingRelation: PR_TRACKING_RELATION, terminalStatuses: TERMINAL_STATUSES };
+
+/** The merge stage's liveness rule: it legitimately runs on a `converged` row, so only a cancelled
+ * (`abandoned`) or `merged` run counts as gone there. */
+export const MERGE_STAGE_LIVE_OWNER: LiveOwnerCheck = { trackingRelation: PR_TRACKING_RELATION, terminalStatuses: ["abandoned", "merged"] };
+
+/** The guard every reopen re-runs immediately before `gh pr reopen` (PR #1780): this PR still holds an
+ * intent for `head` in one of `states`, and its owner is still live. An intent settled, or a run
+ * cancelled, while the closer evidence was being read therefore never reopens the PR. */
+export function closeIntentGuard(data: Pick<DataLayer, "open">, prKey: string, head: string, states: readonly CloseIntentState[], live: LiveOwnerCheck): () => Promise<boolean> {
+  return async () => {
+    if (states.length === 0) return false;
+    const rows = await data
+      .open()
+      .query(
+        `SELECT 1 FROM "${CLOSE_INTENT_TABLE}" WHERE "pr_key" = ? AND "head" = ? AND "state" IN (${states.map(() => "?").join(", ")}) AND NOT EXISTS (SELECT 1 FROM "${live.trackingRelation}" t WHERE t."pr_key" = ? AND t."derived_status" IN (${live.terminalStatuses.map(() => "?").join(", ")}))`,
+        [prKey, head, ...states, prKey, ...live.terminalStatuses],
+      );
+    return rows.length > 0;
+  };
+}
+
+/** THE recovery reopen of a PR nwf closed (every path — poller, review wait, merge worker — goes through
+ * here). Only a `closed-observed` intent WITH close evidence authorises it: the reopen is bound to that
+ * evidence and to {@link closeIntentGuard}. On success the intent is settled and the head recorded.
+ * Returns whether the PR was reopened; `false` (no evidence, refused, failed) leaves the intent for the
+ * merge path to escalate on. */
+export async function reopenNwfClosed(data: Db, intent: CloseIntent, reopen: EvidenceReopen, repo: string, number: number, live: LiveOwnerCheck): Promise<boolean> {
+  if (classifyClosedObservation(intent) !== "reopen" || intent.closed_since_ms === null) return false;
+  const guard = closeIntentGuard(data, intent.pr_key, intent.head, ["closed-observed"], live);
+  const reopened = await reopen(repo, number, intent.closed_since_ms, intent.closed_event_id ?? undefined, guard).catch(() => false);
+  if (reopened && (await settleCloseIntent(data, intent.pr_key, intent.head, ["closed-observed"]).catch(() => false))) {
+    await recordNudgedHead(data, intent.pr_key, intent.head).catch(() => undefined);
+  }
+  return reopened;
 }
 
 /** Draft-toggle markers that share `fresh_head_run_head` with the nudged head (they are recovery evidence

@@ -5,7 +5,20 @@
 
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { maybeUpdateBehindBranch } from "./behindBaseRemedy.ts";
-import { classifyClosedObservation, confirmClosed, observeOpen, readCloseIntent, recordNudgedHead, requestClose, settleCloseIntent } from "./closeIntent.ts";
+import {
+  type CloseEvidence,
+  classifyClosedObservation,
+  closeIntentGuard,
+  confirmClosed,
+  type EvidenceReopen,
+  LIVE_OWNER,
+  observeOpen,
+  readCloseIntent,
+  recordNudgedHead,
+  reopenNwfClosed,
+  requestClose,
+  settleCloseIntent,
+} from "./closeIntent.ts";
 import { fileHotspotIssues, recordConflictObservation } from "./conflictHotspots.ts";
 import { resolveConvergedPrThreads, threadHealRoute } from "./convergedThreads.ts";
 import { TERMINAL_STATUSES } from "./delivery.ts";
@@ -22,7 +35,6 @@ import { type PrLaneDecision, planPrLane, taskDependencyDepths } from "./mergeTr
 import { conflictingFilesAgainstBase } from "./mergeTreeCheck.ts";
 import { firstPendingDependency, newOverlapPassCache, reconcileOverlapLeaders, reconcileStrandedDepsWaiters, reevaluateOverlapOrdering, withDependencyLock } from "./overlapOrdering.ts";
 import { planTaskDeps, planTasks } from "./plan.ts";
-import { PR_TRACKING_RELATION } from "./planRollups.ts";
 import { nativeArmProbeFor } from "./prProjection.ts";
 import { type PullRequest, prs, prsTracking, submitPr } from "./prSubmit.ts";
 import { retryPendingRetirements, retryPendingRollbacks, terminatePrLoop } from "./prTermination.ts";
@@ -195,22 +207,21 @@ export async function advanceIfTerminalOutOfBand(
   pr: { repo: string; number: number | string; pr_key: string; status: string; fresh_head_run_head?: string | null },
   token: string,
   st?: PrState | null,
-  reopen: (repo: string, number: number | string) => Promise<boolean> = reopenPullRequestWithRetry,
+  reopen: EvidenceReopen = (r, n, closedSinceMs, closedEventId, stillOwns) => reopenPullRequestWithRetry(r, n, { closedSinceMs, ...(closedEventId !== undefined ? { closedEventId } : {}), ...(stillOwns ? { stillOwns } : {}) }),
 ): Promise<boolean> {
   const state = st !== undefined ? st : await fetchPrState(pr.repo, pr.number, token);
   const liveness = classifyPrLiveness(state);
   if (liveness !== "merged" && liveness !== "closed") return false;
   // Issue #1257 / #1782: a PR nwf closed itself (close+reopen nudge, reopen unconfirmed) is not a terminal
-  // out-of-band close. Only a CONFIRMED close (`closed-observed`) proves nwf closed it, and only a LIVE owner
-  // gets its PR reopened. The intent is read fresh here, never from the scan row, so an intent settled while
+  // out-of-band close. Only a CONFIRMED close (`closed-observed`) WITH its close evidence (PR #1780) proves
+  // nwf closed it, and only a LIVE owner gets its PR reopened. The intent is read fresh here, never from the scan row, so an intent settled while
   // this pass awaited GitHub can never reopen a PR a person closed afterwards. If it won't reopen, the
   // escape below hands the PR to the merge path, which escalates.
   const intent = liveness === "closed" ? await readCloseIntent(data, pr.pr_key) : null;
   if (intent !== null && classifyClosedObservation(intent) === "reopen") {
     const owner = await prsTracking(data).get(pr.pr_key);
     const ownerLive = owner != null && !TERMINAL_STATUSES.includes(owner.derived_status);
-    if (ownerLive && (await reopen(pr.repo, pr.number).catch(() => false))) {
-      if (await settleCloseIntent(data, pr.pr_key, intent.head, ["closed-observed"])) await recordNudgedHead(data, pr.pr_key, intent.head);
+    if (ownerLive && (await reopenNwfClosed(data, intent, reopen, pr.repo, Number(pr.number), LIVE_OWNER))) {
       console.log(`[poller] reopened nwf-closed PR -> ${pr.pr_key}`);
       return true;
     }
@@ -339,7 +350,7 @@ export async function maybeEnsureFreshHeadRun(
   ensure: typeof ensureFreshHeadRun = ensureFreshHeadRun,
   readDraftHold: DraftHoldReader = (r, n) => fetchDraftHold(r, n, process.env.GITHUB_TOKEN ?? ""),
   readTransitionCount: DraftTransitionCounter = (r, n) => fetchDraftTransitionCount(r, n, process.env.GITHUB_TOKEN ?? ""),
-  reopen: (repo: string, number: number) => Promise<boolean> = (r, n) => reopenPullRequestWithRetry(r, n),
+  reopen: EvidenceReopen = (r, n, closedSinceMs, closedEventId, stillOwns) => reopenPullRequestWithRetry(r, n, { closedSinceMs, ...(closedEventId !== undefined ? { closedEventId } : {}), ...(stillOwns ? { stillOwns } : {}) }),
   /** A FRESH read of whether the PR is open, taken after the close intent is sampled (PR #1791 review). */
   readOpen: (repo: string, number: number) => Promise<boolean> = async (r, n) => classifyPrLiveness(await fetchPrState(r, n, process.env.GITHUB_TOKEN ?? "")) === "open",
 ): Promise<boolean> {
@@ -362,9 +373,9 @@ export async function maybeEnsureFreshHeadRun(
     if (st.state !== "closed") return false;
     // An unconfirmed request on a closed PR is an UNKNOWN outcome (the close may have landed, or a person
     // closed it). Never reopen on its authority and never drop it: the merge path escalates on it.
+    // A confirmed close without its close evidence (PR #1780) never reopens either: the merge path escalates.
     if (classifyClosedObservation(intent) !== "reopen") return false;
-    const reopened = await reopen(repo, number).catch(() => false);
-    if (reopened && (await settleCloseIntent(data, prKey, intent.head, ["closed-observed"]))) await recordNudgedHead(data, prKey, intent.head);
+    const reopened = await reopenNwfClosed(data, intent, reopen, repo, number, LIVE_OWNER);
     console.log(`[poller] ${verdict} -> reopen of nwf-closed PR ${reopened ? "applied" : "FAILED (merge path escalates)"} -> ${prKey}`);
     return reopened;
   }
@@ -473,16 +484,23 @@ export async function maybeEnsureFreshHeadRun(
         throw new Error(`reopen refused: no head SHA to record recovery evidence for ${prKey}`);
       }
     : async () => {
-        const requested = await requestClose(data, prKey, reopenHeadNow, { owner, requireLiveOwner: { trackingRelation: PR_TRACKING_RELATION, terminalStatuses: TERMINAL_STATUSES } });
+        const requested = await requestClose(data, prKey, reopenHeadNow, { owner, requireLiveOwner: LIVE_OWNER });
         if (!requested) throw new Error(`close intent not recorded: run no longer owns ${prKey}, is no longer live, or another close is pending`);
         closingStarted = true;
       };
+  // PR #1780: this operation's close evidence, recorded with the confirmed close so every recovery reopen
+  // is bound to nwf's own close, never to a later same-account manual re-close.
+  let evidence: CloseEvidence | undefined;
   const onClosed = reopenHeadNow
-    ? async () => {
-        if (await confirmClosed(data, prKey, reopenHeadNow)) closedPersisted = true;
+    ? async (closedSinceMs: number, closedEventId?: number) => {
+        evidence = { closedSinceMs, ...(closedEventId !== undefined ? { closedEventId } : {}) };
+        if (await confirmClosed(data, prKey, reopenHeadNow, evidence)) closedPersisted = true;
       }
     : undefined;
-  const runReopen = async (): Promise<FreshHeadRunResult> => await ensure(repo, number, "reopen", undefined, undefined, onClosing, undefined, onClosed).catch((): FreshHeadRunResult => false);
+  // PR #1780: re-prove this operation's intent and the owner's liveness after the closer read, right before
+  // the reopen — a run cancelled (or an intent settled) meanwhile never reopens the PR.
+  const stillOwns = reopenHeadNow ? closeIntentGuard(data, prKey, reopenHeadNow, ["close-requested", "closed-observed"], LIVE_OWNER) : async () => false;
+  const runReopen = async (): Promise<FreshHeadRunResult> => await ensure(repo, number, "reopen", undefined, undefined, onClosing, { stillOwns }, onClosed).catch((): FreshHeadRunResult => false);
   let result: FreshHeadRunResult = first;
   let applied: FreshHeadRunAction = action;
   if (action === "reopen") result = await runReopen();
@@ -505,8 +523,12 @@ export async function maybeEnsureFreshHeadRun(
   if (result === "closed") {
     // "closed" means the close was CONFIRMED. Make sure the intent says so (retrying a failed write), so
     // the app's own close is never mistaken for a human one.
-    for (let i = 0; onClosed && !closedPersisted && i < 3; i++) await onClosed().catch(() => undefined);
-    if (onClosed && !closedPersisted) console.error(`[poller] ${verdict} -> nwf closed the PR but could not record the confirmed close -> ${prKey}`);
+    // With no evidence (onClosed never ran) the close is still recorded, evidence-less: recovery then refuses
+    // to reopen and the merge path escalates — never abandoned, never reopened unbound (PR #1780).
+    for (let i = 0; reopenHeadNow && !closedPersisted && i < 3; i++) {
+      if (await confirmClosed(data, prKey, reopenHeadNow, evidence).catch(() => false)) closedPersisted = true;
+    }
+    if (reopenHeadNow && !closedPersisted) console.error(`[poller] ${verdict} -> nwf closed the PR but could not record the confirmed close -> ${prKey}`);
     console.warn(`[poller] ${verdict} -> fresh head run (reopen) closed the PR but could not reopen it; reopen pending -> ${prKey}`);
     return false;
   }

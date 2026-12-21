@@ -4,7 +4,7 @@ import { strict as assert } from "node:assert";
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import type { OpenPrSummary } from "./github.ts";
-import { classifyOrphans, clearPrRelease, featureEscalationsOrphanStore, hasNwfMarker, ORPHAN_SWEEP_LEDGER_KEY, parseLeaveAnswer, pollOrphanPrSweep, type ReleaseQuerier, resetOrphanSweepState, shouldClearReleaseOnSubmit, sqlPrReleaseStore } from "./orphanPrSweep.ts";
+import { classifyOrphans, clearPrRelease, featureEscalationsOrphanStore, hasNwfMarker, heldByOthers, ORPHAN_SWEEP_LEDGER_KEY, parseLeaveAnswer, pollOrphanPrSweep, type ReleaseQuerier, resetOrphanSweepState, shouldClearReleaseOnSubmit, sqlPrReleaseStore } from "./orphanPrSweep.ts";
 
 /** In-memory feature_escalations double (findOne/insert with exact-match where). */
 function memTable() {
@@ -22,6 +22,7 @@ const pr = (number: number, over: Partial<OpenPrSummary> = {}): OpenPrSummary =>
   headRef: `feat/issue-${number}`,
   body: "",
   createdAt: "2026-08-01T00:00:00Z",
+  assignees: [],
   ...over,
 });
 
@@ -320,3 +321,53 @@ test("#1379 PR identity is case-insensitive across release storage, matching, an
   assert.deepEqual(await store.releasedPrKeys(), []);
 });
 
+
+test("#1667 classifyOrphans skips a PR assigned only to other logins; ours or unassigned stay orphans", () => {
+  const open = [pr(1, { assignees: ["Someone"] }), pr(2, { assignees: ["NWF-Bot", "someone"] }), pr(3)];
+  assert.deepEqual(
+    classifyOrphans("o/r", open, [], new Set(), new Set(), "nwf-bot").map((o) => o.prKey),
+    ["o/r#2", "o/r#3"],
+  );
+  // An unresolved viewer applies no assignee filter.
+  assert.equal(classifyOrphans("o/r", open, [], new Set(), new Set(), null).length, 3);
+  assert.equal(heldByOthers(["a"], "b"), true);
+  assert.equal(heldByOthers([], "b"), false);
+});
+
+test("#1667 pollOrphanPrSweep resolves the viewer only when an open PR is assigned", async () => {
+  resetOrphanSweepState();
+  let viewerCalls = 0;
+  const store = featureEscalationsOrphanStore(memTable());
+  // biome-ignore lint/suspicious/noExplicitAny: minimal engine double
+  const engine: any = { createInstance: async () => ({ processInstanceKey: "1" }) };
+  const rows = [{ pr_key: "o/r#9", derived_status: "merged", repo: "o/r" }];
+  const found = await pollOrphanPrSweep(async () => rows, engine, store, "", "PT24H", {
+    listOpen: async () => [pr(9, { assignees: ["other"] })],
+    viewerLogin: async () => {
+      viewerCalls += 1;
+      return "nwf-bot";
+    },
+  });
+  assert.deepEqual(found, []);
+  assert.equal(viewerCalls, 1);
+});
+
+test("#1667 an unresolved viewer with an assigned open PR fails closed: no escalation, retried next pass", async () => {
+  resetOrphanSweepState();
+  let created = 0;
+  const store = featureEscalationsOrphanStore(memTable());
+  // biome-ignore lint/suspicious/noExplicitAny: minimal engine double
+  const engine: any = {
+    createInstance: async () => {
+      created += 1;
+      return { processInstanceKey: "1" };
+    },
+  };
+  const rows = [{ pr_key: "o/r#9", derived_status: "merged", repo: "o/r" }];
+  const found = await pollOrphanPrSweep(async () => rows, engine, store, "", "PT24H", {
+    listOpen: async () => [pr(9, { assignees: ["other"] })],
+    viewerLogin: async () => null,
+  });
+  assert.equal(found, null);
+  assert.equal(created, 0);
+});

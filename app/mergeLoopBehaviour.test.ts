@@ -326,6 +326,63 @@ test("a landing timeout on a PR that LEFT the Mergify queue escalates quoting Me
   assertStringIncludes(String(escalation(engine).question ?? ""), "Left the queue · `formal (tlc)` failed");
 });
 
+test("#1230: a slow merge queue (> 30 min, several landing timeouts) stays queued until it lands — no escalation, no orphan", async () => {
+  // Mergify can take well over 30 min. Each timeout re-reads ground truth; while the PR is still
+  // queued the wait is re-armed, and when it finally lands the loop completes via mark-merged.
+  const engine = await boot({
+    responses: {
+      "pr.merge": { mergeStatus: "queued" },
+      "pr.landed-probe": [
+        { landedVerdict: "queued", landedDetail: "Entered the queue" },
+        { landedVerdict: "queued", landedDetail: "Entered the queue" },
+        { landedVerdict: "landed", landedDetail: "landed" },
+      ],
+    },
+  });
+  await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });
+  await engine.publishMessage({ name: "merge-ready", correlationKey: "pr-1", variables: { mergeState: "ready" } });
+  for (let i = 0; i < 2; i++) {
+    await engine.advanceTime(LANDED_WAIT_MS + 1);
+    assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasNoIncident().hasActiveElement("eg-landed");
+    assert(!completedElementIds(engine).has("mark-merged"), "a still-queued PR must not be marked merged");
+  }
+  await engine.advanceTime(LANDED_WAIT_MS + 1);
+  assertThatInstance(engine, byProcessId("merge-loop")).hasCompleted().hasNoIncident().hasCompletedElements("mark-merged");
+  assert(!completedElementIds(engine).has("merge-esc-landed"), "a slow-but-landing queue must never escalate");
+});
+
+test("#1230: a PR dequeued while its merge is being confirmed re-arms the merge poller — never marked merged", async () => {
+  const engine = await boot({ responses: { "pr.merge": { mergeStatus: "queued" } } });
+  await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });
+  await engine.publishMessage({ name: "merge-ready", correlationKey: "pr-1", variables: { mergeState: "ready" } });
+  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("eg-landed");
+  await engine.publishMessage({ name: "merge-evicted", correlationKey: "pr-1" });
+  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasNoIncident().hasActiveElement("gw-merge-wait");
+  assert(!completedElementIds(engine).has("mark-merged"), "a dequeued PR must not be marked merged");
+  assert(!completedElementIds(engine).has("merge-esc-landed"), "a dequeued PR re-arms rather than escalating");
+});
+
+test("#1230: a landing timeout escalates exactly ONCE, naming the PR URL", async () => {
+  let escalations = 0;
+  const engine = await boot({
+    responses: {
+      "pr.merge": { mergeStatus: "queued" },
+      "pr.persist-escalation": () => {
+        escalations++;
+        return { escalated: true };
+      },
+    },
+  });
+  await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });
+  await engine.publishMessage({ name: "merge-ready", correlationKey: "pr-1", variables: { mergeState: "ready" } });
+  await engine.advanceTime(LANDED_WAIT_MS + 1);
+  await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
+  // Time passing while the human has not answered must not re-escalate.
+  await engine.advanceTime(4 * LANDED_WAIT_MS);
+  assertEquals(escalations, 1, "the landing timeout must escalate exactly once");
+  assertStringIncludes(String(escalation(engine).question ?? ""), DEFAULT_VARS.prUrl as string, "the escalation must carry the PR URL");
+});
+
 test("answering the landing-timeout escalation re-arms the merge poller (#556)", async () => {
   const engine = await boot({ responses: { "pr.merge": { mergeStatus: "queued" } } });
   await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });

@@ -927,11 +927,11 @@ async function assertNoGrantAcrossAdmission(
   assert.deepEqual(locks(db).map((x) => ({ ...x })), [{ run_key: "o/r#900", state: admittedIsLockAware ? "held" : "queued" }]);
 }
 
-test("admission mutex: a first submitPr admission interleaved with a pass blocks the exclusive grant", async () => {
+test("admission mutex: a first submitPr admission interleaved with a pass is skipped; its admitted row (PR #1778 review) never blocks", async () => {
   const { data, db } = fresh();
   seedRun(db, "o/r#900", "running");
   seedLock(db, "o/r", "o/r#900", "exclusive", "queued", "1");
-  await assertNoGrantAcrossAdmission(db, data, (engine) => submitPr(data, engine, { repo: "o/r", number: 91, url: "https://github.com/o/r/pull/91", prKey: "o/r#91" }), "s91");
+  await assertNoGrantAcrossAdmission(db, data, (engine) => submitPr(data, engine, { repo: "o/r", number: 91, url: "https://github.com/o/r/pull/91", prKey: "o/r#91" }), "s91", true);
 });
 
 test("admission mutex: a first startFeature admission interleaved with a pass is skipped; its admitted row never blocks nor waits", async () => {
@@ -943,19 +943,19 @@ test("admission mutex: a first startFeature admission interleaved with a pass is
   assert.equal((db.prepare(`SELECT state FROM repo_locks WHERE run_key = 'o/r#92'`).get() as { state: string }).state, "admitted");
 });
 
-test("admission mutex: a submitPr reopen's pre-fence window (instance created, row still terminal) blocks the grant", async () => {
+test("admission mutex: a submitPr reopen's pre-fence window is skipped; its admitted row (PR #1778 review) never blocks", async () => {
   const { data, db } = fresh();
   seedPr(db, "o/r#93", "converged", "p1");
   seedRun(db, "o/r#900", "running");
   seedLock(db, "o/r", "o/r#900", "exclusive", "queued", "1");
-  await assertNoGrantAcrossAdmission(db, data, (engine) => submitPr(data, engine, { repo: "o/r", number: 93, url: "https://github.com/o/r/pull/93", prKey: "o/r#93" }), "p2");
+  await assertNoGrantAcrossAdmission(db, data, (engine) => submitPr(data, engine, { repo: "o/r", number: 93, url: "https://github.com/o/r/pull/93", prKey: "o/r#93" }), "p2", true);
 });
 
-test("admission mutex: a case-variant repo spelling shares ONE mutex and blocks the grant", async () => {
+test("admission mutex: a case-variant repo spelling shares ONE mutex (the pass skips the repo)", async () => {
   const { data, db } = fresh();
   seedRun(db, "o/r#900", "running");
   seedLock(db, "o/r", "o/r#900", "exclusive", "queued", "1");
-  await assertNoGrantAcrossAdmission(db, data, (engine) => submitPr(data, engine, { repo: "O/R", number: 94, url: "https://github.com/O/R/pull/94", prKey: "O/R#94" }), "s94");
+  await assertNoGrantAcrossAdmission(db, data, (engine) => submitPr(data, engine, { repo: "O/R", number: 94, url: "https://github.com/O/R/pull/94", prKey: "O/R#94" }), "s94", true);
 });
 
 test("case-insensitive repo identity: a held exclusive under one spelling blocks a waiter under another", async () => {

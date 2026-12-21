@@ -96,20 +96,32 @@ export function dbClaimLedger(data: DataLayer): ClaimLedger {
     },
     async currentInstance(runKey) {
       const rows = await data.open().query<{ process_key: string | null }>(`SELECT "process_key" FROM "feature_runs" WHERE "feature_key" = ?`, [runKey]);
-      return rows[0]?.process_key ?? null;
+      if (rows[0]) return rows[0].process_key ?? null;
+      return (await currentPrRun(data, runKey))?.instance ?? null;
     },
     async currentRun(runKey) {
       const rows = await data
         .open()
         .query<{ launched_at: string | null; process_key: string | null }>(`SELECT "launched_at","process_key" FROM "feature_runs" WHERE "feature_key" = ?`, [runKey]);
       const row = rows[0];
-      return row ? { launch: row.launched_at ?? null, instance: row.process_key ?? null } : null;
+      if (row) return { launch: row.launched_at ?? null, instance: row.process_key ?? null };
+      // A PR-target claim (issue #1667) is keyed by the convergence loop's `prKey`: fence it on the PR
+      // run's bound instance so a delayed job from a cancelled/replaced loop never re-assigns the PR.
+      return await currentPrRun(data, runKey);
     },
     async currentLaunch(runKey) {
       const rows = await data.open().query<{ launched_at: string | null }>(`SELECT "launched_at" FROM "feature_runs" WHERE "feature_key" = ?`, [runKey]);
       return rows[0]?.launched_at ?? null;
     },
   };
+}
+
+/** The convergence run currently bound to a PR key (`pull_requests.process_key`), or `null` when the
+ *  key names no PR run. A PR run has no launch generation, so `launch` is always `null`. */
+async function currentPrRun(data: DataLayer, prKey: string): Promise<{ launch: string | null; instance: string | null } | null> {
+  const rows = await data.open().query<{ process_key: string | number | null }>(`SELECT "process_key" FROM "pull_requests" WHERE "pr_key" = ?`, [prKey]);
+  const row = rows[0];
+  return row ? { launch: null, instance: row.process_key == null ? null : String(row.process_key) } : null;
 }
 
 /** The claims a pass must look at: every row still owning an assignment. */

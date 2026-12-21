@@ -73,6 +73,7 @@ function memData(stores: Stores) {
           }
           return { changed };
         }
+        if (/^INSERT INTO "repo_locks"/.test(sql)) return { changed: 1 }; // pre-create lock admission (PR #1778 review)
         throw new Error(`unexpected exec sql: ${sql}`);
       },
       // submitPr's registerDependencies runs its DELETE+INSERTs through `tx` since the round-3

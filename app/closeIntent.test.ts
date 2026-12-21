@@ -8,10 +8,12 @@ import {
   CLOSE_REQUEST_LEASE_MS,
   classifyClosedObservation,
   classifyOpenObservation,
+  closeIntentGuard,
   confirmClosed,
   observeOpen,
   readCloseIntent,
   recordNudgedHead,
+  reopenNwfClosed,
   requestClose,
   settleCloseIntent,
 } from "./closeIntent.ts";
@@ -106,6 +108,66 @@ test("migration 272: live reopen markers become close intents", () => {
   assertEquals([d.intent("a#1")?.state, d.intent("a#1")?.head], ["close-requested", "h1"]);
   assertEquals([d.intent("a#2")?.state, d.intent("a#2")?.head], ["closed-observed", "h2"]);
   assertEquals([d.intent("a#3"), d.intent("a#4")], [undefined, undefined]);
+});
+
+test("migration 272: a confirmed-close marker's close evidence (PR #1780) is carried over, never into the head", () => {
+  const d = closeIntentDb([
+    { pr_key: "a#1", fresh_head_run_head: "reopen-closed:h1@1700000000000~42" },
+    { pr_key: "a#2", fresh_head_run_head: "reopen-closed:h2@1700000000000" },
+    { pr_key: "a#3", fresh_head_run_head: "reopen-closed:h3" },
+  ]);
+  const ev = (k: string) => [d.intent(k)?.head, d.intent(k)?.closed_since_ms, d.intent(k)?.closed_event_id];
+  assertEquals(ev("a#1"), ["h1", 1700000000000, 42]);
+  assertEquals(ev("a#2"), ["h2", 1700000000000, null]);
+  assertEquals(ev("a#3"), ["h3", null, null]);
+});
+
+test("confirmClosed: records the close evidence; a retry without it keeps it; an evidence-less close gains it once", async () => {
+  const d = closeIntentDb([{ pr_key: KEY }]);
+  await requestClose(d.data, KEY, "h1");
+  assertEquals(await confirmClosed(d.data, KEY, "h1", { closedSinceMs: 5, closedEventId: 7 }), true);
+  assertEquals(await confirmClosed(d.data, KEY, "h1"), true);
+  assertEquals([d.intent(KEY)?.closed_since_ms, d.intent(KEY)?.closed_event_id], [5, 7]);
+  assertEquals(await confirmClosed(d.data, KEY, "h1", { closedSinceMs: 9 }), true);
+  assertEquals(d.intent(KEY)?.closed_since_ms, 5, "recorded evidence is never replaced");
+  const e = closeIntentDb([{ pr_key: KEY }]);
+  await confirmClosed(e.data, KEY, "h1");
+  assertEquals(e.intent(KEY)?.closed_since_ms, null);
+  await confirmClosed(e.data, KEY, "h1", { closedSinceMs: 3 });
+  assertEquals(e.intent(KEY)?.closed_since_ms, 3);
+});
+
+test("closeIntentGuard (PR #1780): holds only while the intent stands and the owner is live", async () => {
+  const d = closeIntentDb([{ pr_key: KEY, process_key: "p1" }]);
+  await confirmClosed(d.data, KEY, "h1", { closedSinceMs: 1 });
+  assertEquals(await closeIntentGuard(d.data, KEY, "h1", ["closed-observed"], LIVE)(), true);
+  assertEquals(await closeIntentGuard(d.data, KEY, "h2", ["closed-observed"], LIVE)(), false, "another head");
+  assertEquals(await closeIntentGuard(d.data, KEY, "h1", ["close-requested"], LIVE)(), false, "another state");
+  d.db.prepare(`UPDATE pull_requests SET status = 'abandoned' WHERE pr_key = ?`).run(KEY);
+  assertEquals(await closeIntentGuard(d.data, KEY, "h1", ["closed-observed"], LIVE)(), false, "a cancelled run");
+});
+
+test("reopenNwfClosed (PR #1780): bound to the evidence and guard; settles only on success; never without evidence", async () => {
+  const d = closeIntentDb([{ pr_key: KEY, process_key: "p1" }]);
+  await confirmClosed(d.data, KEY, "h1");
+  const calls: unknown[] = [];
+  const reopen = async (_r: string, _n: number, since: number, id?: number, stillOwns?: () => Promise<boolean>) => {
+    calls.push([since, id, await stillOwns?.()]);
+    return true;
+  };
+  const intent = async () => {
+    const i = await readCloseIntent(d.data, KEY);
+    if (i === null) throw new Error("no intent");
+    return i;
+  };
+  assertEquals(await reopenNwfClosed(d.data, await intent(), reopen, "o/r", 1, LIVE), false);
+  assertEquals(calls, [], "an evidence-less close never reopens");
+  await confirmClosed(d.data, KEY, "h1", { closedSinceMs: 11, closedEventId: 12 });
+  assertEquals(await reopenNwfClosed(d.data, await intent(), async () => false, "o/r", 1, LIVE), false);
+  assertEquals(d.intent(KEY)?.state, "closed-observed", "a refused reopen keeps the intent");
+  assertEquals(await reopenNwfClosed(d.data, await intent(), reopen, "o/r", 1, LIVE), true);
+  assertEquals(calls, [[11, 12, true]]);
+  assertEquals([d.intent(KEY), d.pr(KEY)?.fresh_head_run_head], [undefined, "h1"]);
 });
 
 // PR #1791 review: the caller's OPEN read can predate a concurrent nudge's confirmed close.

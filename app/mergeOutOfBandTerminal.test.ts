@@ -582,18 +582,19 @@ test("waiting_deps: a subscription closed by a deps timeout after the outer chec
 
 // Issues #1257, #1782: the close intent is read FRESH (never from the scan row), and the wave gate must not
 // abandon a closed PR a live owner is still waiting to reopen.
-function intentData(state: string | null, status = "waiting_merge") {
+// A confirmed close carries its close evidence (PR #1780) unless `since` is null.
+function intentData(state: string | null, status = "waiting_merge", since: number | null = state === "closed-observed" ? 1000 : null) {
   const d = closeIntentDb([{ pr_key: "o/r#7", process_key: "p1", status }]);
-  if (state) d.db.prepare(`INSERT INTO pr_close_intents (pr_key, state, head, requested_at, updated_at) VALUES ('o/r#7', ?, 'h1', 't', 't')`).run(state);
+  if (state) d.db.prepare(`INSERT INTO pr_close_intents (pr_key, state, head, requested_at, updated_at, closed_since_ms) VALUES ('o/r#7', ?, 'h1', 't', 't', ?)`).run(state, since);
   return d;
 }
 const scanRow = { pr_key: "o/r#7", repo: "o/r", number: 7, status: "waiting_merge" };
 
-for (const state of [null, "close-requested"]) {
-  test(`advanceIfTerminalOutOfBand: no confirmed close intent (${state}) never reopens the PR`, async () => {
+for (const [state, since] of [[null, null], ["close-requested", null], ["closed-observed", null]] as const) {
+  test(`advanceIfTerminalOutOfBand: no confirmed close intent with evidence (${state}) never reopens the PR`, async () => {
     const { engine } = recordingEngine();
     let reopened = 0;
-    await advanceIfTerminalOutOfBand(intentData(state).data, engine, scanRow, "t", { merged: false, state: "closed" } as any, async () => {
+    await advanceIfTerminalOutOfBand(intentData(state, "waiting_merge", since).data, engine, scanRow, "t", { merged: false, state: "closed" } as any, async () => {
       reopened++;
       return true;
     }).catch(() => {});

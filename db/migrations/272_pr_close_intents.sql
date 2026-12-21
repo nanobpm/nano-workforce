@@ -13,16 +13,36 @@ CREATE TABLE IF NOT EXISTS pr_close_intents (
   state TEXT NOT NULL CHECK (state IN ('close-requested', 'closed-observed')),
   head TEXT NOT NULL,
   requested_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
+  updated_at TEXT NOT NULL,
+  -- Close evidence (PR #1780): the earliest time nwf's own close could have landed, and the id of its
+  -- `closed` event. A confirmed close without it never authorises a reopen (the merge path escalates).
+  closed_since_ms INTEGER,
+  closed_event_id INTEGER
 );
 
 -- Forward conversion (expand phase): every live reopen marker becomes a close intent. The markers stay
 -- in `fresh_head_run_head` until a later contract phase drops them; the code no longer reads them.
-INSERT OR IGNORE INTO pr_close_intents (pr_key, state, head, requested_at, updated_at)
+-- A confirmed-close marker carries its evidence as `reopen-closed:<head>@<sinceMs>[~<eventId>]`.
+INSERT OR IGNORE INTO pr_close_intents (pr_key, state, head, requested_at, updated_at, closed_since_ms, closed_event_id)
 SELECT pr_key,
-       CASE WHEN fresh_head_run_head LIKE 'reopen-closed:%' THEN 'closed-observed' ELSE 'close-requested' END,
-       CASE WHEN fresh_head_run_head LIKE 'reopen-closed:%' THEN substr(fresh_head_run_head, 15) ELSE substr(fresh_head_run_head, 16) END,
-       COALESCE(updated_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-       COALESCE(updated_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-FROM pull_requests
-WHERE fresh_head_run_head LIKE 'reopen-pending:%' OR fresh_head_run_head LIKE 'reopen-closed:%';
+       state,
+       CASE WHEN instr(rest, '@') > 0 THEN substr(rest, 1, instr(rest, '@') - 1) ELSE rest END,
+       ts,
+       ts,
+       CASE WHEN ev GLOB '[0-9]*' THEN CAST(CASE WHEN instr(ev, '~') > 0 THEN substr(ev, 1, instr(ev, '~') - 1) ELSE ev END AS INTEGER) END,
+       CASE WHEN ev GLOB '[0-9]*~[0-9]*' THEN CAST(substr(ev, instr(ev, '~') + 1) AS INTEGER) END
+FROM (
+  SELECT pr_key,
+         rest,
+         ts,
+         CASE WHEN state = 'closed-observed' AND instr(rest, '@') > 0 THEN substr(rest, instr(rest, '@') + 1) END AS ev,
+         state
+  FROM (
+    SELECT pr_key,
+           CASE WHEN fresh_head_run_head LIKE 'reopen-closed:%' THEN 'closed-observed' ELSE 'close-requested' END AS state,
+           CASE WHEN fresh_head_run_head LIKE 'reopen-closed:%' THEN substr(fresh_head_run_head, 15) ELSE substr(fresh_head_run_head, 16) END AS rest,
+           COALESCE(updated_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) AS ts
+    FROM pull_requests
+    WHERE fresh_head_run_head LIKE 'reopen-pending:%' OR fresh_head_run_head LIKE 'reopen-closed:%'
+  )
+);

@@ -34,8 +34,9 @@ function execCloseIntentSql(stores: Record<string, Record<string, unknown>[]>, s
   return { changed: 0 };
 }
 
-function seedIntent(stores: Record<string, Record<string, unknown>[]>, state: string, head = "h1") {
-  (stores.pr_close_intents ??= []).push({ pr_key: "acme/widgets#13", state, head, requested_at: "t", updated_at: "t" });
+// A confirmed close carries its close evidence (PR #1780) unless `since` is null.
+function seedIntent(stores: Record<string, Record<string, unknown>[]>, state: string, head = "h1", since: number | null = state === "closed-observed" ? 1000 : null) {
+  (stores.pr_close_intents ??= []).push({ pr_key: "acme/widgets#13", state, head, requested_at: "t", updated_at: "t", closed_since_ms: since, closed_event_id: null });
 }
 
 function fakeApp() {
@@ -487,6 +488,28 @@ test("pr.merge routes a transient base-moved race through the retry branch (no e
   );
 });
 
+test("pr.merge (PR #1780 review): an evidence-less confirmed close is escalated, never reopened", async () => {
+  await withGithub(
+    (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, draft: false, state: "closed", mergeable_state: "clean" })) : null),
+    async () => {
+      const { app, stores } = fakeApp();
+      stores.pull_requests.push({ pr_key: "acme/widgets#13", repo: "acme/widgets", number: 13, status: "merging" });
+      seedIntent(stores, "closed-observed", "h1", null);
+      let asked = 0;
+      const h = makeHandler({
+        readReview: async () => null,
+        readHeadSha: async () => null,
+        reopen: async () => {
+          asked++;
+          return true;
+        },
+      });
+      const out = (await h({ variables: { prKey: "acme/widgets#13", repo: "acme/widgets", prNumber: 13 } } as any, app)) as Record<string, unknown>;
+      assertEquals([asked, out.mergeStatus], [0, "blocked"]);
+    },
+  );
+});
+
 for (const reopened of [true, false]) {
   test(`pr.merge: a PR nwf closed itself is ${reopened ? "reopened" : "escalated"}, never abandoned (issue #1257)`, async () => {
     await withGithub(
@@ -498,8 +521,9 @@ for (const reopened of [true, false]) {
         const h = makeHandler({
           readReview: async () => null,
           readHeadSha: async () => null,
-          reopen: async () => {
+          reopen: async (_r, _n, since) => {
             asked++;
+            assertEquals(since, 1000); // PR #1780 review: bound to the persisted close evidence
             return reopened;
           },
         });
@@ -514,7 +538,10 @@ for (const reopened of [true, false]) {
           assertEquals(stores.pr_close_intents, [], "the reopen settles the intent");
         } else {
           assertEquals(out.mergeStatus, "blocked");
-          assert(String(out.question).includes("could not reopen"));
+          assert(String(out.question).includes("could not safely confirm or complete the reopen"));
+          // PR #1780 review: never asserts the PR was not closed by a person — a later human close is possible.
+          assert(!String(out.question).includes("NOT closed by a person"));
+          assert(String(out.question).includes("cancel this run"));
           assertEquals(stores.pr_close_intents?.[0]?.state, "closed-observed");
         }
       },

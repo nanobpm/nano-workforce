@@ -28,7 +28,12 @@ async function withPrState<T>(state: "open" | "closed", fn: () => Promise<T>): P
 
 function setup(intentState: string | null, requestedAt = "2000-01-01T00:00:00.000Z", status = "waiting_review") {
   const d = closeIntentDb([{ pr_key: KEY, process_key: "p1", status }]);
-  if (intentState) d.db.prepare(`INSERT INTO pr_close_intents (pr_key, state, head, requested_at, updated_at) VALUES (?, ?, 'h1', ?, ?)`).run(KEY, intentState, requestedAt, requestedAt);
+  // A confirmed close carries its close evidence (PR #1780).
+  if (intentState) {
+    d.db
+      .prepare(`INSERT INTO pr_close_intents (pr_key, state, head, requested_at, updated_at, closed_since_ms) VALUES (?, ?, 'h1', ?, ?, ?)`)
+      .run(KEY, intentState, requestedAt, requestedAt, intentState === "closed-observed" ? 1000 : null);
+  }
   const cancelled: string[] = [];
   // biome-ignore lint/plugin: minimal EngineClient test double
   const engine = { cancelInstance: async (a: { processInstanceKey: string }) => void cancelled.push(a.processInstanceKey), searchProcessInstances: async () => [] } as never;
