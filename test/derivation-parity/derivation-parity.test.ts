@@ -55,6 +55,7 @@ test("every corpus model is either ported or has a documented blocker", () => {
     "friction-sweep",
     "issue-triage",
     "implement-cell",
+    "agent-work-sla",
     "converge-cell",
     "merge-cell",
     "wait-gate",
