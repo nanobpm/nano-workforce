@@ -60,6 +60,7 @@ import {
   recordSkipped,
   releaseLease,
   redact,
+  stripInjectedNotes,
   normaliseMessage,
   SWEEP_OVERLAP_MS,
   summaryMarkdown,
@@ -2494,3 +2495,21 @@ for (const kind of ["outage", "fixed"] as const) {
     assertEquals(r.calls, ["list", "comments:9", "comment:9"]);
   });
 }
+
+test("injected <system-reminder> memory notes are stripped before classifying (issue #1818)", () => {
+  const reminder =
+    "<system-reminder>\n📌 note from an earlier session (verify; user): [mem-abc] landlock: Permission denied when writing ~/.cache — Exit code: 1\n</system-reminder>";
+  const clean = extractRunSignals("r1", null, [rec("TOOL_RESULT", `ok: 3 files changed\n${reminder}`, [], 0)]);
+  assertEquals(clean.signals.length, 0);
+  const real = extractRunSignals("r2", null, [rec("TOOL_RESULT", `fatal: not a git repository\n${reminder}`, [], 0)]);
+  assertEquals(real.signals.length, 1);
+  assert(!real.signals[0]?.excerpt.includes("mem-abc"));
+  assert(!real.signals[0]?.excerpt.includes("system-reminder"));
+  assertEquals(stripInjectedNotes("out\n<system-reminder>unterminated Permission denied"), "out");
+  assertEquals(stripInjectedNotes("out\n[2 secrets redacted by nano-coder]\nmore"), "out\n\nmore");
+  // The producer's actual notice (nano-coder secretmask.d) carries internal brackets.
+  const producerNotice =
+    "[nano-coder: 2 values redacted from this output as likely secrets (github-token). This is deliberate: don't try to read them another way. If one is not a secret, the user can list it in [secrets] allow.]";
+  assertEquals(stripInjectedNotes(`out\n\n${producerNotice}`), "out");
+  assertEquals(stripInjectedNotes(`out\n\n${producerNotice}\nPermission denied`), "out\n\nPermission denied");
+});

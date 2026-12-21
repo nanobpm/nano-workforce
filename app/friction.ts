@@ -373,6 +373,25 @@ function recordText(rec: AgentHistoryRecord): string {
     .join("\n");
 }
 
+/** Harness-injected text that is NOT the tool's output (issue #1818): nano-coder appends
+ *  `<system-reminder>…</system-reminder>` blocks (e.g. echoed memory notes) and redaction notices to a
+ *  tool result. Classifying them as tool output mis-files a memory note mentioning "Permission denied"
+ *  as a sandbox signal, so strip them before classifying and excerpting. An unterminated block is
+ *  stripped to the end of the text (the harness appends it last). */
+const INJECTED_BLOCKS: readonly RegExp[] = [
+  /<system-reminder>[\s\S]*?(?:<\/system-reminder>|$)/gi,
+  // A notice is one whole bracketed line; its body may itself contain brackets (the producer's
+  // notice ends "…list it in [secrets] allow.]"), so match any non-newline run to the LAST `]`.
+  /^[ \t]*\[[^\n]*\bredact(?:ed|ion)\b[^\n]*\bnano-coder\b[^\n]*\][ \t]*$/gim,
+  /^[ \t]*\[[^\n]*\bnano-coder\b[^\n]*\bredact(?:ed|ion)\b[^\n]*\][ \t]*$/gim,
+];
+
+export function stripInjectedNotes(text: string): string {
+  let out = text;
+  for (const re of INJECTED_BLOCKS) out = out.replace(re, "");
+  return out.replace(/\n{3,}/g, "\n\n").trimEnd();
+}
+
 /** Classify one tool-result text into a signal kind (or `null` when it carries no friction). */
 export function classifyToolResult(text: string): { kind: SignalKind; index: number } | null {
   for (const { kind, re } of TOOL_RESULT_CLASSIFIERS) {
@@ -409,7 +428,7 @@ export function extractRunSignals(runKey: string, runUrl: string | null, records
     if (rec.role === "TOOL_RESULT") {
       // Redact the WHOLE result before classifying: an anchor inside a quoted secret would otherwise
       // slice off the credential syntax and leak the value into the fingerprint (#1074 review).
-      const text = redact(recordText(rec));
+      const text = redact(stripInjectedNotes(recordText(rec)));
       const hit = classifyToolResult(text);
       if (hit) {
         const line = text.slice(hit.index).split("\n")[0] ?? "";
