@@ -207,6 +207,12 @@ test("a failed-resolution sentence keeps its content-conflict category", () => {
   }
 });
 
+test("a conflict-absence statement is not a content conflict", () => {
+  for (const summary of ["No conflicts were found; tests failed", "No conflicts remain; tests failed"]) {
+    assert.equal(classifyRebaseFailure({ ...base, summary }), "unknown", summary);
+  }
+});
+
 test("an explicit signing requirement is a refusal, alone or alongside a network failure", () => {
   for (const summary of ["Push rejected: commits must be signed", "Push rejected: commits must be signed\ngit push failed: HTTP 503"]) {
     assert.equal(classifyRebaseFailure({ ...base, summary }), "policy-refusal", summary);
@@ -217,6 +223,7 @@ test("a descriptive protected-branch mention needs refusal context", () => {
   for (const summary of [
     "Rebased onto protected branch main; git push failed: HTTP 503",
     "branch protection is enabled on main; git push failed: HTTP 502",
+    "Rebased onto protected branch main; git push failed: connection refused",
   ]) {
     assert.equal(classifyRebaseFailure({ ...base, summary }), "transient", summary);
   }

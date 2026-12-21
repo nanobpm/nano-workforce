@@ -63,7 +63,7 @@ const CONFLICT_RE = /\bconflict/i;
 // A failed-resolution sentence ("No conflicts could be resolved", "no conflicts were resolved") reports
 // unresolved conflicts, so the negation strip must leave it intact.
 const NEGATED_CONFLICT_RE =
-  /\b(?:no|without(?: any)?|zero|0)\s+conflicts?(?:\s+markers?)?\b(?!\s+(?:could|can(?:not)?|were|was|have|has|had|got|are|is|be|remain\w*)\b)|\bconflict-free\b/gi;
+  /\b(?:no|without(?: any)?|zero|0)\s+conflicts?(?:\s+markers?)?\b(?!\s+(?:could|can(?:not)?|couldn't|can't|were|was|have|has|had|got|are|is|be)(?:\s+(?:not|never|be|been|automatically))*\s+resolv\w*)|\bconflict-free\b/gi;
 // The host refused the result on repository policy (protected branch, rulesets, signing, force-push
 // ban). Generic policy terms (signed commits, linear history) need refusal context: a satisfied
 // policy ("rebased with signed commits") is not a refusal. A retry repeats it and the policy is never bypassed: an operator must decide.
@@ -71,12 +71,16 @@ const POLICY_RE =
   /\b(GH00[6-9]|GH01\d|repository rule violations?|hook declined|force[- ]push(?:es|ing)? (?:is |are )?(?:not allowed|disabled|forbidden|prohibited|blocked)|(?:must|required? to|requires?|need(?:s|ed)?|missing|without|not|unverified|unsigned)(?:\s+\w+){0,2}?\s*(?:verified|signed)? ?(?:signatures?|signed commits?)|(?:verified|signed) (?:signatures?|commits?) (?:are |is )?(?:required|missing)|(?:commits?|pushes?) (?:must|need(?:s)? to|are required to|is required to) be (?:signed|verified)|(?:requires?|must (?:have|maintain)|violat\w*|non-?)\s*(?:a )?linear history)\b/i;
 
 // A bare "protected branch" / "branch protection" mention is descriptive ("rebased onto protected branch
-// main") unless the same line carries refusal context.
+// main") unless the same clause carries refusal context. A network refusal ("connection refused") is not a
+// policy refusal, so it never counts as context.
 const PROTECTED_BRANCH_RE = /\b(?:protected branch|branch protection)\b/i;
 const REFUSAL_RE =
   /\b(?:refus\w*|reject\w*|declin\w*|denied|den(?:y|ies)|block\w*|prevent\w*|violat\w*|forbid\w*|prohibit\w*|not (?:allowed|permitted)|cannot|can't|failed to (?:update|push))\b/i;
 function protectedBranchRefusal(text: string): boolean {
-  return text.split("\n").some((l) => PROTECTED_BRANCH_RE.test(l) && REFUSAL_RE.test(l));
+  return text
+    .split(/[\n;]|\.\s/)
+    .map((c) => c.replace(/\bconnection (?:refused|reset|timed out)\b/gi, ""))
+    .some((c) => PROTECTED_BRANCH_RE.test(c) && REFUSAL_RE.test(c));
 }
 
 /** Classify one failed rebase attempt from the worker evidence. Order matters: an attempt that never
