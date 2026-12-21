@@ -1,3 +1,9 @@
+## [0.324.6](https://github.com/nanobpm/nano-workforce/compare/v0.324.5...v0.324.6) (2026-12-21)
+
+### Bug Fixes
+
+* **follow-ups:** recover lost launches and close comments across crash and restart ([#1838](https://github.com/nanobpm/nano-workforce/issues/1838)) ([b9304a4](https://github.com/nanobpm/nano-workforce/commit/b9304a4bd4dc1c6c92e435695868196622640d73)), closes [#1413](https://github.com/nanobpm/nano-workforce/issues/1413) [#1413](https://github.com/nanobpm/nano-workforce/issues/1413)
+
 ## [0.324.5](https://github.com/nanobpm/nano-workforce/compare/v0.324.4...v0.324.5) (2026-12-21)
 
 ### Bug Fixes
