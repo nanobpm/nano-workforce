@@ -55,16 +55,17 @@ export interface RebaseFailureEvidence {
 }
 
 const TRANSIENT_RE =
-  /\b((?:http|status|error|code|returned)[:\s]+5\d\d|5\d\d (?:error|server error|internal server error)|internal server error|bad gateway|service unavailable|gateway time-?out|rate limit|secondary rate|econnreset|etimedout|eai_again|socket hang up|could not resolve host|connection (reset|refused|timed out)|network (error|is unreachable)|temporar(il)?y (unavailable|failure)|try again later|timed? ?out)\b/i;
+  /\b((?:http(?:\/\d(?:\.\d)?)?|status|error|code|returned)[:\s]+5\d\d|5\d\d (?:error|server error|internal server error)|internal server error|bad gateway|service unavailable|gateway time-?out|rate limit|secondary rate|econnreset|etimedout|eai_again|socket hang up|could not resolve host|connection (reset|refused|timed out)|network (error|is unreachable)|temporar(il)?y (unavailable|failure)|try again later|timed? ?out)\b/i;
 const SUPERSEDED_RE =
   /\b(superseded|already (merged|landed|applied|present|in (the )?base|on (the )?base)|duplicate of|duplicates? (pr|pull request)|no longer needed|changes are already|nothing left to (rebase|apply)|empty after (the )?rebase)\b/i;
 const CONFLICT_RE = /\bconflict/i;
 // A negated mention ("with no conflicts", "without any conflicts", "conflict-free") says the opposite.
 const NEGATED_CONFLICT_RE = /\b(?:no|without(?: any)?|zero|0)\s+conflicts?(?:\s+markers?)?\b|\bconflict-free\b/gi;
 // The host refused the result on repository policy (protected branch, rulesets, signing, force-push
-// ban). A retry repeats it and the policy is never bypassed: an operator must decide.
+// ban). Generic policy terms (signed commits, linear history) need refusal context: a satisfied
+// policy ("rebased with signed commits") is not a refusal. A retry repeats it and the policy is never bypassed: an operator must decide.
 const POLICY_RE =
-  /\b(GH00[6-9]|GH01\d|protected branch|branch protection|repository rule violations?|hook declined|force[- ]push(?:es|ing)? (?:is |are )?(?:not allowed|disabled|forbidden|prohibited|blocked)|(?:verified|signed) (?:signatures?|commits?)|linear history)\b/i;
+  /\b(GH00[6-9]|GH01\d|protected branch|branch protection|repository rule violations?|hook declined|force[- ]push(?:es|ing)? (?:is |are )?(?:not allowed|disabled|forbidden|prohibited|blocked)|(?:must|required? to|requires?|need(?:s|ed)?|missing|without|not|unverified|unsigned)(?:\s+\w+){0,2}?\s*(?:verified|signed)? ?(?:signatures?|signed commits?)|(?:verified|signed) (?:signatures?|commits?) (?:are |is )?(?:required|missing)|(?:requires?|must (?:have|maintain)|violat\w*|non-?)\s*(?:a )?linear history)\b/i;
 
 /** Classify one failed rebase attempt from the worker evidence. Order matters: an attempt that never
  * reached a worker, or ran without a workspace, says nothing about the branch content. */

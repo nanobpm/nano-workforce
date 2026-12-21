@@ -160,6 +160,8 @@ test("a bare 5xx-looking number (PR/issue/line number) is not a transient provid
   assert.equal(classifyRebaseFailure({ ...base, summary: "stopped at line 503 of the plan" }), "unknown");
   assert.equal(classifyRebaseFailure({ ...base, summary: "git push failed: HTTP 503" }), "transient");
   assert.equal(classifyRebaseFailure({ ...base, summary: "remote returned error 500" }), "transient");
+  assert.equal(classifyRebaseFailure({ ...base, summary: "git push failed: HTTP/1.1 503" }), "transient");
+  assert.equal(classifyRebaseFailure({ ...base, summary: "git push failed: HTTP/2 503" }), "transient");
   assert.equal(classifyRebaseFailure({ ...base, summary: "The requested URL returned error: 502" }), "transient");
 });
 
@@ -176,9 +178,18 @@ test("a repository-policy refusal is its own category, never retried", () => {
     "force-push is not allowed on this branch",
     "remote: error: GH013: Repository rule violations found for refs/heads/feat/x",
     "push declined: commits must have verified signatures",
+    "remote: error: commits require signed commits on this branch",
+    "push rejected: this branch requires linear history",
   ]) {
     assert.equal(classifyRebaseFailure({ ...base, summary }), "policy-refusal", summary);
     assert.equal(decideRebaseFailure({ key: "k", category: "policy-refusal", previous: null, canRebuildEnvelope: true }).action, "escalate");
+  }
+  // A satisfied policy followed by a network failure is transient, not a refusal.
+  for (const summary of [
+    "Rebased with signed commits and preserved linear history; git push failed: HTTP 503",
+    "kept verified signatures intact; git push failed: HTTP/2 502",
+  ]) {
+    assert.equal(classifyRebaseFailure({ ...base, summary }), "transient", summary);
   }
   // Reported conflicts are still the blocker even when a push was also refused.
   assert.equal(
