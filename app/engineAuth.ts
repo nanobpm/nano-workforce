@@ -100,6 +100,9 @@ export interface EngineClientOptions {
   restAddress: string;
   transport?: string;
   env?: Env;
+  /** The fetch the client sends REST requests through — urban's measuring fetch, so paged searches
+   *  report transport-measured `responseBytes` (#1536). Defaults to the global fetch. */
+  fetch?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 }
 
 /** Pure: the oca-js config for a strategy + environment (exported for tests). */
@@ -129,12 +132,31 @@ export function engineClientConfig(opts: EngineClientOptions): Record<string, st
 /** Build THE engine SDK client with auth resolved from the environment, plus its header provider. */
 export function createAuthenticatedEngineClient(opts: EngineClientOptions): { client: SdkClient; auth: EngineAuth } {
   const strategy = resolveEngineAuthStrategy(opts.env ?? process.env);
-  const client = decrementRetriesOnFail(createCamundaClient({ config: engineClientConfig(opts) }));
+  const client = decrementRetriesOnFail(
+    createCamundaClient(opts.fetch ? { config: engineClientConfig(opts), fetch: opts.fetch } : { config: engineClientConfig(opts) }),
+  );
   const auth: EngineAuth = {
     strategy,
     headers: async () => lowerKeys(await client.getAuthHeaders()),
   };
   return { client, auth };
+}
+
+/** urban's `createClient` seam options (the measuring `fetch` among them). */
+type CreateClientSeam = NonNullable<Parameters<typeof createNanoSdkEngineClient>[0]["createClient"]>;
+
+/** THE boot path's client factory for urban's `createClient` seam (#1536): builds the ONE
+ *  authenticated client over urban's measuring fetch (so paged searches report `responseBytes`),
+ *  installs its auth as the process-wide header provider, and returns `wrap(client)` (e.g. worker
+ *  transport tracking). Throws when the wrapped client no longer satisfies urban's seam. */
+export function meteredEngineClientFactory(opts: Omit<EngineClientOptions, "fetch">, wrap: (client: SdkClient) => unknown = (c) => c): CreateClientSeam {
+  return ({ fetch }) => {
+    const built = createAuthenticatedEngineClient(fetch ? { ...opts, fetch } : opts);
+    const client = wrap(built.client);
+    if (!isNanoSdkClient(client)) throw new Error("engine SDK client does not implement the urban NanoSdkClient seam");
+    setEngineAuth(built.auth);
+    return client;
+  };
 }
 
 /** Urban's job adapter fails a job WITHOUT a retry count and relies on the SDK to decrement the

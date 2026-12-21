@@ -243,14 +243,31 @@ test("page charging prefers the transport-measured responseBytes when the engine
   assertEquals(budget.remainingBytes, 2_000);
 });
 
-test("page charging falls back to the envelope JSON size when responseBytes is absent or invalid", async () => {
+test("measured bytes crossing the budget stop paging and return the resume cursor (#1536)", async () => {
+  const budget = readBudget({ bytes: 5_000, pages: 10 });
+  const seen: (string | undefined)[] = [];
   const r = await readPaged<Item>({
-    fetchPage: async () => ({ items: [it("a")], page: { endCursor: null }, responseBytes: Number.NaN }),
+    fetchPage: async (after) => {
+      seen.push(after);
+      return { items: [it(`p${seen.length}`)], page: { endCursor: `c${seen.length}` }, responseBytes: 4_000 };
+    },
     key: (x) => x.id,
-    budget: big(),
+    budget,
     charge: "page",
   });
-  assert(r.bytes > 0 && Number.isFinite(r.bytes), `expected JSON fallback, got ${r.bytes}`);
+  assertEquals(r.stop, "budget");
+  assertEquals(seen, [undefined, "c1"]);
+  assertEquals(r.resumeAfter, "c2");
+  assertEquals(budget.exhausted, true);
+});
+
+test("page charging falls back to the exact full-envelope JSON size when responseBytes is absent or invalid", async () => {
+  for (const responseBytes of [undefined, Number.NaN, Number.POSITIVE_INFINITY, -1]) {
+    const res: ReadPage<Item> = { items: [it("a")], page: { endCursor: null } };
+    if (responseBytes !== undefined) res.responseBytes = responseBytes;
+    const r = await readPaged<Item>({ fetchPage: async () => res, key: (x) => x.id, budget: big(), charge: "page" });
+    assertEquals(r.bytes, Buffer.byteLength(JSON.stringify(res), "utf8"), `responseBytes=${responseBytes}`);
+  }
 });
 
 test("a non-consecutive cursor cycle (A → B → A) ends the read as complete", async () => {

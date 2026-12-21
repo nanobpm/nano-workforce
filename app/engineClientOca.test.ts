@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { CamundaClient } from "@camunda8/orchestration-cluster-api";
 import { BpmnError, createNanoSdkEngineClient } from "@nanobpm/urban";
 import { assert, assertEquals } from "#test-assert";
-import { createAuthenticatedEngineClient, engineClientConfig, isNanoSdkClient, resolveEngineTransport } from "./engineAuth.ts";
+import { createAuthenticatedEngineClient, engineClientConfig, isNanoSdkClient, meteredEngineClientFactory, resolveEngineTransport } from "./engineAuth.ts";
 import {
   resetWorkerTransportsForTest,
   selectedWorkerTransport,
@@ -241,5 +241,30 @@ test("urban's job adapter over the real oca-js client: completion variables, fai
   } finally {
     await engine.close();
     stub.close();
+  }
+});
+
+test("the boot client factory runs over urban's measuring fetch: a paged search reports responseBytes (#1536)", async () => {
+  const body = JSON.stringify({ items: [], page: { totalItems: 0, endCursor: null } });
+  const server = createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      res.writeHead(200, { "content-type": "application/json", "content-length": Buffer.byteLength(body) });
+      res.end(body);
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const { port } = server.address() as AddressInfo;
+  try {
+    const restAddress = `http://127.0.0.1:${port}/v2`;
+    const engine = await createNanoSdkEngineClient({
+      restAddress,
+      createClient: meteredEngineClientFactory({ restAddress, transport: "rest", env: {} }, trackWorkerTransports),
+    });
+    const page = await engine.searchAgentInstanceHistoryPage?.("42");
+    assertEquals(page?.responseBytes, Buffer.byteLength(body));
+  } finally {
+    server.closeAllConnections();
+    server.close();
   }
 });
