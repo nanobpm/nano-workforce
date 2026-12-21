@@ -10,7 +10,7 @@ import { currentClaimRegistry } from "./agentic/claim-registry.ts";
 import { currentPresenceRegistry } from "./agentic/families/presence.family.ts";
 import { type CapacityJob, deriveCapacityState, isAgentJobType, recordCapacitySamples, rollupCapacity } from "./capacity.ts";
 import { TERMINAL_STATUSES } from "./delivery.ts";
-import { DELIVERY_GRAPH_PROCESS_ID, isDeliveryHostDelegateJobType } from "./deliveryGraphCompiler.ts";
+import { DELIVERY_GRAPH_PROCESS_ID, isDeliveryHostDelegateJobType, WAIT_PROBE_PROCESS_ID } from "./deliveryGraphCompiler.ts";
 import { DELIVERY_GRAPH_TERMINAL_STATUSES, deliveryGraphRuns, deliveryGraphRunsTracking, effectiveDeliveryRunStatus } from "./deliveryGraphRun.ts";
 import { type EngineHeaderSource, type EngineRest, engineHeaderSource, resolveEngineHeaders } from "./engineAuth.ts";
 import { searchDescendantInstanceKeys } from "./escalationPasses.ts";
@@ -483,6 +483,53 @@ export async function fetchActiveIncident(
   }
 }
 
+/** PR #1839 review: a delivery run's wait-node probe jobs run in CHILD `wait-probe` instances, so their
+ * incidents carry the CHILD's `processInstanceKey` and a parent-only {@link fetchActiveIncident} misses
+ * them. This is the ONE delivery-run incident reader (the poller mirror AND the retry door): the oldest
+ * ACTIVE incident across the run instance and its ACTIVE wait-probe children. `undefined` when any read
+ * failed (unknown — keep the last-known mirror), `null` when none is active. */
+export async function fetchActiveDeliveryIncident(
+  base: string,
+  headers: EngineHeaderSource,
+  processInstanceKey: string,
+): Promise<IncidentSearchItem | null | undefined> {
+  const own = await fetchActiveIncident(base, headers, processInstanceKey);
+  if (own === undefined) return undefined;
+  // Page through EVERY active child (`page: { from, limit }`, stop on a short page) — a single page
+  // would miss a child incident beyond it and clear the mirror. Any failed page → unknown.
+  const children: string[] = [];
+  const limit = 100;
+  for (let from = 0; ; from += limit) {
+    let page: string[];
+    try {
+      const res = await fetch(`${base}/process-instances/search`, {
+        method: "POST",
+        headers: await resolveEngineHeaders(headers),
+        body: JSON.stringify({
+          filter: { parentProcessInstanceKey: processInstanceKey, processDefinitionId: WAIT_PROBE_PROCESS_ID, state: "ACTIVE" },
+          page: { from, limit },
+        }),
+      });
+      if (!res.ok) return undefined;
+      // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
+      const body = (await res.json()) as { items?: { processInstanceKey?: string | number | null }[] };
+      const items = body.items ?? [];
+      page = items.map((i) => (i.processInstanceKey == null ? "" : String(i.processInstanceKey))).filter((k) => k !== "");
+      children.push(...page);
+      if (items.length < limit) break;
+    } catch {
+      return undefined;
+    }
+  }
+  const found: IncidentSearchItem[] = own === null ? [] : [own];
+  for (const ck of children) {
+    const inc = await fetchActiveIncident(base, headers, ck);
+    if (inc === undefined) return undefined;
+    if (inc !== null) found.push(inc);
+  }
+  return oldestActiveIncident(found);
+}
+
 /** Incident-surfacing poll pass (issue #94; enriched and extended to delivery-graph runs in issue
  * #931). A convergence, merge, or delivery-graph process instance can hit a *technical* incident —
  * an unhandled engine error that parks the token — and nothing on the record row reflected it: the
@@ -605,7 +652,7 @@ async function reconcileDeliveryIncidents(
 
     let active: IncidentSearchItem | null | undefined;
     try {
-      active = await fetchActiveIncident(base, headers, run.process_key);
+      active = await fetchActiveDeliveryIncident(base, headers, run.process_key);
     } catch (err) {
       console.error(`[poller] incidents ${run.run_key}: ${err}`);
       continue;

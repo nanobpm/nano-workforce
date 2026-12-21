@@ -584,3 +584,77 @@ test("pollFeatureJobActivation: a complete walk with no leased job clears the le
   assertEquals(run.active_worker, null);
   assertEquals(run.lease_until, null);
 });
+
+// PR #1839 review: a delivery run's wait-probe jobs run in CHILD `wait-probe` instances, so a failed
+// last attempt parks its incident on the child — the run's mirror must still surface it.
+test("pollIncidents mirrors a delivery run's wait-probe CHILD incident onto the run row", async () => {
+  const running = {
+    run_key: "dg-1",
+    status: "running",
+    process_key: "PI-DG-1",
+    incident_key: null as string | null,
+    incident_type: null as string | null,
+    incident_message: null as string | null,
+    incident_since: null as string | null,
+    updated_at: "t0",
+  };
+  const stores: Record<string, { rows: unknown[]; key: string }> = {
+    delivery_graph_runs: { rows: [running], key: "run_key" },
+  };
+  const data = {
+    table: withTrackingViews((name: string, key: string) => memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)),
+    open: () => memOpen(stores),
+  } as any;
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = incidentFetch(
+    {
+      "PI-DG-1": [],
+      "PI-PROBE-1": [{ incidentKey: "INC-PROBE", errorType: "JOB_NO_RETRIES", errorMessage: "probe failed", state: "ACTIVE", creationTime: "2026-11-09T05:00:00.000Z" }],
+    },
+    { "PI-DG-1": ["PI-PROBE-1"] },
+  ) as typeof fetch;
+  try {
+    await pollIncidentsImpl(data, "http://engine/v2", { "content-type": "application/json" });
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+  assertEquals(running.incident_key, "INC-PROBE");
+  assertEquals(running.incident_message, "probe failed");
+});
+
+// PR #1839 closer-look: the wait-probe child lookup must page past the first 100 ACTIVE children.
+test("pollIncidents mirrors a wait-probe child incident that sits on the SECOND page of children", async () => {
+  const running = {
+    run_key: "dg-2",
+    status: "running",
+    process_key: "PI-DG-2",
+    incident_key: null as string | null,
+    incident_type: null as string | null,
+    incident_message: null as string | null,
+    incident_since: null as string | null,
+    updated_at: "t0",
+  };
+  const stores: Record<string, { rows: unknown[]; key: string }> = {
+    delivery_graph_runs: { rows: [running], key: "run_key" },
+  };
+  const data = {
+    table: withTrackingViews((name: string, key: string) => memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)),
+    open: () => memOpen(stores),
+  } as any;
+  const firstPage = Array.from({ length: 100 }, (_, i) => `PI-CLEAN-${i}`);
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = incidentFetch(
+    {
+      "PI-DG-2": [],
+      "PI-PROBE-LATE": [{ incidentKey: "INC-LATE", errorType: "JOB_NO_RETRIES", errorMessage: "late probe failed", state: "ACTIVE", creationTime: "2026-11-09T05:00:00.000Z" }],
+    },
+    { "PI-DG-2": [...firstPage, "PI-PROBE-LATE"] },
+  ) as typeof fetch;
+  try {
+    await pollIncidentsImpl(data, "http://engine/v2", { "content-type": "application/json" });
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+  assertEquals(running.incident_key, "INC-LATE");
+  assertEquals(running.incident_message, "late probe failed");
+});
