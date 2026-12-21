@@ -883,6 +883,29 @@ test("an agent-work-sla child's incident surfaces on the calling agent node", as
   assert.equal(build?.state, "failed");
 });
 
+// PR #1849 review: the ACTIVE-elements read is one page, so a parallel graph can page a live `_slaCell` out.
+// The child incident must still attribute against the complete agent set and fail the node.
+test("an agent-work-sla child's incident fails its node even when `_slaCell` is paged out", async () => {
+  const CHILD = "971";
+  const elements: ElementInstanceFact[] = [{ elementId: "n1", elementInstanceKey: "2", state: "ACTIVE" }];
+  const base = pagedEngine({ elements, variables: [] });
+  const engine = {
+    ...base,
+    searchProcessInstances: async (f: { parentProcessInstanceKey?: string; processDefinitionId?: string } = {}) =>
+      f.parentProcessInstanceKey === PIK ? (f.processDefinitionId === "agent-work-sla" ? [{ processInstanceKey: CHILD, state: "ACTIVE" }] : []) : [{ state: "ACTIVE" }],
+    searchVariables: async (f: { processInstanceKey?: string; name?: string } = {}) =>
+      f.processInstanceKey === CHILD && f.name === "nodeElement"
+        ? [{ name: "nodeElement", value: JSON.stringify("n1"), scopeKey: CHILD, variableKey: "v1", isTruncated: false }]
+        : base.searchVariables(f),
+    searchIncidents: async (f: { processInstanceKey?: string } = {}) =>
+      f.processInstanceKey === CHILD ? [{ incidentKey: "inc-sla", elementId: "sla-check" }] : [],
+  };
+  const read = await readEngineFacts(engine, PIK, NODES);
+  const build = deriveNodeProgress({ nodes: NODES, processInstanceKey: PIK, ...read }).find((n) => n.id === "build");
+  assert.equal(build?.incident?.incidentKey, "inc-sla");
+  assert.equal(build?.state, "failed");
+});
+
 // Issue #1812: a wait node's probe loop + last attempt run in a called `wait-probe` CHILD instance; its
 // polls, final attempt and incidents must still project onto the calling wait node.
 test("a wait-probe child's loop, last attempt and incident project onto the calling wait node", async () => {

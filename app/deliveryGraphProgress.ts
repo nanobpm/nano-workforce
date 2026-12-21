@@ -683,13 +683,9 @@ export async function readEngineFacts(
   // instance called from `<el>_slaCell`, so an incident on its `sla-check` is invisible to the reads
   // above. Read the ACTIVE children (an incident only lives on an active instance), attribute each to its
   // caller by its root `nodeElement`, and re-key the incident onto `<el>_slaCell` so the node fails.
-  const slaCalling = new Set(
-    page(activeElements)
-      .filter((e) => e.elementId.endsWith("_slaCell"))
-      .map((e) => e.elementId.slice(0, -"_slaCell".length))
-      .filter((el) => agentEls.has(el)),
-  );
-  if (slaCalling.size > 0) {
+  // PR #1849 review: attribute against the COMPLETE agent set, not the (single-page) ACTIVE `_slaCell`
+  // elements — a parallel graph can page a live `_slaCell` out, which would drop its child incident.
+  if (agentEls.size > 0) {
     const children = await limited(() =>
       engine.searchProcessInstances({ parentProcessInstanceKey: pik, processDefinitionId: AGENT_WORK_SLA_PROCESS_ID, state: "ACTIVE" }),
     );
@@ -697,7 +693,7 @@ export async function readEngineFacts(
       page(children).map(async (child) => {
         const ck = String(child.processInstanceKey);
         const ne = page(await limited(() => engine.searchVariables({ processInstanceKey: ck, scopeKey: ck, name: "nodeElement" })))[0];
-        const el = waitProbeNodeElement(ne?.value, slaCalling);
+        const el = waitProbeNodeElement(ne?.value, agentEls);
         if (el === null) return;
         for (const i of page(await limited(() => engine.searchIncidents({ processInstanceKey: ck, state: "ACTIVE" })))) {
           childIncidents.push({ ...i, elementId: `${el}_slaCell` });
