@@ -1,3 +1,9 @@
+## [0.324.1](https://github.com/nanobpm/nano-workforce/compare/v0.324.0...v0.324.1) (2026-12-21)
+
+### Bug Fixes
+
+* **friction:** derive the sweep tick from durable state so restarts don't bypass the interval ([#1836](https://github.com/nanobpm/nano-workforce/issues/1836)) ([e1b3ae4](https://github.com/nanobpm/nano-workforce/commit/e1b3ae4ba1c1edf833da26e2cca4fec852279696)), closes [#1835](https://github.com/nanobpm/nano-workforce/issues/1835)
+
 ## [0.324.0](https://github.com/nanobpm/nano-workforce/compare/v0.323.0...v0.324.0) (2026-12-21)
 
 ### Features
