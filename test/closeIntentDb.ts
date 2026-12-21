@@ -4,8 +4,8 @@ import { readFileSync } from "node:fs";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import type { DataLayer } from "@nanobpm/urban";
 
-const MIGRATION = new URL("../db/migrations/272_pr_close_intents.sql", import.meta.url);
-const ATTEMPTS_MIGRATION = new URL("../db/migrations/273_pr_close_attempts.sql", import.meta.url);
+const MIGRATION = new URL("../db/migrations/275_pr_close_intents.sql", import.meta.url);
+const ATTEMPTS_MIGRATION = new URL("../db/migrations/276_pr_close_attempts.sql", import.meta.url);
 
 export type PrRowSeed = { pr_key: string; process_key?: string | null; status?: string; fresh_head_run_head?: string | null };
 
