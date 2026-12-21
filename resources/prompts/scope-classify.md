@@ -175,6 +175,9 @@ the worker fence says held), and do not bother writing a result.
 
 5. **Honor an operator decision — only an operator's.** If `scopeAnswer` is present,
    someone answered a scope escalation you raised. Check `scopeAnsweredBy`.
+   **When `scopeRulings` is present it is the ONLY source of operator rulings:** ignore
+   `scopeAnswer`/`scopeAnsweredBy` entirely (they may be a stale or differently-keyed copy
+   of the latest answer). Use `scopeAnswer` only when no `scopeRulings` ledger is supplied.
    When `scopeRulings` is present, apply the rules below to **each** entry (its own
    `answer`, `answeredBy` and decided `question`), not just the latest: rulings given
    sequentially for different closing issues are all live, so never re-raise an issue
