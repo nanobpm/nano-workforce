@@ -95,7 +95,7 @@ export function makeHandler(deps: { readPrState?: PrStateReader } = {}): AppJobH
     // intent reconciliation reopens (or escalates) it.
     // Only a SUCCESSFUL empty intent read plus a fresh CLOSED re-read authorises ending the loop: a lookup
     // error propagates (job retried), and a PR reopened since the first read is not gone.
-    if (liveness === "closed" && !(await closedPrIsGone(app.data, prKey, async () => classifyPrLiveness(await (deps.readPrState ?? confirmReadPrState)(ghRepo, ghNumber)) === "closed"))) {
+    if (liveness === "closed" && !(await closedPrIsGone(app.data, prKey, async () => classifyPrLiveness(await (deps.readPrState ?? confirmReadPrState)(ghRepo, ghNumber)) === "closed", String(job.processInstanceKey)))) {
       app.log.info("closed PR has an nwf close intent or is no longer closed — not ending the loop (#1782)", { prKey });
       return { prGone: "", ...envelope };
     }

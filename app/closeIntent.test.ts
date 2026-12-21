@@ -9,6 +9,7 @@ import {
   classifyClosedObservation,
   classifyOpenObservation,
   closeIntentGuard,
+  CLOSE_ATTEMPT_TABLE,
   closedPrIsGone,
   completeNudge,
   confirmClosed,
@@ -428,6 +429,47 @@ for (const [name, prep, write] of [
     assertEquals(await closedPrIsGone(racy as unknown as typeof data, KEY, async () => true), false);
   });
 }
+
+// PR #1791 review: a transition whose epoch bump lands during the claim's OWN in-section intent read must
+// fence the claim (the epoch is re-checked after that await, before the tombstone is written).
+test("closedPrIsGone: a confirmation landing during the in-section read is not gone", async () => {
+  const { data } = closeIntentDb([{ pr_key: KEY, process_key: "p1" }]);
+  let reads = 0;
+  let racing: Promise<boolean> | undefined;
+  const racy = {
+    ...data,
+    table: <T extends Record<string, unknown>>(n: string, pk: string) => {
+      const t = data.table<T>(n, pk);
+      return {
+        ...t,
+        get: async (k: string) => {
+          reads += 1;
+          const r = await t.get(k);
+          if (reads === 3) racing = confirmClosed(data, KEY, "h1", { closedSinceMs: 1 });
+          return r;
+        },
+      };
+    },
+  };
+  // biome-ignore lint/plugin: racy table double
+  assertEquals(await closedPrIsGone(racy as unknown as typeof data, KEY, async () => true), false);
+  assertEquals(await racing, true, "the late confirmation is recorded");
+  const tomb = await data.open().query(`SELECT 1 FROM "${CLOSE_ATTEMPT_TABLE}" WHERE "request_id" LIKE 'terminal:%'`, []);
+  assertEquals(tomb.length, 0, "no tombstone was written");
+});
+
+// PR #1791 review: an old run's gate never tombstones a replacement owner's generation.
+test("closedPrIsGone: a superseded owner's claim writes no tombstone for the replacement", async () => {
+  const { data } = closeIntentDb([{ pr_key: KEY, process_key: "p2" }]);
+  assertEquals(await closedPrIsGone(data, KEY, async () => true, "p1"), true, "the old run may end its own loop");
+  assertEquals(await requestClose(data, KEY, "h1"), true, "the replacement may still nudge");
+});
+
+test("closedPrIsGone: a claim for the current owner succeeds", async () => {
+  const { data } = closeIntentDb([{ pr_key: KEY, process_key: "p1" }]);
+  assertEquals(await closedPrIsGone(data, KEY, async () => true, "p1"), true);
+  assertEquals(await requestClose(data, KEY, "h1"), false);
+});
 
 async function assertRejects(fn: () => Promise<unknown>): Promise<void> {
   let threw = false;

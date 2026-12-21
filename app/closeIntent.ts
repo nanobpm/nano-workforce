@@ -318,7 +318,7 @@ export function classifyClosedObservation(intent: CloseIntent | null): "reopen" 
  * one. The transition epoch is sampled before the intent read and re-checked after the re-read, and the
  * intent is read again: any intervening write (including a full close/reopen/settle cycle that leaves no
  * row) means `false` — not gone this pass; the next pass decides on settled state. */
-export async function closedPrIsGone(data: Db, prKey: string, reconfirmClosed: () => Promise<boolean>): Promise<boolean> {
+export async function closedPrIsGone(data: Db, prKey: string, reconfirmClosed: () => Promise<boolean>, expectedOwner?: string): Promise<boolean> {
   const epoch = closeIntentEpoch;
   if ((await readCloseIntent(data, prKey)) !== null) return false;
   if (!(await reconfirmClosed())) return false;
@@ -334,11 +334,19 @@ export async function closedPrIsGone(data: Db, prKey: string, reconfirmClosed: (
   return await serialSection(async () => {
     if (closeIntentEpoch !== epoch) return false;
     if ((await readCloseIntent(data, prKey)) !== null) return false;
+    // Re-check AFTER the awaited lookup (PR #1791 review): a transition that ran during it (e.g. a late
+    // confirmation) must fence the claim, or its evidence would be discarded as superseded.
+    if (closeIntentEpoch !== epoch) return false;
+    // OWNER-bound (PR #1791 review): a caller acting for a specific run tombstones only while that run still
+    // owns the row, so an old run's liveness check never blocks a replacement's close requests. The old run
+    // may still end its OWN loop (its terminal bookkeeping already skips a row it no longer owns).
+    const owner = expectedOwner === undefined ? "" : ` AND CAST(p."process_key" AS TEXT) = ?`;
+    const ownerParams = expectedOwner === undefined ? [] : [String(expectedOwner)];
     await data
       .open()
       .exec(
-        `INSERT OR IGNORE INTO "${CLOSE_ATTEMPT_TABLE}" ("pr_key", "request_id", "requested_at") SELECT ?, ${TERMINAL_CLAIM_ID}, ? FROM "pull_requests" p WHERE p."pr_key" = ? AND NOT EXISTS (SELECT 1 FROM "${CLOSE_ATTEMPT_TABLE}" x WHERE x."pr_key" = ? AND x."request_id" = ${TERMINAL_CLAIM_ID})`,
-        [prKey, now(), prKey, prKey],
+        `INSERT OR IGNORE INTO "${CLOSE_ATTEMPT_TABLE}" ("pr_key", "request_id", "requested_at") SELECT ?, ${TERMINAL_CLAIM_ID}, ? FROM "pull_requests" p WHERE p."pr_key" = ?${owner} AND NOT EXISTS (SELECT 1 FROM "${CLOSE_ATTEMPT_TABLE}" x WHERE x."pr_key" = ? AND x."request_id" = ${TERMINAL_CLAIM_ID})`,
+        [prKey, now(), prKey, ...ownerParams, prKey],
       );
     return true;
   });

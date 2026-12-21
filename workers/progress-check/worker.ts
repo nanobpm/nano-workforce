@@ -547,7 +547,7 @@ export function makeHandler(deps: {
     // block its recovery. An intent-read failure propagates (job retried), never abandons.
     const liveness =
       readLiveness === "closed" &&
-      !(await closedPrIsGone(app.data, prKey, async () => classifyPrLiveness(await (deps.readPrState ?? confirmReadPrState)(ghRepo, ghNumber)) === "closed"))
+      !(await closedPrIsGone(app.data, prKey, async () => classifyPrLiveness(await (deps.readPrState ?? confirmReadPrState)(ghRepo, ghNumber)) === "closed", String(job.processInstanceKey)))
         ? "open"
         : readLiveness;
     if (liveness === "merged" || liveness === "closed") {
