@@ -200,6 +200,41 @@ const SPEC_NESTED_TODO_SKIP = stamp([
   "✖ app/merge.test.ts (0.27ms)",
 ]);
 
+// A closed `▶ dup` heading must never be reused by a LATER same-named TODO row (a repeated
+// summary row, or a TODO leaf sharing the name): the scan stops at the heading's own same-indent
+// result row or an enclosing-scope boundary, so the genuine failure in between survives.
+const SPEC_CLOSED_HEADING_REUSE = stamp([
+  "▶ dup",
+  "  ✔ fine (0.1ms)",
+  "✔ dup (0.2ms)",
+  "▶ app/merge.test.ts",
+  "  ✖ bad merge (0.04ms)",
+  "      at app/merge.test.ts:4:83",
+  "✖ app/merge.test.ts (0.27ms)",
+  "⚠ dup (0.2ms) # TODO",
+]);
+const SPEC_ENCLOSING_BOUNDARY = stamp([
+  "▶ outer",
+  "  ▶ dup",
+  "    ✔ fine (0.1ms)",
+  "✔ outer (0.2ms)",
+  "▶ app/merge.test.ts",
+  "  ✖ bad merge (0.04ms)",
+  "      at app/merge.test.ts:4:83",
+  "  ⚠ dup (0.2ms) # TODO",
+  "✖ app/merge.test.ts (0.27ms)",
+]);
+const TAP_CLOSED_HEADING_REUSE = [
+  "# Subtest: dup",
+  "ok 1 - dup",
+  "# Subtest: app/merge.test.ts",
+  "not ok 2 - app/merge.test.ts",
+  "  ---",
+  "  location: '/work/app/merge.test.ts:1:1'",
+  "  ...",
+  "ok 3 - dup # TODO",
+].join("\n");
+
 const PASSING = ["app/failover.test.ts", "app/failsafe.test.ts", "app/failure-skip.test.ts", "app/failure-todo.test.ts", "app/failsafe-todo.test.ts"];
 
 const cases: { name: string; log: string; failing: string[] }[] = [
@@ -210,6 +245,9 @@ const cases: { name: string; log: string; failing: string[] }[] = [
   { name: "truncated spec log never names the closed passing suite", log: SPEC_TRUNCATED_SUITE, failing: [] },
   { name: "nested TAP TODO/SKIP subtests (incl. failing children, unnamed rows) are not evidence", log: TAP_NESTED_TODO_SKIP, failing: ["app/merge.test.ts"] },
   { name: "nested spec TODO/SKIP suites (incl. failing children) are not evidence", log: SPEC_NESTED_TODO_SKIP, failing: ["app/merge.test.ts"] },
+  { name: "a closed spec heading is never reused by a later same-named TODO row", log: SPEC_CLOSED_HEADING_REUSE, failing: ["app/merge.test.ts"] },
+  { name: "a spec TODO scan stops at its enclosing-scope boundary", log: SPEC_ENCLOSING_BOUNDARY, failing: ["app/merge.test.ts"] },
+  { name: "a closed TAP subtest heading is never reused by a later same-named TODO row", log: TAP_CLOSED_HEADING_REUSE, failing: ["app/merge.test.ts"] },
   { name: "truncated TAP log (no closing result rows)", log: TAP_TRUNCATED, failing: ["app/merge.test.ts"] },
 ];
 

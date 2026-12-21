@@ -5887,6 +5887,22 @@ function dropTodoEntries(lines: string[]): string[] {
   const dropRange = (from: number, to: number): void => {
     for (let j = from; j <= to; j++) drop.add(j);
   };
+  // The still-OPEN heading this result row closes: scan back, but stop at a same-indent result row
+  // (a sibling already closed — any older same-named heading belongs to IT) or an enclosing-scope
+  // boundary (a non-blank line indented less). Never reuse a closed heading: dropRange would then
+  // delete genuine failures in between (PR #1807 review). -1 when there is no open heading.
+  const SAME_INDENT_RESULT = /^(\s*)(?:(?:not )?ok \d+\b|(?:✔|✖|⚠|﹣) .+ \([\d.]+m?s\))/;
+  const openHeadingAbove = (i: number, indent: string, heading: string): number => {
+    for (let k = i - 1; k >= 0; k--) {
+      const l = lines[k];
+      if (l === heading) return k;
+      if (l.trim() === "") continue;
+      if (indentOf(l) < indent.length) return -1;
+      const r = SAME_INDENT_RESULT.exec(l);
+      if (r !== null && r[1] === indent) return -1;
+    }
+    return -1;
+  };
   lines.forEach((l, i) => {
     const tap = /^(\s*)(?:not )?ok \d+(?: - (.+?))?(\s+#.*)$/i.exec(l);
     if (tap !== null && TODO_SKIP_DIRECTIVE.test(tap[3])) {
@@ -5894,23 +5910,15 @@ function dropTodoEntries(lines: string[]): string[] {
       drop.add(i);
       dropBlock(i + 1, indent.length);
       if (name === undefined) return;
-      for (let k = i - 1; k >= 0; k--) {
-        if (lines[k] === `${indent}# Subtest: ${name}`) {
-          dropRange(k, i);
-          break;
-        }
-      }
+      const k = openHeadingAbove(i, indent, `${indent}# Subtest: ${name}`);
+      if (k >= 0) dropRange(k, i);
       return;
     }
     const spec = /^(\s*)(⚠|﹣) (.+?) \([\d.]+m?s\)(\s+#.*)$/.exec(l);
     if (spec !== null && TODO_SKIP_DIRECTIVE.test(spec[4])) {
       const [, indent, , name] = spec;
-      for (let k = i - 1; k >= 0; k--) {
-        if (lines[k] === `${indent}▶ ${name}`) {
-          dropRange(k, i);
-          break;
-        }
-      }
+      const k = openHeadingAbove(i, indent, `${indent}▶ ${name}`);
+      if (k >= 0) dropRange(k, i);
       return;
     }
     const next = lines[i + 1] ?? "";
