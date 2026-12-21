@@ -1742,7 +1742,7 @@ test("#1299 review: each claim is stamped from a live clock, not the pass-start 
       mock.timers.tick(1000);
       await pass;
       const claimed = Date.parse(String(harvestRow(data)?.review_claimed_at));
-      assert(claimed >= NOW.getTime());
+      assertEquals(claimed, NOW.getTime() + 1000);
     } finally {
       mock.timers.reset();
     }
