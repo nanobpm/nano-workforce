@@ -7,7 +7,7 @@ import { after, test } from "node:test";
 import { createWasmEngineClient, type WasmEngineClient } from "@nanobpm/urban-testkit";
 import { assert, assertEquals } from "#test-assert";
 import { parseFeatureReadiness } from "./featureReadiness.ts";
-import { readinessDueAt, readinessWaitLabel } from "./runLookup.ts";
+import { readinessDueAt, readinessWaitLabel, unmetWaitTimeout } from "./runLookup.ts";
 
 const MODEL = readFileSync(new URL("../resources/processes/feature.bpmn", import.meta.url), "utf8");
 const HOUR = 3_600_000;
@@ -111,4 +111,12 @@ test("#1386: readinessWaitLabel — countdown, elapsed, and the bound fallback",
   assertEquals(readinessWaitLabel(["o/r#1"], "P3D", "2025-12-31T23:00:00Z", now), "waiting on o/r#1 · timing out now");
   assertEquals(readinessWaitLabel(["o/r#1"], "P3D", null, now), "waiting on o/r#1 · times out after 3d");
   assertEquals(readinessWaitLabel(null, "P3D", "2026-01-01T00:30:00Z", now), null);
+});
+
+test("#1403: the fallback bound is the EARLIEST unmet probe's own timeout, not the longest", () => {
+  const slow = { kind: "command", poll: { timeoutMs: 3 * 86_400_000 } };
+  const fast = { kind: "http", poll: { timeoutMs: 60_000 } };
+    assertEquals(readinessWaitLabel(["o/a#1", "o/b#2"], unmetWaitTimeout([slow, fast], "P3D"), null), "waiting on o/a#1, o/b#2 · times out after 1m");
+  assertEquals(unmetWaitTimeout([slow, { kind: "http" }], "P3D"), "P3D");
+  assertEquals(unmetWaitTimeout(null, "P3D"), "P3D");
 });
