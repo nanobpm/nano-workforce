@@ -254,6 +254,8 @@ test("GitHub's own protected-ref refusal wordings win over accompanying network 
     "Rebased onto protected branch main; failed to update: bad gateway",
     "Rebased onto protected branch main; failed to push, connection refused",
     "Rebased onto protected branch main; cannot push, HTTP 503",
+    "Rebased onto protected branch main; cannot push because connection refused",
+    "Rebased onto protected branch main; failed to push due to HTTP 503",
   ]) {
     assert.equal(classifyRebaseFailure({ ...base, summary }), "transient", summary);
   }

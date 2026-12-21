@@ -78,8 +78,14 @@ const PROTECTED_BRANCH_RE = /\b(?:protected branch|branch protection)\b/i;
 const REFUSAL_RE =
   /\b(?:refus\w*|reject\w*|declin\w*|denied|den(?:y|ies)|block\w*|prevent\w*|violat\w*|forbid\w*|prohibit\w*|not (?:allowed|permitted)|cannot|can't|failed to (?:update|push))\b/i;
 // A weak verb immediately explained by a cause ("cannot push because of branch protection") stays a refusal.
+// A network cause ("cannot push because connection refused") is still the network error's symptom.
 const WEAK_REFUSAL_RE =
-  /\b(?:cannot|can't|failed to (?:update|push))\b(?!(?:\s+[\w-]+){0,2}\s+(?:because|due to|owing to|as a result of)\b)/gi;
+  /\b(?:cannot|can't|failed to (?:update|push))\b((?:\s+[\w-]+){0,2}\s+(?:because|due to|owing to|as a result of)\b[^,;]*)?/gi;
+function stripWeakRefusals(p: string): string {
+  return p.replace(WEAK_REFUSAL_RE, (m: string, cause: string | undefined) =>
+    cause !== undefined && !TRANSIENT_RE.test(cause) ? m : (cause ?? ""),
+  );
+}
 function protectedBranchRefusal(text: string): boolean {
   return text
     .split(/\n|\.\s/)
@@ -91,7 +97,7 @@ function protectedBranchRefusal(text: string): boolean {
     .map((c) =>
       c
         .split(/(?<=;)/)
-        .map((p) => (TRANSIENT_RE.test(p) ? p.replace(WEAK_REFUSAL_RE, "") : p))
+        .map((p) => (TRANSIENT_RE.test(p) ? stripWeakRefusals(p) : p))
         .join(""),
     )
     .map((c) => c.replace(/\bconnection (?:refused|reset|timed out)\b/gi, ""))
