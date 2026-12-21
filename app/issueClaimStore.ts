@@ -160,7 +160,9 @@ export interface IssueClaimReconcileDeps {
   claims(): Promise<IssueClaimRow[]>;
   ledger: ClaimLedger;
   io: ClaimIo;
-  liveness(runKey: string): Promise<RunLiveness>;
+  /** `instanceKey` is the claim row's acquiring instance (PR #1792 review): a liveness source that knows
+   *  its run's current instance reports a claim acquired by a SUPERSEDED instance as `ended`. */
+  liveness(runKey: string, instanceKey?: string | null): Promise<RunLiveness>;
   issueState(repo: string, issueNumber: number): Promise<"open" | "closed" | null>;
   /** Bounds a pass's GitHub work (issue #1696); defaults to {@link DEFAULT_CLAIM_PASS_LIMITS}. */
   limits?: Partial<ClaimPassLimits>;
@@ -258,7 +260,7 @@ export async function reconcileIssueClaims(deps: IssueClaimReconcileDeps): Promi
     const sameInstance = async () => (await deps.ledger.instance(row.run_key, row.repo, Number(row.issue_number))) === (row.instance_key ?? null);
     const id = { repo: row.repo, issueNumber: Number(row.issue_number), runKey: row.run_key };
     if (row.state !== "release_pending") {
-      if ((await deps.liveness(row.run_key)) !== "ended") continue;
+      if ((await deps.liveness(row.run_key, row.instance_key ?? null)) !== "ended") continue;
       touched += 1;
       const st = await deps.issueState(id.repo, id.issueNumber);
       if (st === null) {
@@ -269,7 +271,7 @@ export async function reconcileIssueClaims(deps: IssueClaimReconcileDeps): Promi
         ok(key);
         const kept = await withClaimLock(id.repo, id.issueNumber, async () => {
           if ((await deps.ledger.state(id.runKey, id.repo, id.issueNumber)) !== row.state) return false;
-          if ((await deps.liveness(row.run_key)) !== "ended") return false;
+          if ((await deps.liveness(row.run_key, row.instance_key ?? null)) !== "ended") return false;
           if (!(await sameInstance())) return false;
           await deps.ledger.mark(id.runKey, id.repo, id.issueNumber, "retained");
           return true;
@@ -285,7 +287,7 @@ export async function reconcileIssueClaims(deps: IssueClaimReconcileDeps): Promi
     let stale = false;
     const guard = async () => {
       const now = await deps.ledger.state(id.runKey, id.repo, id.issueNumber);
-      stale = now !== row.state || !(await sameInstance()) || (row.state !== "release_pending" && (await deps.liveness(row.run_key)) !== "ended");
+      stale = now !== row.state || !(await sameInstance()) || (row.state !== "release_pending" && (await deps.liveness(row.run_key, row.instance_key ?? null)) !== "ended");
       return !stale;
     };
     if (await releaseIssueClaim(deps.io, id.repo, id.issueNumber, true, ref, guard)) {
@@ -304,19 +306,27 @@ export async function reconcileIssueClaims(deps: IssueClaimReconcileDeps): Promi
  *  (`<graphRunKey>:<element>:lock`), which no feature/PR/plan row tracks. Resolve it through its graph
  *  run's DERIVED status — so a cancelled, failed or finished graph releases the step's claim — and defer
  *  every other key to `base`. */
-export function withGraphStepClaimLiveness(data: DataLayer, base: (runKey: string) => Promise<RunLiveness>): (runKey: string) => Promise<RunLiveness> {
-  return async (runKey) => {
+export function withGraphStepClaimLiveness(
+  data: DataLayer,
+  base: (runKey: string) => Promise<RunLiveness>,
+): (runKey: string, instanceKey?: string | null) => Promise<RunLiveness> {
+  return async (runKey, instanceKey) => {
     const owner = graphRunKeyOfLock(runKey);
     if (owner === null) return await base(runKey);
     const gv = trackingTargetFor("delivery_graph_runs");
     const rows = await data
       .open()
-      .query<{ status: string; derived_status: string; engine_mismatch: string | null }>(
-        `SELECT "status", "${gv.statusColumn}" AS "derived_status", "engine_mismatch" FROM "${gv.view}" WHERE "run_key" = ?`,
+      .query<{ status: string; derived_status: string; engine_mismatch: string | null; process_key: string | null }>(
+        `SELECT "status", "${gv.statusColumn}" AS "derived_status", "engine_mismatch", "process_key" FROM "${gv.view}" WHERE "run_key" = ?`,
         [owner],
       );
     const row = rows[0];
     if (!row) return await base(runKey);
+    // A relaunch reuses the graph run key under a new process instance (PR #1792 review): a claim the
+    // previous instance acquired is superseded, so it settles even while the replacement is live. A claim
+    // the replacement re-acquired carries the new instance key and stays live; the reconciler's
+    // under-lock `sameInstance` check keeps a re-owned row from being released mid-pass.
+    if (instanceKey && row.process_key && String(row.process_key) !== String(instanceKey)) return "ended";
     return activeStatusesFor("delivery_graph_runs").includes(effectiveDeliveryRunStatus(row)) ? "live" : "ended";
   };
 }

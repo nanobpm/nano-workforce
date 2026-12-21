@@ -250,7 +250,8 @@ describe("issue claim on plan-fanout and delivery-graph agent steps (issue #1668
     assert.equal(ran, 0, "a cancelled claim never runs the agent");
     // PR #1792 review: the cancelled step ends `skipped` THROUGH the producer-contract gate (no required
     // emits here, so the skip satisfies it), never straight to the end.
-    assert.ok(takenFlows(app).includes("n0_clGw->n0_gate"), `the cancel routes through the contract gate (flows: ${takenFlows(app).join(", ")})`);
+    assert.ok(takenFlows(app).includes("n0_clGw->n0_clSkipCt"), `the cancel evaluates the skip contract (flows: ${takenFlows(app).join(", ")})`);
+    assert.ok(takenFlows(app).includes("n0_clSkipCt->n0_gate"), `the cancel routes through the contract gate (flows: ${takenFlows(app).join(", ")})`);
     assert.ok(takenFlows(app).includes("n0_gate->n0_unlockGw"), `a contract-safe skip proceeds (flows: ${takenFlows(app).join(", ")})`);
     assert.deepEqual(state.assignees.get(7), [OTHER]);
   });
@@ -279,7 +280,8 @@ describe("issue claim on plan-fanout and delivery-graph agent steps (issue #1668
     await app.engine.completeUserTask(task.userTaskKey, { resolution: "cancel" });
     await app.settle();
     const flows = takenFlows(app);
-    assert.ok(flows.includes("n0_clGw->n0_gate"), `the cancel routes through the contract gate (flows: ${flows.join(", ")})`);
+    assert.ok(flows.includes("n0_clGw->n0_clSkipCt"), `the cancel evaluates the skip contract (flows: ${flows.join(", ")})`);
+    assert.ok(flows.includes("n0_clSkipCt->n0_gate"), `the cancel routes through the contract gate (flows: ${flows.join(", ")})`);
     assert.ok(!flows.includes("n0_gate->n0_unlockGw"), "a skip that strands the split never proceeds");
     const parked = (await app.engine.searchUserTasks({ state: "CREATED" })).map((t) => t.elementId);
     assert.ok(parked.some((id) => id?.endsWith("__contract") || id?.includes("__n0")), `parks on the producer-contract escalation (open: ${parked.join(", ")})`);
