@@ -1,3 +1,9 @@
+## [0.321.5](https://github.com/nanobpm/nano-workforce/compare/v0.321.4...v0.321.5) (2026-12-21)
+
+### Bug Fixes
+
+* **merge:** honour rate-limit deadline on uncertain enqueue deferrals and report the real queue state ([#1793](https://github.com/nanobpm/nano-workforce/issues/1793)) ([e896e94](https://github.com/nanobpm/nano-workforce/commit/e896e9421192f3d4cb6a7ba4dd4befb2003ae6cc)), closes [#1241](https://github.com/nanobpm/nano-workforce/issues/1241)
+
 ## [0.321.4](https://github.com/nanobpm/nano-workforce/compare/v0.321.3...v0.321.4) (2026-12-21)
 
 ### Bug Fixes
