@@ -297,6 +297,15 @@ test("implement-cell sends a keyless 'opened' to reconcile rather than straight 
   assert(/status = "opened" and is defined\(pr\) and pr != null/.test(done), "ic_done requires a PR key for an opened slice");
 });
 
+// PR #1844 review: an epic's own claim (`issueClaimedByUs=true`) must not leak into a slice's per-target
+// gate, or a sub-issue already assigned to us reads as acquired by this run and reconcile removes it.
+test("implement-cell seeds each slice claim gate un-owned (PR #1844 review)", () => {
+  const xml = flat("implement-cell");
+  const claim = xml.match(/<bpmn:callActivity\b[^>]*\bid="slice-claim"[\s\S]*?<\/bpmn:callActivity>/)?.[0] ?? "";
+  assert(/<zeebe:input source="=false" target="issueClaimedByUs" \/>/.test(claim), "issueClaimedByUs starts false per target");
+  assert(/<zeebe:input source="=false" target="claimTakeover" \/>/.test(claim), "claimTakeover starts false per target");
+});
+
 // Issue #1067: the downstream keyless-`opened` guards (wave-gate hold, record-wave marker, finalizer
 // listing) were removed because implement-cell itself never completes `opened` without a `pr`. Pin
 // that invariant at the source: every arc into `ic_end` must either require a PR key for `opened`,

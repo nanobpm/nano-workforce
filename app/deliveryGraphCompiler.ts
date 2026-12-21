@@ -2919,6 +2919,11 @@ function agentClaimLines(el: string, reservedTargets: readonly string[], contrac
   const cancelled = nodeControlVar(el, "claimCancelled", reservedTargets);
   const cancels = nodeControlVar(el, "claimCancels", reservedTargets);
   const item = nodeControlVar(el, "claimItem", reservedTargets);
+  // PR #1844 review: the per-target outcome lands in a collision-free node control var, NEVER the gate's
+  // bare `claimCancelled` — an agent may emit `claimCancelled`, and multi-instance outputs propagate to
+  // the enclosing scope, so a bare name could be overwritten and select a branch without running the agent.
+  const outcome = nodeControlVar(el, "claimOutcome", reservedTargets);
+  const outcomeFeel = `=if (is defined(${outcome})) then ${outcome} = true else false`;
   const pick = (f: string): string => `=if (is defined(${item}.${f})) then ${item}.${f} else null`;
   const anyCancelled = `if (is defined(${cancels}) and ${cancels} != null) then list contains(${cancels}, true) else false`;
   return [
@@ -2937,21 +2942,26 @@ function agentClaimLines(el: string, reservedTargets: readonly string[], contrac
     `            <zeebe:input ${attr("source", pick("issue"))} target="issue" />`,
     `            <zeebe:input ${attr("source", `=if (is defined(nodeInputs.${el}.claim.runKey)) then nodeInputs.${el}.claim.runKey else null`)} target="featureKey" />`,
     `            <zeebe:input ${attr("source", "=if (is defined(escalationAssignee)) then escalationAssignee else null")} target="escalationAssignee" />`,
+    // PR #1844 review: each target starts un-owned — a caller-scope `issueClaimedByUs`/`claimTakeover`
+    // (e.g. an epic's own claim) must not make a pre-existing assignment look acquired by this run, or
+    // run-ended reconcile would remove it. Genuine retry ownership is recovered from the per-issue ledger.
+    '            <zeebe:input source="=false" target="issueClaimedByUs" />',
+    '            <zeebe:input source="=false" target="claimTakeover" />',
     // An explicit output keeps the called gate's own variables (`answer`, `resolution`, `claimTakeover`, …)
     // from propagating into the node scope; the per-target outcome is folded by the output collection.
-    `            <zeebe:output ${attr("source", "=if (is defined(claimCancelled)) then claimCancelled = true else false")} target="claimCancelled" />`,
+    `            <zeebe:output ${attr("source", "=if (is defined(claimCancelled)) then claimCancelled = true else false")} target="${outcome}" />`,
     "          </zeebe:ioMapping>",
     "        </bpmn:extensionElements>",
     `        <bpmn:incoming>${el}_clGo</bpmn:incoming>`,
     `        <bpmn:outgoing>${el}_clAggIn</bpmn:outgoing>`,
     "        <bpmn:multiInstanceLoopCharacteristics>",
     "          <bpmn:extensionElements>",
-    `            <zeebe:loopCharacteristics ${attr("inputCollection", `=nodeInputs.${el}.claim.targets`)} inputElement="${item}" outputCollection="${cancels}" ${attr("outputElement", "=if (is defined(claimCancelled)) then claimCancelled = true else false")} />`,
+    `            <zeebe:loopCharacteristics ${attr("inputCollection", `=nodeInputs.${el}.claim.targets`)} inputElement="${item}" outputCollection="${cancels}" ${attr("outputElement", outcomeFeel)} />`,
     "          </bpmn:extensionElements>",
     // PR #1844 review: the FIRST cancelled target completes the multi-instance (Zeebe completionCondition,
     // evaluated per finished child), terminating the sibling gates and their open lock warnings, so a
     // cancel on one held target is never stalled behind another target's unanswered warning.
-    `          <bpmn:completionCondition xsi:type="bpmn:tFormalExpression">${escapeXmlText("=if (is defined(claimCancelled)) then claimCancelled = true else false")}</bpmn:completionCondition>`,
+    `          <bpmn:completionCondition xsi:type="bpmn:tFormalExpression">${escapeXmlText(outcomeFeel)}</bpmn:completionCondition>`,
     "        </bpmn:multiInstanceLoopCharacteristics>",
     "      </bpmn:callActivity>",
     // Fold the per-target outcomes in the caller scope: ANY cancelled target cancels the step.

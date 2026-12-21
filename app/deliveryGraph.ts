@@ -579,15 +579,10 @@ const ISSUE_REF_TOKEN = /#[0-9]+\b|[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#[0-9]+\b|htt
 function issueRefsIn(text: string): string[] {
   const out: string[] = [];
   for (const m of text.matchAll(ISSUE_REF_TOKEN)) {
-    const tok = m[0];
-    // Bare `#N` has no repo — key it as the implicit node/run repository (parseIssue rejects a
-    // repo-less ref, so handle it directly rather than through the canonical parser).
-    if (tok.startsWith("#")) {
-      out.push(issueKey(null, tok.slice(1)));
-      continue;
-    }
-    const parsed = parseIssue(tok);
-    if (parsed) out.push(issueKey(parsed.repo, parsed.number));
+    // ONE classifier (`issueRefKey`): it keys a bare `#N` and strips a URL token's trailing prose
+    // punctuation/possessive before the anchored canonical parser (PR #1844 review).
+    const key = issueRefKey(m[0]);
+    if (key) out.push(key);
   }
   return out;
 }

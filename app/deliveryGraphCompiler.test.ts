@@ -4486,6 +4486,26 @@ test("#1016 SLA-check controls grow collision-free against same-named agent emit
   assert(r.bpmn.includes("n0_slaExpired_ = true and is defined(n0_slaReason_)"), "the overrun reason is stated only once the SLA has actually expired (a stale within-budget check must not leak into a later enrollment-timeout escalation)");
 });
 
+// PR #1844 review: an agent may emit `claimCancelled`; the per-target claim outcome must land in a
+// collision-free node control var, never the bare name a multi-instance output propagates over.
+test("#1844 the claim outcome never reads or writes a bare `claimCancelled` an agent can emit", async () => {
+  const r = await compileOk({
+    name: "claim-control-collision",
+    nodes: [{ id: "open", kind: "agent", agent: { jobType: "senior:demo", prompt: "x" }, emits: [{ name: "claimCancelled", type: "boolean" }, { name: "n0_claimOutcome", type: "boolean" }] }],
+    edges: [],
+  });
+  const el = elementForNode(r.bpmn, "open");
+  const start = r.bpmn.indexOf(`<bpmn:callActivity id="${el}_claim"`);
+  const claim = r.bpmn.slice(start, r.bpmn.indexOf("</bpmn:callActivity>", start));
+  assert(claim.includes(`target="${el}_claimOutcome_"`), "the outcome target is grown collision-free");
+  assert(!claim.includes('target="claimCancelled"'), "never writes the bare emit name");
+  assert(!/outputElement="[^"]*claimCancelled/.test(claim), "the output element reads the control var");
+  const cond = claim.slice(claim.indexOf("<bpmn:completionCondition"));
+  assert(!cond.slice(0, cond.indexOf("</bpmn:completionCondition>")).includes("claimCancelled"), "the completion condition reads the control var");
+  assert(claim.includes('<zeebe:input source="=false" target="issueClaimedByUs" />'), "each target starts un-owned (no caller-scope ownership leak)");
+  assert(claim.includes('<zeebe:input source="=false" target="claimTakeover" />'), "each target starts without a takeover");
+});
+
 // PR #1021 review: the work SLA must start on ACTIVATION and never cancel a live job. The agent's SLA
 // boundary is therefore a NON-interrupting cycle that only consults the ledger; the job is interrupted
 // solely by the conditional boundary on the inner work subProcess once the check reports expiry.

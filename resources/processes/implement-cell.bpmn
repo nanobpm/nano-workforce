@@ -88,6 +88,8 @@
           <zeebe:input source="=sliceClaimItem.issue" target="issue" />
           <zeebe:input source="=&#34;plan:&#34; + subjectKey" target="featureKey" />
           <zeebe:input source="=2" target="claimCallerDepth" />
+          <zeebe:input source="=false" target="issueClaimedByUs" />
+          <zeebe:input source="=false" target="claimTakeover" />
           <zeebe:input source="=if (is defined(escalationAssignee)) then escalationAssignee else null" target="escalationAssignee" />
           <zeebe:output source="=if (is defined(claimCancelled)) then claimCancelled = true else false" target="claimCancelled" />
         </zeebe:ioMapping>

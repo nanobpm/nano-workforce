@@ -30,3 +30,17 @@ test("closingIssuesOf: every distinct closing target, in prompt order (issue #17
   assertEquals(closingIssueOf("Closes #12 and fixes o/r#13.", "x/y"), { repo: "x/y", number: 12 }, "the first target");
   assertEquals(closingIssuesOf("Refs #12", "x/y"), [], "no close: nothing to claim");
 });
+
+test("closingIssuesOf: a coordinated issue URL with trailing prose punctuation is still a target (PR #1844 review)", () => {
+  for (const tail of [".", ",", ";", ":", "!", "?", "'s"]) {
+    assertEquals(
+      closingIssuesOf(`Closes #12 and https://github.com/o/r/issues/13${tail}`, "o/r"),
+      [
+        { repo: "o/r", number: 12 },
+        { repo: "o/r", number: 13 },
+      ],
+      `trailing ${JSON.stringify(tail)}`,
+    );
+  }
+  assertEquals(closingIssueOf("Deliver https://github.com/o/r/issues/13. Close it.", "x/y"), { repo: "o/r", number: 13 }, "pronoun close over a punctuated URL");
+});
