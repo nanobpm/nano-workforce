@@ -241,6 +241,7 @@ test("GitHub's own protected-ref refusal wordings win over accompanying network 
     // A causal policy clause stays a refusal when network noise sits in a separate clause.
     "Cannot push because of branch protection on main; a subsequent fetch failed: HTTP 503",
     "Failed to push due to branch protection, then git fetch failed: connection reset",
+    "Cannot push because of branch protection on main, a subsequent fetch failed: HTTP 503",
   ]) {
     assert.equal(classifyRebaseFailure({ ...base, summary }), "policy-refusal", summary);
   }
@@ -251,6 +252,8 @@ test("GitHub's own protected-ref refusal wordings win over accompanying network 
     "Rebased onto protected branch main; cannot push: HTTP 503",
     "Rebased onto protected branch main; can't push: connection timed out",
     "Rebased onto protected branch main; failed to update: bad gateway",
+    "Rebased onto protected branch main; failed to push, connection refused",
+    "Rebased onto protected branch main; cannot push, HTTP 503",
   ]) {
     assert.equal(classifyRebaseFailure({ ...base, summary }), "transient", summary);
   }

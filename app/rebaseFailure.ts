@@ -77,17 +77,20 @@ const POLICY_RE =
 const PROTECTED_BRANCH_RE = /\b(?:protected branch|branch protection)\b/i;
 const REFUSAL_RE =
   /\b(?:refus\w*|reject\w*|declin\w*|denied|den(?:y|ies)|block\w*|prevent\w*|violat\w*|forbid\w*|prohibit\w*|not (?:allowed|permitted)|cannot|can't|failed to (?:update|push))\b/i;
-const WEAK_REFUSAL_RE = /\b(?:cannot|can't|failed to (?:update|push))\b/gi;
+// A weak verb immediately explained by a cause ("cannot push because of branch protection") stays a refusal.
+const WEAK_REFUSAL_RE =
+  /\b(?:cannot|can't|failed to (?:update|push))\b(?!(?:\s+[\w-]+){0,2}\s+(?:because|due to|owing to|as a result of)\b)/gi;
 function protectedBranchRefusal(text: string): boolean {
   return text
     .split(/\n|\.\s/)
     // A weak refusal verb ("cannot push", "failed to push") beside a network error is that error's
     // symptom, not a policy refusal: only an explicit refusal (refused/rejected/denied…) counts then.
-    // Scoped to the `;`/`,`-separated sub-clause carrying the network error, so a separate causal clause
-    // ("Cannot push because of branch protection; a later fetch failed: HTTP 503") keeps its refusal.
+    // Scoped to the `;`-separated clause carrying the network error (commas do not split: "failed to push,
+    // connection refused" is one failure), and an explicitly causal weak verb ("Cannot push because of
+    // branch protection, a later fetch failed: HTTP 503") keeps its refusal.
     .map((c) =>
       c
-        .split(/(?<=[;,])/)
+        .split(/(?<=;)/)
         .map((p) => (TRANSIENT_RE.test(p) ? p.replace(WEAK_REFUSAL_RE, "") : p))
         .join(""),
     )
