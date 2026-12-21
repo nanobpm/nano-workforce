@@ -5862,9 +5862,9 @@ function isSuccessRow(line: string): boolean {
     /^(#|ℹ)\s*(pass\b|fail\s+0$|todo\b|skipped\b|cancelled\s+0$)/i.test(l) ||
     // node:test spec reporter (issue #1734): a passing `✔` row, a skipped `﹣` row, a todo `⚠` row.
     /^(✔|﹣)\s/.test(l) ||
-    /^⚠\s.*#\s*TODO\b/i.test(l) ||
+    /^⚠\s.*\s#\s*TODO\b/i.test(l) ||
     // A TAP todo test that failed is, by spec, not a failure.
-    /^not ok\s+\d+\b.*#\s*TODO\b/i.test(l)
+    /^not ok\s+\d+\b.*\s#\s*TODO\b/i.test(l)
   );
 }
 
@@ -5879,7 +5879,7 @@ function dropTodoEntries(lines: string[]): string[] {
     for (let j = from; j < lines.length && indentOf(lines[j]) > indent; j++) drop.add(j);
   };
   lines.forEach((l, i) => {
-    const tap = /^(\s*)not ok \d+ - (.+?)\s*#\s*TODO\b/i.exec(l);
+    const tap = /^(\s*)not ok \d+ - (.+?)\s+#\s*TODO\b/i.exec(l);
     if (tap !== null) {
       const [, indent, name] = tap;
       drop.add(i);
@@ -5892,7 +5892,7 @@ function dropTodoEntries(lines: string[]): string[] {
       }
       return;
     }
-    if (/^\s*test at \S/.test(l) && /^\s*⚠\s.*#\s*TODO\b/i.test(lines[i + 1] ?? "")) {
+    if (/^\s*test at \S/.test(l) && /^\s*⚠\s.*\s#\s*TODO\b/i.test(lines[i + 1] ?? "")) {
       drop.add(i);
       drop.add(i + 1);
       dropBlock(i + 2, indentOf(lines[i + 1]));

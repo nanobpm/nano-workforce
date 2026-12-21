@@ -116,11 +116,24 @@ const TAP_TRUNCATED = [
   "          failureType: 'testCodeFailure'",
 ].join("\n");
 
+const TAP_ESCAPED_TODO = [
+  "TAP version 13",
+  "# Subtest: handles a literal \\# TODO marker",
+  "not ok 1 - handles a literal \\# TODO marker",
+  "  ---",
+  "  location: '/work/app/parser.test.ts:3:3'",
+  "  failureType: 'testCodeFailure'",
+  "  ...",
+  "1..1",
+  "# fail 1",
+].join("\n");
+
 const PASSING = ["app/failover.test.ts", "app/failsafe.test.ts", "app/failure-skip.test.ts", "app/failure-todo.test.ts", "app/failsafe-todo.test.ts"];
 
 const cases: { name: string; log: string; failing: string[] }[] = [
   { name: "spec reporter via the unit runner (pass/skip/todo/slowest rows)", log: SPEC_LOG, failing: ["app/merge.test.ts"] },
   { name: "TAP reporter merged per file (nested subtests, todo YAML, skip, summaries)", log: TAP_LOG, failing: ["app/merge.test.ts"] },
+  { name: "escaped \\# TODO in a failing TAP test title is not a directive", log: TAP_ESCAPED_TODO, failing: ["app/parser.test.ts"] },
   { name: "truncated TAP log (no closing result rows)", log: TAP_TRUNCATED, failing: ["app/merge.test.ts"] },
 ];
 
