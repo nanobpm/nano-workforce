@@ -2058,6 +2058,8 @@ function ioMappingLines(w: NodeWiring, boundInputs: readonly BoundInput[]): stri
       inputs.push({ source: cfg("target"), target: "target" });
       inputs.push({ source: cfg("dedupeKey"), target: "dedupeKey" });
       inputs.push({ source: cfg("payload"), target: "payload" });
+      // Issue #1372: the feeding hold-to-end steps' locks this connector hands off to its enrolled PR.
+      inputs.push({ source: guarded(`nodeInputs.${el}.handoffLocks`), target: "handoffLocks" });
       inputs.push({ source: timeoutSource(), target: "nodeTimeout" });
       break;
     default:

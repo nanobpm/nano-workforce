@@ -11,7 +11,7 @@ import type { DeliveryGraph } from "../nano-generated/api-io.d.ts";
 import { compileDeliveryGraphSemantic, DELIVERY_LOCK_GRANTED_MESSAGE_ID, LOCK_ACQUIRE_JOB_TYPE, LOCK_RELEASE_JOB_TYPE } from "./deliveryGraphCompiler.ts";
 import { buildDeliveryGraphRunRow, DELIVERY_PHASE, deliveryGraphRuns, LAUNCH_CLAIM_TTL_MS, settleEndedRunningRun } from "./deliveryGraphRun.ts";
 import { pollDeliveryGraphPhase } from "./deliveryPasses.ts";
-import { agentStepLockRunKey, agentsFeedingConvergeConnector, holdToEndDeadlocks, prepareDeliveryGraph, runDeliveryGraph } from "./deliveryRunner.ts";
+import { agentStepLockRunKey, agentsFeedingConvergeConnector, convergeHandoffLocks, prepareDeliveryGraph, runDeliveryGraph } from "./deliveryRunner.ts";
 import { acquireRepoLock, LOCK_GRANTED_MESSAGE, releaseGraphRunLocksConfirmed, releaseRepoLock, releaseRepoLocksConfirmed } from "./repoLockStore.ts";
 
 const APP_ROOT = resolve(import.meta.dirname, "..");
@@ -233,9 +233,9 @@ test("PR #1363: an agent feeding a converge connector holds its lock to the grap
   assert(semantic.semanticBpmn.includes("holdToEnd = true"), "the release gate skips a hold-to-end step");
 });
 
-test("issue #1372: A → converge-merge → wait(merged) → B on one repo is rejected at submit (known hold-to-end deadlock)", async () => {
+test("issue #1372: A → converge-merge → wait(merged) → B on one repo is accepted; the connector takes over A's hold", async () => {
   const graph: DeliveryGraph = {
-    name: "deadlock",
+    name: "handoff chain",
     nodes: [
       { id: "a", kind: "agent", agent: { jobType: "senior:feature", prompt: "open a PR" }, emits: [{ name: "pr", type: "pr" }] },
       { id: "cm", kind: "connector", connector: { target: "converge-merge", payload: { pr: "a.pr" } } },
@@ -245,27 +245,27 @@ test("issue #1372: A → converge-merge → wait(merged) → B on one repo is re
     edges: [{ from: "a.pr", to: "cm" }, { from: "cm", to: "w" }, { from: "w", to: "b" }],
   };
   const r = await prepareDeliveryGraph(graph, { repository: REPO, baseBranch: "main", runKey: "rk" });
-  assert(!r.ok, "the deadlocking shape must fail fast");
-  assertEquals(r.errors.map((e) => e.path), ["nodes.b"]);
-  assert(r.errors[0].message.includes("repo-lock deadlock") && r.errors[0].message.includes("#1372"), r.errors[0].message);
-  // A repoless run takes no locks, so the same shape cannot deadlock and is accepted.
-  const repoless = await prepareDeliveryGraph(graph, { repoless: true, runKey: "rk" });
-  assert(repoless.ok, JSON.stringify(repoless));
+  assert(r.ok, JSON.stringify(r));
+  const inputs = Object.values(r.prepared.nodeInputs) as { target?: string; handoffLocks?: { repo: string; runKey: string }[]; lock?: { runKey: string; holdToEnd: boolean } }[];
+  const aLock = inputs.find((n) => n.lock?.holdToEnd === true)?.lock;
+  assert(aLock, "a holds to the connector");
+  assertEquals(inputs.find((n) => n.target === "converge-merge")?.handoffLocks, [{ repo: REPO, runKey: aLock.runKey }]);
+  const semantic = await compileDeliveryGraphSemantic(graph);
+  assert(semantic.ok);
+  assert(semantic.semanticBpmn.includes('target="handoffLocks"'), "the connector reads its hand-off locks");
 });
 
-test("PR #1363: the hold-to-end deadlock guard compares repositories case-insensitively, like the lock store", () => {
+test("issue #1372: hand-off locks resolve dotted ids canonically and skip lockless (repoless) steps", () => {
   const graph = {
     nodes: [
-      { id: "a", kind: "agent", agent: { jobType: "senior:feature", prompt: "open a PR" }, emits: [{ name: "pr", type: "pr" }] },
-      { id: "cm", kind: "connector", connector: { target: "converge-merge", payload: { pr: "a.pr" } } },
-      { id: "b", kind: "agent", agent: { jobType: "senior:feature", prompt: "follow up" } },
+      { id: "open.impl", kind: "agent", emits: [{ name: "pr", type: "pr" }] },
+      { id: "x", kind: "agent", emits: [{ name: "pr", type: "pr" }] },
+      { id: "cm", kind: "connector", connector: { target: "converge-merge" } },
     ],
-    edges: [{ from: "a.pr", to: "cm" }, { from: "cm", to: "b" }],
-  } as DeliveryGraph;
-  const mixed = holdToEndDeadlocks(graph, new Set(["a"]), new Map([["a", "o/r"], ["b", " O/R "]]));
-  assertEquals(mixed.map((e) => e.path), ["nodes.b"], "o/r and O/R are the same runtime lock");
-  const distinct = holdToEndDeadlocks(graph, new Set(["a"]), new Map([["a", "o/r"], ["b", "o/other"]]));
-  assertEquals(distinct, [], "a different repository is not a deadlock (control)");
+    edges: [{ from: "open.impl.pr", to: "cm" }, { from: "x.pr", to: "cm" }],
+  } as never;
+  const m = convergeHandoffLocks(graph, new Set(["open.impl", "x"]), new Map([["open.impl", "o/r"], ["x", null]]), (id) => `k:${id}`);
+  assertEquals(m.get("cm"), [{ repo: "o/r", runKey: "k:open.impl" }]);
 });
 
 test("PR #1363: a hold-to-end step keeps its lock after completing; the terminal poll releases it", async () => {
@@ -416,7 +416,7 @@ test("PR #1363: the lock subprocess declares a LOCAL lockGranted, so acquisition
   assert(sub.includes('<zeebe:input source="=null" target="lockGranted" />'), sub);
 });
 
-test("PR #1363: an agent → converge connector handoff keeps the shared lock held (exclusive stays queued) until terminal cleanup", async () => {
+test("issue #1372: an agent → converge connector hands its hold off to the enrolled PR (exclusive stays queued, no deadlock)", async () => {
   await withApp(async (app) => {
     await app.engine.registerWorker("senior:feature", async () => ({ status: "done", pr: "https://github.com/o/r/pull/1" }));
     const graph: DeliveryGraph = {
@@ -429,12 +429,16 @@ test("PR #1363: an agent → converge connector handoff keeps the shared lock he
     };
     const run = await runDeliveryGraph(app.engine, graph, { repository: REPO, baseBranch: "main", runKey: "handoff-run" });
     assert(run.ok, JSON.stringify(run));
-    await app.engine.drain();
+    // The connector's enrollment does async GitHub reads, so let the engine settle until it completes.
+    for (let i = 0; i < 100 && !lockRows(app).some((r) => r.state === "released"); i++) {
+      await app.engine.drain();
+      await new Promise((r) => setTimeout(r, 50));
+    }
     const step = lockRows(app).filter((r) => r.run_key.startsWith(`${run.handle.runKey}:`));
     assertEquals(step.length, 1, "the agent step took one node-qualified lock");
-    assertEquals(step[0]?.state, "held", "the agent's shared hold survives its own end (handoff)");
+    assertEquals(step[0]?.state, "released", "the connector released the step's hold once the PR enrolled");
     assertEquals((await acquireRepoLock(app.db, app.engine, { repo: REPO, runKey: "excl", mode: "exclusive" })).granted, false);
-    assertEquals(rowOf(app, "excl")?.state, "queued", "an exclusive request cannot start during the handoff");
+    assertEquals(rowOf(app, "excl")?.state, "queued", "the enrolled PR run protects the repo — no gap for an exclusive");
   });
 });
 
