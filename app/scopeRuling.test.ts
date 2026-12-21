@@ -309,3 +309,22 @@ test("auxiliary-qualified deferral before trailing phrasing is wording-only (iss
   assertEquals(fp("Export has been postponed until later"), fp("Export postponed"));
   assertEquals(fp("Export pending") === fp("Export"), false);
 });
+
+test("quoted literals after punctuation keep literal provenance (#1786)", async () => {
+  const { materialItems } = await import("./scopeRuling.ts");
+  const m = (r: string) => materialItems({ issue: 1, remainder: r, evidence: [] });
+  assertEquals(m("Read (`$a`)").join("|") === m("Read (`$the`)").join("|"), false);
+  assertEquals(m("Read (`$a`)"), m("Read `$a`"));
+  assertEquals(m("Read [`$x`]").join("|") === m("Read [`$y`]").join("|"), false);
+});
+
+test("deferral suffix removal keeps preceding material modifiers (#1786)", async () => {
+  const { materialItems } = await import("./scopeRuling.ts");
+  const m = (r: string) => materialItems({ issue: 1, remainder: r, evidence: [] });
+  assertEquals(m("Export pending is deferred"), m("Export pending"));
+  assertEquals(m("Export pending deferred"), m("Export pending"));
+  assertEquals(m("Export missing left for later"), m("Export missing"));
+  assertEquals(m("Export pending is deferred").join("|") === m("Export").join("|"), false);
+  assertEquals(m("Export is deferred for now"), m("Export"));
+  assertEquals(m("Export left for later"), m("Export"));
+});

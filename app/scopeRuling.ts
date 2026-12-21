@@ -85,6 +85,8 @@ const DEFERRAL_TAIL = new Set([...DEFERRAL, ...DEFERRAL_ADVERB, "left", "for", "
  *  `for` / `to` is a material modifier ("export pending" ≠ "export", "migrate to" ≠ "migrate"), so it is
  *  kept (issue #1786: stripping it unconditionally collided distinct deliverables). */
 const DEFERRAL_ANCHOR = new Set([...DEFERRAL, "later", "follow-up", "followup", "undelivered"]);
+/** Trailing-run words that are pure connectors ("left for", "until"), never material modifiers. */
+const DEFERRAL_CONNECTOR = new Set([...DEFERRAL_ADVERB, "left", "for", "until", "to"]);
 const NEGATION = new Set(["not", "no", "never", "isnt", "arent", "wasnt", "werent", "wont", "isn't", "aren't", "wasn't", "weren't", "won't", "n't"]);
 /** Prefix marking a token that came from a backtick-quoted literal (never filler). */
 const LITERAL = "\u2063";
@@ -114,7 +116,13 @@ function clauseKey(clause: string): string {
     // Symbol spacing splits a token; a backtick-quoted literal must stay literal in EVERY piece
     // (`$a` → `$` `a`, never a bare filler `a`), so the literal marker is re-applied per piece.
     .split(/(\s+)/u)
-    .map((w) => (w.startsWith(LITERAL) ? w.replace(/(<=|>=|!=|==|<>|=>|&&|\|\||<|>|=|%|~|\^|\$|&|\||@|≤|≥|≠)/gu, ` ${LITERAL}$1 ${LITERAL}`) : w))
+    // The marker may follow punctuation within the word (`(\`$a\`)`), so literal provenance starts AT the
+    // marker, not only at a word start.
+    .map((w) => {
+      const at = w.indexOf(LITERAL);
+      if (at < 0) return w;
+      return w.slice(0, at) + w.slice(at).replace(/(<=|>=|!=|==|<>|=>|&&|\|\||<|>|=|%|~|\^|\$|&|\||@|≤|≥|≠)/gu, ` ${LITERAL}$1 ${LITERAL}`);
+    })
     .join("")
     .replace(/≤/gu, "<=")
     .replace(/≥/gu, ">=")
@@ -152,7 +160,14 @@ function clauseKey(clause: string): string {
   // deferral ANCHOR is phrasing; an unanchored trailing `pending` / `to` stays material.
   let tail = toks.length;
   while (tail > 0 && !toks[tail - 1].lit && (toks[tail - 1].drop || DEFERRAL_TAIL.has(toks[tail - 1].t))) tail--;
-  if (toks.slice(tail).some((x) => DEFERRAL_ANCHOR.has(x.t))) toks.length = tail;
+  // Cut at the FIRST anchor (or qualified deferral), then drop only the connector words before it: a
+  // material modifier preceding the deferral ("export pending is deferred") is kept.
+  const anchor = toks.findIndex((x, j) => j >= tail && (x.drop || DEFERRAL_ANCHOR.has(x.t)));
+  if (anchor >= 0) {
+    let cut = anchor;
+    while (cut > tail && DEFERRAL_CONNECTOR.has(toks[cut - 1].t)) cut--;
+    toks.length = cut;
+  }
   const out = toks.filter((x) => !x.drop).map((x) => x.t.replaceAll("\u2064", ","));
   return out.join(" ");
 }
