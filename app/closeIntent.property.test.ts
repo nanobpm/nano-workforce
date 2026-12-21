@@ -22,6 +22,7 @@ import {
   recordCompletedToggleNudge,
   reopenNwfClosed,
   requestClose,
+  settleCloseIntent,
 } from "./closeIntent.ts";
 
 const KEY = "o/r#1";
@@ -120,6 +121,12 @@ async function runSeed(seed: number): Promise<void> {
       if (!gh.closed) a.head = newHead();
       a.step = !gh.closed && (await requestClose(data, KEY, a.head, { owner: "p1", requireLiveOwner: LIVE, requestId: a.id })) ? "close" : "done";
     } else if (a.step === "close") {
+      // A DISPROVEN close (refused, no-op, provably not landed): mergeStage settles its own request.
+      if (rand() < 0.2) {
+        await settleCloseIntent(data, KEY, a.head, ["close-requested"], a.id);
+        a.step = "done";
+        return;
+      }
       gh.closed = true;
       gh.closedByNwf = true;
       a.closedAt = clock;
@@ -286,6 +293,10 @@ async function runConcurrentScenario(seed: number): Promise<void> {
     // The close call is bounded well inside the lease (HTTP timeout): once the lease elapsed, it failed.
     if (rand() < 0.1 || !gh.open || Date.now() - requestedAt >= CLOSE_REQUEST_LEASE_MS) {
       log.push(`attempt ${id} close never landed`);
+      // The close was DISPROVEN: mergeStage settles its own request, possibly long after other actors ran.
+      await yieldPoint();
+      await settleCloseIntent(data, KEY, h, ["close-requested"], rid);
+      log.push(`attempt ${id} settled its disproven request`);
       return;
     }
     ghClose(rid);
