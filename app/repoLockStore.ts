@@ -91,6 +91,10 @@ export const normaliseRepo = (repo: string): string => repo.trim().toLowerCase()
 // the normalised repo. It is re-entrant within one async context, so an admission that holds it can
 // call the store (e.g. `admitRepoLock`) without self-deadlocking (PR #1331 review).
 const repoChains = new Map<string, Promise<void>>();
+/** Test seam: drop every held repo mutex, as a host restart does (the map is process memory). */
+export function resetRepoLocksForRestart(): void {
+  repoChains.clear();
+}
 /** The held repos of this async context, and the engine publishes deferred until the OUTERMOST held
  *  lock is left (issue #1366): with an in-process engine `publishMessage` awaits the woken job handler,
  *  which queues on the repo mutex the publisher still holds — so a publish issued inside the critical

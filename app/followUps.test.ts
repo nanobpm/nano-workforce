@@ -135,6 +135,9 @@ function fakeGithub(opts: {
         closed.push(`${repo}#${n}`);
       },
       async commentIssue() {},
+      async hasComment() {
+        return false;
+      },
       async isMerged() {
         return true;
       },
