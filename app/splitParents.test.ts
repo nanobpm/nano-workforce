@@ -64,6 +64,7 @@ test("pollSplitParents closes, raises once (durable dedupe), and throttles", asy
       states[n] = done;
     },
     commentIssue: async (_r: string, n: number) => void comments.push(n),
+    hasComment: async () => false,
     engine,
     store: { has: async (fp: string) => ledger.has(fp), reserve: async (fp: string) => void ledger.add(fp), record: async () => {} },
     slaTimeout: "PT24H",
@@ -123,6 +124,7 @@ test("pollSplitParents re-arms an escalation whose SLA expired unanswered, but n
     stillCurrent: () => true,
     closeIssue: async () => {},
     commentIssue: async () => {},
+    hasComment: async () => false,
     engine,
     store: { has: async (fp: string) => ledger.has(fp), reserve: async (fp: string) => void ledger.add(fp), record: async () => {} },
     slaTimeout: "PT2H",
@@ -159,6 +161,7 @@ const settleDeps = (over: Record<string, unknown>) => {
       stillCurrent: () => true,
       closeIssue: async (_r: string, n: number) => void closed.push(n),
       commentIssue: async () => {},
+      hasComment: async () => false,
       engine,
       store: { has: async () => false, reserve: async () => {}, record: async () => {} },
       slaTimeout: "PT24H",
@@ -295,6 +298,7 @@ test("pollSplitParents waits while an unharvested prior PR is merged, proceeds w
         closed++;
       },
       commentIssue: async () => {},
+      hasComment: async () => false,
       engine: { createInstance: async () => ({ processInstanceKey: "1" }) } as never,
       store: { has: async () => false, reserve: async () => {}, record: async () => {} },
       slaTimeout: "PT24H",
@@ -344,6 +348,7 @@ test("#1765 review: an unreadable prior PR blocks settlement (never read as unme
       closed++;
     },
     commentIssue: async () => {},
+    hasComment: async () => false,
     engine: { createInstance: async () => ({ processInstanceKey: "1" }) } as never,
     store: { has: async () => false, reserve: async () => {}, record: async () => {} },
     slaTimeout: "PT24H",
@@ -557,6 +562,7 @@ test("pollSplitParents never duplicates a task when the post-creation write fail
     stillCurrent: () => true,
     closeIssue: async () => {},
     commentIssue: async () => {},
+    hasComment: async () => false,
     engine,
     store: {
       has: async (fp: string) => ledger.has(fp),
@@ -591,6 +597,7 @@ test("pollSplitParents raises nothing when the write-ahead reservation fails", a
     stillCurrent: () => true,
     closeIssue: async () => {},
     commentIssue: async () => {},
+    hasComment: async () => false,
     engine,
     store: {
       has: async () => false,
@@ -606,4 +613,61 @@ test("pollSplitParents raises nothing when the write-ahead reservation fails", a
   });
   assertEquals(created, 0);
   assertEquals(r.raised, []);
+});
+
+function closeFixture() {
+  const runs: SplitParentRun[] = [{ feature_key: "o/r#1", repo: "o/r", issue_number: 1, pr_key: "o/r#10", followUps: ["o/r#11"] }];
+  const states: Record<number, IssueClosure> = { 1: open, 11: done };
+  const posted: string[] = [];
+  const closed: number[] = [];
+  let t = 1_000;
+  const deps = {
+    listRuns: async () => runs,
+    issueClosure: async (_r: string, n: number) => states[n] ?? null,
+    reopenedAt: async () => 0,
+    liveOwner: async () => false,
+    openSubIssues: async (): Promise<readonly string[] | null> => [],
+    prMergedAt: async () => 1,
+    stillCurrent: () => true,
+    closeIssue: async (_r: string, n: number) => {
+      closed.push(n);
+      states[n] = done;
+    },
+    commentIssue: async (_r: string, _n: number, body: string) => void posted.push(body),
+    hasComment: async (_r: string, _n: number, marker: string): Promise<boolean | null> => posted.some((b) => b.includes(marker)),
+    // biome-ignore lint/suspicious/noExplicitAny: test double for the engine seam
+    engine: { createInstance: async () => ({ processInstanceKey: "1" }) } as any,
+    store: { has: async () => false, reserve: async () => {}, record: async () => {} },
+    slaTimeout: "PT24H",
+    now: () => t,
+    checked: new Map<string, number>(),
+    log: () => {},
+  };
+  return { deps, posted, closed, advance: () => void (t += SPLIT_PARENT_RECHECK_MS) };
+}
+
+test("a failed evidence comment skips the close (the parent stays open for the next pass)", async () => {
+  const f = closeFixture();
+  f.deps.commentIssue = async () => {
+    throw new Error("boom");
+  };
+  const r = await pollSplitParents(f.deps);
+  assertEquals(r.closed, []);
+  assertEquals(f.closed, []);
+});
+
+test("a failed close after the evidence comment retries the close without a second comment", async () => {
+  const f = closeFixture();
+  const realClose = f.deps.closeIssue;
+  f.deps.closeIssue = async () => {
+    throw new Error("boom");
+  };
+  assertEquals((await pollSplitParents(f.deps)).closed, []);
+  assertEquals(f.posted.length, 1);
+  assert(f.posted[0].includes("<!-- nwf-split-parent-close:o/r#1 -->"));
+  f.deps.closeIssue = realClose;
+  f.advance();
+  assertEquals((await pollSplitParents(f.deps)).closed, ["o/r#1"]);
+  assertEquals(f.closed, [1]);
+  assertEquals(f.posted.length, 1);
 });

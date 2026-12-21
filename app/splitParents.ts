@@ -88,10 +88,16 @@ export function decideSplitParent(run: SplitParentRun, parent: IssueClosure, fol
     return {
       kind: "close",
       comment:
-        `Closing: this issue was delivered in parts — PR ${run.pr_key} and its follow-ups, all now completed:\n\n${list}\n\n<!-- nano-agent -->`,
+        `Closing: this issue was delivered in parts — PR ${run.pr_key} and its follow-ups, all now completed:\n\n${list}\n\n${splitParentCloseMarker(run.feature_key)}\n<!-- nano-agent -->`,
     };
   }
   return { kind: "none" };
+}
+
+/** Hidden per-run marker on the close evidence comment: a retry after a failed close finds it and
+ *  never posts the comment twice. */
+export function splitParentCloseMarker(featureKey: string): string {
+  return `<!-- nwf-split-parent-close:${featureKey} -->`;
 }
 
 /** Re-check cadence per run, and per-pass cap (each row costs GitHub reads). */
@@ -125,6 +131,8 @@ export interface SplitParentDeps {
   stillCurrent: (run: SplitParentRun) => boolean;
   closeIssue: (repo: string, n: number) => Promise<void>;
   commentIssue: (repo: string, n: number, body: string) => Promise<void>;
+  /** Does any existing comment on the issue contain `marker`? `null` = unreadable (decide nothing). */
+  hasComment: (repo: string, n: number, marker: string) => Promise<boolean | null>;
   engine: Pick<EngineClient, "createInstance">;
   /** Durable dedupe of raised operator tasks (keyed on the decision fingerprint). `reserve` is a
    *  write-ahead claim made BEFORE the engine instance is created, so a crash or failed write after
@@ -228,10 +236,13 @@ export async function pollSplitParents(deps: SplitParentDeps): Promise<{ closed:
         const subs = await deps.openSubIssues(run.repo, run.issue_number);
         if (subs === null || subs.length > 0) continue;
         if (!deps.stillCurrent(run)) continue;
-        // Close FIRST: a failed close never leaves a stray comment; a failed comment after a close is
-        // not retried (the parent then reads closed) — the close itself is the settlement.
+        // Evidence comment FIRST: a failed comment throws and skips the close, so the parent stays open
+        // and the next pass retries. The per-run marker keeps a retry after a failed close from posting
+        // the comment twice; an unreadable comment list decides nothing.
+        const posted = await deps.hasComment(run.repo, run.issue_number, splitParentCloseMarker(run.feature_key));
+        if (posted === null) continue;
+        if (!posted) await deps.commentIssue(run.repo, run.issue_number, d.comment);
         await deps.closeIssue(run.repo, run.issue_number);
-        await deps.commentIssue(run.repo, run.issue_number, d.comment).catch((e) => log(`split parents: comment on ${run.feature_key} failed: ${String(e)}`));
         out.closed.push(run.feature_key);
       } else if (d.kind === "escalate") {
         // Window-keyed dedupe (the orphan-PR sweep's pattern): a live task (raised this or the previous

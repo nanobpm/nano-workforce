@@ -28,7 +28,7 @@ import { refreshIntermittentTests } from "./intermittentTests.ts";
 import { githubClaimIo } from "./issueClaim.ts";
 import { pollIssueClaims } from "./issueClaimStore.ts";
 import { type DeliveryOwnerReaders, parentLiveOwner, pollUnownedSkippedFeatures, unownedLabelPatch } from "./issueOwnership.ts";
-import { retryOutstandingIssuePrLinks } from "./issuePrLink.ts";
+import { listIssueComments, retryOutstandingIssuePrLinks } from "./issuePrLink.ts";
 import { pollLineage } from "./lineage.ts";
 import { healFalseMerges } from "./mergedTruth.ts";
 import { loadMergeProtocolChecked, refreshMergeProtocolDiagnostics } from "./mergeProtocol.ts";
@@ -141,6 +141,10 @@ async function pollGithubFollowUps(data: DataLayer, engine: EngineClient, token:
       stillCurrent: (run) => isSplitRunCurrent(data.source().db, run),
       closeIssue: defaultCloseCompleted(token),
       commentIssue: (repo, n, body) => followUpGithub.commentIssue(repo, n, body),
+      hasComment: async (repo, n, marker) => {
+        const comments = await listIssueComments(repo, n, token);
+        return comments === null ? null : comments.some((c) => c.body.includes(marker));
+      },
       engine,
       store: splitParentStore(featureEscalations(data)),
       slaTimeout: ESCALATION_SLA_TIMEOUT,
