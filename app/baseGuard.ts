@@ -237,6 +237,7 @@ export function pendingDeadEnd(
   // The last resolution, bound to the head it verified. A head that moved since (e.g. a force-push
   // restored the unreplayed commits) reopens the fix for revalidation.
   let resolved: { prior: Intent; head: string } | null = null;
+  let headless: Intent | null = null;
   for (const { r, ord } of own) {
     if (r.outcome === DEAD_END_INTENT && typeof r.detail === "string" && r.detail) {
       const j = parseDetail(r.detail);
@@ -249,17 +250,22 @@ export function pendingDeadEnd(
         pending = { oldBase: r.detail, cutoff: null, bound: false, handoffs: new Set() };
       }
       resolved = null;
+      headless = null;
     } else if (r.outcome === DEAD_END_RESOLVED) {
       const head = parseDetail(r.detail)?.head;
       // A later resolution re-binds the SAME retained intent (and its handoff count) to the newly
       // verified head — it must not discard it, or a subsequent head change could bypass recovery.
-      const intent: Intent | null = pending ?? retained(resolved);
+      // A headless (legacy) resolution keeps the intent too: it cannot be re-bound to a head, but a
+      // later headed resolution (an escalation or ack) must still re-bind it, or a head change after
+      // the operator's reply would bypass recovery.
+      const intent: Intent | null = pending ?? retained(resolved) ?? headless;
       resolved = intent && typeof head === "string" && SHA_RE.test(head) ? { prior: intent, head } : null;
+      headless = resolved ? null : intent;
       pending = null;
     } else if (r.outcome === DEAD_END_REPLAY) {
       // A replay handoff recorded after a resolution (the head moved, recovery re-dispatched) still
       // charges the retained intent, so the replay limit and redelivery recognition keep working.
-      const intent: Intent | null = pending ?? retained(resolved);
+      const intent: Intent | null = pending ?? retained(resolved) ?? headless;
       if (!intent) continue;
       const jobKey = parseDetail(r.detail)?.jobKey;
       intent.handoffs.add(typeof jobKey === "string" && jobKey ? `job:${jobKey}` : `row:${ord}`);
@@ -319,8 +325,9 @@ export function escalatedHoldForJob(
 }
 
 /** The operator acknowledgment owed to `currentJobKey`: when the LAST base-guard row is an `escalated`
- * resolution written by ANOTHER job (the escalation this job answers) and the head has moved since
- * (the operator repaired the PR before replying), the reply acknowledges the repaired head. Returns the
+ * resolution written by ANOTHER job (the escalation this job answers), the reply acknowledges the
+ * current head — repaired or unchanged — so it is consumed once and a later push is never mistaken
+ * for it. Returns the
  * old base to re-bind to `currentHead` (the caller records an `acked` resolution), or `null`. Only the
  * first job after the escalation qualifies: once the ack row is recorded it is the last row, so a later
  * head change reopens the recovery as usual, and the escalating job's own redelivery stays held. */
@@ -339,7 +346,7 @@ export function escalationAckForJob(
   if (!last || last.outcome !== DEAD_END_RESOLVED) return null;
   const j = parseDetail(last.detail);
   if (j?.escalated !== true || typeof j.jobKey !== "string" || !j.jobKey || j.jobKey === currentJobKey) return null;
-  if (typeof j.oldBase !== "string" || !j.oldBase || j.head === currentHead) return null;
+  if (typeof j.oldBase !== "string" || !j.oldBase) return null;
   return j.oldBase;
 }
 

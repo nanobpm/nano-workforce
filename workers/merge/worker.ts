@@ -843,8 +843,12 @@ export function makeHandler(deps: {
       detail: encodeDeadEndResolved(ackBase, guard?.defaultBranch ?? "", verifiedHead ?? null, { rearm: false, jobKey, acked: true }),
       at: now,
     };
-    await audit.insert(ackRow);
-    auditRows.push(ackRow);
+    // Keep the row's real id: readers order by numeric id, so an id-less in-memory row would sort by
+    // array index and could fall before existing (higher-id) rows, reopening the acked recovery.
+    const inserted = await audit.insert(ackRow);
+    const maxId = auditRows.reduce<number>((m, r) => (typeof r.id === "number" && r.id > m ? r.id : m), 0);
+    const id = typeof inserted === "number" ? inserted : typeof inserted === "bigint" ? Number(inserted) : maxId + 1;
+    auditRows.push({ ...ackRow, id });
   }
   let pending = pendingDeadEnd(auditRows, jobKey, verifiedHead ?? null);
   if (guard && classifyBaseGuard(guard) === "decision-required") {

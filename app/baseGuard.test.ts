@@ -343,8 +343,33 @@ test("escalationAckForJob #1777: only a later job at a repaired head acknowledge
   ];
   assertEquals(escalationAckForJob(rows, "43", h2), "feat/x");
   assertEquals(escalationAckForJob(rows, "42", h2), null); // the escalating job's redelivery stays held
-  assertEquals(escalationAckForJob(rows, "43", h1), null); // same head: nothing to re-bind
+  assertEquals(escalationAckForJob(rows, "43", h1), "feat/x"); // same-head reply is consumed too
   assertEquals(escalationAckForJob(rows, "43", "abc"), null); // non-SHA head fails closed
   const acked = [...rows, { id: 4, method: "base-guard", outcome: "dead-end-resolved", detail: JSON.stringify({ oldBase: "feat/x", head: h2, acked: true, jobKey: "43" }) }];
   assertEquals(escalationAckForJob(acked, "44", "c".repeat(40)), null); // a later head change is not acked
+});
+
+test("pendingDeadEnd #1777: a same-head operator ack, then a push, reopens the recovery", () => {
+  const h1 = "a".repeat(40);
+  const h2 = "b".repeat(40);
+  const rows = [
+    { id: 100, method: "base-guard", outcome: "dead-end-intent", detail: "feat/x" },
+    { id: 101, method: "base-guard", outcome: "dead-end-resolved", detail: JSON.stringify({ oldBase: "feat/x", head: h1, escalated: true, jobKey: "42" }) },
+    { id: 102, method: "base-guard", outcome: "dead-end-resolved", detail: JSON.stringify({ oldBase: "feat/x", head: h1, acked: true, jobKey: "43" }) },
+  ];
+  assertEquals(escalationAckForJob(rows, "44", h2), null); // the ack is consumed; a push is not acked
+  assertEquals(pendingDeadEnd(rows, "44", h2)?.oldBase, "feat/x");
+});
+
+test("pendingDeadEnd #1777: a headless legacy resolution keeps the intent, so a head change after the operator ack reopens recovery", () => {
+  const h1 = "a".repeat(40);
+  const h2 = "b".repeat(40);
+  const rows = [
+    { id: 1, method: "base-guard", outcome: "dead-end-intent", detail: "feat/x" },
+    { id: 2, method: "base-guard", outcome: "dead-end-resolved", detail: JSON.stringify({ oldBase: "feat/x" }) },
+    { id: 3, method: "base-guard", outcome: "dead-end-resolved", detail: JSON.stringify({ oldBase: "feat/x", head: h1, escalated: true, jobKey: "42" }) },
+    { id: 4, method: "base-guard", outcome: "dead-end-resolved", detail: JSON.stringify({ oldBase: "feat/x", head: h1, acked: true, jobKey: "43" }) },
+  ];
+  assertEquals(pendingDeadEnd(rows, "44", h1), null);
+  assertEquals(pendingDeadEnd(rows, "44", h2)?.oldBase, "feat/x");
 });
