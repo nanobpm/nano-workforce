@@ -276,8 +276,12 @@ export const MCP_TOOL_COUNT_BUDGET = 78;
  *
  * RAISE PROVENANCE — 114_600 → 114_800 (issue 1703): the read-only `listStewardEligibility` door
  * (see MCP_TOOL_COUNT_BUDGET). Measured 114,208 bytes serialized. Deliberate, documented growth.
+ *
+ * RAISE PROVENANCE — 114_800 → 115_000 (issue 1726): the `@nanobpm/urban` 0.110 → 0.112 bump (needed
+ * for the manifest `agentic.mode` key) changes the runtime's tool projection by a few bytes with no
+ * app-side schema change. Measured 114,808 bytes serialized. Deliberate, documented growth.
  */
-export const MCP_SURFACE_BYTES_BUDGET = 114_800;
+export const MCP_SURFACE_BYTES_BUDGET = 115_000;
 
 /**
  * The eagerly-loaded curated subset MUST stay materially smaller than the full surface — otherwise it
