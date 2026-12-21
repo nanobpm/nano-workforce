@@ -1081,9 +1081,13 @@ export function makeHandler(deps: {
             : { kind: "unknown" };
         // Issue #1241: Mergify's current queue state for an escalation, scoped to `since` (bounded read;
         // an unreadable lookup is `unknown`, never "not queued").
-        const currentQueueState = async (since: string): Promise<MergifyQueueState> => {
+        // `since` undefined = no enqueue of ours to scope to: read the newest report unscoped, but a
+        // `merged` report on an open PR is then a stale leftover, never evidence (review #1793).
+        const currentQueueState = async (since: string | undefined): Promise<MergifyQueueState> => {
           const cs = await boundedRead((signal) => readComments(repo, prNumber, signal), lockIoMs).catch(() => null);
-          return cs === null ? { kind: "unknown" } : mergifyQueueState(cs, since);
+          if (cs === null) return { kind: "unknown" };
+          const state = mergifyQueueState(cs, since);
+          return since === undefined && state.kind === "merged" ? { kind: "unknown" } : state;
         };
         if (priorComments === null) {
           // The comment lookup is unreadable: never post blind — a prior same-head command may be
@@ -1289,7 +1293,10 @@ export function makeHandler(deps: {
                 .catch(() => undefined);
               // Issue #1241: the escalation must reflect the REAL queue state — a maintainer (or a
               // landed-but-unacknowledged earlier command) may have queued the PR meanwhile.
-              const state = await currentQueueState(postedAt);
+              // Review #1793: the failed POST is not an enqueue, so it must not be the cutoff — a report
+              // that predates it (a maintainer queueing during the head lookup, an earlier dequeue) is
+              // the real state. Scope to the last ACTUAL same-head enqueue, else read unscoped.
+              const state = await currentQueueState(priorEnqueue !== undefined ? String(priorEnqueue.at ?? "") : undefined);
               if (state.kind === "queued" || state.kind === "merged") {
                 outcome = "queued";
                 detail = `already in the Mergify queue (${state.detail}) although posting "${comment}" failed: ${failReason} ${reviewHeadToken(verifiedHead ?? "")}`;

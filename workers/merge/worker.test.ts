@@ -3107,3 +3107,32 @@ test("#1241: describeQueueState names each state", () => {
   assertEquals(describeQueueState({ kind: "left", detail: "dequeued" }).includes("left the queue"), true);
   assertEquals(describeQueueState({ kind: "unknown" }).includes("unknown"), true);
 });
+
+// Review #1793: the failed POST is not an enqueue, so a Mergify report that PREDATES it is still the
+// real queue state — only an unscoped `merged` (stale on an open PR) is discounted.
+for (const [name, body, want] of [
+  ["a queue report predating the failed POST reports queued", '<!-- {"state": "queued"} -->\n### Waiting for checks', "queued"],
+  ["an earlier dequeue report names the PR as left the queue", '<!-- {"state": "dequeued"} -->\nThe pull request has been dequeued', "left the queue"],
+  ["a stale merged report is unknown, never queued", '<!-- {"state": "merged"} -->\n### Merged', "queue state is unknown"],
+] as const) {
+  test(`pr.merge #1793: failed post — ${name}`, async () => {
+    const old = [mergifyReply(body, new Date(Date.now() - 60_000).toISOString())];
+    const routes = (url: string, init: RequestInit | undefined) => {
+      if (/\/issues\/\d+\/comments$/.test(url) && (init?.method ?? "GET").toUpperCase() === "POST") {
+        return new Response(JSON.stringify({ message: "Unable to create comment because issue is locked." }), { status: 422, statusText: "Unprocessable Entity" });
+      }
+      return mergifyRoutes(url);
+    };
+    await withGithub(routes, async () => {
+      const { app } = fakeApp();
+      // The pre-post lookup sees nothing yet (queued during the head re-read); later reads see the old report.
+      let reads = 0;
+      const out = (await retryHandler(() => (reads++ === 0 ? [] : old))(job7(), app)) as Record<string, unknown>;
+      if (want === "queued") assertEquals(out.mergeStatus, "queued", JSON.stringify(out));
+      else {
+        assertEquals(out.mergeStatus, "blocked", JSON.stringify(out));
+        assertEquals(String(out.question).includes(want), true, String(out.question));
+      }
+    });
+  });
+}
