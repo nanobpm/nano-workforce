@@ -30,6 +30,7 @@ import {
   pollFollowUps,
   provenanceNames,
   recordReviewDecisions,
+  FOLLOWUP_OPERATOR_APPROVED_REASON,
   resolveFollowUpPolicy,
   readFollowUpPolicy,
   setFollowUpPolicy,
@@ -324,6 +325,64 @@ test("#1308 one issue named by two merged PRs in the same pass is dispatched exa
     await pollFollowUps(data, d);
     await pollFollowUps(data, d);
     assertEquals(started.length, 1);
+  });
+});
+
+test("#1308 a stale pr.followups-apply delivery (not the CURRENT review instance) never moves rows", async () => {
+  await withData(async (data) => {
+    await seedMergedPr(data, 7);
+    const fake = fakeGithub({ body: "Follow-up: #12" });
+    const { deps: d } = deps(fake, { repoPolicy: async () => "task" });
+    await pollFollowUps(data, d);
+    const key = data.source().db.all<{ review_process_key: string }>("SELECT review_process_key FROM followup_harvests WHERE pr_key = 'o/r#7'")[0]?.review_process_key;
+    // A different (old) instance's redelivery is rejected; the current one applies; a replay of it is a no-op.
+    assertEquals(recordReviewDecisions(data, "o/r#7", { dispatch: "", hold: "#12", close: "" }, NOW, "999"), { approved: 0, held: 0, close: 0 });
+    assertEquals(followUpsForPr(data, "o/r#7")[0]?.status, "review");
+    assertEquals(recordReviewDecisions(data, "o/r#7", { dispatch: "#12", hold: "", close: "" }, NOW, String(key)), { approved: 1, held: 0, close: 0 });
+    assertEquals(recordReviewDecisions(data, "o/r#7", { dispatch: "", hold: "#12", close: "" }, NOW, String(key)), { approved: 0, held: 0, close: 0 });
+  });
+});
+
+test("#1308 the dispatch-time policy check uses the fail-closed dispatchRepoPolicy read, not the cached one", async () => {
+  await withData(async (data) => {
+    await seedMergedPr(data, 7);
+    const fake = fakeGithub({ body: "Follow-up: #12" });
+    const { deps: d, started } = deps(fake, {
+      repoPolicy: async () => "dispatch",
+      dispatchRepoPolicy: async () => {
+        throw new Error("unreadable");
+      },
+    });
+    await pollFollowUps(data, d);
+    assertEquals(started, []);
+    assertEquals(followUpsForPr(data, "o/r#7")[0]?.status, "approved");
+  });
+});
+
+test("#1308 a FAILED start does not block a sibling approval of the same issue in the same pass", async () => {
+  await withData(async (data) => {
+    await seedMergedPr(data, 7);
+    await seedMergedPr(data, 8);
+    const fake = fakeGithub({ body: "Follow-up: #12" });
+    const started: string[] = [];
+    let calls = 0;
+    let failing = false;
+    const { deps: d } = deps(fake, {
+      repoPolicy: async () => "task",
+      dispatch: {
+        async start(ref: string) {
+          if (failing && calls++ === 0) throw new Error("admission refused");
+          started.push(ref);
+        },
+      },
+    });
+    await pollFollowUps(data, d);
+    // Two merged PRs' rows for the same issue are both operator-approved before the next pass.
+    data.source().db.run("UPDATE followups SET status = 'approved', reason = ? WHERE issue_ref = 'o/r#12'", [FOLLOWUP_OPERATOR_APPROVED_REASON]);
+    assertEquals(data.source().db.all("SELECT 1 FROM followups WHERE status = 'approved'").length, 2);
+    failing = true;
+    await pollFollowUps(data, d);
+    assertEquals(started, ["o/r#12"]);
   });
 });
 

@@ -403,6 +403,10 @@ export interface FollowUpPassDeps {
   /** The repo's default policy (merge-protocol `followUps`); null when unset. MUST throw when the
    *  descriptor is unreadable, so the harvest retries instead of persisting a wrong default. */
   repoPolicy(repo: string): Promise<FollowUpPolicy | null>;
+  /** Dispatch-time re-check of the repo default: MUST be an UNCACHED read that returns null only for a
+   *  confirmed-absent policy and throws on any read failure (so a stale cached `dispatch` can never start
+   *  work after auto-dispatch was switched off). Defaults to {@link repoPolicy}. */
+  dispatchRepoPolicy?(repo: string): Promise<FollowUpPolicy | null>;
   /** Is nwf configured for this repo? Default: the app has run anything on it. */
   repoConfigured?(repo: string): boolean;
   dispatch: FollowUpDispatchDeps;
@@ -442,7 +446,7 @@ export async function pollFollowUps(data: DataLayer, deps: FollowUpPassDeps): Pr
   const autoDispatchOn = async (r: FollowUpRow): Promise<boolean> => {
     const pr = parsePr(r.pr_key);
     const runPolicy = readFollowUpPolicy(data, [r.pr_key, r.parent_ref, r.epic_key]);
-    return resolveFollowUpPolicy(runPolicy, runPolicy || !pr ? null : await deps.repoPolicy(pr.repo)) === "dispatch";
+    return resolveFollowUpPolicy(runPolicy, runPolicy || !pr ? null : await (deps.dispatchRepoPolicy ?? deps.repoPolicy)(pr.repo)) === "dispatch";
   };
   const dispatched = await dispatchApproved(data, deps.dispatch, deps.planDelivery, deps.github, configured, autoDispatchOn, now, log);
   const closed = await closeRequested(data, deps.github, deps.planDelivery, configured, now, log);
@@ -710,9 +714,25 @@ export function parseRefList(s: string, repo: string): string[] {
 }
 
 /** Record the review task's decisions (the `pr.followups-apply` worker). Idempotent: only `review`
- *  rows move, so a redelivered job is a no-op. */
-export function recordReviewDecisions(data: DataLayer, prKey: string, lists: { dispatch: string; hold: string; close: string }, now: Date = new Date()): Record<string, number> {
+ *  rows move, so a redelivered job is a no-op. When `reviewProcessKey` is given (the worker always passes
+ *  its job's instance key) the decisions apply ONLY if that instance is the PR's CURRENT, not-yet-reviewed
+ *  review task: a stale redelivery from a review since reopened by `requeueForReview` is a no-op. */
+export function recordReviewDecisions(
+  data: DataLayer,
+  prKey: string,
+  lists: { dispatch: string; hold: string; close: string },
+  now: Date = new Date(),
+  reviewProcessKey?: string,
+): Record<string, number> {
   const pr = parsePr(prKey);
+  if (reviewProcessKey !== undefined) {
+    const current = data
+      .source()
+      .db.all<{ review_process_key: string | null; reviewed_at: string | null }>("SELECT review_process_key, reviewed_at FROM followup_harvests WHERE pr_key = ?", [prKey])[0];
+    if (!current || current.reviewed_at || current.review_process_key === null || String(current.review_process_key) !== reviewProcessKey) {
+      return { approved: 0, held: 0, close: 0 };
+    }
+  }
   const rows = followUpsForPr(data, prKey).filter((r) => r.status === "review");
   const decisions = applyReviewDecisions(
     rows.map((r) => r.issue_ref),
@@ -831,11 +851,15 @@ async function dispatchApproved(
             return REQUEUED;
           }
         }
-        startedThisPass.add(c.issueRef.toLowerCase());
         return null;
       },
       claim: (c) => db.run(`UPDATE followups SET dispatch_claimed_at = ? ${where}`, [at, c.row.pr_key, c.row.issue_ref]),
-      done: (c) => db.run(`UPDATE followups SET status = 'dispatched', dispatched_at = ?, updated_at = ? ${where}`, [at, at, c.row.pr_key, c.row.issue_ref]),
+      // Record the issue as started only AFTER a successful start (or replay recovery): a failed start
+      // must not permanently skip a sibling approval of the same issue that could succeed.
+      done: (c) => {
+        startedThisPass.add(c.issueRef.toLowerCase());
+        db.run(`UPDATE followups SET status = 'dispatched', dispatched_at = ?, updated_at = ? ${where}`, [at, at, c.row.pr_key, c.row.issue_ref]);
+      },
       skipped: (c, reason) => {
         if (reason !== REQUEUED) setStatus(data, c.row.pr_key, c.row.issue_ref, "skipped", reason, at);
       },
