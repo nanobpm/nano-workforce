@@ -228,10 +228,15 @@ test("#1222 review: the self-heal selects a feature-only false landing (no PR/au
   seedFalselyMerged(raw, "o/r#1300", "converging");
   raw.prepare(`UPDATE pull_requests SET merged_at = NULL WHERE pr_key = 'o/r#1300'`).run();
   raw.prepare(`UPDATE merges SET outcome = 'merged-retracted' WHERE pr_key = 'o/r#1300'`).run();
+  raw.prepare(`UPDATE pull_requests SET acknowledged_at = '2026-12-01T00:00:00Z', outcome = 'old' WHERE pr_key = 'o/r#1300'`).run();
   const healed = await healFalseMerges(data, async () => "open", { lastChecked: new Map(), nowMs: 1000 });
   assertEquals(healed, ["o/r#1300"]);
   assertEquals(row(raw, `SELECT status FROM feature_runs WHERE pr_key = ?`, "o/r#1300").status, "converging");
-  assertEquals(row(raw, `SELECT status FROM pull_requests WHERE pr_key = ?`, "o/r#1300").status, "converging");
+  const pr = row(raw, `SELECT status, outcome, acknowledged_at FROM pull_requests WHERE pr_key = ?`, "o/r#1300");
+  assertEquals(pr.status, "converging");
+  // #1823 review: the feature-only correction is visible on the PR row, not silent.
+  assertEquals(pr.acknowledged_at, null);
+  assertEquals(pr.outcome === "old", false);
 });
 
 test("#1222 review: a stale OPEN repair never retracts a merge the self-heal durably verified", async () => {

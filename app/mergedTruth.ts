@@ -106,14 +106,6 @@ export async function retractFalseMerge(
     changed += (
       await q.exec(`UPDATE "pull_requests" SET "merged_at" = NULL, "updated_at" = ? WHERE "pr_key" = ? AND "merged_at" IS NOT NULL`, [ts, prKey])
     ).changed;
-    // ANY retracted landing signal (an audit-only or `merged_at`-only landing on a `merging`/`converging`
-    // base status included) invalidates the operator's acknowledgement of that landing — otherwise a
-    // terminated loop now derived `abandoned` stays hidden in History.
-    // The row's `outcome` carries the correction too (issue #1235), so an audit-only retraction on a live
-    // `converging`/`merging` base status is not silently invisible to the operator.
-    if (changed > 0) {
-      await q.exec(`UPDATE "pull_requests" SET "acknowledged_at" = NULL, "outcome" = ? WHERE "pr_key" = ?`, [reason, prKey]);
-    }
     // A feature run's `merged` is a projection of its PR's status (`deriveFeatureDelivery`); put it back
     // on the `converging` reconcile path so `pollFeatureDelivery` re-derives it from the corrected row.
     // Guarded on `status = 'merged'` AND this `pr_key` in the SAME statement: a re-seeded run is skipped.
@@ -123,6 +115,14 @@ export async function retractFalseMerge(
         [featureLabel, ts, prKey],
       )
     ).changed;
+    // ANY retracted landing signal (a feature-only, an audit-only or `merged_at`-only landing on a `merging`/`converging`
+    // base status included) invalidates the operator's acknowledgement of that landing — otherwise a
+    // terminated loop now derived `abandoned` stays hidden in History.
+    // The row's `outcome` carries the correction too (issue #1235), so an audit-only retraction on a live
+    // `converging`/`merging` base status is not silently invisible to the operator.
+    if (changed > 0) {
+      await q.exec(`UPDATE "pull_requests" SET "acknowledged_at" = NULL, "outcome" = ? WHERE "pr_key" = ?`, [reason, prKey]);
+    }
     return changed > 0;
   });
 }
