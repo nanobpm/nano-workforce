@@ -243,11 +243,17 @@ export function incidentFetch(byInstance: Record<string, unknown[]>, waitProbeCh
       // PR #1839 review: a delivery run's ACTIVE `wait-probe` children (their incidents live there).
       const body = JSON.parse(String(init?.body ?? "{}")) as {
         filter?: { parentProcessInstanceKey?: string; processDefinitionId?: string; state?: string };
+        page?: { from?: number; limit?: number };
       };
       const f = body.filter ?? {};
+      // Honour the `page: { from, limit }` contract so a pagination regression is observable.
+      const from = body.page?.from ?? 0;
+      const limit = body.page?.limit ?? 100;
       const items =
         f.processDefinitionId === "wait-probe" && f.state === "ACTIVE"
-          ? (waitProbeChildren[f.parentProcessInstanceKey ?? ""] ?? []).map((k) => ({ processInstanceKey: k }))
+          ? (waitProbeChildren[f.parentProcessInstanceKey ?? ""] ?? [])
+              .slice(from, from + limit)
+              .map((k) => ({ processInstanceKey: k }))
           : [];
       return Promise.resolve(
         new Response(JSON.stringify({ items }), { status: 200, headers: { "content-type": "application/json" } }),

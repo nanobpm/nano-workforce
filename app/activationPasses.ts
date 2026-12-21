@@ -495,22 +495,31 @@ export async function fetchActiveDeliveryIncident(
 ): Promise<IncidentSearchItem | null | undefined> {
   const own = await fetchActiveIncident(base, headers, processInstanceKey);
   if (own === undefined) return undefined;
-  let children: string[];
-  try {
-    const res = await fetch(`${base}/process-instances/search`, {
-      method: "POST",
-      headers: await resolveEngineHeaders(headers),
-      body: JSON.stringify({
-        filter: { parentProcessInstanceKey: processInstanceKey, processDefinitionId: WAIT_PROBE_PROCESS_ID, state: "ACTIVE" },
-        page: { limit: 100 },
-      }),
-    });
-    if (!res.ok) return undefined;
-    // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
-    const body = (await res.json()) as { items?: { processInstanceKey?: string | number | null }[] };
-    children = (body.items ?? []).map((i) => (i.processInstanceKey == null ? "" : String(i.processInstanceKey))).filter((k) => k !== "");
-  } catch {
-    return undefined;
+  // Page through EVERY active child (`page: { from, limit }`, stop on a short page) — a single page
+  // would miss a child incident beyond it and clear the mirror. Any failed page → unknown.
+  const children: string[] = [];
+  const limit = 100;
+  for (let from = 0; ; from += limit) {
+    let page: string[];
+    try {
+      const res = await fetch(`${base}/process-instances/search`, {
+        method: "POST",
+        headers: await resolveEngineHeaders(headers),
+        body: JSON.stringify({
+          filter: { parentProcessInstanceKey: processInstanceKey, processDefinitionId: WAIT_PROBE_PROCESS_ID, state: "ACTIVE" },
+          page: { from, limit },
+        }),
+      });
+      if (!res.ok) return undefined;
+      // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
+      const body = (await res.json()) as { items?: { processInstanceKey?: string | number | null }[] };
+      const items = body.items ?? [];
+      page = items.map((i) => (i.processInstanceKey == null ? "" : String(i.processInstanceKey))).filter((k) => k !== "");
+      children.push(...page);
+      if (items.length < limit) break;
+    } catch {
+      return undefined;
+    }
   }
   const found: IncidentSearchItem[] = own === null ? [] : [own];
   for (const ck of children) {
