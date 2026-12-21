@@ -4496,6 +4496,17 @@ test("#1844 the claim outcome never reads or writes a bare `claimCancelled` an a
   assert(!cond.slice(0, cond.indexOf("</bpmn:completionCondition>")).includes("claimCancelled"), "the completion condition reads the control var");
   assert(claim.includes('<zeebe:input source="=false" target="issueClaimedByUs" />'), "each target starts un-owned (no caller-scope ownership leak)");
   assert(claim.includes('<zeebe:input source="=false" target="claimTakeover" />'), "each target starts without a takeover");
+  assert(claim.includes('propagateAllChildVariables="false"'), "the gate's child variables never propagate into the caller (only the explicit output does)");
+});
+
+// PR #1844 review: the engine's multi-instance call-activity completion propagates child variables even
+// with explicit outputs unless propagateAllChildVariables="false" — every MI claim-gate call must set it.
+test("#1844 every multi-instance issue-claim-gate call isolates the caller from the gate's variables", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const xml = await readFile(new URL("../resources/processes/implement-cell.bpmn", import.meta.url), "utf8");
+  const calls = [...xml.matchAll(/<zeebe:calledElement processId="issue-claim-gate"[^>]*>/g)].map((m) => m[0]);
+  assert(calls.length > 0, "implement-cell calls the claim gate");
+  for (const c of calls) assert(c.includes('propagateAllChildVariables="false"'), `isolated: ${c}`);
 });
 
 // PR #1021 review: the work SLA must start on ACTIVATION and never cancel a live job. The agent's SLA

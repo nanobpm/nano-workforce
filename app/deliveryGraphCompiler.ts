@@ -2939,7 +2939,7 @@ function agentClaimLines(el: string, reservedTargets: readonly string[], contrac
     "      </bpmn:exclusiveGateway>",
     `      <bpmn:callActivity id="${el}_claim" name="Claim each closing issue (assign us)">`,
     "        <bpmn:extensionElements>",
-    `          <zeebe:calledElement processId="${ISSUE_CLAIM_GATE_PROCESS_ID}" />`,
+    `          <zeebe:calledElement processId="${ISSUE_CLAIM_GATE_PROCESS_ID}" propagateAllChildVariables="false" />`,
     "          <zeebe:ioMapping>",
     `            <zeebe:input ${attr("source", pick("repo"))} target="repo" />`,
     `            <zeebe:input ${attr("source", pick("issueNumber"))} target="issueNumber" />`,

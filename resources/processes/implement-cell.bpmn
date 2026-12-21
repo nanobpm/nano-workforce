@@ -81,7 +81,7 @@
     <bpmn:callActivity id="slice-claim" name="Claim each closing sub-issue (assign us)">
       <bpmn:documentation>Issue #1795: an epic slice that closes an adopted sub-issue runs the ONE issue-claim-gate per closing target before its implementation agent, under the plan's claim run key and bound to the plan instance (two levels up). A held target raises its own lock-warning escalation; cancel on any target completes the multi-instance early (its completionCondition terminates the sibling gates and their warnings) and skips the slice. Slice claims are NOT released per slice: sibling slices share the plan's claim run key and instance, so a per-slice release could drop an assignment a sibling still relies on; the plan's run-ended reconcile releases them.</bpmn:documentation>
       <bpmn:extensionElements>
-        <zeebe:calledElement processId="issue-claim-gate" />
+        <zeebe:calledElement processId="issue-claim-gate" propagateAllChildVariables="false" />
         <zeebe:ioMapping>
           <zeebe:input source="=sliceClaimItem.repo" target="repo" />
           <zeebe:input source="=sliceClaimItem.issueNumber" target="issueNumber" />
