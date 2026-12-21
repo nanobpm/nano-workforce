@@ -24,7 +24,7 @@ test("canonical question carries PR, issue, remainder, evidence and the material
   assertEquals(text.startsWith("Scope integrity: may this PR keep its closing keyword for o/r#12"), true);
   assertEquals(text.includes("Agent context (not the decision): may this close #12?"), true);
   for (const s of ["https://github.com/o/r/pull/5", "Affected issue: o/r#12", "nwf scope", "Docs page for scope"]) assertEquals(text.includes(s), true, s);
-  assertEquals(parseScopeRulingMarker(text), { issue: 12, material: scopeMaterialFingerprint({ ...base, repo: "o/r" }) });
+  assertEquals(parseScopeRulingMarker(text), { issue: 12, material: scopeMaterialFingerprint({ ...base, repo: "o/r" }, { pr: "o/r#5" }) });
 });
 
 test("repeated agent requests with reworded leads/remainder map to ONE ruling key", () => {
@@ -254,4 +254,77 @@ test("material modifiers and quoted literals are never dropped as deferral fille
   assertEquals(r("Export invoices left for later"), r("Export invoices"));
   assertEquals(r("Export invoices has been postponed until a follow-up"), r("Export invoices"));
   assertEquals(e("Status `pending` is shown"), e("status pending shown"), "backticks themselves are formatting");
+});
+
+// Issue #1786: fingerprints must not collide, and an approval is bound to the decision + the PR.
+test("distinct deliverables that the normaliser used to conflate keep distinct keys (#1786)", () => {
+  const key = (remainder: string) => scopeMaterialFingerprint({ issue: 7, remainder, evidence: [] });
+  const pairs: [string, string][] = [
+    ["export pending", "export"],
+    ["migrate to", "migrate"],
+    ["load .env file", "load env file"],
+    ["limit 1,000 rows", "limit 1 000 rows"],
+    ["flag a|b", "flag a b"],
+    ["scope @org/pkg", "scope org/pkg"],
+    ["version ~1.2", "version 1.2"],
+    ["version ^1.2", "version 1.2"],
+    ["cost $5", "cost 5"],
+    ["x && y", "x y"],
+  ];
+  for (const [a, b] of pairs) assertEquals(key(a) === key(b), false, `${a} vs ${b}`);
+  // Anchored deferral phrasing is still wording-only.
+  assertEquals(key("export left for later"), key("export"));
+  assertEquals(key("CLI deferred"), key("CLI"));
+});
+
+test("an approved ruling is reused on an equivalent re-raise, not re-asked (#1786)", () => {
+  const rows = [row({ question_fingerprint: adjudicationFingerprint(q()) })];
+  const reraised = { ...base, remainder: "Deferred: the CLI half (`nwf scope`).", evidence: ["docs page for scope", "CLI command `nwf scope`"] };
+  assertEquals(matchAdjudication(rows, q(reraised, "Closes #12 still OK?"))?.answer, "Close it; CLI is a non-goal.");
+});
+
+test("a material change invalidates the approval (#1786)", () => {
+  const rows = [row({ question_fingerprint: adjudicationFingerprint(q()) })];
+  for (const changed of [
+    { ...base, remainder: "The CLI half (`nwf scope`) and the migration are deferred." },
+    { ...base, evidence: ["CLI command `nwf scope`", "Docs page for scope", "latency < 100 ms"] },
+    { ...base, remainder: "The CLI half (`nwf scope --all`) is deferred." },
+  ]) assertEquals(matchAdjudication(rows, q(changed)), undefined);
+  // The SAME question on a different PR (a different diff) is not covered by this PR's approval.
+  const otherPr = scopeRulingQuestion({ repo: "o/r", prNumber: 6, lead: "may this close #12?", req: base });
+  assertEquals(adjudicationFingerprint(otherPr) === adjudicationFingerprint(q()), false);
+  // A pre-#1786 (v=2) marker is never honoured, so a ruling keyed by the old normaliser is not replayed.
+  assertEquals(parseScopeRulingMarker(`Scope integrity: ok?\n<!-- nwf:scope-ruling v=2 issue=12 material=${scopeMaterialFingerprint(base)} -->`), undefined);
+});
+
+test("quoted literals keep provenance across symbol splitting (issue #1786 review)", () => {
+  const fp = (remainder: string) => scopeMaterialFingerprint({ issue: 7, remainder, evidence: [] });
+  assertEquals(fp("Read `$a`") === fp("Read `$the`"), false);
+  assertEquals(fp("Read `x<a`") === fp("Read `x<an`"), false);
+});
+
+test("auxiliary-qualified deferral before trailing phrasing is wording-only (issue #1786 review)", () => {
+  const fp = (remainder: string) => scopeMaterialFingerprint({ issue: 7, remainder, evidence: [] });
+  assertEquals(fp("Export is deferred for now"), fp("Export deferred for now"));
+  assertEquals(fp("Export has been postponed until later"), fp("Export postponed"));
+  assertEquals(fp("Export pending") === fp("Export"), false);
+});
+
+test("quoted literals after punctuation keep literal provenance (#1786)", async () => {
+  const { materialItems } = await import("./scopeRuling.ts");
+  const m = (r: string) => materialItems({ issue: 1, remainder: r, evidence: [] });
+  assertEquals(m("Read (`$a`)").join("|") === m("Read (`$the`)").join("|"), false);
+  assertEquals(m("Read (`$a`)"), m("Read `$a`"));
+  assertEquals(m("Read [`$x`]").join("|") === m("Read [`$y`]").join("|"), false);
+});
+
+test("deferral suffix removal keeps preceding material modifiers (#1786)", async () => {
+  const { materialItems } = await import("./scopeRuling.ts");
+  const m = (r: string) => materialItems({ issue: 1, remainder: r, evidence: [] });
+  assertEquals(m("Export pending is deferred"), m("Export pending"));
+  assertEquals(m("Export pending deferred"), m("Export pending"));
+  assertEquals(m("Export missing left for later"), m("Export missing"));
+  assertEquals(m("Export pending is deferred").join("|") === m("Export").join("|"), false);
+  assertEquals(m("Export is deferred for now"), m("Export"));
+  assertEquals(m("Export left for later"), m("Export"));
 });
