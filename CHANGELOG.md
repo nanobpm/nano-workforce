@@ -1,3 +1,9 @@
+## [0.324.5](https://github.com/nanobpm/nano-workforce/compare/v0.324.4...v0.324.5) (2026-12-21)
+
+### Bug Fixes
+
+* **merge:** widen policy-refusal detection over network noise in rebase-failure classification ([#1840](https://github.com/nanobpm/nano-workforce/issues/1840)) ([5e0f158](https://github.com/nanobpm/nano-workforce/commit/5e0f158c53bba663bdd8d8bd0b0b2c475d405722)), closes [#1826](https://github.com/nanobpm/nano-workforce/issues/1826) [#1826](https://github.com/nanobpm/nano-workforce/issues/1826) [#1826](https://github.com/nanobpm/nano-workforce/issues/1826) [#1826](https://github.com/nanobpm/nano-workforce/issues/1826) [#1826](https://github.com/nanobpm/nano-workforce/issues/1826)
+
 ## [0.324.4](https://github.com/nanobpm/nano-workforce/compare/v0.324.3...v0.324.4) (2026-12-21)
 
 ### Performance Improvements
