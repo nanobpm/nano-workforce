@@ -413,7 +413,9 @@ components:
             - lagMs
           description: >-
             The friction sweep's catch-up state (issue #1831): the watermark (last swept instant) and
-            how far it lags now. While the lag exceeds 6h the sweep reads a larger page budget.
+            how far it lags now. The sweep reads a larger page budget only while the lag exceeds the sweep
+            interval (NANO_FRICTION_INTERVAL) plus 6h, i.e. 18h at the default 12h cadence; a lag of
+            about one interval is normal.
           properties:
             watermark:
               type: string
