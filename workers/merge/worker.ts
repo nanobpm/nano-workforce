@@ -875,7 +875,7 @@ export function makeHandler(deps: {
   if (replayedRearm !== null) {
     return { mergeStatus: "dead-end-base", deadEndRebase: false, deadEndBase: replayedRearm, deadEndRebaseBrief: null };
   }
-  const unboundHold = pending ? null : escalatedHoldForJob(auditRows, jobKey, verifiedHead ?? null);
+  const unboundHold = pending ? null : escalatedHoldForJob(auditRows, jobKey);
   // A legacy resolution of an unbound intent (older code closed it, possibly skipping a needed replay)
   // is held like an open unbound intent: escalate once, recording an `escalated` resolution.
   const legacyResolved = pending || unboundHold !== null ? null : legacyResolvedUnbound(auditRows);

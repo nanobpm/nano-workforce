@@ -288,11 +288,11 @@ export function resolvedRearmForJob(
  * with an `escalated` resolution and the job blocks for an operator reply. A redelivery of that SAME
  * job (its completion failed after the insert) sees no pending recovery and must not land: it replays
  * the escalation. Only a later job (after the operator's reply) proceeds past it. Returns the old base
- * of the held recovery, or `null`. */
+ * of the held recovery, or `null`. The hold is keyed on the job alone, never on the head: a head that
+ * moved between the escalation and the redelivery must not release a job still awaiting the reply. */
 export function escalatedHoldForJob(
   rows: readonly { id?: unknown; method?: unknown; outcome?: unknown; detail?: unknown }[],
   currentJobKey: string,
-  currentHead: string | null,
 ): string | null {
   if (!currentJobKey) return null;
   const last = rows
@@ -304,7 +304,6 @@ export function escalatedHoldForJob(
   const j = parseDetail(last.detail);
   if (j?.escalated !== true || j.jobKey !== currentJobKey) return null;
   if (typeof j.oldBase !== "string" || !j.oldBase) return null;
-  if (currentHead !== null && j.head !== currentHead) return null;
   return j.oldBase;
 }
 

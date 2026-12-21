@@ -9,6 +9,7 @@ import {
   classifyBaseGuard,
   DEAD_END_INTENT,
   legacyResolvedUnbound,
+  escalatedHoldForJob,
   DEAD_END_REPLAY,
   DEAD_END_REPLAY_MAX,
   DEAD_END_RESOLVED,
@@ -305,4 +306,15 @@ test("#1777: legacyResolvedUnbound flags only a non-escalated closure of an unbo
   assertEquals(legacyResolvedUnbound([legacyIntent, plain, escalated]), null);
   assertEquals(legacyResolvedUnbound([boundIntent, plain]), null);
   assertEquals(legacyResolvedUnbound([legacyIntent]), null);
+});
+
+test("escalatedHoldForJob #1777: the same job's escalated hold survives a head change on redelivery (full-length SHAs)", () => {
+  const h1 = "a".repeat(40);
+  const rows = [
+    { id: 1, method: "base-guard", outcome: "dead-end-intent", detail: "feat/x" },
+    { id: 2, method: "base-guard", outcome: "dead-end-resolved", detail: JSON.stringify({ oldBase: "feat/x", head: h1, escalated: true, jobKey: "42" }) },
+  ];
+  assertEquals(escalatedHoldForJob(rows, "42"), "feat/x");
+  // Only a new job (the operator's reply) is released.
+  assertEquals(escalatedHoldForJob(rows, "43"), null);
 });
