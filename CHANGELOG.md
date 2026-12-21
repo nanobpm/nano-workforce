@@ -1,3 +1,32 @@
+## [0.321.3](https://github.com/nanobpm/nano-workforce/compare/v0.321.2...v0.321.3) (2026-12-21)
+
+### Bug Fixes
+
+* **repo-lock:** hand a converge-feeding step's hold off to the enrolled PR ([#1788](https://github.com/nanobpm/nano-workforce/issues/1788)) ([d976b8e](https://github.com/nanobpm/nano-workforce/commit/d976b8e3c10a5979bdf44b604ef4495f93bbef68)), closes [#1372](https://github.com/nanobpm/nano-workforce/issues/1372)
+
+## [0.321.2](https://github.com/nanobpm/nano-workforce/compare/v0.321.1...v0.321.2) (2026-12-21)
+
+### Bug Fixes
+
+* **ownership:** settle split parents after a partial merge ([#1768](https://github.com/nanobpm/nano-workforce/issues/1768)) ([d00b403](https://github.com/nanobpm/nano-workforce/commit/d00b4037ffe891a7c386c9b281a3e7c2df2a9cad)), closes [#1765](https://github.com/nanobpm/nano-workforce/issues/1765)
+* **scope:** route agent closing-scope questions through the canonical operator ruling gate ([#1779](https://github.com/nanobpm/nano-workforce/issues/1779)) ([9457010](https://github.com/nanobpm/nano-workforce/commit/9457010aff5cea0256ac779a22e416be028efd1b)), closes [#1704](https://github.com/nanobpm/nano-workforce/issues/1704)
+
+## [0.321.1](https://github.com/nanobpm/nano-workforce/compare/v0.321.0...v0.321.1) (2026-12-21)
+
+### Bug Fixes
+
+* **merge:** name the PR URL in the landing-timeout escalation; test slow-queue and dequeue paths ([#1790](https://github.com/nanobpm/nano-workforce/issues/1790)) ([c1edca7](https://github.com/nanobpm/nano-workforce/commit/c1edca7a60f6b48d69313dd7983258b174c69bb1)), closes [#1230](https://github.com/nanobpm/nano-workforce/issues/1230)
+
+## [0.321.0](https://github.com/nanobpm/nano-workforce/compare/v0.320.2...v0.321.0) (2026-12-21)
+
+### Features
+
+* **claim:** update PR assignment claim at the convergence entry and orphan-PR sweep ([#1778](https://github.com/nanobpm/nano-workforce/issues/1778)) ([dd7f726](https://github.com/nanobpm/nano-workforce/commit/dd7f726eec4fab1a180a8862af53f4a4bb857fd1)), closes [#1667](https://github.com/nanobpm/nano-workforce/issues/1667)
+
+### Bug Fixes
+
+* **merge:** never reopen a PR that a human closed ([#1780](https://github.com/nanobpm/nano-workforce/issues/1780)) ([e3b0b6b](https://github.com/nanobpm/nano-workforce/commit/e3b0b6bd7ec26dc94ef1b5350aa1b07d758f5dda)), closes [#1346](https://github.com/nanobpm/nano-workforce/issues/1346)
+
 ## [0.320.2](https://github.com/nanobpm/nano-workforce/compare/v0.320.1...v0.320.2) (2026-12-21)
 
 ### Performance Improvements

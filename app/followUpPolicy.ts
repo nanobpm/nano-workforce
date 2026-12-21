@@ -47,7 +47,7 @@ export async function freezeFollowUpPolicyOntoPr(data: DataLayer, subjectKey: st
 
 /** The re-seed's other half (issue #1259 review): record the previous run's PR + its parent settings
  *  before `pr_key` is nulled, so a raise-only PR (never enrolled in `pull_requests`) stays discoverable
- *  by the follow-up harvest and keeps its parent. Already-harvested PRs and existing rows are left alone.
+ *  by the follow-up harvest and keeps its parent. Cleanly harvested PRs and existing rows are left alone; a skipped harvest is still recorded.
  *  Always bumps `feature_runs.restarts` (even with no PR), the PR-independent restart evidence. */
 export async function recordPriorRunPr(
   data: DataLayer,
@@ -60,7 +60,11 @@ export async function recordPriorRunPr(
   if (live) await runs.update(run.feature_key, { restarts: Number(live.restarts ?? 0) + 1 });
   const prKey = run.pr_key;
   if (!prKey || prKey.toLowerCase() === run.feature_key.toLowerCase()) return;
-  if (await data.table("followup_harvests", "pr_key").get(prKey)) return;
+  // A cleanly harvested PR needs no prior-run row (its follow-ups carry `parent_ref`). A SKIPPED
+  // (unparsed) harvest leaves no follow-up rows, so record it: split-parent settlement must see that
+  // incarnation and block on its unknowable remainder (#1765 review).
+  const harvest = await data.table("followup_harvests", "pr_key").get(prKey);
+  if (harvest && (harvest.skipped === null || harvest.skipped === undefined)) return;
   const prior = data.table("followup_prior_runs", "pr_key");
   if (await prior.get(prKey)) return;
   await prior.insert({

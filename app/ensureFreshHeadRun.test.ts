@@ -1,6 +1,7 @@
 // PR #1480 review: the draft toggle must never adopt a draft it did not create (`gh pr ready --undo`
 // exits 0 on an already-draft PR), and the draft-transition count must read `filteredCount` (a PR
 // timeline's `totalCount` ignores `itemTypes`).
+import { withCloser } from "../test/reopenCloserGh.ts";
 import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -225,10 +226,10 @@ test("ensureFreshHeadRun reopen (issue #1257): marks closing before the close, a
       {
         attempts: 2,
         sleep: async () => {},
-        gh: async (args) => {
+        gh: withCloser(async (args) => {
           if (args[1] === "reopen") throw new Error("HTTP 502");
           return JSON.stringify({ state: "CLOSED" });
-        },
+        }),
       },
     );
     assertEquals(res, "closed");
@@ -250,10 +251,10 @@ for (const [name, closeScript] of [
         const res = await ensureFreshHeadRun("acme/widgets", 7, "reopen", undefined, undefined, async () => {}, {
           attempts: 1,
           sleep: async () => {},
-          gh: async () => {
+          gh: withCloser(async () => {
             reopened = true;
             return "";
-          },
+          }),
         }, async () => {
           confirmed = true;
         });
@@ -264,7 +265,7 @@ for (const [name, closeScript] of [
   });
 }
 
-test("ensureFreshHeadRun reopen: a gh-reported (non-killed) failure after GitHub applied the close is reconciled, confirmed and reopened — PR #1673 review", async () => {
+test("ensureFreshHeadRun reopen: an ambiguous close failure followed by a CLOSED state (ours or a same-account manual close) is unconfirmed — never confirmed or reopened (PR #1780 review)", async () => {
   await withFakeGh(
     false,
     async () => {
@@ -273,17 +274,59 @@ test("ensureFreshHeadRun reopen: a gh-reported (non-killed) failure after GitHub
       const res = await ensureFreshHeadRun("acme/widgets", 7, "reopen", undefined, undefined, async () => {}, {
         attempts: 1,
         sleep: async () => {},
-        gh: async () => {
+        gh: withCloser(async () => {
           reopened = true;
           return "";
-        },
+        }),
       }, async () => {
         confirmed = true;
       });
-      assertEquals([res, confirmed, reopened], [true, true, true]);
+      assertEquals([res, confirmed, reopened], ["unconfirmed", false, false]);
     },
     {
       closeScript: `case "$*" in "pr close"*) echo 'read: connection reset by peer' >&2; exit 1 ;; "pr view 7 --repo acme/widgets --json state,closedAt") echo "{\\"state\\":\\"CLOSED\\",\\"closedAt\\":\\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\\"}"; exit 0 ;; esac`,
     },
   );
+});
+
+test("ensureFreshHeadRun reopen: the ownership guard runs after the awaited pre-close event read, so a cancel during it vetoes the close (PR #1780 review)", async () => {
+  await withFakeGh(false, async (log) => {
+    let callsBeforeGuard = -1;
+    const res = await ensureFreshHeadRun("acme/widgets", 7, "reopen", undefined, undefined, async () => {
+      callsBeforeGuard = log().length;
+      throw new Error("run cancelled");
+    });
+    assertEquals(res, false);
+    assertEquals(callsBeforeGuard > 0, true);
+    assertEquals(log().filter((l) => l.startsWith("pr close") || l.startsWith("pr reopen")), []);
+  });
+});
+
+test("ensureFreshHeadRun reopen: a run cancelled after its close (during post-close evidence reads) never reopens the PR (PR #1780 review)", async () => {
+  await withFakeGh(false, async () => {
+    let reopened = false;
+    let cancelled = false;
+    const res = await ensureFreshHeadRun(
+      "acme/widgets",
+      7,
+      "reopen",
+      undefined,
+      undefined,
+      async () => {},
+      {
+        attempts: 1,
+        sleep: async () => {},
+        stillOwns: async () => !cancelled,
+        gh: async (args) => {
+          if (args[0] === "api") cancelled = true;
+          return await withCloser(async (a) => {
+            if (a[1] === "reopen") reopened = true;
+            return "";
+          })(args);
+        },
+      },
+      async () => {},
+    );
+    assertEquals([res, reopened], ["closed", false]);
+  });
 });

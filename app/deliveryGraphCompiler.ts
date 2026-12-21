@@ -2058,6 +2058,8 @@ function ioMappingLines(w: NodeWiring, boundInputs: readonly BoundInput[]): stri
       inputs.push({ source: cfg("target"), target: "target" });
       inputs.push({ source: cfg("dedupeKey"), target: "dedupeKey" });
       inputs.push({ source: cfg("payload"), target: "payload" });
+      // Issue #1372: the feeding hold-to-end steps' locks this connector hands off to its enrolled PR.
+      inputs.push({ source: guarded(`nodeInputs.${el}.handoffLocks`), target: "handoffLocks" });
       inputs.push({ source: timeoutSource(), target: "nodeTimeout" });
       break;
     default:
@@ -2626,7 +2628,9 @@ function serviceBodyLines(
   // because BOTH escalations' validated resumes route through it.
   const hasEnrollment = isAgent && enrollmentTarget !== null;
   // Issue #1348: an agent's "node end" is the repo-lock release gateway ({@link agentLockReleaseLines}).
-  const nodeEnd = isAgent ? agentLockReleaseEntry(el) : `${el}_end`;
+  // Issue #1372 (PR #1788 review): a connector's escalation Continue/resume skips its worker, so it would
+  // skip the hold-to-end hand-off too — route those paths through the connector's hand-off release.
+  const nodeEnd = isAgent ? agentLockReleaseEntry(el) : connectorHandoffReleaseEntry(el);
   const enrollTarget = hasEnrollment ? `${el}_enroll` : nodeEnd;
   const timeoutResumable = resumeEmits.length > 0;
   const contractResumable = isAgent && contractEmits.length > 0;
@@ -2781,7 +2785,7 @@ function serviceBodyLines(
     return [
       ...head,
       ...reset,
-      `      <bpmn:endEvent id="${el}_end"><bpmn:incoming>${el}_i1</bpmn:incoming><bpmn:incoming>${timeoutResumable ? `${esc}Vok` : `${esc}Rc`}</bpmn:incoming></bpmn:endEvent>`,
+      ...connectorHandoffReleaseLines(el, [timeoutResumable ? `${esc}Vok` : `${esc}Rc`], `${el}_i1`),
       flow(`${el}_i0`, `${el}_start`, `${el}_task`),
       flow(`${el}_i1`, `${el}_task`, `${el}_end`),
       flow(`${el}_i2`, `${el}_be`, esc),
@@ -2973,6 +2977,8 @@ export const DELIVERY_LOCK_GRANTED_MESSAGE_ID = "Message_lockGranted";
  * runs (one canonical implementation, issue #1348). */
 export const LOCK_ACQUIRE_JOB_TYPE = "lock.acquire";
 export const LOCK_RELEASE_JOB_TYPE = "lock.release";
+/** PR #1788 review: the converge connector's enrollment-aware hand-off on its non-worker exits. */
+export const CONNECTOR_HANDOFF_JOB_TYPE = "pr.delivery-connector-handoff";
 /** How often a parked step re-checks the lock when its `lock-granted` publish was lost (feature.bpmn parity). */
 const LOCK_RECHECK_EVERY = "PT1M";
 
@@ -3111,6 +3117,49 @@ function agentLockReleaseLines(el: string, incoming: readonly string[]): string[
     `      <bpmn:sequenceFlow id="${el}_ulGo" name="release" sourceRef="${gw}" targetRef="${el}_unlock"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${escapeXmlText(agentLockReleaseFeel(el))}</bpmn:conditionExpression></bpmn:sequenceFlow>`,
     `      <bpmn:sequenceFlow id="${el}_ulSkip" name="no lock" sourceRef="${gw}" targetRef="${el}_end" />`,
     flow(`${el}_ulDone`, `${el}_unlock`, `${el}_end`),
+  ];
+}
+
+/** The element a connector's escalation Continue/resume flows into: its hand-off release gateway. */
+function connectorHandoffReleaseEntry(el: string): string {
+  return `${el}_hoGw`;
+}
+
+/** FEEL: whether connector `el` was seeded a hold-to-end step lock to hand off (issue #1372). */
+export function connectorHandoffReleaseFeel(el: string): string {
+  const h = `nodeInputs.${el}.handoffLocks`;
+  return `=if (is defined(${h}) and ${h} != null and count(${h}) > 0) then true else false`;
+}
+
+/** Issue #1372 (PR #1788 review): a converge connector hands its feeding step's hold-to-end lock to the
+ * enrolled PR inside its worker. An operator Continue/resume of the connector's escalation bypasses the
+ * worker, so without this the step's hold would survive to the graph's end and a queued exclusive would
+ * block a same-repo step downstream of the connector forever. Every non-worker completion therefore runs
+ * the connector's ONE canonical hand-off (`pr.delivery-connector-handoff` → `handOffLocks`, fenced on this
+ * graph instance) before `<el>_end`: the connector may have timed out AFTER enrolling its PR, so a bare
+ * release could let a queued exclusive in while that PR is live — the hold is transferred to the live PR
+ * and released outright only when no live PR needs protection. The worker's own success path
+ * (`successFlow`) already handed it off. The task reads the node subProcess's connector inputs
+ * (`target`/`payload`/`boundFacts`/`handoffLocks`) from scope. */
+function connectorHandoffReleaseLines(el: string, incoming: readonly string[], successFlow: string): string[] {
+  const gw = connectorHandoffReleaseEntry(el);
+  return [
+    `      <bpmn:exclusiveGateway id="${gw}" name="hand-off lock held?" default="${el}_hoSkip">`,
+    ...incoming.map((f) => `        <bpmn:incoming>${f}</bpmn:incoming>`),
+    `        <bpmn:outgoing>${el}_hoGo</bpmn:outgoing>`,
+    `        <bpmn:outgoing>${el}_hoSkip</bpmn:outgoing>`,
+    "      </bpmn:exclusiveGateway>",
+    `      <bpmn:serviceTask id="${el}_hoUnlock" name="Hand off repo lock">`,
+    "        <bpmn:extensionElements>",
+    `          <zeebe:taskDefinition type="${CONNECTOR_HANDOFF_JOB_TYPE}" />`,
+    "        </bpmn:extensionElements>",
+    `        <bpmn:incoming>${el}_hoGo</bpmn:incoming>`,
+    `        <bpmn:outgoing>${el}_hoDone</bpmn:outgoing>`,
+    "      </bpmn:serviceTask>",
+    `      <bpmn:endEvent id="${el}_end"><bpmn:incoming>${successFlow}</bpmn:incoming><bpmn:incoming>${el}_hoDone</bpmn:incoming><bpmn:incoming>${el}_hoSkip</bpmn:incoming></bpmn:endEvent>`,
+    `      <bpmn:sequenceFlow id="${el}_hoGo" name="release" sourceRef="${gw}" targetRef="${el}_hoUnlock"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${escapeXmlText(connectorHandoffReleaseFeel(el))}</bpmn:conditionExpression></bpmn:sequenceFlow>`,
+    `      <bpmn:sequenceFlow id="${el}_hoSkip" name="no hand-off" sourceRef="${gw}" targetRef="${el}_end" />`,
+    flow(`${el}_hoDone`, `${el}_hoUnlock`, `${el}_end`),
   ];
 }
 

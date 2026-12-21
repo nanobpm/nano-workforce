@@ -203,7 +203,10 @@ for (const [who, expected] of [["agent", "agent"], ["operator", "operator"]] as 
     assertThatInstance(engine, byProcessId("convergence-loop")).hasNoIncident();
     const second = seen["senior:scope-classify"][1];
     assert(second, "the classifier re-runs after the answer");
-    assertEquals(second.scopeAnswer, "MVP scope agreed");
+    assert(typeof second.scopeAnswer === "string" && second.scopeAnswer.startsWith("MVP scope agreed"), "the answer text leads");
+    // The answered ruling keeps its context: the scope question (affected issue + material marker) it decided.
+    assert(second.scopeAnswer.includes("Ruling context"), "the answered ruling carries its question context");
+    assert(second.scopeAnswer.includes("Scope integrity:"), "the decided question rides with the answer");
     assertEquals(second.scopeAnsweredBy, expected);
     assertEquals(second.autoMerge, true, "the classifier sees autoMerge");
   });
@@ -232,7 +235,7 @@ test("#1109: a review agent forging scopeAnsweredBy/scopeAnswer cannot launder a
   assertThatInstance(engine, byProcessId("convergence-loop")).hasNoIncident();
   const second = seen["senior:scope-classify"][1];
   assertEquals(second?.scopeAnsweredBy, "agent", "provenance survives intervening agent tasks");
-  assertEquals(second?.scopeAnswer, "MVP scope agreed", "the answer survives intervening agent tasks");
+  assert(second?.scopeAnswer?.startsWith("MVP scope agreed\n\n---\nRuling context"), "the answer and its ruling context survive intervening agent tasks");
 });
 
 for (const forger of ["senior:scope-classify", "senior:pr-review"] as const) {
@@ -275,4 +278,41 @@ test("#1109: a rewordable block followed by a non-rewordable one that OMITS scop
   assertEquals(completions(engine, "persist-escalation-scope"), 1, "the second (non-rewordable) block escalates");
   const esc = seen["pr.persist-escalation"].at(-1);
   assert(String(esc?.question).startsWith("Scope integrity: "), `scope question carries the marker: ${JSON.stringify(esc?.question)}`);
+});
+
+// ── Issue #1704: typed closing-scope requests route through the canonical scope ruling ───────────
+
+for (const [who, expected] of [["operator", "operator"], ["agent", "agent"]] as const) {
+  test(`#1704: a review agent's typed scope request, ${who}-answered, reaches the classifier as a scope answer (scopeAnsweredBy=${expected})`, async () => {
+    const { engine, seen } = await boot({
+      "senior:pr-review": [
+        { status: "needs_input", summary: "scope?", question: "May this keep Closes #1960?", scopeRulingIssue: 1960, scopeRulingRemainder: "three harnesses deferred", scopeRulingEvidence: "harness B\nharness C" },
+        { status: "converged", summary: "done" },
+      ],
+      // Mirrors the real worker's contract: a typed request opens a scope escalation (scopePending).
+      "pr.persist-escalation": (job) => (job.variables.scopeRulingIssue != null ? { escalated: true, scopePending: true, scopeRulingIssue: null, scopeRulingRemainder: null, scopeRulingEvidence: null } : { escalated: true }),
+      "pr.answer-escalation": { answeredBy: who },
+    });
+    assertEquals(seen["pr.persist-escalation"][0]?.scopeRulingIssue, 1960, "the typed request reaches persist-escalation");
+    assertEquals(seen["pr.persist-escalation"][0]?.scopeRulingEvidence, "harness B\nharness C");
+    const open = await engine.openUserTasks();
+    assertEquals(open.length, 1);
+    await engine.completeUserTask(open[0].userTaskKey, { answer: "Close it; the rest is a non-goal" });
+    assertThatInstance(engine, byProcessId("convergence-loop")).hasNoIncident();
+    const cls = seen["senior:scope-classify"][0];
+    assert(cls, "the scope gate evaluates after the ruling");
+    assert(cls.scopeAnswer?.startsWith("Close it; the rest is a non-goal\n\n---\nRuling context"), "the ruling carries its decided question");
+    assertEquals(cls.scopeAnsweredBy, expected, "provenance comes from the completer identity, never text");
+  });
+}
+
+test("#1704: a free-form (untyped) needs_input answer is never promoted to a scope answer", async () => {
+  const { engine, seen } = await boot({
+    "senior:pr-review": [{ status: "needs_input", summary: "?", question: "Can I keep Closes #1960?" }, { status: "converged", summary: "done" }],
+    "pr.answer-escalation": { answeredBy: "operator" },
+  });
+  const open = await engine.openUserTasks();
+  await engine.completeUserTask(open[0].userTaskKey, { answer: "yes" });
+  assertThatInstance(engine, byProcessId("convergence-loop")).hasNoIncident();
+  assertEquals(seen["senior:scope-classify"][0]?.scopeAnswer ?? null, null);
 });

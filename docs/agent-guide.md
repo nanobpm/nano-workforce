@@ -977,7 +977,7 @@ and nwf never infers a dependency you did not write. The tested example is
 2. **Preview.** `c8ctl nwf graph plan --body @intent.json` is pure: nothing is stored. Check the
    `roots`, `leaves`, per-issue `after`, `depthGroups` and `longestChain` against the request, and
    show the operator `sideEffects` (one `senior:feature` agent run and one `converge-merge` per
-   issue). For the example it returns digest `775077d0d001`, depth groups
+   issue). For the example it returns digest `4efb0f70c76c`, depth groups
    `[1552,1553,1554] [1555,1556] [1557,1558] [1559,1560,1561] [1562] [1563]` and longest chain
    `1552 → 1555 → 1557 → 1561 → 1562 → 1563`.
 3. **Correct.** An invalid intent is a `400` whose `errors.items[]` carry a stable `code`, the input
