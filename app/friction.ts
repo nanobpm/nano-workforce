@@ -323,6 +323,9 @@ export interface FrictionSignal {
   excerpt: string;
   /** When the signal really happened (issue #1382), ISO; null when the source carries no time. */
   occurredAt?: string | null;
+  /** When this app first collected the signal (its stored `created_at`), ISO; the age fallback for a
+   *  signal without `occurredAt` (issue #1831), so fresh overflow is never aged by a historical window. */
+  firstSeenAt?: string | null;
 }
 
 /** Normalise a source timestamp to a canonical ISO instant (so SQL string comparison orders it), or null. */
@@ -1214,7 +1217,8 @@ export function frictionLagMs(watermark: string | null, now: Date): number | nul
 }
 
 /** Pure: split stranded signals into those still young enough to carry and those aged out (#1831).
- *  A signal's age is its `occurredAt`, else `fallbackStart` (its sweep's window start). */
+ *  A signal's age is its `occurredAt`, else its `firstSeenAt` (when it was first collected), else
+ *  `fallbackStart` (its sweep's window start). */
 export function splitExpiredCarry(
   signals: readonly FrictionSignal[],
   fallbackStart: string,
@@ -1224,7 +1228,7 @@ export function splitExpiredCarry(
   const expired: FrictionSignal[] = [];
   const cutoff = Date.parse(cutoffIso);
   for (const s of signals) {
-    const at = Date.parse(s.occurredAt ?? fallbackStart);
+    const at = Date.parse(s.occurredAt ?? s.firstSeenAt ?? fallbackStart);
     (Number.isFinite(at) && at < cutoff ? expired : kept).push(s);
   }
   return { kept, expired };
@@ -1374,11 +1378,11 @@ function strandedRows(query: (sql: string, params: unknown[]) => FrictionSweepRo
 function strandedSignals(data: DataLayer, sweepKeys: readonly string[]): FrictionSignal[] {
   const rows = data
     .source()
-    .db.all<{ id: string; kind: SignalKind; run_key: string; run_url: string | null; fingerprint: string; excerpt: string; occurred_at: string | null }>(
-      `SELECT id, kind, run_key, run_url, fingerprint, excerpt, occurred_at FROM friction_signals WHERE sweep_key IN (${sweepKeys.map(() => "?").join(",")}) ORDER BY id`,
+    .db.all<{ id: string; kind: SignalKind; run_key: string; run_url: string | null; fingerprint: string; excerpt: string; occurred_at: string | null; created_at: string | null }>(
+      `SELECT id, kind, run_key, run_url, fingerprint, excerpt, occurred_at, created_at FROM friction_signals WHERE sweep_key IN (${sweepKeys.map(() => "?").join(",")}) ORDER BY id`,
       [...sweepKeys],
     );
-  return rows.map((r) => ({ id: r.id, kind: r.kind, runKey: r.run_key, runUrl: r.run_url, fingerprint: r.fingerprint, excerpt: r.excerpt, occurredAt: r.occurred_at }));
+  return rows.map((r) => ({ id: r.id, kind: r.kind, runKey: r.run_key, runUrl: r.run_url, fingerprint: r.fingerprint, excerpt: r.excerpt, occurredAt: r.occurred_at, firstSeenAt: r.created_at }));
 }
 
 async function collectFrictionOnce(deps: CollectDeps): Promise<CollectResult> {
@@ -1675,7 +1679,7 @@ async function collectFrictionOnce(deps: CollectDeps): Promise<CollectResult> {
     let from: string | null = null;
     for (const s of shown) {
       if (!strandedIds.has(s.id)) continue;
-      const at = s.occurredAt ?? fallbackStartOf.get(s.id) ?? windowStart;
+      const at = s.occurredAt ?? s.firstSeenAt ?? fallbackStartOf.get(s.id) ?? windowStart;
       if (from === null || at < from) from = at;
     }
     return from !== null && from < windowStart ? from : windowStart;
@@ -1821,7 +1825,7 @@ async function collectFrictionOnce(deps: CollectDeps): Promise<CollectResult> {
       for (const s of carried) {
         t.exec(
           "INSERT OR IGNORE INTO friction_signals (id, sweep_key, kind, run_key, run_url, fingerprint, excerpt, created_at, occurred_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-          [s.id, carryKey, s.kind, s.runKey, s.runUrl, s.fingerprint, s.excerpt, at, s.occurredAt ?? null],
+          [s.id, carryKey, s.kind, s.runKey, s.runUrl, s.fingerprint, s.excerpt, s.firstSeenAt ?? at, s.occurredAt ?? null],
         );
       }
     }

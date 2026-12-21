@@ -58,6 +58,16 @@ test("splitExpiredCarry ages out by occurredAt, else the sweep start", () => {
   assertEquals(expired.map((s) => s.id), ["old", "nul"]);
 });
 
+test("splitExpiredCarry ages a timestamp-less signal by its first-seen time, not a historical sweep start (#1831)", () => {
+  // Catch-up: the carry sweep's window start is 48h old, but this incident/failed job was first
+  // collected just now, so it must be carried rather than expired before the analyst sees it.
+  const fresh: FrictionSignal = { ...sig("inc", "a", null), firstSeenAt: "2026-01-03T00:00:00.000Z" };
+  const stale: FrictionSignal = { ...sig("job", "b", null), firstSeenAt: "2026-01-01T00:00:00.000Z" };
+  const { kept, expired } = splitExpiredCarry([fresh, stale], "2026-01-01T00:00:00.000Z", "2026-01-02T00:00:00.000Z");
+  assertEquals(kept.map((s) => s.id), ["inc"]);
+  assertEquals(expired.map((s) => s.id), ["job"]);
+});
+
 test("collapseExpired renders one count line per group, largest first", () => {
   const out = collapseExpired([sig("1", "a", null), sig("2", "b", null), sig("3", "b", null)]).split("\n");
   assertEquals(out.length, 2);
