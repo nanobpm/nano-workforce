@@ -2,7 +2,7 @@
 // no follow-ups, surface a remainder lost to a not-planned follow-up.
 import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
-import { decideSplitParent, type IssueClosure, isSplitRunCurrent, listMergedSplitRuns, pollSplitParents, SPLIT_PARENT_MAX_PER_PASS, SPLIT_PARENT_RECHECK_MS, type SplitParentRun } from "./splitParents.ts";
+import { decideSplitParent, type IssueClosure, isSplitRunCurrent, listMergedSplitRuns, pollSplitParents, SPLIT_PARENT_MAX_PER_PASS, SPLIT_PARENT_RECHECK_MS, type SplitParentRun, splitParentStore } from "./splitParents.ts";
 import { defaultPrMergedAt } from "./followUpGithub.ts";
 
 const run = (followUps: string[]): SplitParentRun => ({ feature_key: "o/r#969", repo: "o/r", issue_number: 969, pr_key: "o/r#1442", followUps });
@@ -704,4 +704,52 @@ test("#1768 review: a redispatch during the write-ahead reservation raises no ta
   f.deps.engine = { createInstance: async () => (created++, { processInstanceKey: "1" }) } as any;
   assertEquals((await pollSplitParents(f.deps)).raised, []);
   assertEquals(created, 0);
+});
+
+test("#1781: a growing lost follow-up set refreshes the live task's question instead of raising a second task", async () => {
+  const rows: Record<string, unknown>[] = [];
+  const table = {
+    findOne: async (w: Record<string, unknown>) => rows.find((r) => Object.entries(w).every(([k, v]) => r[k] === v)) ?? null,
+    insert: async (r: Record<string, unknown>) => {
+      if (r.job_key !== null && rows.some((x) => x.feature_key === r.feature_key && x.job_key === r.job_key)) throw new Error("UNIQUE");
+      rows.push(r);
+    },
+  };
+  const closures = new Map<string, IssueClosure>([["o/r#71", notPlanned], ["o/r#72", open]]);
+  let created = 0;
+  // biome-ignore lint/suspicious/noExplicitAny: test double for the engine seam
+  const engine: any = { createInstance: async () => ({ processInstanceKey: String(++created) }) };
+  const t = 1_000;
+  let now = t;
+  const deps = {
+    listRuns: async (): Promise<SplitParentRun[]> => [{ feature_key: "o/r#7", repo: "o/r", issue_number: 7, pr_key: "o/r#70", followUps: ["o/r#71", "o/r#72"] }],
+    issueClosure: async (_r: string, n: number): Promise<IssueClosure> => (n === 7 ? open : (closures.get(`o/r#${n}`) ?? null)),
+    reopenedAt: async () => 0,
+    liveOwner: async () => false,
+    openSubIssues: async (): Promise<readonly string[] | null> => [],
+    prMergedAt: async () => 1,
+    stillCurrent: () => true,
+    closeIssue: async () => {},
+    commentIssue: async () => {},
+    hasComment: async () => false,
+    engine,
+    store: splitParentStore(table),
+    slaTimeout: "PT24H",
+    now: () => now,
+    checked: new Map<string, number>(),
+    log: () => {},
+  };
+  assertEquals((await pollSplitParents(deps)).raised, ["o/r#7"]);
+  const questions = () => rows.filter((r) => r.feature_key === "1").map((r) => String(r.question));
+  assertEquals(questions().length, 1);
+  closures.set("o/r#72", notPlanned);
+  now += SPLIT_PARENT_RECHECK_MS + 1;
+  assertEquals((await pollSplitParents(deps)).raised, []);
+  assertEquals(created, 1);
+  assertEquals(questions().length, 2);
+  assert(questions()[1]?.includes("o/r#72"));
+  // Unchanged state: no further append.
+  now += SPLIT_PARENT_RECHECK_MS + 1;
+  await pollSplitParents(deps);
+  assertEquals(questions().length, 2);
 });

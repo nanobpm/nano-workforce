@@ -16,6 +16,7 @@
 // Only runs whose PR's follow-up harvest has COMPLETED are considered, so "zero follow-ups" is a fact,
 // never a harvest still in flight.
 
+import { createHash } from "node:crypto";
 import type { EngineClient } from "@nanobpm/urban";
 import { parseIssue } from "./issueParse.ts";
 import { orphanWindowKeys } from "./orphanPrSweep.ts";
@@ -143,7 +144,12 @@ export interface SplitParentDeps {
   store: {
     has(fingerprint: string): Promise<boolean>;
     reserve(fingerprint: string): Promise<void>;
-    record(processInstanceKey: string, question: string): Promise<void>;
+    record(processInstanceKey: string, question: string, fingerprint?: string): Promise<void>;
+    /** Coalesce into the LIVE task raised under `fingerprint` (a window key): when its question changed
+     *  (e.g. the lost follow-up set grew within the SLA), append the new question to that task's inbox
+     *  row instead of raising a second task (#1781). Returns whether a refresh was written; a task with
+     *  no recorded instance link (or an unchanged question) is a no-op. */
+    refresh?(fingerprint: string, question: string): Promise<boolean>;
   };
   /** SLA for the raised human task. */
   slaTimeout: string;
@@ -253,7 +259,13 @@ export async function pollSplitParents(deps: SplitParentDeps): Promise<{ closed:
         // Window-keyed dedupe (the orphan-PR sweep's pattern): a live task (raised this or the previous
         // SLA window) is not duplicated, but one whose SLA expired unanswered is re-armed.
         const keys = orphanWindowKeys(d.fingerprint, now, isoDurationToMs(deps.slaTimeout, "PT24H"));
-        if ((await deps.store.has(keys.current)) || (await deps.store.has(keys.previous))) continue;
+        const live = (await deps.store.has(keys.current)) ? keys.current : (await deps.store.has(keys.previous)) ? keys.previous : null;
+        if (live !== null) {
+          // Coalesce: a live task for the same parent/reason gets the updated question (e.g. a second
+          // follow-up lost within the SLA) rather than a duplicate task (#1781).
+          if (deps.store.refresh && (await deps.store.refresh(live, d.question))) log(`split parents: refreshed the live task for ${run.feature_key}`);
+          continue;
+        }
         // Write-ahead: claim the fingerprint durably FIRST (fail closed — a failed claim raises nothing).
         await deps.store.reserve(keys.current);
         // Re-check the incarnation after the (async) reservation: never raise a task for a superseded run.
@@ -263,7 +275,7 @@ export async function pollSplitParents(deps: SplitParentDeps): Promise<{ closed:
           variables: { question: d.question, escalationAssignee: null, escalationSlaTimeout: deps.slaTimeout, resolution: null, answer: null },
         });
         out.raised.push(run.feature_key);
-        await deps.store.record(String(created.processInstanceKey), d.question).catch((e) => log(`split parents: inbox row for ${run.feature_key} failed: ${String(e)}`));
+        await deps.store.record(String(created.processInstanceKey), d.question, keys.current).catch((e) => log(`split parents: inbox row for ${run.feature_key} failed: ${String(e)}`));
       }
     } catch (err) {
       log(`split parents: ${run.feature_key}: ${err instanceof Error ? err.message : String(err)}`);
@@ -275,6 +287,14 @@ export async function pollSplitParents(deps: SplitParentDeps): Promise<{ closed:
 /** The `feature_escalations.feature_key` under which raised fingerprints are recorded (as `job_key`). */
 export const SPLIT_PARENT_LEDGER_KEY = "split-parent-settle";
 
+/** Ledger keys linking a raised window key to its instance, and marking questions already shown on it. */
+export const SPLIT_PARENT_LINK_KEY = "split-parent-instance";
+export const SPLIT_PARENT_QUESTION_KEY = "split-parent-question";
+
+function questionMark(instanceKey: string, question: string): string {
+  return `${instanceKey}:${createHash("sha256").update(question).digest("hex").slice(0, 16)}`;
+}
+
 /** The canonical durable store over the append-only `feature_escalations` log (same shape as the
  *  orphan-PR sweep's): a question row keyed on the instance (the Tasks inbox enrichment), plus a
  *  ledger row whose UNIQUE(feature_key, job_key) dedupes the fingerprint. */
@@ -284,8 +304,24 @@ export function splitParentStore(table: { findOne(where: Record<string, unknown>
     reserve: async (fp) => {
       await table.insert({ feature_key: SPLIT_PARENT_LEDGER_KEY, question: "", created_at: new Date().toISOString(), job_key: fp });
     },
-    record: async (instanceKey, question) => {
+    record: async (instanceKey, question, fp) => {
       await table.insert({ feature_key: instanceKey, question, created_at: new Date().toISOString(), job_key: null });
+      if (fp === undefined) return;
+      // Link the window key to its instance, and mark this question as shown, so a later pass can
+      // coalesce a changed question into the live task (#1781).
+      await table.insert({ feature_key: SPLIT_PARENT_LINK_KEY, question: instanceKey, created_at: new Date().toISOString(), job_key: fp });
+      await table.insert({ feature_key: SPLIT_PARENT_QUESTION_KEY, question: "", created_at: new Date().toISOString(), job_key: questionMark(instanceKey, question) });
+    },
+    refresh: async (fp, question) => {
+      const link = await table.findOne({ feature_key: SPLIT_PARENT_LINK_KEY, job_key: fp });
+      const instanceKey = link && typeof link === "object" ? Reflect.get(link, "question") : undefined;
+      if (typeof instanceKey !== "string" || instanceKey === "") return false;
+      const mark = questionMark(instanceKey, question);
+      if (await table.findOne({ feature_key: SPLIT_PARENT_QUESTION_KEY, job_key: mark })) return false;
+      // Mark first (UNIQUE dedupes a concurrent pass), then append: the newest row is the live question.
+      await table.insert({ feature_key: SPLIT_PARENT_QUESTION_KEY, question: "", created_at: new Date().toISOString(), job_key: mark });
+      await table.insert({ feature_key: instanceKey, question, created_at: new Date().toISOString(), job_key: null });
+      return true;
     },
   };
 }
