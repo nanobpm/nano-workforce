@@ -292,6 +292,29 @@ test("#1308 an auto-approved follow-up re-checks the repo config at dispatch: au
   });
 });
 
+test("#1308 a legacy approval (reason NULL) is re-checked, and requeueing reopens a COMPLETED review task", async () => {
+  await withData(async (data) => {
+    await seedMergedPr(data, 7);
+    const fake = fakeGithub({ body: "Follow-up: #12, #13" });
+    let policy = "task";
+    const { deps: d, started, instances } = deps(fake, { repoPolicy: async () => policy });
+    await pollFollowUps(data, d);
+    assertEquals(instances.length, 1);
+    // The operator dispatched both; #13 then reverts to a pre-#1308 policy approval (reason NULL).
+    recordReviewDecisions(data, "o/r#7", { dispatch: "#12, #13", hold: "", close: "" }, NOW);
+    data.source().db.run("UPDATE followups SET reason = NULL WHERE issue_ref = 'o/r#13'");
+    policy = "off";
+    await pollFollowUps(data, d);
+    // The operator's approval still starts; the ambiguous legacy row fails closed back to review.
+    assertEquals(started.map((x) => x.split("@")[0]), ["o/r#12"]);
+    assertEquals(followUpsForPr(data, "o/r#7").find((r) => r.issue_ref === "o/r#13")?.status, "review");
+    // The completed review task was reopened, so the requeued row gets a fresh human task (once).
+    await pollFollowUps(data, d);
+    await pollFollowUps(data, d);
+    assertEquals(instances.length, 2);
+  });
+});
+
 test("#1308 one issue named by two merged PRs in the same pass is dispatched exactly once", async () => {
   await withData(async (data) => {
     await seedMergedPr(data, 7);
