@@ -1,3 +1,9 @@
+## [0.320.2](https://github.com/nanobpm/nano-workforce/compare/v0.320.1...v0.320.2) (2026-12-21)
+
+### Performance Improvements
+
+* **locks:** index repo_locks so polling and cleanup skip retained tombstones ([#1783](https://github.com/nanobpm/nano-workforce/issues/1783)) ([6e051cd](https://github.com/nanobpm/nano-workforce/commit/6e051cd8744fbd39ab6955930530cd8f40aa0676)), closes [#1394](https://github.com/nanobpm/nano-workforce/issues/1394)
+
 ## [0.320.1](https://github.com/nanobpm/nano-workforce/compare/v0.320.0...v0.320.1) (2026-12-20)
 
 ### Bug Fixes
