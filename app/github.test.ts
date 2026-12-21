@@ -3,7 +3,9 @@
 // the merge-exclusion graph. Force the token transport and stub `globalThis.fetch`.
 import { test } from "node:test";
 import { assert, assertEquals, assertRejects, assertStringIncludes } from "#test-assert";
-import { BaseBranchMustExistError, fetchPrCommitShas, cancelPendingAutoMerge, nativeMergeArmed, fetchDraftHold, fetchIsDraft, fetchIsDraftOrThrow, outstandingRequiredChecks, checkConclusions, fetchDefaultBranch, HARD_FAILURE_CONCLUSIONS, resetDefaultBranchCache, checkGateConclusions, hasCopilotWorkStarted, classifyBlockedCause, copilotWorkStartedSince, classifyMergeability, classifyPrLiveness, coalesceTitle, compareCommits, createPullRequest, ensureBaseBranch, ensurePromotionPr, failingCheckNames, fetchBranchHead, fetchIssueLabels, fetchIssueTitle, fetchPrFiles, fetchPrHead, fetchPrReviews, readGithubJson, isNotAPullRequestError, listOpenIssues, logExcerpt, annotationExcerpt, fetchMergeGroupFailures, fetchTrialMergeAlone, isMergeGroupFailureConclusion, restMergeView, listPrsForHead, markPullRequestReady, resolveReviewThread, THREAD_PROBE_FAILED, updateBranchRef, type GhReview, type Mergeability, type PrState } from "./github.ts";
+import { BaseBranchMustExistError, fetchPrCommitShas,
+  prBaseRewritten,
+  prHeadRewritten, cancelPendingAutoMerge, nativeMergeArmed, fetchDraftHold, fetchIsDraft, fetchIsDraftOrThrow, outstandingRequiredChecks, checkConclusions, fetchDefaultBranch, HARD_FAILURE_CONCLUSIONS, resetDefaultBranchCache, checkGateConclusions, hasCopilotWorkStarted, classifyBlockedCause, copilotWorkStartedSince, classifyMergeability, classifyPrLiveness, coalesceTitle, compareCommits, createPullRequest, ensureBaseBranch, ensurePromotionPr, failingCheckNames, fetchBranchHead, fetchIssueLabels, fetchIssueTitle, fetchPrFiles, fetchPrHead, fetchPrReviews, readGithubJson, isNotAPullRequestError, listOpenIssues, logExcerpt, annotationExcerpt, fetchMergeGroupFailures, fetchTrialMergeAlone, isMergeGroupFailureConclusion, restMergeView, listPrsForHead, markPullRequestReady, resolveReviewThread, THREAD_PROBE_FAILED, updateBranchRef, type GhReview, type Mergeability, type PrState } from "./github.ts";
 import { classifyGithubError } from "./githubTransient.ts";
 import { DEFAULT_MERGE_PROTOCOL, type MergeProtocol, type RequiredCheck } from "./mergeProtocol.ts";
 
@@ -2572,15 +2574,16 @@ test("logExcerpt drops a TAP Subtest heading whose result is ok, keeps a failing
 });
 
 // Issue #1777: the commit-list transport that binds dead-end landing evidence.
-function commitsFetch(commitPages: unknown[], events: unknown[] | unknown = [], status = 200) {
+function commitsFetch(commitPages: unknown[], events: unknown = timeline(0), status = 200) {
   return (url: string | URL | Request): Promise<Response> => {
     const u = new URL(String(url));
     if (status !== 200) return Promise.resolve(new Response("{}", { status }));
     const page = Number(u.searchParams.get("page") ?? "1");
-    if (u.pathname.endsWith("/events")) return Promise.resolve(new Response(JSON.stringify(page === 1 ? events : []), { status: 200 }));
+    if (u.pathname.endsWith("/graphql")) return Promise.resolve(new Response(JSON.stringify(events), { status: 200 }));
     return Promise.resolve(new Response(JSON.stringify(commitPages[page - 1] ?? []), { status: 200 }));
   };
 }
+const timeline = (n: unknown) => ({ data: { repository: { pullRequest: { timelineItems: { totalCount: n } } } } });
 const shaN = (i: number) => i.toString(16).padStart(40, "0");
 const commitPage = (from: number, n: number) => Array.from({ length: n }, (_, i) => ({ sha: shaN(from + i) }));
 
@@ -2609,8 +2612,38 @@ test("#1777 fetchPrCommitShas: an unreadable response throws (the caller fails c
 
 test("#1777 fetchPrCommitShas: a force-pushed PR (or malformed event history) yields no evidence", async () => {
   const pages = [commitPage(0, 2)];
-  assertEquals(await withTokenFetch(commitsFetch(pages, [{ event: "head_ref_force_pushed" }]) as typeof fetch, () => fetchPrCommitShas("o/r", 1, "t")), null);
-  assertEquals(await withTokenFetch(commitsFetch(pages, [{ nope: 1 }]) as typeof fetch, () => fetchPrCommitShas("o/r", 1, "t")), null);
+  assertEquals(await withTokenFetch(commitsFetch(pages, timeline(1)) as typeof fetch, () => fetchPrCommitShas("o/r", 1, "t")), null);
+  assertEquals(await withTokenFetch(commitsFetch(pages, timeline("1")) as typeof fetch, () => fetchPrCommitShas("o/r", 1, "t")), null);
   assertEquals(await withTokenFetch(commitsFetch(pages, { message: "x" }) as typeof fetch, () => fetchPrCommitShas("o/r", 1, "t")), null);
-  assertEquals((await withTokenFetch(commitsFetch(pages, [{ event: "merged" }]) as typeof fetch, () => fetchPrCommitShas("o/r", 1, "t")))?.length, 2);
+  assertEquals((await withTokenFetch(commitsFetch(pages, timeline(0)) as typeof fetch, () => fetchPrCommitShas("o/r", 1, "t")))?.length, 2);
+});
+
+// Review: REST issue-events never lists base force-pushes, so the reader must use the GraphQL
+// timeline (BaseRefForcePushedEvent / HeadRefForcePushedEvent) and fail closed when unreadable.
+function timelineFetch(respond: (itemType: string) => unknown, seen: string[] = []) {
+  return async (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const u = new URL(String(url));
+    if (!u.pathname.endsWith("/graphql")) return new Response("{}", { status: 404 });
+    const q = String(JSON.parse(String(init?.body ?? "{}")).query ?? "");
+    const itemType = /itemTypes:\[(\w+)\]/.exec(q)?.[1] ?? "";
+    seen.push(itemType);
+    return new Response(JSON.stringify(respond(itemType)), { status: 200 });
+  };
+}
+
+test("#1777 prBaseRewritten: reads BaseRefForcePushedEvent from the GraphQL timeline, not REST events", async () => {
+  const seen: string[] = [];
+  const f = timelineFetch((t) => timeline(t === "BASE_REF_FORCE_PUSHED_EVENT" ? 2 : 0), seen);
+  assertEquals(await withTokenFetch(f as typeof fetch, () => prBaseRewritten("o/r", 1, "t")), true);
+  assertEquals(seen, ["BASE_REF_FORCE_PUSHED_EVENT"]);
+  assertEquals(await withTokenFetch(timelineFetch(() => timeline(0)) as typeof fetch, () => prBaseRewritten("o/r", 1, "t")), false);
+});
+
+test("#1777 prBaseRewritten / prHeadRewritten: unreadable timeline fails closed", async () => {
+  for (const bad of [{}, { data: null }, timeline(null), timeline(-1), timeline(1.5)]) {
+    assertEquals(await withTokenFetch(timelineFetch(() => bad) as typeof fetch, () => prBaseRewritten("o/r", 1, "t")), null);
+    assertEquals(await withTokenFetch(timelineFetch(() => bad) as typeof fetch, () => prHeadRewritten("o/r", 1, "t")), null);
+  }
+  await assertRejects(() => withTokenFetch(timelineFetch(() => ({ errors: [{ message: "boom" }] })) as typeof fetch, () => prBaseRewritten("o/r", 1, "t")));
+  assertEquals(await withTokenFetch(timelineFetch(() => timeline(1)) as typeof fetch, () => prBaseRewritten("o/r", 1, "")), null);
 });

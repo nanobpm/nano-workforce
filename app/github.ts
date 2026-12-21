@@ -3133,13 +3133,13 @@ export async function fetchPrCommitShas(repo: string, number: number, token: str
 }
 
 /** Whether a PR's head branch was ever force-pushed while the PR existed (a `head_ref_force_pushed`
- * issue event), or `null` when the event history is unreadable/malformed. Issue #1777. */
+ * timeline event), or `null` when the event history is unreadable/malformed. Issue #1777. */
 export function prHeadRewritten(repo: string, number: number, token: string): Promise<boolean | null> {
   return prRefRewritten(repo, number, token, "head_ref_force_pushed");
 }
 
-/** Whether a PR's BASE branch was force-pushed while the PR existed (a `base_ref_force_pushed` issue
- * event), or `null` when unreadable. A stacked child whose parent was rewritten (M-A-B → M-A) after the
+/** Whether a PR's BASE branch was force-pushed while the PR existed (a GraphQL `BaseRefForcePushedEvent`
+ * timeline item), or `null` when unreadable. A stacked child whose parent was rewritten (M-A-B → M-A) after the
  * child PR opened sits on dropped parent commits its reviewers never saw as its own (issue #1777). */
 export function prBaseRewritten(repo: string, number: number, token: string): Promise<boolean | null> {
   return prRefRewritten(repo, number, token, "base_ref_force_pushed");
@@ -3151,38 +3151,45 @@ async function prRefRewritten(
   token: string,
   event: "head_ref_force_pushed" | "base_ref_force_pushed",
 ): Promise<boolean | null> {
-  const path = `repos/${repo}/issues/${number}/events?per_page=100`;
-  let pages: unknown;
+  // The REST issue-events API surfaces only HEAD force-pushes, never base ones, so a REST read would
+  // answer `false` for a rewritten base and let dropped parent commits replay (issue #1777 review).
+  // The GraphQL timeline carries BOTH event types; `totalCount` over the filtered timeline needs no
+  // pagination, so absence is proven by a single read. Anything unreadable fails closed (`null`).
+  const itemType = event === "head_ref_force_pushed" ? "HEAD_REF_FORCE_PUSHED_EVENT" : "BASE_REF_FORCE_PUSHED_EVENT";
+  const [owner, name] = repo.split("/");
+  if (!owner || !name) return null;
+  const query = `query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){timelineItems(itemTypes:[${itemType}]){totalCount}}}}`;
+  let payload: unknown;
   if (await useGh()) {
-    pages = JSON.parse(await runGh(["api", "--paginate", "--slurp", path, "-H", "Accept: application/vnd.github+json"], { site: "github.pr-events" }));
+    payload = JSON.parse(
+      await runGh(["api", "graphql", "-f", `query=${query}`, "-f", `o=${owner}`, "-f", `r=${name}`, "-F", `n=${number}`], { site: "github.pr-events" }),
+    );
+    throwOnGraphqlErrors(payload);
   } else if (token) {
-    const all: unknown[] = [];
-    for (let page = 1; ; page++) {
-      if (page > 10) return null; // unbounded history: cannot prove absence
-      const r = await githubFetch(`https://api.github.com/${path}&page=${page}`, {
-        site: "github.pr-events",
-        headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
-      });
-      if (!r.ok) throw await githubHttpErrorFrom(r);
-      const j: unknown = await r.json();
-      if (!Array.isArray(j)) return null;
-      all.push(j);
-      if (j.length < 100) break;
-    }
-    pages = all;
+    const r = await githubFetch("https://api.github.com/graphql", {
+      site: "github.pr-events",
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ query, variables: { o: owner, r: name, n: Number(number) } }),
+    });
+    if (!r.ok) throw await githubHttpErrorFrom(r);
+    payload = await r.json();
+    throwOnGraphqlErrors(payload, r.headers);
   } else {
     return null;
   }
-  if (!Array.isArray(pages)) return null;
-  for (const page of pages) {
-    if (!Array.isArray(page)) return null;
-    for (const e of page) {
-      const ev: unknown = e && typeof e === "object" && "event" in e ? e.event : undefined;
-      if (typeof ev !== "string") return null;
-      if (ev === event) return true;
-    }
+  const count = dig(payload, ["data", "repository", "pullRequest", "timelineItems", "totalCount"]);
+  if (typeof count !== "number" || !Number.isInteger(count) || count < 0) return null;
+  return count > 0;
+}
+
+function dig(v: unknown, path: string[]): unknown {
+  let cur: unknown = v;
+  for (const k of path) {
+    if (!cur || typeof cur !== "object" || !(k in cur)) return undefined;
+    cur = Reflect.get(cur, k);
   }
-  return false;
+  return cur;
 }
 
 /** A settled landability verdict, or `waiting` when GitHub hasn't determined it yet (or is
