@@ -252,6 +252,15 @@ function ingestUnsafe(db: SqliteDb, records: readonly unknown[], nowMs: number):
   return out;
 }
 
+/** Retention independent of ingest (PR #1827 review): the canonical poller runs this every pass so expired
+ * rows are removed even when no supervisor reports. Owned transaction; a busy DB defers to the next pass.
+ * Returns rows deleted (0 when deferred or the table is absent). */
+export function pruneHostMemoryOwned(db: SqliteDb, nowMs: number): number {
+  if (!hasTable(db, "host_memory_samples")) return 0;
+  const r = inOwnTransaction(db, () => pruneHostMemory(db, nowMs));
+  return r.ran ? r.value : 0;
+}
+
 /** Retention: delete samples older than the retention window. Returns rows deleted. */
 export function pruneHostMemory(db: SqliteDb, nowMs: number): number {
   const cutoff = new Date(nowMs - HOST_MEMORY_RETENTION_MS).toISOString();
@@ -305,6 +314,36 @@ function pressureRank(p: string | null): number {
 const maxOf = (a: number | null, b: number | null): number | null => (a === null ? b : b === null ? a : Math.max(a, b));
 const minOf = (a: number | null, b: number | null): number | null => (a === null ? b : b === null ? a : Math.min(a, b));
 
+/** One SQLite-aggregated bucket of a host's samples (see bucketRows). */
+export interface BucketRow {
+  bucket_ms: number;
+  n: number;
+  rss_max: number | null;
+  avail_min: number | null;
+  total_max: number | null;
+  swap_max: number | null;
+  swap_in_max: number | null;
+  swap_out_max: number | null;
+  /** Index into PRESSURE_LEVELS of the worst known pressure, or null. */
+  pressure_rank: number | null;
+  /** Count of samples with partial worker coverage. */
+  partial: number;
+}
+
+/** Aggregate a host's samples in [fromIso, toIso) into `bucketMs` buckets inside SQLite. */
+function bucketRows(db: SqliteDb, host: string, fromIso: string, toIso: string, bucketMs: number): BucketRow[] {
+  const rankCase = `CASE pressure ${PRESSURE_LEVELS.map((l, i) => `WHEN '${l}' THEN ${i}`).join(" ")} ELSE NULL END`;
+  return db.all<BucketRow>(
+    `SELECT (CAST(ROUND((julianday(sampled_at) - 2440587.5) * 86400000) AS INTEGER) / ?) * ? AS bucket_ms,
+            COUNT(*) AS n, MAX(worker_tree_rss_bytes) AS rss_max, MIN(available_bytes) AS avail_min, MAX(total_bytes) AS total_max,
+            MAX(swap_used_bytes) AS swap_max, MAX(swap_in_bytes_per_sec) AS swap_in_max, MAX(swap_out_bytes_per_sec) AS swap_out_max,
+            MAX(${rankCase}) AS pressure_rank,
+            SUM(CASE WHEN COALESCE(missing_worker_count, 0) > 0 OR worker_tree_rss_bytes IS NULL THEN 1 ELSE 0 END) AS partial
+     FROM host_memory_samples WHERE host = ? AND sampled_at >= ? AND sampled_at < ? GROUP BY bucket_ms ORDER BY bucket_ms`,
+    [bucketMs, bucketMs, host, fromIso, toIso],
+  );
+}
+
 /** Freshness of a host's latest sample. */
 export function hostFreshness(latestAt: string | null, nowMs: number): "live" | "stale" | "offline" {
   if (latestAt === null) return "offline";
@@ -315,7 +354,7 @@ export function hostFreshness(latestAt: string | null, nowMs: number): "live" | 
 /** Fold one host's samples (ascending) into fixed buckets over [fromMs, nowMs). Each bucket reports
  * only what was sampled inside it: worst-case values (max worker RSS, min available, max swap, worst
  * pressure). A bucket without samples is a gap — every value null, `samples: 0`. Pure. */
-export function bucketHostMemory(rows: readonly Row[], fromMs: number, nowMs: number, bucketMs: number): HostMemoryPoint[] {
+export function bucketHostMemory(rows: readonly BucketRow[], fromMs: number, nowMs: number, bucketMs: number): HostMemoryPoint[] {
   const start = Math.floor(fromMs / bucketMs) * bucketMs;
   const points: HostMemoryPoint[] = [];
   for (let t = start; t < nowMs; t += bucketMs) {
@@ -333,18 +372,19 @@ export function bucketHostMemory(rows: readonly Row[], fromMs: number, nowMs: nu
     });
   }
   for (const r of rows) {
-    const i = Math.floor((Date.parse(r.sampled_at) - start) / bucketMs);
+    const i = Math.floor((r.bucket_ms - start) / bucketMs);
     const p = points[i];
-    if (!p) continue;
-    p.samples++;
-    p.workerTreeRssBytesMax = maxOf(p.workerTreeRssBytesMax, r.worker_tree_rss_bytes);
-    p.availableBytesMin = minOf(p.availableBytesMin, r.available_bytes);
-    p.totalBytes = maxOf(p.totalBytes, r.total_bytes);
-    p.swapUsedBytesMax = maxOf(p.swapUsedBytesMax, r.swap_used_bytes);
-    p.swapInBytesPerSecMax = maxOf(p.swapInBytesPerSecMax, r.swap_in_bytes_per_sec);
-    p.swapOutBytesPerSecMax = maxOf(p.swapOutBytesPerSecMax, r.swap_out_bytes_per_sec);
-    if (pressureRank(r.pressure) > pressureRank(p.pressure)) p.pressure = r.pressure;
-    if ((r.missing_worker_count ?? 0) > 0 || r.worker_tree_rss_bytes === null) p.partial = true;
+    if (!p || r.n <= 0) continue;
+    p.samples += r.n;
+    p.workerTreeRssBytesMax = maxOf(p.workerTreeRssBytesMax, r.rss_max);
+    p.availableBytesMin = minOf(p.availableBytesMin, r.avail_min);
+    p.totalBytes = maxOf(p.totalBytes, r.total_max);
+    p.swapUsedBytesMax = maxOf(p.swapUsedBytesMax, r.swap_max);
+    p.swapInBytesPerSecMax = maxOf(p.swapInBytesPerSecMax, r.swap_in_max);
+    p.swapOutBytesPerSecMax = maxOf(p.swapOutBytesPerSecMax, r.swap_out_max);
+    const level = PRESSURE_LEVELS[r.pressure_rank ?? -1] ?? null;
+    if (pressureRank(level) > pressureRank(p.pressure)) p.pressure = level;
+    if (r.partial > 0) p.partial = true;
   }
   return points;
 }
@@ -355,14 +395,22 @@ export function hostMemorySummary(db: SqliteDb, opts: { since: HostMemoryRange; 
   const bucketMs = BUCKET_MS[opts.since];
   const fromMs = opts.nowMs - rangeMs;
   const fromIso = new Date(Math.floor(fromMs / bucketMs) * bucketMs).toISOString();
+  const nowIso = new Date(opts.nowMs).toISOString();
   const allHosts = db.all<{ host: string }>("SELECT DISTINCT host FROM host_memory_samples ORDER BY host").map((r) => r.host);
   const hosts = opts.host ? allHosts.filter((h) => h === opts.host) : allHosts;
   const out: HostMemoryHost[] = hosts.map((host) => {
     const latestRow = db.all<Row>("SELECT * FROM host_memory_samples WHERE host = ? ORDER BY sampled_at DESC LIMIT 1", [host])[0] ?? null;
-    const rows = db.all<Row>("SELECT * FROM host_memory_samples WHERE host = ? AND sampled_at >= ? ORDER BY sampled_at", [host, fromIso]);
-    const series = bucketHostMemory(rows, fromMs, opts.nowMs, bucketMs);
-    let peak: Row | null = null;
-    for (const r of rows) if (r.worker_tree_rss_bytes !== null && (peak === null || r.worker_tree_rss_bytes > (peak.worker_tree_rss_bytes ?? -1))) peak = r;
+    // History/peak are bounded by `nowMs` (accepted samples may be up to the skew allowance ahead) and
+    // aggregated in SQLite, so request-side allocation scales with buckets, not raw samples (PR #1827 review).
+    const series = bucketHostMemory(bucketRows(db, host, fromIso, nowIso, bucketMs), fromMs, opts.nowMs, bucketMs);
+    const peak =
+      db.all<{ worker_tree_rss_bytes: number; sampled_at: string }>(
+        `SELECT worker_tree_rss_bytes, sampled_at FROM host_memory_samples
+         WHERE host = ? AND sampled_at >= ? AND sampled_at < ? AND worker_tree_rss_bytes IS NOT NULL
+         ORDER BY worker_tree_rss_bytes DESC, sampled_at ASC LIMIT 1`,
+        [host, fromIso, nowIso],
+      )[0] ?? null;
+    const partialCoverage = series.some((p) => p.partial);
     const latestAt = latestRow?.sampled_at ?? null;
     return {
       host,
@@ -372,7 +420,7 @@ export function hostMemorySummary(db: SqliteDb, opts: { since: HostMemoryRange; 
       currentWorkerTreeRssBytes: latestRow?.worker_tree_rss_bytes ?? null,
       peakWorkerTreeRssBytes: peak?.worker_tree_rss_bytes ?? null,
       peakAt: peak?.sampled_at ?? null,
-      partialCoverage: rows.some((r) => (r.missing_worker_count ?? 0) > 0 || r.worker_tree_rss_bytes === null),
+      partialCoverage,
       sampledBuckets: series.filter((p) => p.samples > 0).length,
       missingBuckets: series.filter((p) => p.samples === 0).length,
       series,

@@ -12,6 +12,7 @@ import {
   ingestHostMemorySamples,
   parseHostMemoryRange,
   pruneHostMemory,
+  pruneHostMemoryOwned,
   validateHostMemorySample,
 } from "./hostMemory.ts";
 
@@ -134,35 +135,47 @@ test("ranges parse", () => {
 });
 
 test("buckets fold worst-case values and keep gaps null (never zero, never bridged)", () => {
-  const row = (minAgo: number, rss: number | null, avail: number, pressure: string | null, missing = 0) => ({
-    host: "worker-1",
-    sampled_at: at(minAgo),
-    source: "s",
-    total_bytes: 16_000,
-    available_bytes: avail,
-    worker_tree_rss_bytes: rss,
-    worker_count: 3,
-    missing_worker_count: missing,
-    swap_used_bytes: 0,
-    swap_in_bytes_per_sec: null,
-    swap_out_bytes_per_sec: 1,
-    pressure,
-    pressure_source: pressure ? "linux-psi" : null,
-  });
-  const pts = bucketHostMemory([row(9.5, 100, 900, "normal"), row(9.2, 300, 500, "critical"), row(1.5, 200, 700, null, 1)], NOW - 10 * 60_000, NOW, 60_000);
-  assertEquals(pts.length, 10);
-  assertEquals(pts[0]?.samples, 2);
-  assertEquals(pts[0]?.workerTreeRssBytesMax, 300); // the max sampled, never the sum
-  assertEquals(pts[0]?.availableBytesMin, 500);
-  assertEquals(pts[0]?.pressure, "critical");
-  assertEquals(pts[0]?.swapInBytesPerSecMax, null);
-  for (const gap of pts.slice(1, 8)) {
+  const db = hostMemoryDb(["worker-1"]);
+  ingestHostMemorySamples(
+    db,
+    [
+      sample({ sampledAt: at(9.5), workerTreeRssBytes: 100, availableBytes: 900, pressure: "normal", swapInBytesPerSec: null }),
+      sample({ sampledAt: at(9.2), workerTreeRssBytes: 300, availableBytes: 500, pressure: "critical", swapInBytesPerSec: null }),
+      sample({ sampledAt: at(1.5), workerTreeRssBytes: 200, availableBytes: 700, pressure: null, pressureSource: null, missingWorkerCount: 1 }),
+    ],
+    NOW,
+  );
+  const pts = hostMemorySummary(db, { since: "1h", nowMs: NOW }).hosts[0]?.series ?? [];
+  const idx = (minAgo: number) => pts.findIndex((p) => p.t === new Date(Math.floor((NOW - minAgo * 60_000) / 60_000) * 60_000).toISOString());
+  const first = pts[idx(9.5)];
+  assertEquals(first?.samples, 2);
+  assertEquals(first?.workerTreeRssBytesMax, 300); // the max sampled, never the sum
+  assertEquals(first?.availableBytesMin, 500);
+  assertEquals(first?.pressure, "critical");
+  assertEquals(first?.swapInBytesPerSecMax, null);
+  for (const gap of pts.slice(idx(9.5) + 1, idx(1.5))) {
     assertEquals(gap.samples, 0);
     assertEquals(gap.workerTreeRssBytesMax, null);
     assertEquals(gap.availableBytesMin, null);
   }
-  assertEquals(pts[8]?.partial, true);
-  assertEquals(pts[8]?.pressure, null);
+  assertEquals(pts[idx(1.5)]?.partial, true);
+  assertEquals(pts[idx(1.5)]?.pressure, null);
+  assertEquals(bucketHostMemory([], NOW - 10 * 60_000, NOW, 60_000).length, 10);
+});
+
+test("future samples (within skew) never reach history or peak", () => {
+  const db = hostMemoryDb(["worker-1"]);
+  ingestHostMemorySamples(db, [sample({ sampledAt: at(30), workerTreeRssBytes: 1_000 }), sample({ sampledAt: at(-4), workerTreeRssBytes: 99_000 })], NOW);
+  const h = hostMemorySummary(db, { since: "24h", nowMs: NOW }).hosts[0];
+  assertEquals(h?.peakWorkerTreeRssBytes, 1_000);
+  assertEquals(h?.series.reduce((n, p) => n + p.samples, 0), 1);
+});
+
+test("poller-side retention prunes without any new ingest", () => {
+  const db = hostMemoryDb(["worker-1"]);
+  ingestHostMemorySamples(db, [sample({ sampledAt: at(1) })], NOW);
+  assertEquals(pruneHostMemoryOwned(db, NOW + HOST_MEMORY_RETENTION_MS + 120_000), 1);
+  assertEquals(hostMemorySummary(db, { since: "30d", nowMs: NOW + HOST_MEMORY_RETENTION_MS + 120_000 }).hosts.length, 0);
 });
 
 test("summary reports latest, current and peak sampled RSS, coverage and gaps per host", () => {

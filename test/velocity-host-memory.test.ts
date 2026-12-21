@@ -114,3 +114,27 @@ test("mount fetches the canonical read and renders, then an error is shown on fa
   assert(host2.innerHTML.includes("Could not load host memory: HTTP 500"));
   stop2();
 });
+
+test("each history chart carries a timestamped data table with explicit missing values", () => {
+  const html = renderHostMemory(summary());
+  assert(html.includes("<summary>Data table</summary>"));
+  assert(html.includes('<th scope="col">Interval start (UTC)</th>'));
+  assert(html.includes("<td>—</td>")); // gap intervals are explicit, never zero
+});
+
+test("re-rendering restores focus to the selector that had it", async () => {
+  const s = summary();
+  let focused: string | null = null;
+  const sel = { dataset: { filter: "range" } };
+  const host = {
+    innerHTML: "",
+    clientWidth: 600,
+    ownerDocument: { activeElement: sel },
+    contains: (el: unknown) => el === sel,
+    querySelector: (q: string) => ({ focus: () => (focused = q) }),
+  };
+  const stop = mountHostMemory(host, { dataUrl: "http://localhost/x", pollMs: 1_000_000, fetch: async () => ({ ok: true, json: async () => s }) });
+  await new Promise((r) => setTimeout(r, 10));
+  assertEquals(focused, 'select[data-filter="range"]');
+  stop();
+});

@@ -8,6 +8,7 @@
 // and missing intervals are labelled.
 //
 // `renderHostMemory` is pure (no DOM) so it is unit-tested under Node; the module does no DOM work at load.
+import { renderChartTable } from "./capacity.js";
 import { chartWidthFor, esc, observeChartWidth, renderLineChartSvg } from "./chart.js";
 
 const POLL_MS = 30_000;
@@ -89,7 +90,7 @@ export function renderHostCard(h, since, width) {
       { name: "swap out (max)", values: h.series.map((p) => mibps(p.swapOutBytesPerSecMax)), cls: "alt", title: (i, v) => `${at(i)}: ${v} MiB/s out` },
     ]],
   ]
-    .map(([title, lines]) => `<section class="capacity-chart"><h4>${esc(title)}</h4>${renderLineChartSvg(times, lines, { label: `${h.host}: ${title}`, width, height: 180, points: times.length <= 60 })}</section>`)
+    .map(([title, lines]) => `<section class="capacity-chart"><h4>${esc(title)}</h4>${renderLineChartSvg(times, lines, { label: `${h.host}: ${title}`, width, height: 180, points: times.length <= 60 })}<details class="capacity-table"><summary>Data table</summary>${renderChartTable(`${h.host}: ${title}`, h.series.map((p) => p.t), lines, "Interval start (UTC)")}</details></section>`)
     .join("");
   const pressureRow = h.series.some((p) => p.pressure)
     ? `<p class="muted">Worst pressure per interval: ${h.series
@@ -129,12 +130,19 @@ export function mountHostMemory(host, opts = {}) {
   let seq = 0;
   let hostNames = [];
   let width = chartWidthFor(host);
+  // Replacing the markup must not drop keyboard focus off a selector (PR #1827 review): restore it.
+  function replace(html) {
+    const active = host.ownerDocument?.activeElement;
+    const key = active && host.contains?.(active) ? active.dataset?.filter : undefined;
+    host.innerHTML = html;
+    if (key) host.querySelector?.(`select[data-filter="${key}"]`)?.focus?.();
+  }
   function draw() {
     if (disposed || !body) return;
     const html = renderHostMemory(body, { width, host: sel.host, hostNames });
     if (html !== last) {
       last = html;
-      host.innerHTML = html;
+      replace(html);
     }
   }
   async function refresh() {
@@ -152,7 +160,7 @@ export function mountHostMemory(host, opts = {}) {
     } catch (e) {
       if (mine !== seq || disposed) return;
       const msg = esc(String(e?.message ?? e));
-      host.innerHTML = last = `<div class="velocity capacity host-memory"><p class="err">Could not load host memory: ${msg}</p></div>`;
+      replace((last = `<div class="velocity capacity host-memory"><p class="err">Could not load host memory: ${msg}</p></div>`));
       body = null;
     }
   }
