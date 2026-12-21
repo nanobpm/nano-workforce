@@ -31,6 +31,7 @@ export type RebaseFailureCategory =
   | "missing-workspace"
   | "transient"
   | "superseded"
+  | "policy-refusal"
   | "content-conflict"
   | "unknown";
 
@@ -54,10 +55,16 @@ export interface RebaseFailureEvidence {
 }
 
 const TRANSIENT_RE =
-  /\b(5\d\d|bad gateway|service unavailable|gateway time-?out|rate limit|secondary rate|econnreset|etimedout|eai_again|socket hang up|could not resolve host|connection (reset|refused|timed out)|network (error|is unreachable)|temporar(il)?y (unavailable|failure)|try again later|timed? ?out)\b/i;
+  /\b((?:http|status|error|code|returned)[:\s]+5\d\d|5\d\d (?:error|server error|internal server error)|internal server error|bad gateway|service unavailable|gateway time-?out|rate limit|secondary rate|econnreset|etimedout|eai_again|socket hang up|could not resolve host|connection (reset|refused|timed out)|network (error|is unreachable)|temporar(il)?y (unavailable|failure)|try again later|timed? ?out)\b/i;
 const SUPERSEDED_RE =
   /\b(superseded|already (merged|landed|applied|present|in (the )?base|on (the )?base)|duplicate of|duplicates? (pr|pull request)|no longer needed|changes are already|nothing left to (rebase|apply)|empty after (the )?rebase)\b/i;
 const CONFLICT_RE = /\bconflict/i;
+// A negated mention ("with no conflicts", "without any conflicts", "conflict-free") says the opposite.
+const NEGATED_CONFLICT_RE = /\b(?:no|without(?: any)?|zero|0)\s+conflicts?(?:\s+markers?)?\b|\bconflict-free\b/gi;
+// The host refused the result on repository policy (protected branch, rulesets, signing, force-push
+// ban). A retry repeats it and the policy is never bypassed: an operator must decide.
+const POLICY_RE =
+  /\b(GH00[6-9]|GH01\d|protected branch|branch protection|repository rule violations?|hook declined|force[- ]push(?:es|ing)? (?:is |are )?(?:not allowed|disabled|forbidden|prohibited|blocked)|(?:verified|signed) (?:signatures?|commits?)|linear history)\b/i;
 
 /** Classify one failed rebase attempt from the worker evidence. Order matters: an attempt that never
  * reached a worker, or ran without a workspace, says nothing about the branch content. */
@@ -67,8 +74,9 @@ export function classifyRebaseFailure(e: RebaseFailureEvidence): RebaseFailureCa
   if (!e.hasEnvelope || isWorkspaceFaultText(text)) return "missing-workspace";
   if (SUPERSEDED_RE.test(text)) return "superseded";
   if (conflictPathsOf(text).length > 0) return "content-conflict";
+  if (POLICY_RE.test(text)) return "policy-refusal";
   if (TRANSIENT_RE.test(text)) return "transient";
-  if (CONFLICT_RE.test(text)) return "content-conflict";
+  if (CONFLICT_RE.test(text.replace(NEGATED_CONFLICT_RE, ""))) return "content-conflict";
   return "unknown";
 }
 
@@ -202,6 +210,8 @@ export function recoveryFor(category: RebaseFailureCategory, conflictStrategy: s
       return "The failure looks transient (provider or network error) and persisted through the automatic retries. Check the provider status, then reply to retry.";
     case "superseded":
       return "The agent reports that this PR's changes appear to be already on the base branch (superseded or duplicate). Verify that, and close the PR yourself if it is redundant — it was not closed automatically. Otherwise reply with guidance.";
+    case "policy-refusal":
+      return "The repository refused the result on policy (protected branch, ruleset, required signatures or a force-push ban). The policy was not bypassed. Decide whether to update the branch another way (for example with the merge strategy) or adjust the rule, then reply with guidance.";
     case "content-conflict":
       return `The branch has content conflicts the agent could not resolve. Resolve them on the branch using the repository's ${conflictStrategy === "rebase" ? "rebase" : "merge"} strategy (history policy is not bypassed), or reply with resolution guidance.`;
     default:

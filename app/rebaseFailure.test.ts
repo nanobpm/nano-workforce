@@ -153,3 +153,36 @@ test("prose mentioning 'both modified:' or 'Merge conflict in' mid-sentence yiel
   assert.deepEqual(conflictPathsOf("I checked whether files were both modified: none were."), []);
   assert.deepEqual(conflictPathsOf("There was no Merge conflict in the end, see CONFLICT (content): Merge conflict in x.ts"), []);
 });
+
+// Issue #1733: regression cases from reviewing the classifier against realistic agent summaries.
+test("a bare 5xx-looking number (PR/issue/line number) is not a transient provider error", () => {
+  assert.equal(classifyRebaseFailure({ ...base, summary: "could not rebase onto the changes from #512" }), "unknown");
+  assert.equal(classifyRebaseFailure({ ...base, summary: "stopped at line 503 of the plan" }), "unknown");
+  assert.equal(classifyRebaseFailure({ ...base, summary: "git push failed: HTTP 503" }), "transient");
+  assert.equal(classifyRebaseFailure({ ...base, summary: "remote returned error 500" }), "transient");
+  assert.equal(classifyRebaseFailure({ ...base, summary: "The requested URL returned error: 502" }), "transient");
+});
+
+test("a negated conflict mention is not a content conflict", () => {
+  assert.equal(classifyRebaseFailure({ ...base, summary: "Rebase applied with no conflicts, but tests fail" }), "unknown");
+  assert.equal(classifyRebaseFailure({ ...base, summary: "rebased cleanly without any conflicts; push rejected (non-fast-forward)" }), "unknown");
+  assert.equal(classifyRebaseFailure({ ...base, summary: "no conflict markers left, but one conflict in a.ts remains unresolved" }), "content-conflict");
+});
+
+test("a repository-policy refusal is its own category, never retried", () => {
+  for (const summary of [
+    "remote: error: GH006: Protected branch update failed for refs/heads/feat/x.",
+    "! [remote rejected] feat/x -> feat/x (protected branch hook declined)",
+    "force-push is not allowed on this branch",
+    "remote: error: GH013: Repository rule violations found for refs/heads/feat/x",
+    "push declined: commits must have verified signatures",
+  ]) {
+    assert.equal(classifyRebaseFailure({ ...base, summary }), "policy-refusal", summary);
+    assert.equal(decideRebaseFailure({ key: "k", category: "policy-refusal", previous: null, canRebuildEnvelope: true }).action, "escalate");
+  }
+  // Reported conflicts are still the blocker even when a push was also refused.
+  assert.equal(
+    classifyRebaseFailure({ ...base, summary: "CONFLICT (content): Merge conflict in a.ts\nprotected branch hook declined" }),
+    "content-conflict",
+  );
+});
