@@ -827,6 +827,19 @@ test("#1784 review: a pre-claim (legacy) task found only by its reservation is n
   assertEquals(st.created, 0);
 });
 
+test("#1784 review: an update reservation never re-arms the legacy fallback once the parent claim ages out", async () => {
+  const { st, deps, next } = parentFixture();
+  const h = 60 * 60 * 1000;
+  await pollSplitParents(deps); // claim + task at t=0
+  next("o/r#21", 3.5 * h); // late update of the still-open task: a fresh fingerprint reservation
+  await pollSplitParents(deps);
+  assertEquals(st.created, 1);
+  st.open.clear(); // the task expires unanswered
+  next("o/r#22", h); // claim (t=0) has aged out; the update reservation (t=3.5h) has not
+  assertEquals((await pollSplitParents(deps)).raised, ["o/r#2"]);
+  assertEquals(st.created, 2);
+});
+
 test("splitParentStore: claims, links and legacy reservations round-trip per parent", async () => {
   const rows: Record<string, unknown>[] = [];
   const match = (w: Record<string, unknown>) => (r: Record<string, unknown>) => Object.entries(w).every(([k, v]) => r[k] === v);

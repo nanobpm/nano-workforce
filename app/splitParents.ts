@@ -282,8 +282,14 @@ export async function pollSplitParents(deps: SplitParentDeps): Promise<{ closed:
         const parentKey = splitParentTaskKey(run.repo, run.issue_number);
         const recent = (at: number) => now - at < 2 * slaMs;
         let claimed = false;
+        let firstClaimAt = Number.POSITIVE_INFINITY;
         if (deps.store.parentClaims) {
-          const claims = (await deps.store.parentClaims(parentKey)).filter((c) => recent(c.at)).sort((a, b) => b.at - a.at);
+          const all = await deps.store.parentClaims(parentKey);
+          // The legacy fallback below only covers reservations OLDER than the parent's first claim: once a
+          // parent has any claim (aged out or not), its later reservations — including linked-task updates
+          // — are claim-era and must not be mistaken for a pre-#1784 task (#1784 review).
+          for (const c of all) firstClaimAt = Math.min(firstClaimAt, c.at);
+          const claims = all.filter((c) => recent(c.at)).sort((a, b) => b.at - a.at);
           // A claim with no link: the instance may exist without its link (crash/failed write) — fail
           // closed until the claim ages out rather than risk an overlapping second task.
           if (claims.some((c) => c.instanceKey === null)) {
@@ -310,7 +316,7 @@ export async function pollSplitParents(deps: SplitParentDeps): Promise<{ closed:
         }
         // A task raised before parent claims existed has no claim: its fingerprint reservation is the
         // only trace, so a recent one fails closed until it ages out (no overlapping task).
-        if (!claimed && deps.store.parentReservations && (await deps.store.parentReservations(parentKey)).some(recent)) {
+        if (!claimed && deps.store.parentReservations && (await deps.store.parentReservations(parentKey)).some((at) => at < firstClaimAt && recent(at))) {
           log(`split parents: ${run.feature_key}: a pre-#1784 task may still be open for the parent — not raising another`);
           continue;
         }
