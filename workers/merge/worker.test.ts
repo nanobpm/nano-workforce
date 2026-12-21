@@ -3128,6 +3128,41 @@ test("pr.merge #1241: a failed post whose PR is already queued reports queued, n
   });
 });
 
+test("pr.merge review #1793: reconcile reads past the invocation deadline are skipped (unknown), leaving time to persist", async () => {
+  // The PR IS queued, but the shared invocation budget is already spent when the failed post is
+  // reconciled: the reads must be skipped (not run past the lease) and the outcome still persisted.
+  let comments: any[] = [];
+  let reconcileReads = 0;
+  let posted = false;
+  const routes = (url: string, init: RequestInit | undefined) => {
+    if (/\/issues\/\d+\/comments$/.test(url) && (init?.method ?? "GET").toUpperCase() === "POST") {
+      posted = true;
+      comments = [mergifyReply('<!-- {"state": "queued"} -->\n### Waiting for checks')];
+      return new Response(JSON.stringify({ message: "Unable to create comment because issue is locked." }), { status: 422, statusText: "Unprocessable Entity" });
+    }
+    return mergifyRoutes(url);
+  };
+  await withGithub(routes, async () => {
+    const { app, stores } = fakeApp();
+    const h = makeHandler({
+      readReview: async () => ({ body: "lgtm", commitId: "abcdef1234567" }),
+      readHeadSha: async () => "abcdef1234567",
+      readComments: async () => {
+        if (posted) reconcileReads++;
+        return comments;
+      },
+      invocationBudgetMs: 0,
+      enqueueConfirm: { timeoutMs: 30, pollMs: 5 },
+      enqueueRetry: { sleep: async () => {} },
+    });
+    const out = (await h(job7(), app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "blocked", JSON.stringify(out));
+    assertEquals(String(out.question).includes("queue state is unknown"), true, String(out.question));
+    assertEquals(reconcileReads, 0, "no reconcile read past the invocation deadline");
+    assertEquals(stores.merges.length > 0, true, "outcome persisted");
+  });
+});
+
 test("pr.merge #1241: escalations name the real queue state", async () => {
   const routes = (url: string, init: RequestInit | undefined) => {
     if (/\/issues\/\d+\/comments$/.test(url) && (init?.method ?? "GET").toUpperCase() === "POST") {

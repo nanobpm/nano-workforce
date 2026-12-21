@@ -160,6 +160,13 @@ export type MergeReviewReader = (repo: string, prNumber: number) => Promise<{ bo
  * 3 min confirmation wait and a safety margin. */
 export const ENQUEUE_POST_PHASE_BUDGET_MS = 6 * 60_000;
 
+/** Review #1793: ONE absolute deadline for a whole `pr.merge` invocation, anchored at job entry: the
+ * 600 s `pr.merge` timeout (nano.app.json) minus {@link MERGE_PERSIST_RESERVE_MS} kept free to persist
+ * the outcome. Every post-confirmation reconcile read (Mergify comments, merged-state verification)
+ * is capped against it, so slow retries plus the confirmation wait can never push them past the lease. */
+export const MERGE_PERSIST_RESERVE_MS = 30_000;
+export const MERGE_INVOCATION_BUDGET_MS = 600_000 - MERGE_PERSIST_RESERVE_MS;
+
 const defaultReadReview: MergeReviewReader = (repo, prNumber) =>
   fetchLatestCopilotReview(repo, prNumber, process.env.GITHUB_TOKEN ?? "");
 // The SAME branch-ref-over-stale-`head.sha` reader the converge-gate / progress-check / poller
@@ -271,6 +278,8 @@ export function makeHandler(deps: {
   backstopRetry?: { maxAttempts?: number; baseDelayMs?: number; maxDelayMs?: number; attemptBudgetMs?: number; sleep?: (ms: number) => Promise<void> };
   /** Deadline for each GitHub call inside the dependency lock (default {@link LOCK_IO_BUDGET_MS}). */
   lockIoBudgetMs?: number;
+  /** Whole-invocation budget (default {@link MERGE_INVOCATION_BUDGET_MS}); reconcile reads past it are `unknown`. */
+  invocationBudgetMs?: number;
   /** Merge-protocol loader (tests stub a hung read); defaults to {@link loadMergeProtocolChecked}.
    * Resolves `null` when the policy is UNREADABLE so the land fails closed instead of defaulting. */
   loadProtocol?: (repo: string, token: string, signal?: AbortSignal) => Promise<MergeProtocol | null>;
@@ -314,6 +323,7 @@ export function makeHandler(deps: {
     return r && r.mergeStatus === "blocked" ? { blockedByChecks: false, ...r } : r;
   };
   const attempt: AppJobHandler<In, Out> = async (job, app) => {
+  const invocationDeadline = (deps.enqueueConfirm?.now ?? Date.now)() + (deps.invocationBudgetMs ?? MERGE_INVOCATION_BUDGET_MS);
   const { prKey, repo, prNumber, round, abandonUrl } = job.variables;
   const token = process.env.GITHUB_TOKEN ?? "";
   const now = new Date().toISOString();
@@ -1078,13 +1088,15 @@ export function makeHandler(deps: {
         // a stale merged report (1 s timestamp skew) or a cached OPEN snapshot can never decide it.
         const verifyMergedReport = async (state: MergifyQueueState): Promise<MergifyQueueState> => {
           if (state.kind !== "merged") return state;
+          const budget = invocationDeadline - clock();
+          if (budget <= 0) return { kind: "unknown" };
           const live = classifyPrLiveness(
             await boundedRead(
               (signal) =>
                 withGithubCancel(signal, () =>
                   deps.readPrState ? deps.readPrState(repo, prNumber) : fetchPrState(repo, prNumber, token, { fresh: true }),
                 ),
-              lockIoMs,
+              phaseCappedTimeoutMs(lockIoMs, budget),
             ).catch(() => null),
           );
           return live === "merged" ? state : { kind: "unknown" };
@@ -1100,7 +1112,11 @@ export function makeHandler(deps: {
         // `since` undefined = no enqueue of ours to scope to: read the newest report unscoped; a
         // `merged` report counts only when the fresh GitHub read confirms the merge (review #1793).
         const currentQueueState = async (since: string | undefined): Promise<MergifyQueueState> => {
-          const cs = await boundedRead((signal) => readComments(repo, prNumber, signal), lockIoMs).catch(() => null);
+          // Capped against the shared invocation deadline (review #1793): after the retries and the
+          // confirmation wait this read (plus the merged verification) must still leave time to persist.
+          const budget = invocationDeadline - clock();
+          if (budget <= 0) return { kind: "unknown" };
+          const cs = await boundedRead((signal) => readComments(repo, prNumber, signal), phaseCappedTimeoutMs(lockIoMs, budget)).catch(() => null);
           if (cs === null) return { kind: "unknown" };
           return verifyMergedReport(mergifyQueueState(cs, since));
         };
