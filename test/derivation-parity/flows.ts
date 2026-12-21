@@ -335,4 +335,10 @@ export const PORTS: readonly PortEntry[] = [
     model: "issue-claim-gate",
     blockedReason: `${MULTI_START_END_BLOCK} (issue-claim-gate: 1 start, 2 ends; also a timer-raced wait subprocess)`,
   },
+  {
+    model: "wait-probe",
+    blockedReason:
+      `${MULTI_START_END_BLOCK} (wait-probe: 2 starts, 2 ends counting its embedded poll-loop ` +
+      "subProcess; also an interrupting timer boundary event on that subProcess, which defineFlow cannot express)",
+  },
 ];
