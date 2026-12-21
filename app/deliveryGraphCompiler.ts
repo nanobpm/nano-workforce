@@ -2885,6 +2885,8 @@ export const DELIVERY_LOCK_GRANTED_MESSAGE_ID = "Message_lockGranted";
  * runs (one canonical implementation, issue #1348). */
 export const LOCK_ACQUIRE_JOB_TYPE = "lock.acquire";
 export const LOCK_RELEASE_JOB_TYPE = "lock.release";
+/** PR #1788 review: the converge connector's enrollment-aware hand-off on its non-worker exits. */
+export const CONNECTOR_HANDOFF_JOB_TYPE = "pr.delivery-connector-handoff";
 /** How often a parked step re-checks the lock when its `lock-granted` publish was lost (feature.bpmn parity). */
 const LOCK_RECHECK_EVERY = "PT1M";
 
@@ -3039,26 +3041,24 @@ export function connectorHandoffReleaseFeel(el: string): string {
 /** Issue #1372 (PR #1788 review): a converge connector hands its feeding step's hold-to-end lock to the
  * enrolled PR inside its worker. An operator Continue/resume of the connector's escalation bypasses the
  * worker, so without this the step's hold would survive to the graph's end and a queued exclusive would
- * block a same-repo step downstream of the connector forever. Every non-worker completion therefore
- * releases the seeded hand-off lock (the SAME `lock.release` an agent's end uses, fenced on this graph
- * instance) before `<el>_end`; the worker's own success path (`successFlow`) already handed it off. */
+ * block a same-repo step downstream of the connector forever. Every non-worker completion therefore runs
+ * the connector's ONE canonical hand-off (`pr.delivery-connector-handoff` → `handOffLocks`, fenced on this
+ * graph instance) before `<el>_end`: the connector may have timed out AFTER enrolling its PR, so a bare
+ * release could let a queued exclusive in while that PR is live — the hold is transferred to the live PR
+ * and released outright only when no live PR needs protection. The worker's own success path
+ * (`successFlow`) already handed it off. The task reads the node subProcess's connector inputs
+ * (`target`/`payload`/`boundFacts`/`handoffLocks`) from scope. */
 function connectorHandoffReleaseLines(el: string, incoming: readonly string[], successFlow: string): string[] {
   const gw = connectorHandoffReleaseEntry(el);
-  const lock = `nodeInputs.${el}.handoffLocks[1]`;
   return [
     `      <bpmn:exclusiveGateway id="${gw}" name="hand-off lock held?" default="${el}_hoSkip">`,
     ...incoming.map((f) => `        <bpmn:incoming>${f}</bpmn:incoming>`),
     `        <bpmn:outgoing>${el}_hoGo</bpmn:outgoing>`,
     `        <bpmn:outgoing>${el}_hoSkip</bpmn:outgoing>`,
     "      </bpmn:exclusiveGateway>",
-    `      <bpmn:serviceTask id="${el}_hoUnlock" name="Release handed-off repo lock">`,
+    `      <bpmn:serviceTask id="${el}_hoUnlock" name="Hand off repo lock">`,
     "        <bpmn:extensionElements>",
-    `          <zeebe:taskDefinition type="${LOCK_RELEASE_JOB_TYPE}" />`,
-    "          <zeebe:ioMapping>",
-    `            <zeebe:input ${attr("source", `=${lock}.runKey`)} target="featureKey" />`,
-    `            <zeebe:input ${attr("source", `=${lock}.repo`)} target="repo" />`,
-    `            <zeebe:input ${attr("source", '="shared"')} target="lockMode" />`,
-    "          </zeebe:ioMapping>",
+    `          <zeebe:taskDefinition type="${CONNECTOR_HANDOFF_JOB_TYPE}" />`,
     "        </bpmn:extensionElements>",
     `        <bpmn:incoming>${el}_hoGo</bpmn:incoming>`,
     `        <bpmn:outgoing>${el}_hoDone</bpmn:outgoing>`,

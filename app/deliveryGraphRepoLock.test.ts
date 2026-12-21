@@ -593,5 +593,7 @@ test("PR #1788 review: a converge connector's escalation Continue releases the h
   assert(continueFlows.length > 0, "the connector's escalation Continue flow exists");
   for (const [, id, target] of continueFlows) assertEquals(target, `${el}_hoGw`, `${id} must route through the hand-off release`);
   assert(xml.includes(`<bpmn:serviceTask id="${el}_hoUnlock"`), "the release task exists");
-  assert(new RegExp(`id="${el}_hoUnlock"[\\s\\S]*?type="lock\\.release"`).test(xml), "it is the canonical lock.release worker");
+  // PR #1788 review: NOT a bare lock.release — the connector may have enrolled its PR before timing out, so
+  // the exit runs the enrollment-aware hand-off (transfer to a live PR, release only when none is live).
+  assert(new RegExp(`id="${el}_hoUnlock"[\\s\\S]*?type="pr\\.delivery-connector-handoff"`).test(xml), "it is the canonical connector hand-off worker");
 });
