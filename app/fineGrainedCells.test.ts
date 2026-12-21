@@ -66,8 +66,8 @@ test("implement-cell reconciles from GitHub before escalating (issue #801)", () 
     "implement-cell must gate the reconcile outcome (adopt vs escalate) on ic_reconcile_gw",
   );
   assert(
-    /<bpmn:sequenceFlow\b[^>]*\bid="ic_reconciled"[^>]*\btargetRef="ic_release_gw"/.test(xml),
-    "a reconciled (adopted) PR routes straight to the cell's done end (via the claim-release gate) — no human escalation",
+    /<bpmn:sequenceFlow\b[^>]*\bid="ic_reconciled"[^>]*\btargetRef="ic_end"/.test(xml),
+    "a reconciled (adopted) PR routes straight to the cell's done end — no human escalation",
   );
   assert(
     /<bpmn:sequenceFlow\b[^>]*\bid="ic_toRecordEscalation"[^>]*\btargetRef="record-escalation"/.test(xml),
@@ -307,10 +307,10 @@ test("implement-cell never completes `opened` without `pr` (issue #1067)", () =>
   const arcsInto = (target: string) =>
     [...xml.matchAll(new RegExp(`<bpmn:sequenceFlow\\b[^>]*\\btargetRef="${target}"[^>]*?(?:\\/>|>[\\s\\S]*?<\\/bpmn:sequenceFlow>)`, "g"))].map((m) => m[0]);
   const idsOf = (arcs: string[]) => arcs.map((f) => f.match(/\bid="([^"]+)"/)?.[1]).sort();
-  // Issue #1795: ic_end is reached only through the sub-issue claim-release gate, which sets no status.
-  assertEquals(idsOf(arcsInto("ic_end")), ["ic_claimReleased", "ic_keepClaim"], "ic_end is reached only via the claim-release gate");
-  assertEquals(idsOf(arcsInto("slice-claim-release")), ["ic_releaseClaim"], "the release step is entered only from the gate");
-  const into = arcsInto("ic_release_gw");
+  // PR #1844 review: no per-slice claim release (siblings share the plan's claim) — the plan's run-ended
+  // reconcile releases slice claims, so the audited arcs reach ic_end directly.
+  assert(!xml.includes("slice-claim-release"), "no per-slice claim release");
+  const into = arcsInto("ic_end");
   // ic_claimSkipped (issue #1795) comes from slice-claim-skip, which sets status "skipped" and pr null.
   assertEquals(idsOf(into), ["ic_abandon", "ic_claimSkipped", "ic_done", "ic_reconciled", "ic_replan"], "only the audited arcs reach the cell's end");
   const skip = xml.match(/<bpmn:intermediateThrowEvent\b[^>]*\bid="slice-claim-skip"[\s\S]*?<\/bpmn:intermediateThrowEvent>/)?.[0] ?? "";

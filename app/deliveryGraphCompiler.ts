@@ -2948,6 +2948,10 @@ function agentClaimLines(el: string, reservedTargets: readonly string[], contrac
     "          <bpmn:extensionElements>",
     `            <zeebe:loopCharacteristics ${attr("inputCollection", `=nodeInputs.${el}.claim.targets`)} inputElement="${item}" outputCollection="${cancels}" ${attr("outputElement", "=if (is defined(claimCancelled)) then claimCancelled = true else false")} />`,
     "          </bpmn:extensionElements>",
+    // PR #1844 review: the FIRST cancelled target completes the multi-instance (Zeebe completionCondition,
+    // evaluated per finished child), terminating the sibling gates and their open lock warnings, so a
+    // cancel on one held target is never stalled behind another target's unanswered warning.
+    `          <bpmn:completionCondition xsi:type="bpmn:tFormalExpression">${escapeXmlText("=if (is defined(claimCancelled)) then claimCancelled = true else false")}</bpmn:completionCondition>`,
     "        </bpmn:multiInstanceLoopCharacteristics>",
     "      </bpmn:callActivity>",
     // Fold the per-target outcomes in the caller scope: ANY cancelled target cancels the step.

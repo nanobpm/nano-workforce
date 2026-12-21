@@ -344,7 +344,7 @@ describe("single-issue feature run (#172 — feature.bpmn)", () => {
           flows.includes("record-implementing->implement-sla-arm"),
           `the reset task re-enters the same implement task inside the cell (flows: ${flows.join(", ")})`,
         );
-        assert.ok(!flows.includes("ic_gw_answer->ic_release_gw"), "the abandon (default) flow was NOT taken");
+        assert.ok(!flows.includes("ic_gw_answer->ic_end"), "the abandon (default) flow was NOT taken");
         assert.equal(calls, 2, "the implementation agent was re-dispatched exactly once after the answer");
 
         // Issue #907: the RETRY opened the PR — the host still posted exactly one "PR opened"
@@ -420,7 +420,7 @@ describe("single-issue feature run (#172 — feature.bpmn)", () => {
         async ({ app, featureKey }) => {
           const flows = takenFlows(app);
           assert.ok(
-            flows.includes("ic_reconcile_gw->ic_release_gw"),
+            flows.includes("ic_reconcile_gw->ic_end"),
             `the adopted PR routed straight to the cell's done end (flows: ${flows.join(", ")})`,
           );
           assert.ok(
@@ -469,8 +469,8 @@ describe("single-issue feature run (#172 — feature.bpmn)", () => {
         { baseBranch: "epic/e2e", converge: true },
         async ({ app, featureKey }) => {
           const flows = takenFlows(app);
-          assert.ok(!flows.includes("ic_gw->ic_release_gw"), `the keyless opened was NOT a clean finish (flows: ${flows.join(", ")})`);
-          assert.ok(flows.includes("ic_reconcile_gw->ic_release_gw"), `the keyless opened was reconciled (flows: ${flows.join(", ")})`);
+          assert.ok(!flows.includes("ic_gw->ic_end"), `the keyless opened was NOT a clean finish (flows: ${flows.join(", ")})`);
+          assert.ok(flows.includes("ic_reconcile_gw->ic_end"), `the keyless opened was reconciled (flows: ${flows.join(", ")})`);
           assert.ok(flows.includes("gw-converge->converge"), `the recovered PR converged (flows: ${flows.join(", ")})`);
           const run = await featureRow(app, featureKey);
           assert.equal(run.pr_key, "owner/repo#1010", "the recovered PR key is recorded on the run");
@@ -587,7 +587,7 @@ describe("single-issue feature run (#172 — feature.bpmn)", () => {
         await app.engine.completeUserTask(task!.userTaskKey, { resolution: "abandon" });
         await settleFully(app);
         const flows = takenFlows(app);
-        assert.ok(flows.includes("ic_gw_answer->ic_release_gw"), `abandon flow taken (flows: ${flows.join(", ")})`);
+        assert.ok(flows.includes("ic_gw_answer->ic_end"), `abandon flow taken (flows: ${flows.join(", ")})`);
         const run = await featureRow(app, featureKey);
         assert.notEqual(run.status, "opened", "an abandoned keyless run is never recorded as delivered");
         assert.equal(run.pr_key, null);
@@ -786,7 +786,7 @@ describe("single-issue feature run (#172 — feature.bpmn)", () => {
 
         const flows = takenFlows(app);
         assert.ok(
-          flows.includes("ic_gw_answer->ic_release_gw"),
+          flows.includes("ic_gw_answer->ic_end"),
           `abandon took the cell's default abandon flow to the task-done end (flows: ${flows.join(", ")})`,
         );
         assert.ok(!flows.includes("ic_gw_answer->record-implementing"), "the answer loop was NOT taken");

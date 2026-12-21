@@ -164,7 +164,7 @@ describe("agent-answerable escalations (U6 — same form, agent completer, attri
           `agent answer routed back to implement-task through the cell reset (flows: ${flows.join(", ")})`,
         );
         assert.ok(
-          !flows.includes("ic_gw_answer->ic_release_gw"),
+          !flows.includes("ic_gw_answer->ic_end"),
           "the abandon (default) flow was NOT taken",
         );
 
