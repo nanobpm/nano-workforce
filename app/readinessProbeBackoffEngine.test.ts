@@ -13,6 +13,8 @@ import { nextPollEvery } from "./readiness.ts";
 
 const MODEL = readFileSync(new URL("../resources/processes/feature.bpmn", import.meta.url), "utf8");
 const HOUR = 3_600_000;
+// The worker returns the doubled cadence after each poll, so the first wait is 30s; the cap is 300s.
+const EXPECTED = "30,60,120,240,300,300,300";
 
 const engines: WasmEngineClient[] = [];
 after(async () => {
@@ -24,11 +26,13 @@ test("#1808: a blocked feature's probe loops back off to the 5-minute cap instea
   const engine = await createWasmEngineClient();
   engines.push(engine);
   await engine.deployResources([{ name: "feature.bpmn", content: MODEL, contentType: "text/xml" }]);
-  const polls = new Map<string, number>();
+  // Fake-clock time of each poll, per target, so the test sees each loop's own schedule.
+  const polls = new Map<string, number[]>();
+  let now = 0;
   // biome-ignore lint/suspicious/noExplicitAny: the testkit job shape is structural.
   await engine.registerWorker("pr.readiness-probe", (job: any) => {
     const target = String(job.variables.probe?.target);
-    polls.set(target, (polls.get(target) ?? 0) + 1);
+    polls.set(target, [...(polls.get(target) ?? []), now]);
     // The worker's contract (workers/readiness-probe/worker.ts): a not-ready poll returns the next cadence.
     return { ready: false, probePollEvery: nextPollEvery(job.variables.probePollEvery) };
   });
@@ -45,13 +49,15 @@ test("#1808: a blocked feature's probe loops back off to the 5-minute cap instea
       escalationAssignee: null,
     },
   });
-  for (let t = 0; t < HOUR; t += 15_000) await engine.advanceTime(15_000);
+  for (let t = 0; t < HOUR; t += 15_000) {
+    now = t + 15_000;
+    await engine.advanceTime(15_000);
+  }
   assertEquals(polls.size, 2, "both blocked-on probes ran their own loop");
-  for (const [target, n] of polls) {
-    // Each loop owns its cadence (probes at 0, 30s, 90s, 210s, 450s, 750s, then every 300s): 15 polls
-    // in the hour. A fixed 15s cadence is 241, and loops that shared one doubled cadence would reach
-    // the cap twice as fast and poll fewer times than this.
-    assert(n >= 14 && n <= 16, `${target}: ${n} polls in an hour (fixed 15s cadence would be ~240)`);
+  for (const [target, times] of polls) {
+    // Each loop owns its cadence: it doubles from 15s to the 5-minute cap independently of the other
+    // loop. Loops that shared one cadence would double it twice per round and hit the cap early.
+    const intervals = times.slice(1, 8).map((at, i) => (at - times[i]) / 1000);
+    assertEquals(intervals.join(","), EXPECTED, `${target}: per-loop poll intervals (s)`);
   }
 });
-
