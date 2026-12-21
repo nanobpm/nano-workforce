@@ -2744,6 +2744,10 @@ function deadEndHandler(
   });
 }
 const DEAD_END_JOB = { variables: { prKey: "acme/widgets#7", repo: "acme/widgets", prNumber: 7 } } as any;
+// The operator's verified reply to a dead-end escalation: the exact `wait-merge-answer` completion rides
+// the resumed token (review r4998027594) — a new job key alone is never an answer.
+const deadEndReply = (jobKey: string, completedCompletionId: number) =>
+  ({ ...DEAD_END_JOB, jobKey, processInstanceKey: PIK, variables: { ...DEAD_END_JOB.variables, completedCompletionId } }) as any;
 
 test("pr.merge #899: a base landed via merge commit is retargeted and re-armed without a replay", async () => {
   await withGithub(mergifyRoutes, async () => {
@@ -3106,8 +3110,18 @@ test("pr.merge #1777: a redelivery of the job that escalated a legacy intent (co
     assertEquals(again.mergeBlockMethod, "base-guard");
     assertEquals(String(again.question).includes("older merge loop"), true);
     assertEquals(retargets, []);
-    // The operator's reply arrives as a NEW job: the escalation no longer holds it.
-    const reply = (await handler({ ...DEAD_END_JOB, jobKey: "43" }, app)) as Record<string, unknown>;
+    // A NEW job without a verified answer (a head-move redelivery, an unattended adoption) stays held.
+    const unanswered = (await handler({ ...DEAD_END_JOB, jobKey: "43" }, app)) as Record<string, unknown>;
+    assertEquals(String(unanswered.question).includes("older merge loop"), true);
+    // A completion of another instance, or an auto-applied one, is not the operator's answer either.
+    const foreign = await answered(app, "checked", { pik: "999" });
+    const notMine = (await handler(deadEndReply("43", foreign), app)) as Record<string, unknown>;
+    assertEquals(String(notMine.question).includes("older merge loop"), true);
+    const auto = await answered(app, "checked", { autoApplied: 1 });
+    const autoReply = (await handler(deadEndReply("43", auto), app)) as Record<string, unknown>;
+    assertEquals(String(autoReply.question).includes("older merge loop"), true);
+    // The operator's verified reply releases it.
+    const reply = (await handler(deadEndReply("43", await answered(app, "checked")), app)) as Record<string, unknown>;
     assertEquals(String(reply.question ?? "").includes("older merge loop"), false);
   });
 });
@@ -3123,10 +3137,14 @@ test("pr.merge #1777: an operator repair (force-push H1 -> H2) then reply is ack
     assertEquals(String(first.question).includes("older merge loop"), true);
     // The operator repairs the head, then replies: the reply job honours the acknowledgment.
     head = "2".repeat(40);
-    const reply = (await handler({ ...DEAD_END_JOB, jobKey: "61" }, app)) as Record<string, unknown>;
+    // An automatic new job at the repaired head (no operator answer) is NOT an acknowledgment.
+    const auto = (await handler({ ...DEAD_END_JOB, jobKey: "61" }, app)) as Record<string, unknown>;
+    assertEquals(String(auto.question).includes("older merge loop"), true);
+    const answerId = await answered(app, "repaired");
+    const reply = (await handler(deadEndReply("61", answerId), app)) as Record<string, unknown>;
     assertEquals(String(reply.question ?? "").includes("older merge loop"), false);
     // A redelivery of the reply job at the same head stays released.
-    const redelivered = (await handler({ ...DEAD_END_JOB, jobKey: "61" }, app)) as Record<string, unknown>;
+    const redelivered = (await handler(deadEndReply("61", answerId), app)) as Record<string, unknown>;
     assertEquals(String(redelivered.question ?? "").includes("older merge loop"), false);
     // A LATER head change (no operator in the loop) reopens the recovery and escalates again.
     head = "3".repeat(40);
@@ -3151,7 +3169,9 @@ test("pr.merge #1777: a legacy intent already resolved by older code (same head)
     assertEquals(retargets, []);
     const again = (await handler({ ...DEAD_END_JOB, jobKey: "50" }, app)) as Record<string, unknown>;
     assertEquals(again.mergeStatus, "blocked");
-    const reply = (await handler({ ...DEAD_END_JOB, jobKey: "51" }, app)) as Record<string, unknown>;
+    const unanswered = (await handler({ ...DEAD_END_JOB, jobKey: "51" }, app)) as Record<string, unknown>;
+    assertEquals(unanswered.mergeStatus, "blocked");
+    const reply = (await handler(deadEndReply("51", await answered(app, "checked")), app)) as Record<string, unknown>;
     assertEquals(String(reply.question ?? "").includes("older merge loop"), false);
   });
 });

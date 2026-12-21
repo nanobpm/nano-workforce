@@ -834,7 +834,21 @@ export function makeHandler(deps: {
   // The operator's reply to an unbound-intent escalation, after repairing the head (H1 -> H2), is an
   // acknowledgment of the repaired head: re-bind the resolution to it once, so later head changes
   // still reopen the recovery while the reply itself is not re-escalated.
-  const ackBase = escalationAckForJob(auditRows, jobKey, verifiedHead ?? null);
+  // The ONE "an operator answered this escalation" test: the exact winning completion of this
+  // instance's `wait-merge-answer` (its ledger id rides the token as `completedCompletionId`), made by a
+  // human (or the steward) at/after the escalation. A new job key alone proves nothing (review r4998027594).
+  const answerCompletionId = Number(job.variables.completedCompletionId);
+  const answerRow =
+    Number.isInteger(answerCompletionId) && answerCompletionId > 0
+      ? await taskCompletions(app.data).get(answerCompletionId).catch(() => null)
+      : null;
+  const answeredSince = (escalatedAt: string): boolean =>
+    verifiedAssessmentAnswer(answerRow, {
+      elementId: PR_WAIT_MERGE_ANSWER_ELEMENT,
+      processInstanceKey: job.processInstanceKey != null ? String(job.processInstanceKey) : "",
+      parkedAt: escalatedAt,
+    }) !== null;
+  const ackBase = escalationAckForJob(auditRows, jobKey, verifiedHead ?? null, answeredSince);
   if (ackBase !== null) {
     const ackRow = {
       pr_key: prKey,
@@ -899,7 +913,7 @@ export function makeHandler(deps: {
   if (replayedRearm !== null) {
     return { mergeStatus: "dead-end-base", deadEndRebase: false, deadEndBase: replayedRearm, deadEndRebaseBrief: null };
   }
-  const unboundHold = pending ? null : escalatedHoldForJob(auditRows, jobKey);
+  const unboundHold = pending ? null : escalatedHoldForJob(auditRows, answeredSince);
   // A legacy resolution of an unbound intent (older code closed it, possibly skipping a needed replay)
   // is held like an open unbound intent: escalate once, recording an `escalated` resolution.
   const legacyResolved = pending || unboundHold !== null ? null : legacyResolvedUnbound(auditRows);

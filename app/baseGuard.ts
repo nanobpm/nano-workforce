@@ -308,10 +308,9 @@ export function resolvedRearmForJob(
  * of the held recovery, or `null`. The hold is keyed on the job alone, never on the head: a head that
  * moved between the escalation and the redelivery must not release a job still awaiting the reply. */
 export function escalatedHoldForJob(
-  rows: readonly { id?: unknown; method?: unknown; outcome?: unknown; detail?: unknown }[],
-  currentJobKey: string,
+  rows: readonly { id?: unknown; method?: unknown; outcome?: unknown; detail?: unknown; at?: unknown }[],
+  answeredSince: (escalatedAt: string) => boolean,
 ): string | null {
-  if (!currentJobKey) return null;
   const last = rows
     .map((r, idx) => ({ r, ord: typeof r.id === "number" ? r.id : idx }))
     .filter(({ r }) => r.method === "base-guard" && r.outcome === DEAD_END_RESOLVED)
@@ -319,8 +318,11 @@ export function escalatedHoldForJob(
     .at(-1)?.r;
   if (!last) return null;
   const j = parseDetail(last.detail);
-  if (j?.escalated !== true || j.jobKey !== currentJobKey) return null;
+  if (j?.escalated !== true) return null;
   if (typeof j.oldBase !== "string" || !j.oldBase) return null;
+  // Only a VERIFIED operator answer to this escalation releases the hold — never a mere new job key: a
+  // redelivery after a moved head, or an unattended adoption, also arrives as a new job (review r4998027594).
+  if (typeof last.at === "string" && last.at !== "" && answeredSince(last.at)) return null;
   return j.oldBase;
 }
 
@@ -332,9 +334,10 @@ export function escalatedHoldForJob(
  * first job after the escalation qualifies: once the ack row is recorded it is the last row, so a later
  * head change reopens the recovery as usual, and the escalating job's own redelivery stays held. */
 export function escalationAckForJob(
-  rows: readonly { id?: unknown; method?: unknown; outcome?: unknown; detail?: unknown }[],
+  rows: readonly { id?: unknown; method?: unknown; outcome?: unknown; detail?: unknown; at?: unknown }[],
   currentJobKey: string,
   currentHead: string | null,
+  answeredSince: (escalatedAt: string) => boolean,
 ): string | null {
   if (!currentJobKey || currentHead === null || !SHA_RE.test(currentHead)) return null;
   const last = rows
@@ -347,6 +350,9 @@ export function escalationAckForJob(
   const j = parseDetail(last.detail);
   if (j?.escalated !== true || typeof j.jobKey !== "string" || !j.jobKey || j.jobKey === currentJobKey) return null;
   if (typeof j.oldBase !== "string" || !j.oldBase) return null;
+  // A different job key alone is not an answer (review r4998027594): require the verified completion of
+  // the escalation's `wait-merge-answer`, recorded at/after the escalation.
+  if (typeof last.at !== "string" || last.at === "" || !answeredSince(last.at)) return null;
   return j.oldBase;
 }
 
