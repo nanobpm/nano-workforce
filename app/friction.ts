@@ -1201,6 +1201,15 @@ export const BACKLOG_PAGE_MULTIPLIER = 4;
  *  start) is AGED OUT instead of re-carried, so the `#carry` chain drains and the analysis start
  *  advances. What was dropped is recorded on the sweep row (`carry_expired*`), collapsed per group. */
 export const CARRY_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+/** Issue #1837: how long an aged-out tombstone (`friction_expired_signals`) is retained. Older rows are
+ *  pruned in the collect transaction — EXCEPT any whose `occurred_at` is after the earliest deploy of a
+ *  still-watched fix (pending/verified), which the regression check may still need. */
+export const FRICTION_EXPIRED_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+
+/** SQL (one param: the retention horizon) pruning tombstones past retention and outside every watched
+ *  fix's regression look-back (`occurred_at > deployed_at`). */
+export const PRUNE_EXPIRED_SIGNALS =
+  "DELETE FROM friction_expired_signals WHERE expired_at <= ? AND (occurred_at IS NULL OR NOT EXISTS (SELECT 1 FROM friction_fixes f WHERE f.status IN ('pending', 'verified') AND friction_expired_signals.occurred_at > f.deployed_at))";
 
 /** Pure: the page budget for the new-region listing — enlarged while the watermark lags (#1831). */
 export function newRegionMaxPages(priorWatermark: string | null, now: Date, intervalMs: number = frictionIntervalMs()): number {
@@ -1782,6 +1791,8 @@ async function collectFrictionOnce(deps: CollectDeps): Promise<CollectResult> {
     // Prune ledger rows the next sweep's read window can no longer reach.
     const horizon = new Date(Date.parse(windowEnd) - SWEEP_OVERLAP_MS).toISOString();
     t.exec("DELETE FROM friction_swept_runs WHERE run_instant <= ?", [horizon]);
+    // Bound tombstone retention (#1837) in the same transaction.
+    t.exec(PRUNE_EXPIRED_SIGNALS, [new Date(Date.parse(at) - FRICTION_EXPIRED_RETENTION_MS).toISOString()]);
     // Aged-out carried signals (#1831) are dropped (recorded, collapsed, on this sweep row below), but
     // their ids stay a durable dedupe fence (a tombstone) so a still-listed job/incident is not re-collected.
     for (const s of expired) {
