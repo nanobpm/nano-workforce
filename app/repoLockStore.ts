@@ -1037,8 +1037,11 @@ export async function releaseRepoLock(
     fencePrOwner?: boolean;
     onlyIfPrSettled?: boolean;
     releaseImplicit?: boolean;
+    /** Hand-off fallback (issue #1372 review): only release while this PR run is NOT live — checked UNDER
+     *  the mutex, so a resubmission landing after the caller's settledness read keeps the hold. */
+    unlessPrLive?: string;
   },
-): Promise<{ released: boolean; granted: string[]; retained?: boolean }> {
+): Promise<{ released: boolean; granted: string[]; retained?: boolean; prLive?: boolean }> {
   const ts = input.now ?? new Date().toISOString();
   input = { ...input, repo: normaliseRepo(input.repo) };
   const tracked = await snapshotTrackedRunsFresh(data, input.repo); // outside the mutex (issue #1338)
@@ -1053,6 +1056,7 @@ export async function releaseRepoLock(
     // Settled fence, UNDER the mutex (issue #1364 review): a sweep that read the PR as settled before the
     // mutex must not free a lock (own row or retained parent cover) a resubmitted, now-live successor holds.
     if (input.onlyIfPrSettled && (await isPrRunLive(data, input.runKey))) return { released: false, granted: [] };
+    if (input.unlessPrLive && (await isPrRunLive(data, input.unlessPrLive))) return { released: false, granted: [], prLive: true };
     if (input.retainWhileChildPrLive) {
       const child = await childPrOf(data, input.runKey);
       if (child && child !== input.runKey && prInRepo(child, input.repo) && (await isPrRunLive(data, child))) return { released: false, granted: [], retained: true };
@@ -1131,6 +1135,21 @@ export async function transferRepoLockToPr(
   input: { repo: string; runKey: string; processKey: string | null; prKey: string },
 ): Promise<{ transferred: boolean; released: boolean }> {
   const repo = normaliseRepo(input.repo);
+  // Bounded retry: the settled fallback below re-checks liveness under the mutex; a PR resubmitted in
+  // the gap between the two critical sections sends us back to the transfer path instead.
+  for (let attempt = 0; ; attempt++) {
+    const r = await transferOnce(data, engine, { ...input, repo });
+    if (r !== "retry") return r;
+    if (attempt >= 3) return { transferred: false, released: false };
+  }
+}
+
+async function transferOnce(
+  data: DataLayer,
+  engine: LockEngine | null,
+  input: { repo: string; runKey: string; processKey: string | null; prKey: string },
+): Promise<{ transferred: boolean; released: boolean } | "retry"> {
+  const repo = input.repo;
   const tracked = await snapshotTrackedRunsFresh(data, repo);
   const moved = await withRepoLocksOf(
     data,
@@ -1156,8 +1175,16 @@ export async function transferRepoLockToPr(
   );
   if (moved === true) return { transferred: true, released: true };
   if (moved === false) return { transferred: false, released: false };
-  const { released } = await releaseRepoLock(data, engine, { repo, runKey: input.runKey, processKey: input.processKey });
-  return { transferred: false, released };
+  // The PR is out of repo or settled: release, but only if it is STILL not live under the release's own
+  // mutex — otherwise a resubmitted PR queued behind an exclusive would let that exclusive in.
+  const rel = await releaseRepoLock(data, engine, {
+    repo,
+    runKey: input.runKey,
+    processKey: input.processKey,
+    ...(prInRepo(input.prKey, repo) ? { unlessPrLive: input.prKey } : {}),
+  });
+  if (rel.prLive) return "retry";
+  return { transferred: false, released: rel.released };
 }
 
 /**

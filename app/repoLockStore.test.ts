@@ -769,3 +769,20 @@ test("PR #1788 review: the hand-off transfer is fenced on the graph incarnation 
   assertEquals(await transferRepoLockToPr(data, engine, { repo: REPO, runKey: "rk:b", processKey: "g-stale", prKey: "o/r#8" }), { transferred: false, released: false });
   assertEquals(stateOf("rk:b"), "held", "a superseded instance never moves its successor's hold");
 });
+
+test("PR #1788 review: the hand-off fallback release re-checks PR liveness under its own mutex (resubmission interleaving)", async () => {
+  const { data, raw, engine } = world();
+  const stateOf = (k: string) => (raw.prepare(`SELECT state FROM repo_locks WHERE run_key = ?`).get(k) as { state: string } | undefined)?.state;
+  raw.prepare(`INSERT INTO repo_locks (repo, run_key, mode, state, requested_at, granted_at, process_key) VALUES (?, 'rk:a', 'shared', 'held', 't', 't', 'g1')`).run(REPO);
+  // The PR was read settled, then resubmitted before the fallback release took the mutex.
+  pr(raw, "o/r#7", "converging");
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#2", mode: "exclusive", processKey: "p2" })).granted, false);
+  const rel = await releaseRepoLock(data, engine, { repo: REPO, runKey: "rk:a", processKey: "g1", unlessPrLive: "o/r#7" });
+  assertEquals(rel.released, false);
+  assertEquals(rel.prLive, true);
+  assertEquals(stateOf("rk:a"), "held", "the step keeps its hold for the live resubmission");
+  assertEquals(stateOf("o/r#2"), "queued", "the exclusive is never granted while the PR is live");
+  // The transfer then routes to the hand-off path instead of releasing.
+  assertEquals(await transferRepoLockToPr(data, engine, { repo: REPO, runKey: "rk:a", processKey: "g1", prKey: "o/r#7" }), { transferred: true, released: true });
+  assertEquals(stateOf("o/r#2"), "queued");
+});

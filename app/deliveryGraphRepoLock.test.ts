@@ -550,3 +550,24 @@ test("issue #1494: a null snapshot read is inconclusive — the sweep retains th
     assertEquals(rowOf(app, stepKey)?.state, "held", "an inconclusive (null-snapshot) owner keeps its lock");
   });
 });
+
+test("PR #1788 review: a node behind a mandatory AND-join with a releaser is gated (no false bypass); an exclusive merge is not", () => {
+  // A.pr → C (enrolls), C → W, A.pr → W (W waits for the merge), W → B: the compiler joins W's producers, so
+  // C's hand-off always lands before W or B runs.
+  const joined = {
+    nodes: [
+      { id: "a", kind: "agent", emits: [{ name: "pr", type: "pr" }] },
+      { id: "c", kind: "connector" },
+      { id: "w", kind: "wait" },
+      { id: "b", kind: "agent" },
+    ],
+    edges: [{ from: "a.pr", to: "c" }, { from: "c", to: "w" }, { from: "a.pr", to: "w" }, { from: "w", to: "b" }],
+  } as never;
+  assertEquals(holdToEndDeadlocks(joined, new Set(["a"]), new Map([["a", "o/r"], ["b", "o/r"]]), new Map([["a", ["c"]]])), []);
+  // Control: an exclusive (first-token) merge of a guarded split lets the bypass arm through alone.
+  const merged = {
+    nodes: [{ id: "a", kind: "agent" }, { id: "c", kind: "connector" }, { id: "x", kind: "agent" }, { id: "w", kind: "wait" }, { id: "b", kind: "agent" }],
+    edges: [{ from: "a", to: "c", when: "p" }, { from: "a", to: "x", default: true }, { from: "c", to: "w" }, { from: "x", to: "w" }, { from: "w", to: "b" }],
+  } as never;
+  assertEquals(holdToEndDeadlocks(merged, new Set(["a"]), new Map([["a", "o/r"], ["b", "o/r"]]), new Map([["a", ["c"]]])).map((e) => e.path), ["nodes.b"]);
+});

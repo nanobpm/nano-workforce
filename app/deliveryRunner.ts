@@ -22,7 +22,7 @@ import { AGENT_SLA_TIMEOUT } from "./agentSla.ts";
 import { isPlausibleBranchName } from "./baseBranch.ts";
 import { isConvergeTarget } from "./convergeTargets.ts";
 import { type BoundFact, resolveConvergePr } from "./deliveryConnector.ts";
-import { deliveryNodeFacts, redactConnectorValue, resolveDeliveryFrom } from "./deliveryGraph.ts";
+import { analyzeExclusiveTopology, deliveryNodeFacts, exclusiveSplitNodes, redactConnectorValue, resolveDeliveryFrom } from "./deliveryGraph.ts";
 import { AGENT_QUEUE_WAIT_DEFAULT, AGENT_REPO_SPEC_HEADER, AGENT_SLA_CHECK_MAX_INTERVAL, AGENT_TERMINAL_SUCCESS_STATUSES, agentEnrollmentTarget, assertNever, compileDeliveryGraph, DELIVERY_GRAPH_PROCESS_ID, DELIVERY_NODE_DEFAULT_TIMEOUT, PR_RECONCILE_FIELDS, PR_RECONCILE_PLACEHOLDER, producerGuardFacts, redactFreeText, redactProbeTargetForDisplay, requiredEmitsByNodeId, skipNullableEmits } from "./deliveryGraphCompiler.ts";
 import { GENERIC_HUMAN_FORM, resolveHumanForm } from "./deliveryHuman.ts";
 import type { DeliveryLayoutInfo, LayoutWithFallbackOptions } from "./deliveryLayout.ts";
@@ -239,12 +239,44 @@ export function holdToEndDeadlocks(
 ): { path: string; message: string }[] {
   const nodeFacts = deliveryNodeFacts(graph);
   const next = new Map<string, Set<string>>();
+  const prev = new Map<string, Set<string>>();
+  const resolved: { fromNode: string; to: string; when?: unknown; default?: unknown }[] = [];
   for (const e of graph.edges ?? []) {
     const from = resolveDeliveryFrom(String(e.from), nodeFacts).nodeId;
+    const to = String(e.to);
+    resolved.push({ fromNode: from, to, when: e.when, default: e.default });
     const set = next.get(from) ?? new Set<string>();
-    set.add(String(e.to));
+    set.add(to);
     next.set(from, set);
+    const ps = prev.get(to) ?? new Set<string>();
+    ps.add(from);
+    prev.set(to, ps);
   }
+  // The compiler's join semantics (PR #1788 review): a fan-in compiles to a PARALLEL AND-join — it runs
+  // only after EVERY producer completes — unless the shared topology marks it an exclusive (first-token)
+  // merge. Derived from the ONE `analyzeExclusiveTopology` the compiler uses, so the two never drift.
+  const nodeIds = (graph.nodes ?? []).map((n) => String(n.id));
+  const forwardAdj = new Map<string, string[]>(nodeIds.map((id) => [id, [...(next.get(id) ?? [])]]));
+  const { mergeNodes } = analyzeExclusiveTopology(nodeIds, forwardAdj, exclusiveSplitNodes(resolved));
+  /** Nodes that can only start after some node of `stop` has completed: `stop` itself, an AND-join with
+   *  ANY such producer, or any other node all of whose producers are such nodes. */
+  const after = (stop: ReadonlySet<string>): Set<string> => {
+    const out = new Set<string>(stop);
+    for (let changed = true; changed; ) {
+      changed = false;
+      for (const id of nodeIds) {
+        if (out.has(id)) continue;
+        const ps = [...(prev.get(id) ?? [])];
+        if (ps.length === 0) continue;
+        const andJoin = ps.length > 1 && !mergeNodes.has(id);
+        if (andJoin ? ps.some((p) => out.has(p)) : ps.every((p) => out.has(p))) {
+          out.add(id);
+          changed = true;
+        }
+      }
+    }
+    return out;
+  };
   const reach = (start: string): Set<string> => {
     const seen = new Set<string>();
     const stack = [...(next.get(start) ?? [])];
@@ -276,14 +308,17 @@ export function holdToEndDeadlocks(
     if (repo === null) continue;
     const lockKey = normaliseRepo(repo);
     const releasers = releasersOf.get(a) ?? [];
-    const beforeRelease = reachAvoiding(a, new Set(releasers));
+    // Gated behind a releaser: a node that cannot start until some releaser of A completed (incl. via a
+    // mandatory AND-join) cannot run while A still holds, nor gate that releaser.
+    const gated = after(new Set(releasers));
+    const beforeRelease = reachAvoiding(a, gated);
     for (const [b, other] of lockRepoByNodeId) {
       if (b === a || other === null || normaliseRepo(other) !== lockKey) continue;
       const fromB = reach(b);
       // Fail closed (PR #1788 review): B (not upstream of A) deadlocks if it can run while A still holds —
       // reachable from A on a path bypassing every releaser (a default/parallel branch) — or if it can gate
       // ANY releaser (fan-in, or one of several parallel release paths).
-      const blocking = !fromB.has(a) && (beforeRelease.has(b) || releasers.some((c) => fromB.has(c)));
+      const blocking = !fromB.has(a) && !gated.has(b) && (beforeRelease.has(b) || releasers.some((c) => fromB.has(c)));
       if (!blocking) continue;
       errors.push({
         path: `nodes.${b}`,
