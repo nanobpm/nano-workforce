@@ -8,6 +8,7 @@ import { type MessageSubscriptionSearchItem, WAVE_MERGED_MESSAGE } from "./activ
 import { CAPS_RESOLVED_MESSAGE, type CapabilityNeed, capabilityGateKey, capabilityNeedToProbeInput, capabilityTaskBarrierKey, type ResolvedCapability, renderResolvedDepsBrief, UnresolvableCapabilityRefError } from "./capabilityNeed.ts";
 import { derivePlanDelivery } from "./deliveryPasses.ts";
 import { type EngineHeaderSource, resolveEngineHeaders } from "./engineAuth.ts";
+import { featureRunsTracking } from "./feature.ts";
 import { coalesceTitle, ensurePromotionPr, fetchDefaultBranch } from "./github.ts";
 import { capabilityGates, inboundPlanDeps, plans, planTaskNeeds, planTasks } from "./plan.ts";
 import { derivePromotionState, isEpicIntegrationBranch, isPromotable, promotionPrBody, promotionPrTitle } from "./promotion.ts";
@@ -444,6 +445,27 @@ export async function pollWaitGate(data: DataLayer) {
   }
 }
 
+/** True when an epic member run's PR (issue #1409) merged strictly after the epic's MERGED promotion PR —
+ * i.e. `epic/*` carries work the default branch has not received. */
+async function landedAfterPromotion(
+  data: DataLayer,
+  epicKey: string,
+  promotionPr: string,
+  statusByPrKey: Map<string, string>,
+  mergedAtByPrKey: Map<string, string>,
+): Promise<boolean> {
+  if (statusByPrKey.get(promotionPr) !== "merged") return false;
+  const promotedAt = mergedAtByPrKey.get(promotionPr);
+  if (!promotedAt) return false;
+  const promotedMs = Date.parse(promotedAt);
+  for (const m of await data.table<{ feature_key: string; epic_key: string }>("epic_member_runs", "feature_key").find({ epic_key: epicKey })) {
+    const run = await featureRunsTracking(data).get(m.feature_key);
+    const at = run?.pr_key ? mergedAtByPrKey.get(run.pr_key) : undefined;
+    if (at && statusByPrKey.get(run?.pr_key ?? "") === "merged" && Date.parse(at) > promotedMs) return true;
+  }
+  return false;
+}
+
 /** Idempotent promotion pass (issue #299): open — and then track — the `epic/* → <default>`
  * promotion PR for every epic that has LANDED on a custom integration branch. This is the missing
  * counterpart to `ensureBaseBranch`: that creates the `epic/*` branch slices merge into; this
@@ -467,7 +489,11 @@ export async function pollPromotion(data: DataLayer, engine: EngineClient, token
   // Preload every PR status once per pass (mirrors pollDelivery — avoids an N+1 `prs(data).get`).
   // Read the ADR-0065 derived edge (`derived_status`) so a terminated slice reads `abandoned`.
   const statusByPrKey = new Map<string, string>();
-  for (const pr of await prsTracking(data).all()) statusByPrKey.set(pr.pr_key, pr.derived_status);
+  const mergedAtByPrKey = new Map<string, string>();
+  for (const pr of await prsTracking(data).all()) {
+    statusByPrKey.set(pr.pr_key, pr.derived_status);
+    if (pr.merged_at) mergedAtByPrKey.set(pr.pr_key, pr.merged_at);
+  }
   for (const plan of await plans(data).all()) {
     const base = plan.base_branch;
     // A non-`epic/*` base is never promotable — short-circuit before the per-plan delivery join.
@@ -480,6 +506,15 @@ export async function pollPromotion(data: DataLayer, engine: EngineClient, token
       if (!isPromotable({ delivery, base_branch: base })) continue;
       // Already opened → project state from the promotion PR's live status, and re-enroll it if its
       // convergence row went missing (a prior submit failed, or the app/engine store desynced).
+      // Issue #1409 review: a follow-up that JOINED the epic after its promotion PR already merged lands on
+      // `epic/*` only — the persisted `promotion_pr` would otherwise block a second promotion forever. When a
+      // member PR merged after the promotion PR did, release the recorded promotion and fall through to open
+      // a fresh one (a still-open promotion PR needs nothing: its head is the branch, so it carries the work).
+      if (plan.promotion_pr && (await landedAfterPromotion(data, plan.plan_key, plan.promotion_pr, statusByPrKey, mergedAtByPrKey))) {
+        await plans(data).update(plan.plan_key, { promotion_pr: null, promotion_state: "ready", updated_at: now() });
+        plan.promotion_pr = null;
+        plan.promotion_state = "ready";
+      }
       if (plan.promotion_pr) {
         const prStatus = statusByPrKey.get(plan.promotion_pr) ?? null;
         const nextState = derivePromotionState(true, prStatus === "merged");

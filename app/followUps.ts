@@ -21,7 +21,8 @@
 //      (`runFollowUpDispatches`) — no second implementation.
 //
 // A follow-up whose parent run belongs to an epic records the epic (`epic_key`) and inherits its base
-// branch, so it lists on the epic's page; its own declared prerequisites gate it like every other run.
+// branch; on dispatch the started run JOINS the epic (`feature_runs.epic_key`, issue #1409), so it lists
+// on the epic's pages, and it is gated by the epic's dependency gates on top of its own prerequisites.
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { featureRunsTracking } from "./feature.ts";
 import { type FollowUpDispatchDeps, followUpBackoffMs, runFollowUpDispatches } from "./followUpDispatch.ts";
@@ -205,25 +206,33 @@ export interface FollowUpParent {
  *  run that opened it, else the epic whose slice it is, else the bare PR (converge on, merge as asked). */
 export function followUpParent(data: DataLayer, prKey: string, prText: string | null, prBase: string | null): FollowUpParent {
   const db = data.source().db;
-  const feature = db.all<{ feature_key: string; base_branch: string; converge: number; auto_merge: number }>(
-    "SELECT feature_key, base_branch, converge, auto_merge FROM feature_runs WHERE pr_key = ? COLLATE NOCASE ORDER BY updated_at DESC",
-    [prKey],
-  )[0] ??
+  type ParentRun = { feature_key: string; base_branch: string; converge: number; auto_merge: number; epic_key: string | null };
+  // Epic membership is resolved from the PRODUCING incarnation (issue #1409 review): the live run's
+  // `epic_member_runs` row, or — after a re-seed nulled its `pr_key` — the replaced incarnation's
+  // snapshot in `epic_member_prior_runs`. Never historical `followups.epic_key`, which would re-join an
+  // epic a standalone re-seed left.
+  const feature =
+    db.all<ParentRun>(
+      "SELECT f.feature_key, f.base_branch, f.converge, f.auto_merge, m.epic_key FROM feature_runs f LEFT JOIN epic_member_runs m ON m.feature_key = f.feature_key WHERE f.pr_key = ? COLLATE NOCASE ORDER BY f.updated_at DESC",
+      [prKey],
+    )[0] ??
     // A restart nulled the run's `pr_key`: its recorded prior-run settings are the parent.
-    db.all<{ feature_key: string; base_branch: string; converge: number; auto_merge: number }>(
-      "SELECT feature_key, base_branch, converge, auto_merge FROM followup_prior_runs WHERE pr_key = ? COLLATE NOCASE",
+    db.all<ParentRun>(
+      "SELECT r.feature_key, r.base_branch, r.converge, r.auto_merge, m.epic_key FROM followup_prior_runs r LEFT JOIN epic_member_prior_runs m ON m.pr_key = r.pr_key WHERE r.pr_key = ? COLLATE NOCASE",
+      [prKey],
+    )[0] ??
+    // A cleanly-harvested prior PR has no `followup_prior_runs` row; its membership snapshot still
+    // names the producing run and epic.
+    db.all<ParentRun>(
+      "SELECT m.feature_key, f.base_branch, f.converge, f.auto_merge, m.epic_key FROM epic_member_prior_runs m JOIN feature_runs f ON f.feature_key = m.feature_key WHERE m.pr_key = ? COLLATE NOCASE",
       [prKey],
     )[0];
   const plan = db.all<{ plan_key: string; base_branch: string | null; auto_merge: number | null }>(
     "SELECT p.plan_key, p.base_branch, p.auto_merge FROM plan_tasks t JOIN plans p ON p.plan_key = t.plan_key WHERE t.pr_key = ? COLLATE NOCASE ORDER BY t.updated_at DESC",
     [prKey],
   )[0];
-  // A follow-up of a follow-up stays in its ancestor's epic.
-  const inherited = feature
-    ? db.all<{ epic_key: string | null }>("SELECT epic_key FROM followups WHERE issue_ref = ? COLLATE NOCASE AND epic_key IS NOT NULL", [feature.feature_key])[0]
-    : undefined;
   const pr = db.all<{ merge_requested: number | null }>("SELECT merge_requested FROM pull_requests WHERE pr_key = ?", [prKey])[0];
-  const epicKey = plan?.plan_key ?? inherited?.epic_key ?? null;
+  const epicKey = plan?.plan_key ?? feature?.epic_key ?? null;
   // The PR's CURRENT merge setting wins (an operator may have disabled auto-merge on an adopted PR,
   // which `submitPr` records on `merge_requested`); the run's original flag is only a fallback.
   const current = pr?.merge_requested === null || pr?.merge_requested === undefined ? null : Number(pr.merge_requested) === 1;
@@ -823,6 +832,7 @@ async function dispatchApproved(
       baseBranch: r.base_branch,
       autoMerge: r.auto_merge === 1,
       converge: r.converge === 1,
+      epicKey: r.epic_key,
       attempts: Number(r.dispatch_attempts ?? 0),
       lastAttemptAt: r.dispatch_last_attempt_at,
       claimedAt: r.dispatch_claimed_at,

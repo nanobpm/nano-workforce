@@ -286,6 +286,32 @@
     },
     {
       "type": "dataGrid",
+      "id": "epic-followup-runs",
+      "props": {
+        "title": "Follow-up runs (joined this epic)",
+        "rowKey": "feature_key",
+        "refreshMs": 5000,
+        "collapsible": true,
+        "defaultCollapsed": true,
+        "empty": "No dispatched follow-up has joined this epic.",
+        "data": {
+          "kind": "datasource",
+          "source": "app",
+          "table": "epic_member_run_read_model",
+          "orderBy": { "field": "joined_at", "dir": "asc" },
+          "filter": [{ "field": "epic_key", "eqParam": true }]
+        },
+        "columns": [
+          { "field": "feature_key", "header": "Issue", "linkField": "issue_url" },
+          { "field": "title", "header": "Title" },
+          { "field": "status", "header": "Status", "width": "9rem" },
+          { "field": "pr_key", "header": "PR" },
+          { "field": "joined_at", "header": "Joined", "width": "9rem" }
+        ]
+      }
+    },
+    {
+      "type": "dataGrid",
       "id": "wave-state",
       "props": {
         "title": "Wave state",

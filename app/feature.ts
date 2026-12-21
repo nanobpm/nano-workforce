@@ -340,6 +340,16 @@ function capabilityDetail(p: unknown): string {
   return ` (${[r ? `capability ${r}` : null, k ? `in ${k}` : null].filter((x) => x !== null).join(" ")})`;
 }
 
+/** Snapshot a run's current epic membership onto its (about-to-be-replaced) PR (issue #1409), keyed on
+ * the PR so follow-ups harvested from it keep resolving the epic. Idempotent: the first snapshot wins. */
+export async function snapshotPriorEpicMembership(data: DataLayer, featureKey: string, priorPr: string | null | undefined, ts: string): Promise<void> {
+  if (!priorPr || priorPr.toLowerCase() === featureKey.toLowerCase()) return;
+  const membership = await data.table<{ feature_key: string; epic_key: string; joined_at: string }>("epic_member_runs", "feature_key").get(featureKey);
+  if (!membership) return;
+  const priorMembers = data.table<{ pr_key: string; feature_key: string; epic_key: string; recorded_at: string }>("epic_member_prior_runs", "pr_key");
+  if (!(await priorMembers.get(priorPr))) await priorMembers.insert({ pr_key: priorPr, feature_key: featureKey, epic_key: membership.epic_key, recorded_at: ts });
+}
+
 export const FEATURE_RUN_STATUSES = [
   "running", // the agent is implementing
   "escalated", // NON-terminal: the run is parked at the `feature-escalation` operator user task,
@@ -833,6 +843,8 @@ export function withFeatureLaunchLock<T>(key: string, fn: () => Promise<T>): Pro
 export interface StartFeatureOptions {
   prefetched?: { title: string | null; labels: string[] };
   timings?: StartTimings;
+  /** Issue #1409: the epic this run joins (a follow-up dispatched from an epic's run). */
+  epicKey?: string | null;
 }
 
 export function startFeature(
@@ -1141,6 +1153,10 @@ async function startFeatureSerialized(
     await freezeFollowUpPolicyOntoPr(data, parsed.planKey, trackedExisting.pr_key);
     // …and keep that PR discoverable with its parent settings (a raise-only PR has no other record).
     await recordPriorRunPr(data, { ...trackedExisting, feature_key: parsed.planKey });
+    // Snapshot the replaced incarnation's epic membership onto its PR BEFORE the update below clears
+    // `pr_key`, so an interruption between the two writes never strands follow-ups of that prior PR
+    // without the epic they were produced in (the retry re-reads the still-present `pr_key`).
+    await snapshotPriorEpicMembership(data, parsed.planKey, trackedExisting.pr_key, ts);
     await table.update(parsed.planKey, {
       status: "running",
       base_branch: base,
@@ -1206,6 +1222,16 @@ async function startFeatureSerialized(
       launched_at: ts,
       updated_at: ts,
     });
+  }
+  // Issue #1409: record the run's epic membership (a follow-up dispatched from an epic's run). A fresh
+  // incarnation's membership is its own — a re-seed with no epic drops the prior run's.
+  const members = data.table<{ feature_key: string; epic_key: string; joined_at: string }>("epic_member_runs", "feature_key");
+  const membership = await members.get(parsed.planKey);
+  if (opts.epicKey) {
+    if (membership) await members.update(parsed.planKey, { epic_key: opts.epicKey, joined_at: ts });
+    else await members.insert({ feature_key: parsed.planKey, epic_key: opts.epicKey, joined_at: ts });
+  } else if (membership) {
+    await members.delete(parsed.planKey);
   }
   // Persist the opt-in's origin (PR #1371 review) so a later live resubmission that omits the field can't
   // widen an explicit opt-out via the project default.
