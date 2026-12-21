@@ -126,7 +126,7 @@ test("#899: a failed or transport-less retarget yields the dead-end question", a
 test("#899: pendingDeadEnd tracks the intent until it is resolved, counting replay dispatches", () => {
   const row = (id: number, outcome: string, detail = "feat/x") => ({ id, method: "base-guard", outcome, detail });
   assertEquals(pendingDeadEnd([]), null);
-  const legacy = { oldBase: "feat/x", cutoff: null, dispatchedByCurrentJob: false };
+  const legacy = { oldBase: "feat/x", cutoff: null, dispatchedByCurrentJob: false, bound: false };
   assertEquals(pendingDeadEnd([row(1, DEAD_END_INTENT)]), { ...legacy, dispatches: 0 });
   assertEquals(pendingDeadEnd([row(1, DEAD_END_INTENT), row(2, DEAD_END_REPLAY), row(3, "blocked"), row(4, DEAD_END_REPLAY)]), { ...legacy, dispatches: 2 });
   assertEquals(pendingDeadEnd([row(1, DEAD_END_INTENT, encodeDeadEndIntent("feat/x", CUT))])?.cutoff, CUT);
@@ -139,7 +139,7 @@ test("#899: a redelivered job's replay handoff is charged once (keyed by job key
   const row = (id: number, outcome: string, detail: string) => ({ id, method: "base-guard", outcome, detail });
   const rows = [row(1, DEAD_END_INTENT, encodeDeadEndIntent("feat/x", CUT)), row(2, DEAD_END_REPLAY, encodeDeadEndReplay("feat/x", "j1")), row(3, DEAD_END_REPLAY, encodeDeadEndReplay("feat/x", "j1"))];
   assertEquals(pendingDeadEnd(rows)?.dispatches, 1);
-  assertEquals(pendingDeadEnd(rows, "j1"), { oldBase: "feat/x", cutoff: CUT, dispatches: 0, dispatchedByCurrentJob: true });
+  assertEquals(pendingDeadEnd(rows, "j1"), { oldBase: "feat/x", cutoff: CUT, dispatches: 0, dispatchedByCurrentJob: true, bound: true });
   assertEquals(pendingDeadEnd(rows, "j2")?.dispatches, 1);
 });
 
@@ -192,7 +192,7 @@ test("#899: a resolution is bound to its verified head — a moved head reopens 
   const rows = [row(1, DEAD_END_INTENT, encodeDeadEndIntent("feat/x", CUT)), row(2, DEAD_END_REPLAY, JSON.stringify({ jobKey: "j1" })), row(3, DEAD_END_RESOLVED, encodeDeadEndResolved("feat/x", "main", H1))];
   assertEquals(pendingDeadEnd(rows, "", H1), null);
   assertEquals(pendingDeadEnd(rows, "", null), null);
-  assertEquals(pendingDeadEnd(rows, "", H2), { oldBase: "feat/x", cutoff: CUT, dispatches: 1, dispatchedByCurrentJob: false });
+  assertEquals(pendingDeadEnd(rows, "", H2), { oldBase: "feat/x", cutoff: CUT, dispatches: 1, dispatchedByCurrentJob: false, bound: true });
   // A newer resolution against the new head closes it again.
   assertEquals(pendingDeadEnd([...rows, row(4, DEAD_END_RESOLVED, encodeDeadEndResolved("feat/x", "main", H2))], "", H2), null);
 });
@@ -206,14 +206,14 @@ test("#899: successive resolutions and post-resolution replays keep the retained
   // A second resolution (head H2) must not discard the intent: a later force-push to H3 reopens it.
   const twice = [...base, row(4, DEAD_END_RESOLVED, encodeDeadEndResolved("feat/x", "main", H2))];
   assertEquals(pendingDeadEnd(twice, "", H2), null);
-  assertEquals(pendingDeadEnd(twice, "", H3), { oldBase: "feat/x", cutoff: CUT, dispatches: 1, dispatchedByCurrentJob: false });
+  assertEquals(pendingDeadEnd(twice, "", H3), { oldBase: "feat/x", cutoff: CUT, dispatches: 1, dispatchedByCurrentJob: false, bound: true });
   // A replay dispatched after the head moved still counts toward the limit and is recognised on redelivery.
   const replayed = [...base, row(4, DEAD_END_REPLAY, encodeDeadEndReplay("feat/x", "j2"))];
-  assertEquals(pendingDeadEnd(replayed, "", H2), { oldBase: "feat/x", cutoff: CUT, dispatches: 2, dispatchedByCurrentJob: false });
-  assertEquals(pendingDeadEnd(replayed, "j2", H2), { oldBase: "feat/x", cutoff: CUT, dispatches: 1, dispatchedByCurrentJob: true });
+  assertEquals(pendingDeadEnd(replayed, "", H2), { oldBase: "feat/x", cutoff: CUT, dispatches: 2, dispatchedByCurrentJob: false, bound: true });
+  assertEquals(pendingDeadEnd(replayed, "j2", H2), { oldBase: "feat/x", cutoff: CUT, dispatches: 1, dispatchedByCurrentJob: true, bound: true });
   // And a resolution after that replay keeps both handoffs.
   const again = [...replayed, row(5, DEAD_END_RESOLVED, encodeDeadEndResolved("feat/x", "main", H2))];
-  assertEquals(pendingDeadEnd(again, "", H3), { oldBase: "feat/x", cutoff: CUT, dispatches: 2, dispatchedByCurrentJob: false });
+  assertEquals(pendingDeadEnd(again, "", H3), { oldBase: "feat/x", cutoff: CUT, dispatches: 2, dispatchedByCurrentJob: false, bound: true });
 });
 
 test("advanceDeadEnd: a base retargeted elsewhere by an operator pauses without retargeting", async () => {
@@ -286,4 +286,11 @@ test("#1777: a parent that DROPPED its tail (M-A-B -> M-A, child M-A-B-C) is unp
   // fetchPrCommitShas returns null for a force-pushed PR, so the tail-drop tip match never proves landing.
   const prs = [{ number: 5, base: "main", merged: true, open: false }];
   assertEquals(await bindLandingEvidence({ prs, cutoff: "a".repeat(40), defaultBranch: "main" }, async () => null), "unproven");
+});
+
+test("#1777: an intent recorded without the bound marker (legacy code) is reported unbound", () => {
+  const row = (detail: string) => ({ id: 1, method: "base-guard", outcome: DEAD_END_INTENT, detail });
+  assertEquals(pendingDeadEnd([row(JSON.stringify({ oldBase: "feat/x", cutoff: CUT }))])?.bound, false);
+  assertEquals(pendingDeadEnd([row(encodeDeadEndIntent("feat/x", CUT))])?.bound, true);
+  assertEquals(pendingDeadEnd([row(JSON.stringify({ oldBase: "feat/x", cutoff: "bad", bound: true }))])?.bound, false);
 });

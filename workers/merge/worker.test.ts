@@ -2716,7 +2716,7 @@ test("pr.merge #1505: a backstop read that fails once then recovers does NOT esc
 
 // Issue #899: a dead-end base is retargeted onto the default branch instead of escalating.
 const DEAD_END_CUT = "c".repeat(40);
-const DEAD_END_INTENT_DETAIL = JSON.stringify({ oldBase: "feat/x", cutoff: DEAD_END_CUT });
+const DEAD_END_INTENT_DETAIL = JSON.stringify({ oldBase: "feat/x", cutoff: DEAD_END_CUT, bound: true });
 type Landed = "landed" | "landed-elsewhere" | "open" | "unknown";
 function deadEndHandler(
   opts: { landed: Landed; compare: string | null; headCompare?: string | null; retargetFails?: boolean; base?: string },
@@ -3034,5 +3034,31 @@ test("pr.merge #1777: a reused branch name whose fork-point revision merged only
     assertEquals(out.mergeStatus, "blocked");
     assertEquals(String(out.question).includes("not into 'main'"), true);
     assertEquals(retargets, []);
+  });
+});
+
+const LEGACY_INTENT = JSON.stringify({ oldBase: "feat/x", cutoff: DEAD_END_CUT });
+test("pr.merge #1777: a legacy (unbound) intent on the original base is re-bound to landing evidence before resuming", async () => {
+  await withGithub(mergifyRoutes, async () => {
+    const { app, stores } = fakeApp();
+    stores.merges.push({ id: 1, pr_key: "acme/widgets#7", method: "base-guard", outcome: "dead-end-intent", detail: LEGACY_INTENT });
+    const retargets: string[] = [];
+    const out = (await deadEndHandler({ landed: "landed", compare: "diverged" }, retargets)(DEAD_END_JOB, app)) as Record<string, unknown>;
+    assertEquals(out.deadEndRebase, true);
+    assertEquals(stores.merges.filter((r) => r.outcome === "dead-end-intent").map((r) => r.detail), [LEGACY_INTENT, DEAD_END_INTENT_DETAIL]);
+  });
+});
+
+test("pr.merge #1777: a legacy (unbound) intent on an already-retargeted PR escalates instead of resuming", async () => {
+  await withGithub(mergifyRoutes, async () => {
+    const { app, stores } = fakeApp();
+    stores.merges.push({ id: 1, pr_key: "acme/widgets#7", method: "base-guard", outcome: "dead-end-intent", detail: LEGACY_INTENT });
+    const retargets: string[] = [];
+    const out = (await deadEndHandler({ landed: "unknown", compare: "diverged", base: "main" }, retargets)(DEAD_END_JOB, app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "blocked");
+    assertEquals(out.mergeBlockMethod, "base-guard");
+    assertEquals(String(out.question).includes("older merge loop"), true);
+    assertEquals(retargets, []);
+    assertEquals(stores.merges.some((r) => r.outcome === "replay-dispatched"), false);
   });
 });

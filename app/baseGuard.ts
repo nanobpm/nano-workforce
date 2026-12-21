@@ -175,7 +175,9 @@ const SHA_RE = /^[0-9a-f]{40}$/;
  * tip) is the replay boundary: the old base can advance after the child branched or after it landed,
  * so `compare(<old-base>...<head>)` can read `diverged` before any replay ever happened. */
 export function encodeDeadEndIntent(oldBase: string, cutoff: string): string {
-  return JSON.stringify({ oldBase, cutoff });
+  // `bound: true` records that the cutoff was validated against the landed revision (issue #1777);
+  // an intent persisted by older code lacks it and must be revalidated before any recovery step.
+  return JSON.stringify({ oldBase, cutoff, bound: true });
 }
 
 /** The replay-dispatch row's `detail`, keyed by the job that dispatched it so a redelivered job whose
@@ -203,6 +205,9 @@ export interface PendingDeadEnd {
   dispatches: number;
   /** Whether `currentJobKey` already recorded a dispatch (a redelivery of the same handoff). */
   dispatchedByCurrentJob: boolean;
+  /** Whether the intent's cutoff was bound to the landed revision when recorded (issue #1777). An
+   * unbound (legacy) intent never drives a retarget/replay: the caller escalates instead. */
+  bound: boolean;
 }
 
 /** The pending dead-end replay recorded in a PR's audit rows, or `null` when none is open. */
@@ -215,7 +220,7 @@ export function pendingDeadEnd(
     .map((r, idx) => ({ r, ord: typeof r.id === "number" ? r.id : idx }))
     .filter(({ r }) => r.method === "base-guard")
     .sort((a, b) => a.ord - b.ord);
-  type Intent = { oldBase: string; cutoff: string | null; handoffs: Set<string> };
+  type Intent = { oldBase: string; cutoff: string | null; bound: boolean; handoffs: Set<string> };
   const retained = (x: { prior: Intent } | null): Intent | null => x?.prior ?? null;
   let pending: Intent | null = null;
   // The last resolution, bound to the head it verified. A head that moved since (e.g. a force-push
@@ -227,9 +232,10 @@ export function pendingDeadEnd(
       if (j) {
         const oldBase = typeof j.oldBase === "string" ? j.oldBase : "";
         if (!oldBase) continue;
-        pending = { oldBase, cutoff: typeof j.cutoff === "string" && SHA_RE.test(j.cutoff) ? j.cutoff : null, handoffs: new Set() };
+        const cutoff = typeof j.cutoff === "string" && SHA_RE.test(j.cutoff) ? j.cutoff : null;
+        pending = { oldBase, cutoff, bound: cutoff !== null && j.bound === true, handoffs: new Set() };
       } else {
-        pending = { oldBase: r.detail, cutoff: null, handoffs: new Set() };
+        pending = { oldBase: r.detail, cutoff: null, bound: false, handoffs: new Set() };
       }
       resolved = null;
     } else if (r.outcome === DEAD_END_RESOLVED) {
@@ -251,7 +257,7 @@ export function pendingDeadEnd(
   if (!pending && resolved && currentHead !== null && currentHead !== resolved.head) pending = resolved.prior;
   if (!pending) return null;
   const mine = currentJobKey !== "" && pending.handoffs.has(`job:${currentJobKey}`);
-  return { oldBase: pending.oldBase, cutoff: pending.cutoff, dispatches: pending.handoffs.size - (mine ? 1 : 0), dispatchedByCurrentJob: mine };
+  return { oldBase: pending.oldBase, cutoff: pending.cutoff, dispatches: pending.handoffs.size - (mine ? 1 : 0), dispatchedByCurrentJob: mine, bound: pending.bound };
 }
 
 /** The re-arm decision a resolution recorded for `currentJobKey`: when this job's own LAST base-guard
