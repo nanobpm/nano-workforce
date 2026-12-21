@@ -1266,9 +1266,10 @@
           <zeebe:input source="=&#34;convergence&#34;" target="answerContext" />
           <zeebe:input source="=completedUserTaskKey" target="completedUserTaskKey" />
           <zeebe:input source="=completedCompletionId" target="completedCompletionId" />
+          <zeebe:input source="=null" target="nextScopeRulings" />
           <zeebe:output source="=(if scopePending = true then answer + (if is defined(question) and question != null then &#34;\n\n---\nRuling context (the scope question this answer decided; honour it only for the same affected issue and material scope):\n&#34; + question else &#34;&#34;) else scopeAnswer)" target="scopeAnswer" />
           <zeebe:output source="=(if scopePending = true then (if is defined(answeredBy) and answeredBy != null then answeredBy else &#34;unknown&#34;) else (if is defined(scopeAnsweredBy) then scopeAnsweredBy else null))" target="scopeAnsweredBy" />
-          <zeebe:output source="=(if scopePending = true and is defined(nextScopeRulings) and nextScopeRulings != null then nextScopeRulings else (if is defined(scopeRulings) then scopeRulings else null))" target="scopeRulings" />
+          <zeebe:output source="=(if scopePending = true and is defined(answeredBy) and answeredBy = &#34;operator&#34; and is defined(nextScopeRulings) and nextScopeRulings != null then nextScopeRulings else (if is defined(scopeRulings) then scopeRulings else null))" target="scopeRulings" />
           <zeebe:output source="=null" target="nextScopeRulings" />
           <zeebe:output source="=(if scopePending = true and is defined(question) and question != null then answer + &#34;\n\n---\nDecided question (the canonical scope question this answer replies to — read the answer against THIS question, not your own earlier wording):\n&#34; + question else answer)" target="answer" />
           <zeebe:output source="=0" target="huskRetries" />

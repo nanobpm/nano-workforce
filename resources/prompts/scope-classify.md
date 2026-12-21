@@ -179,8 +179,12 @@ the worker fence says held), and do not bother writing a result.
    `answer`, `answeredBy` and decided `question`), not just the latest: rulings given
    sequentially for different closing issues are all live, so never re-raise an issue
    whose material scope an `operator` entry already decided. Each ruling applies **only**
-   to its own entry's issue (`issue`) and material scope: it never clears another closing
-   issue. Evaluate every closing reference independently, then return **one** verdict —
+   to its own entry's issue and material scope: it never clears another closing issue.
+   The entry's `issue` field is only a bare number, so never match on it alone — two
+   repositories can share an issue number. Match the fully-qualified `owner/repo#N` named
+   in the entry's decided `question` exactly against the closing reference (a local `#N`
+   means this PR's repository), as well as its material scope; a ruling for one
+   repository never clears an issue in another. Evaluate every closing reference independently, then return **one** verdict —
    `scopeBlocked: false` only when **every** closing issue is either fully delivered or
    covered by an `operator` ruling that permits closing it.
    - The answer is followed by a **"Ruling context"** block: the exact scope question it

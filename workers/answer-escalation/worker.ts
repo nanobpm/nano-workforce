@@ -333,14 +333,18 @@ async function answerEscalation(job: Parameters<AppJobHandler<In>>[0], app: Para
   // earlier one and re-raise it. The ledger is keyed by affected issue + material fingerprint.
   // Only an OPERATOR answer is a ruling: a later agent/unattributed answer to the same question must not
   // replace a live operator entry (it still reaches the classifier via `scopeAnswer`/`scopeAnsweredBy`).
-  // Key the entry on the PERSISTED escalation question (the one the operator actually decided), looked
-  // up by id on a retry, falling back to the resumed token's `question` only when no row is found.
+  // Key the entry on the PERSISTED escalation question (the one the operator actually decided). Only
+  // two deliveries may record: the one whose guarded UPDATE retired the row (a first-hand answer, which
+  // supersedes an older entry for the same key), or an exact-id crash retry whose stored row is
+  // `answered` with THIS answer (a replay, which never overwrites a live entry). A stale escalation, a
+  // row answered with different text, or a missing row records nothing — never the token's question.
   if (job.variables.scopePending === true && isOperatorDecision(answeredBy)) {
-    const persisted =
-      target?.question ?? (escalationId != null ? (await escs.find({ pr_key: prKey })).find((e) => e.id === escalationId)?.question : undefined);
-    const question = nonBlank(persisted) ?? job.variables.question;
-    const nextScopeRulings = recordScopeRuling(job.variables.scopeRulings, { question, answer, answeredBy });
-    if (nextScopeRulings !== undefined) return { answeredBy, nextScopeRulings };
+    const persisted = retiredNow ? target?.question : crashRetry ? (await escs.find({ pr_key: prKey })).find((e) => e.id === escalationId)?.question : undefined;
+    const question = nonBlank(persisted);
+    if (question !== undefined) {
+      const nextScopeRulings = recordScopeRuling(job.variables.scopeRulings, { question, answer, answeredBy }, { replay: !retiredNow });
+      if (nextScopeRulings !== undefined) return { answeredBy, nextScopeRulings };
+    }
   }
   return { answeredBy };
 }

@@ -307,12 +307,15 @@ export function scopeRulingKey(question: string): string {
  *  classifier (issue #1794) instead of the latest overwriting the earlier one. A re-answer of the same
  *  key replaces that entry. Returns the ledger as a JSON string, or undefined when there is nothing to add
  *  (no decided question or no answer). */
-export function recordScopeRuling(prior: unknown, input: { question: string | null | undefined; answer: string | null | undefined; answeredBy: string | null | undefined }): string | undefined {
+export function recordScopeRuling(prior: unknown, input: { question: string | null | undefined; answer: string | null | undefined; answeredBy: string | null | undefined }, opts: { replay?: boolean } = {}): string | undefined {
   const entries = parseScopeRulings(prior);
   const question = typeof input.question === "string" ? input.question.trim() : "";
   const answer = typeof input.answer === "string" ? input.answer.trim() : "";
   if (question === "" || answer === "") return undefined;
   const key = scopeRulingKey(question);
+  // A REPLAY (a redelivered, already-retired answer) never overwrites a live entry for the same key: a
+  // newer first-hand correction must not be silently restored to the older decision.
+  if (opts.replay === true && entries.some((e) => e.key === key)) return undefined;
   const marker = parseScopeRulingMarker(question);
   const entry: ScopeRulingEntry = {
     key,

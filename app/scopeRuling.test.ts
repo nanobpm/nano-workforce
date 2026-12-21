@@ -278,3 +278,10 @@ test("#1794: a blank question/answer adds nothing and a malformed ledger parses 
   const [e] = parseScopeRulings(legacy);
   assertEquals([e.issue, e.material, e.answeredBy, e.key.startsWith("scope-question:")], [null, null, "unknown", true]);
 });
+
+test("#1794 review: a replay never overwrites a live entry for the same key, but adds a new key", () => {
+  const q = (issue: number) => scopeRulingQuestion({ repo: "o/r", prNumber: 1, req: { issue, remainder: "CLI deferred", evidence: [] } });
+  const ledger = recordScopeRuling(null, { question: q(1), answer: "corrected", answeredBy: "operator" });
+  assertEquals(recordScopeRuling(ledger, { question: q(1), answer: "old", answeredBy: "operator" }, { replay: true }), undefined);
+  assertEquals(parseScopeRulings(recordScopeRuling(ledger, { question: q(2), answer: "y", answeredBy: "operator" }, { replay: true })).length, 2);
+});
