@@ -402,6 +402,8 @@ export interface FollowUpGithub {
   closeIssue(repo: string, number: number): Promise<void>;
   /** Post a comment on the issue. */
   commentIssue(repo: string, number: number, body: string): Promise<void>;
+  /** Issue #1413: does any comment on the issue contain `marker`? null when unreadable (decide nothing). */
+  hasComment(repo: string, number: number, marker: string): Promise<boolean | null>;
   /** Is the PR merged on GitHub (for a converged-but-unmarked row)? */
   isMerged(prKey: string): Promise<boolean>;
 }
@@ -983,6 +985,11 @@ async function dispatchApproved(
   );
 }
 
+/** The hidden marker of the operator-close attribution comment for one follow-up row (issue #1413). */
+export function followUpCloseCommentMarker(prKey: string, issueRef: string): string {
+  return `<!-- nwf:followup-close pr=${prKey} issue=${issueRef} -->`;
+}
+
 async function closeRequested(data: DataLayer, github: FollowUpGithub, planDelivery: PlanDeliveryReader | undefined, configured: (repo: string) => boolean, now: Date, log: (m: string) => void): Promise<number> {
   let closed = 0;
   for (const r of data.source().db.all<FollowUpRow>("SELECT * FROM followups WHERE status = 'close'")) {
@@ -1005,7 +1012,13 @@ async function closeRequested(data: DataLayer, github: FollowUpGithub, planDeliv
           .source()
           .db.run("UPDATE followups SET closed_on_github_at = ?, updated_at = ? WHERE pr_key = ? AND issue_ref = ?", [now.toISOString(), now.toISOString(), r.pr_key, r.issue_ref]);
       }
-      await github.commentIssue(parsed.repo, parsed.number, `Closed by the operator from the follow-up review of ${r.pr_key}.\n\n<!-- nano-agent -->`);
+      // Issue #1413: a retry after the close checkpoint may follow a comment that LANDED but whose
+      // response was lost (the host died before the status write). The per-row marker makes the
+      // retry idempotent; an unreadable comment list decides nothing (retried with backoff).
+      const marker = followUpCloseCommentMarker(r.pr_key, r.issue_ref);
+      const posted = r.closed_on_github_at ? await github.hasComment(parsed.repo, parsed.number, marker) : false;
+      if (posted === null) throw new Error(`could not read the comments of ${r.issue_ref} to check for an earlier close comment`);
+      if (!posted) await github.commentIssue(parsed.repo, parsed.number, `Closed by the operator from the follow-up review of ${r.pr_key}.\n\n${marker}\n<!-- nano-agent -->`);
       setStatus(data, r.pr_key, r.issue_ref, "closed", "closed by the operator", now.toISOString());
       closed++;
     } catch (err) {

@@ -9,11 +9,13 @@
 // passes run. Every scenario asserts the external writes and engine launches happened exactly once.
 import { rmSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { test } from "node:test";
+import { after, test } from "node:test";
 import { assertEquals } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
 import { bootPreMigrated, testTmpDir } from "#test-boot";
-import { defaultFollowUpStarter, followUpBackoffMs } from "./autoAccept.ts";
+import { defaultFollowUpStarter, followUpBackoffMs, resetKeyLocksForRestart } from "./autoAccept.ts";
+import { FEATURE_PROCESS_ID, resetFeatureLaunchLocksForRestart } from "./feature.ts";
+import { resetRepoLocksForRestart } from "./repoLockStore.ts";
 import type { FollowUpDispatchDeps } from "./followUpDispatch.ts";
 import {
   FOLLOWUP_REVIEW_PROCESS_ID,
@@ -26,6 +28,21 @@ import {
   recordReviewDecisions,
   setFollowUpPolicy,
 } from "./followUps.ts";
+
+// The real starter reads the issue title/labels through the process-wide GitHub transport, which
+// neither `world.github()` nor the injected readiness callback intercepts. Force the token transport
+// with no token so those reads are hermetic no-ops (no `gh` subprocess, no network), and restore the
+// prior environment afterwards (the same pattern as app/feature.test.ts).
+const PRIOR_TRANSPORT = process.env["NANO_PR_GITHUB_TRANSPORT"];
+const PRIOR_TOKEN = process.env["GITHUB_TOKEN"];
+process.env["NANO_PR_GITHUB_TRANSPORT"] = "token";
+delete process.env["GITHUB_TOKEN"];
+after(() => {
+  if (PRIOR_TRANSPORT === undefined) delete process.env["NANO_PR_GITHUB_TRANSPORT"];
+  else process.env["NANO_PR_GITHUB_TRANSPORT"] = PRIOR_TRANSPORT;
+  if (PRIOR_TOKEN === undefined) delete process.env["GITHUB_TOKEN"];
+  else process.env["GITHUB_TOKEN"] = PRIOR_TOKEN;
+});
 
 const APP_ROOT = resolve(import.meta.dirname, "..");
 const NOW = new Date("2026-12-16T10:00:00Z");
@@ -45,6 +62,7 @@ class World {
   readonly closedIssues = new Set<number>();
   readonly closeWrites: number[] = [];
   readonly commentWrites: number[] = [];
+  readonly commentBodies = new Map<number, string[]>();
   /** One-shot crash hooks: when set, the matching write lands and then the call never returns. */
   crashAfter: { createInstance?: string; closeIssue?: boolean; commentIssue?: boolean; issueState?: number } = {};
   private k = 1000;
@@ -83,13 +101,15 @@ class World {
           return hang();
         }
       },
-      commentIssue: async (_repo, n) => {
+      commentIssue: async (_repo, n, body) => {
         this.commentWrites.push(n);
+        this.commentBodies.set(n, [...(this.commentBodies.get(n) ?? []), body]);
         if (this.crashAfter.commentIssue) {
           this.crashAfter.commentIssue = false;
           return hang();
         }
       },
+      hasComment: async (_repo, n, marker) => (this.commentBodies.get(n) ?? []).some((b) => b.includes(marker)),
       isMerged: async () => true,
     };
   }
@@ -137,6 +157,10 @@ interface Host {
 }
 
 async function bootHost(dbFile: string, world: World): Promise<Host> {
+  // A restart starts with fresh process memory: the crashed pass's in-process locks die with it.
+  resetKeyLocksForRestart();
+  resetFeatureLaunchLocksForRestart();
+  resetRepoLocksForRestart();
   const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${dbFile}` } });
   const data = app.db;
   return {
@@ -241,26 +265,32 @@ test("#1413 a crash mid-harvest (rows partly saved, no ledger row) re-harvests w
   });
 });
 
-test("#1413 a crash after the review task starts (key never recorded) adopts it after restart — one review task", async () => {
-  await withWorld(async (world, boot) => {
-    const h1 = await boot();
-    await seedMergedRun(h1.data);
-    world.crashAfter.createInstance = FOLLOWUP_REVIEW_PROCESS_ID;
-    await crashDuring(h1, h1.deps(NOW));
-    assertEquals(world.launches(FOLLOWUP_REVIEW_PROCESS_ID).length, 1);
+for (const [label, firstRecovery] of [
+  ["inside", 1_000],
+  ["beyond", FOLLOWUP_REVIEW_RECONCILE_GRACE_MS * 3],
+] as const) {
+  test(`#1413 a crash after the review task starts (key never recorded) adopts it when the first restart is ${label} the grace — one review task`, async () => {
+    await withWorld(async (world, boot) => {
+      const h1 = await boot();
+      await seedMergedRun(h1.data);
+      world.crashAfter.createInstance = FOLLOWUP_REVIEW_PROCESS_ID;
+      await crashDuring(h1, h1.deps(NOW));
+      assertEquals(world.launches(FOLLOWUP_REVIEW_PROCESS_ID).length, 1);
 
-    // Restart inside the grace, then again well past it: the claim is adopted, never re-started.
-    const h2 = await boot();
-    assertEquals((await pollFollowUps(h2.data, h2.deps(later(1_000)))).reviews, 0);
-    await h2.stop();
-    const h3 = await boot();
-    assertEquals((await pollFollowUps(h3.data, h3.deps(later(FOLLOWUP_REVIEW_RECONCILE_GRACE_MS * 3)))).reviews, 0);
-    const [only] = world.launches(FOLLOWUP_REVIEW_PROCESS_ID);
-    assertEquals(world.launches(FOLLOWUP_REVIEW_PROCESS_ID).length, 1);
-    const ledger = h3.data.source().db.all<{ review_process_key: string | null }>("SELECT review_process_key FROM followup_harvests WHERE pr_key = 'o/r#7'");
-    assertEquals(ledger.map((x) => x.review_process_key), [only ?? null]);
+      // The FIRST recovery runs at this offset, so beyond-the-grace exercises unfinished-claim
+      // reconciliation (the window where wrongly releasing the claim would re-launch).
+      const h2 = await boot();
+      assertEquals((await pollFollowUps(h2.data, h2.deps(later(firstRecovery)))).reviews, 0);
+      await h2.stop();
+      const h3 = await boot();
+      assertEquals((await pollFollowUps(h3.data, h3.deps(later(firstRecovery + FOLLOWUP_REVIEW_RECONCILE_GRACE_MS * 3)))).reviews, 0);
+      const [only] = world.launches(FOLLOWUP_REVIEW_PROCESS_ID);
+      assertEquals(world.launches(FOLLOWUP_REVIEW_PROCESS_ID).length, 1);
+      const ledger = h3.data.source().db.all<{ review_process_key: string | null }>("SELECT review_process_key FROM followup_harvests WHERE pr_key = 'o/r#7'");
+      assertEquals(ledger.map((x) => x.review_process_key), [only ?? null]);
+    });
   });
-});
+}
 
 test("#1413 a crash after a follow-up run launches (before the row is stamped) never launches it twice", async () => {
   await withWorld(async (world, boot) => {
@@ -294,6 +324,34 @@ test("#1413 a crash after a follow-up run launches (before the row is stamped) n
     const runs = world.instances.filter((i) => i.processDefinitionId !== FOLLOWUP_REVIEW_PROCESS_ID);
     assertEquals(runs.length, 3);
     assertEquals(world.launches(FOLLOWUP_REVIEW_PROCESS_ID), []);
+  });
+});
+
+test("#1413 a crash after the engine launches a follow-up run (response lost, row keyless) never launches it twice", async () => {
+  await withWorld(async (world, boot) => {
+    const h1 = await boot();
+    await seedMergedRun(h1.data);
+    setFollowUpPolicy(h1.data, "o/r#1", "dispatch");
+    // The engine accepts the launch but the response never returns: `startFeature` never records the
+    // process key. Each restart re-imports nothing, but process-local locks die with the host, so a
+    // replay relies only on durable state.
+    world.crashAfter.createInstance = FEATURE_PROCESS_ID;
+    await crashDuring(h1, h1.deps(NOW));
+    assertEquals(world.launches(FEATURE_PROCESS_ID).length, 1);
+
+    for (const at of [later(1_000), later(followUpBackoffMs(1) + 1), later(followUpBackoffMs(5) + 1)]) {
+      const h = await boot();
+      await pollFollowUps(h.data, h.deps(at));
+      await h.stop();
+    }
+    // Exactly one launch per follow-up issue.
+    const perIssue = new Map<string, number>();
+    for (const i of world.instances.filter((x) => x.processDefinitionId === FEATURE_PROCESS_ID)) {
+      const k = JSON.stringify(i.variables["featureKey"] ?? i.variables["issueNumber"] ?? i.key);
+      perIssue.set(k, (perIssue.get(k) ?? 0) + 1);
+    }
+    assertEquals([...perIssue.values()].every((n) => n === 1), true);
+    assertEquals(world.launches(FEATURE_PROCESS_ID).length, 3);
   });
 });
 
@@ -334,6 +392,29 @@ test("#1413 a crash after the close checkpoint (before the comment) retries only
     await crashDuring(h1, { ...d1, github: { ...github, commentIssue: () => hang() } });
     assertEquals(world.closeWrites, [13]);
     assertEquals(world.commentWrites, []);
+
+    for (const at of [later(1_000), later(followUpBackoffMs(3) + 1)]) {
+      const h = await boot();
+      await pollFollowUps(h.data, h.deps(at));
+      await h.stop();
+    }
+    const h = await boot();
+    assertEquals(world.closeWrites, [13]);
+    assertEquals(world.commentWrites, [13]);
+    assertEquals(statuses(h.data)["o/r#13"], "closed");
+  });
+});
+
+test("#1413 a crash after the comment lands (response lost) never comments twice", async () => {
+  await withWorld(async (world, boot) => {
+    const h1 = await boot();
+    await seedMergedRun(h1.data);
+    await pollFollowUps(h1.data, h1.deps(NOW));
+    recordReviewDecisions(h1.data, "o/r#7", { dispatch: "", hold: "#12, #20", close: "#13" }, NOW);
+    world.crashAfter.commentIssue = true;
+    await crashDuring(h1, h1.deps(NOW));
+    assertEquals(world.closeWrites, [13]);
+    assertEquals(world.commentWrites, [13]);
 
     for (const at of [later(1_000), later(followUpBackoffMs(3) + 1)]) {
       const h = await boot();

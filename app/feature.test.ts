@@ -443,7 +443,8 @@ test("startFeature: persists NULL custom-instructions when omitted or blank (#95
 test("startFeature: a re-seed refreshes the persisted custom-instructions text (#956 review)", async () => {
   const stores = { feature_runs: { rows: [] as any[], key: "feature_key" } };
   const data = memData(stores);
-  const engine = { createInstance: () => Promise.resolve({ processInstanceKey: "PI-1" }) } as any;
+  // The keyless re-seed below first looks for a lost launch (issue #1413): the engine has none.
+  const engine = { createInstance: () => Promise.resolve({ processInstanceKey: "PI-1" }), searchVariables: async () => [], searchProcessInstances: async () => [] } as any;
   await startFeature(data, engine, PARSED, "main", true, true, "first steering");
   // Simulate a settled row so the re-seed (update) branch runs.
   stores.feature_runs.rows[0].process_key = null;
@@ -838,6 +839,9 @@ test("startFeature: retry after a noop-terminal re-dispatches (a null process_ke
       created += 1;
       return Promise.resolve({ processInstanceKey: "PI-RETRY" });
     },
+    // A noop-terminal launch never landed (issue #1413's lost-launch recovery finds nothing).
+    searchVariables: async () => [],
+    searchProcessInstances: async () => [],
   } as any;
   const second = await startFeature(memData(stores), engine, PARSED, "main", false, false);
   assertEquals(created, 1);

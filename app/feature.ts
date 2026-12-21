@@ -825,6 +825,11 @@ export function featureTaskId(issueNumber: number): string {
  * (app/service.ts), which closes the same TOCTOU shape on the convergence-enrollment path (§C). */
 const featureLaunchChains = new Map<string, Promise<void>>();
 
+/** Test seam: drop every held launch chain, as a host restart does (the map is process memory). */
+export function resetFeatureLaunchLocksForRestart(): void {
+  featureLaunchChains.clear();
+}
+
 export function withFeatureLaunchLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
   const prev = featureLaunchChains.get(key) ?? Promise.resolve();
   // Chain after the previous holder SETTLES (fulfilled or rejected), so one failed launch never wedges the key.
@@ -970,6 +975,35 @@ export async function precheckFeatureRefusal(
   return null;
 }
 
+/** Issue #1413: find the engine instance a crashed launch created for a keyless `running` row, and
+ *  install its key. The launch seeds `featureKey` + `launchedAt` (the row's `launched_at`, written
+ *  BEFORE `createInstance`), so an ACTIVE instance carrying both is exactly that launch. Returns the
+ *  adopted key, or null when the row is not keyless-running or no such instance exists (a launch that
+ *  never landed, e.g. the #704 no-instance path, is safely re-launched). */
+export async function recoverLostLaunch(
+  data: DataLayer,
+  engine: Pick<EngineClient, "searchVariables" | "searchProcessInstances">,
+  featureKey: string,
+  row: { status?: string | null; process_key?: string | null; launched_at?: string | null } | null | undefined,
+): Promise<string | null> {
+  if (!row || row.process_key != null || row.status !== "running" || !row.launched_at) return null;
+  const launches = await engine.searchVariables({ name: "launchedAt", value: JSON.stringify(row.launched_at) });
+  const candidates = [...new Set(launches.filter((v) => v.scopeKey === undefined || v.scopeKey === v.processInstanceKey).map((v) => String(v.processInstanceKey)))];
+  for (const key of candidates) {
+    const owner = await engine.searchVariables({ processInstanceKey: key, name: "featureKey" });
+    if (!owner.some((v) => v.value === JSON.stringify(featureKey))) continue;
+    const live = await engine.searchProcessInstances({ processInstanceKeys: [key] });
+    if (!live.some((i) => String(i.processInstanceKey) === key && i.state === "ACTIVE")) continue;
+    // CAS on the still-keyless generation, so a concurrent re-seed is never overwritten.
+    data
+      .source()
+      .db.run("UPDATE feature_runs SET process_key = ? WHERE feature_key = ? AND process_key IS NULL AND launched_at = ?", [key, featureKey, row.launched_at]);
+    const now = await featureRuns(data).get(featureKey);
+    return now?.process_key === key ? key : null;
+  }
+  return null;
+}
+
 async function startFeatureSerialized(
   data: DataLayer,
   engine: EngineClient,
@@ -1027,6 +1061,11 @@ async function startFeatureSerialized(
   // check and the `process_key` source) plus `derived_status`, so a second base-table round trip is
   // redundant.
   const trackedExisting = await featureRunsTracking(data).get(parsed.planKey);
+  // Issue #1413: a keyless `running` row whose launch may have LANDED on the engine before the host
+  // died (the `createInstance` response was lost, so `process_key` was never installed). Recover the
+  // instance by its launch generation instead of launching a duplicate.
+  const recovered = await recoverLostLaunch(data, engine, parsed.planKey, trackedExisting);
+  if (recovered) return { featureKey: parsed.planKey, outcome: "already-active", processKey: recovered, alreadyRunning: true, baseBranch: trackedExisting?.base_branch ?? baseBranch };
   // A row with a null `process_key` never had an engine instance dispatched, so it is NEVER a live
   // run — treat it as non-active for admission. This is load-bearing for the `noop-terminal` path
   // (issue #704): a start the engine accepted without returning an instance key leaves a base row at

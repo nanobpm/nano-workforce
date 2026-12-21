@@ -96,6 +96,20 @@ export function defaultFollowUpGithub(token: string, isMerged: (prKey: string) =
     async commentIssue(repo, number, body) {
       await api("POST", `repos/${repo}/issues/${number}/comments`, { body });
     },
+    async hasComment(repo, number, marker) {
+      try {
+        for (let page = 1; page <= 10; page++) {
+          const res = await api("GET", `repos/${repo}/issues/${number}/comments?per_page=100&page=${page}`);
+          if (!Array.isArray(res)) return null;
+          if (res.some((c) => isRecord(c) && s(c.body).includes(marker))) return true;
+          if (res.length < 100) return false;
+        }
+      } catch {
+        return null;
+      }
+      // More comments than the pages read: undecidable, never "absent" (a duplicate post is the risk).
+      return null;
+    },
     isMerged,
   };
 }
