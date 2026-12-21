@@ -217,10 +217,10 @@ describe("single-issue feature intake readiness gate (feature.bpmn, issue #295)"
       const tasks = await app.engine.searchUserTasks({ processInstanceKey });
       assert.equal(tasks.length, 0, `an unmet probe parks without escalating (tasks: ${tasks.map((t) => t.elementId).join(", ")})`);
 
-      // The dependency lands → the next poll goes green and the run dispatches.
+      // The dependency lands → the next poll goes green and the run dispatches. A parked loop has
+      // backed off (issue #1808), so the next poll is at most one capped interval away.
       upstreamLanded = true;
-      await app.advanceTime(16_000);
-      await app.advanceTime(16_000);
+      for (let i = 0; i < 20; i++) await app.advanceTime(16_000);
       await app.settle();
       flows = takenFlows(app);
       assert.ok(flows.includes("pf_gw->pf_end"), "the probe goes green once the dependency lands");
@@ -280,10 +280,9 @@ describe("single-issue feature intake readiness gate (feature.bpmn, issue #295)"
       assert.ok(flows.includes("pf_gw_res->preflight-await"), "acknowledging re-parks the probe loop");
       assert.ok(!flows.includes("readiness-preflight->issue-claim"), "acknowledging never dispatches an unmet gate");
 
-      // The dependency lands → green → dispatch.
+      // The dependency lands → green → dispatch (within one backed-off interval, issue #1808).
       upstreamLanded = true;
-      await app.advanceTime(16_000);
-      await app.advanceTime(16_000);
+      for (let i = 0; i < 20; i++) await app.advanceTime(16_000);
       await app.settle();
       flows = takenFlows(app);
       assert.ok(flows.includes("readiness-preflight->issue-claim"), `dispatches once green (flows: ${flows.join(", ")})`);

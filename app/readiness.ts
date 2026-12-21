@@ -1761,6 +1761,22 @@ export function readinessPollEvery(
   return msToIsoDuration(ms);
 }
 
+/** The NEXT engine poll cadence after a not-ready poll (issue #1808): the current `probePollEvery`
+ * doubled, clamped to {@link MAX_EVERY_MS}. The probe worker returns it as `probePollEvery`, so the
+ * loop's `wait-poll` timer (`=probePollEvery`, on the wait scope the gate seeded) backs off on its own:
+ * from the 15s default it reaches the 5-minute cap after five polls. Since Option A (#428) the engine
+ * owns the cadence, and before this every blocked run re-probed at the seeded interval forever
+ * (82 long-blocked runs made 95% of all engine jobs). `poll.backoff: "fixed"` keeps a constant
+ * cadence — the configured cadence verbatim, even above the cap (a seeded `PT10M` stays `PT10M`, never
+ * shortened to the 5-minute cap); only the exponential arm is capped (see {@link nextDelay}, the same
+ * shape for the worker's local loop). An unparsable or
+ * missing cadence backs off from {@link DEFAULT_EVERY_MS}. */
+export function nextPollEvery(current: unknown, backoff: Backoff = DEFAULT_BACKOFF): string {
+  const parsed = typeof current === "string" ? isoDurationToMs(current, "") : 0;
+  const every = parsed >= 1 ? parsed : DEFAULT_EVERY_MS;
+  return msToIsoDuration(nextDelay(2, { everyMs: every, timeoutMs: 0, backoff }));
+}
+
 /** The effective gate budget in **milliseconds** — the ms twin of {@link readinessTimeout}, resolved
  * by the SAME precedence (descriptor `poll.timeoutMs`, else `NANO_READINESS_POLL_TIMEOUT`, else the
  * built-in default) and sharing its env key + default. The worker's local poll budget MUST use this
