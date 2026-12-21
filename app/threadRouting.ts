@@ -14,7 +14,7 @@
 
 import { hasClosedDispositionLine, isDisputeReply } from "./convergedThreads.ts";
 import type { ReviewThread } from "./github.ts";
-import { hasAgentAttributionLine, markdownProseLinesAt } from "./operatorFeedback.ts";
+import { hasAgentAttributionLine, markdownProseLinesAt, startsMarkdownBlock } from "./operatorFeedback.ts";
 
 /** Paths whose change is sensitive enough that a reviewer finding on them is a human decision. */
 const SENSITIVE_PATH_PATTERNS: readonly RegExp[] = [
@@ -45,20 +45,27 @@ const NEGATION_PATTERN = /(?:\b(?:no|not|never|nobody|without)|n't)(?:\s+(?:need
 /** Rendered prose paragraphs of `body`: consecutive prose lines joined by a space (a soft wrap renders
  * as one sentence), with complete HTML-comment and inline-code spans removed across lines — an
  * unterminated span runs to the paragraph's end (fail toward "example", never toward a request). */
+const ATX_HEADING = /^ {0,3}#{1,6}(?:\s|$)/;
+
 function proseParagraphs(body: string): string[] {
   // Grouped by SOURCE line index (never by string equality — a transformed line, e.g. the tail after a
   // multiline HTML tag closes, must not stall grouping); a blank or non-prose line ends a paragraph.
   const paras: string[] = [];
   let cur: string[] = [];
   let prev = -2;
+  let prevHeading = false;
   for (const { index, text } of markdownProseLinesAt(body)) {
     const blank = text.trim() === "";
-    if ((blank || index !== prev + 1) && cur.length > 0) {
+    // A block start (heading, list item, rule, quote, fence) opens a new block, and an ATX heading is a
+    // single-line block nothing continues (issue #1776) — same boundaries as `isDisputeReply`.
+    const boundary = blank || index !== prev + 1 || prevHeading || startsMarkdownBlock(text);
+    if (boundary && cur.length > 0) {
       paras.push(cur.join(" "));
       cur = [];
     }
     if (!blank) cur.push(text.trim());
     prev = index;
+    prevHeading = ATX_HEADING.test(text);
   }
   if (cur.length > 0) paras.push(cur.join(" "));
   return paras.map((p) =>
@@ -75,7 +82,11 @@ export function requestsHandoff(root: string): boolean {
   const global = new RegExp(HANDOFF_PATTERN.source, "gi");
   return proseParagraphs(root).some((p) => {
     for (const m of p.matchAll(global)) {
-      const clause = p.slice(0, m.index).split(/[.;:!?,—–]|\s-\s/).pop() ?? "";
+      // Emphasis delimiters render invisibly, so "*No need to* escalate this" is still negated; struck-through
+      // text is retracted, so "~~No need to~~ escalate this" is NOT negated (issue #1776).
+      const clause = (p.slice(0, m.index).split(/[.;:!?,—–]|\s-\s/).pop() ?? "")
+        .replace(/~~[\s\S]*?~~/g, " ")
+        .replace(/[*_]+/g, "");
       if (!NEGATION_PATTERN.test(clause)) return true;
     }
     return false;
