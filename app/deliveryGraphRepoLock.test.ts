@@ -320,6 +320,38 @@ test("PR #1788 review: same-repo fan-in (A.pr → C, A → B, B → C) is reject
   assertEquals(unreleased.map((e) => e.path), ["nodes.b"]);
 });
 
+test("PR #1788 review: an alternate PR-valued fact (a.otherPr) never hands off a's hold", () => {
+  const graph = {
+    nodes: [
+      { id: "a", kind: "agent", emits: [{ name: "pr", type: "pr" }, { name: "otherPr", type: "pr" }] },
+      { id: "c", kind: "connector", connector: { target: "converge-merge", payload: { pr: "a.otherPr" } } },
+    ],
+    edges: [{ from: "a.otherPr", to: "c" }],
+  } as never;
+  const m = convergeHandoffLocks(graph, new Set(["a"]), new Map([["a", "o/r"]]), (id) => `k:${id}`);
+  assertEquals(m.get("c"), undefined);
+});
+
+test("PR #1788 review: a default branch bypassing the releaser, or parallel release paths, deadlock", () => {
+  const split = {
+    nodes: [{ id: "a", kind: "agent" }, { id: "g", kind: "gateway" }, { id: "b", kind: "agent" }, { id: "c", kind: "connector" }],
+    edges: [{ from: "a", to: "g" }, { from: "g", to: "c", when: "x" }, { from: "g", to: "b", default: true }],
+  } as never;
+  const d = holdToEndDeadlocks(split, new Set(["a"]), new Map([["a", "o/r"], ["b", "o/r"]]), new Map([["a", ["c"]]]));
+  assertEquals(d.map((e) => e.path), ["nodes.b"]);
+  const parallel = {
+    nodes: ["a", "b1", "b2", "c1", "c2"].map((id) => ({ id, kind: id.startsWith("c") ? "connector" : "agent" })),
+    edges: [{ from: "a", to: "b1" }, { from: "a", to: "b2" }, { from: "b1", to: "c1" }, { from: "b2", to: "c2" }],
+  } as never;
+  const p = holdToEndDeadlocks(parallel, new Set(["a"]), new Map([["a", "o/r"], ["b1", "o/r"], ["b2", "o/r"]]), new Map([["a", ["c1", "c2"]]]));
+  assertEquals(p.map((e) => e.path).sort(), ["nodes.b1", "nodes.b2"]);
+  const safe = {
+    nodes: [{ id: "a", kind: "agent" }, { id: "c", kind: "connector" }, { id: "b", kind: "agent" }],
+    edges: [{ from: "a", to: "c" }, { from: "c", to: "b" }],
+  } as never;
+  assertEquals(holdToEndDeadlocks(safe, new Set(["a"]), new Map([["a", "o/r"], ["b", "o/r"]]), new Map([["a", ["c"]]])), [], "B after the releaser is safe (control)");
+});
+
 test("PR #1363: a hold-to-end step keeps its lock after completing; the terminal poll releases it", async () => {
   await withApp(async (app) => {
     await app.engine.registerWorker("senior:feature", async () => ({ status: "done" }));

@@ -213,7 +213,10 @@ export function convergeHandoffLocks(
   for (const [connectorId, payloadPr] of converge) {
     const facts = bound.get(connectorId) ?? [];
     const selected = resolveConvergePr(payloadPr, facts);
-    const producer = facts.find((b) => b.value === selected)?.from;
+    const hit = facts.find((b) => b.value === selected);
+    // Only the producer's CANONICAL `pr` fact is the PR it opened (as `completionPolicyErrors` requires);
+    // an alternate PR-valued fact (e.g. `a.otherPr`) enrolls some other PR, so it frees nobody's hold.
+    const producer = hit !== undefined && hit.name === "pr" ? hit.from : undefined;
     if (producer === undefined || !holdToEnd.has(producer)) continue;
     const repo = lockRepoByNodeId.get(producer) ?? null;
     if (repo === null) continue;
@@ -253,17 +256,34 @@ export function holdToEndDeadlocks(
     }
     return seen;
   };
+  // Every node reachable from `start` along a path that does NOT pass through a node of `stop`: a
+  // same-repo step reachable this way can run while A still holds (a default/parallel branch that
+  // bypasses every releaser), so it can be blocked by a queued exclusive.
+  const reachAvoiding = (start: string, stop: ReadonlySet<string>): Set<string> => {
+    const seen = new Set<string>();
+    const stack = [...(next.get(start) ?? [])];
+    while (stack.length > 0) {
+      const id = stack.pop();
+      if (id === undefined || seen.has(id) || stop.has(id)) continue;
+      seen.add(id);
+      for (const n of next.get(id) ?? []) stack.push(n);
+    }
+    return seen;
+  };
   const errors: { path: string; message: string }[] = [];
   for (const a of holdToEnd) {
     const repo = lockRepoByNodeId.get(a) ?? null;
     if (repo === null) continue;
     const lockKey = normaliseRepo(repo);
     const releasers = releasersOf.get(a) ?? [];
-    const downstreamOfA = reach(a);
+    const beforeRelease = reachAvoiding(a, new Set(releasers));
     for (const [b, other] of lockRepoByNodeId) {
       if (b === a || other === null || normaliseRepo(other) !== lockKey) continue;
       const fromB = reach(b);
-      const blocking = releasers.length === 0 ? downstreamOfA.has(b) : !fromB.has(a) && releasers.every((c) => fromB.has(c));
+      // Fail closed (PR #1788 review): B (not upstream of A) deadlocks if it can run while A still holds —
+      // reachable from A on a path bypassing every releaser (a default/parallel branch) — or if it can gate
+      // ANY releaser (fan-in, or one of several parallel release paths).
+      const blocking = !fromB.has(a) && (beforeRelease.has(b) || releasers.some((c) => fromB.has(c)));
       if (!blocking) continue;
       errors.push({
         path: `nodes.${b}`,
