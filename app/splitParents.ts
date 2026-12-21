@@ -146,9 +146,9 @@ export interface SplitParentDeps {
     record(processInstanceKey: string, question: string, fingerprint?: string): Promise<void>;
     /** Coalesce into the LIVE task raised under `fingerprint` (a window key): when its question changed
      *  (e.g. the lost follow-up set grew within the SLA), append the new question to that task's inbox
-     *  row instead of raising a second task (#1781). Returns whether a refresh was written; a task with
-     *  no recorded instance link (or an unchanged question) is a no-op. */
-    refresh?(fingerprint: string, question: string): Promise<boolean>;
+     *  row instead of raising a second task (#1781). Returns whether a refresh was written (false for an
+     *  unchanged question), or `null` when the window key has no recorded instance link. */
+    refresh?(fingerprint: string, question: string): Promise<boolean | null>;
   };
   /** SLA for the raised human task. */
   slaTimeout: string;
@@ -262,7 +262,9 @@ export async function pollSplitParents(deps: SplitParentDeps): Promise<{ closed:
         if (live !== null) {
           // Coalesce: a live task for the same parent/reason gets the updated question (e.g. a second
           // follow-up lost within the SLA) rather than a duplicate task (#1781).
-          if (deps.store.refresh && (await deps.store.refresh(live, d.question))) log(`split parents: refreshed the live task for ${run.feature_key}`);
+          const refreshed = deps.store.refresh ? await deps.store.refresh(live, d.question) : false;
+          if (refreshed === true) log(`split parents: refreshed the live task for ${run.feature_key}`);
+          else if (refreshed === null) log(`split parents: live task for ${run.feature_key} (${live}) has no instance link; its question cannot be refreshed`);
           continue;
         }
         // Write-ahead: claim the fingerprint durably FIRST (fail closed — a failed claim raises nothing).
@@ -306,17 +308,17 @@ export function splitParentStore(table: { findOne(where: Record<string, unknown>
       await table.insert({ feature_key: SPLIT_PARENT_LEDGER_KEY, question: "", created_at: new Date().toISOString(), job_key: fp });
     },
     record: async (instanceKey, question, fp) => {
+      // Link the window key to its instance FIRST (#1781) so a later pass can coalesce into the live
+      // task — and so a failed version-1 insert below self-heals: refresh() publishes version 1 when
+      // the chain is empty.
+      if (fp !== undefined) await table.insert({ feature_key: SPLIT_PARENT_LINK_KEY, question: instanceKey, created_at: new Date().toISOString(), job_key: fp });
       // The published row IS version 1 of the instance's question chain (one atomic insert).
       await table.insert({ feature_key: instanceKey, question, created_at: new Date().toISOString(), job_key: fp === undefined ? null : versionKey(instanceKey, 1) });
-      if (fp === undefined) return;
-      // Link the window key to its instance so a later pass can coalesce a changed question into the
-      // live task (#1781).
-      await table.insert({ feature_key: SPLIT_PARENT_LINK_KEY, question: instanceKey, created_at: new Date().toISOString(), job_key: fp });
     },
     refresh: async (fp, question) => {
       const link = await table.findOne({ feature_key: SPLIT_PARENT_LINK_KEY, job_key: fp });
       const instanceKey = link && typeof link === "object" ? Reflect.get(link, "question") : undefined;
-      if (typeof instanceKey !== "string" || instanceKey === "") return false;
+      if (typeof instanceKey !== "string" || instanceKey === "") return null;
       // Compare against the CURRENT (latest) question, not every one ever shown: A → B → A must
       // republish A, while an unchanged pass is a no-op.
       let n = 0;

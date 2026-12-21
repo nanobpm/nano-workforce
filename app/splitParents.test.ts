@@ -2,7 +2,7 @@
 // no follow-ups, surface a remainder lost to a not-planned follow-up.
 import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
-import { decideSplitParent, type IssueClosure, isSplitRunCurrent, listMergedSplitRuns, pollSplitParents, SPLIT_PARENT_MAX_PER_PASS, SPLIT_PARENT_RECHECK_MS, type SplitParentRun, splitParentStore } from "./splitParents.ts";
+import { decideSplitParent, type IssueClosure, isSplitRunCurrent, listMergedSplitRuns, pollSplitParents, SPLIT_PARENT_MAX_PER_PASS, SPLIT_PARENT_LINK_KEY, SPLIT_PARENT_RECHECK_MS, type SplitParentRun, splitParentStore } from "./splitParents.ts";
 import { defaultPrMergedAt } from "./followUpGithub.ts";
 
 const run = (followUps: string[]): SplitParentRun => ({ feature_key: "o/r#969", repo: "o/r", issue_number: 969, pr_key: "o/r#1442", followUps });
@@ -819,4 +819,78 @@ test("#1781 review: the version chain can never lag the published question (A â†
   assert(await store.refresh?.("fp", "B"));
   assert(await store.refresh?.("fp", "A"));
   assertEquals(rows.filter((r) => r.feature_key === "9").map((r) => r.question), ["A", "B", "A"]);
+});
+
+function coalesceDeps(table: ReturnType<typeof versionedTable>["table"], closures: Map<string, IssueClosure>, logs: string[]) {
+  let created = 0;
+  let now = 1_000;
+  // biome-ignore lint/suspicious/noExplicitAny: test double for the engine seam
+  const engine: any = { createInstance: async () => ({ processInstanceKey: String(++created) }) };
+  return {
+    advance: () => {
+      now += SPLIT_PARENT_RECHECK_MS + 1;
+    },
+    created: () => created,
+    deps: {
+      listRuns: async (): Promise<SplitParentRun[]> => [{ feature_key: "o/r#7", repo: "o/r", issue_number: 7, pr_key: "o/r#70", followUps: ["o/r#71", "o/r#72"] }],
+      issueClosure: async (_r: string, n: number): Promise<IssueClosure> => (n === 7 ? open : (closures.get(`o/r#${n}`) ?? null)),
+      reopenedAt: async () => 0,
+      liveOwner: async () => false,
+      openSubIssues: async (): Promise<readonly string[] | null> => [],
+      prMergedAt: async () => 1,
+      stillCurrent: () => true,
+      closeIssue: async () => {},
+      commentIssue: async () => {},
+      hasComment: async () => false,
+      engine,
+      store: splitParentStore(table),
+      slaTimeout: "PT24H",
+      now: () => now,
+      checked: new Map<string, number>(),
+      log: (m: string) => logs.push(m),
+    },
+  };
+}
+
+test("#1781 closer look: a failed version-1 insert in record self-heals on the next pass", async () => {
+  const { rows, table } = versionedTable();
+  const insert = table.insert;
+  let failVersion1 = true;
+  table.insert = async (r: Record<string, unknown>) => {
+    if (failVersion1 && r.job_key === "1#1") {
+      failVersion1 = false;
+      throw new Error("insert failed");
+    }
+    return insert(r);
+  };
+  const closures = new Map<string, IssueClosure>([["o/r#71", notPlanned], ["o/r#72", open]]);
+  const logs: string[] = [];
+  const h = coalesceDeps(table, closures, logs);
+  assertEquals((await pollSplitParents(h.deps)).raised, ["o/r#7"]);
+  assertEquals(rows.filter((r) => r.feature_key === "1").length, 0);
+  h.advance();
+  assertEquals((await pollSplitParents(h.deps)).raised, []);
+  assertEquals(h.created(), 1);
+  const qs = rows.filter((r) => r.feature_key === "1");
+  assertEquals(qs.length, 1);
+  assertEquals(qs[0]?.job_key, "1#1");
+  assert(String(qs[0]?.question).includes("o/r#71"));
+});
+
+test("#1781 closer look: a live window key with no instance link is logged, not silently skipped", async () => {
+  const { table } = versionedTable();
+  const insert = table.insert;
+  table.insert = async (r: Record<string, unknown>) => {
+    if (r.feature_key === SPLIT_PARENT_LINK_KEY) throw new Error("link insert failed");
+    return insert(r);
+  };
+  const closures = new Map<string, IssueClosure>([["o/r#71", notPlanned], ["o/r#72", open]]);
+  const logs: string[] = [];
+  const h = coalesceDeps(table, closures, logs);
+  assertEquals((await pollSplitParents(h.deps)).raised, ["o/r#7"]);
+  logs.length = 0;
+  h.advance();
+  assertEquals((await pollSplitParents(h.deps)).raised, []);
+  assertEquals(h.created(), 1);
+  assert(logs.some((m) => m.includes("o/r#7") && m.includes("no instance link")), logs.join("\n"));
 });
