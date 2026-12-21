@@ -535,12 +535,22 @@ async function harvestPr(data: DataLayer, deps: FollowUpPassDeps, pr: { pr_key: 
   const runPolicy = readFollowUpPolicy(data, [pr.pr_key, parent.parentRef, parent.epicKey]);
   const policy = resolveFollowUpPolicy(runPolicy, runPolicy ? null : await deps.repoPolicy(pr.repo));
   const configured = deps.repoConfigured ?? ((repo: string) => repoKnown(data, repo));
+  const log = deps.log ?? ((m: string) => console.warn(m));
   for (const [lowerKey, f] of found) {
+    // Issue #1389: each reference is handled on its own — a failure on one (e.g. a missing issue whose
+    // state read throws) is logged and that ref skipped, never aborting the harvest of its siblings.
+    try {
+      await harvestRef(lowerKey, f);
+    } catch (err) {
+      log(`follow-ups: ${pr.pr_key}: skipped reference ${lowerKey}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  async function harvestRef(lowerKey: string, f: { url: string; source: string }): Promise<void> {
     const parsed = parseIssue(lowerKey);
-    if (!parsed) continue;
+    if (!parsed) return;
     // Keep the PR's own spelling for the key when the ref is in the PR's repo.
     const issueRef = parsed.repo.toLowerCase() === pr.repo.toLowerCase() ? `${pr.repo}#${parsed.number}` : `${parsed.repo}#${parsed.number}`;
-    if (issueRef.toLowerCase() === parent.parentRef.toLowerCase()) continue;
+    if (issueRef.toLowerCase() === parent.parentRef.toLowerCase()) return;
     const depth = followUpDepth(data, parent.parentRef);
     let decision: { status: FollowUpStatus; reason: string | null };
     if (autoAccepted.has(lowerKey)) decision = { status: "auto-accept", reason: "dispatched by the auto-accept ledger" };
