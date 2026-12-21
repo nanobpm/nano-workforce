@@ -282,7 +282,12 @@ export interface ScopeRulingEntry {
 function isEntry(v: unknown): v is ScopeRulingEntry {
   if (v === null || typeof v !== "object") return false;
   const r: Record<string, unknown> = Object.fromEntries(Object.entries(v));
-  return typeof r.key === "string" && typeof r.answer === "string" && typeof r.answeredBy === "string" && typeof r.question === "string";
+  return (
+    typeof r.key === "string" &&
+    typeof r.answer === "string" && typeof r.answeredBy === "string" && typeof r.question === "string" &&
+    (r.issue === null || (typeof r.issue === "number" && Number.isInteger(r.issue) && r.issue > 0)) &&
+    (r.material === null || typeof r.material === "string")
+  );
 }
 
 /** Parse the `scopeRulings` ledger (a JSON-array string, so it rides a scalar envelope). A blank or

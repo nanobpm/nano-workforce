@@ -813,3 +813,16 @@ test("#1794 review: a replayed (already-retired) operator answer never overwrite
   const out = await makeAnswerEscalationHandler(fakeGh().deps)(job as any, app as any);
   assertEquals(out.nextScopeRulings, undefined, "the newer correction survives the replay");
 });
+
+test("parseScopeRulings drops entries whose issue/material are missing or mistyped (#1794)", () => {
+  const base = { key: "k", answer: "a", answeredBy: "operator", question: "q" };
+  const raw = JSON.stringify([
+    { ...base, issue: null, material: null },
+    { ...base, issue: 7, material: "m" },
+    { ...base },
+    { ...base, issue: "7", material: "m" },
+    { ...base, issue: 7, material: 3 },
+    { ...base, issue: 1.5, material: "m" },
+  ]);
+  assertEquals(parseScopeRulings(raw).map((r) => r.issue), [null, 7]);
+});

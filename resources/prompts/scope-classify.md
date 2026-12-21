@@ -185,7 +185,9 @@ the worker fence says held), and do not bother writing a result.
    to its own entry's issue and material scope: it never clears another closing issue.
    The entry's `issue` field is only a bare number, so never match on it alone — two
    repositories can share an issue number. Match the fully-qualified `owner/repo#N` named
-   in the entry's decided `question` exactly against the closing reference (a local `#N`
+   in the entry's decided `question` (its `Affected issue` field when present, never an issue
+   merely mentioned in the evidence or context) against the closing reference, comparing the
+   `owner/repo` part case-insensitively (a local `#N`
    means this PR's repository), as well as its material scope; a ruling for one
    repository never clears an issue in another. Evaluate every closing reference independently, then return **one** verdict —
    `scopeBlocked: false` only when **every** closing issue is either fully delivered or
