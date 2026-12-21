@@ -997,3 +997,49 @@ test("a wait-probe discovery that rejects during slow parent reads is never an u
     process.off("unhandledRejection", onUnhandled);
   }
 });
+
+// PR #1839 review: the unfiltered child search returns ONE page. With 100 completed generations filling it,
+// the active 101st child is absent from that page — so it must be found by its own ACTIVE-state read.
+test("the active wait-probe child is read even when completed generations fill the unfiltered page", async () => {
+  const OLD = Array.from({ length: 100 }, (_, i) => String(100 + i));
+  const NEW = "9000";
+  const parent: ElementInstanceFact[] = [
+    { elementId: "n2", elementInstanceKey: "4", state: "ACTIVE" },
+    { elementId: "n2_probeLoop", elementInstanceKey: "5", state: "ACTIVE" },
+  ];
+  const loopOf = (ck: string) => `${ck}1`;
+  const base = pagedEngine({ elements: parent, variables: [] });
+  const engine = {
+    ...base,
+    searchProcessInstances: async (f: { parentProcessInstanceKey?: string; processDefinitionId?: string; state?: string } = {}) =>
+      f.parentProcessInstanceKey === PIK
+        ? f.processDefinitionId === "wait-probe"
+          ? f.state === "ACTIVE"
+            ? [{ processInstanceKey: NEW, state: "ACTIVE" }]
+            : OLD.map((k) => ({ processInstanceKey: k, state: "COMPLETED" }))
+          : []
+        : [{ state: "ACTIVE" }],
+    searchElementInstances: async (f: { processInstanceKey?: string; elementId?: string; state?: string } = {}) => {
+      const ck = f.processInstanceKey ?? "";
+      if (ck === PIK) return base.searchElementInstances(f);
+      const loop: ElementInstanceFact = { elementId: "probe-loop", elementInstanceKey: loopOf(ck), state: ck === NEW ? "ACTIVE" : "TERMINATED" };
+      return (f.elementId === undefined || f.elementId === "probe-loop") && (f.state === undefined || loop.state === f.state) ? [loop] : [];
+    },
+    searchVariables: async (f: { processInstanceKey?: string; scopeKey?: string; name?: string } = {}) => {
+      const ck = f.processInstanceKey ?? "";
+      if (ck === PIK) return base.searchVariables(f);
+      if (f.name === "nodeElement") return [{ name: "nodeElement", value: JSON.stringify("n2"), scopeKey: ck }];
+      if (f.scopeKey !== loopOf(ck)) return [];
+      return [
+        { name: "ready", value: "false", scopeKey: loopOf(ck) },
+        { name: "detail", value: JSON.stringify(ck === NEW ? "newest" : "stale"), scopeKey: loopOf(ck) },
+      ];
+    },
+    searchIncidents: async (f: { processInstanceKey?: string } = {}) =>
+      f.processInstanceKey === NEW ? [{ incidentKey: "inc-new", elementId: "probe" }] : [],
+  };
+  const read = await readEngineFacts(engine, PIK, NODES);
+  const landed = deriveNodeProgress({ nodes: NODES, processInstanceKey: PIK, ...read }).find((n) => n.id === "landed");
+  assert.deepEqual(landed?.lastProbe, { ready: false, detail: "newest", observed: null });
+  assert.equal(landed?.incident?.incidentKey, "inc-new");
+});

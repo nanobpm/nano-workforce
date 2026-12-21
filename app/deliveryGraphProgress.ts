@@ -678,22 +678,31 @@ export async function readEngineFacts(
   // Each child names its caller node in its root `nodeElement` variable. Polls loop inside the child's
   // ONE `probe-loop` subProcess (seeded `ready`/`detail`/`observed`), and the boundary last attempt writes
   // its result to the child ROOT — re-scoped here onto the re-keyed `<el>_lastAttempt` instance.
-  const waitProbeChildren = (async () => {
+  // A re-armed wait leaves one child per generation and the NEWEST one wins: walk newest-first (numeric
+  // key), keep the first child per node, and stop once every wait node is attributed.
+  const attribute = async (rows: readonly { processInstanceKey: string | number }[], byNode: Map<string, string>) => {
     const waitEls = new Set(nodes.filter((n) => n.kind === "wait").map((n) => n.element));
-    if (waitEls.size === 0) return new Map<string, string>();
-    const rows = page(await limited(() => engine.searchProcessInstances({ parentProcessInstanceKey: pik, processDefinitionId: WAIT_PROBE_PROCESS_ID })));
-    // PR #1839 review: a re-armed wait leaves one child per generation and the NEWEST one wins, so walk the
-    // children newest-first (numeric instance key) and keep only the first child seen per node. Stop as soon
-    // as every wait node is attributed: historical generations are never read, so a history-heavy run
-    // cannot spend the call budget before the active child's probe result and incidents are reached.
     const ordered = rows.map((r) => String(r.processInstanceKey)).sort((a, b) => compareKeysDesc(a, b));
-    const byNode = new Map<string, string>();
     for (const ck of ordered) {
       if (byNode.size === waitEls.size) break;
       const ne = page(await limited(() => engine.searchVariables({ processInstanceKey: ck, scopeKey: ck, name: "nodeElement" })))[0];
       const el = waitProbeNodeElement(ne?.value, waitEls);
       if (el !== null && !byNode.has(el)) byNode.set(el, ck);
     }
+  };
+  const waitProbeChildren = (async () => {
+    const waitEls = new Set(nodes.filter((n) => n.kind === "wait").map((n) => n.element));
+    if (waitEls.size === 0) return new Map<string, string>();
+    // PR #1839 review: the ACTIVE children are read FIRST and on their own, so a history of >1 page of
+    // completed generations can never page the live child (its probe result and incidents) out.
+    const live = page(
+      await limited(() => engine.searchProcessInstances({ parentProcessInstanceKey: pik, processDefinitionId: WAIT_PROBE_PROCESS_ID, state: "ACTIVE" })),
+    );
+    const byNode = new Map<string, string>();
+    await attribute(live, byNode);
+    if (byNode.size === waitEls.size) return byNode;
+    const rows = page(await limited(() => engine.searchProcessInstances({ parentProcessInstanceKey: pik, processDefinitionId: WAIT_PROBE_PROCESS_ID })));
+    await attribute(rows, byNode);
     return byNode;
   })();
   // PR #1839 review: discovery is awaited only after later parent reads, so mark it handled NOW — a
