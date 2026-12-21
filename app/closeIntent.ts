@@ -389,6 +389,19 @@ export async function recordNudgedHead(data: Db, prKey: string, head: string): P
   await serialSection(() => recordNudgedHeadUnqueued(data, prKey, head));
 }
 
+/** Supersedes every earlier close attempt for the PR (PR #1791 review). A completed toggle/ready nudge
+ * calls this BEFORE recording its head: it never closes the PR, so it has no {@link requestClose}
+ * generation of its own, and without this a delayed confirmation of an OLDER close attempt would still read
+ * as the latest one and recreate its intent — which an OPEN reconciliation then uses to overwrite the newer
+ * head and nudge it again. With it, every completed nudge mode fences late confirmations. */
+export async function supersedeCloseAttempts(data: Db, prKey: string): Promise<void> {
+  bumpEpoch();
+  await serialSection(async () => {
+    bumpEpoch();
+    await data.open().exec(`INSERT INTO "${CLOSE_ATTEMPT_TABLE}" ("pr_key", "request_id", "requested_at") VALUES (?, ?, ?)`, [prKey, `nudge:${newCloseRequestId()}`, now()]);
+  });
+}
+
 /** {@link recordNudgedHead}'s statement, for callers already holding the queue. */
 async function recordNudgedHeadUnqueued(data: Db, prKey: string, head: string): Promise<void> {
   const own = `toggle-pending:${head}@`;

@@ -18,6 +18,7 @@ import {
   reopenNwfClosed,
   requestClose,
   settleCloseIntent,
+  supersedeCloseAttempts,
 } from "./closeIntent.ts";
 
 const KEY = "o/r#1";
@@ -414,3 +415,15 @@ async function assertRejects(fn: () => Promise<unknown>): Promise<void> {
   });
   assertEquals(threw, true);
 }
+
+// PR #1791 review: a completed toggle/ready nudge (no close-attempt of its own) also supersedes an older
+// close attempt, so A's delayed confirmation cannot recreate h1's intent over the newer h2.
+test("closeIntent: a completed non-close nudge supersedes an older attempt's late confirmation", async () => {
+  const { data, intent, pr } = closeIntentDb([{ pr_key: KEY }]);
+  assertEquals(await requestClose(data, KEY, "h1", { requestId: "A" }), true);
+  assertEquals(await settleCloseIntent(data, KEY, "h1", ["close-requested"], "A"), true, "A expires");
+  await supersedeCloseAttempts(data, KEY);
+  await data.open().exec(`UPDATE pull_requests SET fresh_head_run_head = ? WHERE pr_key = ?`, ["h2", KEY]);
+  assertEquals(await confirmClosed(data, KEY, "h1", { closedSinceMs: 1 }, "A"), false, "A's delayed confirm");
+  assertEquals([intent(KEY), pr(KEY)?.fresh_head_run_head], [undefined, "h2"]);
+});

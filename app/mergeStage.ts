@@ -19,6 +19,7 @@ import {
   reopenNwfClosed,
   requestClose,
   settleCloseIntent,
+  supersedeCloseAttempts,
 } from "./closeIntent.ts";
 import { fileHotspotIssues, recordConflictObservation } from "./conflictHotspots.ts";
 import { resolveConvergedPrThreads, threadHealRoute } from "./convergedThreads.ts";
@@ -550,9 +551,14 @@ export async function maybeEnsureFreshHeadRun(
       .open()
       .exec(`UPDATE "pull_requests" SET "fresh_head_run_head" = ?, "updated_at" = ? WHERE "pr_key" = ? AND "process_key" IS ?`, [lastAction ?? null, now(), prKey, owner])
       .catch(() => undefined);
-  } else if (st.headRefOid && (ok || (action === "toggle" && applied !== "reopen" && !closingStarted))) {
-    // Success records the head; a refused toggle (nothing converted) clears the pending intent.
-    await prs(data).update(prKey, { fresh_head_run_head: ok ? st.headRefOid : (lastAction ?? null), updated_at: now() });
+  } else if (st.headRefOid && ok) {
+    // A completed toggle/ready nudge supersedes any older close attempt (PR #1791 review), so that attempt's
+    // delayed confirmation can never resurrect an intent that would overwrite this head.
+    await supersedeCloseAttempts(data, prKey);
+    await prs(data).update(prKey, { fresh_head_run_head: st.headRefOid, updated_at: now() });
+  } else if (st.headRefOid && action === "toggle" && applied !== "reopen" && !closingStarted) {
+    // A refused toggle (nothing converted) clears the pending intent.
+    await prs(data).update(prKey, { fresh_head_run_head: lastAction ?? null, updated_at: now() });
   }
   console.log(`[poller] ${verdict} -> fresh head run (${applied}) ${ok ? "requested" : "skipped"} -> ${prKey}`);
   return ok;
