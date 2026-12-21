@@ -236,7 +236,11 @@ export function reviewPagesFetch(pages: Record<string, unknown>[][], requests: s
 //   2. once the engine reports no active incident, the columns are cleared idempotently,
 //   3. a PR with no live instance (no process_key / terminal status) is never queried and any
 //      stale incident on it is cleared.
-export function incidentFetch(byInstance: Record<string, unknown[]>, waitProbeChildren: Record<string, string[]> = {}) {
+export function incidentFetch(
+  byInstance: Record<string, unknown[]>,
+  waitProbeChildren: Record<string, string[]> = {},
+  agentWorkSlaChildren: Record<string, string[]> = {},
+) {
   return (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
     const u = typeof url === "string" ? url : url.toString();
     if (u.endsWith("/process-instances/search")) {
@@ -249,9 +253,12 @@ export function incidentFetch(byInstance: Record<string, unknown[]>, waitProbeCh
       // Honour the `page: { from, limit }` contract so a pagination regression is observable.
       const from = body.page?.from ?? 0;
       const limit = body.page?.limit ?? 100;
+      // Issue #1814: and its ACTIVE `agent-work-sla` children (an agent node's SLA-check incidents).
+      const byDefinition: Record<string, Record<string, string[]>> = { "wait-probe": waitProbeChildren, "agent-work-sla": agentWorkSlaChildren };
+      const children = byDefinition[f.processDefinitionId ?? ""];
       const items =
-        f.processDefinitionId === "wait-probe" && f.state === "ACTIVE"
-          ? (waitProbeChildren[f.parentProcessInstanceKey ?? ""] ?? [])
+        children !== undefined && f.state === "ACTIVE"
+          ? (children[f.parentProcessInstanceKey ?? ""] ?? [])
               .slice(from, from + limit)
               .map((k) => ({ processInstanceKey: k }))
           : [];

@@ -15,7 +15,7 @@ import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import type { DeliveryGraph } from "../nano-generated/api-io.d.ts";
 import { missingExternalMarkerAgentTaskTypes } from "./agentic/vocab/job-types.ts";
-import { AGENT_TERMINAL_SUCCESS_STATUSES, compileDeliveryGraph, ISSUE_CLAIM_GATE_PROCESS_ID, WAIT_PROBE_PROCESS_ID, digestInvisibleRawValues, graphCarriesRedactedSecrets, nodeDisplay, redactFreeText, resumeValidVar, skipExemptEmits } from "./deliveryGraphCompiler.ts";
+import { AGENT_TERMINAL_SUCCESS_STATUSES, AGENT_WORK_SLA_PROCESS_ID, compileDeliveryGraph, ISSUE_CLAIM_GATE_PROCESS_ID, WAIT_PROBE_PROCESS_ID, digestInvisibleRawValues, graphCarriesRedactedSecrets, nodeDisplay, redactFreeText, resumeValidVar, skipExemptEmits } from "./deliveryGraphCompiler.ts";
 import { isDeliveryEscalationTwin } from "./deliveryHuman.ts";
 import { AGENT_RESULT_LOCAL_VARS, validateDeliveryGraph } from "./deliveryGraph.ts";
 
@@ -148,11 +148,13 @@ test("trust bound: every node inlines an embedded subProcess delegating to an al
   // the agent one nested work-SLA subProcess, #1016, and one nested repo-lock acquire subProcess, #1348 (call activities are a no-op on the pinned WASM
   // engine, so delegation is an inlined subProcess sharing the parent scope). The ONE allowlisted
   // callActivities are the app-authored issue-claim gate each agent step calls (issue #1668) and the
-  // shared `wait-probe` cell each wait node calls (issue #1812) — never a caller-chosen process.
+  // shared `wait-probe` cell each wait node calls (issue #1812) and the shared `agent-work-sla` cell each
+  // agent node's work-SLA check loop calls (issue #1814) — never a caller-chosen process.
   const called = [...r.bpmn.matchAll(/<zeebe:calledElement processId="([^"]+)"/g)].map((m) => m[1]);
   assertEquals((r.bpmn.match(/<bpmn:callActivity/g) ?? []).length, called.length);
-  assert(called.length > 0 && called.every((id) => id === ISSUE_CLAIM_GATE_PROCESS_ID || id === WAIT_PROBE_PROCESS_ID), `only the app-authored cells are called: ${called.join(", ")}`);
+  assert(called.length > 0 && called.every((id) => id === ISSUE_CLAIM_GATE_PROCESS_ID || id === WAIT_PROBE_PROCESS_ID || id === AGENT_WORK_SLA_PROCESS_ID), `only the app-authored cells are called: ${called.join(", ")}`);
   assert(called.includes(WAIT_PROBE_PROCESS_ID), "the wait node calls the shared wait-probe cell");
+  assert(called.includes(AGENT_WORK_SLA_PROCESS_ID), "the agent node calls the shared agent-work-sla cell");
   // (issue #1812: the wait's probe loop is now the called `wait-probe` cell, not a nested subProcess)
   assertEquals((r.bpmn.match(/<bpmn:subProcess /g) ?? []).length, 6);
   assert(!r.bpmn.includes("<bpmn:scriptTask"), "no script task is ever emitted");
@@ -4471,7 +4473,7 @@ test("#1016 SLA-check controls grow collision-free against same-named agent emit
   });
   assertEquals(elementForNode(r.bpmn, "open"), "n0");
   assert(r.bpmn.includes('source="=agentSlaExpired = true" target="n0_slaExpired_"'), "expiry flag output is grown");
-  assert(r.bpmn.includes('source="=agentSlaReason" target="n0_slaReason_"'), "reason output is grown");
+  assert(r.bpmn.includes('source="=if (is defined(agentSlaReason)) then agentSlaReason else null" target="n0_slaReason_"'), "reason output is grown");
   assert(r.bpmn.includes(">=n0_slaExpired_ = true</bpmn:condition>"), "the expiry boundary reads the grown flag");
   assert(!r.bpmn.includes(">=n0_slaExpired = true</bpmn:condition>"), "the expiry boundary must NOT read the shadowed bare flag");
   assert(r.bpmn.includes("is defined(n0_slaReason_)"), "the escalation context reads the grown reason");
@@ -4519,12 +4521,15 @@ test("#1016 an agent node's SLA boundary is non-interrupting and only an elapsed
     edges: [],
   });
   assert(!/<bpmn:boundaryEvent id="n0_be"/.test(r.bpmn) && !r.bpmn.includes("timeCycle"), "no boundary/cycle timer on the job: the SLA check never cancels it and never piles up");
-  assert(r.bpmn.includes('<bpmn:timeDuration xsi:type="bpmn:tFormalExpression">=slaCheckEvery</bpmn:timeDuration>'), "the SLA is re-checked on the capped cadence, not every full nodeTimeout");
-  // Serial loop: the check's ONLY outgoing flow returns to the single timer, so at most one check job
-  // can be pending even when no `pr.agent-sla-check` worker ever completes one.
-  assert(/<bpmn:sequenceFlow id="n0_s0" sourceRef="n0_slaChk" targetRef="n0_be"/.test(r.bpmn), "the check loops back to the one timer");
-  assert(/<bpmn:sequenceFlow id="n0_wl" sourceRef="n0_wfork" targetRef="n0_be"/.test(r.bpmn), "the loop is forked alongside the task");
-  assertEquals((r.bpmn.match(/targetRef="n0_slaChk"/g) ?? []).length, 1, "exactly one path arms a check");
+  // Issue #1814 (option b): the serial timer→check loop lives in the shared `agent-work-sla` cell; the
+  // caller forks ONE call to it alongside its own per-node agent task and passes the cadence as data.
+  assert(/<bpmn:callActivity id="n0_slaCell"/.test(r.bpmn), "the SLA check loop is a call into the shared cell");
+  assert(r.bpmn.includes(`<zeebe:calledElement processId="${AGENT_WORK_SLA_PROCESS_ID}" propagateAllChildVariables="false" />`), "the cell's variables never leak into the node");
+  assert(/<bpmn:sequenceFlow id="n0_wl" sourceRef="n0_wfork" targetRef="n0_slaCell"/.test(r.bpmn), "the loop is forked alongside the task");
+  assertEquals((r.bpmn.match(/targetRef="n0_slaCell"/g) ?? []).length, 1, "exactly one path arms the check loop");
+  assert(r.bpmn.includes(`<zeebe:input source='="n0"' target="nodeElement" />`), "the cell is told which caller task to watch");
+  assert(r.bpmn.includes('<zeebe:input source="=slaCheckEvery" target="slaCheckEvery" />'), "the capped cadence reaches the cell as data");
+  assert(/<bpmn:serviceTask id="n0_task"[^>]*>\s*<bpmn:extensionElements>\s*<zeebe:taskDefinition type="senior:demo"/.test(r.bpmn), "the per-node agent task (static job type) stays in the caller");
   assert(/target="slaCheckEvery"/.test(r.bpmn), "the cadence is seeded on the node");
   assert(/<bpmn:endEvent id="n0_wend">.*<bpmn:terminateEventDefinition/.test(r.bpmn), "agent completion terminates the work scope, cancelling any pending SLA check");
   assert(/<bpmn:boundaryEvent id="n0_slaBe" [^>]*attachedToRef="n0_work"/.test(r.bpmn), "the escalation is reached via the work subProcess's expiry boundary");

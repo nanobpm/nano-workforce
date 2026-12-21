@@ -2730,16 +2730,10 @@ function serviceBodyLines(
         // check (queued/incidented `pr.agent-sla-check` job), or its live token would keep `<el>_work`
         // open — blocking the contract gate and possibly escalating already-finished work.
         `        <bpmn:endEvent id="${el}_wend"><bpmn:incoming>${el}_w1</bpmn:incoming><bpmn:terminateEventDefinition id="${el}_wendTerm" /></bpmn:endEvent>`,
-        `        <bpmn:intermediateCatchEvent id="${el}_be" name="Work SLA check">`,
-        `          <bpmn:incoming>${el}_wl</bpmn:incoming>`,
-        `          <bpmn:incoming>${el}_s0</bpmn:incoming>`,
-        `          <bpmn:outgoing>${el}_i2</bpmn:outgoing>`,
-        `          <bpmn:timerEventDefinition id="${el}_ted"><bpmn:timeDuration xsi:type="bpmn:tFormalExpression">=slaCheckEvery</bpmn:timeDuration></bpmn:timerEventDefinition>`,
-        "        </bpmn:intermediateCatchEvent>",
         ...agentSlaCheckLines(el, reservedFlagTargets),
         ...agentQueueWaitLines(el, nodeId, descriptor, taskName, reservedFlagTargets),
         `  ${flow(`${el}_wf`, `${el}_wstart`, `${el}_wfork`)}`,
-        `  ${flow(`${el}_wl`, `${el}_wfork`, `${el}_be`)}`,
+        `  ${flow(`${el}_wl`, `${el}_wfork`, `${el}_slaCell`)}`,
         `  ${flow(`${el}_w0`, `${el}_wfork`, `${el}_task`)}`,
         `  ${flow(`${el}_w1`, `${el}_task`, `${el}_wend`)}`,
         "      </bpmn:subProcess>",
@@ -2900,6 +2894,10 @@ export const ISSUE_CLAIM_GATE_PROCESS_ID = "issue-claim-gate";
 /** The shared readiness probe cell (`resources/processes/wait-probe.bpmn`) a `wait` node calls for its
  * poll loop + bounded last attempt (issue #1812). */
 export const WAIT_PROBE_PROCESS_ID = "wait-probe";
+
+/** The shared work-SLA cell (`resources/processes/agent-work-sla.bpmn`) an `agent` node calls for its
+ * activation-anchored SLA check loop (issue #1814). */
+export const AGENT_WORK_SLA_PROCESS_ID = "agent-work-sla";
 
 /** FEEL: whether agent step `el` claims an issue — its runner-seeded `nodeInputs.<el>.claim.targets` is a
  * non-empty list (the step's instruction closes at least one issue). Root-read like
@@ -3208,34 +3206,43 @@ function connectorHandoffReleaseLines(el: string, incoming: readonly string[], s
   ];
 }
 
-/** The agent-node work-SLA check (issue #1016), on the SERIAL `<slaCheckEvery>` (min(nodeTimeout, AGENT_SLA_CHECK_MAX_INTERVAL)) timer→check loop
- * inside `<el>_work`. Each fire runs `pr.agent-sla-check`, which reads the durable activation
- * ledger: while the job is still queued (or its activation is not yet observed) or its work budget
- * (`activated_at + nodeTimeout`) has not elapsed, it reports `false` and loops back to the single timer to arm the next check — the
- * LIVE job is never cancelled or re-queued, so a lease racing the check is harmless and queue time never
- * escalates (queue / capacity alerting is the separate non-cancelling {@link agentQueueWaitLines} branch, #1020). Once the budget has elapsed since activation it
- * reports `true` into `<el>_slaExpired`, which fires the interrupting conditional boundary on
- * `<el>_work` into the timeout escalation, whose context carries `<el>_slaReason` (worker + activation
- * time). Outputs are node-scoped (root-published, like `contractMet`, so the condition reads them on
- * either engine semantics) and grown collision-free against the node's emit source vars. */
+/** The agent-node work-SLA check (issue #1016), forked alongside the agent task inside `<el>_work`.
+ * Issue #1814 (option b): the SERIAL `<slaCheckEvery>` (min(nodeTimeout, AGENT_SLA_CHECK_MAX_INTERVAL))
+ * timer→`pr.agent-sla-check` loop is a `callActivity` into the shared {@link AGENT_WORK_SLA_PROCESS_ID}
+ * cell, exactly as a `wait` node calls `wait-probe` (#1812). The agent task itself — its per-node job
+ * type and repo-spec header — stays HERE, as do the queue-wait alert, the expiry boundary and every
+ * escalation, so element-id-derived escalation identity and the progress/transcript reads of
+ * `<el>_task` are unchanged. The check reads the durable activation ledger for the caller's `<el>_task`
+ * (named to the cell as `nodeElement`; the worker resolves the caller as the child's parent instance):
+ * while the job is still queued, its activation not yet observed, or its work budget not elapsed, the
+ * cell loops — the LIVE job is never cancelled or re-queued. Once the budget has elapsed since
+ * activation the cell returns `agentSlaExpired = true`, mapped onto `<el>_slaExpired`, which fires the
+ * interrupting conditional boundary on `<el>_work` into the timeout escalation, whose context carries
+ * `<el>_slaReason`. The agent's completion (the scope's TERMINATE end) cancels the child. Outputs are
+ * node-scoped (root-published, like `contractMet`) and grown collision-free against the node's emit
+ * source vars. */
 function agentSlaCheckLines(el: string, reservedTargets: readonly string[]): string[] {
   const expiredVar = nodeControlVar(el, "slaExpired", reservedTargets);
   const reasonVar = nodeControlVar(el, "slaReason", reservedTargets);
   return [
-    `        <bpmn:serviceTask id="${el}_slaChk" name="Work SLA elapsed since activation?">`,
+    `        <bpmn:callActivity id="${el}_slaCell" name="Work SLA elapsed since activation?">`,
     "          <bpmn:extensionElements>",
-    '            <zeebe:taskDefinition type="pr.agent-sla-check" />',
+    `            <zeebe:calledElement processId="${AGENT_WORK_SLA_PROCESS_ID}" propagateAllChildVariables="false" />`,
     "            <zeebe:ioMapping>",
-    `              <zeebe:output source="=agentSlaReason" target="${reasonVar}" />`,
+    `              <zeebe:input ${attr("source", `=${feelStr(el)}`)} target="nodeElement" />`,
+    '              <zeebe:input source="=jobType" target="jobType" />',
+    '              <zeebe:input source="=nodeTimeout" target="nodeTimeout" />',
+    '              <zeebe:input source="=slaCheckEvery" target="slaCheckEvery" />',
+    `              <zeebe:output source="=if (is defined(agentSlaReason)) then agentSlaReason else null" target="${reasonVar}" />`,
     `              <zeebe:output source="=agentSlaExpired = true" target="${expiredVar}" />`,
     "            </zeebe:ioMapping>",
     "          </bpmn:extensionElements>",
-    `          <bpmn:incoming>${el}_i2</bpmn:incoming>`,
+    `          <bpmn:incoming>${el}_wl</bpmn:incoming>`,
     `          <bpmn:outgoing>${el}_s0</bpmn:outgoing>`,
-    "        </bpmn:serviceTask>",
-    `  ${flow(`${el}_i2`, `${el}_be`, `${el}_slaChk`)}`,
-    // Loop back to the ONE timer: the next check is armed only after this one completes.
-    `  ${flow(`${el}_s0`, `${el}_slaChk`, `${el}_be`)}`,
+    "        </bpmn:callActivity>",
+    // The cell returns only on expiry; the boundary on `<el>_work` then interrupts the whole scope.
+    `        <bpmn:endEvent id="${el}_slaEnd"><bpmn:incoming>${el}_s0</bpmn:incoming></bpmn:endEvent>`,
+    `  ${flow(`${el}_s0`, `${el}_slaCell`, `${el}_slaEnd`)}`,
   ];
 }
 
