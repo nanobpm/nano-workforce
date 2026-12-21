@@ -1105,12 +1105,14 @@ test("pr.merge #1037: a closer-look-only verdict escalates ONCE to a human (no r
 // The exact winning completion of the parked `wait-merge-answer` (issue #1037 review): its ledger id
 // rides the resumed token as `completedCompletionId`.
 const PIK = "2251799813685300";
+const ANSWERED_TASK_KEY = "2251799813700001";
 async function answered(
   app: any,
   answer: string,
-  opts: { actor?: string; autoApplied?: number; element?: string; pik?: string; at?: string } = {},
+  opts: { actor?: string; autoApplied?: number; element?: string; pik?: string; at?: string; taskKey?: string } = {},
 ): Promise<number> {
   await app.data.table("task_completions", "id").insert({
+    user_task_key: opts.taskKey ?? ANSWERED_TASK_KEY,
     element_id: opts.element ?? "wait-merge-answer",
     process_instance_key: opts.pik ?? PIK,
     actor_kind: opts.actor ?? "human",
@@ -2758,8 +2760,12 @@ test("pr.merge #1777: the merge-loop escalation prefix the worker strips is the 
   assertEquals(bpmn.includes(`&#34;${MERGE_ESC_PREFIX}&#34;`), true);
   assertEquals(MERGE_ESCALATION_PREFIX, MERGE_ESC_PREFIX);
 });
-const deadEndReply = (jobKey: string, completedCompletionId: number, question: string = MERGE_ESC_PREFIX + UNBOUND_QUESTION) =>
-  ({ ...DEAD_END_JOB, jobKey, processInstanceKey: PIK, variables: { ...DEAD_END_JOB.variables, completedCompletionId, question } }) as any;
+const deadEndReply = (
+  jobKey: string,
+  completedCompletionId: number,
+  question: string = MERGE_ESC_PREFIX + UNBOUND_QUESTION,
+  completedUserTaskKey: string = ANSWERED_TASK_KEY,
+) => ({ ...DEAD_END_JOB, jobKey, processInstanceKey: PIK, variables: { ...DEAD_END_JOB.variables, completedCompletionId, question, completedUserTaskKey } }) as any;
 
 test("pr.merge #899: a base landed via merge commit is retargeted and re-armed without a replay", async () => {
   await withGithub(mergifyRoutes, async () => {
@@ -3141,6 +3147,13 @@ test("pr.merge #1777: a redelivery of the job that escalated a legacy intent (co
     assertEquals(String(otherPrefixed.question).includes("older merge loop"), true);
     const noQuestion = (await handler(deadEndReply("43", other, ""), app)) as Record<string, unknown>;
     assertEquals(String(noQuestion.question).includes("older merge loop"), true);
+    // The verified completion must be of the EXACT user task the token resumed from (its task key), not
+    // another task's completion that happens to share the instance and question.
+    const otherTask = await answered(app, "checked", { taskKey: "2251799813799999" });
+    const wrongTask = (await handler(deadEndReply("43", otherTask), app)) as Record<string, unknown>;
+    assertEquals(String(wrongTask.question).includes("older merge loop"), true);
+    const noTaskKey = (await handler(deadEndReply("43", await answered(app, "checked"), MERGE_ESC_PREFIX + UNBOUND_QUESTION, ""), app)) as Record<string, unknown>;
+    assertEquals(String(noTaskKey.question).includes("older merge loop"), true);
     // The operator's verified reply releases it.
     const reply = (await handler(deadEndReply("43", await answered(app, "checked")), app)) as Record<string, unknown>;
     assertEquals(String(reply.question ?? "").includes("older merge loop"), false);

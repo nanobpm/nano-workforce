@@ -859,7 +859,14 @@ export function makeHandler(deps: {
   // carries the prefixed text: strip that one known prefix before comparing (review r4998461622).
   const rawAnswered = typeof job.variables.question === "string" ? job.variables.question : "";
   const answeredQuestion = rawAnswered.startsWith(MERGE_ESCALATION_PREFIX) ? rawAnswered.slice(MERGE_ESCALATION_PREFIX.length) : rawAnswered;
+  // Bind the verified completion to the EXACT user task the token resumed from: the engine stamps
+  // `completedUserTaskKey` on the resumed token, and the ledger row records the task it completed. A
+  // completion of any other task (a different escalation's, or an earlier park's) never matches, so the
+  // `question` compared above is provably the one parked on the answered task.
+  const answeredTaskKey = typeof job.variables.completedUserTaskKey === "string" ? job.variables.completedUserTaskKey.trim() : "";
   const answeredSince = (escalatedAt: string, oldBase: string): boolean =>
+    answeredTaskKey !== "" &&
+    String(answerRow?.user_task_key ?? "") === answeredTaskKey &&
     answeredQuestion === unboundIntentQuestion(oldBase, prNumber) &&
     verifiedAssessmentAnswer(answerRow, {
       elementId: PR_WAIT_MERGE_ANSWER_ELEMENT,
