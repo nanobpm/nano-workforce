@@ -1,3 +1,9 @@
+## [0.321.3](https://github.com/nanobpm/nano-workforce/compare/v0.321.2...v0.321.3) (2026-12-21)
+
+### Bug Fixes
+
+* **repo-lock:** hand a converge-feeding step's hold off to the enrolled PR ([#1788](https://github.com/nanobpm/nano-workforce/issues/1788)) ([d976b8e](https://github.com/nanobpm/nano-workforce/commit/d976b8e3c10a5979bdf44b604ef4495f93bbef68)), closes [#1372](https://github.com/nanobpm/nano-workforce/issues/1372)
+
 ## [0.321.2](https://github.com/nanobpm/nano-workforce/compare/v0.321.1...v0.321.2) (2026-12-21)
 
 ### Bug Fixes
