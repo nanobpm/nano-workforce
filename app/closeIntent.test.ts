@@ -289,6 +289,26 @@ test("closedPrIsGone: only an empty intent read plus a fresh CLOSED re-read is g
   await assertRejects(() => closedPrIsGone(broken as unknown as typeof data, KEY, async () => true));
 });
 
+// PR #1791 review: a close transition landing while the CLOSED re-read is in flight fences the decision.
+test("closedPrIsGone: an intent committed during the re-read is not gone", async () => {
+  const { data } = closeIntentDb([{ pr_key: KEY }]);
+  assertEquals(await closedPrIsGone(data, KEY, async () => {
+    await requestClose(data, KEY, "h1");
+    return true;
+  }), false);
+});
+
+test("closedPrIsGone: a full close/reopen/settle cycle during the re-read is not gone", async () => {
+  const { data } = closeIntentDb([{ pr_key: KEY }]);
+  assertEquals(await closedPrIsGone(data, KEY, async () => {
+    await requestClose(data, KEY, "h1");
+    await confirmClosed(data, KEY, "h1", { closedSinceMs: 1 });
+    await settleCloseIntent(data, KEY, "h1", ["closed-observed"]);
+    return true;
+  }), false);
+  assertEquals(await closedPrIsGone(data, KEY, async () => true), true, "the next quiet pass decides on settled state");
+});
+
 async function assertRejects(fn: () => Promise<unknown>): Promise<void> {
   let threw = false;
   await fn().catch(() => {

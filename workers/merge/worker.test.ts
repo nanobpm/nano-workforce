@@ -50,7 +50,12 @@ function fakeApp() {
         // Raw SQL surface: the closed-PR abandon releases the PR run's repo lock (issue #1316); no lock rows here.
         open: () => ({
           exec: async (sql: string, params: unknown[]) => execCloseIntentSql(stores, sql, params),
-          query: async () => [],
+          // The matching-intent check `completeNudge` runs before recording (PR #1791 review).
+          query: async (sql: string, params: unknown[]) => {
+            if (!sql.startsWith(`SELECT 1 FROM "pr_close_intents"`)) return [];
+            const [key, head, ...states] = params;
+            return (stores.pr_close_intents ?? []).filter((r) => r.pr_key === key && r.head === head && states.includes(r.state)).map(() => ({ 1: 1 }));
+          },
         }),
         table(name: string, key: string) {
           const store = (stores[name] ??= []);

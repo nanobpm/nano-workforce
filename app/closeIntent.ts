@@ -67,6 +67,20 @@ export const CLOSE_REQUEST_LEASE_MS = 10 * 60 * 1000;
 
 type Db = Pick<DataLayer, "open" | "table">;
 
+/** A process-wide count of close-intent write attempts (PR #1791 review). Every writer in this module bumps
+ * it BEFORE its statement, so a reader that samples it, awaits something slow (a GitHub re-read) and
+ * samples it again knows whether ANY transition — even a full request → close → reopen → settle cycle
+ * that leaves no row behind — could have landed in between. This module is the only writer, so the
+ * epoch is a complete fence for in-process transitions. */
+let closeIntentEpoch = 0;
+function bumpEpoch(): void {
+  closeIntentEpoch++;
+}
+/** The current transition epoch (for fencing; see {@link closedPrIsGone}). */
+export function closeIntentTransitionEpoch(): number {
+  return closeIntentEpoch;
+}
+
 function isState(v: unknown): v is CloseIntentState {
   return v === "close-requested" || v === "closed-observed";
 }
@@ -122,6 +136,7 @@ export async function requestClose(
   // an autocommitted insert issued while another handler's `serialTx` is open would JOIN that transaction
   // and vanish with its rollback, after `onClosing` had already authorised the GitHub close. Queued, the
   // intent is committed before this returns, so a close is never in flight without its recovery evidence.
+  bumpEpoch();
   const res = await serialSection(() => data
     .open()
     .exec(
@@ -141,6 +156,7 @@ export async function confirmClosed(data: Db, prKey: string, head: string, evide
   const gen = generationClause(requestId);
   // Queued for the same reason as {@link requestClose}: the confirmed close is the only evidence nwf owes a
   // reopen, so it must never ride (and roll back with) another handler's open transaction.
+  bumpEpoch();
   return await serialSection(async () => {
     const ts = now();
     const up = await data
@@ -166,6 +182,7 @@ export async function confirmClosed(data: Db, prKey: string, head: string, evide
 export async function settleCloseIntent(data: Db, prKey: string, head: string, states: readonly CloseIntentState[], requestId?: string): Promise<boolean> {
   if (states.length === 0) return false;
   const gen = generationClause(requestId);
+  bumpEpoch();
   const res = await serialSection(() =>
     data
       .open()
@@ -199,6 +216,7 @@ export async function completeNudge(data: Db, prKey: string, head: string, state
       .open()
       .query(`SELECT 1 FROM "${CLOSE_INTENT_TABLE}" WHERE "pr_key" = ? AND "head" = ?${gen.sql} AND "state" IN (${states.map(() => "?").join(", ")})`, [prKey, head, ...gen.params, ...states]);
     if (match.length === 0) return false;
+    bumpEpoch();
     await recordNudgedHeadUnqueued(data, prKey, head);
     const res = await data
       .open()
@@ -249,6 +267,7 @@ export async function observeOpen(data: Db, prKey: string, confirmOpen: () => Pr
   const res = await serialSection(async () => {
     const match = await data.open().query(`SELECT 1 FROM "${CLOSE_INTENT_TABLE}" WHERE ${where}`, params);
     if (match.length === 0) return { changed: 0 };
+    bumpEpoch();
     if (obs.kind === "nudged") await recordNudgedHeadUnqueued(data, prKey, i.head);
     return await data.open().exec(`DELETE FROM "${CLOSE_INTENT_TABLE}" WHERE ${where}`, params);
   });
@@ -267,10 +286,19 @@ export function classifyClosedObservation(intent: CloseIntent | null): "reopen" 
  * a wave) must pass (PR #1791 review). The PR is gone only when a SUCCESSFUL intent read finds no intent
  * AND a fresh GitHub read taken AFTER that read still says CLOSED: recovery can reopen the PR and settle
  * its intent between the caller's CLOSED read and the intent lookup. A failed intent read or re-read
- * propagates (never authorises abandonment); an open/ambiguous re-read returns `false`. */
+ * propagates (never authorises abandonment); an open/ambiguous re-read returns `false`.
+ *
+ * The decision is FENCED against transitions during the re-read (PR #1791 review): a close intent
+ * committed while `reconfirmClosed` is awaited makes its CLOSED answer nwf's own close, not a terminal
+ * one. The transition epoch is sampled before the intent read and re-checked after the re-read, and the
+ * intent is read again: any intervening write (including a full close/reopen/settle cycle that leaves no
+ * row) means `false` — not gone this pass; the next pass decides on settled state. */
 export async function closedPrIsGone(data: Pick<DataLayer, "table">, prKey: string, reconfirmClosed: () => Promise<boolean>): Promise<boolean> {
+  const epoch = closeIntentEpoch;
   if ((await readCloseIntent(data, prKey)) !== null) return false;
-  return await reconfirmClosed();
+  if (!(await reconfirmClosed())) return false;
+  if (closeIntentEpoch !== epoch) return false;
+  return (await readCloseIntent(data, prKey)) === null;
 }
 
 /** The ONE liveness rule for close-intent writes and recovery reopens: the PR's tracked run is not terminal. */
