@@ -819,6 +819,29 @@ test("#1784 review: a claim whose link was lost fails closed — no overlapping 
   assertEquals(st.created, 2);
 });
 
+test("#1784 review: a redispatch during reservation leaves no unlinked claim blocking the next incarnation", async () => {
+  const { st, deps, next } = parentFixture();
+  const reserve = deps.store.reserve;
+  let afterReserve = false;
+  deps.store.reserve = async (fp: string) => {
+    await reserve(fp);
+    afterReserve = true;
+  };
+  deps.stillCurrent = () => {
+    if (!afterReserve) return true;
+    afterReserve = false;
+    deps.store.reserve = reserve;
+    return false;
+  };
+  await pollSplitParents(deps);
+  assertEquals(st.created, 0);
+  assertEquals([...st.claims.values()].some((c) => c.instanceKey === null), false, "no unlinked claim left by a superseded pass");
+  deps.stillCurrent = () => true;
+  next("o/r#21");
+  await pollSplitParents(deps);
+  assertEquals(st.created, 1);
+});
+
 test("#1784 review: a pre-claim (legacy) task found only by its reservation is not duplicated", async () => {
   const { st, deps, next } = parentFixture();
   st.ledger.set("o/r#2:no-followups:o/r#19@0", 0); // raised before parent claims existed

@@ -323,10 +323,20 @@ export async function pollSplitParents(deps: SplitParentDeps): Promise<{ closed:
         // Write-ahead: claim the parent and the fingerprint durably FIRST (fail closed — a failed claim
         // raises nothing).
         const claimId = `${now}-${Math.random().toString(36).slice(2, 10)}`;
-        if (deps.store.claimParent) await deps.store.claimParent(parentKey, claimId);
         await deps.store.reserve(keys.current);
         // Re-check the incarnation after the (async) reservation: never raise a task for a superseded run.
-        if (!deps.stillCurrent(run)) continue;
+        if (!deps.stillCurrent(run)) {
+          // Mark the orphaned reservation as claim-era with a LINKED (never-open) claim: an unlinked claim
+          // would fail closed, and a bare reservation would read as a pre-#1784 task — either blocks the
+          // replacement incarnation's escalation for up to two SLA windows.
+          if (deps.store.claimParent && deps.store.linkTask) {
+            await deps.store.claimParent(parentKey, claimId);
+            await deps.store.linkTask(parentKey, claimId, SUPERSEDED_CLAIM);
+          }
+          continue;
+        }
+        // Claim only once the run is known current, so a superseded pass never leaves an unlinked claim.
+        if (deps.store.claimParent) await deps.store.claimParent(parentKey, claimId);
         const created = await deps.engine.createInstance({
           processDefinitionId: SPLIT_PARENT_PROCESS_ID,
           variables: { question: d.question, escalationAssignee: null, escalationSlaTimeout: deps.slaTimeout, resolution: null, answer: null },
@@ -347,9 +357,13 @@ export async function pollSplitParents(deps: SplitParentDeps): Promise<{ closed:
 
 /** Is the instance's human task still answerable? Unreadable throws (the pass skips the run). */
 async function taskOpen(engine: SplitParentDeps["engine"], processInstanceKey: string): Promise<boolean> {
+  if (processInstanceKey === SUPERSEDED_CLAIM) return false;
   if (!engine.openUserTasks) return true;
   return (await engine.openUserTasks({ processInstanceKey })).length > 0;
 }
+
+/** Link target for a claim whose pass was superseded before creating a task (no instance exists). */
+export const SUPERSEDED_CLAIM = "superseded";
 
 /** The parent-scoped dedupe key (#1784): one live operator task per parent, whatever the fingerprint. */
 export function splitParentTaskKey(repo: string, issueNumber: number): string {
