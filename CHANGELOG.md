@@ -1,3 +1,9 @@
+## [0.321.1](https://github.com/nanobpm/nano-workforce/compare/v0.321.0...v0.321.1) (2026-12-21)
+
+### Bug Fixes
+
+* **merge:** name the PR URL in the landing-timeout escalation; test slow-queue and dequeue paths ([#1790](https://github.com/nanobpm/nano-workforce/issues/1790)) ([c1edca7](https://github.com/nanobpm/nano-workforce/commit/c1edca7a60f6b48d69313dd7983258b174c69bb1)), closes [#1230](https://github.com/nanobpm/nano-workforce/issues/1230)
+
 ## [0.321.0](https://github.com/nanobpm/nano-workforce/compare/v0.320.2...v0.321.0) (2026-12-21)
 
 ### Features
