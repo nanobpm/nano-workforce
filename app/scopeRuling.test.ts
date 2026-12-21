@@ -296,3 +296,16 @@ test("a material change invalidates the approval (#1786)", () => {
   // A pre-#1786 (v=2) marker is never honoured, so a ruling keyed by the old normaliser is not replayed.
   assertEquals(parseScopeRulingMarker(`Scope integrity: ok?\n<!-- nwf:scope-ruling v=2 issue=12 material=${scopeMaterialFingerprint(base)} -->`), undefined);
 });
+
+test("quoted literals keep provenance across symbol splitting (issue #1786 review)", () => {
+  const fp = (remainder: string) => scopeMaterialFingerprint({ issue: 7, remainder, evidence: [] });
+  assertEquals(fp("Read `$a`") === fp("Read `$the`"), false);
+  assertEquals(fp("Read `x<a`") === fp("Read `x<an`"), false);
+});
+
+test("auxiliary-qualified deferral before trailing phrasing is wording-only (issue #1786 review)", () => {
+  const fp = (remainder: string) => scopeMaterialFingerprint({ issue: 7, remainder, evidence: [] });
+  assertEquals(fp("Export is deferred for now"), fp("Export deferred for now"));
+  assertEquals(fp("Export has been postponed until later"), fp("Export postponed"));
+  assertEquals(fp("Export pending") === fp("Export"), false);
+});

@@ -111,6 +111,11 @@ function clauseKey(clause: string): string {
   // Comparison operators and `%` are MATERIAL (`latency < 100 ms` vs `> 100 ms`): canonicalise them to
   // spaced standalone tokens so spacing is wording-only but a changed operator changes the key.
   const spaced = clause
+    // Symbol spacing splits a token; a backtick-quoted literal must stay literal in EVERY piece
+    // (`$a` → `$` `a`, never a bare filler `a`), so the literal marker is re-applied per piece.
+    .split(/(\s+)/u)
+    .map((w) => (w.startsWith(LITERAL) ? w.replace(/(<=|>=|!=|==|<>|=>|&&|\|\||<|>|=|%|~|\^|\$|&|\||@|≤|≥|≠)/gu, ` ${LITERAL}$1 ${LITERAL}`) : w))
+    .join("")
     .replace(/≤/gu, "<=")
     .replace(/≥/gu, ">=")
     .replace(/≠/gu, "!=")
@@ -127,13 +132,18 @@ function clauseKey(clause: string): string {
     if (t !== "") raws.push({ t, lit });
   }
   const phrasing = (i: number) => !raws[i].lit && (FILLER.has(raws[i].t) || DEFERRAL_ADVERB.has(raws[i].t));
-  const toks: { t: string; lit: boolean }[] = [];
+  // `drop` marks qualified deferral phrasing removed from the key but still visible to the trailing-run
+  // anchor check, so "is deferred for now" ≡ "deferred for now".
+  const toks: { t: string; lit: boolean; drop?: boolean }[] = [];
   for (let i = 0; i < raws.length; i++) {
     const { t, lit } = raws[i];
     if (!lit && FILLER.has(t)) continue;
     // A deferral verb qualified by an auxiliary/adverb ("is deferred", "has been postponed", "still
     // deferred") is phrasing; a bare one mid-clause ("support deferred constraints") is a material modifier.
-    if (!lit && DEFERRAL.has(t) && i > 0 && phrasing(i - 1)) continue;
+    if (!lit && DEFERRAL.has(t) && i > 0 && phrasing(i - 1)) {
+      toks.push({ t, lit, drop: true });
+      continue;
+    }
     // An adverb directly qualifying a deferral verb ("still deferred") is phrasing too.
     if (!lit && DEFERRAL_ADVERB.has(t) && raws[i + 1] && !raws[i + 1].lit && DEFERRAL.has(raws[i + 1].t)) continue;
     toks.push({ t: !lit && NEGATION.has(t) ? "not" : t, lit });
@@ -141,9 +151,9 @@ function clauseKey(clause: string): string {
   // Trailing deferral phrasing ("CLI deferred", "export left for later") — only a run that carries a
   // deferral ANCHOR is phrasing; an unanchored trailing `pending` / `to` stays material.
   let tail = toks.length;
-  while (tail > 0 && !toks[tail - 1].lit && DEFERRAL_TAIL.has(toks[tail - 1].t)) tail--;
+  while (tail > 0 && !toks[tail - 1].lit && (toks[tail - 1].drop || DEFERRAL_TAIL.has(toks[tail - 1].t))) tail--;
   if (toks.slice(tail).some((x) => DEFERRAL_ANCHOR.has(x.t))) toks.length = tail;
-  const out = toks.map((x) => x.t.replaceAll("\u2064", ","));
+  const out = toks.filter((x) => !x.drop).map((x) => x.t.replaceAll("\u2064", ","));
   return out.join(" ");
 }
 
