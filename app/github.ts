@@ -3711,6 +3711,18 @@ export interface ReopenRetryOpts {
   sleep?: (ms: number) => Promise<void>;
   /** The `gh` runner; tests inject it. Defaults to {@link runGh} with the fresh-head-run deadline. */
   gh?: (args: string[]) => Promise<string>;
+  /** When known, the earliest time (ms, skew already applied) nwf's own close could have landed. The
+   * last `closed` event must then be that close: at/after this time, with no `reopened` in between —
+   * a same-account close+reopen+close cycle after it is a person's deliberate re-close (PR #1780 review). */
+  closedSinceMs?: number;
+  /** When known, the issue-event id of nwf's OWN close (PR #1780 review): the strongest evidence. The PR's
+   * last `closed` event must then BE that event — timestamps alone cannot tell an earlier same-account
+   * close/reopen inside the skew window from a later re-close cycle. */
+  closedEventId?: number;
+  /** PR #1780 review: re-proves the run still owns the PR AND is live, checked after every awaited
+   * closer read and immediately before each `gh pr reopen`. `false` (or a throw) vetoes the reopen, so a
+   * run cancelled/replaced while evidence was being read never resurrects its PR. */
+  stillOwns?: () => Promise<boolean>;
 }
 
 /** Reopen a PR that nwf itself closed, retrying with exponential backoff (issue #1257). A failed
@@ -3730,6 +3742,20 @@ async function reopenPullRequestWithRetryUnfenced(repo: string, number: number |
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   for (let i = 0; i < attempts; i++) {
     if (i > 0) await sleep(base * 2 ** (i - 1));
+    // Issue #1346: never reopen a PR a person closed. nwf's own close is made under the viewer's
+    // account, so the PR's LAST `closed` event must be by the viewer; any other actor is a human
+    // (or another tool) and the reopen is refused for good. An unreadable closer is retried, then
+    // fails closed (false) so the caller escalates rather than resurrecting a deliberate close.
+    const closer = await readLastCloser(gh, repo, n, opts.closedSinceMs, opts.closedEventId);
+    if (closer.kind === "other") {
+      console.warn(`[reopen] refusing to reopen ${repo}#${n}: last closed by ${closer.login}, not nwf (${closer.viewer})`);
+      return false;
+    }
+    if (closer.kind === "unknown") continue;
+    if (opts.stillOwns && !(await opts.stillOwns().catch(() => false))) {
+      console.warn(`[reopen] refusing to reopen ${repo}#${n}: the run no longer owns it or is no longer live`);
+      return false;
+    }
     try {
       await gh(["pr", "reopen", n, "--repo", repo]);
       return true;
@@ -3743,6 +3769,113 @@ async function reopenPullRequestWithRetryUnfenced(repo: string, number: number |
     }
   }
   return false;
+}
+
+/** Who closed a PR last, relative to the account nwf acts as (issue #1346). */
+export type LastCloser = { kind: "self" } | { kind: "other"; login: string; viewer: string } | { kind: "unknown" };
+
+/** Pure: classify the actor of the LAST `closed` event in a PR's issue events (pages may be
+ * `--slurp`-nested) against the viewer login. No `closed` event, or one without an actor, is unknown. */
+export function classifyLastCloser(events: unknown, viewer: string, closedSinceMs?: number, closedEventId?: number): LastCloser {
+  const flat: unknown[] = Array.isArray(events) ? events.flat() : [];
+  for (let i = flat.length - 1; i >= 0; i--) {
+    const e = flat[i];
+    if (!isRecord(e) || e.event !== "closed") continue;
+    const actor = isRecord(e.actor) && typeof e.actor.login === "string" ? e.actor.login : "";
+    if (actor === "" || viewer === "") return { kind: "unknown" };
+    if (!sameGithubLogin(actor, viewer)) return { kind: "other", login: actor, viewer };
+    // PR #1780 review: the persisted id of nwf's own close event identifies it exactly — any other last
+    // close (an older one, or a re-close after a reopen) is not nwf's.
+    if (closedEventId !== undefined) return e.id === closedEventId ? { kind: "self" } : { kind: "other", login: `${actor} (not nwf's recorded close)`, viewer };
+    if (closedSinceMs === undefined) return { kind: "self" };
+    // Bound to nwf's own close (PR #1780 review): the same account (a personal token) can also be the
+    // operator, so the latest close must be the one nwf just made — not older, and not a re-close after a reopen.
+    const at = Date.parse(typeof e.created_at === "string" ? e.created_at : "");
+    if (!Number.isFinite(at)) return { kind: "unknown" };
+    if (at < closedSinceMs) return { kind: "other", login: `${actor} (not nwf's recorded close)`, viewer };
+    // PR #1780 review: identify nwf's close in the ORDERED events — the first same-account close inside the
+    // evidence window — and refuse only a reopen AFTER it. A reopen before nwf's close (even within the
+    // skew allowance) is not a reopen/re-close cycle.
+    const own = flat.findIndex((x) => isRecord(x) && x.event === "closed" && isRecord(x.actor) && typeof x.actor.login === "string" && sameGithubLogin(x.actor.login, viewer) && typeof x.created_at === "string" && Date.parse(x.created_at) >= closedSinceMs);
+    const cycled = own < 0 || flat.slice(own + 1).some((x) => isRecord(x) && x.event === "reopened");
+    return !cycled ? { kind: "self" } : { kind: "other", login: `${actor} (not nwf's recorded close)`, viewer };
+  }
+  return { kind: "unknown" };
+}
+
+/** The acting account's login via the injected runner: GraphQL `viewer` first — REST `/user` rejects a
+ * GitHub App installation token (PR #1780 review, mirrors {@link fetchViewerLogin}) — then REST. */
+async function readViewerLogin(gh: (args: string[]) => Promise<string>): Promise<string> {
+  try {
+    // PR #1780 review: cost-accounted like every other GraphQL read — keep the JSON stdout (no `--jq`)
+    // so `ghGraphqlCost` can read `rateLimit.cost`, and extract the login locally.
+    const res: unknown = JSON.parse(await gh(["api", "graphql", "-f", `query=${withRateLimitCost("query{viewer{login}}")}`]));
+    const data = isRecord(res) ? res.data : undefined;
+    const viewer = isRecord(data) ? data.viewer : undefined;
+    const login = isRecord(viewer) && typeof viewer.login === "string" ? viewer.login.trim() : "";
+    if (login !== "") return login;
+  } catch {
+    // fall through to REST
+  }
+  return (await gh(["api", "user", "--jq", ".login"])).trim();
+}
+
+async function readLastCloser(gh: (args: string[]) => Promise<string>, repo: string, n: string, closedSinceMs?: number, closedEventId?: number): Promise<LastCloser> {
+  try {
+    const viewer = await readViewerLogin(gh);
+    const events: unknown = JSON.parse(await gh(["api", `repos/${repo}/issues/${n}/events?per_page=100`, "--paginate", "--slurp"]));
+    return classifyLastCloser(events, viewer, closedSinceMs, closedEventId);
+  } catch {
+    return { kind: "unknown" };
+  }
+}
+
+/** Pure (PR #1780 review): the id of nwf's OWN close event — the LAST `closed` event, when it is by the
+ * viewer, has a numeric id and landed at/after `closedSinceMs`. Read right after the close lands, so it is
+ * the event nwf just created; `undefined` when it cannot be identified (time-based evidence only). */
+export function findOwnCloseEventId(events: unknown, viewer: string, closedSinceMs: number, preCloseCount?: number): number | undefined {
+  const all: unknown[] = Array.isArray(events) ? events.flat() : [];
+  if (viewer === "") return undefined;
+  // PR #1780 review: `preCloseCount` is the event-timeline length read just BEFORE nwf's close — every
+  // event at or past it happened after the close request, so an earlier same-account close/reopen cycle
+  // inside the skew window is excluded instead of being mistaken for nwf's close.
+  const boundary = preCloseCount !== undefined && Number.isSafeInteger(preCloseCount) && preCloseCount >= 0 ? preCloseCount : 0;
+  const flat = all.slice(boundary);
+  // PR #1780 review: the close nwf made is the FIRST close inside the evidence window, and it must still be
+  // the last event of its kind — a reopen (or any other close) after it means someone cycled the PR before
+  // the id was read, so a manual re-close is never pinned as nwf's own. Fail closed (undefined) instead.
+  const first = flat.findIndex((x) => {
+    if (!isRecord(x) || x.event !== "closed") return false;
+    const at = Date.parse(typeof x.created_at === "string" ? x.created_at : "");
+    return Number.isFinite(at) && at >= closedSinceMs;
+  });
+  if (first < 0) return undefined;
+  const e = flat[first];
+  if (!isRecord(e)) return undefined;
+  const actor = isRecord(e.actor) && typeof e.actor.login === "string" ? e.actor.login : "";
+  if (!sameGithubLogin(actor, viewer)) return undefined;
+  if (flat.slice(first + 1).some((x) => isRecord(x) && (x.event === "reopened" || x.event === "closed"))) return undefined;
+  return typeof e.id === "number" && Number.isSafeInteger(e.id) ? e.id : undefined;
+}
+
+/** The PR's event-timeline length right now (PR #1780 review): read before nwf's close as a boundary. */
+async function readEventCount(gh: (args: string[]) => Promise<string>, repo: string, n: string): Promise<number | undefined> {
+  try {
+    const events: unknown = JSON.parse(await gh(["api", `repos/${repo}/issues/${n}/events?per_page=100`, "--paginate", "--slurp"]));
+    return Array.isArray(events) ? events.flat().length : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function readOwnCloseEventId(gh: (args: string[]) => Promise<string>, repo: string, n: string, closedSinceMs: number, preCloseCount?: number): Promise<number | undefined> {
+  try {
+    const viewer = await readViewerLogin(gh);
+    const events: unknown = JSON.parse(await gh(["api", `repos/${repo}/issues/${n}/events?per_page=100`, "--paginate", "--slurp"]));
+    return findOwnCloseEventId(events, viewer, closedSinceMs, preCloseCount);
+  } catch {
+    return undefined;
+  }
 }
 
 /** Deadline for every `gh` write in {@link ensureFreshHeadRun} (PR #1480 review): the poll loop awaits
@@ -3796,7 +3929,7 @@ export async function ensureFreshHeadRun(
   verifyConverted?: () => Promise<boolean | null>,
   onClosing?: () => Promise<void>,
   reopenOpts?: ReopenRetryOpts,
-  onClosed?: () => Promise<void>,
+  onClosed?: (closedSinceMs: number, closedEventId?: number) => Promise<void>,
 ): Promise<FreshHeadRunResult> {
   return await withPrWrite(repo, number, () => ensureFreshHeadRunUnfenced(repo, number, action, onConverted, verifyConverted, onClosing, reopenOpts, onClosed));
 }
@@ -3816,7 +3949,7 @@ async function ensureFreshHeadRunUnfenced(
   reopenOpts?: ReopenRetryOpts,
   // Reopen only: records that the close LANDED (vs. intent only), so an OPEN PR carrying the intent
   // marker is re-nudged rather than treated as a completed close+reopen.
-  onClosed?: () => Promise<void>,
+  onClosed?: (closedSinceMs: number, closedEventId?: number) => Promise<void>,
 ): Promise<FreshHeadRunResult> {
   if (!(await useGh())) return false;
   const n = String(number);
@@ -3889,11 +4022,14 @@ async function ensureFreshHeadRunUnfenced(
       // Issue #1257: once the close landed the PR MUST come back open — a swallowed reopen failure
       // silently abandoned finished work. Retry with backoff; if it still fails report "closed" so
       // the caller keeps its reopen-pending marker and the merge path reopens or escalates.
-      if (onClosing) await onClosing();
       // PR #1673 review: only a close THIS call performed may authorize recovery. `gh pr close` exits 0
       // on an already-closed PR (a person closed it after the caller's OPEN snapshot) with an
       // `is already closed` diagnostic, and a definite refusal (non-timeout failure) closed nothing —
       // neither is ours, so neither records the confirmed-close marker or reopens.
+      const preCloseCount = await readEventCount(gh, repo, n);
+      // PR #1780 review: the ownership/liveness guard runs AFTER the awaited event read, immediately
+      // before the destructive close, so a cancel/replace during the read vetoes the write.
+      if (onClosing) await onClosing();
       const closeStarted = Date.now();
       const close = await runGhIncluding(["pr", "close", n, "--repo", repo], { site: "github.ensure-fresh-head-run", timeoutMs: FRESH_HEAD_RUN_TIMEOUT_MS });
       if (close.ok && isAlreadyClosedNoop(close.stderr, close.stdout)) return false;
@@ -3905,11 +4041,17 @@ async function ensureFreshHeadRunUnfenced(
         // "unconfirmed" (not disproven): the caller keeps its intent marker for escalation.
         if (!isAmbiguousCloseFailure(close.stderr, close.timedOut)) return false;
         const landed = await closedSince(n, repo, closeStarted - CLOSE_EVIDENCE_SKEW_MS);
-        if (landed === null) return "unconfirmed";
-        if (!landed) return false;
+        if (landed === false) return false;
+        // PR #1780 review: a recent CLOSED state (or a same-account close event) cannot prove the close
+        // was nwf's — a person on the same account may have closed it while the write was in flight. An
+        // ambiguous write never authorizes a reopen: report "unconfirmed" so the caller escalates.
+        return "unconfirmed";
       }
-      if (onClosed) await onClosed().catch(() => undefined);
-      return (await reopenPullRequestWithRetryUnfenced(repo, n, reopenOpts ?? { gh })) ? true : "closed";
+      const closedSinceMs = closeStarted - CLOSE_EVIDENCE_SKEW_MS;
+      // PR #1780 review: pin the exact close event nwf just made, so recovery is bound to it (not a window).
+      const closedEventId = await readOwnCloseEventId(gh, repo, n, closedSinceMs, preCloseCount);
+      if (onClosed) await onClosed(closedSinceMs, closedEventId).catch(() => undefined);
+      return (await reopenPullRequestWithRetryUnfenced(repo, n, { gh, ...reopenOpts, closedSinceMs, ...(closedEventId !== undefined ? { closedEventId } : {}) })) ? true : "closed";
     }
     return true;
   } catch {

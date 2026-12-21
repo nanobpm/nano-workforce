@@ -600,7 +600,7 @@ const nwfClosedRow = (marker: string | null, derived = "waiting_merge") => ({
 test("advanceIfTerminalOutOfBand: a stale scan marker released since the scan never reopens the PR", async () => {
   const { engine } = recordingEngine();
   let reopened = 0;
-  const scan = nwfClosedRow(reopenClosedMarker("h1"));
+  const scan = nwfClosedRow(reopenClosedMarker("h1", 1000));
   await advanceIfTerminalOutOfBand(trackedData(nwfClosedRow(null)), engine, scan, "t", { merged: false, state: "closed" } as any, async () => {
     reopened++;
     return true;
@@ -622,17 +622,30 @@ test("advanceIfTerminalOutOfBand: an intent-only marker never reopens a closed P
 test("advanceIfTerminalOutOfBand: a fresh live marker reopens the PR", async () => {
   const { engine } = recordingEngine();
   let reopened = 0;
-  const row = nwfClosedRow(reopenClosedMarker("h1"));
-  const advanced = await advanceIfTerminalOutOfBand(trackedData(row), engine, row, "t", { merged: false, state: "closed" } as any, async () => {
+  const row = nwfClosedRow(reopenClosedMarker("h1", 1000));
+  const seen: number[] = [];
+  const advanced = await advanceIfTerminalOutOfBand(trackedData(row), engine, row, "t", { merged: false, state: "closed" } as any, async (_r, _n, since) => {
     reopened++;
+    seen.push(since);
     return true;
   });
-  assertEquals([advanced, reopened], [true, 1]);
+  assertEquals([advanced, reopened, seen], [true, 1, [1000]]);
+});
+
+test("advanceIfTerminalOutOfBand (PR #1780 review): an evidence-less confirmed marker never reopens", async () => {
+  const { engine } = recordingEngine();
+  let reopened = 0;
+  const row = nwfClosedRow(reopenClosedMarker("h1"));
+  await advanceIfTerminalOutOfBand(trackedData(row), engine, row, "t", { merged: false, state: "closed" } as any, async () => {
+    reopened++;
+    return true;
+  }).catch(() => {});
+  assertEquals(reopened, 0);
 });
 
 test("classifyWaveTarget: a closed PR whose live owner holds a reopen marker stays pending", async () => {
   const state = await withGithub(new Map([[7, "closed"]]), () =>
-    classifyWaveTarget(trackedData(nwfClosedRow(reopenClosedMarker("h1"))), "o/r#7", "t"),
+    classifyWaveTarget(trackedData(nwfClosedRow(reopenClosedMarker("h1", 1000))), "o/r#7", "t"),
   );
   assertEquals(state, "pending");
 });
@@ -640,7 +653,7 @@ test("classifyWaveTarget: a closed PR whose live owner holds a reopen marker sta
 test("classifyWaveTarget: a closed PR with no marker (or a terminal owner) is closed", async () => {
   const plain = await withGithub(new Map([[7, "closed"]]), () => classifyWaveTarget(trackedData(nwfClosedRow(null)), "o/r#7", "t"));
   const terminal = await withGithub(new Map([[7, "closed"]]), () =>
-    classifyWaveTarget(trackedData(nwfClosedRow(reopenClosedMarker("h1"), "converged")), "o/r#7", "t"),
+    classifyWaveTarget(trackedData(nwfClosedRow(reopenClosedMarker("h1", 1000), "converged")), "o/r#7", "t"),
   );
   assert(plain === "closed" && terminal === "closed");
 });
