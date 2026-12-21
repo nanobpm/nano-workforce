@@ -4014,12 +4014,14 @@ async function ensureFreshHeadRunUnfenced(
       // Issue #1257: once the close landed the PR MUST come back open — a swallowed reopen failure
       // silently abandoned finished work. Retry with backoff; if it still fails report "closed" so
       // the caller keeps its reopen-pending marker and the merge path reopens or escalates.
-      if (onClosing) await onClosing();
       // PR #1673 review: only a close THIS call performed may authorize recovery. `gh pr close` exits 0
       // on an already-closed PR (a person closed it after the caller's OPEN snapshot) with an
       // `is already closed` diagnostic, and a definite refusal (non-timeout failure) closed nothing —
       // neither is ours, so neither records the confirmed-close marker or reopens.
       const preCloseCount = await readEventCount(gh, repo, n);
+      // PR #1780 review: the ownership/liveness guard runs AFTER the awaited event read, immediately
+      // before the destructive close, so a cancel/replace during the read vetoes the write.
+      if (onClosing) await onClosing();
       const closeStarted = Date.now();
       const close = await runGhIncluding(["pr", "close", n, "--repo", repo], { site: "github.ensure-fresh-head-run", timeoutMs: FRESH_HEAD_RUN_TIMEOUT_MS });
       if (close.ok && isAlreadyClosedNoop(close.stderr, close.stdout)) return false;

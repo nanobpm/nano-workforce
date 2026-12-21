@@ -288,3 +288,16 @@ test("ensureFreshHeadRun reopen: an ambiguous close failure followed by a CLOSED
     },
   );
 });
+
+test("ensureFreshHeadRun reopen: the ownership guard runs after the awaited pre-close event read, so a cancel during it vetoes the close (PR #1780 review)", async () => {
+  await withFakeGh(false, async (log) => {
+    let callsBeforeGuard = -1;
+    const res = await ensureFreshHeadRun("acme/widgets", 7, "reopen", undefined, undefined, async () => {
+      callsBeforeGuard = log().length;
+      throw new Error("run cancelled");
+    });
+    assertEquals(res, false);
+    assertEquals(callsBeforeGuard > 0, true);
+    assertEquals(log().filter((l) => l.startsWith("pr close") || l.startsWith("pr reopen")), []);
+  });
+});
