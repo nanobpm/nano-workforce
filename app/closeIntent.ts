@@ -317,8 +317,10 @@ export async function closedPrIsGone(data: Pick<DataLayer, "table">, prKey: stri
   const epoch = closeIntentEpoch;
   if ((await readCloseIntent(data, prKey)) !== null) return false;
   if (!(await reconfirmClosed())) return false;
-  if (closeIntentEpoch !== epoch) return false;
-  return (await readCloseIntent(data, prKey)) === null;
+  // Await the final read FIRST, then check the epoch with no await after it (PR #1791 review): a close
+  // starting while that read's continuation is queued has already bumped the epoch, so it still fences.
+  const finalIntent = await readCloseIntent(data, prKey);
+  return finalIntent === null && closeIntentEpoch === epoch;
 }
 
 /** The ONE liveness rule for close-intent writes and recovery reopens: the PR's tracked run is not terminal. */

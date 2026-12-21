@@ -334,6 +334,32 @@ test("closedPrIsGone: a full close/reopen/settle cycle during the re-read is not
   assertEquals(await closedPrIsGone(data, KEY, async () => true), true, "the next quiet pass decides on settled state");
 });
 
+// PR #1791 review: a close starting after the FINAL intent read sampled empty (but before that read's
+// continuation runs) must still fence the decision — the epoch is checked after the last await.
+test("closedPrIsGone: a close starting after the final intent read samples empty is not gone", async () => {
+  const { data } = closeIntentDb([{ pr_key: KEY }]);
+  let reads = 0;
+  let racing: Promise<boolean> | undefined;
+  const racy = {
+    ...data,
+    table: <T extends Record<string, unknown>>(name: string, pk: string) => {
+      const t = data.table<T>(name, pk);
+      return {
+        ...t,
+        get: async (k: string) => {
+          const r = await t.get(k);
+          reads += 1;
+          if (reads === 2) racing = requestClose(data, KEY, "h1");
+          return r;
+        },
+      };
+    },
+  };
+  // biome-ignore lint/plugin: racy table double
+  assertEquals(await closedPrIsGone(racy as unknown as typeof data, KEY, async () => true), false);
+  assertEquals(await racing, true);
+});
+
 async function assertRejects(fn: () => Promise<unknown>): Promise<void> {
   let threw = false;
   await fn().catch(() => {
