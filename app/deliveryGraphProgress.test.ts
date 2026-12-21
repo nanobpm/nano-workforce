@@ -968,3 +968,32 @@ test("a history-heavy wait reads only the newest wait-probe child", async () => 
   assert.deepEqual([...childCalls], [NEW]);
   assert.equal(read.truncated, false);
 });
+
+// PR #1839 review: the wait-probe child discovery starts before the parent reads finish. If it rejects
+// while those reads are still pending, the rejection must never surface as an UNHANDLED rejection (which
+// can terminate the Node host) — the caller sees it only through the awaited readEngineFacts promise.
+test("a wait-probe discovery that rejects during slow parent reads is never an unhandled rejection", async () => {
+  const parent: ElementInstanceFact[] = [{ elementId: "n2", elementInstanceKey: "4", state: "ACTIVE" }];
+  const base = pagedEngine({ elements: parent, variables: [] });
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    const engine = {
+      ...base,
+      searchProcessInstances: async (f: { parentProcessInstanceKey?: string; processDefinitionId?: string } = {}) => {
+        if (f.processDefinitionId === "wait-probe") throw new Error("discovery boom");
+        return f.parentProcessInstanceKey === PIK ? [] : [{ state: "ACTIVE" }];
+      },
+      searchElementInstances: async (f: { processInstanceKey?: string; elementId?: string; state?: string } = {}) => {
+        await new Promise((r) => setTimeout(r, 50));
+        return base.searchElementInstances(f);
+      },
+    };
+    await readEngineFacts(engine, PIK, NODES).catch(() => undefined);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(unhandled, []);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+});

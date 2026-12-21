@@ -696,6 +696,10 @@ export async function readEngineFacts(
     }
     return byNode;
   })();
+  // PR #1839 review: discovery is awaited only after later parent reads, so mark it handled NOW — a
+  // rejection meanwhile would otherwise be an unhandled rejection that can terminate the host. The
+  // original promise still rejects for its awaiter, so the error still reaches the caller.
+  waitProbeChildren.catch(() => undefined);
   const readWaitProbeChildren = async (el: string) => {
     const ck = (await waitProbeChildren).get(el);
     if (ck !== undefined) {
