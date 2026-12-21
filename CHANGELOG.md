@@ -1,3 +1,10 @@
+## [0.321.2](https://github.com/nanobpm/nano-workforce/compare/v0.321.1...v0.321.2) (2026-12-21)
+
+### Bug Fixes
+
+* **ownership:** settle split parents after a partial merge ([#1768](https://github.com/nanobpm/nano-workforce/issues/1768)) ([d00b403](https://github.com/nanobpm/nano-workforce/commit/d00b4037ffe891a7c386c9b281a3e7c2df2a9cad)), closes [#1765](https://github.com/nanobpm/nano-workforce/issues/1765)
+* **scope:** route agent closing-scope questions through the canonical operator ruling gate ([#1779](https://github.com/nanobpm/nano-workforce/issues/1779)) ([9457010](https://github.com/nanobpm/nano-workforce/commit/9457010aff5cea0256ac779a22e416be028efd1b)), closes [#1704](https://github.com/nanobpm/nano-workforce/issues/1704)
+
 ## [0.321.1](https://github.com/nanobpm/nano-workforce/compare/v0.321.0...v0.321.1) (2026-12-21)
 
 ### Bug Fixes
