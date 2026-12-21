@@ -331,10 +331,10 @@ export interface BucketRow {
 }
 
 /** Aggregate a host's samples in [fromIso, toIso) into `bucketMs` buckets inside SQLite. */
-function bucketRows(db: SqliteDb, host: string, fromIso: string, toIso: string, bucketMs: number): BucketRow[] {
+export function bucketRows(db: SqliteDb, host: string, fromIso: string, toIso: string, bucketMs: number): BucketRow[] {
   const rankCase = `CASE pressure ${PRESSURE_LEVELS.map((l, i) => `WHEN '${l}' THEN ${i}`).join(" ")} ELSE NULL END`;
   return db.all<BucketRow>(
-    `SELECT (CAST(ROUND((julianday(sampled_at) - 2440587.5) * 86400000) AS INTEGER) / ?) * ? AS bucket_ms,
+    `SELECT (CAST(ROUND((julianday(sampled_at) - 2440587.5) * 86400000) AS INTEGER) / CAST(? AS INTEGER)) * CAST(? AS INTEGER) AS bucket_ms,
             COUNT(*) AS n, MAX(worker_tree_rss_bytes) AS rss_max, MIN(available_bytes) AS avail_min, MAX(total_bytes) AS total_max,
             MAX(swap_used_bytes) AS swap_max, MAX(swap_in_bytes_per_sec) AS swap_in_max, MAX(swap_out_bytes_per_sec) AS swap_out_max,
             MAX(${rankCase}) AS pressure_rank,
@@ -394,7 +394,8 @@ export function hostMemorySummary(db: SqliteDb, opts: { since: HostMemoryRange; 
   const rangeMs = HOST_MEMORY_RANGES[opts.since];
   const bucketMs = BUCKET_MS[opts.since];
   const fromMs = opts.nowMs - rangeMs;
-  const fromIso = new Date(Math.floor(fromMs / bucketMs) * bucketMs).toISOString();
+  // Filter on the exact cutoff; bucket alignment is only for chart labels (bucketHostMemory).
+  const fromIso = new Date(fromMs).toISOString();
   const nowIso = new Date(opts.nowMs).toISOString();
   const allHosts = db.all<{ host: string }>("SELECT DISTINCT host FROM host_memory_samples ORDER BY host").map((r) => r.host);
   const hosts = opts.host ? allHosts.filter((h) => h === opts.host) : allHosts;

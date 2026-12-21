@@ -6,6 +6,7 @@ import { assert, assertEquals } from "#test-assert";
 import { hostMemoryDb } from "../test/hostMemoryDb.ts";
 import {
   bucketHostMemory,
+  bucketRows,
   HOST_MEMORY_RETENTION_MS,
   hostFreshness,
   hostMemorySummary,
@@ -210,4 +211,24 @@ test("the producer fixture conforms to the contract", () => {
   const r = ingestHostMemorySamples(db, fixture.samples, Date.parse("2026-12-21T07:02:00.000Z"));
   assertEquals(r.rejected, []);
   assertEquals(r.accepted, fixture.samples.length);
+});
+
+test("SQLite combines samples into buckets (integer division), one row per bucket", () => {
+  const db = hostMemoryDb(["worker-1"]);
+  // 24h range, 5-minute buckets: 08:00 NOW, 07:50–07:54 → one bucket.
+  ingestHostMemorySamples(db, [sample({ sampledAt: at(10) }), sample({ sampledAt: at(9) }), sample({ sampledAt: at(8) })], NOW);
+  const rows = bucketRows(db, "worker-1", at(60), new Date(NOW).toISOString(), 5 * 60_000);
+  assertEquals(rows.length, 1);
+  assertEquals(rows[0]?.n, 3);
+});
+
+test("history and peak use the exact range cutoff, not the bucket-aligned one", () => {
+  const db = hostMemoryDb(["worker-1"]);
+  const now = NOW + 29 * 60_000; // 08:29; 7d buckets are 30 min, so the aligned cutoff would be 08:00
+  const old = new Date(now - 7 * 86_400_000 - 10 * 60_000).toISOString(); // 08:19 seven days ago: out of range
+  ingestHostMemorySamples(db, [sample({ sampledAt: at(1), workerTreeRssBytes: 1_000 })], NOW);
+  db.run("INSERT INTO host_memory_samples (host, sampled_at, received_at, version, source, worker_tree_rss_bytes) VALUES ('worker-1', ?, ?, 1, 't', 99000)", [old, old]);
+  const h = hostMemorySummary(db, { since: "7d", nowMs: now }).hosts[0];
+  assertEquals(h?.peakWorkerTreeRssBytes, 1_000);
+  assertEquals(h?.series.reduce((n, p) => n + p.samples, 0), 1);
 });

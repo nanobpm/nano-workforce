@@ -138,3 +138,34 @@ test("re-rendering restores focus to the selector that had it", async () => {
   assertEquals(focused, 'select[data-filter="range"]');
   stop();
 });
+
+test("the pressure history can wrap inside a narrow panel", () => {
+  const html = renderHostMemory(summary());
+  assert(/<p class="muted host-memory-pressure" style="overflow-wrap:anywhere;word-break:break-all">/.test(html));
+});
+
+test("re-rendering keeps opened data tables open and focus on their summary", async () => {
+  let n = 0;
+  const base = summary();
+  const opened: string[] = [];
+  let focused: string | null = null;
+  const summaryEl = { tagName: "SUMMARY", parentElement: { dataset: { chart: "worker-1:1" } } };
+  const host = {
+    innerHTML: "",
+    clientWidth: 600,
+    ownerDocument: { activeElement: summaryEl },
+    contains: (el: unknown) => el === summaryEl,
+    querySelectorAll: (q: string) => (q === "details[data-chart]" ? [{ open: true, dataset: { chart: "worker-1:1" } }] : []),
+    querySelector: (q: string) => {
+      const m = /^details\[data-chart="(.+)"\]$/.exec(q);
+      if (m) return { set open(v: boolean) { if (v) opened.push(m[1] ?? ""); }, querySelector: () => ({ focus: () => (focused = m[1] ?? null) }) };
+      return null;
+    },
+  };
+  const stop = mountHostMemory(host, { dataUrl: "http://localhost/x", pollMs: 1_000_000, fetch: async () => ({ ok: true, json: async () => ({ ...base, n: ++n }) }) });
+  await new Promise((r) => setTimeout(r, 10));
+  assert(host.innerHTML.includes('data-chart="worker-1:1"'));
+  assertEquals(opened, ["worker-1:1"]);
+  assertEquals(focused, "worker-1:1");
+  stop();
+});

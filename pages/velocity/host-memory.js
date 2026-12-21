@@ -90,15 +90,18 @@ export function renderHostCard(h, since, width) {
       { name: "swap out (max)", values: h.series.map((p) => mibps(p.swapOutBytesPerSecMax)), cls: "alt", title: (i, v) => `${at(i)}: ${v} MiB/s out` },
     ]],
   ]
-    .map(([title, lines]) => `<section class="capacity-chart"><h4>${esc(title)}</h4>${renderLineChartSvg(times, lines, { label: `${h.host}: ${title}`, width, height: 180, points: times.length <= 60 })}<details class="capacity-table"><summary>Data table</summary>${renderChartTable(`${h.host}: ${title}`, h.series.map((p) => p.t), lines, "Interval start (UTC)")}</details></section>`)
+    .map(([title, lines], i) => `<section class="capacity-chart"><h4>${esc(title)}</h4>${renderLineChartSvg(times, lines, { label: `${h.host}: ${title}`, width, height: 180, points: times.length <= 60 })}<details class="capacity-table" data-chart="${esc(`${h.host}:${i}`)}"><summary>Data table</summary>${renderChartTable(`${h.host}: ${title}`, h.series.map((p) => p.t), lines, "Interval start (UTC)")}</details></section>`)
     .join("");
   const pressureRow = h.series.some((p) => p.pressure)
-    ? `<p class="muted">Worst pressure per interval: ${h.series
+    ? `<p class="muted host-memory-pressure" style="overflow-wrap:anywhere;word-break:break-all">Worst pressure per interval: ${h.series
         .map((p) => (p.samples === 0 ? "·" : p.pressure === "critical" ? "C" : p.pressure === "warning" ? "W" : p.pressure === "normal" ? "n" : "?"))
         .join("")} <span>(n normal, W warning, C critical, ? unknown, · no samples)</span></p>`
     : "";
   return `<article class="host-memory-host" data-host="${esc(h.host)}"><h3>${esc(h.host)} ${status}</h3>${tiles}<p class="muted">${notes}</p>${pressureRow}${charts}</article>`;
 }
+
+/** Escape a value for a double-quoted CSS attribute selector. */
+const CSS_ESCAPE = (v) => String(v).replace(/["\\]/g, "\\$&");
 
 /** The summary → the section HTML. Pure. */
 export function renderHostMemory(s, opts = {}) {
@@ -130,12 +133,23 @@ export function mountHostMemory(host, opts = {}) {
   let seq = 0;
   let hostNames = [];
   let width = chartWidthFor(host);
-  // Replacing the markup must not drop keyboard focus off a selector (PR #1827 review): restore it.
+  // Replacing the markup must not drop keyboard focus off a selector or a data-table summary, nor
+  // collapse an opened data table (PR #1827 review): capture both, then restore them by chart id.
   function replace(html) {
     const active = host.ownerDocument?.activeElement;
-    const key = active && host.contains?.(active) ? active.dataset?.filter : undefined;
+    const inside = active && host.contains?.(active);
+    const key = inside ? active.dataset?.filter : undefined;
+    const focusChart = inside && active.tagName === "SUMMARY" ? active.parentElement?.dataset?.chart : undefined;
+    const open = [];
+    for (const d of host.querySelectorAll?.("details[data-chart]") ?? []) if (d.open && d.dataset?.chart) open.push(d.dataset.chart);
     host.innerHTML = html;
+    const details = (id) => host.querySelector?.(`details[data-chart="${CSS_ESCAPE(id)}"]`);
+    for (const id of open) {
+      const d = details(id);
+      if (d) d.open = true;
+    }
     if (key) host.querySelector?.(`select[data-filter="${key}"]`)?.focus?.();
+    if (focusChart) details(focusChart)?.querySelector?.("summary")?.focus?.();
   }
   function draw() {
     if (disposed || !body) return;
