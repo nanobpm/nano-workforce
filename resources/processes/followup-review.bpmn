@@ -6,6 +6,7 @@
         <nano:shape id="FollowUpReviewStartIn" name="Follow-up review — start (seeded by the pollFollowUps pass)">
           <nano:extend name="followupPrKey" type="string" />
           <nano:extend name="followupPrUrl" type="string" />
+          <nano:extend name="followupReviewClaim" type="string" />
           <nano:extend name="question" type="string" />
           <nano:extend name="dispatch" type="string" />
           <nano:extend name="hold" type="string" />

@@ -21,6 +21,8 @@ import {
   type FollowUpPassDeps,
   followUpParent,
   followUpProvenanceMarker,
+  FOLLOWUP_REVIEW_RECONCILE_GRACE_MS,
+  followUpReviewClaimToken,
   followUpReviewSubjects,
   followUpsForPr,
   normalizeFollowUpReviewCompletion,
@@ -153,6 +155,13 @@ function deps(fake: Fake, over: Partial<FollowUpPassDeps> = {}): { deps: FollowU
         async createInstance(req: { processDefinitionId?: string; variables?: Record<string, unknown> }) {
           instances.push({ processDefinitionId: req.processDefinitionId, ...req.variables });
           return { processInstanceKey: String(k++) };
+        },
+        async searchVariables(f: { name?: string; value?: string }) {
+          return instances.flatMap((v, i) =>
+            f.name && f.name in v && JSON.stringify(v[f.name]) === f.value
+              ? [{ name: f.name, value: JSON.stringify(v[f.name]), processInstanceKey: String(100 + i), scopeKey: String(100 + i), variableKey: "v", isTruncated: false }]
+              : [],
+          );
         },
       } as unknown as FollowUpPassDeps["engine"],
       repoPolicy: async () => null,
@@ -1549,5 +1558,86 @@ test("#1409 review: the epic member grid reports an operator-cancelled follow-up
     db.run("INSERT INTO run_cancellations (process_key, run_table, cancelled_by, cancel_reason, cancelled_at, committed) VALUES ('pk-1','feature_runs','op','r','t',1)");
     db.run("INSERT INTO epic_member_runs (feature_key, epic_key, joined_at) VALUES ('o/r#12','o/r#50','t')");
     assertEquals(db.all<{ status: string }>("SELECT status FROM epic_member_run_read_model")[0]?.status, "cancelled");
+  });
+});
+
+// ── Issue #1299: reconcile unfinished review-task claims after a crash / lost start response ─────────
+
+function harvestRow(data: DataLayer): { review_claimed_at: string | null; review_process_key: string | null } | undefined {
+  return data.source().db.all<{ review_claimed_at: string | null; review_process_key: string | null }>(
+    "SELECT review_claimed_at, review_process_key FROM followup_harvests WHERE pr_key = 'o/r#7'",
+  )[0];
+}
+
+test("#1299 a restart between the review claim and the key write ADOPTS the existing instance (no duplicate)", async () => {
+  await withData(async (data) => {
+    await seedMergedPr(data, 7);
+    const fake = fakeGithub({ body: "Follow-up: #12" });
+    const { deps: d, instances } = deps(fake, { repoPolicy: async () => "task" });
+    await pollFollowUps(data, d);
+    assertEquals(instances.length, 1);
+    const key = harvestRow(data)?.review_process_key;
+    // Simulate the crash: the instance exists, the key was never recorded.
+    data.source().db.run("UPDATE followup_harvests SET review_process_key = NULL WHERE pr_key = 'o/r#7'");
+    await pollFollowUps(data, { ...d, now: new Date(NOW.getTime() + 60 * 60_000) });
+    assertEquals(instances.length, 1);
+    assertEquals(harvestRow(data)?.review_process_key, key);
+  });
+});
+
+test("#1299 a lost start response keeps the claim and adopts the instance instead of starting a second", async () => {
+  await withData(async (data) => {
+    await seedMergedPr(data, 7);
+    const fake = fakeGithub({ body: "Follow-up: #12" });
+    const base = deps(fake, { repoPolicy: async () => "task" });
+    const engine = base.deps.engine;
+    const lossy = {
+      ...engine,
+      async createInstance(req: Parameters<typeof engine.createInstance>[0]) {
+        await engine.createInstance(req);
+        throw new Error("socket hang up");
+      },
+    } as unknown as FollowUpPassDeps["engine"];
+    await pollFollowUps(data, { ...base.deps, engine: lossy });
+    assertEquals(base.instances.length, 1);
+    assertEquals(harvestRow(data)?.review_process_key, null);
+    assert(harvestRow(data)?.review_claimed_at !== null);
+    await pollFollowUps(data, base.deps);
+    assertEquals(base.instances.length, 1);
+    assertEquals(harvestRow(data)?.review_process_key, "100");
+  });
+});
+
+test("#1299 a failed start with NO instance is retried only after the grace confirms none exists", async () => {
+  await withData(async (data) => {
+    await seedMergedPr(data, 7);
+    const fake = fakeGithub({ body: "Follow-up: #12" });
+    const base = deps(fake, { repoPolicy: async () => "task" });
+    const failing = {
+      ...base.deps.engine,
+      async createInstance() {
+        throw new Error("engine down");
+      },
+    } as unknown as FollowUpPassDeps["engine"];
+    await pollFollowUps(data, { ...base.deps, engine: failing });
+    // Within the grace the read model may lag a created instance: hold the claim, start nothing.
+    await pollFollowUps(data, { ...base.deps, now: new Date(NOW.getTime() + 60_000) });
+    assertEquals(base.instances.length, 0);
+    // An unreadable engine never releases the claim.
+    const blind = {
+      ...base.deps.engine,
+      async searchVariables() {
+        throw new Error("read model down");
+      },
+    } as unknown as FollowUpPassDeps["engine"];
+    await pollFollowUps(data, { ...base.deps, engine: blind, now: new Date(NOW.getTime() + FOLLOWUP_REVIEW_RECONCILE_GRACE_MS + 60_000) });
+    assertEquals(base.instances.length, 0);
+    assertEquals(harvestRow(data)?.review_process_key, null);
+    // Past the grace with a confirmed-empty search: released and started exactly once, carrying its token.
+    const later = new Date(NOW.getTime() + FOLLOWUP_REVIEW_RECONCILE_GRACE_MS + 60_000);
+    await pollFollowUps(data, { ...base.deps, now: later });
+    assertEquals(base.instances.length, 1);
+    assertEquals(base.instances[0]?.followupReviewClaim, followUpReviewClaimToken("o/r#7", later.toISOString()));
+    assertEquals(harvestRow(data)?.review_process_key, "100");
   });
 });
