@@ -2746,8 +2746,12 @@ function deadEndHandler(
 const DEAD_END_JOB = { variables: { prKey: "acme/widgets#7", repo: "acme/widgets", prNumber: 7 } } as any;
 // The operator's verified reply to a dead-end escalation: the exact `wait-merge-answer` completion rides
 // the resumed token (review r4998027594) — a new job key alone is never an answer.
-const deadEndReply = (jobKey: string, completedCompletionId: number) =>
-  ({ ...DEAD_END_JOB, jobKey, processInstanceKey: PIK, variables: { ...DEAD_END_JOB.variables, completedCompletionId } }) as any;
+// The parked task's question rides the token too: the reply must answer THIS recovery's escalation.
+const UNBOUND_QUESTION =
+  "Dead-end base: a recovery for this PR from 'feat/x' was recorded by an older merge loop without proof of its replay boundary, " +
+  "so it will not be resumed automatically. Make sure PR #7 contains only its own commits on top of its current base, then reply to retry.";
+const deadEndReply = (jobKey: string, completedCompletionId: number, question: string = UNBOUND_QUESTION) =>
+  ({ ...DEAD_END_JOB, jobKey, processInstanceKey: PIK, variables: { ...DEAD_END_JOB.variables, completedCompletionId, question } }) as any;
 
 test("pr.merge #899: a base landed via merge commit is retargeted and re-armed without a replay", async () => {
   await withGithub(mergifyRoutes, async () => {
@@ -3022,7 +3026,7 @@ test("pr.merge #1777: a base whose landed revisions do not contain the fork poin
     } as any);
     const out = (await h(DEAD_END_JOB, app)) as Record<string, unknown>;
     assertEquals(out.mergeStatus, "blocked");
-    assertEquals(String(out.question).includes("force-pushed/rebased"), true);
+    assertEquals(String(out.question).includes("force-pushed or rebased"), true);
     assertEquals(retargets, []);
     assertEquals(stores.merges.some((r) => r.outcome === "dead-end-intent"), false);
   });
@@ -3120,6 +3124,13 @@ test("pr.merge #1777: a redelivery of the job that escalated a legacy intent (co
     const auto = await answered(app, "checked", { autoApplied: 1 });
     const autoReply = (await handler(deadEndReply("43", auto), app)) as Record<string, unknown>;
     assertEquals(String(autoReply.question).includes("older merge loop"), true);
+    // A verified reply to a DIFFERENT escalation (e.g. a closer-look question a redelivery raised after the
+    // failed completion) does not release the recovery hold (review r4998222397).
+    const other = await answered(app, "accept");
+    const otherReply = (await handler(deadEndReply("43", other, "Needs a closer look: accept head?"), app)) as Record<string, unknown>;
+    assertEquals(String(otherReply.question).includes("older merge loop"), true);
+    const noQuestion = (await handler(deadEndReply("43", other, ""), app)) as Record<string, unknown>;
+    assertEquals(String(noQuestion.question).includes("older merge loop"), true);
     // The operator's verified reply releases it.
     const reply = (await handler(deadEndReply("43", await answered(app, "checked")), app)) as Record<string, unknown>;
     assertEquals(String(reply.question ?? "").includes("older merge loop"), false);

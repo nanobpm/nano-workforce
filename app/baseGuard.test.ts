@@ -330,8 +330,12 @@ test("escalatedHoldForJob #1777: the same job's escalated hold survives a head c
   // Only a VERIFIED answer to the escalation releases it — a new job key alone does not (review r4998027594).
   assertEquals(escalatedHoldForJob(stamped, yes), null);
   let seen = "";
-  escalatedHoldForJob(stamped, (at) => ((seen = at), false));
+  let seenBase = "";
+  escalatedHoldForJob(stamped, (at, base) => ((seen = at), (seenBase = base), false));
   assertEquals(seen, "2026-01-01T00:00:00.000Z");
+  // The answer is bound to THIS recovery's escalation (its old base), not any later completion (review r4998222397).
+  assertEquals(seenBase, "feat/x");
+  assertEquals(escalatedHoldForJob(stamped, (_at, base) => base === "feat/other"), "feat/x");
 });
 
 test("#1777: a parent rewritten BEFORE its PR opened (M-A-B -> M-A, child PR open on M-A-B-C) is unproven via the child's base_ref_force_pushed", async () => {

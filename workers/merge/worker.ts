@@ -842,7 +842,12 @@ export function makeHandler(deps: {
     Number.isInteger(answerCompletionId) && answerCompletionId > 0
       ? await taskCompletions(app.data).get(answerCompletionId).catch(() => null)
       : null;
-  const answeredSince = (escalatedAt: string): boolean =>
+  // The answered user task must be THIS recovery's escalation (review r4998222397): the merge loop parks
+  // `wait-merge-answer` on the token's `question`, so a reply to a different escalation raised in between
+  // (e.g. a closer-look question from a redelivery after a failed completion) never releases the hold.
+  const answeredQuestion = typeof job.variables.question === "string" ? job.variables.question : "";
+  const answeredSince = (escalatedAt: string, oldBase: string): boolean =>
+    answeredQuestion === unboundIntentQuestion(oldBase, prNumber) &&
     verifiedAssessmentAnswer(answerRow, {
       elementId: PR_WAIT_MERGE_ANSWER_ELEMENT,
       processInstanceKey: job.processInstanceKey != null ? String(job.processInstanceKey) : "",

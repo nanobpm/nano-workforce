@@ -119,7 +119,7 @@ export async function bindLandingEvidence(
 /** The escalation question when the landing evidence cannot be tied to the child's base revision. */
 export function unprovenLandingQuestion(repo: string, prNumber: number, oldBase: string, defaultBranch: string, cutoff: string): string {
   return (
-    `Dead-end base: this PR targets '${oldBase}', which has a merged PR, but no merged PR from '${oldBase}' contains this PR's ` +
+    `Dead-end base: this PR targets '${oldBase}', which has a merged PR, but no merged PR from '${oldBase}' could be verified to contain this PR's ` +
     `fork point ${cutoff}, so its landing could not be proven. Possible causes: the branch name may have been reused, '${oldBase}' may ` +
     `have been force-pushed or rebased before it landed, the PR commit history may be unreadable or truncated, or '${oldBase}' ` +
     `may have had no commits of its own. ` +
@@ -311,7 +311,7 @@ export function resolvedRearmForJob(
  * moved between the escalation and the redelivery must not release a job still awaiting the reply. */
 export function escalatedHoldForJob(
   rows: readonly { id?: unknown; method?: unknown; outcome?: unknown; detail?: unknown; at?: unknown }[],
-  answeredSince: (escalatedAt: string) => boolean,
+  answeredSince: (escalatedAt: string, oldBase: string) => boolean,
 ): string | null {
   const last = rows
     .map((r, idx) => ({ r, ord: typeof r.id === "number" ? r.id : idx }))
@@ -324,7 +324,7 @@ export function escalatedHoldForJob(
   if (typeof j.oldBase !== "string" || !j.oldBase) return null;
   // Only a VERIFIED operator answer to this escalation releases the hold — never a mere new job key: a
   // redelivery after a moved head, or an unattended adoption, also arrives as a new job (review r4998027594).
-  if (typeof last.at === "string" && last.at !== "" && answeredSince(last.at)) return null;
+  if (typeof last.at === "string" && last.at !== "" && answeredSince(last.at, j.oldBase)) return null;
   return j.oldBase;
 }
 
@@ -339,7 +339,7 @@ export function escalationAckForJob(
   rows: readonly { id?: unknown; method?: unknown; outcome?: unknown; detail?: unknown; at?: unknown }[],
   currentJobKey: string,
   currentHead: string | null,
-  answeredSince: (escalatedAt: string) => boolean,
+  answeredSince: (escalatedAt: string, oldBase: string) => boolean,
 ): string | null {
   if (!currentJobKey || currentHead === null || !SHA_RE.test(currentHead)) return null;
   const last = rows
@@ -354,7 +354,7 @@ export function escalationAckForJob(
   if (typeof j.oldBase !== "string" || !j.oldBase) return null;
   // A different job key alone is not an answer (review r4998027594): require the verified completion of
   // the escalation's `wait-merge-answer`, recorded at/after the escalation.
-  if (typeof last.at !== "string" || last.at === "" || !answeredSince(last.at)) return null;
+  if (typeof last.at !== "string" || last.at === "" || !answeredSince(last.at, j.oldBase)) return null;
   return j.oldBase;
 }
 
