@@ -8555,6 +8555,13 @@ paths:
       security:
         - hookSecret: []
         - {}
+      parameters:
+        - name: x-host-key
+          in: header
+          required: true
+          schema:
+            type: string
+          description: "The caller's per-host identity key (issued by issueHostKey). Every sample's host must be this key's host."
       requestBody:
         required: true
         content:
