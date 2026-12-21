@@ -7,7 +7,7 @@ import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { assert, assertEquals, assertStringIncludes } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
-import { bootPreMigrated } from "#test-boot";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
 import { readCloserLook } from "./closerLook.ts";
 import { loadStewardGrants } from "./closerLookSteward.ts";
 import { DEFERRED_LABEL } from "./deferredFollowUp.ts";
@@ -35,7 +35,7 @@ const HEAD = "abcdef0123456789abcdef0123456789abcdef01";
 const VERDICT = "### 🔵 Needs a closer look\n\nThe retry loop may double-write on redelivery.";
 
 async function withData(fn: (data: DataLayer) => Promise<void>): Promise<void> {
-  const dir = mkdtempSync(join(tmpdir(), "nwf-closer-look-assessor-"));
+  const dir = testTmpDir("nwf-closer-look-assessor-");
   const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
   try {
     // The merge audit (`merges`) references the PR row, as in production.

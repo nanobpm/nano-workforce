@@ -8,7 +8,7 @@ import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
-import { bootPreMigrated } from "#test-boot";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
 import { afterAssessmentRelease, endAssessmentWait, ownedAssessmentWait, readCloserLook, replayCloserLook, retireAssessmentWait, writeCloserLook } from "./closerLook.ts";
 import { recordTerminationProvenance } from "./prTermination.ts";
 
@@ -17,7 +17,7 @@ const KEY = "o/r#1";
 const H = "68de21c0ffee";
 
 async function withData(fn: (data: DataLayer) => Promise<void>): Promise<void> {
-  const dir = mkdtempSync(join(tmpdir(), "nwf-closer-"));
+  const dir = testTmpDir("nwf-closer-");
   const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
   try {
     const ts = new Date().toISOString();

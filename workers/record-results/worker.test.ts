@@ -156,7 +156,7 @@ test("PR #1405 review: the no-work incident path releases the plan's repo lock a
   const { freshData } = await import("../../test/reconcileDb.ts");
   const { acquireRepoLock, lockRunKeyOf } = await import("../../app/repoLockStore.ts");
   const { data, raw } = freshData();
-  for (const t of ["feature_runs", "pull_requests", "plans"]) raw.exec(`CREATE VIEW IF NOT EXISTS ${t}__tracking AS SELECT *, status AS derived_status FROM ${t}`);
+  for (const t of ["feature_runs", "pull_requests", "plans"]) raw.exec(`CREATE VIEW IF NOT EXISTS ${t}__tracking AS SELECT *, ${t === "pull_requests" ? "NULL AS owner_terminated, " : ""}status AS derived_status FROM ${t}`);
   raw.prepare(`INSERT INTO plans (plan_key, repo, issue_number, issue_url, status, process_key, created_at, updated_at) VALUES ('o/r#1', 'o/r', 1, 'u', 'dispatched', 'plan-p', 't', 't')`).run();
   const published: string[] = [];
   const engine = { publishMessage: async (m: { correlationKey?: string }) => void published.push(m.correlationKey ?? "") } as any;

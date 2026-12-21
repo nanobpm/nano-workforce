@@ -24,15 +24,10 @@ export {
   withRepoLock,
 } from "./repoLockStore.ts";
 
-import { FEATURE_ACTIVE_STATUSES, PR_ACTIVE_STATUSES } from "./deliveryPasses.ts";
-import { featureRunsTracking, type TrackedFeatureRun } from "./feature.ts";
-import { isFeatureDismissableTerminal } from "./featureReadModel.ts";
+import { featureRunsTracking } from "./feature.ts";
 import { activeStatusesFor, resolveTrackedInstance } from "./instanceTracking.ts";
-import { hasOutstandingQueueEntry } from "./mergeAudit.ts";
 import { plansTracking } from "./plan.ts";
-import { prsTracking, type TrackedPullRequest } from "./prSubmit.ts";
-import { OWNER_TERMINATED_COLUMN } from "./prTrackingReadModel.ts";
-import { ORPHANED_STATUS } from "./reconcile.ts";
+import { prsTracking } from "./prSubmit.ts";
 import {
   isLockFenced,
   isRepoLockFenced,
@@ -42,22 +37,25 @@ import {
   normaliseRepo,
   type ObservedLockRow,
   planKeyOfLockRunKey,
+  prInRepo,
   regrantRepoLocks,
   releaseObservedRepoLock,
   repoFencedSince,
   tryRepoLock,
 } from "./repoLockStore.ts";
+import { featureRunLiveness, prLockLiveness, queuedPrKeys, type RunLiveness } from "./runLockLiveness.ts";
 
-export { LOCK_GRANTED_MESSAGE };
+export { featureRunLiveness, LOCK_GRANTED_MESSAGE, prLockLiveness, type RunLiveness };
 export type LockRow = ObservedLockRow;
 
-/** A run's liveness in the read model: `unknown` (no tracked record) is never released. */
-export type RunLiveness = "live" | "ended" | "unknown";
-
 export interface ReconcileDeps {
-  /** The LIVE (held/queued) rows only: admitted rows and released tombstones are never waiters. */
-  locks(): Promise<LockRow[]>;
-  liveness(runKey: string): Promise<RunLiveness>;
+  /** The LIVE (held/queued) rows only: admitted rows and released tombstones are never waiters. With a
+   *  repo, only that repo's rows (the per-repo re-read under the mutex, issue #1366). */
+  locks(repo?: string): Promise<LockRow[]>;
+  /** The liveness of `runKey` as a holder in `repo` (a feature's cross-repo PR never keeps it live).
+   *  With no `repo` the check is not repository-scoped: any tracked child PR keeps the run live (the
+   *  issue-claim reconciler's question, issue #1349 — a claim is not a per-repo hold). */
+  liveness(runKey: string, repo?: string): Promise<RunLiveness>;
   /** Tombstone the OBSERVED row only: a no-op if it changed since it was read (e.g. a reopen rebound a
    *  fresh hold onto the same key), so a stale terminal observation never frees a live lock. */
   release(row: LockRow): Promise<boolean>;
@@ -93,13 +91,14 @@ export async function reconcileRepoLocks(deps: ReconcileDeps): Promise<Reconcile
     await admit(repoKey, async () => {
       let stale = false;
       let queued = false;
-      const rows = (await deps.locks()).filter((r) => normaliseRepo(r.repo) === repoKey);
+      // A repo-scoped re-read (issue #1366): a pass is O(total live rows), not O(repos × rows).
+      const rows = (await deps.locks(repoKey)).filter((r) => normaliseRepo(r.repo) === repoKey);
       for (const row of rows) {
         if (isFenced(row.runKey)) {
           stale = true;
           continue;
         }
-        if ((await deps.liveness(row.runKey)) === "ended") {
+        if ((await deps.liveness(row.runKey, repoKey)) === "ended") {
           if (await deps.release(row)) result.released.push({ repo: row.repo, runKey: row.runKey });
           else stale = true;
         } else if (row.state === "queued") queued = true;
@@ -111,63 +110,24 @@ export async function reconcileRepoLocks(deps: ReconcileDeps): Promise<Reconcile
   return result;
 }
 
-/** The ONE feature-run liveness predicate (shared by stale-lock release and legacy-holder counting).
- *  Live while the instance is active, or while its handed-off PR is. With no tracked PR, a run is
- *  `ended` only when it is dismissable-terminal by the canonical {@link isFeatureDismissableTerminal}
- *  predicate; anything else — `converging`, or an `opened` run whose engine instance is not yet known
- *  settled (no `engine_completed_at`, issue #810) — is an unresolved handoff → `unknown` (never released without terminal evidence). */
-export function featureRunLiveness(
-  run: Pick<TrackedFeatureRun, "derived_status" | "pr_key" | "converge"> & { engine_completed_at?: string | null },
-  pr: (Pick<TrackedPullRequest, "derived_status"> & Partial<Pick<TrackedPullRequest, "status">>) | undefined,
-  prQueued = false,
-): RunLiveness {
-  if (FEATURE_ACTIVE_STATUSES.some((s) => s === run.derived_status)) return "live";
-  if (pr) return prLockLiveness(pr, prQueued);
-  // `orphaned` (engine reset / vanished instance, app/reconcile.ts) is an explicit terminal too.
-  if (run.derived_status === ORPHANED_STATUS) return "ended";
-  return isFeatureDismissableTerminal(run) ? "ended" : "unknown";
-}
-
-/** The ONE PR liveness predicate for lock release and legacy counting: live while the PR loop is
- *  active OR while its external landing-queue entry is still outstanding per the `merges` ledger
- *  ({@link hasOutstandingQueueEntry}) — a cancelled/escalated PR can derive a terminal status while it
- *  still sits in the merge queue and can land, so its exclusive hold must survive until withdrawal. */
-export function prLockLiveness(
-  pr: Pick<TrackedPullRequest, "derived_status"> & Partial<Pick<TrackedPullRequest, "status">> & { [OWNER_TERMINATED_COLUMN]?: unknown },
-  queued: boolean,
-): RunLiveness {
-  if (PR_ACTIVE_STATUSES.includes(pr.derived_status) || queued) return "live";
-  // A reopened PR whose landing audit could not be retracted (unreadable GitHub state at reopen) derives
-  // `merged` from the stale `merges` row while its base row is a fresh, active loop: the current
-  // incarnation is unresolved, so it keeps its lock until the poller repairs the landing evidence.
-  // A TERMINATED owner is no fresh loop: a PR that landed and whose loop was cancelled before
-  // `pr.mark-merged` also keeps an active base status (`merging`), and with no queue entry outstanding
-  // its hold would otherwise never be released, blocking every exclusive waiter on the repo.
-  if (
-    pr.derived_status === "merged" &&
-    !pr[OWNER_TERMINATED_COLUMN] &&
-    pr.status != null &&
-    PR_ACTIVE_STATUSES.includes(String(pr.status))
-  )
-    return "live";
-  return "ended";
-}
-
 const prQueued = async (data: DataLayer, prKey: string | null | undefined): Promise<boolean> =>
-  !!prKey && (await hasOutstandingQueueEntry(data, prKey)) !== null;
+  !!prKey && (await queuedPrKeys(data, [prKey])).has(prKey);
 
 /** The production wiring over the app DB and the engine. */
 export function repoLockDeps(data: DataLayer, engine: EngineClient, _engineRest?: EngineRest): ReconcileDeps {
   return {
-    locks: () => liveRepoLockRows(data),
-    liveness: async (runKey) => {
+    locks: (repo) => liveRepoLockRows(data, repo),
+    liveness: async (runKey, repo) => {
       // A lock row may carry the feature key OR the feature's process key: resolve both to the feature
       // row so the PR-aware, handoff-aware predicate applies.
       const features = featureRunsTracking(data);
       const run = (await features.get(runKey)) ?? (await features.findOne({ process_key: runKey }));
       if (run) {
-        const own = run.pr_key ? await prsTracking(data).get(run.pr_key) : undefined;
-        return featureRunLiveness(run, own, await prQueued(data, own?.pr_key));
+        // Only an in-repo child PR keeps the parent's hold in THIS repo alive (issue #1366, the #1364
+        // repository-scoped retention rule): a cross-repo PR locks its own repo in its own right.
+        const foreign = repo !== undefined && !!run.pr_key && !prInRepo(run.pr_key, repo);
+        const own = run.pr_key && !foreign ? await prsTracking(data).get(run.pr_key) : undefined;
+        return featureRunLiveness(run, own, await prQueued(data, own?.pr_key), foreign);
       }
       // The PR may be keyed by its PR key or by its loop's process key (a lock alias).
       const pr = (await prsTracking(data).get(runKey)) ?? (await prsTracking(data).findOne({ process_key: runKey }));

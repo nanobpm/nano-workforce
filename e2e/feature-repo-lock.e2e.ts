@@ -4,13 +4,12 @@
 // (never implementing), and resumes once the holder releases — via the `lock-granted` message, or,
 // should that publish be missed, via the re-check timer. Every normal end goes through `lock-release`.
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readFileSync, rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { type TestApp } from "@nanobpm/urban-testkit";
-import { bootPreMigrated } from "#test-boot";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
 import { admitGithubState, installAdmitGithub } from "./support/github-admit.ts";
 import { releaseRepoLock } from "../app/repoLockStore.ts";
 
@@ -74,7 +73,7 @@ function featureVars(overrides: Record<string, unknown>): Record<string, unknown
 }
 
 async function boot(): Promise<{ app: TestApp; dbDir: string }> {
-  const dbDir = mkdtempSync(join(tmpdir(), "nwf-feature-lock-"));
+  const dbDir = testTmpDir("nwf-feature-lock-");
   const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dbDir, "app.db")}` } });
   return { app, dbDir };
 }
