@@ -246,3 +246,39 @@ test("#1749 round 5: a because-clause reporting a completed fix is not a dispute
   assertEquals(isDisputeReply("Working as intended because the caller validates."), true);
   assertEquals(isDisputeReply("Not changing this because if I fixed it as requested, it would break compatibility."), true);
 });
+
+// Issue #1776: table-driven Markdown / soft-wrap edge cases for the handoff and dispute classifiers.
+const HANDOFF_CASES: [string, string, boolean][] = [
+  ["soft-wrapped request", "Please\nescalate this.", true],
+  ["list item request", "- please escalate this", true],
+  ["wrapped list-item request", "1. a maintainer should\n   decide here", true],
+  ["emphasised request", "**Please escalate** this", true],
+  ["blockquote example", "> please escalate this", false],
+  ["fenced example", "```\nplease escalate\n```", false],
+  ["indented example", "    please escalate", false],
+  ["multiline inline code", "See `please\nescalate` example", false],
+  ["plain negation", "No need to escalate this", false],
+  ["emphasised negation", "*No need to* escalate this", false],
+  ["wrapped negation", "No need to\nescalate this", false],
+  ["heading does not continue into the next line", "# No need to\nescalate this", true],
+  ["list item does not continue a previous item", "- No change needed, no need to\n- escalate this to a maintainer", true],
+  ["blank line separates paragraphs", "There is no\n\nplease escalate", true],
+];
+for (const [name, body, want] of HANDOFF_CASES) {
+  test(`requestsHandoff (#1776): ${name}`, () => assertEquals(requestsHandoff(body), want));
+}
+
+const DISPUTE_CASES: [string, string, boolean][] = [
+  ["soft-wrapped refusal", "Not changing\nthis because the caller validates.", true],
+  ["list-item refusal", "- Not changing this.", true],
+  ["emphasised refusal", "**Not changing this**, caller validates", true],
+  ["refusal after a completion line", "Fixed.\nNot changing this", true],
+  ["refusal across a hard break", "Working as intended  \nbecause I fixed X", true],
+  ["quoted refusal", "> Not changing this.", false],
+  ["fenced refusal", "```\nNot changing this\n```", false],
+  ["wrapped completed fix", "Not changing this because\nI fixed the cache key", false],
+  ["wrapped completed fix in a list item", "- Not changing this because\n  I fixed it", false],
+];
+for (const [name, body, want] of DISPUTE_CASES) {
+  test(`isDisputeReply (#1776): ${name}`, () => assertEquals(isDisputeReply(body), want));
+}
