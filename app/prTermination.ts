@@ -76,7 +76,7 @@ export async function retryPendingTerminalFinalization(
  * desync (the exact class `ensurePr` heals) it can observe a closed member whose `pull_requests` row
  * is missing. Healing inside the ONE canonical writer covers BOTH callers symmetrically, so the
  * FK-child insert can never hit `FOREIGN KEY constraint failed` and wedge the poller pass. */
-export async function abandonClosedPr(data: DataLayer, prKey: string, detail: string, opts: { expectedOwner?: string } = {}): Promise<boolean> {
+export async function abandonClosedPr(data: DataLayer, prKey: string, detail: string, opts: { expectedOwner?: string | null } = {}): Promise<boolean> {
   const parsed = parsePr(prKey);
   // Self-heal the FK parent, but ONLY when `prKey` is well-formed. A malformed key can't be healed
   // (there's no repo/number to `ensurePr`), and silently skipping the heal would let the downstream
@@ -108,11 +108,14 @@ async function writeAbandon(
   prKey: string,
   parsed: NonNullable<ReturnType<typeof parsePr>>,
   detail: string,
-  expectedOwner: string | undefined,
+  expectedOwner: string | null | undefined,
 ): Promise<boolean> {
+  // `null` is an explicit "observed with NO owner" expectation (PR #1791 review): an owner enrolled since
+  // then is a different, live run, so the comparison is null-safe rather than skipped.
   if (expectedOwner !== undefined) {
     const row = await prs(data).get(prKey);
-    if (row?.process_key == null || String(row.process_key) !== expectedOwner) return false;
+    const current = row?.process_key == null ? null : String(row.process_key);
+    if (current !== expectedOwner) return false;
   }
   const ts = now();
   await ensurePr(data, { prKey, repo: parsed.repo, number: parsed.number });
@@ -179,7 +182,7 @@ export async function classifyWaveTarget(
   data: DataLayer,
   prKey: string,
   token: string,
-  sample: { owner?: string } = {},
+  sample: { owner?: string | null } = {},
 ): Promise<"cleared" | "closed" | "pending"> {
   const tracked = await prsTracking(data).get(prKey);
   if (tracked && (tracked.status === "merged" || tracked.derived_status === "merged")) return "cleared"; // worker-owned terminal, passes through the derive edge unchanged
@@ -204,9 +207,12 @@ export async function classifyWaveTarget(
     // settled the intent in between; releasing the wave then would drop a live member. Errors propagate.
     // A terminal owner's leftover intent is moot (nothing reopens it), so only the re-read decides there.
     // The owner this observation was taken for: the caller must abandon only that run (PR #1791 review).
-    if (tracked?.process_key != null) sample.owner = String(tracked.process_key);
+    // A missing/NULL owner is recorded as an explicit `null` expectation, so an enrollment that attaches an
+    // owner meanwhile fences both the terminal claim and the abandon (PR #1791 review).
+    const observedOwner = tracked?.process_key == null ? null : String(tracked.process_key);
+    sample.owner = observedOwner;
     const reconfirm = async () => classifyPrLiveness(await fetchPrState(parsed.repo, parsed.number, token, { fresh: true })) === "closed";
-    return (ownerLive ? await closedPrIsGone(data, prKey, reconfirm, tracked?.process_key == null ? undefined : String(tracked.process_key)) : await reconfirm()) ? "closed" : "pending";
+    return (ownerLive ? await closedPrIsGone(data, prKey, reconfirm, observedOwner) : await reconfirm()) ? "closed" : "pending";
   }
   return "pending"; // read OK but open or ambiguous (`unknown`) live state → stay conservative and keep blocking
 }

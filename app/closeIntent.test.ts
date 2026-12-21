@@ -630,3 +630,16 @@ test("closedPrIsGone: re-acquiring an expired same-owner claim renews its lease"
   await observeOpen(data, KEY, OPEN);
   assertEquals(await requestClose(data, KEY, "h1"), false, "the renewed claim is still held");
 });
+
+// PR #1791 review: an observation of an OWNERLESS row is an explicit `null` expectation — an owner enrolled
+// during the re-read fences the terminal claim instead of being claimed by it.
+test("closedPrIsGone: a null expected owner is fenced by an owner enrolled during the re-read", async () => {
+  const { data } = closeIntentDb([{ pr_key: KEY }]);
+  assertEquals(await closedPrIsGone(data, KEY, async () => {
+    await data.open().exec(`UPDATE pull_requests SET process_key = 'p-new' WHERE pr_key = ?`, [KEY]);
+    return true;
+  }, null), false);
+  assertEquals(await requestClose(data, KEY, "h1"), true, "the newly enrolled owner holds no terminal claim");
+  const quiet = closeIntentDb([{ pr_key: KEY }]);
+  assertEquals(await closedPrIsGone(quiet.data, KEY, async () => true, null), true, "still ownerless → gone");
+});

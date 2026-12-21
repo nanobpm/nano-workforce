@@ -111,7 +111,7 @@ export async function pollWaveGatesImpl(
       let allMerged = true;
       const tasks = await planTasks(data).find({ plan_key: planKey });
       for (const prKey of waveMergeTargets(tasks, gateWave)) {
-        const sample: { owner?: string } = {};
+        const sample: { owner?: string | null } = {};
         const state = await classifyWaveTarget(data, prKey, token, sample);
         if (state === "closed") {
           // Self-heal (#352): a wave-target PR closed on GitHub WITHOUT merging (abandoned /
