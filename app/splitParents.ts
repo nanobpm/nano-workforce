@@ -291,8 +291,15 @@ export const SPLIT_PARENT_LEDGER_KEY = "split-parent-settle";
 export const SPLIT_PARENT_LINK_KEY = "split-parent-instance";
 export const SPLIT_PARENT_QUESTION_KEY = "split-parent-question";
 
-function questionMark(instanceKey: string, question: string): string {
-  return `${instanceKey}:${createHash("sha256").update(question).digest("hex").slice(0, 16)}`;
+function questionHash(question: string): string {
+  return createHash("sha256").update(question).digest("hex").slice(0, 16);
+}
+
+/** Version rows (`<instance>#<n>`, hash in `question`) form a UNIQUE-keyed chain of the questions
+ *  published on an instance; the highest version is the CURRENT question. Bounded scan. */
+const QUESTION_VERSION_CAP = 1000;
+function versionKey(instanceKey: string, n: number): string {
+  return `${instanceKey}#${n}`;
 }
 
 /** The canonical durable store over the append-only `feature_escalations` log (same shape as the
@@ -310,17 +317,28 @@ export function splitParentStore(table: { findOne(where: Record<string, unknown>
       // Link the window key to its instance, and mark this question as shown, so a later pass can
       // coalesce a changed question into the live task (#1781).
       await table.insert({ feature_key: SPLIT_PARENT_LINK_KEY, question: instanceKey, created_at: new Date().toISOString(), job_key: fp });
-      await table.insert({ feature_key: SPLIT_PARENT_QUESTION_KEY, question: "", created_at: new Date().toISOString(), job_key: questionMark(instanceKey, question) });
+      await table.insert({ feature_key: SPLIT_PARENT_QUESTION_KEY, question: questionHash(question), created_at: new Date().toISOString(), job_key: versionKey(instanceKey, 1) });
     },
     refresh: async (fp, question) => {
       const link = await table.findOne({ feature_key: SPLIT_PARENT_LINK_KEY, job_key: fp });
       const instanceKey = link && typeof link === "object" ? Reflect.get(link, "question") : undefined;
       if (typeof instanceKey !== "string" || instanceKey === "") return false;
-      const mark = questionMark(instanceKey, question);
-      if (await table.findOne({ feature_key: SPLIT_PARENT_QUESTION_KEY, job_key: mark })) return false;
-      // Mark first (UNIQUE dedupes a concurrent pass), then append: the newest row is the live question.
-      await table.insert({ feature_key: SPLIT_PARENT_QUESTION_KEY, question: "", created_at: new Date().toISOString(), job_key: mark });
+      // Compare against the CURRENT (latest) question, not every one ever shown: A → B → A must
+      // republish A, while an unchanged pass is a no-op.
+      let n = 0;
+      let latest: unknown = null;
+      while (n < QUESTION_VERSION_CAP) {
+        const row = await table.findOne({ feature_key: SPLIT_PARENT_QUESTION_KEY, job_key: versionKey(instanceKey, n + 1) });
+        if (!row) break;
+        latest = row && typeof row === "object" ? Reflect.get(row, "question") : null;
+        n++;
+      }
+      if (n >= QUESTION_VERSION_CAP || latest === questionHash(question)) return false;
+      // Publish the question FIRST, then commit its version: a failed publication commits nothing and
+      // the next pass retries. A crash between the two only re-appends the same text (newest row wins);
+      // the UNIQUE version key dedupes a concurrent pass.
       await table.insert({ feature_key: instanceKey, question, created_at: new Date().toISOString(), job_key: null });
+      await table.insert({ feature_key: SPLIT_PARENT_QUESTION_KEY, question: questionHash(question), created_at: new Date().toISOString(), job_key: versionKey(instanceKey, n + 1) });
       return true;
     },
   };

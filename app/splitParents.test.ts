@@ -753,3 +753,48 @@ test("#1781: a growing lost follow-up set refreshes the live task's question ins
   await pollSplitParents(deps);
   assertEquals(questions().length, 2);
 });
+
+function versionedTable() {
+  const rows: Record<string, unknown>[] = [];
+  return {
+    rows,
+    table: {
+      findOne: async (w: Record<string, unknown>) => rows.find((r) => Object.entries(w).every(([k, v]) => r[k] === v)) ?? null,
+      insert: async (r: Record<string, unknown>) => {
+        if (r.job_key !== null && rows.some((x) => x.feature_key === r.feature_key && x.job_key === r.job_key)) throw new Error("UNIQUE");
+        rows.push(r);
+      },
+    },
+  };
+}
+
+test("#1781 review: a previously shown question becomes current again (A → B → A)", async () => {
+  const { rows, table } = versionedTable();
+  const store = splitParentStore(table);
+  await store.record("9", "A", "fp");
+  assert(await store.refresh?.("fp", "B"));
+  assert(await store.refresh?.("fp", "A"));
+  assertEquals(await store.refresh?.("fp", "A"), false);
+  const qs = rows.filter((r) => r.feature_key === "9").map((r) => r.question);
+  assertEquals(qs, ["A", "B", "A"]);
+});
+
+test("#1781 review: a failed question publication stays retryable", async () => {
+  const { rows, table } = versionedTable();
+  const store = splitParentStore(table);
+  await store.record("9", "A", "fp");
+  const insert = table.insert;
+  let failNext = true;
+  table.insert = async (r: Record<string, unknown>) => {
+    if (failNext && r.feature_key === "9") {
+      failNext = false;
+      throw new Error("insert failed");
+    }
+    return insert(r);
+  };
+  let threw = false;
+  await store.refresh?.("fp", "B").catch(() => (threw = true));
+  assert(threw);
+  assert(await store.refresh?.("fp", "B"));
+  assertEquals(rows.filter((r) => r.feature_key === "9").map((r) => r.question), ["A", "B"]);
+});
