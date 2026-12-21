@@ -878,7 +878,7 @@ test("#1781 closer look: a failed version-1 insert in record self-heals on the n
 });
 
 test("#1781 closer look: a live window key with no instance link is logged, not silently skipped", async () => {
-  const { table } = versionedTable();
+  const { rows, table } = versionedTable();
   const insert = table.insert;
   table.insert = async (r: Record<string, unknown>) => {
     if (r.feature_key === SPLIT_PARENT_LINK_KEY) throw new Error("link insert failed");
@@ -888,6 +888,9 @@ test("#1781 closer look: a live window key with no instance link is logged, not 
   const logs: string[] = [];
   const h = coalesceDeps(table, closures, logs);
   assertEquals((await pollSplitParents(h.deps)).raised, ["o/r#7"]);
+  // A failed link insert must not suppress the initial question publication (#1801 review).
+  assertEquals(rows.filter((r) => r.feature_key === "1").length, 1);
+  assert(logs.some((m) => m.includes("link insert failed")), logs.join("\n"));
   logs.length = 0;
   h.advance();
   assertEquals((await pollSplitParents(h.deps)).raised, []);

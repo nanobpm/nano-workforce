@@ -310,10 +310,19 @@ export function splitParentStore(table: { findOne(where: Record<string, unknown>
     record: async (instanceKey, question, fp) => {
       // Link the window key to its instance FIRST (#1781) so a later pass can coalesce into the live
       // task — and so a failed version-1 insert below self-heals: refresh() publishes version 1 when
-      // the chain is empty.
-      if (fp !== undefined) await table.insert({ feature_key: SPLIT_PARENT_LINK_KEY, question: instanceKey, created_at: new Date().toISOString(), job_key: fp });
+      // the chain is empty. A failed link insert must not suppress the initial publication, so it is
+      // held and re-thrown after the question row is attempted (the caller logs it).
+      let linkError: unknown;
+      if (fp !== undefined) {
+        try {
+          await table.insert({ feature_key: SPLIT_PARENT_LINK_KEY, question: instanceKey, created_at: new Date().toISOString(), job_key: fp });
+        } catch (e) {
+          linkError = e;
+        }
+      }
       // The published row IS version 1 of the instance's question chain (one atomic insert).
       await table.insert({ feature_key: instanceKey, question, created_at: new Date().toISOString(), job_key: fp === undefined ? null : versionKey(instanceKey, 1) });
+      if (linkError !== undefined) throw linkError;
     },
     refresh: async (fp, question) => {
       const link = await table.findOne({ feature_key: SPLIT_PARENT_LINK_KEY, job_key: fp });
