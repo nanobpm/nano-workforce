@@ -142,7 +142,7 @@ describe("plan-fanout inter-epic capability preflight (plan-fanout.bpmn, issue #
       // Only AFTER the gate does it reach ensure-base-branch — the head of the fan-out (wave 0 is
       // downstream of it). The gate is a true PREFLIGHT, not a parallel afterthought.
       assert.ok(
-        flows.includes("readiness-preflight->gw-lock-join"),
+        flows.includes("readiness-preflight->issue-claim-call"),
         "the green gate leads into the fan-out head",
       );
       // A green probe never escalates.
@@ -169,7 +169,7 @@ describe("plan-fanout inter-epic capability preflight (plan-fanout.bpmn, issue #
 
       const flows = takenFlows(app);
       assert.ok(
-        flows.includes("gw-readiness->gw-lock-join"),
+        flows.includes("gw-readiness->issue-claim-call"),
         `a root skips straight to the fan-out head (flows: ${flows.join(", ")})`,
       );
       assert.ok(!flows.includes("gw-readiness->readiness-preflight"), "a root never enters the preflight");
@@ -229,7 +229,7 @@ describe("plan-fanout inter-epic capability preflight (plan-fanout.bpmn, issue #
       const open = await escalations();
       assert.equal(open.length, 1, "exactly one escalation is open");
       // searchUserTasks also lists completed tasks, so count escalations ever raised.
-      assert.ok(!flows.includes("readiness-preflight->gw-lock-join"), "an escalated, unmet gate never reaches the fan-out head");
+      assert.ok(!flows.includes("readiness-preflight->issue-claim-call"), "an escalated, unmet gate never reaches the fan-out head");
 
       await app.engine.completeUserTask(open[0].userTaskKey, { resolution: "acknowledge" });
       await app.settle();
@@ -238,7 +238,7 @@ describe("plan-fanout inter-epic capability preflight (plan-fanout.bpmn, issue #
       flows = takenFlows(app);
       assert.ok(flows.includes("pf_gw_res->preflight-probe-loop"), "acknowledging re-parks the probe loop");
       assert.equal((await escalations()).length, 1, "an acknowledged gate must not re-escalate after one probeTimeout");
-      assert.ok(!flows.includes("readiness-preflight->gw-lock-join"), "acknowledging never dispatches an unmet gate");
+      assert.ok(!flows.includes("readiness-preflight->issue-claim-call"), "acknowledging never dispatches an unmet gate");
 
       // Past the P1D acknowledged window the still-stalled probe escalates again.
       await advancePastTimer(app, 24 * 60 * 60_000);
@@ -264,7 +264,7 @@ describe("plan-fanout inter-epic capability preflight (plan-fanout.bpmn, issue #
       assert.ok(flows.includes("pf_gw_res->pf_abandoned"), `abandon takes the abandon arm (flows: ${flows.join(", ")})`);
       assert.ok(flows.includes("be_readiness_abandoned->record-plan-readiness-abandoned"), "the abandon is caught and persisted");
       assert.ok(flows.includes("record-plan-readiness-abandoned->EndReadinessAbandoned"), "and the plan ends");
-      assert.ok(!flows.includes("readiness-preflight->gw-lock-join"), "an abandoned gate never reaches the fan-out head");
+      assert.ok(!flows.includes("readiness-preflight->issue-claim-call"), "an abandoned gate never reaches the fan-out head");
     } finally {
       await app.stop();
       restore();

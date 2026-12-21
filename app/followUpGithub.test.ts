@@ -116,3 +116,10 @@ test("#1768 defaultIssueClosure: open, PR references, malformed responses and fa
     null,
   );
 });
+
+test("#1308 issueOrigin: an untrusted author's marker-bearing body is dropped; the opt-in label still counts", async () => {
+  const body = "<!-- nwf:followup parent=o/r#1 pr=o/r#7 -->";
+  const api = (association: string) => async (): Promise<unknown> => ({ body, user: { login: "someone" }, author_association: association, labels: [{ name: "nwf:auto-dispatch" }] });
+  assertEquals(await defaultFollowUpGithub("", merged, api("NONE")).issueOrigin("o/r", 3), { body: "", labels: ["nwf:auto-dispatch"] });
+  assertEquals(await defaultFollowUpGithub("", merged, api("MEMBER")).issueOrigin("o/r", 3), { body, labels: ["nwf:auto-dispatch"] });
+});

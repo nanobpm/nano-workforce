@@ -23,7 +23,7 @@ import type { AppApi } from "@nanobpm/urban";
 import type { DeliveryGraph, DeliveryGraphNodeProgress, DeliveryGraphRunProgress } from "../nano-generated/api-io.d.ts";
 import { isConvergeTarget } from "./convergeTargets.ts";
 import { type BoundFact, resolveConvergePr } from "./deliveryConnector.ts";
-import { AGENT_SKIPPED_STATUS, agentStatusVar, compileDeliveryGraphSemantic } from "./deliveryGraphCompiler.ts";
+import { AGENT_SKIPPED_STATUS, agentStatusVar, compileDeliveryGraphSemantic, ISSUE_CLAIM_GATE_PROCESS_ID } from "./deliveryGraphCompiler.ts";
 import { deliveryGraphProposals } from "./deliveryGraphProposals.ts";
 import { type DeliveryGraphRun, deliveryGraphRuns } from "./deliveryGraphRun.ts";
 import { type EngineAuth, engineFetch } from "./engineAuth.ts";
@@ -437,6 +437,22 @@ export async function loadDeliveryGraphProgress(
  */
 export const ENGINE_SEARCH_PAGE = 100;
 
+/** The calling node of a claim-gate child, from its `featureKey` (the step's node-qualified lock key
+ *  `<graphRunKey>:<element>:lock`, possibly JSON-encoded): the element when it is one of `claiming`, else
+ *  null. A single active claiming node is the fallback when the key is unreadable. */
+export function claimGateNodeElement(featureKey: unknown, claiming: ReadonlySet<string>): string | null {
+  let key = typeof featureKey === "string" ? featureKey : "";
+  try {
+    const parsed: unknown = JSON.parse(key);
+    if (typeof parsed === "string") key = parsed;
+  } catch {
+    // a raw (non-JSON) string value
+  }
+  const m = /:([^:]+):lock$/.exec(key);
+  if (m?.[1] !== undefined) return claiming.has(m[1]) ? m[1] : null;
+  return claiming.size === 1 ? [...claiming][0] ?? null : null;
+}
+
 /** At most this many engine searches are in flight at once for one progress request. */
 export const ENGINE_MAX_IN_FLIGHT = 8;
 /**
@@ -580,6 +596,39 @@ export async function readEngineFacts(
   };
   for (const rows of rootPages) addVars(page(rows));
 
+  // Issue #1668 / PR #1792 review: an agent step's issue claim runs in a CHILD instance
+  // (`${ISSUE_CLAIM_GATE_PROCESS_ID}`, called from `<el>_claim`), so its lock-warning escalation and any
+  // incident are invisible to the graph-instance reads above. Read the active claim-gate children and
+  // attribute their tasks/incidents to the calling node (re-keyed onto `<el>_claim`).
+  const childUserTasks: UserTaskFact[] = [];
+  const childIncidents: IncidentFact[] = [];
+  const agentEls = new Set(nodes.filter((n) => n.kind === "agent").map((n) => n.element));
+  const claiming = new Set(
+    page(activeElements)
+      .filter((e) => e.elementId.endsWith("_claim"))
+      .map((e) => e.elementId.slice(0, -"_claim".length))
+      .filter((el) => agentEls.has(el)),
+  );
+  if (claiming.size > 0) {
+    const children = await limited(() =>
+      engine.searchProcessInstances({ parentProcessInstanceKey: pik, processDefinitionId: ISSUE_CLAIM_GATE_PROCESS_ID, state: "ACTIVE" }),
+    );
+    await Promise.all(
+      page(children).map(async (child) => {
+        const ck = String(child.processInstanceKey);
+        const fk = page(await limited(() => engine.searchVariables({ processInstanceKey: ck, scopeKey: ck, name: "featureKey" })))[0];
+        const el = claimGateNodeElement(fk?.value, claiming);
+        if (el === null) return;
+        const [tasks, incs] = await Promise.all([
+          limited(() => engine.searchUserTasks({ processInstanceKey: ck, state: "CREATED" })),
+          limited(() => engine.searchIncidents({ processInstanceKey: ck, state: "ACTIVE" })),
+        ]);
+        for (const t of page(tasks)) childUserTasks.push({ ...t, elementId: `${el}_claim` });
+        for (const i of page(incs)) childIncidents.push({ ...i, elementId: `${el}_claim` });
+      }),
+    );
+  }
+
   // Node-owned scopes are read by SCOPE KEY of the node's own element instances — never by a process-wide
   // name search, which other nodes' same-named variables would overflow past one page.
   await Promise.all(
@@ -634,8 +683,8 @@ export async function readEngineFacts(
     instances,
     elements: [...elements.values()],
     variables: [...variables.values()],
-    userTasks: page(userTasks),
-    incidents: page(incidents),
+    userTasks: [...page(userTasks), ...childUserTasks],
+    incidents: [...page(incidents), ...childIncidents],
     truncated,
   };
 }

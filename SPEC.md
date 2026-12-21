@@ -343,7 +343,11 @@ Notes:
     from the completion's auth identity. The durable adjudication store keys such a
     question by its **material** scope (issue + normalised evidence items), not its
     wording: an operator ruling auto-replays onto a materially equivalent re-raise,
-    while a changed remainder/evidence or a different issue reopens it. Only human
+    while a changed remainder/evidence or a different issue reopens it. The key is
+    also bound to the PR (its diff carries the closing keyword) and to the fixed
+    decision question (issue #1786, marker `v=3`), and the normaliser keeps
+    material tokens (operators, symbols, digit-grouped numbers, dotfiles, an
+    unanchored trailing `pending`/`to`) so distinct scopes never collide. Only human
     rulings replay (`mayAutoReplayAdjudication`); agent/steward answers never carry
     authority, forged markers in untrusted text are stripped, and the steward
     receives the PR's recorded operator rulings as `scopeRuling` context.

@@ -283,6 +283,15 @@ test("pr.issue-claim-release: ledger ownership releases without the variable; a 
   assert.equal(ledger.rows.get("f1|o/r|1"), "released");
 });
 
+test("pr.issue-claim-release: a plan-fanout release settles the ledger from the seeded planKey (PR #1792 review)", async () => {
+  // plan-fanout has no `featureKey` in scope; its run key must derive from `planKey` (`plan:<planKey>`).
+  const ledger = memLedger();
+  await ledger.mark("plan:o/r#1", "o/r", 1, "held");
+  const io = fakeIo(["nwf"]);
+  assert.deepEqual(await runRelease(io, { repo: "o/r", issueNumber: 1, planKey: "o/r#1" }, ledger), { issueClaimedByUs: false });
+  assert.equal(ledger.rows.get("plan:o/r#1|o/r|1"), "released");
+});
+
 test("pr.issue-claim-release: a stale job from a replaced instance never releases the replacement's claim", async () => {
   // Instance 100 claimed, was cancelled; replacement 200 reuses the featureKey and acquires the claim.
   const ledger = memLedger();
@@ -857,4 +866,42 @@ test("reconcileIssueClaims: an unconfirmed release is pending, backs off, is def
   io.removeAssignee = async () => false;
   await pass();
   assert.deepEqual(backoff.get(key), { failures: 1, until: 4000 });
+});
+
+test("claimIssue: a claim-gate caller is fenced (retryable) when its tracked run goes keyless under the lock (PR #1792 review)", async () => {
+  // Interleaving: the job passed the pre-lock binding wait, then a relaunch cleared process_key.
+  const io = fakeIo([]);
+  const run: { launch: string | null; instance: string | null } = { launch: null, instance: null };
+  const ledger = { ...memLedger(), currentRun: async () => ({ ...run }) };
+  const ref = { ledger, runKey: "plan:p", instance: "7", requireBound: true };
+  await assert.rejects(claimIssue(io, "o/r", 1, { ref }), /no bound instance/);
+  assert.deepEqual(io.list, [], "a keyless-window caller never assigns");
+  // Same window opening mid-acquisition (after the first fence, before the write): still fails, no write.
+  let reads = 0;
+  const flipping = { ...memLedger(), currentRun: async () => (reads++ === 0 ? { launch: null, instance: "7" } : { launch: null, instance: null }) };
+  await assert.rejects(claimIssue(io, "o/r", 1, { ref: { ...ref, ledger: flipping } }), /no bound instance/);
+  assert.deepEqual(io.list, []);
+  // An already-ours issue re-validated in the window: never re-owned.
+  const ours = fakeIo(["nwf"]);
+  await assert.rejects(claimIssue(ours, "o/r", 1, { ref, claimedByUs: true }), /no bound instance/);
+  // Bound to this instance, or an untracked key: acquires normally; non-caller refs keep the old fence.
+  assert.equal((await claimIssue(fakeIo([]), "o/r", 1, { ref: { ...ref, ledger: { ...memLedger(), currentRun: async () => ({ launch: null, instance: "7" }) } } })).outcome, "claimed");
+  assert.equal((await claimIssue(fakeIo([]), "o/r", 1, { ref: { ...ref, ledger: { ...memLedger(), currentRun: async () => null } } })).outcome, "claimed");
+  assert.equal((await claimIssue(fakeIo([]), "o/r", 1, { ref: { ...ref, requireBound: false } })).outcome, "claimed");
+});
+
+test("claimIssue: a binding cleared DURING the write withdraws the assignment and settles the row before failing (PR #1792 review)", async () => {
+  const io = fakeIo([]);
+  const run: { launch: string | null; instance: string | null } = { launch: null, instance: "7" };
+  const ledger = { ...memLedger(), currentRun: async () => ({ ...run }) };
+  const add = io.addAssignee.bind(io);
+  io.addAssignee = async (r, n, login) => {
+    const ok = await add(r, n, login);
+    run.instance = null; // relaunch clears process_key mid-POST
+    return ok;
+  };
+  const ref = { ledger, runKey: "plan:p", instance: "7", requireBound: true };
+  await assert.rejects(claimIssue(io, "o/r", 1, { ref }), /no bound instance/);
+  assert.deepEqual(io.list, [], "the mid-write assignment is withdrawn");
+  assert.equal(await ledger.state("plan:p", "o/r", 1), "released", "the row never stays `claiming`");
 });

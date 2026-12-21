@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { CamundaClient } from "@camunda8/orchestration-cluster-api";
 import { BpmnError, createNanoSdkEngineClient } from "@nanobpm/urban";
 import { assert, assertEquals } from "#test-assert";
-import { createAuthenticatedEngineClient, engineClientConfig, isNanoSdkClient, resolveEngineTransport } from "./engineAuth.ts";
+import { createAuthenticatedEngineClient, engineClientConfig, gatewayOnlyFetch, isNanoSdkClient, meteredEngineClientFactory, resolveEngineTransport } from "./engineAuth.ts";
 import {
   resetWorkerTransportsForTest,
   selectedWorkerTransport,
@@ -242,4 +242,66 @@ test("urban's job adapter over the real oca-js client: completion variables, fai
     await engine.close();
     stub.close();
   }
+});
+
+test("the boot client factory runs over urban's measuring fetch: a paged search reports responseBytes (#1536)", async () => {
+  const body = JSON.stringify({ items: [], page: { totalItems: 0, endCursor: null } });
+  const server = createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      res.writeHead(200, { "content-type": "application/json", "content-length": Buffer.byteLength(body) });
+      res.end(body);
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const { port } = server.address() as AddressInfo;
+  try {
+    const restAddress = `http://127.0.0.1:${port}/v2`;
+    const engine = await createNanoSdkEngineClient({
+      restAddress,
+      createClient: meteredEngineClientFactory({ restAddress, transport: "rest", env: {} }, trackWorkerTransports),
+    });
+    const page = await engine.searchAgentInstancesPage({ filter: { processInstanceKey: "42" } });
+    assertEquals(page.responseBytes, Buffer.byteLength(body), "the listing endpoint the friction sweep pages reports measured bytes");
+    const history = await engine.searchAgentInstanceHistoryPage?.("42");
+    assertEquals(history?.responseBytes, Buffer.byteLength(body));
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
+});
+
+test("gatewayOnlyFetch meters only engine-gateway requests; OAuth token traffic stays unmetered (#1536)", async () => {
+  const metered: string[] = [];
+  const plain: string[] = [];
+  const f = gatewayOnlyFetch(
+    "http://engine.example.com/v2/",
+    async (i) => (metered.push(String(i instanceof Request ? i.url : i)), new Response("{}")),
+    async (i) => (plain.push(String(i instanceof Request ? i.url : i)), new Response("{}")),
+  );
+  await f("http://engine.example.com/v2/agent-instances/search");
+  await f(new URL("http://engine.example.com/v2"));
+  await f(new Request("http://engine.example.com/v2/jobs/activation"));
+  await f("http://auth.example.com/oauth/token");
+  await f("http://engine.example.com/v2x/elsewhere");
+  await f("http://engine.example.com/oauth/token");
+  assertEquals(metered.length, 3);
+  assertEquals(plain, ["http://auth.example.com/oauth/token", "http://engine.example.com/v2x/elsewhere", "http://engine.example.com/oauth/token"]);
+});
+
+test("gatewayOnlyFetch never meters the configured OAuth token URL, even under the gateway prefix (#1536)", async () => {
+  const metered: string[] = [];
+  const plain: string[] = [];
+  const f = gatewayOnlyFetch(
+    "http://engine.example.com/v2",
+    async (i) => (metered.push(String(i instanceof Request ? i.url : i)), new Response("{}")),
+    async (i) => (plain.push(String(i instanceof Request ? i.url : i)), new Response("{}")),
+    ["http://engine.example.com/v2/oauth/token"],
+  );
+  await f("http://engine.example.com/v2/oauth/token");
+  await f(new Request("http://engine.example.com/v2/oauth/token/"));
+  await f(new URL("http://engine.example.com/v2/oauth/token?grant=x"));
+  await f("http://engine.example.com/v2/process-instances/search");
+  assertEquals(plain.length, 3);
+  assertEquals(metered, ["http://engine.example.com/v2/process-instances/search"]);
 });

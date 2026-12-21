@@ -808,3 +808,32 @@ test("PR #1302 review: a wait whose detail LOOKS like a skip diagnostic but carr
   });
   assert.equal(nodes[0]?.state, "satisfied");
 });
+
+// PR #1792 review: an agent step's issue claim runs in a claim-gate CHILD instance, so its lock-warning
+// escalation must be attributed to the calling node in graph progress.
+test("a claim-gate child's open escalation and incident surface on the calling agent node", async () => {
+  const CHILD = "900";
+  const elements: ElementInstanceFact[] = [
+    { elementId: "n1", elementInstanceKey: "2", state: "ACTIVE" },
+    { elementId: "n1_claim", elementInstanceKey: "3", state: "ACTIVE" },
+  ];
+  const base = pagedEngine({ elements, variables: [] });
+  const engine = {
+    ...base,
+    searchProcessInstances: async (f: { parentProcessInstanceKey?: string } = {}) =>
+      f.parentProcessInstanceKey === PIK ? [{ processInstanceKey: CHILD, state: "ACTIVE" }] : [{ state: "ACTIVE" }],
+    searchVariables: async (f: { processInstanceKey?: string; name?: string } = {}) =>
+      f.processInstanceKey === CHILD && f.name === "featureKey"
+        ? [{ name: "featureKey", value: JSON.stringify("graph-1:n1:lock"), scopeKey: CHILD, variableKey: "v1", isTruncated: false }]
+        : base.searchVariables(f),
+    searchUserTasks: async (f: { processInstanceKey?: string } = {}) =>
+      f.processInstanceKey === CHILD ? [{ userTaskKey: "ut-1", elementId: "issue-claim-escalation" }] : [],
+    searchIncidents: async (f: { processInstanceKey?: string } = {}) =>
+      f.processInstanceKey === CHILD ? [{ incidentKey: "inc-1", elementId: "claim-task" }] : [],
+  };
+  const read = await readEngineFacts(engine, PIK, NODES);
+  const build = deriveNodeProgress({ nodes: NODES, processInstanceKey: PIK, ...read }).find((n) => n.id === "build");
+  assert.equal(build?.escalation?.userTaskKey, "ut-1");
+  assert.equal(build?.escalation?.reason, "human");
+  assert.equal(build?.incident?.incidentKey, "inc-1");
+});

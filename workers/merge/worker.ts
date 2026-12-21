@@ -167,6 +167,13 @@ export type MergeReviewReader = (repo: string, prNumber: number) => Promise<{ bo
  * 3 min confirmation wait and a safety margin. */
 export const ENQUEUE_POST_PHASE_BUDGET_MS = 6 * 60_000;
 
+/** Review #1793: ONE absolute deadline for a whole `pr.merge` invocation, anchored at job entry: the
+ * 600 s `pr.merge` timeout (nano.app.json) minus {@link MERGE_PERSIST_RESERVE_MS} kept free to persist
+ * the outcome. Every post-confirmation reconcile read (Mergify comments, merged-state verification)
+ * is capped against it, so slow retries plus the confirmation wait can never push them past the lease. */
+export const MERGE_PERSIST_RESERVE_MS = 30_000;
+export const MERGE_INVOCATION_BUDGET_MS = 600_000 - MERGE_PERSIST_RESERVE_MS;
+
 const defaultReadReview: MergeReviewReader = (repo, prNumber) =>
   fetchLatestCopilotReview(repo, prNumber, process.env.GITHUB_TOKEN ?? "");
 // The SAME branch-ref-over-stale-`head.sha` reader the converge-gate / progress-check / poller
@@ -278,6 +285,8 @@ export function makeHandler(deps: {
   backstopRetry?: { maxAttempts?: number; baseDelayMs?: number; maxDelayMs?: number; attemptBudgetMs?: number; sleep?: (ms: number) => Promise<void> };
   /** Deadline for each GitHub call inside the dependency lock (default {@link LOCK_IO_BUDGET_MS}). */
   lockIoBudgetMs?: number;
+  /** Whole-invocation budget (default {@link MERGE_INVOCATION_BUDGET_MS}); reconcile reads past it are `unknown`. */
+  invocationBudgetMs?: number;
   /** Merge-protocol loader (tests stub a hung read); defaults to {@link loadMergeProtocolChecked}.
    * Resolves `null` when the policy is UNREADABLE so the land fails closed instead of defaulting. */
   loadProtocol?: (repo: string, token: string, signal?: AbortSignal) => Promise<MergeProtocol | null>;
@@ -325,6 +334,7 @@ export function makeHandler(deps: {
     return r && r.mergeStatus === "blocked" ? { blockedByChecks: false, ...r } : r;
   };
   const attempt: AppJobHandler<In, Out> = async (job, app) => {
+  const invocationDeadline = (deps.enqueueConfirm?.now ?? Date.now)() + (deps.invocationBudgetMs ?? MERGE_INVOCATION_BUDGET_MS);
   const { prKey, repo, prNumber, round, abandonUrl } = job.variables;
   const token = process.env.GITHUB_TOKEN ?? "";
   const now = new Date().toISOString();
@@ -1111,7 +1121,9 @@ export function makeHandler(deps: {
         const pendingRetryAt = [...prior]
           .filter(
             (r) =>
-              String(r.outcome ?? "") === "enqueue-abandoned" &&
+              // Issue #1241: an UNCERTAIN deferral keeps its `enqueue-posted` anchor row, which then
+              // carries GitHub's retry deadline too — it must gate a repost exactly like an abandoned one.
+              (String(r.outcome ?? "") === "enqueue-abandoned" || String(r.outcome ?? "") === "enqueue-posted") &&
               String(r.method ?? "") === "queue-comment" &&
               parseReviewHead(typeof r.detail === "string" ? r.detail : null) === verifiedHead,
           )
@@ -1144,8 +1156,13 @@ export function makeHandler(deps: {
         // Mergify has not answered YET. Re-posting would duplicate the command while its ack is in
         // flight — resume awaiting the PRIOR command's reply instead. Only past the confirm bound is a
         // still-unanswered command treated as lost and re-posted.
+        // Review #1793: a prior attempt GitHub DEFERRED with a future retry deadline is not awaiting an
+        // ack — waiting out its confirm window would time out into a false `blocked`. Skip the wait so
+        // the queue-state reconcile (a positive Mergify report still parks on `queued`) and then the
+        // retry-deadline gate decide.
+        const priorDeferred = pendingRetryAt !== null && pendingRetryAt > clock();
         const priorAckPending =
-          priorVerdict === "pending" && Number.isFinite(priorAt) && clock() - priorAt < confirmBoundMs;
+          !priorDeferred && priorVerdict === "pending" && Number.isFinite(priorAt) && clock() - priorAt < confirmBoundMs;
         // The comment lookup can be slow (paginated): re-read the head AFTER it, so a push that
         // landed during the lookup can never get a queue command for an unreviewed head (fail closed).
         const headAfterLookup = await boundedRead((signal) => readHeadSha(repo, prNumber, undefined, { signal, throwOnError: true }), lockIoMs);
@@ -1162,12 +1179,43 @@ export function makeHandler(deps: {
                 priorComments.filter((c) => Math.max(Date.parse(c.createdAt), Date.parse(c.updatedAt ?? "") || 0) <= lookupAt),
               )
             : null;
+        // Review #1793: a `merged` report is evidence only when a FRESH, cancellable GitHub read
+        // confirms the PR merged — the ONE verification every queue-state reconcile goes through, so
+        // a stale merged report (1 s timestamp skew) or a cached OPEN snapshot can never decide it.
+        const verifyMergedReport = async (state: MergifyQueueState): Promise<MergifyQueueState> => {
+          if (state.kind !== "merged") return state;
+          const budget = invocationDeadline - clock();
+          if (budget <= 0) return { kind: "unknown" };
+          const live = classifyPrLiveness(
+            await boundedRead(
+              (signal) =>
+                withGithubCancel(signal, () =>
+                  deps.readPrState ? deps.readPrState(repo, prNumber) : fetchPrState(repo, prNumber, token, { fresh: true }),
+                ),
+              phaseCappedTimeoutMs(lockIoMs, budget),
+            ).catch(() => null),
+          );
+          return live === "merged" ? state : { kind: "unknown" };
+        };
         const queueStateNow: MergifyQueueState =
           priorEnqueue !== undefined && priorComments !== null && !alreadyQueued && !priorAckPending
-            ? mergifyQueueState(priorComments, String(priorEnqueue?.at ?? ""))
+            ? await verifyMergedReport(mergifyQueueState(priorComments, String(priorEnqueue?.at ?? "")))
             : unscoped !== null && unscoped.kind === "queued"
             ? unscoped
             : { kind: "unknown" };
+        // Issue #1241: Mergify's current queue state for an escalation, scoped to `since` (bounded read;
+        // an unreadable lookup is `unknown`, never "not queued").
+        // `since` undefined = no enqueue of ours to scope to: read the newest report unscoped; a
+        // `merged` report counts only when the fresh GitHub read confirms the merge (review #1793).
+        const currentQueueState = async (since: string | undefined): Promise<MergifyQueueState> => {
+          // Capped against the shared invocation deadline (review #1793): after the retries and the
+          // confirmation wait this read (plus the merged verification) must still leave time to persist.
+          const budget = invocationDeadline - clock();
+          if (budget <= 0) return { kind: "unknown" };
+          const cs = await boundedRead((signal) => readComments(repo, prNumber, signal), phaseCappedTimeoutMs(lockIoMs, budget)).catch(() => null);
+          if (cs === null) return { kind: "unknown" };
+          return verifyMergedReport(mergifyQueueState(cs, since));
+        };
         if (priorComments === null) {
           // The comment lookup is unreadable: never post blind — a prior same-head command may be
           // awaiting its reply, or a maintainer may already have queued the PR (review #1220).
@@ -1200,12 +1248,20 @@ export function makeHandler(deps: {
           if (v.kind === "confirmed") {
             outcome = "queued";
             detail = `already enqueued for this head (Mergify confirmed: ${v.detail}) ${reviewHeadToken(verifiedHead ?? "")}`;
-          } else {
+          } else if (v.kind === "rejected") {
             outcome = "blocked";
-            detail =
-              v.kind === "rejected"
-                ? `Mergify rejected the enqueue command "${comment}": ${v.detail}`
-                : `posted "${comment}" but ${v.detail}, so the PR is not confirmed to be in the merge queue`;
+            detail = `Mergify rejected the enqueue command "${comment}": ${v.detail}`;
+          } else {
+            // Issue #1241 (replay path): mirror the fresh-post path — re-read Mergify's status before
+            // escalating, so a PR Mergify queued during the wait is not falsely escalated.
+            const state = await currentQueueState(String(priorEnqueue?.at ?? ""));
+            if (state.kind === "queued" || state.kind === "merged") {
+              outcome = "queued";
+              detail = `already enqueued for this head (${state.detail}) ${reviewHeadToken(verifiedHead ?? "")}`;
+            } else {
+              outcome = "blocked";
+              detail = `posted "${comment}" but ${v.detail}, so the PR is not confirmed to be in the merge queue; ${describeQueueState(state)}`;
+            }
           }
         } else if (queueStateNow.kind === "queued" || queueStateNow.kind === "merged") {
           // Never post a second `@mergifyio queue` while the PR is already in the queue (issue
@@ -1313,7 +1369,16 @@ export function makeHandler(deps: {
             if (!postOutcome.ok && "deferred" in postOutcome) {
               // Not a known failure: defer to a later pass. An UNCERTAIN post keeps its write-ahead row
               // (`enqueue-posted`) as the anchor so reconciliation finds it instead of a blind repost.
-              if (!postOutcome.uncertain) {
+              if (postOutcome.uncertain) {
+                // Issue #1241: keep the anchor row (`enqueue-posted`) but persist GitHub's advertised
+                // retry deadline on it, so a later pass never reposts before the rate-limit reset.
+                if (postOutcome.retryAt !== null) {
+                  await app.data
+                    .table("merges", "id")
+                    .update(Number(enqueueRowId), { detail: `${enqueueRow("").detail}${retryAtToken(postOutcome.retryAt)}` })
+                    .catch(() => undefined);
+                }
+              } else {
                 await app.data
                   .table("merges", "id")
                   .update(Number(enqueueRowId), {
@@ -1361,8 +1426,19 @@ export function makeHandler(deps: {
                   detail: `post failed: "${comment}" — ${failReason} ${reviewHeadToken(verifiedHead ?? "")}`,
                 })
                 .catch(() => undefined);
-              outcome = "blocked";
-              detail = `failed to post enqueue comment "${comment}": ${failReason}`;
+              // Issue #1241: the escalation must reflect the REAL queue state — a maintainer (or a
+              // landed-but-unacknowledged earlier command) may have queued the PR meanwhile.
+              // Review #1793: the failed POST is not an enqueue, so it must not be the cutoff — a report
+              // that predates it (a maintainer queueing during the head lookup, an earlier dequeue) is
+              // the real state. Scope to the last ACTUAL same-head enqueue, else read unscoped.
+              const state = await currentQueueState(priorEnqueue !== undefined ? String(priorEnqueue.at ?? "") : undefined);
+              if (state.kind === "queued" || state.kind === "merged") {
+                outcome = "queued";
+                detail = `already in the Mergify queue (${state.detail}) although posting "${comment}" failed: ${failReason} ${reviewHeadToken(verifiedHead ?? "")}`;
+              } else {
+                outcome = "blocked";
+                detail = `failed to post enqueue comment "${comment}": ${failReason}; ${describeQueueState(state)}`;
+              }
             } else {
               // Never ASSUME the enqueue took (issue #1165): confirm it from Mergify's reply, and escalate
               // with the specific reason now rather than after the 1 h landing timeout.
@@ -1378,12 +1454,20 @@ export function makeHandler(deps: {
               if (v.kind === "confirmed") {
                 outcome = "queued";
                 detail = `enqueued via "${comment}" (Mergify confirmed: ${v.detail}) ${reviewHeadToken(verifiedHead ?? "")}`;
-              } else {
+              } else if (v.kind === "rejected") {
                 outcome = "blocked";
-                detail =
-                  v.kind === "rejected"
-                    ? `Mergify rejected the enqueue command "${comment}": ${v.detail}`
-                    : `posted "${comment}" but ${v.detail}, so the PR is not confirmed to be in the merge queue`;
+                detail = `Mergify rejected the enqueue command "${comment}": ${v.detail}`;
+              } else {
+                // Issue #1241: no acknowledgement in the window — re-read Mergify's status before
+                // escalating, so the question names the actual queue state.
+                const state = await currentQueueState(posted.at);
+                if (state.kind === "queued" || state.kind === "merged") {
+                  outcome = "queued";
+                  detail = `enqueued via "${comment}" (${state.detail}) ${reviewHeadToken(verifiedHead ?? "")}`;
+                } else {
+                  outcome = "blocked";
+                  detail = `posted "${comment}" but ${v.detail}, so the PR is not confirmed to be in the merge queue; ${describeQueueState(state)}`;
+                }
               }
             }
           }
@@ -1667,4 +1751,11 @@ function unboundIntentQuestion(oldBase: string, prNumber: number): string {
     `Dead-end base: a recovery for this PR from '${oldBase}' was recorded by an older merge loop without proof of its replay boundary, ` +
     `so it will not be resumed automatically. Make sure PR #${prNumber} contains only its own commits on top of its current base, then reply to retry.`
   );
+}
+
+/** Issue #1241: the escalation clause naming Mergify's actual queue state (never assumed). */
+export function describeQueueState(state: MergifyQueueState): string {
+  return state.kind === "unknown"
+    ? "Mergify's current queue state is unknown (no current status report, or the comments could not be read)"
+    : `Mergify reports the PR ${state.kind === "left" ? "left the queue" : state.kind}: ${state.detail}`;
 }

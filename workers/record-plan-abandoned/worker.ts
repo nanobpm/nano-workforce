@@ -5,7 +5,7 @@
 // pollTasklessPlanTermination, losing the operator's decision. Guarded on the exact incarnation.
 import type { AppJobHandler } from "@nanobpm/urban";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
-import { foldAbandonedPlan, PLAN_LOCK_ABANDONED_OUTCOME, PLAN_READINESS_ABANDONED_OUTCOME } from "../../app/plan.ts";
+import { foldAbandonedPlan, PLAN_CLAIM_CANCELLED_OUTCOME, PLAN_LOCK_ABANDONED_OUTCOME, PLAN_READINESS_ABANDONED_OUTCOME } from "../../app/plan.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
 type In = WorkerInputs["pr.record-plan-abandoned"];
@@ -19,7 +19,9 @@ const handler: AppJobHandler<In> = async (job, app) => {
     throw new Error("record-plan-abandoned: job has no processInstanceKey — cannot guard the incarnation");
   }
   // Issue #1303: the readiness-preflight abandon edge marks its task with abandonReason = "readiness".
-  const outcome = job.variables.abandonReason === "readiness" ? PLAN_READINESS_ABANDONED_OUTCOME : PLAN_LOCK_ABANDONED_OUTCOME;
+  // Issue #1668: the issue-claim cancel edge marks its task with abandonReason = "claim".
+  const reason = job.variables.abandonReason;
+  const outcome = reason === "readiness" ? PLAN_READINESS_ABANDONED_OUTCOME : reason === "claim" ? PLAN_CLAIM_CANCELLED_OUTCOME : PLAN_LOCK_ABANDONED_OUTCOME;
   const changed = await foldAbandonedPlan(app.data, planKey, String(job.processInstanceKey), outcome);
   app.log.info("record-plan-abandoned", { planKey, changed });
   return {};

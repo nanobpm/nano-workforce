@@ -2,7 +2,7 @@
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { after, test } from "node:test";
+import { after, mock, test } from "node:test";
 import { assert, assertEquals, assertStringIncludes } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
 import { createWasmEngineClient, type WasmEngineClient } from "@nanobpm/urban-testkit";
@@ -12,6 +12,9 @@ import {
   applyReviewDecisions,
   approveFollowUp,
   decideFollowUp,
+  FOLLOWUP_AUTO_DISPATCH_REASON,
+  FOLLOWUP_NOT_AGENT_FILED_REASON,
+  issueAgentFiledOrOptedIn,
   FOLLOWUP_MERGE_PROBE_MS,
   FOLLOWUP_REVIEW_ELEMENT,
   type FollowUpGithub,
@@ -27,6 +30,7 @@ import {
   pollFollowUps,
   provenanceNames,
   recordReviewDecisions,
+  FOLLOWUP_OPERATOR_APPROVED_REASON,
   resolveFollowUpPolicy,
   readFollowUpPolicy,
   setFollowUpPolicy,
@@ -94,6 +98,9 @@ function fakeGithub(opts: {
   closedIssues?: number[];
   pullRequests?: number[];
   mergedAt?: string | null;
+  /** Issue #1308: issues filed by a human with no provenance marker (default: agent-filed). */
+  humanIssues?: number[];
+  optedIn?: number[];
 }): Fake {
   const closed: string[] = [];
   const calls = { prTexts: 0 };
@@ -111,6 +118,13 @@ function fakeGithub(opts: {
       async issueState(_repo, n) {
         if ((opts.pullRequests ?? []).includes(n)) return "pull_request";
         return (opts.closedIssues ?? []).includes(n) ? "closed" : "open";
+      },
+      async issueOrigin(_repo, n) {
+        const human = (opts.humanIssues ?? []).includes(n);
+        return {
+          body: human ? "filed by a person" : "x\n<!-- nwf:followup parent=o/r#1 pr=o/r#7 -->",
+          labels: (opts.optedIn ?? []).includes(n) ? ["nwf:auto-dispatch"] : [],
+        };
       },
       async closeIssue(repo, n) {
         closed.push(`${repo}#${n}`);
@@ -208,7 +222,7 @@ test("#1259 policy: run override > repo default > task; merge protocol carries f
 });
 
 test("#1259 decideFollowUp: closed / live / unconfigured skip; dispatch guards fall back to a task", () => {
-  const base = { issueState: "open" as const, liveRun: false, repoConfigured: true, depth: 1, parentCount: 0 };
+  const base = { issueState: "open" as const, liveRun: false, repoConfigured: true, agentFiledOrOptedIn: true, depth: 1, parentCount: 0 };
   assertEquals(decideFollowUp({ ...base, policy: "task" }).status, "review");
   assertEquals(decideFollowUp({ ...base, policy: "dispatch" }).status, "approved");
   assertEquals(decideFollowUp({ ...base, policy: "off" }).status, "listed");
@@ -232,6 +246,174 @@ test("#1259 decideFollowUp: an unreadable state never overrides the local live-r
   assertEquals(decideFollowUp({ ...base, policy: "dispatch" }).status, "review");
   assertEquals(decideFollowUp({ ...base, policy: "task" }).status, "review");
   assertEquals(decideFollowUp({ ...base, policy: "off" }).status, "listed");
+});
+
+test("#1308 decideFollowUp: a human-filed issue without opt-in is never auto-dispatched", () => {
+  const base = { issueState: "open" as const, liveRun: false, repoConfigured: true, depth: 1, parentCount: 0, policy: "dispatch" as const };
+  assertEquals(decideFollowUp({ ...base, agentFiledOrOptedIn: false }), { status: "review", reason: FOLLOWUP_NOT_AGENT_FILED_REASON });
+  assertEquals(decideFollowUp(base).status, "review");
+  assertEquals(decideFollowUp({ ...base, agentFiledOrOptedIn: true }), { status: "approved", reason: FOLLOWUP_AUTO_DISPATCH_REASON });
+  assert(issueAgentFiledOrOptedIn({ body: "<!-- nwf:followup parent=o/r#1 branch=feat/x run=x -->", labels: [] }));
+  assert(issueAgentFiledOrOptedIn({ body: "", labels: ["NWF:Auto-Dispatch"] }));
+  assert(!issueAgentFiledOrOptedIn({ body: "nwf:followup mentioned in prose", labels: ["bug"] }));
+});
+
+test("#1308 dispatch policy: a human-filed linked issue goes to review unless opted in", async () => {
+  await withData(async (data) => {
+    await seedMergedPr(data, 7);
+    setFollowUpPolicy(data, "o/r#7", "dispatch");
+    const fake = fakeGithub({ body: "Follow-up: #12, #13, #14", humanIssues: [12, 13], optedIn: [13] });
+    const { deps: d, started } = deps(fake);
+    await pollFollowUps(data, d);
+    assertEquals(started.map((x) => x.split("@")[0]), ["o/r#13", "o/r#14"]);
+    const by = Object.fromEntries(followUpsForPr(data, "o/r#7").map((x) => [x.issue_ref, x.status]));
+    assertEquals(by, { "o/r#12": "review", "o/r#13": "dispatched", "o/r#14": "dispatched" });
+  });
+});
+
+test("#1308 an auto-approved follow-up re-checks the repo config at dispatch: auto-dispatch off / repo not enabled never start", async () => {
+  await withData(async (data) => {
+    await seedMergedPr(data, 7);
+    let policyReads = 0;
+    const fake = fakeGithub({ body: "Follow-up: #12" });
+    // Harvest sees the repo default `dispatch`; by the dispatch stage the config was switched off.
+    const { deps: d, started } = deps(fake, { repoPolicy: async () => (policyReads++ === 0 ? "dispatch" : "off") });
+    await pollFollowUps(data, d);
+    assertEquals(started, []);
+    assertEquals(followUpsForPr(data, "o/r#7")[0]?.status, "review");
+  });
+  await withData(async (data) => {
+    await seedMergedPr(data, 7);
+    let configuredReads = 0;
+    const fake = fakeGithub({ body: "Follow-up: #12" });
+    const { deps: d, started } = deps(fake, { repoPolicy: async () => "dispatch", repoConfigured: () => configuredReads++ === 0 });
+    await pollFollowUps(data, d);
+    assertEquals(started, []);
+    assertEquals(followUpsForPr(data, "o/r#7")[0]?.status, "skipped");
+  });
+});
+
+test("#1308 a legacy approval (reason NULL) is re-checked, and requeueing reopens a COMPLETED review task", async () => {
+  await withData(async (data) => {
+    await seedMergedPr(data, 7);
+    const fake = fakeGithub({ body: "Follow-up: #12, #13" });
+    let policy = "task";
+    const { deps: d, started, instances } = deps(fake, { repoPolicy: async () => policy });
+    await pollFollowUps(data, d);
+    assertEquals(instances.length, 1);
+    // The operator dispatched both; #13 then reverts to a pre-#1308 policy approval (reason NULL).
+    recordReviewDecisions(data, "o/r#7", { dispatch: "#12, #13", hold: "", close: "" }, NOW);
+    data.source().db.run("UPDATE followups SET reason = NULL WHERE issue_ref = 'o/r#13'");
+    policy = "off";
+    await pollFollowUps(data, d);
+    // The operator's approval still starts; the ambiguous legacy row fails closed back to review.
+    assertEquals(started.map((x) => x.split("@")[0]), ["o/r#12"]);
+    assertEquals(followUpsForPr(data, "o/r#7").find((r) => r.issue_ref === "o/r#13")?.status, "review");
+    // The completed review task was reopened, so the requeued row gets a fresh human task (once).
+    await pollFollowUps(data, d);
+    await pollFollowUps(data, d);
+    assertEquals(instances.length, 2);
+  });
+});
+
+test("#1308 a skip probe that outlives its deadline never requeues a row dispatched meanwhile", async () => {
+  await withData(async (data) => {
+    await seedMergedPr(data, 7);
+    const fake = fakeGithub({ body: "Follow-up: #12" });
+    let policy = "task";
+    let releaseSlow: ((v: string) => void) | undefined;
+    const { deps: d } = deps(fake, {
+      repoPolicy: async () => (policy === "slow" ? new Promise<string>((r) => { releaseSlow = r; }) : policy),
+    });
+    await pollFollowUps(data, d);
+    recordReviewDecisions(data, "o/r#7", { dispatch: "#12", hold: "", close: "" }, NOW);
+    data.source().db.run("UPDATE followups SET reason = NULL WHERE issue_ref = 'o/r#12'");
+    policy = "slow";
+    mock.timers.enable({ apis: ["setTimeout"] });
+    try {
+      const pass = pollFollowUps(data, d);
+      for (let i = 0; i < 50 && releaseSlow === undefined; i++) await new Promise((r) => setImmediate(r));
+      mock.timers.tick(60_000);
+      await pass;
+    } finally {
+      mock.timers.reset();
+    }
+    // A later pass dispatched the row; the timed-out probe's continuation then resolves "off".
+    data.source().db.run("UPDATE followups SET status = 'dispatched' WHERE issue_ref = 'o/r#12'");
+    releaseSlow?.("off");
+    for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r));
+    assertEquals(followUpsForPr(data, "o/r#7")[0]?.status, "dispatched");
+  });
+});
+
+test("#1308 one issue named by two merged PRs in the same pass is dispatched exactly once", async () => {
+  await withData(async (data) => {
+    await seedMergedPr(data, 7);
+    await seedMergedPr(data, 8);
+    const fake = fakeGithub({ body: "Follow-up: #12" });
+    const { deps: d, started } = deps(fake, { repoPolicy: async () => "dispatch" });
+    await pollFollowUps(data, d);
+    await pollFollowUps(data, d);
+    assertEquals(started.length, 1);
+  });
+});
+
+test("#1308 a stale pr.followups-apply delivery (not the CURRENT review instance) never moves rows", async () => {
+  await withData(async (data) => {
+    await seedMergedPr(data, 7);
+    const fake = fakeGithub({ body: "Follow-up: #12" });
+    const { deps: d } = deps(fake, { repoPolicy: async () => "task" });
+    await pollFollowUps(data, d);
+    const key = data.source().db.all<{ review_process_key: string }>("SELECT review_process_key FROM followup_harvests WHERE pr_key = 'o/r#7'")[0]?.review_process_key;
+    // A different (old) instance's redelivery is rejected; the current one applies; a replay of it is a no-op.
+    assertEquals(recordReviewDecisions(data, "o/r#7", { dispatch: "", hold: "#12", close: "" }, NOW, "999"), { approved: 0, held: 0, close: 0 });
+    assertEquals(followUpsForPr(data, "o/r#7")[0]?.status, "review");
+    assertEquals(recordReviewDecisions(data, "o/r#7", { dispatch: "#12", hold: "", close: "" }, NOW, String(key)), { approved: 1, held: 0, close: 0 });
+    assertEquals(recordReviewDecisions(data, "o/r#7", { dispatch: "", hold: "#12", close: "" }, NOW, String(key)), { approved: 0, held: 0, close: 0 });
+  });
+});
+
+test("#1308 the dispatch-time policy check uses the fail-closed dispatchRepoPolicy read, not the cached one", async () => {
+  await withData(async (data) => {
+    await seedMergedPr(data, 7);
+    const fake = fakeGithub({ body: "Follow-up: #12" });
+    const { deps: d, started } = deps(fake, {
+      repoPolicy: async () => "dispatch",
+      dispatchRepoPolicy: async () => {
+        throw new Error("unreadable");
+      },
+    });
+    await pollFollowUps(data, d);
+    assertEquals(started, []);
+    assertEquals(followUpsForPr(data, "o/r#7")[0]?.status, "approved");
+  });
+});
+
+test("#1308 a FAILED start does not block a sibling approval of the same issue in the same pass", async () => {
+  await withData(async (data) => {
+    await seedMergedPr(data, 7);
+    await seedMergedPr(data, 8);
+    const fake = fakeGithub({ body: "Follow-up: #12" });
+    const started: string[] = [];
+    let calls = 0;
+    let failing = false;
+    const { deps: d } = deps(fake, {
+      repoPolicy: async () => "task",
+      dispatch: {
+        async start(ref: string) {
+          if (failing && calls++ === 0) throw new Error("admission refused");
+          started.push(ref);
+        },
+      },
+    });
+    await pollFollowUps(data, d);
+    // Two merged PRs' rows for the same issue are both operator-approved before the next pass.
+    data.source().db.run("UPDATE followups SET status = 'approved', reason = ? WHERE issue_ref = 'o/r#12'", [FOLLOWUP_OPERATOR_APPROVED_REASON]);
+    assertEquals(data.source().db.all("SELECT 1 FROM followups WHERE status = 'approved'").length, 2);
+    failing = true;
+    await pollFollowUps(data, d);
+    assertEquals(started, ["o/r#12"]);
+  });
 });
 
 test("#1259 applyReviewDecisions: an unnamed ref is HELD, never silently dispatched", () => {
@@ -1057,6 +1239,18 @@ test("#1259 a re-seeded feature run (pr_key reset) freezes the previous run's po
   });
 });
 
+test("#1308 a restart freezes the previous run's policy onto an ALREADY-HARVESTED PR (pending approvals keep it)", async () => {
+  await withData(async (data) => {
+    await seedFeature(data, 12, 7);
+    data.source().db.run("INSERT INTO followup_harvests (pr_key, harvested_at) VALUES ('o/r#7', '2026-01-01T00:00:00Z')");
+    const { deps: d } = deps(fakeGithub({}));
+    const starter = defaultFollowUpStarter(data, d.engine, async (_repo, base) => base, undefined, async () => ({ probes: [] }));
+    await starter.start("o/r#12", "main", false, true);
+    setFollowUpPolicy(data, "o/r#12", "dispatch"); // the restart's override must not leak to the harvested PR
+    assertEquals(readFollowUpPolicy(data, ["o/r#7", "o/r#12"]), null);
+  });
+});
+
 test("#1259 an unreadable repo policy fails the harvest (retried) instead of recording a default", async () => {
   await withData(async (data) => {
     await seedMergedPr(data);
@@ -1173,5 +1367,30 @@ test("#1765 review: a restart records a prior PR whose harvest was SKIPPED, but 
     await recordPriorRunPr(data, { feature_key: "o/r#1", pr_key: "o/r#9", base_branch: "main" });
     await recordPriorRunPr(data, { feature_key: "o/r#2", pr_key: "o/r#8", base_branch: "main" });
     assertEquals(db.all<{ pr_key: string }>("SELECT pr_key FROM followup_prior_runs ORDER BY pr_key").map((r) => r.pr_key), ["o/r#9"]);
+  });
+});
+
+// ── Issue #1389 ────────────────────────────────────────────────────────────────────────────────
+
+test("#1389 a missing reference whose state read THROWS is isolated: its two valid siblings are still harvested", async () => {
+  await withData(async (data) => {
+    await seedMergedPr(data, 7);
+    await seedFeature(data, 1, 7);
+    setFollowUpPolicy(data, "o/r#1", "task");
+    const fake = fakeGithub({ body: "Closes #1\nFollow-up: #13\nFollow-up: #99999\nFollow-up: #14" });
+    const inner = fake.github.issueState;
+    fake.github.issueState = async (repo, n) => {
+      if (n === 99999) throw new Error("HTTP 404 Not Found");
+      return inner(repo, n);
+    };
+    const logs: string[] = [];
+    const { deps: d } = deps(fake);
+    await pollFollowUps(data, { ...d, log: (m) => logs.push(m) });
+    const refs = followUpsForPr(data, "o/r#7").map((r) => r.issue_ref);
+    assertEquals(refs.includes("o/r#13"), true);
+    assertEquals(refs.includes("o/r#14"), true);
+    assertEquals(refs.includes("o/r#99999"), false);
+    assertEquals(data.source().db.all("SELECT 1 FROM followup_harvests WHERE pr_key = 'o/r#7'").length, 1);
+    assertEquals(logs.some((m) => m.includes("o/r#99999")), true);
   });
 });

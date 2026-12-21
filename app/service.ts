@@ -26,12 +26,12 @@ import { pollGithubTransientIncidents } from "./githubIncidentRevival.ts";
 import { withGithubStage } from "./githubUsage.ts";
 import { refreshIntermittentTests } from "./intermittentTests.ts";
 import { githubClaimIo } from "./issueClaim.ts";
-import { pollIssueClaims } from "./issueClaimStore.ts";
+import { pollIssueClaims, withGraphStepClaimLiveness } from "./issueClaimStore.ts";
 import { type DeliveryOwnerReaders, parentLiveOwner, pollUnownedSkippedFeatures, unownedLabelPatch } from "./issueOwnership.ts";
 import { listIssueComments, retryOutstandingIssuePrLinks } from "./issuePrLink.ts";
 import { pollLineage } from "./lineage.ts";
 import { healFalseMerges } from "./mergedTruth.ts";
-import { loadMergeProtocolChecked, refreshMergeProtocolDiagnostics } from "./mergeProtocol.ts";
+import { dispatchFollowUpPolicyFrom, loadMergeProtocolChecked, loadMergeProtocolOutcome, refreshMergeProtocolDiagnostics } from "./mergeProtocol.ts";
 import { pollMerges } from "./mergeStage.ts";
 import { lookupMissingPr, reconcileMissingPrRows } from "./missingPr.ts";
 import { featureEscalationsOrphanStore, pollOrphanPrSweep, sqlPrReleaseStore } from "./orphanPrSweep.ts";
@@ -115,6 +115,8 @@ async function pollGithubFollowUps(data: DataLayer, engine: EngineClient, token:
         if (protocol === null) throw new Error(`merge protocol unreadable for ${repo}`);
         return protocol.followUps ?? null;
       },
+      // Dispatch-time re-check: uncached, fail-closed — only a confirmed-absent descriptor is "no policy".
+      dispatchRepoPolicy: async (repo) => dispatchFollowUpPolicyFrom(await loadMergeProtocolOutcome(repo, token), repo),
       planDelivery: (plan) => derivePlanDelivery(data, plan),
       dispatch: defaultFollowUpStarter(
         data,
@@ -288,7 +290,7 @@ async function pollOncePass(
     await withGithubStage("issue-claims", () =>
       pollIssueClaims(data, {
         io: githubClaimIo(token),
-        liveness: repoLockDeps(data, engine, engineRest).liveness,
+        liveness: withGraphStepClaimLiveness(data, repoLockDeps(data, engine, engineRest).liveness),
         issueState: (repo, n) => fetchClaimTargetState(repo, n, token),
       }),
     );

@@ -31,13 +31,14 @@ export function readFollowUpPolicy(data: DataLayer, subjectKeys: readonly (strin
 
 /** Freeze an issue's CURRENT policy onto the PR its previous run produced but that is not yet
  *  harvested (issue #1259 review), so a restart's set/clear of the issue-keyed override can never
- *  re-policy an earlier run's PR. Called by the feature re-seed (`startFeature`) right before it nulls
+ *  re-policy an earlier run's PR (harvested or not). Called by the feature re-seed (`startFeature`) right before it nulls
  *  `pr_key` — the one point every restart door passes through — so callers set/clear the issue-keyed
  *  override only AFTER admission. An existing PR-keyed row (a convergence-loop override or an earlier
  *  freeze) is never overwritten. Uses the table API only (no raw datasource). */
 export async function freezeFollowUpPolicyOntoPr(data: DataLayer, subjectKey: string, prKey: string | null | undefined): Promise<void> {
   if (!prKey || prKey.toLowerCase() === subjectKey.toLowerCase()) return;
-  if (await data.table("followup_harvests", "pr_key").get(prKey)) return;
+  // A harvested PR is frozen too (PR #1820 review): its approved follow-ups may still be awaiting
+  // dispatch, and the dispatch-time check reads this PR-keyed row before the parent's override.
   const policies = data.table("followup_policies", "subject_key");
   if (await policies.get(prKey)) return;
   const row = await policies.get(subjectKey);

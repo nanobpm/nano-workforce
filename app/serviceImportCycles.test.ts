@@ -194,31 +194,58 @@ function topLevelReads(file: string, src: string, names: ReadonlySet<string>): s
       !(ts.getCombinedModifierFlags(n) & ts.ModifierFlags.Static) &&
       ts.isClassLike(n.parent) &&
       !constructedNow(n.parent));
-  // Bodies of same-file functions called during module evaluation (`function init() { return B }
-  // export const A = init();`) run eagerly too; each is followed once.
+  // Code of same-file functions called during module evaluation (`function init() { return B }
+  // export const A = init();`) runs eagerly too — the body AND its default-parameter expressions.
+  // Likewise `new K()` of a same-file class (declared at top level or inside an eagerly walked
+  // function body) runs its constructor and instance field initialisers. Each is followed once.
   const followed = new Set<ts.Node>();
-  const localCallee = (call: ts.CallExpression | ts.NewExpression): ts.Node | undefined => {
-    let e: ts.Expression = call.expression;
-    while (ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isNonNullExpression(e)) e = e.expression;
-    if (!ts.isIdentifier(e)) return undefined;
-    for (const d of checker.getSymbolAtLocation(e)?.declarations ?? []) {
-      if (d.getSourceFile() !== progSf) continue;
-      if (ts.isFunctionDeclaration(d) && d.body) return d.body;
-      if (ts.isVariableDeclaration(d) && d.initializer) {
-        const init = d.initializer;
-        if ((ts.isArrowFunction(init) || ts.isFunctionExpression(init)) && init.body) return init.body;
+  const fnParts = (f: ts.SignatureDeclaration & { body?: ts.Node }): ts.Node[] => {
+    const parts: ts.Node[] = [];
+    // The whole parameter, not just its top-level initializer: a destructuring pattern's nested
+    // defaults (`{ x = B } = {}`, `[y = B]`) and computed keys (`{ [B]: z }`) run at the call too.
+    parts.push(...f.parameters);
+    if (f.body) parts.push(f.body);
+    return parts;
+  };
+  const classParts = (cls: ts.ClassLikeDeclaration): ts.Node[] => {
+    const parts: ts.Node[] = [];
+    for (const m of cls.members) {
+      if (ts.isConstructorDeclaration(m)) parts.push(...fnParts(m));
+      else if (
+        ts.isPropertyDeclaration(m) &&
+        m.initializer &&
+        !(ts.getCombinedModifierFlags(m) & ts.ModifierFlags.Static)
+      ) {
+        parts.push(m.initializer);
       }
     }
-    return undefined;
+    return parts;
+  };
+  const localCallee = (call: ts.CallExpression | ts.NewExpression): ts.Node[] => {
+    let e: ts.Expression = call.expression;
+    while (ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isNonNullExpression(e)) e = e.expression;
+    if (!ts.isIdentifier(e)) return [];
+    const isNew = ts.isNewExpression(call);
+    for (const d of checker.getSymbolAtLocation(e)?.declarations ?? []) {
+      if (d.getSourceFile() !== progSf) continue;
+      if (ts.isFunctionDeclaration(d) && d.body) return fnParts(d);
+      if (isNew && ts.isClassDeclaration(d)) return classParts(d);
+      if (ts.isVariableDeclaration(d) && d.initializer) {
+        const init = d.initializer;
+        if ((ts.isArrowFunction(init) || ts.isFunctionExpression(init)) && init.body) return fnParts(init);
+        if (isNew && ts.isClassExpression(init)) return classParts(init);
+      }
+    }
+    return [];
   };
   const walk = (n: ts.Node): void => {
     // `declare …` is erased entirely by Node's type stripping.
     if (ts.canHaveModifiers(n) && ts.getModifiers(n)?.some((m) => m.kind === ts.SyntaxKind.DeclareKeyword)) return;
     if (ts.isCallExpression(n) || ts.isNewExpression(n)) {
-      const body = localCallee(n);
-      if (body !== undefined && !followed.has(body)) {
-        followed.add(body);
-        walk(body);
+      for (const part of localCallee(n)) {
+        if (followed.has(part)) continue;
+        followed.add(part);
+        walk(part);
       }
     }
     // A class `extends X` heritage expression is a runtime read even though TS models it as a
@@ -405,4 +432,37 @@ test("the cycle guard flags immediately constructed classes but not declared one
   assertEquals(reads(`${pre}new (class { constructor() { B; } })();\n`).length, 1);
   assertEquals(reads(`${pre}const K = class { value = B; };\n`), []);
   assertEquals(reads(`${pre}declare class C { [B](): void; }\n`), []);
+});
+
+test("the cycle guard sees default parameters of eagerly called functions (#1773)", () => {
+  const pre = `import { B } from "./b.ts";\n`;
+  assertEquals(reads(`${pre}function init(x = B) { return x; }\nexport const A = init();\n`).length, 1);
+  assertEquals(reads(`${pre}const init = (x = B) => x;\nexport const A = init();\n`).length, 1);
+  assertEquals(reads(`${pre}export const A = ((x = B) => x)();\n`).length, 1);
+  // destructured binding defaults and computed keys run at the call as well
+  assertEquals(reads(`${pre}function init({ x = B } = {}) { return x; }\nexport const A = init();\n`).length, 1);
+  assertEquals(reads(`${pre}const init = ([y = B] = []) => y;\nexport const A = init();\n`).length, 1);
+  assertEquals(reads(`${pre}function init({ [B]: z } = {}) { return z; }\nexport const A = init();\n`).length, 1);
+  assertEquals(reads(`${pre}class K { constructor({ x = B } = {}) {} }\nexport const A = new K();\n`).length, 1);
+  // a destructured property merely named like the import is not a read
+  assertEquals(reads(`${pre}function init({ B: y } = { B: 1 }) { return y; }\nexport const A = init();\n`), []);
+  // an uncalled function's default parameter stays deferred
+  assertEquals(reads(`${pre}export const A = 1;\nfunction later(x = B) { return x; }\n`), []);
+});
+
+test("the cycle guard sees initialisers of locally declared classes constructed eagerly (#1773)", () => {
+  const pre = `import { B } from "./b.ts";\n`;
+  assertEquals(reads(`${pre}class K { v = B; }\nexport const A = new K();\n`).length, 1);
+  assertEquals(reads(`${pre}const K = class { constructor(x = B) {} };\nexport const A = new K();\n`).length, 1);
+  assertEquals(
+    reads(`${pre}function init() { class K { v = B; } return new K(); }\nexport const A = init();\n`).length,
+    1,
+  );
+  assertEquals(
+    reads(`${pre}function init() { class K { static s = B; } return K; }\nexport const A = init();\n`).length,
+    1,
+  );
+  assertEquals(reads(`${pre}function init() { class K { constructor() { B; } } return new K(); }\nexport const A = init();\n`).length, 1);
+  // declared but never constructed: instance initialisers stay deferred
+  assertEquals(reads(`${pre}export const A = 1;\nclass K { v = B; }\nfunction make() { return new K(); }\n`), []);
 });
