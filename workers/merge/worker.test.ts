@@ -3151,22 +3151,35 @@ for (const [name, replies, want] of [
       // Make the first delivery look like a crash: only the write-ahead row is left.
       stores.merges.splice(0, stores.merges.length, posted);
       const postedAt = Date.parse(String(posted?.at));
-      let reads = 0;
-      // An ADVANCING clock with ~20ms of the prior confirm window left, so the replayed wait times out.
-      const skew = postedAt + 59_980 - Date.now();
+      // An injected clock with 20ms of the prior confirm window left; the injected sleep advances it,
+      // so the replayed wait deterministically times out (no wall-clock race).
+      const deadline = postedAt + 60_000;
+      let t = deadline - 20;
+      let afterTimeout = false;
       const h = makeHandler({
         readReview: async () => ({ body: "lgtm", commitId: "abcdef1234567" }),
         readHeadSha: async () => "abcdef1234567",
-        // Nothing during the ack wait; afterwards a Mergify status report (when `replies`).
-        readComments: async () =>
-          replies && ++reads > 3 ? [mergifyReply('<!-- {"state": "queued"} -->\n### Waiting for checks')] : (reads++, []),
-        enqueueConfirm: { timeoutMs: 60_000, pollMs: 5, now: () => Date.now() + skew },
+        // Nothing until the ack wait has TIMED OUT; only then a Mergify status report (when `replies`),
+        // so `queued` can come only from the post-timeout reconciliation, never from the ack wait.
+        readComments: async () => {
+          if (t >= deadline) afterTimeout = true;
+          return replies && afterTimeout ? [mergifyReply('<!-- {"state": "queued"} -->\n### Waiting for checks')] : [];
+        },
+        enqueueConfirm: {
+          timeoutMs: 60_000,
+          pollMs: 5,
+          now: () => t,
+          sleep: async (ms: number) => {
+            t += Math.max(ms, 1);
+          },
+        },
       });
       const out = (await h(job, app)) as Record<string, unknown>;
       assertEquals(out.mergeStatus, want, JSON.stringify(out));
       if (want === "blocked") assertEquals(String(out.question).includes("queue state is unknown"), true, String(out.question));
       const posts = calls.filter((c) => /\/issues\/\d+\/comments$/.test(c.url) && c.method === "POST");
       assertEquals(posts.length, 1, "no repost");
+      assertEquals(afterTimeout, true, "the ack wait timed out before the reconciliation read");
     });
   });
 }
