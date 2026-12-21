@@ -1050,8 +1050,13 @@ export function makeHandler(deps: {
         // Mergify has not answered YET. Re-posting would duplicate the command while its ack is in
         // flight — resume awaiting the PRIOR command's reply instead. Only past the confirm bound is a
         // still-unanswered command treated as lost and re-posted.
+        // Review #1793: a prior attempt GitHub DEFERRED with a future retry deadline is not awaiting an
+        // ack — waiting out its confirm window would time out into a false `blocked`. Skip the wait so
+        // the queue-state reconcile (a positive Mergify report still parks on `queued`) and then the
+        // retry-deadline gate decide.
+        const priorDeferred = pendingRetryAt !== null && pendingRetryAt > clock();
         const priorAckPending =
-          priorVerdict === "pending" && Number.isFinite(priorAt) && clock() - priorAt < confirmBoundMs;
+          !priorDeferred && priorVerdict === "pending" && Number.isFinite(priorAt) && clock() - priorAt < confirmBoundMs;
         // The comment lookup can be slow (paginated): re-read the head AFTER it, so a push that
         // landed during the lookup can never get a queue command for an unreviewed head (fail closed).
         const headAfterLookup = await boundedRead((signal) => readHeadSha(repo, prNumber, undefined, { signal, throwOnError: true }), lockIoMs);

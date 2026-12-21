@@ -3025,6 +3025,46 @@ test("pr.merge #1241: an uncertain rate-limited post persists GitHub's deadline 
   });
 });
 
+test("pr.merge #1241: a replay INSIDE the confirm window honours the retry deadline, not a false escalation", async () => {
+  const routes = (url: string, init: RequestInit | undefined) => {
+    if (/\/issues\/\d+\/comments$/.test(url) && (init?.method ?? "GET").toUpperCase() === "POST") {
+      return new Response(JSON.stringify({ message: "You have exceeded a secondary rate limit." }), {
+        status: 429,
+        statusText: "Too Many Requests",
+        headers: { "retry-after": "3600" },
+      });
+    }
+    return mergifyRoutes(url);
+  };
+  await withGithub(routes, async (calls) => {
+    const { app } = fakeApp();
+    let reads = 0;
+    const h = makeHandler({
+      readReview: async () => ({ body: "lgtm", commitId: "abcdef1234567" }),
+      readHeadSha: async () => "abcdef1234567",
+      readComments: async () => {
+        if (reads++ > 0) throw new Error("HTTP 502 comments");
+        return [];
+      },
+      // A long confirm bound: the replay below lands well inside the original window.
+      enqueueConfirm: { timeoutMs: 60_000, pollMs: 5 },
+      enqueueRetry: { sleep: async () => {} },
+    });
+    assertEquals(((await h(job7(), app)) as Record<string, unknown>).mergeStatus, "retry");
+    const replay = makeHandler({
+      readReview: async () => ({ body: "lgtm", commitId: "abcdef1234567" }),
+      readHeadSha: async () => "abcdef1234567",
+      readComments: async () => [],
+      enqueueConfirm: { timeoutMs: 60_000, pollMs: 5 },
+      enqueueRetry: { sleep: async () => {} },
+    });
+    const again = (await replay(job7(), app)) as Record<string, unknown>;
+    assertEquals(again.mergeStatus, "retry", String(again.question ?? again.mergeDetail ?? ""));
+    assertEquals(again.mergeCooldown, true);
+    assertEquals(calls.filter(isPost).length, 1, "no repost before the rate-limit reset");
+  });
+});
+
 test("pr.merge #1241: a failed post whose PR is already queued reports queued, not a false escalation", async () => {
   let comments: any[] = [];
   const routes = (url: string, init: RequestInit | undefined) => {
