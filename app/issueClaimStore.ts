@@ -312,7 +312,18 @@ export function withGraphStepClaimLiveness(
 ): (runKey: string, instanceKey?: string | null) => Promise<RunLiveness> {
   return async (runKey, instanceKey) => {
     const owner = graphRunKeyOfLock(runKey);
-    if (owner === null) return await base(runKey);
+    if (owner === null) {
+      // A plan relaunch reuses `plan:<planKey>` under a new process instance too (PR #1792 review): a claim
+      // the superseded instance acquired settles even while the replacement is live or waiting in preflight.
+      if (instanceKey && runKey.startsWith(PLAN_CLAIM_RUN_KEY_PREFIX)) {
+        const plans = await data
+          .open()
+          .query<{ process_key: string | number | null }>(`SELECT "process_key" FROM "plans" WHERE "plan_key" = ?`, [runKey.slice(PLAN_CLAIM_RUN_KEY_PREFIX.length)]);
+        const current = plans[0]?.process_key;
+        if (current != null && String(current) !== "" && String(current) !== String(instanceKey)) return "ended";
+      }
+      return await base(runKey);
+    }
     const gv = trackingTargetFor("delivery_graph_runs");
     const rows = await data
       .open()

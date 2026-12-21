@@ -30,3 +30,28 @@ test("a claim with no recorded instance falls back to the run status", async () 
   assert.equal(await live(KEY, null), "live");
   assert.equal(await live(KEY), "live");
 });
+
+// PR #1792 review: `plan:<planKey>` claims are reused by a relaunch too, so the fallback must compare the
+// acquiring instance with `plans.process_key` before delegating to the run-status check.
+function fakePlanData(processKey: string | null): DataLayer {
+  const query = async (sql: string): Promise<unknown[]> => (sql.includes('"plans"') ? [{ process_key: processKey }] : []);
+  // biome-ignore lint/suspicious/noExplicitAny: minimal test double of the DataLayer seam
+  const fake: any = { open: () => ({ query }) };
+  return fake;
+}
+
+test("a plan claim acquired by a superseded plan instance is ended", async () => {
+  const live = withGraphStepClaimLiveness(fakePlanData("200"), base);
+  assert.equal(await live("plan:p1", "100"), "ended");
+});
+
+test("a plan claim held by the current plan instance defers to the run status", async () => {
+  const live = withGraphStepClaimLiveness(fakePlanData("200"), base);
+  assert.equal(await live("plan:p1", "200"), "live");
+  assert.equal(await live("plan:p1", null), "live");
+});
+
+test("a plan claim with no plan row defers to the run status", async () => {
+  const live = withGraphStepClaimLiveness(fakePlanData(null), base);
+  assert.equal(await live("plan:p1", "100"), "live");
+});
