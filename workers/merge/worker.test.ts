@@ -13,7 +13,7 @@ import { reviewHeadToken } from "../../app/reviewWait.ts";
 import { noopLog } from "../../test/log.ts";
 import { withDependencyLock } from "../../app/overlapOrdering.ts";
 import { githubCancelSignal } from "../../app/githubTransient.ts";
-import handler, { makeHandler, readBackstopWithRetry, phaseCappedTimeoutMs, productionCarry } from "./worker.ts";
+import handler, { describeQueueState, makeHandler, readBackstopWithRetry, phaseCappedTimeoutMs, productionCarry } from "./worker.ts";
 
 function fakeApp() {
   const stores: Record<string, Record<string, unknown>[]> = {
@@ -2990,3 +2990,316 @@ test("pr.merge #899: a redelivery after the retarget but before the resolution i
     assertEquals(stores.merges.map((r) => r.outcome), ["dead-end-intent", "dead-end-resolved"]);
   });
 });
+
+// Issue #1241: retry/reconciliation edge cases.
+test("pr.merge #1241: an uncertain rate-limited post persists GitHub's deadline and a later pass never reposts early", async () => {
+  const routes = (url: string, init: RequestInit | undefined) => {
+    if (/\/issues\/\d+\/comments$/.test(url) && (init?.method ?? "GET").toUpperCase() === "POST") {
+      return new Response(JSON.stringify({ message: "You have exceeded a secondary rate limit." }), {
+        status: 429,
+        statusText: "Too Many Requests",
+        headers: { "retry-after": "3600" },
+      });
+    }
+    return mergifyRoutes(url);
+  };
+  await withGithub(routes, async (calls) => {
+    const { app, stores } = fakeApp();
+    let reads = 0;
+    // The pre-post lookup reads fine; the did-it-land probe is unreadable → uncertain deferral.
+    const h = retryHandler(() => {
+      if (reads++ > 0) throw new Error("HTTP 502 comments");
+      return [];
+    });
+    const out = (await h(job7(), app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "retry");
+    const anchor = stores.merges.find((r) => r.outcome === "enqueue-posted");
+    assertEquals(/retry-at=\S+/.test(String(anchor?.detail)), true, String(anchor?.detail));
+    assertEquals(calls.filter(isPost).length, 1);
+    // A later pass, past the confirm bound and with readable (empty) comments, must still wait.
+    await new Promise((r) => setTimeout(r, 50));
+    const again = (await retryHandler(() => [])(job7(), app)) as Record<string, unknown>;
+    assertEquals(again.mergeStatus, "retry");
+    assertEquals(again.mergeCooldown, true);
+    assertEquals(calls.filter(isPost).length, 1, "no repost before the rate-limit reset");
+  });
+});
+
+test("pr.merge #1241: a replay INSIDE the confirm window honours the retry deadline, not a false escalation", async () => {
+  const routes = (url: string, init: RequestInit | undefined) => {
+    if (/\/issues\/\d+\/comments$/.test(url) && (init?.method ?? "GET").toUpperCase() === "POST") {
+      return new Response(JSON.stringify({ message: "You have exceeded a secondary rate limit." }), {
+        status: 429,
+        statusText: "Too Many Requests",
+        headers: { "retry-after": "3600" },
+      });
+    }
+    return mergifyRoutes(url);
+  };
+  await withGithub(routes, async (calls) => {
+    const { app } = fakeApp();
+    let reads = 0;
+    const h = makeHandler({
+      readReview: async () => ({ body: "lgtm", commitId: "abcdef1234567" }),
+      readHeadSha: async () => "abcdef1234567",
+      readComments: async () => {
+        if (reads++ > 0) throw new Error("HTTP 502 comments");
+        return [];
+      },
+      // A long confirm bound: the replay below lands well inside the original window.
+      enqueueConfirm: { timeoutMs: 60_000, pollMs: 5 },
+      enqueueRetry: { sleep: async () => {} },
+    });
+    assertEquals(((await h(job7(), app)) as Record<string, unknown>).mergeStatus, "retry");
+    const replay = makeHandler({
+      readReview: async () => ({ body: "lgtm", commitId: "abcdef1234567" }),
+      readHeadSha: async () => "abcdef1234567",
+      readComments: async () => [],
+      enqueueConfirm: { timeoutMs: 60_000, pollMs: 5 },
+      enqueueRetry: { sleep: async () => {} },
+    });
+    const again = (await replay(job7(), app)) as Record<string, unknown>;
+    assertEquals(again.mergeStatus, "retry", String(again.question ?? again.mergeDetail ?? ""));
+    assertEquals(again.mergeCooldown, true);
+    assertEquals(calls.filter(isPost).length, 1, "no repost before the rate-limit reset");
+  });
+});
+
+// Review #1793: a deferred replay skips the ack wait, so the early queue reconcile must apply the same
+// merged-state liveness check — a stale merged report on an OPEN PR never parks it on `queued`.
+for (const [name, live, want] of [
+  ["a stale merged report on an open PR still honours the retry deadline", "open", "retry"],
+  ["a merged report GitHub confirms parks on queued", "merged", "queued"],
+] as const) {
+  test(`pr.merge #1793: deferred replay — ${name}`, async () => {
+    const routes = (url: string, init: RequestInit | undefined) => {
+      if (/\/issues\/\d+\/comments$/.test(url) && (init?.method ?? "GET").toUpperCase() === "POST") {
+        return new Response(JSON.stringify({ message: "You have exceeded a secondary rate limit." }), {
+          status: 429,
+          statusText: "Too Many Requests",
+          headers: { "retry-after": "3600" },
+        });
+      }
+      return mergifyRoutes(url);
+    };
+    await withGithub(routes, async (calls) => {
+      const { app, stores } = fakeApp();
+      let reads = 0;
+      const h = makeHandler({
+        readReview: async () => ({ body: "lgtm", commitId: "abcdef1234567" }),
+        readHeadSha: async () => "abcdef1234567",
+        readComments: async () => {
+          if (reads++ > 0) throw new Error("HTTP 502 comments");
+          return [];
+        },
+        enqueueConfirm: { timeoutMs: 60_000, pollMs: 5 },
+        enqueueRetry: { sleep: async () => {} },
+      });
+      assertEquals(((await h(job7(), app)) as Record<string, unknown>).mergeStatus, "retry");
+      const prior = [...stores.merges].reverse().find((r) => String(r.outcome ?? "").startsWith("enqueue"));
+      const replay = makeHandler({
+        readReview: async () => ({ body: "lgtm", commitId: "abcdef1234567" }),
+        readHeadSha: async () => "abcdef1234567",
+        readComments: async () => [mergifyReply('<!-- {"state": "merged"} -->\n### Merged', String(prior?.at))],
+        readPrState: async () => ({ merged: live === "merged", state: live }) as any,
+        enqueueConfirm: { timeoutMs: 60_000, pollMs: 5 },
+        enqueueRetry: { sleep: async () => {} },
+      });
+      const again = (await replay(job7(), app)) as Record<string, unknown>;
+      assertEquals(again.mergeStatus, want, JSON.stringify(again));
+      assertEquals(calls.filter(isPost).length, 1, "no repost");
+    });
+  });
+}
+
+test("pr.merge #1241: a failed post whose PR is already queued reports queued, not a false escalation", async () => {
+  let comments: any[] = [];
+  const routes = (url: string, init: RequestInit | undefined) => {
+    if (/\/issues\/\d+\/comments$/.test(url) && (init?.method ?? "GET").toUpperCase() === "POST") {
+      comments = [mergifyReply('<!-- {"state": "queued"} -->\n### Waiting for checks')];
+      return new Response(JSON.stringify({ message: "Unable to create comment because issue is locked." }), { status: 422, statusText: "Unprocessable Entity" });
+    }
+    return mergifyRoutes(url);
+  };
+  await withGithub(routes, async () => {
+    const { app } = fakeApp();
+    const out = (await retryHandler(() => comments)(job7(), app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "queued", JSON.stringify(out));
+  });
+});
+
+test("pr.merge review #1793: reconcile reads past the invocation deadline are skipped (unknown), leaving time to persist", async () => {
+  // The PR IS queued, but the shared invocation budget is already spent when the failed post is
+  // reconciled: the reads must be skipped (not run past the lease) and the outcome still persisted.
+  let comments: any[] = [];
+  let reconcileReads = 0;
+  let posted = false;
+  const routes = (url: string, init: RequestInit | undefined) => {
+    if (/\/issues\/\d+\/comments$/.test(url) && (init?.method ?? "GET").toUpperCase() === "POST") {
+      posted = true;
+      comments = [mergifyReply('<!-- {"state": "queued"} -->\n### Waiting for checks')];
+      return new Response(JSON.stringify({ message: "Unable to create comment because issue is locked." }), { status: 422, statusText: "Unprocessable Entity" });
+    }
+    return mergifyRoutes(url);
+  };
+  await withGithub(routes, async () => {
+    const { app, stores } = fakeApp();
+    const h = makeHandler({
+      readReview: async () => ({ body: "lgtm", commitId: "abcdef1234567" }),
+      readHeadSha: async () => "abcdef1234567",
+      readComments: async () => {
+        if (posted) reconcileReads++;
+        return comments;
+      },
+      invocationBudgetMs: 0,
+      enqueueConfirm: { timeoutMs: 30, pollMs: 5 },
+      enqueueRetry: { sleep: async () => {} },
+    });
+    const out = (await h(job7(), app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "blocked", JSON.stringify(out));
+    assertEquals(String(out.question).includes("queue state is unknown"), true, String(out.question));
+    assertEquals(reconcileReads, 0, "no reconcile read past the invocation deadline");
+    assertEquals(stores.merges.length > 0, true, "outcome persisted");
+  });
+});
+
+test("pr.merge #1241: escalations name the real queue state", async () => {
+  const routes = (url: string, init: RequestInit | undefined) => {
+    if (/\/issues\/\d+\/comments$/.test(url) && (init?.method ?? "GET").toUpperCase() === "POST") {
+      return new Response(JSON.stringify({ message: "Unable to create comment because issue is locked." }), { status: 422, statusText: "Unprocessable Entity" });
+    }
+    return mergifyRoutes(url);
+  };
+  await withGithub(routes, async () => {
+    const { app } = fakeApp();
+    const out = (await retryHandler(() => [])(job7(), app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "blocked");
+    assertEquals(String(out.question).includes("queue state is unknown"), true, String(out.question));
+  });
+  // Posted but never acknowledged: the question names the state instead of assuming.
+  await withGithub(mergifyRoutes, async () => {
+    const { app } = fakeApp();
+    const out = (await retryHandler(() => [])(job7(), app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "blocked");
+    assertEquals(String(out.question).includes("queue state is unknown"), true, String(out.question));
+  });
+});
+
+test("#1241: describeQueueState names each state", () => {
+  assertEquals(describeQueueState({ kind: "left", detail: "dequeued" }).includes("left the queue"), true);
+  assertEquals(describeQueueState({ kind: "unknown" }).includes("unknown"), true);
+});
+
+// Review #1793: the failed POST is not an enqueue, so a Mergify report that PREDATES it is still the
+// real queue state — only an unscoped `merged` (stale on an open PR) is discounted.
+for (const [name, body, want] of [
+  ["a queue report predating the failed POST reports queued", '<!-- {"state": "queued"} -->\n### Waiting for checks', "queued"],
+  ["an earlier dequeue report names the PR as left the queue", '<!-- {"state": "dequeued"} -->\nThe pull request has been dequeued', "left the queue"],
+  ["a stale merged report is unknown, never queued", '<!-- {"state": "merged"} -->\n### Merged', "queue state is unknown"],
+] as const) {
+  test(`pr.merge #1793: failed post — ${name}`, async () => {
+    const old = [mergifyReply(body, new Date(Date.now() - 60_000).toISOString())];
+    const routes = (url: string, init: RequestInit | undefined) => {
+      if (/\/issues\/\d+\/comments$/.test(url) && (init?.method ?? "GET").toUpperCase() === "POST") {
+        return new Response(JSON.stringify({ message: "Unable to create comment because issue is locked." }), { status: 422, statusText: "Unprocessable Entity" });
+      }
+      return mergifyRoutes(url);
+    };
+    await withGithub(routes, async () => {
+      const { app } = fakeApp();
+      // The pre-post lookup sees nothing yet (queued during the head re-read); later reads see the old report.
+      let reads = 0;
+      const out = (await retryHandler(() => (reads++ === 0 ? [] : old))(job7(), app)) as Record<string, unknown>;
+      if (want === "queued") assertEquals(out.mergeStatus, "queued", JSON.stringify(out));
+      else {
+        assertEquals(out.mergeStatus, "blocked", JSON.stringify(out));
+        assertEquals(String(out.question).includes(want), true, String(out.question));
+      }
+    });
+  });
+}
+
+// Review #1793 (closer look): a failed FIRST post (no prior enqueue row) whose comments carry a merged
+// report must still check the live PR — merged → queued; OPEN → blocked as unknown.
+for (const [live, want] of [
+  ["merged", "queued"],
+  ["open", "blocked"],
+] as const) {
+  test(`pr.merge #1793: failed first post with a merged report and a ${live} PR is ${want}`, async () => {
+    const merged = [mergifyReply('<!-- {"state": "merged"} -->\n### Merged', new Date(Date.now() - 60_000).toISOString())];
+    const routes = (url: string, init: RequestInit | undefined) => {
+      if (/\/issues\/\d+\/comments$/.test(url) && (init?.method ?? "GET").toUpperCase() === "POST") {
+        return new Response(JSON.stringify({ message: "Unable to create comment because issue is locked." }), { status: 422, statusText: "Unprocessable Entity" });
+      }
+      return mergifyRoutes(url);
+    };
+    await withGithub(routes, async () => {
+      const { app } = fakeApp();
+      let reads = 0;
+      const h = makeHandler({
+        readReview: async () => ({ body: "lgtm", commitId: "abcdef1234567" }),
+        readHeadSha: async () => "abcdef1234567",
+        readComments: async () => (reads++ === 0 ? [] : merged),
+        readPrState: async () => ({ merged: live === "merged", state: live }) as any,
+        enqueueConfirm: { timeoutMs: 30, pollMs: 5 },
+        enqueueRetry: { sleep: async () => {} },
+      });
+      const out = (await h(job7(), app)) as Record<string, unknown>;
+      assertEquals(out.mergeStatus, want, JSON.stringify(out));
+      if (want === "blocked") assertEquals(String(out.question).includes("queue state is unknown"), true, String(out.question));
+    });
+  });
+}
+
+// Review #1793 (closer look): the crash-redelivery ack wait times out → re-read the queue state too.
+for (const [name, replies, want, reply] of [
+  ["a PR Mergify queued during the wait reports queued", true, "queued", '<!-- {"state": "queued"} -->\n### Waiting for checks'],
+  ["no status report escalates naming the unknown queue state", false, "blocked", ""],
+  // Review #1793: a stale merged report inside the 1 s skew of the post, on a PR GitHub reports OPEN,
+  // is never evidence the PR was queued.
+  ["a stale merged report on an open PR escalates as unknown", true, "blocked", '<!-- {"state": "merged"} -->\n### Merged'],
+  // Review #1793: the PR merged DURING a short replay wait — a fresh GitHub read confirms it.
+  ["a PR that merged during the wait reports queued", true, "queued-merged", '<!-- {"state": "merged"} -->\n### Merged'],
+] as const) {
+  test(`pr.merge #1241: crash redelivery ack timeout — ${name}`, async () => {
+    await withGithub(mergifyRoutes, async (calls) => {
+      const { app, stores } = fakeApp();
+      const job = { variables: { prKey: "acme/widgets#7", repo: "acme/widgets", prNumber: 7 } } as any;
+      await mergifyHandler(() => [])(job, app);
+      const posted = stores.merges.find((r) => r.outcome === "enqueue-posted");
+      // Make the first delivery look like a crash: only the write-ahead row is left.
+      stores.merges.splice(0, stores.merges.length, posted);
+      const postedAt = Date.parse(String(posted?.at));
+      // An injected clock with 20ms of the prior confirm window left; the injected sleep advances it,
+      // so the replayed wait deterministically times out (no wall-clock race).
+      const deadline = postedAt + 60_000;
+      let t = deadline - 20;
+      let afterTimeout = false;
+      const h = makeHandler({
+        readReview: async () => ({ body: "lgtm", commitId: "abcdef1234567" }),
+        readHeadSha: async () => "abcdef1234567",
+        // Nothing until the ack wait has TIMED OUT; only then a Mergify status report (when `replies`),
+        // so `queued` can come only from the post-timeout reconciliation, never from the ack wait.
+        ...(want === "queued-merged" ? { readPrState: async () => (afterTimeout ? { merged: true, state: "merged" } : { merged: false, state: "open" }) as any } : {}),
+        readComments: async () => {
+          if (t >= deadline) afterTimeout = true;
+          return replies && afterTimeout ? [mergifyReply(reply, String(posted?.at))] : [];
+        },
+        enqueueConfirm: {
+          timeoutMs: 60_000,
+          pollMs: 5,
+          now: () => t,
+          sleep: async (ms: number) => {
+            t += Math.max(ms, 1);
+          },
+        },
+      });
+      const out = (await h(job, app)) as Record<string, unknown>;
+      assertEquals(out.mergeStatus, want === "queued-merged" ? "queued" : want, JSON.stringify(out));
+      if (want === "blocked") assertEquals(String(out.question).includes("queue state is unknown"), true, String(out.question));
+      const posts = calls.filter((c) => /\/issues\/\d+\/comments$/.test(c.url) && c.method === "POST");
+      assertEquals(posts.length, 1, "no repost");
+      assertEquals(afterTimeout, true, "the ack wait timed out before the reconciliation read");
+    });
+  });
+}
