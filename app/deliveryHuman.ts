@@ -44,8 +44,8 @@ export const DELIVERY_HUMAN_ELEMENT = "delivery-human-task";
 
 /** True for any user-task element id a delivery-graph `human` node schedules. The S3 static body
  *  (`delivery-human.bpmn`) uses the bare `delivery-human-task` id, but the S4 compiler INLINES the
- *  human body once per node into the one-shot process (embedded sub-processes — call activities are a
- *  no-op on the pinned WASM engine, so a single shared static instance is not reusable), giving each a
+ *  human body once per node into the one-shot process (embedded sub-processes, so each node gets its own
+ *  node-local scope rather than one shared static instance), giving each a
  *  UNIQUE convention id `delivery-human-task__<element>` (and its bounded-timeout escalation twin
  *  `delivery-human-task__<element>__esc`). Exact-membership routing on the bare id would drop these, so
  *  every surface that recognises a delivery human task (completion routing in `agentCompletion.ts`, the

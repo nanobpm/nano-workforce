@@ -8,7 +8,7 @@
 //     with path-qualified errors forwarded verbatim from the validator,
 //   • the trust bound — every node inlines an embedded subProcess whose inner body delegates to an
 //     allowlisted engine-native worker (serviceTask `type`) or user task (human); no scriptTask/
-//     callActivity ever appears (call activities are a no-op on the pinned WASM engine, ADR 0005 S4),
+//     callActivity appears yet (the shared cells don't carry per-node delivery semantics — tracked from #593),
 //   • fan-in / fan-out / multi-root / multi-leaf → explicit parallel gateways,
 //   • humanNodes[] and sideEffects[] extraction.
 import { test } from "node:test";

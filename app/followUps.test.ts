@@ -1175,3 +1175,28 @@ test("#1765 review: a restart records a prior PR whose harvest was SKIPPED, but 
     assertEquals(db.all<{ pr_key: string }>("SELECT pr_key FROM followup_prior_runs ORDER BY pr_key").map((r) => r.pr_key), ["o/r#9"]);
   });
 });
+
+// ── Issue #1389 ────────────────────────────────────────────────────────────────────────────────
+
+test("#1389 a missing reference whose state read THROWS is isolated: its two valid siblings are still harvested", async () => {
+  await withData(async (data) => {
+    await seedMergedPr(data, 7);
+    await seedFeature(data, 1, 7);
+    setFollowUpPolicy(data, "o/r#1", "task");
+    const fake = fakeGithub({ body: "Closes #1\nFollow-up: #13\nFollow-up: #99999\nFollow-up: #14" });
+    const inner = fake.github.issueState;
+    fake.github.issueState = async (repo, n) => {
+      if (n === 99999) throw new Error("HTTP 404 Not Found");
+      return inner(repo, n);
+    };
+    const logs: string[] = [];
+    const { deps: d } = deps(fake);
+    await pollFollowUps(data, { ...d, log: (m) => logs.push(m) });
+    const refs = followUpsForPr(data, "o/r#7").map((r) => r.issue_ref);
+    assertEquals(refs.includes("o/r#13"), true);
+    assertEquals(refs.includes("o/r#14"), true);
+    assertEquals(refs.includes("o/r#99999"), false);
+    assertEquals(data.source().db.all("SELECT 1 FROM followup_harvests WHERE pr_key = 'o/r#7'").length, 1);
+    assertEquals(logs.some((m) => m.includes("o/r#99999")), true);
+  });
+});

@@ -9,6 +9,7 @@
 // rule ({@link shouldRelease}), and the GitHub I/O ({@link githubClaimIo}). The `pr.issue-claim` worker
 // is the single step every entry path drives — never a check copied into each operation.
 
+import type { ClosingIssueRef } from "./github.ts";
 import { fetchClosingIssues, fetchViewerLogin, ISSUE_BODY_TIMEOUT_MS, runGh, sameGithubLogin, useGh } from "./github.ts";
 import { githubFetch } from "./githubTransient.ts";
 
@@ -59,7 +60,7 @@ export interface ClaimIo {
   addAssignee(repo: string, issueNumber: number, login: string): Promise<boolean>;
   removeAssignee(repo: string, issueNumber: number, login: string): Promise<boolean>;
   /** The issues a PR closes on merge (issue #1667: the PR-target claim checks them too); `null` on failure. */
-  closingIssues?(repo: string, prNumber: number): Promise<{ repo: string; number: number }[] | null>;
+  closingIssues?(repo: string, prNumber: number): Promise<ClosingIssueRef[] | null>;
 }
 
 const loginsOf = (j: unknown): string[] | null => {
@@ -500,8 +501,11 @@ export async function claimPr(
     const closing = await io.closingIssues(repo, prNumber);
     const self = closing && closing.length > 0 ? await io.viewerLogin() : null;
     if (closing && self) {
-      for (const c of closing) {
-        const assignees = await io.assignees(c.repo, c.number);
+      // Issue #1787: assignees ride the closingIssuesReferences query; any ref without them is read
+      // concurrently (never one after another), and the FIRST held issue in reference order blocks.
+      const lists = await Promise.all(closing.map((c) => (c.assignees ? Promise.resolve(c.assignees) : io.assignees(c.repo, c.number))));
+      for (const [i, c] of closing.entries()) {
+        const assignees = lists[i] ?? null;
         if (assignees !== null && decideClaim(assignees, self) === "held") {
           return { outcome: "held", holders: assignees, claimedByUs: opts.claimedByUs === true, blocker: `${c.repo}#${c.number}` };
         }

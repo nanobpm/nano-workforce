@@ -107,6 +107,13 @@ export const SPLIT_PARENT_RECHECK_MS = 60 * 60 * 1000;
 export const SPLIT_PARENT_MAX_PER_PASS = 10;
 const lastChecked = new Map<string, number>();
 
+/** One parent claim (#1784): `instanceKey` is null until the raised instance is linked. */
+export interface ParentClaim {
+  claimId: string;
+  at: number;
+  instanceKey: string | null;
+}
+
 export interface SplitParentDeps {
   /** Merged feature runs whose PR's follow-up harvest completed, with their collected follow-ups.
    *  `select` filters/orders/caps the candidate feature keys BEFORE any per-run history is loaded, so a
@@ -135,7 +142,9 @@ export interface SplitParentDeps {
   commentIssue: (repo: string, n: number, body: string) => Promise<void>;
   /** Does any existing comment on the issue contain `marker`? `null` = unreadable (decide nothing). */
   hasComment: (repo: string, n: number, marker: string) => Promise<boolean | null>;
-  engine: Pick<EngineClient, "createInstance">;
+  /** `openUserTasks` decides whether a linked task is still answerable (#1784 review): an answered or
+   *  expired task is never reused. Absent = linked tasks are assumed live (fail closed: no duplicate). */
+  engine: Pick<EngineClient, "createInstance"> & Partial<Pick<EngineClient, "openUserTasks">>;
   /** Durable dedupe of raised operator tasks (keyed on the decision fingerprint). `reserve` is a
    *  write-ahead claim made BEFORE the engine instance is created, so a crash or failed write after
    *  creation can never let a later pass raise a duplicate task; `record` then attaches the created
@@ -144,6 +153,18 @@ export interface SplitParentDeps {
     has(fingerprint: string): Promise<boolean>;
     reserve(fingerprint: string): Promise<void>;
     record(processInstanceKey: string, question: string): Promise<void>;
+    /** Parent-keyed dedupe (#1784): every claim this pass made for the parent, each with the instance
+     *  it raised once linked (`null` = claimed but never linked — a creation may have happened without
+     *  its link, so it fails closed until it ages out). Optional: a store without it dedupes on the
+     *  fingerprint only. */
+    parentClaims?(parentKey: string): Promise<ParentClaim[]>;
+    /** Write-ahead parent claim, made BEFORE the engine instance is created. */
+    claimParent?(parentKey: string, claimId: string): Promise<void>;
+    /** Link a raised instance to its claim (written after creation). */
+    linkTask?(parentKey: string, claimId: string, processInstanceKey: string): Promise<void>;
+    /** Times (ms) of fingerprint reservations recorded for the parent — the pre-#1784 tasks, which
+     *  carry no parent claim, are discovered through these. */
+    parentReservations?(parentKey: string): Promise<number[]>;
   };
   /** SLA for the raised human task. */
   slaTimeout: string;
@@ -254,16 +275,86 @@ export async function pollSplitParents(deps: SplitParentDeps): Promise<{ closed:
         // SLA window) is not duplicated, but one whose SLA expired unanswered is re-armed.
         const keys = orphanWindowKeys(d.fingerprint, now, isoDurationToMs(deps.slaTimeout, "PT24H"));
         if ((await deps.store.has(keys.current)) || (await deps.store.has(keys.previous))) continue;
-        // Write-ahead: claim the fingerprint durably FIRST (fail closed — a failed claim raises nothing).
+        // Parent-keyed dedupe (#1784): a task still OPEN for this PARENT (raised under a different
+        // fingerprint) is updated with the new question, never duplicated. The horizon matches the
+        // fingerprint's (current + previous SLA window).
+        const slaMs = isoDurationToMs(deps.slaTimeout, "PT24H");
+        const parentKey = splitParentTaskKey(run.repo, run.issue_number);
+        const recent = (at: number) => now - at < 2 * slaMs;
+        let claimed = false;
+        let firstClaimAt = Number.POSITIVE_INFINITY;
+        if (deps.store.parentClaims) {
+          const all = await deps.store.parentClaims(parentKey);
+          // The legacy fallback below only covers reservations OLDER than the parent's first claim: once a
+          // parent has any claim (aged out or not), its later reservations — including linked-task updates
+          // — are claim-era and must not be mistaken for a pre-#1784 task (#1784 review).
+          for (const c of all) firstClaimAt = Math.min(firstClaimAt, c.at);
+          const claims = all.filter((c) => recent(c.at)).sort((a, b) => b.at - a.at);
+          // A claim with no link: the instance may exist without its link (crash/failed write) — fail
+          // closed until the claim ages out rather than risk an overlapping second task.
+          if (claims.some((c) => c.instanceKey === null)) {
+            log(`split parents: ${run.feature_key}: an unlinked parent claim is pending — not raising another task`);
+            continue;
+          }
+          let live: string | null = null;
+          for (const c of claims) {
+            if (c.instanceKey !== null && (await taskOpen(deps.engine, c.instanceKey))) {
+              live = c.instanceKey;
+              break;
+            }
+          }
+          if (live !== null) {
+            if (!deps.stillCurrent(run)) continue;
+            // Record the question FIRST: reserving the fingerprint before a failed write would freeze the
+            // stale question for the whole window (appending inbox text is safe to retry).
+            await deps.store.record(live, d.question);
+            await deps.store.reserve(keys.current);
+            log(`split parents: ${run.feature_key}: updated open escalation ${live} (fingerprint changed)`);
+            continue;
+          }
+          claimed = claims.length > 0;
+        }
+        // A task raised before parent claims existed has no claim: its fingerprint reservation is the
+        // only trace, so a recent one fails closed until it ages out (no overlapping task).
+        if (!claimed && deps.store.parentReservations && (await deps.store.parentReservations(parentKey)).some((at) => at < firstClaimAt && recent(at))) {
+          log(`split parents: ${run.feature_key}: a pre-#1784 task may still be open for the parent — not raising another`);
+          continue;
+        }
+        // Write-ahead: claim the parent and the fingerprint durably FIRST (fail closed — a failed claim
+        // raises nothing).
+        const claimId = `${now}-${Math.random().toString(36).slice(2, 10)}`;
         await deps.store.reserve(keys.current);
         // Re-check the incarnation after the (async) reservation: never raise a task for a superseded run.
-        if (!deps.stillCurrent(run)) continue;
+        if (!deps.stillCurrent(run)) {
+          // Mark the orphaned reservation as claim-era with a LINKED (never-open) claim: an unlinked claim
+          // would fail closed, and a bare reservation would read as a pre-#1784 task — either blocks the
+          // replacement incarnation's escalation for up to two SLA windows.
+          if (deps.store.claimParent && deps.store.linkTask) {
+            await deps.store.claimParent(parentKey, claimId);
+            await deps.store.linkTask(parentKey, claimId, SUPERSEDED_CLAIM);
+          }
+          continue;
+        }
+        // Claim only once the run is known current, so a superseded pass never leaves an unlinked claim.
+        if (deps.store.claimParent) {
+          await deps.store.claimParent(parentKey, claimId);
+          // Re-check after the (async) claim write too: a redispatch landing during it must not raise a
+          // task for the superseded run; link the claim as superseded so it never blocks the replacement.
+          if (!deps.stillCurrent(run)) {
+            if (deps.store.linkTask) await deps.store.linkTask(parentKey, claimId, SUPERSEDED_CLAIM);
+            continue;
+          }
+        }
         const created = await deps.engine.createInstance({
           processDefinitionId: SPLIT_PARENT_PROCESS_ID,
           variables: { question: d.question, escalationAssignee: null, escalationSlaTimeout: deps.slaTimeout, resolution: null, answer: null },
         });
         out.raised.push(run.feature_key);
-        await deps.store.record(String(created.processInstanceKey), d.question).catch((e) => log(`split parents: inbox row for ${run.feature_key} failed: ${String(e)}`));
+        const instanceKey = String(created.processInstanceKey);
+        await deps.store.record(instanceKey, d.question).catch((e) => log(`split parents: inbox row for ${run.feature_key} failed: ${String(e)}`));
+        if (deps.store.linkTask) {
+          await deps.store.linkTask(parentKey, claimId, instanceKey).catch((e) => log(`split parents: parent link for ${run.feature_key} failed: ${String(e)}`));
+        }
       }
     } catch (err) {
       log(`split parents: ${run.feature_key}: ${err instanceof Error ? err.message : String(err)}`);
@@ -272,20 +363,77 @@ export async function pollSplitParents(deps: SplitParentDeps): Promise<{ closed:
   return out;
 }
 
+/** Is the instance's human task still answerable? Unreadable throws (the pass skips the run). */
+async function taskOpen(engine: SplitParentDeps["engine"], processInstanceKey: string): Promise<boolean> {
+  if (processInstanceKey === SUPERSEDED_CLAIM) return false;
+  if (!engine.openUserTasks) return true;
+  return (await engine.openUserTasks({ processInstanceKey })).length > 0;
+}
+
+/** Link target for a claim whose pass was superseded before creating a task (no instance exists). */
+export const SUPERSEDED_CLAIM = "superseded";
+
+/** The parent-scoped dedupe key (#1784): one live operator task per parent, whatever the fingerprint. */
+export function splitParentTaskKey(repo: string, issueNumber: number): string {
+  return `${repo}#${issueNumber}:task`.toLowerCase();
+}
+
 /** The `feature_escalations.feature_key` under which raised fingerprints are recorded (as `job_key`). */
 export const SPLIT_PARENT_LEDGER_KEY = "split-parent-settle";
+/** The `feature_escalations.feature_key` of the parent→task link rows (#1784). */
+export const SPLIT_PARENT_TASK_LEDGER_KEY = "split-parent-task";
 
 /** The canonical durable store over the append-only `feature_escalations` log (same shape as the
  *  orphan-PR sweep's): a question row keyed on the instance (the Tasks inbox enrichment), plus a
  *  ledger row whose UNIQUE(feature_key, job_key) dedupes the fingerprint. */
-export function splitParentStore(table: { findOne(where: Record<string, unknown>): Promise<unknown>; insert(row: Record<string, unknown>): Promise<unknown> }): SplitParentDeps["store"] {
+export function splitParentStore(table: {
+  findOne(where: Record<string, unknown>): Promise<unknown>;
+  find(where: Record<string, unknown>): Promise<unknown[]>;
+  insert(row: Record<string, unknown>): Promise<unknown>;
+}): SplitParentDeps["store"] {
+  const str = (row: unknown, k: string): string | null => {
+    if (row === null || typeof row !== "object" || !(k in row)) return null;
+    const v: unknown = Reflect.get(row, k);
+    return typeof v === "string" ? v : null;
+  };
+  const insert = (feature_key: string, job_key: string, question: string) => table.insert({ feature_key, question, created_at: new Date().toISOString(), job_key });
   return {
     has: async (fp) => Boolean(await table.findOne({ feature_key: SPLIT_PARENT_LEDGER_KEY, job_key: fp })),
     reserve: async (fp) => {
-      await table.insert({ feature_key: SPLIT_PARENT_LEDGER_KEY, question: "", created_at: new Date().toISOString(), job_key: fp });
+      await insert(SPLIT_PARENT_LEDGER_KEY, fp, "");
     },
     record: async (instanceKey, question) => {
       await table.insert({ feature_key: instanceKey, question, created_at: new Date().toISOString(), job_key: null });
+    },
+    // Parent rows: `<parent>|claim|<id>` (write-ahead) and `<parent>|link|<id>` carrying the instance key
+    // in `question`. Few rows exist under this ledger key, so the scan is cheap.
+    parentClaims: async (parentKey) => {
+      const rows = await table.find({ feature_key: SPLIT_PARENT_TASK_LEDGER_KEY });
+      const claims = new Map<string, ParentClaim>();
+      const links = new Map<string, string>();
+      for (const r of rows) {
+        const jk = str(r, "job_key") ?? "";
+        if (jk.startsWith(`${parentKey}|claim|`)) {
+          const claimId = jk.slice(`${parentKey}|claim|`.length);
+          claims.set(claimId, { claimId, at: Date.parse(str(r, "created_at") ?? "") || 0, instanceKey: null });
+        } else if (jk.startsWith(`${parentKey}|link|`)) {
+          const q = str(r, "question");
+          if (q) links.set(jk.slice(`${parentKey}|link|`.length), q);
+        }
+      }
+      return [...claims.values()].map((c) => ({ ...c, instanceKey: links.get(c.claimId) ?? null }));
+    },
+    claimParent: async (parentKey, claimId) => {
+      await insert(SPLIT_PARENT_TASK_LEDGER_KEY, `${parentKey}|claim|${claimId}`, "");
+    },
+    linkTask: async (parentKey, claimId, instanceKey) => {
+      await insert(SPLIT_PARENT_TASK_LEDGER_KEY, `${parentKey}|link|${claimId}`, instanceKey);
+    },
+    // Fingerprints are `<repo>#<n>:<reason>:<pr>@<bucket>`; match the parent case-insensitively.
+    parentReservations: async (parentKey) => {
+      const prefix = `${parentKey.replace(/:task$/, "")}:`;
+      const rows = await table.find({ feature_key: SPLIT_PARENT_LEDGER_KEY });
+      return rows.filter((r) => (str(r, "job_key") ?? "").toLowerCase().startsWith(prefix)).map((r) => Date.parse(str(r, "created_at") ?? "") || 0);
     },
   };
 }
