@@ -13,7 +13,7 @@ import { reviewHeadToken } from "../../app/reviewWait.ts";
 import { noopLog } from "../../test/log.ts";
 import { withDependencyLock } from "../../app/overlapOrdering.ts";
 import { githubCancelSignal } from "../../app/githubTransient.ts";
-import handler, { makeHandler, readBackstopWithRetry, phaseCappedTimeoutMs, productionCarry } from "./worker.ts";
+import handler, { describeQueueState, makeHandler, readBackstopWithRetry, phaseCappedTimeoutMs, productionCarry } from "./worker.ts";
 
 function fakeApp() {
   const stores: Record<string, Record<string, unknown>[]> = {
@@ -2989,4 +2989,81 @@ test("pr.merge #899: a redelivery after the retarget but before the resolution i
     assertEquals(retargets, []);
     assertEquals(stores.merges.map((r) => r.outcome), ["dead-end-intent", "dead-end-resolved"]);
   });
+});
+
+// Issue #1241: retry/reconciliation edge cases.
+test("pr.merge #1241: an uncertain rate-limited post persists GitHub's deadline and a later pass never reposts early", async () => {
+  const routes = (url: string, init: RequestInit | undefined) => {
+    if (/\/issues\/\d+\/comments$/.test(url) && (init?.method ?? "GET").toUpperCase() === "POST") {
+      return new Response(JSON.stringify({ message: "You have exceeded a secondary rate limit." }), {
+        status: 429,
+        statusText: "Too Many Requests",
+        headers: { "retry-after": "3600" },
+      });
+    }
+    return mergifyRoutes(url);
+  };
+  await withGithub(routes, async (calls) => {
+    const { app, stores } = fakeApp();
+    let reads = 0;
+    // The pre-post lookup reads fine; the did-it-land probe is unreadable → uncertain deferral.
+    const h = retryHandler(() => {
+      if (reads++ > 0) throw new Error("HTTP 502 comments");
+      return [];
+    });
+    const out = (await h(job7(), app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "retry");
+    const anchor = stores.merges.find((r) => r.outcome === "enqueue-posted");
+    assertEquals(/retry-at=\S+/.test(String(anchor?.detail)), true, String(anchor?.detail));
+    assertEquals(calls.filter(isPost).length, 1);
+    // A later pass, past the confirm bound and with readable (empty) comments, must still wait.
+    await new Promise((r) => setTimeout(r, 50));
+    const again = (await retryHandler(() => [])(job7(), app)) as Record<string, unknown>;
+    assertEquals(again.mergeStatus, "retry");
+    assertEquals(again.mergeCooldown, true);
+    assertEquals(calls.filter(isPost).length, 1, "no repost before the rate-limit reset");
+  });
+});
+
+test("pr.merge #1241: a failed post whose PR is already queued reports queued, not a false escalation", async () => {
+  let comments: any[] = [];
+  const routes = (url: string, init: RequestInit | undefined) => {
+    if (/\/issues\/\d+\/comments$/.test(url) && (init?.method ?? "GET").toUpperCase() === "POST") {
+      comments = [mergifyReply('<!-- {"state": "queued"} -->\n### Waiting for checks')];
+      return new Response(JSON.stringify({ message: "Unable to create comment because issue is locked." }), { status: 422, statusText: "Unprocessable Entity" });
+    }
+    return mergifyRoutes(url);
+  };
+  await withGithub(routes, async () => {
+    const { app } = fakeApp();
+    const out = (await retryHandler(() => comments)(job7(), app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "queued", JSON.stringify(out));
+  });
+});
+
+test("pr.merge #1241: escalations name the real queue state", async () => {
+  const routes = (url: string, init: RequestInit | undefined) => {
+    if (/\/issues\/\d+\/comments$/.test(url) && (init?.method ?? "GET").toUpperCase() === "POST") {
+      return new Response(JSON.stringify({ message: "Unable to create comment because issue is locked." }), { status: 422, statusText: "Unprocessable Entity" });
+    }
+    return mergifyRoutes(url);
+  };
+  await withGithub(routes, async () => {
+    const { app } = fakeApp();
+    const out = (await retryHandler(() => [])(job7(), app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "blocked");
+    assertEquals(String(out.question).includes("queue state is unknown"), true, String(out.question));
+  });
+  // Posted but never acknowledged: the question names the state instead of assuming.
+  await withGithub(mergifyRoutes, async () => {
+    const { app } = fakeApp();
+    const out = (await retryHandler(() => [])(job7(), app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "blocked");
+    assertEquals(String(out.question).includes("queue state is unknown"), true, String(out.question));
+  });
+});
+
+test("#1241: describeQueueState names each state", () => {
+  assertEquals(describeQueueState({ kind: "left", detail: "dequeued" }).includes("left the queue"), true);
+  assertEquals(describeQueueState({ kind: "unknown" }).includes("unknown"), true);
 });
