@@ -487,6 +487,11 @@ const PR_SCOPE_SUFFIXES = ["_work", "_task"] as const;
 /** Issue #1812: the shared `wait-probe` cell's element ids → the caller node's `<el>` suffix, so a called
  * child's loop/poll/last-attempt project exactly as the formerly-inlined `<el>_probeLoop`/`_task`/
  * `_waitPoll`/`_lastAttempt` did. Elements not listed (start/end/boundary/gateway) are not projected. */
+/** The probe-result variables a `wait-probe` child's last attempt writes to its ROOT (its `probe-loop`
+ * seeds/outputs in `resources/processes/wait-probe.bpmn`), read by exact name. */
+export const WAIT_PROBE_RESULT_VARS: readonly string[] = [
+  "ready", "detail", "observed", "waitSkipped", "resolvedArtifact", "mergedSha", "prCount", "releasedTag", "closingPr",
+];
 export const WAIT_PROBE_ELEMENT_SUFFIX: Readonly<Record<string, string>> = {
   "probe-loop": "_probeLoop",
   probe: "_task",
@@ -680,8 +685,7 @@ export async function readEngineFacts(
   // its result to the child ROOT — re-scoped here onto the re-keyed `<el>_lastAttempt` instance.
   // A re-armed wait leaves one child per generation and the NEWEST one wins: walk newest-first (numeric
   // key), keep the first child per node, and stop once every wait node is attributed.
-  const attribute = async (rows: readonly { processInstanceKey: string | number }[], byNode: Map<string, string>) => {
-    const waitEls = new Set(nodes.filter((n) => n.kind === "wait").map((n) => n.element));
+  const attribute = async (rows: readonly { processInstanceKey: string | number }[], byNode: Map<string, string>, waitEls: ReadonlySet<string>) => {
     const ordered = rows.map((r) => String(r.processInstanceKey)).sort((a, b) => compareKeysDesc(a, b));
     for (const ck of ordered) {
       if (byNode.size === waitEls.size) break;
@@ -690,27 +694,63 @@ export async function readEngineFacts(
       if (el !== null && !byNode.has(el)) byNode.set(el, ck);
     }
   };
-  const waitProbeChildren = (async () => {
-    const waitEls = new Set(nodes.filter((n) => n.kind === "wait").map((n) => n.element));
-    if (waitEls.size === 0) return new Map<string, string>();
-    // PR #1839 review: the ACTIVE children are read FIRST and on their own, so a history of >1 page of
-    // completed generations can never page the live child (its probe result and incidents) out.
+  // The node's `<el>_probeLoop` instances on the parent (the ACTIVE one while live, else every one), read
+  // ONCE and shared by the node loop below and by discovery: a node with none has never called its
+  // probe child, so historical discovery must not spend calls looking for it.
+  const waitEls = new Set(nodes.filter((n) => n.kind === "wait").map((n) => n.element));
+  const probeLoopsByNode = new Map<string, Promise<ElementInstanceFact[]>>();
+  const probeLoopsOf = (el: string): Promise<ElementInstanceFact[]> => {
+    let p = probeLoopsByNode.get(el);
+    if (p === undefined) {
+      p = (async () => {
+        const active = await elementSearch(`${el}_probeLoop`, "ACTIVE");
+        return active.length > 0 ? active : await elementSearch(`${el}_probeLoop`);
+      })();
+      probeLoopsByNode.set(el, p);
+    }
+    return p;
+  };
+  // PR #1839 review: the ACTIVE children are read FIRST and on their own, so a history of >1 page of
+  // completed generations can never page the live child (its probe result and incidents) out.
+  const liveProbeChildren = (async () => {
+    const byNode = new Map<string, string>();
+    if (waitEls.size === 0) return byNode;
     const live = page(
       await limited(() => engine.searchProcessInstances({ parentProcessInstanceKey: pik, processDefinitionId: WAIT_PROBE_PROCESS_ID, state: "ACTIVE" })),
     );
-    const byNode = new Map<string, string>();
-    await attribute(live, byNode);
-    if (byNode.size === waitEls.size) return byNode;
-    const rows = page(await limited(() => engine.searchProcessInstances({ parentProcessInstanceKey: pik, processDefinitionId: WAIT_PROBE_PROCESS_ID })));
-    await attribute(rows, byNode);
+    await attribute(live, byNode, waitEls);
     return byNode;
   })();
+  // PR #1839 review: historical discovery runs only AFTER the live read, only for wait nodes that have
+  // actually called their probe child (an executed `<el>_probeLoop`) and have no live child — so a
+  // not-yet-started downstream wait never forces a scan of every historical child, and the live
+  // children's facts are never starved of the shared call budget by history lookups.
+  let historyProbeChildren: Promise<Map<string, string>> | undefined;
+  const historyFor = (): Promise<Map<string, string>> => {
+    historyProbeChildren ??= (async () => {
+      const live = await liveProbeChildren;
+      const executed = await Promise.all([...waitEls].map(async (el) => ((await probeLoopsOf(el)).length > 0 ? el : null)));
+      const targets = new Set(executed.filter((el): el is string => el !== null && !live.has(el)));
+      const byNode = new Map<string, string>();
+      if (targets.size === 0) return byNode;
+      const rows = page(await limited(() => engine.searchProcessInstances({ parentProcessInstanceKey: pik, processDefinitionId: WAIT_PROBE_PROCESS_ID })));
+      await attribute(rows, byNode, targets);
+      return byNode;
+    })();
+    return historyProbeChildren;
+  };
   // PR #1839 review: discovery is awaited only after later parent reads, so mark it handled NOW — a
   // rejection meanwhile would otherwise be an unhandled rejection that can terminate the host. The
   // original promise still rejects for its awaiter, so the error still reaches the caller.
-  waitProbeChildren.catch(() => undefined);
+  liveProbeChildren.catch(() => undefined);
+  const probeChildOf = async (el: string): Promise<string | undefined> => {
+    const live = (await liveProbeChildren).get(el);
+    if (live !== undefined) return live;
+    if ((await probeLoopsOf(el)).length === 0) return undefined;
+    return (await historyFor()).get(el);
+  };
   const readWaitProbeChildren = async (el: string) => {
-    const ck = (await waitProbeChildren).get(el);
+    const ck = await probeChildOf(el);
     if (ck !== undefined) {
       // PR #1839 review: never one unfiltered (paged) history read — every poll adds probe/gateway/timer
       // rows, so a long wait would page its loop or last attempt out. Read the ACTIVE elements, plus the
@@ -732,8 +772,12 @@ export async function readEngineFacts(
       if (loop !== undefined) addVars(page(await limited(() => engine.searchVariables({ processInstanceKey: ck, scopeKey: loop.elementInstanceKey }))));
       const last = rekeyed.filter((e) => e.elementId === `${el}_lastAttempt`).sort(byKeyDesc)[0];
       if (last !== undefined) {
-        const rootRows = await limited(() => engine.searchVariables({ processInstanceKey: ck, scopeKey: ck }));
-        addVars(page(rootRows).map((v) => ({ ...v, scopeKey: last.elementInstanceKey })));
+        // PR #1839 review: read the final-attempt result BY NAME — an unfiltered child-root read also
+        // returns the graph variables the call activity propagates, which can page these out.
+        const rootPages = await Promise.all(
+          WAIT_PROBE_RESULT_VARS.map((name) => limited(() => engine.searchVariables({ processInstanceKey: ck, scopeKey: ck, name }))),
+        );
+        addVars(rootPages.flatMap((rows) => page(rows)).map((v) => ({ ...v, scopeKey: last.elementInstanceKey })));
       }
       for (const i of page(incs)) {
         const suffix = i.elementId === undefined ? undefined : WAIT_PROBE_ELEMENT_SUFFIX[i.elementId];
@@ -755,8 +799,7 @@ export async function readEngineFacts(
         // A run compiled before #1812 still INLINES the body: one `<el>_probeLoop` subProcess whose polls
         // loop inside it (`_task` → `_gw` → `_waitPoll` → `_task`), each overwriting the null-seeded
         // `ready`/`detail`/`observed` there. Read it: the ACTIVE instance while live, else the newest.
-        const active = await elementSearch(`${n.element}_probeLoop`, "ACTIVE");
-        const loops = active.length > 0 ? active : await elementSearch(`${n.element}_probeLoop`);
+        const loops = await probeLoopsOf(n.element);
         const loop = [...loops].sort(byKeyDesc)[0];
         if (loop !== undefined) {
           setEl(loop);

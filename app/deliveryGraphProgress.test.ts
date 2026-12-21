@@ -1043,3 +1043,69 @@ test("the active wait-probe child is read even when completed generations fill t
   assert.deepEqual(landed?.lastProbe, { ready: false, detail: "newest", observed: null });
   assert.equal(landed?.incident?.incidentKey, "inc-new");
 });
+
+// PR #1839 review: a not-yet-started downstream wait (no `<el>_probeLoop` on the parent) must never force
+// a historical-child scan — only executed waits without a live child look at history.
+test("a pending wait node never triggers a historical wait-probe child scan", async () => {
+  const LIVE = "9000";
+  // NODES' `gate` wait (n0) has no `_probeLoop` on the parent: it has never called its probe child.
+  const parent: ElementInstanceFact[] = [
+    { elementId: "n2", elementInstanceKey: "4", state: "ACTIVE" },
+    { elementId: "n2_probeLoop", elementInstanceKey: "5", state: "ACTIVE" },
+  ];
+  const base = pagedEngine({ elements: parent, variables: [] });
+  let unfiltered = 0;
+  const engine = {
+    ...base,
+    searchProcessInstances: async (f: { parentProcessInstanceKey?: string; processDefinitionId?: string; state?: string } = {}) => {
+      if (f.parentProcessInstanceKey !== PIK) return [{ state: "ACTIVE" }];
+      if (f.processDefinitionId !== "wait-probe") return [];
+      if (f.state === "ACTIVE") return [{ processInstanceKey: LIVE, state: "ACTIVE" }];
+      unfiltered++;
+      return [];
+    },
+    searchElementInstances: async (f: { processInstanceKey?: string; elementId?: string; state?: string } = {}) =>
+      f.processInstanceKey === PIK ? base.searchElementInstances(f) : [],
+    searchVariables: async (f: { processInstanceKey?: string; scopeKey?: string; name?: string } = {}) =>
+      f.processInstanceKey === PIK ? base.searchVariables(f) : f.name === "nodeElement" ? [{ name: "nodeElement", value: JSON.stringify("n2"), scopeKey: LIVE }] : [],
+    searchIncidents: async () => [],
+  };
+  await readEngineFacts(engine, PIK, NODES);
+  assert.equal(unfiltered, 0);
+});
+
+// PR #1839 review: the final attempt's result is read BY NAME from the child root, so propagated graph
+// variables filling an unfiltered 100-row page can never page it out.
+test("a wait-probe last attempt reads its result vars by name from the child root", async () => {
+  const CHILD = "950";
+  const parent: ElementInstanceFact[] = [
+    { elementId: "n2", elementInstanceKey: "4", state: "ACTIVE" },
+    { elementId: "n2_probeLoop", elementInstanceKey: "5", state: "COMPLETED" },
+  ];
+  const child: ElementInstanceFact[] = [{ elementId: "probe-last-attempt", elementInstanceKey: "955", state: "COMPLETED" }];
+  const inherited: VariableFact[] = Array.from({ length: 100 }, (_, i) => ({ name: `graphVar${i}`, value: "1", scopeKey: CHILD }));
+  const rootVars: VariableFact[] = [
+    { name: "nodeElement", value: JSON.stringify("n2"), scopeKey: CHILD },
+    ...inherited,
+    { name: "ready", value: "false", scopeKey: CHILD },
+    { name: "detail", value: '"final"', scopeKey: CHILD },
+  ];
+  const base = pagedEngine({ elements: parent, variables: [] });
+  const engine = {
+    ...base,
+    searchProcessInstances: async (f: { parentProcessInstanceKey?: string; processDefinitionId?: string; state?: string } = {}) =>
+      f.parentProcessInstanceKey === PIK ? (f.processDefinitionId === "wait-probe" ? [{ processInstanceKey: CHILD, state: "COMPLETED" }] : []) : [{ state: "ACTIVE" }],
+    searchElementInstances: async (f: { processInstanceKey?: string; elementId?: string; state?: string } = {}) =>
+      f.processInstanceKey === CHILD
+        ? child.filter((e) => (f.elementId === undefined || e.elementId === f.elementId) && (f.state === undefined || e.state === f.state))
+        : base.searchElementInstances(f),
+    searchVariables: async (f: { processInstanceKey?: string; scopeKey?: string; name?: string } = {}) =>
+      f.processInstanceKey === CHILD
+        ? rootVars.filter((v) => (f.scopeKey === undefined || v.scopeKey === f.scopeKey) && (f.name === undefined || v.name === f.name)).slice(0, 100)
+        : base.searchVariables(f),
+    searchIncidents: async () => [],
+  };
+  const read = await readEngineFacts(engine, PIK, NODES);
+  const landed = deriveNodeProgress({ nodes: NODES, processInstanceKey: PIK, ...read }).find((n) => n.id === "landed");
+  assert.deepEqual(landed?.lastProbe, { ready: false, detail: "final", observed: null });
+});
