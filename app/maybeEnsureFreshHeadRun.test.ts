@@ -29,6 +29,8 @@ function memData(seed: PullRequest): { data: DataLayer; row: () => PullRequest; 
     },
   };
   const open = () => ({
+    // No stale terminal claim (PR #1791 review): close-attempt reads find nothing.
+    query: async () => [],
     exec: async (sql: string, params: unknown[]) => {
       // A completed nudge's supersession of older close attempts (PR #1791 review).
       if (sql.startsWith(`INSERT INTO "pr_close_attempts"`)) supersessions++;

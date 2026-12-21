@@ -545,3 +545,28 @@ test("reopenPullRequestWithRetry: a throwing ownership guard fails closed (PR #1
   });
   assertEquals([ok, reopened], [false, false]);
 });
+
+// PR #1791 review: a wave-gate terminal claim whose abandonment never finished (the PR reopened with the
+// same live owner) must not veto the next nudge forever. With no intent, an OPEN pass reconciles the
+// stale claim before nudging, so the close request goes through once the claim's lease has passed.
+test("maybeEnsureFreshHeadRun: a stale terminal claim on a reopened PR with the same live owner is revoked, so the nudge proceeds", async () => {
+  const d = db({ process_key: "p1" });
+  d.db.prepare(`INSERT INTO pr_close_attempts (pr_key, request_id, requested_at) VALUES (?, ?, ?)`).run(KEY, `terminal:${KEY}#p1`, "2000-01-01T00:00:00.000Z");
+  let closing: boolean | undefined;
+  await run(d, state(), async (_r, _n, _a, _c, _v, onClosing) => {
+    closing = await onClosing?.().then(() => true, () => false);
+    return "closed";
+  });
+  assertEquals(closing, true, "the stale claim no longer vetoes the close request");
+});
+
+test("maybeEnsureFreshHeadRun: a fresh terminal claim (inside its lease) still vetoes the nudge", async () => {
+  const d = db({ process_key: "p1" });
+  d.db.prepare(`INSERT INTO pr_close_attempts (pr_key, request_id, requested_at) VALUES (?, ?, ?)`).run(KEY, `terminal:${KEY}#p1`, new Date().toISOString());
+  let closing: boolean | undefined;
+  await run(d, state(), async (_r, _n, _a, _c, _v, onClosing) => {
+    closing = await onClosing?.().then(() => true, () => false);
+    return "closed";
+  });
+  assertEquals(closing, false);
+});

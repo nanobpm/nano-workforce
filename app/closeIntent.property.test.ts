@@ -5,7 +5,9 @@
 //   1. a newer head is never overwritten by an older one;
 //   2. while nwf's close holds the PR closed, its recovery evidence (an intent) is never lost;
 //   3. at most one live (non-crashed) close nudge is in flight;
-//   4. a PR nwf closed never reads as gone (no false abandonment).
+//   4. a PR nwf closed never reads as gone (no false abandonment);
+//   5. no permanent veto: once the PR is open again under a live owner with no intent, a terminal claim
+//      whose abandonment never finished is revoked past its lease, so a later close request succeeds.
 import { mock, test } from "node:test";
 import { assertEquals } from "#test-assert";
 import { closeIntentDb } from "../test/closeIntentDb.ts";
@@ -161,6 +163,13 @@ async function runSeed(seed: number): Promise<void> {
         const nowMs = canExpire && rand() < 0.5 ? Date.now() + CLOSE_REQUEST_LEASE_MS + 1 : Date.now();
         await observeOpen(data, KEY, confirmOpen, nowMs);
       }
+    } else if (r < 0.42) {
+      // A person closes or reopens the PR. A gone verdict's abandonment may fail, leaving the owner live
+      // with its terminal claim; reopening it then must not veto nudges forever (invariant 5).
+      if (!gh.closed) {
+        gh.closed = true;
+        gh.closedByNwf = false;
+      } else if (!gh.closedByNwf) gh.closed = false;
     } else if (pending.length > 0) {
       // Interleave: sometimes advance two actors concurrently, so their awaits race inside the queue.
       const a = pending[Math.floor(rand() * pending.length)];
@@ -169,6 +178,21 @@ async function runSeed(seed: number): Promise<void> {
       else await advance(a);
     }
     await check(`step ${i}`);
+  }
+  // Invariant 5 (liveness): quiesce, reopen, and reconcile past every lease; a fresh request must succeed.
+  for (const a of actors) if (a.kind === "close") a.crashed = true;
+  if (gh.closed) {
+    const intent = await readCloseIntent(data, KEY);
+    if (intent !== null) await reopenNwfClosed(data, intent, reopen, "o/r", 1, LIVE);
+    gh.closed = false;
+    gh.closedByNwf = false;
+  }
+  const late = Date.now() + 2 * CLOSE_REQUEST_LEASE_MS;
+  await observeOpen(data, KEY, confirmOpen, late);
+  await observeOpen(data, KEY, confirmOpen, late);
+  if ((await readCloseIntent(data, KEY)) !== null) fail("an open PR past every lease still holds an intent");
+  if (!(await requestClose(data, KEY, newHead(), { owner: "p1", requireLiveOwner: LIVE, requestId: newCloseRequestId() }))) {
+    fail("permanent veto: a live owner's close request is refused on an open, settled PR");
   }
 }
 

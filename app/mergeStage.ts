@@ -381,6 +381,10 @@ export async function maybeEnsureFreshHeadRun(
     console.log(`[poller] ${verdict} -> reopen of nwf-closed PR ${reopened ? "applied" : "FAILED (merge path escalates)"} -> ${prKey}`);
     return reopened;
   }
+  // No intent on an OPEN PR (PR #1791 review): reconcile a stale terminal claim (a wave-gate abandonment
+  // that never finished on a PR reopened under the same live owner) BEFORE nudging, or its tombstone
+  // would veto every later close request. `observeOpen` revokes only a claim past its lease.
+  if (st.state === "open") await observeOpen(data, prKey, () => readOpen(repo, number));
   const pending = parseTogglePending(lastAction);
   if (pending) {
     const pendingHead = pending.head;

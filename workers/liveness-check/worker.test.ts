@@ -21,7 +21,11 @@ function fakeApp(rows: Record<string, unknown>[]) {
   const log = { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} };
   // biome-ignore lint/plugin: minimal in-memory AppApi test double
   // The terminal claim (closedPrIsGone, PR #1791) writes its tombstone through the raw connection.
-  const open = () => ({ exec: async () => ({ changed: 1 }), query: async () => [] });
+  // The claim is held for the sampled owner only while that owner still owns the row (`[prKey, owner]`).
+  const open = () => ({
+    exec: async () => ({ changed: 1 }),
+    query: async (_sql: string, params: unknown[] = []) => (rows.some((r) => r.pr_key === params[0] && String(r.process_key) === params[1]) ? [{ held: 1 }] : []),
+  });
   return { app: { data: { table, open }, log } as never, updates };
 }
 
