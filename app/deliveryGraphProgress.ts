@@ -194,10 +194,24 @@ export function deriveNodeProgress(input: {
       // After the boundary timer cancels the loop, the `_lastAttempt` probe runs outside it and its
       // result lands in the node's element scope — once that final attempt COMPLETED it is newer than
       // any (cancelled) loop iteration, so the node scope then wins.
-      const finalDone = own.some((e) => e.elementId === `${node.element}_lastAttempt` && e.state === "COMPLETED");
-      // The wait TIMED OUT once its boundary fired (the `_lastAttempt` probe was entered) or its timeout
-      // escalation twin is parked (issue #1080).
-      const timedOut = own.some((e) => e.elementId === `${node.element}_lastAttempt`) || escalation?.reason === "timeout";
+      // PR #1839 review: a timed-out wait re-armed by Continue starts a NEW probe-loop generation; a final
+      // attempt older than the newest loop belongs to a previous generation and must not mask the new polls.
+      // Generations are ordered by element-instance key (the engine allocates them monotonically).
+      let newestLoop: bigint | null = null;
+      for (const e of own) {
+        if (e.elementId !== `${node.element}_probeLoop`) continue;
+        const k = keyOrder(e.elementInstanceKey);
+        if (k !== null && (newestLoop === null || k > newestLoop)) newestLoop = k;
+      }
+      const currentAttempts = own.filter((e) => {
+        if (e.elementId !== `${node.element}_lastAttempt`) return false;
+        const k = keyOrder(e.elementInstanceKey);
+        return newestLoop === null || (k !== null && k > newestLoop);
+      });
+      const finalDone = currentAttempts.some((e) => e.state === "COMPLETED");
+      // The wait TIMED OUT once its boundary fired (the current generation's `_lastAttempt` probe was
+      // entered) or its timeout escalation twin is parked (issue #1080).
+      const timedOut = currentAttempts.length > 0 || escalation?.reason === "timeout";
       const scopes: { id: string; scope: Map<string, string> }[] = [];
       // Issue #1812: in a called `wait-probe` child the final attempt's result is read from its own
       // (re-scoped) `<el>_lastAttempt` instance, ahead of the node scope.
@@ -208,6 +222,7 @@ export function deriveNodeProgress(input: {
         let newest: { key: bigint; scope: Map<string, string> } | null = null;
         for (const e of own) {
           if (e.elementId !== id) continue;
+          if (id === `${node.element}_lastAttempt` && !currentAttempts.includes(e)) continue;
           const scope = varsByScope.get(e.elementInstanceKey);
           const key = keyOrder(e.elementInstanceKey);
           if (scope?.has("ready") !== true || key === null) continue;
@@ -676,11 +691,16 @@ export async function readEngineFacts(
   })();
   const readWaitProbeChildren = async (el: string) => {
     for (const ck of (await waitProbeChildren).get(el) ?? []) {
-      const [els, incs] = await Promise.all([
-        limited(() => engine.searchElementInstances({ processInstanceKey: ck })),
+      // PR #1839 review: never one unfiltered (paged) history read — every poll adds probe/gateway/timer
+      // rows, so a long wait would page its loop or last attempt out. Read the ACTIVE elements, plus the
+      // two singleton scopes (`probe-loop`, `probe-last-attempt`) by exact element id.
+      const [active, loops, lasts, incs] = await Promise.all([
+        limited(() => engine.searchElementInstances({ processInstanceKey: ck, state: "ACTIVE" })),
+        limited(() => engine.searchElementInstances({ processInstanceKey: ck, elementId: "probe-loop" })),
+        limited(() => engine.searchElementInstances({ processInstanceKey: ck, elementId: "probe-last-attempt" })),
         limited(() => engine.searchIncidents({ processInstanceKey: ck, state: "ACTIVE" })),
       ]);
-      const rekeyed = page(els)
+      const rekeyed = [...page(active), ...page(loops), ...page(lasts)]
         .map(normEl)
         .flatMap((e) => {
           const suffix = WAIT_PROBE_ELEMENT_SUFFIX[e.elementId];

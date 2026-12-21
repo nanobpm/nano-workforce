@@ -625,6 +625,23 @@ test("fullVariableReader re-reads a clipped variable from the poll's explicit en
   assert.deepEqual(seen, [{ url: "http://engine.example.com/v2/variables/9", auth: "Bearer poll" }]);
 });
 
+test("a timed-out wait re-armed by Continue reads the NEW generation's polls, not the old final attempt", () => {
+  const elements: ElementInstanceFact[] = [
+    { elementId: "n2", elementInstanceKey: "3", state: "ACTIVE" },
+    { elementId: "n2_probeLoop", elementInstanceKey: "5", state: "TERMINATED" },
+    { elementId: "n2_lastAttempt", elementInstanceKey: "7", state: "COMPLETED" },
+    { elementId: "n2_probeLoop", elementInstanceKey: "9", state: "ACTIVE" },
+  ];
+  const variables: VariableFact[] = [
+    { name: "ready", value: "false", scopeKey: "7" },
+    { name: "detail", value: '"timed out"', scopeKey: "7" },
+    { name: "ready", value: "true", scopeKey: "9" },
+    { name: "detail", value: '"merged"', scopeKey: "9" },
+  ];
+  const n = deriveNodeProgress({ nodes: NODES, processInstanceKey: PIK, elements, variables, userTasks: [], incidents: [] }).find((x) => x.id === "landed");
+  assert.deepEqual(n?.lastProbe, { ready: true, detail: "merged", observed: null });
+});
+
 test("a completed `_lastAttempt` probe result wins over the cancelled probe loop's older result", () => {
   const base = {
     nodes: NODES,
@@ -864,7 +881,14 @@ test("a wait-probe child's loop, last attempt and incident project onto the call
     ...base,
     searchProcessInstances: async (f: { parentProcessInstanceKey?: string; processDefinitionId?: string } = {}) =>
       f.parentProcessInstanceKey === PIK ? (f.processDefinitionId === "wait-probe" ? [{ processInstanceKey: CHILD, state: "ACTIVE" }] : []) : [{ state: "ACTIVE" }],
-    searchElementInstances: async (f: { processInstanceKey?: string } = {}) => (f.processInstanceKey === CHILD ? child : base.searchElementInstances(f)),
+    // PR #1839 review: the child's UNFILTERED history is one 100-row page of older polls that omits the loop
+    // and last attempt; only an element-id / ACTIVE-filtered read sees them.
+    searchElementInstances: async (f: { processInstanceKey?: string; elementId?: string; state?: string } = {}) =>
+      f.processInstanceKey === CHILD
+        ? f.elementId === undefined && f.state === undefined
+          ? Array.from({ length: 100 }, (_, i): ElementInstanceFact => ({ elementId: "probe", elementInstanceKey: String(800 + i), state: "COMPLETED" }))
+          : child.filter((e) => (f.elementId === undefined || e.elementId === f.elementId) && (f.state === undefined || e.state === f.state))
+        : base.searchElementInstances(f),
     searchVariables: async (f: { processInstanceKey?: string; scopeKey?: string; name?: string } = {}) =>
       f.processInstanceKey === CHILD ? childVars.filter((v) => (f.scopeKey === undefined || v.scopeKey === f.scopeKey) && (f.name === undefined || v.name === f.name)) : base.searchVariables(f),
     searchIncidents: async (f: { processInstanceKey?: string } = {}) => (f.processInstanceKey === CHILD ? incidents : []),
