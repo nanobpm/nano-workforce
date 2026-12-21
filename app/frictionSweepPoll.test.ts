@@ -27,8 +27,9 @@ function stubEngine(opts: { active?: string[]; failStart?: boolean } = {}) {
 }
 
 /** A DataLayer whose `friction_sweeps` table holds the given sweep_key → status rows. */
-function stubData(rows: Record<string, string> = {}): DataLayer {
+function stubData(rows: Record<string, string> = {}, lastCreatedAt: string | null = null): DataLayer {
   const data = {
+    open: () => ({ query: () => Promise.resolve([{ last: lastCreatedAt }]) }),
     table: () => ({
       get: (key: string) => Promise.resolve(rows[key] === undefined ? undefined : { sweep_key: key, status: rows[key] }),
     }),
@@ -123,4 +124,20 @@ test("pollFrictionSweep: a zero/malformed interval falls back to the default, ne
     await withEnv({ ...ON, NANO_FRICTION_INTERVAL: iv }, () => poll(stubData(), engine));
     assertEquals(created.length, 1, `${iv}: the immediate re-tick is suppressed`);
   }
+});
+
+test("pollFrictionSweep: a fresh process (restart) does not start a sweep when one was recorded inside the interval (#1835)", async () => {
+  const poll = await freshPoller();
+  const { engine, created } = stubEngine();
+  const oneHourAgo = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+  await withEnv(ON, () => poll(stubData({}, oneHourAgo), engine));
+  assertEquals(created.length, 0, "a sweep 1h ago with a 12h interval suppresses the post-restart tick");
+});
+
+test("pollFrictionSweep: a fresh process starts a sweep once the durable last sweep is older than the interval (#1835)", async () => {
+  const poll = await freshPoller();
+  const { engine, created } = stubEngine();
+  const longAgo = new Date(Date.now() - 13 * 60 * 60 * 1000).toISOString();
+  await withEnv(ON, () => poll(stubData({}, longAgo), engine));
+  assertEquals(created.length, 1, "interval elapsed since the durable sweep → start");
 });
