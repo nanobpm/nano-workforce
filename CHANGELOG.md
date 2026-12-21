@@ -1,3 +1,9 @@
+## [0.329.1](https://github.com/nanobpm/nano-workforce/compare/v0.329.0...v0.329.1) (2026-12-21)
+
+### Bug Fixes
+
+* **merge-loop:** route guidance answers on failing-check and queue escalations to a fix agent ([#1853](https://github.com/nanobpm/nano-workforce/issues/1853)) ([e19683f](https://github.com/nanobpm/nano-workforce/commit/e19683f2f7dcdd2d908c1796d8f9e950f9a5cac5)), closes [#1852](https://github.com/nanobpm/nano-workforce/issues/1852)
+
 ## [0.329.0](https://github.com/nanobpm/nano-workforce/compare/v0.328.0...v0.329.0) (2026-12-21)
 
 ### Features
