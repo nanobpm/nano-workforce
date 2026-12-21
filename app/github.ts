@@ -5855,7 +5855,50 @@ export function annotationExcerpt(json: string, max = 25): string {
  * evidence — neither as a trigger (a filename containing "fail") nor as trailing context. */
 function isSuccessRow(line: string): boolean {
   const l = line.trim();
-  return /^ok\s+[\d.]+s\s+\S/.test(l) || /^[\d.]+s\s+\S+$/.test(l) || /^ok\s+\d+\b/.test(l) || /^#\s*(pass|fail\s+0$|todo|skipped|cancelled\s+0$)/i.test(l);
+  return (
+    /^ok\s+[\d.]+s\s+\S/.test(l) ||
+    /^[\d.]+s\s+\S+$/.test(l) ||
+    /^ok\s+\d+\b/.test(l) ||
+    /^(#|ℹ)\s*(pass\b|fail\s+0$|todo\b|skipped\b|cancelled\s+0$)/i.test(l) ||
+    // node:test spec reporter (issue #1734): a passing `✔` row, a skipped `﹣` row, a todo `⚠` row.
+    /^(✔|﹣)\s/.test(l) ||
+    /^⚠\s.*#\s*TODO\b/i.test(l) ||
+    // A TAP todo test that failed is, by spec, not a failure.
+    /^not ok\s+\d+\b.*#\s*TODO\b/i.test(l)
+  );
+}
+
+/** Issue #1734: drop the whole entry of a TODO test — a TAP `not ok N - x # TODO` row's YAML
+ * diagnostic block (whose `failureType`/`location` lines would otherwise read as failure evidence
+ * naming its file) and its `# Subtest:` heading, and a spec reporter `test at <loc>` + `⚠ … # TODO`
+ * block in the "failing tests" summary. A todo failing is not a failure. */
+function dropTodoEntries(lines: string[]): string[] {
+  const drop = new Set<number>();
+  const indentOf = (l: string): number => /^\s*/.exec(l)?.[0].length ?? 0;
+  const dropBlock = (from: number, indent: number): void => {
+    for (let j = from; j < lines.length && indentOf(lines[j]) > indent; j++) drop.add(j);
+  };
+  lines.forEach((l, i) => {
+    const tap = /^(\s*)not ok \d+ - (.+?)\s*#\s*TODO\b/i.exec(l);
+    if (tap !== null) {
+      const [, indent, name] = tap;
+      drop.add(i);
+      dropBlock(i + 1, indent.length);
+      for (let k = i - 1; k >= 0; k--) {
+        if (lines[k] === `${indent}# Subtest: ${name}`) {
+          drop.add(k);
+          break;
+        }
+      }
+      return;
+    }
+    if (/^\s*test at \S/.test(l) && /^\s*⚠\s.*#\s*TODO\b/i.test(lines[i + 1] ?? "")) {
+      drop.add(i);
+      drop.add(i + 1);
+      dropBlock(i + 2, indentOf(lines[i + 1]));
+    }
+  });
+  return lines.filter((_, i) => !drop.has(i));
 }
 
 /** A TAP `# Subtest: <name>` heading only names a file; whether it failed is decided by its result
@@ -5886,7 +5929,7 @@ export function logExcerpt(log: string, max = 25, context = 3): string {
     .split(/\r?\n/)
     .map((l) => l.replace(/^\d{4}-\d{2}-\d{2}T[\d:.]+Z\s?/, ""))
     .filter((l) => l.trim() !== "" && !l.startsWith("##[group]") && !l.startsWith("##[endgroup]"));
-  const lines = dropPassingSubtestHeadings(raw).filter((l) => !isSuccessRow(l));
+  const lines = dropPassingSubtestHeadings(dropTodoEntries(raw)).filter((l) => !isSuccessRow(l));
   const keep = new Set<number>();
   lines.forEach((l, i) => {
     if (!/error|fail|duplicate|✖|not ok/i.test(l)) return;
