@@ -1914,6 +1914,32 @@ test("a fix agent that cannot fix the failure reconciles before the loop re-chec
   assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasCompletedElements("fix-ci", "ci-reconcile");
 });
 
+for (const pushed of [true, false]) {
+  test(`guidance after an unsuccessful automatic CI fix (pushed=${pushed}) dispatches another fix-ci round (#1852)`, async () => {
+    // pushed=false reconciles once first, so its SECOND blocked result is the one that escalates.
+    const blockedRuns = pushed ? 1 : 2;
+    let fixRuns = 0;
+    const engine = await boot({
+      vars: { ciFixMax: blockedRuns },
+      responses: {
+        "pr.merge-stall-probe": { mergeState: "blocked", failingChecks: 1, failingChecksList: "server-test: https://example.test/run/2" },
+        "senior:fix-ci": () => {
+          fixRuns++;
+          return fixRuns <= blockedRuns ? { status: "blocked", pushed } : { status: "fixed" };
+        },
+      },
+    });
+    await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });
+    await engine.advanceTime(MERGEABLE_WAIT_MS + 1);
+    if (!pushed) await engine.advanceTime(MERGEABLE_WAIT_MS + 1); // the reconcile re-check waits again
+    await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
+    assert(completedElementIds(engine).has("merge-esc-attempt"), "the blocked automatic fix escalates via merge-esc-attempt");
+    const before = fixRuns;
+    await engine.completeUserTask(await mergeAnswerTaskKey(engine), { answer: "the server test leaks a port; close it" });
+    assertEquals(fixRuns, before + 1, "guidance after a blocked automatic fix must start another fix-ci round");
+  });
+}
+
 for (const answer of ["retry", "Retry.", "accept", "  "]) {
   test(`a plain ${JSON.stringify(answer)} answer to a failing-checks escalation re-arms without an agent (#1852)`, async () => {
     let fixRuns = 0;
