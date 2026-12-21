@@ -3065,6 +3065,53 @@ test("pr.merge #1241: a replay INSIDE the confirm window honours the retry deadl
   });
 });
 
+// Review #1793: a deferred replay skips the ack wait, so the early queue reconcile must apply the same
+// merged-state liveness check — a stale merged report on an OPEN PR never parks it on `queued`.
+for (const [name, live, want] of [
+  ["a stale merged report on an open PR still honours the retry deadline", "open", "retry"],
+  ["a merged report GitHub confirms parks on queued", "merged", "queued"],
+] as const) {
+  test(`pr.merge #1793: deferred replay — ${name}`, async () => {
+    const routes = (url: string, init: RequestInit | undefined) => {
+      if (/\/issues\/\d+\/comments$/.test(url) && (init?.method ?? "GET").toUpperCase() === "POST") {
+        return new Response(JSON.stringify({ message: "You have exceeded a secondary rate limit." }), {
+          status: 429,
+          statusText: "Too Many Requests",
+          headers: { "retry-after": "3600" },
+        });
+      }
+      return mergifyRoutes(url);
+    };
+    await withGithub(routes, async (calls) => {
+      const { app, stores } = fakeApp();
+      let reads = 0;
+      const h = makeHandler({
+        readReview: async () => ({ body: "lgtm", commitId: "abcdef1234567" }),
+        readHeadSha: async () => "abcdef1234567",
+        readComments: async () => {
+          if (reads++ > 0) throw new Error("HTTP 502 comments");
+          return [];
+        },
+        enqueueConfirm: { timeoutMs: 60_000, pollMs: 5 },
+        enqueueRetry: { sleep: async () => {} },
+      });
+      assertEquals(((await h(job7(), app)) as Record<string, unknown>).mergeStatus, "retry");
+      const prior = [...stores.merges].reverse().find((r) => String(r.outcome ?? "").startsWith("enqueue"));
+      const replay = makeHandler({
+        readReview: async () => ({ body: "lgtm", commitId: "abcdef1234567" }),
+        readHeadSha: async () => "abcdef1234567",
+        readComments: async () => [mergifyReply('<!-- {"state": "merged"} -->\n### Merged', String(prior?.at))],
+        readPrState: async () => ({ merged: live === "merged", state: live }) as any,
+        enqueueConfirm: { timeoutMs: 60_000, pollMs: 5 },
+        enqueueRetry: { sleep: async () => {} },
+      });
+      const again = (await replay(job7(), app)) as Record<string, unknown>;
+      assertEquals(again.mergeStatus, want, JSON.stringify(again));
+      assertEquals(calls.filter(isPost).length, 1, "no repost");
+    });
+  });
+}
+
 test("pr.merge #1241: a failed post whose PR is already queued reports queued, not a false escalation", async () => {
   let comments: any[] = [];
   const routes = (url: string, init: RequestInit | undefined) => {
@@ -3144,6 +3191,8 @@ for (const [name, replies, want, reply] of [
   // Review #1793: a stale merged report inside the 1 s skew of the post, on a PR GitHub reports OPEN,
   // is never evidence the PR was queued.
   ["a stale merged report on an open PR escalates as unknown", true, "blocked", '<!-- {"state": "merged"} -->\n### Merged'],
+  // Review #1793: the PR merged DURING a short replay wait — a fresh GitHub read confirms it.
+  ["a PR that merged during the wait reports queued", true, "queued-merged", '<!-- {"state": "merged"} -->\n### Merged'],
 ] as const) {
   test(`pr.merge #1241: crash redelivery ack timeout — ${name}`, async () => {
     await withGithub(mergifyRoutes, async (calls) => {
@@ -3164,6 +3213,7 @@ for (const [name, replies, want, reply] of [
         readHeadSha: async () => "abcdef1234567",
         // Nothing until the ack wait has TIMED OUT; only then a Mergify status report (when `replies`),
         // so `queued` can come only from the post-timeout reconciliation, never from the ack wait.
+        ...(want === "queued-merged" ? { readPrState: async () => (afterTimeout ? { merged: true, state: "merged" } : { merged: false, state: "open" }) as any } : {}),
         readComments: async () => {
           if (t >= deadline) afterTimeout = true;
           return replies && afterTimeout ? [mergifyReply(reply, String(posted?.at))] : [];
@@ -3178,7 +3228,7 @@ for (const [name, replies, want, reply] of [
         },
       });
       const out = (await h(job, app)) as Record<string, unknown>;
-      assertEquals(out.mergeStatus, want, JSON.stringify(out));
+      assertEquals(out.mergeStatus, want === "queued-merged" ? "queued" : want, JSON.stringify(out));
       if (want === "blocked") assertEquals(String(out.question).includes("queue state is unknown"), true, String(out.question));
       const posts = calls.filter((c) => /\/issues\/\d+\/comments$/.test(c.url) && c.method === "POST");
       assertEquals(posts.length, 1, "no repost");

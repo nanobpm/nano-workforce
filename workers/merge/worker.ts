@@ -1073,9 +1073,26 @@ export function makeHandler(deps: {
                 priorComments.filter((c) => Math.max(Date.parse(c.createdAt), Date.parse(c.updatedAt ?? "") || 0) <= lookupAt),
               )
             : null;
+        // Review #1793: a `merged` report is evidence only when a FRESH, cancellable GitHub read
+        // confirms the PR merged — the ONE verification every queue-state reconcile goes through, so
+        // a stale merged report (1 s timestamp skew) or a cached OPEN snapshot can never decide it.
+        const verifyMergedReport = async (state: MergifyQueueState, since: string | undefined): Promise<MergifyQueueState> => {
+          if (state.kind !== "merged") return state;
+          if (since === undefined) return { kind: "unknown" };
+          const live = classifyPrLiveness(
+            await boundedRead(
+              (signal) =>
+                withGithubCancel(signal, () =>
+                  deps.readPrState ? deps.readPrState(repo, prNumber) : fetchPrState(repo, prNumber, token, { fresh: true }),
+                ),
+              lockIoMs,
+            ).catch(() => null),
+          );
+          return live === "merged" ? state : { kind: "unknown" };
+        };
         const queueStateNow: MergifyQueueState =
           priorEnqueue !== undefined && priorComments !== null && !alreadyQueued && !priorAckPending
-            ? mergifyQueueState(priorComments, String(priorEnqueue?.at ?? ""))
+            ? await verifyMergedReport(mergifyQueueState(priorComments, String(priorEnqueue?.at ?? "")), String(priorEnqueue?.at ?? ""))
             : unscoped !== null && unscoped.kind === "queued"
             ? unscoped
             : { kind: "unknown" };
@@ -1086,16 +1103,7 @@ export function makeHandler(deps: {
         const currentQueueState = async (since: string | undefined): Promise<MergifyQueueState> => {
           const cs = await boundedRead((signal) => readComments(repo, prNumber, signal), lockIoMs).catch(() => null);
           if (cs === null) return { kind: "unknown" };
-          const state = mergifyQueueState(cs, since);
-          if (state.kind !== "merged") return state;
-          // A `merged` report is evidence only when GitHub CONFIRMS the PR merged: the 1 s timestamp
-          // skew lets an unchanged stale merged report pass the `since` scope (review #1793), so an
-          // open (or unreadable) PR never turns a stale merged report into `queued`.
-          if (since === undefined) return { kind: "unknown" };
-          const live = classifyPrLiveness(
-            await boundedRead(() => readPrState(repo, prNumber), lockIoMs).catch(() => null),
-          );
-          return live === "merged" ? state : { kind: "unknown" };
+          return verifyMergedReport(mergifyQueueState(cs, since), since);
         };
         if (priorComments === null) {
           // The comment lookup is unreadable: never post blind — a prior same-head command may be
