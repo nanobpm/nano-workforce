@@ -5,7 +5,7 @@ import handler, { routeScopeQuestion } from "../workers/persist-escalation/worke
 import { withScopeRuling } from "../workers/escalation-steward-collect/worker.ts";
 import { adjudicationFingerprint, matchAdjudication, type PrAdjudicationRow } from "./adjudications.ts";
 import { mayAutoReplayAdjudication } from "./scopeDecision.ts";
-import { parseScopeRulingMarker, parseScopeRulingRequest, scopeAdjudicationFingerprint, scopeMaterialFingerprint, scopeRulingQuestion, stripScopeRulingMarkers } from "./scopeRuling.ts";
+import { parseScopeRulingMarker, parseScopeRulingRequest, parseScopeRulings, recordScopeRuling, scopeAdjudicationFingerprint, scopeMaterialFingerprint, scopeRulingQuestion, stripScopeRulingMarkers } from "./scopeRuling.ts";
 
 const base = { issue: 12, remainder: "The CLI half (`nwf scope`) is deferred.", evidence: ["CLI command `nwf scope`", "Docs page for scope"] };
 const q = (req = base, lead = "may this close #12?") => scopeRulingQuestion({ repo: "o/r", prNumber: 5, prUrl: "https://github.com/o/r/pull/5", lead, req });
@@ -254,4 +254,27 @@ test("material modifiers and quoted literals are never dropped as deferral fille
   assertEquals(r("Export invoices left for later"), r("Export invoices"));
   assertEquals(r("Export invoices has been postponed until a follow-up"), r("Export invoices"));
   assertEquals(e("Status `pending` is shown"), e("status pending shown"), "backticks themselves are formatting");
+});
+
+// ── Issue #1794: the live-ruling ledger ───────────────────────────────────────────────────────────
+
+test("#1794: recordScopeRuling keeps one entry per issue+material and replaces a re-answer of the same key", () => {
+  const q = (issue: number, remainder = "CLI deferred") => scopeRulingQuestion({ repo: "o/r", prNumber: 1, req: { issue, remainder, evidence: [] } });
+  let ledger = recordScopeRuling(null, { question: q(1), answer: "yes", answeredBy: "operator" });
+  ledger = recordScopeRuling(ledger, { question: q(2), answer: "no", answeredBy: "agent" });
+  assertEquals(parseScopeRulings(ledger).map((r) => [r.issue, r.answer, r.answeredBy]), [[1, "yes", "operator"], [2, "no", "agent"]]);
+  ledger = recordScopeRuling(ledger, { question: q(1), answer: "no after all", answeredBy: "operator" });
+  assertEquals(parseScopeRulings(ledger).map((r) => [r.issue, r.answer]), [[2, "no"], [1, "no after all"]]);
+  // A materially different remainder for the same issue is a separate live ruling.
+  ledger = recordScopeRuling(ledger, { question: q(1, "migration deferred"), answer: "ok", answeredBy: "operator" });
+  assertEquals(parseScopeRulings(ledger).length, 3);
+});
+
+test("#1794: a blank question/answer adds nothing and a malformed ledger parses as empty", () => {
+  assertEquals(recordScopeRuling("not json", { question: "", answer: "x", answeredBy: "operator" }), undefined);
+  assertEquals(parseScopeRulings("not json"), []);
+  assertEquals(parseScopeRulings('[{"key":1}]'), []);
+  const legacy = recordScopeRuling(undefined, { question: "Scope integrity: free text", answer: "y", answeredBy: undefined });
+  const [e] = parseScopeRulings(legacy);
+  assertEquals([e.issue, e.material, e.answeredBy, e.key.startsWith("scope-question:")], [null, null, "unknown", true]);
 });

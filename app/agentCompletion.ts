@@ -484,6 +484,8 @@ export const RESERVED_COMPLETION_VARIABLES: readonly string[] = [
   "scopePending",
   "scopeAnswer",
   "scopeAnsweredBy",
+  "scopeRulings",
+  "nextScopeRulings",
   "scopeFixRound",
   "answeredBy",
   "completedUserTaskKey",

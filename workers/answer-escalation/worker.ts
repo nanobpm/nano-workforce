@@ -24,6 +24,7 @@ import { runGh, useGh } from "../../app/github.ts";
 import { githubFetch, githubHttpError, retryingGithubWorker } from "../../app/githubTransient.ts";
 import { endOpenMergeAuditWait } from "../../app/reviewWaitAudit.ts";
 import { answeredByFromActorKind, isOperatorDecision, postAgentScopeDecisionNote, type ScopeNoteDeps } from "../../app/scopeDecision.ts";
+import { recordScopeRuling } from "../../app/scopeRuling.ts";
 import { serialTx } from "../../app/serialTx.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
@@ -326,6 +327,13 @@ async function answerEscalation(job: Parameters<AppJobHandler<In>>[0], app: Para
       { repo, prNumber, prUrl: nonBlank(job.variables.prUrl) ?? `${repo}#${prNumber}`, answeredBy, answer, decisionId: target?.id ?? escalationId },
       scopeNoteDeps,
     );
+  }
+  // Fold THIS scope ruling into the ledger of every live ruling (issue #1794): `scopeAnswer` carries
+  // only the latest, so with sequential rulings for two closing issues the classifier would lose the
+  // earlier one and re-raise it. The ledger is keyed by affected issue + material fingerprint.
+  if (job.variables.scopePending === true) {
+    const nextScopeRulings = recordScopeRuling(job.variables.scopeRulings, { question: job.variables.question, answer, answeredBy });
+    if (nextScopeRulings !== undefined) return { answeredBy, nextScopeRulings };
   }
   return { answeredBy };
 }

@@ -42,6 +42,7 @@ delivery.**
 | `prNumber` | PR number                                                           |
 | `scopeAnswer` | present only when resuming from a scope escalation you raised — the answer text |
 | `scopeAnsweredBy` | who answered that escalation, from the completer's auth identity (never from the answer text): `operator`, `agent`, or `unknown` |
+| `scopeRulings` | JSON array of EVERY live scope ruling on this PR (issue #1794), one per affected issue + material scope: `{ key, issue, material, answer, answeredBy, question }`. `scopeAnswer` is only the latest of these |
 | `autoMerge` | `true` when this PR merges automatically once it converges |
 | `humanApproval` | `true` when a human must approve the merge after you pass it |
 | `prompt`   | this document                                                       |
@@ -173,7 +174,11 @@ the worker fence says held), and do not bother writing a result.
      issue's scope.
 
 5. **Honor an operator decision — only an operator's.** If `scopeAnswer` is present,
-   someone answered a scope escalation you raised. Check `scopeAnsweredBy`:
+   someone answered a scope escalation you raised. Check `scopeAnsweredBy`.
+   When `scopeRulings` is present, apply the rules below to **each** entry (its own
+   `answer`, `answeredBy` and decided `question`), not just the latest: rulings given
+   sequentially for different closing issues are all live, so never re-raise an issue
+   whose material scope an `operator` entry already decided.
    - The answer is followed by a **"Ruling context"** block: the exact scope question it
      decided (affected issue, undelivered remainder, material evidence). The ruling applies
      **only** to that issue and that material scope. If the PR now closes a different issue,

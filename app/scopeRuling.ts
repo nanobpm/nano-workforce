@@ -262,3 +262,65 @@ export function scopeRulingQuestion(input: { repo: string; prNumber: number | un
     scopeRulingMarker(req),
   ].join("\n");
 }
+
+/** One live scope ruling in the `scopeRulings` ledger (issue #1794). */
+export interface ScopeRulingEntry {
+  /** Ledger key: `scope-ruling:<issue>:<material>` for a canonical (marker-carrying) question, else a
+   *  hash of the decided question text. One entry per key; a later answer to the same key replaces it. */
+  key: string;
+  /** Affected issue number, when the decided question carried a material marker. */
+  issue: number | null;
+  /** Material fingerprint, when the decided question carried a material marker. */
+  material: string | null;
+  answer: string;
+  /** Provenance from the completer's auth identity (`operator` / `agent` / `unknown`), never text. */
+  answeredBy: string;
+  /** The exact scope question this answer decided. */
+  question: string;
+}
+
+function isEntry(v: unknown): v is ScopeRulingEntry {
+  if (v === null || typeof v !== "object") return false;
+  const r: Record<string, unknown> = Object.fromEntries(Object.entries(v));
+  return typeof r.key === "string" && typeof r.answer === "string" && typeof r.answeredBy === "string" && typeof r.question === "string";
+}
+
+/** Parse the `scopeRulings` ledger (a JSON-array string, so it rides a scalar envelope). A blank or
+ *  malformed ledger is empty — never throws. */
+export function parseScopeRulings(v: unknown): ScopeRulingEntry[] {
+  if (typeof v !== "string" || v.trim() === "") return [];
+  try {
+    const parsed: unknown = JSON.parse(v);
+    return Array.isArray(parsed) ? parsed.filter(isEntry) : [];
+  } catch {
+    return [];
+  }
+}
+
+/** The ledger key of a decided scope question (see `ScopeRulingEntry.key`). */
+export function scopeRulingKey(question: string): string {
+  return scopeAdjudicationFingerprint(question) ?? `scope-question:${createHash("sha256").update(question.trim(), "utf8").digest("hex").slice(0, 32)}`;
+}
+
+/** Fold one answered scope escalation into the ledger: every live ruling is kept, keyed by affected
+ *  issue + material fingerprint, so sequential rulings for two closing issues both reach the
+ *  classifier (issue #1794) instead of the latest overwriting the earlier one. A re-answer of the same
+ *  key replaces that entry. Returns the ledger as a JSON string, or undefined when there is nothing to add
+ *  (no decided question or no answer). */
+export function recordScopeRuling(prior: unknown, input: { question: string | null | undefined; answer: string | null | undefined; answeredBy: string | null | undefined }): string | undefined {
+  const entries = parseScopeRulings(prior);
+  const question = typeof input.question === "string" ? input.question.trim() : "";
+  const answer = typeof input.answer === "string" ? input.answer.trim() : "";
+  if (question === "" || answer === "") return undefined;
+  const key = scopeRulingKey(question);
+  const marker = parseScopeRulingMarker(question);
+  const entry: ScopeRulingEntry = {
+    key,
+    issue: marker?.issue ?? null,
+    material: marker?.material ?? null,
+    answer,
+    answeredBy: typeof input.answeredBy === "string" && input.answeredBy.trim() !== "" ? input.answeredBy.trim() : "unknown",
+    question,
+  };
+  return JSON.stringify([...entries.filter((e) => e.key !== key), entry]);
+}

@@ -16,6 +16,7 @@ import { assertEquals } from "#test-assert";
 import { questionFingerprint } from "../app/github.ts";
 import { reviewWaitReason } from "../app/reviewWait.ts";
 import handler, { makeAnswerEscalationHandler } from "../workers/answer-escalation/worker.ts";
+import { parseScopeRulings, recordScopeRuling, scopeRulingQuestion } from "../app/scopeRuling.ts";
 
 function fakeApp(escalationRows: Record<string, unknown>[], prRows: Record<string, unknown>[] = [], merges: Record<string, unknown>[] = []) {
   const updates: { key: unknown; patch: Record<string, unknown> }[] = [];
@@ -746,4 +747,16 @@ test("#1109: a retry after the escalation was already retired still reports the 
   const out = await makeAnswerEscalationHandler(gh.deps)(scopeJob(44) as any, app as any);
   assertEquals(out, { answeredBy: "operator" });
   assertEquals(gh.comments.length, 0, "the open-row guard still fences the note");
+});
+
+test("#1794: a scope answer folds into the prior scopeRulings ledger, keeping the earlier issue's ruling", async () => {
+  const { app, completions } = fakeApp([{ id: 9, pr_key: "o/r#1984", status: "open", question: "scope?" }]);
+  completions.push({ id: 41, user_task_key: "ut-1", actor_id: "op", actor_kind: "human", variables_json: JSON.stringify({ answer: "MVP scope agreed" }) });
+  const q = (issue: number) => scopeRulingQuestion({ repo: "o/r", prNumber: 1984, req: { issue, remainder: "rest deferred", evidence: [] } });
+  const job = scopeJob(41);
+  job.variables.question = q(1961);
+  job.variables.scopeRulings = recordScopeRuling(null, { question: q(1960), answer: "close 1960", answeredBy: "operator" });
+  const out = await makeAnswerEscalationHandler(fakeGh().deps)(job as any, app as any);
+  assertEquals(out.answeredBy, "operator");
+  assertEquals(parseScopeRulings(out.nextScopeRulings).map((r) => [r.issue, r.answer, r.answeredBy]), [[1960, "close 1960", "operator"], [1961, "MVP scope agreed", "operator"]]);
 });

@@ -11,6 +11,7 @@
 import { after, test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import { readFileSync } from "node:fs";
+import { parseScopeRulings, recordScopeRuling, scopeRulingQuestion } from "./scopeRuling.ts";
 import { assertThatInstance, byProcessId, createWasmEngineClient, type WasmEngineClient } from "@nanobpm/urban-testkit";
 
 const MODEL = readFileSync("resources/processes/convergence-loop.bpmn", "utf8");
@@ -315,4 +316,40 @@ test("#1704: a free-form (untyped) needs_input answer is never promoted to a sco
   await engine.completeUserTask(open[0].userTaskKey, { answer: "yes" });
   assertThatInstance(engine, byProcessId("convergence-loop")).hasNoIncident();
   assertEquals(seen["senior:scope-classify"][0]?.scopeAnswer ?? null, null);
+});
+
+// ── Issue #1794: every live ruling reaches the classifier, not just the latest ─────────────────────
+
+test("#1794: sequential operator rulings for two closing issues BOTH reach the classifier (scopeRulings)", async () => {
+  const req = (issue: number) => ({ issue, remainder: `harnesses for #${issue} deferred`, evidence: [`harness for #${issue}`] });
+  const { engine, seen } = await boot({
+    "senior:scope-classify": [
+      { scopeBlocked: true, scopeBlockReason: "1960 partial", scopeRulingIssue: 1960, scopeRulingRemainder: "harnesses for #1960 deferred", scopeRulingEvidence: "harness for #1960" },
+      { scopeBlocked: true, scopeBlockReason: "1961 partial", scopeRulingIssue: 1961, scopeRulingRemainder: "harnesses for #1961 deferred", scopeRulingEvidence: "harness for #1961" },
+      { scopeBlocked: false, scopeBlockReason: "" },
+    ],
+    // Mirrors the real persist-escalation: a typed request renders the canonical marker-carrying question.
+    "pr.persist-escalation": (job) => {
+      const issue = Number(job.variables.scopeRulingIssue);
+      return { escalated: true, scopePending: true, question: scopeRulingQuestion({ repo: "nanobpm/nano-bpm", prNumber: 1984, req: req(issue) }), scopeRulingIssue: null, scopeRulingRemainder: null, scopeRulingEvidence: null };
+    },
+    // Mirrors the real worker: fold this ruling into the ledger read from process scope.
+    "pr.answer-escalation": (job) => ({
+      answeredBy: "operator",
+      nextScopeRulings: recordScopeRuling(job.variables.scopeRulings, { question: String(job.variables.question), answer: String(job.variables.answer), answeredBy: "operator" }),
+    }),
+  });
+  for (const answer of ["Close #1960, rest is a non-goal", "Close #1961 too"]) {
+    const open = await engine.openUserTasks();
+    assertEquals(open.length, 1, "parks on the scope escalation");
+    await engine.completeUserTask(open[0].userTaskKey, { answer });
+  }
+  assertThatInstance(engine, byProcessId("convergence-loop")).hasNoIncident();
+  const third = seen["senior:scope-classify"][2];
+  assert(third, "the classifier re-runs after the second ruling");
+  const rulings = parseScopeRulings(third.scopeRulings);
+  assertEquals(rulings.map((r) => r.issue), [1960, 1961], "both live rulings, keyed by issue");
+  assertEquals(rulings.map((r) => r.answer), ["Close #1960, rest is a non-goal", "Close #1961 too"]);
+  assert(rulings.every((r) => r.answeredBy === "operator" && r.material !== null), "each keeps its provenance and material fingerprint");
+  assertEquals(completions(engine, "persist-converged"), 1);
 });
