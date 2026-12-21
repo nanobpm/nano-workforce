@@ -799,14 +799,6 @@ export function parseRefList(s: string, repo: string): string[] {
   return out;
 }
 
-/** Issue #1299 review: the review task's claim is not yet reconciled to an instance key — retry the job. */
-export class ReviewClaimUnreconciledError extends Error {
-  constructor(prKey: string) {
-    super(`pr.followups-apply: review claim for ${prKey} not yet reconciled to an instance; retrying`);
-    this.name = "ReviewClaimUnreconciledError";
-  }
-}
-
 /** Record the review task's decisions (the `pr.followups-apply` worker). Idempotent: only `review`
  *  rows move, so a redelivered job is a no-op. When `reviewProcessKey` is given (the worker always passes
  *  its job's instance key) the decisions apply ONLY if that instance is the PR's CURRENT, not-yet-reviewed
@@ -828,18 +820,18 @@ export function recordReviewDecisions(
     )[0];
     if (current && !current.reviewed_at && current.review_process_key === null && current.review_claimed_at !== null) {
       // Issue #1299 review: the review completed before reconciliation recorded its key (a lost start
-      // response). The claim token proves this instance IS the current claim: adopt it and apply. Without
-      // a matching token (a pre-token instance), stay retryable until the reconcile adopts it — never
-      // complete with zero counts and silently drop the operator's decisions.
-      if (claimToken !== undefined && claimToken === followUpReviewClaimToken(prKey, current.review_claimed_at)) {
+      // response). Never throw here: an ordinary error burns the job's retries before the next poll can
+      // reconcile, and nothing revives the resulting incident. A matching claim token proves this instance
+      // IS the current claim; a pre-token (legacy) instance carries none, and the claim admits only one
+      // live review, so it is adopted too. A token for a DIFFERENT claim is a stale instance: a no-op.
+      const legacy = claimToken === undefined;
+      if (legacy || claimToken === followUpReviewClaimToken(prKey, current.review_claimed_at)) {
         db.run("UPDATE followup_harvests SET review_process_key = ? WHERE pr_key = ? AND review_claimed_at = ? AND review_process_key IS NULL", [
           reviewProcessKey,
           prKey,
           current.review_claimed_at,
         ]);
         current.review_process_key = reviewProcessKey;
-      } else {
-        throw new ReviewClaimUnreconciledError(prKey);
       }
     }
     if (!current || current.reviewed_at || current.review_process_key === null || String(current.review_process_key) !== reviewProcessKey) {

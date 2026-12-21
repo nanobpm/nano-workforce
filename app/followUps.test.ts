@@ -2,7 +2,6 @@
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { throws } from "node:assert/strict";
 import { after, mock, test } from "node:test";
 import { assert, assertEquals, assertStringIncludes } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
@@ -33,7 +32,6 @@ import {
   pollFollowUps,
   provenanceNames,
   recordReviewDecisions,
-  ReviewClaimUnreconciledError,
   FOLLOWUP_OPERATOR_APPROVED_REASON,
   resolveFollowUpPolicy,
   readFollowUpPolicy,
@@ -1678,11 +1676,25 @@ test("#1299 review: a review completed BEFORE reconciliation records its key app
     await pollFollowUps(data, base.deps);
     const token = String(base.instances[0]?.followupReviewClaim);
     data.source().db.run("UPDATE followup_harvests SET review_process_key = NULL WHERE pr_key = 'o/r#7'");
-    // No / wrong token: stays retryable instead of completing with zero counts.
-    throws(() => recordReviewDecisions(data, "o/r#7", { dispatch: "#12", hold: "", close: "" }, NOW, "100"), ReviewClaimUnreconciledError);
-    throws(() => recordReviewDecisions(data, "o/r#7", { dispatch: "#12", hold: "", close: "" }, NOW, "100", "o/r#7@other"), ReviewClaimUnreconciledError);
+    // A token for a different claim is a stale instance: a no-op that never claims the row (and never throws,
+    // which would burn the job's retries into an incident nothing revives).
+    assertEquals(recordReviewDecisions(data, "o/r#7", { dispatch: "#12", hold: "", close: "" }, NOW, "100", "o/r#7@other"), { approved: 0, held: 0, close: 0 });
+    assertEquals(harvestRow(data)?.review_process_key, null);
     assertEquals(recordReviewDecisions(data, "o/r#7", { dispatch: "#12", hold: "", close: "" }, NOW, "100", token), { approved: 1, held: 0, close: 0 });
     assertEquals(harvestRow(data)?.review_process_key, "100");
+  });
+});
+
+test("#1299 review: a legacy (pre-token) review completed before reconciliation applies in one attempt", async () => {
+  await withData(async (data) => {
+    await seedMergedPr(data, 7);
+    const fake = fakeGithub({ body: "Follow-up: #12" });
+    const base = deps(fake, { repoPolicy: async () => "task" });
+    await pollFollowUps(data, base.deps);
+    data.source().db.run("UPDATE followup_harvests SET review_process_key = NULL WHERE pr_key = 'o/r#7'");
+    assertEquals(recordReviewDecisions(data, "o/r#7", { dispatch: "#12", hold: "", close: "" }, NOW, "100"), { approved: 1, held: 0, close: 0 });
+    assertEquals(harvestRow(data)?.review_process_key, "100");
+    assert(data.source().db.all<{ reviewed_at: string | null }>("SELECT reviewed_at FROM followup_harvests WHERE pr_key = 'o/r#7'")[0]?.reviewed_at);
   });
 });
 
@@ -1691,9 +1703,17 @@ test("#1299 review: each claim is stamped from a live clock, not the pass-start 
     await seedMergedPr(data, 7);
     const fake = fakeGithub({ body: "Follow-up: #12" });
     const base = deps(fake, { repoPolicy: async () => "task" });
-    const before = Date.now();
-    await pollFollowUps(data, { ...base.deps, now: undefined });
-    const claimed = Date.parse(String(harvestRow(data)?.review_claimed_at));
-    assert(claimed >= before);
+    // Freeze Date at NOW (the fixtures' merge date stays inside the harvest window) while still omitting
+    // deps.now, so the live-clock path runs; tick it so the claim must come from the clock, not pass start.
+    mock.timers.enable({ apis: ["Date"], now: NOW.getTime() });
+    try {
+      const pass = pollFollowUps(data, { ...base.deps, now: undefined });
+      mock.timers.tick(1000);
+      await pass;
+      const claimed = Date.parse(String(harvestRow(data)?.review_claimed_at));
+      assert(claimed >= NOW.getTime());
+    } finally {
+      mock.timers.reset();
+    }
   });
 });
