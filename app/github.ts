@@ -5018,11 +5018,11 @@ export async function fetchClosingIssues(
   prNumber: number,
   token: string,
   timeoutMs: number = ISSUE_BODY_TIMEOUT_MS,
-): Promise<{ repo: string; number: number }[] | null> {
+): Promise<ClosingIssueRef[] | null> {
   const [owner, name] = repo.split("/");
   if (!owner || !name) return null;
   const query = withRateLimitCost(
-    "query($o:String!,$n:String!,$num:Int!,$after:String){repository(owner:$o,name:$n){pullRequest(number:$num){closingIssuesReferences(first:50,after:$after){pageInfo{hasNextPage endCursor}nodes{number repository{nameWithOwner}}}}}}",
+    "query($o:String!,$n:String!,$num:Int!,$after:String){repository(owner:$o,name:$n){pullRequest(number:$num){closingIssuesReferences(first:50,after:$after){pageInfo{hasNextPage endCursor}nodes{number repository{nameWithOwner} assignees(first:100){pageInfo{hasNextPage} nodes{login}}}}}}}",
   );
   const site = "github.issue-claim-closing";
   return collectClosingIssues(async (after) => {
@@ -5053,8 +5053,8 @@ const CLOSING_ISSUES_MAX_PAGES = 20;
  * or exceeding the page cap — never a silently truncated list. */
 export async function collectClosingIssues(
   fetchPage: (after: string | null) => Promise<ClosingIssuesPage | null>,
-): Promise<{ repo: string; number: number }[] | null> {
-  const all: { repo: string; number: number }[] = [];
+): Promise<ClosingIssueRef[] | null> {
+  const all: ClosingIssueRef[] = [];
   let after: string | null = null;
   try {
     for (let i = 0; i < CLOSING_ISSUES_MAX_PAGES; i++) {
@@ -5071,7 +5071,10 @@ export async function collectClosingIssues(
   }
 }
 
-export type ClosingIssuesPage = { refs: { repo: string; number: number }[]; hasNextPage: boolean; endCursor: string | null };
+/** A closing issue of a PR; `assignees` is present only when read alongside the reference (issue #1787). */
+export type ClosingIssueRef = { repo: string; number: number; assignees?: string[] };
+
+export type ClosingIssuesPage = { refs: ClosingIssueRef[]; hasNextPage: boolean; endCursor: string | null };
 
 /** Pure: one `closingIssuesReferences` page with its `pageInfo`; `null` when malformed. A missing
  * `pageInfo` reads as the last page. */
@@ -5089,7 +5092,7 @@ export function parseClosingIssuesPage(res: unknown): ClosingIssuesPage | null {
 }
 
 /** Pure: the closing-issue refs from a `closingIssuesReferences` GraphQL response; `null` when malformed. */
-export function parseClosingIssues(res: unknown): { repo: string; number: number }[] | null {
+export function parseClosingIssues(res: unknown): ClosingIssueRef[] | null {
   const data = isRecord(res) && isRecord(res.data) ? res.data : null;
   const repository = data !== null && isRecord(data.repository) ? data.repository : null;
   const pr = repository !== null && isRecord(repository.pullRequest) ? repository.pullRequest : null;
@@ -5097,9 +5100,24 @@ export function parseClosingIssues(res: unknown): { repo: string; number: number
   if (refs === null || !Array.isArray(refs.nodes)) return null;
   return refs.nodes.flatMap((n: unknown) =>
     isRecord(n) && typeof n.number === "number" && isRecord(n.repository) && typeof n.repository.nameWithOwner === "string"
-      ? [{ repo: n.repository.nameWithOwner, number: n.number }]
+      ? [withAssignees({ repo: n.repository.nameWithOwner, number: n.number }, n.assignees)]
       : [],
   );
+}
+
+/** Attaches a closing issue's assignee logins read IN the closingIssuesReferences query (issue #1787), so
+ * the PR claim check needs no per-issue read. Omitted (the caller falls back to a per-issue read) when the
+ * node carries no well-formed assignee list, or its `pageInfo` is missing/malformed or reports more pages
+ * (completeness unknown fails closed to the fallback read). */
+function withAssignees(ref: ClosingIssueRef, conn: unknown): ClosingIssueRef {
+  if (!isRecord(conn) || !Array.isArray(conn.nodes)) return ref;
+  if (!isRecord(conn.pageInfo) || conn.pageInfo.hasNextPage !== false) return ref;
+  const logins: string[] = [];
+  for (const a of conn.nodes) {
+    if (!isRecord(a) || typeof a.login !== "string") return ref;
+    logins.push(a.login);
+  }
+  return { ...ref, assignees: logins };
 }
 
 /** Pure (issue #1667): a claim target's settled state from the REST issues payload, which covers PRs too.

@@ -300,3 +300,47 @@ test("#1667 collectClosingIssues fails closed (null) on a failed page, stuck cur
   const bad = { data: { repository: { pullRequest: { closingIssuesReferences: { pageInfo: { hasNextPage: "yes" }, nodes: [] } } } } };
   assert.equal(parseClosingIssuesPage(bad), null);
 });
+
+test("#1787 closing-issue assignees are parsed from the closingIssuesReferences query; a paged/malformed list is omitted", () => {
+  const node = (assignees: unknown) => ({ number: 3, repository: { nameWithOwner: "o/r" }, assignees });
+  const res = (a: unknown) => ({ data: { repository: { pullRequest: { closingIssuesReferences: { nodes: [node(a)] } } } } });
+  assert.deepEqual(parseClosingIssues(res({ pageInfo: { hasNextPage: false }, nodes: [{ login: "bob" }] })), [{ repo: "o/r", number: 3, assignees: ["bob"] }]);
+  assert.deepEqual(parseClosingIssues(res({ pageInfo: { hasNextPage: true }, nodes: [{ login: "bob" }] })), [{ repo: "o/r", number: 3 }]);
+  assert.deepEqual(parseClosingIssues(res({ nodes: [{ nope: 1 }] })), [{ repo: "o/r", number: 3 }]);
+  // Missing / null / non-object / non-boolean pageInfo: completeness unknown, so fall back (no assignees).
+  for (const pageInfo of [undefined, null, "x", {}, { hasNextPage: "false" }]) {
+    assert.deepEqual(parseClosingIssues(res({ pageInfo, nodes: [] })), [{ repo: "o/r", number: 3 }]);
+  }
+});
+
+test("#1787 batched closing-issue assignees need no per-issue read; refs without them are read concurrently", async () => {
+  const io = prIo({ 7: [] }, [
+    { repo: "o/r", number: 3, assignees: [] },
+    { repo: "o/r", number: 4, assignees: ["bob"] },
+  ]);
+  const reads: number[] = [];
+  const base = io.assignees.bind(io);
+  io.assignees = async (r: string, n: number) => {
+    reads.push(n);
+    return await base(r, n);
+  };
+  const held = await runClaim(io, { repo: "o/r", claimTarget: "pr", prNumber: 7, prKey: "o/r#7" });
+  assert.equal(held.claimOutcome, "held");
+  assert.equal(held.claimHolders, "@bob");
+  assert.deepEqual(reads, [], "no per-issue read when the query carried the assignees");
+
+  let inFlight = 0;
+  let peak = 0;
+  const io2 = prIo({ 7: [], 3: [], 4: ["carol"] }, [{ repo: "o/r", number: 3 }, { repo: "o/r", number: 4 }]);
+  const base2 = io2.assignees.bind(io2);
+  io2.assignees = async (r: string, n: number) => {
+    inFlight++;
+    peak = Math.max(peak, inFlight);
+    await new Promise((res) => setTimeout(res, 5));
+    inFlight--;
+    return await base2(r, n);
+  };
+  const out = await runClaim(io2, { repo: "o/r", claimTarget: "pr", prNumber: 7, prKey: "o/r#7" });
+  assert.equal(out.claimHolders, "@carol");
+  assert.equal(peak, 2, "closing-issue reads run concurrently");
+});
