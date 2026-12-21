@@ -34,8 +34,14 @@ export type FetchPrHead = typeof fetchPrHead;
  * merged/closed/open matrix without a transport; the default binds the canonical `fetchPrState`. */
 export type ReadLiveness = (repo: string, prNumber: number) => Promise<"open" | "merged" | "closed" | "unknown">;
 
-const defaultReadLiveness: ReadLiveness = async (repo, prNumber) =>
-  classifyPrLiveness(await fetchPrState(repo, prNumber, process.env.GITHUB_TOKEN ?? ""));
+/** Build the production liveness reader. ALWAYS an uncached (`fresh: true`) read (PR #1791 review):
+ * the CLOSED re-confirmation feeding `closedPrIsGone` must never reuse the first CLOSED snapshot, or a
+ * PR reopened between the two reads is abandoned while open. Exported so a test pins the flag. */
+export function makeReadLiveness(fetchState: typeof fetchPrState = fetchPrState): ReadLiveness {
+  return async (repo, prNumber) => classifyPrLiveness(await fetchState(repo, prNumber, process.env.GITHUB_TOKEN ?? "", { fresh: true }));
+}
+
+const defaultReadLiveness: ReadLiveness = makeReadLiveness();
 
 export function makeHandler(
   submit: Submit,

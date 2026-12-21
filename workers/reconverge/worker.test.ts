@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import { assert, assertEquals, assertRejects, assertStringIncludes } from "#test-assert";
 import { noopLog } from "../../test/log.ts";
-import { makeHandler, type FetchPrHead, type ReadLiveness, type Submit } from "./worker.ts";
+import { makeHandler, makeReadLiveness, type FetchPrHead, type ReadLiveness, type Submit } from "./worker.ts";
 
 // Deterministic liveness stub for hand-off tests: never reach the real GitHub transport.
 const openLive: ReadLiveness = async () => "open";
@@ -379,4 +379,18 @@ test("a human assessment `fix:` answer rides the hand-off as instructions (#1037
   const text = String(args[12]);
   assertEquals(text.startsWith("base\n\n"), true);
   assertEquals(text.includes("fix: bound the pool"), true);
+});
+
+// PR #1791 review: the production liveness reader must bypass the snapshot cache on EVERY read, so
+// the CLOSED re-confirmation never reuses the first CLOSED snapshot of a PR reopened in between.
+test("the production liveness reader always reads fresh (uncached)", async () => {
+  const seen: unknown[] = [];
+  const read = makeReadLiveness((async (_r: string, _n: number, _t: string, opts?: unknown) => {
+    seen.push(opts);
+    return null;
+  }) as never);
+  await read("o/r", 1);
+  await read("o/r", 1);
+  assertEquals(seen.length, 2);
+  for (const o of seen) assertEquals((o as { fresh?: boolean }).fresh, true);
 });
