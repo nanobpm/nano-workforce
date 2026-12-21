@@ -301,3 +301,32 @@ test("ensureFreshHeadRun reopen: the ownership guard runs after the awaited pre-
     assertEquals(log().filter((l) => l.startsWith("pr close") || l.startsWith("pr reopen")), []);
   });
 });
+
+test("ensureFreshHeadRun reopen: a run cancelled after its close (during post-close evidence reads) never reopens the PR (PR #1780 review)", async () => {
+  await withFakeGh(false, async () => {
+    let reopened = false;
+    let cancelled = false;
+    const res = await ensureFreshHeadRun(
+      "acme/widgets",
+      7,
+      "reopen",
+      undefined,
+      undefined,
+      async () => {},
+      {
+        attempts: 1,
+        sleep: async () => {},
+        stillOwns: async () => !cancelled,
+        gh: async (args) => {
+          if (args[0] === "api") cancelled = true;
+          return await withCloser(async (a) => {
+            if (a[1] === "reopen") reopened = true;
+            return "";
+          })(args);
+        },
+      },
+      async () => {},
+    );
+    assertEquals([res, reopened], ["closed", false]);
+  });
+});

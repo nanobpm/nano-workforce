@@ -3719,6 +3719,10 @@ export interface ReopenRetryOpts {
    * last `closed` event must then BE that event — timestamps alone cannot tell an earlier same-account
    * close/reopen inside the skew window from a later re-close cycle. */
   closedEventId?: number;
+  /** PR #1780 review: re-proves the run still owns the PR AND is live, checked after every awaited
+   * closer read and immediately before each `gh pr reopen`. `false` (or a throw) vetoes the reopen, so a
+   * run cancelled/replaced while evidence was being read never resurrects its PR. */
+  stillOwns?: () => Promise<boolean>;
 }
 
 /** Reopen a PR that nwf itself closed, retrying with exponential backoff (issue #1257). A failed
@@ -3748,6 +3752,10 @@ async function reopenPullRequestWithRetryUnfenced(repo: string, number: number |
       return false;
     }
     if (closer.kind === "unknown") continue;
+    if (opts.stillOwns && !(await opts.stillOwns().catch(() => false))) {
+      console.warn(`[reopen] refusing to reopen ${repo}#${n}: the run no longer owns it or is no longer live`);
+      return false;
+    }
     try {
       await gh(["pr", "reopen", n, "--repo", repo]);
       return true;

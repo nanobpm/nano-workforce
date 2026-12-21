@@ -525,3 +525,40 @@ test("reopenClosedMarker (PR #1780 review): the close-event id round-trips along
   assertEquals(parseReopenClosedEventId(m), 42);
   assertEquals(parseReopenClosedEventId(reopenClosedMarker("abc123", 1700000000000)), null);
 });
+
+test("reopenPullRequestWithRetry: a run cancelled during the closer read never reopens — the guard re-runs after it (PR #1780 review)", async () => {
+  const calls: string[] = [];
+  let cancelled = false;
+  const ok = await reopenPullRequestWithRetry("o/r", 1, {
+    sleep: async () => {},
+    stillOwns: async () => {
+      calls.push("guard");
+      return !cancelled;
+    },
+    gh: async (args) => {
+      // The closer read is pending when the cancel lands.
+      if (args[0] === "api") cancelled = true;
+      return await withCloser(async (a) => {
+        calls.push(a.slice(0, 2).join(" "));
+        return "";
+      })(args);
+    },
+  });
+  assertEquals(ok, false);
+  assertEquals(calls, ["guard"]);
+});
+
+test("reopenPullRequestWithRetry: a throwing ownership guard fails closed (PR #1780 review)", async () => {
+  let reopened = false;
+  const ok = await reopenPullRequestWithRetry("o/r", 1, {
+    sleep: async () => {},
+    stillOwns: async () => {
+      throw new Error("db down");
+    },
+    gh: withCloser(async (args) => {
+      if (args[1] === "reopen") reopened = true;
+      return "";
+    }),
+  });
+  assertEquals([ok, reopened], [false, false]);
+});
