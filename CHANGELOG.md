@@ -1,3 +1,19 @@
+## [0.322.0](https://github.com/nanobpm/nano-workforce/compare/v0.321.5...v0.322.0) (2026-12-21)
+
+### Features
+
+* claim issues on plan-fanout and delivery-graph agent steps ([#1792](https://github.com/nanobpm/nano-workforce/issues/1792)) ([d387a3c](https://github.com/nanobpm/nano-workforce/commit/d387a3c752bb1300d01e47b9de7e602b33f31138)), closes [#1668](https://github.com/nanobpm/nano-workforce/issues/1668)
+* **follow-ups:** guard auto-dispatch with idempotency, repo-config and opt-in checks ([#1820](https://github.com/nanobpm/nano-workforce/issues/1820)) ([da04732](https://github.com/nanobpm/nano-workforce/commit/da047321bfb81c3a06a6625f26b2a0303354a491)), closes [#1308](https://github.com/nanobpm/nano-workforce/issues/1308)
+
+### Bug Fixes
+
+* **merge:** keep tracking recorded landings through read failures and surface retracted merges ([#1823](https://github.com/nanobpm/nano-workforce/issues/1823)) ([247495c](https://github.com/nanobpm/nano-workforce/commit/247495c20981998d6e7e8b4d090ec2f1683cf409)), closes [#1235](https://github.com/nanobpm/nano-workforce/issues/1235)
+* **merge:** tighten pr.rebase-failure classification edge cases ([#1822](https://github.com/nanobpm/nano-workforce/issues/1822)) ([fc0e150](https://github.com/nanobpm/nano-workforce/commit/fc0e1502d00e312fb7a0a4707273a4252e84c293)), closes [#1733](https://github.com/nanobpm/nano-workforce/issues/1733)
+
+### Performance Improvements
+
+* **readiness:** back off the engine probe cadence to 5 min on not-ready polls ([#1808](https://github.com/nanobpm/nano-workforce/issues/1808)) ([#1811](https://github.com/nanobpm/nano-workforce/issues/1811)) ([3131367](https://github.com/nanobpm/nano-workforce/commit/31313673c86ee488a27ba928db75c1f5ade0d630)), closes [#428](https://github.com/nanobpm/nano-workforce/issues/428)
+
 ## [0.321.5](https://github.com/nanobpm/nano-workforce/compare/v0.321.4...v0.321.5) (2026-12-21)
 
 ### Bug Fixes
