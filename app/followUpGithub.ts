@@ -75,6 +75,17 @@ export function defaultFollowUpGithub(token: string, isMerged: (prKey: string) =
       const st = isRecord(res) ? s(res.state).toLowerCase() : "";
       return st === "open" || st === "closed" ? st : null;
     },
+    async issueOrigin(repo, number) {
+      let res: unknown;
+      try {
+        res = await api("GET", `repos/${repo}/issues/${number}`);
+      } catch {
+        return null;
+      }
+      if (!isRecord(res)) return null;
+      const labels = Array.isArray(res.labels) ? res.labels.map((l) => (isRecord(l) ? s(l.name) : s(l))).filter((l) => l !== "") : [];
+      return { body: s(res.body), labels };
+    },
     async closeIssue(repo, number) {
       await api("PATCH", `repos/${repo}/issues/${number}`, { state: "closed", state_reason: "not_planned" });
     },

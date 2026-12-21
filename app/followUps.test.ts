@@ -12,6 +12,9 @@ import {
   applyReviewDecisions,
   approveFollowUp,
   decideFollowUp,
+  FOLLOWUP_AUTO_DISPATCH_REASON,
+  FOLLOWUP_NOT_AGENT_FILED_REASON,
+  issueAgentFiledOrOptedIn,
   FOLLOWUP_MERGE_PROBE_MS,
   FOLLOWUP_REVIEW_ELEMENT,
   type FollowUpGithub,
@@ -94,6 +97,9 @@ function fakeGithub(opts: {
   closedIssues?: number[];
   pullRequests?: number[];
   mergedAt?: string | null;
+  /** Issue #1308: issues filed by a human with no provenance marker (default: agent-filed). */
+  humanIssues?: number[];
+  optedIn?: number[];
 }): Fake {
   const closed: string[] = [];
   const calls = { prTexts: 0 };
@@ -111,6 +117,13 @@ function fakeGithub(opts: {
       async issueState(_repo, n) {
         if ((opts.pullRequests ?? []).includes(n)) return "pull_request";
         return (opts.closedIssues ?? []).includes(n) ? "closed" : "open";
+      },
+      async issueOrigin(_repo, n) {
+        const human = (opts.humanIssues ?? []).includes(n);
+        return {
+          body: human ? "filed by a person" : "x\n<!-- nwf:followup parent=o/r#1 pr=o/r#7 -->",
+          labels: (opts.optedIn ?? []).includes(n) ? ["nwf:auto-dispatch"] : [],
+        };
       },
       async closeIssue(repo, n) {
         closed.push(`${repo}#${n}`);
@@ -208,7 +221,7 @@ test("#1259 policy: run override > repo default > task; merge protocol carries f
 });
 
 test("#1259 decideFollowUp: closed / live / unconfigured skip; dispatch guards fall back to a task", () => {
-  const base = { issueState: "open" as const, liveRun: false, repoConfigured: true, depth: 1, parentCount: 0 };
+  const base = { issueState: "open" as const, liveRun: false, repoConfigured: true, agentFiledOrOptedIn: true, depth: 1, parentCount: 0 };
   assertEquals(decideFollowUp({ ...base, policy: "task" }).status, "review");
   assertEquals(decideFollowUp({ ...base, policy: "dispatch" }).status, "approved");
   assertEquals(decideFollowUp({ ...base, policy: "off" }).status, "listed");
@@ -232,6 +245,63 @@ test("#1259 decideFollowUp: an unreadable state never overrides the local live-r
   assertEquals(decideFollowUp({ ...base, policy: "dispatch" }).status, "review");
   assertEquals(decideFollowUp({ ...base, policy: "task" }).status, "review");
   assertEquals(decideFollowUp({ ...base, policy: "off" }).status, "listed");
+});
+
+test("#1308 decideFollowUp: a human-filed issue without opt-in is never auto-dispatched", () => {
+  const base = { issueState: "open" as const, liveRun: false, repoConfigured: true, depth: 1, parentCount: 0, policy: "dispatch" as const };
+  assertEquals(decideFollowUp({ ...base, agentFiledOrOptedIn: false }), { status: "review", reason: FOLLOWUP_NOT_AGENT_FILED_REASON });
+  assertEquals(decideFollowUp(base).status, "review");
+  assertEquals(decideFollowUp({ ...base, agentFiledOrOptedIn: true }), { status: "approved", reason: FOLLOWUP_AUTO_DISPATCH_REASON });
+  assert(issueAgentFiledOrOptedIn({ body: "<!-- nwf:followup parent=o/r#1 branch=feat/x run=x -->", labels: [] }));
+  assert(issueAgentFiledOrOptedIn({ body: "", labels: ["NWF:Auto-Dispatch"] }));
+  assert(!issueAgentFiledOrOptedIn({ body: "nwf:followup mentioned in prose", labels: ["bug"] }));
+});
+
+test("#1308 dispatch policy: a human-filed linked issue goes to review unless opted in", async () => {
+  await withData(async (data) => {
+    await seedMergedPr(data, 7);
+    setFollowUpPolicy(data, "o/r#7", "dispatch");
+    const fake = fakeGithub({ body: "Follow-up: #12, #13, #14", humanIssues: [12, 13], optedIn: [13] });
+    const { deps: d, started } = deps(fake);
+    await pollFollowUps(data, d);
+    assertEquals(started.map((x) => x.split("@")[0]), ["o/r#13", "o/r#14"]);
+    const by = Object.fromEntries(followUpsForPr(data, "o/r#7").map((x) => [x.issue_ref, x.status]));
+    assertEquals(by, { "o/r#12": "review", "o/r#13": "dispatched", "o/r#14": "dispatched" });
+  });
+});
+
+test("#1308 an auto-approved follow-up re-checks the repo config at dispatch: auto-dispatch off / repo not enabled never start", async () => {
+  await withData(async (data) => {
+    await seedMergedPr(data, 7);
+    let policyReads = 0;
+    const fake = fakeGithub({ body: "Follow-up: #12" });
+    // Harvest sees the repo default `dispatch`; by the dispatch stage the config was switched off.
+    const { deps: d, started } = deps(fake, { repoPolicy: async () => (policyReads++ === 0 ? "dispatch" : "off") });
+    await pollFollowUps(data, d);
+    assertEquals(started, []);
+    assertEquals(followUpsForPr(data, "o/r#7")[0]?.status, "review");
+  });
+  await withData(async (data) => {
+    await seedMergedPr(data, 7);
+    let configuredReads = 0;
+    const fake = fakeGithub({ body: "Follow-up: #12" });
+    const { deps: d, started } = deps(fake, { repoPolicy: async () => "dispatch", repoConfigured: () => configuredReads++ === 0 });
+    await pollFollowUps(data, d);
+    assertEquals(started, []);
+    assertEquals(followUpsForPr(data, "o/r#7")[0]?.status, "skipped");
+  });
+});
+
+test("#1308 one issue named by two merged PRs in the same pass is dispatched exactly once", async () => {
+  await withData(async (data) => {
+    await seedMergedPr(data, 7);
+    await seedMergedPr(data, 8);
+    const fake = fakeGithub({ body: "Follow-up: #12" });
+    const { deps: d, started } = deps(fake, { repoPolicy: async () => "dispatch" });
+    await pollFollowUps(data, d);
+    await pollFollowUps(data, d);
+    assertEquals(started.length, 1);
+  });
 });
 
 test("#1259 applyReviewDecisions: an unnamed ref is HELD, never silently dispatched", () => {

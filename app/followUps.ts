@@ -328,6 +328,10 @@ export function decideFollowUp(input: {
   /** Another merged PR already dispatched/approved this issue. */
   handled?: boolean;
   repoConfigured: boolean;
+  /** Issue #1308: who filed the target — an agent (body carries the `nwf:followup` provenance marker /
+   *  an auto-accept follow-up) or a human who opted the issue in (the {@link FOLLOWUP_OPT_IN_LABEL}
+   *  label). Anything else is never auto-dispatched (absent = not agent-filed, fail closed). */
+  agentFiledOrOptedIn?: boolean;
   depth: number;
   parentCount: number;
   maxDepth?: number;
@@ -347,9 +351,23 @@ export function decideFollowUp(input: {
     const cap = input.parentCap ?? DEFAULT_FOLLOWUP_PARENT_CAP;
     if (input.depth > maxDepth) return { status: "review", reason: `follow-up depth ${input.depth} exceeds the limit ${maxDepth}` };
     if (input.parentCount >= cap) return { status: "review", reason: `parent already auto-dispatched ${input.parentCount} follow-up(s) (cap ${cap})` };
-    return { status: "approved", reason: null };
+    if (input.agentFiledOrOptedIn !== true) return { status: "review", reason: FOLLOWUP_NOT_AGENT_FILED_REASON };
+    return { status: "approved", reason: FOLLOWUP_AUTO_DISPATCH_REASON };
   }
   return { status: "review", reason: null };
+}
+
+/** Issue #1308: the label a human puts on an issue they filed to opt it in to follow-up auto-dispatch. */
+export const FOLLOWUP_OPT_IN_LABEL = "nwf:auto-dispatch";
+/** Issue #1308: the reason stamped on a row the `dispatch` POLICY (not an operator) approved, so the
+ *  dispatch stage can re-check the repo's config before acting on it. */
+export const FOLLOWUP_AUTO_DISPATCH_REASON = "auto-dispatch (follow-up policy)";
+export const FOLLOWUP_NOT_AGENT_FILED_REASON = `issue was not filed by an agent and is not opted in (label \`${FOLLOWUP_OPT_IN_LABEL}\`) — review before dispatching`;
+
+/** Pure (issue #1308): an issue is agent-filed when its body carries the follow-up provenance marker,
+ *  or opted in by a human via {@link FOLLOWUP_OPT_IN_LABEL}. */
+export function issueAgentFiledOrOptedIn(issue: { body: string; labels: readonly string[] }): boolean {
+  return parseFollowUpProvenance(issue.body) !== null || issue.labels.some((l) => l.toLowerCase() === FOLLOWUP_OPT_IN_LABEL);
 }
 
 // ── GitHub seam ────────────────────────────────────────────────────────────────────────────────
@@ -365,6 +383,8 @@ export interface FollowUpGithub {
   issuesWithProvenance(repo: string, prKey: string, headRef: string | null): Promise<Array<{ number: number; url: string; body: string; createdAt: string | null }>>;
   /** `pull_request` — the number names a PR (the issues endpoint returns those too): never acted on. */
   issueState(repo: string, number: number): Promise<FollowUpIssueState>;
+  /** Issue #1308: the issue's body and label names (for the agent-filed / opt-in check); null when unreadable. */
+  issueOrigin(repo: string, number: number): Promise<{ body: string; labels: string[] } | null>;
   /** Close the issue as not planned (idempotent). */
   closeIssue(repo: string, number: number): Promise<void>;
   /** Post a comment on the issue. */
@@ -415,7 +435,12 @@ export async function pollFollowUps(data: DataLayer, deps: FollowUpPassDeps): Pr
   }
   const reviews = await openReviewTasks(data, deps, now, log);
   const configured = deps.repoConfigured ?? ((repo: string) => repoKnown(data, repo));
-  const dispatched = await dispatchApproved(data, deps.dispatch, deps.planDelivery, deps.github, configured, now, log);
+  const autoDispatchOn = async (r: FollowUpRow): Promise<boolean> => {
+    const pr = parsePr(r.pr_key);
+    const runPolicy = readFollowUpPolicy(data, [r.pr_key, r.parent_ref, r.epic_key]);
+    return resolveFollowUpPolicy(runPolicy, runPolicy || !pr ? null : await deps.repoPolicy(pr.repo)) === "dispatch";
+  };
+  const dispatched = await dispatchApproved(data, deps.dispatch, deps.planDelivery, deps.github, configured, autoDispatchOn, now, log);
   const closed = await closeRequested(data, deps.github, deps.planDelivery, configured, now, log);
   return { harvested, reviews, dispatched, closed };
 }
@@ -569,6 +594,11 @@ async function harvestPr(data: DataLayer, deps: FollowUpPassDeps, pr: { pr_key: 
         liveRun: await hasLiveRun(data, issueRef, deps.planDelivery),
         handled: alreadyHandled(data, issueRef),
         repoConfigured,
+        // Only consulted for an auto-dispatch; a provenance hit was already checked for the marker.
+        agentFiledOrOptedIn:
+          policy === "dispatch" && repoConfigured && issueState === "open"
+            ? f.source === "provenance" || (await agentFiledOrOptedIn(deps.github, parsed.repo, parsed.number))
+            : false,
         depth,
         parentCount: followUpParentCount(data, parent),
       });
@@ -730,11 +760,27 @@ async function actionIneligibility(data: DataLayer, github: FollowUpGithub, plan
 
 // ── Dispatch (the ONE replay-safe loop, app/followUpDispatch.ts, shared with auto-accept) ──────
 
-async function dispatchApproved(data: DataLayer, deps: FollowUpDispatchDeps, planDelivery: PlanDeliveryReader | undefined, github: FollowUpGithub, configured: (repo: string) => boolean, now: Date, log: (m: string) => void): Promise<number> {
+async function agentFiledOrOptedIn(github: FollowUpGithub, repo: string, number: number): Promise<boolean> {
+  const origin = await github.issueOrigin(repo, number);
+  return origin !== null && issueAgentFiledOrOptedIn(origin);
+}
+
+async function dispatchApproved(
+  data: DataLayer,
+  deps: FollowUpDispatchDeps,
+  planDelivery: PlanDeliveryReader | undefined,
+  github: FollowUpGithub,
+  configured: (repo: string) => boolean,
+  autoDispatchOn: (r: FollowUpRow) => Promise<boolean>,
+  now: Date,
+  log: (m: string) => void,
+): Promise<number> {
   const db = data.source().db;
   const rows = db.all<FollowUpRow>("SELECT * FROM followups WHERE status = 'approved'");
   const at = now.toISOString();
   const where = "WHERE pr_key = ? AND issue_ref = ?";
+  const startedThisPass = new Set<string>();
+  const REQUEUED = "\u0000requeued-for-review";
   return runFollowUpDispatches(
     rows.map((r) => ({
       row: r,
@@ -751,11 +797,32 @@ async function dispatchApproved(data: DataLayer, deps: FollowUpDispatchDeps, pla
     {
       now,
       async skip(c) {
-        return actionIneligibility(data, github, planDelivery, configured, c.issueRef, c.row.pr_key);
+        // Issue #1308: never start one issue twice in a pass (two merged PRs naming it), whatever the row.
+        if (startedThisPass.has(c.issueRef.toLowerCase())) return "already dispatched in this pass";
+        const why = await actionIneligibility(data, github, planDelivery, configured, c.issueRef, c.row.pr_key);
+        if (why !== null) return why;
+        // A POLICY approval (not an operator's) re-checks the repo config right before acting: auto-dispatch
+        // switched off since the harvest → back to a human review task, never a start. An unreadable
+        // descriptor throws, so the row retries with backoff.
+        if (c.row.reason === FOLLOWUP_AUTO_DISPATCH_REASON) {
+          if (!(await autoDispatchOn(c.row))) {
+            setStatus(data, c.row.pr_key, c.row.issue_ref, "review", "auto-dispatch is off in the repo config — review before dispatching", at);
+            return REQUEUED;
+          }
+          const issue = parseIssue(c.issueRef);
+          if (issue && !(await agentFiledOrOptedIn(github, issue.repo, issue.number))) {
+            setStatus(data, c.row.pr_key, c.row.issue_ref, "review", FOLLOWUP_NOT_AGENT_FILED_REASON, at);
+            return REQUEUED;
+          }
+        }
+        startedThisPass.add(c.issueRef.toLowerCase());
+        return null;
       },
       claim: (c) => db.run(`UPDATE followups SET dispatch_claimed_at = ? ${where}`, [at, c.row.pr_key, c.row.issue_ref]),
       done: (c) => db.run(`UPDATE followups SET status = 'dispatched', dispatched_at = ?, updated_at = ? ${where}`, [at, at, c.row.pr_key, c.row.issue_ref]),
-      skipped: (c, reason) => setStatus(data, c.row.pr_key, c.row.issue_ref, "skipped", reason, at),
+      skipped: (c, reason) => {
+        if (reason !== REQUEUED) setStatus(data, c.row.pr_key, c.row.issue_ref, "skipped", reason, at);
+      },
       failed: (c, msg) =>
         db.run(
           `UPDATE followups SET dispatch_attempts = COALESCE(dispatch_attempts, 0) + 1, dispatch_error = ?, dispatch_last_attempt_at = ?, updated_at = ? ${where}`,
