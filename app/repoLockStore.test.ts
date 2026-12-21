@@ -4,7 +4,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import { freshData } from "../test/reconcileDb.ts";
-import { acquireRepoLock, admitRepoLock, invalidateTrackedRunsScan, parkPrRunSharedHold, graphRunKeyOfLock, implicitHolders, isGraphNodeLockKey, releaseGraphRunLocksConfirmed, sweepStrandedGraphLocks, LOCK_GRANTED_MESSAGE, lockModeOf, lockRunKeyOf, liveRepoLocksForProcess, releaseRepoLock, releaseRepoLocksConfirmed, releaseRepoLocksForProcess, reacquireParkedPrRunLock, regrantRepoLocks, scanTrackedRuns, withTrackedRunsScanMemo } from "./repoLockStore.ts";
+import { acquireRepoLock, admitRepoLock, invalidateTrackedRunsScan, parkPrRunSharedHold, graphRunKeyOfLock, implicitHolders, isGraphNodeLockKey, releaseGraphRunLocksConfirmed, sweepStrandedGraphLocks, LOCK_GRANTED_MESSAGE, lockModeOf, lockRunKeyOf, liveRepoLocksForProcess, releaseRepoLock, releaseRepoLocksConfirmed, releaseRepoLocksForProcess, reacquireParkedPrRunLock, regrantRepoLocks, scanTrackedRuns, transferRepoLockToPr, withTrackedRunsScanMemo } from "./repoLockStore.ts";
 
 const REPO = "o/r";
 
@@ -730,4 +730,72 @@ test("issue #1540 closer look: owner repair (process_key rewrite) mid-pass must 
   };
   assertEquals(await run(false), true, "without invalidation the snapshot is stale and the exclusive is wrongly granted");
   assertEquals(await run(true), false, "after invalidation the repaired PR is an implicit holder and blocks the exclusive");
+});
+
+test("PR #1788 review: a graph step's hold TRANSFERS atomically to its enrolled PR even when an exclusive queued before the PR's own acquire", async () => {
+  const setup = async () => {
+    const w = world();
+    feature(w.raw, "o/r#2", "running", "p2");
+    pr(w.raw, "o/r#7", "converging");
+    assertEquals((await acquireRepoLock(w.data, w.engine, { repo: REPO, runKey: "rk:a", mode: "shared" })).granted, true);
+    assertEquals((await acquireRepoLock(w.data, w.engine, { repo: REPO, runKey: "o/r#2", mode: "exclusive", processKey: "p2" })).granted, false);
+    // The enrolled PR's own acquire queues behind the exclusive, so it is NOT an implicit holder.
+    assertEquals((await acquireRepoLock(w.data, w.engine, { repo: REPO, runKey: "o/r#7", mode: "shared" })).granted, false);
+    return w;
+  };
+  const stateOf = (raw: DatabaseSync, k: string) => (raw.prepare(`SELECT state FROM repo_locks WHERE run_key = ?`).get(k) as { state: string }).state;
+  // Control: a bare release opens the gap the review cited — the exclusive is granted while the PR is in flight.
+  const bare = await setup();
+  await releaseRepoLock(bare.data, bare.engine, { repo: REPO, runKey: "rk:a" });
+  assertEquals(stateOf(bare.raw, "o/r#2"), "held", "control: a plain release lets the exclusive in");
+  // The transfer keeps the PR protected: its row inherits the step's GRANTED hold, the exclusive stays queued.
+  const w = await setup();
+  assertEquals(await transferRepoLockToPr(w.data, w.engine, { repo: REPO, runKey: "rk:a", processKey: null, prKey: "o/r#7" }), { transferred: true, released: true });
+  assertEquals(stateOf(w.raw, "rk:a"), "released");
+  assertEquals(stateOf(w.raw, "o/r#7"), "held");
+  assertEquals(stateOf(w.raw, "o/r#2"), "queued");
+});
+
+test("PR #1788 review: the hand-off transfer is fenced on the graph incarnation and falls back to a release for a settled PR", async () => {
+  const { data, raw, engine } = world();
+  pr(raw, "o/r#7", "merged");
+  const stateOf = (k: string) => (raw.prepare(`SELECT state FROM repo_locks WHERE run_key = ?`).get(k) as { state: string } | undefined)?.state;
+  raw.prepare(`INSERT INTO repo_locks (repo, run_key, mode, state, requested_at, granted_at, process_key) VALUES (?, 'rk:a', 'shared', 'held', 't', 't', 'g1')`).run(REPO);
+  assertEquals((await transferRepoLockToPr(data, engine, { repo: REPO, runKey: "rk:a", processKey: "g1", prKey: "o/r#7" })).transferred, false);
+  assertEquals(stateOf("rk:a"), "released", "a settled PR has nothing to protect: the step's hold is released");
+  assertEquals(stateOf("o/r#7"), undefined);
+  pr(raw, "o/r#8", "converging");
+  raw.prepare(`INSERT INTO repo_locks (repo, run_key, mode, state, requested_at, granted_at, process_key) VALUES (?, 'rk:b', 'shared', 'held', 't', 't', 'g1')`).run(REPO);
+  assertEquals(await transferRepoLockToPr(data, engine, { repo: REPO, runKey: "rk:b", processKey: "g-stale", prKey: "o/r#8" }), { transferred: false, released: false });
+  assertEquals(stateOf("rk:b"), "held", "a superseded instance never moves its successor's hold");
+});
+
+test("PR #1788 review: the hand-off fallback release re-checks PR liveness under its own mutex (resubmission interleaving)", async () => {
+  const { data, raw, engine } = world();
+  const stateOf = (k: string) => (raw.prepare(`SELECT state FROM repo_locks WHERE run_key = ?`).get(k) as { state: string } | undefined)?.state;
+  raw.prepare(`INSERT INTO repo_locks (repo, run_key, mode, state, requested_at, granted_at, process_key) VALUES (?, 'rk:a', 'shared', 'held', 't', 't', 'g1')`).run(REPO);
+  // The PR was read settled, then resubmitted before the fallback release took the mutex.
+  pr(raw, "o/r#7", "converging");
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#2", mode: "exclusive", processKey: "p2" })).granted, false);
+  const rel = await releaseRepoLock(data, engine, { repo: REPO, runKey: "rk:a", processKey: "g1", unlessPrLive: "o/r#7" });
+  assertEquals(rel.released, false);
+  assertEquals(rel.prLive, true);
+  assertEquals(stateOf("rk:a"), "held", "the step keeps its hold for the live resubmission");
+  assertEquals(stateOf("o/r#2"), "queued", "the exclusive is never granted while the PR is live");
+  // The transfer then routes to the hand-off path instead of releasing.
+  assertEquals(await transferRepoLockToPr(data, engine, { repo: REPO, runKey: "rk:a", processKey: "g1", prKey: "o/r#7" }), { transferred: true, released: true });
+  assertEquals(stateOf("o/r#2"), "queued");
+});
+
+test("PR #1788 review: the hand-off never revives a PR lock explicitly released for its current incarnation", async () => {
+  const { data, raw, engine } = world();
+  const stateOf = (k: string) => (raw.prepare(`SELECT state FROM repo_locks WHERE run_key = ?`).get(k) as { state: string } | undefined)?.state;
+  pr(raw, "o/r#7", "converging");
+  raw.exec(`UPDATE pull_requests SET process_key = 'pk7' WHERE pr_key = 'o/r#7'`);
+  raw.prepare(`INSERT INTO repo_locks (repo, run_key, mode, state, requested_at, granted_at, process_key) VALUES (?, 'rk:a', 'shared', 'held', 't', 't', 'g1')`).run(REPO);
+  // `nwf lock release` of the PR, after enrollment and before the connector's hand-off.
+  raw.prepare(`INSERT INTO repo_locks (repo, run_key, mode, state, requested_at, granted_at, process_key) VALUES (?, 'o/r#7', 'shared', 'released', 't', NULL, 'pk7')`).run(REPO);
+  assertEquals(await transferRepoLockToPr(data, engine, { repo: REPO, runKey: "rk:a", processKey: "g1", prKey: "o/r#7" }), { transferred: false, released: true });
+  assertEquals(stateOf("o/r#7"), "released", "the operator's release stays final for this incarnation");
+  assertEquals(stateOf("rk:a"), "released", "the feeding hold is released instead of moved");
 });
