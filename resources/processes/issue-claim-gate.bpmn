@@ -30,7 +30,7 @@
           <zeebe:property name="io.nanobpm.dataEnvelope.out" value="IssueClaimOut" />
         </zeebe:properties>
         <zeebe:ioMapping>
-          <zeebe:input source="=true" target="claimUnbound" />
+          <zeebe:input source="=true" target="claimForCaller" />
         </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>g_toClaim</bpmn:incoming>
@@ -86,7 +86,7 @@
             <zeebe:property name="io.nanobpm.dataEnvelope.out" value="IssueClaimOut" />
           </zeebe:properties>
           <zeebe:ioMapping>
-            <zeebe:input source="=true" target="claimUnbound" />
+            <zeebe:input source="=true" target="claimForCaller" />
           </zeebe:ioMapping>
         </bpmn:extensionElements>
         <bpmn:incoming>g_toRecheck</bpmn:incoming>

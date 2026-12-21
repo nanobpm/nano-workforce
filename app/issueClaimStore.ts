@@ -100,7 +100,7 @@ export function dbClaimLedger(data: DataLayer): ClaimLedger {
     async currentInstance(runKey) {
       const rows = await data.open().query<{ process_key: string | null }>(`SELECT "process_key" FROM "feature_runs" WHERE "feature_key" = ?`, [runKey]);
       if (rows[0]) return rows[0].process_key ?? null;
-      return (await currentPrRun(data, runKey))?.instance ?? null;
+      return (await currentPrRun(data, runKey))?.instance ?? (await currentGateCallerRun(data, runKey))?.instance ?? null;
     },
     async currentRun(runKey) {
       const rows = await data
@@ -110,7 +110,7 @@ export function dbClaimLedger(data: DataLayer): ClaimLedger {
       if (row) return { launch: row.launched_at ?? null, instance: row.process_key ?? null };
       // A PR-target claim (issue #1667) is keyed by the convergence loop's `prKey`: fence it on the PR
       // run's bound instance so a delayed job from a cancelled/replaced loop never re-assigns the PR.
-      return await currentPrRun(data, runKey);
+      return (await currentPrRun(data, runKey)) ?? (await currentGateCallerRun(data, runKey));
     },
     async currentLaunch(runKey) {
       const rows = await data.open().query<{ launched_at: string | null }>(`SELECT "launched_at" FROM "feature_runs" WHERE "feature_key" = ?`, [runKey]);
@@ -126,6 +126,26 @@ async function currentPrRun(data: DataLayer, prKey: string): Promise<{ launch: s
   const row = rows[0];
   return row ? { launch: null, instance: row.process_key == null ? null : String(row.process_key) } : null;
 }
+
+/** The run currently bound to a claim-gate caller's run key (issue #1668, PR #1792 review): a plan-fanout
+ *  epic (`plan:<planKey>` → `plans.process_key`) or a delivery-graph agent step (its node-qualified lock
+ *  key → the graph run's `delivery_graph_runs.process_key`). Both keys are reused by a relaunch, so the
+ *  gate's claim is bound to the CALLER's instance and fenced against this one. Neither run has a launch
+ *  generation (`launch` is `null`); `null` when the key names neither. */
+export async function currentGateCallerRun(data: DataLayer, runKey: string): Promise<{ launch: string | null; instance: string | null } | null> {
+  const asKey = (v: string | number | null | undefined): string | null => (v == null ? null : String(v));
+  if (runKey.startsWith(PLAN_CLAIM_RUN_KEY_PREFIX)) {
+    const rows = await data.open().query<{ process_key: string | number | null }>(`SELECT "process_key" FROM "plans" WHERE "plan_key" = ?`, [runKey.slice(PLAN_CLAIM_RUN_KEY_PREFIX.length)]);
+    return rows[0] ? { launch: null, instance: asKey(rows[0].process_key) } : null;
+  }
+  const graph = graphRunKeyOfLock(runKey);
+  if (graph === null) return null;
+  const rows = await data.open().query<{ process_key: string | number | null }>(`SELECT "process_key" FROM "delivery_graph_runs" WHERE "run_key" = ?`, [graph]);
+  return rows[0] ? { launch: null, instance: asKey(rows[0].process_key) } : null;
+}
+
+/** The claim run-key prefix of a plan-fanout epic (`plan:<planKey>`, set by `issue-claim-call`). */
+export const PLAN_CLAIM_RUN_KEY_PREFIX = "plan:";
 
 /** The claims a pass must look at: every row still owning an assignment. */
 export async function owningIssueClaims(data: DataLayer): Promise<IssueClaimRow[]> {

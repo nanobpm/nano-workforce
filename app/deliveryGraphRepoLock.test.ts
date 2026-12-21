@@ -201,10 +201,11 @@ test("issue #1348: the compiled agent step wires the canonical lock workers and 
   assert(/<bpmn:sequenceFlow id="(\w+)_clOk" sourceRef="\1_clGw" targetRef="\1_lock"/.test(bpmn), "claimed: then the lock");
   assert(/<bpmn:sequenceFlow id="(\w+)_lk" sourceRef="\1_lock" targetRef="\1_slaArm"/.test(bpmn), "then arms the work SLA");
   assert(/<bpmn:sequenceFlow id="(\w+)_ulDone" sourceRef="\1_unlock" targetRef="\1_end"/.test(bpmn), "release before end");
-  // Every flow into the node end comes from the release gateway / release task — no path skips it —
-  // except a cancelled issue claim (issue #1668), which ends the step before it ever took the lock.
+  // Every flow into the node end comes from the release gateway / release task — no path skips it. A
+  // cancelled issue claim (issue #1668) routes through the producer-contract gate (PR #1792 review).
   const intoEnd = [...bpmn.matchAll(/sourceRef="(\w+)" targetRef="n0_end"/g)].map((m) => m[1]);
-  assertEquals(intoEnd.sort(), ["n0_clGw", "n0_unlock", "n0_unlockGw"]);
+  assertEquals(intoEnd.sort(), ["n0_unlock", "n0_unlockGw"]);
+  assert(/<bpmn:sequenceFlow id="(\w+)_clNo" name="cancelled" sourceRef="\1_clGw" targetRef="\1_gate"/.test(bpmn), "a cancelled claim takes the contract gate");
 
   const prep = await prepareDeliveryGraph(oneStep(), { repository: "O/R", baseBranch: "main", runKey: "rk" });
   assert(prep.ok, "prepare");

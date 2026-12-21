@@ -714,7 +714,8 @@ function issueRefKey(ref: string | undefined): string | null {
  * close the validator reasons about. A bare `#N` resolves against `defaultRepo`; returns null when the
  * prompt closes no numbered issue (a pronoun close resolves to the prompt's sole referenced issue), or a bare `#N`
  * has no repository to resolve against. With several
- * closing targets the first wins: one step claims one issue. */
+ * closing targets the first wins: one step claims one issue. KNOWN LIMITATION: the other targets are not
+ * claimed yet — tracked in https://github.com/nanobpm/nano-workforce/issues/1795. */
 export function closingIssueOf(prompt: string, defaultRepo: string | null | undefined): { repo: string; number: number } | null {
   const { numbered, pronoun } = closingTargets(prompt);
   // A pronoun close (`… #12 and close it`) names no issue itself: resolve it against the SOLE issue the

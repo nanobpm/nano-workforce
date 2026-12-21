@@ -91,18 +91,40 @@ describe("issue claim on plan-fanout and delivery-graph agent steps (issue #1668
   }
 
   test("plan-fanout: an unassigned epic issue is assigned to the nwf login before the plan agent", async () => {
-    await startPlan();
+    const planInstance = await startPlan();
     assert.deepEqual(state.assignees.get(7), [US]);
     const flows = takenFlows(app);
     assert.ok(flows.includes("gw-readiness->issue-claim-call"), `the claim runs first (flows: ${flows.join(", ")})`);
     assert.ok(flows.includes("gw-plan-claim->gw-lock-join"), "then the repo lock");
     assert.ok(flows.includes(PLANNING), "and the plan proceeds");
-    const ledger = await app.db.open().query<{ run_key: string }>(`SELECT run_key FROM issue_claims`);
+    const ledger = await app.db.open().query<{ run_key: string; instance_key: string | null }>(`SELECT run_key, instance_key FROM issue_claims`);
     assert.deepEqual(
       ledger.map((r) => r.run_key),
       ["plan:owner/repo#7"],
       "owned under the plan's run key",
     );
+    // PR #1792 review: bound to the CALLER (the plan instance), never left unbound or bound to the gate.
+    assert.equal(ledger[0]?.instance_key, planInstance, "the claim is bound to the plan instance that called the gate");
+  });
+
+  test("plan-fanout: a claim from a replaced plan instance is fenced and assigns nothing", async () => {
+    // PR #1792 review: the plan key is reused by a relaunch; a gate called by a stale instance must not
+    // acquire the claim the CURRENT instance (here a different one, bound on the plan row) owns.
+    const ts = new Date().toISOString();
+    await app.db
+      .open()
+      .exec(`INSERT INTO plans (plan_key, repo, issue_number, issue_url, status, process_key, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, [
+        "owner/repo#7",
+        "owner/repo",
+        7,
+        "https://github.com/owner/repo/issues/7",
+        "planning",
+        "999999",
+        ts,
+        ts,
+      ]);
+    await startPlan();
+    assert.equal(state.assignees.get(7)?.length ?? 0, 0, "a stale caller never assigns the issue");
   });
 
   test("plan-fanout: an issue held by another login escalates with the lock warning and never plans", async () => {
@@ -226,7 +248,41 @@ describe("issue claim on plan-fanout and delivery-graph agent steps (issue #1668
     await app.engine.completeUserTask(task.userTaskKey, { resolution: "cancel" });
     await app.settle();
     assert.equal(ran, 0, "a cancelled claim never runs the agent");
-    assert.ok(takenFlows(app).includes("n0_clGw->n0_end"), `the step ends skipped (flows: ${takenFlows(app).join(", ")})`);
+    // PR #1792 review: the cancelled step ends `skipped` THROUGH the producer-contract gate (no required
+    // emits here, so the skip satisfies it), never straight to the end.
+    assert.ok(takenFlows(app).includes("n0_clGw->n0_gate"), `the cancel routes through the contract gate (flows: ${takenFlows(app).join(", ")})`);
+    assert.ok(takenFlows(app).includes("n0_gate->n0_unlockGw"), `a contract-safe skip proceeds (flows: ${takenFlows(app).join(", ")})`);
+    assert.deepEqual(state.assignees.get(7), [OTHER]);
+  });
+
+  test("delivery graph: a cancelled claim whose skip would strand a routing split parks on the producer-contract escalation", async () => {
+    // PR #1792 review: a skipped step leaves its routing fact null, which matches no arm of a true/false
+    // split without a default. The cancel must take the producer-contract gate, not end the node.
+    state.assignees.set(7, [OTHER]);
+    const graph: DeliveryGraph = {
+      name: "claim split graph",
+      nodes: [
+        { id: "impl", kind: "agent", agent: { jobType: "senior:feature", prompt: "Deliver the full stated scope of owner/repo#7. Closes owner/repo#7." }, emits: [{ name: "approved", type: "boolean" }] },
+        { id: "yes", kind: "agent", agent: { jobType: "senior:yes" } },
+        { id: "no", kind: "agent", agent: { jobType: "senior:no" } },
+      ],
+      edges: [
+        { from: "impl", to: "yes", when: "impl.approved", equals: true },
+        { from: "impl", to: "no", when: "impl.approved", equals: false },
+      ],
+    };
+    const run = await runDeliveryGraph(app.engine, graph, { repository: "owner/repo", baseBranch: "main" });
+    assert.ok(run.ok, JSON.stringify(run));
+    await app.settle();
+    const [task] = await claimTasks();
+    assert.ok(task, "lock warning raised");
+    await app.engine.completeUserTask(task.userTaskKey, { resolution: "cancel" });
+    await app.settle();
+    const flows = takenFlows(app);
+    assert.ok(flows.includes("n0_clGw->n0_gate"), `the cancel routes through the contract gate (flows: ${flows.join(", ")})`);
+    assert.ok(!flows.includes("n0_gate->n0_unlockGw"), "a skip that strands the split never proceeds");
+    const parked = (await app.engine.searchUserTasks({ state: "CREATED" })).map((t) => t.elementId);
+    assert.ok(parked.some((id) => id?.endsWith("__contract") || id?.includes("__n0")), `parks on the producer-contract escalation (open: ${parked.join(", ")})`);
     assert.deepEqual(state.assignees.get(7), [OTHER]);
   });
 });

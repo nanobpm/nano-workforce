@@ -24,9 +24,10 @@ interface In {
   prNumber?: unknown;
   prKey?: unknown;
   /** Set by the callable `issue-claim-gate.bpmn` (issue #1668): the claim runs in a CALLED instance that
-   *  ends right after, so it is owned by its run key alone — never bound to the transient gate instance,
-   *  which the caller's later release (from the caller's own instance) could otherwise never match. */
-  claimUnbound?: unknown;
+   *  ends right after, so it is bound to the CALLER's instance (the gate's parent), never the transient
+   *  gate instance — the caller's later release matches it, and a delayed job from a cancelled caller is
+   *  fenced against the run's current instance (PR #1792 review). */
+  claimForCaller?: unknown;
 }
 
 export interface ClaimOut extends Record<string, unknown> {
@@ -96,9 +97,28 @@ async function runPrClaim(io: ClaimIo, repo: string, vars: In, ledger?: ClaimLed
   return { claimOutcome: r.outcome, claimHolders: formatHolders(r.holders), issueClaimedByUs: r.claimedByUs, claimTakeover: false, claimBlocker: r.blocker ?? "" };
 }
 
+/** Reads an instance's immediate parent (the claim gate's caller); `null` when it cannot be resolved. */
+export type ParentInstanceOf = (processInstanceKey: string) => Promise<string | null>;
+
+/** The instance a claim job acts for: its own, or — for a claim-gate job — its CALLER's. A gate job whose
+ *  caller cannot be resolved FAILS (the engine retries it), never acquires unfenced (PR #1792 review). */
+export async function claimInstanceOf(job: { processInstanceKey?: unknown; variables: In }, parentOf: ParentInstanceOf | undefined): Promise<string> {
+  const own = String(job.processInstanceKey);
+  if (job.variables.claimForCaller !== true) return own;
+  const parent = parentOf ? await parentOf(own) : null;
+  if (!parent) throw new Error(`pr.issue-claim: cannot resolve the caller of claim-gate instance ${own}; retrying`);
+  return parent;
+}
+
 export function makeHandler(io: () => ClaimIo): AppJobHandler<In, ClaimOut> {
   return async (job, app) => {
-    const instance = job.variables.claimUnbound === true ? undefined : String(job.processInstanceKey);
+    const parentOf: ParentInstanceOf | undefined = app?.engine
+      ? async (key) => {
+          const [row] = await app.engine.searchProcessInstances({ processInstanceKeys: [key] });
+          return row?.parentProcessInstanceKey ?? null;
+        }
+      : undefined;
+    const instance = await claimInstanceOf(job, parentOf);
     const out = await runClaim(io(), job.variables, app?.data ? dbClaimLedger(app.data) : undefined, instance);
     if (out.claimOutcome === "unknown") app?.log?.warn("issue-claim: claim could not be evaluated; continuing", { repo: job.variables.repo, issueNumber: job.variables.issueNumber });
     else app?.log?.info("issue-claim", { repo: job.variables.repo, issueNumber: job.variables.issueNumber, outcome: out.claimOutcome });

@@ -2369,12 +2369,16 @@ function agentContractProceedCondition(
   requiredNames: ReadonlySet<string> = new Set(requiredEmits.map((f) => f.name)),
   skipExempt: ReadonlySet<string> = new Set(),
   implicitPr = false,
+  // Issue #1668 (PR #1792 review): evaluate the contract for a step that ENDS `skipped` without running
+  // (an operator-cancelled issue claim) — its `status` is not yet in scope when this is evaluated, so the
+  // skip is assumed rather than read. Same clauses, so the skip-safety rules cannot drift.
+  assumeSkipped = false,
 ): string {
   const statusList = `[${AGENT_TERMINAL_SUCCESS_STATUSES.map((s) => feelStr(s)).join(", ")}]`;
-  const statusOk = `(not(is defined(status)) or status = null or list contains(${statusList}, status))`;
+  const statusOk = assumeSkipped ? "true" : `(not(is defined(status)) or status = null or list contains(${statusList}, status))`;
   // Issue #1028: a `skipped` producer found nothing to do, so it legitimately leaves its required emits
   // null — the consumers bound to them see the skip marker and complete as no-ops.
-  const skipped = `(is defined(status) and status = ${feelStr(AGENT_SKIPPED_STATUS)})`;
+  const skipped = assumeSkipped ? "(true)" : `(is defined(status) and status = ${feelStr(AGENT_SKIPPED_STATUS)})`;
   // A required emit that ALSO drives this node's outgoing guards is never skip-exempt: a null routing
   // fact matches no exclusive-split arm and would strand the run at the gateway (PR #1302 review).
   const emitClauses = requiredEmits.map((f) => {
@@ -2852,6 +2856,7 @@ function serviceBodyLines(
     ...gateIn.map((f) => `        <bpmn:incoming>${f}</bpmn:incoming>`),
     `        <bpmn:outgoing>${el}_g0</bpmn:outgoing>`,
     `        <bpmn:outgoing>${el}_g1</bpmn:outgoing>`,
+    `        <bpmn:incoming>${el}_clNo</bpmn:incoming>`,
     "      </bpmn:exclusiveGateway>",
     ...contractEscalation,
     ...reset,
@@ -2862,7 +2867,7 @@ function serviceBodyLines(
       ...(hasEnrollment && timeoutResumable ? [] : [timeoutResumable ? `${esc}Vok` : `${esc}Rc`]),
       ...((hasEnrollment && contractResumable) || contractRecheck ? [] : [contractResumable ? `${contractEsc}Vok` : `${contractEsc}Rc`]),
     ]),
-    ...agentClaimLines(el, reservedFlagTargets),
+    ...agentClaimLines(el, reservedFlagTargets, contractMetVar, agentContractProceedCondition(contractGate.requiredEmits, contractGate.guardFacts, contractGate.dataRequired, contractGate.skipExempt, enrollmentTarget !== null, true).replace(/^=/, "")),
     ...agentLockAcquireLines(el, reservedFlagTargets),
     flow(`${el}_i0`, `${el}_start`, `${el}_clNeed`),
     flow(`${el}_lk`, `${el}_lock`, `${el}_slaArm`),
@@ -2890,9 +2895,12 @@ export function agentClaimNeededFeel(el: string): string {
 /** Issue #1668: the issue-assignment claim at an agent step's entry, BEFORE its repo lock and first job.
  * A step whose instruction closes an issue calls {@link ISSUE_CLAIM_GATE_PROCESS_ID}: an unassigned issue
  * is assigned to us; one held only by other logins parks on the lock-warning escalation. A `cancel`
- * answer ends the step as `skipped` (no lock, no agent job); every other outcome continues to the lock.
- * The claim is released by the poller's run-ended reconcile (its run key is the step's lock key). */
-function agentClaimLines(el: string, reservedTargets: readonly string[]): string[] {
+ * answer marks the step `skipped` (no lock, no agent job) and routes it through the SAME producer-contract
+ * gate a skipped agent result takes (PR #1792 review): `skippedContract` is that gate's condition
+ * evaluated under the skip, so a skip that would strand a routing split or null a fact a consumer cannot
+ * skip parks on the contract escalation instead of ending the node. Every other outcome continues to the
+ * lock. The claim is released by the poller's run-ended reconcile (its run key is the step's lock key). */
+function agentClaimLines(el: string, reservedTargets: readonly string[], contractMetVar: string, skippedContract: string): string[] {
   const cancelled = nodeControlVar(el, "claimCancelled", reservedTargets);
   const claim = `nodeInputs.${el}.claim`;
   const pick = (f: string): string => `=if (is defined(${claim}.${f})) then ${claim}.${f} else null`;
@@ -2913,6 +2921,7 @@ function agentClaimLines(el: string, reservedTargets: readonly string[]): string
     `            <zeebe:input ${attr("source", "=if (is defined(escalationAssignee)) then escalationAssignee else null")} target="escalationAssignee" />`,
     `            <zeebe:output ${attr("source", "=if (is defined(claimCancelled)) then claimCancelled = true else false")} target="${cancelled}" />`,
     `            <zeebe:output ${attr("source", `=if (is defined(claimCancelled) and claimCancelled = true) then "${AGENT_SKIPPED_STATUS}" else null`)} target="status" />`,
+    `            <zeebe:output ${attr("source", `=if (is defined(claimCancelled) and claimCancelled = true) then (${skippedContract}) else null`)} target="${contractMetVar}" />`,
     "          </zeebe:ioMapping>",
     "        </bpmn:extensionElements>",
     `        <bpmn:incoming>${el}_clGo</bpmn:incoming>`,
@@ -2927,7 +2936,7 @@ function agentClaimLines(el: string, reservedTargets: readonly string[]): string
     flow(`${el}_clSkip`, `${el}_clNeed`, `${el}_lock`),
     flow(`${el}_clDone`, `${el}_claim`, `${el}_clGw`),
     flow(`${el}_clOk`, `${el}_clGw`, `${el}_lock`),
-    `      <bpmn:sequenceFlow id="${el}_clNo" name="cancelled" sourceRef="${el}_clGw" targetRef="${el}_end"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=${cancelled} = true</bpmn:conditionExpression></bpmn:sequenceFlow>`,
+    `      <bpmn:sequenceFlow id="${el}_clNo" name="cancelled" sourceRef="${el}_clGw" targetRef="${el}_gate"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=${cancelled} = true</bpmn:conditionExpression></bpmn:sequenceFlow>`,
   ];
 }
 
@@ -3071,7 +3080,7 @@ function agentLockReleaseLines(el: string, incoming: readonly string[]): string[
     `        <bpmn:incoming>${el}_ulGo</bpmn:incoming>`,
     `        <bpmn:outgoing>${el}_ulDone</bpmn:outgoing>`,
     "      </bpmn:serviceTask>",
-    `      <bpmn:endEvent id="${el}_end"><bpmn:incoming>${el}_ulDone</bpmn:incoming><bpmn:incoming>${el}_ulSkip</bpmn:incoming><bpmn:incoming>${el}_clNo</bpmn:incoming></bpmn:endEvent>`,
+    `      <bpmn:endEvent id="${el}_end"><bpmn:incoming>${el}_ulDone</bpmn:incoming><bpmn:incoming>${el}_ulSkip</bpmn:incoming></bpmn:endEvent>`,
     `      <bpmn:sequenceFlow id="${el}_ulGo" name="release" sourceRef="${gw}" targetRef="${el}_unlock"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${escapeXmlText(agentLockReleaseFeel(el))}</bpmn:conditionExpression></bpmn:sequenceFlow>`,
     `      <bpmn:sequenceFlow id="${el}_ulSkip" name="no lock" sourceRef="${gw}" targetRef="${el}_end" />`,
     flow(`${el}_ulDone`, `${el}_unlock`, `${el}_end`),
