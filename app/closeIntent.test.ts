@@ -250,12 +250,44 @@ test("closeIntent: a late confirmed close takes over another attempt's unconfirm
   assertEquals(await requestClose(data, KEY, "h2", { requestId: "B" }), true);
   assertEquals(await confirmClosed(data, KEY, "h1", { closedSinceMs: 1 }, "A"), true, "A's late confirm");
   assertEquals([intent(KEY)?.state, intent(KEY)?.head, intent(KEY)?.request_id, intent(KEY)?.closed_since_ms], ["closed-observed", "h1", "A", 1]);
-  assertEquals(await confirmClosed(data, KEY, "h2", { closedSinceMs: 2 }, "B"), false, "a confirmed close is never taken over");
   assertEquals(await closeIntentGuard(data, KEY, "h2", ["close-requested", "closed-observed"], LIVE, "B")(), false, "B's guard");
   assertEquals(await closeIntentGuard(data, KEY, "h1", ["closed-observed"], LIVE, "A")(), true, "A's guard");
   // A's recovery completes: B's parked request (its close may still land) is restored, not lost.
   assertEquals(await completeNudge(data, KEY, "h1", ["closed-observed"], "A"), true);
   assertEquals([intent(KEY)?.state, intent(KEY)?.head, intent(KEY)?.request_id, intent(KEY)?.pending_request_id], ["close-requested", "h2", "B", null]);
+});
+
+// PR #1791 review: after the takeover, A's reopen lands while its response is still awaited, then B closes
+// and CONFIRMS before A settles. B's confirmation must be kept with its parked request (never rejected), so
+// settling A restores B as `closed-observed` WITH its close evidence and B's recovery reopen is authorised.
+test("closeIntent: a parked request confirmed before the takeover settles is restored confirmed with its evidence", async () => {
+  const { data, intent } = closeIntentDb([{ pr_key: KEY }]);
+  assertEquals(await requestClose(data, KEY, "h2", { requestId: "B" }), true);
+  assertEquals(await confirmClosed(data, KEY, "h1", { closedSinceMs: 1 }, "A"), true, "A's late confirm takes over");
+  assertEquals(await confirmClosed(data, KEY, "h2", { closedSinceMs: 2, closedEventId: 9 }, "B"), true, "B's confirm is kept with its parked request");
+  assertEquals([intent(KEY)?.state, intent(KEY)?.head, intent(KEY)?.request_id, intent(KEY)?.closed_since_ms], ["closed-observed", "h1", "A", 1], "A's row is untouched");
+  assertEquals(await confirmClosed(data, KEY, "h2", { closedSinceMs: 3 }, "B"), true, "idempotent; recorded evidence is never replaced");
+  assertEquals(await settleCloseIntent(data, KEY, "h2", ["close-requested"], "B"), false, "a confirmed parked request is not dropped as unconfirmed");
+  assertEquals(await completeNudge(data, KEY, "h1", ["closed-observed"], "A"), true);
+  const b = await readCloseIntent(data, KEY);
+  assertEquals([b?.state, b?.head, b?.request_id, b?.closed_since_ms, b?.closed_event_id], ["closed-observed", "h2", "B", 2, 9]);
+  assertEquals(intent(KEY)?.pending_request_id, null);
+  assertEquals(await closeIntentGuard(data, KEY, "h2", ["closed-observed"], LIVE, "B")(), true, "B's recovery may reopen");
+  assertEquals(await completeNudge(data, KEY, "h2", ["closed-observed"], "B"), true);
+  assertEquals(intent(KEY), undefined);
+});
+
+// A re-take-over parks a FRESH (unconfirmed) request: no stale parked confirmation survives it.
+test("closeIntent: a newly parked request carries no earlier parked confirmation", async () => {
+  const { data, intent } = closeIntentDb([{ pr_key: KEY }]);
+  await requestClose(data, KEY, "h2", { requestId: "B" });
+  await confirmClosed(data, KEY, "h1", { closedSinceMs: 1 }, "A");
+  assertEquals(await settleCloseIntent(data, KEY, "h2", ["close-requested"], "B"), true);
+  await completeNudge(data, KEY, "h1", ["closed-observed"], "A");
+  assertEquals(intent(KEY), undefined);
+  await requestClose(data, KEY, "h3", { requestId: "C" });
+  await confirmClosed(data, KEY, "h1", { closedSinceMs: 4 }, "A2");
+  assertEquals([intent(KEY)?.pending_request_id, intent(KEY)?.pending_confirmed, intent(KEY)?.pending_closed_since_ms], ["C", null, null]);
 });
 
 // PR #1791 review: the takeover above, driven through B's completion. A completion is ordered by its

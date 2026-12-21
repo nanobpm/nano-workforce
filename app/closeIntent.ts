@@ -194,6 +194,17 @@ export async function confirmClosed(data: Db, prKey: string, head: string, evide
         [...takeoverParams(head, requestId), head, requestId ?? null, ev.since, ev.id, ts, prKey, head, ...gen.params, ev.since],
       );
     if ((up?.changed ?? 0) > 0) return true;
+    // The confirming attempt may be the request PARKED by a takeover (PR #1791 review): its close landed
+    // while the takeover's reopen was still in flight. Record the confirmation and evidence WITH the parked
+    // request, so settling the takeover restores it as `closed-observed` and its recovery reopen is
+    // authorised; rejecting it would restore an evidence-less request that strands the app-closed PR.
+    const parked = await data
+      .open()
+      .exec(
+        `UPDATE "${CLOSE_INTENT_TABLE}" SET "pending_confirmed" = 1, "pending_closed_since_ms" = CASE WHEN "pending_confirmed" = 1 AND "pending_closed_since_ms" IS NOT NULL THEN "pending_closed_since_ms" ELSE ? END, "pending_closed_event_id" = CASE WHEN "pending_confirmed" = 1 AND "pending_closed_since_ms" IS NOT NULL THEN "pending_closed_event_id" ELSE ? END, "updated_at" = ? WHERE "pr_key" = ? AND "pending_head" = ?${requestId === undefined ? "" : ` AND "pending_request_id" = ?`}`,
+        [ev.since, ev.id, ts, prKey, head, ...gen.params],
+      );
+    if ((parked?.changed ?? 0) > 0) return true;
     await data
       .open()
       .exec(
@@ -219,7 +230,7 @@ export async function settleCloseIntent(data: Db, prKey: string, head: string, s
     // A request parked by a takeover (see confirmClosed) is settled by dropping it from the parking slot.
     const parked = await data
       .open()
-      .exec(`UPDATE "${CLOSE_INTENT_TABLE}" SET "pending_head" = NULL, "pending_request_id" = NULL, "pending_requested_at" = NULL WHERE "pr_key" = ? AND "pending_head" = ?${requestId === undefined ? "" : ` AND "pending_request_id" = ?`}`, [prKey, head, ...gen.params]);
+      .exec(`UPDATE "${CLOSE_INTENT_TABLE}" SET ${CLEAR_PENDING_SQL} WHERE "pr_key" = ? AND "pending_head" = ?${requestId === undefined ? "" : ` AND "pending_request_id" = ?`} AND "pending_confirmed" IS NULL`, [prKey, head, ...gen.params]);
     return (parked?.changed ?? 0) > 0;
   });
 }
@@ -227,12 +238,17 @@ export async function settleCloseIntent(data: Db, prKey: string, head: string, s
 /** Saves the row's own unconfirmed request into the `pending_*` slot when a DIFFERENT attempt's confirmed
  * close takes it over (params: {@link takeoverParams}). SQLite evaluates every SET expression against the
  * pre-update row. */
-const TAKEOVER_SQL = ["head", "request_id", "requested_at"]
-  .map((c) => `"pending_${c}" = CASE WHEN "state" = 'close-requested' AND NOT ("head" = ? AND (? IS NULL OR "request_id" IS ?)) THEN "${c}" ELSE "pending_${c}" END`)
-  .join(", ");
+const TAKEOVER_SQL = [
+  ...["head", "request_id", "requested_at"].map((c) => `"pending_${c}" = CASE WHEN "state" = 'close-requested' AND NOT ("head" = ? AND (? IS NULL OR "request_id" IS ?)) THEN "${c}" ELSE "pending_${c}" END`),
+  // A freshly parked request is unconfirmed: it was `close-requested` when taken over.
+  ...["confirmed", "closed_since_ms", "closed_event_id"].map((c) => `"pending_${c}" = CASE WHEN "state" = 'close-requested' AND NOT ("head" = ? AND (? IS NULL OR "request_id" IS ?)) THEN NULL ELSE "pending_${c}" END`),
+].join(", ");
+
+/** Empties the parking slot (the parked request and any confirmation recorded for it). */
+const CLEAR_PENDING_SQL = ["head", "request_id", "requested_at", "confirmed", "closed_since_ms", "closed_event_id"].map((c) => `"pending_${c}" = NULL`).join(", ");
 function takeoverParams(head: string, requestId: string | undefined): (string | null)[] {
   const r = requestId ?? null;
-  return [head, r, r, head, r, r, head, r, r];
+  return Array.from({ length: 6 }, () => [head, r, r]).flat();
 }
 
 /** Settles the intent row(s) matching `where`: a row holding a request parked by a takeover is turned back
@@ -243,7 +259,7 @@ async function settleRow(data: Db, where: string, params: unknown[]): Promise<bo
   const restored = await data
     .open()
     .exec(
-      `UPDATE "${CLOSE_INTENT_TABLE}" SET "state" = 'close-requested', "head" = "pending_head", "request_id" = "pending_request_id", "requested_at" = "pending_requested_at", "updated_at" = ?, "closed_since_ms" = NULL, "closed_event_id" = NULL, "pending_head" = NULL, "pending_request_id" = NULL, "pending_requested_at" = NULL WHERE ${where} AND "pending_request_id" IS NOT NULL`,
+      `UPDATE "${CLOSE_INTENT_TABLE}" SET "state" = CASE WHEN "pending_confirmed" = 1 THEN 'closed-observed' ELSE 'close-requested' END, "head" = "pending_head", "request_id" = "pending_request_id", "requested_at" = "pending_requested_at", "updated_at" = ?, "closed_since_ms" = CASE WHEN "pending_confirmed" = 1 THEN "pending_closed_since_ms" END, "closed_event_id" = CASE WHEN "pending_confirmed" = 1 THEN "pending_closed_event_id" END, ${CLEAR_PENDING_SQL} WHERE ${where} AND "pending_request_id" IS NOT NULL`,
       [now(), ...params],
     );
   return (restored?.changed ?? 0) + (deleted?.changed ?? 0) > 0;

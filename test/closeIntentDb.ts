@@ -14,6 +14,7 @@ function migration(suffix: string): URL {
 }
 const MIGRATION = migration("pr_close_intents.sql");
 const ATTEMPTS_MIGRATION = migration("pr_close_attempts.sql");
+const PARKED_CONFIRMATION_MIGRATION = migration("pr_close_intents_parked_confirmation.sql");
 
 export type PrRowSeed = { pr_key: string; process_key?: string | null; status?: string; fresh_head_run_head?: string | null };
 
@@ -39,6 +40,7 @@ export function closeIntentDb(rows: PrRowSeed[] = [], seedLegacy?: (db: Database
   seedLegacy?.(db);
   db.exec(readFileSync(MIGRATION, "utf8"));
   db.exec(readFileSync(ATTEMPTS_MIGRATION, "utf8"));
+  db.exec(readFileSync(PARKED_CONFIRMATION_MIGRATION, "utf8"));
   const source = {
     async query(sql: string, params?: unknown[]) {
       return db.prepare(sql).all(...bind(params));
