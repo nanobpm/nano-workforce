@@ -111,3 +111,15 @@ test("an open PR re-publishes capture-head's per-round envelope under the reserv
   const bare: Record<string, unknown> = { ...(await handler(job({ prKey: "o/r#1", repo: "o/r", prNumber: 1 }), app)) };
   assert.deepEqual(bare, { prGone: "" });
 });
+
+// PR #1791 review: a PR closed BY nwf's own close+reopen nudge (an intent row exists) is not gone — a
+// replacement run reaching the gate before the reopen lands must not be ended.
+test("liveness-check: a CLOSED PR carrying an nwf close intent fails open (prGone empty)", async () => {
+  const rows = [{ pr_key: "o/r#1", process_key: "PI-1", status: "converging", state: "closed-observed", head: "h1", requested_at: "t", updated_at: "t" }];
+  const { app, updates } = fakeApp(rows);
+  const handler = makeHandler({ readPrState: async () => st({ merged: false, state: "closed" }) });
+  const out = await handler(job({ prKey: "o/r#1", repo: "o/r", prNumber: 1 }), app);
+  assert.equal(out.prGone, "");
+  assert.equal(rows[0].status, "converging");
+  assert.equal(updates.length, 0);
+});

@@ -14,6 +14,7 @@
 //
 // Every transition is ONE conditional statement on the expected state and head, so it is idempotent and a
 // racing writer can only lose (0 rows changed), never corrupt the record. This module is the only writer.
+import { randomUUID } from "node:crypto";
 import type { DataLayer } from "@nanobpm/urban";
 import { TERMINAL_STATUSES } from "./deliveryStatuses.ts";
 import { PR_TRACKING_RELATION } from "./planRollups.ts";
@@ -36,6 +37,10 @@ export interface CloseIntent {
   closed_since_ms: number | null;
   /** The id of nwf's own `closed` timeline event, when it was read. */
   closed_event_id: number | null;
+  /** The unique generation of the close attempt (PR #1791 review). A head SHA alone does not identify an
+   * attempt: an expired request retried for the SAME head must never be confirmed, settled or reopened by
+   * the earlier attempt's late cleanup. `null` only for a row converted from a legacy marker. */
+  request_id: string | null;
 }
 
 /** The close evidence a confirmed close carries; every recovery reopen is bound to it, so a later
@@ -79,6 +84,7 @@ export async function readCloseIntent(data: Pick<DataLayer, "table">, prKey: str
     updated_at: String(r.updated_at),
     closed_since_ms: evidenceNumber(r.closed_since_ms),
     closed_event_id: evidenceNumber(r.closed_event_id),
+    request_id: typeof r.request_id === "string" && r.request_id !== "" ? r.request_id : null,
   };
 }
 
@@ -103,8 +109,9 @@ export async function requestClose(
   data: Db,
   prKey: string,
   head: string,
-  opts: { owner?: string | number | null; requireLiveOwner?: { trackingRelation: string; terminalStatuses: readonly string[] } } = {},
+  opts: { owner?: string | number | null; requireLiveOwner?: { trackingRelation: string; terminalStatuses: readonly string[] }; requestId?: string } = {},
 ): Promise<boolean> {
+  const requestId = opts.requestId ?? newCloseRequestId();
   const ts = now();
   const live = opts.requireLiveOwner;
   const liveSql = live
@@ -118,8 +125,8 @@ export async function requestClose(
   const res = await serialSection(() => data
     .open()
     .exec(
-      `INSERT INTO "${CLOSE_INTENT_TABLE}" ("pr_key", "state", "head", "requested_at", "updated_at") SELECT ?, 'close-requested', ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM "${CLOSE_INTENT_TABLE}" WHERE "pr_key" = ?)${ownerSql}${liveSql}`,
-      [prKey, head, ts, ts, prKey, ...(opts.owner !== undefined ? [prKey, opts.owner] : []), ...(live ? [prKey, ...live.terminalStatuses] : [])],
+      `INSERT INTO "${CLOSE_INTENT_TABLE}" ("pr_key", "state", "head", "requested_at", "updated_at", "request_id") SELECT ?, 'close-requested', ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM "${CLOSE_INTENT_TABLE}" WHERE "pr_key" = ?)${ownerSql}${liveSql}`,
+      [prKey, head, ts, ts, requestId, prKey, ...(opts.owner !== undefined ? [prKey, opts.owner] : []), ...(live ? [prKey, ...live.terminalStatuses] : [])],
     ));
   return (res?.changed ?? 0) > 0;
 }
@@ -129,8 +136,9 @@ export async function requestClose(
  * (and gains the evidence if it had none; recorded evidence is never replaced). A confirmed close with NO intent row (it was
  * dropped while the close was in flight) is recorded too: the PR is closed by nwf and must never read as
  * a person's close. Returns `false` only when another head's intent holds the PR. */
-export async function confirmClosed(data: Db, prKey: string, head: string, evidence?: CloseEvidence): Promise<boolean> {
+export async function confirmClosed(data: Db, prKey: string, head: string, evidence?: CloseEvidence, requestId?: string): Promise<boolean> {
   const ev = cleanEvidence(evidence);
+  const gen = generationClause(requestId);
   // Queued for the same reason as {@link requestClose}: the confirmed close is the only evidence nwf owes a
   // reopen, so it must never ride (and roll back with) another handler's open transaction.
   return await serialSection(async () => {
@@ -138,31 +146,59 @@ export async function confirmClosed(data: Db, prKey: string, head: string, evide
     const up = await data
       .open()
       .exec(
-        `UPDATE "${CLOSE_INTENT_TABLE}" SET "state" = 'closed-observed', "closed_since_ms" = ?, "closed_event_id" = ?, "updated_at" = ? WHERE "pr_key" = ? AND "head" = ? AND ("state" = 'close-requested' OR ("state" = 'closed-observed' AND "closed_since_ms" IS NULL AND ? IS NOT NULL))`,
-        [ev.since, ev.id, ts, prKey, head, ev.since],
+        `UPDATE "${CLOSE_INTENT_TABLE}" SET "state" = 'closed-observed', "closed_since_ms" = ?, "closed_event_id" = ?, "updated_at" = ? WHERE "pr_key" = ? AND "head" = ?${gen.sql} AND ("state" = 'close-requested' OR ("state" = 'closed-observed' AND "closed_since_ms" IS NULL AND ? IS NOT NULL))`,
+        [ev.since, ev.id, ts, prKey, head, ...gen.params, ev.since],
       );
     if ((up?.changed ?? 0) > 0) return true;
     await data
       .open()
       .exec(
-        `INSERT INTO "${CLOSE_INTENT_TABLE}" ("pr_key", "state", "head", "requested_at", "updated_at", "closed_since_ms", "closed_event_id") SELECT ?, 'closed-observed', ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM "${CLOSE_INTENT_TABLE}" WHERE "pr_key" = ?)`,
-        [prKey, head, ts, ts, ev.since, ev.id, prKey],
+        `INSERT INTO "${CLOSE_INTENT_TABLE}" ("pr_key", "state", "head", "requested_at", "updated_at", "closed_since_ms", "closed_event_id", "request_id") SELECT ?, 'closed-observed', ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM "${CLOSE_INTENT_TABLE}" WHERE "pr_key" = ?)`,
+        [prKey, head, ts, ts, ev.since, ev.id, requestId ?? newCloseRequestId(), prKey],
       );
     const cur = await readCloseIntent(data, prKey);
-    return cur !== null && cur.state === "closed-observed" && cur.head === head;
+    return cur !== null && cur.state === "closed-observed" && cur.head === head && (requestId === undefined || cur.request_id === requestId);
   });
 }
 
 /** Any state → none, only while the record still matches `head` and one of `states`. Returns whether this
  * call removed it (`false` = already settled or replaced by another nudge — idempotent). */
-export async function settleCloseIntent(data: Db, prKey: string, head: string, states: readonly CloseIntentState[]): Promise<boolean> {
+export async function settleCloseIntent(data: Db, prKey: string, head: string, states: readonly CloseIntentState[], requestId?: string): Promise<boolean> {
   if (states.length === 0) return false;
+  const gen = generationClause(requestId);
   const res = await serialSection(() =>
     data
       .open()
-      .exec(`DELETE FROM "${CLOSE_INTENT_TABLE}" WHERE "pr_key" = ? AND "head" = ? AND "state" IN (${states.map(() => "?").join(", ")})`, [prKey, head, ...states]),
+      .exec(`DELETE FROM "${CLOSE_INTENT_TABLE}" WHERE "pr_key" = ? AND "head" = ?${gen.sql} AND "state" IN (${states.map(() => "?").join(", ")})`, [prKey, head, ...gen.params, ...states]),
   );
   return (res?.changed ?? 0) > 0;
+}
+
+/** A fresh, unique close-attempt generation. */
+export function newCloseRequestId(): string {
+  return randomUUID();
+}
+
+/** Binds a statement to one attempt's generation when it is known (`undefined` = any generation). */
+function generationClause(requestId: string | undefined): { sql: string; params: string[] } {
+  return requestId === undefined ? { sql: "", params: [] } : { sql: ` AND "request_id" = ?`, params: [requestId] };
+}
+
+/** The COMPLETED nudge (PR #1791 review): records `head` as nudged and settles the matching intent in ONE
+ * queued section, recording FIRST. A crash or failed write between the two therefore leaves the head
+ * recorded with the intent still present (the next OPEN pass settles it idempotently), never an intent
+ * deleted with the head unrecorded (which would close/reopen the same SHA again). A failed record throws
+ * before anything is settled. Returns whether this call settled the intent. */
+export async function completeNudge(data: Db, prKey: string, head: string, states: readonly CloseIntentState[], requestId?: string): Promise<boolean> {
+  if (states.length === 0) return false;
+  const gen = generationClause(requestId);
+  return await serialSection(async () => {
+    await recordNudgedHeadUnqueued(data, prKey, head);
+    const res = await data
+      .open()
+      .exec(`DELETE FROM "${CLOSE_INTENT_TABLE}" WHERE "pr_key" = ? AND "head" = ?${gen.sql} AND "state" IN (${states.map(() => "?").join(", ")})`, [prKey, head, ...gen.params, ...states]);
+    return (res?.changed ?? 0) > 0;
+  });
 }
 
 /** What an OPEN read of the PR means for its intent. Pure. */
@@ -198,8 +234,11 @@ export async function observeOpen(data: Db, prKey: string, confirmOpen: () => Pr
   if (obs.kind !== "nudged" && obs.kind !== "never-closed") return obs;
   if (!(await confirmOpen().catch(() => false))) return { kind: "in-flight", intent: obs.intent };
   const i = obs.intent;
-  const res = await serialSection(() =>
-    data
+  // A completed nudge records its head BEFORE the intent is deleted, in the same queued section (PR #1791
+  // review): a failure between them leaves the intent for the next pass, never an unrecorded head.
+  const res = await serialSection(async () => {
+    if (obs.kind === "nudged") await recordNudgedHeadUnqueued(data, prKey, i.head);
+    return await data
       .open()
       .exec(`DELETE FROM "${CLOSE_INTENT_TABLE}" WHERE "pr_key" = ? AND "head" = ? AND "state" = ? AND "requested_at" = ? AND "updated_at" = ?`, [
         prKey,
@@ -207,8 +246,8 @@ export async function observeOpen(data: Db, prKey: string, confirmOpen: () => Pr
         i.state,
         i.requested_at,
         i.updated_at,
-      ]),
-  );
+      ]);
+  });
   return (res?.changed ?? 0) > 0 ? obs : { kind: "in-flight", intent: i };
 }
 
@@ -230,14 +269,22 @@ export const MERGE_STAGE_LIVE_OWNER: LiveOwnerCheck = { trackingRelation: PR_TRA
 /** The guard every reopen re-runs immediately before `gh pr reopen` (PR #1780): this PR still holds an
  * intent for `head` in one of `states`, and its owner is still live. An intent settled, or a run
  * cancelled, while the closer evidence was being read therefore never reopens the PR. */
-export function closeIntentGuard(data: Pick<DataLayer, "open">, prKey: string, head: string, states: readonly CloseIntentState[], live: LiveOwnerCheck): () => Promise<boolean> {
+export function closeIntentGuard(
+  data: Pick<DataLayer, "open">,
+  prKey: string,
+  head: string,
+  states: readonly CloseIntentState[],
+  live: LiveOwnerCheck,
+  requestId?: string | (() => string | undefined),
+): () => Promise<boolean> {
   return async () => {
     if (states.length === 0) return false;
+    const gen = generationClause(typeof requestId === "function" ? requestId() : requestId);
     const rows = await data
       .open()
       .query(
-        `SELECT 1 FROM "${CLOSE_INTENT_TABLE}" WHERE "pr_key" = ? AND "head" = ? AND "state" IN (${states.map(() => "?").join(", ")}) AND NOT EXISTS (SELECT 1 FROM "${live.trackingRelation}" t WHERE t."pr_key" = ? AND t."derived_status" IN (${live.terminalStatuses.map(() => "?").join(", ")}))`,
-        [prKey, head, ...states, prKey, ...live.terminalStatuses],
+        `SELECT 1 FROM "${CLOSE_INTENT_TABLE}" WHERE "pr_key" = ? AND "head" = ?${gen.sql} AND "state" IN (${states.map(() => "?").join(", ")}) AND NOT EXISTS (SELECT 1 FROM "${live.trackingRelation}" t WHERE t."pr_key" = ? AND t."derived_status" IN (${live.terminalStatuses.map(() => "?").join(", ")}))`,
+        [prKey, head, ...gen.params, ...states, prKey, ...live.terminalStatuses],
       );
     return rows.length > 0;
   };
@@ -250,11 +297,10 @@ export function closeIntentGuard(data: Pick<DataLayer, "open">, prKey: string, h
  * merge path to escalate on. */
 export async function reopenNwfClosed(data: Db, intent: CloseIntent, reopen: EvidenceReopen, repo: string, number: number, live: LiveOwnerCheck): Promise<boolean> {
   if (classifyClosedObservation(intent) !== "reopen" || intent.closed_since_ms === null) return false;
-  const guard = closeIntentGuard(data, intent.pr_key, intent.head, ["closed-observed"], live);
+  const gen = intent.request_id ?? undefined;
+  const guard = closeIntentGuard(data, intent.pr_key, intent.head, ["closed-observed"], live, gen);
   const reopened = await reopen(repo, number, intent.closed_since_ms, intent.closed_event_id ?? undefined, guard).catch(() => false);
-  if (reopened && (await settleCloseIntent(data, intent.pr_key, intent.head, ["closed-observed"]).catch(() => false))) {
-    await recordNudgedHead(data, intent.pr_key, intent.head).catch(() => undefined);
-  }
+  if (reopened) await completeNudge(data, intent.pr_key, intent.head, ["closed-observed"], gen).catch(() => false);
   return reopened;
 }
 
@@ -271,13 +317,16 @@ export const TOGGLE_MARKER_LIKE: readonly string[] = ["toggle-pending:%", "toggl
  * nudge the same head again. A `toggle-converted:` marker (a convert that may strand a draft) and any
  * marker for another head are never overwritten. */
 export async function recordNudgedHead(data: Db, prKey: string, head: string): Promise<void> {
+  await serialSection(() => recordNudgedHeadUnqueued(data, prKey, head));
+}
+
+/** {@link recordNudgedHead}'s statement, for callers already holding the queue. */
+async function recordNudgedHeadUnqueued(data: Db, prKey: string, head: string): Promise<void> {
   const own = `toggle-pending:${head}@`;
-  await serialSection(() =>
-    data
-      .open()
-      .exec(
-        `UPDATE "pull_requests" SET "fresh_head_run_head" = ?, "updated_at" = ? WHERE "pr_key" = ? AND ("fresh_head_run_head" IS NULL OR substr("fresh_head_run_head", 1, ?) = ? OR (${TOGGLE_MARKER_LIKE.map(() => `"fresh_head_run_head" NOT LIKE ?`).join(" AND ")}))`,
-        [head, now(), prKey, own.length, own, ...TOGGLE_MARKER_LIKE],
-      ),
-  );
+  await data
+    .open()
+    .exec(
+      `UPDATE "pull_requests" SET "fresh_head_run_head" = ?, "updated_at" = ? WHERE "pr_key" = ? AND ("fresh_head_run_head" IS NULL OR substr("fresh_head_run_head", 1, ?) = ? OR (${TOGGLE_MARKER_LIKE.map(() => `"fresh_head_run_head" NOT LIKE ?`).join(" AND ")}))`,
+      [head, now(), prKey, own.length, own, ...TOGGLE_MARKER_LIKE],
+    );
 }

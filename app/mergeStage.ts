@@ -9,12 +9,13 @@ import {
   type CloseEvidence,
   classifyClosedObservation,
   closeIntentGuard,
+  completeNudge,
   confirmClosed,
   type EvidenceReopen,
   LIVE_OWNER,
+  newCloseRequestId,
   observeOpen,
   readCloseIntent,
-  recordNudgedHead,
   reopenNwfClosed,
   requestClose,
   settleCloseIntent,
@@ -366,8 +367,8 @@ export async function maybeEnsureFreshHeadRun(
       // Confirmed close and open again → the nudge ran: record its head. A request past its lease on an
       // open PR never landed → dropped, so the next pass re-nudges. A request inside its lease may still be
       // in flight (GitHub has not applied the close yet), so it is kept.
-      const obs = await observeOpen(data, prKey, () => readOpen(repo, number));
-      if (obs.kind === "nudged") await recordNudgedHead(data, prKey, obs.intent.head);
+      // A completed nudge's head is recorded by `observeOpen` itself, before the intent is settled.
+      await observeOpen(data, prKey, () => readOpen(repo, number));
       return false;
     }
     if (st.state !== "closed") return false;
@@ -476,6 +477,9 @@ export async function maybeEnsureFreshHeadRun(
   const reopenHeadNow = st.headRefOid;
   let closingStarted = false;
   let closedPersisted = false;
+  // The generation of THIS close attempt (PR #1791 review): a fresh one per attempt, so a same-head retry's
+  // intent is never confirmed, settled or reopened on by an earlier attempt's late cleanup.
+  let requestId: string | undefined;
   const owner = pr.process_key ?? null;
   // With no head SHA there is no intent to record, so the destructive close is vetoed outright. A run that
   // lost the row, or is no longer live, vetoes too (checked in the same statement as the intent write).
@@ -484,7 +488,8 @@ export async function maybeEnsureFreshHeadRun(
         throw new Error(`reopen refused: no head SHA to record recovery evidence for ${prKey}`);
       }
     : async () => {
-        const requested = await requestClose(data, prKey, reopenHeadNow, { owner, requireLiveOwner: LIVE_OWNER });
+        requestId = newCloseRequestId();
+        const requested = await requestClose(data, prKey, reopenHeadNow, { owner, requireLiveOwner: LIVE_OWNER, requestId });
         if (!requested) throw new Error(`close intent not recorded: run no longer owns ${prKey}, is no longer live, or another close is pending`);
         closingStarted = true;
       };
@@ -494,12 +499,12 @@ export async function maybeEnsureFreshHeadRun(
   const onClosed = reopenHeadNow
     ? async (closedSinceMs: number, closedEventId?: number) => {
         evidence = { closedSinceMs, ...(closedEventId !== undefined ? { closedEventId } : {}) };
-        if (await confirmClosed(data, prKey, reopenHeadNow, evidence)) closedPersisted = true;
+        if (await confirmClosed(data, prKey, reopenHeadNow, evidence, requestId)) closedPersisted = true;
       }
     : undefined;
   // PR #1780: re-prove this operation's intent and the owner's liveness after the closer read, right before
   // the reopen — a run cancelled (or an intent settled) meanwhile never reopens the PR.
-  const stillOwns = reopenHeadNow ? closeIntentGuard(data, prKey, reopenHeadNow, ["close-requested", "closed-observed"], LIVE_OWNER) : async () => false;
+  const stillOwns = reopenHeadNow ? closeIntentGuard(data, prKey, reopenHeadNow, ["close-requested", "closed-observed"], LIVE_OWNER, () => requestId) : async () => false;
   const runReopen = async (): Promise<FreshHeadRunResult> => await ensure(repo, number, "reopen", undefined, undefined, onClosing, { stillOwns }, onClosed).catch((): FreshHeadRunResult => false);
   let result: FreshHeadRunResult = first;
   let applied: FreshHeadRunAction = action;
@@ -518,7 +523,7 @@ export async function maybeEnsureFreshHeadRun(
   if (result === false && applied === "reopen" && closingStarted && reopenHeadNow) {
     // The close was DISPROVEN (refused, no-op, or provably not landed): drop this request so a later human
     // close is not mistaken for ours. Conditional on state and head: a confirmed close is never dropped.
-    await settleCloseIntent(data, prKey, reopenHeadNow, ["close-requested"]).catch(() => false);
+    await settleCloseIntent(data, prKey, reopenHeadNow, ["close-requested"], requestId).catch(() => false);
   }
   if (result === "closed") {
     // "closed" means the close was CONFIRMED. Make sure the intent says so (retrying a failed write), so
@@ -526,7 +531,7 @@ export async function maybeEnsureFreshHeadRun(
     // With no evidence (onClosed never ran) the close is still recorded, evidence-less: recovery then refuses
     // to reopen and the merge path escalates — never abandoned, never reopened unbound (PR #1780).
     for (let i = 0; reopenHeadNow && !closedPersisted && i < 3; i++) {
-      if (await confirmClosed(data, prKey, reopenHeadNow, evidence).catch(() => false)) closedPersisted = true;
+      if (await confirmClosed(data, prKey, reopenHeadNow, evidence, requestId).catch(() => false)) closedPersisted = true;
     }
     if (reopenHeadNow && !closedPersisted) console.error(`[poller] ${verdict} -> nwf closed the PR but could not record the confirmed close -> ${prKey}`);
     console.warn(`[poller] ${verdict} -> fresh head run (reopen) closed the PR but could not reopen it; reopen pending -> ${prKey}`);
@@ -536,8 +541,8 @@ export async function maybeEnsureFreshHeadRun(
   // A failed close+reopen keeps its intent (the close may have landed on a timeout).
   if (st.headRefOid && ok && applied === "reopen" && closingStarted && reopenHeadNow) {
     // Settle this operation's intent (either phase) and record the head the nudge ran for.
-    await settleCloseIntent(data, prKey, reopenHeadNow, ["close-requested", "closed-observed"]);
-    await recordNudgedHead(data, prKey, st.headRefOid);
+    // Recorded and settled together, head first (PR #1791 review), bound to this attempt's generation.
+    await completeNudge(data, prKey, reopenHeadNow, ["close-requested", "closed-observed"], requestId);
   } else if (st.headRefOid && !ok && action === "toggle" && applied === "reopen" && !closingStarted) {
     // The reopen fallback never started closing (refused, or VETOED because a resubmission took the row). Restore the pre-toggle value only while this run still owns the row —
     // never overwrite a replacement's recovery marker.

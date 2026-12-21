@@ -5,7 +5,7 @@
 
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { postAssessmentCarriedStrict } from "./assessmentCarry.ts";
-import { classifyClosedObservation, type EvidenceReopen, LIVE_OWNER, observeOpen, readCloseIntent, recordNudgedHead, reopenNwfClosed } from "./closeIntent.ts";
+import { classifyClosedObservation, type EvidenceReopen, LIVE_OWNER, observeOpen, readCloseIntent, reopenNwfClosed } from "./closeIntent.ts";
 import { afterAssessmentRelease, type CloserLookState, demoteAssessmentWaitIn, isSameAssessmentWait, NEW_HEAD_TRIGGER, ownedAssessmentWait, readCloserLook, retireAssessmentWait, sameHead } from "./closerLook.ts";
 import { loadStewardGrants } from "./closerLookSteward.ts";
 import { makeDefaultReadHead } from "./currentHead.ts";
@@ -598,8 +598,7 @@ export async function retireTerminalReviewWait(
   // close+reopen intent is reconciled here too. An OPEN read settles a confirmed close (the nudge ran)
   // or a stale request; a CLOSED read of a PR nwf closed reopens it instead of retiring the run.
   if (liveness === "open") {
-    const obs = await observeOpen(data, pr.pr_key, async () => classifyPrLiveness(await fetchPrState(pr.repo, pr.number, token)) === "open");
-    if (obs.kind === "nudged") await recordNudgedHead(data, pr.pr_key, obs.intent.head);
+    await observeOpen(data, pr.pr_key, async () => classifyPrLiveness(await fetchPrState(pr.repo, pr.number, token)) === "open");
     return false;
   }
   if (liveness !== "merged" && liveness !== "closed") return false;
@@ -613,12 +612,15 @@ export async function retireTerminalReviewWait(
     const ownerLive = owner != null && !TERMINAL_STATUSES.includes(owner.derived_status);
     if (intent !== null && kind === "reopen" && ownerLive && (await reopenNwfClosed(data, intent, reopen, pr.repo, Number(pr.number), LIVE_OWNER))) {
       console.log(`[poller] reopened nwf-closed PR while ${parkedOn === "incident" ? "on an incident" : "waiting for review"} -> ${pr.pr_key}`);
-      return false;
+      // Handled but unfinished (PR #1791 review): this pass read the PR CLOSED, so no review is consumed
+      // or requested on it; the next pass sees it open.
+      return null;
     }
     if (kind !== "none") {
-      // nwf closed (or may have closed) this PR: never retire the run as a human close. Retry next pass.
+      // nwf closed (or may have closed) this PR: never retire the run as a human close, and never process
+      // reviews (`null` stops the review wait) while it is still CLOSED. Retry next pass.
       console.warn(`[poller] closed PR has a pending nwf close intent (${intent?.state}); not retiring -> ${pr.pr_key}`);
-      return false;
+      return null;
     }
   }
   if (pr.process_key != null) {

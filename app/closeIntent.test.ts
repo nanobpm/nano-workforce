@@ -9,6 +9,7 @@ import {
   classifyClosedObservation,
   classifyOpenObservation,
   closeIntentGuard,
+  completeNudge,
   confirmClosed,
   observeOpen,
   readCloseIntent,
@@ -212,3 +213,49 @@ test("close-intent writes wait for the process-wide transaction queue", async ()
   assertEquals(intent(KEY)?.state, "closed-observed");
   assertEquals(await settleCloseIntent(data, KEY, "h1", ["closed-observed"]), true);
 });
+
+// PR #1791 review: a head SHA does not identify a close attempt. An expired request A retried for the SAME
+// head as request B must never let A's late cleanup settle, confirm or guard B's intent.
+test("closeIntent: a same-head retry's intent is isolated from the earlier attempt's generation", async () => {
+  const { data, intent } = closeIntentDb([{ pr_key: KEY }]);
+  assertEquals(await requestClose(data, KEY, "h1", { requestId: "B" }), true);
+  assertEquals(await settleCloseIntent(data, KEY, "h1", ["close-requested"], "A"), false, "A's disproven-close cleanup");
+  assertEquals(await confirmClosed(data, KEY, "h1", { closedSinceMs: 1 }, "A"), false, "A's late confirm");
+  assertEquals(intent(KEY)?.state, "close-requested");
+  assertEquals(await closeIntentGuard(data, KEY, "h1", ["close-requested"], LIVE, "A")(), false, "A's guard");
+  assertEquals(await closeIntentGuard(data, KEY, "h1", ["close-requested"], LIVE, () => "B")(), true, "B's guard");
+  assertEquals(await completeNudge(data, KEY, "h1", ["close-requested", "closed-observed"], "A"), false, "A's completion");
+  assertEquals(intent(KEY)?.request_id, "B");
+  assertEquals(await confirmClosed(data, KEY, "h1", { closedSinceMs: 1 }, "B"), true);
+  assertEquals(await completeNudge(data, KEY, "h1", ["closed-observed"], "B"), true);
+  assertEquals(intent(KEY), undefined);
+});
+
+// PR #1791 review: the completed head is recorded BEFORE the intent is deleted, so a failed record keeps
+// the intent (the next pass settles it) and never deletes it with the head unrecorded.
+test("closeIntent: completeNudge records the head first; a failed record leaves the intent", async () => {
+  const ok = closeIntentDb([{ pr_key: KEY }]);
+  await requestClose(ok.data, KEY, "h1", { requestId: "R" });
+  assertEquals(await completeNudge(ok.data, KEY, "h1", ["close-requested"], "R"), true);
+  assertEquals([ok.intent(KEY), ok.pr(KEY)?.fresh_head_run_head], [undefined, "h1"]);
+
+  const bad = closeIntentDb([{ pr_key: KEY }]);
+  await requestClose(bad.data, KEY, "h1", { requestId: "R" });
+  bad.db.exec(`CREATE TRIGGER fail_record BEFORE UPDATE ON pull_requests BEGIN SELECT RAISE(ABORT, 'boom'); END`);
+  await assertRejects(() => completeNudge(bad.data, KEY, "h1", ["close-requested"], "R"));
+  assertEquals(bad.intent(KEY)?.state, "close-requested", "the intent survives a failed record");
+
+  const open = closeIntentDb([{ pr_key: KEY }]);
+  await confirmClosed(open.data, KEY, "h1", { closedSinceMs: 1 });
+  open.db.exec(`CREATE TRIGGER fail_record BEFORE UPDATE ON pull_requests BEGIN SELECT RAISE(ABORT, 'boom'); END`);
+  await observeOpen(open.data, KEY, OPEN).catch(() => undefined);
+  assertEquals(open.intent(KEY)?.state, "closed-observed", "an OPEN reconciliation never deletes before recording");
+});
+
+async function assertRejects(fn: () => Promise<unknown>): Promise<void> {
+  let threw = false;
+  await fn().catch(() => {
+    threw = true;
+  });
+  assertEquals(threw, true);
+}

@@ -17,7 +17,10 @@ CREATE TABLE IF NOT EXISTS pr_close_intents (
   -- Close evidence (PR #1780): the earliest time nwf's own close could have landed, and the id of its
   -- `closed` event. A confirmed close without it never authorises a reopen (the merge path escalates).
   closed_since_ms INTEGER,
-  closed_event_id INTEGER
+  closed_event_id INTEGER,
+  -- The unique generation of the close attempt: a same-head retry gets a new one, so an earlier attempt's
+  -- late cleanup can never settle (or reopen on) the retry's intent. NULL only for converted legacy rows.
+  request_id TEXT
 );
 
 -- Forward conversion (expand phase): every live reopen marker becomes a close intent. The markers stay

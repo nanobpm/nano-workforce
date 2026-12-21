@@ -15,6 +15,7 @@
 // `abandonClosedPr` audit. An unreadable state fails OPEN (`prGone = ""`) — a transport hiccup must
 // never end a live loop.
 import type { AppApi, AppJobHandler } from "@nanobpm/urban";
+import { readCloseIntent } from "../../app/closeIntent.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
 import { classifyPrLiveness, fetchPrState, type PrState } from "../../app/github.ts";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
@@ -83,6 +84,14 @@ export function makeHandler(deps: { readPrState?: PrStateReader } = {}): AppJobH
     const state = await (deps.readPrState ?? defaultReadPrState)(ghRepo, ghNumber).catch(() => null);
     const liveness = classifyPrLiveness(state);
     if (liveness !== "merged" && liveness !== "closed") return { prGone: "", ...envelope };
+    // PR #1791 review: a CLOSED PR carrying an nwf close intent was closed BY nwf (a close+reopen nudge,
+    // possibly for a replacement run that started before the reopen landed). It is not gone: ending the
+    // loop here would abandon the run the poller is about to reopen the PR for. Fail open; the poller's
+    // intent reconciliation reopens (or escalates) it.
+    if (liveness === "closed" && (await readCloseIntent(app.data, prKey).catch(() => null)) !== null) {
+      app.log.info("PR closed by nwf's own close+reopen nudge — not ending the loop (#1782)", { prKey });
+      return { prGone: "", ...envelope };
+    }
     app.log.info(`PR ${liveness} before agent dispatch — ending the convergence loop (#1023)`, { prKey });
     // A persistence failure PROPAGATES (job fails → retried / incident) rather than ending the loop
     // with a stale `converging` row no later pass would repair. Fail-open applies only to an

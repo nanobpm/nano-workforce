@@ -51,7 +51,7 @@ test("retireTerminalReviewWait: a CLOSED PR with a confirmed close intent is reo
       return true;
     }),
   );
-  assertEquals([out, reopened, s.cancelled], [false, 1, []]);
+  assertEquals([out, reopened, s.cancelled], [null, 1, []], "handled but unfinished: no review is processed on a CLOSED read");
   assertEquals(s.intent(KEY), undefined);
   assertEquals(s.pr(KEY)?.fresh_head_run_head, "h1");
 });
@@ -66,7 +66,7 @@ for (const [state, reopenOk] of [["closed-observed", false], ["close-requested",
         return reopenOk;
       }),
     );
-    assertEquals([out, s.cancelled], [false, []]);
+    assertEquals([out, s.cancelled], [null, []], "review processing stops while the PR is CLOSED");
     assertEquals(reopened, state === "closed-observed" ? 1 : 0, "an unconfirmed request never authorises a reopen");
     assertEquals(s.intent(KEY)?.state, state);
     assertEquals(s.pr(KEY)?.status, "waiting_review");
@@ -96,7 +96,7 @@ test("retireTerminalReviewWait: a CLOSED PR whose owner is no longer live is not
       return true;
     }),
   );
-  assertEquals([out, reopened], [false, 0]);
+  assertEquals([out, reopened], [null, 0]);
   assertEquals(s.intent(KEY)?.state, "closed-observed");
 });
 
