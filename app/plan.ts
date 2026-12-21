@@ -1269,6 +1269,10 @@ export const PLAN_LOCK_ABANDONED_OUTCOME = "repo lock never drained (abandoned)"
  *  (plan-fanout.bpmn `readiness-escalation-pf`, issue #1303). */
 export const PLAN_READINESS_ABANDONED_OUTCOME = "producer capability never ready (abandoned)";
 
+/** The `outcome` a plan carries when a human cancels it because its epic issue is assigned only to
+ *  other logins (plan-fanout.bpmn `issue-claim-call` → `issue-claim-gate.bpmn`, issue #1668). */
+export const PLAN_CLAIM_CANCELLED_OUTCOME = "issue claimed elsewhere (cancelled)";
+
 /** Persist a human's lock-drain abandon on the EXACT plan incarnation the instance owns: a guarded CAS
  * on plan_key + process_key + a live base status, so a resubmitted plan is never clobbered and a
  * retried job is idempotent. Without it the instance ends COMPLETED with a taskless `planning` row,

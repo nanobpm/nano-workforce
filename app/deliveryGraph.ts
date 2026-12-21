@@ -431,7 +431,7 @@ export const AGENT_SLA_CHECK_RESULT_VARS = ["agentSlaExpired", "agentSlaReason"]
 export const AGENT_QUEUE_WAIT_RESULT_VARS = ["agentQueueStarved", "agentQueueReason"] as const;
 
 /** The subProcess **config** variables a `connector` node seeds (see {@link AGENT_CONFIG_VARS}). */
-export const CONNECTOR_CONFIG_VARS = ["target", "dedupeKey", "payload", "nodeTimeout"] as const;
+export const CONNECTOR_CONFIG_VARS = ["target", "dedupeKey", "payload", "handoffLocks", "nodeTimeout"] as const;
 
 /** The subProcess **config** variables a `wait` node seeds. A `wait` emit's source is NOT the fact's own
  * name ({@link factSourceVar} maps it to `mergedSha`/`prCount`/`resolvedArtifact`/`detail`), so these do
@@ -709,6 +709,28 @@ function issueRefKey(ref: string | undefined): string | null {
   const parsed = parseIssue(cleaned);
   return parsed ? issueKey(parsed.repo, parsed.number) : null;
 }
+/** Issue #1668: the issue an agent step's instruction CLOSES, resolved to `{repo, number}` — the ONE
+ * closing grammar (`closingTargets`), so the claim the compiled step takes can never drift from the
+ * close the validator reasons about. A bare `#N` resolves against `defaultRepo`; returns null when the
+ * prompt closes no numbered issue (a pronoun close resolves to the prompt's sole referenced issue), or a bare `#N`
+ * has no repository to resolve against. With several
+ * closing targets the first wins: one step claims one issue. KNOWN LIMITATION: the other targets are not
+ * claimed yet — tracked in https://github.com/nanobpm/nano-workforce/issues/1795. */
+export function closingIssueOf(prompt: string, defaultRepo: string | null | undefined): { repo: string; number: number } | null {
+  const { numbered, pronoun } = closingTargets(prompt);
+  // A pronoun close (`… #12 and close it`) names no issue itself: resolve it against the SOLE issue the
+  // prompt references — the same resolution the full-scope validator licenses it under (PR #1792 review).
+  const distinct = [...new Set(issueRefsIn(prompt))];
+  const keys = numbered.length > 0 ? numbered : pronoun && distinct.length === 1 ? distinct : [];
+  for (const key of keys) {
+    const cut = key.lastIndexOf("#");
+    const number = Number(key.slice(cut + 1));
+    const repo = key.slice(0, cut) || (defaultRepo ?? "").trim();
+    if (repo && Number.isInteger(number) && number > 0) return { repo, number };
+  }
+  return null;
+}
+
 function closingTargets(prompt: string): { numbered: string[]; pronoun: boolean } {
   const numbered: string[] = [];
   let pronoun = false;

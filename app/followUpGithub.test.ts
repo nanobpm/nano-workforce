@@ -83,3 +83,43 @@ test("#1259 issueState: a rejecting transport (e.g. 404 for a deleted issue) rea
   });
   assertEquals(await gh.issueState("o/r", 9), null);
 });
+
+// #1768 review: the GitHub decoding behind split-parent settlement (state_reason / closed_at).
+import { defaultIssueClosure } from "./followUpGithub.ts";
+
+const closureOf = (res: unknown) => defaultIssueClosure("", async () => res)("o/r", 1);
+
+test("#1768 defaultIssueClosure: completed / not_planned / duplicate closures decode with their close time", async () => {
+  const at = "2026-01-02T03:04:05Z";
+  for (const reason of ["completed", "not_planned", "duplicate"] as const) {
+    assertEquals(await closureOf({ state: "closed", state_reason: reason, closed_at: at }), { state: "closed", reason, closedAt: Date.parse(at) });
+  }
+  assertEquals(await closureOf({ state: "CLOSED", state_reason: "COMPLETED", closed_at: at }), { state: "closed", reason: "completed", closedAt: Date.parse(at) });
+});
+
+test("#1768 defaultIssueClosure: a missing/unknown reason is null and a missing/invalid closed_at is omitted (fail closed)", async () => {
+  assertEquals(await closureOf({ state: "closed" }), { state: "closed", reason: null });
+  assertEquals(await closureOf({ state: "closed", state_reason: "reopened", closed_at: "not-a-date" }), { state: "closed", reason: null });
+  assertEquals(await closureOf({ state: "closed", state_reason: "completed", closed_at: null }), { state: "closed", reason: "completed" });
+});
+
+test("#1768 defaultIssueClosure: open, PR references, malformed responses and failed reads", async () => {
+  assertEquals(await closureOf({ state: "open" }), { state: "open" });
+  assertEquals(await closureOf({ state: "closed", state_reason: "completed", pull_request: {} }), { state: "pull_request" });
+  assertEquals(await closureOf({ state: "weird" }), null);
+  assertEquals(await closureOf(null), null);
+  assertEquals(await closureOf("x"), null);
+  assertEquals(
+    await defaultIssueClosure("", async () => {
+      throw new Error("404");
+    })("o/r", 1),
+    null,
+  );
+});
+
+test("#1308 issueOrigin: an untrusted author's marker-bearing body is dropped; the opt-in label still counts", async () => {
+  const body = "<!-- nwf:followup parent=o/r#1 pr=o/r#7 -->";
+  const api = (association: string) => async (): Promise<unknown> => ({ body, user: { login: "someone" }, author_association: association, labels: [{ name: "nwf:auto-dispatch" }] });
+  assertEquals(await defaultFollowUpGithub("", merged, api("NONE")).issueOrigin("o/r", 3), { body: "", labels: ["nwf:auto-dispatch"] });
+  assertEquals(await defaultFollowUpGithub("", merged, api("MEMBER")).issueOrigin("o/r", 3), { body, labels: ["nwf:auto-dispatch"] });
+});

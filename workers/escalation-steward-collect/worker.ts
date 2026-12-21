@@ -13,6 +13,7 @@
 // reports `skippedOverlap` — the process's gateway then routes straight to done (a no-op tick), so
 // two steward runs never double-answer.
 import type { AppJobHandler, DataLayer } from "@nanobpm/urban";
+import { prAdjudications } from "../../app/adjudications.ts";
 import { type CapReconcileDeps, confirmCapPublish, reconcileCapTasks } from "../../app/capReconcile.ts";
 import { closerLookMaxRounds, countCloserLookRounds, isCloserLookRow } from "../../app/closerLookSteward.ts";
 import { fetchFullVariableValue } from "../../app/deliveryGraphProgress.ts";
@@ -43,6 +44,8 @@ import { assessmentHeadFromQuestion } from "../../app/humanAssessment.ts";
 import { parsePr } from "../../app/prParse.ts";
 import { autoAcknowledgeClearedReadiness, hasSelfRecheckLoop, isReadinessAutoAckCandidate, isReadinessAutoAckEligible, type ReadinessAutoAckDeps, readEscalatedProbe, reconcileReadinessAutoAcks } from "../../app/readinessAutoAck.ts";
 import { readCurrentHead, reviewRequestRegistered } from "../../app/reviewStage.ts";
+import { isScopeEscalationQuestion } from "../../app/scopeDecision.ts";
+import { parseScopeRulingMarker } from "../../app/scopeRuling.ts";
 import { type UserTaskRow, userTasks } from "../../app/userTasks.ts";
 import { probeRawOnce } from "../readiness-probe/worker.ts";
 
@@ -57,6 +60,29 @@ export async function withCloserLook(
   if (head === null || row.subject_type !== "pr" || !row.subject_key) return row;
   const prior = await countCloserLookRounds(data, row.subject_key);
   return { ...row, closerLook: { head, round: prior + 1, maxRounds, capReached: prior >= maxRounds } };
+}
+
+/** Issue #1704: the steward's context for a scope-integrity escalation — the material identity of the
+ *  question and the OPERATOR rulings already recorded on this PR (agent answers are never listed: they
+ *  carry no authority). `operatorOnly` reminds the agent that its own answer cannot waive the gate. */
+export interface StewardScopeContext {
+  operatorOnly: true;
+  issue: number | null;
+  material: string | null;
+  operatorRulings: { issue: number; material: string; answer: string; ruledAt: string; matchesThisQuestion: boolean }[];
+}
+
+export async function withScopeRuling<T extends EscalationAutoResolution>(data: DataLayer, row: T): Promise<T & { scopeRuling?: StewardScopeContext }> {
+  if (!isScopeEscalationQuestion(row.question) || row.subject_type !== "pr" || !row.subject_key) return row;
+  const here = parseScopeRulingMarker(row.question);
+  const rows = await prAdjudications(data).find({ pr_key: row.subject_key });
+  const operatorRulings = rows.flatMap((r) => {
+    const m = /^scope-ruling:(\d+):([0-9a-f]+)$/u.exec(r.question_fingerprint);
+    if (!m || r.adjudicated_kind !== "human" || (r.invalidated_at ?? "").trim() !== "" || !r.answer?.trim()) return [];
+    const issue = Number(m[1]);
+    return [{ issue, material: m[2], answer: r.answer.trim(), ruledAt: r.adjudicated_at, matchesThisQuestion: here !== undefined && here.issue === issue && here.material === m[2] }];
+  });
+  return { ...row, scopeRuling: { operatorOnly: true, issue: here?.issue ?? null, material: here?.material ?? null, operatorRulings } };
 }
 
 /** Test seam (issue #1702): fake live-state I/O for the cap-escalation reconcile. */
@@ -377,7 +403,7 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
       claimed.map(async (r) => {
         const priorAgentResult = await readPriorAgentResult(app.engine, r.user_task_key, (k) => fetchFullVariableValue(k));
         const capExhaustion = cap.exhausted.get(r.user_task_key);
-        return JSON.stringify({ ...(await withCloserLook(app.data, r, maxRounds)), priorAgentResult, ...(capExhaustion ? { capExhaustion } : {}) });
+        return JSON.stringify({ ...(await withScopeRuling(app.data, await withCloserLook(app.data, r, maxRounds))), priorAgentResult, ...(capExhaustion ? { capExhaustion } : {}) });
       }),
     ),
     skippedOverlap: false,

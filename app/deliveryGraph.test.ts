@@ -613,6 +613,11 @@ test("invalid-fact-name is KIND-AWARE: an agent may emit a connector-only config
     nodes: [{ id: "c", kind: "connector", connector: { target: "slack:#a" }, emits: [{ name: "target", type: "string" }] }],
   });
   assertEquals(hasCode(connectorTarget, "invalid-fact-name").path, "nodes[0].emits[0].name", "a connector emitting its OWN config 'target' is rejected");
+  // PR #1788 review: the compiled connector seeds `handoffLocks`, so an emit by that name would be nulled on Retry.
+  const connectorHandoff = validateDeliveryGraph({
+    nodes: [{ id: "c", kind: "connector", connector: { target: "slack:#a" }, emits: [{ name: "handoffLocks", type: "string" }] }],
+  });
+  assertEquals(hasCode(connectorHandoff, "invalid-fact-name").path, "nodes[0].emits[0].name", "a connector emitting 'handoffLocks' is rejected");
 });
 
 test("invalid-fact-name does NOT apply a config restriction to wait/human emits, whose source is a fixed intermediate (r4181322008)", () => {

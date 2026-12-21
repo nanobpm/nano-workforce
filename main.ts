@@ -28,7 +28,7 @@ import { mountAgenticModeEndpoint } from "./app/agentic/mode-endpoint.ts";
 import { COMPUTE_COLLECT_INTERVAL_MS, collectComputeUsage, computeCollectEnabled } from "./app/computeCollect.ts";
 import { mountConsoleRedirect, resolveConsoleOrigin } from "./app/consoleRedirect.ts";
 import { readEnvOr } from "./app/contracts.ts";
-import { createAuthenticatedEngineClient, isNanoSdkClient, setEngineAuth } from "./app/engineAuth.ts";
+import { meteredEngineClientFactory } from "./app/engineAuth.ts";
 import { announceEngine, resolveEngineAddress } from "./app/enginePreflight.ts";
 import { reconcileEscalationInbox } from "./app/escalationPasses.ts";
 import { checkGhTransportAtStartup, fetchRateLimit, sampleGhQuota } from "./app/github.ts";
@@ -89,23 +89,18 @@ const engineAddress = resolveEngineAddress();
 // The client is oca-js directly (issue #1486): its native Falcon authenticates the WebSocket upgrade
 // with the same auth headers, so every strategy runs the workers on `auto` (Falcon when offered).
 const requestedTransport = process.env.CAMUNDA_TRANSPORT ?? "auto";
-const engineSdk = createAuthenticatedEngineClient({
+// Built through urban's `createClient` seam so the client uses urban's MEASURING fetch: the friction
+// sweep's paged reads then charge transport-measured `responseBytes`, not a JSON estimate (#1536).
+const engine = await createNanoSdkEngineClient({
   restAddress: engineAddress.restAddress,
-  transport: requestedTransport,
+  log: host.log,
+  // Track every job worker so the transport they ACTUALLY selected (rest/falcon) is logged and
+  // reported on /app/api/version — a REST fallback must be visible.
+  createClient: meteredEngineClientFactory({ restAddress: engineAddress.restAddress, transport: requestedTransport }, trackWorkerTransports),
 });
-setEngineAuth(engineSdk.auth);
-// Track every job worker so the transport they ACTUALLY selected (rest/falcon) is logged and
-// reported on /app/api/version — a REST fallback must be visible.
-const engineSdkClient: unknown = trackWorkerTransports(engineSdk.client);
-if (!isNanoSdkClient(engineSdkClient)) throw new Error("engine SDK client does not implement the urban NanoSdkClient seam");
 await announceEngine(engineAddress, {
   info: (msg) => host.log("info", msg),
   warn: (msg) => host.log("warn", msg),
-});
-const engine = await createNanoSdkEngineClient({
-  restAddress: engineAddress.restAddress,
-  client: engineSdkClient,
-  log: host.log,
 });
 
 // Manage our own shutdown so the poller is stopped and the process exits (the runtime

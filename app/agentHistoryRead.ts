@@ -31,6 +31,9 @@ export function readBudget(limits: { bytes: number; pages?: number }): ReadBudge
 export interface ReadPage<T> {
   items: readonly T[];
   page: { endCursor?: string | null };
+  /** Transport-measured size of every HTTP response behind this page (wire bytes, SDK retries
+   *  included — urban `SearchPage.responseBytes`, nano-ide#749). Absent when unmeasured. */
+  responseBytes?: number;
 }
 
 /** Why a paged read stopped. */
@@ -122,8 +125,10 @@ export async function readPaged<T>(opts: PagedReadOptions<T>): Promise<PagedRead
     pages += 1;
     const pageMode = opts.charge === "page";
     if (pageMode) {
-      // Charge the whole response envelope (items + cursor/metadata), not just the item array.
-      const size = jsonBytes(res);
+      // Charge the transport-measured bytes when the engine reports them (headers aside, this is the
+      // real gateway traffic incl. retries/compression — #1536); else the whole JSON envelope.
+      const measured = res.responseBytes;
+      const size = typeof measured === "number" && Number.isFinite(measured) && measured >= 0 ? measured : jsonBytes(res);
       budget.remainingBytes -= size;
       bytes += size;
     }

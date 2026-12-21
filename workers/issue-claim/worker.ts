@@ -23,6 +23,11 @@ interface In {
   claimTarget?: unknown;
   prNumber?: unknown;
   prKey?: unknown;
+  /** Set by the callable `issue-claim-gate.bpmn` (issue #1668): the claim runs in a CALLED instance that
+   *  ends right after, so it is bound to the CALLER's instance (the gate's parent), never the transient
+   *  gate instance — the caller's later release matches it, and a delayed job from a cancelled caller is
+   *  fenced against the run's current instance (PR #1792 review). */
+  claimForCaller?: unknown;
 }
 
 export interface ClaimOut extends Record<string, unknown> {
@@ -45,7 +50,9 @@ export async function runClaim(io: ClaimIo, vars: In, ledger?: ClaimLedger, inst
   }
   const runKey = typeof vars.featureKey === "string" ? vars.featureKey.trim() : "";
   const launch = typeof vars.launchedAt === "string" && vars.launchedAt.trim() ? vars.launchedAt.trim() : undefined;
-  const ref = ledger && runKey ? { ledger, runKey, instance, launch } : undefined;
+  const forCaller = vars.claimForCaller === true;
+  const ref = ledger && runKey ? { ledger, runKey, instance, launch, requireBound: forCaller && !!instance } : undefined;
+  if (ledger && runKey && instance && forCaller) await awaitCallerBinding(ledger, runKey, binding ?? DEFAULT_BINDING_WAIT);
   const r = await claimIssue(io, repo, issueNumber, { takeover: vars.claimTakeover === true, claimedByUs: prior, ref });
   // The take-over flag is one-shot: reset it so a later re-check never silently re-takes the issue.
   return { claimOutcome: r.outcome, claimHolders: formatHolders(r.holders), issueClaimedByUs: r.claimedByUs, claimTakeover: false };
@@ -77,6 +84,24 @@ async function awaitPrBinding(ledger: ClaimLedger, runKey: string, instance: str
   }
 }
 
+/** Relaunch handshake for a claim-gate caller (PR #1792 review): a plan or graph relaunch reuses the
+ *  run key and clears its `process_key` until the replacement binds, so a tracked caller row with NO
+ *  bound instance (and no launch generation to prove currency) cannot tell a delayed job of the
+ *  cancelled run from the replacement's. Wait, bounded, for the binding; if it never lands, FAIL the job
+ *  so the engine retries the claim after binding (a stale job's instance is gone, so its failure is
+ *  inert) — never treat the keyless window as unfenced. An untracked key (no row) is left to the fence. */
+export async function awaitCallerBinding(ledger: ClaimLedger, runKey: string, wait: BindingWait): Promise<void> {
+  if (!ledger.currentRun) return;
+  for (let i = 0; ; i++) {
+    const run = await ledger.currentRun(runKey);
+    if (run === null || run.instance !== null || run.launch !== null) return;
+    if (i + 1 >= wait.attempts) {
+      throw new Error(`issue.claim: caller run ${runKey} has no bound instance yet; retrying the claim once the relaunched run binds`);
+    }
+    await new Promise((r) => setTimeout(r, wait.delayMs));
+  }
+}
+
 /** The convergence entry's PR claim (issue #1667): same outputs, same lock-warning routing. */
 async function runPrClaim(io: ClaimIo, repo: string, vars: In, ledger?: ClaimLedger, instance?: string, binding: BindingWait = DEFAULT_BINDING_WAIT): Promise<ClaimOut> {
   const prior = vars.issueClaimedByUs === true;
@@ -92,9 +117,29 @@ async function runPrClaim(io: ClaimIo, repo: string, vars: In, ledger?: ClaimLed
   return { claimOutcome: r.outcome, claimHolders: formatHolders(r.holders), issueClaimedByUs: r.claimedByUs, claimTakeover: false, claimBlocker: r.blocker ?? "" };
 }
 
+/** Reads an instance's immediate parent (the claim gate's caller); `null` when it cannot be resolved. */
+export type ParentInstanceOf = (processInstanceKey: string) => Promise<string | null>;
+
+/** The instance a claim job acts for: its own, or — for a claim-gate job — its CALLER's. A gate job whose
+ *  caller cannot be resolved FAILS (the engine retries it), never acquires unfenced (PR #1792 review). */
+export async function claimInstanceOf(job: { processInstanceKey?: unknown; variables: In }, parentOf: ParentInstanceOf | undefined): Promise<string> {
+  const own = String(job.processInstanceKey);
+  if (job.variables.claimForCaller !== true) return own;
+  const parent = parentOf ? await parentOf(own) : null;
+  if (!parent) throw new Error(`pr.issue-claim: cannot resolve the caller of claim-gate instance ${own}; retrying`);
+  return parent;
+}
+
 export function makeHandler(io: () => ClaimIo): AppJobHandler<In, ClaimOut> {
   return async (job, app) => {
-    const out = await runClaim(io(), job.variables, app?.data ? dbClaimLedger(app.data) : undefined, String(job.processInstanceKey));
+    const parentOf: ParentInstanceOf | undefined = app?.engine
+      ? async (key) => {
+          const [row] = await app.engine.searchProcessInstances({ processInstanceKeys: [key] });
+          return row?.parentProcessInstanceKey ?? null;
+        }
+      : undefined;
+    const instance = await claimInstanceOf(job, parentOf);
+    const out = await runClaim(io(), job.variables, app?.data ? dbClaimLedger(app.data) : undefined, instance);
     if (out.claimOutcome === "unknown") app?.log?.warn("issue-claim: claim could not be evaluated; continuing", { repo: job.variables.repo, issueNumber: job.variables.issueNumber });
     else app?.log?.info("issue-claim", { repo: job.variables.repo, issueNumber: job.variables.issueNumber, outcome: out.claimOutcome });
     return out;

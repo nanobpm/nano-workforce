@@ -7,8 +7,11 @@
 // whose GitHub call failed, until removal is confirmed. A completed run whose issue closed keeps its
 // assignment as the record (`retained`).
 import type { DataLayer } from "@nanobpm/urban";
+import { effectiveDeliveryRunStatus } from "./deliveryGraphRun.ts";
+import { activeStatusesFor, trackingTargetFor } from "./instanceTracking.ts";
 import { type ClaimIo, type ClaimLedger, type ClaimLedgerState, releaseIssueClaim, withClaimLock } from "./issueClaim.ts";
 import type { RunLiveness } from "./repoLockReconciler.ts";
+import { graphRunKeyOfLock } from "./repoLockStore.ts";
 
 /** States in which a run still owns (or may own) an assignment it added. */
 const OWNING: readonly ClaimLedgerState[] = ["claiming", "held", "release_pending"];
@@ -97,7 +100,7 @@ export function dbClaimLedger(data: DataLayer): ClaimLedger {
     async currentInstance(runKey) {
       const rows = await data.open().query<{ process_key: string | null }>(`SELECT "process_key" FROM "feature_runs" WHERE "feature_key" = ?`, [runKey]);
       if (rows[0]) return rows[0].process_key ?? null;
-      return (await currentPrRun(data, runKey))?.instance ?? null;
+      return (await currentPrRun(data, runKey))?.instance ?? (await currentGateCallerRun(data, runKey))?.instance ?? null;
     },
     async currentRun(runKey) {
       const rows = await data
@@ -107,7 +110,7 @@ export function dbClaimLedger(data: DataLayer): ClaimLedger {
       if (row) return { launch: row.launched_at ?? null, instance: row.process_key ?? null };
       // A PR-target claim (issue #1667) is keyed by the convergence loop's `prKey`: fence it on the PR
       // run's bound instance so a delayed job from a cancelled/replaced loop never re-assigns the PR.
-      return await currentPrRun(data, runKey);
+      return (await currentPrRun(data, runKey)) ?? (await currentGateCallerRun(data, runKey));
     },
     async currentLaunch(runKey) {
       const rows = await data.open().query<{ launched_at: string | null }>(`SELECT "launched_at" FROM "feature_runs" WHERE "feature_key" = ?`, [runKey]);
@@ -124,6 +127,28 @@ async function currentPrRun(data: DataLayer, prKey: string): Promise<{ launch: s
   return row ? { launch: null, instance: row.process_key == null ? null : String(row.process_key) } : null;
 }
 
+/** The run currently bound to a claim-gate caller's run key (issue #1668, PR #1792 review): a plan-fanout
+ *  epic (`plan:<planKey>` → `plans.process_key`) or a delivery-graph agent step (its node-qualified lock
+ *  key → the graph run's `delivery_graph_runs.process_key`). Both keys are reused by a relaunch, so the
+ *  gate's claim is bound to the CALLER's instance and fenced against this one. Neither run has a launch
+ *  generation (`launch` is `null`); `null` when the key names neither. */
+export async function currentGateCallerRun(data: DataLayer, runKey: string): Promise<{ launch: string | null; instance: string | null } | null> {
+  const asKey = (v: string | number | null | undefined): string | null => (v == null ? null : String(v));
+  if (runKey.startsWith(PLAN_CLAIM_RUN_KEY_PREFIX)) {
+    const rows = await data.open().query<{ process_key: string | number | null }>(`SELECT "process_key" FROM "plans" WHERE "plan_key" = ?`, [runKey.slice(PLAN_CLAIM_RUN_KEY_PREFIX.length)]);
+    // Only a real plan row answers here: a graph step key such as `plan:deploy:n0:lock` (graph run key
+    // `plan:deploy`) also carries the prefix, and must fall through to the graph lookup (PR #1792 review).
+    if (rows[0]) return { launch: null, instance: asKey(rows[0].process_key) };
+  }
+  const graph = graphRunKeyOfLock(runKey);
+  if (graph === null) return null;
+  const rows = await data.open().query<{ process_key: string | number | null }>(`SELECT "process_key" FROM "delivery_graph_runs" WHERE "run_key" = ?`, [graph]);
+  return rows[0] ? { launch: null, instance: asKey(rows[0].process_key) } : null;
+}
+
+/** The claim run-key prefix of a plan-fanout epic (`plan:<planKey>`, set by `issue-claim-call`). */
+export const PLAN_CLAIM_RUN_KEY_PREFIX = "plan:";
+
 /** The claims a pass must look at: every row still owning an assignment. */
 export async function owningIssueClaims(data: DataLayer): Promise<IssueClaimRow[]> {
   return await data
@@ -135,7 +160,9 @@ export interface IssueClaimReconcileDeps {
   claims(): Promise<IssueClaimRow[]>;
   ledger: ClaimLedger;
   io: ClaimIo;
-  liveness(runKey: string): Promise<RunLiveness>;
+  /** `instanceKey` is the claim row's acquiring instance (PR #1792 review): a liveness source that knows
+   *  its run's current instance reports a claim acquired by a SUPERSEDED instance as `ended`. */
+  liveness(runKey: string, instanceKey?: string | null): Promise<RunLiveness>;
   issueState(repo: string, issueNumber: number): Promise<"open" | "closed" | null>;
   /** Bounds a pass's GitHub work (issue #1696); defaults to {@link DEFAULT_CLAIM_PASS_LIMITS}. */
   limits?: Partial<ClaimPassLimits>;
@@ -233,7 +260,7 @@ export async function reconcileIssueClaims(deps: IssueClaimReconcileDeps): Promi
     const sameInstance = async () => (await deps.ledger.instance(row.run_key, row.repo, Number(row.issue_number))) === (row.instance_key ?? null);
     const id = { repo: row.repo, issueNumber: Number(row.issue_number), runKey: row.run_key };
     if (row.state !== "release_pending") {
-      if ((await deps.liveness(row.run_key)) !== "ended") continue;
+      if ((await deps.liveness(row.run_key, row.instance_key ?? null)) !== "ended") continue;
       touched += 1;
       const st = await deps.issueState(id.repo, id.issueNumber);
       if (st === null) {
@@ -244,7 +271,7 @@ export async function reconcileIssueClaims(deps: IssueClaimReconcileDeps): Promi
         ok(key);
         const kept = await withClaimLock(id.repo, id.issueNumber, async () => {
           if ((await deps.ledger.state(id.runKey, id.repo, id.issueNumber)) !== row.state) return false;
-          if ((await deps.liveness(row.run_key)) !== "ended") return false;
+          if ((await deps.liveness(row.run_key, row.instance_key ?? null)) !== "ended") return false;
           if (!(await sameInstance())) return false;
           await deps.ledger.mark(id.runKey, id.repo, id.issueNumber, "retained");
           return true;
@@ -260,7 +287,7 @@ export async function reconcileIssueClaims(deps: IssueClaimReconcileDeps): Promi
     let stale = false;
     const guard = async () => {
       const now = await deps.ledger.state(id.runKey, id.repo, id.issueNumber);
-      stale = now !== row.state || !(await sameInstance()) || (row.state !== "release_pending" && (await deps.liveness(row.run_key)) !== "ended");
+      stale = now !== row.state || !(await sameInstance()) || (row.state !== "release_pending" && (await deps.liveness(row.run_key, row.instance_key ?? null)) !== "ended");
       return !stale;
     };
     if (await releaseIssueClaim(deps.io, id.repo, id.issueNumber, true, ref, guard)) {
@@ -273,6 +300,46 @@ export async function reconcileIssueClaims(deps: IssueClaimReconcileDeps): Promi
   }
   cursor.nextKey = cutAt;
   return out;
+}
+
+/** Issue #1668: a delivery-graph agent step claims under its node-qualified key
+ *  (`<graphRunKey>:<element>:lock`), which no feature/PR/plan row tracks. Resolve it through its graph
+ *  run's DERIVED status — so a cancelled, failed or finished graph releases the step's claim — and defer
+ *  every other key to `base`. */
+export function withGraphStepClaimLiveness(
+  data: DataLayer,
+  base: (runKey: string) => Promise<RunLiveness>,
+): (runKey: string, instanceKey?: string | null) => Promise<RunLiveness> {
+  return async (runKey, instanceKey) => {
+    const owner = graphRunKeyOfLock(runKey);
+    if (owner === null) {
+      // A plan relaunch reuses `plan:<planKey>` under a new process instance too (PR #1792 review): a claim
+      // the superseded instance acquired settles even while the replacement is live or waiting in preflight.
+      if (instanceKey && runKey.startsWith(PLAN_CLAIM_RUN_KEY_PREFIX)) {
+        const plans = await data
+          .open()
+          .query<{ process_key: string | number | null }>(`SELECT "process_key" FROM "plans" WHERE "plan_key" = ?`, [runKey.slice(PLAN_CLAIM_RUN_KEY_PREFIX.length)]);
+        const current = plans[0]?.process_key;
+        if (current != null && String(current) !== "" && String(current) !== String(instanceKey)) return "ended";
+      }
+      return await base(runKey);
+    }
+    const gv = trackingTargetFor("delivery_graph_runs");
+    const rows = await data
+      .open()
+      .query<{ status: string; derived_status: string; engine_mismatch: string | null; process_key: string | null }>(
+        `SELECT "status", "${gv.statusColumn}" AS "derived_status", "engine_mismatch", "process_key" FROM "${gv.view}" WHERE "run_key" = ?`,
+        [owner],
+      );
+    const row = rows[0];
+    if (!row) return await base(runKey);
+    // A relaunch reuses the graph run key under a new process instance (PR #1792 review): a claim the
+    // previous instance acquired is superseded, so it settles even while the replacement is live. A claim
+    // the replacement re-acquired carries the new instance key and stays live; the reconciler's
+    // under-lock `sameInstance` check keeps a re-owned row from being released mid-pass.
+    if (instanceKey && row.process_key && String(row.process_key) !== String(instanceKey)) return "ended";
+    return activeStatusesFor("delivery_graph_runs").includes(effectiveDeliveryRunStatus(row)) ? "live" : "ended";
+  };
 }
 
 /** Backoff shared by every poller pass in this process (issue #1696). */

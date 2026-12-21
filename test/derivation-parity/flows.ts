@@ -331,4 +331,8 @@ export const PORTS: readonly PortEntry[] = [
     model: "release-gate",
     blockedReason: `${MULTI_START_END_BLOCK} (release-gate: 1 start, 2 ends)`,
   },
+  {
+    model: "issue-claim-gate",
+    blockedReason: `${MULTI_START_END_BLOCK} (issue-claim-gate: 1 start, 2 ends; also a timer-raced wait subprocess)`,
+  },
 ];

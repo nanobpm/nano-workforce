@@ -58,10 +58,16 @@ export async function advancePastTimer(
 export async function settleFully(
   app: Pick<TestApp, "settle" | "engine">,
   maxRounds = 16,
+  quiesceBudgetMs = 15_000,
 ): Promise<void> {
-  for (let round = 0; round < maxRounds; round++) {
+  const deadline = Date.now() + quiesceBudgetMs;
+  for (let round = 0; round < maxRounds || Date.now() < deadline; round++) {
     await app.settle();
     const jobs = await app.engine.searchJobs({});
     if (!jobs.some((job) => job.state === "ACTIVATED")) return;
+    // Past the tick-driven rounds, an ACTIVATED job is a handler awaiting REAL time (e.g. the
+    // issue-claim gate's bounded caller-binding wait while `startPlanFanout` binds the plan row's
+    // `process_key`, issue #1668): yield wall-clock time so it can finish, bounded by the budget.
+    if (round + 1 >= maxRounds) await new Promise((r) => setTimeout(r, 50));
   }
 }

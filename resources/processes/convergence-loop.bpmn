@@ -64,6 +64,10 @@
           <nano:extend name="status" type="string" />
           <nano:extend name="summary" type="string" />
           <nano:extend name="question" type="string" optional="true" />
+          <nano:extend name="scopeRulingIssue" type="integer" optional="true" />
+          <nano:extend name="scopeRulingRemainder" type="string" optional="true" />
+          <nano:extend name="scopeRulingRepo" type="string" optional="true" />
+          <nano:extend name="scopeRulingEvidence" type="string" optional="true" />
         </nano:shape>
         <nano:shape id="PrPersistRoundIn" name="Record round — input">
           <nano:extend name="prKey" type="string" />
@@ -177,6 +181,10 @@
           <nano:extend name="agentSlaJobType" type="string" optional="true" />
           <nano:extend name="agentSlaTimeout" type="string" optional="true" />
           <nano:extend name="workspaceFaultEscalate" type="boolean" optional="true" />
+          <nano:extend name="scopeRulingIssue" type="integer" optional="true" />
+          <nano:extend name="scopeRulingRemainder" type="string" optional="true" />
+          <nano:extend name="scopeRulingRepo" type="string" optional="true" />
+          <nano:extend name="scopeRulingEvidence" type="string" optional="true" />
         </nano:shape>
         <nano:shape id="WorkspaceFaultIn" name="Workspace fault — input">
           <nano:extend name="prKey" type="string" />
@@ -274,6 +282,10 @@
           <nano:extend name="scopeBlockReason" type="string" />
           <nano:extend name="scopeRewordable" type="boolean" optional="true" />
           <nano:extend name="scopeUncertain" type="boolean" optional="true" />
+          <nano:extend name="scopeRulingIssue" type="integer" optional="true" />
+          <nano:extend name="scopeRulingRemainder" type="string" optional="true" />
+          <nano:extend name="scopeRulingRepo" type="string" optional="true" />
+          <nano:extend name="scopeRulingEvidence" type="string" optional="true" />
         </nano:shape>
         <nano:shape id="PrCloserLookAssessIn" name="Closer-look assessor — input">
           <nano:extend name="prUrl" type="string" />
@@ -389,6 +401,10 @@
           <zeebe:property name="io.nanobpm.dataEnvelope.out" value="PrReviewRoundOut" />
         </zeebe:properties>
         <zeebe:ioMapping>
+          <zeebe:input source="=null" target="scopeRulingIssue" />
+          <zeebe:input source="=null" target="scopeRulingRemainder" />
+          <zeebe:input source="=null" target="scopeRulingRepo" />
+          <zeebe:input source="=null" target="scopeRulingEvidence" />
           <zeebe:input source="=null" target="friction" />
           <zeebe:input source="=null" target="agent" />
           <zeebe:input source="=(if (is defined(conflictStrategyBrief) = false or conflictStrategyBrief = null) then &#34;&#34; else conflictStrategyBrief) + (if (abandonBrief = null) then &#34;&#34; else abandonBrief) + (if (is defined(operatorFeedbackBrief) = false or operatorFeedbackBrief = null) then &#34;&#34; else operatorFeedbackBrief) + (if (is defined(customInstructions) = false or customInstructions = null) then &#34;&#34; else &#34;&#10;&#10;---&#10;&#10;## Operator custom instructions&#10;&#10;The operator supplied these instructions for this run — follow them:&#10;&#10;&#34; + customInstructions)" target="appendPrompt" />
@@ -452,6 +468,10 @@
           <zeebe:output source="=status" target="status" />
           <zeebe:output source="=summary" target="summary" />
           <zeebe:output source="=question" target="question" />
+          <zeebe:output source="=if (is defined(scopeRulingIssue)) then scopeRulingIssue else null" target="scopeRulingIssue" />
+          <zeebe:output source="=if (is defined(scopeRulingRemainder)) then scopeRulingRemainder else null" target="scopeRulingRemainder" />
+          <zeebe:output source="=if (is defined(scopeRulingRepo)) then scopeRulingRepo else null" target="scopeRulingRepo" />
+          <zeebe:output source="=if (is defined(scopeRulingEvidence)) then scopeRulingEvidence else null" target="scopeRulingEvidence" />
           <zeebe:output source="=if (is defined(friction)) then friction else null" target="friction" />
         </zeebe:ioMapping>
       </bpmn:extensionElements>
@@ -1236,8 +1256,9 @@
           <zeebe:input source="=&#34;convergence&#34;" target="answerContext" />
           <zeebe:input source="=completedUserTaskKey" target="completedUserTaskKey" />
           <zeebe:input source="=completedCompletionId" target="completedCompletionId" />
-          <zeebe:output source="=(if scopePending = true then answer else scopeAnswer)" target="scopeAnswer" />
+          <zeebe:output source="=(if scopePending = true then answer + (if is defined(question) and question != null then &#34;\n\n---\nRuling context (the scope question this answer decided; honour it only for the same affected issue and material scope):\n&#34; + question else &#34;&#34;) else scopeAnswer)" target="scopeAnswer" />
           <zeebe:output source="=(if scopePending = true then (if is defined(answeredBy) and answeredBy != null then answeredBy else &#34;unknown&#34;) else (if is defined(scopeAnsweredBy) then scopeAnsweredBy else null))" target="scopeAnsweredBy" />
+          <zeebe:output source="=(if scopePending = true and is defined(question) and question != null then answer + &#34;\n\n---\nDecided question (the canonical scope question this answer replies to — read the answer against THIS question, not your own earlier wording):\n&#34; + question else answer)" target="answer" />
           <zeebe:output source="=0" target="huskRetries" />
           <zeebe:output source="=false" target="reviewStale" />
           <zeebe:output source="=null" target="completedUserTaskKey" />
@@ -1538,6 +1559,10 @@
           <zeebe:property name="io.nanobpm.dataEnvelope.out" value="PrScopeClassifyOut" />
         </zeebe:properties>
         <zeebe:ioMapping>
+          <zeebe:input source="=null" target="scopeRulingIssue" />
+          <zeebe:input source="=null" target="scopeRulingRemainder" />
+          <zeebe:input source="=null" target="scopeRulingRepo" />
+          <zeebe:input source="=null" target="scopeRulingEvidence" />
           <zeebe:input source="=null" target="friction" />
           <zeebe:input source="=round" target="guardRound" />
           <zeebe:input source="=maxRounds" target="guardMaxRounds" />
@@ -1594,6 +1619,10 @@
           <zeebe:output source="=scopeBlockReason" target="scopeBlockReason" />
           <zeebe:output source="=if (is defined(scopeRewordable)) then scopeRewordable else null" target="scopeRewordable" />
           <zeebe:output source="=if (is defined(scopeUncertain)) then scopeUncertain else null" target="scopeUncertain" />
+          <zeebe:output source="=if (is defined(scopeRulingIssue)) then scopeRulingIssue else null" target="scopeRulingIssue" />
+          <zeebe:output source="=if (is defined(scopeRulingRemainder)) then scopeRulingRemainder else null" target="scopeRulingRemainder" />
+          <zeebe:output source="=if (is defined(scopeRulingRepo)) then scopeRulingRepo else null" target="scopeRulingRepo" />
+          <zeebe:output source="=if (is defined(scopeRulingEvidence)) then scopeRulingEvidence else null" target="scopeRulingEvidence" />
           <zeebe:output source="=if scopeBlocked = true and (is defined(scopeRewordable) and scopeRewordable = true) then (if guardScopeFixRound != null then guardScopeFixRound else 0) + 1 else guardScopeFixRound" target="scopeFixRound" />
           <zeebe:output source="=if scopeBlocked = true and (is defined(scopeRewordable) and scopeRewordable = true) then &#34;Scope-integrity gate (fix this before converging): &#34; + scopeBlockReason else null" target="adversarialFindings" />
           <zeebe:output source="=if (is defined(friction)) then friction else null" target="friction" />

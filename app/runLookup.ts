@@ -184,20 +184,21 @@ export function parseDueAt(value: unknown): string | null {
   return typeof iso === "string" && Number.isFinite(Date.parse(iso)) ? iso : null;
 }
 
-/** The time-out bound for the wait label: the longest of the UNMET probes' own stamped
- *  `poll.timeoutMs` (each preflight child's timer uses its own bound — feature.bpmn), falling back to
+/** The time-out bound for the wait label: the SHORTEST of the UNMET probes' own stamped
+ *  `poll.timeoutMs` (each preflight child's timer uses its own bound and escalates independently —
+ *  feature.bpmn — so the earliest real escalation is the shortest bound, issue #1403), falling back to
  *  the run-level aggregate when any unmet probe is unstamped or the unmet set is unknown. Keeps a
- *  finished P3D probe from labelling a remaining 60 s probe as timing out in 3 days. */
+ *  P3D probe (finished or still pending) from labelling a remaining 60 s probe as timing out in 3 days. */
 export function unmetWaitTimeout(unmet: readonly unknown[] | null, aggregate: string | null): string | null {
   if (!unmet || unmet.length === 0) return aggregate;
-  let max = 0;
+  let min = Number.POSITIVE_INFINITY;
   for (const p of unmet) {
     const poll = p && typeof p === "object" && "poll" in p ? p.poll : undefined;
     const ms = poll && typeof poll === "object" && "timeoutMs" in poll ? poll.timeoutMs : undefined;
     if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 1) return aggregate;
-    max = Math.max(max, ms);
+    min = Math.min(min, ms);
   }
-  return msToIsoDuration(Math.trunc(max));
+  return msToIsoDuration(Math.trunc(min));
 }
 
 /** The feature preflight subprocess (feature.bpmn) a gated run parks in until every readiness probe is green. */
