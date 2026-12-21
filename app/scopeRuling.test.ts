@@ -205,3 +205,11 @@ test("an appended scope-ruling marker in remainder or evidence never changes the
   assertEquals(scopeMaterialFingerprint({ ...base, remainder: `CLI flag ${m}` }), scopeMaterialFingerprint(base));
   assertEquals(scopeMaterialFingerprint({ ...base, evidence: [`docs page ${m}`] }), scopeMaterialFingerprint(base));
 });
+
+test("comparison operators and percent are material: a changed constraint never replays a ruling", () => {
+  const key = (remainder: string) => scopeMaterialFingerprint({ issue: 7, remainder, evidence: [] });
+  const variants = ["p95 latency < 100 ms", "p95 latency > 100 ms", "p95 latency <= 100 ms", "p95 latency >= 100 ms", "p95 latency = 100 ms", "p95 latency != 100 ms", "p95 latency 100 ms", "p95 latency < 100% ms"];
+  assertEquals(new Set(variants.map(key)).size, variants.length, "every operator variant is distinct");
+  assertEquals(key("p95 latency<100 ms"), key("p95 latency < 100 ms"), "operator spacing is wording-only");
+  assertEquals(key("p95 latency ≤ 100 ms"), key("p95 latency <= 100 ms"), "unicode operators canonicalise");
+});

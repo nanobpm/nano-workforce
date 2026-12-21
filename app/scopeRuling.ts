@@ -84,8 +84,15 @@ function normText(s: string): string {
  *  (short identifiers like `ui`/`db` and numbers included) kept in order. */
 function clauseKey(clause: string): string {
   const out: string[] = [];
+  // Comparison operators and `%` are MATERIAL (`latency < 100 ms` vs `> 100 ms`): canonicalise them to
+  // spaced standalone tokens so spacing is wording-only but a changed operator changes the key.
+  const spaced = clause
+    .replace(/≤/gu, "<=")
+    .replace(/≥/gu, ">=")
+    .replace(/≠/gu, "!=")
+    .replace(/(<=|>=|!=|==|<>|=>|<|>|=|%)/gu, " $1 ");
   // `+` is an identifier character (C vs C++), as are `#`, `/`, `.`, `_`, `'`, `-`.
-  for (const raw of clause.split(/[^\p{L}\p{N}/#._'+-]+/u)) {
+  for (const raw of spaced.split(/\s+|[^\p{L}\p{N}/#._'+<>=!%-]+/u)) {
     const t = raw.replace(/^[._'-]+|[._'-]+$/gu, "");
     if (t === "" || FILLER.has(t)) continue;
     out.push(NEGATION.has(t) ? "not" : t);
