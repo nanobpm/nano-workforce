@@ -1,3 +1,13 @@
+## [0.323.0](https://github.com/nanobpm/nano-workforce/compare/v0.322.0...v0.323.0) (2026-12-21)
+
+### Features
+
+* **compute:** report sampled GiB-seconds and coverage by repository, command and test suite ([#1829](https://github.com/nanobpm/nano-workforce/issues/1829)) ([d92c81f](https://github.com/nanobpm/nano-workforce/commit/d92c81fca7975ae26b02ef508264030743901d2d)), closes [#601](https://github.com/nanobpm/nano-workforce/issues/601) [#1825](https://github.com/nanobpm/nano-workforce/issues/1825)
+
+### Bug Fixes
+
+* **sla:** measure every remaining agent SLA from job activation ([#1830](https://github.com/nanobpm/nano-workforce/issues/1830)) ([e79ea6d](https://github.com/nanobpm/nano-workforce/commit/e79ea6d07f7987d8c7fb6c45730dfa9339b214b1)), closes [#1159](https://github.com/nanobpm/nano-workforce/issues/1159) [#1161](https://github.com/nanobpm/nano-workforce/issues/1161)
+
 ## [0.322.0](https://github.com/nanobpm/nano-workforce/compare/v0.321.5...v0.322.0) (2026-12-21)
 
 ### Features
