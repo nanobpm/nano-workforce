@@ -14,7 +14,8 @@ import { assertEquals } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
 import { bootPreMigrated, testTmpDir } from "#test-boot";
 import { defaultFollowUpStarter, followUpBackoffMs, resetKeyLocksForRestart } from "./autoAccept.ts";
-import { FEATURE_PROCESS_ID, resetFeatureLaunchLocksForRestart } from "./feature.ts";
+import { FEATURE_PROCESS_ID, resetFeatureLaunchLocksForRestart, startFeature } from "./feature.ts";
+import { parseIssue } from "./issueParse.ts";
 import { resetRepoLocksForRestart } from "./repoLockStore.ts";
 import type { FollowUpDispatchDeps } from "./followUpDispatch.ts";
 import {
@@ -65,6 +66,8 @@ class World {
   readonly commentBodies = new Map<number, string[]>();
   /** One-shot crash hooks: when set, the matching write lands and then the call never returns. */
   crashAfter: { createInstance?: string; closeIssue?: boolean; commentIssue?: boolean; issueState?: number } = {};
+  /** The engine's variable read model lags (eventually consistent): searches see nothing while set. */
+  varsHidden = false;
   private k = 1000;
 
   github(): FollowUpGithub {
@@ -131,7 +134,7 @@ class World {
       searchProcessInstances: async (f: { processInstanceKeys?: string[] }) =>
         (f.processInstanceKeys ?? []).filter((key) => this.instances.some((i) => i.key === key)).map((key) => ({ processInstanceKey: key, state: "ACTIVE" })),
       searchVariables: async (f: { name?: string; value?: string; processInstanceKey?: string }) =>
-        this.instances.flatMap((i) =>
+        (this.varsHidden ? [] : this.instances).flatMap((i) =>
           f.name !== undefined &&
           f.name in i.variables &&
           (f.value === undefined || JSON.stringify(i.variables[f.name]) === f.value) &&
@@ -352,6 +355,71 @@ test("#1413 a crash after the engine launches a follow-up run (response lost, ro
     }
     assertEquals([...perIssue.values()].every((n) => n === 1), true);
     assertEquals(world.launches(FEATURE_PROCESS_ID).length, 3);
+  });
+});
+
+test("#1413 a landed launch not yet searchable on restart is NOT re-launched; it is adopted once visible", async () => {
+  await withWorld(async (world, boot) => {
+    const h1 = await boot();
+    await seedMergedRun(h1.data);
+    setFollowUpPolicy(h1.data, "o/r#1", "dispatch");
+    world.crashAfter.createInstance = FEATURE_PROCESS_ID;
+    await crashDuring(h1, h1.deps(NOW));
+    assertEquals(world.launches(FEATURE_PROCESS_ID).length, 1);
+    // A fast restart: the landed instance is not indexed yet — inside the grace it must not duplicate.
+    world.varsHidden = true;
+    for (const at of [later(1_000), later(followUpBackoffMs(1) + 1)]) {
+      const h = await boot();
+      await pollFollowUps(h.data, h.deps(at));
+      await h.stop();
+    }
+    const featureKeys = () => world.instances.filter((i) => i.processDefinitionId === FEATURE_PROCESS_ID).map((i) => JSON.stringify(i.variables["featureKey"]));
+    const first = featureKeys()[0];
+    assertEquals(featureKeys().filter((k) => k === first).length, 1);
+    // A later pass sees the instance and adopts it — still exactly one launch for that issue.
+    world.varsHidden = false;
+    for (const at of [later(followUpBackoffMs(5) + 1), later(followUpBackoffMs(8) + 1)]) {
+      const h = await boot();
+      await pollFollowUps(h.data, h.deps(at));
+      await h.stop();
+    }
+    assertEquals(featureKeys().filter((k) => k === first).length, 1);
+    const h = await boot();
+    const row = await h.data.table<{ process_key: string | null }>("feature_runs", "feature_key").get(JSON.parse(first ?? "null"));
+    assertEquals(row?.process_key, world.launches(FEATURE_PROCESS_ID)[0]);
+  });
+});
+
+test("#1413 a recovered lost launch still adopts an explicit autoResolveEscalations opt-in (live-run branch)", async () => {
+  await withWorld(async (world, boot) => {
+    const h = await boot();
+    const launchedAt = new Date().toISOString();
+    await h.data.table("feature_runs", "feature_key").insert({
+      feature_key: "o/r#30",
+      repo: "o/r",
+      issue_number: 30,
+      issue_url: "https://github.com/o/r/issues/30",
+      base_branch: "main",
+      status: "running",
+      process_key: null,
+      launched_at: launchedAt,
+      auto_resolve_escalations: 0,
+      converge: 1,
+      auto_merge: 0,
+      created_at: "t",
+      updated_at: "t",
+    });
+    world.instances.push({ key: "PI-LOST", processDefinitionId: FEATURE_PROCESS_ID, variables: { featureKey: "o/r#30", launchedAt } });
+    const parsed = parseIssue("o/r#30");
+    if (!parsed) throw new Error("unparseable");
+    const res = await startFeature(h.data, world.engine() as never, parsed, "main", true, false, null, {}, false, true);
+    assertEquals(res.outcome, "already-active");
+    assertEquals(res.processKey, "PI-LOST");
+    assertEquals(res.autoResolveEscalationsAdopted, true);
+    const row = await h.data.table<{ process_key: string | null; auto_resolve_escalations: number }>("feature_runs", "feature_key").get("o/r#30");
+    assertEquals(row?.process_key, "PI-LOST");
+    assertEquals(row?.auto_resolve_escalations, 1);
+    assertEquals(world.launches(FEATURE_PROCESS_ID), ["PI-LOST"]);
   });
 });
 

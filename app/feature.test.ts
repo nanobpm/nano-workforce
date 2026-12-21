@@ -448,6 +448,8 @@ test("startFeature: a re-seed refreshes the persisted custom-instructions text (
   await startFeature(data, engine, PARSED, "main", true, true, "first steering");
   // Simulate a settled row so the re-seed (update) branch runs.
   stores.feature_runs.rows[0].process_key = null;
+  // An old launch generation: past the lost-launch reconcile grace, so the empty search is trusted.
+  stores.feature_runs.rows[0].launched_at = "2020-01-01T00:00:00.000Z";
   await startFeature(data, engine, PARSED, "main", true, true, "second steering");
   assertEquals(stores.feature_runs.rows[0].custom_instructions, "second steering", "the fresh run's steering wins on a re-seed");
 });

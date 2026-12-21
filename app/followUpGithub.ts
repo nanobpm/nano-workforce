@@ -98,7 +98,9 @@ export function defaultFollowUpGithub(token: string, isMerged: (prKey: string) =
     },
     async hasComment(repo, number, marker) {
       try {
-        for (let page = 1; page <= 10; page++) {
+        // Read to the actual end: a page cap would leave a marker-less issue with many comments
+        // undecidable forever, stranding close recovery (PR #1838 review).
+        for (let page = 1; ; page++) {
           const res = await api("GET", `repos/${repo}/issues/${number}/comments?per_page=100&page=${page}`);
           if (!Array.isArray(res)) return null;
           if (res.some((c) => isRecord(c) && s(c.body).includes(marker))) return true;
@@ -107,8 +109,6 @@ export function defaultFollowUpGithub(token: string, isMerged: (prKey: string) =
       } catch {
         return null;
       }
-      // More comments than the pages read: undecidable, never "absent" (a duplicate post is the risk).
-      return null;
     },
     isMerged,
   };
