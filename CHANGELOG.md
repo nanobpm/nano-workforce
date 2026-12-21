@@ -1,3 +1,9 @@
+## [0.326.0](https://github.com/nanobpm/nano-workforce/compare/v0.325.0...v0.326.0) (2026-12-21)
+
+### Features
+
+* **delivery-graph:** compile wait nodes as a callActivity into the wait-probe cell ([#1839](https://github.com/nanobpm/nano-workforce/issues/1839)) ([a8b5842](https://github.com/nanobpm/nano-workforce/commit/a8b584232ff60da919835bb418ac1b13f68bd797)), closes [#1812](https://github.com/nanobpm/nano-workforce/issues/1812)
+
 ## [0.325.0](https://github.com/nanobpm/nano-workforce/compare/v0.324.6...v0.325.0) (2026-12-21)
 
 ### Features
