@@ -19,6 +19,7 @@ import { type RebaseReviewDecision, rebaseReviewDecision, reviewVerdictClean } f
 import { releasePrRunLock, withRepoLocksOf } from "./repoLockStore.ts";
 import { FINALIZED_BASE_STATUSES, RETIRE_REASON_MARK, readCurrentHead, retireTerminalReviewWait } from "./reviewStage.ts";
 import { isReviewMissingOrStale } from "./reviewWait.ts";
+import { serialTx } from "./serialTx.ts";
 import { now } from "./serviceConfig.ts";
 
 
@@ -75,16 +76,7 @@ export async function retryPendingTerminalFinalization(
  * desync (the exact class `ensurePr` heals) it can observe a closed member whose `pull_requests` row
  * is missing. Healing inside the ONE canonical writer covers BOTH callers symmetrically, so the
  * FK-child insert can never hit `FOREIGN KEY constraint failed` and wedge the poller pass. */
-export async function abandonClosedPr(data: DataLayer, prKey: string, detail: string, opts: { expectedOwner?: string } = {}): Promise<void> {
-  const ts = now();
-  // OWNER-bound (PR #1791 review): a caller whose closed observation was taken for a specific run abandons
-  // only while that run still owns the row — a resubmission that replaced it is a different, live run.
-  const ownedByExpected = async () => {
-    if (opts.expectedOwner === undefined) return true;
-    const row = await prs(data).get(prKey);
-    return row?.process_key != null && String(row.process_key) === opts.expectedOwner;
-  };
-  if (!(await ownedByExpected())) return;
+export async function abandonClosedPr(data: DataLayer, prKey: string, detail: string, opts: { expectedOwner?: string } = {}): Promise<boolean> {
   const parsed = parsePr(prKey);
   // Self-heal the FK parent, but ONLY when `prKey` is well-formed. A malformed key can't be healed
   // (there's no repo/number to `ensurePr`), and silently skipping the heal would let the downstream
@@ -93,19 +85,43 @@ export async function abandonClosedPr(data: DataLayer, prKey: string, detail: st
   if (!parsed) {
     throw new Error(`abandonClosedPr: malformed prKey ${JSON.stringify(prKey)} — cannot self-heal the pull_requests FK parent`);
   }
+  // OWNER-bound (PR #1791 review): a caller whose closed observation was taken for a specific run abandons
+  // only while that run still owns the row — a resubmission that replaced it is a different, live run.
+  // The owner check and EVERY terminal write (audit, tasks, PR row) commit in ONE serialised transaction:
+  // a resubmission re-points `process_key` inside its own `serialTx`, so it lands wholly before (→ we
+  // write nothing, the tasks stay live) or wholly after this abandon — never between its writes.
+  const settled = opts.expectedOwner === undefined
+    ? await writeAbandon(data, prKey, parsed, detail, undefined)
+    : await serialTx(data.open(), () => writeAbandon(data, prKey, parsed, detail, opts.expectedOwner));
+  if (!settled) return false;
+  // An abandoned PR run never reaches its loop's lock-release: free its repo lock here (issue #1316).
+  // No engine handle on this writer — a waiter picks the grant up on its lock re-check timer.
+  // Best-effort AFTER the abandon has settled: a failed release must not un-settle it — the repo-lock
+  // reconciler releases a lock whose run has ended.
+  await releasePrRunLockBestEffort(data, null, prKey, "abandonClosedPr", { onlyIfPrSettled: true });
+  return true;
+}
+
+/** The terminal abandon writes; `false` (nothing written) when `expectedOwner` no longer owns the row. */
+async function writeAbandon(
+  data: DataLayer,
+  prKey: string,
+  parsed: NonNullable<ReturnType<typeof parsePr>>,
+  detail: string,
+  expectedOwner: string | undefined,
+): Promise<boolean> {
+  if (expectedOwner !== undefined) {
+    const row = await prs(data).get(prKey);
+    if (row?.process_key == null || String(row.process_key) !== expectedOwner) return false;
+  }
+  const ts = now();
   await ensurePr(data, { prKey, repo: parsed.repo, number: parsed.number });
   const merges = data.table("merges", "id");
   const alreadyAudited =
     (await merges.findOne({ pr_key: prKey, outcome: "abandoned", method: "pr-closed" })) !== null;
   if (!alreadyAudited) {
     try {
-      await merges.insert({
-        pr_key: prKey,
-        outcome: "abandoned",
-        method: "pr-closed",
-        detail,
-        at: ts,
-      });
+      await merges.insert({ pr_key: prKey, outcome: "abandoned", method: "pr-closed", detail, at: ts });
     } catch (err) {
       // The `find`-then-`insert` guard above is racy: the merge worker and the wave-gate self-heal
       // path can both observe "no row" and both insert. The partial UNIQUE fence
@@ -121,13 +137,8 @@ export async function abandonClosedPr(data: DataLayer, prKey: string, detail: st
   for (const t of await tasks.find({ pr_key: prKey })) {
     await tasks.update(t.id, { status: ABANDONED_STATUS, updated_at: ts });
   }
-  if (!(await ownedByExpected())) return; // replaced mid-abandon: never flip the replacement's row terminal
   await prs(data).update(prKey, { status: ABANDONED_STATUS, updated_at: ts });
-  // An abandoned PR run never reaches its loop's lock-release: free its repo lock here (issue #1316).
-  // No engine handle on this writer — a waiter picks the grant up on its lock re-check timer.
-  // Best-effort AFTER the abandon has settled: a failed release must not un-settle it — the repo-lock
-  // reconciler releases a lock whose run has ended.
-  await releasePrRunLockBestEffort(data, null, prKey, "abandonClosedPr", { onlyIfPrSettled: true });
+  return true;
 }
 
 /** The ONE out-of-band terminal lock release for a PR run (issue #1316): every terminal path that

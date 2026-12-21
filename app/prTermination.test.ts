@@ -5,6 +5,7 @@ import { abandonClosedPr } from "./prTermination.ts";
 import { assertEquals, assertRejects, assertStringIncludes } from "#test-assert";
 import { test } from "node:test";
 import { memOpen, memTable } from "../test/serviceHarness.ts";
+import { serialTx } from "./serialTx.ts";
 
 
 // #352 review: `abandonClosedPr` must be genuinely idempotent. It is reached from BOTH observers of a
@@ -119,26 +120,47 @@ test("abandonClosedPr rejects a malformed prKey with a clear error before any FK
   assertEquals(stores.pull_requests.rows.length, 0, "no parent row written on a malformed prKey");
 });
 
-// PR #1791 review: a closed observation taken for one run must never abandon a replacement owner.
-for (const [label, mid] of [["before the abandon", false], ["mid-abandon", true]] as const) {
-  test(`abandonClosedPr leaves a replacement owner untouched when resubmission lands ${label}`, async () => {
-    const pr = { pr_key: "owner/repo#70", status: "converging", process_key: mid ? "p1" : "p2" };
-    const task = { id: "owner/repo#67:b", plan_key: "owner/repo#67", wave: 2, status: "opened", pr_key: "owner/repo#70" };
-    const stores: Record<string, { rows: any[]; key: string }> = {
-      pull_requests: { rows: [pr], key: "pr_key" },
-      plan_tasks: { rows: [task], key: "id" },
-      merges: { rows: [], key: "id" },
-    };
-    const table = withTrackingViews((name: string, key: string) => {
-      const t = memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key);
-      if (name !== "plan_tasks" || !mid) return t;
-      return { ...t, update: async (id: any, patch: any) => { await t.update(id, patch); pr.process_key = "p2"; } };
-    });
-    const data = { table, open: () => memOpen(stores) } as any;
-    await abandonClosedPr(data, "owner/repo#70", "closed", { expectedOwner: "p1" });
-    assertEquals(pr.status, "converging", "the replacement's row never flips terminal");
+// PR #1791 review: a closed observation taken for one run must never abandon a replacement owner, and the
+// ownership check is atomic with ALL terminal bookkeeping (audit, tasks, PR row).
+test("abandonClosedPr leaves a replacement owner's row, tasks and audit untouched", async () => {
+  const pr = { pr_key: "owner/repo#70", status: "converging", process_key: "p2" };
+  const task = { id: "owner/repo#67:b", plan_key: "owner/repo#67", wave: 2, status: "opened", pr_key: "owner/repo#70" };
+  const stores: Record<string, { rows: any[]; key: string }> = {
+    pull_requests: { rows: [pr], key: "pr_key" },
+    plan_tasks: { rows: [task], key: "id" },
+    merges: { rows: [], key: "id" },
+  };
+  const data = { table: withTrackingViews((n: string, k: string) => memTable(stores[n]?.rows ?? [], stores[n]?.key ?? k)), open: () => memOpen(stores) } as any;
+  assertEquals(await abandonClosedPr(data, "owner/repo#70", "closed", { expectedOwner: "p1" }), false);
+  assertEquals(pr.status, "converging", "the replacement's row never flips terminal");
+  assertEquals(task.status, "opened", "the live member's task stays a wave target");
+  assertEquals(stores.merges.rows.length, 0, "no terminal audit for a live run");
+});
+
+test("abandonClosedPr serialises against a concurrent resubmission — it never lands between the abandon's writes", async () => {
+  const pr = { pr_key: "owner/repo#70", status: "converging", process_key: "p1" };
+  const task = { id: "owner/repo#67:b", plan_key: "owner/repo#67", wave: 2, status: "opened", pr_key: "owner/repo#70" };
+  const stores: Record<string, { rows: any[]; key: string }> = {
+    pull_requests: { rows: [pr], key: "pr_key" },
+    plan_tasks: { rows: [task], key: "id" },
+    merges: { rows: [], key: "id" },
+  };
+  const seenAtResubmit: string[] = [];
+  let resubmit: Promise<unknown> = Promise.resolve();
+  const table = withTrackingViews((name: string, key: string) => {
+    const t = memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key);
+    if (name !== "merges") return t;
+    // A resubmission races in as the abandon writes its audit row: it re-points the owner in its own tx.
+    return { ...t, insert: async (row: any) => {
+      resubmit = serialTx(data.open(), async () => { seenAtResubmit.push(task.status, pr.status); pr.process_key = "p2"; pr.status = "converging"; });
+      return t.insert(row);
+    } };
   });
-}
+  const data: any = { table, open: () => memOpen(stores) };
+  assertEquals(await abandonClosedPr(data, "owner/repo#70", "closed", { expectedOwner: "p1" }), true);
+  await resubmit;
+  assertEquals(seenAtResubmit, ["abandoned", "abandoned"], "the resubmission only runs after every abandon write committed");
+});
 
 test("abandonClosedPr abandons when the expected owner still owns the row", async () => {
   const pr = { pr_key: "owner/repo#70", status: "converging", process_key: "p1" };
@@ -148,6 +170,6 @@ test("abandonClosedPr abandons when the expected owner still owns the row", asyn
     merges: { rows: [], key: "id" },
   };
   const data = { table: withTrackingViews((n: string, k: string) => memTable(stores[n]?.rows ?? [], stores[n]?.key ?? k)), open: () => memOpen(stores) } as any;
-  await abandonClosedPr(data, "owner/repo#70", "closed", { expectedOwner: "p1" });
+  assertEquals(await abandonClosedPr(data, "owner/repo#70", "closed", { expectedOwner: "p1" }), true);
   assertEquals(pr.status, "abandoned");
 });

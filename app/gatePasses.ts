@@ -120,12 +120,17 @@ export async function pollWaveGatesImpl(
           // `plan_tasks` row terminal so it drops out of `waveMergeTargets` and the epic read model —
           // and treat it as non-blocking: the wave completes on its surviving merged members. This is
           // the wave-gate reach of the SAME abandon path the merge stage uses for a closed member.
-          await abandonClosedPr(
+          const abandoned = await abandonClosedPr(
             data,
             prKey,
             "wave-target PR was closed on GitHub without merging — reconciling terminal so the wave gate can advance",
             { expectedOwner: sample.owner },
           );
+          if (!abandoned) {
+            // PR #1791 review: a resubmission replaced the observed run — the member is live again.
+            allMerged = false;
+            break;
+          }
           console.log(`[poller] wave-target closed without merging -> ${prKey}`);
           continue;
         }
