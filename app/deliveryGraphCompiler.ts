@@ -2899,25 +2899,35 @@ export const WAIT_PROBE_PROCESS_ID = "wait-probe";
  * activation-anchored SLA check loop (issue #1814). */
 export const AGENT_WORK_SLA_PROCESS_ID = "agent-work-sla";
 
-/** FEEL: whether agent step `el` claims an issue — its runner-seeded `nodeInputs.<el>.claim.issueNumber`
- * is set (the step's instruction closes an issue). Root-read like {@link agentLockNeededFeel}. */
+/** FEEL: whether agent step `el` claims an issue — its runner-seeded `nodeInputs.<el>.claim.targets` is a
+ * non-empty list (the step's instruction closes at least one issue). Root-read like
+ * {@link agentLockNeededFeel}. */
 export function agentClaimNeededFeel(el: string): string {
   const claim = `nodeInputs.${el}.claim`;
-  return `=if (is defined(${claim}) and ${claim} != null and is defined(${claim}.issueNumber) and ${claim}.issueNumber != null) then true else false`;
+  return `=if (is defined(${claim}) and ${claim} != null and is defined(${claim}.targets) and ${claim}.targets != null and count(${claim}.targets) > 0) then true else false`;
 }
 
-/** Issue #1668: the issue-assignment claim at an agent step's entry, BEFORE its repo lock and first job.
- * A step whose instruction closes an issue calls {@link ISSUE_CLAIM_GATE_PROCESS_ID}: an unassigned issue
- * is assigned to us; one held only by other logins parks on the lock-warning escalation. A `cancel`
- * answer marks the step `skipped` (no lock, no agent job) and routes it through the SAME producer-contract
- * gate a skipped agent result takes (PR #1792 review): `skippedContract` is that gate's condition
- * evaluated under the skip, so a skip that would strand a routing split or null a fact a consumer cannot
- * skip parks on the contract escalation instead of ending the node. Every other outcome continues to the
- * lock. The claim is released by the poller's run-ended reconcile (its run key is the step's lock key). */
+/** Issues #1668, #1795: the issue-assignment claims at an agent step's entry, BEFORE its repo lock and first
+ * job. A step whose instruction closes issues calls {@link ISSUE_CLAIM_GATE_PROCESS_ID} ONCE PER CLOSING
+ * TARGET (a parallel multi-instance call over `nodeInputs.<el>.claim.targets`): an unassigned issue is
+ * assigned to us; one held only by other logins parks on its own lock-warning escalation. A `cancel`
+ * answer on ANY target marks the step `skipped` (no lock, no agent job) and routes it through the SAME
+ * producer-contract gate a skipped agent result takes (PR #1792 review): `skippedContract` is that gate's
+ * condition evaluated under the skip, so a skip that would strand a routing split or null a fact a
+ * consumer cannot skip parks on the contract escalation instead of ending the node. Every other outcome
+ * continues to the lock. Every claim is released by the poller's run-ended reconcile (its run key is the
+ * step's lock key). */
 function agentClaimLines(el: string, reservedTargets: readonly string[], contractMetVar: string, skippedContract: string): string[] {
   const cancelled = nodeControlVar(el, "claimCancelled", reservedTargets);
-  const claim = `nodeInputs.${el}.claim`;
-  const pick = (f: string): string => `=if (is defined(${claim}.${f})) then ${claim}.${f} else null`;
+  const cancels = nodeControlVar(el, "claimCancels", reservedTargets);
+  const item = nodeControlVar(el, "claimItem", reservedTargets);
+  // PR #1844 review: the per-target outcome lands in a collision-free node control var, NEVER the gate's
+  // bare `claimCancelled` — an agent may emit `claimCancelled`, and multi-instance outputs propagate to
+  // the enclosing scope, so a bare name could be overwritten and select a branch without running the agent.
+  const outcome = nodeControlVar(el, "claimOutcome", reservedTargets);
+  const outcomeFeel = `=if (is defined(${outcome})) then ${outcome} = true else false`;
+  const pick = (f: string): string => `=if (is defined(${item}.${f})) then ${item}.${f} else null`;
+  const anyCancelled = `if (is defined(${cancels}) and ${cancels} != null) then list contains(${cancels}, true) else false`;
   return [
     `      <bpmn:exclusiveGateway id="${el}_clNeed" name="issue to claim?" default="${el}_clSkip">`,
     `        <bpmn:incoming>${el}_i0</bpmn:incoming>`,
@@ -2925,22 +2935,49 @@ function agentClaimLines(el: string, reservedTargets: readonly string[], contrac
     `        <bpmn:outgoing>${el}_clGo</bpmn:outgoing>`,
     `        <bpmn:outgoing>${el}_clSkip</bpmn:outgoing>`,
     "      </bpmn:exclusiveGateway>",
-    `      <bpmn:callActivity id="${el}_claim" name="Claim the issue (assign us)">`,
+    `      <bpmn:callActivity id="${el}_claim" name="Claim each closing issue (assign us)">`,
     "        <bpmn:extensionElements>",
-    `          <zeebe:calledElement processId="${ISSUE_CLAIM_GATE_PROCESS_ID}" />`,
+    `          <zeebe:calledElement processId="${ISSUE_CLAIM_GATE_PROCESS_ID}" propagateAllChildVariables="false" />`,
     "          <zeebe:ioMapping>",
     `            <zeebe:input ${attr("source", pick("repo"))} target="repo" />`,
     `            <zeebe:input ${attr("source", pick("issueNumber"))} target="issueNumber" />`,
     `            <zeebe:input ${attr("source", pick("issue"))} target="issue" />`,
-    `            <zeebe:input ${attr("source", pick("runKey"))} target="featureKey" />`,
+    `            <zeebe:input ${attr("source", `=if (is defined(nodeInputs.${el}.claim.runKey)) then nodeInputs.${el}.claim.runKey else null`)} target="featureKey" />`,
     `            <zeebe:input ${attr("source", "=if (is defined(escalationAssignee)) then escalationAssignee else null")} target="escalationAssignee" />`,
-    `            <zeebe:output ${attr("source", "=if (is defined(claimCancelled)) then claimCancelled = true else false")} target="${cancelled}" />`,
-    `            <zeebe:output ${attr("source", `=if (is defined(claimCancelled) and claimCancelled = true) then "${AGENT_SKIPPED_STATUS}" else null`)} target="status" />`,
+    // PR #1844 review: each target starts un-owned — a caller-scope `issueClaimedByUs`/`claimTakeover`
+    // (e.g. an epic's own claim) must not make a pre-existing assignment look acquired by this run, or
+    // run-ended reconcile would remove it. Genuine retry ownership is recovered from the per-issue ledger.
+    '            <zeebe:input source="=false" target="issueClaimedByUs" />',
+    '            <zeebe:input source="=false" target="claimTakeover" />',
+    // An explicit output keeps the called gate's own variables (`answer`, `resolution`, `claimTakeover`, …)
+    // from propagating into the node scope; the per-target outcome is folded by the output collection.
+    `            <zeebe:output ${attr("source", "=if (is defined(claimCancelled)) then claimCancelled = true else false")} target="${outcome}" />`,
     "          </zeebe:ioMapping>",
     "        </bpmn:extensionElements>",
     `        <bpmn:incoming>${el}_clGo</bpmn:incoming>`,
-    `        <bpmn:outgoing>${el}_clDone</bpmn:outgoing>`,
+    `        <bpmn:outgoing>${el}_clAggIn</bpmn:outgoing>`,
+    "        <bpmn:multiInstanceLoopCharacteristics>",
+    "          <bpmn:extensionElements>",
+    `            <zeebe:loopCharacteristics ${attr("inputCollection", `=nodeInputs.${el}.claim.targets`)} inputElement="${item}" outputCollection="${cancels}" ${attr("outputElement", outcomeFeel)} />`,
+    "          </bpmn:extensionElements>",
+    // PR #1844 review: the FIRST cancelled target completes the multi-instance (Zeebe completionCondition,
+    // evaluated per finished child), terminating the sibling gates and their open lock warnings, so a
+    // cancel on one held target is never stalled behind another target's unanswered warning.
+    `          <bpmn:completionCondition xsi:type="bpmn:tFormalExpression">${escapeXmlText(outcomeFeel)}</bpmn:completionCondition>`,
+    "        </bpmn:multiInstanceLoopCharacteristics>",
     "      </bpmn:callActivity>",
+    // Fold the per-target outcomes in the caller scope: ANY cancelled target cancels the step.
+    `      <bpmn:intermediateThrowEvent id="${el}_clAgg" name="Any claim cancelled?">`,
+    "        <bpmn:extensionElements>",
+    "          <zeebe:ioMapping>",
+    `            <zeebe:output ${attr("source", `=${anyCancelled}`)} target="${cancelled}" />`,
+    `            <zeebe:output ${attr("source", `=if (${anyCancelled}) then "${AGENT_SKIPPED_STATUS}" else null`)} target="status" />`,
+    "          </zeebe:ioMapping>",
+    "        </bpmn:extensionElements>",
+    `        <bpmn:incoming>${el}_clAggIn</bpmn:incoming>`,
+    `        <bpmn:outgoing>${el}_clDone</bpmn:outgoing>`,
+    "      </bpmn:intermediateThrowEvent>",
+    flow(`${el}_clAggIn`, `${el}_claim`, `${el}_clAgg`),
     `      <bpmn:exclusiveGateway id="${el}_clGw" name="claim cancelled?" default="${el}_clOk">`,
     `        <bpmn:incoming>${el}_clDone</bpmn:incoming>`,
     `        <bpmn:outgoing>${el}_clOk</bpmn:outgoing>`,
@@ -2948,7 +2985,7 @@ function agentClaimLines(el: string, reservedTargets: readonly string[], contrac
     "      </bpmn:exclusiveGateway>",
     `      <bpmn:sequenceFlow id="${el}_clGo" name="claim" sourceRef="${el}_clNeed" targetRef="${el}_claim"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${escapeXmlText(agentClaimNeededFeel(el))}</bpmn:conditionExpression></bpmn:sequenceFlow>`,
     flow(`${el}_clSkip`, `${el}_clNeed`, `${el}_lock`),
-    flow(`${el}_clDone`, `${el}_claim`, `${el}_clGw`),
+    flow(`${el}_clDone`, `${el}_clAgg`, `${el}_clGw`),
     flow(`${el}_clOk`, `${el}_clGw`, `${el}_lock`),
     // The skip contract is evaluated HERE, in the caller node's scope after the call returns (PR #1792
     // review): an output mapping on the call activity would see the called gate's own variables (e.g. its

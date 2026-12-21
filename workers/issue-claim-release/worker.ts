@@ -9,6 +9,7 @@ import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { type ClaimIo, type ClaimLedger, githubClaimIo, releaseIssueClaim } from "../../app/issueClaim.ts";
 import { dbClaimLedger } from "../../app/issueClaimStore.ts";
 import { lockRunKeyOf } from "../../app/repoLockStore.ts";
+import { ancestorInstanceOf, callerDepthOf, engineParentOf } from "../issue-claim/worker.ts";
 
 interface In {
   repo?: unknown;
@@ -19,6 +20,9 @@ interface In {
    *  seeded `planKey` via the ONE canonical `lockRunKeyOf` (PR #1792 review) — a task-local ioMapping
    *  synthesising `featureKey` arrives blank, so the ledger would never settle. */
   planKey?: unknown;
+  /** Release on behalf of the run `claimCallerDepth` instances above this job's own (issue #1795): an
+   *  implement-cell slice releases its adopted sub-issue claim, which is bound to the PLAN instance. */
+  claimCallerDepth?: unknown;
 }
 
 export async function runRelease(io: ClaimIo, vars: In, ledger?: ClaimLedger, instance?: string): Promise<{ issueClaimedByUs: boolean }> {
@@ -38,7 +42,9 @@ export async function runRelease(io: ClaimIo, vars: In, ledger?: ClaimLedger, in
 
 export function makeHandler(io: () => ClaimIo): AppJobHandler<In, { issueClaimedByUs: boolean }> {
   return async (job, app) => {
-    const out = await runRelease(io(), job.variables, app?.data ? dbClaimLedger(app.data) : undefined, String(job.processInstanceKey));
+    const depth = callerDepthOf(job.variables.claimCallerDepth, 0);
+    const instance = await ancestorInstanceOf(String(job.processInstanceKey), depth, engineParentOf(app?.engine), "pr.issue-claim-release");
+    const out = await runRelease(io(), job.variables, app?.data ? dbClaimLedger(app.data) : undefined, instance);
     app?.log?.info("issue-claim-release", { repo: job.variables.repo, issueNumber: job.variables.issueNumber, stillClaimed: out.issueClaimedByUs });
     return out;
   };

@@ -22,7 +22,7 @@ import { AGENT_SLA_TIMEOUT } from "./agentSla.ts";
 import { isPlausibleBranchName } from "./baseBranch.ts";
 import { isConvergeTarget } from "./convergeTargets.ts";
 import { type BoundFact, resolveConvergePr } from "./deliveryConnector.ts";
-import { analyzeExclusiveTopology, closingIssueOf, deliveryNodeFacts, exclusiveSplitNodes, redactConnectorValue, resolveDeliveryFrom } from "./deliveryGraph.ts";
+import { analyzeExclusiveTopology, closingIssuesOf, deliveryNodeFacts, exclusiveSplitNodes, redactConnectorValue, resolveDeliveryFrom } from "./deliveryGraph.ts";
 import { AGENT_QUEUE_WAIT_DEFAULT, AGENT_REPO_SPEC_HEADER, AGENT_SLA_CHECK_MAX_INTERVAL, AGENT_TERMINAL_SUCCESS_STATUSES, agentEnrollmentTarget, assertNever, compileDeliveryGraph, DELIVERY_GRAPH_PROCESS_ID, DELIVERY_NODE_DEFAULT_TIMEOUT, PR_RECONCILE_FIELDS, PR_RECONCILE_PLACEHOLDER, producerGuardFacts, redactFreeText, redactProbeTargetForDisplay, requiredEmitsByNodeId, skipNullableEmits } from "./deliveryGraphCompiler.ts";
 import { GENERIC_HUMAN_FORM, resolveHumanForm } from "./deliveryHuman.ts";
 import type { DeliveryLayoutInfo, LayoutWithFallbackOptions } from "./deliveryLayout.ts";
@@ -165,24 +165,33 @@ export interface AgentStepLock {
   holdToEnd: boolean;
 }
 
-/** The issue-assignment claim an `agent` step takes before its first job (issue #1668): the issue its
- * instruction CLOSES (via the ONE closing grammar, {@link closingIssueOf}) — absent when it closes none,
- * so the compiled `<el>_claim` gate skips. `runKey` is the claim ledger's run key,
- * the step's node-qualified lock key, so the poller's run-ended release resolves it through its graph run.
- * The compiled claim scaffold reads it from `nodeInputs.<el>.claim`. */
-export interface AgentStepClaim {
+/** One issue an `agent` step claims (issue #1668): the repository, the number, and `owner/repo#N`. */
+export interface AgentStepClaimTarget {
   repo: string;
   issueNumber: number;
   issue: string;
+}
+
+/** The issue-assignment claims an `agent` step takes before its first job (issues #1668, #1795): EVERY
+ * distinct issue its instruction CLOSES (via the ONE closing grammar, {@link closingIssuesOf}) — absent
+ * when it closes none, so the compiled `<el>_claim` gate skips. The compiled scaffold runs one
+ * `issue-claim-gate` call per entry of `targets` (a multi-instance call activity), so each held target
+ * raises its own lock-warning escalation. `repo`/`issueNumber`/`issue` mirror the FIRST target.
+ * `runKey` is the claim ledger's run key, the step's node-qualified lock key, so the poller's run-ended
+ * release resolves every target through its graph run. The compiled claim scaffold reads it from
+ * `nodeInputs.<el>.claim`. */
+export interface AgentStepClaim extends AgentStepClaimTarget {
+  targets: AgentStepClaimTarget[];
   runKey: string;
 }
 
-/** The claim seed for an agent step whose instruction is `prompt` (issue #1668). A bare `#N` resolves
- * against the step's repository. */
+/** The claim seed for an agent step whose instruction is `prompt` (issues #1668, #1795). A bare `#N`
+ * resolves against the step's repository. */
 export function agentStepClaim(prompt: string, repo: string | null | undefined, runKey: string, element: string): { claim?: AgentStepClaim } {
-  const target = closingIssueOf(prompt, repo);
-  if (!target) return {};
-  return { claim: { repo: target.repo, issueNumber: target.number, issue: `${target.repo}#${target.number}`, runKey: agentStepLockRunKey(runKey, element) } };
+  const targets = closingIssuesOf(prompt, repo).map((t) => ({ repo: t.repo, issueNumber: t.number, issue: `${t.repo}#${t.number}` }));
+  const first = targets[0];
+  if (!first) return {};
+  return { claim: { ...first, targets, runKey: agentStepLockRunKey(runKey, element) } };
 }
 
 /** Agent node ids that hand their output to a downstream converge connector (PR #1363 review) — the

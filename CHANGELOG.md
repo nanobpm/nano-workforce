@@ -1,3 +1,21 @@
+## [0.328.0](https://github.com/nanobpm/nano-workforce/compare/v0.327.0...v0.328.0) (2026-12-21)
+
+### Features
+
+* **claim:** claim every closing target of a delivery step and adopted plan sub-issues ([#1844](https://github.com/nanobpm/nano-workforce/issues/1844)) ([6390f78](https://github.com/nanobpm/nano-workforce/commit/6390f784ea8b52a3632870973344eb36ff91c700)), closes [#1795](https://github.com/nanobpm/nano-workforce/issues/1795)
+
+## [0.327.0](https://github.com/nanobpm/nano-workforce/compare/v0.326.0...v0.327.0) (2026-12-21)
+
+### Features
+
+* **agentic:** declare SECURE agentic mode and e2e remote /agentic through a released gateway ([#1848](https://github.com/nanobpm/nano-workforce/issues/1848)) ([ddff1d9](https://github.com/nanobpm/nano-workforce/commit/ddff1d9dbec9258048685805783702a392bf1ad4)), closes [#1726](https://github.com/nanobpm/nano-workforce/issues/1726)
+
+## [0.326.0](https://github.com/nanobpm/nano-workforce/compare/v0.325.0...v0.326.0) (2026-12-21)
+
+### Features
+
+* **delivery-graph:** compile wait nodes as a callActivity into the wait-probe cell ([#1839](https://github.com/nanobpm/nano-workforce/issues/1839)) ([a8b5842](https://github.com/nanobpm/nano-workforce/commit/a8b584232ff60da919835bb418ac1b13f68bd797)), closes [#1812](https://github.com/nanobpm/nano-workforce/issues/1812)
+
 ## [0.325.0](https://github.com/nanobpm/nano-workforce/compare/v0.324.6...v0.325.0) (2026-12-21)
 
 ### Features

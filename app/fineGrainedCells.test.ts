@@ -297,6 +297,15 @@ test("implement-cell sends a keyless 'opened' to reconcile rather than straight 
   assert(/status = "opened" and is defined\(pr\) and pr != null/.test(done), "ic_done requires a PR key for an opened slice");
 });
 
+// PR #1844 review: an epic's own claim (`issueClaimedByUs=true`) must not leak into a slice's per-target
+// gate, or a sub-issue already assigned to us reads as acquired by this run and reconcile removes it.
+test("implement-cell seeds each slice claim gate un-owned (PR #1844 review)", () => {
+  const xml = flat("implement-cell");
+  const claim = xml.match(/<bpmn:callActivity\b[^>]*\bid="slice-claim"[\s\S]*?<\/bpmn:callActivity>/)?.[0] ?? "";
+  assert(/<zeebe:input source="=false" target="issueClaimedByUs" \/>/.test(claim), "issueClaimedByUs starts false per target");
+  assert(/<zeebe:input source="=false" target="claimTakeover" \/>/.test(claim), "claimTakeover starts false per target");
+});
+
 // Issue #1067: the downstream keyless-`opened` guards (wave-gate hold, record-wave marker, finalizer
 // listing) were removed because implement-cell itself never completes `opened` without a `pr`. Pin
 // that invariant at the source: every arc into `ic_end` must either require a PR key for `opened`,
@@ -304,9 +313,17 @@ test("implement-cell sends a keyless 'opened' to reconcile rather than straight 
 // already rewritten an unreconciled keyless `opened` to `blocked`).
 test("implement-cell never completes `opened` without `pr` (issue #1067)", () => {
   const xml = flat("implement-cell");
-  const into = [...xml.matchAll(/<bpmn:sequenceFlow\b[^>]*\btargetRef="ic_end"[^>]*?(?:\/>|>[\s\S]*?<\/bpmn:sequenceFlow>)/g)].map((m) => m[0]);
-  const ids = into.map((f) => f.match(/\bid="([^"]+)"/)?.[1]).sort();
-  assertEquals(ids, ["ic_abandon", "ic_done", "ic_reconciled", "ic_replan"], "only the four audited arcs reach ic_end");
+  const arcsInto = (target: string) =>
+    [...xml.matchAll(new RegExp(`<bpmn:sequenceFlow\\b[^>]*\\btargetRef="${target}"[^>]*?(?:\\/>|>[\\s\\S]*?<\\/bpmn:sequenceFlow>)`, "g"))].map((m) => m[0]);
+  const idsOf = (arcs: string[]) => arcs.map((f) => f.match(/\bid="([^"]+)"/)?.[1]).sort();
+  // PR #1844 review: no per-slice claim release (siblings share the plan's claim) — the plan's run-ended
+  // reconcile releases slice claims, so the audited arcs reach ic_end directly.
+  assert(!xml.includes("slice-claim-release"), "no per-slice claim release");
+  const into = arcsInto("ic_end");
+  // ic_claimSkipped (issue #1795) comes from slice-claim-skip, which sets status "skipped" and pr null.
+  assertEquals(idsOf(into), ["ic_abandon", "ic_claimSkipped", "ic_done", "ic_reconciled", "ic_replan"], "only the audited arcs reach the cell's end");
+  const skip = xml.match(/<bpmn:intermediateThrowEvent\b[^>]*\bid="slice-claim-skip"[\s\S]*?<\/bpmn:intermediateThrowEvent>/)?.[0] ?? "";
+  assert(/source="=&#34;skipped&#34;" target="status"/.test(skip) && /source="=null" target="pr"/.test(skip), "a cancelled sub-issue claim skips the slice");
   // Issue #1419: the same-wave-sibling replan arc ends the cell only with a named sibling (status "replan").
   assert(/replanAfterTask != null/.test(into.find((f) => f.includes('id="ic_replan"')) ?? ""), "ic_replan requires a sibling");
   const done = into.find((f) => f.includes('id="ic_done"')) ?? "";
