@@ -308,6 +308,36 @@ export function escalatedHoldForJob(
   return j.oldBase;
 }
 
+/** A legacy resolution that closed an UNBOUND intent without escalating (written by code that predates
+ * landing-evidence binding, issue #1777): the older code may have skipped a needed replay, so the
+ * closure cannot be trusted. Returns the old base of that intent when the LAST resolution is such a
+ * legacy closure, or `null`. An `escalated` resolution (an operator was asked) is never legacy, so once
+ * the caller escalates — recording an `escalated` resolution — a later job proceeds after the reply. */
+export function legacyResolvedUnbound(
+  rows: readonly { id?: unknown; method?: unknown; outcome?: unknown; detail?: unknown }[],
+): string | null {
+  const own = rows
+    .map((r, idx) => ({ r, ord: typeof r.id === "number" ? r.id : idx }))
+    .filter(({ r }) => r.method === "base-guard")
+    .sort((a, b) => a.ord - b.ord);
+  let intent: { oldBase: string; bound: boolean } | null = null;
+  let legacy: string | null = null;
+  for (const { r } of own) {
+    if (r.outcome === DEAD_END_INTENT && typeof r.detail === "string" && r.detail) {
+      const j = parseDetail(r.detail);
+      const oldBase = j ? (typeof j.oldBase === "string" ? j.oldBase : "") : r.detail;
+      if (!oldBase) continue;
+      const cutoff = j && typeof j.cutoff === "string" && SHA_RE.test(j.cutoff) ? j.cutoff : null;
+      intent = { oldBase, bound: cutoff !== null && j?.bound === true };
+      legacy = null;
+    } else if (r.outcome === DEAD_END_RESOLVED) {
+      const escalated = parseDetail(r.detail)?.escalated === true;
+      legacy = intent && !intent.bound && !escalated ? intent.oldBase : null;
+    }
+  }
+  return legacy;
+}
+
 /** Did the old base land as real ancestry of the default branch (a merge commit / fast-forward)?
  * `compare/<default>...<old-base>` reads `behind`/`identical` exactly when every old-base commit is
  * already in the default branch. Anything else (`ahead`/`diverged` — the squash/rebase case — or an

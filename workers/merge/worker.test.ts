@@ -3083,3 +3083,23 @@ test("pr.merge #1777: a redelivery of the job that escalated a legacy intent (co
     assertEquals(String(reply.question ?? "").includes("older merge loop"), false);
   });
 });
+
+test("pr.merge #1777: a legacy intent already resolved by older code (same head) escalates once on a new job, then an operator reply proceeds", async () => {
+  await withGithub(mergifyRoutes, async () => {
+    const { app, stores } = fakeApp();
+    stores.merges.push({ id: 1, pr_key: "acme/widgets#7", method: "base-guard", outcome: "dead-end-intent", detail: LEGACY_INTENT });
+    // Older code closed the intent without escalating (no `escalated` marker).
+    stores.merges.push({ id: 2, pr_key: "acme/widgets#7", method: "base-guard", outcome: "dead-end-resolved", detail: JSON.stringify({ oldBase: "feat/x", defaultBranch: "main" }) });
+    const retargets: string[] = [];
+    const handler = deadEndHandler({ landed: "unknown", compare: "diverged", base: "main" }, retargets);
+    const first = (await handler({ ...DEAD_END_JOB, jobKey: "50" }, app)) as Record<string, unknown>;
+    assertEquals(first.mergeStatus, "blocked");
+    assertEquals(first.mergeBlockMethod, "base-guard");
+    assertEquals(String(first.question).includes("older merge loop"), true);
+    assertEquals(retargets, []);
+    const again = (await handler({ ...DEAD_END_JOB, jobKey: "50" }, app)) as Record<string, unknown>;
+    assertEquals(again.mergeStatus, "blocked");
+    const reply = (await handler({ ...DEAD_END_JOB, jobKey: "51" }, app)) as Record<string, unknown>;
+    assertEquals(String(reply.question ?? "").includes("older merge loop"), false);
+  });
+});

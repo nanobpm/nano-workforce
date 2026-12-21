@@ -43,6 +43,7 @@ import {
   encodeDeadEndResolved,
   escalatedHoldForJob,
   landedElsewhereQuestion,
+  legacyResolvedUnbound,
   pendingDeadEnd,
   resolvedRearmForJob,
   unprovenLandingQuestion,
@@ -875,6 +876,10 @@ export function makeHandler(deps: {
     return { mergeStatus: "dead-end-base", deadEndRebase: false, deadEndBase: replayedRearm, deadEndRebaseBrief: null };
   }
   const unboundHold = pending ? null : escalatedHoldForJob(auditRows, jobKey, verifiedHead ?? null);
+  // A legacy resolution of an unbound intent (older code closed it, possibly skipping a needed replay)
+  // is held like an open unbound intent: escalate once, recording an `escalated` resolution.
+  const legacyResolved = pending || unboundHold !== null ? null : legacyResolvedUnbound(auditRows);
+  if (legacyResolved !== null) pending = { oldBase: legacyResolved, cutoff: null, dispatches: 0, dispatchedByCurrentJob: false, bound: false };
   if (pending && !pending.bound) {
     // Issue #1777: an intent recorded before landing evidence was bound to the revision (e.g. the PR
     // was already retargeted by older code) cannot be revalidated: never resume it, escalate. The

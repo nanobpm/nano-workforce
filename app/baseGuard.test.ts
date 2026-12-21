@@ -8,6 +8,7 @@ import {
   type BaseTarget,
   classifyBaseGuard,
   DEAD_END_INTENT,
+  legacyResolvedUnbound,
   DEAD_END_REPLAY,
   DEAD_END_REPLAY_MAX,
   DEAD_END_RESOLVED,
@@ -293,4 +294,15 @@ test("#1777: an intent recorded without the bound marker (legacy code) is report
   assertEquals(pendingDeadEnd([row(JSON.stringify({ oldBase: "feat/x", cutoff: CUT }))])?.bound, false);
   assertEquals(pendingDeadEnd([row(encodeDeadEndIntent("feat/x", CUT))])?.bound, true);
   assertEquals(pendingDeadEnd([row(JSON.stringify({ oldBase: "feat/x", cutoff: "bad", bound: true }))])?.bound, false);
+});
+
+test("#1777: legacyResolvedUnbound flags only a non-escalated closure of an unbound intent", () => {
+  const legacyIntent = { id: 1, method: "base-guard", outcome: DEAD_END_INTENT, detail: JSON.stringify({ oldBase: "feat/x", cutoff: "c".repeat(40) }) };
+  const boundIntent = { id: 1, method: "base-guard", outcome: DEAD_END_INTENT, detail: encodeDeadEndIntent("feat/x", "c".repeat(40)) };
+  const plain = { id: 2, method: "base-guard", outcome: DEAD_END_RESOLVED, detail: JSON.stringify({ oldBase: "feat/x" }) };
+  const escalated = { id: 3, method: "base-guard", outcome: DEAD_END_RESOLVED, detail: JSON.stringify({ oldBase: "feat/x", escalated: true, jobKey: "9" }) };
+  assertEquals(legacyResolvedUnbound([legacyIntent, plain]), "feat/x");
+  assertEquals(legacyResolvedUnbound([legacyIntent, plain, escalated]), null);
+  assertEquals(legacyResolvedUnbound([boundIntent, plain]), null);
+  assertEquals(legacyResolvedUnbound([legacyIntent]), null);
 });
