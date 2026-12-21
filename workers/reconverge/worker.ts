@@ -14,6 +14,7 @@
 // loop cleanly instead of restarting convergence against a deleted head branch.
 
 import type { AppJobHandler } from "@nanobpm/urban";
+import { closedPrIsGone } from "../../app/closeIntent.ts";
 import { classifyPrLiveness, fetchPrHead, fetchPrState } from "../../app/github.ts";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { recordMergedOnce } from "../../app/mergeAudit.ts";
@@ -115,7 +116,15 @@ export function makeHandler(
     // `abandonClosedPr` (row + plan tasks + idempotent audit) and end the loop — never start a
     // replacement convergence run on a closed PR.
     if (liveness === "closed") {
-      await abandonClosedPr(app.data, prKey, "PR was closed without merging before the reconverge hand-off");
+      // Fenced through the ONE shared gate (PR #1791 review): a CLOSED read may be nwf's own close+reopen
+      // nudge, so abandon only when `closedPrIsGone` confirms it — with a fresh re-read and bound to THIS
+      // job's run — and abandon for that same owner. Not gone yet → throw so the hand-off stays retryable
+      // while the nudge's recovery is pending, instead of completing the merge loop on a live PR.
+      const owner = job.processInstanceKey == null ? undefined : String(job.processInstanceKey);
+      const reconfirm = async () => (await readLiveness(parsed.repo, parsed.number).catch(() => "unknown" as const)) === "closed";
+      const gone = await closedPrIsGone(app.data, prKey, reconfirm, owner);
+      if (!gone) throw new Error(`reconverge: ${prKey} read CLOSED but its closure is not confirmed terminal yet (close-intent recovery pending) — retrying`);
+      await abandonClosedPr(app.data, prKey, "PR was closed without merging before the reconverge hand-off", owner === undefined ? {} : { expectedOwner: owner });
       return {};
     }
     // The PR was already merging (merge intent on, any human approval already given), so the fresh
