@@ -29,6 +29,51 @@ export interface ToolResourceMeasurement {
   readonly systemUs: number;
   readonly maxRssBytes: number;
   readonly cpuUs: number;
+  /** The optional sampled memory integral (issue #1825, producer nano-coder #601). Absent on legacy
+   *  rows; an invalid sample never invalidates the CPU/RSS counters above. */
+  readonly memory: MemorySampleParse;
+}
+
+/** The `memorySample.scope` the v1 sample contract defines. */
+export const MEMORY_SAMPLE_SCOPE = "process-tree";
+/** MiB·ms per GiB·s: 1024 MiB/GiB × 1000 ms/s. Sum MiB·ms first, convert once. */
+export const MIB_MS_PER_GIB_S = 1_024_000;
+
+/** A validated v1 memory sample. Only these counters leave the parser — never a sample stream. */
+export interface MemorySample {
+  readonly rssMiBMs: number;
+  readonly coveredMs: number;
+  readonly sampleCount: number;
+  readonly intervalMs: number;
+  readonly partial: boolean;
+}
+
+/** Why a measured command carries no usable memory sample. `none` = the producer omitted it (legacy
+ *  worker, unsupported platform, or a command too short for one interval). None of these is zero. */
+export type MemorySampleState = "sampled" | "partial" | "none" | "unknown_version" | "malformed";
+
+export type MemorySampleParse =
+  | { readonly state: "sampled" | "partial"; readonly sample: MemorySample }
+  | { readonly state: "none" | "unknown_version" | "malformed" };
+
+const SAMPLE_COUNTERS = ["rssMiBMs", "coveredMs", "sampleCount", "intervalMs"] as const;
+
+/** Parse the optional `memorySample` of a v1 block. Allowlisted counters only. */
+export function parseMemorySample(raw: unknown): MemorySampleParse {
+  if (raw === undefined || raw === null) return { state: "none" };
+  if (!isRecordObject(raw)) return { state: "malformed" };
+  if (raw.version !== 1) return typeof raw.version === "number" && Number.isSafeInteger(raw.version) && raw.version > 1 ? { state: "unknown_version" } : { state: "malformed" };
+  if (raw.scope !== MEMORY_SAMPLE_SCOPE || typeof raw.partial !== "boolean") return { state: "malformed" };
+  const v: number[] = [];
+  for (const key of SAMPLE_COUNTERS) {
+    const n = raw[key];
+    if (typeof n !== "number" || !Number.isSafeInteger(n) || n < 0) return { state: "malformed" };
+    v.push(n);
+  }
+  const [rssMiBMs = 0, coveredMs = 0, sampleCount = 0, intervalMs = 0] = v;
+  if (intervalMs <= 0) return { state: "malformed" };
+  const sample: MemorySample = { rssMiBMs, coveredMs, sampleCount, intervalMs, partial: raw.partial };
+  return { state: raw.partial ? "partial" : "sampled", sample };
 }
 
 /** Why a Bash result carries no usable measurement. Each is distinct and none means zero. */
@@ -65,7 +110,7 @@ export function parseToolResourcesObject(object: unknown): Exclude<ToolResourceP
   const [wallUs = 0, userUs = 0, systemUs = 0, maxRssBytes = 0] = values;
   const cpuUs = userUs + systemUs;
   if (!Number.isSafeInteger(cpuUs)) return { status: "unmeasured", reason: "malformed" };
-  return { status: "measured", measurement: { wallUs, userUs, systemUs, maxRssBytes, cpuUs } };
+  return { status: "measured", measurement: { wallUs, userUs, systemUs, maxRssBytes, cpuUs, memory: parseMemorySample(object.memorySample) } };
 }
 
 /** Parse the terminal OBJECT of one history item. Non-Bash / non-TOOL_RESULT items are

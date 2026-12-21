@@ -409,16 +409,20 @@ export function writeRunRecords(
             [r.agentInstanceKey, act, callId, r.historyItemKey, r.historyItemKey, r.historyItemKey],
           )[0];
     const m = parse.status === "measured" ? parse.measurement : null;
+    const sample = m !== null && (m.memory.state === "sampled" || m.memory.state === "partial") ? m.memory.sample : null;
     db.run(
       `INSERT INTO compute_command_usage (agent_instance_key, history_item_key, activation_key, tool_call_id, job_key, element_instance_key,
          process_instance_key, root_process_instance_key, process_definition_id, element_id, produced_at, commit_status,
-         command_family, command_kind, command_scope, measurement_state, wall_us, user_us, system_us, cpu_us, max_rss_bytes, collected_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         command_family, command_kind, command_scope, measurement_state, wall_us, user_us, system_us, cpu_us, max_rss_bytes,
+         memory_state, rss_mib_ms, memory_covered_ms, memory_sample_count, memory_interval_ms, collected_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (agent_instance_key, history_item_key) DO UPDATE SET
          commit_status = excluded.commit_status,
          measurement_state = excluded.measurement_state,
          wall_us = excluded.wall_us, user_us = excluded.user_us, system_us = excluded.system_us,
          cpu_us = excluded.cpu_us, max_rss_bytes = excluded.max_rss_bytes,
+         memory_state = excluded.memory_state, rss_mib_ms = excluded.rss_mib_ms, memory_covered_ms = excluded.memory_covered_ms,
+         memory_sample_count = excluded.memory_sample_count, memory_interval_ms = excluded.memory_interval_ms,
          command_family = CASE WHEN excluded.command_family <> 'unknown' THEN excluded.command_family ELSE compute_command_usage.command_family END,
          command_kind = CASE WHEN excluded.command_family <> 'unknown' THEN excluded.command_kind ELSE compute_command_usage.command_kind END,
          command_scope = CASE WHEN excluded.command_family <> 'unknown' THEN excluded.command_scope ELSE compute_command_usage.command_scope END,
@@ -445,6 +449,11 @@ export function writeRunRecords(
         m?.systemUs ?? null,
         m?.cpuUs ?? null,
         m?.maxRssBytes ?? null,
+        m?.memory.state ?? null,
+        sample?.rssMiBMs ?? null,
+        sample?.coveredMs ?? null,
+        sample?.sampleCount ?? null,
+        sample?.intervalMs ?? null,
         nowIso,
         nowIso,
       ],

@@ -1769,7 +1769,7 @@ components:
     ComputeMetrics:
       type: object
       description: Compute metrics over a set of foreground Bash commands (issue 1557). CPU/wall/RSS aggregate MEASURED commands only — unmeasured is not zero. RSS is a per-command OS maximum (max and nearest-rank P95), never summed.
-      required: [commands, measured, coverage, cpuSeconds, wallSeconds, cpuSecondsPerCommand, wallSecondsPerCommand, maxRssBytes, p95RssBytes, byStatus, byMeasurementState]
+      required: [commands, measured, coverage, cpuSeconds, wallSeconds, cpuSecondsPerCommand, wallSecondsPerCommand, maxRssBytes, p95RssBytes, byStatus, byMeasurementState, gibSeconds, partialGibSeconds, memorySampled, memoryPartial, memoryCoverage, memoryCoveredSeconds, byMemoryState]
       properties:
         commands: { type: integer }
         measured: { type: integer }
@@ -1782,6 +1782,13 @@ components:
         p95RssBytes: { type: number, nullable: true }
         byStatus: { type: object, additionalProperties: { type: integer } }
         byMeasurementState: { type: object, additionalProperties: { type: integer } }
+        gibSeconds: { type: number, nullable: true, description: "Sampled memory-seconds (issue 1825) — the sum of measured rssMiBMs / 1024000 over sampled AND partial commands. Additive per-process RSS (shared pages counted per process), NOT physical host memory; never peak × duration, never extrapolated. Null when commands exist but none was sampled (unknown, not zero)." }
+        partialGibSeconds: { type: number, nullable: true, description: "The part of gibSeconds from partial samples (an undercount of those commands)." }
+        memorySampled: { type: integer, description: "Commands with a complete memory sample." }
+        memoryPartial: { type: integer, description: "Commands with a partial memory sample." }
+        memoryCoverage: { type: number, nullable: true, description: "(memorySampled + memoryPartial) / commands." }
+        memoryCoveredSeconds: { type: number, nullable: true, description: "Sampled time behind gibSeconds." }
+        byMemoryState: { type: object, additionalProperties: { type: integer }, description: "Commands by memory-sample state: sampled, partial, none (no sample: legacy worker, unsupported platform or short command), unknown_version, malformed, unmeasured." }
     ComputeGroup:
       allOf:
         - $ref: "#/components/schemas/ComputeMetrics"
@@ -1791,7 +1798,7 @@ components:
             key: { type: string }
     ComputePoint:
       type: object
-      required: [t, commands, measured, cpuSeconds, wallSeconds, maxRssBytes]
+      required: [t, commands, measured, cpuSeconds, wallSeconds, maxRssBytes, gibSeconds, memorySampled, memoryPartial]
       properties:
         t: { type: string }
         commands: { type: integer }
@@ -1799,6 +1806,9 @@ components:
         cpuSeconds: { type: number, nullable: true }
         wallSeconds: { type: number, nullable: true }
         maxRssBytes: { type: number, nullable: true }
+        gibSeconds: { type: number, nullable: true }
+        memorySampled: { type: integer }
+        memoryPartial: { type: integer }
     ComputeCollection:
       type: object
       description: Compute-usage collection health (issue 1557) — distinct from measurement coverage.

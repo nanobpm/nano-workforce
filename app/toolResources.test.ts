@@ -3,7 +3,9 @@ import { test } from "node:test";
 import type { AgentHistoryRecord } from "@nanobpm/urban";
 import {
   effectiveCores,
+  MIB_MS_PER_GIB_S,
   parseBashToolResources,
+  parseMemorySample,
   parseToolResourcesObject,
   summariseToolResources,
   TOOL_RESOURCES_KIND_V1,
@@ -32,7 +34,7 @@ test("a successful Bash result yields allowlisted counters with cpu = user + sys
   const p = parseBashToolResources(result([text("ok"), v1({ command: "npm test", env: { SECRET: "x" } })]));
   assert.deepEqual(p, {
     status: "measured",
-    measurement: { wallUs: 2_000_000, userUs: 2_500_000, systemUs: 500_000, maxRssBytes: 104_857_600, cpuUs: 3_000_000 },
+    measurement: { wallUs: 2_000_000, userUs: 2_500_000, systemUs: 500_000, maxRssBytes: 104_857_600, cpuUs: 3_000_000, memory: { state: "none" } },
   });
   if (p.status === "measured") assert.equal(effectiveCores(p.measurement), 1.5);
 });
@@ -104,4 +106,43 @@ test("summaries add CPU, take the max RSS peak and keep coverage separate", () =
     peakMaxRssBytes: 300,
   });
   assert.equal(summariseToolResources([]).peakMaxRssBytes, null);
+});
+
+// Issue #1825: the optional memorySample of nano-coder #601.
+const SAMPLE = { version: 1, rssMiBMs: 2_048_000, coveredMs: 2000, sampleCount: 20, intervalMs: 100, scope: "process-tree", partial: false };
+
+test("a valid memory sample yields only allowlisted counters", () => {
+  const p = parseBashToolResources(result([v1({ memorySample: { ...SAMPLE, samples: [1, 2, 3], pids: [42] } })]));
+  assert.equal(p.status, "measured");
+  if (p.status !== "measured") return;
+  assert.deepEqual(p.measurement.memory, { state: "sampled", sample: { rssMiBMs: 2_048_000, coveredMs: 2000, sampleCount: 20, intervalMs: 100, partial: false } });
+  assert.equal(2_048_000 / MIB_MS_PER_GIB_S, 2); // 2 GiB·s
+});
+
+test("a partial sample is kept and labelled partial", () => {
+  assert.equal(parseMemorySample({ ...SAMPLE, partial: true }).state, "partial");
+});
+
+test("an invalid or unknown-version sample never invalidates CPU/RSS", () => {
+  const bad = [
+    { ...SAMPLE, rssMiBMs: -1 },
+    { ...SAMPLE, rssMiBMs: 1.5 },
+    { ...SAMPLE, intervalMs: 0 },
+    { ...SAMPLE, scope: "host" },
+    { ...SAMPLE, partial: "no" },
+    { ...SAMPLE, version: "1" },
+    "nope",
+  ];
+  for (const memorySample of bad) {
+    const p = parseBashToolResources(result([v1({ memorySample })]));
+    assert.equal(p.status, "measured");
+    if (p.status === "measured") {
+      assert.equal(p.measurement.memory.state, "malformed");
+      assert.equal(p.measurement.cpuUs, 3_000_000);
+      assert.equal(p.measurement.maxRssBytes, 104_857_600);
+    }
+  }
+  assert.equal(parseMemorySample({ ...SAMPLE, version: 2 }).state, "unknown_version");
+  assert.equal(parseMemorySample(undefined).state, "none");
+  assert.equal(parseMemorySample(null).state, "none");
 });

@@ -18,7 +18,7 @@ import type { SqliteDb } from "@nanobpm/urban";
 import { AttributionIndex } from "./computeAttribution.ts";
 import { normalizeRepo, REPO_SOURCES } from "./computeRepo.ts";
 import type { ComputeCollection } from "./computeUsage.ts";
-import { applyFilters, type ComputeFilters, type ComputeRange, type ComputeRow, computeCollection, computeRows, median, percentile, UNKNOWN, windowOf } from "./computeUsage.ts";
+import { applyFilters, type ComputeFilters, type ComputeRange, type ComputeRow, computeCollection, computeRows, median, memoryOf, percentile, UNKNOWN, windowOf } from "./computeUsage.ts";
 
 export const TEST_SCOPES = ["workspace", "package", "targeted", "unknown"] as const;
 export type TestScope = (typeof TEST_SCOPES)[number];
@@ -54,6 +54,13 @@ export type TestStats = {
   medianWallSeconds: number | null;
   p95WallSeconds: number | null;
   p95RssBytes: number | null;
+  /** Sampled memory-seconds (issue #1825; app/computeUsage.ts `memoryOf`): measured samples only,
+   *  partial ones reported apart, never extrapolated. Null when nothing was sampled. */
+  gibSeconds: number | null;
+  partialGibSeconds: number | null;
+  memorySampled: number;
+  memoryPartial: number;
+  memoryCoverage: number | null;
 };
 
 export type ScopeStats = TestStats & {
@@ -164,6 +171,7 @@ export function testStats(rows: readonly ComputeRow[]): TestStats {
   }
   const measured = cpu.length;
   const round = (v: number | null) => (v === null ? null : r6(v));
+  const mem = memoryOf(rows);
   return {
     commands: rows.length,
     measured,
@@ -174,6 +182,11 @@ export function testStats(rows: readonly ComputeRow[]): TestStats {
     medianWallSeconds: round(median(wall)),
     p95WallSeconds: round(percentile(wall, 95)),
     p95RssBytes: percentile(rss, 95),
+    gibSeconds: mem.gibSeconds,
+    partialGibSeconds: mem.partialGibSeconds,
+    memorySampled: mem.memorySampled,
+    memoryPartial: mem.memoryPartial,
+    memoryCoverage: mem.memoryCoverage,
   };
 }
 

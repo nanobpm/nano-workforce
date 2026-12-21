@@ -33,6 +33,8 @@ export const SORT_COLUMNS = [
   ["wallSeconds", "wall s"],
   ["p95RssBytes", "P95 command RSS"],
   ["maxRssBytes", "max command RSS"],
+  ["gibSeconds", "sampled GiB·s"],
+  ["memoryCoverage", "memory sampled"],
 ];
 const CHART_ID = "compute-cpu";
 const CHART_TITLE = "CPU seconds per hour";
@@ -70,6 +72,12 @@ export function bytes(v) {
   if (!isNum(v)) return "—";
   if (v >= 1024 ** 3) return `${num(v / 1024 ** 3, 2)} GiB`;
   return `${num(v / 1024 ** 2, 1)} MiB`;
+}
+
+/** Sampled GiB·s (issue #1825), flagging the part from partial samples; "—" when nothing was sampled. */
+export function gibS(v, partial) {
+  if (!isNum(v)) return "—";
+  return isNum(partial) && partial > 0 ? `${num(v, 2)} GiB·s (${num(partial, 2)} partial)` : `${num(v, 2)} GiB·s`;
 }
 
 /** A 0..1 coverage → a percentage, or "—" when there were no commands. */
@@ -136,7 +144,7 @@ function breakdownTable(b, sort) {
   const rows = sortGroups(groups, sort.key, sort.dir)
     .map(
       (g) =>
-        `<tr><th scope="row">${esc(g.key)}</th><td>${esc(g.commands)}</td><td>${esc(pct(g.coverage))}</td><td>${esc(num(g.cpuSeconds))}</td><td>${esc(num(g.cpuSecondsPerCommand, 3))}</td><td>${esc(num(g.wallSeconds))}</td><td>${esc(bytes(g.p95RssBytes))}</td><td>${esc(bytes(g.maxRssBytes))}</td></tr>`,
+        `<tr><th scope="row">${esc(g.key)}</th><td>${esc(g.commands)}</td><td>${esc(pct(g.coverage))}</td><td>${esc(num(g.cpuSeconds))}</td><td>${esc(num(g.cpuSecondsPerCommand, 3))}</td><td>${esc(num(g.wallSeconds))}</td><td>${esc(bytes(g.p95RssBytes))}</td><td>${esc(bytes(g.maxRssBytes))}</td><td>${esc(gibS(g.gibSeconds, g.partialGibSeconds))}</td><td>${esc(pct(g.memoryCoverage))}</td></tr>`,
     )
     .join("");
   return `<section class="compute-breakdown quota-table"><table><caption>${esc(`Compute by ${b.by}`)}</caption><thead><tr>${head}</tr></thead><tbody>${rows}</tbody></table></section>`;
@@ -144,6 +152,16 @@ function breakdownTable(b, sort) {
 
 function hourLabel(t, since) {
   return since === "24h" ? `${t.slice(11, 13)}:00` : t.slice(5, 10);
+}
+
+/** The memory-sample coverage sentence: sampled and partial kept apart, unsampled never zero. */
+export function memoryNote(t) {
+  if (!t || !(t.commands > 0)) return "";
+  const st = t.byMemoryState ?? {};
+  const unsampled = (st.none ?? 0) + (st.unknown_version ?? 0) + (st.malformed ?? 0) + (st.unmeasured ?? 0);
+  return `<p class="muted coverage memory">${esc(
+    `${t.memorySampled ?? 0} command(s) fully sampled, ${t.memoryPartial ?? 0} partially sampled; ${unsampled} command(s) without a usable memory sample (none ${st.none ?? 0}, unknown version ${st.unknown_version ?? 0}, malformed ${st.malformed ?? 0}, unmeasured ${st.unmeasured ?? 0}) and are excluded — not zero, not extrapolated. GiB·s sums each process's sampled RSS, so shared pages count once per process: it is not physical host memory.`,
+  )}</p>`;
 }
 
 /**
@@ -167,6 +185,8 @@ export function renderComputeUsage(s, b, opts = {}) {
   const tiles = [
     tile("CPU hours", cpuHours(t.cpuSeconds)),
     tile("P95 command RSS (per command, not host)", bytes(t.p95RssBytes)),
+    tile("sampled memory (process RSS, not host)", gibS(t.gibSeconds, t.partialGibSeconds)),
+    tile("memory sampled", pct(t.memoryCoverage), isNum(t.memoryCoverage) && t.memoryCoverage < 1 ? "highlight" : ""),
     tile("measurement coverage", pct(t.coverage), isNum(t.coverage) && t.coverage < 1 ? "highlight" : ""),
     tile("commands", String(t.commands ?? 0)),
     tile("CPU s / command", num(t.cpuSecondsPerCommand, 3)),
@@ -178,7 +198,7 @@ export function renderComputeUsage(s, b, opts = {}) {
   const coverage =
     (t.commands ?? 0) === 0
       ? `<p class="muted coverage">No commands recorded in this range.</p>`
-      : `<p class="muted coverage">${esc(`${t.measured ?? 0} of ${t.commands} command(s) measured (${pct(t.coverage)}). ${unmeasured} unmeasured command(s) are excluded from CPU and RSS figures — unmeasured is unknown, not zero. RSS is each command's own peak, not host memory use.`)}</p>`;
+      : `<p class="muted coverage">${esc(`${t.measured ?? 0} of ${t.commands} command(s) measured (${pct(t.coverage)}). ${unmeasured} unmeasured command(s) are excluded from CPU and RSS figures — unmeasured is unknown, not zero. RSS is each command's own peak, not host memory use.`)}</p>${memoryNote(t)}`;
   // Visible only: the announcement is the persistent live region `mountComputeUsage` updates in place.
   const health = `<p class="compute-freshness ${fresh.state === "fresh" ? "muted" : "err"}" data-state="${esc(fresh.state)}">${esc(fresh.text)}</p>`;
   const series = s?.series ?? [];
@@ -233,10 +253,10 @@ export function renderTestEconomics(t, sel) {
   const rows = repos
     .map((r) => {
       const by = Object.fromEntries((r.scopes ?? []).map((x) => [x.scope, x]));
-      return `<tr><th scope="row">${esc(r.attributed ? r.repo : "unknown (unattributed)")}</th><td>${esc(cpuHours(r.cpuSeconds))}</td><td>${esc(r.commands)}</td><td>${esc(pct(r.coverage))}</td><td>${esc(pct(r.fullSuiteShare))}</td><td>${esc(`${sec(r.medianWallSeconds)} / ${sec(r.p95WallSeconds)}`)}</td><td>${esc(`${sec(r.medianCpuSeconds)} / ${sec(r.p95CpuSeconds)}`)}</td><td>${esc(bytes(r.p95RssBytes))}</td><td>${esc(cpuHours(r.residual?.cpuSeconds))}</td>${SCOPES.map((s) => `<td>${esc(scopeCell(by[s]))}</td>`).join("")}</tr>`;
+      return `<tr><th scope="row">${esc(r.attributed ? r.repo : "unknown (unattributed)")}</th><td>${esc(cpuHours(r.cpuSeconds))}</td><td>${esc(r.commands)}</td><td>${esc(pct(r.coverage))}</td><td>${esc(pct(r.fullSuiteShare))}</td><td>${esc(`${sec(r.medianWallSeconds)} / ${sec(r.p95WallSeconds)}`)}</td><td>${esc(`${sec(r.medianCpuSeconds)} / ${sec(r.p95CpuSeconds)}`)}</td><td>${esc(bytes(r.p95RssBytes))}</td><td>${esc(`${gibS(r.gibSeconds, r.partialGibSeconds)} · ${pct(r.memoryCoverage)}`)}</td><td>${esc(cpuHours(r.residual?.cpuSeconds))}</td>${SCOPES.map((s) => `<td>${esc(scopeCell(by[s]))}</td>`).join("")}</tr>`;
     })
     .join("");
-  const board = !repos.length ? `<p class="muted">No test invocations in this range.</p>` : `<div class="quota-table"><table><caption>Repositories ranked by measured test CPU (scope cells: runs · coverage · CPU · median CPU)</caption><thead><tr><th scope="col">repository</th><th scope="col">test CPU</th><th scope="col">runs</th><th scope="col">coverage</th><th scope="col">full-suite share</th><th scope="col">wall p50 / p95</th><th scope="col">CPU p50 / p95</th><th scope="col">P95 command RSS</th><th scope="col">residual CPU</th>${scopeHead}</tr></thead><tbody>${rows}</tbody></table></div>`;
+  const board = !repos.length ? `<p class="muted">No test invocations in this range.</p>` : `<div class="quota-table"><table><caption>Repositories ranked by measured test CPU (scope cells: runs · coverage · CPU · median CPU)</caption><thead><tr><th scope="col">repository</th><th scope="col">test CPU</th><th scope="col">runs</th><th scope="col">coverage</th><th scope="col">full-suite share</th><th scope="col">wall p50 / p95</th><th scope="col">CPU p50 / p95</th><th scope="col">P95 command RSS</th><th scope="col">sampled GiB·s · memory sampled</th><th scope="col">residual CPU</th>${scopeHead}</tr></thead><tbody>${rows}</tbody></table></div>`;
   const d = t.drilldown ?? {};
   const group = (caption, gs) =>
     gs?.length
