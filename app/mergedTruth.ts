@@ -78,6 +78,7 @@ export async function retractFalseMerge(
   reason: string,
   statusAfter: string,
   expectedRevision?: string,
+  featureLabel = "merge retracted (PR still open on GitHub)",
 ): Promise<boolean> {
   const ts = new Date().toISOString();
   return serialTx(data.open(), async (q) => {
@@ -108,8 +109,10 @@ export async function retractFalseMerge(
     // ANY retracted landing signal (an audit-only or `merged_at`-only landing on a `merging`/`converging`
     // base status included) invalidates the operator's acknowledgement of that landing — otherwise a
     // terminated loop now derived `abandoned` stays hidden in History.
+    // The row's `outcome` carries the correction too (issue #1235), so an audit-only retraction on a live
+    // `converging`/`merging` base status is not silently invisible to the operator.
     if (changed > 0) {
-      await q.exec(`UPDATE "pull_requests" SET "acknowledged_at" = NULL WHERE "pr_key" = ? AND "acknowledged_at" IS NOT NULL`, [prKey]);
+      await q.exec(`UPDATE "pull_requests" SET "acknowledged_at" = NULL, "outcome" = ? WHERE "pr_key" = ?`, [reason, prKey]);
     }
     // A feature run's `merged` is a projection of its PR's status (`deriveFeatureDelivery`); put it back
     // on the `converging` reconcile path so `pollFeatureDelivery` re-derives it from the corrected row.
@@ -117,7 +120,7 @@ export async function retractFalseMerge(
     changed += (
       await q.exec(
         `UPDATE "feature_runs" SET "status" = 'converging', "delivery_label" = ?, "acknowledged_at" = NULL, "updated_at" = ? WHERE "pr_key" = ? AND "status" = 'merged'`,
-        ["merge retracted (PR still open on GitHub)", ts, prKey],
+        [featureLabel, ts, prKey],
       )
     ).changed;
     return changed > 0;
@@ -152,7 +155,7 @@ export function landedRevision(data: DataLayer, prKey: string): Promise<string> 
 export type PrLanding = "merged" | "open" | "closed" | "not_found" | null;
 
 /** Self-heal pass (the poller's class guard): every PR recorded landed — base `status = 'merged'`,
- * `merged_at` set, or a `merges` `merged` audit row — that GitHub reports OPEN is retracted. Throttled
+ * `merged_at` set, or a `merges` `merged` audit row — that GitHub reports OPEN or CLOSED unmerged is retracted. Throttled
  * per PR (`recheckMs`, default 6 h) and capped per pass so a large history never floods GitHub. A
  * GitHub-confirmed merge is immutable, so it is recorded durably (`pr_merge_verifications`) and that PR
  * is never read again. Candidates are selected IN SQL excluding verified keys, so per-pass work is
@@ -162,12 +165,15 @@ export type PrLanding = "merged" | "open" | "closed" | "not_found" | null;
 export async function healFalseMerges(
   data: DataLayer,
   readState: (repo: string, number: number) => Promise<PrLanding>,
-  opts: { lastChecked?: Map<string, number>; nowMs?: number; recheckMs?: number; maxPerPass?: number } = {},
+  opts: { lastChecked?: Map<string, number>; nowMs?: number; recheckMs?: number; retryMs?: number; maxPerPass?: number } = {},
 ): Promise<string[]> {
   const lastChecked = opts.lastChecked ?? healLastChecked;
   const nowMs = opts.nowMs ?? Date.now();
   const recheckMs = opts.recheckMs ?? 6 * 60 * 60 * 1000;
   const maxPerPass = opts.maxPerPass ?? 10;
+  // A failed/unknown read is retried after this short backoff, not parked for the whole recheck window
+  // (issue #1235): an outage must never stop tracking a recorded landing until GitHub answers.
+  const retryMs = Math.min(opts.retryMs ?? 5 * 60 * 1000, recheckMs);
   const rows = await data.open().query<{ pr_key: string }>(
     `SELECT k AS pr_key FROM (
        SELECT "pr_key" AS k FROM "pull_requests" WHERE "status" = 'merged' OR "merged_at" IS NOT NULL
@@ -195,11 +201,21 @@ export async function healFalseMerges(
       lastChecked.delete(key);
       continue;
     }
-    if (st !== "open") continue;
+    if (st === null) {
+      // Unknown: back-date the stamp so the PR is re-read after `retryMs`, not after `recheckMs`.
+      lastChecked.set(key, nowMs - recheckMs + retryMs);
+      continue;
+    }
+    if (st !== "open" && st !== "closed") continue;
     // A live loop owns a non-`merged` base status (left untouched); a base status that IS the false
-    // `merged` has no loop behind it, so it settles `abandoned` (operator can re-run the PR).
-    const reason = "recorded merged but GitHub reports the PR OPEN (self-heal, issue #1222)";
-    if (await retractFalseMerge(data, key, reason, "abandoned", revision)) {
+    // `merged` has no loop behind it, so it settles `abandoned` (OPEN — operator can re-run the PR) or
+    // `closed` (GitHub closed it unmerged, issue #1235 — never left recorded `merged` forever).
+    const open = st === "open";
+    const reason = open
+      ? "recorded merged but GitHub reports the PR OPEN (self-heal, issue #1222)"
+      : "recorded merged but GitHub reports the PR CLOSED unmerged (self-heal, issue #1235)";
+    const label = open ? "merge retracted (PR still open on GitHub)" : "merge retracted (PR closed unmerged on GitHub)";
+    if (await retractFalseMerge(data, key, reason, open ? "abandoned" : "closed", revision, label)) {
       healed.push(key);
     }
   }

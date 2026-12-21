@@ -280,3 +280,45 @@ test("#1222 review: isAmbiguousMergeSignal flags partial/contradictory merge rea
   assertEquals(isAmbiguousMergeSignal({ state: "OPEN", mergedAt: null }), false);
   assertEquals(isAmbiguousMergeSignal({ state: "CLOSED", mergedAt: null }), false);
 });
+
+test("#1235 red: a failed ground-truth read is retried soon, not parked for the full recheck window", async () => {
+  const { data, raw } = freshData();
+  seedFalselyMerged(raw, "o/r#1137");
+  const lastChecked = new Map<string, number>();
+  let reads = 0;
+  let answer: "open" | null = null;
+  const read = async () => {
+    reads++;
+    return answer;
+  };
+  assertEquals(await healFalseMerges(data, read, { lastChecked, nowMs: 0 }), []);
+  assertEquals(row(raw, "SELECT status FROM pull_requests WHERE pr_key = ?", "o/r#1137").status, "merged");
+  // GitHub recovers: the PR is re-read after the short failure backoff, well inside the 6 h window.
+  answer = "open";
+  assertEquals(await healFalseMerges(data, read, { lastChecked, nowMs: 10 * 60 * 1000 }), ["o/r#1137"]);
+  assertEquals(reads, 2);
+  assertEquals(row(raw, "SELECT status FROM pull_requests WHERE pr_key = ?", "o/r#1137").status, "abandoned");
+});
+
+test("#1235 red: a merge recorded on a PR GitHub reports CLOSED unmerged is retracted and surfaced as closed", async () => {
+  const { data, raw } = freshData();
+  seedFalselyMerged(raw, "o/r#1137");
+  assertEquals(await healFalseMerges(data, async () => "closed", { lastChecked: new Map() }), ["o/r#1137"]);
+  const pr = row(raw, "SELECT status, merged_at, acknowledged_at FROM pull_requests WHERE pr_key = ?", "o/r#1137");
+  assertEquals(pr.status, "closed");
+  assertEquals(pr.merged_at, null);
+  assertEquals(pr.acknowledged_at, null);
+  assertEquals(row(raw, "SELECT COUNT(*) AS c FROM merges WHERE outcome = 'merged'").c, 0);
+  assertEquals(row(raw, "SELECT status FROM feature_runs WHERE pr_key = ?", "o/r#1137").status, "converging");
+});
+
+test("#1235 red: a merge retracted after recording on a live loop surfaces the correction on the row", async () => {
+  const { data, raw } = freshData();
+  seedFalselyMerged(raw, "o/r#1137", "converging");
+  assertEquals(await healFalseMerges(data, async () => "open", { lastChecked: new Map() }), ["o/r#1137"]);
+  const pr = row(raw, "SELECT status, outcome, acknowledged_at, merged_at FROM pull_requests WHERE pr_key = ?", "o/r#1137");
+  assertEquals(pr.status, "converging");
+  assertEquals(pr.merged_at, null);
+  assertEquals(pr.acknowledged_at, null);
+  assertEquals(String(pr.outcome).includes("OPEN"), true);
+});
