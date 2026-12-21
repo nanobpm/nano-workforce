@@ -1087,7 +1087,15 @@ export function makeHandler(deps: {
           const cs = await boundedRead((signal) => readComments(repo, prNumber, signal), lockIoMs).catch(() => null);
           if (cs === null) return { kind: "unknown" };
           const state = mergifyQueueState(cs, since);
-          return since === undefined && state.kind === "merged" ? { kind: "unknown" } : state;
+          if (state.kind !== "merged") return state;
+          // A `merged` report is evidence only when GitHub CONFIRMS the PR merged: the 1 s timestamp
+          // skew lets an unchanged stale merged report pass the `since` scope (review #1793), so an
+          // open (or unreadable) PR never turns a stale merged report into `queued`.
+          if (since === undefined) return { kind: "unknown" };
+          const live = classifyPrLiveness(
+            await boundedRead(() => readPrState(repo, prNumber), lockIoMs).catch(() => null),
+          );
+          return live === "merged" ? state : { kind: "unknown" };
         };
         if (priorComments === null) {
           // The comment lookup is unreadable: never post blind — a prior same-head command may be

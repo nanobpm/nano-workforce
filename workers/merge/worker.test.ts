@@ -3138,9 +3138,12 @@ for (const [name, body, want] of [
 }
 
 // Review #1793 (closer look): the crash-redelivery ack wait times out → re-read the queue state too.
-for (const [name, replies, want] of [
-  ["a PR Mergify queued during the wait reports queued", true, "queued"],
-  ["no status report escalates naming the unknown queue state", false, "blocked"],
+for (const [name, replies, want, reply] of [
+  ["a PR Mergify queued during the wait reports queued", true, "queued", '<!-- {"state": "queued"} -->\n### Waiting for checks'],
+  ["no status report escalates naming the unknown queue state", false, "blocked", ""],
+  // Review #1793: a stale merged report inside the 1 s skew of the post, on a PR GitHub reports OPEN,
+  // is never evidence the PR was queued.
+  ["a stale merged report on an open PR escalates as unknown", true, "blocked", '<!-- {"state": "merged"} -->\n### Merged'],
 ] as const) {
   test(`pr.merge #1241: crash redelivery ack timeout — ${name}`, async () => {
     await withGithub(mergifyRoutes, async (calls) => {
@@ -3163,7 +3166,7 @@ for (const [name, replies, want] of [
         // so `queued` can come only from the post-timeout reconciliation, never from the ack wait.
         readComments: async () => {
           if (t >= deadline) afterTimeout = true;
-          return replies && afterTimeout ? [mergifyReply('<!-- {"state": "queued"} -->\n### Waiting for checks')] : [];
+          return replies && afterTimeout ? [mergifyReply(reply, String(posted?.at))] : [];
         },
         enqueueConfirm: {
           timeoutMs: 60_000,
