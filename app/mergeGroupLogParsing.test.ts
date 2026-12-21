@@ -142,6 +142,64 @@ const SPEC_PASSING_SUITE = stamp([
 
 const SPEC_TRUNCATED_SUITE = stamp(["▶ app/failover.test.ts", "  ✔ ok (0.1ms)", "✔ app/failover.test.ts (0.2ms)", "▶ app/merge.test.ts", "  ✖ bad merge (0.04ms)"]);
 
+const TAP_NESTED_TODO_SKIP = [
+  "TAP version 13",
+  "# Subtest: app/failure-todo.test.ts",
+  "    # Subtest: todo suite",
+  "        # Subtest: deep failing child",
+  "        not ok 1 - deep failing child",
+  "          ---",
+  "          location: '/work/app/failure-todo.test.ts:5:5'",
+  "          failureType: 'testCodeFailure'",
+  "          error: 'boom'",
+  "          ...",
+  "        1..1",
+  "    not ok 1 - todo suite # TODO",
+  "      ---",
+  "      location: '/work/app/failure-todo.test.ts:4:3'",
+  "      failureType: 'subtestsFailed'",
+  "      ...",
+  "        not ok 2 # TODO unnamed",
+  "          ---",
+  "          location: '/work/app/failure-todo.test.ts:9:9'",
+  "          failureType: 'testCodeFailure'",
+  "          ...",
+  "    1..2",
+  "ok 1 - app/failure-todo.test.ts",
+  "# Subtest: app/failure-skip.test.ts",
+  "    # Subtest: skipped deep",
+  "    not ok 1 - skipped deep # SKIP not on ci",
+  "      ---",
+  "      location: '/work/app/failure-skip.test.ts:3:3'",
+  "      failureType: 'testCodeFailure'",
+  "      ...",
+  "    1..1",
+  "ok 2 - app/failure-skip.test.ts",
+  "# Subtest: app/merge.test.ts",
+  "not ok 3 - app/merge.test.ts",
+  "  ---",
+  "  location: '/work/app/merge.test.ts:1:1'",
+  "  failureType: 'testCodeFailure'",
+  "  ...",
+  "1..3",
+].join("\n");
+
+const SPEC_NESTED_TODO_SKIP = stamp([
+  "▶ app/failure-todo.test.ts",
+  "  ▶ todo suite",
+  "    ✖ deep failing child (0.1ms)",
+  "      Error: boom",
+  "          at app/failure-todo.test.ts:5:5",
+  "  ⚠ todo suite (0.2ms) # TODO",
+  "✔ app/failure-todo.test.ts (0.3ms)",
+  "▶ app/failure-skip.test.ts",
+  "    ﹣ skipped deep (0.01ms) # SKIP",
+  "✔ app/failure-skip.test.ts (0.02ms)",
+  "▶ app/merge.test.ts",
+  "  ✖ bad merge (0.04ms)",
+  "✖ app/merge.test.ts (0.27ms)",
+]);
+
 const PASSING = ["app/failover.test.ts", "app/failsafe.test.ts", "app/failure-skip.test.ts", "app/failure-todo.test.ts", "app/failsafe-todo.test.ts"];
 
 const cases: { name: string; log: string; failing: string[] }[] = [
@@ -150,6 +208,8 @@ const cases: { name: string; log: string; failing: string[] }[] = [
   { name: "escaped \\# TODO in a failing TAP test title is not a directive", log: TAP_ESCAPED_TODO, failing: ["app/parser.test.ts"] },
   { name: "spec reporter passing/skipped suite headings are not evidence", log: SPEC_PASSING_SUITE, failing: ["app/merge.test.ts"] },
   { name: "truncated spec log never names the closed passing suite", log: SPEC_TRUNCATED_SUITE, failing: [] },
+  { name: "nested TAP TODO/SKIP subtests (incl. failing children, unnamed rows) are not evidence", log: TAP_NESTED_TODO_SKIP, failing: ["app/merge.test.ts"] },
+  { name: "nested spec TODO/SKIP suites (incl. failing children) are not evidence", log: SPEC_NESTED_TODO_SKIP, failing: ["app/merge.test.ts"] },
   { name: "truncated TAP log (no closing result rows)", log: TAP_TRUNCATED, failing: ["app/merge.test.ts"] },
 ];
 

@@ -5868,34 +5868,56 @@ function isSuccessRow(line: string): boolean {
   );
 }
 
-/** Issue #1734: drop the whole entry of a TODO test — a TAP `not ok N - x # TODO` row's YAML
- * diagnostic block (whose `failureType`/`location` lines would otherwise read as failure evidence
- * naming its file) and its `# Subtest:` heading, and a spec reporter `test at <loc>` + `⚠ … # TODO`
- * block in the "failing tests" summary. A todo failing is not a failure. */
+/** A TAP/spec TODO or SKIP directive (`# TODO`/`# SKIP`, whitespace-preceded so an escaped `\#` in
+ * a test title is text, not a directive). */
+const TODO_SKIP_DIRECTIVE = /\s#\s*(TODO|SKIP)\b/i;
+
+/** Issue #1734: drop the whole SUBTREE of a TODO/SKIP test — at ANY nesting depth. A TODO/SKIP
+ * test failing is, by spec, not a failure, and neither is anything nested inside it: its children
+ * (which may themselves report `not ok`/`✖` with locations naming its file), its YAML diagnostic
+ * block, and its heading. Covers a TAP `# Subtest: x` … `not ok N - x # TODO` subtree (and a
+ * nameless `not ok N # TODO` row + YAML), a spec reporter `▶ x` … `⚠ x (…) # TODO` / `﹣ x # SKIP`
+ * suite, and a spec `test at <loc>` + `⚠ … # TODO` summary block. */
 function dropTodoEntries(lines: string[]): string[] {
   const drop = new Set<number>();
   const indentOf = (l: string): number => /^\s*/.exec(l)?.[0].length ?? 0;
   const dropBlock = (from: number, indent: number): void => {
     for (let j = from; j < lines.length && indentOf(lines[j]) > indent; j++) drop.add(j);
   };
+  const dropRange = (from: number, to: number): void => {
+    for (let j = from; j <= to; j++) drop.add(j);
+  };
   lines.forEach((l, i) => {
-    const tap = /^(\s*)not ok \d+ - (.+?)\s+#\s*TODO\b/i.exec(l);
-    if (tap !== null) {
+    const tap = /^(\s*)(?:not )?ok \d+(?: - (.+?))?(\s+#.*)$/i.exec(l);
+    if (tap !== null && TODO_SKIP_DIRECTIVE.test(tap[3])) {
       const [, indent, name] = tap;
       drop.add(i);
       dropBlock(i + 1, indent.length);
+      if (name === undefined) return;
       for (let k = i - 1; k >= 0; k--) {
         if (lines[k] === `${indent}# Subtest: ${name}`) {
-          drop.add(k);
+          dropRange(k, i);
           break;
         }
       }
       return;
     }
-    if (/^\s*test at \S/.test(l) && /^\s*⚠\s.*\s#\s*TODO\b/i.test(lines[i + 1] ?? "")) {
+    const spec = /^(\s*)(⚠|﹣) (.+?) \([\d.]+m?s\)(\s+#.*)$/.exec(l);
+    if (spec !== null && TODO_SKIP_DIRECTIVE.test(spec[4])) {
+      const [, indent, , name] = spec;
+      for (let k = i - 1; k >= 0; k--) {
+        if (lines[k] === `${indent}▶ ${name}`) {
+          dropRange(k, i);
+          break;
+        }
+      }
+      return;
+    }
+    const next = lines[i + 1] ?? "";
+    if (/^\s*test at \S/.test(l) && /^\s*(⚠|﹣)\s/.test(next) && TODO_SKIP_DIRECTIVE.test(next)) {
       drop.add(i);
       drop.add(i + 1);
-      dropBlock(i + 2, indentOf(lines[i + 1]));
+      dropBlock(i + 2, indentOf(next));
     }
   });
   return lines.filter((_, i) => !drop.has(i));
