@@ -2507,4 +2507,9 @@ test("injected <system-reminder> memory notes are stripped before classifying (i
   assert(!real.signals[0]?.excerpt.includes("system-reminder"));
   assertEquals(stripInjectedNotes("out\n<system-reminder>unterminated Permission denied"), "out");
   assertEquals(stripInjectedNotes("out\n[2 secrets redacted by nano-coder]\nmore"), "out\n\nmore");
+  // The producer's actual notice (nano-coder secretmask.d) carries internal brackets.
+  const producerNotice =
+    "[nano-coder: 2 values redacted from this output as likely secrets (github-token). This is deliberate: don't try to read them another way. If one is not a secret, the user can list it in [secrets] allow.]";
+  assertEquals(stripInjectedNotes(`out\n\n${producerNotice}`), "out");
+  assertEquals(stripInjectedNotes(`out\n\n${producerNotice}\nPermission denied`), "out\n\nPermission denied");
 });

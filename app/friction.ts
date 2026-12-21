@@ -380,8 +380,10 @@ function recordText(rec: AgentHistoryRecord): string {
  *  stripped to the end of the text (the harness appends it last). */
 const INJECTED_BLOCKS: readonly RegExp[] = [
   /<system-reminder>[\s\S]*?(?:<\/system-reminder>|$)/gi,
-  /^[ \t]*\[[^\]\n]*\bredact(?:ed|ion)\b[^\]\n]*\bnano-coder\b[^\]\n]*\][ \t]*$/gim,
-  /^[ \t]*\[[^\]\n]*\bnano-coder\b[^\]\n]*\bredact(?:ed|ion)\b[^\]\n]*\][ \t]*$/gim,
+  // A notice is one whole bracketed line; its body may itself contain brackets (the producer's
+  // notice ends "…list it in [secrets] allow.]"), so match any non-newline run to the LAST `]`.
+  /^[ \t]*\[[^\n]*\bredact(?:ed|ion)\b[^\n]*\bnano-coder\b[^\n]*\][ \t]*$/gim,
+  /^[ \t]*\[[^\n]*\bnano-coder\b[^\n]*\bredact(?:ed|ion)\b[^\n]*\][ \t]*$/gim,
 ];
 
 export function stripInjectedNotes(text: string): string {
