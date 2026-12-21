@@ -735,6 +735,28 @@ test("pr.merge: a closed PR the poller reopened between reads is retried, not ab
   );
 });
 
+test("pr.merge: a close intent committed during the no-intent CLOSED re-read retries, never abandons (PR #1791 review)", async () => {
+  const { app, stores } = fakeApp();
+  stores.pull_requests.push({ pr_key: "acme/widgets#13", repo: "acme/widgets", number: 13, status: "merging" });
+  await withGithub(
+    (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, draft: false, state: "closed", mergeable_state: "clean" })) : null),
+    async () => {
+      const h = makeHandler({
+        readReview: async () => null,
+        readHeadSha: async () => null,
+        // nwf's own close lands while the re-read is awaited: its CLOSED answer is not terminal.
+        readPrState: async () => {
+          seedIntent(stores, "close-requested");
+          return { merged: false, state: "closed" } as any;
+        },
+      });
+      const out = (await h({ variables: { prKey: "acme/widgets#13", repo: "acme/widgets", prNumber: 13 } } as any, app)) as Record<string, unknown>;
+      assertEquals(out, { mergeStatus: "retry", mergeCooldown: true });
+      assertEquals(stores.merges.filter((r) => r.outcome === "abandoned").length, 0);
+    },
+  );
+});
+
 test("pr.merge: a failed marker lookup propagates instead of abandoning (issue #1257)", async () => {
   const { app } = fakeApp();
   const real = app.data.table.bind(app.data);

@@ -19,21 +19,23 @@ CREATE TABLE IF NOT EXISTS pr_close_intents (
   closed_since_ms INTEGER,
   closed_event_id INTEGER,
   -- The unique generation of the close attempt: a same-head retry gets a new one, so an earlier attempt's
-  -- late cleanup can never settle (or reopen on) the retry's intent. NULL only for converted legacy rows.
+  -- late cleanup can never settle (or reopen on) the retry's intent. Converted legacy rows get one too
+  -- (PR #1791 review), so an upgraded install keeps the same isolation as a new intent.
   request_id TEXT
 );
 
 -- Forward conversion (expand phase): every live reopen marker becomes a close intent. The markers stay
 -- in `fresh_head_run_head` until a later contract phase drops them; the code no longer reads them.
 -- A confirmed-close marker carries its evidence as `reopen-closed:<head>@<sinceMs>[~<eventId>]`.
-INSERT OR IGNORE INTO pr_close_intents (pr_key, state, head, requested_at, updated_at, closed_since_ms, closed_event_id)
+INSERT OR IGNORE INTO pr_close_intents (pr_key, state, head, requested_at, updated_at, closed_since_ms, closed_event_id, request_id)
 SELECT pr_key,
        state,
        CASE WHEN instr(rest, '@') > 0 THEN substr(rest, 1, instr(rest, '@') - 1) ELSE rest END,
        ts,
        ts,
        CASE WHEN ev GLOB '[0-9]*' THEN CAST(CASE WHEN instr(ev, '~') > 0 THEN substr(ev, 1, instr(ev, '~') - 1) ELSE ev END AS INTEGER) END,
-       CASE WHEN ev GLOB '[0-9]*~[0-9]*' THEN CAST(substr(ev, instr(ev, '~') + 1) AS INTEGER) END
+       CASE WHEN ev GLOB '[0-9]*~[0-9]*' THEN CAST(substr(ev, instr(ev, '~') + 1) AS INTEGER) END,
+       'legacy-' || lower(hex(randomblob(16)))
 FROM (
   SELECT pr_key,
          rest,

@@ -95,7 +95,7 @@ function parseCommentId(detail: string | null): number | null {
   return m ? Number(m[1]) : null;
 }
 
-import { classifyClosedObservation, MERGE_STAGE_LIVE_OWNER, readCloseIntent, reopenNwfClosed } from "../../app/closeIntent.ts";
+import { classifyClosedObservation, closedPrIsGone, MERGE_STAGE_LIVE_OWNER, readCloseIntent, reopenNwfClosed } from "../../app/closeIntent.ts";
 import { firstPendingDependency, withDependencyLock } from "../../app/overlapOrdering.ts";
 import { ensurePr } from "../../app/prSubmit.ts";
 import { abandonClosedPr } from "../../app/prTermination.ts";
@@ -428,8 +428,11 @@ export function makeHandler(deps: {
     if (nwfClosedHead === null) {
       // The poller may have reopened the PR (and replaced its marker) between `pre` and this read:
       // re-check liveness before abandoning, and retry if it is no longer closed.
-      const again = classifyPrLiveness(await readPrState(repo, prNumber).catch(() => null));
-      if (again !== "closed") return { mergeStatus: "retry", mergeCooldown: true };
+      // Fenced against a close intent committed during the re-read (PR #1791 review): the ONE shared
+      // transition-fenced gate decides, so nwf's own in-flight close never abandons the owner.
+      const reconfirm = async () => classifyPrLiveness(await readPrState(repo, prNumber).catch(() => null)) === "closed";
+      const gone = ownerLive ? await closedPrIsGone(app.data, prKey, reconfirm) : await reconfirm();
+      if (!gone) return { mergeStatus: "retry", mergeCooldown: true };
     }
     if (nwfClosedHead !== null) {
       // Capture the owner this operation acts for BEFORE the awaited reopen.

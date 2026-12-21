@@ -112,6 +112,16 @@ test("migration 272: live reopen markers become close intents", () => {
   assertEquals([d.intent("a#3"), d.intent("a#4")], [undefined, undefined]);
 });
 
+test("migration 272: every converted intent gets its own unique generation (PR #1791 review)", () => {
+  const d = closeIntentDb([
+    { pr_key: "a#1", fresh_head_run_head: "reopen-pending:h1" },
+    { pr_key: "a#2", fresh_head_run_head: "reopen-closed:h2@1700000000000~42" },
+  ]);
+  const ids = [d.intent("a#1")?.request_id, d.intent("a#2")?.request_id];
+  for (const id of ids) assertEquals(typeof id === "string" && id.length > 0, true, "a converted intent is never generation-less");
+  assertEquals(ids[0] !== ids[1], true);
+});
+
 test("migration 272: a confirmed-close marker's close evidence (PR #1780) is carried over, never into the head", () => {
   const d = closeIntentDb([
     { pr_key: "a#1", fresh_head_run_head: "reopen-closed:h1@1700000000000~42" },
