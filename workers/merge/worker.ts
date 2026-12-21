@@ -42,6 +42,7 @@ import {
   encodeDeadEndReplay,
   encodeDeadEndResolved,
   escalatedHoldForJob,
+  escalationAckForJob,
   landedElsewhereQuestion,
   legacyResolvedUnbound,
   pendingDeadEnd,
@@ -830,6 +831,21 @@ export function makeHandler(deps: {
   // Fail closed: an unreadable audit could hide a pending replay, so never land past it.
   if (auditRows === null) return { mergeStatus: "retry" };
   const jobKey = job.jobKey == null ? "" : String(job.jobKey);
+  // The operator's reply to an unbound-intent escalation, after repairing the head (H1 -> H2), is an
+  // acknowledgment of the repaired head: re-bind the resolution to it once, so later head changes
+  // still reopen the recovery while the reply itself is not re-escalated.
+  const ackBase = escalationAckForJob(auditRows, jobKey, verifiedHead ?? null);
+  if (ackBase !== null) {
+    const ackRow = {
+      pr_key: prKey,
+      outcome: DEAD_END_RESOLVED,
+      method: "base-guard",
+      detail: encodeDeadEndResolved(ackBase, guard?.defaultBranch ?? "", verifiedHead ?? null, { rearm: false, jobKey, acked: true }),
+      at: now,
+    };
+    await audit.insert(ackRow);
+    auditRows.push(ackRow);
+  }
   let pending = pendingDeadEnd(auditRows, jobKey, verifiedHead ?? null);
   if (guard && classifyBaseGuard(guard) === "decision-required") {
     if (guard.landed === "landed-elsewhere") {

@@ -318,6 +318,31 @@ export function escalatedHoldForJob(
   return j.oldBase;
 }
 
+/** The operator acknowledgment owed to `currentJobKey`: when the LAST base-guard row is an `escalated`
+ * resolution written by ANOTHER job (the escalation this job answers) and the head has moved since
+ * (the operator repaired the PR before replying), the reply acknowledges the repaired head. Returns the
+ * old base to re-bind to `currentHead` (the caller records an `acked` resolution), or `null`. Only the
+ * first job after the escalation qualifies: once the ack row is recorded it is the last row, so a later
+ * head change reopens the recovery as usual, and the escalating job's own redelivery stays held. */
+export function escalationAckForJob(
+  rows: readonly { id?: unknown; method?: unknown; outcome?: unknown; detail?: unknown }[],
+  currentJobKey: string,
+  currentHead: string | null,
+): string | null {
+  if (!currentJobKey || currentHead === null || !SHA_RE.test(currentHead)) return null;
+  const last = rows
+    .map((r, idx) => ({ r, ord: typeof r.id === "number" ? r.id : idx }))
+    // Only recovery-state rows count: the `blocked` audit row written alongside an escalation is not one.
+    .filter(({ r }) => r.method === "base-guard" && (r.outcome === DEAD_END_INTENT || r.outcome === DEAD_END_RESOLVED || r.outcome === DEAD_END_REPLAY))
+    .sort((a, b) => a.ord - b.ord)
+    .at(-1)?.r;
+  if (!last || last.outcome !== DEAD_END_RESOLVED) return null;
+  const j = parseDetail(last.detail);
+  if (j?.escalated !== true || typeof j.jobKey !== "string" || !j.jobKey || j.jobKey === currentJobKey) return null;
+  if (typeof j.oldBase !== "string" || !j.oldBase || j.head === currentHead) return null;
+  return j.oldBase;
+}
+
 /** A legacy resolution that closed an UNBOUND intent without escalating (written by code that predates
  * landing-evidence binding, issue #1777): the older code may have skipped a needed replay, so the
  * closure cannot be trusted. Returns the old base of that intent when the LAST resolution is such a
@@ -341,8 +366,9 @@ export function legacyResolvedUnbound(
       intent = { oldBase, bound: cutoff !== null && j?.bound === true };
       legacy = null;
     } else if (r.outcome === DEAD_END_RESOLVED) {
-      const escalated = parseDetail(r.detail)?.escalated === true;
-      legacy = intent && !intent.bound && !escalated ? intent.oldBase : null;
+      const d = parseDetail(r.detail);
+      const operatorDecided = d?.escalated === true || d?.acked === true;
+      legacy = intent && !intent.bound && !operatorDecided ? intent.oldBase : null;
     }
   }
   return legacy;
@@ -502,7 +528,7 @@ export function encodeDeadEndResolved(
   oldBase: string,
   defaultBranch: string,
   head: string | null,
-  decision: { rearm: boolean; jobKey: string; escalated?: boolean } = { rearm: false, jobKey: "" },
+  decision: { rearm: boolean; jobKey: string; escalated?: boolean; acked?: boolean } = { rearm: false, jobKey: "" },
 ): string {
-  return JSON.stringify({ oldBase, defaultBranch, head, rearm: decision.rearm, jobKey: decision.jobKey, escalated: decision.escalated === true, note: `dead-end base '${oldBase}' resolved onto '${defaultBranch}'` });
+  return JSON.stringify({ oldBase, defaultBranch, head, rearm: decision.rearm, jobKey: decision.jobKey, escalated: decision.escalated === true, acked: decision.acked === true, note: `dead-end base '${oldBase}' resolved onto '${defaultBranch}'` });
 }

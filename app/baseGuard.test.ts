@@ -10,6 +10,7 @@ import {
   DEAD_END_INTENT,
   legacyResolvedUnbound,
   escalatedHoldForJob,
+  escalationAckForJob,
   DEAD_END_REPLAY,
   DEAD_END_REPLAY_MAX,
   DEAD_END_RESOLVED,
@@ -330,4 +331,20 @@ test("#1777: a parent rewritten BEFORE its PR opened (M-A-B -> M-A, child PR ope
   assertEquals(await bind(async () => null), "unproven");
   assertEquals(await bind(async () => { throw new Error("x"); }), "unproven");
   assertEquals(await bind(async () => false), "landed");
+});
+
+test("escalationAckForJob #1777: only a later job at a repaired head acknowledges the escalation (full-length SHAs)", () => {
+  const h1 = "a".repeat(40);
+  const h2 = "b".repeat(40);
+  const rows = [
+    { id: 1, method: "base-guard", outcome: "dead-end-intent", detail: "feat/x" },
+    { id: 2, method: "base-guard", outcome: "dead-end-resolved", detail: JSON.stringify({ oldBase: "feat/x", head: h1, escalated: true, jobKey: "42" }) },
+    { id: 3, method: "base-guard", outcome: "blocked", detail: "held" },
+  ];
+  assertEquals(escalationAckForJob(rows, "43", h2), "feat/x");
+  assertEquals(escalationAckForJob(rows, "42", h2), null); // the escalating job's redelivery stays held
+  assertEquals(escalationAckForJob(rows, "43", h1), null); // same head: nothing to re-bind
+  assertEquals(escalationAckForJob(rows, "43", "abc"), null); // non-SHA head fails closed
+  const acked = [...rows, { id: 4, method: "base-guard", outcome: "dead-end-resolved", detail: JSON.stringify({ oldBase: "feat/x", head: h2, acked: true, jobKey: "43" }) }];
+  assertEquals(escalationAckForJob(acked, "44", "c".repeat(40)), null); // a later head change is not acked
 });

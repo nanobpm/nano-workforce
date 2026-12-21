@@ -2719,13 +2719,14 @@ const DEAD_END_CUT = "c".repeat(40);
 const DEAD_END_INTENT_DETAIL = JSON.stringify({ oldBase: "feat/x", cutoff: DEAD_END_CUT, bound: true });
 type Landed = "landed" | "landed-elsewhere" | "open" | "unknown";
 function deadEndHandler(
-  opts: { landed: Landed; compare: string | null; headCompare?: string | null; retargetFails?: boolean; base?: string },
+  opts: { landed: Landed; compare: string | null; headCompare?: string | null; retargetFails?: boolean; base?: string; head?: () => string },
   retargets: string[],
 ) {
   const base = opts.base ?? "feat/x";
+  const head = opts.head ?? (() => "abcdef1234567");
   return makeHandler({
-    readReview: async () => ({ body: "lgtm", commitId: "abcdef1234567" }),
-    readHeadSha: async () => "abcdef1234567",
+    readReview: async () => ({ body: "lgtm", commitId: head() }),
+    readHeadSha: async () => head(),
     checkBase: async () => ({ deadEnd: base !== "main" && (opts.landed === "landed" || opts.landed === "landed-elsewhere"), base, defaultBranch: "main", landed: base === "main" ? "unknown" : opts.landed, prs: [{ number: 99, base: opts.landed === "landed-elsewhere" ? "feat/a" : "main", merged: true, open: false }] }),
     childBaseRewritten: async () => false,
     landingCommits: async () => [DEAD_END_CUT],
@@ -3108,6 +3109,30 @@ test("pr.merge #1777: a redelivery of the job that escalated a legacy intent (co
     // The operator's reply arrives as a NEW job: the escalation no longer holds it.
     const reply = (await handler({ ...DEAD_END_JOB, jobKey: "43" }, app)) as Record<string, unknown>;
     assertEquals(String(reply.question ?? "").includes("older merge loop"), false);
+  });
+});
+
+test("pr.merge #1777: an operator repair (force-push H1 -> H2) then reply is acknowledged once; a later head change re-escalates (full-length SHAs)", async () => {
+  await withGithub(mergifyRoutes, async () => {
+    const { app, stores } = fakeApp();
+    stores.merges.push({ id: 1, pr_key: "acme/widgets#7", method: "base-guard", outcome: "dead-end-intent", detail: LEGACY_INTENT });
+    const retargets: string[] = [];
+    let head = "1".repeat(40);
+    const handler = deadEndHandler({ landed: "unknown", compare: "diverged", base: "main", head: () => head }, retargets);
+    const first = (await handler({ ...DEAD_END_JOB, jobKey: "60" }, app)) as Record<string, unknown>;
+    assertEquals(String(first.question).includes("older merge loop"), true);
+    // The operator repairs the head, then replies: the reply job honours the acknowledgment.
+    head = "2".repeat(40);
+    const reply = (await handler({ ...DEAD_END_JOB, jobKey: "61" }, app)) as Record<string, unknown>;
+    assertEquals(String(reply.question ?? "").includes("older merge loop"), false);
+    // A redelivery of the reply job at the same head stays released.
+    const redelivered = (await handler({ ...DEAD_END_JOB, jobKey: "61" }, app)) as Record<string, unknown>;
+    assertEquals(String(redelivered.question ?? "").includes("older merge loop"), false);
+    // A LATER head change (no operator in the loop) reopens the recovery and escalates again.
+    head = "3".repeat(40);
+    const later = (await handler({ ...DEAD_END_JOB, jobKey: "62" }, app)) as Record<string, unknown>;
+    assertEquals(String(later.question).includes("older merge loop"), true);
+    assertEquals(retargets, []);
   });
 });
 
