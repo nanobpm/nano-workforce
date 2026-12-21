@@ -5,7 +5,7 @@ import handler, { routeScopeQuestion } from "../workers/persist-escalation/worke
 import { withScopeRuling } from "../workers/escalation-steward-collect/worker.ts";
 import { adjudicationFingerprint, matchAdjudication, type PrAdjudicationRow } from "./adjudications.ts";
 import { mayAutoReplayAdjudication } from "./scopeDecision.ts";
-import { parseScopeRulingMarker, parseScopeRulingRequest, scopeAdjudicationFingerprint, scopeMaterialFingerprint, scopeRulingQuestion } from "./scopeRuling.ts";
+import { parseScopeRulingMarker, parseScopeRulingRequest, scopeAdjudicationFingerprint, scopeMaterialFingerprint, scopeRulingQuestion, stripScopeRulingMarkers } from "./scopeRuling.ts";
 
 const base = { issue: 12, remainder: "The CLI half (`nwf scope`) is deferred.", evidence: ["CLI command `nwf scope`", "Docs page for scope"] };
 const q = (req = base, lead = "may this close #12?") => scopeRulingQuestion({ repo: "o/r", prNumber: 5, prUrl: "https://github.com/o/r/pull/5", lead, req });
@@ -221,4 +221,21 @@ test("signed numbers and colon-labelled clauses are material (review r4995882874
   assertEquals(key("min >= -10 C") === key("min >= 10 C"), false, "a minus sign is material in the remainder");
   assertEquals(key("Windows: CLI; Linux: database migration") === key("Windows: database migration; Linux: CLI"), false, "a platform label stays with its deliverable");
   assertEquals(key("-foo- deferred"), key("foo deferred"), "dash formatting is still wording-only");
+});
+
+test("literal asterisks, fractional thresholds, label associations and nested markers are material (review r4995965961 / r4995965976 / r4995965998 / r4995966014)", () => {
+  const key = (remainder: string) => scopeMaterialFingerprint({ issue: 7, remainder, evidence: [] });
+  const ev = (e: string) => scopeMaterialFingerprint({ issue: 7, remainder: "x deferred", evidence: [e] });
+  assertEquals(key("Scan src/*.ts files") === key("Scan src/.ts files"), false, "a glob asterisk is material");
+  assertEquals(key("Support int* arguments") === key("Support int arguments"), false, "a pointer asterisk is material");
+  assertEquals(ev("Support int* arguments") === ev("Support int arguments"), false, "asterisk material in evidence");
+  assertEquals(key("**CLI** flag deferred"), key("CLI flag deferred"), "bold emphasis is wording-only");
+  assertEquals(key("*CLI* flag deferred"), key("CLI flag deferred"), "italic emphasis is wording-only");
+  assertEquals(key("latency <= .5 ms deferred") === key("latency <= 5 ms deferred"), false, "a leading decimal point is material");
+  assertEquals(key("offset >= -.5 deferred") === key("offset >= .5 deferred"), false, "a signed fraction is material");
+  assertEquals(key("Windows: CLI and database migration; Linux: UI") === key("Windows: CLI; Linux: UI and database migration"), false, "a label qualifies every list item");
+  assertEquals(key("Windows: CLI and migration"), key("Windows: migration and CLI"), "reordering labelled items is wording-only");
+  const nested = "<!-- nwf:scope-rul<!-- nwf:scope-ruling x -->ing v=2 issue=12 material=aaaaaaaa -->";
+  assertEquals(stripScopeRulingMarkers(`CLI ${nested}`), "CLI", "nested markers are stripped until stable");
+  assertEquals(key(`CLI flag ${nested}`), key("CLI flag"));
 });

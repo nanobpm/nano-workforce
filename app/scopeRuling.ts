@@ -77,7 +77,15 @@ const FILLER = new Set(["a", "an", "the", "is", "are", "was", "were", "be", "bee
 const NEGATION = new Set(["not", "no", "never", "isnt", "arent", "wasnt", "werent", "wont", "isn't", "aren't", "wasn't", "weren't", "won't", "n't"]);
 
 function normText(s: string): string {
-  return s.normalize("NFKC").toLowerCase().replace(/[`*"“”]/gu, "").replace(/[‘’]/gu, "'");
+  // Only Markdown EMPHASIS asterisks are formatting (`**cli**`, `*cli*`); a literal `*` (`src/*.ts`,
+  // `int*`) is material and kept.
+  return s
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/\*\*(?=\S)([^*]*?\S)\*\*/gu, "$1")
+    .replace(/(^|[\s(])\*(?=[^\s*])([^*]*?[^\s*])\*(?=$|[\s).,;:!?])/gu, "$1$2")
+    .replace(/[`"“”]/gu, "")
+    .replace(/[‘’]/gu, "'");
 }
 
 /** One clause as an ORDERED token sequence: filler dropped, negation canonicalised, every other token
@@ -91,10 +99,11 @@ function clauseKey(clause: string): string {
     .replace(/≥/gu, ">=")
     .replace(/≠/gu, "!=")
     .replace(/(<=|>=|!=|==|<>|=>|<|>|=|%)/gu, " $1 ");
-  // `+` is an identifier character (C vs C++), as are `#`, `/`, `.`, `_`, `'`, `-`.
-  for (const raw of spaced.split(/\s+|[^\p{L}\p{N}/#._'+<>=!%-]+/u)) {
-    // A leading minus before a digit is a SIGN (`>= -10` vs `>= 10`), not formatting: keep it.
-    const t = raw.replace(/^(?:[._']|-(?!\p{N}))+|[._'-]+$/gu, "");
+  // `+` is an identifier character (C vs C++), as are `#`, `/`, `.`, `_`, `'`, `-`, and a literal `*`.
+  for (const raw of spaced.split(/\s+|[^\p{L}\p{N}/#._'+*<>=!%-]+/u)) {
+    // A leading minus or decimal point before a digit is a SIGN / fraction (`>= -10`, `.5`, `-.5`), not
+    // formatting: keep it.
+    const t = raw.replace(/^(?:[_']|\.(?!\p{N})|-(?!\.?\p{N}))+|[._'-]+$/gu, "");
     if (t === "" || FILLER.has(t)) continue;
     out.push(NEGATION.has(t) ? "not" : t);
   }
@@ -118,9 +127,14 @@ function clauses(text: string): string[] {
       out.push(whole);
       continue;
     }
-    for (const part of sentence.split(/,+(?:\s|$)|\s(?:and|while|but|plus|as well as)\s/u)) {
+    // A colon label (`Windows: CLI and migration`) qualifies EVERY list item after it, so each split
+    // item keeps its label — moving a deliverable between labels changes the key.
+    const labelled = /^([^:]*\S)\s*:\s+(.*)$/su.exec(sentence);
+    const label = labelled ? clauseKey(labelled[1]) : "";
+    const body = labelled && label !== "" ? labelled[2] : sentence;
+    for (const part of body.split(/,+(?:\s|$)|\s(?:and|while|but|plus|as well as)\s/u)) {
       const k = clauseKey(part);
-      if (k !== "") out.push(k);
+      if (k !== "") out.push(label !== "" && labelled ? `${label} : ${k}` : k);
     }
   }
   return out;
@@ -158,7 +172,15 @@ export function scopeRulingMarker(req: ScopeRulingRequest): string {
 
 /** Remove any (possibly forged) scope-ruling marker from untrusted text. */
 export function stripScopeRulingMarkers(text: string): string {
-  return text.replace(ANY_MARKER_RE, "").trim();
+  // Strip until stable: a nested forgery (`<!-- nwf:scope-rul<!-- … -->ing … -->`) re-forms a marker
+  // after a single pass.
+  let prev: string;
+  let out = text;
+  do {
+    prev = out;
+    out = out.replace(ANY_MARKER_RE, "");
+  } while (out !== prev);
+  return out.trim();
 }
 
 /** Parse the marker from a scope escalation question. Only a question carrying the canonical
