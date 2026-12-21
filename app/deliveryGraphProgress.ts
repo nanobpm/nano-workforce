@@ -508,8 +508,13 @@ export function waitProbeNodeElement(nodeElement: unknown, waitEls: ReadonlySet<
 }
 
 function byKeyDesc(a: ElementInstanceFact, b: ElementInstanceFact): number {
-  const ka = keyOrder(a.elementInstanceKey);
-  const kb = keyOrder(b.elementInstanceKey);
+  return compareKeysDesc(a.elementInstanceKey, b.elementInstanceKey);
+}
+
+/** Newest-first by numeric engine key; an unparseable key sorts last. */
+function compareKeysDesc(a: string, b: string): number {
+  const ka = keyOrder(a);
+  const kb = keyOrder(b);
   if (ka === null || kb === null) return ka === null ? (kb === null ? 0 : 1) : -1;
   return ka > kb ? -1 : ka < kb ? 1 : 0;
 }
@@ -675,22 +680,25 @@ export async function readEngineFacts(
   // its result to the child ROOT — re-scoped here onto the re-keyed `<el>_lastAttempt` instance.
   const waitProbeChildren = (async () => {
     const waitEls = new Set(nodes.filter((n) => n.kind === "wait").map((n) => n.element));
-    if (waitEls.size === 0) return new Map<string, string[]>();
+    if (waitEls.size === 0) return new Map<string, string>();
     const rows = page(await limited(() => engine.searchProcessInstances({ parentProcessInstanceKey: pik, processDefinitionId: WAIT_PROBE_PROCESS_ID })));
-    const byNode = new Map<string, string[]>();
-    await Promise.all(
-      rows.map(async (child) => {
-        const ck = String(child.processInstanceKey);
-        const ne = page(await limited(() => engine.searchVariables({ processInstanceKey: ck, scopeKey: ck, name: "nodeElement" })))[0];
-        const el = waitProbeNodeElement(ne?.value, waitEls);
-        if (el === null) return;
-        byNode.set(el, [...(byNode.get(el) ?? []), ck]);
-      }),
-    );
+    // PR #1839 review: a re-armed wait leaves one child per generation and the NEWEST one wins, so walk the
+    // children newest-first (numeric instance key) and keep only the first child seen per node. Stop as soon
+    // as every wait node is attributed: historical generations are never read, so a history-heavy run
+    // cannot spend the call budget before the active child's probe result and incidents are reached.
+    const ordered = rows.map((r) => String(r.processInstanceKey)).sort((a, b) => compareKeysDesc(a, b));
+    const byNode = new Map<string, string>();
+    for (const ck of ordered) {
+      if (byNode.size === waitEls.size) break;
+      const ne = page(await limited(() => engine.searchVariables({ processInstanceKey: ck, scopeKey: ck, name: "nodeElement" })))[0];
+      const el = waitProbeNodeElement(ne?.value, waitEls);
+      if (el !== null && !byNode.has(el)) byNode.set(el, ck);
+    }
     return byNode;
   })();
   const readWaitProbeChildren = async (el: string) => {
-    for (const ck of (await waitProbeChildren).get(el) ?? []) {
+    const ck = (await waitProbeChildren).get(el);
+    if (ck !== undefined) {
       // PR #1839 review: never one unfiltered (paged) history read — every poll adds probe/gateway/timer
       // rows, so a long wait would page its loop or last attempt out. Read the ACTIVE elements, plus the
       // two singleton scopes (`probe-loop`, `probe-last-attempt`) by exact element id.

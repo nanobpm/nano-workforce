@@ -915,3 +915,56 @@ test("waitProbeNodeElement only attributes a child to one of the graph's own wai
   assert.equal(waitProbeNodeElement(JSON.stringify("n3"), els), null);
   assert.equal(waitProbeNodeElement(undefined, els), null);
 });
+
+// PR #1839 review: repeated Continue re-arms leave one wait-probe child per generation. Only the NEWEST
+// child (numeric key) is read, so 30 historical children returned first cannot exhaust the call budget
+// before the active child's probe result and incident are reached.
+test("a history-heavy wait reads only the newest wait-probe child", async () => {
+  const OLD = Array.from({ length: 30 }, (_, i) => String(100 + i));
+  const NEW = "9000";
+  const parent: ElementInstanceFact[] = [
+    { elementId: "n2", elementInstanceKey: "4", state: "ACTIVE" },
+    { elementId: "n2_probeLoop", elementInstanceKey: "5", state: "ACTIVE" },
+  ];
+  const childCalls = new Set<string>();
+  const loopOf = (ck: string) => `${ck}1`;
+  const base = pagedEngine({ elements: parent, variables: [] });
+  const engine = {
+    ...base,
+    searchProcessInstances: async (f: { parentProcessInstanceKey?: string; processDefinitionId?: string } = {}) =>
+      f.parentProcessInstanceKey === PIK
+        ? f.processDefinitionId === "wait-probe"
+          ? [...OLD, NEW].map((k) => ({ processInstanceKey: k, state: k === NEW ? "ACTIVE" : "COMPLETED" }))
+          : []
+        : [{ state: "ACTIVE" }],
+    searchElementInstances: async (f: { processInstanceKey?: string; elementId?: string; state?: string } = {}) => {
+      const ck = f.processInstanceKey ?? "";
+      if (ck !== PIK) {
+        childCalls.add(ck);
+        const live = ck === NEW;
+        const loop: ElementInstanceFact = { elementId: "probe-loop", elementInstanceKey: loopOf(ck), state: live ? "ACTIVE" : "TERMINATED" };
+        return (f.elementId === undefined || f.elementId === "probe-loop") && (f.state === undefined || loop.state === f.state) ? [loop] : [];
+      }
+      return base.searchElementInstances(f);
+    },
+    searchVariables: async (f: { processInstanceKey?: string; scopeKey?: string; name?: string } = {}) => {
+      const ck = f.processInstanceKey ?? "";
+      if (ck === PIK) return base.searchVariables(f);
+      if (f.name === "nodeElement") return [{ name: "nodeElement", value: JSON.stringify("n2"), scopeKey: ck }];
+      childCalls.add(ck);
+      if (f.scopeKey !== loopOf(ck)) return [];
+      return [
+        { name: "ready", value: "false", scopeKey: loopOf(ck) },
+        { name: "detail", value: JSON.stringify(ck === NEW ? "newest" : "stale"), scopeKey: loopOf(ck) },
+      ];
+    },
+    searchIncidents: async (f: { processInstanceKey?: string } = {}) =>
+      f.processInstanceKey === NEW ? [{ incidentKey: "inc-new", elementId: "probe" }] : [],
+  };
+  const read = await readEngineFacts(engine, PIK, NODES);
+  const landed = deriveNodeProgress({ nodes: NODES, processInstanceKey: PIK, ...read }).find((n) => n.id === "landed");
+  assert.deepEqual(landed?.lastProbe, { ready: false, detail: "newest", observed: null });
+  assert.equal(landed?.incident?.incidentKey, "inc-new");
+  assert.deepEqual([...childCalls], [NEW]);
+  assert.equal(read.truncated, false);
+});
