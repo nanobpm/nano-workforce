@@ -40,9 +40,18 @@ export function issueHostKey(db: HostKeyDb, host: string, nowMs: number, opts: {
   const held = db.all("SELECT 1 FROM host_identity_keys WHERE host = ?", [host]).length > 0;
   if (held && !opts.rotate) return { ok: false, reason: "already-issued" };
   const key = randomBytes(32).toString("base64url");
+  const params = [host, hashKey(key), new Date(nowMs).toISOString()];
+  if (!opts.rotate) {
+    // Non-rotating issue must never replace a key: a concurrent issuer that raced past the SELECT
+    // above inserts nothing here, so it reports `already-issued` instead of silently cutting off the
+    // key the other issuer just printed.
+    const changes = db.run("INSERT INTO host_identity_keys (host, key_hash, issued_at) VALUES (?, ?, ?) ON CONFLICT(host) DO NOTHING", params).changes;
+    if (Number(changes) === 0) return { ok: false, reason: "already-issued" };
+    return { ok: true, key, rotated: false };
+  }
   db.run(
     "INSERT INTO host_identity_keys (host, key_hash, issued_at) VALUES (?, ?, ?) ON CONFLICT(host) DO UPDATE SET key_hash = excluded.key_hash, issued_at = excluded.issued_at",
-    [host, hashKey(key), new Date(nowMs).toISOString()],
+    params,
   );
   return { ok: true, key, rotated: held };
 }

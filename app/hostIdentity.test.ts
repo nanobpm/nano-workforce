@@ -46,3 +46,13 @@ test("a revoked key no longer authenticates; the host can be re-provisioned", ()
   assert(again.ok);
   assertEquals(authenticateHostKey(db, again.key), "worker-1");
 });
+
+test("a concurrent non-rotating issue never replaces a key another issuer just printed", () => {
+  const db = hostMemoryDb(["worker-1"]);
+  const first = issueHostKey(db, "worker-1", NOW);
+  assert(first.ok);
+  // A racing issuer whose existence check ran before the first insert landed: it sees no row.
+  const stale = { all: (sql: string, params: string[]) => (sql.includes("SELECT 1") ? [] : db.all(sql, params)), run: (sql: string, params: string[]) => db.run(sql, params) };
+  assertEquals(issueHostKey(stale, "worker-1", NOW), { ok: false, reason: "already-issued" });
+  assertEquals(authenticateHostKey(db, first.key), "worker-1");
+});

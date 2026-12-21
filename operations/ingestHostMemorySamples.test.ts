@@ -67,6 +67,14 @@ test("ingest requires the worker ingest secret", async () => {
   assertEquals(count(db), 0);
 });
 
+test("the shared secret stays required even with a valid per-host key (issue #1833)", async () => {
+  const db = hostMemoryDb();
+  const key = await keyFor(db);
+  assertEquals(((await handler(input({ samples: [good()] }, null, key) as never, app(db))) as Res).status, 401);
+  assertEquals(((await handler(input({ samples: [good()] }, "wrong", key) as never, app(db))) as Res).status, 401);
+  assertEquals(count(db), 0);
+});
+
 test("ingest rejects a body that is not a batch, or an oversized batch", async () => {
   const db = hostMemoryDb();
   const key = await keyFor(db);
