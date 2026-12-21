@@ -2583,7 +2583,9 @@ function commitsFetch(commitPages: unknown[], events: unknown = timeline(0), sta
     return Promise.resolve(new Response(JSON.stringify(commitPages[page - 1] ?? []), { status: 200 }));
   };
 }
-const timeline = (n: unknown) => ({ data: { repository: { pullRequest: { timelineItems: { totalCount: n } } } } });
+// `totalCount` ignores `itemTypes` (it counts every timeline item), so fixtures carry a large unfiltered
+// total: only `filteredCount` may decide a rewrite.
+const timeline = (n: unknown) => ({ data: { repository: { pullRequest: { timelineItems: { totalCount: 37, filteredCount: n } } } } });
 const shaN = (i: number) => i.toString(16).padStart(40, "0");
 const commitPage = (from: number, n: number) => Array.from({ length: n }, (_, i) => ({ sha: shaN(from + i) }));
 
@@ -2637,6 +2639,17 @@ test("#1777 prBaseRewritten: reads BaseRefForcePushedEvent from the GraphQL time
   assertEquals(await withTokenFetch(f as typeof fetch, () => prBaseRewritten("o/r", 1, "t")), true);
   assertEquals(seen, ["BASE_REF_FORCE_PUSHED_EVENT"]);
   assertEquals(await withTokenFetch(timelineFetch(() => timeline(0)) as typeof fetch, () => prBaseRewritten("o/r", 1, "t")), false);
+});
+
+test("#1777 prBaseRewritten / prHeadRewritten: query filteredCount; an unfiltered totalCount is never a rewrite", async () => {
+  const queries: string[] = [];
+  const f = async (_u: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    queries.push(String(JSON.parse(String(init?.body ?? "{}")).query ?? ""));
+    return new Response(JSON.stringify({ data: { repository: { pullRequest: { timelineItems: { totalCount: 12, filteredCount: 0 } } } } }), { status: 200 });
+  };
+  assertEquals(await withTokenFetch(f as typeof fetch, () => prBaseRewritten("o/r", 1, "t")), false);
+  assertEquals(await withTokenFetch(f as typeof fetch, () => prHeadRewritten("o/r", 1, "t")), false);
+  for (const q of queries) assertEquals(/\{filteredCount\}/.test(q) && !q.includes("totalCount"), true);
 });
 
 test("#1777 prBaseRewritten / prHeadRewritten: unreadable timeline fails closed", async () => {

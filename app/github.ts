@@ -3153,12 +3153,12 @@ async function prRefRewritten(
 ): Promise<boolean | null> {
   // The REST issue-events API surfaces only HEAD force-pushes, never base ones, so a REST read would
   // answer `false` for a rewritten base and let dropped parent commits replay (issue #1777 review).
-  // The GraphQL timeline carries BOTH event types; `totalCount` over the filtered timeline needs no
-  // pagination, so absence is proven by a single read. Anything unreadable fails closed (`null`).
+  // The GraphQL timeline carries BOTH event types; `filteredCount` (NOT `totalCount`, which ignores
+  // `itemTypes` and counts every timeline item) over the filtered timeline needs no pagination, so absence is proven by a single read. Anything unreadable fails closed (`null`).
   const itemType = event === "head_ref_force_pushed" ? "HEAD_REF_FORCE_PUSHED_EVENT" : "BASE_REF_FORCE_PUSHED_EVENT";
   const [owner, name] = repo.split("/");
   if (!owner || !name) return null;
-  const query = `query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){timelineItems(itemTypes:[${itemType}]){totalCount}}}}`;
+  const query = `query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){timelineItems(itemTypes:[${itemType}]){filteredCount}}}}`;
   let payload: unknown;
   if (await useGh()) {
     payload = JSON.parse(
@@ -3178,7 +3178,7 @@ async function prRefRewritten(
   } else {
     return null;
   }
-  const count = dig(payload, ["data", "repository", "pullRequest", "timelineItems", "totalCount"]);
+  const count = dig(payload, ["data", "repository", "pullRequest", "timelineItems", "filteredCount"]);
   if (typeof count !== "number" || !Number.isInteger(count) || count < 0) return null;
   return count > 0;
 }
