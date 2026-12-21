@@ -1082,11 +1082,13 @@ test("issue #1623 review: inactive `collected` sweeps (released pre-upgrade or l
     const res = await collectFriction({ data, engine: empty, sweepKey: "S2", now: new Date(s2Now), config: CONFIG, baseUrl: "http://h" });
     assertEquals(res.status, "collected");
     assertEquals(res.signalCount, 2);
-    assertEquals(res.windowStart, "2025-12-01T00:00:00.000Z", "the returned window spans the adopted sweeps");
+    // Issue #1831: the analysis start reaches back to the oldest ADOPTED SIGNAL (not an inherited row start);
+    // both adopted signals are newer than the fresh start here, so it is the fresh start.
+    assertEquals(res.windowStart, "2025-12-31T13:01:00.000Z", "the returned window spans the adopted signals");
     const rows = new Map(data.source().db.all<{ sweep_key: string; status: string; window_start: string }>("SELECT sweep_key, status, window_start FROM friction_sweeps").map((r) => [r.sweep_key, r]));
     assertEquals(rows.get("OLD")?.status, "resumed");
     assertEquals(rows.get("EXP")?.status, "resumed");
-    assertEquals(rows.get("S2")?.window_start, "2025-12-01T00:00:00.000Z", "the persisted window spans the adopted sweeps");
+    assertEquals(rows.get("S2")?.window_start, "2025-12-31T13:01:00.000Z", "the persisted window spans the adopted signals");
 
     // S2 times out too (left `collected`, lease expired): S3 adopts it and keeps the ORIGINAL start.
     // Meanwhile LIVE holds an unexpired lease while still `collected`: it must not be adopted.
@@ -1095,7 +1097,7 @@ test("issue #1623 review: inactive `collected` sweeps (released pre-upgrade or l
     await insertSignal(data, "live", "fp-live", "2026-01-02T00:30:00.000Z", "LIVE");
     assertEquals((await acquireLease(data, empty, "LIVE", liveAt, CONFIG.leaseMs)).acquired, true);
     const res3 = await collectFriction({ data, engine: empty, sweepKey: "S3", now: liveAt, config: CONFIG, baseUrl: "http://h" });
-    assertEquals(res3.windowStart, "2025-12-01T00:00:00.000Z", "a second timeout keeps the original analysis start");
+    assertEquals(res3.windowStart, "2026-01-01T03:00:00.000Z", "a second timeout still reaches back to the oldest adopted signal");
     assertEquals(res3.signalCount, 2);
     assert(!res3.digest.includes("fp-live"), res3.digest);
     const after = new Map(data.source().db.all<{ sweep_key: string; status: string }>("SELECT sweep_key, status FROM friction_sweeps").map((r) => [r.sweep_key, r.status]));
@@ -1427,5 +1429,40 @@ test("a re-mark during the in-flight reopen leaves the new revision pending; the
     assertEquals(next.verified, [9]);
     assertEquals(calls, ["comment:9", "reopen:9", "comment:9", "close:9"]);
     assertEquals(states.get(9)?.state, "closed");
+  });
+});
+
+// Issue #1831 review: an aged-out carried signal keeps its evidence for the fix check.
+async function insertExpired(data: DataLayer, id: string, fp: string, occurredAt: string): Promise<void> {
+  await data
+    .open()
+    .exec(
+      "INSERT INTO friction_expired_signals (id, kind, sweep_key, expired_at, fingerprint, run_key, run_url, occurred_at) VALUES (?, 'tool_error', 'S9', '2026-12-17T11:00:00.000Z', ?, ?, ?, ?)",
+      [id, fp, `pi:${id}`, `https://example.com/run/${id}`, occurredAt],
+    );
+}
+
+test("review: an expired covered signal after the deploy still reopens the issue", async () => {
+  await withData(async (data) => {
+    await recordIssueSignals(data, CONFIG.repo, 9, ["fp"]);
+    await markFixed(data, { repo: CONFIG.repo, issue: 9, version: "v1.2.0", deployedAt: "2026-12-17T06:00:00Z" });
+    await insertExpired(data, "gone", "fp", "2026-12-17T08:15:00.000Z");
+    const { github, calls, states } = githubStub();
+    states.set(9, { state: "closed", stateReason: "completed" });
+    const res = await checkFixes({ data, github, repo: CONFIG.repo, verifyRuns: 0, leaseHeld: HELD, now: new Date("2026-12-17T12:00:00Z") });
+    assertEquals(res.regressed, [9]);
+    assertEquals(calls, ["comment:9", "reopen:9"]);
+  });
+});
+
+test("review: an expired unclassified signal after the deploy withholds verification", async () => {
+  await withData(async (data) => {
+    await recordIssueSignals(data, CONFIG.repo, 9, ["fp"]);
+    await markFixed(data, { repo: CONFIG.repo, issue: 9, version: "v1.2.0", deployedAt: "2026-12-17T06:00:00Z" });
+    await insertExpired(data, "other", "other-fp", "2026-12-17T08:15:00.000Z");
+    const { github, calls } = githubStub();
+    const res = await checkFixes({ data, github, repo: CONFIG.repo, verifyRuns: 0, leaseHeld: HELD, now: new Date("2026-12-17T12:00:00Z") });
+    assertEquals(res.pending, [9]);
+    assertEquals(calls, []);
   });
 });
