@@ -626,7 +626,7 @@ export async function retireTerminalReviewWait(
     }
     // No intent: re-confirm CLOSED with a fresh read (PR #1791 review) — recovery may have reopened the PR
     // and settled its intent since the read above. Open/unreadable never authorises retirement.
-    const gone = await closedPrIsGone(data, pr.pr_key, async () => classifyPrLiveness(await fetchPrState(pr.repo, pr.number, token, { fresh: true })) === "closed").catch(() => false);
+    const gone = await closedPrIsGone(data, pr.pr_key, async () => classifyPrLiveness(await fetchPrState(pr.repo, pr.number, token, { fresh: true })) === "closed", pr.process_key == null ? undefined : String(pr.process_key)).catch(() => false);
     // Not gone is NOT open (PR #1791 review): an intent may have appeared or the re-read failed — wait.
     if (!gone) return null;
   }

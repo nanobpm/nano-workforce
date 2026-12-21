@@ -289,6 +289,10 @@ export function classifyOpenObservation(intent: CloseIntent | null, nowMs: numbe
  * that changed since the sample, settles nothing: the evidence is kept for the next pass. */
 export async function observeOpen(data: Db, prKey: string, confirmOpen: () => Promise<boolean>, nowMs: number = Date.now()): Promise<OpenObservation> {
   const obs = classifyOpenObservation(await readCloseIntent(data, prKey), nowMs);
+  if (obs.kind === "none") {
+    await revokeStaleTerminalClaim(data, prKey, confirmOpen, nowMs);
+    return obs;
+  }
   if (obs.kind !== "nudged" && obs.kind !== "never-closed") return obs;
   if (!(await confirmOpen().catch(() => false))) return { kind: "in-flight", intent: obs.intent };
   const i = obs.intent;
@@ -306,6 +310,26 @@ export async function observeOpen(data: Db, prKey: string, confirmOpen: () => Pr
     return await data.open().exec(`DELETE FROM "${CLOSE_INTENT_TABLE}" WHERE ${where}`, params);
   });
   return (res?.changed ?? 0) > 0 ? obs : { kind: "in-flight", intent: i };
+}
+
+/** Revokes the CURRENT owner's terminal claim when its retirement evidently never finished (PR #1791
+ * review): the PR is confirmed OPEN again, the owner is still live, and the claim is older than the close
+ * lease. A caller that committed the claim but crashed before retiring the run would otherwise leave that
+ * live owner with a permanent veto on `requestClose`. The lease keeps an in-flight retirement (seconds
+ * after its claim) from racing a new close; the delete is re-checked in the serialized transition queue. */
+async function revokeStaleTerminalClaim(data: Db, prKey: string, confirmOpen: () => Promise<boolean>, nowMs: number): Promise<void> {
+  const cutoff = new Date(nowMs - CLOSE_REQUEST_LEASE_MS).toISOString();
+  const live = LIVE_OWNER;
+  const where = `"pr_key" = ? AND "requested_at" <= ? AND "request_id" = (SELECT ${TERMINAL_CLAIM_ID} FROM "pull_requests" p WHERE p."pr_key" = ?) AND NOT EXISTS (SELECT 1 FROM "${live.trackingRelation}" t WHERE t."pr_key" = ? AND t."derived_status" IN (${live.terminalStatuses.map(() => "?").join(", ")}))`;
+  const params = [prKey, cutoff, prKey, prKey, ...live.terminalStatuses];
+  const stale = await data.open().query(`SELECT 1 FROM "${CLOSE_ATTEMPT_TABLE}" WHERE ${where}`, params);
+  if (stale.length === 0) return;
+  if (!(await confirmOpen().catch(() => false))) return;
+  await serialSection(async () => {
+    bumpEpoch();
+    if ((await readCloseIntent(data, prKey)) !== null) return;
+    await data.open().exec(`DELETE FROM "${CLOSE_ATTEMPT_TABLE}" WHERE ${where}`, params);
+  });
 }
 
 /** What a CLOSED read of the PR means. `reopen`: nwf closed it and owes a reopen. `unknown`: nwf asked to

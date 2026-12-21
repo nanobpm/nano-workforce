@@ -445,7 +445,7 @@ export function makeHandler(deps: {
       // Fenced against a close intent committed during the re-read (PR #1791 review): the ONE shared
       // transition-fenced gate decides, so nwf's own in-flight close never abandons the owner.
       const reconfirm = async () => classifyPrLiveness(await confirmPrState(repo, prNumber).catch(() => null)) === "closed";
-      const gone = ownerLive ? await closedPrIsGone(app.data, prKey, reconfirm) : await reconfirm();
+      const gone = ownerLive ? await closedPrIsGone(app.data, prKey, reconfirm, jobKey === "" ? undefined : jobKey) : await reconfirm();
       if (!gone) return { mergeStatus: "retry", mergeCooldown: true };
     }
     if (nwfClosedHead !== null) {

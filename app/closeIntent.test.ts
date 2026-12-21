@@ -528,3 +528,26 @@ test("closeIntent: an older completion records its head when the newer attempt n
   assertEquals(await completeNudge(data, KEY, "h1", ["closed-observed"], "A"), true);
   assertEquals(pr(KEY)?.fresh_head_run_head, "h1");
 });
+
+// PR #1791 review: a terminal claim whose retirement never finished (the run is still live and its PR is
+// OPEN again past the lease) is revoked, so the live owner can nudge again; a fresh claim is kept.
+test("observeOpen: a stale terminal claim for a still-live owner is revoked on a confirmed OPEN", async () => {
+  const { data } = closeIntentDb([{ pr_key: KEY, process_key: "p1" }]);
+  assertEquals(await closedPrIsGone(data, KEY, async () => true, "p1"), true);
+  assertEquals((await observeOpen(data, KEY, OPEN)).kind, "none");
+  assertEquals(await requestClose(data, KEY, "h1"), false, "an in-flight retirement keeps its claim");
+  assertEquals((await observeOpen(data, KEY, async () => false, Date.now() + CLOSE_REQUEST_LEASE_MS + 1)).kind, "none");
+  assertEquals(await requestClose(data, KEY, "h1"), false, "an unconfirmed OPEN revokes nothing");
+  await observeOpen(data, KEY, OPEN, Date.now() + CLOSE_REQUEST_LEASE_MS + 1);
+  assertEquals(await requestClose(data, KEY, "h1"), true, "the stale claim was revoked");
+});
+
+test("observeOpen: a terminal owner's claim is never revoked", async () => {
+  const { data } = closeIntentDb([{ pr_key: KEY, process_key: "p1" }]);
+  assertEquals(await closedPrIsGone(data, KEY, async () => true, "p1"), true);
+  const dead = closeIntentDb([{ pr_key: KEY, process_key: "p1", status: "abandoned" }]);
+  assertEquals(await closedPrIsGone(dead.data, KEY, async () => true, "p1"), true);
+  await observeOpen(dead.data, KEY, OPEN, Date.now() + CLOSE_REQUEST_LEASE_MS + 1);
+  const tomb = await dead.data.open().query(`SELECT 1 FROM "${CLOSE_ATTEMPT_TABLE}" WHERE "request_id" LIKE 'terminal:%'`, []);
+  assertEquals(tomb.length, 1);
+});
