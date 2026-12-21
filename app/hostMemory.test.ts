@@ -1,0 +1,200 @@
+// Tests for host memory telemetry (issue #1824): validation, identity binding, duplicates, spacing,
+// retention, freshness, gap-preserving buckets and the producer fixture's conformance.
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+import { assert, assertEquals } from "#test-assert";
+import { hostMemoryDb } from "../test/hostMemoryDb.ts";
+import {
+  bucketHostMemory,
+  HOST_MEMORY_RETENTION_MS,
+  hostFreshness,
+  hostMemorySummary,
+  ingestHostMemorySamples,
+  parseHostMemoryRange,
+  pruneHostMemory,
+  validateHostMemorySample,
+} from "./hostMemory.ts";
+
+const NOW = Date.parse("2026-12-21T08:00:00.000Z");
+
+function sample(over: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    version: 1,
+    host: "worker-1",
+    sampledAt: "2026-12-21T07:59:00.000Z",
+    source: "c8ctl-plugin-nano",
+    totalBytes: 16_000,
+    availableBytes: 4_000,
+    workerTreeRssBytes: 6_000,
+    workerCount: 3,
+    missingWorkerCount: 0,
+    swapUsedBytes: 100,
+    swapInBytesPerSec: 0,
+    swapOutBytesPerSec: 12.5,
+    pressure: "warning",
+    pressureSource: "linux-psi",
+    ...over,
+  };
+}
+
+const at = (minAgo: number) => new Date(NOW - minAgo * 60_000).toISOString();
+
+test("a valid v1 sample is accepted and its timestamp normalised", () => {
+  const v = validateHostMemorySample(sample({ sampledAt: "2026-12-21T07:59:00Z" }), NOW);
+  assert(v.ok);
+  assertEquals(v.sample.sampledAt, "2026-12-21T07:59:00.000Z");
+});
+
+test("malformed samples are rejected with a reason", () => {
+  const bad: [Record<string, unknown>, RegExp][] = [
+    [sample({ version: 2 }), /unsupported version/],
+    [sample({ pids: [1, 2] }), /unknown field pids/],
+    [sample({ command: "node worker.js" }), /unknown field command/],
+    [Object.fromEntries(Object.entries(sample()).filter(([k]) => k !== "swapUsedBytes")), /missing field swapUsedBytes/],
+    [sample({ host: "/var/run/host" }), /host/],
+    [sample({ sampledAt: "2026-12-21T07:59:00+01:00" }), /UTC ISO/],
+    [sample({ sampledAt: at(-10) }), /future/],
+    [sample({ sampledAt: new Date(NOW - HOST_MEMORY_RETENTION_MS - 1000).toISOString() }), /retention/],
+    [sample({ totalBytes: -1 }), /totalBytes/],
+    [sample({ workerTreeRssBytes: 1.5 }), /workerTreeRssBytes/],
+    [sample({ swapInBytesPerSec: Number.POSITIVE_INFINITY }), /swapInBytesPerSec/],
+    [sample({ swapOutBytesPerSec: "3" }), /swapOutBytesPerSec/],
+    [sample({ availableBytes: 20_000 }), /exceeds totalBytes/],
+    [sample({ missingWorkerCount: 4 }), /exceeds workerCount/],
+    [sample({ pressure: "high" }), /pressure must be/],
+    [sample({ pressureSource: null }), /pressureSource is required/],
+    [sample({ source: "Some Tool" }), /source/],
+  ];
+  for (const [raw, re] of bad) {
+    const v = validateHostMemorySample(raw, NOW);
+    assert(!v.ok, `expected rejection for ${JSON.stringify(raw)}`);
+    assert(re.test(v.error), `${v.error} !~ ${re}`);
+  }
+  assert(!validateHostMemorySample(null, NOW).ok);
+  assert(!validateHostMemorySample([], NOW).ok);
+});
+
+test("unsupported metrics are null, not zero", () => {
+  const v = validateHostMemorySample(sample({ swapInBytesPerSec: null, pressure: null, pressureSource: null, workerTreeRssBytes: null }), NOW);
+  assert(v.ok);
+  assertEquals(v.sample.swapInBytesPerSec, null);
+  assertEquals(v.sample.pressure, null);
+});
+
+test("ingest binds samples to enrolled worker hosts", () => {
+  const db = hostMemoryDb(["worker-1"]);
+  const r = ingestHostMemorySamples(db, [sample(), sample({ host: "intruder" })], NOW);
+  assertEquals(r.accepted, 1);
+  assertEquals(r.rejected.length, 1);
+  assertEquals(r.rejected[0]?.index, 1);
+  assert(/not an enrolled worker host/.test(r.rejected[0]?.error ?? ""));
+});
+
+test("a host recently seen by the capacity sampler counts as enrolled", () => {
+  const db = hostMemoryDb([]);
+  db.run("INSERT INTO capacity_host_samples (host, sampled_at, slots, idle_slots) VALUES ('worker-2', ?, 1, 1)", [at(60)]);
+  assertEquals(ingestHostMemorySamples(db, [sample({ host: "worker-2" })], NOW).accepted, 1);
+});
+
+test("duplicates per host/timestamp are ignored, and denser samples rejected", () => {
+  const db = hostMemoryDb();
+  assertEquals(ingestHostMemorySamples(db, [sample()], NOW).accepted, 1);
+  const again = ingestHostMemorySamples(db, [sample(), sample({ sampledAt: "2026-12-21T07:59:05.000Z" }), sample({ sampledAt: at(2) })], NOW);
+  assertEquals(again.accepted, 1);
+  assertEquals(again.duplicates, 1);
+  assertEquals(again.rejected.map((x) => x.index), [1]);
+  assertEquals(db.all<{ n: number }>("SELECT COUNT(*) AS n FROM host_memory_samples")[0]?.n, 2);
+});
+
+test("a mixed-version batch keeps its v1 samples", () => {
+  const db = hostMemoryDb();
+  const r = ingestHostMemorySamples(db, [sample({ version: 2, extra: 1 }), sample()], NOW);
+  assertEquals(r.accepted, 1);
+  assertEquals(r.rejected.map((x) => x.index), [0]);
+});
+
+test("retention prunes samples past the window", () => {
+  const db = hostMemoryDb();
+  ingestHostMemorySamples(db, [sample({ sampledAt: new Date(NOW - HOST_MEMORY_RETENTION_MS + 60_000).toISOString() }), sample()], NOW);
+  assertEquals(pruneHostMemory(db, NOW + 120_000), 1);
+  assertEquals(db.all<{ n: number }>("SELECT COUNT(*) AS n FROM host_memory_samples")[0]?.n, 1);
+});
+
+test("freshness: live, stale, offline", () => {
+  assertEquals(hostFreshness(at(1), NOW), "live");
+  assertEquals(hostFreshness(at(10), NOW), "stale");
+  assertEquals(hostFreshness(at(45), NOW), "offline");
+  assertEquals(hostFreshness(null, NOW), "offline");
+});
+
+test("ranges parse", () => {
+  assertEquals(parseHostMemoryRange(undefined), "24h");
+  assertEquals(parseHostMemoryRange("7d"), "7d");
+  assertEquals(parseHostMemoryRange("1y"), null);
+});
+
+test("buckets fold worst-case values and keep gaps null (never zero, never bridged)", () => {
+  const row = (minAgo: number, rss: number | null, avail: number, pressure: string | null, missing = 0) => ({
+    host: "worker-1",
+    sampled_at: at(minAgo),
+    source: "s",
+    total_bytes: 16_000,
+    available_bytes: avail,
+    worker_tree_rss_bytes: rss,
+    worker_count: 3,
+    missing_worker_count: missing,
+    swap_used_bytes: 0,
+    swap_in_bytes_per_sec: null,
+    swap_out_bytes_per_sec: 1,
+    pressure,
+    pressure_source: pressure ? "linux-psi" : null,
+  });
+  const pts = bucketHostMemory([row(9.5, 100, 900, "normal"), row(9.2, 300, 500, "critical"), row(1.5, 200, 700, null, 1)], NOW - 10 * 60_000, NOW, 60_000);
+  assertEquals(pts.length, 10);
+  assertEquals(pts[0]?.samples, 2);
+  assertEquals(pts[0]?.workerTreeRssBytesMax, 300); // the max sampled, never the sum
+  assertEquals(pts[0]?.availableBytesMin, 500);
+  assertEquals(pts[0]?.pressure, "critical");
+  assertEquals(pts[0]?.swapInBytesPerSecMax, null);
+  for (const gap of pts.slice(1, 8)) {
+    assertEquals(gap.samples, 0);
+    assertEquals(gap.workerTreeRssBytesMax, null);
+    assertEquals(gap.availableBytesMin, null);
+  }
+  assertEquals(pts[8]?.partial, true);
+  assertEquals(pts[8]?.pressure, null);
+});
+
+test("summary reports latest, current and peak sampled RSS, coverage and gaps per host", () => {
+  const db = hostMemoryDb(["worker-1", "worker-2"]);
+  ingestHostMemorySamples(
+    db,
+    [
+      sample({ sampledAt: at(50), workerTreeRssBytes: 9_000 }),
+      sample({ sampledAt: at(20), workerTreeRssBytes: 5_000, missingWorkerCount: 1 }),
+      sample({ sampledAt: at(1), workerTreeRssBytes: 7_000 }),
+      sample({ host: "worker-2", sampledAt: at(40) }),
+    ],
+    NOW,
+  );
+  const s = hostMemorySummary(db, { since: "1h", nowMs: NOW });
+  assertEquals(s.hosts.map((h) => [h.host, h.status]), [["worker-1", "live"], ["worker-2", "offline"]]);
+  const w1 = s.hosts[0];
+  assert(w1);
+  assertEquals(w1.currentWorkerTreeRssBytes, 7_000);
+  assertEquals(w1.peakWorkerTreeRssBytes, 9_000);
+  assertEquals(w1.peakAt, at(50));
+  assertEquals(w1.partialCoverage, true);
+  assertEquals(w1.sampledBuckets, 3);
+  assertEquals(w1.missingBuckets, w1.series.length - 3);
+  assertEquals(s.rssIsEstimate, true);
+  assertEquals(hostMemorySummary(db, { since: "1h", nowMs: NOW, host: "worker-2" }).hosts.length, 1);
+});
+
+test("the producer fixture conforms to the contract", () => {
+  const fixture = JSON.parse(readFileSync(new URL("../docs/fixtures/host-memory-v1.json", import.meta.url), "utf8"));
+  const db = hostMemoryDb(["worker-1"]);
+  const r = ingestHostMemorySamples(db, fixture.samples, Date.parse("2026-12-21T07:02:00.000Z"));
+  assertEquals(r.rejected, []);
+  assertEquals(r.accepted, fixture.samples.length);
+});

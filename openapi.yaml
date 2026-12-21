@@ -1941,6 +1941,87 @@ components:
         model: { type: object, additionalProperties: true }
         caveat: { type: string }
         collection: { $ref: "#/components/schemas/ComputeCollection" }
+    HostMemorySample:
+      type: object
+      description: "One hostMemory v1 sample (issue 1824, wire contract hostMemory.v1 in app/contracts.ts) — a simultaneous host measurement from a worker host's supervisor. Unsupported metrics are null, never zero. workerTreeRssBytes is the summed RSS of the live worker process trees at sampledAt — an ESTIMATE (shared pages are counted once per process)."
+      required: [version, host, sampledAt, source, totalBytes, availableBytes, workerTreeRssBytes, workerCount, missingWorkerCount, swapUsedBytes, swapInBytesPerSec, swapOutBytesPerSec, pressure, pressureSource]
+      properties:
+        version: { type: integer, enum: [1] }
+        host: { type: string, description: "The worker host (must be an enrolled worker host)." }
+        sampledAt: { type: string, description: "UTC ISO timestamp of the measurement." }
+        source: { type: string, description: "Producer token, e.g. c8ctl-plugin-nano." }
+        totalBytes: { type: integer, nullable: true }
+        availableBytes: { type: integer, nullable: true }
+        workerTreeRssBytes: { type: integer, nullable: true }
+        workerCount: { type: integer, nullable: true }
+        missingWorkerCount: { type: integer, nullable: true, description: "Workers whose process tree could not be measured (partial coverage)." }
+        swapUsedBytes: { type: integer, nullable: true }
+        swapInBytesPerSec: { type: number, nullable: true }
+        swapOutBytesPerSec: { type: number, nullable: true }
+        pressure: { type: string, nullable: true, enum: [normal, warning, critical, null] }
+        pressureSource: { type: string, nullable: true, description: "The platform signal pressure was normalised from, e.g. linux-psi or macos-memory-pressure." }
+    HostMemoryBatch:
+      type: object
+      description: A batch of hostMemory v1 samples (at most 1000). Samples are validated one by one; a bad sample is rejected by index without breaking the batch, so items are loosely typed here.
+      required: [samples]
+      properties:
+        samples:
+          type: array
+          maxItems: 1000
+          items:
+            description: A hostMemory v1 sample (see HostMemorySample).
+    HostMemoryIngestResult:
+      type: object
+      required: [accepted, duplicates, rejected]
+      properties:
+        accepted: { type: integer }
+        duplicates: { type: integer, description: "Samples already stored for the same host and sampledAt (ignored)." }
+        rejected: { type: array, items: { $ref: "#/components/schemas/GithubAgentCallRejection" } }
+    HostMemoryPoint:
+      type: object
+      description: One history bucket. A bucket with samples = 0 is a GAP (every value null) — never zero and never bridged.
+      required: [t, samples, workerTreeRssBytesMax, availableBytesMin, totalBytes, swapUsedBytesMax, swapInBytesPerSecMax, swapOutBytesPerSecMax, pressure, partial]
+      properties:
+        t: { type: string }
+        samples: { type: integer }
+        workerTreeRssBytesMax: { type: integer, nullable: true }
+        availableBytesMin: { type: integer, nullable: true }
+        totalBytes: { type: integer, nullable: true }
+        swapUsedBytesMax: { type: integer, nullable: true }
+        swapInBytesPerSecMax: { type: number, nullable: true }
+        swapOutBytesPerSecMax: { type: number, nullable: true }
+        pressure: { type: string, nullable: true, description: "The worst normalised pressure sampled in the bucket." }
+        partial: { type: boolean, description: "Some worker trees were not measured in this bucket." }
+    HostMemoryHost:
+      type: object
+      required: [host, status, latestAgeS, latest, currentWorkerTreeRssBytes, peakWorkerTreeRssBytes, peakAt, partialCoverage, sampledBuckets, missingBuckets, series]
+      properties:
+        host: { type: string }
+        status: { type: string, enum: [live, stale, offline] }
+        latestAgeS: { type: integer, nullable: true }
+        latest:
+          nullable: true
+          allOf: [{ $ref: "#/components/schemas/HostMemorySample" }]
+        currentWorkerTreeRssBytes: { type: integer, nullable: true }
+        peakWorkerTreeRssBytes: { type: integer, nullable: true }
+        peakAt: { type: string, nullable: true }
+        partialCoverage: { type: boolean }
+        sampledBuckets: { type: integer }
+        missingBuckets: { type: integer }
+        series: { type: array, items: { $ref: "#/components/schemas/HostMemoryPoint" } }
+    HostMemorySummary:
+      type: object
+      description: Host memory pressure, sampled concurrent worker RSS and swap per host (issue 1824).
+      required: [since, generatedAt, bucketSeconds, staleAfterSeconds, offlineAfterSeconds, retentionDays, rssIsEstimate, hosts]
+      properties:
+        since: { type: string }
+        generatedAt: { type: string }
+        bucketSeconds: { type: integer }
+        staleAfterSeconds: { type: integer }
+        offlineAfterSeconds: { type: integer }
+        retentionDays: { type: integer }
+        rssIsEstimate: { type: boolean }
+        hosts: { type: array, items: { $ref: "#/components/schemas/HostMemoryHost" } }
     GithubAgentCallBatch:
       type: object
       description: A batch of agent GitHub-call records from the supervisor's gh broker (issue 1345, wire contract githubUsage.agentCalls in app/contracts.ts). Records are validated one by one — a bad record is rejected without breaking the batch, so `records` items are loosely typed here.
@@ -8388,6 +8469,96 @@ paths:
                 $ref: "#/components/schemas/ErrorBody"
         "404":
           description: No execution recorded for the agent instance.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+  /capacity/host-memory:
+    get:
+      operationId: getHostMemory
+      x-cli:
+        command: [capacity, host-memory]
+        audience: operator
+      # x-mcp exclusion: an operator/dashboard capacity read, not an agent tool (tool budget).
+      x-mcp:
+        exclude: true
+      summary: Host memory pressure, sampled concurrent worker RSS and swap activity per worker host (issue 1824) — the latest sample, freshness (live/stale/offline) and a bounded bucketed history. Gaps are null, never zero or bridged.
+      security:
+        - hookSecret: []
+        - {}
+      parameters:
+        - name: since
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: ["1h", "24h", "7d", "30d"]
+          description: "The range (default 24h)."
+        - name: host
+          in: query
+          required: false
+          example: "worker-1"
+          schema:
+            type: string
+          description: "Only this worker host."
+      responses:
+        "200":
+          description: The host memory summary.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HostMemorySummary"
+        "400":
+          description: Unknown range.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "401":
+          description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+  /agentic/host-memory:
+    post:
+      operationId: ingestHostMemorySamples
+      x-cli:
+        exclude: true
+      # x-mcp exclusion: a machine ingest door for the worker host's supervisor, not an agent tool.
+      x-mcp:
+        exclude: true
+      summary: Ingest a batch of hostMemory v1 samples from a worker host's supervisor (issue 1824). Worker-authenticated like the other agentic routes — x-hook-secret must match NANO_AGENTIC_SECRET (falling back to NANO_PR_WEBHOOK_SECRET); no operator credential. Each sample's host must be an enrolled worker host. Duplicates per host/sampledAt are ignored; bad samples are rejected by index without breaking the batch.
+      security:
+        - hookSecret: []
+        - {}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/HostMemoryBatch"
+      responses:
+        "200":
+          description: The batch was processed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HostMemoryIngestResult"
+        "400":
+          description: The body is not a batch, or the batch is too large.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "401":
+          description: Missing/invalid shared secret.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "503":
+          description: The store is busy; nothing was stored — retry the batch.
           content:
             application/json:
               schema:
