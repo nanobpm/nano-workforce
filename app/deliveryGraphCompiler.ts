@@ -2705,7 +2705,7 @@ function serviceBodyLines(
         "          </zeebe:ioMapping>",
         "        </bpmn:extensionElements>",
         `        <bpmn:incoming>${el}_lk</bpmn:incoming>`,
-        `        <bpmn:incoming>${el}_r1</bpmn:incoming>`,
+        `        <bpmn:incoming>${el}_rtSla</bpmn:incoming>`,
         `        <bpmn:outgoing>${el}_a0</bpmn:outgoing>`,
         "      </bpmn:intermediateThrowEvent>",
         flow(`${el}_a0`, `${el}_slaArm`, `${el}_work`),
@@ -2771,7 +2771,11 @@ function serviceBodyLines(
   if (contractResumable) resetFlagVars.push(escalationResumeFlagVar(contractEsc, { kind: "agent", emits: contractEmits }, reservedFlagTargets));
   if (contractRecheck) resetFlagVars.push(continuedVar);
   const retryIncoming = [`${esc}Rr`, ...(isAgent ? [`${contractEsc}Rr`] : [])];
-  const reset = retryResetLines(el, kind, allEmits, resetFlagVars, retryIncoming, isAgent ? `${el}_slaArm` : `${el}_task`);
+  // PR #1792 review: an agent step's Retry routes through `<el>_rtGw` so a retry AFTER a claim cancel
+  // re-enters the claim + repo-lock acquisition (it holds neither), while every other retry keeps the
+  // lock it already holds and re-arms the work SLA directly.
+  const retryTarget = isAgent ? `${el}_rtGw` : `${el}_task`;
+  const reset = retryResetLines(el, kind, allEmits, resetFlagVars, retryIncoming, retryTarget);
 
   if (contractGate === undefined) {
     return [
@@ -2907,6 +2911,7 @@ function agentClaimLines(el: string, reservedTargets: readonly string[], contrac
   return [
     `      <bpmn:exclusiveGateway id="${el}_clNeed" name="issue to claim?" default="${el}_clSkip">`,
     `        <bpmn:incoming>${el}_i0</bpmn:incoming>`,
+    `        <bpmn:incoming>${el}_rtCl</bpmn:incoming>`,
     `        <bpmn:outgoing>${el}_clGo</bpmn:outgoing>`,
     `        <bpmn:outgoing>${el}_clSkip</bpmn:outgoing>`,
     "      </bpmn:exclusiveGateway>",
@@ -2937,6 +2942,16 @@ function agentClaimLines(el: string, reservedTargets: readonly string[], contrac
     flow(`${el}_clDone`, `${el}_claim`, `${el}_clGw`),
     flow(`${el}_clOk`, `${el}_clGw`, `${el}_lock`),
     `      <bpmn:sequenceFlow id="${el}_clNo" name="cancelled" sourceRef="${el}_clGw" targetRef="${el}_gate"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=${cancelled} = true</bpmn:conditionExpression></bpmn:sequenceFlow>`,
+    // Retry routing (PR #1792 review): a Retry after a claim cancel holds neither the claim nor the repo
+    // lock, so it re-enters the claim (whose outcome re-sets the cancel flag, then takes the lock); any
+    // other Retry already holds the lock and re-arms the work SLA.
+    `      <bpmn:exclusiveGateway id="${el}_rtGw" name="retry after claim cancel?" default="${el}_rtSla">`,
+    `        <bpmn:incoming>${el}_r1</bpmn:incoming>`,
+    `        <bpmn:outgoing>${el}_rtCl</bpmn:outgoing>`,
+    `        <bpmn:outgoing>${el}_rtSla</bpmn:outgoing>`,
+    "      </bpmn:exclusiveGateway>",
+    `      <bpmn:sequenceFlow id="${el}_rtCl" name="re-claim" sourceRef="${el}_rtGw" targetRef="${el}_clNeed"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=if (is defined(${cancelled}) and ${cancelled} = true) then true else false</bpmn:conditionExpression></bpmn:sequenceFlow>`,
+    flow(`${el}_rtSla`, `${el}_rtGw`, `${el}_slaArm`),
   ];
 }
 

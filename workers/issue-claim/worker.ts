@@ -51,6 +51,7 @@ export async function runClaim(io: ClaimIo, vars: In, ledger?: ClaimLedger, inst
   const runKey = typeof vars.featureKey === "string" ? vars.featureKey.trim() : "";
   const launch = typeof vars.launchedAt === "string" && vars.launchedAt.trim() ? vars.launchedAt.trim() : undefined;
   const ref = ledger && runKey ? { ledger, runKey, instance, launch } : undefined;
+  if (ledger && runKey && instance && vars.claimForCaller === true) await awaitCallerBinding(ledger, runKey, binding ?? DEFAULT_BINDING_WAIT);
   const r = await claimIssue(io, repo, issueNumber, { takeover: vars.claimTakeover === true, claimedByUs: prior, ref });
   // The take-over flag is one-shot: reset it so a later re-check never silently re-takes the issue.
   return { claimOutcome: r.outcome, claimHolders: formatHolders(r.holders), issueClaimedByUs: r.claimedByUs, claimTakeover: false };
@@ -77,6 +78,24 @@ async function awaitPrBinding(ledger: ClaimLedger, runKey: string, instance: str
     if (current === null || current === instance) return;
     if (i + 1 >= wait.attempts) {
       throw new Error(`pr.issue-claim: ${runKey} is bound to instance ${current}, not ${instance}; retrying once the replacement run is published`);
+    }
+    await new Promise((r) => setTimeout(r, wait.delayMs));
+  }
+}
+
+/** Relaunch handshake for a claim-gate caller (PR #1792 review): a plan or graph relaunch reuses the
+ *  run key and clears its `process_key` until the replacement binds, so a tracked caller row with NO
+ *  bound instance (and no launch generation to prove currency) cannot tell a delayed job of the
+ *  cancelled run from the replacement's. Wait, bounded, for the binding; if it never lands, FAIL the job
+ *  so the engine retries the claim after binding (a stale job's instance is gone, so its failure is
+ *  inert) — never treat the keyless window as unfenced. An untracked key (no row) is left to the fence. */
+export async function awaitCallerBinding(ledger: ClaimLedger, runKey: string, wait: BindingWait): Promise<void> {
+  if (!ledger.currentRun) return;
+  for (let i = 0; ; i++) {
+    const run = await ledger.currentRun(runKey);
+    if (run === null || run.instance !== null || run.launch !== null) return;
+    if (i + 1 >= wait.attempts) {
+      throw new Error(`issue.claim: caller run ${runKey} has no bound instance yet; retrying the claim once the relaunched run binds`);
     }
     await new Promise((r) => setTimeout(r, wait.delayMs));
   }

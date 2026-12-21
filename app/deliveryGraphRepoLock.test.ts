@@ -206,6 +206,12 @@ test("issue #1348: the compiled agent step wires the canonical lock workers and 
   const intoEnd = [...bpmn.matchAll(/sourceRef="(\w+)" targetRef="n0_end"/g)].map((m) => m[1]);
   assertEquals(intoEnd.sort(), ["n0_unlock", "n0_unlockGw"]);
   assert(/<bpmn:sequenceFlow id="(\w+)_clNo" name="cancelled" sourceRef="\1_clGw" targetRef="\1_gate"/.test(bpmn), "a cancelled claim takes the contract gate");
+  // PR #1792 review: Retry funnels through `_rtGw` — after a claim cancel it re-enters the claim (and so
+  // the repo lock); otherwise it keeps the held lock and re-arms the SLA. No retry bypasses both.
+  assert(/<bpmn:sequenceFlow id="(\w+)_r1" sourceRef="\1_retry" targetRef="\1_rtGw"/.test(bpmn), "retry goes through the claim-cancel check");
+  assert(/<bpmn:sequenceFlow id="(\w+)_rtCl" name="re-claim" sourceRef="\1_rtGw" targetRef="\1_clNeed"><bpmn:conditionExpression[^>]*>=if \(is defined\(\1_claimCancelled\) and \1_claimCancelled = true\)/.test(bpmn), "a retry after a claim cancel re-claims");
+  assert(/<bpmn:sequenceFlow id="(\w+)_rtSla" sourceRef="\1_rtGw" targetRef="\1_slaArm"/.test(bpmn), "any other retry re-arms the SLA under the held lock");
+  assert(!/sourceRef="n0_retry" targetRef="n0_slaArm"/.test(bpmn), "no retry bypasses the claim-cancel check");
 
   const prep = await prepareDeliveryGraph(oneStep(), { repository: "O/R", baseBranch: "main", runKey: "rk" });
   assert(prep.ok, "prepare");
