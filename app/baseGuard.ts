@@ -10,7 +10,7 @@
 // This module detects that case and (issue #899) retargets the PR so the merge loop re-arms instead of landing.
 
 import { classifyEscalation, type EscalationDisposition } from "./escalationTaxonomy.ts";
-import { baseBranchLanded, fetchDefaultBranch, fetchPrBase } from "./github.ts";
+import { type BranchPr, fetchDefaultBranch, fetchPrBase, landedVerdict, listBranchPrs } from "./github.ts";
 
 /** The landing-target facts the dead-end decision is made from. */
 export interface BaseTarget {
@@ -41,6 +41,9 @@ export interface BaseGuardResult {
   base: string;
   defaultBranch: string;
   landed: Landed;
+  /** The PRs opened from the base branch — the per-revision evidence {@link bindLandingEvidence}
+   * re-binds the coarse `landed` verdict to (issue #1777). Absent when the base was never looked up. */
+  prs?: readonly BranchPr[];
 }
 
 /** Resolve a PR's landing target and decide whether it is a dead-end. Cheap for the common case:
@@ -60,9 +63,69 @@ export async function checkBaseTarget(
   if (!base || !defaultBranch || base === defaultBranch) {
     return { deadEnd: false, base: base ?? "", defaultBranch: defaultBranch ?? "", landed: "unknown" };
   }
-  const landed = await baseBranchLanded(repo, base, token, defaultBranch);
+  const prs = await listBranchPrs(repo, base, token);
+  const landed = prs === null ? "unknown" : landedVerdict(prs, defaultBranch);
   const target: BaseTarget = { base, defaultBranch, landed };
-  return { deadEnd: isDeadEndBase(target), base, defaultBranch, landed };
+  return { deadEnd: isDeadEndBase(target), base, defaultBranch, landed, ...(prs === null ? {} : { prs }) };
+}
+
+/** The landing verdict bound to the base REVISION the child forked from (issue #1777):
+ *   • `landed`           — a merged PR from the base whose own TIP commit is `cutoff` merged into the default branch
+ *   • `landed-elsewhere` — such a PR merged only into another branch (e.g. a still-open parent)
+ *   • `unproven`         — no merged PR's commits contain `cutoff`, or a commit list was unreadable
+ * Branch-name evidence alone is unsafe: a reused branch name reports an OLDER revision's merge into
+ * the default branch while the newer revision (the child's parent) merged only into a still-open
+ * parent; and a parent force-pushed/rebased before its squash-merge leaves the child on pre-rewrite
+ * commits, whose merge base with the rewritten base is an earlier default-branch commit that is not
+ * one of the landed PR's commits. Both read `unproven`, and the caller fails closed (escalates)
+ * instead of retargeting or skipping the replay. A child forked from a base with no own commits also
+ * reads `unproven` — indistinguishable from the rewrite case, so it is escalated too. */
+export type BoundLanding = "landed" | "landed-elsewhere" | "unproven";
+
+export async function bindLandingEvidence(
+  args: { prs: readonly BranchPr[]; cutoff: string; defaultBranch: string },
+  commitsOf: (prNumber: number) => Promise<readonly string[] | null>,
+  childBaseRewritten?: () => Promise<boolean | null>,
+): Promise<BoundLanding> {
+  // A parent rewrite can predate the parent PR (M-A-B → M-A before it opens), leaving no
+  // force-push event on it: its commit list then ends at the cutoff A and the replay would carry the
+  // dropped B. The independent record of the child's original boundary is the CHILD PR's own event
+  // history: a base rewrite while the child PR was open emits `base_ref_force_pushed` there. Without it,
+  // the dropped commits were already part of the child PR's reviewed diff when it opened. Unreadable
+  // (or a recorded rewrite) fails closed.
+  if (childBaseRewritten) {
+    const rewritten = await childBaseRewritten().catch(() => null);
+    if (rewritten !== false) return "unproven";
+  }
+  let elsewhere = false;
+  // Only the branch's NEWEST PR can carry the child's parent revision: a tip match on an older PR
+  // of a reused branch name may be a newer revision rewritten back onto it (issue #1777).
+  const newest = args.prs.reduce((m, p) => Math.max(m, p.number || 0), 0);
+  for (const pr of args.prs) {
+    if (!pr.merged || !pr.number || pr.number !== newest) continue;
+    const shas = await commitsOf(pr.number).catch(() => null);
+    if (shas === null) return "unproven"; // unreadable evidence can hide the binding revision
+    // The cutoff must be the merged revision's TIP, not merely one of its commits: a partial rewrite
+    // (parent M-A-B → M-A-B′, child still M-A-B-C) yields cutoff A, which B′'s PR still contains —
+    // accepting it would replay the replaced B alongside C. Only a tip match proves the child sat on
+    // exactly the revision that landed; anything else (incl. a parent that grew after the fork) fails closed.
+    if (shas.length === 0 || shas[shas.length - 1] !== args.cutoff) continue;
+    if (pr.base === args.defaultBranch) return "landed";
+    elsewhere = true;
+  }
+  return elsewhere ? "landed-elsewhere" : "unproven";
+}
+
+/** The escalation question when the landing evidence cannot be tied to the child's base revision. */
+export function unprovenLandingQuestion(repo: string, prNumber: number, oldBase: string, defaultBranch: string, cutoff: string): string {
+  return (
+    `Dead-end base: this PR targets '${oldBase}', which has a merged PR, but no merged PR from '${oldBase}' could be verified to contain this PR's ` +
+    `fork point ${cutoff}, so its landing could not be proven. Possible causes: the branch name may have been reused, '${oldBase}' may ` +
+    `have been force-pushed or rebased before it landed, the PR commit history may be unreadable or truncated, or '${oldBase}' ` +
+    `may have had no commits of its own. ` +
+    `The merge loop will not retarget or replay it on unproven evidence. Retarget it (gh pr edit ${prNumber} --repo ${shq(repo)} --base <branch>), ` +
+    `make sure it contains only its own commits on top of '${defaultBranch}' (or the new base), then reply to retry.`
+  );
 }
 
 /** Classify a base-guard result against the canonical escalation taxonomy. A confirmed
@@ -125,7 +188,9 @@ const SHA_RE = /^[0-9a-f]{40}$/;
  * tip) is the replay boundary: the old base can advance after the child branched or after it landed,
  * so `compare(<old-base>...<head>)` can read `diverged` before any replay ever happened. */
 export function encodeDeadEndIntent(oldBase: string, cutoff: string): string {
-  return JSON.stringify({ oldBase, cutoff });
+  // `bound: true` records that the cutoff was validated against the landed revision (issue #1777);
+  // an intent persisted by older code lacks it and must be revalidated before any recovery step.
+  return JSON.stringify({ oldBase, cutoff, bound: true });
 }
 
 /** The replay-dispatch row's `detail`, keyed by the job that dispatched it so a redelivered job whose
@@ -153,6 +218,9 @@ export interface PendingDeadEnd {
   dispatches: number;
   /** Whether `currentJobKey` already recorded a dispatch (a redelivery of the same handoff). */
   dispatchedByCurrentJob: boolean;
+  /** Whether the intent's cutoff was bound to the landed revision when recorded (issue #1777). An
+   * unbound (legacy) intent never drives a retarget/replay: the caller escalates instead. */
+  bound: boolean;
 }
 
 /** The pending dead-end replay recorded in a PR's audit rows, or `null` when none is open. */
@@ -165,34 +233,41 @@ export function pendingDeadEnd(
     .map((r, idx) => ({ r, ord: typeof r.id === "number" ? r.id : idx }))
     .filter(({ r }) => r.method === "base-guard")
     .sort((a, b) => a.ord - b.ord);
-  type Intent = { oldBase: string; cutoff: string | null; handoffs: Set<string> };
+  type Intent = { oldBase: string; cutoff: string | null; bound: boolean; handoffs: Set<string> };
   const retained = (x: { prior: Intent } | null): Intent | null => x?.prior ?? null;
   let pending: Intent | null = null;
   // The last resolution, bound to the head it verified. A head that moved since (e.g. a force-push
   // restored the unreplayed commits) reopens the fix for revalidation.
   let resolved: { prior: Intent; head: string } | null = null;
+  let headless: Intent | null = null;
   for (const { r, ord } of own) {
     if (r.outcome === DEAD_END_INTENT && typeof r.detail === "string" && r.detail) {
       const j = parseDetail(r.detail);
       if (j) {
         const oldBase = typeof j.oldBase === "string" ? j.oldBase : "";
         if (!oldBase) continue;
-        pending = { oldBase, cutoff: typeof j.cutoff === "string" && SHA_RE.test(j.cutoff) ? j.cutoff : null, handoffs: new Set() };
+        const cutoff = typeof j.cutoff === "string" && SHA_RE.test(j.cutoff) ? j.cutoff : null;
+        pending = { oldBase, cutoff, bound: cutoff !== null && j.bound === true, handoffs: new Set() };
       } else {
-        pending = { oldBase: r.detail, cutoff: null, handoffs: new Set() };
+        pending = { oldBase: r.detail, cutoff: null, bound: false, handoffs: new Set() };
       }
       resolved = null;
+      headless = null;
     } else if (r.outcome === DEAD_END_RESOLVED) {
       const head = parseDetail(r.detail)?.head;
       // A later resolution re-binds the SAME retained intent (and its handoff count) to the newly
       // verified head — it must not discard it, or a subsequent head change could bypass recovery.
-      const intent: Intent | null = pending ?? retained(resolved);
+      // A headless (legacy) resolution keeps the intent too: it cannot be re-bound to a head, but a
+      // later headed resolution (an escalation or ack) must still re-bind it, or a head change after
+      // the operator's reply would bypass recovery.
+      const intent: Intent | null = pending ?? retained(resolved) ?? headless;
       resolved = intent && typeof head === "string" && SHA_RE.test(head) ? { prior: intent, head } : null;
+      headless = resolved ? null : intent;
       pending = null;
     } else if (r.outcome === DEAD_END_REPLAY) {
       // A replay handoff recorded after a resolution (the head moved, recovery re-dispatched) still
       // charges the retained intent, so the replay limit and redelivery recognition keep working.
-      const intent: Intent | null = pending ?? retained(resolved);
+      const intent: Intent | null = pending ?? retained(resolved) ?? headless;
       if (!intent) continue;
       const jobKey = parseDetail(r.detail)?.jobKey;
       intent.handoffs.add(typeof jobKey === "string" && jobKey ? `job:${jobKey}` : `row:${ord}`);
@@ -201,7 +276,7 @@ export function pendingDeadEnd(
   if (!pending && resolved && currentHead !== null && currentHead !== resolved.head) pending = resolved.prior;
   if (!pending) return null;
   const mine = currentJobKey !== "" && pending.handoffs.has(`job:${currentJobKey}`);
-  return { oldBase: pending.oldBase, cutoff: pending.cutoff, dispatches: pending.handoffs.size - (mine ? 1 : 0), dispatchedByCurrentJob: mine };
+  return { oldBase: pending.oldBase, cutoff: pending.cutoff, dispatches: pending.handoffs.size - (mine ? 1 : 0), dispatchedByCurrentJob: mine, bound: pending.bound };
 }
 
 /** The re-arm decision a resolution recorded for `currentJobKey`: when this job's own LAST base-guard
@@ -226,6 +301,126 @@ export function resolvedRearmForJob(
   if (!j || typeof j.oldBase !== "string" || !j.oldBase) return null;
   if (currentHead !== null && j.head !== currentHead) return null;
   return j.oldBase;
+}
+
+/** The escalation a resolution recorded for `currentJobKey`: an unbound (legacy) intent is closed
+ * with an `escalated` resolution and the job blocks for an operator reply. A redelivery of that SAME
+ * job (its completion failed after the insert) sees no pending recovery and must not land: it replays
+ * the escalation. Only a later job (after the operator's reply) proceeds past it. Returns the old base
+ * of the held recovery, or `null`. The hold is keyed on the job alone, never on the head: a head that
+ * moved between the escalation and the redelivery must not release a job still awaiting the reply. */
+export function escalatedHoldForJob(
+  rows: readonly { id?: unknown; method?: unknown; outcome?: unknown; detail?: unknown; at?: unknown }[],
+  answeredSince: (escalatedAt: string, oldBase: string) => boolean,
+): string | null {
+  const last = rows
+    .map((r, idx) => ({ r, ord: typeof r.id === "number" ? r.id : idx }))
+    .filter(({ r }) => r.method === "base-guard" && r.outcome === DEAD_END_RESOLVED)
+    .sort((a, b) => a.ord - b.ord)
+    .at(-1)?.r;
+  if (!last) return null;
+  const j = parseDetail(last.detail);
+  if (j?.escalated !== true) return null;
+  if (typeof j.oldBase !== "string" || !j.oldBase) return null;
+  // Only a VERIFIED operator answer to this escalation releases the hold — never a mere new job key: a
+  // redelivery after a moved head, or an unattended adoption, also arrives as a new job (review r4998027594).
+  if (typeof last.at === "string" && last.at !== "" && answeredSince(last.at, j.oldBase)) return null;
+  return j.oldBase;
+}
+
+/** The operator acknowledgment owed to `currentJobKey`: when the LAST base-guard row is an `escalated`
+ * resolution written by ANOTHER job (the escalation this job answers), the reply acknowledges the
+ * current head — repaired or unchanged — so it is consumed once and a later push is never mistaken
+ * for it. Returns the
+ * old base to re-bind to `currentHead` (the caller records an `acked` resolution), or `null`. Only the
+ * first job after the escalation qualifies: once the ack row is recorded it is the last row, so a later
+ * head change reopens the recovery as usual, and the escalating job's own redelivery stays held. */
+export function escalationAckForJob(
+  rows: readonly { id?: unknown; method?: unknown; outcome?: unknown; detail?: unknown; at?: unknown }[],
+  currentJobKey: string,
+  currentHead: string | null,
+  answeredSince: (escalatedAt: string, oldBase: string) => boolean,
+): string | null {
+  if (!currentJobKey || currentHead === null || !SHA_RE.test(currentHead)) return null;
+  const last = rows
+    .map((r, idx) => ({ r, ord: typeof r.id === "number" ? r.id : idx }))
+    // Only recovery-state rows count: the `blocked` audit row written alongside an escalation is not one.
+    .filter(({ r }) => r.method === "base-guard" && (r.outcome === DEAD_END_INTENT || r.outcome === DEAD_END_RESOLVED || r.outcome === DEAD_END_REPLAY))
+    .sort((a, b) => a.ord - b.ord)
+    .at(-1)?.r;
+  if (!last || last.outcome !== DEAD_END_RESOLVED) return null;
+  const j = parseDetail(last.detail);
+  if (j?.escalated !== true || typeof j.jobKey !== "string" || !j.jobKey || j.jobKey === currentJobKey) return null;
+  if (typeof j.oldBase !== "string" || !j.oldBase) return null;
+  // A different job key alone is not an answer (review r4998027594): require the verified completion of
+  // the escalation's `wait-merge-answer`, recorded at/after the escalation.
+  if (typeof last.at !== "string" || last.at === "" || !answeredSince(last.at, j.oldBase)) return null;
+  return j.oldBase;
+}
+
+/** The operator acknowledgment the LAST base-guard resolution rests on: when that resolution is an
+ * `acked` one, its old base and the ledger id of the completion that acknowledged it (`null` for an ack
+ * recorded without one — it cannot be revalidated, so the caller treats it as revoked). Completions
+ * are reversible (a steward answer can be reverted), so the caller re-checks the completion on every
+ * later attempt instead of trusting the cached ack (review r4998809958). Returns `null` when the last
+ * resolution is not an ack. */
+export function lastAckedResolution(
+  rows: readonly { id?: unknown; method?: unknown; outcome?: unknown; detail?: unknown }[],
+): { oldBase: string; completionId: number | null } | null {
+  const last = rows
+    .map((r, idx) => ({ r, ord: typeof r.id === "number" ? r.id : idx }))
+    .filter(({ r }) => r.method === "base-guard" && r.outcome === DEAD_END_RESOLVED)
+    .sort((a, b) => a.ord - b.ord)
+    .at(-1)?.r;
+  if (!last) return null;
+  const j = parseDetail(last.detail);
+  if (j?.acked !== true || typeof j.oldBase !== "string" || !j.oldBase) return null;
+  const id = j.ackCompletionId;
+  return { oldBase: j.oldBase, completionId: typeof id === "number" && Number.isInteger(id) && id > 0 ? id : null };
+}
+
+/** Does an operator's reply ACKNOWLEDGE `head`? Only an explicit affirmative command counts: a line that
+ * is exactly `checked <sha>` (case-insensitive), where `<sha>` is a hex token of at least 7 characters
+ * that is a prefix of the head SHA. So an acknowledgment binds to the head the operator verified (a push
+ * between the reply and the job that consumes it is never acknowledged, review r4998809875), and a reply
+ * that merely MENTIONS the head — e.g. "Do not merge <sha>" — never releases the hold (review r4999426178). */
+export function answerNamesHead(answer: string | null, head: string | null): boolean {
+  if (answer === null || head === null || !/^[0-9a-f]{7,40}$/.test(head)) return false;
+  return answer.split(/\r?\n/).some((line) => {
+    const m = /^\s*checked\s+([0-9a-f]{7,40})\s*\.?\s*$/i.exec(line);
+    return m !== null && head.startsWith(m[1].toLowerCase());
+  });
+}
+
+/** A legacy resolution that closed an UNBOUND intent without escalating (written by code that predates
+ * landing-evidence binding, issue #1777): the older code may have skipped a needed replay, so the
+ * closure cannot be trusted. Returns the old base of that intent when the LAST resolution is such a
+ * legacy closure, or `null`. An `escalated` resolution (an operator was asked) is never legacy, so once
+ * the caller escalates — recording an `escalated` resolution — a later job proceeds after the reply. */
+export function legacyResolvedUnbound(
+  rows: readonly { id?: unknown; method?: unknown; outcome?: unknown; detail?: unknown }[],
+): string | null {
+  const own = rows
+    .map((r, idx) => ({ r, ord: typeof r.id === "number" ? r.id : idx }))
+    .filter(({ r }) => r.method === "base-guard")
+    .sort((a, b) => a.ord - b.ord);
+  let intent: { oldBase: string; bound: boolean } | null = null;
+  let legacy: string | null = null;
+  for (const { r } of own) {
+    if (r.outcome === DEAD_END_INTENT && typeof r.detail === "string" && r.detail) {
+      const j = parseDetail(r.detail);
+      const oldBase = j ? (typeof j.oldBase === "string" ? j.oldBase : "") : r.detail;
+      if (!oldBase) continue;
+      const cutoff = j && typeof j.cutoff === "string" && SHA_RE.test(j.cutoff) ? j.cutoff : null;
+      intent = { oldBase, bound: cutoff !== null && j?.bound === true };
+      legacy = null;
+    } else if (r.outcome === DEAD_END_RESOLVED) {
+      const d = parseDetail(r.detail);
+      const operatorDecided = d?.escalated === true || d?.acked === true;
+      legacy = intent && !intent.bound && !operatorDecided ? intent.oldBase : null;
+    }
+  }
+  return legacy;
 }
 
 /** Did the old base land as real ancestry of the default branch (a merge commit / fast-forward)?
@@ -382,7 +577,7 @@ export function encodeDeadEndResolved(
   oldBase: string,
   defaultBranch: string,
   head: string | null,
-  decision: { rearm: boolean; jobKey: string } = { rearm: false, jobKey: "" },
+  decision: { rearm: boolean; jobKey: string; escalated?: boolean; acked?: boolean; ackCompletionId?: number } = { rearm: false, jobKey: "" },
 ): string {
-  return JSON.stringify({ oldBase, defaultBranch, head, rearm: decision.rearm, jobKey: decision.jobKey, note: `dead-end base '${oldBase}' resolved onto '${defaultBranch}'` });
+  return JSON.stringify({ oldBase, defaultBranch, head, rearm: decision.rearm, jobKey: decision.jobKey, escalated: decision.escalated === true, acked: decision.acked === true, ...(decision.acked === true && decision.ackCompletionId !== undefined ? { ackCompletionId: decision.ackCompletionId } : {}), note: `dead-end base '${oldBase}' resolved onto '${defaultBranch}'` });
 }

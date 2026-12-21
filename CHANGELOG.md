@@ -1,3 +1,23 @@
+## [0.324.2](https://github.com/nanobpm/nano-workforce/compare/v0.324.1...v0.324.2) (2026-12-21)
+
+### Bug Fixes
+
+* **follow-ups:** reconcile unfinished review-task claims after a crash ([#1834](https://github.com/nanobpm/nano-workforce/issues/1834)) ([4bd82ec](https://github.com/nanobpm/nano-workforce/commit/4bd82ec6d448a726ec50390ca364b3829bf22df7)), closes [#1299](https://github.com/nanobpm/nano-workforce/issues/1299)
+* **merge-loop:** bind dead-end landing evidence to the branch revision ([#1805](https://github.com/nanobpm/nano-workforce/issues/1805)) ([d76c35e](https://github.com/nanobpm/nano-workforce/commit/d76c35ebcc2ccec2e62928d0b7d70e6ffda2e473)), closes [#1777](https://github.com/nanobpm/nano-workforce/issues/1777)
+
+## [0.324.1](https://github.com/nanobpm/nano-workforce/compare/v0.324.0...v0.324.1) (2026-12-21)
+
+### Bug Fixes
+
+* **friction:** derive the sweep tick from durable state so restarts don't bypass the interval ([#1836](https://github.com/nanobpm/nano-workforce/issues/1836)) ([e1b3ae4](https://github.com/nanobpm/nano-workforce/commit/e1b3ae4ba1c1edf833da26e2cca4fec852279696)), closes [#1835](https://github.com/nanobpm/nano-workforce/issues/1835)
+
+## [0.324.0](https://github.com/nanobpm/nano-workforce/compare/v0.323.0...v0.324.0) (2026-12-21)
+
+### Features
+
+* **capacity:** ingest and display host memory pressure, worker RSS and swap history ([#1827](https://github.com/nanobpm/nano-workforce/issues/1827)) ([229584b](https://github.com/nanobpm/nano-workforce/commit/229584bb417e3c14bbc6304d26f006dee403376a)), closes [#1824](https://github.com/nanobpm/nano-workforce/issues/1824)
+* **followups:** dispatched follow-ups join the parent run's epic ([#1828](https://github.com/nanobpm/nano-workforce/issues/1828)) ([a6886f7](https://github.com/nanobpm/nano-workforce/commit/a6886f74ade5fcd5c682469357b36fa3f9b046d5)), closes [#1409](https://github.com/nanobpm/nano-workforce/issues/1409)
+
 ## [0.323.0](https://github.com/nanobpm/nano-workforce/compare/v0.322.0...v0.323.0) (2026-12-21)
 
 ### Features

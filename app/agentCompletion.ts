@@ -488,6 +488,9 @@ export const RESERVED_COMPLETION_VARIABLES: readonly string[] = [
   "answeredBy",
   "completedUserTaskKey",
   "completedCompletionId",
+  // The parked escalation's question is process-owned: the merge loop binds a recovery acknowledgment to
+  // it, so a completion of another task must not be able to spoof it (review r4999426263).
+  "question",
   // Merge-policy inputs: an answer must not flip the merge gate (e.g. `autoMerge: false` letting an
   // uncertain scope verdict skip human approval while the durable merge policy still merges).
   "autoMerge",
