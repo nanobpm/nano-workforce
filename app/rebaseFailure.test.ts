@@ -229,3 +229,34 @@ test("a descriptive protected-branch mention needs refusal context", () => {
   }
   assert.equal(classifyRebaseFailure({ ...base, summary: "push rejected by branch protection on main" }), "policy-refusal");
 });
+
+test("GitHub's own protected-ref refusal wordings win over accompanying network noise (issue #1826)", () => {
+  for (const summary of [
+    "remote: error: Cannot update this protected ref.\ngit fetch retry failed: HTTP 503",
+    "remote: error: Cannot force-push to this protected branch\nconnection reset by peer",
+    "remote: error: Changes must be made through a pull request.\ngit push failed: HTTP 502",
+    "remote: error: Required status check \"ci\" is expected.\ngit push failed: connection refused",
+    "remote: error: At least 1 approving review is required by reviewers with write access.\nnetwork is unreachable",
+    "protected branch main; git push failed: HTTP 503 after the remote refused the update",
+    // A causal policy clause stays a refusal when network noise sits in a separate clause.
+    "Cannot push because of branch protection on main; a subsequent fetch failed: HTTP 503",
+    "Failed to push due to branch protection, then git fetch failed: connection reset",
+    "Cannot push because of branch protection on main, a subsequent fetch failed: HTTP 503",
+  ]) {
+    assert.equal(classifyRebaseFailure({ ...base, summary }), "policy-refusal", summary);
+  }
+  // Descriptive mentions with only network failures stay transient (incl. weak refusal verbs).
+  for (const summary of [
+    "Rebased onto protected branch main; push failed: connection refused",
+    "Rebased onto protected branch main; failed to push: connection refused",
+    "Rebased onto protected branch main; cannot push: HTTP 503",
+    "Rebased onto protected branch main; can't push: connection timed out",
+    "Rebased onto protected branch main; failed to update: bad gateway",
+    "Rebased onto protected branch main; failed to push, connection refused",
+    "Rebased onto protected branch main; cannot push, HTTP 503",
+    "Rebased onto protected branch main; cannot push because connection refused",
+    "Rebased onto protected branch main; failed to push due to HTTP 503",
+  ]) {
+    assert.equal(classifyRebaseFailure({ ...base, summary }), "transient", summary);
+  }
+});

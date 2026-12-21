@@ -1,6 +1,6 @@
 {
   "name": "@nanobpm/nano-workforce",
-  "version": "0.324.3",
+  "version": "0.325.0",
   "description": "Nano Workforce — an Agent Graph Orchestration application for Agentic SDLC: durable BPMN processes that coordinate a graph of AI agents across the software delivery lifecycle.",
   "type": "module",
   "main": "main.ts",
@@ -42,6 +42,8 @@
     "check:agent-definitions": "node --experimental-strip-types scripts/check-agent-definitions.ts",
     "check:migrations": "node --experimental-strip-types scripts/check-migrations.ts",
     "heal:migrations": "node --experimental-strip-types scripts/heal-migration-ledger.ts",
+    "host-key:issue": "node --experimental-strip-types scripts/host-key.ts issue",
+    "host-key:revoke": "node --experimental-strip-types scripts/host-key.ts revoke",
     "check:contracts": "node --experimental-strip-types scripts/check-contracts.ts",
     "eval:graph-authoring": "node --experimental-strip-types scripts/graph-authoring-eval.ts",
     "reconcile:contracts": "node --experimental-strip-types scripts/reconcile-contracts.ts",
@@ -80,7 +82,7 @@
   },
   "devDependencies": {
     "@biomejs/biome": "^2.4.11",
-    "@nanobpm/engine-wasm": "0.26.1",
+    "@nanobpm/engine-wasm": "0.27.0",
     "@nanobpm/urban-testkit": "^1.14.0",
     "@nanobpm/workflow": "^0.20.0",
     "@semantic-release/changelog": "^7.0.0",
@@ -95,7 +97,7 @@
     "yaml": "^2.9.0"
   },
   "overrides": {
-    "@nanobpm/engine-wasm": "0.26.1",
+    "@nanobpm/engine-wasm": "0.27.0",
     "@semantic-release/npm": "^13.1.5",
     "bpmn-auto-layout": "$bpmn-auto-layout"
   }

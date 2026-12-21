@@ -2,15 +2,14 @@
 import { test } from "node:test";
 import type { AppApi } from "@nanobpm/urban";
 import { assertEquals } from "#test-assert";
-import { ingestHostMemorySamples } from "../app/hostMemory.ts";
-import { hostMemoryDb } from "../test/hostMemoryDb.ts";
+import { hostMemoryDb, ingestPerHost } from "../test/hostMemoryDb.ts";
 import { noopLog } from "../test/log.ts";
 import handler from "./getHostMemory.ts";
 
 function app(): AppApi {
   const db = hostMemoryDb(["worker-1"]);
   const now = Date.now();
-  ingestHostMemorySamples(
+  ingestPerHost(
     db,
     [
       {
