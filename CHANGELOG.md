@@ -1,3 +1,9 @@
+## [0.324.4](https://github.com/nanobpm/nano-workforce/compare/v0.324.3...v0.324.4) (2026-12-21)
+
+### Performance Improvements
+
+* **friction:** bound retention and index friction_expired_signals ([#1842](https://github.com/nanobpm/nano-workforce/issues/1842)) ([0a53f0d](https://github.com/nanobpm/nano-workforce/commit/0a53f0d23a2ac82ce2c858d3f96f9746cd204188)), closes [#1837](https://github.com/nanobpm/nano-workforce/issues/1837)
+
 ## [0.324.3](https://github.com/nanobpm/nano-workforce/compare/v0.324.2...v0.324.3) (2026-12-21)
 
 ### Bug Fixes
