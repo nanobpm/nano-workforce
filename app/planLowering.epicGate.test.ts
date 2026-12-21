@@ -27,3 +27,13 @@ test("#1409 withEpicGate: keeps the follow-up's own probes and the LONGER bound"
   assertEquals(r.probeTimeout, "P400D");
   assertEquals(r.probePollEvery, "PT1S");
 });
+
+test("#1409 withEpicGate: compares week/month/year bounds through the canonical grammar (P1W outlasts P3D)", () => {
+  const r = withEpicGate(own, "o/r#50", [edge], { NANO_READINESS_POLL_TIMEOUT: "P1W" });
+  const gateTimeout = r.probeTimeout;
+  const mixed = withEpicGate({ probes: [], probeTimeout: "P3D", probePollEvery: null }, "o/r#50", [edge], { NANO_READINESS_POLL_TIMEOUT: "P1W" });
+  assertEquals(gateTimeout, "P1W");
+  assertEquals(mixed.probeTimeout, "P1W");
+  const own1Y = withEpicGate({ probes: [], probeTimeout: "P1Y", probePollEvery: null }, "o/r#50", [edge], { NANO_READINESS_POLL_TIMEOUT: "P1W" });
+  assertEquals(own1Y.probeTimeout, "P1Y");
+});

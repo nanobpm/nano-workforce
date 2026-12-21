@@ -1213,6 +1213,13 @@ async function startFeatureSerialized(
   // incarnation's membership is its own — a re-seed with no epic drops the prior run's.
   const members = data.table<{ feature_key: string; epic_key: string; joined_at: string }>("epic_member_runs", "feature_key");
   const membership = await members.get(parsed.planKey);
+  // Snapshot the replaced incarnation's membership onto its PR before this incarnation overwrites it,
+  // so follow-ups of that prior PR keep resolving the epic they were produced in.
+  const priorPr = trackedExisting?.pr_key;
+  if (membership && priorPr && priorPr.toLowerCase() !== parsed.planKey.toLowerCase()) {
+    const priorMembers = data.table<{ pr_key: string; feature_key: string; epic_key: string; recorded_at: string }>("epic_member_prior_runs", "pr_key");
+    if (!(await priorMembers.get(priorPr))) await priorMembers.insert({ pr_key: priorPr, feature_key: parsed.planKey, epic_key: membership.epic_key, recorded_at: ts });
+  }
   if (opts.epicKey) {
     if (membership) await members.update(parsed.planKey, { epic_key: opts.epicKey, joined_at: ts });
     else await members.insert({ feature_key: parsed.planKey, epic_key: opts.epicKey, joined_at: ts });

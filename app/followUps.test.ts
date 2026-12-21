@@ -1474,3 +1474,29 @@ test("#1409 a follow-up whose parent is no epic member joins no epic and carries
     assert(!JSON.stringify(variables[0]?.readinessProbes ?? null).includes("github-releases"));
   });
 });
+
+test("#1409 review: followUpParent resolves epic membership from the producing incarnation, not historical follow-ups", async () => {
+  await withData(async (data) => {
+    const db = data.source().db;
+    await seedMergedPr(data, 7, "2026-12-16T09:00:00Z", 0);
+    await seedFeature(data, 1, 7);
+    // No harvested follow-up row exists, yet the live run is an epic member ⇒ its epic is inherited.
+    db.run("INSERT INTO epic_member_runs (feature_key, epic_key, joined_at) VALUES ('o/r#1','o/r#50','t')");
+    assertEquals(followUpParent(data, "o/r#7", null, "main").epicKey, "o/r#50");
+    // A stale historical follow-up row naming another epic never overrides (or resurrects) membership.
+    const at = NOW.toISOString();
+    db.run(
+      "INSERT INTO followups (pr_key, issue_ref, issue_url, source, parent_ref, epic_key, depth, policy, status, base_branch, converge, auto_merge, created_at, updated_at) VALUES ('o/r#3','o/r#1','u','linked','o/r#3','o/r#60',1,'task','dispatched','main',1,0,?,?)",
+      [at, at],
+    );
+    db.run("DELETE FROM epic_member_runs");
+    assertEquals(followUpParent(data, "o/r#7", null, "main").epicKey, null);
+    // A re-seeded prior incarnation keeps the epic it was produced in, via its snapshot.
+    db.run("INSERT INTO followup_prior_runs (pr_key, feature_key, base_branch, converge, auto_merge, recorded_at) VALUES ('o/r#5','o/r#1','epic/x',1,0,'t')");
+    db.run("INSERT INTO epic_member_prior_runs (pr_key, feature_key, epic_key, recorded_at) VALUES ('o/r#5','o/r#1','o/r#50','t')");
+    assertEquals(followUpParent(data, "o/r#5", null, "main").epicKey, "o/r#50");
+    // A cleanly-harvested prior PR (no followup_prior_runs row) still resolves through its snapshot.
+    db.run("INSERT INTO epic_member_prior_runs (pr_key, feature_key, epic_key, recorded_at) VALUES ('o/r#4','o/r#1','o/r#70','t')");
+    assertEquals(followUpParent(data, "o/r#4", null, "main").epicKey, "o/r#70");
+  });
+});

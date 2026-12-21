@@ -9,6 +9,16 @@ CREATE TABLE IF NOT EXISTS epic_member_runs (
 );
 CREATE INDEX IF NOT EXISTS ix_epic_member_runs_epic ON epic_member_runs (epic_key);
 
+-- A re-seed replaces the run's incarnation (and its membership). Snapshot the REPLACED incarnation's
+-- membership keyed on its PR first, so a follow-up harvested from that prior PR still resolves the
+-- epic it was produced in — and a follow-up of the NEW (standalone) incarnation never inherits it.
+CREATE TABLE IF NOT EXISTS epic_member_prior_runs (
+  pr_key      TEXT PRIMARY KEY COLLATE NOCASE,  -- the replaced incarnation's PR
+  feature_key TEXT NOT NULL,
+  epic_key    TEXT NOT NULL,
+  recorded_at TEXT NOT NULL
+);
+
 -- The epic pages' read model: each member run with its live (derived) status.
 DROP VIEW IF EXISTS epic_member_run_read_model;
 CREATE VIEW epic_member_run_read_model AS
