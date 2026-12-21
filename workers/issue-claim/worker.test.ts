@@ -39,3 +39,11 @@ test("PR #1792: an untracked key or a launch-generation run is left to the fence
   await awaitCallerBinding(runLedger([null]), "x", fast);
   await awaitCallerBinding(runLedger([{ launch: "g1", instance: null }]), "rk", fast);
 });
+
+test("claimInstanceOf: a gate job acts for the run claimCallerDepth instances up (issue #1795)", async () => {
+  const parents: Record<string, string> = { gate: "cell", cell: "plan" };
+  const parentOf = async (k: string) => parents[k] ?? null;
+  assert.equal(await claimInstanceOf({ processInstanceKey: "gate", variables: { claimForCaller: true } }, parentOf), "cell");
+  assert.equal(await claimInstanceOf({ processInstanceKey: "gate", variables: { claimForCaller: true, claimCallerDepth: 2 } }, parentOf), "plan");
+  await assert.rejects(claimInstanceOf({ processInstanceKey: "gate", variables: { claimForCaller: true, claimCallerDepth: 3 } }, parentOf), /cannot resolve/);
+});

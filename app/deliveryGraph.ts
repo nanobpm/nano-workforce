@@ -579,15 +579,10 @@ const ISSUE_REF_TOKEN = /#[0-9]+\b|[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#[0-9]+\b|htt
 function issueRefsIn(text: string): string[] {
   const out: string[] = [];
   for (const m of text.matchAll(ISSUE_REF_TOKEN)) {
-    const tok = m[0];
-    // Bare `#N` has no repo — key it as the implicit node/run repository (parseIssue rejects a
-    // repo-less ref, so handle it directly rather than through the canonical parser).
-    if (tok.startsWith("#")) {
-      out.push(issueKey(null, tok.slice(1)));
-      continue;
-    }
-    const parsed = parseIssue(tok);
-    if (parsed) out.push(issueKey(parsed.repo, parsed.number));
+    // ONE classifier (`issueRefKey`): it keys a bare `#N` and strips a URL token's trailing prose
+    // punctuation/possessive before the anchored canonical parser (PR #1844 review).
+    const key = issueRefKey(m[0]);
+    if (key) out.push(key);
   }
   return out;
 }
@@ -709,26 +704,35 @@ function issueRefKey(ref: string | undefined): string | null {
   const parsed = parseIssue(cleaned);
   return parsed ? issueKey(parsed.repo, parsed.number) : null;
 }
-/** Issue #1668: the issue an agent step's instruction CLOSES, resolved to `{repo, number}` — the ONE
- * closing grammar (`closingTargets`), so the claim the compiled step takes can never drift from the
- * close the validator reasons about. A bare `#N` resolves against `defaultRepo`; returns null when the
- * prompt closes no numbered issue (a pronoun close resolves to the prompt's sole referenced issue), or a bare `#N`
- * has no repository to resolve against. With several
- * closing targets the first wins: one step claims one issue. KNOWN LIMITATION: the other targets are not
- * claimed yet — tracked in https://github.com/nanobpm/nano-workforce/issues/1795. */
-export function closingIssueOf(prompt: string, defaultRepo: string | null | undefined): { repo: string; number: number } | null {
+/** Issue #1668/#1795: EVERY distinct issue an agent step's instruction CLOSES, resolved to `{repo, number}`
+ * in prompt order — the ONE closing grammar (`closingTargets`), so the claims the compiled step takes can
+ * never drift from the closes the validator reasons about. A bare `#N` resolves against `defaultRepo`; a
+ * pronoun close (`… #12 and close it`) resolves to the prompt's sole referenced issue. Empty when the
+ * prompt closes no numbered issue, or a bare `#N` has no repository to resolve against. */
+export function closingIssuesOf(prompt: string, defaultRepo: string | null | undefined): { repo: string; number: number }[] {
   const { numbered, pronoun } = closingTargets(prompt);
-  // A pronoun close (`… #12 and close it`) names no issue itself: resolve it against the SOLE issue the
-  // prompt references — the same resolution the full-scope validator licenses it under (PR #1792 review).
+  // A pronoun close names no issue itself: resolve it against the SOLE issue the prompt references — the
+  // same resolution the full-scope validator licenses it under (PR #1792 review).
   const distinct = [...new Set(issueRefsIn(prompt))];
   const keys = numbered.length > 0 ? numbered : pronoun && distinct.length === 1 ? distinct : [];
+  const out: { repo: string; number: number }[] = [];
+  const seen = new Set<string>();
   for (const key of keys) {
     const cut = key.lastIndexOf("#");
     const number = Number(key.slice(cut + 1));
     const repo = key.slice(0, cut) || (defaultRepo ?? "").trim();
-    if (repo && Number.isInteger(number) && number > 0) return { repo, number };
+    if (!repo || !Number.isInteger(number) || number <= 0) continue;
+    const id = `${repo.toLowerCase()}#${number}`;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    out.push({ repo, number });
   }
-  return null;
+  return out;
+}
+
+/** The FIRST issue {@link closingIssuesOf} resolves, or null when the prompt closes none. */
+export function closingIssueOf(prompt: string, defaultRepo: string | null | undefined): { repo: string; number: number } | null {
+  return closingIssuesOf(prompt, defaultRepo)[0] ?? null;
 }
 
 function closingTargets(prompt: string): { numbered: string[]; pronoun: boolean } {

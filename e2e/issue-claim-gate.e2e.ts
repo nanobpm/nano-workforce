@@ -15,6 +15,7 @@ import type { DeliveryGraph } from "../nano-generated/api-io.d.ts";
 import { resetViewerLoginCache } from "../app/issueClaim.ts";
 import { runDeliveryGraph } from "../app/deliveryRunner.ts";
 import { type AdmitGithubState, admitGithubState, installAdmitGithub } from "./support/github-admit.ts";
+import { settleFully } from "./support/time.ts";
 
 const APP_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const US = "nwf-bot";
@@ -200,6 +201,56 @@ describe("issue claim on plan-fanout and delivery-graph agent steps (issue #1668
     assert.deepEqual(state.assignees.get(7), [US], "not ours to remove");
   });
 
+  async function startPlanViaApi(): Promise<string> {
+    const started = await app.api?.call("startPlanFanout", { body: { issue: "owner/repo#7", baseBranch: "epic/e2e" } });
+    assert.equal(started?.status, 202, JSON.stringify(started));
+    await settleFully(app);
+    const [plan] = await app.db.open().query<{ process_key: string | null }>(`SELECT process_key FROM plans WHERE plan_key = ?`, ["owner/repo#7"]);
+    assert.ok(plan?.process_key, "the plan row is bound");
+    return String(plan.process_key);
+  }
+
+  // Issue #1795: an adopted sub-issue (`Closes #8`) is claimed before its slice's implementation agent.
+  const childSlicePlan = () => ({ tasks: [{ id: "issue-8", title: "Child", prompt: "Deliver the full stated scope of #8. Closes #8." }] });
+
+  test("plan-fanout: an adopted sub-issue is claimed before its slice's agent and NOT released by the slice (siblings share the plan's claim; PR #1844 review)", async () => {
+    let childAtJob: string[] | undefined;
+    await app.engine.registerWorker("senior:plan", async () => childSlicePlan());
+    await app.engine.registerWorker("senior:plan-review", async () => ({ approved: true, findings: "" }));
+    await app.engine.registerWorker("senior:feature", async () => {
+      childAtJob = [...(state.assignees.get(8) ?? [])];
+      return { status: "blocked", summary: "cannot proceed" };
+    });
+    const planInstance = await startPlanViaApi();
+    assert.deepEqual(childAtJob, [US], `the child is assigned before the slice agent (flows: ${takenFlows(app).join(", ")})`);
+    const rows = await app.db.open().query<{ run_key: string; instance_key: string | null; state: string }>(`SELECT run_key, instance_key, state FROM issue_claims WHERE issue_number = 8`);
+    assert.equal(rows[0]?.run_key, "plan:owner/repo#7", "owned under the plan's run key");
+    assert.equal(rows[0]?.instance_key, planInstance, "bound to the plan instance, two levels above the gate");
+    assert.ok(!takenFlows(app).some((f) => f.includes("slice-claim-release")), `no per-slice release (flows: ${takenFlows(app).join(", ")})`);
+    assert.deepEqual(state.assignees.get(8), [US], "a slice never drops the shared plan claim a sibling may rely on; the plan's run-ended reconcile does");
+    assert.deepEqual(state.assignees.get(7), [US], "the epic claim is untouched");
+  });
+
+  test("plan-fanout: an adopted sub-issue held by another login escalates and runs no agent; cancel skips the slice (issue #1795)", async () => {
+    state.assignees.set(8, [OTHER]);
+    let ran = 0;
+    await app.engine.registerWorker("senior:plan", async () => childSlicePlan());
+    await app.engine.registerWorker("senior:plan-review", async () => ({ approved: true, findings: "" }));
+    await app.engine.registerWorker("senior:feature", async () => {
+      ran++;
+      return { status: "blocked" };
+    });
+    await startPlanViaApi();
+    const tasks = await claimTasks();
+    assert.equal(tasks.length, 1, `lock warning for the held child (flows: ${takenFlows(app).join(", ")})`);
+    assert.equal(ran, 0, "no implementation agent while the child is claimed elsewhere");
+    await app.engine.completeUserTask(tasks[0].userTaskKey, { resolution: "cancel" });
+    await settleFully(app);
+    assert.equal(ran, 0, "a cancelled child claim never runs the agent");
+    assert.ok(takenFlows(app).includes("ic_claim_out_gw->slice-claim-skip"), `the slice is skipped (flows: ${takenFlows(app).join(", ")})`);
+    assert.deepEqual(state.assignees.get(8), [OTHER], "another login's assignment is never touched");
+  });
+
   const closingStep = (prompt: string): DeliveryGraph => ({
     name: "claim graph",
     nodes: [{ id: "impl", kind: "agent", agent: { jobType: "senior:feature", prompt } }],
@@ -216,6 +267,61 @@ describe("issue claim on plan-fanout and delivery-graph agent steps (issue #1668
     assert.ok(run.ok, JSON.stringify(run));
     await app.settle();
     assert.deepEqual(assignedAtJob, [US], `assigned before the agent job (flows: ${takenFlows(app).join(", ")})`);
+  });
+
+  test("delivery graph: a step that closes several issues claims every one before its first agent job (issue #1795)", async () => {
+    let assignedAtJob: [string[], string[]] | undefined;
+    await app.engine.registerWorker("senior:feature", async () => {
+      assignedAtJob = [[...(state.assignees.get(7) ?? [])], [...(state.assignees.get(8) ?? [])]];
+      return { status: "done" };
+    });
+    const run = await runDeliveryGraph(app.engine, closingStep("Deliver the full stated scope of owner/repo#7. Deliver the full stated scope of owner/repo#8. Closes owner/repo#7. Closes owner/repo#8."), { repository: "owner/repo", baseBranch: "main" });
+    assert.ok(run.ok, JSON.stringify(run));
+    await app.settle();
+    assert.deepEqual(assignedAtJob, [[US], [US]], `both targets assigned before the agent job (flows: ${takenFlows(app).join(", ")})`);
+    const ledger = await app.db.open().query<{ issue_number: number }>(`SELECT issue_number FROM issue_claims ORDER BY issue_number`);
+    assert.deepEqual(ledger.map((r) => Number(r.issue_number)), [7, 8], "one ledger row per target");
+  });
+
+  test("delivery graph: a later closing target held by another login escalates once and blocks the agent; cancel skips the step (issue #1795)", async () => {
+    state.assignees.set(8, [OTHER]);
+    let ran = 0;
+    await app.engine.registerWorker("senior:feature", async () => {
+      ran++;
+      return { status: "done" };
+    });
+    const run = await runDeliveryGraph(app.engine, closingStep("Deliver the full stated scope of owner/repo#7. Deliver the full stated scope of owner/repo#8. Closes owner/repo#7. Closes owner/repo#8."), { repository: "owner/repo", baseBranch: "main" });
+    assert.ok(run.ok, JSON.stringify(run));
+    await app.settle();
+    const tasks = await claimTasks();
+    assert.equal(tasks.length, 1, `one lock warning, for the held target only (flows: ${takenFlows(app).join(", ")})`);
+    assert.equal(ran, 0, "no agent job while a later target is claimed elsewhere");
+    assert.deepEqual(state.assignees.get(7), [US], "the free target is claimed");
+    await app.engine.completeUserTask(tasks[0].userTaskKey, { resolution: "cancel" });
+    await app.settle();
+    assert.equal(ran, 0, "a cancelled claim never runs the agent");
+    assert.ok(takenFlows(app).includes("n0_clGw->n0_clSkipCt"), `the cancel skips the step (flows: ${takenFlows(app).join(", ")})`);
+    assert.deepEqual(state.assignees.get(8), [OTHER]);
+  });
+
+  test("delivery graph: with two held targets, cancelling ONE warning skips the step and withdraws the other (PR #1844 review)", async () => {
+    state.assignees.set(7, [OTHER]);
+    state.assignees.set(8, [OTHER]);
+    let ran = 0;
+    await app.engine.registerWorker("senior:feature", async () => {
+      ran++;
+      return { status: "done" };
+    });
+    const run = await runDeliveryGraph(app.engine, closingStep("Deliver the full stated scope of owner/repo#7. Deliver the full stated scope of owner/repo#8. Closes owner/repo#7. Closes owner/repo#8."), { repository: "owner/repo", baseBranch: "main" });
+    assert.ok(run.ok, JSON.stringify(run));
+    await app.settle();
+    const tasks = await claimTasks();
+    assert.equal(tasks.length, 2, "one lock warning per held target");
+    await app.engine.completeUserTask(tasks[0].userTaskKey, { resolution: "cancel" });
+    await settleFully(app);
+    assert.equal(ran, 0, "a cancelled claim never runs the agent");
+    assert.ok(takenFlows(app).includes("n0_clGw->n0_clSkipCt"), `one cancel skips the step without answering the other (flows: ${takenFlows(app).join(", ")})`);
+    assert.equal((await claimTasks()).length, 0, "the sibling target's warning is withdrawn");
   });
 
   test("delivery graph: a step that closes no issue takes no claim", async () => {
