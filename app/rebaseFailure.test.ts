@@ -197,3 +197,28 @@ test("a repository-policy refusal is its own category, never retried", () => {
     "content-conflict",
   );
 });
+
+test("a failed-resolution sentence keeps its content-conflict category", () => {
+  for (const summary of [
+    "No conflicts could be resolved automatically; manual intervention required",
+    "no conflicts were resolved",
+  ]) {
+    assert.equal(classifyRebaseFailure({ ...base, summary }), "content-conflict", summary);
+  }
+});
+
+test("an explicit signing requirement is a refusal, alone or alongside a network failure", () => {
+  for (const summary of ["Push rejected: commits must be signed", "Push rejected: commits must be signed\ngit push failed: HTTP 503"]) {
+    assert.equal(classifyRebaseFailure({ ...base, summary }), "policy-refusal", summary);
+  }
+});
+
+test("a descriptive protected-branch mention needs refusal context", () => {
+  for (const summary of [
+    "Rebased onto protected branch main; git push failed: HTTP 503",
+    "branch protection is enabled on main; git push failed: HTTP 502",
+  ]) {
+    assert.equal(classifyRebaseFailure({ ...base, summary }), "transient", summary);
+  }
+  assert.equal(classifyRebaseFailure({ ...base, summary: "push rejected by branch protection on main" }), "policy-refusal");
+});
