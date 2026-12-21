@@ -305,6 +305,10 @@ export function makeHandler(deps: {
   const carry = deps.carry ?? { reader: () => null, post: async () => {} };
   const readPrState =
     deps.readPrState ?? ((r: string, n: number) => fetchPrState(r, n, process.env.GITHUB_TOKEN ?? ""));
+  // CONFIRMATION reads (PR #1791 review) must bypass the gh snapshot cache: a re-read that reuses `pre`'s
+  // cached CLOSED snapshot cannot see an operator reopen. Injected readers are preserved verbatim.
+  const confirmPrState =
+    deps.readPrState ?? ((r: string, n: number) => fetchPrState(r, n, process.env.GITHUB_TOKEN ?? "", { fresh: true }));
   // Issue #901 (PR #1396 review): EVERY outcome carries an explicit `blockedByChecks`, so a later
   // non-CI `blocked` can never inherit a stale `true` from an earlier attempt's process variable.
   const lockIoMs = deps.lockIoBudgetMs ?? LOCK_IO_BUDGET_MS;
@@ -415,7 +419,7 @@ export function makeHandler(deps: {
       // An unconfirmed request survives only an UNKNOWN close outcome (a disproven close settles it): the
       // close may have been nwf's own, so neither reopen (no proof) nor abandon (it may be finished work).
       // Skip escalation only on a POSITIVE OPEN/MERGED re-check: an unreadable state escalates.
-      const again = classifyPrLiveness(await readPrState(repo, prNumber).catch(() => null));
+      const again = classifyPrLiveness(await confirmPrState(repo, prNumber).catch(() => null));
       if (again === "open" || again === "merged") return { mergeStatus: "retry", mergeCooldown: true };
       return {
         mergeStatus: "blocked",
@@ -430,7 +434,7 @@ export function makeHandler(deps: {
       // re-check liveness before abandoning, and retry if it is no longer closed.
       // Fenced against a close intent committed during the re-read (PR #1791 review): the ONE shared
       // transition-fenced gate decides, so nwf's own in-flight close never abandons the owner.
-      const reconfirm = async () => classifyPrLiveness(await readPrState(repo, prNumber).catch(() => null)) === "closed";
+      const reconfirm = async () => classifyPrLiveness(await confirmPrState(repo, prNumber).catch(() => null)) === "closed";
       const gone = ownerLive ? await closedPrIsGone(app.data, prKey, reconfirm) : await reconfirm();
       if (!gone) return { mergeStatus: "retry", mergeCooldown: true };
     }
@@ -452,7 +456,7 @@ export function makeHandler(deps: {
       }
       // Another actor may have reopened and merged it during the retry window: re-check before
       // escalating so a merged PR takes the merged short-circuit on the retry instead.
-      const after = classifyPrLiveness(await readPrState(repo, prNumber).catch(() => null));
+      const after = classifyPrLiveness(await confirmPrState(repo, prNumber).catch(() => null));
       // Only a POSITIVE OPEN/MERGED re-check skips escalation; `unknown` must not cycle silently.
       if (after === "open" || after === "merged") return { mergeStatus: "retry", mergeCooldown: true };
       return {

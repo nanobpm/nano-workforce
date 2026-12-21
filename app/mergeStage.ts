@@ -353,7 +353,7 @@ export async function maybeEnsureFreshHeadRun(
   readTransitionCount: DraftTransitionCounter = (r, n) => fetchDraftTransitionCount(r, n, process.env.GITHUB_TOKEN ?? ""),
   reopen: EvidenceReopen = (r, n, closedSinceMs, closedEventId, stillOwns) => reopenPullRequestWithRetry(r, n, { closedSinceMs, ...(closedEventId !== undefined ? { closedEventId } : {}), ...(stillOwns ? { stillOwns } : {}) }),
   /** A FRESH read of whether the PR is open, taken after the close intent is sampled (PR #1791 review). */
-  readOpen: (repo: string, number: number) => Promise<boolean> = async (r, n) => classifyPrLiveness(await fetchPrState(r, n, process.env.GITHUB_TOKEN ?? "")) === "open",
+  readOpen: (repo: string, number: number) => Promise<boolean> = async (r, n) => classifyPrLiveness(await fetchPrState(r, n, process.env.GITHUB_TOKEN ?? "", { fresh: true })) === "open",
 ): Promise<boolean> {
   // APP-OWNED RESTORE INTENT (PR #1480 review): a draft toggle persists `toggle-pending:<head>` BEFORE
   // converting, so a convert whose mark-ready failed is reconciled on a later pass / after a restart —
