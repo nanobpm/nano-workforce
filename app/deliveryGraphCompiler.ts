@@ -2860,7 +2860,7 @@ function serviceBodyLines(
     ...gateIn.map((f) => `        <bpmn:incoming>${f}</bpmn:incoming>`),
     `        <bpmn:outgoing>${el}_g0</bpmn:outgoing>`,
     `        <bpmn:outgoing>${el}_g1</bpmn:outgoing>`,
-    `        <bpmn:incoming>${el}_clNo</bpmn:incoming>`,
+    `        <bpmn:incoming>${el}_clCt</bpmn:incoming>`,
     "      </bpmn:exclusiveGateway>",
     ...contractEscalation,
     ...reset,
@@ -2926,7 +2926,6 @@ function agentClaimLines(el: string, reservedTargets: readonly string[], contrac
     `            <zeebe:input ${attr("source", "=if (is defined(escalationAssignee)) then escalationAssignee else null")} target="escalationAssignee" />`,
     `            <zeebe:output ${attr("source", "=if (is defined(claimCancelled)) then claimCancelled = true else false")} target="${cancelled}" />`,
     `            <zeebe:output ${attr("source", `=if (is defined(claimCancelled) and claimCancelled = true) then "${AGENT_SKIPPED_STATUS}" else null`)} target="status" />`,
-    `            <zeebe:output ${attr("source", `=if (is defined(claimCancelled) and claimCancelled = true) then (${skippedContract}) else null`)} target="${contractMetVar}" />`,
     "          </zeebe:ioMapping>",
     "        </bpmn:extensionElements>",
     `        <bpmn:incoming>${el}_clGo</bpmn:incoming>`,
@@ -2941,7 +2940,20 @@ function agentClaimLines(el: string, reservedTargets: readonly string[], contrac
     flow(`${el}_clSkip`, `${el}_clNeed`, `${el}_lock`),
     flow(`${el}_clDone`, `${el}_claim`, `${el}_clGw`),
     flow(`${el}_clOk`, `${el}_clGw`, `${el}_lock`),
-    `      <bpmn:sequenceFlow id="${el}_clNo" name="cancelled" sourceRef="${el}_clGw" targetRef="${el}_gate"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=${cancelled} = true</bpmn:conditionExpression></bpmn:sequenceFlow>`,
+    // The skip contract is evaluated HERE, in the caller node's scope after the call returns (PR #1792
+    // review): an output mapping on the call activity would see the called gate's own variables (e.g. its
+    // `claimTakeover`) shadowing the node's facts of the same name, so a null node fact could pass.
+    `      <bpmn:intermediateThrowEvent id="${el}_clSkipCt" name="Evaluate skip contract">`,
+    "        <bpmn:extensionElements>",
+    "          <zeebe:ioMapping>",
+    `            <zeebe:output ${attr("source", `=${skippedContract}`)} target="${contractMetVar}" />`,
+    "          </zeebe:ioMapping>",
+    "        </bpmn:extensionElements>",
+    `        <bpmn:incoming>${el}_clNo</bpmn:incoming>`,
+    `        <bpmn:outgoing>${el}_clCt</bpmn:outgoing>`,
+    "      </bpmn:intermediateThrowEvent>",
+    flow(`${el}_clCt`, `${el}_clSkipCt`, `${el}_gate`),
+    `      <bpmn:sequenceFlow id="${el}_clNo" name="cancelled" sourceRef="${el}_clGw" targetRef="${el}_clSkipCt"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=${cancelled} = true</bpmn:conditionExpression></bpmn:sequenceFlow>`,
     // Retry routing (PR #1792 review): a Retry after a claim cancel holds neither the claim nor the repo
     // lock, so it re-enters the claim (whose outcome re-sets the cancel flag, then takes the lock); any
     // other Retry already holds the lock and re-arms the work SLA.

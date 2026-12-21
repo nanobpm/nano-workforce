@@ -136,7 +136,9 @@ export async function currentGateCallerRun(data: DataLayer, runKey: string): Pro
   const asKey = (v: string | number | null | undefined): string | null => (v == null ? null : String(v));
   if (runKey.startsWith(PLAN_CLAIM_RUN_KEY_PREFIX)) {
     const rows = await data.open().query<{ process_key: string | number | null }>(`SELECT "process_key" FROM "plans" WHERE "plan_key" = ?`, [runKey.slice(PLAN_CLAIM_RUN_KEY_PREFIX.length)]);
-    return rows[0] ? { launch: null, instance: asKey(rows[0].process_key) } : null;
+    // Only a real plan row answers here: a graph step key such as `plan:deploy:n0:lock` (graph run key
+    // `plan:deploy`) also carries the prefix, and must fall through to the graph lookup (PR #1792 review).
+    if (rows[0]) return { launch: null, instance: asKey(rows[0].process_key) };
   }
   const graph = graphRunKeyOfLock(runKey);
   if (graph === null) return null;

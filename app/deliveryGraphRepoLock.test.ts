@@ -205,7 +205,8 @@ test("issue #1348: the compiled agent step wires the canonical lock workers and 
   // cancelled issue claim (issue #1668) routes through the producer-contract gate (PR #1792 review).
   const intoEnd = [...bpmn.matchAll(/sourceRef="(\w+)" targetRef="n0_end"/g)].map((m) => m[1]);
   assertEquals(intoEnd.sort(), ["n0_unlock", "n0_unlockGw"]);
-  assert(/<bpmn:sequenceFlow id="(\w+)_clNo" name="cancelled" sourceRef="\1_clGw" targetRef="\1_gate"/.test(bpmn), "a cancelled claim takes the contract gate");
+  assert(/<bpmn:sequenceFlow id="(\w+)_clNo" name="cancelled" sourceRef="\1_clGw" targetRef="\1_clSkipCt"/.test(bpmn), "a cancelled claim evaluates the skip contract");
+  assert(/<bpmn:sequenceFlow id="(\w+)_clCt" sourceRef="\1_clSkipCt" targetRef="\1_gate"/.test(bpmn), "then takes the contract gate in the caller scope");
   // PR #1792 review: Retry funnels through `_rtGw` — after a claim cancel it re-enters the claim (and so
   // the repo lock); otherwise it keeps the held lock and re-arms the SLA. No retry bypasses both.
   assert(/<bpmn:sequenceFlow id="(\w+)_r1" sourceRef="\1_retry" targetRef="\1_rtGw"/.test(bpmn), "retry goes through the claim-cancel check");
