@@ -664,10 +664,44 @@ test("a failed close after the evidence comment retries the close without a seco
   };
   assertEquals((await pollSplitParents(f.deps)).closed, []);
   assertEquals(f.posted.length, 1);
-  assert(f.posted[0].includes("<!-- nwf-split-parent-close:o/r#1 -->"));
+  assert(f.posted[0].includes("<!-- nwf-split-parent-close:o/r#1@o/r#10 -->"));
   f.deps.closeIssue = realClose;
   f.advance();
   assertEquals((await pollSplitParents(f.deps)).closed, ["o/r#1"]);
   assertEquals(f.closed, [1]);
   assertEquals(f.posted.length, 1);
+});
+
+test("#1768 review: a prior closure's evidence comment (older PR) does not dedupe a new closure's evidence", async () => {
+  const f = closeFixture();
+  f.posted.push("old evidence <!-- nwf-split-parent-close:o/r#1@o/r#5 -->");
+  assertEquals((await pollSplitParents(f.deps)).closed, ["o/r#1"]);
+  assertEquals(f.posted.length, 2);
+  assert(f.posted[1].includes("o/r#10"));
+});
+
+test("#1768 review: a redispatch during the evidence post skips the close", async () => {
+  const f = closeFixture();
+  let current = true;
+  f.deps.stillCurrent = () => current;
+  const post = f.deps.commentIssue;
+  f.deps.commentIssue = async (r: string, n: number, b: string) => {
+    await post(r, n, b);
+    current = false;
+  };
+  assertEquals((await pollSplitParents(f.deps)).closed, []);
+  assertEquals(f.closed, []);
+});
+
+test("#1768 review: a redispatch during the write-ahead reservation raises no task", async () => {
+  const f = closeFixture();
+  f.deps.issueClosure = async (_r: string, n: number) => (n === 1 ? open : { state: "closed", reason: "not_planned" });
+  let current = true;
+  let created = 0;
+  f.deps.stillCurrent = () => current;
+  f.deps.store = { has: async () => false, reserve: async () => void (current = false), record: async () => {} };
+  // biome-ignore lint/suspicious/noExplicitAny: test double for the engine seam
+  f.deps.engine = { createInstance: async () => (created++, { processInstanceKey: "1" }) } as any;
+  assertEquals((await pollSplitParents(f.deps)).raised, []);
+  assertEquals(created, 0);
 });

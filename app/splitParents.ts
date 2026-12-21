@@ -88,16 +88,18 @@ export function decideSplitParent(run: SplitParentRun, parent: IssueClosure, fol
     return {
       kind: "close",
       comment:
-        `Closing: this issue was delivered in parts — PR ${run.pr_key} and its follow-ups, all now completed:\n\n${list}\n\n${splitParentCloseMarker(run.feature_key)}\n<!-- nano-agent -->`,
+        `Closing: this issue was delivered in parts — PR ${run.pr_key} and its follow-ups, all now completed:\n\n${list}\n\n${splitParentCloseMarker(run.feature_key, run.pr_key)}\n<!-- nano-agent -->`,
     };
   }
   return { kind: "none" };
 }
 
-/** Hidden per-run marker on the close evidence comment: a retry after a failed close finds it and
- *  never posts the comment twice. */
-export function splitParentCloseMarker(featureKey: string): string {
-  return `<!-- nwf-split-parent-close:${featureKey} -->`;
+/** Hidden per-closure marker on the close evidence comment: a retry after a failed close finds it and
+ *  never posts the comment twice. Keyed on the run AND its PR incarnation: `feature_key` is reused
+ *  across redispatches, so a later closure (after a reopen, delivered by a new PR) must post its own
+ *  evidence rather than match the previous closure's comment. */
+export function splitParentCloseMarker(featureKey: string, prKey: string): string {
+  return `<!-- nwf-split-parent-close:${featureKey}@${prKey} -->`;
 }
 
 /** Re-check cadence per run, and per-pass cap (each row costs GitHub reads). */
@@ -239,9 +241,12 @@ export async function pollSplitParents(deps: SplitParentDeps): Promise<{ closed:
         // Evidence comment FIRST: a failed comment throws and skips the close, so the parent stays open
         // and the next pass retries. The per-run marker keeps a retry after a failed close from posting
         // the comment twice; an unreadable comment list decides nothing.
-        const posted = await deps.hasComment(run.repo, run.issue_number, splitParentCloseMarker(run.feature_key));
+        const posted = await deps.hasComment(run.repo, run.issue_number, splitParentCloseMarker(run.feature_key, run.pr_key));
         if (posted === null) continue;
         if (!posted) await deps.commentIssue(run.repo, run.issue_number, d.comment);
+        // A redispatch during the scan/post must not let the old run's evidence close the replacement's
+        // issue: re-check the incarnation immediately before the irreversible close.
+        if (!deps.stillCurrent(run)) continue;
         await deps.closeIssue(run.repo, run.issue_number);
         out.closed.push(run.feature_key);
       } else if (d.kind === "escalate") {
@@ -251,6 +256,8 @@ export async function pollSplitParents(deps: SplitParentDeps): Promise<{ closed:
         if ((await deps.store.has(keys.current)) || (await deps.store.has(keys.previous))) continue;
         // Write-ahead: claim the fingerprint durably FIRST (fail closed — a failed claim raises nothing).
         await deps.store.reserve(keys.current);
+        // Re-check the incarnation after the (async) reservation: never raise a task for a superseded run.
+        if (!deps.stillCurrent(run)) continue;
         const created = await deps.engine.createInstance({
           processDefinitionId: SPLIT_PARENT_PROCESS_ID,
           variables: { question: d.question, escalationAssignee: null, escalationSlaTimeout: deps.slaTimeout, resolution: null, answer: null },
