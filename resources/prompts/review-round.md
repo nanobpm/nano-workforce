@@ -100,6 +100,8 @@ Because several agents may run on the same host at once:
    If `answer` is present, it is a human's instruction: either the decision on the
    escalation you raised last round, or change requests from merge approval of this
    converged PR. Act on it first, on this same PR branch (never open a new PR).
+   When `answer` ends with a `Decided question` section, the human answered THAT canonical
+   scope question, not your earlier wording — read a bare `yes`/`no` against it.
    If `adversarialFindings` is present, you are **re-dispatched within the same round**:
    a separate adversarial reviewer (a different agent, often a different model) read
    the diff you just pushed and reported the findings below **before** Copilot is asked

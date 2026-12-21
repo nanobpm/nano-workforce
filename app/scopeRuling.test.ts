@@ -239,3 +239,19 @@ test("literal asterisks, fractional thresholds, label associations and nested ma
   assertEquals(stripScopeRulingMarkers(`CLI ${nested}`), "CLI", "nested markers are stripped until stable");
   assertEquals(key(`CLI flag ${nested}`), key("CLI flag"));
 });
+
+test("material modifiers and quoted literals are never dropped as deferral filler (review r4996016035)", () => {
+  const r = (remainder: string) => scopeMaterialFingerprint({ issue: 7, remainder, evidence: [] });
+  const e = (item: string) => scopeMaterialFingerprint({ issue: 7, remainder: "x deferred", evidence: [item] });
+  assertEquals(r("Export pending invoices deferred") === r("Export invoices deferred"), false, "remainder modifier");
+  assertEquals(r("Export missing invoices") === r("Export invoices"), false, "remainder modifier, no deferral verb");
+  assertEquals(e("Support deferred constraints") === e("Support constraints"), false, "evidence modifier");
+  assertEquals(e("Handle remaining retries") === e("Handle retries"), false, "evidence modifier");
+  assertEquals(e("Status `pending` is shown") === e("Status `missing` is shown"), false, "quoted identifiers");
+  assertEquals(e("Status `pending`") === e("Status"), false, "trailing quoted literal is kept");
+  // Genuine deferral phrasing stays wording-only.
+  assertEquals(r("Export invoices is still deferred"), r("Export invoices deferred"));
+  assertEquals(r("Export invoices left for later"), r("Export invoices"));
+  assertEquals(r("Export invoices has been postponed until a follow-up"), r("Export invoices"));
+  assertEquals(e("Status `pending` is shown"), e("status pending shown"), "backticks themselves are formatting");
+});

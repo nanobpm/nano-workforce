@@ -2761,3 +2761,12 @@ test("isSummaryThreadBacked #1701: known open threads back it; unknown link / cl
   assertEquals(isSummaryThreadBacked(`🔵 Needs a closer look\n${V2_OPEN_TWO}`, [thread(false, [11]), thread(false, [22])]), false);
   assertEquals(isSummaryThreadBacked("### 🟡 Changes recommended", []), false);
 });
+
+test("record-answer hands the review agent the decided scope question with the answer (review r4996016060)", () => {
+  const task = flat.match(/<bpmn:serviceTask\b[^>]*\bid="record-answer"[^>]*>.*?<\/bpmn:serviceTask>/);
+  assert(task, "record-answer task missing");
+  // The next review round consumes raw `answer`: a `yes` to the canonical "keep the closing keyword?"
+  // question must not be read as a `yes` to the agent's own opposite-phrased question.
+  assertStringIncludes(task[0], 'source="=(if scopePending = true and is defined(question) and question != null then answer + &#34;\\n\\n---\\nDecided question');
+  assertStringIncludes(task[0], '+ question else answer)" target="answer"');
+});

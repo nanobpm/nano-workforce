@@ -68,30 +68,42 @@ export function parseScopeRulingRequest(vars: object): ScopeRulingRequest | unde
   return { issue, remainder, evidence: splitEvidence(own(vars, "scopeRulingEvidence")), ...(repo ? { repo: repo.toLowerCase() } : {}) };
 }
 
-// Words that carry no material scope: articles, auxiliaries, and the status verbs a deferral is phrased
-// with ("deferred", "postponed", "has been deferred", "left for later"). Dropping them makes grammatical and
-// synonymous rewording of the SAME remainder stable. Negation is NOT dropped — it is canonicalised to
-// `not` and kept in its clause, so "CLI is not deferred; migration is deferred" never collides with the
-// swapped scope.
-const FILLER = new Set(["a", "an", "the", "is", "are", "was", "were", "be", "been", "being", "has", "have", "had", "will", "would", "should", "still", "currently", "now", "yet", "also", "only", "deferred", "defer", "defers", "deferring", "postponed", "postpone", "punted", "delayed", "undelivered", "missing", "remaining", "remainder", "outstanding", "pending", "later", "left", "for", "until", "follow-up", "followup"]);
+// Words that carry no material scope ANYWHERE: articles and auxiliaries. Everything else is material by
+// default (a modifier like `pending` in "Export pending invoices", or `deferred` in "Support deferred
+// constraints", changes the deliverable). Deferral PHRASING is dropped only where it is phrasing: a
+// deferral verb after an auxiliary/adverb ("is deferred", "has been postponed", "still deferred") or
+// trailing its clause ("CLI deferred", "export left for later"). Negation is NOT dropped — it is
+// canonicalised to `not` and kept in its clause, so "CLI is not deferred; migration is deferred" never
+// collides with the swapped scope. A backtick-quoted literal (`pending`) is never dropped.
+const FILLER = new Set(["a", "an", "the", "is", "are", "was", "were", "be", "been", "being", "has", "have", "had", "will", "would", "should"]);
+const DEFERRAL = new Set(["deferred", "defer", "defers", "deferring", "postponed", "postpone", "punted", "delayed"]);
+/** Adverbs that are wording only when they qualify a deferral verb ("still deferred"). */
+const DEFERRAL_ADVERB = new Set(["still", "currently", "now", "yet", "also"]);
+/** Words that are deferral phrasing only at the END of a clause ("left for later", "until a follow-up"). */
+const DEFERRAL_TAIL = new Set([...DEFERRAL, ...DEFERRAL_ADVERB, "left", "for", "until", "to", "later", "follow-up", "followup", "undelivered", "outstanding", "remaining", "pending", "missing"]);
 const NEGATION = new Set(["not", "no", "never", "isnt", "arent", "wasnt", "werent", "wont", "isn't", "aren't", "wasn't", "weren't", "won't", "n't"]);
+/** Prefix marking a token that came from a backtick-quoted literal (never filler). */
+const LITERAL = "\u2063";
 
 function normText(s: string): string {
   // Only Markdown EMPHASIS asterisks are formatting (`**cli**`, `*cli*`); a literal `*` (`src/*.ts`,
-  // `int*`) is material and kept.
+  // `int*`) is material and kept. Backticks are formatting too, but the words they quote are literals:
+  // mark them so the filler/deferral rules never drop a quoted identifier.
   return s
     .normalize("NFKC")
+    .replace(/\u2063/gu, "")
     .toLowerCase()
     .replace(/\*\*(?=\S)([^*]*?\S)\*\*/gu, "$1")
     .replace(/(^|[\s(])\*(?=[^\s*])([^*]*?[^\s*])\*(?=$|[\s).,;:!?])/gu, "$1$2")
+    .replace(/`([^`]*)`/gu, (_m, inner: string) => inner.replace(/(^|\s)(?=\S)/gu, `$1${LITERAL}`))
     .replace(/[`"“”]/gu, "")
     .replace(/[‘’]/gu, "'");
 }
 
-/** One clause as an ORDERED token sequence: filler dropped, negation canonicalised, every other token
- *  (short identifiers like `ui`/`db` and numbers included) kept in order. */
+/** One clause as an ORDERED token sequence: articles/auxiliaries and deferral phrasing dropped,
+ *  negation canonicalised, every other token (short identifiers like `ui`/`db` and numbers included)
+ *  kept in order. */
 function clauseKey(clause: string): string {
-  const out: string[] = [];
   // Comparison operators and `%` are MATERIAL (`latency < 100 ms` vs `> 100 ms`): canonicalise them to
   // spaced standalone tokens so spacing is wording-only but a changed operator changes the key.
   const spaced = clause
@@ -100,13 +112,29 @@ function clauseKey(clause: string): string {
     .replace(/≠/gu, "!=")
     .replace(/(<=|>=|!=|==|<>|=>|<|>|=|%)/gu, " $1 ");
   // `+` is an identifier character (C vs C++), as are `#`, `/`, `.`, `_`, `'`, `-`, and a literal `*`.
-  for (const raw of spaced.split(/\s+|[^\p{L}\p{N}/#._'+*<>=!%-]+/u)) {
+  const raws: { t: string; lit: boolean }[] = [];
+  for (const raw0 of spaced.split(/\s+|[^\p{L}\p{N}/#._'+*<>=!%\u2063-]+/u)) {
+    const lit = raw0.includes(LITERAL);
     // A leading minus or decimal point before a digit is a SIGN / fraction (`>= -10`, `.5`, `-.5`), not
     // formatting: keep it.
-    const t = raw.replace(/^(?:[_']|\.(?!\p{N})|-(?!\.?\p{N}))+|[._'-]+$/gu, "");
-    if (t === "" || FILLER.has(t)) continue;
-    out.push(NEGATION.has(t) ? "not" : t);
+    const t = raw0.replaceAll(LITERAL, "").replace(/^(?:[_']|\.(?!\p{N})|-(?!\.?\p{N}))+|[._'-]+$/gu, "");
+    if (t !== "") raws.push({ t, lit });
   }
+  const phrasing = (i: number) => !raws[i].lit && (FILLER.has(raws[i].t) || DEFERRAL_ADVERB.has(raws[i].t));
+  const toks: { t: string; lit: boolean }[] = [];
+  for (let i = 0; i < raws.length; i++) {
+    const { t, lit } = raws[i];
+    if (!lit && FILLER.has(t)) continue;
+    // A deferral verb qualified by an auxiliary/adverb ("is deferred", "has been postponed", "still
+    // deferred") is phrasing; a bare one mid-clause ("support deferred constraints") is a material modifier.
+    if (!lit && DEFERRAL.has(t) && i > 0 && phrasing(i - 1)) continue;
+    // An adverb directly qualifying a deferral verb ("still deferred") is phrasing too.
+    if (!lit && DEFERRAL_ADVERB.has(t) && raws[i + 1] && !raws[i + 1].lit && DEFERRAL.has(raws[i + 1].t)) continue;
+    toks.push({ t: !lit && NEGATION.has(t) ? "not" : t, lit });
+  }
+  // Trailing deferral phrasing ("CLI deferred", "export left for later").
+  while (toks.length > 0 && !toks[toks.length - 1].lit && DEFERRAL_TAIL.has(toks[toks.length - 1].t)) toks.pop();
+  const out = toks.map((x) => x.t);
   return out.join(" ");
 }
 
@@ -131,7 +159,8 @@ function clauses(text: string): string[] {
     // item keeps its label — moving a deliverable between labels changes the key.
     const labelled = /^([^:]*\S)\s*:\s+(.*)$/su.exec(sentence);
     const label = labelled ? clauseKey(labelled[1]) : "";
-    const body = labelled && label !== "" ? labelled[2] : sentence;
+    // A label that is pure deferral phrasing (`Deferred: …`) qualifies nothing: drop it, keep its body.
+    const body = labelled ? labelled[2] : sentence;
     for (const part of body.split(/,+(?:\s|$)|\s(?:and|while|but|plus|as well as)\s/u)) {
       const k = clauseKey(part);
       if (k !== "") out.push(label !== "" && labelled ? `${label} : ${k}` : k);
