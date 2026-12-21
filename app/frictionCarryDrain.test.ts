@@ -15,6 +15,7 @@ import {
   collectFriction,
   type FrictionConfig,
   type FrictionSignal,
+  frictionIntervalMs,
   frictionLagMs,
   frictionSweepLag,
   newRegionMaxPages,
@@ -84,6 +85,17 @@ test("a backlogged sweep reads a larger page budget; lag is exposed", () => {
   assertEquals(newRegionMaxPages(null, now), AGENT_INSTANCE_MAX_PAGES);
   assertEquals(newRegionMaxPages("2026-01-01T23:00:00.000Z", now), AGENT_INSTANCE_MAX_PAGES);
   assertEquals(newRegionMaxPages("2026-01-01T00:00:00.000Z", now), AGENT_INSTANCE_MAX_PAGES * BACKLOG_PAGE_MULTIPLIER);
+});
+
+test("issue #1831: the backlog threshold is relative to the sweep interval (default PT12H)", () => {
+  const now = new Date("2026-01-02T00:00:00.000Z");
+  const intervalMs = frictionIntervalMs();
+  assertEquals(intervalMs, 12 * 3_600_000);
+  // ~12h behind is the normal cadence at the default interval: normal page budget.
+  assertEquals(newRegionMaxPages("2026-01-01T12:00:00.000Z", now, intervalMs), AGENT_INSTANCE_MAX_PAGES);
+  assertEquals(newRegionMaxPages("2026-01-01T11:55:00.000Z", now, intervalMs), AGENT_INSTANCE_MAX_PAGES);
+  // Well past interval + BACKLOG_LAG_MS (12h + 6h): backlogged.
+  assertEquals(newRegionMaxPages("2026-01-01T04:00:00.000Z", now, intervalMs), AGENT_INSTANCE_MAX_PAGES * BACKLOG_PAGE_MULTIPLIER);
 });
 
 test("issue #1831: a carry chain overflowing the digest budget drains and analysisStart advances", async () => {

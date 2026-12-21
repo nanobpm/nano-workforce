@@ -1189,7 +1189,7 @@ export const AGENT_INSTANCE_PAGE_SIZE = 100;
  *  runs than this is read oldest-first up to the ceiling and the watermark is clamped to the last
  *  listed run, so the rest is swept next time — a collect can never walk the engine's whole history. */
 export const AGENT_INSTANCE_MAX_PAGES = 20;
-/** Issue #1831: while the watermark lags `now` by more than this, the sweep is BACKLOGGED and reads
+/** Issue #1831: while the watermark lags `now` by more than the sweep interval plus this, the sweep is BACKLOGGED and reads
  *  {@link BACKLOG_PAGE_MULTIPLIER}× the page budget so it catches up faster than real time; once
  *  caught up it returns to {@link AGENT_INSTANCE_MAX_PAGES}. */
 export const BACKLOG_LAG_MS = 6 * 60 * 60 * 1000;
@@ -1200,9 +1200,10 @@ export const BACKLOG_PAGE_MULTIPLIER = 4;
 export const CARRY_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
 /** Pure: the page budget for the new-region listing — enlarged while the watermark lags (#1831). */
-export function newRegionMaxPages(priorWatermark: string | null, now: Date): number {
+export function newRegionMaxPages(priorWatermark: string | null, now: Date, intervalMs: number = frictionIntervalMs()): number {
   const lag = frictionLagMs(priorWatermark, now);
-  return lag !== null && lag > BACKLOG_LAG_MS ? AGENT_INSTANCE_MAX_PAGES * BACKLOG_PAGE_MULTIPLIER : AGENT_INSTANCE_MAX_PAGES;
+  // Relative to the cadence: at the default 12h interval every sweep sees ~12h of lag, which is normal.
+  return lag !== null && lag > intervalMs + BACKLOG_LAG_MS ? AGENT_INSTANCE_MAX_PAGES * BACKLOG_PAGE_MULTIPLIER : AGENT_INSTANCE_MAX_PAGES;
 }
 
 /** Pure: how far the sweep watermark trails `now` (ms, never negative), or null before the first sweep. */
@@ -1409,7 +1410,7 @@ async function collectFrictionOnce(deps: CollectDeps): Promise<CollectResult> {
   // late-visible OVERLAP (readStart, watermark]. Already-swept overlap rows can never consume the new
   // region's page budget, so a window over the ceiling always makes forward progress next sweep.
   // Issue #1831: a backlogged sweep reads a larger page budget so it catches up faster than real time.
-  const listed = await listWindowAgentInstances(engine, { readStart: windowStart, windowEnd }, { maxPages: newRegionMaxPages(priorWatermark, deps.now) });
+  const listed = await listWindowAgentInstances(engine, { readStart: windowStart, windowEnd }, { maxPages: newRegionMaxPages(priorWatermark, deps.now, frictionIntervalMs()) });
   const overlap =
     readStart === windowStart
       ? null
