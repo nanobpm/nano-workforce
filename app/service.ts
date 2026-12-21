@@ -31,7 +31,7 @@ import { type DeliveryOwnerReaders, parentLiveOwner, pollUnownedSkippedFeatures,
 import { listIssueComments, retryOutstandingIssuePrLinks } from "./issuePrLink.ts";
 import { pollLineage } from "./lineage.ts";
 import { healFalseMerges } from "./mergedTruth.ts";
-import { loadMergeProtocolChecked, loadMergeProtocolOutcome, refreshMergeProtocolDiagnostics } from "./mergeProtocol.ts";
+import { dispatchFollowUpPolicyFrom, loadMergeProtocolChecked, loadMergeProtocolOutcome, refreshMergeProtocolDiagnostics } from "./mergeProtocol.ts";
 import { pollMerges } from "./mergeStage.ts";
 import { lookupMissingPr, reconcileMissingPrRows } from "./missingPr.ts";
 import { featureEscalationsOrphanStore, pollOrphanPrSweep, sqlPrReleaseStore } from "./orphanPrSweep.ts";
@@ -116,12 +116,7 @@ async function pollGithubFollowUps(data: DataLayer, engine: EngineClient, token:
         return protocol.followUps ?? null;
       },
       // Dispatch-time re-check: uncached, fail-closed — only a confirmed-absent descriptor is "no policy".
-      dispatchRepoPolicy: async (repo) => {
-        const outcome = await loadMergeProtocolOutcome(repo, token);
-        if (outcome.kind === "absent") return null;
-        if (outcome.kind !== "ok") throw new Error(`merge protocol unreadable for ${repo}`);
-        return outcome.protocol.followUps ?? null;
-      },
+      dispatchRepoPolicy: async (repo) => dispatchFollowUpPolicyFrom(await loadMergeProtocolOutcome(repo, token), repo),
       planDelivery: (plan) => derivePlanDelivery(data, plan),
       dispatch: defaultFollowUpStarter(
         data,

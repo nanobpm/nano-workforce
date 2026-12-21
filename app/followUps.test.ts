@@ -1209,6 +1209,18 @@ test("#1259 a re-seeded feature run (pr_key reset) freezes the previous run's po
   });
 });
 
+test("#1308 a restart freezes the previous run's policy onto an ALREADY-HARVESTED PR (pending approvals keep it)", async () => {
+  await withData(async (data) => {
+    await seedFeature(data, 12, 7);
+    data.source().db.run("INSERT INTO followup_harvests (pr_key, harvested_at) VALUES ('o/r#7', '2026-01-01T00:00:00Z')");
+    const { deps: d } = deps(fakeGithub({}));
+    const starter = defaultFollowUpStarter(data, d.engine, async (_repo, base) => base, undefined, async () => ({ probes: [] }));
+    await starter.start("o/r#12", "main", false, true);
+    setFollowUpPolicy(data, "o/r#12", "dispatch"); // the restart's override must not leak to the harvested PR
+    assertEquals(readFollowUpPolicy(data, ["o/r#7", "o/r#12"]), null);
+  });
+});
+
 test("#1259 an unreadable repo policy fails the harvest (retried) instead of recording a default", async () => {
   await withData(async (data) => {
     await seedMergedPr(data);

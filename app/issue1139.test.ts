@@ -15,7 +15,7 @@ import {
   setAutoAcceptPolicy,
 } from "./autoAccept.ts";
 import { serialTx } from "./serialTx.ts";
-import { closerLookAssessorEnabled, loadMergeProtocolChecked, loadMergeProtocolOutcome } from "./mergeProtocol.ts";
+import { closerLookAssessorEnabled, dispatchFollowUpPolicyFrom, loadMergeProtocolChecked, loadMergeProtocolOutcome } from "./mergeProtocol.ts";
 import { nextOverlapRev, type OverlapIo, overlapBodyRev, readOverlapProjectionRev, recordOverlaps, stampOverlapProjection, refreshOverlapBodies, renderOverlapSection, resolveReversedOverlapEdges } from "./prOverlap.ts";
 import { fireDepsTimeout, resolveReversedOverlapDependencies } from "./overlapOrdering.ts";
 import { autoAcceptWithPolicy, closerLookAssessorEnabledFor, ownsRunLive, unreadableFlags } from "../workers/converge-gate/worker.ts";
@@ -701,4 +701,17 @@ test("#1139 unreadableFlags: only a descriptor with no loose policy bypasses the
   const bad = await loadMergeProtocolOutcome("o/f3", "", at("{not json"));
   assertEquals(unreadableFlags(bad), { protocolUnreadable: true, looseReadable: false });
   assertEquals(unreadableFlags({ kind: "absent" }), { protocolUnreadable: false, looseReadable: false });
+});
+
+test("#1308 dispatch-time follow-up policy: loose descriptor without requiredChecks is honoured; unreadable throws", async () => {
+  const at = (raw: string) => async (_r: string, p: string) => (p.endsWith(".json") ? raw : null);
+  assertEquals(dispatchFollowUpPolicyFrom(await loadMergeProtocolOutcome("o/a", "", at(JSON.stringify({ followUps: "dispatch" }))), "o/a"), "dispatch");
+  assertEquals(dispatchFollowUpPolicyFrom(await loadMergeProtocolOutcome("o/b", "", async () => null), "o/b"), null);
+  let threw = false;
+  try {
+    dispatchFollowUpPolicyFrom(await loadMergeProtocolOutcome("o/c", "", at("{not json")), "o/c");
+  } catch {
+    threw = true;
+  }
+  assertEquals(threw, true);
 });
