@@ -1,3 +1,9 @@
+## [0.325.0](https://github.com/nanobpm/nano-workforce/compare/v0.324.6...v0.325.0) (2026-12-21)
+
+### Features
+
+* **capacity:** bind hostMemory ingest to a per-host identity key ([#1843](https://github.com/nanobpm/nano-workforce/issues/1843)) ([32477b2](https://github.com/nanobpm/nano-workforce/commit/32477b264221c2cb729c9f9b01a0283a0c567d03)), closes [#1833](https://github.com/nanobpm/nano-workforce/issues/1833)
+
 ## [0.324.6](https://github.com/nanobpm/nano-workforce/compare/v0.324.5...v0.324.6) (2026-12-21)
 
 ### Bug Fixes
