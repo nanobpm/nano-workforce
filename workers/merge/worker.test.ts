@@ -4,7 +4,6 @@
 // already-merged state and complete the loop directly — NOT re-run the land protocol, which would post a
 // spurious `@mergifyio queue` comment (mergify-queue repos) or a redundant merge call. Forces the
 // token transport and stubs `globalThis.fetch` so the single-PR GET reports `merged: true`.
-import { execReopenMarkerSql } from "../../test/reopenMarkerSql.ts";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
@@ -14,6 +13,30 @@ import { noopLog } from "../../test/log.ts";
 import { withDependencyLock } from "../../app/overlapOrdering.ts";
 import { githubCancelSignal } from "../../app/githubTransient.ts";
 import handler, { makeHandler, readBackstopWithRetry, phaseCappedTimeoutMs, productionCarry } from "./worker.ts";
+
+// Minimal emulation of the close-intent writes the merge worker issues (issue #1782): settling an intent
+// (`DELETE … WHERE pr_key AND head AND state IN (…)`) and recording the nudged head.
+function execCloseIntentSql(stores: Record<string, Record<string, unknown>[]>, sql: string, params: unknown[]): { changed: number } {
+  if (sql.startsWith(`DELETE FROM "pr_close_intents"`)) {
+    const [key, head, ...states] = params;
+    const rows = (stores.pr_close_intents ??= []);
+    const i = rows.findIndex((r) => r.pr_key === key && r.head === head && states.includes(r.state));
+    if (i < 0) return { changed: 0 };
+    rows.splice(i, 1);
+    return { changed: 1 };
+  }
+  if (sql.startsWith(`UPDATE "pull_requests" SET "fresh_head_run_head"`)) {
+    const [head, ts, key] = params;
+    const r = stores.pull_requests.find((x) => x.pr_key === key && !/^toggle-/.test(String(x.fresh_head_run_head ?? "")));
+    if (r) Object.assign(r, { fresh_head_run_head: head, updated_at: ts });
+    return { changed: r ? 1 : 0 };
+  }
+  return { changed: 0 };
+}
+
+function seedIntent(stores: Record<string, Record<string, unknown>[]>, state: string, head = "h1") {
+  (stores.pr_close_intents ??= []).push({ pr_key: "acme/widgets#13", state, head, requested_at: "t", updated_at: "t" });
+}
 
 function fakeApp() {
   const stores: Record<string, Record<string, unknown>[]> = {
@@ -25,7 +48,7 @@ function fakeApp() {
       data: {
         // Raw SQL surface: the closed-PR abandon releases the PR run's repo lock (issue #1316); no lock rows here.
         open: () => ({
-          exec: async (sql: string, params: unknown[]) => execReopenMarkerSql(stores.pull_requests as any, sql, params) ?? { changed: 0 },
+          exec: async (sql: string, params: unknown[]) => execCloseIntentSql(stores, sql, params),
           query: async () => [],
         }),
         table(name: string, key: string) {
@@ -470,7 +493,7 @@ for (const reopened of [true, false]) {
       (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, draft: false, state: "closed", mergeable_state: "clean" })) : null),
       async () => {
         const { app, stores } = fakeApp();
-        stores.pull_requests.push({ pr_key: "acme/widgets#13", repo: "acme/widgets", number: 13, status: "merging", fresh_head_run_head: "reopen-closed:h1" });
+        stores.pull_requests.push({ pr_key: "acme/widgets#13", repo: "acme/widgets", number: 13, status: "merging" }); seedIntent(stores, "closed-observed");
         let asked = 0;
         const h = makeHandler({
           readReview: async () => null,
@@ -488,10 +511,11 @@ for (const reopened of [true, false]) {
         if (reopened) {
           assertEquals(out, { mergeStatus: "retry", mergeCooldown: true });
           assertEquals(row?.fresh_head_run_head, "h1");
+          assertEquals(stores.pr_close_intents, [], "the reopen settles the intent");
         } else {
           assertEquals(out.mergeStatus, "blocked");
           assert(String(out.question).includes("could not reopen"));
-          assertEquals(row?.fresh_head_run_head, "reopen-closed:h1");
+          assertEquals(stores.pr_close_intents?.[0]?.state, "closed-observed");
         }
       },
     );
@@ -503,7 +527,7 @@ test("pr.merge: an intent-only marker (close outcome unknown) on a closed PR esc
     (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, draft: false, state: "closed", mergeable_state: "clean" })) : null),
     async () => {
       const { app, stores } = fakeApp();
-      stores.pull_requests.push({ pr_key: "acme/widgets#13", repo: "acme/widgets", number: 13, status: "merging", fresh_head_run_head: "reopen-pending:h1" });
+      stores.pull_requests.push({ pr_key: "acme/widgets#13", repo: "acme/widgets", number: 13, status: "merging" }); seedIntent(stores, "close-requested");
       let asked = 0;
       const h = makeHandler({
         readReview: async () => null,
@@ -517,28 +541,29 @@ test("pr.merge: an intent-only marker (close outcome unknown) on a closed PR esc
       const out = (await h({ variables: { prKey: "acme/widgets#13", repo: "acme/widgets", prNumber: 13 } } as any, app)) as Record<string, unknown>;
       assertEquals([asked, out.mergeStatus], [0, "blocked"]);
       assertEquals(stores.merges.filter((r) => r.outcome === "abandoned").length, 0);
-      assertEquals(stores.pull_requests[0]?.fresh_head_run_head, "reopen-pending:h1");
+      assertEquals(stores.pr_close_intents?.[0]?.state, "close-requested");
     },
   );
 });
 
-test("pr.merge: a successful reopen never clobbers a resubmission's marker installed mid-flight (PR #1673 review)", async () => {
+test("pr.merge: a successful reopen never settles a newer nudge's intent installed mid-flight (issue #1782)", async () => {
   await withGithub(
     (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, draft: false, state: "closed", mergeable_state: "clean" })) : null),
     async () => {
       const { app, stores } = fakeApp();
-      stores.pull_requests.push({ pr_key: "acme/widgets#13", repo: "acme/widgets", number: 13, status: "merging", process_key: "run-1", fresh_head_run_head: "reopen-closed:h1" });
+      stores.pull_requests.push({ pr_key: "acme/widgets#13", repo: "acme/widgets", number: 13, status: "merging", process_key: "run-1" }); seedIntent(stores, "closed-observed");
       const h = makeHandler({
         readReview: async () => null,
         readHeadSha: async () => null,
         readPrState: async () => ({ merged: false, state: "closed" }) as any,
         reopen: async () => {
-          Object.assign(stores.pull_requests[0] as object, { process_key: "run-2", fresh_head_run_head: "reopen-pending:h2" });
+          Object.assign(stores.pull_requests[0] as object, { process_key: "run-2" });
+          Object.assign(stores.pr_close_intents[0] as object, { state: "close-requested", head: "h2" });
           return true;
         },
       });
       const out = await h({ processInstanceKey: "run-1", variables: { prKey: "acme/widgets#13", repo: "acme/widgets", prNumber: 13 } } as any, app);
-      assertEquals(stores.pull_requests[0]?.fresh_head_run_head, "reopen-pending:h2");
+      assertEquals([stores.pr_close_intents[0]?.state, stores.pr_close_intents[0]?.head], ["close-requested", "h2"]);
       // Superseded mid-reopen: the stale job exits instead of retrying into pr.arm-merge.
       assertEquals(out, { mergeStatus: "abandoned" });
     },
@@ -546,8 +571,8 @@ test("pr.merge: a successful reopen never clobbers a resubmission's marker insta
 });
 
 for (const [label, extra, jobKey, tracking] of [
-  ["a cancelled (abandoned) owner", { fresh_head_run_head: "reopen-closed:h1", status: "abandoned" }, undefined, undefined],
-  ["a cancellation derived only in the tracking view (base merging)", { fresh_head_run_head: "reopen-closed:h1" }, undefined, "abandoned"],
+  ["a cancelled (abandoned) owner", { status: "abandoned" }, undefined, undefined],
+  ["a cancellation derived only in the tracking view (base merging)", {}, undefined, "abandoned"],
 ] as const) {
   test(`pr.merge: ${label} never reopens a closed PR — PR #1673 review`, async () => {
     await withGithub(
@@ -555,6 +580,7 @@ for (const [label, extra, jobKey, tracking] of [
       async () => {
         const { app, stores } = fakeApp();
         stores.pull_requests.push({ pr_key: "acme/widgets#13", repo: "acme/widgets", number: 13, status: "merging", ...extra });
+        seedIntent(stores, "closed-observed");
         if (tracking) (stores.pull_requests__tracking ??= []).push({ pr_key: "acme/widgets#13", derived_status: tracking });
         let asked = 0;
         const h = makeHandler({
@@ -579,7 +605,7 @@ test("pr.merge: owner + marker come from the SAME fresh tracking row as liveness
     (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, draft: false, state: "closed", mergeable_state: "clean" })) : null),
     async () => {
       const { app, stores } = fakeApp();
-      stores.pull_requests.push({ pr_key: "acme/widgets#13", repo: "acme/widgets", number: 13, status: "merging", process_key: "run-1", fresh_head_run_head: "reopen-closed:h1" });
+      stores.pull_requests.push({ pr_key: "acme/widgets#13", repo: "acme/widgets", number: 13, status: "merging", process_key: "run-1" }); seedIntent(stores, "closed-observed");
       (stores.pull_requests__tracking ??= []).push({ pr_key: "acme/widgets#13", derived_status: "merging", process_key: "run-2", fresh_head_run_head: "h2" });
       let asked = 0;
       const h = makeHandler({
@@ -598,13 +624,13 @@ test("pr.merge: owner + marker come from the SAME fresh tracking row as liveness
   );
 });
 
-for (const marker of ["reopen-closed:h1", "reopen-pending:h1"]) {
-  test(`pr.merge: an UNREADABLE re-check escalates instead of cycling silently (${marker}) — PR #1673 review`, async () => {
+for (const intentState of ["closed-observed", "close-requested"]) {
+  test(`pr.merge: an UNREADABLE re-check escalates instead of cycling silently (${intentState}) — PR #1673 review`, async () => {
     await withGithub(
       (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, draft: false, state: "closed", mergeable_state: "clean" })) : null),
       async () => {
         const { app, stores } = fakeApp();
-        stores.pull_requests.push({ pr_key: "acme/widgets#13", repo: "acme/widgets", number: 13, status: "merging", fresh_head_run_head: marker });
+        stores.pull_requests.push({ pr_key: "acme/widgets#13", repo: "acme/widgets", number: 13, status: "merging" }); seedIntent(stores, intentState);
         const h = makeHandler({
           readReview: async () => null,
           readHeadSha: async () => null,
@@ -625,7 +651,7 @@ test("pr.merge: a stale merge job (replaced owner) neither reopens nor abandons 
     (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, draft: false, state: "closed", mergeable_state: "clean" })) : null),
     async () => {
       const { app, stores } = fakeApp();
-      stores.pull_requests.push({ pr_key: "acme/widgets#13", repo: "acme/widgets", number: 13, status: "converging", process_key: "new-run", fresh_head_run_head: "reopen-closed:h1" });
+      stores.pull_requests.push({ pr_key: "acme/widgets#13", repo: "acme/widgets", number: 13, status: "converging", process_key: "new-run" }); seedIntent(stores, "closed-observed");
       let asked = 0;
       const h = makeHandler({
         readReview: async () => null,
@@ -639,7 +665,7 @@ test("pr.merge: a stale merge job (replaced owner) neither reopens nor abandons 
       assertEquals(asked, 0);
       assertEquals(out, { mergeStatus: "abandoned" });
       const row = stores.pull_requests.find((r) => r.pr_key === "acme/widgets#13");
-      assertEquals([row?.status, row?.fresh_head_run_head], ["converging", "reopen-closed:h1"]);
+      assertEquals([row?.status, stores.pr_close_intents?.[0]?.state], ["converging", "closed-observed"]);
       assertEquals(stores.merges.filter((r) => r.outcome === "abandoned").length, 0);
     },
   );
@@ -647,7 +673,7 @@ test("pr.merge: a stale merge job (replaced owner) neither reopens nor abandons 
 
 test("pr.merge: a failed reopen of an nwf-closed PR that merged meanwhile retries instead of escalating (issue #1257)", async () => {
   const { app, stores } = fakeApp();
-  stores.pull_requests.push({ pr_key: "acme/widgets#13", repo: "acme/widgets", number: 13, status: "merging", fresh_head_run_head: "reopen-closed:h1" });
+  stores.pull_requests.push({ pr_key: "acme/widgets#13", repo: "acme/widgets", number: 13, status: "merging" }); seedIntent(stores, "closed-observed");
   await withGithub(
     (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, draft: false, state: "closed", mergeable_state: "clean" })) : null),
     async () => {

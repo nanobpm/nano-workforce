@@ -1,0 +1,84 @@
+// Issue #1782 (PR #1770 review): a run parked in review or on an incident is outside the merge-wait scans,
+// so `retireTerminalReviewWait` must reconcile the PR's close intent itself: settle it on an OPEN read, and
+// reopen (never retire as a human close) a PR nwf closed.
+import { test } from "node:test";
+import { assertEquals } from "#test-assert";
+import { closeIntentDb } from "../test/closeIntentDb.ts";
+import type { PullRequest } from "./prSubmit.ts";
+import { retireTerminalReviewWait } from "./reviewStage.ts";
+
+const KEY = "o/r#9";
+
+async function withPrState<T>(state: "open" | "closed", fn: () => Promise<T>): Promise<T> {
+  const prevFetch = globalThis.fetch;
+  const prevMode = process.env["NANO_PR_GITHUB_TRANSPORT"];
+  process.env["NANO_PR_GITHUB_TRANSPORT"] = "token";
+  globalThis.fetch = (async (url: string | URL | Request) => {
+    if (String(url).endsWith("/pulls/9")) return new Response(JSON.stringify({ merged: false, state, merged_at: null, mergeable_state: "clean", head: { sha: "h1" } }));
+    return new Response("{}", { status: 404 });
+  }) as typeof fetch;
+  try {
+    return await fn();
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevMode === undefined) delete process.env["NANO_PR_GITHUB_TRANSPORT"];
+    else process.env["NANO_PR_GITHUB_TRANSPORT"] = prevMode;
+  }
+}
+
+function setup(intentState: string | null, requestedAt = "2000-01-01T00:00:00.000Z") {
+  const d = closeIntentDb([{ pr_key: KEY, process_key: "p1", status: "waiting_review" }]);
+  if (intentState) d.db.prepare(`INSERT INTO pr_close_intents (pr_key, state, head, requested_at, updated_at) VALUES (?, ?, 'h1', ?, ?)`).run(KEY, intentState, requestedAt, requestedAt);
+  const cancelled: string[] = [];
+  // biome-ignore lint/plugin: minimal EngineClient test double
+  const engine = { cancelInstance: async (a: { processInstanceKey: string }) => void cancelled.push(a.processInstanceKey), searchProcessInstances: async () => [] } as never;
+  // biome-ignore lint/plugin: partial PullRequest row
+  const prRow = { pr_key: KEY, repo: "o/r", number: 9, status: "waiting_review", process_key: "p1" } as unknown as PullRequest;
+  return { ...d, engine, prRow, cancelled };
+}
+
+test("retireTerminalReviewWait: a CLOSED PR with a confirmed close intent is reopened, not retired", async () => {
+  const s = setup("closed-observed");
+  let reopened = 0;
+  const out = await withPrState("closed", () =>
+    retireTerminalReviewWait(s.data, s.engine, s.prRow, "t", "review-wait", async () => {
+      reopened++;
+      return true;
+    }),
+  );
+  assertEquals([out, reopened, s.cancelled], [false, 1, []]);
+  assertEquals(s.intent(KEY), undefined);
+  assertEquals(s.pr(KEY)?.fresh_head_run_head, "h1");
+});
+
+for (const [state, reopenOk] of [["closed-observed", false], ["close-requested", true]] as const) {
+  test(`retireTerminalReviewWait: a CLOSED PR with a ${state} intent (reopen ${reopenOk}) is never retired as a human close`, async () => {
+    const s = setup(state);
+    let reopened = 0;
+    const out = await withPrState("closed", () =>
+      retireTerminalReviewWait(s.data, s.engine, s.prRow, "t", "incident", async () => {
+        reopened++;
+        return reopenOk;
+      }),
+    );
+    assertEquals([out, s.cancelled], [false, []]);
+    assertEquals(reopened, state === "closed-observed" ? 1 : 0, "an unconfirmed request never authorises a reopen");
+    assertEquals(s.intent(KEY)?.state, state);
+    assertEquals(s.pr(KEY)?.status, "waiting_review");
+  });
+}
+
+test("retireTerminalReviewWait: an OPEN read settles a confirmed close intent (side evidence) and records the head", async () => {
+  const s = setup("closed-observed");
+  const out = await withPrState("open", () => retireTerminalReviewWait(s.data, s.engine, s.prRow, "t"));
+  assertEquals(out, false);
+  assertEquals(s.intent(KEY), undefined);
+  assertEquals(s.pr(KEY)?.fresh_head_run_head, "h1");
+});
+
+test("retireTerminalReviewWait: an OPEN read keeps an in-flight close request", async () => {
+  const s = setup("close-requested", new Date().toISOString());
+  await withPrState("open", () => retireTerminalReviewWait(s.data, s.engine, s.prRow, "t"));
+  assertEquals(s.intent(KEY)?.state, "close-requested");
+});
+// The no-intent control (a closed PR is retired) is covered by app/pollReviewsTerminal.test.ts.

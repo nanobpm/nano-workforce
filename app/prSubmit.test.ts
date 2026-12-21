@@ -1159,8 +1159,10 @@ test("submitPr self-roots root_request_key on the pr_key for a human/webhook sub
   });
 });
 
-for (const [marker, kept] of [["reopen-closed:h1", null], ["reopen-pending:h1", null], ["h1", "h1"]] as const) {
-  test(`submitPr resubmit clears a replaced run's reopen ownership (${marker}) — PR #1673 review`, async () => {
+// Issue #1782: the close+reopen intent is keyed by PR in `pr_close_intents`, so replacing the owner never
+// moves, clears or restores it, and the run-scoped `fresh_head_run_head` carries over unchanged.
+for (const marker of ["h1", "toggle-pending:h1@2", null] as const) {
+  test(`submitPr resubmit never touches the close intent and keeps fresh_head_run_head (${marker})`, async () => {
     await withGithubOff(async () => {
       const { data, engine, stores } = captureRoot();
       (stores.pull_requests.rows as unknown[]).push({
@@ -1172,9 +1174,12 @@ for (const [marker, kept] of [["reopen-closed:h1", null], ["reopen-pending:h1", 
         current_round: 3,
         fresh_head_run_head: marker,
       });
+      const intent = { pr_key: "owner/repo#8", state: "closed-observed", head: "h1", requested_at: "t", updated_at: "t" };
+      stores.pr_close_intents = { rows: [intent], key: "pr_key" } as (typeof stores)[string];
       await submitPr(data, engine, { repo: "owner/repo", number: 8, url: "https://github.com/owner/repo/pull/8", prKey: "owner/repo#8" });
       const pr = stores.pull_requests.rows[0] as Record<string, unknown>;
-      assertEquals(pr.fresh_head_run_head, kept);
+      assertEquals(pr.fresh_head_run_head, marker);
+      assertEquals(stores.pr_close_intents.rows, [intent]);
     });
   });
 }

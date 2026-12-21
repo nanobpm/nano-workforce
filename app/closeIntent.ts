@@ -1,0 +1,157 @@
+// Issue #1782: the close-intent state machine for the close+reopen fresh-head-run nudge.
+//
+// ONE durable record per PR (`pr_close_intents`) says nwf is closing, or has closed, the PR. It replaces
+// the `reopen-pending:` / `reopen-closed:` string markers that lived in `pull_requests.fresh_head_run_head`
+// next to ordinary completed heads and draft-toggle markers. Those markers were run-scoped, so every owner
+// replacement, resubmission, rollback and OPEN/CLOSED observation had to move or settle them, and each
+// interleaving that got it wrong erased, duplicated or stranded the only durable evidence of an in-flight
+// close (PR #1770 review). The record here is keyed by PR, never by run: changing the owner does not touch
+// it, so that class of defect cannot occur.
+//
+//   none ──request──▶ close-requested ──confirmClosed──▶ closed-observed
+//     ▲                    │  (close disproven, or stale and PR open)     │ (reopen confirmed, or PR read open)
+//     └────────────────────┴──────────────────── settle ◀─────────────────┘
+//
+// Every transition is ONE conditional statement on the expected state and head, so it is idempotent and a
+// racing writer can only lose (0 rows changed), never corrupt the record. This module is the only writer.
+import type { DataLayer } from "@nanobpm/urban";
+import { now } from "./serviceConfig.ts";
+
+export const CLOSE_INTENT_TABLE = "pr_close_intents";
+
+export type CloseIntentState = "close-requested" | "closed-observed";
+
+export interface CloseIntent {
+  pr_key: string;
+  state: CloseIntentState;
+  /** The head SHA the nudge was for. */
+  head: string;
+  requested_at: string;
+  updated_at: string;
+}
+
+/** How long a `close-requested` intent counts as possibly in flight. An OPEN read inside this window may
+ * be taken before GitHub applies the close (PR #1770 review), so it must not settle the intent. After it,
+ * an OPEN PR proves the close never landed (the request crashed or failed) and the intent is dropped. */
+export const CLOSE_REQUEST_LEASE_MS = 10 * 60 * 1000;
+
+type Db = Pick<DataLayer, "open" | "table">;
+
+function isState(v: unknown): v is CloseIntentState {
+  return v === "close-requested" || v === "closed-observed";
+}
+
+/** Reads the PR's close intent, `null` when there is none. Reads through the table gateway (writes go
+ * through the conditional statements below). */
+export async function readCloseIntent(data: Pick<DataLayer, "table">, prKey: string): Promise<CloseIntent | null> {
+  const r = await data.table<Record<string, unknown>>(CLOSE_INTENT_TABLE, "pr_key").get(prKey);
+  if (!r || !isState(r.state)) return null;
+  return { pr_key: String(r.pr_key), state: r.state, head: String(r.head), requested_at: String(r.requested_at), updated_at: String(r.updated_at) };
+}
+
+/** none → close-requested. Written BEFORE the close. `owner` (when given) must still own the PR row, so a
+ * run replaced since its verdict does not start a close. Refused (returns `false`) when an intent already
+ * exists, or when `ownerLive` is given and the PR's owner is no longer live (checked in the SAME statement
+ * against the tracking view, so a run cancelled since the caller's check cannot close a PR no live job
+ * would then reopen). An existing intent always vetoes: the caller reconciles it before nudging again. */
+export async function requestClose(
+  data: Db,
+  prKey: string,
+  head: string,
+  opts: { owner?: string | number | null; requireLiveOwner?: { trackingRelation: string; terminalStatuses: readonly string[] } } = {},
+): Promise<boolean> {
+  const ts = now();
+  const live = opts.requireLiveOwner;
+  const liveSql = live
+    ? ` AND NOT EXISTS (SELECT 1 FROM "${live.trackingRelation}" t WHERE t."pr_key" = ? AND t."derived_status" IN (${live.terminalStatuses.map(() => "?").join(", ")}))`
+    : "";
+  const ownerSql = opts.owner !== undefined ? ` AND EXISTS (SELECT 1 FROM "pull_requests" p WHERE p."pr_key" = ? AND p."process_key" IS ?)` : "";
+  const res = await data
+    .open()
+    .exec(
+      `INSERT INTO "${CLOSE_INTENT_TABLE}" ("pr_key", "state", "head", "requested_at", "updated_at") SELECT ?, 'close-requested', ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM "${CLOSE_INTENT_TABLE}" WHERE "pr_key" = ?)${ownerSql}${liveSql}`,
+      [prKey, head, ts, ts, prKey, ...(opts.owner !== undefined ? [prKey, opts.owner] : []), ...(live ? [prKey, ...live.terminalStatuses] : [])],
+    );
+  return (res?.changed ?? 0) > 0;
+}
+
+/** close-requested(head) → closed-observed. Written once the close is confirmed. Idempotent: an intent
+ * already `closed-observed` for the head returns `true`. A confirmed close with NO intent row (it was
+ * dropped while the close was in flight) is recorded too: the PR is closed by nwf and must never read as
+ * a person's close. Returns `false` only when another head's intent holds the PR. */
+export async function confirmClosed(data: Db, prKey: string, head: string): Promise<boolean> {
+  const ts = now();
+  const up = await data
+    .open()
+    .exec(`UPDATE "${CLOSE_INTENT_TABLE}" SET "state" = 'closed-observed', "updated_at" = ? WHERE "pr_key" = ? AND "head" = ? AND "state" = 'close-requested'`, [ts, prKey, head]);
+  if ((up?.changed ?? 0) > 0) return true;
+  await data
+    .open()
+    .exec(
+      `INSERT INTO "${CLOSE_INTENT_TABLE}" ("pr_key", "state", "head", "requested_at", "updated_at") SELECT ?, 'closed-observed', ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM "${CLOSE_INTENT_TABLE}" WHERE "pr_key" = ?)`,
+      [prKey, head, ts, ts, prKey],
+    );
+  const cur = await readCloseIntent(data, prKey);
+  return cur !== null && cur.state === "closed-observed" && cur.head === head;
+}
+
+/** Any state → none, only while the record still matches `head` and one of `states`. Returns whether this
+ * call removed it (`false` = already settled or replaced by another nudge — idempotent). */
+export async function settleCloseIntent(data: Db, prKey: string, head: string, states: readonly CloseIntentState[]): Promise<boolean> {
+  if (states.length === 0) return false;
+  const res = await data
+    .open()
+    .exec(`DELETE FROM "${CLOSE_INTENT_TABLE}" WHERE "pr_key" = ? AND "head" = ? AND "state" IN (${states.map(() => "?").join(", ")})`, [prKey, head, ...states]);
+  return (res?.changed ?? 0) > 0;
+}
+
+/** What an OPEN read of the PR means for its intent. Pure. */
+export type OpenObservation =
+  /** No intent: nothing to reconcile. */
+  | { kind: "none" }
+  /** The close may still be in flight: keep the intent, take no action on the PR this pass. */
+  | { kind: "in-flight"; intent: CloseIntent }
+  /** The nudge ran (closed, then reopened): settle and record `head` as nudged. */
+  | { kind: "nudged"; intent: CloseIntent }
+  /** The close never landed: settle and let the nudge be retried. */
+  | { kind: "never-closed"; intent: CloseIntent };
+
+export function classifyOpenObservation(intent: CloseIntent | null, nowMs: number, leaseMs: number = CLOSE_REQUEST_LEASE_MS): OpenObservation {
+  if (intent === null) return { kind: "none" };
+  if (intent.state === "closed-observed") return { kind: "nudged", intent };
+  const requested = Date.parse(intent.requested_at);
+  if (Number.isFinite(requested) && nowMs - requested < leaseMs) return { kind: "in-flight", intent };
+  return { kind: "never-closed", intent };
+}
+
+/** Reconciles the intent against an OPEN read of the PR, from any stage (merge wait, review wait,
+ * incident). Settles a `closed-observed` intent (the nudge ran) and a stale `close-requested` one (the
+ * close never landed); keeps an in-flight request. Returns the observation acted on. */
+export async function observeOpen(data: Db, prKey: string, nowMs: number = Date.now()): Promise<OpenObservation> {
+  const obs = classifyOpenObservation(await readCloseIntent(data, prKey), nowMs);
+  if (obs.kind === "nudged" || obs.kind === "never-closed") await settleCloseIntent(data, prKey, obs.intent.head, [obs.intent.state]);
+  return obs;
+}
+
+/** What a CLOSED read of the PR means. `reopen`: nwf closed it and owes a reopen. `unknown`: nwf asked to
+ * close it but never confirmed the close, so it may be a person's close (never reopen, never abandon:
+ * escalate). `none`: no intent, an ordinary close. Pure. */
+export function classifyClosedObservation(intent: CloseIntent | null): "reopen" | "unknown" | "none" {
+  if (intent === null) return "none";
+  return intent.state === "closed-observed" ? "reopen" : "unknown";
+}
+
+/** Draft-toggle markers that share `fresh_head_run_head` with the nudged head (they are recovery evidence
+ * of their own, so recording a head never overwrites one). */
+export const TOGGLE_MARKER_LIKE: readonly string[] = ["toggle-pending:%", "toggle-converted:%"];
+
+/** Records `head` as the head the fresh-head-run nudge ran for, unless the row holds a draft-toggle marker.
+ * Run-independent on purpose: the nudge belongs to the PR, whichever run owns it now. */
+export async function recordNudgedHead(data: Db, prKey: string, head: string): Promise<void> {
+  await data
+    .open()
+    .exec(
+      `UPDATE "pull_requests" SET "fresh_head_run_head" = ?, "updated_at" = ? WHERE "pr_key" = ? AND ("fresh_head_run_head" IS NULL OR (${TOGGLE_MARKER_LIKE.map(() => `"fresh_head_run_head" NOT LIKE ?`).join(" AND ")}))`,
+      [head, now(), prKey, ...TOGGLE_MARKER_LIKE],
+    );
+}

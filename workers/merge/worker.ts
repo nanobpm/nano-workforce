@@ -95,7 +95,7 @@ function parseCommentId(detail: string | null): number | null {
   return m ? Number(m[1]) : null;
 }
 
-import { isReopenCloseConfirmed, parseReopenPending, releaseReopenMarker } from "../../app/mergeStage.ts";
+import { classifyClosedObservation, readCloseIntent, recordNudgedHead, settleCloseIntent } from "../../app/closeIntent.ts";
 import { firstPendingDependency, withDependencyLock } from "../../app/overlapOrdering.ts";
 import { ensurePr } from "../../app/prSubmit.ts";
 import { abandonClosedPr } from "../../app/prTermination.ts";
@@ -402,14 +402,17 @@ export function makeHandler(deps: {
       app.log.info("merge: stale merge job on a closed PR exits without mutating the replacement run", { prKey });
       return { mergeStatus: "abandoned" };
     }
-    // Only a LIVE owner holding a CONFIRMED-close marker may reopen: an intent-only marker (the close
-    // never provably landed) or a terminal/cancelled run never authorises reopening a closed PR.
+    // Only a LIVE owner with a CONFIRMED close intent may reopen: an unconfirmed request (the close never
+    // provably landed) or a terminal/cancelled run never authorises reopening a closed PR.
     // `converged` is not excluded: the merge stage legitimately runs on a converged row.
     const liveStatus = tracked?.derived_status ?? row?.status ?? null;
     const ownerLive = row != null && liveStatus !== "abandoned" && liveStatus !== "merged";
-    const nwfClosedHead = ownerLive && isReopenCloseConfirmed(row?.fresh_head_run_head) ? parseReopenPending(row?.fresh_head_run_head ?? null) : null;
-    if (nwfClosedHead === null && ownerLive && parseReopenPending(row?.fresh_head_run_head ?? null) !== null) {
-      // An intent-only marker survives only an UNKNOWN close outcome (a disproven close releases it): the
+    // Issue #1782: the close+reopen intent is keyed by PR (not by run), read fresh here.
+    const intent = ownerLive ? await readCloseIntent(app.data, prKey) : null;
+    const closeKind = classifyClosedObservation(intent);
+    const nwfClosedHead = closeKind === "reopen" && intent !== null ? intent.head : null;
+    if (closeKind === "unknown") {
+      // An unconfirmed request survives only an UNKNOWN close outcome (a disproven close settles it): the
       // close may have been nwf's own, so neither reopen (no proof) nor abandon (it may be finished work).
       // Skip escalation only on a POSITIVE OPEN/MERGED re-check: an unreadable state escalates.
       const again = classifyPrLiveness(await readPrState(repo, prNumber).catch(() => null));
@@ -429,12 +432,11 @@ export function makeHandler(deps: {
       if (again !== "closed") return { mergeStatus: "retry", mergeCooldown: true };
     }
     if (nwfClosedHead !== null) {
-      // Capture the owner + marker this operation acts on BEFORE the awaited reopen.
+      // Capture the owner this operation acts for BEFORE the awaited reopen.
       const actedOwner = row?.process_key ?? null;
-      const actedMarker = row?.fresh_head_run_head ?? "";
       if (await reopen(repo, prNumber).catch(() => false)) {
-        // Owner- and marker-conditional (PR #1673 review): a resubmission's marker is never clobbered.
-        await releaseReopenMarker(app.data, prKey, actedOwner, [actedMarker], nwfClosedHead).catch(() => 0);
+        // Settle only the confirmed close this reopen answers (idempotent; a newer nudge's intent is kept).
+        if (await settleCloseIntent(app.data, prKey, nwfClosedHead, ["closed-observed"]).catch(() => false)) await recordNudgedHead(app.data, prKey, nwfClosedHead).catch(() => undefined);
         // Superseded while the reopen was awaited (PR #1673 review): exit instead of retrying into
         // pr.arm-merge, which would re-stage the replacement run's PR.
         const nowOwner = (await app.data.table("pull_requests", "pr_key").find({ pr_key: prKey }).catch(() => []))[0]?.process_key;

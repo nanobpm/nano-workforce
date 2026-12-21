@@ -5,10 +5,11 @@
 
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { postAssessmentCarriedStrict } from "./assessmentCarry.ts";
+import { classifyClosedObservation, observeOpen, readCloseIntent, recordNudgedHead, settleCloseIntent } from "./closeIntent.ts";
 import { afterAssessmentRelease, type CloserLookState, demoteAssessmentWaitIn, isSameAssessmentWait, NEW_HEAD_TRIGGER, ownedAssessmentWait, readCloserLook, retireAssessmentWait, sameHead } from "./closerLook.ts";
 import { loadStewardGrants } from "./closerLookSteward.ts";
 import { makeDefaultReadHead } from "./currentHead.ts";
-import { classifyPrLiveness, fetchBranchHead, fetchPrHead, fetchPrReviews, fetchPrState, hasCopilotWorkStarted, hasPendingCopilotReviewer, isCopilotReviewInFlight, isNotAPullRequestError, removeCopilotReviewer, requestCopilotReview } from "./github.ts";
+import { classifyPrLiveness, fetchBranchHead, fetchPrHead, fetchPrReviews, fetchPrState, hasCopilotWorkStarted, hasPendingCopilotReviewer, isCopilotReviewInFlight, isNotAPullRequestError, removeCopilotReviewer, reopenPullRequestWithRetry, requestCopilotReview } from "./github.ts";
 import { githubCancelSignal, withGithubCancel } from "./githubTransient.ts";
 import { isAssessmentAccepted, type StewardGrants } from "./humanAssessment.ts";
 import { type IssueComment, listIssueComments } from "./issuePrLink.ts";
@@ -587,10 +588,33 @@ export async function retireTerminalReviewWait(
   token: string,
   /** Which parked state is being retired — the review wait (#927) or an incident (#1023). */
   parkedOn: "review-wait" | "incident" = "review-wait",
+  reopen: (repo: string, number: number | string) => Promise<boolean> = reopenPullRequestWithRetry,
 ): Promise<boolean | null> {
   const st = await fetchPrState(pr.repo, pr.number, token).catch(() => null);
   const liveness = classifyPrLiveness(st);
+  // Issue #1782: a run parked in review or on an incident is outside the merge-wait scans, so its PR's
+  // close+reopen intent is reconciled here too. An OPEN read settles a confirmed close (the nudge ran)
+  // or a stale request; a CLOSED read of a PR nwf closed reopens it instead of retiring the run.
+  if (liveness === "open") {
+    const obs = await observeOpen(data, pr.pr_key);
+    if (obs.kind === "nudged") await recordNudgedHead(data, pr.pr_key, obs.intent.head);
+    return false;
+  }
   if (liveness !== "merged" && liveness !== "closed") return false;
+  if (liveness === "closed") {
+    const intent = await readCloseIntent(data, pr.pr_key);
+    const kind = classifyClosedObservation(intent);
+    if (intent !== null && kind === "reopen" && (await reopen(pr.repo, pr.number).catch(() => false))) {
+      if (await settleCloseIntent(data, pr.pr_key, intent.head, ["closed-observed"])) await recordNudgedHead(data, pr.pr_key, intent.head);
+      console.log(`[poller] reopened nwf-closed PR while ${parkedOn === "incident" ? "on an incident" : "waiting for review"} -> ${pr.pr_key}`);
+      return false;
+    }
+    if (kind !== "none") {
+      // nwf closed (or may have closed) this PR: never retire the run as a human close. Retry next pass.
+      console.warn(`[poller] closed PR has a pending nwf close intent (${intent?.state}); not retiring -> ${pr.pr_key}`);
+      return false;
+    }
+  }
   if (pr.process_key != null) {
     const key = String(pr.process_key);
     const reason = `${parkedOn === "incident" ? "incident" : "review wait"}${RETIRE_REASON_MARK}${liveness} out-of-band`;

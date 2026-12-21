@@ -28,7 +28,8 @@ function memData(seed: PullRequest): { data: DataLayer; row: () => PullRequest }
     },
   };
   const open = () => ({ exec: async (sql: string, params: unknown[]) => execReopenMarkerSql(rows, sql, params) ?? { changed: 0 } });
-  const data = { table: () => table, open } as unknown as DataLayer;
+  // No close intent (issue #1782): `pr_close_intents` reads find nothing.
+  const data = { table: (name: string) => (name === "pr_close_intents" ? { get: async () => null } : table), open } as unknown as DataLayer;
   return { data, row: () => rows[0] };
 }
 
