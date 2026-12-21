@@ -79,6 +79,46 @@ test("every corpus model is either ported or has a documented blocker", () => {
   }
 });
 
+/**
+ * Issue #1159/#1161: an activation-anchored agent SLA wraps the agent task in a `<x>-work` subProcess
+ * (serial `pr.agent-sla-check` loop + queue-starvation timers) entered through a `<x>-sla-arm` throw
+ * event, bounded by an interrupting CONDITIONAL boundary. Collapse that apparatus back to the bare agent
+ * task (rewiring the arm's incomings and the scope's outgoings onto it) so a golden can be compared with
+ * a code-first port that cannot express it. The boundary itself is stripped by the caller with the other
+ * SLA boundaries.
+ */
+function unwrapActivationAnchoredSla(xml: string): string {
+  let out = xml;
+  const scope = /^[ \t]*<(?:\w+:)?subProcess\b[^>]*\bid="([^"]+)-work"[^>]*>[\s\S]*?<\/(?:\w+:)?subProcess>\r?\n/m;
+  for (let m = out.match(scope); m; m = out.match(scope)) {
+    const [block, prefix] = m;
+    assert(block.includes("pr.agent-sla-check"), `${prefix}-work is an activation-anchored SLA scope`);
+    const indent = block.match(/^[ \t]*/)?.[0] ?? "";
+    const task = block.match(/^[ \t]*<(?:\w+:)?serviceTask\b[^>]*>(?:(?!<\/(?:\w+:)?serviceTask>)[\s\S])*agentType="external"[\s\S]*?<\/(?:\w+:)?serviceTask>/m)?.[0];
+    assert(task, `${prefix}-work wraps one external agent task`);
+    const taskId = task.match(/\bid="([^"]+)"/)?.[1] ?? "";
+    const armRe = new RegExp(`^[ \\t]*<(?:\\w+:)?intermediateThrowEvent\\b[^>]*\\bid="${prefix}-sla-arm"[\\s\\S]*?<\\/(?:\\w+:)?intermediateThrowEvent>\\r?\\n`, "m");
+    const arm = out.match(armRe)?.[0] ?? "";
+    assert(arm, `${prefix}-sla-arm precedes ${prefix}-work`);
+    const ins = [...arm.matchAll(/<(?:\w+:)?incoming>([^<]+)<\/(?:\w+:)?incoming>/g)].map((x) => x[1]);
+    const head = block.slice(0, block.search(/<(?:\w+:)?startEvent\b/));
+    const outs = [...head.matchAll(/<(?:\w+:)?outgoing>([^<]+)<\/(?:\w+:)?outgoing>/g)].map((x) => x[1]);
+    const body = task
+      .replace(/^[ \t]*<(?:\w+:)?(?:incoming|outgoing)>[^<]*<\/(?:\w+:)?(?:incoming|outgoing)>\r?\n/gm, "")
+      .replace(/(<\/(?:\w+:)?serviceTask>)$/, `${ins.map((f) => `  <bpmn:incoming>${f}</bpmn:incoming>\n${indent}`).join("")}${outs.map((f) => `  <bpmn:outgoing>${f}</bpmn:outgoing>\n${indent}`).join("")}$1`)
+      .split("\n")
+      .map((l, i) => (i === 0 ? indent + l.trimStart() : l.replace(/^ {2}/, "")))
+      .join("\n");
+    out = out
+      .replace(block, `${body}\n`)
+      .replace(arm, "")
+      .replace(new RegExp(`^[ \\t]*<(?:\\w+:)?sequenceFlow\\b[^>]*\\bsourceRef="${prefix}-sla-arm"[^>]*\\/>[ \\t]*\\r?\\n`, "m"), "")
+      .replaceAll(`targetRef="${prefix}-sla-arm"`, `targetRef="${taskId}"`)
+      .replaceAll(`sourceRef="${prefix}-work"`, `sourceRef="${taskId}"`);
+  }
+  return out;
+}
+
 // The blockers are not guesses — prove each against the goldens themselves.
 //
 // CLASS 1 — six goldens have MORE THAN ONE top-level start and/or end event,
@@ -117,7 +157,8 @@ test("class-1 blocked goldens genuinely have multiple top-level start/end events
   // with issue #976's MCP tool message start + terminate end, alongside its class-2 arbitrary
   // graph.)
   for (const model of ["retro"]) {
-    const xml = readFileSync(goldenPath(model), "utf8");
+    // Its activation-anchored SLA scopes (issue #1161) are embedded subProcesses, not top-level events.
+    const xml = unwrapActivationAnchoredSla(readFileSync(goldenPath(model), "utf8"));
     assertEquals(countTag(xml, "startEvent"), 1, `${model} should have one start event`);
     assertEquals(countTag(xml, "endEvent"), 1, `${model} should have one end event`);
   }
@@ -224,7 +265,7 @@ test("retro's complete port differs from its golden by ONLY the agent-task marke
   //     derives the WHOLE model green, through the shared harness's own
   //     normalize/equality — so nothing but the marker + SLA-escalation apparatus
   //     diverges.
-  const unmarked = golden
+  const unmarked = unwrapActivationAnchoredSla(golden)
     .replace(/^[ \t]*<(?:\w+:)?boundaryEvent\b[\s\S]*?<\/(?:\w+:)?boundaryEvent>\r?\n/gm, "")
     // the SLA recorder service tasks (record-conformance-sla / record-synthesize-sla) and the
     // `<!-- Agent-SLA recorders: … -->` comment block immediately preceding them

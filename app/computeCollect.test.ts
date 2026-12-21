@@ -9,11 +9,11 @@ import { assert, assertEquals } from "#test-assert";
 import { applyMigrationSet, readMigrationSetFromDisk } from "../test/migrations.ts";
 import { type ComputeEngine, collectComputeUsage, activationKey, compareHistoryKeys, computeCollectEnabled, errCode } from "./computeCollect.ts";
 
-const MIGRATION = "230_compute_usage.sql";
+const MIGRATIONS = new Set(["230_compute_usage.sql", "276_compute_usage_memory_sample.sql"]);
 
 function freshDb(failOn?: { pattern: RegExp; times: number }): { db: SqliteDb; raw: DatabaseSync } {
   const raw = new DatabaseSync(":memory:");
-  const files = readMigrationSetFromDisk().filter((f) => f.name === MIGRATION);
+  const files = readMigrationSetFromDisk().filter((f) => MIGRATIONS.has(f.name));
   applyMigrationSet(raw, files);
   type P = (string | number | null)[];
   const db = {
@@ -446,10 +446,10 @@ test("migration applies on a fresh database and on an existing one (forward-only
   // An install from before this migration: everything earlier applied; it and any later ones pending.
   applyMigrationSet(
     existing,
-    all.filter((f) => f.name < MIGRATION),
+    all.filter((f) => f.name < "230_compute_usage.sql"),
   );
-  const pending = all.filter((f) => f.name >= MIGRATION).map((f) => f.name);
-  assertEquals(pending[0], MIGRATION);
+  const pending = all.filter((f) => f.name >= "230_compute_usage.sql").map((f) => f.name);
+  assertEquals(pending[0], "230_compute_usage.sql");
   assertEquals(applyMigrationSet(existing, all), pending);
   assertEquals(applyMigrationSet(existing, all), [], "re-boot is a no-op");
 });

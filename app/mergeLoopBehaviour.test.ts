@@ -44,7 +44,10 @@ import {
 
 const MODEL = readFileSync("resources/processes/merge-loop.bpmn", "utf8");
 
-const AGENT_SLA_MS = 30 * 60 * 1000; // matches the PT30M we start instances with
+// Issue #1161: the fix-ci / rebase agent SLA is activation-anchored — a serial PT5M timer drives the
+// `pr.agent-sla-check` verdict (the real worker's ledger arithmetic is covered in
+// app/deliveryNodeSla.test.ts and e2e/agent-sla-boundary.e2e.ts). Here the model is driven by the check's verdict.
+const SLA_CHECK_MS = 5 * 60 * 1000;
 const LANDED_WAIT_MS = 30 * 60 * 1000; // matches the PT30M landedWaitTimeout we start instances with
 const MERGEABLE_WAIT_MS = 30 * 60 * 1000; // matches the PT30M mergeableWaitTimeout we start instances with
 const MERGEABLE_REPOLL_MS = 2 * 60 * 1000;
@@ -69,6 +72,7 @@ const ALL_JOB_TYPES = [
   "pr.request-review",
   "pr.reconverge",
   "pr.rebase-failure",
+  "pr.agent-sla-check",
 ] as const;
 
 const DEFAULT_RESPONSES: Record<string, Responder> = {
@@ -86,7 +90,17 @@ const DEFAULT_RESPONSES: Record<string, Responder> = {
   // Issue #1700: by default the classifier escalates with no question of its own, so the merge
   // escalation keeps its generic wording; the #1700 tests below drive the real handler.
   "pr.rebase-failure": { rebaseFailureAction: "escalate", rebaseFailureQuestion: null },
+  // The work-SLA check reports "within budget" unless a test says otherwise.
+  "pr.agent-sla-check": { agentSlaExpired: false, agentSlaReason: "" },
 };
+
+/** A `pr.agent-sla-check` responder that reports the work SLA expired for `jobType` only, recording each check it saw. */
+function slaExpiredFor(jobType: string, seen: Record<string, unknown>[] = []): Responder {
+  return (job) => {
+    seen.push(job.variables);
+    return { agentSlaExpired: job.variables.jobType === jobType, agentSlaReason: "" };
+  };
+}
 
 // Every FEEL expression in the model references these; start them defined (null,
 // or a typed zero where the model compares/arithmetics the value, e.g.
@@ -1406,11 +1420,26 @@ test("CI-fix budget exhaustion escalates as not-mergeable without running the ag
   assert(!completedElementIds(engine).has("fix-ci"), "budget exhaustion must not run the fix-ci agent");
 });
 
+test("the fix-ci agent work SLA (measured from activation) is within budget: the agent keeps running (#1161)", async () => {
+  const checks: Record<string, unknown>[] = [];
+  const engine = await boot({ responses: { "senior:fix-ci": null, "pr.agent-sla-check": slaExpiredFor("none", checks) } });
+  await driveToCiFix(engine);
+  await engine.advanceTime(SLA_CHECK_MS + 1);
+  await engine.advanceTime(SLA_CHECK_MS + 1);
+  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("fix-ci");
+  assert(checks.length >= 2, "the serial check loop re-runs while the agent works");
+  assertEquals(checks[0].jobType, "senior:fix-ci");
+  assertEquals(checks[0].watchedElement, "fix-ci");
+  assertEquals(checks[0].nodeTimeout, "PT30M");
+  assertEquals(checks[0].starved, false);
+});
+
 test("the fix-ci agent SLA interrupts the sub-process and escalates", async () => {
-  const engine = await boot({ responses: { "senior:fix-ci": null } }); // park on the agent so the SLA fires
+  // park on the agent; the work-SLA check reports the budget spent since activation
+  const engine = await boot({ responses: { "senior:fix-ci": null, "pr.agent-sla-check": slaExpiredFor("senior:fix-ci") } });
   await driveToCiFix(engine);
   assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("fix-ci");
-  await engine.advanceTime(AGENT_SLA_MS + 1);
+  await engine.advanceTime(SLA_CHECK_MS + 1);
   await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
   assertThatInstance(engine, byProcessId("merge-loop")).hasCompletedElements("merge-esc-attempt");
   assertStringIncludes(String(escalation(engine).question ?? ""), "time budget (SLA)", "the SLA escalation must name the SLA trigger");
@@ -1551,11 +1580,22 @@ test("rebase budget exhaustion escalates as not-mergeable without running the ag
   assert(!completedElementIds(engine).has("rebase"), "budget exhaustion must not run the rebase agent");
 });
 
+test("a never-activated rebase job is marked queue-starved after 2× the SLA (#1161)", async () => {
+  const checks: Record<string, unknown>[] = [];
+  const engine = await boot({ responses: { "senior:rebase": null, "pr.agent-sla-check": slaExpiredFor("none", checks) } });
+  await driveToRebase(engine);
+  await engine.advanceTime(30 * 60 * 1000 + 1);
+  await engine.advanceTime(30 * 60 * 1000 + 1);
+  await engine.advanceTime(SLA_CHECK_MS + 1);
+  assertEquals(checks.at(-1)?.starved, true, "past 2× the SLA the check runs in starved (fail-closed) mode");
+  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("rebase");
+});
+
 test("the rebase agent SLA interrupts the sub-process and escalates as not-mergeable", async () => {
-  const engine = await boot({ responses: { "senior:rebase": null } });
+  const engine = await boot({ responses: { "senior:rebase": null, "pr.agent-sla-check": slaExpiredFor("senior:rebase") } });
   await driveToRebase(engine);
   assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("rebase");
-  await engine.advanceTime(AGENT_SLA_MS + 1);
+  await engine.advanceTime(SLA_CHECK_MS + 1);
   await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
   assertThatInstance(engine, byProcessId("merge-loop")).hasCompletedElements("merge-esc-conflict");
   // #879 regression: the trusted rebase SLA arm must deliver its job-type marker to the shared sink.

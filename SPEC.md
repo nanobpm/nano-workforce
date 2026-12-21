@@ -1117,7 +1117,8 @@ durable, in-process backstop — no external watchdog.
   shorter than the human-decision escalation SLA (`NANO_ESCALATION_SLA_TIMEOUT`, PT24H) so a stuck
   agent surfaces quickly without interrupting a legitimately long task.
 - **Bounded today:** the implement-cell (`implement-task`), the merge-cell's trial-merge
-  (`trial-merge`), the merge-loop's `rebase` / `fix-ci`, and retro's `conformance` / `synthesize`.
+  (`trial-merge`), the merge-loop's `rebase` / `fix-ci`, retro's `conformance` / `synthesize`, the
+  escalation-steward's `steward-agent`, and the friction-sweep's `analyse`.
   The implement-cell is reached by **both** parents — a standalone `feature` run and a plan-fanout
   wave slice — and each parent's callActivity maps `agentSlaTimeout` into the child explicitly.
 - **Activation-anchored (implement-cell, issue #1159).** A plain timer boundary starts at task ENTRY
@@ -1129,7 +1130,20 @@ durable, in-process backstop — no external watchdog.
   text). A parallel two-timer chain (`=agentSlaTimeout` ×2) is the separate, longer **queue-starvation
   limit**: once it elapses (`implementSlaStarved`), a job whose activation is not provable — never
   activated, or the ledger unavailable — is expired (fail closed), so a never-activated job still
-  escalates. The other agent cells still use the entry-anchored timer (follow-up #1161).
+  escalates.
+- **Every bounded agent task is activation-anchored (issue #1161).** The same pattern wraps each
+  other bounded agent task in a `<x>-work` subProcess entered through a `<x>-sla-arm` throw event
+  (which resets `<x>SlaExpired`/`<x>SlaStarved` to `false`, so a rerun gets a fresh budget) and
+  bounded by an interrupting conditional boundary on `=<x>SlaExpired = true`: merge-cell
+  `trial-work`/`be_trial_agent_sla` (`trialMerge*`), merge-loop `fixci-work`/`be_fixci_sla`
+  (`fixCi*`) and `rebase-work`/`be_rebase_sla` (`rebase*`), retro `conformance-work`/
+  `be_conformance_sla` and `synthesize-work`/`be_synthesize_sla`, escalation-steward
+  `steward-work`/`be_steward_sla`, friction-sweep `analyst-work`/`be_analyst_sla`. Each check passes
+  its agent's `jobType` and `watchedElement`, so the activation ledger (`AGENT_SLA_JOB_TYPES`, which
+  now includes `senior:friction-analyst`) anchors it. The boundaries keep their ids and escalation
+  targets, so the recorders, their `agentSlaJobType` pins and the merge-loop's shared-sink scrubbing
+  are unchanged. Flow coverage: `app/mergeLoopBehaviour.test.ts`, `app/activationAnchoredAgentSla.test.ts`,
+  `e2e/agent-sla-boundary.e2e.ts`.
 - **Per-run override (issue #1160).** A start door (`startFeature`, `startConvergenceLoop`, the
   `start_feature` MCP tool, the feature page form, `nwf start feature|pr --agentSlaTimeout=…`) may
   carry an explicit `agentSlaTimeout`, validated by the same ISO-8601 parser and capped at
