@@ -753,4 +753,11 @@ test("#1808 handler: a not-ready poll backs off the loop's cadence; a ready poll
   // biome-ignore lint/suspicious/noExplicitAny: minimal job/app stub over the real handler.
   const out = await handler(parked as any, app as any);
   assertEquals(out.probePollEvery, "PT120S");
+  // PR #1811 review: a `fixed` policy holds on the unresolved path too (it cannot parseProbe).
+  for (const backoff of ["fixed", " fixed "]) {
+    const fixed = { variables: { ...parked.variables, probe: { kind: "command", target: null, poll: { backoff } } } };
+    // biome-ignore lint/suspicious/noExplicitAny: minimal job/app stub over the real handler.
+    const held = await handler(fixed as any, app as any);
+    assertEquals(held.probePollEvery, "PT60S", `backoff ${JSON.stringify(backoff)} keeps the cadence constant`);
+  }
 });

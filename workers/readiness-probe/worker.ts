@@ -14,9 +14,11 @@ import { listEnvelope } from "../../app/apiShape.ts";
 import { type DependencyStateBatcher, sharedDependencyStates } from "../../app/dependencyStates.ts";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { getLineage } from "../../app/lineage.ts";
+import type { Backoff } from "../../app/readiness.ts";
 import {
   capabilityUpstreamState,
   defaultProbeExec,
+  isBackoff,
   makeCapabilityFallback,
   nextPollEvery,
   type ProbeExec,
@@ -277,6 +279,16 @@ export function withLineage(
   };
 }
 
+/** The raw probe descriptor's `poll.backoff` policy, read WITHOUT `parseProbe` — an unresolved
+ *  target cannot be parsed, yet its cadence must still honour a `fixed` policy (PR #1811 review). */
+export function rawBackoff(rawProbe: unknown): Backoff | undefined {
+  if (typeof rawProbe !== "object" || rawProbe === null || !("poll" in rawProbe)) return undefined;
+  const poll = rawProbe.poll;
+  if (typeof poll !== "object" || poll === null || !("backoff" in poll) || typeof poll.backoff !== "string") return undefined;
+  const b = poll.backoff.trim();
+  return isBackoff(b) ? b : undefined;
+}
+
 const handler: AppJobHandler<In, Out> = async (job, app) => {
   // Fail closed on an unresolved late-bound target (issue #872): a null/blank target means the
   // upstream emit this gate waits on never resolved — the gate is not satisfiable, so stay parked (and
@@ -306,7 +318,7 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
     const msg = `readiness gate not ready: ${unresolved}`;
     if (job.variables.lastAttempt === true && !acknowledgedVerify(job.variables)) app.log.warn(msg);
     else app.log.info(msg);
-    return { ready: false, detail: unresolved, probePollEvery: nextPollEvery(job.variables.probePollEvery) };
+    return { ready: false, detail: unresolved, probePollEvery: nextPollEvery(job.variables.probePollEvery, rawBackoff(job.variables.probe)) };
   }
   const probe = parseProbe(job.variables.probe);
   const { gateKey } = readGateVars(job.variables);
