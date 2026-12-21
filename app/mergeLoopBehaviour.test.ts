@@ -1951,6 +1951,33 @@ test("a guidance answer to a merge-queue landing timeout dispatches a fix-ci rou
   assertStringIncludes(String(fixJobs[0].appendPrompt), "fix it and re-queue");
 });
 
+test("re-arming after an eviction clears the stale queued/checks markers so later guidance is not misrouted to fix-ci (#1852)", async () => {
+  const clock = { ms: Date.parse("2026-12-14T00:00:00Z") };
+  let fixRuns = 0;
+  const engine = await boot({
+    vars: { checksPendingTimeout: "PT20M" },
+    responses: {
+      "pr.merge": { mergeStatus: "queued" },
+      "pr.merge-stall-probe": realProbe(clock, () => pendingState("h1", ["build"])),
+      "senior:fix-ci": () => {
+        fixRuns++;
+        return { status: "fixed" };
+      },
+    },
+  });
+  await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });
+  await engine.publishMessage({ name: "merge-ready", correlationKey: "pr-1", variables: { mergeState: "ready" } });
+  await engine.publishMessage({ name: "merge-evicted", correlationKey: "pr-1" });
+  assertEquals(instanceVars(engine).mergeStatus ?? null, null, "re-arm clears the previous attempt's mergeStatus");
+  assertEquals(instanceVars(engine).blockedByChecks ?? false, false, "re-arm clears the previous attempt's blockedByChecks");
+  await stepMinutes(engine, clock, 31);
+  await stepMinutes(engine, clock, 24);
+  await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
+  await engine.completeUserTask(await mergeAnswerTaskKey(engine), { answer: "CI runner was stuck; I re-ran it" });
+  assertEquals(fixRuns, 0, "pending-checks guidance after an eviction must not start a fix-ci agent");
+  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasCompletedElements("record-merge-answer", "arm-merge");
+});
+
 // ---------------------------------------------------------------------------
 // Dependency wait is bounded (issue #1134 human review): every wait escalates
 // ---------------------------------------------------------------------------

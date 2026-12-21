@@ -336,6 +336,8 @@
           <zeebe:output source="=null" target="deadEndBase" />
           <zeebe:output source="=null" target="deadEndRebaseBrief" />
           <zeebe:output source="=0" target="landedExtensions" />
+          <zeebe:output source="=null" target="mergeStatus" />
+          <zeebe:output source="=false" target="blockedByChecks" />
         </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>f_m_deps</bpmn:incoming>
