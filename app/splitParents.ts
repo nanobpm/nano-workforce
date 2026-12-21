@@ -71,7 +71,10 @@ export function decideSplitParent(run: SplitParentRun, parent: IssueClosure, fol
     return {
       kind: "escalate",
       reason: "remainder-lost",
-      fingerprint: `${key}:remainder-lost:${refs.join(",")}`,
+      // Stable per parent/PR incarnation: a SECOND follow-up later closed as not planned must not mint a
+      // new fingerprint and a second live task for the same parent (#1768 review). The changing ref set
+      // lives only in the question.
+      fingerprint: `${key}:remainder-lost:${run.pr_key}`,
       question:
         `${key} is still open after PR ${run.pr_key} merged as a partial delivery, and its follow-up(s) ${refs.join(", ")} ` +
         "were closed as not planned (or as a duplicate), so the remainder they carried has no owner. Dispatch the " +
@@ -106,6 +109,10 @@ export interface SplitParentDeps {
    *  plan/run owns the parent, so it must be neither closed nor reported unowned. */
   liveOwner: (repo: string, n: number, excludeSubs?: readonly string[]) => Promise<boolean | null>;
   issueClosure: (repo: string, n: number) => Promise<IssueClosure>;
+  /** The parent's currently OPEN sub-issue keys (`null` = unreadable). An open sub-issue carries
+   *  unfinished scope even with no dispatched plan/run (e.g. added after the harvest), so automatic
+   *  closure is refused while any exists (#1768 review). */
+  openSubIssues: (repo: string, n: number) => Promise<readonly string[] | null>;
   /** The parent's latest reopen (ms, `0` = never); `null` = unreadable (decide nothing). */
   reopenedAt: (repo: string, n: number) => Promise<number | null>;
   /** Confirmed merge time; `null` ONLY when confirmed unmerged — or, given `dest`, merged somewhere other
@@ -209,6 +216,11 @@ export async function pollSplitParents(deps: SplitParentDeps): Promise<{ closed:
       if ((await deps.liveOwner(run.repo, run.issue_number, exclude)) !== false) continue;
       if (!deps.stillCurrent(run)) continue;
       if (d.kind === "close") {
+        // Any open sub-issue (harvested or not, dispatched or not) still carries scope: never close
+        // over it. Unreadable fails closed.
+        const subs = await deps.openSubIssues(run.repo, run.issue_number);
+        if (subs === null || subs.length > 0) continue;
+        if (!deps.stillCurrent(run)) continue;
         // Close FIRST: a failed close never leaves a stray comment; a failed comment after a close is
         // not retried (the parent then reads closed) — the close itself is the settlement.
         await deps.closeIssue(run.repo, run.issue_number);

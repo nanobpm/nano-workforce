@@ -56,6 +56,7 @@ test("pollSplitParents closes, raises once (durable dedupe), and throttles", asy
     issueClosure: async (_r: string, n: number) => states[n] ?? null,
     reopenedAt: async () => 0,
     liveOwner: async () => false,
+    openSubIssues: async (): Promise<readonly string[] | null> => [],
     prMergedAt: async () => 1,
     stillCurrent: () => true,
     closeIssue: async (_r: string, n: number) => {
@@ -117,6 +118,7 @@ test("pollSplitParents re-arms an escalation whose SLA expired unanswered, but n
     issueClosure: async () => open,
     reopenedAt: async () => 0,
     liveOwner: async () => false,
+    openSubIssues: async (): Promise<readonly string[] | null> => [],
     prMergedAt: async () => 1,
     stillCurrent: () => true,
     closeIssue: async () => {},
@@ -152,6 +154,7 @@ const settleDeps = (over: Record<string, unknown>) => {
       issueClosure: async (_r: string, n: number): Promise<IssueClosure> => (n === 969 ? open : done),
       reopenedAt: async (): Promise<number | null> => 0,
       liveOwner: async (): Promise<boolean | null> => false,
+      openSubIssues: async (): Promise<readonly string[] | null> => [],
       prMergedAt: async (): Promise<number | null> => 1_000,
       stillCurrent: () => true,
       closeIssue: async (_r: string, n: number) => void closed.push(n),
@@ -285,6 +288,7 @@ test("pollSplitParents waits while an unharvested prior PR is merged, proceeds w
       issueClosure: async (_repo, n) => (n === 1 ? { state: "open" } : { state: "closed", reason: "completed" }),
       reopenedAt: async () => 0,
       liveOwner: async () => false,
+      openSubIssues: async (): Promise<readonly string[] | null> => [],
       prMergedAt: async (k) => (k === "o/r#10" ? priorMerged : 5),
       stillCurrent: () => true,
       closeIssue: async () => {
@@ -330,6 +334,7 @@ test("#1765 review: an unreadable prior PR blocks settlement (never read as unme
     issueClosure: async (_repo, n) => (n === 1 ? { state: "open" } : { state: "closed", reason: "completed" }),
     reopenedAt: async () => 0,
     liveOwner: async () => false,
+    openSubIssues: async (): Promise<readonly string[] | null> => [],
     prMergedAt: async (k) => {
       if (k === "o/r#10") throw new Error("unreadable");
       return 5;
@@ -516,4 +521,21 @@ test("listMergedSplitRuns never settles a parent restarted before the #1765 upgr
   );
   const db = { all: <T>(sql: string, params: unknown[] = []): T[] => raw.prepare(sql).all(...params.map(String)) as T[] };
   assertEquals(listMergedSplitRuns(db).map((r) => r.feature_key), ["o/r#2"]);
+});
+
+test("#1768 review: an open sub-issue without a dispatched run blocks automatic closure (and unreadable fails closed)", async () => {
+  const a = settleDeps({ openSubIssues: async () => ["o/r#1500"] });
+  assertEquals(await pollSplitParents(a.deps), { closed: [], raised: [] });
+  const b = settleDeps({ openSubIssues: async () => null });
+  assertEquals(await pollSplitParents(b.deps), { closed: [], raised: [] });
+  const c = settleDeps({});
+  assertEquals((await pollSplitParents(c.deps)).closed, ["o/r#969"]);
+});
+
+test("#1768 review: the remainder-lost fingerprint is stable as more follow-ups are lost", () => {
+  const r = (fu: string[]): SplitParentRun => ({ feature_key: "o/r#5", repo: "o/r", issue_number: 5, pr_key: "o/r#50", followUps: fu });
+  const one = decideSplitParent(r(["o/r#51", "o/r#52"]), open, new Map<string, IssueClosure>([["o/r#51", notPlanned], ["o/r#52", open]]));
+  const two = decideSplitParent(r(["o/r#51", "o/r#52"]), open, new Map<string, IssueClosure>([["o/r#51", notPlanned], ["o/r#52", notPlanned]]));
+  assert(one.kind === "escalate" && two.kind === "escalate" && one.fingerprint === two.fingerprint);
+  assert(two.kind === "escalate" && two.question.includes("o/r#52"));
 });

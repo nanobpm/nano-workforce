@@ -137,6 +137,7 @@ async function pollGithubFollowUps(data: DataLayer, engine: EngineClient, token:
       reopenedAt: defaultIssueReopenedAt(token),
       prMergedAt: defaultPrMergedAt(token),
       liveOwner: issueLiveOwner(data, token),
+      openSubIssues: (repo, n) => fetchSubIssueKeys(githubRest("service.split-parent-sub-issues", token), repo, n),
       stillCurrent: (run) => isSplitRunCurrent(data.source().db, run),
       closeIssue: defaultCloseCompleted(token),
       commentIssue: (repo, n, body) => followUpGithub.commentIssue(repo, n, body),
