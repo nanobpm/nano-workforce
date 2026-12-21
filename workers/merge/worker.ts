@@ -845,7 +845,10 @@ export function makeHandler(deps: {
   // The answered user task must be THIS recovery's escalation (review r4998222397): the merge loop parks
   // `wait-merge-answer` on the token's `question`, so a reply to a different escalation raised in between
   // (e.g. a closer-look question from a redelivery after a failed completion) never releases the hold.
-  const answeredQuestion = typeof job.variables.question === "string" ? job.variables.question : "";
+  // `merge-esc-attempt` (merge-loop.bpmn) prefixes the worker's question before parking, so the reply
+  // carries the prefixed text: strip that one known prefix before comparing (review r4998461622).
+  const rawAnswered = typeof job.variables.question === "string" ? job.variables.question : "";
+  const answeredQuestion = rawAnswered.startsWith(MERGE_ESCALATION_PREFIX) ? rawAnswered.slice(MERGE_ESCALATION_PREFIX.length) : rawAnswered;
   const answeredSince = (escalatedAt: string, oldBase: string): boolean =>
     answeredQuestion === unboundIntentQuestion(oldBase, prNumber) &&
     verifiedAssessmentAnswer(answerRow, {
@@ -1650,6 +1653,10 @@ export function landTimeFailingChecks(
     attemptFailingChecksList: st.failingCheckNames.join("\n"),
   };
 }
+
+/** The prefix merge-loop.bpmn's `merge-esc-attempt` puts on a worker-provided blocked question
+ * (pinned to the BPMN by a test in worker.test.ts). */
+export const MERGE_ESCALATION_PREFIX = "This PR cannot be merged and needs a human decision. ";
 
 function unboundIntentDetail(oldBase: string): string {
   return `dead-end intent for base '${oldBase}' predates landing-evidence binding; not resumed`;

@@ -13,7 +13,7 @@ import { reviewHeadToken } from "../../app/reviewWait.ts";
 import { noopLog } from "../../test/log.ts";
 import { withDependencyLock } from "../../app/overlapOrdering.ts";
 import { githubCancelSignal } from "../../app/githubTransient.ts";
-import handler, { makeHandler, readBackstopWithRetry, phaseCappedTimeoutMs, productionCarry } from "./worker.ts";
+import handler, { MERGE_ESCALATION_PREFIX, makeHandler, readBackstopWithRetry, phaseCappedTimeoutMs, productionCarry } from "./worker.ts";
 
 function fakeApp() {
   const stores: Record<string, Record<string, unknown>[]> = {
@@ -2750,7 +2750,15 @@ const DEAD_END_JOB = { variables: { prKey: "acme/widgets#7", repo: "acme/widgets
 const UNBOUND_QUESTION =
   "Dead-end base: a recovery for this PR from 'feat/x' was recorded by an older merge loop without proof of its replay boundary, " +
   "so it will not be resumed automatically. Make sure PR #7 contains only its own commits on top of its current base, then reply to retry.";
-const deadEndReply = (jobKey: string, completedCompletionId: number, question: string = UNBOUND_QUESTION) =>
+// The merge loop's `merge-esc-attempt` prefixes the worker's question before parking `wait-merge-answer`
+// (merge-loop.bpmn), so the operator's reply carries the PREFIXED text back (review r4998461622).
+const MERGE_ESC_PREFIX = "This PR cannot be merged and needs a human decision. ";
+test("pr.merge #1777: the merge-loop escalation prefix the worker strips is the one the BPMN adds", () => {
+  const bpmn = readFileSync(new URL("../../resources/processes/merge-loop.bpmn", import.meta.url), "utf8");
+  assertEquals(bpmn.includes(`&#34;${MERGE_ESC_PREFIX}&#34;`), true);
+  assertEquals(MERGE_ESCALATION_PREFIX, MERGE_ESC_PREFIX);
+});
+const deadEndReply = (jobKey: string, completedCompletionId: number, question: string = MERGE_ESC_PREFIX + UNBOUND_QUESTION) =>
   ({ ...DEAD_END_JOB, jobKey, processInstanceKey: PIK, variables: { ...DEAD_END_JOB.variables, completedCompletionId, question } }) as any;
 
 test("pr.merge #899: a base landed via merge commit is retargeted and re-armed without a replay", async () => {
@@ -3129,6 +3137,8 @@ test("pr.merge #1777: a redelivery of the job that escalated a legacy intent (co
     const other = await answered(app, "accept");
     const otherReply = (await handler(deadEndReply("43", other, "Needs a closer look: accept head?"), app)) as Record<string, unknown>;
     assertEquals(String(otherReply.question).includes("older merge loop"), true);
+    const otherPrefixed = (await handler(deadEndReply("43", other, `${MERGE_ESC_PREFIX}Needs a closer look: accept head?`), app)) as Record<string, unknown>;
+    assertEquals(String(otherPrefixed.question).includes("older merge loop"), true);
     const noQuestion = (await handler(deadEndReply("43", other, ""), app)) as Record<string, unknown>;
     assertEquals(String(noQuestion.question).includes("older merge loop"), true);
     // The operator's verified reply releases it.
