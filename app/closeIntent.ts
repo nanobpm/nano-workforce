@@ -165,19 +165,13 @@ export async function requestClose(
 export async function confirmClosed(data: Db, prKey: string, head: string, evidence?: CloseEvidence, requestId?: string): Promise<boolean> {
   const ev = cleanEvidence(evidence);
   const gen = generationClause(requestId);
-  // A confirmation of a SUPERSEDED attempt never recreates an intent (PR #1791 review): when the row is
-  // gone and a newer COMPLETED nudge exists in the durable history (A expired, B ran and completed), A's delayed
-  // confirmation must not resurrect A's intent, or an OPEN reconciliation would replace B's completed head
-  // with A's older one. A late confirmation of the LATEST attempt (or of an attempt-less close) is still
-  // recorded: it is genuine evidence that nwf closed the PR. So is a late confirmation whose newer
-  // attempts never COMPLETED a nudge (refused, settled as a no-op): only a completed nudge supersedes.
-  const superseded: { sql: string; params: string[] } =
-    requestId === undefined
-      ? { sql: "", params: [] }
-      : {
-          sql: ` AND NOT EXISTS (SELECT 1 FROM "${CLOSE_ATTEMPT_TABLE}" n WHERE n."pr_key" = ? AND ${COMPLETED_NUDGE_SQL} AND n."seq" > COALESCE((SELECT a."seq" FROM "${CLOSE_ATTEMPT_TABLE}" a WHERE a."request_id" = ? AND a."pr_key" = ?), 0))`,
-          params: [prKey, requestId, requestId, prKey],
-        };
+  // A confirmed close whose intent row is gone is ALWAYS recorded, even for a superseded attempt (PR #1791
+  // interleaving test): if attempt A's close lands after A's request was settled and a newer nudge
+  // completed, the PR is closed by nwf and this confirmation is the only evidence that it owes a reopen.
+  // Dropping it strands the PR closed and lets `closedPrIsGone` abandon the run. Recording it is safe for
+  // the newer nudge's head: the row keeps A's generation, and `recordNudgedHeadUnqueued` refuses to record
+  // a head whose attempt predates a newer completed nudge, so the recovery reopen settles A without
+  // overwriting the newer head.
   // Queued for the same reason as {@link requestClose}: the confirmed close is the only evidence nwf owes a
   // reopen, so it must never ride (and roll back with) another handler's open transaction.
   bumpEpoch();
@@ -194,8 +188,8 @@ export async function confirmClosed(data: Db, prKey: string, head: string, evide
     await data
       .open()
       .exec(
-        `INSERT INTO "${CLOSE_INTENT_TABLE}" ("pr_key", "state", "head", "requested_at", "updated_at", "closed_since_ms", "closed_event_id", "request_id") SELECT ?, 'closed-observed', ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM "${CLOSE_INTENT_TABLE}" WHERE "pr_key" = ?)${superseded.sql}`,
-        [prKey, head, ts, ts, ev.since, ev.id, requestId ?? newCloseRequestId(), prKey, ...superseded.params],
+        `INSERT INTO "${CLOSE_INTENT_TABLE}" ("pr_key", "state", "head", "requested_at", "updated_at", "closed_since_ms", "closed_event_id", "request_id") SELECT ?, 'closed-observed', ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM "${CLOSE_INTENT_TABLE}" WHERE "pr_key" = ?)`,
+        [prKey, head, ts, ts, ev.since, ev.id, requestId ?? newCloseRequestId(), prKey],
       );
     const cur = await readCloseIntent(data, prKey);
     return cur !== null && cur.state === "closed-observed" && cur.head === head && (requestId === undefined || cur.request_id === requestId);

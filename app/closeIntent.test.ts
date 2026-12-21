@@ -246,17 +246,23 @@ test("closeIntent: a same-head retry's intent is isolated from the earlier attem
 
 // PR #1791 review: A expires, a newer nudge B completes (its row deleted), then A's delayed confirmation
 // arrives. It must not resurrect A's intent; a late confirmation of the LATEST attempt is still recorded.
-test("closeIntent: a superseded attempt's late confirmation never recreates its intent", async () => {
-  const { data, intent } = closeIntentDb([{ pr_key: KEY }]);
+// PR #1791 interleaving test: a superseded attempt's late confirmation is genuine evidence that nwf closed
+// the PR, so it IS recorded (dropping it stranded the PR closed and let it be abandoned). Its recovery then
+// settles it under A's generation, which never records A's older head over B's newer completed one.
+test("closeIntent: a superseded attempt's late confirmation keeps its evidence but never overwrites the newer head", async () => {
+  const { data, intent, pr } = closeIntentDb([{ pr_key: KEY }]);
   assertEquals(await requestClose(data, KEY, "h1", { requestId: "A" }), true);
   assertEquals(await settleCloseIntent(data, KEY, "h1", ["close-requested"], "A"), true, "A expires");
   assertEquals(await requestClose(data, KEY, "h2", { requestId: "B" }), true);
   assertEquals(await confirmClosed(data, KEY, "h2", { closedSinceMs: 2 }, "B"), true);
   assertEquals(await completeNudge(data, KEY, "h2", ["closed-observed"], "B"), true, "B completes");
-  assertEquals(await confirmClosed(data, KEY, "h1", { closedSinceMs: 1 }, "A"), false, "A's delayed confirm");
-  assertEquals(intent(KEY), undefined, "A's intent is not resurrected");
-  assertEquals(await confirmClosed(data, KEY, "h2", { closedSinceMs: 3 }, "B"), true, "the latest attempt's late confirm is kept");
-  assertEquals(intent(KEY)?.request_id, "B");
+  assertEquals(await confirmClosed(data, KEY, "h1", { closedSinceMs: 1 }, "A"), true, "A's delayed confirm is recorded");
+  assertEquals([intent(KEY)?.request_id, intent(KEY)?.state], ["A", "closed-observed"]);
+  const late = await readCloseIntent(data, KEY);
+  if (late === null) throw new Error("A's evidence was dropped");
+  const reopened = await reopenNwfClosed(data, late, async (_r, _n, _s, _e, stillOwns) => (stillOwns ? stillOwns() : true), "o/r", 1, LIVE);
+  assertEquals(reopened, true, "nwf reopens the PR its late close closed");
+  assertEquals([intent(KEY), pr(KEY)?.fresh_head_run_head], [undefined, "h2"], "A settled, B's newer head kept");
 });
 
 // PR #1791 review: the completed head is recorded BEFORE the intent is deleted, so a failed record keeps
@@ -481,12 +487,13 @@ async function assertRejects(fn: () => Promise<unknown>): Promise<void> {
 
 // PR #1791 review: a completed toggle/ready nudge (no close-attempt of its own) also supersedes an older
 // close attempt, so A's delayed confirmation cannot recreate h1's intent over the newer h2.
-test("closeIntent: a completed non-close nudge supersedes an older attempt's late confirmation", async () => {
+test("closeIntent: a completed non-close nudge keeps an older attempt's late confirmation from overwriting its head", async () => {
   const { data, intent, pr } = closeIntentDb([{ pr_key: KEY }]);
   assertEquals(await requestClose(data, KEY, "h1", { requestId: "A" }), true);
   assertEquals(await settleCloseIntent(data, KEY, "h1", ["close-requested"], "A"), true, "A expires");
   await recordCompletedToggleNudge(data, KEY, "h2");
-  assertEquals(await confirmClosed(data, KEY, "h1", { closedSinceMs: 1 }, "A"), false, "A's delayed confirm");
+  assertEquals(await confirmClosed(data, KEY, "h1", { closedSinceMs: 1 }, "A"), true, "A's delayed confirm keeps its evidence");
+  assertEquals((await observeOpen(data, KEY, OPEN)).kind, "nudged");
   assertEquals([intent(KEY), pr(KEY)?.fresh_head_run_head], [undefined, "h2"]);
 });
 

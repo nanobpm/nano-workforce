@@ -6,7 +6,7 @@
 //   2. while nwf's close holds the PR closed, its recovery evidence (an intent) is never lost;
 //   3. at most one live (non-crashed) close nudge is in flight;
 //   4. a PR nwf closed never reads as gone (no false abandonment).
-import { test } from "node:test";
+import { mock, test } from "node:test";
 import { assertEquals } from "#test-assert";
 import { closeIntentDb } from "../test/closeIntentDb.ts";
 import {
@@ -179,4 +179,217 @@ test("closeIntent property: random interleavings of nudges, confirmations, settl
     ran++;
   }
   assertEquals(ran, 600);
+});
+
+// The CONCURRENT variant (PR #1791): the actors above run one step at a time. Here every actor is a real
+// async task that parks at each GitHub await (inside observeOpen's confirmOpen, closedPrIsGone's re-read,
+// the evidence-bound reopen) and a seeded scheduler releases them in random order, so the transitions
+// race exactly as they do between the poller and the workers. The GitHub close is bounded by the request
+// lease (an HTTP call cannot outlive it). Seed with CLOSE_INTENT_SEED / CLOSE_INTENT_RUNS to explore more.
+interface Gh {
+  open: boolean;
+  /** Who closed it last: an nwf attempt (its request id) or a person. */
+  closedBy: string | null;
+  closeEventId: number;
+  closedAtMs: number;
+}
+
+async function runConcurrentScenario(seed: number): Promise<void> {
+  const rand = prng(seed);
+  const pick = <T>(xs: readonly T[]): T => xs[Math.floor(rand() * xs.length)];
+  const { data, pr } = closeIntentDb([{ pr_key: KEY, process_key: "p1" }]);
+  const gh: Gh = { open: true, closedBy: null, closeEventId: 0, closedAtMs: 0 };
+  let clock = 0; // GitHub close-event timestamps (monotonic)
+  let headSeq = 0;
+  let head = "h0";
+  /** Start order of each nudged head: a head is "newer" than another when its nudge started later. */
+  const order = new Map<string, number>();
+  let started = 0;
+  let recordedOrder = -1;
+  let humanClosed = false;
+  const log: string[] = [];
+  const fail = (msg: string): never => {
+    throw new Error(`seed ${seed}: ${msg}\n${log.slice(-40).join("\n")}`);
+  };
+
+  // A cooperative scheduler: every actor parks at `yieldPoint()`; the driver releases one at random.
+  const parked: Array<() => void> = [];
+  const yieldPoint = () => new Promise<void>((r) => parked.push(r));
+  const settle = async () => {
+    for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+  };
+
+  const ghClose = (by: string) => {
+    gh.open = false;
+    gh.closedBy = by;
+    gh.closeEventId++;
+    clock += 1;
+    gh.closedAtMs = clock;
+  };
+
+  const checkRecorded = () => {
+    const rec = pr(KEY)?.fresh_head_run_head;
+    if (typeof rec !== "string" || !order.has(rec)) return;
+    const o = order.get(rec) ?? -1;
+    if (o < recordedOrder) fail(`newer head overwritten: recorded ${rec} (order ${o}) after order ${recordedOrder}`);
+    recordedOrder = o;
+  };
+
+  const reopen = async (_r: string, _n: number, since: number, eventId: number | undefined, stillOwns?: () => Promise<boolean>) => {
+    await yieldPoint();
+    // The real reopen re-reads the PR's last close event and refuses one it did not make.
+    if (gh.open || gh.closedBy === "human" || gh.closedAtMs < since || (eventId !== undefined && eventId !== gh.closeEventId)) return false;
+    if (stillOwns && !(await stillOwns())) return false;
+    gh.open = true;
+    log.push(`  reopened (event ${eventId})`);
+    return true;
+  };
+
+  async function nudgeAttempt(id: number): Promise<void> {
+    const h = head;
+    const rid = newCloseRequestId();
+    await yieldPoint();
+    const myOrder = started++;
+    const requestedAt = Date.now();
+    if (!(await requestClose(data, KEY, h, { owner: "p1", requireLiveOwner: LIVE, requestId: rid }))) return;
+    // Invariant 3: a close is only requested while no nwf close is outstanding on GitHub.
+    if (!gh.open && gh.closedBy !== "human") fail(`attempt ${id} requested a close while nwf's close ${gh.closedBy} is outstanding`);
+    order.set(h, myOrder);
+    log.push(`attempt ${id} requested ${h} (${rid.slice(0, 6)})`);
+    // The GitHub close may land late (after the lease), or never.
+    const delays = Math.floor(rand() * 4);
+    for (let i = 0; i < delays; i++) await yieldPoint();
+    // The close call is bounded well inside the lease (HTTP timeout): once the lease elapsed, it failed.
+    if (rand() < 0.1 || !gh.open || Date.now() - requestedAt >= CLOSE_REQUEST_LEASE_MS) {
+      log.push(`attempt ${id} close never landed`);
+      return;
+    }
+    ghClose(rid);
+    const ev = { closedSinceMs: gh.closedAtMs, closedEventId: gh.closeEventId };
+    log.push(`attempt ${id} closed (event ${ev.closedEventId})`);
+    await yieldPoint();
+    const ok = await confirmClosed(data, KEY, h, ev, rid);
+    log.push(`attempt ${id} confirmed=${ok}`);
+    checkRecorded();
+    await yieldPoint();
+    const intent = await readCloseIntent(data, KEY);
+    if (intent?.request_id === rid) await reopenNwfClosed(data, intent, reopen, "o/r", 1, LIVE);
+    checkRecorded();
+  }
+
+  async function poller(): Promise<void> {
+    await yieldPoint();
+    if (gh.open) {
+      const obs = await observeOpen(
+        data,
+        KEY,
+        async () => {
+          await yieldPoint();
+          return gh.open;
+        },
+        Date.now(),
+      );
+      log.push(`poll OPEN → ${obs.kind}`);
+      checkRecorded();
+      return;
+    }
+    const intent = await readCloseIntent(data, KEY);
+    if (intent?.state === "closed-observed") {
+      log.push(`poll CLOSED → recovery reopen=${await reopenNwfClosed(data, intent, reopen, "o/r", 1, LIVE)}`);
+      checkRecorded();
+      return;
+    }
+    if (intent !== null) return; // close-requested on a CLOSED PR: the merge path escalates, never abandons
+    const gone = await closedPrIsGone(
+      data,
+      KEY,
+      async () => {
+        await yieldPoint();
+        return !gh.open;
+      },
+      "p1",
+    );
+    if (gone) {
+      // Invariant 4: only a person's close is terminal.
+      if (gh.closedBy !== "human") fail(`false abandonment: PR closed by nwf attempt ${gh.closedBy}`);
+      log.push("poll: abandoned (human close)");
+    }
+  }
+
+  async function toggleNudge(): Promise<void> {
+    await yieldPoint();
+    // A toggle/ready nudge (draft PRs) does not consult the close intent, so it may complete while a
+    // close attempt is in flight.
+    if (!gh.open) return;
+    const h = head;
+    order.set(h, started++);
+    await recordCompletedToggleNudge(data, KEY, h);
+    log.push(`toggle nudge ${h}`);
+    checkRecorded();
+  }
+
+  const running: Promise<void>[] = [];
+  const steps = 40 + Math.floor(rand() * 40);
+  for (let s = 0; s < steps; s++) {
+    const r = rand();
+    if (r < 0.25) running.push(nudgeAttempt(s));
+    else if (r < 0.45) running.push(poller());
+    else if (r < 0.55) running.push(toggleNudge());
+    else if (r < 0.65) {
+      head = `h${++headSeq}`;
+      log.push(`push ${head}`);
+    } else if (r < 0.72) {
+      mock.timers.tick(CLOSE_REQUEST_LEASE_MS);
+      log.push("lease expires");
+    } else if (r < 0.73 && gh.open && !humanClosed) {
+      humanClosed = true;
+      ghClose("human");
+      log.push("human closed");
+    }
+    await settle();
+    if (parked.length > 0) parked.splice(Math.floor(rand() * parked.length), 1)[0]();
+    await settle();
+  }
+  // Drain: release every parked actor in random order until all finish.
+  let done = false;
+  const all = Promise.allSettled(running).then((rs) => {
+    done = true;
+    for (const r of rs) if (r.status === "rejected") throw r.reason;
+  });
+  while (!done) {
+    await settle();
+    if (parked.length > 0) parked.splice(Math.floor(rand() * parked.length), 1)[0]();
+  }
+  await all;
+  // Final reconciliation: the poller runs (with the lease long expired) until it stops changing anything.
+  mock.timers.tick(2 * CLOSE_REQUEST_LEASE_MS);
+  for (let i = 0; i < 4; i++) {
+    let finished = false;
+    const p = poller().finally(() => {
+      finished = true;
+    });
+    while (!finished) {
+      await settle();
+      if (parked.length > 0) parked.shift()?.();
+    }
+    await p;
+  }
+  // Invariant 2: evidence of an nwf close that was CONFIRMED is never lost — the PR is open again. An
+  // unconfirmed close (close-requested on a CLOSED PR) is the documented escalation, not lost evidence.
+  const intent = await readCloseIntent(data, KEY);
+  if (!gh.open && gh.closedBy !== "human" && intent?.state !== "close-requested") {
+    fail(`nwf close ${gh.closedBy} stranded: PR closed with intent ${JSON.stringify(intent)}`);
+  }
+  assertEquals(true, true);
+}
+
+test("closeIntent property (concurrent): invariants hold when every GitHub await interleaves with other actors", async () => {
+  const base = Number(process.env.CLOSE_INTENT_SEED ?? 1);
+  const runs = Number(process.env.CLOSE_INTENT_RUNS ?? 300);
+  mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-01-01T00:00:00.000Z") });
+  try {
+    for (let i = 0; i < runs; i++) await runConcurrentScenario(base + i);
+  } finally {
+    mock.timers.reset();
+  }
 });
