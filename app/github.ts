@@ -5107,10 +5107,11 @@ export function parseClosingIssues(res: unknown): ClosingIssueRef[] | null {
 
 /** Attaches a closing issue's assignee logins read IN the closingIssuesReferences query (issue #1787), so
  * the PR claim check needs no per-issue read. Omitted (the caller falls back to a per-issue read) when the
- * node carries no well-formed assignee list or the list has more than one page. */
+ * node carries no well-formed assignee list, or its `pageInfo` is missing/malformed or reports more pages
+ * (completeness unknown fails closed to the fallback read). */
 function withAssignees(ref: ClosingIssueRef, conn: unknown): ClosingIssueRef {
   if (!isRecord(conn) || !Array.isArray(conn.nodes)) return ref;
-  if (isRecord(conn.pageInfo) && conn.pageInfo.hasNextPage !== false) return ref;
+  if (!isRecord(conn.pageInfo) || conn.pageInfo.hasNextPage !== false) return ref;
   const logins: string[] = [];
   for (const a of conn.nodes) {
     if (!isRecord(a) || typeof a.login !== "string") return ref;

@@ -307,6 +307,10 @@ test("#1787 closing-issue assignees are parsed from the closingIssuesReferences 
   assert.deepEqual(parseClosingIssues(res({ pageInfo: { hasNextPage: false }, nodes: [{ login: "bob" }] })), [{ repo: "o/r", number: 3, assignees: ["bob"] }]);
   assert.deepEqual(parseClosingIssues(res({ pageInfo: { hasNextPage: true }, nodes: [{ login: "bob" }] })), [{ repo: "o/r", number: 3 }]);
   assert.deepEqual(parseClosingIssues(res({ nodes: [{ nope: 1 }] })), [{ repo: "o/r", number: 3 }]);
+  // Missing / null / non-object / non-boolean pageInfo: completeness unknown, so fall back (no assignees).
+  for (const pageInfo of [undefined, null, "x", {}, { hasNextPage: "false" }]) {
+    assert.deepEqual(parseClosingIssues(res({ pageInfo, nodes: [] })), [{ repo: "o/r", number: 3 }]);
+  }
 });
 
 test("#1787 batched closing-issue assignees need no per-issue read; refs without them are read concurrently", async () => {
