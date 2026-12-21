@@ -93,7 +93,8 @@ function clauseKey(clause: string): string {
     .replace(/(<=|>=|!=|==|<>|=>|<|>|=|%)/gu, " $1 ");
   // `+` is an identifier character (C vs C++), as are `#`, `/`, `.`, `_`, `'`, `-`.
   for (const raw of spaced.split(/\s+|[^\p{L}\p{N}/#._'+<>=!%-]+/u)) {
-    const t = raw.replace(/^[._'-]+|[._'-]+$/gu, "");
+    // A leading minus before a digit is a SIGN (`>= -10` vs `>= 10`), not formatting: keep it.
+    const t = raw.replace(/^(?:[._']|-(?!\p{N}))+|[._'-]+$/gu, "");
     if (t === "" || FILLER.has(t)) continue;
     out.push(NEGATION.has(t) ? "not" : t);
   }
@@ -117,7 +118,7 @@ function clauses(text: string): string[] {
       out.push(whole);
       continue;
     }
-    for (const part of sentence.split(/[,:]+(?:\s|$)|\s(?:and|while|but|plus|as well as)\s/u)) {
+    for (const part of sentence.split(/,+(?:\s|$)|\s(?:and|while|but|plus|as well as)\s/u)) {
       const k = clauseKey(part);
       if (k !== "") out.push(k);
     }

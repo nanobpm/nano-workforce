@@ -213,3 +213,12 @@ test("comparison operators and percent are material: a changed constraint never 
   assertEquals(key("p95 latency<100 ms"), key("p95 latency < 100 ms"), "operator spacing is wording-only");
   assertEquals(key("p95 latency ≤ 100 ms"), key("p95 latency <= 100 ms"), "unicode operators canonicalise");
 });
+
+test("signed numbers and colon-labelled clauses are material (review r4995882874 / r4995882889)", () => {
+  const ev = (e: string) => scopeMaterialFingerprint({ issue: 7, remainder: "threshold deferred", evidence: [e] });
+  const key = (remainder: string) => scopeMaterialFingerprint({ issue: 7, remainder, evidence: [] });
+  assertEquals(ev("minimum temperature >= -10 C") === ev("minimum temperature >= 10 C"), false, "a minus sign is material");
+  assertEquals(key("min >= -10 C") === key("min >= 10 C"), false, "a minus sign is material in the remainder");
+  assertEquals(key("Windows: CLI; Linux: database migration") === key("Windows: database migration; Linux: CLI"), false, "a platform label stays with its deliverable");
+  assertEquals(key("-foo- deferred"), key("foo deferred"), "dash formatting is still wording-only");
+});
