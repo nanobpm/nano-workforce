@@ -1,3 +1,10 @@
+## [0.324.0](https://github.com/nanobpm/nano-workforce/compare/v0.323.0...v0.324.0) (2026-12-21)
+
+### Features
+
+* **capacity:** ingest and display host memory pressure, worker RSS and swap history ([#1827](https://github.com/nanobpm/nano-workforce/issues/1827)) ([229584b](https://github.com/nanobpm/nano-workforce/commit/229584bb417e3c14bbc6304d26f006dee403376a)), closes [#1824](https://github.com/nanobpm/nano-workforce/issues/1824)
+* **followups:** dispatched follow-ups join the parent run's epic ([#1828](https://github.com/nanobpm/nano-workforce/issues/1828)) ([a6886f7](https://github.com/nanobpm/nano-workforce/commit/a6886f74ade5fcd5c682469357b36fa3f9b046d5)), closes [#1409](https://github.com/nanobpm/nano-workforce/issues/1409)
+
 ## [0.323.0](https://github.com/nanobpm/nano-workforce/compare/v0.322.0...v0.323.0) (2026-12-21)
 
 ### Features
