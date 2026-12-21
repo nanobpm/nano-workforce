@@ -257,6 +257,13 @@ const NUDGE_PREFIX = "nudge:";
 /** Matches a completed-nudge row `n` other than the bound attempt's own (params: its request id). */
 const COMPLETED_NUDGE_SQL = `n."request_id" LIKE '${NUDGE_PREFIX}%' AND n."request_id" <> '${NUDGE_PREFIX}' || ?`;
 
+/** The ORDER of a completed-nudge row `n` (PR #1791 review): a close completion (`nudge:<requestId>`) is
+ * ordered by its ORIGINATING request's sequence, not by when it completed — a superseded attempt A whose
+ * late confirmation completes after attempt B requested is still OLDER than B. A standalone toggle/ready
+ * nudge has no originating request and is ordered by its own (completion) sequence. A recorded attempt
+ * whose own request row is missing is ordered before every completed nudge (fail closed: never overwrite). */
+const NUDGE_ORDER_SQL = `COALESCE((SELECT o."seq" FROM "${CLOSE_ATTEMPT_TABLE}" o WHERE o."pr_key" = n."pr_key" AND o."request_id" = substr(n."request_id", ${NUDGE_PREFIX.length + 1})), n."seq")`;
+
 /** A fresh, unique close-attempt generation. */
 export function newCloseRequestId(): string {
   return randomUUID();
@@ -516,7 +523,7 @@ async function recordNudgedHeadUnqueued(data: Db, prKey: string, head: string, r
     const newer = await data
       .open()
       .query(
-        `SELECT 1 FROM "${CLOSE_ATTEMPT_TABLE}" n WHERE n."pr_key" = ? AND ${COMPLETED_NUDGE_SQL} AND n."seq" > (SELECT a."seq" FROM "${CLOSE_ATTEMPT_TABLE}" a WHERE a."request_id" = ? AND a."pr_key" = ?)`,
+        `SELECT 1 FROM "${CLOSE_ATTEMPT_TABLE}" n WHERE n."pr_key" = ? AND ${COMPLETED_NUDGE_SQL} AND ${NUDGE_ORDER_SQL} > COALESCE((SELECT a."seq" FROM "${CLOSE_ATTEMPT_TABLE}" a WHERE a."request_id" = ? AND a."pr_key" = ?), -1)`,
         [prKey, requestId, requestId, prKey],
       );
     if (newer.length > 0) return;

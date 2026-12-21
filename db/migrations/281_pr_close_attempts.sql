@@ -10,3 +10,11 @@ CREATE TABLE IF NOT EXISTS pr_close_attempts (
   requested_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS pr_close_attempts_pr_key ON pr_close_attempts (pr_key, seq);
+
+-- PR #1791 review: backfill the generations of intents that already exist (incl. legacy-converted rows
+-- from 280 and parked requests), so every live attempt has a history row ordered BEFORE any attempt
+-- recorded from now on and the newer-completion fence applies to it.
+INSERT OR IGNORE INTO pr_close_attempts (pr_key, request_id, requested_at)
+SELECT pr_key, request_id, requested_at FROM pr_close_intents WHERE request_id IS NOT NULL ORDER BY requested_at;
+INSERT OR IGNORE INTO pr_close_attempts (pr_key, request_id, requested_at)
+SELECT pr_key, pending_request_id, pending_requested_at FROM pr_close_intents WHERE pending_request_id IS NOT NULL ORDER BY pending_requested_at;

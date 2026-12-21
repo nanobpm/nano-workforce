@@ -670,13 +670,20 @@ export async function retireTerminalReviewWait(
     // `maybeStartRetro` is best-effort and never throws.
     await maybeStartRetro(data, engine, pr.pr_key);
   } else {
-    await abandonClosedPr(
+    // OWNER-bound (PR #1791 review): the instance cancelled above is the sampled owner; a resubmission
+    // that replaced it while the cancel was awaited is a live run whose row and tasks must stay untouched.
+    const abandoned = await abandonClosedPr(
       data,
       pr.pr_key,
       parkedOn === "incident"
         ? "PR was closed on GitHub while its loop was parked on an incident — retiring the convergence loop"
         : "PR was closed on GitHub while awaiting review — retiring the convergence loop",
+      pr.process_key == null ? {} : { expectedOwner: String(pr.process_key) },
     );
+    if (!abandoned) {
+      console.log(`[poller] ${pr.pr_key}: superseded while retiring its closed loop — the replacement run is left live`);
+      return true;
+    }
   }
   console.log(`[poller] ${liveness} while ${parkedOn === "incident" ? "on an incident" : "waiting for review"} -> retired loop ${pr.pr_key}`);
   return true;

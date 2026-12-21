@@ -71,7 +71,8 @@ async function persistGone(
     await releasePrRunLockBestEffort(app.data, app.engine, prKey, "liveness-check");
     return;
   }
-  await abandonClosedPr(app.data, prKey, "PR closed without merging before an agent dispatch");
+  // OWNER-bound (PR #1791 review): abandon only while the sampled owner still owns the row.
+  await abandonClosedPr(app.data, prKey, "PR closed without merging before an agent dispatch", owner !== null ? { expectedOwner: String(owner) } : {});
 }
 
 export function makeHandler(deps: { readPrState?: PrStateReader } = {}): AppJobHandler<In, Out & Record<string, unknown>> {

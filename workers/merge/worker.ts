@@ -501,6 +501,9 @@ export function makeHandler(deps: {
       app.data,
       prKey,
       "PR was closed on GitHub without merging (e.g. superseded) — abandoning the merge loop",
+      // OWNER-bound (PR #1791 review): a resubmission that replaced this run since the ownership check
+      // above is a live run; its row and tasks must not be abandoned by this straggler.
+      ownerKey !== "" ? { expectedOwner: ownerKey } : {},
     );
     return { mergeStatus: "abandoned" };
   }

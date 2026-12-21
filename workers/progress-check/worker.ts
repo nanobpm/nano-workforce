@@ -556,7 +556,13 @@ export function makeHandler(deps: {
         round,
       });
       if (liveness === "closed" && !(await isSuperseded())) {
-        await abandonClosedPr(app.data, prKey, "PR closed without merging during a convergence round").catch(() => {});
+        // OWNER-bound (PR #1791 review): a resubmission landing after `isSuperseded` must not be abandoned.
+        await abandonClosedPr(
+          app.data,
+          prKey,
+          "PR closed without merging during a convergence round",
+          job.processInstanceKey != null ? { expectedOwner: String(job.processInstanceKey) } : {},
+        ).catch(() => {});
       }
       return commit(
         { progressed: true, huskRetries: 0, prGone: liveness },

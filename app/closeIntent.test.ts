@@ -258,6 +258,41 @@ test("closeIntent: a late confirmed close takes over another attempt's unconfirm
   assertEquals([intent(KEY)?.state, intent(KEY)?.head, intent(KEY)?.request_id, intent(KEY)?.pending_request_id], ["close-requested", "h2", "B", null]);
 });
 
+// PR #1791 review: the takeover above, driven through B's completion. A completion is ordered by its
+// ORIGINATING request, so A's late completion (recorded after B requested) is still older than B: B's
+// completion records h2 and settles its intent, instead of skipping h2 and allowing a second nudge of it.
+test("closeIntent: after a takeover, the newer attempt's completion still records its head", async () => {
+  const { data, intent, pr } = closeIntentDb([{ pr_key: KEY }]);
+  assertEquals(await requestClose(data, KEY, "h1", { requestId: "A" }), true);
+  assertEquals(await settleCloseIntent(data, KEY, "h1", ["close-requested"], "A"), true, "A's request expires");
+  assertEquals(await requestClose(data, KEY, "h2", { requestId: "B" }), true);
+  assertEquals(await confirmClosed(data, KEY, "h1", { closedSinceMs: 1 }, "A"), true, "A's late confirm");
+  assertEquals(await completeNudge(data, KEY, "h1", ["closed-observed"], "A"), true);
+  assertEquals(pr(KEY)?.fresh_head_run_head, "h1");
+  assertEquals(await confirmClosed(data, KEY, "h2", { closedSinceMs: 2 }, "B"), true);
+  assertEquals(await completeNudge(data, KEY, "h2", ["closed-observed"], "B"), true);
+  assertEquals(pr(KEY)?.fresh_head_run_head, "h2", "B's newer head is recorded");
+  assertEquals(intent(KEY), undefined);
+  // A replayed completion of A can never overwrite it.
+  assertEquals(await completeNudge(data, KEY, "h1", ["closed-observed"], "A"), false);
+  assertEquals(pr(KEY)?.fresh_head_run_head, "h2");
+});
+
+// PR #1791 review: a legacy-converted intent's generation is backfilled into the attempt history, so a
+// toggle nudge completing before the legacy intent is reconciled is still newer, and reconciling the
+// legacy intent settles it without overwriting the newer head.
+test("closeIntent: a converted legacy intent never overwrites a newer completed toggle head", async () => {
+  const { data, intent, pr } = closeIntentDb([{ pr_key: KEY, fresh_head_run_head: "reopen-closed:h1@5" }]);
+  const legacy = await readCloseIntent(data, KEY);
+  assertEquals([legacy?.state, legacy?.head, legacy?.request_id?.startsWith("legacy-")], ["closed-observed", "h1", true]);
+  const hist = await data.open().query(`SELECT 1 FROM "pr_close_attempts" WHERE "request_id" = ?`, [legacy?.request_id]);
+  assertEquals(hist.length, 1, "the legacy generation is in the history");
+  await recordCompletedToggleNudge(data, KEY, "h2");
+  assertEquals(await completeNudge(data, KEY, "h1", ["closed-observed"], legacy?.request_id ?? undefined), true);
+  assertEquals(pr(KEY)?.fresh_head_run_head, "h2");
+  assertEquals(intent(KEY), undefined);
+});
+
 test("closeIntent: a parked request settled while taken over is dropped from the slot, then the row deletes", async () => {
   const { data, intent } = closeIntentDb([{ pr_key: KEY }]);
   await requestClose(data, KEY, "h2", { requestId: "B" });

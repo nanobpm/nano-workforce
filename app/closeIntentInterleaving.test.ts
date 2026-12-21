@@ -22,6 +22,7 @@ import {
   confirmClosed,
   observeOpen,
   readCloseIntent,
+  recordCompletedToggleNudge,
   reopenNwfClosed,
   requestClose,
   settleCloseIntent,
@@ -106,6 +107,14 @@ async function runSeed(seed: number, steps: number): Promise<void> {
     }
   }
 
+  // Invariant 1b: a nudge that COMPLETES and is the newest nudge that ran (by request order) must have its
+  // head recorded — an older, superseded completion must never make it skip its own record (PR #1791).
+  const assertRecordedIfNewest = (a: Attempt): void => {
+    if (attempts.some((o) => o !== a && reopenedOn.has(o.n) && o.reqSeq > a.reqSeq)) return;
+    const recorded = pr(KEY)?.fresh_head_run_head;
+    if (recorded !== a.head) fail(`newest completed nudge ${a.id} (request #${a.reqSeq}) left its head ${a.head} unrecorded (row: ${String(recorded)})`);
+  };
+
   async function stepAttempt(a: Attempt): Promise<void> {
     switch (a.phase) {
       case "request": {
@@ -165,7 +174,7 @@ async function runSeed(seed: number, steps: number): Promise<void> {
         return;
       }
       case "complete":
-        await completeNudge(data, KEY, a.head, ["closed-observed"], a.id);
+        if (await completeNudge(data, KEY, a.head, ["closed-observed"], a.id)) assertRecordedIfNewest(a);
         a.phase = "done";
         return;
       case "done":
@@ -193,6 +202,17 @@ async function runSeed(seed: number, steps: number): Promise<void> {
     if (r < 0.62) {
       head = `h${++headN}`;
       trace.push(`${"  ".repeat(depth)}push ${head}`);
+      return;
+    }
+    if (r < 0.66 && closedBy === null) {
+      // A standalone toggle/ready nudge on the open PR completes now: it is the newest nudge.
+      const n = attempts.length + 1;
+      const t: Attempt = { n, id: `T${n}`, head, phase: "done", requestedAtMs: clock(), closedAtMs: 0, eventId: 0, reqSeq: ++reqSeqs };
+      attempts.push(t);
+      reopenedOn.add(n);
+      trace.push(`${"  ".repeat(depth)}toggle ${t.id} on ${head}`);
+      await recordCompletedToggleNudge(data, KEY, head);
+      assertRecordedIfNewest(t);
       return;
     }
     if (r < 0.7) {
@@ -223,7 +243,7 @@ async function runSeed(seed: number, steps: number): Promise<void> {
       trace.push(`${"  ".repeat(depth)}recover`);
       const intent = await readCloseIntent(data, KEY);
       if (intent === null) return;
-      await reopenNwfClosed(
+      const ok = await reopenNwfClosed(
         data,
         intent,
         async (_r, _n, _since, _ev, stillOwns) => {
@@ -237,6 +257,8 @@ async function runSeed(seed: number, steps: number): Promise<void> {
         1,
         LIVE,
       );
+      const owner = attempts.find((x) => x.id === intent.request_id);
+      if (ok && owner !== undefined && pr(KEY)?.fresh_head_run_head !== undefined) assertRecordedIfNewest(owner);
       return;
     }
     trace.push(`${"  ".repeat(depth)}gone?`);

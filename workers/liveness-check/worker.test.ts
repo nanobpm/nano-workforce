@@ -24,6 +24,7 @@ function fakeApp(rows: Record<string, unknown>[]) {
   // The claim is held for the sampled owner only while that owner still owns the row (`[prKey, owner]`).
   const open = () => ({
     exec: async () => ({ changed: 1 }),
+    tx: async <T>(fn: (t: unknown) => Promise<T>): Promise<T> => fn(undefined),
     query: async (_sql: string, params: unknown[] = []) => (rows.some((r) => r.pr_key === params[0] && String(r.process_key) === params[1]) ? [{ held: 1 }] : []),
   });
   return { app: { data: { table, open }, log } as never, updates };
@@ -149,4 +150,36 @@ test("liveness-check: a PR reopened after the CLOSED read is not gone", async ()
   const handler = makeHandler({ readPrState: async () => st({ merged: false, state: reads++ === 0 ? "closed" : "open" }) });
   assert.equal((await handler(job({ prKey: "o/r#1", repo: "o/r", prNumber: 1 }), app)).prGone, "");
   assert.equal(updates.length, 0);
+});
+
+// PR #1791 review: abandonment is OWNER-bound. A resubmission that replaces the sampled run after the
+// liveness read (here: right after persistGone samples the owner) is a live run, so the straggler's
+// abandon must write nothing onto the replacement's row.
+test("liveness-check: a resubmission landing before the abandon leaves the replacement's row live", async () => {
+  const row: Record<string, unknown> = { pr_key: "o/r#1", process_key: "PI-1", status: "converging" };
+  const { app, updates } = fakeApp([row]);
+  const data = Reflect.get(app, "data");
+  const table = data.table;
+  let prGets = 0;
+  data.table = (name: string, key: string) => {
+    const t = table(name, key);
+    if (name !== "pull_requests") return t;
+    return {
+      ...t,
+      get: async (k: unknown) => {
+        const r = await t.get(k);
+        // The first pull_requests read is persistGone's owner sample; the replacement lands right after it.
+        if (++prGets === 1) {
+          const sampled = { ...r };
+          row.process_key = "PI-NEW";
+          return sampled;
+        }
+        return r;
+      },
+    };
+  };
+  const handler = makeHandler({ readPrState: async () => st({ merged: false, state: "closed" }) });
+  await handler(job({ prKey: "o/r#1", repo: "o/r", prNumber: 1 }), app).catch(() => {});
+  assert.equal(row.status, "converging");
+  assert.deepEqual(updates.filter(([k]) => k === "o/r#1"), []);
 });
