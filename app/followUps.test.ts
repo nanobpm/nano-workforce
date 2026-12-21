@@ -1568,9 +1568,9 @@ test("#1409 review: the epic member grid reports an operator-cancelled follow-up
 
 // ── Issue #1299: reconcile unfinished review-task claims after a crash / lost start response ─────────
 
-function harvestRow(data: DataLayer): { review_claimed_at: string | null; review_process_key: string | null } | undefined {
-  return data.source().db.all<{ review_claimed_at: string | null; review_process_key: string | null }>(
-    "SELECT review_claimed_at, review_process_key FROM followup_harvests WHERE pr_key = 'o/r#7'",
+function harvestRow(data: DataLayer): { review_claimed_at: string | null; review_process_key: string | null; review_claim_tokened: number | null } | undefined {
+  return data.source().db.all<{ review_claimed_at: string | null; review_process_key: string | null; review_claim_tokened: number | null }>(
+    "SELECT review_claimed_at, review_process_key, review_claim_tokened FROM followup_harvests WHERE pr_key = 'o/r#7'",
   )[0];
 }
 
@@ -1655,7 +1655,7 @@ test("#1299 review: a pre-token (legacy) ACTIVE instance is adopted; a COMPLETED
     await pollFollowUps(data, base.deps);
     // Strip the token to model an instance started by the pre-#1299 code, and drop the recorded key.
     delete base.instances[0]?.followupReviewClaim;
-    data.source().db.run("UPDATE followup_harvests SET review_process_key = NULL WHERE pr_key = 'o/r#7'");
+    data.source().db.run("UPDATE followup_harvests SET review_process_key = NULL, review_claim_tokened = NULL WHERE pr_key = 'o/r#7'");
     const later = new Date(NOW.getTime() + FOLLOWUP_REVIEW_RECONCILE_GRACE_MS + 60_000);
     await pollFollowUps(data, { ...base.deps, now: later });
     assertEquals(base.instances.length, 1);
@@ -1691,10 +1691,41 @@ test("#1299 review: a legacy (pre-token) review completed before reconciliation 
     const fake = fakeGithub({ body: "Follow-up: #12" });
     const base = deps(fake, { repoPolicy: async () => "task" });
     await pollFollowUps(data, base.deps);
-    data.source().db.run("UPDATE followup_harvests SET review_process_key = NULL WHERE pr_key = 'o/r#7'");
+    data.source().db.run("UPDATE followup_harvests SET review_process_key = NULL, review_claim_tokened = NULL WHERE pr_key = 'o/r#7'");
     assertEquals(recordReviewDecisions(data, "o/r#7", { dispatch: "#12", hold: "", close: "" }, NOW, "100"), { approved: 1, held: 0, close: 0 });
     assertEquals(harvestRow(data)?.review_process_key, "100");
     assert(data.source().db.all<{ reviewed_at: string | null }>("SELECT reviewed_at FROM followup_harvests WHERE pr_key = 'o/r#7'")[0]?.reviewed_at);
+  });
+});
+
+test("#1299 review: a stale token-less job never adopts a TOKENED (e.g. reopened) claim", async () => {
+  await withData(async (data) => {
+    await seedMergedPr(data, 7);
+    const fake = fakeGithub({ body: "Follow-up: #12" });
+    const base = deps(fake, { repoPolicy: async () => "task" });
+    await pollFollowUps(data, base.deps);
+    // The current claim was started WITH a token, but its key is unrecorded (a lost start response).
+    data.source().db.run("UPDATE followup_harvests SET review_process_key = NULL WHERE pr_key = 'o/r#7'");
+    assertEquals(harvestRow(data)?.review_claim_tokened, 1);
+    // A redelivered pre-token job from an earlier review carries no token: a no-op, never adopted.
+    assertEquals(recordReviewDecisions(data, "o/r#7", { dispatch: "#12", hold: "", close: "" }, NOW, "55"), { approved: 0, held: 0, close: 0 });
+    assertEquals(harvestRow(data)?.review_process_key, null);
+  });
+});
+
+test("#1299 review: reconcile never adopts an ACTIVE token-less instance for a TOKENED claim", async () => {
+  await withData(async (data) => {
+    await seedMergedPr(data, 7);
+    const fake = fakeGithub({ body: "Follow-up: #12" });
+    const base = deps(fake, { repoPolicy: async () => "task" });
+    await pollFollowUps(data, base.deps);
+    // An unrelated token-less instance of the PR (an earlier review) is active; the tokened claim's own
+    // instance is gone, so the claim must be released and restarted, not handed to the stale instance.
+    delete base.instances[0]?.followupReviewClaim;
+    data.source().db.run("UPDATE followup_harvests SET review_process_key = NULL WHERE pr_key = 'o/r#7'");
+    await pollFollowUps(data, { ...base.deps, now: new Date(NOW.getTime() + FOLLOWUP_REVIEW_RECONCILE_GRACE_MS + 60_000) });
+    assertEquals(base.instances.length, 2);
+    assert(harvestRow(data)?.review_process_key !== "100");
   });
 });
 

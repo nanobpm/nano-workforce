@@ -675,10 +675,10 @@ export function followUpReviewClaimToken(prKey: string, claimedAt: string): stri
  *  is never released without confirming that no instance exists, so a lost start never duplicates. */
 async function reconcileReviewClaims(data: DataLayer, deps: FollowUpPassDeps, clock: () => Date, log: (m: string) => void): Promise<void> {
   const db = data.source().db;
-  const unfinished = db.all<{ pr_key: string; review_claimed_at: string }>(
-    "SELECT pr_key, review_claimed_at FROM followup_harvests WHERE review_claimed_at IS NOT NULL AND review_process_key IS NULL AND reviewed_at IS NULL",
+  const unfinished = db.all<{ pr_key: string; review_claimed_at: string; review_claim_tokened: number | null }>(
+    "SELECT pr_key, review_claimed_at, review_claim_tokened FROM followup_harvests WHERE review_claimed_at IS NOT NULL AND review_process_key IS NULL AND reviewed_at IS NULL",
   );
-  for (const { pr_key, review_claimed_at } of unfinished) {
+  for (const { pr_key, review_claimed_at, review_claim_tokened } of unfinished) {
     const token = followUpReviewClaimToken(pr_key, review_claimed_at);
     let found: string | undefined;
     try {
@@ -687,7 +687,9 @@ async function reconcileReviewClaims(data: DataLayer, deps: FollowUpPassDeps, cl
       // A claim made before the token existed (an upgrade mid-claim) has a live instance carrying only
       // `followupPrKey`: adopt an ACTIVE token-less instance of this PR — a completed one is an earlier,
       // already-applied review and is never adopted.
-      found ??= await findLegacyReviewInstance(deps.engine, pr_key);
+      // Only a claim NOT stamped as tokened can be owned by a token-less instance: a tokened claim's own
+      // instance always carries the token, so a token-less one is a stale earlier review.
+      if (review_claim_tokened === null) found ??= await findLegacyReviewInstance(deps.engine, pr_key);
     } catch (err) {
       log(`follow-ups: review claim for ${pr_key} unverifiable, retrying next pass: ${err instanceof Error ? err.message : String(err)}`);
       continue;
@@ -736,7 +738,7 @@ async function openReviewTasks(data: DataLayer, deps: FollowUpPassDeps, clock: (
   let opened = 0;
   for (const { pr_key } of pending) {
     const claimedAt = clock().toISOString();
-    const claim = db.run("UPDATE followup_harvests SET review_claimed_at = ? WHERE pr_key = ? AND review_claimed_at IS NULL", [claimedAt, pr_key]);
+    const claim = db.run("UPDATE followup_harvests SET review_claimed_at = ?, review_claim_tokened = 1 WHERE pr_key = ? AND review_claimed_at IS NULL", [claimedAt, pr_key]);
     if (claim.changes === 0) continue;
     const rows = followUpsForPr(data, pr_key).filter((r) => r.status === "review");
     const pr = parsePr(pr_key);
@@ -814,17 +816,19 @@ export function recordReviewDecisions(
   const pr = parsePr(prKey);
   if (reviewProcessKey !== undefined) {
     const db = data.source().db;
-    const current = db.all<{ review_process_key: string | null; review_claimed_at: string | null; reviewed_at: string | null }>(
-      "SELECT review_process_key, review_claimed_at, reviewed_at FROM followup_harvests WHERE pr_key = ?",
+    const current = db.all<{ review_process_key: string | null; review_claimed_at: string | null; reviewed_at: string | null; review_claim_tokened: number | null }>(
+      "SELECT review_process_key, review_claimed_at, reviewed_at, review_claim_tokened FROM followup_harvests WHERE pr_key = ?",
       [prKey],
     )[0];
     if (current && !current.reviewed_at && current.review_process_key === null && current.review_claimed_at !== null) {
       // Issue #1299 review: the review completed before reconciliation recorded its key (a lost start
       // response). Never throw here: an ordinary error burns the job's retries before the next poll can
       // reconcile, and nothing revives the resulting incident. A matching claim token proves this instance
-      // IS the current claim; a pre-token (legacy) instance carries none, and the claim admits only one
-      // live review, so it is adopted too. A token for a DIFFERENT claim is a stale instance: a no-op.
-      const legacy = claimToken === undefined;
+      // IS the current claim; a pre-token (legacy) instance carries none, so it is adopted ONLY for a claim
+      // made before tokens existed (`review_claim_tokened` NULL) — a tokened claim (e.g. one reopened by
+      // `requeueForReview`) is owned by a tokened instance, so a token-less job is a stale earlier review.
+      // A token for a DIFFERENT claim is a stale instance too: a no-op.
+      const legacy = claimToken === undefined && current.review_claim_tokened === null;
       if (legacy || claimToken === followUpReviewClaimToken(prKey, current.review_claimed_at)) {
         db.run("UPDATE followup_harvests SET review_process_key = ? WHERE pr_key = ? AND review_claimed_at = ? AND review_process_key IS NULL", [
           reviewProcessKey,
