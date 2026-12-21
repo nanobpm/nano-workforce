@@ -24,6 +24,38 @@ export const TOOL_RESOURCES_KIND_V1 = "nano.toolResources.v1";
 const KIND_PREFIX = "nano.toolResources.";
 /** The allowlisted counters, in wire order. */
 export const TOOL_RESOURCE_FIELDS = ["wallUs", "userUs", "systemUs", "maxRssBytes"];
+/** The `memorySample.scope` the v1 sample contract defines. */
+export const MEMORY_SAMPLE_SCOPE = "process-tree";
+/** MiB·ms per GiB·s: 1024 MiB/GiB × 1000 ms/s. Sum MiB·ms first, convert once. */
+export const MIB_MS_PER_GIB_S = 1_024_000;
+const SAMPLE_COUNTERS = ["rssMiBMs", "coveredMs", "sampleCount", "intervalMs"];
+/** Parse the optional `memorySample` of a v1 block. Allowlisted counters only. */
+export function parseMemorySample(raw) {
+    if (raw === undefined || raw === null)
+        return { state: "none" };
+    if (!isRecordObject(raw))
+        return { state: "malformed" };
+    if (raw.version !== 1)
+        return typeof raw.version === "number" && Number.isSafeInteger(raw.version) && raw.version > 1 ? { state: "unknown_version" } : { state: "malformed" };
+    if (raw.scope !== MEMORY_SAMPLE_SCOPE || typeof raw.partial !== "boolean")
+        return { state: "malformed" };
+    const v = [];
+    for (const key of SAMPLE_COUNTERS) {
+        const n = raw[key];
+        if (typeof n !== "number" || !Number.isSafeInteger(n) || n < 0)
+            return { state: "malformed" };
+        v.push(n);
+    }
+    const [rssMiBMs = 0, coveredMs = 0, sampleCount = 0, intervalMs = 0] = v;
+    if (intervalMs <= 0)
+        return { state: "malformed" };
+    // Producer contract (issue #601): a sample without a usable interval is omitted, so a zero-coverage
+    // sample is not a measured zero — it must not count as sampled or raise memory coverage.
+    if (coveredMs <= 0 || sampleCount <= 0)
+        return { state: "malformed" };
+    const sample = { rssMiBMs, coveredMs, sampleCount, intervalMs, partial: raw.partial };
+    return { state: raw.partial ? "partial" : "sampled", sample };
+}
 function isRecordObject(v) {
     return typeof v === "object" && v !== null && !Array.isArray(v);
 }
@@ -52,7 +84,7 @@ export function parseToolResourcesObject(object) {
     const cpuUs = userUs + systemUs;
     if (!Number.isSafeInteger(cpuUs))
         return { status: "unmeasured", reason: "malformed" };
-    return { status: "measured", measurement: { wallUs, userUs, systemUs, maxRssBytes, cpuUs } };
+    return { status: "measured", measurement: { wallUs, userUs, systemUs, maxRssBytes, cpuUs, memory: parseMemorySample(object.memorySample) } };
 }
 /** Parse the terminal OBJECT of one history item. Non-Bash / non-TOOL_RESULT items are
  *  `not_applicable`; a Bash result without a terminal resource block is `unmeasured: absent`. */
