@@ -77,9 +77,13 @@ const POLICY_RE =
 const PROTECTED_BRANCH_RE = /\b(?:protected branch|branch protection)\b/i;
 const REFUSAL_RE =
   /\b(?:refus\w*|reject\w*|declin\w*|denied|den(?:y|ies)|block\w*|prevent\w*|violat\w*|forbid\w*|prohibit\w*|not (?:allowed|permitted)|cannot|can't|failed to (?:update|push))\b/i;
+const WEAK_REFUSAL_RE = /\b(?:cannot|can't|failed to (?:update|push))\b/gi;
 function protectedBranchRefusal(text: string): boolean {
   return text
     .split(/\n|\.\s/)
+    // A weak refusal verb ("cannot push", "failed to push") beside a network error is that error's
+    // symptom, not a policy refusal: only an explicit refusal (refused/rejected/denied…) counts then.
+    .map((c) => (TRANSIENT_RE.test(c) ? c.replace(WEAK_REFUSAL_RE, "") : c))
     .map((c) => c.replace(/\bconnection (?:refused|reset|timed out)\b/gi, ""))
     .some((c) => PROTECTED_BRANCH_RE.test(c) && REFUSAL_RE.test(c));
 }

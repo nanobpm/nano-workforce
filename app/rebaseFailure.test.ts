@@ -241,9 +241,14 @@ test("GitHub's own protected-ref refusal wordings win over accompanying network 
   ]) {
     assert.equal(classifyRebaseFailure({ ...base, summary }), "policy-refusal", summary);
   }
-  // Descriptive mentions with only network failures stay transient.
-  assert.equal(
-    classifyRebaseFailure({ ...base, summary: "Rebased onto protected branch main; push failed: connection refused" }),
-    "transient",
-  );
+  // Descriptive mentions with only network failures stay transient (incl. weak refusal verbs).
+  for (const summary of [
+    "Rebased onto protected branch main; push failed: connection refused",
+    "Rebased onto protected branch main; failed to push: connection refused",
+    "Rebased onto protected branch main; cannot push: HTTP 503",
+    "Rebased onto protected branch main; can't push: connection timed out",
+    "Rebased onto protected branch main; failed to update: bad gateway",
+  ]) {
+    assert.equal(classifyRebaseFailure({ ...base, summary }), "transient", summary);
+  }
 });
