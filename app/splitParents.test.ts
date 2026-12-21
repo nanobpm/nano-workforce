@@ -2,7 +2,7 @@
 // no follow-ups, surface a remainder lost to a not-planned follow-up.
 import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
-import { decideSplitParent, type IssueClosure, isSplitRunCurrent, listMergedSplitRuns, pollSplitParents, SPLIT_PARENT_MAX_PER_PASS, SPLIT_PARENT_RECHECK_MS, type SplitParentRun } from "./splitParents.ts";
+import { decideSplitParent, type IssueClosure, isSplitRunCurrent, listMergedSplitRuns, pollSplitParents, SPLIT_PARENT_MAX_PER_PASS, SPLIT_PARENT_RECHECK_MS, type SplitParentRun, splitParentStore } from "./splitParents.ts";
 import { defaultPrMergedAt } from "./followUpGithub.ts";
 
 const run = (followUps: string[]): SplitParentRun => ({ feature_key: "o/r#969", repo: "o/r", issue_number: 969, pr_key: "o/r#1442", followUps });
@@ -704,4 +704,67 @@ test("#1768 review: a redispatch during the write-ahead reservation raises no ta
   f.deps.engine = { createInstance: async () => (created++, { processInstanceKey: "1" }) } as any;
   assertEquals((await pollSplitParents(f.deps)).raised, []);
   assertEquals(created, 0);
+});
+
+test("a fingerprint change inside the SLA window updates the open parent task instead of raising another (#1784)", async () => {
+  let run: SplitParentRun = { feature_key: "o/r#2", repo: "o/r", issue_number: 2, pr_key: "o/r#20", followUps: [] };
+  const ledger = new Set<string>();
+  const links = new Map<string, string>();
+  const questions: Array<[string, string]> = [];
+  let created = 0;
+  let t = 0;
+  // biome-ignore lint/suspicious/noExplicitAny: test double for the engine seam
+  const engine: any = { createInstance: async () => ({ processInstanceKey: String(++created) }) };
+  const deps = {
+    listRuns: async () => [run],
+    issueClosure: async () => open,
+    reopenedAt: async () => 0,
+    liveOwner: async () => false,
+    openSubIssues: async (): Promise<readonly string[] | null> => [],
+    prMergedAt: async () => 1,
+    stillCurrent: () => true,
+    closeIssue: async () => {},
+    commentIssue: async () => {},
+    hasComment: async () => false,
+    engine,
+    store: {
+      has: async (fp: string) => ledger.has(fp),
+      reserve: async (fp: string) => void ledger.add(fp),
+      record: async (k: string, q: string) => void questions.push([k, q]),
+      openTask: async (pk: string) => links.get(pk) ?? null,
+      linkTask: async (pk: string, k: string) => void links.set(pk, k),
+    },
+    slaTimeout: "PT2H",
+    now: () => t,
+    checked: new Map<string, number>(),
+    log: () => {},
+  };
+  await pollSplitParents(deps);
+  assertEquals(created, 1);
+  // New PR incarnation → new fingerprint, same parent, still inside the window.
+  run = { ...run, pr_key: "o/r#21" };
+  t += SPLIT_PARENT_RECHECK_MS;
+  const r = await pollSplitParents(deps);
+  assertEquals(r.raised, []);
+  assertEquals(created, 1);
+  assertEquals(questions.length, 2);
+  assertEquals(questions[1]?.[0], "1");
+  assertEquals(questions[1]?.[1].includes("o/r#21"), true);
+  // Two windows on, the old task's SLA expired: a fresh task may be raised.
+  t += 4 * 60 * 60 * 1000;
+  run = { ...run, pr_key: "o/r#22" };
+  await pollSplitParents(deps);
+  assertEquals(created, 2);
+});
+
+test("splitParentStore links a raised task to its parent window key", async () => {
+  const rows: Record<string, unknown>[] = [];
+  const table = {
+    findOne: async (w: Record<string, unknown>) => rows.find((r) => Object.entries(w).every(([k, v]) => r[k] === v)) ?? null,
+    insert: async (r: Record<string, unknown>) => void rows.push(r),
+  };
+  const store = splitParentStore(table);
+  assertEquals(await store.openTask?.("p@1"), null);
+  await store.linkTask?.("p@1", "42");
+  assertEquals(await store.openTask?.("p@1"), "42");
 });

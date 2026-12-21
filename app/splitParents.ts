@@ -144,6 +144,13 @@ export interface SplitParentDeps {
     has(fingerprint: string): Promise<boolean>;
     reserve(fingerprint: string): Promise<void>;
     record(processInstanceKey: string, question: string): Promise<void>;
+    /** Parent-keyed dedupe (#1784): the instance key of the task raised for this parent in the given
+     *  SLA-window key, or null. A changed fingerprint (new PR incarnation, reason flip) inside the window
+     *  updates that task's question instead of opening an overlapping second task. Optional: a store
+     *  without it dedupes on the fingerprint only. */
+    openTask?(parentWindowKey: string): Promise<string | null>;
+    /** Link a raised instance to its parent window key (written after creation). */
+    linkTask?(parentWindowKey: string, processInstanceKey: string): Promise<void>;
   };
   /** SLA for the raised human task. */
   slaTimeout: string;
@@ -254,6 +261,17 @@ export async function pollSplitParents(deps: SplitParentDeps): Promise<{ closed:
         // SLA window) is not duplicated, but one whose SLA expired unanswered is re-armed.
         const keys = orphanWindowKeys(d.fingerprint, now, isoDurationToMs(deps.slaTimeout, "PT24H"));
         if ((await deps.store.has(keys.current)) || (await deps.store.has(keys.previous))) continue;
+        // Parent-keyed dedupe (#1784): a task already open for this PARENT in the window (raised under a
+        // different fingerprint) is updated with the new question, never duplicated.
+        const pk = orphanWindowKeys(splitParentTaskKey(run.repo, run.issue_number), now, isoDurationToMs(deps.slaTimeout, "PT24H"));
+        const existing = deps.store.openTask ? ((await deps.store.openTask(pk.current)) ?? (await deps.store.openTask(pk.previous))) : null;
+        if (existing !== null) {
+          await deps.store.reserve(keys.current);
+          if (!deps.stillCurrent(run)) continue;
+          await deps.store.record(existing, d.question);
+          log(`split parents: ${run.feature_key}: updated open escalation ${existing} (fingerprint changed)`);
+          continue;
+        }
         // Write-ahead: claim the fingerprint durably FIRST (fail closed — a failed claim raises nothing).
         await deps.store.reserve(keys.current);
         // Re-check the incarnation after the (async) reservation: never raise a task for a superseded run.
@@ -264,6 +282,11 @@ export async function pollSplitParents(deps: SplitParentDeps): Promise<{ closed:
         });
         out.raised.push(run.feature_key);
         await deps.store.record(String(created.processInstanceKey), d.question).catch((e) => log(`split parents: inbox row for ${run.feature_key} failed: ${String(e)}`));
+        if (deps.store.linkTask) {
+          await deps.store
+            .linkTask(pk.current, String(created.processInstanceKey))
+            .catch((e) => log(`split parents: parent link for ${run.feature_key} failed: ${String(e)}`));
+        }
       }
     } catch (err) {
       log(`split parents: ${run.feature_key}: ${err instanceof Error ? err.message : String(err)}`);
@@ -272,8 +295,15 @@ export async function pollSplitParents(deps: SplitParentDeps): Promise<{ closed:
   return out;
 }
 
+/** The parent-scoped dedupe key (#1784): one live operator task per parent, whatever the fingerprint. */
+export function splitParentTaskKey(repo: string, issueNumber: number): string {
+  return `${repo}#${issueNumber}:task`.toLowerCase();
+}
+
 /** The `feature_escalations.feature_key` under which raised fingerprints are recorded (as `job_key`). */
 export const SPLIT_PARENT_LEDGER_KEY = "split-parent-settle";
+/** The `feature_escalations.feature_key` of the parent→task link rows (#1784). */
+export const SPLIT_PARENT_TASK_LEDGER_KEY = "split-parent-task";
 
 /** The canonical durable store over the append-only `feature_escalations` log (same shape as the
  *  orphan-PR sweep's): a question row keyed on the instance (the Tasks inbox enrichment), plus a
@@ -286,6 +316,16 @@ export function splitParentStore(table: { findOne(where: Record<string, unknown>
     },
     record: async (instanceKey, question) => {
       await table.insert({ feature_key: instanceKey, question, created_at: new Date().toISOString(), job_key: null });
+    },
+    // The parent link row carries the raised instance key in `question` (the ledger rows' question is
+    // otherwise empty), so the parent window key resolves to the task to update.
+    openTask: async (pk) => {
+      const row = await table.findOne({ feature_key: SPLIT_PARENT_TASK_LEDGER_KEY, job_key: pk });
+      const q = row && typeof row === "object" && "question" in row ? row.question : null;
+      return typeof q === "string" && q !== "" ? q : null;
+    },
+    linkTask: async (pk, instanceKey) => {
+      await table.insert({ feature_key: SPLIT_PARENT_TASK_LEDGER_KEY, question: instanceKey, created_at: new Date().toISOString(), job_key: pk });
     },
   };
 }
