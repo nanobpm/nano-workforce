@@ -6,7 +6,7 @@ import { type HostMemoryIngestResult, ingestHostMemorySamples } from "../app/hos
 
 export function hostMemoryDb(enrolledHosts: readonly string[] = ["worker-1"]): SqliteDb {
   const raw = new DatabaseSync(":memory:");
-  for (const m of ["023_agentic_presence.sql", "173_capacity_samples.sql", "275_host_memory_samples.sql", "278_host_identity_keys.sql"]) {
+  for (const m of ["023_agentic_presence.sql", "173_capacity_samples.sql", "275_host_memory_samples.sql", "283_host_identity_keys.sql"]) {
     raw.exec(readFileSync(new URL(`../db/migrations/${m}`, import.meta.url), "utf8"));
   }
   type P = (string | number | null)[];

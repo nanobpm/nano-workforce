@@ -16,7 +16,7 @@ test("host-key issue / rotate / revoke against an app DB", () => {
   try {
     const dbPath = join(dir, "app.sqlite");
     const raw = new DatabaseSync(dbPath);
-    raw.exec(readFileSync(new URL("../db/migrations/278_host_identity_keys.sql", import.meta.url), "utf8"));
+    raw.exec(readFileSync(new URL("../db/migrations/283_host_identity_keys.sql", import.meta.url), "utf8"));
     raw.close();
 
     const issued = run("issue", dbPath, "worker-1");
