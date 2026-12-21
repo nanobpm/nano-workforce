@@ -66,8 +66,8 @@ test("implement-cell reconciles from GitHub before escalating (issue #801)", () 
     "implement-cell must gate the reconcile outcome (adopt vs escalate) on ic_reconcile_gw",
   );
   assert(
-    /<bpmn:sequenceFlow\b[^>]*\bid="ic_reconciled"[^>]*\btargetRef="ic_end"/.test(xml),
-    "a reconciled (adopted) PR routes straight to the cell's done end — no human escalation",
+    /<bpmn:sequenceFlow\b[^>]*\bid="ic_reconciled"[^>]*\btargetRef="ic_release_gw"/.test(xml),
+    "a reconciled (adopted) PR routes straight to the cell's done end (via the claim-release gate) — no human escalation",
   );
   assert(
     /<bpmn:sequenceFlow\b[^>]*\bid="ic_toRecordEscalation"[^>]*\btargetRef="record-escalation"/.test(xml),
@@ -304,9 +304,17 @@ test("implement-cell sends a keyless 'opened' to reconcile rather than straight 
 // already rewritten an unreconciled keyless `opened` to `blocked`).
 test("implement-cell never completes `opened` without `pr` (issue #1067)", () => {
   const xml = flat("implement-cell");
-  const into = [...xml.matchAll(/<bpmn:sequenceFlow\b[^>]*\btargetRef="ic_end"[^>]*?(?:\/>|>[\s\S]*?<\/bpmn:sequenceFlow>)/g)].map((m) => m[0]);
-  const ids = into.map((f) => f.match(/\bid="([^"]+)"/)?.[1]).sort();
-  assertEquals(ids, ["ic_abandon", "ic_done", "ic_reconciled", "ic_replan"], "only the four audited arcs reach ic_end");
+  const arcsInto = (target: string) =>
+    [...xml.matchAll(new RegExp(`<bpmn:sequenceFlow\\b[^>]*\\btargetRef="${target}"[^>]*?(?:\\/>|>[\\s\\S]*?<\\/bpmn:sequenceFlow>)`, "g"))].map((m) => m[0]);
+  const idsOf = (arcs: string[]) => arcs.map((f) => f.match(/\bid="([^"]+)"/)?.[1]).sort();
+  // Issue #1795: ic_end is reached only through the sub-issue claim-release gate, which sets no status.
+  assertEquals(idsOf(arcsInto("ic_end")), ["ic_claimReleased", "ic_keepClaim"], "ic_end is reached only via the claim-release gate");
+  assertEquals(idsOf(arcsInto("slice-claim-release")), ["ic_releaseClaim"], "the release step is entered only from the gate");
+  const into = arcsInto("ic_release_gw");
+  // ic_claimSkipped (issue #1795) comes from slice-claim-skip, which sets status "skipped" and pr null.
+  assertEquals(idsOf(into), ["ic_abandon", "ic_claimSkipped", "ic_done", "ic_reconciled", "ic_replan"], "only the audited arcs reach the cell's end");
+  const skip = xml.match(/<bpmn:intermediateThrowEvent\b[^>]*\bid="slice-claim-skip"[\s\S]*?<\/bpmn:intermediateThrowEvent>/)?.[0] ?? "";
+  assert(/source="=&#34;skipped&#34;" target="status"/.test(skip) && /source="=null" target="pr"/.test(skip), "a cancelled sub-issue claim skips the slice");
   // Issue #1419: the same-wave-sibling replan arc ends the cell only with a named sibling (status "replan").
   assert(/replanAfterTask != null/.test(into.find((f) => f.includes('id="ic_replan"')) ?? ""), "ic_replan requires a sibling");
   const done = into.find((f) => f.includes('id="ic_done"')) ?? "";

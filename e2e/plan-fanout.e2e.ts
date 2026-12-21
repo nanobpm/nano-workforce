@@ -281,7 +281,7 @@ describe("plan-fanout escalations (U2 — task + plan-review + trial-merge → u
           `answer routed back to implement-task through the cell reset (flows: ${flows.join(", ")})`,
         );
         assert.ok(
-          !flows.includes("ic_gw_answer->ic_end"),
+          !flows.includes("ic_gw_answer->ic_release_gw"),
           "the abandon (default) flow was NOT taken",
         );
       },
@@ -306,7 +306,7 @@ describe("plan-fanout escalations (U2 — task + plan-review + trial-merge → u
 
         const flows = takenFlows(app);
         assert.ok(
-          flows.includes("ic_gw_answer->ic_end"),
+          flows.includes("ic_gw_answer->ic_release_gw"),
           `abandon routed to the cell's task-done end (flows: ${flows.join(", ")})`,
         );
         assert.ok(
