@@ -4880,29 +4880,70 @@ export async function fetchClosingIssues(
   const [owner, name] = repo.split("/");
   if (!owner || !name) return null;
   const query = withRateLimitCost(
-    "query($o:String!,$n:String!,$num:Int!){repository(owner:$o,name:$n){pullRequest(number:$num){closingIssuesReferences(first:50){nodes{number repository{nameWithOwner}}}}}}",
+    "query($o:String!,$n:String!,$num:Int!,$after:String){repository(owner:$o,name:$n){pullRequest(number:$num){closingIssuesReferences(first:50,after:$after){pageInfo{hasNextPage endCursor}nodes{number repository{nameWithOwner}}}}}}",
   );
   const site = "github.issue-claim-closing";
-  try {
+  return collectClosingIssues(async (after) => {
     let res: unknown;
     if (await useGh()) {
-      res = JSON.parse(await runGh(["api", "graphql", "-f", `query=${query}`, "-f", `o=${owner}`, "-f", `n=${name}`, "-F", `num=${prNumber}`], { site, timeoutMs }));
+      res = JSON.parse(await runGh(["api", "graphql", "-f", `query=${query}`, "-f", `o=${owner}`, "-f", `n=${name}`, "-F", `num=${prNumber}`, ...(after === null ? [] : ["-f", `after=${after}`])], { site, timeoutMs }));
     } else {
       if (!token) return null;
       const r = await githubFetch("https://api.github.com/graphql", {
         site,
         method: "POST",
         headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-        body: JSON.stringify({ query, variables: { o: owner, n: name, num: prNumber } }),
+        body: JSON.stringify({ query, variables: { o: owner, n: name, num: prNumber, after } }),
         signal: AbortSignal.timeout(timeoutMs),
       });
       if (!r.ok) return null;
       res = await r.json();
     }
-    return parseClosingIssues(res);
+    return parseClosingIssuesPage(res);
+  });
+}
+
+/** Max closing-issue pages followed (50 refs each) before failing closed — bounds a cursor loop. */
+const CLOSING_ISSUES_MAX_PAGES = 20;
+
+/** Follows `closingIssuesReferences` cursors until `hasNextPage` is false, so the claim check sees EVERY
+ * closing issue, not just the first page. `null` (unknown) on any page failure, a non-advancing cursor,
+ * or exceeding the page cap — never a silently truncated list. */
+export async function collectClosingIssues(
+  fetchPage: (after: string | null) => Promise<ClosingIssuesPage | null>,
+): Promise<{ repo: string; number: number }[] | null> {
+  const all: { repo: string; number: number }[] = [];
+  let after: string | null = null;
+  try {
+    for (let i = 0; i < CLOSING_ISSUES_MAX_PAGES; i++) {
+      const page = await fetchPage(after);
+      if (page === null) return null;
+      all.push(...page.refs);
+      if (!page.hasNextPage) return all;
+      if (page.endCursor === null || page.endCursor === after) return null;
+      after = page.endCursor;
+    }
+    return null;
   } catch {
     return null;
   }
+}
+
+export type ClosingIssuesPage = { refs: { repo: string; number: number }[]; hasNextPage: boolean; endCursor: string | null };
+
+/** Pure: one `closingIssuesReferences` page with its `pageInfo`; `null` when malformed. A missing
+ * `pageInfo` reads as the last page. */
+export function parseClosingIssuesPage(res: unknown): ClosingIssuesPage | null {
+  const refs = parseClosingIssues(res);
+  if (refs === null) return null;
+  const data = isRecord(res) && isRecord(res.data) ? res.data : null;
+  const repository = data !== null && isRecord(data.repository) ? data.repository : null;
+  const pr = repository !== null && isRecord(repository.pullRequest) ? repository.pullRequest : null;
+  const conn = pr !== null && isRecord(pr.closingIssuesReferences) ? pr.closingIssuesReferences : null;
+  const info = conn !== null && isRecord(conn.pageInfo) ? conn.pageInfo : null;
+  if (info === null) return { refs, hasNextPage: false, endCursor: null };
+  if (typeof info.hasNextPage !== "boolean") return null;
+  return { refs, hasNextPage: info.hasNextPage, endCursor: typeof info.endCursor === "string" && info.endCursor !== "" ? info.endCursor : null };
 }
 
 /** Pure: the closing-issue refs from a `closingIssuesReferences` GraphQL response; `null` when malformed. */

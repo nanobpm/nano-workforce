@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { runClaim } from "../workers/issue-claim/worker.ts";
-import { parseClosingIssues } from "./github.ts";
+import { collectClosingIssues, parseClosingIssues, parseClosingIssuesPage } from "./github.ts";
 import type { ClaimIo } from "./issueClaim.ts";
 
 function prIo(lists: Record<number, string[]>, closing: { repo: string; number: number }[] | null = []): ClaimIo & { lists: Record<number, string[]>; writes: string[] } {
@@ -278,4 +278,25 @@ test("#1667 engine: cancel records the claim abandonment and ends without the re
   } finally {
     await h.engine.close();
   }
+});
+
+test("#1667 collectClosingIssues follows every page, so a later-page closing issue is checked", async () => {
+  const pages: Record<string, unknown> = {
+    first: { data: { repository: { pullRequest: { closingIssuesReferences: { pageInfo: { hasNextPage: true, endCursor: "c1" }, nodes: [{ number: 1, repository: { nameWithOwner: "o/r" } }] } } } } },
+    c1: { data: { repository: { pullRequest: { closingIssuesReferences: { pageInfo: { hasNextPage: false, endCursor: "c2" }, nodes: [{ number: 51, repository: { nameWithOwner: "o/r" } }] } } } } },
+  };
+  const got = await collectClosingIssues(async (after) => parseClosingIssuesPage(pages[after ?? "first"]));
+  assert.deepEqual(got, [{ repo: "o/r", number: 1 }, { repo: "o/r", number: 51 }]);
+});
+
+test("#1667 collectClosingIssues fails closed (null) on a failed page, stuck cursor, or malformed pageInfo", async () => {
+  const stuck = { data: { repository: { pullRequest: { closingIssuesReferences: { pageInfo: { hasNextPage: true, endCursor: null }, nodes: [] } } } } };
+  assert.equal(await collectClosingIssues(async () => parseClosingIssuesPage(stuck)), null);
+  const loop = { data: { repository: { pullRequest: { closingIssuesReferences: { pageInfo: { hasNextPage: true, endCursor: "x" }, nodes: [] } } } } };
+  assert.equal(await collectClosingIssues(async () => parseClosingIssuesPage(loop)), null);
+  let n = 0;
+  assert.equal(await collectClosingIssues(async () => (n++ === 0 ? { refs: [], hasNextPage: true, endCursor: "a" } : null)), null);
+  assert.equal(await collectClosingIssues(async () => { throw new Error("boom"); }), null);
+  const bad = { data: { repository: { pullRequest: { closingIssuesReferences: { pageInfo: { hasNextPage: "yes" }, nodes: [] } } } } };
+  assert.equal(parseClosingIssuesPage(bad), null);
 });
