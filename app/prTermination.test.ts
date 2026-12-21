@@ -118,3 +118,36 @@ test("abandonClosedPr rejects a malformed prKey with a clear error before any FK
   assertEquals(stores.merges.rows.length, 0, "no FK-child audit insert attempted on a malformed prKey");
   assertEquals(stores.pull_requests.rows.length, 0, "no parent row written on a malformed prKey");
 });
+
+// PR #1791 review: a closed observation taken for one run must never abandon a replacement owner.
+for (const [label, mid] of [["before the abandon", false], ["mid-abandon", true]] as const) {
+  test(`abandonClosedPr leaves a replacement owner untouched when resubmission lands ${label}`, async () => {
+    const pr = { pr_key: "owner/repo#70", status: "converging", process_key: mid ? "p1" : "p2" };
+    const task = { id: "owner/repo#67:b", plan_key: "owner/repo#67", wave: 2, status: "opened", pr_key: "owner/repo#70" };
+    const stores: Record<string, { rows: any[]; key: string }> = {
+      pull_requests: { rows: [pr], key: "pr_key" },
+      plan_tasks: { rows: [task], key: "id" },
+      merges: { rows: [], key: "id" },
+    };
+    const table = withTrackingViews((name: string, key: string) => {
+      const t = memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key);
+      if (name !== "plan_tasks" || !mid) return t;
+      return { ...t, update: async (id: any, patch: any) => { await t.update(id, patch); pr.process_key = "p2"; } };
+    });
+    const data = { table, open: () => memOpen(stores) } as any;
+    await abandonClosedPr(data, "owner/repo#70", "closed", { expectedOwner: "p1" });
+    assertEquals(pr.status, "converging", "the replacement's row never flips terminal");
+  });
+}
+
+test("abandonClosedPr abandons when the expected owner still owns the row", async () => {
+  const pr = { pr_key: "owner/repo#70", status: "converging", process_key: "p1" };
+  const stores: Record<string, { rows: any[]; key: string }> = {
+    pull_requests: { rows: [pr], key: "pr_key" },
+    plan_tasks: { rows: [], key: "id" },
+    merges: { rows: [], key: "id" },
+  };
+  const data = { table: withTrackingViews((n: string, k: string) => memTable(stores[n]?.rows ?? [], stores[n]?.key ?? k)), open: () => memOpen(stores) } as any;
+  await abandonClosedPr(data, "owner/repo#70", "closed", { expectedOwner: "p1" });
+  assertEquals(pr.status, "abandoned");
+});

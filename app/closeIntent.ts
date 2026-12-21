@@ -375,7 +375,18 @@ export async function closedPrIsGone(data: Db, prKey: string, reconfirmClosed: (
         `INSERT OR IGNORE INTO "${CLOSE_ATTEMPT_TABLE}" ("pr_key", "request_id", "requested_at") SELECT ?, ${TERMINAL_CLAIM_ID}, ? FROM "pull_requests" p WHERE p."pr_key" = ?${owner} AND NOT EXISTS (SELECT 1 FROM "${CLOSE_ATTEMPT_TABLE}" x WHERE x."pr_key" = ? AND x."request_id" = ${TERMINAL_CLAIM_ID})`,
         [prKey, now(), prKey, ...ownerParams, prKey],
       );
-    return true;
+    if (expectedOwner === undefined) return true;
+    // A superseded observation is NOT a terminal decision (PR #1791 review): when resubmission replaced the
+    // sampled owner, the owner-conditional claim inserts nothing, and the replacement holds no claim that
+    // blocks its close requests — so authorising the caller's abandonment would strand it. Only a claim held
+    // for the sampled owner (just written, or already present) authorises `true`; otherwise stay pending.
+    const held = await data
+      .open()
+      .query(
+        `SELECT 1 FROM "pull_requests" p WHERE p."pr_key" = ? AND CAST(p."process_key" AS TEXT) = ? AND EXISTS (SELECT 1 FROM "${CLOSE_ATTEMPT_TABLE}" x WHERE x."pr_key" = p."pr_key" AND x."request_id" = ${TERMINAL_CLAIM_ID})`,
+        [prKey, String(expectedOwner)],
+      );
+    return held.length > 0;
   });
 }
 

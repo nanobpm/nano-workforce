@@ -465,9 +465,10 @@ test("closedPrIsGone: a confirmation landing during the in-section read is not g
 });
 
 // PR #1791 review: an old run's gate never tombstones a replacement owner's generation.
-test("closedPrIsGone: a superseded owner's claim writes no tombstone for the replacement", async () => {
+// A superseded observation is not a terminal decision: it must stay pending, never authorise abandonment.
+test("closedPrIsGone: a superseded owner's claim writes no tombstone and is not gone", async () => {
   const { data } = closeIntentDb([{ pr_key: KEY, process_key: "p2" }]);
-  assertEquals(await closedPrIsGone(data, KEY, async () => true, "p1"), true, "the old run may end its own loop");
+  assertEquals(await closedPrIsGone(data, KEY, async () => true, "p1"), false, "superseded observation stays pending");
   assertEquals(await requestClose(data, KEY, "h1"), true, "the replacement may still nudge");
 });
 

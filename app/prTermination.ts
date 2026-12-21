@@ -75,8 +75,16 @@ export async function retryPendingTerminalFinalization(
  * desync (the exact class `ensurePr` heals) it can observe a closed member whose `pull_requests` row
  * is missing. Healing inside the ONE canonical writer covers BOTH callers symmetrically, so the
  * FK-child insert can never hit `FOREIGN KEY constraint failed` and wedge the poller pass. */
-export async function abandonClosedPr(data: DataLayer, prKey: string, detail: string): Promise<void> {
+export async function abandonClosedPr(data: DataLayer, prKey: string, detail: string, opts: { expectedOwner?: string } = {}): Promise<void> {
   const ts = now();
+  // OWNER-bound (PR #1791 review): a caller whose closed observation was taken for a specific run abandons
+  // only while that run still owns the row — a resubmission that replaced it is a different, live run.
+  const ownedByExpected = async () => {
+    if (opts.expectedOwner === undefined) return true;
+    const row = await prs(data).get(prKey);
+    return row?.process_key != null && String(row.process_key) === opts.expectedOwner;
+  };
+  if (!(await ownedByExpected())) return;
   const parsed = parsePr(prKey);
   // Self-heal the FK parent, but ONLY when `prKey` is well-formed. A malformed key can't be healed
   // (there's no repo/number to `ensurePr`), and silently skipping the heal would let the downstream
@@ -113,6 +121,7 @@ export async function abandonClosedPr(data: DataLayer, prKey: string, detail: st
   for (const t of await tasks.find({ pr_key: prKey })) {
     await tasks.update(t.id, { status: ABANDONED_STATUS, updated_at: ts });
   }
+  if (!(await ownedByExpected())) return; // replaced mid-abandon: never flip the replacement's row terminal
   await prs(data).update(prKey, { status: ABANDONED_STATUS, updated_at: ts });
   // An abandoned PR run never reaches its loop's lock-release: free its repo lock here (issue #1316).
   // No engine handle on this writer — a waiter picks the grant up on its lock re-check timer.
@@ -159,6 +168,7 @@ export async function classifyWaveTarget(
   data: DataLayer,
   prKey: string,
   token: string,
+  sample: { owner?: string } = {},
 ): Promise<"cleared" | "closed" | "pending"> {
   const tracked = await prsTracking(data).get(prKey);
   if (tracked && (tracked.status === "merged" || tracked.derived_status === "merged")) return "cleared"; // worker-owned terminal, passes through the derive edge unchanged
@@ -182,6 +192,8 @@ export async function classifyWaveTarget(
     // PR #1791 review: re-confirm CLOSED after the intent read — a recovery reopen may have landed and
     // settled the intent in between; releasing the wave then would drop a live member. Errors propagate.
     // A terminal owner's leftover intent is moot (nothing reopens it), so only the re-read decides there.
+    // The owner this observation was taken for: the caller must abandon only that run (PR #1791 review).
+    if (tracked?.process_key != null) sample.owner = String(tracked.process_key);
     const reconfirm = async () => classifyPrLiveness(await fetchPrState(parsed.repo, parsed.number, token, { fresh: true })) === "closed";
     return (ownerLive ? await closedPrIsGone(data, prKey, reconfirm, tracked?.process_key == null ? undefined : String(tracked.process_key)) : await reconfirm()) ? "closed" : "pending";
   }

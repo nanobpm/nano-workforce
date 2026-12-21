@@ -110,7 +110,8 @@ export async function pollWaveGatesImpl(
       let allMerged = true;
       const tasks = await planTasks(data).find({ plan_key: planKey });
       for (const prKey of waveMergeTargets(tasks, gateWave)) {
-        const state = await classifyWaveTarget(data, prKey, token);
+        const sample: { owner?: string } = {};
+        const state = await classifyWaveTarget(data, prKey, token, sample);
         if (state === "closed") {
           // Self-heal (#352): a wave-target PR closed on GitHub WITHOUT merging (abandoned /
           // superseded / perpetually conflicting) can never reach `merged`, so it must NOT keep the
@@ -122,6 +123,7 @@ export async function pollWaveGatesImpl(
             data,
             prKey,
             "wave-target PR was closed on GitHub without merging — reconciling terminal so the wave gate can advance",
+            { expectedOwner: sample.owner },
           );
           console.log(`[poller] wave-target closed without merging -> ${prKey}`);
           continue;
