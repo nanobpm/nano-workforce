@@ -227,6 +227,7 @@
       <bpmn:subProcess id="preflight-probe-loop" name="Probe capability loop">
         <bpmn:extensionElements>
           <zeebe:ioMapping>
+            <zeebe:input source="=probePollEvery" target="probePollEvery" />
             <zeebe:output source="=ready" target="ready" />
             <zeebe:output source="=if (is defined(detail)) then detail else null" target="detail" />
             <zeebe:output source="=if (is defined(resolvedArtifact)) then resolvedArtifact else null" target="resolvedArtifact" />

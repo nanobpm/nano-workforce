@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import { assert, assertEquals, assertRejects } from "#test-assert";
 import type { CommandResult, HttpResponse, ProbeExec, ReadinessProbe } from "../../app/readiness.ts";
-import { capabilityUpstream, capabilityUpstreamState, ProbeUnobservableError, parseProbe, probeOnce } from "../../app/readiness.ts";
+import { capabilityUpstream, capabilityUpstreamState, MAX_EVERY_MS, nextPollEvery, ProbeUnobservableError, parseProbe, probeOnce } from "../../app/readiness.ts";
 import handler, { __setProbeExecForTest, assertWellFormedTarget, proofProbeExec, probeSingleShot, READINESS_READY_MESSAGE, probeResultVars, readGateKey, readGateVars, safeBind, skippedTargetDetail, withDependencyStates, watchesUpstream, acknowledgedVerify, withLineage } from "./worker.ts";
 import { DependencyStateBatcher } from "../../app/dependencyStates.ts";
 
@@ -705,4 +705,52 @@ test("#1754 handler: the boundary log level derives from the FRESH upstream read
     assertEquals(warnings.some((m) => m.includes("gate escalating")), expectWarn, `fresh=${fresh} closedAtAck=${closedAtAck}`);
     assertEquals(seen.filter((c) => c.includes("issues/7")).length, 1, "the upstream state is read exactly once");
   }
+});
+
+test("#1808 nextPollEvery: doubles the engine poll cadence per not-ready poll, capped at MAX_EVERY_MS", () => {
+  assertEquals(nextPollEvery("PT15S"), "PT30S");
+  assertEquals(nextPollEvery("PT2M"), "PT240S");
+  assertEquals(nextPollEvery("PT240S"), `PT${MAX_EVERY_MS / 1000}S`, "a doubling past the cap clamps to it");
+  assertEquals(nextPollEvery(`PT${MAX_EVERY_MS / 1000}S`), `PT${MAX_EVERY_MS / 1000}S`, "the cap is a fixed point");
+  assertEquals(nextPollEvery(undefined), "PT30S", "an unseeded cadence backs off from the built-in default");
+  assertEquals(nextPollEvery("garbage"), "PT30S", "an unparsable cadence backs off from the built-in default");
+  // From the 15s default, the ramp reaches the cap in 5 polls (~7.5 min), so a long-blocked run probes
+  // ~12×/h instead of ~240×/h (issue #1808: 82 blocked runs made 95% of all engine jobs).
+  let every = "PT15S";
+  const ramp: string[] = [];
+  for (let i = 0; i < 6; i++) ramp.push((every = nextPollEvery(every)));
+  assertEquals(ramp, ["PT30S", "PT60S", "PT120S", "PT240S", "PT300S", "PT300S"]);
+});
+
+test("#1808 handler: a not-ready poll backs off the loop's cadence; a ready poll leaves it alone", async () => {
+  const outcomes = [1, 0];
+  const exec: ProbeExec = {
+    async run(): Promise<CommandResult> {
+      return { code: outcomes.shift() ?? 1, stdout: "", stderr: "" };
+    },
+    async httpGet(): Promise<HttpResponse> {
+      throw new Error("not an http probe");
+    },
+  };
+  const restore = __setProbeExecForTest(exec);
+  try {
+    const job = { variables: { probe: { kind: "command", target: "check.sh" }, gateKey: "g1", probeTimeout: "PT30M", probePollEvery: "PT15S" } };
+    const app = { log: { info() {}, warn() {} }, engine: { async publishMessage() {} } };
+    // biome-ignore lint/suspicious/noExplicitAny: minimal job/app stub over the real handler.
+    const notReady = await handler(job as any, app as any);
+    assertEquals(notReady.ready, false);
+    assertEquals(notReady.probePollEvery, "PT30S", "the next wait-poll timer (=probePollEvery) is twice as long");
+    // biome-ignore lint/suspicious/noExplicitAny: minimal job/app stub over the real handler.
+    const ready = await handler(job as any, app as any);
+    assertEquals(ready.ready, true);
+    assertEquals("probePollEvery" in ready, false, "a ready poll ends the loop and never rewrites the cadence");
+  } finally {
+    __setProbeExecForTest(restore);
+  }
+  // The parked (unresolved-target) path polls the same loop, so it backs off too.
+  const parked = { variables: { probe: { kind: "command", target: null }, gateKey: "g1", probeTimeout: "PT30M", probePollEvery: "PT60S" } };
+  const app = { log: { info() {}, warn() {} }, engine: { async publishMessage() { throw new Error("must never publish"); } } };
+  // biome-ignore lint/suspicious/noExplicitAny: minimal job/app stub over the real handler.
+  const out = await handler(parked as any, app as any);
+  assertEquals(out.probePollEvery, "PT120S");
 });

@@ -221,6 +221,7 @@
           <bpmn:extensionElements>
             <zeebe:ioMapping>
               <zeebe:input source="=string(now() + (if probe.poll.timeoutMs != null then duration(&#34;PT&#34; + string(ceiling(probe.poll.timeoutMs / 1000)) + &#34;S&#34;) else duration(probeTimeout)))" target="probeDueAt" />
+              <zeebe:input source="=probePollEvery" target="probePollEvery" />
               <zeebe:output source="=ready" target="ready" />
               <zeebe:output source="=if (is defined(detail)) then detail else null" target="detail" />
               <zeebe:output source="=if (is defined(resolvedArtifact)) then resolvedArtifact else null" target="resolvedArtifact" />
@@ -252,6 +253,7 @@
                 <zeebe:output source="=if (is defined(observed)) then observed else null" target="observed" />
                 <zeebe:output source="=if (is defined(waitSkipped)) then waitSkipped else null" target="waitSkipped" />
                 <zeebe:output source="=if (is defined(upstreamState)) then upstreamState else null" target="upstreamState" />
+                <zeebe:output source="=probePollEvery" target="probePollEvery" />
               </zeebe:ioMapping>
             </bpmn:extensionElements>
             <bpmn:incoming>pf_loop_toProbe</bpmn:incoming>
@@ -314,6 +316,7 @@
               <zeebe:output source="=if (is defined(observed)) then observed else null" target="observed" />
               <zeebe:output source="=if (is defined(waitSkipped)) then waitSkipped else null" target="waitSkipped" />
               <zeebe:output source="=if (is defined(upstreamState)) then upstreamState else null" target="upstreamState" />
+              <zeebe:output source="=probePollEvery" target="probePollEvery" />
             </zeebe:ioMapping>
           </bpmn:extensionElements>
           <bpmn:incoming>pf_probeTimedOut</bpmn:incoming>
@@ -372,6 +375,7 @@
             <zeebe:output source="=if (is defined(observed)) then observed else null" target="observed" />
             <zeebe:output source="=if (is defined(waitSkipped)) then waitSkipped else null" target="waitSkipped" />
             <zeebe:output source="=if (is defined(upstreamState)) then upstreamState else null" target="upstreamState" />
+            <zeebe:output source="=probePollEvery" target="probePollEvery" />
           </zeebe:ioMapping>
         </bpmn:extensionElements>
         <bpmn:incoming>pf_reescalateDue</bpmn:incoming>
@@ -436,6 +440,7 @@
               <zeebe:output source="=if (is defined(observed)) then observed else null" target="observed" />
               <zeebe:output source="=if (is defined(waitSkipped)) then waitSkipped else null" target="waitSkipped" />
               <zeebe:output source="=if (is defined(upstreamState)) then upstreamState else null" target="upstreamState" />
+              <zeebe:output source="=probePollEvery" target="probePollEvery" />
             </zeebe:ioMapping>
           </bpmn:extensionElements>
           <bpmn:incoming>pf_esc_toRecheck</bpmn:incoming>
