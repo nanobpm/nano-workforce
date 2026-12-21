@@ -178,7 +178,11 @@ the worker fence says held), and do not bother writing a result.
    When `scopeRulings` is present, apply the rules below to **each** entry (its own
    `answer`, `answeredBy` and decided `question`), not just the latest: rulings given
    sequentially for different closing issues are all live, so never re-raise an issue
-   whose material scope an `operator` entry already decided.
+   whose material scope an `operator` entry already decided. Each ruling applies **only**
+   to its own entry's issue (`issue`) and material scope: it never clears another closing
+   issue. Evaluate every closing reference independently, then return **one** verdict —
+   `scopeBlocked: false` only when **every** closing issue is either fully delivered or
+   covered by an `operator` ruling that permits closing it.
    - The answer is followed by a **"Ruling context"** block: the exact scope question it
      decided (affected issue, undelivered remainder, material evidence). The ruling applies
      **only** to that issue and that material scope. If the PR now closes a different issue,

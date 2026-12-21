@@ -724,7 +724,7 @@ test("#1108: an OPERATOR-answered scope escalation returns answeredBy=operator a
   completions.push({ id: 42, user_task_key: "ut-1", actor_id: "jwulf", actor_kind: "human", variables_json: JSON.stringify({ answer: "MVP scope agreed" }) });
   const gh = fakeGh();
   const out = await makeAnswerEscalationHandler(gh.deps)(scopeJob(42) as any, app as any);
-  assertEquals(out, { answeredBy: "operator" });
+  assertEquals(out.answeredBy, "operator");
   assertEquals(gh.comments.length, 0);
 });
 
@@ -745,18 +745,49 @@ test("#1109: a retry after the escalation was already retired still reports the 
   completions.push({ id: 44, user_task_key: "ut-1", actor_id: "jwulf", actor_kind: "human", variables_json: JSON.stringify({ answer: "MVP scope agreed" }) });
   const gh = fakeGh();
   const out = await makeAnswerEscalationHandler(gh.deps)(scopeJob(44) as any, app as any);
-  assertEquals(out, { answeredBy: "operator" });
+  assertEquals(out.answeredBy, "operator");
   assertEquals(gh.comments.length, 0, "the open-row guard still fences the note");
 });
 
+const q = (issue: number) => scopeRulingQuestion({ repo: "o/r", prNumber: 1984, req: { issue, remainder: "rest deferred", evidence: [] } });
+
 test("#1794: a scope answer folds into the prior scopeRulings ledger, keeping the earlier issue's ruling", async () => {
-  const { app, completions } = fakeApp([{ id: 9, pr_key: "o/r#1984", status: "open", question: "scope?" }]);
+  const { app, completions } = fakeApp([{ id: 9, pr_key: "o/r#1984", status: "open", question: q(1961) }]);
   completions.push({ id: 41, user_task_key: "ut-1", actor_id: "op", actor_kind: "human", variables_json: JSON.stringify({ answer: "MVP scope agreed" }) });
-  const q = (issue: number) => scopeRulingQuestion({ repo: "o/r", prNumber: 1984, req: { issue, remainder: "rest deferred", evidence: [] } });
   const job = scopeJob(41);
   job.variables.question = q(1961);
   job.variables.scopeRulings = recordScopeRuling(null, { question: q(1960), answer: "close 1960", answeredBy: "operator" });
   const out = await makeAnswerEscalationHandler(fakeGh().deps)(job as any, app as any);
   assertEquals(out.answeredBy, "operator");
   assertEquals(parseScopeRulings(out.nextScopeRulings).map((r) => [r.issue, r.answer, r.answeredBy]), [[1960, "close 1960", "operator"], [1961, "MVP scope agreed", "operator"]]);
+});
+
+test("#1794 review: a NON-operator scope answer never replaces a live operator ruling in the ledger", async () => {
+  const { app, completions } = fakeApp([{ id: 9, pr_key: "o/r#1984", status: "open", question: q(1960) }]);
+  completions.push({ id: 41, user_task_key: "ut-1", actor_id: "escalation-steward", actor_kind: "agent", variables_json: JSON.stringify({ answer: "MVP scope agreed" }) });
+  const job = scopeJob(41);
+  job.variables.question = q(1960);
+  job.variables.scopeRulings = recordScopeRuling(null, { question: q(1960), answer: "close 1960", answeredBy: "operator" });
+  const out = await makeAnswerEscalationHandler(fakeGh().deps)(job as any, app as any);
+  assertEquals(out.answeredBy, "agent");
+  assertEquals(out.nextScopeRulings, undefined, "the ledger is left untouched, so the operator entry survives");
+});
+
+test("#1794 review: the ledger keys the PERSISTED escalation question, not the resumed token's question", async () => {
+  const { app, completions } = fakeApp([{ id: 9, pr_key: "o/r#1984", status: "open", question: q(1961) }]);
+  completions.push({ id: 41, user_task_key: "ut-1", actor_id: "op", actor_kind: "human", variables_json: JSON.stringify({ answer: "MVP scope agreed" }) });
+  const job = scopeJob(41);
+  job.variables.question = q(1960); // drifted token question
+  const out = await makeAnswerEscalationHandler(fakeGh().deps)(job as any, app as any);
+  assertEquals(parseScopeRulings(out.nextScopeRulings).map((r) => r.issue), [1961]);
+});
+
+test("#1794 review: a retry after the row was retired keys the ledger on that escalation's persisted question by id", async () => {
+  const { app, completions } = fakeApp([{ id: 9, pr_key: "o/r#1984", status: "answered", question: q(1961) }]);
+  completions.push({ id: 44, user_task_key: "ut-1", actor_id: "jwulf", actor_kind: "human", variables_json: JSON.stringify({ answer: "MVP scope agreed" }) });
+  const job = scopeJob(44);
+  job.variables.escalationId = 9;
+  job.variables.question = q(1960);
+  const out = await makeAnswerEscalationHandler(fakeGh().deps)(job as any, app as any);
+  assertEquals(parseScopeRulings(out.nextScopeRulings).map((r) => r.issue), [1961]);
 });
