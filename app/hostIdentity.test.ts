@@ -1,0 +1,35 @@
+// Per-host identity keys for hostMemory ingest (issue #1833).
+import { test } from "node:test";
+import { assert, assertEquals } from "#test-assert";
+import { hostMemoryDb } from "../test/hostMemoryDb.ts";
+import { authenticateHostKey, issueHostKey, revokeHostKey } from "./hostIdentity.ts";
+
+const NOW = Date.parse("2026-12-21T08:00:00.000Z");
+
+test("an issued key authenticates as its host only; the app stores only its hash", () => {
+  const db = hostMemoryDb(["worker-1", "worker-2"]);
+  const a = issueHostKey(db, "worker-1", NOW);
+  const b = issueHostKey(db, "worker-2", NOW);
+  assert(a.ok && b.ok);
+  assert(a.key !== b.key);
+  assertEquals(authenticateHostKey(db, a.key), "worker-1");
+  assertEquals(authenticateHostKey(db, b.key), "worker-2");
+  assertEquals(authenticateHostKey(db, "forged"), null);
+  assertEquals(authenticateHostKey(db, ""), null);
+  assertEquals(authenticateHostKey(db, null), null);
+  const stored = db.all<{ key_hash: string }>("SELECT key_hash FROM host_identity_keys").map((r) => r.key_hash);
+  assert(!stored.includes(a.key) && !stored.includes(b.key));
+});
+
+test("a host's key is trust-on-first-claim until revoked", () => {
+  const db = hostMemoryDb(["worker-1"]);
+  const first = issueHostKey(db, "worker-1", NOW);
+  assert(first.ok);
+  assertEquals(issueHostKey(db, "worker-1", NOW), { ok: false, reason: "already-issued" });
+  assertEquals(revokeHostKey(db, "worker-1"), true);
+  assertEquals(authenticateHostKey(db, first.key), null);
+  assertEquals(revokeHostKey(db, "worker-1"), false);
+  const again = issueHostKey(db, "worker-1", NOW);
+  assert(again.ok);
+  assertEquals(authenticateHostKey(db, again.key), "worker-1");
+});

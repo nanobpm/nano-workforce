@@ -4,9 +4,9 @@
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
-import { hostMemorySummary, ingestHostMemorySamples } from "../app/hostMemory.ts";
+import { hostMemorySummary } from "../app/hostMemory.ts";
 import { bytes, hostMemoryUrl, mountHostMemory, renderHostMemory } from "../pages/velocity/host-memory.js";
-import { hostMemoryDb } from "./hostMemoryDb.ts";
+import { hostMemoryDb, ingestPerHost } from "./hostMemoryDb.ts";
 
 const ROOT = decodeURIComponent(new URL("../", import.meta.url).pathname);
 const PAGE = JSON.parse(readFileSync(`${ROOT}pages/velocity.page.json`, "utf8"));
@@ -36,7 +36,7 @@ function sample(host: string, minAgo: number, over: Record<string, unknown> = {}
 
 function summary() {
   const db = hostMemoryDb(["worker-1", "worker-2"]);
-  ingestHostMemorySamples(
+  ingestPerHost(
     db,
     [sample("worker-1", 50, { workerTreeRssBytes: 8 * 1024 ** 3 }), sample("worker-1", 1, { missingWorkerCount: 1 }), sample("worker-2", 45, { pressure: null, pressureSource: null, swapInBytesPerSec: null })],
     NOW,
@@ -172,7 +172,7 @@ test("re-rendering keeps opened data tables open and focus on their summary", as
 
 test("unknown worker coverage is labelled distinctly, never shown as complete", () => {
   const db = hostMemoryDb(["worker-1"]);
-  ingestHostMemorySamples(db, [sample("worker-1", 1, { missingWorkerCount: null })], NOW);
+  ingestPerHost(db, [sample("worker-1", 1, { missingWorkerCount: null })], NOW);
   const html = renderHostMemory(hostMemorySummary(db, { since: "1h", nowMs: NOW }), { width: 600 });
   assert(html.includes("Coverage unknown"));
   assert(!html.includes("Partial coverage"));

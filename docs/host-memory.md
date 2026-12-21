@@ -20,9 +20,29 @@ x-hook-secret: <the agentic ingest secret>
   `NANO_AGENTIC_SECRET`, or `NANO_PR_WEBHOOK_SECRET` when no agentic secret is set. No operator
   credential is needed on workers. This route **fails closed**: when the app has no secret set, every
   batch is refused with `401`.
-- **Identity binding.** Each sample's `host` must be an enrolled worker host: one that a connected
-  worker declared at enrolment, or that the capacity sampler recorded in the last 7 days. A sample for
-  any other host is rejected.
+- **Identity binding (issue #1833).** The shared secret only proves "a worker of this fleet", so each
+  host also proves *which* host it is. Once, after the worker has enrolled, the supervisor claims a
+  per-host key:
+
+  ```
+  POST <app>/app/api/agentic/host-key
+  x-hook-secret: <the agentic ingest secret>
+
+  { "host": "<this host>" }
+  → 200 { "host": "<this host>", "key": "<per-host key>" }
+  ```
+
+  It stores the key locally (it is shown only once; the app keeps only its hash) and sends it as
+  `x-host-key: <per-host key>` on every ingest. A batch without a valid key is refused with `401`, and
+  every sample whose `host` is not the key's host is rejected by index. The host must also be an
+  enrolled worker host: one that a connected worker declared at enrolment, or that the capacity sampler
+  recorded in the last 7 days (`403` from `host-key` otherwise).
+- **Key lifecycle.** Keys are trust-on-first-claim: a host that already holds a key gets `409` from
+  `host-key`, so another worker holding the shared secret cannot take over its identity. If a
+  supervisor loses its key (a rebuilt host), an operator revokes it on the app host with
+  `npm run host-key:revoke -- <path/to/app.sqlite> <host>`; the supervisor then claims a fresh one.
+  On a `401` from ingest the supervisor should try to claim a key and, on `409`, report that an
+  operator must revoke the old one.
 - **Response.** `200 { accepted, duplicates, rejected: [{ index, error }] }`. Samples are validated one
   at a time. A bad sample is rejected by index and the rest of the batch is still stored. `400` means
   the body is not a batch or holds more than 1000 samples. `503` means the store was busy and nothing

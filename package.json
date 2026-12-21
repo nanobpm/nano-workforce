@@ -42,6 +42,7 @@
     "check:agent-definitions": "node --experimental-strip-types scripts/check-agent-definitions.ts",
     "check:migrations": "node --experimental-strip-types scripts/check-migrations.ts",
     "heal:migrations": "node --experimental-strip-types scripts/heal-migration-ledger.ts",
+    "host-key:revoke": "node --experimental-strip-types scripts/revoke-host-key.ts",
     "check:contracts": "node --experimental-strip-types scripts/check-contracts.ts",
     "eval:graph-authoring": "node --experimental-strip-types scripts/graph-authoring-eval.ts",
     "reconcile:contracts": "node --experimental-strip-types scripts/reconcile-contracts.ts",
