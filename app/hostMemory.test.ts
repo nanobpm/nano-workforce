@@ -3,7 +3,7 @@
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
-import { hostMemoryDb } from "../test/hostMemoryDb.ts";
+import { hostMemoryDb, ingestPerHost } from "../test/hostMemoryDb.ts";
 import {
   bucketHostMemory,
   bucketRows,
@@ -85,23 +85,35 @@ test("unsupported metrics are null, not zero", () => {
 
 test("ingest binds samples to enrolled worker hosts", () => {
   const db = hostMemoryDb(["worker-1"]);
-  const r = ingestHostMemorySamples(db, [sample(), sample({ host: "intruder" })], NOW);
-  assertEquals(r.accepted, 1);
+  assertEquals(ingestHostMemorySamples(db, [sample()], NOW, "worker-1").accepted, 1);
+  // Even authenticated as itself, an unenrolled host is refused.
+  const r = ingestHostMemorySamples(db, [sample({ host: "intruder" })], NOW, "intruder");
+  assertEquals(r.accepted, 0);
   assertEquals(r.rejected.length, 1);
-  assertEquals(r.rejected[0]?.index, 1);
+  assertEquals(r.rejected[0]?.index, 0);
   assert(/not an enrolled worker host/.test(r.rejected[0]?.error ?? ""));
+});
+
+test("ingest rejects a sample whose host is not the authenticated host (spoofing, issue #1833)", () => {
+  const db = hostMemoryDb(["worker-1", "worker-2"]);
+  // worker-2 is enrolled, but the caller authenticated as worker-1, so it cannot report for worker-2.
+  const r = ingestHostMemorySamples(db, [sample({ host: "worker-2" }), sample()], NOW, "worker-1");
+  assertEquals(r.accepted, 1);
+  assertEquals(r.rejected.map((x) => x.index), [0]);
+  assert(/does not match the authenticated host identity/.test(r.rejected[0]?.error ?? ""));
+  assertEquals(db.all<{ host: string }>("SELECT host FROM host_memory_samples").map((x) => x.host), ["worker-1"]);
 });
 
 test("a host recently seen by the capacity sampler counts as enrolled", () => {
   const db = hostMemoryDb([]);
   db.run("INSERT INTO capacity_host_samples (host, sampled_at, slots, idle_slots) VALUES ('worker-2', ?, 1, 1)", [at(60)]);
-  assertEquals(ingestHostMemorySamples(db, [sample({ host: "worker-2" })], NOW).accepted, 1);
+  assertEquals(ingestPerHost(db, [sample({ host: "worker-2" })], NOW).accepted, 1);
 });
 
 test("duplicates per host/timestamp are ignored, and denser samples rejected", () => {
   const db = hostMemoryDb();
-  assertEquals(ingestHostMemorySamples(db, [sample()], NOW).accepted, 1);
-  const again = ingestHostMemorySamples(db, [sample(), sample({ sampledAt: "2026-12-21T07:59:05.000Z" }), sample({ sampledAt: at(2) })], NOW);
+  assertEquals(ingestPerHost(db, [sample()], NOW).accepted, 1);
+  const again = ingestPerHost(db, [sample(), sample({ sampledAt: "2026-12-21T07:59:05.000Z" }), sample({ sampledAt: at(2) })], NOW);
   assertEquals(again.accepted, 1);
   assertEquals(again.duplicates, 1);
   assertEquals(again.rejected.map((x) => x.index), [1]);
@@ -110,14 +122,14 @@ test("duplicates per host/timestamp are ignored, and denser samples rejected", (
 
 test("a mixed-version batch keeps its v1 samples", () => {
   const db = hostMemoryDb();
-  const r = ingestHostMemorySamples(db, [sample({ version: 2, extra: 1 }), sample()], NOW);
+  const r = ingestPerHost(db, [sample({ version: 2, extra: 1 }), sample()], NOW);
   assertEquals(r.accepted, 1);
   assertEquals(r.rejected.map((x) => x.index), [0]);
 });
 
 test("retention prunes samples past the window", () => {
   const db = hostMemoryDb();
-  ingestHostMemorySamples(db, [sample({ sampledAt: new Date(NOW - HOST_MEMORY_RETENTION_MS + 60_000).toISOString() }), sample()], NOW);
+  ingestPerHost(db, [sample({ sampledAt: new Date(NOW - HOST_MEMORY_RETENTION_MS + 60_000).toISOString() }), sample()], NOW);
   assertEquals(pruneHostMemory(db, NOW + 120_000), 1);
   assertEquals(db.all<{ n: number }>("SELECT COUNT(*) AS n FROM host_memory_samples")[0]?.n, 1);
 });
@@ -137,7 +149,7 @@ test("ranges parse", () => {
 
 test("buckets fold worst-case values and keep gaps null (never zero, never bridged)", () => {
   const db = hostMemoryDb(["worker-1"]);
-  ingestHostMemorySamples(
+  ingestPerHost(
     db,
     [
       sample({ sampledAt: at(9.5), workerTreeRssBytes: 100, availableBytes: 900, pressure: "normal", swapInBytesPerSec: null }),
@@ -166,7 +178,7 @@ test("buckets fold worst-case values and keep gaps null (never zero, never bridg
 
 test("future samples (within skew) never reach history or peak", () => {
   const db = hostMemoryDb(["worker-1"]);
-  ingestHostMemorySamples(db, [sample({ sampledAt: at(30), workerTreeRssBytes: 1_000 }), sample({ sampledAt: at(-4), workerTreeRssBytes: 99_000 })], NOW);
+  ingestPerHost(db, [sample({ sampledAt: at(30), workerTreeRssBytes: 1_000 }), sample({ sampledAt: at(-4), workerTreeRssBytes: 99_000 })], NOW);
   const h = hostMemorySummary(db, { since: "24h", nowMs: NOW }).hosts[0];
   assertEquals(h?.peakWorkerTreeRssBytes, 1_000);
   assertEquals(h?.series.reduce((n, p) => n + p.samples, 0), 1);
@@ -174,14 +186,14 @@ test("future samples (within skew) never reach history or peak", () => {
 
 test("poller-side retention prunes without any new ingest", () => {
   const db = hostMemoryDb(["worker-1"]);
-  ingestHostMemorySamples(db, [sample({ sampledAt: at(1) })], NOW);
+  ingestPerHost(db, [sample({ sampledAt: at(1) })], NOW);
   assertEquals(pruneHostMemoryOwned(db, NOW + HOST_MEMORY_RETENTION_MS + 120_000), 1);
   assertEquals(hostMemorySummary(db, { since: "30d", nowMs: NOW + HOST_MEMORY_RETENTION_MS + 120_000 }).hosts.length, 0);
 });
 
 test("summary reports latest, current and peak sampled RSS, coverage and gaps per host", () => {
   const db = hostMemoryDb(["worker-1", "worker-2"]);
-  ingestHostMemorySamples(
+  ingestPerHost(
     db,
     [
       sample({ sampledAt: at(50), workerTreeRssBytes: 9_000 }),
@@ -208,7 +220,7 @@ test("summary reports latest, current and peak sampled RSS, coverage and gaps pe
 test("the producer fixture conforms to the contract", () => {
   const fixture = JSON.parse(readFileSync(new URL("../docs/fixtures/host-memory-v1.json", import.meta.url), "utf8"));
   const db = hostMemoryDb(["worker-1"]);
-  const r = ingestHostMemorySamples(db, fixture.samples, Date.parse("2026-12-21T07:02:00.000Z"));
+  const r = ingestPerHost(db, fixture.samples, Date.parse("2026-12-21T07:02:00.000Z"));
   assertEquals(r.rejected, []);
   assertEquals(r.accepted, fixture.samples.length);
 });
@@ -216,7 +228,7 @@ test("the producer fixture conforms to the contract", () => {
 test("SQLite combines samples into buckets (integer division), one row per bucket", () => {
   const db = hostMemoryDb(["worker-1"]);
   // 24h range, 5-minute buckets: 08:00 NOW, 07:50–07:54 → one bucket.
-  ingestHostMemorySamples(db, [sample({ sampledAt: at(10) }), sample({ sampledAt: at(9) }), sample({ sampledAt: at(8) })], NOW);
+  ingestPerHost(db, [sample({ sampledAt: at(10) }), sample({ sampledAt: at(9) }), sample({ sampledAt: at(8) })], NOW);
   const rows = bucketRows(db, "worker-1", at(60), new Date(NOW).toISOString(), 5 * 60_000);
   assertEquals(rows.length, 1);
   assertEquals(rows[0]?.n, 3);
@@ -226,7 +238,7 @@ test("history and peak use the exact range cutoff, not the bucket-aligned one", 
   const db = hostMemoryDb(["worker-1"]);
   const now = NOW + 29 * 60_000; // 08:29; 7d buckets are 30 min, so the aligned cutoff would be 08:00
   const old = new Date(now - 7 * 86_400_000 - 10 * 60_000).toISOString(); // 08:19 seven days ago: out of range
-  ingestHostMemorySamples(db, [sample({ sampledAt: at(1), workerTreeRssBytes: 1_000 })], NOW);
+  ingestPerHost(db, [sample({ sampledAt: at(1), workerTreeRssBytes: 1_000 })], NOW);
   db.run("INSERT INTO host_memory_samples (host, sampled_at, received_at, version, source, worker_tree_rss_bytes) VALUES ('worker-1', ?, ?, 1, 't', 99000)", [old, old]);
   const h = hostMemorySummary(db, { since: "7d", nowMs: now }).hosts[0];
   assertEquals(h?.peakWorkerTreeRssBytes, 1_000);
@@ -241,7 +253,7 @@ test("impossible calendar dates are rejected, never rolled over into another buc
     assertEquals(v.ok, false, sampledAt);
   }
   // A valid sample at the rolled-over instant is still accepted after the invalid one is rejected.
-  const r = ingestHostMemorySamples(db, [sample({ sampledAt: "2026-02-30T00:00:00Z" }), sample({ sampledAt: "2026-03-02T00:00:00Z" })], now);
+  const r = ingestPerHost(db, [sample({ sampledAt: "2026-02-30T00:00:00Z" }), sample({ sampledAt: "2026-03-02T00:00:00Z" })], now);
   assertEquals(r.accepted, 1);
   assertEquals(r.duplicates, 0);
   assertEquals(r.rejected.length, 1);
@@ -250,7 +262,7 @@ test("impossible calendar dates are rejected, never rolled over into another buc
 
 test("unknown worker coverage is reported distinctly, never as complete", () => {
   const db = hostMemoryDb(["worker-1", "worker-2"]);
-  ingestHostMemorySamples(
+  ingestPerHost(
     db,
     [sample({ sampledAt: at(5), workerCount: null, missingWorkerCount: null }), sample({ host: "worker-2", sampledAt: at(5) })],
     NOW,
