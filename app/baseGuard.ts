@@ -379,12 +379,17 @@ export function lastAckedResolution(
   return { oldBase: j.oldBase, completionId: typeof id === "number" && Number.isInteger(id) && id > 0 ? id : null };
 }
 
-/** Does an operator's reply name `head`? The reply must carry a hex token of at least 7 characters that
- * is a prefix of the head SHA, so an acknowledgment binds to the head the operator verified and a push
- * between the reply and the job that consumes it is never acknowledged (review r4998809875). */
+/** Does an operator's reply ACKNOWLEDGE `head`? Only an explicit affirmative command counts: a line that
+ * is exactly `checked <sha>` (case-insensitive), where `<sha>` is a hex token of at least 7 characters
+ * that is a prefix of the head SHA. So an acknowledgment binds to the head the operator verified (a push
+ * between the reply and the job that consumes it is never acknowledged, review r4998809875), and a reply
+ * that merely MENTIONS the head — e.g. "Do not merge <sha>" — never releases the hold (review r4999426178). */
 export function answerNamesHead(answer: string | null, head: string | null): boolean {
   if (answer === null || head === null || !/^[0-9a-f]{7,40}$/.test(head)) return false;
-  return (answer.toLowerCase().match(/[0-9a-f]{7,40}/g) ?? []).some((t) => head.startsWith(t));
+  return answer.split(/\r?\n/).some((line) => {
+    const m = /^\s*checked\s+([0-9a-f]{7,40})\s*\.?\s*$/i.exec(line);
+    return m !== null && head.startsWith(m[1].toLowerCase());
+  });
 }
 
 /** A legacy resolution that closed an UNBOUND intent without escalating (written by code that predates

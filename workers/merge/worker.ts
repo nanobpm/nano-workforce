@@ -1773,8 +1773,8 @@ function unboundIntentDetail(oldBase: string): string {
 function unboundIntentQuestion(oldBase: string, prNumber: number): string {
   return (
     `Dead-end base: a recovery for this PR from '${oldBase}' was recorded by an older merge loop without proof of its replay boundary, ` +
-    `so it will not be resumed automatically. Make sure PR #${prNumber} contains only its own commits on top of its current base, then reply naming the head SHA you checked ` +
-    `(e.g. 'checked <sha>'): a reply that does not name the PR's current head is not taken as an acknowledgment.`
+    `so it will not be resumed automatically. Make sure PR #${prNumber} contains only its own commits on top of its current base, then reply with a line that is exactly ` +
+    `'checked <sha>' naming the head SHA you checked: any other reply, or one that does not name the PR's current head, is not taken as an acknowledgment.`
   );
 }
 

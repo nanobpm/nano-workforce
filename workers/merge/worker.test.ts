@@ -2751,8 +2751,8 @@ const DEAD_END_JOB = { variables: { prKey: "acme/widgets#7", repo: "acme/widgets
 // The parked task's question rides the token too: the reply must answer THIS recovery's escalation.
 const UNBOUND_QUESTION =
   "Dead-end base: a recovery for this PR from 'feat/x' was recorded by an older merge loop without proof of its replay boundary, " +
-  "so it will not be resumed automatically. Make sure PR #7 contains only its own commits on top of its current base, then reply naming the head SHA you checked " +
-  "(e.g. 'checked <sha>'): a reply that does not name the PR's current head is not taken as an acknowledgment.";
+  "so it will not be resumed automatically. Make sure PR #7 contains only its own commits on top of its current base, then reply with a line that is exactly " +
+  "'checked <sha>' naming the head SHA you checked: any other reply, or one that does not name the PR's current head, is not taken as an acknowledgment.";
 // The merge loop's `merge-esc-attempt` prefixes the worker's question before parking `wait-merge-answer`
 // (merge-loop.bpmn), so the operator's reply carries the PREFIXED text back (review r4998461622).
 const MERGE_ESC_PREFIX = "This PR cannot be merged and needs a human decision. ";
@@ -3175,7 +3175,7 @@ test("pr.merge #1777: an operator repair (force-push H1 -> H2) then reply is ack
     // An automatic new job at the repaired head (no operator answer) is NOT an acknowledgment.
     const auto = (await handler({ ...DEAD_END_JOB, jobKey: "61" }, app)) as Record<string, unknown>;
     assertEquals(String(auto.question).includes("older merge loop"), true);
-    const answerId = await answered(app, "repaired 2222222");
+    const answerId = await answered(app, "checked 2222222");
     const reply = (await handler(deadEndReply("61", answerId), app)) as Record<string, unknown>;
     assertEquals(String(reply.question ?? "").includes("older merge loop"), false);
     // A redelivery of the reply job at the same head stays released.
@@ -3227,6 +3227,11 @@ test("pr.merge #1777: a reply that does not name the current head (a push landed
     // A bare reply naming no head is not an acknowledgment either.
     const bare = (await handler(deadEndReply("72", await answered(app, "checked")), app)) as Record<string, unknown>;
     assertEquals(String(bare.question).includes("older merge loop"), true);
+    // A reply that merely MENTIONS the head without the affirmative command rejects it (review r4999426178).
+    for (const [i, text] of ["Do not merge 3333333; it still contains parent commits", "not checked 3333333", "3333333", "repaired 3333333"].entries()) {
+      const neg = (await handler(deadEndReply(String(90 + i), await answered(app, text)), app)) as Record<string, unknown>;
+      assertEquals(String(neg.question).includes("older merge loop"), true, text);
+    }
     // A reply naming the head actually present is.
     const named = (await handler(deadEndReply("73", await answered(app, "checked 3333333")), app)) as Record<string, unknown>;
     assertEquals(String(named.question ?? "").includes("older merge loop"), false);
