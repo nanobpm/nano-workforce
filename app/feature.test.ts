@@ -9,7 +9,7 @@ import { after, test } from "node:test";
 import { assertEquals, assertRejects } from "#test-assert";
 import { AGENT_SLA_TIMEOUT } from "./agentSla.ts";
 import { withTrackingViews } from "../test/trackingViews.ts";
-import { adoptAutoResolveOnLiveFeatureRun, FEATURE_PROCESS_ID, FEATURE_TERMINAL_STATUSES, featureTaskId, foldCompletedFeatureRun, promoteLiveFeatureAutoResolveSource, startFeature } from "./feature.ts";
+import { adoptAutoResolveOnLiveFeatureRun, FEATURE_PROCESS_ID, FEATURE_TERMINAL_STATUSES, featureTaskId, foldCompletedFeatureRun, promoteLiveFeatureAutoResolveSource, recoverLostLaunch, startFeature } from "./feature.ts";
 
 // `startFeature` now fetches the issue title (issue #248) via the GitHub transport. Force the token
 // transport with no token so the fetch is a hermetic no-op (returns null) — no `gh` subprocess, no
@@ -443,10 +443,13 @@ test("startFeature: persists NULL custom-instructions when omitted or blank (#95
 test("startFeature: a re-seed refreshes the persisted custom-instructions text (#956 review)", async () => {
   const stores = { feature_runs: { rows: [] as any[], key: "feature_key" } };
   const data = memData(stores);
-  const engine = { createInstance: () => Promise.resolve({ processInstanceKey: "PI-1" }) } as any;
+  // The keyless re-seed below first looks for a lost launch (issue #1413): the engine has none.
+  const engine = { createInstance: () => Promise.resolve({ processInstanceKey: "PI-1" }), searchVariables: async () => [], searchProcessInstances: async () => [] } as any;
   await startFeature(data, engine, PARSED, "main", true, true, "first steering");
   // Simulate a settled row so the re-seed (update) branch runs.
   stores.feature_runs.rows[0].process_key = null;
+  // An old launch generation: past the lost-launch reconcile grace, so the empty search is trusted.
+  stores.feature_runs.rows[0].launched_at = "2020-01-01T00:00:00.000Z";
   await startFeature(data, engine, PARSED, "main", true, true, "second steering");
   assertEquals(stores.feature_runs.rows[0].custom_instructions, "second steering", "the fresh run's steering wins on a re-seed");
 });
@@ -838,6 +841,9 @@ test("startFeature: retry after a noop-terminal re-dispatches (a null process_ke
       created += 1;
       return Promise.resolve({ processInstanceKey: "PI-RETRY" });
     },
+    // A noop-terminal launch never landed (issue #1413's lost-launch recovery finds nothing).
+    searchVariables: async () => [],
+    searchProcessInstances: async () => [],
   } as any;
   const second = await startFeature(memData(stores), engine, PARSED, "main", false, false);
   assertEquals(created, 1);
@@ -1176,5 +1182,26 @@ test("startFeature: an `opened` run WITHOUT the engine-completion marker is alre
       assertEquals(r.outcome, "started");
       assertEquals(created, 1);
     }
+  }
+});
+
+test("recoverLostLaunch: adopts the ACTIVE launch when the engine reports a numeric scopeKey (#1413 review)", async () => {
+  const launchedAt = "2020-01-01T00:00:00.000Z";
+  const row = { feature_key: "o/r#1", status: "running", process_key: null as string | null, launched_at: launchedAt };
+  const stores = { feature_runs: { rows: [row] as any[], key: "feature_key" } };
+  const data: any = {
+    ...memData(stores),
+    source: () => ({ db: { run: (_sql: string, p: any[]) => { if (row.process_key == null && row.launched_at === p[2]) row.process_key = p[0]; } } }),
+  };
+  for (const [scopeKey, pik] of [[42, "42"], ["42", 42]] as const) {
+    row.process_key = null;
+    const engine = {
+      searchVariables: async (q: any) =>
+        q.name === "launchedAt"
+          ? [{ name: "launchedAt", value: JSON.stringify(launchedAt), scopeKey, processInstanceKey: pik }]
+          : [{ name: "featureKey", value: JSON.stringify("o/r#1"), scopeKey, processInstanceKey: pik }],
+      searchProcessInstances: async () => [{ processInstanceKey: pik, state: "ACTIVE" }],
+    } as any;
+    assertEquals(await recoverLostLaunch(data, engine, "o/r#1", { ...row }), "42", `scopeKey ${typeof scopeKey} vs key ${typeof pik}`);
   }
 });

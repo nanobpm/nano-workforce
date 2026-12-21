@@ -405,6 +405,26 @@ components:
             description: "One row per in-flight PR (`kind: pr`), then per in-flight delivery-graph run (`kind: delivery`), then per follow-up parked behind an unmerged parent PR (`kind: parked`)."
         page:
           $ref: "#/components/schemas/ListPage"
+        friction:
+          type: object
+          additionalProperties: false
+          required:
+            - watermark
+            - lagMs
+          description: >-
+            The friction sweep's catch-up state (issue #1831): the watermark (last swept instant) and
+            how far it lags now. The sweep reads a larger page budget only while the lag exceeds the sweep
+            interval (NANO_FRICTION_INTERVAL) plus 6h, i.e. 18h at the default 12h cadence; a lag of
+            about one interval is normal.
+          properties:
+            watermark:
+              type: string
+              nullable: true
+              description: The last swept instant; null before the first sweep.
+            lagMs:
+              type: integer
+              nullable: true
+              description: now − watermark in milliseconds; null before the first sweep.
         version:
           type: object
           additionalProperties: false
@@ -8540,10 +8560,17 @@ paths:
       # x-mcp exclusion: a machine ingest door for the worker host's supervisor, not an agent tool.
       x-mcp:
         exclude: true
-      summary: Ingest a batch of hostMemory v1 samples from a worker host's supervisor (issue 1824). Worker-authenticated like the other agentic routes — x-hook-secret must match NANO_AGENTIC_SECRET (falling back to NANO_PR_WEBHOOK_SECRET); no operator credential. Each sample's host must be an enrolled worker host. Duplicates per host/sampledAt are ignored; bad samples are rejected by index without breaking the batch.
+      summary: Ingest a batch of hostMemory v1 samples from a worker host's supervisor (issue 1824). Worker-authenticated like the other agentic routes — x-hook-secret must match NANO_AGENTIC_SECRET (falling back to NANO_PR_WEBHOOK_SECRET); no operator credential. The caller must also present its operator-provisioned per-host key (npm run host-key:issue, issue 1833) via x-host-key, and every sample's host must be that key's host and an enrolled worker host. Duplicates per host/sampledAt are ignored; bad samples are rejected by index without breaking the batch.
       security:
         - hookSecret: []
         - {}
+      parameters:
+        - name: x-host-key
+          in: header
+          required: true
+          schema:
+            type: string
+          description: "The caller's operator-provisioned per-host identity key (npm run host-key:issue). Every sample's host must be this key's host."
       requestBody:
         required: true
         content:
@@ -8564,7 +8591,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorBody"
         "401":
-          description: Missing/invalid shared secret.
+          description: Missing/invalid shared secret, or a missing/unknown per-host key (x-host-key).
           content:
             application/json:
               schema:

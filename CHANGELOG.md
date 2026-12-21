@@ -1,3 +1,34 @@
+## [0.325.0](https://github.com/nanobpm/nano-workforce/compare/v0.324.6...v0.325.0) (2026-12-21)
+
+### Features
+
+* **capacity:** bind hostMemory ingest to a per-host identity key ([#1843](https://github.com/nanobpm/nano-workforce/issues/1843)) ([32477b2](https://github.com/nanobpm/nano-workforce/commit/32477b264221c2cb729c9f9b01a0283a0c567d03)), closes [#1833](https://github.com/nanobpm/nano-workforce/issues/1833)
+
+## [0.324.6](https://github.com/nanobpm/nano-workforce/compare/v0.324.5...v0.324.6) (2026-12-21)
+
+### Bug Fixes
+
+* **follow-ups:** recover lost launches and close comments across crash and restart ([#1838](https://github.com/nanobpm/nano-workforce/issues/1838)) ([b9304a4](https://github.com/nanobpm/nano-workforce/commit/b9304a4bd4dc1c6c92e435695868196622640d73)), closes [#1413](https://github.com/nanobpm/nano-workforce/issues/1413) [#1413](https://github.com/nanobpm/nano-workforce/issues/1413)
+
+## [0.324.5](https://github.com/nanobpm/nano-workforce/compare/v0.324.4...v0.324.5) (2026-12-21)
+
+### Bug Fixes
+
+* **merge:** widen policy-refusal detection over network noise in rebase-failure classification ([#1840](https://github.com/nanobpm/nano-workforce/issues/1840)) ([5e0f158](https://github.com/nanobpm/nano-workforce/commit/5e0f158c53bba663bdd8d8bd0b0b2c475d405722)), closes [#1826](https://github.com/nanobpm/nano-workforce/issues/1826) [#1826](https://github.com/nanobpm/nano-workforce/issues/1826) [#1826](https://github.com/nanobpm/nano-workforce/issues/1826) [#1826](https://github.com/nanobpm/nano-workforce/issues/1826) [#1826](https://github.com/nanobpm/nano-workforce/issues/1826)
+
+## [0.324.4](https://github.com/nanobpm/nano-workforce/compare/v0.324.3...v0.324.4) (2026-12-21)
+
+### Performance Improvements
+
+* **friction:** bound retention and index friction_expired_signals ([#1842](https://github.com/nanobpm/nano-workforce/issues/1842)) ([0a53f0d](https://github.com/nanobpm/nano-workforce/commit/0a53f0d23a2ac82ce2c858d3f96f9746cd204188)), closes [#1837](https://github.com/nanobpm/nano-workforce/issues/1837)
+
+## [0.324.3](https://github.com/nanobpm/nano-workforce/compare/v0.324.2...v0.324.3) (2026-12-21)
+
+### Bug Fixes
+
+* **deps:** update dependency @camunda8/orchestration-cluster-api to v11.0.0-alpha.68 ([#1531](https://github.com/nanobpm/nano-workforce/issues/1531)) ([0a58c7b](https://github.com/nanobpm/nano-workforce/commit/0a58c7b128f7610a3a6ecb92446acffb13a0bef9))
+* **friction:** drain the [#carry](https://github.com/nanobpm/nano-workforce/issues/carry) chain and catch up a backlogged sweep ([#1832](https://github.com/nanobpm/nano-workforce/issues/1832)) ([f20b5d0](https://github.com/nanobpm/nano-workforce/commit/f20b5d087023c64288502b7d911dbf18bb08b319)), closes [#1831](https://github.com/nanobpm/nano-workforce/issues/1831)
+
 ## [0.324.2](https://github.com/nanobpm/nano-workforce/compare/v0.324.1...v0.324.2) (2026-12-21)
 
 ### Bug Fixes

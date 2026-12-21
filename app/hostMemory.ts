@@ -8,7 +8,8 @@
 //      (wire contract in app/contracts.ts) to `ingestHostMemorySamples`. {@link validateHostMemorySample}
 //      checks each one on its own (version, UTC timestamp window, finite nonnegative numbers, the
 //      normalised pressure vocabulary, no raw commands/paths/PIDs); {@link ingestHostMemorySamples}
-//      binds the sample's `host` to an enrolled worker host, drops duplicates per (host, sampledAt),
+//      binds the sample's `host` to the caller's authenticated host identity (app/hostIdentity.ts,
+//      issue #1833) and to an enrolled worker host, drops duplicates per (host, sampledAt),
 //      enforces the minimum spacing and batch bound, and prunes past the retention window.
 //   2. READ — {@link hostMemorySummary} is the ONE read the Velocity capacity section and the
 //      `getHostMemory` operation (`d8ctl … capacity host-memory`) share: per host, the latest sample,
@@ -60,6 +61,8 @@ export function toPressure(v: unknown): Pressure | null {
 
 // Short identifier tokens only: no slashes (paths), spaces (commands) or lists (PIDs).
 const HOST_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+/** Whether `v` is a valid host name token (the `host` grammar of `hostMemory.v1`). */
+export const isHostToken = (v: unknown): v is string => typeof v === "string" && HOST_RE.test(v);
 const TOKEN_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const ISO_UTC_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/;
 
@@ -190,14 +193,21 @@ export interface HostMemoryIngestResult {
   rejected: { index: number; error: string }[];
 }
 
-/** Ingest a batch in an owned transaction. `deferred: true` (nothing stored) while another unit holds a
- * transaction — the caller answers 503 so the supervisor retries. */
-export function ingestHostMemorySamples(db: SqliteDb, records: readonly unknown[], nowMs: number): HostMemoryIngestResult & { deferred: boolean } {
-  const r = inOwnTransaction(db, () => ingestUnsafe(db, records, nowMs));
+/** Ingest a batch in an owned transaction. `authenticatedHost` is the host the caller proved it is (its
+ * per-host key, app/hostIdentity.ts); a sample for any other host is rejected (issue #1833).
+ * `deferred: true` (nothing stored) while another unit holds a transaction — the caller answers 503 so
+ * the supervisor retries. */
+export function ingestHostMemorySamples(
+  db: SqliteDb,
+  records: readonly unknown[],
+  nowMs: number,
+  authenticatedHost: string,
+): HostMemoryIngestResult & { deferred: boolean } {
+  const r = inOwnTransaction(db, () => ingestUnsafe(db, records, nowMs, authenticatedHost));
   return r.ran ? { ...r.value, deferred: false } : { accepted: 0, duplicates: 0, rejected: [], deferred: true };
 }
 
-function ingestUnsafe(db: SqliteDb, records: readonly unknown[], nowMs: number): HostMemoryIngestResult {
+function ingestUnsafe(db: SqliteDb, records: readonly unknown[], nowMs: number, authenticatedHost: string): HostMemoryIngestResult {
   const out: HostMemoryIngestResult = { accepted: 0, duplicates: 0, rejected: [] };
   const enrolled = new Map<string, boolean>();
   const receivedAt = new Date(nowMs).toISOString();
@@ -208,6 +218,10 @@ function ingestUnsafe(db: SqliteDb, records: readonly unknown[], nowMs: number):
       return;
     }
     const s = v.sample;
+    if (s.host !== authenticatedHost) {
+      out.rejected.push({ index, error: `host ${s.host} does not match the authenticated host identity` });
+      return;
+    }
     let known = enrolled.get(s.host);
     if (known === undefined) {
       known = isEnrolledHost(db, s.host, nowMs);

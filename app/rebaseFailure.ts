@@ -68,17 +68,38 @@ const NEGATED_CONFLICT_RE =
 // ban). Generic policy terms (signed commits, linear history) need refusal context: a satisfied
 // policy ("rebased with signed commits") is not a refusal. A retry repeats it and the policy is never bypassed: an operator must decide.
 const POLICY_RE =
-  /\b(GH00[6-9]|GH01\d|repository rule violations?|hook declined|force[- ]push(?:es|ing)? (?:is |are )?(?:not allowed|disabled|forbidden|prohibited|blocked)|(?:must|required? to|requires?|need(?:s|ed)?|missing|without|not|unverified|unsigned)(?:\s+\w+){0,2}?\s*(?:verified|signed)? ?(?:signatures?|signed commits?)|(?:verified|signed) (?:signatures?|commits?) (?:are |is )?(?:required|missing)|(?:commits?|pushes?) (?:must|need(?:s)? to|are required to|is required to) be (?:signed|verified)|(?:requires?|must (?:have|maintain)|violat\w*|non-?)\s*(?:a )?linear history)\b/i;
+  /\b(GH00[6-9]|GH01\d|repository rule violations?|hook declined|cannot (?:update|force-push to|delete) this protected (?:ref|branch)|changes must be made through a pull request|required status checks? "?[^"\n]*"? (?:is|are) expected|approving reviews? (?:is|are) required|force[- ]push(?:es|ing)? (?:is |are )?(?:not allowed|disabled|forbidden|prohibited|blocked)|(?:must|required? to|requires?|need(?:s|ed)?|missing|without|not|unverified|unsigned)(?:\s+\w+){0,2}?\s*(?:verified|signed)? ?(?:signatures?|signed commits?)|(?:verified|signed) (?:signatures?|commits?) (?:are |is )?(?:required|missing)|(?:commits?|pushes?) (?:must|need(?:s)? to|are required to|is required to) be (?:signed|verified)|(?:requires?|must (?:have|maintain)|violat\w*|non-?)\s*(?:a )?linear history)\b/i;
 
 // A bare "protected branch" / "branch protection" mention is descriptive ("rebased onto protected branch
-// main") unless the same clause carries refusal context. A network refusal ("connection refused") is not a
+// main") unless the same line/sentence carries refusal context (issue #1826 widened this from a `;`-clause:
+// an agent often writes "protected branch main; push … refused the update"). A network refusal ("connection refused") is not a
 // policy refusal, so it never counts as context.
 const PROTECTED_BRANCH_RE = /\b(?:protected branch|branch protection)\b/i;
 const REFUSAL_RE =
   /\b(?:refus\w*|reject\w*|declin\w*|denied|den(?:y|ies)|block\w*|prevent\w*|violat\w*|forbid\w*|prohibit\w*|not (?:allowed|permitted)|cannot|can't|failed to (?:update|push))\b/i;
+// A weak verb immediately explained by a cause ("cannot push because of branch protection") stays a refusal.
+// A network cause ("cannot push because connection refused") is still the network error's symptom.
+const WEAK_REFUSAL_RE =
+  /\b(?:cannot|can't|failed to (?:update|push))\b((?:\s+[\w-]+){0,2}\s+(?:because|due to|owing to|as a result of)\b[^,;]*)?/gi;
+function stripWeakRefusals(p: string): string {
+  return p.replace(WEAK_REFUSAL_RE, (m: string, cause: string | undefined) =>
+    cause !== undefined && !TRANSIENT_RE.test(cause) ? m : (cause ?? ""),
+  );
+}
 function protectedBranchRefusal(text: string): boolean {
   return text
-    .split(/[\n;]|\.\s/)
+    .split(/\n|\.\s/)
+    // A weak refusal verb ("cannot push", "failed to push") beside a network error is that error's
+    // symptom, not a policy refusal: only an explicit refusal (refused/rejected/denied…) counts then.
+    // Scoped to the `;`-separated clause carrying the network error (commas do not split: "failed to push,
+    // connection refused" is one failure), and an explicitly causal weak verb ("Cannot push because of
+    // branch protection, a later fetch failed: HTTP 503") keeps its refusal.
+    .map((c) =>
+      c
+        .split(/(?<=;)/)
+        .map((p) => (TRANSIENT_RE.test(p) ? stripWeakRefusals(p) : p))
+        .join(""),
+    )
     .map((c) => c.replace(/\bconnection (?:refused|reset|timed out)\b/gi, ""))
     .some((c) => PROTECTED_BRANCH_RE.test(c) && REFUSAL_RE.test(c));
 }

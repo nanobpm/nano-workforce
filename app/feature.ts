@@ -825,6 +825,11 @@ export function featureTaskId(issueNumber: number): string {
  * (app/service.ts), which closes the same TOCTOU shape on the convergence-enrollment path (§C). */
 const featureLaunchChains = new Map<string, Promise<void>>();
 
+/** Test seam: drop every held launch chain, as a host restart does (the map is process memory). */
+export function resetFeatureLaunchLocksForRestart(): void {
+  featureLaunchChains.clear();
+}
+
 export function withFeatureLaunchLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
   const prev = featureLaunchChains.get(key) ?? Promise.resolve();
   // Chain after the previous holder SETTLES (fulfilled or rejected), so one failed launch never wedges the key.
@@ -970,6 +975,44 @@ export async function precheckFeatureRefusal(
   return null;
 }
 
+/** Issue #1413: find the engine instance a crashed launch created for a keyless `running` row, and
+ *  install its key. The launch seeds `featureKey` + `launchedAt` (the row's `launched_at`, written
+ *  BEFORE `createInstance`), so an ACTIVE instance carrying both is exactly that launch. Returns the
+ *  adopted key; `"pending"` when no instance is found yet but the launch is younger than
+ *  {@link FEATURE_LAUNCH_RECONCILE_GRACE_MS} (the variable read model is eventually consistent, so a
+ *  just-landed launch may not be searchable — re-launching then would duplicate it); or null when the
+ *  row is not keyless-running or the grace has passed with no such instance (a launch that never landed
+ *  is safely re-launched; the #704 no-instance path clears `launched_at`, so it never waits). */
+export async function recoverLostLaunch(
+  data: DataLayer,
+  engine: Pick<EngineClient, "searchVariables" | "searchProcessInstances">,
+  featureKey: string,
+  row: { status?: string | null; process_key?: string | null; launched_at?: string | null } | null | undefined,
+  nowMs: number = Date.now(),
+): Promise<string | "pending" | null> {
+  if (!row || row.process_key != null || row.status !== "running" || !row.launched_at) return null;
+  const launches = await engine.searchVariables({ name: "launchedAt", value: JSON.stringify(row.launched_at) });
+  const candidates = [...new Set(launches.filter((v) => v.scopeKey === undefined || String(v.scopeKey) === String(v.processInstanceKey)).map((v) => String(v.processInstanceKey)))];
+  for (const key of candidates) {
+    const owner = await engine.searchVariables({ processInstanceKey: key, name: "featureKey" });
+    if (!owner.some((v) => v.value === JSON.stringify(featureKey))) continue;
+    const live = await engine.searchProcessInstances({ processInstanceKeys: [key] });
+    if (!live.some((i) => String(i.processInstanceKey) === key && i.state === "ACTIVE")) continue;
+    // CAS on the still-keyless generation, so a concurrent re-seed is never overwritten.
+    data
+      .source()
+      .db.run("UPDATE feature_runs SET process_key = ? WHERE feature_key = ? AND process_key IS NULL AND launched_at = ?", [key, featureKey, row.launched_at]);
+    const now = await featureRuns(data).get(featureKey);
+    return now?.process_key === key ? key : null;
+  }
+  const age = nowMs - Date.parse(row.launched_at);
+  return Number.isFinite(age) && age < FEATURE_LAUNCH_RECONCILE_GRACE_MS ? "pending" : null;
+}
+
+/** Issue #1413 review: how long a keyless launch must age before an engine search that finds NO
+ *  instance for it is trusted as "the launch never landed" (mirrors the follow-up review-claim grace). */
+export const FEATURE_LAUNCH_RECONCILE_GRACE_MS = 5 * 60_000;
+
 async function startFeatureSerialized(
   data: DataLayer,
   engine: EngineClient,
@@ -1026,7 +1069,19 @@ async function startFeatureSerialized(
   // insert-vs-update decision below: it re-exports every base column (so it doubles as the "exists?"
   // check and the `process_key` source) plus `derived_status`, so a second base-table round trip is
   // redundant.
-  const trackedExisting = await featureRunsTracking(data).get(parsed.planKey);
+  let trackedExisting = await featureRunsTracking(data).get(parsed.planKey);
+  // Issue #1413: a keyless `running` row whose launch may have LANDED on the engine before the host
+  // died (the `createInstance` response was lost, so `process_key` was never installed). Recover the
+  // instance by its launch generation instead of launching a duplicate, then continue through the
+  // canonical live-run branch below (opt-in adoption, provenance) exactly like any live run.
+  const recovered = await recoverLostLaunch(data, engine, parsed.planKey, trackedExisting);
+  if (recovered === "pending") {
+    throw new FeatureStartRefusedError(
+      `startFeature(${parsed.planKey}): its previous launch (${trackedExisting?.launched_at}) is not yet visible on the engine — ` +
+        "retry shortly; a launch still unseen after the reconcile grace is re-launched.",
+    );
+  }
+  if (recovered) trackedExisting = await featureRunsTracking(data).get(parsed.planKey);
   // A row with a null `process_key` never had an engine instance dispatched, so it is NEVER a live
   // run — treat it as non-active for admission. This is load-bearing for the `noop-terminal` path
   // (issue #704): a start the engine accepted without returning an instance key leaves a base row at
@@ -1371,6 +1426,8 @@ async function startFeatureSerialized(
     return { featureKey: parsed.planKey, outcome: "started", processKey, alreadyRunning: false, baseBranch: base, effective: deriveEffectiveSettings(seeded) };
   }
   // The engine accepted the start but returned NO instance key — nothing was actually dispatched.
+  // Clear the launch generation so a retry is not held by the lost-launch reconcile grace (#1413).
+  await table.update(parsed.planKey, { launched_at: null, updated_at: now() });
   // Report a discriminated no-op (issue #704) so the caller can surface it as a distinct non-success
   // instead of a bare green "Done": a submit that dispatches no instance is not "started".
   return { featureKey: parsed.planKey, outcome: "noop-terminal", processKey: null, alreadyRunning: false, baseBranch: base };

@@ -5,7 +5,10 @@
 //
 // Worker-authenticated, never an operator credential: the caller must present the agentic ingest secret
 // (NANO_AGENTIC_SECRET, falling back to NANO_PR_WEBHOOK_SECRET — the secret workers already hold) via
-// x-hook-secret. Unlike the read doors this one FAILS CLOSED: with no secret configured nothing is stored.
+// x-hook-secret, AND its operator-provisioned per-host key (`npm run host-key:issue`) via x-host-key (issue #1833). Every
+// sample must be for the key's host. Unlike the read doors this one FAILS CLOSED: with no secret
+// configured, or no valid host key, nothing is stored.
+import { authenticateHostKey, HOST_KEY_HEADER } from "../app/hostIdentity.ts";
 import { HOST_MEMORY_MAX_BATCH, ingestHostMemorySamples } from "../app/hostMemory.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
 import { ingestSecret } from "./ingestGithubAgentCalls.ts";
@@ -17,11 +20,17 @@ export default defineOperation("ingestHostMemorySamples", ({ req, body }, app) =
     app.log.warn("ingestHostMemorySamples rejected: missing/invalid ingest secret");
     return { status: 401, body: { error: "unauthorized" } };
   }
+  const db = app.data.source().db;
+  const host = authenticateHostKey(db, req.headers.get(HOST_KEY_HEADER));
+  if (host === null) {
+    app.log.warn("ingestHostMemorySamples rejected: missing/unknown host key");
+    return { status: 401, body: { error: "unauthorized: a valid x-host-key is required" } };
+  }
   const samples: unknown = body && typeof body === "object" ? Reflect.get(body, "samples") : undefined;
   if (!Array.isArray(samples)) return { status: 400, body: { error: "samples must be an array" } };
   if (samples.length > HOST_MEMORY_MAX_BATCH) return { status: 400, body: { error: `at most ${HOST_MEMORY_MAX_BATCH} samples per batch` } };
-  const { deferred, ...result } = ingestHostMemorySamples(app.data.source().db, samples, Date.now());
+  const { deferred, ...result } = ingestHostMemorySamples(db, samples, Date.now(), host);
   if (deferred) return { status: 503, body: { error: "busy: retry the batch" } };
-  if (result.rejected.length > 0) app.log.warn(`ingestHostMemorySamples: ${result.rejected.length} sample(s) rejected`);
+  if (result.rejected.length > 0) app.log.warn(`ingestHostMemorySamples: ${result.rejected.length} sample(s) rejected`, { host });
   return { status: 200, body: result };
 });

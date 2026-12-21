@@ -238,6 +238,12 @@ export function autoAcceptComment(args: { prKey: string; head: string; followUpU
 
 const keyLocks = new Map<string, Promise<unknown>>();
 
+/** Test seam: drop every held per-key lock, as a host restart does (the map is process memory).
+ *  Crash/restart tests that abandon a pass mid-lock in the same Node process call this on "reboot". */
+export function resetKeyLocksForRestart(): void {
+  keyLocks.clear();
+}
+
 /** The ONE lock key every write of a (PR, head)'s auto-accept decision serializes on. */
 export function autoAcceptLockKey(prKey: string, head: string): string {
   return `auto-accept:${prKey}@${head}`;
