@@ -69,6 +69,7 @@ import {
   mergePr,
   type PrState,
   parseReviewOpenFindings,
+  prBaseRewritten,
   type ReviewThread,
   reconcileReviewOpenFindings,
   reopenPullRequestWithRetry,
@@ -290,6 +291,8 @@ export function makeHandler(deps: {
   checkBase?: typeof checkBaseTarget;
   /** A merged base PR's own commit SHAs (issue #1777); tests inject them. */
   landingCommits?: (repo: string, prNumber: number) => Promise<readonly string[] | null>;
+  /** Whether the child PR's base was force-pushed while it was open (issue #1777); `null` = unreadable. */
+  childBaseRewritten?: (repo: string, prNumber: number) => Promise<boolean | null>;
   enqueueConfirm?: {
     timeoutMs?: number;
     pollMs?: number;
@@ -852,6 +855,7 @@ export function makeHandler(deps: {
       const bound = await bindLandingEvidence(
         { prs: guard.prs ?? [], cutoff, defaultBranch: guard.defaultBranch },
         (n) => (deps.landingCommits ?? ((r: string, x: number) => fetchPrCommitShas(r, x, token)))(repo, n),
+        () => (deps.childBaseRewritten ?? ((r: string, x: number) => prBaseRewritten(r, x, token)))(repo, prNumber),
       );
       if (bound === "landed-elsewhere") {
         return await blockedDeadEnd(

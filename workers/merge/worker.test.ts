@@ -2727,6 +2727,7 @@ function deadEndHandler(
     readReview: async () => ({ body: "lgtm", commitId: "abcdef1234567" }),
     readHeadSha: async () => "abcdef1234567",
     checkBase: async () => ({ deadEnd: base !== "main" && (opts.landed === "landed" || opts.landed === "landed-elsewhere"), base, defaultBranch: "main", landed: base === "main" ? "unknown" : opts.landed, prs: [{ number: 99, base: opts.landed === "landed-elsewhere" ? "feat/a" : "main", merged: true, open: false }] }),
+    childBaseRewritten: async () => false,
     landingCommits: async () => [DEAD_END_CUT],
     deadEnd: {
       retarget: async (_r, _n, b) => {
@@ -2838,6 +2839,7 @@ test("pr.merge #899: an unresolvable replay cutoff fails closed without recordin
       readReview: async () => ({ body: "lgtm", commitId: "abcdef1234567" }),
       readHeadSha: async () => "abcdef1234567",
       checkBase: async () => ({ deadEnd: true, base: "feat/x", defaultBranch: "main", landed: "landed", prs: [{ number: 99, base: "main", merged: true, open: false }] }),
+      childBaseRewritten: async () => false,
       landingCommits: async () => [DEAD_END_CUT],
       deadEnd: { retarget: async (_r, _n, b) => (retargets.push(b), "updated"), compare: async () => ({ status: "diverged" }) },
     });
@@ -2861,6 +2863,7 @@ test("pr.merge #899: a hold placed before the retarget refuses it without touchi
         return false;
       },
       checkBase: async () => ({ deadEnd: true, base: "feat/x", defaultBranch: "main", landed: "landed", prs: [{ number: 99, base: "main", merged: true, open: false }] }),
+      childBaseRewritten: async () => false,
       landingCommits: async () => [DEAD_END_CUT],
       deadEnd: { retarget: async (_r, _n, b) => (retargets.push(b), "updated"), compare: async () => ({ status: "diverged", mergeBase: DEAD_END_CUT }) },
     } as any);
@@ -2880,6 +2883,7 @@ test("pr.merge #899: a PR re-stacked onto another parent under the lock is not r
       readReview: async () => ({ body: "lgtm", commitId: "abcdef1234567" }),
       readHeadSha: async () => "abcdef1234567",
       checkBase: async () => ({ deadEnd: true, base: "feat/x", defaultBranch: "main", landed: "landed", prs: [{ number: 99, base: "main", merged: true, open: false }] }),
+      childBaseRewritten: async () => false,
       landingCommits: async () => [DEAD_END_CUT],
       deadEnd: {
         retarget: async (_r: string, _n: number, b: string) => (retargets.push(b), "updated"),
@@ -2902,6 +2906,7 @@ test("pr.merge #899: an unreadable live base fails closed (retry, no retarget)",
       readReview: async () => ({ body: "lgtm", commitId: "abcdef1234567" }),
       readHeadSha: async () => "abcdef1234567",
       checkBase: async () => ({ deadEnd: true, base: "feat/x", defaultBranch: "main", landed: "landed", prs: [{ number: 99, base: "main", merged: true, open: false }] }),
+      childBaseRewritten: async () => false,
       landingCommits: async () => [DEAD_END_CUT],
       deadEnd: {
         retarget: async (_r: string, _n: number, b: string) => (retargets.push(b), "updated"),
@@ -2924,6 +2929,7 @@ test("pr.merge #899: a hold placed during the retarget stops the replay handoff"
       readReview: async () => ({ body: "lgtm", commitId: "abcdef1234567" }),
       readHeadSha: async () => "abcdef1234567",
       checkBase: async () => ({ deadEnd: true, base: "feat/x", defaultBranch: "main", landed: "landed", prs: [{ number: 99, base: "main", merged: true, open: false }] }),
+      childBaseRewritten: async () => false,
       landingCommits: async () => [DEAD_END_CUT],
       deadEnd: {
         retarget: async (_r: string, _n: number, b: string) => {
@@ -3005,12 +3011,32 @@ test("pr.merge #1777: a base whose landed revisions do not contain the fork poin
       readReview: async () => ({ body: "lgtm", commitId: "abcdef1234567" }),
       readHeadSha: async () => "abcdef1234567",
       checkBase: async () => ({ deadEnd: true, base: "feat/x", defaultBranch: "main", landed: "landed", prs: [{ number: 99, base: "main", merged: true, open: false }] }),
+      childBaseRewritten: async () => false,
       landingCommits: async () => ["1".repeat(40)],
       deadEnd: { retarget: async (_r: string, _n: number, b: string) => (retargets.push(b), "updated"), compare: async () => ({ status: "diverged", mergeBase: DEAD_END_CUT }) },
     } as any);
     const out = (await h(DEAD_END_JOB, app)) as Record<string, unknown>;
     assertEquals(out.mergeStatus, "blocked");
     assertEquals(String(out.question).includes("force-pushed/rebased"), true);
+    assertEquals(retargets, []);
+    assertEquals(stores.merges.some((r) => r.outcome === "dead-end-intent"), false);
+  });
+});
+
+test("pr.merge #1777: a parent rewritten before its PR opened (child base_ref_force_pushed) is escalated, never retargeted", async () => {
+  await withGithub(mergifyRoutes, async () => {
+    const { app, stores } = fakeApp();
+    const retargets: string[] = [];
+    const h = makeHandler({
+      readReview: async () => ({ body: "lgtm", commitId: "abcdef1234567" }),
+      readHeadSha: async () => "abcdef1234567",
+      checkBase: async () => ({ deadEnd: true, base: "feat/x", defaultBranch: "main", landed: "landed", prs: [{ number: 99, base: "main", merged: true, open: false }] }),
+      childBaseRewritten: async () => true,
+      landingCommits: async () => [DEAD_END_CUT],
+      deadEnd: { retarget: async (_r: string, _n: number, b: string) => (retargets.push(b), "updated"), compare: async () => ({ status: "diverged", mergeBase: DEAD_END_CUT }) },
+    } as any);
+    const out = (await h(DEAD_END_JOB, app)) as Record<string, unknown>;
+    assertEquals(out.mergeStatus, "blocked");
     assertEquals(retargets, []);
     assertEquals(stores.merges.some((r) => r.outcome === "dead-end-intent"), false);
   });
@@ -3027,6 +3053,7 @@ test("pr.merge #1777: a reused branch name whose fork-point revision merged only
         deadEnd: true, base: "feat/x", defaultBranch: "main", landed: "landed",
         prs: [{ number: 1, base: "main", merged: true, open: false }, { number: 2, base: "feat/a", merged: true, open: false }],
       }),
+      childBaseRewritten: async () => false,
       landingCommits: async (_r: string, n: number) => (n === 2 ? [DEAD_END_CUT] : ["a".repeat(40)]),
       deadEnd: { retarget: async (_r: string, _n: number, b: string) => (retargets.push(b), "updated"), compare: async () => ({ status: "diverged", mergeBase: DEAD_END_CUT }) },
     } as any);

@@ -318,3 +318,16 @@ test("escalatedHoldForJob #1777: the same job's escalated hold survives a head c
   // Only a new job (the operator's reply) is released.
   assertEquals(escalatedHoldForJob(rows, "43"), null);
 });
+
+test("#1777: a parent rewritten BEFORE its PR opened (M-A-B -> M-A, child PR open on M-A-B-C) is unproven via the child's base_ref_force_pushed", async () => {
+  // The parent PR carries no force-push event (the rewrite predates it) and its commits end at A = the cutoff,
+  // so only the child PR's own event history records the dropped B.
+  const A = "a".repeat(40);
+  const prs = [{ number: 5, base: "main", merged: true, open: false }];
+  const bind = (rewritten: () => Promise<boolean | null>) =>
+    bindLandingEvidence({ prs, cutoff: A, defaultBranch: "main" }, async () => [A], rewritten);
+  assertEquals(await bind(async () => true), "unproven");
+  assertEquals(await bind(async () => null), "unproven");
+  assertEquals(await bind(async () => { throw new Error("x"); }), "unproven");
+  assertEquals(await bind(async () => false), "landed");
+});

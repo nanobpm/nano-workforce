@@ -85,7 +85,18 @@ export type BoundLanding = "landed" | "landed-elsewhere" | "unproven";
 export async function bindLandingEvidence(
   args: { prs: readonly BranchPr[]; cutoff: string; defaultBranch: string },
   commitsOf: (prNumber: number) => Promise<readonly string[] | null>,
+  childBaseRewritten?: () => Promise<boolean | null>,
 ): Promise<BoundLanding> {
+  // A parent rewrite can predate the parent PR (M-A-B → M-A before it opens), leaving no
+  // force-push event on it: its commit list then ends at the cutoff A and the replay would carry the
+  // dropped B. The independent record of the child's original boundary is the CHILD PR's own event
+  // history: a base rewrite while the child PR was open emits `base_ref_force_pushed` there. Without it,
+  // the dropped commits were already part of the child PR's reviewed diff when it opened. Unreadable
+  // (or a recorded rewrite) fails closed.
+  if (childBaseRewritten) {
+    const rewritten = await childBaseRewritten().catch(() => null);
+    if (rewritten !== false) return "unproven";
+  }
   let elsewhere = false;
   // Only the branch's NEWEST PR can carry the child's parent revision: a tip match on an older PR
   // of a reused branch name may be a newer revision rewritten back onto it (issue #1777).

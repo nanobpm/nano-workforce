@@ -3134,7 +3134,23 @@ export async function fetchPrCommitShas(repo: string, number: number, token: str
 
 /** Whether a PR's head branch was ever force-pushed while the PR existed (a `head_ref_force_pushed`
  * issue event), or `null` when the event history is unreadable/malformed. Issue #1777. */
-export async function prHeadRewritten(repo: string, number: number, token: string): Promise<boolean | null> {
+export function prHeadRewritten(repo: string, number: number, token: string): Promise<boolean | null> {
+  return prRefRewritten(repo, number, token, "head_ref_force_pushed");
+}
+
+/** Whether a PR's BASE branch was force-pushed while the PR existed (a `base_ref_force_pushed` issue
+ * event), or `null` when unreadable. A stacked child whose parent was rewritten (M-A-B → M-A) after the
+ * child PR opened sits on dropped parent commits its reviewers never saw as its own (issue #1777). */
+export function prBaseRewritten(repo: string, number: number, token: string): Promise<boolean | null> {
+  return prRefRewritten(repo, number, token, "base_ref_force_pushed");
+}
+
+async function prRefRewritten(
+  repo: string,
+  number: number,
+  token: string,
+  event: "head_ref_force_pushed" | "base_ref_force_pushed",
+): Promise<boolean | null> {
   const path = `repos/${repo}/issues/${number}/events?per_page=100`;
   let pages: unknown;
   if (await useGh()) {
@@ -3163,7 +3179,7 @@ export async function prHeadRewritten(repo: string, number: number, token: strin
     for (const e of page) {
       const ev: unknown = e && typeof e === "object" && "event" in e ? e.event : undefined;
       if (typeof ev !== "string") return null;
-      if (ev === "head_ref_force_pushed") return true;
+      if (ev === event) return true;
     }
   }
   return false;
