@@ -1104,7 +1104,7 @@ function groupHeader(s: FrictionSignal): string {
  * i.e. the analyst would never see them (issue #1623 review: adopted stranded work must not be hidden).
  */
 export function digestOmittedIds(
-  window: { start: string; end: string },
+  window: { start: string; end: string; fresh?: string | null },
   signals: readonly FrictionSignal[],
   runs: readonly RunSummary[],
   maxChars: number,
@@ -1171,7 +1171,9 @@ export function recordedSignalIds(data: DataLayer, ids: readonly string[]): Set<
   const db = data.source().db;
   for (let i = 0; i < ids.length; i += 500) {
     const chunk = ids.slice(i, i + 500);
-    const rows = db.all<{ id: string }>(`SELECT id FROM friction_signals WHERE id IN (${chunk.map(() => "?").join(", ")})`, chunk);
+    const marks = chunk.map(() => "?").join(", ");
+    // Aged-out ids (issue #1831) stay fenced via their tombstone, so a still-listed record is never re-collected.
+    const rows = db.all<{ id: string }>(`SELECT id FROM friction_signals WHERE id IN (${marks}) UNION SELECT id FROM friction_expired_signals WHERE id IN (${marks})`, [...chunk, ...chunk]);
     for (const r of rows) out.add(r.id);
   }
   return out;
@@ -1532,7 +1534,7 @@ async function collectFrictionOnce(deps: CollectDeps): Promise<CollectResult> {
   // Engine-wide records carry no timestamp, so they are windowed by "not yet recorded" — the stable
   // signal id is the fence that stops a still-listed job/incident from being counted twice.
   const seen = new Set(
-    data.source().db.all<{ id: string }>("SELECT id FROM friction_signals WHERE kind IN ('failed_job','incident')").map((r) => r.id),
+    data.source().db.all<{ id: string }>("SELECT id FROM friction_signals WHERE kind IN ('failed_job','incident') UNION SELECT id FROM friction_expired_signals WHERE kind IN ('failed_job','incident')").map((r) => r.id),
   );
   for (const state of ["FAILED", "TIMED_OUT"]) {
     const jobs = await engine.searchJobs({ state });
@@ -1664,37 +1666,41 @@ async function collectFrictionOnce(deps: CollectDeps): Promise<CollectResult> {
   // stranded signal the digest STILL cannot show (the oldest sweep alone overflowing the budget) is NOT
   // moved — it stays on its stranded sweep, which is then left `unanalysed` (partially drained) for a
   // later collect instead of being marked `resumed` with work the analyst never saw.
-  let held = new Set<string>();
+  const held = new Set<string>();
   let carried: FrictionSignal[] = [];
-  if (strandedIds.size > 0) {
-    const preview = signals.filter((s) => !inOutage(s.occurredAt, outages));
-    const start = stranded.reduce((min, r) => (r.window_start < min ? r.window_start : min), windowStart);
-    const omitted = digestOmittedIds({ start, end: windowEnd }, preview, runs, config.digestMaxChars, strandedIds);
-    held = new Set([...omitted].filter((id) => strandedIds.has(id)));
-    // Fresh groups pushed out of the digest by the stranded priority (issue #1623 review) must stay
-    // durably eligible for analysis too: they are carried on their own `unanalysed` sweep (below) —
-    // never stored on this sweep, whose filing outcome would otherwise hide them from recovery and
-    // the fail-closed fix check.
-    carried = signals.filter((s) => omitted.has(s.id) && !strandedIds.has(s.id));
-    if (held.size > 0 || carried.length > 0) {
-      const carriedIds = new Set(carried.map((s) => s.id));
-      const kept = signals.filter((s) => !held.has(s.id) && !carriedIds.has(s.id));
+  // The analysis start reaches back only to the oldest adopted signal the digest SHOWS (issue #1831),
+  // so it advances as the carry drains; `windowStart` stays the read/watermark bound.
+  const analysisStartOf = (shown: readonly FrictionSignal[]): string => {
+    let from: string | null = null;
+    for (const s of shown) {
+      if (!strandedIds.has(s.id)) continue;
+      const at = s.occurredAt ?? fallbackStartOf.get(s.id) ?? windowStart;
+      if (from === null || at < from) from = at;
+    }
+    return from !== null && from < windowStart ? from : windowStart;
+  };
+  // Gate on ADOPTION (`stranded`), not on surviving stranded ids: when every adopted signal aged out,
+  // fresh overflow must still be carried instead of being stored on this sweep (issue #1831 review).
+  if (stranded.length > 0) {
+    // Omission is judged with the SAME window metadata the final digest renders (issue #1831 review):
+    // the "new window …; carried from …" heading is longer, so a group a shorter preview accepted could
+    // be cut. Each pass removes ≥1 omitted signal, so this terminates; it stops once nothing is omitted.
+    for (;;) {
+      const preview = signals.filter((s) => !inOutage(s.occurredAt, outages));
+      const omitted = digestOmittedIds({ start: analysisStartOf(signals), end: windowEnd, fresh: windowStart }, preview, runs, config.digestMaxChars, strandedIds);
+      if (omitted.size === 0) break;
+      // Stranded work the digest cannot show stays on its stranded sweep (left `unanalysed`); fresh
+      // groups pushed out by the stranded priority are carried on their own `unanalysed` sweep (below).
+      for (const id of omitted) if (strandedIds.has(id)) held.add(id);
+      carried = [...carried, ...signals.filter((s) => omitted.has(s.id) && !strandedIds.has(s.id))];
+      const kept = signals.filter((s) => !omitted.has(s.id));
       signals.length = 0;
       signals.push(...kept);
     }
   }
   const eligible = signals.filter((s) => !inOutage(s.occurredAt, outages));
-  // The ANALYSIS window spans the adopted sweeps too (persisted + returned, so filing labels it
-  // honestly and a second timeout keeps the original start); `windowStart` stays the read/watermark bound.
-  // Issue #1831: it reaches back only to the oldest adopted signal the digest SHOWS (not an inherited
-  // carry-row start), so it advances as the carry drains.
-  let carriedFrom: string | null = null;
-  for (const s of signals) {
-    if (!strandedIds.has(s.id)) continue;
-    const at = s.occurredAt ?? fallbackStartOf.get(s.id) ?? windowStart;
-    if (carriedFrom === null || at < carriedFrom) carriedFrom = at;
-  }
-  const analysisStart = carriedFrom !== null && carriedFrom < windowStart ? carriedFrom : windowStart;
+  const analysisStart = analysisStartOf(signals);
+  const carriedFrom: string | null = analysisStart < windowStart ? analysisStart : null;
   const digest =
     eligible.length > 0 ? buildDigest({ start: analysisStart, end: windowEnd, fresh: windowStart }, eligible, runs, config.digestMaxChars, strandedIds) : "";
   let openFindings: string[] = [];
@@ -1771,8 +1777,12 @@ async function collectFrictionOnce(deps: CollectDeps): Promise<CollectResult> {
     // Prune ledger rows the next sweep's read window can no longer reach.
     const horizon = new Date(Date.parse(windowEnd) - SWEEP_OVERLAP_MS).toISOString();
     t.exec("DELETE FROM friction_swept_runs WHERE run_instant <= ?", [horizon]);
-    // Aged-out carried signals (#1831) are dropped (recorded, collapsed, on this sweep row below).
-    for (const s of expired) t.exec("DELETE FROM friction_signals WHERE id = ?", [s.id]);
+    // Aged-out carried signals (#1831) are dropped (recorded, collapsed, on this sweep row below), but
+    // their ids stay a durable dedupe fence (a tombstone) so a still-listed job/incident is not re-collected.
+    for (const s of expired) {
+      t.exec("INSERT OR IGNORE INTO friction_expired_signals (id, kind, sweep_key, expired_at) VALUES (?, ?, ?, ?)", [s.id, s.kind, sweepKey, at]);
+      t.exec("DELETE FROM friction_signals WHERE id = ?", [s.id]);
+    }
     const heldIds = [...held];
     const notHeld = heldIds.length > 0 ? ` AND id NOT IN (${heldIds.map(() => "?").join(", ")})` : "";
     for (const r of stranded) {

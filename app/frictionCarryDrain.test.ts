@@ -112,7 +112,7 @@ test("issue #1831: a carry chain overflowing the digest budget drains and analys
     const starts: string[] = [];
     let expiredTotal = 0;
     // Fresh signals overflow the budget on every sweep for 36 hourly sweeps, then stop.
-    for (let pass = 0; pass < 48; pass++) {
+    for (let pass = 0; pass < 64; pass++) {
       if (pass < 36)
         for (let i = 0; i < 15; i++)
           await captureFrictionFromJob(
@@ -140,5 +140,82 @@ test("issue #1831: a carry chain overflowing the digest budget drains and analys
     assert(Date.parse(starts.at(-1) ?? "") > Date.parse(starts[0] ?? ""), "analysisStart advances");
     const lag = frictionSweepLag(data, now);
     assertEquals(lag.lagMs, 3_600_000);
+  });
+});
+
+async function seedStranded(data: DataLayer, key: string, n: number, at: string, prefix: string, pad = ""): Promise<void> {
+  await data
+    .open()
+    .exec("INSERT INTO friction_sweeps (sweep_key, window_start, window_end, status, runs_swept, signal_count, error, created_at, updated_at) VALUES (?, ?, ?, 'unanalysed', 0, ?, 'partially adopted by sweep X', ?, ?)", [key, at, at, n, at, at]);
+  for (let i = 0; i < n; i++)
+    await data
+      .open()
+      .exec("INSERT INTO friction_signals (id, sweep_key, kind, run_key, run_url, fingerprint, excerpt, created_at, occurred_at) VALUES (?, ?, 'tool_error', ?, NULL, ?, ?, ?, ?)", [
+        `${prefix}${i}`,
+        key,
+        `pi:${prefix}${i}`,
+        `fp-${prefix}-${word(i)}`,
+        `x${pad}`,
+        at,
+        at,
+      ]);
+}
+
+test("review: fresh overflow is carried even when every adopted stranded signal aged out", async () => {
+  await withData(async (data) => {
+    const now = new Date("2026-01-03T00:00:00.000Z");
+    await seedStranded(data, "OLD#carry", 3, "2026-01-01T00:00:00.000Z", "old");
+    for (let i = 0; i < 15; i++)
+      await captureFrictionFromJob(
+        data,
+        { processInstanceKey: `P${i}`, jobKey: `J${i}`, variables: { friction: [{ what: `fresh ${word(i)} ${"y".repeat(200)}`, surface: "AGENTS.md" }] } },
+        new Date(now.getTime() - 60_000),
+      );
+    const res = await collectFriction({ data, engine: empty, sweepKey: "S0", now, config: { ...CONFIG, digestMaxChars: 2000 }, baseUrl: "http://h" });
+    assertEquals(res.carryExpired, 3);
+    const carried = data.source().db.all<{ n: number }>("SELECT COUNT(*) AS n FROM friction_signals WHERE sweep_key = 'S0#carry'")[0]?.n ?? 0;
+    assert(carried > 0, "fresh groups the digest cannot show are carried, not stored on S0");
+    assert(!res.digest.endsWith("[digest truncated]"), "nothing stored on S0 is hidden from the analyst");
+  });
+});
+
+test("review: an aged-out incident the engine still lists is not re-collected", async () => {
+  await withData(async (data) => {
+    const now = new Date("2026-01-03T00:00:00.000Z");
+    await seedStranded(data, "OLD#carry", 0, "2026-01-01T00:00:00.000Z", "x");
+    await data
+      .open()
+      .exec("INSERT INTO friction_signals (id, sweep_key, kind, run_key, run_url, fingerprint, excerpt, created_at, occurred_at) VALUES ('incident:9', 'OLD#carry', 'incident', 'pi:9', NULL, 'boom', 'x', ?, NULL)", ["2026-01-01T00:00:00.000Z"]);
+    const engine = { ...(empty as object), searchIncidents: async ({ state }: { state: string }) => (state === "ACTIVE" ? [{ incidentKey: "9", processInstanceKey: "9", errorType: "X", errorMessage: "boom", elementId: "e" }] : []) } as never;
+    const first = await collectFriction({ data, engine, sweepKey: "S0", now, config: CONFIG, baseUrl: "http://h" });
+    assertEquals(first.carryExpired, 1);
+    await data.open().exec("UPDATE friction_sweeps SET status = 'filed' WHERE sweep_key = 'S0'");
+    const second = await collectFriction({ data, engine, sweepKey: "S1", now: new Date(now.getTime() + 3_600_000), config: CONFIG, baseUrl: "http://h" });
+    assertEquals(second.signalCount ?? 0, 0, "the expired incident is fenced by its tombstone");
+  });
+});
+
+test("review: live oversized stranded work propagates through #carry and then drains", async () => {
+  await withData(async (data) => {
+    const db = data.source().db;
+    let now = new Date("2026-01-03T00:00:00.000Z");
+    await seedStranded(data, "LIVE#carry", 30, new Date(now.getTime() - 3_600_000).toISOString(), "live", ` ${"z".repeat(150)}`);
+    let sawCarry = false;
+    for (let pass = 0; pass < 20; pass++) {
+      for (let i = 0; i < 10 && pass < 2; i++)
+        await captureFrictionFromJob(
+          data,
+          { processInstanceKey: `P${pass}-${i}`, jobKey: `J${pass}-${i}`, variables: { friction: [{ what: `fresh ${word(pass * 100 + i)} ${"y".repeat(200)}`, surface: "AGENTS.md" }] } },
+          new Date(now.getTime() - 60_000),
+        );
+      await collectFriction({ data, engine: empty, sweepKey: `S${pass}`, now, config: { ...CONFIG, digestMaxChars: 2000 }, baseUrl: "http://h" });
+      const carry = db.all<{ n: number }>("SELECT COUNT(*) AS n FROM friction_signals WHERE sweep_key = ?", [`S${pass}#carry`])[0]?.n ?? 0;
+      if (carry > 0) sawCarry = true;
+      await db.exec("UPDATE friction_sweeps SET status = 'filed' WHERE sweep_key = ?", [`S${pass}`]);
+      now = new Date(now.getTime() + 3_600_000);
+    }
+    assert(sawCarry, "a nonempty #carry was created");
+    const left = db.all<{ n: number }>("SELECT COUNT(*) AS n FROM friction_signals WHERE sweep_key IN (SELECT sweep_key FROM friction_sweeps WHERE status = 'unanalysed')")[0]?.n;
+    assertEquals(left, 0, "the carry chain drained once adopted");
   });
 });

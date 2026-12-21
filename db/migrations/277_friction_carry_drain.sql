@@ -5,3 +5,11 @@
 ALTER TABLE friction_sweeps ADD COLUMN fresh_window_start TEXT;
 ALTER TABLE friction_sweeps ADD COLUMN carry_expired INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE friction_sweeps ADD COLUMN carry_expired_detail TEXT;
+-- An aged-out signal's id stays a dedupe fence: collection skips any id recorded here, so an expired
+-- incident/failed job the engine still lists is never re-collected as fresh friction.
+CREATE TABLE IF NOT EXISTS friction_expired_signals (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  sweep_key TEXT NOT NULL,
+  expired_at TEXT NOT NULL
+);
