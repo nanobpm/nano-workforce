@@ -20,7 +20,9 @@ function fakeApp(rows: Record<string, unknown>[]) {
   });
   const log = { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} };
   // biome-ignore lint/plugin: minimal in-memory AppApi test double
-  return { app: { data: { table }, log } as never, updates };
+  // The terminal claim (closedPrIsGone, PR #1791) writes its tombstone through the raw connection.
+  const open = () => ({ exec: async () => ({ changed: 1 }), query: async () => [] });
+  return { app: { data: { table, open }, log } as never, updates };
 }
 
 // biome-ignore lint/plugin: bare stub job — the worker reads only variables + processInstanceKey

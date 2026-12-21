@@ -306,13 +306,34 @@ test("closedPrIsGone: only an empty intent read plus a fresh CLOSED re-read is g
   assertEquals(await closedPrIsGone(data, KEY, async () => true), true);
   assertEquals(await closedPrIsGone(data, KEY, async () => false), false, "reopened since the first read");
   await assertRejects(() => closedPrIsGone(data, KEY, async () => Promise.reject(new Error("gh down"))));
-  await requestClose(data, KEY, "h1");
+  // The gone verdict is a terminal claim for this owner: a replacement run (new owner) may close again.
+  await data.open().exec(`UPDATE pull_requests SET process_key = 'p-next' WHERE pr_key = ?`, [KEY]);
+  assertEquals(await requestClose(data, KEY, "h1"), true);
   let reread = false;
   assertEquals(await closedPrIsGone(data, KEY, async () => (reread = true)), false, "an intent is never gone");
   assertEquals(reread, false);
   const broken = { ...data, table: () => ({ get: async () => Promise.reject(new Error("db down")) }) };
   // biome-ignore lint/plugin: narrow failing table double
   await assertRejects(() => closedPrIsGone(broken as unknown as typeof data, KEY, async () => true));
+});
+
+// PR #1791 review: the terminal claim and a close request for the same owner are mutually exclusive.
+test("closedPrIsGone: a gone verdict refuses a later close request for the same owner", async () => {
+  const { data } = closeIntentDb([{ pr_key: KEY, process_key: "p1" }]);
+  assertEquals(await closedPrIsGone(data, KEY, async () => true), true);
+  assertEquals(await requestClose(data, KEY, "h1"), false, "no close may start for an owner already claimed terminal");
+  assertEquals(await closedPrIsGone(data, KEY, async () => true), true, "the claim is idempotent");
+});
+
+test("closedPrIsGone: a close request queued before the claim commits wins", async () => {
+  const { data } = closeIntentDb([{ pr_key: KEY, process_key: "p1" }]);
+  let racing: Promise<boolean> | undefined;
+  const gone = await closedPrIsGone(data, KEY, async () => {
+    racing = serialSection(async () => true).then(() => requestClose(data, KEY, "h1"));
+    await racing;
+    return true;
+  });
+  assertEquals([gone, await racing], [false, true]);
 });
 
 // PR #1791 review: a close transition landing while the CLOSED re-read is in flight fences the decision.
@@ -426,4 +447,18 @@ test("closeIntent: a completed non-close nudge supersedes an older attempt's lat
   await data.open().exec(`UPDATE pull_requests SET fresh_head_run_head = ? WHERE pr_key = ?`, ["h2", KEY]);
   assertEquals(await confirmClosed(data, KEY, "h1", { closedSinceMs: 1 }, "A"), false, "A's delayed confirm");
   assertEquals([intent(KEY), pr(KEY)?.fresh_head_run_head], [undefined, "h2"]);
+});
+
+// PR #1791 review: A's delayed confirmation lands BEFORE toggle B supersedes it, so A's intent survives B's
+// completion. The OPEN reconciliation settles A's intent but must not record h1 over B's newer h2.
+test("closeIntent: an intent recreated before a newer nudge's supersession never overwrites its head", async () => {
+  const { data, intent, pr } = closeIntentDb([{ pr_key: KEY }]);
+  assertEquals(await requestClose(data, KEY, "h1", { requestId: "A" }), true);
+  assertEquals(await settleCloseIntent(data, KEY, "h1", ["close-requested"], "A"), true, "A expires");
+  assertEquals(await confirmClosed(data, KEY, "h1", { closedSinceMs: 1 }, "A"), true, "A confirms while B awaits GitHub");
+  await supersedeCloseAttempts(data, KEY);
+  await recordNudgedHead(data, KEY, "h2");
+  const obs = await observeOpen(data, KEY, OPEN);
+  assertEquals(obs.kind, "nudged");
+  assertEquals([intent(KEY), pr(KEY)?.fresh_head_run_head], [undefined, "h2"], "A's evidence settled, B's head kept");
 });

@@ -146,8 +146,8 @@ export async function requestClose(
     const res = await data
       .open()
       .exec(
-        `INSERT INTO "${CLOSE_INTENT_TABLE}" ("pr_key", "state", "head", "requested_at", "updated_at", "request_id") SELECT ?, 'close-requested', ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM "${CLOSE_INTENT_TABLE}" WHERE "pr_key" = ?)${ownerSql}${liveSql}`,
-        [prKey, head, ts, ts, requestId, prKey, ...(opts.owner !== undefined ? [prKey, opts.owner] : []), ...(live ? [prKey, ...live.terminalStatuses] : [])],
+        `INSERT INTO "${CLOSE_INTENT_TABLE}" ("pr_key", "state", "head", "requested_at", "updated_at", "request_id") SELECT ?, 'close-requested', ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM "${CLOSE_INTENT_TABLE}" WHERE "pr_key" = ?) AND NOT EXISTS (SELECT 1 FROM "pull_requests" p JOIN "${CLOSE_ATTEMPT_TABLE}" x ON x."pr_key" = p."pr_key" AND x."request_id" = ${TERMINAL_CLAIM_ID} WHERE p."pr_key" = ?)${ownerSql}${liveSql}`,
+        [prKey, head, ts, ts, requestId, prKey, prKey, ...(opts.owner !== undefined ? [prKey, opts.owner] : []), ...(live ? [prKey, ...live.terminalStatuses] : [])],
       );
     if ((res?.changed ?? 0) === 0) return false;
     // Record the attempt's generation in the durable history, in the same queued section, so a delayed
@@ -242,7 +242,7 @@ export async function completeNudge(data: Db, prKey: string, head: string, state
       .query(`SELECT 1 FROM "${CLOSE_INTENT_TABLE}" WHERE "pr_key" = ? AND "head" = ?${gen.sql} AND "state" IN (${states.map(() => "?").join(", ")})`, [prKey, head, ...gen.params, ...states]);
     if (match.length === 0) return false;
     bumpEpoch();
-    await recordNudgedHeadUnqueued(data, prKey, head);
+    await recordNudgedHeadUnqueued(data, prKey, head, requestId);
     const res = await data
       .open()
       .exec(`DELETE FROM "${CLOSE_INTENT_TABLE}" WHERE "pr_key" = ? AND "head" = ?${gen.sql} AND "state" IN (${states.map(() => "?").join(", ")})`, [prKey, head, ...gen.params, ...states]);
@@ -293,7 +293,7 @@ export async function observeOpen(data: Db, prKey: string, confirmOpen: () => Pr
     const match = await data.open().query(`SELECT 1 FROM "${CLOSE_INTENT_TABLE}" WHERE ${where}`, params);
     if (match.length === 0) return { changed: 0 };
     bumpEpoch();
-    if (obs.kind === "nudged") await recordNudgedHeadUnqueued(data, prKey, i.head);
+    if (obs.kind === "nudged") await recordNudgedHeadUnqueued(data, prKey, i.head, i.request_id ?? undefined);
     return await data.open().exec(`DELETE FROM "${CLOSE_INTENT_TABLE}" WHERE ${where}`, params);
   });
   return (res?.changed ?? 0) > 0 ? obs : { kind: "in-flight", intent: i };
@@ -318,15 +318,35 @@ export function classifyClosedObservation(intent: CloseIntent | null): "reopen" 
  * one. The transition epoch is sampled before the intent read and re-checked after the re-read, and the
  * intent is read again: any intervening write (including a full close/reopen/settle cycle that leaves no
  * row) means `false` — not gone this pass; the next pass decides on settled state. */
-export async function closedPrIsGone(data: Pick<DataLayer, "table">, prKey: string, reconfirmClosed: () => Promise<boolean>): Promise<boolean> {
+export async function closedPrIsGone(data: Db, prKey: string, reconfirmClosed: () => Promise<boolean>): Promise<boolean> {
   const epoch = closeIntentEpoch;
   if ((await readCloseIntent(data, prKey)) !== null) return false;
   if (!(await reconfirmClosed())) return false;
   // Await the final read FIRST, then check the epoch with no await after it (PR #1791 review): a close
   // starting while that read's continuation is queued has already bumped the epoch, so it still fences.
   const finalIntent = await readCloseIntent(data, prKey);
-  return finalIntent === null && closeIntentEpoch === epoch;
+  if (finalIntent !== null || closeIntentEpoch !== epoch) return false;
+  // CLAIM the terminal decision in the shared serialized transition (PR #1791 review): the caller acts on
+  // `true` only after further awaits, so a bare boolean would leave a window in which `requestClose` commits
+  // for the still-live owner and the abandonment then strands that app-closed PR. The tombstone, written in
+  // the same queue as every intent write and re-checked against the epoch there, makes the terminal claim
+  // and a close request for the SAME owner mutually exclusive: whichever lands first wins.
+  return await serialSection(async () => {
+    if (closeIntentEpoch !== epoch) return false;
+    if ((await readCloseIntent(data, prKey)) !== null) return false;
+    await data
+      .open()
+      .exec(
+        `INSERT OR IGNORE INTO "${CLOSE_ATTEMPT_TABLE}" ("pr_key", "request_id", "requested_at") SELECT ?, ${TERMINAL_CLAIM_ID}, ? FROM "pull_requests" p WHERE p."pr_key" = ? AND NOT EXISTS (SELECT 1 FROM "${CLOSE_ATTEMPT_TABLE}" x WHERE x."pr_key" = ? AND x."request_id" = ${TERMINAL_CLAIM_ID})`,
+        [prKey, now(), prKey, prKey],
+      );
+    return true;
+  });
 }
+
+/** The terminal-claim tombstone's generation id for the PR's CURRENT owner (`p` = its `pull_requests` row):
+ * scoped to the owner, so a replacement run (a new `process_key`) may nudge again. */
+const TERMINAL_CLAIM_ID = `'terminal:' || p."pr_key" || '#' || COALESCE(p."process_key", '')`;
 
 /** The ONE liveness rule for close-intent writes and recovery reopens: the PR's tracked run is not terminal. */
 export const LIVE_OWNER: LiveOwnerCheck = { trackingRelation: PR_TRACKING_RELATION, terminalStatuses: TERMINAL_STATUSES };
@@ -403,8 +423,21 @@ export async function supersedeCloseAttempts(data: Db, prKey: string): Promise<v
 }
 
 /** {@link recordNudgedHead}'s statement, for callers already holding the queue. */
-async function recordNudgedHeadUnqueued(data: Db, prKey: string, head: string): Promise<void> {
+async function recordNudgedHeadUnqueued(data: Db, prKey: string, head: string, requestId?: string): Promise<void> {
   const own = `toggle-pending:${head}@`;
+  // Fenced against NEWER generations (PR #1791 review): when the nudge being recorded belongs to attempt
+  // `requestId` and a later attempt (a newer close, or a completed toggle/ready nudge's supersession) is in
+  // the durable history, that later nudge's head is the newer one, so this older head is NOT recorded. The
+  // caller still settles its intent (the PR is open again, so no reopen evidence is lost).
+  if (requestId !== undefined) {
+    const newer = await data
+      .open()
+      .query(
+        `SELECT 1 FROM "${CLOSE_ATTEMPT_TABLE}" n WHERE n."pr_key" = ? AND n."request_id" NOT LIKE 'terminal:%' AND n."seq" > (SELECT a."seq" FROM "${CLOSE_ATTEMPT_TABLE}" a WHERE a."request_id" = ? AND a."pr_key" = ?)`,
+        [prKey, requestId, prKey],
+      );
+    if (newer.length > 0) return;
+  }
   await data
     .open()
     .exec(
