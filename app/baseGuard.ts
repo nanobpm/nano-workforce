@@ -70,7 +70,7 @@ export async function checkBaseTarget(
 }
 
 /** The landing verdict bound to the base REVISION the child forked from (issue #1777):
- *   • `landed`           — a merged PR from the base whose own commits include `cutoff` merged into the default branch
+ *   • `landed`           — a merged PR from the base whose own TIP commit is `cutoff` merged into the default branch
  *   • `landed-elsewhere` — such a PR merged only into another branch (e.g. a still-open parent)
  *   • `unproven`         — no merged PR's commits contain `cutoff`, or a commit list was unreadable
  * Branch-name evidence alone is unsafe: a reused branch name reports an OLDER revision's merge into
@@ -91,7 +91,11 @@ export async function bindLandingEvidence(
     if (!pr.merged || !pr.number) continue;
     const shas = await commitsOf(pr.number).catch(() => null);
     if (shas === null) return "unproven"; // unreadable evidence can hide the binding revision
-    if (!shas.includes(args.cutoff)) continue;
+    // The cutoff must be the merged revision's TIP, not merely one of its commits: a partial rewrite
+    // (parent M-A-B → M-A-B′, child still M-A-B-C) yields cutoff A, which B′'s PR still contains —
+    // accepting it would replay the replaced B alongside C. Only a tip match proves the child sat on
+    // exactly the revision that landed; anything else (incl. a parent that grew after the fork) fails closed.
+    if (shas.length === 0 || shas[shas.length - 1] !== args.cutoff) continue;
     if (pr.base === args.defaultBranch) return "landed";
     elsewhere = true;
   }

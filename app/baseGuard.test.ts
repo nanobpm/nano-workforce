@@ -259,7 +259,16 @@ test("#1777: a parent rewritten before its squash-merge (cutoff is not one of it
 test("#1777: the revision containing the cutoff merged into main is landed; unreadable evidence fails closed", async () => {
   const prs = [{ number: 4, base: "main", merged: true, open: false }];
   assertEquals(await bindLandingEvidence({ prs, cutoff: CUT, defaultBranch: "main" }, async () => ["9".repeat(40), CUT]), "landed");
+  // cutoff present but not the tip — fails closed
+  assertEquals(await bindLandingEvidence({ prs, cutoff: CUT, defaultBranch: "main" }, async () => [CUT, "9".repeat(40)]), "unproven");
   assertEquals(await bindLandingEvidence({ prs, cutoff: CUT, defaultBranch: "main" }, async () => null), "unproven");
   assertEquals(await bindLandingEvidence({ prs, cutoff: CUT, defaultBranch: "main" }, async () => { throw new Error("x"); }), "unproven");
   assertEquals(await bindLandingEvidence({ prs: [], cutoff: CUT, defaultBranch: "main" }, async () => [CUT]), "unproven");
+});
+
+test("#1777: a PARTIAL parent rewrite (M-A-B -> M-A-B', child M-A-B-C; cutoff A still in the PR) is unproven", async () => {
+  const A = "a".repeat(40);
+  const B2 = "b".repeat(40);
+  const prs = [{ number: 5, base: "main", merged: true, open: false }];
+  assertEquals(await bindLandingEvidence({ prs, cutoff: A, defaultBranch: "main" }, async () => [A, B2]), "unproven");
 });
