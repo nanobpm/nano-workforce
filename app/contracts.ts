@@ -751,6 +751,14 @@ export function readEnvOr(
 // ---------------------------------------------------------------------------------------------
 
 export const WIRE_CONTRACTS = {
+  "relay.produce.processInstanceKey": {
+    category: "wire",
+    name: "relay.produce.processInstanceKey",
+    owner: "app/agentic/families/relay.family.ts",
+    semantics:
+      "Optional enrichment of the `relay.produce` frame (issue #1874): the harness that activated the job sends the job's owning engine `processInstanceKey`, so the relay scopes the stream's engine reconcile (#1509) from its first frame instead of racing the activation-poll attempt ledger. Read once per stream (the first non-blank value wins). Absent on older workers: the resolver then falls back to the attempt ledger and a keyed `/v2/jobs/search` by jobKey through the ONE `processInstanceOf` seam (app/agentic/element-instance.ts). Consume this ONE field — do not add a synonym.",
+    shape: '{ op: "produce", incarnation: number, stream: string, offset: number, chunk: string, processInstanceKey?: string }',
+  },
   "relay.produce": {
     category: "wire",
     name: "relay.produce",

@@ -23,7 +23,7 @@ import { startActivationCollector } from "./app/activationCollector.ts";
 import { pollAgentActivations, sampleGithubUsage } from "./app/activationPasses.ts";
 import { agentJobAttempts } from "./app/agentActivationLedger.ts";
 import { type AgenticChannelHandle, mountAgenticChannel } from "./app/agentic/channel.ts";
-import { makeElementInstanceResolver } from "./app/agentic/element-instance.ts";
+import { firstProcessInstanceOf, jobProcessInstanceFromEngine, makeElementInstanceResolver } from "./app/agentic/element-instance.ts";
 import { mountAgenticModeEndpoint } from "./app/agentic/mode-endpoint.ts";
 import { COMPUTE_COLLECT_INTERVAL_MS, collectComputeUsage, computeCollectEnabled } from "./app/computeCollect.ts";
 import { mountConsoleRedirect, resolveConsoleOrigin } from "./app/consoleRedirect.ts";
@@ -151,10 +151,15 @@ if (httpServer instanceof Server) {
       // #1509: every lookup is scoped to the job's process instance — when the relay does not know it,
       // it is read from the durable attempt ledger the activation poll fills from the activated jobs.
       resolveElementInstance: makeElementInstanceResolver(engine, {
-        processInstanceOf: async (jobKey) => {
-          const data = app.data;
-          return data === undefined ? undefined : (await agentJobAttempts(data).get(jobKey))?.process_instance_key;
-        },
+        // #1874: the ledger lags stream registration (and a short job may finish before the poll ever
+        // records it), so a ledger miss falls back to a KEYED engine job lookup by jobKey.
+        processInstanceOf: firstProcessInstanceOf(
+          async (jobKey) => {
+            const data = app.data;
+            return data === undefined ? undefined : (await agentJobAttempts(data).get(jobKey))?.process_instance_key;
+          },
+          jobProcessInstanceFromEngine({ restAddress: engineAddress.restAddress }),
+        ),
       }),
       log: app.log,
     });
