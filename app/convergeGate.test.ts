@@ -1252,12 +1252,31 @@ test("gw-converge-gate default arm routes to the scope classifier (not straight 
   assertStringIncludes(gw[0], 'default="f_convergeOk"');
   const ok = flowElement("f_convergeOk");
   assert(ok, "f_convergeOk flow missing");
-  // #1023: via the pre-dispatch PR-liveness gate, whose open/default arm reaches the classifier.
-  assertStringIncludes(ok, 'targetRef="liveness-scope"');
+  // #1794 review: first rebuild the scope rulings from live adjudications, then (#1023) the
+  // pre-dispatch PR-liveness gate, whose open/default arm reaches the classifier.
+  assertStringIncludes(ok, 'targetRef="scope-rulings"');
+  const rebuild = flowElement("f_toLivenessScope");
+  assert(rebuild, "f_toLivenessScope flow missing");
+  assertStringIncludes(rebuild, 'sourceRef="scope-rulings"');
+  assertStringIncludes(rebuild, 'targetRef="liveness-scope"');
   assert(!/conditionExpression/.test(ok), "the default arm must carry no conditionExpression");
   const live = flowElement("f_scopeLive");
   assert(live, "f_scopeLive flow missing");
   assertStringIncludes(live, 'targetRef="classify-scope"');
+});
+
+test("#1794: every path into classify-scope passes through the live scope-rulings rebuild", () => {
+  // classify-scope and liveness-scope each have exactly one inbound flow, and liveness-scope's is
+  // from scope-rulings — so no route can reach the classifier with a stale ruling ledger.
+  const inbound = (id: string) => [...flat.matchAll(new RegExp(`<bpmn:sequenceFlow\\b[^>]*\\btargetRef="${id}"`, "g"))].map((m) => m[0]);
+  const cls = inbound("classify-scope");
+  assertEquals(cls.length, 1);
+  assertStringIncludes(cls[0] ?? "", 'sourceRef="gw-scope-live"');
+  assertEquals(inbound("gw-scope-live").length, 1);
+  assertStringIncludes(inbound("gw-scope-live")[0] ?? "", 'sourceRef="liveness-scope"');
+  const live = inbound("liveness-scope");
+  assertEquals(live.length, 1);
+  assertStringIncludes(live[0] ?? "", 'sourceRef="scope-rulings"');
 });
 
 // ── The scope classifier (agent task) replaces the deterministic scope regex ──

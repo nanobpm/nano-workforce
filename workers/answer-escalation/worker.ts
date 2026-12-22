@@ -24,7 +24,7 @@ import { runGh, useGh } from "../../app/github.ts";
 import { githubFetch, githubHttpError, retryingGithubWorker } from "../../app/githubTransient.ts";
 import { endOpenMergeAuditWait } from "../../app/reviewWaitAudit.ts";
 import { answeredByFromActorKind, isOperatorDecision, postAgentScopeDecisionNote, type ScopeNoteDeps } from "../../app/scopeDecision.ts";
-import { serialTx } from "../../app/serialTx.ts";
+import { serialSection, serialTx } from "../../app/serialTx.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
 interface Escalation extends Record<string, unknown> {
@@ -220,13 +220,21 @@ async function answerEscalation(job: Parameters<AppJobHandler<In>>[0], app: Para
     // still-open row and re-records a no-op; whereas recording it LAST would mean a crash in the window
     // after the rows flip loses the adjudication entirely (the retry finds no open row and returns), so
     // the answered question could re-escalate after restart. Scoped to convergence answers only.
+    // Held in the process-wide serial queue (#1809 review): its autocommitted statements must never
+    // join — and be rolled back with — another handler's suspended `serialTx` transaction, because
+    // `pr.scope-rulings` trusts only a COMMITTED adjudication once the escalation is retired.
     if (isConvergence) {
-      await recordAdjudication(app.data, {
+      await serialSection(async () => {
+        // Re-read the attribution INSIDE the same serial section as the write (#1809 review): a ledger
+        // row seen earlier could have belonged to a since-rolled-back transaction, so only an
+        // attribution that is COMMITTED now may stamp an operator ruling.
+        const committed = await latestAdjudicator(app, job.processInstanceKey, answer, completedUserTaskKey, completedCompletionId);
+        await recordAdjudication(app.data, {
         prKey,
         question: target.question,
         answer,
-        adjudicatedBy: adjudicator?.id,
-        adjudicatedKind: adjudicator?.kind,
+        adjudicatedBy: committed?.id,
+        adjudicatedKind: committed?.kind,
         // Link the decision to the winning completion (issue #806 review) so a later revert of that
         // completion can tombstone it even when it is a FIRST-HAND agent answer with no
         // `source_adjudication_id`. INSERT-if-absent, so it pins to the original first-hand winner.
@@ -237,6 +245,7 @@ async function answerEscalation(job: Parameters<AppJobHandler<In>>[0], app: Para
         // resurrect a stale adjudication after the reset (issue #806, Copilot review). Undefined when the
         // job carries no instance key — the fence then fails open, exactly like the staleness gate above.
         expectedProcessKey: jobProcessKey,
+      });
       });
     }
     // Fence the escalation/PR transitions on the run generation too (Copilot review of #806). The
@@ -327,6 +336,9 @@ async function answerEscalation(job: Parameters<AppJobHandler<In>>[0], app: Para
       scopeNoteDeps,
     );
   }
+  // No ledger fold here (issue #1794 review): `pr.scope-rulings` rebuilds the classifier's ruling ledger
+  // from the persisted escalation + adjudication rows before every classification, so this task is not a
+  // second writer of `scopeRulings`.
   return { answeredBy };
 }
 

@@ -42,6 +42,7 @@ delivery.**
 | `prNumber` | PR number                                                           |
 | `scopeAnswer` | present only when resuming from a scope escalation you raised — the answer text |
 | `scopeAnsweredBy` | who answered that escalation, from the completer's auth identity (never from the answer text): `operator`, `agent`, or `unknown` |
+| `scopeRulings` | JSON array of EVERY live scope ruling on this PR (issue #1794), one per affected issue + material scope: `{ key, issue, material, answer, answeredBy, question }`. `scopeAnswer` is only the latest of these |
 | `autoMerge` | `true` when this PR merges automatically once it converges |
 | `humanApproval` | `true` when a human must approve the merge after you pass it |
 | `prompt`   | this document                                                       |
@@ -173,9 +174,34 @@ the worker fence says held), and do not bother writing a result.
      issue's scope.
 
 5. **Honor an operator decision — only an operator's.** If `scopeAnswer` is present,
-   someone answered a scope escalation you raised. Check `scopeAnsweredBy`:
-   - The answer is followed by a **"Ruling context"** block: the exact scope question it
-     decided (affected issue, undelivered remainder, material evidence). The ruling applies
+   someone answered a scope escalation you raised. Check `scopeAnsweredBy`.
+   **When `scopeRulings` is present it is the ONLY source of operator rulings:** ignore
+   `scopeAnswer`/`scopeAnsweredBy` entirely (they may be a stale or differently-keyed copy
+   of the latest answer). Use `scopeAnswer` only when no `scopeRulings` ledger is supplied.
+   When `scopeRulings` is present, apply the rules below to **each** entry (its own
+   `answer`, `answeredBy` and decided `question`), not just the latest: rulings given
+   sequentially for different closing issues are all live, so never re-raise an issue
+   whose material scope an `operator` entry already decided. Each ruling applies **only**
+   to its own entry's issue and material scope: it never clears another closing issue.
+   The entry's `issue` field is only a bare number, so never match on it alone — two
+   repositories can share an issue number. Match the fully-qualified `owner/repo#N` named
+   in the entry's decided `question` (its `Affected issue` field when present, never an issue
+   merely mentioned in the evidence or context) against the closing reference, comparing the
+   `owner/repo` part case-insensitively (a local `#N`
+   means this PR's repository), as well as its material scope; a ruling for one
+   repository never clears an issue in another. Evaluate every closing reference independently, then
+   aggregate into **one** verdict: `scopeBlocked: true` when **any** closing issue has a
+   **confirmed** delivery gap not covered by an `operator` ruling **that permits closing it** (a
+   ruling that the issue must stay open never clears a confirmed gap while its closing keyword
+   remains); only when no closing issue is blocked, if some issue's
+   delivery is only **uncertain**, apply the uncertainty policy below (`scopeUncertain`) instead
+   of blocking; `scopeBlocked: false` (with no uncertainty) only when **every** closing issue is
+   either fully delivered or covered by an `operator` ruling that permits closing it.
+   - **Where the decided question lives.** A `scopeRulings` ledger entry carries a bare
+     `answer` and its decided question in its own `question` field — read the affected issue
+     and material scope from that field. Only the legacy `scopeAnswer` has the decided question
+     appended after its answer as a **"Ruling context"** block. Either way it is the exact scope
+     question the answer decided (affected issue, undelivered remainder, material evidence). The ruling applies
      **only** to that issue and that material scope. If the PR now closes a different issue,
      or the remainder/evidence has materially changed, the ruling does **not** cover it —
      escalate again with the typed request (step 6).

@@ -187,6 +187,10 @@
       "handler": "workers/liveness-check/worker.ts"
     },
     {
+      "taskType": "pr.scope-rulings",
+      "handler": "workers/scope-rulings/worker.ts"
+    },
+    {
       "taskType": "pr.workspace-fault",
       "handler": "workers/workspace-fault/worker.ts"
     },

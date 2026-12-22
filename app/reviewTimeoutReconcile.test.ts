@@ -28,6 +28,7 @@ const RESPONSES: Record<string, Output> = {
   "pr.progress-check": { progressed: true, huskRetries: 0, huskRetry: false, ciRed: false, prGone: "" },
   "pr.converge-gate": { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: false },
   "senior:scope-classify": { scopeBlocked: false, scopeBlockReason: "" },
+  "pr.scope-rulings": {},
   "pr.finalize": {},
   "pr.persist-escalation": { escalated: true },
   "pr.answer-escalation": {},

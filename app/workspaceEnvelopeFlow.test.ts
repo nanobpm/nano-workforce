@@ -56,6 +56,7 @@ async function boot(responses: Record<string, Responder>) {
     "pr.converge-gate": () => ({ convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false }),
     "senior:adversarial-review": () => ({ adversarialFindings: "", adversarialSummary: "clean" }),
     "senior:scope-classify": () => ({ scopeBlocked: false, scopeBlockReason: "" }),
+    "pr.scope-rulings": () => ({}),
     "pr.finalize": () => ({}),
     "lock.acquire": () => ({ lockGranted: true }),
     "lock.release": () => ({}),

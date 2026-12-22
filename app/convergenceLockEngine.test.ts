@@ -40,6 +40,7 @@ const STUBS: Record<string, Output> = {
   "pr.progress-check": { progressed: true },
   "pr.converge-gate": { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false },
   "senior:scope-classify": { scopeBlocked: false, scopeBlockReason: "" },
+  "pr.scope-rulings": {},
   "pr.persist-escalation": { escalated: true },
   "pr.answer-escalation": {},
   "pr.arm-merge": {},

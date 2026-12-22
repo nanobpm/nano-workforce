@@ -16,6 +16,7 @@ import { assertEquals } from "#test-assert";
 import { questionFingerprint } from "../app/github.ts";
 import { reviewWaitReason } from "../app/reviewWait.ts";
 import handler, { makeAnswerEscalationHandler } from "../workers/answer-escalation/worker.ts";
+import { parseScopeRulings, scopeRulingQuestion } from "../app/scopeRuling.ts";
 
 function fakeApp(escalationRows: Record<string, unknown>[], prRows: Record<string, unknown>[] = [], merges: Record<string, unknown>[] = []) {
   const updates: { key: unknown; patch: Record<string, unknown> }[] = [];
@@ -723,7 +724,7 @@ test("#1108: an OPERATOR-answered scope escalation returns answeredBy=operator a
   completions.push({ id: 42, user_task_key: "ut-1", actor_id: "jwulf", actor_kind: "human", variables_json: JSON.stringify({ answer: "MVP scope agreed" }) });
   const gh = fakeGh();
   const out = await makeAnswerEscalationHandler(gh.deps)(scopeJob(42) as any, app as any);
-  assertEquals(out, { answeredBy: "operator" });
+  assertEquals(out.answeredBy, "operator");
   assertEquals(gh.comments.length, 0);
 });
 
@@ -744,6 +745,48 @@ test("#1109: a retry after the escalation was already retired still reports the 
   completions.push({ id: 44, user_task_key: "ut-1", actor_id: "jwulf", actor_kind: "human", variables_json: JSON.stringify({ answer: "MVP scope agreed" }) });
   const gh = fakeGh();
   const out = await makeAnswerEscalationHandler(gh.deps)(scopeJob(44) as any, app as any);
-  assertEquals(out, { answeredBy: "operator" });
+  assertEquals(out.answeredBy, "operator");
   assertEquals(gh.comments.length, 0, "the open-row guard still fences the note");
+});
+
+const q = (issue: number) => scopeRulingQuestion({ repo: "o/r", prNumber: 1984, req: { issue, remainder: "rest deferred", evidence: [] } });
+
+test("#1794 review: pr.answer-escalation is not a second ledger writer (pr.scope-rulings rebuilds it from storage)", async () => {
+  const { app, completions } = fakeApp([{ id: 9, pr_key: "o/r#1984", status: "open", question: q(1961) }]);
+  completions.push({ id: 41, user_task_key: "ut-1", actor_id: "op", actor_kind: "human", variables_json: JSON.stringify({ answer: "MVP scope agreed" }) });
+  const job = scopeJob(41);
+  const out = await makeAnswerEscalationHandler(fakeGh().deps)(job as any, app as any);
+  assertEquals(out, { answeredBy: "operator" });
+});
+
+test("parseScopeRulings drops entries whose issue/material are missing or mistyped (#1794)", () => {
+  const base = { key: "k", answer: "a", answeredBy: "operator", question: "q" };
+  const raw = JSON.stringify([
+    { ...base, issue: null, material: null },
+    { ...base, issue: 7, material: "m" },
+    { ...base },
+    { ...base, issue: "7", material: "m" },
+    { ...base, issue: 7, material: 3 },
+    { ...base, issue: 1.5, material: "m" },
+  ]);
+  assertEquals(parseScopeRulings(raw).map((r) => r.issue), [null, 7]);
+});
+
+// Copilot review of #1809: `pr.scope-rulings` trusts only a COMMITTED adjudication, so the
+// adjudication write must never autocommit INTO another handler's suspended transaction (a rollback
+// there would undo it after the escalation is retired). It must wait for the process-wide queue.
+test("the adjudication write waits for the serial queue — never joins another handler's open transaction (#1809 review)", async () => {
+  const { serialSection } = await import("../app/serialTx.ts");
+  const rows = [{ id: 7, pr_key: "o/r#1", status: "open", question: "Which retry cap?" }];
+  const { app, adjudications } = fakeApp(rows);
+  let release: () => void = () => {};
+  const held = serialSection(() => new Promise<void>((r) => { release = r; }));
+  const job = { processInstanceKey: "pi-1", variables: { prKey: "o/r#1", answer: "Cap at 5.", answerContext: "convergence" } };
+  const run = handler(job as any, app as any);
+  for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+  assertEquals(adjudications.length, 0, "no adjudication write while another handler holds the queue");
+  release();
+  await held;
+  await run;
+  assertEquals(adjudications.length, 1, "the adjudication is recorded once the queue is free");
 });

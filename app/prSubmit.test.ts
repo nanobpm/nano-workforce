@@ -11,7 +11,7 @@ import { repoEnvelopeVars } from "./repoEnvelope.ts";
 import { MAX_ACK_RETRIES, MAX_ADVERSARIAL_PASSES, MAX_ROUNDS, PERSISTED_MAX_ROUNDS } from "./serviceConfig.ts";
 import { assert, assertEquals, assertRejects } from "#test-assert";
 import { test } from "node:test";
-import { adoptHead, adoptLoop, captureConvergeOnly, captureRoot, captureVars, memOpen, memTable, withGithubHead, withGithubOff } from "../test/serviceHarness.ts";
+import { adoptHead, adoptLoop, captureConvergeOnly, captureRoot, captureVars, memOpen, memTable, rollbackOnThrow, withGithubHead, withGithubOff } from "../test/serviceHarness.ts";
 
 
 
@@ -337,7 +337,7 @@ test("re-submit rolls back (cancels) the new instance when the adjudication rese
       // dependency registration — but the double must still offer it (registerDependencies runs
       // its DELETE+INSERTs through `tx` since the round-3 atomicity fix).
       tx: async (fn: (q: { query: () => Promise<any[]>; exec: (sql: string, params?: any[]) => Promise<{ changed: number }> }) => Promise<unknown>) =>
-        fn({
+        rollbackOnThrow(stores, () => fn({
           query: async () => stores.pr_dependencies.rows,
           exec: async (sql: string, params: any[] = []) => {
             if (/^DELETE FROM "pr_dependencies" WHERE "pr_key" = \?$/.test(sql)) return { changed: 0 };
@@ -348,7 +348,7 @@ test("re-submit rolls back (cancels) the new instance when the adjudication rese
             if (/"repo_locks"/.test(sql)) return { changed: 0 };
             throw new Error(`unexpected tx exec sql: ${sql}`);
           },
-        }),
+        })),
     });
     const data = { table: withTrackingViews((name: string, key: string) => memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)), open: failingOpen } as any;
     const cancelled: string[] = [];
@@ -2093,21 +2093,19 @@ test("submitPr rollback never restores a stale fresh_head_run_head over a concur
       pr_adjudications: { rows: [], key: "id" },
       pr_dependencies: { rows: [], key: "pr_key" },
     };
-    const open = () => {
-      const real = memOpen(stores);
-      return {
-        ...real,
-        exec: async (sql: string, ...rest: unknown[]) => {
-          if (/DELETE FROM "pr_adjudications"/.test(sql)) {
-            // A nudge completes for the new head while the submission is in flight.
-            stores.pull_requests.rows[0].fresh_head_run_head = "new-head";
-            throw new Error("boom: reset failed");
-          }
-          return (real as any).exec(sql, ...rest);
-        },
+    // A step AFTER the reopen commits fails (persisting the auto-resolve source), and a nudge for the new
+    // head completed just before it — a committed concurrent write the rollback must not clobber.
+    const mem = withTrackingViews((name: string, key: string) => memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key));
+    const table = (name: string, key: string) => {
+      const t = mem(name, key);
+      if (name !== "auto_resolve_escalations_sources") return t;
+      const boom = () => {
+        stores.pull_requests.rows[0].fresh_head_run_head = "new-head";
+        return Promise.reject(new Error("boom: source persist failed"));
       };
+      return { ...t, insert: boom, update: boom };
     };
-    const data = { table: withTrackingViews((name: string, key: string) => memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)), open } as any;
+    const data = { table, open: () => memOpen(stores) } as any;
     const engine = {
       createInstance: async () => ({ processInstanceKey: "PI-CONV-1" }),
       cancelInstance: async () => {},
@@ -2187,6 +2185,49 @@ test("submitPr handoffFrom: a failed reset restores the prior owner so the hand-
     const retry = await submitPr(data, engine, parsed, [], undefined, false, null, false, false, true, "PI-MERGE");
     assertEquals((retry as any).alreadyRunning, undefined, "the retried hand-off re-enters convergence");
     assertEquals(stores.pull_requests.rows[0].process_key, "PI-CONV-2");
+  });
+});
+
+// PR #1809 review: the adjudication reset commits atomically WITH the owner publication, so a step that
+// fails AFTER that commit (here: persisting the auto-resolve source) must restore BOTH the prior owner and
+// the prior owner's saved rulings — the restored run must never silently lose its adjudications.
+test("submitPr: a failure after the reopen commits restores the prior owner AND its adjudications (#1809)", async () => {
+  await withGithubOff(async () => {
+    const PR_KEY = "owner/repo#83";
+    const ruling = { id: 7, pr_key: PR_KEY, question_fingerprint: "fp-a", answer: "close it", adjudicated_by: "op", adjudicated_kind: "human", adjudicated_at: "t", invalidated_at: null, source_completion_id: null };
+    const stores: Record<string, { rows: any[]; key: string }> = {
+      pull_requests: {
+        rows: [{ pr_key: PR_KEY, repo: "owner/repo", number: 83, url: "https://github.com/owner/repo/pull/83", title: "t", status: "waiting_merge", current_round: 4, process_key: "PI-MERGE" }],
+        key: "pr_key",
+      },
+      escalations: { rows: [], key: "id" },
+      pr_adjudications: { rows: [{ ...ruling }, { ...ruling, id: 8, pr_key: "owner/repo#84" }], key: "id" },
+      pr_dependencies: { rows: [], key: "pr_key" },
+    };
+    const mem = withTrackingViews((name: string, key: string) => memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key));
+    const table = (name: string, key: string) => {
+      const t = mem(name, key);
+      if (name !== "auto_resolve_escalations_sources") return t;
+      const boom = () => Promise.reject(new Error("boom: source persist failed"));
+      return { ...t, insert: boom, update: boom };
+    };
+    const data = { table, open: () => memOpen(stores) } as any;
+    const cancelled: string[] = [];
+    const engine = {
+      createInstance: async () => ({ processInstanceKey: "PI-CONV-1" }),
+      cancelInstance: async (i: { processInstanceKey: string }) => {
+        cancelled.push(i.processInstanceKey);
+      },
+    } as any;
+    const parsed = { repo: "owner/repo", number: 83, url: "https://github.com/owner/repo/pull/83", prKey: PR_KEY };
+    await assertRejects(() => submitPr(data, engine, parsed, [], undefined, false, null, false, false, true, "PI-MERGE"));
+    assertEquals(cancelled, ["PI-CONV-1"]);
+    const row = stores.pull_requests.rows[0];
+    assertEquals(row.process_key, "PI-MERGE", "the prior owner is restored");
+    assertEquals(row.status, "waiting_merge");
+    const kept = stores.pr_adjudications.rows.filter((r) => r.pr_key === PR_KEY);
+    assertEquals(kept, [ruling], "the prior owner's saved rulings are restored with its ownership");
+    assertEquals(stores.pr_adjudications.rows.filter((r) => r.pr_key === "owner/repo#84").length, 1, "another PR's rulings are untouched");
   });
 });
 

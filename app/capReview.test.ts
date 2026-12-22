@@ -36,6 +36,7 @@ const DEFAULTS: Record<string, Responder> = {
   "pr.finalize": { finalizeStatus: "converged" },
   "pr.persist-escalation": { escalated: true },
   "pr.answer-escalation": {},
+  "pr.scope-rulings": {},
 };
 
 const VARS: Record<string, unknown> = {

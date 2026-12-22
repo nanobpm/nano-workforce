@@ -20,6 +20,7 @@ import {
   completeEscalationAsAgent,
   completeEscalationAutoApplied,
   completeEscalationAsHuman,
+  CompletionFenceLostError,
   completeUserTaskAttributed,
   escalationFormId,
   latestCompletion,
@@ -29,6 +30,7 @@ import {
   type TaskCompletion,
   validateEscalationVariables,
 } from "./agentCompletion.ts";
+import { serialSection } from "./serialTx.ts";
 
 /** A minimal in-memory `Table<T>`: AUTOINCREMENT ids on insert, structural `find`, `get`, `update`. */
 function memTable(rows: any[], key: string) {
@@ -667,6 +669,66 @@ test("reverting a FIRST-HAND agent completion tombstones the adjudication it pro
   );
 });
 
+test("the ledger insert is queued behind an open serialTx and lands BEFORE the engine resume (#1809 review)", async () => {
+  // A ledger insert issued while another handler's transaction is suspended would join it and be rolled
+  // back with it AFTER the engine already resumed with its id — a record-answer could then attribute an
+  // operator ruling to a completion that no longer exists. Hold the serial queue and prove neither the
+  // insert nor the resume happens until it is released.
+  const stores = { task_completions: { rows: [] as any[], key: "id" } };
+  const data = memData(stores);
+  const order: string[] = [];
+  const engine = {
+    completeUserTask: () => {
+      order.push(`resume rows=${stores.task_completions.rows.length}`);
+      return Promise.resolve();
+    },
+  } as any;
+  let release!: () => void;
+  const held = serialSection(() => new Promise<void>((r) => { release = r; }));
+  const done = completeUserTaskAttributed(
+    data,
+    engine,
+    { userTaskKey: "ut-1", elementId: "feature-escalation", variables: { resolution: "answer", answer: "x" } },
+    { kind: "human", id: "op" },
+  );
+  await new Promise((r) => setTimeout(r, 10));
+  const pendingRows = stores.task_completions.rows.length;
+  const pendingOrder = order.length;
+  release();
+  await held;
+  await done;
+  await serialSection(() => Promise.resolve()); // drain the queue before asserting
+  assertEquals(pendingRows, 0, "the insert waits for the held transaction to finish");
+  assertEquals(pendingOrder, 0, "the engine is not resumed while the insert is pending");
+  assertEquals(order, ["resume rows=1"], "the committed ledger row exists before the engine resumes");
+});
+
+test("a fence lost while the ledger insert is queued writes nothing and never resumes the engine (#1809 review)", async () => {
+  const stores = { task_completions: { rows: [] as any[], key: "id" } };
+  const data = memData(stores);
+  let resumed = false;
+  const engine = { completeUserTask: () => { resumed = true; return Promise.resolve(); } } as any;
+  let release!: () => void;
+  const held = serialSection(() => new Promise<void>((r) => { release = r; }));
+  let alive = true;
+  const done = completeUserTaskAttributed(
+    data,
+    engine,
+    { userTaskKey: "ut-1", elementId: "feature-escalation", variables: { resolution: "answer", answer: "x" } },
+    { kind: "human", id: "op" },
+    { live: () => alive },
+  ).then(() => "ok", (e) => e);
+  await new Promise((r) => setTimeout(r, 10));
+  alive = false;
+  release();
+  await held;
+  const outcome = await done;
+  await serialSection(() => Promise.resolve()); // drain the queue before asserting
+  assert(outcome instanceof CompletionFenceLostError, "the queued insert re-checks the fence");
+  assertEquals(stores.task_completions.rows.length, 0);
+  assertEquals(resumed, false);
+});
+
 test("the ledger rolls back when the engine completion fails (never claims a completion that did not happen)", async () => {
   const stores = { task_completions: { rows: [] as any[], key: "id" } };
   const data = memData(stores);
@@ -688,6 +750,35 @@ test("the ledger rolls back when the engine completion fails (never claims a com
   }
   assert(threw instanceof Error && /engine rejected/.test(threw.message), "the engine failure propagates");
   assertEquals(stores.task_completions.rows.length, 0, "the attribution row was rolled back on failure");
+});
+
+test("the rejected-completion cleanup is queued behind an open serialTx, never joining it (#1809 review)", async () => {
+  const stores = { task_completions: { rows: [] as any[], key: "id" } };
+  const data = memData(stores);
+  let release!: () => void;
+  let held!: Promise<void>;
+  const engine = {
+    completeUserTask: () => {
+      // Another handler opens a transaction while the engine call is in flight.
+      held = serialSection(() => new Promise<void>((r) => { release = r; }));
+      return Promise.reject(new Error("engine rejected the completion"));
+    },
+  } as any;
+  const done = completeUserTaskAttributed(
+    data,
+    engine,
+    { userTaskKey: "ut-1", elementId: "feature-escalation", variables: { resolution: "answer", answer: "x" } },
+    { kind: "agent", id: "bot" },
+  ).then(() => "ok", (e) => e);
+  await new Promise((r) => setTimeout(r, 10));
+  const pendingRows = stores.task_completions.rows.length;
+  release();
+  await held;
+  const outcome = await done;
+  await serialSection(() => Promise.resolve()); // drain the queue before asserting
+  assertEquals(pendingRows, 1, "the cleanup waits for the held transaction instead of running inside it");
+  assert(outcome instanceof Error && /engine rejected/.test(outcome.message));
+  assertEquals(stores.task_completions.rows.length, 0, "the rejected row is removed once the queue reaches it");
 });
 
 test("a human completion is NOT reversible (it is already the authority)", async () => {

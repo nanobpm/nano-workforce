@@ -32,7 +32,7 @@ import { ISSUE_LABELLING_REVIEW_ELEMENT } from "./issueLabelling.ts";
 import { withMergePolicyLock } from "./mergePolicyLock.ts";
 import { RELEASE_APPROVAL_ELEMENT, releaseApprovalRejection } from "./releaseGate.ts";
 import { mayAutoReplayAdjudication } from "./scopeDecision.ts";
-import { serialTx } from "./serialTx.ts";
+import { serialSection, serialTx } from "./serialTx.ts";
 import { TRIAGE_REVIEW_ELEMENT, TRIAGE_REVIEW_FORM } from "./triage.ts";
 import { ACP_PERMISSION_ELEMENT, EMPTY_PLAN_ELEMENT, ISSUE_CLAIM_ESCALATION_ELEMENT, LOCK_DRAIN_ESCALATION_ELEMENT, PR_MERGE_APPROVAL_ELEMENT, PR_WAIT_ANSWER_ELEMENT, PR_WAIT_MERGE_ANSWER_ELEMENT, READINESS_ESCALATION_ELEMENT, READINESS_ESCALATION_PF_ELEMENT, userTasks } from "./userTasks.ts";
 
@@ -484,6 +484,8 @@ export const RESERVED_COMPLETION_VARIABLES: readonly string[] = [
   "scopePending",
   "scopeAnswer",
   "scopeAnsweredBy",
+  "scopeRulings",
+  "nextScopeRulings",
   "scopeFixRound",
   "answeredBy",
   "completedUserTaskKey",
@@ -543,7 +545,14 @@ export async function completeUserTaskAttributed(
   // per-task enrichment deadline) must not write the ledger or complete the engine task late.
   const live = opts?.live ?? (() => true);
   if (!live()) throw new CompletionFenceLostError();
-  const id = await taskCompletions(data).insert({
+  // Queued through the process-wide serial queue BEFORE the engine resume (#1809 review): the insert
+  // autocommits and can never join (and be rolled back with) another handler's suspended `serialTx`
+  // transaction, so the resumed token's `completedCompletionId` always names a COMMITTED ledger row.
+  const id = await serialSection(() => {
+    // Re-check liveness INSIDE the queue (#1809 review): the wait behind another transaction can
+    // outlast the fence, so a lost poller must not write the ledger or resume the engine late.
+    if (!live()) throw new CompletionFenceLostError();
+    return taskCompletions(data).insert({
     user_task_key: userTaskKey,
     process_instance_key: target.processInstanceKey ?? null,
     element_id: target.elementId ?? null,
@@ -560,6 +569,7 @@ export async function completeUserTaskAttributed(
     reverted_note: null,
     reverted_at: null,
     created_at: now(),
+  });
   });
   const completionId = Number(id);
   // A follow-up review completion always carries all three decision lists (issue #1259 review): an
@@ -599,8 +609,11 @@ export async function completeUserTaskAttributed(
     // flight, and that reverted row is the operator's veto (review r4991208087) — deleting it would let
     // a later reconcile re-attribute and replay the acknowledgement. One atomic statement, no
     // read-then-delete window.
+    // Queued through the SAME serial queue as the insert (#1809 review): an autocommitted DELETE issued
+    // while another handler's `serialTx` is open would join that transaction, and its rollback would
+    // RESTORE the rejected row — leaving the ledger claiming a completion the engine never took.
     try {
-      await data.open().exec(`DELETE FROM "task_completions" WHERE "id" = ? AND "reverted" = 0`, [completionId]);
+      await serialSection(() => data.open().exec(`DELETE FROM "task_completions" WHERE "id" = ? AND "reverted" = 0`, [completionId]));
     } catch {
       // swallow — never let a rollback failure mask the original engine error
     }

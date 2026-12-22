@@ -191,9 +191,24 @@ export function memOpen(stores: Record<string, { rows: any[]; key: string }>, op
           throw new Error(`unexpected tx exec sql: ${sql}`);
         },
       };
-      return fn(q);
+      return rollbackOnThrow(stores, () => fn(q));
     },
   };
+}
+
+/** Run `fn` as a transaction over the in-memory stores: a throw UNDOES every write it made (PR #1809
+ *  review), as a real SQLite rollback would — so a test never observes a failed tx's partial writes. */
+export async function rollbackOnThrow<T>(stores: Record<string, { rows: any[]; key: string }>, fn: () => Promise<T>): Promise<T> {
+  const saved = Object.entries(stores).map(([, s]) => [s.rows, structuredClone(s.rows)] as const);
+  try {
+    return await fn();
+  } catch (err) {
+    for (const [rows, copy] of saved) {
+      rows.length = 0;
+      rows.push(...copy);
+    }
+    throw err;
+  }
 }
 
 export function withGithubOff(run: () => Promise<void>): Promise<void> {
