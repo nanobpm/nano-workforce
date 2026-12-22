@@ -122,7 +122,7 @@ import {
 } from "../../app/operatorFeedback.ts";
 import { parsePr } from "../../app/prParse.ts";
 import { prsTracking } from "../../app/prSubmit.ts";
-import { advanceGeneration, endAssessmentWaitRow, readinessWaitKeyFor, transitionWithReadinessWait } from "../../app/readinessWait.ts";
+import { advanceGeneration, endAssessmentWaitRow } from "../../app/readinessWait.ts";
 import { ORPHANED_STATUS } from "../../app/reconcile.ts";
 import { isReviewMissingOrStale } from "../../app/reviewWait.ts";
 import { serialSection } from "../../app/serialTx.ts";
@@ -216,6 +216,67 @@ export function unverifiableNullReason(transportProblem: string | null): string 
   return transportProblem ? `${BLOCK_UNVERIFIABLE} Cause: ${transportProblem}` : BLOCK_UNVERIFIABLE;
 }
 
+/** Issue #1881: whether a PR conflicts with its base. `null` = unreadable. */
+export type ConflictReader = (repo: string, prNumber: number) => Promise<boolean | null>;
+
+/** The round brief for a parked closer-look PR that conflicts with its base (issue #1881). */
+export const CONFLICT_ROUND_BRIEF =
+  "\n\n---\n\n## Merge conflict with the base branch\n\nThis PR conflicts with its base branch. Bring it up to date with the base using the conflict strategy above, resolve every conflict, and push. Do not change the PR's scope.";
+
+/** Issue #1881: the outcome of a same-head gate pass after the closer-look escalation was answered.
+ * `round` — start an agent round (operator feedback, or a conflict with the base); `escalate` — raise a
+ * new human escalation. `null` = a read was unverifiable (fail closed). */
+export type AnsweredEscalationStep = { kind: "round"; out: Out } | { kind: "escalate" };
+
+export async function afterAnsweredEscalation(
+  deps: { readOperatorFeedback?: OperatorFeedbackReader; readConflicting?: ConflictReader },
+  repo: string,
+  prNumber: number,
+  threads: FeedbackThread[],
+): Promise<AnsweredEscalationStep | null> {
+  if (deps.readOperatorFeedback) {
+    const feedback = await deps.readOperatorFeedback(repo, prNumber, threads);
+    if (feedback === null) return null;
+    if (feedback.length > 0) {
+      return {
+        kind: "round",
+        out: {
+          convergeBlocked: true,
+          convergeBlockReason: `Convergence blocked: operator feedback posted after the closer-look escalation was answered (${feedback.map((f) => f.label).join("; ")}). Address it in a review round.`,
+          convergeAckOnly: true,
+          reviewStale: false,
+          operatorFeedbackBrief: renderOperatorFeedbackBrief(feedback),
+        },
+      };
+    }
+  }
+  if (deps.readConflicting) {
+    const conflicting = await deps.readConflicting(repo, prNumber);
+    if (conflicting === null) return null;
+    if (conflicting) {
+      return {
+        kind: "round",
+        out: {
+          convergeBlocked: true,
+          convergeBlockReason: "Convergence blocked: the PR conflicts with its base branch — resolving the conflict in a review round.",
+          convergeAckOnly: true,
+          reviewStale: false,
+          operatorFeedbackBrief: CONFLICT_ROUND_BRIEF,
+        },
+      };
+    }
+  }
+  return { kind: "escalate" };
+}
+
+/** Issue #1881: the note a re-raised closer-look escalation carries — which answer was given and that
+ * the round that followed changed nothing on this head. */
+export function answeredEscalationNote(answer: unknown, head: string): string {
+  const text = typeof answer === "string" ? answer.trim().replace(/\s+/g, " ").slice(0, 500) : "";
+  const given = text !== "" ? `the answer "${text}"` : "an answer";
+  return ` This verdict was already escalated for head ${head.slice(0, 12)} and ${given} was given, but the round that followed pushed no commit — the head and the verdict are unchanged, so this is a new escalation.`;
+}
+
 /** Build the handler with injectable GitHub readers. The default export binds the real readers;
  * tests inject stubs. Fails CLOSED — any unreadable/errored state blocks convergence. */
 export function makeHandler(deps: {
@@ -230,6 +291,9 @@ export function makeHandler(deps: {
   readThread?: (threadId: string) => Promise<ReviewThread | null>;
   /** Omitted ⇒ no operator-feedback read (unit fixtures); the bound default handler wires the real one. */
   readOperatorFeedback?: OperatorFeedbackReader;
+  /** Issue #1881: true when the PR conflicts with its base (`DIRTY`), false when not, null when
+   * unreadable. Omitted ⇒ never conflicting (unit fixtures); the bound handler wires the real read. */
+  readConflicting?: ConflictReader;
   /** PR conversation comments (issue #1037: the `nano-assessment: accept <sha>` marker). */
   readComments?: (repo: string, prNumber: number) => Promise<IssueComment[] | null>;
   /** Issue #1052: carry an acceptance across merge-only heads. Omitted ⇒ exact-head only (unit fixtures). */
@@ -255,28 +319,6 @@ export function makeHandler(deps: {
    * the PR row exists, both identities are present and equal, and the run is not terminal. Unlike
    * {@link ownsRun} it never fails open on a missing identity. Omitted ⇒ falls back to `ownsRun`. */
   ownsRunLive?: (app: Parameters<AppJobHandler<In, Out>>[1], prKey: string, processInstanceKey: string | null) => Promise<boolean>;
-  /** Park the PR row for the assessment-aware wait (issue #1176): `waiting_review` with
-   * `waiting_since = cutoff`, so the poller scans it and publishes `readiness-ready` on an accept
-   * comment, a new head, or a new verdict. FENCED to the run: returns false (and writes nothing) when
-   * `processInstanceKey` no longer owns the PR row — a superseded run's gate must not park the
-   * replacement run's row nor persist an 'awaiting' record for it. Omitted ⇒ no-op, parked (unit fixtures). */
-  parkForAssessment?: (
-    app: Parameters<AppJobHandler<In, Out>>[1],
-    prKey: string,
-    cutoff: string,
-    processInstanceKey: string | null,
-    /** The per-wait `readiness-ready` correlation key to arm (issue #1407); "" ⇒ legacy `prKey`. */
-    waitKey: string,
-    /** Shared delivery-generation fence (#1593 review): this job's own (monotonic) key. The park
-     * advances `last_progress_job_key` to it, so progress-check and the gate share ONE generation; an
-     * older delivery of either worker resuming after the process moved on is fenced out, and a
-     * duplicate of an already-released park is a no-op. `undefined` ⇒ unfenced (no job key). */
-    stamp?: { jobKey: string },
-    /** The 'awaiting' record this park persists (#1593 review). An implementation that commits it
-     * ATOMICALLY with the park returns `"recorded"`; any other truthy result leaves the write to the
-     * gate's {@link closerLook} store. */
-    record?: CloserLookState,
-  ) => Promise<boolean | "recorded">;
   /** Take the PR row OFF the assessment wait (issue #1176 review): `converging`, fenced to the run
    * like {@link parkForAssessment}. Called whenever a gate pass ends an 'awaiting' record, so a pass
    * that routes to an agent round (operator feedback, a fix) never leaves the row `waiting_review`
@@ -327,8 +369,6 @@ export function makeHandler(deps: {
   const deferredClear = new WeakSet<object>();
   // Set by `inner` when an escalation record must wait for a successful generation finalisation (#1593 review).
   const pendingRecord = new WeakMap<object, CloserLookState>();
-  /** Thrown when a same-head park was fenced out by an already-completed generation (#1593 review). */
-  const PARK_FENCED_OUT = "the assessment wait was fenced out by an already-completed delivery of this gate job, so no wait was armed — re-check the PR and reply to resume the loop.";
   const inner: AppJobHandler<In, Out> = async (job, app) => {
     const pik = job.processInstanceKey == null ? null : String(job.processInstanceKey);
     // The ONE fenced write path for the closer-look record: every mutation re-checks ownership first.
@@ -560,39 +600,31 @@ export function makeHandler(deps: {
           // ASSESSMENT-AWARE WAIT (issue #1176): the token parks on `gw-assessment-wait` and returns
           // STRAIGHT to this gate on an accept comment, a new head or a new verdict — never through an
           // agent round.
+          // NO TASKLESS PARK (issue #1881): a same-head pass after the escalation was raised means the
+          // token came BACK from that escalation — a human answered it and the round that followed
+          // pushed nothing. Parking here left the run with no open task and never read operator
+          // guidance. Instead: trusted operator feedback starts a round with it in the prompt; a PR that
+          // conflicts with its base goes to the conflict-resolution round; otherwise a NEW escalation is
+          // raised saying which answer was given and that the round changed nothing. The gate is never
+          // re-entered while an escalation is open, so an unanswered escalation is still raised once.
+          let answeredNote = "";
           if (!autoAccepted && store && nextCloserLookStep(closerState, headSha) === "already-escalated") {
-            const cutoff = readCutoff;
-            // Issue #1407: arm a per-wait `readiness-ready` key (deterministic in this job, so a
-            // redelivery re-arms the same one) — a delayed publish for an earlier wait can't release it.
-            const waitKey = job.jobKey ? readinessWaitKeyFor(closerKey, job.jobKey) : "";
-            const out = {
-              convergeBlocked: false,
-              convergeBlockReason: "",
-              convergeAckOnly: false,
-              reviewStale: false,
-              assessmentPending: true,
-              reviewWaitCutoff: cutoff,
-              operatorFeedbackBrief: "",
-              ...(waitKey !== "" ? { readinessWaitKey: waitKey } : {}),
-            };
-            // Park the row FIRST, then persist phase 'awaiting' (the poller's release key) with the result
-            // for replay: a crash between the two re-runs both on redelivery instead of replaying unparked.
-            const record: CloserLookState = { phase: "awaiting", head: headSha, jobKey: job.jobKey, result: JSON.stringify(out), ...(pik !== null ? { owner: pik } : {}) };
-            const parked = deps.parkForAssessment
-              ? await deps.parkForAssessment(app, closerKey, cutoff, pik, waitKey, job.jobKey ? { jobKey: String(job.jobKey) } : undefined, record)
-              : true;
-            // Superseded run: touch nothing durable — its token lives in a terminated instance.
-            if (parked === true) store.write(closerKey, record);
-            // FENCED OUT WHILE STILL OWNING THE RUN (#1593 review): a sibling delivery of this job (or a
-            // newer job) already committed a NON-park outcome and advanced the generation, so no wait was
-            // armed. Returning `assessmentPending` would park the token on a key nothing will ever publish
-            // while the row sits outside the poller's scan — fail CLOSED instead: the engine rejects this
-            // completion when the sibling's won; otherwise the block routes to a human, never a silent wedge.
-            // EVERY rejected park fails closed (#1593 review): an ownership probe that errors must not turn a
-            // rejected park back into `assessmentPending` on an unarmed key.
-            else if (parked === false)
-              return { convergeBlocked: true, convergeBlockReason: `Convergence blocked: ${PARK_FENCED_OUT}`, convergeAckOnly: false, reviewStale: false };
-            return out;
+            const step = await afterAnsweredEscalation(deps, ghRepo, ghNumber, threadsRead);
+            if (step === null) return await nullReadBlock();
+            if (step.kind === "round") {
+              // A superseded delivery must never dispatch a round against the replacement run's branch
+              // (PR #1882 review): recheck live ownership and route a lost owner through persist-escalation.
+              if (!(await ownsLive(closerKey))) {
+                return {
+                  convergeBlocked: true,
+                  convergeBlockReason: `Convergence blocked: ${SUPERSEDED_GATE_REASON}`,
+                  convergeAckOnly: false,
+                  reviewStale: false,
+                };
+              }
+              return step.out;
+            }
+            answeredNote = answeredEscalationNote(job.variables.lastEscalationAnswer, headSha);
           }
           if (autoAccepted || accepted) {
             // The acceptance comment is on the PR: reconcile a still-pending decision row (its comment's
@@ -641,7 +673,7 @@ export function makeHandler(deps: {
                 verdict: reviewVerdictExcerpt(review.body),
                 channel: "comment",
                 conflicts: acceptance.kind === "conflicts" ? acceptance : null,
-              })} Do NOT dispatch a fix round for this verdict.${autoNote}`,
+              })} Do NOT dispatch a fix round for this verdict.${answeredNote}${autoNote}`,
               convergeAckOnly: false,
               reviewStale: false,
             };
@@ -1073,29 +1105,6 @@ const handler = makeHandler({
     return owner === null || processInstanceKey === null || String(owner) === processInstanceKey;
   },
   ownsRunLive: ownsRunLive,
-  parkForAssessment: async (app, prKey, cutoff, processInstanceKey, waitKey, stamp, record) => {
-    // Same ownership fence as progress-check's commit (fail open only when either key is absent),
-    // checked ATOMICALLY with the park and the key arm/clear (#1593 review): a stale job can never
-    // overwrite — or, on the legacy keyless branch, delete — a replacement run's armed key. The
-    // generation fence is SHARED with progress-check: this park advances `last_progress_job_key`, so
-    // an older progress-check delivery can't overwrite it either, and vice versa.
-    // The 'awaiting' record commits in the SAME transaction (#1593 review): never an autocommitted write
-    // outside the queue that could join — and roll back with — another handler's transaction.
-    const held = await transitionWithReadinessWait(
-      app.data,
-      prKey,
-      { owner: processInstanceKey, ...(stamp ? { stamp } : {}) },
-      waitKey,
-      {
-        status: "waiting_review",
-        waiting_since: cutoff,
-        ...(stamp ? { last_progress_job_key: stamp.jobKey } : {}),
-        updated_at: cutoff,
-      },
-      record ? (q) => writeCloserLookIn(q, prKey, record) : undefined,
-    );
-    return held && record ? "recorded" : held;
-  },
   endAssessmentRow: async (app, prKey, processInstanceKey, waitKey, stamp, record) => {
     // Fence, row exit, key cleanup and record demotion are ONE transaction (#1593 review).
     const held = await endAssessmentWaitRow(app.data, prKey, processInstanceKey, waitKey, stamp, record ? (q) => demoteAssessmentWaitIn(q, prKey, record.parkedJobKey, record.state) : undefined);
@@ -1109,6 +1118,10 @@ const handler = makeHandler({
   readReview: defaultReadReview,
   readHeadSha: defaultReadHead,
   readOperatorFeedback: defaultReadOperatorFeedback,
+  readConflicting: async (repo, prNumber) => {
+    const state = await fetchPrState(repo, prNumber, process.env.GITHUB_TOKEN ?? "");
+    return state === null ? null : state.mergeStateStatus === "DIRTY";
+  },
   readComments: (repo, prNumber) => listIssueComments(repo, prNumber, process.env.GITHUB_TOKEN ?? ""),
   carry: {
     reader: (repo, prNumber) => githubAssessmentCarryReader(repo, prNumber, process.env.GITHUB_TOKEN ?? ""),
