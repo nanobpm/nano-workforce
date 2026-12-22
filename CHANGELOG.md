@@ -1,3 +1,9 @@
+## [0.333.1](https://github.com/nanobpm/nano-workforce/compare/v0.333.0...v0.333.1) (2026-12-22)
+
+### Bug Fixes
+
+* **convergence:** detect review churn from review threads, not round summaries ([#1873](https://github.com/nanobpm/nano-workforce/issues/1873)) ([6070054](https://github.com/nanobpm/nano-workforce/commit/60700541fe118e482bde31e1e546fe574e38f8a2)), closes [#1869](https://github.com/nanobpm/nano-workforce/issues/1869)
+
 ## [0.333.0](https://github.com/nanobpm/nano-workforce/compare/v0.332.0...v0.333.0) (2026-12-22)
 
 ### Features
