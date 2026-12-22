@@ -1320,20 +1320,27 @@ export function classifyCopilotReview(
   const deadAfterMs = opts.deadAfterMs ?? COPILOT_REVIEW_DEAD_AFTER_MS;
   const ts = (e: TimelineEvent) => Date.parse(e.created_at ?? e.submitted_at ?? "") || 0;
   const forCopilot = (e: TimelineEvent) => isCopilot(e.requested_reviewer?.login) || /copilot/i.test(e.requested_reviewer?.login ?? "");
+  // GitHub timestamps have whole-second precision, so a withdrawal and its re-request can share one.
+  // Break ties by timeline order (the timeline is chronological): keep (ts, index) and compare both.
+  type At = readonly [number, number];
+  const zero: At = [0, -1];
+  const later = (a: At, b: At): boolean => a[0] > b[0] || (a[0] === b[0] && a[1] > b[1]);
   let started = 0;
   let reviewed = 0;
-  let requested = 0;
-  let removed = 0;
-  for (const e of events) {
-    if (e.event === "copilot_work_started") started = Math.max(started, ts(e));
-    else if (e.event === "reviewed" && /copilot/i.test(e.user?.login ?? "")) reviewed = Math.max(reviewed, ts(e));
-    else if (e.event === "review_requested" && forCopilot(e)) requested = Math.max(requested, ts(e));
-    else if (e.event === "review_request_removed" && forCopilot(e)) removed = Math.max(removed, ts(e));
-  }
+  let requestedAt: At = zero;
+  let removedAt: At = zero;
+  events.forEach((e, i) => {
+    const at: At = [ts(e), i];
+    if (e.event === "copilot_work_started") started = Math.max(started, at[0]);
+    else if (e.event === "reviewed" && /copilot/i.test(e.user?.login ?? "")) reviewed = Math.max(reviewed, at[0]);
+    else if (e.event === "review_requested" && forCopilot(e)) requestedAt = later(at, requestedAt) ? at : requestedAt;
+    else if (e.event === "review_request_removed" && forCopilot(e)) removedAt = later(at, removedAt) ? at : removedAt;
+  });
+  const requested = requestedAt[0];
   if (started > 0 && started > reviewed && started >= requested) {
     return { kind: nowMs - started >= deadAfterMs ? "dead" : "running", sinceMs: started };
   }
-  if (requested > 0 && requested > reviewed && requested > removed && requested > started) {
+  if (requested > 0 && requested > reviewed && later(requestedAt, removedAt) && requested > started) {
     return { kind: nowMs - requested >= startWindowMs ? "stuck-pending" : "pending", sinceMs: requested };
   }
   return { kind: "idle" };

@@ -6,11 +6,13 @@ import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import { type CopilotReviewState, classifyCopilotReview, copilotReviewInFlight, type TimelineEvent } from "./github.ts";
 import type { PullRequest } from "./prSubmit.ts";
+import { isReviewWaitOpen, reviewWaitReason } from "./reviewWait.ts";
 import {
   COPILOT_REVIEW_RECOVERIES_PER_HEAD,
   describeCopilotReviewState,
   maybeRerequestReview,
   REVIEW_RECOVERED_OUTCOME,
+  REVIEW_RECOVERY_UNAVAILABLE_OUTCOME,
   type ReviewNudgeOps,
   recoverStuckCopilotReview,
 } from "./reviewStage.ts";
@@ -66,18 +68,21 @@ function memData() {
   return { data: { table } as never, merges, updates };
 }
 
-function fakeGithub(events: TimelineEvent[], opts: { conflicted?: boolean } = {}) {
+function fakeGithub(events: TimelineEvent[], opts: { conflicted?: boolean; withdrawFails?: "null" | "throw"; unavailable?: boolean } = {}) {
   const calls = { withdraw: 0, request: 0 };
   const stuck = {
     readState: async (_r: string, _n: number, nowMs: number): Promise<CopilotReviewState> => classifyCopilotReview(events, nowMs),
     conflicted: async () => opts.conflicted ?? false,
-    withdraw: async () => {
+    withdraw: async (): Promise<"removed" | null> => {
       calls.withdraw++;
+      if (opts.withdrawFails === "throw") throw new Error("HTTP 500");
+      if (opts.withdrawFails === "null") return null;
       events.push({ event: "review_request_removed", created_at: new Date().toISOString(), requested_reviewer: { login: BOT } });
+      return "removed";
     },
     request: async () => {
       calls.request++;
-      return "requested" as const;
+      return opts.unavailable ? ("unavailable" as const) : ("requested" as const);
     },
     head: async () => "abc123",
   };
@@ -142,4 +147,44 @@ test("#1914: recoveries are capped per head, then left to the escalation", async
 test("#1914: the escalation detail names the state", () => {
   assertEquals(describeCopilotReviewState(classifyCopilotReview(DIED, at("2026-12-22T20:05:00Z"))).includes("never posted a review"), true);
   assertEquals(describeCopilotReviewState(classifyCopilotReview(STUCK_PENDING, at("2026-12-22T20:10:00Z"))).includes("never started"), true);
+});
+
+test("#1914 classify: a withdrawal and re-request sharing one timestamp are ordered by timeline position", () => {
+  const T = "2026-12-22T20:00:00Z";
+  const removed = { event: "review_request_removed", created_at: T, requested_reviewer: { login: "Copilot" } };
+  const requested = { event: "review_requested", created_at: T, requested_reviewer: { login: "Copilot" } };
+  // withdraw then re-request (the recovery's order): the replacement is open
+  assertEquals(classifyCopilotReview([...STUCK_PENDING, removed, requested], at("2026-12-22T20:01:00Z")).kind, "pending");
+  assertEquals(classifyCopilotReview([...STUCK_PENDING, removed, requested], at("2026-12-22T20:10:00Z")).kind, "stuck-pending");
+  // re-request then withdraw: the request is gone
+  assertEquals(classifyCopilotReview([...STUCK_PENDING, requested, removed], at("2026-12-22T20:10:00Z")).kind, "idle");
+});
+
+for (const mode of ["null", "throw"] as const) {
+  test(`#1914: a failed withdrawal (${mode}) stops recovery before any request or budget spend`, async () => {
+    const { data, merges } = memData();
+    const { stuck, calls } = fakeGithub([...DIED], { withdrawFails: mode });
+    const r = await recoverStuckCopilotReview(data, "o/r#1", "o/r", 1, "abc123", stuck, at("2026-12-22T20:05:00Z"));
+    assertEquals(r.action, "failed");
+    assertEquals(calls, { withdraw: 1, request: 0 });
+    assertEquals(merges.length, 0);
+  });
+}
+
+test("#1914: a successful recovery keeps the review wait open; an unavailable one does not but is capped", async () => {
+  const { data, merges } = memData();
+  const { stuck } = fakeGithub([...DIED]);
+  await recoverStuckCopilotReview(data, "o/r#1", "o/r", 1, "abc123", stuck, at("2026-12-22T20:05:00Z"));
+  const rows = merges.map((m) => ({ id: Number(m.id), outcome: String(m.outcome), detail: String(m.detail) }));
+  assertEquals(isReviewWaitOpen(rows), true);
+  assertEquals(reviewWaitReason(rows), "waiting_review");
+
+  const u = memData();
+  const g = fakeGithub([...DIED], { unavailable: true });
+  const t = at("2026-12-22T20:05:00Z");
+  for (let i = 0; i < COPILOT_REVIEW_RECOVERIES_PER_HEAD; i++) await recoverStuckCopilotReview(u.data, "o/r#1", "o/r", 1, "abc123", g.stuck, t);
+  assertEquals(u.merges[0].outcome, REVIEW_RECOVERY_UNAVAILABLE_OUTCOME);
+  const urows = u.merges.map((m) => ({ id: Number(m.id), outcome: String(m.outcome) }));
+  assertEquals(isReviewWaitOpen(urows), false);
+  assertEquals((await recoverStuckCopilotReview(u.data, "o/r#1", "o/r", 1, "abc123", g.stuck, t)).action, "capped");
 });

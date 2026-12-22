@@ -360,3 +360,18 @@ test("#1470 reconcile: the re-request transport gets only the remaining shared b
   }), { deadlineMs: 200, nowMs: () => t });
   assertEquals(got, 140);
 });
+
+test("#1914 reconcile: a row consumed or superseded during the review-state read never yields a stale no-review verdict", async () => {
+  const mutations: Array<(row: Record<string, unknown>) => void> = [
+    (r) => { r.status = "converging"; },
+    (r) => { r.process_key = "999"; },
+  ];
+  for (const mutate of mutations) {
+    const { data, rows } = memData({ ...waiting(), process_key: "111" });
+    const v = await reconcileReviewTimeout(data, "o/r#1", reads({
+      reviewPending: async () => true,
+      reviewState: async () => { mutate(rows[0]); return { kind: "running", sinceMs: 0 }; },
+    }), { processInstanceKey: 111 });
+    assertEquals(v.detail.includes("Copilot review running"), false, v.detail);
+  }
+});
