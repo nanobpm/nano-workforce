@@ -93,6 +93,8 @@ async function run(prState: { merged: boolean; state: string }, opts: Opts = {})
     const json = (b: unknown, status = 200) => Promise.resolve(new Response(JSON.stringify(b), { status }));
     // The merge wake's closing-issues GraphQL read (issue #1808) is a read, not a mutation.
     if (method !== "GET" && !u.endsWith("/graphql")) posts.push(`${method} ${u}`);
+    // Issue #1914: an empty (readable) timeline — no stuck Copilot request to recover.
+    if (u.includes(`/issues/${NUMBER}/timeline`)) return json([]);
     if (u.includes(`/pulls/${NUMBER}/requested_reviewers`)) return method === "GET" ? json({ users: [] }) : json({}, 201);
     if (u.includes(`/pulls/${NUMBER}/reviews`) && opts.reviewsFail) return json({ message: "bad gateway" }, 502);
     if (u.includes(`/pulls/${NUMBER}/reviews`)) return json(opts.reviews ?? []); // default: review requested, none arrived

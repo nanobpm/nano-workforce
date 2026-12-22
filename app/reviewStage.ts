@@ -779,6 +779,13 @@ export async function maybeRerequestReview(
         console.log(`[poller] ${what} -> withdrew and re-requested Copilot review (${r.action}) on ${pr.pr_key}`);
         return;
       }
+      if (r.action === "failed" || r.action === "unknown" || r.action === "unregistered") {
+        // A failed withdrawal, an unreadable timeline/conflict check, or a replacement request that did
+        // not register: never fall through to a plain POST (it would bypass the recovery safeguards), and
+        // leave the cooldown unspent so the next pass re-checks.
+        console.warn(`[poller] ${what} on ${pr.pr_key}; stuck-review recovery ${r.action} — retrying next pass`);
+        return;
+      }
       if (r.action === "capped") {
         await prs(data).update(pr.pr_key, { last_nudge_at: now() });
         console.warn(`[poller] ${what} on ${pr.pr_key}; recovery cap reached for this head — leaving it to the review-wait escalation`);
@@ -838,6 +845,8 @@ export interface StuckReviewOps {
   /** `"removed"` on success; `null`/throw = the withdrawal failed and recovery must stop. */
   withdraw(repo: string, number: number): Promise<"removed" | null>;
   request(repo: string, number: number): Promise<"requested" | "unavailable" | null>;
+  /** Did the replacement request REGISTER (pending reviewer or running review)? Unreadable = false. */
+  registered(repo: string, number: number): Promise<boolean>;
 }
 
 export function defaultStuckReviewOps(token: string): StuckReviewOps {
@@ -850,12 +859,21 @@ export function defaultStuckReviewOps(token: string): StuckReviewOps {
     },
     withdraw: (repo, n) => removeCopilotReviewer(repo, n, token),
     request: (repo, n) => requestCopilotReview(repo, n, token, opts),
+    registered: (repo, n) =>
+      reviewRequestRegistered(
+        {
+          hasPending: (r, num) => hasPendingCopilotReviewer(r, num, token, opts),
+          inFlight: (r, num) => isCopilotReviewInFlight(r, num, token, opts),
+        },
+        repo,
+        n,
+      ),
   };
 }
 
 export { REVIEW_RECOVERED_OUTCOME, REVIEW_RECOVERY_UNAVAILABLE_OUTCOME };
 
-export type StuckReviewAction = "none" | "unknown" | "conflicted" | "capped" | "retried" | "unavailable" | "failed";
+export type StuckReviewAction = "none" | "unknown" | "conflicted" | "capped" | "retried" | "unavailable" | "failed" | "unregistered";
 
 /** Human-readable name of a stuck state, for logs, audit rows and escalation questions. */
 export function describeCopilotReviewState(state: CopilotReviewState | null): string {
@@ -913,14 +931,23 @@ export async function recoverStuckCopilotReview(
   if (withdrawn !== "removed") return { action: "failed", state };
   const res = await ops.request(repo, number).catch(() => null);
   if (res === null) return { action: "failed", state };
-  await audit.insert({
-    pr_key: prKey,
-    outcome: res === "requested" ? REVIEW_RECOVERED_OUTCOME : REVIEW_RECOVERY_UNAVAILABLE_OUTCOME,
-    method: "review-request",
-    detail: `poller withdrew and re-requested a ${state.kind} Copilot review (${describeCopilotReviewState(state)}) -> ${res}${marker ? ` ${marker}` : ""}`,
-    at: new Date(nowMs).toISOString(),
-  });
-  return { action: res === "requested" ? "retried" : "unavailable", state };
+  // Verify the replacement registered (issue #1470's check) before counting it as a recovery: an
+  // unregistered ask is still recorded (so the per-head cap bounds repeats) but under the NON-wait
+  // outcome, and reported as `unregistered` so callers never spend the cooldown on it.
+  const registered = res === "requested" ? await ops.registered(repo, number).catch(() => false) : false;
+  const action: StuckReviewAction = res === "unavailable" ? "unavailable" : registered ? "retried" : "unregistered";
+  // Serialised through the process-wide queue: an autocommitted insert must never join (and be rolled
+  // back with) another handler's suspended transaction — the GitHub I/O above stays outside it.
+  await serialSection(() =>
+    audit.insert({
+      pr_key: prKey,
+      outcome: action === "retried" ? REVIEW_RECOVERED_OUTCOME : REVIEW_RECOVERY_UNAVAILABLE_OUTCOME,
+      method: "review-request",
+      detail: `poller withdrew and re-requested a ${state.kind} Copilot review (${describeCopilotReviewState(state)}) -> ${res}${action === "unregistered" ? " (unregistered)" : ""}${marker ? ` ${marker}` : ""}`,
+      at: new Date(nowMs).toISOString(),
+    }),
+  );
+  return { action, state };
 }
 
 /** Is a dependency PR merged? Prefer our own tracked row (cheap, authoritative once we've
@@ -1026,7 +1053,13 @@ export async function ensureHeadReviewRequested(
     console.log(`[poll] ${describeCopilotReviewState(recovery.state)} -> withdrew and re-requested Copilot review on ${prKey}`);
     return recovery.action;
   }
-  if (recovery.action === "conflicted" || recovery.action === "capped") {
+  if (
+    recovery.action === "conflicted" ||
+    recovery.action === "capped" ||
+    recovery.action === "failed" ||
+    recovery.action === "unknown" ||
+    recovery.action === "unregistered"
+  ) {
     console.warn(`[poll] ${describeCopilotReviewState(recovery.state)} on ${prKey} (${recovery.action}) — not re-requesting`);
     return "skipped";
   }

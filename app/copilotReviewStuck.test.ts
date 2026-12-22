@@ -68,11 +68,13 @@ function memData() {
   return { data: { table } as never, merges, updates };
 }
 
-function fakeGithub(events: TimelineEvent[], opts: { conflicted?: boolean; withdrawFails?: "null" | "throw"; unavailable?: boolean } = {}) {
+function fakeGithub(events: TimelineEvent[], opts: { conflicted?: boolean | null; withdrawFails?: "null" | "throw"; unavailable?: boolean; unregistered?: boolean; unreadable?: boolean } = {}) {
   const calls = { withdraw: 0, request: 0 };
   const stuck = {
-    readState: async (_r: string, _n: number, nowMs: number): Promise<CopilotReviewState> => classifyCopilotReview(events, nowMs),
-    conflicted: async () => opts.conflicted ?? false,
+    readState: async (_r: string, _n: number, nowMs: number): Promise<CopilotReviewState | null> =>
+      opts.unreadable ? null : classifyCopilotReview(events, nowMs),
+    conflicted: async () => (opts.conflicted === undefined ? false : opts.conflicted),
+    registered: async () => !opts.unregistered,
     withdraw: async (): Promise<"removed" | null> => {
       calls.withdraw++;
       if (opts.withdrawFails === "throw") throw new Error("HTTP 500");
@@ -187,4 +189,36 @@ test("#1914: a successful recovery keeps the review wait open; an unavailable on
   const urows = u.merges.map((m) => ({ id: Number(m.id), outcome: String(m.outcome) }));
   assertEquals(isReviewWaitOpen(urows), false);
   assertEquals((await recoverStuckCopilotReview(u.data, "o/r#1", "o/r", 1, "abc123", g.stuck, t)).action, "capped");
+});
+
+// PR #1915 review: a failed/unknown/unregistered recovery must never fall through to a plain POST, and
+// must not spend the nudge cooldown.
+for (const [name, events, opts] of [
+  ["failed withdrawal", DIED, { withdrawFails: "null" }],
+  ["unreadable timeline", DIED, { unreadable: true }],
+  ["unreadable conflict check", DIED, { conflicted: null }],
+  ["unregistered replacement", DIED, { unregistered: true }],
+] as const) {
+  test(`#1914 convergence: ${name} returns without a fallback POST or cooldown spend`, async () => {
+    const { data, updates } = memData();
+    const g = fakeGithub([...events], opts);
+    g.ops.hasPending = async () => false;
+    let plainPosts = 0;
+    g.ops.request = async () => {
+      plainPosts++;
+      return "requested";
+    };
+    await maybeRerequestReview(data, pr, "", g.ops, 1000, at("2026-12-22T20:05:00Z"));
+    assertEquals(plainPosts, 0);
+    assertEquals(updates.length, 0);
+  });
+}
+
+test("#1914: an unregistered replacement counts toward the cap but never opens a review wait", async () => {
+  const { data, merges } = memData();
+  const { stuck } = fakeGithub([...DIED], { unregistered: true });
+  const r = await recoverStuckCopilotReview(data, "o/r#1", "o/r", 1, "abc123", stuck, at("2026-12-22T20:05:00Z"));
+  assertEquals(r.action, "unregistered");
+  assertEquals(merges[0].outcome, REVIEW_RECOVERY_UNAVAILABLE_OUTCOME);
+  assertEquals(isReviewWaitOpen(merges.map((m) => ({ id: Number(m.id), outcome: String(m.outcome) }))), false);
 });
