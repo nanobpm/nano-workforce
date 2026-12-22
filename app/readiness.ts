@@ -1326,17 +1326,82 @@ async function enrichClosingPrStates(
   env: Record<string, string | undefined>,
   payload: unknown,
   issueRepo: string,
-): Promise<void> {
-  if (!isRecord(payload)) return;
+): Promise<boolean> {
+  if (!isRecord(payload)) return false;
+  let complete = true;
   for (const r of closingRefs(payload)) {
     if (str(r.state).trim() !== "") continue;
     const ref = closingRefTarget(r, issueRepo);
-    if (ref === null) continue;
+    if (ref === null) {
+      complete = false;
+      continue;
+    }
     const out = await exec.run(prStateCommand(ref.repo, String(ref.number)), env);
-    if (out.code !== 0) continue;
-    const pr = parseJson(out.stdout);
-    if (isRecord(pr)) r.state = str(pr.state);
+    const pr = out.code === 0 ? parseJson(out.stdout) : undefined;
+    if (isRecord(pr) && str(pr.state).trim() !== "") r.state = str(pr.state);
+    else complete = false;
   }
+  return complete;
+}
+
+/** The `gh pr view` read of the issues a PR declares it closes (issue #1884). */
+export function prClosingIssuesCommand(repo: string, number: string): string {
+  return `gh pr view ${shellQuote(number)} --repo ${shellQuote(repo)} --json ${shellQuote("closingIssuesReferences")}`;
+}
+
+/** The outcome of looking for a merged PR that replaced a closed-unmerged one (issue #1884). */
+export type ReplacementLookup =
+  | { kind: "found"; ref: string; repo: string; pr: PrObservation }
+  | { kind: "none" }
+  | { kind: "unreadable"; detail: string };
+
+/** Issue #1884: the awaited PR was closed unmerged. Look for a MERGED PR that closed one of the issues
+ * the closed PR referenced — the replacement that delivered the same scope. A failed or garbled GitHub
+ * read is `unreadable` (keep waiting), never `none`: an unreadable response is not proof that no
+ * replacement exists. */
+export async function findMergedReplacement(
+  exec: ProbeExec,
+  env: Record<string, string | undefined>,
+  repo: string,
+  number: string,
+): Promise<ReplacementLookup> {
+  const out = await exec.run(prClosingIssuesCommand(repo, number), env);
+  if (out.code !== 0) return { kind: "unreadable", detail: "gh pr view (closing issues) failed" };
+  const j = parseJson(out.stdout);
+  if (!isRecord(j) || !Array.isArray(j.closingIssuesReferences)) return { kind: "unreadable", detail: "closing issues read malformed" };
+  for (const raw of j.closingIssuesReferences) {
+    // A malformed entry is an unreadable response, not proof of "no replacement" (#1885 review).
+    if (!isRecord(raw)) return { kind: "unreadable", detail: "closing issue entry malformed" };
+    const n = Number(raw.number);
+    if (!Number.isInteger(n) || n <= 0) return { kind: "unreadable", detail: "closing issue entry has no number" };
+    const r = isRecord(raw.repository) ? raw.repository : undefined;
+    const owner = r && isRecord(r.owner) ? str(r.owner.login).trim() : "";
+    const name = r ? str(r.name).trim() : "";
+    const issueRepo = owner !== "" && name !== "" ? `${owner}/${name}` : repo;
+    const iv = await exec.run(issueViewCommand(issueRepo, String(n)), env);
+    if (iv.code !== 0) return { kind: "unreadable", detail: `gh issue view ${issueRepo}#${n} failed` };
+    const payload = parseJson(iv.stdout);
+    if (!isRecord(payload) || str(payload.state).trim() === "" || !Array.isArray(payload.closedByPullRequestsReferences)) {
+      return { kind: "unreadable", detail: `issue ${issueRepo}#${n} read malformed` };
+    }
+    if (!matchIssue({ issueState: "completed" }, payload).ready) continue;
+    if (!(await enrichClosingPrStates(exec, env, payload, issueRepo))) {
+      return { kind: "unreadable", detail: `closing PR state read for ${issueRepo}#${n} failed` };
+    }
+    const m = matchIssue({ issueState: "closed-by-pr-merged" }, payload, issueRepo);
+    const closing = m.bind?.closingPr;
+    if (!m.ready || closing === undefined) continue;
+    const target = parsePrTarget(closing);
+    if (!target || (target.repo === repo && target.number === number)) continue;
+    const pv = await exec.run(prViewCommand(target.repo, target.number), env);
+    if (pv.code !== 0) return { kind: "unreadable", detail: `gh pr view ${closing} failed` };
+    const pj = parseJson(pv.stdout);
+    if (!isRecord(pj) || str(pj.state).trim() === "") return { kind: "unreadable", detail: `pr ${closing} read malformed` };
+    const obs = parsePrView(pj);
+    if (!obs.merged) continue;
+    return { kind: "found", ref: closing, repo: target.repo, pr: obs };
+  }
+  return { kind: "none" };
 }
 
 /** The `owner/repo` of a GitHub PR URL (`https://github.com/owner/repo/pull/N`), else "". */
@@ -1512,9 +1577,32 @@ export async function probeOnce(
       // ready while the PR run is red. Shared transport logic with the merge loop, over the
       // injected executor.
       await enrichPrViewEvents(exec, env, ref.repo, ref.number, payload);
-      const pr = parsePrView(payload);
-      if (probe.match?.prState === "released") return probeReleased(probe.match, pr, ref.repo, exec, env);
-      return matchPr(probe.match, pr);
+      let pr = parsePrView(payload);
+      let prRepo = ref.repo;
+      let replacementPr: string | null = null;
+      const want = probe.match?.prState ?? "merged";
+      if (pr.state === "closed" && (want === "merged" || want === "released")) {
+        // Issue #1884: the awaited PR was closed WITHOUT merging. Polling it can never go green, so
+        // either adopt the merged PR that closed its issue (a replacement) or raise it now.
+        const replacement = await findMergedReplacement(exec, env, ref.repo, ref.number);
+        if (replacement.kind === "unreadable") return { ready: false, detail: `pr: ${replacement.detail} (not ready)` };
+        if (replacement.kind === "none") {
+          throw new ProbeUnobservableError(
+            `pr: awaited PR ${ref.repo}#${ref.number} was closed without merging and no merged replacement PR closed its issue — ` +
+              "bind a replacement PR, reopen it and retry to keep waiting, or cancel the run",
+          );
+        }
+        pr = replacement.pr;
+        prRepo = replacement.repo;
+        replacementPr = replacement.ref;
+      }
+      const res = want === "released" ? await probeReleased(probe.match ?? { prState: "released" }, pr, prRepo, exec, env) : matchPr(probe.match, pr);
+      if (replacementPr === null || !res.ready) return res;
+      return {
+        ...res,
+        detail: `${res.detail} via replacement ${replacementPr} (awaited ${ref.repo}#${ref.number} closed unmerged)`,
+        bind: { ...(res.bind ?? {}), pr: replacementPr },
+      };
     }
     case "issue": {
       // GitHub truth only (never nwf lineage) — the gate opens however the issue landed (nwf,

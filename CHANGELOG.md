@@ -1,3 +1,15 @@
+## [0.333.5](https://github.com/nanobpm/nano-workforce/compare/v0.333.4...v0.333.5) (2026-12-22)
+
+### Bug Fixes
+
+* **delivery:** resolve waits on closed-unmerged PRs and settle completed orphaned graphs ([#1885](https://github.com/nanobpm/nano-workforce/issues/1885)) ([848b34c](https://github.com/nanobpm/nano-workforce/commit/848b34cc0fb152dfc3b3a0ad89ddafa5e0fe8d5c)), closes [#1884](https://github.com/nanobpm/nano-workforce/issues/1884)
+
+## [0.333.4](https://github.com/nanobpm/nano-workforce/compare/v0.333.3...v0.333.4) (2026-12-22)
+
+### Bug Fixes
+
+* **convergence:** re-escalate an answered closer-look instead of parking the run taskless ([#1882](https://github.com/nanobpm/nano-workforce/issues/1882)) ([49b2a81](https://github.com/nanobpm/nano-workforce/commit/49b2a8129d87f3eba6d8c4f64e48aec419d1265b)), closes [#1881](https://github.com/nanobpm/nano-workforce/issues/1881)
+
 ## [0.333.3](https://github.com/nanobpm/nano-workforce/compare/v0.333.2...v0.333.3) (2026-12-22)
 
 ### Bug Fixes
