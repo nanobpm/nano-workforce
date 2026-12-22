@@ -392,9 +392,17 @@ test("PR 1906 review: the slice link write is queued, so another handler's rolle
       }
     },
   };
+  let started: () => void = () => {};
+  const begun = new Promise<void>((r) => {
+    started = r;
+  });
   const held = serialTx(src, async () => {
+    started();
     await gate;
   });
+  // Invoke the writer only once the transaction is OPEN, so an unqueued insert would join it and be
+  // rolled back with it — removing the queue makes this test fail.
+  await begun;
   const write = recordSliceProcess(data as never, "CELL7", "o/r#7", "t1");
   await new Promise((r) => setTimeout(r, 10));
   release();
