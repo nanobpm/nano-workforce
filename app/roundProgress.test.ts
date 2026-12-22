@@ -259,7 +259,7 @@ async function makeUnderTest(
     prKey: string,
     processInstanceKey: string | null | undefined,
   ) => Promise<{ roundNo: number; at: string | null; priorRun?: boolean }[]>,
-  readEscalations?: (prKey: string) => Promise<{ askedAt: string | null; answeredAt: string | null }[]>,
+  readEscalations?: (prKey: string) => Promise<{ askedAt: string | null; answeredAt: string | null; question?: string | null }[]>,
 ) {
   const { makeHandler } = await import("../workers/progress-check/worker.ts");
   // Default the self-heal OFF (always `{ healed: false }`) so the existing escalation tests keep
@@ -1943,4 +1943,52 @@ test("waitingOnReviewedHead / waitingRerunRoute (#1880)", () => {
   assertEquals(waitingRerunRoute(null, "h"), "rerun");
   assertEquals(waitingRerunRoute("g", "h"), "rerun");
   assertEquals(waitingRerunRoute("h", "h"), "escalate");
+});
+
+// ── After churn (issue #1871) ────────────────────────────────────────────────
+
+test("progress-check: a SECOND churn on the same file asks simplify / stated limit / split — no plain retry (#1871)", async () => {
+  const file = "src/core/redact.ts";
+  const { churnQuestion } = await import("./roundChurn.ts");
+  // The earlier churn escalation on this file was answered before the new window (Jan 1..4).
+  const earlier = { askedAt: "2025-12-20T00:00:00Z", answeredAt: "2025-12-21T00:00:00Z", question: churnQuestion(file, 4, 9) };
+  const handler = await makeUnderTest(async () => "sha-2", async () => true, undefined, async () => churnHistory(4, file), undefined, async () => [earlier]);
+  const { app } = fakeApp({ last_round_head: "sha-1" });
+  const out = await handler(
+    { processInstanceKey: "pik", variables: { prKey: "o/r#1", status: "addressed", repo: "o/r", prNumber: 1, round: 9, huskRetries: 0 } } as any,
+    app as any,
+  );
+  assertEquals(out.noProgressReason, "churn");
+  const q = String(out.noProgressQuestion);
+  assertStringIncludes(q, "ALREADY churned");
+  assertStringIncludes(q, "SIMPLIFY");
+  assertStringIncludes(q, "ACCEPT A STATED LIMIT");
+  assertStringIncludes(q, "SPLIT the rest into a follow-up issue");
+  // An earlier churn on ANOTHER file keeps the first-churn question.
+  const other = await makeUnderTest(async () => "sha-2", async () => true, undefined, async () => churnHistory(4, file), undefined, async () => [
+    { ...earlier, question: churnQuestion("src/other.ts", 4, 9) },
+  ]);
+  const out2 = await other(
+    { processInstanceKey: "pik", variables: { prKey: "o/r#1", status: "addressed", repo: "o/r", prNumber: 1, round: 9, huskRetries: 0 } } as any,
+    fakeApp({ last_round_head: "sha-1" }).app as any,
+  );
+  assert(!String(out2.noProgressQuestion).includes("ALREADY churned"), "first churn on this file");
+});
+
+test("progress-check: a finding answered as outside a stated limit does not start a churn escalation (#1871)", async () => {
+  const file = "src/core/redact.ts";
+  const h = churnHistory(4, file);
+  const comments = [
+    ...h.comments.map((c, i) => ({ ...c, id: i + 1 })),
+    { path: file, commit: "head-4", createdAt: "2026-01-04T01:00:00Z", author: "pr-author", isReply: true, id: 99, inReplyTo: 4, scopeLimit: true },
+  ];
+  const handler = await makeUnderTest(async () => "sha-2", async () => true, undefined, async () => ({ prAuthor: "pr-author", comments }));
+  const { app, updates } = fakeApp({ last_round_head: "sha-1" });
+  const out = await handler(
+    { processInstanceKey: "pik", variables: { prKey: "o/r#1", status: "addressed", repo: "o/r", prNumber: 1, round: 6, huskRetries: 0 } } as any,
+    app as any,
+  );
+  assertEquals(out.progressed, true);
+  assertEquals(out.noProgressReason, undefined);
+  assertEquals(updates.at(-1)!.patch.status, "waiting_review");
 });

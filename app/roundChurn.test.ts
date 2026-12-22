@@ -9,6 +9,7 @@ import {
   CHURN_WINDOW,
   churnQuestion,
   detectChurn,
+  isScopeLimitBody,
   type ReviewFinding,
   type ReviewFindingHistory,
   reviewedHeads,
@@ -171,4 +172,43 @@ test("detectChurn: canonical nano-ack roots are not findings, even under a non-P
   assertEquals(comments[0].isAck, true);
   assertEquals(detectChurn(hist(comments)).churning, false);
   assertEquals(toReviewFinding({ body: "nano-ack: src/a.ts:12" }).isAck, false);
+});
+
+// ── After churn (issue #1871) ────────────────────────────────────────────────
+
+test("a repeat churn on a file an earlier answered escalation named asks the changed question", () => {
+  const h = hist([1, 2, 3, 4].map((i) => finding(`r-${i}`, "src/x.ts")));
+  const first = detectChurn(h);
+  assertEquals(first.repeat, false);
+  assertStringIncludes(String(first.question), "defer the remaining findings");
+  const again = detectChurn(h, CHURN_WINDOW, 0, new Set(["src/x.ts"]));
+  assert(again.churning && again.repeat === true);
+  const q = String(again.question);
+  assert(q.startsWith("Convergence is not converging:"), "keeps the churn prefix (ruling classification)");
+  for (const s of ["SIMPLIFY", "ACCEPT A STATED LIMIT", "SPLIT the rest into a follow-up issue", "ALREADY churned"]) assertStringIncludes(q, s);
+  assert(!q.includes("accept the residual findings as non-blocking"), "no plain retry/accept-as-is option");
+  assertEquals(detectChurn(h, CHURN_WINDOW, 0, new Set(["src/other.ts"])).repeat, false, "another file is a first churn");
+  assertEquals(churnQuestion("a.ts", 4, 5, true).includes("`a.ts`"), true);
+});
+
+test("a finding declined as outside a stated limit is not a churn finding", () => {
+  const comments: ReviewFinding[] = [];
+  for (let i = 1; i <= 4; i++) {
+    comments.push(finding(`h-${i}`, "src/x.ts", { id: i * 10 }));
+    if (i === 4) comments.push(finding(`h-${i}`, "src/x.ts", { id: 41, isReply: true, inReplyTo: 40, author: "pr-author", scopeLimit: true }));
+  }
+  assertEquals(detectChurn(hist(comments)).churning, false, "head 4's only finding is out of scope, so the window breaks");
+  const inside = comments.map((c) => ({ ...c, scopeLimit: false }));
+  assertEquals(detectChurn(hist(inside)).churning, true, "inside the limit, the finding counts as before");
+});
+
+test("isScopeLimitBody needs a line starting with the marker and a cited limit", () => {
+  assert(isScopeLimitBody("nano-scope-limit: threat model excludes local attackers (issue body)\n<!-- nano-agent -->"));
+  assert(isScopeLimitBody("Thanks.\n  NANO-SCOPE-LIMIT: out of scope per R12"));
+  assert(!isScopeLimitBody("> nano-scope-limit: quoted"));
+  assert(!isScopeLimitBody("see nano-scope-limit: mid-sentence"));
+  assert(!isScopeLimitBody("nano-scope-limit:   "));
+  assert(!isScopeLimitBody(null));
+  const f = toReviewFinding({ id: 7, in_reply_to_id: 3, path: "a.ts", body: "nano-scope-limit: out of scope" });
+  assertEquals([f.id, f.inReplyTo, f.scopeLimit], [7, 3, true]);
 });

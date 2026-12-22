@@ -260,7 +260,35 @@ export function designRulingsBrief(history: readonly DesignRuling[]): string {
     "",
     ...live.map(describe),
     ...(replaced.length > 0 ? ["", `Replaced (history only — do not follow): ${replaced.join(", ")}`] : []),
+    ...classModeBrief(live),
   ].join("\n");
+}
+
+/** The heading of the class-mode section (issue #1871) — a fixed string tests and prompts key on. */
+export const CLASS_MODE_HEADING = "## Class mode — address the class of defect, not single findings";
+
+/** Pure: the class-mode lines added to the rulings brief once a churn escalation has been answered
+ *  (issue #1871). After churn, patching each reported form only feeds the reviewer more to find, so the
+ *  round must name the defect class and either remove it by design or state the limit it accepts. Empty
+ *  when no live ruling is a churn ruling. */
+export function classModeBrief(live: readonly DesignRuling[]): string[] {
+  const churn = live.filter((r) => r.kind === "churn");
+  if (churn.length === 0) return [];
+  const files = [...new Set(churn.map((r) => r.file).filter((f): f is string => f !== null))];
+  const where = files.length > 0 ? ` (churned: ${files.map((f) => `\`${f}\``).join(", ")})` : "";
+  return [
+    "",
+    CLASS_MODE_HEADING,
+    "",
+    `A churn escalation on this PR was answered${where}, so this round runs in CLASS mode. Before editing:`,
+    "1. State the CLASS of defect behind the recent findings (the shared cause, not the individual reported forms).",
+    "2. Either REMOVE the class by design (so no further form of it can exist), or ACCEPT A LIMIT: state the",
+    "   limit (threat model / scope boundary) and why it is acceptable.",
+    "Patching only the reported form is NOT a valid result. Record both in your `summary` on lines of their own:",
+    "`Defect class: <the class>` and `Choice: removed — <how>` or `Choice: accepted limit — <the limit and why>`.",
+    "A later finding outside an accepted limit is answered by a reply citing the limit (a line starting",
+    "`nano-scope-limit: <the limit>`) and its thread resolved — it does not need another fix.",
+  ];
 }
 
 /** The heading that delimits the rulings section on an escalation question. */
