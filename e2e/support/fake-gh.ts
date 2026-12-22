@@ -11,7 +11,7 @@
 //     lagging replica (a delayed or stale read).
 //
 // Run by a generated `gh` shell shim (`installFakeGh`), never directly.
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
 export interface FakeGhEvent {
@@ -44,7 +44,11 @@ export function readFakeGhState(path: string): FakeGhState {
 }
 
 export function writeFakeGhState(path: string, s: FakeGhState): void {
-  writeFileSync(path, JSON.stringify(s));
+  // Atomic: a concurrent reader (the test polls this file while the fake gh rewrites it from another
+  // process) must never see a truncated/partial snapshot, so write a sibling and rename it over.
+  const tmp = `${path}.${process.pid}.tmp`;
+  writeFileSync(tmp, JSON.stringify(s));
+  renameSync(tmp, path);
 }
 
 function main(): void {
