@@ -277,6 +277,14 @@ export class AttributionIndex {
       if (u.process_key && !this.unitByProcess.has(u.process_key)) this.unitByProcess.set(u.process_key, u.unit_id);
       if (u.pr_key && !this.unitByPr.has(u.pr_key)) this.unitByPr.set(u.pr_key, top);
     }
+    // Issue #1624: an implement-cell child instance links to its plan task via `plan_task_processes`
+    // (written by `pr.slice-branch`); plan-task units carry no `process_key` of their own.
+    for (const l of db.all<{ process_key: string; unit_id: string }>(
+      `SELECT l.process_key AS process_key, 'plan-task:' || t.plan_key || '#' || MIN(t.task_index) AS unit_id
+         FROM plan_task_processes l JOIN plan_tasks t ON t.plan_key = l.plan_key AND t.task_id = l.task_id
+        GROUP BY l.process_key, t.plan_key`,
+    ))
+      if (this.units.has(l.unit_id) && !this.unitByProcess.has(l.process_key)) this.unitByProcess.set(l.process_key, l.unit_id);
     for (const p of db.all<PrRow>("SELECT pr_key, repo, title, status, process_key, merged_at FROM pull_requests")) {
       this.prs.set(p.pr_key, p);
       if (p.process_key) this.prByProcess.set(p.process_key, p.pr_key);
