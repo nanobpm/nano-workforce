@@ -353,7 +353,9 @@ export function runFile(
       stdio: ["ignore", "pipe", "pipe"],
       detached: process.platform !== "win32",
       // Drop a parent test runner's NODE_TEST_* context so the child is a standalone `node --test` run.
-      env: Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("NODE_TEST_"))),
+      // The in-process GitHub client (issue #1858) stays off by default in tests so a gh-transport test can
+      // never read a developer's real token via `gh auth token` and reach the live API; its own tests opt in.
+      env: { NANO_PR_GITHUB_HTTP_CLIENT: "off", ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("NODE_TEST_"))) },
     });
     let settled = false;
     const finish = (code: number | null): void => {

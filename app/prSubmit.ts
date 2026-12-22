@@ -34,6 +34,7 @@ import { clampRounds } from "./rounds.ts";
 import { getRunAgentSla, recordRunAgentSla } from "./runAgentSla.ts";
 import { serialTx } from "./serialTx.ts";
 import { ADVERSARIAL_ROUNDS, AUTO_MERGE, CHECKS_PENDING_TIMEOUT, DEPS_WAIT_TIMEOUT, MAX_ACK_RETRIES, MAX_ADVERSARIAL_PASSES, MAX_CI_FIX_ROUNDS, MAX_MERGE_RETRIES, MAX_MERGE_STALL_ROUNDS, MAX_REBASE_ROUNDS, MAX_REVIEW_REQUESTS, MAX_ROUNDS, type MaxRoundsArg, MERGE_LANDED_WAIT_TIMEOUT, MERGE_PROCESS_ID, MERGEABLE_REPOLL_INTERVAL, MERGEABLE_WAIT_TIMEOUT, now, PERSISTED_MAX_ROUNDS, PROCESS_ID, REVIEW_REQUEST_WAIT, REVIEW_WAIT_TIMEOUT, SUBMIT_META_TIMEOUT_MS } from "./serviceConfig.ts";
+import { recordStep, timeStep, withSubmitTimer } from "./submitTimings.ts";
 
 
 export interface PullRequest {
@@ -477,7 +478,10 @@ export async function submitPr(
     const priorKey = row?.process_key ? String(row.process_key) : null;
     return priorKey ? [parsed.prKey, priorKey] : [];
   };
+  return withSubmitTimer(`submit ${parsed.prKey}`, () => {
+  const lockWaitStart = Date.now();
   return withPrSubmitLock(parsed.prKey, () => withRepoLocksOf(data, parsed.repo, lockKeys, async () => {
+    recordStep("lock-wait", Date.now() - lockWaitStart);
     try {
       const result = await submitPrCritical(data, engine, parsed, dependsOn, maxRoundsArg, convergeOnly, rootRequestKey, humanApproval, autoResolveEscalations, autoMerge, handoffFrom, headShaOverride, customInstructions, agentSla, releaseHold);
       // Issue #1379: converging a PR re-enters it into nwf, clearing any deliberate `released` mark.
@@ -496,6 +500,7 @@ export async function submitPr(
       enrollingByRepo.get(parsed.repo)?.delete(parsed.prKey);
     }
   }, "submit-pr"));
+  });
 }
 
 async function submitPrCritical(
@@ -855,7 +860,7 @@ async function submitPrCritical(
   let baseRef: string | null = null;
   const depKeys = new Set(dependsOn.map((d) => parsePr(d)?.prKey).filter((k): k is string => !!k));
   try {
-    const meta = await fetchPrMeta(parsed.repo, parsed.number, token, SUBMIT_META_TIMEOUT_MS);
+    const meta = await timeStep("pr-meta", () => fetchPrMeta(parsed.repo, parsed.number, token, SUBMIT_META_TIMEOUT_MS));
     if (meta) {
       title = await healPrTitle(parsed.repo, parsed.number, meta.title, token, undefined, SUBMIT_META_TIMEOUT_MS);
       headRef = meta.headRef;
@@ -952,14 +957,16 @@ async function submitPrCritical(
   // AFTER this PR's row exists, under a per-REPO lock: two overlapping PRs enrolling concurrently are
   // totally ordered, so the second always sees the first's row (and its edges) — neither can miss
   // the other and enroll unserialised.
+  const overlapLockStart = Date.now();
   await withOverlapLock(parsed.repo, async () => {
+    recordStep("overlap-lock-wait", Date.now() - overlapLockStart);
     // Marked BEFORE the pass publishes any edge (and cleared only when this submit settles, after the
     // atomic reopen), so neither a sibling's candidate discovery nor the poller's overlap waiver can
     // treat this PR as dead while its row still reads terminal (see `enrollingByRepo`).
     const set = enrollingByRepo.get(parsed.repo) ?? new Set<string>();
     set.add(parsed.prKey);
     enrollingByRepo.set(parsed.repo, set);
-    await detectOverlapsOnSubmit(data, parsed, existing?.created_at ?? ts, token);
+    await timeStep("overlap-detection", () => detectOverlapsOnSubmit(data, parsed, existing?.created_at ?? ts, token));
   });
   const abUrl = abandonUrl(abandonToken);
   // World-restore (issue #324, ADR 0062 Slice 4/5): a re-run of convergence for a PR that already
@@ -989,7 +996,7 @@ async function submitPrCritical(
     (isContinuation ? ((await getRunAgentSla(data, parsed.prKey)) ?? inheritedSla) : inheritedSla) ??
     { timeout: AGENT_SLA_TIMEOUT, source: "default" };
   await recordRunAgentSla(data, parsed.prKey, agentSla);
-  const conflict = await conflictStrategyVars(parsed.repo, baseRef);
+  const conflict = await timeStep("conflict-strategy", () => conflictStrategyVars(parsed.repo, baseRef));
   const seeded = {
     repo: parsed.repo,
     prNumber: parsed.number,
@@ -1072,7 +1079,7 @@ async function submitPrCritical(
   // warning (before `lock-acquire`) must never count as an implicit legacy holder of the repo lock and
   // block exclusive runs. Inert: an admitted row grants nothing (mirrors `startFeature`).
   await admitRepoLock(data, { repo: parsed.repo, runKey: parsed.prKey });
-  const { processInstanceKey } = await engine.createInstance({ processDefinitionId: PROCESS_ID, variables: seeded });
+  const { processInstanceKey } = await timeStep("engine-create", () => engine.createInstance({ processDefinitionId: PROCESS_ID, variables: seeded }));
   const processKey = processInstanceKey == null ? null : String(processInstanceKey);
   // The reopen row-reset, the `process_key` advance, and the adjudication reset below are the writes
   // that MAKE the new run authoritative. If ANY throws, the newly created instance is already live but

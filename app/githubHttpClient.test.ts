@@ -1,0 +1,185 @@
+import assert from "node:assert/strict";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import { Duplex } from "node:stream";
+import { afterEach, test } from "node:test";
+import { inspect } from "node:util";
+import { fetchBaseRequiresLinearHistory, fetchPrHead, fetchPrMeta } from "./github.ts";
+import { GithubHttpClient, setSharedGithubHttpClientForTests } from "./githubHttpClient.ts";
+
+const FAKE_TOKEN = "ghp_FAKEfakeFAKEfake0123456789";
+
+interface Fake {
+  url: string;
+  connections: number;
+  requests: Array<{ method: string; url: string; auth: string | undefined }>;
+  close(): Promise<void>;
+}
+
+async function fakeServer(handler: (req: http.IncomingMessage, res: http.ServerResponse) => void): Promise<Fake> {
+  const server = http.createServer((req, res) => {
+    fake.requests.push({ method: req.method ?? "", url: req.url ?? "", auth: req.headers.authorization });
+    handler(req, res);
+  });
+  const fake: Fake = {
+    url: "",
+    connections: 0,
+    requests: [],
+    close: () =>
+      new Promise((resolve) => {
+        server.closeAllConnections();
+        server.close(() => resolve());
+      }),
+  };
+  server.on("connection", () => fake.connections++);
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  fake.url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  return fake;
+}
+
+const json = (res: http.ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}) => {
+  res.writeHead(status, { "content-type": "application/json", ...headers });
+  res.end(JSON.stringify(body));
+};
+
+/** A connection that accepts writes but never connects or answers — a dropped SYN. */
+function hangingSocket(): Duplex {
+  return new Duplex({ read() {}, write(_c, _e, cb) { cb(); } });
+}
+
+const cleanups: Array<() => Promise<void> | void> = [];
+afterEach(async () => {
+  while (cleanups.length) await cleanups.pop()?.();
+});
+
+function client(fake: Fake, extra: ConstructorParameters<typeof GithubHttpClient>[0] = {}): GithubHttpClient {
+  const c = new GithubHttpClient({ baseUrl: fake.url, tokenSource: async () => FAKE_TOKEN, ...extra });
+  cleanups.push(() => c.close());
+  return c;
+}
+
+test("sequential submit-path reads reuse one keep-alive connection", async () => {
+  const fake = await fakeServer((req, res) => {
+    if (req.url?.startsWith("/repos/o/r/pulls/7")) return json(res, 200, { title: "feat: x", body: "b", head: { ref: "h", sha: "s", repo: { full_name: "o/r" } }, base: { ref: "main" }, created_at: "2026-01-01T00:00:00Z" });
+    return json(res, 200, []);
+  });
+  cleanups.push(() => fake.close());
+  for (const [k, v] of [["NANO_PR_GITHUB_TRANSPORT", "gh"], ["NANO_PR_GITHUB_HTTP_CLIENT", "on"]] as const) {
+    const prev = process.env[k];
+    process.env[k] = v;
+    cleanups.push(() => {
+      if (prev === undefined) delete process.env[k];
+      else process.env[k] = prev;
+    });
+  }
+  setSharedGithubHttpClientForTests(client(fake));
+  cleanups.push(() => setSharedGithubHttpClientForTests(null));
+
+  const meta = await fetchPrMeta("o/r", 7, "", 5_000);
+  assert.equal(meta?.title, "feat: x");
+  assert.equal(meta?.baseRef, "main");
+  const head = await fetchPrHead("o/r", 7, "", { timeoutMs: 5_000 });
+  assert.equal(head?.headSha, "s");
+  await fetchBaseRequiresLinearHistory("o/r", "main", "");
+  assert.ok(fake.requests.length >= 3, `expected ≥3 requests, saw ${fake.requests.length}`);
+  assert.equal(fake.connections, 1, "every read rode the same connection");
+});
+
+test("a hanging connect is abandoned at the connect timeout and retried; the read then succeeds", async () => {
+  const fake = await fakeServer((_req, res) => json(res, 200, { ok: true }));
+  cleanups.push(() => fake.close());
+  let calls = 0;
+  const c = client(fake, {
+    connectTimeoutMs: 100,
+    createConnection: (_o, fallback) => (++calls === 1 ? hangingSocket() : fallback()),
+  });
+  const t0 = Date.now();
+  const out = await c.getJson("x", { site: "test.hang", timeoutMs: 5_000 });
+  assert.deepEqual(out, { ok: true });
+  assert.equal(calls, 2);
+  assert.ok(Date.now() - t0 < 2_000);
+});
+
+test("a connect that never completes fails after the bounded retries", async () => {
+  const fake = await fakeServer((_req, res) => json(res, 200, {}));
+  cleanups.push(() => fake.close());
+  let calls = 0;
+  const c = client(fake, { connectTimeoutMs: 50, connectRetries: 2, createConnection: () => (calls++, hangingSocket()) });
+  await assert.rejects(c.getJson("x", { site: "test.hang" }), /timed out/);
+  assert.equal(calls, 3);
+});
+
+test("a non-idempotent request that may have been sent is not retried; a GET is", async () => {
+  const fake = await fakeServer((req) => req.socket.destroy());
+  cleanups.push(() => fake.close());
+  const c = client(fake);
+  await assert.rejects(c.request({ method: "POST", path: "repos/o/r/issues/1/comments", site: "test.post", body: "{}" }));
+  assert.equal(fake.requests.filter((r) => r.method === "POST").length, 1, "POST sent once, never retried");
+  await assert.rejects(c.request({ method: "GET", path: "x", site: "test.get" }));
+  assert.equal(fake.requests.filter((r) => r.method === "GET").length, 3, "GET retried (bounded)");
+});
+
+test("a 401 refreshes the token exactly once, then retries once", async () => {
+  let n = 0;
+  const fake = await fakeServer((_req, res) => json(res, ++n === 1 ? 401 : 200, { n }));
+  cleanups.push(() => fake.close());
+  let fetched = 0;
+  const c = client(fake, { tokenSource: async () => (fetched++, FAKE_TOKEN) });
+  assert.deepEqual(await c.getJson("x", { site: "test.401" }), { n: 2 });
+  assert.equal(fetched, 2);
+
+  const always = await fakeServer((_req, res) => json(res, 401, { message: "Bad credentials" }));
+  cleanups.push(() => always.close());
+  let fetched2 = 0;
+  const c2 = client(always, { tokenSource: async () => (fetched2++, FAKE_TOKEN) });
+  const err = await c2.getJson("x", { site: "test.401" }).catch((e: unknown) => e);
+  assert.ok(err instanceof Error);
+  assert.equal(fetched2, 2, "exactly one refresh");
+  assert.equal(always.requests.length, 2, "exactly one retry");
+  assert.ok(!String(err.message).includes(FAKE_TOKEN));
+});
+
+test("the token is sent to the API origin only and dropped on a cross-host redirect", async () => {
+  const other = await fakeServer((_req, res) => json(res, 200, { landed: true }));
+  cleanups.push(() => other.close());
+  const api = await fakeServer((req, res) => {
+    if (req.url === "/same") {
+      res.writeHead(302, { location: "/final" });
+      return res.end();
+    }
+    if (req.url === "/final") return json(res, 200, { same: true });
+    res.writeHead(302, { location: `${other.url}/elsewhere` });
+    res.end();
+  });
+  cleanups.push(() => api.close());
+  const c = client(api);
+  assert.deepEqual(await c.getJson("away", { site: "test.redirect" }), { landed: true });
+  assert.equal(api.requests[0]?.auth, `Bearer ${FAKE_TOKEN}`);
+  assert.equal(other.requests[0]?.auth, undefined, "no token to another host");
+  await c.getJson("same", { site: "test.redirect" });
+  assert.equal(api.requests.at(-1)?.auth, `Bearer ${FAKE_TOKEN}`);
+});
+
+test("the token never leaks into logs, errors, inspection, env or child processes", async () => {
+  const fake = await fakeServer((req, res) => json(res, 500, { echoed: req.headers.authorization ? "auth-present" : "none" }));
+  cleanups.push(() => fake.close());
+  const logged: string[] = [];
+  const orig = { log: console.log, warn: console.warn, error: console.error };
+  console.log = (...a: unknown[]) => void logged.push(a.map(String).join(" "));
+  console.warn = console.log;
+  console.error = console.log;
+  try {
+    const c = client(fake, { connectRetries: 0 });
+    const err = await c.getJson("x", { site: "test.leak" }).catch((e: unknown) => e);
+    assert.ok(err instanceof Error);
+    const surfaces = [String(err.message), String(err.stack), JSON.stringify(err), inspect(err, { depth: 5 }), inspect(c, { depth: 5 }), JSON.stringify(c), ...logged];
+    for (const s of surfaces) assert.ok(!s.includes(FAKE_TOKEN), `token leaked: ${s}`);
+    assert.ok(!Object.values(process.env).some((v) => v?.includes(FAKE_TOKEN)), "never written to process.env");
+    // A child process inherits nothing token-bearing.
+    const { execFileSync } = await import("node:child_process");
+    const childEnv = execFileSync(process.execPath, ["-e", "process.stdout.write(JSON.stringify(process.env))"]).toString();
+    assert.ok(!childEnv.includes(FAKE_TOKEN));
+  } finally {
+    Object.assign(console, orig);
+  }
+});
