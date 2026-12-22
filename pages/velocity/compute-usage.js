@@ -502,8 +502,7 @@ export function mountComputeUsage(host, opts = {}) {
       loadExecutions();
       return;
     }
-    if (d.execTranscript !== undefined) return [`[data-exec-transcript=${attr(d.execTranscript)}]`, region];
-  if (d.drillClose !== undefined) {
+    if (d.drillClose !== undefined) {
       drill = null;
       execSeq++;
       abortExecutions();

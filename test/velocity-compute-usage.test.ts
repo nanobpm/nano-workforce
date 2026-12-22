@@ -649,3 +649,15 @@ test("issue #1560: dispose aborts a still-pending executions read", async () => 
   stop();
   assert(execSignals[0]?.aborted, "dispose aborts the still-pending executions read");
 });
+
+test("issue #1560: clicking a transcript link does not throw and keeps the drill open", async () => {
+  const { execSignals, click, settle, stop } = await mountPendingExecutions();
+  try {
+    click("data-exec-transcript=ai-1/h-9");
+    await settle();
+    assertEquals(execSignals.length, 1);
+    assert(execSignals[0] && !execSignals[0].aborted, "a transcript click leaves the executions read alone");
+  } finally {
+    stop();
+  }
+});
