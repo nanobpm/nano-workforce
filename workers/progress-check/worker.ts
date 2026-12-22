@@ -731,7 +731,9 @@ export function makeHandler(deps: {
       // the current head already has a Copilot review with open threads is waiting for a review that
       // already landed: parking for another one loops until the round cap. Re-run the round once with
       // the open threads in its prompt (no review request — the row stays `converging`), then escalate.
-      if (status === "waiting" && currentHead) {
+      // LEGACY-DEFINITION GUARD: only a definition with the `f_waitingRerun` arm seeds
+      // `waitingRerunCapable`; an older in-flight instance keeps the normal review wait.
+      if (status === "waiting" && currentHead && job.variables.waitingRerunCapable === true) {
         const view = await (deps.readReviewedHead ?? defaultReadReviewedHead)(ghRepo, ghNumber).catch(() => null);
         if (waitingOnReviewedHead(status, previousHead, currentHead, view) && view) {
           // The re-run is keyed by head: a head already re-run once escalates; a new head starts afresh.

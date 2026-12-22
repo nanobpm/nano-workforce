@@ -1880,7 +1880,7 @@ async function runWaiting(view: ReviewedHeadView | null, vars: Record<string, un
     const { app, updates } = fakeApp({ last_round_head: "sha-1" });
     const out = await handler(
       // biome-ignore lint/suspicious/noExplicitAny: test-only job double.
-      { processInstanceKey: "pik", variables: { prKey: "o/r#1", status: "waiting", repo: "o/r", prNumber: 1, roundEntryHead: "sha-2", ...vars } } as any,
+      { processInstanceKey: "pik", variables: { prKey: "o/r#1", status: "waiting", repo: "o/r", prNumber: 1, roundEntryHead: "sha-2", waitingRerunCapable: true, ...vars } } as any,
       // biome-ignore lint/suspicious/noExplicitAny: test-only app double.
       app as any,
     );
@@ -1925,6 +1925,13 @@ test("progress-check #1880: waiting stays a plain review wait when the head is u
   // A round that pushed (head moved past the round-entry head) is not waiting on the reviewed head.
   const { out } = await runWaiting(REVIEWED, { roundEntryHead: "sha-0" });
   assertEquals(out.progressed, true);
+});
+
+test("progress-check #1880: a legacy definition without waitingRerunCapable keeps the plain review wait", async () => {
+  const { out, updates } = await runWaiting(REVIEWED, { waitingRerunCapable: undefined });
+  assertEquals(out.progressed, true);
+  assertEquals(out.waitingRerun, undefined);
+  assertEquals(updates.at(-1)!.patch.status, "waiting_review");
 });
 
 test("waitingOnReviewedHead / waitingRerunRoute (#1880)", () => {

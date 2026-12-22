@@ -218,3 +218,42 @@ test("waiting on an already-reviewed head with open threads: one re-run with the
   assert(await openWaitAnswer(engine), "the second waiting round escalates to a human");
   assertThatInstance(engine, byProcessId("convergence-loop")).isActive().hasNoIncident();
 });
+
+test("a send-back captured on a DIFFERENT head than the assessed one drops the stale instruction", async () => {
+  const seen: Record<string, unknown>[] = [];
+  const engine = await boot({
+    ...SEND_BACK,
+    "pr.capture-head": { roundEntryHead: "fedcba9876543210fedcba9876543210fedcba98" },
+    "senior:pr-review": (job) => {
+      seen.push({ ...job.variables });
+      return seen.length === 1 ? { status: "converged", summary: "done" } : { status: "addressed", summary: "fixed" };
+    },
+  });
+  await settle();
+  assert(seen.length >= 2, `the send-back round ran; saw ${seen.length}`);
+  assert(seen[1]!.operatorFeedbackBrief == null, "a brief assessed for another head must not reach this head's round");
+  assert(!String(seen[1]!.appendPrompt ?? "").includes("## narrow fix"));
+  assertThatInstance(engine, byProcessId("convergence-loop")).hasNoIncident();
+});
+
+test("a waiting re-run retried after a lost worker (husk) still receives the open-thread brief", async () => {
+  const prompts: string[] = [];
+  const engine = await boot({
+    "pr.converge-gate": GATE_CLEAR,
+    "pr.capture-head": { roundEntryHead: HEAD },
+    "senior:pr-review": (job) => {
+      prompts.push(String(job.variables.appendPrompt ?? ""));
+      return { status: "waiting", summary: "waiting for review" };
+    },
+    "pr.progress-check": [
+      { progressed: false, huskRetries: 0, huskRetry: false, waitingRerun: true, waitingRerunHead: HEAD, waitingRerunBrief: "\n## Open review threads on the current head\n1. fix it" },
+      { progressed: false, huskRetries: 1, huskRetry: true },
+      { progressed: false, huskRetries: 0, huskRetry: false, noProgressReason: "waiting-reviewed-head", noProgressQuestion: "waited twice" },
+    ],
+  });
+  await settle();
+  assertEquals(prompts.length, 3, `re-run + its husk retry; saw ${prompts.length}`);
+  assert(prompts[1]!.includes("Open review threads on the current head"));
+  assert(prompts[2]!.includes("Open review threads on the current head"), "the husk retry of the re-run keeps the threads");
+  assertThatInstance(engine, byProcessId("convergence-loop")).isActive().hasNoIncident();
+});
