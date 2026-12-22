@@ -353,3 +353,52 @@ test("issue #1624: an implement-cell child links to its plan task via pr.slice-b
   assertEquals(r.perMergedPr.completed, 1);
   assertEquals(r.perMergedPr.cpuUs, 70);
 });
+
+test("PR 1906 review: a prior run's implement-cell link never matches a re-planned task reusing its id", () => {
+  const db = freshDb();
+  const old = "2026-12-20T07:00:00.000Z";
+  const ts = "2026-12-20T08:00:00.000Z";
+  db.run("INSERT INTO plans (plan_key, repo, issue_number, issue_url, status, process_key, created_at, updated_at) VALUES ('o/r#6', 'o/r', 6, 'https://example.com/i/6', 'dispatched', 'ROOT6', ?, ?)", [ts, ts]);
+  // The replacement task (created by the re-plan) reuses id `t1` and gets a new PR.
+  db.run("INSERT INTO plan_tasks (plan_key, task_index, task_id, status, wave, created_at, updated_at) VALUES ('o/r#6', 0, 't1', 'pending', 0, ?, ?)", [ts, ts]);
+  db.run("UPDATE plan_tasks SET status = 'opened', pr_key = 'o/r#60' WHERE plan_key = 'o/r#6' AND task_id = 't1'");
+  pr(db, "o/r#60", { status: "merged", merged: "2026-12-20T09:00:00.000Z" });
+  // A link left by the prior run's cell (written before the replacement task existed).
+  db.run("INSERT INTO plan_task_processes (process_key, plan_key, task_id, created_at) VALUES ('OLDCELL', 'o/r#6', 't1', ?)", [old]);
+  exec(db, { pi: "OLDCELL", root: "ROOT6", cpu: 90 });
+  assertEquals(new AttributionIndex(db).resolve({ process_instance_key: "OLDCELL", root_process_instance_key: "ROOT6" }), { deliveryId: "epic:o/r#6", prKey: null });
+  assertEquals(computeDeliveriesReport(db, { since: "7d", nowMs: NOW }).perMergedPr.cpuUs, null);
+});
+
+test("PR 1906 review: the slice link write is queued, so another handler's rolled-back transaction cannot take it", async () => {
+  const db = freshDb();
+  const ts = "2026-12-20T08:00:00.000Z";
+  db.run("INSERT INTO plans (plan_key, repo, issue_number, issue_url, status, process_key, created_at, updated_at) VALUES ('o/r#7', 'o/r', 7, 'https://example.com/i/7', 'dispatched', 'ROOT7', ?, ?)", [ts, ts]);
+  db.run("INSERT INTO plan_tasks (plan_key, task_index, task_id, status, wave, created_at, updated_at) VALUES ('o/r#7', 0, 't1', 'pending', 0, ?, ?)", [ts, ts]);
+  const { serialTx } = await import("./serialTx.ts");
+  const { recordSliceProcess } = await import("../workers/slice-branch/worker.ts");
+  const data = { source: () => ({ db }) };
+  let release: () => void = () => {};
+  const gate = new Promise<void>((r) => {
+    release = r;
+  });
+  const src = {
+    async tx<T>(fn: (t: unknown) => Promise<T>): Promise<T> {
+      db.run("BEGIN");
+      try {
+        return await fn(db);
+      } finally {
+        db.run("ROLLBACK");
+      }
+    },
+  };
+  const held = serialTx(src, async () => {
+    await gate;
+  });
+  const write = recordSliceProcess(data as never, "CELL7", "o/r#7", "t1");
+  await new Promise((r) => setTimeout(r, 10));
+  release();
+  await held;
+  await write;
+  assertEquals(db.all<{ n: number }>("SELECT COUNT(*) AS n FROM plan_task_processes")[0].n, 1);
+});

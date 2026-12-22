@@ -41,6 +41,7 @@ import type { ReadinessProbe } from "./readiness.ts";
 import { requireRepoEnvelopeVars } from "./repoEnvelope.ts";
 import { LOCK_DRAIN_TIMEOUT } from "./repoLock.ts";
 import { lockRunKeyOf, wakeLockWaiter } from "./repoLockStore.ts";
+import { serialSync } from "./serialTx.ts";
 import { clearTaskDeltas } from "./taskDelta.ts";
 
 /** The BPMN process this module drives (resources/processes/plan-fanout.bpmn). */
@@ -1059,6 +1060,9 @@ async function startPlanSerialized(data: DataLayer, engine: EngineClient, parsed
     for (const t of await planTasks(data).find({ plan_key: parsed.planKey })) {
       await planTasks(data).delete(t.id);
     }
+    // The prior run's implement-cell → task links (issue #1624) would otherwise match a replacement
+    // task reusing the same id and charge old CPU to its new PR.
+    await serialSync(() => data.source().db.run("DELETE FROM plan_task_processes WHERE plan_key = ?", [parsed.planKey]));
     // `plan_reviews` is append-only and the review round is derived from
     // `count(plan_reviews)`, so stale rows from the prior run would inflate the
     // next round index and reach the review-round cap early (bypassing the gate).

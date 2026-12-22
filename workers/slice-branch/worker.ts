@@ -23,6 +23,7 @@
 // on the remote before this run touched it. That is the "this run created the branch" half of the
 // plan-local ownership proof `pr.reconcile-implement` requires; any unknown (no repo, lookup failure)
 // records `false` (fail closed). Runs once per implement-cell instance, so a retry keeps the original.
+
 import type { AppJobHandler, DataLayer } from "@nanobpm/urban";
 import { closingIssuesOf } from "../../app/deliveryGraph.ts";
 import { fetchBranchHeadStrict } from "../../app/github.ts";
@@ -30,6 +31,7 @@ import { classifyGithubError, retryingGithubWorker } from "../../app/githubTrans
 import { parseIssue } from "../../app/issueParse.ts";
 import { parsePr } from "../../app/prParse.ts";
 import { AGENT_TASK_BRANCH_CREATE_VAR, sliceBranchCreate } from "../../app/repoEnvelope.ts";
+import { serialSync } from "../../app/serialTx.ts";
 
 interface In {
   task?: unknown;
@@ -137,20 +139,24 @@ export function sliceTaskId(task: unknown): string | null {
  *  attribution resolves the slice's executions to the plan-task unit (and its PR). Only a plan slice
  *  (`subjectKey` = an epic `plan_key` with a `plan_tasks` row for `task.id`) is linked; a feature run
  *  matches nothing. Idempotent (a retry in the same instance re-inserts the same key). */
-export function recordSliceProcess(data: DataLayer | undefined, processInstanceKey: unknown, subjectKey: unknown, taskId: string | null): void {
-  if (!data || processInstanceKey == null || typeof subjectKey !== "string" || !taskId) return;
-  data
-    .source()
-    .db.run(
+export function recordSliceProcess(data: DataLayer | undefined, processInstanceKey: unknown, subjectKey: unknown, taskId: string | null): Promise<void> {
+  if (!data || processInstanceKey == null || typeof subjectKey !== "string" || !taskId) return Promise.resolve();
+  // Through the process-wide SQLite queue: an autocommitted write issued while another handler's
+  // `serialTx` is open would join (and be rolled back with) that transaction (PR 1906 review).
+  return serialSync(() =>
+    data
+      .source()
+      .db.run(
       "INSERT OR IGNORE INTO plan_task_processes (process_key, plan_key, task_id, created_at) " +
         "SELECT ?, plan_key, task_id, ? FROM plan_tasks WHERE plan_key = ? AND task_id = ? LIMIT 1",
-      [String(processInstanceKey), new Date().toISOString(), subjectKey, taskId],
-    );
+        [String(processInstanceKey), new Date().toISOString(), subjectKey, taskId],
+      ),
+  ).then(() => undefined);
 }
 
 export function makeHandler(probe: HeadProbe): AppJobHandler<In, Record<string, unknown>> {
   return async (job, app) => {
-    recordSliceProcess(app?.data, job.processInstanceKey, job.variables.subjectKey, sliceTaskId(job.variables.task));
+    await recordSliceProcess(app?.data, job.processInstanceKey, job.variables.subjectKey, sliceTaskId(job.variables.task));
     const claims = sliceClaimsOf(job.variables);
     const branchCreate = sliceBranchCreate(sliceTaskId(job.variables.task));
     if (branchCreate === null) return { [SLICE_BRANCH_ABSENT_VAR]: false, [SLICE_CLAIMS_VAR]: claims };
