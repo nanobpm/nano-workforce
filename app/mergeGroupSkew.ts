@@ -127,8 +127,10 @@ function consumedBoundary(rows: readonly AuditRow[]): number {
     const tag = typeof r.detail === "string" ? GROUP_TAG.exec(r.detail)?.[1] : undefined;
     let at = markerId;
     if (tag !== undefined) {
-      const hit = rows.find((x) => {
-        if (x.outcome !== MERGE_GROUP_FAILED_OUTCOME) return false;
+      // The NEWEST matching record preceding the marker: a promoted decision re-records the same
+      // group, and the marker consumed the promoted one, not the original.
+      const hit = byIdDesc(rows).find((x) => {
+        if (x.outcome !== MERGE_GROUP_FAILED_OUTCOME || Number(x.id ?? 0) > markerId) return false;
         const rec = parseEvictionRecord(x.detail);
         return rec !== null && (rec.group === tag || rec.ref === tag);
       });
@@ -333,7 +335,8 @@ export function replayableSkewRoute(
   jobKey: string,
 ): (ReturnType<typeof skewRouteOverride> & { alreadyRouted: boolean }) | null {
   const jobTag = routedJobTag(jobKey);
-  const mine = rows.find((r) => r.outcome === MERGE_GROUP_ROUTED_OUTCOME && typeof r.detail === "string" && r.detail.startsWith(`${jobTag} `));
+  // The NEWEST marker this job wrote: a retry may have routed a later decision (e.g. a manual removal).
+  const mine = byIdDesc(rows).find((r) => r.outcome === MERGE_GROUP_ROUTED_OUTCOME && typeof r.detail === "string" && r.detail.startsWith(`${jobTag} `));
   if (mine === undefined) {
     const o = skewRouteOverride(rows, head, base);
     return o === null ? null : { ...o, alreadyRouted: false };

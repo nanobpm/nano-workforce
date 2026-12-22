@@ -382,3 +382,19 @@ test("replayableSkewRoute: a decision the job's marker did NOT consume is new, n
   assertEquals(retry?.route.decision, "manual");
   assertEquals(retry?.alreadyRouted, false);
 });
+
+test("pendingSkewRoute: a marker consumes the NEWEST (promoted) record of its group, not the original (issue #1465 review)", () => {
+  const rec = (id: number, decision: EvictionDecision) => ({ id, outcome: MERGE_GROUP_FAILED_OUTCOME, detail: JSON.stringify({ ...evictionRecord(HEAD, [mig], "culprit", decision), group: "R" }) });
+  const promoted = JSON.parse(rec(2, "own-failure").detail);
+  const rows = [rec(1, "transient"), rec(2, "own-failure"), { id: 3, ...routedRow(HEAD, promoted, "42") }];
+  assertEquals(pendingSkewRoute(rows, HEAD), null);
+});
+
+test("replayableSkewRoute: a retry replays the job's NEWEST marker, not its first (issue #1465 review)", () => {
+  const skew = { id: 1, outcome: MERGE_GROUP_FAILED_OUTCOME, detail: JSON.stringify({ ...evictionRecord(HEAD, [mig], "unattributed", "skew"), group: "G" }) };
+  const manual = { id: 3, outcome: MERGE_GROUP_FAILED_OUTCOME, detail: JSON.stringify({ group: "removal:M", head: HEAD, checks: [], attribution: "unattributed", decision: "manual", excerpt: "removed by @x" }) };
+  const rows = [skew, { id: 2, ...routedRow(HEAD, JSON.parse(skew.detail), "42") }, manual, { id: 4, ...routedRow(HEAD, JSON.parse(manual.detail), "42") }];
+  const retry = replayableSkewRoute(rows, HEAD, "main", "42");
+  assertEquals(retry?.route.decision, "manual");
+  assertEquals(retry?.alreadyRouted, true);
+});
